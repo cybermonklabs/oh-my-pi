@@ -9319,6 +9319,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			systemPrompt: [...fold.systemPrompt],
 			wire: fold.wire,
 			parameterHashes: fold.parameterHashes,
+			promptToolNames: fold.promptToolNames,
 		};
 		this.sessionManager.appendCustomEntry(COMMITTED_HEAD_CUSTOM_TYPE, data);
 	}
@@ -14634,6 +14635,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: undefined;
 			const sessionAgentNotice = isUserQueuedMessage(message) ? this.#tools.takeSessionAgentNotice() : undefined;
 			const skillNotice = isUserQueuedMessage(message) ? this.#tools.takeSkillNotice() : undefined;
+			const promptChangeNotice = isUserQueuedMessage(message) ? this.#tools.takePromptChangeNotice() : undefined;
 			const recoveryNotice = isUserAuthoredQueuedMessage(message) ? this.#snapcompactRecoveryNotice() : undefined;
 			const imageDescriptionNotice = this.#takeImageDescriptionNotice();
 			const toldRosterWithPrompt = this.#tools.toldRoster;
@@ -14650,12 +14652,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				mcpInstructionsNotice ||
 				sessionAgentNotice ||
 				skillNotice ||
+				promptChangeNotice ||
 				recoveryNotice ||
 				imageDescriptionNotice
 			) {
 				messages.splice(
 					toolCommandMountNoticeIndex,
 					0,
+					...(promptChangeNotice ? [promptChangeNotice] : []),
 					...(toolCommandMountNotice ? [toolCommandMountNotice] : []),
 					...(toolRosterNotice ? [toolRosterNotice] : []),
 					...(evalPreludeNotice ? [evalPreludeNotice] : []),

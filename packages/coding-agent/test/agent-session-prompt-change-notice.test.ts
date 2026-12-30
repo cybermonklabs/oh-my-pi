@@ -1,0 +1,319 @@
+/**
+ * A session keeps the system prompt its transcript was sent with while that prompt's cache entry is warm, so a context
+ * file, a section of the appended text or a setting that changed since does not reach the system prompt until the next
+ * fold. The model is told of such a change at the tail of the request instead, with one hidden notice that holds the
+ * whole current prompt, also after a restart, and is told once: a later request carries the earlier notice from its
+ * history and no second copy.
+ */
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgPersonality } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import {
+	answer,
+	continuesCachedPrompt,
+	GATEWAY,
+	gatewayModelsYml,
+	gatewaySessionOptions,
+	type MessagesRequest,
+	withoutCacheControl,
+} from "./helpers/anthropic-gateway";
+import { asGlobalFetch } from "./helpers/fetch-mock";
+
+const ROLE = "You review the parser changes of this repository.";
+const PROMPT_CHANGE_NOTICE = '<system-notice id="system-prompt-change">';
+/** What the system prompt says with the `pragmatic` personality. */
+const PRAGMATIC = "Pragmatic, direct senior engineer";
+const HOUR_MS = 60 * 60_000;
+
+/** What one process builds its prompt from. */
+interface ProcessInputs {
+	agentsMd: string;
+	appendSystemPrompt: string;
+}
+
+/** The requests one process sent: each body exactly as it went on the wire, and parsed. */
+interface ProcessRun {
+	bodies: string[];
+	requests: MessagesRequest[];
+	sessionFile: string;
+}
+
+/** Appended operator text of two sections, `# Role` and `# Rules`, its rules section `rules`. */
+function roleAndRules(rules: string): string {
+	return `# Role\n${ROLE}\n\n# Rules\n${rules}`;
+}
+
+/** Each prompt-change notice the messages of `request` carry, as its whole text block, oldest first. */
+function promptChangeNotices(request: MessagesRequest): string[] {
+	const notices: string[] = [];
+	const visit = (value: unknown): void => {
+		if (typeof value === "string") {
+			if (value.trimStart().startsWith(PROMPT_CHANGE_NOTICE)) notices.push(value);
+		} else if (Array.isArray(value)) {
+			for (const item of value) visit(item);
+		} else if (typeof value === "object" && value !== null) {
+			const record = value as { text?: unknown; content?: unknown };
+			visit(typeof record.text === "string" ? record.text : record.content);
+		}
+	};
+	visit(request.messages);
+	return notices;
+}
+
+/** The real clock, read before any test moves it. */
+const realNow = Date.now.bind(Date);
+
+describe("notices of a changed system prompt", () => {
+	const cleanups: Array<() => void> = [];
+	afterEach(() => {
+		for (const cleanup of cleanups.splice(0).reverse()) cleanup();
+		vi.restoreAllMocks();
+	});
+
+	function tempDir(): TempDir {
+		const dir = TempDir.createSync("@pi-instruction-notice-");
+		cleanups.push(() => dir.removeSync());
+		return dir;
+	}
+
+	/** One process on the session file (a new session without one): runs `steps`, then exits. */
+	async function runProcess(
+		dir: TempDir,
+		inputs: ProcessInputs,
+		sessionFile: string | undefined,
+		steps: (session: AgentSession, settings: Settings) => Promise<void>,
+	): Promise<ProcessRun> {
+		const bodies: string[] = [];
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async (input, init) => {
+				if (String(input) !== `${GATEWAY}/v1/messages`) throw new Error(`Unexpected request to ${String(input)}`);
+				bodies.push(requestBodyText(init) ?? "");
+				// Each reply writes the one-hour cache entry, so a reopened transcript's entry is warm.
+				return answer(bodies.length, { cacheWriteTokens: 100, cacheWriteTtl: "1h" });
+			}),
+		);
+		const authStorage = createInMemoryAuthStorage();
+		const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
+		const model = modelRegistry.find("anthropic", "claude-opus-5-5");
+		if (!model) throw new Error("Expected the gateway's claude-opus-5-5");
+		const sessionManager = sessionFile
+			? await SessionManager.open(sessionFile)
+			: SessionManager.create(dir.path(), dir.join("sessions"));
+		const settings = Settings.isolated({ "providers.cacheRetention": "long", "compaction.enabled": false });
+		const { session } = await createAgentSession({
+			...gatewaySessionOptions(dir),
+			sessionManager,
+			authStorage,
+			modelRegistry,
+			settings,
+			model,
+			toolNames: ["read"],
+			appendSystemPrompt: inputs.appendSystemPrompt,
+			contextFiles: [{ path: dir.join("AGENTS.md"), content: inputs.agentsMd }],
+			skills: [],
+		});
+		try {
+			await steps(session, settings);
+			const file = sessionManager.getSessionFile();
+			if (!file) throw new Error("Expected a persisted session");
+			return { bodies, requests: bodies.map(body => JSON.parse(body) as MessagesRequest), sessionFile: file };
+		} finally {
+			await session.dispose();
+			authStorage.close();
+			fetchSpy.mockRestore();
+		}
+	}
+
+	const send =
+		(...prompts: string[]) =>
+		async (session: AgentSession) => {
+			for (const text of prompts) await session.prompt(text);
+		};
+
+	it("tells a context file changed while no process ran in the first request after the restart, and once", async () => {
+		const dir = tempDir();
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const live = await runProcess(
+			dir,
+			{ agentsMd: "Build with make.", appendSystemPrompt: ROLE },
+			undefined,
+			send("first"),
+		);
+		const resumed = await runProcess(
+			dir,
+			{ agentsMd: "Build with ninja.", appendSystemPrompt: ROLE },
+			live.sessionFile,
+			send("second", "third"),
+		);
+		const again = await runProcess(
+			dir,
+			{ agentsMd: "Build with ninja.", appendSystemPrompt: ROLE },
+			live.sessionFile,
+			send("fourth"),
+		);
+
+		const [stored] = live.requests;
+		const [first, next] = resumed.requests;
+		const [later] = again.requests;
+		if (!stored || !first || !next || !later) throw new Error("Expected each process's requests");
+		// Precondition: the resumed process keeps the transcript's prompt for its warm cache entry.
+		expect(withoutCacheControl(first.system)).toBe(withoutCacheControl(stored.system));
+		expect(continuesCachedPrompt(stored, first)).toBe(true);
+		expect(promptChangeNotices(stored)).toEqual([]);
+		// The first request after the restart carries the whole new prompt, on the wire.
+		const [firstBody] = resumed.bodies;
+		expect(firstBody).toContain('<system-notice id=\\"system-prompt-change\\">');
+		expect(firstBody).toContain("Build with ninja.");
+		const notices = promptChangeNotices(first);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain(dir.join("AGENTS.md"));
+		expect(notices[0]).toContain("Build with ninja.");
+		expect(notices[0]).not.toContain("Build with make.");
+		expect(notices[0]).toContain(ROLE);
+		// Told once: the next request and a later restart carry the notice from the history, and no second copy.
+		expect(promptChangeNotices(next)).toEqual(notices);
+		expect(continuesCachedPrompt(first, next)).toBe(true);
+		expect(promptChangeNotices(later)).toEqual(notices);
+		expect(continuesCachedPrompt(next, later)).toBe(true);
+	}, 60_000);
+
+	it("tells nothing after a restart that changed nothing", async () => {
+		const dir = tempDir();
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const inputs = { agentsMd: "Build with make.", appendSystemPrompt: ROLE };
+		const live = await runProcess(dir, inputs, undefined, send("first"));
+		const resumed = await runProcess(dir, inputs, live.sessionFile, send("second", "third"));
+
+		const [stored] = live.requests;
+		const [first, next] = resumed.requests;
+		if (!stored || !first || !next) throw new Error("Expected both processes' requests");
+		expect(continuesCachedPrompt(stored, first)).toBe(true);
+		expect(resumed.bodies.join("")).not.toContain("system-prompt-change");
+		expect(continuesCachedPrompt(first, next)).toBe(true);
+	}, 60_000);
+
+	it("tells the whole prompt when one section of the appended text changed", async () => {
+		const dir = tempDir();
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const live = await runProcess(
+			dir,
+			{ agentsMd: "Build with make.", appendSystemPrompt: roleAndRules("Run the parser tests before each commit.") },
+			undefined,
+			send("first"),
+		);
+		const resumed = await runProcess(
+			dir,
+			{ agentsMd: "Build with make.", appendSystemPrompt: roleAndRules("Run the parser tests after each commit.") },
+			live.sessionFile,
+			send("second"),
+		);
+
+		const [stored] = live.requests;
+		const [first] = resumed.requests;
+		if (!stored || !first) throw new Error("Expected both processes' requests");
+		expect(withoutCacheControl(first.system)).toBe(withoutCacheControl(stored.system));
+		const notices = promptChangeNotices(first);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain("# Rules\nRun the parser tests after each commit.");
+		expect(notices[0]).not.toContain("Run the parser tests before each commit.");
+		expect(notices[0]).toContain(ROLE);
+		expect(notices[0]).toContain("Build with make.");
+	}, 60_000);
+
+	it("tells a file set back before a later restart with the prompt that holds it again", async () => {
+		const dir = tempDir();
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const original = { agentsMd: "Build with make.", appendSystemPrompt: ROLE };
+		const live = await runProcess(dir, original, undefined, send("first"));
+		const changed = await runProcess(
+			dir,
+			{ agentsMd: "Build with ninja.", appendSystemPrompt: ROLE },
+			live.sessionFile,
+			send("second"),
+		);
+		const reverted = await runProcess(dir, original, live.sessionFile, send("third", "fourth"));
+
+		const [told] = changed.requests;
+		const [third, fourth] = reverted.requests;
+		if (!told || !third || !fourth) throw new Error("Expected the three processes' requests");
+		const [changedNotice] = promptChangeNotices(told);
+		expect(changedNotice).toContain("Build with ninja.");
+		const notices = promptChangeNotices(third);
+		expect(notices).toHaveLength(2);
+		expect(notices[0]).toBe(changedNotice);
+		expect(notices[1]).toContain(dir.join("AGENTS.md"));
+		expect(notices[1]).toContain("Build with make.");
+		expect(notices[1]).not.toContain("Build with ninja.");
+		expect(continuesCachedPrompt(told, third)).toBe(true);
+		expect(promptChangeNotices(fourth)).toEqual(notices);
+	}, 60_000);
+
+	it("tells nothing new once a fold puts the changed file in the system prompt", async () => {
+		const dir = tempDir();
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const live = await runProcess(
+			dir,
+			{ agentsMd: "Build with make.", appendSystemPrompt: ROLE },
+			undefined,
+			send("first"),
+		);
+		const resumed = await runProcess(
+			dir,
+			{ agentsMd: "Build with ninja.", appendSystemPrompt: ROLE },
+			live.sessionFile,
+			async session => {
+				await session.prompt("while the entry lives");
+				// Past the one-hour entry's life: the next request folds the live prompt.
+				vi.spyOn(Date, "now").mockImplementation(() => realNow() + 2 * HOUR_MS);
+				await session.prompt("after the entry lapsed");
+			},
+		);
+
+		const [kept, folded] = resumed.requests;
+		if (!kept || !folded) throw new Error("Expected both requests");
+		expect(promptChangeNotices(kept)).toHaveLength(1);
+		const system = withoutCacheControl(folded.system);
+		expect(system).toContain("Build with ninja.");
+		expect(system).not.toContain("Build with make.");
+		// The history keeps the notice, which agrees with the new system prompt: nothing more is told.
+		expect(promptChangeNotices(folded)).toEqual(promptChangeNotices(kept));
+	}, 60_000);
+
+	it("tells a held settings change in the next request, and once", async () => {
+		const dir = tempDir();
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const run = await runProcess(
+			dir,
+			{ agentsMd: "Build with make.", appendSystemPrompt: ROLE },
+			undefined,
+			async (session, settings) => {
+				await session.prompt("first");
+				cfgPersonality.set(settings, "pragmatic");
+				await session.proposeHeadRefresh();
+				expect(session.headChangeHeld).toBe(true);
+				await session.prompt("second");
+				await session.prompt("third");
+			},
+		);
+
+		const [first, second, third] = run.requests;
+		if (!first || !second || !third) throw new Error("Expected three requests");
+		// Precondition: the change is held for the warm cache entry.
+		expect(withoutCacheControl(second.system)).toBe(withoutCacheControl(first.system));
+		expect(withoutCacheControl(first.system)).not.toContain(PRAGMATIC);
+		expect(promptChangeNotices(first)).toEqual([]);
+		const notices = promptChangeNotices(second);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain(PRAGMATIC);
+		expect(notices[0]).toContain(ROLE);
+		// Told once.
+		expect(promptChangeNotices(third)).toEqual(notices);
+	}, 60_000);
+});

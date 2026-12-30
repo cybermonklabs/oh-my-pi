@@ -97,6 +97,7 @@ exports[`settings-change / claude-opus-5-5 1`] = `
         "user",
         "assistant",
         "user",
+        "user",
       ],
       "request": {
         "context_management": {
@@ -125,15 +126,24 @@ exports[`settings-change / claude-opus-5-5 1`] = `
           {
             "content": [
               {
-                "cache_control": {
-                  "ttl": "1h",
-                  "type": "ephemeral",
-                },
                 "text": "seen 1",
                 "type": "text",
               },
             ],
             "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "sha256:8ffdf1f2be484028 (12160 chars)",
+                "type": "text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -210,6 +220,7 @@ exports[`settings-change / claude-opus-5-5 1`] = `
         "user",
         "assistant",
         "user",
+        "user",
         "assistant",
         "user",
       ],
@@ -245,6 +256,15 @@ exports[`settings-change / claude-opus-5-5 1`] = `
               },
             ],
             "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:8ffdf1f2be484028 (12160 chars)",
+                "type": "text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -343,6 +363,7 @@ exports[`settings-change / claude-opus-5-5 1`] = `
         "user",
         "assistant",
         "user",
+        "user",
         "assistant",
         "user",
         "assistant",
@@ -380,6 +401,15 @@ exports[`settings-change / claude-opus-5-5 1`] = `
               },
             ],
             "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:8ffdf1f2be484028 (12160 chars)",
+                "type": "text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -655,6 +685,7 @@ exports[`settings-change / gpt-6.1-sol 1`] = `
         "user",
         "message/assistant",
         "user",
+        "user",
       ],
       "request": {
         "include": [
@@ -683,6 +714,15 @@ exports[`settings-change / gpt-6.1-sol 1`] = `
             ],
             "role": "assistant",
             "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:152650e2899c16db (12153 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -730,6 +770,7 @@ exports[`settings-change / gpt-6.1-sol 1`] = `
         "user",
         "message/assistant",
         "user",
+        "user",
         "message/assistant",
         "user",
       ],
@@ -760,6 +801,15 @@ exports[`settings-change / gpt-6.1-sol 1`] = `
             ],
             "role": "assistant",
             "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:152650e2899c16db (12153 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -826,6 +876,7 @@ exports[`settings-change / gpt-6.1-sol 1`] = `
         "user",
         "message/assistant",
         "user",
+        "user",
         "message/assistant",
         "user",
         "message/assistant",
@@ -858,6 +909,15 @@ exports[`settings-change / gpt-6.1-sol 1`] = `
             ],
             "role": "assistant",
             "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:152650e2899c16db (12153 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -1182,6 +1242,7 @@ exports[`forced-rebuild replaceSkills / claude-opus-5-5 1`] = `
         "assistant",
         "user",
         "user",
+        "user",
       ],
       "request": {
         "context_management": {
@@ -1215,6 +1276,15 @@ exports[`forced-rebuild replaceSkills / claude-opus-5-5 1`] = `
               },
             ],
             "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:9f9ac2ef2e98f175 (11554 chars)",
+                "type": "text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -1305,6 +1375,7 @@ exports[`forced-rebuild replaceSkills / claude-opus-5-5 1`] = `
         "assistant",
         "user",
         "user",
+        "user",
         "assistant",
         "user",
       ],
@@ -1340,6 +1411,15 @@ exports[`forced-rebuild replaceSkills / claude-opus-5-5 1`] = `
               },
             ],
             "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:9f9ac2ef2e98f175 (11554 chars)",
+                "type": "text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -1607,6 +1687,7 @@ exports[`forced-rebuild replaceSkills / gpt-6.1-sol 1`] = `
         "message/assistant",
         "user",
         "user",
+        "user",
       ],
       "request": {
         "include": [
@@ -1635,6 +1716,15 @@ exports[`forced-rebuild replaceSkills / gpt-6.1-sol 1`] = `
             ],
             "role": "assistant",
             "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:007b74912f6e0e10 (11547 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -1692,6 +1782,7 @@ exports[`forced-rebuild replaceSkills / gpt-6.1-sol 1`] = `
         "message/assistant",
         "user",
         "user",
+        "user",
         "message/assistant",
         "user",
       ],
@@ -1722,6 +1813,15 @@ exports[`forced-rebuild replaceSkills / gpt-6.1-sol 1`] = `
             ],
             "role": "assistant",
             "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:007b74912f6e0e10 (11547 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -2035,6 +2135,7 @@ exports[`forced-rebuild /add-dir / claude-opus-5-5 1`] = `
         "user",
         "assistant",
         "user",
+        "user",
       ],
       "request": {
         "context_management": {
@@ -2063,15 +2164,24 @@ exports[`forced-rebuild /add-dir / claude-opus-5-5 1`] = `
           {
             "content": [
               {
-                "cache_control": {
-                  "ttl": "1h",
-                  "type": "ephemeral",
-                },
                 "text": "seen 1",
                 "type": "text",
               },
             ],
             "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "sha256:f8080fc5482babe3 (11643 chars)",
+                "type": "text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -2148,6 +2258,7 @@ exports[`forced-rebuild /add-dir / claude-opus-5-5 1`] = `
         "user",
         "assistant",
         "user",
+        "user",
         "assistant",
         "user",
       ],
@@ -2183,6 +2294,15 @@ exports[`forced-rebuild /add-dir / claude-opus-5-5 1`] = `
               },
             ],
             "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:f8080fc5482babe3 (11643 chars)",
+                "type": "text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -2440,6 +2560,7 @@ exports[`forced-rebuild /add-dir / gpt-6.1-sol 1`] = `
         "user",
         "message/assistant",
         "user",
+        "user",
       ],
       "request": {
         "include": [
@@ -2468,6 +2589,15 @@ exports[`forced-rebuild /add-dir / gpt-6.1-sol 1`] = `
             ],
             "role": "assistant",
             "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:307cef5432147df0 (11636 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -2515,6 +2645,7 @@ exports[`forced-rebuild /add-dir / gpt-6.1-sol 1`] = `
         "user",
         "message/assistant",
         "user",
+        "user",
         "message/assistant",
         "user",
       ],
@@ -2545,6 +2676,15 @@ exports[`forced-rebuild /add-dir / gpt-6.1-sol 1`] = `
             ],
             "role": "assistant",
             "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:307cef5432147df0 (11636 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -3665,6 +3805,7 @@ exports[`model-switch Opus and GPT-6.2 / gpt-6.2-sol gateway 1`] = `
         "user",
         "assistant",
         "user",
+        "user",
       ],
       "request": {
         "context_management": {
@@ -3711,15 +3852,24 @@ exports[`model-switch Opus and GPT-6.2 / gpt-6.2-sol gateway 1`] = `
           {
             "content": [
               {
-                "cache_control": {
-                  "ttl": "1h",
-                  "type": "ephemeral",
-                },
                 "text": "seen 2",
                 "type": "text",
               },
             ],
             "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "sha256:8ffdf1f2be484028 (12160 chars)",
+                "type": "text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -3992,6 +4142,7 @@ exports[`model-switch Opus and GPT-6.2 / gpt-6.2-sol api.openai.com 1`] = `
         "user",
         "assistant",
         "user",
+        "user",
       ],
       "request": {
         "context_management": {
@@ -4038,15 +4189,24 @@ exports[`model-switch Opus and GPT-6.2 / gpt-6.2-sol api.openai.com 1`] = `
           {
             "content": [
               {
-                "cache_control": {
-                  "ttl": "1h",
-                  "type": "ephemeral",
-                },
                 "text": "seen 2",
                 "type": "text",
               },
             ],
             "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "sha256:8ffdf1f2be484028 (12160 chars)",
+                "type": "text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -4343,7 +4503,9 @@ exports[`model-switch Opus and GPT-6.2 / claude-opus-5-5 1`] = `
         "user",
         "assistant",
         "user",
+        "user",
         "assistant",
+        "user",
         "user",
       ],
       "request": {
@@ -4400,6 +4562,15 @@ exports[`model-switch Opus and GPT-6.2 / claude-opus-5-5 1`] = `
           {
             "content": [
               {
+                "text": "sha256:07f0039ea5596db5 (12153 chars)",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
                 "text": "Third model stint, with new instructions.",
                 "type": "text",
               },
@@ -4409,15 +4580,24 @@ exports[`model-switch Opus and GPT-6.2 / claude-opus-5-5 1`] = `
           {
             "content": [
               {
-                "cache_control": {
-                  "ttl": "1h",
-                  "type": "ephemeral",
-                },
                 "text": "seen 3",
                 "type": "text",
               },
             ],
             "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "sha256:8ffdf1f2be484028 (12160 chars)",
+                "type": "text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -4767,6 +4947,7 @@ exports[`model-switch Opus and GPT-6.2 / gpt-6.1-sol 1`] = `
         "user",
         "assistant",
         "user",
+        "user",
       ],
       "request": {
         "context_management": {
@@ -4813,15 +4994,24 @@ exports[`model-switch Opus and GPT-6.2 / gpt-6.1-sol 1`] = `
           {
             "content": [
               {
-                "cache_control": {
-                  "ttl": "1h",
-                  "type": "ephemeral",
-                },
                 "text": "seen 2",
                 "type": "text",
               },
             ],
             "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "sha256:8ffdf1f2be484028 (12160 chars)",
+                "type": "text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -4900,7 +5090,9 @@ exports[`model-switch Opus and GPT-6.2 / gpt-6.1-sol 1`] = `
         "user",
         "message/assistant",
         "user",
+        "user",
         "message/assistant",
+        "user",
         "user",
       ],
       "request": {
@@ -4955,6 +5147,15 @@ exports[`model-switch Opus and GPT-6.2 / gpt-6.1-sol 1`] = `
           {
             "content": [
               {
+                "text": "sha256:8ffdf1f2be484028 (12160 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
                 "text": "Third model stint, with new instructions.",
                 "type": "input_text",
               },
@@ -4972,6 +5173,15 @@ exports[`model-switch Opus and GPT-6.2 / gpt-6.1-sol 1`] = `
             "role": "assistant",
             "status": "completed",
             "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:152650e2899c16db (12153 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -5264,6 +5474,7 @@ exports[`model-switch retry.fallbackChains / gpt-6.2-sol gateway 1`] = `
         "user",
         "message/assistant",
         "user",
+        "user",
       ],
       "request": {
         "include": [
@@ -5294,6 +5505,15 @@ exports[`model-switch retry.fallbackChains / gpt-6.2-sol gateway 1`] = `
             "role": "assistant",
             "status": "completed",
             "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:07f0039ea5596db5 (12153 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -5492,6 +5712,7 @@ exports[`model-switch retry.fallbackChains / gpt-6.2-sol api.openai.com 1`] = `
         "user",
         "message/assistant",
         "user",
+        "user",
       ],
       "request": {
         "include": [
@@ -5539,6 +5760,15 @@ exports[`model-switch retry.fallbackChains / gpt-6.2-sol api.openai.com 1`] = `
             "role": "assistant",
             "status": "completed",
             "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:07f0039ea5596db5 (12153 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -5825,6 +6055,7 @@ exports[`model-switch retry.fallbackChains / claude-opus-5-5 1`] = `
         "user",
         "assistant",
         "user",
+        "user",
       ],
       "request": {
         "context_management": {
@@ -5853,15 +6084,24 @@ exports[`model-switch retry.fallbackChains / claude-opus-5-5 1`] = `
           {
             "content": [
               {
-                "cache_control": {
-                  "ttl": "1h",
-                  "type": "ephemeral",
-                },
                 "text": "seen 1",
                 "type": "text",
               },
             ],
             "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "sha256:8ffdf1f2be484028 (12160 chars)",
+                "type": "text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -5938,6 +6178,7 @@ exports[`model-switch retry.fallbackChains / claude-opus-5-5 1`] = `
         "user",
         "message/assistant",
         "user",
+        "user",
       ],
       "request": {
         "include": [
@@ -5968,6 +6209,15 @@ exports[`model-switch retry.fallbackChains / claude-opus-5-5 1`] = `
             "role": "assistant",
             "status": "completed",
             "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:8ffdf1f2be484028 (12160 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -6015,6 +6265,7 @@ exports[`model-switch retry.fallbackChains / claude-opus-5-5 1`] = `
         "user",
         "assistant",
         "user",
+        "user",
         "assistant",
         "user",
       ],
@@ -6050,6 +6301,15 @@ exports[`model-switch retry.fallbackChains / claude-opus-5-5 1`] = `
               },
             ],
             "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:8ffdf1f2be484028 (12160 chars)",
+                "type": "text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -6447,6 +6707,7 @@ exports[`model-switch retry.fallbackChains / gpt-6.1-sol 1`] = `
         "user",
         "message/assistant",
         "user",
+        "user",
       ],
       "request": {
         "include": [
@@ -6475,6 +6736,15 @@ exports[`model-switch retry.fallbackChains / gpt-6.1-sol 1`] = `
             ],
             "role": "assistant",
             "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:152650e2899c16db (12153 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -6522,6 +6792,7 @@ exports[`model-switch retry.fallbackChains / gpt-6.1-sol 1`] = `
         "user",
         "message/assistant",
         "user",
+        "user",
         "message/assistant",
         "user",
       ],
@@ -6552,6 +6823,15 @@ exports[`model-switch retry.fallbackChains / gpt-6.1-sol 1`] = `
             ],
             "role": "assistant",
             "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:152650e2899c16db (12153 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -10804,6 +11084,7 @@ exports[`notice-kinds instruction-section-notice / claude-opus-5-5 1`] = `
         "user",
         "assistant",
         "user",
+        "user",
       ],
       "request": {
         "context_management": {
@@ -10832,15 +11113,24 @@ exports[`notice-kinds instruction-section-notice / claude-opus-5-5 1`] = `
           {
             "content": [
               {
-                "cache_control": {
-                  "ttl": "1h",
-                  "type": "ephemeral",
-                },
                 "text": "seen 1",
                 "type": "text",
               },
             ],
             "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "sha256:08e0803ecf0d3cc5 (12864 chars)",
+                "type": "text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -11168,6 +11458,7 @@ exports[`notice-kinds instruction-section-notice / gpt-6.1-sol 1`] = `
         "user",
         "message/assistant",
         "user",
+        "user",
       ],
       "request": {
         "include": [
@@ -11196,6 +11487,15 @@ exports[`notice-kinds instruction-section-notice / gpt-6.1-sol 1`] = `
             ],
             "role": "assistant",
             "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:54f73c14ae687097 (13358 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -14450,6 +14750,7 @@ exports[`notice-kinds skill-notice / claude-opus-5-5 1`] = `
         "assistant",
         "user",
         "user",
+        "user",
       ],
       "request": {
         "context_management": {
@@ -14483,6 +14784,15 @@ exports[`notice-kinds skill-notice / claude-opus-5-5 1`] = `
               },
             ],
             "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:c333ceb219f5f144 (13036 chars)",
+                "type": "text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -14824,6 +15134,7 @@ exports[`notice-kinds skill-notice / gpt-6.1-sol 1`] = `
         "message/assistant",
         "user",
         "user",
+        "user",
       ],
       "request": {
         "include": [
@@ -14852,6 +15163,15 @@ exports[`notice-kinds skill-notice / gpt-6.1-sol 1`] = `
             ],
             "role": "assistant",
             "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:2d3b33a75f77bb37 (13530 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -15190,6 +15510,7 @@ exports[`notice-kinds settings-notice / claude-opus-5-5 1`] = `
         "user",
         "assistant",
         "user",
+        "user",
       ],
       "request": {
         "context_management": {
@@ -15218,15 +15539,24 @@ exports[`notice-kinds settings-notice / claude-opus-5-5 1`] = `
           {
             "content": [
               {
-                "cache_control": {
-                  "ttl": "1h",
-                  "type": "ephemeral",
-                },
                 "text": "seen 1",
                 "type": "text",
               },
             ],
             "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "sha256:eef34b15c7566672 (13647 chars)",
+                "type": "text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -15554,6 +15884,7 @@ exports[`notice-kinds settings-notice / gpt-6.1-sol 1`] = `
         "user",
         "message/assistant",
         "user",
+        "user",
       ],
       "request": {
         "include": [
@@ -15582,6 +15913,15 @@ exports[`notice-kinds settings-notice / gpt-6.1-sol 1`] = `
             ],
             "role": "assistant",
             "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:812f723ae950598a (14141 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [

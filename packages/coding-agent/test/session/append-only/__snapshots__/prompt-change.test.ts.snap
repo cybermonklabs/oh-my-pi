@@ -3291,6 +3291,7 @@ exports[`fx2-lapse-release / claude-opus-5-5 1`] = `
         "user",
         "assistant",
         "user",
+        "user",
       ],
       "request": {
         "context_management": {
@@ -3319,15 +3320,24 @@ exports[`fx2-lapse-release / claude-opus-5-5 1`] = `
           {
             "content": [
               {
-                "cache_control": {
-                  "ttl": "1h",
-                  "type": "ephemeral",
-                },
                 "text": "seen 1",
                 "type": "text",
               },
             ],
             "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "sha256:b90b1ed5eab82335 (11398 chars)",
+                "type": "text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -3404,6 +3414,7 @@ exports[`fx2-lapse-release / claude-opus-5-5 1`] = `
         "user",
         "assistant",
         "user",
+        "user",
         "assistant",
         "user",
       ],
@@ -3439,6 +3450,15 @@ exports[`fx2-lapse-release / claude-opus-5-5 1`] = `
               },
             ],
             "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:b90b1ed5eab82335 (11398 chars)",
+                "type": "text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -3696,6 +3716,7 @@ exports[`fx2-lapse-release / gpt-6.1-sol 1`] = `
         "user",
         "message/assistant",
         "user",
+        "user",
       ],
       "request": {
         "include": [
@@ -3724,6 +3745,15 @@ exports[`fx2-lapse-release / gpt-6.1-sol 1`] = `
             ],
             "role": "assistant",
             "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:786c4b7ee92fcccf (11391 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -3771,6 +3801,7 @@ exports[`fx2-lapse-release / gpt-6.1-sol 1`] = `
         "user",
         "message/assistant",
         "user",
+        "user",
         "message/assistant",
         "user",
       ],
@@ -3801,6 +3832,15 @@ exports[`fx2-lapse-release / gpt-6.1-sol 1`] = `
             ],
             "role": "assistant",
             "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:786c4b7ee92fcccf (11391 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -4105,6 +4145,7 @@ exports[`fx2-released-notices / claude-opus-5-5 1`] = `
         "user",
         "assistant",
         "user",
+        "user",
       ],
       "request": {
         "context_management": {
@@ -4133,15 +4174,24 @@ exports[`fx2-released-notices / claude-opus-5-5 1`] = `
           {
             "content": [
               {
-                "cache_control": {
-                  "ttl": "1h",
-                  "type": "ephemeral",
-                },
                 "text": "seen 1",
                 "type": "text",
               },
             ],
             "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "sha256:b90b1ed5eab82335 (11398 chars)",
+                "type": "text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -4218,6 +4268,7 @@ exports[`fx2-released-notices / claude-opus-5-5 1`] = `
         "user",
         "assistant",
         "user",
+        "user",
         "assistant",
         "user",
       ],
@@ -4253,6 +4304,15 @@ exports[`fx2-released-notices / claude-opus-5-5 1`] = `
               },
             ],
             "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:b90b1ed5eab82335 (11398 chars)",
+                "type": "text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -4510,6 +4570,7 @@ exports[`fx2-released-notices / gpt-6.1-sol 1`] = `
         "user",
         "message/assistant",
         "user",
+        "user",
       ],
       "request": {
         "include": [
@@ -4538,6 +4599,15 @@ exports[`fx2-released-notices / gpt-6.1-sol 1`] = `
             ],
             "role": "assistant",
             "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:786c4b7ee92fcccf (11391 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -4585,6 +4655,7 @@ exports[`fx2-released-notices / gpt-6.1-sol 1`] = `
         "user",
         "message/assistant",
         "user",
+        "user",
         "message/assistant",
         "user",
       ],
@@ -4615,6 +4686,15 @@ exports[`fx2-released-notices / gpt-6.1-sol 1`] = `
             ],
             "role": "assistant",
             "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:786c4b7ee92fcccf (11391 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -4919,6 +4999,7 @@ exports[`fx2-one-message / claude-opus-5-5 1`] = `
         "user",
         "assistant",
         "user",
+        "user",
       ],
       "request": {
         "context_management": {
@@ -4947,15 +5028,24 @@ exports[`fx2-one-message / claude-opus-5-5 1`] = `
           {
             "content": [
               {
-                "cache_control": {
-                  "ttl": "1h",
-                  "type": "ephemeral",
-                },
                 "text": "seen 1",
                 "type": "text",
               },
             ],
             "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "sha256:b90b1ed5eab82335 (11398 chars)",
+                "type": "text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
@@ -5191,6 +5281,7 @@ exports[`fx2-one-message / gpt-6.1-sol 1`] = `
         "user",
         "message/assistant",
         "user",
+        "user",
       ],
       "request": {
         "include": [
@@ -5219,6 +5310,15 @@ exports[`fx2-one-message / gpt-6.1-sol 1`] = `
             ],
             "role": "assistant",
             "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:786c4b7ee92fcccf (11391 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
           },
           {
             "content": [
