@@ -11,6 +11,7 @@
 ### Fixed
 
 - Fixed a background command whose redirection open waits (`cmd < fifo &` in the bash shell) holding the shell's other pipes, and descriptors its own redirections close, until the open finished; a bad redirection after that open no longer leaves the FIFO's reader waiting forever.
+- The Linux GNU native addon no longer requires `libm.so.6` for the `exp2f` and `log2f` calls in its audio and image dependencies, so the release build no longer rejects it.
 
 ## [19.9.0] - 2026-12-29
 

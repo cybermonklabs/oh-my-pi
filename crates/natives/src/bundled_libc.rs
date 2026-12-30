@@ -39,6 +39,7 @@ c_math! {
 	cosh(x: f64) -> f64;
 	exp(x: f64) -> f64;
 	exp2(x: f64) -> f64;
+	exp2f(x: f32) -> f32;
 	expf(x: f32) -> f32;
 	expm1(x: f64) -> f64;
 	hypot(x: f64, y: f64) -> f64;
@@ -48,6 +49,7 @@ c_math! {
 	log10f(x: f32) -> f32;
 	log1p(x: f64) -> f64;
 	log2(x: f64) -> f64;
+	log2f(x: f32) -> f32;
 	logf(x: f32) -> f32;
 	pow(x: f64, y: f64) -> f64;
 	powf(x: f32, y: f32) -> f32;
