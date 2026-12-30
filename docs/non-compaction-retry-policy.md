@@ -137,6 +137,7 @@ Flow (`#handleRetryableError`):
 - max delay exceeded path
 - classifier refusal or hard error with no fallback model applied
 - a later error settles without retry or compaction continuation
+- omp itself cuts the retried reply off, for example after a failed edit preview (emits `"Retry cancelled"`); a stream-rule interrupt keeps the chain open and goes on with it
 - the scheduled retry's run ends without a reply: a gate such as the cost cap stopped it before its request, or the run's deadline (`--max-time`) passed during the backoff (emits `auto_retry_end { success: false }`, or `"Retry cancelled"` after `abortRetry()`). A reply that ended since the attempt began owns the chain's end instead, even when it settles after its run.
 
 The retry promise resolves and clears whenever the chain ends.

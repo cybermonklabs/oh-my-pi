@@ -7880,7 +7880,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// continuations — except TTSR self-repair, which already scheduled a
 			// hidden retry while #ttsrAbortPending is still true.
 			if (msg.stopReason === "aborted") {
-				this.#recovery.resolveRetry();
+				// A stream-rule interrupt goes on with the turn, and its retry with it.
+				if (ttsrAbortPendingAtAgentEnd) this.#recovery.resolveRetry();
+				else await this.#recovery.endCutOffRetry();
 				this.#recovery.resetPreciseCorrectionCount();
 				this.#resetSessionStopContinuationState();
 				endLoop(ttsrAbortPendingAtAgentEnd ? { continuing: true } : undefined);

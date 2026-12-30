@@ -370,6 +370,31 @@ describe("AgentSession retry recovery", () => {
 		},
 	);
 
+	it("ends a retry whose reply omp itself cuts off, so the next prompt starts with a whole budget", async () => {
+		const cutOff: MockResponse = { content: ["partial"], stopReason: "aborted", errorMessage: "Edit preview failed" };
+		const { session, retryEndEvents, prompt } = start({
+			mock: {
+				responses: [
+					{ throw: RETRIABLE_SERVER_ERROR },
+					cutOff,
+					{ throw: RETRIABLE_SERVER_ERROR },
+					{ content: ["recovered"] },
+				],
+			},
+		});
+		const attempts: number[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") attempts.push(event.attempt);
+		});
+		await prompt("Prompt whose retried reply is cut off");
+		expect(retryEndEvents.splice(0)).toEqual([
+			expect.objectContaining({ attempt: 1, success: false, finalError: "Retry cancelled" }),
+		]);
+		await prompt("Next prompt");
+		expect(attempts).toEqual([1, 1]);
+		expect(retryEndEvents).toEqual([expect.objectContaining({ attempt: 1, success: true })]);
+	});
+
 	it("ends a retry cancelled during its start notification without waiting or retrying", async () => {
 		const { session, mock, retryEndEvents, schedulerWait } = start({
 			mock: { responses: [{ throw: RETRIABLE_SERVER_ERROR }, { content: ["must not be requested"] }] },

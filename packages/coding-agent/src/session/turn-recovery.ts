@@ -1468,6 +1468,15 @@ export class TurnRecovery {
 	}
 
 	/**
+	 * Ends the retry saga whose retried reply was cut off. A cut-off reply answers nothing, and nothing else closes the
+	 * saga: the announced retry would get no `auto_retry_end`, and the next turn would start with its attempts spent.
+	 */
+	async endCutOffRetry(): Promise<void> {
+		if (this.#retryAttempt === 0) this.resolveRetry();
+		else await this.#endCancelledRetry({ detachExtensions: this.#host.abortInProgress() });
+	}
+
+	/**
 	 * Ends a retry saga: records its outcome in the session (the reworded text of a
 	 * stored failure, the terminal empty error turn, the annotations on the attempts
 	 * it retried), publishes `auto_retry_end`, then resolves `retryPromise`. The close
