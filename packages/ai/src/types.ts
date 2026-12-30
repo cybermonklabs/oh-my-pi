@@ -1811,6 +1811,11 @@ export interface DeveloperMessage {
 	 * `additional_tools` input item (see {@link ResponsesToolControls}); never stored.
 	 */
 	additionalTools?: Tool[];
+	/**
+	 * The message tells the model its whole system prompt after a change the request's leading system prompt does not
+	 * show. A model that reads its input append-only takes it as a system-role item where it was told.
+	 */
+	promptChange?: boolean;
 	timestamp: number; // Unix timestamp in milliseconds
 }
 
