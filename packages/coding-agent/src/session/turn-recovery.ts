@@ -3736,7 +3736,11 @@ export class TurnRecovery {
 			latestAssistant !== undefined &&
 			serving.provider === latestAssistant.provider &&
 			serving.id === latestAssistant.model;
-		const refusalKeepsCredit = (): boolean => options.refusalWalk && creditTargets.length > 0 && creditLive();
+		// The credit holds the other Claude models back only while one of its targets can serve now.
+		let creditTargetServes = false;
+		const refusalKeepsCredit = (): boolean => creditTargetServes && creditLive();
+		const excluded = (candidate: RouteCandidate): boolean =>
+			formatModelStringWithRouting(candidate.model) === failedRoute || request.excludes?.(candidate) === true;
 		// Anthropic signatures and redacted blocks are model-bound, while the latest
 		// assistant response must remain byte-identical: a same-provider model switch
 		// satisfies neither constraint, and a cross-provider candidate's message
@@ -3764,14 +3768,20 @@ export class TurnRecovery {
 		const controller = this.#armRetryWait();
 		let answer: RouteAnswer<RouteCandidate>;
 		try {
+			if (options.refusalWalk && creditLive()) {
+				const redeemer = await router.choose({
+					...request,
+					candidates,
+					excludes: candidate => !canRedeem(candidate.model) || excluded(candidate),
+					signal: controller.signal,
+				});
+				creditTargetServes = redeemer.kind === "model";
+			}
 			answer = await router.choose({
 				...request,
 				candidates,
 				throwOnKeyError: true,
-				excludes: candidate =>
-					formatModelStringWithRouting(candidate.model) === failedRoute ||
-					request.excludes?.(candidate) === true ||
-					held(candidate.model),
+				excludes: candidate => excluded(candidate) || held(candidate.model),
 				signal: controller.signal,
 			});
 		} finally {

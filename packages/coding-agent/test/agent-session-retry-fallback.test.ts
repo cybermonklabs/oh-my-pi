@@ -2903,6 +2903,49 @@ describe("AgentSession retry fallback", () => {
 		},
 	);
 
+	describe("a refusal with fallback credit", () => {
+		const FABLE = "anthropic/claude-fable-5";
+		const TARGET = "anthropic/claude-opus-4-8";
+		/** A Claude model the credit cannot be redeemed on. */
+		const OTHER = "anthropic/claude-opus-5-5";
+
+		it.each([
+			{ target: "can serve", chain: [OTHER, TARGET], server: TARGET },
+			{ target: "cools", chain: [TARGET, OTHER], server: OTHER },
+			{ target: "is not in the chain", chain: [OTHER], server: OTHER },
+		])("moves to $server when its target $target", async ({ target, chain, server }) => {
+			const mock = createMockModel({ provider: "anthropic", id: bundled(FABLE).id });
+			const script: MockResponse[] = [
+				{ content: [{ type: "thinking", thinking: "Signed.", thinkingSignature: "signature" }, "Seeded turn"] },
+				cyberRefusal("Declined.", {
+					fallbackCreditHandle: {
+						token: "fct_test",
+						prefillClaim: true,
+						params: { model: bundled(FABLE).id, messages: [], max_tokens: 1024, stream: true },
+						betas: [],
+						expiresAt: Date.now() + 60_000,
+					},
+				}),
+				{ content: ["Recovered"] },
+			];
+			const { session, agent, requested } = h.fallback({
+				model: FABLE,
+				chains: chain,
+				settings: { "retry.maxRetries": 1 },
+				respond: (model, { context }) => {
+					mock.push(script[requested.length - 1]!);
+					return mock.stream(model, context);
+				},
+			});
+			await turn(session, "Seed signed thinking");
+			restampLastAssistant(agent, bundled(FABLE));
+			if (target === "cools") h.registry.suppressSelector(TARGET, Date.now() + 3_600_000, { cause: "overloaded" });
+			await turn(session, "Recover from the refusal");
+			expect(requested).toEqual([FABLE, FABLE, server]);
+			expect(lastAssistant(session).stopReason).toBe("stop");
+		});
+	});
+
 	it("prunes a classifier refusal from later prompts while reporting it as the settled outcome until the next run", async () => {
 		const declined = "Classifier declined this turn.";
 		const stops: Array<{ requests: number; last?: AssistantMessage }> = [];
