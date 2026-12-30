@@ -24,25 +24,30 @@
  * them sets its own value; a test that gives a child a home of its own and wants omp to use
  * that home's `.omp` removes `OMP_CONFIG_ROOT` and `OMP_DOWNLOAD_ROOT` from the child.
  *
- * A child takes its environment from one of three places, all filled from the environment
+ * A child takes its environment from one of four places, all filled from the environment
  * the process was started with, so the removal, the omp directories and the marker go into
  * each:
  * - The environment of the process itself (`environ`). Native code builds a child's from it:
  *   the shell `Shell.run` uses and the terminal `PtySession` opens copy it when they start.
- *   So does a Worker for a child it spawns, since a Worker never sees this realm or its
- *   `Bun.spawn`. Writing `process.env` leaves it untouched, so this calls the C library.
- * - `process.env`, which reaches the children of `node:child_process` and `Bun.$`, any call
- *   that passes `env: { ...process.env }`, and a Worker's own `process.env`.
+ *   Writing `process.env` leaves it untouched, so this calls the C library.
+ * - `process.env`, which reaches the children of `node:child_process` and `Bun.$`, and any call
+ *   that passes `env: { ...process.env }`.
  * - The environment Bun started with, which a `Bun.spawn` or `Bun.spawnSync` call without
  *   `env` passes, and whose PATH a `Bun.which` call without `PATH` searches; nothing can
  *   change it. For those calls in this realm the default becomes the environment this file
  *   leaves.
+ * - A Worker, a realm of its own. Bun starts one whose call passes no options from the
+ *   environment Bun started with, passing on an assignment to `process.env` but never a
+ *   deletion, and one given options from this realm's `process.env`. Every Worker is given
+ *   options, which preload the defaults of the line above for the Worker's own children
+ *   (`scripts/test-child-env-defaults.ts`).
  * A call that builds its `env` from nothing, or that removes the marker to run a child as
  * production, still decides for itself, and must keep the developer's broker variables,
  * `OTEL_*` collector and home directory from that child: `createProductionChildEnv` in
  * `scripts/test-env.ts` builds that environment.
  */
 import { dlopen, FFIType, ptr } from "bun:ffi";
+import { installChildEnvDefaults } from "./test-child-env-defaults";
 import { createTestChildEnv } from "./test-env";
 
 /**
@@ -117,34 +122,4 @@ for (const [name, value] of Object.entries(testEnv)) {
 	process.env[name] = value;
 }
 // Taken before any test runs: the environment Bun started with, as this file left it.
-const defaultChildEnv: Record<string, string | undefined> = { ...process.env };
-
-interface EnvOption {
-	env?: Record<string, string | undefined>;
-}
-
-function withDefaultChildEnv<T extends EnvOption>(options: T): T {
-	return options.env === undefined ? { ...options, env: defaultChildEnv } : options;
-}
-
-const spawn = Bun.spawn;
-const spawnSync = Bun.spawnSync;
-const which = Bun.which;
-// One implementation cannot restate Bun's overloads, so each wrapper is cast to the type of
-// the function it forwards to: it fills in an omitted `env` (or `PATH`) and passes everything
-// else as is.
-Object.assign(Bun, {
-	spawn: ((command: string[] | (EnvOption & { cmd: string[] }), options?: EnvOption) =>
-		Array.isArray(command)
-			? spawn(command, withDefaultChildEnv(options ?? {}))
-			: spawn(withDefaultChildEnv(command))) as unknown as typeof Bun.spawn,
-	spawnSync: ((command: string[] | (EnvOption & { cmd: string[] }), options?: EnvOption) =>
-		Array.isArray(command)
-			? spawnSync(command, withDefaultChildEnv(options ?? {}))
-			: spawnSync(withDefaultChildEnv(command))) as unknown as typeof Bun.spawnSync,
-	which: ((command: string, options?: { PATH?: string; cwd?: string }) =>
-		which(
-			command,
-			options?.PATH === undefined ? { ...options, PATH: defaultChildEnv.PATH } : options,
-		)) as typeof Bun.which,
-});
+installChildEnvDefaults({ ...process.env });
