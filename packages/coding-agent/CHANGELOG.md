@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- In RPC mode, a long `bash` loop no longer ends omp with exit code `1` (`RPC output spool limit ... exceeded`) while the client reads slowly: a progress update of a tool call that a newer one replaces no longer stays in the output spool. The client still gets the call's last update, its result and every other frame. A host tool or custom tool must send its whole result so far in each update.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes

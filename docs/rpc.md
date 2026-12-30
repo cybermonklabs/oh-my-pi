@@ -81,6 +81,8 @@ Legacy clients may ignore the added ready fields and remain on v1. In v1, an ove
 
 Output goes directly to stdout while the reader keeps up. Under backpressure, the server spills pending bytes to private temporary files and drains them in 64 KiB blocks, preserving frame order. At most **128 MiB** of undelivered output is spooled; a reader that keeps draining is never cut off however much output passes through, because each spool file stops taking appends at 16 MiB and is removed once delivered. A frame that would take the undelivered backlog past the limit is not written: the spool is removed and output fails instead of silently dropping protocol events. While the backlog lasts, consecutive `text_delta`, `thinking_delta`, and `toolcall_delta` updates of the same content block (in the session's `message_update` frames and in `subagent_event` payloads) are merged into one `message_update` whose `delta` is their concatenation and whose `message`/`partial` snapshots are the latest, so the spool does not store a full snapshot per token. Merging never crosses another frame of the same stream or any non-delta frame; updates of different streams (the session's message, each subagent) may arrive reordered relative to each other. The files are also removed when the process shuts down. Output or spool failures are logged, dispose the session, and exit with code `1`.
 
+While output spills, a `tool_execution_update` that the reader has not begun is dropped once a newer update of the same `toolCallId` follows it. `partialResult` is the call's state so far, not an increment, so the newer update stands for the dropped one; an update of a custom or host tool must be such a snapshot too. A call's `tool_execution_start` and `tool_execution_end` end this replacement, also when `set_event_filter` excludes them: the client gets the newest update before the call's end and, for a background job, the newest one after it. The kept updates wait in temporary files of their own and arrive in their place among the other frames, all of which are delivered. An update that a newer one can still replace does not count towards the 128 MiB; once its call starts or ends, it does. A reader that keeps up receives every update.
+
 Clients MUST keep reading stdout, including after closing stdin. Normal EOF and extension-requested shutdown wait for pending output delivery as long as the reader keeps accepting it; once no write completes for **30 seconds**, delivery fails (exit code `1`). The deadline applies only to output delivery at shutdown, not to active output, accepted commands or session disposal.
 
 ### Outbound frame categories (stdout)
@@ -1608,7 +1610,7 @@ If the tool execution is later aborted, RPC mode emits:
 
 ### Inbound updates and completion
 
-Hosts can optionally stream progress:
+Hosts can optionally stream progress. Each `partialResult` replaces the one before it, so send the whole result so far, not an increment:
 
 ```json
 {
