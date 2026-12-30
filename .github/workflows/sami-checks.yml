@@ -160,9 +160,15 @@
 # shape, and one that passed reads UNKNOWN and counts in the unit's passed column (where the
 # platform report's test list holds no test of the platform, the unit's note counts those, and
 # sc-report's results.json names each). A test the platform report's line names as one its list
-# did not select, that no leg report the summary read holds (its leg's download is missing), is
-# kept by that name: one the report read as failed is a failure that reads UNKNOWN, so its row
-# reads UNKNOWN or FAIL, never KNOWN; one it read as passed reads UNKNOWN. A row
+# did not select is weighed against the leg reports the summary read: one that no leg report it
+# read ran (its leg's download is missing, or the legs read hold it only as skipped), and one the
+# line reads as failed in a run no leg report it read holds (they hold only its pass), is kept by
+# that name: one the report read as failed is a failure that reads UNKNOWN, so its row reads
+# UNKNOWN or FAIL, never KNOWN, and the passed column does not count it; one it read as passed
+# reads UNKNOWN. Names of that line the summary cannot read are weighed as a test it cannot read
+# is, and so is a pass the platform report's test list counts and its leg reads otherwise (a
+# failure that reads UNKNOWN): the unit fails beside a failure that reads NEW, and else reads
+# UNKNOWN. A row
 # the run did not select reads NOT RUN, never PASS. The summary step exits 0 when every row that
 # ran passed, 1 when it found a fault (a row failed, a known-failure entry is listed for removal:
 # only when its own test was read and passed, never one that failed or timed out, or is gone from

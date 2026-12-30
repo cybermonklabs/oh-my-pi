@@ -1593,12 +1593,17 @@ def platform_results(pc_dir, commit):
                 bad.append(n)
                 named[n] = n
         # The report's line names each test its list did not select, with what the reports read of
-        # it (pc.py classify). One that no leg report read here holds (its leg's directory is not in
-        # this download, though the report is) is kept by that name: no other leg read here answers
-        # for it. One the reports read as anything but a pass is a failure of the unit that reads
-        # UNKNOWN whatever an entry says (`contradicted`: this reader cannot read its case), so no
-        # known failure beside it makes the unit KNOWN; one they read as passed reads UNKNOWN by name.
-        # A line whose names this reader cannot all read reads UNKNOWN.
+        # it (pc.py classify): one outcome per run of it, from every leg. This reader weighs that
+        # against the leg reports it read, test by test. One that no leg report read here ran (its
+        # leg's directory is not in this download, though the report is, or the legs read here hold
+        # it only as skipped) is kept by that name: no other leg read here answers for it. One the
+        # line reads as failed in a run that no leg report read here holds (the legs read here hold
+        # only its passes: another leg of its partition, or a repeat, is not in this download) is
+        # kept as that failure. Each such failure is a failure of the unit that reads UNKNOWN
+        # whatever an entry says (`contradicted`: this reader cannot read its case), so no known
+        # failure beside it makes the unit KNOWN; a pass held by no leg read here reads UNKNOWN by
+        # name. A line whose names this reader cannot all read is a fact of the unit it could not
+        # read (`unread`).
         said_unselected, unread_names = {}, ""
         m = re.search(r"the reports hold (\d+) tests the list did not select: ", line)
         if m:
@@ -1607,12 +1612,22 @@ def platform_results(pc_dir, commit):
             if len(said_unselected) != int(m.group(1)):
                 unread_names = (f"the report's line says it names {m.group(1)} tests its list did not select, and this "
                                 f"reader reads {len(said_unselected)} names there")
-        unaccounted = [n for n in said_unselected if n not in kinds]
-        unaccounted_failed = []
-        for n in unaccounted:
-            unreadable[n] = (f"{UNPLACED}, the report's line reads it as {said_unselected[n]}, and no leg report read here "
-                             "holds it")
-            if set(said_unselected[n].split("/")) - {"PASS"}:
+        elif UNSELECTED in line:
+            unread_names = "the report's line names tests its list did not select, and this reader reads no count of them there"
+        ran = {n for n, _ in times}
+        unaccounted, unaccounted_failed = [], []
+        for n, s in said_unselected.items():
+            failed = set(s.split("/")) - {"PASS"}
+            if n not in ran:
+                said = (f"{UNPLACED}, the report's line reads it as {s}, and "
+                        + ("the leg reports read here hold it only as skipped" if n in kinds else "no leg report read here holds it"))
+            elif failed and n not in unplaced_failed:
+                said = f"{UNPLACED}, the report's line reads it as {s}, and no leg report read here holds a failure of it"
+            else:
+                continue
+            unaccounted.append(n)
+            unreadable[n] = "; ".join(([unreadable[n]] if n in unreadable else []) + [said])
+            if failed:
                 unaccounted_failed.append(n)
                 bad.append(n)
                 named[n] = n
@@ -1630,16 +1645,23 @@ def platform_results(pc_dir, commit):
         if (status == "PASS" and (bad or not mine)) or (status == "FAIL" and not bad):
             status, note = "UNKNOWN", f"the verdict ({line}) and the report's test list disagree"
         # The report's line names tests its list did not select (pc.py classify); where this reader
-        # did not read every leg report of the platform, it cannot place them either.
-        if UNSELECTED in line and (unread_legs or not legs.get(p)) and status != "UNKNOWN":
-            status, note = "UNKNOWN", (f"{line}; {os.path.basename(__file__)}: the report's line names tests its list did "
-                                       "not select, and " + (f"{unread_legs} of its {len(legs[p])} leg reports were not read"
-                                                             if legs.get(p) else "no leg report of it was found")
-                                       + " here, so this reader cannot place them")
+        # did not read every leg report of the platform, the note says so. Each of those tests is
+        # named above by what the line reads of it, so the unit's verdict is weighed as any other:
+        # a NEW failure it can read fails it (the summary's rule (i)).
+        if UNSELECTED in line and (unread_legs or not legs.get(p)):
+            note = "; ".join([note or line, f"{os.path.basename(__file__)}: the report's line names tests its list did not "
+                              "select, and " + (f"{unread_legs} of its {len(legs[p])} leg reports were not read"
+                                                if legs.get(p) else "no leg report of it was found") + " here"])
         if (unplaced or unaccounted) and status == "PASS":
             status = "UNKNOWN"
-        if unread_names:
-            status, note = "UNKNOWN", "; ".join([note or line, f"{os.path.basename(__file__)}: {unread_names}"])
+        # Names of the line this reader cannot read are a fact of the unit it could not read: a PASS
+        # line is no pass, and the summary weighs a FAIL line as it weighs a test it could not read
+        # (rule (i)): a NEW failure it can read fails the unit, else the unit reads UNKNOWN.
+        unread = [f"{os.path.basename(__file__)}: {unread_names}"] if unread_names else []
+        if unread:
+            note = "; ".join([note or line] + unread)
+            if status == "PASS":
+                status = "UNKNOWN"
         # What the report said of the platform (an UNKNOWN line's reason: a leg with no results, no
         # test list) stays in the note beside what this reader adds to it.
         if unrecorded:
@@ -1671,12 +1693,17 @@ def platform_results(pc_dir, commit):
             bad.append(n)
             named[n] = n
         # The unit's note keeps what it said before: the verdict line when that line counted a
-        # failure (a fault was found beside the contradiction), and the tests no row names.
+        # failure (a fault was found beside the contradiction), and the tests no row names. A PASS
+        # line is no pass beside a contradiction; beside a failure the line counted, the unit is
+        # weighed as any unit beside a test this reader cannot read (the summary's rule (i)): a
+        # NEW failure it can read fails it, else it reads UNKNOWN.
         if contradicted:
             told = (f"{os.path.basename(__file__)}: the platform report's test list counts as passed what its "
                     "JUnit report does not: " + "; ".join(f"{n}: {unreadable[n]}" for n in contradicted))
             kept = ([line] if status == "FAIL" else []) + ([note] if note else [])
-            status, note = "UNKNOWN", "; ".join(kept + [told])
+            note = "; ".join(kept + [told])
+            if status == "PASS":
+                status = "UNKNOWN"
         # Where the report's test list holds no test of the platform (its line says why), this
         # reader places none of the leg's tests: that is one fact, and the tests that passed are
         # counted in the note, not named one by one there (results.json's `unreadable` names
@@ -1689,8 +1716,8 @@ def platform_results(pc_dir, commit):
                 "not: " + "; ".join(f"{n}: {unreadable[n]}" for n in shown)])
         if unaccounted:
             note = "; ".join(([note] if note else []) + [
-                f"{os.path.basename(__file__)}: the report's line names tests its list did not select that no leg report "
-                "read here holds: " + "; ".join(f"{n}: {unreadable[n]}" for n in unaccounted)])
+                f"{os.path.basename(__file__)}: the report's line names tests its list did not select that the leg reports "
+                "read here do not account for: " + "; ".join(f"{n}: {unreadable[n]}" for n in unaccounted)])
         if counted_only:
             note = "; ".join(([note] if note else []) + [
                 f"{os.path.basename(__file__)}: the platform report's test list holds no test of this platform, so this "
@@ -1699,14 +1726,23 @@ def platform_results(pc_dir, commit):
         if status == "UNKNOWN" and build_failure(p):
             note += "; " + build_failure(p)
         # The passed column counts every test a leg's JUnit report read as passed, placed or not
-        # (the note counts the ones it does not name); a test no leg read here holds is in none.
-        res = result(p, unit, "runner", status, exit_code, secs, len(mine) - len(bad) + len(unplaced) + len(unaccounted_failed),
+        # (the note counts the ones it does not name), and no test that is a failure of the unit: a
+        # test no leg read here holds is in none, and a pass whose failure the line reads in a leg not
+        # read here is that failure.
+        passed_count = len(passed_here) - len(contradicted) + len([n for n in unplaced if n not in bad])
+        res = result(p, unit, "runner", status, exit_code, secs, passed_count,
                      len(bad), int(ign.group(1)) if ign else 0, bad, times, note,
                      retries={f: retries[named[f]] for f in bad if retries.get(named[f])},
                      unreadable=dict({f: unreadable[named[f]] for f in bad if unreadable.get(named[f])},
                                      **{n: unreadable[n] for n in unplaced + unaccounted if n not in bad}))
         if contradicted or unplaced_unnamed or unaccounted_failed:
             res["contradicted"] = contradicted + unplaced_unnamed + unaccounted_failed
+        if unread:
+            res["unread"] = unread
+        # The listed tests no leg report read here holds: tests.tsv still says what each did, so a
+        # known-failure entry of one that passed reads "passed", as with its leg.
+        if listed - ran:
+            res["listed_unread"] = sorted(listed - ran)
         out.append(res)
     return out
 
@@ -2769,12 +2805,15 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                     else:
                         r.update(status="PASS", note=f"{len(r['self_skipped'])} test(s) skipped themselves as {r['who']} and passed as {', '.join(others)}")
             # A unit that failed beside a test this reader could not read (a shape no row of the
-            # table names) fails for a failure that reads NEW: a failure it can read outranks the
-            # tests it cannot. A known failure is no fault, so with no failure NEW the unit reads
-            # UNKNOWN, naming each such test; it never reads KNOWN.
-            if r["status"] == "FAIL" and r.get("unreadable") and "NEW" not in [finding_reading(r, key, f) for f in r["failures"]]:
+            # table names), or beside a fact of it this reader could not read (`unread`: names of
+            # the platform report's line it cannot read), fails for a failure that reads NEW: a
+            # failure it can read outranks what it cannot. A known failure is no fault, so with no
+            # failure NEW the unit reads UNKNOWN, naming each; it never reads KNOWN.
+            if r["status"] == "FAIL" and (r.get("unreadable") or r.get("unread")) and \
+                    "NEW" not in [finding_reading(r, key, f) for f in r["failures"]]:
                 r = dict(r, status="UNKNOWN", note="no failure of it reads NEW, beside what this reader could not read: "
-                                                   + "; ".join(unread_said(n, s) for n, s in r["unreadable"].items()))
+                                                   + "; ".join([unread_said(n, s) for n, s in (r.get("unreadable") or {}).items()]
+                                                               + list(r.get("unread") or ())))
             # Known failures make a unit KNOWN only when nothing else is open: a test that skipped
             # itself here, passed as no other user and is not a known skip makes it UNKNOWN.
             if r["status"] == "FAIL" and r["failures"] and all(failure_reason(r, key, f)[0] for f in r["failures"]):
@@ -2822,6 +2861,8 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                 for n, shape in (r.get("unreadable") or {}).items():
                     if n not in r["failures"]:
                         details.append(f"- **{title}** `{r['unit']}` ({r['who']}): `{n}`: UNKNOWN ({unread_said(n, shape)})")
+                for why in r.get("unread") or ():
+                    details.append(f"- **{title}** `{r['unit']}` ({r['who']}): UNKNOWN beside its failures: {why}")
             # A unit that counts its findings (breakdown: the builtins-lint row, thousands of them)
             # lists the first of each kind here; its section below counts them all by lint and file.
             cap = LISTED_PER_KIND if "breakdown" in r else None
@@ -2999,7 +3040,10 @@ def cmd_summary(results_dir, build_dir, known_path=None):
     # "Passed" is read of the test itself: a test the unit could not read (its `unreadable`: a shape
     # no row names, or a test the platform report's list does not hold) did not pass, so its entry
     # stays, whatever else the unit read; nor did a test a failure names with its verdict after the
-    # name (a timeout: `binary::test (TIMEOUT)`), which is that test's own failure.
+    # name (a timeout: `binary::test (TIMEOUT)`), which is that test's own failure. A platform unit's
+    # listed test that no leg report read here holds is in its unit (tests.tsv says what it did); and
+    # beside names the unit could not read (its `unread`), an entry of a test it does not hold stays:
+    # that test may be one of them.
     def entry_results(row, who, unit):
         if unit == "*":
             return [got.get(e) for e in exp if e[0] == row and e[2] == who], "its row"
@@ -3014,7 +3058,9 @@ def cmd_summary(results_dir, build_dir, known_path=None):
         rs, where = entry_results(row, who, unit)
         if not rs or any(r is None or r["status"] == "UNKNOWN" or not_passed(r, test) for r in rs):
             continue
-        names = {n for r in rs for n, _ in r["tests"]}
+        names = {n for r in rs for n, _ in r["tests"]} | {n for r in rs for n in r.get("listed_unread") or ()}
+        if test not in names and any(r.get("unread") for r in rs):
+            continue
         if test in names and why.startswith("flaky: "):
             continue
         stale.append(f"- `{unit}` ({who}) `{test}`: " + ("passed" if test in names else f"no longer in {where}")
@@ -5829,22 +5875,32 @@ def selftest():
         r, _ = platform_run(f"pcf-shapes-{n}", f"FAIL (1 failed: x) run={2 * n} ignored=0", "FAIL", f"0/{n}", many[:n])
         check("a platform unit's note names each of eight shapes no row names" if n == 8 else "  the control: two, each named",
               [i for i in range(1, n + 1) if f"'test wat {i}'" in r["note"]], list(range(1, n + 1)))
-    # A unit whose report counted a failure beside a pass its leg contradicts reads UNKNOWN (the
-    # contradiction), and says that a fault was found: the unit's note keeps the verdict line before
-    # the contradiction, and the summary's first line counts the failures it lists, never "it found
-    # no fault". Red before: the note held the contradiction alone, and the first line said that the
-    # run found no fault. The control: the same report with that pass agreed reads FAIL, exit 1.
-    for case, want in ((flaky_pass, ("UNKNOWN", True, True, sorted([tn, other_n]), True, True, False, 2)),
-                       ("", ("FAIL", False, False, [other_n], True, False, False, 1))):
-        r, (rc, out) = platform_run(f"pcf-fail-beside-contradicted-{bool(case)}", "FAIL (1 failed: y) run=2 ignored=0", "PASS", "1/1",
-                                    [case], other=("FAIL", "0/1", '<failure message="left 1, right 2"/>'))
+    row_is = lambda out: next((v for v in ("UNKNOWN", "FAIL", "KNOWN", "PASS") if f"| macOS: pi-shell, platform checks | **{v}** |" in out), None)
+    # A unit whose report counted a failure beside a pass its leg contradicts is weighed as any unit
+    # beside a test this reader cannot read (rule (i)): a NEW failure it can read fails it, exit 1,
+    # the contradicted test named UNKNOWN; beside known failures alone it reads UNKNOWN, and says
+    # that a fault may be among them: the summary's first line counts the failures it lists, never
+    # "it found no fault". The unit's note keeps the verdict line before the contradiction. Red
+    # before (the first): UNKNOWN, exit 2, while its detail line read the failure NEW. The controls
+    # in the same run: the same beside a known failure alone reads UNKNOWN, exit 2; the same report
+    # with that pass agreed reads FAIL, exit 1.
+    for case, entry, want in (
+            (flaky_pass, "", (True, True, sorted([tn, other_n]), True, True, "FAIL", False, False, 1)),
+            (flaky_pass, f"macos\trunner\tpi-shell\t{other_n}\tthe host lacks a tool\n",
+             (True, True, sorted([tn, other_n]), False, True, "UNKNOWN", True, False, 2)),
+            ("", "", (False, False, [other_n], True, False, "FAIL", False, False, 1))):
+        open(known_file, "w").write(entry + "set-runner\trunner\tpi-shell::zle_pty\tk\tthe host's zsh\n")
+        r, (rc, out) = platform_run(f"pcf-fail-beside-contradicted-{bool(case)}-{bool(entry)}", "FAIL (1 failed: y) run=2 ignored=0",
+                                    "PASS", "1/1", [case], other=("FAIL", "0/1", '<failure message="left 1, right 2"/>'))
         top = next((l for l in out.splitlines() if l.startswith("**Exit ")), "")
-        check("a platform unit's counted failure beside a contradicted pass: UNKNOWN, the note keeps the failure"
-              if case else "  the control: the pass agreed: FAIL",
-              (r["status"], r["note"].startswith("FAIL (1 failed: y) run=2 ignored=0; "),
+        check("a platform unit's counted NEW failure beside a contradicted pass: FAIL, exit 1, the pass named UNKNOWN"
+              if case and not entry else "  the control: the same beside a known failure alone: UNKNOWN, exit 2, "
+              "the first line counts the failures" if case else "  the control: the pass agreed: FAIL",
+              (r["note"].startswith("FAIL (1 failed: y) run=2 ignored=0; "),
                "the platform report's test list counts as passed what its JUnit report does not" in r["note"],
-               sorted(r["failures"]), f"FAILED `{other_n}`: **NEW**" in out, "They list 2 failure(s)" in top,
-               "found no fault" in top, rc), want)
+               sorted(r["failures"]), f"FAILED `{other_n}`: **NEW**" in out,
+               f"FAILED `{tn}`: UNKNOWN (" in out, row_is(out), "They list 2 failure(s)" in top, "found no fault" in top, rc),
+              want)
     # A test the leg's JUnit report holds and tests.tsv does not (the list did not select it) is one
     # this reader cannot place in the report, and the platform checks' line can hide it behind the
     # failure it counted. It is named, and no known failure beside it hides it: with a shape no row
@@ -5860,7 +5916,6 @@ def selftest():
     counted = "FAIL (1 failed: pi-shell transposes) run=2 ignored=0"
     sched = shape_problem("flakyFailure", "test future scheduler result")
     over_ex = f"UNKNOWN (pc.py: a result this reader has no row for: {ex}: {sched}){LEG_COUNTED}{counted}"
-    row_is = lambda out: next((v for v in ("UNKNOWN", "FAIL", "KNOWN", "PASS") if f"| macOS: pi-shell, platform checks | **{v}** |" in out), None)
     open(known_file, "w").write(known_tn)
     r, (rc, out) = platform_run("pcf-unplaced-unnamed", over_ex, "FAIL", "0/1", [plain_fail],
                                 extra=[("unlisted", '<flakyFailure type="test future scheduler result" message="m"/>')])
@@ -5893,12 +5948,29 @@ def selftest():
           (ex in r["failures"], f"{ex}: the platform report's test list does not hold it, and its leg's JUnit report reads it "
            "as ok" in out, row_is(out), rc),
           (False, True, "UNKNOWN", 2))
-    for said, want in ((f" (and the reports hold 1 {UNSELECTED}: pi-shell unlisted (FAIL))", ("UNKNOWN", True, "UNKNOWN", 2)),
-                       ("", ("FAIL", False, "KNOWN", 0))):
-        r, (rc, out) = platform_run(f"pcf-unplaced-no-leg-{bool(said)}", counted + said, "FAIL", "0/1", [plain_fail], leg=False)
-        check("a report line naming tests its list did not select, with no leg report read: UNKNOWN, exit 2" if said
+    # A report line naming tests its list did not select, with no leg report read here: each of them
+    # is named by what the line reads of it (UNKNOWN), and the note says no leg report was found. A
+    # NEW listed failure beside them fails the unit, exit 1, as a NEW failure beside any test this
+    # reader cannot read does (the summary's rule (i)). Red before: the unit read UNKNOWN, exit 2,
+    # while its detail line read the failure NEW. The controls in the same run: beside a known listed
+    # failure the unit reads UNKNOWN, exit 2; the same line naming none reads KNOWN, exit 0.
+    unsel_n = "pi-shell::unlisted"
+    for said, entries, want in (
+            (f" (and the reports hold 1 {UNSELECTED}: pi-shell unlisted (FAIL))", "",
+             ("FAIL", 1, True, True, True)),
+            (f" (and the reports hold 1 {UNSELECTED}: pi-shell unlisted (FAIL))", known_tn,
+             ("UNKNOWN", 2, False, True, True)),
+            ("", known_tn, ("KNOWN", 0, False, False, False))):
+        open(known_file, "w").write(entries or "set-runner\trunner\tpi-shell::zle_pty\tk\tthe host's zsh\n")
+        r, (rc, out) = platform_run(f"pcf-unplaced-no-leg-{bool(said)}-{bool(entries)}", counted + said, "FAIL", "0/1",
+                                    [plain_fail], leg=False)
+        check("a report line naming tests its list did not select, with no leg report read, beside a NEW listed failure: "
+              "FAIL, exit 1, the test it names UNKNOWN" if not entries
+              else "  the control: beside a known listed failure: UNKNOWN, exit 2" if said
               else "  the control: the same line naming none: KNOWN, exit 0",
-              (r["status"], "this reader cannot place them" in r["note"], row_is(out), rc), want)
+              (row_is(out), rc, f"FAILED {t}: **NEW**" in out, f"FAILED `{unsel_n}`: UNKNOWN (" in out,
+               "and no leg report of it was found here" in r["note"]), want)
+    open(known_file, "w").write(known_tn)
     # A report line that reads PASS beside a leg test its list does not hold (a hand-made report:
     # the platform checks read such a leg UNKNOWN) is no pass: the test is not placed. The control:
     # the same PASS line with no such test reads PASS.
@@ -5933,8 +6005,8 @@ def selftest():
     # entry says, so the known failure beside it makes the row UNKNOWN (exit 2), never KNOWN; one
     # they read as passed reads UNKNOWN by name, and the passed column does not count it. Red
     # before: the name was lost, and the row read KNOWN with exit 0. The controls: the same line
-    # beside a leg that holds the failing test reads FAIL, the test NEW, exit 1; a line whose count
-    # of names this reader cannot match reads UNKNOWN.
+    # beside a leg that holds the failing test reads FAIL, the test NEW, exit 1. A line whose count
+    # of names this reader cannot match is a fact of the unit it could not read (rows below).
     said_ex = lambda n, s: f"{counted} (and the reports hold {n} {UNSELECTED}: pi-shell::zle_widgets_pty unlisted ({s}))"
     open(known_file, "w").write(known_tn)
     for held, said, want in ((False, "FAIL", ("FAIL", True, True, True, False, "UNKNOWN", 2)),
@@ -5952,10 +6024,82 @@ def selftest():
            "holds it" in out,
            r["passed"], row_is(out), rc),
           (False, True, 1, "UNKNOWN", 2))
-    r, (rc, out) = platform_run("pcf-said-unselected-count", said_ex(2, "FAIL"), "FAIL", "0/1", [plain_fail],
-                                extra=[("unlisted", plain_fail)])
-    check("  a line that says it names 2 unselected tests and names 1 reads UNKNOWN, exit 2",
-          (r["status"], "this reader reads 1 names there" in r["note"], row_is(out), rc), ("UNKNOWN", True, "UNKNOWN", 2))
+    # A skipped case of the test in a leg read here is no run of it: the line's failure of that test,
+    # from a leg not read here, is kept by name and reads UNKNOWN, exit 2, never KNOWN. Red before:
+    # the skip hid it, the row read KNOWN, exit 0, and the test was in no field. The control in the
+    # same run: with no case of it in the leg read here, the same.
+    for skip, want in ((True, (True, True, True, "UNKNOWN", 2)), (False, (True, True, False, "UNKNOWN", 2))):
+        r, (rc, out) = platform_run(f"pcf-said-unselected-skip-{skip}", said_ex(1, "FAIL"), "FAIL", "0/1", [plain_fail],
+                                    extra=[("unlisted", "<skipped/>")] if skip else ())
+        check("a failure the report's line names as unselected, held here only as a skipped case: kept by name, UNKNOWN, exit 2"
+              if skip else "  the control: the same line with no case of it here: kept by name, UNKNOWN, exit 2",
+              (ex in r["failures"], ex in r.get("contradicted", []),
+               f"{ex}: {UNPLACED}, the report's line reads it as FAIL, and the leg reports read here hold it only as skipped" in out,
+               row_is(out), rc), want)
+    # A test the line reads as failed in one run and passed in another (FAIL/PASS: two legs of its
+    # partition, or two repeats), of which the legs read here hold only the pass: the failure is in
+    # a leg not read here, and is kept as a failure that reads UNKNOWN; the passed column does not
+    # count the test. Red before: it read as a pass alone, in no failure. The control in the same
+    # run: the line reads it as passed, and it stays an unplaced pass.
+    for said, want in (("FAIL/PASS", (True, True, True, 1, "UNKNOWN", 2)), ("PASS", (False, False, False, 2, "UNKNOWN", 2))):
+        r, (rc, out) = platform_run(f"pcf-said-unselected-outvoted-{said != 'PASS'}", said_ex(1, said), "FAIL", "0/1",
+                                    [plain_fail], extra=[("unlisted", "")])
+        check("a failure the report's line reads beside a pass, of which the legs read here hold only the pass: a failure, "
+              "UNKNOWN, not counted as passed" if said != "PASS"
+              else "  the control: the line reads it as passed: an unplaced pass, UNKNOWN by name",
+              (ex in r["failures"], ex in r.get("contradicted", []),
+               f"{ex}: {UNPLACED}, and its leg's JUnit report reads it as ok; {UNPLACED}, the report's line reads it as "
+               "FAIL/PASS, and no leg report read here holds a failure of it" in out, r["passed"], row_is(out), rc), want)
+    # A line whose count of the names it holds this reader cannot match is a fact of the unit it could
+    # not read, weighed as a test it could not read is: beside a NEW failure the unit fails, exit 1,
+    # and the summary says what it could not read; beside known failures alone it reads UNKNOWN, exit
+    # 2. A known-failure entry of a test the unit does not hold stays beside such names (it may be
+    # one of them). Red before: the unit read UNKNOWN, exit 2, beside its NEW failure. The controls
+    # in the same run: the known failure beside names this reader cannot read, and no test it cannot
+    # read, reads UNKNOWN, exit 2; with every name read, the entry of a test the unit does not hold
+    # is listed for removal.
+    ghost = "pi-shell::zle_widgets_pty::ghost"
+    open(known_file, "w").write(known_tn + f"macos\trunner\tpi-shell\t{ghost}\tthe host lacks a tool\n")
+    for kind, line_, extra, want in (
+            ("short", said_ex(2, "FAIL"), [("unlisted", plain_fail)], ("FAIL", 1, True, True, True, False)),
+            ("unread", f"{counted} (and the reports hold 1 {UNSELECTED}: a name this reader cannot read)", (),
+             ("UNKNOWN", 2, True, False, False, False)),
+            ("read", said_ex(1, "FAIL"), [("unlisted", plain_fail)], ("FAIL", 1, False, False, True, True))):
+        r, (rc, out) = platform_run(f"pcf-said-unselected-count-{kind}", line_, "FAIL", "0/1", [plain_fail], extra=extra)
+        check("a line that says it names 2 unselected tests and names 1, beside a NEW failure: FAIL, exit 1, the reason "
+              "printed" if kind == "short"
+              else "  the control: names this reader cannot read beside the known failure alone: UNKNOWN, exit 2"
+              if kind == "unread" else "  the control: every name read: the entry of a test the unit does not hold is listed",
+              (row_is(out), rc, "tests its list did not select, and this reader reads" in out,
+               "UNKNOWN beside its failures: " + os.path.basename(__file__) + ": the report's line says it names 2" in out,
+               f"FAILED `{ex}`: **NEW**" in out, f"`{ghost}`: no longer in its unit" in out), want)
+    open(known_file, "w").write(known_tn)
+    # A line that names tests its list did not select with no count this reader reads is no pass,
+    # with its leg read or not. Red before (the leg read): PASS, exit 0. The control in the same run:
+    # the same PASS line naming none reads PASS.
+    open(known_file, "w").write("set-runner\trunner\tpi-shell::zle_pty\tk\tthe host's zsh\n")
+    garbled = "PASS (2 passed in 1 of 1 repeats) run=2 ignored=0"
+    for said, leg, want in ((True, True, ("UNKNOWN", 2)), (True, False, ("UNKNOWN", 2)), (False, True, ("PASS", 0))):
+        r, (rc, out) = platform_run(f"pcf-said-unselected-uncounted-{said}-{leg}",
+                                    garbled + (f" (and the reports hold some {UNSELECTED}: pi-shell unlisted (FAIL))" if said
+                                               else ""), "PASS", "1/1", [""], leg=leg)
+        check("a PASS line naming tests its list did not select with no count: UNKNOWN, exit 2" + ("" if leg else ", no leg read")
+              if said else "  the control: the same PASS line naming none: PASS, exit 0", (row_is(out), rc), want)
+    # A listed test whose leg report is not in this download is in its unit still: tests.tsv says
+    # what it did. A known-failure entry of one that passed reads "passed", and a flaky entry of it
+    # stays, as with its leg. Red before: "no longer in its unit", and the flaky entry was listed for
+    # removal, exit 1. The control in the same run: the flaky entry with the leg read stays.
+    for why, leg, want in (("flaky: fails 1 of 2 upstream", False, (False, False, "KNOWN", 0)),
+                           ("flaky: fails 1 of 2 upstream", True, (False, False, "KNOWN", 0)),
+                           ("the host lacks a tool", False, (True, False, "KNOWN", 1))):
+        open(known_file, "w").write(known_tn + f"macos\trunner\tpi-shell\t{other_n}\t{why}\n")
+        r, (rc, out) = platform_run(f"pcf-listed-no-leg-{why.startswith('flaky')}-{leg}", counted, "FAIL", "0/1", [plain_fail],
+                                    leg=leg)
+        check("a flaky entry of a listed test that passed, its leg not read here: it stays, exit 0" if not leg and why[0] == "f"
+              else "  the control: the same with its leg read: it stays, exit 0" if leg
+              else "an entry of a listed test that passed, its leg not read here: listed as passed",
+              (f"`{other_n}`: passed (listed for" in out, f"`{other_n}`: no longer in its unit" in out, row_is(out), rc), want)
+    open(known_file, "w").write(known_tn)
     # A listed test that timed out did not pass: its known-failure entry is never listed as passed,
     # though the failure is shown as `binary::test (TIMEOUT)`. Red before: "passed" was listed, from
     # the bare name in the unit's tests. The control: the same entry of the test that passed is listed.
