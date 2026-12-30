@@ -52,3 +52,59 @@ describe("RpcClient session event filter", () => {
 		}
 	});
 });
+
+describe("RpcClient waits for the agent's turn", () => {
+	const retried = { type: "agent_end", messages: [], isTerminal: false, yielded: false };
+	for (const [name, end] of [
+		["the run's end", { type: "agent_end", messages: [], isTerminal: true, yielded: true }],
+		["a wait for a background job", { type: "agent_end", messages: [], isTerminal: false, yielded: true }],
+		["the end an older runtime sends", { type: "agent_end", messages: [] }],
+	] as const) {
+		for (const wait of ["waitForIdle", "collectEvents"] as const) {
+			test(`${wait} passes over a retry and resolves at ${name}`, async () => {
+				const agent = fakeAgent();
+				const client = new RpcClient({ spawn: () => agent.proc });
+				try {
+					await client.start();
+					let resolved = false;
+					const waiting = client[wait]().then(events => {
+						resolved = true;
+						return events?.map(event => event.type);
+					});
+					// Subscribed after the wait, so a wait that resolves at an event has set `resolved` before this one goes on.
+					const nextAttempt = Promise.withResolvers<void>();
+					client.onEvent(event => {
+						if (event.type === "agent_start") nextAttempt.resolve();
+					});
+
+					agent.emit(retried);
+					agent.emit(retried);
+					agent.emit({ type: "agent_start" });
+					await nextAttempt.promise;
+					expect(resolved).toBe(false);
+
+					agent.emit(end);
+					const types = await waiting;
+					if (wait === "collectEvents")
+						expect(types).toEqual(["agent_end", "agent_end", "agent_start", "agent_end"]);
+				} finally {
+					await client.stop();
+				}
+			});
+		}
+	}
+
+	test("two waits at once both resolve at the same end", async () => {
+		const agent = fakeAgent();
+		const client = new RpcClient({ spawn: () => agent.proc });
+		try {
+			await client.start();
+			const waits = Promise.all([client.waitForIdle(), client.collectEvents()]);
+			agent.emit({ type: "agent_end", messages: [], isTerminal: true, yielded: true });
+			const [, events] = await waits;
+			expect(events.map(event => event.type)).toEqual(["agent_end"]);
+		} finally {
+			await client.stop();
+		}
+	});
+});

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The TypeScript RPC client's `waitForIdle()` and `collectEvents()` no longer resolve before an automatic retry or a switch to a fallback model, while the agent is still busy.
+- A listener of the TypeScript RPC client that unsubscribes while it handles an event no longer makes the next listener miss that event, so two waits at once both resolve.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes
