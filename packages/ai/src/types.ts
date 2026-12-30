@@ -1837,6 +1837,11 @@ export interface ResponsesToolControls {
 	added: string[];
 	/** Tools that item defined again, as sent, so later requests replay them. */
 	redefined?: Tool[];
+	/**
+	 * Top-level `tools` went without `strict` after a strict-schema refusal, on a model that reads its input
+	 * append-only. Later requests over the same transcript, a resumed one included, keep them that way.
+	 */
+	withoutStrict?: true;
 }
 
 /** How an automatic retry recovered or ultimately settled a failed attempt. */

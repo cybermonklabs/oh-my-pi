@@ -1940,10 +1940,17 @@ export function buildParams(
 				(model.compat.supportsNamedToolChoice || planned.messages === sourceContext.messages)),
 	);
 	context = toolPlan.context;
-	const disableStrictTools =
-		disableStrictToolsOverride || isStrictToolsDisabledForScope(providerSessionState, strictToolsScope);
-	const strictMode = !disableStrictTools && model.compat.supportsStrictMode !== false;
 	const appendOnly = isAppendOnlyModel(model);
+	// An append-only transcript whose top-level tools went without `strict` keeps them so, a resumed one too.
+	const disableStrictTools =
+		disableStrictToolsOverride ||
+		isStrictToolsDisabledForScope(providerSessionState, strictToolsScope) ||
+		(appendOnly && toolPlan.record?.withoutStrict === true);
+	const strictMode = !disableStrictTools && model.compat.supportsStrictMode !== false;
+	if (toolPlan.record) {
+		if (appendOnly && disableStrictTools) toolPlan.record.withoutStrict = true;
+		else delete toolPlan.record.withoutStrict;
+	}
 	// Function tools the request's `additional_tools` items declare, and whether any is strict.
 	const additionalFunctionTools: Tool[] = [];
 	let additionalStrict = false;

@@ -91,6 +91,7 @@ export function planResponsesToolControls(
 		declared,
 		added: own?.added.flatMap(({ name, definition }) => (definition ? [] : [name])) ?? [],
 		...(plan.redefined ? { redefined: plan.redefined } : {}),
+		...(latest?.withoutStrict ? { withoutStrict: true as const } : {}),
 	};
 	const tools = declared.map(name => definitions.get(name)!);
 	if (plan.steps.length === 0) return { context: { ...context, tools }, record };
