@@ -156,6 +156,11 @@ test("oversized-cache eviction keeps the parse cache usable when a concurrent pr
 	const concurrent = new Database(cachePath, { create: true });
 	try {
 		concurrent.run("PRAGMA busy_timeout = 5000");
+		// Each insert below is its own transaction. At SQLite's default synchronous=FULL each commit syncs the
+		// `-wal`, so the row waited on 500 disk syncs and passed the 60 s test timeout on a busy disk. NORMAL
+		// removes the per-commit WAL sync. SQLite can still sync the WAL when it writes its header and when it
+		// checkpoints. Checkpoints come at the same points, so the `-wal` holds the same uncheckpointed frames.
+		concurrent.run("PRAGMA synchronous=NORMAL");
 		concurrent.run("PRAGMA journal_mode=WAL");
 		const insert = concurrent.prepare("INSERT OR REPLACE INTO extension_parse_cache VALUES (?, 'module', ?, 0)");
 		for (let i = 0; i < 500; i++) insert.run(`live-${i}`, "y".repeat(4096));
@@ -165,6 +170,22 @@ test("oversized-cache eviction keeps the parse cache usable when a concurrent pr
 		// fresh connection's `journal_mode=WAL` would fail with SQLITE_IOERR —
 		// disabling the parse cache. The full WAL-set eviction keeps it usable.
 		expect((await runProbe(cacheRoot, healthProbePath)).trim()).toBe("AVAILABLE");
+		// The eviction dropped the oversized cache: none of its rows is left. A `-wal` left beside the new, empty
+		// main file would bring none back, as SQLite deletes a `-wal` it finds beside an empty database. Windows
+		// refuses to delete a file another process holds open, so the cache is not evicted there.
+		if (process.platform !== "win32") {
+			const evicted = new Database(cachePath);
+			try {
+				const left = evicted
+					.query<{ rows: number }, []>(
+						"SELECT count(*) AS rows FROM extension_parse_cache WHERE cache_key = 'big' OR cache_key LIKE 'live-%'",
+					)
+					.get()?.rows;
+				expect(left).toBe(0);
+			} finally {
+				evicted.close();
+			}
+		}
 	} finally {
 		concurrent.close();
 	}
