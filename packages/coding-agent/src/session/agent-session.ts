@@ -6904,27 +6904,70 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A listener can add input while it hears of this one, so the session collects until nothing is left.
 		for (let event = run.missed.shift(); event; event = run.missed.shift()) void this.#handleAgentEvent(event);
 		run.unsubscribe();
+		// Nothing collects from here: input the run commits later reaches no listener, as before the cut.
+		if (this.#cutRun === run) this.#cutRun = undefined;
 		await this.#messageEndPersistenceTail;
 	}
 
 	/**
 	 * Input a run took for its next request is part of the conversation even though no request carried it yet. `/new`
 	 * and a switch take it back before they stop the run, which would otherwise return it to the queue they clear, and
-	 * write it to the transcript they leave.
+	 * write it to the transcript they leave once the store agreed to leave it. The write stores all of it or none:
+	 * `true` when it is stored; on a refusal it throws, and nothing of it is in the transcript.
 	 */
-	async #recordTakenInput(taken: { steering: AgentMessage[]; followUp: AgentMessage[] }): Promise<void> {
-		for (const message of [...taken.steering, ...taken.followUp]) {
-			this.agent.appendMessage(message);
-			await this.#persistMessageEnd(message, this.#promptGeneration, () => true);
-		}
+	async #recordTakenInput(taken: { steering: AgentMessage[]; followUp: AgentMessage[] }): Promise<boolean> {
+		const messages = [...taken.steering, ...taken.followUp];
+		if (messages.length === 0) return false;
+		// A person's input and a custom message are recorded before the first await of #persistMessageEnd.
+		await this.sessionManager.appendEntriesAtomically(() => {
+			for (const message of messages) void this.#persistMessageEnd(message, this.#promptGeneration, () => true);
+		});
+		for (const message of messages) this.agent.appendMessage(message);
+		return true;
+	}
+
+	/**
+	 * What `/new` or a switch took back from the run returns where a prompt's preparation returns, at the close of the
+	 * reset window ({@link #returnPromptPreparation}). In a session that goes on because it was not left, input that is
+	 * not in its transcript (`recorded()` is false) is queued again, first; input that is gets a turn that answers it,
+	 * as the turn that a compaction cuts is resumed. A session that is left keeps it in the transcript it leaves, or
+	 * drops it with that transcript, and a reload that went through (`reloaded()`) keeps it in the transcript it reads.
+	 */
+	#returnTakenInput(
+		taken: { steering: AgentMessage[]; followUp: AgentMessage[] },
+		recorded: () => boolean,
+		reloaded: () => boolean = () => false,
+	): void {
+		if (taken.steering.length === 0 && taken.followUp.length === 0) return;
+		const giveBack = (sessionGoesOn: boolean): void => {
+			if (!sessionGoesOn || reloaded()) return;
+			if (!recorded()) {
+				this.agent.replaceQueues(
+					[...taken.steering, ...this.agent.peekSteeringQueue()],
+					[...taken.followUp, ...this.agent.peekFollowUpQueue()],
+				);
+				return;
+			}
+			// A session that has ended sends nothing more: its secrets are no longer masked.
+			if (this.#isDisposed) return;
+			this.#scheduleCompactionContinuation({
+				generation: this.#promptGeneration,
+				autoContinue: true,
+				terminalTextAnswer: false,
+				suppressContinuation: false,
+			});
+		};
+		this.#returnPromptPreparation([giveBack], this.#sessionGeneration);
 	}
 
 	/**
 	 * A session with no reply yet has no file until one comes. `/new` and a switch leave it, so one that holds input, a
 	 * person's or one that a mode sent by itself, gets one. A disk that refuses the write does not keep anyone in the
-	 * session: the input then stays only in memory.
+	 * session: the input then stays only in memory. A leave calls this after the store's last check, so no later save in
+	 * the same leave tries the refused write again. A reload (`stays`) reads the file again and has no session to go to:
+	 * it tries once more, and a second refusal stops the reload with the input kept.
 	 */
-	async #saveUnansweredInput(): Promise<void> {
+	async #saveUnansweredInput(stays = false): Promise<void> {
 		const branch = this.sessionManager.getBranch();
 		const isMessage = (entry: SessionEntry, role: AgentMessage["role"]) =>
 			entry.type === "message" && entry.message.role === role;
@@ -6934,6 +6977,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				entry => entry.type === "custom_message" || isMessage(entry, "user") || isMessage(entry, "developer"),
 			);
 		if (!unanswered) return;
+		if (stays) {
+			try {
+				await this.sessionManager.ensureOnDisk();
+			} catch (error) {
+				logger.warn("Saving the session to reload failed once", { error: toError(error).message });
+				await this.sessionManager.ensureOnDisk();
+			}
+			return;
+		}
 		try {
 			await this.sessionManager.ensureOnDisk();
 		} catch (error) {
@@ -8383,25 +8435,40 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		autoContinue: boolean;
 		terminalTextAnswer: boolean;
 		suppressContinuation: boolean;
+		/** Runs when the queue that was to start the turn is empty by the time the turn would start. */
+		onQueueEmptied?: () => void;
 	}): boolean {
 		if (options.suppressContinuation) return false;
 		if (this.agent.hasQueuedMessages()) {
-			this.#scheduleAgentContinue({
-				source: "compaction-queued-message",
-				queuedOnly: true,
-				delayMs: 100,
-				generation: options.generation,
-				shouldContinue: () => this.agent.hasQueuedMessages(),
-			});
+			this.#scheduleQueuedContinuation("compaction-queued-message", options.generation, options.onQueueEmptied, 100);
 			return true;
 		}
 		if (!options.autoContinue) return false;
 		const activeGoal = this.#goalModeState?.enabled === true && this.#goalModeState.goal.status === "active";
 		if (options.terminalTextAnswer && !activeGoal) return false;
-		return this.#scheduleAutoContinuePrompt(options.generation);
+		return this.#scheduleAutoContinuePrompt(options.generation, options.onQueueEmptied);
 	}
 
-	#scheduleAutoContinuePrompt(generation: number): boolean {
+	/** A turn from the queue alone; a queue that someone took back meanwhile starts none and runs `onQueueEmptied`. */
+	#scheduleQueuedContinuation(
+		source: string,
+		generation: number,
+		onQueueEmptied: (() => void) | undefined,
+		delayMs?: number,
+	): void {
+		this.#scheduleAgentContinue({
+			source,
+			queuedOnly: true,
+			delayMs,
+			generation,
+			shouldContinue: () => this.agent.hasQueuedMessages(),
+			onSkip: reason => {
+				if (reason === "should-continue-false") onQueueEmptied?.();
+			},
+		});
+	}
+
+	#scheduleAutoContinuePrompt(generation: number, onQueueEmptied?: () => void): boolean {
 		const continuePrompt = async () => {
 			// Compaction summarizes away the first-message eager preludes, so re-assert the
 			// delegate-via-tasks / phased-todo reminders on this auto-resumed turn. This runs
@@ -8431,12 +8498,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await Promise.resolve();
 				if (signal.aborted) return;
 				if (this.agent.hasQueuedMessages()) {
-					this.#scheduleAgentContinue({
-						source: "auto-continue-queued-message",
-						queuedOnly: true,
-						generation,
-						shouldContinue: () => this.agent.hasQueuedMessages(),
-					});
+					this.#scheduleQueuedContinuation("auto-continue-queued-message", generation, onQueueEmptied);
 					return;
 				}
 				await continuePrompt();
@@ -14437,7 +14499,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * tool notices, the auto-prewalk arm, the assignment wait. A step of {@link #promptWithMessage} that takes something
 	 * for the request pushes its return to `taken`; it learns whether an open window refused the prompt in a session
 	 * that goes on. An open window gives everything back at its close, the newest prompt's first. Next-turn messages
-	 * return through {@link #endNextTurnTake}.
+	 * return through {@link #endNextTurnTake}. The steers and follow-ups that `/new` or a switch took from the run
+	 * return here too ({@link #returnTakenInput}).
 	 */
 	#returnPromptPreparation(taken: Array<(refusedInPlace: boolean) => void>, sessionGeneration: number): void {
 		if (taken.length === 0) return;
@@ -16959,7 +17022,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** The transcript records these inputs now, so they can no longer be withdrawn. */
 	#onInputMessagesEmitted = (messages: readonly AgentMessage[]): void => {
-		if (!this.#unsubscribeAgent) {
+		// While a cut run collects its input, the session takes these groups later, tagged ones too.
+		if (!this.#unsubscribeAgent && !this.#cutRun) {
 			// These emitted groups have no transcript listener and are no longer queued.
 			// Keep them out of memory too, so rollback cannot replay a tagged input.
 			for (const { message, companions } of matchingQueuedGroups(
@@ -18402,16 +18466,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const disconnectGeneration = this.#disconnectFromAgent();
 		let advisorRecordersDetached = false;
 		let sessionTransitioned = false;
+		let takenRecorded = false;
 		try {
 			const taken = this.agent.withdrawUndeliveredQueuedMessages();
+			this.#returnTakenInput(taken, () => takenRecorded);
 			await this.#abortOperation(undefined, true);
-			await this.#recordTakenInput(taken);
 			await this.#bash.flushPending();
 			this.#flushExcludedRows();
 			// Asked before anything of the session ends, the reset below included: a refusal leaves it as it is.
 			if (options?.drop !== true) {
 				await this.sessionManager.saveBeforeNewSession();
-				await this.#saveUnansweredInput();
+				// Only now, and not for a transcript that goes: a refusal so far leaves the taken input queued.
+				takenRecorded = await this.#recordTakenInput(taken);
 			}
 			const jobs = this.#asyncJobManager?.getRunningJobs({ ownerId: this.#agentId }).length ?? 0;
 			this.#cancelOwnAsyncJobs();
@@ -18442,6 +18508,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// A dispose can overtake the waits above. A session opened after it would keep its claim with nobody to
 				// give it back.
 				if (this.#isDisposed) throw new Error("Agent session is closed.");
+				// After the store's last answer above: a refusal here leaves the session as it is (with a warning), and
+				// no later save in this leave tries the write again.
+				if (options?.drop !== true) await this.#saveUnansweredInput();
 				this.#releaseQueuedTtsrReservations();
 				this.#dropPendingTaggedInputStages();
 				// In one step with the reset: a send still being prepared for the outgoing session drops its record, and
@@ -21365,16 +21434,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		using _resetWindow = this.#openResetWindow();
 		const disconnectGeneration = this.#disconnectFromAgent();
+		let takenRecorded = false;
+		let reloaded = false;
 		try {
 			const taken = this.agent.withdrawUndeliveredQueuedMessages();
+			// A switch that is refused or undone goes on in this session, which gets the taken input back.
+			this.#returnTakenInput(
+				taken,
+				() => takenRecorded,
+				() => reloaded,
+			);
 			await this.#abortOperation({ goalReason: "internal" }, true);
-			await this.#recordTakenInput(taken);
 			await this.#sessionBeforeSwitchReconciler?.();
 			await this.#bash.flushPending();
 			this.#flushExcludedRows();
 			// Flush pending writes before switching so restore snapshots reflect committed state.
 			await this.sessionManager.flushBeforeLeaving();
-			await this.#saveUnansweredInput();
+			// Only now: a refusal so far leaves the taken input queued.
+			takenRecorded = await this.#recordTakenInput(taken);
+			// A reload stays in this session, so it does not go on without its input.
+			await this.#saveUnansweredInput(!switchingToDifferentSession);
 		} catch (error) {
 			// Nothing of the session was given up yet: it goes on, with the agent records that the abort left queued.
 			this.#reconnectToAgent(disconnectGeneration);
@@ -21781,6 +21860,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!switchingToDifferentSession && this.#sessionGeneration === openedGeneration) {
 				// The same session goes on, and with it whatever still waits for a turn in it.
 				this.#irc.restorePending(previousIrcPending);
+				reloaded = true;
 				this.#rebindHeldToReloadedSession();
 			} else this.#settleDiscardedIrcRecords(previousIrcPending);
 			generationChange.settle();

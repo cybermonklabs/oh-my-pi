@@ -1623,6 +1623,56 @@ describe("input that a transition, a second compaction or the end of the session
 		},
 	);
 
+	it.each(["steer", "followUp"] as const)(
+		"is answered at once when a switch that took a %s for the next request is undone",
+		async kind => {
+			await using rig = await Rig.open("succeeds");
+			using otherProject = TempDir.createSync("@compaction-keeps-prompt-other-");
+			const target = await sessionIn(otherProject);
+			const asked = rig.holdCredentialAfterReply();
+			const unsubscribe = rig.session.subscribe(event => {
+				if (event.type !== "message_start" || event.message.role !== "assistant") return;
+				unsubscribe();
+				void rig.session[kind]("SECOND");
+			});
+			const prompting = rig.session.prompt("PREVIOUS");
+			const give = await asked;
+			expect(rig.session.agent.peekUndeliveredQueuedMessages().map(message => JSON.stringify(message))).toEqual([
+				expect.stringContaining("SECOND"),
+			]);
+			// The person refuses to move to the other project: the switch is undone after the session stored the input.
+			const leaving = rig.session.switchSession(target, { onCwdChange: async () => false });
+			await nextTurn();
+			give();
+			await prompting;
+			expect(await leaving).toBe(false);
+			await rig.session.waitForIdle();
+			expect(rig.entriesWith("SECOND")).toHaveLength(1);
+			// Its own turn answers it, with no prompt after it.
+			expect(rig.requests.map(body => count(body, "SECOND"))).toEqual([0, 1]);
+		},
+	);
+
+	it("is answered at once when the steer that was to resume it is taken back during the compaction", async () => {
+		await using rig = await Rig.open("succeeds");
+		const { session } = rig;
+		const { compaction } = await rig.interrupt("its credential is awaited", () => session.prompt("SECOND"), {
+			by: () =>
+				session.withQueueDrainPaused(async () => {
+					await session.steer("EXTRA");
+					await session.compact();
+					expect(session.removeQueuedMessage("EXTRA", "steering")).toBe(true);
+				}),
+		});
+		expect(compaction).toBe("done");
+		expect(rig.requests.map(body => [count(body, "SECOND"), count(body, "EXTRA")])).toEqual([[1, 0]]);
+		// No resume is left planned: a later compaction starts no turn for it.
+		await session.compact().catch(() => undefined);
+		await session.waitForIdle();
+		expect(rig.requests.map(body => [count(body, "SECOND"), count(body, "EXTRA")])).toEqual([[1, 0]]);
+		expect(rig.entriesWith("SECOND")).toHaveLength(1);
+	});
+
 	it.each(["fails", "succeeds"] as const)(
 		"is answered once when a second compaction comes before the first one's resume (the second %s)",
 		async outcome => {
