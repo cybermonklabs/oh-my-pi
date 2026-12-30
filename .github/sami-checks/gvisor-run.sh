@@ -185,7 +185,7 @@ if [ "$part" = set ]; then
 			flaky=(${left[@]+"${left[@]}"})
 		done
 		if [ "$ident" = pi-shell ]; then
-			python3 "$tool/sc.py" libtest "$log" "$rc" "$secs" "gv-lib4-$who" "$ident" "$who" > "$res/gv-lib4.json"
+			python3 "$tool/sc.py" libtest "$log" "$rc" "$secs" "gv-lib4-$who" "$ident" "$who" "${unreached[@]}" > "$res/gv-lib4.json"
 			# The control of the host's map limit (gvisor-host.sh): the orphan_jobs module at 4 threads
 			# died of SIGSEGV under the runner's default vm.max_map_count, and must pass here, with each
 			# of its tests by name (sc.py ORPHAN_CONTROL_TESTS; a filter that selects nothing is UNKNOWN).
@@ -194,7 +194,7 @@ if [ "$part" = set ]; then
 			run_bin "$olog" 600 --test-threads=4 testkit::suites::orphan_jobs
 			orc=$?
 			osecs=$(python3 -c "import time; print(f'{time.time() - $s:.1f}')")
-			python3 "$tool/sc.py" gv-control "$olog" "$orc" "$osecs" "gv-orphan-$who" testkit::suites::orphan_jobs "$who" > "$res/gv-orphan.json"
+			python3 "$tool/sc.py" gv-control "$olog" "$orc" "$osecs" "gv-orphan-$who" testkit::suites::orphan_jobs "$who" "${unreached[@]}" > "$res/gv-orphan.json"
 			echo "CONTROL orphan_jobs $who exit=$orc ${osecs}s $(python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print(r["status"], "passed", r["passed"], "failed", r["failed"], r["note"])' "$res/gv-orphan.json")"
 		fi
 	done < /scratch/shard.tsv

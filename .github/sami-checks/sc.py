@@ -644,7 +644,7 @@ def libtest_event(line):
     return ev if isinstance(ev, dict) else None
 
 
-def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=PARTIAL_SKIPS, unreached=None):
+def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=PARTIAL_SKIPS):
     """libtest's JSON events (-Z unstable-options --format json --report-time, --show-output).
     Text that is not an event (a child's or a thread's own writes) is ignored. libtest's
     `timeout` event is its 60 s warning, not a verdict: the test's own ok or failed comes later."""
@@ -733,18 +733,19 @@ def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=PARTIAL_SKI
     res = r("FAIL" if failed else "PASS")
     if slow:
         res["note"] = "past 60 s: " + ", ".join(sorted(slow)[:10])
-    if unreached:
-        # The REACH probe could not read the binary this unit ran, so nothing here was run by a
-        # program this job can name: the result is UNKNOWN, and it carries no pass and no failure
-        # that another reading could use. The runner used to print the refusal and send the log on
-        # as if the binary were attested.
-        res = dict(res, status="UNKNOWN", passed=0, failed=0, tests=[], failures=[],
-                   unattested={"why": unreached, "status": res["status"],
-                               "passed": res["passed"], "failed": res["failed"],
-                               "failures": list(res["failures"])},
-                   note=f"the REACH probe did not reach the binary it ran: {unreached}"[:400])
-        return res
     return skip_verdict(res)
+
+
+def unattested(res, why):
+    """RES when its job's REACH probe could not read the binary it ran: UNKNOWN, with no pass,
+    no failure and no test another reading could use, whatever path parse_libtest took, and what
+    it would have said kept under `unattested`. The runner used to print the refusal and send the
+    log on as if the binary were attested."""
+    return dict(res, status="UNKNOWN", passed=0, failed=0, tests=[], failures=[],
+                self_skipped=[], skip_only=False,
+                unattested={"why": why, "status": res["status"], "passed": res.get("passed", 0),
+                            "failed": res.get("failed", 0), "failures": list(res.get("failures", []))},
+                note=f"the REACH probe did not reach the binary it ran: {why}"[:400])
 
 
 def gv_control(log, exit_code, secs, row, unit, who):
@@ -4450,8 +4451,8 @@ def selftest():
         {"type": "test", "event": "failed", "name": "b", "exec_time": 1.0, "stdout": "no"},
         {"type": "suite", "event": "failed", "passed": 1, "failed": 1, "ignored": 0, "measured": 0, "filtered_out": 0})))
     reached = parse_libtest(gv_log, "101", 2, "gv-set-root", "pi-shell::x", "root")
-    unreached_res = parse_libtest(gv_log, "101", 2, "gv-set-root", "pi-shell::x", "root",
-                                  unreached="the kernel refused it: EACCES")
+    unreached_res = unattested(parse_libtest(gv_log, "101", 2, "gv-set-root", "pi-shell::x", "root"),
+                               "the kernel refused it: EACCES")
     check("a REACH refusal makes the unit UNKNOWN and lends nothing",
           (reached["status"], reached["failures"], unreached_res["status"], unreached_res["failures"],
            unreached_res["tests"], unreached_res["passed"],
@@ -7727,6 +7728,16 @@ def cmd_plant(what, tree):
     print(f"PLANT {what}: {path}:{at + len(new)}: {text}")
 
 
+def take_unreached(a):
+    """(the arguments without `--unreached WHY`, WHY or None). WHY is the runner's REACH refusal:
+    the unit then reads UNKNOWN and lends no reading to anything, because no job could say which
+    program ran."""
+    if "--unreached" not in a:
+        return a, None
+    i = a.index("--unreached")
+    return a[:i] + a[i + 2:], a[i + 1]
+
+
 def main(argv):
     if not argv:
         sys.exit(__doc__)
@@ -7738,19 +7749,16 @@ def main(argv):
     elif c == "ts-small":
         cmd_ts_small()
     elif c == "libtest":
-        # `--unreached WHY` is the runner's REACH refusal: the unit then reads UNKNOWN and lends
-        # no reading to anything, because no job could say which program ran.
-        why = None
-        if "--unreached" in a:
-            i = a.index("--unreached")
-            why = a[i + 1]
-            a = a[:i] + a[i + 2:]
-        print(json.dumps(parse_libtest(*a, unreached=why)))
+        a, why = take_unreached(a)
+        res = parse_libtest(*a)
+        print(json.dumps(unattested(res, why) if why else res))
     elif c == "nextest":
         junit, ex, secs, row, unit, who = a
         print(json.dumps(parse_junit(junit, ex, secs, row, unit, who, (0,), (100,))))
     elif c == "gv-control":
-        print(json.dumps(gv_control(*a)))
+        a, why = take_unreached(a)
+        res = gv_control(*a)
+        print(json.dumps(unattested(res, why) if why else res))
     elif c == "bun":
         print(json.dumps(parse_bun(*a)))
     elif c == "plain":
