@@ -39,12 +39,8 @@ import { $which, isEnoent, logger, prompt, spillUrl } from "@oh-my-pi/pi-utils";
 import { $env } from "@oh-my-pi/pi-utils/env";
 import {
 	compileNotifyPattern,
-<<<<<<< HEAD
-	FOREGROUND_WINDOW_MS,
-||||||| 571236a1085b
-=======
 	createJobCompletion,
->>>>>>> 899836acd5f0
+	FOREGROUND_WINDOW_MS,
 	formatAsyncJobLabel,
 	type JobCompletion,
 	type NotifyPattern,
@@ -65,17 +61,9 @@ import { shellChangeSnapshots } from "../commit/selective/journal";
 import { earlierCalls, everyCall, OBSERVED_BY } from "./earlier-calls";
 import { BashRunAccess } from "./bash-access";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
-<<<<<<< HEAD
 import { type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
 import { LiveFrames } from "../exec/live-frames";
-import { BASH_SESSION_ENV, bashSessionTag } from "../exec/session-processes";
-||||||| 571236a1085b
-import { applyDirenvPreflight, type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
-import { BASH_SESSION_ENV, bashSessionTag } from "../exec/session-processes";
-=======
-import { applyDirenvPreflight, type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
 import { BASH_SESSION_ENV, bashSessionTag, beginSessionRun } from "../exec/session-processes";
->>>>>>> 899836acd5f0
 import { shellMounts, shellProcessCommand } from "../exec/shell-process";
 import { backgroundJobToolContext, createToolCommandHandler, toolCommandNames } from "../exec/tool-command-host";
 import { InternalUrlRouter } from "../internal-urls";
@@ -1110,16 +1098,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const approvalPatternsActive =
 			canToolAllowAvoidPrompt("bash", "exec", { settings: this.session.settings }) &&
 			this.#patternPolicies().session.rules.some(rule => rule.approval === "allow");
-<<<<<<< HEAD
-		return prompt.render(bashDescription, {
-||||||| 571236a1085b
-		return prompt.render(bashDescription, {
-			asyncEnabled: cfgAsyncEnabled.get(this.session.settings),
-=======
 		const builtins = shellBuiltins(shellConfig.env);
 		const context = {
-			asyncEnabled: cfgAsyncEnabled.get(this.session.settings),
->>>>>>> 899836acd5f0
 			// The deadline an omitted `timeout` resolves to, after the `tools.maxTimeout` cap.
 			defaultTimeoutSec: clampTimeout("bash", undefined, cfgToolsMaxTimeout.get(this.session.settings)),
 			strictJobScope: !!this.session.strictJobScope,
@@ -1142,14 +1122,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		this.#description = { inputs, builtins, value };
 		return value;
 	}
-<<<<<<< HEAD
-	/** Schema variant for the live `launch.enabled` setting, PTY availability, and `tools.maxTimeout`. */
-||||||| 571236a1085b
-	/** Schema variant for the live `async.enabled`/`launch.enabled` settings, PTY availability, and `tools.maxTimeout`. */
-=======
 	#description: { inputs: readonly (boolean | number)[]; builtins: readonly string[]; value: string } | undefined;
-	/** Schema variant for async/launch settings, PTY availability and the timeout cap. */
->>>>>>> 899836acd5f0
+	/** Schema variant for the live `launch.enabled` setting, PTY availability, and `tools.maxTimeout`. */
 	get parameters(): BashToolSchema {
 		const variant = this.#schemaVariant();
 		const maxTimeout = cfgToolsMaxTimeout.get(this.session.settings);
@@ -1738,16 +1712,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// When the command last wrote its own output: the jobs sheet follows whichever source flows.
 		let outputModified: number | undefined;
 		let latestProgressDetails: BashProgressDetails | undefined;
-<<<<<<< HEAD
 		let backgrounded = false;
-		const completion = Promise.withResolvers<ManagedBashJobCompletion>();
-||||||| 571236a1085b
-		let backgrounded = !options.foreground;
-		const completion = Promise.withResolvers<ManagedBashJobCompletion>();
-=======
-		let backgrounded = !options.foreground;
 		const completion = createJobCompletion<ManagedBashJobCompletion>();
->>>>>>> 899836acd5f0
 		const notices = [...(options.notices ?? [])];
 		const toolCommandRecorder = new ToolCommandRecorder();
 		const access = new BashRunAccess();
@@ -2344,7 +2310,16 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			// finishing within the wait never surfaces as a background job.
 			const settlement = Promise.race([job.completion.promise, approvalPrompt.promise]);
 			const steeringSignal = ctx?.toolCall?.steeringSignal;
-<<<<<<< HEAD
+			const backgrounder = ToolCallBackgrounder.get(this.session);
+			const promotion = backgrounder && {
+				backgrounder,
+				sessionId,
+				toolCallId,
+				manager: autoBgManager,
+				jobId: job.jobId,
+				canPromote: () => !job.completion.settled && !approvalPrompt.settled && !verdictHold.held,
+				onBackground: job.background,
+			};
 			// Waiting for a user's verdict is not foreground execution. Stop the timer on acquisition (even
 			// when the hold is shorter than the window), and start a fresh window upon release.
 			const waitInForeground = () =>
@@ -2353,6 +2328,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					foregroundWaitMs,
 					signal,
 					steeringSignal,
+					promotion,
 				);
 			let waitResult = await waitInForeground();
 			while (
@@ -2372,41 +2348,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					}
 				}
 				waitResult = await waitInForeground();
-||||||| 571236a1085b
-			let waitResult = await raceJobSettlement(settlement, autoBackgroundWaitMs, signal, steeringSignal);
-			// The threshold counts the run's own time: while a tool command waits on the user's verdict the
-			// wait holds, and once the verdict is in a fresh window starts.
-			// A queued message waits for the verdict too: backgrounding the run mid-decision is what
-			// ends the turn undecided.
-			while (waitResult.kind === "running" && verdictHold.held) {
-				const held = await raceJobSettlement(Promise.race([settlement, verdictHold.released]), undefined, signal);
-				waitResult =
-					held.kind === "released"
-						? await raceJobSettlement(settlement, autoBackgroundWaitMs, signal, steeringSignal)
-						: held;
-=======
-			const backgrounder = ToolCallBackgrounder.get(this.session);
-			const promotion = backgrounder && {
-				backgrounder,
-				sessionId,
-				toolCallId,
-				manager: autoBgManager,
-				jobId: job.jobId,
-				canPromote: () => !job.completion.settled && !approvalPrompt.settled && !verdictHold.held,
-				onBackground: job.background,
-			};
-			let waitResult = await raceJobSettlement(settlement, autoBackgroundWaitMs, signal, steeringSignal, promotion);
-			// The threshold counts the run's own time: while a tool command waits on the user's verdict the
-			// wait holds, and once the verdict is in a fresh window starts.
-			// A queued message waits for the verdict too: backgrounding the run mid-decision is what
-			// ends the turn undecided.
-			while (waitResult.kind === "running" && verdictHold.held) {
-				const held = await raceJobSettlement(Promise.race([settlement, verdictHold.released]), undefined, signal);
-				waitResult =
-					held.kind === "released"
-						? await raceJobSettlement(settlement, autoBackgroundWaitMs, signal, steeringSignal, promotion)
-						: held;
->>>>>>> 899836acd5f0
 			}
 			if (waitResult.kind === "completed") {
 				autoBgManager.releaseForegroundJob(job.jobId);
@@ -2416,39 +2357,23 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				autoBgManager.releaseForegroundJob(job.jobId);
 				throw waitResult.error;
 			}
-<<<<<<< HEAD
 			// A detaching interrupt (`detachTools`) asks a backgroundable command to keep
 			// running: the detach and the hard abort land in the same tick, so the wait can
 			// still report the abort. The request decides, not which signal won the race.
 			const detachRequested = ctx?.toolCall?.detachSignal?.aborted === true;
 			if (waitResult.kind === "aborted" && !detachRequested) {
-				autoBgManager.cancel(job.jobId);
-||||||| 571236a1085b
-			if (waitResult.kind === "aborted") {
-				autoBgManager.cancel(job.jobId);
-=======
-			if (waitResult.kind === "aborted") {
 				// The command's job aborts with the call's own reason, as an eval cell's does; a shell
 				// starts no subagent that reads it.
 				autoBgManager.cancel(job.jobId, undefined, signal?.reason);
->>>>>>> 899836acd5f0
 				autoBgManager.releaseForegroundJob(job.jobId);
 				throw new ToolAbortError(job.getLatestText() || "[aborted]");
 			}
-<<<<<<< HEAD
-			job.background();
-			autoBgManager.backgroundJob(job.jobId, {
-				foregroundWindowSpent: waitResult.kind === "elapsed" && !detachRequested,
-			});
-||||||| 571236a1085b
-			job.background();
-			autoBgManager.backgroundJob(job.jobId);
-=======
 			if (waitResult.kind !== "promoted") {
 				job.background();
-				autoBgManager.backgroundJob(job.jobId);
+				autoBgManager.backgroundJob(job.jobId, {
+					foregroundWindowSpent: waitResult.kind === "elapsed" && !detachRequested,
+				});
 			}
->>>>>>> 899836acd5f0
 			// "steer": a queued user/peer message arrived mid-wait — background
 			// the command (it keeps running) so the message injects promptly.
 			// "approval": a tool command is asking the user; the prompt stays open while the job runs on.
