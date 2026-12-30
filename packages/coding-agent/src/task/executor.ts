@@ -5414,8 +5414,11 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 		const sessionLocalModel = capture.perCallModel ? undefined : reopened.getSessionLocalModelChange()?.model;
 		try {
 			try {
+				// The revived agent's spawns join the main session's tree its registry record names, as a cold revive's
+				// do: a roster scan can record a root on the ref after the spawn stored its own.
+				const rootSessionId = expectedAgentRef.history?.rootSessionId ?? capture.spec.options.rootSessionId;
 				const options = buildSubagentSessionOptions(
-					capture.spec,
+					{ ...capture.spec, options: { ...capture.spec.options, rootSessionId } },
 					restoreSubagentSettings(capture.settings),
 					reopened,
 					expectedAgentRef,

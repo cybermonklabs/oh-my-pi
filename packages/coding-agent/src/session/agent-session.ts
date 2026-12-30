@@ -2655,6 +2655,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					turnError ??= error;
 					logger.warn("IRC wake turn recovery failed", { error: String(error) });
 				}
+				// A usage check this run made that no request consumed belongs to this run: the next run, which may run
+				// no check of its own before its first request, must not skip that request's check on it.
+				this.#usagePreflightReadyForNextModelCall = false;
+				this.#usagePreflightReadyModel = undefined;
 				if (parkedFollowUps.length > 0) {
 					this.agent.replaceQueues(
 						[...this.agent.peekSteeringQueue()],

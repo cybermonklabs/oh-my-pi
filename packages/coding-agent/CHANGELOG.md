@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- An IRC wake's first request no longer skips its usage check on a preflight-ready flag that an earlier IRC wake's run left when it ended before the request that check was for.
+- A warm-revived subagent passes on the main session its registry record names, as a cold revive does, so a subagent it spawns joins that session's tree.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes
