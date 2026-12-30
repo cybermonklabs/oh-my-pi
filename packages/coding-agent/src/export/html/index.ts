@@ -69,6 +69,8 @@ export interface ExportOptions {
 	themeNames?: ExportThemeNames;
 	/** Embed subagent session transcripts found next to the session file (default true). */
 	includeSubSessions?: boolean;
+	/** Rewrites the document, subagent transcripts included, before its trace is built and it is written. */
+	mask?: (data: SessionData) => SessionData;
 }
 
 /** Parse a color string to RGB values. */
@@ -274,13 +276,14 @@ async function exportSessionData(
 		const subSessions = await collectExportSubSessions(sessionFile, storage);
 		if (Object.keys(subSessions).length > 0) sessionData.subSessions = subSessions;
 	}
-	sessionData.trace = buildSessionTraceFromSnapshots(sessionData, sessionData.subSessions);
+	const shown = opts.mask ? opts.mask(sessionData) : sessionData;
+	shown.trace = buildSessionTraceFromSnapshots(shown, shown.subSessions);
 
 	// Resolve once: Bun on Windows fails to mkdir relative paths that normalize to cwd (oven-sh/bun#45059).
 	const outputPath = path.resolve(
 		opts.outputPath || `${APP_NAME}-session-${path.basename(sessionFile, ".jsonl")}.html`,
 	);
-	await writeExportHtml(sessionData, outputPath, opts);
+	await writeExportHtml(shown, outputPath, opts);
 	return outputPath;
 }
 

@@ -28,7 +28,7 @@ import { unsavedModelPresetWarning } from "../../config/model-presets";
 import { type BashResult, isPersistentShellCdCommand } from "../../exec/bash-executor";
 import { type LoadedCustomShare, loadCustomShare } from "../../export/custom-share";
 import { parseExportArgs } from "../../export/html/args";
-import { shareSession } from "../../export/share";
+import { maskForShare, shareSession } from "../../export/share";
 import type { CompactOptions } from "../../extensibility/extensions/types";
 import {
 	diffMentalModelContent,
@@ -601,11 +601,17 @@ export class CommandController {
 		const restoreEditor = () => dialog.close();
 
 		// Custom share scripts keep their legacy contract: they receive a path
-		// to a standalone HTML export. No fallback to the default flow on error.
+		// to a standalone HTML export, masked as the default flow's upload is.
+		// No fallback to the default flow on error.
 		if (customShare) {
 			const tmpFile = path.join(os.tmpdir(), `${Snowflake.next()}.html`);
 			try {
-				await session.exportToHtml(tmpFile);
+				const { exportSessionToHtml } = await import("../../export/html");
+				const obfuscator = cfgShareRedactSecrets.get(session.settings) ? session.obfuscator : undefined;
+				await exportSessionToHtml(session.sessionManager, session.state, {
+					outputPath: tmpFile,
+					mask: data => maskForShare(session.sessionManager, data, obfuscator),
+				});
 				const result = await customShare.fn(tmpFile);
 				if (loader.signal.aborted) return;
 				restoreEditor();

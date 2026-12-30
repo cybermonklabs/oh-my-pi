@@ -155,10 +155,10 @@ Critical fallback behavior:
 - The default flow runs only when no custom share script exists.
 - Headless/ACP slash-command execution does not load custom share scripts; it always uses the default encrypted flow.
 
-Custom handlers receive ordinary HTML export, not the default redacted/encrypted
-snapshot; `secrets.maskSessionStore` does not mask it. Their publishing, encryption, and privacy policy are entirely their
-own. The HTML-export contract also means a custom handler cannot share an
-in-memory session through this path.
+Custom handlers receive an HTML export, not the default encrypted snapshot. Its text is redacted and masked as the
+default flow's is (`share.redactSecrets`, `secrets.maskSessionStore`), subagent transcripts included; `/export` writes the
+unmasked text. Publishing, encryption, and privacy policy are entirely the handler's own. The HTML-export contract also
+means a custom handler cannot share an in-memory session through this path.
 
 ### Default encrypted share
 

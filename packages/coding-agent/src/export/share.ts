@@ -101,8 +101,12 @@ export interface ShareSessionResult {
  * environment one under `secrets.enabled: auto`), and the live entries hold their values.
  */
 export function buildShareSnapshot(sm: SessionManager, options?: ShareSessionOptions): SessionData {
-	const data = buildSessionData(sm, options?.state);
-	const redacted = options?.obfuscator?.hasSecrets() ? redactSessionDataForShare(options.obfuscator, data) : data;
+	return maskForShare(sm, buildSessionData(sm, options?.state), options?.obfuscator);
+}
+
+/** `data` of `sm` as a share may carry it, its sub-sessions included; see {@link buildShareSnapshot}. */
+export function maskForShare(sm: SessionManager, data: SessionData, obfuscator?: SecretObfuscator): SessionData {
+	const redacted = obfuscator?.hasSecrets() ? redactSessionDataForShare(obfuscator, data) : data;
 	const mask = sm.storeMask();
 	return mask ? maskEveryShareText(redacted, mask) : redacted;
 }
@@ -110,7 +114,7 @@ export function buildShareSnapshot(sm: SessionManager, options?: ShareSessionOpt
 /**
  * `data` with `mask` applied to every text, whichever field holds it, so a field that the typed redaction does not
  * name cannot carry a secret out. Kept is what the session store keeps at its place, such as ids, roles and image
- * bytes. A snapshot of {@link buildSessionData} embeds no sub-sessions.
+ * bytes.
  */
 function maskEveryShareText(data: SessionData, mask: TextMask): SessionData {
 	return {
@@ -119,6 +123,18 @@ function maskEveryShareText(data: SessionData, mask: TextMask): SessionData {
 		systemPrompt: maskStoredData(data.systemPrompt, mask),
 		tools: maskStoredData(data.tools, mask),
 		entries: data.entries.map(entry => maskSessionEntry(entry, mask)),
+		subSessions:
+			data.subSessions &&
+			Object.fromEntries(
+				Object.entries(data.subSessions).map(([key, sub]) => [
+					key,
+					{
+						...sub,
+						header: maskSessionEntry(sub.header, mask),
+						entries: sub.entries.map(entry => maskSessionEntry(entry, mask)),
+					},
+				]),
+			),
 	};
 }
 
