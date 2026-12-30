@@ -1306,6 +1306,72 @@ describe("delta tunnel client", () => {
 		expect(server.requests.length).toBe(0);
 	});
 
+	itTunnel(
+		"runs a request's send check after the HELLO; a refusal that aborts sends nothing and keeps the socket",
+		async () => {
+			let helloSent = false;
+			const server = startScripted((ws, seq) => answer(ws, seq, "ok"), {
+				onOpen: ws => {
+					setTimeout(() => {
+						helloSent = true;
+						const hello = {
+							v: 1,
+							max_body: 16_777_216,
+							max_frame: 262_144,
+							idle_ms: 300_000,
+							lifetime_ms: 3_600_000,
+						};
+						ws.send(
+							encodeTunnelFrame({
+								type: "hello",
+								lane: 0,
+								seq: 0,
+								hello: { ...hello, anchors: true, lanes: 1 },
+							}),
+						);
+					}, 20);
+				},
+			});
+			const sessions = new DeltaTunnelSessions();
+			cleanups.push(() => sessions.close());
+			const port = new URL(server.url).port;
+			const scope = {
+				url: `ws://127.0.0.1:${port}/v1/tunnel`,
+				sessionId: "s",
+				headers: {},
+				connectTimeoutMs: 10_000,
+			};
+			const seen: boolean[] = [];
+			// As a cache refresh refuses a late send: it aborts its request, then throws the reason.
+			const controller = new AbortController();
+			const refusal = new Error("late");
+			const refused = sessions.fetch(scope, {
+				path: "/v1/messages",
+				headers: {},
+				body: ENCODER.encode("{}"),
+				signal: controller.signal,
+				beforeSend: () => {
+					seen.push(helloSent);
+					controller.abort(refusal);
+					controller.signal.throwIfAborted();
+				},
+			});
+			await expect(refused).rejects.toBe(refusal);
+			const response = await sessions.fetch(scope, {
+				path: "/v1/messages",
+				headers: {},
+				body: ENCODER.encode("{}"),
+				beforeSend: () => seen.push(helloSent),
+			});
+			expect(await new Response(response?.body).text()).toBe("ok");
+			expect({ seen, upgrades: server.upgrades, requests: server.requests.length }).toEqual({
+				seen: [true, true],
+				upgrades: 1,
+				requests: 1,
+			});
+		},
+	);
+
 	itTunnel("fails without a resend when a refusal does not say the request was unstarted", async () => {
 		const server = startScripted((ws, seq) => {
 			// `started` omitted, as a nonconforming peer might send it.
