@@ -558,7 +558,8 @@ export interface BashResult {
 	columnTruncatedRange?: LineRange;
 	/** The per-line column cap in UTF-8 bytes, set when it cut a line. */
 	columnMax?: number;
-	artifactError?: Record<string, unknown>;
+	/** Why `output` has no artifact: the artifact operation that failed (`open`, `write`, `flush`, `end`), or `refused:<CODE>` when the session refused the artifact, with the error's code. */
+	artifactError?: string;
 	minimized?: Record<string, unknown>;
 	workingDir?: string;
 	images?: ImageContent[];

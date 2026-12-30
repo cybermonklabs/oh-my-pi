@@ -378,7 +378,7 @@ const probe: RuntimeProbe = async (op, ...args) => {
 			const ids: number[] = [];
 			const count = Number(args[1]);
 			for (let i = 0; i < count; i++) {
-				ids.push(artifacts.allocateId());
+				ids.push(Number((await artifacts.allocatePath("fixture")).id));
 				// Interleave with the other worker's allocations.
 				if (i % 5 === 0) await Bun.sleep(0);
 			}

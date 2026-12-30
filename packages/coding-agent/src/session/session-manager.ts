@@ -63,7 +63,7 @@ import {
 	sessionStoreMaskFor,
 	settingsStoreMask,
 } from "../secrets/session-store-mask";
-import { artifactIdFromName } from "./artifact-filenames";
+import { artifactIdHeldByName } from "./artifact-filenames";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { RESERVED_AGENT_IDS } from "./artifacts-dir-entries";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
@@ -862,7 +862,10 @@ async function unlinkMovedSource(from: string, to: string): Promise<void> {
 	}
 }
 
-/** What `destination` currently holds: entries by name, and the artifact ids (`<id>.<tool>.log`) already in use. */
+/**
+ * What `destination` currently holds: entries by name, and the artifact ids already in use. Every file `<id>.<ext>`
+ * holds its id (`<id>.<tool>.log`, `<id>.json`, any other form): `artifact://<id>` resolves to whichever is there.
+ */
 async function destinationOccupancy(
 	destination: string,
 ): Promise<{ occupants: Map<string, fs.Dirent>; takenIds: Set<string> }> {
@@ -870,7 +873,7 @@ async function destinationOccupancy(
 	const occupants = new Map(present.map(entry => [entry.name, entry]));
 	const takenIds = new Set<string>();
 	for (const entry of present) {
-		const id = entry.isDirectory() ? undefined : artifactIdFromName(entry.name);
+		const id = entry.isDirectory() ? undefined : artifactIdHeldByName(entry.name);
 		if (id !== undefined) takenIds.add(id);
 	}
 	return { occupants, takenIds };
@@ -879,8 +882,8 @@ async function destinationOccupancy(
 /**
  * Move `source`'s entries into `destination`, recursing into directories that
  * exist on both sides, then remove `source` once it is empty. Nothing at the
- * destination is ever replaced: an entry whose name — or, for `<id>.<tool>.log`
- * artifact files, whose id — is already taken stays at the source, as does one
+ * destination is ever replaced: an entry whose name — or, for an artifact file
+ * `<id>.<ext>` of any form, whose id — is already taken stays at the source, as does one
  * whose move fails. A child session's directory also stays at the source if
  * this merge did not place its journal at the destination. Once moving has
  * begun this never throws, so the caller is never left with a session file
@@ -905,7 +908,7 @@ async function mergeDirectoryInto(
 		const from = path.join(source, entry.name);
 		const to = path.join(destination, entry.name);
 		const label = prefix + entry.name;
-		const id = entry.isDirectory() ? undefined : artifactIdFromName(entry.name);
+		const id = entry.isDirectory() ? undefined : artifactIdHeldByName(entry.name);
 		try {
 			// A writer can publish another `<id>.*` file while earlier entries move,
 			// and a different file name slips past link(2)'s EEXIST; list again right
@@ -1002,7 +1005,8 @@ async function mergeDirectoryInto(
  * there, not by the code: an existing directory is merged into.
  *
  * A name or artifact id taken on both sides is left at the source rather than
- * resolved: numeric artifact ids name tool logs within one directory, so
+ * resolved: numeric artifact ids name artifact files (`<id>.<ext>`, a tool log
+ * or any other form) within one directory, so
  * overwriting the destination copy or parking a renamed duplicate beside it
  * would each destroy or misdirect a referenced artifact. The copy already at
  * the destination keeps the id; the session's own copy stays at the source,
@@ -7696,7 +7700,7 @@ export class SessionManager {
 		this.#artifactManager = new ArtifactManager(
 			sessionFile.slice(0, -JSONL_SUFFIX_LENGTH),
 			pendingCopy?.sessionFile === sessionFile ? pendingCopy.done : undefined,
-			this.getSeanceSourceArtifactsDir() ?? undefined,
+			this.getSeanceArtifactsDirs(),
 		);
 		this.#artifactManagerSessionFile = sessionFile;
 		return this.#artifactManager;
@@ -12141,9 +12145,24 @@ export class SessionManager {
 		return artifactsDirectoryFor(this.#sessionFile);
 	}
 
-	/** Source artifacts a seance fork reads in place; null for ordinary sessions. */
+	/**
+	 * The store of the session that wrote a seance fork's source transcript, read in place; null for ordinary
+	 * sessions. The first of {@link getSeanceArtifactsDirs}.
+	 */
 	getSeanceSourceArtifactsDir(): string | null {
-		return artifactsDirectoryFor(this.#header?.seanceSource);
+		return this.getSeanceArtifactsDirs()[0] ?? null;
+	}
+
+	/**
+	 * Every artifact store a seance fork's inherited transcript names, nearest first (the header's
+	 * `seanceArtifactsDirs`; a fork written before that field reads `seanceSource` less `.jsonl`). Empty for
+	 * ordinary sessions.
+	 */
+	getSeanceArtifactsDirs(): readonly string[] {
+		const header = this.#header;
+		if (header?.seanceArtifactsDirs) return header.seanceArtifactsDirs;
+		const legacy = artifactsDirectoryFor(header?.seanceSource);
+		return legacy ? [legacy] : [];
 	}
 
 	adoptArtifactManager(manager: ArtifactManagerApi): void {
@@ -14110,6 +14129,20 @@ export class SessionManager {
 			for (const entry of history.slice(repairedFrom)) manager.#index.insert(entry);
 		}
 		try {
+			if (options?.seance) {
+				manager.#header.seanceArtifactsDirs = await SessionManager.#seanceArtifactsDirs(
+					path.resolve(sourcePath),
+					sourceHeader,
+					storage,
+				);
+			} else if (options?.copyArtifacts !== false) {
+				await SessionManager.#copyLineageArtifacts(
+					path.resolve(sourcePath),
+					sourceHeader,
+					manager.#sessionFile!,
+					storage,
+				);
+			}
 			await manager.#writeNewSessionFile();
 			if (!options?.seance && options?.copyArtifacts !== false) {
 				await copySessionArtifacts(sourcePath, manager.#sessionFile!, storage);
@@ -14120,6 +14153,104 @@ export class SessionManager {
 			throw error;
 		}
 		return manager;
+	}
+
+	/**
+	 * The artifact stores a seance fork of `sourceFile` reads, nearest first: the store of the session that wrote
+	 * the source transcript, then each store the source itself inherited as a seance. `artifact://<n>` in the
+	 * transcript names an artifact in the store of the session that wrote it, never the reader's.
+	 */
+	static async #seanceArtifactsDirs(
+		sourceFile: string,
+		sourceHeader: SessionHeader | undefined,
+		storage: SessionStorage,
+	): Promise<string[]> {
+		const writer = await SessionManager.#transcriptWriterStore(sourceFile, sourceHeader, storage);
+		const legacySource = artifactsDirectoryFor(sourceHeader?.seanceSource);
+		const inherited = sourceHeader?.seanceArtifactsDirs ?? (legacySource ? [legacySource] : []);
+		return [...new Set([...(writer ? [writer] : []), ...inherited])];
+	}
+
+	/**
+	 * Copy into a fork's store the artifacts its inherited transcript names outside the source's own store. A
+	 * subagent saves into its spawner's store, and a seance's transcript names the stores it inherited, so
+	 * `artifact://<n>` there names a file of one of those stores ({@link #seanceArtifactsDirs}, nearest first). Every
+	 * `<n>.<ext>` of each comes along, and nothing else: a spawner's store also holds its other subagents'
+	 * transcripts. An id the source's own store holds is left to {@link copySessionArtifacts}, which copies that store
+	 * next, and a nearer store's id wins over a farther one's, as `artifact://` resolves them. Runs before the fork's
+	 * journal exists: a copy that fails removes what it placed and fails the fork by name, since the fork's own saves
+	 * would otherwise take an id its transcript names.
+	 */
+	static async #copyLineageArtifacts(
+		sourceFile: string,
+		sourceHeader: SessionHeader | undefined,
+		forkFile: string,
+		storage: SessionStorage,
+	): Promise<void> {
+		const own = artifactsDirectoryFor(sourceFile);
+		const destination = artifactsDirectoryFor(forkFile);
+		if (!own || !destination) return;
+		const lineage = (await SessionManager.#seanceArtifactsDirs(sourceFile, sourceHeader, storage)).filter(
+			dir => path.resolve(dir) !== path.resolve(own),
+		);
+		if (lineage.length === 0) return;
+		const heldIds = async (dir: string): Promise<Map<string, string[]>> => {
+			const byId = new Map<string, string[]>();
+			let entries: fs.Dirent[];
+			try {
+				entries = await fs.promises.readdir(dir, { withFileTypes: true });
+			} catch (error) {
+				if (isEnoent(error)) return byId;
+				throw error;
+			}
+			for (const entry of entries) {
+				const id = entry.isFile() ? artifactIdHeldByName(entry.name) : undefined;
+				if (id !== undefined) byId.set(id, [...(byId.get(id) ?? []), entry.name]);
+			}
+			return byId;
+		};
+		const taken = new Set((await heldIds(own)).keys());
+		const placed: string[] = [];
+		try {
+			for (const dir of lineage) {
+				const held = await heldIds(dir);
+				for (const [id, names] of held) {
+					if (taken.has(id)) continue;
+					taken.add(id);
+					await fs.promises.mkdir(destination, { recursive: true });
+					for (const name of names) {
+						const to = path.join(destination, name);
+						await fs.promises.copyFile(path.join(dir, name), to, fs.constants.COPYFILE_EXCL);
+						placed.push(to);
+					}
+				}
+			}
+		} catch (error) {
+			await Promise.all(placed.map(file => fs.promises.rm(file, { force: true }).catch(() => {})));
+			const code = isFsError(error) ? error.code : toError(error).message;
+			throw new Error(`Fork could not copy the artifacts its transcript names (${code})`, { cause: error });
+		}
+	}
+
+	/**
+	 * The artifact store the session that wrote `sourceFile` saved into. A subagent shares its spawner's store
+	 * (it adopts the spawner's artifact manager), and its transcript sits in that store: the store is the
+	 * transcript's directory. A seance consult never adopts, and a root session's store is its file less
+	 * `.jsonl`.
+	 */
+	static async #transcriptWriterStore(
+		sourceFile: string,
+		sourceHeader: SessionHeader | undefined,
+		storage: SessionStorage,
+	): Promise<string | null> {
+		const own = artifactsDirectoryFor(sourceFile);
+		if (!own || sourceHeader?.seanceSource) return own;
+		const parentDir = path.dirname(sourceFile);
+		const root = sessionLeaseRoot(sourceFile);
+		const subagent = root
+			? sourceFile.startsWith(`${root.stem}${path.sep}`)
+			: await storage.exists(`${parentDir}.jsonl`);
+		return subagent ? parentDir : own;
 	}
 
 	/** An inherited `session_init` entry as an inert custom entry keeping the same tree position. */

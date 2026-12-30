@@ -4,6 +4,7 @@ import { isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
 import type { EvalPreludeContext, EvalPreludeDefinition } from "../eval/preludes";
 import type { ToolSession } from "../sdk";
 import { enforceInlineByteCap } from "@oh-my-pi/pi-tui/tools/streaming-output";
+import { saveOutputArtifactText } from "./output-meta";
 import { resolveCmuxKind } from "./browser/cmux/rpc";
 import { describeRelayTargets, listRelayTargets, type RelayTarget, resolveSpawnArgs } from "./browser/attach";
 import {
@@ -712,27 +713,15 @@ async function runBrowser(
 	// Final defense at the host-result boundary: a single run can display
 	// tens of KB (large JSON returns, dumped observations). Cap the combined
 	// text inline; the full text stays recoverable via the artifact footer
-	// when allocation succeeds.
+	// when allocation succeeds, and a refused or failed save says so instead.
 	const cappedText = await enforceInlineByteCap(textOnly, {
-		saveArtifact: full => saveBrowserOutputArtifact(session, full),
+		saveArtifact: full => saveOutputArtifactText(session, "browser-original", full),
 	});
 	const nonText = content.filter(part => part.type !== "text");
 	if (cappedText.length === 0) return toolResult(details).content(nonText).done();
 	return toolResult(details)
 		.content([...nonText, { type: "text", text: cappedText }])
 		.done();
-}
-
-/** Persist over-cap browser run output as a session artifact; mirrors the bash minimizer's save path. */
-async function saveBrowserOutputArtifact(session: ToolSession, fullText: string): Promise<string | undefined> {
-	try {
-		const alloc = await session.allocateOutputArtifact?.("browser-original");
-		if (!alloc?.path || !alloc.id) return undefined;
-		await Bun.write(alloc.path, fullText);
-		return alloc.id;
-	} catch {
-		return undefined;
-	}
 }
 
 function describeBrowser(tab: TabSession): string {

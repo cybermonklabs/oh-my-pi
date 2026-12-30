@@ -80,6 +80,15 @@ export interface SessionHeader {
 	 * source: `history://`, `artifact://`, and `agent://` read them from there.
 	 */
 	seanceSource?: string;
+	/**
+	 * A seance fork's inherited artifact stores, nearest first: the store of the
+	 * session that wrote the source transcript (a subagent's is its spawner's
+	 * directory, the one it shares), then each store the source itself inherited.
+	 * `artifact://<n>` from the inherited transcript resolves against these, and
+	 * the fork allocates its own ids past every id they hold. Absent on older
+	 * forks, which read `seanceSource` less `.jsonl`.
+	 */
+	seanceArtifactsDirs?: string[];
 }
 
 export interface NewSessionOptions {

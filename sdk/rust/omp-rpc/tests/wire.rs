@@ -200,3 +200,14 @@ fn result_unwrap_and_nullable() {
 	assert!(CancelSubagentCommand::decode(None).is_err());
 	assert!(<SteerCommand as Command>::decode(None).is_ok());
 }
+
+/// A bash result names why its output has no artifact, as a string.
+#[test]
+fn bash_result_artifact_error_is_a_string() {
+	let raw = json!({
+		"output": "tail", "cancelled": false, "truncated": true, "totalLines": 400, "totalBytes": 40000,
+		"outputLines": 10, "outputBytes": 1000, "artifactError": "refused:EACCES",
+	});
+	let result: BashResult = serde_json::from_value(raw).expect("a string artifactError decodes");
+	assert_eq!(serde_json::to_value(&result).unwrap()["artifactError"], json!("refused:EACCES"));
+}

@@ -8,7 +8,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent, logger, toError } from "@oh-my-pi/pi-utils";
 import { replaceFileAtomically } from "../utils/atomic-file";
-import { artifactIdFromName } from "./artifact-filenames";
+import { artifactIdFromName, artifactIdHeldByName } from "./artifact-filenames";
 
 /**
  * Sanitize a tool name for safe use as the middle segment of the artifact
@@ -76,9 +76,10 @@ export async function writeArtifact(path: string, content: string): Promise<numb
 export interface ArtifactManagerApi {
 	/** Artifact directory path; may not exist until the first artifact is saved. */
 	readonly dir: string;
-	/** Allocate the next artifact id. */
-	allocateId(): number;
-	/** Allocate a new artifact path and id without writing content. */
+	/**
+	 * Allocate a new artifact path and id without writing content. The only way to an id: it scans the
+	 * directory and every reserved one first, so the id is held by no file in any of them.
+	 */
 	allocatePath(toolType: string): Promise<{ id: string; path: string }>;
 	/** Save `content` as a new artifact; returns its id. */
 	save(content: string, toolType: string): Promise<string>;
@@ -105,22 +106,24 @@ export class ArtifactManager implements ArtifactManagerApi {
 	#dirCreated = false;
 	#initPromise: Promise<void> | null = null;
 	readonly #ready: Promise<void> | undefined;
-	readonly #reservedIdsDir: string | undefined;
+	readonly #reservedIdsDirs: readonly string[];
 
 	/**
 	 * @param dir Directory that will hold artifact files. Created lazily on first save.
 	 * @param ready Settles once `dir` is seeded (a session move copying the previous
 	 *   session's artifacts in the background). Id scans and lookups wait for it,
 	 *   so new ids never collide with copied ones. Must not reject.
-	 * @param reservedIdsDir Read-only directory whose ids stay reserved: a seance
-	 *   fork allocates past its source's ids so `artifact://<n>` from the inherited
-	 *   transcript keeps naming the source artifact. A read of it the system
-	 *   refuses fails the save, as a refused read of `dir` does.
+	 * @param reservedIdsDirs Read-only directories whose ids stay reserved: a seance
+	 *   fork allocates past the ids of every store its inherited transcript names
+	 *   (the source's writer's store and those the source itself inherited), so
+	 *   `artifact://<n>` from that transcript keeps naming the writer's artifact even
+	 *   though the fork's own directory is read first. A missing one reserves nothing;
+	 *   a read of one the system refuses fails the save, as a refused read of `dir` does.
 	 */
-	constructor(dir: string, ready?: Promise<void>, reservedIdsDir?: string) {
+	constructor(dir: string, ready?: Promise<void>, reservedIdsDirs: readonly string[] = []) {
 		this.#dir = dir;
 		this.#ready = ready;
-		this.#reservedIdsDir = reservedIdsDir;
+		this.#reservedIdsDirs = reservedIdsDirs;
 	}
 
 	/**
@@ -153,24 +156,26 @@ export class ArtifactManager implements ArtifactManagerApi {
 	/**
 	 * Scan existing artifact files to find the next available ID.
 	 * This ensures we don't overwrite artifacts when resuming a session, and that
-	 * a seance fork takes no id its source holds. Only a missing directory reads
+	 * a seance fork takes no id a store it reads holds. Every file counts whatever
+	 * its name form (`<id>.<tool>.log`, `<id>.json`, any `<id>.<ext>`), since
+	 * `artifact://<id>` resolves to any of them. Only a missing directory reads
 	 * as empty; any other read error (no permission, no free file handles) rejects.
 	 */
 	async #scanExistingIds(): Promise<void> {
 		const files = await this.listFiles();
-		if (this.#reservedIdsDir) {
+		for (const reservedDir of this.#reservedIdsDirs) {
 			try {
-				files.push(...(await fs.readdir(this.#reservedIdsDir)));
+				files.push(...(await fs.readdir(reservedDir)));
 			} catch (error) {
-				// A missing source artifacts dir reserves nothing. A refused read is
-				// not an empty one: an id allocated from it can be one the source
-				// holds, and the fork's artifact://<n> would then shadow the source's.
+				// A missing store reserves nothing. A refused read is not an empty
+				// one: an id allocated from it can be one the store holds, and the
+				// fork's artifact://<n> would then shadow the store's.
 				if (!isEnoent(error)) throw error;
 			}
 		}
 		let maxId = -1;
 		for (const file of files) {
-			const artifactId = artifactIdFromName(file);
+			const artifactId = artifactIdHeldByName(file);
 			if (artifactId !== undefined) {
 				const id = parseInt(artifactId, 10);
 				if (id > maxId) maxId = id;
@@ -180,21 +185,14 @@ export class ArtifactManager implements ArtifactManagerApi {
 	}
 
 	/**
-	 * Atomically allocate next artifact ID.
-	 * IDs are sequential within the session.
-	 */
-	allocateId(): number {
-		return this.#nextId++;
-	}
-
-	/**
-	 * Allocate a new artifact path and ID without writing content.
+	 * Allocate a new artifact path and ID without writing content. IDs are
+	 * sequential within the session, and handed out only after the scans above.
 	 *
 	 * @param toolType Tool name for file extension (e.g., "bash", "read")
 	 */
 	async allocatePath(toolType: string): Promise<{ id: string; path: string }> {
 		await this.#ensureDir();
-		const id = String(this.allocateId());
+		const id = String(this.#nextId++);
 		const filename = `${id}.${sanitizeToolType(toolType)}.log`;
 		return { id, path: path.join(this.#dir, filename) };
 	}

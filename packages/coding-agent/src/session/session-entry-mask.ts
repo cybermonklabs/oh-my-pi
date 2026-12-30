@@ -247,7 +247,7 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 			"requestCaptureStop",
 			"requestCaptureDestination",
 		],
-		stringArrays: ["additionalDirectories", "previousSessionFiles"],
+		stringArrays: ["additionalDirectories", "previousSessionFiles", "seanceArtifactsDirs"],
 	},
 	/** KR1: the build that wrote an entry. `label` is masked. */
 	runtime: { strings: ["version", "commit", "branch", "diff"] },

@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import type { AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import { formatBytes, materializeString, sanitizeText } from "@oh-my-pi/pi-utils";
 import { sanitizeWithOptionalSixelPassthrough } from "../render/sixel";
+import { formatArtifactErrorNotice } from "./output-meta";
 
 // =============================================================================
 // Constants
@@ -33,8 +34,26 @@ const ELLIPSIS = "…";
 // Interfaces
 // =============================================================================
 
-/** First failed artifact I/O operation; safe to persist without exposing filesystem errors. */
-export type OutputArtifactError = "open" | "write" | "flush" | "end";
+/**
+ * Why a result's full output has no artifact, safe to persist without exposing filesystem errors: the first failed
+ * artifact I/O operation of a capture that started (`open`, `write`, `flush`, `end`), or `refused:<CODE>` when the
+ * session refused the artifact before any byte was written (its store could not be read or created), with the
+ * error's code ({@link artifactSaveRefusal}).
+ */
+export type OutputArtifactError = "open" | "write" | "flush" | "end" | `refused:${string}`;
+
+/**
+ * The {@link OutputArtifactError} for an artifact the session refused: `refused:` and the error's code (`EACCES`,
+ * `EMFILE`), or `refused:error` when it has none. Only the code is kept, never the message: a message can name a
+ * path, and the value is persisted with the result.
+ */
+export function artifactSaveRefusal(error: unknown): OutputArtifactError {
+	const code =
+		typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
+			? error.code.toUpperCase().replace(/[^A-Z0-9_]+/g, "_")
+			: "";
+	return `refused:${code.length > 0 ? code.slice(0, 32) : "error"}`;
+}
 
 /** Captured output with inline truncation and artifact storage metadata. */
 export interface OutputSummary {
@@ -70,6 +89,30 @@ export interface OutputSummary {
 	/** Full raw output was not completely saved; artifactId is unavailable. */
 	artifactError?: OutputArtifactError;
 }
+
+/**
+ * Whether a capture's inline `output` leaves bytes of the output out: a window cut (`truncated`), or lines the
+ * per-line column cap cut. Only then does a missing artifact lose anything.
+ */
+export function outputLeftOut(summary: Pick<OutputSummary, "truncated" | "columnTruncatedLines">): boolean {
+	return summary.truncated || (summary.columnTruncatedLines ?? 0) > 0;
+}
+
+/**
+ * Keep a refused output artifact (`allocateOutputArtifact`'s `error`) on a capture's summary when its output was cut
+ * short. Nothing was saved, so the summary's `artifactError` notice says the save was refused, why, and that no link
+ * recovers what the result leaves out. A capture whose output arrived whole lost nothing and says nothing.
+ */
+export function keepArtifactRefusal(summary: OutputSummary, refusal: OutputArtifactError | undefined): void {
+	if (refusal && !summary.artifactError && outputLeftOut(summary)) summary.artifactError = refusal;
+}
+
+/**
+ * What saving a tool's full text as a session artifact gave: the artifact's id, `{ error }` when nothing usable was
+ * saved (the session refused the artifact, `refused:<CODE>`, or its write failed, `write`), or `undefined` when the
+ * session keeps no artifacts.
+ */
+export type ArtifactSaveOutcome = string | { error: OutputArtifactError } | undefined;
 
 /** Inline capture, artifact storage, and streaming callback options. */
 export interface OutputSinkOptions {
@@ -720,9 +763,10 @@ export interface InlineByteCapOptions {
 	/**
 	 * Persist the full text as a session artifact. When an artifact id is
 	 * returned, a `[raw output: artifact://<id>]` footer is appended so the
-	 * elided bytes stay recoverable.
+	 * elided bytes stay recoverable; when the save failed (`{ error }`), a notice
+	 * that says so, and why, since no link recovers them.
 	 */
-	saveArtifact?: (full: string) => string | undefined | Promise<string | undefined>;
+	saveArtifact?: (full: string) => ArtifactSaveOutcome | Promise<ArtifactSaveOutcome>;
 }
 
 /** Drop the partial last line of a head window (keep it if there is no newline at all). */
@@ -745,7 +789,8 @@ function trimTailToLineBoundary(text: string): string {
  * ~60% of the budget from the head and ~25% from the tail — cut on line
  * boundaries, never splitting a multi-byte UTF-8 sequence — with an elision
  * marker between. The remaining ~15% is slack for the marker and the optional
- * `[raw output: artifact://<id>]` footer, so the result stays under `maxBytes`.
+ * `[raw output: artifact://<id>]` footer (or the notice of a failed save), so
+ * the result stays under `maxBytes`.
  */
 export async function enforceInlineByteCap(text: string, options: InlineByteCapOptions): Promise<string> {
 	const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
@@ -759,10 +804,14 @@ export async function enforceInlineByteCap(text: string, options: InlineByteCapO
 	const marker = `[…${elidedBytes}B elided…]`;
 	let composed = `${head}\n${marker}\n${tail}`;
 
-	const artifactId = await options.saveArtifact?.(text);
-	if (artifactId) {
+	const saved = await options.saveArtifact?.(text);
+	const footer =
+		typeof saved === "string"
+			? saved && `[raw output: artifact://${saved}]`
+			: saved && `[${formatArtifactErrorNotice(saved.error)}]`;
+	if (footer) {
 		const sep = composed.endsWith(NL) ? "" : NL;
-		composed += `${sep}[raw output: artifact://${artifactId}]`;
+		composed += `${sep}${footer}`;
 	}
 	return composed;
 }

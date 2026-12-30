@@ -167,6 +167,7 @@ import { type FileSlashCommand, loadSlashCommands as loadSlashCommandsInternal }
 import type { HindsightSessionStateApi } from "./hindsight/state";
 import { LocalProtocolHandler, type LocalProtocolOptions, outRepliesActive } from "./internal-urls";
 import { stripXdUrlPrefix } from "@oh-my-pi/pi-tui/tools/xd-url";
+import { artifactSaveRefusal } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import { holdSharedLsp } from "./lsp/client";
 import { LSP_STARTUP_EVENT_CHANNEL, type LspStartupEvent } from "./lsp/startup-events";
 import {
@@ -2994,6 +2995,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			get seanceSourceArtifactsDir() {
 				return sessionManager.getSeanceSourceArtifactsDir() ?? undefined;
 			},
+			get seanceArtifactsDirs() {
+				return sessionManager.getSeanceArtifactsDirs();
+			},
 			get hasEditTool() {
 				const requestedToolNames = options.toolNames ? normalizeToolNames(options.toolNames) : undefined;
 				return restrictToolNames
@@ -3132,8 +3136,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			allocateOutputArtifact: async toolType => {
 				try {
 					return await sessionManager.allocateArtifactPath(toolType);
-				} catch {
-					return {};
+				} catch (error) {
+					// The caller shows the refusal with the result it cuts short: no link recovers that output.
+					const refusal = artifactSaveRefusal(error);
+					logger.warn("Output artifact save refused", { toolType, error: refusal });
+					return { error: refusal };
 				}
 			},
 			getArtifactManager: () => sessionManager.getArtifactManager(),

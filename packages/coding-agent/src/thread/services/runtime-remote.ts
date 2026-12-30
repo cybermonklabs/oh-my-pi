@@ -46,7 +46,6 @@ export type EventBusProtocol = {
 /** Protocol of kind {@link ARTIFACT_MANAGER_KIND}. */
 export type ArtifactManagerProtocol = {
 	dir: RpcMethod<[], string>;
-	allocateId: RpcMethod<[], number>;
 	allocatePath: RpcMethod<[toolType: string], { id: string; path: string }>;
 	exists: RpcMethod<[id: string], boolean>;
 	listFiles: RpcMethod<[], string[]>;
@@ -245,10 +244,6 @@ export class RemoteArtifactManager implements ArtifactManagerApi {
 	get dir(): string {
 		this.#dir ??= this.#remote.callSync("dir");
 		return this.#dir;
-	}
-
-	allocateId(): number {
-		return this.#remote.callSync("allocateId");
 	}
 
 	allocatePath(toolType: string): Promise<{ id: string; path: string }> {

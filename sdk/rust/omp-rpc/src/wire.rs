@@ -3218,8 +3218,9 @@ pub struct BashResult {
 	/// The per-line column cap in UTF-8 bytes, set when it cut a line.
 	#[serde(rename = "columnMax", default, skip_serializing_if = "Option::is_none")]
 	pub column_max: Option<i64>,
+	/// Why `output` has no artifact: the artifact operation that failed (`open`, `write`, `flush`, `end`), or `refused:<CODE>` when the session refused the artifact, with the error's code.
 	#[serde(rename = "artifactError", default, skip_serializing_if = "Option::is_none")]
-	pub artifact_error: Option<Map<String, Value>>,
+	pub artifact_error: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub minimized: Option<Map<String, Value>>,
 	#[serde(rename = "workingDir", default, skip_serializing_if = "Option::is_none")]
@@ -7102,11 +7103,10 @@ impl Command for BashCommand {
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		let mut data = data.unwrap_or_else(|| Value::Object(Map::new()));
 		// Raw JSON is moved into its fields, not rebuilt through serde (see `crate::deep`).
-		let mut raw = crate::deep::Detached::new(&mut data, [("artifactError", Value::Null), ("minimized", Value::Null), ("trace", Value::Null)]);
+		let mut raw = crate::deep::Detached::new(&mut data, [("minimized", Value::Null), ("trace", Value::Null)]);
 		let mut result = serde_json::from_value::<BashResult>(data)?;
-		raw.place(0, "artifactError", &mut result.artifact_error)?;
-		raw.place(1, "minimized", &mut result.minimized)?;
-		raw.place(2, "trace", &mut result.trace)?;
+		raw.place(0, "minimized", &mut result.minimized)?;
+		raw.place(1, "trace", &mut result.trace)?;
 		Ok(result)
 	}
 }

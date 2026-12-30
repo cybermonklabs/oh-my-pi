@@ -175,7 +175,10 @@ export const stateDefs = {
 			"First and last lines the column cap cut, numbered as in the artifact; absent when the numbering cannot match it.",
 		),
 		"columnMax?": doc("number.integer", "The per-line column cap in UTF-8 bytes, set when it cut a line."),
-		"artifactError?": JSON_OBJECT,
+		"artifactError?": doc(
+			"string",
+			"Why `output` has no artifact: the artifact operation that failed (`open`, `write`, `flush`, `end`), or `refused:<CODE>` when the session refused the artifact, with the error's code.",
+		),
 		"minimized?": JSON_OBJECT,
 		"workingDir?": "string",
 		"images?": "ImageContent[]",

@@ -419,7 +419,7 @@ import { writeArtifact } from "./artifacts";
 import { type PowerAssertionHandle, startPowerAssertion } from "./power-assertion-backend";
 import { renderAttachmentSourceNotice } from "./attachment-source-notice";
 import { formatArtifactErrorNotice, type OutputMeta, stripOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
-import { truncateMiddle } from "@oh-my-pi/pi-tui/tools/streaming-output";
+import { artifactSaveRefusal, truncateMiddle } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import {
 	ASYNC_INLINE_RESULT_MAX_CHARS,
 	ASYNC_PREVIEW_MAX_CHARS,
@@ -7123,6 +7123,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			logger.warn("Failed to persist async follow-up artifact", {
 				error: error instanceof Error ? error.message : String(error),
 			});
+			// Nothing was saved: the follow-up says so, and why, since no link recovers what the preview leaves out.
+			return `${preview}\n[${formatArtifactErrorNotice(artifactSaveRefusal(error))}]`;
 		}
 		return preview;
 	}

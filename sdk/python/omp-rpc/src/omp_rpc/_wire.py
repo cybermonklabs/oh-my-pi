@@ -712,7 +712,8 @@ class BashResult:
     """First and last lines the column cap cut, numbered as in the artifact; absent when the numbering cannot match it."""
     column_max: int | None = None
     """The per-line column cap in UTF-8 bytes, set when it cut a line."""
-    artifact_error: JsonObject | None = None
+    artifact_error: str | None = None
+    """Why `output` has no artifact: the artifact operation that failed (`open`, `write`, `flush`, `end`), or `refused:<CODE>` when the session refused the artifact, with the error's code."""
     minimized: JsonObject | None = None
     working_dir: str | None = None
     images: tuple[ImageContent, ...] | None = None
@@ -2113,7 +2114,7 @@ def parse_bash_result(value: object, path: str = "BashResult") -> BashResult:
         column_truncated_lines=optional(payload, "columnTruncatedLines", decode_int, path),
         column_truncated_range=optional(payload, "columnTruncatedRange", parse_line_range, path),
         column_max=optional(payload, "columnMax", decode_int, path),
-        artifact_error=optional(payload, "artifactError", decode_json_object, path),
+        artifact_error=optional(payload, "artifactError", decode_str, path),
         minimized=optional(payload, "minimized", decode_json_object, path),
         working_dir=optional(payload, "workingDir", decode_str, path),
         images=optional(payload, "images", array(parse_image_content), path),

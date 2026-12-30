@@ -1241,6 +1241,7 @@ const KEEP_HEADER: StoredRecord = {
 	continuationOf: "keep-continued-session",
 	previousSessionFiles: ["/srv/keep-moved/session.jsonl"],
 	seanceSource: "/srv/keep-seance/session.jsonl",
+	seanceArtifactsDirs: ["/srv/keep-seance/store"],
 	providerPromptCacheKey: "keep-cache-key",
 	taskPromptCacheKey: "keep-job-cache-key",
 };
@@ -1984,6 +1985,7 @@ const KEEP_ROWS: readonly KeepRow[] = [
 			"continuationOf",
 			"previousSessionFiles.0",
 			"seanceSource",
+			"seanceArtifactsDirs.0",
 			"providerPromptCacheKey",
 			"taskPromptCacheKey",
 		],

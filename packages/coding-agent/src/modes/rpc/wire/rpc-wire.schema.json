@@ -2846,9 +2846,8 @@
 					"description": "The per-line column cap in UTF-8 bytes, set when it cut a line."
 				},
 				"artifactError": {
-					"type": "object",
-					"properties": {},
-					"additionalProperties": {}
+					"type": "string",
+					"description": "Why `output` has no artifact: the artifact operation that failed (`open`, `write`, `flush`, `end`), or `refused:<CODE>` when the session refused the artifact, with the error's code."
 				},
 				"minimized": {
 					"type": "object",

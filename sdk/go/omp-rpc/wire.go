@@ -2646,8 +2646,9 @@ type BashResult struct {
 	// First and last lines the column cap cut, numbered as in the artifact; absent when the numbering cannot match it.
 	ColumnTruncatedRange *LineRange `json:"columnTruncatedRange,omitempty"`
 	// The per-line column cap in UTF-8 bytes, set when it cut a line.
-	ColumnMax     *int64                     `json:"columnMax,omitempty"`
-	ArtifactError map[string]json.RawMessage `json:"artifactError,omitempty"`
+	ColumnMax *int64 `json:"columnMax,omitempty"`
+	// Why `output` has no artifact: the artifact operation that failed (`open`, `write`, `flush`, `end`), or `refused:<CODE>` when the session refused the artifact, with the error's code.
+	ArtifactError *string                    `json:"artifactError,omitempty"`
 	Minimized     map[string]json.RawMessage `json:"minimized,omitempty"`
 	WorkingDir    *string                    `json:"workingDir,omitempty"`
 	Images        []ImageContent             `json:"images,omitempty"`

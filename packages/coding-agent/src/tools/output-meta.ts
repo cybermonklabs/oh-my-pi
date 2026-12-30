@@ -19,6 +19,9 @@ import type { Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
 
 import {
+	type ArtifactSaveOutcome,
+	artifactSaveRefusal,
+	type OutputArtifactError,
 	type OutputSummary,
 	type TruncationResult,
 	truncateMiddle,
@@ -31,6 +34,7 @@ import {
 	type TruncationMeta,
 } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { renderError } from "./tool-errors";
+import type { ToolSession } from "./index";
 import {
 	cfgToolsArtifactHeadBytes,
 	cfgToolsArtifactMaxBytes,
@@ -73,6 +77,8 @@ export interface TruncationMetaInput {
 	maxBytes?: number;
 	/** Override the derived continuation line; `null` suppresses an unsafe continuation hint. */
 	nextOffset?: number | null;
+	/** Why the full output has no artifact ({@link OutputArtifactError}); its notice says so when the output was cut. */
+	artifactError?: OutputArtifactError;
 }
 
 export interface TruncationSummaryOptions {
@@ -106,6 +112,7 @@ export class OutputMetaBuilder {
 	/** Add truncation info from TruncationResult. No-op if not truncated. */
 	truncation(result: TruncationResult, options: TruncationMetaInput): this {
 		if (!result.truncated) return this;
+		if (options.artifactError) this.#meta.artifactError = options.artifactError;
 
 		const { direction, startLine = 1, totalFileLines, artifactId, maxBytes } = options;
 		const outputLines = result.outputLines ?? result.totalLines;
@@ -469,6 +476,40 @@ export function outputMeta(): OutputMetaBuilder {
 	return new OutputMetaBuilder();
 }
 
+/**
+ * Save a tool's full text as a session artifact of type `toolType`. Never throws: a refused artifact gives
+ * `{ error: "refused:<CODE>" }` and a failed write `{ error: "write" }`, so the caller that cuts the text can say that
+ * nothing recovers what it left out (the inline byte cap does). `undefined` when the session keeps no
+ * artifacts.
+ */
+export async function saveOutputArtifactText(
+	session: Pick<ToolSession, "allocateOutputArtifact">,
+	toolType: string,
+	text: string,
+): Promise<ArtifactSaveOutcome> {
+	let allocated: { id?: string; path?: string; error?: OutputArtifactError } | undefined;
+	try {
+		allocated = await session.allocateOutputArtifact?.(toolType);
+	} catch (error) {
+		allocated = { error: artifactSaveRefusal(error) };
+	}
+	if (allocated?.error) {
+		logger.warn("Tool output artifact refused", { toolType, error: allocated.error });
+		return { error: allocated.error };
+	}
+	if (!allocated?.path || !allocated.id) return undefined;
+	try {
+		await Bun.write(allocated.path, text);
+	} catch (error) {
+		logger.warn("Tool output artifact write failed", {
+			toolType,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return { error: "write" };
+	}
+	return allocated.id;
+}
+
 // =============================================================================
 // Notice formatting
 // =============================================================================
@@ -628,12 +669,15 @@ async function spillLargeResultToArtifact(
 	// `enforceInlineByteCap`: always truncate past the threshold, and only
 	// attach the `artifact://` recovery link when the save actually succeeded.
 	let artifactId: string | undefined;
+	// A refused save keeps nothing: the result says so, and why, since no link recovers what it elides.
+	let artifactError: OutputArtifactError | undefined;
 	// A failed stream capture only left a preview here. Saving that preview
 	// would invent a misleading full-output recovery link, not recover the log.
 	if (!existingMeta?.artifactError) {
 		try {
 			artifactId = await sessionManager.saveArtifact(fullText, toolName);
 		} catch (error) {
+			artifactError = artifactSaveRefusal(error);
 			logger.warn("Failed to spill large tool result to artifact", {
 				tool: toolName,
 				error: error instanceof Error ? error.message : String(error),
@@ -712,7 +756,11 @@ async function spillLargeResultToArtifact(
 		};
 	}
 
-	const newMeta: OutputMeta = { ...existingMeta, truncation: truncationMeta };
+	const newMeta: OutputMeta = {
+		...existingMeta,
+		truncation: truncationMeta,
+		...(artifactError ? { artifactError } : {}),
+	};
 	const newDetails = { ...result.details, meta: newMeta };
 
 	// Prune the raw payload only MCP results duplicate into `details.rawContent`.

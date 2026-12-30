@@ -45,6 +45,7 @@ import type { AgentOutputManager } from "../task/output-manager";
 import { type AgentDefinition, canSpawnAtDepth } from "../task/types";
 import type { PerCallModelAdvertisement } from "../task/model-approval";
 import { type StructuredSubagentSchemaMode } from "@oh-my-pi/pi-tui/tools/task";
+import type { OutputArtifactError } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { EventBus } from "../utils/event-bus";
 import { WebSearchTool } from "../web/search";
@@ -363,8 +364,16 @@ export interface ToolSession {
 	 * required yield tool). Suppresses automatic tool-set expansion.
 	 */
 	restrictToolNames?: boolean;
-	/** Seance forks: the consulted session's artifacts dir, read in place by history://, artifact://, agent://. */
+	/**
+	 * Seance forks: the store of the session that wrote the consulted transcript, read in place by history://,
+	 * artifact://, agent://.
+	 */
 	readonly seanceSourceArtifactsDir?: string;
+	/**
+	 * Seance forks: every store the inherited transcript names, nearest first ({@link seanceSourceArtifactsDir} is
+	 * the first). `artifact://<n>` reads the fork's own store, then these.
+	 */
+	readonly seanceArtifactsDirs?: readonly string[];
 	/** Task recursion depth (0 = top-level, 1 = first child, etc.) */
 	taskDepth?: number;
 	/** Get this agent's eval executor session ID; keys its retained JS/Python/Ruby/Julia state. */
@@ -467,8 +476,12 @@ export interface ToolSession {
 	getArtifactsDir?: () => string | null;
 	/** Get the ArtifactManager backing this session (shared across parent + subagents). */
 	getArtifactManager?: () => ArtifactManagerApi | null;
-	/** Allocate a new artifact path and ID for session-scoped truncated output. */
-	allocateOutputArtifact?: (toolType: string) => Promise<{ id?: string; path?: string }>;
+	/**
+	 * Allocate a new artifact path and ID for session-scoped truncated output. When the session refuses the artifact
+	 * (its store cannot be read or created), `error` says why and neither `id` nor `path` is set: a caller that cuts
+	 * output short shows the refusal, since no link recovers what it leaves out.
+	 */
+	allocateOutputArtifact?: (toolType: string) => Promise<{ id?: string; path?: string; error?: OutputArtifactError }>;
 	/** Get session spawns */
 	getSessionSpawns: () => string | null;
 	/** Session-scoped agent definitions (user-tagged model pseudonyms) merged after discovered agents. */

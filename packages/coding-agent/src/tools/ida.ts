@@ -24,7 +24,7 @@ import {
 import idaDescription from "../prompts/tools/ida.md" with { type: "text" };
 import type { ToolSession } from ".";
 import { truncateForPrompt } from "./approval";
-import { saveArtifactText } from "./gh-common";
+import { saveOutputArtifactText } from "./output-meta";
 import { resolveToCwd } from "./path-utils";
 import { cfgToolsMaxTimeout } from "./settings";
 import { toolResult } from "./tool-result";
@@ -214,7 +214,7 @@ export class IdaTool implements AgentTool<typeof idaSchema, IdaToolDetails> {
 				if (res.value !== null) parts.push(`=> ${res.value}`);
 				if (res.error !== null) parts.push(res.error.trimEnd());
 				const text = await enforceInlineByteCap(parts.length > 0 ? parts.join("\n") : "(no output)", {
-					saveArtifact: full => saveArtifactText(this.session, "ida", full).catch(() => undefined),
+					saveArtifact: full => saveOutputArtifactText(this.session, "ida", full),
 				});
 				return result
 					.text(text)

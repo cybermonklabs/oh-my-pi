@@ -3,11 +3,12 @@ import { logger } from "@oh-my-pi/pi-utils";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { CwdLookupMemo } from "../utils/forge-cli";
 import { github } from "../utils/github";
-import type { ToolSession } from ".";
 import type { GhToolDetails } from "@oh-my-pi/pi-tui/tools/github";
 import type { GhLabel, GhUser } from "./gh-types";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { toolResult } from "./tool-result";
+import { formatArtifactErrorNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
+import type { OutputArtifactError } from "@oh-my-pi/pi-tui/tools/streaming-output";
 
 export function normalizeText(value: string | null | undefined): string {
 	return (value ?? "").replaceAll("\r\n", "\n").replaceAll("\r", "\n").replaceAll("\t", "    ").trim();
@@ -333,36 +334,34 @@ export async function tryResolveCurrentRepoFresh(
 	}
 }
 
-export async function saveArtifactText(
-	session: ToolSession,
-	toolType: string,
+/**
+ * `text` with a reference to the artifact that holds its full form, or, when that save failed (`artifactError`), a
+ * notice that says so, and why, since no link recovers what `text` leaves out.
+ */
+export function appendArtifactReference(
 	text: string,
-): Promise<string | undefined> {
-	const { path: artifactPath, id: artifactId } = (await session.allocateOutputArtifact?.(toolType)) ?? {};
-	if (!artifactPath || !artifactId) {
-		return undefined;
-	}
-
-	await Bun.write(artifactPath, text);
-	return artifactId;
-}
-
-export function appendArtifactReference(text: string, artifactId: string | undefined, label: string): string {
-	if (!artifactId) {
-		return text;
-	}
-
-	return `${text}\n\n${label}: artifact://${artifactId}`;
+	artifactId: string | undefined,
+	label: string,
+	artifactError?: OutputArtifactError,
+): string {
+	if (artifactId) return `${text}\n\n${label}: artifact://${artifactId}`;
+	if (artifactError) return `${text}\n\n[${formatArtifactErrorNotice(artifactError)}]`;
+	return text;
 }
 
 export function buildTextResult(
 	text: string,
 	sourceUrl?: string,
 	details?: GhToolDetails,
-	options?: { artifactId?: string; artifactLabel?: string; useless?: boolean },
+	options?: { artifactId?: string; artifactError?: OutputArtifactError; artifactLabel?: string; useless?: boolean },
 ): AgentToolResult<GhToolDetails> {
 	const builder = toolResult<GhToolDetails>(details).text(
-		appendArtifactReference(text, options?.artifactId, options?.artifactLabel ?? "Saved artifact"),
+		appendArtifactReference(
+			text,
+			options?.artifactId,
+			options?.artifactLabel ?? "Saved artifact",
+			options?.artifactError,
+		),
 	);
 	if (sourceUrl) {
 		builder.sourceUrl(sourceUrl);

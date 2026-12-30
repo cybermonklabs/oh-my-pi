@@ -41,7 +41,7 @@ import type {
 	ClientBridgeTerminalHandle,
 	ClientBridgeTerminalOutput,
 } from "../session/client-bridge";
-import { DEFAULT_MAX_BYTES, enforceInlineByteCap } from "@oh-my-pi/pi-tui/tools/streaming-output";
+import { DEFAULT_MAX_BYTES, enforceInlineByteCap, keepArtifactRefusal } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import { resolveCliEntryCmd } from "../subprocess/worker-client";
 import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
 import type { ToolSession } from ".";
@@ -57,7 +57,12 @@ import { serviceLogs, startService, type ServiceReady } from "../launch/services
 import { isFindEnabled } from "./jfind";
 import { formatArtifactErrorNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { formatOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
-import { outputMeta, resolveInlineByteCapBudget, resolveOutputSinkArtifactMaxBytes } from "./output-meta";
+import {
+	outputMeta,
+	resolveInlineByteCapBudget,
+	resolveOutputSinkArtifactMaxBytes,
+	saveOutputArtifactText,
+} from "./output-meta";
 import { resolveShellDirectory, resolveToCwd } from "./path-utils";
 import {
 	extractLeadingCdTarget,
@@ -406,15 +411,10 @@ function resolveBashPatternDecision(
 	return { kind: "unmatched" };
 }
 
+/** Save the original of minimized output; the minimizer keeps the raw stream when no id comes back. */
 async function saveBashOriginalArtifact(session: ToolSession, originalText: string): Promise<string | undefined> {
-	try {
-		const alloc = await session.allocateOutputArtifact?.("bash-original");
-		if (!alloc?.path || !alloc.id) return undefined;
-		await Bun.write(alloc.path, originalText);
-		return alloc.id;
-	} catch {
-		return undefined;
-	}
+	const saved = await saveOutputArtifactText(session, "bash-original", originalText);
+	return typeof saved === "string" ? saved : undefined;
 }
 
 /** The session artifacts a sealed run's result names: the trace artifact (`bash-trace`) and its seek index. */
@@ -1050,7 +1050,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			maxBytes: resolveInlineByteCapBudget(this.session.settings),
 			saveArtifact: result.artifactError
 				? undefined
-				: (full: string) => result.artifactId ?? saveBashOriginalArtifact(this.session, full),
+				: (full: string) => result.artifactId ?? saveOutputArtifactText(this.session, "bash-original", full),
 		};
 
 		if (isTimeout) {
@@ -1269,8 +1269,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				let traceSettled = false;
 				// Inside the try: every way out of the run settles `completion`, which a cancelled foreground wait awaits.
 				try {
-					const { path: artifactPath, id: artifactId } =
-						(await this.session.allocateOutputArtifact?.("bash")) ?? {};
+					const {
+						path: artifactPath,
+						id: artifactId,
+						error: artifactRefusal,
+					} = (await this.session.allocateOutputArtifact?.("bash")) ?? {};
 					const showTrace = cfgDisplayShellVisualization.get(this.session.settings);
 					allocatedTrace = showTrace ? pendingBashTrace(this.session, artifactPath) : undefined;
 					const wallTimeStart = performance.now();
@@ -1324,6 +1327,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						liveTrace = undefined;
 						outputTap.close();
 					});
+					keepArtifactRefusal(result, artifactRefusal);
 					const settledTrace = await settleBashTraceArtifacts(this.session, allocatedTrace, traceSealed);
 					const traceArtifacts = settledTrace.artifacts;
 					traceArtifactError ??= settledTrace.error;
@@ -2075,7 +2079,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}
 
 		// Allocate artifact for truncated output storage
-		const { path: artifactPath, id: artifactId } = (await this.session.allocateOutputArtifact?.("bash")) ?? {};
+		const {
+			path: artifactPath,
+			id: artifactId,
+			error: artifactRefusal,
+		} = (await this.session.allocateOutputArtifact?.("bash")) ?? {};
 
 		const interactiveUi = canUseInteractiveBashPty(pty === true, ctx) ? ctx?.ui : undefined;
 		if (pty && !interactiveUi) {
@@ -2162,6 +2170,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			await settleBashTraceArtifacts(this.session, allocatedTrace, false);
 			throw error;
 		}
+		keepArtifactRefusal(result, artifactRefusal);
 		const wallTimeMs = performance.now() - wallTimeStart;
 		const settledTrace = await settleBashTraceArtifacts(this.session, allocatedTrace, traceSealed);
 		const traceArtifacts = settledTrace.artifacts;

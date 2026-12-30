@@ -36,11 +36,11 @@ describe("R3: a seance fork whose source artifact directory cannot be listed", (
 		// Control: a fork that can list the source allocates past its ids, and the source's artifact://0 reads the
 		// source's bytes.
 		const controlDir = fs.mkdtempSync(path.join(root, "control-"));
-		const control = await new ArtifactManager(controlDir, undefined, source).save("FORK", "bash");
+		const control = await new ArtifactManager(controlDir, undefined, [source]).save("FORK", "bash");
 		const controlZero = await seanceRead(controlDir, source, "artifact://0");
 		// Control: a source with no artifact directory reserves nothing.
 		const absentDir = fs.mkdtempSync(path.join(root, "absent-"));
-		const absent = await new ArtifactManager(absentDir, undefined, path.join(root, "no-such-source")).save(
+		const absent = await new ArtifactManager(absentDir, undefined, [path.join(root, "no-such-source")]).save(
 			"FORK",
 			"bash",
 		);
@@ -48,7 +48,7 @@ describe("R3: a seance fork whose source artifact directory cannot be listed", (
 		expect({ control, controlZero, absent }).toEqual({ control: "2", controlZero: "SOURCE-0", absent: "0" });
 
 		const forkDir = fs.mkdtempSync(path.join(root, "fork-"));
-		const fork = new ArtifactManager(forkDir, undefined, source);
+		const fork = new ArtifactManager(forkDir, undefined, [source]);
 		let outcome: unknown;
 		fs.chmodSync(source, 0o000);
 		try {

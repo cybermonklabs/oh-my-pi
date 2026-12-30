@@ -15,7 +15,12 @@ import type { Settings } from "../config/settings";
 import type { ToolSession } from "../sdk";
 import type { AgentStorageApi } from "../session/agent-storage";
 import { URL_SEARCH_DIR } from "../session/artifacts-dir-entries";
-import { DEFAULT_MAX_BYTES, truncateHead, truncateHeadBytes } from "@oh-my-pi/pi-tui/tools/streaming-output";
+import {
+	DEFAULT_MAX_BYTES,
+	type OutputArtifactError,
+	truncateHead,
+	truncateHeadBytes,
+} from "@oh-my-pi/pi-tui/tools/streaming-output";
 import { webpExclusionForModel } from "@oh-my-pi/pi-tui/chat/image-loading";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
 import { CONVERTIBLE_EXTENSIONS } from "../utils/markit";
@@ -1727,11 +1732,13 @@ interface ReadUrlEntry {
 	content: string;
 }
 
+/** Save a URL read's full output as a session artifact; `{ error }` when the session refused the artifact. */
 async function persistReadUrlArtifact(
 	session: ToolSession,
 	output: string,
-): Promise<{ id?: string; path?: string } | undefined> {
+): Promise<{ id?: string; path?: string; error?: OutputArtifactError } | undefined> {
 	const artifact = await session.allocateOutputArtifact?.("read");
+	if (artifact?.error) return { error: artifact.error };
 	if (!artifact?.path) return undefined;
 	await Bun.write(artifact.path, output);
 	return artifact;
@@ -1865,9 +1872,12 @@ export async function executeReadUrl(
 		};
 	}
 	const needsArtifact = truncation.truncated;
+	// A refused save keeps nothing: the cut result says so, and why, since no link recovers the rest.
+	let artifactError: OutputArtifactError | undefined;
 	if (needsArtifact && !entry.artifactId) {
 		const artifact = await persistReadUrlArtifact(session, entry.output);
 		if (artifact?.id) entry = { ...entry, artifactId: artifact.id, artifactPath: artifact.path };
+		else artifactError = artifact?.error;
 	}
 	const output = needsArtifact ? truncation.content : entry.output;
 	const details: ReadUrlToolDetails = {
@@ -1882,7 +1892,7 @@ export async function executeReadUrl(
 
 	const resultBuilder = toolResult(details).content(contentBlocks).sourceUrl(details.finalUrl);
 	if (needsArtifact) {
-		resultBuilder.truncation(truncation, { direction: "head", artifactId: entry.artifactId });
+		resultBuilder.truncation(truncation, { direction: "head", artifactId: entry.artifactId, artifactError });
 	}
 
 	return resultBuilder.done();

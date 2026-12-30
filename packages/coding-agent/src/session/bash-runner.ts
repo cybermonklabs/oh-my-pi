@@ -11,6 +11,7 @@ import {
 } from "../exec/bash-executor";
 import type { ExtensionRunner } from "../extensibility/extensions";
 import { outputMeta } from "../tools/output-meta";
+import { artifactSaveRefusal, type OutputArtifactError, outputLeftOut } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import { clampTimeout } from "../tools/tool-timeouts";
 import type { BashExecutionMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
@@ -128,6 +129,8 @@ export class BashRunner {
 			const abortController = new AbortController();
 			this.#abortControllers.add(abortController);
 			let result: BashResult;
+			// Why the original of minimized output could not be saved, when the session refused it.
+			let artifactRefusal: OutputArtifactError | undefined;
 			try {
 				result = await executeBashCommand(command, {
 					onChunk,
@@ -138,7 +141,11 @@ export class BashRunner {
 					isSessionCurrent: () => this.#host.sessionManager.getSessionId() === target.sessionId,
 					cwd,
 					timeout: clampTimeout("bash", undefined, cfgToolsMaxTimeout.get(this.#host.settings)) * 1000,
-					onMinimizedSave: originalText => this.#saveOriginalArtifact(target, originalText),
+					onMinimizedSave: async originalText => {
+						const saved = await this.#saveOriginalArtifact(target, originalText);
+						artifactRefusal ??= saved.error;
+						return saved.id;
+					},
 					env: shellEnv,
 					useUserShell: options?.useUserShell,
 					pty: options?.pty,
@@ -146,6 +153,8 @@ export class BashRunner {
 			} finally {
 				this.#abortControllers.delete(abortController);
 			}
+			// A refused save of output the result cuts short is named on it: no link recovers what it leaves out.
+			if (artifactRefusal && !result.artifactError && outputLeftOut(result)) result.artifactError = artifactRefusal;
 			if (result.cancelled) this.#cancelledSessionIds.add(target.sessionId);
 			targetTransferred = true;
 			await this.#recordResultForTarget(target, command, result, options);
@@ -296,12 +305,17 @@ export class BashRunner {
 		}
 	}
 
-	async #saveOriginalArtifact(target: BashSessionTarget, originalText: string): Promise<string | undefined> {
+	async #saveOriginalArtifact(
+		target: BashSessionTarget,
+		originalText: string,
+	): Promise<{ id?: string; error?: OutputArtifactError }> {
 		try {
 			const destination = target.destination ?? (await target.pending);
-			return await destination?.manager.saveArtifact(originalText, "bash-original");
-		} catch {
-			return undefined;
+			return { id: await destination?.manager.saveArtifact(originalText, "bash-original") };
+		} catch (error) {
+			const refusal = artifactSaveRefusal(error);
+			logger.warn("Failed to save a user bash command's original output", { error: refusal });
+			return { error: refusal };
 		}
 	}
 

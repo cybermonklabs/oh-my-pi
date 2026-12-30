@@ -106,12 +106,22 @@ async function resolveArtifactFile(url: InternalUrl, context?: ResolveContext): 
 	// id exists in several dirs. Pin resolution to the calling session's
 	// artifacts dir first so `artifact://3` means *this* session's #3.
 	const pinnedDir = context?.localProtocolOptions?.getArtifactsDir?.() ?? null;
-	// A seance reads only its own artifacts plus the consulted source's, in
-	// place; its own ids are allocated past the source's, so neither shadows.
+	// A seance reads only its own artifacts, then each store its inherited
+	// transcript names, in place: the store of the session that wrote it (a
+	// subagent's is its spawner's, the store it shares) and those that store's
+	// session inherited. `artifact://<n>` from the transcript names the
+	// writer's artifact, never the fork's: the fork allocates its own ids past
+	// every id any of those stores holds, under any name form, and a save
+	// fails rather than allocate from a store it could not read.
 	const seanceDir = context?.session?.seanceSourceArtifactsDir;
+	const seanceDirs = context?.session?.seanceArtifactsDirs;
 	const dirs = seanceDir ? [] : artifactsDirsFromRegistry();
-	if (seanceDir) dirs.push(...(pinnedDir ? [pinnedDir] : []), seanceDir);
-	else if (pinnedDir) {
+	if (seanceDir) {
+		if (pinnedDir) dirs.push(pinnedDir);
+		for (const dir of seanceDirs && seanceDirs.length > 0 ? seanceDirs : [seanceDir]) {
+			if (!dirs.includes(dir)) dirs.push(dir);
+		}
+	} else if (pinnedDir) {
 		const pinnedIndex = dirs.indexOf(pinnedDir);
 		if (pinnedIndex >= 0) dirs.splice(pinnedIndex, 1);
 		dirs.unshift(pinnedDir);

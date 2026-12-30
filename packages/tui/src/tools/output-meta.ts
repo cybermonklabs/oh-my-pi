@@ -342,8 +342,15 @@ export function formatStyledArtifactReference(artifactId: string, theme: Theme):
 	return theme.fg("warning", formatFullOutputReference(artifactId));
 }
 
-/** Describe an incomplete artifact capture. */
+/**
+ * Describe an incomplete artifact capture. A refused save (`refused:<CODE>`) wrote nothing, so the notice says
+ * that no link recovers what the result leaves out.
+ */
 export function formatArtifactErrorNotice(error: OutputArtifactError): string {
+	if (error.startsWith("refused:")) {
+		const code = error.slice("refused:".length);
+		return `Full output was not saved (artifact save refused: ${code}); no artifact link recovers the output this result leaves out`;
+	}
 	return `Full output was not saved completely (artifact ${error} failed)`;
 }
 

@@ -23,7 +23,6 @@ import {
 	requireCurrentGitHead,
 	requireNonEmpty,
 	resolveGitHubRepo,
-	saveArtifactText,
 	tryResolveCurrentRepoFresh,
 } from "./gh-common";
 import { pushLine } from "@oh-my-pi/pi-tui/tools/gh-format";
@@ -38,7 +37,8 @@ import type {
 	GithubInput,
 } from "./gh-types";
 import type { GhFailedJobLog, GhRunJobSnapshot, GhRunSnapshot } from "@oh-my-pi/pi-tui/tools/github";
-import { truncateLineBytes } from "@oh-my-pi/pi-tui/tools/streaming-output";
+import { type OutputArtifactError, truncateLineBytes } from "@oh-my-pi/pi-tui/tools/streaming-output";
+import { saveOutputArtifactText } from "./output-meta";
 import { throwIfAborted } from "./tool-errors";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 
@@ -256,6 +256,21 @@ export function buildFailedLogDetails(failedJobLogs: GhFailedJobLog[]): GhRunWat
 		available: entry.available,
 		unavailableReason: entry.unavailableReason,
 	}));
+}
+
+/**
+ * Save a watch's full result (every failed job's log) as a session artifact. When the save failed and the shown
+ * result leaves part of it out, `artifactError` says why: the result then names that nothing recovers the rest.
+ */
+async function saveFullWatchResult(
+	session: ToolSession,
+	toolName: string,
+	full: string,
+	shown: string,
+): Promise<{ artifactId?: string; artifactError?: OutputArtifactError }> {
+	const saved = await saveOutputArtifactText(session, toolName, full);
+	if (typeof saved === "string") return { artifactId: saved };
+	return saved && full !== shown ? { artifactError: saved.error } : {};
 }
 
 function failedJobLogsArtifactLabel(failedJobLogs: GhFailedJobLog[]): string {
@@ -794,16 +809,18 @@ export async function executeRunWatch(
 					state: "completed",
 					failedJobLogs,
 				});
-				const artifactId = await saveArtifactText(
+				const shown = formatRunWatchResult(repo, run, failedJobLogs, tail);
+				const { artifactId, artifactError } = await saveFullWatchResult(
 					session,
 					toolName,
 					formatRunWatchResult(repo, run, failedJobLogs, tail, { mode: "full" }),
+					shown,
 				);
 				return buildTextResult(
-					formatRunWatchResult(repo, run, failedJobLogs, tail),
+					shown,
 					run.url,
 					{ ...finalDetails, artifactId },
-					{ artifactId, artifactLabel: failedJobLogsArtifactLabel(failedJobLogs) },
+					{ artifactId, artifactError, artifactLabel: failedJobLogsArtifactLabel(failedJobLogs) },
 				);
 			}
 
@@ -907,16 +924,18 @@ export async function executeRunWatch(
 				state: "completed",
 				failedJobLogs,
 			});
-			const artifactId = await saveArtifactText(
+			const shown = formatCommitRunWatchResult(repo, headSha, branch, runs, failedJobLogs, tail);
+			const { artifactId, artifactError } = await saveFullWatchResult(
 				session,
 				toolName,
 				formatCommitRunWatchResult(repo, headSha, branch, runs, failedJobLogs, tail, { mode: "full" }),
+				shown,
 			);
 			return buildTextResult(
-				formatCommitRunWatchResult(repo, headSha, branch, runs, failedJobLogs, tail),
+				shown,
 				undefined,
 				{ ...finalDetails, artifactId },
-				{ artifactId, artifactLabel: failedJobLogsArtifactLabel(failedJobLogs) },
+				{ artifactId, artifactError, artifactLabel: failedJobLogsArtifactLabel(failedJobLogs) },
 			);
 		}
 

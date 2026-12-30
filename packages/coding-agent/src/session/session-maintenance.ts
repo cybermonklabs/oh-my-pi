@@ -97,6 +97,7 @@ import { resolveMemoryBackend } from "../memory-backend/resolve";
 import type { MemoryBackendOperationContext } from "../memory-backend/types";
 import { customMessageEntryMessage } from "@oh-my-pi/pi-tui/chat/transcript-entry";
 import { computeNonMessageTokens, type NonMessageTokenSource } from "@oh-my-pi/pi-tui/status-line/context-usage";
+import { artifactSaveRefusal, type OutputArtifactError } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import { createPlanReadMatcher } from "../plan-mode/plan-protection";
 import { isCompleteReadResult } from "../tools/read-supersede";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
@@ -2052,15 +2053,24 @@ export class SessionMaintenance {
 		}
 
 		let reservedArtifact: { id?: string; path?: string } = {};
+		// Why no recovery artifact holds the shaken regions, when the session refused it: each placeholder says so.
+		let artifactRefusal: OutputArtifactError | undefined;
+		const refuse = (error: unknown): void => {
+			artifactRefusal = artifactSaveRefusal(error);
+			logger.warn("Shake could not save a recovery artifact", { error: artifactRefusal });
+		};
 		try {
 			reservedArtifact = await this.#host.sessionManager.allocateArtifactPath("shake");
-		} catch {
+		} catch (error) {
+			refuse(error);
 			if (opts.requireArtifact) throw new Error("shake could not save a recovery artifact");
 		}
 		assertCurrent();
 		let artifactId = reservedArtifact.id;
 		const calculateReplacementState = (id: string | undefined) => {
-			const replacements = regions.map((region, index) => this.#shakeElidePlaceholder(region, index, id));
+			const replacements = regions.map((region, index) =>
+				this.#shakeElidePlaceholder(region, index, id, id ? undefined : artifactRefusal),
+			);
 			const replacementTokenCounts = replacements.map(replacement =>
 				replacement.length > 0 ? this.#tokenizer.countTokens(replacement) : 0,
 			);
@@ -2077,13 +2087,17 @@ export class SessionMaintenance {
 		if (reservedArtifact.path && reservedArtifact.id) {
 			try {
 				await writeArtifact(reservedArtifact.path, this.#shakeArtifactText(regions));
-			} catch {
+			} catch (error) {
+				refuse(error);
 				if (opts.requireArtifact) throw new Error("shake could not save a recovery artifact");
 				artifactId = undefined;
 				({ replacements, replacementTokenCounts, savings } = calculateReplacementState(artifactId));
 			}
 		} else {
-			artifactId = await this.#saveShakeArtifact(regions);
+			const saved = await this.#saveShakeArtifact(regions);
+			artifactId = saved.id;
+			if (artifactId) artifactRefusal = undefined;
+			else if (saved.error) artifactRefusal = saved.error;
 			assertCurrent();
 			if (opts.requireArtifact && !artifactId) {
 				throw new Error("shake could not save a recovery artifact");
@@ -2156,6 +2170,7 @@ export class SessionMaintenance {
 			blocksDropped,
 			tokensFreed: Math.max(0, originalTokens - replacementTokens),
 			artifactId,
+			...(artifactId || !artifactRefusal ? {} : { artifactError: artifactRefusal }),
 		};
 	}
 
@@ -2181,9 +2196,18 @@ export class SessionMaintenance {
 		}
 	}
 
-	#shakeElidePlaceholder(region: ShakeRegion, index: number, artifactId: string | undefined): string {
+	#shakeElidePlaceholder(
+		region: ShakeRegion,
+		index: number,
+		artifactId: string | undefined,
+		refusal: OutputArtifactError | undefined,
+	): string {
 		if (artifactId) {
 			return `[shaken ~${region.tokens} tokens — recover: artifact://${artifactId} (region ${index + 1})]`;
+		}
+		// A refused save leaves no copy: no link recovers the region, and the placeholder says why.
+		if (refusal?.startsWith("refused:")) {
+			return `[shaken ~${region.tokens} tokens — not recoverable: artifact save refused: ${refusal.slice("refused:".length)}]`;
 		}
 		return `[shaken ~${region.tokens} tokens]`;
 	}
@@ -2198,11 +2222,13 @@ export class SessionMaintenance {
 	}
 
 	/** Persist the shake artifact, using the session manager's in-memory fallback when needed. */
-	async #saveShakeArtifact(regions: ShakeRegion[]): Promise<string | undefined> {
+	async #saveShakeArtifact(regions: ShakeRegion[]): Promise<{ id?: string; error?: OutputArtifactError }> {
 		try {
-			return await this.#host.sessionManager.saveArtifact(this.#shakeArtifactText(regions), "shake");
-		} catch {
-			return undefined;
+			return { id: await this.#host.sessionManager.saveArtifact(this.#shakeArtifactText(regions), "shake") };
+		} catch (error) {
+			const refusal = artifactSaveRefusal(error);
+			logger.warn("Shake could not save a recovery artifact", { error: refusal });
+			return { error: refusal };
 		}
 	}
 

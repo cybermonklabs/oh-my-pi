@@ -42,6 +42,8 @@ import evalHelpersTopic from "../prompts/tools/eval-helpers.md" with { type: "te
 import {
 	DEFAULT_MAX_BYTES,
 	findColumnCapped,
+	keepArtifactRefusal,
+	type OutputArtifactError,
 	OutputSink,
 	type OutputSummary,
 	TailBuffer,
@@ -984,7 +986,11 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 
 			const sessionFile = session.getSessionFile?.() ?? undefined;
 			const kernelOwnerId = session.getEvalKernelOwnerId?.() ?? undefined;
-			const { path: artifactPath, id: artifactId } = (await session.allocateOutputArtifact?.("eval")) ?? {};
+			const {
+				path: artifactPath,
+				id: artifactId,
+				error: artifactRefusal,
+			} = (await session.allocateOutputArtifact?.("eval")) ?? {};
 			session.assertEvalExecutionAllowed?.();
 			outputSink = new OutputSink({
 				artifactPath,
@@ -1160,7 +1166,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 							? `${combinedOutput}\n\n${exitLine}`
 							: exitLine;
 
-					const summaryForMeta = await summarizeFinal(combinedOutput, finalizeOutput);
+					const summaryForMeta = await summarizeFinal(combinedOutput, finalizeOutput, artifactRefusal);
 					const details: EvalToolDetails = {
 						language: languages[0],
 						languages,
@@ -1190,7 +1196,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			const outputText =
 				combinedOutput ||
 				(hasImages ? `(${images.length} image${images.length === 1 ? "" : "s"}; no text output)` : "(no output)");
-			const summaryForMeta = await summarizeFinal(combinedOutput, finalizeOutput);
+			const summaryForMeta = await summarizeFinal(combinedOutput, finalizeOutput, artifactRefusal);
 
 			const details: EvalToolDetails = {
 				language: languages[0],
@@ -1231,9 +1237,14 @@ function placeViews(output: string, views: readonly EvalViewEntry[]): EvalViewEn
 	});
 }
 
+/**
+ * The run's summary over its combined cell output. A refused output artifact (`artifactRefusal`) is kept on it when
+ * the output was cut: nothing was saved, so its notice says so, and why.
+ */
 async function summarizeFinal(
 	combinedOutput: string,
 	finalizeOutput: () => Promise<OutputSummary | undefined>,
+	artifactRefusal: OutputArtifactError | undefined,
 ): Promise<OutputSummary> {
 	const rawSummary = (await finalizeOutput()) ?? {
 		output: "",
@@ -1247,7 +1258,7 @@ async function summarizeFinal(
 	const outputBytes = Buffer.byteLength(combinedOutput, "utf-8");
 	const missingLines = Math.max(0, rawSummary.totalLines - rawSummary.outputLines);
 	const missingBytes = Math.max(0, rawSummary.totalBytes - rawSummary.outputBytes);
-	return {
+	const summary: OutputSummary = {
 		output: combinedOutput,
 		truncated: rawSummary.truncated,
 		totalLines: outputLines + missingLines,
@@ -1262,4 +1273,6 @@ async function summarizeFinal(
 		columnTruncatedRange: rawSummary.columnTruncatedRange,
 		columnMax: rawSummary.columnMax,
 	};
+	keepArtifactRefusal(summary, artifactRefusal);
+	return summary;
 }

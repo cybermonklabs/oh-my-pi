@@ -325,3 +325,23 @@ func TestResultDecoding(t *testing.T) {
 		t.Fatalf("command error: %v", err)
 	}
 }
+
+// A bash result names why its output has no artifact, as a string.
+func TestBashResultArtifactErrorIsAString(t *testing.T) {
+	line := `{"output":"tail","cancelled":false,"truncated":true,"totalLines":400,"totalBytes":40000,"outputLines":10,"outputBytes":1000,"artifactError":"refused:EACCES"}`
+	var result BashResult
+	if err := json.Unmarshal([]byte(line), &result); err != nil {
+		t.Fatalf("decode %s: %v", line, err)
+	}
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	var back map[string]any
+	if err := json.Unmarshal(encoded, &back); err != nil {
+		t.Fatalf("decode %s: %v", encoded, err)
+	}
+	if back["artifactError"] != "refused:EACCES" {
+		t.Fatalf("artifactError: got %#v", back["artifactError"])
+	}
+}

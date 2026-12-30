@@ -5,6 +5,8 @@
  * an import cycle through the slash-command registry).
  */
 
+import type { OutputArtifactError } from "@oh-my-pi/pi-tui/tools/streaming-output";
+
 /** Mode selector for `AgentSession.shake`. */
 export type ShakeMode = "elide" | "images" | "thinking";
 
@@ -25,6 +27,11 @@ export interface ShakeResult {
 	tokensFreed: number;
 	/** Session artifact holding the dropped originals, when persisted. */
 	artifactId?: string;
+	/**
+	 * Why no artifact holds the dropped originals when the session refused the save (`refused:<CODE>`): their
+	 * placeholders say so, and nothing recovers them.
+	 */
+	artifactError?: OutputArtifactError;
 }
 
 /** One-line operator summary of a {@link ShakeResult} (shared by TUI + ACP). */
@@ -54,5 +61,7 @@ export function formatShakeSummary(result: ShakeResult): string {
 		parts.push(`${result.blocksDropped} block${result.blocksDropped === 1 ? "" : "s"}`);
 	}
 	if (parts.length === 0) return "Nothing to shake.";
-	return `Shook ${parts.join(" + ")} (~${result.tokensFreed} tokens freed).`;
+	const shook = `Shook ${parts.join(" + ")} (~${result.tokensFreed} tokens freed).`;
+	if (!result.artifactError?.startsWith("refused:")) return shook;
+	return `${shook} Not saved for recovery (artifact save refused: ${result.artifactError.slice("refused:".length)}); nothing recovers them.`;
 }
