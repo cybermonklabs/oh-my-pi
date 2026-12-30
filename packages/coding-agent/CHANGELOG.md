@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- In `bash` on macOS, programs that read one `<(command)` or one piped input together no longer hang at its end.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes

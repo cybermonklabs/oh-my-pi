@@ -269,6 +269,20 @@ fn background_fifo_reader_is_the_writers_only_peer() {
 	);
 }
 
+/// Two externals that wait in one process substitution both get its end. On
+/// macOS its FIFO gives the end to one of them, and the other hung.
+#[cfg(unix)]
+#[test]
+fn externals_that_share_a_process_substitution_both_end() {
+	let out = output(obash().args([
+		"-c",
+		r#"f() { /bin/cat "$1" & /bin/cat "$1" & wait; }
+for i in 1 2 3 4 5; do f <(echo x; /bin/sleep 0.2); done; echo end"#,
+	]));
+	assert_eq!(String::from_utf8_lossy(&out.stdout), "x\nx\nx\nx\nx\nend\n");
+	assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
 #[test]
 fn ir_flag_disassembles_without_running() {
 	let out = output(obash().args(["--ir", "-c", LOOP]));

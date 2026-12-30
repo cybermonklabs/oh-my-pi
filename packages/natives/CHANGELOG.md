@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `Shell` on macOS leaving external programs that share a process substitution or piped input waiting forever at its end.
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
