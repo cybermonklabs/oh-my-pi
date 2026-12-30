@@ -4520,12 +4520,13 @@ def selftest():
           runner_shape, ["FAIL", "PASS", "PASS"])
     # reach-probe.py's own rows (its --selftest): the sealed copy runs what was hashed; with neither
     # descriptor route the name route gives no reading; the fallback's fstat samples bracket both
-    # hashes; the bound holds until the child is reaped; each with its control.
+    # hashes; the bound holds until the child is reaped; the exec rule of this user's class; each
+    # with its control.
     probe_rows = subprocess.run([sys.executable, os.path.join(os.path.dirname(sc_self), "reach-probe.py"), "--selftest"],
                                 capture_output=True, text=True, timeout=300)
-    check("reach-probe.py --selftest: ten rows, none red",
+    check("reach-probe.py --selftest: fourteen rows, none red",
           (probe_rows.returncode, probe_rows.stdout.count(" reach-probe: "), "MISMATCH" in probe_rows.stdout),
-          (0, 10, False))
+          (0, 14, False))
     # gvisor-run.sh's digest, end to end: the set part of one gVisor job as root, from the REACH
     # probe to the unit records, run here outside a sandbox (SC_GV_ROOT holds its /sc and
     # /scratch). Four runs: no build.env in /sc/meta, an empty obash_sha256, another file's digest,

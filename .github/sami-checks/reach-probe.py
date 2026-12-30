@@ -7,7 +7,8 @@ Writes one line: "reaches <path>: sha256 <digest> (run by <route>), <n> features
 
 What runs must be what was hashed. The file is opened once, without following a link (O_NOFOLLOW)
 and without waiting for a writer (O_NONBLOCK), and fstat must call it a regular file with an
-execute bit. Its bytes are copied into a memfd that is then sealed against writes, growth,
+execute bit for this user's class, as the kernel decides for an exec of the path (may_run).
+Its bytes are copied into a memfd that is then sealed against writes, growth,
 shrinking and further seals (F_SEAL_WRITE, F_SEAL_GROW, F_SEAL_SHRINK, F_SEAL_SEAL). The digest is
 taken from the sealed bytes, and the program run is that memfd, by execveat(AT_EMPTY_PATH), else
 /proc/<pid>/fd/N. Nobody can change sealed bytes, so the digest is the digest of what ran.
@@ -169,6 +170,34 @@ def sealed_copy(fd):
     return m
 
 
+def overflow_ids():
+    """(uid, gid) an id this user namespace does not map reads as (65534 unless the kernel says)."""
+    ids = []
+    for name in ("overflowuid", "overflowgid"):
+        try:
+            ids.append(int(open(f"/proc/sys/kernel/{name}").read()))
+        except (OSError, ValueError):
+            ids.append(65534)
+    return tuple(ids)
+
+
+def may_run(st, uid, gid, groups, overflow=(65534, 65534)):
+    """Whether the kernel lets this caller exec a file with this stat, as it decides for the path. Root
+    (uid 0) needs any execute bit, but only over a file whose owner and group its namespace maps (an
+    unmapped id reads as the overflow id); anyone else, and root over an unmapped file, is judged by the
+    one class the kernel picks: the owner's when the caller owns the file, else the group's when the
+    caller is in the file's group, else other's. That class must hold an execute bit. The sealed copy
+    has a mode of its own, so this keeps its reading to what a direct exec of the path may run."""
+    mode = st.st_mode
+    if uid == 0 and st.st_uid != overflow[0] and st.st_gid != overflow[1]:
+        return bool(mode & 0o111)
+    if st.st_uid == uid:
+        return bool(mode & 0o100)
+    if st.st_gid == gid or st.st_gid in groups:
+        return bool(mode & 0o010)
+    return bool(mode & 0o001)
+
+
 def identity(st):
     """What must not change from the first sample (before any byte is read) to the last (after the
     second hash): the file, its length and the moment its metadata last changed. A write moves
@@ -221,8 +250,13 @@ def reading_fd(fd, want):
         # Before any read: open() on a directory succeeds, and reading one raises instead of
         # giving a reading, so the kind is read from the descriptor itself first.
         return f"it is no regular file (mode {oct(first.st_mode)})"
-    if not first.st_mode & 0o111:
-        return f"it has no execute bit (mode {oct(first.st_mode)})"
+    uid, gid = os.geteuid(), os.getegid()
+    if not may_run(first, uid, gid, set(os.getgroups()), overflow_ids()):
+        # Both routes: neither the sealed copy nor the file's descriptor is a reading of a path
+        # this user may not exec (a mode-0655 file is refused to its owner, EACCES).
+        return (f"this user may not run it: mode {oct(first.st_mode & 0o7777)}, owner {first.st_uid}:{first.st_gid}, "
+                f"and this process is {uid}:{gid}; the kernel refuses a direct exec of the path, so no copy of it "
+                f"is a reading")
     if not want:
         # An empty expected digest used to skip the comparison, so a leg whose sha256sum failed
         # read "reaches" for any file at that path and pc.py credited a PASS.
@@ -352,10 +386,14 @@ def selftest():
              {"sealed_copy": no_seal, "identity": ctime_blind}, {"REACH_SELFTEST_EDIT": prog}, "the file changed while it ran: " + digest),
             ("  its control: no sealed copy, the same blind sample and no edit reaches", {"sealed_copy": no_seal, "identity": ctime_blind},
              {}, "reaches (run by descriptor by /proc; no sealed copy: [Errno 22] no seals for this row) real"),
+            ("mode 0655 as its owner: the owner's class has no execute bit, so the sealed copy is no reading",
+             {"mode": 0o655}, {}, "this user may not run it: mode 0o655"),
+            ("  its control: mode 0755 reaches", {"mode": 0o755}, {}, "reaches (run by sealed copy by execveat) real"),
+            ("  its control: mode 0644 is refused", {"mode": 0o644}, {}, "refused"),
         )
         for name, patch, env, want in cases:
             put(good)
-            os.chmod(prog, 0o755)
+            os.chmod(prog, patch.get("mode", 0o755))
             run_fd = swapped(real["run_fd"]) if patch.get("run_fd") == "swap" else patch.get("run_fd", real["run_fd"])
             run_it = swapped(real["run_it"]) if patch.get("run_it") == "swap" else patch.get("run_it", real["run_it"])
             identity = patch.get("identity", real["identity"])
@@ -375,9 +413,30 @@ def selftest():
                 run_fd, run_it, identity, sealed_copy, BOUND = (real[k] for k in ("run_fd", "run_it", "identity", "sealed_copy", "BOUND"))
             took = time.monotonic() - started
             text = got if isinstance(got, str) else f"reaches (run by {got[3]}) {got[2][-1]}"
-            ok = text.startswith(want) and took < 8  # the stalled child sleeps 10 s
+            ok = (isinstance(got, str) if want == "refused" else text.startswith(want)) and took < 8  # the stalled child sleeps 10 s
             print(f"{'OK      ' if ok else 'MISMATCH'} reach-probe: {name}: {text[:300]} ({took:.1f} s)")
             rows.append(ok)
+    # The kernel's class rule for callers this directory cannot make: the group and other classes,
+    # each refused where only another class may execute,
+    # and root over a mapped and an unmapped owner (a stat with only the fields may_run reads).
+    class Stat:
+        def __init__(self, mode, uid, gid):
+            self.st_mode, self.st_uid, self.st_gid = 0o100000 | mode, uid, gid
+    rule = {"0745, a group member": may_run(Stat(0o745, 1, 7), 2, 8, {7}),
+            "0754, a group member": may_run(Stat(0o754, 1, 7), 2, 8, {7}),
+            "0754, other": may_run(Stat(0o754, 1, 7), 2, 8, {9}),
+            "0745, other": may_run(Stat(0o745, 1, 7), 2, 8, {9}),
+            "0655, the owner": may_run(Stat(0o655, 2, 7), 2, 8, set()),
+            "0700, root over a mapped owner": may_run(Stat(0o700, 1, 7), 0, 0, set()),
+            "0700, root over an unmapped owner": may_run(Stat(0o700, 65534, 65534), 0, 0, set())}
+    # 0745 and 0754 each give the class the kernel picks no execute bit while another class has one.
+    want_rule = {"0745, a group member": False, "0754, a group member": True, "0754, other": False, "0745, other": True,
+                 "0655, the owner": False,
+                 "0700, root over a mapped owner": True, "0700, root over an unmapped owner": False}
+    ok = rule == want_rule
+    print(f"{'OK      ' if ok else 'MISMATCH'} reach-probe: the exec rule picks one class (owner, else group, else other), and "
+          f"root needs any execute bit over a mapped owner: {rule}")
+    rows.append(ok)
     return 0 if all(rows) else 1
 
 

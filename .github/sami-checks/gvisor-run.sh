@@ -99,9 +99,11 @@ case $ns in
 		exit 1
 		;;
 esac
-# What the probe's change test can see here: a write moves st_ctime_ns on this kernel, and no user
-# call puts it back, so an edit made and reverted while the binary runs still shows. Measured in
-# this sandbox, on gVisor's own filesystem, not read from a document.
+# What the probe's fallback route can see here: whether one write and one revert each move
+# st_ctime_ns on this kernel. That is two writes measured, not a rule for every write: a write and a
+# revert inside one tick of ctime can leave it where it was. The probe runs a sealed copy where the
+# kernel allows one, and then ctime decides nothing. Measured in this sandbox, on gVisor's own
+# filesystem, not read from a document.
 echo "CTIME $who (gVisor runsc): $("${as[@]}" python3 -c '
 import os, tempfile
 d = tempfile.mkdtemp()
