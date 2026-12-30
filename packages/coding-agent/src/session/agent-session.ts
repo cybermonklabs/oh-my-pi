@@ -1830,6 +1830,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#agentDisconnectGeneration = 0;
 	/** Agent message count when {@link #disconnectFromAgent} unsubscribed; messages past it reached no persisting handler. */
 	#disconnectedMessageCount?: number;
+	/** Whether the current run has a reply of the model yet. */
+	#runAnswered = false;
+	/** Input the run committed whose `message_end` has not reached this session, and whether its `message_start` has. */
+	#runInput = new Map<AgentMessage, boolean>();
+	/**
+	 * The run a manual compaction interrupts, from its disconnect to its reconnect. A run aborted before its request
+	 * went out commits its input only as it ends, when this session no longer listens. `/new` and a session switch
+	 * leave that input behind; a compaction goes on in the same session, which must keep it
+	 * ({@link #recordCompactedRunInput}). `opening` marks a run without a reply yet: input it still commits is the
+	 * prompt that opened it, which the model never answered (`unsentPrompt`).
+	 */
+	#compactedRun?: { readonly opening: boolean; unsentPrompt: boolean };
 	#cancelExitRecorder?: () => void;
 	#cancelFatalRecoveryHint?: () => void;
 	#exitRecorded = false;
@@ -4785,7 +4797,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			scheduleCompactionContinuation: options => this.#scheduleCompactionContinuation(options),
 			persistTurnMessagesForMidRunCompaction: context => this.#persistTurnMessagesForMidRunCompaction(context),
 			findLastAssistantMessage: () => this.#findLastAssistantMessage(),
-			disconnectFromAgent: () => this.#disconnectFromAgent(),
+			disconnectFromAgent: () => {
+				this.#disconnectFromAgent(true);
+			},
+			interruptedUnsentPrompt: () => this.#compactedRun?.unsentPrompt === true,
 			reconnectToAgent: () => this.#reconnectToAgent(),
 			drainStrandedQueuedMessages: () => this.#drainStrandedQueuedMessages(),
 			requiresVisibleCompaction: () => {
@@ -7049,7 +7064,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (event.type === "agent_start") {
 			this.#runCount++;
 			this.#routeStopped = false;
+			this.#runAnswered = false;
+		} else if (event.type === "message_start") {
+			if (this.#runInput.has(event.message)) this.#runInput.set(event.message, true);
+		} else if (event.type === "message_end") {
+			this.#runInput.delete(event.message);
+			if (event.message.role === "assistant") this.#runAnswered = true;
 		} else if (event.type === "agent_end") {
+			this.#runInput.clear();
 			this.#routeStopped = event.stop !== undefined;
 			if (event.stop) {
 				this.#lastRouteStop = event.stop;
@@ -7205,6 +7227,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 	}
 
+	/** Whether the transcript still is the conversation it is now: no other session, no reset, no other branch. */
+	#journalOwner(): () => boolean {
+		const sessionGeneration = this.#sessionGeneration;
+		const sessionId = this.sessionManager.getSessionId();
+		const branchSelectionVersion = this.sessionManager.getBranchSelectionVersion();
+		return () =>
+			this.#sessionGeneration === sessionGeneration &&
+			this.sessionManager.getSessionId() === sessionId &&
+			this.sessionManager.getBranchSelectionVersion() === branchSelectionVersion;
+	}
+
 	/** Commit messages in emission order without waiting for notification listeners. */
 	#queueMessageEndPersistence(message: AgentMessage, promptGeneration: number): Promise<void> {
 		// One rule at one point: every custom message a run takes as its input (whether the run's start message
@@ -7215,8 +7248,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			message.startedTurn = true;
 		}
 		const key = sessionMessagePersistenceKey(message);
+		const ownsJournal = this.#journalOwner();
 		const pending = this.#messageEndPersistenceTail
-			.then(() => this.#persistMessageEnd(message, promptGeneration))
+			.then(() => this.#persistMessageEnd(message, promptGeneration, ownsJournal))
 			.finally(() => {
 				if (key !== undefined && this.#pendingMessageEndPersistence.get(key) === pending) {
 					this.#pendingMessageEndPersistence.delete(key);
@@ -7284,7 +7318,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		const persisted = this.#sessionMessageAlreadyPersisted(message);
-		if (this.#promptGeneration !== generation || persisted || ownsJournal?.() === false) return;
+		if (persisted || (ownsJournal ? !ownsJournal() : this.#promptGeneration !== generation)) return;
 		let preserveCaptureResults = false;
 		if (message.role === "assistant") {
 			const assistantMsg = message as AssistantMessage;
@@ -7363,6 +7397,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Hands this session the input of the run a manual compaction interrupted before its request went out, as the run
+	 * would have: the transcript takes it in its place, so the compaction keeps it and the resumed turn sends it, and
+	 * every listener sees it. The compaction reads the branch next, so this waits for that commit and for the ones
+	 * before it, which a reply's request capture can hold; it does not wait for the listeners.
+	 */
+	async #recordCompactedRunInput(): Promise<void> {
+		const run = this.#compactedRun;
+		if (!run) return;
+		// Each `message_end` takes its input off: an abort of the compaction itself comes through here again.
+		const input = [...this.#runInput];
+		if (input.length > 0) run.unsentPrompt = run.opening;
+		for (const [message, started] of input) {
+			if (!started) void this.#handleAgentEvent({ type: "message_start", message });
+			void this.#handleAgentEvent({ type: "message_end", message });
+		}
+		// A session switch under way decides first: a commit before this one can wait for that decision, while the switch
+		// waits for the hook that compacts.
+		if (this.#pendingSessionGenerationChanges.size === 0) await this.#messageEndPersistenceTail;
+	}
+
+	/**
 	 * Session transitions (`/compact`, `/new`, session switch) disconnect before
 	 * `await abort()`, so the result the abort gives a running tool reaches no
 	 * persisting handler. Record it before the transition rewrites or leaves the
@@ -7399,14 +7454,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!deferred?.length) return;
 		// Let the transition decide first: waiting here could deadlock against a
 		// capture that is waiting for switch rollback. The tail keeps call/result order.
-		const sessionId = this.sessionManager.getSessionId();
 		const sessionGeneration = this.#sessionGeneration;
-		const branchSelectionVersion = this.sessionManager.getBranchSelectionVersion();
 		const assistant = lastAssistant;
-		const ownsJournal = () =>
-			this.#sessionGeneration === sessionGeneration &&
-			this.sessionManager.getSessionId() === sessionId &&
-			this.sessionManager.getBranchSelectionVersion() === branchSelectionVersion;
+		const ownsJournal = this.#journalOwner();
 		this.#messageEndPersistenceTail = this.#messageEndPersistenceTail
 			.then(async () => {
 				if (
@@ -7454,10 +7504,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
-	async #persistMessageEnd(message: AgentMessage, promptGeneration: number): Promise<void> {
+	async #persistMessageEnd(
+		message: AgentMessage,
+		promptGeneration: number,
+		ownsJournal: () => boolean,
+	): Promise<void> {
 		// Session transitions may replace the transcript before a queued commit
 		// runs. Never append the previous conversation to the replacement session.
-		if (this.#promptGeneration !== promptGeneration) {
+		// An abort ends the prompt, not its journal: input the run took stays the
+		// conversation's, even when the reply before it held its commit until now.
+		const runOutput = message.role === "assistant" || message.role === "toolResult";
+		if (runOutput ? this.#promptGeneration !== promptGeneration : !ownsJournal()) {
 			const captured = this.#interruptedCaptureResults;
 			if (
 				message.role === "toolResult" &&
@@ -7526,7 +7583,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.sessionManager.appendCustomEntry(PROVIDER_REFUSAL_CUSTOM_TYPE, providerRefusalData(message));
 			return;
 		}
-		await this.#persistSessionMessageIfMissing(message, promptGeneration);
+		await this.#persistSessionMessageIfMissing(message, promptGeneration, runOutput ? undefined : ownsJournal);
 	}
 
 	/**
@@ -7838,7 +7895,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			event.type !== "message_end"
 				? undefined
 				: this.#heldPaints
-					? this.#persistMessageEnd(event.message, eventPromptGeneration)
+					? this.#persistMessageEnd(event.message, eventPromptGeneration, this.#journalOwner())
 					: this.#queueMessageEndPersistence(event.message, eventPromptGeneration);
 
 		if (event.type === "turn_start") {
@@ -10595,8 +10652,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * User listeners are preserved and will receive events again after resubscribe().
 	 * Used internally during operations that need to pause event processing.
 	 */
-	#disconnectFromAgent(): number {
+	#disconnectFromAgent(compacting = false): number {
 		const generation = ++this.#agentDisconnectGeneration;
+		this.#compactedRun = compacting ? { opening: !this.#runAnswered, unsentPrompt: false } : undefined;
+		if (!compacting) this.#runInput.clear();
 		if (this.#unsubscribeAgent) {
 			this.#unsubscribeAgent();
 			this.#unsubscribeAgent = undefined;
@@ -10618,6 +10677,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (disconnectGeneration !== undefined && disconnectGeneration !== this.#agentDisconnectGeneration) return;
 		if (this.#unsubscribeAgent) return; // Already connected
 		this.#disconnectedMessageCount = undefined;
+		this.#compactedRun = undefined;
+		this.#runInput.clear();
 		this.#settleUnseenToolCalls();
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
 		this.#unsubscribeQueueChange = this.agent.onQueueChange(() => this.#handleAgentQueueChange());
@@ -18796,14 +18857,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	};
 
+	/** Whether input a run reports now reaches this session's transcript: from the run's events, or from its compaction. */
+	#keepsRunInput(): boolean {
+		return this.#unsubscribeAgent !== undefined || this.#compactedRun !== undefined;
+	}
+
 	#settleInputMessages = (messages: readonly AgentMessage[]): InputMessageReplacements | undefined =>
-		this.#unsubscribeAgent ? this.#providerBoundary.settleImageDescriptionFiles(messages) : undefined;
+		this.#keepsRunInput() ? this.#providerBoundary.settleImageDescriptionFiles(messages) : undefined;
 
 	#prepareInputSettlement = (messages: readonly AgentMessage[]) =>
-		this.#unsubscribeAgent ? this.#providerBoundary.prepareImageDescriptionSettlement(messages) : undefined;
+		this.#keepsRunInput() ? this.#providerBoundary.prepareImageDescriptionSettlement(messages) : undefined;
 
 	#onInputMessagesEmitted = (messages: readonly AgentMessage[], replacements?: InputMessageReplacements): void => {
-		if (!this.#unsubscribeAgent) {
+		if (!this.#keepsRunInput()) {
 			// These emitted groups have no transcript listener and are no longer queued.
 			// Keep them out of memory too, so rollback cannot replay a tagged input or an unowned alias.
 			const staged = matchingQueuedGroups(
@@ -18818,6 +18884,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#discardInputThinking(message);
 			}
 			return;
+		}
+		for (const message of messages) {
+			for (const settled of replacements?.get(message) ?? [message]) this.#runInput.set(settled, false);
 		}
 		const asides = this.#drainedAsideRun?.pending;
 		// The loop commits these inputs before it sends a request. This hook also runs when
@@ -19763,6 +19832,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Disconnected aborts do not observe the ended loop's events.
 			if (this.#preparedRun === abortedRun) this.#preparedRun = undefined;
 			await this.#persistToolResultsEndedWhileDisconnected();
+			await this.#recordCompactedRunInput();
 			// agent_end maintenance can enqueue a retry after the first cancellation.
 			// Keep the abort barrier up until those handlers settle, then cancel
 			// anything they scheduled before making the session revivable. Only

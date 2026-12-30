@@ -592,6 +592,7 @@ The fork's earlier release notes are archived in [packages/coding-agent/CHANGELO
 - A successful explicit `lsp` diagnostics call supersedes a file's older late diagnostics; later late diagnostics do not repeat the findings it showed, and still report an error it no longer showed when a write brings it back ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
 - Retired advisor edit/write tool slates no longer keep session-change callbacks on the primary session, and advisor tool-name discovery registers none ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
 - With sessions in SQL or Redis, `history://` no longer lists sessions of other projects when a stored session path contains `..`.
+- A message sent just before `/compact` (or RPC `compact`, or an extension's `ctx.compact()`) stays in the session and is answered once the compaction ends, also when that fails or is cancelled. Before, it could be lost while the prompt reported success. With `session.captureProviderRequests` on, a steer the model already took no longer leaves the transcript when a compaction or an abort follows at once.
 
 ### Security
 
