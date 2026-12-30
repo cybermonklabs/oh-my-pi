@@ -1157,6 +1157,172 @@ fn a_close_failure_report_through_the_writer_thread_returns_only_once_written() 
 	);
 }
 
+/// `read -t` ends at its deadline even on input that is always ready and
+/// never holds the delimiter (`/dev/zero`), where no read ever waits.
+/// bash's `read` skips NUL bytes, so nothing is assigned.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn read_timeout_ends_on_input_that_never_blocks() {
+	// The clock starts once this run holds the shell test lock.
+	let _guard = shell_test_lock().lock().await;
+	let start = std::time::Instant::now();
+	let (result, output) = time::timeout(
+		Duration::from_secs(10),
+		capture_unlocked(
+			"read -t 0.3 x < /dev/zero; echo \"st=$? len=${#x}\"",
+			None,
+			None,
+			CancelToken::default(),
+		),
+	)
+	.await
+	.expect("read -t must end at its deadline");
+	assert_eq!((result.exit_code, output.as_str()), (Some(0), "st=142 len=0\n"));
+	assert!(start.elapsed() < Duration::from_secs(2), "returned after {:?}", start.elapsed());
+}
+
+/// The parts of one `read -t` share one deadline. Under `-n` and `-N` each
+/// NUL the read drops ends a part, and on `/dev/zero` each part ends at
+/// once.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn read_timeout_spans_the_parts_of_one_read() {
+	// The clock starts once this run holds the shell test lock.
+	let _guard = shell_test_lock().lock().await;
+	let start = std::time::Instant::now();
+	let (result, output) = time::timeout(
+		Duration::from_secs(10),
+		capture_unlocked(
+			concat!(
+				"read -n 1 -t 0.3 x < /dev/zero; echo \"n=$?\"\n",
+				"read -N 1 -t 0.3 x < /dev/zero; echo \"N=$?\"",
+			),
+			None,
+			None,
+			CancelToken::default(),
+		),
+	)
+	.await
+	.expect("read -t must end at its deadline");
+	assert_eq!((result.exit_code, output.as_str()), (Some(0), "n=142\nN=142\n"));
+	assert!(start.elapsed() < Duration::from_secs(2), "returned after {:?}", start.elapsed());
+}
+
+/// A cancel stops a `read` of endless input. Returning before the 2 s
+/// cancel grace shows the engine ended the read; after the grace the run
+/// is dropped while its read goes on.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_stops_an_endless_read() {
+	// The clock starts once this run holds the shell test lock.
+	let _guard = shell_test_lock().lock().await;
+	let start = std::time::Instant::now();
+	let (result, output) = time::timeout(
+		Duration::from_secs(10),
+		capture_unlocked("read x < /dev/zero", None, None, CancelToken::new(Some(300))),
+	)
+	.await
+	.expect("the cancelled run must return");
+	assert!(result.timed_out, "{result:?} output {output:?}");
+	assert!(start.elapsed() < Duration::from_millis(1500), "returned after {:?}", start.elapsed());
+}
+
+/// A cancel stops `read -n 1` on `/dev/zero` too, whose parts end at once
+/// and never wait.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_stops_a_read_whose_parts_never_wait() {
+	// The clock starts once this run holds the shell test lock.
+	let _guard = shell_test_lock().lock().await;
+	let start = std::time::Instant::now();
+	let (result, output) = time::timeout(
+		Duration::from_secs(10),
+		capture_unlocked("read -n 1 x < /dev/zero", None, None, CancelToken::new(Some(300))),
+	)
+	.await
+	.expect("the cancelled run must return");
+	assert!(result.timed_out, "{result:?} output {output:?}");
+	assert!(start.elapsed() < Duration::from_millis(1500), "returned after {:?}", start.elapsed());
+}
+
+/// `read` does not keep what it takes from an endless NUL source: bash
+/// skips NUL bytes and the delimiter never comes. This process's sessions
+/// keep at most `KEPT_LIMIT` bytes in one read, so a `read` that kept the
+/// NULs would end with the input-limit error long before it took `TAKEN`;
+/// this one must still be reading then, and end only by the cancel. The
+/// limit and `rchar` are the process's, so the test runs in a process of
+/// its own.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn endless_nul_input_is_not_kept() {
+	const MARKER: &str = "PI_SHELL_TEST_ENDLESS_NUL_INPUT";
+	// Far below `TAKEN`: a read that kept its input ends before the cancel.
+	const KEPT_LIMIT: usize = 4 << 10;
+	// Many times `KEPT_LIMIT`, over many turns of the engine's read loop, so
+	// what the read keeps also carries across the turns it gives back.
+	const TAKEN: u64 = 256 << 10;
+	if std::env::var_os(MARKER).is_none() {
+		// The child reads at full speed: no timed test of this process runs
+		// beside it.
+		let _guard = shell_test_lock().lock().await;
+		run_isolated_kill_test("shell::tests::session::endless_nul_input_is_not_kept", MARKER, false)
+			.await;
+		return;
+	}
+	crate::session::TEST_INPUT_LIMIT.store(KEPT_LIMIT, std::sync::atomic::Ordering::Relaxed);
+	// Each reading of `/proc/self/io` adds to `rchar` too: left in, the
+	// readings alone would add up to `TAKEN` while a read that never ran
+	// waited.
+	let mut own = 0;
+	let mut taken = move || {
+		let io = std::fs::read_to_string("/proc/self/io").expect("procfs");
+		own += io.len() as u64;
+		io.lines()
+			.find_map(|line| line.strip_prefix("rchar:"))
+			.and_then(|value| value.trim().parse::<u64>().ok())
+			.expect("procfs rchar")
+			.saturating_sub(own)
+	};
+	let start = taken();
+	let mut cancel = CancelToken::default();
+	let abort = cancel.emplace_abort_token();
+	// `capture_unlocked` runs under the shell test lock.
+	let _guard = shell_test_lock().lock().await;
+	let mut run = std::pin::pin!(capture_unlocked("read x < /dev/zero", None, None, cancel));
+	tokio::select! {
+		(result, output) = &mut run => {
+			panic!("the read ended before it took {TAKEN} bytes: {result:?} output {output:?}")
+		},
+		() = async {
+			while taken().saturating_sub(start) < TAKEN {
+				time::sleep(Duration::from_millis(10)).await;
+			}
+		} => {},
+	}
+	abort.abort(AbortReason::Signal);
+	let (result, output) = run.await;
+	assert!(result.cancelled, "{result:?} output {output:?}");
+}
+
+/// Keeping a NUL run as one does not change what `read` assigns from input
+/// that mixes NUL bytes with text. A `\` takes the NUL after it, as in
+/// bash, so the line does not continue.
+#[cfg(unix)]
+#[test]
+fn read_drops_nul_bytes_between_text() {
+	let (result, output) =
+		capture_on_single_worker("read -r x < <(printf 'a\\0\\0\\0b\\n'); printf '[%s]\\n' \"$x\"");
+
+	assert_eq!(result.exit_code, Some(0), "output: {output:?}");
+	assert_eq!(output, "[ab]\n");
+
+	let (result, output) =
+		capture_on_single_worker("read x < <(printf 'a\\\\\\0\\nb\\n'); printf '[%s]\\n' \"$x\"");
+
+	assert_eq!(result.exit_code, Some(0), "output: {output:?}");
+	assert_eq!(output, "[a]\n");
+}
+
 #[cfg(unix)]
 #[test]
 fn read_process_substitution_assigns_line() {

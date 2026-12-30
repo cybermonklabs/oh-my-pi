@@ -499,7 +499,7 @@ pub fn exec(
 				}
 				if op.flags & ir::Op::CAT != 0 && st(vp).argv.is_empty() {
 					// `$(< file)`: the file is the substitution's output.
-					if let Some(flow) = cat_stdin(k, vp, cx) {
+					if let Some(flow) = cat_stdin(k, vp, cx, line) {
 						return flow;
 					}
 					continue;
@@ -1478,21 +1478,32 @@ fn expand(
 /// shell's fd 1 is not used. A read error is no failure, as in bash's
 /// `read_comsub`: `$(< dir)` is empty with status 0 and no message. (bash
 /// keeps what it read before an error; the engine's read answers nothing
-/// then.)
-fn cat_stdin(k: &Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<Flow> {
+/// then.) A file past [`EngineConfig::input_limit`] is reported, with
+/// status 1, as upstream does: bash would grow its buffer until the
+/// process ran out of memory.
+///
+/// [`EngineConfig::input_limit`]: crate::bash::EngineConfig::input_limit
+fn cat_stdin(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) -> Option<Flow> {
 	let req = Probe::Read { path: BString::from("/dev/stdin") };
 	let mut sc = exec::take_scratch(vp);
 	let answer = match probe::cached(&sc, &req) {
 		Some(r) => Ok(r.clone()),
 		None => probe::perform(k, cx, vp, &mut sc, &req),
 	};
-	let frame = vp.frames.last_mut().expect("frame");
-	frame.scratch = Some(sc);
+	vp.frames.last_mut().expect("frame").scratch = Some(sc);
 	let text = match answer {
 		Err(key) => return Some(Flow::Block(key)),
 		Ok(ProbeResult::Bytes(Ok(text))) => text,
+		Ok(ProbeResult::Bytes(Err(msg)))
+			if msg == probe::too_large_message(k.engine.config().input_limit) =>
+		{
+			k.diag(cx, vp, line, Diag::Usage { msg: msg.to_string().into() });
+			st(vp).status = 1;
+			BString::default()
+		},
 		Ok(_) => BString::default(),
 	};
+	let frame = vp.frames.last_mut().expect("frame");
 	if let FrameKind::Cat { capture } = &frame.kind {
 		capture.append(&text);
 	}
@@ -4588,6 +4599,26 @@ pub fn call_record(
 	matches!(push_call(k, vp, cx, callee, call), Flow::Call)
 }
 
+/// Input parts one step of a builtin answers before it gives the turn
+/// back, so a read whose parts never wait (`read -n 1 x < /dev/zero`)
+/// still reaches the engine's safepoint.
+const INPUT_PARTS_PER_STEP: u32 = 16;
+
+/// Count the answered probe `p` of a builtin's step: after
+/// [`INPUT_PARTS_PER_STEP`] input parts the builtin wakes itself and gives
+/// the turn back.
+fn part_answered(k: &Kernel, p: &Probe, parts: &mut u32) -> Option<Flow> {
+	let Probe::Input { fd, .. } = *p else {
+		return None;
+	};
+	*parts += 1;
+	if *parts < INPUT_PARTS_PER_STEP {
+		return None;
+	}
+	k.waker.wake_by_ref();
+	Some(Flow::Block(WaitKey::Read { fd }))
+}
+
 /// Run a builtin, answering its probes; queue its output.
 fn run_builtin(
 	k: &mut Kernel,
@@ -4639,6 +4670,7 @@ fn run_builtin(
 	if id == IntrinsicId::Exec {
 		return exec_builtin(k, vp, cx, line);
 	}
+	let mut parts = 0;
 	loop {
 		let mut sc = exec::take_scratch(vp);
 		// A substitution the builtin started is done: its output joins the
@@ -4646,6 +4678,20 @@ fn run_builtin(
 		if let Some(flow) = exec::settle_sub(k, vp, cx, &mut sc, Slot::Builtin) {
 			vp.frames.last_mut().expect("frame").scratch = Some(sc);
 			return Some(flow);
+		}
+		// A probe that gave the turn back with input still coming goes on
+		// first: running the builtin again would only ask for it again, after
+		// replaying every answer it has (the parts of a `read` so far).
+		if let Some(p) = sc.turn_given() {
+			let r = probe::perform_mut(k, cx, vp, &mut sc, &p);
+			vp.frames.last_mut().expect("frame").scratch = Some(sc);
+			if let Err(key) = r {
+				return Some(Flow::Block(key));
+			}
+			if let Some(flow) = part_answered(k, &p, &mut parts) {
+				return Some(flow);
+			}
+			continue;
 		}
 		let log = std::mem::take(&mut sc.logs[Slot::Builtin as usize]);
 		let (res, log) = {
@@ -4676,6 +4722,9 @@ fn run_builtin(
 				vp.frames.last_mut().expect("frame").scratch = Some(sc);
 				if let Err(key) = r {
 					return Some(Flow::Block(key));
+				}
+				if let Some(flow) = part_answered(k, &p, &mut parts) {
+					return Some(flow);
 				}
 			},
 			Err(Need::Store(err)) => {

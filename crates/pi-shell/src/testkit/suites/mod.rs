@@ -28,6 +28,7 @@ mod exits_taken_in;
 mod expand;
 mod getopts;
 mod host_hooks;
+mod input_limit;
 mod interactive_builtins;
 mod jobs;
 mod kill;

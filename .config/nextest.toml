@@ -317,3 +317,15 @@ slow-timeout = { period = "60s", terminate-after = 1 }
 [[profile.ci.overrides]]
 filter = 'package(pi-builtins) & test(=find::tests::delete_removes_nothing_through_an_operand_swapped_for_a_symlink_4)'
 slow-timeout = { period = "60s", terminate-after = 1 }
+
+# The read-runaway rows read the WHOLE PROCESS's CPU time (`getrusage(RUSAGE_SELF)`),
+# peak resident set or wall time, because a read that goes on burns a worker thread
+# rather than the test's own. Another test beside them in the same process, or on the
+# same cores, adds to those figures, so they run alone.
+[[profile.default.overrides]]
+filter = 'package(pi-shell) & test(/^shell::tests::read_runaway::/)'
+threads-required = "num-test-threads"
+
+[[profile.ci.overrides]]
+filter = 'package(pi-shell) & test(/^shell::tests::read_runaway::/)'
+threads-required = "num-test-threads"

@@ -627,7 +627,10 @@ fn bytes_wanted(data: &[u8], n: usize, utf8: bool) -> usize {
 /// The bytes `read` takes in: everything up to the delimiter `delim` (a
 /// character's bytes; more lines while a backslash continues them, unless
 /// `raw`), or `nchars` characters (UTF-8 sequences when `utf8`); whether
-/// input ended first.
+/// input ended first. As zsh's `read_poll`, the timeout only waits for
+/// input to be there: the first part asks for one byte by it, and the
+/// rest of the read has none, so input that is there is all read. The
+/// parts share the bound on input (`span_parts`).
 #[expect(clippy::too_many_arguments, reason = "zsh bin_read's input loop")]
 fn read_input(
 	ctx: &mut Ctx<'_, '_>,
@@ -646,7 +649,21 @@ fn read_input(
 	let stop = delim.and_then(|d| d.last().copied());
 	loop {
 		let want = nchars.map(|n| bytes_wanted(&data, n, utf8));
-		let probe = Probe::Input { fd, delim: stop, lines: 1, nchars: want, part, timeout_ns };
+		let polls = part == 0 && timeout_ns.is_some();
+		let probe = Probe::Input {
+			fd,
+			delim: stop,
+			lines: 1,
+			nchars: if polls {
+				Some(want.map_or(1, |w| w.min(1)))
+			} else {
+				want
+			},
+			part,
+			timeout_ns: timeout_ns.filter(|_| polls),
+			squeeze_nul: false,
+			span_parts: true,
+		};
 		let answer = match ctx.probe(probe) {
 			Ok(a) => a,
 			Err(need) => {
@@ -658,8 +675,15 @@ fn read_input(
 				return Err(need);
 			},
 		};
-		let ProbeResult::Input { data: d, eof, timed_out } = answer else {
-			return Ok((data, true, false));
+		let (d, eof, timed_out) = match answer {
+			ProbeResult::Input { data, eof, timed_out } => (data, eof, timed_out),
+			// Input past `EngineConfig::input_limit`: reported, and nothing is
+			// kept.
+			ProbeResult::Bytes(Err(msg)) => {
+				ctx.diag(Diag::Usage { msg: msg.to_string().into() });
+				return Ok((Vec::new(), true, false));
+			},
+			_ => return Ok((data, true, false)),
 		};
 		data.extend_from_slice(&d);
 		if timed_out {
@@ -675,7 +699,9 @@ fn read_input(
 			if raw || run % 2 == 0 {
 				return Ok((data, false, false));
 			}
-		} else if eof {
+		}
+		// Input that ends after an escaped delimiter ends the read too.
+		if eof {
 			return Ok((data, true, false));
 		}
 		part += 1;

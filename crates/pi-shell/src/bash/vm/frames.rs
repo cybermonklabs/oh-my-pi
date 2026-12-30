@@ -60,7 +60,7 @@ use crate::bash::{
 /// Raised with every change to it (a field of a serialized type, an enum
 /// variant), and when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains
 /// a variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 61;
+pub const FRAMES_VERSION: u32 = 62;
 
 const MAGIC: [u8; 4] = *b"OBF1";
 
@@ -461,8 +461,8 @@ fn scratch_image(
 				}
 			},
 			Live::Ext(child) => report.lost.push(Lost::Ext { vpid, pid: child.pid() }),
-			// Fs ops are counted below; a timer is re-armed (from the
-			// restore) when the read retries.
+			// Fs ops are counted below; a read's deadline and timer start
+			// again (from the restore) when the read retries.
 			Live::Stat(_)
 			| Live::Access(_)
 			| Live::Path(_)
@@ -473,6 +473,8 @@ fn scratch_image(
 			| Live::Dir(_)
 			| Live::Spawn(_)
 			| Live::Timer(_)
+			| Live::ReadDeadline(_)
+			| Live::ReadTimer(_)
 			| Live::Fd(_)
 			| Live::Fs(_)
 			| Live::Zftp(_)
@@ -1196,8 +1198,11 @@ impl Shell {
 									Box::new(ScratchZsh { more: img.redir_more, ..ScratchZsh::default() })
 								}),
 								var_fds: img.var_fds.map(Box::new),
-								// Not imaged ([`ScratchIo::child`]).
+								// Not imaged ([`ScratchIo::child`],
+								// [`ScratchIo::gave_turn`], [`ScratchIo::delims`]).
 								child: None,
+								gave_turn: false,
+								delims: None,
 							}))
 						};
 						Some(Box::new(Scratch {
