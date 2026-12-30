@@ -10,6 +10,7 @@ import type {
 import { InternalUrlRouter } from "../../internal-urls/router";
 import { extractUriScheme } from "../../internal-urls/parse";
 import type { SchemeSpec } from "../../internal-urls/types";
+import { UNTOLD_LOSSES_MESSAGE_TYPE } from "../../irc/owner-report";
 import type { AgentSessionEvent } from "../../session/agent-session";
 import { resolveToCwd, splitPathAndSelPreferringLiteralSync } from "../../tools/path-utils";
 import type { TodoStatus } from "@oh-my-pi/pi-tui/tools/todo";
@@ -265,6 +266,24 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 		}
 		case "todo_auto_clear":
 			return [toSessionNotification(sessionId, { sessionUpdate: "plan", entries: [] })];
+		case "irc_message": {
+			// Of the IRC traffic only the warning that no message could tell an agent its lost results are gone is for
+			// the person, and the editor is where an ACP person reads.
+			if (event.message.customType !== UNTOLD_LOSSES_MESSAGE_TYPE) return [];
+			const content = event.message.content;
+			const text =
+				typeof content === "string"
+					? content
+					: content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+			if (text.length === 0) return [];
+			return [
+				toSessionNotification(sessionId, {
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text },
+					messageId: crypto.randomUUID(),
+				}),
+			];
+		}
 		default:
 			return [];
 	}

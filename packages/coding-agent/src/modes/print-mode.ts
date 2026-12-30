@@ -13,6 +13,7 @@ import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import { $flag, formatDuration, logger, postmortem, sanitizeText, stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { headlessSlashCommandHost } from "../extensibility/extensions/send-user-input-handler";
 import { HINDSIGHT_NOTICE_SOURCE } from "../hindsight/state";
+import { UNTOLD_LOSSES_MESSAGE_TYPE } from "../irc/owner-report";
 import type { MCPManager } from "../mcp/manager";
 import { resolveMCPTimeoutMs } from "../mcp/timeout";
 import {
@@ -397,6 +398,15 @@ async function runPrintModeCore(
 			// and how long it waits, as the terminal's retry line does.
 			writeStderrLine(
 				`Retrying (${event.attempt}/${event.maxAttempts}) in ${formatDuration(event.delayMs)}: ${singleLine(httpErrorReason(event.errorMessage))}`,
+			);
+		} else if (event.type === "irc_message" && event.message.customType === UNTOLD_LOSSES_MESSAGE_TYPE) {
+			// No message could tell an agent that results of lost reports are gone: the person is the one left to
+			// hear it, and text mode shows no IRC traffic otherwise.
+			const content = event.message.content;
+			writeStderrLine(
+				typeof content === "string"
+					? content
+					: content.map(block => (block.type === "text" ? block.text : "")).join("\n"),
 			);
 		}
 	});

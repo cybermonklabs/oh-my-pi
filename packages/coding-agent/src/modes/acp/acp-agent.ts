@@ -424,6 +424,8 @@ type ManagedSessionRecord = {
 	commandMetadataUnsubscribe: (() => void) | undefined;
 	lifetimeUpdatesReady: boolean;
 	pendingCompactionNotifications: AcpCompactionNotification[] | undefined;
+	/** Warnings for the person that came before the client knew the session ({@link AcpAgent##handleLifetimeEvent}). */
+	pendingWarnings: SessionNotification[] | undefined;
 	closedError: RequestError | undefined;
 	promptEventHandlers: Set<Promise<void>>;
 	extensionUserMessageTasks: Set<Promise<void>>;
@@ -2086,6 +2088,7 @@ export class AcpAgent implements Agent {
 			commandMetadataUnsubscribe: undefined,
 			lifetimeUpdatesReady: false,
 			pendingCompactionNotifications: undefined,
+			pendingWarnings: undefined,
 		};
 	}
 
@@ -2118,6 +2121,7 @@ export class AcpAgent implements Agent {
 			) {
 				this.#trackLifetimeDelivery(record, event.type, this.#pushConfigOptionUpdate(record));
 			}
+			if (event.type === "irc_message") this.#warnOutsideTurn(record, event);
 			return;
 		}
 		// Compaction transitions cannot be rebuilt from a snapshot, so buffer them until delivery opens.
@@ -2133,12 +2137,37 @@ export class AcpAgent implements Agent {
 		);
 	}
 
+	/**
+	 * A warning for the person (`mapAgentSessionEventToAcpSessionUpdates` maps the ones it carries) that comes while no
+	 * prompt turn of the client's is live: the turn's own mapping carries one that comes during a turn, and no other
+	 * surface shows one that comes between turns, which is when a dropped notice mostly ends. Held until the client
+	 * knows the session.
+	 */
+	#warnOutsideTurn(record: ManagedSessionRecord, event: Extract<AgentSessionEvent, { type: "irc_message" }>): void {
+		const turn = record.promptTurn;
+		if (turn && !turn.settled && !turn.cancelRequested) return;
+		const updates = mapAgentSessionEventToAcpSessionUpdates(event, record.protocolSessionId);
+		if (updates.length === 0) return;
+		if (!record.lifetimeUpdatesReady) {
+			(record.pendingWarnings ??= []).push(...updates);
+			return;
+		}
+		for (const update of updates) {
+			this.#trackLifetimeDelivery(record, event.type, this.#connection.sessionUpdate(update));
+		}
+	}
+
 	#activateLifetimeUpdates(record: ManagedSessionRecord): void {
 		if (record.lifetimeUpdatesReady) return;
 		record.lifetimeUpdatesReady = true;
 		const pending = record.pendingCompactionNotifications;
 		record.pendingCompactionNotifications = undefined;
 		for (const notification of pending ?? []) this.#deliverCompactionNotification(record, notification);
+		const warnings = record.pendingWarnings;
+		record.pendingWarnings = undefined;
+		for (const update of warnings ?? []) {
+			this.#trackLifetimeDelivery(record, "irc_message", this.#connection.sessionUpdate(update));
+		}
 	}
 
 	#trackLifetimeDelivery(record: ManagedSessionRecord, eventType: string, delivery: Promise<void>): void {
@@ -3671,6 +3700,7 @@ export class AcpAgent implements Agent {
 		record.lifetimeUnsubscribe?.();
 		record.commandMetadataUnsubscribe?.();
 		record.pendingCompactionNotifications = undefined;
+		record.pendingWarnings = undefined;
 		if (record.mcpManager) {
 			try {
 				await record.mcpManager.disconnectAll();
