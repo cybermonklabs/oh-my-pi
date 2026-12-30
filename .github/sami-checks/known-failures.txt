@@ -36,15 +36,16 @@
 # joined by ⏎ and a finding's spans by ¦. A run or span that moved keeps its identity; one that grew
 # or lost a line, or holds a line whose text differs (inner spaces or leading whitespace), does not.
 # An entry gives its reason only to a fork finding that is a finding of the upstream base, still at
-# its place or moved (the unit's at_base). A base finding on lines the fork kept is only the finding
-# the tree still reports with its identity where its lines map through the fork's diff (unchanged
-# lines may move it; lines the fork added or replaced before the line a rustfmt run that only adds
-# lines goes before leave that run where it was); one the tree no longer reports there gives
-# nothing to a finding elsewhere. One on lines the fork rewrote gives nothing. One on lines the
-# fork only removed may have moved: it is one fork finding with its identity anywhere. Any other
-# fork finding reads NEW whatever the list says. The reason says why the fork's place is left as it
-# is and how many upstream lines formatting it would change. An entry that no fork finding of its
-# unit at the base has is listed for removal.
+# its place (the unit's at_base). A base finding on lines the fork kept is only the finding the tree
+# still reports with its identity where its lines map through the fork's diff (unchanged lines may
+# move it; lines the fork added or replaced before the line a rustfmt run that only adds lines goes
+# before leave that run where it was, in the base finding's own blocks: a run in a module, function
+# or other block the fork opened there is the fork's); one the tree no longer reports there gives
+# nothing to a finding elsewhere. One on lines the fork rewrote or only removed gives nothing: a
+# copy the fork wrote elsewhere is the fork's. Any other fork finding reads NEW whatever the list
+# says. The reason says why the fork's place is left as it is and how many upstream lines
+# formatting it would change. An entry that no fork finding of its unit at the base has is listed
+# for removal.
 # One per line, tab-separated: <row> <user> <unit> <test> <reason> [<skip line start>].
 # Rows: set-runner, set-root, builtins, workspace, ts-small, ts-ca, macos, windows, clippy, builtins-lint (sc.py ROWS).
 # Source: runs 45245119907 (509a2d77) and 45245136412 (a72018dd); red at both trees.
