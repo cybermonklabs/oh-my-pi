@@ -1,8 +1,8 @@
 /**
- * What an owner is told when results of lost reports leave this manager under the budget. One withdrawal of a
- * manager's holds every job of one child it withdrew from that owner, it takes back only its own last notice, it
- * is said again where a mailbox dropped it unread, and it is forgotten once the owner reads it. A promise a
- * mailbox dropped unread ends the same way: the owner is told the result went.
+ * What an owner is told when results of lost reports leave this manager under the budget. One withdrawal notice of a
+ * manager's holds every job it withdrew from that owner, from every child, it takes back only its own last notice,
+ * it is said again where a mailbox dropped it unread, and what it named is forgotten once the owner reads it. A
+ * promise a mailbox dropped unread ends the same way: the owner is told the result went.
  */
 import { afterEach, expect, test, vi } from "bun:test";
 import { logger, withTimeout } from "@oh-my-pi/pi-utils";
@@ -373,14 +373,16 @@ test("a later withdrawal of the same child names what the owner has not read yet
 	});
 }, 120_000);
 
-test("withdrawals of two children nobody read are two notices, each under its own child's name", async () => {
+test("withdrawals of two children nobody read are one notice that names each job with its child", async () => {
 	const { unread } = await twoWithdrawals(false, "ChildB", false);
 	const withdrawals = unread.filter(body => body.includes("no longer keep"));
 	expect({
 		count: withdrawals.length,
-		fromChild: withdrawals.filter(body => names(body, "first-x") && !names(body, "second-y")).length,
-		fromChildB: withdrawals.filter(body => names(body, "second-y") && body.includes("ChildB")).length,
-	}).toEqual({ count: 2, fromChild: 1, fromChildB: 1 });
+		namesBoth: withdrawals.some(body => names(body, "first-x") && names(body, "second-y")),
+		eachWithItsChild: withdrawals.some(
+			body => body.includes("first-x (from Child)") && body.includes("second-y (from ChildB)"),
+		),
+	}).toEqual({ count: 1, namesBoth: true, eachWithItsChild: true });
 }, 120_000);
 
 test("a later withdrawal never tells an owner a live job no longer keeps its result", async () => {

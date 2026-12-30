@@ -122,20 +122,6 @@ function inspect(manager: AsyncJobManager, ref: AsyncJobResultRef): string | und
 	return result.visible ? result.payload.text : result.reason;
 }
 
-function take(manager: AsyncJobManager, ref: AsyncJobResultRef): string | undefined {
-	const claim = manager.claimResult(ref, { route: "snapshot", ...viewer });
-	return claim.won ? claim.payload.text : claim.reason;
-}
-
-function drain(bus: IrcBus, recipient: string): string[] {
-	const available = bus.unreadCount(recipient);
-	return Array.from({ length: available }, () => {
-		const message = bus.take(recipient, sender);
-		if (!message) throw new Error(`unread count did not match ${recipient}'s mailbox`);
-		return message.body;
-	});
-}
-
 async function receiptOf(notices: Notice[], index: number) {
 	await until(() => notices.length > index, `notice ${index} did not send`);
 	const receipt = await withTimeout(notices[index]!.receipt, 5_000, `notice ${index} did not finish`);
@@ -309,11 +295,11 @@ test.each([false, true])(
 			const limit = row(manager, "budget-job", owner);
 			lose(manager, limit);
 			for (let i = 1; i < mailboxCap; i++) lose(manager, row(manager, `filler-job-${i}`, root));
-			await until(
-				() => notices.some(({ body }) => body.includes("Job budget-job no longer keeps its result")),
-				"no budget withdrawal",
-			);
-			const budgetNotice = notices.find(({ body }) => body.includes("Job budget-job no longer keeps its result"))!;
+			// The owner's one withdrawal notice names the budget's job, beside the warning it replaces.
+			const budgetNotices = () =>
+				notices.filter(({ body }) => /\bbudget-job\b/.test(body) && body.includes("no longer keep"));
+			await until(() => budgetNotices().length > 0, "no budget withdrawal");
+			const budgetNotice = budgetNotices().at(-1)!;
 			expect((await withTimeout(budgetNotice.receipt, 5_000, "the withdrawal never finished")).kept).toBe(true);
 			expect(inspect(manager, limit)).toBe("gone");
 			const received: string[] = [];
@@ -329,4 +315,63 @@ test.each([false, true])(
 		}
 	},
 	60_000,
+);
+
+test.each([false, true])(
+	"after two handoffs the owner that has the row keeps its hold when the middle owner reads its copy (middle reads: %s)",
+	async middleReads => {
+		const { manager, bus, windows, notices } = harness();
+		const third = "ThirdOwner";
+		keptBy(owner);
+		keptBy(root);
+		keptBy(third);
+		const sinks = [owner, root, third].map(name => manager.registerDeliverySink(name, () => undefined));
+		try {
+			const id = manager.register(
+				"message",
+				"failed message",
+				async () => {
+					throw new Error("JZ result");
+				},
+				{
+					ownerId: owner,
+					agentId: sender,
+					queued: true,
+					messageFailureOwners: [root, third],
+				},
+			);
+			expect(manager.watchJobs([id])).toBe(1);
+			await manager.waitForAll();
+			const job = manager.getJob(id)!;
+			const ref = { id, registration: job.registration };
+			expect(job.status).toBe("failed");
+			manager.acknowledgeDeliveries([id]);
+			expect(manager.unwatchJobs([id])).toBe(1);
+			lose(manager, ref);
+			expect((await receiptOf(notices, 0)).kept).toBe(true);
+			manager.cancelAll({ ownerId: owner });
+			expect(manager.getJob(id)?.ownerId).toBe(root);
+			expect((await receiptOf(notices, 1)).kept).toBe(true);
+			manager.cancelAll({ ownerId: root });
+			expect(manager.getJob(id)?.ownerId).toBe(third);
+			expect((await receiptOf(notices, 2)).kept).toBe(true);
+			const promiseText = `Job ${id} keeps its result`;
+			if (middleReads) expect(bus.take(root, sender)?.body).toContain(promiseText);
+			await nextTurn();
+			// Every window the row has been on runs out before the owner that has it reads.
+			for (const window of windows.slice()) window.fire();
+			await nextTurn();
+			const rowAfterWindows = manager.getJob(id) !== undefined;
+			expect(bus.take(third, sender)?.body).toContain(promiseText);
+			const claim = manager.claimResult(ref, { route: "snapshot", ...viewer });
+			expect({ rowAfterWindows, claim: claim.won ? "owned payload" : claim.reason }).toEqual({
+				rowAfterWindows: true,
+				claim: "owned payload",
+			});
+		} finally {
+			for (const release of sinks) release();
+			await manager.dispose();
+		}
+	},
+	30_000,
 );
