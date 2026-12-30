@@ -11,14 +11,8 @@ import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { computed, createRoot, effect, type Reactive, read, signal } from "@oh-my-pi/pi-tui/reactive";
 import { getBlob, registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import type { TspImageProps } from "@oh-my-pi/pi-wire";
-<<<<<<< HEAD
-import { type ImageHeaderDimensions, readImageHeaderDimensions } from "../../../utils/image-resize";
-||||||| 571236a1085b
-import { readImageHeaderDimensions } from "../../../utils/image-resize";
-=======
 import { cachedBlobDisplayPath, cachedImageAttachment, isBlobRef, parseBlobRef } from "../../../session/blob-store";
-import { readImageHeaderDimensions } from "../../../utils/image-resize";
->>>>>>> 899836acd5f0
+import { type ImageHeaderDimensions, readImageHeaderDimensions } from "../../../utils/image-resize";
 
 /** An image content part (base64 bytes). */
 export interface ImagePart {
@@ -74,23 +68,29 @@ export function imageBlob(image: ImagePart): string | undefined {
 	return id;
 }
 
-<<<<<<< HEAD
 interface ImageSource extends ImagePart {
-	readonly blob: string;
+	readonly blob: string | undefined;
+	readonly file: string | undefined;
 	readonly size: ImageHeaderDimensions | undefined;
 }
 
 // Streaming answers rebuild nodes around the same attachments. Reuse their metadata, not the nodes.
 const imageSources = new WeakMap<ImagePart, ImageSource>();
-||||||| 571236a1085b
-=======
+
 export function imagePreview(image: ImagePart) {
-	const blob = imageBlob(image);
-	const bytes = blob ? getBlob(blob)?.bytes : undefined;
-	const file = isBlobRef(image.data) ? cachedImageAttachment(image.data, image.mimeType) : undefined;
-	return { blob, file, size: bytes && readImageHeaderDimensions(bytes) };
+	let source = imageSources.get(image);
+	if (!source?.blob || source.data !== image.data || source.mimeType !== image.mimeType || !getBlob(source.blob)) {
+		const blob = imageBlob(image);
+		const bytes = blob ? getBlob(blob)?.bytes : undefined;
+		const file = isBlobRef(image.data) ? cachedImageAttachment(image.data, image.mimeType) : undefined;
+		const size = bytes && readImageHeaderDimensions(bytes);
+		source = { data: image.data, mimeType: image.mimeType, blob, file, size };
+		// A cached file that is missing now can come back: keep only a preview that draws.
+		if (blob) imageSources.set(image, source);
+	}
+	const { blob, file, size } = source;
+	return { blob, file, size };
 }
->>>>>>> 899836acd5f0
 
 /** Props that let a terminal open `filePath` from the image (a click zooms; the menu opens the file). */
 export function openableImage(filePath: string | undefined): {
@@ -193,19 +193,6 @@ export function ImageNode(props: {
 	/** Terminal-only look facts. */
 	readonly term?: Readonly<Record<string, unknown>>;
 }): JSXNode {
-<<<<<<< HEAD
-	const { image } = props;
-	let source = imageSources.get(image);
-	if (!source || source.data !== image.data || source.mimeType !== image.mimeType || !getBlob(source.blob)) {
-		const blob = imageBlob(image);
-		const size = readImageHeaderDimensions(getBlob(blob)!.bytes);
-		source = { data: image.data, mimeType: image.mimeType, blob, size };
-		imageSources.set(image, source);
-	}
-	const { blob, size } = source;
-||||||| 571236a1085b
-	const size = readImageHeaderDimensions(Buffer.from(props.image.data, "base64"));
-=======
 	const { blob, file, size } = imagePreview(props.image);
 	const openPath = () => (props.path === undefined ? file : read(props.path));
 	if (!blob) {
@@ -213,17 +200,11 @@ export function ImageNode(props: {
 		const path = openPath() ?? file;
 		return path ? <attachment key={props.nodeKey} path={path} name={name} /> : <text text={name} />;
 	}
->>>>>>> 899836acd5f0
 	return (
 		<image
 			key={props.nodeKey}
 			blob={blob}
-<<<<<<< HEAD
-||||||| 571236a1085b
-			blob={imageBlob(props.image)}
-=======
 			role={props.role}
->>>>>>> 899836acd5f0
 			w={size?.width}
 			h={size?.height}
 			alt={props.alt}

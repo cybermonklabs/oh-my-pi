@@ -165,18 +165,13 @@ const kToolMatch = Symbol("omp.toolMatch");
 const kToolStrike = Symbol("omp.toolStrike");
 
 const kEntry = Symbol("omp.transcriptEntry");
-<<<<<<< HEAD
 const kMessageFace = Symbol("omp.messageFace");
 const kAssistantReaction = Symbol("omp.assistantReaction");
-||||||| 571236a1085b
-=======
->>>>>>> 899836acd5f0
 const kExecRun = Symbol("omp.execRun");
 
 /** A block tagged with what it shows. */
 interface EntryTagged extends TranscriptBlock {
 	[kEntry]?: TranscriptEntry;
-<<<<<<< HEAD
 	[kToolMatch]?: {
 		readonly kind: "tool" | "file-change";
 		readonly pending: PendingTool;
@@ -200,26 +195,17 @@ function assistantKey(message: AssistantMessage, offset: number | undefined): st
 interface PromptReaction {
 	readonly signal: Signal<string | undefined>;
 	consumed: boolean;
-||||||| 571236a1085b
-=======
-	[kExecRun]?: PendingRun;
->>>>>>> 899836acd5f0
 }
 
 /** A deferred run and the block that shows it until the turn ends. */
 interface PendingRun {
 	readonly run: ExecRun;
 	readonly message: Signal<BashExecutionMessage | PythonExecutionMessage>;
-<<<<<<< HEAD
 	/** Present for live runs only. A record replaces this provisional message. */
 	readonly provisional?: BashExecutionMessage | PythonExecutionMessage;
 	/** Immutable record that materialized the run's rows, if history restored it. */
 	readonly restoredFrom?: BashExecutionMessage | PythonExecutionMessage;
-||||||| 571236a1085b
-=======
-	readonly provisional?: BashExecutionMessage | PythonExecutionMessage;
 	isCurrentConversation?: () => boolean;
->>>>>>> 899836acd5f0
 }
 
 /** See the module docs. */
@@ -1137,9 +1123,31 @@ export class TranscriptPresenter {
 		run: ExecRun,
 		options?: { readonly deferred?: boolean; readonly recorded?: BashExecutionMessage | PythonExecutionMessage },
 	): ExecRunPresentation {
-<<<<<<< HEAD
 		const transcript = this.#host.shell.transcript;
 		const recorded = options?.recorded;
+		if (recorded && this.#resetReplayRuns) {
+			const source = recorded.role === "bashExecution" ? recorded.command : recorded.code;
+			for (const block of this.#resetReplayRuns) {
+				const pending = (block as EntryTagged)[kExecRun]!;
+				const prior = pending.message.peek();
+				if (
+					pending.run.source === source &&
+					prior !== pending.provisional &&
+					prior.role === recorded.role &&
+					prior.timestamp === recorded.timestamp
+				) {
+					this.#resetReplayRuns.delete(block);
+					this.#host.shell.transcript.setInsertionPoint(this.#resetReplayRuns.values().next().value);
+					return {
+						block,
+						record: message => pending.message.set(message),
+						admitted: current => {
+							pending.isCurrentConversation = current;
+						},
+					};
+				}
+			}
+		}
 		const materialize = recorded !== undefined && run.status() === "running";
 		if (recorded) {
 			const showImages = this.#host.display.showImages.peek();
@@ -1170,7 +1178,13 @@ export class TranscriptPresenter {
 				});
 				if (block) {
 					const prior = (block as EntryTagged)[kExecRun]!;
-					return { block, record: message => prior.message.set(message) };
+					return {
+						block,
+						record: message => prior.message.set(message),
+						admitted: current => {
+							prior.isCurrentConversation = current;
+						},
+					};
 				}
 			}
 			if (run.status() === "running") restoreExecRun(run, recorded, showImages);
@@ -1183,40 +1197,6 @@ export class TranscriptPresenter {
 			provisional: recorded ? undefined : first,
 			restoredFrom: materialize ? recorded : undefined,
 		};
-||||||| 571236a1085b
-		// A replayed run is drawn as recorded from the start (presenters see its id once).
-		const message = signal<BashExecutionMessage | PythonExecutionMessage>(
-			options?.recorded ?? provisionalMessage(run),
-		);
-=======
-		const recorded = options?.recorded;
-		if (recorded && this.#resetReplayRuns) {
-			const source = recorded.role === "bashExecution" ? recorded.command : recorded.code;
-			for (const block of this.#resetReplayRuns) {
-				const pending = (block as EntryTagged)[kExecRun]!;
-				const prior = pending.message.peek();
-				if (
-					pending.run.source === source &&
-					prior !== pending.provisional &&
-					prior.role === recorded.role &&
-					prior.timestamp === recorded.timestamp
-				) {
-					this.#resetReplayRuns.delete(block);
-					this.#host.shell.transcript.setInsertionPoint(this.#resetReplayRuns.values().next().value);
-					return {
-						block,
-						record: message => pending.message.set(message),
-						admitted: current => {
-							pending.isCurrentConversation = current;
-						},
-					};
-				}
-			}
-		}
-		const initial = recorded ?? provisionalMessage(run);
-		const message = signal(initial);
-		const pending: PendingRun = { run, message, provisional: recorded ? undefined : initial };
->>>>>>> 899836acd5f0
 		let block: TranscriptBlock | undefined;
 		if (options?.deferred) {
 			this.#pendingRuns.push(pending);
@@ -1228,10 +1208,6 @@ export class TranscriptPresenter {
 			);
 		} else {
 			block = this.#mountRun(pending);
-<<<<<<< HEAD
-||||||| 571236a1085b
-			block = this.#mountRun(run, message);
-=======
 		}
 		return {
 			block,
@@ -1259,7 +1235,6 @@ export class TranscriptPresenter {
 			replay(retained);
 		} finally {
 			this.#resetReplayRuns = undefined;
->>>>>>> 899836acd5f0
 		}
 	}
 
@@ -1289,13 +1264,9 @@ export class TranscriptPresenter {
 		const block = this.#mount(factory, { compact: packed });
 		this.register(block, { kind: "exec", run });
 		(block as EntryTagged)[kExecRun] = pending;
-<<<<<<< HEAD
 		this.#host.shell.transcript.remember(block, () =>
 			message.peek() !== pending.provisional && run.status() !== "running" ? messageKey(message.peek()) : undefined,
 		);
-||||||| 571236a1085b
-=======
->>>>>>> 899836acd5f0
 		return block;
 	}
 

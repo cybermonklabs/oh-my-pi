@@ -394,7 +394,6 @@ export class Transcript {
 		const shown = this.#shown.take();
 		const head = shown.filter(block => block.head);
 		const previous = shown.filter(block => !block.head);
-<<<<<<< HEAD
 		// Asked before the blocks that leave are disposed.
 		const retired = previousGo !== "keep" && previous.some(block => this.retired(block));
 		this.#shown.push(...head, ...blocks, ...tail, ...(previousGo === "keep" ? previous : []));
@@ -415,23 +414,9 @@ export class Transcript {
 				this.#parkedWrappers.set(block.node, wrapper);
 			}
 		}
+		// The shown transcript is another one now: none of its blocks were released.
+		if (previousGo !== "keep") this.#releasedCount = 0;
 		return retired;
-||||||| 571236a1085b
-		const retired = !options?.preserve && previous.some(block => this.#host?.retired(block.node) ?? false);
-		this.#shown.push(...head, ...built, ...(options?.preserve ? previous : []));
-		if (!options?.preserve) for (const block of previous) block.dispose();
-		if (options?.renew) this.#host?.renew();
-		if (options?.history || retired) this.#host?.replayHistory();
-=======
-		const retired = !options?.preserve && previous.some(block => this.#host?.retired(block.node) ?? false);
-		this.#shown.push(...head, ...built, ...(options?.preserve ? previous : []));
-		if (!options?.preserve) {
-			for (const block of previous) block.dispose();
-			this.#releasedCount = 0;
-		}
-		if (options?.renew) this.#host?.renew();
-		if (options?.history || retired) this.#host?.replayHistory();
->>>>>>> 899836acd5f0
 	}
 
 	/** Drop the staged blocks; the shown ones stay. */
@@ -480,12 +465,8 @@ export class Transcript {
 	retain(keep: ReadonlySet<TranscriptBlock>): void {
 		// Asked before the removed blocks are disposed.
 		const retired = this.#blocks.peek().some(block => !keep.has(block) && this.retired(block));
-<<<<<<< HEAD
 		this.#nativeRuns.checkOrder = true;
-||||||| 571236a1085b
-=======
 		if (!this.staged) this.#releasedCount = 0;
->>>>>>> 899836acd5f0
 		this.#blocks.retain(block => keep.has(block));
 		if (retired) this.#host?.replayHistory({ preserveDock: true });
 	}
@@ -561,6 +542,7 @@ export class Transcript {
 	release(nodes: readonly UiNode[]): void {
 		for (const node of nodes) this.#released.add(node);
 		const shown = this.#shown.length;
+		this.#nativeRuns.checkOrder = true;
 		this.#shown.retain(block => !this.#released.has(block.node));
 		this.#releasedCount += shown - this.#shown.length;
 	}
@@ -711,7 +693,6 @@ export class Transcript {
 	}
 }
 
-<<<<<<< HEAD
 /** Blocks per chunk of {@link NativeRuns}. */
 const CHUNK_BLOCKS = 64;
 const NO_WRAPPERS: readonly CompactRun[] = [];
@@ -972,8 +953,8 @@ function sameRange(
 	if (run.length !== end - start) return false;
 	for (let i = start; i < end; i++) if (run[i - start] !== blocks[i]) return false;
 	return true;
-||||||| 571236a1085b
-=======
+}
+
 /**
  * Transcript blocks by key (the message a block draws). A block leaves once it is disposed (removed,
  * released past the history cap, or replaced by a rebuild): a key that outlives its block, as a
@@ -992,7 +973,6 @@ export class BlockIndex<K extends object> {
 			if (this.#blocks.get(key) === block) this.#blocks.delete(key);
 		});
 	}
->>>>>>> 899836acd5f0
 }
 
 /** Mark `block` final: its node, and the nodes Tern receives for it. */

@@ -2356,8 +2356,7 @@ export class Composer {
 		// A pending refresh can leave old rows on screen. Never apply one to different text.
 		if (open.revision !== this.#revision || (enter && ((!open.chosen && item.descriptionMatch) || typedArg))) {
 			this.#closeCompletion();
-<<<<<<< HEAD
-			if (enter && !item.inlineAction) this.submit();
+			if (enter && !item.inlineAction) this.#enter();
 			return;
 		}
 		if (item.inlineAction && (enter || item.inlineAction.accept === "pick")) {
@@ -2367,11 +2366,6 @@ export class Composer {
 			if (!before.endsWith(open.prefix) || this.#document.peek().overlapsAtom(from, to)) return;
 			this.#change(from, to, "", from, "edit");
 			item.inlineAction.run();
-||||||| 571236a1085b
-			if (enter) this.submit();
-=======
-			if (enter) this.#enter();
->>>>>>> 899836acd5f0
 			return;
 		}
 		const run = enter && name && value !== SKILL_NAMESPACE && this.#cursor() === this.#text().length;
@@ -2385,16 +2379,8 @@ export class Composer {
 		if (!this.#applyCompletionResult(result, start, mentionItem?.secretAtom)) return;
 		const isDir = Boolean(mentionItem?.isDirectory) || isDirectoryCompletionValue(value);
 		const isNamespace = Boolean(mentionItem?.isNamespaceShortcut);
-<<<<<<< HEAD
-		if (run) this.submit();
-		else if (name || item.inlineAction || isNamespace) void this.#complete();
-||||||| 571236a1085b
-		if (run) this.submit();
-		else if (name || isNamespace) void this.#complete();
-=======
 		if (run) this.#enter();
-		else if (name || isNamespace) void this.#complete();
->>>>>>> 899836acd5f0
+		else if (name || item.inlineAction || isNamespace) void this.#complete();
 		else if (isDir) {
 			if (open.prefix.startsWith("@")) void this.#complete();
 			else if (!enter) void this.#complete(true);

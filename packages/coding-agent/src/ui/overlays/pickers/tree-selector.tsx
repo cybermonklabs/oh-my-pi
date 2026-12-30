@@ -156,7 +156,7 @@ export function entryTabShows(
 ): boolean {
 	const message = messageOf(entry);
 	if (message?.role === "assistant" && !leaf && isToolCallOnlyReply(message)) return false;
-	const settings = SETTINGS_ENTRIES[entry.type] === true;
+	const settings = SETTINGS_ENTRIES[entry.type] === true && !shakeDeltaMarker(entry);
 	switch (tab) {
 		case "user-only":
 			return isUserRequestEntry(entry);
@@ -486,58 +486,8 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	const labelEditor = signal<{ entryId: string; line: LineState } | null>(null);
 
 	const passes = (row: Row): boolean => {
-<<<<<<< HEAD
-		const node = row.node;
-		const entry = node.entry;
-		const message = messageOf(entry);
-		if (message?.role === "assistant" && entry.id !== leafId) {
-			const stopped = message.stopReason && message.stopReason !== "stop" && message.stopReason !== "toolUse";
-			if (!joinTextContent(message.content).trim() && !stopped) return false;
-		}
-		const settings = SETTINGS_ENTRIES[entry.type] === true && !shakeDeltaMarker(entry);
-		switch (filter()) {
-			case "user-only":
-				if (!isUserRequestEntry(entry)) return false;
-				break;
-			case "no-tools":
-				if (settings || message?.role === "toolResult") return false;
-				break;
-			case "labeled-only":
-				if (!labels().has(entry.id)) return false;
-				break;
-			case "all":
-				break;
-			default:
-				if (settings) return false;
-		}
-||||||| 571236a1085b
-		const node = row.node;
-		const entry = node.entry;
-		const message = messageOf(entry);
-		if (message?.role === "assistant" && entry.id !== leafId) {
-			const stopped = message.stopReason && message.stopReason !== "stop" && message.stopReason !== "toolUse";
-			if (!joinTextContent(message.content).trim() && !stopped) return false;
-		}
-		const settings = SETTINGS_ENTRIES[entry.type] === true;
-		switch (filter()) {
-			case "user-only":
-				if (!isUserRequestEntry(entry)) return false;
-				break;
-			case "no-tools":
-				if (settings || message?.role === "toolResult") return false;
-				break;
-			case "labeled-only":
-				if (!labels().has(entry.id)) return false;
-				break;
-			case "all":
-				break;
-			default:
-				if (settings) return false;
-		}
-=======
 		const entry = row.node.entry;
 		if (!entryTabShows(entry, filter(), entry.id === leafId, () => labels().has(entry.id))) return false;
->>>>>>> 899836acd5f0
 		const tokens = search().text.toLowerCase().split(/\s+/).filter(Boolean);
 		if (tokens.length === 0) return true;
 		const text = entrySearchText(entry, labels().get(entry.id));

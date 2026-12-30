@@ -47,14 +47,8 @@ import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { SecretObfuscator } from "../../secrets/obfuscator";
 import { type AgentActivityStatus, toolCallSummary } from "../../modes/view-model/overlays/agent-activity";
 import { readImageHeaderDimensions } from "../../utils/image-resize";
-<<<<<<< HEAD
-import { asyncJobId, readMediaPath } from "../../session/transcript/tool-execution";
-||||||| 571236a1085b
-import { readMediaPath } from "../../session/transcript/tool-execution";
-=======
 import { cachedImageAttachment, isBlobRef } from "../../session/blob-store";
-import { readMediaPath } from "../../session/transcript/tool-execution";
->>>>>>> 899836acd5f0
+import { asyncJobId, readMediaPath } from "../../session/transcript/tool-execution";
 import { type ShellInspectorSource, shellVizEventAction } from "../apps/shell-visualizer/model";
 import { sanitizeDisplaySingleLine } from "../../extensibility/inventory/display-text";
 import { recentActivityLine } from "../overlays/pickers/agent-hub-model";

@@ -1598,17 +1598,9 @@ export class TrayFeed {
 	 * The host stopped drawing the tray. Close the Tape and stop the closer look's timer, the feed's own
 	 * rebuilds, so nothing builds the tray until it shows again; then let go of what the last build
 	 * derived from the agents' progress frames (see {@link TrayMemory.release}) and of its input, whose
-<<<<<<< HEAD
 	 * jobs keep their results after the job manager evicts them. The dock itself stays mounted, so its
 	 * cards and closer look come down too; which card was looked at stays for the next build. Until then,
 	 * acts from threads and receipts read the host's input as they come.
-||||||| 571236a1085b
-	 * rows a session switch can leave holding a frame the registry no longer has. A Tape opened before
-	 * the next build reads the host's input then.
-=======
-	 * jobs keep their results after the job manager evicts them. A Tape opened before the next build reads
-	 * the host's input then.
->>>>>>> 899836acd5f0
 	 */
 	release(): void {
 		this.#setTape(false);

@@ -2,13 +2,9 @@
 /** Transcript blocks the `/mcp` command controller mounts (OAuth prompt, connection spinner, test hint). */
 import type { Accessor, JSXNode } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-<<<<<<< HEAD
 import { sanitizeMcpStatusText } from "../../mcp/startup-events";
 import { TRUNCATE_LENGTHS } from "../../utils/render-utils";
-||||||| 571236a1085b
-=======
 import "../../ui/styles/messages/mcp-connecting";
->>>>>>> 899836acd5f0
 import { AnsiText } from "../../ui/transcript/ansi-text";
 import { McpAuthorizationLink } from "../../ui/transcript/messages/mcp-auth";
 
@@ -55,37 +51,7 @@ export function mcpNoteBlock(color: string, text: string): JSXNode {
 
 /** "Connecting to …" with a spinner until `status` holds the outcome line (already styled). */
 export function mcpConnectingBlock(name: string, status: Accessor<string | undefined>): JSXNode {
-<<<<<<< HEAD
-	const frame = signal(0);
-	const timer = setInterval(() => {
-		if (status() === undefined) frame.set(frame() + 1);
-		else clearInterval(timer);
-	}, 80);
-	timer.unref?.();
-	onCleanup(() => clearInterval(timer));
-	const text = (): string => {
-		const done = status();
-		if (done !== undefined) return done;
-		const frames = currentTheme().symbols.spinnerFrames;
-		const safeName = sanitizeMcpStatusText(name, TRUNCATE_LENGTHS.SHORT);
-		return currentTheme().fg("muted", `${frames[frame() % frames.length] ?? "|"} Connecting to "${safeName}"...`);
-	};
-||||||| 571236a1085b
-	const frame = signal(0);
-	const timer = setInterval(() => {
-		if (status() === undefined) frame.set(frame() + 1);
-		else clearInterval(timer);
-	}, 80);
-	onCleanup(() => clearInterval(timer));
-	const text = (): string => {
-		const done = status();
-		if (done !== undefined) return done;
-		const frames = currentTheme().symbols.spinnerFrames;
-		return currentTheme().fg("muted", `${frames[frame() % frames.length] ?? "|"} Connecting to "${name}"...`);
-	};
-=======
-	const label = `Connecting to "${name}"...`;
->>>>>>> 899836acd5f0
+	const label = `Connecting to "${sanitizeMcpStatusText(name, TRUNCATE_LENGTHS.SHORT)}"...`;
 	return (
 		<col>
 			<spacer />

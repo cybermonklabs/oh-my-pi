@@ -72,15 +72,7 @@ import { jobResults } from "../../session/transcript/tool-execution";
 import type { TurnAct, TurnMessage } from "../../session/transcript/transcript-actions";
 import type { ModelFallbackOf, SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import {
-<<<<<<< HEAD
-	findSessionContinuation,
-||||||| 571236a1085b
-	findSessionContinuation,
-	listSessionsReadOnly,
-=======
 	findNewestSessionContinuation,
-	listSessionsReadOnly,
->>>>>>> 899836acd5f0
 	readFamilyTree,
 	readSessionInfo,
 	type SessionInfo,
@@ -88,20 +80,10 @@ import {
 import { sessionLeafCounts } from "../../session/conversation-tree";
 import { SessionManager } from "../../session/session-manager";
 import { loadPinnedSessionIds, setSessionPinned } from "../../session/session-pins";
-<<<<<<< HEAD
-import { FileSessionStorage } from "../../session/session-storage";
-import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
-import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
-||||||| 571236a1085b
-import { FileSessionStorage } from "../../session/session-storage";
-import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
-import { connectedProviderName } from "../view-model/chrome/format";
-=======
 import { defaultSessionStorage } from "../../session/session-storage";
 import { assertSessionsOnDisk, STATS_DISK_ONLY_REASON } from "../../session/session-storage-config";
 import { listLogoutAccounts, listLogoutProviders, logoutCredential } from "../../slash-commands/helpers/logout";
-import { connectedProviderName } from "../view-model/chrome/format";
->>>>>>> 899836acd5f0
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { LogoutAccount, LogoutAccountAction } from "../view-model/overlays/logout-account-selector";
 import { describeRedeemOutcome, toResetSelectorAccounts } from "../../slash-commands/helpers/reset-usage";
 import { toSessionPinAccounts } from "../../slash-commands/helpers/session-pin";
@@ -990,22 +972,10 @@ export class SelectorController {
 
 	/**
 	 * Session-only model switch (`/switch <selector>`, `/model <selector>`) for the viewed session:
-<<<<<<< HEAD
 	 * applies the resolved model without persisting it, like a pick in the alt+p picker.
 	 * A `speed` sets the main session's tier once the switch lands, like `/fast` does.
-	 * Failures surface as status errors.
-||||||| 571236a1085b
-	 * applies the resolved model without persisting it. Compacts first when the
-	 * transcript exceeds the target's context window, mirroring an over-context
-	 * pick in the alt+p picker. A `speed` sets the main session's tier once the
-	 * switch lands, like `/fast` does. Failures surface as status errors.
-=======
-	 * applies the resolved model without persisting it. Compacts first when the
-	 * transcript exceeds the target's context window, mirroring an over-context
-	 * pick in the alt+p picker. A `speed` sets the main session's tier once the
-	 * switch lands, like `/fast` does. Failures surface as status errors. `fallbackOf`
-	 * records the selector the model stands in for, whose chain served it.
->>>>>>> 899836acd5f0
+	 * Failures surface as status errors. `fallbackOf` records the selector the model stands in for,
+	 * whose chain served it.
 	 */
 	async switchSessionModel(
 		model: Model,
@@ -1018,25 +988,8 @@ export class SelectorController {
 			return;
 		}
 		try {
-<<<<<<< HEAD
-			await this.#applySessionModel(model, `${model.provider}/${model.id}`, thinkingLevel);
+			await this.#applySessionModel(model, `${model.provider}/${model.id}`, thinkingLevel, fallbackOf);
 			if (speed) {
-||||||| 571236a1085b
-			await this.#applySessionModel(model, `${model.provider}/${model.id}`, thinkingLevel, overContext);
-			// A cancelled compaction keeps the old model, whose tier the speed must not touch.
-			if (speed && modelsAreEqual(this.ctx.session.model, model)) {
-=======
-			await this.#applySessionModel(
-				model,
-				`${model.provider}/${model.id}`,
-				thinkingLevel,
-				overContext,
-				undefined,
-				fallbackOf,
-			);
-			// A cancelled compaction keeps the old model, whose tier the speed must not touch.
-			if (speed && modelsAreEqual(this.ctx.session.model, model)) {
->>>>>>> 899836acd5f0
 				this.ctx.session.setModelSpeed(speed);
 				this.ctx.statusLine.refresh();
 			}
@@ -1057,94 +1010,22 @@ export class SelectorController {
 		model: Model,
 		selector: string,
 		thinkingLevel: ConfiguredThinkingLevel | undefined,
-<<<<<<< HEAD
-||||||| 571236a1085b
-		compactFirst: boolean,
-		beforeCompact?: () => void,
-=======
-		compactFirst: boolean,
-		beforeCompact?: () => void,
 		fallbackOf?: ModelFallbackOf,
->>>>>>> 899836acd5f0
 	): Promise<void> {
 		const focusedAgentId = this.ctx.focusedAgentId;
-<<<<<<< HEAD
 		// Without a slider level, the session's level carries over (clamped to the model).
-		await this.ctx.viewSession.setModelTemporary(model, thinkingLevel);
+		await this.ctx.viewSession.setModelTemporary(model, thinkingLevel, fallbackOf ? { fallbackOf } : undefined);
 		this.ctx.statusLine.refresh();
 		this.ctx.updateEditorBorderColor();
 		if (focusedAgentId) {
 			this.ctx.showStatus(`Agent ${focusedAgentId} model: ${selector}`, feedback.state);
-||||||| 571236a1085b
-		const apply = async () => {
-			// Without a slider level, the session's level carries over (clamped to the model).
-			await target.setModelTemporary(model, thinkingLevel);
-			this.ctx.statusLine.refresh();
-			this.ctx.updateEditorBorderColor();
-			if (focusedAgentId) {
-				this.ctx.showStatus(`Agent ${focusedAgentId} model: ${selector}`);
-				return;
-			}
-			const roleSelectorHint = actionKey("app.model.select", this.ctx.keybindings) || formatKeyHint("alt+m");
-			this.ctx.showStatus(`Session-only model: ${selector}. Use ${roleSelectorHint} or /model for roles.`);
-		};
-		const nativeOverrun = !compactFirst && !focusedAgentId && this.ctx.session.switchOverrunsNativeCompaction(model);
-		if ((!compactFirst && !nativeOverrun) || focusedAgentId) {
-			await apply();
-=======
-		const apply = async () => {
-			// Without a slider level, the session's level carries over (clamped to the model).
-			await target.setModelTemporary(model, thinkingLevel, fallbackOf ? { fallbackOf } : undefined);
-			this.ctx.statusLine.refresh();
-			this.ctx.updateEditorBorderColor();
-			if (focusedAgentId) {
-				this.ctx.showStatus(`Agent ${focusedAgentId} model: ${selector}`);
-				return;
-			}
-			const roleSelectorHint = actionKey("app.model.select", this.ctx.keybindings) || formatKeyHint("alt+m");
-			this.ctx.showStatus(`Session-only model: ${selector}. Use ${roleSelectorHint} or /model for roles.`);
-		};
-		const nativeOverrun = !compactFirst && !focusedAgentId && this.ctx.session.switchOverrunsNativeCompaction(model);
-		if ((!compactFirst && !nativeOverrun) || focusedAgentId) {
-			await apply();
->>>>>>> 899836acd5f0
 			return;
 		}
-<<<<<<< HEAD
 		const roleSelectorHint = actionKey("app.model.select", this.ctx.keybindings) || formatKeyHint("alt+m");
 		this.ctx.showStatus(
 			`Session-only model: ${selector}. Use ${roleSelectorHint} or /model for roles.`,
 			feedback.state,
 		);
-||||||| 571236a1085b
-		beforeCompact?.();
-		let switched = false;
-		const switchAfterCompaction = async (outcome: CompactionOutcome) => {
-			if (switched || outcome === "cancelled" || (outcome === "failed" && !nativeOverrun)) return;
-			switched = true;
-			await apply();
-		};
-		// The target reads what this pass writes: no provider-native method it cannot replay.
-		const outcome = await this.ctx.handleCompactCommand(undefined, undefined, switchAfterCompaction, {
-			readerModel: model,
-		});
-		await switchAfterCompaction(outcome);
-=======
-		beforeCompact?.();
-		let switched = false;
-		const switchAfterCompaction = async (outcome: CompactionOutcome) => {
-			if (switched || outcome === "cancelled" || (outcome === "failed" && !nativeOverrun)) return;
-			switched = true;
-			await apply();
-		};
-		// The target reads what this pass writes: no provider-native method it cannot replay. A person's model
-		// switch: input from outside the session.
-		const outcome = await this.ctx.handleCompactCommand(undefined, undefined, switchAfterCompaction, {
-			readerModel: model,
-			origin: "outside",
-		});
-		await switchAfterCompaction(outcome);
->>>>>>> 899836acd5f0
 	}
 
 	/**
@@ -1152,7 +1033,6 @@ export class SelectorController {
 	 * bottom-anchored overlay over the transcript. The current model is
 	 * highlighted and preselected; a leading `@` searches ctrl+p quick roles.
 	 */
-<<<<<<< HEAD
 	#showModelPicker(targets?: readonly AgentModelTarget[]): void {
 		const menuKind = targets ? "agent-model-picker" : "model-picker";
 		if (targets) {
@@ -1167,35 +1047,14 @@ export class SelectorController {
 			targets?.reduce((max, { session }) => Math.max(max, session.getContextUsage()?.tokens ?? 0), 0) ??
 			viewed.getContextUsage()?.tokens ??
 			0;
-		const current = viewed.model;
+		// The picker marks the model the session asked for; the route serving it shows in the status line.
+		const current = viewed.requestedModel ?? viewed.model;
 		const quickRoleOrder = targets ? [] : cfgCycleOrder.get(this.ctx.settings);
 		const quickRoleCycle = targets ? undefined : viewed.getRoleModelCycle(quickRoleOrder);
 		const currentSelector =
-			current && (!targets || targets.every(({ session }) => routedModelsAreEqual(session.model, current)))
+			current && (!targets || targets.every(({ session }) => routedModelsAreEqual(session.requestedModel ?? session.model, current)))
 				? `${current.provider}/${current.id}`
 				: undefined;
-||||||| 571236a1085b
-	#showModelPicker(): void {
-		const menuKind = "model-picker";
-		if (this.#focusOpenMenu(menuKind)) return;
-		const viewed = this.ctx.viewSession;
-		const currentContextTokens = viewed.getContextUsage()?.tokens ?? 0;
-		const current = viewed.model;
-		const quickRoleOrder = cfgCycleOrder.get(this.ctx.settings);
-		const quickRoleCycle = viewed.getRoleModelCycle(quickRoleOrder);
-		const currentSelector = current ? `${current.provider}/${current.id}` : undefined;
-=======
-	#showModelPicker(): void {
-		const menuKind = "model-picker";
-		if (this.#focusOpenMenu(menuKind)) return;
-		const viewed = this.ctx.viewSession;
-		const currentContextTokens = viewed.getContextUsage()?.tokens ?? 0;
-		// The picker marks the model the session asked for; the route serving it shows in the status line.
-		const current = viewed.requestedModel ?? viewed.model;
-		const quickRoleOrder = cfgCycleOrder.get(this.ctx.settings);
-		const quickRoleCycle = viewed.getRoleModelCycle(quickRoleOrder);
-		const currentSelector = current ? `${current.provider}/${current.id}` : undefined;
->>>>>>> 899836acd5f0
 		// Preselect the effective Task model in task mode: the configured override,
 		// else the session model (the bundled task agent inherits it by default).
 		const taskOverride = targets ? undefined : cfgTaskAgentModelOverrides.get(this.ctx.settings).task;
@@ -1657,8 +1516,6 @@ export class SelectorController {
 			onCancel: () => done(),
 		};
 		const size = this.ctx.shell.size;
-		// The hub marks the session's requested model, not a fallback serving it meanwhile.
-		const requestedModel = this.ctx.session.requestedModel ?? this.ctx.session.model;
 		this.#showFullscreenMenu(
 			"model-hub",
 			menu,
@@ -1670,18 +1527,11 @@ export class SelectorController {
 					callbacks,
 					options: {
 						initialProviderId: hubOptions.initialProviderId,
-<<<<<<< HEAD
 						currentSelector: () => {
-							const model = this.ctx.session.model;
+							// The hub marks the session's requested model, not a fallback serving it meanwhile.
+							const model = this.ctx.session.requestedModel ?? this.ctx.session.model;
 							return model ? `${model.provider}/${model.id}` : undefined;
 						},
-||||||| 571236a1085b
-						currentSelector: this.ctx.session.model
-							? `${this.ctx.session.model.provider}/${this.ctx.session.model.id}`
-							: undefined,
-=======
-						currentSelector: requestedModel ? `${requestedModel.provider}/${requestedModel.id}` : undefined,
->>>>>>> 899836acd5f0
 					},
 					terminalRows: () => size().rows,
 					terminalColumns: () => size().columns,
@@ -1899,7 +1749,6 @@ export class SelectorController {
 	 * withdraws it from the branch and hands its draft to the editor; the abort that settles the
 	 * run is `#rewindTo`'s own, and it waited for idle before the move.
 	 */
-<<<<<<< HEAD
 	async restoreUnstartedTurn(): Promise<void> {
 		const prompt = this.ctx.sessionManager
 			.getBranch()
@@ -1911,47 +1760,6 @@ export class SelectorController {
 		// The prompt has not reached the branch yet: still stop the unstarted turn.
 		await this.ctx.session.abortForRewind();
 		await this.#rebuildEditedTranscript();
-||||||| 571236a1085b
-	async #forkFamilyPaths(closed: () => boolean): Promise<ConversationPath[]> {
-		const sessionFile = this.ctx.sessionManager.getSessionFile();
-		if (!sessionFile) return [];
-		// A fork family lives in its session's own directory (forks keep the cwd): read only that, without repairs.
-		const storage = new FileSessionStorage();
-		const sessions = await listSessionsReadOnly(this.ctx.sessionManager.getSessionDir(), storage);
-		if (closed()) return [];
-		const families = foldSessionFamilies(sessions, new Set(), () => false, sessionFile);
-		const root = families.familyOf.get(sessionFile);
-		if (root === undefined) return [];
-		const created = (session: SessionInfo): number =>
-			session.path === root ? Number.NEGATIVE_INFINITY : (session.created ?? session.modified).getTime();
-		const members = sessions
-			.filter(session => session.path !== sessionFile && families.familyOf.get(session.path) === root)
-			.sort((a, b) => created(a) - created(b));
-		return readSessionPaths(
-			members.map(session => session.path),
-			storage,
-		);
-=======
-	async #forkFamilyPaths(closed: () => boolean): Promise<ConversationPath[]> {
-		const sessionFile = this.ctx.sessionManager.getSessionFile();
-		if (!sessionFile) return [];
-		// A fork family lives in its session's own directory (forks keep the cwd): read only that, without repairs.
-		const storage = this.ctx.sessionManager.getStorage();
-		const sessions = await listSessionsReadOnly(this.ctx.sessionManager.getSessionDir(), storage);
-		if (closed()) return [];
-		const families = foldSessionFamilies(sessions, new Set(), () => false, sessionFile);
-		const root = families.familyOf.get(sessionFile);
-		if (root === undefined) return [];
-		const created = (session: SessionInfo): number =>
-			session.path === root ? Number.NEGATIVE_INFINITY : (session.created ?? session.modified).getTime();
-		const members = sessions
-			.filter(session => session.path !== sessionFile && families.familyOf.get(session.path) === root)
-			.sort((a, b) => created(a) - created(b));
-		return readSessionPaths(
-			members.map(session => session.path),
-			storage,
-		);
->>>>>>> 899836acd5f0
 	}
 
 	/**
@@ -2042,7 +1850,6 @@ export class SelectorController {
 				this.ctx.showStatus("Already at this point");
 				return;
 			}
-<<<<<<< HEAD
 
 			let summarize = options.summarize === true;
 			let customInstructions: string | undefined;
@@ -2096,6 +1903,8 @@ export class SelectorController {
 				allowAskReopen: true,
 				requireIdle: true,
 				keepPart: options.part,
+				// A person's `/tree` pick: input from outside the session.
+				origin: "outside",
 			});
 			// A past `ask` answer is not landed on: its form opens again, and the fresh answer
 			// becomes a sibling branch (issue #5642).
@@ -2109,6 +1918,7 @@ export class SelectorController {
 					allowAskReopen: true,
 					requireIdle: true,
 					reanswerAskResult: reanswer,
+					origin: "outside",
 				});
 			}
 			if (result.aborted) {
@@ -2116,35 +1926,6 @@ export class SelectorController {
 				reopen?.();
 				return;
 			}
-||||||| 571236a1085b
-			const treeRewind = turn ? undefined : this.#treeRewindBoundary(entryId, realLeafId);
-			const branch = this.ctx.sessionManager.getBranch();
-			const at = branch.findIndex(e => e.id === entryId);
-			const dropped =
-				at < 0 ? 0 : branch.slice(isUserTarget ? at : at + 1).filter(e => isUserRequestEntry(e)).length;
-			// Undo resumes the file the rewind leaves; an unpersisted session has none to return to.
-			const sourceFile = this.ctx.sessionManager.isSessionOnDisk()
-				? this.ctx.sessionManager.getSessionFile()
-				: undefined;
-			await this.ctx.prepareSessionSwitch();
-			const result = isUserTarget
-				? await this.ctx.session.branch(entryId, { requireIdle: true, trigger: turn ?? "rewind" })
-				: { cancelled: !(await this.ctx.session.fork(entryId, { trigger: "rewind" })) };
-=======
-			const treeRewind = turn ? undefined : this.#treeRewindBoundary(entryId, realLeafId);
-			const branch = this.ctx.sessionManager.getBranch();
-			const at = branch.findIndex(e => e.id === entryId);
-			const dropped =
-				at < 0 ? 0 : branch.slice(isUserTarget ? at : at + 1).filter(e => isUserRequestEntry(e)).length;
-			// Undo resumes the file the rewind leaves; an unpersisted session has none to return to.
-			const sourceFile = (await this.ctx.sessionManager.isSessionOnDisk())
-				? this.ctx.sessionManager.getSessionFile()
-				: undefined;
-			await this.ctx.prepareSessionSwitch();
-			const result = isUserTarget
-				? await this.ctx.session.branch(entryId, { requireIdle: true, trigger: turn ?? "rewind" })
-				: { cancelled: !(await this.ctx.session.fork(entryId, { trigger: "rewind" })) };
->>>>>>> 899836acd5f0
 			if (result.cancelled) {
 				done();
 				return;
@@ -2251,17 +2032,11 @@ export class SelectorController {
 	async #forkAt(entryId: string): Promise<void> {
 		// An entry fork requires an idle session; stop the running turn first.
 		if (this.ctx.session.isStreaming) await this.ctx.session.abort();
-<<<<<<< HEAD
-		const previous = this.ctx.sessionManager.isSessionOnDisk() ? this.ctx.sessionManager.getSessionId() : undefined;
-		// The fork keeps a prefix of the history on screen: drop only what it leaves out, as a rewind does.
-		const shown = this.ctx.transcriptMessages();
-||||||| 571236a1085b
-		const previous = this.ctx.sessionManager.isSessionOnDisk() ? this.ctx.sessionManager.getSessionId() : undefined;
-=======
 		const previous = (await this.ctx.sessionManager.isSessionOnDisk())
 			? this.ctx.sessionManager.getSessionId()
 			: undefined;
->>>>>>> 899836acd5f0
+		// The fork keeps a prefix of the history on screen: drop only what it leaves out, as a rewind does.
+		const shown = this.ctx.transcriptMessages();
 		try {
 			if (!(await this.ctx.session.fork(entryId))) {
 				this.ctx.showError("Fork failed (session not persisted or cancelled)");
@@ -2349,313 +2124,12 @@ export class SelectorController {
 				roots: tree,
 				currentLeafId: realLeafId,
 				terminalHeight: untrack(this.ctx.shell.size).rows,
-<<<<<<< HEAD
 				onSelect: (entryId, options) =>
 					this.#rewindTo(entryId, {
 						done,
 						reopen: () => void this.showTreeSelector(),
 						summarize: options.summarize,
 					}),
-||||||| 571236a1085b
-				onSelect: async (entryId, options) => {
-					// Selecting the current leaf is normally a no-op (already there) —
-					// unless it's an `ask` toolResult, in which case the re-answer flow
-					// must still be allowed to reopen the picker even though the leaf
-					// doesn't move (chatgpt-codex review on #5895).
-					if (entryId === realLeafId) {
-						const currentEntry = this.ctx.sessionManager.getEntry(entryId);
-						const currentIsAskResult =
-							currentEntry?.type === "message" &&
-							currentEntry.message.role === "toolResult" &&
-							currentEntry.message.toolName === "ask";
-						if (!currentIsAskResult) {
-							done();
-							this.ctx.showStatus("Already at this point");
-							return;
-						}
-					}
-
-					// Ask about summarization
-					done(); // Close selector first
-
-					// Pure-rewind probe (before navigation mutates the leaf): when the
-					// target sits on the current leaf's path and no summary is added,
-					// the post-navigation transcript is a strict prefix of the rendered
-					// one and the tail can be dropped in place.
-					const treeRewind = this.#treeRewindBoundary(entryId, realLeafId);
-
-					// Loop until user makes a complete choice or cancels to tree.
-					// Shift+Enter in the tree selector pre-answers "Summarize" and
-					// skips the prompt entirely.
-					let wantsSummary = options.summarize;
-					let customInstructions: string | undefined;
-
-					const branchSummariesEnabled = cfgBranchSummaryEnabled.get(settings);
-
-					while (!wantsSummary && branchSummariesEnabled) {
-						const summaryChoice = await this.ctx.showHookSelector("Summarize branch?", [
-							"No summary",
-							"Summarize",
-							"Summarize with custom prompt",
-						]);
-
-						if (summaryChoice === undefined) {
-							// User pressed escape - re-show tree selector
-							void this.showTreeSelector();
-							return;
-						}
-
-						wantsSummary = summaryChoice !== "No summary";
-
-						if (summaryChoice === "Summarize with custom prompt") {
-							customInstructions = await this.ctx.showHookEditor("Custom summarization instructions");
-							if (customInstructions === undefined) {
-								// User cancelled - loop back to summary selector
-								continue;
-							}
-						}
-
-						// User made a complete choice
-						break;
-					}
-
-					// While summarizing, the interrupt key aborts the summary and the status row says so.
-					let removeEscape: (() => void) | undefined;
-					if (wantsSummary) {
-						removeEscape = this.ctx.composer.addKeyHandler(key => {
-							if (!this.ctx.keybindings.matches(key, "app.interrupt")) return false;
-							this.ctx.session.abortBranchSummary();
-							return true;
-						});
-						this.ctx.showWorking("maintenance", {
-							label: "Summarizing branch…",
-							startedAt: Date.now(),
-							interruptKey: this.ctx.maintenanceInterruptKey(),
-						});
-					}
-
-					try {
-						let result = await this.ctx.session.navigateTree(entryId, {
-							summarize: wantsSummary,
-							customInstructions,
-							allowAskReopen: true,
-						});
-
-						// Selecting an `ask` toolResult doesn't land the leaf directly —
-						// re-open the original form first, then
-						// complete the navigation as a new sibling branch (issue #5642).
-						if (result.reopenAsk) {
-							const reanswer = await this.#reanswerAsk(result.reopenAsk.html);
-							if (!reanswer) {
-								this.ctx.showStatus("Re-answer cancelled");
-								return;
-							}
-							result = await this.ctx.session.navigateTree(entryId, {
-								summarize: wantsSummary,
-								customInstructions,
-								allowAskReopen: true,
-								reanswerAskResult: reanswer,
-							});
-						}
-
-						if (result.aborted) {
-							// Summarization aborted - re-show tree selector
-							this.ctx.showStatus("Branch summarization cancelled");
-							void this.showTreeSelector();
-							return;
-						}
-						if (result.cancelled) {
-							this.ctx.showStatus("Navigation cancelled");
-							return;
-						}
-
-						// Update UI — rebuild the display transcript for the new leaf (the
-						// context from navigateTree is the LLM context, not the transcript).
-						const fastRewind =
-							treeRewind !== undefined &&
-							!wantsSummary &&
-							!result.summaryEntry &&
-							!result.askReanswerCommitted &&
-							this.ctx.sessionManager.getLeafId() === treeRewind.expectedLeafId &&
-							this.ctx.truncateTranscriptFromMessage(treeRewind.message);
-						if (!fastRewind) {
-							await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
-						}
-						await this.ctx.reloadTodos();
-						if (!this.ctx.composer.text().trim()) {
-							if (result.editorRichText)
-								this.ctx.composer.setRichText(result.editorRichText, result.editorImages ?? []);
-							else if (result.editorText) this.ctx.composer.setDraft(result.editorText, result.editorImages);
-						}
-						this.ctx.showStatus("Navigated to selected point");
-
-						// Re-answering a past `ask` commits a new sibling answer but,
-						// unlike a live `ask`, leaves the agent idle. Resume it now —
-						// after the transcript rebuild above — so the model consumes the
-						// new answer without the resumed turn rendering against the stale
-						// pre-rebuild UI (issue #6483).
-						if (result.askReanswerCommitted) {
-							this.ctx.session.resumeAfterAskReanswer();
-						}
-					} catch (error) {
-						this.ctx.showError(error instanceof Error ? error.message : String(error));
-					} finally {
-						if (wantsSummary) this.ctx.clearWorking("maintenance");
-						removeEscape?.();
-					}
-				},
-=======
-				onSelect: async (entryId, options) => {
-					// Selecting the current leaf is normally a no-op (already there) —
-					// unless it's an `ask` toolResult, in which case the re-answer flow
-					// must still be allowed to reopen the picker even though the leaf
-					// doesn't move (chatgpt-codex review on #5895).
-					if (entryId === realLeafId) {
-						const currentEntry = this.ctx.sessionManager.getEntry(entryId);
-						const currentIsAskResult =
-							currentEntry?.type === "message" &&
-							currentEntry.message.role === "toolResult" &&
-							currentEntry.message.toolName === "ask";
-						if (!currentIsAskResult) {
-							done();
-							this.ctx.showStatus("Already at this point");
-							return;
-						}
-					}
-
-					// Ask about summarization
-					done(); // Close selector first
-
-					// Pure-rewind probe (before navigation mutates the leaf): when the
-					// target sits on the current leaf's path and no summary is added,
-					// the post-navigation transcript is a strict prefix of the rendered
-					// one and the tail can be dropped in place.
-					const treeRewind = this.#treeRewindBoundary(entryId, realLeafId);
-
-					// Loop until user makes a complete choice or cancels to tree.
-					// Shift+Enter in the tree selector pre-answers "Summarize" and
-					// skips the prompt entirely.
-					let wantsSummary = options.summarize;
-					let customInstructions: string | undefined;
-
-					const branchSummariesEnabled = cfgBranchSummaryEnabled.get(settings);
-
-					while (!wantsSummary && branchSummariesEnabled) {
-						const summaryChoice = await this.ctx.showHookSelector("Summarize branch?", [
-							"No summary",
-							"Summarize",
-							"Summarize with custom prompt",
-						]);
-
-						if (summaryChoice === undefined) {
-							// User pressed escape - re-show tree selector
-							void this.showTreeSelector();
-							return;
-						}
-
-						wantsSummary = summaryChoice !== "No summary";
-
-						if (summaryChoice === "Summarize with custom prompt") {
-							customInstructions = await this.ctx.showHookEditor("Custom summarization instructions");
-							if (customInstructions === undefined) {
-								// User cancelled - loop back to summary selector
-								continue;
-							}
-						}
-
-						// User made a complete choice
-						break;
-					}
-
-					// While summarizing, the interrupt key aborts the summary and the status row says so.
-					let removeEscape: (() => void) | undefined;
-					if (wantsSummary) {
-						removeEscape = this.ctx.composer.addKeyHandler(key => {
-							if (!this.ctx.keybindings.matches(key, "app.interrupt")) return false;
-							this.ctx.session.abortBranchSummary();
-							return true;
-						});
-						this.ctx.showWorking("maintenance", {
-							label: "Summarizing branch…",
-							startedAt: Date.now(),
-							interruptKey: this.ctx.maintenanceInterruptKey(),
-						});
-					}
-
-					try {
-						let result = await this.ctx.session.navigateTree(entryId, {
-							summarize: wantsSummary,
-							customInstructions,
-							allowAskReopen: true,
-							// A person's `/tree` pick: input from outside the session.
-							origin: "outside",
-						});
-
-						// Selecting an `ask` toolResult doesn't land the leaf directly —
-						// re-open the original form first, then
-						// complete the navigation as a new sibling branch (issue #5642).
-						if (result.reopenAsk) {
-							const reanswer = await this.#reanswerAsk(result.reopenAsk.html);
-							if (!reanswer) {
-								this.ctx.showStatus("Re-answer cancelled");
-								return;
-							}
-							result = await this.ctx.session.navigateTree(entryId, {
-								summarize: wantsSummary,
-								customInstructions,
-								allowAskReopen: true,
-								reanswerAskResult: reanswer,
-								origin: "outside",
-							});
-						}
-
-						if (result.aborted) {
-							// Summarization aborted - re-show tree selector
-							this.ctx.showStatus("Branch summarization cancelled");
-							void this.showTreeSelector();
-							return;
-						}
-						if (result.cancelled) {
-							this.ctx.showStatus("Navigation cancelled");
-							return;
-						}
-
-						// Update UI — rebuild the display transcript for the new leaf (the
-						// context from navigateTree is the LLM context, not the transcript).
-						const fastRewind =
-							treeRewind !== undefined &&
-							!wantsSummary &&
-							!result.summaryEntry &&
-							!result.askReanswerCommitted &&
-							this.ctx.sessionManager.getLeafId() === treeRewind.expectedLeafId &&
-							this.ctx.truncateTranscriptFromMessage(treeRewind.message);
-						if (!fastRewind) {
-							await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
-						}
-						await this.ctx.reloadTodos();
-						if (!this.ctx.composer.text().trim()) {
-							if (result.editorRichText)
-								this.ctx.composer.setRichText(result.editorRichText, result.editorImages ?? []);
-							else if (result.editorText) this.ctx.composer.setDraft(result.editorText, result.editorImages);
-						}
-						this.ctx.showStatus("Navigated to selected point");
-
-						// Re-answering a past `ask` commits a new sibling answer but,
-						// unlike a live `ask`, leaves the agent idle. Resume it now —
-						// after the transcript rebuild above — so the model consumes the
-						// new answer without the resumed turn rendering against the stale
-						// pre-rebuild UI (issue #6483).
-						if (result.askReanswerCommitted) {
-							this.ctx.session.resumeAfterAskReanswer();
-						}
-					} catch (error) {
-						this.ctx.showError(error instanceof Error ? error.message : String(error));
-					} finally {
-						if (wantsSummary) this.ctx.clearWorking("maintenance");
-						removeEscape?.();
-					}
-				},
->>>>>>> 899836acd5f0
 				onCancel: done,
 				onLabelChange: (entryId, label) => this.ctx.sessionManager.appendLabelChange(entryId, label),
 				initialFilterMode: cfgTreeFilterMode.get(settings),

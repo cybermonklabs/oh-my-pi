@@ -301,19 +301,6 @@ function errorText(error: unknown): string {
 
 const REAL_CLOCK: MCPAddWizardClock = {
 	delay: ms => Bun.sleep(ms),
-<<<<<<< HEAD
-	every(ms, tick) {
-		const handle = setInterval(tick, ms);
-		handle.unref?.();
-		return () => clearInterval(handle);
-	},
-||||||| 571236a1085b
-	every(ms, tick) {
-		const handle = setInterval(tick, ms);
-		return () => clearInterval(handle);
-	},
-=======
->>>>>>> 899836acd5f0
 };
 
 function defaultConfigPathLabel(scope: MCPAddScope): string {
@@ -360,7 +347,6 @@ export class MCPAddWizardModel {
 	/** Bumped when a test starts and on every step back: a test settling later is stale. */
 	#attempt = 0;
 	#oauthAbort: AbortController | null = null;
-	#stopHealthSpinner: (() => void) | null = null;
 	readonly #clock: MCPAddWizardClock;
 	#rev = 0;
 
@@ -890,7 +876,6 @@ export class MCPAddWizardModel {
 
 	#goBack(): void {
 		this.#attempt++;
-		this.#cancelHealthCheck();
 		this.#validationError = null;
 		const s = this.state;
 		const connection = s.transport === "stdio" ? "args" : "url";
@@ -950,11 +935,6 @@ export class MCPAddWizardModel {
 		this.#show();
 	}
 
-	#cancelHealthCheck(): void {
-		this.#stopHealthSpinner?.();
-		this.#stopHealthSpinner = null;
-	}
-
 	#cancelWizard(): void {
 		this.dispose();
 		this.callbacks.onCancel();
@@ -962,7 +942,6 @@ export class MCPAddWizardModel {
 
 	dispose(): void {
 		this.#attempt++;
-		this.#cancelHealthCheck();
 		this.#oauthAbort?.abort();
 		this.#oauthAbort = null;
 	}
@@ -1167,7 +1146,6 @@ export class MCPAddWizardModel {
 
 	async #healthCheck(): Promise<void> {
 		const attempt = ++this.#attempt;
-		this.#cancelHealthCheck();
 		const signedIn: WizardStatus = { key: "signed-in", state: "ok", label: "Signed in" };
 		const checking = {
 			phase: PHASE_AUTH,
@@ -1184,53 +1162,25 @@ export class MCPAddWizardModel {
 			],
 			statuses: [signedIn, { key: "health", state: "busy", label: "Waiting for the server to answer…" }],
 		});
-<<<<<<< HEAD
-		const stop = this.#clock.every(80, () => {
-			if (attempt !== this.#attempt) {
-				stop();
-				if (this.#stopHealthSpinner === stop) this.#stopHealthSpinner = null;
-				return;
-			}
-			this.ticks++;
-			this.touch();
-		});
-		this.#stopHealthSpinner = stop;
-||||||| 571236a1085b
-		const stop = this.#clock.every(80, () => {
-			this.ticks++;
-			this.touch();
-		});
-=======
->>>>>>> 899836acd5f0
 		let failure: unknown;
 		let failed = false;
-		try {
-			const test = this.callbacks.onTestConnection;
-			if (test) {
+		const test = this.callbacks.onTestConnection;
+		if (test) {
+			try {
+				const { promise: timeout, reject } = Promise.withResolvers<never>();
+				const timer = setTimeout(() => reject(new Error("Health check timed out after 10 seconds")), 10_000);
+				timer.unref?.();
 				try {
-					const { promise: timeout, reject } = Promise.withResolvers<never>();
-					const timer = setTimeout(() => reject(new Error("Health check timed out after 10 seconds")), 10_000);
-					timer.unref?.();
-					try {
-						await Promise.race([test(this.#config(true, true)), timeout]);
-					} finally {
-						clearTimeout(timer);
-					}
-				} catch (error) {
-					failed = true;
-					failure = error;
+					await Promise.race([test(this.#config(true, true)), timeout]);
+				} finally {
+					clearTimeout(timer);
 				}
+			} catch (error) {
+				failed = true;
+				failure = error;
 			}
-		} finally {
-			stop();
-			if (this.#stopHealthSpinner === stop) this.#stopHealthSpinner = null;
 		}
-<<<<<<< HEAD
 		if (attempt !== this.#attempt) return;
-||||||| 571236a1085b
-		stop();
-=======
->>>>>>> 899836acd5f0
 		this.#async(
 			failed
 				? {

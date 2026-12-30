@@ -494,11 +494,6 @@ export class AgentTranscriptViewerModel {
 			});
 	}
 
-<<<<<<< HEAD
-	/** Messages, compactions and recorded job frames, noting the model (the first reply's, a model change's). */
-||||||| 571236a1085b
-	/** Message entries and recorded job frames, noting the model (the first reply's, a model change's). */
-=======
 	/** A later record may change a message from a previous window; rebuild the cards in that case. */
 	#renderWindow(entries: AgentTranscriptEntry[], start: number): boolean {
 		const patchedEarlier = this.#patches.add(entries, start).length > 0;
@@ -512,8 +507,7 @@ export class AgentTranscriptViewerModel {
 		return true;
 	}
 
-	/** Message entries and recorded job frames, noting the model (the first reply's, a model change's). */
->>>>>>> 899836acd5f0
+	/** Messages, compactions and recorded job frames, noting the model (the first reply's, a model change's). */
 	#messages(entries: readonly AgentTranscriptEntry[]): ViewerEntry[] {
 		const messages: ViewerEntry[] = [];
 		for (const entry of entries) {

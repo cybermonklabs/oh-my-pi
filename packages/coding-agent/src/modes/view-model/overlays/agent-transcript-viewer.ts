@@ -1,11 +1,5 @@
-<<<<<<< HEAD
-import type * as fs from "node:fs";
-import type { CompactionEntry } from "../../../session/session-entries";
-||||||| 571236a1085b
-import type * as fs from "node:fs";
-=======
 import type { EntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
->>>>>>> 899836acd5f0
+import type { CompactionEntry } from "../../../session/session-entries";
 import type { SessionMessageEntryLike } from "../../../session/transcript/transcript-entry";
 
 /**

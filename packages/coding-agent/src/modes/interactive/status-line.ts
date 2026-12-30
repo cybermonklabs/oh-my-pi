@@ -28,16 +28,8 @@ import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
 import type { VcsHeadState } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { type Accessor, computed, type Signal, signal } from "@oh-my-pi/pi-tui";
-<<<<<<< HEAD
-import { getActiveProfile, getProjectDir } from "@oh-my-pi/pi-utils";
-import { type AgentViewSession, hasOpenRun } from "../../session/agent-session-handle";
-||||||| 571236a1085b
-import { getActiveProfile, getProjectDir } from "@oh-my-pi/pi-utils";
-import type { AgentViewSession } from "../../session/agent-session-handle";
-=======
 import { getActiveProfile, getProjectDir, logger } from "@oh-my-pi/pi-utils";
-import type { AgentViewSession } from "../../session/agent-session-handle";
->>>>>>> 0937feb22ad2
+import { type AgentViewSession, hasOpenRun } from "../../session/agent-session-handle";
 import { type AiuTotals, sessionAiu } from "../../session/aiu-billing";
 import { latestJobWidget } from "../../tools/details/job-widget";
 import {
@@ -177,11 +169,7 @@ export class SessionStatusLine implements StatusLineModel {
 	 * place (`/resume`, `/move`, a fork) starts a fresh meter ({@link #meter}).
 	 */
 	readonly #meters = new WeakMap<AgentViewSession, ActiveMeter>();
-<<<<<<< HEAD
-||||||| 571236a1085b
-=======
 	/** One run-state listener per session with an open window: its run can end while another session is in view. */
->>>>>>> 0937feb22ad2
 	readonly #openMeterWatchers = new Map<AgentViewSession, () => void>();
 	/** The active model's next tariff change, and the wakeup repainting the cost at it. */
 	#pricingTimer: NodeJS.Timeout | undefined;
@@ -417,12 +405,8 @@ export class SessionStatusLine implements StatusLineModel {
 	}
 
 	markActivityEnd(): void {
-<<<<<<< HEAD
-||||||| 571236a1085b
-=======
 		// The queued agent_end of an earlier run: the open window is the present run's.
 		if (this.#session.runStartedAt !== undefined) return;
->>>>>>> 0937feb22ad2
 		this.#clearOpenMeterWatcher(this.#session);
 		const meter = this.#meter();
 		if (meter.since === undefined) return;
@@ -535,14 +519,7 @@ export class SessionStatusLine implements StatusLineModel {
 			this.#session = session;
 			this.#startupContext = undefined;
 			const existing = this.#meters.get(session);
-<<<<<<< HEAD
 			if (existing?.since !== undefined && !hasOpenRun(session)) {
-				this.#clearOpenMeterWatcher(session);
-				existing.activeMs += Math.max(0, Date.now() - existing.since);
-				existing.since = undefined;
-||||||| 571236a1085b
-=======
-			if (existing?.since !== undefined && session.runStartedAt === undefined && !session.isStreaming) {
 				this.#clearOpenMeterWatcher(session);
 				existing.activeMs += Math.max(0, Date.now() - existing.since);
 				existing.since = undefined;
@@ -552,14 +529,9 @@ export class SessionStatusLine implements StatusLineModel {
 			if (meter.since === undefined && session.runStartedAt !== undefined) {
 				meter.since = session.runStartedAt;
 				this.#watchOpenMeter(session);
->>>>>>> 0937feb22ad2
 			}
 			this.#attach(session);
-<<<<<<< HEAD
-||||||| 571236a1085b
-=======
 			this.#clock.set(Date.now());
->>>>>>> 0937feb22ad2
 			this.#syncClock();
 		}
 		this.refresh();
@@ -614,14 +586,9 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#disposed = true;
 		this.#unsubscribe?.();
 		this.#unsubscribe = undefined;
-<<<<<<< HEAD
 		for (const unsubscribe of this.#openMeterWatchers.values()) {
 			unsubscribe();
 		}
-||||||| 571236a1085b
-=======
-		for (const unsubscribe of this.#openMeterWatchers.values()) unsubscribe();
->>>>>>> 0937feb22ad2
 		this.#openMeterWatchers.clear();
 		clearTimeout(this.#streamBump);
 		clearInterval(this.#clockTimer);

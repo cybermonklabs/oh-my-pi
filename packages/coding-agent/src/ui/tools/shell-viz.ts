@@ -162,7 +162,7 @@ export function presentShellTrace(
 		isOutputOnlyTraceDelta(cached.trace, trace)
 	) {
 		const frame = withLiveTimeline(cached.frame, trace);
-		owner[kFrame] = { key, revision, trace, frame, read: () => frame };
+		frames.set(owner, { key, revision, trace, frame, read: () => frame });
 		return frame;
 	}
 
@@ -204,17 +204,6 @@ export function presentShellTrace(
 		next = { key, revision, read: frame };
 	}
 
-<<<<<<< HEAD
-	if (cached) owner[kFrame] = next;
-	else Object.defineProperty(owner, kFrame, { value: next, writable: true });
+	frames.set(owner, next);
 	return next.read();
-||||||| 571236a1085b
-	const next = { key, revision, read };
-	if (cached) owner[kFrame] = next;
-	else Object.defineProperty(owner, kFrame, { value: next, writable: true });
-	return read();
-=======
-	frames.set(owner, { key, revision, read });
-	return read();
->>>>>>> 899836acd5f0
 }

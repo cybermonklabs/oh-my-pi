@@ -22,22 +22,14 @@ import {
 	loadCapability,
 } from "../../../discovery";
 import { createSourceMeta, getExtensionNameFromPath } from "../../../discovery/helpers";
-<<<<<<< HEAD
-import { isExtensionFile, listPackageExtensionModules } from "../../../extensibility/extensions/loader";
-import { isMcpServerEnabled, mcpServerOverrideLists } from "../../../mcp/config";
-import { readMCPConfigFile } from "../../../mcp/config-writer";
-||||||| 571236a1085b
-import { isExtensionFile, listPackageExtensionModules } from "../../../extensibility/extensions/loader";
-import { readDisabledServers, readEnabledServers } from "../../../mcp/config-writer";
-=======
 import { OMP_PLUGINS_PROVIDER_ID } from "../../../discovery/omp-extension-roots";
 import {
 	extensionPathKey,
 	isExtensionFile,
 	listPackageExtensionModules,
 } from "../../../extensibility/extensions/loader";
-import { readDisabledServers, readEnabledServers } from "../../../mcp/config-writer";
->>>>>>> 899836acd5f0
+import { isMcpServerEnabled, mcpServerOverrideLists } from "../../../mcp/config";
+import { readMCPConfigFile } from "../../../mcp/config-writer";
 import type { MCPDroppedServer } from "../../../mcp/transforms";
 import { commandPreview } from "../../../extensibility/inventory/inspector-model";
 import { inferMcpTransport } from "../../../extensibility/inventory/mcp-runtime";

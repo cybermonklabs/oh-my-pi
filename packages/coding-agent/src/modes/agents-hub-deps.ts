@@ -165,17 +165,11 @@ export function createAgentsHubDeps(
 				contextFiles: [],
 				promptTemplates: [],
 				slashCommands: [],
-<<<<<<< HEAD
 				// A second "Main" would replace the host's registration.
 				agentRegistry: new AgentRegistry(),
 				agentId: "AgentGenerator",
 				// Like a subagent's, a reply cut off by a provider error is asked for again.
 				taskDepth: 1,
-||||||| 571236a1085b
-=======
-				// Its own agent id: under the host's `Main` id it would replace the host's registry ref.
-				agentId: `AgentGenerator-${Bun.randomUUIDv7().replaceAll("-", "").slice(-12)}`,
->>>>>>> 899836acd5f0
 				// A helper for the host session: the host keeps the process-wide effects and provider toggles.
 				bindProcessState: false,
 			});

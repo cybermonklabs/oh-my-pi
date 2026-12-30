@@ -339,15 +339,9 @@ function card(atom: PositionedAttachment, attachment?: CardAttachment, popover?:
 				/>
 			) : loading ? (
 				<spinner />
-<<<<<<< HEAD
 			) : data.type === "audio" ? (
 				<meter style="wave" value={null} peaks={audioPeaks} />
-			) : atom.image ? (
-||||||| 571236a1085b
-			) : atom.image ? (
-=======
 			) : blob ? (
->>>>>>> 899836acd5f0
 				<image
 					blob={blob}
 					w={size?.w}

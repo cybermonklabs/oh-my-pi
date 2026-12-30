@@ -406,24 +406,7 @@ export class SessionFocusController {
 		await this.ctx.renderInitialMessages({
 			clearTerminalHistory: true,
 			renew: true,
-<<<<<<< HEAD
 			focus: true,
-			onCommit: context => {
-				for (const message of context.messages) {
-					const key = transcriptKey(message);
-					const colliding = replayed.get(key);
-					if (colliding) colliding.push(message);
-					else replayed.set(key, [message]);
-					if (message.role === "toolResult") resultTools.add(message.toolCallId);
-||||||| 571236a1085b
-			onCommit: context => {
-				for (const message of context.messages) {
-					const key = transcriptKey(message);
-					const colliding = replayed.get(key);
-					if (colliding) colliding.push(message);
-					else replayed.set(key, [message]);
-					if (message.role === "toolResult") resultTools.add(message.toolCallId);
-=======
 			onCommit: (context, entriesRead) => {
 				for (const message of context.messages) recordReplayed(message);
 				// A compaction during the attachment puts messages that arrived just before it behind its
@@ -436,7 +419,6 @@ export class SessionFocusController {
 					if (entry.type !== "message" && entry.type !== "custom_message") continue;
 					const message = transcriptEntryMessage(entry);
 					if (message) recordReplayed(message);
->>>>>>> 0937feb22ad2
 				}
 			},
 		});

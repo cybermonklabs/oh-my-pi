@@ -2,12 +2,8 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { RichTextAtom, TspPropNode } from "@oh-my-pi/pi-wire";
 import { modelAgentRefNumber, richTextToSpans, type WireReferenceResolver } from "../../atoms";
-<<<<<<< HEAD
-import { FALLBACK_AUDIO_WAVEFORM, formatAudioDuration } from "../../utils/audio";
-||||||| 571236a1085b
-=======
 import { cachedImageAttachment } from "../../session/blob-store";
->>>>>>> 899836acd5f0
+import { FALLBACK_AUDIO_WAVEFORM, formatAudioDuration } from "../../utils/audio";
 import { shortenPath } from "../../utils/render-utils";
 import { imageBlob } from "./messages/image";
 

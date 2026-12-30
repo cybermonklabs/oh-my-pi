@@ -480,24 +480,15 @@ export class EventController {
 	// #handleMessageEnd / #handleAgentStart).
 	#pinnedErrorComponent: AssistantView | undefined = undefined;
 	/**
-<<<<<<< HEAD
-	 * The pinned turn's message and the error text it ended with: giving up, the session may
-	 * rewrite the message's own errorMessage ("Retry budget exhausted after …").
-	 */
-	#pinnedError: { readonly message: AssistantMessage; readonly text: string } | undefined = undefined;
-||||||| 571236a1085b
-	#pinnedErrorMessage: AssistantMessage | undefined = undefined;
-=======
-	 * The pinned failure: the live message, and its text as it was when pinned.
+	 * The pinned failure: the turn's live message, and its text as it was when pinned.
 	 * Turn recovery later rewrites the live message. A retry-cap failure gets a
 	 * new text that `auto_retry_end` names; a spent retry budget gets a
 	 * "Retry budget exhausted" prefix while `auto_retry_end` names the text at
 	 * pin time. Either names the pinned failure.
 	 */
-	#pinnedErrorMessage:
-		| { live: AssistantMessage; atPin: Pick<AssistantMessage, "errorMessage" | "errorDisplayMessage"> }
+	#pinnedError:
+		| { message: AssistantMessage; atPin: Pick<AssistantMessage, "errorMessage" | "errorDisplayMessage"> }
 		| undefined = undefined;
->>>>>>> 899836acd5f0
 	#restorePinnedErrorInline = true;
 	#retrySupersededAssistantComponents = new Map<string, AssistantView>();
 	#retrySupersededAssistantQueue: AssistantView[] = [];
@@ -3021,19 +3012,13 @@ export class EventController {
 					AIError.is(AIError.classifyMessage(event.message), AIError.Flag.EmptyResponse);
 				lastAssistant.errorPinned.set(true);
 				this.#pinnedErrorComponent = lastAssistant;
-<<<<<<< HEAD
-				this.#pinnedError = { message: event.message, text: event.message.errorMessage };
-||||||| 571236a1085b
-				this.#pinnedErrorMessage = event.message;
-=======
-				this.#pinnedErrorMessage = {
-					live: event.message,
+				this.#pinnedError = {
+					message: event.message,
 					atPin: {
 						errorMessage: event.message.errorMessage,
 						errorDisplayMessage: event.message.errorDisplayMessage,
 					},
 				};
->>>>>>> 899836acd5f0
 				this.#restorePinnedErrorInline = !recoverableEmptyOutput;
 				if (!recoverableEmptyOutput) {
 					const usageLimit = AIError.is(AIError.classifyMessage(event.message), AIError.Flag.UsageLimit);
@@ -3045,14 +3030,8 @@ export class EventController {
 									event.message.provider,
 									model?.provider === event.message.provider ? model.baseUrl : undefined,
 								)
-<<<<<<< HEAD
-							: event.message.errorMessage,
-						event.message,
-||||||| 571236a1085b
-							: event.message.errorMessage,
-=======
 							: AIError.errorDisplayText(event.message)!,
->>>>>>> 899836acd5f0
+						event.message,
 					);
 				}
 			}
@@ -3455,19 +3434,7 @@ export class EventController {
 		component.updateResult({ ...event.result, isError: event.isError }, partial, event.toolCallId);
 		if (parks) {
 			component.parkAsBackground();
-<<<<<<< HEAD
-			this.#backgroundCallIds.add(event.toolCallId);
-||||||| 571236a1085b
-			// The call returned: its card is final for the transcript (a native terminal still
-			// repaints it with the job's frames; a plain one retires it as it stands).
-			this.ctx.shell.transcript.settle(component.block);
-			this.#backgroundCallIds.add(event.toolCallId);
-=======
-			// The call returned: its card is final for the transcript (a native terminal still
-			// repaints it with the job's frames; a plain one retires it as it stands).
-			this.ctx.shell.transcript.settle(component.block);
 			this.#backgroundCallIds.set(event.toolCallId, event.result.details);
->>>>>>> 899836acd5f0
 		} else {
 			this.#releasePendingTool(event.toolCallId, component);
 			this.#backgroundCallIds.delete(event.toolCallId);
@@ -3753,16 +3720,8 @@ export class EventController {
 	#settledRunStatus(event: Extract<AgentSessionEvent, { type: "agent_end" }>, retryPending: boolean): RunFlowStatus {
 		if (retryPending) return { state: "idle" };
 		const last = event.messages.findLast((message): message is AssistantMessage => message.role === "assistant");
-<<<<<<< HEAD
-		if (last?.stopReason === "error") return { state: "error", msg: last.errorMessage };
-		if (!last || last.stopReason === "aborted" || this.ctx.session.activeVoiceCall) return { state: "idle" };
-||||||| 571236a1085b
-		if (last?.stopReason === "error") return { state: "error", msg: last.errorMessage };
-		if (!last || last.stopReason === "aborted") return { state: "idle" };
-=======
 		if (last?.stopReason === "error") return { state: "error", msg: AIError.errorDisplayText(last) };
-		if (!last || last.stopReason === "aborted") return { state: "idle" };
->>>>>>> 899836acd5f0
+		if (!last || last.stopReason === "aborted" || this.ctx.session.activeVoiceCall) return { state: "idle" };
 		return { state: "done" };
 	}
 
@@ -4000,13 +3959,7 @@ export class EventController {
 		// `auto_retry_end` marks the attempt recovered or superseded, or restores
 		// its error when the saga fails without accounting for it.
 		const model = this.ctx.viewSession.model;
-<<<<<<< HEAD
 		const provider = this.#pinnedError?.message.provider ?? model?.provider;
-||||||| 571236a1085b
-		const provider = this.#pinnedErrorMessage?.provider ?? model?.provider;
-=======
-		const provider = this.#pinnedErrorMessage?.live.provider ?? model?.provider;
->>>>>>> 899836acd5f0
 		this.#pinnedErrorComponent = undefined;
 		this.#pinnedError = undefined;
 		this.#restorePinnedErrorInline = true;
@@ -4047,23 +4000,14 @@ export class EventController {
 	async #handleAutoRetryEnd(event: Extract<AgentSessionEvent, { type: "auto_retry_end" }>): Promise<void> {
 		this.#retryPending = false;
 		this.ctx.clearWorking("retry");
-<<<<<<< HEAD
 		const pinned = this.#pinnedError;
-		// The error as the turn ended it, or as the session rewrote it giving up: a spent retry
-		// budget reports the former as finalError, an empty-output cap the latter.
-		const pinnedError = pinned && (pinned.text === event.finalError ? pinned.text : pinned.message.errorMessage);
-||||||| 571236a1085b
-		const pinnedError = this.#pinnedErrorMessage?.errorMessage;
-=======
-		const pinned = this.#pinnedErrorMessage;
 		// Recovery can prefix the live text before pinning and append pool/context-fit
 		// diagnostics to finalError. Match raw text, then retain both kinds of detail.
 		const pinnedFailureText =
 			pinned === undefined
 				? undefined
-				: (retryFailureDisplayText(pinned.live, event.finalError, event.attempt) ??
+				: (retryFailureDisplayText(pinned.message, event.finalError, event.attempt) ??
 					retryFailureDisplayText(pinned.atPin, event.finalError, event.attempt));
->>>>>>> 899836acd5f0
 		const terminalFailurePinned =
 			!event.success && this.#pinnedErrorComponent !== undefined && pinnedFailureText !== undefined;
 		let stalePinnedErrorCleared = false;
@@ -4115,19 +4059,9 @@ export class EventController {
 			if (terminalFailurePinned) {
 				// Keep the request dump, provider explanation and terminal annotations.
 				const terminalError = this.#restorePinnedErrorInline
-<<<<<<< HEAD
-					? `Retry failed after ${event.attempt} attempts: ${event.finalError || pinnedError || "Unknown error"}`
-					: (pinnedError ?? event.finalError);
-				if (terminalError && pinned) this.#pinError(terminalError, pinned.message);
-||||||| 571236a1085b
-					? `Retry failed after ${event.attempt} attempts: ${event.finalError || pinnedError || "Unknown error"}`
-					: (pinnedError ?? event.finalError);
-				if (terminalError) this.ctx.showPinnedError(terminalError);
-=======
 					? `Retry failed after ${event.attempt} attempts: ${pinnedFailureText || "Unknown error"}`
 					: pinnedFailureText;
-				if (terminalError) this.ctx.showPinnedError(terminalError);
->>>>>>> 899836acd5f0
+				if (terminalError && pinned) this.#pinError(terminalError, pinned.message);
 				this.#restorePinnedErrorInline = true;
 			} else {
 				this.ctx.showError(`Retry failed after ${event.attempt} attempts: ${event.finalError || "Unknown error"}`);
