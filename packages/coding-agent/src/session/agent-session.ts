@@ -4315,9 +4315,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							preparation = await this.#prepareWakeStart(first);
 						} catch (error) {
 							// The deliveries stay in the transcript without a turn. The receipt settles, so they are not
-							// delivered again.
+							// delivered again. A session that is gone keeps none: their receipts reject.
 							logger.warn("Preparing a background delivery's turn failed", { error: String(error) });
-							if (!this.#isDisposed && !(await this.#sessionGenerationChanged(sessionGeneration))) {
+							const changed = !this.#isDisposed && (await this.#sessionGenerationChanged(sessionGeneration));
+							if (this.#isDisposed) {
+								this.#discardIrcRecords(messages, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
+							} else if (changed) {
+								this.#discardIrcRecords(messages, new Error(RECORDS_LEFT_WITH_SESSION));
+							} else {
 								this.#recordWithoutTurn(messages);
 							}
 							return;
