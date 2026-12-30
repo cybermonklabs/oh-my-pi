@@ -2014,6 +2014,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	#withdrawResult(row: AsyncJob): void {
 		const sends = this.#lostNoticeSends.get(row);
 		this.#lostNoticeSends.delete(row);
+		// This withdrawal says what an unread promise of the row left unsaid: the row's eviction after it does not say
+		// it again with nothing to wait for, which would let the notice pass a promise still on its way.
+		this.#unsaidPromises.delete(row);
 		const pending = [...(sends ?? [])].filter(send => !send.cancel());
 		if (row.ownerId === undefined || row.agentId === undefined) return;
 		this.#withdraw(

@@ -152,6 +152,76 @@ test("a budget burst names both losses after promises the owner already has (con
 });
 
 /**
+ * A result's first promise is dropped unread (a full mailbox), so its eviction owes the owner a withdrawal; a
+ * second loss of the same result sends a second promise, held in the owner's admission with `holdSecond`. A budget
+ * burst then withdraws the result: one withdrawal, after the second promise, and none said again by the eviction
+ * that follows with nothing to wait for.
+ */
+async function burstAfterUnreadPromise(holdSecond: boolean) {
+	const gate = Promise.withResolvers<void>();
+	const entered = Promise.withResolvers<void>();
+	const promise = "Job order-unread keeps its result";
+	let promises = 0;
+	const { bus, manager, reports, warnings } = setup(body => {
+		if (!body.includes(promise) || ++promises < 2 || !holdSecond) return undefined;
+		entered.resolve();
+		return gate.promise;
+	});
+	try {
+		const ref = lose(manager, "order-unread");
+		await until(() => reports.some(body => body.includes(promise)), "setup: first promise");
+		for (let n = 0; n < cap; n++) await bus.send({ from: filler, to: owner, body: `filler ${n}` });
+		expect(readAll(bus).some(body => body.includes(promise))).toBe(false);
+		const claim = manager.claimResult(ref, { route: "report", instanceId: undefined, holdsEntry: undefined });
+		if (!claim.won) throw new Error(`setup: no second report claim: ${claim.reason}`);
+		claim.settle(false);
+		if (holdSecond) {
+			await withTimeout(entered.promise, 5_000, "setup: the second promise never entered the admission");
+		} else {
+			await until(() => reports.filter(body => body.includes(promise)).length === 2, "setup: second promise");
+		}
+		fill(manager, cap - 1, "order-unread-fill");
+		await settleTurns(10);
+		const early = readAll(bus);
+		gate.resolve();
+		if (holdSecond) {
+			await until(() => reports.filter(body => body.includes(promise)).length === 2, "setup: held promise");
+		}
+		await settleTurns(10);
+		const seen = [...early, ...readAll(bus)].filter(body => body.includes(ref.id));
+		return {
+			gone: !manager.inspectResult(ref, viewer).visible,
+			lastIsWithdrawal: mentionsLoss(seen.at(-1) ?? "", ref.id),
+			withdrawals: seen.filter(body => mentionsLoss(body, ref.id)).length,
+			warnings: warnings.length,
+		};
+	} finally {
+		gate.resolve();
+		await manager.dispose();
+	}
+}
+
+// If this regresses, the eviction after the budget's withdrawal says the withdrawal again with nothing to wait for:
+// it replaces the entry that waits for the held promise, so the owner reads the withdrawal before that promise.
+test("a budget burst after an unread promise was dropped names the loss only after the held promise", async () => {
+	expect(await burstAfterUnreadPromise(true)).toEqual({
+		gone: true,
+		lastIsWithdrawal: true,
+		withdrawals: 1,
+		warnings: 0,
+	});
+});
+
+test("a budget burst after an unread promise was dropped names the loss after a promise the owner has (control)", async () => {
+	expect(await burstAfterUnreadPromise(false)).toEqual({
+		gone: true,
+		lastIsWithdrawal: true,
+		withdrawals: 1,
+		warnings: 0,
+	});
+});
+
+/**
  * Two of the owner's results lose their reports; the second promise is held in the owner's admission while a budget
  * burst withdraws both, so the first withdrawal is said alone and waits unread. When the admission ends the second
  * loss is said too: its notice replaces the first, taking it back from the mailbox. With `retractThrows` that
