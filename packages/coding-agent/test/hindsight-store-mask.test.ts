@@ -9,6 +9,7 @@ import { lookup as lookupSetting } from "@oh-my-pi/pi-coding-agent/config/regist
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { hindsightBackend } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
 import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
+import { loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import type { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import * as storeMask from "@oh-my-pi/pi-coding-agent/secrets/session-store-mask";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
@@ -104,7 +105,7 @@ describe("Hindsight retains under a session store mask", () => {
 		dir.removeSync();
 	});
 
-	for (const mode of ["append", "full-session"]) {
+	for (const mode of ["append", "full-session", "last-turn"] as const) {
 		it(`keeps a value the session store masks out of every ${mode} retain body`, async () => {
 			const manager = SessionManager.create(dir.path(), dir.join("sessions"));
 			sessionManager = manager;
@@ -112,6 +113,8 @@ describe("Hindsight retains under a session store mask", () => {
 			expect(manager.storeMask()?.maskText(`a ${SECRET} b`)).not.toContain(SECRET);
 
 			const settings = hindsightSettings({ "hindsight.retainMode": mode });
+			// A mode the registry rejects falls back to the default: the case would test another mode.
+			expect(loadHindsightConfig(settings).retainMode).toBe(mode);
 			const listeners = new Set<(event: AgentSessionEvent) => void>();
 			let installed: HindsightSessionState | undefined;
 			const session = {
