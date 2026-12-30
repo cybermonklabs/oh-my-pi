@@ -4,6 +4,7 @@ import { type AssistantMessage, Effort } from "@oh-my-pi/pi-ai";
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ExtensionSendQueue } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-queue";
 import type { ExtensionActions, LoadExtensionsResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -193,6 +194,7 @@ describe("runSubprocess", () => {
 					emit: async (event: { type: string }) => {
 						if (event.type === "session_start") sendUserMessage?.("hello", { deliverAs: "followUp" });
 					},
+					sends: new ExtensionSendQueue(),
 				},
 			},
 		);
@@ -240,6 +242,7 @@ describe("runSubprocess", () => {
 				}
 				return undefined;
 			},
+			sends: new ExtensionSendQueue(),
 		} as unknown as NonNullable<AgentSession["extensionRunner"]>;
 
 		const { result } = await run(session, { id: "subagent-session-start-extension-input" });

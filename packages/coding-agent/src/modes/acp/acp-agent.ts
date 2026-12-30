@@ -3669,15 +3669,19 @@ export class AcpAgent implements Agent {
 			return;
 		}
 
+		// A `session_start` or `resources_discover` handler can call these sends: the runner holds them until
+		// the startup round below has given the session its skills.
 		extensionRunner.initialize(
 			{
 				sendMessage: (message, options) => {
-					record.session.sendCustomMessage(message, options).catch((error: unknown) => {
-						logger.warn("ACP extension sendMessage failed", { error });
-					});
+					extensionRunner.sends
+						.dispatch(() => record.session.sendCustomMessage(message, options))
+						.catch((error: unknown) => {
+							logger.warn("ACP extension sendMessage failed", { error });
+						});
 				},
 				sendUserMessage: (content, options) => {
-					const task = record.session.sendUserMessage(content, options);
+					const task = extensionRunner.sends.dispatch(() => record.session.sendUserMessage(content, options));
 					this.#trackExtensionUserMessage(record, task);
 					return task;
 				},
@@ -3763,7 +3767,11 @@ export class AcpAgent implements Agent {
 			uiContext,
 			"rpc",
 		);
-		await extensionRunner.emit({ type: "session_start" });
+		// Session creation does not wait for a turn those sends start: the client gets its session id at once.
+		await extensionRunner.sends.withHeld(async () => {
+			await extensionRunner.emit({ type: "session_start" });
+			await record.session.discoverStartupSkillPaths();
+		});
 		record.extensionsConfigured = true;
 	}
 

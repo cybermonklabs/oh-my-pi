@@ -13,6 +13,7 @@ import { RpcSessionSettleWatcher } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc
 import type { RpcCommand, RpcPromptStatus } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { isRecord, readJsonl, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { ExtensionSendQueue } from "../src/extensibility/extensions/send-queue";
 import type { ExtensionActions } from "../src/extensibility/extensions/types";
 import { type InitializeExtensionsOptions, initializeExtensions } from "../src/modes/runtime-init";
 import { type AgentSession, type AgentSessionEvent, PromptDroppedError } from "../src/session/agent-session";
@@ -73,7 +74,13 @@ async function extensionActions(
 ): Promise<ExtensionActions> {
 	const captured = Promise.withResolvers<ExtensionActions>();
 	const session = {
-		extensionRunner: { initialize: captured.resolve, onError: () => {}, emit: async () => {} },
+		extensionRunner: {
+			initialize: captured.resolve,
+			onError: () => {},
+			emit: async () => {},
+			sends: new ExtensionSendQueue(),
+		},
+		discoverStartupSkillPaths: async () => {},
 		...members,
 	} as unknown as AgentSession;
 	await initializeExtensions(session, {

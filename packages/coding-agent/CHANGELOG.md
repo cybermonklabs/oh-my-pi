@@ -31,6 +31,7 @@
 - A prompt that no model can serve ends with a reason a host can act on: RPC `prompt_result` and ACP errors carry `code: "model_cooldown"` with the model's `route` and `retryAtMs`, or `code: "no_route"`, and `agent_end` carries the same `stop`.
 - RPC `get_state` reports `requestedModel`, the model the session asks for, beside `model`, the one that serves, and `thinkingLevel` is the effort `model` runs at.
 - Extensions can report a model's failure with `ctx.models.recordFailure(model, { reason, untilMs? })`, so the session's next run uses its fallback, and read `ctx.models.cooldownUntil(model)`.
+- Extensions can contribute skill folders: the `skillPaths` a `resources_discover` handler returns are scanned after `skills.customDirectories` and join the session's skills, in its prompt, as `skill://<name>`, as `/skill:<name>` and in its subagents. The event is sent after `session_start` and again after `/reload`, a working-directory change and a change of the plugins, the extension sources or the skill settings. What its handlers and `session_start` handlers send waits until the session has those skills. SDK embedders get both events from the exported `initializeExtensions`.
 
 ### Changed
 

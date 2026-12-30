@@ -514,7 +514,11 @@ export class ExtensionUiController {
 		extensionRunner.onError((error: ExtensionError) => {
 			this.showExtensionError(error.extensionPath, error.error);
 		});
-		await extensionRunner.emit({ type: "session_start" });
+		// A turn a held send starts is not awaited: it runs like any other turn, rendered live and interruptible.
+		await extensionRunner.sends.withHeld(async () => {
+			await extensionRunner.emit({ type: "session_start" });
+			await session.discoverStartupSkillPaths();
+		});
 	}
 
 	/** The tool calls' `context.ui` (`undefined` before init); `/tree` `ask` re-answer (issue #5642) reuses it. */
@@ -1912,6 +1916,15 @@ export class ExtensionUiController {
 		return true;
 	}
 
+	/**
+	 * Extension-originated sends go through the runner so a startup or reload discovery round can hold
+	 * them until the session has its skills. Without a runner nothing holds them.
+	 */
+	#dispatchExtensionSend<T>(send: () => Promise<T>): Promise<T> {
+		const sends = this.ctx.session.extensionRunner?.sends;
+		return sends ? sends.dispatch(send) : send();
+	}
+
 	#sendExtensionMessage: SendMessageHandler = (message, options) => {
 		const normalized = normalizeCustomMessagePayload(message);
 		// A row kept out of context never starts a turn, whatever its options ask (see `sendCustomMessage`).
@@ -1922,20 +1935,18 @@ export class ExtensionUiController {
 				options?.deliverAs === "followUp" ||
 				options?.deliverAs === "aside");
 		if (startsTurn && this.#rejectGuestExtensionTurn()) return;
-		const wasStreaming = this.ctx.session.isStreaming;
-		const messageCountBefore = this.ctx.session.messages.length;
-		this.ctx.session
-			.sendCustomMessage(normalized, options)
-			.then(() => {
-				// `deliverAs: "nextTurn"` without a trigger is the one idle arm that appends
-				// to the session silently (no message_start/message_end), so nothing else
-				// paints it and nothing else in the transcript changed.
-				const silentAppend = options?.deliverAs === "nextTurn" && !startsTurn;
-				this.#applyCustomMessageDisplay(wasStreaming, normalized, silentAppend ? messageCountBefore : undefined);
-			})
-			.catch((err: unknown) => {
-				this.ctx.showError(`Extension sendMessage failed: ${errorMessage(err)}`);
-			});
+		this.#dispatchExtensionSend(async () => {
+			const wasStreaming = this.ctx.session.isStreaming;
+			const messageCountBefore = this.ctx.session.messages.length;
+			await this.ctx.session.sendCustomMessage(normalized, options);
+			// `deliverAs: "nextTurn"` without a trigger is the one idle arm that appends
+			// to the session silently (no message_start/message_end), so nothing else
+			// paints it and nothing else in the transcript changed.
+			const silentAppend = options?.deliverAs === "nextTurn" && !startsTurn;
+			this.#applyCustomMessageDisplay(wasStreaming, normalized, silentAppend ? messageCountBefore : undefined);
+		}).catch((err: unknown) => {
+			this.ctx.showError(`Extension sendMessage failed: ${errorMessage(err)}`);
+		});
 	};
 
 	/** Every `sendUserMessage` form prompts or queues a user turn (see `AgentSession.sendUserMessage`). */
@@ -1945,7 +1956,7 @@ export class ExtensionUiController {
 			denied.catch(() => {});
 			return denied;
 		}
-		const task = this.ctx.session.sendUserMessage(content, options);
+		const task = this.#dispatchExtensionSend(() => this.ctx.session.sendUserMessage(content, options));
 		task.catch((err: unknown) => {
 			this.ctx.showError(`Extension sendUserMessage failed: ${errorMessage(err)}`);
 		});
