@@ -7,6 +7,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { formatModelStringWithRouting } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { EVAL_STATE_CONTEXT_TYPE } from "@oh-my-pi/pi-coding-agent/eval/state";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { type CompactionMethod, resolveSpeculationMethod } from "@oh-my-pi/pi-coding-agent/session/compaction-methods";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -73,6 +74,8 @@ describe("async speculative compaction", () => {
 	function createMaintenance(
 		options: {
 			asyncEnabled?: boolean;
+			/** The session ran eval: each commit appends an eval runtime snapshot after its entry. */
+			evalSnapshot?: boolean;
 			methodOrder?: CompactionMethod[];
 			experimental?: boolean;
 			recoveryTools?: boolean;
@@ -144,7 +147,17 @@ describe("async speculative compaction", () => {
 			drainStrandedQueuedMessages: () => {},
 			buildDisplaySessionContext: () => sessionManager.buildSessionContext(),
 			replaceMessagesFromSessionContext: (messages: AgentMessage[]) => agent.replaceMessages(messages),
-			persistEvalStateContext: () => {},
+			buildEvalStateContext: () =>
+				options.evalSnapshot
+					? {
+							role: "custom" as const,
+							customType: EVAL_STATE_CONTEXT_TYPE,
+							content: `<eval-state>${"current eval state ".repeat(100)}</eval-state>`,
+							attribution: "agent" as const,
+							display: false,
+							timestamp: Date.now(),
+						}
+					: undefined,
 			convertToLlmForSideRequest:
 				options.convertToLlmForSideRequest ?? ((messages: AgentMessage[]) => messages as never),
 			buildLiveProviderContext:
@@ -1192,6 +1205,76 @@ describe("async speculative compaction", () => {
 		expect(entry?.type === "compaction" ? entry.tokensAfter : undefined).toBe(
 			agent.tokenizer.countMessages(convertToLlm(agent.state.messages), { excludeEncryptedReasoning: true }),
 		);
+	});
+
+	describe("a native compaction in a session that ran eval", () => {
+		// The commit counts the eval snapshot it appends after the entry. The check after the
+		// commit must count the same context, or it writes a smaller count over the right one.
+		for (const { name, keepTail, lateAppend } of [
+			{ name: "control: keeps a tail", keepTail: true, lateAppend: false },
+			{ name: "control: replays through a later entry", keepTail: false, lateAppend: true },
+			{ name: "keeps no tail and replays through no entry", keepTail: false, lateAppend: false },
+		]) {
+			it(`keeps the eval-inclusive tokensAfter it committed (${name})`, async () => {
+				const bundled = getBundledModel("anthropic", "claude-sonnet-4-6");
+				if (!bundled) throw new Error("Expected a compaction-capable Anthropic model");
+				model = { ...bundled, contextWindow: CONTEXT_WINDOW };
+				maintenance = createMaintenance({ methodOrder: ["remote"], asyncEnabled: false, evalSnapshot: true });
+				const native = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => {
+					if (lateAppend) sessionManager.appendMessage(userMessage("late request after the summarized leaf"));
+					return {
+						summary: "signed snapshot summary",
+						firstKeptEntryId: keepTail ? preparation.firstKeptEntryId : "",
+						tokensBefore: preparation.tokensBefore,
+						details: {},
+						preserveData: {
+							anthropicCompaction: {
+								provider: "anthropic",
+								content: "signed snapshot summary",
+								signature: "snapshot-signature",
+								exactTail: true,
+							},
+						},
+					};
+				});
+				const appendCompaction = sessionManager.appendCompaction.bind(sessionManager);
+				const patchEntries = sessionManager.patchEntries.bind(sessionManager);
+				const committed: Array<number | undefined> = [];
+				const patched: number[] = [];
+				vi.spyOn(sessionManager, "appendCompaction").mockImplementation((...args) => {
+					const id = appendCompaction(...args);
+					const inserted = sessionManager.getEntries().find(item => item.id === id);
+					committed.push(inserted?.type === "compaction" ? inserted.tokensAfter : undefined);
+					return id;
+				});
+				vi.spyOn(sessionManager, "patchEntries").mockImplementation(patches => {
+					for (const patch of patches) {
+						if (patch.entry?.tokensAfter !== undefined) patched.push(patch.entry.tokensAfter);
+					}
+					return patchEntries(patches);
+				});
+
+				await maintenance.runAutoCompaction("threshold", false, {
+					triggerContextTokens: THRESHOLD,
+					detachPostCommit: true,
+				});
+
+				expect(native).toHaveBeenCalledTimes(1);
+				const entry = sessionManager.getEntries().findLast(item => item.type === "compaction");
+				if (entry?.type !== "compaction") throw new Error("No compaction committed");
+				const rebuilt = sessionManager.buildSessionContext({ model }).messages;
+				expect(
+					rebuilt.some(message => message.role === "custom" && message.customType === EVAL_STATE_CONTEXT_TYPE),
+				).toBe(true);
+				if (lateAppend) {
+					expect(entry.providerReplayThroughEntryId).toBeDefined();
+					expect(JSON.stringify(rebuilt)).toContain("late request after the summarized leaf");
+				}
+				expect(committed).toHaveLength(1);
+				expect(patched).toEqual([]);
+				expect(entry.tokensAfter).toBe(committed[0]!);
+			});
+		}
 	});
 });
 

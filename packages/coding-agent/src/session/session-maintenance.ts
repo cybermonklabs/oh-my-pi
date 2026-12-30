@@ -132,6 +132,7 @@ import {
 	isExcludedFromContext,
 	isUserAuthoredMessage,
 	stripImagesFromMessage,
+	type CustomMessage,
 } from "./messages";
 import { promptCacheEntryLapsed } from "./prompt-cache-entry";
 import type { ObservedPromptCacheEntry } from "./prompt-cache-status";
@@ -468,6 +469,8 @@ type CompactionProjectionArgs = {
 	details?: unknown;
 	method?: CompactionMethod;
 	providerReplayThroughEntryId?: string;
+	/** The eval runtime snapshot the commit appends after the entry; counted after it. */
+	evalStateContext?: CustomMessage;
 };
 
 /** One background speculative-compaction run and (once resolved) its armed result. */
@@ -620,8 +623,12 @@ export interface SessionMaintenanceHost {
 	replaceMessagesFromSessionContext(messages: AgentMessage[]): void;
 	/** Append an eval runtime snapshot when needed, without rebuilding the live prefix. */
 	appendEvalStateContext(): void;
-	/** Preserve the eval runtime snapshot at the history rewrite boundary for replay. */
-	persistEvalStateContext(): void;
+	/**
+	 * The eval runtime snapshot a history rewrite boundary carries for replay, or none without eval
+	 * state. Built, not appended: the caller counts it in the boundary entry's `tokensAfter`, then
+	 * appends it after that entry.
+	 */
+	buildEvalStateContext(): CustomMessage | undefined;
 	convertToLlmForSideRequest(messages: AgentMessage[]): Message[];
 	/** The instruction-section notices the main requests tell and `messages` lack, as text. A host without it tells none. */
 	missingInstructionSectionNoticeTexts?(messages: readonly AgentMessage[]): string[];
@@ -665,7 +672,10 @@ export interface SessionMaintenanceHost {
 	retainsAppendOnlyPrefix(): boolean;
 	/** The anchor turn's answer in {@link getContextUsage}, also counted as `reader`'s request replays it. */
 	getContextAnswer(reader: ContextAnswerReader): ContextAnswer | undefined;
-	shake(mode: ShakeMode, options?: { config?: ShakeConfig; signal?: AbortSignal }): Promise<ShakeResult>;
+	shake(
+		mode: ShakeMode,
+		options?: { config?: ShakeConfig; signal?: AbortSignal; detachPatch?: boolean },
+	): Promise<ShakeResult>;
 	dropImages(): Promise<{ removed: number; tokensFreed: number }>;
 	generateHandoffDocument(
 		customInstructions?: string,
@@ -1358,6 +1368,8 @@ export class SessionMaintenance {
 			requireArtifact?: boolean;
 			isCurrent?: () => boolean;
 			toolResultsOnly?: boolean;
+			/** A pass between provider calls: the run does not wait for the elide patch's write ({@link #patchEntries}). */
+			detachPatch?: boolean;
 		} = {},
 	): Promise<ShakeResult> {
 		if (!this.#host.sessionManager.isHistoryLoaded()) await this.#host.sessionManager.loadHistory();
@@ -1553,7 +1565,7 @@ export class SessionMaintenance {
 		}
 		// Persists the pass as one appended `entry_patch` record, or a rewrite when a target line holds 4 MiB or
 		// more; a failed write keeps it live and the next successful write lands it.
-		await this.#host.sessionManager.patchEntries(patches);
+		await this.#patchEntries(patches, opts.detachPatch === true);
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
 		this.#host.resetAdvisorRuntimes("shake");
@@ -3199,6 +3211,10 @@ export class SessionMaintenance {
 		readLeafId: string | undefined;
 		onInserted?: () => void;
 	}): Promise<CompactionEntry | undefined> {
+		// Built before the entry, so its `tokensAfter` counts the snapshot appended after it: the
+		// post-commit check then finds the stored count current and writes no patch.
+		const evalStateContext = this.#host.buildEvalStateContext();
+		const projection = { ...args, evalStateContext };
 		const entryId = this.#host.sessionManager.appendCompaction(
 			args.summary,
 			args.shortSummary,
@@ -3213,13 +3229,14 @@ export class SessionMaintenance {
 				readLeafId: args.readLeafId,
 				tokensAfter: cut =>
 					isRecord(args.details) && args.details.kind === "experimental-context-rollover"
-						? this.#projectExperimentalContextRolloverTokens({ ...args, ...cut })
-						: this.#projectCompactedContextTokens({ ...args, ...cut }),
+						? this.#projectExperimentalContextRolloverTokens({ ...projection, ...cut })
+						: this.#projectCompactedContextTokens({ ...projection, ...cut }),
 				reader: this.#liveReader(args.visibleOnly),
 				onInserted: args.onInserted,
 			},
 		);
-		this.#host.persistEvalStateContext();
+		// Preserve the eval runtime snapshot at the history rewrite boundary for replay.
+		if (evalStateContext) this.#host.sessionManager.appendMessage(evalStateContext);
 		// A committed compaction starts a new cycle; native compaction gets a fresh try.
 		this.#failedNativeSpeculation = undefined;
 		const newEntries = this.#host.sessionManager.getEntries();
@@ -3258,6 +3275,32 @@ export class SessionMaintenance {
 			}
 		}
 		return savedCompactionEntry;
+	}
+
+	/**
+	 * Persist fields a compaction pass sets after its commit: `tokensAfter`, the dead-end warning, an
+	 * elide rescue's placeholders. A pass between provider calls (`detach`) does not wait for the
+	 * write. `patchEntries` sets the fields and records its `entry_patch` record before its first
+	 * await, so the record keeps its place ahead of every later write. What is left to wait for is
+	 * its `flush()`, whose store drain waits until no session that shares the store has a write in
+	 * flight. A patch that does not fit its entry rejects, and that is logged; a failed write does
+	 * not reject (its fields stay set and the next successful write lands them).
+	 *
+	 * A target line over the read cap is the exception: `patchEntries` rewrites the file instead of
+	 * appending a record, and nothing else holds the change. Disposal cancels a rewrite that is still
+	 * queued, so the pass waits for it. That rewrite waits for its own file only.
+	 */
+	#patchEntries(patches: readonly EntryPatch[], detach: boolean): Promise<void> {
+		const rewrite = this.#host.sessionManager.patchRewritesFile(patches);
+		const write = this.#host.sessionManager.patchEntries(patches);
+		if (!detach || rewrite) return write;
+		void write.catch(error => {
+			logger.warn("Detached compaction entry patch failed", {
+				entryIds: patches.map(patch => patch.entryId),
+				error: error instanceof Error ? error.message : String(error),
+			});
+		});
+		return Promise.resolve();
 	}
 
 	/**
@@ -4864,7 +4907,12 @@ export class SessionMaintenance {
 					blocks,
 				},
 			);
-			return nonMessageTokens + this.#countProjectedMessages([summaryMessage]);
+			return (
+				nonMessageTokens +
+				this.#countProjectedMessages(
+					args.evalStateContext ? [summaryMessage, args.evalStateContext] : [summaryMessage],
+				)
+			);
 		}
 		const pending: CompactionEntry = {
 			type: "compaction",
@@ -4880,7 +4928,16 @@ export class SessionMaintenance {
 			preserveData: args.preserveData,
 			providerReplayThroughEntryId: args.providerReplayThroughEntryId,
 		};
-		const projected = [...branch, pending];
+		const projected: SessionEntry[] = [...branch, pending];
+		if (args.evalStateContext) {
+			projected.push({
+				type: "message",
+				id: `${pending.id}:eval-state-context`,
+				parentId: pending.id,
+				timestamp: pending.timestamp,
+				message: args.evalStateContext,
+			});
+		}
 		const rebuilt = buildSessionContext(projected, undefined, undefined, this.#contextBuildOptions);
 		return nonMessageTokens + this.#countProjectedMessages(rebuilt.messages, projected);
 	}
@@ -5288,7 +5345,7 @@ export class SessionMaintenance {
 	 */
 	async #rescueCompactionDeadEnd(
 		signal: AbortSignal,
-		options: { skipElide: boolean; hasProgress: () => boolean },
+		options: { skipElide: boolean; hasProgress: () => boolean; detachPatch?: boolean },
 	): Promise<boolean> {
 		if (signal.aborted) return false;
 		// Tier 0 — a snapcompact pass whose just-written frame archive is itself
@@ -5307,7 +5364,11 @@ export class SessionMaintenance {
 		let elideSink = "placeholders";
 		if (!options.skipElide) {
 			try {
-				const result = await this.#host.shake("elide", { config: RESCUE_SHAKE_CONFIG, signal });
+				const result = await this.#host.shake("elide", {
+					config: RESCUE_SHAKE_CONFIG,
+					signal,
+					detachPatch: options.detachPatch,
+				});
 				elided = result.toolResultsDropped + result.blocksDropped;
 				elidedTokens = result.tokensFreed;
 				if (result.artifactId) elideSink = "an artifact";
@@ -5514,7 +5575,8 @@ export class SessionMaintenance {
 			logger.warn("Dead-end snapcompact frame rescue was refused at the append", { error: error.message });
 			return undefined;
 		}
-		this.#host.persistEvalStateContext();
+		const evalStateContext = this.#host.buildEvalStateContext();
+		if (evalStateContext) this.#host.sessionManager.appendMessage(evalStateContext);
 		this.#failedNativeSpeculation = undefined;
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
@@ -7397,6 +7459,7 @@ export class SessionMaintenance {
 				retryFits = await this.#rescueCompactionDeadEnd(autoCompactionSignal, {
 					skipElide: args.fallbackFromShake,
 					hasProgress: () => this.#compactionCreatedRetryFit(),
+					detachPatch: detachPostCommit,
 				});
 			}
 			if (!retryFits) {
@@ -7415,6 +7478,7 @@ export class SessionMaintenance {
 				hasHeadroom = await this.#rescueCompactionDeadEnd(autoCompactionSignal, {
 					skipElide: args.fallbackFromShake,
 					hasProgress: () => this.#compactionCreatedHeadroom(),
+					detachPatch: detachPostCommit,
 				});
 			}
 			if (!hasHeadroom) {
@@ -7426,14 +7490,15 @@ export class SessionMaintenance {
 			savedCompactionEntry &&
 			getLatestCompactionEntry(this.#host.sessionManager.getBranch())?.id === savedCompactionEntry.id
 		) {
-			const postRescueTokensAfter =
-				isRecord(args.details) && args.details.kind === "experimental-context-rollover"
-					? this.#projectExperimentalContextRolloverTokens(cut)
-					: this.#projectCompactedContextTokens(cut);
+			// Count the committed branch as the next request reads it: the compaction, what it keeps,
+			// the eval snapshot after it and any rescue edits. A second synthetic compaction after the
+			// branch drops the snapshot when the result keeps no tail and replays through no entry.
+			const postRescueTokensAfter = this.#projectCurrentBranchContextTokens();
 			if (savedCompactionEntry.tokensAfter !== postRescueTokensAfter) {
-				await this.#host.sessionManager.patchEntries([
-					{ entryId: savedCompactionEntry.id, entry: { tokensAfter: postRescueTokensAfter } },
-				]);
+				await this.#patchEntries(
+					[{ entryId: savedCompactionEntry.id, entry: { tokensAfter: postRescueTokensAfter } }],
+					detachPostCommit,
+				);
 			}
 		}
 		const deadEndWarning = noProgressDeadEnd ? this.#compactionDeadEndWarning("clear large tool output") : undefined;
@@ -7446,9 +7511,10 @@ export class SessionMaintenance {
 			// collapsed transcript badges only the active entry.
 			const stampEntry = getLatestCompactionEntry(this.#host.sessionManager.getBranch()) ?? savedCompactionEntry;
 			if (stampEntry) {
-				await this.#host.sessionManager.patchEntries([
-					{ entryId: stampEntry.id, entry: { warning: deadEndWarning } },
-				]);
+				await this.#patchEntries(
+					[{ entryId: stampEntry.id, entry: { warning: deadEndWarning } }],
+					detachPostCommit,
+				);
 			}
 		}
 

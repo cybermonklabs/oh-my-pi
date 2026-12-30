@@ -11158,7 +11158,7 @@ export class SessionManager {
 		if (!isEntryPatchData(JSON.parse(written ?? "null"))) {
 			throw new Error("Entry patch holds a value its session line cannot hold");
 		}
-		const rewrite = patches.some(patch => this.#oversizedLines.has(patch.entryId));
+		const rewrite = this.patchRewritesFile(patches);
 		if (!rewrite) {
 			const mask = this.storeMask();
 			const epoch = storeMaskEpoch(mask);
@@ -11221,6 +11221,15 @@ export class SessionManager {
 		} finally {
 			if (patchToken) this.#settlePatchWrite(patchToken, writeSucceeded);
 		}
+	}
+
+	/**
+	 * Whether {@link patchEntries} rewrites the file for these patches instead of appending a
+	 * record: a target's line, as this manager last loaded or wrote it, holds
+	 * {@link TRANSCRIPT_READ_CAP} bytes or more.
+	 */
+	patchRewritesFile(patches: readonly EntryPatch[]): boolean {
+		return patches.some(patch => this.#oversizedLines.has(patch.entryId));
 	}
 
 	/**
