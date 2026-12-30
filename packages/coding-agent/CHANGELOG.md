@@ -248,6 +248,9 @@
 - A prompt no longer hangs when the cost cap stops an automatic retry before its request, or `--max-time` passes while omp waits to retry. The retry ends as failed, with the provider's error.
 - A `discard` rule interrupt also removes the reply when omp prunes an outdated tool result at the same moment, and omp goes on with the rule's reminder.
 - Quitting while a turn is still being prepared (waiting for startup-deferred extensions, image normalization, an extension's `before_agent_start` handler, pre-prompt maintenance, a memory recall, or its dispatch behind a running turn) no longer waits up to 5 s for the model. Once the close has run the extensions' `session_shutdown` hooks and stops the running turn, the closed session sends no model request for that preparation's turn, nor its usage check or the automatic thinking-level, auto-prewalk or auto-parallel judges' requests; while those hooks still run, a request can still go out, as before. Some other requests of that preparation can still go out after that point: a context promotion's metadata lookup, a compaction that an extension's `before_agent_start` handler starts, and the Spotlight access check. The cut-off prompt goes back with its follow-ups, as on Esc, and one still on its way to the queue is not queued; a prompt without follow-ups still in image normalization when a fresh turn starts first is not handed back and returns `AgentBusyError`. A close whose teardown fails before it stops the running turn still ends each turn in preparation.
+### Fixed
+
+- In RPC mode, a long `bash` loop no longer ends omp with exit code `1` (`RPC output spool limit ... exceeded`) while the client reads slowly: a progress update of a tool call that a newer one replaces no longer stays in the output spool. The client still gets the call's last update, its result and every other frame. A host tool or custom tool must send its whole result so far in each update.
 
 ## [19.9.0] - 2026-12-29
 
