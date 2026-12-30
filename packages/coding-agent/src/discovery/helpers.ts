@@ -9,6 +9,7 @@ import {
 	getConfigDirName,
 	getPluginsDir,
 	getProjectDir,
+	getResolvedPluginsDir,
 	isEnoent,
 	isProjectTrusted,
 	logger,
@@ -1083,7 +1084,8 @@ export function isUserConfigRoot(root: string): boolean {
 	const configDir = normalizePathForComparison(path.join(root, SOURCE_PATHS.native.projectDir));
 	return (
 		configDir === normalizePathForComparison(getBaseConfigRoot()) ||
-		configDir === normalizePathForComparison(path.dirname(getPluginsDir()))
+		configDir === normalizePathForComparison(path.dirname(getPluginsDir())) ||
+		configDir === normalizePathForComparison(path.dirname(getResolvedPluginsDir()))
 	);
 }
 
