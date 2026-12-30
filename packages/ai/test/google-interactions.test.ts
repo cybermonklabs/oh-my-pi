@@ -115,13 +115,16 @@ interface Captured {
 	headers: Headers[];
 }
 
-function scripted(responses: (() => Response)[]): { fetch: FetchImpl; captured: Captured } {
+/** One scripted answer; receives the attempt's `init` so it can watch its abort signal. */
+type Answer = (init?: RequestInit) => Response | Promise<Response>;
+
+function scripted(responses: Answer[]): { fetch: FetchImpl; captured: Captured } {
 	const captured: Captured = { bodies: [], headers: [] };
 	const fetch: FetchImpl = async (_input, init) => {
 		captured.bodies.push(JSON.parse(String(init?.body)));
 		captured.headers.push(new Headers(init?.headers));
 		const next = responses[Math.min(captured.bodies.length - 1, responses.length - 1)];
-		return next();
+		return next(init);
 	};
 	return { fetch, captured };
 }
@@ -615,6 +618,71 @@ describe("Gemini Interactions errors", () => {
 		expect(message.errorStatus).toBe(503);
 		expect(AIError.is(AIError.classifyMessage(message), AIError.Flag.RetriesExhausted)).toBe(true);
 		expect(AIError.retriable(AIError.classifyMessage(message))).toBe(false);
+	});
+
+	const connectionReset = (): Response => {
+		throw new TypeError("fetch failed", {
+			cause: Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }),
+		});
+	};
+	// Never answers, so the pre-response timer aborts the attempt.
+	const noAnswer = (init?: RequestInit): Promise<Response> => {
+		const signal = init?.signal;
+		const { promise, reject } = Promise.withResolvers<Response>();
+		signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+		return promise;
+	};
+	const resetBody = () => new ReadableStream({ start: controller => controller.error(new Error("read ECONNRESET")) });
+
+	it.each([
+		["a network error", connectionReset],
+		["a pre-response timeout", noAnswer],
+	])("does not replay the turn after the transport's last attempt fails with %s", async (_, answer) => {
+		const { fetch, captured } = scripted([answer]);
+		// `onPayload` runs once for each turn the replay layer sends.
+		let turns = 0;
+
+		// This line's transport reads a limit of 0 as its 60 s default.
+		const message = await streamGoogleInteractions(hydrogen, userTurn, {
+			apiKey: "k",
+			fetch,
+			maxRetryDelayMs: 1,
+			streamFirstEventTimeoutMs: 1,
+			onPayload: () => void turns++,
+			...noWait,
+		}).result();
+
+		expect(message.stopReason).toBe("error");
+		expect(captured.bodies).toHaveLength(3);
+		expect(turns).toBe(1);
+	});
+
+	it.each([
+		[
+			"a retryable status's body fails to read before the transport's last attempt",
+			[() => new Response(resetBody(), { status: 503 }), () => sse(SUMMARY_TURN)],
+			2,
+		],
+		[
+			"the answer breaks after the transport's last attempt connected",
+			[connectionReset, connectionReset, () => new Response(resetBody()), () => sse(SUMMARY_TURN)],
+			4,
+		],
+	])("still replays the turn once when %s", async (_, responses, requests) => {
+		const { fetch, captured } = scripted(responses);
+		let turns = 0;
+
+		const message = await streamGoogleInteractions(hydrogen, userTurn, {
+			apiKey: "k",
+			fetch,
+			maxRetryDelayMs: 1,
+			onPayload: () => void turns++,
+			...noWait,
+		}).result();
+
+		expect(message.stopReason).toBe("stop");
+		expect(captured.bodies).toHaveLength(requests);
+		expect(turns).toBe(2);
 	});
 
 	it("waits out the first-use permission propagation 403 on the same credential", async () => {

@@ -704,7 +704,7 @@ const streamGoogleInteractionsOnce = (
 		let firstTokenTime: number | undefined;
 		const output = createOutput(model);
 		let rawRequestDump: RawHttpRequestDump | undefined;
-		let transportOwnedStatus = false;
+		let transportOwned = false;
 		let transportRetriedStatus = false;
 		try {
 			const apiKey = options.apiKey;
@@ -733,13 +733,15 @@ const streamGoogleInteractionsOnce = (
 			let response: Response;
 			for (let propagationRetry = 0; ; propagationRetry++) {
 				let clearWatchdog: (() => void) | undefined;
+				let attempts = 0;
 				try {
 					response = await fetchWithRetry(url, {
 						method: "POST",
 						headers,
 						body: bodyJson,
 						signal: options.signal,
-						prepareInit: () => {
+						prepareInit: attempt => {
+							attempts = attempt + 1;
 							clearWatchdog?.();
 							const watchdog = armPreResponseTimeout(options.signal, firstEventTimeoutMs);
 							clearWatchdog = watchdog.clear;
@@ -754,6 +756,10 @@ const streamGoogleInteractionsOnce = (
 						fetch: options.fetch,
 						timeout: false,
 					});
+				} catch (error) {
+					// Only a network error or a pre-response timeout escapes the last attempt, and the transport retried it.
+					transportOwned = attempts >= TRANSIENT_MAX_ATTEMPTS;
+					throw error;
 				} finally {
 					clearWatchdog?.();
 				}
@@ -769,7 +775,7 @@ const streamGoogleInteractionsOnce = (
 					await waitForRetry(options.providerRetryWait, delayMs, options.signal);
 					continue;
 				}
-				transportOwnedStatus = AIError.isTransientStatus(response.status);
+				transportOwned = AIError.isTransientStatus(response.status);
 				transportRetriedStatus = response.status === 503 || response.status === 504;
 				throw httpError(response.status, error, bodyText, response.headers, model.id);
 			}
@@ -828,8 +834,8 @@ const streamGoogleInteractionsOnce = (
 			applyFinalizeResult(output, result);
 			output.duration = performance.now() - startTime;
 			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
-			// The transport already spent its retries on this status; a replay would multiply them.
-			if (transportOwnedStatus) transportExhaustedMessages.add(output);
+			// The transport already retried this failure or declined to; a replay would multiply or override that.
+			if (transportOwned) transportExhaustedMessages.add(output);
 			// A 503/504 already cost TRANSIENT_MAX_ATTEMPTS charged requests: no layer above may replay the turn.
 			if (transportRetriedStatus) output.errorId = AIError.addFlag(output.errorId, AIError.Flag.RetriesExhausted);
 			stream.push({ type: "error", reason: result.stopReason, error: output });
