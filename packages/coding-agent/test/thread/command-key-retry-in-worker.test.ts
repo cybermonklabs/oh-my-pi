@@ -100,7 +100,7 @@ beforeEach(async () => {
 afterEach(async () => {
 	await AgentLifecycleManager.global().dispose();
 	setSubagentWorkerPoolForTests(undefined);
-	pool.dispose();
+	await pool.dispose();
 	await jobs.dispose({ timeoutMs: 1_000 });
 	AgentLifecycleManager.resetGlobalForTests();
 	AgentRegistry.resetGlobalForTests();

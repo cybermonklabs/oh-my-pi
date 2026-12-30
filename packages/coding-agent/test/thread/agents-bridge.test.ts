@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { withTimeout } from "@oh-my-pi/pi-utils";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "../../src/async/job-manager";
 import { ModelRegistry } from "../../src/config/model-registry";
@@ -34,6 +35,7 @@ import { EventBus } from "../../src/utils/event-bus";
 import type { AgentsProbe, AgentsProbeGlobals } from "../fixtures/agents-bridge-worker";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { runEach } from "../helpers/cleanup";
+import { stopTestWorker } from "./worker-test-helpers";
 
 /** The timeout of each case's teardown: far past what its cleanups take. */
 const TEARDOWN_TIMEOUT_MS = 30_000;
@@ -70,7 +72,7 @@ async function startWorker(): Promise<{ worker: SubagentWorker; probe: AgentsPro
 		services: [identityThreadService, agentsThreadService, asyncJobsThreadService, probeService],
 		initTimeoutMs: 20_000,
 	});
-	cleanups.push(() => worker.terminate("test end"));
+	cleanups.push(() => stopTestWorker(worker));
 	await worker.ready;
 	return { worker, probe: await probe.promise };
 }
@@ -940,8 +942,11 @@ describe("agent bridging across subagent workers", () => {
 		const pending = remote.prompt("never answered");
 		await waitFor(() => remote.isStreaming);
 		worker.terminate("killed by test");
+		expect(remote.closed).toBe(false);
+		expect(parked.session).toBe(remote);
 
 		await expect(pending).rejects.toThrow(worker.threadId);
+		await withTimeout(worker.ended, 5_000, `Worker ${worker.threadId} did not exit before checking mirror cleanup`);
 		expect(remote.closed).toBe(true);
 		expect(parked.session).toBeNull();
 		expect(parked.status).toBe("parked");

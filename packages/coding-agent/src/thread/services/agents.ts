@@ -36,8 +36,15 @@ import {
 	AgentLifecycleManager,
 	type AgentReviveState,
 	WarmReviveInputsMissingError,
+	WorkerRetirementPendingError,
 } from "../../registry/agent-lifecycle";
-import { type AgentRef, AgentRegistry, type RegisterInput, type RegistryListener } from "../../registry/agent-registry";
+import {
+	type AgentRef,
+	AgentRegistry,
+	type AgentRegistryApi,
+	type RegisterInput,
+	type RegistryListener,
+} from "../../registry/agent-registry";
 import {
 	ensurePersistedRoster,
 	noteRemoteWriterChange,
@@ -106,6 +113,7 @@ function registerSessionErrors(): void {
 	registerRpcError("SessionBusyError", message => Object.assign(new SessionBusyError("continue"), { message }));
 	// A worker's warm reviver throws it to main's lifecycle, which then revives cold.
 	registerRpcError("WarmReviveInputsMissingError", message => new WarmReviveInputsMissingError(message));
+	registerRpcError("WorkerRetirementPendingError", message => new WorkerRetirementPendingError(message));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -142,7 +150,7 @@ async function reviveOnWorker(
 	wait?: AbortSignal,
 ): Promise<AgentSessionHandle> {
 	const bridge = bridges.get(adoption.threadId);
-	if (!bridge) {
+	if (!bridge?.availableForRevive) {
 		throw new WarmReviveInputsMissingError(`Subagent worker ${adoption.threadId} exited with ${adoption.agentId}`);
 	}
 	return bridge.revive(expected, adoption, wait);
@@ -150,7 +158,8 @@ async function reviveOnWorker(
 
 /** The dropped hook of every worker-homed adoption: the worker drops its table entry; an exited worker has none. */
 function dropOnWorker(adoption: WorkerAdoption): void {
-	bridges.get(adoption.threadId)?.dropParked(adoption);
+	const bridge = bridges.get(adoption.threadId);
+	if (bridge?.availableForRevive) bridge.dropParked(adoption);
 }
 
 /**
@@ -169,6 +178,7 @@ export class MainSessionBridge {
 	#dropParked: ((entry: ParkedReviveEntry) => unknown) | undefined;
 	/** Launch reservations this worker took and has not released, by id. */
 	readonly #launches = new Map<string, { registry: AgentRegistry; token: string }>();
+	#retirementDeadline: AbortSignal | undefined;
 	/** Aborts IRC waits the worker parked on main. */
 	readonly exited = new AbortController();
 
@@ -179,6 +189,10 @@ export class MainSessionBridge {
 	/** Worker the bridge serves. */
 	get threadId(): WorkerPeer["threadId"] {
 		return this.#peer.threadId;
+	}
+
+	get availableForRevive(): boolean {
+		return this.#retirementDeadline === undefined;
 	}
 
 	/** Mirror of the open session `key` homed on this worker. */
@@ -303,6 +317,31 @@ export class MainSessionBridge {
 		if (this.#launches.get(id)?.token === token) this.#launches.delete(id);
 	}
 
+	retire(deadline: AbortSignal): void {
+		this.#retirementDeadline = deadline;
+		for (const lifecycle of this.#lifecycles) this.forgetRetiringRevivers(lifecycle);
+		const ended = this.#peer.ended;
+		const lifecycle = AgentLifecycleManager.global();
+		if (ended && lifecycle instanceof AgentLifecycleManager) {
+			for (const ref of this.#homedRefs(AgentRegistry.global())) {
+				if (ref.sessionFile) lifecycle.parkUntil(ref.id, ref, ended, deadline);
+			}
+		}
+	}
+
+	forgetRetiringRevivers(lifecycle: AgentLifecycleManager): void {
+		const deadline = this.#retirementDeadline;
+		const ended = this.#peer.ended;
+		if (!deadline || !ended) return;
+		lifecycle.forgetRevivers(reviveOnWorker, adoption => adoption.threadId === this.threadId, { ended, deadline });
+	}
+
+	*#homedRefs(registry: AgentRegistryApi): Iterable<AgentRef> {
+		for (const ref of registry.list()) {
+			if (ref.session instanceof RemoteAgentSession && ref.session.home === this.threadId) yield ref;
+		}
+	}
+
 	/** The worker died: see the module doc for the ordering. */
 	exit(reason: string): void {
 		this.exited.abort(new Error(`Subagent worker ${this.#peer.threadId} exited: ${reason}`));
@@ -322,13 +361,11 @@ export class MainSessionBridge {
 		const registry = AgentRegistry.global();
 		const mainLifecycle = AgentLifecycleManager.global();
 		const ended = this.#peer.ended;
-		for (const ref of registry.list()) {
-			const session = ref.session;
-			if (!(session instanceof RemoteAgentSession) || session.home !== this.#peer.threadId) continue;
+		for (const ref of this.#homedRefs(registry)) {
 			// The thread holds the agent's journal until it has stopped; a revive waits for that. Held
 			// before the ref turns parked, so even a listener that revives at that change waits.
 			if (ended && ref.sessionFile && mainLifecycle instanceof AgentLifecycleManager) {
-				mainLifecycle.parkUntil(ref.id, ref, ended);
+				mainLifecycle.parkUntil(ref.id, ref, ended, this.#retirementDeadline);
 			}
 			registry.detachSession(ref.id, ref);
 			if (ref.status !== "aborted") registry.setStatus(ref.id, ref.sessionFile ? "parked" : "aborted", ref);
@@ -436,7 +473,10 @@ export function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry
 
 function serveLifecycle(bridge: MainSessionBridge): RpcServe<AgentLifecycleManager, AgentLifecycleProtocol> {
 	return {
-		adopt: (lifecycle, id, opts, expected) => lifecycle.adopt(id, bridge.adopted(lifecycle, id, opts), expected),
+		adopt: (lifecycle, id, opts, expected) => {
+			lifecycle.adopt(id, bridge.adopted(lifecycle, id, opts), expected);
+			bridge.forgetRetiringRevivers(lifecycle);
+		},
 		has: (lifecycle, id, expected) => lifecycle.has(id, expected),
 		reclaimDeadCorpse: (lifecycle, id, expected) => lifecycle.reclaimDeadCorpse(id, expected),
 		manages: (lifecycle, registry) => lifecycle.manages(registry),
@@ -479,6 +519,11 @@ function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 }
 
 const bridges = new Map<WorkerPeer["threadId"], MainSessionBridge>();
+
+/** Retire the bridge's routing while its link still receives posted frames. */
+export function retireAgentWorkerBridge(peer: WorkerPeer, deadline: AbortSignal): void {
+	bridges.get(peer.threadId)?.retire(deadline);
+}
 
 function installMain(peer: WorkerPeer): void {
 	registerSessionErrors();

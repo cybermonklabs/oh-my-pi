@@ -31,10 +31,18 @@ import { installGlobalProxyFetch } from "@oh-my-pi/pi-ai/utils/proxy";
 import { logger } from "@oh-my-pi/pi-utils";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
 import { isThreadId, setCurrentThreadId } from "./identity";
-import type { SubagentWorkerInit, SubagentWorkerReady, WorkerThreadLink } from "./protocol";
+import {
+	SUBAGENT_WORKER_RETIRE,
+	type SubagentWorkerInit,
+	type SubagentWorkerReady,
+	type WorkerThreadLink,
+} from "./protocol";
 import { type RpcFrame, RpcLink } from "./rpc";
 import { THREAD_SERVICES } from "./services/index";
 import { warmUpSubagentWorker } from "./worker-warm-up";
+
+// An extension can temporarily replace process.exit while the worker is still serving messages.
+const exitWorker = process.exit.bind(process);
 
 installGlobalProxyFetch();
 
@@ -95,6 +103,7 @@ function start(init: SubagentWorkerInit): void {
 }
 
 function dispatch(message: unknown): void {
+	if (message === SUBAGENT_WORKER_RETIRE) exitWorker(0);
 	if (!started) {
 		if (!isInit(message)) {
 			logger.warn("Subagent worker dropped a message received before init");
