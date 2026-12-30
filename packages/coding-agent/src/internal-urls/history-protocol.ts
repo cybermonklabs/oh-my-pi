@@ -677,6 +677,9 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		const root = context?.sessionFile
 			? await ensurePersistedRoster(registry, context.sessionFile, storage)
 			: undefined;
+		// A caller without its own transcript scans the main session's tree when its storage matches, as message
+		// discovery does, so the tree's parked agents are listed; its listing stays unscoped.
+		if (context && !context.sessionFile) await ensurePersistedRoster(registry, undefined, storage);
 		// Advisor transcripts are observability-only and never show up in agent-facing history.
 		const visible = registry
 			.list()

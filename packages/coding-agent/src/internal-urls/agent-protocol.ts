@@ -25,7 +25,12 @@ import { resolveAgentModelPatterns } from "../config/model-resolver";
 import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
 import { fuzzyFilter } from "../utils/fuzzy";
 import { formatDuration, isEnoent, prompt } from "@oh-my-pi/pi-utils";
-import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
+import {
+	AgentRegistry,
+	type AgentRegistryApi,
+	agentTranscriptStorage,
+	MAIN_AGENT_ID,
+} from "../registry/agent-registry";
 import { ensurePersistedRoster, sessionFileBelongsToRoot } from "../registry/persisted-agents";
 import { IrcBus } from "../irc/bus";
 import { executeSend, isSessionIrcEnabled, isSubagentToolSession } from "../irc/messaging";
@@ -269,8 +274,8 @@ function lastAssistantText(messages: readonly AgentMessage[]): string | undefine
 /**
  * The registered agent a message to `named` means: the id itself when
  * registered (or `all`), the sender's parent for `parent`, else the one agent
- * whose id matches ignoring case. Anything else stays as named, and delivery
- * reports it unknown.
+ * whose id matches ignoring case. A miss keeps the name as typed so a
+ * caller can discover parked refs and try again.
  */
 function resolveRecipient(registry: AgentRegistryApi, senderId: string, named: string): string {
 	if (named === "all" || registry.get(named)) return named;
@@ -281,6 +286,38 @@ function resolveRecipient(registry: AgentRegistryApi, senderId: string, named: s
 	const lower = named.toLowerCase();
 	const [match, ...others] = registry.list().filter(ref => ref.kind !== "advisor" && ref.id.toLowerCase() === lower);
 	return match && others.length === 0 ? match.id : named;
+}
+
+/**
+ * Whether `named` means the same agent before and after the scan of the caller's tree that a subagent no longer
+ * runs at startup. That scan registers the tree's parked transcripts. Of the refs a message or a model control can
+ * target, it replaces only a cold parked subagent ref (no live session) that another tree registered; it never
+ * replaces a live ref or the main session. It may re-register an advisor ref on a newer transcript, but no message
+ * or model control can target an advisor before or after the scan. So only `all`, a registered id whose eligibility
+ * as a message or model-control target the scan cannot change, and a spawn of that id that has not started yet (an
+ * id the scan must not claim before the spawn does) resolve the same without it. Anything else can mean a parked
+ * agent only the scan registers or restores to this tree: a miss, a match that ignores case, `parent` without an
+ * agent of that exact id, and a cold parked ref another tree may have registered.
+ */
+function resolvesWithoutDiscovery(session: ToolSession, registry: AgentRegistryApi, named: string): boolean {
+	if (named === "all") return true;
+	const ref = registry.get(named);
+	if (ref) return ref.kind !== "sub" || ref.status !== "parked" || ref.session !== null;
+	const job = session.asyncJobManager?.getJob(named);
+	return job?.agentId === named && job.status === "running";
+}
+
+/**
+ * Scans the caller's tree for parked transcripts, once per root (later calls reuse the scan). A sender without
+ * its own transcript scans the tree its startup used: the main session's, when its storage matches the sender's.
+ */
+async function discoverParkedPeers(session: ToolSession, registry: AgentRegistryApi, senderId: string): Promise<void> {
+	const sender = registry.get(senderId);
+	await ensurePersistedRoster(
+		registry,
+		session.getSessionFile?.() ?? sender?.sessionFile,
+		sender && agentTranscriptStorage(sender),
+	);
 }
 
 /** Find the live caller or one of its own direct children; a reused id never grants ownership. */
@@ -425,6 +462,9 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			if (session.getPlanModeState?.()?.enabled) {
 				throw new Error("Agent model controls are unavailable in plan mode.");
 			}
+			if (!resolvesWithoutDiscovery(session, registry, named)) {
+				await discoverParkedPeers(session, registry, senderId);
+			}
 			const to = resolveRecipient(registry, senderId, named);
 			const target = controlTarget(session, registry, senderId, to);
 			const value = content.trim();
@@ -450,10 +490,24 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (pid ? segments.length > 0 : hasPathExtraction(url)) {
 			throw new Error("agent:// message target cannot have a JSON-path suffix.");
 		}
-		const to = remote ? named : resolveRecipient(registry, senderId, named);
+		let to = remote ? named : resolveRecipient(registry, senderId, named);
 		const progress = url.searchParams.has("progress");
-		if (progress && to === "all") throw new Error("agent://all broadcasts cannot be ?progress updates.");
+		const progressBroadcast = "agent://all broadcasts cannot be ?progress updates.";
+		// Literal `all` is a broadcast whatever the scan finds.
+		if (progress && named === "all") throw new Error(progressBroadcast);
 		if (!content.trim()) throw new Error("agent:// messages require non-empty content.");
+		let sessionFileHint = session.getSessionFile?.();
+		if (!remote && !resolvesWithoutDiscovery(session, registry, named)) {
+			// A subagent starts without scanning its tree's persisted transcripts: scan them here, before a name
+			// the scan could resolve differently counts.
+			await discoverParkedPeers(session, registry, senderId);
+			to = resolveRecipient(registry, senderId, named);
+			// The roster is already refreshed; executeSend only needs to deliver.
+			sessionFileHint = null;
+		}
+		// Any other name is a broadcast only if it means `all` once the scan has run: before it, another tree's
+		// parked `all` can match a name the scan resolves to an exact recipient of this tree.
+		if (progress && to === "all") throw new Error(progressBroadcast);
 		// A spawn waiting for a slot (or still opening its session) has a job but
 		// no live session yet: hold the message for its run to take on start. An
 		// agent run elsewhere never gets one; its bus receiver takes the message.
@@ -470,7 +524,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			};
 		}
 		const result = await executeSend(
-			{ registry, senderId, sessionFileHint: session.getSessionFile?.() },
+			{ registry, senderId, sessionFileHint },
 			{ to, message: content, progress, remote },
 		);
 		const toLabel = remote ? agentMesh()?.label(pid.address) : undefined;

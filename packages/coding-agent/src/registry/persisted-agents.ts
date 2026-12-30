@@ -95,14 +95,14 @@ async function resolveRootSessionFile(
 	hint?: string | null,
 	storage?: SessionStorage,
 ): Promise<string | undefined> {
-	const main = registry.get(MAIN_AGENT_ID);
-	const mainFile = main && agentTranscriptStorage(main) === storage ? main.sessionFile : undefined;
-	const candidate =
-		typeof hint === "string" && hint.endsWith(".jsonl")
-			? hint
-			: typeof mainFile === "string" && mainFile.endsWith(".jsonl")
-				? mainFile
-				: undefined;
+	// The main session is asked for only without a usable hint: on a subagent worker the lookup crosses to
+	// the main thread.
+	let candidate = typeof hint === "string" && hint.endsWith(".jsonl") ? hint : undefined;
+	if (candidate === undefined) {
+		const main = registry.get(MAIN_AGENT_ID);
+		const mainFile = main && agentTranscriptStorage(main) === storage ? main.sessionFile : undefined;
+		if (typeof mainFile === "string" && mainFile.endsWith(".jsonl")) candidate = mainFile;
+	}
 	if (candidate === undefined) return undefined;
 	let current: string = storage ? candidate : path.resolve(candidate);
 	// The climb is unbounded: a subagent can nest arbitrarily deep (there is no
@@ -113,6 +113,26 @@ async function resolveRootSessionFile(
 		if (parentFile === current || !(await (storage?.exists(parentFile) ?? Bun.file(parentFile).exists())))
 			return current;
 		current = parentFile;
+	}
+}
+
+/**
+ * The root transcript of the session tree `hint` (else the main session) lives in, found by climbing parent
+ * transcripts. It restores nothing, so its cost does not grow with the transcripts in the tree. A fault
+ * degrades to `undefined`, which leaves the caller with in-memory peers.
+ */
+export async function resolveRosterRoot(
+	registry: AgentRegistryApi,
+	hint?: string | null,
+	storage?: SessionStorage,
+): Promise<string | undefined> {
+	try {
+		return await resolveRootSessionFile(registry, hint, customSessionStorage(storage));
+	} catch (error) {
+		logger.warn("Persisted agent roster root resolution failed; using in-memory peers", {
+			error: rosterScanError(error),
+		});
+		return undefined;
 	}
 }
 
@@ -211,15 +231,7 @@ export async function ensurePersistedRoster(
 	storage?: SessionStorage,
 ): Promise<string | undefined> {
 	storage = customSessionStorage(storage);
-	let root: string | undefined;
-	try {
-		root = await resolveRootSessionFile(registry, sessionFileHint, storage);
-	} catch (error) {
-		logger.warn("Persisted agent roster root resolution failed; using in-memory peers", {
-			error: rosterScanError(error),
-		});
-		return undefined;
-	}
+	const root = await resolveRosterRoot(registry, sessionFileHint, storage);
 	if (!root) return undefined;
 
 	const taggedRegistry = registry as RegistryWithPersistedRosterLatches;
