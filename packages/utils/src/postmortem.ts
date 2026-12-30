@@ -58,6 +58,18 @@ let cleanupStage: "idle" | "running" | "complete" = "idle";
 let cleanupPass = 0;
 let activeCleanupReason: Reason | undefined;
 let activeCleanupKeepAlive = false;
+// A real exit that landed while a keep-alive pass runs: its own pass, started once that one ends.
+let exitAfterKeepAlive: Promise<void> | undefined;
+// Whether a real exit that ends the process has started: a signal, a fatal error, the `exit` event, or a quit whose
+// `process.exit` was not refused. A quit that returns (a worker's) or whose `process.exit` throws (a guard refused it)
+// does not count: the process goes on.
+let exitStarted = false;
+// Quits under way, each settling once it ended the process, returned or threw.
+const quitsUnderWay = new Set<Promise<void>>();
+// An exit through `process.exit` that landed while a keep-alive pass runs, with that pass's number: its `exit` event
+// made the pass an exit's, so a callback registered from then on, while it runs, runs at once (see
+// startSkippedExitOnlyCallbacks).
+let exitEventDuringKeepAlive: { pass: number; reason: Reason } | undefined;
 // Promises of callbacks invoked late (registered while a pass runs), joined by
 // the active pass before it settles so `cleanup()`/signal exits await them.
 let activeLatePromises: Promise<void>[] | undefined;
@@ -179,7 +191,10 @@ function invokeCleanup(
  * {@link cleanup}). Such a pass returns the stage to `idle`; registrations stay
  * active for later resources and the eventual real exit. Exit-only callbacks
  * skip keep-alive passes without consuming their registration. An exit-driven
- * pass instead settles to `complete` and stays there.
+ * pass instead settles to `complete` and stays there. A real exit that lands
+ * while a keep-alive pass runs waits for that pass, then runs its own: it does
+ * not join it, since that pass skips the exit-only callbacks. `process.exit`,
+ * whose `exit` event leaves no turn for that pass, starts them at once.
  *
  * Returns a Promise that settles after all cleanups complete or error out.
  */
@@ -189,6 +204,10 @@ function runCleanup(reason: Reason, keepAlive = false): Promise<void> {
 			cleanupStage = "running";
 			break;
 		case "running":
+			if (!keepAlive && activeCleanupKeepAlive) {
+				if (reason === Reason.EXIT) startSkippedExitOnlyCallbacks(reason);
+				return exitAfterKeepAlivePass(reason);
+			}
 			return cleanupPromise ?? Promise.resolve();
 		case "complete":
 			return Promise.resolve();
@@ -268,6 +287,11 @@ function runCleanup(reason: Reason, keepAlive = false): Promise<void> {
 		extended: () => !passDone && openExtensions > 0,
 	};
 	activePassDeadline = passDeadline;
+	// Published before any callback starts: one that raises a fatal error or quits at once (synchronously) finds this
+	// pass, so the exit it starts waits for the pass, and the forced exit counts from that exit's own pass.
+	const passEnded = Promise.withResolvers<void>();
+	const passPromise = passEnded.promise;
+	cleanupPromise = passPromise;
 
 	// Snapshot the pass. Registrations added while a keep-alive cleanup runs are
 	// invoked by register() when appropriate and remain active for later passes.
@@ -327,16 +351,58 @@ function runCleanup(reason: Reason, keepAlive = false): Promise<void> {
 			expireIfDue();
 		}, CLEANUP_DEADLINE_MS),
 	);
-	const passPromise = Promise.race([cleanupSettled, deadline.promise]).finally(() => {
+	void Promise.race([cleanupSettled, deadline.promise]).finally(() => {
 		passDone = true;
 		for (const timer of deadlineTimers) clearTimeout(timer);
 		if (activePassDeadline === passDeadline) activePassDeadline = undefined;
 		// A re-armed pass must drop only its own settled promise; an older
 		// deadline-limited pass may finish after a newer one has already started.
 		if (keepAlive && cleanupPass === pass && cleanupPromise === passPromise) cleanupPromise = undefined;
+		passEnded.resolve();
 	});
-	cleanupPromise = passPromise;
-	return cleanupPromise;
+	return passPromise;
+}
+
+/** {@link runCleanup} for a real exit that ends the process (a signal, a fatal error, the `exit` event). */
+function runExitCleanup(reason: Reason): Promise<void> {
+	exitStarted = true;
+	return runCleanup(reason);
+}
+
+/**
+ * The pass of a real exit that landed while a keep-alive pass runs, started once that pass ends, as if the exit had
+ * come after it. Repeated exits share it.
+ */
+function exitAfterKeepAlivePass(reason: Reason): Promise<void> {
+	exitAfterKeepAlive ??= (cleanupPromise ?? Promise.resolve()).then(() => {
+		exitAfterKeepAlive = undefined;
+		return runCleanup(reason);
+	});
+	return exitAfterKeepAlive;
+}
+
+/**
+ * Start at once the exit-only callbacks the running keep-alive pass skipped, for `process.exit`: its `exit` event ends
+ * the process before the exit's own pass could start. As for an exit from idle, `afterOthers` callbacks do not start:
+ * they wait for the others to settle, which nothing waits for any more. Marked as invoked by that pass. From here on
+ * the keep-alive pass counts as the exit's: a callback registered now (by one started here) runs at once, as in an
+ * exit's own pass.
+ */
+function startSkippedExitOnlyCallbacks(reason: Reason): void {
+	exitEventDuringKeepAlive = { pass: cleanupPass, reason };
+	const exitPass = cleanupPass + 1;
+	for (const registration of callbackList.toReversed()) {
+		if (!registration.exitOnly || registration.afterOthers) continue;
+		try {
+			void invokeCleanup(registration, reason, false, exitPass)?.catch(error => {
+				const err = toError(error);
+				logger.error("Cleanup callback failed", { err, id: registration.id, stack: err.stack });
+			});
+		} catch (error) {
+			const err = toError(error);
+			logger.error("Cleanup callback failed", { err, id: registration.id, stack: err.stack });
+		}
+	}
 }
 
 // CLI-owned main threads handle signals and fatal errors; workers handle exit only.
@@ -738,16 +804,26 @@ async function exitAfterFatal(output: string, logMessage: string, err: Error, re
 		exitProcess(1);
 	};
 	let forcedExit = setTimeout(forceExit, CLEANUP_DEADLINE_MS);
+	// An exit that lands during a keep-alive pass starts its own pass once that one ends (bounded by its own
+	// deadline): the forced exit backs up the exit's pass, so it counts again from that pass's start.
+	const keepAlivePass = cleanupStage === "running" && activeCleanupKeepAlive ? cleanupPromise : undefined;
+	let exited = false;
+	void keepAlivePass?.then(() => {
+		if (exited) return;
+		clearTimeout(forcedExit);
+		forcedExit = setTimeout(forceExit, CLEANUP_DEADLINE_MS);
+	});
 	try {
 		// Cleanup callbacks are invoked synchronously before runCleanup returns its
 		// completion promise. TUI owners therefore hand the cursor back before the
 		// fatal report is written, while slower resource cleanup continues afterward.
-		const cleanup = runCleanup(reason);
+		const cleanup = runExitCleanup(reason);
 		writeTerminalReport(output);
 		logger.error(logMessage, { err });
 		await cleanup;
 		writeRecoveryHints(hintProviders);
 	} finally {
+		exited = true;
 		clearTimeout(forcedExit);
 		exitProcess(1);
 	}
@@ -778,7 +854,7 @@ export async function fatal(error: unknown): Promise<never> {
 // Exit-time cleanup is safe in any host: it neither delays nor triggers an exit. Signal and fatal
 // handlers change the process lifecycle, so only {@link installProcessHandlers} adds them.
 process.on("exit", () => {
-	void runCleanup(Reason.EXIT); // fire and forget (exit imminent)
+	void runExitCleanup(Reason.EXIT); // fire and forget (exit imminent)
 });
 
 let processHandlersInstalled = false;
@@ -793,7 +869,7 @@ let processHandlersInstalled = false;
  */
 async function exitAfterSignal(reason: Reason, heading: string, exitCode: number): Promise<never> {
 	const hintProviders = [...fatalRecoveryHintProviders];
-	await runCleanup(reason);
+	await runExitCleanup(reason);
 	if (!terminalDeclaredDead) writeRecoveryHints(hintProviders, heading);
 	exitProcess(exitCode);
 }
@@ -808,7 +884,7 @@ export function installProcessHandlers(): void {
 
 	process
 		.on("SIGINT", async () => {
-			await runCleanup(Reason.SIGINT);
+			await runExitCleanup(Reason.SIGINT);
 			exitProcess(130); // 128 + SIGINT (2)
 		})
 		.on("SIGUSR1", async () => {
@@ -997,8 +1073,9 @@ export function register(
 		return cancel;
 	}
 
-	const reason = activeCleanupReason ?? Reason.MANUAL;
-	if (cleanupStage === "running" && activeCleanupKeepAlive) {
+	const exitEvent = exitEventDuringKeepAlive?.pass === cleanupPass ? exitEventDuringKeepAlive : undefined;
+	const reason = exitEvent?.reason ?? activeCleanupReason ?? Reason.MANUAL;
+	if (cleanupStage === "running" && activeCleanupKeepAlive && !exitEvent) {
 		// The current pass already snapshotted its callbacks. Keep the new owner
 		// registered for future passes; normal callbacks also join this pass now.
 		callbackList.push(registration);
@@ -1017,9 +1094,18 @@ export function register(
  * Runs all cleanup callbacks without exiting, then re-arms the system so
  * resources opened afterwards are still cleaned at the eventual real exit.
  * Use this in workers or when you need to clean up but continue execution.
+ *
+ * Once a real exit that ends the process has started, also one that lands while
+ * this pass runs, the returned promise never settles: the process is ending, and
+ * the caller must not go on as if it kept running (an interactive restart would
+ * replace the process image while the exit's own pass still runs). A quit under
+ * way is waited for first: it ends the process, or it does not (a worker's quit
+ * returns, a refused `process.exit` throws), and then this returns.
  */
-export function cleanup(): Promise<void> {
-	return runCleanup(Reason.MANUAL, true);
+export async function cleanup(): Promise<void> {
+	await runCleanup(Reason.MANUAL, true);
+	while (!exitStarted && quitsUnderWay.size > 0) await Promise.all(quitsUnderWay);
+	if (exitStarted) await new Promise<never>(() => {});
 }
 
 /** Controls how manual process shutdown handles terminal output. */
@@ -1040,7 +1126,17 @@ export async function drainStdout(): Promise<void> {
 	await Promise.race([promise, Bun.sleep(5000)]);
 }
 
-async function runQuit(code: number, exitMode: "guarded" | "native", options: QuitOptions = {}): Promise<void> {
+function runQuit(code: number, exitMode: "guarded" | "native", options: QuitOptions = {}): Promise<void> {
+	const quitting = quitAfterCleanup(code, exitMode, options);
+	const settled: Promise<void> = quitting.then(
+		() => void quitsUnderWay.delete(settled),
+		() => void quitsUnderWay.delete(settled),
+	);
+	quitsUnderWay.add(settled);
+	return quitting;
+}
+
+async function quitAfterCleanup(code: number, exitMode: "guarded" | "native", options: QuitOptions): Promise<void> {
 	await runCleanup(Reason.MANUAL);
 
 	if (!Bun.isMainThread) {
@@ -1053,10 +1149,14 @@ async function runQuit(code: number, exitMode: "guarded" | "native", options: Qu
 
 	switch (exitMode) {
 		case "guarded":
-			return process.exit(code);
+			// A guard can refuse the exit by throwing (the extension-load guard): the process then goes on.
+			process.exit(code);
+			break;
 		case "native":
-			return exitProcess(code);
+			exitProcess(code);
+			break;
 	}
+	exitStarted = true;
 }
 
 /**
