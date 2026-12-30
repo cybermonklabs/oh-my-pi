@@ -454,6 +454,11 @@ re-exported by `session/messages.ts`): non-object payloads are coerced to string
 content under the default custom type, missing `customType`/`attribution` fields
 are defaulted, and invalid content collapses to an empty string.
 
+Set `tag` on the payload to match the message later. It is recorded on the
+message, so it appears on its `message_start`/`message_end` events and on its
+`custom_message` entry, and `ctx.withdrawQueued([tag])` takes the message back
+while it waits. Older versions of omp drop the field.
+
 Set `excludeFromContext: true` on the payload for a row that is drawn and saved
 but never sent to the model, like a `!!` bash run: per-turn stats or status
 lines. The flag is persisted on the `custom_message` entry, so the row stays out
@@ -485,10 +490,11 @@ Handlers and tool `execute` receive `ctx` with:
 - `pendingWork()` reports whether the session has an active turn or continuation or a job result still waiting to be delivered (`turnRunning`), how many background jobs are running (`backgroundJobs`), and the earliest `ctx.setTimeout` or `ctx.setInterval` deadline as an ISO 8601 timestamp (or `null`). The top-level session, which owns the async job manager, counts every agent's running jobs and pending job results, its subagents' included; a subagent's session counts only its own. It does not inspect raw JavaScript timers.
 - `compact(instructionsOrOptions?)`: accepts summary focus text or `CompactOptions`, including one-off `mode: "soft" | "remote" | "snapcompact"`, `onComplete`, `onError`, `suppressContinuation`, and `origin`. Pass `origin: "outside"` only when the compaction relays a person's request. An extension's own compaction leaves it unset
 - `isIdle()`, `hasPendingMessages()`, `abort()`
-- `withdrawQueued(tags, options?)` (optional): synchronously removes matching tagged input and its hidden companions from queues. It returns `{ withdrawn, taken }`. Each removed input includes its tag, queue, state, message, and companions (`admitting` entries have no message).
+- `withdrawQueued(tags, options?)` (optional): synchronously removes matching tagged input (from `pi.sendUserInput` or `pi.sendMessage`) and its hidden companions from queues. It returns `{ withdrawn, taken }`. Each removed input includes its tag, queue, state, message, and companions (`admitting` entries have no message).
    - `taken` lists matching tags held by a run but not withdrawn. To also withdraw eligible input that a run took from a queue, pass `{ forInterrupt: true }` and call `ctx.abort()` in the same synchronous turn.
    - Live steering is `dequeued` if withdrawn before the socket sends it. Once sent, its tag is in `taken` with either option, even before the provider acknowledges it. An abort handles it as usual.
    - An input that starts its own run, such as a prompt to an idle session or an opening aside wake, is never withdrawn. Its tag is in `taken` with either option until the run begins emitting the input's message events or ends. An abort stops that run as usual.
+   - A `pi.sendMessage` card is `admitting` from the send until it enters a queue, joins the transcript or its own run starts: while startup or a plugin reload holds it, while its images or its turn are prepared, and while it waits for a compaction. So a card sent to an idle session can be withdrawn too, until its run starts; from then on its tag is in `taken`, as for any input that starts its own run. The `nextTurn` queue holds cards sent with `deliverAs: "nextTurn"` and cards an ACP client's session keeps for the client's next turn. A card sent with `triggerTurn` during a run waits there for a turn of its own and can be withdrawn until that turn's run starts; other messages that waited for the same turn stay queued, and get the turn if one of them asked for it and no abort follows. While another prompt holds a card its tag is in `taken` with either option; if that prompt ends before its run starts, the card is back in the queue and can be withdrawn. A card sent with `excludeFromContext` is never withdrawn.
    - Withdrawal does not delete transcript entries or record the withdrawn input. It may append model and effort entries to restore the requested model of an auto-prewalk switch that a dequeued input caused; the serving route follows it between runs, as for any selection. That rollback restores the model's inherited prompt-cache key unless a later selection took ownership.
    - Withdrawal prevents further preparation requests for the withdrawn input. It does not undo a request or local command that already started, or authorize model agents. No input, withdrawn or not, ends a model-call hold or a route's cooldown. Prompt text that enters a queue after an input hook or a local command can also be withdrawn.
    - If a tagged skill starts reading its file while idle, it can be withdrawn during the read when another run is active or preparing. A pending local command or a canceled setup does not count as a run.

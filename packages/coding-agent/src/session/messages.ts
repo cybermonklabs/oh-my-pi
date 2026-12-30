@@ -48,6 +48,7 @@ export {
 	resolveAbortLabel,
 	isCustomMessageContent,
 	normalizeCustomMessagePayload,
+	withdrawalTagOf,
 	type BashExecutionMessage,
 	type PythonExecutionMessage,
 	type CustomMessage,

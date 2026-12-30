@@ -1082,6 +1082,145 @@ describe("pi.sendUserInput", () => {
 		}
 	});
 
+	it("leaves no picture file under local:// for a pi.sendMessage card a Stop withdraws from a run", async () => {
+		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-withdraw-card-picture-"));
+		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!bundled) throw new Error("Expected the bundled vision test model");
+		const sessionManager = SessionManager.create(tempDir, path.join(tempDir, "sessions"), new FileSessionStorage());
+		const description = "description for the withdrawn card's picture";
+		const streaming = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const prepared = Promise.withResolvers<string>();
+		const release = Promise.withResolvers<void>();
+		const { api, session, manager, mock } = await start({
+			model: { ...bundled, input: ["text"] },
+			sessionManager,
+			transformProviderContext: async context => {
+				if (context.messages.some(message => messageText(message).includes(TARGET))) {
+					prepared.resolve(JSON.stringify(context.messages));
+					await release.promise;
+				}
+				return context;
+			},
+			responses: [
+				async () => {
+					streaming.resolve();
+					await finish.promise;
+					return { content: ["opening answer"] };
+				},
+			],
+		});
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: () =>
+				streamedAnswer(1, { type: "text", text: "" }, [{ type: "text_delta", text: description }], "end_turn"),
+		});
+		const list = spyOn(modelRegistry, "getAvailable").mockReturnValue([{ ...bundled, baseUrl: server.url.origin }]);
+		const getApiKey = spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
+		const resolver = spyOn(modelRegistry, "resolver").mockImplementation(() => async () => "test-key");
+		let running: Promise<SendUserInputResult> | undefined;
+		let stopping: Promise<void> | undefined;
+		try {
+			running = api.sendUserInput("open a turn before the card arrives");
+			await waitForPhase(streaming.promise, running, "the opening request");
+			await api.sendMessage(
+				{
+					customType: "bridge-card",
+					content: [
+						{ type: "text", text: TARGET },
+						{ type: "image", mimeType: "image/png", data: ONE_PIXEL_PNG },
+					],
+					display: true,
+					tag: TAG,
+				},
+				{ deliverAs: "aside", triggerTurn: true },
+			);
+			finish.resolve();
+			const request = await withTimeout(
+				waitForPhase(prepared.promise, running, "the card's request"),
+				2_000,
+				"the card's picture was not described",
+			);
+			expect(request).toContain(description);
+			const result = session.withdrawQueued([TAG], { forInterrupt: true });
+			stopping = session.abort({ reason: USER_INTERRUPT_LABEL });
+			release.resolve();
+			await running;
+			await stopping;
+			await session.waitForIdle();
+			const root = resolveLocalRoot({
+				getArtifactsDir: () => manager.getArtifactsDir(),
+				getSessionId: () => manager.getSessionId(),
+			});
+			const files = await fs.readdir(root).catch((error: unknown) => {
+				if (!isRecord(error) || error.code !== "ENOENT") throw error;
+				return [] as string[];
+			});
+			expect(files).toEqual([]);
+			expect(persistedTranscript(manager).map(item => item.tag)).not.toContain(TAG);
+			expect(mock.calls).toHaveLength(1);
+			expect(result).toEqual({
+				withdrawn: [expect.objectContaining({ tag: TAG, queue: "aside", state: "drained" })],
+				taken: [],
+			});
+		} finally {
+			finish.resolve();
+			release.resolve();
+			await Promise.allSettled([running, stopping]);
+			server.stop(true);
+			resolver.mockRestore();
+			getApiKey.mockRestore();
+			list.mockRestore();
+		}
+	});
+
+	it("C16: a card a Stop withdraws while a plugin reload holds it is never sent, and the cards beside it are sent once", async () => {
+		const { api, session, manager, mock, started } = await start();
+		const reloading = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		api.on("resources_discover", async () => {
+			reloading.resolve();
+			await release.promise;
+		});
+		const reload = api.sendUserInput("/reload-plugins");
+		try {
+			await waitForPhase(reloading.promise, reload, "its discovery round held the cards");
+			for (const [content, tag] of [
+				[TARGET, TAG],
+				[OTHER, OTHER_TAG],
+				[TYPED, undefined],
+			] as const) {
+				await api.sendMessage(
+					{ customType: "bridge-card", content, display: true, tag },
+					{ deliverAs: "aside", triggerTurn: true },
+				);
+			}
+			const result = session.withdrawQueued([TAG], { forInterrupt: true });
+			await session.abort({ reason: USER_INTERRUPT_LABEL });
+			release.resolve();
+			await reload;
+			await session.extensionRunner?.sends.drain();
+			await session.waitForIdle();
+
+			const requests = mock.calls.map(call => JSON.stringify(call.context.messages));
+			expect(requests.filter(request => request.includes(TARGET))).toEqual([]);
+			expect([OTHER, TYPED].map(text => (requests.at(-1) ?? "").split(text).length - 1)).toEqual([1, 1]);
+			expect(persistedTranscript(manager).filter(({ text }) => [TARGET, OTHER, TYPED].includes(text))).toEqual([
+				{ text: OTHER, tag: OTHER_TAG },
+				{ text: TYPED, tag: undefined },
+			]);
+			expect(started.map(tagOf)).not.toContain(TAG);
+			expect(result).toEqual({
+				withdrawn: [{ tag: TAG, queue: "aside", state: "admitting", companions: [] }],
+				taken: [],
+			});
+		} finally {
+			release.resolve();
+			await reload;
+		}
+	});
+
 	it("omits an attachment notice when a queued input cannot publish the file", async () => {
 		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-queued-attachment-"));
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");

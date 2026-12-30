@@ -10,6 +10,7 @@ import * as path from "node:path";
 import { toError } from "@oh-my-pi/pi-utils";
 import { runExtensionCompact, runExtensionSetModel } from "../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../extensibility/extensions/get-commands-handler";
+import { sendSessionMessage } from "../extensibility/extensions/send-message-handler";
 import { sendSessionUserInput } from "../extensibility/extensions/send-user-input-handler";
 import type {
 	ExtensionActions,
@@ -372,7 +373,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 		{
 			sendMessage: (message, sendOptions) => {
 				const held = runner.sends.holding;
-				const sendTask = runner.sends.dispatch(() => session.sendCustomMessage(message, sendOptions));
+				const sendTask = sendSessionMessage(session, runner.sends, message, sendOptions);
 				trackExtensionSend?.(sendTask);
 				if (sendOptions?.triggerTurn || sendOptions?.deliverAs === "aside") {
 					// sendCustomMessage resolves `false` for outcomes that provably start no turn

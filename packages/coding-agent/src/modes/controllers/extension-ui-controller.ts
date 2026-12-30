@@ -46,6 +46,7 @@ import { getSessionSlashCommands } from "../../extensibility/extensions/get-comm
 import { extensionLinkClicksAvailable } from "../../extensibility/extensions/link-clicks";
 import type { ExtensionHostUIContext } from "../../extensibility/extensions/runner";
 import type { ExtensionUiHost } from "../../extensibility/extensions/render-types";
+import { sendSessionMessage } from "../../extensibility/extensions/send-message-handler";
 import { sendSessionUserInput } from "../../extensibility/extensions/send-user-input-handler";
 import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
 import { cfgToolsApprovalKeys } from "../../tools/settings";
@@ -1846,8 +1847,9 @@ export class ExtensionUiController {
 		if (startsTurn && this.#rejectGuestExtensionTurn()) return;
 		const wasStreaming = this.ctx.session.isStreaming;
 		const messageCountBefore = this.ctx.session.messages.length;
-		const held = this.ctx.session.extensionRunner?.sends?.holding === true;
-		const task = this.#dispatchExtensionSend(() => this.ctx.session.sendCustomMessage(normalized, options));
+		const sends = this.ctx.session.extensionRunner?.sends;
+		const held = sends?.holding === true;
+		const task = sendSessionMessage(this.ctx.session, sends, normalized, options);
 		task
 			.then(() => {
 				// `deliverAs: "nextTurn"` without a trigger is the one idle arm that appends
