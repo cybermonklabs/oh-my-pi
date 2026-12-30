@@ -6,7 +6,8 @@ import { findPersistedRecall, persistRecall } from "../memory-backend/recall-ent
 import type { MemoryPromptPreparation } from "../memory-backend/types";
 import type { AgentSession } from "../session/agent-session";
 import { type BankScope, ensureBankExists, type HindsightBankSet } from "./bank";
-import type { HindsightClientApi, MentalModelSummary, RetainResponse } from "./client";
+import type { HindsightClientApi, MentalModelSummary, RecallOptions, RecallResponse, RetainResponse } from "./client";
+import { HindsightAppendRetainer, type RetainTextMask } from "./append-retain";
 import type { HindsightConfig } from "./config";
 import {
 	composeRecallQuery,
@@ -14,8 +15,10 @@ import {
 	HINDSIGHT_RECALL_MAX_QUERY_TOKENS,
 	type HindsightMessage,
 	prepareRetentionTranscript,
+	recallIncludeOptions,
 	sliceLastTurnsByUserBoundary,
 	truncateRecallQuery,
+	withRecallReferences,
 } from "./content";
 import {
 	ensureMentalModels,
@@ -85,6 +88,11 @@ export interface HindsightSessionStateOptions {
 	config: HindsightConfig;
 	session: AgentSession;
 	banksSet: HindsightBankSet;
+	/**
+	 * The mask the session store applies now, or null while it masks nothing. Each transcript retain
+	 * sends its text masked with it. Unset: the text goes as the session holds it.
+	 */
+	storeMask?: () => RetainTextMask | null;
 	lastRetainedTurn?: number;
 	hasRecalledForFirstTurn?: boolean;
 	/**
@@ -481,6 +489,10 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	/** Alias states delegate persistence config to a primary parent state. */
 	aliasOf?: HindsightSessionStateApi;
 	readonly retainQueue: HindsightRetainQueue;
+	/** The `append` mode's retains ({@link HindsightAppendRetainer}). */
+	readonly #appendRetainer: HindsightAppendRetainer;
+	/** See {@link HindsightSessionStateOptions.storeMask}. */
+	readonly storeMask: () => RetainTextMask | null;
 
 	constructor(options: HindsightSessionStateOptions) {
 		this.sessionId = options.sessionId;
@@ -499,6 +511,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.hasRecalledForFirstTurn = options.hasRecalledForFirstTurn ?? false;
 		this.aliasOf = options.aliasOf;
 		this.retainQueue = new HindsightRetainQueue(this, options.agentDir ?? getAgentDir());
+		this.storeMask = options.storeMask ?? (() => null);
+		this.#appendRetainer = new HindsightAppendRetainer(this, kind => void this.#requestRetain(kind));
 		this.#turnsAtTrackingStart = this.#currentUserTurns();
 	}
 
@@ -561,7 +575,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	async recallForContext(query: string, signal?: AbortSignal): Promise<RecallOutcome> {
 		const generation = this.#recallGeneration;
 		try {
-			const response = await this.client.recall(this.bankId, query, {
+			const response = await this.#recall(query, {
 				budget: this.config.recallBudget,
 				maxTokens: this.config.recallMaxTokens,
 				types: this.config.recallTypes.length > 0 ? this.config.recallTypes : undefined,
@@ -600,6 +614,17 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		if (!trimmed) return undefined;
 		const parsed = new Date(trimmed);
 		return Number.isNaN(parsed.getTime()) ? undefined : parsed;
+	}
+
+	/**
+	 * A recall of this state's bank that, with `hindsight.recallReferenceKeys`, asks for the source
+	 * facts and gives each memory its reference ({@link withRecallReferences}).
+	 */
+	async #recall(query: string, options: RecallOptions): Promise<RecallResponse> {
+		const keys = this.config.recallReferenceKeys;
+		const include = recallIncludeOptions(keys);
+		const response = await this.client.recall(this.bankId, query, include ? { ...options, include } : options);
+		return withRecallReferences(response, keys);
 	}
 
 	/**
@@ -663,6 +688,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			if (!windowTranscript) return;
 			transcript = windowTranscript;
 		}
+		// The bank, and the outbox copy, hold no value the session store masks; the cache keeps the text as read.
+		transcript = this.storeMask()?.maskText(transcript) ?? transcript;
 
 		const { conversationTags } = this.config;
 		const tags = conversationTags.length
@@ -782,6 +809,16 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			kind === "remaining" ? Math.max(this.lastRetainedTurn, this.#turnsAtTrackingStart) : this.lastRetainedTurn;
 		const newTurns = userTurns - retainedThrough;
 		if (newTurns < (kind === "remaining" ? 1 : this.config.retainEveryNTurns)) return;
+		if (this.config.retainMode === "append") {
+			const everyNTurns = kind === "remaining" ? 1 : this.config.retainEveryNTurns;
+			const through = await this.#appendRetainer.retain(
+				kind,
+				{ lastUserTurn: retainedThrough, everyNTurns },
+				signal,
+			);
+			if (through !== undefined) this.lastRetainedTurn = through;
+			return;
+		}
 		const messages = extractMessages(entries, start);
 		if (messages.length === 0) return;
 
@@ -836,6 +873,11 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	}
 
 	async #forceRetain(): Promise<void> {
+		if (this.config.retainMode === "append") {
+			const through = await this.#appendRetainer.retain("forced", undefined);
+			if (through !== undefined) this.lastRetainedTurn = through;
+			return;
+		}
 		const manager = this.session.sessionManager;
 		const entries = manager.getEntries();
 		const messages = extractMessages(entries, retentionStart(entries, manager.getHeader?.()));
@@ -1115,6 +1157,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.unsubscribe?.();
 		this.unsubscribe = undefined;
 		this.retainQueue.dispose();
+		this.#appendRetainer.dispose();
 	}
 
 	async #proposeHeadRefreshAfter(

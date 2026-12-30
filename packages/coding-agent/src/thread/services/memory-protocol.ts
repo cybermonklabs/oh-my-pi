@@ -14,6 +14,7 @@ import type {
 	CreateMentalModelResponse,
 	DocumentResponse,
 	GetMentalModelOptions,
+	HindsightBankConfig,
 	HindsightClientApi,
 	HindsightRequestOptions,
 	ListDocumentsOptions,
@@ -87,6 +88,7 @@ export type HindsightClientProtocol = {
 	refreshMentalModel: RpcMethod<[bankId: string, mentalModelId: string], RefreshMentalModelResponse>;
 	deleteMentalModel: RpcMethod<[bankId: string, mentalModelId: string], boolean>;
 	getMentalModelHistory: RpcMethod<[bankId: string, mentalModelId: string], MentalModelHistoryEntry[]>;
+	getBankConfig: RpcMethod<[bankId: string], HindsightBankConfig>;
 };
 
 /** A parent Hindsight state's fields (read live, synchronously) and its confirmed-bank set (`banks.*`). */

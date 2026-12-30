@@ -1,7 +1,7 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { pluralize, prompt, untilAborted } from "@oh-my-pi/pi-utils";
-import { formatCurrentTime, formatMemories } from "../hindsight/content";
+import { formatCurrentTime, formatMemories, recallIncludeOptions, withRecallReferences } from "../hindsight/content";
 import recallDescription from "../prompts/tools/recall.md" with { type: "text" };
 import type { ToolSession } from ".";
 import { cfgMemoryBackend } from "../memory-backend/settings";
@@ -53,14 +53,16 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 		}
 		const state = requireHindsight(this.session);
 		return logFailure("recall", { bankId: state.bankId }, async () => {
-			const response = await state.client.recall(state.bankId, query, {
+			const keys = state.config.recallReferenceKeys;
+			const answer = await state.client.recall(state.bankId, query, {
 				budget: state.config.recallBudget,
 				maxTokens: state.config.recallMaxTokens,
 				types: state.config.recallTypes.length > 0 ? state.config.recallTypes : undefined,
 				tags: state.recallTags,
 				tagsMatch: state.recallTagsMatch,
+				include: recallIncludeOptions(keys),
 			});
-			const results = response.results ?? [];
+			const results = withRecallReferences(answer, keys).results ?? [];
 			if (results.length === 0) return undefined;
 			return { count: results.length, formatted: formatMemories(results) };
 		});
