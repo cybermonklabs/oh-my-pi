@@ -592,10 +592,13 @@ interface DialectQueries {
 	 * SQLite only: a page of the `'r'` parts of {@link readCover}, the session's bytes from `@from` up to `@end`, each
 	 * cut from the part that holds them: one row per part that starts from `@first` (the part that holds `@from`)
 	 * up to `@end`, in `start_offset` order, with the part's bytes in that range as a blob (`content`). A page whose
-	 * range spans at most {@link PAGE_SPAN_BYTES} returns at most that many bytes, whatever length its parts have: a
-	 * part longer than a page comes back in slices over the pages its bytes span. Every row says the path it is
-	 * stored under (`path`, {@link PathRow}). Undefined on PostgreSQL and MySQL, whose `readCover` answers with
-	 * digests alone.
+	 * range spans at most {@link PAGE_SPAN_BYTES} returns at most that many bytes of the session, whatever length its
+	 * parts have: a part longer than a page comes back in slices over the pages its bytes span. Every row says the
+	 * path it is stored under (`path`, {@link PathRow}). The page stops at `@most` bytes in all
+	 * ({@link COVER_PAGE_BYTES}): it holds the rows up to the last one whose bytes, path and start, with those of
+	 * the rows before it, stay within that bound, so a page that spans many parts of a long path stops sooner than
+	 * `@end`, and the next page starts where it stopped. Undefined on PostgreSQL and MySQL, whose `readCover`
+	 * answers with digests alone.
 	 */
 	readCoverParts: Statement | undefined;
 	/**
@@ -1848,6 +1851,23 @@ const FIRST_PAGE_SPAN_BYTES = 1024 * 1024;
  * pages its bytes span.
  */
 const PAGE_SPAN_BYTES = 12 * 1024 * 1024;
+/**
+ * Most bytes one statement of the SQLite cover check's pages
+ * (`DialectQueries.readCoverParts`) returns, every column of every row
+ * counted: {@link PAGE_SPAN_BYTES} of the session, and 4 KiB for what each
+ * row says beside its bytes, the path it is stored under (its UTF-8 bytes)
+ * and its start ({@link ROW_INTEGER_BYTES}). A page whose rows would return
+ * more stops at the row before the one that would pass this bound, and the
+ * next page starts where it stopped, so the bound holds whatever length the
+ * path has and however many parts a page spans.
+ */
+const COVER_PAGE_BYTES = PAGE_SPAN_BYTES + 4 * 1024;
+/**
+ * Bytes an integer column of a row counts for in {@link COVER_PAGE_BYTES}:
+ * the most a 64-bit integer takes as decimal text (a sign and 19 digits),
+ * which a driver may answer it as.
+ */
+const ROW_INTEGER_BYTES = 20;
 /**
  * Characters MySQL's `path` columns hold (`VARCHAR(512)` in both tables).
  * PostgreSQL and SQLite store `path` as `TEXT`, with no such limit.
@@ -3609,9 +3629,15 @@ function buildQueries(
 		readCoverParts:
 			adapter === "sqlite"
 				? sql(
-						`SELECT start_offset, substr(${contentBytes}, max(@from - start_offset, 0) + 1, ` +
+						// The parts of the range up to the last one whose bytes, path and start, with those of the parts
+						// before it, stay within `@most` (COVER_PAGE_BYTES): a running sum, so a page is a prefix of them.
+						"SELECT start_offset, content, path FROM (SELECT start_offset, content, path, " +
+							`sum(coalesce(length(content), 0) + ${byteLengthOf("path")} + ${ROW_INTEGER_BYTES}) ` +
+							"OVER (ORDER BY start_offset ROWS UNBOUNDED PRECEDING) AS page_bytes FROM (" +
+							`SELECT start_offset, substr(${contentBytes}, max(@from - start_offset, 0) + 1, ` +
 							`@end - max(@from, start_offset)) AS content, path FROM ${parts} WHERE path = @path ` +
-							"AND start_offset >= @first AND start_offset < @end ORDER BY start_offset",
+							"AND start_offset >= @first AND start_offset < @end)) WHERE page_bytes <= @most " +
+							"ORDER BY start_offset",
 					)
 				: undefined,
 		readParts: sql(pageOfParts),
@@ -10155,9 +10181,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * digests here as a read digests what it fetched ({@link partDigest}). SQLite reads the parts in pages of
 	 * `DialectQueries.readCoverParts`, after that statement and in one read transaction with it (a deferred `BEGIN`,
 	 * {@link #sqliteTransaction}), so every page reads the state the statement read, as one statement does. Each
-	 * page is the next {@link PAGE_SPAN_BYTES} of the session from where the last one stopped, cut from the parts
-	 * that hold them, so no page returns more than that many bytes whatever length a part has (a line appended
-	 * alone is one part of its own length): a longer part comes back in slices, which go to one digest of it whole.
+	 * page is at most the next {@link PAGE_SPAN_BYTES} of the session from where the last one stopped, cut from the
+	 * parts that hold them, so no page returns more than that many bytes of the session whatever length a part has
+	 * (a line appended alone is one part of its own length): a longer part comes back in slices, which go to one
+	 * digest of it whole. No page returns more than {@link COVER_PAGE_BYTES} in all, the paths and starts of its
+	 * rows counted: a page stops at the row before the one that would pass that bound, and the next one starts
+	 * where it stopped.
 	 */
 	async readCover(
 		path: string,
@@ -10201,9 +10230,22 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				const close = (): void => {
 					if (part) items.push({ kind: "r", at: part.at, digest: part.digest.digest("hex") });
 				};
-				for (let from = first; from < size; from += PAGE_SPAN_BYTES) {
-					const end = Math.min(from + PAGE_SPAN_BYTES, size);
-					const slices = (await this.#readOne("readCover", pages, { path, first, from, end })) as CoverSliceRow[];
+				// A page spans at most PAGE_SPAN_BYTES of the session, and less where the path is long, so that its first
+				// row, a slice of that span with its path and start, stays within COVER_PAGE_BYTES on its own.
+				const span = Math.min(PAGE_SPAN_BYTES, COVER_PAGE_BYTES - Buffer.byteLength(path) - ROW_INTEGER_BYTES);
+				if (span < 1) {
+					throw new StoreError(
+						`SqlSessionStorage: a path of ${Buffer.byteLength(path)} bytes leaves no room for the session's ` +
+							`bytes in a cover page of ${COVER_PAGE_BYTES} bytes`,
+					);
+				}
+				for (let from = first; from < size;) {
+					const end = Math.min(from + span, size);
+					const values = { path, first, from, end, most: COVER_PAGE_BYTES };
+					const slices = (await this.#readOne("readCover", pages, values)) as CoverSliceRow[];
+					// Where the page's last slice stopped, and where its part starts.
+					let stop = end;
+					let lastAt = first;
 					for (const slice of slices) {
 						rowOfPath(slice.path, path, "readCoverParts.path");
 						const at = rowCount(slice.start_offset, "readCoverParts.start_offset");
@@ -10212,7 +10254,18 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 							part = { at, digest: partHasher(at) };
 							first = at;
 						}
-						part.digest.update(slice.content ?? new Uint8Array(0));
+						const bytes = slice.content ?? new Uint8Array(0);
+						part.digest.update(bytes);
+						lastAt = at;
+						stop = Math.max(from, at) + bytes.byteLength;
+					}
+					// A page that stopped short of `end`, at its byte bound or where its parts end, cut no part: its last
+					// part ended where its last slice stopped. The next page starts there, from the first part after it.
+					if (slices.length > 0 && stop < end) {
+						from = stop;
+						first = Math.max(stop, lastAt + 1);
+					} else {
+						from = end;
 					}
 				}
 				close();

@@ -75,7 +75,9 @@ const digestOf = (at: number, text: string) =>
 const CHUNKS_START = (query: string) => query.startsWith("SELECT 0 AS lead_at, byte_len, ");
 const CHUNKS_PAGE = (query: string) => /^SELECT start_offset, .+? AS len, /.test(query);
 const COVER = (query: string) => query.startsWith("SELECT 's' AS k, ");
-const COVER_PAGE = (query: string) => /^SELECT start_offset, substr\(/.test(query) && !CHUNKS_PAGE(query);
+// SQLite's cover page, also as one that stops at its byte bound (the slices of its parts within a running sum).
+const COVER_PAGE = (query: string) =>
+	/^SELECT start_offset, (substr\(|content, path FROM \(SELECT )/.test(query) && !CHUNKS_PAGE(query);
 
 const outcome = <T>(run: Promise<T>) =>
 	run.then(

@@ -5,6 +5,9 @@
  * - No statement of it returns more than 12 MiB of the session, whatever length a part has. A line appended alone is
  *   one part of its own length; SQLite, whose client digests the parts, reads one that runs past a page's end, or is
  *   longer than a page, in slices. PostgreSQL and MySQL answer with the server's digests alone.
+ * - No page of SQLite's check returns more than 12 MiB and 4 KiB in all, every column of every row counted (its
+ *   bytes, the path it is stored under and its start), whatever length the path has and however many parts the page
+ *   spans: a page stops at that bound, and the next one starts where it stopped.
  * - The digest of a part SQLite reads in slices is the one a chunked read computes of the whole part, also where a
  *   slice ends inside a character or inside bytes that are not UTF-8, so the check holds for the read that covered
  *   the session while the store holds what that read read.
@@ -101,22 +104,71 @@ async function storedParts(db: LeaseDb, file: string): Promise<Array<{ at: numbe
 }
 
 /**
+ * The most bytes one answer among `rows` returns, every column of every row counted: a string's UTF-8 bytes, a
+ * buffer's bytes, and an integer as the most it takes as decimal text (20 bytes, a sign and 19 digits), which a
+ * driver may answer it as. A query of several statements answers one result each.
+ */
+function answerBytes(rows: SqlSessionStorageResult): number {
+	const results = rows.length > 0 && rows.every(Array.isArray) ? (rows as unknown[][]) : [rows];
+	let most = 0;
+	for (const result of results) {
+		let bytes = 0;
+		for (const row of result as Array<Record<string, unknown>>) {
+			for (const value of Object.values(row)) {
+				if (typeof value === "string") bytes += Buffer.byteLength(value);
+				else if (value instanceof Uint8Array) bytes += value.byteLength;
+				else if (typeof value === "number" || typeof value === "bigint") bytes += 20;
+			}
+		}
+		most = Math.max(most, bytes);
+	}
+	return most;
+}
+
+/**
  * The cover check of `file` on a store of `db` whose every statement `longest` measures, for the chunked read from
- * byte `from` with its first `head` bytes made right before it: whether it holds, and the most bytes one of its
- * statements returned.
+ * byte `from` with its first `head` bytes made right before it: whether it holds, the items the read covered, the
+ * most bytes one of the check's statements returned in its strings and buffers, and the most one returned in all
+ * ({@link answerBytes}), with whether each stays within {@link READ_PAGE_BYTES}.
  */
 async function measuredCheck(
 	db: LeaseDb,
 	file: string,
 	from: number,
 	head: number,
-): Promise<{ holds: boolean; largest: string; bytes: number; bounded: boolean }> {
+): Promise<{
+	holds: boolean;
+	items: number;
+	largest: string;
+	bytes: number;
+	bounded: boolean;
+	answer: number;
+	whole: boolean;
+}> {
 	const longest = new Longest();
-	const reader = await db.open({ claims: false, wrap: client => recordClient(client, longest) });
+	let measuring = false;
+	let answer = 0;
+	const reader = await db.open({
+		claims: false,
+		wrap: client =>
+			recordClient(client, longest, undefined, (_query, rows) => {
+				if (measuring) answer = Math.max(answer, answerBytes(rows));
+			}),
+	});
 	const cover = await readCovered(reader, file, from, head);
 	longest.reset();
+	measuring = true;
 	const holds = await sessionSnapshotHolds(file, reader, { kind: "cover", cover });
-	return { holds, largest: longest.what, bytes: longest.bytes, bounded: longest.bytes <= READ_PAGE_BYTES };
+	measuring = false;
+	return {
+		holds,
+		items: cover.items.length,
+		largest: longest.what,
+		bytes: longest.bytes,
+		bounded: longest.bytes <= READ_PAGE_BYTES,
+		answer,
+		whole: answer <= READ_PAGE_BYTES,
+	};
 }
 
 /** The SHA-256 in hex of `at` in decimal, ":" and `bytes`: the digest of a part at `at`, as a read covers it. */
@@ -127,7 +179,8 @@ function partDigestHex(at: number, bytes: Uint8Array): string {
 /**
  * Most bytes one statement of a chunked read or of the cover check may return: a page of the session's bytes, and
  * each row's start and length, which a driver may give as text, and the path it is stored under, which every row of
- * those reads says.
+ * those reads says. A page of the SQLite cover check stops at this bound with every column of every row counted
+ * ({@link answerBytes}), however long the path and however many parts the page spans.
  */
 const READ_PAGE_BYTES = PAGE_BYTES + 4 * KiB;
 
@@ -196,6 +249,103 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		);
 	});
 }
+
+describe("SQL session cover check pages, every byte counted (sqlite)", () => {
+	// A header and 24 parts of 512 KiB: the first page spans 12 MiB over all 25 parts, and its answer says the path
+	// 25 times. The two sessions differ only in the path they are stored under.
+	it(
+		"25 parts in one page under a 276-byte path: no statement of the check returns more than 12 MiB and 4 KiB in all, as under a 26-byte path, and the check holds",
+		async () => {
+			await using db = await openLeaseDb("sqlite", "sqlite");
+			const writer = await db.open({ claims: false });
+			const files = ["/cover-bound/control.jsonl", `/cover-bound/${"workdir/".repeat(31)}long-path.jsonl`];
+			const part = `${"x".repeat(PAGE_BYTES / 24 - 1)}\n`;
+			const observed: unknown[] = [];
+			for (const file of files) {
+				await writer.writeText(file, sessionHeader(`cover-bound-${observed.length}`));
+				await appendLines(
+					writer,
+					file,
+					Array.from({ length: 24 }, () => part),
+				);
+				const parts = await storedParts(db, file);
+				const { holds, items, answer, whole } = await measuredCheck(db, file, 0, 0);
+				observed.push({ pathBytes: Buffer.byteLength(file), parts: parts.length, items, holds, answer, whole });
+			}
+			expect(observed).toEqual(
+				files.map(file => ({
+					pathBytes: Buffer.byteLength(file),
+					parts: 25,
+					items: 25,
+					holds: true,
+					answer: expect.any(Number),
+					whole: true,
+				})),
+			);
+		},
+		TIMEOUT,
+	);
+
+	// 600 parts of 32 KiB, 19 MB, under a path of over 2 KiB: a page of 12 MiB spans about 380 parts, whose paths
+	// alone come to 800 KB. Each page stops at the bound, and the next one starts where it stopped.
+	it(
+		"600 parts of 32 KiB under a 2 KiB path: no statement of the check returns more than 12 MiB and 4 KiB in all, and the check holds",
+		async () => {
+			await using db = await openLeaseDb("sqlite", "sqlite");
+			const writer = await db.open({ claims: false });
+			const file = `/cover-bound/${"workdir/".repeat(256)}many-parts.jsonl`;
+			await writer.writeText(file, sessionHeader("cover-bound-many"));
+			await appendLines(
+				writer,
+				file,
+				Array.from({ length: 600 }, (_, n) => `${String(n % 10).repeat(32 * KiB - 1)}\n`),
+			);
+			const parts = await storedParts(db, file);
+			const { holds, items, answer, whole } = await measuredCheck(db, file, 0, 0);
+			expect({ pathBytes: Buffer.byteLength(file), parts: parts.length, items, holds, answer, whole }).toEqual({
+				pathBytes: Buffer.byteLength(file),
+				parts: 601,
+				items: 601,
+				holds: true,
+				answer: expect.any(Number),
+				whole: true,
+			});
+		},
+		TIMEOUT,
+	);
+
+	// A line of 13 MiB appended alone, one part longer than a page, under a path of over 8 KiB: a slice of 12 MiB
+	// with that path is past the bound on its own, so a page spans less where the path is long.
+	it(
+		"a 13 MiB line appended alone under an 8 KiB path: no statement of the check returns more than 12 MiB and 4 KiB in all, and the check holds",
+		async () => {
+			await using db = await openLeaseDb("sqlite", "sqlite");
+			const writer = await db.open({ claims: false });
+			const file = `/cover-bound/${"workdir/".repeat(1024)}long-line.jsonl`;
+			await writer.writeText(file, sessionHeader("cover-bound-line"));
+			const line = customLine("long-line", "l".repeat(13 * MiB));
+			await appendLines(writer, file, [line]);
+			const parts = await storedParts(db, file);
+			const { holds, items, answer, whole } = await measuredCheck(db, file, 0, 0);
+			expect({
+				pathBytes: Buffer.byteLength(file),
+				last: parts.at(-1)?.len,
+				items,
+				holds,
+				answer,
+				whole,
+			}).toEqual({
+				pathBytes: Buffer.byteLength(file),
+				last: Buffer.byteLength(line),
+				items: 2,
+				holds: true,
+				answer: expect.any(Number),
+				whole: true,
+			});
+		},
+		TIMEOUT,
+	);
+});
 
 for (const { adapter, url } of LEASE_BACKENDS) {
 	describe.skipIf(!url)(`SQL session chunked read pages (${adapter})`, () => {
