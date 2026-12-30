@@ -358,6 +358,14 @@ export interface DeliverySinkOptions {
 	 * false once a leaf move left that turn off its branch, and its asker with it. Read at each delivery.
 	 */
 	holdsEntry?: (entryId: string) => boolean;
+	/**
+	 * While that conversation is in a transition to another one that can still roll back (a switch before its
+	 * commit): a promise that settles once the transition ends, by its commit or its rollback; otherwise undefined.
+	 * A message's notice bound to that conversation has neither stayed nor left meanwhile: the manager waits for the
+	 * end before it hands the notice to this sink or to the next owner, and a sink that checks the conversation on its
+	 * own thread waits for it before it checks.
+	 */
+	transitionEnd?: () => Promise<void> | undefined;
 }
 
 /** Options of an already-settled job's delivery (`publishCompleted`). */
@@ -2443,14 +2451,20 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 	/**
 	 * The first of a message's notice owners whose sink is still the one recorded and takes the notice: not the
-	 * sender's name once its sink delivers into another conversation than the sender's.
+	 * sender's name once its sink delivers into another conversation than the sender's. An owner whose session is in a
+	 * transition that can still roll back ({@link DeliverySinkOptions.transitionEnd}) counts too: the id it holds then
+	 * is the one the transition started, so whether its conversation keeps the notice is decided only at the end, and
+	 * the notice is not handed past it meanwhile. An attempt for it waits for that end ({@link #deliverAfterTransition}).
 	 */
 	#liveMessageOwner(owners: readonly MessageDeliveryOwner[] | undefined): MessageDeliveryOwner | undefined {
-		return owners?.find(
-			owner =>
-				this.#deliverySinks.get(owner.ownerId) === owner.sink &&
-				sinkTakesJob({ ownerInstanceId: owner.instanceId }, this.#sinkConversations.get(owner.sink)),
-		);
+		return owners?.find(owner => {
+			if (this.#deliverySinks.get(owner.ownerId) !== owner.sink) return false;
+			const conversation = this.#sinkConversations.get(owner.sink);
+			return (
+				sinkTakesJob({ ownerInstanceId: owner.instanceId }, conversation) ||
+				conversation?.transitionEnd?.() !== undefined
+			);
+		});
 	}
 
 	getOwnedRegistrations(ownerId: string): AsyncJobRegistrationRef[] {
@@ -3350,6 +3364,10 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			return delivery.promise;
 		}
 		const messageOwner = this.#liveMessageOwner(delivery.messageOwners);
+		// The owner's session is in a transition that can still roll back: whether its conversation keeps the notice is
+		// decided at the transition's end, not by the id the transition installed meanwhile.
+		const transitionEnd = messageOwner && this.#sinkConversations.get(messageOwner.sink)?.transitionEnd?.();
+		if (transitionEnd) return this.#deliverAfterTransition(delivery, transitionEnd);
 		const sink =
 			delivery.messageOwners === undefined ? this.#resolveDeliverySink(delivery.ownerId) : messageOwner?.sink;
 		if (messageOwner && delivery.messageOwners) {
@@ -3483,6 +3501,40 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			// The result reached the owner: a withdrawal no mailbox kept for it goes with it ({@link #ownerReached}).
 			if (outcome !== "failed" && outcome !== DELIVERY_REFUSED) this.#ownerReached(delivery.ownerId);
 			this.#notifyDeliverySettled(delivery);
+		})();
+		delivery.promise = promise;
+		return promise;
+	}
+
+	/**
+	 * Hold `delivery` until `transitionEnd`: its notice owner's session ended the transition it is in, by its commit
+	 * or its rollback. Meanwhile it counts as in flight, where a commit's hand-on finds it and gives it, and the row
+	 * it keeps, to the next owner captured with it ({@link #handoffMessageJobs}). Then it goes to the queue again, and
+	 * the next attempt picks its owner from what the transition left: the next owner after a commit, the same one
+	 * after a rollback.
+	 */
+	#deliverAfterTransition(delivery: AsyncJobDelivery, transitionEnd: Promise<void>): Promise<void> {
+		const promise = (async () => {
+			this.#inFlightDeliveries.push(delivery);
+			try {
+				await transitionEnd;
+			} catch (error) {
+				logger.warn("Async job delivery: the wait for an owner's transition failed", {
+					jobId: delivery.jobId,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			} finally {
+				const index = this.#inFlightDeliveries.indexOf(delivery);
+				if (index !== -1) this.#inFlightDeliveries.splice(index, 1);
+			}
+			if (this.#isDeliveryDropped(delivery)) {
+				this.#notifyDeliverySettled(delivery);
+			} else {
+				delivery.nextAttemptAt = Date.now();
+				this.#queueDelivery(delivery);
+				this.#ensureDeliveryLoop();
+			}
+			this.#pruneRetired(delivery.registration);
 		})();
 		delivery.promise = promise;
 		return promise;

@@ -2498,11 +2498,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#asyncDeliveryEpoch = 0;
 	/**
 	 * The conversation this session's async delivery sink names: the current one. The manager checks a result's binding
-	 * against it before it calls the sink, and the sink checks a message's notice again after it formatted it.
+	 * against it before it calls the sink, and the sink checks a message's notice again after it formatted it. While a
+	 * transition that can still roll back is open, neither decides a message's notice until it ends
+	 * ({@link waitForIrcAdmission}, the wait a sender refused meanwhile makes too).
 	 */
 	readonly #asyncDeliveryConversation: DeliverySinkOptions = {
 		instanceId: () => this.#instanceId,
 		holdsEntry: entryId => this.holdsEntry(entryId),
+		transitionEnd: () => (this.instanceChanging && !this.#isDisposed ? this.waitForIrcAdmission() : undefined),
 	};
 
 	readonly #irc: IrcBridge;
@@ -7266,7 +7269,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * A message's failure notice this session did not put in its transcript is
 	 * refused ({@link DELIVERY_REFUSED}), never settled as taken: the session is
 	 * disposing, or a transition (`/new`, a switch, a branch, a context reset)
-	 * began another conversation, before the notice reached the transcript. The
+	 * began another conversation, before the notice reached the transcript. A
+	 * transition that can still roll back is waited out first: its commit leaves
+	 * the notice gone from here, its rollback keeps it in this conversation. The
 	 * manager then counts no delivery and sends the notice on to the next owner
 	 * captured with it. A result of any other kind goes with the conversation it
 	 * belonged to: its registration is retired with it. A result whose push is
@@ -7294,8 +7299,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const formatted = await this.#formatAsyncResultForFollowUp(text, job?.latestDetails?.meta);
 		if (this.#isDisposed) return refused;
 		if (epoch !== this.#asyncDeliveryEpoch) return refused;
-		// A notice that left this conversation while it was formatted: a switch began another one, or handed the notice
-		// on at its commit ({@link #retireOwnAsyncWork}).
+		// A switch still open has not left this conversation: the id it installed reads as another one until it ends.
+		// Its commit hands the notice on ({@link #retireOwnAsyncWork}) and its rollback keeps it here, so a message's
+		// notice waits for that end before its binding is checked again.
+		const transitionEnd = refused !== undefined ? this.#asyncDeliveryConversation.transitionEnd?.() : undefined;
+		if (transitionEnd) {
+			await transitionEnd;
+			if (this.#isDisposed) return refused;
+			if (epoch !== this.#asyncDeliveryEpoch) return refused;
+		}
+		// A notice that left this conversation while it was formatted: a switch began another one and committed, or
+		// handed the notice on at its commit.
 		if (refused !== undefined && !sinkTakesJob(job, this.#asyncDeliveryConversation)) return refused;
 		if (manager.isDeliverySuppressed(jobId, job?.registration)) return DELIVERY_WITHHELD;
 		if (manager.isRegistrationRetired(job?.registration)) return;

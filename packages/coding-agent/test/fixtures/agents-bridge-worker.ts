@@ -51,11 +51,32 @@ export interface PeerReport {
 /** Operations the test drives on the worker. */
 export interface AgentsProbe {
 	threadId(): Promise<string>;
-	/** Build a real session (mock model) and register it as `id` in the (remote) registry. */
+	/**
+	 * Build a real session (mock model) and register it as `id` in the (remote) registry. With `sessionDir`, its
+	 * transcript is a file in that directory; otherwise it is in memory.
+	 */
 	open(
 		id: string,
-		options: { sessionFile?: string; gated?: boolean; parentId?: string; asyncJobManager?: AsyncJobManagerApi },
+		options: {
+			sessionFile?: string;
+			sessionDir?: string;
+			gated?: boolean;
+			parentId?: string;
+			asyncJobManager?: AsyncJobManagerApi;
+		},
 	): Promise<string>;
+	/**
+	 * Start a switch of the local session of `id` to a new empty session file in `dir`, and resolve once it is open:
+	 * held in its prompt refresh, before its commit, until {@link endHeldSwitch}.
+	 */
+	holdSwitch(id: string, dir: string): Promise<void>;
+	/**
+	 * End the switch {@link holdSwitch} holds: let it commit, or with `rollBack` fail it before its commit (a storage
+	 * error), so the session keeps its conversation. Resolves with its outcome.
+	 */
+	endHeldSwitch(rollBack: boolean): Promise<string>;
+	/** How many async-result messages of the local session of `id` carry `text`, as it holds them now. */
+	noticesWith(id: string, text: string): Promise<number>;
 	/** Run a prompt on the local session to completion. */
 	prompt(id: string, text: string): Promise<void>;
 	/** Let gated model calls answer. */
@@ -229,6 +250,7 @@ async function makeSession(
 	gated: boolean,
 	parentAgentId?: string,
 	asyncJobManager?: AsyncJobManagerApi,
+	sessionDir?: string,
 ): Promise<AgentSession> {
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 	if (!model) throw new Error("bundled model missing");
@@ -248,7 +270,7 @@ async function makeSession(
 	authStorage.keys.setRuntime("anthropic", "test-key");
 	const session = new AgentSession({
 		agent,
-		sessionManager: SessionManager.inMemory(),
+		sessionManager: sessionDir ? SessionManager.create(sessionDir, sessionDir) : SessionManager.inMemory(),
 		settings: Settings.isolated(),
 		modelRegistry: new ModelRegistry(authStorage),
 		agentId: id,
@@ -277,10 +299,19 @@ function userText(message: AgentMessage): string | undefined {
 /** What the notice sinks of {@link AgentsProbe.registerPeerNoticeSink} saw. */
 const sinkLog: { reads: Array<string | undefined>; deliveries: string[] } = { reads: [], deliveries: [] };
 
+/** The switch {@link AgentsProbe.holdSwitch} holds: its release (true to roll it back) and its outcome. */
+let heldSwitch: { release: PromiseWithResolvers<boolean>; outcome: Promise<string> } | undefined;
+
 const probe: AgentsProbe = {
 	threadId: async () => threadName,
 	open: async (id, options) => {
-		const session = await makeSession(id, options.gated === true, options.parentId, options.asyncJobManager);
+		const session = await makeSession(
+			id,
+			options.gated === true,
+			options.parentId,
+			options.asyncJobManager,
+			options.sessionDir,
+		);
 		const registry = AgentRegistry.global();
 		registry.register({
 			id,
@@ -297,6 +328,48 @@ const probe: AgentsProbe = {
 	prompt: async (id, text) => {
 		await local(id).prompt(text);
 	},
+	holdSwitch: async (id, dir) => {
+		const session = local(id);
+		const switching = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<boolean>();
+		const refresh = session.refreshBaseSystemPrompt.bind(session);
+		Object.defineProperty(session, "refreshBaseSystemPrompt", {
+			configurable: true,
+			value: async (...args: Parameters<typeof refresh>) => {
+				Reflect.deleteProperty(session, "refreshBaseSystemPrompt");
+				switching.resolve();
+				if (!(await release.promise)) return await refresh(...args);
+				// The switch's next storage read fails: it rolls back before its commit.
+				Object.defineProperty(session.sessionManager, "getStorage", {
+					configurable: true,
+					value: () => {
+						Reflect.deleteProperty(session.sessionManager, "getStorage");
+						throw new Error("worker probe: reject the staged switch");
+					},
+				});
+			},
+		});
+		const outcome = session.switchSession(SessionManager.createEmptySessionFile(dir)).then(
+			committed => `committed: ${committed}`,
+			(error: unknown) => `error: ${error instanceof Error ? error.message : String(error)}`,
+		);
+		heldSwitch = { release, outcome };
+		await switching.promise;
+	},
+	endHeldSwitch: async rollBack => {
+		if (!heldSwitch) throw new Error("no switch is held");
+		const { release, outcome } = heldSwitch;
+		heldSwitch = undefined;
+		release.resolve(rollBack);
+		return await outcome;
+	},
+	noticesWith: async (id, text) =>
+		local(id).messages.filter(
+			message =>
+				message.role === "custom" &&
+				message.customType === "async-result" &&
+				JSON.stringify(message).includes(text),
+		).length,
 	rewriteInterior: async (id, text) => {
 		const session = local(id);
 		const messages = [...session.messages];

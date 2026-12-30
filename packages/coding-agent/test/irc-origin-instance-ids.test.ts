@@ -3832,10 +3832,11 @@ describe("a switch hands on a notice its owner did not take", () => {
 		}, 20_000);
 	}
 
-	it("the switch's own transition refuses the notice before its commit: the root takes it once", async () => {
-		// The sender's sink refuses the notice while the switch is still under way, and the root's attempt holds it as
-		// the switch commits. The commit's retirement leaves the notice to the root, which holds it already. Without the
-		// refusal, the sender queues the notice in its own conversation, where it waits for the switch to end.
+	it("the switch's own transition holds the notice until its commit: the root takes it once", async () => {
+		// The sender's sink holds the notice while the switch is under way: nothing goes to the root's sink or into the
+		// sender's queue before the commit, which hands the notice on; the sender's sink refuses it then, and the root
+		// takes it once. Without the wait, the sender's sink refuses the notice while the switch is still open, and
+		// the root's attempt holds it as the switch commits.
 		const { manager, tmp, root, owner, id, finishFormatting } = await failureDuringFormatting();
 		const asked: string[] = [];
 		const owned = manager.getOwnedRegistrations.bind(manager);
@@ -3872,9 +3873,12 @@ describe("a switch hands on a notice its owner did not take", () => {
 		// The switch took the sender's work before this hold, to retire it at its commit.
 		expect(asked).toContain("Sender");
 		finishFormatting.resolve();
+		// The absence of a delivery while the switch is open has no signal to await: the bound below is the one wait
+		// here, and a regression resolves it at once with "root" or "sender" instead.
 		const first = await Promise.race([
 			rootFormatting.promise.then(() => "root"),
 			queuedAtSender.promise.then(() => "sender"),
+			Bun.sleep(1_000).then(() => "held"),
 		]);
 		commit.resolve();
 		expect(await switched).toBe(true);
@@ -3886,7 +3890,7 @@ describe("a switch hands on a notice its owner did not take", () => {
 			ancestor: formattedNotices(root),
 			pending: manager.isDeliveryPending(id),
 			owner: manager.getJob(id)?.ownerId,
-		}).toEqual({ first: "root", sender: 0, ancestor: 1, pending: false, owner: "Root" });
+		}).toEqual({ first: "held", sender: 0, ancestor: 1, pending: false, owner: "Root" });
 	}, 20_000);
 });
 
@@ -3957,6 +3961,230 @@ describe("a worker's disconnect before its receipt refuses the notice", () => {
 				taken: row.step === "receipt" ? [id] : [],
 				pending: false,
 				root: row.step === "receipt" ? 0 : 1,
+			});
+		}, 30_000);
+	}
+});
+
+/**
+ * `Root` and the sender `Sender` (spawned by `Root`, on a transcript file), each a real session on `manager`. `Sender`'s
+ * next switch to another saved session holds in its prompt refresh, once it took the work it owns, until `end`:
+ * `end("commit")` lets it commit, `end("roll back")` makes its next storage read fail, so it rolls back before its
+ * commit and the sender runs on in its original conversation. `open()` starts that switch and returns once it holds,
+ * with the switch's outcome in `switched` (wrapped: an async function that returned the promise itself would wait
+ * for the switch's end).
+ */
+function senderWithHeldSwitch(manager: AsyncJobManager) {
+	const tmp = TempDir.createSync("@omp-irc-open-switch-");
+	cleanups.push(() => tmp.removeSync());
+	const root = realSession("Root", undefined, undefined, manager);
+	register("Root", root);
+	const owner = realSession(
+		"Sender",
+		undefined,
+		SessionManager.create(tmp.path(), tmp.path()),
+		manager,
+		undefined,
+		"Root",
+	);
+	register("Sender", owner, { parentId: "Root" });
+	const switching = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<"commit" | "roll back">();
+	cleanups.push(() => release.resolve("roll back"));
+	const refresh = owner.refreshBaseSystemPrompt.bind(owner);
+	vi.spyOn(owner, "refreshBaseSystemPrompt").mockImplementationOnce(async (...args) => {
+		switching.resolve();
+		if ((await release.promise) === "commit") return await refresh(...args);
+		vi.spyOn(owner.sessionManager, "getStorage").mockImplementationOnce(() => {
+			throw new Error("reject the staged switch");
+		});
+	});
+	const open = async () => {
+		const switched = owner.switchSession(SessionManager.createEmptySessionFile(tmp.path())).then(
+			committed => ({ committed }),
+			(error: unknown) => ({ error: String(error) }),
+		);
+		await switching.promise;
+		return { switched };
+	};
+	return { tmp, root, owner, open, end: (how: "commit" | "roll back") => release.resolve(how) };
+}
+
+describe("an open switch decides nothing about a notice until it ends", () => {
+	// If this regresses, the id a switch installs while it is still open reads as "the sender left": the notice goes to
+	// the ancestor at once, and a switch that then rolls back leaves its sender, which runs on in its original
+	// conversation, without its own notice. A switch that commits hands the notice to the ancestor once.
+	for (const when of ["started", "formatting"] as const) {
+		for (const how of ["roll back", "commit"] as const) {
+			it(`the sender's notice ${when === "started" ? "fails" : "is formatted"} while its switch is open, which then: ${how}`, async () => {
+				const manager = new AsyncJobManager({});
+				cleanups.push(() => manager.dispose());
+				const { root, owner, open, end } = senderWithHeldSwitch(manager);
+				const originalInstance = owner.instanceId;
+				const lineage = owner.lineage;
+				const settled = Promise.withResolvers<void>();
+				cleanups.push(manager.onDeliverySettled(() => settled.resolve()));
+				const fail = () =>
+					manager.register(
+						"message",
+						"failure",
+						async () => {
+							throw new Error(`${formattedFailure}${"z".repeat(32_768)}`);
+						},
+						{ ownerId: "Sender", ownerInstanceId: originalInstance, messageFailureOwners: lineage, queued: true },
+					);
+				// `formatting`: the attempt started before the switch, and the sender's sink formats the notice as it opens.
+				const formatting = Promise.withResolvers<void>();
+				const finishFormatting = Promise.withResolvers<void>();
+				cleanups.push(() => finishFormatting.resolve());
+				let id: string | undefined;
+				if (when === "formatting") {
+					const allocate = owner.sessionManager.allocateArtifactPath.bind(owner.sessionManager);
+					vi.spyOn(owner.sessionManager, "allocateArtifactPath").mockImplementationOnce(async (...args) => {
+						formatting.resolve();
+						await finishFormatting.promise;
+						return await allocate(...args);
+					});
+					id = fail();
+					await formatting.promise;
+				}
+				const { switched } = await open();
+				// `started`: the message fails, and its delivery attempt starts, while the switch is open.
+				if (when === "started") id = fail();
+				else finishFormatting.resolve();
+				// Nothing may settle while the switch is open, and nothing signals that it did not: a bounded wait, which a
+				// regression ends at once.
+				await Promise.race([settled.promise, Bun.sleep(1_000)]);
+				const duringSwitch = { sender: formattedNotices(owner), ancestor: formattedNotices(root) };
+				end(how);
+				const outcome = await switched;
+				await settleNotices(manager, owner, root);
+				expect({
+					outcome,
+					restored: owner.instanceId === originalInstance,
+					duringSwitch,
+					sender: formattedNotices(owner),
+					ancestor: formattedNotices(root),
+					pending: manager.isDeliveryPending(id ?? ""),
+				}).toEqual({
+					outcome: how === "commit" ? { committed: true } : { error: "Error: reject the staged switch" },
+					restored: how === "roll back",
+					duringSwitch: { sender: 0, ancestor: 0 },
+					sender: how === "roll back" ? 1 : 0,
+					ancestor: how === "roll back" ? 0 : 1,
+					pending: false,
+				});
+			}, 20_000);
+		}
+	}
+
+	it("an owner-wide cancel while the switch is open hands the notice on, and the commit leaves it with the root", async () => {
+		// The sender's sink holds the notice until the switch ends; a cancel of all the sender owns hands it to the root
+		// meanwhile. The commit retires the work the switch captured, but not the notice another owner already holds:
+		// the sender's sink refuses it then, and the root takes it once.
+		const manager = new AsyncJobManager({});
+		cleanups.push(() => manager.dispose());
+		const { root, owner, open, end } = senderWithHeldSwitch(manager);
+		const formatting = Promise.withResolvers<void>();
+		const finishFormatting = Promise.withResolvers<void>();
+		cleanups.push(() => finishFormatting.resolve());
+		const allocate = owner.sessionManager.allocateArtifactPath.bind(owner.sessionManager);
+		vi.spyOn(owner.sessionManager, "allocateArtifactPath").mockImplementationOnce(async (...args) => {
+			formatting.resolve();
+			await finishFormatting.promise;
+			return await allocate(...args);
+		});
+		const waiting = Promise.withResolvers<void>();
+		const admission = owner.waitForIrcAdmission.bind(owner);
+		vi.spyOn(owner, "waitForIrcAdmission").mockImplementation(() => {
+			waiting.resolve();
+			return admission();
+		});
+		const id = manager.register(
+			"message",
+			"failure",
+			async () => {
+				throw new Error(`${formattedFailure}${"z".repeat(32_768)}`);
+			},
+			{ ownerId: "Sender", ownerInstanceId: owner.instanceId, messageFailureOwners: owner.lineage, queued: true },
+		);
+		await formatting.promise;
+		const { switched } = await open();
+		finishFormatting.resolve();
+		// The sender's sink waits for the switch's end; without that wait nothing calls it, and the bound ends this.
+		await Promise.race([waiting.promise, Bun.sleep(2_000)]);
+		manager.cancelAll({ ownerId: "Sender" });
+		const handed = manager.getJob(id)?.ownerId;
+		const duringSwitch = { sender: formattedNotices(owner), ancestor: formattedNotices(root) };
+		end("commit");
+		expect(await switched).toEqual({ committed: true });
+		await settleNotices(manager, owner, root);
+		expect({
+			handed,
+			duringSwitch,
+			sender: formattedNotices(owner),
+			ancestor: formattedNotices(root),
+			pending: manager.isDeliveryPending(id),
+			owner: manager.getJob(id)?.ownerId,
+		}).toEqual({
+			handed: "Root",
+			duringSwitch: { sender: 0, ancestor: 0 },
+			sender: 0,
+			ancestor: 1,
+			pending: false,
+			owner: "Root",
+		});
+	}, 20_000);
+
+	for (const how of ["roll back", "commit"] as const) {
+		it(`on a worker: the sender's notice fails while its switch is open, which then: ${how}`, async () => {
+			// The worker's side of the sender's sink checks the conversation itself: it waits for the switch's end too.
+			const manager = new AsyncJobManager({});
+			cleanups.push(() => manager.dispose());
+			const root = realSession("Root", undefined, undefined, manager);
+			register("Root", root);
+			const tmp = TempDir.createSync("@omp-irc-open-switch-worker-");
+			cleanups.push(() => tmp.removeSync());
+			const peer = await startBridgeWorker();
+			await peer.open("Sender", { parentId: "Root", sessionDir: tmp.path(), asyncJobManager: manager });
+			const originalInstance = refInstanceId(registry.get("Sender"));
+			await peer.holdSwitch("Sender", tmp.path());
+			const settled = Promise.withResolvers<void>();
+			cleanups.push(manager.onDeliverySettled(() => settled.resolve()));
+			const id = manager.register(
+				"message",
+				"failure",
+				async () => {
+					throw new Error(formattedFailure);
+				},
+				{
+					ownerId: "Sender",
+					ownerInstanceId: originalInstance,
+					messageFailureOwners: [{ id: "Root", instanceId: root.instanceId }],
+					queued: true,
+				},
+			);
+			// Nothing may settle while the switch is open: a bounded wait, which a regression ends at once.
+			await Promise.race([settled.promise, Bun.sleep(1_000)]);
+			const duringSwitch = {
+				sender: await peer.noticesWith("Sender", formattedFailure),
+				ancestor: formattedNotices(root),
+			};
+			const outcome = await peer.endHeldSwitch(how === "roll back");
+			await settleNotices(manager, root);
+			await peer.settled("Sender");
+			expect({
+				outcome,
+				duringSwitch,
+				sender: await peer.noticesWith("Sender", formattedFailure),
+				ancestor: formattedNotices(root),
+				pending: manager.isDeliveryPending(id),
+			}).toEqual({
+				outcome: how === "commit" ? "committed: true" : "error: worker probe: reject the staged switch",
+				duringSwitch: { sender: 0, ancestor: 0 },
+				sender: how === "roll back" ? 1 : 0,
+				ancestor: how === "roll back" ? 0 : 1,
+				pending: false,
 			});
 		}, 30_000);
 	}
