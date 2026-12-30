@@ -692,15 +692,20 @@ async function executeUserShellPty(run: {
 			});
 		},
 	);
+	// The child may hold one of this process's descriptors open: the tool output says so.
+	const withWarning = (notice?: string): string | undefined =>
+		[notice, result.descriptorWarning].filter(text => text !== undefined && text !== "").join("\n") || undefined;
 	if (result.timedOut) {
 		return {
 			exitCode: undefined,
 			cancelled: true,
 			timedOut: true,
 			...(await run.dump(
-				run.timeoutMs !== undefined
-					? `Command timed out after ${Math.round(run.timeoutMs / 1000)} seconds`
-					: "Command timed out",
+				withWarning(
+					run.timeoutMs !== undefined
+						? `Command timed out after ${Math.round(run.timeoutMs / 1000)} seconds`
+						: "Command timed out",
+				),
 			)),
 		};
 	}
@@ -708,13 +713,13 @@ async function executeUserShellPty(run: {
 		return {
 			exitCode: undefined,
 			cancelled: true,
-			...(await run.dump("Command cancelled")),
+			...(await run.dump(withWarning("Command cancelled"))),
 		};
 	}
 	return {
 		exitCode: result.exitCode,
 		cancelled: false,
-		...(await run.dump()),
+		...(await run.dump(withWarning())),
 	};
 }
 
