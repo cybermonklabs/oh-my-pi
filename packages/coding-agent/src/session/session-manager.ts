@@ -59,6 +59,7 @@ import { ProjectMoveWriter } from "./project-move-writer";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
 import {
 	coldEntryForPersistence,
+	compactColdStore,
 	convertColdEntries,
 	convertToColdEntry,
 	copyColdEntry,
@@ -2435,6 +2436,8 @@ export class SessionManager {
 	readonly #coldStoreEnabled: boolean;
 	/** The store new cold entries go to; created when the first entry turns cold. */
 	#coldStore: ColdEntryStore | undefined;
+	/** The bytes of {@link #coldStore} at the last check for records no entry names ({@link #compactColdStore}). */
+	#coldStoreBytesChecked = 0;
 	/** The model the cut was last computed for (see `coldCutPathIndex`); unset until a context build names one. */
 	#coldCutModel: Model | undefined;
 	/**
@@ -6352,7 +6355,35 @@ export class SessionManager {
 		this.#closeLeftColdStore = false;
 		store?.retain();
 		this.#coldStore = store;
+		this.#coldStoreBytesChecked = 0;
 		// Entries cold in the previous store note their hydrations there, out of reach of the next re-cool.
+		this.#recooled = undefined;
+	}
+
+	/**
+	 * Rewrite the cold store without the records that no entry names, and
+	 * make the new store the one new cold entries go to ({@link compactColdStore}).
+	 * A check reads every entry, so it runs only after the store has grown by
+	 * an eighth since the last check. Only a store that no other manager holds
+	 * is rewritten: a clone that shares the entries would then read them from a
+	 * store that only this manager holds, and this manager's close closes it.
+	 */
+	#compactColdStore(): void {
+		const store = this.#coldStore;
+		if (!store?.writable || store.holders !== 1) return;
+		if (store.bytes - this.#coldStoreBytesChecked < store.bytes / 8) return;
+		this.#coldStoreBytesChecked = store.bytes;
+		const compacted = compactColdStore(this.#entries, store);
+		if (!compacted) return;
+		// Not #adoptColdStore: the re-cool candidates and the changes not yet
+		// checked stay, and a failed close that left the store open for these
+		// entries must close the store that they now name.
+		compacted.retain();
+		this.#coldStore = compacted;
+		this.#coldStoreBytesChecked = compacted.bytes;
+		store.release(false);
+		// An entry whose slots could not move stays cold in the old store and notes its hydration there, out of
+		// reach of the next re-cool, which therefore decides every entry.
 		this.#recooled = undefined;
 	}
 
@@ -6384,6 +6415,7 @@ export class SessionManager {
 		const entries = this.#entries;
 		if (phase === "convert") {
 			convertColdEntries(entries, boundary, () => this.#openColdStore());
+			this.#compactColdStore();
 			return;
 		}
 		hydrateKeptEntries(entries, boundary);
@@ -12442,7 +12474,10 @@ export class SessionManager {
 			this.#index.recheckBranchFacts([entry]);
 			if (!Bun.deepEquals(countedUsage(entry), counted)) this.#entryChanges.usageEdits++;
 		}
-		if (wasCold) convertToColdEntry(entry, () => this.#openColdStore());
+		if (wasCold) {
+			convertToColdEntry(entry, () => this.#openColdStore());
+			this.#compactColdStore();
+		}
 		return result;
 	}
 
@@ -12489,6 +12524,7 @@ export class SessionManager {
 		candidates.clear();
 		for (const entry of failed) candidates.add(entry);
 		this.#recooled = { entries, length: entries.length, kept: rules.kept };
+		this.#compactColdStore();
 	}
 
 	/**
