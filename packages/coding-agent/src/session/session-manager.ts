@@ -3932,8 +3932,8 @@ export class SessionManager {
 	 * against the size just read, or move to a sibling (`replaced`;
 	 * `contested` once {@link MAX_WRITE_CONFLICT_RECOVERIES} recoveries in a
 	 * row did not hold), which under `OMP_SESSION_EXCLUSIVE=1` ends the
-	 * process instead. Without this the store's journal and this session
-	 * diverge: the next publish, checked against a realigned size, would erase
+	 * process instead, except for a subagent's transcript. Without this the
+	 * store's journal and this session diverge: the next publish, checked against a realigned size, would erase
 	 * the other writer's entries or write this session over another one, and
 	 * a publish checked against the refused size is refused again, every time.
 	 * While the recovery runs no other write states a size (see
@@ -3996,9 +3996,9 @@ export class SessionManager {
 	 *
 	 * Under `OMP_SESSION_EXCLUSIVE=1` it moves nothing: the session stops
 	 * ({@link #stopExclusive}) and this returns `undefined`: the session writes
-	 * nothing more, its old path least of all. A subagent transcript's fork (`place`: the
-	 * directory to fork into and the session its header names as parent)
-	 * moves under the variable too: its id is never the launcher's recorded one.
+	 * nothing more, its old path least of all. A subagent transcript moves under
+	 * the variable too, off a file that is no longer its own (`replaced`, `contested`) and as a fork
+	 * (`place`: the directory to fork into and the session its header names as parent).
 	 *
 	 * The artifact copy runs in the background so a move never blocks the turn
 	 * loop on a large artifacts directory; the sibling's artifact manager waits
@@ -4019,7 +4019,9 @@ export class SessionManager {
 		{ recordLeft = true }: { recordLeft?: boolean } = {},
 	): string | undefined {
 		const from = this.#sessionFile as string;
-		if (isSessionExclusive() && !place) {
+		// A subagent's id is never the one the launcher named. It runs under its session's lease, though: once another
+		// process holds that, the whole process stops.
+		if (isSessionExclusive() && !place && (reason === "open-elsewhere" || this.#leaseId() === this.#sessionId)) {
 			this.#stopExclusive(reason, detail);
 			return undefined;
 		}

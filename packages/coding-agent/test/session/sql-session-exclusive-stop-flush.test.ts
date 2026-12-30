@@ -15,7 +15,8 @@
  * and its claim, also through `AgentSession.switchSession`, a stopped session takes no lease of a switch's target, and
  * it refuses a work pool's append to a session it left. Last, a close after the session was sealed (a dispose) whose
  * own write the fence refuses reports that write's loss, and a sealed subagent transcript's close does as before this
- * change. SQLite always; PostgreSQL and MySQL (MySQL 8 or MariaDB) when `OMP_TEST_SQL_POSTGRES_URL` /
+ * change. A subagent ends the process only through its session's lease, also when its own write is the first to find
+ * that lost; off a file of its own it cannot read back it moves, and the process goes on. SQLite always; PostgreSQL and MySQL (MySQL 8 or MariaDB) when `OMP_TEST_SQL_POSTGRES_URL` /
  * `OMP_TEST_SQL_MYSQL_URL` name a database.
  */
 import { describe, expect, it, vi } from "bun:test";
@@ -28,7 +29,11 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import type {
+	SqlSessionStorage,
+	SqlSessionStorageClient,
+	SqlSessionStorageTransaction,
+} from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import {
@@ -36,6 +41,7 @@ import {
 	type LeaseDb,
 	LeaseProcess,
 	openLeaseDb,
+	reserveWrapped,
 	ROW_LEASE_BACKENDS,
 	transcript,
 	until,
@@ -642,6 +648,67 @@ function appendWhenLoading(storage: SqlSessionStorage, target: string, manager: 
 	return () => appended;
 }
 
+/** The id of a subagent's transcript, `Worker.jsonl`. */
+const WORKER_ID = "01a1f700-0000-7000-8000-0000000000e2";
+
+/**
+ * A PostgreSQL store's way to its server: every statement fails while the server is `away`. With `losesNextAnswer` it
+ * commits the next write, and is `away` before it says so.
+ */
+class ServerLink {
+	away = false;
+	losesNextAnswer = false;
+
+	readonly wrap = (client: SqlSessionStorageClient): SqlSessionStorageClient => ({
+		options: client.options,
+		unsafe: this.#watch(client).unsafe,
+		transaction: callback => client.transaction(transaction => callback(this.#watch(transaction))),
+		...reserveWrapped(client, connection => this.#watch(connection)),
+	});
+
+	#watch(executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction {
+		return {
+			unsafe: async (query, values) => {
+				if (this.away) throw this.#lost();
+				const rows = await executor.unsafe(query, values);
+				if (this.losesNextAnswer && query === "COMMIT") {
+					this.losesNextAnswer = false;
+					this.away = true;
+					throw this.#lost();
+				}
+				return rows;
+			},
+		};
+	}
+
+	#lost(): Error {
+		return Object.assign(new Error("Connection closed"), { code: "ERR_POSTGRES_CONNECTION_CLOSED" });
+	}
+}
+
+/** Take `link`'s server away once `storage` next loaded the stored size of `file`, ahead of the read of its content. */
+function loseServerAtReadBack(storage: SqlSessionStorage, link: ServerLink, file: string): void {
+	const refresh = storage.refresh.bind(storage);
+	let lost = false;
+	Object.defineProperty(storage, "refresh", {
+		value: async (scope?: Parameters<SqlSessionStorage["refresh"]>[0]) => {
+			await refresh(scope);
+			if (lost || !scope?.paths?.includes(file)) return;
+			lost = true;
+			link.away = true;
+		},
+	});
+}
+
+/** The user turns stored in `file`, in order, each as often as it is there. */
+async function storedTurns(db: LeaseDb, file: string): Promise<string[]> {
+	return ((await db.row(file))?.content ?? "")
+		.split("\n")
+		.filter(line => line.trim().length > 0)
+		.map(line => JSON.parse(line) as { type: string; message?: { content: string } })
+		.flatMap(entry => (entry.type === "message" && entry.message ? [entry.message.content] : []));
+}
+
 /** The rejection of a switch that a stop of the session `ID` refused, whatever the stop's reason. */
 const SWITCH_REFUSED = new RegExp(`^Session ${ID} stops \\([a-z-]+\\): .* so it opens no other session\\.$`);
 
@@ -706,6 +773,34 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				}
 			}, 60_000);
 		}
+	});
+
+	describe.skipIf(!url)(`a session another process took over, whose subagent writes first (${adapter})`, () => {
+		it("ends the process under OMP_SESSION_EXCLUSIVE=1, naming the session", async () => {
+			using _exclusive = exclusive();
+			using stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const storage = await db.open({ lease: STILL });
+			using hold = holdClaimRelease(storage);
+			const file = sessionFile(db);
+			const child = path.join(file.slice(0, -".jsonl".length), "Worker.jsonl");
+			await storage.writeText(file, transcript(ID, "before"));
+			await storage.writeText(child, transcript(WORKER_ID, "before"));
+			await storage.drain();
+			await resume(storage, file);
+			const subagent = await SessionManager.open(child, undefined, storage, { suppressBreadcrumb: true });
+			subagent.appendMessage(userTurn("stored before the takeover"));
+			await subagent.flush();
+			const release = await takeOver(db, file);
+
+			subagent.appendMessage(userTurn("refused by the fence"));
+			await outcome(subagent.flush());
+			await until(() => hold.reached, 15_000, { what: "the stop to reach its release of the store's claims" });
+
+			const stops = stderr.mock.calls.flatMap(([chunk]) => /^Session \S+ stops \(\S+\)/.exec(String(chunk)) ?? []);
+			expect(stops).toEqual([`Session ${ID} stops (open-elsewhere)`]);
+			release();
+		}, 30_000);
 	});
 
 	describe.skipIf(!url)(`AgentSession.switchSession after an OMP_SESSION_EXCLUSIVE=1 stop (${adapter})`, () => {
@@ -969,5 +1064,73 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				untouched: true,
 			});
 		}, 60_000);
+	});
+}
+
+// SQLite answers inside this process: a write of its own whose answer is lost does not exist there.
+for (const { adapter, url } of LEASE_BACKENDS.filter(backend => backend.adapter === "postgres")) {
+	describe.skipIf(!url)(`a subagent whose save the server stored without an answer (${adapter})`, () => {
+		it("keeps the process under OMP_SESSION_EXCLUSIVE=1 when the read-back fails too, and stores each of its turns once", async () => {
+			// If this fails, the subagent takes the file it cannot read for another session's, and ends the process with
+			// the session and every other agent in it.
+			using _exclusive = exclusive();
+			using stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const link = new ServerLink();
+			const storage = await db.open({ lease: STILL, wrap: link.wrap });
+			using hold = holdClaimRelease(storage);
+			const file = sessionFile(db);
+			const child = path.join(file.slice(0, -".jsonl".length), "Worker.jsonl");
+			await storage.writeText(file, transcript(ID, "before"));
+			await storage.writeText(child, transcript(WORKER_ID, "before"));
+			await storage.drain();
+			const session = await resume(storage, file);
+			const subagent = await SessionManager.open(child, undefined, storage, { suppressBreadcrumb: true });
+			await subagent.flush();
+
+			link.losesNextAnswer = true;
+			subagent.appendMessage(userTurn("stored without an answer"));
+			const unanswered = await outcome(subagent.flush());
+			link.away = false;
+			loseServerAtReadBack(storage, link, child);
+			subagent.appendMessage(userTurn("appended before the read-back"));
+			await outcome(subagent.flush());
+			const lostAtReadBack = link.away;
+			link.away = false;
+			subagent.appendMessage(userTurn("appended once the server is back"));
+			const flushed = await outcome(subagent.flush());
+			session.appendMessage(userTurn("the session goes on"));
+			const goesOn = await outcome(session.flush());
+
+			const now = subagent.getSessionFile() ?? "";
+			expect({
+				unanswered,
+				lostAtReadBack,
+				flushed,
+				goesOn,
+				stopped: hold.reached,
+				stops: stderr.mock.calls.filter(([chunk]) => String(chunk).includes("stops (")).length,
+				folder: path.dirname(now),
+				subagent: await storedTurns(db, now),
+				session: await storedTurns(db, file),
+			}).toEqual({
+				unanswered: "Connection closed",
+				lostAtReadBack: true,
+				flushed: "resolved",
+				goesOn: "resolved",
+				stopped: false,
+				stops: 0,
+				folder: path.dirname(child),
+				subagent: [
+					"before",
+					"stored without an answer",
+					"appended before the read-back",
+					"appended once the server is back",
+				],
+				session: ["before", "the session goes on"],
+			});
+			await subagent.close();
+			await session.close();
+		}, 30_000);
 	});
 }

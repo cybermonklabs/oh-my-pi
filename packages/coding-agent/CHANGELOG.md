@@ -133,6 +133,7 @@
 
 ### Fixed
 
+- With `OMP_SESSION_EXCLUSIVE=1`, a subagent whose session file another writer changed or replaced, or could not be read back after a save, no longer ends the whole process: its transcript goes on, whole, in a new file beside the old one. The process still ends where the session itself would have to move, and where another process holds the session.
 - `gh` and `glab` get the environment of the moment omp runs them, so a variable a session sets after start-up, such as `OMP_SESSION_ID` or `GH_CONFIG_DIR`, reaches them; before, they got the copy of the environment taken when omp loaded (INFRA-3663)
 - omp no longer lowers the schema version a newer omp wrote to the shared `github-cache.db`; the newer omp dropped every session's cached rows when it found the lower version (INFRA-3663)
 - A pull request diff too large for `gh pr diff` stays cached through a push or a `gh pr` change in any session: while the pull request's base and head commits and the GitHub account gh reads as stay the same, a reread costs the refused `gh pr diff` and one GraphQL read instead of the pull request read and every file page, for no longer than `github.cache.hardTtlSec`. A diff whose file pages name two head commits (a push landed between them) is refused instead of returned (INFRA-3663)
