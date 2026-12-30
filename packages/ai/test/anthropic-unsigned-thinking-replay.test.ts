@@ -95,7 +95,6 @@ it.each(["openai-responses", api] as const)("sanitizes lone surrogates in %s too
 	expect(call).toMatchObject({ input: { text: "broken \ufffd end", nested: { parts: ["broken \ufffd end"] } } });
 });
 
-<<<<<<< HEAD
 it("preserves own JSON keys and leaves history intact when repairing nested tool arguments", () => {
 	const parts = ["first", "\ud800", "valid \ud83d\udc7b", "\udc00"];
 	const args = { path: "file.ts", ["__proto__"]: { parts }, replace: true };
@@ -108,8 +107,8 @@ it("preserves own JSON keys and leaves history intact when repairing nested tool
 		replace: true,
 	});
 	expect(parts).toEqual(["first", "\ud800", "valid \ud83d\udc7b", "\udc00"]);
-||||||| 571236a1085b
-=======
+});
+
 // A tool call's arguments are any JSON, and a resumed session holds them as deep as a transcript line does.
 it("sanitizes a lone surrogate at the bottom of tool arguments nested 50,000 levels", () => {
 	const { content } = replay(model(), assistant([writeCall(nestedChain({ text: "broken \ud83d end" }))]));
@@ -129,7 +128,6 @@ it("keeps a __proto__ key of tool arguments when it fixes a string beside it or 
 	};
 	expect(replayed('{"__proto__":{"a":1},"text":"bad \\ud83d"}')).toBe('{"__proto__":{"a":1},"text":"bad \ufffd"}');
 	expect(replayed('{"__proto__":"bad \\ud83d","text":"ok"}')).toBe('{"__proto__":"bad \ufffd","text":"ok"}');
->>>>>>> 899836acd5f0
 });
 
 it("sanitizes caller payload replacements before SDK JSON serialization", async () => {

@@ -1,8 +1,15 @@
 import { describe, expect, it } from "bun:test";
-<<<<<<< HEAD
-import { normalizeAnthropicToolSchema, streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { resolveAnthropicBaseUrl } from "@oh-my-pi/pi-ai/providers/anthropic-http-options";
+import {
+	anthropicStrictnessHashedTools,
+	anthropicToolsRequest,
+	anthropicWireToolFields,
+	normalizeAnthropicToolSchema,
+} from "@oh-my-pi/pi-ai/providers/anthropic-tool-schema";
 import type { MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
-import type { Tool } from "@oh-my-pi/pi-ai/types";
+import type { Model, TJsonSchema, Tool } from "@oh-my-pi/pi-ai/types";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { inspectPayload, modelFixture, userContext } from "./helpers/uai9";
 
 // One refused name fails the whole request, so Claude gets the other tools; hosts with other rules get them all.
@@ -29,19 +36,6 @@ it.each([
 	);
 	expect(payload.tools?.map(sentTool => "name" in sentTool && sentTool.name)).toEqual(sent);
 });
-||||||| 571236a1085b
-import { normalizeAnthropicToolSchema } from "@oh-my-pi/pi-ai/providers/anthropic";
-=======
-import { resolveAnthropicBaseUrl } from "@oh-my-pi/pi-ai/providers/anthropic-http-options";
-import {
-	anthropicStrictnessHashedTools,
-	anthropicToolsRequest,
-	anthropicWireToolFields,
-	normalizeAnthropicToolSchema,
-} from "@oh-my-pi/pi-ai/providers/anthropic-tool-schema";
-import type { Model, TJsonSchema, Tool } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
->>>>>>> 899836acd5f0
 
 describe("normalizeAnthropicToolSchema — SDK whitelist", () => {
 	it("demotes unsupported property constraints while preserving supported keywords", () => {

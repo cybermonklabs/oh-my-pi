@@ -336,24 +336,14 @@ function buildAssistantMessage(
 }
 
 /**
-<<<<<<< HEAD
- * Stamp the replayed turns that carry a Gemini signature or an encrypted reasoning trace as `model`'s own: they
- * came from this gateway model, and a turn labeled as a foreign model loses both in `transformMessages`. Native
- * Gemini transports replay the raw signature; every other transport keeps the stored envelope. A trace is adopted
- * only when `model` can replay it (the trace policy on an OpenAI-compatible host); any other target loses it here,
- * since a foreign model would forward the ciphertext as its own native reasoning.
-||||||| 571236a1085b
- * Stamp the replayed tool-call turns that carry a Gemini signature as `model`'s own: they came from this gateway
- * model, and a turn labeled as a foreign model loses its signature in `transformMessages`. Native Gemini
- * transports replay the raw signature; every other transport keeps the stored envelope.
-=======
- * Stamp the replayed tool-call turns that carry a Gemini signature envelope ({@link isStoredGeminiSignature}) as
- * `model`'s own: they came from this gateway model, and a turn labeled as a foreign model loses its signature in
- * `transformMessages`. A turn whose calls carry no envelope (a Responses client echoes every call's item id as
- * its signature) keeps its foreign label, so each provider handles its reasoning as another model's. In an
- * adopted turn a call without an envelope carries no signature. Native Gemini transports replay the raw
- * signature; every other transport keeps the stored envelope.
->>>>>>> 899836acd5f0
+ * Stamp the replayed turns that carry a Gemini signature envelope ({@link isStoredGeminiSignature}) or an
+ * encrypted reasoning trace as `model`'s own: they came from this gateway model, and a turn labeled as a foreign
+ * model loses both in `transformMessages`. A turn whose calls carry no envelope (a Responses client echoes every
+ * call's item id as its signature) and that holds no replayable trace keeps its foreign label, so each provider
+ * handles its reasoning as another model's. In an adopted turn a call without an envelope carries no signature.
+ * Native Gemini transports replay the raw signature; every other transport keeps the stored envelope. A trace is
+ * adopted only when `model` can replay it (the trace policy on an OpenAI-compatible host); any other target loses
+ * it here, since a foreign model would forward the ciphertext as its own native reasoning.
  */
 export function adoptReplayedOpaqueReasoning(context: Context, model: Model): void {
 	const nativeGemini =
@@ -365,7 +355,6 @@ export function adoptReplayedOpaqueReasoning(context: Context, model: Model): vo
 		model.compat.encryptedReasoningTrace === true;
 	for (const message of context.messages) {
 		if (message.role !== "assistant") continue;
-<<<<<<< HEAD
 		const traces = encryptedReasoningTraces(message.content);
 		if (traces.length > 0 && !replaysTraces) {
 			// Keep the turn's own other blocks: only the foreign ciphertext goes.
@@ -374,17 +363,10 @@ export function adoptReplayedOpaqueReasoning(context: Context, model: Model): vo
 			);
 			message.content = content;
 		}
-		const carriesSignature = message.content.some(block => block.type === "toolCall" && block.thoughtSignature);
+		const carriesSignature = message.content.some(
+			block => block.type === "toolCall" && isStoredGeminiSignature(block.thoughtSignature),
+		);
 		if (!carriesSignature && (traces.length === 0 || !replaysTraces)) continue;
-||||||| 571236a1085b
-		if (!message.content.some(block => block.type === "toolCall" && block.thoughtSignature)) continue;
-=======
-		if (
-			!message.content.some(block => block.type === "toolCall" && isStoredGeminiSignature(block.thoughtSignature))
-		) {
-			continue;
-		}
->>>>>>> 899836acd5f0
 		message.provider = model.provider;
 		message.api = model.api;
 		message.model = model.id;

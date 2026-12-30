@@ -390,7 +390,8 @@ function formatRouteModelRejection(
 	parsed: ParsedFormatRequest,
 	model: Model<Api>,
 ): string | undefined {
-	if (model.api !== "openai-completions" && structuredResponseFormat(parsed.options.responseFormat) !== undefined) {
+	const responseFormat = structuredResponseFormat(parsed.options.responseFormat);
+	if (responseFormat !== undefined && !withResponseFormat(model.api, {}, responseFormat)) {
 		return responseFormatUnsupported(model);
 	}
 	const supportsOpenAIImageFileReferences =
@@ -505,17 +506,9 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 				if (message.stopReason === "aborted") {
 					return wire.errorResponse(499, "request_aborted", errorMessage);
 				}
-<<<<<<< HEAD
-				const classified = classifyGatewayError(message.errorClassificationMessage ?? errorMessage);
-				return turnErrorResponse(turn, classified.status, classified.type, errorMessage);
-||||||| 571236a1085b
-				const classified = classifyGatewayError(message.errorClassificationMessage ?? errorMessage);
-				return wire.errorResponse(classified.status, classified.type, errorMessage);
-=======
 				// The reply itself, not only its text: a call a guard held is no provider's refusal.
 				const classified = classifyGatewayError(message.errorMessage === undefined ? errorMessage : message);
-				return wire.errorResponse(classified.status, classified.type, errorMessage);
->>>>>>> 899836acd5f0
+				return turnErrorResponse(turn, classified.status, classified.type, errorMessage);
 			}
 			return json(
 				200,
@@ -628,24 +621,17 @@ async function handleFormatEndpoint(
 	let parsed: ParsedFormatRequest;
 	try {
 		parsed = route.module.parseRequest(body, req.headers);
-<<<<<<< HEAD
-		if (route.module === openaiChat) openaiChat.adoptReplayedOpaqueReasoning(parsed.context, model);
-||||||| 571236a1085b
-		if (route.module === openaiChat) openaiChat.adoptReplayedGeminiSignatures(parsed.context, model);
-=======
 		// Both wires replay a client's signed tool-call turns under the gateway's own label; adopt them as the
 		// resolved model's turns so transformMessages keeps their Gemini signatures.
 		if (route.module === openaiChat || route.module === openaiResponses) {
-			openaiChat.adoptReplayedGeminiSignatures(parsed.context, model);
+			openaiChat.adoptReplayedOpaqueReasoning(parsed.context, model);
 		}
->>>>>>> 899836acd5f0
 	} catch (error) {
 		if (controller.signal.aborted) return clientClosedResponse(route);
 		const message = error instanceof Error ? error.message : String(error);
 		return route.module.formatError(400, "invalid_request_error", message);
 	}
 	if (controller.signal.aborted) return clientClosedResponse(route);
-<<<<<<< HEAD
 	if (model.provider === "stencil") {
 		// Native body fields never opt a caller into a paid Cloud route. Like a pi-native
 		// serviceTier option, only an unscoped gateway credential can select it.
@@ -659,16 +645,6 @@ async function handleFormatEndpoint(
 		}
 		parsed.options.serviceTier = tier;
 	}
-	const responseFormat = structuredResponseFormat(parsed.options.responseFormat);
-	if (responseFormat !== undefined && !withResponseFormat(model.api, {}, responseFormat)) {
-		return route.module.formatError(400, "invalid_request_error", responseFormatUnsupported(model));
-	}
-||||||| 571236a1085b
-	if (model.api !== "openai-completions" && structuredResponseFormat(parsed.options.responseFormat) !== undefined) {
-		return route.module.formatError(400, "invalid_request_error", responseFormatUnsupported(model));
-	}
-=======
->>>>>>> 899836acd5f0
 
 	const requestRejection = formatRouteModelRejection(route, parsed, model);
 	if (requestRejection) return route.module.formatError(400, "invalid_request_error", requestRejection);
@@ -840,12 +816,8 @@ async function handlePiNative(
 	};
 	normalizeGatewayThinking(model, streamOpts);
 	if (bootOpts.fetch) streamOpts.fetch = bootOpts.fetch;
-<<<<<<< HEAD
 	let siblingRetryAtMs: number | undefined;
-||||||| 571236a1085b
-=======
 	if (bootOpts.retryRateLimits !== undefined) streamOpts.retryRateLimits = bootOpts.retryRateLimits;
->>>>>>> 899836acd5f0
 	streamOpts.apiKey = buildGatewayApiKeyResolver(
 		bootOpts,
 		model,
