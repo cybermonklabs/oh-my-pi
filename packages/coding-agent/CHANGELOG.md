@@ -56,6 +56,7 @@
 
 ### Fixed
 
+- A built-in provider's model list that is redirected to another host no longer takes the provider's key there: from the first hop to another origin the request carries none of its headers (an Anthropic `x-api-key` included) and no TLS client certificate. Before, Bun's fetch removed only `authorization`.
 - A side request (`/btw`, or an extension's `ctx.runEphemeralTurn`) that is still being prepared when its session closes is refused instead of going out with the secrets it should hide, and a session used again after its close still masks them.
 - A message that an extension sent with `triggerTurn` stays in the conversation when the usage check refuses its turn or Escape ends it; before, it was lost.
 - A turn that found no key for GitHub Copilot no longer deletes the stored login; only an answer of GitHub that rejects the token does.

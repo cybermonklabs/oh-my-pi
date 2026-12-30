@@ -253,6 +253,51 @@ const ADDITIVE_MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP: Readonly<Record<string, tr
 );
 
 /**
+ * `fetchImpl`, following each request's redirect chain itself (up to fetch's own limit of 20 hops).
+ * A hop that stays on the request's origin keeps every header and TLS option; from the first hop to
+ * another origin onward the request carries none of its own headers, so no credential
+ * (`authorization`, `x-api-key`, a signed request's headers, a cookie) follows it, even if a later
+ * hop returns; fetch adds its own defaults. Nor do a TLS client certificate, its key or its
+ * passphrase: the rest of `tls`, the certificate authorities it trusts included, goes on. fetch
+ * itself strips only `authorization` there.
+ */
+function withCredentialBoundary(fetchImpl: FetchImpl): FetchImpl {
+	const bounded = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+		let target = input instanceof Request ? input.url : String(input);
+		const origin = URL.parse(target)?.origin;
+		const headers = new Headers(input instanceof Request ? input.headers : undefined);
+		for (const [name, value] of new Headers(init?.headers)) headers.set(name, value);
+		let options: BunFetchRequestInit = { ...init, headers, redirect: "manual" };
+		let left = false;
+		for (let hop = 0; hop <= 20; hop++) {
+			const response = await fetchImpl(target, options);
+			const { status } = response;
+			const location =
+				status === 301 || status === 302 || status === 303 || status === 307 || status === 308
+					? response.headers.get("location")
+					: null;
+			if (!location) return response;
+			const next = URL.parse(location, target);
+			await response.body?.cancel();
+			if (!next || (next.protocol !== "http:" && next.protocol !== "https:")) {
+				throw new Error("invalid model list redirect");
+			}
+			if (!left && next.origin !== origin) {
+				left = true;
+				options = { ...options, headers: new Headers() };
+				if (options.tls) {
+					const { cert: _cert, key: _key, passphrase: _passphrase, ...tls } = options.tls;
+					options.tls = tls;
+				}
+			}
+			target = next.toString();
+		}
+		throw new Error("too many redirects");
+	};
+	return Object.assign(bounded, { preconnect: fetchImpl.preconnect });
+}
+
+/**
  * Bedrock provider-scoped fields to spread onto a model spec, dropping keys
  * that a provider override left unset so an override never clobbers an
  * existing value with `undefined`.
@@ -4397,7 +4442,9 @@ export class ModelRegistry {
 		const discoveryConfig = {
 			apiKey: isDiscoveryBearerApiKey(apiKey) ? apiKey : undefined,
 			baseUrl: this.#descriptorBaseUrl(descriptor.providerId),
-			fetch: this.#discoveryFetch(descriptor.providerId),
+			// Every list request follows its redirects through the credential boundary: a hop to another
+			// origin carries none of the request's headers, its key header (`x-api-key`) included.
+			fetch: withCredentialBoundary(this.#discoveryFetch(descriptor.providerId)),
 			// The models.dev catalog is shared across providers: one provider's proxy must not carry it.
 			catalogFetch: this.#fetch,
 		};
