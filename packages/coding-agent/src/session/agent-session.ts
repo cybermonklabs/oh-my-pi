@@ -3970,7 +3970,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			// A run about to leave its route sends the queued input on the next one, whose own check judges it.
 			if (this.agent.state.isStreaming && (await this.#nextTurnLeavesRoute(signal))) return;
-			if (!(await this.#runQueuedUsageAwarePreflight(signal))) {
+			// Input taken back while the check holds leaves nothing to dequeue: the dequeue takes nothing, not an abort.
+			const preflight = await this.#runQueuedUsageAwarePreflight(signal, () => this.agent.hasQueuedMessages());
+			if (preflight === false) {
 				signal?.throwIfAborted();
 				throw new DOMException("Usage preflight cancelled", "AbortError");
 			}
@@ -8163,10 +8165,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return failed;
 				}
 			};
+			const queuedOnly = request.options.queuedOnly === true;
 			if (!routeChange && cfgRetryUsageAwareFallback.get(this.settings)) {
-				if (!(await this.#runQueuedUsageAwarePreflight(signal))) {
-					return { status: "skipped", reason: "session-unavailable" };
-				}
+				// A queued drain's check ends with its only input once the host takes that input back.
+				const preflight = await this.#runQueuedUsageAwarePreflight(
+					signal,
+					queuedOnly ? () => this.agent.hasQueuedMessages() : undefined,
+				);
+				if (preflight === "no-queued-input") return { status: "skipped", reason: "should-continue-false" };
+				if (!preflight) return { status: "skipped", reason: "session-unavailable" };
 			}
 			const { moved } = await prepared(this.#serveRequestedModel(signal), { moved: false, canServe: true });
 			if (signal.aborted || this.#isDisposed || this.#abortInProgress) {
@@ -8181,7 +8188,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// maintenance first: a user submission's pass previewed by the composer
 			// chip (model switch, cold resume), then the window check. A run that left its
 			// route recorded the input of the turn it did not open, so that input is in the history.
-			const queuedOnly = request.options.queuedOnly === true;
 			if (moved || queuedOnly) {
 				const steering = this.agent.peekSteeringQueue();
 				const queued = !queuedOnly ? [] : steering.length > 0 ? steering : this.agent.peekFollowUpQueue();
@@ -11193,22 +11199,47 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	async #runQueuedUsageAwarePreflight(signal?: AbortSignal): Promise<boolean> {
+	/**
+	 * The usage check before a queued drain's dispatch. With `hasInput`, it ends as `no-queued-input` once `hasInput`
+	 * reports no queued input left: a host that takes the drain's only input back while the check holds ends the drain
+	 * with no run, and the check marks nothing.
+	 */
+	async #runQueuedUsageAwarePreflight(
+		signal?: AbortSignal,
+		hasInput?: () => boolean,
+	): Promise<boolean | "no-queued-input"> {
 		const generation = this.#promptGeneration;
+		let queue: { signal: AbortSignal; detach: () => void } | undefined;
+		if (hasInput) {
+			const controller = new AbortController();
+			const detach = this.agent.onQueueChange(() => {
+				if (!controller.signal.aborted && !hasInput()) controller.abort();
+			});
+			queue = { signal: controller.signal, detach };
+		}
 		try {
-			const allowed = await this.#runUsageAwarePreflight(signal);
+			if (hasInput?.() === false) return "no-queued-input";
+			const allowed = await this.#runUsageAwarePreflight(
+				queue ? (signal ? AbortSignal.any([signal, queue.signal]) : queue.signal) : signal,
+			);
 			// An interrupted preflight is not a usage denial. Its queue is still
 			// owned by the next turn, so it must not block the post-abort drain.
 			if (signal?.aborted || this.#promptGeneration !== generation) return false;
+			if (queue?.signal.aborted) return "no-queued-input";
 			this.#usagePreflightReadyForNextModelCall = allowed;
 			this.#usagePreflightReadyModel = allowed ? this.model : undefined;
 			this.#queuedMessageDrainBlocked = !allowed && this.agent.hasQueuedMessages();
 			return allowed;
 		} catch (error) {
+			if (queue?.signal.aborted && !signal?.aborted && this.#promptGeneration === generation) {
+				return "no-queued-input";
+			}
 			if (!signal?.aborted && this.#promptGeneration === generation) {
 				this.#queuedMessageDrainBlocked = this.agent.hasQueuedMessages();
 			}
 			throw error;
+		} finally {
+			queue?.detach();
 		}
 	}
 
