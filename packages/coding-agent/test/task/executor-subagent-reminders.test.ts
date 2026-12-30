@@ -385,7 +385,7 @@ describe("runSubprocess", () => {
 	it.each([
 		["prose follows a locally runnable tool call in the stop turn", true],
 		["the run ends without a final message", false],
-	])("fails an unstructured run when %s", async (_name, withToolCall) => {
+	])("reminds, then fails an unstructured run when %s", async (_name, withToolCall) => {
 		let prompts = 0;
 		const session = createMockSession(ctx => {
 			prompts++;
@@ -400,7 +400,9 @@ describe("runSubprocess", () => {
 			ctx.emit({ type: "agent_end", messages: [msg] });
 		});
 		const { result } = await run(session);
-		expect(prompts).toBe(1);
+		// Asked twice for the final message it owes before the empty end is reported;
+		// see test/task/executor-empty-final.test.ts.
+		expect(prompts).toBe(3);
 		expect(result.exitCode).toBe(1);
 		expect(result.stderr).toBe(SUBAGENT_WARNING_EMPTY_MESSAGE);
 	});

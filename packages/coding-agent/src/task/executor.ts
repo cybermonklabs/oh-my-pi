@@ -166,7 +166,13 @@ import { subprocessToolRegistry } from "./subprocess-tool-registry";
 import { recordStepsSent, type StepProgress, type StepReportRoute, sendStepReport } from "./steps";
 import type { WorkPoolYieldItem } from "./workpool-yield";
 import type { PromptCacheFanoutMember } from "./prompt-cache-fanout";
-import { MAX_YIELD_TOOL_ERRORS, remindUntilYield, supersedesYield, toolResultText } from "./yield-driver";
+import {
+	type FinalMessageReminders,
+	MAX_YIELD_TOOL_ERRORS,
+	remindUntilYield,
+	supersedesYield,
+	toolResultText,
+} from "./yield-driver";
 import {
 	type AgentDefinition,
 	MAX_OUTPUT_BYTES,
@@ -1699,7 +1705,10 @@ interface SubagentRunMonitor {
 	 * so the driver can send the next step. A failed yield still ends it.
 	 */
 	holdForSteps(held: boolean): void;
-	/** Clear the latched yield before the next step's prompt, so that step must deliver its own. */
+	/**
+	 * Clear the latched yield and the report turn before the next step's prompt, so that step must
+	 * deliver its own: the previous step's report was taken as that step's and is not this one's.
+	 */
 	beginStep(): void;
 	/** The abort kind for this run, when an abort was requested. */
 	abortKind(): AbortReason | undefined;
@@ -1733,6 +1742,12 @@ interface SubagentRunMonitor {
 	sawAssistantMessage(): boolean;
 	/** Whether the run received a tool result but never answered or reported after it. */
 	hasUnansweredToolResult(): boolean;
+	/**
+	 * Whether the session's retry gave up on the current run's last turn: an unsuccessful
+	 * `auto_retry_end` other than a cancel (the empty-stop retry cap drops that turn). Cleared when a
+	 * run starts.
+	 */
+	recoveryGaveUp(): boolean;
 	/** Final raw output: end-of-run assistant text when available, else accumulated chunks. */
 	rawOutput(): string;
 	scheduleProgress(flush?: boolean): void;
@@ -1813,6 +1828,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	let pausedLoopCollected = false;
 	/** The current loop has produced an assistant message; input before it is the loop's prompt. */
 	let loopAnswered = false;
+	/** See {@link SubagentRunMonitor.recoveryGaveUp}. */
+	let recoveryGaveUp = false;
 	const RECENT_OUTPUT_TAIL_BYTES = 8 * 1024;
 	let recentOutputTail = "";
 	let recentOutputDirty = false;
@@ -2826,6 +2843,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			case "agent_start":
 				pausedLoopCollected = false;
 				loopAnswered = false;
+				recoveryGaveUp = false;
 				break;
 
 			case "todo_reminder":
@@ -2923,6 +2941,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			if (event.type === "auto_retry_end") {
 				const attempt = progress.retryState?.attempt ?? event.attempt;
 				progress.retryState = undefined;
+				// A retry that ends unsuccessfully for any reason but a cancel gave up on the turn.
+				recoveryGaveUp = !event.success && event.finalError !== RETRY_CANCELLED_ERROR;
 				if (!event.success) {
 					progress.retryFailure = {
 						attempt,
@@ -3021,6 +3041,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			yieldAcceptedAt = undefined;
 			yieldInvalidatedByAsync = false;
 			awaitingToolReply = false;
+			lastReportTurnText = undefined;
+			answeringTodoReminder = false;
+			reminderClosingText = undefined;
 		},
 		// A soft stop that never escalated still identifies as a budget abort so
 		// the lifecycle can park the agent as resumable instead of killing it.
@@ -3069,6 +3092,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		captureSalvage,
 		lastAssistantSalvageText: () => lastAssistantSalvageText,
 		lastReportTurnText: reportTurnText,
+		recoveryGaveUp: () => recoveryGaveUp,
 		sawAssistantMessage: () => sawAssistantMessage,
 		hasUnansweredToolResult: () => !yieldCalled && awaitingToolReply && reportTurnText() === undefined,
 		rawOutput: () => (finalOutputChunks.length > 0 ? finalOutputChunks.join("") : outputChunks.join("")),
@@ -3125,6 +3149,8 @@ function stepReport(monitor: SubagentRunMonitor, structured: boolean, firstYield
 	return typeof assembled.data === "string" ? assembled.data : JSON.stringify(assembled.data, null, 2);
 }
 
+/** The `finalError` of the `auto_retry_end` that closes a retry the session cancelled before its continuation ran. */
+const RETRY_CANCELLED_ERROR = "Retry cancelled";
 const MAX_PROMPT_DISPATCH_ATTEMPTS = 4;
 const PROMPT_DISPATCH_IDLE_TIMEOUT_MS = 5_000;
 const UNANSWERED_TOOL_RESULT = "Subagent ended after a tool result without answering or yielding";
@@ -3166,9 +3192,11 @@ function endsRun(err: unknown): boolean {
  * remind the agent to `yield` ({@link remindUntilYield}), then
  * classify the terminal assistant state. A soft-budget stop short-circuits the
  * reminder ladder into a single forced final yield so partial findings still
- * come back as a real report. Without a `yield` tool (`structured: false`) an
- * idle turn already ended on the final message, so only a budget stop prompts
- * again: one tool-less wrap-up turn.
+ * come back as a real report. Without a `yield` tool (`structured: false`) the
+ * final message is the result: a run that went idle without one is asked for it
+ * up to two times ({@link remindUntilYield}), with its tools (a rate-limited turn
+ * the session's retry removed lands exactly there, with no error left to read),
+ * and a budget stop prompts one tool-less wrap-up turn.
  */
 async function driveSessionToResult(
 	session: AgentSession,
@@ -3235,15 +3263,17 @@ async function driveSessionToResult(
 	 * Local slash commands are disabled so an assignment always reaches the
 	 * model. `forceFinalYield` arms the monitor's forced-final latch only while
 	 * an attempt dispatches, so another turn's incremental `yield` during drop
-	 * recovery stays incremental.
+	 * recovery stays incremental. `abandon`, asked before each new attempt,
+	 * gives the prompt up instead.
 	 */
 	const dispatchPrompt = async (
 		text: string,
 		promptOptions: PromptOptions,
 		label: string,
-		{ forceFinalYield = false }: { forceFinalYield?: boolean } = {},
+		{ forceFinalYield = false, abandon }: { forceFinalYield?: boolean; abandon?: () => boolean } = {},
 	): Promise<void> => {
 		for (let attempt = 1; attempt <= MAX_PROMPT_DISPATCH_ATTEMPTS; attempt++) {
+			if (attempt > 1 && abandon?.()) return;
 			if (forceFinalYield) session.forcedFinalYield = true;
 			try {
 				await awaitAbortable(session.prompt(text, { ...promptOptions, runCommands: false, throwOnDrop: true }));
@@ -3313,18 +3343,31 @@ async function driveSessionToResult(
 			}
 		});
 
+		// One per step input (the whole drive when there are no steps), not per ladder entry: the
+		// barrier below enters the ladder again after every settled job.
+		const finalMessage: FinalMessageReminders | undefined = structured
+			? undefined
+			: {
+					given: () => monitor.lastReportTurnText() !== undefined,
+					terminal: () => monitor.recoveryGaveUp() || costCapRefusal() !== undefined,
+					sent: 0,
+				};
 		const runYieldLadder = (): Promise<void> =>
 			remindUntilYield({
 				session,
 				structured,
+				finalMessage,
 				yielded: () => monitor.yieldCalled(),
 				stopped: () => abortSignal.aborted,
 				budgetStop: { requested: () => monitor.budgetStopRequested(), wait: () => monitor.waitForBudgetStop() },
-				send: async (reminder, promptOptions, final) => {
+				send: async (reminder, promptOptions, final, abandon) => {
 					try {
 						// Armed for this prompt's turn only — the quiescence barrier's
 						// later notice turn may legitimately submit more sections.
-						await dispatchPrompt(reminder, promptOptions, "yield reminder", { forceFinalYield: final });
+						await dispatchPrompt(reminder, promptOptions, structured ? "yield reminder" : "reminder", {
+							forceFinalYield: final,
+							abandon,
+						});
 						await awaitAbortable(session.waitForIdle());
 					} catch (err) {
 						if (endsRun(err)) throw err;
@@ -3509,6 +3552,7 @@ async function driveSessionToResult(
 			stepYieldStart = recordedYields(monitor.progress).length;
 			monitor.holdForSteps(next + 1 < steps.prompts.length);
 			monitor.beginStep();
+			if (finalMessage) finalMessage.sent = 0;
 			resetYieldTurnState(session.getToolByName("yield"));
 			recordStepsSent(session.sessionManager, next + 1);
 			const stepPrompt = steps.prompts[next];
