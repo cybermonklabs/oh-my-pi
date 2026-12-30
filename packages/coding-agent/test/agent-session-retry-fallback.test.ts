@@ -852,6 +852,51 @@ describe("AgentSession retry fallback", () => {
 		expect(session.model?.provider).toBe("anthropic");
 	});
 
+	describe.each([
+		{
+			refusal: "an account pool none of whose accounts can serve",
+			message: "is restricted to its OAuth account pool",
+			refuse: (session: AgentSession) => {
+				h.authStorage.sessions.restrict("anthropic", session.sessionId, ["email:spent@example.test|org:spent"]);
+			},
+		},
+		{
+			refusal: "a login whose refresh fails",
+			message: "OAuth token refresh failed for provider anthropic: ETIMEDOUT",
+			refuse: () => {
+				const getApiKey = h.registry.getApiKey.bind(h.registry);
+				vi.spyOn(h.registry, "getApiKey").mockImplementation((model, ...rest) =>
+					model.provider === "anthropic"
+						? Promise.reject(new AIError.OAuthRefreshUnavailableError("anthropic", new Error("ETIMEDOUT")))
+						: getApiKey(model, ...rest),
+				);
+			},
+		},
+	])("a prompt whose key check meets $refusal", ({ message, refuse }) => {
+		function refused(setup: FallbackSetup) {
+			const run = h.fallback(setup);
+			refuse(run.session);
+			const dropped: string[] = [];
+			run.session.setPromptDropped(prompt => dropped.push(prompt.text));
+			return { ...run, dropped };
+		}
+
+		it("is served by the fallback chain", async () => {
+			const { session, requested, dropped } = refused({ chains: [MINI] });
+			await turn(session, "Go on without that login");
+			expect(requested).toEqual([MINI]);
+			expect(dropped).toEqual([]);
+		});
+
+		it("comes back to the person with the reason when no other model can serve", async () => {
+			const { session, requested, dropped } = refused({});
+			await expect(session.prompt("A long typed text")).rejects.toThrow(message);
+			expect(dropped).toEqual(["A long typed text"]);
+			expect(requested).toEqual([]);
+			expect(session.messages).toEqual([]);
+		});
+	});
+
 	describe("retry.fallbackNotice", () => {
 		/** A fallback run that keeps each request's messages as sent; the default conversion drops hidden messages. */
 		function noticeRun(setup: FallbackSetup & { respond: Responder }) {
