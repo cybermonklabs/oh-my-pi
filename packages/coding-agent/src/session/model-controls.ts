@@ -330,7 +330,11 @@ export class ModelControls {
 	async setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: TemporaryModelOptions & { prewalk?: boolean; metadataResolved?: boolean },
+		options?: TemporaryModelOptions & {
+			prewalk?: boolean;
+			metadataResolved?: boolean;
+			selectionIsCurrent?: () => boolean;
+		},
 		selection: "explicit" | "automatic" | "agent" = "explicit",
 		isCurrent?: () => boolean,
 	): Promise<boolean> {
@@ -342,7 +346,7 @@ export class ModelControls {
 		const targetModel = options?.metadataResolved
 			? model
 			: await this.#host.modelRegistry.refreshSelectedModelMetadata(model);
-		if (isCurrent?.() === false) return false;
+		if (isCurrent?.() === false || options?.selectionIsCurrent?.() === false) return false;
 		const speed = options?.speed;
 		if (speed) {
 			const error = modelSpeedError(targetModel, speed);
@@ -355,6 +359,7 @@ export class ModelControls {
 			targetModel,
 			selection === "automatic" ? "automatic" : "explicit",
 		);
+		if (options?.selectionIsCurrent?.() === false) return false;
 		// Identity, not object equality: the agent's resolver and metadata rebinds swap in refitted rows of the
 		// same model. Only a different model means another selection replaced this one during reconciliation.
 		const landed = routedModelsAreEqual(this.#model, targetModel);

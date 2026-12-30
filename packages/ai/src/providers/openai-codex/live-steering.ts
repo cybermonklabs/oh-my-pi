@@ -121,7 +121,7 @@ export class CodexSteerPump {
 				// The response ended while the input was being prepared: the caller
 				// delivers it with its next request instead.
 				const input = signal.aborted ? undefined : this.#toInput(claim.messages);
-				if (!input) {
+				if (!input || claim.canSend?.() === false) {
 					claim.reject();
 					return;
 				}

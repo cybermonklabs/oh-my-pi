@@ -161,7 +161,7 @@ export interface AgentOptions extends AgentToolCallingOptions {
 	 * Optional transform applied after provider context assembly and before
 	 * telemetry capture/provider send.
 	 */
-	transformProviderContext?: (context: Context, model: Model, signal?: AbortSignal) => Context | Promise<Context>;
+	transformProviderContext?: AgentLoopConfig["transformProviderContext"];
 
 	/**
 	 * The transform for requests built outside the loop ({@link Agent.buildSideRequestContext}), where
@@ -589,6 +589,8 @@ export class Agent {
 	streamFn: StreamFn;
 	/** Synchronous boundary where the loop commits input events. */
 	onInputMessagesEmitted?: AgentLoopConfig["onInputMessagesEmitted"];
+	getInputOwnership?: AgentLoopConfig["getInputOwnership"];
+	discardUnownedInput?: AgentLoopConfig["discardUnownedInput"];
 	getApiKey?: (model: Model) => Promise<ApiKey | undefined> | ApiKey | undefined;
 	/** Prepare actual queue deliveries after dequeue gates; commit runs only while ownership remains valid. */
 	prepareQueuedMessages?: PrepareQueuedMessages;
@@ -2713,6 +2715,9 @@ export class Agent {
 				}
 				return this.#dequeueAfterHooks("steering", signal ?? loopSignal);
 			},
+			getInputOwnership: this.getInputOwnership,
+			discardUnownedInput: this.discardUnownedInput,
+			isInputSuppressed: message => this.#withdrawnMessages.get(loopAbortController)?.has(message) === true,
 			isUndeliveredQueuedMessage: message =>
 				this.#withdrawnMessages.get(loopAbortController)?.has(message) === true ||
 				this.#isUndeliveredQueuedMessage(message),
@@ -2774,6 +2779,13 @@ export class Agent {
 					(event.type === "message_start" || event.type === "message_end") &&
 					event.message.role === "toolResult"
 				) {
+					if (config.getInputOwnership?.(event.message)?.ownsJournal() === false) {
+						if (partial === event.message) {
+							partial = null;
+							this.#state.streamMessage = null;
+						}
+						continue;
+					}
 					const notice = this.#lateToolResultNotice(event.message);
 					if (notice) event = { ...event, message: notice };
 				}

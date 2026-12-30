@@ -127,6 +127,7 @@ import {
 import { demotedReasoningRefusals } from "./provider-refusal";
 import { type CustomMessageEntry, EPHEMERAL_MODEL_CHANGE_ROLE, type SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
+import { bindInputLifetime, currentInputLifetime, type InputLifetime, runWithInputLifetime } from "./input-lifetime";
 import { isUserQueuedMessage } from "./queued-messages";
 import { sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
 import { journalJudgmentUsage, judgeGateOpen } from "../judgment";
@@ -1231,8 +1232,9 @@ export class TurnRecovery {
 		messages: AgentMessage[],
 		options?: { toolChoice?: ToolChoice },
 		onClaimed?: () => void,
-	): Promise<void> {
-		return this.#promptAgentWithIdleRetry(messages, options, onClaimed);
+		lifetime?: InputLifetime,
+	): Promise<boolean> {
+		return this.#promptAgentWithIdleRetry(messages, options, onClaimed, lifetime);
 	}
 
 	/** Parses provider retry and rate-limit reset hints into a delay. */
@@ -4449,9 +4451,13 @@ export class TurnRecovery {
 		messages: AgentMessage[],
 		options?: { toolChoice?: ToolChoice },
 		onClaimed?: () => void,
-	): Promise<void> {
+		lifetime?: InputLifetime,
+	): Promise<boolean> {
 		const deadline = Date.now() + 30_000;
+		for (const message of messages) bindInputLifetime(message, lifetime);
 		for (;;) {
+			if (lifetime?.selectionPending) await lifetime.waitForSelection();
+			if (lifetime?.isCurrent() === false) return false;
 			// A claim whose synchronous prefix throws (busy agent, missing
 			// model) returns an already-rejected promise. Probe for that
 			// before firing `onClaimed`: a busy-retry parked behind an
@@ -4460,17 +4466,20 @@ export class TurnRecovery {
 			// still surfaces at the await below.
 			let claimFailed = false;
 			try {
-				const claim = this.#host.agent.prompt(messages, options).then(undefined, error => {
-					claimFailed = true;
-					throw error;
-				});
+				const claim = runWithInputLifetime(lifetime, () => this.#host.agent.prompt(messages, options)).then(
+					undefined,
+					error => {
+						claimFailed = true;
+						throw error;
+					},
+				);
 				// One microtask turn: an already-rejected promise's reaction
 				// job is queued ahead of this await's continuation, so
 				// `claimFailed` is settled by the time we resume.
 				await Promise.resolve();
 				if (!claimFailed) onClaimed?.();
 				await claim;
-				return;
+				return !(lifetime?.dispatched === false && !lifetime.ownsJournal());
 			} catch (err) {
 				if (!(err instanceof AgentBusyError)) {
 					throw err;
@@ -4571,6 +4580,12 @@ export class TurnRecovery {
 	 * @returns true if retry was initiated, false if no failed turn to retry or agent is busy
 	 */
 	async retry(prunedTerminalFailure?: AssistantMessage, options?: { replayTools?: boolean }): Promise<boolean> {
+		const lifetime = currentInputLifetime(this.#host.sessionManager);
+		const assertCurrent = () => {
+			if (lifetime?.isCurrent() === false)
+				throw new DOMException("The selected session changed before dispatch.", "AbortError");
+		};
+		assertCurrent();
 		if (this.#host.isStreaming() || this.#host.isCompacting() || this.isRetrying) return false;
 
 		const replayTools = options?.replayTools !== false;
@@ -4579,7 +4594,7 @@ export class TurnRecovery {
 		if (activeTurnEnd !== undefined) {
 			const replayStart = replayTools ? toolReplayStart(messages) : undefined;
 			if (replayStart !== undefined) {
-				await this.#stripForToolReplay(messages, replayStart);
+				await this.#stripForToolReplay(messages, replayStart, assertCurrent);
 			} else {
 				// Remove the failed/aborted assistant message plus its synthetic tool
 				// results (same as auto-retry does before re-attempting), keeping the
@@ -4597,14 +4612,15 @@ export class TurnRecovery {
 			// The boundary is already gone from active context; when the intact
 			// failed batch is still the tail, replay the tools directly.
 			const replayStart = replayTools ? toolReplayStart(messages) : undefined;
-			if (replayStart !== undefined) await this.#stripForToolReplay(messages, replayStart);
+			if (replayStart !== undefined) await this.#stripForToolReplay(messages, replayStart, assertCurrent);
 		}
+		assertCurrent();
 
 		// Reset retry budget for a fresh attempt
 		this.#retryAttempt = 0;
 
 		// Re-attempt the turn
-		this.#host.scheduleAgentContinue({ source: "manual-retry", delayMs: 1 });
+		this.#host.scheduleAgentContinue(bindInputLifetime({ source: "manual-retry", delayMs: 1 }, lifetime));
 
 		return true;
 	}
@@ -4636,7 +4652,11 @@ export class TurnRecovery {
 	 * on replay — then cut the active context to the same point. Trailing eval
 	 * snapshots go too: none may sit between the calls and their re-run results.
 	 */
-	async #stripForToolReplay(messages: readonly AgentMessage[], replayStart: number): Promise<void> {
+	async #stripForToolReplay(
+		messages: readonly AgentMessage[],
+		replayStart: number,
+		assertCurrent?: () => void,
+	): Promise<void> {
 		const tail = messages[conversationEnd(messages) - 1];
 		if (tail?.role === "assistant") {
 			try {
@@ -4647,6 +4667,7 @@ export class TurnRecovery {
 				});
 			}
 		}
+		assertCurrent?.();
 		const anchor = messages[replayStart - 1] as AssistantMessage;
 		const branch = this.#host.sessionManager.getBranchView();
 		const anchorEntry = this.#assistantBranchEntry(branch, anchor);

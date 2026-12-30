@@ -90,6 +90,18 @@ afterEach(async () => {
 });
 
 describe("Cursor caller headers reach the wire", () => {
+	it.each([false, true])("checks ownership before opening the Cursor run (stale: %s)", async stale => {
+		const baseUrl = await startServer();
+		const result = await streamCursor(makeModel(baseUrl), context, {
+			apiKey: "test-token",
+			beforeWireDispatch: () => {
+				if (stale) throw new DOMException("The selected journal changed", "AbortError");
+			},
+		}).result();
+		expect(received[":path"]).toBe(stale ? undefined : "/agent.v1.AgentService/Run");
+		if (!stale) expect(result.content).toMatchObject([{ type: "text", text: "ok" }]);
+	});
+
 	it("forwards ordinary caller headers with case normalization", async () => {
 		const sent = await send({ "X-Trace": "abc", "x-waygate-activity": "mode=plan" });
 		expect(sent["x-trace"]).toBe("abc");

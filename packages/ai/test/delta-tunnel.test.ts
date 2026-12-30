@@ -20,7 +20,7 @@ import { DeltaTunnelSession, DeltaTunnelSessions } from "@oh-my-pi/pi-ai/provide
 import { ResponsesWebSocketTransportError } from "@oh-my-pi/pi-ai/providers/responses-websocket-connection";
 import { complete, completeSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Api, Context, FetchImpl } from "@oh-my-pi/pi-ai/types";
-import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import { transportFetch, withTransportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { tunnelFetch } from "@oh-my-pi/pi-ai/utils/tunnel-fetch";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { createInitialAssistantMessage } from "../src/providers/assistant-stream";
@@ -1661,6 +1661,44 @@ describeTunnel("pi-native provider delta tunnel", () => {
 });
 
 describeTunnel("stencil provider delta tunnel", () => {
+	it.each([
+		{ stale: false, fallback: false, frames: 1, posts: 0 },
+		{ stale: true, fallback: false, frames: 0, posts: 0 },
+		{ stale: false, fallback: true, frames: 0, posts: 1 },
+		{ stale: true, fallback: true, frames: 0, posts: 0 },
+	])("checks the journal after the delta tunnel upgrade ($stale, $fallback)", async scenario => {
+		let current = true;
+		const server = startScripted((ws, seq) => answer(ws, seq, "tunnel"), {
+			refuse() {
+				current = !scenario.stale;
+				if (scenario.fallback) return new Response("try HTTP", { status: 503 });
+			},
+		});
+		const model = stencilModel(server.url, "vendor/chat-test", "openai-completions");
+		const refusal = new DOMException("The selected journal changed", "AbortError");
+		const options = withTransportFetch(model, {
+			fetch: undefined as FetchImpl | undefined,
+			deltaTunnel: true,
+			sessionId: "journal-ownership",
+			beforeWireDispatch() {
+				if (!current) throw refusal;
+			},
+		});
+		const fetch = options.fetch;
+		if (!fetch) throw new Error("Expected the configured tunnel transport");
+		const response = post(fetch, server.url, JSON.stringify({ input: "held input" }));
+		const outcome = await response.then(
+			async result => ({ text: await result.text(), refused: false }),
+			error => ({ text: "", refused: error === refusal }),
+		);
+		expect(server.upgrades).toBe(1);
+		expect([server.requests.length, server.httpCalls]).toEqual([scenario.frames, scenario.posts]);
+		expect(outcome).toEqual({
+			text: scenario.stale ? "" : scenario.fallback ? "http" : "tunnel",
+			refused: scenario.stale,
+		});
+	});
+
 	const ROUTES = [
 		{
 			id: "anthropic/claude-test",

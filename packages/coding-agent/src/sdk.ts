@@ -17,6 +17,7 @@ import {
 	type ThinkingLevel,
 	telemetrySessionId,
 	wireModelKey,
+	type ProviderInputScope,
 } from "@oh-my-pi/pi-agent-core";
 import type {
 	AssistantMessageEventStream,
@@ -301,6 +302,7 @@ import { describeUsageFallback, earliestUsageReset } from "./session/retry-fallb
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
 import { completionRecord, journalCompletion } from "./session/model-usage-journal";
+import { captureInputLifetime } from "./session/input-lifetime";
 import { extractSessionInit, SessionManager } from "./session/session-manager";
 import { customSessionStorage } from "./session/session-storage";
 import { cfgOffline } from "./config/auxiliary-model-policy";
@@ -5579,6 +5581,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			sessionId: sessionManager.getSessionId(),
 			costGate: currentCostGate(),
 			usageLedger: sessionManager,
+			journalLifetime: captureInputLifetime(sessionManager),
 		}));
 		// One transform per conversation: the date/cwd reminder remembers what each
 		// conversation was sent, and `sent` what became of its images, so the main loop
@@ -5587,9 +5590,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			dateCwdReminder = new DateCwdReminderInjector(),
 			sent = new SentImages({ epoch: sentFormEpoch }),
 		) => {
-			return async (context: Context, transformModel: Model, signal?: AbortSignal): Promise<Context> => {
+			return async (
+				context: Context,
+				transformModel: Model,
+				signal?: AbortSignal,
+				inputs?: ProviderInputScope,
+			): Promise<Context> => {
+				const journal = sessionManager.getJournalIdentity();
 				// First, so the obfuscator also redacts secrets a description read off an image.
-				let transformed = await imageDescriptions.transform(context, transformModel, signal);
+				let transformed = await imageDescriptions.transform(context, transformModel, signal, inputs);
+				if (journal !== sessionManager.getJournalIdentity() || signal?.aborted) return transformed;
 				// Before the obfuscator, so it also redacts the source paths the dropped recordings' notes name.
 				transformed = clampProviderContextAudio(transformed, transformModel, cfgImagesEvictionStep.get(settings));
 				transformed = obfuscateProviderContext(secrets.obfuscator, transformed);

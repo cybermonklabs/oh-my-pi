@@ -68,6 +68,7 @@ export interface DeltaTunnelRequest {
 	/** Owned by the session once the server accepted it: kept as the anchor and zeroed when that is dropped. */
 	body: Uint8Array;
 	signal?: AbortSignal;
+	beforeSend?: () => void;
 }
 
 export interface DeltaTunnelResponse {
@@ -346,9 +347,19 @@ export class DeltaTunnelSession {
 					if (frame.type === "req") wireBytes += tunnelRequestOverhead(seq, frame.header) + frame.chunk.length;
 					else if (frame.type === "req_more") wireBytes += tunnelRequestOverhead(seq) + frame.chunk.length;
 				}
-				options.onSend?.(wireBytes);
 				const [head, ...more] = frames as unknown as Record<string, unknown>[];
-				const events = this.connection.streamRequest({ send: head, more }, {});
+				const events = this.connection.streamRequest(
+					{
+						send: head,
+						more,
+						beforeSend: () => {
+							signal?.throwIfAborted();
+							request.beforeSend?.();
+							options.onSend?.(wireBytes);
+						},
+					},
+					{},
+				);
 				let first: TunnelFrame;
 				try {
 					const next = await events.next();

@@ -85,6 +85,7 @@ export interface AgyStepOptions {
 	cwd?: string;
 	reasoning?: string;
 	signal?: AbortSignal;
+	beforeWireDispatch?: () => void;
 	/** Non-secret credential revision; a changed revision restarts agy's native token cache. */
 	credentialVersion?: string;
 }
@@ -450,7 +451,9 @@ export class AgyHost implements ProviderSessionState {
 			if (plan.kind === "resume") {
 				const pending = this.#pending;
 				if (pending?.drain) await this.#setup(pending.drain);
+				options.signal?.throwIfAborted();
 				if (plan.toolResult && (!pending || pending.state === "detached")) {
+					options.beforeWireDispatch?.();
 					this.#releasePending();
 					this.#prompt(model.id, [...lateToolResultPrompt(plan.toolResult), ...plan.input.flatMap(inputBlocks)]);
 				} else {
@@ -459,6 +462,7 @@ export class AgyHost implements ProviderSessionState {
 					const steer = [...(delivery?.prompt ?? []), ...plan.input.flatMap(inputBlocks)];
 					if (steer.length > 0) {
 						const previous = this.#turn;
+						options.beforeWireDispatch?.();
 						this.#prompt(model.id, steer);
 						// The old prompt settling proves agy accepted the steer before the held tool resumes.
 						if (previous) await this.#awaitSteerAcceptance(previous);
@@ -467,6 +471,8 @@ export class AgyHost implements ProviderSessionState {
 					if (delivery) {
 						if (this.#pending !== pending || !pending || pending.state !== "parked")
 							throw new Error("Antigravity CLI tool continuation was interrupted");
+						options.signal?.throwIfAborted();
+						options.beforeWireDispatch?.();
 						this.#releasePending()?.settle(delivery.mcp);
 						// agy awaits every sibling call of one response, so the next one becomes this step's tool call.
 						const sibling = this.#queued.shift();
@@ -475,6 +481,8 @@ export class AgyHost implements ProviderSessionState {
 				}
 			} else {
 				if (!replay?.length) throw new Error("Antigravity CLI has nothing new to send for this request");
+				options.signal?.throwIfAborted();
+				options.beforeWireDispatch?.();
 				this.#prompt(model.id, replay);
 			}
 			await step.done.promise;

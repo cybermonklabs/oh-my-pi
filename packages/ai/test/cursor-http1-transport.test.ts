@@ -13,6 +13,33 @@ async function drain(response: AssistantMessageEventStream, onEvent?: (type: str
 	return { result: await response.result(), terminalEvents };
 }
 
+it.each([false, true])("checks ownership before opening Cursor RunSSE (stale: %s)", async stale => {
+	let opens = 0;
+	let appends = 0;
+	const runSse = startCursorRunSse({
+		onOpen() {
+			opens++;
+		},
+		onAppend() {
+			appends++;
+		},
+	});
+	try {
+		const { result } = await drain(
+			runSse.turn({
+				transport: "http1",
+				beforeWireDispatch: () => {
+					if (stale) throw new DOMException("The selected journal changed", "AbortError");
+				},
+			}),
+		);
+		expect([opens, appends]).toEqual(stale ? [0, 0] : [1, 1]);
+		if (!stale) expect(result.stopReason).toBe("stop");
+	} finally {
+		runSse.stop();
+	}
+});
+
 it("streams through RunSSE and sends a unary AgentClientMessage through BidiAppend", async () => {
 	const opens: Array<{ id: string; streaming: string | null }> = [];
 	const appends: Array<{

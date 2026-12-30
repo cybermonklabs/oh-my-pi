@@ -258,6 +258,17 @@ const marked = (text: string) => [{ type: "input_text", text, prompt_cache_break
 
 // These tests exercise the public provider stream against real Bun HTTP/WS endpoints.
 describe("standard OpenAI Responses WebSocket opt-in", () => {
+	it.each([false, true])("checks ownership before sending a response.create frame (stale: %s)", async stale => {
+		const f = endpoint(script("WIRE"));
+		const result = await f.run({
+			beforeWireDispatch: () => {
+				if (stale) throw new DOMException("The selected journal changed", "AbortError");
+			},
+		});
+		expect(f.counts()).toEqual({ ws: stale ? 0 : 1, upgrades: 1, http: 0 });
+		if (!stale) expectText(result, "WIRE");
+	});
+
 	it.each(localRejections)("settles %s locally", async (_name, extra, stopReason, message, upgrades) => {
 		const f = endpoint();
 		let payloadCalls = 0;

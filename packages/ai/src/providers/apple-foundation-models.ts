@@ -289,6 +289,8 @@ export const streamAppleFoundationModels: StreamFunction<"apple-foundation-model
 			const { request, encodedPaths } = buildRequest(model, context, options);
 			await options.onPayload?.(request, model);
 			stream.push({ type: "start", partial: output });
+			options.signal?.throwIfAborted();
+			options.beforeWireDispatch?.();
 			for await (const event of generate(request, options.signal)) {
 				switch (event.type) {
 					case "text": {

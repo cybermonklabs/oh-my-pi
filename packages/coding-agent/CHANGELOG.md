@@ -9,6 +9,10 @@
 - Extensions can take tagged input back while it waits with `ctx.withdrawQueued(tags, { forInterrupt? })`, which also reports the tags a run had already taken ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).
 - Custom messages and custom transcript entries keep the caller's optional `tag` when a session is reopened ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).
 
+### Fixed
+
+- Remote procedure call (RPC) and extension input stays with the journal selected when it was submitted. `pi.sendUserInput(text, { expectedSessionId })` checks the supplied ID before running input hooks. A withdrawn image stops its pending Vision description unless another active input still owns that image. ([INFRA-10348](https://dispatch.tail12ec1c.ts.net/issues/INFRA-10348))
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes

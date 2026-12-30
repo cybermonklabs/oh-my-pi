@@ -1933,6 +1933,20 @@ export function runGitLabDuoWorkflowSocket(
 		return promise;
 	}
 	options.signal?.addEventListener("abort", abort, { once: true });
+	const send = (
+		payload: GitLabDuoWorkflowActionResponse | { startRequest: GitLabDuoWorkflowStartRequest },
+	): boolean => {
+		try {
+			options.signal?.throwIfAborted();
+			options.beforeWireDispatch?.();
+			ws.send(JSON.stringify(payload));
+			return true;
+		} catch (error) {
+			settle("closed", error);
+			close();
+			return false;
+		}
+	};
 
 	const active = state.providerSessionState?.active;
 	const handleSocketResult = (
@@ -2058,7 +2072,7 @@ export function runGitLabDuoWorkflowSocket(
 		// outbox future and the workflow continues on the same connection.
 		const responses = Array.isArray(resumeResponse) ? resumeResponse : [resumeResponse];
 		for (const response of responses) {
-			ws.send(JSON.stringify(response));
+			if (!send(response)) break;
 		}
 	} else {
 		ws.onopen = () => {
@@ -2071,7 +2085,7 @@ export function runGitLabDuoWorkflowSocket(
 				mcpTools: startPayload.mcpTools.length,
 				preapprovedTools: startPayload.preapproved_tools.length,
 			});
-			ws.send(JSON.stringify({ startRequest: startPayload }));
+			send({ startRequest: startPayload });
 		};
 	}
 	resetIdleTimer();

@@ -927,6 +927,8 @@ export interface StreamOptions {
 	maxInFlightRequests?: Record<string, number>;
 	/** Called after the provider slot is acquired, before each model dispatch; throwing refuses that attempt. */
 	beforeDispatch?: () => void;
+	/** @internal Called at transport send. A setup send checks ownership without opening the model turn. */
+	beforeWireDispatch?: (startsModelRequest?: boolean) => void;
 	/** @internal Keep the in-flight permit until a provider's bounded terminal drain finishes. */
 	waitForTerminalDrain?: boolean;
 	/**
@@ -1111,6 +1113,8 @@ export interface LiveSteering {
  */
 export interface LiveSteerClaim {
 	readonly messages: readonly UserMessage[];
+	/** Recheck the exact claim immediately before the provider sends its control frame. */
+	canSend?(): boolean;
 	/** Told that the input was sent, before the server acknowledges it. */
 	markSent?(): void;
 	/** The server owns the input: the caller records it right after the current response. */

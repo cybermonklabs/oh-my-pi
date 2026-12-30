@@ -157,6 +157,7 @@ import {
 	type CustomMessage,
 } from "./messages";
 import { type CompletionJournal, journalCompletion } from "./model-usage-journal";
+import type { InputLifetime } from "./input-lifetime";
 import { isTerminalTextAssistantAnswer, queuedSubmissionQuery } from "./queued-messages";
 import {
 	resolveCompactionConfiguredTarget,
@@ -747,7 +748,7 @@ export interface SessionMaintenanceHost {
 	setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean },
+		options?: { ephemeral?: boolean; selectionIsCurrent?: () => boolean },
 	): Promise<void>;
 	abort(options?: {
 		goalReason?: "interrupted" | "internal";
@@ -2564,6 +2565,7 @@ export class SessionMaintenance {
 			explicitNewContextRequest?: boolean;
 			detachPostCommit?: boolean;
 			idleTrigger?: IdleCompactionTrigger;
+			replay?: InputLifetime;
 		},
 	): Promise<CompactionCheckResult> {
 		const model = this.#model;
@@ -2580,6 +2582,8 @@ export class SessionMaintenance {
 		this.#autoCompactionAbortController?.abort();
 		const controller = new AbortController();
 		this.#autoCompactionAbortController = controller;
+		const replay = options.replay;
+		const signal = replay ? AbortSignal.any([controller.signal, replay.signal]) : controller.signal;
 		const generation = this.#host.promptGeneration();
 		const suppressContinuation = options.suppressContinuation === true;
 		const shouldAutoContinue =
@@ -2590,7 +2594,7 @@ export class SessionMaintenance {
 		const emitAuto = this.#autoCompactionEmitter(undefined, options.idleTrigger);
 		try {
 			await emitAuto({ type: "auto_compaction_start", reason, action: "context-full" }, false);
-			if (controller.signal.aborted) {
+			if (signal.aborted || replay?.isCurrent() === false) {
 				await emitAuto(
 					{
 						type: "auto_compaction_end",
@@ -2612,7 +2616,7 @@ export class SessionMaintenance {
 					preparation,
 					branchEntries: this.#host.sessionManager.getModelBranch(),
 					customInstructions: undefined,
-					signal: controller.signal,
+					signal,
 				})) as SessionBeforeCompactResult | undefined;
 				if (hookResult?.cancel) {
 					await emitAuto(
@@ -2632,25 +2636,26 @@ export class SessionMaintenance {
 					fromExtension = true;
 				}
 			}
-			if (controller.signal.aborted || !this.#usesExperimentalContextManagement()) {
+			if (signal.aborted || replay?.isCurrent() === false || !this.#usesExperimentalContextManagement()) {
 				await emitAuto(
 					{
 						type: "auto_compaction_end",
 						action: "context-full",
 						result: undefined,
-						aborted: controller.signal.aborted,
+						aborted: signal.aborted,
 						willRetry: false,
-						skipped: !controller.signal.aborted,
+						skipped: !signal.aborted,
 					},
 					detachPostCommit,
 				);
 				return COMPACTION_CHECK_NONE;
 			}
 
-			const prepared = await this.#prepareCompactionFromHooks(preparation, hookCompaction, controller.signal);
+			const prepared = await this.#prepareCompactionFromHooks(preparation, hookCompaction, signal);
 			const branchRewritten = this.#branchRewrittenSince(sourceLeafId);
 			if (
-				controller.signal.aborted ||
+				signal.aborted ||
+				replay?.isCurrent() === false ||
 				!this.#usesExperimentalContextManagement() ||
 				this.#host.sessionId() !== sourceSessionId ||
 				branchRewritten ||
@@ -2661,9 +2666,9 @@ export class SessionMaintenance {
 						type: "auto_compaction_end",
 						action: "context-full",
 						result: undefined,
-						aborted: controller.signal.aborted,
+						aborted: signal.aborted,
 						willRetry: false,
-						skipped: !controller.signal.aborted,
+						skipped: !signal.aborted,
 					},
 					detachPostCommit,
 				);
@@ -2671,7 +2676,8 @@ export class SessionMaintenance {
 				// must not look like it succeeded: the tool already answered
 				// "New context window requested." (#20063).
 				if (
-					!controller.signal.aborted &&
+					!signal.aborted &&
+					replay?.isCurrent() !== false &&
 					this.#usesExperimentalContextManagement() &&
 					this.#host.sessionId() === sourceSessionId &&
 					branchRewritten &&
@@ -2768,7 +2774,7 @@ export class SessionMaintenance {
 					type: "auto_compaction_end",
 					action: "context-full",
 					result: undefined,
-					aborted: controller.signal.aborted,
+					aborted: signal.aborted,
 					willRetry: false,
 					errorMessage: error instanceof Error ? error.message : String(error),
 				},
@@ -4107,6 +4113,7 @@ export class SessionMaintenance {
 			activeMessages: AgentMessage[];
 			context: AgentTurnEndContext | undefined;
 			signal: AbortSignal | undefined;
+			replay?: InputLifetime;
 		},
 	): Promise<boolean> {
 		const settings = this.#compactionSettings;
@@ -4148,6 +4155,7 @@ export class SessionMaintenance {
 			suppressContinuation: true,
 			phase: midRun ? "mid_turn" : "pre_turn",
 			detachPostCommit: midRun !== undefined,
+			replay: midRun?.replay,
 			methodsOverride: decision.methods,
 			followupQuery,
 			triggerContextTokens: decision.contextTokens,
@@ -4186,6 +4194,7 @@ export class SessionMaintenance {
 		activeMessages: AgentMessage[],
 		signal: AbortSignal | undefined,
 		context: AgentTurnEndContext | undefined,
+		replay?: InputLifetime,
 	): Promise<void> {
 		if (signal?.aborted || this.#host.isDisposed() || this.isCompacting) return;
 
@@ -4218,6 +4227,7 @@ export class SessionMaintenance {
 				activeMessages,
 				context,
 				signal,
+				replay,
 			});
 			if (signal?.aborted) return;
 		}
@@ -4247,6 +4257,7 @@ export class SessionMaintenance {
 				phase: "mid_turn",
 				detachPostCommit: true,
 				explicitNewContextRequest: true,
+				replay,
 			});
 			if (signal?.aborted) return;
 			this.#replaceActiveMessages(activeMessages);
@@ -4300,6 +4311,7 @@ export class SessionMaintenance {
 					phase: "mid_turn",
 					detachPostCommit: true,
 					bridgeSpeculation: bridged,
+					replay,
 				});
 				if (signal?.aborted) return;
 				this.#replaceActiveMessages(activeMessages);
@@ -4334,7 +4346,8 @@ export class SessionMaintenance {
 		// crosses the threshold compacts the history (and can hit the no-progress
 		// dead-end on a single oversized turn) on a model that should have just
 		// been promoted to a larger window instead.
-		if (await this.#promoteContextModel()) {
+		if (signal?.aborted || replay?.isCurrent() === false || this.#host.isDisposed()) return;
+		if (await this.#promoteContextModel(replay)) {
 			logger.debug("Mid-run context promotion avoided compaction", {
 				contextTokens,
 				contextWindow,
@@ -4350,6 +4363,7 @@ export class SessionMaintenance {
 			triggerContextTokens: contextTokens,
 			phase: "mid_turn",
 			detachPostCommit: true,
+			replay,
 			...(shakeOnly && { methodsOverride: ["shake"] }),
 		});
 		if (signal?.aborted) return;
@@ -5035,17 +5049,20 @@ export class SessionMaintenance {
 	 * ({@link #tryContextPromotion}) and the pre-prompt threshold path
 	 * ({@link runPrePromptCompactionIfNeeded}).
 	 */
-	async #promoteContextModel(): Promise<boolean> {
+	async #promoteContextModel(replay?: InputLifetime): Promise<boolean> {
 		if (!cfgContextPromotionEnabled.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return false;
 		const currentModel = this.#model;
 		if (!currentModel) return false;
 		const contextWindow = currentModel.contextWindow ?? 0;
 		if (contextWindow <= 0) return false;
-		const targetModel = await this.resolveContextPromotionTarget(currentModel, contextWindow);
-		if (!targetModel) return false;
+		const targetModel = await this.resolveContextPromotionTarget(currentModel, contextWindow, replay?.signal);
+		if (!targetModel || replay?.isCurrent() === false) return false;
 
 		try {
-			await this.#host.setModelTemporary(targetModel, undefined, { ephemeral: true });
+			await this.#host.setModelTemporary(targetModel, undefined, {
+				ephemeral: true,
+				selectionIsCurrent: replay?.isCurrent,
+			});
 			logger.debug("Context promotion switched model on overflow", {
 				from: `${currentModel.provider}/${currentModel.id}`,
 				to: `${targetModel.provider}/${targetModel.id}`,
@@ -7078,6 +7095,7 @@ export class SessionMaintenance {
 			terminalTextAnswer?: boolean;
 			/** Mid-turn: splice history then return; do not await UI/extension fan-out. */
 			detachPostCommit?: boolean;
+			replay?: InputLifetime;
 			/** Index to resume from after an earlier preferred method failed. */
 			methodIndex?: number;
 			/** A smolscan result that would not free enough by itself, committed if no later method succeeds. */
@@ -7110,6 +7128,8 @@ export class SessionMaintenance {
 			fallbackFromMethod?: CompactionMethod;
 		} = {},
 	): Promise<CompactionCheckResult> {
+		const replay = options.replay;
+		if (replay?.isCurrent() === false) return COMPACTION_CHECK_NONE;
 		const compactionSettings = this.#compactionSettings;
 		// An explicit model-requested rollover bypasses the Auto-Compact toggle;
 		// automatic threshold rollover stays gated exactly as before.
@@ -7313,6 +7333,7 @@ export class SessionMaintenance {
 				options.followupQuery,
 				options.idleTrigger,
 				options.fallbackFromMethod,
+				replay,
 			);
 			if (!("tokensFreed" in outcome)) return outcome;
 			return await tryNextMethod(outcome.tokensFreed);
@@ -7340,13 +7361,19 @@ export class SessionMaintenance {
 		this.#autoCompactionAbortController?.abort();
 		const autoCompactionAbortController = new AbortController();
 		this.#autoCompactionAbortController = autoCompactionAbortController;
-		const autoCompactionSignal = autoCompactionAbortController.signal;
+		const autoCompactionSignal = replay
+			? AbortSignal.any([autoCompactionAbortController.signal, replay.signal])
+			: autoCompactionAbortController.signal;
+		const assertReplayCurrent = () => {
+			if (replay?.isCurrent() === false) throw new CompactionCancelledError();
+		};
 
 		let compactionCommitted = false;
 		try {
 			// Install the controller before announcing the pass so new input
 			// waits for the context rewrite instead of entering the live loop.
 			await emitAuto({ type: "auto_compaction_start", reason, action }, false);
+			assertReplayCurrent();
 			if (pendingSpec) {
 				const startSessionId = this.#host.sessionId();
 				logger.debug("Awaiting in-flight speculative compaction", {
@@ -7432,6 +7459,7 @@ export class SessionMaintenance {
 						? Math.max(0, options.triggerContextTokens - (options.pendingContextTokens ?? 0))
 						: undefined;
 				const branchBefore = this.#projectCurrentBranchContextTokens();
+				assertReplayCurrent();
 				return await this.#commitAutoCompactionResult({
 					summary: armedSpec.result.summary,
 					shortSummary: armedSpec.result.shortSummary,
@@ -7658,6 +7686,7 @@ export class SessionMaintenance {
 					customInstructions: undefined,
 					signal: autoCompactionSignal,
 				})) as SessionBeforeCompactResult | undefined;
+				assertReplayCurrent();
 
 				if (hookResult?.cancel) {
 					logger.debug("Automatic compaction vetoed by session_before_compact hook", {
@@ -7689,6 +7718,7 @@ export class SessionMaintenance {
 				hookCompaction,
 				autoCompactionSignal,
 			);
+			assertReplayCurrent();
 
 			// Handoff runs as a summary source: generate the document off the live
 			// context (cache-friendly side request), then commit it like any other
@@ -7994,6 +8024,7 @@ export class SessionMaintenance {
 								: false;
 						try {
 							const convertToLlm = await this.#summaryConvertToLlm(preparation, candidate, autoCompactionSignal);
+							assertReplayCurrent();
 							compactResult = await compact(
 								this.#host.obfuscatePreparationForProvider(preparation),
 								candidate,
@@ -8017,6 +8048,7 @@ export class SessionMaintenance {
 									// redaction), so a native request re-issuing the turn matches its cached prefix.
 									// Wrapped so every provider attempt is journaled.
 									completeImpl: async (requestModel, requestContext, requestOptions) => {
+										assertReplayCurrent();
 										const stream = await this.#host.sideStreamFn(
 											requestModel,
 											requestContext,
@@ -8031,7 +8063,7 @@ export class SessionMaintenance {
 							);
 							break;
 						} catch (error) {
-							if (autoCompactionSignal.aborted) {
+							if (autoCompactionSignal.aborted || replay?.isCurrent() === false) {
 								throw error;
 							}
 
@@ -8256,6 +8288,7 @@ export class SessionMaintenance {
 				tokensBefore = liveTriggerTokensBefore;
 			}
 
+			assertReplayCurrent();
 			return await this.#commitAutoCompactionResult({
 				summary,
 				shortSummary,
@@ -8284,7 +8317,7 @@ export class SessionMaintenance {
 				},
 			});
 		} catch (error) {
-			if (autoCompactionSignal.aborted) {
+			if (autoCompactionSignal.aborted || replay?.isCurrent() === false) {
 				await emitAuto(
 					{
 						type: "auto_compaction_end",
@@ -8759,14 +8792,16 @@ export class SessionMaintenance {
 		followupQuery?: string,
 		idleTrigger?: IdleCompactionTrigger,
 		fallbackFromMethod?: CompactionMethod,
+		replay?: InputLifetime,
 	): Promise<CompactionCheckResult | { tokensFreed: number }> {
 		this.#autoCompactionAbortController?.abort();
 		const controller = new AbortController();
 		this.#autoCompactionAbortController = controller;
-		const signal = controller.signal;
+		const signal = replay ? AbortSignal.any([controller.signal, replay.signal]) : controller.signal;
 		const emitAuto = this.#autoCompactionEmitter(action, idleTrigger);
 		try {
 			await emitAuto({ type: "auto_compaction_start", reason, action }, false);
+			if (replay?.isCurrent() === false) throw new CompactionCancelledError();
 			const tokensBefore =
 				typeof triggerContextTokens === "number" && Number.isFinite(triggerContextTokens)
 					? Math.max(0, Math.round(triggerContextTokens))
@@ -8927,7 +8962,7 @@ export class SessionMaintenance {
 				historyRewritten: true,
 			};
 		} catch (error) {
-			if (signal.aborted) {
+			if (signal.aborted || replay?.isCurrent() === false) {
 				await emitAuto(
 					{
 						type: "auto_compaction_end",

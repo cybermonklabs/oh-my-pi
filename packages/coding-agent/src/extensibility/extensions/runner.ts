@@ -3070,7 +3070,7 @@ export class ExtensionRunner {
 		text: string,
 		images: ImageContent[] | undefined,
 		source: "interactive" | "rpc" | "extension",
-		isWithdrawn?: () => boolean,
+		isWithdrawn?: () => boolean | Promise<void>,
 	): Promise<InputEventResult> {
 		if (!this.hasHandlers("input")) return {};
 		const ctx = this.createContext();
@@ -3079,7 +3079,14 @@ export class ExtensionRunner {
 
 		for (const ext of this.extensions) {
 			for (const handler of ext.handlers.get("input") ?? []) {
-				if (isWithdrawn?.()) return {};
+				if (isWithdrawn) {
+					let withdrawn = isWithdrawn();
+					while (typeof withdrawn !== "boolean") {
+						await withdrawn;
+						withdrawn = isWithdrawn();
+					}
+					if (withdrawn) return {};
+				}
 				const event: InputEvent = { type: "input", text: currentText, images: currentImages, source };
 				const result = (await this.#runHandlerWithTimeout(handler, event, ctx, ext, extensionHandlerTimeoutMs)) as
 					| InputEventResult

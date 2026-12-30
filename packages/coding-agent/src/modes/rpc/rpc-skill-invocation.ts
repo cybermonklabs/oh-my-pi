@@ -16,6 +16,7 @@ import {
 } from "../../extensibility/skills";
 import type { AgentSession } from "../../session/agent-session";
 import type { InputOrigin, PromptOptions, QueuedInputAdmission } from "../../session/agent-session-types";
+import { bindInputLifetime, inputLifetimeFor } from "../../session/input-lifetime";
 import { createSkillPromptMessage } from "../skill-command";
 
 export type RpcSkillCommandSession = Pick<
@@ -86,26 +87,37 @@ export async function runRpcSkillCommand(
 		origin,
 		prepareInput,
 	} = options;
+	const lifetime = inputLifetimeFor(options);
 	let inputAdmission = options.inputAdmission;
 	if (inputAdmission?.withdrawn) return false;
 	let built = prebuilt;
-	if (!built && (inputAdmission || prepareInput)) {
+	if (!built && (inputAdmission || prepareInput || lifetime)) {
 		inputAdmission ??= prepareInput?.(false);
 		const finishSkillRead = options.inputAdmission ? undefined : inputAdmission?.trackSkillRead();
 		const loaded = await loadSkillPrompt(invocation.skill, session);
 		finishSkillRead?.();
+		if (lifetime) await lifetime.waitForSelection();
 		if (inputAdmission?.withdrawn) return false;
+		if (lifetime?.isCurrent() === false) return false;
 		built = await session.renderUserSkillPrompt(loaded.skill, invocation, loaded.body);
 	}
 	built ??= await session.buildUserSkillPrompt(invocation.skill, invocation);
+	if (lifetime) await lifetime.waitForSelection();
+	if (inputAdmission?.withdrawn || lifetime?.isCurrent() === false) return false;
 	const message = createSkillPromptMessage(built, images);
-	return session.promptCustomMessage(tag === undefined ? message : { ...message, tag }, {
-		streamingBehavior,
-		queueChipText: built.details.prompt,
-		onPromptAdmitted,
-		onPromptQueued,
-		throwOnDrop: true,
-		origin,
-		inputAdmission,
-	});
+	return session.promptCustomMessage(
+		tag === undefined ? message : { ...message, tag },
+		bindInputLifetime(
+			{
+				streamingBehavior,
+				queueChipText: built.details.prompt,
+				onPromptAdmitted,
+				onPromptQueued,
+				throwOnDrop: true,
+				origin,
+				inputAdmission,
+			},
+			lifetime,
+		),
+	);
 }

@@ -5,13 +5,14 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { cfgOffline } from "@oh-my-pi/pi-coding-agent/config/auxiliary-model-policy";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
+import { beginInputSelectionChange, captureInputLifetime } from "@oh-my-pi/pi-coding-agent/session/input-lifetime";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	type DescribeAttachedImagesDeps,
 	describeAttachedImagesForTextModel,
 	ImageDescriptions,
 } from "@oh-my-pi/pi-coding-agent/utils/image-vision-fallback";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { assistantMessage } from "../helpers/ucodingagen14";
 
 // 1x1 transparent PNG, and a second, distinct 1x1 red PNG.
@@ -163,6 +164,68 @@ describe("describeAttachedImagesForTextModel", () => {
 		// The description is already in the transcript, and the request text is a fixed instruction.
 		expect(journaled[0]).not.toHaveProperty("completion");
 	});
+
+	it.each([false, true])(
+		"keeps a Vision result when the selected journal survives a pending change: %s",
+		async pending => {
+			const usageLedger = SessionManager.inMemory();
+			const sent = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const deferred = Promise.withResolvers<void>();
+			const answer = makeCompleteStub("A red balloon over a blue fence.");
+			const lifetime = captureInputLifetime(usageLedger);
+			const deps = {
+				...makeDeps([textModel, visionModel], async (...args) => {
+					args[2]?.beforeWireDispatch?.();
+					sent.resolve();
+					await release.promise;
+					return answer.fn(...args);
+				}),
+				usageLedger,
+				journalLifetime: {
+					isCurrent: lifetime.isCurrent,
+					get selectionPending() {
+						return lifetime.selectionPending;
+					},
+					waitForSelection() {
+						deferred.resolve();
+						return lifetime.waitForSelection();
+					},
+				},
+			};
+			const describing = describeAttachedImagesForTextModel([TINY], deps);
+			let selection: { settle(): void } | undefined;
+			try {
+				await withTimeout(sent.promise, 3_000, "Vision did not reach its send");
+				if (pending) {
+					selection = beginInputSelectionChange(usageLedger);
+					expect(lifetime.isCurrent()).toBe(false);
+				}
+				release.resolve();
+				if (pending) {
+					await withTimeout(deferred.promise, 3_000, "Vision did not observe its pending journal");
+					expect(usageLedger.getEntries().filter(entry => entry.type === "model_usage")).toEqual([]);
+					selection?.settle();
+				}
+				const [description] = await describing;
+				expect(lifetime.isCurrent()).toBe(true);
+				expect(answer.calls).toHaveLength(1);
+				expect(description?.text).toContain("A red balloon over a blue fence.");
+				expect(usageLedger.getEntries().filter(entry => entry.type === "model_usage")).toMatchObject([
+					{ purpose: "image-describe", usage: { input: 1, output: 1, totalTokens: 2 } },
+				]);
+				expect(await savedImage(description!.text)).toBe(TINY_PNG_BASE64);
+				const file = description!.text.match(/path="local:\/\/([^"]+)"/)![1]!;
+				expect(await Bun.file(artifacts.join("local", `${file}.description.md`)).text()).toBe(
+					"A red balloon over a blue fence.",
+				);
+			} finally {
+				selection?.settle();
+				release.resolve();
+				await describing;
+			}
+		},
+	);
 
 	const elsewhere = { ...cheaperVisionModel, provider: "elsewhere", id: "elsewhere-vision" };
 	it.each([

@@ -1117,6 +1117,7 @@ interface SessionManagerStateSnapshot {
 	sessionDir: string;
 	sessionStorageDirs: readonly string[];
 	sessionId: string;
+	journalIdentity: object;
 	sessionName: string | undefined;
 	titleSource: SessionTitleSource | undefined;
 	sessionFile: string | undefined;
@@ -1345,6 +1346,7 @@ export class SessionManager {
 	#recapJournalPath: string | undefined;
 
 	#sessionId = "";
+	#journalIdentity = {};
 	/** Ids this conversation had before {@link #moveOffSessionFile} gave it a new one; see {@link continuesSession}. */
 	#movedOffSessionIds: string[] = [];
 	/**
@@ -1873,6 +1875,7 @@ export class SessionManager {
 		const timestamp = nowIso();
 		this.#movedOffSessionIds.push(previousSessionId);
 		this.#sessionId = mintSessionId();
+		this.#journalIdentity = {};
 		this.#taskSiblingCandidate = undefined;
 		const to = path.join(path.dirname(from), `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
 		// The marker goes before the carried-over fields: the session listing
@@ -2790,6 +2793,7 @@ export class SessionManager {
 			this.#rememberSessionStorageDir(this.#sessionDir);
 		}
 		this.#sessionId = options?.sessionId ?? mintSessionId();
+		this.#journalIdentity = {};
 		this.#movedOffSessionIds = [];
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionName = undefined;
@@ -3032,6 +3036,7 @@ export class SessionManager {
 			sessionDir: this.#sessionDir,
 			sessionStorageDirs: this.#sessionStorageDirs,
 			sessionId: this.#sessionId,
+			journalIdentity: this.#journalIdentity,
 			sessionName: this.#sessionName,
 			titleSource: this.#titleSource,
 			titleUpdatedAt: this.#titleUpdatedAt,
@@ -3083,6 +3088,7 @@ export class SessionManager {
 		this.#sessionDir = snapshot.sessionDir;
 		this.#sessionStorageDirs = snapshot.sessionStorageDirs;
 		this.#sessionFile = snapshot.sessionFile;
+		this.#journalIdentity = snapshot.journalIdentity;
 		this.#expectedDiskSize = snapshot.expectedDiskSize;
 		this.#fileIsCurrent = snapshot.onDisk;
 		this.#rewriteRequired = snapshot.needsRewrite;
@@ -3309,6 +3315,7 @@ export class SessionManager {
 		this.#sessionClaim = undefined;
 
 		this.#sessionFile = resolvedSessionFile;
+		this.#journalIdentity = {};
 		this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
 
 		const { entries: fileEntries, titleSlot } = loaded;
@@ -3507,6 +3514,7 @@ export class SessionManager {
 
 		const timestamp = nowIso();
 		this.#sessionId = mintSessionId();
+		this.#journalIdentity = {};
 		this.#movedOffSessionIds = [];
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionFile = path.join(this.#sessionDir, `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
@@ -4409,6 +4417,11 @@ export class SessionManager {
 
 	getSessionId(): string {
 		return this.#sessionId;
+	}
+
+	/** Object identity of this selected journal, restored if a provisional switch rolls back. */
+	getJournalIdentity(): object {
+		return this.#journalIdentity;
 	}
 
 	/**
@@ -5614,6 +5627,7 @@ export class SessionManager {
 			this.#entries.push({ ...samplingChange, parentId, activeLeafId: parentId });
 		}
 		this.#sessionId = newSessionId;
+		this.#journalIdentity = {};
 		this.#movedOffSessionIds = [];
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionName = header.title;

@@ -58,6 +58,8 @@ export interface TunnelFetchTarget {
 	 * Optional sub-pool key within `(url, sessionId)` (see {@link DeltaTunnelScope.lane}).
 	 */
 	lane?: string;
+	/** Checks ownership before the tunnel sends the request. */
+	beforeSend?: (url: URL) => void;
 }
 
 /**
@@ -145,6 +147,7 @@ export function tunnelFetch(
 			// The session keeps these bytes as its anchor and zeroes them later, so they must be its own.
 			body: typeof rawBody === "string" ? TEXT_ENCODER.encode(rawBody) : rawBody.slice(),
 			signal: init.signal ?? undefined,
+			beforeSend: target.beforeSend ? () => target.beforeSend?.(url) : undefined,
 		});
 		if (!response) return base(input, init);
 		const bodiless = response.status === 204 || response.status === 205 || response.status === 304;

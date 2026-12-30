@@ -48,7 +48,7 @@ export interface ResponsesWebSocketTimeouts {
 
 /** `more` are frames the peer must receive right after `send`, before anything else. */
 export type ResponsesWebSocketExchange =
-	| { send: Record<string, unknown>; more?: readonly Record<string, unknown>[] }
+	| { send: Record<string, unknown>; more?: readonly Record<string, unknown>[]; beforeSend?: () => void }
 	| { receive: true };
 
 /**
@@ -468,7 +468,8 @@ export class ResponsesWebSocketConnection {
 				this.#debugResponseLog = debugSession
 					? await debugSession.openResponseLog("WebSocket 101 Switching Protocols", this.#handshakeHeaders)
 					: undefined;
-				this.sendControl(exchange.send);
+				signal?.throwIfAborted();
+				this.sendControl(exchange.send, undefined, exchange.beforeSend);
 				if (exchange.more) for (const frame of exchange.more) this.sendControl(frame);
 			}
 			let sawFirstEvent = false;
@@ -556,12 +557,11 @@ export class ResponsesWebSocketConnection {
 	}
 
 	/** Hand `frame` to the socket; `onSent` is called synchronously once the socket has taken it. */
-	sendControl(frame: Record<string, unknown>, onSent?: () => void): void {
+	sendControl(frame: Record<string, unknown>, onSent?: () => void, beforeSend?: () => void): void {
 		let payload: string | Uint8Array;
 		if (this.#options.codec) payload = this.#options.codec.encode(frame);
 		else {
 			payload = JSON.stringify(frame);
-			notifyFrame(this.#streamObserver, frame, payload, "→");
 		}
 		const socket = this.#socket;
 		if (!socket || socket.readyState !== WebSocket.OPEN || this.#closedError) {
@@ -569,6 +569,7 @@ export class ResponsesWebSocketConnection {
 				cause: this.#closedError?.cause,
 			});
 		}
+		beforeSend?.();
 		try {
 			socket.send(payload);
 		} catch (error) {
@@ -580,6 +581,7 @@ export class ResponsesWebSocketConnection {
 			);
 		}
 		onSent?.();
+		if (typeof payload === "string") notifyFrame(this.#streamObserver, frame, payload, "→");
 	}
 
 	#retire(error: ResponsesWebSocketTransportError, reason: string): void {

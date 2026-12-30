@@ -5,12 +5,13 @@
  * which inputs start a turn, which run locally, which it must refuse, and how
  * to find the message its input became (`tag` on `message_start`).
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { CredentialCipher } from "@oh-my-pi/pi-ai/auth/credential-cipher";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { PromptTemplate } from "@oh-my-pi/pi-coding-agent/config/prompt-templates";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -27,17 +28,20 @@ import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-in
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import type { RpcCommand } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { getSecretPlaceholderKey, SecretObfuscator, UserSecretStore } from "@oh-my-pi/pi-coding-agent/secrets";
+import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { isRecord, readJsonl, removeWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { isRecord, readJsonl, removeWithRetries, Snowflake, withTimeout } from "@oh-my-pi/pi-utils";
 
 interface Harness {
 	api: ExtensionAPI;
 	session: AgentSession;
 	manager: SessionManager;
+	mock: ReturnType<typeof createMockModel>;
 	/** Every message whose `message_start` reached the extension, in order. */
 	started: AgentMessage[];
 	/** Arguments each `/deploy` extension-command run received. */
@@ -90,11 +94,13 @@ describe("pi.sendUserInput", () => {
 		 */
 		host?: "runtime-init" | "interactive" | "unwired";
 		/** An `input` handler the bridge extension registers. */
-		onInput?: (event: InputEvent) => InputEventResult | undefined;
+		onInput?: (event: InputEvent) => InputEventResult | undefined | Promise<InputEventResult | undefined>;
+		sessionManager?: SessionManager;
+		secrets?: SessionSecrets;
 		/** The model's scripted replies, one per turn. */
 		responses?: MockResponse[];
 	}): Promise<Harness> {
-		const manager = SessionManager.inMemory();
+		const manager = options?.sessionManager ?? SessionManager.inMemory();
 		const runtime = new ExtensionRuntime();
 		const started: AgentMessage[] = [];
 		const deployRuns: string[] = [];
@@ -125,13 +131,14 @@ describe("pi.sendUserInput", () => {
 
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+		const mock = createMockModel({
+			responses: options?.responses ?? [{ content: ["First reply"] }, { content: ["Second reply"] }],
+		});
 		const agent = new Agent({
 			getApiKey: () => "test-key",
 			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
 			convertToLlm,
-			streamFn: createMockModel({
-				responses: options?.responses ?? [{ content: ["First reply"] }, { content: ["Second reply"] }],
-			}).stream,
+			streamFn: mock.stream,
 		});
 		const runner = new ExtensionRunner([extension], runtime, manager.getCwd(), manager, modelRegistry);
 		const created = new AgentSession({
@@ -144,6 +151,7 @@ describe("pi.sendUserInput", () => {
 				"title.icons": "boring",
 			}),
 			modelRegistry,
+			secrets: options?.secrets,
 			extensionRunner: runner,
 			skills: options?.skills,
 			skillsSettings: { enableSkillCommands: true },
@@ -210,7 +218,7 @@ describe("pi.sendUserInput", () => {
 				},
 			});
 		}
-		return { api, session: created, manager, started, deployRuns, statuses, reports, invoking };
+		return { api, session: created, manager, mock, started, deployRuns, statuses, reports, invoking };
 	}
 
 	it("submits plain text as a user turn whose message carries the caller's tag", async () => {
@@ -231,6 +239,95 @@ describe("pi.sendUserInput", () => {
 			.flatMap(entry => (entry.type === "message" && entry.message.role === "user" ? [entry.message] : []));
 		expect(persisted.map(message => ("tag" in message ? message.tag : undefined))).toEqual(["msg-1"]);
 	});
+
+	it.each([true, false])("checks the expected session before input effects (matches: %s)", async matches => {
+		const input = "Deliver this input to its intended session.";
+		const hookInputs: string[] = [];
+		const { api, session, manager, mock } = await start({
+			onInput: event => {
+				hookInputs.push(event.text);
+				return undefined;
+			},
+		});
+		const currentId = manager.getSessionId();
+		const expectedSessionId = matches ? currentId : "a0000000-b000-4000-9000-c00000000000";
+		expect(expectedSessionId === currentId).toBe(matches);
+		const options = { tag: "expected-session-control", expectedSessionId };
+		const outcome = await api.sendUserInput(input, options).catch((error: unknown) => String(error));
+		await session.waitForIdle();
+		const persisted = manager
+			.getEntries()
+			.flatMap(entry =>
+				entry.type === "message" && entry.message.role === "user" ? [messageText(entry.message)] : [],
+			);
+		expect({ outcome, hookInputs, requests: mock.calls.length, persisted }).toEqual(
+			matches
+				? { outcome: { handled: "prompt" }, hookInputs: [input], requests: 1, persisted: [input] }
+				: {
+						outcome: "Error: The session changed while processing extension input.",
+						hookInputs: [],
+						requests: 0,
+						persisted: [],
+					},
+		);
+	});
+
+	it.each([false, true])(
+		"keeps a held input in its selected journal (switch to a same-ID copy: %s)",
+		async switched => {
+			tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-forward-input-selection-"));
+			const manager = SessionManager.create(tempDir, path.join(tempDir, "sessions"));
+			await manager.ensureOnDisk();
+			const file = manager.getSessionFile()!;
+			const id = manager.getSessionId();
+			const copyDir = path.join(tempDir, "copy");
+			await fs.mkdir(copyDir);
+			const copy = path.join(copyDir, path.basename(file));
+			await fs.copyFile(file, copy);
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const rewritten = "Ledger rows for the first journal.";
+			const { api, session, mock } = await start({
+				sessionManager: manager,
+				onInput: async () => {
+					entered.resolve();
+					await release.promise;
+					return { text: rewritten };
+				},
+			});
+			const sending = api
+				.sendUserInput("Summarize the ledger.", { tag: "held-journal-input" })
+				.catch((error: unknown) => String(error));
+			try {
+				await Promise.race([
+					entered.promise,
+					sending.then(() => {
+						throw new Error("Input settled before the hook held it.");
+					}),
+				]);
+				expect(mock.calls).toHaveLength(0);
+				if (switched) expect(await session.switchSession(copy)).toBe(true);
+				expect(manager.getSessionFile()).toBe(switched ? copy : file);
+				expect(manager.getSessionId()).toBe(id);
+			} finally {
+				release.resolve();
+			}
+			const outcome = await sending;
+			await session.waitForIdle();
+			await manager.flush();
+			const requests = mock.calls.map(call => call.context.messages.map(messageText));
+			const journalContainsInput = (await Bun.file(switched ? copy : file).text()).includes(rewritten);
+			expect({ outcome, requests, journalContainsInput }).toEqual(
+				switched
+					? {
+							outcome: "Error: The session changed while processing extension input.",
+							requests: [],
+							journalContainsInput: false,
+						}
+					: { outcome: { handled: "prompt" }, requests: [[rewritten]], journalContainsInput: true },
+			);
+		},
+	);
 
 	it("runs an extension command locally and submits nothing", async () => {
 		const { api, session, started, deployRuns } = await start();
@@ -392,6 +489,178 @@ describe("pi.sendUserInput", () => {
 		expect(await api.sendUserInput("hello there")).toEqual({ handled: "unavailable" });
 		expect(userTurns(started)).toHaveLength(0);
 	});
+	it.each(["unchanged", "same-ID copy"] as const)(
+		"keeps saved-secret activation with its receiving journal (%s)",
+		async selection => {
+			const directory = (tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-saved-input-switch-")));
+			const manager = SessionManager.create(directory, path.join(directory, "sessions"));
+			await manager.ensureOnDisk();
+			const originalFile = manager.getSessionFile();
+			if (!originalFile) throw new Error("Expected a durable receiving journal");
+			const originalJournal = manager.getSessionFile();
+			const originalId = manager.getSessionId();
+			const copyFile = path.join(directory, "copy", path.basename(originalFile));
+
+			const fixtureId = "fixture-saved-input";
+			const fixtureValue = "synthetic-saved-input-value-37";
+			const cipher = new CredentialCipher(Buffer.alloc(32, 7));
+			const openStore = UserSecretStore.open.bind(UserSecretStore);
+			const store = await openStore(directory, { cipher });
+			try {
+				store.set(fixtureId, fixtureValue);
+			} finally {
+				store.close();
+			}
+			const key = await getSecretPlaceholderKey(directory);
+			// Start with a real registry so activation introduces the saved ID through one mutation.
+			const initialObfuscator = new SecretObfuscator([], key);
+			const openingVault = Promise.withResolvers<void>();
+			const releaseVault = Promise.withResolvers<void>();
+			const vault = spyOn(UserSecretStore, "open").mockImplementation(async agentDir => {
+				if (agentDir !== directory) throw new Error("Expected the private fixture vault");
+				openingVault.resolve();
+				await releaseVault.promise;
+				return openStore(directory, { cipher });
+			});
+
+			let copyJournal: typeof originalJournal | undefined;
+			const registrations: Array<{ journal: string; hasFixtureValue: boolean }> = [];
+			const register = SecretObfuscator.prototype.registerNamedSecret;
+			const registration = spyOn(SecretObfuscator.prototype, "registerNamedSecret").mockImplementation(function (
+				this: SecretObfuscator,
+				id,
+				value,
+				options,
+			) {
+				const placeholder = register.call(this, id, value, options);
+				if (id === fixtureId) {
+					const journal = manager.getSessionFile();
+					registrations.push({
+						journal: journal === originalJournal ? "original" : journal === copyJournal ? "copy" : "unexpected",
+						hasFixtureValue: value === fixtureValue,
+					});
+				}
+				return placeholder;
+			});
+
+			let sending: Promise<string> | undefined;
+			try {
+				const { api, session, mock } = await start({
+					sessionManager: manager,
+					secrets: new SessionSecrets(
+						Settings.isolated(),
+						directory,
+						() => manager.getCwd(),
+						directory,
+						initialObfuscator,
+					),
+				});
+				sending = api.sendUserInput("Use saved fixture @s:fixture-saved-input", { origin: "outside" }).then(
+					result => result.handled,
+					(error: unknown) => (String(error).includes("session changed") ? "session changed" : "unexpected error"),
+				);
+				await withTimeout(
+					Promise.race([
+						openingVault.promise,
+						sending.then(() => {
+							throw new Error("Input settled before reaching the vault");
+						}),
+					]),
+					5_000,
+					"Saved-secret activation did not reach the vault",
+				);
+				expect(manager.getSessionFile() === originalJournal).toBe(true);
+				expect(registrations).toEqual([]);
+				expect(mock.calls.length).toBe(0);
+
+				if (selection === "same-ID copy") {
+					await manager.flush();
+					await fs.mkdir(path.dirname(copyFile));
+					await fs.copyFile(originalFile, copyFile);
+					manager.giveUpSessionClaim(originalId);
+					await manager.setSessionFile(copyFile);
+					copyJournal = manager.getSessionFile();
+					expect(copyJournal === originalJournal).toBe(false);
+					expect(manager.getSessionFile() === copyJournal).toBe(true);
+					expect(manager.getSessionFile()).toBe(copyFile);
+					expect(manager.getSessionId()).toBe(originalId);
+				}
+
+				releaseVault.resolve();
+				const result = await sending;
+				await session.waitForIdle();
+				await session.settleInFlightMessagePersistence();
+				await manager.flush();
+
+				const userRows = manager.getEntries().flatMap(entry => {
+					if (entry.type !== "message" || entry.message.role !== "user") return [];
+					const { richText } = entry.message;
+					const hasSavedAtom =
+						Array.isArray(richText) &&
+						richText.some(
+							part =>
+								typeof part !== "string" &&
+								part.type === "secret" &&
+								part.id === "fixture-saved-input" &&
+								!part.ephemeral,
+						);
+					return [{ hasSavedAtom }];
+				});
+				const requests = mock.calls.map(({ context }) => ({
+					hasPrompt: context.messages.some(
+						message => message.role === "user" && messageText(message).includes("Use saved fixture"),
+					),
+					hasFixtureValue: JSON.stringify(context.messages).includes(fixtureValue),
+				}));
+				const originalRows = await Bun.file(originalFile).text();
+				const observed = {
+					registrations,
+					result,
+					requests,
+					userRows,
+					originalHasInput: originalRows.includes("Use saved fixture"),
+					originalHasFixtureValue: originalRows.includes(fixtureValue),
+				};
+				if (selection === "same-ID copy") {
+					expect(manager.getSessionFile() === copyJournal).toBe(true);
+					expect(manager.getSessionFile()).toBe(copyFile);
+					const copyRows = await Bun.file(copyFile).text();
+					expect({
+						...observed,
+						copyHasInput: copyRows.includes("Use saved fixture"),
+						copyHasFixtureValue: copyRows.includes(fixtureValue),
+					}).toEqual({
+						registrations: [],
+						result: "session changed",
+						requests: [],
+						userRows: [],
+						originalHasInput: false,
+						originalHasFixtureValue: false,
+						copyHasInput: false,
+						copyHasFixtureValue: false,
+					});
+				} else {
+					expect(manager.getSessionFile() === originalJournal).toBe(true);
+					expect(manager.getSessionFile()).toBe(originalFile);
+					expect(observed).toMatchObject({
+						registrations: [
+							{ journal: "original", hasFixtureValue: true },
+							{ journal: "original", hasFixtureValue: true },
+						],
+						result: "prompt",
+						requests: [{ hasPrompt: true, hasFixtureValue: false }],
+						originalHasFixtureValue: false,
+					});
+				}
+			} finally {
+				releaseVault.resolve();
+				await Promise.allSettled([sending]);
+				registration.mockRestore();
+				vault.mockRestore();
+			}
+		},
+		20_000,
+	);
 });
 
 /** Sends RPC commands in response order, collecting bridge results alongside the client's frames. */

@@ -64,6 +64,7 @@ export class StandardResponsesWebSocketSession {
 		body: ResponseCreateParamsBase,
 		options: {
 			signal: AbortSignal;
+			beforeSend?: () => void;
 			chain: boolean;
 			supportsImageDetailOriginal?: boolean;
 			onSseEvent?: (event: RawSseEvent) => void;
@@ -99,7 +100,7 @@ export class StandardResponsesWebSocketSession {
 				if (closedError) throw closedError;
 				options.onSend?.(wireRequest.input);
 				for await (const raw of this.connection.streamRequest(
-					{ send: wireRequest },
+					{ send: wireRequest, beforeSend: options.beforeSend },
 					{},
 					options.signal,
 					options.onSseEvent,
