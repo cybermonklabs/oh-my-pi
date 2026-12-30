@@ -393,11 +393,21 @@ function createHandlerContext(
  * after any subscribed `tool_call`/`tool_result` handler runs (issue #3948
  * review, `chatgpt-codex-connector[bot]`). `setTimeout` returns a handle we
  * can `clearTimeout` on the winning branch.
+ *
+ * `work` also gets `deadlineSignal`, which aborts only when the budget runs out. An abort of `signal`
+ * releases the caller, and `boundedAfterAbort` returns the work the deadline must still bound. The timer
+ * then stays armed until that work settles, unreferenced so that it cannot keep the process alive; with no
+ * such work, the timer ends at once.
  */
 async function raceHandlerWithTimeout<T>(
-	work: (handlerSignal: AbortSignal, timeoutBudget: HandlerTimeoutBudget) => Promise<T> | T,
+	work: (
+		handlerSignal: AbortSignal,
+		timeoutBudget: HandlerTimeoutBudget,
+		deadlineSignal: AbortSignal,
+	) => Promise<T> | T,
 	timeoutMs: number,
 	signal?: AbortSignal,
+	boundedAfterAbort?: () => Promise<unknown> | undefined,
 ): Promise<T | typeof EXTENSION_HANDLER_TIMEOUT | typeof EXTENSION_HANDLER_ABORTED> {
 	if (signal?.aborted) return EXTENSION_HANDLER_ABORTED;
 
@@ -409,6 +419,7 @@ async function raceHandlerWithTimeout<T>(
 	const onAbort = () => resolveInterrupt(EXTENSION_HANDLER_ABORTED);
 	signal?.addEventListener("abort", onAbort, { once: true });
 	let timer: Timer | undefined;
+	let timerKeepsProcess = true;
 	let remainingMs = timeoutMs;
 	let activeSince = performance.now();
 	let pauseDepth = 0;
@@ -429,6 +440,7 @@ async function raceHandlerWithTimeout<T>(
 		if (settled || pauseDepth > 0) return;
 		activeSince = performance.now();
 		timer = setTimeout(expire, Math.max(0, remainingMs));
+		if (!timerKeepsProcess) timer.unref();
 	};
 	const settle = () => {
 		if (settled) return;
@@ -451,9 +463,10 @@ async function raceHandlerWithTimeout<T>(
 		},
 	};
 	armTimer();
+	let release = settle;
 	try {
 		if (signal?.aborted) return EXTENSION_HANDLER_ABORTED;
-		const workPromise = Promise.resolve(work(handlerSignal, timeoutBudget));
+		const workPromise = Promise.resolve(work(handlerSignal, timeoutBudget, timeoutController.signal));
 		const result = await Promise.race([workPromise, interruptPromise]);
 		if (result === EXTENSION_HANDLER_TIMEOUT) {
 			await Promise.race([
@@ -463,10 +476,18 @@ async function raceHandlerWithTimeout<T>(
 				),
 				Bun.sleep(0),
 			]);
+		} else if (result === EXTENSION_HANDLER_ABORTED) {
+			const bounded = boundedAfterAbort?.();
+			if (bounded) {
+				// A timer a resumed budget arms later is unreferenced too.
+				timerKeepsProcess = false;
+				timer?.unref();
+				release = () => void bounded.then(settle, settle);
+			}
 		}
 		return result;
 	} finally {
-		settle();
+		release();
 		signal?.removeEventListener("abort", onAbort);
 	}
 }
@@ -593,7 +614,14 @@ const noOpUIContext = createNoOpUIContext(extensionLinkClicksAvailable);
 
 interface ToolRegistrationScope {
 	pending: Set<Promise<void>>;
+	/** Cancels the work the handler does for this event (its side turns): its deadline, and the event's own abort. */
 	signal?: AbortSignal;
+	/**
+	 * Bounds the activation of a tool the handler registers. The tool belongs to the session, not to the event, so only
+	 * the handler's deadline cancels it: an abort of the turn or call the event belongs to must not cost the session the
+	 * tool.
+	 */
+	registrationSignal?: AbortSignal;
 	closed: boolean;
 }
 type ToolRegistrationObserver = (tool: RegisteredTool, signal?: AbortSignal) => void | Promise<void>;
@@ -1611,7 +1639,9 @@ export class ExtensionRunner {
 				try {
 					const scope = this.#toolRegistrationScope.getStore();
 					const registrationSignal =
-						scope && !scope.closed ? scope.signal : AbortSignal.timeout(extensionHandlerTimeoutMs);
+						scope && !scope.closed
+							? (scope.registrationSignal ?? scope.signal)
+							: AbortSignal.timeout(extensionHandlerTimeoutMs);
 					const pending = listener(tool, registrationSignal);
 					if (pending) trackRegistration(pending);
 				} catch (error) {
@@ -2480,8 +2510,9 @@ export class ExtensionRunner {
 		try {
 			handlerResult = await withActiveSettings(this.settings, () =>
 				raceHandlerWithTimeout(
-					async (handlerSignal, budget) => {
+					async (handlerSignal, budget, deadlineSignal) => {
 						registrationScope.signal = handlerSignal;
+						registrationScope.registrationSignal = deadlineSignal;
 						let result: R | undefined;
 						try {
 							const handlerContext = createHandlerContext(
@@ -2512,6 +2543,12 @@ export class ExtensionRunner {
 					},
 					timeoutMs,
 					signal,
+					() => {
+						// A tool the handler registers from now on gets its own deadline (see onToolRegistered).
+						registrationScope.closed = true;
+						const pending = [...registrationScope.pending];
+						return pending.length > 0 ? Promise.allSettled(pending) : undefined;
+					},
 				),
 			);
 		} catch (error) {
