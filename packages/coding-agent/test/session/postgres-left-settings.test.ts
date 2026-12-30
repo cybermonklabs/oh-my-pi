@@ -152,6 +152,8 @@ interface Server {
 	readonly names: ReadonlySet<string>;
 	/** The `pg_settings` names of context `user`. */
 	readonly userNames: readonly string[];
+	/** Whether the server was built with lz4, which `default_toast_compression` then offers beside pglz. */
+	readonly lz4: boolean;
 }
 
 function sha256(data: Buffer): string {
@@ -176,12 +178,15 @@ async function readServer(url: string): Promise<Server> {
 	try {
 		const direct = await reachesPostgresDirectly(sql, url);
 		const [where] = (await sql.unsafe("SELECT session_user::text AS login")) as Rows;
-		const settings = (await sql.unsafe("SELECT name, context FROM pg_catalog.pg_settings")) as Rows;
+		const settings = (await sql.unsafe(
+			"SELECT name, context, 'lz4' = ANY(enumvals) AS lz4 FROM pg_catalog.pg_settings",
+		)) as Rows;
 		return {
 			leg: direct ? "direct" : "pooled",
 			login: String(where?.login),
 			names: new Set(settings.map(row => String(row.name))),
 			userNames: settings.filter(row => row.context === "user").map(row => String(row.name)),
+			lz4: settings.some(row => row.name === "default_toast_compression" && row.lz4 === true),
 		};
 	} finally {
 		await sql.close();
@@ -209,6 +214,10 @@ function buildCases(): CaseSpec[] {
 		}
 		if (server && setting.name !== "role" && !server.names.has(setting.name)) {
 			console.log(`left-setting server lacks ${setting.name}`);
+			continue;
+		}
+		if (server && !server.lz4 && setting.name === "default_toast_compression") {
+			console.log(`left-setting server was built without lz4: ${setting.name} has no other value`);
 			continue;
 		}
 		if (LEG === "pooled" && POOLER_RESETS.includes(setting.name)) {
