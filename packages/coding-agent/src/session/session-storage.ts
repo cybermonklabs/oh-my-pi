@@ -35,6 +35,8 @@ import {
 	type SessionTitleUpdate,
 	serializeTitleSlot,
 } from "./session-title-slot";
+// The wait interval belongs with the storage API: hosts and tests set it where they configure storage.
+export { SESSION_WAIT_SAYS_AFTER_MS, setSessionWaitSaysAfterMs } from "./session-store-wait";
 
 /** Shared base flags for the held transcript descriptor; callers add `O_APPEND` or `O_TRUNC`. */
 const SESSION_WRITE_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT;

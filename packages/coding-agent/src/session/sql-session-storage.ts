@@ -50,6 +50,7 @@ import {
 	tryAcquireSessionLease,
 } from "./session-storage";
 import { eexist, enoent } from "./session-storage-errors";
+import { inSessionStorePhase, timeSessionStoreWait } from "./session-store-wait";
 import type { SessionTitleUpdate } from "./session-title-slot";
 import { PG_CONDITIONAL_PARAMETERS, PG_REPAIR_RETRIES, pgOpening } from "./sql-session-postgres-settings";
 
@@ -3522,16 +3523,28 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	/**
 	 * {@link IndexedSessionStorage.drain}, then the blob writes queued so far,
 	 * then the claim releases in flight, so a closed session's lease is gone.
+	 * Each step is a named phase of one wait ({@link timeSessionStoreWait}), so
+	 * a held drain's line says which SQL step holds it: a flush or close waits
+	 * here behind every other session's claim release. The timer returns the
+	 * steps' own promise, so the drain settles at the same turn as without it.
 	 */
-	override async drain(path?: string): Promise<void> {
+	override drain(path?: string): Promise<void> {
+		return timeSessionStoreWait({ wait: "the drain of the SQL store", path }, () => this.#drainSteps(path));
+	}
+
+	async #drainSteps(path: string | undefined): Promise<void> {
 		try {
 			await super.drain(path);
 			// A blob this land tries and still cannot land is warned about; one its pass did not try (see SqlBlobTier)
 			// gets no warning line of its own, since its failure names the blob whose write ended the pass. Either
 			// stays queued, and the drain does not reject for it.
-			await this.#backend.blobs.land().catch(() => undefined);
+			await inSessionStorePhase({ wait: "the blob land of the SQL store", path }, () =>
+				this.#backend.blobs.land(),
+			).catch(() => undefined);
 		} finally {
-			await this.#backend.releasesSettled();
+			await inSessionStorePhase({ wait: "the claim releases of the SQL store", path }, () =>
+				this.#backend.releasesSettled(),
+			);
 		}
 	}
 }
