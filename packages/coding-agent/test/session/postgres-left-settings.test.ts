@@ -626,10 +626,13 @@ async function runOperations(harness: LeftClient, tables: CaseTables): Promise<O
 					let waiter: number | undefined;
 					await until(
 						async () => {
+							// Only a backend of the store's own client: the holder blocks other backends too, such as a
+							// CREATE INDEX CONCURRENTLY another test process runs anywhere in this database, which waits
+							// for every older transaction, the holder's included.
 							const [waiting] = (await db.unsafe(
 								"SELECT pid FROM pg_catalog.pg_stat_activity " +
-									"WHERE $1::int = ANY(pg_catalog.pg_blocking_pids(pid))",
-								[Number(me?.pid)],
+									"WHERE pid = ANY($2::int[]) AND $1::int = ANY(pg_catalog.pg_blocking_pids(pid))",
+								[Number(me?.pid), harness.record.pids],
 							)) as Rows;
 							if (waiting) waiter = Number(waiting.pid);
 							return waiting !== undefined || settled;
