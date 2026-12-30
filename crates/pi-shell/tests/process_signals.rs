@@ -31,6 +31,17 @@ use process_support::{
 };
 use pty_support::{Spawn, TIMEOUT};
 
+/// `/bin/sh` code (builtins only) that exits 97 once the directory of `$F`
+/// is gone, as it is once the test that made it has ended. For a poll in a
+/// case that compares the poll's text: it names no pid, so the text is the
+/// same in every run. Other polls are bounded by the test's process too
+/// ([`Until`]).
+macro_rules! dir_bound {
+	() => {
+		"[ -d \"${F%/*}\" ] || exit 97"
+	};
+}
+
 /// A `TRAPNAL` function is the signal's trap (zsh `settrap` with
 /// `ZSIG_FUNC`): a real `SIGUSR1` sent to the shell calls `TRAPUSR1` with
 /// the signal's number, and the shell goes on.
@@ -2054,7 +2065,8 @@ fn an_interactive_bash_reports_a_foreground_job_a_signal_killed() -> io::Result<
 			let prompts = |screen: &str| screen.lines().filter(|row| row.starts_with("P$")).count();
 			shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 1)?;
 			let (typed, job) = if fg {
-				let job = format!("/bin/sh -c 'until [ -e \"$F\" ]; do /bin/sleep 0.01; done; {end}'");
+				let poll = concat!("until [ -e \"$F\" ]; do ", dir_bound!(), "; /bin/sleep 0.01; done");
+				let job = format!("/bin/sh -c '{poll}; {end}'");
 				shell.write(format!("{job} &\r"))?;
 				shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 2)?;
 				shell.write("fg\r")?;
@@ -2237,7 +2249,11 @@ fn an_interactive_bg_runs_each_process_of_a_stopped_job_again() -> io::Result<()
 #[test]
 fn an_interactive_bash_with_plus_m_still_does_job_control() -> io::Result<()> {
 	let killed = desc(libc::SIGKILL);
-	let job = "/bin/sh -c 'until [ -e \"$F\" ]; do /bin/sleep 0.01; done; kill -KILL $$'";
+	let job = concat!(
+		"/bin/sh -c 'until [ -e \"$F\" ]; do ",
+		dir_bound!(),
+		"; /bin/sleep 0.01; done; kill -KILL $$'"
+	);
 	let ours = Spawn::obash_as("bash");
 	let real = real_bash_golden().map(|bash| Spawn::new(bash).argv0("bash"));
 	let shells = std::iter::once(("obash", ours)).chain(real.map(|spawn| ("the real shell", spawn)));
@@ -2315,9 +2331,18 @@ fn job_row(row: &str) -> String {
 #[test]
 fn an_interactive_bash_announces_a_job_as_jobs_lists_it() -> io::Result<()> {
 	let wait = "while jobs -r >\"$F.r\"; [ -s \"$F.r\" ]; do /bin/sleep 0.01; done";
-	let exits = "/bin/sh -c 'until [ -e \"$F\" ]; do /bin/sleep 0.01; done; exit 137'";
-	let ends = "/bin/sh -c 'until [ -e \"$F\" ]; do /bin/sleep 0.01; done'";
-	let exit3 = "/bin/sh -c 'until [ -e \"$F\" ]; do /bin/sleep 0.01; done; exit 3'";
+	let exits = concat!(
+		"/bin/sh -c 'until [ -e \"$F\" ]; do ",
+		dir_bound!(),
+		"; /bin/sleep 0.01; done; exit 137'"
+	);
+	let ends =
+		concat!("/bin/sh -c 'until [ -e \"$F\" ]; do ", dir_bound!(), "; /bin/sleep 0.01; done'");
+	let exit3 = concat!(
+		"/bin/sh -c 'until [ -e \"$F\" ]; do ",
+		dir_bound!(),
+		"; /bin/sleep 0.01; done; exit 3'"
+	);
 	let line = |job: &str, status: &str, text: &str| format!("[{job}  {status:<27}{text}");
 	let killed = desc(libc::SIGKILL);
 	let stop = vec![String::new(), line("1]+", "Stopped", "/bin/sleep 30"), String::from("P$")];
@@ -2384,8 +2409,10 @@ fn an_interactive_bash_announces_a_job_as_jobs_lists_it() -> io::Result<()> {
 			fs::create_dir(dir.path().join("F.d"))?;
 			let d = dir.path().to_string_lossy().into_owned();
 			let want: Vec<String> = want.iter().map(|row| row.replace("{D}", &d)).collect();
+			// 300 columns: the `(wd: …)` row names the temporary directory,
+			// whose path can be long, after the bounded poll's text.
 			let mut shell = spawn
-				.size(50, 200)
+				.size(50, 300)
 				.args(["--norc", "--noprofile", "-i"])
 				.env("F", &file)
 				.env("PS1", "P$ ")
@@ -2442,7 +2469,11 @@ fn ctrl_z(shell: &mut pty_support::Pty) -> io::Result<()> {
 /// 5.3 or later ([`real_bash_golden`]).
 #[test]
 fn an_interactive_bash_announces_a_stop_after_fg_and_an_end_under_set_b() -> io::Result<()> {
-	let exits = "/bin/sh -c 'until [ -e \"$F\" ]; do /bin/sleep 0.01; done; exit 137'";
+	let exits = concat!(
+		"/bin/sh -c 'until [ -e \"$F\" ]; do ",
+		dir_bound!(),
+		"; /bin/sleep 0.01; done; exit 137'"
+	);
 	let stopped = format!("[1]+  {:<27}/bin/sleep 30", "Stopped");
 	let ended = format!("[1]+  {:<27}{exits}", "Exit 137");
 	let spawns = || {
@@ -3592,8 +3623,13 @@ fn zsh_runs_its_chld_trap_with_its_own_job_out_of_the_table() {
 	};
 	let zsh_5_9 = zsh_oracle::version_is_5_9();
 	let mut wrong = Vec::new();
+	// Each row runs `f5` bounded as [`Until`] is: a row that runs out of time
+	// leaves it running.
+	let alive = alive_or_97(&dir.path().display().to_string(), std::process::id());
+	let bounded =
+		format!("/bin/sh -c 'while [ ! -e {flag} ]; do {alive}; sleep 0.01; done; exit 5'");
 	for (script, out) in rows {
-		let script = format!("exec 2>&1; {script}");
+		let script = format!("exec 2>&1; {}", script.replace(&f5, &bounded));
 		// The flag file is each run's own.
 		let start = |program: &OsStr| {
 			let _ = std::fs::remove_file(dir.path().join("flag"));
@@ -4975,7 +5011,124 @@ fn an_exec_d_programs_core_dump_signal_leaves_no_core_of_the_shell() {
 /// 46047970164), every failure a command that had to die of the signal.
 /// The rule is `INT`'s alone: a `TERM` or `HUP` that the command's shell
 /// does not trap ends it wherever it is.
-const SENT: &str = "until [ -e \"$F.sent\" ]; do /bin/sleep 0.01; done";
+const SENT: Until = Until { mark: ".sent", step: SLEEP };
+
+/// One turn's wait of a poll ([`Until`]) that forks: a `/bin/sleep`.
+const SLEEP: &str = "/bin/sleep 0.01";
+
+/// Shell code that waits until the file `$F` with `mark` after it exists,
+/// a turn at a time, each turn running `step` ([`SLEEP`], or `:` for shell
+/// code that must run builtins only). It is bounded by its test
+/// ([`alive_or_97`]): once the test is gone it exits 97, so a poll whose
+/// file came too late or never (the test failed, or made the file and
+/// dropped its directory in one step) does not run on after the test.
+struct Until {
+	mark: &'static str,
+	step: &'static str,
+}
+
+impl std::fmt::Display for Until {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		let alive = alive_or_97("\"${F%/*}\"", std::process::id());
+		write!(f, "until [ -e \"$F{}\" ]; do {alive}; {}; done", self.mark, self.step)
+	}
+}
+
+/// A loop of builtins that runs until a signal ends it, bounded by its
+/// test as [`Until`] is.
+const SPIN: Spin = Spin;
+
+/// See [`SPIN`].
+struct Spin;
+
+impl std::fmt::Display for Spin {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "while :; do {}; done", alive_or_97("\"${F%/*}\"", std::process::id()))
+	}
+}
+
+/// Shell code (builtins only) that exits 97 unless the directory `dir` (a
+/// shell word) is there and the process `pid` runs: a test's directory,
+/// which it drops as it ends, and its process, which may be killed with
+/// the directory left behind.
+fn alive_or_97(dir: &str, pid: u32) -> String {
+	format!("[ -d {dir} ] && kill -0 {pid} 2>/dev/null || exit 97")
+}
+
+/// Polls ([`Until`]) for the other files the tests make beside `$F`.
+const A_MADE: Until = Until { mark: ".a", step: SLEEP };
+/// See [`A_MADE`].
+const B_MADE: Until = Until { mark: ".b", step: SLEEP };
+/// See [`A_MADE`].
+const CHECKED_MADE: Until = Until { mark: ".checked", step: SLEEP };
+/// See [`A_MADE`]; builtins only.
+const DONE_MADE: Until = Until { mark: ".done", step: ":" };
+/// [`SENT`], builtins only.
+const BUSY_SENT: Until = Until { mark: ".sent", step: ":" };
+
+/// A poll for a file beside `$F` ([`SENT`]) and a spin of builtins
+/// ([`SPIN`]) run on while their test runs, and end, with status 97, once
+/// its directory is gone, as it is once a test that made the file too
+/// late, or not at all, has ended. Each runs in a group of its own, which
+/// the run kills when it is still there after 10 s. Without the bound such
+/// leftovers ran on after their tests: a poll forks a `/bin/sleep` every
+/// 10 ms, and a spin takes a whole CPU. One box had 34 of the polls at once
+/// on 2026-12-30 (INFRA-9191).
+#[test]
+fn a_poll_and_a_spin_end_once_their_tests_directory_is_gone() {
+	let dir = tempfile::tempdir().expect("a directory for the loops");
+	let loops = [("polled", format!(": > \"$F\"; {SENT}")), ("spun", format!(": > \"$F\"; {SPIN}"))]
+		.map(|(name, script)| {
+			let made = dir.path().join(name);
+			let run = Run::new("/bin/sh", "sh", &["-c", &script])
+				.env("F", &made)
+				.own_group()
+				.spawn();
+			(name, made, run)
+		});
+	let deadline = Instant::now() + Duration::from_secs(10);
+	while !loops.iter().all(|(_, made, _)| made.exists()) {
+		assert!(Instant::now() < deadline, "a loop never started");
+		std::thread::sleep(Duration::from_millis(5));
+	}
+	// Many turns of each, with the directory there and this process running.
+	std::thread::sleep(Duration::from_millis(200));
+	let mut loops = loops;
+	for (name, _, run) in &mut loops {
+		let ended = run.child.try_wait().expect("look at the loop");
+		assert_eq!(ended, None, "the {name} loop ended while its test ran");
+	}
+	drop(dir);
+	for (name, _, run) in loops {
+		let out =
+			run.end_within(Duration::from_secs(10), &format!("a {name} loop whose test is gone"));
+		assert_eq!(out.end(), Some(Exit(97)), "{name}: {out:?}");
+	}
+}
+
+/// A poll for a file beside `$F` also ends, with 97, once its test's
+/// process is gone while the directory stays, as a test killed at its
+/// timeout leaves it: [`alive_or_97`] with the pid of a process already
+/// reaped.
+#[test]
+fn a_poll_for_a_file_ends_once_its_tests_process_is_gone() {
+	let mut gone = std::process::Command::new("/bin/true")
+		.spawn()
+		.expect("start /bin/true");
+	let pid = gone.id();
+	gone.wait().expect("reap /bin/true");
+	let dir = tempfile::tempdir().expect("a directory for the poll");
+	let poll = format!(
+		"until [ -e \"$F.sent\" ]; do {}; /bin/sleep 0.01; done",
+		alive_or_97("\"${F%/*}\"", pid)
+	);
+	let out = Run::new("/bin/sh", "sh", &["-c", &poll])
+		.env("F", dir.path().join("started"))
+		.own_group()
+		.spawn()
+		.end_within(Duration::from_secs(10), "a poll whose test's process is gone");
+	assert_eq!(out.end(), Some(Exit(97)), "{out:?}");
+}
 
 /// A command that must die of the signal: it reads the FIFO
 /// [`Run::go_signalled`] holds open until the signal is sent, so it
@@ -5314,11 +5467,10 @@ fn bash_acts_on_int_only_once_its_foreground_command_died_of_it() {
 	let died = Signal(libc::SIGINT);
 	// A pipeline's last stage: it makes `$F` once the first has made `$F.a`,
 	// which it removes for the next run.
-	let last = "/bin/sh -c 'until [ -e \"$F.a\" ]; do /bin/sleep 0.01; done; rm -f \"$F.a\"; : > \
-	            \"$F\"; exec /bin/cat'";
+	let last = format!("/bin/sh -c '{A_MADE}; rm -f \"$F.a\"; : > \"$F\"; exec /bin/cat'");
 	// Shell code that makes `$F`, then runs on, never blocking, until the run
 	// has sent the signal.
-	let busy = ": > \"$F\"; until [ -e \"$F.sent\" ]; do :; done";
+	let busy = format!(": > \"$F\"; {BUSY_SENT}");
 	// The pipeline whose every stage dies of the `INT`: bash 5.2.21 goes on
 	// now and then (`after`), its stages' statuses `130 0` (the last stage's
 	// `/bin/sh` took no `INT`, and what it ran read its input to the end) or
@@ -5359,7 +5511,7 @@ fn bash_acts_on_int_only_once_its_foreground_command_died_of_it() {
 		SentCase {
 			waits: false,
 			..case(
-				"trap 'echo x' EXIT; ( : > \"$F\"; while :; do :; done ); echo after".into(),
+				format!("trap 'echo x' EXIT; ( : > \"$F\"; {SPIN} ); echo after"),
 				true,
 				b"x\n",
 				died,
@@ -5399,9 +5551,9 @@ fn bash_acts_on_int_only_once_its_foreground_command_died_of_it() {
 			waits: false,
 			..case(
 				format!(
-					"trap 'echo x' EXIT; {{ : > \"$F.b\"; while :; do :; done; }} | /bin/sh -c 'trap \
-					 \"echo child-int\" INT; until [ -e \"$F.b\" ]; do /bin/sleep 0.01; done; rm -f \
-					 \"$F.b\"; : > \"$F\"; {SENT}; /bin/sleep 1; echo child-done'; echo after"
+					"trap 'echo x' EXIT; {{ : > \"$F.b\"; {SPIN}; }} | /bin/sh -c 'trap \"echo \
+					 child-int\" INT; {B_MADE}; rm -f \"$F.b\"; : > \"$F\"; {SENT}; /bin/sleep 1; echo \
+					 child-done'; echo after"
 				),
 				true,
 				b"child-int\nchild-done\nafter\nx\n",
@@ -5494,8 +5646,7 @@ fn bash_acts_on_int_only_once_its_foreground_command_died_of_it() {
 		SentCase {
 			waits: false,
 			..case(
-				"( trap '/bin/rm -f \"$F.nx\"' EXIT; : > \"$F\"; while :; do :; done ); echo after"
-					.into(),
+				format!("( trap '/bin/rm -f \"$F.nx\"' EXIT; : > \"$F\"; {SPIN} ); echo after"),
 				true,
 				b"",
 				died,
@@ -5504,7 +5655,7 @@ fn bash_acts_on_int_only_once_its_foreground_command_died_of_it() {
 		SentCase {
 			waits: false,
 			..case(
-				"( trap 'echo sub' EXIT; : > \"$F\"; while :; do :; done ); echo after".into(),
+				format!("( trap 'echo sub' EXIT; : > \"$F\"; {SPIN} ); echo after"),
 				true,
 				b"sub\n",
 				died,
@@ -5543,7 +5694,7 @@ fn bash_acts_on_int_only_once_its_foreground_command_died_of_it() {
 		// it dies of the group's `INT`.
 		SentCase {
 			waits: false,
-			..case("set -m; v=$(: > \"$F\"; while :; do :; done); echo after".into(), true, b"", died)
+			..case(format!("set -m; v=$(: > \"$F\"; {SPIN}); echo after"), true, b"", died)
 		},
 		// Under `set -m` the job's shell code is in a group of its own: a
 		// `kill` of the shell's pid or group reaches only the shell, whose
@@ -5585,8 +5736,8 @@ fn bash_acts_on_int_only_once_its_foreground_command_died_of_it() {
 			waits: false,
 			..case(
 				format!(
-					"set -m; trap 'until [ -e \"$F.done\" ]; do :; done; echo root-exit' EXIT; ( \
-					 {busy}; : > \"$F.done\" ); echo after"
+					"set -m; trap '{DONE_MADE}; echo root-exit' EXIT; ( {busy}; : > \"$F.done\" ); \
+					 echo after"
 				),
 				true,
 				b"root-exit\n",
@@ -5603,9 +5754,10 @@ fn bash_acts_on_int_only_once_its_foreground_command_died_of_it() {
 		SentCase {
 			waits: false,
 			..case(
-				"( trap 'trap - EXIT; exec /bin/sh -c \"kill -TERM \\$\\$\"' EXIT; : > \"$F\"; while \
-				 :; do :; done ); echo after"
-					.into(),
+				format!(
+					"( trap 'trap - EXIT; exec /bin/sh -c \"kill -TERM \\$\\$\"' EXIT; : > \"$F\"; \
+					 {SPIN} ); echo after"
+				),
 				true,
 				b"after\n",
 				Exit(0),
@@ -5614,8 +5766,7 @@ fn bash_acts_on_int_only_once_its_foreground_command_died_of_it() {
 		SentCase {
 			waits: false,
 			..case(
-				"( trap 'kill -KILL $BASHPID' EXIT; : > \"$F\"; while :; do :; done ); echo after"
-					.into(),
+				format!("( trap 'kill -KILL $BASHPID' EXIT; : > \"$F\"; {SPIN} ); echo after"),
 				true,
 				b"after\n",
 				Exit(0),
@@ -5653,8 +5804,7 @@ fn dies_later(mark: Option<&str>) -> String {
 #[test]
 fn bash_acts_on_int_once_a_command_that_works_after_it_dies_of_it() {
 	let dies = dies_later(None);
-	let last = "/bin/sh -c 'until [ -e \"$F.a\" ]; do /bin/sleep 0.01; done; rm -f \"$F.a\"; : > \
-	            \"$F\"; exec /bin/cat'";
+	let last = format!("/bin/sh -c '{A_MADE}; rm -f \"$F.a\"; : > \"$F\"; exec /bin/cat'");
 	let case = |script, stdout, end| SentCase {
 		shell: "bash",
 		script,
@@ -5780,8 +5930,8 @@ fn bash_acts_on_a_held_int_once_the_substitutions_output_ends() {
 	let rows = [
 		(
 			format!(
-				"v=$(trap '' INT; : > \"$F\"; {SENT}; exec >/dev/null 2>&1; until [ -e \"$F.checked\" \
-				 ]; do /bin/sleep 0.01; done); echo after"
+				"v=$(trap '' INT; : > \"$F\"; {SENT}; exec >/dev/null 2>&1; {CHECKED_MADE}); echo \
+				 after"
 			),
 			(String::new(), Some(Signal(libc::SIGINT))),
 		),
@@ -5814,7 +5964,7 @@ fn bash_acts_on_a_held_int_once_the_substitutions_output_ends() {
 /// loop makes `$F`, then runs until the run has sent the signal.
 #[test]
 fn a_trapped_signal_runs_its_trap_while_the_shell_runs_builtins() {
-	let busy = ": > \"$F\"; until [ -e \"$F.sent\" ]; do :; done";
+	let busy = format!(": > \"$F\"; {BUSY_SENT}");
 	let case = |name: &str, sig, then: &str, stdout: &'static [u8]| SentCase {
 		shell: "bash",
 		script: format!("trap 'echo {name}' {name}; {busy}{then}"),
@@ -5874,12 +6024,12 @@ fn an_embedded_bash_dies_of_the_int_it_acts_on() {
 	}
 	let this = std::env::current_exe().expect("this test binary");
 	for (script, out) in [
-		("exec >\"$F.out\"; : > \"$F\"; while :; do :; done", ""),
-		("exec >\"$F.out\"; trap 'echo x' EXIT; : > \"$F\"; while :; do :; done", "x\n"),
+		(format!("exec >\"$F.out\"; : > \"$F\"; {SPIN}"), ""),
+		(format!("exec >\"$F.out\"; trap 'echo x' EXIT; : > \"$F\"; {SPIN}"), "x\n"),
 	] {
 		let waits = false;
 		let embedded = Run::new(&this, "process_signals", &["--exact", NAME, "--nocapture"])
-			.env(EMBEDDED_SCRIPT, script);
+			.env(EMBEDDED_SCRIPT, &script);
 		assert_eq!(
 			int_to_the_group(embedded, waits),
 			(out.to_owned(), Some(Signal(libc::SIGINT))),
@@ -5887,7 +6037,7 @@ fn an_embedded_bash_dies_of_the_int_it_acts_on() {
 		);
 		if let Some(real) = real_bash() {
 			assert_eq!(
-				int_to_the_group(Run::script(real, "bash", script), waits),
+				int_to_the_group(Run::script(real, "bash", &script), waits),
 				(out.to_owned(), Some(Signal(libc::SIGINT))),
 				"bash: {script}"
 			);
