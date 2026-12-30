@@ -13,6 +13,7 @@
  * `'user'@'%'` login for a client on 127.0.0.1, which then fails with
  * "Access denied".
  */
+import { randomBytes } from "node:crypto";
 import * as path from "node:path";
 import {
 	SqlSessionStorage,
@@ -86,6 +87,28 @@ export const DB_NOW: Record<SqlSessionStorageAdapter, string> = {
 };
 
 let sequence = 0;
+
+/**
+ * The longest name {@link fixtureName} gives. The longest name made from a fixture's table name is 14
+ * characters longer (`<table>_leases`, the fixture's lease table, then `_holder`, the store's index on it),
+ * and PostgreSQL cuts an identifier past 63 bytes without an error.
+ */
+const MAX_FIXTURE_NAME = 63 - "_leases_holder".length;
+
+/**
+ * A new name for a fixture's tables or database on a server that other test processes share: `prefix`, then
+ * the pid, the clock in base 36 and this process's count, which tell a person where a leftover name came
+ * from, then 48 random bits. Two processes in different PID namespaces (a container and its host, or two
+ * containers) can hold one pid in one millisecond, and each would then drop the tables the other made under
+ * the same name: the random part keeps their names apart.
+ */
+function fixtureName(prefix: string): string {
+	const name = `${prefix}_${process.pid}_${Date.now().toString(36)}_${sequence++}_${randomBytes(6).toString("hex")}`;
+	if (name.length > MAX_FIXTURE_NAME) {
+		throw new Error(`fixture name ${name} is longer than ${MAX_FIXTURE_NAME} characters`);
+	}
+	return name;
+}
 
 /** The SQL clients these fixtures opened and have not ended yet. */
 const liveClients = new Set<SqlClient>();
@@ -168,7 +191,7 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 	await using acquired = new AsyncDisposableStack();
 	const dir = acquired.adopt(TempDir.createSync(`@omp-sql-lease-${adapter}-`), created => created.remove());
 	const dsn = adapter === "sqlite" ? `sqlite://${dir.join("sessions.db")}` : url;
-	const table = `sl_${process.pid}_${Date.now().toString(36)}_${sequence++}`;
+	const table = fixtureName("sl");
 	const leaseTable = `${table}_leases`;
 	const admin = leaseClient(dsn);
 	acquired.defer(() => endLeaseClient(admin));
@@ -326,7 +349,7 @@ export async function cliDatabase(
 	// Each resource's release is registered as it is taken, so a setup that fails part way gives back what it took,
 	// and a disposal whose drop fails still ends both clients.
 	await using setup = new AsyncDisposableStack();
-	const name = `omp_cli_${process.pid}_${Date.now().toString(36)}_${sequence++}`;
+	const name = fixtureName("omp_cli");
 	const admin = leaseClient(url);
 	setup.defer(() => endLeaseClient(admin));
 	await admin.unsafe(`CREATE DATABASE ${name}`);
