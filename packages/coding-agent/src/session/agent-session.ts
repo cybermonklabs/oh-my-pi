@@ -2412,7 +2412,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #wakeSetupAbortControllers = new Set<AbortController>();
 	/**
 	 * Whether a before_agent_start preparation committed for the open run. A run that starts without one (a batch of
-	 * agent messages, or a continuation after its turn ended) prepares a wake first; {@link #endRunPreparation} clears it.
+	 * agent messages, or a continuation after its turn ended) prepares a wake first; a run only synthetic continuations
+	 * start is marked without asking the hook. {@link #endRunPreparation} clears it.
 	 */
 	#runStartPrepared = false;
 	/**
@@ -14782,22 +14783,31 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		messages: readonly AgentMessage[],
 		signal: AbortSignal,
 		queue: QueuedMessageQueue,
-	): Promise<QueuedMessagePreparation> | undefined => {
+	): QueuedMessagePreparation | Promise<QueuedMessagePreparation> | undefined => {
 		const userMessages = messages.filter(isUserAuthoredQueuedMessage);
 		const first = userMessages[0];
 		if (!first) {
 			// A batch of agent messages keeps the preparation of the run it joins; one that starts a run prepares a wake. A
 			// wake whose preparation fails delivers the batch unprepared, as a batch of agent messages was before.
-			const head = messages[0];
-			const wake =
-				head && !this.#runStartPrepared
-					? this.#prepareWakeStart(head, "queued", signal).catch((error: unknown) => {
-							logger.warn("Preparing the run of a queued batch failed", { error: String(error) });
-							return { commit: () => [] };
-						})
-					: undefined;
+			const head = messages.find(message => !("synthetic" in message && message.synthetic === true));
+			let run: QueuedMessagePreparation | Promise<QueuedMessagePreparation> | undefined;
+			if (!this.#runStartPrepared && !head) {
+				// Synthetic continuations never ask the hook. A run only they start keeps the prompt the agent holds and
+				// counts as prepared, so agent messages that join it do not ask either.
+				run = {
+					commit: () => {
+						this.#markRunStartPrepared();
+						return [];
+					},
+				};
+			} else if (!this.#runStartPrepared && head) {
+				run = this.#prepareWakeStart(head, "queued", signal).catch((error: unknown) => {
+					logger.warn("Preparing the run of a queued batch failed", { error: String(error) });
+					return { commit: () => [] };
+				});
+			}
 			const due = this.#pendingPlanApproval() !== undefined || this.#tools.promptChangeNoticeMayBeDue;
-			return due ? this.#withDeliveryNotices(messages, wake, false) : wake;
+			return due ? this.#withDeliveryNotices(messages, run, false) : run;
 		}
 		const text: string[] = [];
 		const images: ImageContent[] = [];
@@ -14832,7 +14842,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async #withDeliveryNotices(
 		batch: readonly AgentMessage[],
-		pending?: Promise<QueuedMessagePreparation>,
+		pending?: QueuedMessagePreparation | Promise<QueuedMessagePreparation>,
 		noticePrepared = pending !== undefined,
 	): Promise<QueuedMessagePreparation> {
 		const preparation = pending ? await pending : undefined;
@@ -15096,14 +15106,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// No await may separate ownership validation from publishing memory and policy.
 					if (!isCurrent() || !overrideIsCurrent()) return undefined;
 					if (basePreparation.commit?.() === false) return undefined;
-					this.#runStartPrepared = true;
-					if (!this.#runPreparationOwner) {
-						// A run no run start owns (a batch the agent drained on its own) ends its preparation once the run
-						// and the work it schedules settle.
-						const owner = {};
-						this.#runPreparationOwner = owner;
-						this.#endRunPreparationAfterRecovery(owner, this.#promptGeneration);
-					}
+					this.#markRunStartPrepared();
 					this.#noteTurnSystemPromptOverride(result?.systemPrompt);
 					if (result?.systemPrompt !== undefined) {
 						this.#tools.setTurnSystemPromptOverride(result.systemPrompt, basePreparation.systemPrompt);
@@ -15232,6 +15235,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const messages = preparation.commit();
 		if (messages === undefined && this.#runPreparationOwner === owner) this.#runPreparationOwner = previous;
 		return messages;
+	}
+
+	/**
+	 * Marks the open run prepared. A run no run start owns (a batch the agent drained on its own) ends its preparation
+	 * once the run and the work it schedules settle.
+	 */
+	#markRunStartPrepared(): void {
+		this.#runStartPrepared = true;
+		if (this.#runPreparationOwner) return;
+		const owner = {};
+		this.#runPreparationOwner = owner;
+		this.#endRunPreparationAfterRecovery(owner, this.#promptGeneration);
 	}
 
 	/**
