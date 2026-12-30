@@ -2846,7 +2846,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				const advisorOverview = session.getAdvisorStatusOverview();
 				const state: RpcSessionState = {
 					model: session.model,
-					thinkingLevel: session.thinkingLevel,
+					thinkingLevel: session.servingThinkingLevel,
+					requestedModel: session.requestedModel,
 					configuredThinkingLevel: session.configuredThinkingLevel(),
 					thinkingLevels: session.getAvailableEffortSelectors(),
 					isStreaming: session.isStreaming,

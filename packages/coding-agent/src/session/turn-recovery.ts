@@ -3788,6 +3788,8 @@ export class TurnRecovery {
 		// Set when a usage-limit error pinned the wait to credential
 		// availability — suppresses the generic retry-after bump below.
 		let usageLimitWaitMs: number | undefined;
+		// Whether a provider gave that wait (its error text, a usage report, an earlier timed block), rather than a heuristic.
+		let usageLimitWaitStated = false;
 		let siblingAvailabilityWaitMs =
 			recordedUsageLimitOutcome?.retryAtMs === undefined
 				? undefined
@@ -3854,6 +3856,8 @@ export class TurnRecovery {
 				// complete authority — its own reset, which replaces the
 				// heuristic instead of sleeping a guess.
 				usageLimitWaitMs = recordedUsageLimitOutcome.retryAfterMs;
+				usageLimitWaitStated =
+					parsedRetryAfterMs !== undefined || recordedUsageLimitOutcome.reportResetAtMs !== undefined;
 				if (recordedUsageLimitOutcome.reportResetAtMs !== undefined && parsedRetryAfterMs === undefined) {
 					// A hintless error can still carry an authoritative
 					// usage-report window: it replaces THIS call's 30-minute
@@ -3876,7 +3880,10 @@ export class TurnRecovery {
 					// carries no such authority and must not extend the wait
 					// past an authoritative report window.
 					const priorRemainingMs = Math.max(0, recordedUsageLimitOutcome.priorBlockedUntilMs - Date.now());
-					if (priorRemainingMs > usageLimitWaitMs) usageLimitWaitMs = priorRemainingMs;
+					if (priorRemainingMs > usageLimitWaitMs) {
+						usageLimitWaitMs = priorRemainingMs;
+						usageLimitWaitStated = true;
+					}
 				}
 				if (recordedUsageLimitOutcome.blockedUntilMs !== undefined) {
 					// The stored deadline merges every mark call for this
@@ -3891,7 +3898,12 @@ export class TurnRecovery {
 					const requestedBlockedUntilMs = Date.now() + (recordedUsageLimitOutcome.retryAfterMs ?? 0);
 					if (recordedUsageLimitOutcome.blockedUntilMs > requestedBlockedUntilMs) {
 						const blockedRemainingMs = Math.max(0, recordedUsageLimitOutcome.blockedUntilMs - Date.now());
-						if (blockedRemainingMs > usageLimitWaitMs) usageLimitWaitMs = blockedRemainingMs;
+						if (blockedRemainingMs > usageLimitWaitMs) {
+							usageLimitWaitMs = blockedRemainingMs;
+							usageLimitWaitStated =
+								recordedUsageLimitOutcome.reportResetAtMs !== undefined ||
+								recordedUsageLimitOutcome.priorBlockedUntilTimed === true;
+						}
 					}
 				}
 				if (siblingAvailabilityWaitMs !== undefined && siblingAvailabilityWaitMs < usageLimitWaitMs) {
@@ -4181,6 +4193,7 @@ export class TurnRecovery {
 						: {
 								cause: AIError.is(id, AIError.Flag.UsageLimit) ? "usage" : "error",
 								retryAfterMs: usageCooldownMs ?? parsedRetryAfterMs,
+								estimated: usageCooldownMs !== undefined && !usageLimitWaitStated,
 								errorMessage,
 							},
 					refusalWalk: classifierRefusal,

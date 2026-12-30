@@ -224,7 +224,7 @@ export interface InitialRetryFallbackState {
 	role: string;
 	/** Configured primary selector retained for restoration when it becomes available. */
 	originalSelector: string;
-	/** Thinking selector configured for the unavailable primary. */
+	/** Thinking level of the unavailable primary: the one its launch or its transcript states, else its selector's own. */
 	originalThinkingLevel: ConfiguredThinkingLevel | undefined;
 	/** Prevent automatic restoration of an explicitly pinned fallback. */
 	pinned?: boolean;

@@ -224,6 +224,8 @@ const VIEW_REVALIDATE_MS = 5 * 60_000;
 /** Let another startup publish its local roster without waiting out a crashed owner's lease. */
 const LOCAL_PROBE_JOIN_MS = 750;
 const LOCAL_PROBE_POLL_MS = 25;
+/** The last moment a `Date` can hold (epoch ms). */
+const MAX_DATE_MS = 8.64e15;
 /** `scheme://user:pass@` in free text (e.g. a fetch error echoing the request URL). */
 const URL_USERINFO_RE = /([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi;
 const BUILT_IN_MODEL_MANAGER_PROVIDER_IDS: Readonly<Record<string, true>> = Object.freeze(
@@ -6460,10 +6462,16 @@ export class ModelRegistry {
 	 * Every thread of the process reads one record: a worker's mirror sends every write to its owner and keeps the
 	 * owner's answer, the cooldown that stands there, and the owner sends each cooldown it keeps to every mirror. A
 	 * mirror whose link to the owner closed or timed out keeps, of its own cooldown and the write, the one that stands.
+	 *
+	 * The end is kept as a whole millisecond a date can hold: hosts read it as an integer and show it as a date.
 	 */
 	suppressSelector(selector: string, untilMs: number, detail?: SelectorCooldownDetail): SelectorCooldown {
 		const key = normalizeSuppressedSelector(selector, (provider, id) => this.find(provider, id) !== undefined);
-		const written: SelectorCooldown = this.#owner?.suppressSelector(key, untilMs, detail) ?? { untilMs, ...detail };
+		const endsAt = Math.min(Math.ceil(untilMs), MAX_DATE_MS);
+		const written: SelectorCooldown = this.#owner?.suppressSelector(key, endsAt, detail) ?? {
+			untilMs: endsAt,
+			...detail,
+		};
 		const standing = this.#keepStandingCooldown(key, written);
 		if (standing === written) this.#recordMirrorChange({ kind: "cooldowns", entries: [[key, standing]] });
 		return standing;
@@ -6530,8 +6538,8 @@ export interface SelectorCooldownDetail {
 	/**
 	 * Only walks read it: a choice passes the selector over as a fallback of another model, and a session that
 	 * serves on a fallback of it does not go back to it, but a session that asks for the selector's model and
-	 * serves on it still sends to it. The model router records one for a usage limit of a model that has no other
-	 * candidate (`model-router.ts`).
+	 * serves on it still sends to it. The model router records one for a failure whose end the provider stated, of a
+	 * model that has no other candidate (`model-router.ts`).
 	 */
 	readonly walkOnly?: true;
 	/**

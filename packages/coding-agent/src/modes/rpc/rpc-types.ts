@@ -204,9 +204,13 @@ export type RpcCommand =
 // ============================================================================
 
 export interface RpcSessionState {
+	/** The model that serves the session: `requestedModel`, or a fallback of it. */
 	model?: Model;
+	/** The effort `model` runs at. */
 	thinkingLevel: ThinkingLevel | undefined;
-	/** The user's thinking selector: `auto` while auto mode picks the effort. */
+	/** The model the session asks for; it differs from `model` while a fallback serves. */
+	requestedModel?: Model;
+	/** The user's thinking selector for `requestedModel`: `auto` while auto mode picks the effort. */
 	configuredThinkingLevel?: ConfiguredThinkingLevel;
 	/** Selectors the active model accepts: `off`, `auto`, then its efforts. */
 	thinkingLevels?: ConfiguredThinkingLevel[];

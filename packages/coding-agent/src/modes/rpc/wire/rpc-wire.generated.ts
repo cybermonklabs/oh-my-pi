@@ -572,9 +572,13 @@ export interface ModelPresetsState {
 
 export interface SessionState {
 	sessionId: string;
+	/** The model that serves the session: `requestedModel`, or a fallback of it. */
 	model?: ModelInfo;
+	/** The effort `model` runs at. */
 	thinkingLevel?: ThinkingLevel;
-	/** The user's thinking selector: `auto` while auto mode picks the effort, else `thinkingLevel`. */
+	/** The model the session asks for. It differs from `model` while a fallback serves; the session goes back to it. */
+	requestedModel?: ModelInfo;
+	/** The user's thinking selector for `requestedModel`: `auto` while auto mode picks the effort. */
 	configuredThinkingLevel?: ConfiguredThinkingLevel;
 	/** Selectors the active model accepts, as omp's thinking selector lists them: `off`, `auto`, then its efforts. */
 	thinkingLevels?: ConfiguredThinkingLevel[];

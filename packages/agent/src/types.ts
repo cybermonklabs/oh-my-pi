@@ -601,8 +601,8 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	/**
 	 * Asked before each request that opens a new turn after a turn of this run ended: not the run's first request, nor
 	 * the rest of a turn a reply left open ({@link AgentTurnEndContext.continuesTurn}, a Harmony re-sample). True ends
-	 * the run there, as a `beforeModelCall` stop does: the turn's input is recorded, no turn is left open, and the host
-	 * goes on in a new run, whose {@link chooseRoute} chooses again.
+	 * the run there, before anything is prepared for the request: the turn's input is recorded, no turn is left open, and
+	 * the host goes on in a new run, whose {@link chooseRoute} chooses again.
 	 */
 	leavesRoute?: (signal: AbortSignal | undefined) => boolean | Promise<boolean>;
 

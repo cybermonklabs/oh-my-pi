@@ -3356,11 +3356,16 @@ pub struct ModelPresetsState {
 pub struct SessionState {
 	#[serde(rename = "sessionId")]
 	pub session_id: String,
+	/// The model that serves the session: `requestedModel`, or a fallback of it.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub model: Option<ModelInfo>,
+	/// The effort `model` runs at.
 	#[serde(rename = "thinkingLevel", default, skip_serializing_if = "Option::is_none")]
 	pub thinking_level: Option<ThinkingLevel>,
-	/// The user's thinking selector: `auto` while auto mode picks the effort, else `thinkingLevel`.
+	/// The model the session asks for. It differs from `model` while a fallback serves; the session goes back to it.
+	#[serde(rename = "requestedModel", default, skip_serializing_if = "Option::is_none")]
+	pub requested_model: Option<ModelInfo>,
+	/// The user's thinking selector for `requestedModel`: `auto` while auto mode picks the effort.
 	#[serde(rename = "configuredThinkingLevel", default, skip_serializing_if = "Option::is_none")]
 	pub configured_thinking_level: Option<ConfiguredThinkingLevel>,
 	/// Selectors the active model accepts, as omp's thinking selector lists them: `off`, `auto`, then its efforts.

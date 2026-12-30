@@ -595,6 +595,7 @@ import { ModelControls, type ModelControlsHost } from "./model-controls";
 import {
 	type CappedRoute,
 	keylessServing,
+	knownCoolingCause,
 	MODEL_COOLDOWN_ENTRY_TYPE,
 	type ModelCooldownEntryData,
 	ModelRouter,
@@ -1892,8 +1893,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#installedModel: Model | undefined;
 	/** What the router chose for the route that serves the session: it names the effort the route runs at. */
 	#servingCandidate: RouteCandidate | undefined;
-	/** The run ({@link #runEpoch}) that ended at a turn boundary because its next turn belongs on another route. */
-	#routeLeftInRun: number | undefined;
+	/**
+	 * The run (its {@link #runEpoch}) that ended at a turn boundary because its next turn belongs on another route, and
+	 * the prompt generation it served. {@link #endLoop} starts the run that takes the turn.
+	 */
+	#routeLeft: { run: number; generation: number } | undefined;
 	#detachUsageBeforeQueueDequeue: (() => void) | undefined;
 	#detachUsageBeforeModelCall: (() => void) | undefined;
 	/** Claude account lane (`cred:<id>`/`key:<hash>`) that served the latest Anthropic request. */
@@ -3289,7 +3293,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model: () => this.model,
 			contextFitsModel: (model, excludedMessage) => this.#maintenance.contextFitsModel(model, excludedMessage),
 			textOutput: () => this.#textOutput,
-			thinkingLevel: () => this.#servingThinkingLevel(),
+			thinkingLevel: () => this.servingThinkingLevel,
 			requestedThinkingLevel: () => this.thinkingLevel,
 			configuredThinkingLevel: () => this.configuredThinkingLevel(),
 			requestedModel: () => this.requestedModel,
@@ -3359,6 +3363,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			) {
 				return;
 			}
+			// A run about to leave its route sends the queued input on the next one, whose own check judges it.
+			if (this.agent.state.isStreaming && (await this.#nextTurnLeavesRoute(signal))) return;
 			if (!(await this.#runQueuedUsageAwarePreflight(signal))) {
 				signal?.throwIfAborted();
 				throw new DOMException("Usage preflight cancelled", "AbortError");
@@ -4005,6 +4011,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			isStreaming: () => this.isStreaming,
 			isSessionTransitioning: () => this.isSessionTransitioning,
 			waitForIdle: () => this.waitForIdle(),
+			changesRoute: () => this.#changesRoute(),
 			promptGeneration: () => this.#promptGeneration,
 			sessionId: () => this.sessionId,
 			messages: () => this.messages,
@@ -5076,7 +5083,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const data = entry.data as Partial<ModelCooldownEntryData> | undefined;
 			if (!data?.route || typeof data.untilMs !== "number" || data.untilMs <= now) continue;
 			const { route, untilMs, ...detail } = data;
-			this.#modelRegistry.suppressSelector(route, untilMs, detail);
+			this.#modelRegistry.suppressSelector(route, untilMs, { ...detail, cause: knownCoolingCause(detail.cause) });
 		}
 	}
 
@@ -6918,10 +6925,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				endLoop();
 				return;
 			}
-			if (this.#routeLeftInRun === loopEpoch) {
-				this.#scheduleAgentContinue({ source: "route-change", generation: this.#promptGeneration });
+			if (this.#routeLeft?.run === loopEpoch) {
 				maintenanceRoute("route-change");
-				endLoop({ continuing: true });
+				endLoop();
 				return;
 			}
 			this.#lastSuccessfulYieldToolCallId = undefined;
@@ -7282,12 +7288,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		onStart?: () => void,
 	): Promise<AgentContinueOutcome> {
 		try {
-			if (cfgRetryUsageAwareFallback.get(this.settings)) {
+			// A run that left its route has recorded its turn's input, and its successor's hook runs the usage check on the
+			// route it takes: a refusal here, of the route left, would drop the turn without a word.
+			const routeChange = request.options.source === "route-change";
+			// What fails here for that turn is left to its run, which shows what still fails as the turn's error.
+			const prepared = async <T>(work: Promise<T>, failed: T): Promise<T> => {
+				if (!routeChange) return work;
+				try {
+					return await work;
+				} catch (error) {
+					logger.warn("Preparing a run on another route failed", { error: String(error) });
+					return failed;
+				}
+			};
+			if (!routeChange && cfgRetryUsageAwareFallback.get(this.settings)) {
 				if (!(await this.#runQueuedUsageAwarePreflight(signal))) {
 					return { status: "skipped", reason: "session-unavailable" };
 				}
 			}
-			const { moved } = await this.#serveRequestedModel(signal);
+			const { moved } = await prepared(this.#serveRequestedModel(signal), { moved: false, canServe: true });
 			if (signal.aborted || this.#isDisposed || this.#abortInProgress) {
 				return { status: "skipped", reason: "post-restore-unavailable" };
 			}
@@ -7304,13 +7323,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (moved || queuedOnly) {
 				const steering = this.agent.peekSteeringQueue();
 				const queued = !queuedOnly ? [] : steering.length > 0 ? steering : this.agent.peekFollowUpQueue();
-				const submission = queuedSubmissionQuery(
-					request.options.source === "route-change" ? this.#unansweredInput() : queued,
+				const submission = queuedSubmissionQuery(routeChange ? this.#unansweredInput() : queued);
+				await prepared(
+					this.#maintenance.runPrePromptCompactionIfNeeded([...queued], {
+						followupQuery: submission,
+						isUserTurn: submission !== undefined,
+					}),
+					undefined,
 				);
-				await this.#maintenance.runPrePromptCompactionIfNeeded([...queued], {
-					followupQuery: submission,
-					isUserTurn: submission !== undefined,
-				});
 				if (signal.aborted || this.#isDisposed || this.#abortInProgress) {
 					return { status: "skipped", reason: moved ? "post-restore-unavailable" : "session-unavailable" };
 				}
@@ -7739,7 +7759,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * {@link #checkRun} decides once the session is quiet whether something resumes
 	 * the run (pause) or nothing can (the run's `agent_end`). Every core `agent_end`
 	 * MUST reach this exactly once; `#dispatchAgentEvent` calls it when maintenance
-	 * throws first.
+	 * throws first. So this is where a run that left its route ({@link #routeLeft}) goes
+	 * on, whichever way its maintenance went: it stopped before a request it would have sent.
 	 */
 	#endLoop(event: AgentEndEvent, activeMessages: AgentMessage[], loopEpoch: number, options?: LoopEndOptions): void {
 		this.#settledAgentEnd = event;
@@ -7751,13 +7772,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			void this.#notifyExtensionsLoopEnd(activeMessages, { awaiting: false });
 			return;
 		}
+		const leftRoute = this.#changesRoute();
+		if (leftRoute) this.#scheduleAgentContinue({ source: "route-change", generation: this.#promptGeneration });
+		const continuing = leftRoute || options?.continuing === true;
 		// A loop whose start was never observed (it began while the agent was disconnected)
 		// still belongs to a run that must end.
 		this.#openRun();
-		const end: LoopEnd = { event, activeMessages, yielded: !options?.continuing, paused: false };
+		const end: LoopEnd = { event, activeMessages, yielded: !continuing, paused: false };
 		this.#loopEnd = end;
-		if (options?.continuing) this.#pauseLoop(end);
+		if (continuing) this.#pauseLoop(end);
 		this.#scheduleRunCheck();
+	}
+
+	/**
+	 * Whether the latest run left its route at a turn boundary and its turn still waits for the run that takes it: until
+	 * that run starts, or an abort or a newer prompt takes the session over. What stops a live turn and resumes it
+	 * must count this one, which no agent loop shows.
+	 */
+	#changesRoute(): boolean {
+		return this.#routeLeft?.run === this.#runEpoch && this.#routeLeft.generation === this.#promptGeneration;
 	}
 
 	/**
@@ -15905,8 +15938,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const pausedRun = this.#runActive && !this.isStreaming;
 		if (userInterrupt && (this.isStreaming || this.agent.hasQueuedMessages() || pausedRun)) {
 			this.#advisors.autoResumeSuppressed = true;
-			// The post-turn unwind (`isStreaming` without a live loop) already settled its turn.
-			if (this.agent.state.isStreaming || this.agent.hasQueuedMessages() || pausedRun) {
+			// The post-turn unwind (`isStreaming` without a live loop) already settled its turn, unless its run left it open.
+			const openTurn = this.agent.state.isStreaming || this.#changesRoute();
+			if (openTurn || this.agent.hasQueuedMessages() || pausedRun) {
 				this.#turnSettledSinceUserInterrupt = false;
 			}
 		}
@@ -17468,9 +17502,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Between runs: serves the session on the route its next run will take, so the turn's setup (its context check,
 	 * its prompt, what it shows) reads that route; the run's hook makes the choice again. While another run is going it
-	 * moves nothing. `canServe` is false when no model of the chain can serve and none is cooling. `withoutKey` is a
-	 * model whose key read has just found none: it is passed over and the others' keys are read. Without it, a route
-	 * without a credential counts as one that can serve.
+	 * moves nothing. A move reads the keys first, so no model without one is shown to serve. `canServe` is false when
+	 * no model of the chain can serve and none is cooling. `withoutKey` is a model whose key read has just found none:
+	 * it is passed over and the others' keys are read. Without it, the route that serves counts as one that can,
+	 * whatever its key.
 	 */
 	async #serveRequestedModel(
 		signal: AbortSignal,
@@ -17481,17 +17516,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const requested = this.requestedModel;
 		if (!requested) return { moved: false, canServe: true };
 		const request = this.#recovery.routeRequest(requested);
-		const answer = await this.#router.choose({
-			...request,
-			signal,
-			...(options
-				? {
-						excludes: (candidate: RouteCandidate) =>
-							routedModelsAreEqual(candidate.model, options.withoutKey) ||
-							request.excludes?.(candidate) === true,
-					}
-				: { key: false }),
-		});
+		const excludes = options
+			? (candidate: RouteCandidate) =>
+					routedModelsAreEqual(candidate.model, options.withoutKey) || request.excludes?.(candidate) === true
+			: request.excludes;
+		let answer = await this.#router.choose({ ...request, excludes, signal, ...(options ? {} : { key: false }) });
+		if (!options && answer.kind === "model" && !routedModelsAreEqual(answer.candidate.model, this.model)) {
+			answer = await this.#router.choose({ ...request, signal });
+		}
 		if (signal.aborted) return { moved: false, canServe: false };
 		// A choice made while the router answered is chosen for by the run's hook.
 		if (this.requestedModel !== requested) return { moved: false, canServe: true };
@@ -17524,7 +17556,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const wireTools = this.agent.wireTools?.tools;
 		const announce = this.#recovery.takeRoute({
 			from,
-			fromSelector: from ? formatRetryFallbackSelector(from, this.#servingThinkingLevel()) : "",
+			fromSelector: from ? formatRetryFallbackSelector(from, this.servingThinkingLevel) : "",
 			candidate,
 			requested: this.requestedModel,
 			passedOver: pass?.passedOver,
@@ -17536,8 +17568,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (moved || reconfigured) await this.#setModelWithProviderSessionReset(candidate.model);
 		else this.#installedModel = from;
 		this.#applyServingLevel(this.#models.thinkingLevel);
-		// The check that admitted the turn read this route's usage too, or took the turn off the route it left.
-		if (this.#usagePreflightReadyForNextModelCall) this.#usagePreflightReadyModel = this.model;
+		// The check that admitted the turn read this route's usage too, or took the turn off the route it left. A
+		// requested model that is no return was judged by none: the router leaves it to the check before the call.
+		if (this.#usagePreflightReadyForNextModelCall && (!moved || !candidate.requested || candidate.returning)) {
+			this.#usagePreflightReadyModel = this.model;
+		}
 		await announce(
 			() =>
 				this.#tools.resolveActiveEditMode() === editMode &&
@@ -17550,7 +17585,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** The effort the serving route runs at: the session's on the requested model, the agent's on another route. */
-	#servingThinkingLevel(): ThinkingLevel | undefined {
+	get servingThinkingLevel(): ThinkingLevel | undefined {
 		if (routedModelsAreEqual(this.model, this.requestedModel)) return this.thinkingLevel;
 		const { disableReasoning, thinkingLevel } = this.agent.state;
 		return disableReasoning ? ThinkingLevel.Off : thinkingLevel;
@@ -17649,28 +17684,43 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Whether the run in flight leaves its route before its next turn: the router would now choose another for the
-	 * requested model, because that model changed, can serve again, cools, or left its usage to a fallback. The task
-	 * then goes on in a new run, whose hook installs the route. The check records nothing, and a session that may
-	 * start no run keeps the one it has.
+	 * Whether the run in flight leaves its route before its next turn. The task then goes on in a new run
+	 * ({@link #endLoop}), whose hook installs the route.
 	 */
 	async #leavesRunRoute(signal: AbortSignal): Promise<boolean> {
+		let leaves = await this.#nextTurnLeavesRoute(signal);
+		if (
+			!leaves &&
+			cfgRetryUsageAwareFallback.get(this.settings) &&
+			!(this.#usagePreflightReadyForNextModelCall && this.#usagePreflightReadyModel === this.model)
+		) {
+			// The usage check before the call can take the task off this route too, so it runs before that call is prepared.
+			await this.#runUsageAwarePreflightForNextModelCall(signal);
+			leaves = this.#recovery.usageFallback !== undefined && (await this.#nextTurnLeavesRoute(signal));
+		}
+		if (leaves) this.#routeLeft = { run: this.#runEpoch, generation: this.#promptGeneration };
+		return leaves;
+	}
+
+	/**
+	 * Whether the router would now choose another route than the run's for the requested model, because that model
+	 * changed, can serve again, cools, or left its usage to a fallback. It records nothing, and a session that may start
+	 * no run keeps the one it has.
+	 */
+	async #nextTurnLeavesRoute(signal: AbortSignal | undefined): Promise<boolean> {
 		const requested = this.requestedModel;
 		const mayStart = () =>
-			!signal.aborted && !this.#isDisposed && !this.#abortInProgress && this.#costGate.check() === undefined;
+			!signal?.aborted && !this.#isDisposed && !this.#abortInProgress && this.#costGate.check() === undefined;
 		if (!requested || this.#recovery.isRetrying || !mayStart()) return false;
+		if (this.#recovery.usageFallback) return true;
 		const request = this.#recovery.routeRequest(requested);
 		const leaves = (answer: RouteAnswer<RouteCandidate>) =>
 			answer.kind === "model" && !routedModelsAreEqual(answer.candidate.model, this.#installedModel);
-		if (!this.#recovery.usageFallback) {
-			if (!cfgRetryUsageAwareFallback.get(this.settings) && !leaves(this.#router.chooseNow(request))) return false;
-			const generation = this.#promptGeneration;
-			const answer = await this.#router.choose({ ...request, signal });
-			if (this.requestedModel !== requested) return this.#leavesRunRoute(signal);
-			if (!leaves(answer) || this.#promptGeneration !== generation || !mayStart()) return false;
-		}
-		this.#routeLeftInRun = this.#runEpoch;
-		return true;
+		if (!cfgRetryUsageAwareFallback.get(this.settings) && !leaves(this.#router.chooseNow(request))) return false;
+		const generation = this.#promptGeneration;
+		const answer = await this.#router.choose({ ...request, signal });
+		if (this.requestedModel !== requested) return this.#nextTurnLeavesRoute(signal);
+		return leaves(answer) && this.#promptGeneration === generation && mayStart();
 	}
 
 	async #setModelWithProviderSessionReset(

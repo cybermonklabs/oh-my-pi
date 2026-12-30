@@ -744,9 +744,13 @@ class ModelPresetsState:
 class SessionState:
     session_id: str
     model: ModelInfo | None = None
+    """The model that serves the session: `requestedModel`, or a fallback of it."""
     thinking_level: ThinkingLevel | None = None
+    """The effort `model` runs at."""
+    requested_model: ModelInfo | None = None
+    """The model the session asks for. It differs from `model` while a fallback serves; the session goes back to it."""
     configured_thinking_level: ConfiguredThinkingLevel | None = None
-    """The user's thinking selector: `auto` while auto mode picks the effort, else `thinkingLevel`."""
+    """The user's thinking selector for `requestedModel`: `auto` while auto mode picks the effort."""
     thinking_levels: tuple[ConfiguredThinkingLevel, ...] | None = None
     """Selectors the active model accepts, as omp's thinking selector lists them: `off`, `auto`, then its efforts."""
     is_streaming: bool = False
@@ -2459,6 +2463,7 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
         session_id=required(payload, "sessionId", decode_str, path),
         model=optional(payload, "model", parse_model_info, path),
         thinking_level=optional(payload, "thinkingLevel", _decode_thinking_level, path),
+        requested_model=optional(payload, "requestedModel", parse_model_info, path),
         configured_thinking_level=optional(payload, "configuredThinkingLevel", _decode_configured_thinking_level, path),
         thinking_levels=optional(payload, "thinkingLevels", array(_decode_configured_thinking_level), path),
         is_streaming=defaulted(payload, "isStreaming", decode_bool, path, False),

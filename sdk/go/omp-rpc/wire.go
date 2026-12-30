@@ -2876,10 +2876,14 @@ func (v *ModelPresetsState) decodeFrom(raw map[string]json.RawMessage) error {
 }
 
 type SessionState struct {
-	SessionID     string         `json:"sessionId"`
-	Model         *ModelInfo     `json:"model,omitempty"`
+	SessionID string `json:"sessionId"`
+	// The model that serves the session: `requestedModel`, or a fallback of it.
+	Model *ModelInfo `json:"model,omitempty"`
+	// The effort `model` runs at.
 	ThinkingLevel *ThinkingLevel `json:"thinkingLevel,omitempty"`
-	// The user's thinking selector: `auto` while auto mode picks the effort, else `thinkingLevel`.
+	// The model the session asks for. It differs from `model` while a fallback serves; the session goes back to it.
+	RequestedModel *ModelInfo `json:"requestedModel,omitempty"`
+	// The user's thinking selector for `requestedModel`: `auto` while auto mode picks the effort.
 	ConfiguredThinkingLevel *ConfiguredThinkingLevel `json:"configuredThinkingLevel,omitempty"`
 	// Selectors the active model accepts, as omp's thinking selector lists them: `off`, `auto`, then its efforts.
 	ThinkingLevels []ConfiguredThinkingLevel `json:"thinkingLevels,omitempty"`
@@ -2950,6 +2954,7 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("sessionId", &out.SessionID)
 	d.optional("model", &out.Model)
 	d.optional("thinkingLevel", &out.ThinkingLevel)
+	d.optional("requestedModel", &out.RequestedModel)
 	d.optional("configuredThinkingLevel", &out.ConfiguredThinkingLevel)
 	d.optional("thinkingLevels", &out.ThinkingLevels)
 	d.defaulted("isStreaming", &out.IsStreaming, `false`)

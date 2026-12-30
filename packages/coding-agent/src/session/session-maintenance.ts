@@ -624,6 +624,8 @@ export interface SessionMaintenanceHost {
 	isStreaming(): boolean;
 	isSessionTransitioning(): boolean;
 	waitForIdle(): Promise<void>;
+	/** Whether a run left its route at a turn boundary and the run that takes its turn has not started. */
+	changesRoute(): boolean;
 	promptGeneration(): number;
 	sessionId(): string;
 	messages(): AgentMessage[];
@@ -1818,7 +1820,7 @@ export class SessionMaintenance {
 				// is also true while a prompt is still in async setup (before its message
 				// reaches the agent). The abort bump drops that prompt, so resuming on
 				// its behalf would nudge the model on the previous transcript instead.
-				const interruptedActiveTurn = this.#host.agent.state.isStreaming;
+				const interruptedActiveTurn = this.#host.agent.state.isStreaming || this.#host.changesRoute();
 				this.#host.disconnectFromAgent();
 				await this.#host.abort({ goalReason: "internal", preserveCompaction: true });
 				resumeInterruptedTurn =

@@ -58,6 +58,7 @@ import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
@@ -873,6 +874,40 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(session.preferredModel).toEqual({ selector: RUNTIME, returns: true, resetsAt: reset });
 		expect(modelFallbackMessage).toContain(`Fallback: ${RUNTIME} ->`);
 	});
+
+	test.each([
+		{ launch: Effort.Medium, ceiling: undefined, kept: Effort.Medium },
+		{ launch: AUTO_THINKING, ceiling: undefined, kept: AUTO_THINKING },
+		{ launch: Effort.High, ceiling: Effort.Low, kept: Effort.Low },
+	] as const)(
+		"keeps the launch's level $launch for a spent model a fallback stands in for, under the ceiling $ceiling",
+		async ({ launch, ceiling, kept }) => {
+			const env = authed(["anthropic"]);
+			vi.spyOn(env.authStorage.health, "model").mockImplementation(async (_provider, options) =>
+				usage(options.modelId === "claude-sonnet-4-5" ? "depleted" : "healthy"),
+			);
+			const { session } = await start({
+				...env,
+				settings: withRoles(
+					{ task: `${SONNET}:xhigh` },
+					{
+						"retry.usageAwareFallback": true,
+						"retry.fallbackChains": { task: ["anthropic/claude-haiku-4-5:low"] },
+					},
+				),
+				modelPattern: "task",
+				thinkingLevel: launch,
+				thinkingLevelCeiling: ceiling,
+				hasUI: false,
+			});
+			expect(modelKey(session.model)).toBe("anthropic/claude-haiku-4-5");
+			expect(modelKey(session.requestedModel)).toBe(SONNET);
+			expect(session.configuredThinkingLevel()).toBe(kept);
+			expect(session.sessionManager.buildSessionContext().configuredThinkingLevel).toBe(
+				kept === AUTO_THINKING ? undefined : kept,
+			);
+		},
+	);
 
 	test("rejects a depleted terminal fallback after startup skips the primary", async () => {
 		const usageHealth = mockUsage("depleted", "depleted");

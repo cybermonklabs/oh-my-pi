@@ -294,13 +294,19 @@ describe("leaving a route at a turn boundary", () => {
 		expect(messages.at(-1)?.role).toBe("assistant");
 	});
 
-	it("a gate that stops the request is not asked over", async () => {
+	it("nothing is prepared for the request the run does not send", async () => {
 		const mock = createMockModel({ responses: [echoCall("1", "a"), { content: ["never"] }] });
-		let gates = 0;
-		const { asked } = await run({ beforeModelCall: () => (++gates > 1 ? { stop: true } : undefined) }, mock, [
-			echoTool([]),
-		]);
-		expect(asked).toBe(0);
+		const prepared: string[] = [];
+		const { asked } = await run(
+			{
+				syncContextBeforeModelCall: () => void prepared.push("context"),
+				beforeModelCall: () => void prepared.push("gate"),
+			},
+			mock,
+			[echoTool([])],
+		);
+		expect(asked).toBe(1);
 		expect(mock.calls).toHaveLength(1);
+		expect(prepared).toEqual(["context", "gate"]);
 	});
 });

@@ -7,15 +7,19 @@ import { describe, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
-import { Effort, type ModelUsageHealth, type ToolCall } from "@oh-my-pi/pi-ai";
+import * as compaction from "@oh-my-pi/pi-agent-core/compaction";
+import { type AssistantMessage, Effort, type Message, type ModelUsageHealth, type ToolCall } from "@oh-my-pi/pi-ai";
+import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { RpcPromptResults } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-prompt-results";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { toWireEvent } from "@oh-my-pi/pi-coding-agent/session/loop-end-wire";
-import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { isRecord } from "@oh-my-pi/pi-utils";
+import { assistantMessage } from "./helpers/agent-session-setup";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import {
 	account,
@@ -36,6 +40,7 @@ const HOUR = 60 * 60_000;
 /** A failure that cools its model for ten minutes, past `retry.maxDelayMs`. */
 const LONG_LIMIT = { throw: `rate limit exceeded retry-after-ms=${10 * 60_000}` };
 const NO_RETRY = { "retry.maxRetries": 0 };
+const FAIL_CLOSED = { "retry.usageAwareFallback": true, "retry.usageReservePolicy": "fail-closed" };
 
 /** Freezes `Date.now`; the result moves it on. */
 function frozenClock(): (ms: number) => void {
@@ -316,6 +321,174 @@ describe("a return to the requested model inside a run", () => {
 	});
 });
 
+describe("a task whose run left its route goes on", () => {
+	/** The fallback serves, and its one tool call outlasts the cooldown of the model asked for. */
+	function leaving({
+		fallback = MINI,
+		first = [],
+		tools = [],
+		settings,
+		onStep,
+	}: {
+		fallback?: string;
+		/** The fallback's replies before that call. */
+		first?: MockResponse[];
+		tools?: AgentTool[];
+		settings?: Record<string, unknown>;
+		onStep?: (session: AgentSession) => void | Promise<void>;
+	}) {
+		const advance = frozenClock();
+		const box: { session?: AgentSession } = {};
+		const { call, agent, session } = stepTool(async () => {
+			advance(HOUR);
+			await onStep?.(box.session!);
+		});
+		for (const tool of tools) session.toolRegistry.set(tool.name, tool);
+		const run = h.fallback({
+			chains: [fallback],
+			settings: { ...NO_RETRY, ...settings },
+			agent: { state: { tools: [...agent.state.tools, ...tools] }, convertToLlm },
+			session,
+			respond: { [SONNET]: [LONG_LIMIT], [fallback]: [...first, { content: [call("one")] }] },
+		});
+		box.session = run.session;
+		return run;
+	}
+
+	it.each([
+		{ way: "the model asked for can serve again", next: SONNET },
+		{ way: "another model is picked", next: FLASH },
+	])("while a compaction is prepared in the background, when $way", async ({ next }) => {
+		const summary = Promise.withResolvers<string>();
+		vi.spyOn(compaction, "generateHandoffFromContext").mockImplementation(() => summary.promise);
+		const { session, requested } = leaving({
+			fallback: HAIKU,
+			settings: {
+				"compaction.enabled": true,
+				"compaction.thresholdTokens": 150_000,
+				"compaction.keepRecentTokens": 1,
+				"compaction.asyncEnabled": true,
+				"compaction.methodOrder": ["handoff"],
+			},
+			first: [{ content: ["Ready"], usage: { input: 143_000, output: 1000 } }],
+			onStep: next === SONNET ? undefined : live => live.setModelTemporary(bundled(next)),
+		});
+		try {
+			await turn(session, "Start");
+			expect(session.compactionSpeculation).toBe("running");
+			await turn(session, "Work");
+			expect(requested).toEqual([SONNET, HAIKU, HAIKU, next]);
+		} finally {
+			summary.resolve("## Goal\nGo on");
+		}
+	});
+
+	it("after an earlier run of the session yielded", async () => {
+		const parameters = type({});
+		const yieldTool: AgentTool<typeof parameters> = {
+			name: "yield",
+			label: "Yield",
+			description: "Ends the task",
+			parameters,
+			execute: async () => ({ content: [{ type: "text", text: "yielded" }] }),
+		};
+		const { session, requested } = leaving({
+			first: [{ content: [{ type: "toolCall", id: "yield-1", name: "yield", arguments: {} }] }],
+			tools: [yieldTool as AgentTool],
+		});
+		await turn(session, "Start");
+		expect(requested).toEqual([SONNET, MINI]);
+		await session.followUp("One more thing");
+		await session.waitForIdle();
+		expect(requested).toEqual([SONNET, MINI, MINI, SONNET]);
+	});
+
+	it("when the maintenance after its end throws", async () => {
+		const { session, requested } = leaving({
+			onStep: live => {
+				vi.spyOn(live.goalRuntime, "onAgentEnd").mockRejectedValueOnce(new Error("goal store down"));
+			},
+		});
+		await turn(session, "Work");
+		expect(requested).toEqual([SONNET, MINI, SONNET]);
+	});
+
+	it.each([
+		{ steered: false, queue: "nothing" },
+		{ steered: true, queue: "a steer" },
+	])("when the usage check would refuse the model it left, with $queue queued", async ({ steered }) => {
+		let left = false;
+		stubUsage(provider => (left && provider === "openai" ? "reserve" : "healthy"));
+		const { session, requested, contexts } = leaving({
+			settings: FAIL_CLOSED,
+			onStep: async live => {
+				left = true;
+				if (steered) await live.steer("Mind the gap");
+			},
+		});
+		await turn(session, "Work");
+		expect(requested).toEqual([SONNET, MINI, SONNET]);
+		expect(JSON.stringify(contexts[2]!.messages).split("Mind the gap")).toHaveLength(steered ? 2 : 1);
+	});
+
+	it("when the move to the next route fails before its run starts", async () => {
+		const { session, requested } = leaving({
+			onStep: live => {
+				live.agent.subscribe(event => {
+					if (event.type !== "agent_end") return;
+					vi.spyOn(live.settings, "getStorage").mockImplementationOnce(() => {
+						throw new Error("settings store down");
+					});
+				});
+			},
+		});
+		await turn(session, "Work");
+		expect(requested).toEqual([SONNET, MINI, SONNET]);
+	});
+
+	it("when a compaction comes before its next run starts", async () => {
+		vi.spyOn(compaction, "compact").mockImplementation(async ({ firstKeptEntryId }) => ({
+			summary: "## Goal\nGo on",
+			firstKeptEntryId,
+			tokensBefore: 100,
+		}));
+		let compacted: Promise<unknown> | undefined;
+		let streaming: boolean | undefined;
+		const { session, requested } = leaving({
+			settings: { "compaction.keepRecentTokens": 1 },
+			onStep: live => {
+				live.subscribe(event => {
+					if (event.type !== "agent_pause" || compacted) return;
+					streaming = live.agent.state.isStreaming;
+					compacted = live.compact().catch(error => error);
+				});
+			},
+		});
+		await turn(session, "Work");
+		await compacted;
+		await session.waitForIdle();
+		expect(streaming).toBe(false);
+		expect(requested).toEqual([SONNET, MINI, SONNET]);
+		expect(lastAssistant(session).stopReason).toBe("stop");
+	});
+
+	it.each(["turn_end", "agent_pause"] as const)("but not after an abort at its %s", async at => {
+		const { session, requested } = leaving({
+			onStep: live => {
+				const unsubscribe = live.subscribe(event => {
+					if (event.type !== at) return;
+					unsubscribe();
+					void live.abort({ reason: USER_INTERRUPT_LABEL });
+				});
+			},
+		});
+		await turn(session, "Work");
+		expect(requested).toEqual([SONNET, MINI]);
+		await turn(session, "Go on");
+		expect(requested).toEqual([SONNET, MINI, SONNET]);
+	});
+});
+
 describe("the requested model and the route that serves", () => {
 	it("stay apart: a fallback serves, and the session still asks for the model it was given", async () => {
 		const { session } = h.fallback({ chains: [MINI], settings: NO_RETRY, respond: { [SONNET]: [LONG_LIMIT] } });
@@ -490,6 +663,62 @@ describe("the requested model and the route that serves", () => {
 		expect(requested).toEqual([SONNET, MINI, GPT4O]);
 		expect(session.servingModel).toMatchObject({ selector: GPT4O, isFallback: false });
 	});
+
+	it.each(["", "Running now"])(
+		"a retry runs the aborted tool again on a fallback that reads the history another way, after the text %p",
+		async text => {
+			const GPT = "openai/gpt-5.4";
+			const gpt = bundled(GPT);
+			const reply = (content: AssistantMessage["content"], rest: Partial<AssistantMessage> = {}) =>
+				assistantMessage(content, { api: gpt.api, provider: gpt.provider, model: gpt.id, ...rest });
+			const user = (content: string): Message => ({ role: "user", content, timestamp: Date.now() });
+			const sessionManager = SessionManager.inMemory();
+			sessionManager.appendMessage(user("Old history"));
+			const kept = sessionManager.appendMessage(reply([{ type: "text", text: "Old reply" }]));
+			const item = { type: "compaction", encrypted_content: "native" };
+			sessionManager.appendCompaction("Native compaction", "compact", kept, 25_000, {
+				method: "remote",
+				preserveData: {
+					openaiRemoteCompaction: { provider: gpt.provider, replacementHistory: [item], compactionItem: item },
+				},
+			});
+			const history = sessionManager.buildSessionContext({ model: gpt }).messages;
+			let ran = 0;
+			const {
+				call,
+				agent,
+				session: tools,
+			} = stepTool(() => {
+				ran++;
+			});
+			const aborted: Message[] = [
+				user("Do one step"),
+				reply([...(text ? [{ type: "text" as const, text }] : []), call("one")], { stopReason: "toolUse" }),
+				{
+					role: "toolResult",
+					toolCallId: "one",
+					toolName: "step",
+					content: [{ type: "text", text: "Execution interrupted" }],
+					isError: true,
+					timestamp: Date.now(),
+				},
+				reply([{ type: "text", text: "" }], { stopReason: "aborted", errorMessage: "Interrupted by user" }),
+			];
+			for (const message of aborted) sessionManager.appendMessage(message);
+			const { session, requested } = h.fallback({
+				model: GPT,
+				chains: [SONNET],
+				agent: { state: { ...agent.state, messages: [...history, ...aborted] }, convertToLlm },
+				session: { ...tools, sessionManager },
+			});
+			h.registry.suppressSelector(GPT, Date.now() + HOUR);
+			expect(await session.retry()).toBe(true);
+			await session.waitForIdle();
+			expect(ran).toBe(1);
+			expect(requested).toEqual([SONNET]);
+			expect(session.messages.filter(message => message.role === "toolResult")).toHaveLength(1);
+		},
+	);
 });
 
 describe("a session with no model that can serve now", () => {
@@ -551,16 +780,20 @@ describe("the record of cooling models", () => {
 		expect(second.requested).toEqual([MINI]);
 	});
 
-	const OUTAGE = { throw: "502 Bad Gateway" };
+	const OUTAGE = "502 Bad Gateway";
+	const SPENT = "429 quota exceeded for this account";
 
 	it.each([
-		{ first: "that moved to its fallback", chains: [MINI] },
-		{ first: "with no other model", chains: undefined },
+		{ failure: OUTAGE, first: "that moved to its fallback", chains: [MINI] },
+		{ failure: OUTAGE, first: "with no other model", chains: undefined },
+		{ failure: SPENT, first: "that moved to its fallback", chains: [MINI] },
+		{ failure: SPENT, first: "with no other model", chains: undefined },
+		{ failure: "402 Insufficient balance", first: "that moved to its fallback", chains: [MINI] },
 	])(
-		"a guessed end holds no session without another model, after a failure of a session $first",
-		async ({ chains }) => {
+		"a guessed end holds no session without another model, after $failure in a session $first",
+		async ({ failure, chains }) => {
 			const waits = vi.spyOn(scheduler, "wait");
-			const first = h.fallback({ chains, settings: NO_RETRY, respond: { [SONNET]: [OUTAGE] } });
+			const first = h.fallback({ chains, settings: NO_RETRY, respond: { [SONNET]: [{ throw: failure }] } });
 			await turn(first.session);
 			expect(h.registry.selectorSuppression(SONNET)).toMatchObject({ estimated: true });
 
@@ -578,13 +811,84 @@ describe("the record of cooling models", () => {
 		},
 	);
 
-	it("an end the provider stated holds a session without another model too", async () => {
-		const first = h.fallback({ chains: [MINI], settings: NO_RETRY, respond: { [SONNET]: [LONG_LIMIT] } });
-		await turn(first.session);
-		const { session, requested, events } = h.fallback();
+	/** From here on `selector` has no key, though its provider still counts as configured. */
+	function loseKey(selector: string): void {
+		const getApiKey = h.registry.getApiKey.bind(h.registry);
+		vi.spyOn(h.registry, "getApiKey").mockImplementation(async (model, sessionId, options) =>
+			sel(model) === selector ? undefined : getApiKey(model, sessionId, options),
+		);
+	}
+
+	it("a guessed end holds no session whose only other model has no key, and shows no move to that model", async () => {
+		await turn(
+			h.fallback({ chains: [MINI], settings: NO_RETRY, respond: { [SONNET]: [{ throw: OUTAGE }] } }).session,
+		);
+		loseKey(MINI);
+		const { session, requested, sessionManager, events } = h.fallback({ chains: [MINI] });
 		await turn(session);
-		expect(requested).toEqual([]);
-		expect(events("agent_end")).toMatchObject([{ stop: { code: "model_cooldown", route: SONNET } }]);
+		expect(requested).toEqual([SONNET]);
+		expect(events("retry_fallback_applied")).toEqual([]);
+		expect(sessionManager.getEntries().filter(entry => entry.type === "model_change")).toEqual([]);
+	});
+
+	it("a guessed end holds no session that loses the key of the fallback it serves on", async () => {
+		const { session, requested } = h.fallback({
+			chains: [MINI],
+			settings: NO_RETRY,
+			respond: { [SONNET]: [{ throw: OUTAGE }] },
+		});
+		await turn(session);
+		loseKey(MINI);
+		await turn(session, "Again");
+		expect(requested).toEqual([SONNET, MINI, SONNET]);
+	});
+
+	it.each([LONG_LIMIT.throw, `${SPENT} retry-after-ms=${10 * 60_000}`])(
+		"an end the provider stated holds a session without another model too: %s",
+		async failure => {
+			const first = h.fallback({ chains: [MINI], settings: NO_RETRY, respond: { [SONNET]: [{ throw: failure }] } });
+			await turn(first.session);
+			const { session, requested, events } = h.fallback();
+			await turn(session);
+			expect(requested).toEqual([]);
+			expect(events("agent_end")).toMatchObject([{ stop: { code: "model_cooldown", route: SONNET } }]);
+		},
+	);
+
+	/** The ends of the cooldowns a session wrote to its transcript. */
+	const recordedEnds = (sessionManager: SessionManager) =>
+		sessionManager
+			.getEntries()
+			.flatMap(entry =>
+				entry.type === "custom" && entry.customType === "model-cooldown" && isRecord(entry.data)
+					? [entry.data.untilMs]
+					: [],
+			);
+
+	it("an end is a whole millisecond, also when the backoff is not", async () => {
+		vi.spyOn(Math, "random").mockReturnValue(0.12345678);
+		const OVERLOADED = { throw: "503 Service overloaded" };
+		const { session, sessionManager, events } = h.fallback({
+			chains: [MINI],
+			settings: { ...NO_RETRY, "retry.maxDelayMs": 1000 },
+			respond: { [SONNET]: [OVERLOADED], [MINI]: [OVERLOADED] },
+		});
+		await turn(session);
+		await turn(session, "Again");
+		const ends = [events("agent_end").at(-1)?.stop?.retryAtMs, ...recordedEnds(sessionManager)];
+		expect(ends).toHaveLength(3);
+		expect(ends.filter(end => !Number.isInteger(end))).toEqual([]);
+	});
+
+	it("an end past what a date can hold is the last date, and the session it stops keeps the prompt", async () => {
+		const failure = { throw: "rate limit exceeded retry-after-ms=9000000000000000" };
+		const first = h.fallback({ chains: [MINI], settings: NO_RETRY, respond: { [SONNET]: [failure] } });
+		await turn(first.session);
+		const { session, events } = h.fallback();
+		await turn(session, "Keep this");
+		expect(recordedEnds(first.sessionManager)).toEqual([8.64e15]);
+		expect(events("agent_end").map(event => event.stop?.retryAtMs)).toEqual([8.64e15]);
+		expect(JSON.stringify(session.messages)).toContain("Keep this");
 	});
 
 	it("outlives the process in the transcript, for a session that resumes it", async () => {
@@ -616,9 +920,44 @@ describe("the record of cooling models", () => {
 		expect(sessionManager.getEntries()).toContainEqual(
 			expect.objectContaining({
 				customType: "model-cooldown",
-				data: { route: SONNET, untilMs, cause: "extension: reply filtered" },
+				data: { route: SONNET, untilMs, cause: "reported by an extension" },
 			}),
 		);
+	});
+
+	it("tells other sessions the kind of failure, and the provider's text only the one whose request failed", async () => {
+		const PRIVATE = "text of the failed request";
+		const failure = { throw: `503 overloaded: ${PRIVATE} retry-after-ms=${10 * 60_000}` };
+		const first = h.fallback({ chains: [MINI], settings: NO_RETRY, respond: { [SONNET]: [failure] } });
+		await turn(first.session);
+		expect(JSON.stringify(first.events("retry_fallback_applied"))).toContain(PRIVATE);
+		expect(JSON.stringify(first.sessionManager.getEntries())).toContain(PRIVATE);
+
+		const frames: object[] = [];
+		for (const chains of [undefined, [MINI]]) {
+			const other = h.fallback({ chains });
+			const results = new RpcPromptResults(other.session, frame => frames.push(frame));
+			other.session.subscribe(event => {
+				frames.push(event);
+				results.observe(event);
+			});
+			const ticket = results.begin("prompt");
+			await turn(other.session);
+			results.settle(ticket);
+			frames.push(...other.sessionManager.getEntries());
+		}
+		const seen = JSON.stringify(frames);
+		expect(seen).not.toContain(PRIVATE);
+		expect(seen).toContain(`${SONNET} (overloaded)`);
+		expect(seen).toContain(`${SONNET} cools (overloaded)`);
+	});
+
+	it("a provider's text in the transcript of an older build stays out of the record", () => {
+		const sessionManager = SessionManager.inMemory();
+		const untilMs = Date.now() + HOUR;
+		sessionManager.appendCustomEntry("model-cooldown", { route: SONNET, untilMs, cause: "error: 503 some text" });
+		h.fallback({ session: { sessionManager } });
+		expect(h.registry.selectorSuppression(SONNET)).toEqual({ untilMs, cause: undefined });
 	});
 
 	it("keeps the longer of two deadlines", () => {
@@ -630,7 +969,6 @@ describe("the record of cooling models", () => {
 });
 
 describe("the usage check of a run", () => {
-	const FAIL_CLOSED = { "retry.usageAwareFallback": true, "retry.usageReservePolicy": "fail-closed" };
 	const starts: Array<{ name: string; start: (session: AgentSession) => Promise<unknown> }> = [
 		{ name: "a prompt", start: session => session.prompt("Continue") },
 		{
@@ -699,6 +1037,46 @@ describe("the usage check of a run", () => {
 		});
 		await turn(session, "Work");
 		expect(requested).toEqual([SONNET, MINI, MINI, SONNET]);
+	});
+
+	it("a model that spends its usage during a run gives the next turn to its fallback", async () => {
+		let spent = false;
+		stubUsage(provider => (spent && provider === "anthropic" ? "depleted" : "healthy"));
+		const { call, ...tools } = stepTool(() => {
+			spent = true;
+		});
+		const { session, requested } = h.fallback({
+			chains: [MINI],
+			settings: { ...NO_RETRY, "retry.usageAwareFallback": true },
+			...tools,
+			respond: { [SONNET]: [{ content: [call("one")] }] },
+		});
+		await turn(session, "Work");
+		expect(requested).toEqual([SONNET, MINI]);
+	});
+
+	it.each([
+		{ policy: "fail-closed", requests: [SONNET] as string[] },
+		{ policy: "auto", requests: [SONNET, FLASH] as string[] },
+	])("a model picked during a run is judged before it serves, under $policy", async ({ policy, requests }) => {
+		stubUsage(provider => (provider === "openai" ? "reserve" : "healthy"));
+		const box: { session?: AgentSession } = {};
+		const { call, ...tools } = stepTool(() => box.session!.setModelTemporary(bundled(MINI)));
+		const { session, requested } = h.fallback({
+			roles: { default: SONNET },
+			settings: {
+				...NO_RETRY,
+				"retry.usageAwareFallback": true,
+				"retry.usageReservePolicy": policy,
+				"retry.fallbackChains": { [MINI]: [FLASH] },
+			},
+			...tools,
+			respond: { [SONNET]: [{ content: [call("one")] }] },
+		});
+		box.session = session;
+		await turn(session, "Work");
+		expect(requested).toEqual(requests);
+		expect(lastAssistant(session).stopReason).toBe(policy === "auto" ? "stop" : "error");
 	});
 
 	it("a refused prompt gives back the context it took for its turn", async () => {

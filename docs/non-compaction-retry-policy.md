@@ -63,9 +63,9 @@ With `retry.usageAwareFallback`, the return also waits while a report shows the 
 
 A failure that ends the retries on a model cools it: for the time the provider stated, else for the backoff its error text reads as, else for 5 minutes, as for a refusal. Of two cooldowns of one model the later end stands. A cooldown ends at its time only: no prompt, model pick or catalog refresh lifts it.
 
-Every session of the process reads one record, so a model that failed for one agent is passed over by the others. Worker threads send their cooldowns to the main thread and keep its answer. The session that recorded a cooldown writes it to its transcript (`model-cooldown`), so a resume in a new process keeps it.
+Every session of the process reads one record, so a model that failed for one agent is passed over by the others. The record names the kind of failure (`rate limit`, `overloaded`); the provider's text stays with the session whose request failed. Worker threads send their cooldowns to the main thread and keep its answer. The session that recorded a cooldown writes it to its transcript (`model-cooldown`), so a resume in a new process keeps it.
 
-A cooldown whose end no provider stated is a guess. It steers a session to another model, and holds none that has no other model to go to or to wait for: that session's requests go out at once, whichever session failed. An end the provider stated (`retry-after`, a usage limit) holds such a session too, except the one whose own failure recorded it: its next prompt goes out at once.
+A cooldown whose end no provider stated is a guess, that of a usage limit without a time included. It steers a session to another model, and holds none that has no other model to go to or to wait for, such as one whose fallbacks have no key: that session's requests go out at once, whichever session failed. An end the provider stated (a time in the error, a reset in a usage report) holds such a session too, except the one whose own failure recorded it: its next prompt goes out at once.
 
 ## Retry classification
 

@@ -1,5 +1,6 @@
 /**
- * The model router: the one choice of the route that serves a run, and the one record of a failed route.
+ * The model router: the one choice of the route that serves a session's run, and the one record of a failed route. An
+ * advisor walks its own chain (`session-advisors.ts`) and shares the record.
  *
  * A session holds two models. The requested model is the one a person, an extension, prewalk, a plan
  * handoff, startup or a resume chose; only those write it. The serving route is the one a run's
@@ -14,7 +15,8 @@
  * What it records. {@link ModelRouter.recordFailure} cools a route after a failure, at the one record
  * site of a session (its error handler, `turn-recovery.ts`) and for an extension
  * (`ctx.models.recordFailure`): the route is the model's `provider/id` with its `@upstream` route
- * (`formatModelStringWithRouting`), and the record keeps the cause and the deadline. Of two deadlines
+ * (`formatModelStringWithRouting`), and the record keeps the kind of failure and the deadline, never the provider's
+ * text: every session of the process reads it, and an error can echo the request that failed. Of two deadlines
  * of one route the later stands, in this thread and at the thread that owns the record
  * (`ModelRegistry.suppressSelector`), so no record shortens a cooldown another session or a provider's
  * longer hint set. A cooldown ends at its deadline and only then: no prompt, message,
@@ -54,7 +56,7 @@
  * route. Nor a wait without a bound: a run waits only as long as `retry.maxDelayMs` lets any retry wait.
  */
 import type { AgentRouteStop, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import { calculateRateLimitBackoffMs, type Model, parseRateLimitReason } from "@oh-my-pi/pi-ai";
+import { calculateRateLimitBackoffMs, type Model, parseRateLimitReason, type RateLimitReason } from "@oh-my-pi/pi-ai";
 import { MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelStringWithRouting } from "../config/model-resolver";
@@ -66,7 +68,33 @@ import { cfgRetry } from "./settings";
 export const DEFAULT_FAILURE_COOLDOWN_MS = 5 * 60 * 1000;
 
 /** Why a route cools. */
-export type RouteFailureCause = "error" | "usage" | "credential" | "extension" | "refusal";
+export type RouteFailureCause = "error" | "usage" | "extension" | "refusal";
+
+const LIMIT_KINDS: Record<RateLimitReason, string> = {
+	QUOTA_EXHAUSTED: "usage limit",
+	INSUFFICIENT_G1_CREDITS_BALANCE: "usage limit",
+	RATE_LIMIT_EXCEEDED: "rate limit",
+	CONCURRENT_LIMIT: "too many requests at once",
+	MODEL_CAPACITY_EXHAUSTED: "overloaded",
+	SERVER_ERROR: "server error",
+	UNKNOWN: "failed request",
+};
+const FAILURE_KINDS: Record<Exclude<RouteFailureCause, "error">, string> = {
+	usage: "usage limit",
+	extension: "reported by an extension",
+	refusal: "content refused",
+};
+const COOLING_CAUSES: ReadonlySet<string> = new Set([...Object.values(LIMIT_KINDS), ...Object.values(FAILURE_KINDS)]);
+
+/** The kind of failure a cooldown's record names. The provider's text stays with the session whose request failed. */
+function coolingCause({ cause, errorMessage = "" }: RouteFailure): string {
+	return cause === "error" ? LIMIT_KINDS[parseRateLimitReason(errorMessage)] : FAILURE_KINDS[cause];
+}
+
+/** `cause` when it names a kind of failure: a transcript of an older build can hold the provider's text instead. */
+export function knownCoolingCause(cause: string | undefined): string | undefined {
+	return cause !== undefined && COOLING_CAUSES.has(cause) ? cause : undefined;
+}
 
 /** A failure {@link ModelRouter.recordFailure} records. */
 export interface RouteFailure {
@@ -77,6 +105,8 @@ export interface RouteFailure {
 	 */
 	untilMs?: number;
 	retryAfterMs?: number;
+	/** `retryAfterMs` is the caller's guess, not a time the provider gave. */
+	estimated?: boolean;
 	errorMessage?: string;
 	/** Only walks read a cooldown whose end the provider stated: see the module's doc comment. */
 	walkOnly?: true;
@@ -155,14 +185,13 @@ export interface RouteRequest<T extends RouteCandidate> {
 	 * from it, which passes a failed key read over too.
 	 */
 	throwOnKeyError?: boolean;
-	/** The provider session keys resolve for, when not the session's own (an advisor's). */
-	keySessionId?: string;
 }
 
 /** A recorded cooldown, as {@link ModelRouter} hands it to its `onRecord` listener. */
 export interface RecordedCooldown {
 	route: string;
 	untilMs: number;
+	/** The kind of failure ({@link coolingCause}). */
 	cause?: string;
 	/** Only walks read it ({@link RouteFailure.walkOnly}). */
 	walkOnly?: true;
@@ -177,6 +206,7 @@ export interface ModelCooldownEntryData {
 	/** The cooling route (`provider/id` with its `@upstream`), if present. */
 	route?: string;
 	untilMs: number;
+	/** The kind of failure ({@link coolingCause}). */
 	cause?: string;
 	/** Only walks read the route's cooldown ({@link RouteFailure.walkOnly}); absent for one that holds every request. */
 	walkOnly?: true;
@@ -219,16 +249,6 @@ export function describeCooldown(cooling: CoolingRoute, boundMs: number): string
  */
 export function noRouteStop(requested: Model, reason: string): AgentRouteStop {
 	return { code: "no_route", reason, retryable: false, route: formatModelStringWithRouting(requested) };
-}
-
-/** A turn no route could serve ends with this (`code`, `retryable`, the route and its deadline: {@link AgentRouteStop}). */
-export class ModelCooldownError extends Error {
-	readonly stop: AgentRouteStop;
-	constructor(stop: AgentRouteStop) {
-		super(stop.reason);
-		this.name = "ModelCooldownError";
-		this.stop = stop;
-	}
 }
 
 /** Waits for `promise` or an abort; key-read failures read as unavailable unless the failure walk must surface them. */
@@ -280,8 +300,8 @@ export class ModelRouter {
 	 * Cools `route` (a model, or the spelling that named it) after a failure and returns the cooldown's
 	 * end: `failure.untilMs`, else `retryAfterMs` from now, else 5 minutes for a refusal, else the backoff
 	 * the error text reads as (5 minutes for a text that names no known limit), and never before a
-	 * deadline the route has already. An end neither the caller nor the provider stated is `estimated`: it steers a
-	 * session to another model and holds none that has no other ({@link choose}). A usage limit's counts as stated. A
+	 * deadline the route has already. An end neither the caller nor the provider stated is `estimated`, a usage limit's
+	 * too: it steers a session to another model and holds none that has no other ({@link choose}). A
 	 * `walkOnly` failure with a stated end records a cooldown only walks read; one that holds
 	 * every request, which the route has already, stands over it. The `onRecord` listener hears the cooldown that
 	 * holds the route, the one the registry keeps (`ModelRegistry.suppressSelector`), an earlier record's when
@@ -291,9 +311,9 @@ export class ModelRouter {
 	recordFailure(route: Model | string, failure: RouteFailure): number {
 		const key = typeof route === "string" ? route : formatModelStringWithRouting(route);
 		const untilMs = failure.untilMs ?? Date.now() + this.#cooldownMs(failure);
-		const stated = failure.untilMs !== undefined || (failure.retryAfterMs ?? 0) > 0 || failure.cause === "usage";
+		const stated = failure.untilMs !== undefined || ((failure.retryAfterMs ?? 0) > 0 && !failure.estimated);
 		const kept = this.#registry.suppressSelector(key, untilMs, {
-			cause: this.#describeCause(failure),
+			cause: coolingCause(failure),
 			...(stated ? failure.walkOnly && { walkOnly: true } : { estimated: true }),
 		});
 		this.#onRecord?.({ route: key, ...kept });
@@ -305,11 +325,6 @@ export class ModelRouter {
 		if (failure.cause === "refusal") return DEFAULT_FAILURE_COOLDOWN_MS;
 		const reason = parseRateLimitReason(failure.errorMessage ?? "");
 		return reason === "UNKNOWN" ? DEFAULT_FAILURE_COOLDOWN_MS : calculateRateLimitBackoffMs(reason);
-	}
-
-	#describeCause(failure: RouteFailure): string {
-		const text = failure.errorMessage?.trim();
-		return text ? `${failure.cause}: ${text.length > 160 ? `${text.slice(0, 157)}...` : text}` : failure.cause;
 	}
 
 	/**
@@ -372,13 +387,13 @@ export class ModelRouter {
 	}
 
 	/**
-	 * The one candidate a choice found cooling, when that does not hold it: the requested model the asker serves on,
-	 * with no other candidate to go to or to wait for, and a cooldown whose end is a guess. The failure can be another
-	 * session's.
+	 * The one candidate a choice found cooling, when that does not hold it: the requested model, once no other
+	 * candidate can serve or is worth waiting for, and a cooldown whose end is a guess. The failure can be another
+	 * session's. A return is no exception: a fallback that could still serve would have been the answer.
 	 */
 	#unheld<T extends RouteCandidate>(cooling: readonly T[]): T | undefined {
 		const [sole] = cooling;
-		if (cooling.length !== 1 || !sole?.requested || sole.returning) return undefined;
+		if (cooling.length !== 1 || !sole?.requested) return undefined;
 		return this.cooldownOf(sole)?.estimated ? sole : undefined;
 	}
 
@@ -426,7 +441,7 @@ export class ModelRouter {
 			const apiKey = await abortable(
 				(async () => {
 					try {
-						return await this.#registry.getApiKey(candidate.model, request.keySessionId ?? this.#sessionId(), {
+						return await this.#registry.getApiKey(candidate.model, this.#sessionId(), {
 							signal,
 						});
 					} catch (error) {

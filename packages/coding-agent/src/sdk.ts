@@ -2761,13 +2761,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// outranks the model's defaultLevel. Run again after extension role reclaim
 	// so the final model's own defaults aren't masked by an earlier fallback
 	// model's.
+	// The launch's level and a saved one hold for every model: the one that starts, and the one it stands in for.
+	const statedThinkingLevel =
+		options.thinkingLevel ??
+		(hasExistingSession && hasThinkingEntry
+			? (parseConfiguredThinkingLevel(existingSession.configuredThinkingLevel) ??
+				parseThinkingLevel(existingSession.thinkingLevel))
+			: undefined);
 	const pickInitialThinkingLevel = (selectedModel: Model | undefined): ConfiguredThinkingLevel | undefined => {
-		let level = options.thinkingLevel;
-		if (level === undefined && hasExistingSession && hasThinkingEntry) {
-			level =
-				parseConfiguredThinkingLevel(existingSession.configuredThinkingLevel) ??
-				parseThinkingLevel(existingSession.thinkingLevel);
-		}
+		let level = statedThinkingLevel;
 		if (level === undefined && !hasThinkingEntry && restoredSessionThinkingLevel !== undefined) {
 			level = restoredSessionThinkingLevel;
 		}
@@ -4980,6 +4982,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// session's prompt key select them for the model the session chose: a retry fallback keeps its
 		// primary's instructions, so the hop can reuse the rendered prompt and its cache.
 		let modelInstructions: readonly CompiledModelInstruction[] = [];
+		if (initialRetryFallback && statedThinkingLevel !== undefined) {
+			initialRetryFallback = { ...initialRetryFallback, originalThinkingLevel: statedThinkingLevel };
+		}
 		// A session starting on a fallback builds its first prompt before `session` exists; resolve that
 		// primary the way `TurnRecovery.retryFallbackPrimary()` does once it is seeded.
 		const initialPrimarySelector =

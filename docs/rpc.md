@@ -558,10 +558,16 @@ or thinking-level edits of its own. Switch with `/modelpreset switch <name>`,
 which can refuse a listed preset whose config is invalid. No event carries
 changes; re-read `get_state`.
 
+`model` is the model that serves the session, and `thinkingLevel` the effort it
+runs at. `requestedModel` is the model the session asks for, with the user's
+selector in `configuredThinkingLevel`. The two models differ while a
+[fallback](./non-compaction-retry-policy.md#the-model-that-serves-a-run) serves.
+
 ```json
 {
 	"model": { "provider": "...", "id": "..." },
 	"thinkingLevel": "off|minimal|low|medium|high|xhigh|max|persistent",
+	"requestedModel": { "provider": "...", "id": "..." },
 	"configuredThinkingLevel": "auto|off|minimal|low|medium|high|xhigh|max|persistent",
 	"thinkingLevels": ["off", "auto", "low", "medium", "high"],
 	"isStreaming": false,

@@ -1697,6 +1697,26 @@ async function runLoopBody(
 					);
 				};
 				try {
+					// Asked before anything is prepared for a request the run then does not send: its context, tool choice and
+					// gates are the next run's. A request opens a new turn when no turn is open, the run has had a reply, the
+					// request is not the rest of the turn that reply left open, and the context ends on input to answer.
+					if (
+						config.leavesRoute &&
+						!turnOpen &&
+						answeredInRun &&
+						!nextContinuesTurn &&
+						lastContextMessage(currentContext.messages)?.role !== "assistant" &&
+						(await config.leavesRoute(signal)) &&
+						!signal?.aborted
+					) {
+						prep.end("stopped", turnMessages.length);
+						logger.debug("Agent loop leaves its route at a turn boundary");
+						emitInputMessages(stream, turnMessages);
+						preserveSoftRequirementState = true;
+						endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+						return;
+					}
+					prep.laps.lap("leaveMs");
 					if (config.syncContextBeforeModelCall) {
 						await config.syncContextBeforeModelCall(currentContext, signal);
 					}
@@ -1734,19 +1754,6 @@ async function runLoopBody(
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
 					preparedProviderCall.liveSteering = openLiveSteering(config, signal, preparedProviderCall);
 					gateResult = (await config.beforeModelCall?.(preparedProviderCall.context, signal)) || undefined;
-					if (
-						config.leavesRoute &&
-						!gateResult?.stop &&
-						// A request opens a new turn when no turn is open, the run has had a reply, the request is not the rest
-						// of the turn that reply left open, and the context ends on input to answer.
-						!turnOpen &&
-						answeredInRun &&
-						!nextContinuesTurn &&
-						lastContextMessage(currentContext.messages)?.role !== "assistant" &&
-						(await config.leavesRoute(signal))
-					) {
-						gateResult = { stop: true, reason: "the task goes on on another route" };
-					}
 					prep.laps.lap("beforeModelCallMs");
 				} catch (error) {
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;

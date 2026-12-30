@@ -1,6 +1,6 @@
 /** Provider-facing message, image, secret, and stream normalization for a session. */
 
-import type { Agent, AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type Agent, type AgentMessage, unpairedToolCallTail } from "@oh-my-pi/pi-agent-core";
 import type { CompactionPreparation } from "@oh-my-pi/pi-agent-core/compaction";
 import type {
 	AssistantMessage,
@@ -137,13 +137,13 @@ export class SessionProviderBoundary {
 	}
 
 	/**
-	 * Tool call ids of the assistant turn the running agent loop is still executing.
-	 * Only tool results can follow that turn; a later user message means the last
-	 * assistant belongs to an earlier, finished turn and its unpaired calls are dead.
+	 * Tool call ids of the assistant turn the running agent loop is still executing, or that a retry left at the end of
+	 * an idle agent's messages for its next run to execute again. Only tool results can follow that turn; a later user
+	 * message means the last assistant belongs to an earlier, finished turn and its unpaired calls are dead.
 	 */
 	#inFlightToolCallIds(): Set<string> | undefined {
 		const { isStreaming, messages } = this.#host.agent.state;
-		if (!isStreaming) return undefined;
+		if (!isStreaming && !unpairedToolCallTail(messages)) return undefined;
 		for (let i = messages.length - 1; i >= 0; i--) {
 			const message = messages[i];
 			if (message.role === "user") return undefined;
