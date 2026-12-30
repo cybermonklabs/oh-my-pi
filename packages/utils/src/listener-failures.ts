@@ -1,12 +1,21 @@
 import { isPromise } from "node:util/types";
 import { describeThrown, warn } from "./logger";
 
-export function logListenerFailure(warning: string, error: unknown): void {
+export function logListenerFailure(warning: string | ((message: string) => void), error: unknown): void {
 	try {
-		warn(warning, { error: describeThrown(error).message });
+		const { message } = describeThrown(error);
+		if (typeof warning === "string") warn(warning, { error: message });
+		else warning(message);
 	} catch {
 		// A diagnostic must not interrupt observer delivery.
 	}
+}
+
+type ObserverWarning<T> = string | ((message: string, listener: T) => void) | null;
+
+function reportObserverFailure<T>(warning: ObserverWarning<T>, error: unknown, listener: T): void {
+	if (warning === null) return;
+	logListenerFailure(typeof warning === "string" ? warning : message => warning(message, listener), error);
 }
 
 type RejectionReporter = (reason: unknown) => void;
@@ -41,18 +50,18 @@ function observeRejection(result: object, report: RejectionReporter): void {
 export function notifyObservers<T>(
 	listeners: Iterable<T>,
 	invoke: (listener: T) => unknown,
-	warning: string | null,
+	warning: ObserverWarning<T>,
 ): void {
 	for (const listener of listeners) {
 		try {
 			const result = invoke(listener);
 			if ((typeof result === "object" && result !== null) || typeof result === "function") {
 				observeRejection(result, error => {
-					if (warning !== null) logListenerFailure(warning, error);
+					reportObserverFailure(warning, error, listener);
 				});
 			}
 		} catch (error) {
-			if (warning !== null) logListenerFailure(warning, error);
+			reportObserverFailure(warning, error, listener);
 		}
 	}
 }

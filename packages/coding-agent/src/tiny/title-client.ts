@@ -9,6 +9,7 @@
  * here so both workers only ever see message-level `chat` requests.
  */
 import { $env, getTinyWorkerRuntimeDir, logger, prompt } from "@oh-my-pi/pi-utils";
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import packageJson from "../../package.json" with { type: "json" };
 import type { Setting } from "../config/registry";
 import { isSettingsInitialized, settings } from "../config/settings";
@@ -562,7 +563,7 @@ export class TinyTitleClient {
 
 	#emitProgress(event: TinyTitleProgressEvent, error?: string): void {
 		this.#downloads.observe(event, error);
-		for (const listener of this.#progressListeners) listener(event);
+		notifyObservers(this.#progressListeners, listener => listener(event), "Title worker progress observer failed");
 	}
 
 	/** Forget the model's connection and fail every request still in flight for it. Returns how many failed. */

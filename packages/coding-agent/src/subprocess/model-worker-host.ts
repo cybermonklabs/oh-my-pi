@@ -1,4 +1,5 @@
 import { logger } from "@oh-my-pi/pi-utils";
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import { ModelDownloadActivity, type ModelLoadProgressEvent } from "../downloads/model-downloads";
 import { tinyModelEnvKey } from "../tiny/title-client";
 import { safeSend } from "../utils/ipc";
@@ -135,7 +136,7 @@ export class ModelWorkerHost<
 
 	emitProgress(event: Progress, error?: string): void {
 		this.#downloads.observe(event, error);
-		for (const listener of this.#progressListeners) listener(event);
+		notifyObservers(this.#progressListeners, listener => listener(event), "Model worker progress observer failed");
 	}
 
 	ensureWorker(): RefCountedWorkerHandle<Inbound, Outbound> {

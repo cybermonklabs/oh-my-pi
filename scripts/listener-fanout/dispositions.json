@@ -1386,8 +1386,8 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/dap/client.ts",
-			"line": 687,
-			"fingerprint": "707c95b6991c4f8ce976e96c6f369d9cd7942f232f03e3bb227958b92f4278e3",
+			"line": 688,
+			"fingerprint": "e6b93a870aeb050d133315f747698e3c5f61633a5734eeb3fb2f9801bc97f5cb",
 			"row": 14,
 			"shape": "serial await",
 			"class": "transport",
@@ -1647,15 +1647,16 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/eval/js/context-manager.ts",
-			"line": 1206,
-			"fingerprint": "9932f97b0705afc2f325270e08436a08e4fbf817e98cafde41b1f9dcb691f6bb",
+			"line": 1207,
+			"fingerprint": "b381b801ba4dbdf2d3fe0931869e838a09feadfbefbea5ec8b19865e4cc40a3f",
 			"row": 17,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Deliver every registered observer; contain and log observer failures without changing link or request settlement.",
 			"commit": 2,
 			"treeCBehavior": "A thrown worker message callback skips subsequent message subscribers and escapes the transport callback.",
-			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport."
+			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -2788,16 +2789,17 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/launch/client.ts",
-			"line": 391,
-			"fingerprint": "d3783d241f5caf92a6f65bff6c1c35e9053df1c42b824aa6fef746fa326c4b8b",
+			"line": 392,
+			"fingerprint": "9e1e9cb9230dd45adb170b90a29e4770059aa18495ffeb72b267d174126466f2",
 			"row": 50,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Keep the existing guarded diagnostic and contain observer failures while handling the real transport event.",
 			"commit": 2,
 			"treeCBehavior": "Logs an ordinary Error and continues. A thrown value that cannot be converted to a string can stop delivery in the catch.",
 			"censusRationale": "The existing caller does not receive listener failures. Unconditional rethrow changes that contract.",
-			"siteRule": "Reconnect sinks are advisory to the established socket; later sinks and socket handling continue."
+			"siteRule": "Reconnect sinks are advisory to the established socket; later sinks and socket handling continue.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -3017,15 +3019,16 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/mcp/manager.ts",
-			"line": 1570,
-			"fingerprint": "c0ece9a2bc7425e985c4b8c89a31a8b20cc3592054f9fd200a20ff85ff1b2f9d",
+			"line": 1571,
+			"fingerprint": "b7d82216c634b1e0320121e7d901d054a232d49883e968d28ab60a3478cb06bf",
 			"row": 58,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Keep the existing guarded diagnostic and contain observer failures while handling the real transport event.",
 			"commit": 2,
 			"treeCBehavior": "Catches the listener error, logs the raw value, and continues.",
-			"censusRationale": "The existing caller does not receive listener failures. Unconditional rethrow changes that contract."
+			"censusRationale": "The existing caller does not receive listener failures. Unconditional rethrow changes that contract.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -5312,16 +5315,17 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/subprocess/model-worker-host.ts",
-			"line": 138,
-			"fingerprint": "8a4a69a91e25b8ab912b1db6f8a4d1540b4f03b0c5bf217e60b43392956c23f8",
+			"line": 139,
+			"fingerprint": "b3635980d8883464ee9b6aeaa5e1c1b7ebf9c485a4d1817bdfa7a3885a6e6be3",
 			"row": 96,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Deliver every registered observer; contain and log observer failures without changing link or request settlement.",
 			"commit": 2,
 			"treeCBehavior": "A synchronous throw skips later callbacks and propagates to the caller.",
 			"censusRationale": "primitive",
-			"siteRule": "Use nonthrowing progress diagnostics in both onMessage and error settlement; pending model requests still settle."
+			"siteRule": "Use nonthrowing progress diagnostics in both onMessage and error settlement; pending model requests still settle.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -5339,15 +5343,16 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/subprocess/shared-worker.ts",
-			"line": 91,
-			"fingerprint": "6fd67be2d30b314ecd90be2ca1418bb3aa887e6d793200a97496715b3323cc35",
+			"line": 92,
+			"fingerprint": "c4d097aefc000db4c0dece77c570307868c1d7df02e302d17e39f65371e3ff8f",
 			"row": 97,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Deliver every registered observer; contain and log observer failures without changing link or request settlement.",
 			"commit": 2,
 			"treeCBehavior": "A throw from the first worker observer skips later callbacks and exits the worker message or close dispatch.",
-			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport."
+			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -5355,15 +5360,16 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/subprocess/shared-worker.ts",
-			"line": 96,
-			"fingerprint": "352335471143c9756ffdc29086db87c11b4b889d17524ad8c43740ace7110689",
+			"line": 97,
+			"fingerprint": "97dc5ab13c1ed325944f07591c9bc0a51d46bc2485be65bc025d3629c249c313",
 			"row": 98,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Deliver every registered observer; contain and log observer failures without changing link or request settlement.",
 			"commit": 2,
 			"treeCBehavior": "A throw from the first worker observer skips later callbacks and exits the worker message or close dispatch.",
-			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport."
+			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -5371,15 +5377,16 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/subprocess/shared-worker.ts",
-			"line": 150,
-			"fingerprint": "84b0312c4bc8c7c1c239d9ff2864b1d0f930ebd0208ab5ae957e59b6d4a14916",
+			"line": 151,
+			"fingerprint": "33112dda625c03c9f2e3119e2238de24b690f6919578eda3a1867929372e4777",
 			"row": 99,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Deliver every registered observer; contain and log observer failures without changing link or request settlement.",
 			"commit": 2,
 			"treeCBehavior": "A throw from the first worker observer skips later callbacks and exits the worker message or close dispatch.",
-			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport."
+			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -5387,15 +5394,16 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/subprocess/shared-worker.ts",
-			"line": 153,
-			"fingerprint": "06cbd8a49f751b65a816ff041d86134cc656889c3964aed83ae3c2b165094591",
+			"line": 154,
+			"fingerprint": "8d6379e96e045a7b94e9fdb6cf7423c5f3ca08094da479cbf65f529b98153567",
 			"row": 100,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Deliver every registered observer; contain and log observer failures without changing link or request settlement.",
 			"commit": 2,
 			"treeCBehavior": "A throw from the first worker observer skips later callbacks and exits the worker message or close dispatch.",
-			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport."
+			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -5403,15 +5411,16 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/subprocess/shared-worker.ts",
-			"line": 164,
-			"fingerprint": "d28699516f8ee9866a77b8cfc43cd8efcbda8657eec9496a29d68f7547f2e606",
+			"line": 165,
+			"fingerprint": "81183f53351df61555680cb8ad7cf0bfb494444e14b25900a656bd2b6589fc1e",
 			"row": 101,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Deliver every registered observer; contain and log observer failures without changing link or request settlement.",
 			"commit": 2,
 			"treeCBehavior": "A throw from the first worker observer skips later callbacks and exits the worker message or close dispatch.",
-			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport."
+			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -5419,15 +5428,16 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/subprocess/worker-client.ts",
-			"line": 356,
-			"fingerprint": "4c13a70197550265f7430905e3605e24003847bdb1d949b5de891619fe0b6a8b",
+			"line": 357,
+			"fingerprint": "6097bec3b85e51279beb8b6c40e50034d35b3de78be5ce263cd4c8d799b86695",
 			"row": 102,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Deliver every registered observer; contain and log observer failures without changing link or request settlement.",
 			"commit": 2,
 			"treeCBehavior": "A throw from the first worker observer skips later callbacks and exits the worker message or close dispatch.",
-			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport."
+			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -5435,16 +5445,17 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/subprocess/worker-client.ts",
-			"line": 377,
-			"fingerprint": "7d91bb6d7409374150a2724efb636053db19c38f178294881949cc58d22a455f",
+			"line": 378,
+			"fingerprint": "dee028a7c46eb02c0d61d44b94ed58c834f7d3a35516ab9ebb1f678ddd7c8201",
 			"row": 103,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Deliver every registered observer; contain and log observer failures without changing link or request settlement.",
 			"commit": 2,
 			"treeCBehavior": "A throw from the first worker observer skips later callbacks and exits the worker message or close dispatch.",
 			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport.",
-			"siteRule": "stderr-drained exit reporting must not create an unhandled rejection or obstruct remaining error waiters."
+			"siteRule": "stderr-drained exit reporting must not create an unhandled rejection or obstruct remaining error waiters.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -5452,16 +5463,17 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/subprocess/worker-client.ts",
-			"line": 391,
-			"fingerprint": "f7cee5d6c7f267b6d5e15f64141db3c7fde814cf95f668efd0c0bd7b562a802f",
+			"line": 392,
+			"fingerprint": "d7111cc4c47734371b353b8a810f3fa17ed08a123bfd527030dfa59d77cbb700",
 			"row": 104,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Deliver every registered observer; contain and log observer failures without changing link or request settlement.",
 			"commit": 2,
 			"treeCBehavior": "A throw from the first worker observer skips later callbacks and exits the worker message or close dispatch.",
 			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport.",
-			"siteRule": "Complete the real malformed-frame claim and intentional recycle after notifying every listener, even if a listener throws."
+			"siteRule": "Complete the real malformed-frame claim and intentional recycle after notifying every listener, even if a listener throws.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -5469,16 +5481,17 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/subprocess/worker-client.ts",
-			"line": 580,
-			"fingerprint": "a2cae96cdd3140d26c5e0ccc0428d77c923d8df399fbc60464b65405b590997b",
+			"line": 581,
+			"fingerprint": "11dc0182a269b5c12e4f5e74c7e5f6fdfe7f2887e6a31b2781159ef9aae9c0ad",
 			"row": 105,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Deliver every registered observer; contain and log observer failures without changing link or request settlement.",
 			"commit": 2,
 			"treeCBehavior": "A throw from the first worker observer skips later callbacks and exits the worker message or close dispatch.",
 			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport.",
-			"siteRule": "Keep degraded stub pong and correlated error delivery; no observer escapes its microtask."
+			"siteRule": "Keep degraded stub pong and correlated error delivery; no observer escapes its microtask.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -5668,15 +5681,16 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/thread/remote-agent-session.ts",
-			"line": 1202,
-			"fingerprint": "562ab99306c1d80eb0d091b35ebce386b20e22d97f72352a96d324b975405d9f",
+			"line": 1203,
+			"fingerprint": "2cbb152fb31163d8573a1263bb2df11a865313a3be5de24330705982675ed74f",
 			"row": 108,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Keep the existing guarded diagnostic and contain observer failures while handling the real transport event.",
 			"commit": 2,
 			"treeCBehavior": "Logs an ordinary Error and continues. A thrown value that cannot be converted to a string can stop delivery in the catch.",
-			"censusRationale": "The existing caller does not receive listener failures. Unconditional rethrow changes that contract."
+			"censusRationale": "The existing caller does not receive listener failures. Unconditional rethrow changes that contract.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -5684,15 +5698,16 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/thread/remote-agent-session.ts",
-			"line": 1218,
-			"fingerprint": "6590a8aeb40543e7239174c41700f7b35df259178446cdbfd476cccc805c1cd1",
+			"line": 1216,
+			"fingerprint": "556eadb5e9d48b7da70f6c8ba4bb2c6951d27eb4315bff99d40db21f9ea30a18",
 			"row": 109,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Keep the existing guarded diagnostic and contain observer failures while handling the real transport event.",
 			"commit": 2,
 			"treeCBehavior": "Logs an ordinary Error and continues. A thrown value that cannot be converted to a string can stop delivery in the catch.",
-			"censusRationale": "The existing caller does not receive listener failures. Unconditional rethrow changes that contract."
+			"censusRationale": "The existing caller does not receive listener failures. Unconditional rethrow changes that contract.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -5819,15 +5834,16 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/thread/services/runtime-remote.ts",
-			"line": 181,
-			"fingerprint": "71d45573dc80af686552e65029dc45c11bede330b5e27838f2bd1d0146cd0367",
+			"line": 182,
+			"fingerprint": "0d460406979e7be0a38a882cb56e3ed6379c9918f6f99c3d4299009651be2af8",
 			"row": 113,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Deliver every registered observer; contain and log observer failures without changing link or request settlement.",
 			"commit": 2,
 			"treeCBehavior": "A throwing presence watcher skips later watchers and escapes the remote presence callback.",
-			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport."
+			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -5943,15 +5959,16 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/thread/subagent-worker.ts",
-			"line": 324,
-			"fingerprint": "cebcf28e30251aac6ab83babb3a096bf7c8d0d181f1ce84aeaf88917b9302e86",
+			"line": 325,
+			"fingerprint": "23d4401e2446cff7e5f1b0fb3a2619df21b662f515c29cfd1dbced49e9120c56",
 			"row": 117,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Keep the existing guarded diagnostic and contain observer failures while handling the real transport event.",
 			"commit": 2,
 			"treeCBehavior": "Catches the listener error, logs the raw value, and continues.",
-			"censusRationale": "The existing caller does not receive listener failures. Unconditional rethrow changes that contract."
+			"censusRationale": "The existing caller does not receive listener failures. Unconditional rethrow changes that contract.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -5959,15 +5976,16 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/thread/subagent-worker.ts",
-			"line": 574,
-			"fingerprint": "605c5f40f5d17ddaa4f946b77928f844245ac9575934f6d59d67cc0fe870c134",
+			"line": 575,
+			"fingerprint": "32aabb7a318f8d7724dc43a7ef5ce3424f2ce7dc14f3a392ca6a31e8ed7efb22",
 			"row": 118,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Keep the existing guarded diagnostic and contain observer failures while handling the real transport event.",
 			"commit": 2,
 			"treeCBehavior": "Catches the listener error, logs the raw value, and continues.",
-			"censusRationale": "The existing caller does not receive listener failures. Unconditional rethrow changes that contract."
+			"censusRationale": "The existing caller does not receive listener failures. Unconditional rethrow changes that contract.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -5985,16 +6003,17 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/tiny/title-client.ts",
-			"line": 565,
-			"fingerprint": "8a4a69a91e25b8ab912b1db6f8a4d1540b4f03b0c5bf217e60b43392956c23f8",
+			"line": 566,
+			"fingerprint": "fb01670f1b3b5abe62e0bd514be4c18e6dec9f14694d00526431fb2bab7cc49d",
 			"row": 119,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Deliver every registered observer; contain and log observer failures without changing link or request settlement.",
 			"commit": 2,
 			"treeCBehavior": "A synchronous throw skips later callbacks and propagates to the caller.",
 			"censusRationale": "primitive",
-			"siteRule": "Protect model connection progress, pending load/title resolution on failure, and subsequent messages."
+			"siteRule": "Protect model connection progress, pending load/title resolution on failure, and subsequent messages.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -6562,15 +6581,16 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/tools/browser/tab-supervisor.ts",
-			"line": 2558,
-			"fingerprint": "1f6593d4f8f4c3ec0bea25785786067f931c8cdaff718b2fc7a311e77b6fe762",
+			"line": 2559,
+			"fingerprint": "e3c8473b45d77550fe86d05e5fa70d331465df46916cff813398cc791f4f9c07",
 			"row": 120,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Deliver every registered observer; contain and log observer failures without changing link or request settlement.",
 			"commit": 2,
 			"treeCBehavior": "A throw from the first worker observer skips later callbacks and exits the worker message or close dispatch.",
-			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport."
+			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
@@ -6578,15 +6598,16 @@
 		{
 			"kind": "fan-out",
 			"file": "packages/coding-agent/src/tools/browser/tab-supervisor.ts",
-			"line": 2573,
-			"fingerprint": "d79ae4312c3034ad7b25d3e630e8382a8fde4dd57e5b2215c026e0ca48dec564",
+			"line": 2578,
+			"fingerprint": "43b0aa235e1a886da87383296977cd2ea60f14b0fd6a0c4a86d39db45db78b02",
 			"row": 121,
-			"shape": "sync loop",
+			"shape": "delegated",
 			"class": "transport",
 			"policy": "Deliver every registered observer; contain and log observer failures without changing link or request settlement.",
 			"commit": 2,
 			"treeCBehavior": "A throw from the first worker observer skips later callbacks and exits the worker message or close dispatch.",
-			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport."
+			"censusRationale": "The reader or worker boundary needs an explicit error policy. Throwing after the loop can still break the transport.",
+			"helper": "notifyObservers"
 		}
 	],
 	[
