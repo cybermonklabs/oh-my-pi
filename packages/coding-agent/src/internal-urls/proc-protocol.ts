@@ -524,8 +524,10 @@ export class ProcProtocolHandler implements ProtocolHandler {
 		}
 		if (service) {
 			const updated = await stopService(session, id, context?.signal);
+			// A process that outlived the daemon's wait is still running: the unit answers `stopping`, not stopped.
+			const ended = updated.state !== "stopping";
 			return {
-				content: [{ type: "text", text: `Stopped ${serviceStatus(updated)}` }],
+				content: [{ type: "text", text: `${ended ? "Stopped" : "Still stopping"} ${serviceStatus(updated)}` }],
 				details: { proc: { action: "stop", daemon: updated } },
 			};
 		}

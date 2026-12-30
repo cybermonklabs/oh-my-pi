@@ -1,7 +1,7 @@
 import { formatDuration, SHELL_PROCESS_SELECTOR } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { collapseCommand } from "../async/job-manager";
-import type { DaemonState, ProcSpec, UnitScope, UnitSnapshot } from "../daemon/daemon-types";
+import { type ProcSpec, TERMINAL_STATES, type UnitScope, type UnitSnapshot } from "../daemon/daemon-types";
 
 export { collapseCommand };
 
@@ -28,9 +28,6 @@ export interface PsBoard {
 export interface PsTarget {
 	dir?: string;
 }
-
-/** Unit states without a running process or live uptime. */
-export const TERMINAL_STATES: Partial<Record<DaemonState, true>> = { exited: true, failed: true };
 
 /** Combine an executable and its arguments for display; a shell process shows as the command it runs. */
 export function formatCommand(spec: ProcSpec | undefined): string | undefined {

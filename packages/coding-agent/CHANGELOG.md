@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Restarting a service, moving it to detached, or launching a service again under the same name no longer starts a second copy while the old process is still exiting after its stop; these now fail with `Service <name> did not stop`, and `omp ps` shows the service as `stopping` until its process exits.
+- When a service's process is still running after a stop, `omp ps stop`, `omp ps kill`, the `omp ps` board and `proc://<service>/kill` report `Still stopping`, and `omp ps stop`, `omp ps kill` and `o2ctl services stop` exit with status 1.
+- Stopping a terminal (`pty`) service just after its process exited no longer fails with `PTY session is not running`.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes

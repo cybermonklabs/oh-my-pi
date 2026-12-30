@@ -18,13 +18,18 @@ export function processStartTime(pid: number): number | undefined {
 	return Process.fromPid(pid)?.startTime() ?? undefined;
 }
 
+/** `pid` as a handle when it is alive and is still the process that started at `startedAt`, else `null`. */
+export function sameProcess(pid: number, startedAt: number | undefined): Process | null {
+	const process = Process.fromPid(pid);
+	if (!process || process.status() !== "running") return null;
+	if (startedAt === undefined) return process;
+	const observed = process.startTime();
+	return observed !== null && Math.abs(observed - startedAt) <= START_TIME_TOLERANCE_MS ? process : null;
+}
+
 /** Whether `pid` is alive and is still the process that started at `startedAt`. */
 export function isSameProcess(pid: number, startedAt: number | undefined): boolean {
-	const process = Process.fromPid(pid);
-	if (!process || process.status() !== "running") return false;
-	if (startedAt === undefined) return true;
-	const observed = process.startTime();
-	return observed !== null && Math.abs(observed - startedAt) <= START_TIME_TOLERANCE_MS;
+	return sameProcess(pid, startedAt) !== null;
 }
 
 /** Output delivered to a sink, buffered until the sink is attached. */

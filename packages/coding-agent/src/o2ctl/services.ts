@@ -119,7 +119,9 @@ export async function runServicesCommand(
 			}
 			const operation = action === "status" ? describeService : action === "restart" ? restartService : stopService;
 			const unit = await operation(session, name, signal);
-			return { stdout: `${serviceStatus(unit)}\n`, stderr: "", exitCode: 0 };
+			// A stop whose process outlived the daemon's wait leaves the unit `stopping`: that stop did not finish.
+			const unfinished = action === "stop" && unit.state === "stopping";
+			return { stdout: `${serviceStatus(unit)}\n`, stderr: "", exitCode: unfinished ? 1 : 0 };
 		}
 		case "-h":
 		case "--help":

@@ -27,11 +27,10 @@ import {
 	idleCell,
 	pidsCell,
 	TABLE_HEADER,
-	TERMINAL_STATES,
 	unitLabel,
 	unitName,
 } from "../../../../cli/ps-model";
-import type { UnitScope, UnitSnapshot } from "../../../../daemon/daemon-types";
+import { TERMINAL_STATES, type UnitScope, type UnitSnapshot } from "../../../../daemon/daemon-types";
 import type { PsStatusTone, PsTopModel } from "../../../apps/ps-top/model";
 
 /** Terminal palette slots of the status tones. */

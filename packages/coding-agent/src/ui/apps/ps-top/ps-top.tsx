@@ -18,11 +18,10 @@ import {
 	pidsCell,
 	scopeId,
 	scopeTitle,
-	TERMINAL_STATES,
 	unitLabel,
 	unitName,
 } from "../../../cli/ps-model";
-import type { UnitScope, UnitSnapshot } from "../../../daemon/daemon-types";
+import { TERMINAL_STATES, type UnitScope, type UnitSnapshot } from "../../../daemon/daemon-types";
 import { formatTooltipKey } from "../../keys/hints";
 import { stableKey } from "../../overlays/pickers/format";
 import "../../styles/apps/ps-top/look";

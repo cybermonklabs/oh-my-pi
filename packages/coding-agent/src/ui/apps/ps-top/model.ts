@@ -168,8 +168,13 @@ export class PsTopModel {
 		this.#setStatus("warning", `${verb} ${name}…`);
 		try {
 			const unit = await this.#host.act(row.unit, verb);
-			const done = verb === "restart" ? "Restarted" : verb === "kill" ? "Killed" : "Stopped";
-			this.#setStatus("success", `${done} ${unitLabel(unit)}`);
+			// A stop whose process outlived the daemon's wait answers with the unit still `stopping`.
+			if (verb !== "restart" && unit.state === "stopping") {
+				this.#setStatus("warning", `Still stopping ${unitLabel(unit)}`);
+			} else {
+				const done = verb === "restart" ? "Restarted" : verb === "kill" ? "Killed" : "Stopped";
+				this.#setStatus("success", `${done} ${unitLabel(unit)}`);
+			}
 			void this.refresh();
 		} catch (error) {
 			this.#setStatus("error", `${verb} ${name} failed: ${error instanceof Error ? error.message : String(error)}`);
