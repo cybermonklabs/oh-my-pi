@@ -59,7 +59,7 @@ const READ_SLICES = (query: string) =>
 // The range statement before this round projected neither a kind nor a start; both shapes are read, so a row here
 // reaches the range read at either.
 const READ_RANGE = (query: string) =>
-	query.startsWith("SELECT kind, start_offset, want, bytes, size FROM (") ||
+	query.startsWith("SELECT kind, start_offset, want, bytes, size, path FROM (") ||
 	query.startsWith("SELECT want, bytes, size FROM (");
 const CHUNKS_START = (query: string) => query.startsWith("SELECT byte_len, ") && query.includes("AS content_len");
 const CHUNKS_PAGE = (query: string) => query.startsWith("SELECT start_offset, ");

@@ -174,7 +174,7 @@ const CHUNKS_START = /^SELECT byte_len, octet_length\(content\) AS content_len, 
 const CHUNKS_PAGE =
 	/^SELECT start_offset, content FROM "public"\.omp_session_files_parts WHERE path = \$1 AND start_offset >= /;
 /** An exact range read: each row's own count of the range's bytes it holds, and those bytes, cut in the query. */
-const RANGE_READ = /^SELECT kind, start_offset, want, bytes, size FROM \(SELECT 0 AS kind, 0 AS start_offset, /;
+const RANGE_READ = /^SELECT kind, start_offset, want, bytes, size, path FROM \(SELECT 0 AS kind, 0 AS start_offset, /;
 /** The title columns of a session row no title update or titled full write set, as each read of the row gives them. */
 const UNTITLED = { title: null, title_source: null, title_updated_at: null };
 
@@ -496,8 +496,10 @@ function answer(
 		if (session === undefined) return reply([]);
 		const size = server.sessions.get(session) ?? 0;
 		return reply([
-			{ kind: 0, start_offset: 0, content: "", byte_len: size, ...UNTITLED },
-			...(size > 0 ? [{ kind: 1, start_offset: 0, content: "x".repeat(size), byte_len: null, ...UNTITLED }] : []),
+			{ kind: 0, start_offset: 0, content: "", byte_len: size, ...UNTITLED, path: session },
+			...(size > 0
+				? [{ kind: 1, start_offset: 0, content: "x".repeat(size), byte_len: null, ...UNTITLED, path: session }]
+				: []),
 		]);
 	}
 	if (SLICES.test(sql)) {
@@ -515,6 +517,7 @@ function answer(
 							tail_want: 0,
 							byte_len: server.sessions.get(session) ?? 0,
 							...UNTITLED,
+							path: session,
 						},
 					],
 		);
@@ -532,6 +535,7 @@ function answer(
 							// The row holds none of the window, as its empty projection says.
 							want: 0,
 							...UNTITLED,
+							path: session,
 						},
 					],
 		);
@@ -574,8 +578,8 @@ function answer(
 		if (session === undefined) return reply([]);
 		const size = server.sessions.get(session) ?? 0;
 		return reply([
-			{ kind: 0, start_offset: 0, want: 0, bytes: new Uint8Array(), size },
-			{ kind: 1, start_offset: 0, want: size, bytes: Buffer.from("x".repeat(size)), size: null },
+			{ kind: 0, start_offset: 0, want: 0, bytes: new Uint8Array(), size, path: session },
+			{ kind: 1, start_offset: 0, want: size, bytes: Buffer.from("x".repeat(size)), size: null, path: session },
 		]);
 	}
 	if (INSERT_PART.test(sql)) {

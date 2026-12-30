@@ -81,7 +81,7 @@ function firstTwice(
 
 const READ_FULL = (query: string) => query.startsWith("SELECT 0 AS kind, 0 AS start_offset, content,");
 const READ_RANGE = (query: string) =>
-	query.startsWith("SELECT kind, start_offset, want, bytes, size FROM (") ||
+	query.startsWith("SELECT kind, start_offset, want, bytes, size, path FROM (") ||
 	query.startsWith("SELECT want, bytes, size FROM (");
 const READ_SLICES = (query: string) => query.startsWith("SELECT 0 AS kind, 0 AS start_offset, CASE WHEN");
 const READ_FROM = (query: string) => query.startsWith("SELECT 0 AS kind, 0 AS start_offset, byte_len, CASE");

@@ -272,7 +272,22 @@ async function seedReadsVariant(workDir: string, withPrompt: boolean, sameInputs
 	}
 }
 
-/** Rows, values' bytes and statements a store's client returned while `counting` is on. */
+/**
+ * The bytes of the file a value a statement returned carries: a byte column's or a text column's own bytes. A row's
+ * `path`, which names the file a one-file read's row belongs to, carries none of them, nor does a whole number a
+ * PostgreSQL driver answers as decimal text (a kind, an offset, a count, a size; SQLite's driver answers one as a
+ * number): a read's row says those beside the bytes so the store can check the bytes, and this counter measures the
+ * file bytes a read moves, which the range read's own bytes must equal.
+ */
+function fileBytes(column: string, value: unknown): number {
+	if (column === "path" || (typeof value === "string" && /^-?\d+$/.test(value))) return 0;
+	return byteSize(value);
+}
+
+/**
+ * Rows, the file bytes their values carry ({@link fileBytes}), and statements a store's client returned while
+ * `counting` is on.
+ */
 class Counter {
 	counting = false;
 	rows = 0;
@@ -305,7 +320,7 @@ class Counter {
 			for (const result of results) {
 				for (const row of result as Array<Record<string, unknown>>) {
 					this.rows++;
-					for (const value of Object.values(row)) this.bytes += byteSize(value);
+					for (const [column, value] of Object.entries(row)) this.bytes += fileBytes(column, value);
 				}
 			}
 			return rows;

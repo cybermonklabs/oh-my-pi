@@ -121,8 +121,17 @@ function mysqlFake(): {
 				if (!row) return mysqlResult(0);
 				const [title, title_source, title_updated_at] = row.title;
 				return mysqlResult(0, [
-					{ kind: 0, start_offset: 0, content: "", title, title_source, title_updated_at, byte_len: row.byteLen },
-					...orderedParts(path).map(([offset, content]) => ({ kind: 1, start_offset: offset, content })),
+					{
+						kind: 0,
+						start_offset: 0,
+						content: "",
+						title,
+						title_source,
+						title_updated_at,
+						byte_len: row.byteLen,
+						path,
+					},
+					...orderedParts(path).map(([offset, content]) => ({ kind: 1, start_offset: offset, content, path })),
 				]);
 			}
 			if (sql.startsWith("SELECT byte_len")) {

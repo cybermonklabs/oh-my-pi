@@ -318,16 +318,20 @@ interface DialectQueries {
 	 * its row lock), then insert the line as a part at the old length, on
 	 * SQLite with a rowid from `@now` (see {@link partRowids}), in one
 	 * transaction. Where the line landed, for the id row rule: SQLite's first
-	 * statement returns the new `byte_len`; MySQL's return nothing.
+	 * statement returns the new `byte_len`, and where the stored bytes ended
+	 * before it (`stored_end`, as {@link storedEnd} reads it); MySQL's return
+	 * nothing.
 	 */
 	append: readonly Statement[];
 	/**
 	 * A batch of appends' row on MySQL and SQLite (PostgreSQL's batch is
 	 * {@link pgAppend}): grow the session row's `byte_len` by `@len` (taking
 	 * its row lock, inserting the row when it is missing) and set its
-	 * `mtime_ms`. SQLite returns the new `byte_len`; on MySQL, which returns
-	 * no rows from a write, {@link lockSize} reads it after. The batch then
-	 * inserts its parts ({@link insertPart}) from the old length.
+	 * `mtime_ms`. SQLite returns the new `byte_len`, and where the stored
+	 * bytes ended before it (`stored_end`, as {@link storedEnd} reads it); on
+	 * MySQL, which returns no rows from a write, {@link lockSize} reads it
+	 * after. The batch then inserts its parts ({@link insertPart}) from the
+	 * old length.
 	 */
 	growRow: Statement;
 	/**
@@ -390,11 +394,23 @@ interface DialectQueries {
 	 * `size` (null with no size check, or no row), `byte_len` (the grown
 	 * size, null when the size check refused the append), `locked` (the
 	 * hashes it locked, null for none) and, with `idRows`, `stale` and
-	 * `undecided` (null for bytes outside the header window).
+	 * `undecided` (null for bytes outside the header window) and `decided`,
+	 * which says the same decision once more, computed on its own: true where
+	 * the statement applied the id row rule or the bytes needed none, false
+	 * where it left the rule to the store. A client that drops or flips one of
+	 * the three answers leaves them disagreeing, and the store refuses.
 	 */
 	pgAppend: ((rung: number, idRows: boolean, spendRow: boolean) => Statement) | undefined;
 	/** The session's `byte_len`, row-locked for the rest of the transaction where the dialect can. */
 	lockSize: Statement;
+	/**
+	 * Where `path`'s stored bytes end (`stored_end`), in UTF-8 bytes on every database encoding: where its last part
+	 * ends, else where the session row's own content ends (a part starts where the bytes before it end), read from
+	 * the rows themselves, not from `byte_len`. An append on MySQL or PostgreSQL that took its landing offset from a
+	 * size a client answered reads it, under the session row's lock, to check that offset against the bytes the file
+	 * holds; SQLite's {@link growRow} returns it beside the size, in the same statement.
+	 */
+	storedEnd: Statement;
 	/** Insert or replace the session row of a full write. */
 	upsertRow: Statement;
 	/** Insert the session row of a full write only when `path` has none. */
@@ -1134,6 +1150,8 @@ interface ColumnRow {
 
 interface SizeRow {
 	byte_len: number | bigint | string | null;
+	/** SQLite's {@link DialectQueries.growRow}: where the stored bytes ended before it grew the row. */
+	stored_end?: unknown;
 }
 
 /** What one PostgreSQL append statement writes (see `SqlSessionStorageBackend.#pgAppendRows`). */
@@ -1171,6 +1189,12 @@ interface PgAppendRow {
 	 * the store read no id for them.
 	 */
 	undecided?: boolean | null;
+	/**
+	 * With `idRows`, true where the statement applied the id row rule to the bytes or they needed none, false where
+	 * it left the rule to the store: neither `stale` nor `undecided`, computed on its own, so a client's answer of
+	 * one of the three that the others contradict is refused ({@link pgIdRuleLeft}).
+	 */
+	decided?: boolean | null;
 }
 
 interface BusyTimeoutRow {
@@ -1189,14 +1213,14 @@ interface TitleRow extends TitleColumns {
 }
 
 /** `readFull` row: kind 0 is the session row's own content, with its title and size, kind 1 a part. */
-interface ContentRow extends TitleColumns, SizeRow {
+interface ContentRow extends TitleColumns, SizeRow, PathRow {
 	kind: number | string;
 	start_offset: number | bigint | string;
 	content: string;
 }
 
 /** `readSlices` row: kind 0 is the session row, with its title and size, kind 1 a part in the head window, kind 2 a part in the tail window. */
-interface SliceRow extends TitleColumns, SizeRow {
+interface SliceRow extends TitleColumns, SizeRow, PathRow {
 	kind: number | string;
 	start_offset: number | bigint | string;
 	head: ArrayBufferView | null;
@@ -1220,7 +1244,7 @@ interface HeadRow extends TitleColumns, SizeRow {
 }
 
 /** `readFrom` row: kind 0 is the session row (with its size and title), kind 1 a part covering the window. */
-interface ReadFromRow extends TitleColumns {
+interface ReadFromRow extends TitleColumns, PathRow {
 	kind: number | string;
 	start_offset: number | bigint | string;
 	byte_len: number | bigint | string | null;
@@ -1230,7 +1254,7 @@ interface ReadFromRow extends TitleColumns {
 }
 
 /** `readRange` row: kind 0 is the session row, with its size, kind 1 a part overlapping the range. */
-interface RangeRow {
+interface RangeRow extends PathRow {
 	kind: number | string;
 	/** 0 for the session row, a part's own `start_offset`. */
 	start_offset: number | bigint | string;
@@ -1351,7 +1375,12 @@ interface HashRow {
 	sha256: string;
 }
 
-/** A row with only a path column. */
+/**
+ * A row's path: alone, as a lookup or a lock answers it; or on every row of a one-file read, the path the row is
+ * stored under, which `readFull`, `readSlices`, `readFrom` and `readRange` project: each reads one file by its path,
+ * so a row a client moved in from another file — a part with the very offset and length this file's has — answers
+ * under that file's path and is refused ({@link rowOfPath}).
+ */
 interface PathRow {
 	path: string;
 }
@@ -2883,6 +2912,7 @@ function buildQueries(
 			sqlite: `length(cast(${column} AS blob))`,
 		})[adapter];
 	const contentByteLength = byteLengthOf("content");
+	const utf8Length = adapter === "postgres" ? byteLengthOf(contentBytes) : contentByteLength;
 	// A part's row identity (see DialectQueries.partRowids), which readChunksStart reads and readParts compares with
 	// what it read; MySQL has none. A SQLite rowid past 2^53, which a JavaScript number does not hold exactly, is text.
 	const partId = {
@@ -2899,6 +2929,10 @@ function buildQueries(
 	const position = (expr: string): string => (adapter === "postgres" ? `CAST(${expr} AS integer)` : expr);
 	// PostgreSQL types a bare parameter from its first use; offsets past 2^31 need bigint.
 	const bigint = (expr: string): string => (adapter === "postgres" ? `CAST(${expr} AS bigint)` : expr);
+	// A one-file read selects a part only beside its file's session row, in the same statement: parts a delete left
+	// under a path with no session row are no file's, so an answer that holds a part without its session row is a
+	// client's.
+	const ownSession = `EXISTS (SELECT 1 FROM ${table} WHERE path = @path)`;
 	const rowColumns = "path, content, mtime_ms, title, title_source, title_updated_at, byte_len";
 	const rowValues = "@path, '', @mtime, @title, @title_source, @title_updated_at, @len";
 	// How PostgreSQL and SQLite grow an existing session row by the new row's `byte_len` and set its time.
@@ -2907,6 +2941,16 @@ function buildQueries(
 	const growRow =
 		`INSERT INTO ${table} (path, content, mtime_ms, byte_len) VALUES (@path, '', @mtime, @len) ` +
 		(mysql ? "ON DUPLICATE KEY UPDATE byte_len = byte_len + @len, mtime_ms = @mtime" : growOnConflict);
+	// Where the stored bytes of `@path` end, the end of its last part or else of the session row's own content, as
+	// SQLite's statement that grows the row returns it before a part is written (see DialectQueries.storedEnd).
+	const grownFrom =
+		`coalesce((SELECT q.start_offset + ${byteLengthOf("q.content")} FROM ${parts} AS q WHERE q.path = @path ` +
+		`ORDER BY q.start_offset DESC LIMIT 1), ${contentByteLength})`;
+	const grownRow = {
+		mysql: growRow,
+		postgres: `${growRow} RETURNING byte_len`,
+		sqlite: `${growRow} RETURNING byte_len, ${grownFrom} AS stored_end`,
+	}[adapter];
 	// Scalar subqueries rather than a CTE, so MySQL 5.7 runs this too.
 	const tailStart = `(SELECT byte_len FROM ${table} WHERE path = @path) - @suffix`;
 	// The parts of `r`'s session that start at or before where a chunked read
@@ -3018,6 +3062,10 @@ function buildQueries(
 		// before them left incomplete (no newline in them, or one that ends a title slot). Bytes that land at
 		// offset 0 where the store read no `@sid` answer `undecided` too.
 		const sidRead = "CAST(@sid_read AS boolean)";
+		const pgStale = "(SELECT NOT e.fresh FROM earlier AS e)";
+		const pgUndecided =
+			"(SELECT h.undecided FROM header AS h " +
+			`UNION ALL SELECT true FROM grown WHERE grown.byte_len = ${len} AND ${len} > 0 AND NOT ${sidRead})`;
 		const idRule =
 			`earlier AS (SELECT b.fresh, b.bytes, ${newlineCount("b.bytes")} AS newlines FROM (SELECT ` +
 			`EXISTS (SELECT 1 FROM ${table} AS r WHERE r.path = @path ` +
@@ -3066,9 +3114,8 @@ function buildQueries(
 				"SELECT (SELECT byte_len FROM size) AS size, (SELECT byte_len FROM grown) AS byte_len, " +
 				"(SELECT array_agg(sha256) FROM locked) AS locked" +
 				(idRows
-					? ", (SELECT NOT e.fresh FROM earlier AS e) AS stale, (SELECT h.undecided FROM header AS h " +
-						`UNION ALL SELECT true FROM grown WHERE grown.byte_len = ${len} AND ${len} > 0 AND NOT ${sidRead}) ` +
-						"AS undecided"
+					? `, ${pgStale} AS stale, ${pgUndecided} AS undecided, ` +
+						`NOT (coalesce(${pgStale}, false) OR coalesce(${pgUndecided}, false)) AS decided`
 					: ""),
 		);
 		pgAppends.set(key, made);
@@ -3180,7 +3227,7 @@ function buildQueries(
 			adapter === "postgres"
 				? []
 				: [
-						sql(mysql ? growRow : `${growRow} RETURNING byte_len`),
+						sql(grownRow),
 						sql(
 							mysql
 								? `INSERT INTO ${parts} (path, start_offset, content) ` +
@@ -3190,9 +3237,15 @@ function buildQueries(
 										`FROM ${table} WHERE path = @path AND @len > 0`,
 						),
 					],
-		growRow: sql(mysql ? growRow : `${growRow} RETURNING byte_len`),
+		growRow: sql(grownRow),
 		pgAppend: adapter === "postgres" ? pgAppend : undefined,
 		lockSize: sql(`SELECT byte_len FROM ${table} WHERE path = @path${adapter === "sqlite" ? "" : " FOR UPDATE"}`),
+		// PostgreSQL's `octet_length` of text counts the database encoding's bytes, which on LATIN1 are not UTF-8's.
+		storedEnd: sql(
+			`SELECT coalesce((SELECT start_offset + ${utf8Length} FROM ${parts} WHERE path = @path ` +
+				`ORDER BY start_offset DESC LIMIT 1), (SELECT ${utf8Length} FROM ${table} WHERE path = @path), 0) ` +
+				"AS stored_end",
+		),
 		upsertRow: sql(
 			`INSERT INTO ${table} (${rowColumns}) VALUES (${rowValues}) ` +
 				(mysql
@@ -3238,15 +3291,18 @@ function buildQueries(
 		),
 		titleRow: sql(`SELECT title, title_source, title_updated_at, mtime_ms FROM ${table} WHERE path = @path`),
 		readFull: sql(
-			`SELECT 0 AS kind, 0 AS start_offset, content, title, title_source, title_updated_at, byte_len FROM ${table} ` +
-				`WHERE path = @path UNION ALL SELECT 1, start_offset, content, NULL, NULL, NULL, NULL FROM ${parts} ` +
-				"WHERE path = @path",
+			`SELECT 0 AS kind, 0 AS start_offset, content, title, title_source, title_updated_at, byte_len, path ` +
+				`FROM ${table} WHERE path = @path ` +
+				`UNION ALL SELECT 1, start_offset, content, NULL, NULL, NULL, NULL, path ` +
+				`FROM ${parts} WHERE path = @path AND ${ownSession}`,
 		),
 		// The session row holds bytes [0, length(content)), its parts the rest.
 		// A head part starts before `@prefix`; the tail starts in the last part
 		// starting at or before `byte_len - @suffix` (every part when none
 		// does, i.e. the tail reaches into the row's own content). The row's
-		// `byte_len` comes along, so a row with none is refused.
+		// `byte_len` comes along, so a row with none is refused. Every row says
+		// the path it is stored under ({@link PathRow}), and a part is read only
+		// beside its session row.
 		readSlices: sql(
 			`SELECT 0 AS kind, 0 AS start_offset, ` +
 				`CASE WHEN @prefix > 0 THEN substr(${contentBytes}, 1, @prefix) ELSE ${emptyBytes} END AS head, ` +
@@ -3256,21 +3312,24 @@ function buildQueries(
 				`CASE WHEN @prefix > 0 THEN ${least}(${bigint("@prefix")}, ${contentByteLength}) ELSE 0 END AS head_want, ` +
 				`CASE WHEN @suffix > 0 AND byte_len - @suffix < ${contentByteLength} ` +
 				`THEN ${contentByteLength} - ${greatest}(0, byte_len - @suffix) ELSE 0 END AS tail_want, ` +
-				`title, title_source, title_updated_at, byte_len FROM ${table} ` +
+				`title, title_source, title_updated_at, byte_len, path FROM ${table} ` +
 				`WHERE path = @path ` +
 				`UNION ALL SELECT 1, start_offset, substr(${contentBytes}, 1, ${position("@prefix - start_offset")}), NULL, ` +
 				`${least}(${contentByteLength}, ${bigint("@prefix")} - start_offset), 0, ` +
-				`NULL, NULL, NULL, NULL FROM ${parts} WHERE path = @path AND start_offset < @prefix ` +
+				`NULL, NULL, NULL, NULL, path FROM ${parts} WHERE path = @path AND start_offset < @prefix ` +
+				`AND ${ownSession} ` +
 				`UNION ALL SELECT 2, start_offset, NULL, ` +
 				`substr(${contentBytes}, ${position(`${greatest}(0, ${tailStart} - start_offset) + 1`)}), ` +
 				`0, ${contentByteLength} - ${greatest}(0, ${tailStart} - start_offset), NULL, NULL, NULL, ` +
-				`NULL FROM ${parts} WHERE @suffix > 0 AND path = @path AND start_offset >= (` +
+				`NULL, path FROM ${parts} WHERE @suffix > 0 AND path = @path AND ${ownSession} AND start_offset >= (` +
 				`SELECT coalesce(max(start_offset), -1) FROM ${parts} WHERE path = @path AND start_offset <= ${tailStart})`,
 		),
 		// readSlices' head windows of `count` paths at once, bound as `@p0` to `@p<count - 1>`: each
 		// session row's own head with its title, kind 0, and each part that starts before `@prefix`, kind 1.
 		// Every row also says where in the batch it was asked for (`slot`, `n` for `@p<n>`), so a row the
-		// client moved to another path, or added under one, does not pass for that file's.
+		// client moved to another path, or added under one, does not pass for that file's. A part is read only
+		// for a path whose session row the statement reads too: parts a delete left under a path with no session
+		// row are no file's, so an answer that holds a part without its session row is a client's.
 		readHeads: count => {
 			const slot = `CASE path ${Array.from({ length: count }, (_, n) => `WHEN @p${n} THEN ${n}`).join(" ")} END`;
 			return sql(
@@ -3281,7 +3340,9 @@ function buildQueries(
 					`WHERE path IN (${inList("p", count)}) ` +
 					`UNION ALL SELECT 1, path, start_offset, substr(${contentBytes}, 1, ${position("@prefix - start_offset")}), ` +
 					`${least}(${contentByteLength}, ${bigint("@prefix")} - start_offset), ` +
-					`NULL, NULL, NULL, NULL, ${slot} FROM ${parts} WHERE path IN (${inList("p", count)}) AND start_offset < @prefix`,
+					`NULL, NULL, NULL, NULL, ${slot} FROM ${parts} WHERE path IN (${inList("p", count)}) ` +
+					`AND start_offset < @prefix ` +
+					`AND path IN (SELECT path FROM ${table} WHERE path IN (${inList("p", count)}))`,
 			);
 		},
 		// The session row holds bytes [0, length(content)), its parts the rest. The
@@ -3304,13 +3365,14 @@ function buildQueries(
 				`THEN ${least}(${bigint("@take")}, ${contentByteLength} - ${bigint("@offset")}) ELSE 0 END ` +
 				`ELSE CASE WHEN ${bigint("@titled_offset")} < ${contentByteLength} ` +
 				`THEN ${least}(${bigint("@titled_take")}, ${contentByteLength} - ${bigint("@titled_offset")}) ELSE 0 END END AS want, ` +
-				`title, title_source, title_updated_at FROM ${table} WHERE path = @path ` +
+				`title, title_source, title_updated_at, path FROM ${table} WHERE path = @path ` +
 				`UNION ALL SELECT 1, start_offset, NULL, ` +
 				`substr(${contentBytes}, ${position(`${greatest}(0, ${windowBound("offset", bigint)} - start_offset) + 1`)}, ` +
 				`${windowBound("take", position)}), ` +
 				`${least}(${windowBound("take", bigint)}, ` +
-				`${contentByteLength} - ${greatest}(0, ${windowBound("offset", bigint)} - start_offset)), NULL, NULL, NULL ` +
-				`FROM ${parts} WHERE path = @path AND start_offset < ${windowBound("end", bigint)} ` +
+				`${contentByteLength} - ${greatest}(0, ${windowBound("offset", bigint)} - start_offset)), ` +
+				`NULL, NULL, NULL, path FROM ${parts} WHERE path = @path AND ${ownSession} ` +
+				`AND start_offset < ${windowBound("end", bigint)} ` +
 				`AND start_offset + ${contentByteLength} > ${windowBound("offset", bigint)} AND start_offset >= (` +
 				`SELECT coalesce(max(start_offset), -1) FROM ${parts} WHERE path = @path ` +
 				`AND start_offset <= ${windowBound("offset", bigint)})`,
@@ -3323,19 +3385,20 @@ function buildQueries(
 		// says they do and tile the range from where it enters each of them ({@link SqlSessionStorage.readRange}),
 		// so no row shortens, moves or doubles a range in silence. The session row also brings its `byte_len` as
 		// `size` (a part row `NULL`), so the read knows how much of the range the file holds. No title payload:
-		// the physical data returned is the requested range's bytes and at most four integers per row.
+		// the physical data returned is the requested range's bytes, at most four integers and the row's path per
+		// row ({@link PathRow}); a part is read only beside its session row.
 		readRange: sql(
-			`SELECT kind, start_offset, want, bytes, size FROM (` +
+			`SELECT kind, start_offset, want, bytes, size, path FROM (` +
 				`SELECT 0 AS kind, 0 AS start_offset, CASE WHEN ${bigint("@offset")} < ${contentByteLength} ` +
 				`THEN ${least}(${bigint("@take")}, ${contentByteLength} - ${bigint("@offset")}) ELSE 0 END AS want, ` +
 				`CASE WHEN ${bigint("@offset")} < ${contentByteLength} ` +
 				`THEN substr(${contentBytes}, ${position("@row_from")}, ${position("@take")}) ELSE ${emptyBytes} END AS bytes, ` +
-				`byte_len AS size FROM ${table} WHERE path = @path ` +
+				`byte_len AS size, path FROM ${table} WHERE path = @path ` +
 				`UNION ALL SELECT 1, start_offset, ` +
 				`${least}(${bigint("@end")}, start_offset + ${contentByteLength}) - ${greatest}(${bigint("@offset")}, start_offset) AS want, ` +
 				`substr(${contentBytes}, ${position(`${greatest}(${bigint("@offset")}, start_offset) - start_offset + 1`)}, ` +
 				`${position(`${least}(${bigint("@end")}, start_offset + ${contentByteLength}) - ${greatest}(${bigint("@offset")}, start_offset)`)}) AS bytes, ` +
-				`NULL FROM ${parts} WHERE path = @path AND start_offset < ${bigint("@end")} ` +
+				`NULL, path FROM ${parts} WHERE path = @path AND ${ownSession} AND start_offset < ${bigint("@end")} ` +
 				`AND start_offset + ${contentByteLength} > ${bigint("@offset")} AND start_offset >= (` +
 				`SELECT coalesce(max(p.start_offset), -1) FROM ${parts} AS p WHERE p.path = @path AND p.start_offset <= ${bigint("@offset")})` +
 				`) AS range_bytes ORDER BY start_offset`,
@@ -4108,14 +4171,97 @@ const CLIENT_ROW_PATH_NOT_ASKED = "a client's row answers a path the statement d
 const CLIENT_ROW_PATH_ELSEWHERE = "a client's row answers a path the statement asked for at another place";
 
 /**
+ * The refusal of a row of a one-file read that answers another path than the one the statement read
+ * ({@link PathRow}): a part a client moved in from another file, with the very offset and length this file's part
+ * has, tiles the window as this file's would, and would hand a caller that file's bytes as this file's — or have an
+ * append name this file's row with that file's session id. The refusal names both paths ({@link rowOfPath}).
+ */
+const CLIENT_ROW_PATH_FOREIGN = "a client's row answers another path than the one the statement read";
+
+/**
+ * The refusal of an answer that holds a part of a file without that file's session row: every read of a session row
+ * with its parts selects a part only beside its session row, so such an answer is one the client dropped the session
+ * row from. Read as given, the file would be left out of a head read, or read as not there, with its bytes still in
+ * the store ({@link refuseOrphanParts}).
+ */
+const CLIENT_ROW_SESSION_MISSING = "a client's rows hold a part of a file without its session row";
+
+/**
+ * The refusal of a grown size a client answered that puts an append where the file's bytes do not end: the size the
+ * append's own size check found before it, or the end of the bytes the store holds, says another offset. Placed there,
+ * an append batch's part would land over bytes the file already holds — every later read of the session refusing the
+ * overlap — or past a gap, and an append's id row rule would read a prefix the file does not have.
+ */
+const CLIENT_SIZE_ELSEWHERE = "a client's size of a file puts an append where the file's bytes do not end";
+
+/**
+ * The refusal of a column a statement projects as `true` or `false` (or `NULL`, where the statement says when) that
+ * a client's row answers with anything else, or leaves out: read as JavaScript reads it, a flag the client dropped
+ * reads as false, and an append would skip the id row rule the flag asks for.
+ */
+const CLIENT_COLUMN_NOT_A_FLAG = "a client's row holds no true or false where the statement projects one";
+
+/**
+ * The refusal of a PostgreSQL append's answers about its id row rule that disagree: `decided` says the decision of
+ * `stale` and `undecided` once more ({@link PgAppendRow.decided}).
+ */
+const CLIENT_FLAGS_DISAGREE = "a client's answers of an append's id row rule disagree";
+
+/**
+ * A flag column of a client's row, as the statement projects it: `true`, `false`, or `null` where `nullable`. A
+ * column the row leaves out, or answers with any other value, is refused under {@link CLIENT_COLUMN_NOT_A_FLAG}.
+ */
+function rowFlag(row: object, key: string, column: string, nullable: boolean): boolean | null {
+	const value: unknown = (row as Record<string, unknown>)[key];
+	if (typeof value === "boolean") return value;
+	if (value === null && nullable && key in row) return null;
+	columnRefused(CLIENT_COLUMN_NOT_A_FLAG, column);
+}
+
+/**
+ * Whether PostgreSQL's append statement left the id row rule to the store ({@link DialectQueries.pgAppend}): `stale`
+ * or `undecided`, each checked as a flag, and `decided` the other way round, or the answer is refused under
+ * {@link CLIENT_FLAGS_DISAGREE}.
+ */
+function pgIdRuleLeft(row: PgAppendRow): boolean {
+	const left =
+		rowFlag(row, "stale", "pgAppend.stale", true) === true ||
+		rowFlag(row, "undecided", "pgAppend.undecided", true) === true;
+	if (rowFlag(row, "decided", "pgAppend.decided", false) === left) {
+		columnRefused(CLIENT_FLAGS_DISAGREE, "pgAppend.decided");
+	}
+	return left;
+}
+
+/** A row of a one-file read of `path`, refused under {@link CLIENT_ROW_PATH_FOREIGN} unless it answers `path`. */
+function rowOfPath(value: unknown, path: string, column: string): void {
+	if (value === path) return;
+	const answered = typeof value === "string" ? JSON.stringify(value) : "no path";
+	columnRefused(
+		CLIENT_ROW_PATH_FOREIGN,
+		column,
+		`the statement read ${JSON.stringify(path)}, the row answers ${answered}`,
+	);
+}
+
+/**
+ * A read of `path` that found no session row: with no part either, the file is not there; with `parts` of them, the
+ * answer is refused under {@link CLIENT_ROW_SESSION_MISSING}.
+ */
+function refuseOrphanParts(parts: number, path: string, column: string): void {
+	if (parts > 0) columnRefused(CLIENT_ROW_SESSION_MISSING, column, `path ${JSON.stringify(path)}`);
+}
+
+/**
  * `what` of `column`, which names the statement that read it and the column within its row (`readRange.bytes`,
  * `part.content`): the store's own refusal, so its message says which read of which column found nothing and
  * reaches a caller's printer and this repository's logs as the store's words. The client's answer is its cause,
  * held as every client error here is ({@link heldErrorsClient}), so a classifier that walks the chain and a caller
- * that asks for the held text by name both read it where they read every other one.
+ * that asks for the held text by name both read it where they read every other one. `detail`, when given, follows
+ * in parentheses: what this repository knows of the refusal, such as the path the statement read.
  */
-function columnRefused(what: string, column: string): never {
-	const refusal = `${what}: ${column}`;
+function columnRefused(what: string, column: string, detail?: string): never {
+	const refusal = detail === undefined ? `${what}: ${column}` : `${what}: ${column} (${detail})`;
 	throw new StoreError(`SqlSessionStorage: ${refusal}`, undefined, { cause: SqlDriverError.of(new Error(refusal)) });
 }
 
@@ -8769,6 +8915,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		let session: ContentRow | undefined;
 		const parts: Array<WindowPiece & { text: string }> = [];
 		for (const row of rows) {
+			rowOfPath(row.path, path, "readFull.path");
 			if (rowKind(row.kind, "readFull.kind", 1) === 1) {
 				const text = rowText(row.content, "readFull.content");
 				parts.push({
@@ -8779,7 +8926,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			} else if (session === undefined) session = row;
 			else columnRefused(CLIENT_ROWS_OVERLAP, "readFull.kind");
 		}
-		if (session === undefined) return null;
+		if (session === undefined) {
+			refuseOrphanParts(parts.length, path, "readFull.kind");
+			return null;
+		}
 		const size = this.#measured(path, session.byte_len, "readFull.byte_len");
 		const own = rowText(session.content, "readFull.content");
 		// A whole read is the whole file and nothing else: the row's own content from byte 0 and its parts, each from
@@ -8815,12 +8965,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		let session: SliceRow | undefined;
 		const partRows: Array<{ kind: number; row: SliceRow }> = [];
 		for (const row of rows) {
+			rowOfPath(row.path, path, "readSlices.path");
 			const kind = rowKind(row.kind, "readSlices.kind", 2);
 			if (kind !== 0) partRows.push({ kind, row });
 			else if (session !== undefined) columnRefused(CLIENT_ROWS_OVERLAP, "readSlices.kind");
 			else session = row;
 		}
-		if (!session) throw enoent(path);
+		if (!session) {
+			refuseOrphanParts(partRows.length, path, "readSlices.kind");
+			throw enoent(path);
+		}
 		// The file's own size first: the statement measures the tail window from it, so a row an older writer left
 		// without one projects no count for any tail row, and the refusal names the backfill, not that count.
 		const size = this.#measured(path, session.byte_len, "readSlices.byte_len");
@@ -8905,8 +9059,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				this.#readOne("readHeads", query, { ...listValues("p", batch), prefix: prefixBytes }),
 			)) as HeadRow[];
 			const sessions = new Map<string, HeadRow>();
-			// The parts of each path, read only for a path whose session row is here: parts a delete left under a
-			// path with no session row are no file's (a created session drops them).
+			// The parts of each path. The statement reads them only for a path whose session row it reads too, so
+			// parts a delete left under a path with no session row (a created session drops them) are not here.
 			const parts = new Map<string, Array<{ at: number; bytes: Uint8Array }>>();
 			const asked = new Set(batch);
 			for (const row of rows) {
@@ -8927,6 +9081,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				const pieces = parts.get(row.path);
 				if (pieces) pieces.push(piece);
 				else parts.set(row.path, [piece]);
+			}
+			// A path with parts here and no session row is a file the client dropped the session row of: left out,
+			// it would read as a path the store does not hold.
+			for (const [path, pieces] of parts) {
+				if (!sessions.has(path)) refuseOrphanParts(pieces.length, path, "readHeads.kind");
 			}
 			for (const [path, session] of sessions) {
 				const size = this.#measured(path, session.byte_len, "readHeads.byte_len");
@@ -8956,6 +9115,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		let session: RangeRow | undefined;
 		const pieces: Array<{ at: number; bytes: Uint8Array }> = [];
 		for (const row of rows) {
+			rowOfPath(row.path, path, "readRange.path");
 			const kind = rowKind(row.kind, "readRange.kind", 1);
 			// Each row says how many bytes of the range it holds, as the statement's own substring length, and
 			// holds exactly them ({@link windowRowBytes}): a column with none, with fewer bytes than its own count,
@@ -8976,7 +9136,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				});
 			}
 		}
-		if (session === undefined) return null;
+		if (session === undefined) {
+			refuseOrphanParts(pieces.length, path, "readRange.kind");
+			return null;
+		}
 		// The session row's own `byte_len`, which the statement brings along so the range this read answers can be
 		// compared with the range the file holds: a row no build measured is refused as every read of one is.
 		const size = this.#measured(path, session.size, "readRange.size");
@@ -9008,6 +9171,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		let session: ReadFromRow | undefined;
 		const partRows: ReadFromRow[] = [];
 		for (const row of rows) {
+			rowOfPath(row.path, path, "readFrom.path");
 			if (rowKind(row.kind, "readFrom.kind", 1) === 1) {
 				partRows.push(row);
 				continue;
@@ -9015,7 +9179,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (session !== undefined) columnRefused(CLIENT_ROWS_OVERLAP, "readFrom.kind");
 			session = row;
 		}
-		if (session === undefined) return null;
+		if (session === undefined) {
+			refuseOrphanParts(partRows.length, path, "readFrom.kind");
+			return null;
+		}
 		const size = this.#measured(path, session.byte_len, "readFrom.byte_len");
 		// The statement read the window the row's title time picked: the one its title picks here.
 		const title = rowTitle(session);
@@ -9874,7 +10041,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				// The id row rule: a line that lands at offset 0, or completes the header line, names the file's row.
 				if (this.#ids && values.len > 0) {
 					const landed = await this.#appendedAt(transaction, path, values.len, expectedSize, answers[0]);
-					if (landed !== undefined) await this.#idRowOfAppend(transaction, path, landed, line);
+					await this.#idRowOfAppend(transaction, path, landed, line);
 				}
 				// The spend summary, after the row grew: an append without one leaves the row, its time now another.
 				if (summary !== undefined) await this.#upsertSpend(transaction, path, mtimeMs, summary);
@@ -9950,12 +10117,21 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				row.size === null ? null : rowCount(row.size, "pgAppend.size"),
 			);
 		}
-		// The parts the statement could not carry, after the row grew.
 		const landed = rowCount(row.byte_len, "pgAppend.byte_len") - len;
+		// Whether the statement left the id row rule to the store, read strictly ({@link pgIdRuleLeft}).
+		const ruleLeft = this.#ids && pgIdRuleLeft(row);
+		// The offset the parts the statement could not carry land at, and the rule reads from, is checked first
+		// ({@link #checkLanded}): the statement wrote the parts it carried, up to the first one it did not.
+		if (ruleLeft || carried < parts.length) {
+			const written = parts[carried]?.offset ?? len;
+			const checked = this.#gate !== undefined && expectedSize !== undefined ? expectedSize : undefined;
+			await this.#checkLanded(transaction, path, landed, written, checked, "pgAppend.byte_len");
+		}
+		// The parts the statement could not carry, after the row grew.
 		for (const part of parts.slice(carried)) {
 			await run(transaction, this.#q.insertPart, { path, offset: landed + part.offset, content: part.content });
 		}
-		if (row.stale || row.undecided) await this.#idRowOfAppend(transaction, path, landed, append.head());
+		if (ruleLeft) await this.#idRowOfAppend(transaction, path, landed, append.head());
 		this.#refsGone(path, named, new Set(row.locked ?? []), append.allowGone);
 	}
 
@@ -9967,7 +10143,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * before the append already read the size under the row lock and found
 	 * `expectedSize` (see {@link #checkAppendSize}); on any other the size is
 	 * read here, under the row lock the append took, one statement more.
-	 * `undefined` when not known.
+	 * The append grew or made the row, so a size answered with no row is the
+	 * client's, and refused as an append batch refuses it; a size that puts
+	 * the line elsewhere than the file's bytes do is refused too
+	 * ({@link #checkLanded}). Either way no id row rule is skipped or run on a
+	 * prefix the file does not have.
 	 */
 	async #appendedAt(
 		transaction: SqlSessionStorageTransaction,
@@ -9975,14 +10155,54 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		len: number,
 		expectedSize: number | undefined,
 		first: SqlSessionStorageResult | undefined,
-	): Promise<number | undefined> {
+	): Promise<number> {
+		const checked = this.#gate && expectedSize !== undefined ? expectedSize : undefined;
 		if (this.#adapter === "sqlite") {
 			const [row] = (first ?? []) as SizeRow[];
-			return row ? this.#measured(path, row.byte_len, "append.byte_len") - len : undefined;
+			if (!row) throw new StoreError(`SqlSessionStorage: an append found no row of ${path}`);
+			const landed = this.#measured(path, row.byte_len, "append.byte_len") - len;
+			const end = checked ?? rowCount(row.stored_end, "append.stored_end");
+			await this.#checkLanded(transaction, path, landed, len, end, "append.byte_len");
+			return landed;
 		}
-		if (this.#gate && expectedSize !== undefined) return expectedSize;
+		if (checked !== undefined) return checked;
 		const size = await this.#lockSize(transaction, path);
-		return size === null ? undefined : size - len;
+		if (size === null) throw new StoreError(`SqlSessionStorage: an append found no row of ${path}`);
+		await this.#checkLanded(transaction, path, size - len, len, undefined, "lockSize.byte_len");
+		return size - len;
+	}
+
+	/**
+	 * Refuses an append whose landing offset (`landed`), taken from a grown
+	 * size a client answered, is not where the file's bytes end
+	 * ({@link CLIENT_SIZE_ELSEWHERE}): against `checked`, where the append
+	 * has it at no cost (the size its own size check found, or the end of the
+	 * stored bytes SQLite's statement that grew the row returned beside the
+	 * size); else against the end of the bytes the store holds
+	 * ({@link DialectQueries.storedEnd}), read under the session row's lock,
+	 * where `written` bytes of this append are already among them. `column`
+	 * names the answer the offset came from.
+	 */
+	async #checkLanded(
+		transaction: SqlSessionStorageTransaction,
+		path: string,
+		landed: number,
+		written: number,
+		checked: number | undefined,
+		column: string,
+	): Promise<void> {
+		let actual = checked;
+		if (actual === undefined) {
+			const [row] = (await run(transaction, this.#q.storedEnd, { path })) as Array<{ stored_end?: unknown }>;
+			actual = rowCount(row?.stored_end, "storedEnd.stored_end") - written;
+		}
+		if (landed !== actual) {
+			columnRefused(
+				CLIENT_SIZE_ELSEWHERE,
+				column,
+				`it puts the append at byte ${landed} of ${JSON.stringify(path)}, the file's bytes at byte ${actual}`,
+			);
+		}
 	}
 
 	/**
@@ -10023,7 +10243,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// holds the bytes of this prefix its own count says it holds, and a row that holds none of it may be
 			// answered with nothing; a row that drops its count is refused ({@link rowCount}) — otherwise a client
 			// could drop the count, answer short, and have the append write an id row for a header the file does
-			// not hold.
+			// not hold. Each row is this file's own ({@link rowOfPath}): a part of another file with the same offset
+			// and length tiles the prefix as this file's would, and its header would name this file's row with the
+			// other file's session id.
+			rowOfPath(row.path, path, "readSlices.path");
 			const kind = rowKind(row.kind, "readSlices.kind", 1);
 			if (kind === 0 && session) columnRefused(CLIENT_ROWS_OVERLAP, "readSlices.kind");
 			if (kind === 0) session = true;
@@ -10668,6 +10891,22 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 									: null;
 						if (size === null) throw new StoreError(`SqlSessionStorage: an append batch found no row of ${path}`);
 						let offset = size - len;
+						// Where the parts land, before any is written: a size a client answered short or long would put
+						// them over bytes the file holds, or past a gap ({@link #checkLanded}).
+						const end =
+							this.#gate && expectedSize !== undefined
+								? expectedSize
+								: this.#adapter === "mysql"
+									? undefined
+									: rowCount(grown?.stored_end, "append.stored_end");
+						await this.#checkLanded(
+							transaction,
+							path,
+							offset,
+							0,
+							end,
+							this.#adapter === "mysql" ? "lockSize.byte_len" : "append.byte_len",
+						);
 						const inWindow = this.#ids && len > 0 && offset >= 0 && offset <= SESSION_HEADER_PREFIX_BYTES;
 						let head = "";
 						for (const part of appendedParts(lines)) {

@@ -222,8 +222,10 @@ function recordingPostgres(sent: Sent[], server: FakeServer = {}): SqlSessionSto
 		// The session row of a whole read, of a head and tail read, and of a window read, each with its title columns:
 		// an empty session, whose row holds none of any window, as its size and its counts say.
 		const untitled = { title: null, title_source: null, title_updated_at: null };
+		// Each row also says the path it is stored under: the one text value the read binds.
+		const path = (values ?? []).find(value => typeof value === "string");
 		if (/^SELECT 0 AS kind, 0 AS start_offset, content\b/.test(sql)) {
-			return [{ kind: 0, start_offset: 0, content: "", byte_len: 0, ...untitled }];
+			return [{ kind: 0, start_offset: 0, content: "", byte_len: 0, ...untitled, path }];
 		}
 		if (sql.startsWith("SELECT 0 AS kind, 0 AS start_offset, CASE")) {
 			return [
@@ -236,11 +238,12 @@ function recordingPostgres(sent: Sent[], server: FakeServer = {}): SqlSessionSto
 					tail_want: 0,
 					byte_len: 0,
 					...untitled,
+					path,
 				},
 			];
 		}
 		if (sql.startsWith("SELECT 0 AS kind, 0 AS start_offset, byte_len")) {
-			return [{ kind: 0, start_offset: 0, byte_len: 0, bytes: new Uint8Array(), want: 0, ...untitled }];
+			return [{ kind: 0, start_offset: 0, byte_len: 0, bytes: new Uint8Array(), want: 0, ...untitled, path }];
 		}
 		// An append: values path, the expected size (null for no check), mtime, then the bytes' length. The row grows
 		// from the size the check expected, or else from the size the table holds.
