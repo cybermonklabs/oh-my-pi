@@ -4,11 +4,15 @@
 # bun.sh addon    the natives job's addon is the only addon a workspace load reads
 #                 (packages/natives/native and bun's own directory: loader-state.js), as the
 #                 gate kit's place_addon checks.
-# bun.sh chrome   the Chrome for Testing build the tree's puppeteer-core pins (chrome.ts), as
-#                 PUPPETEER_EXECUTABLE_PATH for the later steps: the browser tests run against the
-#                 Chrome the tree targets. The runner's own google-chrome launches with the tree's
-#                 --enable-features=WebMCPTesting,DevToolsWebMCPSupport and still gives pages no
-#                 WebMCP (9 browser-webmcp tests failed on it in runs 45231893264 and 45245119907).
+# bun.sh chrome   the Chrome for Testing build the tree's puppeteer-core pins (chrome.ts), for the
+#                 later steps as OMP_TEST_PUPPETEER_EXECUTABLE_PATH, which a tree's test preload hands
+#                 each test process as PUPPETEER_EXECUTABLE_PATH (scripts/test-env.ts testChromeEnv),
+#                 and as PUPPETEER_EXECUTABLE_PATH itself, which reaches the tests only where the
+#                 tree's preload keeps that name (upstream's does; a fork tree without the control strips it):
+#                 the browser tests run against the Chrome the tree targets. The runner's own
+#                 google-chrome launches with the tree's --enable-features=WebMCPTesting,DevToolsWebMCPSupport
+#                 and still gives pages no WebMCP (9 browser-webmcp tests failed on it in runs
+#                 45231893264 and 45245119907).
 set -euo pipefail
 case "${1:-install}" in
 install)
@@ -35,6 +39,7 @@ chrome)
 	exe=$(bun "$(dirname "$0")/chrome.ts" "$SC_TREE" "$RUNNER_TEMP/chrome" | tail -n 1)
 	[ -x "$exe" ] || { echo "::error title=Chrome::chrome.ts gave no executable ($exe)"; exit 1; }
 	echo "CHROME pinned: $("$exe" --version) at $exe; the runner's own: $(google-chrome --version 2> /dev/null || echo none)"
+	echo "OMP_TEST_PUPPETEER_EXECUTABLE_PATH=$exe" >> "$GITHUB_ENV"
 	echo "PUPPETEER_EXECUTABLE_PATH=$exe" >> "$GITHUB_ENV"
 	;;
 esac

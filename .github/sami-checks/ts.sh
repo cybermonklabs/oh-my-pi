@@ -15,9 +15,13 @@ mode=$1
 tool=$GITHUB_WORKSPACE/tool/.github/sami-checks
 bun=$(command -v bun)
 mkdir -p "$SC/res/logs"
-# The Chrome the browser tests launch: the pinned Chrome for Testing (bun.sh chrome), when set.
+# The Chrome the browser tests launch: the pinned Chrome for Testing (bun.sh chrome), when set, under
+# the tree's runner control and under the product's own name, which reaches the tests only where the
+# tree's preload keeps it.
 chrome_env=()
-[ -n "${PUPPETEER_EXECUTABLE_PATH:-}" ] && chrome_env=(PUPPETEER_EXECUTABLE_PATH="$PUPPETEER_EXECUTABLE_PATH")
+[ -n "${PUPPETEER_EXECUTABLE_PATH:-}" ] && chrome_env=(
+	OMP_TEST_PUPPETEER_EXECUTABLE_PATH="$PUPPETEER_EXECUTABLE_PATH" PUPPETEER_EXECUTABLE_PATH="$PUPPETEER_EXECUTABLE_PATH"
+)
 # The test servers' variables. `bunrun` builds the test process's environment with `env -i`, so a
 # variable not named here does not reach the tests: without them every server-backed case of 165
 # coding-agent files skips itself, which reads as a pass, and a file that reads a partner variable
@@ -99,7 +103,7 @@ webmcp-probe)
 		[ -n "$exe" ] || continue
 		home=$(mktemp -d "$SC/home.XXXXXXXXXX")
 		out=$( (cd "$SC_TREE/packages/coding-agent" && timeout -k 10 600 env -i PATH="$(dirname "$bun"):/usr/bin:/bin" HOME="$home" \
-			OMP_TEST_TIMEOUT="$omp_timeout" PUPPETEER_EXECUTABLE_PATH="$exe" \
+			OMP_TEST_TIMEOUT="$omp_timeout" OMP_TEST_PUPPETEER_EXECUTABLE_PATH="$exe" PUPPETEER_EXECUTABLE_PATH="$exe" \
 			"$bun" test --timeout="$((omp_timeout * 1000))" ./test/tools/browser-webmcp.test.ts < /dev/null) 2>&1)
 		rm -rf "${home:?}"
 		echo "WEBMCP $("$exe" --version) ($exe): $(printf '%s\n' "$out" | grep -E '^ *[0-9]+ (pass|fail)$' | tr -s ' \n' ' ')"
