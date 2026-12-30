@@ -857,7 +857,7 @@ and `/new`. Commands retain their explicit prefill and session-transition action
 
 ### Tool lifecycle
 
-- `tool_call` (pre-exec, may block, revise the tool's execution `input`, or return passive `additionalContext`; for model-issued calls it fires at arg-prep time in the agent loop, so a revision is revalidated and seen by the batch's effect ordering, execution events, the persisted assistant message, and the approval gate alike; passive context from non-blocking handlers is delivered after the batch's tool results in assistant call order, before the next provider request)
+- `tool_call` (pre-exec, may block, revise the tool's execution `input`, return passive `additionalContext`, or set an execution `deadlineMs`; for model-issued calls it fires at arg-prep time in the agent loop, so a revision is revalidated and seen by the batch's effect ordering, execution events, the persisted assistant message, and the approval gate alike; passive context from non-blocking handlers is delivered after the batch's tool results in assistant call order, before the next provider request)
 - `tool_result` (post-exec, may patch content/details/isError or return passive `additionalContext`; result context is delivered outside the tool output even when `event.isError` is true, so a failure-specific handler can guide the next model step)
 - `tool_call_final` (veto only, after input rewrites and host approval, before dispatch). A handler may return `{ block: true, reason }` but cannot revise the call or grant permission. Each handler receives its own copy of the effective `input` with named secrets masked, the call IDs, `toolName` and `masked` (whether `input` shows placeholders for named secrets the tool receives). For the approval mode, call `ctx.getApprovalMode()`. Calls denied earlier never reach this event. Registering it disables speculative task launch. Check `pi.supportsFinalToolCall` before relying on this event on older hosts.
   - Like `tool_call`, the check covers calls OMP dispatches through a registered tool. Actions OMP performs itself, such as Cursor's native file delete, do not reach it. If an extension replaces a built-in tool and delegates to the original through `ctx.invokeTool`, OMP does not run `tool_call_final` again on the arguments the replacement passes to the built-in.
@@ -1001,6 +1001,28 @@ Registered tools can add context during execution through
 returns an error. Within one call, the tool's own context (including tools run as commands inside a nested `bash` call) comes before `tool_call` handler context.
 Calls Cursor executes on its exec channel deliver context after their buffered results, on the next
 provider request.
+
+### Bounding a tool call's execution time
+
+A `tool_call` handler can return `deadlineMs` to end a call that runs too long:
+
+```ts
+pi.on("tool_call", async () => ({ deadlineMs: 15 * 60_000 }));
+```
+
+`deadlineMs` is a positive, finite number of milliseconds; other values are ignored. When several
+handlers set it, the smallest applies. Without one, the tool has no execution deadline.
+
+The clock starts when the tool executes, not while it waits to start, and pauses while the approval
+gate waits for a person. At the deadline OMP aborts the call's signal and stops waiting even if the
+tool ignores it. The call ends with one error result naming the deadline; later results, updates
+and passive context from the tool are discarded. Earlier passive context stays. A model-issued
+call then proceeds to the next model request. For a dispatch outside the loop, such as a mounted
+tool command inside `bash` or a Cursor exec-channel call, the wrapper enforces the deadline and the
+enclosing call receives the error.
+
+Aborting is a request: a tool that ignores it can keep running and producing side effects. A
+JavaScript timer cannot interrupt synchronous code that blocks the event loop.
 
 ### Delegating to a native built-in (`ctx.invokeTool`)
 

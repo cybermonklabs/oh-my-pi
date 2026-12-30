@@ -8722,11 +8722,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// view, not the execution params — a revision cannot map back onto them.
 		const args = callResult?.input !== undefined && !computer ? callResult.input : undefined;
 		const additionalContext = callResult?.additionalContext;
-		if (args === undefined && additionalContext === undefined) return undefined;
+		const deadlineMs = callResult?.deadlineMs;
+		if (args === undefined && additionalContext === undefined && deadlineMs === undefined) return undefined;
 		const obfuscator = this.#obfuscator;
 		return {
 			args: args && obfuscator?.obfuscates() ? obfuscateToolArguments(obfuscator, args) : args,
 			additionalContext,
+			deadlineMs,
 		};
 	}
 
