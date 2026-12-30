@@ -10,14 +10,17 @@
  * `factory-droid-images.test.ts` and `antigravity-image-endpoints.test.ts`.
  */
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
+import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { describe, expect, it } from "bun:test";
 import { NativeJudge, stream } from "@oh-my-pi/pi-ai";
 import { embed } from "@oh-my-pi/pi-ai/embeddings";
 import { ConfigurationError } from "@oh-my-pi/pi-ai/error";
+import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { getOpenAIResponsesProviderSessionState } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { rerank } from "@oh-my-pi/pi-ai/rerank";
 import { synthesizeSpeech } from "@oh-my-pi/pi-ai/speech";
 import { transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
+import type { ProviderSessionState } from "@oh-my-pi/pi-ai/types";
 import { generateImage } from "@oh-my-pi/pi-ai/images";
 import { downloadVideo, pollVideo, submitVideo } from "@oh-my-pi/pi-ai/video";
 import { withEnv } from "./helpers";
@@ -32,8 +35,8 @@ const request = {
 	questions: { urgent: { type: "noul", instructions: "Urgent?" } },
 } as const;
 
-function rootlessModel(api: Api, provider: string): Model<Api> {
-	return buildModel({
+function rootlessModel<A extends Api>(api: A, provider: string, compat?: ModelSpec<A>["compat"]): Model<A> {
+	return buildModel<A>({
 		id: `${provider}-rootless`,
 		name: `${provider} rootless`,
 		api,
@@ -44,6 +47,7 @@ function rootlessModel(api: Api, provider: string): Model<Api> {
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: 128000,
 		maxTokens: 8192,
+		compat,
 	});
 }
 
@@ -62,6 +66,76 @@ describe("a transport with no base URL of its own refuses before it sends", () =
 		expect({ urls, error: result.errorMessage }).toEqual({
 			urls: [],
 			error: "OpenAI request setup did not resolve a base URL",
+		});
+	});
+
+	it.each(["throws an error with an HTTP status", "never settles"] as const)(
+		"an openai-responses request with no root is refused before its payload is built, so a hook that %s is never called",
+		async kind => {
+			const urls: string[] = [];
+			const hookCalled = Promise.withResolvers<"the hook was called">();
+			// A pending hook must not hold the refusal; a failing one must not lend it a status.
+			const pendingHook = Promise.withResolvers<undefined>();
+			try {
+				const outcome = await Promise.race([
+					stream(
+						rootlessModel("openai-responses", "rootless-probe"),
+						{ messages: [{ role: "user", content: "hi", timestamp: 0 }] },
+						{
+							apiKey: placeholderKey,
+							fetch: async (input: string | URL | Request) => {
+								urls.push(input instanceof Request ? input.url : String(input));
+								return new Response("{}", { status: refusedStatus });
+							},
+							onPayload: () => {
+								hookCalled.resolve("the hook was called");
+								if (kind === "never settles") return pendingHook.promise;
+								throw Object.assign(new Error("hook failed"), { status: 429 });
+							},
+						},
+					)
+						.result()
+						.then(result => ({ error: result.errorMessage, status: result.errorStatus })),
+					hookCalled.promise,
+				]);
+				expect({ outcome, urls }).toEqual({
+					outcome: { error: "OpenAI request setup did not resolve a base URL", status: undefined },
+					urls: [],
+				});
+			} finally {
+				pendingHook.resolve(undefined);
+			}
+		},
+	);
+
+	it("an openai-responses request with no root opens no response chain", async () => {
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const model = rootlessModel("openai-responses", "rootless-probe");
+		const result = await streamOpenAIResponses(
+			model,
+			{ messages: [{ role: "user", content: "hi", timestamp: 0 }] },
+			{ apiKey: placeholderKey, providerSessionState, sessionId: "rootless-session", statefulResponses: true },
+		).result();
+		expect({
+			error: result.errorMessage,
+			chains: getOpenAIResponsesProviderSessionState(model, providerSessionState)?.chains.size,
+		}).toEqual({ error: "OpenAI request setup did not resolve a base URL", chains: 0 });
+	});
+
+	it("an openai-responses request with no root leaves the caller's explicit-cache input as it was", async () => {
+		const input = [
+			{ type: "message", role: "user", content: [{ type: "input_text", text: "first" }] },
+			{ type: "message", role: "user", content: [{ type: "input_text", text: "second" }] },
+		];
+		const before = JSON.stringify(input);
+		const result = await streamOpenAIResponses(
+			rootlessModel("openai-responses", "rootless-probe", { supportsPromptCacheBreakpoints: true }),
+			{ messages: [{ role: "user", content: "hi", timestamp: 0 }] },
+			{ apiKey: placeholderKey, promptCache: { mode: "explicit" }, extraBody: { input } },
+		).result();
+		expect({ error: result.errorMessage, input: JSON.stringify(input) }).toEqual({
+			error: "OpenAI request setup did not resolve a base URL",
+			input: before,
 		});
 	});
 

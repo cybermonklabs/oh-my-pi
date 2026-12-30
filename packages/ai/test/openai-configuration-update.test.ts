@@ -364,4 +364,53 @@ describe("openai-responses configuration_update", () => {
 			expect(response.stopReason).toBe("stop");
 		}
 	});
+
+	it("keeps every session's effort baseline when a request with no root is refused", async () => {
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const bodies: RequestBody[] = [];
+		const fetch: FetchImpl = async (_input, init) => {
+			bodies.push(JSON.parse(String(init?.body)) as RequestBody);
+			return sse(`resp_${bodies.length}`);
+		};
+		const rooted = buildModel({ ...model, ...proxy } as ModelSpec<"openai-responses">);
+		const run = (
+			target: Model<"openai-responses">,
+			sessionId: string,
+			context: Context,
+			reasoning: "low" | "high",
+			onPayload?: () => void,
+		) =>
+			streamOpenAIResponses(target, context, {
+				apiKey: "test-key",
+				fetch,
+				providerSessionState,
+				sessionId,
+				reasoning,
+				onPayload,
+			}).result();
+		const firstUser = { role: "user" as const, content: "first", timestamp: 1 };
+		// The provider keeps 16 sessions' baselines, and `session-0` is the oldest of them.
+		const firstResponse = await run(rooted, "session-0", { messages: [firstUser] }, "low");
+		for (let i = 1; i < 16; i++) await run(rooted, `session-${i}`, { messages: [firstUser] }, "low");
+		// The refused request is not built, so its hook is not called and it plans no effort.
+		let offered = 0;
+		const refused = await run({ ...rooted, baseUrl: "" }, "rootless", { messages: [firstUser] }, "low", () => {
+			offered++;
+		});
+		await run(
+			rooted,
+			"session-0",
+			{ messages: [firstUser, firstResponse, { role: "user", content: "second", timestamp: 2 }] },
+			"high",
+		);
+
+		// `session-0` still has its baseline, so its new effort goes as a `configuration_update`.
+		expect({ offered, error: refused.errorMessage, sent: bodies.length, effort: requestEffort(bodies[16]) }).toEqual({
+			offered: 0,
+			error: "OpenAI request setup did not resolve a base URL",
+			sent: 17,
+			effort: "low",
+		});
+		expectUpdate(bodies[16]!, "high");
+	});
 });

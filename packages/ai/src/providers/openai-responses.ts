@@ -783,15 +783,18 @@ const streamOpenAIResponsesOnce = (
 				options?.providerSessionState,
 			));
 			// A model with no root of its own takes OpenAI's. One whose root is set but blank resolved
-			// to nothing here, after every provider-specific rule: a request on it would be relative, so it
-			// opens no transport. The payload needs no root, so it is still built and offered to
-			// `onPayload` before the request is refused.
-			const rootless = baseUrl !== undefined && !baseUrl.trim();
+			// to nothing here, after every provider-specific rule: a request on it would be relative. It is
+			// refused before its payload is built, as Chat Completions refuses before `onPayload`, so it
+			// touches no chain, effort baseline, caller-owned input or hook.
+			if (baseUrl !== undefined && !baseUrl.trim()) {
+				throw new AIError.ConfigurationError("OpenAI request setup did not resolve a base URL");
+			}
 			const resolvedBaseUrl = (baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
 			const requestUrl = `${resolvedBaseUrl}/responses`;
 			let transportSessions = providerSessionState?.transports;
-			attemptContext.mode ??=
-				!rootless && resolveResponsesWebSocketPreference(model, options?.preferWebsockets) ? "websocket" : "sse";
+			attemptContext.mode ??= resolveResponsesWebSocketPreference(model, options?.preferWebsockets)
+				? "websocket"
+				: "sse";
 			const idleTimeoutMs =
 				options?.streamIdleTimeoutMs ?? getOpenAIStreamIdleTimeoutMs(model.compat.streamIdleTimeoutMs);
 			const firstEventTimeoutMs =
@@ -1015,7 +1018,6 @@ const streamOpenAIResponsesOnce = (
 				};
 			};
 			let { builtParams, chained } = await prepareRequest();
-			if (rootless) throw new AIError.ConfigurationError("OpenAI request setup did not resolve a base URL");
 			let activeParams = builtParams.params;
 			let activeTrailingScaffoldingItems = builtParams.trailingScaffoldingItems;
 			let activePrefix = builtParams.appendOnlyPrefix;
