@@ -290,6 +290,85 @@ describe("print mode async-result wake", () => {
 	});
 });
 
+/** A session whose dispose says each of `lines` to the session manager's wait-notice subscribers. */
+function sessionSayingAtDispose(lines: readonly string[]) {
+	const listeners = new Set<(line: string) => void>();
+	let last: AssistantMessage | undefined;
+	const session = {
+		extensionRunner: undefined,
+		subscribe: () => () => {},
+		settings: Settings.isolated(),
+		isDisposed: false,
+		sessionManager: {
+			buildSessionContext: () => ({ messages: [] }),
+			getEntries: () => [],
+			getCwd: () => process.cwd(),
+			onPersistenceError: () => () => {},
+			onPersistenceNotice: () => () => {},
+			onWaitNotice: (listener: (line: string) => void) => {
+				listeners.add(listener);
+				return () => {
+					listeners.delete(listener);
+				};
+			},
+		},
+		disableStopTimeTodoReminders: () => {},
+		prepareForHeadlessAdvisorDrain: () => {},
+		waitForAdvisorCatchup: async () => true,
+		setTextOutputCommitted: () => {},
+		hasPendingAsyncWork: () => false,
+		settleAsyncWork: async () => {},
+		getLastAssistantMessage: () => last,
+		waitForIdle: async () => {},
+		prompt: async () => {
+			last = assistant("started");
+		},
+		dispose: async () => {
+			for (const listener of listeners) for (const line of lines) listener(line);
+		},
+	};
+	return { session: session as unknown as AgentSession };
+}
+
+/**
+ * A full stderr pipe: the write of the chunk that holds `fullAt` returns false, and `drain` comes on a later
+ * macrotask. Returns every chunk written, in order.
+ */
+function backpressuredStderr(fullAt: string): string[] {
+	const chunks: string[] = [];
+	let full = false;
+	vi.spyOn(process.stderr, "write").mockImplementation(((chunk: unknown) => {
+		chunks.push(String(chunk));
+		if (full || !String(chunk).includes(fullAt)) return true;
+		full = true;
+		setImmediate(() => process.stderr.emit("drain"));
+		return false;
+	}) as never);
+	return chunks;
+}
+
+describe("print mode wait lines on a full stderr", () => {
+	const first = "waiting for this session's writes on /sessions/a.jsonl (3s; 1 path still holds a write)";
+	const second = "still waiting for this session's writes on /sessions/a.jsonl (6s; 1 path still holds a write)";
+
+	test("every wait line queued behind a full stderr is on stderr when the run returns", async () => {
+		const { lines } = captureStdout();
+		const stderr = backpressuredStderr(first);
+		const { session } = sessionSayingAtDispose([first, second]);
+
+		const code = await runPrintMode(session, { mode: "text", messages: ["go"] });
+		const atReturn = stderr.slice();
+
+		expect(code).toBe(0);
+		// The second line waits for `drain` behind the first: only a run that waits for its stderr queue has written it.
+		expect(atReturn.filter(chunk => chunk.includes("for this session's writes"))).toEqual([
+			`Warning: session ${first}\n`,
+			`Warning: session ${second}\n`,
+		]);
+		expect(lines.join("")).toBe("started\n");
+	});
+});
+
 /** A real AgentSession and AsyncJobManager: the first turn starts a background job and answers STARTED. */
 describe("print mode async-result wake with a real session", () => {
 	const authStorages: AuthStorage[] = [];
