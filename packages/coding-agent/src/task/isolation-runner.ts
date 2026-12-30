@@ -533,6 +533,13 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		...opts.buildFailureResult(new AgentIdOwnedError(opts.agentId)),
 		isolated: true,
 	});
+	/** Cancelled while it waited for an earlier generation's release of the id: the workspace never opened. */
+	const cancelledBeforeStart = (): SingleResult => ({
+		...opts.buildFailureResult(new Error("Cancelled before start")),
+		aborted: true,
+		abortReason: "Cancelled before start",
+		isolated: true,
+	});
 	const releaseBase = (): Promise<void> => {
 		baseReleasePromise ??= opts.baseOptions.onRelease?.() ?? Promise.resolve();
 		return baseReleasePromise;
@@ -635,7 +642,14 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		const registry = AgentRegistry.global();
 		reservation = registry.reserveLaunch(opts.agentId);
 		if (reservation === undefined) return refusal();
-		if (!(await freeAgentIdForSpawn(registry, opts.agentId))) return refusal();
+		let free: boolean;
+		try {
+			free = await freeAgentIdForSpawn(registry, opts.agentId, opts.baseOptions.signal);
+		} catch (error) {
+			if (opts.baseOptions.signal?.aborted) return cancelledBeforeStart();
+			throw error;
+		}
+		if (!free) return refusal();
 		workspace = await opts.openWorkspace(opts.context.repoRoot, opts.agentId);
 		const isolationDir = workspace.dir;
 		const runChanges = await trackChanges(workspace, opts.context.repoRoot);

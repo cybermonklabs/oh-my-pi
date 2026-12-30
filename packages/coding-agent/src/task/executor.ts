@@ -4701,7 +4701,8 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				throw new AgentIdOwnedError(id);
 			}
 			if (options.launchReservation === undefined) heldReservation = { registry, token: reservation };
-			if (!(await freeAgentIdForSpawn(registry, id))) {
+			// Cancelling ends a wait for an earlier generation's release of the id as it ends any other step here.
+			if (!(await awaitAbortable(freeAgentIdForSpawn(registry, id, abortSignal)))) {
 				refused = true;
 				throw new AgentIdOwnedError(id);
 			}

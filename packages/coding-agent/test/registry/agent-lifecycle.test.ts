@@ -266,6 +266,74 @@ describe("AgentLifecycleManager", () => {
 		expect(registry.get("Cold-Sub")?.session).toBe(revived.session);
 	});
 
+	it("reclaimDeadCorpse leaves a parked ref alone while a release of it is in flight", async () => {
+		// If this regresses, a fresh spawn reclaims the ref a release still owns (the release dropped the adoption
+		// before it captures what the agent holds) and opens its workspace where that release captures and deletes.
+		const holdHook = () => {
+			const started = Promise.withResolvers<void>();
+			const allow = Promise.withResolvers<void>();
+			const onRelease = async () => {
+				started.resolve();
+				await allow.promise;
+			};
+			return { started, allow, onRelease };
+		};
+
+		// A release already in flight when the reclaim starts.
+		const atEntry = registry.register({
+			id: "Releasing-Sub",
+			displayName: "task",
+			kind: "sub",
+			session: null,
+			sessionFile: "/tmp/Releasing-Sub.jsonl",
+			status: "parked",
+		});
+		const first = holdHook();
+		lifecycle.adopt("Releasing-Sub", { idleTtlMs: 0, onRelease: first.onRelease }, atEntry);
+		const firstRelease = lifecycle.release("Releasing-Sub", atEntry);
+		await first.started.promise;
+		const reclaimedAtEntry = await lifecycle.reclaimDeadCorpse("Releasing-Sub", atEntry);
+		first.allow.resolve();
+		expect(await firstRelease).toBe(true);
+
+		// A release that starts while the reclaim awaits its persisted-reviver probe.
+		const duringProbe = registry.register({
+			id: "Probed-Sub",
+			displayName: "task",
+			kind: "sub",
+			session: null,
+			sessionFile: "/tmp/Probed-Sub.jsonl",
+			status: "parked",
+		});
+		const probeEntered = Promise.withResolvers<void>();
+		const probeGate = Promise.withResolvers<void>();
+		lifecycle.setPersistedSubagentReviverFactory(
+			async () => {
+				probeEntered.resolve();
+				await probeGate.promise;
+				return undefined;
+			},
+			() => 0,
+		);
+		const reclaim = lifecycle.reclaimDeadCorpse("Probed-Sub", duringProbe);
+		await probeEntered.promise;
+		const second = holdHook();
+		lifecycle.adopt("Probed-Sub", { idleTtlMs: 0, onRelease: second.onRelease }, duringProbe);
+		const secondRelease = lifecycle.release("Probed-Sub", duringProbe);
+		await second.started.promise;
+		probeGate.resolve();
+		const reclaimedAfterProbe = await reclaim;
+		const heldThroughRelease = registry.get("Probed-Sub") === duringProbe;
+		second.allow.resolve();
+		expect(await secondRelease).toBe(true);
+
+		expect({ reclaimedAtEntry, reclaimedAfterProbe, heldThroughRelease }).toEqual({
+			reclaimedAtEntry: false,
+			reclaimedAfterProbe: false,
+			heldThroughRelease: true,
+		});
+	});
+
 	it("concurrent ensureLive calls during a slow revive coalesce into one reviver run", async () => {
 		const gate = deferred();
 		const revived = makeSessionStub();
@@ -461,6 +529,75 @@ describe("AgentLifecycleManager", () => {
 		await lifecycle.release("Owned-Sub");
 
 		expect(releaseResource).toHaveBeenCalledTimes(1);
+	});
+
+	it("runs an adopted agent's release hook when the registry removes its ref without a release", async () => {
+		// An SDK host that disposes a child itself unregisters it (`unregisterUnlessParked`). The adoption goes with
+		// the ref, so no release can run the hook afterwards: a retained isolation worktree it holds, with the work
+		// done in it since the run ended, would stay uncaptured for the life of the process.
+		const releaseResource = vi.fn(async () => {});
+		const ref = registerIdleSub("Removed-Sub", null);
+		lifecycle.adopt("Removed-Sub", { idleTtlMs: 0, onRelease: releaseResource }, ref);
+
+		expect(registry.unregister("Removed-Sub", ref)).toBe(true);
+
+		expect(lifecycle.has("Removed-Sub")).toBe(false);
+		expect(releaseResource).toHaveBeenCalledTimes(1);
+		// A later release finds nothing to release and runs nothing again.
+		expect(await lifecycle.release("Removed-Sub")).toBe(false);
+		expect(releaseResource).toHaveBeenCalledTimes(1);
+	});
+
+	it("runs the release hook once when the released session's dispose unregisters the agent", async () => {
+		// The release drops the adoption before it disposes the session, so the removal its dispose causes finds
+		// no adoption left and leaves the hook to the release.
+		const releaseResource = vi.fn(async () => {});
+		const stub = makeSessionStub(async () => {
+			registry.unregister("Self-Unregistering-Sub");
+		});
+		const ref = registerIdleSub("Self-Unregistering-Sub", stub.session);
+		lifecycle.adopt("Self-Unregistering-Sub", { idleTtlMs: 0, onRelease: releaseResource }, ref);
+
+		expect(await lifecycle.release("Self-Unregistering-Sub")).toBe(true);
+
+		expect(stub.disposeCalls()).toBe(1);
+		expect(releaseResource).toHaveBeenCalledTimes(1);
+	});
+
+	it("runs a removed agent's release hook only once its park has disposed the session", async () => {
+		// A park detaches the session and marks the agent parked before it disposes it. A removal then (a host's
+		// unregister) must not release what that dispose still writes.
+		const events: string[] = [];
+		const disposing = Promise.withResolvers<void>();
+		const finishDispose = Promise.withResolvers<void>();
+		const stub = makeSessionStub(async () => {
+			disposing.resolve();
+			await finishDispose.promise;
+			events.push("disposed");
+		});
+		const hookRan = Promise.withResolvers<void>();
+		const ref = registerIdleSub("Removed-While-Parking", stub.session);
+		lifecycle.adopt(
+			"Removed-While-Parking",
+			{
+				idleTtlMs: 0,
+				onRelease: async () => {
+					events.push("hook");
+					hookRan.resolve();
+				},
+			},
+			ref,
+		);
+
+		const parking = lifecycle.park("Removed-While-Parking");
+		await disposing.promise;
+		expect(registry.unregister("Removed-While-Parking", ref)).toBe(true);
+		expect(events).toEqual([]);
+
+		finishDispose.resolve();
+		await parking;
+		await hookRan.promise;
+		expect(events).toEqual(["disposed", "hook"]);
 	});
 
 	it("keeps the release hook when a dead thread's warm reviver is dropped, through cold revival", async () => {
