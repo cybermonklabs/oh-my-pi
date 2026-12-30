@@ -70,6 +70,7 @@
 - `pi.sendMessage` returns a promise again that settles with the delivery and rejects when the send fails, so an extension can tell a message that did not arrive.
 - A message that an extension sends as `aside`, or that waited for a session change, is no longer stored twice when its turn is stopped while another run still ends.
 - A visible message of the user that an extension sends with a turn of its own, such as a skill prompt, goes to a run that starts while that turn is prepared; before, it was lost.
+- Opening a session in PostgreSQL, MySQL or Redis no longer waits for the queued writes of every other session of the store, and no longer fails with another session's write error or keeps that error from the session it belongs to.
 - A provider's refusal that is also an account-policy denial goes on to the next model of `retry.fallbackChains` instead of ending the turn.
 - The terminal no longer freezes while omp checks for leftover background processes when the agent finishes a turn, at session end, or before a project move. On a busy host, one check held the interface for more than 20 seconds.
 - A side request (`/btw`, or an extension's `ctx.runEphemeralTurn`) that is still being prepared when its session closes is refused instead of going out with the secrets it should hide, and a session used again after its close still masks them.

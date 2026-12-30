@@ -369,6 +369,45 @@ describe("IndexedSessionStorage.drain of one path", () => {
 		expect(backend.files.get(other)).toBe("other\nother, held\n");
 	});
 
+	it("an open returns while another session of the store has an append on the wire", async () => {
+		// If this regresses, a subagent opens only once no session of the store has a write in flight.
+		const { backend, storage } = await indexedStore();
+		const other = "/sessions/other.jsonl";
+		await storage.writeTextAtomic(other, "other\n");
+		backend.held = other;
+		storage.openWriter(other).appendSync?.("other, held\n");
+		await until(() => backend.holding > 0, "the other session's append reaching the backend");
+		let opened: SessionManager | undefined;
+		const opening = SessionManager.open("/sessions/parent/Child.jsonl", undefined, storage, {
+			initialCwd: "/cwd",
+		}).then(manager => {
+			opened = manager;
+		});
+		try {
+			await until(() => opened !== undefined, "the open while another session's append is on the wire");
+		} finally {
+			backend.release();
+			await opening;
+		}
+		await opened?.close();
+	});
+
+	it("an open leaves another session's failed write to that session's drain", async () => {
+		const { backend, storage } = await indexedStore();
+		const other = "/sessions/other.jsonl";
+		await storage.writeTextAtomic(other, "other\n");
+		backend.failing = other;
+		storage.openWriter(other).appendSync?.("other, refused\n");
+		await until(() => backend.refused > 0, "the store refusing the other session's append");
+		await storage.writeTextAtomic("/sessions/third.jsonl", "third\n");
+
+		const opened = await SessionManager.open("/sessions/parent/Child.jsonl", undefined, storage, {
+			initialCwd: "/cwd",
+		});
+		await expect(storage.drain(other)).rejects.toThrow(`the store refused a write to ${other}`);
+		await opened.close();
+	});
+
 	it("a switch returns while another session of the store has an append on the wire", async () => {
 		// If this regresses, a session switch waits for every path of the store before it returns, so a switch on a busy
 		// store waits on writes that are not its own.

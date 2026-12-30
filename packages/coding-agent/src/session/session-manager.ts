@@ -7805,7 +7805,10 @@ export class SessionManager {
 			if (loadFailure) throw loadFailure;
 			try {
 				await this.#drainAndCloseWriter();
-				await this.#storage.drain(this.#sessionFile);
+				// A manager without a file has written nothing; a drain without a path would wait for every session of the
+				// store, and take their failures from them.
+				const own = this.#closingPath();
+				if (own !== undefined) await this.#storage.drain(own);
 			} catch (error) {
 				if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
 				if (!this.#queuedConflictRecovery) {
