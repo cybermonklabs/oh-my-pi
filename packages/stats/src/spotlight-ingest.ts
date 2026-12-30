@@ -24,13 +24,9 @@ import {
 	spillUrl,
 	spillUrlIds,
 } from "@oh-my-pi/pi-utils";
-<<<<<<< HEAD
+import { argumentTokens, callTarget } from "./spotlight-arguments";
 import { patchInputDialect, patchInputPaths } from "@oh-my-pi/pi-utils/edit-input-paths";
 import { visitSloppyHistory } from "./sloppy-history";
-||||||| 571236a1085b
-=======
-import { argumentTokens, callTarget } from "./spotlight-arguments";
->>>>>>> 899836acd5f0
 
 /**
  * Whether a custom entry marks its session as a Spotlight experiment session: pi's `spotlight:session` entry, which

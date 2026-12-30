@@ -250,16 +250,8 @@ const EntryRow = memo(function EntryRow({ entry, results, active, host }: EntryR
 			return (
 				<Row kind="custom" gutter="" title={entry.timestamp}>
 					<div className="tr-custom">
-<<<<<<< HEAD
 						<span className="tr-chip">{compaction ?? entry.customType}</span>
-						<MsgContent content={entry.content} />
-||||||| 571236a1085b
-						<span className="tr-chip">{entry.customType}</span>
-						<MsgContent content={entry.content} />
-=======
-						<span className="tr-chip">{entry.customType}</span>
 						<MsgContent content={content} />
->>>>>>> 899836acd5f0
 					</div>
 				</Row>
 			);

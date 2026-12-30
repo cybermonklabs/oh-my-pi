@@ -193,35 +193,17 @@ function appendWriteLog(logPath: string, data: string): void {
 }
 
 /**
-<<<<<<< HEAD
- * An {@link OutputSink} over a tty stream; `flush` waits for a pending drain. On a TTY (a Windows
- * console included) writes queue and go out as asynchronous fd writes of up to 64 KiB, so a slow or
- * stalled terminal never blocks the event loop; elsewhere they go straight to the stream.
-||||||| 571236a1085b
- * An {@link OutputSink} over a tty stream; `flush` waits for a pending drain. On a POSIX TTY writes
- * queue and go out as asynchronous fd writes of up to 64 KiB, so a slow terminal never blocks the
- * event loop; elsewhere they go straight to the stream.
-=======
  * An {@link OutputSink} over a tty stream; `flush` waits for a pending drain. POSIX terminals
  * use a private nonblocking descriptor and timer-driven writes of up to 64 KiB. No write is
  * owned by an async callback, so exit can synchronously drain without needing the event loop.
->>>>>>> 899836acd5f0
  */
 export function streamSink(stream: TtyStream = process.stdout, options: StreamSinkOptions = {}): StreamSink {
 	const { conpty, logPath, onError } = options;
-<<<<<<< HEAD
-	let useAsyncFd = stream.isTTY === true && typeof stream.fd === "number";
-	const fd = stream.fd ?? -1;
-||||||| 571236a1085b
-	let useAsyncFd = process.platform !== "win32" && stream.isTTY === true && typeof stream.fd === "number";
-	const fd = stream.fd ?? -1;
-=======
 	const useFd = process.platform !== "win32" && stream.isTTY === true && typeof stream.fd === "number";
 	const sourceFd = stream.fd ?? -1;
 	const reopenFd = useFd && tty.isatty(sourceFd);
 	let privateFd: number | undefined;
 	let dead = false;
->>>>>>> 899836acd5f0
 
 	const close = (): void => {
 		if (privateFd === undefined) return;

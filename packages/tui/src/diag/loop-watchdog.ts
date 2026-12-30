@@ -37,15 +37,12 @@ interface LoopWatchdogTimer {
  */
 const CPU_BUSY_RATIO = 0.01;
 
-<<<<<<< HEAD
 // Bound the healthy CPU history included in a late tick's cpuMs. Extra
 // pre-stall CPU can only favor reporting a block, never hide one as sleep.
 const CPU_WINDOW_MS = 1000;
-||||||| 571236a1085b
-=======
+
 /** A late tick logged even inside a run of late ticks: a block long enough that a person notices it. */
 const LONG_BLOCK_MS = 1_000;
->>>>>>> 899836acd5f0
 
 /**
  * Always-on event-loop lag probe. Each tick is scheduled `intervalMs` ahead,

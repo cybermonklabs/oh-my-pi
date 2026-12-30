@@ -64,7 +64,6 @@ it("renders both host strings and guest text blocks as user Markdown", () => {
 	expect(countElements(html, ".tr-row--user .tr-md strong")).toBe(1);
 });
 
-<<<<<<< HEAD
 it("recomputes visible compaction titles from recorded metadata without displaying hidden custom messages", () => {
 	const base = { parentId: null, timestamp: TIMESTAMP };
 	const compact = {
@@ -115,8 +114,8 @@ it("recomputes visible compaction titles from recorded metadata without displayi
 	expect(html).not.toContain("Old idle marker");
 	expect(html).not.toContain("Secret handoff");
 	expect(countElements(html, ".tr-divider")).toBe(4);
-||||||| 571236a1085b
-=======
+});
+
 it("shows home directories as ~ in late-diagnostics messages without changing them or other messages", () => {
 	const report = [
 		"Late LSP diagnostics arrived after the edit returned:",
@@ -137,7 +136,6 @@ it("shows home directories as ~ in late-diagnostics messages without changing th
 	expect(html).not.toContain("not found for /home/alice");
 	// The stored message, which the model also reads, keeps its paths.
 	expect(block.text).toBe(report);
->>>>>>> 899836acd5f0
 });
 
 it("follows the tail when live, but preserves manual scroll until the next reconnect", () => {

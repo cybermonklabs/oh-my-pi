@@ -740,16 +740,12 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	#quiesce(): void {
 		this.#started = false;
-<<<<<<< HEAD
 		this.#stopMacAppearanceFallback();
-||||||| 571236a1085b
-=======
 		this.#audienceEpoch++;
 		this.#audience = undefined;
 		this.#audienceProbedAtMs = Number.NEGATIVE_INFINITY;
 		this.#audienceProbeIntervalMs = AUDIENCE_PROBE_MIN_INTERVAL_MS;
 		this.#audienceProbeInFlight = false;
->>>>>>> 899836acd5f0
 		for (const cancel of this.#cancels) cancel();
 		this.#cancels.clear();
 		this.#schemeDebounce = null;
@@ -1039,14 +1035,6 @@ export class ProcessTerminalInput implements TerminalInput {
 	readonly #onError = (): void => this.#disconnected("stdin failed");
 
 	readonly #onData = (chunk: Buffer | string): void => {
-<<<<<<< HEAD
-		this.#rearmPasteOnInput = !this.#drain && this.#rearmPaste && !this.#decoder.inPaste;
-		this.#drain?.activity();
-||||||| 571236a1085b
-		// Recover a mode the host reset before the user's next paste (not mid-paste: one write per read).
-		if (this.#drain) this.#drain.activity();
-		else if (this.#rearmPaste && !this.#decoder.inPaste) this.#port.write("\x1b[?2004h");
-=======
 		// Every non-empty read reopens the audience question, terminal reports
 		// included. A report does not prove a client (a detached multiplexer
 		// answers some queries itself), so a pane fed reports keeps the full rate;
@@ -1061,10 +1049,8 @@ export class ProcessTerminalInput implements TerminalInput {
 				if (this.#unmarked) this.#unmarked.restored = true;
 			}
 		}
-		// Recover a mode the host reset before the user's next paste (not mid-paste: one write per read).
-		if (this.#drain) this.#drain.activity();
-		else if (this.#rearmPaste && !this.#decoder.inPaste) this.#port.write("\x1b[?2004h");
->>>>>>> 899836acd5f0
+		this.#rearmPasteOnInput = !this.#drain && this.#rearmPaste && !this.#decoder.inPaste;
+		this.#drain?.activity();
 		this.#decoder.process(chunk);
 	};
 
@@ -1126,7 +1112,6 @@ export class ProcessTerminalInput implements TerminalInput {
 		for (const listener of this.#resizeListeners) listener(size.columns, size.rows);
 	}
 
-<<<<<<< HEAD
 	#readCellAspect(): Promise<void> {
 		const read = ++this.#cellAspectRead;
 		return this.#readWindowsTerminalCell(this.#env, this.#platform).then(
@@ -1149,8 +1134,8 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#releaseCellAspectWait = release;
 		void this.#readCellAspect().finally(release);
 		return promise;
-||||||| 571236a1085b
-=======
+	}
+
 	/**
 	 * Schedule the end of a wait for input. Input that came in time goes first: what waits in the decoder for its
 	 * turn, and what a blocked loop (this timer is late) has not read yet, which gets one more read.
@@ -1166,7 +1151,6 @@ export class ProcessTerminalInput implements TerminalInput {
 		};
 		let cancel = this.#schedule(ms, end);
 		return () => cancel();
->>>>>>> 899836acd5f0
 	}
 
 	#schedule(ms: number, fn: () => void): () => void {
@@ -1190,7 +1174,6 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	#onInput(event: InputEvent): void {
 		if (!this.#started) return;
-<<<<<<< HEAD
 		// Recover a reset before the next paste, but never write in response to focus loss or a reply.
 		if (
 			this.#rearmPasteOnInput &&
@@ -1199,8 +1182,6 @@ export class ProcessTerminalInput implements TerminalInput {
 			this.#rearmPasteOnInput = false;
 			this.#port.write("\x1b[?2004h");
 		}
-||||||| 571236a1085b
-=======
 		if (this.#unmarked && this.#takeUnmarked(this.#unmarked, event)) return;
 		this.#deliver(event);
 	}
@@ -1261,7 +1242,6 @@ export class ProcessTerminalInput implements TerminalInput {
 	}
 
 	#deliver(event: InputEvent): void {
->>>>>>> 899836acd5f0
 		if (event.type === "tsp" && event.verb === "r" && !this.#capabilities.tsp) {
 			try {
 				const reply = JSON.parse(event.body) as { r?: unknown };
@@ -1482,7 +1462,6 @@ export class ProcessTerminalInput implements TerminalInput {
 		});
 	}
 
-<<<<<<< HEAD
 	/**
 	 * macOS terminals without Mode 2031 notifications (Terminal.app) cannot
 	 * tell us the system appearance changed. Watch the native notification and
@@ -1549,12 +1528,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		}
 	}
 
-	#queryBackground(): Promise<void> {
-||||||| 571236a1085b
-	#queryBackground(): Promise<void> {
-=======
 	#queryBackground(refreshCache = false): Promise<void> {
->>>>>>> 899836acd5f0
 		if (!this.#started || !this.#backgroundTrusted) return Promise.resolve();
 		if (this.#backgroundQuery) {
 			this.#backgroundQueued = true;

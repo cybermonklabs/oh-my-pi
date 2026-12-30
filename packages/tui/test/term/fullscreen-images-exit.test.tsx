@@ -1,15 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { describe, expect, it } from "bun:test";
-<<<<<<< HEAD
 import { decodeSixelToPng, rasterizeSvg } from "@oh-my-pi/pi-natives";
-import { signal } from "@oh-my-pi/pi-tui";
-||||||| 571236a1085b
-import { decodeSixelToPng } from "@oh-my-pi/pi-natives";
-import { signal } from "@oh-my-pi/pi-tui";
-=======
-import { decodeSixelToPng } from "@oh-my-pi/pi-natives";
 import { EXIT_FLUSH_MAX_ROWS, settle, signal } from "@oh-my-pi/pi-tui";
->>>>>>> 899836acd5f0
 import { emergencyTerminalRestore } from "@oh-my-pi/pi-tui/driver/session";
 import { KITTY_PLACEHOLDER } from "@oh-my-pi/pi-tui/driver/images/kitty";
 import { DEFAULT_IMAGE_BUDGET } from "@oh-my-pi/pi-tui/driver/images/store";

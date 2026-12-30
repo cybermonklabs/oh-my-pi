@@ -499,19 +499,25 @@ export function createTerminalDriver(
 	};
 	// Bound the output wait independently of the input fence: a slow but moving queue
 	// may take longer to deliver the query than the terminal has to answer it.
-	const flushForHandoff = async (): Promise<void> => {
-		let flushed = false;
+	// `output.flushed` turns true once every queued byte went out.
+	const flushForHandoff = async (emergency: boolean, output: { flushed: boolean }): Promise<void> => {
 		const pending = sink.flush().then(() => {
-			flushed = true;
+			output.flushed = true;
 			pendingNativeClose = "";
 			writer.clearPendingRestore();
 		});
+		// A crash hand-back keeps every accepted byte: it drains them synchronously once the fence had its
+		// turn (see handBack). After a handoff settle gave up, the restores queued behind its drop must not go.
+		if (emergency || handoffStalled) {
+			void pending.catch(() => {});
+			return;
+		}
 		if (stream) {
 			let lastPending = stream.pending();
 			let lastProgressAt = performance.now();
-			while (!flushed && !restoredNow) {
+			while (!output.flushed && !restoredNow && !dead) {
 				await waitBounded(200, pending);
-				if (flushed || restoredNow) break;
+				if (output.flushed || restoredNow) break;
 				const currentPending = stream.pending();
 				if (currentPending < lastPending) {
 					lastPending = currentPending;
@@ -523,10 +529,10 @@ export function createTerminalDriver(
 		} else {
 			await waitBounded(1000, pending);
 		}
-		if (flushed || restoredNow || !stream) return;
+		if (output.flushed || restoredNow || dead || !stream) return;
 		// Dropping the queue resolves its drain callbacks, which would forget the undelivered close.
 		const nativeClose = pendingNativeClose;
-		const outcome = stream.dropQueued ? stream.dropQueued() : stream.syncWrites?.("drop");
+		const outcome = dropBacklog();
 		if (outcome === "dropped" || outcome === "in-flight") {
 			reemitPostStopRestore(outcome === "in-flight", nativeClose);
 		}
@@ -539,125 +545,19 @@ export function createTerminalDriver(
 			stopWriter(emergency);
 		} finally {
 			try {
-<<<<<<< HEAD
-				if (terminal.drainInput) {
-					let flushing: Promise<void> | undefined;
-||||||| 571236a1085b
-				if (terminal.drainInput) {
-					let flushed = false;
-					let flushPromise: Promise<void> | undefined;
-					const flush = (): Promise<void> => {
-						const pending = sink.flush();
-						flushPromise = pending;
-						void pending.then(
-							() => {
-								flushed = true;
-								pendingNativeClose = "";
-								writer.clearPendingRestore();
-							},
-							() => {},
-						);
-						return pending;
-					};
-=======
 				if (!dead && terminal.drainInput) {
-					let flushed = false;
-					let flushPromise: Promise<void> | undefined;
-					const flush = (): Promise<void> => {
-						const pending = sink.flush();
-						flushPromise = pending;
-						void pending.then(
-							() => {
-								flushed = true;
-								pendingNativeClose = "";
-								writer.clearPendingRestore();
-							},
-							() => {},
-						);
-						return pending;
-					};
->>>>>>> 899836acd5f0
+					const output = { flushed: false };
+					let flushing: Promise<void> | undefined;
 					try {
-<<<<<<< HEAD
 						await terminal.drainInput(() => {
-							flushing = flushForHandoff();
+							flushing = flushForHandoff(emergency, output);
 							return flushing;
 						});
 						// An interrupted drain can finish before the output wait.
 						if (!restoredNow) await flushing;
-||||||| 571236a1085b
-						await terminal.drainInput(flush);
-						if (!flushed && !restoredNow) {
-							if (stream?.pending) {
-								let lastPending = stream.pending();
-								let lastProgressAt = performance.now();
-								while (!flushed && !restoredNow) {
-									await waitBounded(200, flushPromise);
-									if (flushed || restoredNow) break;
-									const currentPending = stream.pending();
-									if (currentPending < lastPending) {
-										lastPending = currentPending;
-										lastProgressAt = performance.now();
-									} else if (performance.now() - lastProgressAt >= 3000) {
-										break;
-									}
-								}
-							} else if (flushPromise) {
-								await waitBounded(1000, flushPromise);
-							}
-							if (!flushed && !restoredNow) {
-								// Dropping the queue resolves its drain callbacks, which would forget the undelivered close.
-								const nativeClose = pendingNativeClose;
-								const outcome = stream?.dropQueued ? stream.dropQueued() : stream?.syncWrites?.("drop");
-								if (outcome === "dropped" || outcome === "in-flight") {
-									reemitPostStopRestore(outcome === "in-flight", nativeClose);
-								}
-								// A kept tail still drains asynchronously; give it the same bounded wait.
-								if (outcome !== undefined && stream?.dropQueued) {
-									await waitBounded(250, sink.flush());
-								}
-							}
-						}
-=======
-						await terminal.drainInput(flush);
-						if (!flushed && !restoredNow && !dead && !handoffStalled) {
-							if (emergency) {
-								// A crash hand-back keeps every accepted byte: once the fence had its turn, the rest
-								// drains synchronously, as on any other exit.
-								driver.restoreNow();
-							} else {
-								if (stream?.pending) {
-									let lastPending = stream.pending();
-									let lastProgressAt = performance.now();
-									while (!flushed && !restoredNow && !dead) {
-										await waitBounded(200, flushPromise);
-										if (flushed || restoredNow) break;
-										const currentPending = stream.pending();
-										if (currentPending < lastPending) {
-											lastPending = currentPending;
-											lastProgressAt = performance.now();
-										} else if (performance.now() - lastProgressAt >= 3000) {
-											break;
-										}
-									}
-								} else if (flushPromise) {
-									await waitBounded(1000, flushPromise);
-								}
-								if (!flushed && !restoredNow && !dead) {
-									// Dropping the queue resolves its drain callbacks, which would forget the undelivered close.
-									const nativeClose = pendingNativeClose;
-									const outcome = dropBacklog();
-									if (outcome === "dropped" || outcome === "in-flight") {
-										reemitPostStopRestore(outcome === "in-flight", nativeClose);
-									}
-									// A kept tail still drains asynchronously; give it the same bounded wait.
-									if (outcome !== undefined && stream?.dropQueued) {
-										await waitBounded(250, sink.flush());
-									}
-								}
-							}
-						}
->>>>>>> 899836acd5f0
+						// A crash hand-back keeps every accepted byte: once the fence had its turn, the rest
+						// drains synchronously, as on any other exit.
+						if (emergency && !output.flushed && !restoredNow && !dead && !handoffStalled) driver.restoreNow();
 					} finally {
 						try {
 							release();
@@ -815,18 +715,13 @@ export function createTerminalDriver(
 		},
 		deferOutput: resume => deferOutput(resume, true),
 		present: (frame: FramePlan) => {
-<<<<<<< HEAD
-			if (!deferred) deferred = deferOutput(repaintAfterDrain, false);
-			if (!deferred) return writer.present(frame);
-||||||| 571236a1085b
-			if (!backlogged()) return writer.present(frame);
-=======
 			if (!running || settlingOutput || handoffStalled) return undefined;
 			// A disconnect's exit flush retires its capped batch without output: the terminal is gone, and the
 			// writer would hold the frame through a resize or anchor probe only to drop it when it stops.
 			if (dead) return frame.flush ? frame.history?.id : undefined;
-			if (forcePresent || !backlogged()) return writer.present(frame);
->>>>>>> 899836acd5f0
+			if (forcePresent) return writer.present(frame);
+			if (!deferred) deferred = deferOutput(repaintAfterDrain, false);
+			if (!deferred) return writer.present(frame);
 			// Skipped for the backlog; the last one is still written when the driver stops (a shutdown flush).
 			writer.hold(frame);
 			return undefined;

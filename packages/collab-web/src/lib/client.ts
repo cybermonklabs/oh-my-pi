@@ -35,12 +35,8 @@ import {
 	isIdleCompactionMarkerInfo,
 } from "../../../coding-agent/src/session/compaction/labels";
 import { importRoomKey } from "./codec";
-<<<<<<< HEAD
 import { compactionNotice } from "./compaction";
-||||||| 571236a1085b
-=======
 import { isShownEntry, repaintPatchedRows, type TranscriptLine } from "./entry-patch-rows";
->>>>>>> 899836acd5f0
 import { COLLAB_PROTO, encodeBase64Url, parseCollabLink } from "./link";
 import { CollabSocket } from "./socket";
 
@@ -485,8 +481,7 @@ export class GuestClient {
 				this.#phase = "live";
 				break;
 			}
-<<<<<<< HEAD
-			case "entry":
+			case "entry": {
 				if (this.#compactionRecord !== undefined) {
 					const entry = frame.entry;
 					if (entry.type === "compaction") this.#compactionRecord = entry;
@@ -499,11 +494,6 @@ export class GuestClient {
 						this.#compactionRecord = entry.details;
 					}
 				}
-||||||| 571236a1085b
-			case "entry":
-=======
-			case "entry": {
->>>>>>> 899836acd5f0
 				// The committed row supersedes the finished stream ghost, even when
 				// the row is buffered behind an in-flight snapshot.
 				if (this.#streamDone && frame.entry.type === "message" && frame.entry.message.role === "assistant") {

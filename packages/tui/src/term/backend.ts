@@ -575,15 +575,6 @@ export class TermBackend {
 	#frame: Timer | undefined;
 	#frameDueAtMs = 0;
 	#lastFrame = 0;
-<<<<<<< HEAD
-	/** Main nodes whose rows are in terminal history: always a prefix of `main` (the commit frontier). */
-	#committed = new Set<UiNode>();
-	/** The checked list and its first live index, valid until the driver acknowledges history. */
-||||||| 571236a1085b
-	/** Main nodes whose rows are in terminal history: always a prefix of `main` (the commit frontier). */
-	#committed = new Set<UiNode>();
-	/** The `main` list the frontier was last checked against. */
-=======
 	/**
 	 * Main nodes whose rows are in terminal history, with the rows each took there: always a prefix of
 	 * `main` (the commit frontier), in commit order.
@@ -591,8 +582,7 @@ export class TermBackend {
 	#committed = new Map<UiNode, number>();
 	/** The sum of {@link #committed}'s rows. */
 	#committedRows = 0;
-	/** The `main` list the frontier was last checked against. */
->>>>>>> 899836acd5f0
+	/** The checked list and its first live index, valid until the driver acknowledges history. */
 	#frontierChecked: readonly UiNode[] | undefined;
 	#frontierStart = 0;
 	#pending: PendingBatch | undefined;
@@ -675,6 +665,7 @@ export class TermBackend {
 						return images.rows(source, request);
 					},
 					cell: () => images.cell(),
+					rasterCell: () => images.rasterCell(),
 					...(images.pending ? { pending: () => images.pending!() } : {}),
 				}
 			: undefined;
@@ -1176,6 +1167,8 @@ export class TermBackend {
 		}
 		if (released.length === 0) return;
 		for (const node of released) this.#withContent.delete(node);
+		// The committed prefix shrank outside an acknowledgement: the next frame checks it again.
+		this.#frontierChecked = undefined;
 		cap.release(released);
 	}
 

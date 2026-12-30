@@ -339,12 +339,8 @@ type Renderer = Pick<
 	| "extendSelection"
 	| "suspend"
 	| "requestFrame"
-<<<<<<< HEAD
 	| "presentNow"
-||||||| 571236a1085b
-=======
 	| "renderAccepted"
->>>>>>> 899836acd5f0
 > & {
 	/** Stop rendering and release the renderer (not the driver). */
 	stop(flushHistory?: boolean): void;
@@ -513,12 +509,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			copySelection: () => false,
 			extendSelection: () => false,
 			requestFrame: () => {},
-<<<<<<< HEAD
 			presentNow: () => backend.flush(),
-||||||| 571236a1085b
-=======
 			renderAccepted: () => backend.accepted(),
->>>>>>> 899836acd5f0
 			async suspend(run) {
 				backend.stop(false);
 				await driver.stop();
@@ -606,12 +598,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			feature: () => false,
 			checkoutShown: () => false,
 			requestFrame: () => backend.requestRender(),
-<<<<<<< HEAD
 			presentNow: () => backend.presentPending(),
-||||||| 571236a1085b
-=======
 			renderAccepted: () => driver.renderAccepted(() => backend.renderNow()),
->>>>>>> 899836acd5f0
 			setMouse(tracking) {
 				mouse = tracking;
 				driver.setMouse(tracking, options.screen?.() === "fullscreen");
@@ -687,12 +675,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			}
 		},
 		requestFrame: () => renderer.requestFrame(),
-<<<<<<< HEAD
 		presentNow: () => renderer.presentNow(),
-||||||| 571236a1085b
-=======
 		renderAccepted: () => renderer.renderAccepted(),
->>>>>>> 899836acd5f0
 		onFrame(listener) {
 			frameListeners.add(listener);
 			return () => frameListeners.delete(listener);

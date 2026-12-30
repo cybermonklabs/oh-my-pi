@@ -543,6 +543,9 @@ export class FrameWriter {
 	 */
 	eraseScreen(): void {
 		if (!this.#started || !this.#inlineWritten) return;
+		// No fill chunk may draw over the erased screen.
+		this.#fill = undefined;
+		this.#refill = undefined;
 		const leaveAlt = this.#alt ? this.#leaveAlt() : "";
 		// Direct image placements are no cells: an erase leaves them on screen.
 		const images = this.#options.images?.takeCleared?.() ?? "";
@@ -702,13 +705,20 @@ export class FrameWriter {
 		const deferred =
 			!flushDeferred || (emergency && this.#alt && !this.#deferred?.flush) ? undefined : this.#deferred;
 		this.#deferred = undefined;
-		const fill = emergency ? undefined : this.#fill;
+		// A fill's unwritten history is held back like a deferred frame when the backlog could not drain.
+		const fill = emergency || !flushDeferred ? undefined : this.#fill;
 		this.#fill = undefined;
 		this.#refill = undefined;
 		const leaveAlt = this.#alt ? this.#leaveAlt() : "";
 		const pendingLeaveAlt = leaveAlt || this.#unflushedLeaveAlt;
-		if (deferred) this.#paintDeferred(deferred, leaveAlt, resizing);
-		let out = deferred ? "" : leaveAlt;
+		let lead = leaveAlt;
+		if (fill) {
+			// The history a fill still owes goes out now, in one write.
+			this.#writeChunk(fill, fill.queue.length, lead);
+			lead = "";
+		}
+		if (deferred) this.#paintDeferred(deferred, lead, resizing);
+		let out = deferred ? "" : lead;
 		const content = this.#shown.findLastIndex(row => row !== "");
 		const target = this.#topLo + content + 1;
 		const absolute =
@@ -721,34 +731,6 @@ export class FrameWriter {
 			placement,
 			idempotent: `${pendingLeaveAlt ? ALT_LEAVE : ""}${absolute}${AUTOWRAP_ON}${CURSOR_SHOW}`,
 		};
-<<<<<<< HEAD
-		let lead = leaveAlt;
-		if (fill) {
-			// The history a fill still owes goes out now, in one write.
-			this.#writeChunk(fill, fill.queue.length, lead);
-			lead = "";
-		}
-		if (deferred) {
-			// The cursor is where the viewport starts (an alternate-screen exit restores it there); a viewport
-			// still on screen is blanked first, so the frame streams down from its top.
-			let prefix = lead;
-			if (this.#stale) prefix += this.#preErase();
-			this.#stale = false;
-			this.#paintInline(deferred, prefix);
-		}
-		let out = deferred ? "" : lead;
-||||||| 571236a1085b
-		if (deferred) {
-			// The cursor is where the viewport starts (an alternate-screen exit restores it there); a viewport
-			// still on screen is blanked first, so the frame streams down from its top.
-			let prefix = leaveAlt;
-			if (this.#stale) prefix += this.#preErase();
-			this.#stale = false;
-			this.#paintInline(deferred, prefix);
-		}
-		let out = deferred ? "" : leaveAlt;
-=======
->>>>>>> 899836acd5f0
 		if (this.#partialShellLine) {
 			// Nothing took the normal-screen cursor. Even CR would move the next shell output.
 			this.#send(`${out}${AUTOWRAP_ON}${CURSOR_SHOW}`);
@@ -809,6 +791,8 @@ export class FrameWriter {
 		this.#lost = true;
 		this.#altShown = null;
 		this.#visible = undefined;
+		// A running fill addresses rows absolutely: its next write draws every screen row again.
+		if (this.#fill) this.#fill.screen = [];
 		return true;
 	}
 
@@ -914,22 +898,16 @@ export class FrameWriter {
 		let body = "";
 		const offered = frame.history;
 		const history = offered && offered.id > this.#written ? offered : undefined;
-<<<<<<< HEAD
 		const fill = this.#fill;
 		if (fill) {
 			if (history?.kind !== "replay" && !this.#pendingClear) return this.#paintFill(fill, frame, prefix, history);
 			// A newer replay supersedes it.
 			this.#fill = undefined;
 		}
-		if (history?.kind === "replay") {
-||||||| 571236a1085b
-		if (history?.kind === "replay") {
-=======
 		if (frame.flush) {
 			this.#pendingClear = false;
 			this.#replayAppends = false;
 		} else if (history?.kind === "replay") {
->>>>>>> 899836acd5f0
 			if (this.#replayAppends) this.#replayAppends = false;
 			else this.#pendingClear = true;
 		}

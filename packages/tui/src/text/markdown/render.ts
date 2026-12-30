@@ -24,15 +24,11 @@ import { tokens as ansiTokens } from "../ansi";
 import { padTo, pieces, spaces, truncate, visibleWidth, widthEpoch, wrap } from "../width";
 import { FORMATTING_TAGS, type InlineContext, type InlineEnvironment, PLAIN_CONTEXT, renderInline } from "./inline";
 import {
-<<<<<<< HEAD
 	DIRECTIVES,
 	type DirectiveName,
 	type DirectiveToken,
 	isDirective,
-||||||| 571236a1085b
-=======
 	lexBlocks,
->>>>>>> 899836acd5f0
 	lexInline,
 	lexMarkdown,
 	lexWithPriorDefinitions,
