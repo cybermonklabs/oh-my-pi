@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed LiteLLM discovery sending OpenAI-backed models that the Responses API refuses to the Responses API.
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
