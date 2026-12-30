@@ -8301,6 +8301,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#maintenance.runPrePromptCompactionIfNeeded([...queued], {
 						followupQuery: submission,
 						isUserTurn: submission !== undefined,
+						signal,
 					}),
 					undefined,
 				);
@@ -20281,7 +20282,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			if (await this.#serve(candidate, answer.kind === "model" || answer.kind === "none" ? answer : undefined)) {
 				await this.#tools.reconcileHead();
-				if (!signal.aborted) await this.#maintenance.runPrePromptCompactionIfNeeded([]);
+				if (!signal.aborted) await this.#maintenance.runPrePromptCompactionIfNeeded([], { signal });
 				// The context check can promote the session to a model with a larger window.
 				if (this.requestedModel !== requested) continue;
 			}
