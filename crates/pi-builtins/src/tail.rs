@@ -834,7 +834,7 @@ mod chunks {
 	
 			Ok(Some(self.bytes))
 		}
-	
+
 		/// [`BytesChunk::fill`], reading until the chunk is full or the input
 		/// ends: a buffer of chunks then holds about as much memory as input.
 		fn fill_full(&mut self, filehandle: &mut impl BufRead) -> io::Result<Option<usize>> {
@@ -851,7 +851,7 @@ mod chunks {
 			Ok((bytes > 0).then_some(bytes))
 		}
 	}
-	
+
 	/// Fails once `chunks` chunks, the input a chunk buffer holds, pass
 	/// `limit` bytes.
 	fn check_held(chunks: usize, limit: usize) -> io::Result<()> {
@@ -1103,14 +1103,14 @@ mod chunks {
 			let filled = self.chunk.fill(filehandle)?;
 			Ok(self.counted(filled))
 		}
-	
+
 		/// [`LinesChunk::fill`], reading until the chunk is full or the input
 		/// ends (see [`BytesChunk::fill_full`]).
 		fn fill_full(&mut self, filehandle: &mut impl BufRead) -> io::Result<Option<usize>> {
 			let filled = self.chunk.fill_full(filehandle)?;
 			Ok(self.counted(filled))
 		}
-	
+
 		fn counted(&mut self, filled: Option<usize>) -> Option<usize> {
 			self.lines = if filled.is_some() { self.count_lines() } else { 0 };
 			filled
