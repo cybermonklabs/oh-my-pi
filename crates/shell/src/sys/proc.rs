@@ -56,6 +56,15 @@ pub fn list() -> io::Result<Vec<ProcInfo>> {
 	sys::list()
 }
 
+/// The pid of every process visible to the caller.
+///
+/// Reads no process's record: a scan that wants only a few processes reads
+/// their records alone ([`info`]). On Linux a record costs the kernel more
+/// than the listing, seconds for a host with tens of thousands of processes.
+pub fn pids() -> io::Result<Vec<i32>> {
+	sys::pids()
+}
+
 /// The process `pid`, if it exists.
 pub fn info(pid: i32) -> Option<ProcInfo> {
 	sys::info(pid)
@@ -260,19 +269,20 @@ mod sys {
 	use super::{ProcInfo, parse_stat};
 
 	pub fn list() -> io::Result<Vec<ProcInfo>> {
+		// The process may exit between readdir and the read.
+		Ok(pids()?.into_iter().filter_map(info).collect())
+	}
+
+	pub fn pids() -> io::Result<Vec<i32>> {
 		let mut out = Vec::new();
 		for entry in fs::read_dir("/proc")? {
 			let Ok(entry) = entry else { continue };
-			let Some(pid) = entry
+			if let Some(pid) = entry
 				.file_name()
 				.to_str()
 				.and_then(|n| n.parse::<i32>().ok())
-			else {
-				continue;
-			};
-			// The process may exit between readdir and the read.
-			if let Some(p) = info(pid) {
-				out.push(p);
+			{
+				out.push(pid);
 			}
 		}
 		Ok(out)
@@ -365,6 +375,10 @@ mod sys {
 	use super::{ProcInfo, ProcState};
 
 	pub fn list() -> io::Result<Vec<ProcInfo>> {
+		Ok(pids()?.into_iter().filter_map(info).collect())
+	}
+
+	pub fn pids() -> io::Result<Vec<i32>> {
 		// SAFETY: a null buffer with size 0 is libproc's sizing query.
 		let reported = unsafe { libc::proc_listallpids(ptr::null_mut(), 0) };
 		if reported <= 0 {
@@ -382,11 +396,8 @@ mod sys {
 			return Err(io::Error::last_os_error());
 		}
 		pids.truncate((n as usize).min(capacity));
-		Ok(pids
-			.into_iter()
-			.filter(|&pid| pid > 0)
-			.filter_map(info)
-			.collect())
+		pids.retain(|&pid| pid > 0);
+		Ok(pids)
 	}
 
 	fn bsdinfo(pid: i32) -> Option<libc::proc_bsdinfo> {

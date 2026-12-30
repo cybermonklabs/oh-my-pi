@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `processInfo(pids)` now reads only the processes it is asked for, and returns their records in the order of `pids`, each pid once. `listProcessesWithEnvPrefix()` reads the full record only of processes whose environment matches. Before, each call read the record of every process on the machine, which took seconds on a host with tens of thousands of processes (16 to 54 s a call at 33,000 processes, where single kernel-thread records took up to 2.4 s); a project move's freeze waited for that scan with the runtime's JavaScript thread blocked. `listProcessesWithEnvPrefix()` still reads the environment of every process, and `killProcessFamily()` still reads every record, because a family can include any process. Both now do these reads in parallel.
+- `listProcessesWithEnvPrefix()` reads a matching process's tag between two reads of its record and skips the process when their recorded starts differ, so a pid that another process takes between the reads no longer pairs one process's tag with the other's record. A process that takes the pid and starts in the same clock tick (10 ms on Linux) is not told apart. `killProcessFamily()` still takes bare pids and reads its own process table, so a process that takes a scanned pid between the scan and the kill can still be selected as a root, as before.
+- On Linux, `ignoresHangup` is now right for a process whose name is not UTF-8. It was always false for such a process.
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
