@@ -2477,6 +2477,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#resetIrcRecords: Array<ResetWindowEntry & { records: AgentMessage[] }> = [];
 	#resetHeldSends: HeldSend[] = [];
 	#resetPromptReturns: Array<ResetWindowEntry & { giveBack: (sameTranscript: boolean) => void }> = [];
+	/** What each reload inside the open window raised its session's generation to; see {@link #generationNow}. */
+	readonly #reloadedGenerations = new Map<number, number>();
 	/** A hidden next-turn drain the window put back starts once the transition and its hooks are done. */
 	#drainAtTransitionEnd = false;
 	/** Root of this session's transition tree: transitions requested from outside any running one queue on it. */
@@ -8891,6 +8893,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!this.#runActive || this.#isDisposed) return;
 		if (this.isStreaming || this.#postPromptTasks.size > 0 || this.#abortUnwinds.size > 0) return;
 		if (this.#hasAdmittedRunSubmission() || this.#settleCallbackFlushes > 0) return;
+		// The close of the window decides what still gets a turn, and re-checks.
+		if (this.#resetWindowDepth > 0) return;
 		// Transitions and `/compact` detach the agent while they abort and rebuild; the
 		// reconnect re-checks.
 		if (this.#unsubscribeAgent === undefined) return;
@@ -9944,8 +9948,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			try {
 				this.#settleResetWindow();
 			} finally {
+				this.#reloadedGenerations.clear();
 				// Lifecycle hooks can await commands, so admission must reopen before those hooks finish.
 				closed?.resolve();
+				this.#scheduleRunCheck();
 			}
 		});
 	}
@@ -10016,7 +10022,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Whether the close of the window starts a turn of the live session, so a run it reconnected to is not over yet. */
 	#windowOwesTurn(): boolean {
-		const owed = (held: ResetWindowEntry): boolean => held.generation === this.#sessionGeneration;
+		const owed = (held: ResetWindowEntry): boolean =>
+			this.#generationNow(held.generation) === this.#sessionGeneration;
 		return this.#resetHeldSends.some(owed) || this.#resetIrcRecords.some(owed);
 	}
 
@@ -10087,16 +10094,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/** A reload raised the generation of the session that goes on: what the window took stays with it. */
-	#rebindHeldToReloadedSession(): void {
-		for (const held of [
-			...this.#resetIdleRecords,
-			...this.#resetIrcRecords,
-			...this.#resetHeldSends,
-			...this.#resetPromptReturns,
-		]) {
-			held.generation = this.#sessionGeneration;
+	/** The generation under which the session of `generation` goes on: a reload raises it in the same session. */
+	#generationNow(generation: number): number {
+		let now = generation;
+		for (let next = this.#reloadedGenerations.get(now); next !== undefined;) {
+			now = next;
+			next = this.#reloadedGenerations.get(now);
 		}
+		return now;
 	}
 
 	/** Appends the records the window held, those of another session excepted, and lets later ones through. */
@@ -10108,7 +10113,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (idle.length === 0) return;
 		const paints: Array<() => void> = [];
 		for (const { generation: recordedIn, record } of idle) {
-			if (recordedIn !== generation) {
+			if (this.#generationNow(recordedIn) !== generation) {
 				logger.warn("Dropped a record held for a session that did not open");
 				continue;
 			}
@@ -10138,7 +10143,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#resetHeldSends = [];
 		this.#resetPromptReturns = [];
 		// Newest first: a later prompt's setup built on what an earlier one had taken.
-		for (const held of returns.reverse()) held.giveBack(held.generation === generation);
+		for (const held of returns.reverse()) held.giveBack(this.#generationNow(held.generation) === generation);
 		this.#settleIdleRecords();
 		// A disposed session starts no turn and puts back nothing the window held.
 		if (this.#isDisposed) {
@@ -10157,7 +10162,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const records: AgentMessage[] = [];
 		for (const wake of wakes) {
-			if (wake.generation === generation) records.push(...wake.records);
+			if (this.#generationNow(wake.generation) === generation) records.push(...wake.records);
 			else this.#discardIrcRecords(wake.records, new Error(RECORDS_LEFT_WITH_SESSION));
 		}
 		if (records.length > 0) {
@@ -10179,7 +10184,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 		for (const held of sends) {
-			if (held.generation === generation) held.send();
+			if (this.#generationNow(held.generation) === generation) held.send();
 			else this.#dropHeldSend(held);
 		}
 		this.#wakeQueueDrainWaiters();
@@ -22082,11 +22087,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			this.#nextTurnQueueRollbacks.delete(previousNextTurnQueue);
 			this.#ircRollbackSnapshots.delete(previousIrcPending);
-			if (!switchingToDifferentSession && this.#sessionGeneration === openedGeneration) {
+			if (!switchingToDifferentSession && this.#generationNow(openedGeneration) === this.#sessionGeneration) {
 				// The same session goes on, and with it whatever still waits for a turn in it.
 				this.#irc.restorePending(previousIrcPending);
 				reloaded = true;
-				this.#rebindHeldToReloadedSession();
+				this.#reloadedGenerations.set(previousSessionGeneration, openedGeneration);
 			} else this.#settleDiscardedIrcRecords(previousIrcPending);
 			generationChange.settle();
 			if (freshDefaults && !options?.keepModel) this.#prewalk.releaseHandoff();

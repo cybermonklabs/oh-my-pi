@@ -599,6 +599,101 @@ describe("input and messages sent while the session is being left", () => {
 		expect(mock.calls.length - calls).toBe(1);
 	}, 30_000);
 
+	/** A `session_switch` hook that reloads the session it opens, once, and waits for that. */
+	const reloadsOnce = (reload: () => Promise<unknown>) => {
+		let left = 1;
+		return (pi: ExtensionAPI): void => {
+			pi.on("session_switch", async () => {
+				if (left-- > 0) await reload();
+			});
+		};
+	};
+
+	// If this regresses, the model of the session that was opened reads and stores a message of the one that was left.
+	it("gives a message of the session that was left no turn when a hook reloads the next one", async () => {
+		let reload = async (): Promise<unknown> => undefined;
+		const { manager, session, mock, own, target, calls } = await answeredSession(
+			"nested reload",
+			reloadsOnce(() => reload()),
+		);
+		reload = () => session.reload();
+		const { reached, release } = stallFlush(manager);
+		const left = session.switchSession(target, { keepModel: true });
+		await reached;
+		const onDropped = vi.fn();
+		const message = { customType: "note", content: "ASKS", display: true, attribution: "agent" } as const;
+		await session.sendCustomMessage(message, { deliverAs: "aside", triggerTurn: true, onDropped });
+		release();
+		expect(await left).toBe(true);
+		await session.waitForIdle();
+		await manager.flush();
+		expect(onDropped).toHaveBeenCalledTimes(1);
+		expect(asked(mock, calls, "ASKS")).toEqual([]);
+		expect(notes(manager)).toEqual([]);
+		expect(await stored(own, manager, notes)).toEqual([]);
+	});
+
+	it("keeps what waits for a turn when a hook reloads a session that is being reloaded", async () => {
+		let reload = async (): Promise<unknown> => undefined;
+		const { manager, session, mock, calls } = await answeredSession(
+			"reload in a reload",
+			reloadsOnce(() => reload()),
+		);
+		reload = () => session.reload();
+		await session.deliverIrcMessage({ id: "irc-1", from: "Peer", to: "Main", body: "PEER_BEFORE", ts: Date.now() });
+		const { reached, release } = stallFlush(manager);
+		const left = session.reload();
+		await reached;
+		const message = { customType: "note", content: "ASKS", display: true, attribution: "agent" } as const;
+		await session.sendCustomMessage(message, { triggerTurn: true });
+		release();
+		await left;
+		await session.waitForIdle();
+		await manager.flush();
+		expect(notes(manager).filter(note => note === "ASKS")).toHaveLength(1);
+		const peers = manager.getEntries().filter(entry => JSON.stringify(entry).includes("PEER_BEFORE"));
+		expect(peers).toHaveLength(1);
+		expect(JSON.stringify(mock.calls.slice(calls).at(-1)?.context.messages)).toContain("PEER_BEFORE");
+	}, 30_000);
+
+	// If this regresses, whoever waits for the end of the run stops before the turn that it still owes.
+	it("ends a reloaded run only after the turn that a message sent meanwhile asks for", async () => {
+		const manager = SessionManager.create(harness.cwd, path.join(harness.cwd, "sessions-run-end"));
+		const streaming = Promise.withResolvers<void>();
+		const { session, mock } = harness.create({
+			sessionManager: manager,
+			agent: { convertToLlm },
+			mock: {
+				handler: async (_context, options) => {
+					if (mock.calls.length > 1) return { content: ["answer"] };
+					const stopped = Promise.withResolvers<void>();
+					options?.signal?.addEventListener("abort", () => stopped.resolve(), { once: true });
+					streaming.resolve();
+					await stopped.promise;
+					return { content: ["cut"] };
+				},
+			},
+		});
+		const callsAtEnd: number[] = [];
+		session.subscribe(event => {
+			if (event.type === "agent_end") callsAtEnd.push(mock.calls.length);
+		});
+		const running = session.prompt("work").catch(() => undefined);
+		await streaming.promise;
+		const { reached, release } = stallFlush(manager);
+		const left = session.reload();
+		await reached;
+		const message = { customType: "note", content: "ASKS", display: true, attribution: "agent" } as const;
+		await session.sendCustomMessage(message, { triggerTurn: true });
+		const runEnd = session.waitForRunEnd().then(() => mock.calls.length);
+		release();
+		await left;
+		await running;
+		expect(await runEnd).toBe(2);
+		await session.waitForIdle();
+		expect(callsAtEnd).toEqual([2]);
+	});
+
 	// If this regresses, a goal that goes over its budget while its session is left hangs the switch and the budget
 	// command for good: the command holds the accounting that the switch waits for.
 	it("does not hang on a goal's budget notice", async () => {
