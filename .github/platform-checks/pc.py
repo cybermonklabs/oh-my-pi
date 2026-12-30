@@ -125,9 +125,10 @@ def group_known(known, platform, who, keys):
     return out
 
 
-def unchecked_payload(tag, type_, text, test_names=()):
-    """The payload line by which this attempt says it checked nothing, else "" (the shared table)."""
-    return OUTCOMES.unchecked_payload(tag, type_, text, test_names)
+def unchecked_payload(tag, type_, text, test_names=(), output=""):
+    """The payload line by which this attempt says it checked nothing, else "" (the shared table),
+    read against the test's own captured OUTPUT where the caller has it."""
+    return OUTCOMES.unchecked_payload(tag, type_, text, test_names, output)
 
 
 def shape_problem(tag, type_):
@@ -280,7 +281,10 @@ def junit_runs(path, unnamed=None):
             # that failed as <rerunFailure> and one it could not run to its end as <rerunError>.
             attempts = [(tag, t, text) for tag in ("failure", "rerunFailure", "rerunError")
                         for t, text in zip(types.get(tag, []), texts[tag])]
-            how = [OUTCOMES.reads(tag, t, bool(unchecked_payload(tag, t, text, own)))
+            # The test's own captured output, against which each attempt's word is read
+            # (unchecked_payload): nextest's element text is only its guess at the panic.
+            captured = "\n".join(texts["system-out"] + texts["system-err"])
+            how = [OUTCOMES.reads(tag, t, bool(unchecked_payload(tag, t, text, own, captured)))
                    for tag, t, text in attempts]
             # Every outcome element of the case, the failed attempts of a flaky one among them:
             # a flaky case carries a type on each attempt it failed, and a pass on a retry counts
@@ -913,7 +917,8 @@ def scan(paths):
 def _junit(runs):
     """A JUnit report shaped like nextest's. runs: one list of (binary, name, kind) per sub-run;
     kind pass|fail|timeout|flaky|error|leak|skip|unchecked|said-unchecked|noisy-fail|
-    later-line-marker|retry-unchecked|unchecked-twice|unchecked-then-fail|unchecked-then-error.
+    later-line-marker|retry-unchecked|unchecked-twice|unchecked-then-fail|unchecked-then-error|
+    alone-failed|alone-unchecked.
     More than one sub-run
     names suites @stress-N. `unchecked` is a row whose panic payload starts with the UNKNOWN marker,
     `said-unchecked` one that printed it and passed (the report holds a passing row's output only
@@ -970,6 +975,17 @@ def _junit(runs):
                 ET.SubElement(case, tag, type="execution failure" if tag == "rerunError"
                               else "test failure with exit code 101", message=panic).text = (
                     mark if kind == "unchecked-twice" else "could not complete retry\n")
+            elif kind in ("alone-failed", "alone-unchecked"):
+                # A test that ran itself again in a child process (pi-vfs dir_handle::alone). nextest
+                # takes the last panic header for the element's text: the child's, whose payload
+                # says UNKNOWN. The test's own panic, first in its output, is a failure
+                # (alone-failed) or says UNKNOWN itself (alone-unchecked).
+                child = f"thread '{name}' (72) panicked at src/tests.rs:9:9:\nUNKNOWN: not root; nothing was checked\n"
+                ET.SubElement(case, "failure", type="test failure with exit code 101",
+                              message=panic).text = child
+                own = (f"{name} failed in a process of its own:\n\nrunning 1 test\n\n{child}" if kind == "alone-failed"
+                       else f"UNKNOWN: not root; nothing was checked\n({name} said so in a process of its own)\n")
+                ET.SubElement(case, "system-err").text = f"\nthread '{name}' (70) panicked at src/mod.rs:1:1:\n{own}"
     return ET.tostring(root)
 
 
@@ -1052,6 +1068,16 @@ def classifier_selftest():
         rows.append(("a failure whose payload holds the marker on a later line",
                      "FAIL (1 failed: pi-shell a::y) run=2 ignored=0",
                      classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "later-line-marker")]), 1)))
+        # nextest's element text can be a child's panic held in the test's own failure payload: the
+        # test's own output says what its thread said first. Red before (sami-checks run
+        # 52691183021, Rust mutant RM2): the failed parent read UNCHECKED. The control: a parent
+        # whose own panic says UNKNOWN reads as having checked nothing.
+        rows.append(("a test whose element text is its child's UNKNOWN but whose own panic failed",
+                     "FAIL (1 failed: pi-shell a::y) run=2 ignored=0",
+                     classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "alone-failed")]), 1)))
+        rows.append(("  the control: its own panic says UNKNOWN",
+                     "UNKNOWN (1 checked nothing and said so: pi-shell a::y) run=2 ignored=0",
+                     classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "alone-unchecked")]), 1)))
         # An attempt that genuinely failed is evidence; one that checked nothing is not. A row with
         # both failed, whichever order nextest ran them in.
         retried = classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "retry-unchecked")]), 1)

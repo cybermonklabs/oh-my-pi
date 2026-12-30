@@ -692,7 +692,9 @@ mod unix {
 	/// `alone` reads a child run as having checked nothing only when its first
 	/// panic is the test's own (its thread, or `main`, with or without the
 	/// thread id later toolchains print) and that payload's first line starts
-	/// `UNKNOWN:`; any other run that failed stays a failure.
+	/// `UNKNOWN:`; any other run that failed stays a failure. The child's
+	/// output in that failure's payload is quoted, so no reader takes the
+	/// child's `UNKNOWN:` for the parent's.
 	#[test]
 	fn a_run_alone_checked_nothing_only_when_its_own_first_panic_says_unknown() {
 		let name = "dir_handle::tests::unix::t";
@@ -710,6 +712,9 @@ mod unix {
 		] {
 			assert_eq!(crate::dir_handle::unchecked_line(name, failed), None, "{failed:?}");
 		}
+		let shown = crate::dir_handle::quoted("running 1 test\n", own);
+		assert!(shown.lines().all(|line| line.starts_with("  | ")), "{shown}");
+		assert_eq!(crate::dir_handle::unchecked_line(name, &shown), None, "{shown}");
 	}
 
 	/// `identity` is the directory's device and inode, and `open_parent`

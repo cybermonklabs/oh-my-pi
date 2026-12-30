@@ -127,13 +127,31 @@ def case_problem(tags):
             "reads one alone")
 
 
-def unchecked_payload(tag, type_, text, test_names=()):
+def own_panic_payloads(text, test_names=()):
+    """The first payload line of each panic in TEXT whose header names the test's own thread (any
+    thread when `test_names` is empty), in order: ("", ...) for a panic with no payload line."""
+    lines = (text or "").splitlines()
+    out = []
+    for i, line in enumerate(lines):
+        m = PANIC_HEAD.match(line.strip())
+        if m and (not test_names or m.group("thread") in test_names):
+            out.append(next((l for l in lines[i + 1:] if l.strip()), ""))
+    return out
+
+
+def unchecked_payload(tag, type_, text, test_names=(), output=""):
     """The payload line by which an attempt says it checked nothing, else "". An attempt says it
     only when it names nothing else (names() is PLAIN), it is the test's own attempt (not an
     <error>, which is nextest's word that it could not run the test to its end), and the first
     panic in its text is the test's own thread's and starts `UNKNOWN:` in its first payload line.
     `test_names` is what the test's thread may be called (the case name, and binary::name); an
-    empty `test_names` takes any thread, which only a caller with no name to give should do."""
+    empty `test_names` takes any thread, which only a caller with no name to give should do.
+    OUTPUT is the test's own captured output (the case's <system-out> and <system-err>), where the
+    caller has it: then every panic of the test's own thread in it must start `UNKNOWN:` as well.
+    nextest's element text is its guess at the panic, and it takes the last header it finds: a test
+    that runs itself again in a child process (pi-vfs dir_handle::alone) and fails holds the
+    child's panic in its own payload, and that guess can be the child's `UNKNOWN:` though the test
+    itself failed for another reason. Such an attempt is a failure."""
     if tag not in ATTEMPT_TAGS or names(tag, type_) != PLAIN:
         return ""
     lines = (text or "").splitlines()
@@ -144,7 +162,11 @@ def unchecked_payload(tag, type_, text, test_names=()):
         if test_names and m.group("thread") not in test_names:
             return ""
         payload = next((l for l in lines[i + 1:] if l.strip()), "")
-        return payload if payload.startswith("UNKNOWN:") else ""
+        if not payload.startswith("UNKNOWN:"):
+            return ""
+        if any(not p.startswith("UNKNOWN:") for p in own_panic_payloads(output, test_names)):
+            return ""
+        return payload
     return ""
 
 

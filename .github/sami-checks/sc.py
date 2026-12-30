@@ -248,11 +248,12 @@ def _load_known_unchecked(path=KNOWN_UNCHECKED_AT):
 KU = _load_known_unchecked()
 
 
-def unchecked_payload(tag, type_, text, test_names=()):
+def unchecked_payload(tag, type_, text, test_names=(), output=""):
     """The payload line by which a failed attempt says it checked nothing, else "" (the shared
     table). An attempt that names a timeout, a leak, an abort, a process that could not run, or a
-    shape the table does not name is a failure of its own and says nothing of the kind."""
-    return OUTCOMES.unchecked_payload(tag, type_, text, test_names)
+    shape the table does not name is a failure of its own and says nothing of the kind, and so is
+    one whose test's own OUTPUT holds a panic of its thread that does not start `UNKNOWN:`."""
+    return OUTCOMES.unchecked_payload(tag, type_, text, test_names, output)
 
 
 def shape_problem(tag, type_):
@@ -778,7 +779,8 @@ def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=PARTIAL_SKI
                 elif e == "ignored":
                     ignored += 1
                 else:
-                    said = unchecked_payload("failure", "", ev.get("stdout") or "", (name,))
+                    out = ev.get("stdout") or ""
+                    said = unchecked_payload("failure", "", out, (name,), out)
                     if said:
                         unchecked.append(name)
                         skipped.append(name)
@@ -875,17 +877,18 @@ def passed_attempt(out):
     return "skip" if SKIP_MARKER.search(out or "") else "pass"
 
 
-def failed_attempt(tag, type_, text, test_names=()):
+def failed_attempt(tag, type_, text, test_names=(), output=""):
     """How an attempt that failed reads: `unknown` when no row of the shared table names its type
     (shape_problem), `skip` when it names nothing else and its own thread's panic payload says in
-    its first line that it checked nothing (unchecked_payload), else `fail`. The one rule for every
-    attempt, whatever the other attempts of the same test did. The case itself still counts failed,
-    as the table says of a shape it cannot read; but what that attempt did is not known here, so
-    the attempt's own word is `unknown`, the record carries the type, and the unit reads UNKNOWN.
-    A retry that reads `unknown` is no pass: nothing takes a failure off the list for it."""
+    its first line that it checked nothing (unchecked_payload, with the test's own OUTPUT), else
+    `fail`. The one rule for every attempt, whatever the other attempts of the same test did. The
+    case itself still counts failed, as the table says of a shape it cannot read; but what that
+    attempt did is not known here, so the attempt's own word is `unknown`, the record carries the
+    type, and the unit reads UNKNOWN. A retry that reads `unknown` is no pass: nothing takes a
+    failure off the list for it."""
     if shape_problem(tag, type_):
         return "unknown"
-    return "skip" if unchecked_payload(tag, type_, text, test_names) else "fail"
+    return "skip" if unchecked_payload(tag, type_, text, test_names, output) else "fail"
 
 
 def nextest_attempts(flaky, rerun, out, test_names=()):
@@ -894,10 +897,10 @@ def nextest_attempts(flaky, rerun, out, test_names=()):
     (tag, type, text): for a flaky case (its failed attempts, then a last attempt whose output is
     the case's own), each flaky attempt after the first and then the last attempt, which passed or
     skipped; for a failed case, each retry that failed. An attempt that checked nothing reads
-    `skip`, as a retry that passed after printing a skip marker does."""
+    `skip`, as a retry that passed after printing a skip marker does. OUT is the case's own output."""
     if flaky:
-        return [failed_attempt(*a, test_names) for a in flaky[1:]] + [passed_attempt(out)]
-    return [failed_attempt(*a, test_names) for a in rerun]
+        return [failed_attempt(*a, test_names, out) for a in flaky[1:]] + [passed_attempt(out)]
+    return [failed_attempt(*a, test_names, out) for a in rerun]
 
 
 def own_retry(outcome, i, outcomes, of, first, unnamed=()):
@@ -954,7 +957,10 @@ def junit_cases(path, nextest=True):
         alone = case_problem(e.tag for e in case)
         own = (name, full)
         attempts = [(e.tag, (e.get("type") or "") if nextest else "", e.text or "") for e in failed + rerun]
-        marks = [unchecked_payload(tag, type_, text, own) for tag, type_, text in attempts]
+        # The test's own captured output, against which each attempt's word is read
+        # (unchecked_payload): nextest's element text is only its guess at the panic.
+        captured = "\n".join((e.text or "") for e in case if e.tag in ("system-out", "system-err"))
+        marks = [unchecked_payload(tag, type_, text, own, captured) for tag, type_, text in attempts]
         if case.find("skipped") is not None:
             kind = "skipped"
         elif failed:
@@ -971,7 +977,7 @@ def junit_cases(path, nextest=True):
             message = (first.get("message") or " ".join(lines[:2]))[:200]
         elements = len(flaky) or len(rerun)
         tried = [(e.tag, (e.get("type") or "") if nextest else "", e.text or "") for e in (flaky or rerun)]
-        retries = nextest_attempts(tried if flaky else [], [] if flaky else tried, out, own) if elements else []
+        retries = nextest_attempts(tried if flaky else [], [] if flaky else tried, captured, own) if elements else []
         said = list(dict.fromkeys(marks)) if kind == "unchecked" else []
         # Shapes the shared table does not name, in every outcome element of this case (a retry
         # element alone among them, which the reading above leaves out), and that element itself.
@@ -3642,6 +3648,23 @@ def selftest():
     check("  a contradictory exit counts no pass for it",
           (lambda x: (x["status"], x["passed"]))(parse_junit(ju_un, "0", 1, "b", "u", "r", (0,), (100,))),
           ("UNKNOWN", 0))
+    # nextest's element text is its guess at the panic, and it takes the last header: a test that
+    # ran itself again in a child process and failed (pi-vfs dir_handle::alone) holds the child's
+    # `UNKNOWN:` panic in its own payload, so the element text can be the child's. The test's own
+    # captured output says what its own thread said: a failure. Red before (sami-checks run
+    # 52691183021, Rust mutant RM2): the row read UNCHECKED, and the list then read it KNOWN. The
+    # control: a parent whose own panic says UNKNOWN reads UNCHECKED.
+    child = "thread 'p::t1' (72) panicked at crates/pi-vfs/src/dir_handle/tests.rs:1256:9:\nUNKNOWN: not root; nothing was checked\n"
+    parent_failed = ("\nthread 'p::t1' (70) panicked at crates/pi-vfs/src/dir_handle/mod.rs:1604:5:\n"
+                     "p::t1 failed in a process of its own:\n\nrunning 1 test\n\n" + child)
+    parent_unknown = ("\nthread 'p::t1' (70) panicked at crates/pi-vfs/src/dir_handle/mod.rs:1602:3:\n"
+                      "UNKNOWN: not root; nothing was checked\n(p::t1 said so in a process of its own)\n")
+    for err, want in ((parent_failed, ("FAIL", ["p::t1"], [])), (parent_unknown, ("UNKNOWN", [], ["p::t1"]))):
+        r = parse_junit(nx(f"alone-{len(err)}.xml", fe(child), f"<system-err>{err}</system-err>"),
+                        "100", 1, "b", "u", "r", (0,), (100,))
+        check("nextest a test whose element text is its child's UNKNOWN but whose own panic failed is a failure"
+              if want[0] == "FAIL" else "  the control: its own panic says UNKNOWN: a self-skip",
+              (r["status"], r["failures"], r["self_skipped"]), want)
     # An error raised while rerunning is an attempt that failed: the row is a failure.
     r = parse_junit(nx("rerun-error.xml", fe(mark), fe("could not complete retry", "rerunError")),
                     "100", 1, "b", "u", "r", (0,), (100,))

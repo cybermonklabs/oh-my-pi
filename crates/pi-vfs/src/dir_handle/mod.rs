@@ -1601,11 +1601,31 @@ pub(crate) fn alone(name: &str) -> bool {
 	if let Some(unknown) = unchecked {
 		panic!("{unknown}\n({name} said so in a process of its own)");
 	}
-	assert!(output.status.success(), "{name} failed in a process of its own:\n{out}\n{err}");
-	assert!(out.contains("1 passed"), "{name} ran no test in a process of its own:\n{out}\n{err}");
+	assert!(
+		output.status.success(),
+		"{name} failed in a process of its own:\n{}",
+		quoted(&out, &err)
+	);
+	assert!(
+		out.contains("1 passed"),
+		"{name} ran no test in a process of its own:\n{}",
+		quoted(&out, &err)
+	);
 	// What the test reported of itself (counts, notes), for the run's log.
 	eprint!("{err}");
 	true
+}
+
+/// A child run's standard output and error, each line indented, for the
+/// parent's failure payload: no line of it then starts a panic header or a
+/// first payload line of the parent's own (a reader takes those at the start
+/// of a line), so the child's `UNKNOWN:` cannot be read as the parent's.
+#[cfg(all(test, unix))]
+fn quoted(out: &str, err: &str) -> String {
+	out.lines()
+		.chain(err.lines())
+		.map(|line| format!("  | {line}\n"))
+		.collect()
 }
 
 /// The first line of the payload of the first panic in `err` (a test run's
