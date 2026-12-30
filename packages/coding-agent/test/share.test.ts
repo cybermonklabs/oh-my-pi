@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, spyOn, test, vi } from "bun:test";
 import * as path from "node:path";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import type { AssistantMessage, TextContent, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { DEEP_JSON_LEVELS, nestsDeeperThan, TempDir } from "@oh-my-pi/pi-utils";
+import { SQL } from "bun";
+import { DEEP_LEVELS, nestedChain, nestingOf } from "../../ai/test/helpers/deep-nesting";
 import type { SessionData } from "../src/export/html";
 import {
 	buildShareSnapshot,
@@ -11,8 +14,13 @@ import {
 } from "../src/export/share";
 import { SecretObfuscator } from "../src/secrets/obfuscator";
 import * as storeMask from "../src/secrets/session-store-mask";
+import { isColdEntry } from "../src/session/cold-entries";
+import { TOOL_EXECUTION_START_CUSTOM_TYPE } from "../src/session/exit-diagnostics";
 import type { SessionEntry, SessionHeader } from "../src/session/session-entries";
+import { maskSessionEntry } from "../src/session/session-entry-mask";
 import { SessionManager } from "../src/session/session-manager";
+import { FileSessionStorage } from "../src/session/session-storage";
+import { SqlSessionStorage } from "../src/session/sql-session-storage";
 
 const IV_LENGTH = 12;
 const TEST_MAX_SEALED_BYTES = 4_000;
@@ -58,6 +66,7 @@ function manager(data: SessionData): SessionManager {
 		getEntries: () => data.entries,
 		getLeafId: () => data.leafId,
 		storeMask: () => null,
+		resolveReadOnlyImages: async <T extends object>(values: T[]): Promise<T[]> => values,
 	} as SessionManager;
 }
 
@@ -111,6 +120,13 @@ function randomHex(words: number): string {
 	return Array.from(crypto.getRandomValues(new Uint32Array(words)), v => v.toString(16)).join("");
 }
 
+/** Where `value` holds `text`: the keys that lead to each such string, joined by dots. */
+function placesOf(text: string, value: unknown, at = ""): string[] {
+	if (typeof value === "string") return value.includes(text) ? [at] : [];
+	if (typeof value !== "object" || value === null) return [];
+	return Object.entries(value).flatMap(([key, item]) => placesOf(text, item, at ? `${at}.${key}` : key));
+}
+
 describe("sealToFit", () => {
 	test("round-trips losslessly when under budget", async () => {
 		const key = await makeKey();
@@ -158,6 +174,83 @@ describe("sealToFit", () => {
 		expect(flat).toContain("[image omitted from share]");
 		expect(flat).toContain("see screenshot");
 	});
+
+	// `JSON.stringify` takes seconds past about 25,000 levels, and the share writes the entry at each attempt to fit it.
+	test("writes a value nested past DEEP_JSON_LEVELS without a JSON.stringify attempt, at every trim", async () => {
+		const key = await makeKey();
+		const details = nestedChain({ leaf: "bottom" }, DEEP_JSON_LEVELS + 1);
+		const result = { role: "toolResult", toolCallId: "call-1", toolName: "inspect", details, isError: false };
+		const data = sessionData(
+			[message("r1", { ...result, content: [{ type: "text", text: randomHex(10_000) }] })],
+			"r1",
+		);
+		const stringify = vi.spyOn(JSON, "stringify");
+		let deepCalls: number;
+		try {
+			expect((await sealToFit(key, data, TEST_MAX_SEALED_BYTES)).truncated).toBe(true);
+			deepCalls = stringify.mock.calls.filter(([value]) => nestsDeeperThan(value, DEEP_JSON_LEVELS)).length;
+		} finally {
+			stringify.mockRestore();
+		}
+
+		expect(deepCalls).toBe(0);
+	});
+
+	// JSON.stringify gives out at 40,000 levels and structuredClone with it; a recursive trim at about 22,800.
+	test("trims a snapshot holding a tool result nested deeper than JSON.stringify recurses, and keeps the source whole", async () => {
+		const key = await makeKey();
+		const content = [
+			{ type: "text", text: randomHex(10_000) },
+			{ type: "image", data: randomHex(2_000), mimeType: "image/png" },
+		];
+		const details = nestedChain({ leaf: "bottom" });
+		const result = {
+			role: "toolResult",
+			toolCallId: "call-1",
+			toolName: "inspect",
+			content,
+			details,
+			isError: false,
+		};
+		const source = structuredClone(content);
+
+		const { sealed, truncated } = await sealToFit(
+			key,
+			sessionData([message("r1", result)], "r1"),
+			TEST_MAX_SEALED_BYTES,
+		);
+
+		expect(truncated).toBe(true);
+		expect(sealed.byteLength).toBeLessThanOrEqual(TEST_MAX_SEALED_BYTES);
+		const opened = (await open(key, sealed)).entries[0] as Extract<SessionEntry, { type: "message" }>;
+		const shared = opened.message as ToolResultMessage;
+		const text = (shared.content[0] as TextContent).text;
+		expect(text.startsWith(source[0]!.text!.slice(0, 512))).toBe(true);
+		expect(text.endsWith("\n…[truncated for share]")).toBe(true);
+		expect(shared.content[1]).toEqual({ type: "text", text: "[image omitted from share]" });
+		expect(nestingOf(shared.details)).toEqual({ levels: DEEP_LEVELS, bottom: { leaf: "bottom" } });
+		expect(content).toEqual(source);
+		expect(nestingOf(details)).toEqual({ levels: DEEP_LEVELS, bottom: { leaf: "bottom" } });
+	}, 20_000);
+
+	// A tool result's `details` can be an object that writes itself through `toJSON` (a class instance a tool
+	// returned); the depth check reads no `toJSON`, so the seal must still write what one returns past
+	// `JSON.stringify`'s 40,000 levels.
+	test("seals a tool result whose details write a value nested 50,000 levels through toJSON", async () => {
+		const key = await makeKey();
+		const details = { toJSON: () => nestedChain({ leaf: "bottom" }) };
+		const result = { role: "toolResult", toolCallId: "call-1", toolName: "inspect", details, isError: false };
+		const data = sessionData([message("r1", { ...result, content: [{ type: "text", text: "ok" }] })], "r1");
+
+		const { sealed, truncated } = await sealToFit(key, data, SERVER_MAX_SEALED_BYTES);
+
+		expect(truncated).toBe(false);
+		const opened = (await open(key, sealed)).entries[0] as Extract<SessionEntry, { type: "message" }>;
+		expect(nestingOf((opened.message as ToolResultMessage).details)).toEqual({
+			levels: DEEP_LEVELS,
+			bottom: { leaf: "bottom" },
+		});
+	}, 30_000);
 });
 
 describe("buildShareSnapshot", () => {
@@ -188,6 +281,387 @@ describe("buildShareSnapshot", () => {
 		});
 		expect(snapshot([init], redactor("unrelated-secret"))).not.toContain("workPoolYieldItems");
 		expect(init).toHaveProperty("workPoolYieldItems");
+	});
+
+	test("drops the revival state and the source paths of a subagent's session_init", () => {
+		const secrets = ["spawncontext-QWERTY", "held-setting-ASDFG", "live-build-ZXCVB", "private-source-path-HJKL"];
+		const init = {
+			type: "session_init",
+			systemPrompt: ["base"],
+			task: "work",
+			tools: ["read"],
+			agent: "task",
+		};
+		const revived = entry("si", {
+			...init,
+			spawnSpec: { v: 1, prompt: { context: secrets[0] } },
+			heldChangeBase: { systemPrompt: ["held"], settings: [{ id: "personality", value: secrets[1] }] },
+			livePromptBuild: { promptDigest: "5d2a9c0e41b7f3a8", build: [secrets[2]] },
+			systemPromptSources: [{ id: "rules", kind: "instruction-files", path: `/${secrets[3]}/rules.md`, block: 0 }],
+		});
+		// Redaction runs only when the obfuscator holds a secret.
+		const obfuscator = redactor("unrelated-secret");
+		const flat = snapshot([revived], obfuscator);
+		expect(secrets.filter(secret => flat.includes(secret))).toEqual([]);
+		expect(flat).toBe(snapshot([entry("si", init)], obfuscator));
+		expect(placesOf(secrets[0]!, revived)).toEqual(["spawnSpec.prompt.context"]);
+	});
+
+	test("drops what a side request of a usage entry was sent and answered, and keeps its usage", () => {
+		const secret = "usageleak-ABCDE";
+		const usage = entry("usage", {
+			type: "model_usage",
+			purpose: "title",
+			api: "openai-completions",
+			provider: "openrouter",
+			model: "google/gemini-3-pro-preview",
+			stopReason: "endTurn",
+			usage: { input: 11, output: 3 },
+			errorMessage: `refused: ${secret}`,
+			completion: { prompt: `name this: ${secret}`, reply: `about ${secret}` },
+			judgment: { state: "abc", answers: { q1: { answer: secret } } },
+		});
+		const flat = snapshot([messageEntry("u1", null, "hello"), usage], redactor(secret));
+		expect(flat).not.toContain(secret);
+		expect(flat).not.toContain('"completion"');
+		expect(flat).not.toContain('"judgment"');
+		expect(flat).toContain('"input":11');
+		expect(flat).toContain("refused:");
+		expect(usage).toHaveProperty("completion");
+	});
+
+	test("masks the text of every field, named or not", () => {
+		const marks = {
+			fallbackReason: "fallbackleak-AAAAA",
+			richText: "richtextleak-BBBBB",
+			parentIrc: "ircleak-CCCCC",
+			stopDetails: "stopleak-DDDDD",
+			retryNote: "retryleak-EEEEE",
+			abortMessage: "abortleak-FFFFF",
+			inputTransform: "transformleak-GGGGG",
+			compactionWarning: "warningleak-HHHHH",
+			retainedPrompt: "retainedleak-IIIII",
+			toolMeta: "toolmetaleak-JJJJJ",
+			buildLabel: "buildlabelleak-KKKKK",
+			toolDescription: "tooldescleak-LLLLL",
+			unknownField: "unknownleak-MMMMM",
+			unknownArguments: "unknownargsleak-OOOOO",
+		};
+		const entries: SessionEntry[] = [
+			entry("mc", {
+				type: "model_change",
+				model: "anthropic/claude-sonnet-4-5",
+				fallback: { from: "openai/gpt-5", trigger: "request-error", reason: `429 from ${marks.fallbackReason}` },
+			}),
+			message("rich", { role: "user", content: [{ type: "text", text: "hi" }], richText: [marks.richText] }),
+			message("irc", { role: "user", content: [], parentIrc: { body: marks.parentIrc, from: "peer" } }),
+			assistant([], {
+				stopDetails: { explanation: marks.stopDetails },
+				retryRecovery: { note: marks.retryNote },
+				toolCallAbortMessages: { "call-1": marks.abortMessage },
+				inputTransformations: [{ note: marks.inputTransform }],
+			}),
+			entry("comp", { type: "compaction", summary: "kept", warning: marks.compactionWarning }),
+			message("summ", {
+				role: "compactionSummary",
+				summary: "kept",
+				retainedPrompts: [{ type: "text", text: marks.retainedPrompt }],
+			}),
+			message("tool", {
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "computer",
+				isError: false,
+				content: [{ type: "text", text: "ok" }],
+				providerMetadata: { acknowledgedSafetyChecks: [{ id: "check-1", message: marks.toolMeta }] },
+			}),
+			message("dev", {
+				role: "developer",
+				content: "set up",
+				additionalTools: [{ name: "probe", description: marks.toolDescription, parameters: {} }],
+			}),
+			entry("labelled", { type: "reset_boundary", runtime: { version: "1", label: marks.buildLabel } }),
+			entry("odd", {
+				type: "an_entry_type_nobody_knows",
+				nest: { deeper: { note: marks.unknownField, arguments: { note: marks.unknownArguments } } },
+			}),
+		];
+		const flat = snapshot(entries, new SecretObfuscator(Object.values(marks).map(mark => plain(mark))));
+		const leaked = Object.entries(marks).flatMap(([field, mark]) => (flat.includes(mark) ? [field] : []));
+		expect(leaked).toEqual([]);
+		expect(flat).toContain('"id":"odd"');
+		expect(flat).toContain('"type":"an_entry_type_nobody_knows"');
+		expect(flat).toContain('"toolCallId":"call-1"');
+	});
+
+	// If this regresses, a share uploads a path or an address that the stored session must keep to stay usable.
+	test("masks a held secret in a workspace path and in the provider's reason for rewriting input", async () => {
+		const held = "synthetic-private-path-627581";
+		const sm = SessionManager.inMemory("/tmp/project");
+		await sm.setAdditionalDirectories([`/tmp/work-${held}`]);
+		sm.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: `check ${held}` }],
+			inputTransformations: [{ type: "rewrite", path: "messages[0]", reason: `trimmed ${held}` }],
+		} as unknown as AssistantMessage);
+
+		const { header, entries } = buildShareSnapshot(sm, { obfuscator: redactor(held) });
+
+		expect(placesOf(held, { header, entries })).toEqual([]);
+		expect(header?.additionalDirectories?.[0]).toStartWith("/tmp/work-");
+		expect(JSON.stringify(entries)).toContain('"reason":"trimmed ');
+		expect(placesOf(held, { header: sm.getHeader(), entries: sm.getEntries() })).toEqual([
+			"header.additionalDirectories.0",
+			"entries.0.message.content.0.text",
+			"entries.0.message.inputTransformations.0.reason",
+		]);
+	});
+
+	// Each field the stored session keeps as written has to be decided for a share, which another person reads.
+	test("masks the fields a stored session keeps, but for those its viewer finds and tells entries by", () => {
+		const held = "value-in-a-kept-field";
+		const fields = (...names: string[]) => Object.fromEntries(names.map(name => [name, held]));
+		const says = (role: string, payload: object) => ({
+			type: "message",
+			message: { role, content: [], ...payload },
+		});
+		const records: Record<string, object> = {
+			header: {
+				type: "session",
+				version: 3,
+				...fields(
+					"id",
+					"timestamp",
+					"titleSource",
+					"cwd",
+					"parentSession",
+					"continuationOf",
+					"origin",
+					"forkTrigger",
+				),
+				...fields("forkedAt", "branchOf", "inheritedThroughEntryId", "requestCaptureStop"),
+				...fields("requestCaptureDestination"),
+				additionalDirectories: [held],
+			},
+			any: {
+				type: "reset_boundary",
+				...fields("id", "parentId", "timestamp", "activeLeafId", "copyOf"),
+				runtime: fields("version", "commit", "branch", "diff"),
+			},
+			usage: {
+				type: "model_usage",
+				...fields("purpose", "role", "api", "provider", "model", "stopReason"),
+				judgment: fields("state"),
+			},
+			thinking: { type: "thinking_level_change", ...fields("thinkingLevel", "configured") },
+			model: { type: "model_change", ...fields("model", "role"), fallback: fields("from", "trigger") },
+			tier: { type: "service_tier_change", serviceTier: fields("openai", "anthropic", "google", "devin") },
+			compaction: {
+				type: "compaction",
+				...fields("firstKeptEntryId", "method", "providerReplayThroughEntryId"),
+				preserveData: {
+					anthropicCompaction: {
+						...fields("type", "provider", "model", "signature", "encryptedContent"),
+						toolChanges: [{ type: held, tool: fields("type", "name"), opaque: { any: held } }],
+					},
+				},
+			},
+			branch: { type: "branch_summary", ...fields("fromId") },
+			custom: { type: "custom", ...fields("customType") },
+			customMessage: { type: "custom_message", content: [], ...fields("customType", "attribution", "tag") },
+			label: { type: "label", ...fields("targetId") },
+			title: { type: "title_change", ...fields("source") },
+			rules: { type: "ttsr_injection", injectedRules: [held] },
+			account: { type: "credential_pin", ...fields("provider", "hash") },
+			init: {
+				type: "session_init",
+				...fields("agent", "modelRole", "resolvedModel", "perCallModelIdentity", "perCallThinkingLevel"),
+				...fields("outputSchemaMode", "spawns", "advisor", "parentToolCallId"),
+				tools: [held],
+				mountedTools: [held],
+				skills: [held],
+				hiddenSkills: [held],
+				retryFallback: { primary: held, chain: [held] },
+				systemPromptSources: [fields("kind")],
+			},
+			mode: { type: "mode_change", ...fields("mode") },
+			user: says("user", fields("timestamp", "attribution", "tag")),
+			assistant: says("assistant", {
+				...fields("api", "provider", "model", "responseId", "requestId", "upstreamProvider", "upstreamModel"),
+				...fields("serviceTier", "stopReason"),
+				disabledFeatures: [held],
+				stopDetails: fields("type", "category"),
+				retryRecovery: {
+					...fields("kind", "status", "recovery", "recoveredAt"),
+					supersededBy: fields("responseId", "provider", "model"),
+				},
+				requestControls: {
+					tools: { declared: [held], deferred: [held], active: [held] },
+					effort: fields("topLevel", "tail"),
+				},
+				requestCapture: fields("status", "turnId", "manifest", "reason"),
+				inputTransformations: [fields("type", "path", "reason")],
+				content: [
+					{ type: "thinking", ...fields("itemId", "thinkingSignature") },
+					{ type: "text", ...fields("textSignature") },
+					{
+						type: "toolCall",
+						...fields("id", "name", "customWireName", "namespace", "thoughtSignature"),
+						providerMetadata: {
+							...fields("type", "providerItemId"),
+							actions: [{ ...fields("type", "button"), keys: [held] }],
+							pendingSafetyChecks: [fields("id", "code")],
+						},
+					},
+					{ type: "redactedThinking", ...fields("data") },
+					{ type: "fallback", from: fields("model"), to: fields("model") },
+					{ type: "image", ...fields("mimeType", "detail", "url"), providerFile: fields("provider", "id", "uri") },
+				],
+				providerPayload: { type: "cursorHistory", ...fields("wireRoute", "digest") },
+			}),
+			result: says("toolResult", {
+				...fields("toolCallId", "toolName", "attribution"),
+				providerMetadata: { type: held, screenshot: fields("type", "file_id") },
+			}),
+			extension: says("custom", fields("customType", "attribution", "tag")),
+			hook: says("hookMessage", fields("customType", "attribution", "tag")),
+			left: says("branchSummary", fields("fromId")),
+			summary: says("compactionSummary", fields("method")),
+			bash: says("bashExecution", {
+				meta: {
+					artifactError: held,
+					truncation: fields("direction", "truncatedBy", "artifactId"),
+					source: fields("type"),
+					limits: { columnTruncated: fields("unit", "artifactId", "selectorBase") },
+					minimized: fields("artifactId"),
+				},
+			}),
+			mention: says("fileMention", { files: [fields("skippedReason")] }),
+		};
+		const mask = new storeMask.SessionStoreMasker({
+			env: () => ({ SERVICE_API_KEY: held }),
+			agentDir: "/nonexistent/agent",
+		}).snapshot("/tmp");
+		const source = structuredClone(records);
+
+		const stored = Object.fromEntries(Object.entries(records).map(([name, r]) => [name, maskSessionEntry(r, mask)]));
+		const { header, ...entries } = records;
+		const shared = buildShareSnapshot({
+			getHeader: () => header,
+			getEntries: () => Object.values(entries),
+			getLeafId: () => null,
+			storeMask: () => mask,
+		} as unknown as SessionManager);
+
+		expect(stored).toEqual(records);
+		const names = Object.keys(entries);
+		const read = Object.fromEntries(shared.entries.map((each, index) => [names[index], each]));
+		expect(placesOf(held, { header: shared.header, ...read })).toEqual([
+			"header.id",
+			"header.timestamp",
+			"any.id",
+			"any.parentId",
+			"any.timestamp",
+			"custom.customType",
+			"customMessage.customType",
+			"label.targetId",
+			"user.message.timestamp",
+			"assistant.message.content.2.id",
+			"result.message.toolCallId",
+			"extension.message.customType",
+			"hook.message.customType",
+		]);
+		expect(records).toEqual(source);
+	});
+
+	test("leaves a linking key standing at its own place only", () => {
+		const secret = "linkingkeyleak-NNNNN";
+		const odd = entry(secret, { type: "a_type_nobody_knows", nest: { id: secret, type: secret, note: secret } });
+		const call = assistant([{ type: "toolCall", id: secret, name: "read", arguments: { id: secret, path: secret } }]);
+		const shared = JSON.parse(snapshot([odd, call], redactor(secret))) as SessionData;
+		expect(placesOf(secret, shared.entries)).toEqual(["0.id", "1.message.content.0.id"]);
+	});
+
+	// An assistant's `inputTransformations` take any field and any `type`: a name every object inherits, and a
+	// record that only calls itself an image or a tool call, must not be read as the structure they imitate.
+	test("masks a field that imitates a linking name or a content block", () => {
+		const secret = "imitationleak-PPPPP";
+		const call = assistant(
+			[{ type: "toolCall", id: "c1", name: "read", arguments: { type: "image", note: secret } }],
+			{
+				inputTransformations: [
+					{ type: "rewrite", toString: secret, constructor: secret, hasOwnProperty: secret, reason: secret },
+					{ type: "image", reason: secret, data: secret },
+					{ type: "toolCall", arguments: { note: secret } },
+				],
+			},
+		);
+		const flat = snapshot([messageEntry("u1", null, "hello"), call], redactor(secret));
+		expect(flat).not.toContain(secret);
+	});
+
+	// A rule that matches inside base64 would break the picture. A `custom_message` entry holds its blocks in its own
+	// `content`, not under `message`.
+	test("keeps the bytes of an image, in a message and in a custom_message entry", () => {
+		const data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jD3sAAAAASUVORK5CYII=";
+		const secret = "keptbytesleak-QQQQQ";
+		const content = [
+			{ type: "image", data, mimeType: "image/png" },
+			{ type: "text", text: `about ${secret}` },
+		];
+		const obfuscator = new SecretObfuscator([plain(secret), { type: "regex", content: "[A-Za-z0-9+/]{24,}" }]);
+		for (const picture of [
+			message("img", { role: "user", content }),
+			entry("cm1", { type: "custom_message", customType: "note", display: true, content }),
+		]) {
+			const flat = snapshot([picture], obfuscator);
+			expect(flat).toContain(`"data":"${data}","mimeType":"image/png"`);
+			expect(flat).not.toContain(secret);
+		}
+	});
+
+	test("masks already masked text to itself, for every kind of secret", () => {
+		const obfuscator = new SecretObfuscator([
+			plain("plainsecret-ABCDE"),
+			plain("namedsecret-FGHIJ", "FRIENDLY"),
+			{ type: "plain", content: "replacedsecret-KLMNO", mode: "replace" },
+			{ type: "regex", content: "tok_[a-z0-9]+" },
+		]);
+		const text = "plainsecret-ABCDE, namedsecret-FGHIJ, replacedsecret-KLMNO, tok_abc123";
+		const fallback = { from: "n", trigger: "request-error", reason: text };
+		const once = snapshot(
+			[messageEntry("u1", null, text), entry("mc", { type: "model_change", model: "m", fallback }, "u1")],
+			obfuscator,
+		);
+		for (const secret of text.split(", ")) expect(once).not.toContain(secret);
+		expect(JSON.stringify(buildShareSnapshot(manager(JSON.parse(once) as SessionData), { obfuscator }))).toBe(once);
+	});
+
+	test("leaves unlisted fields without a secret as they are, and a share with no secret to hide", () => {
+		const fallback = { from: "n", trigger: "request-error", reason: "429 Too Many Requests" };
+		const entries = [
+			messageEntry("u1", null, "nothing to hide"),
+			entry("mc", { type: "model_change", model: "m", fallback }, "u1"),
+		];
+		const untouched = snapshot(entries);
+		expect(untouched).toContain("429 Too Many Requests");
+		expect(snapshot(entries, new SecretObfuscator([]))).toBe(untouched);
+		expect(snapshot(entries, redactor("a-secret-nobody-wrote"))).toBe(untouched);
+	});
+
+	test("redacts every text of an error: the shown one, and the provider's own", () => {
+		const secret = "share-error-secret";
+		const failed = message("a1", {
+			role: "assistant",
+			content: [],
+			stopReason: "error",
+			errorMessage: `400 key ${secret} rejected`,
+			errorDisplayMessage: `400 key ${secret} rejected\nraw-http-request=/home/${secret}/dump.json`,
+			errorClassificationMessage: `400 key ${secret} rejected`,
+		});
+		const flat = snapshot([failed], redactor(secret));
+		expect(flat).not.toContain(secret);
+		expect(flat).toContain("raw-http-request=");
 	});
 
 	test("redacts tool calls, errors, and bash metadata and drops opaque provider replay", () => {
@@ -357,6 +831,21 @@ describe("buildShareSnapshot", () => {
 			expect(flat).toContain(`${friendlyName}_`);
 		}
 	});
+
+	test("redacts a regex secret at the bottom of tool arguments nested deeper than a recursive walk reaches", () => {
+		const call = assistant([
+			{ type: "toolCall", id: "call-1", name: "inspect", arguments: nestedChain({ leaf: regexSecret }) },
+		]);
+		const obfuscator = new SecretObfuscator([{ type: "regex", content: "tok_[a-z0-9]+" }]);
+
+		const shared = buildShareSnapshot(manager(sessionData([call], "a1")), { obfuscator });
+
+		const { message } = shared.entries[0] as Extract<SessionEntry, { type: "message" }>;
+		const { arguments: masked } = (message as AssistantMessage).content[0] as ToolCall;
+		const hidden = obfuscator.obfuscate(regexSecret);
+		expect(nestingOf(masked)).toEqual({ levels: DEEP_LEVELS, bottom: { leaf: hidden } });
+		expect(hidden).not.toContain(regexSecret);
+	});
 });
 
 describe("normalizeShareServerUrl", () => {
@@ -487,6 +976,36 @@ describe("shareSession", () => {
 			server.stop(true);
 		}
 	});
+
+	test("uploads a session holding a tool result nested deeper than JSON.stringify recurses", async () => {
+		const details = nestedChain({ leaf: "bottom" });
+		const content = [{ type: "text", text: "inspected" }];
+		const result = {
+			role: "toolResult",
+			toolCallId: "call-1",
+			toolName: "inspect",
+			content,
+			details,
+			isError: false,
+		};
+		const first = messageEntry("e1", null, "share me");
+		const { server, uploads, base } = shareServer();
+		try {
+			const shared = await shareSession(manager(sessionData([first, message("r1", result, "e1")], "r1")), {
+				serverUrl: base,
+			});
+
+			expect(shared.truncated).toBe(false);
+			const opened = await decodeUpload(shared.url, uploads[0]!);
+			expect(opened.entries[0]).toEqual(first);
+			const uploaded = (opened.entries[1] as Extract<SessionEntry, { type: "message" }>)
+				.message as ToolResultMessage;
+			expect(uploaded.content).toEqual([{ type: "text", text: "inspected" }]);
+			expect(nestingOf(uploaded.details)).toEqual({ levels: DEEP_LEVELS, bottom: { leaf: "bottom" } });
+		} finally {
+			server.stop(true);
+		}
+	}, 20_000);
 });
 
 describe("share command", () => {
@@ -514,5 +1033,111 @@ describe("share command", () => {
 		expect(stdout).toBe("");
 		expect(stderr).toBe(`Session "${sessionArg}" not found.\n`);
 		expect(await Bun.file(missingSession).exists()).toBe(false);
+	});
+
+	test("shares a session the configured SQL storage holds", async () => {
+		using tempDir = TempDir.createSync("omp-share-sql-");
+		const { server, uploads, base } = shareServer();
+		try {
+			const agentDir = path.join(tempDir.path(), "agent");
+			await Bun.write(path.join(agentDir, "config.yml"), `share:\n  serverUrl: ${base}\n`);
+			// What `session.storage: sql` reads: the database named by the connection-string file.
+			const database = `sqlite://${path.join(tempDir.path(), "sessions.db")}`;
+			const dsnFile = path.join(tempDir.path(), "dsn");
+			await Bun.write(dsnFile, `${database}\n`);
+			const sessionFile = path.join(tempDir.path(), "sessions/--project--/2026-10-04T00-00-00-000Z_sql-share.jsonl");
+			const client = new SQL(database);
+			const storage = await SqlSessionStorage.create({ client });
+			const entries = [messageEntry("u1", null, "only in the table")];
+			const { header } = sessionData(entries, "u1", { id: "sql-share", cwd: tempDir.path() });
+			await storage.writeText(sessionFile, `${[header, ...entries].map(line => JSON.stringify(line)).join("\n")}\n`);
+			await client.end();
+
+			const proc = Bun.spawn([process.execPath, CLI_ENTRY, "share", sessionFile], {
+				cwd: tempDir.path(),
+				env: {
+					...process.env,
+					NO_COLOR: "1",
+					PI_CODING_AGENT_DIR: agentDir,
+					OMP_SESSION_STORAGE: "sql",
+					OMP_SESSION_SQL_DSN_FILE: dsnFile,
+				},
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			const [exitCode, stdout, stderr] = await Promise.all([
+				proc.exited,
+				new Response(proc.stdout).text(),
+				new Response(proc.stderr).text(),
+			]);
+
+			expect(exitCode, stderr).toBe(0);
+			const url = stdout.match(/\S+#\S+/)?.[0] ?? "";
+			expect(JSON.stringify(await decodeUpload(url, uploads[0]!))).toContain("only in the table");
+		} finally {
+			server.stop(true);
+		}
+	}, 30_000);
+});
+
+// A redacted share throws the opaque state of an entry away. Reading it back from the cold store first costs a read and
+// a parse for each older entry on every share.
+describe("a redacted share over cold entries", () => {
+	const secret = "hunter2-XYZZY";
+	const bulk = { notes: [`${secret} ${"x".repeat(2048)}`] };
+	const cut = (id: string, parentId: string, firstKeptEntryId: string, fields: object = {}) =>
+		entry(id, { type: "compaction", summary: "done", firstKeptEntryId, tokensBefore: 10, ...fields }, parentId);
+	const started = (id: string, parentId: string | null) =>
+		entry(id, { type: "custom", customType: TOOL_EXECUTION_START_CUSTOM_TYPE, data: bulk }, parentId);
+
+	test.each([
+		{
+			of: "custom entries",
+			cold: ["x1", "x2"],
+			entries: [
+				started("x1", null),
+				started("x2", "x1"),
+				messageEntry("u1", "x2", "the token is in the markers"),
+				cut("c1", "u1", "u1"),
+			],
+		},
+		{
+			of: "summaries and custom messages",
+			cold: ["m0", "b0", "c0"],
+			entries: [
+				entry("m0", { type: "custom_message", customType: "note", content: "short", display: true, details: bulk }),
+				entry("b0", { type: "branch_summary", fromId: "m0", summary: "left", details: bulk }, "m0"),
+				cut("c0", "b0", "b0", { details: bulk, preserveData: bulk }),
+				messageEntry("u1", "c0", "the token is in the details"),
+				cut("c1", "u1", "u1"),
+			],
+		},
+	])("leaves the dropped state of $of unread, and shares what whole entries give", async ({ cold, entries }) => {
+		using dir = TempDir.createSync("omp-share-cold-");
+		const file = path.join(dir.path(), "session.jsonl");
+		const { header } = sessionData([...entries], "c1", { cwd: dir.path() });
+		await Bun.write(file, [header, ...entries].map(line => `${JSON.stringify(line)}\n`).join(""));
+		const opened = (coldStore: boolean) =>
+			SessionManager.open(file, undefined, new FileSessionStorage(), { suppressBreadcrumb: true, coldStore });
+		const coldSession = await opened(true);
+		const whole = await opened(false);
+		const { server, uploads, base } = shareServer();
+		try {
+			const obfuscator = redactor(secret);
+			expect(cold.map(id => isColdEntry(coldSession.getEntry(id)!))).toEqual(cold.map(() => true));
+			const readsBefore = coldSession.coldStoreStats().materializations;
+
+			const shared = JSON.stringify(buildShareSnapshot(coldSession, { obfuscator }));
+			const { url } = await shareSession(coldSession, { serverUrl: base, obfuscator });
+
+			expect(coldSession.coldStoreStats().materializations).toBe(readsBefore);
+			expect(shared).toBe(JSON.stringify(buildShareSnapshot(whole, { obfuscator })));
+			expect(JSON.stringify(await decodeUpload(url, uploads[0]!))).toBe(shared);
+			expect(shared).not.toContain(secret);
+		} finally {
+			server.stop(true);
+			await coldSession.close();
+			await whole.close();
+		}
 	});
 });

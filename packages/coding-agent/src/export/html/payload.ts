@@ -23,9 +23,26 @@ const CHUNK_BYTES = 3 << 20;
 const STREAM_DEPTH = 4;
 
 /**
+ * One transcript entry array whose elements are serialized one at a time, and
+ * how to prepare an element before it is serialized. A caller registers the
+ * arrays by identity, so a payload field that happens to be called `entries`
+ * is never mistaken for a transcript.
+ */
+export interface PayloadPreparation {
+	/** Entry arrays, matched by identity. */
+	arrays: ReadonlySet<readonly unknown[]>;
+	/** What to serialize in place of `entry`; its result is released once its pieces are written. */
+	prepare(entry: unknown): Promise<unknown>;
+}
+
+/**
  * Write `value` to `sink` as base64 of its UTF-8 JSON, byte-identical to
  * `Buffer.from(JSON.stringify(value)).toBase64()`, without materializing either
  * string. Only a single entry-sized JSON piece and one chunk are resident.
+ *
+ * With `preparation`, each element of a registered array is prepared, written
+ * and released before the next one is prepared, so a preparation that
+ * materializes stored images never holds the whole transcript at once.
  *
  * Yields to the event loop after every chunk: the per-entry JSON and base64
  * strings are garbage the moment they are written, and a synchronous loop
@@ -35,7 +52,12 @@ const STREAM_DEPTH = 4;
  * `chunkBytes` (≥ 6) bounds each write; tests shrink it to exercise boundaries.
  * Throws whatever `JSON.stringify` throws (e.g. on `bigint` or cycles).
  */
-export async function writeBase64Json(value: unknown, sink: ChunkSink, chunkBytes = CHUNK_BYTES): Promise<void> {
+export async function writeBase64Json(
+	value: unknown,
+	sink: ChunkSink,
+	chunkBytes = CHUNK_BYTES,
+	preparation?: PayloadPreparation,
+): Promise<void> {
 	const encoder = new TextEncoder();
 	const buffer = new Uint8Array(chunkBytes);
 	let length = 0;
@@ -48,8 +70,14 @@ export async function writeBase64Json(value: unknown, sink: ChunkSink, chunkByte
 		length -= count;
 		await Bun.sleep(0);
 	};
-	for (const piece of jsonPieces(value, STREAM_DEPTH)) {
-		let rest = piece;
+	const pieces = jsonPieces(value, STREAM_DEPTH, preparation);
+	let step = pieces.next();
+	while (!step.done) {
+		if (step.value instanceof Promise) {
+			step = pieces.next(await step.value);
+			continue;
+		}
+		let rest = step.value;
 		while (rest.length > 0) {
 			// encodeInto stops before a code point that does not fit; flushing frees room for it.
 			const { read, written } = encoder.encodeInto(rest, buffer.subarray(length));
@@ -57,6 +85,7 @@ export async function writeBase64Json(value: unknown, sink: ChunkSink, chunkByte
 			rest = rest.slice(read);
 			if (rest.length > 0) await flush(false);
 		}
+		step = pieces.next();
 	}
 	await flush(true);
 }
@@ -76,16 +105,24 @@ function isPlainObject(value: object): value is Record<string, unknown> {
  * Yield the JSON text of `value` in pieces whose concatenation equals
  * `JSON.stringify(value)`, descending `depth` levels into arrays and plain
  * objects. Anything deeper, or with custom serialization, is stringified whole.
+ * An element of a `preparation` array is yielded as the promise of what to
+ * write for it, which `next` hands back: an async generator would cost every
+ * piece of a long session a turn of the microtask queue.
  */
-function* jsonPieces(value: unknown, depth: number): Generator<string> {
+function* jsonPieces(
+	value: unknown,
+	depth: number,
+	preparation: PayloadPreparation | undefined,
+): Generator<string | Promise<unknown>, void, unknown> {
 	if (depth > 0 && typeof value === "object" && value !== null && !("toJSON" in value)) {
 		if (Array.isArray(value)) {
+			const prepared = preparation?.arrays.has(value) ? preparation : undefined;
 			yield "[";
 			for (let i = 0; i < value.length; i++) {
 				if (i > 0) yield ",";
-				const item: unknown = value[i];
+				const item: unknown = prepared ? yield prepared.prepare(value[i]) : value[i];
 				if (omittedByJson(item)) yield "null";
-				else yield* jsonPieces(item, depth - 1);
+				else yield* jsonPieces(item, depth - 1, preparation);
 			}
 			yield "]";
 			return;
@@ -98,7 +135,7 @@ function* jsonPieces(value: unknown, depth: number): Generator<string> {
 				if (omittedByJson(item)) continue;
 				yield `${separator}${JSON.stringify(key)}:`;
 				separator = ",";
-				yield* jsonPieces(item, depth - 1);
+				yield* jsonPieces(item, depth - 1, preparation);
 			}
 			yield "}";
 			return;

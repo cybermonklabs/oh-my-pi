@@ -9,7 +9,7 @@ import { SessionManager } from "../../session/session-manager";
 import type { SessionStorage } from "../../session/session-storage";
 import { collectSubSessions, type SubSession } from "../../session/sub-sessions";
 import type { ExportThemeNames } from "./args";
-import { writeBase64Json } from "./payload";
+import { type PayloadPreparation, writeBase64Json } from "./payload";
 import templateHtml from "./template.html.txt" with { type: "text" };
 import viewerAsset from "./viewer.generated.json" with { type: "json" };
 import { exportThemeStyles, webExportThemeVars } from "./web-palette";
@@ -69,7 +69,7 @@ export interface ExportOptions {
 	themeNames?: ExportThemeNames;
 	/** Embed subagent session transcripts found next to the session file (default true). */
 	includeSubSessions?: boolean;
-	/** Rewrites the document, subagent transcripts included, before its trace is built and it is written. */
+	/** Rewrites the document, subagent transcripts and stored images included, before its trace is built and it is written. */
 	mask?: (data: SessionData) => SessionData;
 }
 
@@ -242,7 +242,12 @@ async function collectExportSubSessions(
  * base64 payload so no string ever holds the whole session (#17741). A failed
  * write removes the partial file.
  */
-async function writeExportHtml(sessionData: SessionData, outputPath: string, opts: ExportOptions): Promise<void> {
+async function writeExportHtml(
+	sessionData: SessionData,
+	outputPath: string,
+	opts: ExportOptions,
+	preparation: PayloadPreparation | undefined,
+): Promise<void> {
 	const palette = opts.palette ?? (opts.themeName ? "theme" : "web");
 	const themeStyles = palette === "theme" ? await generateThemeStyles(palette, opts.themeNames, opts.themeName) : "";
 	// Function replacement so `$'`, `$&`, `$$`, `$n` in the CSS are not substitution patterns.
@@ -254,7 +259,7 @@ async function writeExportHtml(sessionData: SessionData, outputPath: string, opt
 	const writer = Bun.file(outputPath).writer();
 	try {
 		writer.write(page.slice(0, marker));
-		await writeBase64Json(sessionData, writer);
+		await writeBase64Json(sessionData, writer, undefined, preparation);
 		writer.write(page.slice(marker + SESSION_DATA_MARKER.length));
 		await writer.end();
 	} catch (err) {
@@ -270,20 +275,32 @@ async function exportSessionData(
 	sessionData: SessionData,
 	sessionFile: string,
 	opts: ExportOptions,
-	storage: SessionStorage,
+	sm: SessionManager,
 ): Promise<string> {
 	if (opts.includeSubSessions !== false) {
-		const subSessions = await collectExportSubSessions(sessionFile, storage);
+		const subSessions = await collectExportSubSessions(sessionFile, sm.getStorage());
 		if (Object.keys(subSessions).length > 0) sessionData.subSessions = subSessions;
 	}
-	const shown = opts.mask ? opts.mask(sessionData) : sessionData;
+	const transcripts = [sessionData, ...Object.values(sessionData.subSessions ?? {})];
+	let shown = sessionData;
+	let preparation: PayloadPreparation | undefined;
+	if (opts.mask) {
+		// The mask has to read the text that a reference stands for, so nothing is resolved after it.
+		for (const transcript of transcripts) transcript.entries = await sm.resolveReadOnlyImages(transcript.entries);
+		shown = opts.mask(sessionData);
+	} else {
+		preparation = {
+			arrays: new Set(transcripts.map(transcript => transcript.entries)),
+			prepare: async entry => (await sm.resolveReadOnlyImages([entry as SessionEntry]))[0],
+		};
+	}
 	shown.trace = buildSessionTraceFromSnapshots(shown, shown.subSessions);
 
 	// Resolve once: Bun on Windows fails to mkdir relative paths that normalize to cwd (oven-sh/bun#45059).
 	const outputPath = path.resolve(
 		opts.outputPath || `${APP_NAME}-session-${path.basename(sessionFile, ".jsonl")}.html`,
 	);
-	await writeExportHtml(shown, outputPath, opts);
+	await writeExportHtml(shown, outputPath, opts, preparation);
 	return outputPath;
 }
 
@@ -298,7 +315,7 @@ export async function exportSessionToHtml(
 	const sessionFile = sm.getSessionFile();
 	if (!sessionFile) throw new Error("Cannot export in-memory session to HTML");
 
-	return exportSessionData(buildSessionData(sm, state), sessionFile, opts, sm.getStorage());
+	return exportSessionData(buildSessionData(sm, state), sessionFile, opts, sm);
 }
 
 /** Export session file to HTML (standalone). */
@@ -319,5 +336,5 @@ export async function exportFromFile(inputPath: string, options?: ExportOptions 
 	// Opening an archived (`.jsonl.gz`) session restores it, so the artifact
 	// tree — and the subagent transcripts in it — is at the live path, not
 	// beside the file the caller named.
-	return exportSessionData(buildSessionData(sm), sm.getSessionFile() ?? inputPath, opts, sm.getStorage());
+	return exportSessionData(buildSessionData(sm), sm.getSessionFile() ?? inputPath, opts, sm);
 }

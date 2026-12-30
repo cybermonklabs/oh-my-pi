@@ -263,8 +263,36 @@ export interface SessionStorageStat {
 	 * callers fall back to the transcript's own header timestamp.
 	 */
 	birthtimeMs?: number;
-	/** Names the file behind the path (its device and inode). A key-indexed backend has none and omits it. */
+	/**
+	 * Names the file behind the path (its device and inode). A key-indexed backend has none and omits it, as does a file
+	 * system that numbers no file.
+	 */
 	identity?: string;
+}
+
+/**
+ * The file `path` names now ({@link SessionStorageStat.identity}); `undefined` also where there is none. A store that is
+ * not on files is not asked: it answers a synchronous stat only for a path it loaded.
+ */
+export function sessionFileIdentity(storage: SessionStorage, path: string): string | undefined {
+	if (!(storage instanceof FileSessionStorage)) return undefined;
+	try {
+		return storage.statSync(path).identity;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Whether a path that named the file `expected` now names another, `found`. Some network mounts number a file anew at each
+ * look, so `lookAgain` must find the same one; there, and where either identity is unknown, the size decides alone.
+ */
+export function namesAnotherFile(
+	expected: string | undefined,
+	found: string | undefined,
+	lookAgain: () => string | undefined,
+): boolean {
+	return expected !== undefined && found !== undefined && found !== expected && lookAgain() === found;
 }
 
 export interface SessionStorageWriter {
@@ -308,6 +336,10 @@ export interface SessionStorageWriter {
 export interface SessionStorageWriteOptions {
 	/** Current UTF-8 byte length, or `null` when the target must not exist. */
 	expectedSize?: number | null;
+	/** The file the target must be ({@link SessionStorageStat.identity}): another session's can have the same length. */
+	expectedIdentity?: string;
+	/** Told which file the write put at the target, before another cooperating writer can replace it. */
+	onPublished?: (identity: string | undefined) => void;
 }
 
 /**
@@ -321,7 +353,10 @@ export class SessionWriteConflictError extends Error {
 
 	constructor(path: string, expectedSize: number | null, actualSize: number | null) {
 		const expected = expectedSize === null ? "missing" : `${expectedSize} bytes`;
-		const actual = actualSize === null ? "missing" : `${actualSize} bytes`;
+		const actual =
+			actualSize === null
+				? "missing"
+				: `${actualSize === expectedSize ? "another file of " : ""}${actualSize} bytes`;
 		super(`Session file changed before rewrite: ${path} (expected ${expected}, found ${actual}).`);
 		this.name = "SessionWriteConflictError";
 		this.path = path;
@@ -1331,6 +1366,11 @@ interface SessionWriterOptions {
 	onError?: (err: Error) => void;
 	/** SessionManager closes its descriptor before acknowledging a move freeze. */
 	managed?: boolean;
+	/**
+	 * The file the writer appends to ({@link SessionStorageStat.identity}). An append that finds another at the path
+	 * throws {@link SessionWriteConflictError}; without it, the writer goes on in the file that is there.
+	 */
+	expectedIdentity?: string;
 }
 
 const writerRegistry = new FinalizationRegistry<{ fd: number; lease?: LeaseHandle }>(({ fd, lease }) => {
@@ -1371,6 +1411,17 @@ function statPathByHandle(filePath: string): fs.BigIntStats | undefined {
 	}
 }
 
+function fileStat(path: string): SessionStorageStat {
+	const stats = fs.statSync(path);
+	return {
+		size: stats.size,
+		mtimeMs: stats.mtimeMs,
+		mtime: stats.mtime,
+		birthtimeMs: stats.birthtimeMs,
+		identity: stats.ino ? `${stats.dev}:${stats.ino}` : undefined,
+	};
+}
+
 class FileSessionStorageWriter implements SessionStorageWriter {
 	#fd: number;
 	/** Identity of the file `#fd` is open on: fixed for the descriptor's lifetime, so read once per descriptor. */
@@ -1390,6 +1441,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	readonly #lease: LeaseHandle | undefined;
 	readonly #publishPath: string;
 	readonly #profile: string;
+	readonly #expectedIdentity: string | undefined;
 	#closed = false;
 	#error: Error | undefined;
 	#onError: ((err: Error) => void) | undefined;
@@ -1406,6 +1458,8 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		this.#profile = profile;
 		this.#lease = lease;
 		this.#onError = options?.onError;
+		this.#expectedIdentity = options?.expectedIdentity;
+		this.#assertExpectedFile();
 		const flags = options?.flags ?? "a";
 		const dirStat = fs.statSync(path.dirname(fpath), { bigint: true });
 		this.#dirIdentity = { ino: dirStat.ino, dev: dirStat.dev, birthtimeNs: dirStat.birthtimeNs };
@@ -1416,6 +1470,19 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		);
 		// Register for cleanup if abandoned without close()
 		writerRegistry.register(this, { fd: this.#fd, lease }, this);
+	}
+
+	#assertExpectedFile(): void {
+		if (this.#expectedIdentity === undefined) return;
+		let found: SessionStorageStat;
+		let replaced: boolean;
+		try {
+			found = fileStat(this.#fpath);
+			replaced = namesAnotherFile(this.#expectedIdentity, found.identity, () => fileStat(this.#fpath).identity);
+		} catch (err) {
+			throw isEnoent(err) ? new SessionFileMissingError(this.#fpath) : err;
+		}
+		if (replaced) throw new SessionWriteConflictError(this.#fpath, found.size, found.size);
 	}
 
 	#heldFile(): { ino: bigint; dev: bigint } {
@@ -1457,7 +1524,9 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	 * A publish that renamed a fresh file over the session path leaves this
 	 * writer's descriptor on the orphaned previous inode, where the append would
 	 * be silently lost. Under the publish lock no cooperating replacement can
-	 * interleave, so re-open the live path when its identity changed.
+	 * interleave, so re-open the live path when its identity changed. A writer
+	 * opened for one file throws {@link SessionWriteConflictError} instead: its
+	 * caller reads what replaced it first.
 	 *
 	 * A missing path in the same directory lost just the journal: throws
 	 * {@link SessionFileMissingError} so the caller republishes it. A directory
@@ -1472,6 +1541,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		const namesHeld = this.#pathNamesHeld();
 		if (namesHeld === undefined && this.#directoryKept()) throw new SessionFileMissingError(this.#fpath);
 		if (namesHeld !== false) return fs.fstatSync(this.#fd).size;
+		this.#assertExpectedFile();
 		const nextFd = fs.openSync(this.#fpath, SESSION_WRITE_FLAGS | fs.constants.O_APPEND);
 		writerRegistry.unregister(this);
 		try {
@@ -1576,7 +1646,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 			}
 		} catch (err) {
 			// Not a storage failure: the caller republishes the whole journal, so the writer stays usable.
-			if (err instanceof SessionFileMissingError) throw err;
+			if (err instanceof SessionFileMissingError || err instanceof SessionWriteConflictError) throw err;
 			throw this.#recordError(err);
 		}
 	}
@@ -2142,8 +2212,9 @@ const PUBLISH_LOCK_POLL_MS = 2;
 
 /**
  * The lock file of the writes of the journal `target`. It lies beside the journal, so every process that reaches the
- * journal meets this lock, by whatever path it came and whatever its home or state directory is. The name is also the
- * one older builds lock, which keeps a running one out. On Windows it only names a mutex, and no file exists.
+ * journal meets this lock, by whatever path it came and whatever its home or state directory is. Older builds lock the
+ * same name, but one that opened the file just before this build removed it is not kept out. On Windows the path only
+ * names a mutex, and no file exists.
  */
 function publishLockFile(target: string): string {
 	return path.join(fs.realpathSync(path.dirname(target)), `.${path.basename(target)}.lock.os`);
@@ -2481,16 +2552,19 @@ export class FileSessionStorage implements SessionStorage {
 	/** Maintenance of an explicit --agent-dir must use that profile's broker namespace. */
 	constructor(readonly profile?: string) {}
 
-	#assertExpectedSize(fpath: string, expectedSize: number | null | undefined): void {
+	#assertExpectedFile(fpath: string, { expectedSize, expectedIdentity }: SessionStorageWriteOptions = {}): void {
 		if (expectedSize === undefined) return;
 		let actualSize: number | null;
+		let replaced = false;
 		try {
-			actualSize = fs.statSync(fpath).size;
+			const found = fileStat(fpath);
+			actualSize = found.size;
+			replaced = namesAnotherFile(expectedIdentity, found.identity, () => fileStat(fpath).identity);
 		} catch (error) {
 			if (!isEnoent(error)) throw error;
 			actualSize = null;
 		}
-		if (actualSize !== expectedSize) {
+		if (replaced || actualSize !== expectedSize) {
 			throw new SessionWriteConflictError(fpath, expectedSize, actualSize);
 		}
 	}
@@ -2542,7 +2616,7 @@ export class FileSessionStorage implements SessionStorage {
 		// locked re-check below can only fail, so a staged temp would be written
 		// only to be discarded. Session sizes reach hundreds of MB, so a
 		// contested publish must not pay a full-body write on every attempt.
-		this.#assertExpectedSize(target, options?.expectedSize);
+		this.#assertExpectedFile(target, options);
 		const tempPath = sessionStagingPath(target);
 		try {
 			stage(tempPath);
@@ -2555,13 +2629,14 @@ export class FileSessionStorage implements SessionStorage {
 		// append between the size check and the rename.
 		try {
 			this.#withPublishLock(target, () => {
-				this.#assertExpectedSize(target, options?.expectedSize);
+				this.#assertExpectedFile(target, options);
 				try {
 					this.renameSync(tempPath, target);
 				} catch (err) {
 					if (!hasFsCode(err, "EPERM")) throw toError(err);
 					this.#replaceSessionFileAfterEpermSync(tempPath, target, err);
 				}
+				options?.onPublished?.(sessionFileIdentity(this, target));
 			});
 		} catch (err) {
 			this.#discardTemp(tempPath, target);
@@ -2588,14 +2663,7 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	statSync(path: string): SessionStorageStat {
-		const stats = fs.statSync(path);
-		return {
-			size: stats.size,
-			mtimeMs: stats.mtimeMs,
-			mtime: stats.mtime,
-			birthtimeMs: stats.birthtimeMs,
-			identity: `${stats.dev}:${stats.ino}`,
-		};
+		return fileStat(path);
 	}
 
 	trackTranscriptDirectories(): TranscriptDirectorySnapshot | undefined {
@@ -2788,7 +2856,7 @@ export class FileSessionStorage implements SessionStorage {
 		// that is already doomed does not write a full-body temp only to
 		// discard it. A superseded rewrite skips staging for the same reason.
 		if (options?.commitGuard && !options.commitGuard()) return;
-		this.#assertExpectedSize(target, options?.expectedSize);
+		this.#assertExpectedFile(target, options);
 		const tempPath = sessionStagingPath(target);
 		try {
 			await stage(tempPath);
@@ -2809,14 +2877,14 @@ export class FileSessionStorage implements SessionStorage {
 			// its EPERM fallback): a cooperating appender or rewrite cannot
 			// interleave, and appenders re-open a replaced path before writing.
 			this.#withPublishLock(target, () => {
-				this.#assertExpectedSize(target, options?.expectedSize);
+				this.#assertExpectedFile(target, options);
 				try {
 					this.renameSync(tempPath, target);
-					return;
 				} catch (err) {
 					if (!hasFsCode(err, "EPERM")) throw toError(err);
 					this.#replaceSessionFileAfterEpermSync(tempPath, target, err, options?.commitGuard);
 				}
+				options?.onPublished?.(sessionFileIdentity(this, target));
 			});
 		} catch (err) {
 			this.#discardTemp(tempPath, target);

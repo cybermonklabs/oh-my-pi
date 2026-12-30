@@ -13,7 +13,8 @@ import { MARKER_PREFIX } from "../secrets/session-store-matcher";
 import { isColdEntry, setOwnField } from "./cold-entries";
 import { INTERRUPTED_THINKING_MESSAGE_TYPE, stripImagesFromMessage } from "./messages";
 import type { CustomEntry, FileEntry, SessionEntry } from "./session-entries";
-import type { IdleCompactionMarkerInfo } from "./compaction/labels";
+import { getLatestCompactionEntry, getOpenAiRemoteCompactionPayload } from "./session-context";
+import { type IdleCompactionMarkerInfo, isIdleCompactionMarkerInfo } from "./compaction/labels";
 
 import { maskEntryFields, maskMessageFields, maskSessionEntry, maskStoredData } from "./session-entry-mask";
 import {
@@ -48,6 +49,7 @@ export type ShakeEdit = { entryId: string } & (
 				| { kind: "toolExchange"; assistantId: string; toolCallId: string; toolName: string; callTokens: number }
 			))
 );
+type PassageEdit = Extract<ShakeEdit, { kind: "block" | "prose" }>;
 /** A single ordered pass, including its replay timestamp and provider usage adjustment. */
 export interface ShakeDelta {
 	at: number;
@@ -577,7 +579,7 @@ function applyPass(path: SessionEntry[], indices: ReadonlyMap<string, number>, d
 }
 
 /** A shake record's data as a file gives it: what each edit holds is checked when it is applied. */
-type StoredDelta = { at: number; ops: readonly unknown[]; anchor?: unknown };
+type StoredDelta = { at: number; ops: readonly unknown[]; marker?: unknown; anchor?: unknown };
 
 function isStoredDelta(data: unknown): data is StoredDelta {
 	return isRecord(data) && nonnegative(data.at) && Array.isArray(data.ops);
@@ -702,8 +704,8 @@ function textBlockIndices(entry: Editable): number[] {
 /**
  * `edits` of one shake as the store holds them, each with the fields of an edit alone and its text masked. One that
  * finds its target by text names the place and the digest of the text in `stored`; one that finds none in `live`
- * shortens nothing and is masked as free data. The edit of a passage is left out where the store shows no place for it,
- * so a later session reads that passage whole, and where another passage takes the marker it lies in.
+ * shortens nothing and is masked as free data. The edit of a passage is left out where another passage takes the marker
+ * it lies in, and where the store shows no place for it: a later session reads that passage whole, and `whole` names it.
  */
 function storedEdits(
 	edits: readonly ShakeEdit[],
@@ -711,8 +713,9 @@ function storedEdits(
 	stored: readonly SessionEntry[],
 	indices: ReadonlyMap<string, number>,
 	mask: SessionStoreMask,
-): ShakeEdit[] {
-	type Passages = Array<{ edit: Extract<ShakeEdit, { kind: "block" | "prose" }>; end: number }>;
+): { kept: ShakeEdit[]; whole: PassageEdit[] } {
+	const whole: PassageEdit[] = [];
+	type Passages = Array<{ edit: PassageEdit; end: number }>;
 	const texts = new Map<string, { source: TextSource; target: TextSource; blockIndex: number; passages: Passages }>();
 	/** What the store holds in place of an edit that finds its target by text; undefined for one it leaves out. */
 	const placed = new Map<ShakeEdit, ShakeEdit | undefined>();
@@ -759,6 +762,7 @@ function storedEdits(
 			const { kind, entryId, tokens } = passage.edit;
 			const start = offset(passage.edit.start, "start");
 			const end = start === undefined ? undefined : offset(passage.end, "end");
+			if (start === undefined || end === undefined) whole.push(passage.edit);
 			if (start === undefined || end === undefined || end <= start) {
 				placed.set(passage.edit, undefined);
 				continue;
@@ -777,7 +781,7 @@ function storedEdits(
 			});
 		}
 	}
-	return edits.flatMap((edit): ShakeEdit[] => {
+	const kept = edits.flatMap((edit): ShakeEdit[] => {
 		const { entryId } = edit;
 		switch (edit.kind) {
 			case "images":
@@ -792,20 +796,63 @@ function storedEdits(
 			}
 			default: {
 				if (!placed.has(edit)) return [maskStoredData(edit, mask)];
-				const kept = placed.get(edit);
-				return kept ? [kept] : [];
+				const place = placed.get(edit);
+				return place ? [place] : [];
 			}
 		}
 	});
+	return { kept, whole };
+}
+
+/**
+ * The counts of `delta` without what the passages in `whole` saved. The anchor counts a passage only where the prompt
+ * its reply measured held it: before the reply, and after a remote compaction, whose own history stands for the
+ * entries before it. `path` gives the entries before the shake.
+ */
+function countsWithout(
+	whole: readonly PassageEdit[],
+	{ marker, anchor }: StoredDelta,
+	path: readonly SessionEntry[],
+): Pick<StoredDelta, "marker" | "anchor"> {
+	const compaction = getLatestCompactionEntry(path);
+	const replacedTo = compaction && getOpenAiRemoteCompactionPayload(compaction) ? path.lastIndexOf(compaction) : -1;
+	const anchorAt = validAnchor(anchor) ? path.findIndex(entry => entry.id === anchor.entryId) : -1;
+	let freed = 0;
+	let credited = 0;
+	for (const { entryId, tokens, replacementTokens } of whole) {
+		const saved = Math.max(0, tokens - replacementTokens);
+		const at = path.findIndex(entry => entry.id === entryId);
+		freed += saved;
+		if (at > replacedTo && at < anchorAt) credited += saved;
+	}
+	const counts = { marker, anchor };
+	if (isIdleCompactionMarkerInfo(marker) && marker.tokensFreed !== undefined) {
+		const tokensFreed = Math.max(0, marker.tokensFreed - freed);
+		const tokensAfter = marker.tokensAfter === undefined ? undefined : Math.max(0, marker.tokensBefore - tokensFreed);
+		counts.marker = { ...marker, tokensFreed, tokensAfter };
+	}
+	if (validAnchor(anchor)) {
+		const { tokensRemoved, contextSnapshot } = anchor;
+		const { historyRewriteTokensRemoved = 0 } = contextSnapshot;
+		counts.anchor = {
+			...anchor,
+			tokensRemoved: Math.max(0, tokensRemoved - credited),
+			contextSnapshot: {
+				...contextSnapshot,
+				historyRewriteTokensRemoved: Math.max(0, historyRewriteTokensRemoved - credited),
+			},
+		};
+	}
+	return counts;
 }
 
 /**
  * `record`, a shake record, as the store holds it under `mask`; the live record keeps its values. The store holds each
  * target with its text masked, so what finds a passage or a result by its text differs there: the record names the
- * places and digests of the stored text, for the session a later open reads, and none of the text in memory. `path`
- * gives the entries before the record on its branch: each shake there is replayed on both texts, since an edit starts
- * from the text the ones before it left. Ids stay as written, as they do in the entries they name; every field that is
- * no part of a shake, as an extension's own record can hold, is masked or left out.
+ * places and digests of the stored text, for the session a later open reads, and none of the text in memory; its counts
+ * fit the edits it holds. `path` gives the entries before the record on its branch: each shake there is replayed on both
+ * texts, since an edit starts from the text the ones before it left. Ids stay as written, as they do in the entries they
+ * name; every field that is no part of a shake, as an extension's own record can hold, is masked or left out.
  */
 export function maskShakeRecord(
 	record: CustomEntry,
@@ -815,7 +862,7 @@ export function maskShakeRecord(
 	if (mask === null || mask.empty) return record;
 	const delta = record.data;
 	if (!isStoredDelta(delta)) return maskSessionEntry(record, mask);
-	const { ops, anchor, ...rest } = delta;
+	const { ops, marker: _marker, anchor: _anchor, ...rest } = delta;
 	const edits = ops.filter(isEdit);
 	const targets = new Set(edits.flatMap(edit => ("digest" in edit ? [edit.entryId] : [])));
 	const live: SessionEntry[] = [];
@@ -830,19 +877,19 @@ export function maskShakeRecord(
 			const { at } = entry.data;
 			const earlier = entry.data.ops.filter(isEdit).filter(edit => indices.has(edit.entryId));
 			if (earlier.length === 0) continue;
-			const kept = storedEdits(earlier, live, stored, indices, mask);
+			const { kept } = storedEdits(earlier, live, stored, indices, mask);
 			applyPass(live, indices, { at, ops: earlier });
 			applyPass(stored, indices, { at, ops: kept });
 		}
 	}
+	const { kept, whole } = storedEdits(edits, live, stored, indices, mask);
+	const { marker, anchor } = whole.length > 0 ? countsWithout(whole, delta, path()) : delta;
 	return {
 		...maskSessionEntry({ ...record, data: undefined }, mask),
 		data: {
 			...maskStoredData(rest, mask),
-			ops: [
-				...storedEdits(edits, live, stored, indices, mask),
-				...ops.filter(op => !isEdit(op)).map(op => maskStoredData(op, mask)),
-			],
+			...(marker !== undefined && { marker: maskStoredData(marker, mask) }),
+			ops: [...kept, ...ops.filter(op => !isEdit(op)).map(op => maskStoredData(op, mask))],
 			...(anchor !== undefined && {
 				anchor: validAnchor(anchor)
 					? {

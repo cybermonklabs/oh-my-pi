@@ -688,8 +688,10 @@ describe("an indexed session started while the previous session's publish is sti
 		manager.appendMessage(assistantMessage("previous session"));
 		await backend.writeHeld.promise;
 
-		const next = await manager.newSession();
+		// The one way to a new session that does not wait for the previous one's publish.
+		const next = await manager.newSession({ drop: true });
 		if (!next) throw new Error("expected a new session file");
+		await manager.ensureOnDisk();
 		manager.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
 		await storage.confirmWrites(next);
 		// The previous session's publish confirms only now, after the new

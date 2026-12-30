@@ -16,7 +16,9 @@ import {
 	type NestedWalk,
 	parseJsonlLenient,
 	parseJsonlLenientAsync,
+	restoreSymbolTags,
 	runNested,
+	structuredCloneDeep,
 } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { TRANSCRIPT_READ_CAP } from "../collab/protocol";
@@ -222,6 +224,8 @@ export interface SessionLoadResult {
 	malformedRecords: number;
 	/** Byte length of the snapshot actually parsed, or `null` when the path did not exist. */
 	sourceSize?: number | null;
+	/** The file at the path right before the read ({@link SessionStorageStat.identity}). */
+	sourceIdentity?: string;
 	contentSnapshot?: SessionContentSnapshot;
 	/**
 	 * {@link sessionSnapshotFingerprint} of the parsed snapshot, when the load was asked for a digest: what
@@ -563,7 +567,8 @@ const withReplacements = (bytes: Uint8Array): Uint8Array => new TextEncoder().en
 
 /**
  * The place in `bytes` of the offset `at` in `text`, which is `bytes` {@link withReplacements}: both hold the same line
- * ends. The parser reads one record per line, so an offset inside a line answers that line's end.
+ * ends, and the same line up to its first replacement. Past one, the parser stops only where the line's record ends,
+ * and that line's end answers for it.
  */
 function placeInBytes(bytes: Uint8Array, text: Uint8Array, at: number): number {
 	let line = 0;
@@ -572,7 +577,8 @@ function placeInBytes(bytes: Uint8Array, text: Uint8Array, at: number): number {
 		textLine = end + 1;
 		line = bytes.indexOf(0x0a, line) + 1;
 	}
-	return at === textLine ? line : bytes.indexOf(0x0a, line);
+	const place = line + at - textLine;
+	return isUtf8(bytes.subarray(line, place)) ? place : bytes.indexOf(0x0a, line);
 }
 
 function hasPayload(bytes: Uint8Array, start: number, end: number): boolean {
@@ -1146,16 +1152,17 @@ export async function loadSessionFile(
 	options: LoadSessionOptions = {},
 ): Promise<SessionLoadResult> {
 	try {
-		let statSize: number;
 		if (options.refresh) {
 			// The size chooses a read strategy, not whether a refreshing read reaches the backend.
-			statSize = refreshingViewSize(storage, filePath) ?? Number.POSITIVE_INFINITY;
-		} else {
-			// A key-indexed store answers the synchronous stat only for a path it loaded.
-			await storage.load?.({ paths: [filePath] });
-			statSize = storage.statSync(filePath).size;
+			const viewSize = refreshingViewSize(storage, filePath) ?? Number.POSITIVE_INFINITY;
+			return await loadWithKnownSize(filePath, storage, viewSize, options);
 		}
-		return await loadWithKnownSize(filePath, storage, statSize, options);
+		// A key-indexed store answers the synchronous stat only for a path it loaded.
+		await storage.load?.({ paths: [filePath] });
+		const { size, identity } = storage.statSync(filePath);
+		const loaded = await loadWithKnownSize(filePath, storage, size, options);
+		loaded.sourceIdentity = identity;
+		return loaded;
 	} catch (caught) {
 		const err = await restorePathComponentError(caught, filePath, storage);
 		if (options?.throwIfMissing && (isEnoent(err) || isEnotdir(err))) {
@@ -1194,6 +1201,8 @@ export interface SessionFileVisit {
 	malformedRecords: number;
 	/** Bytes read, or `null` when the path did not exist. */
 	sourceSize: number | null;
+	/** See {@link SessionLoadResult.sourceIdentity}. */
+	sourceIdentity?: string;
 	/** Raw post-header prefix fingerprint of the bytes visited, when requested. */
 	contentSnapshot?: SessionContentSnapshot;
 	/** Non-empty session data without a valid leading session header: nothing was visited. */
@@ -1234,6 +1243,7 @@ export async function visitLoadedSession(
 		titleSlot: loaded.titleSlot,
 		malformedRecords: loaded.malformedRecords,
 		sourceSize: loaded.sourceSize ?? null,
+		sourceIdentity: loaded.sourceIdentity,
 		contentSnapshot: loaded.contentSnapshot,
 		invalidHeader: loaded.invalidHeader,
 	};
@@ -1258,13 +1268,14 @@ export async function visitSessionFile(
 	options: LoadSessionOptions = {},
 ): Promise<SessionFileVisit> {
 	let size: number;
+	let sourceIdentity: string | undefined;
 	if (options.refresh) {
 		// A refreshing stream reads even a path the view holds as absent or has not loaded.
 		size = refreshingViewSize(storage, filePath) ?? Number.POSITIVE_INFINITY;
 	} else {
 		try {
 			await storage.load?.({ paths: [filePath] });
-			size = storage.statSync(filePath).size;
+			({ size, identity: sourceIdentity } = storage.statSync(filePath));
 		} catch (caught) {
 			return missingSessionVisit(caught, filePath, storage, options);
 		}
@@ -1313,6 +1324,7 @@ export async function visitSessionFile(
 			titleSlot,
 			malformedRecords,
 			sourceSize,
+			sourceIdentity,
 			contentSnapshot: fingerprint?.finish().snapshot,
 			invalidHeader: invalidHeader || (!sawEntry && malformedRecords > 0),
 		};
@@ -1652,6 +1664,37 @@ async function resolveBlobRefs(values: readonly unknown[], blobStore: BlobStore)
 			site.settle(await data);
 		}),
 	);
+}
+
+async function hasMissingLocalBlob(values: readonly unknown[], blobStore: BlobStore): Promise<boolean> {
+	const names = new Map<string, string | undefined>();
+	addBlobRefNames(values, names);
+	for (const hash of names.keys()) {
+		if (!(await blobStore.has(hash))) return true;
+	}
+	return false;
+}
+
+/**
+ * Restore images for detached consumers without changing tier contents or reference ownership: each of `values` that
+ * names an image or audio comes back as a copy with all its references resolved, any other one as itself. A blob that
+ * neither this machine nor the tier holds stays a reference.
+ */
+export async function resolveSessionReadOnlyImages<T extends object>(values: T[], blobStore: BlobStore): Promise<T[]> {
+	const copies: T[] = [];
+	const replay = values.map(value => {
+		if (!blobRefSites([value]).some(site => site.mirror)) return value;
+		const copy = structuredCloneDeep(value);
+		restoreSymbolTags(value, copy);
+		copies.push(copy);
+		return copy;
+	});
+	if (copies.length === 0) return values;
+	if (blobStore.tier && (await hasMissingLocalBlob(copies, blobStore))) {
+		await restoreTierBlobs(copies, blobStore, false);
+	}
+	await resolveBlobRefs(copies, blobStore);
+	return replay;
 }
 
 /** The non-header entries, with legacy truncated snapcompact frames repaired before their blobs resolve. */

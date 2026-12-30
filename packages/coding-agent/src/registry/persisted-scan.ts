@@ -35,7 +35,7 @@ import {
 	MAIN_AGENT_ID,
 } from "./agent-registry";
 import { EXTENSION_AGENT_ENTRY, type PersistedScanOptions, sessionFileBelongsToRoot } from "./persisted-agents";
-import { getAgentTombstonePath } from "./agent-tombstone";
+import { getAgentTombstonePath, localMarkerOfStoredAgent } from "./agent-tombstone";
 
 /** Maximum prefix entries inspected for task metadata. */
 const MAX_METADATA_LINES = 64;
@@ -908,8 +908,11 @@ async function registerPersistedSubagentsFromDir(
 		if ((!sameStorage || existing?.sessionFile !== sessionFile) && (await vibeOwned()).has(id)) continue;
 		let tombstoned = false;
 		try {
-			if (storage) tombstoned = await storage.exists(getAgentTombstonePath(sessionFile));
-			else {
+			if (storage) {
+				tombstoned =
+					(await storage.exists(getAgentTombstonePath(sessionFile))) ||
+					localMarkerOfStoredAgent(sessionFile) !== undefined;
+			} else {
 				await fs.promises.access(getAgentTombstonePath(sessionFile));
 				tombstoned = true;
 			}

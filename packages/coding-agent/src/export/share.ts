@@ -23,14 +23,13 @@ import type { AgentMessage, AgentState } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, UserContentBlock } from "@oh-my-pi/pi-ai";
 import { dropToolCallReasoningDetail } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
-import { $which, isRecord, logger } from "@oh-my-pi/pi-utils";
+import { $which, isRecord, logger, stringifyDeepJson, structuredCloneDeep } from "@oh-my-pi/pi-utils";
 import { DEFAULT_SHARE_URL } from "@oh-my-pi/pi-wire";
 import { $ } from "bun";
-import { obfuscateToolArguments } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { SecretValueSet } from "../secrets/placeholder";
 import { type SessionEntry, type SessionHeader, TITLE_CHANGE_ENTRY_TYPE } from "../session/session-entries";
-import { maskSessionEntry, maskStoredData, type TextMask } from "../session/session-entry-mask";
+import { maskSharedEntry, maskStoredData, type TextMask } from "../session/session-entry-mask";
 import type { SessionManager } from "../session/session-manager";
 import type { OutputMeta } from "../tools/output-meta-format";
 import type { SubSession } from "../session/sub-sessions";
@@ -76,8 +75,9 @@ export interface ShareSessionOptions {
 	 * so secrets that landed in persisted entries (tool outputs reading .env, etc.)
 	 * never leave the machine. Inline image bytes are preserved (size-trimmed
 	 * separately); opaque provider-replay blobs (`providerPayload`,
-	 * `redactedThinking`, `compaction.preserveData`) and untyped extension payloads
-	 * (`details`/`data`/`outputSchema`) are dropped rather than walked. Pass
+	 * `redactedThinking`, `compaction.preserveData`), untyped extension payloads
+	 * (`details`/`data`/`outputSchema`) and the state that only a resume or a revival
+	 * reads ({@link UNSHARED_FIELDS}) are dropped rather than walked. Pass
 	 * undefined to skip this redaction; the session's store mask
 	 * (`secrets.maskSessionStore`) applies either way.
 	 */
@@ -96,8 +96,8 @@ export interface ShareSessionResult {
 }
 
 /**
- * Build the snapshot that gets sealed and uploaded: redacted when an obfuscator is provided, then masked as the
- * session store is. The store's mask holds secrets the obfuscator may not (a `_FILE` variable's, or every
+ * Build the snapshot that gets sealed and uploaded: redacted when an obfuscator is provided, then masked with the
+ * session store's values. The store's mask holds secrets the obfuscator may not (a `_FILE` variable's, or every
  * environment one under `secrets.enabled: auto`), and the live entries hold their values.
  */
 export function buildShareSnapshot(sm: SessionManager, options?: ShareSessionOptions): SessionData {
@@ -113,16 +113,16 @@ export function maskForShare(sm: SessionManager, data: SessionData, obfuscator?:
 
 /**
  * `data` with `mask` applied to every text, whichever field holds it, so a field that the typed redaction does not
- * name cannot carry a secret out. Kept is what the session store keeps at its place, such as ids, roles and image
- * bytes.
+ * name cannot carry a secret out. Kept are the ids, types and roles the viewer links and tells entries by, and image
+ * bytes ({@link maskSharedEntry}): less than the session store keeps, whose copy a resume reads.
  */
 function maskEveryShareText(data: SessionData, mask: TextMask): SessionData {
 	return {
 		...data,
-		header: maskSessionEntry(data.header, mask),
+		header: maskSharedEntry(data.header, mask),
 		systemPrompt: maskStoredData(data.systemPrompt, mask),
 		tools: maskStoredData(data.tools, mask),
-		entries: data.entries.map(entry => maskSessionEntry(entry, mask)),
+		entries: data.entries.map(entry => maskSharedEntry(entry, mask)),
 		subSessions:
 			data.subSessions &&
 			Object.fromEntries(
@@ -130,12 +130,44 @@ function maskEveryShareText(data: SessionData, mask: TextMask): SessionData {
 					key,
 					{
 						...sub,
-						header: maskSessionEntry(sub.header, mask),
-						entries: sub.entries.map(entry => maskSessionEntry(entry, mask)),
+						header: maskSharedEntry(sub.header, mask),
+						entries: sub.entries.map(entry => maskSharedEntry(entry, mask)),
 					},
 				]),
 			),
 	};
+}
+
+/**
+ * The fields a redacted share leaves out of an entry of each type: opaque or untyped state, and state that only a
+ * resume or a revival reads.
+ */
+const UNSHARED_FIELDS: { readonly [type in SessionEntry["type"]]?: readonly string[] } = {
+	compaction: ["details", "preserveData"],
+	branch_summary: ["details"],
+	custom_message: ["details"],
+	custom: ["data"],
+	mode_change: ["data"],
+	model_usage: ["completion", "judgment"],
+	session_init: [
+		"outputSchema",
+		"workPoolYieldItems",
+		"spawnSpec",
+		"heldChangeBase",
+		"livePromptBuild",
+		"systemPromptSources",
+	],
+};
+
+/** `entry` without its {@link UNSHARED_FIELDS}, none of them read: a cold entry reads one by parsing its stored record. */
+function withoutUnsharedFields(entry: SessionEntry): SessionEntry {
+	const unshared = UNSHARED_FIELDS[entry.type];
+	if (!unshared?.some(field => Object.hasOwn(entry, field))) return entry;
+	const shared: Record<string, unknown> = {};
+	for (const key of Object.keys(entry)) {
+		if (!unshared.includes(key)) shared[key] = Reflect.get(entry, key);
+	}
+	return shared as unknown as SessionEntry;
 }
 
 /**
@@ -155,17 +187,14 @@ function collectShareRegexSecretValues(o: SecretObfuscator, data: SessionData): 
 			values.add(secretValue);
 		}
 	};
-	const addJsonStrings = (value: unknown): void => {
-		if (typeof value === "string") {
-			add(value);
-			return;
+	const addJsonStrings = (root: unknown): void => {
+		const pending = [root];
+		while (pending.length > 0) {
+			const value = pending.pop();
+			if (typeof value === "string") add(value);
+			else if (Array.isArray(value)) for (const item of value) pending.push(item);
+			else if (isRecord(value)) for (const item of Object.values(value)) pending.push(item);
 		}
-		if (Array.isArray(value)) {
-			for (const item of value) addJsonStrings(item);
-			return;
-		}
-		if (!isRecord(value)) return;
-		for (const item of Object.values(value)) addJsonStrings(item);
 	};
 	const addContent = (content: string | UserContentBlock[]): void => {
 		if (typeof content === "string") {
@@ -313,7 +342,7 @@ function redactSessionDataBatch(o: SecretObfuscator, data: SessionData): Session
 			...tool,
 			description: o.obfuscate(tool.description, sharedRegexSecretValues),
 		})),
-		entries: data.entries.map(entry => redactShareEntry(o, entry, sharedRegexSecretValues)),
+		entries: data.entries.map(entry => redactShareEntry(o, withoutUnsharedFields(entry), sharedRegexSecretValues)),
 		subSessions: data.subSessions
 			? Object.fromEntries(
 					Object.entries(data.subSessions).map(([key, sub]) => [
@@ -337,7 +366,7 @@ function redactShareSubSession(
 	return {
 		...sub,
 		header: redactShareHeader(o, sub.header, sharedRegexSecretValues),
-		entries: sub.entries.map(entry => redactShareEntry(o, entry, sharedRegexSecretValues)),
+		entries: sub.entries.map(entry => redactShareEntry(o, withoutUnsharedFields(entry), sharedRegexSecretValues)),
 	};
 }
 
@@ -489,8 +518,8 @@ function redactShareMessage(
 						if (block.type === "toolCall") {
 							return [
 								{
+									// With its `arguments` as they are: the last pass masks them, however deep they nest.
 									...block,
-									arguments: obfuscateToolArguments(o, block.arguments, sharedRegexSecretValues),
 									thoughtSignature: dropToolCallReasoningDetail(block.thoughtSignature),
 									intent:
 										block.intent === undefined
@@ -553,7 +582,11 @@ function redactShareMessage(
 
 /** Share the session; uploads to the share server unless `options.store` is `"gist"`. */
 export async function shareSession(sm: SessionManager, options?: ShareSessionOptions): Promise<ShareSessionResult> {
-	const data = buildShareSnapshot(sm, options);
+	const source = buildSessionData(sm, options?.state);
+	const entries = options?.obfuscator?.hasSecrets() ? source.entries.map(withoutUnsharedFields) : source.entries;
+	// Resolved before the masks, which have to read the text that a reference stands for.
+	const resolved = await sm.resolveReadOnlyImages(entries);
+	const data = maskForShare(sm, { ...source, entries: resolved }, options?.obfuscator);
 	const keyBytes = new Uint8Array(SHARE_KEY_BYTES);
 	crypto.getRandomValues(keyBytes);
 	const key = await crypto.subtle.importKey("raw", keyBytes, "AES-GCM", false, ["encrypt"]);
@@ -596,13 +629,13 @@ export async function sealToFit(key: CryptoKey, data: SessionData, maxBytes: num
 	if (sealed.byteLength <= maxBytes) return { sealed, truncated: false };
 
 	// Work on a deep copy; the caller may re-fit the original at another budget.
-	const working = structuredClone(data);
-	stripImagePayloads(working);
+	const working = structuredCloneDeep(data);
+	walkInPlace(working, stripImagePayloads);
 	sealed = await sealSessionData(key, working);
 	if (sealed.byteLength <= maxBytes) return { sealed, truncated: true };
 
 	for (const cap of TEXT_CAPS) {
-		capLongStrings(working, cap);
+		walkInPlace(working, (value, pending) => capLongStrings(value, cap, pending));
 		sealed = await sealSessionData(key, working);
 		if (sealed.byteLength <= maxBytes) return { sealed, truncated: true };
 	}
@@ -619,7 +652,8 @@ export async function sealToFit(key: CryptoKey, data: SessionData, maxBytes: num
 
 /** `[12B IV][AES-256-GCM(gzip(JSON))]` — decrypted and gunzipped by share-loader.js. */
 async function sealSessionData(key: CryptoKey, data: SessionData): Promise<Uint8Array<ArrayBuffer>> {
-	const compressed = Bun.gzipSync(new TextEncoder().encode(JSON.stringify(data)));
+	const json = stringifyDeepJson(data, { probeDepth: true }) as string;
+	const compressed = Bun.gzipSync(new TextEncoder().encode(json));
 	const iv = new Uint8Array(IV_LENGTH);
 	crypto.getRandomValues(iv);
 	const ciphertext = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, compressed));
@@ -629,8 +663,14 @@ async function sealSessionData(key: CryptoKey, data: SessionData): Promise<Uint8
 	return out;
 }
 
+/** Call `step` with `root` and with each value it adds to `pending`, on no call stack: an entry nests past what one holds. */
+function walkInPlace(root: unknown, step: (value: unknown, pending: unknown[]) => void): void {
+	const pending = [root];
+	while (pending.length > 0) step(pending.pop(), pending);
+}
+
 /** Replace inline image payloads (image blocks + data: URLs) with tiny placeholders, in place. */
-function stripImagePayloads(value: unknown): void {
+function stripImagePayloads(value: unknown, pending: unknown[]): void {
 	if (Array.isArray(value)) {
 		for (let i = 0; i < value.length; i++) {
 			const item: unknown = value[i];
@@ -638,7 +678,7 @@ function stripImagePayloads(value: unknown): void {
 				value[i] = { type: "text", text: IMAGE_OMITTED_TEXT };
 				continue;
 			}
-			stripImagePayloads(item);
+			pending.push(item);
 		}
 		return;
 	}
@@ -649,17 +689,17 @@ function stripImagePayloads(value: unknown): void {
 			if (v.length > 1024 && v.startsWith("data:")) value[k] = BLANK_IMAGE_DATA_URL;
 			continue;
 		}
-		stripImagePayloads(v);
+		pending.push(v);
 	}
 }
 
 /** Truncate every string longer than `cap`, in place. */
-function capLongStrings(value: unknown, cap: number): void {
+function capLongStrings(value: unknown, cap: number, pending: unknown[]): void {
 	if (Array.isArray(value)) {
 		for (let i = 0; i < value.length; i++) {
 			const item: unknown = value[i];
 			if (typeof item === "string" && item.length > cap) value[i] = `${item.slice(0, cap)}\n…[truncated for share]`;
-			else capLongStrings(item, cap);
+			else pending.push(item);
 		}
 		return;
 	}
@@ -670,7 +710,7 @@ function capLongStrings(value: unknown, cap: number): void {
 			if (v.length > cap) value[k] = `${v.slice(0, cap)}\n…[truncated for share]`;
 			continue;
 		}
-		capLongStrings(v, cap);
+		pending.push(v);
 	}
 }
 

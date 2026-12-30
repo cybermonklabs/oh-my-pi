@@ -24,12 +24,13 @@
  * - KR4: an entry's `message`, by `role`.
  * - KR5: a content block of an entry, of its message or of `compactionSummary.blocks`.
  * - KR6: a block's signature, kept unscanned except an OpenAI Responses reasoning item's summary and content texts.
- * - KR7: image or audio data outside a content array, each keeping what KR5's block of its kind keeps.
- *   At KR4, KR5, KR7-KR9 and KR11 alike, a media's `image_url` or `audio_url` keeps only a blob reference or a data
- *   URL's payload, since any other address can carry a token, and its type only what comes before the
- *   parameters, which can hold a file's name. An image's own `url` is a second address of its `data`: beside
- *   that data it is left out when it holds a value, and an address that is all there is of a media (that `url`
- *   without data, a provider file's `uri`, a Gemini `fileUri`) is kept.
+ * - KR7: image, audio or video data outside a content array, each keeping what KR5's block of its kind keeps.
+ *   At KR4, KR5, KR7-KR9 and KR11 alike, a media's bytes are kept as far as they are base64, and what follows is
+ *   masked. Its `image_url` or `audio_url` keeps only a blob reference or a data URL's payload, since any other
+ *   address can carry a token, and its type only what comes before the parameters, which can hold a file's
+ *   name. An image's own `url` is a second address of its `data`: beside that data it is left out when it holds
+ *   a value, and an address that is all there is of a media (that `url` without data, a provider file's `uri`,
+ *   a Gemini `fileUri`) is kept.
  * - KR8: a provider replay carrier: its protocol keys and ciphertext, each at its own place in it; an
  *   `anthropicCompaction` tool change keeps its `type`, its `tool`'s `type` and `name` and its whole
  *   `opaque` object, and a server tool's result content keeps fields by element type only.
@@ -52,6 +53,11 @@
  *   store gets the same bytes cold or whole. A snapcompact frame's `data`, which a load leaves as a
  *   reference, any other blob reference in free content, and image or audio data that is no blob
  *   reference, are masked.
+ *
+ * A share ({@link maskSharedEntry}) leaves the machine and is never resumed, so its walk keeps less at the same
+ * positions: the fields a row lists under `shared`, by which the share's viewer finds and tells entries, messages,
+ * blocks and results apart, and the base64 of a media (KR7) or its blob reference. A path, an address, a media's type,
+ * a signature, ciphertext and an `opaque` object are masked there like any other text.
  */
 import { isBoxedPrimitive } from "node:util/types";
 import { SERVICE_TIER_FAMILIES } from "@oh-my-pi/pi-ai";
@@ -110,6 +116,7 @@ type PositionName =
 	| "fallbackModel"
 	| "image"
 	| "audio"
+	| "video"
 	| "audioFormat"
 	| "providerFile"
 	| "providerPayload"
@@ -153,8 +160,12 @@ type PositionName =
 interface Position {
 	/** Fields kept as written when their value is a primitive string. */
 	readonly strings?: readonly string[];
+	/** Those of `strings` that a share keeps too: what its viewer finds an entry, a block or a result by. */
+	readonly shared?: readonly string[];
 	/** Fields holding a media's type, kept but for its parameters ({@link maskMediaType}). */
 	readonly mediaTypes?: readonly string[];
+	/** Fields holding a media's bytes in base64, or the blob reference in their place ({@link maskMediaData}). */
+	readonly mediaData?: readonly string[];
 	/** Fields holding a media's address, kept where it names or holds the media itself ({@link maskMediaUrl}). */
 	readonly mediaUrls?: readonly string[];
 	/** Fields holding another address of the `data` beside them, left out when it holds a value; kept where there is no `data`. */
@@ -183,7 +194,15 @@ interface Position {
 }
 
 /** The fields of a position that list names. */
-type ListedField = "strings" | "mediaTypes" | "mediaUrls" | "mirrors" | "stringArrays" | "wholeObjects";
+type ListedField =
+	| "strings"
+	| "shared"
+	| "mediaTypes"
+	| "mediaData"
+	| "mediaUrls"
+	| "mirrors"
+	| "stringArrays"
+	| "wholeObjects";
 
 /**
  * The keep rules, one row per position. A field is kept as written only where its row names it,
@@ -195,6 +214,7 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 	/** KR1: every entry; KR3 adds the fields of each entry `type`. */
 	entry: {
 		strings: ["type", "id", "parentId", "timestamp", "activeLeafId", "copyOf"],
+		shared: ["type", "id", "parentId", "timestamp"],
 		objects: { runtime: "runtime" },
 		variants: {
 			key: "type",
@@ -218,11 +238,15 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 				/** KR3. `summary` and `details` are masked. */
 				branch_summary: { strings: ["fromId"] },
 				/** KR3. `data` is masked. */
-				custom: { strings: ["customType"] },
+				custom: { strings: ["customType"], shared: ["customType"] },
 				/** KR3, KR5: its `content` blocks. `details` is masked. */
-				custom_message: { strings: ["customType", "attribution", "tag"], elements: { content: "block" } },
+				custom_message: {
+					strings: ["customType", "attribution", "tag"],
+					shared: ["customType"],
+					elements: { content: "block" },
+				},
 				/** KR3. `label` is masked. */
-				label: { strings: ["targetId"] },
+				label: { strings: ["targetId"], shared: ["targetId"] },
 				/** KR3. `title`, `previousTitle` and `trigger` are masked. */
 				title_change: { strings: ["source"] },
 				/** KR3. */
@@ -273,6 +297,7 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 			"requestCaptureStop",
 			"requestCaptureDestination",
 		],
+		shared: ["type", "id", "timestamp"],
 		stringArrays: ["additionalDirectories", "previousSessionFiles"],
 	},
 	/** KR1: the build that wrote an entry. `label` is masked. */
@@ -296,6 +321,7 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 	/** KR4: an entry's message, by `role`; KR5 its `content` blocks; KR8 its `providerPayload`. */
 	message: {
 		strings: ["role", "timestamp"],
+		shared: ["role", "timestamp"],
 		objects: { providerPayload: "providerPayload" },
 		elements: { content: "block" },
 		variants: {
@@ -330,12 +356,13 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 				/** KR4, KR7. `details` is masked. */
 				toolResult: {
 					strings: ["toolCallId", "toolName", "attribution"],
+					shared: ["toolCallId"],
 					objects: { providerMetadata: "toolResultMetadata" },
 				},
 				/** KR4. `details` is masked. */
-				custom: { strings: ["customType", "attribution", "tag"] },
+				custom: { strings: ["customType", "attribution", "tag"], shared: ["customType"] },
 				/** KR4. `details` is masked. */
-				hookMessage: { strings: ["customType", "attribution", "tag"] },
+				hookMessage: { strings: ["customType", "attribution", "tag"], shared: ["customType"] },
 				/** KR4. `summary` is masked. */
 				branchSummary: { strings: ["fromId"] },
 				/** KR4, KR5: its `blocks`; KR7: its `images`. `summary`, `shortSummary` and `warning` are masked. */
@@ -398,11 +425,12 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 	columnTruncated: { strings: ["unit", "artifactId", "selectorBase"] },
 	/** KR4. `filter` is masked. */
 	minimized: { strings: ["artifactId"] },
-	/** KR4: an element of a `fileMention` message's `files[]`; KR7: its `image` and `audio`. `path` and `content` are masked. */
-	fileMentionFile: { strings: ["skippedReason"], objects: { image: "image", audio: "audio" } },
+	/** KR4: an element of a `fileMention` message's `files[]`; KR7: its `image`, `audio` and `video`. `path` and `content` are masked. */
+	fileMentionFile: { strings: ["skippedReason"], objects: { image: "image", audio: "audio", video: "video" } },
 	/** KR5: an element of a `content[]` of an entry or its message, or of `compactionSummary.blocks[]`. */
 	block: {
 		strings: ["type"],
+		shared: ["type"],
 		variants: {
 			key: "type",
 			by: {
@@ -417,6 +445,7 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 				/** KR5, KR6. `intent` and `rawBlock` are masked; `arguments` is free data. */
 				toolCall: {
 					strings: ["id", "name", "customWireName", "namespace", "thoughtSignature"],
+					shared: ["id"],
 					objects: { providerMetadata: "toolCallMetadata" },
 					signature: "thoughtSignature",
 				},
@@ -428,6 +457,8 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 				image: "image",
 				/** KR5. */
 				audio: "audio",
+				/** KR5. */
+				video: "video",
 				/** KR5, KR8, KR10: its `block` is a carrier, and a changed one goes with its server-tool siblings. */
 				anthropicServerTool: { objects: { block: "serverToolBlock" }, pair: true },
 			},
@@ -444,13 +475,23 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 	fallbackModel: { strings: ["model"] },
 	/** KR5: an `image` block; KR7: an image outside a content array. */
 	image: {
-		strings: ["type", "data", "detail"],
+		strings: ["type", "detail"],
+		shared: ["type"],
 		mirrors: ["url"],
 		mediaTypes: ["mimeType"],
+		mediaData: ["data"],
 		objects: { providerFile: "providerFile" },
 	},
 	/** KR5: an `audio` block; KR7: audio outside a content array. `sourcePath` is masked. */
-	audio: { strings: ["type", "data"], mediaTypes: ["mimeType"], objects: { format: "audioFormat" } },
+	audio: {
+		strings: ["type"],
+		shared: ["type"],
+		mediaTypes: ["mimeType"],
+		mediaData: ["data"],
+		objects: { format: "audioFormat" },
+	},
+	/** KR5: a `video` block; KR7: a mentioned file's video. `videoId`, `sourcePath` and `metadata` are masked. */
+	video: { strings: ["type"], shared: ["type"], mediaTypes: ["mimeType"], objects: { preview: "image" } },
 	/** KR5, KR7, KR8: the media type of an `audio` block or of an `input_audio` part. */
 	audioFormat: { mediaTypes: ["type"] },
 	/** KR5, KR7. */
@@ -495,7 +536,7 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 			key: "type",
 			by: {
 				/** KR8. */
-				image_generation_call: { strings: ["result"] },
+				image_generation_call: { mediaData: ["result"] },
 				/** KR8: the fields KR5 keeps on the block copy of the same call. */
 				computer_call: { objects: { action: "computerAction" }, elements: { actions: "computerAction" } },
 				/** KR8. */
@@ -571,7 +612,7 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 	/** KR8: a Gemini part's `functionCall` or `functionResponse`. `args` and `response` are masked. */
 	geminiFunction: { strings: ["id", "name"] },
 	/** KR8. */
-	geminiInlineData: { strings: ["data"], mediaTypes: ["mimeType"] },
+	geminiInlineData: { mediaTypes: ["mimeType"], mediaData: ["data"] },
 	/** KR8. */
 	geminiFileData: { strings: ["fileUri"], mediaTypes: ["mimeType"] },
 	/** KR8. `code` is masked. */
@@ -637,7 +678,7 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 		elements: { frames: "snapcompactFrame" },
 	},
 	/** KR9: an element of a snapcompact archive's `frames[]`. */
-	snapcompactFrame: { strings: ["data", "detail", "font", "variant"], mediaTypes: ["mimeType"] },
+	snapcompactFrame: { strings: ["detail", "font", "variant"], mediaTypes: ["mimeType"], mediaData: ["data"] },
 	/** KR9. */
 	snapcompactView: { objects: { archive: "snapcompact" } },
 	/** KR11: a `/btw` record. `question`, `answer` and `error` are masked. */
@@ -645,7 +686,7 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 	/** KR11: an element of a `/btw` record's `followUps[]`. `question`, `answer` and `error` are masked. */
 	btwTurn: { strings: ["status"], elements: { images: "btwImage" } },
 	/** KR7, KR11: an element of a `/btw` record's or follow-up's `images[]`. */
-	btwImage: { strings: ["type", "data"], mediaTypes: ["mimeType"] },
+	btwImage: { strings: ["type"], mediaTypes: ["mimeType"], mediaData: ["data"] },
 };
 
 /**
@@ -670,11 +711,14 @@ class MaskWalk {
 	replacements = 0;
 	readonly form: MaskedForm;
 	readonly path = new ContainerPath();
+	/** Whether the copy goes into a share, which keeps the `shared` fields of a position and not its other ones. */
+	readonly shared: boolean;
 	readonly #mask: TextMask;
 
-	constructor(mask: TextMask, form: MaskedForm) {
+	constructor(mask: TextMask, form: MaskedForm, shared = false) {
 		this.#mask = mask;
 		this.form = form;
+		this.shared = shared;
 	}
 
 	/** `text` with every held value replaced by its marker, counted. */
@@ -698,8 +742,15 @@ class MaskWalk {
  * replay state whose text changed is dropped whole.
  */
 export function maskSessionEntry<T>(entry: T, mask: TextMask | null, form: MaskedForm = "live"): T {
-	if (mask === null || mask.empty) return entry;
-	const walk = new MaskWalk(mask, form);
+	return mask === null || mask.empty ? entry : maskEntry(entry, new MaskWalk(mask, form));
+}
+
+/** `entry`, an entry or a session header, with every held secret replaced as a share may carry it, for that copy only. */
+export function maskSharedEntry<T>(entry: T, mask: TextMask): T {
+	return mask.empty ? entry : maskEntry(entry, new MaskWalk(mask, "live", true));
+}
+
+function maskEntry<T>(entry: T, walk: MaskWalk): T {
 	if (!isPlainObject(entry)) return maskFreeValue(entry, "", walk) as T;
 	const stored = runNested(maskObject(entry, walk, entry.type === "session" ? POSITIONS.header : POSITIONS.entry));
 	if (
@@ -966,25 +1017,60 @@ function maskFieldText(
 	variant: Position | undefined,
 	key: string,
 ): string | typeof DROP {
-	if (listed(at, variant, "strings", key)) return value;
+	if (listed(at, variant, walk.shared ? "shared" : "strings", key)) return value;
 	if (listed(at, variant, "mediaTypes", key)) return maskMediaType(value, walk);
+	if (listed(at, variant, "mediaData", key)) return maskMediaData(value, walk);
 	if (listed(at, variant, "mediaUrls", key)) return maskMediaUrl(value, walk);
 	// Masked, the address would fail each later request that sends it; the data does not.
-	if (listed(at, variant, "mirrors", key)) return obj.data && walk.holdsValue(value) ? DROP : value;
+	if (!walk.shared && listed(at, variant, "mirrors", key)) return obj.data && walk.holdsValue(value) ? DROP : value;
 	return walk.text(value);
 }
 
-/** `type`, such as `audio/wav;name=a.wav`, with what follows its first `;` masked. */
+/** `type`, such as `audio/wav;name=a.wav`, with what follows its first `;` masked, and in a share the whole. */
 function maskMediaType(type: string, walk: MaskWalk): string {
+	if (walk.shared) return walk.text(type);
 	const parameters = type.indexOf(";");
 	return parameters === -1 ? type : type.slice(0, parameters) + walk.text(type.slice(parameters));
+}
+
+/** `data` with a blob reference kept, or the base64 it starts with. */
+function maskMediaData(data: string, walk: MaskWalk): string {
+	return namesBlob(data) ? data : maskBehindBase64(data, 0, walk);
 }
 
 /** `url` with a blob reference or a base64 data URL's payload kept, and any other address masked. */
 function maskMediaUrl(url: string, walk: MaskWalk): string {
 	if (namesBlob(url)) return url;
-	const payload = url.startsWith("data:") ? url.indexOf(";base64,") : -1;
-	return payload === -1 ? walk.text(url) : maskMediaType(url.slice(0, payload), walk) + url.slice(payload);
+	const mark = /^data:/i.test(url) ? url.search(/;base64,/i) : -1;
+	if (mark === -1) return walk.text(url);
+	const type = url.slice(0, mark);
+	const stored = maskMediaType(type, walk);
+	const kept = maskBehindBase64(url, mark + ";base64,".length, walk);
+	return stored === type ? kept : stored + kept.slice(mark);
+}
+
+/**
+ * Base64 in either alphabet, with the line breaks and spaces a decoder skips, up to its padding. An MCP server, an ACP
+ * client or an imported session can write a payload so, and a rule that matches in it must not break the media. A held
+ * value of such characters alone, right behind the payload or after a space, cannot be told from it and is kept.
+ */
+const BASE64_RUN = /[\w+/\s-]*={0,2}/y;
+
+/** How far before a payload's end the text behind it is read from, for a held value whose first characters are base64 too. */
+const PAYLOAD_OVERLAP = 1024;
+
+/** `text` with what follows the base64 at `from` masked: `text` itself, not a copy of megabytes, where nothing changes. */
+function maskBehindBase64(text: string, from: number, walk: MaskWalk): string {
+	BASE64_RUN.lastIndex = from;
+	BASE64_RUN.test(text);
+	const end = BASE64_RUN.lastIndex;
+	if (end === text.length) return text;
+	let start = Math.max(from, end - PAYLOAD_OVERLAP);
+	// Not over bytes that a rule matches by themselves: those stay.
+	while (walk.holdsValue(text.slice(start, end))) start += Math.ceil((end - start) / 2);
+	const rest = text.slice(start);
+	const stored = walk.text(rest);
+	return stored === rest ? text : text.slice(0, start) + stored;
 }
 
 /**
@@ -1052,12 +1138,12 @@ function maskFieldStep(
 	key: string,
 ): NestedWalk | undefined {
 	if (isPlainObject(value)) {
-		if (listed(at, variant, "wholeObjects", key)) return undefined;
+		if (!walk.shared && listed(at, variant, "wholeObjects", key)) return undefined;
 		const child = placed(at, variant, "objects", key);
 		return child === undefined ? maskFreeObject(value, walk, key) : maskChild(value, walk, child);
 	}
 	if (isRealArray(value)) {
-		if (listed(at, variant, "stringArrays", key)) return maskArray(value, walk, undefined, true, key);
+		if (!walk.shared && listed(at, variant, "stringArrays", key)) return maskArray(value, walk, undefined, true, key);
 		return maskArray(value, walk, placed(at, variant, "elements", key), false, key);
 	}
 	return maskFree(value, key, walk);

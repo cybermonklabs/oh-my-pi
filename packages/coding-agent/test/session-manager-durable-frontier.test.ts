@@ -1882,18 +1882,23 @@ it("republishes the original graph when a shared entry's parent changed before a
 describe("a turn appended after another writer's entries", () => {
 	/**
 	 * A second manager resumes the journal while the first is still live; the
-	 * first then appends its tail (a root entry with `asRoot`) and closes.
+	 * first then appends its tail (a root entry with `asRoot`) and closes. With
+	 * `tail`, another program appended that text instead.
 	 */
-	async function resumedBehindAnotherWriter(storage = new ControlledRewriteStorage(), { asRoot = false } = {}) {
+	async function resumedBehindAnotherWriter(
+		storage = new ControlledRewriteStorage(),
+		{ asRoot = false, tail }: { asRoot?: boolean; tail?: string } = {},
+	) {
 		const first = await fileSession();
 		const resumed = await SessionManager.open(first.sessionFile, first.sessionDir, storage, {
 			suppressBreadcrumb: true,
 		});
 		managers.push(resumed);
 		if (asRoot) first.manager.resetLeaf();
-		first.manager.appendCustomEntry("previous-writer-tail", { n: 1 });
+		if (tail === undefined) first.manager.appendCustomEntry("previous-writer-tail", { n: 1 });
 		await first.manager.flush();
 		await first.manager.close();
+		if (tail !== undefined) fs.appendFileSync(first.sessionFile, tail);
 		return { ...first, storage, resumed };
 	}
 
@@ -1908,6 +1913,28 @@ describe("a turn appended after another writer's entries", () => {
 		expect(reopened.getEntries()).toContainEqual(
 			expect.objectContaining({ type: "custom", customType: "previous-writer-tail" }),
 		);
+	});
+
+	it("is stored after the file got shorter between the look at its size and the read of its tail", async () => {
+		let readsPastEnd = 0;
+		class ShrinkingStorage extends ControlledRewriteStorage {
+			override readTextRangeSync(file: string, start: number, end: number): string {
+				if (start > 0) {
+					if (++readsPastEnd === 1) fs.truncateSync(file, start);
+					if (readsPastEnd > 100) throw new Error("reads the end of the file again and again");
+				}
+				return super.readTextRangeSync(file, start, end);
+			}
+		}
+		const { resumed, sessionDir, sessionFile } = await resumedBehindAnotherWriter(new ShrinkingStorage(), {
+			tail: " \n",
+		});
+		resumed.appendMessage(userTurn("latest turn"));
+		await resumed.flush();
+
+		expect(readsPastEnd).toBeLessThan(5);
+		const reopened = await reopen(sessionFile, sessionDir);
+		expect(userTurnsOf(reopened.getBranch())).toEqual(["before", "latest turn"]);
 	});
 
 	it("reaches the journal while every full rewrite fails", async () => {

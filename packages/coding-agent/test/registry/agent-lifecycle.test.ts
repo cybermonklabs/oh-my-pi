@@ -15,7 +15,10 @@ import {
 } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { collectSubSessions } from "@oh-my-pi/pi-coding-agent/session/sub-sessions";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { SQL } from "bun";
 
 interface SessionStub {
 	session: AgentSession;
@@ -1045,6 +1048,48 @@ describe("AgentLifecycleManager", () => {
 		const restoredRegistry = new AgentRegistry();
 		await registerPersistedSubagents(restoredRegistry, rootSessionFile);
 		expect(restoredRegistry.get(workerId)?.status).toBe("aborted");
+	});
+
+	// A build that kept transcripts in SQL still wrote the kill marker as a local file. If this regresses, a subagent
+	// killed before an upgrade is parked after it, and a restore or a message starts it again.
+	it("keeps a stored subagent killed by the local marker an older build wrote, until it is reopened", async () => {
+		using tempDir = TempDir.createSync("omp-lifecycle-local-marker-");
+		const client = new SQL("sqlite::memory:");
+		try {
+			const storage = await SqlSessionStorage.create({ client });
+			const root = path.join(tempDir.path(), "main.jsonl");
+			const workerId = "Marked-Sub";
+			const workerFile = path.join(tempDir.path(), "main", `${workerId}.jsonl`);
+			const timestamp = "2026-08-13T17:14:48.000Z";
+			for (const [file, id] of [
+				[root, "main"],
+				[workerFile, workerId],
+			]) {
+				const lines = [
+					{ type: "session", version: 3, id, timestamp, cwd: "/tmp" },
+					{ type: "session_init", id: "si", parentId: null, timestamp, systemPrompt: "s", task: "t", tools: [] },
+				];
+				await storage.writeText(file, `${lines.map(line => JSON.stringify(line)).join("\n")}\n`);
+			}
+			await Bun.write(`${workerFile}.tombstone`, "");
+			const scanned = async () => {
+				const fresh = new AgentRegistry();
+				await registerPersistedSubagents(fresh, root, { storage });
+				return fresh.get(workerId)?.status;
+			};
+			expect(await scanned()).toBe("aborted");
+			expect((await collectSubSessions(root, { storage }))[workerId].aborted).toBe(true);
+
+			await registerPersistedSubagents(registry, root, { storage });
+			const revived = makeSessionStub();
+			coldFactory(async () => async () => revived.session);
+			expect(await lifecycle.ensureLive(workerId)).toBe(revived.session);
+
+			expect(await tombstoneExists(workerFile)).toBe(false);
+			expect(await scanned()).toBe("parked");
+		} finally {
+			await client.end();
+		}
 	});
 
 	it("ensureLive revives a killed agent from its transcript as a fresh generation", async () => {

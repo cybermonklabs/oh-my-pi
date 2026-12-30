@@ -432,6 +432,14 @@ describe("readSessionHeaderId", () => {
 			0,
 		],
 		[
+			"a byte order mark before their record, whose second line comes after them",
+			[
+				Buffer.from(`${HEADER_LINE}\n\uFEFF`),
+				Buffer.from(brokenLine("m1", "s1").toString("latin1").replace("}],", "}\n],"), "latin1"),
+			],
+			0,
+		],
+		[
 			"a full parse window before them",
 			[Buffer.from(`${HEADER_LINE}\n${" ".repeat(65_536)}\n`), brokenLine("m1", "s1")],
 			0,

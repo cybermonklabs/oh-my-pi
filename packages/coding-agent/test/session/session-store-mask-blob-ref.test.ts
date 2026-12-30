@@ -17,6 +17,8 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { buildShareSnapshot } from "@oh-my-pi/pi-coding-agent/export/share";
+import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import * as storeMask from "@oh-my-pi/pi-coding-agent/secrets/session-store-mask";
 import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
@@ -287,6 +289,129 @@ describe("session store masking of an image's blob reference in free content", (
 				entries(`/tmp/${ENV_MARKER}.pcm`, `blob:sha256:${HEX_MARKER}`),
 			);
 		}
+	});
+
+	it("keeps the base64 of a media a rule matches, and masks what follows it", async () => {
+		// If this regresses, a token behind a media's bytes (`#token=...`) reaches the store in plain text, or a rule
+		// that matches base64 breaks the media.
+		const base64 = Buffer.alloc(3001, 7).toString("base64");
+		const mask = new storeMask.SessionStoreMasker({
+			env: () => ({ SERVICE_API_KEY: ENV_VALUE, OTHER_API_KEY: base64.slice(0, 40), DOOR_PASSWORD: "p4ss-word!42" }),
+			agentDir: tmp.join("agent"),
+		}).snapshot(tmp.path());
+		expect(mask.maskText(base64)).not.toBe(base64);
+		const entry = (message: StoredRecord) => ({
+			type: "message",
+			id: "e1",
+			parentId: null,
+			timestamp: TIMESTAMP,
+			message: { timestamp: 1, ...message },
+		});
+		const image = (data: string) => ({ type: "image", data, mimeType: "image/png" });
+		const video = (data: string) => ({ type: "video", videoId: "v1", mimeType: "video/mp4", preview: image(data) });
+		const media = (data: string) => [
+			entry({
+				role: "user",
+				content: [image(data), { type: "audio", data, mimeType: "audio/wav" }, video(data)],
+			}),
+			entry({
+				role: "fileMention",
+				files: [{ path: "/a.mp4", content: "", image: image(data), video: video(data) }],
+			}),
+			entry({
+				role: "toolResult",
+				toolCallId: "call-video",
+				toolName: "video_read",
+				content: [],
+				providerMetadata: {
+					type: "video_read",
+					execution: "client",
+					output: {
+						frames: [
+							{ timestamp_seconds: 0, image_url: `data:image/png;base64,${data}` },
+							{ timestamp_seconds: 1, image_url: `DATA:image/png;BASE64,${data}` },
+						],
+						audio: { start_seconds: 0, audio_url: `data:audio/wav;base64,${data}` },
+					},
+				},
+				isError: false,
+			}),
+		];
+		const carriers = (data: string) =>
+			[
+				{ type: "openaiResponsesHistory", items: [{ type: "image_generation_call", id: "ig_1", result: data }] },
+				{
+					type: "geminiNativeContent",
+					content: { role: "model", parts: [{ inlineData: { mimeType: "image/png", data } }] },
+				},
+			].map(providerPayload => entry({ role: "assistant", content: [], providerPayload }));
+
+		for (const form of ["live", "record"] as const) {
+			const stored = (entries: StoredRecord[]) => entries.map(each => maskSessionEntry(each, mask, form));
+			expect(stored(media(`${base64}#token=${ENV_VALUE}`))).toEqual(media(`${base64}#token=${ENV_MARKER}`));
+			expect(stored(carriers(`${base64}#token=${ENV_VALUE}`))).toEqual(
+				carriers(base64).map(() => entry({ role: "assistant", content: [] })),
+			);
+			// A value whose first characters are base64 too, right behind bytes that end without padding.
+			const unpadded = base64.slice(0, 4000);
+			expect(stored(media(`${unpadded} p4ss-word!42`))).toEqual(media(`${unpadded} [REDACTED:env:DOOR_PASSWORD]`));
+			const whole = [...media(base64), ...carriers(base64)];
+			expect(stored(whole)).toEqual(whole);
+		}
+	});
+
+	it("keeps base64 with line breaks, spaces or URL-safe characters byte for byte, in the store and in a share", async () => {
+		// If this regresses, a picture or a sound that an MCP server or an imported session wrote this way no longer
+		// opens once a rule matches in its bytes.
+		const base64 = Buffer.alloc(600, 7).toString("base64");
+		const urlSafe = Buffer.alloc(600, 0xfb).toString("base64url");
+		const payloads = [base64.replace(/.{76}/g, "$&\r\n"), base64.replace(/.{76}/g, "$& "), urlSafe];
+		const held = [base64.slice(80, 120), urlSafe.slice(80, 120)];
+		const mask = new storeMask.SessionStoreMasker({
+			env: () => ({ SERVICE_API_KEY: held[0]!, OTHER_API_KEY: held[1]! }),
+			agentDir: tmp.join("agent"),
+		}).snapshot(tmp.path());
+		for (const payload of payloads) expect(mask.maskText(payload)).not.toBe(payload);
+
+		await using cleanup = new AsyncDisposableStack();
+		useAgentDir(cleanup, tmp.join("agent"));
+		const storage = new FileSessionStorage();
+		const manager = SessionManager.create(tmp.path(), tmp.join("sessions"), storage, { suppressBreadcrumb: true });
+		cleanup.defer(() => manager.close());
+		spyOn(manager, "storeMask").mockReturnValue(mask);
+		manager.appendMessage({
+			role: "user",
+			content: payloads.map(data => ({ type: "image" as const, data, mimeType: "image/png" })),
+			timestamp: 1,
+		});
+		manager.appendMessage({
+			role: "toolResult",
+			toolCallId: "call-video",
+			toolName: "video_read",
+			content: [],
+			providerMetadata: {
+				type: "video_read",
+				execution: "client",
+				output: {
+					frames: payloads.map((payload, second) => ({
+						timestamp_seconds: second,
+						image_url: `data:image/png;base64,${payload}`,
+					})),
+				},
+			},
+			isError: false,
+			timestamp: 2,
+		});
+		const live = structuredClone(manager.getEntries());
+		const obfuscator = new SecretObfuscator(held.map(content => ({ type: "plain", content })));
+		expect(buildShareSnapshot(manager, { obfuscator }).entries).toEqual(live);
+
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const file = manager.getSessionFile() ?? "";
+		const reopened = await SessionManager.open(file, tmp.join("sessions"), storage, { suppressBreadcrumb: true });
+		cleanup.defer(() => reopened.close());
+		expect(reopened.getEntries()).toEqual(live);
 	});
 });
 

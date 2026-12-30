@@ -23,7 +23,7 @@
  */
 
 import * as fs from "node:fs/promises";
-import { isEnoent, logger, postmortem, untilAborted } from "@oh-my-pi/pi-utils";
+import { logger, postmortem, untilAborted } from "@oh-my-pi/pi-utils";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { AgentSessionDisposeOptions } from "../session/agent-session-types";
 import { trackLateCleanup } from "../utils/late-cleanup";
@@ -36,7 +36,7 @@ import {
 	MAIN_AGENT_ID,
 	type RegistryEvent,
 } from "./agent-registry";
-import { getAgentTombstonePath } from "./agent-tombstone";
+import { getAgentTombstonePath, localMarkerOfStoredAgent } from "./agent-tombstone";
 
 /** `wait` aborts at the lifecycle's teardown deadline: a revive still running then stops holding a subagent worker. */
 export type AgentReviver = (expected: AgentRef, wait?: AbortSignal) => Promise<AgentSessionHandle>;
@@ -74,10 +74,10 @@ async function removeAgentTombstone(ref: AgentRef, sessionFile: string): Promise
 	const marker = getAgentTombstonePath(sessionFile);
 	const storage = agentTranscriptStorage(ref);
 	try {
-		if (storage) await storage.unlink(marker);
-		else await fs.rm(marker, { force: true });
+		if (storage && (await storage.exists(marker))) await storage.unlink(marker);
+		const local = storage ? localMarkerOfStoredAgent(sessionFile) : marker;
+		if (local) await fs.rm(local, { force: true });
 	} catch (error) {
-		if (isEnoent(error)) return;
 		logger.warn("AgentLifecycleManager: failed to remove kill tombstone of reopened agent", {
 			id: ref.id,
 			error: String(error),

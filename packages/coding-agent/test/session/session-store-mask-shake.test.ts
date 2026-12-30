@@ -9,12 +9,14 @@ import * as path from "node:path";
 import type { ProgressiveShakeItem, ShakeActionLevel, ShakeRegion } from "@oh-my-pi/pi-agent-core/compaction";
 import { type SessionStoreMask, SessionStoreMasker } from "@oh-my-pi/pi-coding-agent/secrets/session-store-mask";
 import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
+import { isIdleCompactionMarkerInfo } from "@oh-my-pi/pi-coding-agent/session/compaction/labels";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { MAX_PERSIST_CHARS } from "@oh-my-pi/pi-coding-agent/session/session-persistence";
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SHAKE_DELTA_TYPE, type ShakeDelta, shakePlanDelta } from "@oh-my-pi/pi-coding-agent/session/shake-delta";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createTestSession, disposeTestSessions } from "../helpers/t-agent-session-7";
 import { assistantMsg } from "../utilities";
 import { LEASE_BACKENDS, openLeaseDb } from "./sql-session-lease-fixture";
 
@@ -73,7 +75,8 @@ beforeEach(() => {
 	spyOn(SessionManager.prototype, "storeMask").mockImplementation(() => mask);
 });
 
-afterEach(() => {
+afterEach(async () => {
+	await disposeTestSessions();
 	vi.restoreAllMocks();
 });
 
@@ -318,6 +321,13 @@ describe("a border of a shaken passage inside a secret", () => {
 	/** What the user wrote around three blocks, each shaken from inside a secret before it to its end. */
 	const WORDS = ["KEEP A\n", "\nDO NOT DELETE THE DATABASE\n", "\nNOR THE BACKUP\n", "\nKEEP B"];
 
+	/** A shake of block `block` of the text the model reads of entry `id` now. */
+	function blockShaken(manager: SessionManager, id: string, block: number): ProgressiveShakeItem {
+		const now = textOf(seen(manager, id));
+		const start = now.indexOf(WORDS[block]!) + WORDS[block]!.length + inside;
+		return shaken(passage(manager, id, start, now.indexOf(WORDS[block + 1]!)), `<${block}>`);
+	}
+
 	/** Shakes the blocks of one text in `order`, a shake for each, and gives what the live and a later session read. */
 	async function shakenApart(order: readonly number[], cold: boolean) {
 		await using store = await STORES[0]!.open();
@@ -330,12 +340,7 @@ describe("a border of a shaken passage inside a secret", () => {
 				manager.buildSessionContext();
 			}
 			expect(isColdEntry(manager.getEntry(id)!)).toBe(cold);
-			for (const block of order) {
-				const now = textOf(seen(manager, id));
-				const start = now.indexOf(WORDS[block]!) + WORDS[block]!.length + inside;
-				const end = now.indexOf(WORDS[block + 1]!);
-				await manager.appendShakeDelta(shakePlanDelta([shaken(passage(manager, id, start, end), `<${block}>`)]));
-			}
+			for (const block of order) await manager.appendShakeDelta(shakePlanDelta([blockShaken(manager, id, block)]));
 			return { id, live: textOf(seen(manager, id)) };
 		});
 		const stored = textOf(seen(reopened, made.id));
@@ -365,6 +370,76 @@ describe("a border of a shaken passage inside a secret", () => {
 		expect(live).toBe(`${a}${HEAD}<0>${b}${HEAD}<1>${c}${HEAD}<2>${d}`);
 		expect(stored).toBe(`${a}<0>${b}${MARKER}${BLOCK}${c}<2>${d}`);
 		expect(content).not.toContain(HEAD);
+	});
+
+	it("counts in a later session only what the passages it reads shortened saved", async () => {
+		await using store = await STORES[0]!.open();
+		const PROMPT = 10_000;
+		/** The context meter of a session over `manager`, less the message `unsent` after the last reply. */
+		const meter = (manager: SessionManager, unsent: string) => {
+			const { session } = createTestSession({ sessionManager: manager });
+			const entry = seen(manager, unsent);
+			if (entry.type !== "message") throw new Error("Expected a message");
+			return session.getContextUsage()!.tokens - session.agent.tokenizer.countMessage(entry.message);
+		};
+		const { made, reopened } = await resumed(store, async manager => {
+			const text = WORDS.join(SECRET + BLOCK);
+			const replaced = AUTHORS.user(manager, text);
+			manager.appendCompaction("summary", undefined, replaced, 100, {
+				preserveData: { openaiRemoteCompaction: { provider: "openai", replacementHistory: [] } },
+			});
+			const key = AUTHORS.user(manager, SECRET);
+			const first = AUTHORS.user(manager, text);
+			const second = AUTHORS.user(manager, text);
+			const reply = AUTHORS.reply(manager, "ok");
+			const unsent = AUTHORS.user(manager, text);
+			const texts = [replaced, first, second, unsent];
+			for (const block of [0, 2]) {
+				await manager.appendShakeDelta(shakePlanDelta(texts.map(id => blockShaken(manager, id, block))));
+			}
+			// Each passage saves 98 tokens. The reply counts none for `replaced`, for which its prompt held the
+			// compaction's own history, and none for `unsent`, which came after it.
+			const shake = async (items: ProgressiveShakeItem[], tokensRemoved: number, removedInAll: number) => {
+				const tokensFreed = items.length * 98;
+				await manager.appendShakeDelta({
+					...shakePlanDelta(items),
+					marker: {
+						method: "shake",
+						trigger: "idle-timer",
+						tokensBefore: PROMPT,
+						tokensFreed,
+						tokensAfter: PROMPT - tokensFreed,
+					},
+					anchor: {
+						entryId: reply,
+						tokensRemoved,
+						contextSnapshot: {
+							promptTokens: PROMPT,
+							nonMessageTokens: 1_000,
+							historyRewriteTokensRemoved: removedInAll,
+						},
+					},
+				});
+			};
+			// The store leaves out the second passage of `key` too, but the first took the marker both lie in.
+			const inKey = [passage(manager, key, 0, inside), passage(manager, key, inside, SECRET.length)];
+			const middle = [replaced, first, unsent].map(id => blockShaken(manager, id, 1));
+			await shake([...inKey.map(region => shaken(region)), ...middle], 294, 294);
+			await shake([blockShaken(manager, second, 1)], 98, 392);
+			return { key, unsent, live: meter(manager, unsent) };
+		});
+		expect(made.live).toBe(PROMPT - 392);
+		expect(textOf(seen(reopened, made.key))).toBe(NOTE);
+		expect(meter(reopened, made.unsent)).toBe(PROMPT - 196);
+		const markers = reopened.buildSessionContext({ transcript: true }).messages.flatMap(message => {
+			const details = message.role === "custom" ? message.details : undefined;
+			return isIdleCompactionMarkerInfo(details) ? [[details.tokensFreed, details.tokensAfter]] : [];
+		});
+		expect(markers).toEqual([
+			[196, PROMPT - 196],
+			[0, PROMPT],
+		]);
+		await reopened.close();
 	});
 });
 
