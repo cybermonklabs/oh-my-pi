@@ -23,6 +23,7 @@
  * focused kind's widget (an editor turns them into `edit` events); clicks
  * resolve through the last frame's hit regions.
  */
+import { interceptInput } from "../driver/input/dispatch";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 import type {
 	FramePlan,
@@ -1810,7 +1811,7 @@ export class TermBackend {
 			this.#pointerFocused = event.focused;
 			if (!event.focused && this.#window) this.clearHover();
 		} else if (event.type === "mouse" && this.#window && !this.#acceptsMouse(event.mouse)) return;
-		if (!this.#searchInput(event) && !(intercept && this.#options.intercept?.(event))) this.#onInput(event);
+		if (!this.#searchInput(event) && !(intercept && interceptInput(this.#options, event))) this.#onInput(event);
 	}
 
 	/**

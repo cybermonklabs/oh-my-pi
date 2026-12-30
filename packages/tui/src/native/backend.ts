@@ -31,6 +31,8 @@
  * focused node's widget (Tern forwards keys raw: an `editor` edits as in a
  * terminal and reports `edit` events), then to `options.onKey`.
  */
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
+import { interceptInput } from "../driver/input/dispatch";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { TspEvent, TspFrame, TspOp, TspOpen, TspStylesheet } from "@oh-my-pi/pi-wire";
 import { bubbleEvent, bubbleKey, bubblePaste, keypathOf, pathTo } from "../dispatch";
@@ -274,7 +276,7 @@ export class NativeBackend {
 			connection.onEvent(event => this.#onEvent(event)),
 			connection.driver.onInput(event => {
 				if (this.#options.active?.() === false) return;
-				if (!this.#options.intercept?.(event)) this.#onInput(event);
+				if (!interceptInput(this.#options, event)) this.#onInput(event);
 			}),
 		);
 		this.#open(adopt);
@@ -493,7 +495,12 @@ export class NativeBackend {
 		const onFrame = this.#options.onFrame;
 		const sent = onFrame ? ops.slice(start, end) : undefined;
 		connection.send("f", `${body}]}`);
-		if (sent) onFrame?.({ sf: this.id, s, ops: sent });
+		if (onFrame && sent)
+			notifyObservers(
+				[onFrame],
+				listener => listener({ sf: this.id, s, ops: sent }),
+				"Native frame observer failed",
+			);
 	}
 
 	#forget(ids: readonly string[]): void {

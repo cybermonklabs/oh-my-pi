@@ -4,6 +4,7 @@
  * Discovers, connects to, and manages MCP servers.
  * Handles tool loading and lifecycle.
  */
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import type { TSchema } from "@oh-my-pi/pi-ai";
 import { logger, untilAborted } from "@oh-my-pi/pi-utils";
 import type { EffectiveExtensionRoots, SourceMeta } from "../capability/types";
@@ -1554,17 +1555,13 @@ export class MCPManager implements MCPManagerApi {
 			return;
 		}
 
-		for (const listener of this.#notificationListeners) {
-			try {
-				listener(serverName, method, params);
-			} catch (error) {
-				logger.debug("MCP notification listener threw", {
-					path: `mcp:${serverName}`,
-					method,
-					error,
-				});
-			}
-		}
+		notifyObservers(
+			this.#notificationListeners,
+			listener => listener(serverName, method, params),
+			error => {
+				logger.debug("MCP notification listener threw", { path: `mcp:${serverName}`, method, error });
+			},
+		);
 	}
 
 	getTools(scope: MCPToolScope = OWNER_TOOL_SCOPE): CustomTool<TSchema, MCPToolDetails>[] {

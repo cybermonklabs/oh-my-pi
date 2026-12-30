@@ -35,6 +35,7 @@
  * publisher reports. A closed mirror keeps its last state, rejects commands
  * with an error naming the worker, and treats `dispose` as already done.
  */
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import { type AgentMessage, type AgentTool, ThinkingLevel, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type { Effort, ImageContent, Model, ServiceTier, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
 import { AUTO_THINKING } from "../thinking/levels";
@@ -1101,17 +1102,13 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	#dispatch(event: AgentSessionEvent): void {
-		// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: the loop body may add or remove listeners
-		for (const listener of [...this.#listeners]) {
-			try {
-				listener(event);
-			} catch (error) {
-				logger.warn("RemoteAgentSession listener threw", {
-					key: this.instanceKey,
-					error: error instanceof Error ? error.message : String(error),
-				});
-			}
-		}
+		notifyObservers(
+			[...this.#listeners],
+			listener => listener(event),
+			error => {
+				logger.warn("RemoteAgentSession listener threw", { key: this.instanceKey, error });
+			},
+		);
 	}
 
 	/**
@@ -1131,17 +1128,13 @@ export class RemoteAgentSession implements AgentViewSession {
 	/** Bridge only: report a run-state transition to run-state subscribers. */
 	applyRunState(state: SessionRunState): void {
 		if (this.#closed !== undefined) return;
-		// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: the loop body may add or remove listeners
-		for (const listener of [...this.#runStateListeners]) {
-			try {
-				listener(state);
-			} catch (error) {
-				logger.warn("RemoteAgentSession run-state listener threw", {
-					key: this.instanceKey,
-					error: error instanceof Error ? error.message : String(error),
-				});
-			}
-		}
+		notifyObservers(
+			[...this.#runStateListeners],
+			listener => listener(state),
+			error => {
+				logger.warn("RemoteAgentSession run-state listener threw", { key: this.instanceKey, error });
+			},
+		);
 	}
 
 	/**

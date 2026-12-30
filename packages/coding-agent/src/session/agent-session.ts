@@ -13,6 +13,7 @@
  * Modes use this class and add their own I/O layer on top.
  */
 
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -17763,7 +17764,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#notifyWakeState(): void {
-		for (const listener of this.#wakeStateListeners) listener();
+		notifyObservers(this.#wakeStateListeners, listener => listener(), "Session wake state observer failed");
 		this.#scheduleRunCheck();
 	}
 

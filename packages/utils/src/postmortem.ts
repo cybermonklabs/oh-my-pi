@@ -6,6 +6,7 @@
  * allow reliably releasing resources or shutting down subprocesses, files, sockets, etc.
  */
 
+import { consumeObserverRejection } from "./listener-failures";
 import * as fs from "node:fs";
 import { APP_NAME } from "./dirs";
 import * as logger from "./logger";
@@ -582,7 +583,7 @@ function interceptRejection(reason: unknown): boolean {
  * Without the CLI's handlers (SDK embedding), interceptors still need a listener. It exists only while
  * interceptors do, and rethrows what none consumes unless the host listens too, keeping Bun's default.
  */
-let embeddedRejectionListener: ((reason: unknown) => void) | undefined;
+let embeddedRejectionListener: ((reason: unknown, promise: Promise<unknown>) => void) | undefined;
 
 /**
  * Register an interceptor consulted before an unhandled rejection tears the
@@ -591,7 +592,8 @@ let embeddedRejectionListener: ((reason: unknown) => void) | undefined;
 export function interceptUnhandledRejections(interceptor: (reason: unknown) => boolean): () => void {
 	rejectionInterceptors.add(interceptor);
 	if (!processHandlersInstalled && Bun.isMainThread && !embeddedRejectionListener) {
-		const listener = (reason: unknown) => {
+		const listener = (reason: unknown, promise: Promise<unknown>) => {
+			if (consumeObserverRejection(promise, reason)) return;
 			if (interceptRejection(reason) || process.listenerCount("unhandledRejection") > 1) return;
 			throw reason;
 		};
@@ -874,7 +876,8 @@ export function installProcessHandlers(): void {
 			}
 			await exitAfterFatal("Uncaught Exception", "Uncaught exception", err, Reason.UNCAUGHT_EXCEPTION);
 		})
-		.on("unhandledRejection", async reason => {
+		.on("unhandledRejection", async (reason, promise) => {
+			if (consumeObserverRejection(promise, reason)) return;
 			const err = toError(reason);
 			if (handleWorkerSendEpipe(err)) return;
 			if (isExpectedCleanupError(reason)) {

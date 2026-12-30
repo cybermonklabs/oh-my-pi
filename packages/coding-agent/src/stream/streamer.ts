@@ -1,3 +1,4 @@
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import * as readline from "node:readline";
 import { IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
 import {
@@ -393,7 +394,7 @@ export async function runStreamConsole(options: StreamConsoleOptions): Promise<n
 	const sink = interactive
 		? (event: StreamConsoleEvent): void => {
 				if (listeners.size === 0) events.push(event);
-				for (const listener of listeners) listener(event);
+				notifyObservers(listeners, listener => listener(event), "Stream console observer failed");
 			}
 		: logConsoleSink();
 	const host = new StreamMuxHost({ ...options, onEvent: sink });

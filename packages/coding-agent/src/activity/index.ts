@@ -1,3 +1,4 @@
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import { activityOneLine, compareActivityRows, toolCallSummary } from "../modes/view-model/overlays/agent-activity";
 import type { Stats } from "node:fs";
 import * as fs from "node:fs/promises";
@@ -538,6 +539,6 @@ export class AgentActivityIndex {
 
 	#notify(): void {
 		this.#revision++;
-		for (const listener of this.#listeners) listener();
+		notifyObservers(this.#listeners, listener => listener(), "Agent activity observer failed");
 	}
 }

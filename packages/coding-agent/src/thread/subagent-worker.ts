@@ -23,6 +23,7 @@
  * process-wide pool, or `undefined` when worker mode is off (subagents then run
  * in-process); `task.workerThreads` is read live on every placement.
  */
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import type * as WorkerThreads from "node:worker_threads";
 
 // Lazy loader: keeps node:worker_threads off CLI startup until a subagent worker thread actually spawns.
@@ -319,17 +320,17 @@ export class SubagentWorker implements WorkerPeer {
 		this.#handshake.reject(new Error(`Subagent worker ${this.threadId} exited before ready: ${reason}`));
 		this.link.close(reason);
 		this.#replyPort.close();
-		for (const service of this.#services) {
-			try {
-				service.onWorkerExit?.(this, reason);
-			} catch (error) {
+		notifyObservers(
+			this.#services,
+			service => service.onWorkerExit?.(this, reason),
+			(error, service) => {
 				logger.error("Thread service onWorkerExit failed", {
 					service: service.name,
 					threadId: this.threadId,
 					err: error,
 				});
-			}
-		}
+			},
+		);
 		try {
 			this.#options.onExit?.(this, reason);
 		} catch (error) {
@@ -554,13 +555,13 @@ export class SubagentWorkerPool {
 			clearTimeout(timer);
 			this.#idleTimers.delete(worker.threadId);
 		}
-		for (const listener of this.#exitListeners) {
-			try {
-				listener(worker, reason);
-			} catch (error) {
+		notifyObservers(
+			this.#exitListeners,
+			listener => listener(worker, reason),
+			error => {
 				logger.error("Subagent worker pool exit listener failed", { threadId: worker.threadId, err: error });
-			}
-		}
+			},
+		);
 	}
 }
 
