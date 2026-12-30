@@ -758,11 +758,17 @@ export class ModelControls {
 	 * Classify the current user turn and set the effective thinking level for it.
 	 * `solutionSpace` is a delegator's open-endedness description (task-spawned turns
 	 * only); when non-blank it is classified instead of `promptText`.
-	 * Bounded by a timeout + abort; on failure it preserves the last classified
-	 * level, or uses the provisional concrete level before the first resolution.
+	 * Bounded by a timeout and by `signal` (the turn's setup's), which also drops a result that comes after it aborts;
+	 * on failure it preserves the last classified level, or uses the provisional concrete level before the first
+	 * resolution.
 	 * Never throws into the turn, and never clears `#autoThinking`.
 	 */
-	async applyAutoThinkingLevel(promptText: string, generation: number, solutionSpace?: string): Promise<void> {
+	async applyAutoThinkingLevel(
+		promptText: string,
+		generation: number,
+		solutionSpace?: string,
+		signal?: AbortSignal,
+	): Promise<void> {
 		const model = this.#model;
 		if (!model?.reasoning) return;
 		// Models with reasoning but no controllable effort surface (devin-agent
@@ -791,7 +797,7 @@ export class ModelControls {
 						registry: this.#host.modelRegistry,
 						model,
 						sessionId: this.#host.sessionId(),
-						signal: controller.signal,
+						signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,
 						metadataResolver: provider => this.#host.agent.metadataForProvider(provider),
 						onUsage: usage => {
 							const entryId = this.#host.sessionManager.appendModelUsage(usage, usageOwner);
@@ -811,7 +817,12 @@ export class ModelControls {
 
 		// Drop the result if the turn was aborted/superseded while classifying, or if another model was
 		// selected meanwhile: the classifier chose from this model's levels.
-		if (this.#host.promptGeneration() !== generation || !this.#autoThinking || !modelsAreEqual(this.#model, model)) {
+		if (
+			signal?.aborted ||
+			this.#host.promptGeneration() !== generation ||
+			!this.#autoThinking ||
+			!modelsAreEqual(this.#model, model)
+		) {
 			return;
 		}
 
