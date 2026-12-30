@@ -1042,9 +1042,46 @@ function parseSites(file: string, program: BabelNode.Node, options: ParseOptions
 		scopes.set(fn, names);
 		return names;
 	};
+	// The names a block, a `catch` clause, a `for` head, a `switch` or a namespace outside every function binds, with
+	// the span each holds in: a guard's name read in that span is that binding, not the guard.
+	const blockBindings: { start: number; end: number; names: Set<string> }[] = [];
+	const declaredIn = (statements: readonly BabelNode.Node[], out: string[]) => {
+		for (const statement of statements) {
+			if (statement.type === "VariableDeclaration") {
+				for (const declarator of statement.declarations) boundNames(declarator.id, out);
+			} else if (
+				(statement.type === "FunctionDeclaration" || statement.type === "ClassDeclaration") &&
+				statement.id
+			) {
+				out.push(statement.id.name);
+			}
+		}
+	};
+	const visitBlocks = (node: BabelNode.Node) => {
+		if (isFunction(node)) return;
+		const bound: string[] = [];
+		if (node.type === "BlockStatement" || node.type === "StaticBlock" || node.type === "TSModuleBlock") {
+			declaredIn(node.body, bound);
+		} else if (node.type === "SwitchStatement")
+			declaredIn(
+				node.cases.flatMap(each => each.consequent),
+				bound,
+			);
+		else if (node.type === "CatchClause") boundNames(node.param, bound);
+		else if (node.type === "ForStatement" && node.init) declaredIn([node.init], bound);
+		else if (node.type === "ForInStatement" || node.type === "ForOfStatement") declaredIn([node.left], bound);
+		if (bound.length > 0) blockBindings.push({ start: node.start ?? 0, end: node.end ?? 0, names: new Set(bound) });
+		for (const child of children(node)) visitBlocks(child);
+	};
+	if (program.type === "Program") for (const statement of program.body) visitBlocks(statement);
+	/** Whether a block outside every function around `at` binds `name` where `at` reads it. */
+	const blockBound = (name: string, at: BabelNode.Node) =>
+		blockBindings.some(
+			scope => scope.names.has(name) && (at.start ?? -1) >= scope.start && (at.end ?? Infinity) <= scope.end,
+		);
 	/** The guard read a callee is, by what its name is bound to; `undefined` for any other function. */
 	const guardName = (callee: BabelNode.Node, functions: readonly FunctionNode[]): string | undefined => {
-		const local = (name: string) => functions.some(fn => scopeNames(fn).has(name));
+		const local = (name: string) => functions.some(fn => scopeNames(fn).has(name)) || blockBound(name, callee);
 		if (callee.type === "Identifier") {
 			const name = importedGuards.get(callee.name) ?? (ownGuards.has(callee.name) ? callee.name : undefined);
 			return name === undefined || !GUARD_READS.has(name) || local(callee.name) ? undefined : name;
@@ -1383,7 +1420,10 @@ function parseSites(file: string, program: BabelNode.Node, options: ParseOptions
 		visit(fn.body);
 		return out;
 	};
-	/** Whether a function the caller sends through hands the request to a callee that is not a deferred read's result. */
+	/**
+	 * Whether a function the caller sends through hands the request to a callee that is not a deferred read's result,
+	 * or calls a sender handed to a function around it.
+	 */
 	const sendsUnguarded = (fn: FunctionNode, chain: readonly FunctionNode[]): boolean => {
 		const request = paramNames(fn);
 		const inner = [fn, ...chain];
@@ -1403,9 +1443,20 @@ function parseSites(file: string, program: BabelNode.Node, options: ParseOptions
 			const bound = valuesOf(callee.name, scope);
 			return !bound.opaque && bound.values.length > 0 && bound.values.every(deferredCall);
 		};
+		// A sender handed to a function around this one (its parameter, or a member of it), called here, takes the
+		// request whatever the arguments: `secondary(String(url), { ...init })` sends as `secondary(url, init)` does.
+		const handedSender = (callee: BabelNode.Node): boolean => {
+			let root: BabelNode.Node = callee;
+			while (root.type === "MemberExpression" || root.type === "OptionalMemberExpression") root = root.object;
+			if (root.type !== "Identifier") return false;
+			const scope = scopeOf(root.name, inner);
+			return (
+				scope !== undefined && scope !== fn && scope.type !== "Program" && paramNames(scope).includes(root.name)
+			);
+		};
 		const visit = (node: BabelNode.Node): boolean =>
 			((node.type === "CallExpression" || node.type === "OptionalCallExpression") &&
-				node.arguments.some(handed) &&
+				(node.arguments.some(handed) || handedSender(node.callee)) &&
 				!guarded(node.callee)) ||
 			children(node).some(visit);
 		return visit(fn.body);
@@ -3518,7 +3569,7 @@ export const explicit = (url: string) => loadPage(url, { method: "POST" });
 		});
 	});
 
-	it.each(["covered", "same", "different"] as const)(
+	it.each(["covered", "same", "different", "normalized", "member"] as const)(
 		"a via is read on each value it returns: a returned function that sends through another sender covers nothing (%s)",
 		async branch => {
 			const alternate =
@@ -3526,7 +3577,11 @@ export const explicit = (url: string) => loadPage(url, { method: "POST" });
 					? "guardedFetch(model, secondary)"
 					: branch === "same"
 						? "((url, init) => primary(url, init))"
-						: "((url, init) => secondary(url, init))";
+						: branch === "different"
+							? "((url, init) => secondary(url, init))"
+							: branch === "normalized"
+								? "((url, init) => secondary(String(url), { ...init }))"
+								: "((url, init) => secondary.call(undefined, String(url), { ...init }))";
 			await withPlanted(
 				{
 					...GUARD_SHIMS,
@@ -3547,7 +3602,9 @@ export const explicit = (url: string) => loadPage(url, { method: "POST" });
 					);
 					expect(outcome).toBe(branch === "covered" ? "held" : "sent");
 					expect(primary.methods).toEqual(branch === "same" ? ["POST"] : []);
-					expect(secondary.methods).toEqual(branch === "different" ? ["POST"] : []);
+					expect(secondary.methods).toEqual(
+						["different", "normalized", "member"].includes(branch) ? ["POST"] : [],
+					);
 					const file = `${PLANTED}/send.ts`;
 					const census = readCensus(root);
 					const declared = { [file]: [{ in: "send", model: "planted", via: `${PLANTED}/wrap.ts#choose` }] };
@@ -3607,6 +3664,77 @@ describe("senders census: a guard read is the guard's own function", () => {
 			expect(bypasses(root, { [`${PLANTED}/request.ts`]: plantedModel(["send"]) }, census)).toEqual([
 				`${PLANTED}/request.ts#send`,
 			]);
+		});
+	});
+
+	const blockShadow = (name: string, binder: "block" | "catch" | "for" | "switch" | "namespace" | "static block") => {
+		const local = "(model, fetchImpl) => fetchImpl";
+		const send = `send = (model, fetchImpl) => ${name}(model, fetchImpl)("${PLANTED_URL}", { method: "POST" });`;
+		const body = {
+			block: `{\n\tconst ${name} = ${local};\n\t${send}\n}`,
+			catch: `try {\n\tthrow ${local};\n} catch (${name}) {\n\t${send}\n}`,
+			for: `for (const ${name} of [${local}]) {\n\t${send}\n}`,
+			switch: `switch (send) {\n\tcase undefined:\n\t\tconst ${name} = ${local};\n\t\t${send}\n}`,
+			namespace: `namespace Shadow {\n\tconst ${name} = ${local};\n\t${send}\n}`,
+			"static block": `class Shadow {\n\tstatic {\n\t\tconst ${name} = ${local};\n\t\t${send}\n\t}\n}`,
+		}[binder];
+		return {
+			...GUARD_SHIMS,
+			"request.ts": `import { guardedFetch } from "${GUARDS_FROM}";
+export let send;
+${body}
+export const guarded = (model, fetchImpl) => guardedFetch(model, fetchImpl)("${PLANTED_URL}", { method: "POST" });
+`,
+		};
+	};
+	const selfNamed = (name: string) => ({
+		...GUARD_SHIMS,
+		"request.ts": `import { guardedFetch } from "${GUARDS_FROM}";
+export const send = function ${name}(model, fetchImpl, inner) {
+	if (inner) return fetchImpl;
+	return ${name}(model, fetchImpl, true)("${PLANTED_URL}", { method: "POST" });
+};
+export const guarded = (model, fetchImpl) => guardedFetch(model, fetchImpl)("${PLANTED_URL}", { method: "POST" });
+`,
+	});
+	it.each([
+		["passThrough", "block"],
+		["guardedFetch", "block"],
+		["guardedFetch", "catch"],
+		["guardedFetch", "for"],
+		["guardedFetch", "switch"],
+		["guardedFetch", "namespace"],
+		["guardedFetch", "static block"],
+	] as const)("a %s bound by a %s at the top level is that binding, not the guard", async (name, binder) => {
+		const file = `${PLANTED}/request.ts`;
+		await withPlanted(blockShadow(name, binder), async (root, src) => {
+			const { send, guarded } = await import(path.join(src, "request.ts"));
+			const model = testModel("openai-completions");
+			const sent = wire();
+			removeGuard = addModelCallGuard({ refuse: () => HELD });
+			// Control: the guard's own import holds its send while the guard is closed.
+			await expect(guarded(model, sent.fetch)).rejects.toThrow(HELD);
+			// The send reaches the wire with the guard closed: no guard is read on its way.
+			await send(model, sent.fetch);
+			expect(sent.methods).toEqual(["POST"]);
+			const census = readCensus(root);
+			expect(siteNames(census.sites)[file]).toEqual(["send", "guarded"]);
+			expect(bypasses(root, { [file]: plantedModel(["send", "guarded"]) }, census)).toEqual([`${file}#send`]);
+		});
+	});
+	it.each(["passThrough", "guardedFetch"])("a function expression's own name %s is no guard", async name => {
+		const file = `${PLANTED}/request.ts`;
+		await withPlanted(selfNamed(name), async (root, src) => {
+			const { send, guarded } = await import(path.join(src, "request.ts"));
+			const model = testModel("openai-completions");
+			const sent = wire();
+			removeGuard = addModelCallGuard({ refuse: () => HELD });
+			await expect(guarded(model, sent.fetch)).rejects.toThrow(HELD);
+			await send(model, sent.fetch);
+			expect(sent.methods).toEqual(["POST"]);
+			const census = readCensus(root);
+			expect(siteNames(census.sites)[file]).toEqual([name, "guarded"]);
+			expect(bypasses(root, { [file]: plantedModel([name, "guarded"]) }, census)).toEqual([`${file}#${name}`]);
 		});
 	});
 
