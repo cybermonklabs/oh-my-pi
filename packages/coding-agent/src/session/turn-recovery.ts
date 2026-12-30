@@ -644,6 +644,14 @@ export class TurnRecovery {
 	 * may start. Reset when the next saga starts.
 	 */
 	#retryCancelRequested = false;
+	/** Whether that cancel stops the turn (a person's stop), rather than cut it off with its session. */
+	#retryCancelStopsTurn = false;
+	/** The failed attempt that the open saga retries. */
+	#retriedFailure: AssistantMessage | undefined;
+	/** Failed attempts whose wait for a retry a person stopped. */
+	readonly #stoppedAttempts = new WeakSet<AssistantMessage>();
+	/** The copy the session holds of a loop's last reply, by the loop's own object. */
+	readonly #heldReplies = new WeakMap<AssistantMessage, AssistantMessage>();
 	/** Identifies the latest scheduled retry continuation; a newer one or a new saga invalidates it. */
 	#retryContinuation = 0;
 	#closingRetry: { settled: Promise<void>; releaseExtensionWait: () => void } | undefined;
@@ -1112,6 +1120,16 @@ export class TurnRecovery {
 		} finally {
 			saga.release();
 		}
+	}
+
+	/** Whether `message` is a failed attempt that a stop ended during its wait for a retry: its turn is aborted, not failed. */
+	isStoppedAttempt(message: AssistantMessage): boolean {
+		return this.#stoppedAttempts.has(this.#heldReplies.get(message) ?? message);
+	}
+
+	/** Records that `loopReply`, the object a loop ends with, and `held`, the copy recovery works on, are one reply. */
+	noteLoopReply(held: AssistantMessage, loopReply: AssistantMessage): void {
+		this.#heldReplies.set(loopReply, held);
 	}
 
 	/** Persists an otherwise skipped terminal empty error turn. */
@@ -3858,6 +3876,7 @@ export class TurnRecovery {
 			this.#retryContinuation++;
 		}
 		this.#retryAttempt++;
+		this.#retriedFailure = message;
 		// A reply that ended before this point settles as an older one (onAssistantSettledSuccessfully).
 		this.#repliesEndedAtAttempt = this.#repliesEnded;
 		this.#genericAbortStreak =
@@ -4672,6 +4691,9 @@ export class TurnRecovery {
 		const attempt = this.#retryAttempt;
 		if (attempt === 0) return false;
 		this.#retryAbortController = undefined;
+		if (this.#retriedFailure && this.#retryCancelRequested && this.#retryCancelStopsTurn) {
+			this.#stoppedAttempts.add(this.#retriedFailure);
+		}
 		// The saga is taken before the first await, so a saga that starts meanwhile keeps its own state.
 		const saga = this.#takeRetrySaga();
 		try {
@@ -4753,11 +4775,15 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Cancel in-progress retry.
+	 * Cancel in-progress retry. The cancel stops the turn (a person's stop) unless `cutOff`: a session that goes away
+	 * leaves the turn as its failed attempt left it.
 	 */
-	abortRetry(): void {
+	abortRetry(options?: { cutOff?: boolean }): void {
 		this.#retryAbortController?.abort();
-		if (this.#retryAttempt > 0) this.#retryCancelRequested = true;
+		if (this.#retryAttempt > 0) {
+			this.#retryCancelRequested = true;
+			this.#retryCancelStopsTurn = options?.cutOff !== true;
+		}
 		if (this.#host.abortInProgress()) this.#closingRetry?.releaseExtensionWait();
 		this.resolveRetry();
 	}

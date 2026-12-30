@@ -7650,6 +7650,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				(message): message is AssistantMessage => message.role === "assistant",
 			);
 			const msg = this.#lastAssistantMessage ?? fallbackAssistant;
+			if (msg && fallbackAssistant) this.#recovery.noteLoopReply(msg, fallbackAssistant);
 			this.#lastAssistantMessage = undefined;
 			if (!msg) {
 				this.#lastSuccessfulYieldToolCallId = undefined;
@@ -10704,7 +10705,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// Stop fallback extension timers before aborting deferred work they could enqueue.
 		this.#fallbackExtensionTimers?.clearAll();
-		this.#recovery.abortRetry();
+		this.#recovery.abortRetry({ cutOff: true });
 		this.abortCompaction();
 		// A process ending under a turn still in flight cuts it off instead of
 		// stopping it: label it as interrupted so `omp --restore` goes on with it.
@@ -20267,6 +20268,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const retriedRequestInFlight = this.isRetryRequestInFlight;
 		this.#recovery.abortRetry();
 		if (retriedRequestInFlight) void this.abort({ reason: USER_INTERRUPT_LABEL });
+	}
+
+	/**
+	 * Whether `message`, the last reply of a run, is a failed attempt that a stop ended during its wait for a retry. RPC
+	 * mode reports that prompt as aborted.
+	 */
+	isStoppedAttempt(message: AssistantMessage): boolean {
+		return this.#recovery.isStoppedAttempt(message);
 	}
 
 	/** Whether auto-retry is currently in progress. */

@@ -7,8 +7,10 @@ import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mo
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { resolveAssistantErrorPresentation } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-render-helpers";
-import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { RpcPromptResults } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-prompt-results";
+import type { RpcPromptResultFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { assistantMessage, type SessionOptions, sonnet, useSessionHarness } from "./helpers/agent-session-9";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
@@ -342,6 +344,31 @@ describe("AgentSession retry recovery", () => {
 		});
 		expect(retryEndEvents).toEqual([]);
 	});
+
+	it.each<[string, (session: AgentSession) => unknown]>([
+		["an abort", session => session.abort({ reason: USER_INTERRUPT_LABEL })],
+		["a cancel of the retry", session => session.abortRetry()],
+	])(
+		"reports a prompt that %s stops during the backoff as aborted over RPC, so no host sends it again",
+		async (_label, stop) => {
+			const { session, mock } = start({
+				mock: { responses: [{ throw: RETRIABLE_SERVER_ERROR }, { content: ["must not be requested"] }] },
+			});
+			const reported = Promise.withResolvers<RpcPromptResultFrame>();
+			const results = new RpcPromptResults(session, reported.resolve, undefined, {
+				isStoppedAttempt: message => session.isStoppedAttempt(message),
+			});
+			session.subscribe(event => {
+				results.observe(event);
+				if (event.type === "auto_retry_start") void stop(session);
+			});
+			const ticket = results.begin("stopped");
+			await session.prompt("Stop while omp waits to retry");
+			results.settle(ticket);
+			expect(await reported.promise).toMatchObject({ id: "stopped", status: "aborted" });
+			expect(mock.calls).toHaveLength(1);
+		},
+	);
 
 	it("ends a retry cancelled during its start notification without waiting or retrying", async () => {
 		const { session, mock, retryEndEvents, schedulerWait } = start({

@@ -80,6 +80,7 @@ export class RpcPromptResults {
 	readonly #output: (frame: RpcPromptResultFrame) => void;
 	readonly #scheduledTurn: RpcScheduledTurnProbe | undefined;
 	readonly #costCapRefusal: (() => CostCapRefusal | undefined) | undefined;
+	readonly #isStoppedAttempt: ((message: AssistantMessage) => boolean) | undefined;
 	readonly #isQueued: ((message: AgentMessage) => boolean) | undefined;
 	readonly #sessionSettled: (() => boolean) | undefined;
 	readonly #settledWithoutRun: (() => void) | undefined;
@@ -89,6 +90,8 @@ export class RpcPromptResults {
 	 * @param session read for queue state and, at report time, the `sessionSettled` predicate.
 	 * @param scheduledTurn reports a host-scheduled turn not yet admitted (not settled).
 	 * @param hooks.costCapRefusal the session's latest cost-gate refusal; a new one before a prompt's run ends makes its outcome `cost_cap`.
+	 * @param hooks.isStoppedAttempt whether the last reply of a run is a failed attempt that a stop ended during its
+	 *   wait for a retry; its prompt is aborted.
 	 * @param hooks.isQueued whether `message` is still on the steer or follow-up queue; without it, a queued
 	 *   prompt's own message is not tracked (see {@link queued}).
 	 * @param hooks.sessionSettled reports whether the session is settled when a `prompt_result` is written,
@@ -103,6 +106,7 @@ export class RpcPromptResults {
 		scheduledTurn?: RpcScheduledTurnProbe,
 		hooks?: {
 			costCapRefusal?: () => CostCapRefusal | undefined;
+			isStoppedAttempt?: (message: AssistantMessage) => boolean;
 			isQueued?: (message: AgentMessage) => boolean;
 			sessionSettled?: () => boolean;
 			settledWithoutRun?: () => void;
@@ -112,6 +116,7 @@ export class RpcPromptResults {
 		this.#output = output;
 		this.#scheduledTurn = scheduledTurn;
 		this.#costCapRefusal = hooks?.costCapRefusal;
+		this.#isStoppedAttempt = hooks?.isStoppedAttempt;
 		this.#isQueued = hooks?.isQueued;
 		this.#sessionSettled = hooks?.sessionSettled;
 		this.#settledWithoutRun = hooks?.settledWithoutRun;
@@ -245,7 +250,9 @@ export class RpcPromptResults {
 		if (this.#open.size === 0) return;
 		if (event.type !== "agent_end" && (event.type !== "agent_pause" || !event.yielded)) return;
 		// A request the cost gate refused during this run is its outcome, whatever message ended it.
-		const outcome = this.#costCapOutcome(this.#refusalAtRunStart) ?? runOutcome(event.messages, event.stop);
+		const outcome =
+			this.#costCapOutcome(this.#refusalAtRunStart) ??
+			runOutcome(event.messages, event.stop, this.#isStoppedAttempt);
 		// A joined prompt with no message of its own on a queue waits until no steer/follow-up stays queued.
 		const queueDrained = this.#session.queuedMessageCount === 0;
 		for (const [ticket, open] of this.#open) {
@@ -307,12 +314,21 @@ export function routeStopError(stop: AgentRouteStop): RpcPromptError {
 	return { message: reason, retryable, code, route, ...(retryAtMs !== undefined ? { retryAtMs } : {}) };
 }
 
-/** Outcome of a run: the stop its route hook ended it with, else what its final assistant message says. */
-function runOutcome(messages: readonly AgentMessage[], stop: AgentRouteStop | undefined): RunOutcome {
+/**
+ * Outcome of a run: the stop its route hook ended it with, else what its final assistant message says. A run stopped
+ * during its wait for a retry still ends with the failed attempt (`isStoppedAttempt`): it is aborted, so no host sends
+ * the prompt again.
+ */
+function runOutcome(
+	messages: readonly AgentMessage[],
+	stop: AgentRouteStop | undefined,
+	isStoppedAttempt: ((message: AssistantMessage) => boolean) | undefined,
+): RunOutcome {
 	if (stop) return { status: "error", error: routeStopError(stop) };
 	for (let index = messages.length - 1; index >= 0; index--) {
 		const message = messages[index];
 		if (message.role !== "assistant") continue;
+		if (isStoppedAttempt?.(message)) return { status: "aborted" };
 		if (message.stopReason === "error") return { status: "error", error: promptError(message) };
 		if (message.stopReason === "aborted") return { status: "aborted" };
 		return { status: "completed" };
