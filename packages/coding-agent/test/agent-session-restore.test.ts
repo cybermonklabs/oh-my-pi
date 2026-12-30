@@ -24,17 +24,11 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { RESTORED_SUBAGENTS_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-<<<<<<< HEAD
+import { restoreRunsBatchAgain } from "@oh-my-pi/pi-coding-agent/task/restore";
 import { BUILTIN_TOOLS, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { MAX_STATUS_EVENTS } from "@oh-my-pi/pi-coding-agent/tools/details/eval";
 import { EvalTool, type EvalToolParams } from "@oh-my-pi/pi-coding-agent/tools/eval";
-||||||| 571236a1085b
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-=======
-import { restoreRunsBatchAgain } from "@oh-my-pi/pi-coding-agent/task/restore";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
->>>>>>> 899836acd5f0
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMessage, sonnet, useSessionHarness } from "./helpers/agent-session-9";
@@ -430,7 +424,6 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		await manager.getJob(nextId)?.promise;
 	});
 
-<<<<<<< HEAD
 	it("keeps proc handles for shell children and Eval-launched Bash jobs after a JSON round trip", async () => {
 		const dir = TempDir.createSync("omp-restore-bash-jobs-");
 		const cwd = dir.path();
@@ -520,12 +513,7 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		}
 	});
 
-	it("replays a cut-off tool batch before delivering orphaned bash jobs' batched async-result with bounded labels", async () => {
-||||||| 571236a1085b
-	it("replays a cut-off tool batch before delivering orphaned bash jobs' batched async-result with bounded labels", async () => {
-=======
 	it("answers a cut-off tool batch from its unknown outcome before delivering orphaned bash jobs' batched async-result with bounded labels", async () => {
->>>>>>> 899836acd5f0
 		const executed: string[] = [];
 		const { manager, toolSession } = waitHarness();
 		const batch = open(
@@ -560,30 +548,12 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		expect(manager.getJob("bg_1")).toBeUndefined();
 	});
 
-<<<<<<< HEAD
 	it("does not turn delivered Bash results into process-exit failures", async () => {
-		const { manager, replayedText, session } = openWait("sleep 1", [reply("done")], m => {
+		const { manager, replayedText, session } = openWait("sleep 1", [waitAgain, reply("done")], m => {
 			m.appendMessage(call("child", "bash", { command: "sleep 2 &" }));
 			m.appendMessage(
 				toolResult("child", "bash", "proc://sleep-2", {
 					details: { backgroundJobs: [{ id: "sleep-2", label: "sleep 2" }] },
-||||||| 571236a1085b
-	it("does not turn an already delivered bash result into a process-exit failure", async () => {
-		const { manager, replayedText, session } = openWait(
-			"sleep 1",
-			[reply("done")],
-			m =>
-				void m.appendCustomMessageEntry("async-result", "Background job bg_1 completed", true, {
-					jobs: [{ jobId: "bg_1", type: "bash", status: "completed", label: "sleep 1" }],
-=======
-	it("does not turn an already delivered bash result into a process-exit failure", async () => {
-		const { manager, replayedText, session } = openWait(
-			"sleep 1",
-			[waitAgain, reply("done")],
-			m =>
-				void m.appendCustomMessageEntry("async-result", "Background job bg_1 completed", true, {
-					jobs: [{ jobId: "bg_1", type: "bash", status: "completed", label: "sleep 1" }],
->>>>>>> 899836acd5f0
 				}),
 			);
 			m.appendMessage(call("cell", "eval", { language: "js", code: 'await sh("sleep 3 &")' }));

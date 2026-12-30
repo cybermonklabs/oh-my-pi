@@ -4,13 +4,7 @@ import {
 	type AgentMessage,
 	type AgentOptions,
 	type AgentTool,
-<<<<<<< HEAD
-||||||| 571236a1085b
-	AppendOnlyContextManager,
-=======
 	agentPauseGate,
-	AppendOnlyContextManager,
->>>>>>> 899836acd5f0
 	type StreamFn,
 	ThinkingLevel,
 } from "@oh-my-pi/pi-agent-core";
@@ -78,12 +72,8 @@ function createModelRegistryStub(key = "key") {
 		authStorage: { usage: { ingestHeaders: vi.fn() }, oauth: { identity: vi.fn() } },
 		hasLazyRuntimeMetadata: vi.fn(() => false),
 		find: vi.fn(() => undefined),
-<<<<<<< HEAD
-||||||| 571236a1085b
-=======
 		selectorSuppression: vi.fn(() => undefined),
 		getAvailable: vi.fn(() => []),
->>>>>>> 899836acd5f0
 	};
 }
 

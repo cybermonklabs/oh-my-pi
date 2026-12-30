@@ -25,12 +25,8 @@ import { openaiCodexUsageProvider } from "@oh-my-pi/pi-ai/usage/openai-codex";
 import { opencodeGoUsageProvider } from "@oh-my-pi/pi-ai/usage/opencode-go";
 import { kCursorExecResolved, kStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-<<<<<<< HEAD
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-||||||| 571236a1085b
-=======
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
->>>>>>> 899836acd5f0
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -1087,40 +1083,13 @@ describe("AgentSession retry delay cap", () => {
 		});
 	});
 
-<<<<<<< HEAD
 	it("keeps a free OpenCode Go chain entry under a long Go usage limit", async () => {
 		// Go's usage limit caps the subscription models only; its free models keep answering (issue #23359).
 		const goFree = "opencode-go/subq-savant-1.4-free";
 		await authStorage.credentials.set("opencode-go", apiKeys(["opencode-go-key"]));
-||||||| 571236a1085b
-	it("waits for a short OpenCode Go sibling credential before model fallback", async () => {
-		await authStorage.credentials.set("opencode-go", apiKeys(["opencode-go-key-1", "opencode-go-key-2"]));
-		authStorage.keys.setRuntime("openai", "openai-test-key");
-		await modelRegistry.getApiKeyForProvider("opencode-go", "other-session");
-		const blocked = await authStorage.limits.markReached("opencode-go", "other-session", { retryAfterMs: 2_000 });
-		expect(blocked.switched).toBe(true);
-		const markSpy = vi.spyOn(authStorage.limits, "markReached");
-
-		const { session, requested, events, waits } = await run({
-=======
-	it("waits for a short OpenCode Go sibling credential before model fallback", async () => {
-		// This scenario gets its reset from the 429, not from a live usage endpoint.
-		vi.spyOn(opencodeGoUsageProvider, "fetchUsage").mockResolvedValue(null);
-		// Keep the sibling blocked until the session actually waits for it.
-		const waitSpy = mockSchedulerWaitWithClock({ freeze: true });
-		await authStorage.credentials.set("opencode-go", apiKeys(["opencode-go-key-1", "opencode-go-key-2"]));
-		authStorage.keys.setRuntime("openai", "openai-test-key");
-		await modelRegistry.getApiKeyForProvider("opencode-go", "other-session");
-		const blocked = await authStorage.limits.markReached("opencode-go", "other-session", { retryAfterMs: 2_000 });
-		expect(blocked.switched).toBe(true);
-		const markSpy = vi.spyOn(authStorage.limits, "markReached");
-
->>>>>>> 899836acd5f0
 		const { session, requested, events } = await run({
 			model: GO_FLASH,
 			pool: true,
-			// The frozen clock above already advances with the scheduler.
-			clock: false,
 			replies: [
 				{ throw: "429 Weekly usage limit reached. type=GoUsageLimitError retry-after-ms=197039000" },
 				{ content: ["recovered on free Go model"] },
@@ -1133,27 +1102,11 @@ describe("AgentSession retry delay cap", () => {
 			},
 		});
 
-<<<<<<< HEAD
 		expect(requested).toEqual([GO_FLASH, goFree]);
 		expect(events("retry_fallback_applied")).toEqual([
 			applied(GO_FLASH, goFree, "default", "429 Weekly usage limit reached"),
 		]);
 		expect(lastAssistant(session).content).toContainEqual({ type: "text", text: "recovered on free Go model" });
-||||||| 571236a1085b
-		expect(markSpy).toHaveBeenCalledTimes(1);
-		expect(await markSpy.mock.results[0]?.value).toMatchObject({ retryAtMs: expect.any(Number), switched: false });
-		expect(requested).toEqual([GO_FLASH, GO_FLASH]);
-		expect(events("retry_fallback_applied")).toEqual([]);
-		expect(waits().some(ms => ms >= 1_000 && ms <= 3_000)).toBe(true);
-		expect(lastAssistant(session).content).toContainEqual({ type: "text", text: "recovered after sibling unblock" });
-=======
-		expect(markSpy).toHaveBeenCalledTimes(1);
-		expect(await markSpy.mock.results[0]?.value).toMatchObject({ retryAtMs: expect.any(Number), switched: false });
-		expect(requested).toEqual([GO_FLASH, GO_FLASH]);
-		expect(events("retry_fallback_applied")).toEqual([]);
-		expect(waitSpy.mock.calls.some(([ms]) => ms >= 1_000 && ms <= 3_000)).toBe(true);
-		expect(lastAssistant(session).content).toContainEqual({ type: "text", text: "recovered after sibling unblock" });
->>>>>>> 899836acd5f0
 	});
 
 	it.each([
@@ -1162,6 +1115,10 @@ describe("AgentSession retry delay cap", () => {
 	])(
 		"recovers from a usage limit on $nextModel with $maxRetries same-model retries",
 		async ({ maxRetries, nextModel }) => {
+			// This scenario gets its reset from the 429, not from a live usage endpoint.
+			vi.spyOn(opencodeGoUsageProvider, "fetchUsage").mockResolvedValue(null);
+			// Keep the sibling blocked until the session actually waits for it.
+			const waitSpy = mockSchedulerWaitWithClock({ freeze: true });
 			await authStorage.credentials.set("opencode-go", apiKeys(["opencode-go-key-1", "opencode-go-key-2"]));
 			authStorage.keys.setRuntime("openai", "openai-test-key");
 			await modelRegistry.getApiKeyForProvider("opencode-go", "other-session");
@@ -1169,9 +1126,11 @@ describe("AgentSession retry delay cap", () => {
 			expect(blocked.switched).toBe(true);
 			const markSpy = vi.spyOn(authStorage.limits, "markReached");
 
-			const { session, requested, events, waits } = await run({
+			const { session, requested, events } = await run({
 				model: GO_FLASH,
 				pool: true,
+				// The frozen clock above already advances with the scheduler.
+				clock: false,
 				replies: [
 					{ throw: "429 Weekly usage limit reached. type=GoUsageLimitError retry-after-ms=3242000" },
 					{ content: ["recovered"] },
@@ -1189,7 +1148,7 @@ describe("AgentSession retry delay cap", () => {
 			expect(requested).toEqual([GO_FLASH, nextModel]);
 			if (maxRetries > 0) {
 				expect(events("retry_fallback_applied")).toEqual([]);
-				expect(waits().some(ms => ms >= 1_000 && ms <= 3_000)).toBe(true);
+				expect(waitSpy.mock.calls.some(([ms]) => ms >= 1_000 && ms <= 3_000)).toBe(true);
 			} else {
 				expect(events("retry_fallback_applied")).toHaveLength(1);
 			}

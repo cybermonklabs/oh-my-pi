@@ -164,14 +164,8 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		requestedModel: () => current,
 		modelRouter: () => router,
 		contextFitsModel: () => options.contextFits !== false,
-<<<<<<< HEAD
-		textOutput: () => options.textOutput ?? "committed",
-||||||| 571236a1085b
-		textOutputCommitted: () => options.textOutputCommitted !== false,
-=======
 		getContextUsage: () => undefined,
-		textOutputCommitted: () => options.textOutputCommitted !== false,
->>>>>>> 899836acd5f0
+		textOutput: () => options.textOutput ?? "committed",
 		thinkingLevel: () => undefined,
 		configuredThinkingLevel: () => undefined,
 		setThinkingLevel: () => {},
@@ -817,77 +811,6 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		expect(continues).toEqual(["stream-stall-continue"]);
 	});
 
-<<<<<<< HEAD
-	it("continues a Codex turn the native lane dropped over omp's steer after committed text", () => {
-		const astra = bundled("openai-codex", "gpt-6-astra");
-		const message = msg(
-			[{ type: "text", text: "RoboOMP's attribution is already in. I'll squash" }],
-			{
-				errorMessage:
-					"Codex error event: The experimental native turn lane cannot accept stateful WebSocket messages while a native turn is running. Start a new independent response.create turn instead. (code=unsupported_native_inflight_message)",
-			},
-			astra,
-		);
-		const { recovery, messages, continues } = continuationHost(message, {}, astra);
-		expect(recovery.isRetryableError(message)).toBe(false);
-		expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
-		expect(messages[0]).toBe(message);
-		expect(continues).toEqual(["stream-stall-continue"]);
-	});
-||||||| 571236a1085b
-	it("resumes a Factory Droid Gemini text stream that ends without a finish reason", async () => {
-		const truncated = JSON.stringify({
-			candidates: [{ content: { role: "model", parts: [{ text: "Here is the first half" }] } }],
-		});
-		const message = await streamFactoryDroidGemini(
-			factoryGemini(),
-			{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
-			{
-				baseUrl: "https://api.factory.ai/api/llm/g/v1",
-				headers: { "x-api-provider": "google" },
-				fetch: captureFetch([], [truncated]),
-			},
-		).result();
-		const { recovery, continues } = continuationHost(message);
-		expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
-		expect(continues).toEqual(["stream-stall-continue"]);
-	});
-
-	it("continues a Codex turn the native lane dropped over omp's steer after committed text", () => {
-		const astra = bundled("openai-codex", "gpt-6-astra");
-		const message = msg(
-			[{ type: "text", text: "RoboOMP's attribution is already in. I'll squash" }],
-			{
-				errorMessage:
-					"Codex error event: The experimental native turn lane cannot accept stateful WebSocket messages while a native turn is running. Start a new independent response.create turn instead. (code=unsupported_native_inflight_message)",
-			},
-			astra,
-		);
-		const { recovery, messages, continues } = continuationHost(message, {}, astra);
-		expect(recovery.isRetryableError(message)).toBe(false);
-		expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
-		expect(messages[0]).toBe(message);
-		expect(continues).toEqual(["stream-stall-continue"]);
-	});
-=======
-	it("resumes a Factory Droid Gemini text stream that ends without a finish reason", async () => {
-		const truncated = JSON.stringify({
-			candidates: [{ content: { role: "model", parts: [{ text: "Here is the first half" }] } }],
-		});
-		const message = await streamFactoryDroidGemini(
-			factoryGemini(),
-			{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
-			{
-				baseUrl: "https://api.factory.ai/api/llm/g/v1",
-				headers: { "x-api-provider": "google" },
-				fetch: captureFetch([], [truncated]),
-			},
-		).result();
-		const { recovery, continues } = continuationHost(message);
-		expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
-		expect(continues).toEqual(["stream-stall-continue"]);
-	});
-
 	it.each(["error", "stop"] as const)(
 		"continues a Codex steer rejection after committed text whatever stop reason ended the turn (%s)",
 		stopReason => {
@@ -913,7 +836,6 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			expect(continues).toEqual(["stream-stall-continue"]);
 		},
 	);
->>>>>>> 899836acd5f0
 
 	it("leaves uncommitted text, tool turns, other errors, and disabled retry to the error path", () => {
 		const cases: Array<[AssistantMessage, TextOutputSink]> = [

@@ -21,13 +21,9 @@ import {
 	createInterruptedTurnAbortMessage,
 	describePendingToolCalls,
 	hasRestorableTurn,
-<<<<<<< HEAD
 	restoreTerminatedBashJobs,
-||||||| 571236a1085b
-=======
 	isRestoreSkippedCallResult,
 	restoreSkippedCallReason,
->>>>>>> 0937feb22ad2
 	SESSION_EXIT_CUSTOM_TYPE,
 	sessionExitFollowsLastMessage,
 	TOOL_EXECUTION_START_CUSTOM_TYPE,
@@ -274,7 +270,6 @@ describe("session exit diagnostics", () => {
 		expect(describePendingToolCalls(sm.getBranch())).toBeUndefined();
 	});
 
-<<<<<<< HEAD
 	it("does not restore pending tool calls, exits, or background bash jobs from before /clear", async () => {
 		const sm = turn();
 		sm.appendCustomEntry(TOOL_EXECUTION_START_CUSTOM_TYPE, PENDING);
@@ -332,8 +327,8 @@ describe("session exit diagnostics", () => {
 		sm.appendMessage(evalSnapshot());
 		appendExit(sm, "signal");
 		expect(hasRestorableTurn(sm.getBranch())).toBe(true);
-||||||| 571236a1085b
-=======
+	});
+
 	it("reports only the calls of the last assistant message, not those older messages and markers left unanswered", () => {
 		// The next reply supersedes an older unanswered call: warning of it on resume, or closing it with a
 		// synthetic result, would answer a call the model no longer waits on.
@@ -354,7 +349,6 @@ describe("session exit diagnostics", () => {
 		sessionManager.appendMessage(pendingAssistant);
 
 		expect(collectPendingToolCalls(sessionManager.getBranch()).map(call => call.toolCallId)).toEqual(["toolu_repro"]);
->>>>>>> 0937feb22ad2
 	});
 
 	it("reconstructs an abnormal process-exit tail as one terminal aborted assistant message", () => {

@@ -35,12 +35,8 @@ import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
-<<<<<<< HEAD
 import { fileToolSession } from "./helpers/Ucodingagen24";
-||||||| 571236a1085b
-=======
 import { rejectionMessage, rejectionOf } from "./helpers/rejection";
->>>>>>> 0937feb22ad2
 
 const HANDOFF_SECRET = "HANDOFF_SECRET_TOKEN_12345";
 const HANDOFF_ARTIFACTS = new Bun.Glob("**/handoff-*.md");
@@ -321,7 +317,6 @@ describe("AgentSession handoff", () => {
 		expect(countEvents("auto_compaction_end")).toBe(0);
 	});
 
-<<<<<<< HEAD
 	it("marks only applied edits as modified in the handoff, including a partially rejected batch", async () => {
 		const tools = fileToolSession(tempDir.path(), Settings.isolated({ "edit.mode": "sloppy" }));
 		session.agent.setTools([new ReadTool(tools), new EditTool(tools, "sloppy")]);
@@ -373,8 +368,8 @@ describe("AgentSession handoff", () => {
 			readFiles: [],
 			modifiedFiles: ["new.txt", "obsolete.txt", "old.txt"],
 		});
-||||||| 571236a1085b
-=======
+	});
+
 	it("runs an idle prompt's turn while background handoff generates, then commits it without losing that turn", async () => {
 		const { started, document } = pendingHandoff();
 		const mock = useMock([{ content: ["answer during handoff"] }]);
@@ -450,7 +445,6 @@ describe("AgentSession handoff", () => {
 		expect(await handoff).toBe("Compaction cancelled");
 		expect(session.isBackgroundCompacting).toBe(false);
 		expect(hasCompaction()).toBe(false);
->>>>>>> 0937feb22ad2
 	});
 
 	it("applies the handoff before the next tool-loop request without losing its result or queued input", async () => {
@@ -853,13 +847,7 @@ describe("AgentSession handoff", () => {
 		},
 	);
 
-<<<<<<< HEAD
 	it("generates the handoff over the live prompt prefix, cache-routed to the main conversation", async () => {
-||||||| 571236a1085b
-	it("generates the handoff from the base system prompt with the agent's prompt-cache key", async () => {
-=======
-	it("generates the handoff from the live system prompt with the agent's prompt-cache key", async () => {
->>>>>>> 0937feb22ad2
 		// The live loop routes on the agent's promptCacheKey, so handoff must reuse it rather
 		// than this.sessionId — otherwise sessions built with a distinct key cold-miss the cache.
 		await rebuild({
@@ -875,18 +863,40 @@ describe("AgentSession handoff", () => {
 		await session.compact(undefined, { mode: "handoff" });
 
 		const [context, , { streamOptions }] = spy.mock.calls[0]!;
-<<<<<<< HEAD
 		expect(context.systemPrompt).toEqual(["Live prompt"]);
-||||||| 571236a1085b
-		expect(context.systemPrompt).toEqual(["Test"]);
-=======
-		expect(context.systemPrompt).toEqual(["Hook override"]);
->>>>>>> 0937feb22ad2
 		expect(streamOptions.promptCacheKey).toBe("shared-cache-key");
 		// Side-request lineage stays unique so append-only provider state never mixes,
 		// while cache affinity follows the main conversation.
 		expect(streamOptions.sessionId).toContain(":side:");
 		expect(streamOptions.parentSessionId).toBe(session.sessionId);
+	});
+
+	it("generates the handoff from a hook-overridden turn prompt with the agent's prompt-cache key", async () => {
+		// The live loop routes on the agent's promptCacheKey, so handoff must reuse it rather
+		// than this.sessionId — otherwise sessions built with a distinct key cold-miss the cache.
+		await rebuild({
+			agent: { promptCacheKey: "shared-cache-key", sessionId: "provider-session-id" },
+			settings: { "compaction.enabled": false },
+			extension: () => {},
+		});
+		const runner = session.extensionRunner!;
+		const emitBeforeAgentStart = vi
+			.spyOn(runner, "emitBeforeAgentStart")
+			.mockResolvedValueOnce({ systemPrompt: ["Hook override"] });
+		vi.spyOn(runner, "emit").mockResolvedValue(undefined);
+		const mock = useMock([{ content: ["normal response"] }]);
+
+		await session.prompt("hello from user");
+		const spy = mockHandoff();
+		await session.compact(undefined, { mode: "handoff" });
+
+		expect(emitBeforeAgentStart).toHaveBeenCalledTimes(1);
+		expect(mock.calls.map(c => c.context.systemPrompt?.join("\n\n") ?? "")).toEqual(["Hook override"]);
+		const [context, , { streamOptions }] = spy.mock.calls[0]!;
+		expect(context.systemPrompt).toEqual(["Hook override"]);
+		expect(streamOptions.promptCacheKey).toBe("shared-cache-key");
+		// Side-request lineage stays unique so append-only provider state never mixes.
+		expect(streamOptions.sessionId).toContain(":side:");
 	});
 
 	describe("handoff-session live", () => {

@@ -121,7 +121,6 @@ describe("AgentSession session stats", () => {
 		expect(session.getSessionStats().contextUsage).toEqual(directUsage);
 	});
 
-<<<<<<< HEAD
 	it("does not deduct rewritten history from the provider's occupied context", () => {
 		const model = sonnet();
 		const message = reply("Answer", {
@@ -211,8 +210,8 @@ describe("AgentSession session stats", () => {
 			tracker.setPendingSnapshot({ promptTokens: 10_000, nonMessageTokens: 0, cutoffCount: 0 });
 		}
 		expect(tracker.getServerManagedOccupancy(model)).toBeUndefined();
-||||||| 571236a1085b
-=======
+	});
+
 	it.each([
 		{ label: "adds the latest answer", override: {}, expected: undefined },
 		{ label: "caps generated output", override: { output: 100, totalTokens: 10_100 }, expected: 10_100 },
@@ -455,7 +454,6 @@ describe("AgentSession session stats", () => {
 				10_000 + agent.tokenizer.countMessage({ ...answer, content: [{ type: "text", text: sent }] }),
 			);
 		});
->>>>>>> 899836acd5f0
 	});
 
 	it("treats legacy assistant messages without usage as zero-cost history", async () => {

@@ -3,52 +3,30 @@
 // A model without image input must get the archive's kept text in place of frames, as must one whose catalog rule says
 // it reads that text better (DeepSeek V4.1 Flash), and a model that reads another frame shape best the archive
 // re-rendered in its own. The original stays intact.
-<<<<<<< HEAD
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import { type AssistantMessage, createAssistantMessageEventStream, type Message, type Model } from "@oh-my-pi/pi-ai";
-||||||| 571236a1085b
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
-=======
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, setSystemTime, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent, type CompactionSummaryMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
->>>>>>> 0937feb22ad2
+import { type AssistantMessage, createAssistantMessageEventStream, type Message, type Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-<<<<<<< HEAD
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
-||||||| 571236a1085b
-=======
->>>>>>> 0937feb22ad2
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-<<<<<<< HEAD
 import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
-import { seededRandom } from "@oh-my-pi/pi-utils/seeded-random";
-||||||| 571236a1085b
-import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
-=======
 import { TempDir } from "@oh-my-pi/pi-utils";
->>>>>>> 0937feb22ad2
+import { seededRandom } from "@oh-my-pi/pi-utils/seeded-random";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
-<<<<<<< HEAD
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 import { rejectionOf } from "./helpers/rejection";
-||||||| 571236a1085b
-=======
 import { useAgentDir } from "./helpers/settings-test-state";
->>>>>>> 0937feb22ad2
 import * as harness from "./helpers/t-agent-session-7";
 import { toolSession } from "./helpers/ucodingagen7";
 

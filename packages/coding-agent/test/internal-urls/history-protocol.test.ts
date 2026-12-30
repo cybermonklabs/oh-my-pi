@@ -9,13 +9,7 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-<<<<<<< HEAD
-import { InternalUrlRouter, sessionResolveContext } from "@oh-my-pi/pi-coding-agent/internal-urls";
-||||||| 571236a1085b
-import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
-=======
-import { type InternalResource, InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
->>>>>>> 899836acd5f0
+import { type InternalResource, InternalUrlRouter, sessionResolveContext } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import {
 	formatCurrentBranchFullHistory,
 	HistoryProtocolHandler,
@@ -25,21 +19,15 @@ import {
 	registerArtifactsDir,
 	resetRegisteredArtifactDirsForTests,
 } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
-<<<<<<< HEAD
-import { AgentRegistry, agentTranscriptStorage } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, type AgentRegistryApi, agentTranscriptStorage } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { getAgentTombstonePath } from "@oh-my-pi/pi-coding-agent/registry/agent-tombstone";
-||||||| 571236a1085b
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-=======
-import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { ensurePersistedRoster, settledRosterRevision } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
->>>>>>> 899836acd5f0
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { type SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-<<<<<<< HEAD
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { FileSessionStorage, MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { installPeerBridge, PeerAgentSession } from "@oh-my-pi/pi-coding-agent/thread/peer-agent-session";
 import type { MainThreadLink, WorkerThreadLink } from "@oh-my-pi/pi-coding-agent/thread/protocol";
 import {
@@ -55,24 +43,15 @@ import { identityThreadService } from "@oh-my-pi/pi-coding-agent/thread/services
 import { findRemoteSession } from "@oh-my-pi/pi-coding-agent/thread/session-directory";
 import type { SessionBridgeClient } from "@oh-my-pi/pi-coding-agent/thread/session-mirror";
 import { SessionPublisher } from "@oh-my-pi/pi-coding-agent/thread/session-publisher";
-||||||| 571236a1085b
-=======
-import { FileSessionStorage, MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
->>>>>>> 899836acd5f0
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 import { cfgCompactionExperimentalContextManagement } from "@oh-my-pi/pi-coding-agent/session/context-settings";
-<<<<<<< HEAD
 import { stubTool, useSessionHarness } from "../helpers/agent-session-9";
 import { userMessage as user } from "../helpers/agent-session-8";
-||||||| 571236a1085b
-=======
 import { nestedChainJson } from "../../../ai/test/helpers/deep-nesting";
->>>>>>> 899836acd5f0
 import { resourceText } from "../helpers/resource-text";
 import { assistant as assistantTurn, toolCall, toolResult } from "../helpers/tcodingagen25";
 import { journalEntries, readText, sessionJsonl, userMessage } from "../helpers/ucodingagen8";
@@ -1017,7 +996,6 @@ describe("history:// protocol", () => {
 		);
 	});
 
-<<<<<<< HEAD
 	it("narrows current-branch history with the query options of history://<id>", async () => {
 		const read = (route: string) =>
 			InternalUrlRouter.instance().resolve(route, {
@@ -1107,8 +1085,7 @@ describe("history:// protocol", () => {
 		expect(tight.content).toContain("visible summary reply");
 		expect(tight.content).not.toContain("archived private plan");
 	});
-||||||| 571236a1085b
-=======
+
 	// A branch's entries nest as deep as JSON.parse reads (400,000 levels); JSON.stringify gives out at 40,000.
 	it("renders entries nested deeper than JSON.stringify recurses, without indentation", async () => {
 		const deepText = nestedChainJson();
@@ -1153,7 +1130,6 @@ describe("history:// protocol", () => {
 		const custom = `{"type":"custom","id":"deep-custom","parentId":"deep-call","timestamp":"${timestamp}","customType":"probe","data":${deepText}}`;
 		expect(resource.content).toContain(fence(custom));
 	}, 20_000);
->>>>>>> 899836acd5f0
 
 	it("rejects current/full when disabled or without a caller-bound branch", async () => {
 		await expect(

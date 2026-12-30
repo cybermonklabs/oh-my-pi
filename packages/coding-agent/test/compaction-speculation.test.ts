@@ -102,13 +102,9 @@ describe("async speculative compaction", () => {
 			| "persistTurnMessagesForMidRunCompaction"
 			| "generateHandoffDocument"
 			| "extensionRunner"
-<<<<<<< HEAD
 			| "nonMessageTokenSource"
-||||||| 571236a1085b
-=======
 			| "requiresVisibleCompaction"
 			| "abort"
->>>>>>> 899836acd5f0
 		>
 	>;
 
@@ -293,7 +289,6 @@ describe("async speculative compaction", () => {
 		expect(network).not.toHaveBeenCalled();
 	});
 
-<<<<<<< HEAD
 	it.each([
 		{ cache: "never", phase: "pre_turn", methods: ["handoff", "soft"], handoff: false },
 		{ cache: "never", phase: "mid_turn", methods: ["handoff", "soft"], handoff: false },
@@ -364,8 +359,8 @@ describe("async speculative compaction", () => {
 		if (expected) expect(maintenance.speculationState !== "idle").toBe(expected === prepared);
 		await runThreshold();
 		expect(compactions()).toHaveLength(expected ? 1 : 0);
-||||||| 571236a1085b
-=======
+	});
+
 	it("rolls over past a native boundary when abort clears a pending system prompt replacement", async () => {
 		const bundled = getBundledModel("openai", "gpt-5");
 		if (!bundled) throw new Error("Expected built-in OpenAI model");
@@ -440,7 +435,6 @@ describe("async speculative compaction", () => {
 			method: "soft",
 			summary,
 		});
->>>>>>> 899836acd5f0
 	});
 
 	it("keeps legacy speculation when experimental recovery tools are unavailable", async () => {
