@@ -748,6 +748,7 @@ import {
 	SessionExclusiveStopError,
 	SessionForkSourceChangedError,
 	SessionManager,
+	SessionPersistenceIndeterminateError,
 	SessionStillWrittenError,
 } from "./session-manager";
 import { customSessionStorage } from "./session-storage";
@@ -1296,6 +1297,8 @@ type ScheduledAgentContinueOptions = AgentContinueOptions & {
 	onError?: (error: unknown) => void;
 	/** The continued run ended, also where it stopped before asking the model (a cost cap, a passed deadline). */
 	onEnd?: () => void;
+	/** The run this request started, or the one it joined, started no turn: what it was to start from was taken back. */
+	onNoTurn?: () => void;
 	/** Messages the continued turn answers, handed to the turn observer (see `#startTurnObservation`). */
 	turnRecords?: AgentMessage[];
 };
@@ -1306,9 +1309,17 @@ type ScheduledAgentContinueRequest = {
 };
 
 type AgentContinueOutcome =
-	| { status: "completed" }
+	| { status: "completed"; started: boolean }
 	| { status: "skipped"; reason: AgentContinueSkipReason }
 	| { status: "failed"; error: unknown };
+
+/** A reload under way, from its start to its end. */
+interface ReloadUnderWay {
+	/** The generation of the session it reloads. */
+	readonly from: number;
+	/** The IRC records it took out of the queues, which it puts back if the session goes on. */
+	readonly irc: IrcPendingSnapshot;
+}
 
 interface ActiveQueuedInputAdmission extends QueuedInputAdmission {
 	readonly tag: string;
@@ -2010,6 +2021,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#drainedAsideRun?: DrainedAsideRun;
 	/** Asides a session switch would restore on rollback. */
 	readonly #ircRollbackSnapshots = new Set<IrcPendingSnapshot>();
+	/** Reloads under way ({@link #reloadUnderWayFrom}, {@link #handHeldToReload}). */
+	readonly #reloadsUnderWay = new Set<ReloadUnderWay>();
 	/** Queued extension/agent messages that an editor-restoring interrupt withdrew
 	 *  (`clearQueue({ forInterrupt: true })`). The abort that follows takes them out of the
 	 *  queues and records them in the transcript without starting a turn. */
@@ -2974,6 +2987,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			change.resolve();
 		};
 		return { settle, [Symbol.dispose]: settle };
+	}
+
+	/** Track a reload of the session of generation `from` until it ends. */
+	#beginReload(from: number, irc: IrcPendingSnapshot): Disposable & ReloadUnderWay {
+		const reload = {
+			from,
+			irc,
+			[Symbol.dispose]: (): void => {
+				this.#reloadsUnderWay.delete(reload);
+			},
+		};
+		this.#reloadsUnderWay.add(reload);
+		return reload;
+	}
+
+	/** A reload under way that started in the session of generation `from`: one that a hook of that reload started. */
+	#reloadUnderWayFrom(from: number): ReloadUnderWay | undefined {
+		for (const reload of this.#reloadsUnderWay) if (reload.from === from) return reload;
+		return undefined;
 	}
 
 	/** Wake a turn for incoming IRC — idle delivery and stranded-aside resume both route here. The
@@ -7021,30 +7053,48 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Input a run took for its next request is part of the conversation even though no request carried it yet. `/new`
 	 * and a switch take it back before they stop the run, which would otherwise return it to the queue they clear, and
-	 * write it to the transcript they leave once the store agreed to leave it. The write stores all of it or none:
-	 * `true` when it is stored; on a refusal it throws, and nothing of it is in the transcript.
+	 * write it to the transcript they leave once the store agreed to leave it. The write stores all of it or none, and
+	 * `recorded` hears when the transcript holds it. On a refusal this throws, and nothing of it is in the transcript. A
+	 * write whose outcome nobody can tell (`SessionPersistenceIndeterminateError`) can have stored it: the transcript
+	 * then takes it as an ordinary append, which the store's repair writes with the whole transcript, so the input is
+	 * stored once and never queued again. That throws too: the session is not left while its store cannot tell.
 	 */
-	async #recordTakenInput(taken: { steering: AgentMessage[]; followUp: AgentMessage[] }): Promise<boolean> {
+	async #recordTakenInput(
+		taken: { steering: AgentMessage[]; followUp: AgentMessage[] },
+		recorded: () => void,
+	): Promise<void> {
 		const messages = [...taken.steering, ...taken.followUp];
-		if (messages.length === 0) return false;
+		if (messages.length === 0) return;
 		// A person's input and a custom message are recorded before the first await of #persistMessageEnd.
-		await this.sessionManager.appendEntriesAtomically(() => {
+		const record = (): void => {
 			for (const message of messages) void this.#persistMessageEnd(message, this.#promptGeneration, () => true);
-		});
+		};
+		let indeterminate: SessionPersistenceIndeterminateError | undefined;
+		try {
+			await this.sessionManager.appendEntriesAtomically(record);
+		} catch (error) {
+			if (!(error instanceof SessionPersistenceIndeterminateError)) throw error;
+			indeterminate = error;
+			record();
+		}
 		for (const message of messages) this.agent.appendMessage(message);
-		return true;
+		recorded();
+		if (indeterminate) throw indeterminate;
 	}
 
 	/**
 	 * What `/new` or a switch took back from the run returns where a prompt's preparation returns, at the close of the
 	 * reset window ({@link #returnPromptPreparation}). In a session that goes on because it was not left, input that is
-	 * not in its transcript (`recorded()` is false) is queued again, first; input that is gets a turn that answers it,
-	 * as the turn that a compaction cuts is resumed. A session that is left keeps it in the transcript it leaves, or
-	 * drops it with that transcript, and a reload that went through (`reloaded()`) keeps it in the transcript it reads.
+	 * not in its transcript (`recorded()` is false) is queued again, first. Input that is gets a turn that answers it,
+	 * as the turn that a compaction cuts is resumed: in the session it was taken from, and in the prompt generation that
+	 * the transition's own abort began (`answerGeneration()`), so an abort since stops it. A session that is left keeps
+	 * it in the transcript it leaves, or drops it with that transcript, and a reload that went through (`reloaded()`)
+	 * keeps it in the transcript it reads.
 	 */
 	#returnTakenInput(
 		taken: { steering: AgentMessage[]; followUp: AgentMessage[] },
 		recorded: () => boolean,
+		answerGeneration: () => number | undefined,
 		reloaded: () => boolean = () => false,
 	): void {
 		if (taken.steering.length === 0 && taken.followUp.length === 0) return;
@@ -7059,8 +7109,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			// A session that has ended sends nothing more: its secrets are no longer masked.
 			if (this.#isDisposed) return;
+			const generation = answerGeneration();
+			if (generation !== this.#promptGeneration) return;
 			this.#scheduleCompactionContinuation({
-				generation: this.#promptGeneration,
+				generation,
 				autoContinue: true,
 				terminalTextAnswer: false,
 				suppressContinuation: false,
@@ -8317,6 +8369,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} else if (outcome.status === "failed") {
 			request.options.onError?.(outcome.error);
 		} else {
+			if (!outcome.started) request.options.onNoTurn?.();
 			request.options.onEnd?.();
 		}
 	}
@@ -8389,6 +8442,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (!suppressedDrain && !this.agent.state.isStreaming) onStart?.();
 					// The turn's observer is an outside callback and can end the session.
 					if (this.#isDisposed) return { status: "skipped", reason: "session-unavailable" };
+					let started = true;
+					// The request's own `onNoTurn` runs with the outcome, which a request that joined this run hears too.
+					const onNoTurn = (): void => {
+						started = false;
+					};
 					await this.agent.continue(
 						signal,
 						suppressedDrain
@@ -8397,10 +8455,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 									accept: batch =>
 										this.#canWakeForTaggedFollowUp([...batch, ...this.agent.peekFollowUpQueue()]),
 									onClaimed: onStart,
+									onNoTurn,
 								}
-							: request.options,
+							: { ...request.options, onNoTurn },
 					);
-					return { status: "completed" };
+					return { status: "completed", started };
 				} catch (error) {
 					if (!(error instanceof AgentBusyError)) throw error;
 
@@ -8576,13 +8635,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#scheduleAutoContinuePrompt(options.generation, options.onQueueEmptied);
 	}
 
-	/** A turn from the queue alone; a queue that someone took back meanwhile starts none and runs `onQueueEmptied`. */
+	/**
+	 * A turn from the queue alone. A queue that someone took back meanwhile, before the queue check or as the agent
+	 * dequeues it, starts none and runs `onQueueEmptied`, while `generation` still owns the turn.
+	 */
 	#scheduleQueuedContinuation(
 		source: string,
 		generation: number,
 		onQueueEmptied: (() => void) | undefined,
 		delayMs?: number,
 	): void {
+		const queueEmptied = (): void => {
+			if (this.#promptGeneration === generation && !this.agent.hasQueuedMessages()) onQueueEmptied?.();
+		};
 		this.#scheduleAgentContinue({
 			source,
 			queuedOnly: true,
@@ -8590,8 +8655,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			generation,
 			shouldContinue: () => this.agent.hasQueuedMessages(),
 			onSkip: reason => {
-				if (reason === "should-continue-false") onQueueEmptied?.();
+				if (reason === "should-continue-false") queueEmptied();
 			},
+			onNoTurn: queueEmptied,
 		});
 	}
 
@@ -10218,6 +10284,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			next = this.#reloadedGenerations.get(now);
 		}
 		return now;
+	}
+
+	/**
+	 * A reload that a hook of this reload started, and that is still under way, carries this reload's session on. The
+	 * session of `takenFrom` (its generation before this reload) goes on in `opened`, the generation that reload
+	 * reloads, which its commit or its rollback carries on. The IRC records this reload took go ahead of those in that
+	 * reload's own snapshot, which it puts back either way.
+	 */
+	#handHeldToReload(nested: ReloadUnderWay, takenFrom: number, opened: number, irc: IrcPendingSnapshot): void {
+		this.#reloadedGenerations.set(takenFrom, opened);
+		nested.irc.interrupts = [...irc.interrupts, ...nested.irc.interrupts];
+		nested.irc.asides = [...irc.asides, ...nested.irc.asides];
+		nested.irc.deferredWakes = [...irc.deferredWakes, ...nested.irc.deferredWakes];
+		nested.irc.idleWakes = [...irc.idleWakes, ...nested.irc.idleWakes];
 	}
 
 	/** Appends the records the window held, those of another session excepted, and lets later ones through. */
@@ -18916,17 +18996,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let advisorRecordersDetached = false;
 		let sessionTransitioned = false;
 		let takenRecorded = false;
+		let answerGeneration: number | undefined;
 		try {
 			const taken = this.agent.withdrawUndeliveredQueuedMessages();
-			this.#returnTakenInput(taken, () => takenRecorded);
+			this.#returnTakenInput(
+				taken,
+				() => takenRecorded,
+				() => answerGeneration,
+			);
 			await this.#abortOperation(undefined, true);
+			answerGeneration = this.#promptGeneration;
 			await this.#bash.flushPending();
 			this.#flushExcludedRows();
 			// Asked before anything of the session ends, the reset below included: a refusal leaves it as it is.
 			if (options?.drop !== true) {
 				await this.sessionManager.saveBeforeNewSession();
 				// Only now, and not for a transcript that goes: a refusal so far leaves the taken input queued.
-				takenRecorded = await this.#recordTakenInput(taken);
+				await this.#recordTakenInput(taken, () => {
+					takenRecorded = true;
+				});
 			}
 			const jobs = this.#asyncJobManager?.getRunningJobs({ ownerId: this.#agentId }).length ?? 0;
 			this.#cancelOwnAsyncJobs();
@@ -18960,6 +19048,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// After the store's last answer above: a refusal here leaves the session as it is (with a warning), and
 				// no later save in this leave tries the write again.
 				if (options?.drop !== true) await this.#saveUnansweredInput();
+				// A dispose can overtake that save too.
+				if (this.#isDisposed) throw new Error("Agent session is closed.");
 				this.#releaseQueuedTtsrReservations();
 				this.#dropPendingTaggedInputStages();
 				// In one step with the reset: a send still being prepared for the outgoing session drops its record, and
@@ -21906,6 +21996,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		using _resetWindow = this.#openResetWindow();
 		const disconnectGeneration = this.#disconnectFromAgent();
 		let takenRecorded = false;
+		let answerGeneration: number | undefined;
 		let reloaded = false;
 		try {
 			const taken = this.agent.withdrawUndeliveredQueuedMessages();
@@ -21913,16 +22004,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#returnTakenInput(
 				taken,
 				() => takenRecorded,
+				() => answerGeneration,
 				() => reloaded,
 			);
 			await this.#abortOperation({ goalReason: "internal" }, true);
+			answerGeneration = this.#promptGeneration;
 			await this.#sessionBeforeSwitchReconciler?.();
 			await this.#bash.flushPending();
 			this.#flushExcludedRows();
 			// Flush pending writes before switching so restore snapshots reflect committed state.
 			await this.sessionManager.flushBeforeLeaving();
 			// Only now: a refusal so far leaves the taken input queued.
-			takenRecorded = await this.#recordTakenInput(taken);
+			await this.#recordTakenInput(taken, () => {
+				takenRecorded = true;
+			});
 			// A reload stays in this session, so it does not go on without its input.
 			await this.#saveUnansweredInput(!switchingToDifferentSession);
 		} catch (error) {
@@ -22001,6 +22096,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousSessionGeneration = this.#sessionGeneration;
 		const openedGeneration = ++this.#sessionGenerationSequence;
 		this.#sessionGeneration = openedGeneration;
+		// A reload that a hook below starts and does not wait for can carry this one's session on.
+		using reload = switchingToDifferentSession
+			? undefined
+			: this.#beginReload(previousSessionGeneration, previousIrcPending);
 		// Before the switch's hooks run, so input they send belongs to the session it opens. A rolled-back switch
 		// keeps the advance: input held across the attempt rejects.
 		this.#sessionActivation++;
@@ -22328,12 +22427,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			this.#nextTurnQueueRollbacks.delete(previousNextTurnQueue);
 			this.#ircRollbackSnapshots.delete(previousIrcPending);
-			if (!switchingToDifferentSession && this.#generationNow(openedGeneration) === this.#sessionGeneration) {
+			const sameSession =
+				!switchingToDifferentSession && this.#generationNow(openedGeneration) === this.#sessionGeneration;
+			// A reload that a hook started and did not wait for can still be under way from the session this one opened.
+			// It started from the generation this session goes on in: a reload that already committed carried it there.
+			const carriedBy =
+				reload && !sameSession ? this.#reloadUnderWayFrom(this.#generationNow(openedGeneration)) : undefined;
+			if (sameSession) {
 				// The same session goes on, and with it whatever still waits for a turn in it.
 				this.#irc.restorePending(previousIrcPending);
 				reloaded = true;
 				this.#reloadedGenerations.set(previousSessionGeneration, openedGeneration);
+			} else if (carriedBy) {
+				reloaded = true;
+				this.#handHeldToReload(carriedBy, previousSessionGeneration, openedGeneration, previousIrcPending);
 			} else this.#settleDiscardedIrcRecords(previousIrcPending);
+			// This reload has committed: a reload that ends later must not hand it records it would never put back.
+			reload?.[Symbol.dispose]();
 			generationChange.settle();
 			if (freshDefaults && !options?.keepModel) this.#prewalk.releaseHandoff();
 			uiTeardown?.commit();

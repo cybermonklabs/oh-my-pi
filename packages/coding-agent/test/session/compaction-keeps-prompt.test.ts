@@ -23,11 +23,13 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { endpoint, sse, textEvents } from "../../../ai/test/fixtures/openai-responses-server";
 import { IsolatedDaemon } from "../fixtures/daemon-harness";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { asGlobalFetch } from "../helpers/fetch-mock";
+import { installFullDisk } from "../helpers/refusing-session-stores";
 
 const MODEL = buildModel({
 	id: "gpt-4o-mini",
@@ -1653,6 +1655,34 @@ describe("input that a transition, a second compaction or the end of the session
 		},
 	);
 
+	it("is answered at once when a switch that took a steer is undone after the session moved to a sibling file", async () => {
+		await using rig = await Rig.open("succeeds");
+		using otherProject = TempDir.createSync("@compaction-keeps-prompt-other-");
+		const target = await sessionIn(otherProject);
+		const left = rig.manager.getSessionFile()!;
+		const asked = rig.holdCredentialAfterReply();
+		const unsubscribe = rig.session.subscribe(event => {
+			if (event.type !== "message_start" || event.message.role !== "assistant") return;
+			unsubscribe();
+			void rig.session.steer("SECOND");
+		});
+		const prompting = rig.session.prompt("PREVIOUS");
+		const give = await asked;
+		await rig.manager.flush();
+		// Another writer replaces the file: the session goes on in a sibling file from its next write.
+		fs.writeFileSync(left, fs.readFileSync(target, "utf8"));
+		const leaving = rig.session.switchSession(target, { onCwdChange: async () => false });
+		await nextTurn();
+		give();
+		await prompting;
+		expect(await leaving).toBe(false);
+		await rig.session.waitForIdle();
+		// The control: the session is no longer in the file it took the steer in.
+		expect(rig.manager.getSessionFile()).not.toBe(left);
+		expect(rig.entriesWith("SECOND")).toHaveLength(1);
+		expect(rig.requests.map(body => count(body, "SECOND"))).toEqual([0, 1]);
+	});
+
 	it("is answered at once when the steer that was to resume it is taken back during the compaction", async () => {
 		await using rig = await Rig.open("succeeds");
 		const { session } = rig;
@@ -1672,6 +1702,227 @@ describe("input that a transition, a second compaction or the end of the session
 		expect(rig.requests.map(body => [count(body, "SECOND"), count(body, "EXTRA")])).toEqual([[1, 0]]);
 		expect(rig.entriesWith("SECOND")).toHaveLength(1);
 	});
+
+	it("is answered when a dequeue hook takes back the only steer that was to resume it while the drain is paused", async () => {
+		await using rig = await Rig.open("succeeds");
+		const { session } = rig;
+		let withdrawn = false;
+		await session.withQueueDrainPaused(async () => {
+			await rig.interrupt("its credential is awaited", () => session.prompt("SECOND"), {
+				by: async () => {
+					await session.steer("EXTRA");
+					await session.compact();
+					// Taken back after the queue check, as the agent dequeues it: the drain starts no turn.
+					const removeHook = session.agent.addBeforeQueuedMessageDequeueHook(() => {
+						removeHook();
+						withdrawn = session.removeQueuedMessage("EXTRA", "steering");
+					});
+				},
+			});
+		});
+		await session.waitForIdle();
+		expect(withdrawn).toBe(true);
+		expect(rig.requests.map(body => [count(body, "SECOND"), count(body, "EXTRA")])).toEqual([[1, 0]]);
+		await session.compact().catch(() => undefined);
+		await session.waitForIdle();
+		expect(rig.requests.map(body => [count(body, "SECOND"), count(body, "EXTRA")])).toEqual([[1, 0]]);
+	});
+
+	it("is not answered when an explicit abort comes while a switch that took it waits for its cwd decision", async () => {
+		await using rig = await Rig.open("succeeds");
+		using otherProject = TempDir.createSync("@compaction-keeps-prompt-other-");
+		const { session } = rig;
+		const target = await sessionIn(otherProject);
+		const asked = rig.holdCredentialAfterReply();
+		const unsubscribe = session.subscribe(event => {
+			if (event.type !== "message_start" || event.message.role !== "assistant") return;
+			unsubscribe();
+			void session.steer("SECOND");
+		});
+		const prompting = session.prompt("FIRST");
+		const give = await asked;
+		const requested = Promise.withResolvers<void>();
+		const decision = Promise.withResolvers<boolean>();
+		const leaving = session.switchSession(target, {
+			onCwdChange: () => {
+				requested.resolve();
+				return decision.promise;
+			},
+		});
+		await nextTurn();
+		give();
+		await prompting;
+		await requested.promise;
+		await session.abort({ reason: USER_INTERRUPT_LABEL });
+		decision.resolve(false);
+		expect(await leaving).toBe(false);
+		await session.waitForIdle();
+		expect(rig.entriesWith("SECOND")).toHaveLength(1);
+		expect(rig.requests.map(body => count(body, "SECOND"))).toEqual([0]);
+	});
+
+	it("stays in the session a switch leaves, unanswered, when the switch's cwd hook reloads the target", async () => {
+		await using rig = await Rig.open("succeeds");
+		using otherProject = TempDir.createSync("@compaction-keeps-prompt-other-");
+		const { session } = rig;
+		const source = session.sessionFile!;
+		const target = await sessionIn(otherProject);
+		const asked = rig.holdCredentialAfterReply();
+		const unsubscribe = session.subscribe(event => {
+			if (event.type !== "message_start" || event.message.role !== "assistant") return;
+			unsubscribe();
+			void session.steer("SECOND");
+		});
+		const prompting = session.prompt("FIRST");
+		const give = await asked;
+		const leaving = session.switchSession(target, {
+			onCwdChange: async () => {
+				await session.reload();
+				return true;
+			},
+		});
+		await nextTurn();
+		give();
+		await prompting;
+		expect(await leaving).toBe(true);
+		await session.waitForIdle();
+		expect(session.sessionFile).toBe(target);
+		expect(count(await Bun.file(source).text(), "SECOND")).toBe(1);
+		expect(count(await Bun.file(target).text(), "SECOND")).toBe(0);
+		// No turn in the target answers what the session it left holds.
+		expect(rig.requests.map(body => count(body, "SECOND"))).toEqual([0]);
+	});
+
+	it("keeps the session /new leaves when the session is disposed during its first save", async () => {
+		await using rig = await Rig.open("succeeds", { opening: false });
+		const { manager, session } = rig;
+		const id = manager.getSessionId();
+		const file = manager.getSessionFile()!;
+		const ensureOnDisk = manager.ensureOnDisk.bind(manager);
+		vi.spyOn(manager, "ensureOnDisk").mockImplementation(async () => {
+			if (manager.getSessionId() === id) session.beginDispose();
+			return ensureOnDisk();
+		});
+		const { compaction } = await rig.interrupt("its credential is awaited", () => session.prompt("SECOND"), {
+			by: () => session.newSession(),
+		});
+		expect(compaction).toBe("Error");
+		expect(manager.getSessionId()).toBe(id);
+		expect(count(await Bun.file(file).text(), "SECOND")).toBe(1);
+		expect(rig.requests).toEqual([]);
+	});
+
+	it.each([false, true])(
+		"is stored once and not queued again when a switch's write of a taken steer cannot tell if it landed (repair refused: %p)",
+		async repairRefused => {
+			await using rig = await Rig.open("succeeds");
+			using otherProject = TempDir.createSync("@compaction-keeps-prompt-other-");
+			const { session, manager } = rig;
+			const target = await sessionIn(otherProject);
+			const left = manager.getSessionFile()!;
+			const storage = manager.getStorage() as FileSessionStorage;
+			const publish = storage.writeTextAtomic.bind(storage);
+			let landed = 0;
+			let repairs = 0;
+			vi.spyOn(storage, "writeTextAtomic").mockImplementation(async (file, body, options) => {
+				if (file === left && landed === 0 && body.includes("SECOND")) {
+					// The batch lands, and its acknowledgement is lost.
+					await publish(file, body, options);
+					landed++;
+					throw new Error("lost acknowledgement after a visible publish");
+				}
+				if (file === left && landed > 0) {
+					repairs++;
+					if (repairRefused) throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+				}
+				await publish(file, body, options);
+			});
+			const asked = rig.holdCredentialAfterReply();
+			const unsubscribe = session.subscribe(event => {
+				if (event.type !== "message_start" || event.message.role !== "assistant") return;
+				unsubscribe();
+				void session.steer("SECOND");
+			});
+			const prompting = session.prompt("FIRST");
+			const give = await asked;
+			const switching = session.switchSession(target, { onCwdChange: async () => false }).then(
+				value => String(value),
+				(error: Error) => error.name,
+			);
+			await nextTurn();
+			give();
+			await prompting;
+			const switched = await switching;
+			await session.waitForIdle();
+			vi.restoreAllMocks();
+			expect({ landed, repaired: repairs > 0 }).toEqual({ landed: 1, repaired: true });
+			const queued = session.getQueuedMessages().steering;
+			const stored = count(await Bun.file(left).text(), "SECOND");
+			if (!repairRefused) {
+				// The repair took the batch back out, and the steer went back to the session that was not left: its own
+				// turn answers it once the window closes, so it is sent and stored once.
+				expect({ switched, queued, stored }).toEqual({ switched: "Error", queued: [], stored: 1 });
+				expect(rig.requests.map(body => count(body, "SECOND"))).toEqual([0, 1]);
+				expect(rig.entriesWith("SECOND")).toHaveLength(1);
+				return;
+			}
+			// The file holds it, and so does the transcript, which the store's repair writes whole.
+			expect({ switched, queued, stored }).toEqual({
+				switched: "SessionPersistenceIndeterminateError",
+				queued: [],
+				stored: 1,
+			});
+			await manager.recoverPersistenceFromCurrentState();
+			expect(count(await Bun.file(left).text(), "SECOND")).toBe(1);
+			expect(rig.entriesWith("SECOND")).toHaveLength(1);
+		},
+	);
+
+	it.each(["/new", "a session switch"] as const)(
+		"keeps a taken follow-up in the session that %s leaves while the disk refuses its write and the repair",
+		async by => {
+			let watched: string | undefined;
+			const disk = installFullDisk(file => file === watched, false);
+			disk.dirs = false;
+			await using rig = await Rig.open("succeeds");
+			using otherProject = TempDir.createSync("@compaction-keeps-prompt-other-");
+			const target = await sessionIn(otherProject);
+			const { session, manager } = rig;
+			const left = manager.getSessionFile()!;
+			watched = left;
+			const asked = rig.holdCredentialAfterReply();
+			const unsubscribe = session.subscribe(event => {
+				if (event.type !== "message_start" || event.message.role !== "assistant") return;
+				unsubscribe();
+				void session.followUp("SECOND");
+			});
+			const prompting = session.prompt("PREVIOUS");
+			const give = await asked;
+			await manager.flush();
+			disk.full = true;
+			const leave = () =>
+				(by === "/new"
+					? session.newSession()
+					: session.switchSession(target, { onCwdChange: async () => true })
+				).then(
+					() => "left",
+					(error: Error) => error.name,
+				);
+			const leaving = leave();
+			await nextTurn();
+			give();
+			await prompting;
+			expect(await leaving).toBe("SessionPersistenceIndeterminateError");
+			// The transcript holds the follow-up, and no queue does: while the disk refuses, the session is not left.
+			expect(await leave()).toBe("SessionPersistenceIndeterminateError");
+			expect(session.sessionFile).toBe(left);
+			expect(rig.entriesWith("SECOND")).toHaveLength(1);
+			expect(session.getQueuedMessages().followUp).toEqual([]);
+			disk.full = false;
+			expect(await leave()).toBe("left");
+			expect(count(JSON.stringify(await contextIn(left)), "SECOND")).toBe(1);
+		},
+	);
 
 	it.each(["fails", "succeeds"] as const)(
 		"is answered once when a second compaction comes before the first one's resume (the second %s)",

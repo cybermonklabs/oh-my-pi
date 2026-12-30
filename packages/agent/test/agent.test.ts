@@ -392,6 +392,30 @@ describe("Agent", () => {
 		expect(signals).toHaveLength(1);
 	});
 
+	it("continue() tells onNoTurn that a queued-only drain started no turn when a dequeue hook takes the queue back", async () => {
+		const mock = createMockModel({ responses: [{ content: ["answered"] }] });
+		const agent = readyAgent({ streamFn: mock.stream });
+		const events = record(agent);
+		let noTurn = 0;
+		const options = { queuedOnly: true, onNoTurn: () => void noTurn++ };
+		await agent.continue(undefined, options);
+		expect(noTurn).toBe(1);
+		const removeHook = agent.addBeforeQueuedMessageDequeueHook(() => {
+			removeHook();
+			agent.clearAllQueues();
+		});
+		agent.steer(createUserMessage("taken back"));
+		await agent.continue(undefined, options);
+		expect(noTurn).toBe(2);
+		expect(mock.calls).toHaveLength(0);
+		expect(events.some(event => event.type === "agent_start")).toBe(false);
+		// The control: the same drain with its queue in place starts a turn, and onNoTurn hears nothing.
+		agent.steer(createUserMessage("kept"));
+		await agent.continue(undefined, options);
+		expect(noTurn).toBe(2);
+		expect(mock.calls).toHaveLength(1);
+	});
+
 	it.each<{ label: string; agent: () => Agent; act: (agent: Agent) => unknown; hooked: boolean }>([
 		{
 			label: "continue() whose signal is already aborted",
