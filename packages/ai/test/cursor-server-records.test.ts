@@ -1,7 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import * as http2 from "node:http2";
 import { type CursorOptions, buildGrpcRequest, streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
-import type { AssistantMessage, Context, Message, Model, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
+import { streamSimple, toProviderContext } from "@oh-my-pi/pi-ai/stream";
+import type { AssistantMessage, Context, FetchImpl, Message, Model, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
 	type AgentClientMessage,
@@ -246,30 +247,27 @@ const recordTurn: FixtureStream = (stream, headers, received) => {
 async function recordK3Turn(): Promise<{ assistant: AssistantMessage; toolResult: ToolResultMessage }> {
 	const paired: ToolResultMessage[] = [];
 	const assistant = await withCursorServer([recordTurn], async baseUrl => {
-		const response = streamCursor(
-			model("kimi-k3", baseUrl),
-			{ messages: [firstUser] },
-			{
-				apiKey: "test-token",
-				sessionId: `records-${crypto.randomUUID()}`,
-				execHandlers: {
-					async read() {
-						return {
-							role: "toolResult",
-							toolCallId: "call-read",
-							toolName: "read",
-							content: [{ type: "text", text: "1|7919" }],
-							isError: false,
-							timestamp: 2,
-						};
-					},
-				},
-				onToolResult: result => {
-					paired.push(result);
-					return result;
+		const requestModel = model("kimi-k3", baseUrl);
+		const response = streamCursor(requestModel, toProviderContext({ messages: [firstUser] }, requestModel), {
+			apiKey: "test-token",
+			sessionId: `records-${crypto.randomUUID()}`,
+			execHandlers: {
+				async read() {
+					return {
+						role: "toolResult",
+						toolCallId: "call-read",
+						toolName: "read",
+						content: [{ type: "text", text: "1|7919" }],
+						isError: false,
+						timestamp: 2,
+					};
 				},
 			},
-		);
+			onToolResult: result => {
+				paired.push(result);
+				return result;
+			},
+		});
 		for await (const _event of response) {
 			// drain
 		}
@@ -287,11 +285,12 @@ async function streamOnce(
 	options: Omit<CursorOptions, "apiKey" | "sessionId"> = {},
 ): Promise<AssistantMessage> {
 	return await withCursorServer([handler], async baseUrl => {
-		const response = streamCursor(
-			model(modelId, baseUrl),
-			{ messages: [firstUser] },
-			{ ...options, apiKey: "test-token", sessionId: `records-${crypto.randomUUID()}` },
-		);
+		const requestModel = model(modelId, baseUrl);
+		const response = streamCursor(requestModel, toProviderContext({ messages: [firstUser] }, requestModel), {
+			...options,
+			apiKey: "test-token",
+			sessionId: `records-${crypto.randomUUID()}`,
+		});
 		for await (const _event of response) {
 			// drain
 		}
@@ -352,9 +351,10 @@ describe("Cursor server records", () => {
 
 		const result = await withCursorServer([answerFetches], async baseUrl => {
 			// A new session id: the blob store starts empty, as after a restart.
+			const requestModel = model("kimi-k3", baseUrl);
 			const response = streamCursor(
-				model("kimi-k3", baseUrl),
-				{ messages: [firstUser, assistant, toolResult, secondUser] },
+				requestModel,
+				toProviderContext({ messages: [firstUser, assistant, toolResult, secondUser] }, requestModel),
 				{ apiKey: "test-token", sessionId: `records-${crypto.randomUUID()}` },
 			);
 			for await (const _event of response) {
@@ -463,11 +463,12 @@ describe("Cursor server records", () => {
 			);
 		};
 		const assistant = await withCursorServer([rejectNormalized, answerDiscovered], async baseUrl => {
-			const response = streamCursor(
-				model("gpt-5.6-sol", baseUrl),
-				{ messages: [firstUser] },
-				{ apiKey: "test-token", wireModelId: "gpt-5.6-sol-medium", sessionId: `records-${crypto.randomUUID()}` },
-			);
+			const requestModel = model("gpt-5.6-sol", baseUrl);
+			const response = streamCursor(requestModel, toProviderContext({ messages: [firstUser] }, requestModel), {
+				apiKey: "test-token",
+				wireModelId: "gpt-5.6-sol-medium",
+				sessionId: `records-${crypto.randomUUID()}`,
+			});
 			for await (const _event of response) {
 				// drain
 			}
@@ -529,11 +530,12 @@ describe("Cursor server records", () => {
 		};
 
 		const result = await withCursorServer([dropAfterUserRecord, finishResumed], async baseUrl => {
-			const response = streamCursor(
-				model("kimi-k3", baseUrl),
-				{ messages: [firstUser] },
-				{ apiKey: "test-token", sessionId: `records-${crypto.randomUUID()}`, providerRetryWait: async () => {} },
-			);
+			const requestModel = model("kimi-k3", baseUrl);
+			const response = streamCursor(requestModel, toProviderContext({ messages: [firstUser] }, requestModel), {
+				apiKey: "test-token",
+				sessionId: `records-${crypto.randomUUID()}`,
+				providerRetryWait: async () => {},
+			});
 			for await (const _event of response) {
 				// drain
 			}
@@ -584,11 +586,12 @@ describe("Cursor server records", () => {
 		};
 
 		const result = await withCursorServer([failBeforeProgress, dropAfterUserRecord, finishResumed], async baseUrl => {
-			const response = streamCursor(
-				model("kimi-k3", baseUrl),
-				{ messages: [firstUser] },
-				{ apiKey: "test-token", sessionId: `records-${crypto.randomUUID()}`, providerRetryWait: async () => {} },
-			);
+			const requestModel = model("kimi-k3", baseUrl);
+			const response = streamCursor(requestModel, toProviderContext({ messages: [firstUser] }, requestModel), {
+				apiKey: "test-token",
+				sessionId: `records-${crypto.randomUUID()}`,
+				providerRetryWait: async () => {},
+			});
 			for await (const _event of response) {
 				// drain
 			}
@@ -964,11 +967,11 @@ describe("Cursor server records", () => {
 			);
 		};
 		const assistant = await withCursorServer([editWhileRunning], async baseUrl => {
-			const response = streamCursor(
-				model("composer-2.5", baseUrl),
-				{ messages: [opening] },
-				{ apiKey: "test-token", sessionId: `records-${crypto.randomUUID()}` },
-			);
+			const requestModel = model("composer-2.5", baseUrl);
+			const response = streamCursor(requestModel, toProviderContext({ messages: [opening] }, requestModel), {
+				apiKey: "test-token",
+				sessionId: `records-${crypto.randomUUID()}`,
+			});
 			for await (const _event of response) {
 				// drain
 			}
@@ -977,8 +980,45 @@ describe("Cursor server records", () => {
 		const { ids } = await rootPromptIds(model("composer-2.5"), [opening, assistant, secondUser]);
 
 		expect(sentUser).toBe("private question");
-		expect(assistant.providerPayload).toBeUndefined();
+		// The provider holds the projected copy of each message, its content blocks included, so the host's edit does
+		// not reach it: the records stand for the question as sent, and their digest no longer matches the edited
+		// message. The next request rebuilds the turn instead of sending its records back.
+		expect({ form, keptRecords: assistant.providerPayload !== undefined }).toEqual({ form, keptRecords: true });
 		expect(ids).not.toContain(blobId(reasoning));
+
+		// Over the pi-native transport the whole context is serialized: the stale records stay out of the POST, while
+		// the same turn after the question as sent still carries them (the control).
+		const gatewayUrl = "http://cursor-record-gateway.test";
+		const gatewayModel = { ...model("composer-2.5", gatewayUrl), transport: "pi-native" as const };
+		const bodies: string[] = [];
+		const fetch: FetchImpl = async (target, init) => {
+			expect(String(target)).toBe(`${gatewayUrl}/v1/pi/stream`);
+			if (typeof init?.body !== "string") throw new Error("expected the gateway JSON POST");
+			bodies.push(init.body);
+			const frame = JSON.stringify({
+				type: "done",
+				reason: "stop",
+				message: { ...assistant, providerPayload: undefined },
+			});
+			return new Response(`data: ${frame}\n\n`, { headers: { "content-type": "text/event-stream" } });
+		};
+		const asSent: Message = {
+			role: "user",
+			content: form === "text" ? "private question" : [{ type: "text", text: "private question" }],
+			timestamp: 1,
+		};
+		const options = { apiKey: "fixture-client-token", fetch };
+		for (const first of [opening, asSent]) {
+			const context: Context = { messages: [first, assistant, secondUser] };
+			const result = await streamSimple(gatewayModel, context, options).result();
+			expect(result.stopReason).toBe("stop");
+		}
+		expect(bodies).toHaveLength(2);
+		expect(bodies[0]).toContain("[redacted question]");
+		expect({
+			stale: bodies[0]!.includes("Answering the private question."),
+			asSent: bodies[1]!.includes("Answering the private question."),
+		}).toEqual({ stale: false, asSent: true });
 	});
 
 	type RunRequest = Extract<AgentClientMessage["message"], { case: "runRequest" }>["value"];
@@ -1148,16 +1188,13 @@ describe("Cursor server records", () => {
 		const assistant = await withCursorServer(
 			lanes.map((_lane, index) => checkpointThenDrop(index)),
 			async baseUrl => {
-				const response = streamCursor(
-					model("composer-2.5", baseUrl),
-					{ messages: [firstUser] },
-					{
-						apiKey: "test-token",
-						sessionId: `records-${crypto.randomUUID()}`,
-						providerRetryWait: async () => {},
-						onPayload: payload => (lanes[requests++] === "true" ? routeFast(false)(payload) : undefined),
-					},
-				);
+				const requestModel = model("composer-2.5", baseUrl);
+				const response = streamCursor(requestModel, toProviderContext({ messages: [firstUser] }, requestModel), {
+					apiKey: "test-token",
+					sessionId: `records-${crypto.randomUUID()}`,
+					providerRetryWait: async () => {},
+					onPayload: payload => (lanes[requests++] === "true" ? routeFast(false)(payload) : undefined),
+				});
 				for await (const _event of response) {
 					// drain
 				}

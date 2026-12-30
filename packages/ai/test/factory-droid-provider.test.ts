@@ -4,7 +4,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { buildFactoryDroidModel } from "@oh-my-pi/pi-catalog/discovery";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { streamFactoryDroid } from "../src/providers/factory-droid";
-import { streamSimple } from "../src/stream";
+import { streamSimple, toProviderContext } from "../src/stream";
 import {
 	anthropicChunks,
 	assistantTurn,
@@ -87,9 +87,10 @@ describe("Factory Droid completions wire (Droid Core)", () => {
 	it("keeps the discovered rotation's order for an OAuth identity", async () => {
 		// Live routing preferred baseten; the static table leads with fireworks.
 		const captured: CapturedRequest[] = [];
+		const requestModel = factoryModel("kimi-k3", ["baseten", "fireworks"]);
 		const result = await streamFactoryDroid(
-			factoryModel("kimi-k3", ["baseten", "fireworks"]),
-			{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+			requestModel,
+			toProviderContext({ messages: [{ role: "user", content: "hi", timestamp: 1 }] }, requestModel),
 			{
 				apiKey: workosJwt({ external_org_id: "org-global" }),
 				oauthIdentity: { orgId: "org-global", region: "global", inferenceRegion: "global" },
@@ -202,7 +203,7 @@ describe("Factory Droid completions wire (Droid Core)", () => {
 		const captured: CapturedRequest[] = [];
 		await streamFactoryDroid(
 			model,
-			{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+			toProviderContext({ messages: [{ role: "user", content: "hi", timestamp: 1 }] }, model),
 			{
 				apiKey: "token",
 				oauthIdentity: {},
@@ -215,9 +216,10 @@ describe("Factory Droid completions wire (Droid Core)", () => {
 
 	it("fails with sign-in guidance before any request when no Droid session exists", async () => {
 		const fetch = mock(async () => new Response(null, { status: 500 }));
+		const requestModel = kimiK3();
 		const result = await streamFactoryDroid(
-			kimiK3(),
-			{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+			requestModel,
+			toProviderContext({ messages: [{ role: "user", content: "hi", timestamp: 1 }] }, requestModel),
 			{ fetch },
 		).result();
 		expect(result.stopReason).toBe("error");
@@ -232,9 +234,13 @@ describe("Factory Droid completions wire (Droid Core)", () => {
 		["/g/v1/generate", gemini, geminiChunks("OK")],
 	] as const)("posts %s to Factory with account identity and the Droid prompt", async (path, model, chunks) => {
 		const captured: CapturedRequest[] = [];
+		const requestModel = model();
 		const result = await streamFactoryDroid(
-			model(),
-			{ systemPrompt: ["OMP system prompt"], messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+			requestModel,
+			toProviderContext(
+				{ systemPrompt: ["OMP system prompt"], messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+				requestModel,
+			),
 			{ apiKey: WORKOS_TOKEN, fetch: captureFetch(captured, [...chunks]), sessionId: "019fd-test-session" },
 		).result();
 
@@ -271,9 +277,10 @@ describe("Factory Droid completions wire (Droid Core)", () => {
 		// A blank root is no override, so Factory's own host answers as when the field is omitted;
 		// a trailing slash does not double the separator.
 		const captured: CapturedRequest[] = [];
+		const requestModel = { ...model(), baseUrl: root };
 		const result = await streamFactoryDroid(
-			{ ...model(), baseUrl: root },
-			{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+			requestModel,
+			toProviderContext({ messages: [{ role: "user", content: "hello", timestamp: 1 }] }, requestModel),
 			{ apiKey: WORKOS_TOKEN, fetch: captureFetch(captured, [...chunks]) },
 		).result();
 		expect({ stop: result.stopReason, urls: captured.map(request => request.url.split("?")[0]) }).toEqual({
@@ -299,9 +306,10 @@ describe("Factory Droid completions wire (Droid Core)", () => {
 			// Factory's own hosts follow residency; a trailing slash or surrounding spaces do not make
 			// one of them a custom gateway.
 			const captured: CapturedRequest[] = [];
+			const requestModel = { ...kimiK3(), baseUrl: root };
 			const result = await streamFactoryDroid(
-				{ ...kimiK3(), baseUrl: root },
-				{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+				requestModel,
+				toProviderContext({ messages: [{ role: "user", content: "hi", timestamp: 1 }] }, requestModel),
 				{
 					apiKey: workosJwt({ external_org_id: identity.orgId }),
 					oauthIdentity: identity,
@@ -323,9 +331,10 @@ describe("Factory Droid completions wire (Droid Core)", () => {
 		"sends %s without SDK telemetry, an API key or Claude Code app headers",
 		async (_path, model, chunks) => {
 			const captured: CapturedRequest[] = [];
+			const requestModel = model();
 			const result = await streamFactoryDroid(
-				model(),
-				{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+				requestModel,
+				toProviderContext({ messages: [{ role: "user", content: "hello", timestamp: 1 }] }, requestModel),
 				// A first-event budget is what makes the shared OpenAI transports add their timeout header.
 				{ apiKey: WORKOS_TOKEN, fetch: captureFetch(captured, [...chunks]), streamFirstEventTimeoutMs: 60_000 },
 			).result();
@@ -344,9 +353,10 @@ describe("Factory Droid completions wire (Droid Core)", () => {
 		// request that sent its own id read its parent's prefix cold.
 		const send = async (options: { sessionId: string; parentSessionId?: string }) => {
 			const captured: CapturedRequest[] = [];
+			const requestModel = gptTerra();
 			await streamFactoryDroid(
-				gptTerra(),
-				{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+				requestModel,
+				toProviderContext({ messages: [{ role: "user", content: "hello", timestamp: 1 }] }, requestModel),
 				{ apiKey: WORKOS_TOKEN, fetch: captureFetch(captured, [...responsesChunks("OK")]), ...options },
 			).result();
 			return captured[0];
@@ -361,9 +371,10 @@ describe("Factory Droid completions wire (Droid Core)", () => {
 	it("forwards payload replacement, response metadata and raw SSE observation through the wrapper", async () => {
 		const captured: CapturedRequest[] = [];
 		const observed = { status: 0, chunks: [] as string[] };
+		const requestModel = kimiK3();
 		const result = await streamFactoryDroid(
-			kimiK3(),
-			{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+			requestModel,
+			toProviderContext({ messages: [{ role: "user", content: "hello", timestamp: 1 }] }, requestModel),
 			{
 				apiKey: WORKOS_TOKEN,
 				fetch: captureFetch(captured, completionsChunks("hooked", "kimi-k3")),
@@ -397,9 +408,10 @@ describe("Factory Droid completions wire (Droid Core)", () => {
 			};
 			chunks[1] = JSON.stringify(terminal);
 		}
+		const requestModel = kimiK3();
 		const result = await streamFactoryDroid(
-			kimiK3(),
-			{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+			requestModel,
+			toProviderContext({ messages: [{ role: "user", content: "hi", timestamp: 1 }] }, requestModel),
 			{
 				apiKey: WORKOS_TOKEN,
 				fetch: captureFetch([], chunks, { "fireworks-cached-prompt-tokens": "7" }),
@@ -420,7 +432,7 @@ describe("Factory Droid completions wire (Droid Core)", () => {
 		const captured: CapturedRequest[] = [];
 		await streamFactoryDroid(
 			routed,
-			{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+			toProviderContext({ messages: [{ role: "user", content: "hello", timestamp: 1 }] }, routed),
 			{
 				apiKey: "workos-token",
 				fetch: captureFetch(captured, completionsChunks("OK", "kimi-k3")),
@@ -436,25 +448,29 @@ describe("Factory Droid completions wire (Droid Core)", () => {
 
 	it("includes the tool name on tool-result messages for kimi-k3", async () => {
 		const captured: CapturedRequest[] = [];
+		const requestModel = kimiK3();
 		await streamFactoryDroid(
-			kimiK3(),
-			{
-				messages: [
-					{ role: "user", content: "read it", timestamp: 1 },
-					assistantTurn(
-						[{ type: "toolCall", id: "call_0", name: "Read", arguments: { path: "/tmp/x" } }],
-						"kimi-k3",
-					),
-					{
-						role: "toolResult",
-						toolCallId: "call_0",
-						toolName: "Read",
-						content: [{ type: "text", text: "body" }],
-						isError: false,
-						timestamp: 3,
-					},
-				],
-			},
+			requestModel,
+			toProviderContext(
+				{
+					messages: [
+						{ role: "user", content: "read it", timestamp: 1 },
+						assistantTurn(
+							[{ type: "toolCall", id: "call_0", name: "Read", arguments: { path: "/tmp/x" } }],
+							"kimi-k3",
+						),
+						{
+							role: "toolResult",
+							toolCallId: "call_0",
+							toolName: "Read",
+							content: [{ type: "text", text: "body" }],
+							isError: false,
+							timestamp: 3,
+						},
+					],
+				},
+				requestModel,
+			),
 			{ apiKey: "workos-token", fetch: captureFetch(captured, completionsChunks("OK", "kimi-k3")) },
 		).result();
 
@@ -466,9 +482,10 @@ describe("Factory Droid completions wire (Droid Core)", () => {
 
 describe("Factory Droid error handling", () => {
 	it("names the model in the shown text when the proxy rejects the route regionally", async () => {
+		const requestModel = kimiK3();
 		const result = await streamFactoryDroid(
-			kimiK3(),
-			{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+			requestModel,
+			toProviderContext({ messages: [{ role: "user", content: "hi", timestamp: 1 }] }, requestModel),
 			{
 				apiKey: WORKOS_TOKEN,
 				fetch: async () =>

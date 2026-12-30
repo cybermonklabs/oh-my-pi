@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Message } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -43,19 +44,15 @@ async function capture(
 	let payload: Payload | undefined;
 	const controller = new AbortController();
 	controller.abort();
-	const message = await streamAnthropic(
-		MODEL,
-		{ messages },
-		{
-			apiKey: "sk-ant-api-test",
-			signal: controller.signal,
-			thinkingEnabled: reasoning !== undefined,
-			reasoning,
-			onPayload: captured => {
-				payload = captured as Payload;
-			},
+	const message = await streamAnthropic(MODEL, toProviderContext({ messages }, MODEL), {
+		apiKey: "sk-ant-api-test",
+		signal: controller.signal,
+		thinkingEnabled: reasoning !== undefined,
+		reasoning,
+		onPayload: captured => {
+			payload = captured as Payload;
 		},
-	).result();
+	}).result();
 	if (!payload) throw new Error("expected a built payload");
 	return { payload, message };
 }

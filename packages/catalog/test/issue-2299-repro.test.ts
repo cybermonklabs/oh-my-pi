@@ -17,6 +17,7 @@
  * so the wire body carries `chat_template_kwargs.enable_thinking` instead.
  */
 import { describe, expect, it } from "bun:test";
+import { toProviderContext } from "@oh-my-pi/pi-ai";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import type { Context } from "@oh-my-pi/pi-ai/types";
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
@@ -82,11 +83,15 @@ describe("issue #2299 — NVIDIA NIM qwen thinking format", () => {
 		const context: Context = {
 			messages: [{ role: "user", content: "hi", timestamp: Date.now() }],
 		};
-		const stream = streamOpenAICompletions(model as Model<"openai-completions">, context, {
-			apiKey: "nvapi-test",
-			reasoning: "high",
-			fetch: fetchMock,
-		});
+		const stream = streamOpenAICompletions(
+			model as Model<"openai-completions">,
+			toProviderContext(context, model as Model<"openai-completions">),
+			{
+				apiKey: "nvapi-test",
+				reasoning: "high",
+				fetch: fetchMock,
+			},
+		);
 		for await (const _ of stream) {
 			// drain
 		}

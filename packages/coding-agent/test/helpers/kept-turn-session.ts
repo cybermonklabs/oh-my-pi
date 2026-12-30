@@ -13,6 +13,7 @@ import { scheduler } from "node:timers/promises";
 import * as path from "node:path";
 import { Agent, type AgentMessage, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import { toProviderContext } from "@oh-my-pi/pi-ai";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
@@ -351,11 +352,15 @@ export function useKeptTurnSessions(): KeptTurnSessions {
 			const streamFn: StreamFn =
 				options.streamFn ??
 				((requested, context, streamOptions) =>
-					streamAnthropic(requested as Model<"anthropic-messages">, context, {
-						...streamOptions,
-						apiKey: `${requested.provider}-test-key`,
-						providerRetryWait: async () => {},
-					}));
+					streamAnthropic(
+						requested as Model<"anthropic-messages">,
+						toProviderContext(context, requested as Model<"anthropic-messages">),
+						{
+							...streamOptions,
+							apiKey: `${requested.provider}-test-key`,
+							providerRetryWait: async () => {},
+						},
+					));
 			const agent = new Agent({
 				getApiKey: requested => `${requested.provider}-test-key`,
 				initialState: { model, systemPrompt: ["Test"], tools: [], messages: options.messages ?? [] },

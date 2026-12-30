@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamGoogleGeminiCli } from "@oh-my-pi/pi-ai/providers/google-gemini-cli";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, ImageContent, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -71,7 +72,7 @@ function collectInlineData(value: unknown, out: InlineData[] = []): InlineData[]
 function captureImages(model: Model<"google-gemini-cli">, context: Context): Promise<InlineData[]> {
 	const { promise, resolve } = Promise.withResolvers<InlineData[]>();
 	const controller = new AbortController();
-	void streamGoogleGeminiCli(model, context, {
+	void streamGoogleGeminiCli(model, toProviderContext(context, model), {
 		apiKey: JSON.stringify({ token: "test-token", projectId: "test-project" }),
 		signal: controller.signal,
 		fetch: async () => {

@@ -1,4 +1,5 @@
 import { expect, it } from "bun:test";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
 import { streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
@@ -172,7 +173,8 @@ it("streams through RunSSE and sends AgentClientMessage frames through BidiAppen
 	});
 
 	try {
-		const response = streamCursor(makeModel(server.url.toString()), context, {
+		const requestModel = makeModel(server.url.toString());
+		const response = streamCursor(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "test-token",
 			transport: "http1",
 		});
@@ -201,7 +203,8 @@ it(
 		});
 
 		try {
-			const response = streamCursor(makeModel(server.url.toString()), context, {
+			const requestModel = makeModel(server.url.toString());
+			const response = streamCursor(requestModel, toProviderContext(context, requestModel), {
 				apiKey: "test-token",
 				transport: "http1",
 			});
@@ -229,7 +232,8 @@ it(
 		const abort = new AbortController();
 
 		try {
-			const response = streamCursor(makeModel(server.url.toString()), context, {
+			const requestModel = makeModel(server.url.toString());
+			const response = streamCursor(requestModel, toProviderContext(context, requestModel), {
 				apiKey: "test-token",
 				transport: "http1",
 				signal: abort.signal,
@@ -289,7 +293,7 @@ it.each([
 
 		try {
 			const { result, terminalEvents } = await drain(
-				streamCursor(model, context, {
+				streamCursor(model, toProviderContext(context, model), {
 					apiKey: "not-a-secret",
 					transport: "http1",
 					onPayload: async () => {

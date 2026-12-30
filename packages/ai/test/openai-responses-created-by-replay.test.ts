@@ -3,6 +3,7 @@ import { type as schemaType } from "@oh-my-pi/omptype";
 import { streamAzureOpenAIResponses } from "@oh-my-pi/pi-ai/providers/azure-openai-responses";
 import { streamOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type {
 	AssistantMessage,
 	Context,
@@ -321,18 +322,18 @@ async function runHttpChain(createdBy: CreatedBy) {
 	const user: UserMessage = { role: "user", content: "Find the readme", timestamp: 1 };
 	const context = (messages: Message[]): Context => ({ systemPrompt: SYSTEM_PROMPT, messages, tools: [LOOKUP_TOOL] });
 
-	const first = await streamOpenAIResponses(httpModel, context([replacement, user]), {
+	const first = await streamOpenAIResponses(httpModel, toProviderContext(context([replacement, user]), httpModel), {
 		...options,
 		providerSessionState: new Map<string, ProviderSessionState>(),
 	}).result();
 	const providerSessionState = new Map<string, ProviderSessionState>();
 	const messages: Message[] = [replacement, user, first, toolResultFor(first, "one")];
-	const second = await streamOpenAIResponses(httpModel, context(messages), {
+	const second = await streamOpenAIResponses(httpModel, toProviderContext(context(messages), httpModel), {
 		...options,
 		providerSessionState,
 	}).result();
 	messages.push(second, toolResultFor(second, "two"));
-	const third = await streamOpenAIResponses(httpModel, context(messages), {
+	const third = await streamOpenAIResponses(httpModel, toProviderContext(context(messages), httpModel), {
 		...options,
 		providerSessionState,
 	}).result();
@@ -428,7 +429,7 @@ async function captureAzureRequest(createdBy: CreatedBy): Promise<Record<string,
 		],
 	};
 	const { promise, resolve } = Promise.withResolvers<Record<string, unknown>>();
-	streamAzureOpenAIResponses(azureModel, context, {
+	streamAzureOpenAIResponses(azureModel, toProviderContext(context, azureModel), {
 		apiKey: "not-a-secret",
 		azureBaseUrl: azureModel.baseUrl,
 		azureApiVersion: "v1",
@@ -494,12 +495,15 @@ async function runCodexSse(createdBy: CreatedBy) {
 	const user: UserMessage = { role: "user", content: "Patch the readme", timestamp: 1 };
 	const first = await streamOpenAICodexResponses(
 		model,
-		{ systemPrompt: SYSTEM_PROMPT, messages: [replacement, user] },
+		toProviderContext({ systemPrompt: SYSTEM_PROMPT, messages: [replacement, user] }, model),
 		options,
 	).result();
 	const second = await streamOpenAICodexResponses(
 		model,
-		{ systemPrompt: SYSTEM_PROMPT, messages: [replacement, user, first, toolResultFor(first, "patched")] },
+		toProviderContext(
+			{ systemPrompt: SYSTEM_PROMPT, messages: [replacement, user, first, toolResultFor(first, "patched")] },
+			model,
+		),
 		options,
 	).result();
 	expect(second.stopReason).toBe("stop");
@@ -565,17 +569,17 @@ async function runWebSocketChain(createdBy: CreatedBy) {
 	const user: UserMessage = { role: "user", content: "Find the readme", timestamp: 1 };
 	const context = (messages: Message[]): Context => ({ systemPrompt: SYSTEM_PROMPT, messages, tools: [LOOKUP_TOOL] });
 
-	const first = await streamOpenAIResponses(model, context([user]), {
+	const first = await streamOpenAIResponses(model, toProviderContext(context([user]), model), {
 		...options,
 		providerSessionState: sessionA,
 	}).result();
 	const messages: Message[] = [user, first, toolResultFor(first, "one")];
-	const second = await streamOpenAIResponses(model, context(messages), {
+	const second = await streamOpenAIResponses(model, toProviderContext(context(messages), model), {
 		...options,
 		providerSessionState: sessionB,
 	}).result();
 	messages.push(second, toolResultFor(second, "two"));
-	const third = await streamOpenAIResponses(model, context(messages), {
+	const third = await streamOpenAIResponses(model, toProviderContext(context(messages), model), {
 		...options,
 		providerSessionState: sessionB,
 	}).result();
@@ -678,17 +682,17 @@ async function runCodexWebSocketChain(createdBy: CreatedBy) {
 	const context = (messages: Message[]): Context => ({ systemPrompt: SYSTEM_PROMPT, messages, tools: [LOOKUP_TOOL] });
 	const sessionB = new Map<string, ProviderSessionState>();
 
-	const first = await streamOpenAICodexResponses(model, context([user]), {
+	const first = await streamOpenAICodexResponses(model, toProviderContext(context([user]), model), {
 		...options,
 		providerSessionState: new Map<string, ProviderSessionState>(),
 	}).result();
 	const messages: Message[] = [user, first, toolResultFor(first, "one")];
-	const second = await streamOpenAICodexResponses(model, context(messages), {
+	const second = await streamOpenAICodexResponses(model, toProviderContext(context(messages), model), {
 		...options,
 		providerSessionState: sessionB,
 	}).result();
 	messages.push(second, toolResultFor(second, "two"));
-	const third = await streamOpenAICodexResponses(model, context(messages), {
+	const third = await streamOpenAICodexResponses(model, toProviderContext(context(messages), model), {
 		...options,
 		providerSessionState: sessionB,
 	}).result();
@@ -733,7 +737,7 @@ async function captureHttpRequest(model: Model<"openai-responses">, messages: Me
 	const fetch = responsesFetch(requests, index => textEvents("Done", `resp_capture_${index}`));
 	const result = await streamOpenAIResponses(
 		model,
-		{ systemPrompt: SYSTEM_PROMPT, messages, tools: [LOOKUP_TOOL] },
+		toProviderContext({ systemPrompt: SYSTEM_PROMPT, messages, tools: [LOOKUP_TOOL] }, model),
 		{ apiKey: "not-a-secret", sessionId: "created-by-capture", fetch },
 	).result();
 	expect(result.stopReason).toBe("stop");

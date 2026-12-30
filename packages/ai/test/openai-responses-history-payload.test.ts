@@ -7,6 +7,7 @@ import {
 import { type OpenAIResponsesOptions, streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, Model, ModelSpec, ProviderSessionState, Tool } from "@oh-my-pi/pi-ai/types";
 import {
 	createOpenAIResponsesHistoryPayload,
@@ -285,7 +286,7 @@ function captureResponsesPayload(
 	options?: Omit<OpenAIResponsesOptions, "apiKey" | "signal" | "providerSessionState" | "onPayload">,
 ): Promise<unknown> {
 	const { promise, resolve } = Promise.withResolvers<unknown>();
-	streamOpenAIResponses(model, context, {
+	streamOpenAIResponses(model, toProviderContext(context, model), {
 		apiKey: "test-key",
 		signal: createAbortedSignal(),
 		providerSessionState,
@@ -465,7 +466,7 @@ describe("OpenAI responses history payload", () => {
 				{ role: "user", content: "Continue", timestamp: Date.now() },
 			],
 		};
-		const payload = await buildTransformedCodexRequestBody(model, context, undefined);
+		const payload = await buildTransformedCodexRequestBody(model, toProviderContext(context, model), undefined);
 		expect(findResponsesInputItem(payload.input, "computer_call")).toMatchObject({
 			id: "cu_stored",
 			call_id: "call_stored",
@@ -506,9 +507,14 @@ describe("OpenAI responses history payload", () => {
 					{ role: "user", content: "Continue", timestamp: Date.now() },
 				],
 			};
+			const requestModel = createCodexModel("gpt-5.5");
 			const payload =
 				provider === "openai-codex"
-					? await buildTransformedCodexRequestBody(createCodexModel("gpt-5.5"), context, undefined)
+					? await buildTransformedCodexRequestBody(
+							requestModel,
+							toProviderContext(context, requestModel),
+							undefined,
+						)
 					: ((await captureResponsesPayload(getOpenAIReasoningModel("openai", "gpt-5-mini"), context)) as {
 							input?: unknown[];
 						});
@@ -582,7 +588,7 @@ describe("OpenAI responses history payload", () => {
 
 		const xaiInput = buildResponsesInput({
 			model: issue5002XaiOAuthModel,
-			context,
+			context: toProviderContext(context, issue5002XaiOAuthModel),
 			strictResponsesPairing: false,
 			supportsImageDetailOriginal: issue5002XaiOAuthModel.compat.supportsImageDetailOriginal,
 			nativeHistory: { replay: true, filterReasoning: issue5002XaiOAuthModel.compat.filterReasoningHistory },
@@ -604,7 +610,7 @@ describe("OpenAI responses history payload", () => {
 		const openaiModel = getOpenAIReasoningModel("openai", "gpt-5-mini");
 		const openaiInput = buildResponsesInput({
 			model: openaiModel,
-			context,
+			context: toProviderContext(context, openaiModel),
 			strictResponsesPairing: false,
 			supportsImageDetailOriginal: openaiModel.compat.supportsImageDetailOriginal,
 			nativeHistory: { replay: true, filterReasoning: openaiModel.compat.filterReasoningHistory },
@@ -659,7 +665,7 @@ describe("OpenAI responses history payload", () => {
 
 		const xaiInput = buildResponsesInput({
 			model: issue5002XaiOAuthModel,
-			context: xaiContext,
+			context: toProviderContext(xaiContext, issue5002XaiOAuthModel),
 			strictResponsesPairing: false,
 			supportsImageDetailOriginal: issue5002XaiOAuthModel.compat.supportsImageDetailOriginal,
 			nativeHistory: { replay: true, filterReasoning: issue5002XaiOAuthModel.compat.filterReasoningHistory },
@@ -697,7 +703,7 @@ describe("OpenAI responses history payload", () => {
 		};
 		const openaiInput = buildResponsesInput({
 			model: openaiModel,
-			context: openaiContext,
+			context: toProviderContext(openaiContext, openaiModel),
 			strictResponsesPairing: false,
 			supportsImageDetailOriginal: openaiModel.compat.supportsImageDetailOriginal,
 			nativeHistory: { replay: true, filterReasoning: openaiModel.compat.filterReasoningHistory },
@@ -905,7 +911,7 @@ describe("OpenAI responses history payload", () => {
 			},
 			{ type: "response.completed", response: { id: "resp_side", status: "completed" } },
 		];
-		const inFlight = streamOpenAIResponses(model, context, {
+		const inFlight = streamOpenAIResponses(model, toProviderContext(context, model), {
 			apiKey: "test-key",
 			providerSessionState,
 			fetch: async () => {
@@ -1039,7 +1045,7 @@ describe("OpenAI responses history payload", () => {
 
 		const input = buildResponsesInput({
 			model: plaintextReasoningModel,
-			context,
+			context: toProviderContext(context, plaintextReasoningModel),
 			strictResponsesPairing: true,
 			supportsImageDetailOriginal: true,
 		});
@@ -1633,9 +1639,10 @@ describe("OpenAI responses history payload", () => {
 				},
 			],
 		};
+		const requestModel = getOpenAIReasoningModel("openai", "gpt-5-mini");
 		const input = buildResponsesInput({
-			model: getOpenAIReasoningModel("openai", "gpt-5-mini"),
-			context,
+			model: requestModel,
+			context: toProviderContext(context, requestModel),
 			strictResponsesPairing: true,
 			supportsImageDetailOriginal: true,
 		});
@@ -2071,7 +2078,7 @@ describe("OpenAI responses history payload", () => {
 			const model = getOpenAIReasoningModel("openai", "gpt-5-mini");
 			const input = buildResponsesInput({
 				model,
-				context: cutContext("openai", model.id),
+				context: toProviderContext(cutContext("openai", model.id), model),
 				strictResponsesPairing: true,
 				supportsImageDetailOriginal: true,
 				nativeHistory: { replay: true, filterReasoning: false },
@@ -2107,7 +2114,7 @@ describe("OpenAI responses history payload", () => {
 			);
 			const input = buildResponsesInput({
 				model,
-				context,
+				context: toProviderContext(context, model),
 				strictResponsesPairing: true,
 				supportsImageDetailOriginal: true,
 				nativeHistory: { replay: true, filterReasoning: false },
@@ -2159,7 +2166,7 @@ describe("OpenAI responses history payload", () => {
 			};
 			const input = buildResponsesInput({
 				model,
-				context,
+				context: toProviderContext(context, model),
 				strictResponsesPairing: true,
 				supportsImageDetailOriginal: true,
 				nativeHistory: { replay: true, filterReasoning: false },
@@ -2193,7 +2200,7 @@ describe("OpenAI responses history payload", () => {
 			);
 			const input = buildResponsesInput({
 				model,
-				context,
+				context: toProviderContext(context, model),
 				strictResponsesPairing: true,
 				supportsImageDetailOriginal: true,
 				nativeHistory: { replay: true, filterReasoning: false },
@@ -2288,15 +2295,19 @@ describe("OpenAI responses history payload", () => {
 			),
 			stopReason: "toolUse" as const,
 		};
+		const requestModel = getOpenAIReasoningModel("openai", "gpt-5-mini");
 		const input = buildResponsesInput({
-			model: getOpenAIReasoningModel("openai", "gpt-5-mini"),
-			context: {
-				messages: [
-					{ role: "user", content: "List the repo", timestamp: 1 },
-					assistantMessage,
-					{ role: "user", content: "continue", timestamp: 2 },
-				],
-			},
+			model: requestModel,
+			context: toProviderContext(
+				{
+					messages: [
+						{ role: "user", content: "List the repo", timestamp: 1 },
+						assistantMessage,
+						{ role: "user", content: "continue", timestamp: 2 },
+					],
+				},
+				requestModel,
+			),
 			strictResponsesPairing: true,
 			supportsImageDetailOriginal: true,
 			nativeHistory: { replay: true, filterReasoning: false },

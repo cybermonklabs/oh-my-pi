@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, ImageContent, Model, TextContent, Usage } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -103,7 +104,7 @@ function capturePayload(
 	requestModel: Model<"anthropic-messages"> = model,
 ): Promise<AnthropicPayload> {
 	const { promise, resolve } = Promise.withResolvers<AnthropicPayload>();
-	void streamAnthropic(requestModel, context, {
+	void streamAnthropic(requestModel, toProviderContext(context, requestModel), {
 		apiKey: "sk-ant-test",
 		isOAuth: false,
 		signal: abortedSignal(),

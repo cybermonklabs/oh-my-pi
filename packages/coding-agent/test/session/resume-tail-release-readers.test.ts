@@ -25,6 +25,11 @@ import { GEMINI_HEADER_RUNAWAY_THRESHOLD } from "@oh-my-pi/pi-ai/utils/thinking-
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import {
+	type MemoryTranscriptState,
+	memoryTranscriptBodyDigest,
+	memoryTranscriptReducer,
+} from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
@@ -40,7 +45,7 @@ import { modelCooldownHoldMessage } from "@oh-my-pi/pi-coding-agent/session/mode
 import { decodeReducerState } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { unpackOrigins, usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
-import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
+import { journalPlace, TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { answer, copiesIn, toolCallAnswer } from "../helpers/anthropic-gateway";
@@ -290,11 +295,12 @@ function idsMissingFromRecords(entries: readonly SessionEntry[]): Record<string,
 /**
  * `value` as JSON, with each entry id minted after the reopen ({@link REOPEN_IDS} on) named by its order of first
  * appearance: the two runs of a feature mint other ids at other times (the partial one names a cold store's file when
- * it reads the entries before the cut), which changes no entry.
+ * it reads the entries before the cut), which changes no entry. A whole minted id a message records is named the same
+ * way: each turn's id (`turnId`) is minted when the turn starts, after a different count of ids on each path.
  */
 function withMintedIdsNamed(value: unknown): string {
 	const names = new Map<string, string>();
-	return JSON.stringify(value).replace(/\b001[0-9a-f]{5}\b/g, id => {
+	return JSON.stringify(value).replace(/\b(?:00000000-0000-4000-8000-0000)?001[0-9a-f]{5}\b/g, id => {
 		let name = names.get(id);
 		if (name === undefined) {
 			name = `minted-${names.size + 1}`;
@@ -310,8 +316,32 @@ function sessionOutcome(manager: SessionManager, requests: readonly unknown[]): 
 }
 
 /**
+ * `entry` {@link withRecordStatesDecoded}, with each body digest its memory transcript state holds checked against the
+ * entry its stored line in `file` holds ({@link memoryTranscriptBodyDigest}; a later patch of the entry is not in that
+ * line) and taken again over that entry with each whole minted id named by its order in the line: a turn's id, which
+ * its message records, is minted after a different count of ids on each path ({@link withMintedIdsNamed}), which
+ * changes the digest of its body and nothing else. A digest that does not match its line's entry stays as stored.
+ */
+function withBodyDigestsNamed(entry: SessionEntry, file: Uint8Array): unknown {
+	const plain = withRecordStatesDecoded(entry) as { resume?: { reducers: { states: Record<string, unknown> } } };
+	const state = plain.resume?.reducers.states[memoryTranscriptReducer.id] as MemoryTranscriptState | undefined;
+	for (const item of Object.values(state?.items ?? {})) {
+		if (!item.line) continue;
+		const line = new TextDecoder().decode(file.subarray(item.line.start, item.line.start + item.line.bytes));
+		if (item.digest !== memoryTranscriptBodyDigest(JSON.parse(line))) continue;
+		const names = new Map<string, string>();
+		const named = line.replace(/\b00000000-0000-4000-8000-0000001[0-9a-f]{5}\b/g, uuid => {
+			if (!names.has(uuid)) names.set(uuid, `minted-uuid-${names.size + 1}`);
+			return names.get(uuid)!;
+		});
+		item.digest = memoryTranscriptBodyDigest(JSON.parse(named));
+	}
+	return plain;
+}
+
+/**
  * What a later full open of the fixture's stored session gives, {@link withMintedIdsNamed}: a {@link storedOutcome}
- * whose newest entries are {@link withRecordStatesDecoded}, and the newest messages of the context it rebuilds for the
+ * whose newest entries are {@link withBodyDigestsNamed}, and the newest messages of the context it rebuilds for the
  * model, without their {@link TIMINGS}. Every compaction record's id filter holds each entry before its cut
  * ({@link idsMissingFromRecords}).
  */
@@ -323,9 +353,10 @@ async function reopenedOutcome(f: Fixture): Promise<string> {
 		expect(idsMissingFromRecords(entries)).toEqual({});
 		const withoutTimings = (value: unknown) =>
 			JSON.parse(JSON.stringify(value, (key, field) => (Object.hasOwn(TIMINGS, key) ? undefined : field)));
+		const file = await Bun.file(f.file).bytes();
 		const stored = {
 			shape: shapeOf(entries),
-			newest: withoutTimings(entries.slice(-6).map(withRecordStatesDecoded)),
+			newest: withoutTimings(entries.slice(-6).map(entry => withBodyDigestsNamed(entry, file))),
 			leaf: reopened.getLeafId(),
 		};
 		const context = withoutTimings(reopened.buildSessionContext().messages.slice(-6));
@@ -430,10 +461,14 @@ const DROPS: Record<
 	// The live context no longer holds the turn: the drop is recorded by a mark.
 	recordDroppedTurn: (manager, prompt, turn) => recoveryOver(manager, [prompt]).recordDroppedTurn(turn),
 	// No compaction runs: the turn is taken out, then restored.
-	runRecoveryCompactionWithRollback: (manager, prompt, turn) =>
-		recoveryOver(manager, [prompt, turn]).runRecoveryCompactionWithRollback("overflow", turn, {
+	runRecoveryCompactionWithRollback: (manager, prompt, turn) => {
+		const recovery = recoveryOver(manager, [prompt, turn]);
+		// The end's place, read as the end begins: the branch ends at the stored turn.
+		return recovery.runRecoveryCompactionWithRollback("overflow", turn, {
 			autoContinue: false,
-		}),
+			place: journalPlace(recovery.storedBranchEnd()),
+		});
+	},
 };
 
 /** A turn that started a checkpoint: the request, the reply that called `checkpoint`, and the call's result. */
@@ -1237,7 +1272,8 @@ describe("release readers after a partial resume", () => {
 	 * `#discardAcceptedTerminalEmptyStop` waits on the stored branch it searches (`storedBranchFor`): in the wait on the
 	 * branch from the cut, also with another reader reading that branch again before the recovery goes on; in the wait on
 	 * the branch view of a session read whole; and as the history load resolves that a compaction past the reply needs.
-	 * The branch the recovery searches must be the one it asked for, so it discards the reply it was asked about.
+	 * The branch the recovery searches must be the one it asked for, so it discards the reply it was asked about. The
+	 * request and the reply land after the end's place, so they are no rows of the end's: they stay on the branch.
 	 */
 	const EMPTY_STOP_INTERLEAVINGS = {
 		"from the cut": { storage: "partial", hook: "getBranchFromCut", rereads: false },
@@ -1338,9 +1374,11 @@ describe("release readers after a partial resume", () => {
 					expect(
 						active.some(entry => entry.type === "custom" && entry.customType === "accepted-terminal-empty-stop"),
 					).toBe(true);
-					// The empty reply the recovery was asked about left the branch, with the request and reply after it.
+					// The empty reply the recovery was asked about left the branch. The request and reply stored after it
+					// while the recovery waited stay, copied back in their place after the leaf's move.
 					expect(active.some(entry => entry.id === originalId)).toBe(false);
 					expect(active.some(entry => entry.id === laterId)).toBe(false);
+					expect(active.some(entry => entry.copyOf === laterId)).toBe(true);
 				} finally {
 					await opened.close();
 				}

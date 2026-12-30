@@ -17,6 +17,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -85,7 +86,7 @@ describe("openai-completions keeps reasoning_content when delta.content is null"
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(model, baseContext(), {
+		const result = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			reasoning: "high",
@@ -112,7 +113,7 @@ describe("openai-completions keeps reasoning_content when delta.content is null"
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(model, baseContext(), {
+		const result = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			reasoning: "high",

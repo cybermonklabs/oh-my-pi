@@ -11,6 +11,7 @@
  */
 
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 
@@ -47,7 +48,7 @@ const context: Context = {
 
 async function runModel(targetModel: Model<"openai-completions">, label: string, reasoning: "high" | undefined) {
 	console.log(`\n=== ${label} (${targetModel.id}) ===`);
-	const stream = streamOpenAICompletions(targetModel, context, {
+	const stream = streamOpenAICompletions(targetModel, toProviderContext(context, targetModel), {
 		apiKey,
 		...(reasoning ? { reasoning } : {}),
 		fetch: fetchImpl,

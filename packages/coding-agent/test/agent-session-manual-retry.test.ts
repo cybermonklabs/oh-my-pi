@@ -894,4 +894,99 @@ describe("AgentSession manual retry", () => {
 		expect(mock.calls.filter(call => JSON.stringify(call.context.messages).includes("LATE_ASIDE"))).toHaveLength(1);
 		expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "handled late aside" });
 	});
+
+	// A tool replay's cut moves the stored branch's leaf back to the batch's anchor, at the place its decision read: the
+	// branch ending at the aborted boundary. A newer turn's input stored while Retry waits for the boundary's persistence
+	// sits past that place; cut with the batch, it would be lost, and kept, it would sit between the calls and their
+	// re-run results. The decision is stale, as after a newer prompt: Retry writes nothing and runs no tool. The control
+	// (no newer input) replays the batch.
+	for (const newerInput of [false, true]) {
+		it(`replays a failed batch only at its decision's place (newer input: ${newerInput})`, async () => {
+			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+			if (!model) throw new Error("Expected bundled Anthropic test model to exist");
+			const executed: string[] = [];
+			const probeTool = recordingTool("probe", executed);
+			const mock = createMockModel({ responses: [{ content: ["done after replay"], stopReason: "stop" }] });
+			const failedBatch: AgentMessage[] = [
+				{ role: "user", content: "run the probe", timestamp: Date.now() },
+				{
+					role: "assistant",
+					content: [{ type: "toolCall", id: "call_1", name: "probe", arguments: { value: "again" } }],
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					usage: ZERO_USAGE,
+					stopReason: "toolUse",
+					timestamp: Date.now(),
+				},
+				{
+					role: "toolResult",
+					toolCallId: "call_1",
+					toolName: "probe",
+					content: [{ type: "text", text: "Execution interrupted" }],
+					isError: true,
+					timestamp: Date.now(),
+				},
+				{
+					role: "assistant",
+					content: [{ type: "text", text: "" }],
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					usage: ZERO_USAGE,
+					stopReason: "aborted",
+					errorMessage: "Interrupted by user",
+					timestamp: Date.now(),
+				},
+			];
+			// The session stored the failed batch as the live context holds it.
+			const sessionManager = SessionManager.inMemory();
+			for (const message of failedBatch) {
+				if (message.role === "user" || message.role === "assistant" || message.role === "toolResult") {
+					sessionManager.appendMessage(message);
+				}
+			}
+			const agent = new Agent({
+				getApiKey: model => `${model.provider}-test-key`,
+				initialState: { model, systemPrompt: ["Test"], tools: [probeTool], messages: failedBatch },
+				streamFn: mock.stream,
+			});
+			session = new AgentSession({
+				agent,
+				sessionManager,
+				settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+				modelRegistry,
+			});
+			session.subscribe(() => {});
+
+			const retried = session.retry();
+			// Retry decided on the batch and waits for the boundary's persistence: the newer input is stored then.
+			if (newerInput)
+				sessionManager.appendMessage({ role: "user", content: "a newer prompt", timestamp: Date.now() });
+			const didRetry = await retried;
+			await session.waitForIdle();
+			await session.settleInFlightMessagePersistence();
+
+			const stored = sessionManager.getBranch().flatMap(entry => {
+				if (entry.type !== "message") return [];
+				const { message } = entry;
+				if (message.role === "user") return [`user: ${message.content}`];
+				if (message.role === "toolResult") return [`result: ${message.isError ? "failed" : "ok"}`];
+				return message.role === "assistant" ? [`reply: ${message.stopReason}`] : [];
+			});
+			const replayed = ["user: run the probe", "reply: toolUse", "result: ok", "reply: stop"];
+			const untouched = [
+				"user: run the probe",
+				"reply: toolUse",
+				"result: failed",
+				"reply: aborted",
+				"user: a newer prompt",
+			];
+			expect({ didRetry, executed, stored }).toEqual(
+				newerInput
+					? { didRetry: false, executed: [], stored: untouched }
+					: { didRetry: true, executed: ["again"], stored: replayed },
+			);
+		});
+	}
 });

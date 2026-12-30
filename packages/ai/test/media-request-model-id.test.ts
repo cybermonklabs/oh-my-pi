@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { embedOpenAI } from "@oh-my-pi/pi-ai/embeddings/openai-embeddings";
 import { streamOllama } from "@oh-my-pi/pi-ai/providers/ollama";
 import { synthesizeOpenAiSpeech } from "@oh-my-pi/pi-ai/speech/openai-speech";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import { transcribeOpenAI } from "@oh-my-pi/pi-ai/transcription/openai-transcriptions";
 import type { Api, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -102,7 +103,7 @@ describe("media requests send the wire model id", () => {
 		const sent: unknown[] = [];
 		const controller = new AbortController();
 		const context = { messages: [{ role: "user" as const, content: "hi", timestamp: 0 }] };
-		await streamOllama(model, context, {
+		await streamOllama(model, toProviderContext(context, model), {
 			apiKey: "k",
 			signal: controller.signal,
 			// The payload is read and the request aborted before it is sent.

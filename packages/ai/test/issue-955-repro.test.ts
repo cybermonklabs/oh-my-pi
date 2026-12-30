@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { minimaxTokenPlanOpenAIModel } from "./helpers";
 
@@ -16,7 +17,7 @@ function abortedSignal(): AbortSignal {
 
 async function capturePayload(model: Model<"openai-completions">): Promise<Record<string, unknown>> {
 	const { promise, resolve } = Promise.withResolvers<Record<string, unknown>>();
-	streamOpenAICompletions(model, context, {
+	streamOpenAICompletions(model, toProviderContext(context, model), {
 		apiKey: "test-key",
 		signal: abortedSignal(),
 		reasoning: "high",

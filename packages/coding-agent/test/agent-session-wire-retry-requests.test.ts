@@ -14,6 +14,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { ApiKey, Model } from "@oh-my-pi/pi-ai";
+import { toProviderContext } from "@oh-my-pi/pi-ai";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -185,7 +186,8 @@ describe("wire retries reaching the provider", () => {
 			streamFn: (requestedModel, context, options) => {
 				requestedModels.push(`${requestedModel.provider}/${requestedModel.id}`);
 				if (requestedModel.provider === "anthropic") {
-					return streamAnthropic({ ...primaryModel, baseUrl: `http://127.0.0.1:${stub.port}` }, context, {
+					const requestModel = { ...primaryModel, baseUrl: `http://127.0.0.1:${stub.port}` };
+					return streamAnthropic(requestModel, toProviderContext(context, requestModel), {
 						...options,
 						apiKey: resolveKey(options?.apiKey),
 					});

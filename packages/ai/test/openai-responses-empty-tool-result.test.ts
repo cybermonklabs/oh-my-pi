@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, ImageContent, ModelSpec, TextContent } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -66,7 +67,7 @@ describe("Responses API empty tool result", () => {
 		// anywhere in the turn, sending models chasing a phantom attachment.
 		const items = buildResponsesInput({
 			model,
-			context: makeContext([{ type: "text", text: "" }]),
+			context: toProviderContext(makeContext([{ type: "text", text: "" }]), model),
 			strictResponsesPairing: true,
 			supportsImageDetailOriginal: true,
 		});
@@ -77,7 +78,7 @@ describe("Responses API empty tool result", () => {
 	it("encodes an image-only result as native output content", () => {
 		const items = buildResponsesInput({
 			model,
-			context: makeContext([{ type: "image", data: "ZmFrZQ==", mimeType: "image/png" }]),
+			context: toProviderContext(makeContext([{ type: "image", data: "ZmFrZQ==", mimeType: "image/png" }]), model),
 			strictResponsesPairing: true,
 			supportsImageDetailOriginal: true,
 		});

@@ -4,6 +4,7 @@ import {
 	streamOpenAIResponses,
 } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { configureProviderStoreResponses } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessageEvent, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 
@@ -177,7 +178,8 @@ describe("openai-responses socket-drop resume", () => {
 			() => new Response("{}", { status: 404 }),
 			() => new Response(JSON.stringify(completedResult("resp_resume1")), { status: 200 }),
 		]);
-		const result = await streamOpenAIResponses(bundledModel("muse-code"), context, {
+		const requestModel = bundledModel("muse-code");
+		const result = await streamOpenAIResponses(requestModel, toProviderContext(context, requestModel), {
 			fetch: scenario.fetchImpl,
 			apiKey: "test-key",
 			providerRetryWait: noWait,
@@ -207,7 +209,8 @@ describe("openai-responses socket-drop resume", () => {
 		const scenario = dropScenario("resp_resume4", [
 			() => new Response(JSON.stringify(completedResult("resp_resume4")), { status: 200 }),
 		]);
-		const stream = streamOpenAIResponses(bundledModel("muse-code"), context, {
+		const requestModel = bundledModel("muse-code");
+		const stream = streamOpenAIResponses(requestModel, toProviderContext(context, requestModel), {
 			fetch: scenario.fetchImpl,
 			apiKey: "test-key",
 			providerRetryWait: noWait,
@@ -233,7 +236,8 @@ describe("openai-responses socket-drop resume", () => {
 			[() => new Response(JSON.stringify(completedResult("resp_resume5")), { status: 200 })],
 			{ committedText: "draft" },
 		);
-		const result = await streamOpenAIResponses(bundledModel("muse-code"), context, {
+		const requestModel = bundledModel("muse-code");
+		const result = await streamOpenAIResponses(requestModel, toProviderContext(context, requestModel), {
 			fetch: scenario.fetchImpl,
 			apiKey: "test-key",
 			providerRetryWait: noWait,
@@ -247,7 +251,8 @@ describe("openai-responses socket-drop resume", () => {
 
 	it("keeps the socket failure when the stored result is definitively rejected", async () => {
 		const scenario = dropScenario("resp_resume2", [() => new Response("gone", { status: 403 })]);
-		const result = await streamOpenAIResponses(bundledModel("muse-code"), context, {
+		const requestModel = bundledModel("muse-code");
+		const result = await streamOpenAIResponses(requestModel, toProviderContext(context, requestModel), {
 			fetch: scenario.fetchImpl,
 			apiKey: "test-key",
 			providerRetryWait: noWait,
@@ -270,7 +275,8 @@ describe("openai-responses socket-drop resume", () => {
 		const scenario = dropScenario("resp_resume3", [
 			() => new Response(JSON.stringify(completedResult("resp_resume3")), { status: 200 }),
 		]);
-		const result = await streamOpenAIResponses(bundledModel("openai"), context, {
+		const requestModel = bundledModel("openai");
+		const result = await streamOpenAIResponses(requestModel, toProviderContext(context, requestModel), {
 			fetch: scenario.fetchImpl,
 			apiKey: "test-key",
 			providerRetryWait: noWait,
@@ -291,7 +297,8 @@ describe("openai-responses socket-drop resume", () => {
 			[() => new Response(JSON.stringify(completedResult("resp_resume6")), { status: 200 })],
 			{ completedReasoning: true },
 		);
-		const result = await streamOpenAIResponses(bundledModel("muse-code"), context, {
+		const requestModel = bundledModel("muse-code");
+		const result = await streamOpenAIResponses(requestModel, toProviderContext(context, requestModel), {
 			fetch: scenario.fetchImpl,
 			apiKey: "test-key",
 			providerRetryWait: noWait,
@@ -312,7 +319,8 @@ describe("openai-responses socket-drop resume", () => {
 		const scenario = dropScenario("resp_resume7", [
 			() => new Response(JSON.stringify(completedResult("resp_resume7")), { status: 200 }),
 		]);
-		const result = await streamOpenAIResponses(bundledModel("openai"), context, {
+		const requestModel = bundledModel("openai");
+		const result = await streamOpenAIResponses(requestModel, toProviderContext(context, requestModel), {
 			fetch: scenario.fetchImpl,
 			apiKey: "test-key",
 			providerRetryWait: noWait,
@@ -340,7 +348,8 @@ describe("openai-responses socket-drop resume", () => {
 				const scenario = dropScenario("resp_resume8", [
 					() => new Response(JSON.stringify(completedResult("resp_resume8")), { status: 200 }),
 				]);
-				const result = await streamOpenAIResponses(bundledModel("muse-code"), context, {
+				const requestModel = bundledModel("muse-code");
+				const result = await streamOpenAIResponses(requestModel, toProviderContext(context, requestModel), {
 					fetch: scenario.fetchImpl,
 					apiKey: "test-key",
 					providerRetryWait: noWait,
@@ -419,21 +428,24 @@ describe("openai-responses socket-drop resume", () => {
 			};
 			const first = await streamOpenAIResponses(
 				model,
-				{ messages: [{ role: "user", content: "hi", timestamp: 1 }], tools },
+				toProviderContext({ messages: [{ role: "user", content: "hi", timestamp: 1 }], tools }, model),
 				options,
 			).result();
 			// A second turn on the same session is where chaining would add
 			// `previous_response_id` and force storage.
 			await streamOpenAIResponses(
 				model,
-				{
-					messages: [
-						{ role: "user", content: "hi", timestamp: 1 },
-						first,
-						{ role: "user", content: "again", timestamp: 2 },
-					],
-					tools,
-				},
+				toProviderContext(
+					{
+						messages: [
+							{ role: "user", content: "hi", timestamp: 1 },
+							first,
+							{ role: "user", content: "again", timestamp: 2 },
+						],
+						tools,
+					},
+					model,
+				),
 				options,
 			).result();
 

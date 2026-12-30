@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai/types";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -41,7 +42,7 @@ function capture(
 	overrides: { reasoning?: Effort; disableReasoning?: boolean } = {},
 ): Promise<ResponsesPayload> {
 	const { promise, resolve } = Promise.withResolvers<ResponsesPayload>();
-	streamOpenAIResponses(model, context, {
+	streamOpenAIResponses(model, toProviderContext(context, model), {
 		apiKey: "sk-test",
 		reasoning: "reasoning" in overrides ? overrides.reasoning : Effort.XHigh,
 		disableReasoning: overrides.disableReasoning,

@@ -4,6 +4,7 @@ import {
 	streamAnthropic,
 	supportsAnthropicCompaction,
 } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, Model, ModelSpec, UserMessage } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { withEnv, withOfficialAnthropicEndpoint } from "./helpers";
@@ -102,7 +103,7 @@ async function captureRequest(
 	);
 	const message = await streamAnthropic(
 		requestModel,
-		{ ...context, messages, tools, inactiveTools },
+		toProviderContext({ ...context, messages, tools, inactiveTools }, requestModel),
 		{
 			apiKey: "sk-ant-test",
 			...options,
@@ -120,24 +121,20 @@ async function captureInjected(
 ): Promise<{ beta: string; payload: Record<string, unknown> }> {
 	let beta = "";
 	let payload: Record<string, unknown> = {};
-	await streamAnthropic(
-		requestModel,
-		{ ...context, messages },
-		{
-			apiKey: "sk-ant-test",
-			...options,
-			client: {
-				...(baseURL ? { baseURL } : {}),
-				messages: {
-					create: (value, requestOptions) => {
-						payload = { ...value };
-						beta = new Headers(requestOptions?.headers).get("anthropic-beta") ?? "";
-						throw new Error("captured");
-					},
+	await streamAnthropic(requestModel, toProviderContext({ ...context, messages }, requestModel), {
+		apiKey: "sk-ant-test",
+		...options,
+		client: {
+			...(baseURL ? { baseURL } : {}),
+			messages: {
+				create: (value, requestOptions) => {
+					payload = { ...value };
+					beta = new Headers(requestOptions?.headers).get("anthropic-beta") ?? "";
+					throw new Error("captured");
 				},
 			},
 		},
-	).result();
+	}).result();
 	return { beta, payload };
 }
 
@@ -327,7 +324,7 @@ describe("Anthropic on-demand compaction response", () => {
 			},
 			{ preconnect: fetch.preconnect },
 		);
-		const result = await streamAnthropic(model, context, {
+		const result = await streamAnthropic(model, toProviderContext(context, model), {
 			apiKey: "sk-ant-test",
 			anthropicCompaction: {},
 			fetch: fetchMock,
@@ -352,7 +349,7 @@ describe("Anthropic on-demand compaction response", () => {
 			async () => sseResponse(mockEvents("compaction", model.id, SIGNED_TOOL_CHANGES)),
 			{ preconnect: fetch.preconnect },
 		);
-		const result = await streamAnthropic(model, context, {
+		const result = await streamAnthropic(model, toProviderContext(context, model), {
 			apiKey: "sk-ant-test",
 			anthropicCompaction: {},
 			fetch: fetchMock,
@@ -376,7 +373,7 @@ describe("Anthropic on-demand compaction response", () => {
 			async () => sseResponse(mockEvents("compaction", model.id, [SIGNED_TOOL_CHANGES[0], null])),
 			{ preconnect: fetch.preconnect },
 		);
-		const result = await streamAnthropic(model, context, {
+		const result = await streamAnthropic(model, toProviderContext(context, model), {
 			apiKey: "sk-ant-test",
 			anthropicCompaction: {},
 			fetch: fetchMock,
@@ -389,7 +386,7 @@ describe("Anthropic on-demand compaction response", () => {
 		const fetchMock: typeof fetch = Object.assign(async () => sseResponse(mockEvents("end_turn")), {
 			preconnect: fetch.preconnect,
 		});
-		const result = await streamAnthropic(model, context, {
+		const result = await streamAnthropic(model, toProviderContext(context, model), {
 			apiKey: "sk-ant-test",
 			anthropicCompaction: {},
 			fetch: fetchMock,
@@ -420,7 +417,7 @@ describe("Anthropic on-demand compaction response", () => {
 			},
 			{ preconnect: fetch.preconnect },
 		);
-		const result = await streamAnthropic(model, context, {
+		const result = await streamAnthropic(model, toProviderContext(context, model), {
 			apiKey: "sk-ant-test",
 			anthropicCompaction: {},
 			fetch: fetchMock,
@@ -448,7 +445,7 @@ describe("Anthropic on-demand compaction response", () => {
 			},
 			{ preconnect: fetch.preconnect },
 		);
-		const result = await streamAnthropic(model, context, {
+		const result = await streamAnthropic(model, toProviderContext(context, model), {
 			apiKey: "sk-ant-test",
 			fetch: fetchMock,
 			providerSessionState: new Map(),

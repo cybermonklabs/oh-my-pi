@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -55,7 +56,7 @@ describe("issue #10994 — anthropic adaptive minimal effort clamp", () => {
 	it("never serializes output_config.effort=minimal", async () => {
 		const model = customAdaptiveModel();
 		const { promise, resolve } = Promise.withResolvers<{ output_config?: { effort?: string } }>();
-		streamAnthropic(model, CONTEXT, {
+		streamAnthropic(model, toProviderContext(CONTEXT, model), {
 			apiKey: "sk-ant-oat-test",
 			isOAuth: true,
 			signal: abortedSignal(),

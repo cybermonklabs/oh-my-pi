@@ -7,6 +7,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { resetOpenAICodexHistoryAfterCompaction } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
 import { configureCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import { isOpenAIResponsesProgressEvent } from "@oh-my-pi/pi-ai/utils/websocket";
 import type {
 	CodexCompactionRequestContext,
@@ -186,7 +187,7 @@ describe("openai-codex optional response controls", () => {
 
 	it("disables native reasoning with effort none when an external scratchpad replaces it", async () => {
 		const model = createCodexModel("gpt-5.5");
-		const body = await buildTransformedCodexRequestBody(model, createCodexTestContext(), {
+		const body = await buildTransformedCodexRequestBody(model, toProviderContext(createCodexTestContext(), model), {
 			forceReasoningOff: true,
 		});
 		expect(body.reasoning).toEqual({ effort: "none" });
@@ -427,10 +428,13 @@ describe("openai-codex fresh execution input shaping", () => {
 		const model = createCodexModel("gpt-5.1-codex");
 		const body = await buildTransformedCodexRequestBody(
 			model,
-			{
-				systemPrompt: ["You are a helpful assistant.", "Read local://approved-plan.md and execute it."],
-				messages: [],
-			},
+			toProviderContext(
+				{
+					systemPrompt: ["You are a helpful assistant.", "Read local://approved-plan.md and execute it."],
+					messages: [],
+				},
+				model,
+			),
 			undefined,
 		);
 
@@ -453,10 +457,13 @@ describe("openai-codex fresh execution input shaping", () => {
 		const model = createCodexModel("gpt-5.1-codex");
 		const body = await buildTransformedCodexRequestBody(
 			model,
-			{
-				systemPrompt: ["You are a helpful assistant.", "Read local://approved-plan.md and execute it."],
-				messages: [{ role: "user", content: "Start execution", timestamp: Date.now() }],
-			},
+			toProviderContext(
+				{
+					systemPrompt: ["You are a helpful assistant.", "Read local://approved-plan.md and execute it."],
+					messages: [{ role: "user", content: "Start execution", timestamp: Date.now() }],
+				},
+				model,
+			),
 			undefined,
 		);
 
@@ -489,7 +496,7 @@ describe("openai-codex Responses Lite and client metadata wire format", () => {
 			captured = request;
 		});
 
-		const result = await streamOpenAICodexResponses(model, context, {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(context, model), {
 			apiKey: createCodexTestToken(),
 			fetch: fetchMock,
 			responsesLite: true,
@@ -534,12 +541,12 @@ describe("openai-codex Responses Lite and client metadata wire format", () => {
 			captured.push(request);
 		});
 
-		await streamOpenAICodexResponses(model, createCodexTestContext(), {
+		await streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			apiKey: createCodexTestToken(),
 			fetch: fetchMock,
 			sessionId: "metadata-session-one",
 		}).result();
-		await streamOpenAICodexResponses(model, createCodexTestContext(), {
+		await streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			apiKey: createCodexTestToken(),
 			fetch: fetchMock,
 			sessionId: "metadata-session-two",
@@ -561,7 +568,7 @@ describe("openai-codex Responses Lite and client metadata wire format", () => {
 			captured.push(request);
 		});
 		const send = async (codexCompaction?: CodexCompactionRequestContext): Promise<void> => {
-			await streamOpenAICodexResponses(model, createCodexTestContext(), {
+			await streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 				apiKey: createCodexTestToken(),
 				fetch: fetchMock,
 				sessionId: "compaction-lifecycle-session",
@@ -653,18 +660,21 @@ describe("openai-codex Responses Lite and client metadata wire format", () => {
 
 		const result = await streamOpenAICodexResponses(
 			model,
-			{
-				messages: [
-					{
-						role: "user",
-						timestamp: Date.now(),
-						content: [
-							{ type: "text", text: "read this image" },
-							{ type: "image", mimeType: "image/png", data: "AAAA" },
-						],
-					},
-				],
-			},
+			toProviderContext(
+				{
+					messages: [
+						{
+							role: "user",
+							timestamp: Date.now(),
+							content: [
+								{ type: "text", text: "read this image" },
+								{ type: "image", mimeType: "image/png", data: "AAAA" },
+							],
+						},
+					],
+				},
+				model,
+			),
 			{
 				apiKey: createCodexTestToken(),
 				fetch: fetchMock,
@@ -694,7 +704,7 @@ describe("openai-codex Responses Lite and client metadata wire format", () => {
 			captured = request;
 		});
 
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			apiKey: createCodexTestToken(),
 			fetch: fetchMock,
 			responsesLite: true,
@@ -716,7 +726,7 @@ describe("openai-codex Responses Lite and client metadata wire format", () => {
 			captured = request;
 		});
 
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			apiKey: createCodexTestToken(),
 			fetch: fetchMock,
 		}).result();
@@ -741,7 +751,7 @@ describe("openai-codex response.metadata moderation", () => {
 		const seen: unknown[] = [];
 		const fetchMock = createCodexFetchMock(createCodexSse(eventsWithModeration), () => {});
 
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			apiKey: createCodexTestToken(),
 			fetch: fetchMock,
 			onModerationMetadata: metadata => {
@@ -758,7 +768,7 @@ describe("openai-codex response.metadata moderation", () => {
 		const model = createCodexModel("gpt-5.1-codex");
 		const fetchMock = createCodexFetchMock(createCodexSse(eventsWithModeration), () => {});
 
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			apiKey: createCodexTestToken(),
 			fetch: fetchMock,
 			onModerationMetadata: () => {
@@ -871,7 +881,7 @@ describe("openai-codex concurrent reasoning summaries", () => {
 			...COMPLETED_CODEX_EVENTS,
 		];
 		const fetchMock = createCodexFetchMock(createCodexSse(events), () => {});
-		const stream = streamOpenAICodexResponses(model, createCodexTestContext(), {
+		const stream = streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			apiKey: createCodexTestToken(),
 			fetch: fetchMock,
 			reasoning: "medium",
@@ -1043,7 +1053,7 @@ describe("openai-codex concurrent reasoning summaries", () => {
 			captured = request;
 		});
 
-		const stream = streamOpenAICodexResponses(model, createCodexTestContext(), {
+		const stream = streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			apiKey: createCodexTestToken(),
 			fetch: fetchMock,
 			reasoning: "medium",
@@ -1199,7 +1209,7 @@ describe("openai-codex concurrent reasoning summaries", () => {
 		];
 		const fetchMock = createCodexFetchMock(createCodexSse(events), () => {});
 
-		const stream = streamOpenAICodexResponses(model, createCodexTestContext(), {
+		const stream = streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 			apiKey: createCodexTestToken(),
 			fetch: fetchMock,
 			reasoning: "medium",

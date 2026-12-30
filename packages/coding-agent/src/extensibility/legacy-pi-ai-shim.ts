@@ -25,8 +25,10 @@ import {
 	type AssistantMessageEventStream,
 	type Context,
 	type Model,
+	type OptionsForApi,
 	type SimpleStreamOptions,
 	streamSimple,
+	toProviderContext,
 } from "@oh-my-pi/pi-ai";
 import { guardModelCall } from "@oh-my-pi/pi-ai/model-call-guard";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/register-builtins";
@@ -152,8 +154,10 @@ export const getModels = getBundledModels;
 
 const ANTHROPIC_MESSAGES_API = {
 	// Loads the Anthropic transport on first invocation, not extension setup; passes the process's
-	// model-call guard as `streamSimple` does.
-	stream: (...args: Parameters<typeof streamAnthropic>) => guardModelCall(args[0], () => streamAnthropic(...args)),
+	// model-call guard as `streamSimple` does, and the provider-only context as `stream` does: a legacy
+	// extension hands it a plain `Context`.
+	stream: (model: Model<"anthropic-messages">, context: Context, options: OptionsForApi<"anthropic-messages">) =>
+		guardModelCall(model, () => streamAnthropic(model, toProviderContext(context, model), options)),
 	streamSimple: (model: Model<"anthropic-messages">, context: Context, options?: SimpleStreamOptions) =>
 		streamSimple(model, context, options),
 };

@@ -62,6 +62,7 @@ import type {
 	Usage,
 } from "../types";
 import { AssistantMessageEventStream } from "../utils/event-stream";
+import { providerRequestContext } from "../provider-context";
 
 /** The API string this provider serves. */
 export const MOCK_API = "mock" as const;
@@ -271,7 +272,12 @@ export function streamMock(
 
 /** Convenience: register the mock provider with the global custom API registry. */
 export function registerMockApi(sourceId = "pi-ai/mock"): void {
-	registerCustomApi(MOCK_API, streamMock, sourceId);
+	// The registered route gets the provider-only context; the mock reads a plain copy of it.
+	registerCustomApi(
+		MOCK_API,
+		(model, context, options) => streamMock(model, providerRequestContext(context, model), options),
+		sourceId,
+	);
 }
 
 // =============================================================================

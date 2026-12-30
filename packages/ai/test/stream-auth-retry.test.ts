@@ -4,7 +4,15 @@ import { registerCustomApi, resolveApiKeyOnce, seedApiKeyResolver, unregisterCus
 import { OAuthError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { classify } from "@oh-my-pi/pi-ai/error/flags";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
-import type { Api, AssistantMessage, Context, Model, SimpleStreamOptions, Usage } from "@oh-my-pi/pi-ai/types";
+import type {
+	Api,
+	AssistantMessage,
+	Context,
+	Model,
+	ProviderContext,
+	SimpleStreamOptions,
+	Usage,
+} from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 
 const SOURCE_ID = "stream-auth-retry-test";
@@ -108,7 +116,7 @@ describe("streamSimple resolver auth retry", () => {
 		const contexts: ApiKeyResolveContext[] = [];
 		registerCustomApi(
 			API,
-			(_model: Model<Api>, _context: Context, options?: SimpleStreamOptions) => {
+			(_model: Model<Api>, _context: ProviderContext, options?: SimpleStreamOptions) => {
 				pushKey(keys, options);
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => (keys.length === 1 ? stream.fail(authError()) : ok(stream)));
@@ -143,7 +151,7 @@ describe("streamSimple resolver auth retry", () => {
 		const attempted: Array<{ key: string | undefined; credentialId: number | undefined }> = [];
 		registerCustomApi(
 			API,
-			(_model: Model<Api>, _context: Context, options?: SimpleStreamOptions) => {
+			(_model: Model<Api>, _context: ProviderContext, options?: SimpleStreamOptions) => {
 				attempted.push({
 					key: typeof options?.apiKey === "string" ? options.apiKey : undefined,
 					credentialId: options?.credentialId,
@@ -179,7 +187,7 @@ describe("streamSimple resolver auth retry", () => {
 		let providerCalls = 0;
 		registerCustomApi(
 			API,
-			(_model: Model<Api>, _context: Context, options?: SimpleStreamOptions) => {
+			(_model: Model<Api>, _context: ProviderContext, options?: SimpleStreamOptions) => {
 				providerCalls += 1;
 				pushKey(keys, options);
 				const stream = new AssistantMessageEventStream();
@@ -229,7 +237,7 @@ describe("streamSimple resolver auth retry", () => {
 		let providerCalls = 0;
 		registerCustomApi(
 			API,
-			(_model: Model<Api>, _context: Context, options?: SimpleStreamOptions) => {
+			(_model: Model<Api>, _context: ProviderContext, options?: SimpleStreamOptions) => {
 				providerCalls += 1;
 				pushKey(keys, options);
 				const stream = new AssistantMessageEventStream();
@@ -270,7 +278,7 @@ describe("streamSimple resolver auth retry", () => {
 		let providerCalls = 0;
 		registerCustomApi(
 			API,
-			(_model: Model<Api>, _context: Context, options?: SimpleStreamOptions) => {
+			(_model: Model<Api>, _context: ProviderContext, options?: SimpleStreamOptions) => {
 				providerCalls += 1;
 				pushKey(keys, options);
 				const stream = new AssistantMessageEventStream();
@@ -305,7 +313,7 @@ describe("streamSimple resolver auth retry", () => {
 		const concurrencyCap = Object.assign(new Error("concurrent requests limit reached"), { status: 403 });
 		registerCustomApi(
 			API,
-			(_model: Model<Api>, _context: Context, options?: SimpleStreamOptions) => {
+			(_model: Model<Api>, _context: ProviderContext, options?: SimpleStreamOptions) => {
 				pushKey(keys, options);
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => stream.fail(concurrencyCap));
@@ -339,7 +347,7 @@ describe("streamSimple resolver auth retry", () => {
 		const eventTypes: string[] = [];
 		registerCustomApi(
 			API,
-			(_model: Model<Api>, _context: Context, options?: SimpleStreamOptions) => {
+			(_model: Model<Api>, _context: ProviderContext, options?: SimpleStreamOptions) => {
 				pushKey(keys, options);
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => {
@@ -379,7 +387,7 @@ describe("streamSimple resolver auth retry", () => {
 		const keys: unknown[] = [];
 		registerCustomApi(
 			API,
-			(_model: Model<Api>, _context: Context, options?: SimpleStreamOptions) => {
+			(_model: Model<Api>, _context: ProviderContext, options?: SimpleStreamOptions) => {
 				pushKey(keys, options);
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => {
@@ -417,7 +425,7 @@ describe("streamSimple resolver auth retry", () => {
 		const keys: unknown[] = [];
 		registerCustomApi(
 			API,
-			(_model: Model<Api>, _context: Context, options?: SimpleStreamOptions) => {
+			(_model: Model<Api>, _context: ProviderContext, options?: SimpleStreamOptions) => {
 				pushKey(keys, options);
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => {
@@ -496,7 +504,7 @@ describe("streamSimple resolver auth retry", () => {
 		const keys: unknown[] = [];
 		registerCustomApi(
 			API,
-			(_model: Model<Api>, _context: Context, options?: SimpleStreamOptions) => {
+			(_model: Model<Api>, _context: ProviderContext, options?: SimpleStreamOptions) => {
 				pushKey(keys, options);
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => (options?.apiKey === "switch-key" ? ok(stream) : stream.fail(authError())));
@@ -520,7 +528,7 @@ describe("streamSimple resolver auth retry", () => {
 		const keys: unknown[] = [];
 		registerCustomApi(
 			API,
-			(_model: Model<Api>, _context: Context, options?: SimpleStreamOptions) => {
+			(_model: Model<Api>, _context: ProviderContext, options?: SimpleStreamOptions) => {
 				pushKey(keys, options);
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => (options?.apiKey === "switch-key" ? ok(stream) : stream.fail(authError())));
@@ -552,7 +560,7 @@ describe("streamSimple resolver auth retry", () => {
 		const keys: string[] = [];
 		registerCustomApi(
 			API,
-			(_model: Model<Api>, _context: Context, options?: SimpleStreamOptions) => {
+			(_model: Model<Api>, _context: ProviderContext, options?: SimpleStreamOptions) => {
 				keys.push(String(options?.apiKey));
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => stream.fail(options?.apiKey === "valid" ? quota : stale));
@@ -581,7 +589,7 @@ describe("streamSimple resolver auth retry", () => {
 		const errors: unknown[] = [];
 		registerCustomApi(
 			API,
-			(_model: Model<Api>, _context: Context, options?: SimpleStreamOptions) => {
+			(_model: Model<Api>, _context: ProviderContext, options?: SimpleStreamOptions) => {
 				pushKey(keys, options);
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => (keys.length === 1 ? stream.fail(usageLimitError()) : ok(stream)));
@@ -612,7 +620,7 @@ describe("streamSimple resolver auth retry", () => {
 		const keys: string[] = [];
 		registerCustomApi(
 			API,
-			(_model: Model<Api>, _context: Context, options?: SimpleStreamOptions) => {
+			(_model: Model<Api>, _context: ProviderContext, options?: SimpleStreamOptions) => {
 				keys.push(String(options?.apiKey));
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => {
@@ -651,7 +659,7 @@ describe("streamSimple resolver auth retry", () => {
 		const keys: unknown[] = [];
 		registerCustomApi(
 			API,
-			(_model: Model<Api>, _context: Context, options?: SimpleStreamOptions) => {
+			(_model: Model<Api>, _context: ProviderContext, options?: SimpleStreamOptions) => {
 				pushKey(keys, options);
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => {
@@ -688,7 +696,7 @@ describe("streamSimple resolver auth retry", () => {
 		const errorId = classify(new ProviderHttpError("Generic provider failure", 429, { code: "insufficient_quota" }));
 		registerCustomApi(
 			API,
-			(_model: Model<Api>, _context: Context, options?: SimpleStreamOptions) => {
+			(_model: Model<Api>, _context: ProviderContext, options?: SimpleStreamOptions) => {
 				pushKey(keys, options);
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => {
@@ -731,7 +739,7 @@ describe("streamSimple resolver auth retry", () => {
 		let nextSibling = 0;
 		registerCustomApi(
 			API,
-			(_model: Model<Api>, _context: Context, options?: SimpleStreamOptions) => {
+			(_model: Model<Api>, _context: ProviderContext, options?: SimpleStreamOptions) => {
 				pushKey(keys, options);
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => {
@@ -784,7 +792,7 @@ describe("streamSimple resolver auth retry", () => {
 		let nextSibling = 0;
 		registerCustomApi(
 			API,
-			(_model: Model<Api>, _context: Context, options?: SimpleStreamOptions) => {
+			(_model: Model<Api>, _context: ProviderContext, options?: SimpleStreamOptions) => {
 				pushKey(keys, options);
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => {
@@ -828,7 +836,7 @@ describe("streamSimple resolver auth retry", () => {
 		let resolveIndex = 0;
 		registerCustomApi(
 			API,
-			(_model: Model<Api>, _context: Context, options?: SimpleStreamOptions) => {
+			(_model: Model<Api>, _context: ProviderContext, options?: SimpleStreamOptions) => {
 				pushKey(keys, options);
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => {
@@ -867,7 +875,7 @@ describe("streamSimple resolver auth retry", () => {
 		let keys: unknown[] = [];
 		registerCustomApi(
 			API,
-			(_model: Model<Api>, _context: Context, options?: SimpleStreamOptions) => {
+			(_model: Model<Api>, _context: ProviderContext, options?: SimpleStreamOptions) => {
 				pushKey(keys, options);
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => {
@@ -920,7 +928,7 @@ describe("streamSimple resolver auth retry", () => {
 		const retryResolves: ApiKeyResolveContext[] = [];
 		registerCustomApi(
 			API,
-			(_model: Model<Api>, _context: Context, options?: SimpleStreamOptions) => {
+			(_model: Model<Api>, _context: ProviderContext, options?: SimpleStreamOptions) => {
 				pushKey(keys, options);
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => {
@@ -968,7 +976,7 @@ describe("streamSimple resolver auth retry", () => {
 		const retryContexts: ApiKeyResolveContext[] = [];
 		registerCustomApi(
 			API,
-			(_model: Model<Api>, _context: Context, options?: SimpleStreamOptions) => {
+			(_model: Model<Api>, _context: ProviderContext, options?: SimpleStreamOptions) => {
 				pushKey(keys, options);
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => {
@@ -1013,7 +1021,7 @@ describe("streamSimple resolver auth retry", () => {
 		const original = usageLimitError();
 		registerCustomApi(
 			API,
-			(_model: Model<Api>, _context: Context, options?: SimpleStreamOptions) => {
+			(_model: Model<Api>, _context: ProviderContext, options?: SimpleStreamOptions) => {
 				pushKey(keys, options);
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => stream.fail(original));

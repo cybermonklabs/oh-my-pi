@@ -1,5 +1,6 @@
 import * as net from "node:net";
 import { streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -29,7 +30,7 @@ const context: Context = {
 };
 
 try {
-	const stream = streamCursor(model, context, { apiKey: "test-token" });
+	const stream = streamCursor(model, toProviderContext(context, model), { apiKey: "test-token" });
 	const eventTypes: string[] = [];
 	for await (const event of stream) eventTypes.push(event.type);
 	const result = await stream.result();

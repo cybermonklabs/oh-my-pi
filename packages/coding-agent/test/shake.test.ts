@@ -12,6 +12,7 @@ import type {
 	ToolResultMessage,
 	UserMessage,
 } from "@oh-my-pi/pi-ai";
+import { toProviderContext } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -711,7 +712,7 @@ describe("AgentSession shake", () => {
 			expect(prior.content[0]?.type).toBe("thinking");
 			const wire = buildResponsesInput({
 				model,
-				context: { messages: [prior] },
+				context: toProviderContext({ messages: [prior] }, model),
 				strictResponsesPairing: false,
 				supportsImageDetailOriginal: false,
 				nativeHistory: { replay: true, filterReasoning: false },

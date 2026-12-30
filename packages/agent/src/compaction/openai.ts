@@ -43,6 +43,7 @@ import type {
 	FetchImpl,
 	Message,
 	Model,
+	ProviderMessage,
 	ProviderSessionState,
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai/types";
@@ -622,16 +623,17 @@ const CALL_ARGUMENTS_JSON = { bigintAsString: true, probeDepth: true } as const;
  * Build the OpenAI Responses-API native history array from LLM messages.
  *
  * Caller is responsible for converting any custom message types to
- * `Message[]` first (e.g. via the agent's `convertToLlm`); this function
- * operates purely on the LLM-domain shape.
+ * `Message[]` first (e.g. via the agent's `convertToLlm`) and projecting them
+ * to the provider-only shape (`toProviderContext`); this function builds a
+ * provider request from them, so it takes no other shape.
  *
- * @param messages - LLM messages to encode.
+ * @param messages - Provider-only LLM messages to encode.
  * @param model - Target model (used for provider gating + tool-call id rules).
  * @param previousReplacementHistory - History from a prior compaction whose
  *   encrypted reasoning we want to preserve.
  */
 export function buildOpenAiNativeHistory(
-	messages: Message[],
+	messages: readonly ProviderMessage[],
 	model: Model,
 	previousReplacementHistory?: Array<Record<string, unknown>>,
 	supportsImageDetailOriginal = false,
@@ -639,7 +641,7 @@ export function buildOpenAiNativeHistory(
 	const input: Array<Record<string, unknown>> = previousReplacementHistory
 		? adaptComputerHistoryForCompaction([...previousReplacementHistory], model.supportsComputerUse === true)
 		: [];
-	const transformedMessages = transformMessages(messages, model, id => normalizeOpenAiCompactionToolCallId(id));
+	const transformedMessages = transformMessages([...messages], model, id => normalizeOpenAiCompactionToolCallId(id));
 
 	let msgIndex = 0;
 	const knownCallIds = new Set<string>();

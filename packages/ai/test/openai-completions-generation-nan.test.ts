@@ -9,6 +9,7 @@
 import { describe, expect, it } from "bun:test";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 
@@ -43,10 +44,14 @@ describe("Fireworks mid-generation NaN 400", () => {
 			},
 		});
 
-		const result = await streamOpenAICompletions(completionsModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
+		const result = await streamOpenAICompletions(
+			completionsModel,
+			toProviderContext(baseContext(), completionsModel),
+			{
+				apiKey: "test-key",
+				fetch: fetchMock,
+			},
+		).result();
 
 		expect(result.stopReason).toBe("error");
 		expect(AIError.retriable(result.errorId)).toBe(true);
@@ -62,10 +67,14 @@ describe("Fireworks mid-generation NaN 400", () => {
 			error: { type: "invalid_request_error", message: "Invalid value for 'temperature': must be <= 2." },
 		});
 
-		const result = await streamOpenAICompletions(completionsModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
+		const result = await streamOpenAICompletions(
+			completionsModel,
+			toProviderContext(baseContext(), completionsModel),
+			{
+				apiKey: "test-key",
+				fetch: fetchMock,
+			},
+		).result();
 
 		expect(result.stopReason).toBe("error");
 		expect(AIError.retriable(result.errorId)).toBe(false);

@@ -8,7 +8,7 @@ import {
 	type OpenAIResponsesOptions,
 	streamOpenAIResponses,
 } from "@oh-my-pi/pi-ai/providers/openai-responses";
-import { stream as streamModel, streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { stream as streamModel, streamSimple, toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model, ProviderSessionState, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
@@ -194,7 +194,11 @@ async function captureOpenAIResponseHeaders(
 		systemPrompt: ["stable system", "stable durable context"],
 		messages: [{ role: "user", content: "hi", timestamp: Date.now() }],
 	};
-	const stream = streamOpenAIResponses(requestModel, context, { apiKey: "test-key", ...options, fetch: fetchMock });
+	const stream = streamOpenAIResponses(requestModel, toProviderContext(context, requestModel), {
+		apiKey: "test-key",
+		...options,
+		fetch: fetchMock,
+	});
 
 	for await (const event of stream) {
 		if (event.type === "done" || event.type === "error") break;
@@ -560,9 +564,13 @@ describe("OpenAI Responses explicit prompt cache policy", () => {
 		expect(() => streamModel(azureOpenAI56ResponsesModel, context, options)).toThrow(
 			"OpenAI explicit prompt caching is unsupported",
 		);
-		expect(() => streamAzureOpenAIResponses(azureOpenAI56ResponsesModel, context, options)).toThrow(
-			"OpenAI explicit prompt caching is unsupported",
-		);
+		expect(() =>
+			streamAzureOpenAIResponses(
+				azureOpenAI56ResponsesModel,
+				toProviderContext(context, azureOpenAI56ResponsesModel),
+				options,
+			),
+		).toThrow("OpenAI explicit prompt caching is unsupported");
 		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
@@ -912,7 +920,7 @@ describe("openai-responses cache affinity", () => {
 		});
 
 		const runContext = (context: Context) =>
-			streamOpenAIResponses(model, context, {
+			streamOpenAIResponses(model, toProviderContext(context, model), {
 				apiKey: "test-key",
 				fetch: fetchMock,
 				onPayload: async payload => ({

@@ -25,6 +25,7 @@ import { observePromptCache } from "@oh-my-pi/pi-coding-agent/session/prompt-cac
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { promptCacheModelKey } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
+import { type JournalPlace, journalPlace, RecoveryJournal } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { isTurnOnRoute } from "@oh-my-pi/pi-coding-agent/session/turn-route";
 import * as snapcompactModule from "@oh-my-pi/snapcompact";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
@@ -121,6 +122,38 @@ describe("session maintenance compares models by serving route, API included", (
 		sessionManager.appendMessage(userMessage(text));
 		sessionManager.appendMessage(turnOn(model));
 	}
+
+	/** The session's recovery journal over this test's session; it reads the branch and writes no row here. */
+	function recoveryJournal(): RecoveryJournal {
+		const writesNoRow = (): never => {
+			throw new Error("the place helper writes no journal row");
+		};
+		return new RecoveryJournal({
+			sessionManager,
+			appendSessionMessage: writesNoRow,
+			withBashBranchTransition: writesNoRow,
+		});
+	}
+
+	/**
+	 * The place the session passes with the end it checks: where the stored branch ends now (`storedBranchEnd`, the
+	 * entry id of its last message), not the leaf, which a metadata-only append moves.
+	 */
+	function storedEnd(): JournalPlace {
+		return journalPlace(recoveryJournal().branchEnd());
+	}
+
+	it("passes the stored branch end, not the leaf, after a metadata-only append", () => {
+		appendSummarizableConversation();
+		const journal = recoveryJournal();
+		const end = journal.branchEnd();
+		expect(end).toBeDefined();
+		const metadataId = sessionManager.appendCustomEntry("route-identity-metadata", { visible: false });
+		// The control: the append moved the leaf past the branch's last message.
+		expect([sessionManager.getLeafId(), journal.branchEnd()]).toEqual([metadataId, end]);
+		expect(storedEnd().end).toBe(end);
+		expect(journal.admits({ owns: () => true, place: storedEnd() })).toBe(true);
+	});
 
 	function createMaintenance(
 		options: {
@@ -385,11 +418,11 @@ describe("session maintenance compares models by serving route, API included", (
 		appendSummarizableConversation();
 		const maintenance = createMaintenance();
 
-		await maintenance.checkCompaction(turnOn(bundled("openai", "gpt-5"), overflow));
+		await maintenance.checkCompaction(turnOn(bundled("openai", "gpt-5"), overflow), storedEnd());
 		expect(runRecoveryCompactionWithRollback).not.toHaveBeenCalled();
 
 		// Control: the same overflow on the session's own route recovers.
-		await maintenance.checkCompaction(turnOn(completions, overflow));
+		await maintenance.checkCompaction(turnOn(completions, overflow), storedEnd());
 		expect(runRecoveryCompactionWithRollback).toHaveBeenCalledTimes(1);
 	});
 
@@ -411,11 +444,11 @@ describe("session maintenance compares models by serving route, API included", (
 		appendSummarizableConversation();
 		const maintenance = createMaintenance();
 
-		await maintenance.checkCompaction(turnOn(oldRow, overflow));
+		await maintenance.checkCompaction(turnOn(oldRow, overflow), storedEnd());
 		expect(runRecoveryCompactionWithRollback).not.toHaveBeenCalled();
 
 		// Control: the same 413 on the row the session serves recovers.
-		await maintenance.checkCompaction(turnOn(newRow, overflow));
+		await maintenance.checkCompaction(turnOn(newRow, overflow), storedEnd());
 		expect(runRecoveryCompactionWithRollback).toHaveBeenCalledTimes(1);
 	});
 
@@ -432,7 +465,7 @@ describe("session maintenance compares models by serving route, API included", (
 		legacy.promptCacheModelKey = undefined;
 		legacy.servingRouteKey = undefined;
 
-		await createMaintenance().checkCompaction(legacy);
+		await createMaintenance().checkCompaction(legacy, storedEnd());
 
 		expect(runRecoveryCompactionWithRollback).toHaveBeenCalledTimes(1);
 	});
@@ -495,7 +528,7 @@ describe("session maintenance compares models by serving route, API included", (
 		model = kimi;
 		appendSummarizableConversation();
 
-		await createMaintenance().checkCompaction(overflow);
+		await createMaintenance().checkCompaction(overflow, storedEnd());
 
 		expect(runRecoveryCompactionWithRollback).toHaveBeenCalledTimes(1);
 	});
@@ -515,7 +548,7 @@ describe("session maintenance compares models by serving route, API included", (
 		model = kimi;
 		appendSummarizableConversation();
 
-		await createMaintenance({ kimiApiFormat: "openai" }).checkCompaction(overflow);
+		await createMaintenance({ kimiApiFormat: "openai" }).checkCompaction(overflow, storedEnd());
 
 		expect(runRecoveryCompactionWithRollback).toHaveBeenCalledTimes(1);
 	});
@@ -537,11 +570,11 @@ describe("session maintenance compares models by serving route, API included", (
 		appendSummarizableConversation();
 		const maintenance = createMaintenance();
 
-		await maintenance.checkCompaction(turnOn(proxied, overflow));
+		await maintenance.checkCompaction(turnOn(proxied, overflow), storedEnd());
 		expect(runRecoveryCompactionWithRollback).not.toHaveBeenCalled();
 
 		// Control: the same overflow from the endpoint the route sends to recovers.
-		await maintenance.checkCompaction(turnOn(gpt, overflow));
+		await maintenance.checkCompaction(turnOn(gpt, overflow), storedEnd());
 		expect(runRecoveryCompactionWithRollback).toHaveBeenCalledTimes(1);
 	});
 
@@ -555,12 +588,12 @@ describe("session maintenance compares models by serving route, API included", (
 			.spyOn(maintenance, "runAutoCompaction")
 			.mockResolvedValue({ continuationScheduled: false });
 
-		await maintenance.checkCompaction(turnOn(bundled("openai", "gpt-5"), { input: THRESHOLD + 10_000 }));
+		await maintenance.checkCompaction(turnOn(bundled("openai", "gpt-5"), { input: THRESHOLD + 10_000 }), storedEnd());
 		expect(setModelTemporary).not.toHaveBeenCalled();
 		expect(autoCompaction).toHaveBeenCalledTimes(1);
 
 		// Control: the same turn on the session's own route promotes.
-		await maintenance.checkCompaction(turnOn(completions, { input: THRESHOLD + 10_000 }));
+		await maintenance.checkCompaction(turnOn(completions, { input: THRESHOLD + 10_000 }), storedEnd());
 		expect(setModelTemporary.mock.calls.map(call => routeOf(call[0] as Model))).toEqual([
 			"openai/gpt-4.1:openai-responses",
 		]);
@@ -574,7 +607,7 @@ describe("session maintenance compares models by serving route, API included", (
 		const maintenance = createMaintenance({ asyncEnabled: false, contextPromotion: true });
 		vi.spyOn(maintenance, "runAutoCompaction").mockResolvedValue({ continuationScheduled: false });
 
-		await maintenance.checkCompaction(turnOn(kimi, { input: THRESHOLD + 10_000 }));
+		await maintenance.checkCompaction(turnOn(kimi, { input: THRESHOLD + 10_000 }), storedEnd());
 
 		expect(setModelTemporary.mock.calls.map(call => routeOf(call[0] as Model))).toEqual([
 			"openai/gpt-4.1:openai-responses",
@@ -620,7 +653,7 @@ describe("session maintenance compares models by serving route, API included", (
 			appendSummarizableConversation();
 			const maintenance = createMaintenance({ asyncEnabled: false, contextPromotion: true });
 			vi.spyOn(maintenance, "runAutoCompaction").mockResolvedValue({ continuationScheduled: false });
-			return maintenance.checkCompaction(overflow);
+			return maintenance.checkCompaction(overflow, storedEnd());
 		};
 
 		await promotionRun(onApi(promoted, "openai-completions"));

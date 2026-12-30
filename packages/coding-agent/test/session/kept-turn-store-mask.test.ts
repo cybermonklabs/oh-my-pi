@@ -13,6 +13,7 @@ import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai";
+import { toProviderContext } from "@oh-my-pi/pi-ai";
 import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -108,11 +109,15 @@ function geminiPrimary(turns: PrimaryTurn[]): PrimarySetup {
 		options: {
 			model,
 			streamFn: (requested, context, options) =>
-				streamGoogle(requested as Model<"google-generative-ai">, context, {
-					...options,
-					apiKey: `${requested.provider}-test-key`,
-					fetch: geminiFetch as FetchImpl,
-				}),
+				streamGoogle(
+					requested as Model<"google-generative-ai">,
+					toProviderContext(context, requested as Model<"google-generative-ai">),
+					{
+						...options,
+						apiKey: `${requested.provider}-test-key`,
+						fetch: geminiFetch as FetchImpl,
+					},
+				),
 		},
 	};
 }

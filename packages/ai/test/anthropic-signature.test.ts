@@ -13,6 +13,7 @@ import {
 	servedModelFromAnthropicSignature,
 	servedModelFromOpenRouterReasoning,
 } from "@oh-my-pi/pi-ai/providers/anthropic-signature";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -156,7 +157,7 @@ describe("anthropic stream served-model recovery", () => {
 				]) as never,
 		);
 
-		const s = streamAnthropic(sonnetModel, context, { apiKey: "sk-ant-test" });
+		const s = streamAnthropic(sonnetModel, toProviderContext(context, sonnetModel), { apiKey: "sk-ant-test" });
 		for await (const _ of s) {
 			// drain
 		}
@@ -238,7 +239,7 @@ describe("anthropic stream narration", () => {
 				]) as never,
 		);
 
-		const s = streamAnthropic(sonnetModel, context, { apiKey: "sk-ant-test" });
+		const s = streamAnthropic(sonnetModel, toProviderContext(context, sonnetModel), { apiKey: "sk-ant-test" });
 		for await (const _ of s) {
 			// drain
 		}

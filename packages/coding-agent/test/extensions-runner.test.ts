@@ -7,6 +7,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { Type } from "@oh-my-pi/omptype/typebox";
 import { type AgentMessage, type AgentTool, type AgentToolContext, runInToolCall } from "@oh-my-pi/pi-agent-core";
+import { toProviderContext } from "@oh-my-pi/pi-ai";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import type { ImageContent, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
@@ -5459,17 +5460,20 @@ describe("ExtensionRunner", () => {
 
 			await streamAnthropic(
 				model,
-				{
-					systemPrompt: ["system"],
-					messages: convertToLlm(wrapSteeringForModel(transformed)),
-					tools: [
-						{
-							name: "lookup",
-							description: "Lookup a value",
-							parameters: { type: "object", properties: {}, additionalProperties: false },
-						},
-					],
-				},
+				toProviderContext(
+					{
+						systemPrompt: ["system"],
+						messages: convertToLlm(wrapSteeringForModel(transformed)),
+						tools: [
+							{
+								name: "lookup",
+								description: "Lookup a value",
+								parameters: { type: "object", properties: {}, additionalProperties: false },
+							},
+						],
+					},
+					model,
+				),
 				{ apiKey: "sk-ant-api-test", fetch: fetchMock },
 			)
 				.result()

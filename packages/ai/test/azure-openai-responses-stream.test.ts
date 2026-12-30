@@ -3,6 +3,7 @@ import {
 	type AzureOpenAIResponsesOptions,
 	streamAzureOpenAIResponses,
 } from "@oh-my-pi/pi-ai/providers/azure-openai-responses";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model, ModelSpec, Tool } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -66,7 +67,7 @@ async function captureAzurePayload(
 	options: Partial<AzureOpenAIResponsesOptions> = {},
 ): Promise<Record<string, unknown>> {
 	const { promise, resolve } = Promise.withResolvers<Record<string, unknown>>();
-	streamAzureOpenAIResponses(model, context, {
+	streamAzureOpenAIResponses(model, toProviderContext(context, model), {
 		apiKey: "test-key",
 		azureBaseUrl: model.baseUrl,
 		azureApiVersion: "v1",
@@ -150,7 +151,7 @@ describe("azure openai responses streaming", () => {
 
 		const result = await streamAzureOpenAIResponses(
 			azureModel,
-			{ messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }] },
+			toProviderContext({ messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }] }, azureModel),
 			{
 				apiKey: "test-key",
 				fetch: fetchMock as unknown as typeof fetch,
@@ -376,7 +377,7 @@ describe("azure openai responses streaming", () => {
 
 		const result = await streamAzureOpenAIResponses(
 			azureModel,
-			{ messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }] },
+			toProviderContext({ messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }] }, azureModel),
 			{ apiKey: "test-key", azureBaseUrl: azureModel.baseUrl, azureApiVersion: "v1", fetch: fetchMock },
 		).result();
 
@@ -398,7 +399,7 @@ describe("azure openai responses streaming", () => {
 
 		const result = await streamAzureOpenAIResponses(
 			azureModel,
-			{ messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }] },
+			toProviderContext({ messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }] }, azureModel),
 			{ apiKey: "test-key", azureBaseUrl: azureModel.baseUrl, azureApiVersion: "v1", fetch: fetchMock },
 		).result();
 
@@ -423,7 +424,7 @@ describe("azure openai responses streaming", () => {
 
 		const result = await streamAzureOpenAIResponses(
 			azureModel,
-			{ messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }] },
+			toProviderContext({ messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }] }, azureModel),
 			{ apiKey: "test-key", azureBaseUrl: azureModel.baseUrl, azureApiVersion: "v1", fetch: fetchMock },
 		).result();
 

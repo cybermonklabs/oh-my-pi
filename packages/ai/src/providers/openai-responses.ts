@@ -137,6 +137,7 @@ import {
 } from "./openai-responses-state";
 import { isResponsesWebSocketProgressEvent, ResponsesWebSocketTransportError } from "./responses-websocket-connection";
 import { reportProviderFallback } from "./provider-fallbacks";
+import { providerRequestContext, toProviderContext } from "../provider-context";
 
 // OpenAI Responses-specific options
 export interface OpenAIResponsesOptions extends StreamOptions {
@@ -1750,7 +1751,8 @@ const streamOpenAIResponsesOnce = (
  * loop. Transient stream failures are retried inside the attempt so stateful
  * Responses request metadata remains stable.
  */
-export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (model, context, options) => {
+export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (model, providerContext, options) => {
+	const context = providerRequestContext(providerContext, model);
 	const attemptContext: ResponsesAttemptContext = { mode: undefined };
 	return withReplaySafeStreamRetry(
 		model,
@@ -1996,7 +1998,7 @@ export function buildParams(
 	const namedFunctionTools: Tool[] | undefined = toolNaming ? [] : undefined;
 	const messages = buildResponsesInput({
 		model,
-		context,
+		context: toProviderContext(context, model),
 		strictResponsesPairing,
 		supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
 		developerPromptChanges: appendOnly,

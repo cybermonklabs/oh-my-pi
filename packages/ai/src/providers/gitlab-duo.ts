@@ -3,7 +3,7 @@ import { apiRouteFor } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { getGitLabDuoModels, resolveGitLabDuoModelIdentity } from "@oh-my-pi/pi-catalog/provider-models";
 import * as AIError from "../error";
 import { ANTHROPIC_THINKING, mapAnthropicToolChoice } from "../stream";
-import type { Api, Context, FetchImpl, Model, ModelSpec, SimpleStreamOptions } from "../types";
+import type { Api, FetchImpl, Model, ModelSpec, ProviderContext, SimpleStreamOptions } from "../types";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import {
 	fetchAuthorizedAtWire,
@@ -155,7 +155,7 @@ export function gitLabDuoUpstreamModel(model: Model<Api>): Model<Api> | undefine
 
 export function streamGitLabDuo(
 	model: Model<Api>,
-	context: Context,
+	context: ProviderContext,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
 	const stream = new AssistantMessageEventStream();

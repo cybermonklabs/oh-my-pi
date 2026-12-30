@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model, ModelSpec, Tool } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -44,7 +45,7 @@ function captureParams(
 	model: Model<"anthropic-messages">,
 ): Promise<{ tools?: Array<{ name: string; strict?: unknown }> }> {
 	const { promise, resolve } = Promise.withResolvers<{ tools?: Array<{ name: string; strict?: unknown }> }>();
-	void streamAnthropic(model, baseContext, {
+	void streamAnthropic(model, toProviderContext(baseContext, model), {
 		apiKey: "sk-ant-api-test",
 		isOAuth: false,
 		signal: abortedSignal(),
@@ -88,7 +89,7 @@ describe("issue #826: Anthropic strict-tools opt-out for Vertex-style proxies", 
 			compat: baseModel.compatConfig,
 		} as ModelSpec<"anthropic-messages">);
 		const { promise, resolve } = Promise.withResolvers<{ thinking?: { type?: string } }>();
-		void streamAnthropic(adaptiveModel, baseContext, {
+		void streamAnthropic(adaptiveModel, toProviderContext(baseContext, adaptiveModel), {
 			apiKey: "sk-ant-api-test",
 			isOAuth: false,
 			signal: abortedSignal(),
@@ -114,7 +115,7 @@ describe("issue #826: Anthropic strict-tools opt-out for Vertex-style proxies", 
 			compat: { ...baseModel.compatConfig, disableAdaptiveThinking: true },
 		} as ModelSpec<"anthropic-messages">);
 		const { promise, resolve } = Promise.withResolvers<{ thinking?: { type?: string; budget_tokens?: number } }>();
-		void streamAnthropic(adaptiveModel, baseContext, {
+		void streamAnthropic(adaptiveModel, toProviderContext(baseContext, adaptiveModel), {
 			apiKey: "sk-ant-api-test",
 			isOAuth: false,
 			signal: abortedSignal(),

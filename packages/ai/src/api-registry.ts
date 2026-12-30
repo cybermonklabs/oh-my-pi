@@ -9,9 +9,9 @@ import * as AIError from "./error";
 import type {
 	Api,
 	AssistantMessageEventStream,
-	Context,
 	KnownApi,
 	Model,
+	ProviderContext,
 	SimpleStreamOptions,
 	StreamOptions,
 } from "./types";
@@ -43,14 +43,16 @@ true satisfies _CheckBuiltinApis;
 
 const BUILTIN_APIS = new Set<KnownApi>(BUILTIN_API_IDS);
 
+/** A custom api's stream: it gets the context `stream` hands it, a {@link ProviderContext} (no local message field). */
 export type CustomStreamFn = (
 	model: Model<Api>,
-	context: Context,
+	context: ProviderContext,
 	options?: StreamOptions,
 ) => AssistantMessageEventStream;
+/** A custom api's simple stream: it gets the context `streamSimple` hands it, a {@link ProviderContext}. */
 export type CustomStreamSimpleFn = (
 	model: Model<Api>,
-	context: Context,
+	context: ProviderContext,
 	options?: SimpleStreamOptions,
 ) => AssistantMessageEventStream;
 

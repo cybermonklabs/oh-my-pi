@@ -21,6 +21,7 @@
 import { describe, expect, it } from "bun:test";
 import { processResponsesStream } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { isAuthRetryableError } from "@oh-my-pi/pi-ai/error/auth-classify";
@@ -57,7 +58,7 @@ function baseContext(): Context {
 /** Stream one in-band frame through the real provider and return the finalized message. */
 async function streamFrame(frame: unknown) {
 	const model = minimaxTokenPlanOpenAIModel("minimax-code-cn", "MiniMax-M3");
-	return streamOpenAICompletions(model, baseContext(), {
+	return streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
 		apiKey: "test-key",
 		fetch: createMockFetch([frame, "[DONE]"]),
 	}).result();

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { COPILOT_GITHUB_HEADERS } from "@oh-my-pi/pi-catalog/wire/github-copilot";
@@ -62,7 +63,8 @@ describe("GitHub Copilot Anthropic model rejection", () => {
 			});
 		});
 
-		const result = await streamAnthropic(makeCopilotClaudeModel(), testContext, {
+		const requestModel = makeCopilotClaudeModel();
+		const result = await streamAnthropic(requestModel, toProviderContext(testContext, requestModel), {
 			apiKey: "ghu_test_copilot_token",
 			fetch: fetchMock as unknown as typeof fetch,
 			providerRetryWait: async () => {},

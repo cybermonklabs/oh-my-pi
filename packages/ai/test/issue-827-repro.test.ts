@@ -10,6 +10,7 @@
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model, ModelSpec, Tool } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -64,7 +65,7 @@ function captureBody(
 	opts: Parameters<typeof streamOpenAICompletions>[2],
 ): Promise<unknown> {
 	const { promise, resolve } = Promise.withResolvers<unknown>();
-	streamOpenAICompletions(model, ctx, {
+	streamOpenAICompletions(model, toProviderContext(ctx, model), {
 		...opts,
 		apiKey: "test-key",
 		signal: abortedSignal(),

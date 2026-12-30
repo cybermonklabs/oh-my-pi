@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
-import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { streamSimple, toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -115,7 +115,7 @@ async function captureTurn(
 	context: Context = CONTEXT,
 ): Promise<CapturedTurn> {
 	let payload: CapturedPayload | undefined;
-	const message = await streamAnthropic(model, context, {
+	const message = await streamAnthropic(model, toProviderContext(context, model), {
 		apiKey: "sk-ant-oat-test",
 		isOAuth: true,
 		signal: abortedSignal(),

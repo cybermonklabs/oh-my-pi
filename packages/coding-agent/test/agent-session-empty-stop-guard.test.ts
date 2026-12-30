@@ -11,6 +11,7 @@ import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 
@@ -738,4 +739,350 @@ describe("AgentSession empty stop guard", () => {
 		expect(reminderMessages(withTool.session.agent.state.messages)).toHaveLength(0);
 		expect(assistantText(withTool.session.agent.state.messages)).toContain("tool path complete");
 	});
+});
+
+/** A newer turn's input, stored while an older failed turn's end waits. */
+const NEWER_INPUT = "newer turn's input";
+
+/** A classifier refusal with no content, as a provider's refusal stop leaves it. */
+function classifierRefusal(index: number): MockResponse {
+	return { content: [], stopReason: "error", stopDetails: { type: "refusal" }, errorMessage: `Refused (${index})` };
+}
+
+/** A retry policy's close that writes the failed turn it ends as its record, and the run that reaches it. */
+type RetryCloseCase = {
+	close: string;
+	responses: MockResponse[];
+	settings: SettingsOverrides;
+	/** The failure (1-based) whose end waits in its first step, the usage record, while the newer input is stored. */
+	heldFailure: number;
+	/** What the close's `auto_retry_end` reports. */
+	finalError: string;
+	/** Text only the closing failure's record carries. */
+	record: string;
+	/** Arranged once the session exists, before the prompt. */
+	arrange?: (session: AgentSession) => void;
+};
+
+// Each retry close that writes its failed turn (`record.terminalTurn`) writes it where the deciding end's own messages
+// ended, the place read when that end began. A newer turn's input stored while the end waited (its usage step) gets
+// no old failure after it, where it would read as the newer turn's outcome: the close never reads the branch's tail
+// itself. The control writes the record once, last.
+describe("AgentSession retry close records", () => {
+	const retry = {
+		"retry.enabled": true,
+		"retry.baseDelayMs": 5,
+		"retry.maxDelayMs": 5_000,
+		"retry.modelFallback": false,
+	};
+	const cases: RetryCloseCase[] = [
+		{
+			close: "exhausted budget",
+			responses: [
+				{ throw: "503 service unavailable: overloaded_error (first)" },
+				{ throw: "503 service unavailable: overloaded_error (second)" },
+				{ content: ["unused"], stopReason: "stop" },
+			],
+			settings: { ...retry, "retry.maxRetries": 1 },
+			heldFailure: 2,
+			finalError: "overloaded_error (second)",
+			record: "Retry budget exhausted",
+		},
+		{
+			close: "classifier refusal",
+			responses: [
+				classifierRefusal(1),
+				classifierRefusal(2),
+				classifierRefusal(3),
+				{ content: ["unused"], stopReason: "stop" },
+			],
+			settings: { ...retry, "retry.maxRetries": 5 },
+			heldFailure: 3,
+			finalError: "Refused (3)",
+			record: "Refused (3)",
+		},
+		{
+			close: "fallback impossible",
+			responses: [
+				{ throw: "503 service unavailable: overloaded_error (before the hard error)" },
+				{ throw: "unrecoverable model quirk (hard)" },
+				{ content: ["unused"], stopReason: "stop" },
+			],
+			settings: {
+				...retry,
+				"retry.maxRetries": 3,
+				"retry.modelFallback": true,
+				"retry.fallbackChains": { default: ["openai/gpt-4o-mini"] },
+			},
+			heldFailure: 2,
+			finalError: "(hard)",
+			record: "(hard)",
+			arrange: () => {
+				// The chain's model has no credential: the hard error consults the chain and finds nothing to switch to.
+				const getApiKey = sharedModelRegistry.getApiKey.bind(sharedModelRegistry);
+				vi.spyOn(sharedModelRegistry, "getApiKey").mockImplementation((model, sessionId) =>
+					model.provider === "openai" ? Promise.resolve(undefined) : getApiKey(model, sessionId),
+				);
+			},
+		},
+		{
+			close: "delay cap",
+			responses: [
+				{
+					throw: '429 {"type":"error","error":{"type":"rate_limit_error","message":"Please try again later."}} retry-after=11180.0005',
+				},
+			],
+			settings: { ...retry, "retry.maxDelayMs": 100, "retry.maxRetries": 3 },
+			heldFailure: 1,
+			finalError: "exceeds retry.maxDelayMs",
+			record: "rate_limit_error",
+		},
+		{
+			close: "local refusal",
+			responses: [
+				{ throw: "503 service unavailable: overloaded_error (local)" },
+				{ content: ["unused"], stopReason: "stop" },
+			],
+			settings: { ...retry, "retry.maxRetries": 3 },
+			heldFailure: 1,
+			finalError: "Retry continuation failed locally",
+			record: "(local)",
+			arrange: session => {
+				vi.spyOn(session.agent, "continue").mockRejectedValueOnce(new Error("Unable to start a retry locally"));
+			},
+		},
+	];
+
+	for (const closeCase of cases) {
+		for (const newerInput of [false, true]) {
+			it(`writes the ${closeCase.close} close's record on its own input (newer input: ${newerInput})`, async () => {
+				mockSchedulerWaitWithClock();
+				const { session } = await createHarness(closeCase.responses, closeCase.settings, { persistSession: true });
+				closeCase.arrange?.(session);
+				const ends: string[] = [];
+				session.subscribe(event => {
+					if (event.type === "auto_retry_end") ends.push(event.finalError ?? "success");
+				});
+				const entered = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const usage = TurnRecovery.prototype.recordUsageLimitOutcome;
+				const failures = new Set<unknown>();
+				let held = false;
+				vi.spyOn(TurnRecovery.prototype, "recordUsageLimitOutcome").mockImplementation(async function (
+					this: TurnRecovery,
+					...args: Parameters<TurnRecovery["recordUsageLimitOutcome"]>
+				) {
+					const [message] = args;
+					if (this.currentEnd !== undefined && message.stopReason === "error") {
+						failures.add(message);
+						if (!held && failures.size === closeCase.heldFailure) {
+							held = true;
+							// The end reads its place on the persistence tail as it begins: once the writes in flight
+							// settle, that read is done, and the input lands after it.
+							await session.settleInFlightMessagePersistence();
+							entered.resolve();
+							await release.promise;
+						}
+					}
+					return usage.apply(this, args);
+				});
+				const prompt = session.prompt("Recover from the failure.");
+				try {
+					await withTimeout(entered.promise, 5_000, `The ${closeCase.close} failure's end did not wait`);
+					if (newerInput) {
+						session.sessionManager.appendMessage({ role: "user", content: NEWER_INPUT, timestamp: Date.now() });
+					}
+				} finally {
+					release.resolve();
+					await prompt.catch(() => undefined);
+					await session.waitForIdle();
+				}
+				const stored: string[] = [];
+				for (const entry of session.sessionManager.getBranch()) {
+					if (entry.type !== "message") continue;
+					const { message } = entry;
+					if (message.role === "user" && message.content === NEWER_INPUT) stored.push(NEWER_INPUT);
+					if (message.role === "assistant") stored.push(`reply: ${message.errorMessage ?? message.stopReason}`);
+				}
+				const records = stored.filter(row => row.includes(closeCase.record));
+				expect({ lastEnd: ends.at(-1), records: records.length, last: stored.at(-1) }).toEqual({
+					lastEnd: expect.stringContaining(closeCase.finalError),
+					records: newerInput ? 0 : 1,
+					last: newerInput ? NEWER_INPUT : records[0],
+				});
+			});
+		}
+	}
+});
+
+// The empty-stop retry's reminder is a row the journal guards: it is written at its end's own place (the stored
+// branch's end once the run's messages were stored, read as the end began), past the dropped empty turn, and that
+// place is never read again after an await. A newer turn's input stored while the end waits, before its empty-stop
+// handling or while the empty turn's drop waits, would otherwise be read as the reminder's place, and the old reminder
+// written after it would read as that newer turn's instruction. The control (no newer input) writes it once.
+describe("AgentSession empty-stop reminder place", () => {
+	const holds = ["handleEmptyAssistantStop", "dropPersistedAssistantTurnDurably"] as const;
+	for (const hold of holds) {
+		for (const newerInput of [false, true]) {
+			it(`writes no empty-stop reminder after a newer input (held in ${hold}, newer: ${newerInput})`, async () => {
+				const { session } = await createHarness(
+					[emptyStop(), { content: ["done"], stopReason: "stop" }, { content: ["spare"], stopReason: "stop" }],
+					{},
+					{ persistSession: true },
+				);
+				const entered = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				let held = false;
+				const original = TurnRecovery.prototype[hold] as (...args: unknown[]) => Promise<unknown>;
+				vi.spyOn(TurnRecovery.prototype, hold).mockImplementation(async function (
+					this: TurnRecovery,
+					...args: unknown[]
+				) {
+					if (!held) {
+						held = true;
+						// The end reads its place on the persistence tail as it begins: once the writes in flight
+						// settle, that read is done, and the input lands after it.
+						await session.settleInFlightMessagePersistence();
+						entered.resolve();
+						await release.promise;
+					}
+					return original.apply(this, args);
+				} as never);
+				const prompt = session.prompt("Answer the question.");
+				try {
+					await withTimeout(entered.promise, 5_000, `The empty stop's ${hold} did not run`);
+					if (newerInput) {
+						session.sessionManager.appendMessage({ role: "user", content: NEWER_INPUT, timestamp: Date.now() });
+					}
+				} finally {
+					release.resolve();
+					await prompt.catch(() => undefined);
+					await session.waitForIdle();
+				}
+				const stored: string[] = [];
+				for (const entry of session.sessionManager.getBranch()) {
+					if (entry.type !== "message") continue;
+					const { message } = entry;
+					if (message.role === "user" && message.content === NEWER_INPUT) stored.push(NEWER_INPUT);
+					else if (message.role === "user") stored.push("user");
+					else if (message.role === "developer") stored.push("reminder");
+					else if (message.role === "assistant") stored.push(`reply: ${message.stopReason}`);
+				}
+				const newerAt = stored.indexOf(NEWER_INPUT);
+				const reminders = stored.filter(row => row === "reminder").length;
+				const afterNewer = newerAt < 0 ? [] : stored.slice(newerAt + 1);
+				const remindersAfterNewer = afterNewer.filter(row => row === "reminder").length;
+				expect({ reminders, remindersAfterNewer, newerStored: newerAt >= 0 }).toEqual({
+					reminders: newerInput ? 0 : 1,
+					remindersAfterNewer: 0,
+					newerStored: newerInput,
+				});
+			});
+		}
+	}
+});
+
+/** The stored branch's rows in order: inputs, the newer input, reminders, custom prompts, replies (reason, text). */
+function storedRows(session: AgentSession): string[] {
+	const stored: string[] = [];
+	for (const entry of session.sessionManager.getBranch()) {
+		if (entry.type === "custom_message") stored.push(`custom: ${entry.customType}`);
+		if (entry.type !== "message") continue;
+		const { message } = entry;
+		if (message.role === "user" && message.content === NEWER_INPUT) stored.push(NEWER_INPUT);
+		else if (message.role === "user") stored.push("user");
+		else if (message.role === "developer") stored.push("reminder");
+		else if (message.role === "assistant") stored.push(`reply: ${message.stopReason}: ${assistantText([message])}`);
+	}
+	return stored;
+}
+
+/**
+ * Holds the first call of `TurnRecovery.prototype[method]` until `release`, once the writes in flight are stored (the
+ * end has read its place by then), and resolves `entered` as it holds.
+ */
+function holdFirstCall(
+	session: AgentSession,
+	method: "handleEmptyAssistantStop" | "dropPersistedAssistantTurn",
+): { entered: Promise<void>; release: () => void } {
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	let held = false;
+	const original = TurnRecovery.prototype[method] as (...args: unknown[]) => Promise<unknown>;
+	vi.spyOn(TurnRecovery.prototype, method).mockImplementation(async function (this: TurnRecovery, ...args: unknown[]) {
+		if (!held) {
+			held = true;
+			await session.settleInFlightMessagePersistence();
+			entered.resolve();
+			await release.promise;
+		}
+		return original.apply(this, args);
+	} as never);
+	return { entered: entered.promise, release: () => release.resolve() };
+}
+
+// An accepted terminal empty stop takes its empty reply and the custom prompt it answered off the stored branch by
+// moving the leaf back past them (`RecoveryJournal.moveLeaf`), at the end's own place. A newer turn's input stored
+// while the end waits sits after the reply: it stays on the branch, and only the reply and its prompt leave. The
+// control (no newer input) takes both off and stores nothing in their place.
+describe("AgentSession accepted empty stop place", () => {
+	for (const newerInput of [false, true]) {
+		it(`keeps a newer input on the branch when an accepted empty stop leaves it (newer: ${newerInput})`, async () => {
+			const { session } = await createHarness(
+				[emptyStop(), { content: ["spare"], stopReason: "stop" }],
+				{},
+				{ persistSession: true },
+			);
+			const hold = holdFirstCall(session, "handleEmptyAssistantStop");
+			const sent = session.sendCustomMessage(
+				{ customType: "test.accept", content: "Run an accepted empty turn", display: false, attribution: "agent" },
+				{ deliverAs: "nextTurn", triggerTurn: true, acceptTerminalEmptyStop: true },
+			);
+			try {
+				await withTimeout(hold.entered, 5_000, "The accepted empty stop's end did not run");
+				if (newerInput) {
+					session.sessionManager.appendMessage({ role: "user", content: NEWER_INPUT, timestamp: Date.now() });
+				}
+			} finally {
+				hold.release();
+				await sent.catch(() => undefined);
+				await session.waitForIdle();
+			}
+			expect(storedRows(session)).toEqual(newerInput ? [NEWER_INPUT] : []);
+		});
+	}
+});
+
+// The length-stop retry's reminder (`SessionMaintenance.checkCompaction`, a `length` stop below the threshold) is
+// stored through the recovery journal after the dropped turn, at the end's own place. A newer turn's input stored
+// while the drop waits gets no reminder after it. The control (no newer input) stores the reminder once.
+describe("AgentSession length-stop reminder place", () => {
+	for (const newerInput of [false, true]) {
+		it(`writes no length-stop reminder after a newer input (newer: ${newerInput})`, async () => {
+			const { session } = await createHarness(
+				[
+					{ content: [], stopReason: "length", usage: { output: 50, cacheRead: 100 } },
+					{ content: ["done"], stopReason: "stop" },
+					{ content: ["spare"], stopReason: "stop" },
+				],
+				{ "compaction.enabled": true, "compaction.methodOrder": ["shake"], "contextPromotion.enabled": false },
+				{ persistSession: true },
+			);
+			const hold = holdFirstCall(session, "dropPersistedAssistantTurn");
+			const prompt = session.prompt("Answer the question.");
+			try {
+				await withTimeout(hold.entered, 5_000, "The length stop's drop did not run");
+				if (newerInput) {
+					session.sessionManager.appendMessage({ role: "user", content: NEWER_INPUT, timestamp: Date.now() });
+				}
+			} finally {
+				hold.release();
+				await prompt.catch(() => undefined);
+				await session.waitForIdle();
+			}
+			expect(storedRows(session)).toEqual(
+				newerInput ? ["user", NEWER_INPUT, "reply: stop: done"] : ["user", "reminder", "reply: stop: done"],
+			);
+		});
+	}
 });

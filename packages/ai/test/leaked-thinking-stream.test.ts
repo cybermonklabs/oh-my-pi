@@ -826,6 +826,105 @@ describe("wrapLeakedThinkingStream", () => {
 		]);
 	});
 
+	it("forwards a tool call only the terminal message carries, once, at its source position", async () => {
+		const call: ToolCall = {
+			type: "toolCall",
+			id: "call_terminal_only",
+			name: "lookup_note",
+			arguments: { key: "alpha" },
+		};
+		// A reply sent in its done frame alone: no start, no per-block events.
+		const { events, result } = await runWrapper(inner => {
+			inner.push({
+				type: "done",
+				reason: "toolUse",
+				message: msg({ content: [{ type: "text", text: "Looking it up." }, call], stopReason: "toolUse" }),
+			});
+		});
+		expect(result.content).toEqual([{ type: "text", text: "Looking it up." }, call]);
+		expect(events.flatMap(event => (event.type === "toolcall_end" ? [event.toolCall.id] : []))).toEqual([call.id]);
+
+		// Control: a call that streamed its own events is not forwarded a second time from the terminal message.
+		const streamedCall: ToolCall = { ...call, id: "call_streamed" };
+		const streamed = await runWrapper(inner => {
+			const partial = msg({ content: [streamedCall], stopReason: "toolUse" });
+			inner.push({ type: "start", partial: msg() });
+			inner.push({ type: "toolcall_start", contentIndex: 0, partial });
+			inner.push({ type: "toolcall_end", contentIndex: 0, toolCall: streamedCall, partial });
+			inner.push({ type: "done", reason: "toolUse", message: partial });
+		});
+		expect(streamed.result.content).toEqual([streamedCall]);
+	});
+
+	it.each([
+		["distinct ids (control)", "call_first", "call_second"],
+		["one id", "call_shared", "call_shared"],
+		["empty ids", "", ""],
+	])(
+		"keeps two calls only the terminal message carries with %s, each forwarded once",
+		async (_label, first, second) => {
+			const calls: ToolCall[] = [
+				{ type: "toolCall", id: first, name: "first_tool", arguments: { key: "1" } },
+				{ type: "toolCall", id: second, name: "second_tool", arguments: { key: "2" } },
+			];
+			const { events, result } = await runWrapper(inner => {
+				inner.push({ type: "done", reason: "toolUse", message: msg({ content: calls, stopReason: "toolUse" }) });
+			});
+			expect({
+				content: result.content,
+				ends: events.flatMap(event => (event.type === "toolcall_end" ? [event.toolCall.name] : [])),
+			}).toEqual({ content: calls, ends: ["first_tool", "second_tool"] });
+		},
+	);
+
+	it("keeps a streamed call and a terminal-only call after it that shares its id", async () => {
+		const streamedCall: ToolCall = {
+			type: "toolCall",
+			id: "call_shared",
+			name: "first_tool",
+			arguments: { key: "1" },
+		};
+		const laterCall: ToolCall = { type: "toolCall", id: "call_shared", name: "second_tool", arguments: { key: "2" } };
+		const { events, result } = await runWrapper(inner => {
+			const partial = msg({ content: [streamedCall], stopReason: "toolUse" });
+			inner.push({ type: "start", partial: msg() });
+			inner.push({ type: "toolcall_start", contentIndex: 0, partial });
+			inner.push({ type: "toolcall_end", contentIndex: 0, toolCall: streamedCall, partial });
+			inner.push({
+				type: "done",
+				reason: "toolUse",
+				message: msg({ content: [streamedCall, laterCall], stopReason: "toolUse" }),
+			});
+		});
+		expect({
+			content: result.content,
+			ends: events.flatMap(event => (event.type === "toolcall_end" ? [event.toolCall.name] : [])),
+		}).toEqual({ content: [streamedCall, laterCall], ends: ["first_tool", "second_tool"] });
+	});
+
+	it("ends a call whose events stopped at its start with the arguments the terminal message completed", async () => {
+		const call: ToolCall = { type: "toolCall", id: "call_started", name: "lookup_note", arguments: { key: "alpha" } };
+		const { events, result } = await runWrapper(inner => {
+			const started = msg({ content: [{ ...call, arguments: {} }], stopReason: "toolUse" });
+			inner.push({ type: "start", partial: msg() });
+			inner.push({ type: "toolcall_start", contentIndex: 0, partial: started });
+			inner.push({ type: "done", reason: "toolUse", message: msg({ content: [call], stopReason: "toolUse" }) });
+		});
+		expect({
+			content: result.content,
+			ends: events.flatMap(event => (event.type === "toolcall_end" ? [event.toolCall.arguments] : [])),
+		}).toEqual({ content: [call], ends: [{ key: "alpha" }] });
+
+		// Control: a failed reply's started call stays as it streamed; it never completed.
+		const failed = await runWrapper(inner => {
+			const started = msg({ content: [{ ...call, arguments: {} }], stopReason: "toolUse" });
+			inner.push({ type: "start", partial: msg() });
+			inner.push({ type: "toolcall_start", contentIndex: 0, partial: started });
+			inner.push({ type: "error", reason: "error", error: msg({ content: [call], stopReason: "error" }) });
+		});
+		expect(failed.events.filter(event => event.type === "toolcall_end")).toEqual([]);
+	});
+
 	it("resets terminal text signatures at source block boundaries", async () => {
 		const content: AssistantMessage["content"] = [
 			{ type: "text", text: "signed text", textSignature: "sig-1" },

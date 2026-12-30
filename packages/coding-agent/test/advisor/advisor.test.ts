@@ -7,6 +7,7 @@ import {
 	defaultConvertToLlm,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { toProviderContext } from "@oh-my-pi/pi-ai";
 import type {
 	ResponseFileSearchToolCall,
 	ResponseFunctionWebSearch,
@@ -3127,7 +3128,8 @@ describe("advisor", () => {
 					encrypted_content: "OTHERSECRET TOKABC123_ tok_opaque",
 				};
 				const replacementHistory = buildOpenAiNativeHistory(
-					[{ role: "user", content: retainedPrompt, timestamp: 1 }],
+					toProviderContext({ messages: [{ role: "user", content: retainedPrompt, timestamp: 1 }] }, replayModel)
+						.messages,
 					replayModel,
 				);
 				replacementHistory.push(...searchItems, compactionItem);
@@ -3153,7 +3155,7 @@ describe("advisor", () => {
 
 				const encoded = buildResponsesInput({
 					model: replayModel,
-					context: { messages: defaultConvertToLlm(agent.state.messages) },
+					context: toProviderContext({ messages: defaultConvertToLlm(agent.state.messages) }, replayModel),
 					strictResponsesPairing: false,
 					supportsImageDetailOriginal: false,
 					nativeHistory: { replay: true, filterReasoning: false },
@@ -3231,7 +3233,7 @@ describe("advisor", () => {
 							} satisfies ResponseToolSearchOutputItemParam);
 				const searchItem = { ...searchItemFor("tok_abc123"), id: "search-only-collision" };
 				const replacementHistory = buildOpenAiNativeHistory(
-					[{ role: "user", content: stalePrompt, timestamp: 1 }],
+					toProviderContext({ messages: [{ role: "user", content: stalePrompt, timestamp: 1 }] }, model).messages,
 					model,
 				);
 				replacementHistory.push(searchItem, compactionItem);
@@ -3258,12 +3260,15 @@ describe("advisor", () => {
 					encodedPrompts.push(
 						buildResponsesInput({
 							model,
-							context: {
-								messages: obfuscateMessages(
-									obfuscator,
-									defaultConvertToLlm([...agent.state.messages, ...incoming]),
-								),
-							},
+							context: toProviderContext(
+								{
+									messages: obfuscateMessages(
+										obfuscator,
+										defaultConvertToLlm([...agent.state.messages, ...incoming]),
+									),
+								},
+								model,
+							),
 							strictResponsesPairing: false,
 							supportsImageDetailOriginal: false,
 							nativeHistory: { replay: true, filterReasoning: false },
@@ -3283,7 +3288,12 @@ describe("advisor", () => {
 							await maintenanceReleased;
 							if (source === "maintenance") agent.state.messages.push(summary);
 						} else {
-							maintenanceInputs.push(buildOpenAiNativeHistory(defaultConvertToLlm(agent.state.messages), model));
+							maintenanceInputs.push(
+								buildOpenAiNativeHistory(
+									toProviderContext({ messages: defaultConvertToLlm(agent.state.messages) }, model).messages,
+									model,
+								),
+							);
 							const retained = agent.state.messages[0] as typeof summary;
 							maintenanceInputs.push(
 								buildOpenAiNativeHistory([], model, getOpenAiRemoteCompactionPayload(retained)?.items),
@@ -3336,12 +3346,15 @@ describe("advisor", () => {
 				encodedPrompts.push(
 					buildResponsesInput({
 						model,
-						context: {
-							messages: obfuscateMessages(
-								obfuscator,
-								defaultConvertToLlm([...agent.state.messages, ...incoming]),
-							),
-						},
+						context: toProviderContext(
+							{
+								messages: obfuscateMessages(
+									obfuscator,
+									defaultConvertToLlm([...agent.state.messages, ...incoming]),
+								),
+							},
+							model,
+						),
 						strictResponsesPairing: false,
 						supportsImageDetailOriginal: false,
 						nativeHistory: { replay: true, filterReasoning: false },
@@ -3364,7 +3377,12 @@ describe("advisor", () => {
 						// The result was produced from a snapshot taken before the late delta.
 						agent.state.messages.splice(0, agent.state.messages.length, ...staleHistory);
 					} else if (maintenanceCalls === 3) {
-						maintenanceInputs.push(buildOpenAiNativeHistory(defaultConvertToLlm(agent.state.messages), model));
+						maintenanceInputs.push(
+							buildOpenAiNativeHistory(
+								toProviderContext({ messages: defaultConvertToLlm(agent.state.messages) }, model).messages,
+								model,
+							),
+						);
 						const summary = agent.state.messages[0] as AgentMessage & { preserveData?: Record<string, unknown> };
 						maintenanceInputs.push(
 							buildOpenAiNativeHistory([], model, getOpenAiRemoteCompactionPayload(summary)?.items),
@@ -3379,7 +3397,7 @@ describe("advisor", () => {
 			expect(stalePrompt).toContain("TOKABC123_");
 			const compactionItem = { type: "compaction", encrypted_content: "opaque TOKABC123_" };
 			const replacementHistory = buildOpenAiNativeHistory(
-				[{ role: "user", content: stalePrompt, timestamp: 1 }],
+				toProviderContext({ messages: [{ role: "user", content: stalePrompt, timestamp: 1 }] }, model).messages,
 				model,
 			);
 			replacementHistory.push(compactionItem);

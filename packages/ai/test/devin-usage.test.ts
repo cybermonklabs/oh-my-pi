@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamDevin } from "@oh-my-pi/pi-ai/providers/devin";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
@@ -53,7 +54,10 @@ describe("streamDevin usage", () => {
 			return new Response(responseFrame);
 		}) as typeof fetch;
 
-		const result = await streamDevin(devinModel, context, { apiKey: "token", fetch: fetchImpl }).result();
+		const result = await streamDevin(devinModel, toProviderContext(context, devinModel), {
+			apiKey: "token",
+			fetch: fetchImpl,
+		}).result();
 
 		expect(result.usage).toMatchObject({
 			input: 11,

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
 import type { Api, AssistantMessage, ImageContent, Model, ProviderSessionState, UserMessage } from "@oh-my-pi/pi-ai";
+import { toProviderContext } from "@oh-my-pi/pi-ai";
 import { convertAnthropicMessages } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { adoptFactoryReplay } from "@oh-my-pi/pi-ai/providers/factory-droid/gemini";
 import { convertCodexResponsesMessages } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
@@ -1102,11 +1103,12 @@ async function responsesWireReasoning(
 		turn,
 		{ role: "user" as const, content: "Next.", timestamp: 0 },
 	];
-	streamOpenAIResponses(
-		model,
-		{ messages },
-		{ apiKey: "test-key", signal: controller.signal, providerSessionState, onPayload: resolve },
-	);
+	streamOpenAIResponses(model, toProviderContext({ messages }, model), {
+		apiKey: "test-key",
+		signal: controller.signal,
+		providerSessionState,
+		onPayload: resolve,
+	});
 	const { input } = (await promise) as { input: Array<{ type?: string }> };
 	return input.filter(item => item.type === "reasoning").length;
 }

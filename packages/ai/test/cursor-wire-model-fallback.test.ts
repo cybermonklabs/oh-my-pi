@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as http2 from "node:http2";
 import { streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
@@ -228,7 +229,8 @@ const context: Context = {
 };
 
 async function runStream(baseUrl: string): Promise<{ events: string[]; result: AssistantMessage }> {
-	const stream = streamCursor(makeModel(baseUrl), context, {
+	const requestModel = makeModel(baseUrl);
+	const stream = streamCursor(requestModel, toProviderContext(context, requestModel), {
 		apiKey: "test-token",
 		sessionId: crypto.randomUUID(),
 		wireModelId: "gpt-5.6-sol-medium",
@@ -323,7 +325,8 @@ describe("Cursor discovered effort wire fallback", () => {
 			configurable: true,
 			get: () => requests.length > 0,
 		});
-		const stream = streamCursor(makeModel(baseUrl), context, {
+		const requestModel = makeModel(baseUrl);
+		const stream = streamCursor(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "test-token",
 			sessionId: crypto.randomUUID(),
 			wireModelId: "gpt-5.6-sol-medium",
@@ -369,7 +372,8 @@ describe("Cursor discovered effort wire fallback", () => {
 		responses = [{ kind: "error", code: "not_found", message: "hook model unavailable" }];
 		const baseUrl = await startServer();
 		let hookCalls = 0;
-		const stream = streamCursor(makeModel(baseUrl), context, {
+		const requestModel = makeModel(baseUrl);
+		const stream = streamCursor(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "test-token",
 			sessionId: crypto.randomUUID(),
 			wireModelId: "gpt-5.6-sol-medium",
@@ -422,7 +426,7 @@ describe("Cursor discovered effort wire fallback", () => {
 		model.cursorModelRoutes = {
 			"gpt-5.6-sol-medium": { modelId: "gpt-5.6-sol", parameters: [{ id: "reasoning", value: "medium" }] },
 		};
-		const stream = streamCursor(model, context, {
+		const stream = streamCursor(model, toProviderContext(context, model), {
 			apiKey: "test-token",
 			sessionId: crypto.randomUUID(),
 			wireModelId: "gpt-5.6-sol-medium",
@@ -454,7 +458,8 @@ describe("Cursor discovered effort wire fallback", () => {
 		const baseUrl = await startServer();
 		const execStarted = Promise.withResolvers<void>();
 		const releaseExec = Promise.withResolvers<void>();
-		const stream = streamCursor(makeModel(baseUrl), context, {
+		const requestModel = makeModel(baseUrl);
+		const stream = streamCursor(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "test-token",
 			sessionId: crypto.randomUUID(),
 			wireModelId: "gpt-5.6-sol-medium",

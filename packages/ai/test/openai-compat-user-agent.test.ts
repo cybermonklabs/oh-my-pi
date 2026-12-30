@@ -5,6 +5,7 @@ import type { Context, FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-ai/types
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { USER_AGENT } from "@oh-my-pi/pi-utils";
 import { resolveOpenAIRequestSetup } from "../src/providers/openai-shared";
+import { toProviderContext } from "../src/stream";
 import { withOfficialVendorEndpoints } from "./helpers";
 
 withOfficialVendorEndpoints();
@@ -144,8 +145,10 @@ test("per-call headers replace differently cased model headers", () => {
 
 describe("xAI stream User-Agent", () => {
 	test("xAI Responses POST sends omp User-Agent", async () => {
+		const requestModel = xaiResponsesModel();
 		const captured = await captureStreamHeaders(
-			fetch => streamOpenAIResponses(xaiResponsesModel(), context, { apiKey: "sk-test", fetch }),
+			fetch =>
+				streamOpenAIResponses(requestModel, toProviderContext(context, requestModel), { apiKey: "sk-test", fetch }),
 			createResponsesSse(),
 		);
 		expect(captured.url).toBe("https://api.x.ai/v1/responses");
@@ -154,8 +157,10 @@ describe("xAI stream User-Agent", () => {
 	});
 
 	test("xAI OAuth Responses POST sends omp User-Agent", async () => {
+		const requestModel = xaiResponsesModel("xai-oauth");
 		const captured = await captureStreamHeaders(
-			fetch => streamOpenAIResponses(xaiResponsesModel("xai-oauth"), context, { apiKey: "sk-test", fetch }),
+			fetch =>
+				streamOpenAIResponses(requestModel, toProviderContext(context, requestModel), { apiKey: "sk-test", fetch }),
 			createResponsesSse(),
 		);
 		expect(captured.url).toBe("https://api.x.ai/v1/responses");
@@ -163,8 +168,13 @@ describe("xAI stream User-Agent", () => {
 	});
 
 	test("OpenAI Completions POST does not send omp User-Agent", async () => {
+		const requestModel = openaiCompletionsModel();
 		const captured = await captureStreamHeaders(
-			fetch => streamOpenAICompletions(openaiCompletionsModel(), context, { apiKey: "sk-test", fetch }),
+			fetch =>
+				streamOpenAICompletions(requestModel, toProviderContext(context, requestModel), {
+					apiKey: "sk-test",
+					fetch,
+				}),
 			createChatSse(),
 		);
 		expect(captured.url).toBe("https://api.openai.com/v1/chat/completions");

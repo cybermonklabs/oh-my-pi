@@ -40,6 +40,8 @@
 
 - Prune passes look up tool calls before the compaction boundary in an index built once per boundary and branch, instead of re-reading that history on every pass that misses a call
 - `Agent.refitModel` returns false and changes nothing for a model on another API: the API is part of a route, so a run in flight never goes on on another API with the history built for its own
+- The agent loop gives each assistant turn it streams its own `turnId` and writes it on every copy it makes (the partial it keeps, each message event's copy, the final message); it never takes an id it finds on a provider's object, which a provider may hand back for every request
+- `normalizeTools` builds each provider-bound tool spec from the fields `PROVIDER_TOOL_FIELDS` lists (a field a tool class answers from its prototype included) with the wire schema and description, instead of spreading the agent tool: its label, load mode, summary, session, runner and `lenientArgValidation` stay off the wire. The examples block of the description is rendered from that spec, so an unwrapped tool class that answers `examples` from its prototype (the edit tool in `patch` and `apply_patch` mode) describes the examples its request carries. `streamProxy` posts the projected context (`toProviderContext`), so the proxy server gets no field omp only records
 
 ### Fixed
 

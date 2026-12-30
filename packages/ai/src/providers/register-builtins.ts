@@ -4,7 +4,7 @@
 
 import type { CompatOf } from "@oh-my-pi/pi-catalog/types";
 import * as AIError from "../error";
-import type { Api, AssistantMessage, AssistantMessageEvent, Context, Model, OptionsForApi } from "../types";
+import type { Api, AssistantMessage, AssistantMessageEvent, Model, OptionsForApi, ProviderContext } from "../types";
 import { type AbortSourceTracker, createAbortSourceTracker } from "../utils/abort";
 import { AssistantMessageEventStream as EventStreamImpl } from "../utils/event-stream";
 import {
@@ -19,7 +19,7 @@ import type * as CursorProvider from "./cursor";
 
 type ProviderStream<TApi extends Api> = (
 	model: Model<TApi>,
-	context: Context,
+	context: ProviderContext,
 	options: OptionsForApi<TApi>,
 ) => AsyncIterable<AssistantMessageEvent>;
 
@@ -222,7 +222,7 @@ function createLazyProviderStream<TModule, TApi extends Api>(
 	load: () => Promise<TModule>,
 	pick: (mod: TModule) => ProviderStream<TApi>,
 	limits?: StreamLimits,
-): (model: Model<TApi>, context: Context, options: OptionsForApi<TApi>) => EventStreamImpl {
+): (model: Model<TApi>, context: ProviderContext, options: OptionsForApi<TApi>) => EventStreamImpl {
 	return (model, context, options) => {
 		const outer = new EventStreamImpl();
 		const streamOptions: OptionsForApi<TApi> = options ?? {};

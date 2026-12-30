@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -47,7 +48,7 @@ function capturePayload(
 	cacheRetention: "none" | "short" | "long",
 ): Promise<Payload> {
 	const { promise, resolve } = Promise.withResolvers<Payload>();
-	void streamBedrock(bedrockModel, context, {
+	void streamBedrock(bedrockModel, toProviderContext(context, bedrockModel), {
 		bearerToken: "test-token",
 		signal: abortedSignal(),
 		cacheRetention,

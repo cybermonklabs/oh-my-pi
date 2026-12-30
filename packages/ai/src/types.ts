@@ -1074,7 +1074,8 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 // Generic StreamFunction with typed options
 export type StreamFunction<TApi extends Api> = (
 	model: Model<TApi>,
-	context: Context,
+	/** A builtin provider takes only the provider-only shape `toProviderContext` makes. */
+	context: ProviderContext,
 	options: OptionsForApi<TApi>,
 ) => AssistantMessageEventStream;
 
@@ -1552,6 +1553,17 @@ export interface AssistantMessage {
 	continued?: true;
 	responseId?: string; // Provider-specific response/message identifier when the upstream API exposes one
 	/**
+	 * The turn's own identity: a random id the agent loop gives the turn when it
+	 * starts, never derived from the turn's other fields (two turns can share a
+	 * timestamp, provider, model and stop reason). A field, so every copy of the
+	 * turn keeps it: the event copies, the run's settled copy, a copy a recovery
+	 * keeps and the copy stored in the session, read back after a reopen.
+	 * Undefined on a message no agent loop started (one built outside a run, one
+	 * stored before the field existed). omp's own record: it is not in
+	 * {@link PROVIDER_MESSAGE_FIELDS}, so no provider request carries it.
+	 */
+	turnId?: string;
+	/**
 	 * Name of the upstream provider an aggregator routed this request to, as
 	 * reported in the response (e.g. OpenRouter's top-level `provider` field:
 	 * `"OpenAI"`, `"Anthropic"`, `"Together"`). Distinct from `provider`, which
@@ -1623,7 +1635,7 @@ export interface AssistantMessage {
 	 * judged it, and it is no refusal whatever its `errorMessage` says (a guard's reason can name a refusal code).
 	 * omp's own record: set through `markHeldModelCall` / `markReplyOfHeldModelCall` and read through
 	 * `isHeldModelCall`, it is kept by a copy of the reply and in the session file (a file written before it reads
-	 * as not held). No request to a provider carries it (`stream` and `streamSimple` hand an api replies without it);
+	 * as not held). No request to a provider carries it (it is not in {@link PROVIDER_MESSAGE_FIELDS});
 	 * the gateway's pi-native stream, omp's own wire, carries it to the client, so a held reply stays held there.
 	 */
 	heldByModelCallGuard?: true;
@@ -2016,6 +2028,168 @@ export interface Context {
 	tools?: Tool[];
 	/** Definitions of tools the transcript's latest Anthropic request declared but that are no longer in `tools`; only the Anthropic provider reads it. */
 	inactiveTools?: Tool[];
+}
+
+/**
+ * The provider boundary's allowlist: for each role, the only message fields a provider gets, the fields some builtin
+ * provider or its shared converters (`transformMessages`, the OpenAI, Anthropic, Google, Cursor and Devin converters,
+ * the Copilot initiator header) read to build a request. `toProviderContext` builds each message new from this list,
+ * so every other field (omp's own records such as `turnId`, `heldByModelCallGuard`, `completedAt`, `tag`,
+ * `errorDisplayMessage`, `promptCacheModelKey`, `requestCapture`, a field added later) never reaches a provider. Of
+ * the symbol-keyed carriers, only the two marks `PROVIDER_MESSAGE_MARKS` lists (in `provider-context`) go with the
+ * message. A field a provider starts to read goes here.
+ *
+ * One more field depends on the request, so `toProviderContext` decides it from the model: toolResult `details`, whole for a `cursor-agent` model, which builds its native tool results from it; for every
+ * other model only a synthetic result's marker (`{ __synthetic: true, executed }`), by which `transformMessages` drops
+ * a result whose call never ran.
+ *
+ * An assistant's `credentialId` (a row id of this process's credential store) is never a field of a provider message:
+ * `toProviderContext` keeps it beside the projected turn, where `transformMessages` reads it
+ * (`providerTurnCredentialId`) to drop reasoning another credential signed. No request, JSON body or custom api gets
+ * it. Content blocks and the context itself are built new the same way, from {@link PROVIDER_BLOCK_FIELDS} and
+ * {@link PROVIDER_CONTEXT_FIELDS}.
+ */
+export const PROVIDER_MESSAGE_FIELDS = {
+	user: ["role", "content", "timestamp", "attribution", "synthetic", "historyRewriteAt", "providerPayload"],
+	developer: [
+		"role",
+		"content",
+		"timestamp",
+		"promptChange",
+		"additionalTools",
+		"attribution",
+		"synthetic",
+		"providerPayload",
+	],
+	assistant: [
+		"role",
+		"content",
+		"api",
+		"provider",
+		"model",
+		"usage",
+		"stopReason",
+		"timestamp",
+		"responseId",
+		"upstreamModel",
+		"requestControls",
+		"providerPayload",
+		"responsesReasoningEpoch",
+	],
+	toolResult: [
+		"role",
+		"toolCallId",
+		"toolName",
+		"content",
+		"isError",
+		"timestamp",
+		"attribution",
+		"prunedAt",
+		"providerMetadata",
+	],
+} as const satisfies { readonly [R in Message["role"]]: readonly (keyof Extract<Message, { role: R }>)[] };
+
+/** A content block of any message, as a provider reads it. */
+type ProviderContentBlock = AssistantMessage["content"][number];
+
+/**
+ * The provider boundary's allowlist for content blocks: for each block type, the only fields a provider gets.
+ * `toProviderContext` builds each block of a message's `content` new from this list, so a field omp records on a block
+ * (a tool call's traced `intent`, a key added later) never reaches a provider. A block type not listed keeps only its
+ * `type`.
+ */
+export const PROVIDER_BLOCK_FIELDS = {
+	text: ["type", "text", "textSignature"],
+	thinking: ["type", "thinking", "thinkingSignature", "itemId", "summary", "narration"],
+	redactedThinking: ["type", "data"],
+	fallback: ["type", "from", "to"],
+	anthropicServerTool: ["type", "block"],
+	image: ["type", "data", "mimeType", "detail", "providerFile", "url"],
+	toolCall: [
+		"type",
+		"id",
+		"name",
+		"arguments",
+		"thoughtSignature",
+		"rawBlock",
+		"customWireName",
+		"namespace",
+		"providerMetadata",
+	],
+} as const satisfies {
+	readonly [T in ProviderContentBlock["type"]]: readonly (keyof Extract<ProviderContentBlock, { type: T }>)[];
+};
+
+/** The provider boundary's allowlist for the context: `toProviderContext` keeps no other key of it. */
+export const PROVIDER_CONTEXT_FIELDS = [
+	"systemPrompt",
+	"replaceSystemPromptPrefix",
+	"messages",
+	"tools",
+	"inactiveTools",
+] as const satisfies readonly (keyof Context)[];
+
+/**
+ * The provider boundary's allowlist for a tool declaration (each of `tools` and `inactiveTools`): the {@link Tool} fields
+ * some builtin provider reads to declare a tool. `toProviderContext` builds each tool new from this list, so an agent
+ * tool's own fields (its label, load mode, summary, session, runner, an extension wrapper's inner tool, a field added
+ * later) never reach a provider. `lenientArgValidation` is the caller's choice of how to validate a call's arguments,
+ * which the agent loop reads; no provider reads it, so it stays out too. A field a provider starts to read goes here.
+ */
+export const PROVIDER_TOOL_FIELDS = [
+	"name",
+	"description",
+	"parameters",
+	"strict",
+	"deferLoading",
+	"customFormat",
+	"customWireName",
+	"native",
+	"examples",
+] as const satisfies readonly (keyof Tool)[];
+
+/** Set only by `toProviderContext` (a cast there): a value of a type that carries it came from the projection. */
+declare const kProviderShape: unique symbol;
+
+/** `M` as a provider receives it: its role's allowlisted fields (plus `Extra`), and the projection's brand. */
+type ProviderShaped<M extends Message, Extra extends keyof M = never> = Readonly<
+	Pick<M, Extract<(typeof PROVIDER_MESSAGE_FIELDS)[M["role"]][number], keyof M> | Extra>
+> & { readonly [kProviderShape]: true };
+
+/** A user message as a provider receives it. */
+export type ProviderUserMessage = ProviderShaped<UserMessage>;
+/** A developer message as a provider receives it. */
+export type ProviderDeveloperMessage = ProviderShaped<DeveloperMessage>;
+/** An assistant message as a provider receives it (never its `credentialId`; see `providerTurnCredentialId`). */
+export type ProviderAssistantMessage = ProviderShaped<AssistantMessage>;
+/** A tool result as a provider receives it (`details` whole for Cursor, else only a synthetic result's marker). */
+export type ProviderToolResultMessage = ProviderShaped<ToolResultMessage, "details">;
+
+/**
+ * A message as a provider receives it: built by `toProviderContext` from {@link PROVIDER_MESSAGE_FIELDS}. A plain
+ * {@link Message} is not one (it lacks the projection's brand), so a message cannot reach a provider without the
+ * projection.
+ *
+ * Limit: the brand stops an unprojected message or context, not an extra field. A spread that adds a field to a
+ * projected message (`{ ...providerContext, messages: [{ ...turn, ...extra }] }`) type-checks, because TypeScript
+ * checks no excess property that comes from a spread. The runtime projection at each provider entry is what removes
+ * such a field. The type names no local field on purpose: a deny-list there would have to grow with every new one.
+ */
+export type ProviderMessage =
+	| ProviderUserMessage
+	| ProviderDeveloperMessage
+	| ProviderAssistantMessage
+	| ProviderToolResultMessage;
+
+/**
+ * A {@link Context} as a provider receives it. Only `toProviderContext` makes one: an object literal, a `Context` cast
+ * with `as`, or a `Context` assigned to it does not type-check, and its `messages` are read-only, so no message can be
+ * pushed into it and it cannot be widened back to a mutable `Context`. Every builtin provider, custom api, the
+ * pi-native client and the converters remote compaction calls take this shape.
+ */
+export interface ProviderContext extends Omit<Context, "messages"> {
+	readonly messages: readonly ProviderMessage[];
+	readonly [kProviderShape]: true;
 }
 
 export type AssistantMessageEvent =

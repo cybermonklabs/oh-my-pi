@@ -4,6 +4,7 @@ import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { calculateContextTokens, resolveThresholdTokens } from "@oh-my-pi/pi-agent-core/compaction";
 import { buildOpenAiNativeHistory } from "@oh-my-pi/pi-agent-core/compaction/openai";
 import type { AssistantMessage, Model, OpenAIResponsesHistoryPayload } from "@oh-my-pi/pi-ai";
+import { toProviderContext } from "@oh-my-pi/pi-ai";
 import { convertAnthropicMessages } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { createMockModel, type MockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
@@ -844,7 +845,12 @@ describe("AgentSession advisor context maintenance", () => {
 		await session.prompt("attempt maintenance with no native credentials");
 
 		expect(advisor.state.messages.slice(0, previousMessages.length)).toEqual(previousMessages);
-		const wire = JSON.stringify(buildOpenAiNativeHistory(advisorMock.calls[0].context.messages, nativeModel));
+		const wire = JSON.stringify(
+			buildOpenAiNativeHistory(
+				toProviderContext({ messages: advisorMock.calls[0].context.messages }, nativeModel).messages,
+				nativeModel,
+			),
+		);
 		expect(wire.match(/native-retained-decision/g)).toHaveLength(1);
 		expect(wire.match(/advisor-native-state/g)).toHaveLength(1);
 		expect(compactSpy).not.toHaveBeenCalled();

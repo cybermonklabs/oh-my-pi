@@ -4,6 +4,7 @@
 // google: await the hook and use its non-undefined return as the request body.
 import { describe, expect, it, vi } from "bun:test";
 import { type BedrockOptions, streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -75,7 +76,7 @@ async function captureSentBody(
 		);
 	}) as unknown as typeof fetch;
 
-	const stream = streamBedrock(target, targetContext, {
+	const stream = streamBedrock(target, toProviderContext(targetContext, target), {
 		...options,
 		bearerToken: "test-token",
 		fetch: fetchMock,

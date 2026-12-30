@@ -3,6 +3,7 @@ import {
 	isOpenAICompletionsProgressChunk,
 	streamOpenAICompletions,
 } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -411,12 +412,16 @@ describe("provider integration", () => {
 				createKeepaliveOnlyCompletionsResponse(openAICompletionsModel.id, getRequestSignal(input, init)),
 			);
 
-		const result = await streamOpenAICompletions(openAICompletionsModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: fetchMock,
-			streamFirstEventTimeoutMs: 1_000,
-			streamIdleTimeoutMs: 20,
-		}).result();
+		const result = await streamOpenAICompletions(
+			openAICompletionsModel,
+			toProviderContext(baseContext(), openAICompletionsModel),
+			{
+				apiKey: "test-key",
+				fetch: fetchMock,
+				streamFirstEventTimeoutMs: 1_000,
+				streamIdleTimeoutMs: 20,
+			},
+		).result();
 
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toBe("OpenAI completions stream stalled while waiting for the next event");

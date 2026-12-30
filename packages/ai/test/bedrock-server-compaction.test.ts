@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "bun:test";
 import { streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
-import { completeSimple } from "@oh-my-pi/pi-ai/stream";
+import { completeSimple, toProviderContext } from "@oh-my-pi/pi-ai/stream";
 
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -597,7 +597,7 @@ describe("Bedrock native compaction transport", () => {
 
 		for (const entry of cases) {
 			const { fetch, requests } = captureFetch(eventStreamResponse);
-			await streamBedrock(entry.model, BEDROCK_TEST_CONTEXT, {
+			await streamBedrock(entry.model, toProviderContext(BEDROCK_TEST_CONTEXT, entry.model), {
 				bearerToken: "bedrock-test-token",
 				...entry.options,
 				fetch,
@@ -612,7 +612,7 @@ describe("Bedrock native compaction transport", () => {
 
 	it("replays signed state natively on later Bedrock compactions and keeps ordinary Converse summaries textual", async () => {
 		const producer = compactionModel();
-		const produced = await streamBedrock(producer, BEDROCK_TEST_CONTEXT, {
+		const produced = await streamBedrock(producer, toProviderContext(BEDROCK_TEST_CONTEXT, producer), {
 			bearerToken: "bedrock-test-token",
 			anthropicCompaction: {},
 			fetch: captureFetch(compactionEventStreamResponse).fetch,
@@ -632,7 +632,7 @@ describe("Bedrock native compaction transport", () => {
 		};
 
 		const sameModel = captureFetch(compactionEventStreamResponse);
-		await streamBedrock(producer, context, {
+		await streamBedrock(producer, toProviderContext(context, producer), {
 			bearerToken: "bedrock-test-token",
 			anthropicCompaction: {},
 			fetch: sameModel.fetch,
@@ -667,7 +667,7 @@ describe("Bedrock native compaction transport", () => {
 			compat: { supportsServerCompaction: true },
 		});
 		const crossModel = captureFetch(compactionEventStreamResponse);
-		await streamBedrock(otherModel, context, {
+		await streamBedrock(otherModel, toProviderContext(context, otherModel), {
 			bearerToken: "bedrock-test-token",
 			anthropicCompaction: {},
 			fetch: crossModel.fetch,
@@ -675,7 +675,7 @@ describe("Bedrock native compaction transport", () => {
 		expect(JSON.stringify(crossModel.requests[0]?.body.messages)).toContain("opaque-bedrock-signature");
 
 		const portable = captureFetch(eventStreamResponse);
-		await streamBedrock(producer, context, {
+		await streamBedrock(producer, toProviderContext(context, producer), {
 			bearerToken: "bedrock-test-token",
 			fetch: portable.fetch,
 		}).result();
@@ -690,7 +690,8 @@ describe("Bedrock native compaction transport", () => {
 
 	it("preserves InvokeModelWithResponseStream HTTP failure status and caller cancellation", async () => {
 		const failed = captureFetch(() => new Response("Access denied", { status: 403 }));
-		const failure = await streamBedrock(compactionModel(), BEDROCK_TEST_CONTEXT, {
+		const requestModel = compactionModel();
+		const failure = await streamBedrock(requestModel, toProviderContext(BEDROCK_TEST_CONTEXT, requestModel), {
 			bearerToken: "bedrock-test-token",
 			anthropicCompaction: {},
 			fetch: failed.fetch,
@@ -700,7 +701,8 @@ describe("Bedrock native compaction transport", () => {
 		expect(failed.requests[0]?.url).toEndWith("/invoke-with-response-stream");
 		const signed = captureFetch(compactionEventStreamResponse);
 		await withSkippedBedrockAuth(async () => {
-			await streamBedrock(compactionModel(), BEDROCK_TEST_CONTEXT, {
+			const requestModel = compactionModel();
+			await streamBedrock(requestModel, toProviderContext(BEDROCK_TEST_CONTEXT, requestModel), {
 				anthropicCompaction: {},
 				fetch: signed.fetch,
 			}).result();
@@ -710,7 +712,8 @@ describe("Bedrock native compaction transport", () => {
 
 		const controller = new AbortController();
 		const { fetch, requestSignal } = fetchWaitingForAbort();
-		const pending = streamBedrock(compactionModel(), BEDROCK_TEST_CONTEXT, {
+		const requestModel2 = compactionModel();
+		const pending = streamBedrock(requestModel2, toProviderContext(BEDROCK_TEST_CONTEXT, requestModel2), {
 			bearerToken: "bedrock-test-token",
 			anthropicCompaction: {},
 			fetch,
@@ -728,7 +731,8 @@ describe("Bedrock native compaction transport", () => {
 			const { fetch, requests } = captureFetch(() =>
 				eventStreamResponseFromFrames([bedrockStreamExceptionFrame(exceptionType, `Bedrock ${exceptionType}`)]),
 			);
-			const result = await streamBedrock(compactionModel(), BEDROCK_TEST_CONTEXT, {
+			const requestModel = compactionModel();
+			const result = await streamBedrock(requestModel, toProviderContext(BEDROCK_TEST_CONTEXT, requestModel), {
 				bearerToken: "bedrock-test-token",
 				anthropicCompaction: {},
 				fetch,
@@ -742,7 +746,8 @@ describe("Bedrock native compaction transport", () => {
 
 	it("rejects a finite native stream that ends without message_stop", async () => {
 		const { fetch, requests } = captureFetch(() => compactionEventStreamResponse(compactionResponse, false));
-		const result = await streamBedrock(compactionModel(), BEDROCK_TEST_CONTEXT, {
+		const requestModel = compactionModel();
+		const result = await streamBedrock(requestModel, toProviderContext(BEDROCK_TEST_CONTEXT, requestModel), {
 			bearerToken: "bedrock-test-token",
 			anthropicCompaction: {},
 			fetch,
@@ -755,7 +760,8 @@ describe("Bedrock native compaction transport", () => {
 		const completedBody = openEventStreamResponse(
 			compactionEvents(compactionResponse).map(bedrockAnthropicChunkEvent),
 		);
-		const completed = streamBedrock(compactionModel(), BEDROCK_TEST_CONTEXT, {
+		const requestModel = compactionModel();
+		const completed = streamBedrock(requestModel, toProviderContext(BEDROCK_TEST_CONTEXT, requestModel), {
 			bearerToken: "bedrock-test-token",
 			anthropicCompaction: {},
 			streamFirstEventTimeoutMs: 0,
@@ -770,7 +776,8 @@ describe("Bedrock native compaction transport", () => {
 			bedrockStreamExceptionFrame("throttlingException", "temporarily unavailable"),
 		]);
 		const failedRequest = captureFetch(() => failedBody.response);
-		const failed = streamBedrock(compactionModel(), BEDROCK_TEST_CONTEXT, {
+		const requestModel2 = compactionModel();
+		const failed = streamBedrock(requestModel2, toProviderContext(BEDROCK_TEST_CONTEXT, requestModel2), {
 			bearerToken: "bedrock-test-token",
 			anthropicCompaction: {},
 			streamFirstEventTimeoutMs: 0,
@@ -874,7 +881,8 @@ describe("Bedrock native compaction transport", () => {
 				async () => {
 					const timeoutMs = 20;
 					const stalled = fetchWithStalledHttpErrorBody();
-					const pending = streamBedrock(compactionModel(), BEDROCK_TEST_CONTEXT, {
+					const requestModel = compactionModel();
+					const pending = streamBedrock(requestModel, toProviderContext(BEDROCK_TEST_CONTEXT, requestModel), {
 						bearerToken: "bedrock-test-token",
 						anthropicCompaction: {},
 						fetch: stalled.fetch,
@@ -915,7 +923,7 @@ describe("Bedrock native compaction transport", () => {
 						timeoutMs: number,
 					): Promise<void> => {
 						const { fetch, requestSignal } = fetchWaitingForAbort();
-						const pending = streamBedrock(model, BEDROCK_TEST_CONTEXT, {
+						const pending = streamBedrock(model, toProviderContext(BEDROCK_TEST_CONTEXT, model), {
 							bearerToken: "bedrock-test-token",
 							anthropicCompaction: {},
 							fetch,
@@ -933,7 +941,7 @@ describe("Bedrock native compaction transport", () => {
 					// Ordinary Converse turns keep the global pre-header default, not the model idle window.
 					{
 						const { fetch, requestSignal } = fetchWaitingForAbort();
-						const pending = streamBedrock(model, BEDROCK_TEST_CONTEXT, {
+						const pending = streamBedrock(model, toProviderContext(BEDROCK_TEST_CONTEXT, model), {
 							bearerToken: "bedrock-test-token",
 							fetch,
 						});
@@ -950,7 +958,7 @@ describe("Bedrock native compaction transport", () => {
 
 						const controller = new AbortController();
 						const { fetch, requestSignal } = fetchWaitingForAbort();
-						const pending = streamBedrock(model, BEDROCK_TEST_CONTEXT, {
+						const pending = streamBedrock(model, toProviderContext(BEDROCK_TEST_CONTEXT, model), {
 							bearerToken: "bedrock-test-token",
 							anthropicCompaction: {},
 							fetch,
@@ -981,7 +989,8 @@ describe("Bedrock native compaction transport", () => {
 				},
 				async () => {
 					const firstEvent = fetchWithStalledEventStream();
-					const firstPending = streamBedrock(compactionModel(), BEDROCK_TEST_CONTEXT, {
+					const requestModel = compactionModel();
+					const firstPending = streamBedrock(requestModel, toProviderContext(BEDROCK_TEST_CONTEXT, requestModel), {
 						bearerToken: "bedrock-test-token",
 						anthropicCompaction: {},
 						fetch: firstEvent.fetch,
@@ -999,13 +1008,18 @@ describe("Bedrock native compaction transport", () => {
 					const idle = fetchWithStalledEventStream([
 						bedrockAnthropicChunkEvent(compactionEvents(compactionResponse)[0]!),
 					]);
-					const idlePending = streamBedrock(compactionModel(), BEDROCK_TEST_CONTEXT, {
-						bearerToken: "bedrock-test-token",
-						anthropicCompaction: {},
-						fetch: idle.fetch,
-						streamFirstEventTimeoutMs: 0,
-						streamIdleTimeoutMs: 20,
-					});
+					const requestModel2 = compactionModel();
+					const idlePending = streamBedrock(
+						requestModel2,
+						toProviderContext(BEDROCK_TEST_CONTEXT, requestModel2),
+						{
+							bearerToken: "bedrock-test-token",
+							anthropicCompaction: {},
+							fetch: idle.fetch,
+							streamFirstEventTimeoutMs: 0,
+							streamIdleTimeoutMs: 20,
+						},
+					);
 					const idleSignal = await idle.requestSignal;
 					await idle.idleRead;
 					vi.advanceTimersByTime(19);
@@ -1023,7 +1037,8 @@ describe("Bedrock native compaction transport", () => {
 	it("keeps caller cancellation active while a native EventStream read is stalled", async () => {
 		const controller = new AbortController();
 		const { fetch, requestSignal, bodyRead } = fetchWithStalledEventStream();
-		const pending = streamBedrock(compactionModel(), BEDROCK_TEST_CONTEXT, {
+		const requestModel = compactionModel();
+		const pending = streamBedrock(requestModel, toProviderContext(BEDROCK_TEST_CONTEXT, requestModel), {
 			bearerToken: "bedrock-test-token",
 			anthropicCompaction: {},
 			fetch,
@@ -1041,7 +1056,8 @@ describe("Bedrock native compaction transport", () => {
 		vi.useFakeTimers();
 		try {
 			const { fetch, requestSignal, bodyRead, resume } = fetchWithPausedEventStream();
-			const pending = streamBedrock(compactionModel(), BEDROCK_TEST_CONTEXT, {
+			const requestModel = compactionModel();
+			const pending = streamBedrock(requestModel, toProviderContext(BEDROCK_TEST_CONTEXT, requestModel), {
 				bearerToken: "bedrock-test-token",
 				fetch,
 				streamFirstEventTimeoutMs: 20,

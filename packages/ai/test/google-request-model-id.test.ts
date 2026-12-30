@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Api, AssistantMessageEvent, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
@@ -44,7 +45,11 @@ async function requestedUrl(requestModelId: string | undefined): Promise<string[
 		...(requestModelId ? { requestModelId } : {}),
 	});
 	const events: AssistantMessageEvent[] = [];
-	for await (const event of streamGoogle(model, context, { apiKey: "k", fetch })) events.push(event);
+	for await (const event of streamGoogle(model, toProviderContext(context, model), {
+		apiKey: "k",
+		fetch,
+	}))
+		events.push(event);
 	return urls;
 }
 

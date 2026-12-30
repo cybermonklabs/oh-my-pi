@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { AnthropicApiRequest, AnthropicMessages } from "@oh-my-pi/pi-ai/providers/anthropic-client";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, Message, Model, ProviderSessionState } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -131,7 +132,10 @@ describe("anthropic drop_block replay after reported thinking drops", () => {
 			const dropWarnings = () => warn.mock.calls.filter(([message]) => message === dropWarning);
 
 			const run = async () => {
-				const stream = streamAnthropic(model, context, { apiKey: "sk-ant-test", providerSessionState });
+				const stream = streamAnthropic(model, toProviderContext(context, model), {
+					apiKey: "sk-ant-test",
+					providerSessionState,
+				});
 				for await (const _ of stream) {
 					/* drain */
 				}

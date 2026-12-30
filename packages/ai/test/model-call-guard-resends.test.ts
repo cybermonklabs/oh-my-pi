@@ -5,6 +5,7 @@ import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
 import { streamGoogleGeminiCli } from "@oh-my-pi/pi-ai/providers/google-gemini-cli";
 import { streamGoogleVertex } from "@oh-my-pi/pi-ai/providers/google-vertex";
 import { streamOllama } from "@oh-my-pi/pi-ai/providers/ollama";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Api, AssistantMessage, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -76,7 +77,11 @@ describe("Bedrock: each fetchWithRetry attempt reads the model-call guards", () 
 					headers: { "content-type": "application/vnd.amazon.eventstream" },
 				});
 			}) as unknown as FetchImpl;
-			return streamBedrock(model, context, { bearerToken: "test-token", fetch, maxTokens: 16 }).result();
+			return streamBedrock(model, toProviderContext(context, model), {
+				bearerToken: "test-token",
+				fetch,
+				maxTokens: 16,
+			}).result();
 		});
 
 		expect(requests).toBe(expectedRequests);
@@ -112,7 +117,7 @@ describe("Ollama: each fetchWithRetry attempt reads the model-call guards", () =
 					{ status: 200 },
 				);
 			}) as unknown as FetchImpl;
-			return streamOllama(model, context, {
+			return streamOllama(model, toProviderContext(context, model), {
 				apiKey: "not-a-secret",
 				fetch,
 				providerRetryWait: async () => {},
@@ -164,7 +169,7 @@ describe("Gemini CLI: each endpoint attempt reads the model-call guards", () => 
 				})}\n\n`;
 				return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
 			};
-			return streamGoogleGeminiCli(model, context, {
+			return streamGoogleGeminiCli(model, toProviderContext(context, model), {
 				apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 				antigravityEndpointMode: "auto",
 				fetch,
@@ -198,7 +203,7 @@ describe("Gemini CLI: each endpoint attempt reads the model-call guards", () => 
 				Object.defineProperty(response, "url", { value: url });
 				return response;
 			};
-			return streamGoogleGeminiCli(model, context, {
+			return streamGoogleGeminiCli(model, toProviderContext(context, model), {
 				apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 				antigravityEndpointMode: "production",
 				fetch,
@@ -252,7 +257,7 @@ describe("Google (public API and Vertex): each send reads the model-call guards"
 				})}\n\n`;
 				return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
 			};
-			return streamGoogle(model, context, { apiKey: "k", fetch }).result();
+			return streamGoogle(model, toProviderContext(context, model), { apiKey: "k", fetch }).result();
 		});
 
 		expect(requests).toBe(expectedRequests);
@@ -308,7 +313,10 @@ describe("Google (public API and Vertex): each send reads the model-call guards"
 					})}\n\n`;
 					return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
 				};
-				return streamGoogleVertex(vertexModel, context, { apiKey: "not-a-secret", fetch }).result();
+				return streamGoogleVertex(vertexModel, toProviderContext(context, vertexModel), {
+					apiKey: "not-a-secret",
+					fetch,
+				}).result();
 			});
 
 			expect(hosts).toHaveLength(expectedRequests);
@@ -344,7 +352,10 @@ describe("Google (public API and Vertex): each send reads the model-call guards"
 					})}\n\n`;
 					return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
 				};
-				return streamGoogleVertex(vertexModel, context, { apiKey: "not-a-secret", fetch }).result();
+				return streamGoogleVertex(vertexModel, toProviderContext(context, vertexModel), {
+					apiKey: "not-a-secret",
+					fetch,
+				}).result();
 			});
 
 			expect(hosts).toHaveLength(expectedRequests);

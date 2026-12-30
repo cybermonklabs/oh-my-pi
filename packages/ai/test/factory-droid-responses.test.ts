@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { streamFactoryDroid } from "../src/providers/factory-droid";
+import { toProviderContext } from "../src/stream";
 import type { Context, Tool, ToolResultMessage } from "../src/types";
 import { type CapturedRequest, captureFetch, factoryModel, responsesChunks, workosJwt } from "./helpers/factory-droid";
 
@@ -29,7 +30,8 @@ function context() {
 
 async function capture(id: string, options: Parameters<typeof streamFactoryDroid>[2] = {}, upstream?: string) {
 	const captured: CapturedRequest[] = [];
-	await streamFactoryDroid(factoryModel(id, upstream ? [upstream] : undefined), context(), {
+	const requestModel = factoryModel(id, upstream ? [upstream] : undefined);
+	await streamFactoryDroid(requestModel, toProviderContext(context(), requestModel), {
 		apiKey: WORKOS_TOKEN_WITH_USER,
 		fetch: captureFetch(captured, responsesChunks("GPT_OK")),
 		sessionId: "sess-1",
@@ -138,7 +140,7 @@ describe("Factory Droid Muse Spark 1.3 on Vertex Responses", () => {
 		const model = factoryModel("muse-spark-1.3");
 		const options = { apiKey: WORKOS_TOKEN_WITH_USER, sessionId: "sess-1", reasoning: Effort.High };
 		const captured: CapturedRequest[] = [];
-		const first = await streamFactoryDroid(model, context(), {
+		const first = await streamFactoryDroid(model, toProviderContext(context(), model), {
 			...options,
 			fetch: captureFetch(captured, reasoningToolCallChunks()),
 		}).result();
@@ -155,7 +157,7 @@ describe("Factory Droid Muse Spark 1.3 on Vertex Responses", () => {
 			timestamp: 3,
 		};
 		const followUp: Context = { ...context(), messages: [...context().messages, first, result] };
-		await streamFactoryDroid(model, followUp, {
+		await streamFactoryDroid(model, toProviderContext(followUp, model), {
 			...options,
 			fetch: captureFetch(captured, responsesChunks("SUM=1729")),
 		}).result();

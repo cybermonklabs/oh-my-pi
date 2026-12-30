@@ -29,6 +29,7 @@ import type {
 	Model,
 	ToolResultMessage,
 } from "@oh-my-pi/pi-ai";
+import { toProviderContext } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
@@ -7994,10 +7995,14 @@ describe("agentLoop passive additionalContext", () => {
 				{ model, convertToLlm: identityConverter },
 				undefined,
 				(streamModel, context, options) =>
-					streamOpenAIResponses(streamModel as Model<"openai-responses">, context, {
-						...options,
-						apiKey: "test-key",
-					}),
+					streamOpenAIResponses(
+						streamModel as Model<"openai-responses">,
+						toProviderContext(context, streamModel as Model<"openai-responses">),
+						{
+							...options,
+							apiKey: "test-key",
+						},
+					),
 			).result();
 			return { requests, messages };
 		} finally {

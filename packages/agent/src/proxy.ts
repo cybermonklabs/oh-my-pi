@@ -10,9 +10,11 @@ import {
 	type FetchImpl,
 	type ImageContent,
 	type Model,
+	type ProviderContext,
 	type SimpleStreamOptions,
 	type StopReason,
 	type ToolCall,
+	toProviderContext,
 } from "@oh-my-pi/pi-ai";
 import { clearErrorText } from "@oh-my-pi/pi-ai/error/error-text";
 import {
@@ -101,9 +103,19 @@ export interface ProxyStreamOptions extends SimpleStreamOptions {
  *     }),
  * });
  * ```
+ *
+ * Like `streamSimple`, it sends the provider-only shape of `context` (`toProviderContext`), built when it is called:
+ * no local message field (`turnId`, a held call's mark, `completedAt`), no field omp records on a content block (a tool
+ * call's traced `intent`) and no context key outside the allowlist reaches the proxy server. No projected message
+ * carries this process's credential row ids (`credentialId`), so they stay here too.
  */
-export function streamProxy(model: Model, context: Context, options: ProxyStreamOptions): ProxyMessageEventStream {
+export function streamProxy(
+	model: Model,
+	context: Context | ProviderContext,
+	options: ProxyStreamOptions,
+): ProxyMessageEventStream {
 	const stream = new ProxyMessageEventStream();
+	const wireContext = toProviderContext(context, model);
 
 	(async () => {
 		// Initialize the partial message that we'll build up from events
@@ -152,7 +164,7 @@ export function streamProxy(model: Model, context: Context, options: ProxyStream
 				},
 				body: JSON.stringify({
 					model,
-					context,
+					context: wireContext,
 					options: {
 						temperature: options.temperature,
 						topP: options.topP,

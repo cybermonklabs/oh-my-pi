@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { clearCopilotIntegrationCache } from "@oh-my-pi/pi-ai/providers/github-copilot-headers";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 
@@ -72,7 +73,7 @@ describe("GitHub Copilot OpenAI transport base URL", () => {
 		});
 
 		const model = getBundledModel("github-copilot", "gpt-4o") as Model<"openai-completions">;
-		const result = await streamOpenAICompletions(model, testContext, {
+		const result = await streamOpenAICompletions(model, toProviderContext(testContext, model), {
 			apiKey: testToken,
 			fetch: fetchMock as unknown as typeof fetch,
 		}).result();
@@ -89,7 +90,7 @@ describe("GitHub Copilot OpenAI transport base URL", () => {
 		});
 
 		const model = getBundledModel("github-copilot", "gpt-4o") as Model<"openai-completions">;
-		const result = await streamOpenAICompletions(model, testContext, {
+		const result = await streamOpenAICompletions(model, toProviderContext(testContext, model), {
 			apiKey: testToken,
 			fetch: fetchMock as unknown as typeof fetch,
 			headers: { "Copilot-Integration-Id": "vscode-chat" },
@@ -111,7 +112,7 @@ describe("GitHub Copilot OpenAI transport base URL", () => {
 		});
 
 		const model = getBundledModel("github-copilot", "gpt-4o") as Model<"openai-completions">;
-		const result = await streamOpenAICompletions(model, testContext, {
+		const result = await streamOpenAICompletions(model, toProviderContext(testContext, model), {
 			apiKey: testToken,
 			fetch: fetchMock as unknown as typeof fetch,
 		}).result();
@@ -131,7 +132,7 @@ describe("GitHub Copilot OpenAI transport base URL", () => {
 		});
 
 		const model = getBundledModel("github-copilot", "gpt-5-mini") as Model<"openai-responses">;
-		const result = await streamOpenAIResponses(model, testContext, {
+		const result = await streamOpenAIResponses(model, toProviderContext(testContext, model), {
 			apiKey: testToken,
 			fetch: fetchMock as unknown as typeof fetch,
 		}).result();
@@ -150,7 +151,7 @@ describe("GitHub Copilot OpenAI transport base URL", () => {
 		);
 
 		const model = getBundledModel("github-copilot", "gpt-5.6-sol") as Model<"openai-responses">;
-		const result = await streamOpenAIResponses(model, testContext, {
+		const result = await streamOpenAIResponses(model, toProviderContext(testContext, model), {
 			apiKey: testToken,
 			fetch: fetchMock as unknown as typeof fetch,
 		}).result();
@@ -184,7 +185,7 @@ describe("GitHub Copilot OpenAI transport base URL", () => {
 		});
 
 		const model = getBundledModel("github-copilot", "gpt-4o") as Model<"openai-completions">;
-		const result = await streamOpenAICompletions(model, testContext, {
+		const result = await streamOpenAICompletions(model, toProviderContext(testContext, model), {
 			apiKey: testToken,
 			fetch: fetchMock as unknown as typeof fetch,
 		}).result();
@@ -213,7 +214,7 @@ describe("GitHub Copilot OpenAI transport base URL", () => {
 		);
 
 		const model = getBundledModel("github-copilot", "gpt-4o") as Model<"openai-completions">;
-		const result = await streamOpenAICompletions(model, testContext, {
+		const result = await streamOpenAICompletions(model, toProviderContext(testContext, model), {
 			apiKey: testToken,
 			fetch: fetchMock as unknown as typeof fetch,
 		}).result();
@@ -237,10 +238,10 @@ describe("GitHub Copilot OpenAI transport base URL", () => {
 		};
 
 		const copilotModel = getBundledModel("github-copilot", "gpt-5.4") as Model<"openai-responses">;
-		await streamOpenAIResponses(copilotModel, testContext, requestOptions).result();
+		await streamOpenAIResponses(copilotModel, toProviderContext(testContext, copilotModel), requestOptions).result();
 
 		const openAIModel = getBundledModel("openai", "gpt-5-mini") as Model<"openai-responses">;
-		await streamOpenAIResponses(openAIModel, testContext, requestOptions).result();
+		await streamOpenAIResponses(openAIModel, toProviderContext(testContext, openAIModel), requestOptions).result();
 
 		expect(requestedBodies).toHaveLength(2);
 		expect(requestedBodies[0]?.service_tier).toBeUndefined();
@@ -259,7 +260,7 @@ describe("GitHub Copilot OpenAI transport base URL", () => {
 		});
 
 		const model = getBundledModel("github-copilot", "gpt-4o") as Model<"openai-completions">;
-		const result = await streamOpenAICompletions(model, testContext, {
+		const result = await streamOpenAICompletions(model, toProviderContext(testContext, model), {
 			apiKey: enterpriseApiKey,
 			fetch: fetchMock as unknown as typeof fetch,
 		}).result();
@@ -282,7 +283,7 @@ describe("GitHub Copilot OpenAI transport base URL", () => {
 		});
 
 		const model = getBundledModel("github-copilot", "gpt-4o") as Model<"openai-completions">;
-		const result = await streamOpenAICompletions(model, testContext, {
+		const result = await streamOpenAICompletions(model, toProviderContext(testContext, model), {
 			apiKey: businessApiKey,
 			fetch: fetchMock as unknown as typeof fetch,
 		}).result();
@@ -303,7 +304,7 @@ describe("GitHub Copilot OpenAI transport base URL", () => {
 		});
 
 		const model = getBundledModel("github-copilot", "gpt-5-mini") as Model<"openai-responses">;
-		const result = await streamOpenAIResponses(model, testContext, {
+		const result = await streamOpenAIResponses(model, toProviderContext(testContext, model), {
 			apiKey: enterpriseApiKey,
 			fetch: fetchMock as unknown as typeof fetch,
 		}).result();
@@ -323,7 +324,7 @@ describe("GitHub Copilot OpenAI transport base URL", () => {
 		});
 
 		const model = getBundledModel("github-copilot", "gpt-5-mini") as Model<"openai-responses">;
-		const result = await streamOpenAIResponses(model, testContext, {
+		const result = await streamOpenAIResponses(model, toProviderContext(testContext, model), {
 			apiKey: businessApiKey,
 			fetch: fetchMock as unknown as typeof fetch,
 		}).result();
@@ -341,7 +342,7 @@ describe("GitHub Copilot OpenAI transport base URL", () => {
 		});
 
 		const model = getBundledModel("github-copilot", "gpt-4o") as Model<"openai-completions">;
-		const result = await streamOpenAICompletions(model, testContext, {
+		const result = await streamOpenAICompletions(model, toProviderContext(testContext, model), {
 			apiKey: testToken,
 			fetch: fetchMock as unknown as typeof fetch,
 			initiatorOverride: "agent",
@@ -359,7 +360,7 @@ describe("GitHub Copilot OpenAI transport base URL", () => {
 		});
 
 		const model = getBundledModel("github-copilot", "gpt-5-mini") as Model<"openai-responses">;
-		const result = await streamOpenAIResponses(model, testContext, {
+		const result = await streamOpenAIResponses(model, toProviderContext(testContext, model), {
 			apiKey: testToken,
 			fetch: fetchMock as unknown as typeof fetch,
 			initiatorOverride: "agent",
@@ -402,7 +403,7 @@ describe("GitHub Copilot working-identity cache across streams", () => {
 		});
 
 		const model = getBundledModel("github-copilot", "gpt-4o") as Model<"openai-completions">;
-		const first = await streamOpenAICompletions(model, testContext, {
+		const first = await streamOpenAICompletions(model, toProviderContext(testContext, model), {
 			apiKey: cacheApiKey,
 			fetch: fetchMock as unknown as typeof fetch,
 		}).result();
@@ -410,7 +411,7 @@ describe("GitHub Copilot working-identity cache across streams", () => {
 		expect(first.stopReason).toBe("stop");
 		expect(seenIntegrationIds).toEqual(["copilot-chat", "copilot-developer-cli"]);
 
-		const second = await streamOpenAICompletions(model, testContext, {
+		const second = await streamOpenAICompletions(model, toProviderContext(testContext, model), {
 			apiKey: cacheApiKey,
 			fetch: fetchMock as unknown as typeof fetch,
 		}).result();

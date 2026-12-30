@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
-import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { streamSimple, toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { type } from "@oh-my-pi/omptype";
@@ -33,7 +33,9 @@ describe("Bedrock Claude Haiku 5.5 thinking Off", () => {
 	it("sends disabled thinking without binding controls when no effort is requested", async () => {
 		const seen: BedrockCapture = {};
 		await withSkippedBedrockAuth(async () => {
-			await streamBedrock(HAIKU_55, BEDROCK_TEST_CONTEXT, { fetch: capturingBedrockFetch(seen) }).result();
+			await streamBedrock(HAIKU_55, toProviderContext(BEDROCK_TEST_CONTEXT, HAIKU_55), {
+				fetch: capturingBedrockFetch(seen),
+			}).result();
 		});
 		expect((seen.body as RequestBody).additionalModelRequestFields).toEqual(OFF);
 	});

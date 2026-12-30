@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "bun:test";
 import { streamAzureOpenAIResponses } from "@oh-my-pi/pi-ai/providers/azure-openai-responses";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
-import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { streamSimple, toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model, TextContent } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -335,7 +335,7 @@ describe("OpenAI-family first-event timeouts", () => {
 	it("surfaces the OpenAI responses first-event timeout message instead of a generic abort", async () => {
 		await expectFirstEventTimeout(
 			(streamFirstEventTimeoutMs, fetchMock) =>
-				streamOpenAIResponses(openAIResponsesModel, baseContext(), {
+				streamOpenAIResponses(openAIResponsesModel, toProviderContext(baseContext(), openAIResponsesModel), {
 					apiKey: "test-key",
 					streamFirstEventTimeoutMs,
 					fetch: fetchMock,
@@ -346,7 +346,7 @@ describe("OpenAI-family first-event timeouts", () => {
 	it("times out OpenAI responses before the stream opens and forwards the budget to the SDK request", async () => {
 		await expectRequestSetupTimeout(
 			(streamFirstEventTimeoutMs, fetchMock) =>
-				streamOpenAIResponses(openAIResponsesModel, baseContext(), {
+				streamOpenAIResponses(openAIResponsesModel, toProviderContext(baseContext(), openAIResponsesModel), {
 					apiKey: "test-key",
 					streamFirstEventTimeoutMs,
 					fetch: fetchMock,
@@ -367,10 +367,14 @@ describe("OpenAI-family first-event timeouts", () => {
 		});
 
 		try {
-			const result = await streamOpenAIResponses(openAIResponsesModel, baseContext(), {
-				apiKey: "test-key",
-				fetch: fetchMock,
-			}).result();
+			const result = await streamOpenAIResponses(
+				openAIResponsesModel,
+				toProviderContext(baseContext(), openAIResponsesModel),
+				{
+					apiKey: "test-key",
+					fetch: fetchMock,
+				},
+			).result();
 
 			expect(result.stopReason).toBe("stop");
 			expect(getFirstTextContent(result)).toMatchObject({ type: "text", text: "Hello delayed" });
@@ -429,11 +433,15 @@ describe("OpenAI-family first-event timeouts", () => {
 		});
 
 		try {
-			const result = await streamOpenAIResponses(openAIResponsesModel, baseContext(), {
-				apiKey: "test-key",
-				streamIdleTimeoutMs: 5_000,
-				fetch: fetchMock,
-			}).result();
+			const result = await streamOpenAIResponses(
+				openAIResponsesModel,
+				toProviderContext(baseContext(), openAIResponsesModel),
+				{
+					apiKey: "test-key",
+					streamIdleTimeoutMs: 5_000,
+					fetch: fetchMock,
+				},
+			).result();
 
 			expect(result.stopReason).toBe("stop");
 			expect(getFirstTextContent(result)).toMatchObject({ type: "text", text: "Hello delayed" });
@@ -456,12 +464,16 @@ describe("OpenAI-family first-event timeouts", () => {
 		const fetchMock: FetchImpl = (input: string | URL | Request, init?: RequestInit) =>
 			Promise.resolve(createNoProgressOpenAIResponsesStream(getRequestSignal(input, init)));
 
-		const result = await streamOpenAIResponses(openAIResponsesModel, baseContext(), {
-			apiKey: "test-key",
-			streamFirstEventTimeoutMs: 1_000,
-			streamIdleTimeoutMs: 20,
-			fetch: fetchMock,
-		}).result();
+		const result = await streamOpenAIResponses(
+			openAIResponsesModel,
+			toProviderContext(baseContext(), openAIResponsesModel),
+			{
+				apiKey: "test-key",
+				streamFirstEventTimeoutMs: 1_000,
+				streamIdleTimeoutMs: 20,
+				fetch: fetchMock,
+			},
+		).result();
 
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toBe("OpenAI responses stream stalled while waiting for the next event");
@@ -490,7 +502,7 @@ describe("OpenAI-family first-event timeouts", () => {
 	it("surfaces the OpenAI completions first-event timeout message", async () => {
 		await expectFirstEventTimeout(
 			(streamFirstEventTimeoutMs, fetchMock) =>
-				streamOpenAICompletions(openAICompletionsModel, baseContext(), {
+				streamOpenAICompletions(openAICompletionsModel, toProviderContext(baseContext(), openAICompletionsModel), {
 					apiKey: "test-key",
 					streamFirstEventTimeoutMs,
 					fetch: fetchMock,
@@ -501,7 +513,7 @@ describe("OpenAI-family first-event timeouts", () => {
 	it("times out OpenAI completions before the stream opens and forwards the budget to the SDK request", async () => {
 		await expectRequestSetupTimeout(
 			(streamFirstEventTimeoutMs, fetchMock) =>
-				streamOpenAICompletions(openAICompletionsModel, baseContext(), {
+				streamOpenAICompletions(openAICompletionsModel, toProviderContext(baseContext(), openAICompletionsModel), {
 					apiKey: "test-key",
 					streamFirstEventTimeoutMs,
 					fetch: fetchMock,
@@ -519,11 +531,15 @@ describe("OpenAI-family first-event timeouts", () => {
 					cancelled = true;
 				}),
 			);
-		const result = await streamOpenAICompletions(openAICompletionsModel, baseContext(), {
-			apiKey: "test-key",
-			streamFirstEventTimeoutMs: 20,
-			fetch: fetchMock,
-		}).result();
+		const result = await streamOpenAICompletions(
+			openAICompletionsModel,
+			toProviderContext(baseContext(), openAICompletionsModel),
+			{
+				apiKey: "test-key",
+				streamFirstEventTimeoutMs: 20,
+				fetch: fetchMock,
+			},
+		).result();
 
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toBe("OpenAI completions stream timed out while waiting for the first event");
@@ -532,26 +548,34 @@ describe("OpenAI-family first-event timeouts", () => {
 	it("surfaces the Azure OpenAI responses first-event timeout message", async () => {
 		await expectFirstEventTimeout(
 			(streamFirstEventTimeoutMs, fetchMock) =>
-				streamAzureOpenAIResponses(azureOpenAIResponsesModel, baseContext(), {
-					apiKey: "test-key",
-					azureBaseUrl: azureOpenAIResponsesModel.baseUrl,
-					azureApiVersion: "v1",
-					streamFirstEventTimeoutMs,
-					fetch: fetchMock,
-				}).result(),
+				streamAzureOpenAIResponses(
+					azureOpenAIResponsesModel,
+					toProviderContext(baseContext(), azureOpenAIResponsesModel),
+					{
+						apiKey: "test-key",
+						azureBaseUrl: azureOpenAIResponsesModel.baseUrl,
+						azureApiVersion: "v1",
+						streamFirstEventTimeoutMs,
+						fetch: fetchMock,
+					},
+				).result(),
 			"Azure OpenAI responses stream timed out while waiting for the first event",
 		);
 	});
 	it("times out Azure OpenAI responses before the stream opens and forwards the budget to the SDK request", async () => {
 		await expectRequestSetupTimeout(
 			(streamFirstEventTimeoutMs, fetchMock) =>
-				streamAzureOpenAIResponses(azureOpenAIResponsesModel, baseContext(), {
-					apiKey: "test-key",
-					azureBaseUrl: azureOpenAIResponsesModel.baseUrl,
-					azureApiVersion: "v1",
-					streamFirstEventTimeoutMs,
-					fetch: fetchMock,
-				}).result(),
+				streamAzureOpenAIResponses(
+					azureOpenAIResponsesModel,
+					toProviderContext(baseContext(), azureOpenAIResponsesModel),
+					{
+						apiKey: "test-key",
+						azureBaseUrl: azureOpenAIResponsesModel.baseUrl,
+						azureApiVersion: "v1",
+						streamFirstEventTimeoutMs,
+						fetch: fetchMock,
+					},
+				).result(),
 			"Azure OpenAI responses stream timed out while waiting for the first event",
 			createOpenAIResponsesSuccessResponse,
 		);
@@ -562,15 +586,19 @@ describe("OpenAI-family first-event timeouts", () => {
 			Promise.resolve(createNoProgressOpenAIResponsesStream(getRequestSignal(input, init)));
 
 		// The stall is retryable, so the retry stalls too; skip the real backoff between attempts.
-		const result = await streamAzureOpenAIResponses(azureOpenAIResponsesModel, baseContext(), {
-			apiKey: "test-key",
-			azureBaseUrl: azureOpenAIResponsesModel.baseUrl,
-			azureApiVersion: "v1",
-			streamFirstEventTimeoutMs: 1_000,
-			streamIdleTimeoutMs: 20,
-			fetch: fetchMock,
-			providerRetryWait: async () => {},
-		}).result();
+		const result = await streamAzureOpenAIResponses(
+			azureOpenAIResponsesModel,
+			toProviderContext(baseContext(), azureOpenAIResponsesModel),
+			{
+				apiKey: "test-key",
+				azureBaseUrl: azureOpenAIResponsesModel.baseUrl,
+				azureApiVersion: "v1",
+				streamFirstEventTimeoutMs: 1_000,
+				streamIdleTimeoutMs: 20,
+				fetch: fetchMock,
+				providerRetryWait: async () => {},
+			},
+		).result();
 
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toBe("Azure OpenAI responses stream stalled while waiting for the next event");
@@ -579,7 +607,7 @@ describe("OpenAI-family first-event timeouts", () => {
 	it("keeps caller aborts as aborted for OpenAI responses", async () => {
 		await expectCallerAbort(
 			(signal, streamFirstEventTimeoutMs, fetchMock) =>
-				streamOpenAIResponses(openAIResponsesModel, baseContext(), {
+				streamOpenAIResponses(openAIResponsesModel, toProviderContext(baseContext(), openAIResponsesModel), {
 					apiKey: "test-key",
 					signal,
 					streamFirstEventTimeoutMs,
@@ -592,7 +620,7 @@ describe("OpenAI-family first-event timeouts", () => {
 	it("keeps caller aborts as aborted for OpenAI completions", async () => {
 		await expectCallerAbort(
 			(signal, streamFirstEventTimeoutMs, fetchMock) =>
-				streamOpenAICompletions(openAICompletionsModel, baseContext(), {
+				streamOpenAICompletions(openAICompletionsModel, toProviderContext(baseContext(), openAICompletionsModel), {
 					apiKey: "test-key",
 					signal,
 					streamFirstEventTimeoutMs,
@@ -605,14 +633,18 @@ describe("OpenAI-family first-event timeouts", () => {
 	it("keeps caller aborts as aborted for Azure OpenAI responses", async () => {
 		await expectCallerAbort(
 			(signal, streamFirstEventTimeoutMs, fetchMock) =>
-				streamAzureOpenAIResponses(azureOpenAIResponsesModel, baseContext(), {
-					apiKey: "test-key",
-					azureBaseUrl: azureOpenAIResponsesModel.baseUrl,
-					azureApiVersion: "v1",
-					signal,
-					streamFirstEventTimeoutMs,
-					fetch: fetchMock,
-				}).result(),
+				streamAzureOpenAIResponses(
+					azureOpenAIResponsesModel,
+					toProviderContext(baseContext(), azureOpenAIResponsesModel),
+					{
+						apiKey: "test-key",
+						azureBaseUrl: azureOpenAIResponsesModel.baseUrl,
+						azureApiVersion: "v1",
+						signal,
+						streamFirstEventTimeoutMs,
+						fetch: fetchMock,
+					},
+				).result(),
 			"Azure OpenAI responses stream timed out while waiting for the first event",
 		);
 	});
@@ -620,7 +652,7 @@ describe("OpenAI-family first-event timeouts", () => {
 	it("does not arm the first-event watchdog before OpenAI responses stream setup finishes", async () => {
 		await expectDelayedRequestSetupSucceeds(
 			(streamFirstEventTimeoutMs, fetchMock) =>
-				streamOpenAIResponses(openAIResponsesModel, baseContext(), {
+				streamOpenAIResponses(openAIResponsesModel, toProviderContext(baseContext(), openAIResponsesModel), {
 					apiKey: "test-key",
 					streamFirstEventTimeoutMs,
 					fetch: fetchMock,
@@ -632,7 +664,7 @@ describe("OpenAI-family first-event timeouts", () => {
 	it("does not arm the first-event watchdog before OpenAI completions stream setup finishes", async () => {
 		await expectDelayedRequestSetupSucceeds(
 			(streamFirstEventTimeoutMs, fetchMock) =>
-				streamOpenAICompletions(openAICompletionsModel, baseContext(), {
+				streamOpenAICompletions(openAICompletionsModel, toProviderContext(baseContext(), openAICompletionsModel), {
 					apiKey: "test-key",
 					streamFirstEventTimeoutMs,
 					fetch: fetchMock,
@@ -650,15 +682,19 @@ describe("OpenAI-family first-event timeouts", () => {
 			releaseHook = gate.resolve;
 			const fetchMock: FetchImpl = () =>
 				Promise.resolve(createOpenAICompletionsSuccessResponse(openAICompletionsModel.id));
-			const resultPromise = streamOpenAICompletions(openAICompletionsModel, baseContext(), {
-				apiKey: "test-key",
-				streamFirstEventTimeoutMs: 20,
-				fetch: fetchMock,
-				onResponse: async () => {
-					hookEntered.resolve();
-					await gate.promise;
+			const resultPromise = streamOpenAICompletions(
+				openAICompletionsModel,
+				toProviderContext(baseContext(), openAICompletionsModel),
+				{
+					apiKey: "test-key",
+					streamFirstEventTimeoutMs: 20,
+					fetch: fetchMock,
+					onResponse: async () => {
+						hookEntered.resolve();
+						await gate.promise;
+					},
 				},
-			}).result();
+			).result();
 
 			await hookEntered.promise;
 			for (let i = 0; i < 10; i++) await Promise.resolve();
@@ -679,13 +715,17 @@ describe("OpenAI-family first-event timeouts", () => {
 	it("does not arm the first-event watchdog before Azure OpenAI responses setup finishes", async () => {
 		await expectDelayedRequestSetupSucceeds(
 			(streamFirstEventTimeoutMs, fetchMock) =>
-				streamAzureOpenAIResponses(azureOpenAIResponsesModel, baseContext(), {
-					apiKey: "test-key",
-					azureBaseUrl: azureOpenAIResponsesModel.baseUrl,
-					azureApiVersion: "v1",
-					streamFirstEventTimeoutMs,
-					fetch: fetchMock,
-				}).result(),
+				streamAzureOpenAIResponses(
+					azureOpenAIResponsesModel,
+					toProviderContext(baseContext(), azureOpenAIResponsesModel),
+					{
+						apiKey: "test-key",
+						azureBaseUrl: azureOpenAIResponsesModel.baseUrl,
+						azureApiVersion: "v1",
+						streamFirstEventTimeoutMs,
+						fetch: fetchMock,
+					},
+				).result(),
 			createOpenAIResponsesSuccessResponse,
 		);
 	});
@@ -712,10 +752,14 @@ describe("OpenAI-family first-event timeouts", () => {
 			// Intentionally no response.completed/incomplete — simulates premature provider disconnect.
 		]);
 		const fetchMock: FetchImpl = () => Promise.resolve(incompleteResponse);
-		const result = await streamOpenAIResponses(openAIResponsesModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
+		const result = await streamOpenAIResponses(
+			openAIResponsesModel,
+			toProviderContext(baseContext(), openAIResponsesModel),
+			{
+				apiKey: "test-key",
+				fetch: fetchMock,
+			},
+		).result();
 
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toBe("OpenAI responses stream closed before a terminal response event was received");
@@ -757,10 +801,14 @@ describe("OpenAI-family first-event timeouts", () => {
 			},
 		]);
 		const fetch: FetchImpl = () => Promise.resolve(completedResponse);
-		const result = await streamOpenAIResponses(openAIResponsesModel, baseContext(), {
-			apiKey: "test-key",
-			fetch,
-		}).result();
+		const result = await streamOpenAIResponses(
+			openAIResponsesModel,
+			toProviderContext(baseContext(), openAIResponsesModel),
+			{
+				apiKey: "test-key",
+				fetch,
+			},
+		).result();
 
 		expect(result.errorMessage).toBeUndefined();
 		expect(result.stopReason).toBe("stop");
@@ -799,12 +847,16 @@ describe("OpenAI-family first-event timeouts", () => {
 			// Intentionally no response.completed/incomplete — simulates premature provider disconnect.
 		]);
 		const fetchMock: FetchImpl = () => Promise.resolve(incompleteResponse);
-		const result = await streamAzureOpenAIResponses(azureOpenAIResponsesModel, baseContext(), {
-			apiKey: "test-key",
-			azureBaseUrl: azureOpenAIResponsesModel.baseUrl,
-			azureApiVersion: "v1",
-			fetch: fetchMock,
-		}).result();
+		const result = await streamAzureOpenAIResponses(
+			azureOpenAIResponsesModel,
+			toProviderContext(baseContext(), azureOpenAIResponsesModel),
+			{
+				apiKey: "test-key",
+				azureBaseUrl: azureOpenAIResponsesModel.baseUrl,
+				azureApiVersion: "v1",
+				fetch: fetchMock,
+			},
+		).result();
 
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toBe(
@@ -844,10 +896,14 @@ describe("OpenAI-family first-event timeouts", () => {
 			},
 		]);
 		const fetchMock: FetchImpl = () => Promise.resolve(incompleteResponse);
-		const result = await streamOpenAIResponses(openAIResponsesModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
+		const result = await streamOpenAIResponses(
+			openAIResponsesModel,
+			toProviderContext(baseContext(), openAIResponsesModel),
+			{
+				apiKey: "test-key",
+				fetch: fetchMock,
+			},
+		).result();
 
 		expect(result.stopReason).toBe("length");
 		expect(result.errorMessage).toBeFalsy();
@@ -872,10 +928,14 @@ describe("OpenAI-family first-event timeouts", () => {
 		});
 
 		const fetchMock = () => Promise.resolve(createNoProgressOpenAIResponsesStream(undefined));
-		const result = await streamOpenAIResponses(customResponsesModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: fetchMock as any,
-		}).result();
+		const result = await streamOpenAIResponses(
+			customResponsesModel,
+			toProviderContext(baseContext(), customResponsesModel),
+			{
+				apiKey: "test-key",
+				fetch: fetchMock as any,
+			},
+		).result();
 
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toBe("OpenAI responses stream stalled while waiting for the next event");
@@ -897,10 +957,14 @@ describe("OpenAI-family first-event timeouts", () => {
 		});
 		const fetchMock = createDelayedFetch(30, createOpenAIResponsesSuccessResponse);
 
-		const result = await streamOpenAIResponses(customResponsesModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
+		const result = await streamOpenAIResponses(
+			customResponsesModel,
+			toProviderContext(baseContext(), customResponsesModel),
+			{
+				apiKey: "test-key",
+				fetch: fetchMock,
+			},
+		).result();
 
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toBe("OpenAI responses stream timed out while waiting for the first event");
@@ -945,10 +1009,14 @@ describe("OpenAI-family first-event timeouts", () => {
 		};
 
 		try {
-			const resultPromise = streamOpenAIResponses(localResponsesModel, baseContext(), {
-				apiKey: "test-key",
-				fetch: fetchMock,
-			}).result();
+			const resultPromise = streamOpenAIResponses(
+				localResponsesModel,
+				toProviderContext(baseContext(), localResponsesModel),
+				{
+					apiKey: "test-key",
+					fetch: fetchMock,
+				},
+			).result();
 			await bodyRead.promise;
 			for (let i = 0; i < 10; i++) await Promise.resolve();
 

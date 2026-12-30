@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
-import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { streamSimple, toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type {
 	AssistantMessage,
 	Context,
@@ -111,11 +111,15 @@ async function capturePseudoChatRequest(
 		return createChatDoneResponse();
 	});
 
-	const stream = streamOpenAICompletions(model as unknown as Model<"openai-completions">, requestContext, {
-		apiKey: "test-key",
-		...options,
-		fetch: fetchMock,
-	});
+	const stream = streamOpenAICompletions(
+		model as unknown as Model<"openai-completions">,
+		toProviderContext(requestContext, model as unknown as Model<"openai-completions">),
+		{
+			apiKey: "test-key",
+			...options,
+			fetch: fetchMock,
+		},
+	);
 	for await (const event of stream) {
 		if (event.type === "done" || event.type === "error") break;
 	}
@@ -140,11 +144,15 @@ async function capturePseudoResponsesRequest(
 		return createSseResponse();
 	});
 
-	const stream = streamOpenAIResponses(model as unknown as Model<"openai-responses">, requestContext, {
-		apiKey: "test-key",
-		...options,
-		fetch: fetchMock,
-	});
+	const stream = streamOpenAIResponses(
+		model as unknown as Model<"openai-responses">,
+		toProviderContext(requestContext, model as unknown as Model<"openai-responses">),
+		{
+			apiKey: "test-key",
+			...options,
+			fetch: fetchMock,
+		},
+	);
 	for await (const event of stream) {
 		if (event.type === "done" || event.type === "error") break;
 	}
@@ -343,13 +351,13 @@ describe("OpenRouter Responses request shape", () => {
 				cost: providerCost,
 			}),
 		);
-		const stream = streamOpenAIResponses(
-			buildOpenRouterResponsesModel({
-				cost: { input: 0.435, output: 0.87, cacheRead: 0.003625, cacheWrite: 0 },
-			}),
-			context,
-			{ apiKey: "test-key", fetch: fetchMock },
-		);
+		const requestModel = buildOpenRouterResponsesModel({
+			cost: { input: 0.435, output: 0.87, cacheRead: 0.003625, cacheWrite: 0 },
+		});
+		const stream = streamOpenAIResponses(requestModel, toProviderContext(context, requestModel), {
+			apiKey: "test-key",
+			fetch: fetchMock,
+		});
 		let message: AssistantMessage | undefined;
 		for await (const event of stream) {
 			if (event.type === "done") {
@@ -469,7 +477,10 @@ describe("OpenRouter Responses request shape", () => {
 		const responseModel = model as unknown as Model<"openai-responses">;
 
 		let firstMessage: AssistantMessage | undefined;
-		const firstStream = streamOpenAIResponses(responseModel, context, { apiKey: "test-key", fetch: fetchMock });
+		const firstStream = streamOpenAIResponses(responseModel, toProviderContext(context, responseModel), {
+			apiKey: "test-key",
+			fetch: fetchMock,
+		});
 		for await (const event of firstStream) {
 			if (event.type === "done") {
 				firstMessage = event.message;
@@ -488,7 +499,10 @@ describe("OpenRouter Responses request shape", () => {
 		const followup: Context = {
 			messages: [firstMessage!, { role: "user", content: "continue", timestamp: 1 }],
 		};
-		const secondStream = streamOpenAIResponses(responseModel, followup, { apiKey: "test-key", fetch: fetchMock });
+		const secondStream = streamOpenAIResponses(responseModel, toProviderContext(followup, responseModel), {
+			apiKey: "test-key",
+			fetch: fetchMock,
+		});
 		for await (const event of secondStream) {
 			if (event.type === "done") break;
 			if (event.type === "error") throw event.error;
@@ -579,7 +593,11 @@ async function captureDirectResponsesRequest(
 		return createSseResponse();
 	});
 
-	const stream = streamOpenAIResponses(model, context, { apiKey: "test-key", ...options, fetch: fetchMock });
+	const stream = streamOpenAIResponses(model, toProviderContext(context, model), {
+		apiKey: "test-key",
+		...options,
+		fetch: fetchMock,
+	});
 	for await (const event of stream) {
 		if (event.type === "done" || event.type === "error") break;
 	}

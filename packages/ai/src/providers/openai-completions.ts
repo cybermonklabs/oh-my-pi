@@ -122,6 +122,7 @@ import {
 	joinTextWithImagePlaceholder,
 	NON_VISION_IMAGE_PLACEHOLDER,
 } from "./vision-guard";
+import { providerRequestContext } from "../provider-context";
 
 export { applyOpenRouterRoutingVariant } from "./openai-shared";
 
@@ -1889,7 +1890,8 @@ function resolveOpenAICompletionsCompat(model: Model<"openai-completions">): Mod
  * Retries benign empty completions and transient provider failures only before
  * assistant output commits the attempt.
  */
-export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (model, context, options) => {
+export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (model, providerContext, options) => {
+	const context = providerRequestContext(providerContext, model);
 	const resolvedModel = resolveOpenAICompletionsCompat(model);
 	return withReplaySafeStreamRetry(resolvedModel, context, options, streamOpenAICompletionsOnce, {
 		retryEmptyCompletion: true,
