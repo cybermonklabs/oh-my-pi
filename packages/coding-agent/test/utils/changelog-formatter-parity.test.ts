@@ -1031,9 +1031,6 @@ describe("the gate's late-note baseline and what it reads", () => {
 
 				expect(checked.exitCode).toBe(1);
 				expect(checked.stdout).toContain(`  ${changelogPath}: 1 promoted item(s)`);
-				expect(checked.stderr).toContain(
-					`Note: ${changelogPath} differ on disk from HEAD, so --check read the changelogs on disk`,
-				);
 
 				expect(written.exitCode).toBe(0);
 				const [unreleased, released] = (await Bun.file(file).text()).split("## [1.4.0]");
@@ -1042,6 +1039,35 @@ describe("the gate's late-note baseline and what it reads", () => {
 				expect(released).not.toContain(lateNote);
 			});
 		}
+	}, 60_000);
+
+	test("--check names each changelog it read from the working copy, and none when the disk equals HEAD", async () => {
+		const otherPath = "packages/tui/CHANGELOG.md";
+		const secondNote = "- A second note, not committed.";
+		await withChangelogRepo(shipped, async (repoRoot, file, git) => {
+			// Another changelog in the release, unchanged since: it is never named.
+			await Bun.write(path.join(repoRoot, otherPath), shipped);
+			await git("add", "-A");
+			await git("commit", "--amend", "--no-edit");
+			await git("tag", "-f", "v1.5.0");
+			await Bun.write(file, withLateNote);
+			await git("commit", "-am", "a late note");
+
+			const committed = await runFormatter(repoRoot, ["--check"]);
+			await Bun.write(file, withLateNote.replace(`${lateNote}\n`, `${lateNote}\n${secondNote}\n`));
+			const uncommitted = await runFormatter(repoRoot, ["--check"]);
+
+			const named = (stdout: string) =>
+				stdout.split("\n").filter(line => line.startsWith("Read from the working copy"));
+			expect(committed.exitCode).toBe(1);
+			expect(committed.stdout).toContain(`  ${changelogPath}: 1 promoted item(s)`);
+			expect(named(committed.stdout)).toEqual([]);
+			expect(uncommitted.exitCode).toBe(1);
+			expect(uncommitted.stdout).toContain(`  ${changelogPath}: 2 promoted item(s)`);
+			expect(named(uncommitted.stdout)).toEqual([
+				`Read from the working copy (differs from HEAD): ${changelogPath}`,
+			]);
+		});
 	}, 60_000);
 
 	test("no GIT_* variable changes which note the formatter promotes, in --check or write mode", async () => {

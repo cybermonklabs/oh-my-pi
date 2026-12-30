@@ -1718,10 +1718,12 @@ async function main(): Promise<void> {
 		if (!cliOptions.recover) {
 			console.log(`Late-note baseline: ${result.since ?? "none"} (${result.baselineReason}).`);
 		}
-		if (differOnDisk.length > 0) {
-			console.warn(
-				`Note: ${differOnDisk.join(", ")} differ on disk from HEAD, so --check read the changelogs on disk, ` +
-					"as write mode would edit them.",
+		// A verdict about text not committed says so, naming each changelog it read that way.
+		for (const changelogPath of differOnDisk) {
+			console.log(
+				result.paths.includes(changelogPath)
+					? `Read from the working copy (differs from HEAD): ${changelogPath}`
+					: `Not in the working copy (HEAD holds it), so not read: ${changelogPath}`,
 			);
 		}
 		printSummary(result, cliOptions.mode, cliOptions.mode === "check" && differOnDisk.length === 0);
