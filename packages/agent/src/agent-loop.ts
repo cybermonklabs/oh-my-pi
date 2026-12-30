@@ -2720,6 +2720,9 @@ async function streamAssistantResponse(
 				serviceTier: effectiveServiceTier,
 				cwd: effectiveCwd,
 				signal: finalRequestSignal,
+				// The loop's pause boundary runs once before this call; a provider's own retries and redispatches
+				// (a rate limit, a rotated credential) come after it, so each one waits for /pause here.
+				beforeDispatch: agentPauseGate.dispatchHold(finalRequestSignal, config.beforeDispatch),
 				onResponse: captureOnResponse,
 				cursorOnToolResult: collectCursorToolResult,
 				liveSteering: providerCall.liveSteering,
