@@ -102,7 +102,9 @@ pub(crate) fn shell_locale_initialises(host: &Host) -> ShellLocale {
 	// C — which is in the library and always loads.
 	let mut named: Vec<(&str, libc::c_int)> = Vec::new();
 	for (category, mask) in LOCALE_CATEGORIES {
-		let name = all.or_else(|| host.var(category).filter(|value| !value.is_empty())).or(lang);
+		let name = all
+			.or_else(|| host.var(category).filter(|value| !value.is_empty()))
+			.or(lang);
 		let Some(name) = name.filter(|name| *name != "C" && *name != "POSIX") else {
 			continue;
 		};
@@ -117,8 +119,8 @@ pub(crate) fn shell_locale_initialises(host: &Host) -> ShellLocale {
 			Loadable::No => return ShellLocale::C,
 			Loadable::Unasked(why) => {
 				host.warn(format!(
-					"warning: cannot read the locale \"{name}\" the way a command started from this shell \
-					 would: {why}"
+					"warning: cannot read the locale \"{name}\" the way a command started from this \
+					 shell would: {why}"
 				));
 				return ShellLocale::Unasked;
 			},
@@ -150,14 +152,14 @@ pub(crate) fn ctype_is_utf8(host: &Host) -> bool {
 		}
 		let child = host.child_env();
 		let env = |key: &str| host.var(key).map(str::to_owned);
-		return match loaded_codeset(name, &env, Some(&child)) {
+		match loaded_codeset(name, &env, Some(&child)) {
 			Codeset::Loaded(codeset) => is_utf8_charset(&codeset),
 			Codeset::Unloadable => false,
 			Codeset::Unasked(why) => {
 				host.warn(format!("warning: cannot read the locale \"{name}\": {why}"));
 				codeset_is_utf8(name)
 			},
-		};
+		}
 	}
 	#[cfg(not(unix))]
 	codeset_is_utf8(name)
@@ -165,7 +167,7 @@ pub(crate) fn ctype_is_utf8(host: &Host) -> bool {
 
 /// Whether a codeset libc named is UTF-8, in either of its spellings.
 #[cfg(unix)]
-fn is_utf8_charset(codeset: &str) -> bool {
+const fn is_utf8_charset(codeset: &str) -> bool {
 	codeset.eq_ignore_ascii_case("utf-8") || codeset.eq_ignore_ascii_case("utf8")
 }
 
@@ -231,12 +233,13 @@ pub fn ctype_is_utf8_in<'v>(var: impl Fn(&str) -> Option<&'v str>) -> bool {
 	codeset_is_utf8(ctype)
 }
 
-/// `name` quoted for a diagnostic as GNU's `quote` (quotearg's
-/// `locale_quoting_style`) quotes it, `utf8` being whether the utility's
-/// `LC_CTYPE` is UTF-8 ([`ctype_is_utf8`] for a caller with a [`Host`],
-/// [`ctype_is_utf8_in`] for one with an environment), as coreutils' `env`
-/// and `timeout` and findutils' `find` print a command they could not run:
-/// `‘name’` in UTF-8, `'name'` otherwise (the C locale, where a `'` in the
+/// `name` quoted for a diagnostic as GNU's `quote` quotes it.
+///
+/// The style is quotearg's `locale_quoting_style`, `utf8` being whether the
+/// utility's `LC_CTYPE` is UTF-8 ([`ctype_is_utf8`] for a caller with a
+/// [`Host`], [`ctype_is_utf8_in`] for one with an environment), as coreutils'
+/// `env` and `timeout` and findutils' `find` print a command they could not
+/// run: `‘name’` in UTF-8, `'name'` otherwise (the C locale, where a `'` in the
 /// name is `\'`). A backslash is `\\`; a character that is not printable in
 /// the locale is a C escape (`\t`, `\n`, …) or the octal escapes of its
 /// bytes (`\303\251` for `é` in the C locale).
@@ -256,8 +259,9 @@ pub fn gnu_quote(utf8: bool, name: &str) -> String {
 	out
 }
 
-/// `name` quoted as GNU's `quoteaf` (quotearg's
-/// `shell_escape_always_quoting_style`) quotes it, `utf8` as for
+/// `name` quoted as GNU's `quoteaf` quotes it, for a shell to read back.
+///
+/// The style is quotearg's `shell_escape_always_quoting_style`, `utf8` as for
 /// [`gnu_quote`], as coreutils' `nohup` prints a command it could not run:
 /// a word a shell reads back as `name`. `'name'`, with a `'` as `'\''` and a
 /// character not printable in the locale as `$'\t'`, `$'\303\251'`, …;
@@ -265,7 +269,9 @@ pub fn gnu_quote(utf8: bool, name: &str) -> String {
 /// both C and shell double quotes (`"it's"`).
 pub fn gnu_quote_shell(utf8: bool, name: &str) -> String {
 	let safe = |c: char| {
-		c.is_ascii_alphanumeric() || "%+,-./:]_@'".contains(c) || (!c.is_ascii() && printable(c, utf8))
+		c.is_ascii_alphanumeric()
+			|| "%+,-./:]_@'".contains(c)
+			|| (!c.is_ascii() && printable(c, utf8))
 	};
 	if name.contains('\'') && name.chars().all(safe) {
 		return format!("\"{name}\"");
@@ -418,10 +424,14 @@ pub(crate) fn collation_locale_failed(host: &Host) -> bool {
 #[cfg(unix)]
 pub(crate) fn locale_loadable(locale: &str, mask: libc::c_int) -> bool {
 	if reads_as_a_composite(locale) {
-		let ours: LocaleEnv = LOCALE_ENV_VARS.map(|name| std::env::var_os(name).filter(|v| !v.is_empty()));
+		let ours: LocaleEnv =
+			LOCALE_ENV_VARS.map(|name| std::env::var_os(name).filter(|v| !v.is_empty()));
 		// This entry point answers about this process's own environment, so
 		// a query it cannot put to libc is not a yes.
-		return matches!(locale_utility_accepts(&category_variables(mask), locale, &ours, None), Loadable::Yes);
+		return matches!(
+			locale_utility_accepts(&category_variables(mask), locale, &ours, None),
+			Loadable::Yes
+		);
 	}
 	let Ok(locale) = std::ffi::CString::new(locale) else {
 		return false;
@@ -462,31 +472,39 @@ pub(crate) enum Loadable {
 /// process is started.
 #[cfg(unix)]
 pub(crate) fn locale_loadable_in_shell(host: &Host, locale: &str, mask: libc::c_int) -> Loadable {
-	let shell: LocaleEnv =
-		LOCALE_ENV_VARS.map(|name| host.var(name).filter(|value| !value.is_empty()).map(std::ffi::OsString::from));
-	let ours: LocaleEnv = LOCALE_ENV_VARS.map(|name| std::env::var_os(name).filter(|value| !value.is_empty()));
+	let shell: LocaleEnv = LOCALE_ENV_VARS.map(|name| {
+		host
+			.var(name)
+			.filter(|value| !value.is_empty())
+			.map(std::ffi::OsString::from)
+	});
+	let ours: LocaleEnv =
+		LOCALE_ENV_VARS.map(|name| std::env::var_os(name).filter(|value| !value.is_empty()));
 	let child = host.child_env();
 	let shell_cwd = child.native_cwd().ok();
 	let ours_cwd = std::env::current_dir().ok();
 	let relative = needs_working_directory(&shell) || needs_working_directory(&ours);
 	let same_cwd = !relative || (shell_cwd.is_some() && shell_cwd == ours_cwd.as_deref());
 	if shell == ours && same_cwd && !reads_as_a_composite(locale) {
-		return match locale_loadable(locale, mask) {
-			true => Loadable::Yes,
-			false => Loadable::No,
+		return if locale_loadable(locale, mask) {
+			Loadable::Yes
+		} else {
+			Loadable::No
 		};
 	}
-	let cwd = match needs_working_directory(&shell) {
-		false => None,
-		true => match shell_cwd {
+	let cwd = if needs_working_directory(&shell) {
+		match shell_cwd {
 			Some(cwd) => Some(cwd),
 			None => {
 				return Loadable::Unasked(
-					"the shell's locale environment is relative to a working directory no process can name"
+					"the shell's locale environment is relative to a working directory no process can \
+					 name"
 						.to_owned(),
 				);
 			},
-		},
+		}
+	} else {
+		None
 	};
 	locale_utility_accepts(&category_variables(mask), locale, &shell, cwd)
 }
@@ -593,9 +611,13 @@ pub(crate) fn loaded_codeset(
 	if locale == "C" || locale == "POSIX" {
 		return loaded_codeset_here(locale);
 	}
-	let shell: LocaleEnv =
-		LOCALE_ENV_VARS.map(|name| env(name).filter(|value| !value.is_empty()).map(std::ffi::OsString::from));
-	let ours: LocaleEnv = LOCALE_ENV_VARS.map(|name| std::env::var_os(name).filter(|value| !value.is_empty()));
+	let shell: LocaleEnv = LOCALE_ENV_VARS.map(|name| {
+		env(name)
+			.filter(|value| !value.is_empty())
+			.map(std::ffi::OsString::from)
+	});
+	let ours: LocaleEnv =
+		LOCALE_ENV_VARS.map(|name| std::env::var_os(name).filter(|value| !value.is_empty()));
 	// The working directory is part of the question only while something is
 	// relative to it. Asking for it otherwise would let a directory no
 	// process can enter decide the locale, which it does not for the
@@ -610,17 +632,19 @@ pub(crate) fn loaded_codeset(
 	if shell == ours && same_cwd && !reads_as_a_composite(locale) {
 		return loaded_codeset_here(locale);
 	}
-	let cwd = match needs_working_directory(&shell) {
-		false => None,
-		true => match shell_cwd {
+	let cwd = if needs_working_directory(&shell) {
+		match shell_cwd {
 			Some(cwd) => Some(cwd),
 			None => {
 				return Codeset::Unasked(
-					"the shell's locale environment is relative to a working directory no process can name"
+					"the shell's locale environment is relative to a working directory no process can \
+					 name"
 						.to_owned(),
 				);
 			},
-		},
+		}
+	} else {
+		None
 	};
 	codeset_from_locale_utility(locale, &shell, cwd)
 }
@@ -628,7 +652,9 @@ pub(crate) fn loaded_codeset(
 /// What `nl_langinfo(CODESET)` reports for the C locale, in libc's spellings.
 #[cfg(unix)]
 fn is_c_charset(codeset: &str) -> bool {
-	["ANSI_X3.4-1968", "US-ASCII", "ASCII"].iter().any(|name| codeset.eq_ignore_ascii_case(name))
+	["ANSI_X3.4-1968", "US-ASCII", "ASCII"]
+		.iter()
+		.any(|name| codeset.eq_ignore_ascii_case(name))
 }
 
 /// [`loaded_codeset`] through this process's own locale data.
@@ -646,9 +672,14 @@ fn loaded_codeset_here(locale: &str) -> Codeset {
 			return Codeset::Unloadable;
 		}
 		let codeset = codeset_of_locale(handle);
-		let answer = match codeset.is_null() {
-			true => Codeset::Unloadable,
-			false => Codeset::Loaded(std::ffi::CStr::from_ptr(codeset).to_string_lossy().into_owned()),
+		let answer = if codeset.is_null() {
+			Codeset::Unloadable
+		} else {
+			Codeset::Loaded(
+				std::ffi::CStr::from_ptr(codeset)
+					.to_string_lossy()
+					.into_owned(),
+			)
 		};
 		libc::freelocale(handle);
 		answer
@@ -707,17 +738,21 @@ fn entry_resolves_against_cwd(name: &str, value: &std::ffi::OsStr) -> bool {
 	if cfg!(target_os = "linux") && name == "PATH_LOCALE" {
 		return false;
 	}
-	value.as_bytes().split(|&byte| byte == b':').any(|entry| !entry.is_empty() && entry[0] != b'/')
+	value
+		.as_bytes()
+		.split(|&byte| byte == b':')
+		.any(|entry| !entry.is_empty() && entry[0] != b'/')
 }
 
 /// Whether a locale environment needs the working directory of the process
 /// libc runs in ([`entry_resolves_against_cwd`]).
 #[cfg(unix)]
 fn needs_working_directory(env: &LocaleEnv) -> bool {
-	LOCALE_ENV_VARS
-		.iter()
-		.zip(env)
-		.any(|(name, value)| value.as_ref().is_some_and(|value| entry_resolves_against_cwd(name, value)))
+	LOCALE_ENV_VARS.iter().zip(env).any(|(name, value)| {
+		value
+			.as_ref()
+			.is_some_and(|value| entry_resolves_against_cwd(name, value))
+	})
 }
 
 /// Where the system's `locale` utility lives. Absolute and fixed: neither the
@@ -807,7 +842,11 @@ struct Unanswered(String);
 /// starts every other command of the shell's the same way; closing that
 /// would take a different representation of the shell's working directory.
 #[cfg(unix)]
-fn codeset_from_locale_utility(locale: &str, env: &LocaleEnv, cwd: Option<&std::path::Path>) -> Codeset {
+fn codeset_from_locale_utility(
+	locale: &str,
+	env: &LocaleEnv,
+	cwd: Option<&std::path::Path>,
+) -> Codeset {
 	match locale_utility_charmap(locale, env, cwd) {
 		Ok(codeset) => Codeset::Loaded(codeset),
 		Err(Unanswered(why)) => Codeset::Unasked(why),
@@ -851,7 +890,10 @@ fn locale_utility_accepts(
 	env: &LocaleEnv,
 	cwd: Option<&std::path::Path>,
 ) -> Loadable {
-	let program = LOCALE_UTILITIES.iter().copied().find(|at| std::fs::metadata(at).is_ok_and(|m| m.is_file()));
+	let program = LOCALE_UTILITIES
+		.iter()
+		.copied()
+		.find(|at| std::fs::metadata(at).is_ok_and(|m| m.is_file()));
 	let Some(program) = program else {
 		return Loadable::Unasked(format!(
 			"there is no locale utility at {} or {}",
@@ -870,23 +912,24 @@ fn locale_utility_accepts_at(
 	env: &LocaleEnv,
 	cwd: Option<&std::path::Path>,
 ) -> Loadable {
-	let said = match locale_utility_output_at(program, categories, locale, env, cwd, Ask::Diagnostics) {
-		Ok(said) => said,
-		Err(Unanswered(why)) => return Loadable::Unasked(why),
-	};
+	let said =
+		match locale_utility_output_at(program, categories, locale, env, cwd, Ask::Diagnostics) {
+			Ok(said) => said,
+			Err(Unanswered(why)) => return Loadable::Unasked(why),
+		};
 	if !said.is_empty() {
 		return Loadable::No;
 	}
-	let printed = match locale_utility_output_at(program, categories, locale, env, cwd, Ask::Codeset) {
+	let printed = match locale_utility_output_at(program, categories, locale, env, cwd, Ask::Codeset)
+	{
 		Ok(printed) => printed,
 		Err(Unanswered(why)) => return Loadable::Unasked(why),
 	};
-	match validated_codeset(&printed) {
-		Some(_) => Loadable::Yes,
-		None => {
-			let shown = String::from_utf8_lossy(&printed[..printed.len().min(40)]).into_owned();
-			Loadable::Unasked(format!("the locale utility reported {shown:?} where one codeset was due"))
-		},
+	if validated_codeset(&printed).is_some() {
+		Loadable::Yes
+	} else {
+		let shown = String::from_utf8_lossy(&printed[..printed.len().min(40)]).into_owned();
+		Loadable::Unasked(format!("the locale utility reported {shown:?} where one codeset was due"))
 	}
 }
 
@@ -908,7 +951,11 @@ pub(crate) fn utility_accepts_for_test(program: &std::path::Path, locale: &str) 
 /// did not, which put a newline inside `é` and C ordering into `sort -sn`.
 #[cfg(unix)]
 fn category_variables(mask: libc::c_int) -> Vec<&'static str> {
-	LOCALE_CATEGORIES.iter().filter(|(_, bit)| mask & bit != 0).map(|(name, _)| *name).collect()
+	LOCALE_CATEGORIES
+		.iter()
+		.filter(|(_, bit)| mask & bit != 0)
+		.map(|(name, _)| *name)
+		.collect()
 }
 
 /// The body of [`codeset_from_locale_utility`]: one whole, validated
@@ -948,8 +995,10 @@ fn locale_utility_output(
 	cwd: Option<&std::path::Path>,
 	ask: Ask,
 ) -> Result<Vec<u8>, Unanswered> {
-	let Some(program) =
-		LOCALE_UTILITIES.iter().copied().find(|at| std::fs::metadata(at).is_ok_and(|meta| meta.is_file()))
+	let Some(program) = LOCALE_UTILITIES
+		.iter()
+		.copied()
+		.find(|at| std::fs::metadata(at).is_ok_and(|meta| meta.is_file()))
 	else {
 		return Err(Unanswered(format!(
 			"there is no locale utility at {} or {}",
@@ -971,14 +1020,13 @@ fn locale_utility_output_at(
 	cwd: Option<&std::path::Path>,
 	ask: Ask,
 ) -> Result<Vec<u8>, Unanswered> {
-	use std::os::fd::AsRawFd as _;
-	use std::os::unix::ffi::OsStrExt as _;
+	use std::os::{fd::AsRawFd as _, unix::ffi::OsStrExt as _};
 
 	let report = Unanswered;
 	if children_are_reaped_for_us() {
 		return Err(report(
-			"this process has the kernel reap its children, so the locale utility's end cannot be observed \
-			 and its process group cannot be ended without risking another"
+			"this process has the kernel reap its children, so the locale utility's end cannot be \
+			 observed and its process group cannot be ended without risking another"
 				.to_owned(),
 		));
 	}
@@ -990,7 +1038,9 @@ fn locale_utility_output_at(
 	let program_c = text(program.as_os_str().as_bytes())?;
 	let argv0 = text(b"locale")?;
 	let argv1 = text(b"charmap")?;
-	let cwd_c = cwd.map(|cwd| text(cwd.as_os_str().as_bytes())).transpose()?;
+	let cwd_c = cwd
+		.map(|cwd| text(cwd.as_os_str().as_bytes()))
+		.transpose()?;
 	// `locale` sets each category it was given from the environment and
 	// reports on its standard error every one it could not
 	// (`locale/programs/locale.c`), so naming the categories directly is the
@@ -1013,7 +1063,8 @@ fn locale_utility_output_at(
 	}
 	let argv: [*mut std::ffi::c_char; 3] =
 		[argv0.as_ptr().cast_mut(), argv1.as_ptr().cast_mut(), std::ptr::null_mut()];
-	let mut envp: Vec<*mut std::ffi::c_char> = vars.iter().map(|var| var.as_ptr().cast_mut()).collect();
+	let mut envp: Vec<*mut std::ffi::c_char> =
+		vars.iter().map(|var| var.as_ptr().cast_mut()).collect();
 	envp.push(std::ptr::null_mut());
 	// The answer goes to a memory file rather than a pipe, and the whole
 	// query costs two descriptors: this one and the handle the child is
@@ -1025,7 +1076,8 @@ fn locale_utility_output_at(
 	// It has to sit above the standard descriptors, or the child's
 	// `/dev/null` would land on the very descriptor the answer is written
 	// to (reproduced with this process's own 1 and 2 closed).
-	let answer = above_standard(answer).map_err(|err| report(format!("no file for the answer: {err}")))?;
+	let answer =
+		above_standard(answer).map_err(|err| report(format!("no file for the answer: {err}")))?;
 
 	let deadline = std::time::Instant::now() + LOCALE_QUERY_TIMEOUT;
 	// The child and the handle on it are made by the same call: a number a
@@ -1033,9 +1085,16 @@ fn locale_utility_output_at(
 	// afterwards can open whatever took it.
 	// The deadline is this query's, and the only one: a wait inside the
 	// spawn that started its own used the whole of it over again.
-	let child =
-		start_locale_utility(&program_c, &argv, &envp, answer.as_raw_fd(), cwd_c.as_deref(), ask, deadline)
-			.map_err(|err| report(format!("{named} could not be started: {err}")))?;
+	let child = start_locale_utility(
+		&program_c,
+		&argv,
+		&envp,
+		answer.as_raw_fd(),
+		cwd_c.as_deref(),
+		ask,
+		deadline,
+	)
+	.map_err(|err| report(format!("{named} could not be started: {err}")))?;
 	let completion = reap_locale_utility(&child, deadline, false);
 	let printed = read_from_start(&answer, LOCALE_ANSWER_LIMIT + 1)
 		.map_err(|err| report(format!("{named} could not be read: {err}")))?;
@@ -1054,23 +1113,25 @@ fn locale_utility_output_at(
 		// message says which reading it is.
 		Completion::Exited(CHILD_NO_DIRECTORY) => {
 			return Err(report(format!(
-				"{named} exited with status {CHILD_NO_DIRECTORY}, which here means it could not enter the \
-				 shell's working directory, unless the utility uses that status itself"
+				"{named} exited with status {CHILD_NO_DIRECTORY}, which here means it could not enter \
+				 the shell's working directory, unless the utility uses that status itself"
 			)));
 		},
 		Completion::Exited(CHILD_NO_PROGRAM) => {
 			return Err(report(format!(
-				"{named} exited with status {CHILD_NO_PROGRAM}, which here means it would not run, unless \
-				 the utility uses that status itself"
+				"{named} exited with status {CHILD_NO_PROGRAM}, which here means it would not run, \
+				 unless the utility uses that status itself"
 			)));
 		},
 		Completion::Exited(CHILD_NO_SETUP) => {
 			return Err(report(format!(
-				"{named} exited with status {CHILD_NO_SETUP}, which here means it could not be set up to \
-				 answer, unless the utility uses that status itself"
+				"{named} exited with status {CHILD_NO_SETUP}, which here means it could not be set up \
+				 to answer, unless the utility uses that status itself"
 			)));
 		},
-		Completion::Exited(status) => return Err(report(format!("{named} exited with status {status}"))),
+		Completion::Exited(status) => {
+			return Err(report(format!("{named} exited with status {status}")));
+		},
 		Completion::Ended(how) => return Err(report(format!("{named} {how}"))),
 	}
 	Ok(answer)
@@ -1094,7 +1155,9 @@ fn locale_utility_output_at(
 	_ask: Ask,
 ) -> Result<Vec<u8>, Unanswered> {
 	Err(Unanswered(
-		"a child cannot be held by anything but its number here, so the locale utility is not started".to_owned(),
+		"a child cannot be held by anything but its number here, so the locale utility is not \
+		 started"
+			.to_owned(),
 	))
 }
 
@@ -1165,18 +1228,21 @@ pub(crate) fn codeset_from_utility_for_test(
 	locale: &str,
 	env: &dyn Fn(&str) -> Option<String>,
 ) -> Codeset {
-	let values: LocaleEnv =
-		LOCALE_ENV_VARS.map(|name| env(name).filter(|value| !value.is_empty()).map(std::ffi::OsString::from));
-	let printed = match locale_utility_output_at(program, &["LC_CTYPE"], locale, &values, None, Ask::Codeset) {
-		Ok(printed) => printed,
-		Err(Unanswered(why)) => return Codeset::Unasked(why),
-	};
-	match validated_codeset(&printed) {
-		Some(codeset) => Codeset::Loaded(codeset),
-		None => {
-			let shown = String::from_utf8_lossy(&printed[..printed.len().min(40)]).into_owned();
-			Codeset::Unasked(format!("the locale utility reported {shown:?} where one codeset was due"))
-		},
+	let values: LocaleEnv = LOCALE_ENV_VARS.map(|name| {
+		env(name)
+			.filter(|value| !value.is_empty())
+			.map(std::ffi::OsString::from)
+	});
+	let printed =
+		match locale_utility_output_at(program, &["LC_CTYPE"], locale, &values, None, Ask::Codeset) {
+			Ok(printed) => printed,
+			Err(Unanswered(why)) => return Codeset::Unasked(why),
+		};
+	if let Some(codeset) = validated_codeset(&printed) {
+		Codeset::Loaded(codeset)
+	} else {
+		let shown = String::from_utf8_lossy(&printed[..printed.len().min(40)]).into_owned();
+		Codeset::Unasked(format!("the locale utility reported {shown:?} where one codeset was due"))
 	}
 }
 
@@ -1296,8 +1362,8 @@ const KERNEL_SIGSET_BYTES: usize = 8;
 #[repr(C)]
 #[allow(dead_code, reason = "the kernel reads and writes every field; this reads the handler")]
 struct KernelSigaction {
-	handler: libc::sighandler_t,
-	flags: libc::c_ulong,
+	handler:  libc::sighandler_t,
+	flags:    libc::c_ulong,
 	#[cfg(any(
 		target_arch = "x86_64",
 		target_arch = "x86",
@@ -1308,7 +1374,7 @@ struct KernelSigaction {
 		target_arch = "s390x",
 	))]
 	restorer: libc::sighandler_t,
-	mask: [u8; KERNEL_SIGSET_BYTES],
+	mask:     [u8; KERNEL_SIGSET_BYTES],
 }
 
 // Elsewhere the structure or the call has another shape: mips puts the
@@ -1334,10 +1400,11 @@ struct KernelSigaction {
 	))
 ))]
 compile_error!(
-	"the locale query's child sets signal dispositions with `rt_sigaction` and `KernelSigaction`, whose \
-	 layout is checked for x86, x86_64, arm, aarch64, riscv32, riscv64, loongarch64, powerpc, powerpc64 and \
-	 s390x only: check this architecture's `struct sigaction` and `rt_sigaction` in the kernel's sources \
-	 and add it at `KernelSigaction` in crates/pi-builtins/src/locale.rs"
+	"the locale query's child sets signal dispositions with `rt_sigaction` and `KernelSigaction`, \
+	 whose layout is checked for x86, x86_64, arm, aarch64, riscv32, riscv64, loongarch64, \
+	 powerpc, powerpc64 and s390x only: check this architecture's `struct sigaction` and \
+	 `rt_sigaction` in the kernel's sources and add it at `KernelSigaction` in \
+	 crates/pi-builtins/src/locale.rs"
 );
 
 /// `rt_sigaction(signal, new, old)` through the kernel itself, as the
@@ -1373,14 +1440,14 @@ unsafe fn kernel_sigaction(
 #[repr(C)]
 #[derive(Default)]
 struct CloneArgs {
-	flags: u64,
-	pidfd: u64,
-	child_tid: u64,
-	parent_tid: u64,
+	flags:       u64,
+	pidfd:       u64,
+	child_tid:   u64,
+	parent_tid:  u64,
 	exit_signal: u64,
-	stack: u64,
-	stack_size: u64,
-	tls: u64,
+	stack:       u64,
+	stack_size:  u64,
+	tls:         u64,
 }
 
 /// Which calls the asking thread can make the child and the handle on it
@@ -1446,6 +1513,7 @@ thread_local! {
 		// identifier before the kernel looks at the kind at all, so it has to be
 		// a large positive one. `P_PIDFD` is 3.
 		let mut ended: libc::siginfo_t = unsafe { std::mem::zeroed() };
+		// SAFETY: as above: `ended` is a valid out-parameter, and the call waits for nothing.
 		let watched = unsafe {
 			libc::syscall(
 				libc::SYS_waitid,
@@ -1593,13 +1661,14 @@ fn start_locale_utility(
 		}
 		held.assume_init()
 	};
-	// SAFETY: the argument block is initialised and outlives the call; the
-	// kernel writes `handle` in this process. The child branch below ends in
-	// `execve` or `_exit`, so no destructor and no `atexit` handler of this
-	// process's runs there, whichever call made it.
-	let mut child = match calls.clone3 {
-		true => unsafe { libc::syscall(libc::SYS_clone3, &raw const args, size_of::<CloneArgs>()) },
-		false => -1,
+	let mut child = if calls.clone3 {
+		// SAFETY: the argument block is initialised and outlives the call; the
+		// kernel writes `handle` in this process. The child branch below ends in
+		// `execve` or `_exit`, so no destructor and no `atexit` handler of this
+		// process's runs there, whichever call made it.
+		unsafe { libc::syscall(libc::SYS_clone3, &raw const args, size_of::<CloneArgs>()) }
+	} else {
+		-1
 	};
 	// A thread can gain a seccomp filter after its probe, so `clone3` can
 	// answer `ENOSYS` here where the probe was answered `EINVAL`. That
@@ -1642,29 +1711,27 @@ fn start_locale_utility(
 			// its result is checked, and the next is only reached because
 			// the one before it was refused:
 			//
-			// * the disposition is read, and a *caught* one is put back
-			//   to default — an ignored one is left alone;
+			// * the disposition is read, and a *caught* one is put back to default
+			//   — an ignored one is left alone;
 			// * where the read is refused, the *set* is asked for the old
-			//   disposition in the same call, which is what the read was
-			//   going to say: a handler it has just replaced stays
-			//   replaced, and an ignored disposition is put straight
-			//   back, because that one is the caller's own instruction
-			//   and `execve` carries it through. Setting default blind
-			//   instead gains nothing — `execve` resets a caught
-			//   disposition by itself — and cost a utility its ignored
-			//   `SIGPIPE`: with the read of 13 denied, it raised the
-			//   signal and died on it where it used to answer;
-			// * a signal whose handler cannot be replaced, whichever way
-			//   round the refusal came, is kept *blocked* in the mask the
-			//   utility starts with, because a blocked signal cannot be
-			//   delivered before the `execve`, and the `execve` drops the
-			//   handler. A read that worked and a set that did not used
-			//   to end the child outright, which made the easier failure
-			//   the one this handled worse: a filter denying only the
-			//   write gave status 124 where denying the read *as well*
+			//   disposition in the same call, which is what the read was going to
+			//   say: a handler it has just replaced stays replaced, and an ignored
+			//   disposition is put straight back, because that one is the caller's
+			//   own instruction and `execve` carries it through. Setting default
+			//   blind instead gains nothing — `execve` resets a caught disposition
+			//   by itself — and cost a utility its ignored `SIGPIPE`: with the
+			//   read of 13 denied, it raised the signal and died on it where it
+			//   used to answer;
+			// * a signal whose handler cannot be replaced, whichever way round the
+			//   refusal came, is kept *blocked* in the mask the utility starts
+			//   with, because a blocked signal cannot be delivered before the
+			//   `execve`, and the `execve` drops the handler. A read that worked
+			//   and a set that did not used to end the child outright, which made
+			//   the easier failure the one this handled worse: a filter denying
+			//   only the write gave status 124 where denying the read *as well*
 			//   answered;
-			// * and a signal that cannot be blocked either ends the
-			//   child, because nothing is left to make it safe.
+			// * and a signal that cannot be blocked either ends the child, because
+			//   nothing is left to make it safe.
 			//
 			// Dispositions are read and set through the kernel's own call
 			// ([`kernel_sigaction`]), never the library's `sigaction`,
@@ -1696,10 +1763,7 @@ fn start_locale_utility(
 				if signal == libc::SIGKILL || signal == libc::SIGSTOP {
 					continue;
 				}
-				let default = KernelSigaction {
-					handler: libc::SIG_DFL,
-					..std::mem::zeroed()
-				};
+				let default = KernelSigaction { handler: libc::SIG_DFL, ..std::mem::zeroed() };
 				let mut current = std::mem::MaybeUninit::<KernelSigaction>::zeroed();
 				if kernel_sigaction(signal, std::ptr::null(), current.as_mut_ptr()) == 0 {
 					let current = current.assume_init();
@@ -1728,9 +1792,11 @@ fn start_locale_utility(
 				// array of words, signal `n` in bit `n - 1` of it.
 				if libc::sigaddset(&raw mut starts_with, signal) != 0 {
 					let place = usize::try_from(signal - 1).unwrap_or_default();
-					let wide = 8 * size_of::<libc::c_ulong>();
+					let wide = libc::c_ulong::BITS as usize;
 					let one: libc::c_ulong = 1;
-					let word = (&raw mut starts_with).cast::<libc::c_ulong>().add(place / wide);
+					let word = (&raw mut starts_with)
+						.cast::<libc::c_ulong>()
+						.add(place / wide);
 					word.write_unaligned(word.read_unaligned() | one << (place % wide));
 				}
 			}
@@ -1749,13 +1815,14 @@ fn start_locale_utility(
 				&raw const starts_with,
 				std::ptr::null_mut::<libc::sigset_t>(),
 				KERNEL_SIGSET_BYTES,
-			) != 0 || libc::syscall(
-				libc::SYS_rt_sigprocmask,
-				libc::SIG_SETMASK,
-				std::ptr::null::<libc::sigset_t>(),
-				&raw mut on,
-				KERNEL_SIGSET_BYTES,
 			) != 0
+				|| libc::syscall(
+					libc::SYS_rt_sigprocmask,
+					libc::SIG_SETMASK,
+					std::ptr::null::<libc::sigset_t>(),
+					&raw mut on,
+					KERNEL_SIGSET_BYTES,
+				) != 0
 			{
 				libc::_exit(CHILD_NO_SETUP);
 			}
@@ -1833,12 +1900,12 @@ fn start_locale_utility(
 	// kernel wrote: a denied mask restoration left five zombies and two
 	// leaked descriptors while the query process lived, and a utility
 	// sleeping past the query that started it.
-	//
-	// SAFETY: a fresh descriptor the kernel wrote for a child it made,
-	// owned from here. Either call fills it in whenever it succeeds with
-	// `CLONE_PIDFD`: `clone3` through `pidfd`, `clone` through `parent_tid`.
 	let started = (child > 0 && handle >= 0).then(|| {
 		ChildHandle(
+			// SAFETY: a fresh descriptor the kernel wrote for a child it made,
+			// owned from here. Either call fills it in whenever it succeeds with
+			// `CLONE_PIDFD`: `clone3` through `pidfd`, `clone` through
+			// `parent_tid`.
 			unsafe { std::os::fd::OwnedFd::from_raw_fd(handle) },
 			libc::pid_t::try_from(child).unwrap_or_default(),
 		)
@@ -1868,7 +1935,9 @@ fn start_locale_utility(
 		)
 	} {
 		0 => 0,
-		_ => std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL),
+		_ => std::io::Error::last_os_error()
+			.raw_os_error()
+			.unwrap_or(libc::EINVAL),
 	};
 	// A restoration that failed leaves the caller with nearly every signal
 	// blocked, and that is reported on every way out of here. Returning
@@ -1883,7 +1952,9 @@ fn start_locale_utility(
 			let mask = std::io::Error::from_raw_os_error(code);
 			Some(std::io::Error::new(
 				mask.kind(),
-				format!("{spawn}, and this thread's signal mask was left as the clone needed it: {mask}"),
+				format!(
+					"{spawn}, and this thread's signal mask was left as the clone needed it: {mask}"
+				),
 			))
 		},
 	};
@@ -1906,7 +1977,10 @@ fn start_locale_utility(
 		// this branch left the wait pending at 6.5 seconds, and a fresh
 		// five seconds after a parent held up for two took 7.
 		None => {
-			if let Some(number) = libc::pid_t::try_from(child).ok().filter(|number| *number > 0) {
+			if let Some(number) = libc::pid_t::try_from(child)
+				.ok()
+				.filter(|number| *number > 0)
+			{
 				let mut status: libc::c_int = 0;
 				loop {
 					// SAFETY: `number` names this scope's child; no signal
@@ -1940,6 +2014,8 @@ impl ChildHandle {
 			// descriptor is this handle's, and `WNOWAIT` leaves the child for
 			// the reap that follows. `P_PIDFD` is 3.
 			let mut ended: libc::siginfo_t = unsafe { std::mem::zeroed() };
+			// SAFETY: as above: `ended` is a valid out-parameter and the
+			// descriptor is this handle's.
 			let watched = unsafe {
 				libc::syscall(
 					libc::SYS_waitid,
@@ -1987,6 +2063,8 @@ impl ChildHandle {
 			// SAFETY: as in `ended`, without `WNOHANG` or `WNOWAIT`, so this
 			// consumes the child it names and nothing else.
 			let mut ended: libc::siginfo_t = unsafe { std::mem::zeroed() };
+			// SAFETY: as above: `ended` is a valid out-parameter and the
+			// descriptor is this handle's.
 			let reaped = unsafe {
 				libc::syscall(
 					libc::SYS_waitid,
@@ -2011,7 +2089,11 @@ impl ChildHandle {
 /// Signals the process `handle` names; `flags` as `pidfd_send_signal` takes
 /// them.
 #[cfg(target_os = "linux")]
-fn pidfd_signal(handle: &std::os::fd::OwnedFd, signal: libc::c_int, flags: libc::c_uint) -> std::io::Result<()> {
+fn pidfd_signal(
+	handle: &std::os::fd::OwnedFd,
+	signal: libc::c_int,
+	flags: libc::c_uint,
+) -> std::io::Result<()> {
 	use std::os::fd::AsRawFd as _;
 
 	// SAFETY: the descriptor is the caller's and the siginfo pointer is
@@ -2025,7 +2107,11 @@ fn pidfd_signal(handle: &std::os::fd::OwnedFd, signal: libc::c_int, flags: libc:
 			flags,
 		)
 	};
-	if sent >= 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+	if sent >= 0 {
+		Ok(())
+	} else {
+		Err(std::io::Error::last_os_error())
+	}
 }
 
 /// Ends every live process in the utility's process group, each through a
@@ -2042,14 +2128,14 @@ fn pidfd_signal(handle: &std::os::fd::OwnedFd, signal: libc::c_int, flags: libc:
 /// 1. a handle is opened on a process `/proc` lists in the group;
 /// 2. `/proc/<number>/stat` is read again and names the group;
 /// 3. the handle's process is still there (a signal 0 through the handle
-///    succeeds), so the number was not released between 1 and 3, and the
-///    read in 2 was that process's: a number is released only when no task
-///    holds it (`__change_pid`, `kernel/pid.c:340-357`), and a zombie holds
-///    its own until it is reaped (`release_task` → `__unhash_process`,
+///    succeeds), so the number was not released between 1 and 3, and the read
+///    in 2 was that process's: a number is released only when no task holds it
+///    (`__change_pid`, `kernel/pid.c:340-357`), and a zombie holds its own
+///    until it is reaped (`release_task` → `__unhash_process`,
 ///    `kernel/exit.c:127-134`);
-/// 4. after every member is read, the utility is still unreaped, so it held
-///    the group's number at each read in 2, and the group was this query's.
-///    A utility reaped elsewhere ends the walk with nothing signalled.
+/// 4. after every member is read, the utility is still unreaped, so it held the
+///    group's number at each read in 2, and the group was this query's. A
+///    utility reaped elsewhere ends the walk with nothing signalled.
 ///
 /// A member can fork while the others are ended, so the walk is repeated
 /// until it finds none alive, a bounded number of times. One that calls
@@ -2064,10 +2150,16 @@ fn end_members(utility: &ChildHandle) {
 		return;
 	}
 	for round in 0..16 {
-		let Ok(listing) = std::fs::read_dir("/proc") else { return };
+		let Ok(listing) = std::fs::read_dir("/proc") else {
+			return;
+		};
 		let mut members = Vec::new();
 		for entry in listing.flatten() {
-			let Some(number) = entry.file_name().to_str().and_then(|name| name.parse::<libc::pid_t>().ok()) else {
+			let Some(number) = entry
+				.file_name()
+				.to_str()
+				.and_then(|name| name.parse::<libc::pid_t>().ok())
+			else {
 				continue;
 			};
 			if !live_member(number, group) {
@@ -2075,7 +2167,9 @@ fn end_members(utility: &ChildHandle) {
 			}
 			// SAFETY: opening a handle signals nothing.
 			let opened = unsafe { libc::syscall(libc::SYS_pidfd_open, number, 0) };
-			let Ok(fd) = libc::c_int::try_from(opened) else { continue };
+			let Ok(fd) = libc::c_int::try_from(opened) else {
+				continue;
+			};
 			if fd < 0 {
 				continue;
 			}
@@ -2112,13 +2206,24 @@ fn end_members(utility: &ChildHandle) {
 #[cfg(target_os = "linux")]
 #[expect(clippy::disallowed_methods, reason = "reads a file the kernel writes in /proc or /sys (a few lines), no command input")]
 fn live_member(number: libc::pid_t, group: libc::pid_t) -> bool {
-	let Ok(stat) = std::fs::read(format!("/proc/{number}/stat")) else { return false };
-	let Some(end) = stat.iter().rposition(|byte| *byte == b')') else { return false };
-	let mut fields = stat[end + 1..].split(u8::is_ascii_whitespace).filter(|field| !field.is_empty());
-	let (Some(state), Some(_parent), Some(pgrp)) = (fields.next(), fields.next(), fields.next()) else {
+	let Ok(stat) = std::fs::read(format!("/proc/{number}/stat")) else {
 		return false;
 	};
-	if std::str::from_utf8(pgrp).ok().and_then(|pgrp| pgrp.parse().ok()) != Some(group) {
+	let Some(end) = stat.iter().rposition(|byte| *byte == b')') else {
+		return false;
+	};
+	let mut fields = stat[end + 1..]
+		.split(u8::is_ascii_whitespace)
+		.filter(|field| !field.is_empty());
+	let (Some(state), Some(_parent), Some(pgrp)) = (fields.next(), fields.next(), fields.next())
+	else {
+		return false;
+	};
+	if std::str::from_utf8(pgrp)
+		.ok()
+		.and_then(|pgrp| pgrp.parse().ok())
+		!= Some(group)
+	{
 		return false;
 	}
 	match state {
@@ -2134,14 +2239,21 @@ fn live_member(number: libc::pid_t, group: libc::pid_t) -> bool {
 #[cfg(target_os = "linux")]
 fn process_threads(number: libc::pid_t) -> Option<u32> {
 	let status = crate::proc_snapshot::sys::read_lossy(format!("/proc/{number}/status"))?;
-	status.lines().find_map(|line| line.strip_prefix("Threads:")).and_then(|count| count.trim().parse().ok())
+	status
+		.lines()
+		.find_map(|line| line.strip_prefix("Threads:"))
+		.and_then(|count| count.trim().parse().ok())
 }
 
 /// Ends the locale utility and everything left in its process group, within
 /// the deadline the answer had, and reaps it — all through the handle, so
 /// no number of anyone else's can be reached.
 #[cfg(target_os = "linux")]
-fn reap_locale_utility(child: &ChildHandle, deadline: std::time::Instant, kill_now: bool) -> Completion {
+fn reap_locale_utility(
+	child: &ChildHandle,
+	deadline: std::time::Instant,
+	kill_now: bool,
+) -> Completion {
 	let mut finished = false;
 	let mut watch_failed = None;
 	loop {
@@ -2184,6 +2296,8 @@ fn children_are_reaped_for_us() -> bool {
 	// SAFETY: reading the current disposition with a null new action changes
 	// nothing; the structure is initialised by the call before it is read.
 	let mut current = std::mem::MaybeUninit::<libc::sigaction>::zeroed();
+	// SAFETY: as above: a null new action changes nothing, and `current` is
+	// valid for the call to fill in.
 	let read = unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), current.as_mut_ptr()) };
 	if read != 0 {
 		return false;
@@ -2298,7 +2412,8 @@ mod quote_tests {
 				gnu_quote_shell(false, name),
 				gnu_quote_shell(true, name),
 			);
-			let want = (quote_c.to_owned(), quote_utf8.to_owned(), shell_c.to_owned(), shell_utf8.to_owned());
+			let want =
+				(quote_c.to_owned(), quote_utf8.to_owned(), shell_c.to_owned(), shell_utf8.to_owned());
 			assert_eq!(got, want, "{name:?}");
 		}
 	}
@@ -2324,7 +2439,11 @@ mod quote_tests {
 			(&[("LC_ALL", ""), ("LC_CTYPE", "C.UTF-8"), ("LC_TIME", "C")], true),
 		];
 		for (env, utf8) in cases {
-			let var = |key: &str| env.iter().find(|(name, _)| *name == key).map(|(_, value)| *value);
+			let var = |key: &str| {
+				env.iter()
+					.find(|(name, _)| *name == key)
+					.map(|(_, value)| *value)
+			};
 			assert_eq!(ctype_is_utf8_in(var), utf8, "{env:?}");
 		}
 	}

@@ -2149,12 +2149,40 @@ def read_known_skips(path):
     return skips
 
 
+# A builtins-lint entry names a range of lines in a file, `<file>:<line>` or `<file>:<line>-<line>`,
+# not one finding: the row's failures are places, and a place moves whenever a line is added above
+# it. A fork place the range holds reads KNOWN with the entry's reason; the run still names it.
+BUILTINS_LINT_RANGE = re.compile(r"^(\S+?):(\d+)(?:-(\d+))?$")
+# A builtins-lint finding starts `<file>:<line>: ` (rustfmt) or `<file>:<line>:<column>: ` (clippy).
+BUILTINS_LINT_PLACE = re.compile(r"^(\S+?):(\d+)[:\s]")
+
+
+def lint_range(row, test):
+    """A builtins-lint entry's range of lines, (the file, the first line, the last). None for any
+    other row, and for an entry of that row that names one finding whole."""
+    m = BUILTINS_LINT_RANGE.match(test) if row == "builtins-lint" else None
+    return (m.group(1), int(m.group(2)), int(m.group(3) or m.group(2))) if m else None
+
+
+def in_lint_range(rng, finding):
+    """Whether a builtins-lint finding is at a place the range holds."""
+    m = BUILTINS_LINT_PLACE.match(finding)
+    return bool(m) and m.group(1) == rng[0] and rng[1] <= int(m.group(2)) <= rng[2]
+
+
 def known_reason(known, row, who, unit, test):
     """The reason the known-failure list gives for a failure: its entry for the unit, else its entry
     for any unit of the row (`*`: a coding-agent shard is the files' sorted index mod 10, so a test
-    moves to another shard when a file is added before it). None when the list does not name it."""
+    moves to another shard when a file is added before it), else, on the builtins-lint row, the
+    entry of this unit whose range of lines holds the finding's place. None when the list does not
+    name it."""
     why = known.get((row, who, unit, test))
-    return why if why is not None else known.get((row, who, "*", test))
+    if why is None:
+        why = known.get((row, who, "*", test))
+    if why is None and row == "builtins-lint":
+        why = next((w for (r, u, n, t), w in sorted(known.items())
+                    if (r, u, n) == (row, who, unit) and lint_range(r, t) and in_lint_range(lint_range(r, t), test)), None)
+    return why
 
 
 def known_skip(skips, row, who, unit, test, lines):
@@ -3579,7 +3607,8 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                     details.append(f"- **{title}** `{r['unit']}` ({r['who']}): and {len(items) - cap} more {kind} (the section "
                                    "below counts them by lint and file; the sc-report artifact's results.json lists each)")
 
-            for f in r["failures"][:cap]:
+            # The capped list names each NEW failure first, so a new finding past the cap is named.
+            for f in sorted(r["failures"], key=lambda f: failure_reason(r, key, f)[0] is not None)[:cap]:
                 details.append(f"- **{title}** `{r['unit']}` ({r['who']}): FAILED `{f}`: {failure_reason(r, key, f)[1]}"
                                + (f"; **first seen at this cut** ({seen_said[(r['unit'], r['who'], f)]})"
                                   if (r["unit"], r["who"], f) in seen_said else ""))
@@ -3750,7 +3779,8 @@ def cmd_summary(results_dir, build_dir, known_path=None):
     # summary fails until it is removed: the list only shrinks. An entry whose unit did not report is
     # neither: it stays, and so does a `*` entry while any unit of its row did not report. A flaky
     # entry (its reason starts `flaky: `) is not listed when its test passed. A `skips: ` entry is
-    # listed when its test ran without skipping itself, or printed no skip line that starts so.
+    # listed when its test ran without skipping itself, or printed no skip line that starts so. A
+    # builtins-lint range is listed when no fork place of its unit is in it.
     def entry_results(row, who, unit):
         if unit == "*":
             return [got.get(e) for e in exp if e[0] == row and e[2] == who], "its row"
@@ -3759,13 +3789,15 @@ def cmd_summary(results_dir, build_dir, known_path=None):
     stale = []
     for (row, who, unit, test), why in sorted(known.items()):
         rs, where = entry_results(row, who, unit)
-        if not rs or any(r is None or r["status"] == "UNKNOWN" or test in r["failures"] for r in rs):
+        rng = lint_range(row, test)
+        if not rs or any(r is None or r["status"] == "UNKNOWN" or test in r["failures"]
+                         or (rng and any(in_lint_range(rng, f) for f in r["failures"])) for r in rs):
             continue
         names = {n for r in rs for n, _ in r["tests"]}
         if test in names and why.startswith("flaky: "):
             continue
-        stale.append(f"- `{unit}` ({who}) `{test}`: " + ("passed" if test in names else f"no longer in {where}")
-                     + f" (listed for: {why})")
+        stale.append(f"- `{unit}` ({who}) `{test}`: " + ("passed" if test in names else f"holds no fork place of {where}" if rng
+                                                         else f"no longer in {where}") + f" (listed for: {why})")
     for (row, who, unit, test), entries in sorted(skips.items()):
         rs, where = entry_results(row, who, unit)
         if not rs or any(r is None or (r["status"] == "UNKNOWN" and not r.get("skip_only")) or test in r["failures"]
@@ -8816,6 +8848,36 @@ def selftest_body(d):
     rc, out = summary2(rows_env="builtins-lint")
     check("summary: a builtins-lint row whose findings are each upstream's own reads KNOWN",
           (f"| {bl_title} | **KNOWN** | 1 / 1 / 0 / 0 |" in out, rc), (True, 0))
+    # A builtins-lint entry names a range of lines of a file in one unit: a fork place in it reads
+    # KNOWN with its reason, and one a line past it NEW; a range that holds no fork place of its
+    # unit is listed for removal; an entry on the other unit holds none of this unit's places.
+    rm_rs = "crates/pi-builtins/src/rm.rs"
+    why_bl = "upstream block not rustfmt-formatted; formatting the fork line re-indents 3 upstream lines"
+    known_bl = os.path.join(d, "known-bl.txt")
+    open(known_bl, "w").write(f"builtins-lint\trunner\trustfmt\t{rm_rs}:100-200\t{why_bl}\n")
+    in_range, past_range = f"{rm_rs}:200: fn y(){{}}", f"{rm_rs}:201: fn z(){{}}"
+    json.dump(bl_result("rustfmt", [in_range], (), [(rm_rs, None)]), open(os.path.join(res2, bl_files["rustfmt"]), "w"))
+    rc, out = summary2(rows_env="builtins-lint", known_path=known_bl)
+    check("summary: a builtins-lint place inside a listed range reads KNOWN",
+          (f"| {bl_title} | **KNOWN** | 0 / 2 / 0 / 0 |" in out, f"FAILED `{in_range}`: KNOWN ({why_bl})" in out, rc), (True, True, 0))
+    json.dump(bl_result("rustfmt", [in_range, past_range], (), [(rm_rs, None)] * 2), open(os.path.join(res2, bl_files["rustfmt"]), "w"))
+    rc, out = summary2(rows_env="builtins-lint", known_path=known_bl)
+    check("summary: a builtins-lint place a line past a listed range is NEW",
+          (f"| {bl_title} | **FAIL** | 0 / 1 / 1 / 0 |" in out, f"FAILED `{past_range}`: **NEW**" in out,
+           f"FAILED `{in_range}`: KNOWN ({why_bl})" in out, rc), (True, True, True, 1))
+    json.dump(dict(result("builtins-lint", "rustfmt", "runner", "PASS", "0", 1, 1), upstream_places=[], unsorted_places=[], upstream_base=""),
+              open(os.path.join(res2, bl_files["rustfmt"]), "w"))
+    rc, out = summary2(rows_env="builtins-lint", known_path=known_bl)
+    check("summary: a builtins-lint range that holds no fork place is listed for removal",
+          (f"- `rustfmt` (runner) `{rm_rs}:100-200`: holds no fork place of its unit (listed for: {why_bl})" in out, rc), (True, 1))
+    open(known_bl, "w").write(f"builtins-lint\trunner\tclippy\t{rm_rs}:100-200\t{why_bl}\n")
+    clippy_in = f"{rm_rs}:150:5: clippy::x: y"
+    json.dump(bl_result("clippy", [clippy_in], (), [(rm_rs, "clippy::x")]), open(os.path.join(res2, bl_files["clippy"]), "w"))
+    json.dump(bl_result("rustfmt", [in_range], (), [(rm_rs, None)]), open(os.path.join(res2, bl_files["rustfmt"]), "w"))
+    rc, out = summary2(rows_env="builtins-lint", known_path=known_bl)
+    check("summary: a builtins-lint range holds places of its own unit only",
+          (f"`rustfmt` (runner): FAILED `{in_range}`: **NEW**" in out, f"`clippy` (runner): FAILED `{clippy_in}`: KNOWN ({why_bl})" in out,
+           f"| {bl_title} | **FAIL** | 0 / 1 / 1 / 0 |" in out, rc), (True, True, True, 1))
     for u, f in bl_files.items():
         json.dump(result("builtins-lint", u, "runner", "PASS", "0", 1, 1), open(os.path.join(res2, f), "w"))
     # The clippy row: a crate that did not lint every unit names each one UNKNOWN beside the finding

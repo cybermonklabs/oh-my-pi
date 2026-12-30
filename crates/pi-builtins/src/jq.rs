@@ -903,13 +903,15 @@ def tonumber: tonumber_;
 				let mut outputs = filter.id.run((ctx, Val::Null));
 
 				assert_eq!(outputs.size_hint().1, Some(1), "filter {code:?}");
-				let value = outputs.next().expect("one output").expect("successful filter output");
+				let value = outputs
+					.next()
+					.expect("one output")
+					.expect("successful filter output");
 				assert_eq!(value, expected, "filter {code:?}");
 				assert!(outputs.next().is_none(), "filter {code:?} yielded another output");
 			}
 		}
 	}
-
 }
 
 mod read {

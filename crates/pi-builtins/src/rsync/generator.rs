@@ -25,18 +25,19 @@
 //! must read more pipe input and has none queued (`wait_for_receiver`), at the loop
 //! checks once the lists are complete, and at the end.
 //!
-//! Upstream's order is not fixed where a message of the next file list can overtake
-//! the data of the list before it. Its generator must read each incremental list from
-//! its receiver, a separate process, and the output pass of that read writes the
-//! pending messages and keeps the buffered data back when the list is already
-//! waiting, and writes both when it is not. A `--delete` run's
-//! `*deleting   sub/extra2`, or a `--safe-links` run's `ignoring unsafe symlink`
-//! for a `sub/` entry, then comes either before the top-level items or after them,
-//! and the summary's byte counts differ by the 4-byte frame header between the two.
-//! On a Linux host upstream's receiver forwarded the list first in 85 of 100 runs;
-//! under gVisor, where the receiver process starts late, it did so in few. This
-//! generator always takes the first side (`await_list`), so its output does not depend
-//! on how this process's threads are scheduled. A test can take the other side
+//! Upstream's order is not fixed where a message of the next file list can
+//! overtake the data of the list before it. Its generator must read each
+//! incremental list from its receiver, a separate process, and the output pass
+//! of that read writes the pending messages and keeps the buffered data back
+//! when the list is already waiting, and writes both when it is not. A
+//! `--delete` run's `*deleting   sub/extra2`, or a `--safe-links` run's
+//! `ignoring unsafe symlink` for a `sub/` entry, then comes either before the
+//! top-level items or after them, and the summary's byte counts differ by the
+//! 4-byte frame header between the two. On a Linux host upstream's receiver
+//! forwarded the list first in 85 of 100 runs; under gVisor, where the receiver
+//! process starts late, it did so in few. This generator always takes the first
+//! side (`await_list`), so its output does not depend on how this process's
+//! threads are scheduled. A test can take the other side
 //! (`receiver_starting_late`).
 //!
 //! The generator keeps its per-entry state (the mode `dest_mode` computes without
@@ -192,12 +193,13 @@ thread_local! {
 	static RECEIVER_STARTS_LATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Tests only: runs `f`, and every rsync it starts on this thread (the builtin's
-/// entry, which hands the setting to its server half) has, when `late`, its
-/// receiver start late: the generator reads nothing its receiver forwards until its
-/// first wait for that input has written its output with nothing waiting (upstream:
-/// the receiver process first runs after the generator's first `perform_io` for its
-/// pipe). After that first wait the generator runs as it always does.
+/// Tests only: runs `f`, and every rsync it starts on this thread (the
+/// builtin's entry, which hands the setting to its server half) has, when
+/// `late`, its receiver start late: the generator reads nothing its receiver
+/// forwards until its first wait for that input has written its output with
+/// nothing waiting (upstream: the receiver process first runs after the
+/// generator's first `perform_io` for its pipe). After that first wait the
+/// generator runs as it always does.
 #[cfg(test)]
 pub(crate) fn receiver_starting_late<T>(late: bool, f: impl FnOnce() -> T) -> T {
 	struct Reset(bool);
@@ -853,18 +855,19 @@ impl<'a> Gen<'a> {
 	/// Tests only: a receiver that starts late has forwarded nothing yet (see
 	/// `receiver_starting_late`).
 	#[cfg(test)]
-	fn receiver_late(&self) -> bool {
+	const fn receiver_late(&self) -> bool {
 		self.receiver_late
 	}
 
 	/// Outside tests the receiver never starts late.
+	#[allow(clippy::unused_self, reason = "the test build's twin reads the generator's state")]
 	#[cfg(not(test))]
-	fn receiver_late(&self) -> bool {
+	const fn receiver_late(&self) -> bool {
 		false
 	}
 
-	/// Moves every batch the receiver has delivered into the inbox (no waiting); none
-	/// while a receiver that starts late has forwarded nothing yet.
+	/// Moves every batch the receiver has delivered into the inbox (no waiting);
+	/// none while a receiver that starts late has forwarded nothing yet.
 	fn pull_input(&mut self) {
 		if self.receiver_late() {
 			return;

@@ -4,9 +4,11 @@
 //! in a process of its own, whatever runs it
 //! ([`crate::own_process::own_process`]).
 
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::{
+	fs,
+	path::{Path, PathBuf},
+	process::Command,
+};
 
 /// A locale name no installed locale archive can answer for, so only the
 /// directory the test generates can supply it.
@@ -39,7 +41,10 @@ fn localedef_built(built: std::io::Result<std::process::Output>, what: &str) -> 
 	match built {
 		Ok(out) if out.status.success() => true,
 		Ok(out) => {
-			eprintln!("skipped: localedef could not build {what}: {}", String::from_utf8_lossy(&out.stderr).trim());
+			eprintln!(
+				"skipped: localedef could not build {what}: {}",
+				String::from_utf8_lossy(&out.stderr).trim()
+			);
 			false
 		},
 		Err(err) => {
@@ -87,7 +92,9 @@ fn bury(parent: &Path) {
 #[test]
 fn a_working_directory_the_child_cannot_enter_is_reported() {
 	let dir = tempfile::tempdir().unwrap();
-	let Some(locales) = shell_only_locale(dir.path()) else { return };
+	let Some(locales) = shell_only_locale(dir.path()) else {
+		return;
+	};
 	let mixed = format!("missing:{}", locales.display());
 	let listed = format!("locales:{}", locales.display());
 	// Each case is a working directory and the search path the shell set in
@@ -139,13 +146,16 @@ fn a_working_directory_the_child_cannot_enter_is_reported() {
 /// prefix can answer from fallback data where the whole list would have
 /// found an exact match further along — measured for `astra@special`,
 /// where the reference inside the directory chose UTF-8 and the prefix
-/// chose Latin-1. A trailing cut can also invent a source: `/nonexistent::missing`
-/// cut to `/nonexistent:` ends in an empty entry, which is the root.
+/// chose Latin-1. A trailing cut can also invent a source:
+/// `/nonexistent::missing` cut to `/nonexistent:` ends in an empty entry, which
+/// is the root.
 #[cfg(target_os = "linux")]
 #[test]
 fn an_answer_that_needs_no_working_directory_is_still_given() {
 	let dir = tempfile::tempdir().unwrap();
-	let Some(locales) = shell_only_locale(dir.path()) else { return };
+	let Some(locales) = shell_only_locale(dir.path()) else {
+		return;
+	};
 	let absolute = locales.display().to_string();
 	let cwd = dir.path().join("unsearchable").join("here");
 	fs::create_dir_all(&cwd).unwrap();
@@ -187,14 +197,16 @@ fn a_process_whose_children_are_reaped_for_it_asks_nothing() {
 		return;
 	}
 	let dir = tempfile::tempdir().unwrap();
-	let Some(locales) = shell_only_locale(dir.path()) else { return };
+	let Some(locales) = shell_only_locale(dir.path()) else {
+		return;
+	};
 	let shell_path = locales.to_str().unwrap().to_owned();
 	let env = move |key: &str| (key == "LOCPATH").then(|| shell_path.clone());
 	// The same query answers under the ordinary disposition, so what the
 	// second half measures is the disposition and nothing else.
 	let ordinary = crate::locale::loaded_codeset(SHELL_ONLY_LOCALE, &env, None);
-	// SAFETY: this test has a process of its own (`own_process`), which starts no other
-	// child; the disposition is put back below.
+	// SAFETY: this test has a process of its own (`own_process`), which starts
+	// no other child; the disposition is put back below.
 	let kept = unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
 	let reaped_for_us = crate::locale::loaded_codeset(SHELL_ONLY_LOCALE, &env, None);
 	// SAFETY: as above.
@@ -258,16 +270,15 @@ fn a_spawn_in_flight_on_another_thread_does_not_hold_up_the_query() {
 	/// left waiting there once this process has ended. The child can be in
 	/// one of three places then:
 	///
-	/// * asleep in its open of the FIFO: an open for reading and writing
-	///   never waits on Linux (`fifo(7)`) and counts as a writer, which lets
-	///   it out;
+	/// * asleep in its open of the FIFO: an open for reading and writing never
+	///   waits on Linux (`fifo(7)`) and counts as a writer, which lets it out;
 	/// * short of its lookup of the FIFO's name: removing the name fails its
 	///   open, which ends the spawn;
-	/// * between its lookup and its open: it opens the FIFO it found, name
-	///   or no name, and waits there for a writer. When the last open file of
-	///   a FIFO closes, the kernel lets its pipe go, and the next open makes
-	///   a new one that has no writer (`fs/pipe.c`), so a writer closed
-	///   before that open lets nobody out.
+	/// * between its lookup and its open: it opens the FIFO it found, name or no
+	///   name, and waits there for a writer. When the last open file of a FIFO
+	///   closes, the kernel lets its pipe go, and the next open makes a new one
+	///   that has no writer (`fs/pipe.c`), so a writer closed before that open
+	///   lets nobody out.
 	///
 	/// So the writer stays open until the spawner has returned, which it
 	/// does only once its child is past the open or has failed it.
@@ -278,7 +289,10 @@ fn a_spawn_in_flight_on_another_thread_does_not_hold_up_the_query() {
 	impl Release<'_> {
 		/// Whether the spawner has ended.
 		fn spawner_ended(&self) -> bool {
-			self.spawner.as_ref().is_some_and(std::thread::JoinHandle::is_finished)
+			self
+				.spawner
+				.as_ref()
+				.is_some_and(std::thread::JoinHandle::is_finished)
 		}
 
 		/// Lets the child out as above and returns how the spawner ended;
@@ -286,7 +300,11 @@ fn a_spawn_in_flight_on_another_thread_does_not_hold_up_the_query() {
 		/// open lets nobody out, so the spawner is then left unjoined.
 		fn let_go(&mut self) -> Option<std::io::Result<std::thread::Result<libc::c_int>>> {
 			let spawner = self.spawner.take()?;
-			let writer = match fs::OpenOptions::new().read(true).write(true).open(self.fifo) {
+			let writer = match fs::OpenOptions::new()
+				.read(true)
+				.write(true)
+				.open(self.fifo)
+			{
 				Ok(writer) => writer,
 				Err(error) => return Some(Err(error)),
 			};
@@ -301,8 +319,13 @@ fn a_spawn_in_flight_on_another_thread_does_not_hold_up_the_query() {
 		/// until then.
 		fn spawn_failed(&mut self) -> ! {
 			match self.spawner.take().map(std::thread::JoinHandle::join) {
-				Some(Ok(status)) => panic!("the spawn ended, status {status}, before its child was held in the open"),
-				Some(Err(panic)) => panic!("the spawn failed before its child was held in the open: {}", panic_text(&*panic)),
+				Some(Ok(status)) => {
+					panic!("the spawn ended, status {status}, before its child was held in the open")
+				},
+				Some(Err(panic)) => panic!(
+					"the spawn failed before its child was held in the open: {}",
+					panic_text(&*panic)
+				),
 				None => unreachable!("the spawner is joined once"),
 			}
 		}
@@ -316,7 +339,9 @@ fn a_spawn_in_flight_on_another_thread_does_not_hold_up_the_query() {
 	/// What the spawner panicked with.
 	fn panic_text(panic: &(dyn std::any::Any + Send)) -> &str {
 		let text = panic.downcast_ref::<String>().map(String::as_str);
-		text.or_else(|| panic.downcast_ref::<&str>().copied()).unwrap_or("no message")
+		text
+			.or_else(|| panic.downcast_ref::<&str>().copied())
+			.unwrap_or("no message")
 	}
 
 	if !crate::own_process::own_process() {
@@ -369,7 +394,9 @@ fn a_spawn_in_flight_on_another_thread_does_not_hold_up_the_query() {
 		}
 	});
 	let mut release = Release { fifo: &fifo, spawner: Some(spawner) };
-	let Ok(spawning) = spawning.recv() else { release.spawn_failed() };
+	let Ok(spawning) = spawning.recv() else {
+		release.spawn_failed()
+	};
 	let children = format!("/proc/self/task/{spawning}/children");
 	// The spawn is in flight once its child sleeps in that open. Each pass
 	// ends the wait on a fact: the child asleep there; the spawner ended,
@@ -389,7 +416,11 @@ fn a_spawn_in_flight_on_another_thread_does_not_hold_up_the_query() {
 		};
 		if let Some(child) = listed.split_whitespace().next() {
 			match fs::read_to_string(format!("/proc/{child}/stat")) {
-				Ok(stat) if stat.rsplit_once(") ").is_some_and(|(_, rest)| rest.starts_with('S')) => {
+				Ok(stat)
+					if stat
+						.rsplit_once(") ")
+						.is_some_and(|(_, rest)| rest.starts_with('S')) =>
+				{
 					break child.to_owned();
 				},
 				Ok(_) => {},
@@ -398,7 +429,9 @@ fn a_spawn_in_flight_on_another_thread_does_not_hold_up_the_query() {
 				Err(error)
 					if error.kind() == std::io::ErrorKind::NotFound
 						|| error.raw_os_error() == Some(libc::ESRCH) => {},
-				Err(error) => panic!("/proc/{child}/stat, of the child {children} lists as {listed:?}: {error}"),
+				Err(error) => {
+					panic!("/proc/{child}/stat, of the child {children} lists as {listed:?}: {error}")
+				},
 			}
 		}
 		std::thread::yield_now();
@@ -408,7 +441,9 @@ fn a_spawn_in_flight_on_another_thread_does_not_hold_up_the_query() {
 	let ended = release.let_go().expect("the spawner, joined here first");
 	let status = match ended.expect("the FIFO opened as a writer, and then removed") {
 		Ok(status) => status,
-		Err(panic) => panic!("the spawn after its child {child} left the open: {}", panic_text(&*panic)),
+		Err(panic) => {
+			panic!("the spawn after its child {child} left the open: {}", panic_text(&*panic))
+		},
 	};
 	assert_eq!(status, 0, "the spawn's child {child} ran `true`");
 	assert!(
@@ -429,13 +464,15 @@ fn a_refused_query_falls_back_to_the_name_and_says_so() {
 		return;
 	}
 	let dir = tempfile::tempdir().unwrap();
-	let Some(locales) = shell_only_locale(dir.path()) else { return };
+	let Some(locales) = shell_only_locale(dir.path()) else {
+		return;
+	};
 	let (host, capture) = crate::host::Host::for_test("fold", "", dir.path());
 	let mut host = host;
 	host.set_test_var("LC_ALL", "C.UTF-8");
 	host.set_test_var("LOCPATH", locales.to_str().unwrap());
-	// SAFETY: this test has a process of its own (`own_process`), which starts no other
-	// child; the disposition is put back below.
+	// SAFETY: this test has a process of its own (`own_process`), which starts
+	// no other child; the disposition is put back below.
 	let kept = unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
 	let utf8 = crate::locale::ctype_is_utf8(&host);
 	// SAFETY: as above.
@@ -458,7 +495,9 @@ fn a_refused_query_falls_back_to_the_name_and_says_so() {
 #[test]
 fn a_locale_missing_a_category_leaves_the_utilities_in_c() {
 	let dir = tempfile::tempdir().unwrap();
-	let Some(locales) = shell_only_locale(dir.path()) else { return };
+	let Some(locales) = shell_only_locale(dir.path()) else {
+		return;
+	};
 	let partial = |name: &str, keep: &str| {
 		let built = Command::new("localedef")
 			.args(["-i", "de_DE", "-f", "UTF-8"])
@@ -481,7 +520,8 @@ fn a_locale_missing_a_category_leaves_the_utilities_in_c() {
 		}
 		true
 	};
-	if !partial("de_DE@partial;ctype", "LC_CTYPE") || !partial("de_DE@partial;numeric", "LC_NUMERIC") {
+	if !partial("de_DE@partial;ctype", "LC_CTYPE") || !partial("de_DE@partial;numeric", "LC_NUMERIC")
+	{
 		return;
 	}
 	let shell = |name: &str| {
@@ -508,7 +548,11 @@ fn a_locale_missing_a_category_leaves_the_utilities_in_c() {
 		.output()
 		.is_ok_and(|built| built.status.success());
 	if built {
-		assert_ne!(crate::locale::numeric_symbols(&shell(whole)), crate::locale::NumericSymbols::C, "{whole}");
+		assert_ne!(
+			crate::locale::numeric_symbols(&shell(whole)),
+			crate::locale::NumericSymbols::C,
+			"{whole}"
+		);
 	}
 }
 
@@ -525,7 +569,9 @@ fn a_competing_reaper_does_not_turn_the_query_into_a_stray_signal() {
 		return;
 	}
 	let dir = tempfile::tempdir().unwrap();
-	let Some(locales) = shell_only_locale(dir.path()) else { return };
+	let Some(locales) = shell_only_locale(dir.path()) else {
+		return;
+	};
 	let shell_path = locales.to_str().unwrap().to_owned();
 	let env = move |key: &str| (key == "LOCPATH").then(|| shell_path.clone());
 	let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -538,8 +584,9 @@ fn a_competing_reaper_does_not_turn_the_query_into_a_stray_signal() {
 			}
 		})
 	};
-	let answers: Vec<_> =
-		(0..20).map(|_| crate::locale::loaded_codeset(SHELL_ONLY_LOCALE, &env, None)).collect();
+	let answers: Vec<_> = (0..20)
+		.map(|_| crate::locale::loaded_codeset(SHELL_ONLY_LOCALE, &env, None))
+		.collect();
 	stop.store(true, std::sync::atomic::Ordering::Relaxed);
 	reaper.join().unwrap();
 	for answer in &answers {
@@ -741,11 +788,14 @@ fn a_child_handed_to_a_task_already_read_is_still_caught() {
 	let child_name = child_pid.to_string();
 	let holder_task = Path::new("/proc/self/task").join(&holder_name);
 	let child_listed_elsewhere = || {
-		fs::read_dir("/proc/self/task").unwrap().flatten().any(|task| {
-			task.file_name().to_str() != Some(holder_name.as_str())
-				&& fs::read_to_string(task.path().join("children"))
-					.is_ok_and(|children| children.split_whitespace().any(|c| c == child_name))
-		})
+		fs::read_dir("/proc/self/task")
+			.unwrap()
+			.flatten()
+			.any(|task| {
+				task.file_name().to_str() != Some(holder_name.as_str())
+					&& fs::read_to_string(task.path().join("children"))
+						.is_ok_and(|children| children.split_whitespace().any(|c| c == child_name))
+			})
 	};
 	let mut holder = Some(holder);
 	let mut exit_tx = Some(exit_tx);
@@ -817,9 +867,14 @@ fn a_composite_looking_name_is_loadable_only_as_the_reference_loads_it() {
 		return;
 	}
 	let dir = tempfile::tempdir().unwrap();
-	let Some(locales) = shell_only_locale(dir.path()) else { return };
+	let Some(locales) = shell_only_locale(dir.path()) else {
+		return;
+	};
 	let mut copy = Command::new("cp");
-	copy.arg("-a").arg(locales.join(SHELL_ONLY_LOCALE)).arg(locales.join("astra;latin"));
+	copy
+		.arg("-a")
+		.arg(locales.join(SHELL_ONLY_LOCALE))
+		.arg(locales.join("astra;latin"));
 	assert!(copy.output().unwrap().status.success());
 	// A locale whose charset is the C locale's but whose numerics are not.
 	let ascii = "de_DE@ascii;valid";
@@ -828,8 +883,8 @@ fn a_composite_looking_name_is_loadable_only_as_the_reference_loads_it() {
 		.arg(locales.join(ascii))
 		.output()
 		.is_ok_and(|built| built.status.success());
-	// SAFETY: this test has a process of its own (`own_process`), and nothing else in
-	// it reads `LOCPATH` concurrently.
+	// SAFETY: this test has a process of its own (`own_process`), and nothing
+	// else in it reads `LOCPATH` concurrently.
 	unsafe { std::env::set_var("LOCPATH", &locales) };
 	let absent = crate::locale::locale_loadable("LC_CTYPE=C;LC_TIME=C.UTF-8", libc::LC_CTYPE_MASK);
 	let present = crate::locale::locale_loadable("astra;latin", libc::LC_CTYPE_MASK);
@@ -858,22 +913,26 @@ fn a_composite_looking_name_is_loadable_only_as_the_reference_loads_it() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_locale_lock_another_thread_holds_does_not_reach_the_lookup() {
-	use std::sync::mpsc;
-	use std::time::{Duration, Instant};
+	use std::{
+		sync::mpsc,
+		time::{Duration, Instant},
+	};
 
 	if !crate::own_process::own_process() {
 		return;
 	}
 	let dir = tempfile::tempdir().unwrap();
-	let Some(locales) = shell_only_locale(dir.path()) else { return };
+	let Some(locales) = shell_only_locale(dir.path()) else {
+		return;
+	};
 	// A locale whose `LC_CTYPE` is a FIFO nobody writes to: the thread that
 	// loads it blocks in `open` with glibc's locale lock held.
 	let blocking = dir.path().join("blocking");
 	fs::create_dir_all(blocking.join("omp_rsync_fifo")).unwrap();
 	let fifo = blocking.join("omp_rsync_fifo/LC_CTYPE");
 	nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
-	// SAFETY: this test has a process of its own (`own_process`), and nothing else in it
-	// reads `LOCPATH` concurrently. libc reads it from the process
+	// SAFETY: this test has a process of its own (`own_process`), and nothing
+	// else in it reads `LOCPATH` concurrently. libc reads it from the process
 	// environment, so this is the only way to aim the holding thread at the
 	// FIFO.
 	unsafe { std::env::set_var("LOCPATH", &blocking) };
@@ -883,7 +942,9 @@ fn a_locale_lock_another_thread_holds_does_not_reach_the_lookup() {
 		started.send(unsafe { libc::gettid() }).unwrap();
 		// SAFETY: a valid NUL-terminated name; the call blocks and the handle,
 		// if it ever returns one, is leaked with the thread.
-		unsafe { libc::newlocale(libc::LC_CTYPE_MASK, c"omp_rsync_fifo".as_ptr(), std::ptr::null_mut()) };
+		unsafe {
+			libc::newlocale(libc::LC_CTYPE_MASK, c"omp_rsync_fifo".as_ptr(), std::ptr::null_mut())
+		};
 	});
 	// `newlocale` takes the lock before it opens the locale's files (glibc
 	// 2.39 and 2.41 `locale/newlocale.c:161`, then `loadlocale.c`'s open),
@@ -904,7 +965,10 @@ fn a_locale_lock_another_thread_holds_does_not_reach_the_lookup() {
 			Err(error) if task_has_gone(&error) && holder.is_finished() => panic!("{ended}"),
 			Err(error) => panic!("{stat}: {error}"),
 		};
-		if state.rsplit_once(") ").is_some_and(|(_, rest)| rest.starts_with('S')) {
+		if state
+			.rsplit_once(") ")
+			.is_some_and(|(_, rest)| rest.starts_with('S'))
+		{
 			break;
 		}
 		assert!(
@@ -921,7 +985,8 @@ fn a_locale_lock_another_thread_holds_does_not_reach_the_lookup() {
 		alarm.add(nix::sys::signal::SIGALRM);
 		alarm.thread_block().unwrap();
 		let env = move |key: &str| (key == "LOCPATH").then(|| shell_path.clone());
-		let _ = answered.send(format!("{:?}", crate::locale::loaded_codeset(SHELL_ONLY_LOCALE, &env, None)));
+		let _ = answered
+			.send(format!("{:?}", crate::locale::loaded_codeset(SHELL_ONLY_LOCALE, &env, None)));
 	});
 	let codeset = answer.recv_timeout(Duration::from_secs(10));
 	// Let the holding thread out of `open` before the directory goes.
@@ -949,7 +1014,9 @@ fn a_descriptor_limit_with_two_to_spare_still_answers() {
 		return;
 	}
 	let dir = tempfile::tempdir().unwrap();
-	let Some(locales) = shell_only_locale(dir.path()) else { return };
+	let Some(locales) = shell_only_locale(dir.path()) else {
+		return;
+	};
 	let shell_path = locales.to_str().unwrap().to_owned();
 	let env = move |key: &str| (key == "LOCPATH").then(|| shell_path.clone());
 	let (soft, hard) = getrlimit(Resource::RLIMIT_NOFILE).unwrap();
@@ -972,7 +1039,10 @@ fn a_descriptor_limit_with_two_to_spare_still_answers() {
 	let answer = crate::locale::loaded_codeset(SHELL_ONLY_LOCALE, &env, None);
 	drop(burned);
 	setrlimit(Resource::RLIMIT_NOFILE, soft, hard).unwrap();
-	assert!(matches!(&answer, crate::locale::Codeset::Loaded(codeset) if codeset == "ISO-8859-1"), "{answer:?}");
+	assert!(
+		matches!(&answer, crate::locale::Codeset::Loaded(codeset) if codeset == "ISO-8859-1"),
+		"{answer:?}"
+	);
 }
 
 /// A second locale under `<dir>/<name>`, in `codeset`. `None` on a host
@@ -980,7 +1050,10 @@ fn a_descriptor_limit_with_two_to_spare_still_answers() {
 #[cfg(target_os = "linux")]
 fn generated_locale(dir: &Path, name: &str, codeset: &str) -> Option<PathBuf> {
 	fs::create_dir_all(dir.join(name)).unwrap();
-	let built = Command::new("localedef").args(["-i", "en_US", "-f", codeset]).arg(dir.join(name)).output();
+	let built = Command::new("localedef")
+		.args(["-i", "en_US", "-f", codeset])
+		.arg(dir.join(name))
+		.output();
 	localedef_built(built, &format!("en_US {codeset}")).then(|| dir.to_path_buf())
 }
 
@@ -994,12 +1067,17 @@ fn generated_locale(dir: &Path, name: &str, codeset: &str) -> Option<PathBuf> {
 #[test]
 fn a_colon_in_the_working_directory_is_not_a_list_separator() {
 	let dir = tempfile::tempdir().unwrap();
-	let Some(locales) = shell_only_locale(dir.path()) else { return };
-	let Some(utf8) = generated_locale(&dir.path().join("utf8"), SHELL_ONLY_LOCALE, "UTF-8") else { return };
+	let Some(locales) = shell_only_locale(dir.path()) else {
+		return;
+	};
+	let Some(utf8) = generated_locale(&dir.path().join("utf8"), SHELL_ONLY_LOCALE, "UTF-8") else {
+		return;
+	};
 	let cwd = dir.path().join("with:colon");
 	fs::create_dir_all(&cwd).unwrap();
 	std::os::unix::fs::symlink(&locales, cwd.join("locales")).unwrap();
-	std::os::unix::fs::symlink(locales.join(SHELL_ONLY_LOCALE), cwd.join(SHELL_ONLY_LOCALE)).unwrap();
+	std::os::unix::fs::symlink(locales.join(SHELL_ONLY_LOCALE), cwd.join(SHELL_ONLY_LOCALE))
+		.unwrap();
 	let (host, _) = crate::host::Host::for_test("rsync", "", &cwd);
 	let child = host.child_env();
 	// The last one puts a UTF-8 locale of the same name second in the list,
@@ -1053,15 +1131,25 @@ fn a_locale_utility_that_misbehaves_is_reported() {
 		("signal", "printf 'UTF-8\\n'\nkill -9 $$\n", "ended on signal 9"),
 		("diagnostic-first", "printf 'warning: alien\\nUTF-8\\n'\n", "where one codeset was due"),
 		("nul", "printf 'UTF-8\\000junk\\n'\n", "where one codeset was due"),
-		("flood", "dd if=/dev/zero bs=1024 count=4096 2>/dev/null | tr '\\\\0' 'X'\n", "wrote more than"),
-		("closes-and-lingers", "printf 'UTF-8\\n'\nexec 1>&-\nsleep 30\n", "was ended before it finished"),
+		(
+			"flood",
+			"dd if=/dev/zero bs=1024 count=4096 2>/dev/null | tr '\\\\0' 'X'\n",
+			"wrote more than",
+		),
+		(
+			"closes-and-lingers",
+			"printf 'UTF-8\\n'\nexec 1>&-\nsleep 30\n",
+			"was ended before it finished",
+		),
 	];
 	for (name, body, expected) in cases {
 		let program = dir.path().join(name);
 		crate::testprog::write(&program, &format!("#!/bin/sh\n{body}"));
 		let answer = crate::locale::codeset_from_utility_for_test(&program, "C.UTF-8", &env);
 		match (&answer, expected) {
-			(crate::locale::Codeset::Loaded(codeset), "") => assert_eq!(codeset, "ISO-8859-1", "{name}"),
+			(crate::locale::Codeset::Loaded(codeset), "") => {
+				assert_eq!(codeset, "ISO-8859-1", "{name}");
+			},
 			(crate::locale::Codeset::Unasked(why), _) if !expected.is_empty() => {
 				assert!(why.contains(expected), "{name}: {why}");
 			},
@@ -1087,7 +1175,9 @@ fn a_child_forked_while_the_utility_is_written_leaves_it_runnable() {
 	LINGER.set(true);
 	crate::testprog::write(&program, "#!/bin/sh\nprintf 'ISO-8859-1\\n'\n");
 	LINGER.set(false);
-	let lingering = LINGERING.get().expect("a child was forked during the write");
+	let lingering = LINGERING
+		.get()
+		.expect("a child was forked during the write");
 	let answer = crate::locale::codeset_from_utility_for_test(&program, "C.UTF-8", &|_| None);
 	// Read before `end_lingering` reaps it: a child that exited early is a
 	// zombie until then, which `kill(pid, 0)` would still count as alive.
@@ -1098,7 +1188,10 @@ fn a_child_forked_while_the_utility_is_written_leaves_it_runnable() {
 		"the child forked during the write did not run on while the query ran: state {}",
 		char::from(state)
 	);
-	assert!(matches!(&answer, crate::locale::Codeset::Loaded(codeset) if codeset == "ISO-8859-1"), "{answer:?}");
+	assert!(
+		matches!(&answer, crate::locale::Codeset::Loaded(codeset) if codeset == "ISO-8859-1"),
+		"{answer:?}"
+	);
 }
 
 /// Nothing the utility leaves in its process group outlives the query,
@@ -1136,9 +1229,10 @@ fn a_descendant_of_the_utility_does_not_outlive_the_query_before_linux_6_9() {
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[test]
 fn a_group_whose_utility_was_reaped_elsewhere_is_left_alone_before_linux_6_9() {
-	use std::io::BufRead as _;
-	use std::os::fd::FromRawFd as _;
-	use std::os::unix::process::CommandExt as _;
+	use std::{
+		io::BufRead as _,
+		os::{fd::FromRawFd as _, unix::process::CommandExt as _},
+	};
 
 	/// The utility, ended with its group however the test ends: a step that
 	/// failed before the cleanup below left the utility and its member
@@ -1184,7 +1278,9 @@ fn a_group_whose_utility_was_reaped_elsewhere_is_left_alone_before_linux_6_9() {
 		);
 		let number = libc::pid_t::try_from(utility.id()).unwrap();
 		let mut line = String::new();
-		std::io::BufReader::new(utility.stdout.take().unwrap()).read_line(&mut line).unwrap();
+		std::io::BufReader::new(utility.stdout.take().unwrap())
+			.read_line(&mut line)
+			.unwrap();
 		let member: i32 = line.trim().parse().unwrap();
 		// The member is signalled only once its `execve` of `sleep` is done.
 		// gVisor discards every stop signal still queued when a process
@@ -1299,14 +1395,17 @@ fn a_group_whose_utility_was_reaped_elsewhere_is_left_alone_before_linux_6_9() {
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[test]
 fn a_member_whose_main_thread_exited_is_ended_before_linux_6_9() {
-	use std::os::fd::FromRawFd as _;
-	use std::os::unix::process::CommandExt as _;
+	use std::os::{fd::FromRawFd as _, unix::process::CommandExt as _};
 
 	if !crate::own_process::own_process() {
 		return;
 	}
 	as_linux_6_8();
-	let utility = Command::new("/bin/sh").args(["-c", "exec sleep 30"]).process_group(0).spawn().unwrap();
+	let utility = Command::new("/bin/sh")
+		.args(["-c", "exec sleep 30"])
+		.process_group(0)
+		.spawn()
+		.unwrap();
 	let group = libc::pid_t::try_from(utility.id()).unwrap();
 	let mut children = Children { utility, forked: Vec::new() };
 	let member = children.fork_into(group, true, None);
@@ -1334,7 +1433,11 @@ fn a_member_whose_main_thread_exited_is_ended_before_linux_6_9() {
 	let handle = super::ChildHandle(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }, group);
 	handle.end_group();
 	let ended = children.reap_within(member, std::time::Duration::from_secs(2));
-	assert_eq!(children.reap_within(zombie, std::time::Duration::from_secs(2)), Some(0), "the zombie's exit status");
+	assert_eq!(
+		children.reap_within(zombie, std::time::Duration::from_secs(2)),
+		Some(0),
+		"the zombie's exit status"
+	);
 	// A raw wait status equal to the signal number: ended by `SIGKILL`.
 	assert_eq!(ended, Some(libc::SIGKILL), "the member whose main thread exited outlived end_group");
 }
@@ -1354,12 +1457,18 @@ fn a_member_whose_name_is_no_utf8_is_read() {
 		return;
 	}
 	let name = c"\xe8x";
-	let utility = Command::new("/bin/sh").args(["-c", "exec sleep 30"]).process_group(0).spawn().unwrap();
+	let utility = Command::new("/bin/sh")
+		.args(["-c", "exec sleep 30"])
+		.process_group(0)
+		.spawn()
+		.unwrap();
 	let group = libc::pid_t::try_from(utility.id()).unwrap();
 	let mut children = Children { utility, forked: Vec::new() };
 	let member = children.fork_into(group, true, Some(name));
 	let zombie = children.fork_into(group, false, Some(name));
-	let named = |number: libc::pid_t| fs::read(format!("/proc/{number}/comm")).ok().as_deref() == Some(&b"\xe8x\n"[..]);
+	let named = |number: libc::pid_t| {
+		fs::read(format!("/proc/{number}/comm")).ok().as_deref() == Some(&b"\xe8x\n"[..])
+	};
 	// The premise, as `/proc` shows it: both are named so and read `Z`, and
 	// only the member has a thread left.
 	let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -1377,7 +1486,10 @@ fn a_member_whose_name_is_no_utf8_is_read() {
 		);
 		std::thread::sleep(std::time::Duration::from_millis(10));
 	}
-	assert!(super::live_member(member, group), "the member named \\xe8x whose main thread exited reads as gone");
+	assert!(
+		super::live_member(member, group),
+		"the member named \\xe8x whose main thread exited reads as gone"
+	);
 	assert!(!super::live_member(zombie, group), "the true zombie named \\xe8x reads as live");
 }
 
@@ -1434,7 +1546,13 @@ impl Children {
 					libc::_exit(0);
 				}
 				let mut thread: libc::pthread_t = 0;
-				if libc::pthread_create(&raw mut thread, std::ptr::null(), sleeper, std::ptr::null_mut()) != 0 {
+				if libc::pthread_create(
+					&raw mut thread,
+					std::ptr::null(),
+					sleeper,
+					std::ptr::null_mut(),
+				) != 0
+				{
 					libc::_exit(4);
 				}
 				libc::syscall(libc::SYS_exit, 0);
@@ -1448,7 +1566,11 @@ impl Children {
 	/// Reaps the forked child `number` once it has ended, within `limit`,
 	/// and returns its raw wait status; `None` when it is still running at
 	/// the limit, after which it is killed and reaped.
-	fn reap_within(&mut self, number: libc::pid_t, limit: std::time::Duration) -> Option<libc::c_int> {
+	fn reap_within(
+		&mut self,
+		number: libc::pid_t,
+		limit: std::time::Duration,
+	) -> Option<libc::c_int> {
 		let deadline = std::time::Instant::now() + limit;
 		let mut status: libc::c_int = 0;
 		let ended = loop {
@@ -1495,7 +1617,12 @@ impl Drop for Children {
 fn state_and_threads(number: libc::pid_t) -> (u8, u32) {
 	let state = fs::read(format!("/proc/{number}/stat"))
 		.ok()
-		.and_then(|stat| stat.iter().rposition(|byte| *byte == b')').and_then(|end| stat.get(end + 2).copied()))
+		.and_then(|stat| {
+			stat
+				.iter()
+				.rposition(|byte| *byte == b')')
+				.and_then(|end| stat.get(end + 2).copied())
+		})
 		.unwrap_or(b'?');
 	let threads = fs::read(format!("/proc/{number}/status"))
 		.ok()
@@ -1564,11 +1691,16 @@ fn assert_ended(descendant: i32) {
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn as_linux_6_8() {
 	// `linux/filter.h`, `linux/bpf_common.h` and `linux/audit.h`:
-	// `BPF_LD | BPF_W | BPF_ABS`, `BPF_JMP | BPF_JEQ | BPF_K`, `BPF_RET | BPF_K`.
+	// `BPF_LD | BPF_W | BPF_ABS`, `BPF_JMP | BPF_JEQ | BPF_K`, `BPF_RET |
+	// BPF_K`.
 	const LD_W_ABS: u16 = 0x20;
 	const JMP_JEQ_K: u16 = 0x15;
 	const RET_K: u16 = 0x06;
-	const ARCH: u32 = if cfg!(target_arch = "x86_64") { 0xc000_003e } else { 0xc000_00b7 };
+	const ARCH: u32 = if cfg!(target_arch = "x86_64") {
+		0xc000_003e
+	} else {
+		0xc000_00b7
+	};
 	// `struct seccomp_data`: `nr` at 0, `arch` at 4, `args[3]` at 40 (its
 	// low 32 bits on these little-endian architectures).
 	const NR: u32 = 0;
@@ -1587,7 +1719,10 @@ fn as_linux_6_8() {
 		at(RET_K, libc::SECCOMP_RET_ERRNO | u32::try_from(libc::EINVAL).unwrap()),
 		at(RET_K, libc::SECCOMP_RET_ALLOW),
 	];
-	let program = libc::sock_fprog { len: u16::try_from(filter.len()).unwrap(), filter: filter.as_mut_ptr() };
+	let program = libc::sock_fprog {
+		len:    u16::try_from(filter.len()).unwrap(),
+		filter: filter.as_mut_ptr(),
+	};
 	// SAFETY: `no_new_privs` and a filter for this thread, from a program
 	// that outlives the call; neither touches memory of this process.
 	unsafe {
@@ -1600,9 +1735,13 @@ fn as_linux_6_8() {
 		);
 	}
 	// SAFETY: signals nothing: the descriptor is not open.
-	let sent = unsafe { libc::syscall(libc::SYS_pidfd_send_signal, libc::c_int::MAX, 0, 0usize, 4u32) };
+	let sent =
+		unsafe { libc::syscall(libc::SYS_pidfd_send_signal, libc::c_int::MAX, 0, 0usize, 4u32) };
 	let err = std::io::Error::last_os_error();
-	assert!(sent < 0 && err.raw_os_error() == Some(libc::EINVAL), "the filter did not take: {sent}, {err}");
+	assert!(
+		sent < 0 && err.raw_os_error() == Some(libc::EINVAL),
+		"the filter did not take: {sent}, {err}"
+	);
 }
 
 /// A standard descriptor the caller has closed must not become the answer.
@@ -1621,24 +1760,33 @@ fn a_closed_standard_descriptor_never_becomes_the_answer() {
 		return;
 	}
 	let dir = tempfile::tempdir().unwrap();
-	let Some(locales) = shell_only_locale(dir.path()) else { return };
+	let Some(locales) = shell_only_locale(dir.path()) else {
+		return;
+	};
 	// A name only the utility can answer for, so the diagnostics stream is
 	// exercised as well as the codeset one.
 	let literal = "omp;literal";
 	let mut copy = Command::new("cp");
-	copy.arg("-a").arg(locales.join(SHELL_ONLY_LOCALE)).arg(locales.join(literal));
+	copy
+		.arg("-a")
+		.arg(locales.join(SHELL_ONLY_LOCALE))
+		.arg(locales.join(literal));
 	assert!(copy.output().unwrap().status.success());
 	let shell_path = locales.to_str().unwrap().to_owned();
 	let env = move |key: &str| (key == "LOCPATH").then(|| shell_path.clone());
-	// SAFETY: this test has a process of its own (`own_process`), and nothing else in
-	// it reads `LOCPATH` concurrently.
+	// SAFETY: this test has a process of its own (`own_process`), and nothing
+	// else in it reads `LOCPATH` concurrently.
 	unsafe { std::env::set_var("LOCPATH", &locales) };
 	for closed in 1..8u32 {
-		let wanted: Vec<i32> = (0..3).filter(|standard| closed & (1 << standard) != 0).collect();
+		let wanted: Vec<i32> = (0..3)
+			.filter(|standard| closed & (1 << standard) != 0)
+			.collect();
 		// SAFETY: every descriptor is put back below, before anything else
 		// in this process writes to one.
-		let kept: Vec<(i32, i32)> =
-			wanted.iter().map(|standard| (*standard, unsafe { libc::dup(*standard) })).collect();
+		let kept: Vec<(i32, i32)> = wanted
+			.iter()
+			.map(|standard| (*standard, unsafe { libc::dup(*standard) }))
+			.collect();
 		assert!(
 			kept.iter().all(|&(_, saved)| saved >= 0),
 			"dup of {wanted:?}: {}",
@@ -1732,8 +1880,8 @@ fn a_query_leaves_the_callers_signal_settings_alone() {
 	usr1.add(nix::sys::signal::SIGUSR1);
 	usr1.thread_block().unwrap();
 	raw_mask(libc::SIG_BLOCK, GLIBC_SIGNALS);
-	// SAFETY: this test has a process of its own (`own_process`); the disposition is
-	// put back below.
+	// SAFETY: this test has a process of its own (`own_process`); the
+	// disposition is put back below.
 	let kept = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
 	let before = blocked(nix::sys::signal::SIGUSR1);
 	let glibc_before = raw_mask(libc::SIG_BLOCK, 0) & GLIBC_SIGNALS;
@@ -1749,13 +1897,17 @@ fn a_query_leaves_the_callers_signal_settings_alone() {
 	raw_mask(libc::SIG_UNBLOCK, GLIBC_SIGNALS);
 	usr1.thread_unblock().unwrap();
 	if built {
-		assert!(matches!(&answer, crate::locale::Codeset::Loaded(found) if found == "ISO-8859-1"), "{answer:?}");
+		assert!(
+			matches!(&answer, crate::locale::Codeset::Loaded(found) if found == "ISO-8859-1"),
+			"{answer:?}"
+		);
 	}
 	assert!(before && after, "the caller's mask is its own: before {before}, after {after}");
 	assert_eq!(glibc_before, GLIBC_SIGNALS, "the raw block took");
 	assert_eq!(
 		glibc_after, GLIBC_SIGNALS,
-		"the caller's block on signals 32 and 33 is its own: {glibc_after:#x} of them after the query ({answer:?})"
+		"the caller's block on signals 32 and 33 is its own: {glibc_after:#x} of them after the \
+		 query ({answer:?})"
 	);
 	assert!(
 		matches!(&ignored, crate::locale::Codeset::Loaded(found) if found == "UTF-8"),
@@ -1804,8 +1956,10 @@ fn a_query_leaves_the_callers_signal_settings_alone() {
 #[cfg(target_os = "linux")]
 #[test]
 fn an_inherited_handler_does_not_run_in_the_child_before_exec() {
-	use std::os::fd::AsRawFd as _;
-	use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+	use std::{
+		os::fd::AsRawFd as _,
+		sync::atomic::{AtomicBool, AtomicI32, Ordering},
+	};
 
 	if !crate::own_process::own_process() {
 		return;
@@ -1839,7 +1993,8 @@ fn an_inherited_handler_does_not_run_in_the_child_before_exec() {
 	// `EINTR`.
 	let grouped = unsafe {
 		let mut catching: libc::sigaction = std::mem::zeroed();
-		catching.sa_sigaction = note_whoever_runs_this as extern "C" fn(libc::c_int) as libc::sighandler_t;
+		catching.sa_sigaction =
+			note_whoever_runs_this as extern "C" fn(libc::c_int) as libc::sighandler_t;
 		catching.sa_flags = libc::SA_RESTART;
 		libc::sigemptyset(&raw mut catching.sa_mask);
 		assert_eq!(libc::sigaction(libc::SIGUSR1, &raw const catching, std::ptr::null_mut()), 0);
@@ -1850,7 +2005,12 @@ fn an_inherited_handler_does_not_run_in_the_child_before_exec() {
 		let was = libc::getpgrp();
 		// Its own group, so the storm reaches this test and its children
 		// and nothing else the runner has going.
-		assert_eq!(libc::setpgid(0, 0), 0, "a group of this test's own: {}", std::io::Error::last_os_error());
+		assert_eq!(
+			libc::setpgid(0, 0),
+			0,
+			"a group of this test's own: {}",
+			std::io::Error::last_os_error()
+		);
 		was
 	};
 	let storming = std::sync::Arc::new(AtomicBool::new(true));
@@ -1908,12 +2068,10 @@ fn an_inherited_handler_does_not_run_in_the_child_before_exec() {
 	let quoted = format!("'{}'", me.display().to_string().replace('\'', "'\\''"));
 	let raises = dir.path().join("locale-raises-the-ignored-signal");
 	let script = format!(
-		"#!/bin/sh\n\
-		 {PROBE_ENV}=1 {quoted} --ignored --exact locale::tests::the_ignored_signal_probe >/dev/null 2>&1\n\
-		 status=$?\n\
-		 [ $status -eq {PROBE_OK} ] || {{ [ $status -eq 0 ] && exit {PROBE_NOT_RUN}; exit $status; }}\n\
-		 kill -{signal} $$\n\
-		 printf 'UTF-8\\n'\n",
+		"#!/bin/sh\n{PROBE_ENV}=1 {quoted} --ignored --exact \
+		 locale::tests::the_ignored_signal_probe >/dev/null 2>&1\nstatus=$?\n[ $status -eq \
+		 {PROBE_OK} ] || {{ [ $status -eq 0 ] && exit {PROBE_NOT_RUN}; exit $status; }}\nkill \
+		 -{signal} $$\nprintf 'UTF-8\\n'\n",
 		signal = libc::SIGUSR2
 	);
 	crate::testprog::write(&raises, &script);
@@ -1943,7 +2101,10 @@ fn an_inherited_handler_does_not_run_in_the_child_before_exec() {
 		ran.is_empty() && partial.is_empty(),
 		"the handler ran in the child before its `execve`: {ran:?}, and part of one: {partial:?}"
 	);
-	assert!(taken.is_some(), "no query took the signal before its `execve`, so nothing was proved: {last}");
+	assert!(
+		taken.is_some(),
+		"no query took the signal before its `execve`, so nothing was proved: {last}"
+	);
 	assert!(
 		died_ignoring.is_none(),
 		"a disposition the caller ignores was not left ignored: {died_ignoring:?}"
@@ -1956,7 +2117,8 @@ fn an_inherited_handler_does_not_run_in_the_child_before_exec() {
 	);
 }
 
-/// The environment variable that turns `the_ignored_signal_probe` on, and its exit statuses.
+/// The environment variable that turns `the_ignored_signal_probe` on, and its
+/// exit statuses.
 #[cfg(target_os = "linux")]
 const PROBE_ENV: &str = "PI_LOCALE_IGNORED_SIGNAL_PROBE";
 #[cfg(target_os = "linux")]
@@ -1979,7 +2141,8 @@ const PROBE_NOT_RUN: i32 = 73;
 /// (a filter that matched no test exits 0) from reading as a pass.
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "started only by an_inherited_handler_does_not_run_in_the_child_before_exec's stand-in utility"]
+#[ignore = "started only by an_inherited_handler_does_not_run_in_the_child_before_exec's stand-in \
+            utility"]
 fn the_ignored_signal_probe() {
 	if std::env::var_os(PROBE_ENV).is_none() {
 		return;
@@ -2018,11 +2181,16 @@ fn a_name_is_the_name_of_the_data_whatever_punctuation_it_carries() {
 		return;
 	}
 	let dir = tempfile::tempdir().unwrap();
-	let Some(locales) = shell_only_locale(dir.path()) else { return };
+	let Some(locales) = shell_only_locale(dir.path()) else {
+		return;
+	};
 	let literal = ["astra=latin", "astra;latin", "LC_CTYPE=astra;LC_TIME=C"];
 	for name in literal {
 		let mut copy = Command::new("cp");
-		copy.arg("-a").arg(locales.join(SHELL_ONLY_LOCALE)).arg(locales.join(name));
+		copy
+			.arg("-a")
+			.arg(locales.join(SHELL_ONLY_LOCALE))
+			.arg(locales.join(name));
 		assert!(copy.output().unwrap().status.success(), "{name}");
 	}
 	let absent = format!("LC_CTYPE={SHELL_ONLY_LOCALE};LC_TIME=C");
@@ -2045,8 +2213,8 @@ fn a_name_is_the_name_of_the_data_whatever_punctuation_it_carries() {
 		);
 		// In process: neither search path is set, so the same name has to
 		// read the same way through `newlocale` or not be answered there.
-		// SAFETY: this test has a process of its own (`own_process`), and nothing else
-		// in it reads `LOCPATH` concurrently.
+		// SAFETY: this test has a process of its own (`own_process`), and nothing
+		// else in it reads `LOCPATH` concurrently.
 		unsafe { std::env::set_var("LOCPATH", &locales) };
 		let here = crate::locale::loaded_codeset(name, &env, None);
 		// SAFETY: as above.
@@ -2064,16 +2232,24 @@ fn a_name_is_the_name_of_the_data_whatever_punctuation_it_carries() {
 #[test]
 fn two_thousand_relative_entries_still_resolve() {
 	let dir = tempfile::tempdir().unwrap();
-	let Some(locales) = shell_only_locale(dir.path()) else { return };
-	let cwd = dir.path().join("a-working-directory-with-a-name-of-its-own");
+	let Some(locales) = shell_only_locale(dir.path()) else {
+		return;
+	};
+	let cwd = dir
+		.path()
+		.join("a-working-directory-with-a-name-of-its-own");
 	fs::create_dir_all(&cwd).unwrap();
-	std::os::unix::fs::symlink(locales.join(SHELL_ONLY_LOCALE), cwd.join(SHELL_ONLY_LOCALE)).unwrap();
+	std::os::unix::fs::symlink(locales.join(SHELL_ONLY_LOCALE), cwd.join(SHELL_ONLY_LOCALE))
+		.unwrap();
 	let (host, _) = crate::host::Host::for_test("rsync", "", &cwd);
 	let child = host.child_env();
 	let path = vec!["."; 2048].join(":");
 	let env = |key: &str| (key == "LOCPATH").then(|| path.clone());
 	let answer = crate::locale::loaded_codeset(SHELL_ONLY_LOCALE, &env, Some(&child));
-	assert!(matches!(&answer, crate::locale::Codeset::Loaded(codeset) if codeset == "ISO-8859-1"), "{answer:?}");
+	assert!(
+		matches!(&answer, crate::locale::Codeset::Loaded(codeset) if codeset == "ISO-8859-1"),
+		"{answer:?}"
+	);
 }
 
 /// The shell's conversion configuration decides whether a name's codeset is
@@ -2085,7 +2261,9 @@ fn two_thousand_relative_entries_still_resolve() {
 #[test]
 fn the_shells_conversion_configuration_reaches_the_lookup() {
 	let dir = tempfile::tempdir().unwrap();
-	let Some(locales) = shell_only_locale(dir.path()) else { return };
+	let Some(locales) = shell_only_locale(dir.path()) else {
+		return;
+	};
 	let gconv = dir.path().join("gconv");
 	fs::create_dir_all(&gconv).unwrap();
 	fs::write(gconv.join("gconv-modules"), "alias OMP_RSYNC_ALIAS// ISO-8859-1//\n").unwrap();
@@ -2114,7 +2292,10 @@ fn the_shells_conversion_configuration_reaches_the_lookup() {
 		_ => None,
 	};
 	let answer = crate::locale::loaded_codeset(&aliased, &env, None);
-	assert!(matches!(&answer, crate::locale::Codeset::Loaded(codeset) if *codeset == reference), "{answer:?} vs {reference}");
+	assert!(
+		matches!(&answer, crate::locale::Codeset::Loaded(codeset) if *codeset == reference),
+		"{answer:?} vs {reference}"
+	);
 }
 
 /// A German and an English locale, both UTF-8 and complete, under
@@ -2126,21 +2307,28 @@ fn utility_locales(dir: &Path) -> Option<PathBuf> {
 	let locales = dir.join("utility-locales");
 	for (name, source) in [("de_XX.UTF-8", "de_DE"), ("en_XX.UTF-8", "en_US")] {
 		fs::create_dir_all(locales.join(name)).unwrap();
-		let built = Command::new("localedef").args(["-i", source, "-f", "UTF-8"]).arg(locales.join(name)).output();
+		let built = Command::new("localedef")
+			.args(["-i", source, "-f", "UTF-8"])
+			.arg(locales.join(name))
+			.output();
 		if !localedef_built(built, &format!("{source} UTF-8")) {
 			return None;
 		}
 	}
 	fs::write(dir.join("f1536"), vec![b'x'; 1536]).unwrap();
-	fs::File::create(dir.join("f1234567")).unwrap().set_len(1_234_567).unwrap();
+	fs::File::create(dir.join("f1234567"))
+		.unwrap()
+		.set_len(1_234_567)
+		.unwrap();
 	Some(locales)
 }
 
 /// Clears whatever locale the test process passed to the shell, so each
 /// script names its own.
 #[cfg(target_os = "linux")]
-const CLEAN_LOCALE: &str = "unset LC_ALL LANG LC_CTYPE LC_NUMERIC LC_TIME LC_COLLATE LC_MONETARY LC_MESSAGES \
-                            LC_PAPER LC_NAME LC_ADDRESS LC_TELEPHONE LC_MEASUREMENT LC_IDENTIFICATION LOCPATH";
+const CLEAN_LOCALE: &str = "unset LC_ALL LANG LC_CTYPE LC_NUMERIC LC_TIME LC_COLLATE LC_MONETARY \
+                            LC_MESSAGES LC_PAPER LC_NAME LC_ADDRESS LC_TELEPHONE LC_MEASUREMENT \
+                            LC_IDENTIFICATION LOCPATH";
 
 /// The last line of `df -B "'1" --output=size .`, a size well past a
 /// thousand bytes: whether its digits are grouped, and by what.
@@ -2177,19 +2365,26 @@ async fn the_utilities_honour_a_locale_only_the_shell_exports() {
 		return;
 	}
 	let dir = tempfile::tempdir().unwrap();
-	let Some(locales) = utility_locales(dir.path()) else { return };
+	let Some(locales) = utility_locales(dir.path()) else {
+		return;
+	};
 	assert!(std::env::var_os("LOCPATH").is_none(), "the premise: this process has no LOCPATH");
 	let script = format!(
-		"{CLEAN_LOCALE}\nexport LOCPATH='{}'\n( export LC_ALL=de_XX.UTF-8\n  printf '1,9\\n1,10\\n' | sort -sn\n  du -h \
-		 --apparent-size f1536\n  df -B \"'1\" --output=size . | tail -n 1 )\n( export LC_ALL=en_XX.UTF-8 \
-		 QUOTING_STYLE=shell-escape X=é\n  printf 'é\\n' | fold -w1 | od -An -tx1\n  env | grep '^X=' )\n",
+		"{CLEAN_LOCALE}\nexport LOCPATH='{}'\n( export LC_ALL=de_XX.UTF-8\n  printf '1,9\\n1,10\\n' \
+		 | sort -sn\n  du -h --apparent-size f1536\n  df -B \"'1\" --output=size . | tail -n 1 )\n( \
+		 export LC_ALL=en_XX.UTF-8 QUOTING_STYLE=shell-escape X=é\n  printf 'é\\n' | fold -w1 | od \
+		 -An -tx1\n  env | grep '^X=' )\n",
 		locales.display()
 	);
 	let (code, out, err) = crate::host::run_script(&script, "", dir.path()).await;
 	assert_eq!(code, 0, "{err}");
 	let lines: Vec<&str> = out.lines().collect();
 	assert_eq!(lines.len(), 6, "{out}");
-	assert_eq!(&lines[..3], ["1,10", "1,9", "1,5K\tf1536"], "sort -sn and du -h take the German numerics");
+	assert_eq!(
+		&lines[..3],
+		["1,10", "1,9", "1,5K\tf1536"],
+		"sort -sn and du -h take the German numerics"
+	);
 	assert_eq!(df_grouping(lines[3]), Some('.'), "df groups digits the German way: {out}");
 	assert_eq!(lines[4].trim(), "c3 a9 0a", "fold keeps the bytes of a UTF-8 character together");
 	assert_eq!(lines[5], "X=é", "env prints a UTF-8 value as it is");
@@ -2221,15 +2416,18 @@ async fn a_missing_category_leaves_the_utilities_in_c() {
 		return;
 	}
 	let dir = tempfile::tempdir().unwrap();
-	let Some(locales) = utility_locales(dir.path()) else { return };
-	// SAFETY: this test has a process of its own (`own_process`), and nothing else in
-	// it reads `LOCPATH` concurrently.
+	let Some(locales) = utility_locales(dir.path()) else {
+		return;
+	};
+	// SAFETY: this test has a process of its own (`own_process`), and nothing
+	// else in it reads `LOCPATH` concurrently.
 	unsafe { std::env::set_var("LOCPATH", &locales) };
 	let script = format!(
-		"{CLEAN_LOCALE}\nexport LOCPATH='{}' LANG=en_XX.UTF-8 LC_TIME=zz_ZZ.UTF-8\nprintf '1,000\\n2\\n' | sort \
-		 -sn\nprintf 'b\\nA\\na\\nB\\n' | sort\nprintf 'a\\n' | sort --debug 2>&1 | head -n 1\ndu --block-size=\"'1\" \
-		 --apparent-size f1234567\ndf -B \"'1\" --output=size . | tail -n 1\nprintf 'é\\n' | fold -w1 | od -An \
-		 -tx1\n( export QUOTING_STYLE=shell-escape X=é; env | grep '^X=' )\n",
+		"{CLEAN_LOCALE}\nexport LOCPATH='{}' LANG=en_XX.UTF-8 LC_TIME=zz_ZZ.UTF-8\nprintf \
+		 '1,000\\n2\\n' | sort -sn\nprintf 'b\\nA\\na\\nB\\n' | sort\nprintf 'a\\n' | sort --debug \
+		 2>&1 | head -n 1\ndu --block-size=\"'1\" --apparent-size f1234567\ndf -B \"'1\" \
+		 --output=size . | tail -n 1\nprintf 'é\\n' | fold -w1 | od -An -tx1\n( export \
+		 QUOTING_STYLE=shell-escape X=é; env | grep '^X=' )\n",
 		locales.display()
 	);
 	let (code, out, err) = crate::host::run_script(&script, "", dir.path()).await;
@@ -2486,17 +2684,18 @@ fn the_utility_and_its_child_get_the_tool_oom_score() {
 	use std::os::unix::fs::PermissionsExt as _;
 
 	let score = "/proc/self/oom_score_adj";
-	let Some(before) =
-		crate::host::below_tool_score(module_path!(), "the_utility_and_its_child_get_the_tool_oom_score")
-	else {
+	let Some(before) = crate::host::below_tool_score(
+		module_path!(),
+		"the_utility_and_its_child_get_the_tool_oom_score",
+	) else {
 		return;
 	};
 	let dir = tempfile::tempdir().unwrap();
 	let program = dir.path().join("score-locale");
 	fs::write(
 		&program,
-		"#!/bin/sh\nread -r score < /proc/self/oom_score_adj\nprintf '%s-%s\\n' \"$score\" \"$(/bin/cat \
-		 /proc/self/oom_score_adj)\"\n",
+		"#!/bin/sh\nread -r score < /proc/self/oom_score_adj\nprintf '%s-%s\\n' \"$score\" \
+		 \"$(/bin/cat /proc/self/oom_score_adj)\"\n",
 	)
 	.unwrap();
 	fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();

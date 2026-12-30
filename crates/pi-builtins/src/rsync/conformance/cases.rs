@@ -44,7 +44,13 @@ pub(super) const LOCAL: &[Case] = &[
 	c("odd_names", 0, "", &["-ai", "src/with space.txt", "src/ünï cødé.txt", "src/-dash", "dst/"]),
 	// The same names in the C locale, where both sides escape every byte above
 	// 0x7F, and with the `-8` that turns the escaping off on both.
-	cc("odd_names_c_locale", 0, "", &["-ai", "src/with space.txt", "src/ünï cødé.txt", "src/-dash", "dst/"]),
+	cc("odd_names_c_locale", 0, "", &[
+		"-ai",
+		"src/with space.txt",
+		"src/ünï cødé.txt",
+		"src/-dash",
+		"dst/",
+	]),
 	cc("odd_names_c_locale_8bit", 0, "", &["-ai", "-8", "src/ünï cødé.txt", "dst/"]),
 	c("stats", 0, "stale", &["-a", "--stats", "src/", "dst/"]),
 	c("stats_h", 0, "stale", &["-a", "--stats", "-h", "src/", "dst/"]),
