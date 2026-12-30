@@ -1,0 +1,7 @@
+{
+	"name": "@oh-my-pi/listener-fanout-check",
+	"private": true,
+	"devDependencies": {
+		"typescript": "5.9.3"
+	}
+}
