@@ -8,7 +8,9 @@
  * postmortem's 10 s base deadline: `long` settles after 11 s under a `deadlineMs` of 20 s (as a login refresh's
  * save does), `hung` never settles. The process prints `held` once the claim is held and the write landed, then
  * waits for a signal; with `stopOn` (a session file another process holds, run under `OMP_SESSION_EXCLUSIVE=1`) it
- * opens that session instead, which stops the process.
+ * opens that session instead, which stops the process. The process that starts it holds its stdin open and never
+ * writes to it: when stdin ends, that process is gone (killed by SIGKILL, it sent no signal here), and this one
+ * closes its connections and exits rather than wait forever with them open.
  */
 import * as path from "node:path";
 import { postmortem } from "@oh-my-pi/pi-utils";
@@ -30,6 +32,11 @@ const { dsn, table, leaseTable, sessionId, file, peer, shared, stopOn } = JSON.p
 if (peer === "long") postmortem.register("peer-long", () => Bun.sleep(11_000), { deadlineMs: 20_000 });
 if (peer === "hung") postmortem.register("peer-hung", () => new Promise<void>(() => {}));
 const client = new SQL(dsn);
+void (async () => {
+	await Bun.stdin.text();
+	await client.close({ timeout: 0 }).catch(() => {});
+	process.exit(0);
+})();
 const storage = await SqlSessionStorage.create({ client, table, leaseTable, claims: true });
 const release = await storage.acquireSessionClaim?.(sessionId, file);
 if (!release) throw new Error("the claim was refused");
