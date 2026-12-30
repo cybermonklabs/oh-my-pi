@@ -640,6 +640,8 @@ mod unix {
 
 	/// `chown_at` changes the owner of the entry: to the ids it has, for any
 	/// user; as root to other ids, and of a symlink itself without `follow`.
+	/// As another user the root half checks nothing: the test makes every
+	/// check it can, then panics with `UNKNOWN:` as the payload's first line.
 	#[test]
 	fn chown_at_changes_the_entry_named() {
 		let tree = Tree::new("chown-at");
@@ -675,15 +677,39 @@ mod unix {
 				std::os::unix::fs::chown(tree.at("f"), Some(uid), Some(gid)).unwrap();
 			}
 		}
-		if !root_user {
-			eprintln!("UNKNOWN: not root, so chown_at to other ids and of a link was not checked");
-		}
 		assert!(
 			tree
 				.provider
 				.take()
 				.contains(&"chown_nofollow mem://t/l".to_owned())
 		);
+		assert!(
+			root_user,
+			"UNKNOWN: not root, so chown_at to other ids and of a link was not checked"
+		);
+	}
+
+	/// `alone` reads a child run as having checked nothing only when its first
+	/// panic is the test's own (its thread, or `main`, with or without the
+	/// thread id later toolchains print) and that payload's first line starts
+	/// `UNKNOWN:`; any other run that failed stays a failure.
+	#[test]
+	fn a_run_alone_checked_nothing_only_when_its_own_first_panic_says_unknown() {
+		let name = "dir_handle::tests::unix::t";
+		let own = "thread 'dir_handle::tests::unix::t' panicked at src/a.rs:1:2:\nUNKNOWN: no root\n";
+		assert_eq!(crate::dir_handle::unchecked_line(name, own), Some("UNKNOWN: no root"));
+		let with_id =
+			"note\nthread 'main' (4242) panicked at src/a.rs:1:2:\n\nUNKNOWN: no root\nmore\n";
+		assert_eq!(crate::dir_handle::unchecked_line(name, with_id), Some("UNKNOWN: no root"));
+		for failed in [
+			"thread 'helper' panicked at src/a.rs:1:2:\nUNKNOWN: no root\n",
+			"thread 'dir_handle::tests::unix::t' panicked at src/a.rs:1:2:\nassertion failed\n",
+			"thread 'dir_handle::tests::unix::t' panicked at src/a.rs:1:2:\n  UNKNOWN: indented\n",
+			"UNKNOWN: printed, no panic\n",
+			"",
+		] {
+			assert_eq!(crate::dir_handle::unchecked_line(name, failed), None, "{failed:?}");
+		}
 	}
 
 	/// `identity` is the directory's device and inode, and `open_parent`
@@ -1185,8 +1211,9 @@ mod unix {
 	/// who may not set its mode (`EPERM`, or `EACCES` where `/proc/self/fd`
 	/// is closed to a process whose effective user changed); the call must
 	/// fail and the directory keep its mode. As another user that second half
-	/// checks nothing and says so. In a process of its own, whose effective
-	/// user, seam and way of setting the mode this test sets.
+	/// checks nothing, and the test panics with `UNKNOWN:` as the payload's
+	/// first line. In a process of its own, whose effective user, seam and
+	/// way of setting the mode this test sets.
 	#[test]
 	fn a_masked_create_dir_at_returns_the_error_of_setting_the_mode() {
 		if crate::dir_handle::alone(
@@ -1225,13 +1252,12 @@ mod unix {
 			 {wrong:?}"
 		);
 		// SAFETY: `geteuid` has no preconditions.
-		if unsafe { libc::geteuid() } != 0 {
-			eprintln!(
-				"UNKNOWN: not root, so no directory of another user can be put at the name; the \
-				 second half checked nothing"
-			);
-			return;
-		}
+		let euid = unsafe { libc::geteuid() };
+		assert!(
+			euid == 0,
+			"UNKNOWN: not root, so no directory of another user can be put at the name; the second \
+			 half checked nothing"
+		);
 		let tree = Tree::new("mkdir-eperm");
 		let top = tree.at("");
 		let closed = top
@@ -1239,12 +1265,11 @@ mod unix {
 			.skip(1)
 			.find(|dir| std::fs::metadata(dir).is_ok_and(|meta| meta.mode() & 0o001 == 0));
 		if let Some(closed) = closed {
-			eprintln!(
+			panic!(
 				"UNKNOWN: {} is closed to other users, so they cannot reach the tree; nothing was \
 				 checked",
 				closed.display()
 			);
-			return;
 		}
 		std::os::unix::fs::chown(tree.at(""), Some(OTHER), Some(OTHER)).unwrap();
 		let root = masked.blocking().open_dir(tree.at(""), true).unwrap();
@@ -2276,12 +2301,10 @@ mod unix {
 		) {
 			return;
 		}
-		if !Path::new("/proc/self/fd").is_dir() {
-			eprintln!(
-				"UNKNOWN: /proc/self/fd is not there, so releases open the name; nothing was checked"
-			);
-			return;
-		}
+		assert!(
+			Path::new("/proc/self/fd").is_dir(),
+			"UNKNOWN: /proc/self/fd is not there, so releases open the name; nothing was checked"
+		);
 		let tree = Tree::new("fifo-window");
 		let fs = Fs::native().with_cancellation(tokio_util::sync::CancellationToken::new());
 		let root = fs.blocking().open_dir(tree.at(""), true).unwrap();
@@ -2419,7 +2442,7 @@ mod unix {
 	/// its write reaches that reader. As root, which can give the FIFO to
 	/// another user, or as any user given such a FIFO (`sticky_fifo`), where
 	/// `fs.protected_fifos` is 1 or more and the plain open is refused;
-	/// elsewhere it checks nothing and says so. Linux only.
+	/// elsewhere it checks nothing and panics with `UNKNOWN:` first. Linux only.
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn a_fifo_open_that_creates_is_refused_in_a_sticky_directory_as_the_plain_open_is() {
@@ -2427,19 +2450,14 @@ mod unix {
 		let protected = std::fs::read_to_string("/proc/sys/fs/protected_fifos")
 			.ok()
 			.and_then(|value| value.trim().parse::<u32>().ok());
-		if protected.is_none_or(|value| value < 1) {
-			eprintln!(
-				"UNKNOWN: fs.protected_fifos is {protected:?}, not 1 or more; nothing was checked"
-			);
-			return;
-		}
+		assert!(
+			protected.is_some_and(|value| value >= 1),
+			"UNKNOWN: fs.protected_fifos is {protected:?}, not 1 or more; nothing was checked"
+		);
 		let tree = Tree::new("fifo-sticky");
 		let fifo = match crate::tests::sticky_fifo(&tree.at("")) {
 			Ok(fifo) => fifo,
-			Err(why) => {
-				eprintln!("UNKNOWN: {why}; nothing was checked");
-				return;
-			},
+			Err(why) => panic!("UNKNOWN: {why}; nothing was checked"),
 		};
 		let sticky = fifo.parent().unwrap().to_path_buf();
 		let name = n(fifo.file_name().unwrap().to_str().unwrap());
@@ -2467,13 +2485,11 @@ mod unix {
 		{
 			let by_facade = error(plain.open_with(&fifo, &options));
 			let by_handle = error(plain_dir.open_at(name, &options));
-			if by_facade.is_ok() || by_handle.is_ok() {
-				eprintln!(
-					"UNKNOWN: {label}: the plain opens gave {by_facade:?} and {by_handle:?}, so \
-					 fs.protected_fifos does not hold here; nothing was checked"
-				);
-				return;
-			}
+			assert!(
+				by_facade.is_err() && by_handle.is_err(),
+				"UNKNOWN: {label}: the plain opens gave {by_facade:?} and {by_handle:?}, so \
+				 fs.protected_fifos does not hold here; nothing was checked"
+			);
 			let got = [
 				("a handle's open_at", error(dir.open_at(name, &options)), &by_handle),
 				(
@@ -2560,13 +2576,12 @@ mod unix {
 	/// left, with no writer, end it (the look's first limit, which only a look
 	/// gives); on Linux it waits for a writer, here until the token fires.
 	/// `PI_VFS_TEST_KERNEL` names the kernel (the Jobs set it from the pod's
-	/// runtime); unset, nothing is checked.
+	/// runtime); unset, it checks nothing and panics with `UNKNOWN:` first.
 	#[test]
 	fn a_read_open_at_of_a_fifo_is_looked_at_only_on_gvisor() {
 		use std::os::unix::fs::OpenOptionsExt;
 		let Ok(kernel) = std::env::var("PI_VFS_TEST_KERNEL") else {
-			eprintln!("UNKNOWN: PI_VFS_TEST_KERNEL is not set; nothing was checked");
-			return;
+			panic!("UNKNOWN: PI_VFS_TEST_KERNEL is not set; nothing was checked");
 		};
 		let want = if kernel == "gvisor" {
 			"opened"
@@ -2752,26 +2767,21 @@ mod windows {
 	fn a_handle_on_a_reparse_point_makes_nothing_through_it() {
 		let (dir, outside) = (temp("reparse"), temp("reparse-outside"));
 		if let Err(err) = std::os::windows::fs::symlink_dir(&outside, dir.join("d")) {
-			eprintln!("UNKNOWN: no directory symlink could be made here ({err}); nothing was checked");
-			return;
+			panic!("UNKNOWN: no directory symlink could be made here ({err}); nothing was checked");
 		}
 		// Wine's CreateSymbolicLinkW is a stub that reports success and makes
 		// nothing: an instrument that made no link checks nothing.
-		if !std::fs::symlink_metadata(dir.join("d")).is_ok_and(|meta| meta.is_symlink()) {
-			eprintln!(
-				"UNKNOWN: the directory symlink was reported made but is not there; nothing was \
-				 checked"
-			);
-			return;
-		}
+		assert!(
+			std::fs::symlink_metadata(dir.join("d")).is_ok_and(|meta| meta.is_symlink()),
+			"UNKNOWN: the directory symlink was reported made but is not there; nothing was checked"
+		);
 		let root = BlockingFs::native().open_dir(&dir, true).unwrap();
 		let d = match root.open_dir_at(OsStr::new("d")) {
 			Ok(d) => d,
 			Err(err) => {
-				eprintln!(
+				panic!(
 					"UNKNOWN: open_dir_at refused the link itself ({err:?}): nothing to call through"
-				);
-				return;
+				)
 			},
 		};
 		let made = d.create_dir_at(OsStr::new("x"), None);
@@ -2789,11 +2799,10 @@ mod windows {
 	#[test]
 	fn a_handle_on_a_volume_with_no_drive_letter_makes_its_calls_there() {
 		let Some(root_path) = std::env::var_os("PI_VFS_TEST_DRIVELESS_DIR").map(PathBuf::from) else {
-			eprintln!(
+			panic!(
 				"UNKNOWN: PI_VFS_TEST_DRIVELESS_DIR names no volume without a drive letter; nothing \
 				 was checked"
 			);
-			return;
 		};
 		let name = format!("pi-vfs-guid-{}", std::process::id());
 		let made = root_path.join(&name);

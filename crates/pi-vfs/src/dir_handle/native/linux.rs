@@ -745,7 +745,8 @@ mod tests {
 
 	/// An `EPERM` turns `O_NOATIME` off only when the same open without it
 	/// opens: a policy refusing the call keeps it on, for `openat2` (which the
-	/// walk then replaces) and for `openat`.
+	/// walk then replaces) and for `openat`. A kernel without `openat2` checks
+	/// the `openat` half, then the test panics with `UNKNOWN:` first.
 	#[test]
 	fn an_eperm_turns_o_noatime_off_only_when_the_open_without_it_opens() {
 		if alone(
@@ -797,7 +798,8 @@ mod tests {
 			0,
 			"O_NOATIME stays on after the kernel refused it"
 		);
-		if openat2_works(root.as_raw_fd()) {
+		let has_openat2 = openat2_works(root.as_raw_fd());
+		if has_openat2 {
 			reset();
 			let failing = fail_opens(noatime_refused(Call::Openat2));
 			let opened = open_beneath(&mut s, root.as_raw_fd(), b"a/f", FLAGS);
@@ -809,10 +811,12 @@ mod tests {
 				"O_NOATIME stays on after the kernel refused it"
 			);
 			assert!(!NO_OPENAT2.load(Ordering::SeqCst), "openat2 was set aside");
-		} else {
-			eprintln!("UNKNOWN: this kernel has no openat2; its O_NOATIME refusal was not checked");
 		}
 		reset();
+		assert!(
+			has_openat2,
+			"UNKNOWN: this kernel has no openat2; its O_NOATIME refusal was not checked"
+		);
 	}
 
 	/// An `EINVAL` sets `openat2` aside only when the walk then opens the
@@ -883,12 +887,10 @@ mod tests {
 			assert_eq!(id_of(fd), id_at(&tree.0.join("a/b")));
 		}
 
-		if !openat2_works(root.as_raw_fd()) {
-			eprintln!(
-				"UNKNOWN: this kernel has no openat2; a search-only open's flags were not checked"
-			);
-			return;
-		}
+		assert!(
+			openat2_works(root.as_raw_fd()),
+			"UNKNOWN: this kernel has no openat2; a search-only open's flags were not checked"
+		);
 		reset();
 		let fd = open_beneath(&mut s, root.as_raw_fd(), b"a", SEARCH).expect("open a to search");
 		assert!(!NO_OPENAT2.load(Ordering::SeqCst), "a search-only open set openat2 aside");
@@ -916,7 +918,8 @@ mod tests {
 	/// The probe trusts a kernel only when it refuses a symlink to a
 	/// directory that `O_DIRECTORY | O_NOFOLLOW` names: it agrees with this
 	/// kernel's own answer for such a link in a scratch tree, and does not
-	/// trust a kernel that follows one.
+	/// trust a kernel that follows one. Without a `/proc/self` symlink the
+	/// first half is not compared, and the test panics with `UNKNOWN:` first.
 	#[test]
 	fn the_probe_trusts_only_a_kernel_that_refuses_a_directory_link() {
 		let tree = Tree::new("probe");
@@ -932,13 +935,13 @@ mod tests {
 			unsafe { libc::close(fd) };
 		}
 		let kernel = if refused { REFUSED } else { FOLLOWED };
-		if fs::symlink_metadata("/proc/self").is_ok_and(|m| m.file_type().is_symlink()) {
+		let compared = fs::symlink_metadata("/proc/self").is_ok_and(|m| m.file_type().is_symlink());
+		if compared {
 			assert_eq!(probe_directory_links(), kernel, "the probe disagrees with this kernel");
-		} else {
-			eprintln!("UNKNOWN: no /proc/self symlink here; the probe was not compared");
 		}
 		let _follows = follow_directory_links();
 		assert_eq!(probe_directory_links(), FOLLOWED, "a kernel that follows the link was trusted");
+		assert!(compared, "UNKNOWN: no /proc/self symlink here; the probe was not compared");
 	}
 
 	/// A kernel that follows a final symlink to a directory despite

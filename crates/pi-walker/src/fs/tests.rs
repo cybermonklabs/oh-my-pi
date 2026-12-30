@@ -428,8 +428,7 @@ async fn windows_directory_links_are_removed_as_directories() {
 	tmp.write("root/target/keep.txt", b"keep");
 	let link = tmp.0.join("root/link");
 	if let Err(err) = std::os::windows::fs::symlink_dir(tmp.0.join("root/target"), &link) {
-		eprintln!("UNKNOWN: no directory symlink could be made ({err}); the removal was not checked");
-		return;
+		panic!("UNKNOWN: no directory symlink could be made ({err}); the removal was not checked");
 	}
 	assert!(
 		std::fs::remove_file(&link).is_err(),
@@ -491,15 +490,12 @@ async fn windows_path_stamps_agree_with_handle_stamps() {
 	drop(dir);
 	set_readonly(&file, false);
 	set_readonly(&dir_path, false);
-	if file_by_handle.stamp.ctime == file_by_handle.stamp.mtime
-		|| dir_by_handle.ctime == dir_by_handle.mtime
-	{
-		eprintln!(
-			"UNKNOWN: ChangeTime did not move away from LastWriteTime on this file system; the \
-			 stamps were not compared"
-		);
-		return;
-	}
+	assert!(
+		file_by_handle.stamp.ctime != file_by_handle.stamp.mtime
+			&& dir_by_handle.ctime != dir_by_handle.mtime,
+		"UNKNOWN: ChangeTime did not move away from LastWriteTime on this file system; the stamps \
+		 were not compared"
+	);
 	assert_eq!(file_by_path.stamp, file_by_handle.stamp, "the file's stamps differ");
 	assert_eq!(file_by_path.file_type, Some(FileType::File));
 	assert_eq!(dir_by_path.stamp, dir_by_handle, "the directory's stamps differ");
@@ -517,8 +513,7 @@ async fn windows_following_stats_stamp_the_target_as_a_handle_does() {
 	let target = tmp.write("root/target.txt", b"target");
 	let link = tmp.0.join("root/link.txt");
 	if let Err(err) = std::os::windows::fs::symlink_file(&target, &link) {
-		eprintln!("UNKNOWN: no file symlink could be made ({err}); the stamps were not compared");
-		return;
+		panic!("UNKNOWN: no file symlink could be made ({err}); the stamps were not compared");
 	}
 	let set_readonly = |readonly: bool| {
 		let mut perms = std::fs::metadata(&target).unwrap().permissions();
@@ -536,13 +531,11 @@ async fn windows_following_stats_stamp_the_target_as_a_handle_does() {
 	drop(dir);
 	set_readonly(false);
 	assert_eq!(unfollowed.file_type, Some(FileType::Symlink));
-	if by_handle.stamp.ctime == by_handle.stamp.mtime {
-		eprintln!(
-			"UNKNOWN: ChangeTime did not move away from LastWriteTime on this file system; the \
-			 stamps were not compared"
-		);
-		return;
-	}
+	assert!(
+		by_handle.stamp.ctime != by_handle.stamp.mtime,
+		"UNKNOWN: ChangeTime did not move away from LastWriteTime on this file system; the stamps \
+		 were not compared"
+	);
 	assert_eq!(followed.file_type, Some(FileType::File));
 	assert_eq!(followed.size, 6);
 	assert_eq!(followed.stamp, by_handle.stamp, "the target's stamps differ");

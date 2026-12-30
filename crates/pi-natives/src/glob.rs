@@ -619,10 +619,9 @@ mod tests {
 		let tree = Tree::new();
 		let file = fs::File::create(tree.root().join("huge.md")).expect("create");
 		if let Err(err) = file.set_len(1 << 50) {
-			eprintln!(
+			panic!(
 				"UNKNOWN: no 1 PiB sparse file on this filesystem ({err}); the read was not checked"
 			);
-			return;
 		}
 		drop(file);
 		let err = read(&tree.root(), "huge.md", false, ReadLimits::default())

@@ -1546,7 +1546,11 @@ pub(crate) fn temp_root() -> PathBuf {
 /// own, and fails when that run fails or runs no test: `true` here, `false`
 /// in that process, which runs the test's body. For a test that reads or
 /// sets what is the process's (the kernel fallbacks, the scratch pool, the
-/// umask), so no other test of the same process changes it meanwhile.
+/// umask), so no other test of the same process changes it meanwhile. A run
+/// that checked nothing and said so (the first panic is the test's own and
+/// its payload's first line starts `UNKNOWN:`) panics here with that line as
+/// the first line of this test's payload: the test checked nothing, which is
+/// neither a pass nor a failure.
 #[cfg(all(test, unix))]
 pub(crate) fn alone(name: &str) -> bool {
 	const ALONE: &str = "PI_VFS_TEST_ALONE";
@@ -1589,9 +1593,47 @@ pub(crate) fn alone(name: &str) -> bool {
 		.expect("run the test in a process of its own");
 	let out = String::from_utf8_lossy(&[first, output.stdout].concat()).into_owned();
 	let err = String::from_utf8_lossy(&output.stderr);
+	let unchecked = if output.status.success() {
+		None
+	} else {
+		unchecked_line(name, &err)
+	};
+	if let Some(unknown) = unchecked {
+		panic!("{unknown}\n({name} said so in a process of its own)");
+	}
 	assert!(output.status.success(), "{name} failed in a process of its own:\n{out}\n{err}");
 	assert!(out.contains("1 passed"), "{name} ran no test in a process of its own:\n{out}\n{err}");
 	// What the test reported of itself (counts, notes), for the run's log.
 	eprint!("{err}");
 	true
+}
+
+/// The first line of the payload of the first panic in `err` (a test run's
+/// standard error, with `--nocapture`), when that panic is the test `name`'s
+/// own thread's and the line starts `UNKNOWN:`; else `None`. A panic of
+/// another thread first, or a payload that says anything else first, is a
+/// failure, and so is a run with no panic. libtest names a test's thread
+/// after the test; `main` is taken too, as the run holds that one test only.
+#[cfg(all(test, unix))]
+fn unchecked_line<'a>(name: &str, err: &'a str) -> Option<&'a str> {
+	let mut lines = err.lines();
+	while let Some(line) = lines.next() {
+		let Some((thread, tail)) = line
+			.trim()
+			.strip_prefix("thread '")
+			.and_then(|rest| rest.split_once('\''))
+		else {
+			continue;
+		};
+		if !(tail.contains(" panicked at ") && tail.ends_with(':')) {
+			continue;
+		}
+		if thread != name && thread != "main" {
+			return None;
+		}
+		return lines
+			.find(|l| !l.trim().is_empty())
+			.filter(|l| l.starts_with("UNKNOWN:"));
+	}
+	None
 }

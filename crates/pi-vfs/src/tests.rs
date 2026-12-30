@@ -990,14 +990,13 @@ fn fifo_opens_through_a_cancellable_view_wait_for_a_writer_and_observe_the_token
 /// no writer, end it (the look's first limit, which only a look gives); on
 /// Linux it waits for a writer, here until the token fires. The kernel is
 /// named by `PI_VFS_TEST_KERNEL` (the Jobs set it from the pod's runtime);
-/// unset, nothing is checked.
+/// unset, it checks nothing and panics with `UNKNOWN:` first.
 #[cfg(unix)]
 #[test]
 fn fifo_read_opens_through_a_cancellable_view_are_looked_at_only_on_gvisor() {
 	use std::{io::Write, os::unix::fs::OpenOptionsExt};
 	let Ok(kernel) = std::env::var("PI_VFS_TEST_KERNEL") else {
-		eprintln!("UNKNOWN: PI_VFS_TEST_KERNEL is not set; nothing was checked");
-		return;
+		panic!("UNKNOWN: PI_VFS_TEST_KERNEL is not set; nothing was checked");
 	};
 	let dir = TempDir::new("fifo-looked");
 	let fifo = dir.0.join("fifo");
@@ -1652,7 +1651,8 @@ pub(crate) fn sticky_fifo(dir: &Path) -> Result<PathBuf, String> {
 /// that goes ahead ends at once and its write reaches that reader. As root,
 /// which can give the FIFO to another user, or as any user given such a FIFO
 /// (`sticky_fifo`), where `fs.protected_fifos` is 1 or more and the plain
-/// open is refused; elsewhere it checks nothing and says so.
+/// open is refused; elsewhere it checks nothing and panics with `UNKNOWN:`
+/// first.
 #[cfg(target_os = "linux")]
 #[test]
 fn fifo_opens_through_a_cancellable_view_that_create_are_refused_in_a_sticky_directory() {
@@ -1660,17 +1660,14 @@ fn fifo_opens_through_a_cancellable_view_that_create_are_refused_in_a_sticky_dir
 	let protected = std::fs::read_to_string("/proc/sys/fs/protected_fifos")
 		.ok()
 		.and_then(|value| value.trim().parse::<u32>().ok());
-	if protected.is_none_or(|value| value < 1) {
-		eprintln!("UNKNOWN: fs.protected_fifos is {protected:?}, not 1 or more; nothing was checked");
-		return;
-	}
+	assert!(
+		protected.is_some_and(|value| value >= 1),
+		"UNKNOWN: fs.protected_fifos is {protected:?}, not 1 or more; nothing was checked"
+	);
 	let dir = TempDir::new("fifo-sticky");
 	let fifo = match sticky_fifo(&dir.0) {
 		Ok(fifo) => fifo,
-		Err(why) => {
-			eprintln!("UNKNOWN: {why}; nothing was checked");
-			return;
-		},
+		Err(why) => panic!("UNKNOWN: {why}; nothing was checked"),
 	};
 	let mut reader = std::fs::OpenOptions::new()
 		.read(true)
@@ -1695,13 +1692,11 @@ fn fifo_opens_through_a_cancellable_view_that_create_are_refused_in_a_sticky_dir
 	let mut wrong = Vec::new();
 	for (label, options) in creating_fifo_opens() {
 		let want = error(plain.open_with(&fifo, &options));
-		if want.is_ok() {
-			eprintln!(
-				"UNKNOWN: {label}: the plain open gave {want:?}, so fs.protected_fifos does not hold \
-				 here; nothing was checked"
-			);
-			return;
-		}
+		assert!(
+			want.is_err(),
+			"UNKNOWN: {label}: the plain open gave {want:?}, so fs.protected_fifos does not hold \
+			 here; nothing was checked"
+		);
 		let got = [
 			("blocking", error(scoped.open_with(&fifo, &options))),
 			("async", error(runtime.block_on(fs.open_with(&fifo, &options)))),

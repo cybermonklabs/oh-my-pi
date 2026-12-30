@@ -2094,12 +2094,11 @@ mod tests {
 
 	/// The probe gives this kernel's answer. The Jobs that run these tests set
 	/// `PI_VFS_TEST_KERNEL` to `gvisor` or `linux` from the pod's runtime, not
-	/// from uname; unset, nothing is checked.
+	/// from uname; unset, it checks nothing and panics with `UNKNOWN:` first.
 	#[test]
 	fn the_gvisor_probe_answers_for_this_kernel() {
 		let Ok(kernel) = std::env::var("PI_VFS_TEST_KERNEL") else {
-			eprintln!("UNKNOWN: PI_VFS_TEST_KERNEL is not set; nothing was checked");
-			return;
+			panic!("UNKNOWN: PI_VFS_TEST_KERNEL is not set; nothing was checked");
 		};
 		assert_eq!(on_gvisor(), kernel == "gvisor", "the probe, with PI_VFS_TEST_KERNEL={kernel}");
 	}
@@ -2841,16 +2840,17 @@ mod tests {
 	/// has passed its last check, so the helper then opens the other FIFO, and
 	/// the test fails. Where `/proc/self/fd` reaches the pin only (else the
 	/// drop's peer goes by the name, which names another file, and the drop
-	/// leaves before that check); elsewhere it checks nothing and says so.
+	/// leaves before that check); elsewhere it checks nothing and panics with
+	/// `UNKNOWN:` first.
 	#[test]
 	fn a_drop_leaves_at_once_a_helper_whose_name_names_another_fifo() {
 		const LIMIT: Duration = Duration::from_secs(10);
 		let (_dir, path) = new_fifo();
 		let node = Arc::new(Node::new(&path, &fs::metadata(&path).unwrap(), false, true));
-		if node.reopen.is_none() {
-			eprintln!("UNKNOWN: no /proc/self/fd reaches the pin; nothing was checked");
-			return;
-		}
+		assert!(
+			node.reopen.is_some(),
+			"UNKNOWN: no /proc/self/fd reaches the pin; nothing was checked"
+		);
 		let slot = Slot { hold: true, ..Slot::default() };
 		let shared = Arc::new(Shared { slot: Mutex::new(slot), done: Condvar::new() });
 		let helper = spawn_helper(Arc::clone(&shared), Arc::clone(&node), write_end).unwrap();
@@ -2904,15 +2904,16 @@ mod tests {
 	/// `open(2)` of B ([`wait_in_open`]): a helper still on its way there
 	/// would open the pinned FIFO, which the drop's end completes, and the test
 	/// would pass whatever the drop's wait does. Linux only, as only `/proc`
-	/// shows that; without `/proc/self/task` it checks nothing and says so.
+	/// shows that; without `/proc/self/task` it checks nothing and panics with
+	/// `UNKNOWN:` first.
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn a_drop_stops_waiting_for_a_helper_once_the_name_moves_away() {
 		const LIMIT: Duration = Duration::from_secs(10);
-		if !Path::new("/proc/self/task").is_dir() {
-			eprintln!("UNKNOWN: no /proc/self/task shows the helper in open(2); nothing was checked");
-			return;
-		}
+		assert!(
+			Path::new("/proc/self/task").is_dir(),
+			"UNKNOWN: no /proc/self/task shows the helper in open(2); nothing was checked"
+		);
 		let (_dir, path) = new_fifo();
 		let (aside, other, gone) =
 			(path.with_extension("a"), path.with_extension("b"), path.with_extension("c"));
@@ -3153,15 +3154,15 @@ mod tests {
 	/// ([`wait_in_open`]): a helper still on its way there would open the
 	/// pinned FIFO by then, which the drop's end completes, and the test would
 	/// pass with no bound. Linux only, as only `/proc` shows that; without
-	/// `/proc/self/task` it checks nothing and says so.
+	/// `/proc/self/task` it checks nothing and panics with `UNKNOWN:` first.
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn a_drop_returns_while_its_helper_waits_on_a_fifo_moved_away_from_the_name() {
 		const LIMIT: Duration = Duration::from_secs(10);
-		if !Path::new("/proc/self/task").is_dir() {
-			eprintln!("UNKNOWN: no /proc/self/task shows the helper in open(2); nothing was checked");
-			return;
-		}
+		assert!(
+			Path::new("/proc/self/task").is_dir(),
+			"UNKNOWN: no /proc/self/task shows the helper in open(2); nothing was checked"
+		);
 		let (_dir, path) = new_fifo();
 		let (aside, other) = (path.with_extension("a"), path.with_extension("b"));
 		*SWAPPED.lock() = Some(path.clone());

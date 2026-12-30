@@ -633,10 +633,9 @@ async fn search_reports_a_sparse_file_beyond_the_address_space_and_goes_on() {
 	let tree = temp_tree(&[("small.py", "print(1)\n")]);
 	let file = fs::File::create(tree.root.join("huge.py")).unwrap();
 	if let Err(err) = file.set_len(1 << 50) {
-		eprintln!(
+		panic!(
 			"UNKNOWN: no 1 PiB sparse file on this filesystem ({err}); the search was not checked"
 		);
-		return;
 	}
 	drop(file);
 	let vfs = Fs::native();

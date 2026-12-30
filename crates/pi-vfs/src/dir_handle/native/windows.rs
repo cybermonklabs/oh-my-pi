@@ -1057,7 +1057,8 @@ mod tests {
 	/// without `follow`, as `std::fs::metadata` does. The candidates are a
 	/// file this test holds open with share mode 0 and the system files that
 	/// are locked even against attribute reads; a candidate that answers the
-	/// query is not checked, and when none refused it the test prints UNKNOWN.
+	/// query is not checked, and when none refused it the test panics with
+	/// `UNKNOWN:` as the payload's first line.
 	#[test]
 	fn a_file_that_refuses_the_attribute_query_is_stated_through_std() {
 		let held =
@@ -1094,11 +1095,10 @@ mod tests {
 		}
 		drop(lock);
 		let _ = std::fs::remove_file(&held);
-		if reached.is_empty() {
-			eprintln!(
-				"UNKNOWN: no candidate refused the attribute query ({}); the fallback was not checked",
-				answered.join("; ")
-			);
-		}
+		assert!(
+			!reached.is_empty(),
+			"UNKNOWN: no candidate refused the attribute query ({}); the fallback was not checked",
+			answered.join("; ")
+		);
 	}
 }
