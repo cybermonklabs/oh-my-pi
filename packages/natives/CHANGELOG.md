@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed a timed-out or aborted `grep` of one file over 4 MiB reading on to the end of the file after the call rejected; the streamed read now stops at its next read once the call is cancelled
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
