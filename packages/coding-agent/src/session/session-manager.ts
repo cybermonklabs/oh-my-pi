@@ -12797,10 +12797,13 @@ export class SessionManager {
 				failed = true;
 				// The rejection can be a repair failure that wraps the refusal
 				// (SessionPersistenceIndeterminateError); the queue is where the
-				// refusal itself was admitted (see #noteDiskFailure).
+				// refusal itself was admitted (see #noteDiskFailure). A journal
+				// another writer replaced, found once sealed, is held for no send:
+				// that send would write the transcript over the peer's journal.
 				if (
 					this.#waitsForStore() &&
 					this.#sessionFile &&
+					this.#sealedJournalReplaced !== this.#sessionFile &&
 					!this.#entriesReleased &&
 					!this.#exclusiveStop &&
 					this.#shouldHaveSessionFile()
