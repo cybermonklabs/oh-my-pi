@@ -363,24 +363,38 @@ describe("legacy-pi in-place module loading (issue #1674)", () => {
 		expect(await loadLegacyPiModule(entry)).toMatchObject({ value: "second" });
 	});
 
-	// A `require()` caches the JSON file by its path, not under the reload tag: a load that evaluates the graph again
-	// for an edit to it must read it afresh, not the value it parsed first.
-	it("evaluates the graph again when only a JSON file it requires changed, and reads it afresh", async () => {
-		const dir = await writePackage({
-			"package.json": JSON.stringify({ name: "json-require-reload-ext", type: "module" }),
-			"settings.json": JSON.stringify({ value: "first" }),
-			"index.js": 'const settings = require("./settings.json"); export const value = settings.value;',
-		});
-		const entry = path.join(dir, "index.js");
-		const first = await loadLegacyPiModule(entry);
-		expect(first).toMatchObject({ value: "first" });
-		await fs.writeFile(path.join(dir, "settings.json"), JSON.stringify({ value: "second" }), "utf8");
-		const edited = await loadLegacyPiModule(entry);
-		expect({ evaluatedAgain: edited !== first, value: (edited as { value: string }).value }).toEqual({
-			evaluatedAgain: true,
-			value: "second",
-		});
-	});
+	// A `require()` caches a data file by its path, not under the reload tag: a load that evaluates the graph again for
+	// an edit to it must parse it afresh, not return the value it parsed first. A row for each format Bun's `require()`
+	// parses.
+	const requiredDataFormats = [
+		["json", '{"value":"first"}'],
+		["jsonc", '{"value":"first"} // settings'],
+		["json5", "{value: 'first',}"],
+		["toml", 'value = "first"\n'],
+		["yaml", "value: first\n"],
+		["yml", "value: first\n"],
+	] as const;
+	it.each(requiredDataFormats)(
+		"evaluates the graph again when only a .%s file it requires changed, and reads it afresh",
+		async (extension, original) => {
+			const settings = `settings.${extension}`;
+			const dir = await writePackage({
+				"package.json": JSON.stringify({ name: `${extension}-require-reload-ext`, type: "module" }),
+				[settings]: original,
+				"index.js": `const settings = require("./${settings}"); export const value = settings.value;`,
+			});
+			const entry = path.join(dir, "index.js");
+			const first = await loadLegacyPiModule(entry);
+			expect(first).toMatchObject({ value: "first" });
+			expect(await loadLegacyPiModule(entry)).toBe(first);
+			await fs.writeFile(path.join(dir, settings), original.replace("first", "second"), "utf8");
+			const edited = await loadLegacyPiModule(entry);
+			expect({ evaluatedAgain: edited !== first, value: (edited as { value: string }).value }).toEqual({
+				evaluatedAgain: true,
+				value: "second",
+			});
+		},
+	);
 
 	it("evaluates the graph again when only a JSON file of a bare dependency it imports changed", async () => {
 		const dir = await writePackage({
@@ -395,6 +409,84 @@ describe("legacy-pi in-place module loading (issue #1674)", () => {
 		await fs.writeFile(data, JSON.stringify({ value: "second" }), "utf8");
 		expect(await loadLegacyPiModule(entry)).toMatchObject({ value: "second" });
 	});
+
+	// Bun reads a data file a package `imports` alias selects itself; the load imports it again under its reload tag, as
+	// it does a relative one, so a load that evaluates the graph again reads its current bytes. The relative path is
+	// the control.
+	const jsonImportSpecifiers = [
+		["relative path", "./selected.json"],
+		["literal alias", "#literal"],
+		["conditional alias", "#conditional"],
+	] as const;
+	it.each(jsonImportSpecifiers)(
+		"evaluates the graph again when only a JSON file it imports through a %s changed, and reads it afresh",
+		async (mode, specifier) => {
+			const dir = await writePackage({
+				"package.json": JSON.stringify({
+					name: `json-${mode.replace(" ", "-")}-ext`,
+					type: "module",
+					imports: {
+						"#literal": "./selected.json",
+						"#conditional": { import: "./selected.json", require: "./unused.json" },
+					},
+				}),
+				"selected.json": JSON.stringify({ value: "first" }),
+				"unused.json": JSON.stringify({ value: "unused" }),
+				"index.js": `import data from "${specifier}"; export const value = data.value;`,
+			});
+			const entry = path.join(dir, "index.js");
+			const first = await loadLegacyPiModule(entry);
+			expect(first).toMatchObject({ value: "first" });
+			expect(await loadLegacyPiModule(entry)).toBe(first);
+			await fs.writeFile(path.join(dir, "unused.json"), JSON.stringify({ value: "irrelevant edit" }));
+			expect(await loadLegacyPiModule(entry)).toBe(first);
+			await fs.writeFile(path.join(dir, "selected.json"), JSON.stringify({ value: "second" }));
+			const edited = await loadLegacyPiModule(entry);
+			expect({ evaluatedAgain: edited !== first, value: (edited as { value: string }).value }).toEqual({
+				evaluatedAgain: true,
+				value: "second",
+			});
+		},
+	);
+
+	// A direct dependency's module is a module of its own each load (the extension imports it under the load's tag),
+	// and so is a data file it imports through an alias or a package of its own, although its source imports keep
+	// query-free paths.
+	const dependencyJsonImports = [
+		["its own alias", "#settings", "data-reader"],
+		["another package", "data-store/settings.json", "data-store"],
+	] as const;
+	it.each(dependencyJsonImports)(
+		"reads afresh a JSON file a dependency imports through %s when only that file changed",
+		async (mode, specifier, owner) => {
+			const dir = await writePackage({
+				"package.json": JSON.stringify({ name: `dependency-json-${owner}-ext`, type: "module" }),
+				"node_modules/data-reader/package.json": JSON.stringify({
+					name: "data-reader",
+					version: "1.0.0",
+					type: "module",
+					exports: "./index.js",
+					imports: { "#settings": "./settings.json" },
+				}),
+				"node_modules/data-reader/settings.json": JSON.stringify({ value: "first" }),
+				"node_modules/data-reader/index.js": `import data from "${specifier}"; export const value = data.value;`,
+				"node_modules/data-store/package.json": JSON.stringify({ name: "data-store", version: "1.0.0" }),
+				"node_modules/data-store/settings.json": JSON.stringify({ value: "first" }),
+				"index.js": 'export { value } from "data-reader";',
+			});
+			const entry = path.join(dir, "index.js");
+			const first = await loadLegacyPiModule(entry);
+			expect(first).toMatchObject({ value: "first" });
+			expect(await loadLegacyPiModule(entry)).toBe(first);
+			const settings = path.join(dir, "node_modules", owner, "settings.json");
+			await fs.writeFile(settings, JSON.stringify({ value: "second" }));
+			const edited = await loadLegacyPiModule(entry);
+			expect({ evaluatedAgain: edited !== first, value: (edited as { value: string }).value }).toEqual({
+				evaluatedAgain: true,
+				value: "second",
+			});
+		},
+	);
 
 	// A package whose `import` and `require` conditions select different JSON files: a load reads the one its caller's
 	// condition selects, so an edit to that one alone evaluates the graph again and reads it afresh, and an edit to the

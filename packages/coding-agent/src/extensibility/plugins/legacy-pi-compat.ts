@@ -1145,9 +1145,12 @@ function toImportSpecifier(resolvedPath: string): string {
  * same-process reloads. `resolvedImportMtimeTag` can disable the tag for
  * resolved package and bare ESM imports inside third-party dependencies, whose
  * transitive ESM imports retain a query-free importer path for Bun's runtime
- * `node_modules` resolution. Host package rewrites (legacy
- * `@(scope)/pi-*`, TypeBox shim) always emit `file://` URLs because they resolve
- * to in-process host code that never changes between reloads.
+ * `node_modules` resolution. An alias or bare import of a data file (JSON
+ * settings, a text asset), which imports nothing, always carries `mtimeTag`, as
+ * a relative one does, so a reload reads its current bytes. Host package
+ * rewrites (legacy `@(scope)/pi-*`, TypeBox shim) always emit `file://` URLs
+ * because they resolve to in-process host code that never changes between
+ * reloads.
  */
 async function rewriteLegacyExtensionSource(
 	source: string,
@@ -1160,6 +1163,8 @@ async function rewriteLegacyExtensionSource(
 	await ensureLegacyPiOverridesReady();
 	const references = getExtensionSourceAnalysis(source, importerPath).references;
 	const replacements: Array<ExtensionSpecifierReference & { replacement: string }> = [];
+	const importTag = (target: string): string | null =>
+		isReloadableDataFile(target) ? mtimeTag : resolvedImportMtimeTag;
 	for (const reference of references) {
 		if (reference.kind !== "import") continue;
 
@@ -1178,12 +1183,14 @@ async function rewriteLegacyExtensionSource(
 			replacement = toImportSpecifier(TYPEBOX_SHIM_PATH);
 		}
 		if (!replacement && specifier.startsWith("#")) {
-			const resolved = packageImportPath(specifier, await resolvePackageImportSpecifier(specifier, importerPath));
-			if (resolved) replacement = toGraphImportSpecifier(resolved, resolvedImportMtimeTag);
+			const resolved =
+				packageImportPath(specifier, await resolvePackageImportSpecifier(specifier, importerPath)) ??
+				resolvePackageImportDataFile(specifier, importerPath);
+			if (resolved) replacement = toGraphImportSpecifier(resolved, importTag(resolved));
 		}
 		if (!replacement && isBareExtensionDependencySpecifier(specifier)) {
 			const resolved = await resolveExtensionBareDependency(specifier, importerPath);
-			if (resolved) replacement = toGraphImportSpecifier(resolved, resolvedImportMtimeTag);
+			if (resolved) replacement = toGraphImportSpecifier(resolved, importTag(resolved));
 		}
 		if (!replacement && mtimeTag && /^\.\.?\//.test(specifier) && !specifier.includes("?")) {
 			replacement = `${specifier}?mtime=${mtimeTag}`;
@@ -1241,6 +1248,26 @@ async function pathExists(p: string): Promise<boolean> {
 function hasSourceModuleExtension(p: string): boolean {
 	const ext = path.extname(p).toLowerCase();
 	return (SOURCE_MODULE_EXTENSIONS as readonly string[]).includes(ext);
+}
+
+/** A file an import reads as data: no source module, and no native addon, which a process loads once. */
+function isReloadableDataFile(p: string): boolean {
+	return !hasSourceModuleExtension(p) && path.extname(p).toLowerCase() !== ".node";
+}
+
+/**
+ * The data file a package `imports` alias (`#…`) selects for an `import`, as Bun resolves it from `importerPath`
+ * (with the `import` condition); null when the alias selects a module, a native addon or nothing. The extension's
+ * own alias resolution keeps source modules only.
+ */
+function resolvePackageImportDataFile(specifier: string, importerPath: string): string | null {
+	let resolved: string;
+	try {
+		resolved = Bun.resolveSync(specifier, path.dirname(importerPath));
+	} catch {
+		return null;
+	}
+	return path.isAbsolute(resolved) && isReloadableDataFile(resolved) ? resolved : null;
 }
 
 async function resolveSourceModuleFile(basePath: string): Promise<string | null> {
