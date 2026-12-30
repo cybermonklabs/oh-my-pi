@@ -5,17 +5,21 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
 	createProductionChildEnv,
+	createTestChildEnv,
 	createTestPath,
 	isMachineEnvName,
 	type PathProbe,
 	planTestPath,
+	TEST_CHROME_CONTROL,
 	TEST_ENV_NAMES,
+	testChromeEnv,
 	windowsLauncher,
 } from "./test-env";
 
 const REPO_ROOT = path.join(import.meta.dir, "..");
 const ENV_MODULE = path.join(REPO_ROOT, "packages", "utils", "src", "env.ts");
 const PRELOAD = path.join(import.meta.dir, "test-preload.ts");
+const LAUNCH_MODULE = path.join(REPO_ROOT, "packages", "coding-agent", "src", "tools", "browser", "launch.ts");
 
 /** A Bun process that runs `script` as `bun test` runs a test file: the repository's preload first. */
 function preloadedEval(script: string): string[] {
@@ -354,6 +358,7 @@ describe("test environment", () => {
 			"EMAIL",
 			"COLUMNS",
 			"LINES",
+			"PUPPETEER_EXECUTABLE_PATH",
 		]) {
 			expect({ name, removed: isMachineEnvName(name) }).toEqual({ name, removed: true });
 		}
@@ -362,6 +367,7 @@ describe("test environment", () => {
 			"HOME",
 			"PI_TEST_RUNTIME",
 			"OMP_TEST_TIMEOUT",
+			TEST_CHROME_CONTROL,
 			"GITHUB_ACTIONS",
 			"PI_PYTHON_INTEGRATION",
 		]) {
@@ -372,8 +378,8 @@ describe("test environment", () => {
 	it.skipIf(process.platform === "win32")("starts this process and its children without them", () => {
 		// The preload ran in this process: the ambient names are gone from every place a child
 		// reads, and the only machine names left are the omp directories and git and jj
-		// configuration it set itself.
-		const ownNames = new Set<string>(TEST_ENV_NAMES);
+		// configuration it set itself, and the Chrome a runner named (testChromeEnv).
+		const ownNames = new Set<string>([...TEST_ENV_NAMES, ...Object.keys(testChromeEnv(process.env))]);
 		const leaked = Object.keys(process.env).filter(isMachineEnvName);
 		expect(leaked.filter(name => !ownNames.has(name))).toEqual([]);
 		const child = Bun.spawnSync(["/usr/bin/env"], { stdout: "pipe" });
@@ -384,6 +390,93 @@ describe("test environment", () => {
 			.filter(name => name !== "" && !ownNames.has(name) && isMachineEnvName(name));
 		expect(childNames).toEqual([]);
 	});
+
+	it("gives a test process the Chrome its runner names, and no Chrome the machine names", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-test-chrome-"));
+		try {
+			const chrome = path.join(dir, "chrome");
+			fs.writeFileSync(chrome, "#!/bin/sh\n");
+			fs.chmodSync(chrome, 0o755);
+			expect(testChromeEnv({})).toEqual({});
+			expect(testChromeEnv({ [TEST_CHROME_CONTROL]: " " })).toEqual({});
+			const both = { [TEST_CHROME_CONTROL]: chrome, PUPPETEER_EXECUTABLE_PATH: chrome };
+			expect(testChromeEnv({ [TEST_CHROME_CONTROL]: chrome })).toEqual(both);
+			// A relative path goes on as the absolute one, since a package's tests start in another directory.
+			expect(testChromeEnv({ [TEST_CHROME_CONTROL]: path.relative(process.cwd(), chrome) })).toEqual(both);
+			// The product's own name, from the developer's shell or a runner, reaches no test.
+			expect(createTestChildEnv({ PUPPETEER_EXECUTABLE_PATH: chrome }).PUPPETEER_EXECUTABLE_PATH).toBeUndefined();
+			expect(
+				createTestChildEnv({ PUPPETEER_EXECUTABLE_PATH: "/elsewhere/chrome", [TEST_CHROME_CONTROL]: chrome })
+					.PUPPETEER_EXECUTABLE_PATH,
+			).toBe(chrome);
+			// A name of no executable file stops the run instead of leaving the Chromium-gated cases to skip.
+			const missing = path.join(dir, "missing");
+			const unrunnable = path.join(dir, "unrunnable");
+			fs.writeFileSync(unrunnable, "#!/bin/sh\n");
+			fs.chmodSync(unrunnable, 0o644);
+			const refused = [missing, dir, ...(process.platform === "win32" ? [] : [unrunnable])];
+			for (const file of refused) {
+				expect(() => testChromeEnv({ [TEST_CHROME_CONTROL]: file })).toThrow(
+					`${TEST_CHROME_CONTROL} names ${file}, which is not an executable file`,
+				);
+			}
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"resolves the runner's Chrome in a preloaded process, and stops one whose Chrome is missing",
+		async () => {
+			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-test-chrome-"));
+			try {
+				const chrome = path.join(dir, "chrome");
+				fs.writeFileSync(chrome, "#!/bin/sh\n");
+				fs.chmodSync(chrome, 0o755);
+				const base: Record<string, string | undefined> = { ...process.env };
+				delete base.PUPPETEER_EXECUTABLE_PATH;
+				delete base[TEST_CHROME_CONTROL];
+				// What launch.ts resolves is what every browser test launches.
+				const script = `const { ensureChromiumExecutable } = await import(${JSON.stringify(LAUNCH_MODULE)});\nprocess.stdout.write(JSON.stringify({ env: process.env.PUPPETEER_EXECUTABLE_PATH ?? null, chrome: await ensureChromiumExecutable() }));`;
+				const named = await probe<{ env: string | null; chrome: string }>(preloadedEval(script), {
+					env: { ...base, PUPPETEER_EXECUTABLE_PATH: "/elsewhere/chrome", [TEST_CHROME_CONTROL]: chrome },
+				});
+				expect(named).toEqual({ env: chrome, chrome });
+				const unnamed = await probe<{ env: string | null }>(
+					preloadedEval(
+						"process.stdout.write(JSON.stringify({ env: process.env.PUPPETEER_EXECUTABLE_PATH ?? null }));",
+					),
+					{ env: { ...base, PUPPETEER_EXECUTABLE_PATH: chrome } },
+				);
+				expect(unnamed).toEqual({ env: null });
+				// A runner that names it relative to the directory it started in passes the absolute path on,
+				// so the tests of a package, started in that package's directory, still find it.
+				const forwarded = createTestChildEnv({
+					...base,
+					[TEST_CHROME_CONTROL]: path.relative(process.cwd(), chrome),
+				});
+				const moved = await probe<{ env: string | null; chrome: string }>(preloadedEval(script), {
+					cwd: os.tmpdir(),
+					env: forwarded,
+				});
+				expect(moved).toEqual({ env: chrome, chrome });
+				const missing = path.join(dir, "missing");
+				const stopped = Bun.spawnSync(preloadedEval("process.stdout.write('ran');"), {
+					env: { ...base, [TEST_CHROME_CONTROL]: missing },
+					stdout: "pipe",
+					stderr: "pipe",
+				});
+				expect(stopped.exitCode).not.toBe(0);
+				expect(stopped.stdout.toString()).toBe("");
+				expect(stopped.stderr.toString()).toContain(
+					`${TEST_CHROME_CONTROL} names ${missing}, which is not an executable file`,
+				);
+			} finally {
+				fs.rmSync(dir, { recursive: true, force: true });
+			}
+		},
+		20_000,
+	);
 
 	it("keeps omp's state, data and caches out of the home's .omp, except the shared downloads", async () => {
 		const home = fs.mkdtempSync(path.join(os.tmpdir(), "omp-test-home-dirs-"));
