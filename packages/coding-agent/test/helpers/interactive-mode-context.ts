@@ -168,7 +168,7 @@ export function createSessionStub(
 		hasBuiltInTool: () => true,
 		getLastAssistantMessage: () => undefined,
 		agent: {
-			state: { streamMessage: null },
+			state: { streamMessage: null, messages: [] },
 			getPendingToolResults: () => [],
 			metadataForProvider: () => undefined,
 		},

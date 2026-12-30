@@ -31,8 +31,16 @@ export const frameDefs = {
 			"httpStatus?": "number.integer",
 			retryable: doc("boolean", "Transient: resubmitting later may succeed (omp's own retries are exhausted)."),
 			"code?": doc(
-				"'cost_cap'",
-				"`cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request.",
+				"'cost_cap' | 'model_cooldown' | 'no_route'",
+				"`cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request. `model_cooldown`: every model the turn can use is cooling past `retry.maxDelayMs`, so omp sent nothing; retryable after `retryAtMs`. `no_route`: no model the turn can use may serve it and none is cooling, so omp sent nothing.",
+			),
+			"route?": doc(
+				"string",
+				"For `model_cooldown`: the model whose cooldown ends soonest; for `no_route`: the model the turn asked for.",
+			),
+			"retryAtMs?": doc(
+				"number.integer",
+				"When to try again (epoch ms): for `model_cooldown`, when that cooldown ends.",
 			),
 		},
 		'Failure detail of a `prompt_result` with `status: "error"`.',

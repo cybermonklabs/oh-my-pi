@@ -390,6 +390,8 @@ function serveModelRegistry(state: PeerAuthState): RpcServe<ModelRegistry, Model
 			};
 		},
 		invalidateCommandConfigs: (registry, provider) => registry.invalidateCommandConfigs(provider),
+		suppressSelector: (registry, selector, untilMs, detail) => registry.suppressSelector(selector, untilMs, detail),
+		clearSuppressedSelectors: registry => registry.clearSuppressedSelectors(),
 		refresh: (registry, strategy, options) => registry.refresh(strategy, options),
 		refreshProvider: (registry, providerId, strategy, options) =>
 			registry.refreshProvider(providerId, strategy, options),

@@ -204,9 +204,13 @@ export type RpcCommand =
 // ============================================================================
 
 export interface RpcSessionState {
+	/** The model that serves the session: `requestedModel`, or a fallback of it. */
 	model?: Model;
+	/** The effort `model` runs at. */
 	thinkingLevel: ThinkingLevel | undefined;
-	/** The user's thinking selector: `auto` while auto mode picks the effort. */
+	/** The model the session asks for; it differs from `model` while a fallback serves. */
+	requestedModel?: Model;
+	/** The user's thinking selector for `requestedModel`: `auto` while auto mode picks the effort. */
 	configuredThinkingLevel?: ConfiguredThinkingLevel;
 	/** Selectors the active model accepts: `off`, `auto`, then its efforts. */
 	thinkingLevels?: ConfiguredThinkingLevel[];
@@ -308,8 +312,18 @@ export interface RpcPromptError {
 	httpStatus?: number;
 	/** The failure is classified transient: resubmitting later may succeed. OMP's own retries are already exhausted. */
 	retryable: boolean;
-	/** `cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request. */
-	code?: "cost_cap";
+	/**
+	 * `cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request.
+	 * `model_cooldown` (retryable): every model the turn can use is cooling past `retry.maxDelayMs`, so omp sent
+	 * nothing; resubmit after `retryAtMs`.
+	 * `no_route`: no model the turn can use may serve it (each is above the effort cap or held back by the turn) and
+	 * none is cooling, so omp sent nothing.
+	 */
+	code?: "cost_cap" | "model_cooldown" | "no_route";
+	/** For `model_cooldown`: the model whose cooldown ends soonest; for `no_route`: the model the turn asked for. */
+	route?: string;
+	/** When to try again (epoch ms): for `model_cooldown`, when that cooldown ends. */
+	retryAtMs?: number;
 }
 
 /**

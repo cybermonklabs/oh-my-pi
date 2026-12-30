@@ -13,7 +13,7 @@
  * queue reports at the first yield after its own message left the queue, and
  * `aborted` once a host queue edit takes that message back.
  */
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage, AgentRouteStop } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { stripRawHttpRequestDiagnostics } from "@oh-my-pi/pi-ai/utils/http-inspector";
@@ -245,7 +245,7 @@ export class RpcPromptResults {
 		if (this.#open.size === 0) return;
 		if (event.type !== "agent_end" && (event.type !== "agent_pause" || !event.yielded)) return;
 		// A request the cost gate refused during this run is its outcome, whatever message ended it.
-		const outcome = this.#costCapOutcome(this.#refusalAtRunStart) ?? runOutcome(event.messages);
+		const outcome = this.#costCapOutcome(this.#refusalAtRunStart) ?? runOutcome(event.messages, event.stop);
 		// A joined prompt with no message of its own on a queue waits until no steer/follow-up stays queued.
 		const queueDrained = this.#session.queuedMessageCount === 0;
 		for (const [ticket, open] of this.#open) {
@@ -301,8 +301,15 @@ function costCapOutcome(refusal: CostCapRefusal): RunOutcome {
 	return { status: "error", error: { message: refusal.message, retryable: false, code: "cost_cap" } };
 }
 
-/** Outcome of a run, read from its final assistant message. */
-function runOutcome(messages: readonly AgentMessage[]): RunOutcome {
+/** The error of a prompt whose run its route hook ended before any request. ACP mode answers with it too. */
+export function routeStopError(stop: AgentRouteStop): RpcPromptError {
+	const { reason, retryable, code, route, retryAtMs } = stop;
+	return { message: reason, retryable, code, route, ...(retryAtMs !== undefined ? { retryAtMs } : {}) };
+}
+
+/** Outcome of a run: the stop its route hook ended it with, else what its final assistant message says. */
+function runOutcome(messages: readonly AgentMessage[], stop: AgentRouteStop | undefined): RunOutcome {
+	if (stop) return { status: "error", error: routeStopError(stop) };
 	for (let index = messages.length - 1; index >= 0; index--) {
 		const message = messages[index];
 		if (message.role !== "assistant") continue;

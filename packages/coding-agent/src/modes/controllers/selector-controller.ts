@@ -866,7 +866,7 @@ export class SelectorController {
 	async showAgentsDashboard(): Promise<void> {
 		if (this.#focusOpenMenu("agents-dashboard")) return;
 		const menu = this.#claimMenu("agents-dashboard");
-		const activeModel = this.ctx.session.model;
+		const activeModel = this.ctx.session.requestedModel ?? this.ctx.session.model;
 		const activeModelPattern = activeModel ? `${activeModel.provider}/${activeModel.id}` : undefined;
 		const defaultModelPattern = this.ctx.settings.getModelRole("default");
 		const deps = createAgentsHubDeps(
@@ -1037,11 +1037,13 @@ export class SelectorController {
 			targets?.reduce((max, { session }) => Math.max(max, session.getContextUsage()?.tokens ?? 0), 0) ??
 			viewed.getContextUsage()?.tokens ??
 			0;
-		const current = viewed.model;
+		const current = viewed.requestedModel ?? viewed.model;
 		const quickRoleOrder = targets ? [] : cfgCycleOrder.get(this.ctx.settings);
 		const quickRoleCycle = targets ? undefined : viewed.getRoleModelCycle(quickRoleOrder);
 		const currentSelector =
-			current && (!targets || targets.every(({ session }) => routedModelsAreEqual(session.model, current)))
+			current &&
+			(!targets ||
+				targets.every(({ session }) => routedModelsAreEqual(session.requestedModel ?? session.model, current)))
 				? `${current.provider}/${current.id}`
 				: undefined;
 		// Preselect the effective Task model in task mode: the configured override,
@@ -1365,7 +1367,7 @@ export class SelectorController {
 							const resolved = resolveModelRoleValue(fallbackRoleValue, roleModelCandidates(session), {
 								settings: this.ctx.settings,
 							});
-							const liveDiffers = !routedModelsAreEqual(session.model, resolved.model);
+							const liveDiffers = !routedModelsAreEqual(session.requestedModel ?? session.model, resolved.model);
 							if (resolved.model && (fallbackRoleValue !== previousEffectiveRoleValue || liveDiffers)) {
 								const fallbackModel = resolved.model;
 								const isAuto = resolved.thinkingLevel === AUTO_THINKING;
@@ -1515,7 +1517,7 @@ export class SelectorController {
 					options: {
 						initialProviderId: hubOptions.initialProviderId,
 						currentSelector: () => {
-							const model = this.ctx.session.model;
+							const model = this.ctx.session.requestedModel ?? this.ctx.session.model;
 							return model ? `${model.provider}/${model.id}` : undefined;
 						},
 					},

@@ -2876,10 +2876,14 @@ func (v *ModelPresetsState) decodeFrom(raw map[string]json.RawMessage) error {
 }
 
 type SessionState struct {
-	SessionID     string         `json:"sessionId"`
-	Model         *ModelInfo     `json:"model,omitempty"`
+	SessionID string `json:"sessionId"`
+	// The model that serves the session: `requestedModel`, or a fallback of it.
+	Model *ModelInfo `json:"model,omitempty"`
+	// The effort `model` runs at.
 	ThinkingLevel *ThinkingLevel `json:"thinkingLevel,omitempty"`
-	// The user's thinking selector: `auto` while auto mode picks the effort, else `thinkingLevel`.
+	// The model the session asks for. It differs from `model` while a fallback serves; the session goes back to it.
+	RequestedModel *ModelInfo `json:"requestedModel,omitempty"`
+	// The user's thinking selector for `requestedModel`: `auto` while auto mode picks the effort.
 	ConfiguredThinkingLevel *ConfiguredThinkingLevel `json:"configuredThinkingLevel,omitempty"`
 	// Selectors the active model accepts, as omp's thinking selector lists them: `off`, `auto`, then its efforts.
 	ThinkingLevels []ConfiguredThinkingLevel `json:"thinkingLevels,omitempty"`
@@ -2950,6 +2954,7 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("sessionId", &out.SessionID)
 	d.optional("model", &out.Model)
 	d.optional("thinkingLevel", &out.ThinkingLevel)
+	d.optional("requestedModel", &out.RequestedModel)
 	d.optional("configuredThinkingLevel", &out.ConfiguredThinkingLevel)
 	d.optional("thinkingLevels", &out.ThinkingLevels)
 	d.defaulted("isStreaming", &out.IsStreaming, `false`)
@@ -4408,6 +4413,7 @@ type AgentEndEvent struct {
 	AwaitingAsyncWork *bool                      `json:"awaitingAsyncWork,omitempty"`
 	Telemetry         map[string]json.RawMessage `json:"telemetry,omitempty"`
 	Coverage          map[string]json.RawMessage `json:"coverage,omitempty"`
+	Stop              map[string]json.RawMessage `json:"stop,omitempty"`
 }
 
 func (v *AgentEndEvent) UnmarshalJSON(data []byte) error {
@@ -4425,6 +4431,7 @@ func (v *AgentEndEvent) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("awaitingAsyncWork", &out.AwaitingAsyncWork)
 	d.optional("telemetry", &out.Telemetry)
 	d.optional("coverage", &out.Coverage)
+	d.optional("stop", &out.Stop)
 	if d.err != nil {
 		return d.err
 	}
@@ -5615,8 +5622,12 @@ type PromptError struct {
 	Provider   *string `json:"provider,omitempty"`
 	Model      *string `json:"model,omitempty"`
 	HTTPStatus *int64  `json:"httpStatus,omitempty"`
-	// `cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request.
+	// `cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request. `model_cooldown`: every model the turn can use is cooling past `retry.maxDelayMs`, so omp sent nothing; retryable after `retryAtMs`. `no_route`: no model the turn can use may serve it and none is cooling, so omp sent nothing.
 	Code *PromptErrorCode `json:"code,omitempty"`
+	// For `model_cooldown`: the model whose cooldown ends soonest; for `no_route`: the model the turn asked for.
+	Route *string `json:"route,omitempty"`
+	// When to try again (epoch ms): for `model_cooldown`, when that cooldown ends.
+	RetryAtMs *int64 `json:"retryAtMs,omitempty"`
 }
 
 func (v *PromptError) UnmarshalJSON(data []byte) error {
@@ -5632,6 +5643,8 @@ func (v *PromptError) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("model", &out.Model)
 	d.optional("httpStatus", &out.HTTPStatus)
 	d.optional("code", &out.Code)
+	d.optional("route", &out.Route)
+	d.optional("retryAtMs", &out.RetryAtMs)
 	if d.err != nil {
 		return d.err
 	}
@@ -5642,7 +5655,9 @@ func (v *PromptError) decodeFrom(raw map[string]json.RawMessage) error {
 type PromptErrorCode string
 
 const (
-	PromptErrorCodeCostCap PromptErrorCode = "cost_cap"
+	PromptErrorCodeCostCap       PromptErrorCode = "cost_cap"
+	PromptErrorCodeModelCooldown PromptErrorCode = "model_cooldown"
+	PromptErrorCodeNoRoute       PromptErrorCode = "no_route"
 )
 
 func (v *PromptErrorCode) UnmarshalJSON(data []byte) error {
@@ -5651,7 +5666,7 @@ func (v *PromptErrorCode) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch value := PromptErrorCode(s); value {
-	case PromptErrorCodeCostCap:
+	case PromptErrorCodeCostCap, PromptErrorCodeModelCooldown, PromptErrorCodeNoRoute:
 		*v = value
 		return nil
 	}

@@ -153,8 +153,10 @@ export interface AgentSessionHandle {
 	readonly messages: AgentMessage[];
 	/** Current transcript path, or undefined when sessions are disabled. */
 	readonly sessionFile: string | undefined;
-	/** Current model, when selected. */
+	/** The model serving the session's requests, when one is selected: {@link requestedModel} or a fallback of it. */
 	readonly model: Model | undefined;
+	/** The model the session asked for. */
+	readonly requestedModel: Model | undefined;
 	/** Effective thinking level applied to the agent. */
 	readonly thinkingLevel: ThinkingLevel | undefined;
 	/** Model actually serving requests when a fallback is active. */

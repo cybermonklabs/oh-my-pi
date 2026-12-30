@@ -653,6 +653,8 @@ export interface SessionMaintenanceHost {
 	activeRunStopped(): boolean;
 	isSessionTransitioning(): boolean;
 	waitForIdle(): Promise<void>;
+	/** Whether a run left its route at a turn boundary and the run that takes its turn has not started. */
+	changesRoute(): boolean;
 	promptGeneration(): number;
 	sessionId(): string;
 	messages(): AgentMessage[];
@@ -1893,7 +1895,8 @@ export class SessionMaintenance {
 				// A run that `abort()` already stopped ends for good: an explicit stop wins over this pass. The session
 				// records which run it stopped. Its abort flag can stay up or drop for another run, and the agent also
 				// aborts a run's signal to cancel a queued delivery whose turn goes on.
-				const interruptedActiveTurn = this.#host.agent.state.isStreaming && !this.#host.activeRunStopped();
+				const interruptedActiveTurn =
+					(this.#host.agent.state.isStreaming || this.#host.changesRoute()) && !this.#host.activeRunStopped();
 				// The abort below moves the generation by one. Another move while it waits (an explicit abort, a
 				// session change) ends the turn for good, so the resume keeps the generation this abort made.
 				const generationBeforeAbort = this.#host.promptGeneration();

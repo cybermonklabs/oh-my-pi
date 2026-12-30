@@ -145,6 +145,7 @@ function newSession(options: SessionOptions = {}): TestSession {
 			getApiKey: async () => "test-key",
 			find: (provider: string, id: string) =>
 				MODELS.find(candidate => candidate.provider === provider && candidate.id === id),
+			selectorSuppression: () => undefined,
 			isUsingOAuth: () => false,
 		} as never,
 		toolRegistry,

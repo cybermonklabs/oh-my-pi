@@ -224,6 +224,8 @@ const VIEW_REVALIDATE_MS = 5 * 60_000;
 /** Let another startup publish its local roster without waiting out a crashed owner's lease. */
 const LOCAL_PROBE_JOIN_MS = 750;
 const LOCAL_PROBE_POLL_MS = 25;
+/** The last moment a `Date` can hold (epoch ms). */
+const MAX_DATE_MS = 8.64e15;
 /** `scheme://user:pass@` in free text (e.g. a fetch error echoing the request URL). */
 const URL_USERINFO_RE = /([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi;
 const BUILT_IN_MODEL_MANAGER_PROVIDER_IDS: Readonly<Record<string, true>> = Object.freeze(
@@ -594,8 +596,6 @@ interface EndpointProbeTarget {
 export interface ModelRegistryRefreshOptions {
 	/** Explicit user refresh: re-mint command credentials and bypass implicit local discovery cooldowns. */
 	refreshCommandCredentials?: boolean;
-	/** Keep the cooldowns {@link ModelRegistry.suppressSelector} recorded instead of clearing them. */
-	keepSuppressedSelectors?: boolean;
 }
 
 /** Authentication material returned to legacy extensions for one model request. */
@@ -707,7 +707,8 @@ export class ModelRegistry {
 	#registeredProviderSources: Set<string> = new Set();
 	#providerDiscoveryStates: Map<string, ProviderDiscoveryState> = new Map();
 	#cacheDbPath?: string;
-	#suppressedSelectors: Map<string, number> = new Map();
+	/** Each cooling route's cooldown ({@link SelectorCooldown}); the model router writes them (`model-router.ts`). */
+	#suppressedSelectors: Map<string, SelectorCooldown> = new Map();
 	#backgroundRefresh?: Promise<void>;
 	/** When the last catalog refresh that may reach the network started; undefined until one runs. */
 	#lastOnlineRefreshAt?: number;
@@ -1100,7 +1101,14 @@ export class ModelRegistry {
 		if (this.#mirrorListeners.size === 0) this.#mirroredDiscovery = discovery;
 		this.#mirrorListeners.add(listener);
 		return {
-			snapshot: { seq: this.#mirrorSeq, changes: [...this.#runtimeRegistrations], discovery },
+			snapshot: {
+				seq: this.#mirrorSeq,
+				changes: [
+					...this.#runtimeRegistrations,
+					{ kind: "cooldowns", entries: [...this.#suppressedSelectors], seq: this.#mirrorSeq },
+				],
+				discovery,
+			},
 			unsubscribe: () => {
 				this.#mirrorListeners.delete(listener);
 			},
@@ -1117,7 +1125,14 @@ export class ModelRegistry {
 		let restoreDiscovery = false;
 		for (const change of batch.changes) {
 			if (change.seq <= this.#mirrorSeq) continue;
-			if (change.kind !== "invalidateProjections" && change.kind !== "invalidateCommands") restoreDiscovery = true;
+			if (
+				change.kind !== "invalidateProjections" &&
+				change.kind !== "invalidateCommands" &&
+				change.kind !== "cooldowns" &&
+				change.kind !== "clearCooldowns"
+			) {
+				restoreDiscovery = true;
+			}
 			try {
 				if (change.kind === "register" && this.#hasFullSnapshot) this.#deferMirrorComposition();
 				this.#applyMirrorChange(change);
@@ -1159,6 +1174,14 @@ export class ModelRegistry {
 				// Local caches only: forwarding to the owner would echo the invalidation back.
 				if (change.provider === undefined) invalidateAllCommandConfigs();
 				else this.#invalidateLocalProviderCommandConfigs(change.provider);
+				return;
+			case "cooldowns":
+				// The owner's cooldowns beside this mirror's own: one this mirror recorded that has not reached the
+				// owner yet stands until a cooldown of the owner's replaces it.
+				for (const [key, cooldown] of change.entries) this.#keepStandingCooldown(key, cooldown);
+				return;
+			case "clearCooldowns":
+				this.#suppressedSelectors.clear();
 				return;
 		}
 	}
@@ -1306,7 +1329,7 @@ export class ModelRegistry {
 		// network for catalogs" — the unscoped model hub opens with that strategy
 		// as a background reconcile, and must not spawn `!command` helpers.
 		this.#reloadStaticModelsForRefresh(options);
-		if (!options?.keepSuppressedSelectors) this.#suppressedSelectors.clear();
+		this.#dropExpiredSuppressedSelectors();
 		if (strategy !== "offline") this.#lastOnlineRefreshAt = Date.now();
 		const probes = strategy === "offline" ? undefined : this.#probeEndpointTypes();
 		await this.#refreshRuntimeDiscoveries(
@@ -1637,9 +1660,8 @@ export class ModelRegistry {
 		if (this.#lastOnlineRefreshAt === undefined) return changed;
 		if (Date.now() - this.#lastOnlineRefreshAt >= DEFAULT_CACHE_TTL_MS) {
 			// Providers whose cache is still fresh (another process refreshed them)
-			// replay it; only expired ones fetch. Opening a picker lifts no
-			// retry-fallback cooldown.
-			this.#startBackgroundRefresh("online-if-uncached", { keepSuppressedSelectors: true });
+			// replay it; only expired ones fetch.
+			this.#startBackgroundRefresh("online-if-uncached");
 			await this.#backgroundRefresh;
 			return true;
 		}
@@ -1724,11 +1746,7 @@ export class ModelRegistry {
 		// other explicit callers) pass refreshCommandCredentials to re-mint
 		// `!command` keys and headers for this provider.
 		this.#reloadStaticModelsForRefresh(options, providerId);
-		for (const selector of this.#suppressedSelectors.keys()) {
-			if (selector.startsWith(`${providerId}/`)) {
-				this.#suppressedSelectors.delete(selector);
-			}
-		}
+		this.#dropExpiredSuppressedSelectors(providerId);
 		await this.#refreshRuntimeDiscoveries(
 			strategy,
 			new Set([providerId]),
@@ -6436,48 +6454,119 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * Suppress a specific model selector (e.g., "provider/id") until a specific timestamp.
+	 * Suppress a specific model selector (e.g., "provider/id") until a specific timestamp and return the cooldown that stands
+	 * for it. The model router (`model-router.ts`) is the writer. Of two cooldowns of one selector, a running one that holds every request
+	 * stands over a walk-only one, of two of one kind the later deadline stands, and one that has ended replaces
+	 * none, so a shorter cooldown that arrives last never shortens a longer one of its kind.
+	 *
+	 * Every thread of the process reads one record: a worker's mirror sends every write to its owner and keeps the
+	 * owner's answer, the cooldown that stands there, and the owner sends each cooldown it keeps to every mirror. A
+	 * mirror whose link to the owner closed or timed out keeps, of its own cooldown and the write, the one that stands.
+	 *
+	 * The end is kept as a whole millisecond a date can hold: hosts read it as an integer and show it as a date.
 	 */
-	suppressSelector(selector: string, untilMs: number): void {
-		this.#suppressedSelectors.set(
-			normalizeSuppressedSelector(selector, (provider, id) => this.find(provider, id) !== undefined),
-			untilMs,
-		);
+	suppressSelector(selector: string, untilMs: number, detail?: SelectorCooldownDetail): SelectorCooldown {
+		const key = normalizeSuppressedSelector(selector, (provider, id) => this.find(provider, id) !== undefined);
+		const endsAt = Math.min(Math.ceil(untilMs), MAX_DATE_MS);
+		const written: SelectorCooldown = this.#owner?.suppressSelector(key, endsAt, detail) ?? {
+			untilMs: endsAt,
+			...detail,
+		};
+		const standing = this.#keepStandingCooldown(key, written);
+		if (standing === written) this.#recordMirrorChange({ kind: "cooldowns", entries: [[key, standing]] });
+		return standing;
+	}
+
+	/** Records `cooldown` for `key` unless a running one stands against it; returns the one that stands. */
+	#keepStandingCooldown(key: string, cooldown: SelectorCooldown): SelectorCooldown {
+		const existing = this.#suppressedSelectors.get(key);
+		if (existing && cooldownStands(existing, cooldown)) return existing;
+		this.#suppressedSelectors.set(key, cooldown);
+		return cooldown;
 	}
 
 	/**
 	 * Check if a model selector is currently suppressed due to rate limits.
 	 */
 	isSelectorSuppressed(selector: string): boolean {
+		return this.selectorSuppression(selector) !== undefined;
+	}
+
+	/** The running cooldown of a selector (its deadline, cause and kind), or undefined when none runs. */
+	selectorSuppression(selector: string): SelectorCooldown | undefined {
 		const normalizedSelector = normalizeSuppressedSelector(
 			selector,
 			(provider, id) => this.find(provider, id) !== undefined,
 		);
-		const suppressedUntil = this.#suppressedSelectors.get(normalizedSelector);
-		if (!suppressedUntil) return false;
-		if (suppressedUntil <= Date.now()) {
+		const suppression = this.#suppressedSelectors.get(normalizedSelector);
+		if (!suppression) return undefined;
+		if (suppression.untilMs <= Date.now()) {
 			this.#suppressedSelectors.delete(normalizedSelector);
-			return false;
+			return undefined;
 		}
-		return true;
+		return suppression;
 	}
 
 	/**
-	 * Clear the cooldown suppression for one selector after an explicit user selection.
+	 * Drops the cooldowns that have ended, of `providerId` only when given. A catalog refresh calls
+	 * this: a cooldown ends by its time alone, so one still running outlives the refresh.
 	 */
-	clearSuppressedSelector(selector: string): void {
-		this.#suppressedSelectors.delete(
-			normalizeSuppressedSelector(selector, (provider, id) => this.find(provider, id) !== undefined),
-		);
+	#dropExpiredSuppressedSelectors(providerId?: string): void {
+		const now = Date.now();
+		for (const [selector, { untilMs }] of this.#suppressedSelectors) {
+			if (untilMs > now) continue;
+			if (providerId !== undefined && !selector.startsWith(`${providerId}/`)) continue;
+			this.#suppressedSelectors.delete(selector);
+		}
 	}
 
 	/**
 	 * Clear all cooldown suppressions recorded via {@link suppressSelector}.
-	 * Used to reset retry-fallback cooldown state without a full {@link refresh}.
+	 * Used to reset retry-fallback cooldown state; a {@link refresh} keeps every unexpired one.
 	 */
 	clearSuppressedSelectors(): void {
 		this.#suppressedSelectors.clear();
+		this.#owner?.clearSuppressedSelectors();
+		this.#recordMirrorChange({ kind: "clearCooldowns" });
 	}
+}
+
+/** What a cooldown carries beside its end ({@link ModelRegistry.suppressSelector}). */
+export interface SelectorCooldownDetail {
+	/** Why the selector cools: the text a turn that cannot wait for it ends with. */
+	readonly cause?: string;
+	/**
+	 * Only walks read it: a choice passes the selector over as a fallback of another model, and a session that
+	 * serves on a fallback of it does not go back to it, but a session that asks for the selector's model and
+	 * serves on it still sends to it. The model router records one for a failure whose end the provider stated, of a
+	 * model that has no other candidate (`model-router.ts`).
+	 */
+	readonly walkOnly?: true;
+	/**
+	 * No provider stated the end: it is a guess, which steers a session to another model and never holds one that has
+	 * no other.
+	 */
+	readonly estimated?: true;
+}
+
+/** A selector's cooldown, as {@link ModelRegistry.suppressSelector} records it. */
+export interface SelectorCooldown extends SelectorCooldownDetail {
+	/** When it ends (epoch ms). */
+	readonly untilMs: number;
+}
+
+/**
+ * Whether the cooldown `existing` stands against `written`: one that holds every request stands over a walk-only one,
+ * whichever ends later, and of two of one kind the one that ends as late or later. A cooldown that has ended stands
+ * against none, and a written one that has ended replaces none, so an owner batch older than the cooldown a mirror
+ * kept from the owner's answer never drops that cooldown.
+ */
+function cooldownStands(existing: SelectorCooldown, written: SelectorCooldown): boolean {
+	const now = Date.now();
+	if (existing.untilMs <= now) return false;
+	if (written.untilMs <= now) return true;
+	if (existing.walkOnly !== written.walkOnly) return existing.walkOnly !== true;
+	return existing.untilMs >= written.untilMs;
 }
 
 /**
@@ -6488,6 +6577,13 @@ export class ModelRegistry {
 export interface ModelRegistryOwner {
 	/** Drop the owner's cached `!command` results for `provider` (every provider when omitted). */
 	invalidateCommandConfigs(provider?: string): void;
+	/**
+	 * {@link ModelRegistry.suppressSelector} on the owner: one cooldown record for every thread. Answers with the
+	 * cooldown that stands there, or undefined when the owner could not answer (its link closed or timed out).
+	 */
+	suppressSelector(selector: string, untilMs: number, detail?: SelectorCooldownDetail): SelectorCooldown | undefined;
+	/** {@link ModelRegistry.clearSuppressedSelectors} on the owner. */
+	clearSuppressedSelectors(): void;
 	/** {@link ModelRegistry.refresh} on the owner. */
 	refresh(strategy: ModelRefreshStrategy, options?: ModelRegistryRefreshOptions): Promise<void>;
 	/** {@link ModelRegistry.refreshProvider} on the owner. */
@@ -6543,7 +6639,11 @@ type ModelRegistryMirrorChangeInput =
 	/** A refresh invalidated credential-dependent projections without reloading the static or discovery inputs. */
 	| { readonly kind: "invalidateProjections" }
 	/** Owner dropped cached `!command` results (one provider's, or all when `provider` is undefined). */
-	| { readonly kind: "invalidateCommands"; readonly provider: string | undefined };
+	| { readonly kind: "invalidateCommands"; readonly provider: string | undefined }
+	/** Cooldowns of the owner's record (`suppressSelector`): a mirror keeps the one that stands for each selector. */
+	| { readonly kind: "cooldowns"; readonly entries: readonly (readonly [string, SelectorCooldown])[] }
+	/** The owner cleared its cooldown record (`clearSuppressedSelectors`): every mirror clears its own. */
+	| { readonly kind: "clearCooldowns" };
 
 /** A runtime change of an owner registry, as {@link ModelRegistry.applyMirrorBatch} replays it. */
 export type ModelRegistryMirrorChange = ModelRegistryMirrorChangeInput & { readonly seq: number };

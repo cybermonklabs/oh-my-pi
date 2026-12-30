@@ -253,10 +253,14 @@ class FakeAgentSession {
 	}
 
 	/** Streams `events`, persists `message`, then ends the run with it. */
-	finishTurn(message: object = makeAssistantMessage("pong"), events: object[] = [textDelta(message, "pong")]): void {
+	finishTurn(
+		message: object = makeAssistantMessage("pong"),
+		events: object[] = [textDelta(message, "pong")],
+		end: object = {},
+	): void {
 		this.emit(...events);
 		this.sessionManager.appendMessage(message as StoredMessage);
-		this.emit({ type: "agent_end", messages: [message] });
+		this.emit({ type: "agent_end", messages: [message], ...end });
 	}
 
 	subscribe(listener: (event: AgentSessionEvent) => void): () => void {
@@ -2028,6 +2032,23 @@ describe("ACP agent", () => {
 			expect(chunkTexts(harness, sessionId)).toEqual(errorMessage === undefined ? [] : [errorMessage]);
 		},
 	);
+
+	it("answers a prompt no model could serve with the stop's code and the time to try again", async () => {
+		const { harness, sessionId, session } = await openSession();
+		const stop = {
+			code: "model_cooldown" as const,
+			reason: "Every model this turn can use is cooling.",
+			retryable: true,
+			route: "anthropic/claude-sonnet-4-5",
+			retryAtMs: 1_900_000_000_000,
+		};
+		const message = { ...makeAssistantMessage(""), stopReason: "error", errorMessage: stop.reason };
+		scriptPrompt(session, () => session.finishTurn(message, [], { stop }));
+		await expect(promptText(harness, sessionId, "Say hello")).rejects.toMatchObject({
+			code: -32603,
+			data: { code: "model_cooldown", retryable: true, route: stop.route, retryAtMs: stop.retryAtMs },
+		});
+	});
 
 	describe("provider outcomes over the ACP transport", () => {
 		afterEach(disposeTestSessions);

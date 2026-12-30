@@ -1263,6 +1263,18 @@ describe("structured subagent artifacts and results", () => {
 	});
 });
 
+describe("a spawn that inherits its model", () => {
+	it("asks for the model its parent asks for, not for the fallback serving the parent", async () => {
+		mockDiscovery();
+		const parent = Object.assign(session(), {
+			getActiveModelString: () => "mock/fallback",
+			getRequestedModelString: () => "mock/requested",
+		});
+		const policy = await resolveEffectiveSubagentPolicy(request({ session: parent }));
+		expect(policy.modelOverride).toEqual(["mock/requested"]);
+	});
+});
+
 describe("per-call model preflight", () => {
 	const target = createMockModel({ id: "target" });
 	const painter = { ...createMockModel({ id: "painter" }), kind: "image" as const };

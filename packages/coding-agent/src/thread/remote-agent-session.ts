@@ -158,6 +158,7 @@ export function emptyMirrorState(): SessionMirrorState {
 		streamMessage: null,
 		pendingToolCalls: [],
 		model: undefined,
+		requestedModel: undefined,
 		servingModel: undefined,
 		thinkingLevel: undefined,
 		sessionFile: undefined,
@@ -473,6 +474,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	get model(): Model | undefined {
 		return this.#state.model;
+	}
+
+	get requestedModel(): Model | undefined {
+		return this.#state.requestedModel;
 	}
 
 	get thinkingLevel(): ThinkingLevel | undefined {

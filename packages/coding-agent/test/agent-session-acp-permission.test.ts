@@ -308,7 +308,9 @@ async function createSession(tools: AgentTool[], options: SessionOptions = {}): 
 				? SessionManager.create(tempDir.path(), `${tempDir.path()}/sessions`)
 				: SessionManager.inMemory(tempDir.path())),
 		settings: Settings.isolated({ "compaction.enabled": false, ...options.settings }),
-		modelRegistry: mock ? ({ getApiKey } as never) : new ModelRegistry(authStorage, tempDir.join("models.yml")),
+		modelRegistry: mock
+			? ({ getApiKey, selectorSuppression: () => undefined } as never)
+			: new ModelRegistry(authStorage, tempDir.join("models.yml")),
 		toolRegistry,
 		toolCommands: options.toolCommands,
 		builtInToolNames: options.builtInToolNames,

@@ -1,5 +1,6 @@
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
+import { Effort } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
@@ -17,6 +18,7 @@ import {
 	cfgExtendedContext,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { cfgSttEnabled } from "@oh-my-pi/pi-coding-agent/stt/settings";
 import { cfgComputerEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 
@@ -125,6 +127,12 @@ if (defaultOn.has("advisor") || defaultOn.has("advisor-no-model")) {
 		defaultOn.has("advisor") ? "anthropic/claude-sonnet-4-5" : "anthropic/claude-missing",
 	);
 }
+// `fallback` lets the session's model cool, so its next prompt goes to the fallback, at that entry's own effort.
+if (defaultOn.has("fallback")) {
+	const selector = "anthropic/claude-sonnet-4-5";
+	cfgRetryFallbackChains.set(settings, { [selector]: ["anthropic/claude-haiku-4-5:low"] });
+	modelRegistry.suppressSelector(selector, Date.now() + 3_600_000);
+}
 const session = new AgentSession({
 	agent,
 	sessionManager: SessionManager.create(cwd, path.join(cwd, "sessions")),
@@ -132,6 +140,7 @@ const session = new AgentSession({
 	modelRegistry,
 	sideStreamFn: side.stream,
 	getEvalPreludes: () => (cfgComputerEnabled.get(settings) ? [computerPrelude] : []),
+	thinkingLevel: defaultOn.has("fallback") ? Effort.High : undefined,
 });
 const executeBash = session.executeBash.bind(session);
 session.executeBash = (...args) => {

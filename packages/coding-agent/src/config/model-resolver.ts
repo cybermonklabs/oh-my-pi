@@ -2005,10 +2005,12 @@ export function resolveRoutedModelSelector(
  *
  * Uses the side-effect-free `hasConfiguredAuth` probe: it refreshes no OAuth
  * tokens and runs no `!command` keys, which would stall a restore on the network.
+ * `keyless` lets a model without credentials through, for a session a fallback serves.
  */
 export function resolveSessionModelSelector(
 	modelRegistry: ModelRegistry,
 	selector: string,
+	options?: { keyless?: boolean },
 ): { model: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel } | undefined {
 	const resolved = resolveRoutedModelSelector(modelRegistry, selector);
 	if (!resolved) return undefined;
@@ -2016,7 +2018,7 @@ export function resolveSessionModelSelector(
 	// mapOptionsForApi throws on its api at the session's next turn.
 	const kind = modelKind(resolved.model);
 	if (kind !== "chat" && kind !== "tiny") return undefined;
-	return modelRegistry.hasConfiguredAuth(resolved.model) ? resolved : undefined;
+	return options?.keyless || modelRegistry.hasConfiguredAuth(resolved.model) ? resolved : undefined;
 }
 
 /**

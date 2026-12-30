@@ -343,9 +343,10 @@ reserved role `fallback` is ephemeral: model restoration prefers the configured
 default instead of restoring that role's temporary model.
 
 A retry fallback's entry also carries `fallback`: the model it left (`from`),
-what moved it (`trigger`: `request-error`, `agent-loop` when the agent loop
-stopped the turn itself and no request failed, `usage-preflight`, or
-`missing-credential`), and the error or condition (`reason`):
+what moved it (`trigger`: `request-error`, also for a model still cooling from
+an earlier error; `agent-loop` when the agent loop stopped the turn itself and
+no request failed; `usage-preflight`; `missing-credential`; or `effort-cap`),
+and the error or condition (`reason`):
 
 ```json
 {
@@ -360,6 +361,15 @@ stopped the turn itself and no request failed, `usage-preflight`, or
 	}
 }
 ```
+
+The return to the requested model after such an entry is one more entry under the
+role `fallback`, marked `fallbackReturn: true` and without
+`resolvedModelIsFallback`. Restores pass over both.
+
+A session that starts on a fallback records the requested model under its own role
+first, with its thinking level, and then the move. While a move is the newest
+`model_change`, a restore keeps a requested model without credentials: its fallback
+chain serves the next run.
 
 Anonymized exports keep `from` with the same model-identity rule as `model`,
 keep `trigger`, and redact `reason` like `errorMessage`, since a provider error
@@ -469,6 +479,7 @@ Current core-owned values include:
 | `scheduled_prompts`      | Latest-wins snapshot `{ nextId, prompts: { id, text, dueAt, createdAt }[] }` of the prompts `/schedule` will send (epoch ms); the newest entry anywhere in the file wins.                                                                                |
 | `vibe-session-lifecycle` | Version-1 event with `{ version: 1, id, ownerId, parentSessionId, action, ... }`; `spawn` adds `cli`, `agent`, `childSessionFile`, and `createdAt`; turn events add `turn`; tombstone events add `reason`.                                               | Vibe runtime persists and replays child spawn, turn-started/settled, tombstone, and tombstone-revoked transitions to recover owned child sessions and in-flight state. Invalid or out-of-scope events are ignored.                                                                                                                                                                                                                                                     |
 | `autoresearch-control`   | `{ mode: "on" \| "off" \| "clear", goal?: string }`                                                                                                                                                                                                      | The built-in autoresearch command writes mode/goal changes, and experiment-limit shutdown writes `mode: "off"`. `reconstructControlState()` replays valid records on resume to restore whether autoresearch is active and its goal; `clear` removes the goal. See [Autoresearch](./autoresearch.md).                                                                                                                                                                   |
+| `model-cooldown`         | `{ route: string, untilMs: number, cause?: string, walkOnly?: true, estimated?: true }` | The model router writes each cooldown this session's failures record; a resume or a switch into the session restores those still running. `cause` names the kind of failure, never the provider's text. `estimated` marks an end no provider stated, `walkOnly` a cooldown that keeps only fallbacks off the model. See [Retry policy](./non-compaction-retry-policy.md#cooldowns). |
 | `committed-head`         | `{ modelKey: string, systemPrompt: string[], wire?: { modelKey, tools, standby, dialect?, intentTracing, pruned }, parameterHashes?: Record<string, string> }` | `AgentSession` appends it when the first primary model call after a head fold (the request head — base system prompt and the tool specs sent on the wire — changed) goes out; a call stopped before it is sent writes nothing. `parameterHashes` records each declared tool's schema hash, so a restored head still announces a schema changed under the same name. Resume, branch moves, session switches and a switch back to a model whose cache is still warm adopt the branch's newest entry for that model, so a resumed transcript is sent with the head it was cached under until a fold is allowed (cold cache, compaction or another forced event). |
 | `retry-replaced-turn` | `{ entryId: string, dropped?: true }` | `TurnRecovery` names the failed assistant entry that Retry or a bare resume replaced, or, with `dropped`, that the live context dropped without one. `buildSessionContext` leaves that turn and its tool results out of model context; a manual Retry may still select a turn that is only dropped. See [Failed turns across rebuilds](./non-compaction-retry-policy.md#failed-turns-across-rebuilds). |
 

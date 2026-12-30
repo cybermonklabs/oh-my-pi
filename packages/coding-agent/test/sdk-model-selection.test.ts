@@ -47,7 +47,10 @@ import {
 	installRetryFallbackRole,
 } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
 import { getRestorableSessionModels } from "@oh-my-pi/pi-coding-agent/session/session-context";
-import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import {
+	EPHEMERAL_MODEL_CHANGE_ROLE,
+	TEMPORARY_MODEL_CHANGE_ROLE,
+} from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
@@ -55,6 +58,7 @@ import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
@@ -871,6 +875,40 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(modelFallbackMessage).toContain(`Fallback: ${RUNTIME} ->`);
 	});
 
+	test.each([
+		{ launch: Effort.Medium, ceiling: undefined, kept: Effort.Medium },
+		{ launch: AUTO_THINKING, ceiling: undefined, kept: AUTO_THINKING },
+		{ launch: Effort.High, ceiling: Effort.Low, kept: Effort.Low },
+	] as const)(
+		"keeps the launch's level $launch for a spent model a fallback stands in for, under the ceiling $ceiling",
+		async ({ launch, ceiling, kept }) => {
+			const env = authed(["anthropic"]);
+			vi.spyOn(env.authStorage.health, "model").mockImplementation(async (_provider, options) =>
+				usage(options.modelId === "claude-sonnet-4-5" ? "depleted" : "healthy"),
+			);
+			const { session } = await start({
+				...env,
+				settings: withRoles(
+					{ task: `${SONNET}:xhigh` },
+					{
+						"retry.usageAwareFallback": true,
+						"retry.fallbackChains": { task: ["anthropic/claude-haiku-4-5:low"] },
+					},
+				),
+				modelPattern: "task",
+				thinkingLevel: launch,
+				thinkingLevelCeiling: ceiling,
+				hasUI: false,
+			});
+			expect(modelKey(session.model)).toBe("anthropic/claude-haiku-4-5");
+			expect(modelKey(session.requestedModel)).toBe(SONNET);
+			expect(session.configuredThinkingLevel()).toBe(kept);
+			expect(session.sessionManager.buildSessionContext().configuredThinkingLevel).toBe(
+				kept === AUTO_THINKING ? undefined : kept,
+			);
+		},
+	);
+
 	test("rejects a depleted terminal fallback after startup skips the primary", async () => {
 		const usageHealth = mockUsage("depleted", "depleted");
 		const { session, modelFallbackMessage } = await deferred("task", {
@@ -968,6 +1006,42 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(modelKey(revived.model)).toBe(RUNTIME);
 		expect(chainFor(revived)).toEqual(empty);
 	});
+
+	test("a resume asks for the model picked for the session, not the fallback that served last", async () => {
+		const sessionManager = SessionManager.create(tempDir, path.join(tempDir, "sessions"));
+		const env = authed(["anthropic", "openai"]);
+		const PICKED = "openai/gpt-4o";
+		sessionManager.appendModelChange(SONNET, "default");
+		sessionManager.appendModelChange(PICKED, TEMPORARY_MODEL_CHANGE_ROLE);
+		sessionManager.appendModelChange(SONNET, EPHEMERAL_MODEL_CHANGE_ROLE, {
+			fallback: { from: PICKED, trigger: "request-error" },
+		});
+		const { session } = await start({ ...env, settings: withRoles({ default: SONNET }), sessionManager });
+		expect(modelKey(session.model)).toBe(PICKED);
+	});
+
+	test.each(["default", "slow"])(
+		"a session of the %s role that starts on a fallback saves the model asked for, and a resume asks for it again",
+		async role => {
+			const fallback = "openai/gpt-4o";
+			const roles = { default: role === "default" ? `${SONNET}:high` : fallback, [role]: `${SONNET}:high` };
+			const settings = () => withRoles(roles, { "retry.fallbackChains": { [role]: [fallback] } });
+			const modelPattern = role === "default" ? undefined : role;
+			const sessionManager = SessionManager.create(tempDir, path.join(tempDir, "sessions"));
+			const keyless = authed(["openai"]);
+			const first = await start({ ...keyless, settings: settings(), modelPattern, sessionManager });
+			expect(modelKey(first.session.model)).toBe(fallback);
+			expect(modelKey(first.session.requestedModel)).toBe(SONNET);
+			expect(sessionManager.buildSessionContext()).toMatchObject({
+				models: { default: SONNET },
+				configuredThinkingLevel: Effort.High,
+			});
+
+			const resumed = await start({ ...keyless, settings: settings(), sessionManager });
+			expect(modelKey(resumed.session.requestedModel)).toBe(SONNET);
+			expect(resumed.session.configuredThinkingLevel()).toBe(Effort.High);
+		},
+	);
 
 	test.each(["pending", "failed"])(
 		"selects the settings default model without waiting for %s usage prefetch or validating auth",
