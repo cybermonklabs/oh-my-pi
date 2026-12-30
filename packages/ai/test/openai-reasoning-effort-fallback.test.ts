@@ -220,6 +220,25 @@ function parseJsonBody(init: RequestInit | undefined): Record<string, unknown> {
 	return JSON.parse(typeof init?.body === "string" ? init.body : "{}") as Record<string, unknown>;
 }
 
+/** Records each request body and answers it by its content. */
+function bodyRecordingFetch(respond: (body: Record<string, unknown>) => Response) {
+	const bodies: Record<string, unknown>[] = [];
+	const fetchMock: FetchImpl = Object.assign(
+		async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+			const body = parseJsonBody(init);
+			bodies.push(body);
+			return respond(body);
+		},
+		{ preconnect: fetch.preconnect },
+	);
+	return { fetchMock, bodies };
+}
+
+const reasoningEffortOf = (body: Record<string, unknown>) =>
+	(body.reasoning as { effort?: string } | undefined)?.effort;
+const templateKwargEffortOf = (body: Record<string, unknown>) =>
+	(body.chat_template_kwargs as { reasoning_effort?: string } | undefined)?.reasoning_effort;
+
 function createCompletionsModel(): Model<"openai-completions"> {
 	return buildModel({
 		id: "fallback-reasoner",
@@ -859,5 +878,214 @@ describe("OpenAI reasoning effort fallback retry", () => {
 		expect(bodies[1]!.reasoning_effort).toBe("high");
 		// The kwargs twin must not keep the stale rejected value.
 		expect(bodies[1]!.chat_template_kwargs).toEqual({ preserve_thinking: true, reasoning_effort: "high" });
+	});
+
+	it("sends a later call the effort learned for the configured extraBody in one request", async () => {
+		const extraBody = { reasoning: { effort: "xhigh" } };
+		const model = createCompletionsModel();
+		const configuredModel: Model<"openai-completions"> = { ...model, compat: { ...model.compat, extraBody } };
+		const { fetchMock, bodies } = bodyRecordingFetch(body =>
+			reasoningEffortOf(body) === "xhigh"
+				? invalidReasoningResponse("reasoning_effort", "xhigh")
+				: createChatSseResponse(),
+		);
+		const send = () =>
+			streamOpenAICompletions(configuredModel, testContext, {
+				apiKey: "test-key",
+				fetch: fetchMock,
+				reasoning: "xhigh",
+			}).result();
+
+		await send();
+		const firstCall = bodies.length;
+		expect((await send()).stopReason).toBe("stop");
+
+		expect(firstCall).toBe(2);
+		expect(bodies.slice(firstCall).map(body => body.reasoning)).toEqual([{ effort: "max" }]);
+	});
+
+	it("sends a later Responses call the effort learned for the caller's extraBody in one request", async () => {
+		const extraBody = { reasoning: { effort: "xhigh" } };
+		const { fetchMock, bodies } = bodyRecordingFetch(body =>
+			reasoningEffortOf(body) === "xhigh" ? unsupportedLevelResponse("xhigh") : createResponsesSseResponse(),
+		);
+		const send = () =>
+			streamOpenAIResponses(createMaxLadderResponsesModel(), testContext, {
+				apiKey: "test-key",
+				fetch: fetchMock,
+				reasoning: "xhigh",
+				extraBody,
+			}).result();
+
+		await send();
+		const firstCall = bodies.length;
+		expect((await send()).stopReason).toBe("stop");
+
+		expect(firstCall).toBe(2);
+		expect(bodies.slice(firstCall).map(reasoningEffortOf)).toEqual(["max"]);
+	});
+
+	it("sends a later call the template-kwarg effort learned for the configured extraBody in one request", async () => {
+		const extraBody = { chat_template_kwargs: { reasoning_effort: "xhigh" } };
+		const local = createLocalQwenModel("llama.cpp", "http://127.0.0.1:8080/v1");
+		const configuredModel: Model<"openai-completions"> = { ...local, compat: { ...local.compat, extraBody } };
+		const { fetchMock, bodies } = bodyRecordingFetch(body =>
+			templateKwargEffortOf(body) === "xhigh" ? templateKwargValueRejectionResponse() : createChatSseResponse(),
+		);
+		const send = () =>
+			streamOpenAICompletions(configuredModel, testContext, {
+				apiKey: "test-key",
+				fetch: fetchMock,
+				reasoning: "xhigh",
+			}).result();
+
+		await send();
+		const firstCall = bodies.length;
+		await send();
+
+		expect(firstCall).toBe(2);
+		expect(bodies.map(templateKwargEffortOf)).toEqual(["xhigh", "high", "high"]);
+	});
+
+	it("sends the effort the owner writes into the configured extraBody after a fallback", async () => {
+		const extraBody = { reasoning: { effort: "xhigh" } };
+		const model = createCompletionsModel();
+		const configuredModel: Model<"openai-completions"> = { ...model, compat: { ...model.compat, extraBody } };
+		const { fetchMock, bodies } = bodyRecordingFetch(body =>
+			reasoningEffortOf(body) === "xhigh"
+				? invalidReasoningResponse("reasoning_effort", "xhigh")
+				: createChatSseResponse(),
+		);
+		const send = () =>
+			streamOpenAICompletions(configuredModel, testContext, {
+				apiKey: "test-key",
+				fetch: fetchMock,
+				reasoning: "xhigh",
+			}).result();
+
+		await send();
+		extraBody.reasoning.effort = "high";
+		const firstCall = bodies.length;
+		await send();
+
+		expect(bodies.slice(firstCall).map(body => body.reasoning)).toEqual([{ effort: "high" }]);
+	});
+
+	it.each<["chat" | "responses"]>([["chat"], ["responses"]])(
+		"retries again after the owner writes the rejected effort back into the %s extraBody",
+		async kind => {
+			const extraBody = { reasoning: { effort: "xhigh" } };
+			const model = createCompletionsModel();
+			const configuredModel: Model<"openai-completions"> = { ...model, compat: { ...model.compat, extraBody } };
+			const { fetchMock, bodies } = bodyRecordingFetch(body =>
+				reasoningEffortOf(body) !== "xhigh"
+					? kind === "chat"
+						? createChatSseResponse()
+						: createResponsesSseResponse()
+					: kind === "chat"
+						? invalidReasoningResponse("reasoning_effort", "xhigh")
+						: unsupportedLevelResponse("xhigh"),
+			);
+			const send = () =>
+				kind === "chat"
+					? streamOpenAICompletions(configuredModel, testContext, {
+							apiKey: "test-key",
+							fetch: fetchMock,
+							reasoning: "xhigh",
+						}).result()
+					: streamOpenAIResponses(createMaxLadderResponsesModel(), testContext, {
+							apiKey: "test-key",
+							fetch: fetchMock,
+							reasoning: "xhigh",
+							extraBody,
+						}).result();
+
+			await send();
+			extraBody.reasoning.effort = "xhigh";
+			const firstCall = bodies.length;
+			expect((await send()).stopReason).toBe("stop");
+
+			expect(bodies.slice(firstCall).map(reasoningEffortOf)).toEqual(["xhigh", "max"]);
+		},
+	);
+
+	it("ends each call at the first rejection when the configured extraBody effort is frozen", async () => {
+		const extraBody = { reasoning: Object.freeze({ effort: "xhigh" }) };
+		const model = createCompletionsModel();
+		const configuredModel: Model<"openai-completions"> = { ...model, compat: { ...model.compat, extraBody } };
+		const { fetchMock, bodies } = bodyRecordingFetch(body =>
+			reasoningEffortOf(body) === "xhigh"
+				? invalidReasoningResponse("reasoning_effort", "xhigh")
+				: createChatSseResponse(),
+		);
+
+		for (let call = 0; call < 2; call++) {
+			const result = await streamOpenAICompletions(configuredModel, testContext, {
+				apiKey: "test-key",
+				fetch: fetchMock,
+				reasoning: "xhigh",
+			}).result();
+			expect(result.stopReason).toBe("error");
+			expect(result.errorMessage).toContain("Attempted to assign to readonly property.");
+		}
+
+		expect(bodies.map(reasoningEffortOf)).toEqual(["xhigh", "xhigh"]);
+	});
+
+	it("sends the configured extraBody effort a getter returns at send time", async () => {
+		let effort = "xhigh";
+		const extraBody = {
+			reasoning: {
+				get effort() {
+					return effort;
+				},
+			},
+		};
+		const model = createCompletionsModel();
+		const configuredModel: Model<"openai-completions"> = { ...model, compat: { ...model.compat, extraBody } };
+		const { fetchMock, bodies } = bodyRecordingFetch(body =>
+			reasoningEffortOf(body) === "xhigh"
+				? invalidReasoningResponse("reasoning_effort", "xhigh")
+				: createChatSseResponse(),
+		);
+
+		const result = await streamOpenAICompletions(configuredModel, testContext, {
+			apiKey: "test-key",
+			fetch: fetchMock,
+			reasoning: "xhigh",
+			onPayload: () => {
+				effort = "high";
+			},
+		}).result();
+
+		expect(result.stopReason).toBe("stop");
+		expect(bodies.map(reasoningEffortOf)).toEqual(["high"]);
+	});
+
+	it("falls back from the effort the owner set while the rejected Responses request was in flight", async () => {
+		const extraBody = { reasoning: { effort: "xhigh" } };
+		const { fetchMock, bodies } = bodyRecordingFetch(body => {
+			if (reasoningEffortOf(body) !== "xhigh") return createResponsesSseResponse();
+			extraBody.reasoning.effort = "high";
+			const message = "Invalid reasoning_effort: xhigh. Supported values are: medium, max.";
+			return new Response(JSON.stringify({ error: { message, type: "invalid_request_error" } }), {
+				status: 400,
+				headers: { "content-type": "application/json" },
+			});
+		});
+		const send = () =>
+			streamOpenAIResponses(createMaxLadderResponsesModel(), testContext, {
+				apiKey: "test-key",
+				fetch: fetchMock,
+				reasoning: "xhigh",
+				extraBody,
+			}).result();
+
+		await send();
+		const firstCall = bodies.length;
+		expect((await send()).stopReason).toBe("stop");
+
+		expect(bodies.slice(0, firstCall).map(reasoningEffortOf)).toEqual(["xhigh", "medium"]);
+		expect(bodies.slice(firstCall).map(reasoningEffortOf)).toEqual(["medium"]);
 	});
 });

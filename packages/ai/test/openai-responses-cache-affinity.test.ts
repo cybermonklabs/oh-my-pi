@@ -8,6 +8,7 @@ import {
 	type OpenAIResponsesOptions,
 	streamOpenAIResponses,
 } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import type { ResponseInput } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
 import { stream as streamModel, streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model, ProviderSessionState, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -509,6 +510,212 @@ describe("OpenAI Responses explicit prompt cache policy", () => {
 				}
 			}
 		}
+	});
+
+	describe("caller-owned input", () => {
+		const callerInput = () => [
+			{ type: "message", role: "user", content: [{ type: "input_text", text: "first" }] },
+			{ type: "message", role: "user", content: [{ type: "input_text", text: "second" }] },
+		];
+
+		it("sends breakpoints for an extraBody input without writing them into the caller's items", async () => {
+			const input = callerInput();
+
+			const { body } = await captureOpenAIResponseHeaders(
+				{ promptCache: { mode: "explicit" }, extraBody: { input } },
+				openAI56ResponsesModel,
+			);
+
+			expect(JSON.stringify(body?.input)).toContain("prompt_cache_breakpoint");
+			expect(input).toStrictEqual(callerInput());
+		});
+
+		it("sends no breakpoint when a later uncached request reuses the same extraBody input", async () => {
+			const extraBody = { input: callerInput() };
+			await captureOpenAIResponseHeaders({ promptCache: { mode: "explicit" }, extraBody }, openAI56ResponsesModel);
+
+			const { body } = await captureOpenAIResponseHeaders(
+				{ cacheRetention: "none", extraBody },
+				openAI56ResponsesModel,
+			);
+
+			expect(body?.input).toEqual(callerInput());
+			expect(JSON.stringify(body?.input)).not.toContain("prompt_cache_breakpoint");
+		});
+
+		const savedItems = () => [
+			{ type: "message", role: "user", content: [{ type: "input_text", text: "saved history" }] },
+		];
+		const replayContext = (items: Array<Record<string, unknown>>): Context => ({
+			messages: [
+				{
+					role: "user",
+					content: "saved history",
+					timestamp: 0,
+					providerPayload: { type: "openaiResponsesHistory", provider: openAI56ResponsesModel.provider, items },
+				},
+				{ role: "user", content: "current prompt", timestamp: 1 },
+			],
+		});
+		const markedSavedHistory = {
+			content: [{ type: "input_text", text: "saved history", prompt_cache_breakpoint: { mode: "explicit" } }],
+		};
+
+		it("marks replayed native history on the wire without writing into the saved session", () => {
+			const items = savedItems();
+			const context = replayContext(items);
+
+			const marked = buildParams(openAI56ResponsesModel, context, { promptCache: { mode: "explicit" } }, undefined);
+			expect(marked.params.input?.[0]).toMatchObject(markedSavedHistory);
+			expect(items).toStrictEqual(savedItems());
+
+			const uncached = buildParams(openAI56ResponsesModel, context, { cacheRetention: "none" }, undefined);
+			expect(JSON.stringify(uncached.params.input)).not.toContain("prompt_cache_breakpoint");
+		});
+
+		it("restores a stateful baseline's breakpoint on replayed history without writing into the saved session", () => {
+			const items = savedItems();
+			const baseline = [{ type: "message", role: "user", ...markedSavedHistory }] as ResponseInput;
+
+			const { params } = buildParams(
+				openAI56ResponsesModel,
+				replayContext(items),
+				{ promptCache: { mode: "explicit" } },
+				undefined,
+				undefined,
+				false,
+				baseline,
+			);
+
+			expect(params.input?.[0]).toMatchObject(markedSavedHistory);
+			expect(items).toStrictEqual(savedItems());
+		});
+
+		it("restores a stateful baseline's breakpoints as copies, not the baseline's own objects", () => {
+			const instructions = "stable instructions";
+			const instructionBreakpoint = { mode: "explicit" as const };
+			const historyBreakpoint = { mode: "explicit" as const };
+			const baseline = [
+				{
+					role: "developer",
+					content: [{ type: "input_text", text: instructions, prompt_cache_breakpoint: instructionBreakpoint }],
+				},
+				{
+					type: "message",
+					role: "user",
+					content: [{ type: "input_text", text: "saved history", prompt_cache_breakpoint: historyBreakpoint }],
+				},
+			] as ResponseInput;
+			const input = [
+				{ role: "developer", content: instructions },
+				...savedItems(),
+				{ type: "message", role: "user", content: [{ type: "input_text", text: "current prompt" }] },
+			];
+			const firstBlockBreakpoint = (item: ResponseInput[number]): unknown => {
+				if (!("content" in item) || !Array.isArray(item.content)) return undefined;
+				const [block] = item.content;
+				return block && "prompt_cache_breakpoint" in block ? block.prompt_cache_breakpoint : undefined;
+			};
+
+			const { params } = buildParams(
+				openAI56ResponsesModel,
+				replayContext(savedItems()),
+				{ promptCache: { mode: "explicit" }, extraBody: { input } },
+				undefined,
+				undefined,
+				false,
+				baseline,
+			);
+
+			const restored = params.input?.slice(0, 2).map(firstBlockBreakpoint);
+			expect(restored).toEqual([instructionBreakpoint, historyBreakpoint]);
+			expect(restored?.[0]).not.toBe(instructionBreakpoint);
+			expect(restored?.[1]).not.toBe(historyBreakpoint);
+		});
+
+		it.each<[string, (sent: unknown[]) => unknown[]]>([
+			["its own", sent => Object.assign(callerInput(), { toJSON: () => sent })],
+			[
+				"an inherited",
+				sent =>
+					Object.setPrototypeOf(
+						callerInput(),
+						Object.assign(Object.create(Array.prototype), { toJSON: () => sent }),
+					),
+			],
+		])("sends an extraBody input with %s toJSON as that toJSON returns it", async (_name, make) => {
+			const input = make(callerInput());
+
+			const { body } = await captureOpenAIResponseHeaders(
+				{ promptCache: { mode: "explicit" }, extraBody: { input } },
+				openAI56ResponsesModel,
+			);
+
+			expect(body?.input).toEqual(callerInput());
+		});
+
+		it.each<[string, () => unknown[]]>([
+			["a toJSON that is not a function", () => Object.assign(callerInput(), { toJSON: undefined })],
+			["a slice that is not a function", () => Object.assign(callerInput(), { slice: "not a function" })],
+			[
+				"a slice that returns the array itself",
+				() => {
+					const input = callerInput();
+					return Object.assign(input, { slice: () => input });
+				},
+			],
+		])("keeps breakpoints out of an extraBody input with %s", async (_name, make) => {
+			const input = make();
+			const extraBody = { input };
+			await captureOpenAIResponseHeaders({ promptCache: { mode: "explicit" }, extraBody }, openAI56ResponsesModel);
+
+			const { body } = await captureOpenAIResponseHeaders(
+				{ cacheRetention: "none", extraBody },
+				openAI56ResponsesModel,
+			);
+
+			expect(JSON.stringify(body?.input)).not.toContain("prompt_cache_breakpoint");
+			expect([...input]).toStrictEqual(callerInput());
+		});
+
+		it("reads an extraBody input getter once, as the merge does", async () => {
+			let reads = 0;
+			const extraBody = {
+				get input() {
+					reads++;
+					return reads === 1 ? callerInput() : [];
+				},
+			};
+
+			const { body } = await captureOpenAIResponseHeaders(
+				{ cacheRetention: "none", extraBody },
+				openAI56ResponsesModel,
+			);
+
+			expect(reads).toBe(1);
+			expect(body?.input).toEqual(callerInput());
+		});
+
+		it.each<[string, () => Record<string, unknown>]>([
+			["an inherited", () => Object.create({ input: callerInput() })],
+			["a non-enumerable", () => Object.defineProperty({}, "input", { value: callerInput(), enumerable: false })],
+		])("does not send %s extraBody input, as the merge does not", async (_name, make) => {
+			const { body } = await captureOpenAIResponseHeaders(
+				{ cacheRetention: "none", extraBody: make() },
+				openAI56ResponsesModel,
+			);
+
+			expect(JSON.stringify(body?.input)).not.toContain('"first"');
+		});
+
+		it("sends the reasoning-off juice item when extraBody supplies no input", async () => {
+			const { body } = await captureOpenAIResponseHeaders(
+				{ forceReasoningOff: true, cacheRetention: "none", extraBody: { metadata: { source: "caller" } } },
+				openAI56ResponsesModel,
+			);
+
+			expect(JSON.stringify(body?.input)).toContain("# Juice:");
+		});
 	});
 
 	it("rejects explicit policy through streamSimple before sending unsupported Responses requests", () => {

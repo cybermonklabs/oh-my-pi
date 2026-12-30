@@ -2007,7 +2007,10 @@ function markLatestStableChatCompletionsCacheBreakpoint(messages: ChatCompletion
 		for (let j = message.content.length - 1; j >= 0; j--) {
 			const block = message.content[j];
 			if (!isChatCompletionsPromptCacheableContentBlock(block)) continue;
-			Object.assign(block, { prompt_cache_breakpoint: { mode: "explicit" } });
+			const content = message.content.slice();
+			content[j] = { ...block, prompt_cache_breakpoint: { mode: "explicit" } };
+			// The copy holds the same role's blocks; the role-agnostic loop loses that pairing.
+			messages[i] = { ...message, content } as typeof message;
 			return true;
 		}
 	}
