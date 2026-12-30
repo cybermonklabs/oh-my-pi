@@ -407,6 +407,40 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			60_000,
 		);
 
+		// A window from a negative offset takes the session row's bytes where the database's own `substr` places the
+		// offset (none here: the row's own content is empty), then the parts, which must tile the file from where that
+		// content ends: a part the client leaves out, or a row that drops where its content ends, is refused rather
+		// than read as the window.
+		it.each([
+			["negative-lost-first-part", `${SHORT_OF_WINDOW}: readFrom.bytes`],
+			["negative-lost-second-part", `${SHORT_OF_WINDOW}: readFrom.bytes`],
+			["negative-content-len-dropped", `${NOT_A_COUNT}: readFrom.content_len`],
+		] as const)(
+			"a text window from a negative offset whose rows are %s",
+			async (shape, refusal) => {
+				await using db = await seeded(adapter, url ?? "");
+				const { state, reader } = await armedReader(db, READ_FROM, rows => {
+					const session = sessionRow(rows);
+					if (!session) return 0;
+					if (shape === "negative-content-len-dropped") {
+						delete session.content_len;
+						return 1;
+					}
+					const lost = partAt(rows, shape === "negative-lost-first-part" ? 0 : baseLen);
+					if (!lost) return 0;
+					rows.splice(rows.indexOf(lost), 1);
+					return 1;
+				});
+				// The control: the same window through the same client, nothing armed.
+				expect(await reader.readTextFrom(file, -4)).toEqual({ text: body.toString("utf8"), size: body.length });
+				state.armed = true;
+				const received = await refusedOr(() => reader.readTextFrom(file, -4));
+				expect(state).toEqual({ armed: true, statements: 1, changed: 1 });
+				expect(received).toEqual({ refused: expect.stringContaining(refusal) });
+			},
+			60_000,
+		);
+
 		it.each([
 			["heads-kind-dropped", `${NOT_A_KIND}: readHeads.kind`],
 			["heads-offset-negative", `${NOT_A_COUNT}: readHeads.start_offset`],

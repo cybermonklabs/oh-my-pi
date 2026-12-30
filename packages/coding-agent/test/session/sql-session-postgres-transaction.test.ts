@@ -171,8 +171,9 @@ const STAGED_BYTES =
 	/^SELECT octet_length\(content\) AS len FROM "public"\.omp_session_files_parts WHERE path = \$1 FOR UPDATE$/;
 const RENAME_PARTS = /^UPDATE "public"\.omp_session_files_parts SET path = /;
 const CHUNKS_START = /^SELECT byte_len, octet_length\(content\) AS content_len, /;
+/** A page of parts: the parts from `next`, kept while the running count of the bytes the page returns is in its bound. */
 const CHUNKS_PAGE =
-	/^SELECT start_offset, content, path FROM "public"\.omp_session_files_parts WHERE path = \$1 AND start_offset >= /;
+	/^SELECT start_offset, content, path FROM \(SELECT start_offset, content, path, sum\(.+ FROM "public"\.omp_session_files_parts WHERE path = \$1 AND start_offset >= /;
 /** An exact range read: each row's own count of the range's bytes it holds, and those bytes, cut in the query. */
 const RANGE_READ = /^SELECT kind, start_offset, want, bytes, size, path FROM \(SELECT 0 AS kind, 0 AS start_offset, /;
 /** The title columns of a session row no title update or titled full write set, as each read of the row gives them. */
