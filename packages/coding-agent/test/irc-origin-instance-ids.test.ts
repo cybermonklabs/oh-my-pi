@@ -3231,12 +3231,37 @@ describe("an eviction during a wait's watch is no acknowledgement", () => {
 	}
 });
 
+describe("a wait that ends, with an eviction, before the worker's refusal returns", () => {
+	// The other order of the rows above: the wait's end runs the eviction it held while the refused attempt is still in
+	// flight, so the end queues nothing again and the delivery keeps the evicted row. If this regresses, the refusal
+	// that returns after that sends the notice on to no one. With the wait's acknowledgement, nobody gets it.
+	for (const mode of ["unwatch, then refusal", "acknowledge, unwatch, then refusal"] as const) {
+		it(`the parent gets the notice once unless the wait acknowledged it: ${mode}`, async () => {
+			const { manager, id, notices, release } = await refusalHeldOnWorker();
+			manager.watchJobs([id]);
+			if (mode === "acknowledge, unwatch, then refusal") manager.acknowledgeDeliveries([id]);
+			const evicted = manager.evictCompletedJobs({ ownerId: "Planner" });
+			const heldForWatch = manager.getJob(id) !== undefined;
+			manager.unwatchJobs([id]);
+			const rowAfterWatch = manager.getJob(id) !== undefined;
+			release.resolve();
+			expect(await manager.drainDeliveries({ timeoutMs: 3_000 })).toBe(true);
+			expect({ evicted, heldForWatch, rowAfterWatch, notices }).toEqual({
+				evicted: 0,
+				heldForWatch: true,
+				rowAfterWatch: false,
+				notices: mode === "acknowledge, unwatch, then refusal" ? [] : [id],
+			});
+		}, 30_000);
+	}
+});
+
 /**
  * `Root`, `Parent` (spawned by `Root`) and the sender `Planner` (spawned by `Parent`), each a real session on one
  * manager. Planner's name is held on a worker, whose sink refuses Planner's failure notice and is held there until
  * `release`. Returns the sessions, the notice's job id, the owners each admission of the notice into a yield queue
- * went to, the worker, and the hold. `afterReceipt` runs once an owner's queue settled the notice's receipt, before
- * that owner's sink returns.
+ * went to, how each of those admissions' receipts settled (`outcomes`), the worker, and the hold. `afterReceipt` runs
+ * once an owner's queue settled the notice's receipt, before that owner's sink returns.
  */
 async function senderChainWithRefusalHeld(options: {
 	retentionMs?: number;
@@ -3252,6 +3277,7 @@ async function senderChainWithRefusalHeld(options: {
 	const planner = realSession("Planner", undefined, undefined, manager, undefined, "Parent");
 	register("Planner", planner, { parentId: "Parent" });
 	const admissions: string[] = [];
+	const outcomes: string[] = [];
 	for (const [name, session] of [
 		["Parent", parent],
 		["Root", root],
@@ -3259,9 +3285,16 @@ async function senderChainWithRefusalHeld(options: {
 		const queue = session.yieldQueue;
 		const enqueue = queue.enqueueWithReceipt.bind(queue);
 		vi.spyOn(queue, "enqueueWithReceipt").mockImplementation(async (kind, entry) => {
-			if (kind === "async-result") admissions.push(name);
-			await enqueue(kind, entry);
-			if (kind === "async-result") await options.afterReceipt?.(name);
+			if (kind !== "async-result") return await enqueue(kind, entry);
+			admissions.push(name);
+			try {
+				await enqueue(kind, entry);
+			} catch (error) {
+				outcomes.push(`${name}:rejected`);
+				throw error;
+			}
+			outcomes.push(`${name}:resolved`);
+			await options.afterReceipt?.(name);
 		});
 	}
 	const entered = Promise.withResolvers<void>();
@@ -3302,7 +3335,7 @@ async function senderChainWithRefusalHeld(options: {
 	const registration = manager.getJob(id)?.registration;
 	await manager.waitForAll();
 	await entered.promise;
-	return { manager, worker, root, parent, planner, id, registration, admissions, release };
+	return { manager, worker, root, parent, planner, id, registration, admissions, outcomes, release };
 }
 
 /** Whether each message in `session`'s transcript that carries the refused notice names job `id`. */
@@ -3543,6 +3576,75 @@ describe("a notice's delivery claim holds for good only once the notice is in th
 				admissions: ["Parent"],
 				root: [],
 				claimedAgain: evict ? [] : [false, false],
+			});
+		}, 30_000);
+	}
+});
+
+describe("a cancel for the parent's name while its injection holds the claim", () => {
+	// A cancel hands the notice on while the parent's attempt is in flight. Whatever the cancel (the executor's reap of
+	// a live parent, `/new`, a dispose), exactly one owner's receipt resolves: the notice lands in exactly one
+	// transcript. If this regresses, the notice lands in none, or in two.
+	const rows = [
+		{ step: "reap parent (live)", want: "Parent" },
+		{ step: "/new parent", want: "any" },
+		{ step: "evict, reap parent (live)", want: "Parent" },
+		{ step: "dispose parent", want: "Root" },
+	] as const;
+	for (const row of rows) {
+		it(`${row.step} while the parent's injection holds the claim: exactly one receipt resolves`, async () => {
+			const { manager, worker, root, parent, id, registration, outcomes, release } =
+				await senderChainWithRefusalHeld({});
+			const loading = Promise.withResolvers<void>();
+			const load = Promise.withResolvers<void>();
+			cleanups.push(() => load.resolve());
+			parent.setDeferredExtensionLoader(async () => {
+				loading.resolve();
+				await load.promise;
+			});
+			release.resolve();
+			await loading.promise;
+			const claimed = manager.resultClaimHolder(id, registration);
+			let renewed: Promise<boolean> | undefined;
+			if (row.step === "reap parent (live)" || row.step === "evict, reap parent (live)") {
+				if (row.step === "evict, reap parent (live)") expect(manager.evictCompletedJobs()).toBe(1);
+				const reap = await manager.cancelAndReapOwnerJobs("Parent", Date.now() + 1_000, new Error("reap"));
+				expect(reap.settled).toBe(true);
+			}
+			if (row.step === "dispose parent") await parent.dispose();
+			if (row.step === "/new parent") {
+				const before = parent.instanceId;
+				renewed = parent.newSession();
+				// The /new has begun once the parent names its new conversation; its cancel for the name comes at its
+				// commit, before or after the parent's turn is let go below.
+				while (parent.instanceId === before) {
+					const turned = Promise.withResolvers<void>();
+					setImmediate(turned.resolve);
+					await turned.promise;
+				}
+			}
+			load.resolve();
+			if (renewed) expect(await renewed).toBe(true);
+			expect(await manager.drainDeliveries({ timeoutMs: 3_500 })).toBe(true);
+			const parentLive = row.step !== "dispose parent";
+			await Promise.all([root.settleAsyncWork(), ...(parentLive ? [parent.settleAsyncWork()] : [])]);
+			await Promise.all([root.waitForIdle(), parent.waitForIdle()]);
+			const log = await worker.peerNoticeSinkLog();
+			const resolved = outcomes.filter(outcome => outcome.endsWith(":resolved"));
+			expect({
+				claimed,
+				takenOnWorker: log.deliveries.length,
+				pending: manager.isDeliveryPending(id),
+				resolvedCount: resolved.length,
+				...(row.want === "any" ? {} : { resolved }),
+				root: row.want === "any" ? undefined : refusedNotices(root, id),
+			}).toEqual({
+				claimed: "delivered",
+				takenOnWorker: 0,
+				pending: false,
+				resolvedCount: 1,
+				...(row.want === "any" ? {} : { resolved: [`${row.want}:resolved`] }),
+				root: row.want === "Root" ? [true] : row.want === "Parent" ? [] : undefined,
 			});
 		}, 30_000);
 	}
