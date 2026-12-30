@@ -15,6 +15,13 @@
 failure-output = "immediate-final"
 # Report every failing test in one pass instead of stopping at the first.
 fail-fast = false
+# The one time bound of a nextest run. A test bounds no elapsed time of its
+# own: it waits for the event it is about, however long a loaded host takes,
+# and its fixtures outlive this bound. A test whose event never comes is
+# failed here, by name, after 4 periods of 60 s. `test:rs`
+# (`scripts/run-rs-task.ts`) runs this profile; the `ci` profile has the
+# same bound.
+slow-timeout = { period = "60s", terminate-after = 4 }
 
 [profile.ci]
 failure-output = "immediate-final"
@@ -60,3 +67,25 @@ threads-required = "num-test-threads"
 [[profile.ci.overrides]]
 filter = 'test(/^rsync::conformance::/)'
 threads-required = "num-test-threads"
+
+# omp-ast's whole-repository corpus test sweeps every file of the repository.
+# Its bound is 10 periods of 60 s (600 s), below the 1,200 s Bazel gives the
+# gate's ignored runs.
+[[profile.default.overrides]]
+filter = 'package(omp-ast) & test(=block::tests::pruned_walk_matches_unpruned_on_full_repo_corpus)'
+slow-timeout = { period = "60s", terminate-after = 10 }
+
+[[profile.ci.overrides]]
+filter = 'package(omp-ast) & test(=block::tests::pruned_walk_matches_unpruned_on_full_repo_corpus)'
+slow-timeout = { period = "60s", terminate-after = 10 }
+
+# omp-shell's collation test says so on a `skipped: <reason>` line when the
+# host lacks an en_US.UTF-8 locale, and passes. A passing test's output is
+# hidden by default, so show this test's output: a run on such a host names it.
+[[profile.default.overrides]]
+filter = 'package(omp-shell) & test(=testkit::suites::zsh_parity::expandmb_sorting_follows_lc_collate)'
+success-output = "immediate"
+
+[[profile.ci.overrides]]
+filter = 'package(omp-shell) & test(=testkit::suites::zsh_parity::expandmb_sorting_follows_lc_collate)'
+success-output = "immediate"

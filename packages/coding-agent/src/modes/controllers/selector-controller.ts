@@ -993,9 +993,9 @@ export class SelectorController {
 	 * Apply a session-only model to the viewed session: update agent state but
 	 * never persist to settings. The switch lands at once, even when the target
 	 * cannot hold the transcript: the target's own pre-prompt maintenance brings
-	 * the context down before its first request — the deferred model-switch pass
-	 * (`compaction.idleMethodOrder`, spotlight → shake by default, previewed in
-	 * the composer), then the threshold pass.
+	 * the context down before its first request — with `compaction.idleEnabled`,
+	 * the deferred model-switch pass (`compaction.idleMethodOrder`, spotlight →
+	 * shake by default, previewed in the composer), then the threshold pass.
 	 */
 	async #applySessionModel(
 		model: Model,

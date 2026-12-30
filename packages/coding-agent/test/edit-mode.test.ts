@@ -26,10 +26,13 @@ function resolve(activeModel: string, options: { modelVariant?: EditMode; settin
 }
 
 describe("resolveEditMode", () => {
-	test.each(["openai-codex/gpt-6.2-sol", "anthropic/claude-sonnet-5-5", "fal-deepseek/deepseek-v4.1-flash"])(
-		"uses sloppy for %s without an edit override",
-		model => expect(resolve(model)).toBe("sloppy"),
-	);
+	test.each([
+		["openai-codex/gpt-6.2-sol", "hashline"],
+		["anthropic/claude-sonnet-5-5", "hashline"],
+		["fal-deepseek/deepseek-v4.1-flash", "replace"],
+	] as const)("resolves %s to %s without an edit override", (model, mode) => {
+		expect(resolve(model)).toBe(mode);
+	});
 
 	test.each([
 		"openrouter/moonshotai/Kimi-K2-Instruct",

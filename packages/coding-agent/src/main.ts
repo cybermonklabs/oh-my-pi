@@ -10,6 +10,7 @@ import { ensureSqliteLockShim, errorMessage, hasFsCode, isEnoent, isEnotdir } fr
 import { bindAgentMesh } from "./irc/mesh";
 import {
 	APP_NAME,
+	BUILD_VERSION,
 	directoryIsMissing,
 	getAgentDir,
 	getLogPath,
@@ -2003,7 +2004,7 @@ export async function runRootCommand(
 		const notifs: (InteractiveModeNotify | null)[] = [];
 
 		if (parsedArgs.version) {
-			writeStartupNotice(parsedArgs, `${VERSION}\n`);
+			writeStartupNotice(parsedArgs, `${BUILD_VERSION}\n`);
 			process.exit(0);
 		}
 

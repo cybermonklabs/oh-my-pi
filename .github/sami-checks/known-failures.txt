@@ -1,0 +1,77 @@
+# Known failures of the sami checks: tests that fail on every tree for a reason the tree does not
+# own yet. The summary shows each failure as KNOWN (with this reason) or NEW; a unit whose only
+# failures are known reads KNOWN, unless a test in it skipped itself and passed as no other user
+# (then it is UNKNOWN). An entry whose test passed or no longer exists is listed in the summary to
+# be removed, and the summary job fails until it is, so the list only shrinks.
+# A flaky entry, whose reason starts with `flaky: `, names a test that fails in some runs and passes
+# in others. When it fails, its job runs its whole unit again (set.sh, nextest.sh, ts.sh: the same
+# binary or filter, the same threads, the same user), at most twice; its failure reads KNOWN only
+# when it passed in such a retry, and NEW when it failed every retry or passed only in a smaller run
+# (a race at 4 threads can pass alone). Where a runner gives each test a process of its own
+# (nextest), the test's own retry is that process again and counts: sc.py reads nextest's own
+# retries from its JUnit report (a test with <flakyFailure> attempts that passed in the end is a
+# flaky failure, never a pass; one whose <rerunFailure> retries all failed stays failed). A flaky
+# failure with no entry reads NEW. An entry is not listed for removal when its test passes (it
+# still is when its test no longer exists).
+# The platform row (macos) is read the same way from each leg's JUnit report, nextest's
+# own retry in the same run (the same binary, profile, threads and user, under the run's load). A
+# platform test is <binary>::<test> (user runner, unit omp-shell), with " (TIMEOUT)" after it when it
+# ran past its time bound, which no entry makes KNOWN. A clippy finding is "<file>:<line>: <lint
+# code>: <message>", as the summary names it (with " (N here, M in the baseline)" after it when its
+# key has more places than clippy-baseline.txt counts).
+# A unit of `*` names the test in any unit of its row, on the rows whose units are shards (ts-ca,
+# workspace: sc.py ANY_UNIT_ROWS): a coding-agent shard holds the test files whose sorted index mod
+# 10 is the shard's, so a file added before a test moves it to another shard. On the other rows a
+# test's name is unique only inside its unit, and sc.py refuses `*` there.
+# A known self-skip, whose reason starts with `skips: `, has a sixth field: the start of the skip
+# line the test prints (each `{...}` any text). A test that skipped itself reads KNOWN when each of
+# its skip lines starts as an entry of its row, user and test says; one user's entry never covers
+# the other user, and a unit with any other self-skip (not passed as the other user) is UNKNOWN.
+# The platform rows read a skip line from each passing attempt's output in the platform checks'
+# passes.json; a platform row has one user, and no other row's pass covers its self-skip. Its entry
+# names the missing capability and the proof that the platform lacks it.
+# An entry whose test ran without skipping itself, or printed no line that starts so, is listed
+# for removal.
+# `skips: ` is for a skip that is not a proven absence. A proven absence, whose reason starts with
+# `absent: `, has a sixth field too: the whole line the test's run-time probe records where the
+# capability it needs is missing, which holds `ABSENT: ` and carries what the probe saw (an errno, a
+# status). It names a gVisor row (gv-*), and its reason cites
+# the runtime's source for the absence, a file and line at a release (sc.py known_rows refuses an
+# entry on another row, without a source, or whose line holds no `ABSENT: `). On a gVisor row the
+# probe writes its line to a file named for its test in SC_ABSENT_DIR, a directory gvisor-run.sh
+# makes empty for each run of a unit, retries too (omp_shell::testkit::absent; sc.py absent_records);
+# elsewhere it prints the line, which reads as a self-skip. Such a test reads ABSENT only when its
+# record is exactly the line its row, user and unit's `absent: ` entry names, byte for byte, it
+# printed no skip line (one a partial-skip entry approves too), and it did not fail; it is counted
+# apart and named under "Absent here", never as a pass, and a unit whose only open self-skips are such
+# tests reads PASS. Any other reading fails the unit: another line, a skip line, a failed test, no
+# record at all (a probe that found the capability: the test ran), a record no entry names, or a test
+# no longer in its unit (sc.py absent_reading); a directory of records that cannot be listed reads
+# UNKNOWN. A test with an `absent: ` entry has no `skips: `, known-failure or `flaky: ` entry on the
+# same row and user, for its unit or `*` (sc.py read_known_absent refuses one).
+# One per line, tab-separated: <row> <user> <unit> <test> <reason> [<skip line start>].
+# Rows: every row of sc.py ROWS; the rows with entries here are set-runner, set-root, macos,
+# ts-ca and the gVisor rows gv-set-uid1000, gv-set-root, gv-lib4-uid1000 and gv-lib4-root.
+# Source: runs 45245119907 (509a2d77) and 45245136412 (a72018dd); red at both trees. Removed from
+# it: the 96 entries run 49711649884 (9ae88b95) listed for removal, their tests having passed
+# there. The 94 Linux ones also passed in each of the 25 earlier cut runs, 48736978874
+# (5825282019c0) to 49705399355; the two macOS ones passed in 15 of those 25 and had no verdict in
+# the other 10, where the macos row read UNKNOWN.
+set-root	root	omp-shell::zsh_jobs_pty	a_suspended_loop_takes_the_rest_of_the_loop_with_it	flaky: a race in the real zsh, not in obash
+set-root	root	omp-shell::zsh_mod_zpty	zsh_mod_zpty_non_blocking_read_takes_what_is_there	flaky: a race in Cut8 itself (12/30 vs 18/30 on gVisor)
+set-runner	runner	omp-shell::zsh_jobs_pty	a_suspended_loop_takes_the_rest_of_the_loop_with_it	flaky: a race in the real zsh, not in obash
+set-runner	runner	omp-shell::zsh_mod_zpty	zsh_mod_zpty_non_blocking_read_takes_what_is_there	flaky: a race in Cut8 itself (12/30 vs 18/30 on gVisor)
+ts-ca	runner	*	PDF page screenshots in Chromium::paints each requested image-only page instead of the empty viewer	flaky: timed out rendering PDF page 1 (read-pdf.ts:126) in 1 of 4 full coding-agent runs (45287678343); passed 20 of 20 alone at 509a2d77 and a72018dd, 10 on Chrome for Testing 150.0.7871.24 and 10 on the runner's Chrome 157
+# macOS: red at upstream 9058ab9d in run 45287904461 (2 repeats), and at 509a2d77 and a72018dd.
+macos	runner	omp-shell	omp-shell::zle_widgets_pty::transposes	flaky: fails 1 of 2 at upstream 9058ab9d (run 45287904461)
+macos	runner	omp-shell	omp-shell::zsh_jobs_pty::a_suspended_loop_takes_the_rest_of_the_loop_with_it	flaky: fails 1 of 2 at upstream 9058ab9d (run 45287904461); a race in the real zsh, not in obash
+# gVisor rows (sami-checks-gvisor.yml): failures the host rows have too, with the host's reason (run
+# 45258885316, 509a2d77), now none (their tests pass), and the flaky entries below.
+gv-set-uid1000	uid1000	omp-shell::zsh_jobs_pty	a_suspended_loop_takes_the_rest_of_the_loop_with_it	flaky: a race in the real zsh, not in obash
+gv-set-uid1000	uid1000	omp-shell::zsh_mod_zpty	zsh_mod_zpty_non_blocking_read_takes_what_is_there	flaky: a race in Cut8 itself, 12/30 vs 18/30 on gVisor
+gv-set-uid1000	uid1000	omp-shell	shell::tests::session::endless_nul_input_is_not_kept	upstream's test (already at eb1436866133) needs 1 MiB read from /dev/zero in 1 s; under gVisor obash reads about 1/5 of that (155,797 bytes at U; 201,610 to 208,233 in runs 51595309009 and 51595314072) and the host rows pass it; cause not yet read
+gv-lib4-uid1000	uid1000	omp-shell	shell::tests::session::endless_nul_input_is_not_kept	upstream's test (already at eb1436866133) needs 1 MiB read from /dev/zero in 1 s; under gVisor obash reads about 1/5 of that (155,797 bytes at U; 201,610 to 208,233 in runs 51595309009 and 51595314072) and the host rows pass it; cause not yet read
+gv-set-root	root	omp-shell	shell::tests::session::endless_nul_input_is_not_kept	upstream's test (already at eb1436866133) needs 1 MiB read from /dev/zero in 1 s; under gVisor obash reads about 1/5 of that (155,797 bytes at U; 201,610 to 208,233 in runs 51595309009 and 51595314072) and the host rows pass it; cause not yet read
+gv-lib4-root	root	omp-shell	shell::tests::session::endless_nul_input_is_not_kept	upstream's test (already at eb1436866133) needs 1 MiB read from /dev/zero in 1 s; under gVisor obash reads about 1/5 of that (155,797 bytes at U; 201,610 to 208,233 in runs 51595309009 and 51595314072) and the host rows pass it; cause not yet read
+gv-set-root	root	omp-shell::zsh_jobs_pty	a_suspended_loop_takes_the_rest_of_the_loop_with_it	flaky: a race in the real zsh, not in obash
+gv-set-root	root	omp-shell::zsh_mod_zpty	zsh_mod_zpty_non_blocking_read_takes_what_is_there	flaky: a race in Cut8 itself, 12/30 vs 18/30 on gVisor

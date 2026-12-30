@@ -1,0 +1,8 @@
+# Tests that are not #[ignore]d but check part of what they test only as
+# root, for the rust_test job in .github/workflows/sami-rust-test.yml: as the
+# runner's user they skip that part and say so (`skipped:` or `UNKNOWN:`).
+# The job takes each out of the main invocation and runs it alone as root
+# (`sudo -E`, out of linux-sandbox, which maps one uid), with `--exact
+# <name>`, after the other root runs. It fails unless each runs there, and
+# when one prints `UNKNOWN:` there.
+# One per line: <bazel test target> <libtest test name>  <what it needs root for>.
