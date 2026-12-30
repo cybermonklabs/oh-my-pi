@@ -2486,7 +2486,12 @@ export class SessionTools {
 				this.#commitHead(undefined, "start");
 				return;
 			}
-			if (!this.#headDrift || !this.#headFoldAllowed(false)) return;
+			if (!this.#headDrift) return;
+			if (!this.#headFoldAllowed(false)) {
+				// A resumed head can lack tools this process started with: carry them, as a held refresh does.
+				this.#commitHead(undefined, "tool-change", true);
+				return;
+			}
 			await this.#applyActiveToolsByName(this.getEnabledToolNames(), reusable ? "model" : "fold");
 		});
 	}
