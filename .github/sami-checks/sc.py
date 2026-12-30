@@ -2393,7 +2393,7 @@ def cmd_summary(results_dir, build_dir, known_path=None):
         planted_here = os.environ.get("SC_PLANT", "") == key and key in PLANTS
         seen_here = [] if prev_index is None else row_first_seen(
             key, rs, prev_index, lambda r, f: "NEW" if failure_reason(r, key, f)[0] is None else "KNOWN",
-            keep=(lambda f: PLANTS[key][2] in f) if planted_here else None)
+            keep=(lambda f: any(n in f for n in plant_needles(key))) if planted_here else None)
         first_seen += seen_here
         seen_said = {(e["unit"], e["who"], e["finding"]): e["previous"] for e in seen_here if e["kind"] == "failure"}
         for r in rs:
@@ -2486,17 +2486,20 @@ def cmd_summary(results_dir, build_dir, known_path=None):
     top, caught = [], None
     if plant:
         path, text, needle = PLANTS[plant]
+        needles = plant_needles(plant)
+        named = ", ".join(f"`{n}`" for n in needles)
         v, rs = verdicts.get(plant, ("absent", []))
-        # Each unit of the row must name the plant (docs: the public and the private build).
-        missed = [r["unit"] for r in rs if r["status"] != "FAIL" or not any(needle in f for f in r["failures"])]
+        # Each unit of the row must name the plant (docs: the public and the private build), each of
+        # its needles when it has more than one (changelog: the heading and each late note).
+        missed = [r["unit"] for r in rs if r["status"] != "FAIL" or not all(any(n in f for f in r["failures"]) for n in needles)]
         each = ", ".join(f"`{r['unit']}`" for r in rs)
         caught = bool(rs) and not missed
         # A plant in more than one file names its place in words (rustfmt: one file per workspace).
-        where = f"`{path}`" if " " not in path else path
+        where = PLANT_PLACES.get(plant) or (f"`{path}`" if " " not in path else path)
         top += [f"**Planted run (`plant={plant}`)**: the {plant} job added `` {text} `` to {where} before it ran. "
-                + (f"The control caught it: the row reads FAIL, and each of its units ({each}) names `{needle}`."
+                + (f"The control caught it: the row reads FAIL, and each of its units ({each}) names {named}."
                    if caught else
-                   f"**THE CONTROL FAILED**: the row reads {v}, and these units do not read FAIL naming `{needle}`: "
+                   f"**THE CONTROL FAILED**: the row reads {v}, and these units do not read FAIL naming {named}: "
                    + (", ".join(f"`{u}`" for u in missed) or "the row has no unit") + "."), ""]
     # First seen at this cut: each failure the previous cut's report does not hold, at the top of the
     # summary, before the table and the standing failures below it. A report that could not be read
@@ -2548,13 +2551,13 @@ def cmd_summary(results_dir, build_dir, known_path=None):
             # The control reads only what first_seen holds: a failure entry naming the plant, or the
             # entry of a unit with no result at the previous cut whose named failures hold it.
             plant_rs = verdicts.get(plant, ("", []))[1]
-            unseen = [r["unit"] for r in plant_rs if not any(
-                e["row"] == plant and e["unit"] == r["unit"] and any(needle in f for f in (
-                    [e["finding"]] if e["kind"] == "failure" else e.get("failures", []))) for e in first_seen)]
+            unseen = [r["unit"] for r in plant_rs if not all(any(
+                e["row"] == plant and e["unit"] == r["unit"] and any(n in f for f in (
+                    [e["finding"]] if e["kind"] == "failure" else e.get("failures", []))) for e in first_seen) for n in needles)]
             plant_seen = bool(plant_rs) and not unseen
             seen_top += [("The plant reads first seen at this cut in each unit of its row: the comparison's control caught it."
                           if plant_seen else
-                          f"**THE FIRST-SEEN CONTROL FAILED**: the plant `{needle}` does not read first seen at this cut in "
+                          f"**THE FIRST-SEEN CONTROL FAILED**: the plant {named} does not read first seen at this cut in "
                           + (", ".join(f"`{u}`" for u in unseen) or "any unit: its row has none") + "."), ""]
     top[:0] = seen_top
     lines.append("")
@@ -5137,16 +5140,39 @@ def selftest():
           <= set(all_job_names()), True)
     # Each plant lands where the job's tool reads it.
     ptree = os.path.join(d, "ptree")
-    for what, body in (("docs", "//! pi-shell\n#![allow(x)]\nmod a;\npub mod bash;\npub mod b;\n"),
-                       ("changelog", "# Changelog\n\n## [Unreleased]\n\n## [1.0.0] - 2026-01-01\n\n### Added\n\n- x\n")):
-        p = os.path.join(ptree, PLANTS[what][0])
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        open(p, "w").write(body)
-        with contextlib.redirect_stdout(io.StringIO()):
+    # The changelog plant: the empty heading after the small CHANGELOG's first `## [` line, and the late
+    # note above the first note of the oldest release of each late CHANGELOG; one with no release
+    # stops the job.
+    late_body = ("# Changelog\n\n## [Unreleased]\n\n## [2.0.0]\n\n### Fixed\n\n- new\n\n## [1.0.0] - 2026-01-01\n\n"
+                 "### Fixed\n\n- old\n- older\n")
+    for p, body in ([(PLANTS["docs"][0], "//! pi-shell\n#![allow(x)]\nmod a;\npub mod bash;\npub mod b;\n"),
+                     (PLANTS["changelog"][0], "# Changelog\n\n## [Unreleased]\n\n## [1.0.0] - 2026-01-01\n\n### Added\n\n- x\n")]
+                    + [(p, late_body) for p in CHANGELOG_LATE_PLANT_FILES]):
+        os.makedirs(os.path.dirname(os.path.join(ptree, p)), exist_ok=True)
+        open(os.path.join(ptree, p), "w").write(body)
+    said = {}
+    for what in ("docs", "changelog"):
+        said[what] = io.StringIO()
+        with contextlib.redirect_stdout(said[what]):
             cmd_plant(what, ptree)
-        check(f"the {what} plant", open(p).read().split("\n")[3:6],
+        check(f"the {what} plant", open(os.path.join(ptree, PLANTS[what][0])).read().split("\n")[3:6],
               {"docs": [PLANTS["docs"][1], "pub mod bash;", "pub mod b;"],
                "changelog": ["", PLANTS["changelog"][1], ""]}[what])
+    check("the changelog plant: a late note above the first note of each oldest release",
+          [open(os.path.join(ptree, p)).read().split("\n")[13:16] for p in CHANGELOG_LATE_PLANT_FILES],
+          [["", CHANGELOG_LATE_PLANT, "- old"]] * len(CHANGELOG_LATE_PLANT_FILES))
+    check("the changelog plant: each place printed", said["changelog"].getvalue().splitlines(),
+          [f"PLANT changelog: {PLANTS['changelog'][0]}:5: {PLANTS['changelog'][1]}"]
+          + [f"PLANT changelog: {p}:15: {CHANGELOG_LATE_PLANT}" for p in CHANGELOG_LATE_PLANT_FILES])
+    open(os.path.join(ptree, CHANGELOG_LATE_PLANT_FILES[2]), "w").write("# Changelog\n\n## [Unreleased]\n\n- a note\n")
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            cmd_plant("changelog", ptree)
+        no_place = None
+    except SystemExit as e:
+        no_place = str(e)
+    check("the changelog plant: a late CHANGELOG with no release stops the job", no_place,
+          f"::error::{CHANGELOG_LATE_PLANT_FILES[2]} has no place for the changelog plant")
     # The membench plant goes just after the line that makes the shell's kernel, at its indent; a file
     # with no such line stops the job (so the control cannot pass quietly).
     p = os.path.join(ptree, PLANTS["membench"][0])
@@ -5326,6 +5352,37 @@ def selftest():
           clog("Unknown argument: --bogus\n", "1")["note"]), ("UNKNOWN", "exit 1: Unknown argument: --bogus"))
     check("changelog: git failed", clog("Failed with exit code 128\n", "1")["note"], "exit 1: Failed with exit code 128")
     check("changelog: the time bound", clog(six, "124")["note"], "exit 124: the time bound or a signal ended it")
+    # The tool at round 8 first names its late-note baseline and why, and names each CHANGELOG whose
+    # late notes it did not read on an UNKNOWN line: that reads UNKNOWN (exit 2) naming each, never
+    # PASS, and a FAIL's note names them too.
+    based = ("Late-note baseline: v18.18.6-sami.20261226-171551 (the newest v* tag merged into HEAD; refs/clog "
+             "57c0ce975af6 is not in HEAD's history).\n")
+    r = clog(based + "Changelogs already clean since v18.18.6-sami.20261226-171551.\n", "0")
+    check("changelog: clean, naming the baseline", (r["status"], r["note"]),
+          ("PASS", "14 CHANGELOGs, clean since v18.18.6-sami.20261226-171551 (the newest v* tag merged into HEAD; refs/clog "
+                   "57c0ce975af6 is not in HEAD's history)"))
+    none = "there is no refs/clog and no v* tag is merged into HEAD"
+    unread = "".join(f"UNKNOWN: packages/{p}/CHANGELOG.md: late notes not read: {none}.\n" for p in ("agent", "ai"))
+    r = clog(f"Late-note baseline: none ({none}).\n" + unread, "2")
+    check("changelog: no late-note baseline", (r["status"], r["passed"], r["note"]),
+          ("UNKNOWN", 12, f"2 of 14 CHANGELOGs not read: late notes not read in packages/agent/CHANGELOG.md, "
+                          f"packages/ai/CHANGELOG.md: {none}"))
+    r = clog(based + "UNKNOWN: packages/new/CHANGELOG.md: late notes not read: it has no file at v1.0.0.\n"
+             "UNKNOWN: packages/ai/CHANGELOG.md: late notes not read: its diff against v1.0.0 could not be read: Line 3 "
+             "of the diff of the changelog at packages/ai/CHANGELOG.md reads `- a`, but that line of the file reads `- b`, "
+             "so the diff is not of the text the formatter edits.\n", "2")
+    check("changelog: a CHANGELOG new since the baseline, and one whose diff is not of its text", (r["status"], r["note"]),
+          ("UNKNOWN", "2 of 14 CHANGELOGs not read: late notes not read in packages/new/CHANGELOG.md: it has no file at "
+                      "v1.0.0; late notes not read in packages/ai/CHANGELOG.md: its diff against v1.0.0 could not be read: "
+                      "Line 3 of the diff of the changelog at packages/ai/CHANGELOG.md reads '- a', but that line of the "
+                      "file reads '- b', so the diff is not of the text the formatter edits"))
+    check("changelog: an UNKNOWN line beside a clean line and exit 0 is no PASS",
+          clog(based + unread + "Changelogs already clean since v1.0.0.\n", "0")["status"], "UNKNOWN")
+    r = clog(based + unread + six, "1", relay_diff)
+    check("changelog: a FAIL names the CHANGELOGs it did not read", (r["status"], r["failed"], r["note"].endswith(
+          f"; late notes not read in packages/agent/CHANGELOG.md, packages/ai/CHANGELOG.md: {none}")), ("FAIL", 6, True))
+    check("changelog: exit 2 with no CHANGELOG named", clog("UNKNOWN: no changelog matches packages/*/CHANGELOG.md at HEAD.\n",
+          "2")["note"], "exit 2: UNKNOWN: no changelog matches packages/*/CHANGELOG.md at HEAD.")
     # An internal compiler error: the level rustc's JSON gives one (rustc_errors Level::Bug).
     ice = json.dumps({"reason": "compiler-message", "package_id": "pi-shell", "message": {
         "level": "error: internal compiler error", "code": None, "message": "unexpected panic", "spans": [],
@@ -5419,16 +5476,31 @@ def selftest():
           ("The control caught it: the row reads FAIL, and each of its units (`public`, `private`) names `NoSuchItemPlanted`." in out,
            f"`private` (runner): FAILED `{tg40}`: **NEW**" in out, rc), (True, True, 1))
     six_r = clog(six, "1", relay_diff)
+    cl_named = ", ".join(f"`{n}`" for n in plant_needles("changelog"))
     json.dump(dict(six_r, failures=[f for f in six_r["failures"] if "browser-relay" not in f]), open(os.path.join(res2, log_i[0]), "w"))
     rc, out = summary2(plant_env="changelog")
     check("summary: a planted changelog run whose row fails without naming the plant",
-          ("**THE CONTROL FAILED**: the row reads FAIL, and these units do not read FAIL naming `Planted empty heading`: "
+          (f"**THE CONTROL FAILED**: the row reads FAIL, and these units do not read FAIL naming {cl_named}: "
            "`changelogs`." in out, rc), (True, 1))
+    # The heading alone is not the control: each late note must read as one promoted item in its CHANGELOG.
     json.dump(six_r, open(os.path.join(res2, log_i[0]), "w"))
     rc, out = summary2(plant_env="changelog")
+    check("summary: a planted changelog run that names the heading and promotes no late note",
+          (f"**THE CONTROL FAILED**: the row reads FAIL, and these units do not read FAIL naming {cl_named}: "
+           "`changelogs`." in out, rc), (True, 1))
+    late_r = dict(six_r, failures=[f.replace(": 0 promoted item(s)", ": 1 promoted item(s)")
+                                   if f.split(":")[0] in CHANGELOG_LATE_PLANT_FILES else f for f in six_r["failures"]])
+    json.dump(dict(late_r, failures=late_r["failures"][:-1]), open(os.path.join(res2, log_i[0]), "w"))
+    rc, out = summary2(plant_env="changelog")
+    check("summary: a planted changelog run that promotes the late notes of three of the four",
+          (f"**THE CONTROL FAILED**: the row reads FAIL, and these units do not read FAIL naming {cl_named}: "
+           "`changelogs`." in out, rc), (True, 1))
+    json.dump(late_r, open(os.path.join(res2, log_i[0]), "w"))
+    rc, out = summary2(plant_env="changelog")
     check("summary: a planted changelog run that names the plant",
-          ("The control caught it: the row reads FAIL, and each of its units (`changelogs`) names `Planted empty heading`." in out,
-           rc), (True, 1))
+          (f"The control caught it: the row reads FAIL, and each of its units (`changelogs`) names {cl_named}." in out,
+           f"to `{PLANTS['changelog'][0]}`, and the late note `` {CHANGELOG_LATE_PLANT} `` above the first note of the oldest "
+           "release of each of " in out, rc), (True, True, 1))
     # The rustfmt plant: each workspace's unit must name it, and the summary names its place in words.
     fmt_files = {json.load(open(os.path.join(res2, f)))["unit"]: f for f in os.listdir(res2)
                  if json.load(open(os.path.join(res2, f)))["row"] == "rustfmt"}
@@ -5865,17 +5937,26 @@ def selftest():
           (True, [("unit", "public", True), ("unit", "private", True)]))
     json.dump(unit3(docs3p, []), open(at3[docs3p], "w"))
     # A planted empty heading in a CHANGELOG that already had an empty heading to remove: one more of
-    # that rewrite, so first seen.
+    # that rewrite, so first seen; and each late note's promoted item, in CHANGELOGs the previous cut
+    # did not list.
     cl3 = ("changelog", "changelogs", "runner")
     relay = ("packages/browser-relay/CHANGELOG.md: 0 promoted item(s), 0 merged duplicate heading(s), 0 dropped released "
              "duplicate(s), {} removed empty heading(s), 0 collapsed release(s); from line 5: -### {}")
-    json.dump(unit3(cl3, [relay.format(2, "Planted empty heading")]), open(at3[cl3], "w"))
+    late3 = [f"{p}: 1 promoted item(s), 0 merged duplicate heading(s), 0 dropped released duplicate(s), 0 removed empty "
+             f"heading(s); from line 3: +### Fixed | + | +{CHANGELOG_LATE_PLANT}" for p in CHANGELOG_LATE_PLANT_FILES]
+    json.dump(unit3(cl3, [relay.format(2, "Planted empty heading")] + late3), open(at3[cl3], "w"))
     out, rec = summary3(previous3([dict(r, failures=[relay.format(1, "Old")]) if r["row"] == "changelog" else r for r in prev_units3]),
                         plant_env="changelog", rows_env="changelog")
     check("first seen: a planted empty heading in a CHANGELOG that had one to remove reads first seen",
           (rec.get("plant_caught"), rec.get("plant_first_seen"), seen3(rec)),
           (True, True, [("failure", "changelog", "changelogs", relay.format(2, "Planted empty heading"), "NEW",
-                         "the previous cut counted 1 removed empty heading(s) in it, this cut 2")]))
+                         "the previous cut counted 1 removed empty heading(s) in it, this cut 2")]
+           + [("failure", "changelog", "changelogs", f, "NEW", "its unit did not have it at the previous cut") for f in late3]))
+    json.dump(unit3(cl3, [relay.format(2, "Planted empty heading")]), open(at3[cl3], "w"))
+    out, rec = summary3(previous3([dict(r, failures=[relay.format(1, "Old")]) if r["row"] == "changelog" else r for r in prev_units3]),
+                        plant_env="changelog", rows_env="changelog")
+    check("first seen: a planted changelog run that promotes no late note fails both controls",
+          (rec.get("plant_caught"), rec.get("plant_first_seen")), (False, False))
     json.dump(unit3(cl3, here3[cl3]), open(at3[cl3], "w"))
     # A plant past the first FIRST_SEEN_NAMED failures of a unit with no result at the previous cut is
     # named in that unit's entry, and the control reads only the entries.
@@ -6317,17 +6398,25 @@ def selftest():
 # `unresolved link to`.
 DOCS_LINT = "rustdoc::broken_intra_doc_links"
 DOCS_UNITS = ("public", "private")
-# The changelog row (changelog.sh): scripts/fix-changelogs.ts --check prints the first line, or the
-# second and then each file it would rewrite, one a line; anything else is the tool's own error.
+# The changelog row (changelog.sh): scripts/fix-changelogs.ts --check prints its late-note baseline
+# and why it is that one (CHANGELOG_BASELINE), then an UNKNOWN line for each CHANGELOG whose late
+# notes it did not read (CHANGELOG_UNREAD: no baseline, no file at the baseline, a diff it could not
+# read), then the clean line, or the fixed line and each file it would rewrite, one a line. It exits
+# 0 clean, 1 with files to rewrite, 2 when it rewrites none and did not read each; anything else is
+# the tool's own error.
 CHANGELOG_CLEAN = re.compile(r"^Changelogs already clean since (.*)\.$", re.M)
 CHANGELOG_FIXED = re.compile(r"^Fixed (\d+) changelog\(s\) since (.*) \(check, not written\):$", re.M)
 CHANGELOG_FILE = re.compile(r"^  (\S+): (\d+ promoted item\(s\), .*)$", re.M)
+CHANGELOG_BASELINE = re.compile(r"^Late-note baseline: (\S+) \((.*)\)\.$", re.M)
+CHANGELOG_UNREAD = re.compile(r"^UNKNOWN: (\S+): late notes not read: (.*)\.$", re.M)
 # Each row's control, the dispatch input `plant`: row key -> (the file, the line the job adds to it
 # before it runs, the words a failure of the row must then hold). pi-shell's first public module
 # gets a doc comment that links to no item; a small CHANGELOG gets an empty category heading after
-# its first `## [` heading ([Unreleased] in this tree), which fix-changelogs removes; each cargo
-# workspace the rustfmt row checks gets a function rustfmt would space out at the end of its first
-# target root (rustfmt_plant_target), so each unit of the row must name it; the memory bench's shell
+# its first `## [` heading ([Unreleased] in this tree), which fix-changelogs removes, and the
+# CHANGELOGs of CHANGELOG_LATE_PLANT_FILES a late note each (plant_changelog), so the row must also
+# name each of those (PLANT_ALSO_NAMES); each cargo workspace the rustfmt row checks gets a function
+# rustfmt would space out at the end of its first target root (rustfmt_plant_target), so each unit
+# of the row must name it; the memory bench's shell
 # gets a 1 MiB reserve in a list its kernel keeps (Shell::create, just after the kernel is made),
 # which the shell's drop frees, so the bench's shell line must read MISS; pi-builtins' library root
 # gets two consts (BUILTINS_LINT_PLANT_LINES), one for each unit of the builtins-lint row.
@@ -6352,6 +6441,24 @@ PLANTS = {
     # must then name it, and the row's failure for it starts `@@//Cargo.toml:`.
     "bazel-lock": ("Cargo.toml", "# sami-checks plant: bazel-lock", "@@//Cargo.toml:"),
 }
+# The changelog row's late-note control: one note above the first note of the oldest release of
+# each of these CHANGELOGs (a release the late-note baseline holds), which fix-changelogs --check
+# must read as one promoted item in each. These are the CHANGELOGs a refs/clog off HEAD's history
+# hid; changelog.sh commits the plants, as --check reads only what HEAD holds.
+CHANGELOG_LATE_PLANT = "- Planted late note (sami-checks plant: changelog)."
+CHANGELOG_LATE_PLANT_FILES = tuple(f"packages/{p}/CHANGELOG.md" for p in ("ai", "coding-agent", "natives", "tui"))
+# The words beside PLANTS[row][2] that a planted row's failures must each hold too.
+PLANT_ALSO_NAMES = {"changelog": tuple(f"{p}: 1 promoted item(s)" for p in CHANGELOG_LATE_PLANT_FILES)}
+# Where a plant in more than one place lands, in words, for the summary's planted line.
+PLANT_PLACES = {"changelog": f"`{PLANTS['changelog'][0]}`, and the late note `` {CHANGELOG_LATE_PLANT} `` above the first "
+                             "note of the oldest release of each of " + ", ".join(f"`{p}`" for p in CHANGELOG_LATE_PLANT_FILES)}
+
+
+def plant_needles(plant):
+    """The words each failure list of the planted row PLANT must hold: PLANTS[plant][2], then PLANT_ALSO_NAMES[plant]."""
+    return (PLANTS[plant][2],) + PLANT_ALSO_NAMES.get(plant, ())
+
+
 # The line of Shell::create the membench plant goes after: the kernel the shell owns is made there.
 MEMBENCH_PLANT_AT = "let mut k = Kernel::new("
 # The memory bench row (membench.sh): pi-shell's benches/memory.rs, built by `cargo bench --no-run`
@@ -6767,10 +6874,12 @@ def changed_lines(diff_path):
 
 def parse_changelog(log, exit_code, secs, files, diff, write_exit="0", row="changelog", unit="changelogs"):
     """fix-changelogs.ts --check (LOG, its stdout and stderr) over FILES CHANGELOGs. PASS on exit 0
-    with its clean line; FAIL on exit 1 with its list of the files it would rewrite, each named with
+    with its clean line and no UNKNOWN line, its note naming the late-note baseline and why
+    (CHANGELOG_BASELINE); FAIL on exit 1 with its list of the files it would rewrite, each named with
     its counts and the first lines the rewrite changes (DIFF: changelog.sh's `diff -u` of each file
-    before and after the tool's write mode, which exited WRITE_EXIT); any other end (the tool's own
-    error) is UNKNOWN with its message."""
+    before and after the tool's write mode, which exited WRITE_EXIT), its note naming each CHANGELOG
+    whose late notes it did not read (CHANGELOG_UNREAD); UNKNOWN on exit 2 with such lines, naming
+    each of those CHANGELOGs and why; any other end (the tool's own error) is UNKNOWN with its message."""
     try:
         text = open(log, encoding="utf-8", errors="replace").read()
     except OSError:
@@ -6779,8 +6888,17 @@ def parse_changelog(log, exit_code, secs, files, diff, write_exit="0", row="chan
     if stopped(exit_code):
         return result(row, unit, "runner", "UNKNOWN", exit_code, secs, note=f"exit {exit_code}: the time bound or a signal ended it")
     clean, fixed = CHANGELOG_CLEAN.search(text), CHANGELOG_FIXED.search(text)
-    if exit_code == "0" and clean and not fixed:
-        return result(row, unit, "runner", "PASS", exit_code, secs, n, note=f"{n} CHANGELOGs, clean since {clean.group(1)}")
+    base, unread = CHANGELOG_BASELINE.search(text), CHANGELOG_UNREAD.findall(text)
+    by_why = {}
+    for path, why in unread:
+        by_why.setdefault(why, []).append(path)
+    unread_said = "; ".join(f"late notes not read in {', '.join(paths)}: {why}" for why, paths in by_why.items()).replace("`", "'")
+    if exit_code == "0" and clean and not fixed and not unread:
+        return result(row, unit, "runner", "PASS", exit_code, secs, n,
+                      note=f"{n} CHANGELOGs, clean since {clean.group(1)}" + (f" ({base.group(2)})" if base else ""))
+    if exit_code == "2" and unread and not fixed and not clean:
+        return result(row, unit, "runner", "UNKNOWN", exit_code, secs, n - len(unread),
+                      note=f"{len(unread)} of {n} CHANGELOGs not read: {unread_said}")
     listed = CHANGELOG_FILE.findall(text[fixed.end():]) if fixed else []
     if exit_code == "1" and listed and len(listed) == int(fixed.group(1)):
         heads = changed_lines(diff)
@@ -6794,6 +6912,8 @@ def parse_changelog(log, exit_code, secs, files, diff, write_exit="0", row="chan
         extra = sorted(set(heads) - {p for p, _ in listed})
         if extra:
             note += "; the write run also changed " + ", ".join(extra)
+        if unread:
+            note += "; " + unread_said
         return result(row, unit, "runner", "FAIL", exit_code, secs, n - len(listed), len(listed), failures=fails, note=note)
     said = " / ".join(line.strip() for line in text.splitlines() if line.strip())
     return result(row, unit, "runner", "UNKNOWN", exit_code, secs, note=f"exit {exit_code}: {said[:400] or 'no output'}")
@@ -7670,6 +7790,30 @@ def plant_bazel_lock(tree):
     print(f"PLANT bazel-lock: {path}:{body.count(chr(10))}: {text}")
 
 
+def plant_changelog(tree):
+    """The changelog row's control in TREE: PLANTS' empty heading after the first `## [` line of the
+    small CHANGELOG, then CHANGELOG_LATE_PLANT above the first note (`- `) of the oldest release (the
+    last `## [<digit>` heading) of each of CHANGELOG_LATE_PLANT_FILES. A file with no such place stops
+    the job. Prints each place."""
+    path, text, _ = PLANTS["changelog"]
+
+    def oldest_release_note(lines):
+        heads = [i for i, line in enumerate(lines) if re.match(r"## \[\d", line)]
+        return next((i for i in range(heads[-1] + 1, len(lines)) if lines[i].startswith("- ")), None) if heads else None
+
+    places = [(path, lambda lines: next((i + 1 for i, line in enumerate(lines) if line.startswith("## [")), None), ["", text])]
+    places += [(p, oldest_release_note, [CHANGELOG_LATE_PLANT]) for p in CHANGELOG_LATE_PLANT_FILES]
+    for p, place, new in places:
+        f = os.path.join(tree, p)
+        lines = open(f, encoding="utf-8").read().split("\n")
+        at = place(lines)
+        if at is None:
+            sys.exit(f"::error::{p} has no place for the changelog plant")
+        lines[at:at] = new
+        open(f, "w", encoding="utf-8").write("\n".join(lines))
+        print(f"PLANT changelog: {p}:{at + len(new)}: {new[-1]}")
+
+
 def cmd_plant(what, tree):
     """Puts a row's planted fault (PLANTS) in TREE and prints where."""
     if what == "rustfmt":
@@ -7678,17 +7822,17 @@ def cmd_plant(what, tree):
         return plant_builtins_lint(tree)
     if what == "bazel-lock":
         return plant_bazel_lock(tree)
+    if what == "changelog":
+        return plant_changelog(tree)
     path, text, _ = PLANTS[what]
     p = os.path.join(tree, path)
     lines = open(p, encoding="utf-8").read().split("\n")
     if what == "docs":
         at, new = next((i for i, line in enumerate(lines) if line.startswith("pub mod ")), None), [text]
-    elif what == "membench":
-        # After the line that makes the shell's kernel, at that line's indent.
+    else:
+        # membench: after the line that makes the shell's kernel, at that line's indent.
         at = next((i + 1 for i, line in enumerate(lines) if MEMBENCH_PLANT_AT in line), None)
         new = [] if at is None else [lines[at - 1][:len(lines[at - 1]) - len(lines[at - 1].lstrip())] + text]
-    else:
-        at, new = next((i + 1 for i, line in enumerate(lines) if line.startswith("## [")), None), ["", text]
     if at is None:
         sys.exit(f"::error::{path} has no place for the {what} plant")
     lines[at:at] = new

@@ -29,8 +29,9 @@
 #     makes the macOS legs skip their bash 5 install, and the macOS row must read UNKNOWN.
 #     `plant` is the docs, changelog, rustfmt, membench, builtins-lint or bazel-lock row's control:
 #     that job first adds a fault to the tree (sc.py PLANTS: a doc comment with a broken intra-doc
-#     link, an empty CHANGELOG heading, a function rustfmt would space out at the end of each cargo
-#     workspace's first target root, a 1 MiB reserve in the kernel a pi-shell Shell owns, which the
+#     link, an empty CHANGELOG heading and a late note in each of four CHANGELOGs, committed, a
+#     function rustfmt would space out at the end of each cargo workspace's first target root, a
+#     1 MiB reserve in the kernel a pi-shell Shell owns, which the
 #     memory bench's shell line must read as a MISS, two consts at the end of pi-builtins' library
 #     root, one clippy reports and one rustfmt would space out, each unit's own, or a comment line at
 #     the end of the root Cargo.toml, which MODULE.bazel.lock records), and the summary says at its
@@ -201,9 +202,11 @@
 # -D rustdoc::broken_intra_doc_links on the tree's toolchain, cold like the build job, twice: as
 # published (unit `public`) and with --document-private-items (unit `private`), and names each
 # broken link by path, line and link text (docs.sh). The changelog job runs
-# `bun scripts/fix-changelogs.ts --check` on a checkout with the full history and tags (the tool
-# reads its baseline from the latest v* tag) and names each CHANGELOG the tool would rewrite with
-# the first lines it changes (changelog.sh). Both start with the plan and add no time to the run.
+# `bun scripts/fix-changelogs.ts --check` on a checkout with the full history and tags and origin's
+# refs/clog (the tool's late-note baseline: refs/clog when it is in HEAD's history, else the newest
+# v* tag merged into HEAD) and names each CHANGELOG the tool would rewrite with the first lines it
+# changes, and each whose late notes it could not read (changelog.sh). Both start with the plan and
+# add no time to the run.
 #
 # Caches. No job restores or saves a GitHub Actions cache (cache-mode: none for the whole run).
 # The build job compiles dev-dependencies, build scripts and proc macros that release_binary never
@@ -1422,8 +1425,9 @@ jobs:
           retention-days: 14
 
   changelog:
-    # fix-changelogs.ts --check (changelog.sh). The tool reads its baseline from the latest v* tag
-    # and its archive links from the history, so this checkout has both.
+    # fix-changelogs.ts --check (changelog.sh). The tool reads its late-note baseline from the tags
+    # and refs/clog (which changelog.sh fetches) and its archive links from the history, so this
+    # checkout has the full history and tags.
     name: CHANGELOG format
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.jobs), 'changelog')

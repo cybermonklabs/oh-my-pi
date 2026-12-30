@@ -3,8 +3,18 @@ import type { UnreleasedSection } from "../../commit/types";
 const UNRELEASED_PATTERN = /^##\s+\[?Unreleased\]?/i;
 const SECTION_PATTERN = /^###\s+(.*)$/;
 
+/**
+ * A changelog's lines, split at each CRLF, lone CR or LF, as the release formatter
+ * (scripts/fix-changelogs.ts) splits them, and the line break to write them back with: CRLF when
+ * each line break of `content` is one, as the formatter keeps it, else LF.
+ */
+export function splitChangelogLines(content: string): { lines: string[]; lineBreak: "\n" | "\r\n" } {
+	const lineBreak = content.includes("\r\n") && !/\r(?!\n)|(?<!\r)\n/.test(content) ? "\r\n" : "\n";
+	return { lines: content.split(/\r\n?|\n/), lineBreak };
+}
+
 export function parseUnreleasedSection(content: string): UnreleasedSection {
-	const lines = content.split("\n");
+	const { lines } = splitChangelogLines(content);
 	const startIndex = lines.findIndex(line => UNRELEASED_PATTERN.test(line.trim()));
 	if (startIndex === -1) {
 		throw new Error("No [Unreleased] section found in changelog");

@@ -13,7 +13,7 @@
  * Example: bun scripts/release.ts minor
  */
 import { $, Glob } from "bun";
-import { compareVersions } from "../packages/utils/src/version.ts";
+import { compareVersions } from "../packages/utils/src/version";
 import { runChangelogFixer } from "./fix-changelogs";
 import { generateNixBunDeps, resolveNixBunDepsGenerator } from "./gen-nix-bun";
 
@@ -179,11 +179,39 @@ function removeEmptyVersionEntries(content: string): string {
 	return content.replace(/## \[\d+\.\d+\.\d+\] - \d{4}-\d{2}-\d{2}\s*\n(?=## \[|\s*$)/g, "");
 }
 
-async function updateChangelogsForRelease(version: string): Promise<void> {
+/**
+ * Renames each changelog's `[Unreleased]` section to `version` when it has content, and adds an
+ * empty `[Unreleased]` heading below `# Changelog`, with the line break that follows that line: the
+ * formatter keeps a changelog's CRLF line breaks (scripts/fix-changelogs.ts). Each changelog in
+ * `unread` (the formatter's UNKNOWN changelogs; the release passes them all), and each whose bytes
+ * are not UTF-8 text now, is skipped, with a warning that names it and the reason: the step never
+ * writes it, so no byte it cannot read becomes U+FFFD.
+ */
+async function updateChangelogsForRelease(
+	version: string,
+	unread: readonly { path: string; reason: string }[] = [],
+): Promise<void> {
 	const date = new Date().toISOString().split("T")[0];
+	const unreadReasons = new Map(unread.map(({ path, reason }) => [path, reason]));
 
 	for await (const changelog of changelogGlob.scan(".")) {
-		let content = await Bun.file(changelog).text();
+		const unreadReason = unreadReasons.get(changelog.replaceAll("\\", "/"));
+		if (unreadReason !== undefined) {
+			console.warn(
+				`  WARNING: skipping ${changelog}: the changelog fixer could not read it (${unreadReason}), so the release leaves it as it is; release its [Unreleased] notes by hand`,
+			);
+			continue;
+		}
+		const bytes = await Bun.file(changelog).bytes();
+		let content: string;
+		try {
+			content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+		} catch {
+			console.warn(
+				`  WARNING: skipping ${changelog}: its bytes are not UTF-8 text, so the release leaves it as it is; release its [Unreleased] notes by hand`,
+			);
+			continue;
+		}
 
 		if (!content.includes("## [Unreleased]")) {
 			console.log(`  Skipping ${changelog}: no [Unreleased] section`);
@@ -193,7 +221,15 @@ async function updateChangelogsForRelease(version: string): Promise<void> {
 		// Only create version entry if [Unreleased] has content
 		if (hasUnreleasedContent(content)) {
 			content = content.replace("## [Unreleased]", `## [${version}] - ${date}`);
-			content = content.replace(/^(# Changelog\n\n)/, `$1## [Unreleased]\n\n`);
+			const header = content.match(/^# Changelog(\r\n|\n|\r)(?:\r\n|\n|\r)/);
+			if (header) {
+				const lineBreak = header[1];
+				content = `${header[0]}## [Unreleased]${lineBreak}${lineBreak}${content.slice(header[0].length)}`;
+			} else {
+				console.warn(
+					`  WARNING: ${changelog}: no "# Changelog" line and blank line, so no new [Unreleased] heading`,
+				);
+			}
 		}
 
 		// Clean up any existing empty version entries
@@ -412,9 +448,10 @@ async function cmdRelease(versionOrBump: string): Promise<void> {
 		console.log("Skipping CHANGELOGs for canary release.\n");
 	} else {
 		console.log("Updating CHANGELOGs...");
-		// Omit `since` so the fixer resolves its own baseline: the `clog` tag (last
-		// authoritative rewrite) when newer than `latestTag`, else `latestTag`. This
-		// keeps a release run from re-promoting bullets a prior `--recover` restored.
+		// Omit `since` so the fixer resolves its own baseline: the `clog` ref (last
+		// authoritative rewrite) when it is in HEAD's history and newer than the
+		// newest merged v* tag, else that tag. This keeps a release run from
+		// re-promoting bullets a prior `--recover` restored.
 		const fixResult = await runChangelogFixer({});
 		for (const fixed of fixResult.changedFiles) {
 			console.log(
@@ -423,7 +460,10 @@ async function cmdRelease(versionOrBump: string): Promise<void> {
 					`${fixed.removedEmptyHeadings} empty heading(s) removed`,
 			);
 		}
-		await updateChangelogsForRelease(version);
+		for (const unread of fixResult.unreadChangelogs) {
+			console.warn(`  UNKNOWN: ${unread.path}: late notes not read: ${unread.reason}.`);
+		}
+		await updateChangelogsForRelease(version, fixResult.unreadChangelogs);
 		console.log();
 	}
 
@@ -486,6 +526,9 @@ async function cmdRelease(versionOrBump: string): Promise<void> {
 		process.exit(1);
 	}
 }
+
+// The changelog step, for its test (packages/coding-agent/test/utils/changelog-release-step.test.ts).
+export { updateChangelogsForRelease };
 
 // =============================================================================
 // Main
