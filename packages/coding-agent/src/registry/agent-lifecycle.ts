@@ -128,7 +128,7 @@ interface AdoptedAgent {
 }
 
 /** Fire (at most once) the adoption's reviver-dropped hook. */
-function dropReviver(adopted: AdoptedAgent | undefined): void {
+function dropReviver(adopted: Pick<AdoptedAgent, "onReviverDropped"> | undefined): void {
 	const hook = adopted?.onReviverDropped;
 	if (!adopted || !hook) return;
 	adopted.onReviverDropped = undefined;
@@ -313,7 +313,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * Take ownership of a finished subagent. Caller has already set registry
 	 * status to "idle". Arms the TTL timer (idleTtlMs <= 0 adopts without one).
 	 * When `expected` is given, the adoption is refused if the id no longer
-	 * resolves to that ref (or that ref's session).
+	 * resolves to that ref (or that ref's session). A ref a {@link release} is
+	 * ending (its run finished while the release disposed its session) is not
+	 * adopted: the release already took the hooks it runs, so this adoption's
+	 * release hook runs now, as late cleanup, with the teardown signal.
 	 */
 	adopt(id: string, opts: AdoptOptions, expected?: AgentRefExpectation): void {
 		if (id === MAIN_AGENT_ID) {
@@ -324,6 +327,19 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		if (!ref || (expected !== undefined && ref !== expected && ref.session !== expected)) {
 			logger.warn("AgentLifecycleManager.adopt: unknown or replaced agent id", { id });
 			opts.onReviverDropped?.();
+			return;
+		}
+		if (this.#releasing.has(ref)) {
+			// Each hook runs even when the other throws, as in a release.
+			dropReviver({ onReviverDropped: opts.onReviverDropped });
+			const release = opts.onRelease;
+			if (release) {
+				const signal = this.#teardown.signal;
+				trackLateCleanup(
+					Promise.try(() => release(signal)),
+					{ id, resource: "adopted-agent" },
+				);
+			}
 			return;
 		}
 		const existing = this.#adopted.get(id);

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A subagent whose run finishes while it is being released no longer keeps the resources its run held (such as an isolation workspace): their release now runs at once.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes

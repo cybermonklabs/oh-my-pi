@@ -483,6 +483,57 @@ describe("AgentLifecycleManager", () => {
 		await flushAsync();
 	});
 
+	// A run that finishes while a release disposes its session hands the agent over for keep-alive. The release
+	// already took the hooks it runs, so the handover's hook must run at once or never, even when a hook throws.
+	it.each([
+		[false, false],
+		[true, false],
+		[false, true],
+		[true, true],
+	])(
+		"runs the release hook of an agent adopted while its release disposes it (adopted during dispose: %p, hooks throw: %p)",
+		async (late, throwing) => {
+			const id = "AdoptDuringRelease";
+			const stub = gatedSessionStub();
+			const ref = registerIdleSub(id, stub.session, null);
+			const hookSignals: (AbortSignal | undefined)[] = [];
+			let revivesDropped = 0;
+			const adopt = () =>
+				lifecycle.adopt(
+					id,
+					{
+						idleTtlMs: 0,
+						onRelease: wait => {
+							hookSignals.push(wait);
+							if (throwing) throw new Error("release hook failed");
+							return Promise.resolve();
+						},
+						onReviverDropped: () => {
+							revivesDropped++;
+							if (throwing) throw new Error("dropped hook failed");
+						},
+					},
+					ref,
+				);
+			if (!late) adopt();
+			const releasing = lifecycle.release(id, ref);
+			try {
+				await stub.disposing.promise;
+				if (late) adopt();
+			} finally {
+				stub.finish.resolve();
+				await releasing;
+			}
+			await flushAsync();
+			expect({
+				registered: registry.get(id),
+				hookCalls: hookSignals.length,
+				hookGotSignal: hookSignals[0] instanceof AbortSignal,
+				revivesDropped,
+			}).toEqual({ registered: undefined, hookCalls: 1, hookGotSignal: true, revivesDropped: 1 });
+		},
+	);
+
 	it("a delayed release cannot remove or mutate a replacement ref with the same id", async () => {
 		const old = gatedSessionStub();
 		const oldRef = registerIdleSub("cas-Sub", old.session);
