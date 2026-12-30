@@ -1,6 +1,6 @@
 import { type Api, type AuthStorage, type Model, withAuth } from "@oh-my-pi/pi-ai";
 import { applySessionHeader } from "@oh-my-pi/pi-ai/providers/inference-headers";
-import { asRecord } from "@oh-my-pi/pi-utils";
+import { asRecord, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 import { isSettingsInitialized, settings } from "../../../config/settings";
 import { cfgProvidersOpenaiExternalWebAccess } from "../../../session/settings";
 import {
@@ -245,7 +245,7 @@ export async function searchOpenAIResponses(params: SearchParams): Promise<Searc
 			headers.set("Authorization", `Bearer ${apiKey}`);
 			headers.set("Content-Type", "application/json");
 			applySessionHeader(headers, params.model.compat, params.sessionId);
-			const response = await (params.fetch ?? fetch)(responsesEndpoint(params.model.baseUrl), {
+			const response = await (params.fetch ?? wrapFetchForExtraCa(fetch))(responsesEndpoint(params.model.baseUrl), {
 				method: "POST",
 				headers,
 				body: JSON.stringify(body),

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- OpenAI API web search trusts the extra CA in `NODE_EXTRA_CA_CERTS` when the value is an inline PEM or comes from the agent `.env`, as chat requests and Gemini web search already do.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes

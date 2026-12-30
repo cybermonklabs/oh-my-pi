@@ -247,9 +247,10 @@ When `CLAUDE_CODE_USE_FOUNDRY` is enabled, Anthropic requests switch to Foundry 
 
    `NODE_EXTRA_CA_CERTS` is honoured for provider fetches (OpenAI-compatible,
    Codex, Ollama, Azure Responses, Google, Anthropic) and remote MCP HTTP/SSE
-   transports. Bun's `fetch` does not consume the env var natively, so the
-   bundle is merged into `RequestInit.tls.ca` alongside the system root store,
-   including when loaded from the agent `.env` after process startup. The
+   transports. Bun's `fetch` already trusts a CA file path given in the launch
+   environment, but does not read an inline PEM or a value loaded from the
+   agent `.env` after process startup. To make those forms work, the bundle is
+   merged into `RequestInit.tls.ca` alongside the system root store. The
    `CLAUDE_CODE_*` mTLS material remains Anthropic-Foundry-specific.
 
 | Variable                                 | Value type                                     | Behavior                                                                                                                                                                                              |
