@@ -576,6 +576,210 @@ describe("AgentLifecycleManager", () => {
 		expect(events).toEqual(["disposed", "hook"]);
 	});
 
+	it("hands a dropped agent's release hook to the live session that took its journal over", async () => {
+		// A request for a parked agent whose journal a live session here writes under another id drops the parked
+		// ref (#liveJournalTarget). What the hook removes (a temporary transcript) is that session's journal now.
+		const releaseResource = vi.fn(async () => {});
+		const parked = registerIdleSub("Parked-Sub", null, "/tmp/Shared-Journal.jsonl");
+		lifecycle.adopt("Parked-Sub", { idleTtlMs: 0, onRelease: releaseResource }, parked);
+		const live = makeSessionStub();
+		const successor = registerIdleSub("Live-Successor", live.session, "/tmp/Shared-Journal.jsonl");
+
+		expect(registry.unregister("Parked-Sub", parked)).toBe(true);
+		expect(lifecycle.has("Parked-Sub")).toBe(false);
+		expect(releaseResource).not.toHaveBeenCalled();
+
+		expect(registry.unregister("Live-Successor", successor)).toBe(true);
+		expect(releaseResource).toHaveBeenCalledTimes(1);
+	});
+
+	it("hands a released agent's hook to a live session under another id that writes its journal", async () => {
+		const releaseResource = vi.fn(async () => {});
+		const parked = registerIdleSub("Released-Parked-Sub", null, "/tmp/Released-Shared-Journal.jsonl");
+		lifecycle.adopt("Released-Parked-Sub", { idleTtlMs: 0, onRelease: releaseResource }, parked);
+		const live = makeSessionStub();
+		const successor = registerIdleSub("Released-Live-Successor", live.session, "/tmp/Released-Shared-Journal.jsonl");
+
+		expect(await lifecycle.release("Released-Parked-Sub", parked)).toBe(true);
+		expect(releaseResource).not.toHaveBeenCalled();
+
+		expect(registry.unregister("Released-Live-Successor", successor)).toBe(true);
+		expect(releaseResource).toHaveBeenCalledTimes(1);
+	});
+
+	it("runs the release hook at once when it refuses the adoption", async () => {
+		// The run that hands the hook over lets go of it from then on: a refusal that dropped it would leak what it holds.
+		const unknown = vi.fn(async () => {});
+		lifecycle.adopt("Never-Registered-Sub", { idleTtlMs: 0, onRelease: unknown });
+		expect(unknown).toHaveBeenCalledTimes(1);
+
+		const replaced = vi.fn(async () => {});
+		const gone = registerIdleSub("Replaced-Sub", null);
+		expect(registry.unregister("Replaced-Sub", gone)).toBe(true);
+		registerIdleSub("Replaced-Sub", null);
+		lifecycle.adopt("Replaced-Sub", { idleTtlMs: 0, onRelease: replaced }, gone);
+		expect(replaced).toHaveBeenCalledTimes(1);
+		expect(lifecycle.has("Replaced-Sub")).toBe(false);
+
+		const main = vi.fn(async () => {});
+		lifecycle.adopt(MAIN_AGENT_ID, { idleTtlMs: 0, onRelease: main });
+		expect(main).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps both release hooks when the same agent is adopted twice", async () => {
+		const first = vi.fn(async () => {});
+		const second = vi.fn(async () => {});
+		const ref = registerIdleSub("Twice-Adopted-Sub", null);
+		lifecycle.adopt("Twice-Adopted-Sub", { idleTtlMs: 0, onRelease: first }, ref);
+		lifecycle.adopt("Twice-Adopted-Sub", { idleTtlMs: 0, onRelease: second }, ref);
+		// The same hook again runs once.
+		lifecycle.adopt("Twice-Adopted-Sub", { idleTtlMs: 0, onRelease: second }, ref);
+
+		expect(await lifecycle.release("Twice-Adopted-Sub")).toBe(true);
+		expect(first).toHaveBeenCalledTimes(1);
+		expect(second).toHaveBeenCalledTimes(1);
+	});
+
+	it("runs every release hook of an agent adopted several times when one throws at once", async () => {
+		const first = vi.fn(async () => {});
+		const throwing = vi.fn((): Promise<void> => {
+			throw new Error("released badly");
+		});
+		const third = vi.fn(async () => {});
+		const ref = registerIdleSub("Throwing-Hook-Sub", null);
+		for (const onRelease of [first, throwing, first, third]) {
+			lifecycle.adopt("Throwing-Hook-Sub", { idleTtlMs: 0, onRelease }, ref);
+		}
+
+		expect(await lifecycle.release("Throwing-Hook-Sub")).toBe(true);
+		expect(first).toHaveBeenCalledTimes(1);
+		expect(throwing).toHaveBeenCalledTimes(1);
+		expect(third).toHaveBeenCalledTimes(1);
+	});
+
+	it("runs every hook handed to a session that ends when one throws at once", async () => {
+		const throwing = vi.fn((): Promise<void> => {
+			throw new Error("released badly");
+		});
+		const after = vi.fn(async () => {});
+		const first = registerIdleSub("Throwing-Origin-Sub", null, "/tmp/Throwing-Journal.jsonl");
+		const second = registerIdleSub("After-Origin-Sub", null, "/tmp/Throwing-Journal.jsonl");
+		lifecycle.adopt("Throwing-Origin-Sub", { idleTtlMs: 0, onRelease: throwing }, first);
+		lifecycle.adopt("After-Origin-Sub", { idleTtlMs: 0, onRelease: after }, second);
+		const live = makeSessionStub();
+		const successor = registerIdleSub("Throwing-Successor", live.session, "/tmp/Throwing-Journal.jsonl");
+		expect(registry.unregister("Throwing-Origin-Sub", first)).toBe(true);
+		expect(registry.unregister("After-Origin-Sub", second)).toBe(true);
+		expect(after).not.toHaveBeenCalled();
+
+		expect(registry.unregister("Throwing-Successor", successor)).toBe(true);
+		expect(throwing).toHaveBeenCalledTimes(1);
+		expect(after).toHaveBeenCalledTimes(1);
+	});
+
+	it("runs a handed-over hook when the live session that kept it past the lifecycle's end goes", async () => {
+		// The session the hook was handed to still runs when the lifecycle ends, so the hook stays with it. No
+		// removal reaches the ended lifecycle, so the session's later end must still run it.
+		const releaseResource = vi.fn(async () => {});
+		const parked = registerIdleSub("Kept-Parked-Sub", null, "/tmp/Kept-Journal.jsonl");
+		lifecycle.adopt("Kept-Parked-Sub", { idleTtlMs: 0, onRelease: releaseResource }, parked);
+		const live = makeSessionStub();
+		const successor = registerIdleSub("Kept-Live-Successor", live.session, "/tmp/Kept-Journal.jsonl");
+		expect(registry.unregister("Kept-Parked-Sub", parked)).toBe(true);
+
+		await lifecycle.dispose();
+		expect(releaseResource).not.toHaveBeenCalled();
+
+		expect(registry.unregister("Kept-Live-Successor", successor)).toBe(true);
+		expect(releaseResource).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps a handed-over hook past the lifecycle's end for a live session that opened the journal after its successor was killed", async () => {
+		const releaseResource = vi.fn(async () => {});
+		const parked = registerIdleSub("Killed-Origin-Sub", null, "/tmp/Killed-Journal.jsonl");
+		lifecycle.adopt("Killed-Origin-Sub", { idleTtlMs: 0, onRelease: releaseResource }, parked);
+		const first = makeSessionStub();
+		const recorded = registerIdleSub("Killed-Successor", first.session, "/tmp/Killed-Journal.jsonl");
+		expect(registry.unregister("Killed-Origin-Sub", parked)).toBe(true);
+		// The session the hook went to is killed: its row stays, aborted and detached.
+		expect(registry.detachSession("Killed-Successor", recorded)).toBe(true);
+		expect(registry.setStatus("Killed-Successor", "aborted", recorded)).toBe(true);
+		const third = makeSessionStub();
+		const writer = registerIdleSub("Third-Writer", third.session, "/tmp/Killed-Journal.jsonl");
+
+		await lifecycle.dispose();
+		expect(releaseResource).not.toHaveBeenCalled();
+
+		expect(registry.unregister("Third-Writer", writer)).toBe(true);
+		expect(releaseResource).toHaveBeenCalledTimes(1);
+	});
+
+	it("moves a handed-over hook to the reopened generation of its killed successor", async () => {
+		const releaseResource = vi.fn(async () => {});
+		const parked = registerIdleSub("Reopen-Origin-Sub", null, "/tmp/Reopen-Journal.jsonl");
+		lifecycle.adopt("Reopen-Origin-Sub", { idleTtlMs: 0, onRelease: releaseResource }, parked);
+		const live = makeSessionStub();
+		const recorded = registerIdleSub("Reopened-Successor", live.session, "/tmp/Reopen-Journal.jsonl");
+		expect(registry.unregister("Reopen-Origin-Sub", parked)).toBe(true);
+		expect(registry.detachSession("Reopened-Successor", recorded)).toBe(true);
+		expect(registry.setStatus("Reopened-Successor", "aborted", recorded)).toBe(true);
+
+		const reopened = registry.reopen("Reopened-Successor", recorded);
+		if (!reopened) throw new Error("Expected the killed successor to reopen");
+		expect(releaseResource).not.toHaveBeenCalled();
+
+		expect(registry.unregister("Reopened-Successor", reopened)).toBe(true);
+		expect(releaseResource).toHaveBeenCalledTimes(1);
+	});
+
+	it("runs a hook kept past the lifecycle's end when the reopened generation of its killed session goes", async () => {
+		// After the lifecycle's end the session holding the hook is killed and reopened: the reopen retires its ref
+		// without a removal, and the new generation writes the journal on. The hook must follow it to its end.
+		const releaseResource = vi.fn(async () => {});
+		const parked = registerIdleSub("Late-Reopen-Origin", null, "/tmp/Late-Reopen-Journal.jsonl");
+		lifecycle.adopt("Late-Reopen-Origin", { idleTtlMs: 0, onRelease: releaseResource }, parked);
+		const live = makeSessionStub();
+		const recorded = registerIdleSub("Late-Reopen-Successor", live.session, "/tmp/Late-Reopen-Journal.jsonl");
+		expect(registry.unregister("Late-Reopen-Origin", parked)).toBe(true);
+		await lifecycle.dispose();
+
+		expect(registry.detachSession("Late-Reopen-Successor", recorded)).toBe(true);
+		expect(registry.setStatus("Late-Reopen-Successor", "aborted", recorded)).toBe(true);
+		const reopened = registry.reopen("Late-Reopen-Successor", recorded);
+		if (!reopened) throw new Error("Expected the killed successor to reopen");
+		expect(releaseResource).not.toHaveBeenCalled();
+
+		expect(registry.unregister("Late-Reopen-Successor", reopened)).toBe(true);
+		expect(releaseResource).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([
+		["while the lifecycle runs", false],
+		["past the lifecycle's end", true],
+	] as const)(
+		"does not move a handed-over hook to a new ref of its killed session's id that writes another journal (%s)",
+		async (_when, ended) => {
+			// The new ref retires the killed one, so nothing writes the hook's journal any more: the hook runs then,
+			// not when the unrelated new ref goes.
+			const releaseResource = vi.fn(async () => {});
+			const parked = registerIdleSub("Other-Journal-Origin", null, "/tmp/Other-Journal-Kept.jsonl");
+			lifecycle.adopt("Other-Journal-Origin", { idleTtlMs: 0, onRelease: releaseResource }, parked);
+			const live = makeSessionStub();
+			const recorded = registerIdleSub("Other-Journal-Successor", live.session, "/tmp/Other-Journal-Kept.jsonl");
+			expect(registry.unregister("Other-Journal-Origin", parked)).toBe(true);
+			if (ended) await lifecycle.dispose();
+			expect(registry.detachSession("Other-Journal-Successor", recorded)).toBe(true);
+			expect(registry.setStatus("Other-Journal-Successor", "aborted", recorded)).toBe(true);
+			expect(releaseResource).not.toHaveBeenCalled();
+
+			const unrelated = registerIdleSub("Other-Journal-Successor", null, "/tmp/Other-Journal-Unrelated.jsonl");
+			expect(releaseResource).toHaveBeenCalledTimes(1);
+
+			expect(registry.unregister("Other-Journal-Successor", unrelated)).toBe(true);
+			expect(releaseResource).toHaveBeenCalledTimes(1);
+		},
+	);
+
 	it("keeps the release hook when a dead thread's warm reviver is dropped, through cold revival", async () => {
 		const manager = new AgentLifecycleManager(registry);
 		const warm = makeSessionStub();
