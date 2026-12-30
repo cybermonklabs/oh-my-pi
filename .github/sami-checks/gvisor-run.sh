@@ -193,13 +193,39 @@ junit=$res/logs/gv-builtins-$who.junit.xml
 : > "$log"
 # pass TMPDIR FILTERSET JUNIT: one nextest run as WHO, its absence records in $absent; returns its exit code.
 pass() {
+	# Only this attempt's own report is the unit's evidence (nextest.sh's rule): the copy an earlier
+	# attempt left at JUNIT and the producer's reports below are removed before this one runs, and each
+	# must then be absent, whatever its time; one still there stops the attempt before nextest runs, and
+	# it reads UNKNOWN (`nothing`, sc.py ran-nothing). A pass that ran no test (exit 94 or 4) sets
+	# `nothing` to its exit, and a path not cleared sets it to not-cleared over that exit (nextest.sh's
+	# rule). A pass that runs adds its copy to `own` (unit()'s), the reports its attempt wrote.
+	local p
+	rm -f "$3" "${junits[@]}"
+	for p in "$3" "${junits[@]}"; do
+		if [ -e "$p" ] || [ -L "$p" ]; then
+			echo "::error::gvisor-run.sh: $p is still there after its removal, so this attempt of gv-builtins-$who does not run; it reads UNKNOWN"
+			echo "sami-checks: not cleared: $p" >> "$log"
+			nothing=not-cleared
+			return 1
+		fi
+	done
+	# sc.py nextest names the filterset of a pass that ran no test (exit 94 or 4) from this line.
+	echo "nextest filterset: $2" >> "$log"
+	own+=("$3")
 	rm -f "${junits[@]}"
 	(cd "$SC_TREE" && "${as[@]}" env -i "${envv[@]}" SC_ABSENT_DIR="$absent" TMPDIR="$1" CARGO_TERM_COLOR=never \
 		cargo-nextest nextest run --binaries-metadata /sc/meta/binaries-metadata.json --cargo-metadata /sc/meta/cargo-metadata.json \
 		--workspace-remap "$SC_TREE" --target-dir-remap "$CARGO_TARGET_DIR" --tool-config-file "sami-checks:$cfg" \
 		-E "$2" --no-fail-fast) >> "$log" 2>&1 < /dev/null
 	local rc=$? j
-	for j in "${junits[@]}"; do [ -f "$j" ] && cp "$j" "$3" && break; done
+	case $rc in
+		94 | 4) nothing=${nothing:-$rc} ;;
+	esac
+	for j in "${junits[@]}"; do
+		[ -f "$j" ] || continue
+		cp "$j" "$3"
+		break
+	done
 	return "$rc"
 }
 # Where names fold: the host's casefold ext4 (gvisor-host.sh), bind-mounted at /scratch/fold. Whether
@@ -214,15 +240,34 @@ fi
 echo "FOLD $who: names fold in $fold under gVisor: $folds (SC_FOLDED: ${SC_FOLDED:-none})"
 # unit JUNIT: the unit's run, one pass or two where names fold (one directory of absence records); returns its exit.
 unit() {
-	local out=$1 rc rc1 rc2 c
+	local out=$1 rc rc1 rc2 c own=()
+	nothing= # pass sets it: not-cleared, or the exit (94 or 4) of a pass that ran no test
+	# Every attempt writes to one log: sc.py ran-nothing reads only this attempt's part (attempt_part).
+	echo "sami-checks attempt: $out" >> "$log"
 	if [ "$folds" = no ]; then
 		pass "$tmp" 'package(pi-builtins)' "$out"
 		return
 	fi
+	# The attempt's reports, the two passes' merged one and each pass's copy, are removed, and must then be
+	# absent, before either pass runs (pass()'s rule): one still there would be read as this attempt's, and
+	# found here it stops the attempt before nextest runs at all.
+	rm -f "$out" "${out%.xml}.pass1.xml" "${out%.xml}.pass2.xml"
+	for c in "$out" "${out%.xml}.pass1.xml" "${out%.xml}.pass2.xml"; do
+		if [ -e "$c" ] || [ -L "$c" ]; then
+			echo "::error::gvisor-run.sh: $c is still there after its removal, so this attempt of gv-builtins-$who does not run; it reads UNKNOWN"
+			echo "sami-checks: not cleared: $c" >> "$log"
+			nothing=not-cleared
+			return 1
+		fi
+	done
 	pass "$tmp" "package(pi-builtins) - ($SC_FOLDED)" "${out%.xml}.pass1.xml"
 	rc1=$?
+	# nextest.sh's rule: a pass 1 that did not run leaves the attempt no report of its own, and pass 2
+	# does not run; after a pass 2 that did not run, pass 1's report alone is merged, and its failures stay.
+	[ "$nothing" = not-cleared ] && return 1
 	pass "$fold" "package(pi-builtins) & ($SC_FOLDED)" "${out%.xml}.pass2.xml"
 	rc2=$?
+	[ "$nothing" = not-cleared ] && nothing=later-pass-not-cleared
 	# nextest.sh's rule: a pass that did not end normally (0 or 100) gives the unit its exit; else
 	# 100 if either pass had a failure.
 	rc=0
@@ -234,7 +279,7 @@ unit() {
 		esac
 	done
 	echo "PASSES gv-builtins-$who: exit $rc1 in $tmp, exit $rc2 in $fold"
-	python3 "$tool/sc.py" junit-merge "$out" "${out%.xml}.pass1.xml" "${out%.xml}.pass2.xml" ||
+	python3 "$tool/sc.py" junit-merge "$out" "${own[@]}" ||
 		echo "::error::the two passes' JUnit reports do not merge; the unit reads UNKNOWN"
 	return "$rc"
 }
@@ -242,15 +287,21 @@ s=$(date +%s)
 new_absent gv-builtins
 unit "$junit"
 rc=$?
+ran0=${nothing:-$rc}
 secs=$(($(date +%s) - s))
 python3 "$tool/sc.py" nextest "$junit" "$rc" "$secs" "gv-builtins-$who" pi-builtins "$who" --absent "$absent" > "$res/gv-builtins.json"
 flaky_read=$(python3 "$tool/sc.py" flaky-failed "$res/gv-builtins.json" "$known") || { echo "::error::sc.py flaky-failed could not read $known (above), so which failures of pi-builtins to retry is not known"; exit 1; }
 mapfile -t flaky < <(printf '%s' "$flaky_read")
 for try in 1 2; do
-	[ "${#flaky[@]}" -gt 0 ] || break
+	# A run that did not run (not-cleared) was read from a report that is not its own: it chooses no retry,
+	# and its failures go when it is read below (nextest.sh reads it before it chooses).
+	[ "${#flaky[@]}" -gt 0 ] && [ "$ran0" != not-cleared ] || break
 	rj=$res/logs/gv-builtins-$who.retry$try.xml
 	new_absent "gv-builtins.retry$try"
 	unit "$rj"
+	rrc=$?
+	# A retry that ran no test in a pass, or did not run: the unit reads UNKNOWN, and its report is not read.
+	python3 "$tool/sc.py" ran-nothing "$res/gv-builtins.json" "$try" "${nothing:-$rrc}" "$log" "$rj" > /dev/null
 	left=()
 	for t in "${flaky[@]}"; do
 		got=$(python3 "$tool/sc.py" retried "$res/gv-builtins.json" "$t" "$rj" "the unit again: nextest, nextest's threads ($(nproc) CPUs), as $who, gVisor runsc" --absent "$absent")
@@ -259,5 +310,9 @@ for try in 1 2; do
 	done
 	flaky=(${left[@]+"${left[@]}"})
 done
+# A run that ran no test in a pass (exit 94 or 4), or did not run: the unit reads UNKNOWN, lends no pass,
+# and no reader reads its report (read here, after its retries, as the result is final; nextest.sh reads
+# it at once).
+python3 "$tool/sc.py" ran-nothing "$res/gv-builtins.json" 0 "$ran0" "$log" "$junit" > /dev/null
 echo "ROW gv-builtins-$who: nextest exit $rc in ${secs}s; $(grep -E '^ *Summary ' "$log" | tr -s ' \n' ' ')"
 tail -n 40 "$log"

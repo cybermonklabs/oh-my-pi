@@ -53,29 +53,70 @@ fi
 # PI_VFS_TEST_KERNEL: the kernel the tests run on, as set.sh names it, and for the same reason (a
 # GitHub-hosted ubuntu VM runs this script in no container); pi-vfs's FIFO read-open tests read it.
 pass() { # <TMPDIR> <filterset> <JUnit copy> <log>: one nextest run; returns its exit code
-	sudo rm -f "${junits[@]}"
+	# Only this attempt's own report is the unit's evidence: the reports at the producer's paths and the
+	# copy an earlier attempt left at the copy's path are removed before this one runs, and each must then
+	# be absent. One still there (a removal that did not take) would be read as this attempt's, whatever
+	# its time, so nextest does not run, the log names the path, and the attempt reads UNKNOWN (`nothing`,
+	# sc.py ran-nothing). Without this, a retry that wrote no report (nextest exit 94 or 4) was read from
+	# the report left at its path. A pass that ran no test (exit 94 or 4) sets `nothing` to its exit, and a
+	# path not cleared sets it to not-cleared over that exit: the path is what stopped the attempt. A pass
+	# that runs adds its copy to `own` (unit()'s), the reports its attempt wrote.
+	local p rc j
+	sudo rm -f "${junits[@]}" "$3"
+	for p in "${junits[@]}" "$3"; do
+		if sudo test -e "$p" || sudo test -L "$p"; then
+			echo "::error::nextest.sh: $p is still there after its removal, so this attempt of $row $unit $who does not run; it reads UNKNOWN"
+			echo "sami-checks: not cleared: $p" >> "$4"
+			nothing=not-cleared
+			return 1
+		fi
+	done
+	# sc.py nextest names the filterset of a pass that ran no test (exit 94 or 4) from this line.
+	echo "nextest filterset: $2" >> "$4"
+	own+=("$3")
 	"${run[@]}" "${envv[@]}" TMPDIR="$1" PATH="$SC_TEST_PATH:$(dirname "$nx")" RUST_BACKTRACE=1 RSYNC_REFERENCE_REQUIRED=1 \
 		PI_TEST_STICKY_FIFO="$SC_STICKY_FIFO" PI_VFS_TEST_KERNEL=linux CARGO_TERM_COLOR=never \
 		"$nx" nextest run "${args[@]}" -E "$2" >> "$4" 2>&1 < /dev/null
-	local rc=$? j
+	rc=$?
+	case $rc in
+	94 | 4) nothing=${nothing:-$rc} ;;
+	esac
 	for j in "${junits[@]}"; do
-		if sudo test -f "$j"; then
-			sudo cat "$j" > "$3"
-			break
-		fi
+		sudo test -f "$j" || continue
+		# shellcheck disable=SC2024 # the copy is the runner's own file; only the read needs root
+		sudo cat "$j" > "$3"
+		break
 	done
 	return "$rc"
 }
 unit() { # <JUnit report> <log>: the unit's run, one pass or two with SC_FOLDED; returns its exit
-	local out=$1 lg=$2 rc rc1 rc2 c
+	local out=$1 lg=$2 rc rc1 rc2 c own=()
+	nothing= # pass sets it: not-cleared, or the exit (94 or 4) of a pass that ran no test
 	if [ -z "$folded" ]; then
 		pass "$tmp" "$filter" "$out" "$lg"
 		return
 	fi
+	# The attempt's reports, the two passes' merged one and each pass's copy, are removed, and must then be
+	# absent, before either pass runs (pass()'s rule): one still there would be read as this attempt's, and
+	# found here it stops the attempt before nextest runs at all.
+	sudo rm -f "$out" "${out%.xml}.pass1.xml" "${out%.xml}.pass2.xml"
+	for c in "$out" "${out%.xml}.pass1.xml" "${out%.xml}.pass2.xml"; do
+		if sudo test -e "$c" || sudo test -L "$c"; then
+			echo "::error::nextest.sh: $c is still there after its removal, so this attempt of $row $unit $who does not run; it reads UNKNOWN"
+			echo "sami-checks: not cleared: $c" >> "$lg"
+			nothing=not-cleared
+			return 1
+		fi
+	done
 	pass "$tmp" "($filter) - ($folded)" "${out%.xml}.pass1.xml" "$lg"
 	rc1=$?
+	# A pass 1 that did not run leaves the attempt no report of its own, and pass 2 does not run.
+	[ "$nothing" = not-cleared ] && return 1
 	pass "$fold" "($filter) & ($folded)" "${out%.xml}.pass2.xml" "$lg"
 	rc2=$?
+	# A pass 2 that did not run after pass 1 ran: pass 1's report is this attempt's own, and it alone is
+	# merged, so its failures stay in the unit (UNKNOWN, by name).
+	[ "$nothing" = not-cleared ] && nothing=later-pass-not-cleared
 	# A pass that did not end normally (nextest 0 or 100) gives the unit its exit; else 100 if
 	# either pass had a failure.
 	rc=0
@@ -87,7 +128,7 @@ unit() { # <JUnit report> <log>: the unit's run, one pass or two with SC_FOLDED;
 		esac
 	done
 	echo "PASSES $row $unit $who: exit $rc1 in $tmp, exit $rc2 in $fold (SC_FOLDED: $folded)"
-	python3 "$tool/sc.py" junit-merge "$out" "${out%.xml}.pass1.xml" "${out%.xml}.pass2.xml" ||
+	python3 "$tool/sc.py" junit-merge "$out" "${own[@]}" ||
 		echo "::error::the two passes' JUnit reports do not merge; the unit reads UNKNOWN"
 	return "$rc"
 }
@@ -96,6 +137,9 @@ unit "$SC/res/logs/$safe.junit.xml" "$log"
 rc=$?
 secs=$(($(date +%s) - s))
 python3 "$tool/sc.py" nextest "$SC/res/logs/$safe.junit.xml" "$rc" "$secs" "$row" "$unit" "$who" > "$SC/res/$safe.json"
+# A run that ran no test in a pass (exit 94 or 4), or did not run (a report path not cleared): the unit
+# reads UNKNOWN, lends no pass, and no reader reads its report.
+python3 "$tool/sc.py" ran-nothing "$SC/res/$safe.json" 0 "${nothing:-$rc}" "$log" "$SC/res/logs/$safe.junit.xml" > /dev/null
 # When a test that known-failures.txt names `flaky: ` fails, the whole unit runs again (the same
 # filter, partition, passes, threads and user), at most twice, while such a test has not passed;
 # the summary reads its failure KNOWN only when it passed in such a retry.
@@ -105,6 +149,9 @@ for try in 1 2; do
 	[ "${#flaky[@]}" -gt 0 ] || break
 	rj=$SC/res/logs/$safe.retry$try.xml
 	unit "$rj" "$SC/res/logs/$safe.retry$try.log"
+	rrc=$?
+	# A retry that ran no test in a pass, or did not run: the unit reads UNKNOWN, and its report is not read.
+	python3 "$tool/sc.py" ran-nothing "$SC/res/$safe.json" "$try" "${nothing:-$rrc}" "$SC/res/logs/$safe.retry$try.log" "$rj" > /dev/null
 	left=()
 	for t in "${flaky[@]}"; do
 		got=$(python3 "$tool/sc.py" retried "$SC/res/$safe.json" "$t" "$rj" \
