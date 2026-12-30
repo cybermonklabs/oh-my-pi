@@ -1812,6 +1812,14 @@ function matchesResponsesCacheBaseline(
 	return true;
 }
 
+/**
+ * Copy a stateful baseline's breakpoints onto the items of `input` it still
+ * matches. This and {@link markLatestStableResponsesCacheBreakpoint} replace an
+ * item with a marked copy rather than write into it: replayed native history
+ * shares its content blocks with the saved session, which later requests
+ * replay again. The breakpoint is copied too: the baseline is the previous
+ * request's input, which chain state keeps for the next prefix comparison.
+ */
 function restoreResponsesCacheBreakpointsFromBaseline(
 	input: ResponseInput | undefined,
 	baseline: ResponseInput | undefined,
@@ -1831,15 +1839,16 @@ function restoreResponsesCacheBreakpointsFromBaseline(
 				baselineBlock.text === message.content &&
 				baselineBlock.prompt_cache_breakpoint
 			) {
-				Object.assign(message, {
+				input[i] = {
+					...message,
 					content: [
 						{
 							type: "input_text",
 							text: message.content,
-							prompt_cache_breakpoint: baselineBlock.prompt_cache_breakpoint,
+							prompt_cache_breakpoint: { ...baselineBlock.prompt_cache_breakpoint },
 						},
 					],
-				});
+				};
 				restored = true;
 			}
 			continue;
@@ -1847,11 +1856,16 @@ function restoreResponsesCacheBreakpointsFromBaseline(
 
 		if (!isResponsesPromptCacheableMessage(message) || !matchesResponsesCacheBaseline(baselineMessage, message))
 			continue;
+		let content: ResponseInputContent[] | undefined;
 		for (let j = 0; j < baselineMessage.content.length; j++) {
 			const baselineBlock = baselineMessage.content[j];
 			const block = message.content[j];
 			if (!baselineBlock?.prompt_cache_breakpoint || !block) continue;
-			Object.assign(block, { prompt_cache_breakpoint: baselineBlock.prompt_cache_breakpoint });
+			content ??= message.content.slice();
+			content[j] = { ...block, prompt_cache_breakpoint: { ...baselineBlock.prompt_cache_breakpoint } };
+		}
+		if (content) {
+			input[i] = { ...message, content };
 			restored = true;
 		}
 	}
@@ -1897,23 +1911,25 @@ function markLatestStableResponsesCacheBreakpoint(
 	for (let i = latestInputMessage - 1; i >= 0; i--) {
 		const message = input[i];
 		if (isStableStringResponsesInstruction(message)) {
-			const text = message.content;
-			Object.assign(message, {
+			input[i] = {
+				...message,
 				content: [
 					{
 						type: "input_text",
-						text,
+						text: message.content,
 						prompt_cache_breakpoint: { mode: "explicit" },
 					},
 				],
-			});
+			};
 			return true;
 		}
 		if (!isResponsesPromptCacheableMessage(message)) continue;
 		for (let j = message.content.length - 1; j >= 0; j--) {
 			const block = message.content[j];
 			if (!isResponsesPromptCacheableContentBlock(block)) continue;
-			Object.assign(block, { prompt_cache_breakpoint: { mode: "explicit" } });
+			const content = message.content.slice();
+			content[j] = { ...block, prompt_cache_breakpoint: { mode: "explicit" } };
+			input[i] = { ...message, content };
 			return true;
 		}
 	}

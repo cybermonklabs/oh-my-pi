@@ -202,4 +202,38 @@ describe("OpenAI Chat Completions explicit prompt cache policy", () => {
 			}
 		}
 	});
+
+	it("sends breakpoints for configured extraBody messages without writing them into the model config", async () => {
+		const configuredMessages = () => [
+			{ role: "user", content: [{ type: "text", text: "first" }] },
+			{ role: "user", content: [{ type: "text", text: "second" }] },
+		];
+		const messages = configuredMessages();
+		const configured: Model<"openai-completions"> = {
+			...openAI56CompletionsModel,
+			compat: { ...openAI56CompletionsModel.compat, extraBody: { messages } },
+		};
+
+		const cached = await captureRequest({ promptCache: { mode: "explicit" } }, configured);
+		expect(JSON.stringify(cached.body.messages)).toContain("prompt_cache_breakpoint");
+		expect(messages).toStrictEqual(configuredMessages());
+
+		const uncached = await captureRequest({ cacheRetention: "none" }, configured);
+		expect(uncached.body.messages).toEqual(configuredMessages());
+	});
+
+	it("sends configured extraBody messages that have their own toJSON as that toJSON returns them", async () => {
+		const sent = [{ role: "user", content: [{ type: "text", text: "sent" }] }];
+		const messages = Object.assign([{ role: "user", content: [{ type: "text", text: "first" }] }], {
+			toJSON: () => sent,
+		});
+		const configured: Model<"openai-completions"> = {
+			...openAI56CompletionsModel,
+			compat: { ...openAI56CompletionsModel.compat, extraBody: { messages } },
+		};
+
+		const { body } = await captureRequest({ promptCache: { mode: "explicit" } }, configured);
+
+		expect(body.messages).toEqual(sent);
+	});
 });
