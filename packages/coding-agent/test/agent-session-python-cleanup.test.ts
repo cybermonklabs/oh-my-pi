@@ -258,7 +258,8 @@ describe("AgentSession python cleanup", () => {
 
 	it("waits for active SDK session Python work before releasing a shared retained kernel", async () => {
 		const kernel = new FakeKernel();
-		const { gate, started } = kernel.block("print('first')");
+		const firstCell = "print('first')";
+		const { gate, started } = kernel.block(firstCell);
 		// Shutdown can reject the gate before the first cell has started waiting on it.
 		void gate.promise.catch(() => {});
 		const startSpy = mockKernelStart(kernel);
@@ -268,10 +269,17 @@ describe("AgentSession python cleanup", () => {
 		const secondOwner = secondSession.getEvalKernelOwnerId();
 		expect(startSpy).toHaveBeenCalledTimes(0);
 
-		let firstSettled = false;
-		const firstExecution = firstSession.executePython("print('first')").finally(() => (firstSettled = true));
-		let disposeFirst: Promise<void>;
-		let firstSettledAtRelease: boolean | undefined;
+		let firstOwnerKernelsAtFinish: string[] | undefined;
+		const execute = kernel.execute.bind(kernel);
+		kernel.execute = async (code, options) => {
+			const output = await execute(code, options);
+			if (code === firstCell) {
+				firstOwnerKernelsAtFinish = pythonExecutor.livePythonKernelsOwnedBy(firstOwner).map(live => live.id);
+			}
+			return output;
+		};
+		const firstExecution = firstSession.executePython(firstCell);
+		let disposeFirst: Promise<string[] | undefined>;
 		try {
 			await Promise.race([
 				started,
@@ -281,38 +289,31 @@ describe("AgentSession python cleanup", () => {
 			]);
 			// The second session acquires ownership during execution, after asynchronous setup.
 			await secondSession.executePython("print('second')");
-			expect(pythonExecutor.livePythonKernelsOwnedBy(firstOwner).map(kernel => kernel.id)).toEqual([kernel.id]);
-			expect(pythonExecutor.livePythonKernelsOwnedBy(secondOwner).map(kernel => kernel.id)).toEqual([kernel.id]);
+			expect(pythonExecutor.livePythonKernelsOwnedBy(firstOwner).map(live => live.id)).toEqual([kernel.id]);
+			expect(pythonExecutor.livePythonKernelsOwnedBy(secondOwner).map(live => live.id)).toEqual([kernel.id]);
 
-			const phase = Promise.withResolvers<"cleanup" | "releasing">();
-			const releaseKernels = pythonExecutor.disposeKernelSessionsByOwner;
-			vi.spyOn(pythonExecutor, "disposeKernelSessionsByOwner").mockImplementation((...args) => {
-				if (args[0] === firstOwner) {
-					firstSettledAtRelease ??= firstSettled;
-					phase.resolve("releasing");
-				}
-				return releaseKernels(...args);
-			});
+			const cleanupStarted = Promise.withResolvers<"cleanup">();
 			const disposeKernels = EvalRunner.prototype.disposeKernels;
 			vi.spyOn(EvalRunner.prototype, "disposeKernels").mockImplementation(function (this: EvalRunner) {
-				if (this.getKernelOwnerId() === firstOwner) phase.resolve("cleanup");
+				if (this.getKernelOwnerId() === firstOwner) cleanupStarted.resolve("cleanup");
 				return disposeKernels.call(this);
 			});
 
-			disposeFirst = firstSession.dispose().then(() => {
-				expect(firstSettled).toBe(true);
-			});
-			expect(await Promise.race([phase.promise, disposeFirst.then(() => "disposed")])).toBe("cleanup");
-			expect(firstSettled).toBe(false);
+			disposeFirst = firstSession.dispose().then(() => firstOwnerKernelsAtFinish);
+			expect(await Promise.race([cleanupStarted.promise, disposeFirst.then(() => "disposed")])).toBe("cleanup");
+			// Keep the cell blocked after cleanup starts so a dispose that skips the drain can reach ownership release.
+			await Bun.sleep(250);
+			expect(firstOwnerKernelsAtFinish).toBeUndefined();
+			expect(pythonExecutor.livePythonKernelsOwnedBy(firstOwner).map(live => live.id)).toEqual([kernel.id]);
 			expect(kernel.shutdownCalls).toBe(0);
 		} finally {
 			gate.resolve(OK_EXECUTION);
 		}
-		const [result] = await Promise.all([firstExecution, disposeFirst]);
+		const [result, ownerKernelsAtFinish] = await Promise.all([firstExecution, disposeFirst]);
 		expect(result).toMatchObject({ cancelled: false, exitCode: 0 });
-		expect(firstSettledAtRelease).toBe(true);
+		expect(ownerKernelsAtFinish).toEqual([kernel.id]);
 		expect(pythonExecutor.livePythonKernelsOwnedBy(firstOwner)).toEqual([]);
-		expect(pythonExecutor.livePythonKernelsOwnedBy(secondOwner).map(kernel => kernel.id)).toEqual([kernel.id]);
+		expect(pythonExecutor.livePythonKernelsOwnedBy(secondOwner).map(live => live.id)).toEqual([kernel.id]);
 		await secondSession.executePython("print('third')");
 
 		expect(startSpy).toHaveBeenCalledTimes(1);
