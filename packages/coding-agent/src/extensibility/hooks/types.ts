@@ -14,6 +14,7 @@ import type * as PiCodingAgent from "../../index";
 import type { Theme } from "@oh-my-pi/pi-tui/theme";
 import type { CustomMessagePayload } from "../../session/messages";
 import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
+import type { NavigateTreeOutcome } from "../session-handler-types";
 import type { BashToolDetails } from "@oh-my-pi/pi-tui/tools/bash";
 import type { GlobToolDetails } from "@oh-my-pi/pi-tui/tools/glob";
 import type { GrepToolDetails } from "@oh-my-pi/pi-tui/tools/grep";
@@ -250,9 +251,10 @@ export interface HookCommandContext extends HookContext {
 	 *
 	 * @param targetId - ID of the entry to navigate to
 	 * @param options.summarize - Whether to summarize the abandoned branch
-	 * @returns Object with `cancelled: true` if a hook cancelled the navigation
+	 * @returns Object with `cancelled: true` if a hook cancelled the navigation, and `lostBashResult` when its flush
+	 *   lost a queued Bash result as its summary was aborted
 	 */
-	navigateTree(targetId: string, options?: { summarize?: boolean }): Promise<{ cancelled: boolean }>;
+	navigateTree(targetId: string, options?: { summarize?: boolean }): Promise<NavigateTreeOutcome>;
 }
 
 // ============================================================================

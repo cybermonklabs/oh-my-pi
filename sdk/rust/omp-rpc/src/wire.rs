@@ -3362,6 +3362,17 @@ pub struct NavigateTreeResult {
 	/// Steps that failed after the transition committed, one message each; the session is where the command took it. Present only when one failed, and reported nowhere else.
 	#[serde(rename = "failuresAfterCommit", default, skip_serializing_if = "Option::is_none")]
 	pub failures_after_commit: Option<Vec<String>>,
+	/// Set on an aborted navigation whose Bash flush lost a queued result: its append failed and may have written, so it is not retried. The navigation is still cancelled; this names the result the session does not hold.
+	#[serde(rename = "lostBashResult", default, skip_serializing_if = "Option::is_none")]
+	pub lost_bash_result: Option<LostBashResult>,
+}
+
+/// A queued Bash result a flush did not record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LostBashResult {
+	pub command: String,
+	/// The append's error message.
+	pub error: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

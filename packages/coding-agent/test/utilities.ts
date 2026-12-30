@@ -4,7 +4,8 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Agent } from "@oh-my-pi/pi-agent-core";
+import { Agent, type StreamFn } from "@oh-my-pi/pi-agent-core";
+import type { Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { AsyncJobManagerApi } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -19,6 +20,23 @@ import { Snowflake } from "@oh-my-pi/pi-utils";
 import { e2eApiKey } from "../../ai/test/oauth";
 
 export { e2eApiKey };
+
+/**
+ * The Claude model the E2E files call (`E2E=1` with `ANTHROPIC_API_KEY`). Claude Sonnet 4.5, which they called
+ * before, is retired: on 2026-12-28 Anthropic answered `not_found_error` "model: claude-sonnet-4-5" (and
+ * `claude-sonnet-4-5-20250929`) through every Anthropic account of the company model gateway, while Claude Sonnet
+ * 4.6 answered.
+ *
+ * `PI_TEST_ANTHROPIC_BASE_URL` sends the calls to another Anthropic Messages endpoint, such as a model gateway.
+ * The test preload removes `ANTHROPIC_BASE_URL` from every test process (scripts/test-env.ts), and keeps
+ * `PI_TEST_*` names.
+ */
+export function e2eAnthropicModel(): Model<"anthropic-messages"> {
+	const model = getBundledModel<"anthropic-messages">("anthropic", "claude-sonnet-4-6");
+	if (!model) throw new Error("the bundled catalog has no anthropic/claude-sonnet-4-6");
+	const baseUrl = Bun.env.PI_TEST_ANTHROPIC_BASE_URL;
+	return baseUrl ? { ...model, baseUrl } : model;
+}
 
 /**
  * Options for creating a test session.
@@ -38,6 +56,10 @@ export interface TestSessionOptions {
 	obfuscator?: SecretObfuscator;
 	/** The job manager the session's background jobs run in */
 	asyncJobManager?: AsyncJobManagerApi;
+	/** The model the session's agent calls (default: the bundled anthropic/claude-sonnet-4-5) */
+	model?: Model;
+	/** The provider call of the session's side requests (branch summaries, compaction), e.g. a stand-in provider */
+	sideStreamFn?: StreamFn;
 }
 
 /**
@@ -99,7 +121,7 @@ export async function createTestSession(options: TestSessionOptions = {}): Promi
 	};
 	const tools = await createTools(toolSession);
 
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+	const model = options.model ?? getBundledModel("anthropic", "claude-sonnet-4-5")!;
 	const agent = new Agent({
 		getApiKey: () => e2eApiKey("ANTHROPIC_API_KEY"),
 		initialState: {
@@ -128,6 +150,7 @@ export async function createTestSession(options: TestSessionOptions = {}): Promi
 		extensionRunner: options.extensionRunner,
 		obfuscator: options.obfuscator,
 		asyncJobManager: options.asyncJobManager,
+		sideStreamFn: options.sideStreamFn,
 	});
 
 	// Must subscribe to enable session persistence

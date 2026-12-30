@@ -57,6 +57,7 @@ import type {
 } from "../../modes/types";
 import type { SessionOAuthAccountList } from "../../session/agent-session-types";
 import type { ResetCreditAccountStatus, ResetCreditRedeemOutcome } from "../../session/auth-storage";
+import { describeLostBashResult, type LostBashResult } from "../../session/bash-runner";
 import {
 	createForeignSessionStore,
 	foreignSessionInfoToSessionInfo,
@@ -1412,6 +1413,14 @@ export class SelectorController {
 	}
 
 	/**
+	 * Shows the Bash result a cancelled navigation's flush lost (`lostBashResult`): its command and the append's error,
+	 * as an error, ahead of the cancellation's status. These navigations ask the session not to emit its own notice.
+	 */
+	#showLostBashResult(lost: LostBashResult | undefined): void {
+		if (lost) this.ctx.showError(describeLostBashResult(lost));
+	}
+
+	/**
 	 * Complete an esc-esc rewind in place via `navigateTree`: the session tree
 	 * keeps the old path as a sibling branch instead of forking a child
 	 * session. A user-request target (plain prompt, user-invoked skill/collab
@@ -1449,9 +1458,11 @@ export class SelectorController {
 			const result = await this.ctx.session.navigateTree(entryId, {
 				summarize: false,
 				failuresAfterCommit: failedAfterCommit,
+				reportsLostBashResult: true,
 			});
 			if (result.cancelled) {
 				done();
+				this.#showLostBashResult(result.lostBashResult);
 				this.ctx.showStatus("Navigation cancelled");
 				return;
 			}
@@ -1505,8 +1516,10 @@ export class SelectorController {
 			const result = await this.ctx.session.navigateTree(leafId, {
 				summarize: false,
 				failuresAfterCommit: failedAfterCommit,
+				reportsLostBashResult: true,
 			});
 			if (result.cancelled) {
+				this.#showLostBashResult(result.lostBashResult);
 				this.ctx.showStatus("Navigation cancelled");
 				return;
 			}
@@ -1752,6 +1765,7 @@ export class SelectorController {
 							// A person's `/tree` pick: input from outside the session.
 							origin: "outside",
 							failuresAfterCommit: failedAfterCommit,
+							reportsLostBashResult: true,
 						});
 
 						// Selecting an `ask` toolResult doesn't land the leaf directly —
@@ -1770,16 +1784,20 @@ export class SelectorController {
 								reanswerAskResult: reanswer,
 								origin: "outside",
 								failuresAfterCommit: failedAfterCommit,
+								reportsLostBashResult: true,
 							});
 						}
 
 						if (result.aborted) {
-							// Summarization aborted - re-show tree selector
+							// Summarization aborted - re-show tree selector. The cancel stays a cancel; a Bash result its
+							// flush lost is named with it, as the append's error is when no abort lands.
+							this.#showLostBashResult(result.lostBashResult);
 							this.ctx.showStatus("Branch summarization cancelled");
 							this.showTreeSelector();
 							return;
 						}
 						if (result.cancelled) {
+							this.#showLostBashResult(result.lostBashResult);
 							this.ctx.showStatus("Navigation cancelled");
 							return;
 						}

@@ -2718,6 +2718,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							// An RPC client's request: input from outside the session.
 							origin: "outside",
 							failuresAfterCommit,
+							// The response below names a Bash result an aborted navigation lost.
+							reportsLostBashResult: true,
 						});
 					} catch (err) {
 						await goalController.endSessionChange();
@@ -2746,7 +2748,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						id,
 						"navigate_tree",
 						withFailuresAfterCommit(
-							{ cancelled: result.cancelled, aborted: result.aborted, editorText: result.editorText },
+							{
+								cancelled: result.cancelled,
+								aborted: result.aborted,
+								editorText: result.editorText,
+								lostBashResult: result.lostBashResult,
+							},
 							failuresAfterCommit,
 						),
 					);
