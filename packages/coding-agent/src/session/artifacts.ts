@@ -114,7 +114,8 @@ export class ArtifactManager implements ArtifactManagerApi {
 	 *   so new ids never collide with copied ones. Must not reject.
 	 * @param reservedIdsDir Read-only directory whose ids stay reserved: a seance
 	 *   fork allocates past its source's ids so `artifact://<n>` from the inherited
-	 *   transcript keeps naming the source artifact.
+	 *   transcript keeps naming the source artifact. A read of it the system
+	 *   refuses fails the save, as a refused read of `dir` does.
 	 */
 	constructor(dir: string, ready?: Promise<void>, reservedIdsDir?: string) {
 		this.#dir = dir;
@@ -139,8 +140,9 @@ export class ArtifactManager implements ArtifactManagerApi {
 		// Memoize the first-use scan so it runs exactly once. Concurrent callers
 		// share the in-flight promise instead of each re-seeding #nextId across
 		// the readdir yield in #scanExistingIds (which would hand duplicate ids).
-		// A scan the system refused is not kept: the next use scans again, and no
-		// id is handed out before one succeeds, so none can reuse an existing file.
+		// A scan the system refused, of this directory or the reserved one, is not
+		// kept: the next use scans again, and no id is handed out before one
+		// succeeds, so none can reuse an existing file.
 		this.#initPromise ??= this.#scanExistingIds().catch(error => {
 			this.#initPromise = null;
 			throw error;
@@ -150,15 +152,20 @@ export class ArtifactManager implements ArtifactManagerApi {
 
 	/**
 	 * Scan existing artifact files to find the next available ID.
-	 * This ensures we don't overwrite artifacts when resuming a session.
+	 * This ensures we don't overwrite artifacts when resuming a session, and that
+	 * a seance fork takes no id its source holds. Only a missing directory reads
+	 * as empty; any other read error (no permission, no free file handles) rejects.
 	 */
 	async #scanExistingIds(): Promise<void> {
 		const files = await this.listFiles();
 		if (this.#reservedIdsDir) {
 			try {
 				files.push(...(await fs.readdir(this.#reservedIdsDir)));
-			} catch {
-				// A missing source artifacts dir reserves nothing.
+			} catch (error) {
+				// A missing source artifacts dir reserves nothing. A refused read is
+				// not an empty one: an id allocated from it can be one the source
+				// holds, and the fork's artifact://<n> would then shadow the source's.
+				if (!isEnoent(error)) throw error;
 			}
 		}
 		let maxId = -1;
