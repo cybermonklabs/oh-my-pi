@@ -17,6 +17,7 @@ use super::{
 	normalize_path,
 	open::{load_index_or_empty, load_index_or_head, status_with_fresh_index, status_with_index},
 	read::literal_pathspec,
+	rev_parse::rev_parse_single,
 };
 use crate::{
 	error::{Error, Result},
@@ -1363,9 +1364,8 @@ fn signature_for(author: &CommitAuthor) -> Result<gix::actor::Signature> {
 }
 
 fn resolve_commit(repo: &gix::Repository, spec: &str) -> Result<gix::hash::ObjectId> {
-	let id = repo
-		.rev_parse_single(spec)
-		.map_err(|_| Error::ObjectNotFound { spec: spec.to_owned() })?;
+	let id =
+		rev_parse_single(repo, spec).map_err(|_| Error::ObjectNotFound { spec: spec.to_owned() })?;
 	let object = id
 		.object()
 		.map_err(|_| Error::ObjectNotFound { spec: spec.to_owned() })?;
@@ -1376,9 +1376,8 @@ fn resolve_commit(repo: &gix::Repository, spec: &str) -> Result<gix::hash::Objec
 }
 
 fn resolve_tree(repo: &gix::Repository, spec: &str) -> Result<gix::hash::ObjectId> {
-	let id = repo
-		.rev_parse_single(spec)
-		.map_err(|_| Error::ObjectNotFound { spec: spec.to_owned() })?;
+	let id =
+		rev_parse_single(repo, spec).map_err(|_| Error::ObjectNotFound { spec: spec.to_owned() })?;
 	let object = id
 		.object()
 		.map_err(|_| Error::ObjectNotFound { spec: spec.to_owned() })?;

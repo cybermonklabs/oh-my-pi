@@ -27,6 +27,7 @@ use super::{
 	filter::WorktreeFilter,
 	mutate::update_reference,
 	open::{load_index_or_head, status_with_index},
+	rev_parse::rev_parse_single,
 };
 use crate::{
 	error::{Error, Result},
@@ -213,8 +214,7 @@ impl GitRepo {
 	/// Cherry-pick one commit with a fail-clean three-way tree merge.
 	pub fn cherry_pick(&self, rev: &str) -> Result<()> {
 		let repo = self.gix()?;
-		let picked_id = repo
-			.rev_parse_single(rev)
+		let picked_id = rev_parse_single(&repo, rev)
 			.map_err(|err| Error::backend("git cherry-pick resolve", err))?
 			.detach();
 		let picked = repo
@@ -1239,8 +1239,7 @@ fn merge_patch_bytes(
 }
 
 fn resolve_object(repo: &gix::Repository, spec: &str) -> Result<gix::ObjectId> {
-	repo
-		.rev_parse_single(spec)
+	rev_parse_single(repo, spec)
 		.map(|id| id.detach())
 		.map_err(|err| Error::backend("git apply resolve base", err))
 }

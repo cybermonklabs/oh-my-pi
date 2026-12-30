@@ -10,6 +10,7 @@ use gix::bstr::ByteSlice;
 use super::{
 	GitRepo,
 	open::{load_index_or_empty, status_with_fresh_index},
+	rev_parse::rev_parse_single,
 };
 use crate::{
 	error::{Error, Result},
@@ -95,7 +96,7 @@ impl GitRepo {
 				.and_then(|value| self.peel_symbolic(value));
 		}
 		let repo = self.gix()?;
-		match repo.rev_parse_single(name) {
+		match rev_parse_single(&repo, name) {
 			Ok(id) => Ok(Some(id.detach().to_string())),
 			Err(_) => Ok(None),
 		}
@@ -110,9 +111,7 @@ impl GitRepo {
 				.to_owned());
 		}
 		let repo = self.gix()?;
-		let id = repo
-			.rev_parse_single(rev)
-			.map_err(|err| Error::backend("git rev-parse", err))?;
+		let id = rev_parse_single(&repo, rev).map_err(|err| Error::backend("git rev-parse", err))?;
 		Ok(id
 			.shorten()
 			.map_err(|err| Error::backend("git rev-parse", err))?
@@ -730,12 +729,10 @@ impl GitRepo {
 			return cli_lines(self.root(), &["rev-list", "--reverse", &format!("{base}..{head}")]);
 		}
 		let repo = self.gix()?;
-		let base_id = repo
-			.rev_parse_single(base)
+		let base_id = rev_parse_single(&repo, base)
 			.map_err(|err| Error::backend("git rev-list", err))?
 			.detach();
-		let head_id = repo
-			.rev_parse_single(head)
+		let head_id = rev_parse_single(&repo, head)
 			.map_err(|err| Error::backend("git rev-list", err))?
 			.detach();
 		let walk = repo
@@ -772,12 +769,10 @@ impl GitRepo {
 			};
 		}
 		let repo = self.gix()?;
-		let a_id = repo
-			.rev_parse_single(a)
+		let a_id = rev_parse_single(&repo, a)
 			.map_err(|err| Error::backend("git merge-base", err))?
 			.detach();
-		let b_id = repo
-			.rev_parse_single(b)
+		let b_id = rev_parse_single(&repo, b)
 			.map_err(|err| Error::backend("git merge-base", err))?
 			.detach();
 		// `merge_base` reports "no merge base" only as an untyped error; the
@@ -845,9 +840,7 @@ impl GitRepo {
 			return Ok(parse_commit_details(&raw));
 		}
 		let repo = self.gix()?;
-		let id = repo
-			.rev_parse_single(rev)
-			.map_err(|err| Error::backend("git show", err))?;
+		let id = rev_parse_single(&repo, rev).map_err(|err| Error::backend("git show", err))?;
 		let commit = id
 			.object()
 			.map_err(|err| Error::backend("git show", err))?
@@ -1020,8 +1013,7 @@ impl GitRepo {
 				.collect());
 		}
 		let repo = self.gix()?;
-		let tree = repo
-			.rev_parse_single(rev)
+		let tree = rev_parse_single(&repo, rev)
 			.map_err(|e| Error::backend("git ls-tree", e))?
 			.object()
 			.map_err(|e| Error::backend("git ls-tree", e))?
@@ -1070,8 +1062,7 @@ impl GitRepo {
 			return Ok(cap_bytes(text.into_bytes(), max_bytes));
 		}
 		let repo = self.gix()?;
-		let id = repo
-			.rev_parse_single(spec)
+		let id = rev_parse_single(&repo, spec)
 			.map_err(|_| Error::ObjectNotFound { spec: spec.to_owned() })?;
 		let object = id
 			.object()
@@ -1168,8 +1159,7 @@ impl GitRepo {
 	/// read.
 	fn walk_commit_ids(&self, rev: &str, limit: usize) -> Result<Vec<gix::ObjectId>> {
 		let repo = self.gix()?;
-		let id = repo
-			.rev_parse_single(rev)
+		let id = rev_parse_single(&repo, rev)
 			.map_err(|err| Error::backend("git rev-list", err))?
 			.detach();
 		repo

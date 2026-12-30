@@ -11,6 +11,7 @@ use gix::bstr::{BStr, BString, ByteSlice};
 use super::{
 	GitRepo,
 	open::{load_index_or_empty, status_with_fresh_index},
+	rev_parse::rev_parse_single,
 };
 use crate::{
 	error::{Error, Result},
@@ -138,9 +139,7 @@ impl GitRepo {
 	/// Render a commit header and its patch against its first parent.
 	pub fn show_commit(&self, rev: &str, max_bytes: Option<usize>) -> Result<ShowResult> {
 		let repo = self.gix()?;
-		let id = repo
-			.rev_parse_single(rev)
-			.map_err(|err| Error::backend("git show", err))?;
+		let id = rev_parse_single(&repo, rev).map_err(|err| Error::backend("git show", err))?;
 		let object = id.object().map_err(|err| Error::backend("git show", err))?;
 		let commit = object
 			.peel_to_commit()
@@ -214,9 +213,7 @@ fn collect_changes(repo: &gix::Repository, options: &DiffOptions) -> Result<Vec<
 }
 
 fn revision_tree<'repo>(repo: &'repo gix::Repository, rev: &str) -> Result<gix::Tree<'repo>> {
-	let id = repo
-		.rev_parse_single(rev)
-		.map_err(|err| Error::backend("git diff revision", err))?;
+	let id = rev_parse_single(repo, rev).map_err(|err| Error::backend("git diff revision", err))?;
 	let object = id
 		.object()
 		.map_err(|err| Error::backend("git diff revision", err))?;
