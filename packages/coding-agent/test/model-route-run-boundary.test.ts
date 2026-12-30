@@ -18,7 +18,7 @@ import {
 	type ToolCall,
 } from "@oh-my-pi/pi-ai";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { ModelRegistry, type SelectorCooldownDetail } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { RpcPromptResults } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-prompt-results";
@@ -808,6 +808,92 @@ describe("a session with no model that can serve now", () => {
 		expect(frames).toMatchObject([
 			{ status: "error", error: { code: "model_cooldown", retryable: true, route: MINI, retryAtMs } },
 		]);
+	});
+});
+
+describe("a run in flight whose route another session cools", () => {
+	const TEN_MINUTES = 10 * 60_000;
+
+	function cool(selector: string, ms: number, detail?: SelectorCooldownDetail): number {
+		return h.registry.suppressSelector(selector, Date.now() + ms, { cause: "rate limit", ...detail }).untilMs;
+	}
+
+	/** Two tool turns on SONNET, then its answer; `during` runs inside the first tool. */
+	function working(chains: readonly string[], during: () => void) {
+		const steps: string[] = [];
+		const { call, ...tools } = stepTool(step => {
+			steps.push(step);
+			if (step === "one") during();
+		});
+		const run = h.fallback({
+			chains,
+			...tools,
+			respond: { [SONNET]: [{ content: [call("one")] }, { content: [call("two")] }, { content: ["done"] }] },
+		});
+		return { ...run, steps };
+	}
+
+	it.each([
+		{ state: "a stated end and no other model", chains: [], detail: {} },
+		{ state: "a stated end and fallbacks that cool as well", chains: [MINI, GPT4O], detail: {} },
+		{ state: "a guess and a fallback that cools on one too", chains: [MINI], detail: { estimated: true } as const },
+	])("sends nothing more to it past the bound, with $state", async ({ chains, detail }) => {
+		let untilMs = 0;
+		const { session, requested, events, steps } = working(chains, () => {
+			untilMs = cool(SONNET, TEN_MINUTES, detail);
+			for (const fallback of chains) cool(fallback, 2 * TEN_MINUTES, detail);
+		});
+		await turn(session, "Work");
+
+		expect(requested).toEqual([SONNET]);
+		expect(steps).toEqual(["one"]);
+		expect(events("agent_end").map(event => event.stop)).toMatchObject([
+			{ code: "model_cooldown", retryable: true, route: SONNET, retryAtMs: untilMs },
+		]);
+		const { errorMessage } = lastAssistant(session);
+		expect(errorMessage).toContain(SONNET);
+		expect(errorMessage).toContain(new Date(untilMs).toISOString());
+		expect(JSON.stringify(session.messages)).toContain("did one");
+	});
+
+	it("waits within the bound, then goes on by itself with the tool results it has", async () => {
+		mockSchedulerWaitWithClock();
+		let untilMs = 0;
+		const sentAt: number[] = [];
+		const { session, requested, contexts, events, steps } = working([], () => {
+			untilMs = cool(SONNET, 60_000);
+		});
+		session.agent.subscribe(event => {
+			if (event.type === "message_start" && event.message.role === "assistant") sentAt.push(Date.now());
+		});
+		await turn(session, "Work");
+
+		expect(requested).toEqual([SONNET, SONNET, SONNET]);
+		expect(sentAt[1]).toBeGreaterThanOrEqual(untilMs);
+		expect(steps).toEqual(["one", "two"]);
+		expect(contexts[1]!.messages.map(message => message.role)).toEqual(["user", "assistant", "toolResult"]);
+		expect(events("agent_end")).toHaveLength(1);
+		expect(lastAssistant(session).content).toMatchObject([{ type: "text", text: "done" }]);
+	});
+
+	it.each([
+		{ state: "a stated end moves it to a fallback that can serve", chains: [MINI], detail: {}, next: [MINI] },
+		{
+			state: "a guess holds it not without another model",
+			chains: [],
+			detail: { estimated: true } as const,
+			next: [SONNET, SONNET],
+		},
+		{
+			state: "a cooldown only walks read holds it not, whatever its chain",
+			chains: [MINI],
+			detail: { walkOnly: true } as const,
+			next: [SONNET, SONNET],
+		},
+	])("$state", async ({ chains, detail, next }) => {
+		const { session, requested } = working(chains, () => cool(SONNET, TEN_MINUTES, detail));
+		await turn(session, "Work");
+		expect(requested).toEqual([SONNET, ...next]);
 	});
 });
 

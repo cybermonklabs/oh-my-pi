@@ -20471,9 +20471,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Whether the router would now choose another route than the run's for the requested model, because that model
-	 * changed, can serve again, cools, or left its usage to a fallback. It records nothing, and a session that may start
-	 * no run keeps the one it has.
+	 * Whether the router would not choose the run's route for the requested model now: that model changed, can serve
+	 * again, cools, or left its usage to a fallback. While every model cools, the next run's hook waits or ends the turn.
+	 * It records nothing, and a session that may start no run keeps the one it has.
 	 */
 	async #nextTurnLeavesRoute(signal: AbortSignal | undefined): Promise<boolean> {
 		const requested = this.requestedModel;
@@ -20483,7 +20483,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#recovery.usageFallback) return true;
 		const request = this.#recovery.routeRequest(requested);
 		const leaves = (answer: RouteAnswer<RouteCandidate>) =>
-			answer.kind === "model" && !routedModelsAreEqual(answer.candidate.model, this.#installedModel);
+			answer.kind === "wait" ||
+			answer.kind === "blocked" ||
+			(answer.kind === "model" && !routedModelsAreEqual(answer.candidate.model, this.#installedModel));
 		if (!cfgRetryUsageAwareFallback.get(this.settings) && !leaves(this.#router.chooseNow(request))) return false;
 		const generation = this.#promptGeneration;
 		const answer = await this.#router.choose({ ...request, signal });

@@ -51,6 +51,8 @@ The agent asks the session once per run, before the run sends or records anythin
 
 When every candidate cools, the run waits for the soonest cooldown if it ends within `retry.maxDelayMs`. Past that bound the run records its input, sends nothing and ends with an error turn; its `agent_end` carries `stop: { code: "model_cooldown", reason, retryable: true, route, retryAtMs }`. When no candidate may serve and none cools, the code is `no_route`, which is not retryable. A candidate passed over for its credential alone still serves as a last resort, and its request fails with the missing key.
 
+A run in flight is judged the same way before each new turn, so a model that another session cools gets no further request from it: the run ends at that turn boundary, with its tool results recorded, and the next one goes on on a fallback, waits for the soonest cooldown, or ends with `model_cooldown`.
+
 A session's own rate limit (HTTP 429 that is no usage limit) does not move it to another model while its context is past `retry.rateLimitFallbackMaxContextTokens`: that model would have to write the whole context to its prompt cache. The turn is retried on the same model, within `retry.maxRetries` and `retry.maxDelayMs`, and then ends with the provider's error. The bound judges only that failure: a model that another session of the process cooled is passed over whatever the context, and other failures move such a session as they move any.
 
 ### Return to the requested model
