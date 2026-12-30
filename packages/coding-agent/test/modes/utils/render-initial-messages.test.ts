@@ -11,7 +11,11 @@ import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
 import { kStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { legacyTextToRichText } from "@oh-my-pi/pi-coding-agent/atoms/legacy";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ExtensionActions, ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import {
+	type ExtensionActions,
+	type ExtensionRunner,
+	ExtensionSendQueue,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import type { ToolActivityMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
@@ -664,6 +668,7 @@ describe("UiHelpers.renderInitialMessages — extension sendMessage(display:true
 			},
 			onError: () => {},
 			emit: async () => undefined,
+			sends: new ExtensionSendQueue(),
 			getMessageRenderer: () => undefined,
 			getAssistantThinkingRenderers: () => undefined,
 			getAssistantTextRenderers: () => [],
@@ -687,6 +692,7 @@ describe("UiHelpers.renderInitialMessages — extension sendMessage(display:true
 			session: {
 				messages,
 				extensionRunner: fakeRunner as unknown as ExtensionRunner,
+				discoverStartupSkillPaths: async () => {},
 				buildTranscriptSessionContext: () => sessionManager.buildSessionContext(),
 				sendCustomMessage: async payload => {
 					const msg = normalizeCustomMessagePayload(payload);

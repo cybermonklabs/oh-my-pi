@@ -6,7 +6,7 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ExtensionActions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { type ExtensionActions, ExtensionSendQueue } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
@@ -154,6 +154,7 @@ it.each([true, false])("keeps existing transcript blocks when an extension sends
 		},
 		onError: () => {},
 		emit: async () => undefined,
+		sends: new ExtensionSendQueue(),
 		hasHandlers: () => false,
 		setToolApprovalPreviewWaiter: () => () => {},
 		getMessageRenderer: () => undefined,

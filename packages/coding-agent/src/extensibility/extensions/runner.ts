@@ -63,6 +63,7 @@ import { sanitizeDisplayLine } from "../inventory/display-text";
 import type { TodoApplyOutcome, TodoPhase } from "../../tools/details/todo";
 import { extensionLinkClicksAvailable } from "./link-clicks";
 import { createNoOpUIContext } from "./noop-ui-context";
+import { ExtensionSendQueue } from "./send-queue";
 import {
 	notifyTranscriptPresentersChanged,
 	readTranscriptPresentation,
@@ -817,6 +818,8 @@ export class ExtensionRunner {
 	#suspensionListeners = new Set<() => void>();
 	/** Fail-open wrappers of transcript presenters, kept so their identity is stable. */
 	#guardedPresenters = new WeakMap<TranscriptPresenter, TranscriptPresenter>();
+	/** Extension-originated sends, held during startup and reload discovery; see {@link ExtensionSendQueue}. */
+	readonly sends = new ExtensionSendQueue();
 	/** Main runner whose suspensions this runner's drawing follows; see {@link followSuspension}. */
 	#suspensionParent: ExtensionRunner | undefined;
 	/**
@@ -3100,9 +3103,11 @@ export class ExtensionRunner {
 		return undefined;
 	}
 
+	/** Asks `extensions` for extra resource directories. A handler that throws or answers rubbish is reported and skipped. */
 	async emitResourcesDiscover(
 		cwd: string,
 		reason: ResourcesDiscoverEvent["reason"],
+		extensions: readonly Extension[] = this.extensions,
 	): Promise<{
 		skillPaths: Array<{ path: string; extensionPath: string }>;
 		promptPaths: Array<{ path: string; extensionPath: string }>;
@@ -3113,7 +3118,30 @@ export class ExtensionRunner {
 		const promptPaths: Array<{ path: string; extensionPath: string }> = [];
 		const themePaths: Array<{ path: string; extensionPath: string }> = [];
 
-		for (const ext of this.extensions) {
+		// Startup awaits this emitter in every mode, so a malformed return value
+		// must not throw out of the aggregation: that would abort the session.
+		const validatedPaths = (ext: Extension, field: string, value: unknown): string[] => {
+			if (value === undefined || value === null) return [];
+			if (!Array.isArray(value)) {
+				this.emitError({
+					extensionPath: ext.path,
+					event: "resources_discover",
+					error: `resources_discover result field \`${field}\` must be an array of strings, got ${typeof value}`,
+				});
+				return [];
+			}
+			const strings = value.filter((entry): entry is string => typeof entry === "string");
+			if (strings.length !== value.length) {
+				this.emitError({
+					extensionPath: ext.path,
+					event: "resources_discover",
+					error: `resources_discover result field \`${field}\` contains ${value.length - strings.length} non-string entr${value.length - strings.length === 1 ? "y" : "ies"}; they were skipped`,
+				});
+			}
+			return strings;
+		};
+
+		for (const ext of extensions) {
 			const handlers = ext.handlers.get("resources_discover");
 			if (!handlers || handlers.length === 0) continue;
 
@@ -3127,16 +3155,20 @@ export class ExtensionRunner {
 					extensionHandlerTimeoutMs,
 				);
 				const result = handlerResult as ResourcesDiscoverResult | undefined;
+				if (!result) continue;
 
-				if (result?.skillPaths?.length) {
-					skillPaths.push(...result.skillPaths.map(path => ({ path, extensionPath: ext.path })));
-				}
-				if (result?.promptPaths?.length) {
-					promptPaths.push(...result.promptPaths.map(path => ({ path, extensionPath: ext.path })));
-				}
-				if (result?.themePaths?.length) {
-					themePaths.push(...result.themePaths.map(path => ({ path, extensionPath: ext.path })));
-				}
+				skillPaths.push(
+					...validatedPaths(ext, "skillPaths", result.skillPaths).map(path => ({ path, extensionPath: ext.path })),
+				);
+				promptPaths.push(
+					...validatedPaths(ext, "promptPaths", result.promptPaths).map(path => ({
+						path,
+						extensionPath: ext.path,
+					})),
+				);
+				themePaths.push(
+					...validatedPaths(ext, "themePaths", result.themePaths).map(path => ({ path, extensionPath: ext.path })),
+				);
 			}
 		}
 

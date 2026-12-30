@@ -227,6 +227,7 @@ import type { LoadedCustomCommand } from "../extensibility/custom-commands";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { MCPLoadResult, MCPManagerApi } from "../mcp";
 import type {
+	Extension,
 	ExtensionCommandContext,
 	ExtensionRunner,
 	ExtensionUIContext,
@@ -772,6 +773,7 @@ import {
 	type PersistedHead,
 	type PersistedHeadData,
 	persistedHeadOf,
+	type RefreshSkillsOptions,
 	SessionTools,
 	type SessionToolsHost,
 	type SkillVisibilitySnapshot,
@@ -4382,6 +4384,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			skillWarnings: config.skillWarnings,
 			skillsSettings: config.skillsSettings,
 			skillsReloadable: config.skillsReloadable,
+			mergeDiscoveredSkillPaths: config.mergeDiscoveredSkillPaths,
+			inheritedHiddenSkillNames: config.inheritedHiddenSkillNames,
 		});
 		this.#sessionToolsHost = sessionToolsHost;
 		this.#disconnectOwnedMcpManager = config.disconnectOwnedMcpManager;
@@ -11838,9 +11842,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#tools.getSelectedMCPToolNames();
 	}
 
-	/** Rediscovers reloadable skills; the prompt's skill list follows at the next allowed fold. */
-	refreshSkills(): Promise<void> {
-		return this.#tools.refreshSkills();
+	/**
+	 * Rediscovers reloadable skills; the prompt's skill list follows at the next allowed fold.
+	 * `rediscover` re-emits `resources_discover`.
+	 */
+	refreshSkills(options?: RefreshSkillsOptions): Promise<void> {
+		return this.#tools.refreshSkills(options);
 	}
 
 	/**
@@ -11872,7 +11879,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Rediscovers skills and file-based slash commands for the current cwd, rebuilds the
 	 * system prompt, and notifies command-metadata listeners (TUI autocomplete, RPC/ACP
-	 * command lists). Serialized so overlapping reloads apply in call order.
+	 * command lists). Serialized so overlapping reloads apply in call order. Always
+	 * re-emits `resources_discover`: its callers (cwd change, `/reload`, extension-source
+	 * edits) all change which directories extensions contribute.
 	 */
 	refreshSkillsAndCommands(): Promise<void> {
 		const refresh = this.#skillsAndCommandsRefresh
@@ -11885,10 +11894,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 				// Resets the capability cache again, rediscovers skills, rebuilds the prompt,
 				// and fires the command-metadata notification after both lists are current.
-				await this.#tools.refreshSkills();
+				await this.#tools.refreshSkills({ rediscover: true });
 			});
 		this.#skillsAndCommandsRefresh = refresh;
 		return refresh;
+	}
+
+	/**
+	 * Post-`session_start` discovery. Deferred sources pass their own extensions so earlier
+	 * handlers are not replayed and their skill directories remain in the snapshot.
+	 */
+	discoverStartupSkillPaths(extensions?: readonly Extension[]): Promise<void> {
+		return this.#tools.discoverStartupSkillPaths(extensions);
 	}
 
 	/**

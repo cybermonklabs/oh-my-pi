@@ -28,9 +28,11 @@ import { formatModelString } from "../config/model-resolver";
 import { cfgJudgmentAttemptTimeoutMs } from "../config/model-settings";
 import type { Settings } from "../config/settings";
 import type { CustomTool, CustomToolContext } from "../extensibility/custom-tools/types";
-import { clearPluginRootsAndCaches } from "../discovery/helpers";
+import { realpathIfExists } from "../discovery/contained-path";
+import { clearPluginRootsAndCaches, compareSkillOrder } from "../discovery/helpers";
 import { CustomToolAdapter } from "../extensibility/custom-tools/wrapper";
 import type {
+	Extension,
 	ExtensionRunner,
 	SourceInfo,
 	ToolApprovalRequestedEvent,
@@ -45,6 +47,7 @@ import {
 	isSkillListed,
 	type LoadSkillsResult,
 	loadSkills,
+	loadSkillsFromDir,
 	type Skill,
 	type SkillWarning,
 	setActiveSkills,
@@ -78,7 +81,7 @@ import {
 } from "../tools/approval";
 import { getApprovalGrants } from "../tools/approval-cache";
 import { wrapToolWithMetaNotice } from "../tools/output-meta";
-import { isFilesystemSourcePath } from "../tools/path-utils";
+import { expandTilde, isFilesystemSourcePath } from "../tools/path-utils";
 import { supportsExternalThinking } from "../tools/think";
 import { supportsVideoRead } from "../tools/video-read";
 import { ToolAbortError, ToolError } from "../tools/tool-errors";
@@ -240,6 +243,16 @@ export const EMPTY_SKILL_VISIBILITY: SkillVisibilitySnapshot = {
 	promptHiddenNames: NO_HIDDEN_SKILLS,
 };
 
+/** Options for {@link SessionTools.refreshSkills}. */
+export interface RefreshSkillsOptions {
+	/**
+	 * Re-emit `resources_discover` (reason `"reload"`) so extensions can contribute
+	 * changed directories: a plugin enable/disable, and every
+	 * `refreshSkillsAndCommands` (`/reload`, cwd change, extension-source edit).
+	 */
+	rediscover?: boolean;
+}
+
 interface SessionToolsOptions {
 	autoApprove?: boolean;
 	toolRegistry?: Map<string, AgentTool>;
@@ -294,6 +307,15 @@ interface SessionToolsOptions {
 	skillWarnings?: SkillWarning[];
 	skillsSettings?: SkillsSettings;
 	skillsReloadable?: boolean;
+	/**
+	 * Fixed `skills` came from a parent forwarding its own discovery to a
+	 * subagent (perf only): `discoverStartupSkillPaths` still merges the
+	 * subagent's own `resources_discover` directories into the inherited
+	 * snapshot instead of dropping them.
+	 */
+	mergeDiscoveredSkillPaths?: boolean;
+	/** Skill names the parent hid from its listing; {@link initialSkillVisibility} takes their place on a warm revival. */
+	inheritedHiddenSkillNames?: readonly string[];
 }
 
 interface SystemPromptPreparation {
@@ -835,6 +857,16 @@ export class SessionTools {
 	#skillsReloadable: boolean;
 	/** Explicit `skillPaths` skills, re-added to every discovery so a reload keeps them. */
 	#explicitSkills: Skill[];
+	readonly #mergeDiscoveredSkillPaths: boolean;
+	/**
+	 * Pristine inherited skill snapshot for merge-marked subagent sessions,
+	 * captured on the first discovery merge. Every merge rebuilds from this
+	 * base so contributions that disappear (deleted file, handler no longer
+	 * returning the directory) drop back out on reload.
+	 */
+	#inheritedSkillsBase: Skill[] | undefined;
+	/** Skill directories the last `resources_discover` round returned; reused by ordinary rescans. */
+	#extensionSkillDirectories: string[] | undefined;
 	/** Skill names extensions hid from the listing (`ctx.hideSkill`); replaced, never mutated, on change. */
 	#hiddenSkillNames: ReadonlySet<string>;
 	/** On warm revival, the parked prompt's hides until the first primary call captures the prompt. */
@@ -894,12 +926,15 @@ export class SessionTools {
 		this.#skills = options.skills ?? [];
 		this.#publishesSkills = options.publishesSkills !== false;
 		this.#promptSkills = this.#skills;
-		this.#hiddenSkillNames = options.initialSkillVisibility?.hiddenNames ?? NO_HIDDEN_SKILLS;
+		this.#hiddenSkillNames =
+			options.initialSkillVisibility?.hiddenNames ??
+			(options.inheritedHiddenSkillNames?.length ? new Set(options.inheritedHiddenSkillNames) : NO_HIDDEN_SKILLS);
 		this.#restoredPromptHiddenSkillNames = options.initialSkillVisibility?.promptHiddenNames;
 		this.#skillWarnings = options.skillWarnings ?? [];
 		this.#skillsSettings = options.skillsSettings;
 		this.#skillsReloadable = options.skillsReloadable ?? true;
 		this.#explicitSkills = options.explicitSkills ?? [];
+		this.#mergeDiscoveredSkillPaths = options.mergeDiscoveredSkillPaths === true;
 		// Seed from the construction slate (top-level tools plus tool command mounts).
 		// Left empty, getEnabledToolNames() falls back to live agent.state.tools,
 		// so an early reconcile (think after the startup model resolution)
@@ -1100,17 +1135,32 @@ export class SessionTools {
 
 	/**
 	 * Stores a re-pointed fixed skill list (see `rediscoverSkills`): lookups follow at once, the
-	 * prompt's skill list at the next allowed fold.
+	 * prompt's skill list at the next allowed fold. The inherited base a discovery merge rebuilds from
+	 * follows the same re-pointing, so a later reload does not bring back an entry whose file is gone.
+	 * Runs in the registry-mutation queue, so it cannot land between a reload merge's read of the base
+	 * and its write of the list.
 	 */
-	async replaceSkills(skills: readonly Skill[]): Promise<void> {
-		this.adoptSkills(skills);
-		await this.proposeHeadRefresh();
-		this.#host.notifyCommandMetadataChanged();
+	replaceSkills(skills: readonly Skill[]): Promise<void> {
+		return this.runToolRegistryMutation(async () => {
+			const base = this.#inheritedSkillsBase;
+			const previousByName = new Map(this.#skills.map(skill => [skill.name, skill]));
+			const nextByName = new Map(skills.map(skill => [skill.name, skill]));
+			this.adoptSkills(skills);
+			this.#inheritedSkillsBase = base?.flatMap(skill => {
+				// An inherited entry an extension's skill replaced was not in the list: keep it as inherited.
+				if (previousByName.get(skill.name)?.filePath !== skill.filePath) return [skill];
+				const next = nextByName.get(skill.name);
+				return next ? [next] : [];
+			});
+			await this.proposeHeadRefresh();
+			this.#host.notifyCommandMetadataChanged();
+		});
 	}
 
-	/** Stores a fixed skill list for a caller that refreshes the head and notifies itself. */
+	/** Stores a fixed skill list, the base of later discovery merges, for a caller that refreshes the head and notifies itself. */
 	adoptSkills(skills: readonly Skill[]): void {
 		this.#skills = [...skills];
+		this.#inheritedSkillsBase = undefined;
 		if (this.#publishesSkills && this.#host.agentKind() === "main") {
 			setActiveSkills(this.#skills);
 		}
@@ -1176,6 +1226,7 @@ export class SessionTools {
 			cwd: this.#host.sessionManager.getCwd(),
 			disabledExtensions: cfgDisabledExtensions.get(this.#host.settings),
 			extensionRoots: this.#host.effectiveExtensionRoots(),
+			extensionDirectories: this.#extensionSkillDirectories,
 		});
 		return {
 			discovered: { ...discovered, skills: withExplicitSkills(discovered.skills, this.#explicitSkills) },
@@ -3268,13 +3319,186 @@ export class SessionTools {
 	 * Rediscovers reloadable skills and proposes the new list for the head: the registry follows at
 	 * once, the system prompt's skill list at the next allowed fold, and {@link takeSkillNotice}
 	 * tells the model meanwhile.
+	 *
+	 * With `rediscover`, `resources_discover` (reason `"reload"`) always fires when a runner exists,
+	 * even for a fixed skill snapshot, so non-skill side effects still run on reload. A plain rescan
+	 * (`manage_skill`, `/skills install`/`update`) reuses the directories the last discovery round
+	 * returned instead of re-running every extension's reload handler.
 	 */
-	refreshSkills(): Promise<void> {
+	refreshSkills(options?: RefreshSkillsOptions): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
-			await this.#rediscoverSkills();
+			const runner = this.#host.extensionRunner();
+			if (!options?.rediscover || !runner) {
+				await this.#rediscoverSkills();
+				await this.proposeHeadRefresh();
+				this.#host.notifyCommandMetadataChanged();
+				return;
+			}
+			// A `resources_discover` handler can send a message that starts a turn (e.g. to announce a
+			// directory it just found). The runner holds those sends until the rediscovered skills are
+			// applied, then starts them; the reload does not wait for that turn.
+			await runner.sends.withHeld(async () => {
+				const discovered = await runner.emitResourcesDiscover(this.#host.sessionManager.getCwd(), "reload");
+				const directories = discovered.skillPaths.map(entry => entry.path);
+				this.#extensionSkillDirectories = directories;
+				await this.#rediscoverSkills();
+				// An empty round reconciles too: skills whose directory is no longer returned drop back out.
+				if (!this.#skillsReloadable && this.#mergeDiscoveredSkillPaths) {
+					await this.#mergeDiscoveredSkillDirectories(directories);
+				}
+				await this.proposeHeadRefresh();
+				this.#host.notifyCommandMetadataChanged();
+			});
+		});
+	}
+
+	/**
+	 * One-time post-`session_start` `resources_discover` emission (reason `"startup"`), called by
+	 * every mode's extension-lifecycle init (`initializeExtensions`, ACP, interactive, subagents)
+	 * right after `session_start` fires. The event always fires when a runner exists, so non-skill
+	 * side effects always run. What happens to discovered `skillPaths` then depends on why the
+	 * snapshot is fixed:
+	 * - Reloadable (no fixed snapshot): full rescan.
+	 * - Fixed because a subagent inherited its parent's snapshot for perf
+	 *   (`mergeDiscoveredSkillPaths`): merge the newly discovered directories into the inherited
+	 *   snapshot — the subagent's own extensions (possibly seeing a different `cwd`, e.g. a worktree)
+	 *   must still be able to contribute skills.
+	 * - Fixed because an SDK caller explicitly supplied `options.skills` to opt out of discovery:
+	 *   stays untouched, matching that caller's request.
+	 * Otherwise this stays a cheap no-op (no rescan, no prompt rebuild) unless a handler actually
+	 * contributed a directory.
+	 *
+	 * `extensions` limits the round to startup-deferred sources that just bound, so earlier handlers
+	 * are not replayed and their directories stay.
+	 */
+	async discoverStartupSkillPaths(extensions?: readonly Extension[]): Promise<void> {
+		const runner = this.#host.extensionRunner();
+		if (!runner) return;
+		// Deferred sources loaded before startup join its full pass instead.
+		if (extensions && (extensions.length === 0 || this.#extensionSkillDirectories === undefined)) return;
+		const discovered = await runner.emitResourcesDiscover(this.#host.sessionManager.getCwd(), "startup", extensions);
+		const discoveredDirectories = discovered.skillPaths.map(entry => entry.path);
+		const directories = extensions
+			? [...(this.#extensionSkillDirectories ?? []), ...discoveredDirectories]
+			: discoveredDirectories;
+		this.#extensionSkillDirectories = directories;
+		if (directories.length === 0) return;
+		await this.runToolRegistryMutation(async () => {
+			if (this.#skillsReloadable) {
+				await this.#rediscoverSkills();
+			} else if (!this.#mergeDiscoveredSkillPaths || !(await this.#mergeDiscoveredSkillDirectories(directories))) {
+				return;
+			}
+			// A head kept from an earlier process was rendered after that process's startup round: the
+			// skills this round adds count as listed there, not as news for {@link takeSkillNotice}.
+			this.#promptSkills = this.#skills;
+			const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
+			if (head) this.#heads.set(head.modelKey, { ...head, promptSkills: this.#promptSkills });
 			await this.proposeHeadRefresh();
 			this.#host.notifyCommandMetadataChanged();
 		});
+	}
+
+	/**
+	 * Merges extension directories into a fixed inherited snapshot. User-configured
+	 * entries keep precedence; the child's contributions can replace provider and
+	 * parent-extension entries. Honors the same disablement gates as a full rescan
+	 * (`loadSkills`): the master `skills.enabled` flag and `disabledExtensions`
+	 * entries of the form `skill:<name>`, so a skill the user disabled cannot
+	 * re-enter through this merge. Returns whether the list changed.
+	 */
+	async #mergeDiscoveredSkillDirectories(extensionDirectories: readonly string[]): Promise<boolean> {
+		const skillsSettings = this.#skillsSettings ?? cfgSkills.get(this.#host.settings);
+		if (skillsSettings.enabled === false) return false;
+		const ignoredSkills = skillsSettings.ignoredSkills ?? [];
+		const includeSkills = skillsSettings.includeSkills ?? [];
+		const disabledSkillNames = new Set(
+			cfgDisabledExtensions
+				.get(this.#host.settings)
+				.filter(id => id.startsWith("skill:"))
+				.map(id => id.slice(6)),
+		);
+		const matchesIncludePatterns = (name: string): boolean =>
+			includeSkills.length === 0 || includeSkills.some(pattern => new Bun.Glob(pattern).match(name));
+		const matchesIgnorePatterns = (name: string): boolean =>
+			ignoredSkills.some(pattern => new Bun.Glob(pattern).match(name));
+
+		// Captured lazily on the first merge — `#skills` is still the pristine
+		// inherited snapshot then, whether that happens at startup or on the
+		// first contributing reload.
+		this.#inheritedSkillsBase ??= [...this.#skills];
+		const base = this.#inheritedSkillsBase;
+		const indexByName = new Map<string, number>();
+		for (const [index, skill] of base.entries()) indexByName.set(skill.name, index);
+		const rebuilt = [...base];
+		// First contribution wins among discovered directories (mirrors
+		// `loadSkills`'s first-configured-source policy) — for replacements of
+		// inherited entries exactly as for newly added names.
+		const claimed = new Set<string>();
+		// Two discovered directories that are symlinks to the same underlying
+		// `SKILL.md`, lacking `name` frontmatter, derive different names from
+		// their own directory basenames — `claimed` (by name) would not catch
+		// that. Dedup by the resolved real file path too. An inherited entry's
+		// real path only blocks a discovered alias under a DIFFERENT name; the
+		// same name at the same path is that skill's fresh parse and replaces the
+		// inherited copy below, so reloaded metadata is not left stale.
+		const inheritedNameByRealPath = new Map<string, string>();
+		for (const skill of base) {
+			const real = await realpathIfExists(skill.filePath);
+			if (real !== null) inheritedNameByRealPath.set(real, skill.name);
+		}
+		const claimedRealPaths = new Set<string>();
+		const added: Skill[] = [];
+		for (const dir of extensionDirectories) {
+			const { skills } = await loadSkillsFromDir({ dir: expandTilde(dir), source: "extension:user" });
+			for (const skill of skills) {
+				if (disabledSkillNames.has(skill.name)) continue;
+				if (matchesIgnorePatterns(skill.name)) continue;
+				if (!matchesIncludePatterns(skill.name)) continue;
+				if (claimed.has(skill.name)) continue;
+				const realFilePath = await realpathIfExists(skill.filePath);
+				if (realFilePath !== null) {
+					if (claimedRealPaths.has(realFilePath)) continue;
+					const inheritedName = inheritedNameByRealPath.get(realFilePath);
+					if (inheritedName !== undefined && inheritedName !== skill.name) continue;
+					claimedRealPaths.add(realFilePath);
+				}
+				const existingIndex = indexByName.get(skill.name);
+				if (existingIndex !== undefined) {
+					// Mirror a full child `loadSkills` pass (extensibility/skills.ts):
+					// an inherited `custom:` entry stays (first configured source
+					// wins), but an inherited `extension:` entry came from the
+					// *parent's* discovery pass — the child's own rescan would only
+					// ever see the child's extension directories, so the child's
+					// contribution replaces it. Default provider entries are
+					// replaced as well.
+					if (base[existingIndex].source.startsWith("custom:")) continue;
+					rebuilt[existingIndex] = skill;
+					claimed.add(skill.name);
+					continue;
+				}
+				claimed.add(skill.name);
+				added.push(skill);
+			}
+		}
+		// `loadSkills`'s deterministic ordering: an appended directory can sort
+		// before an inherited entry.
+		const next = [...rebuilt, ...added].sort((a, b) => compareSkillOrder(a.name, a.filePath, b.name, b.filePath));
+		// `Skill` carries no body content (loaded on demand via filePath), so
+		// these fields are the whole prompt surface to compare; `hide` alone can
+		// change through a frontmatter-only edit.
+		const unchanged =
+			next.length === this.#skills.length &&
+			next.every(
+				(skill, index) =>
+					skill.name === this.#skills[index].name &&
+					skill.filePath === this.#skills[index].filePath &&
+					skill.description === this.#skills[index].description &&
+					(skill.hide ?? false) === (this.#skills[index].hide ?? false),
+			);
+		if (unchanged) return false;
+		this.#skills = next;
+		return true;
 	}
 
 	/** Rediscovers reloadable skills without proposing a head change; the caller decides when to fold. */

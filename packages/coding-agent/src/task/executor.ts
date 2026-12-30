@@ -749,7 +749,30 @@ export interface ExecutorOptions {
 	 * transition explicitly.
 	 */
 	parentTelemetry?: AgentTelemetryConfig;
-	/** Skills to autoload via sendCustomMessage before the first prompt */
+	/**
+	 * Skill names to autoload via sendCustomMessage before the first prompt.
+	 * Names, not resolved `Skill` objects: the child's `resources_discover`
+	 * (post-`session_start`) can replace a same-named inherited skill or
+	 * contribute one the parent never had, so resolution must happen against
+	 * `session.skills` *after* startup discovery, not in the spawner.
+	 */
+	autoloadSkillNames?: readonly string[];
+	/**
+	 * Merge the child session's own `resources_discover` skill contributions
+	 * into a supplied `skills` snapshot. Internal spawners forwarding a parent
+	 * snapshot for perf set this true; direct SDK callers default to false so
+	 * a deliberately curated snapshot stays fixed.
+	 */
+	mergeDiscoveredSkillPaths?: boolean;
+	/** Parent-hidden names remain unlisted when startup discovery replaces a skill. */
+	inheritedHiddenSkillNames?: readonly string[];
+	/**
+	 * Skills to autoload via sendCustomMessage before the first prompt. Each
+	 * entry is re-resolved by name against `session.skills` after startup
+	 * `resources_discover`, falling back to the provided object when the
+	 * session has no skill of that name — so SDK callers can still inject
+	 * skills the session never discovered.
+	 */
 	autoloadSkills?: Skill[];
 	/**
 	 * Registry id of the spawning agent, recorded as this subagent's parent.
@@ -5661,12 +5684,17 @@ export function runSubagentRunRequest(request: SubagentRunRequest): Promise<Sing
  * `skill://` references still resolve.
  */
 function subagentSkills(
-	options: Pick<ExecutorOptions, "skills" | "agent" | "autoloadSkills">,
+	options: Pick<ExecutorOptions, "skills" | "agent" | "autoloadSkills" | "autoloadSkillNames">,
 ): ExecutorOptions["skills"] {
-	const { skills, agent, autoloadSkills } = options;
+	const { skills, agent, autoloadSkills, autoloadSkillNames } = options;
 	if (skills === undefined || agent.skills === undefined) return skills;
 	const allowed = filterSkillsByAllowlist(skills, agent.skills);
-	const unlisted = (autoloadSkills ?? [])
+	const requested = new Map(autoloadSkills?.map(skill => [skill.name, skill]));
+	for (const name of autoloadSkillNames ?? []) {
+		const skill = skills.find(candidate => candidate.name === name);
+		if (skill) requested.set(name, skill);
+	}
+	const unlisted = [...requested.values()]
 		.filter(skill => !allowed.some(kept => kept.name === skill.name))
 		.map(skill => (skill.hide === true ? skill : { ...skill, hide: true }));
 	return unlisted.length === 0 ? allowed : [...allowed, ...unlisted];
@@ -5679,7 +5707,10 @@ function subagentSkills(
  */
 function trackInheritedContext(spec: SubagentSessionSpec, run: ExecutorOptions): void {
 	const { agent } = run;
-	const autoload = new Set(run.autoloadSkills?.map(skill => skill.name));
+	const autoload = new Set([
+		...(run.autoloadSkillNames ?? []),
+		...(run.autoloadSkills ?? []).map(skill => skill.name),
+	]);
 	spec.options.inheritContext = parent => {
 		const { options } = spec;
 		const autoloadSkills = parent.skills?.filter(skill => autoload.has(skill.name));
@@ -6399,6 +6430,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					// Subagents never receive AGENTS.md, including from additional workspace roots they rediscover.
 					excludeAgentsMd: true,
 					skills: subagentSkills(options),
+					// An agent's `skills` allowlist stays as narrowed: the child's own extensions add nothing to it.
+					mergeDiscoveredSkillPaths: agent.skills === undefined && options.mergeDiscoveredSkillPaths === true,
+					inheritedHiddenSkillNames: options.inheritedHiddenSkillNames,
 					promptTemplates: options.promptTemplates,
 					workspaceTree: options.workspaceTree,
 					rules: options.rules,
@@ -6709,9 +6743,20 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			unsubscribe = attachDrivingMonitor(monitor, session);
 
 			checkAbort();
-			// Autoload skills via sendCustomMessage (same mechanic as /skill:<name>)
-			if (options.autoloadSkills?.length) {
-				for (const skill of options.autoloadSkills) {
+			// Autoload skills via sendCustomMessage (same mechanic as /skill:<name>). Resolved only now, after the
+			// startup `resources_discover` above, so a skill the child's extensions replaced or contributed injects
+			// the child's file, not the parent's stale snapshot object.
+			const autoloads = new Map<string, Skill | undefined>(
+				options.autoloadSkillNames?.map(name => [name, undefined]),
+			);
+			for (const skill of options.autoloadSkills ?? []) autoloads.set(skill.name, skill);
+			if (autoloads.size > 0) {
+				for (const skill of session.skills) if (autoloads.has(skill.name)) autoloads.set(skill.name, skill);
+				for (const [name, skill] of autoloads) {
+					if (!skill) {
+						logger.warn("Autoload skill not found in subagent session", { name });
+						continue;
+					}
 					const { message, details } = await buildSkillPromptMessage(skill, { args: "" }, "autoload", session);
 					await session.sendCustomMessage(
 						{

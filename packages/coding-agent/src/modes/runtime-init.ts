@@ -51,6 +51,14 @@ export interface InitializeExtensionsOptions {
 		options: { detachesRun: boolean },
 	) => Promise<T>;
 	/**
+	 * Wait for every send a startup handler started (a `triggerTurn` send runs a
+	 * whole turn) before returning. Defaults to `true`: a caller that prompts as
+	 * soon as this returns would otherwise hit AgentBusyError. A host that keeps
+	 * reading commands while a turn runs (RPC) passes `false`, so its client can
+	 * steer, query or abort the startup turn like any other turn.
+	 */
+	drainSends?: boolean;
+	/**
 	 * How the built-ins an extension runs through `sendUserInput` reach the host's client: the
 	 * {@link SlashCommandHost} the host's own typed input passes them (RPC; print mode passes the
 	 * headless host with its MCP hooks). Omitted (subagents), a built-in's output only returns to the
@@ -67,7 +75,8 @@ export interface InitializeExtensionsOptions {
 
 /**
  * Initialize the session's extension runner with the standard action set
- * shared by non-interactive modes, then emit `session_start`.
+ * shared by non-interactive modes, then emit `session_start` and
+ * `resources_discover`.
  *
  * No-op when the session was constructed without an extension runner.
  */
@@ -86,16 +95,19 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 		trackExtensionSend,
 		filterActiveTools,
 		wrapSessionChange = change => change(),
+		drainSends = true,
 		slashCommandHost,
 		sendUserInputStop,
 	} = options;
 	const shutdown = onShutdown ?? (() => {});
 
+	// A `session_start` or `resources_discover` handler can call these sends. The runner holds them until
+	// the startup round below has given the session its skills, and tracks them for draining.
 	runner.initialize(
 		// ExtensionActions
 		{
 			sendMessage: (message, sendOptions) => {
-				const sendTask = session.sendCustomMessage(message, sendOptions);
+				const sendTask = runner.sends.dispatch(() => session.sendCustomMessage(message, sendOptions));
 				trackExtensionSend?.(sendTask);
 				if (sendOptions?.triggerTurn || sendOptions?.deliverAs === "aside") {
 					// sendCustomMessage resolves `false` for outcomes that provably start no turn
@@ -120,21 +132,25 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 						);
 					}
 				}
-				sendTask.catch(e => {
-					reportSendError("extension_send", toError(e));
-				});
+				runner.sends.track(
+					sendTask.catch(e => {
+						reportSendError("extension_send", toError(e));
+					}),
+				);
 			},
 			sendUserMessage: (content, sendOptions) => {
-				const sendTask = session.sendUserMessage(content, sendOptions);
+				const sendTask = runner.sends.dispatch(() => session.sendUserMessage(content, sendOptions));
 				trackExtensionSend?.(sendTask);
 				if (trackAgentInvokingMessage) {
 					trackAgentInvokingMessage(sendTask);
 				} else {
 					markAgentInvokingMessage?.();
 				}
-				sendTask.catch(e => {
-					reportSendError("extension_send_user", toError(e));
-				});
+				runner.sends.track(
+					sendTask.catch(e => {
+						reportSendError("extension_send_user", toError(e));
+					}),
+				);
 				return sendTask;
 			},
 			sendUserInput: (text, inputOptions) => {
@@ -256,5 +272,9 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 	);
 
 	runner.onError(reportRuntimeError);
-	await runner.emit({ type: "session_start" });
+	await runner.sends.withHeld(async () => {
+		await runner.emit({ type: "session_start" });
+		await session.discoverStartupSkillPaths();
+	});
+	if (drainSends) await runner.sends.drain();
 }

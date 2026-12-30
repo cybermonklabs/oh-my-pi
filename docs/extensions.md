@@ -941,8 +941,21 @@ The runtime handles the JSON-RPC transport and its own list/update refresh first
 
 ### `resources_discover`
 
-`resources_discover` exists in extension types and `ExtensionRunner`.
-Current runtime note: `ExtensionRunner.emitResourcesDiscover(...)` is implemented, but there are no `AgentSession` callsites invoking it in the current codebase.
+Lets an extension contribute skill folders. It is sent once after `session_start`, in every session and subagent, and again after `/reload`, `/move` or any other working-directory change, a plugin enabled or disabled in the settings, and a change of the configured extension sources or of the skill and command discovery settings. A switch to another session in the same directory does not send it: the session keeps the skills it has. An extension that the TUI loads after its composer gets its own startup event once it is loaded.
+
+Payload: `{ cwd: string; reason: "startup" | "reload" }`. A handler may return `{ skillPaths?: string[]; promptPaths?: string[]; themePaths?: string[] }`. Only `skillPaths` has a consumer; `promptPaths` and `themePaths` are collected and not acted on. Other skill rescans (`manage_skill`, `/skills install`, `/skills update`) reuse the folders of the last event. A handler that throws, runs into the handler timeout or returns a field that is no list of strings is reported as an extension error, and the other handlers' folders stay.
+
+```ts
+pi.on("resources_discover", () => {
+	return { skillPaths: [path.join(myExtensionDir, "skills")] };
+});
+```
+
+Each folder is scanned like an entry of `skills.customDirectories`, after those: `ignoredSkills`, `includeSkills` and `disabledExtensions` apply, a file already loaded is not loaded twice, and of two skills with one name the user's custom directory keeps the bare name (see [Collision and duplicate handling](./skills.md#collision-and-duplicate-handling)).
+
+A subagent inherits its parent's skills and merges what its own extensions contribute; a skill name the parent hid stays hidden. A task agent's `skills` allowlist and an SDK caller's fixed `skills` list stay as they are, though the event is still sent.
+
+What a `session_start` or `resources_discover` handler sends with `sendMessage` or `sendUserMessage` waits until the returned folders have joined the session's skills, so a turn it starts sees them. In the TUI, what it sends at startup also waits until the session is on screen and takes input. Do not await `sendUserMessage` in these handlers: it settles only after they have returned. Print mode, subagents and the SDK's `initializeExtensions` wait for such a turn to end; the TUI, RPC, ACP and a reload do not.
 
 ## Tool authoring details
 

@@ -137,6 +137,7 @@ import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
 import { formatScheduledStatus, scheduledStatusRefreshMs } from "../session/scheduled-prompts";
 import type { TranscriptEntryLike } from "../session/transcript/transcript-entry";
 import type { AsyncJobSnapshotItem } from "../session/agent-session-types";
+import type { RefreshSkillsOptions } from "../session/session-tools";
 import {
 	type BashExecutionMessage,
 	type PythonExecutionMessage,
@@ -2527,6 +2528,15 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	async init(options: InteractiveModeInitOptions = {}): Promise<void> {
 		if (this.isInitialized) return;
+		// A turn a `session_start` or `resources_discover` handler starts must not run before the TUI observes it:
+		// its sends wait until init has subscribed to the session, settled its mode, restored the draft and released
+		// input. Init does not wait for that turn; a failed init discards the sends.
+		const sends = this.session.extensionRunner?.sends;
+		if (sends) await sends.withHeld(() => this.#init(options));
+		else await this.#init(options);
+	}
+
+	async #init(options: InteractiveModeInitOptions): Promise<void> {
 		// Picker and composer marks show this session's models.yml icons, not another registry's.
 		showProviderIconsFrom(this.session.modelRegistry.modelsConfigPath());
 		if (options.suppressWelcomeIntro) this.#frame.welcome.skipIntro();
@@ -2948,8 +2958,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/** Reload session skills; the session's command-metadata notification rebuilds the picker. */
-	async refreshSkillState(): Promise<void> {
-		await this.session.refreshSkills();
+	async refreshSkillState(options?: RefreshSkillsOptions): Promise<void> {
+		await this.session.refreshSkills(options);
 	}
 
 	/** Reload slash commands and autocomplete for `cwd`; `preloaded` reuses discovery the session already ran. */
@@ -8560,8 +8570,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#inputController.registerExtensionShortcuts();
 	}
 
-	initHooksAndCustomTools(): Promise<void> {
-		return this.#extensionUiController.initHooksAndCustomTools();
+	async initHooksAndCustomTools(): Promise<void> {
+		await this.#extensionUiController.initHooksAndCustomTools();
+		// The startup discovery round may have added skills after `init()` built its commands, and the
+		// command-metadata listener that keeps `/skill:<name>` in step is registered only later in `init()`.
+		this.#pendingSlashCommands = this.#buildPendingSlashCommands();
+		if (this.#baseAutocompleteProvider) this.#rebuildSlashCommandAutocomplete(this.sessionManager.getCwd());
 	}
 
 	getToolUIContext(): ExtensionUIContext | undefined {

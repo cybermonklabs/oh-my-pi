@@ -8,6 +8,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ExtensionSendQueue } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-queue";
 import type { ExtensionActions, ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { type PrintModeOptions, runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -40,12 +41,14 @@ function startupSendSession(
 		emit: async (event: { type: string }) => {
 			if (event.type === "session_start") actions!.sendUserMessage("from session_start");
 		},
+		sends: new ExtensionSendQueue(),
 	};
 	return {
 		subscribe: () => () => {},
 		settings: Settings.isolated(),
 		sessionManager: SessionManager.inMemory(path),
 		extensionRunner: runner,
+		discoverStartupSkillPaths: async () => {},
 		disableStopTimeTodoReminders: () => {},
 		waitForRunEnd: async () => {},
 		prepareForHeadlessAdvisorDrain: () => {},

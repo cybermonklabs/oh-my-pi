@@ -2290,6 +2290,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		// Headless hosts get the extension runner's no-op UI: hasUI=false, dialogs resolve to defaults.
 		uiContext: headless ? undefined : rpcUiContext,
 		slashCommandHost,
+		drainSends: false,
 	});
 
 	// Output all agent events as JSON; prompt results follow the frame that settled them.

@@ -23,6 +23,7 @@ import type {
 import { cfgExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import { ExtensionRuntime, loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { ExtensionSendQueue } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-queue";
 import { buildSkillPromptMessage } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
@@ -458,6 +459,7 @@ class FakeAgentSession {
 	setMcpServerInstructionsSource(_source: unknown): void {}
 	setHostMcpManager(_manager: unknown): void {}
 	async refreshSkillsAndCommands(): Promise<void> {}
+	async discoverStartupSkillPaths(): Promise<void> {}
 	readonly effectiveExtensionRoots = undefined;
 	reloadSources = LiveAgentSession.prototype.reloadSources;
 	async reloadAll(reload: () => Promise<unknown>) {
@@ -2494,6 +2496,7 @@ describe("ACP agent", () => {
 							actions = extensionActions;
 						},
 						emit: async () => undefined,
+						sends: new ExtensionSendQueue(),
 						hasHandlers: () => false,
 						getRegisteredCommands: () => [],
 					},
@@ -2539,6 +2542,7 @@ describe("ACP agent", () => {
 							actions = extensionActions;
 						},
 						emit: async () => undefined,
+						sends: new ExtensionSendQueue(),
 						hasHandlers: () => false,
 						getRegisteredCommands: () => [],
 					},
@@ -2589,6 +2593,7 @@ describe("ACP agent", () => {
 								startResult = await actions?.sendUserInput?.("/rename Early title");
 							}
 						},
+						sends: new ExtensionSendQueue(),
 						hasHandlers: () => false,
 						getRegisteredCommands: () => [],
 					},

@@ -14,7 +14,7 @@ import type { EffectiveExtensionRoots } from "@oh-my-pi/pi-coding-agent/capabili
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { type ExtensionRunner, ExtensionSendQueue } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
@@ -370,6 +370,7 @@ describe("persisted subagent revival", () => {
 			onError: vi.fn(),
 			emit: vi.fn(async () => undefined),
 			emitBeforeAgentStart: vi.fn(async () => undefined),
+			sends: new ExtensionSendQueue(),
 		};
 		stubCreate(undefined, extensionRunner);
 		await revivePersisted();
@@ -377,6 +378,30 @@ describe("persisted subagent revival", () => {
 		expect(extensionRunner.initialize).toHaveBeenCalledTimes(1);
 		expect(extensionRunner.onError).toHaveBeenCalledTimes(1);
 		expect(extensionRunner.emit).toHaveBeenCalledWith({ type: "session_start" });
+	});
+
+	it("asks the owner's extensions for skill folders on cold revival", async () => {
+		const cwd = makeTempDir();
+		MCPManager.setInstance(new MCPManager(cwd));
+		const folder = path.join(cwd, "extension-skills");
+		await Bun.write(
+			path.join(folder, "revived-skill", "SKILL.md"),
+			"---\nname: revived-skill\ndescription: From an extension.\n---\n\nbody\n",
+		);
+		const contributor: PreparedExtension = {
+			path: "<owner-skills>",
+			resolvedPath: "<owner-skills>",
+			factory: pi => {
+				pi.on("resources_discover", () => ({ skillPaths: [folder] }));
+			},
+			error: null,
+		};
+		const { revive } = await realReviver(
+			cwd,
+			{ restrictToolNames: false, modelRole: "default" },
+			{ preparedExtensions: [contributor] },
+		);
+		expect((await revive()).skills.map(skill => skill.name)).toContain("revived-skill");
 	});
 
 	it("loads only extensions allowed by the live owner's root policy", async () => {
@@ -1309,6 +1334,8 @@ describe("cold revival replays the system prompt the last request sent", () => {
 				emit: async (event: { type: string }) => {
 					if (event.type === "session_start") hooks.sessionStart?.();
 				},
+				emitResourcesDiscover: async () => ({ skillPaths: [], promptPaths: [], themePaths: [] }),
+				sends: new ExtensionSendQueue(),
 				emitBeforeAgentStart: async (_prompt: string, _images: unknown, systemPrompt: string[]) => {
 					const override = await hooks.beforeAgentStart?.(session, systemPrompt);
 					return override ? { systemPrompt: override } : undefined;
