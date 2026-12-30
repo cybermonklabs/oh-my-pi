@@ -2408,6 +2408,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * has ended: read it through {@link #runningSubmissionTurnEnd}.
 	 */
 	readonly #submissionTurnEnd = new AsyncLocalStorage<AbortController>();
+	/** Setup signals of wake preparations ({@link #prepareWakeStart}); abort and dispose cancel them as a prompt's. */
+	readonly #wakeSetupAbortControllers = new Set<AbortController>();
+	/**
+	 * Whether a before_agent_start preparation committed for the open run. A run that starts without one (a batch of
+	 * agent messages, or a continuation after its turn ended) prepares a wake first; {@link #endRunPreparation} clears it.
+	 */
+	#runStartPrepared = false;
 	/**
 	 * Deferred UI/RPC MCP discovery still in flight (see `sdk.ts`). A turn waits on it,
 	 * bounded, so its system prompt already carries the MCP routes and instructions;
@@ -3256,15 +3263,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let turnError: unknown;
 		let delivery: IdleDelivery | undefined;
 		let promptChangeNotice: AgentMessage | undefined;
+		let preparation: QueuedMessagePreparation | undefined;
+		let committed = false;
 		// A pooled-turn yield transition (item-set mutation + prompt rebuild) may be
 		// in flight when the wake lands. Starting the turn on the stale prompt would
 		// advertise one yield schema while the runtime enforces the other, so join
 		// the transition before building the turn from a consistent contract.
 		void this.whenWorkPoolYieldSettled()
-			// The wake turn runs no before_agent_start preparation: prepare a held prompt change for its start below.
+			// The wake's preparation builds no system prompt, so it prepares no held prompt change: prepare one for
+			// its start below.
 			.then(() => this.#tools.preparePromptChangeNotice())
+			// The wake turn applies the extensions' system prompt, as every run start does. It is prepared on the
+			// settled prompt and committed with the dispatch below.
 			.then(async () => {
-				// The records left the queues before the wait above, so a transition that committed meanwhile did not
+				try {
+					preparation = await this.#prepareWakeStart(records[0]!);
+				} catch (error) {
+					if (!this.#isDisposed && !(await this.#sessionGenerationChanged(sessionGeneration))) {
+						this.#recordWithoutTurn(records);
+					}
+					throw error;
+				}
+			})
+			.then(async () => {
+				// The records left the queues before the waits above, so a transition that committed meanwhile did not
 				// drop them, nor did a dispose.
 				if (
 					this.#sessionGeneration !== sessionGeneration &&
@@ -3309,6 +3331,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					logger.debug("IRC wake turn deferred behind the running turn");
 					return;
 				}
+				// No await separates the commit from the dispatch. An abort, a dispose or a transcript change since the
+				// preparation cancels it: the records stay in the transcript without a turn.
+				if (preparation?.commit() === undefined) {
+					releaseOpeners?.();
+					if (this.#isDisposed) {
+						this.#discardIrcRecords(records, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
+					} else if (await this.#sessionGenerationChanged(sessionGeneration)) {
+						this.#discardIrcRecords(records, new Error(RECORDS_LEFT_WITH_SESSION));
+					} else {
+						this.#recordWithoutTurn(records);
+					}
+					return;
+				}
+				committed = true;
 				observation = this.#startTurnObservation(records);
 				// The observer is an outside callback and can end the session before the turn is claimed.
 				if (this.#isDisposed) {
@@ -3359,6 +3395,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					turnError ??= error;
 					logger.warn("IRC wake turn recovery failed", { error: String(error) });
 				}
+				// The wake's before_agent_start override lives only for its turn.
+				if (committed) this.#endRunPreparation();
 				if (parkedFollowUps.length > 0) {
 					const outlivedSession = await this.#sessionGenerationChanged(sessionGeneration);
 					const restored = this.#releaseHeldQueuedMessages(parkedFollowUps);
@@ -4239,6 +4277,40 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#discardIrcRecords(messages, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
 					return;
 				}
+				// The turn applies the extensions' system prompt, as every run start does.
+				const sessionGeneration = this.#sessionGeneration;
+				let preparation: QueuedMessagePreparation;
+				try {
+					preparation = await this.#prepareWakeStart(first);
+				} catch (error) {
+					if (!this.#isDisposed && !(await this.#sessionGenerationChanged(sessionGeneration))) {
+						this.#recordWithoutTurn(messages);
+					}
+					throw error;
+				}
+				if (this.#isDisposed) {
+					this.#discardIrcRecords(messages, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
+					return;
+				}
+				if (
+					this.#sessionGeneration !== sessionGeneration &&
+					(await this.#sessionGenerationChanged(sessionGeneration))
+				) {
+					this.#discardIrcRecords(messages, new Error(RECORDS_LEFT_WITH_SESSION));
+					return;
+				}
+				// A run that started during the preparation keeps its own and takes the deliveries as asides, as an IRC
+				// wake's records go to a running turn.
+				if (this.agent.state.isStreaming) {
+					this.#irc.queueAside(messages);
+					return;
+				}
+				// No await separates the commit from the dispatch. An abort or a transcript change since the preparation
+				// cancels it: the deliveries stay in the transcript without a turn.
+				if (preparation.commit() === undefined) {
+					this.#recordWithoutTurn(messages);
+					return;
+				}
 				const observation =
 					this.#ircWakeTurnObserver && !this.#openTurnObservation
 						? this.#startTurnObservation(messages)
@@ -4261,6 +4333,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (promptChangeNotice) this.#tools.returnPromptChangeNotice([promptChangeNotice]);
 					throw error;
 				} finally {
+					// The turn's before_agent_start override lives only for this turn.
+					this.#endRunPreparation();
 					this.#endInFlight(inFlightEpoch);
 					// The delivery receipt settles when injectIdle returns; waiting for
 					// owned deliveries here would wait on this very flush.
@@ -8467,12 +8541,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return { status: "skipped", reason: "session-unavailable" };
 			}
 			for (;;) {
+				// A continuation whose turn ended starts a run of its own, which applies the extensions' system prompt
+				// as every run start does. A queued batch it takes prepares itself ({@link #prepareQueuedUserMessages}).
+				const governed = this.#runStartPrepared || this.agent.state.isStreaming;
+				const tail = this.agent.state.messages.at(-1);
+				const wake =
+					governed || !tail || this.agent.hasQueuedMessages()
+						? undefined
+						: await prepared(this.#prepareWakeStart(tail, "direct", signal), undefined);
+				if (signal.aborted || this.#isDisposed || this.#abortInProgress) {
+					return { status: "skipped", reason: "session-unavailable" };
+				}
+				let busy = false;
 				try {
 					// While a user interrupt suppresses auto-resume, only a queued steer or a tagged follow-up
 					// authorizes this drain, and it must still be there when the drain claims the agent: a
 					// withdrawal can remove it in between.
 					const suppressedDrain =
 						request.options.source === "queued-message-drain" && this.#advisors.autoResumeSuppressed;
+					// No await separates the commit from the claim below; an abort or a transcript change cancels it. A run
+					// that started during the preparation keeps its own: the claim below waits for it and prepares again.
+					if (wake && !this.agent.state.isStreaming && wake.commit() === undefined) {
+						return { status: "skipped", reason: "stale-generation" };
+					}
 					if (!suppressedDrain && !this.agent.state.isStreaming) onStart?.();
 					// The turn's observer is an outside callback and can end the session.
 					if (this.#isDisposed) return { status: "skipped", reason: "session-unavailable" };
@@ -8495,7 +8586,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					);
 					return { status: "completed", started };
 				} catch (error) {
-					if (!(error instanceof AgentBusyError)) throw error;
+					busy = error instanceof AgentBusyError;
+					if (!busy) throw error;
 
 					// A local scheduling overlap is not a failed continuation. Let the
 					// active run and its async agent_end routing settle, then revalidate
@@ -8515,6 +8607,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (request.options.shouldContinue && !request.options.shouldContinue()) {
 						return { status: "skipped", reason: "should-continue-false" };
 					}
+				} finally {
+					// A run this continuation started without a governing turn ends its own preparation.
+					if (!governed && !busy) this.#endRunPreparation();
 				}
 			}
 		} catch (error) {
@@ -11228,6 +11323,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#beforeSessionSwitchListeners.clear();
 		this.#sessionChangeCallbacks.clear();
 		this.#promptSetupAbortController?.abort();
+		for (const controller of this.#wakeSetupAbortControllers) controller.abort();
 		this.#secrets.dispose();
 
 		// Event handlers can reopen the append writer while they persist their
@@ -14640,8 +14736,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const userMessages = messages.filter(isUserAuthoredQueuedMessage);
 		const first = userMessages[0];
 		if (!first) {
+			// A batch of agent messages keeps the preparation of the run it joins; one that starts a run prepares a wake.
+			const head = messages[0];
+			const wake = head && !this.#runStartPrepared ? this.#prepareWakeStart(head, "queued", signal) : undefined;
 			const due = this.#pendingPlanApproval() !== undefined || this.#tools.promptChangeNoticeMayBeDue;
-			return due ? this.#withDeliveryNotices(messages) : undefined;
+			return due ? this.#withDeliveryNotices(messages, wake, false) : wake;
 		}
 		const text: string[] = [];
 		const images: ImageContent[] = [];
@@ -14671,14 +14770,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Brings the approved plan that no request carried yet with a delivered queued batch (`batch`), and tells a held
 	 * prompt change after it, whoever queued the batch: a person's batch prepared the notice with its turn's
-	 * preparation (`pending`); a batch an agent or an extension queued prepares it here.
+	 * preparation (`pending`); a batch an agent or an extension queued prepares it here, also when a wake's preparation
+	 * (`pending`, which builds no system prompt) starts its run: such a caller passes `noticePrepared` false.
 	 */
 	async #withDeliveryNotices(
 		batch: readonly AgentMessage[],
 		pending?: Promise<QueuedMessagePreparation>,
+		noticePrepared = pending !== undefined,
 	): Promise<QueuedMessagePreparation> {
 		const preparation = pending ? await pending : undefined;
-		if (!pending) await this.#tools.preparePromptChangeNotice();
+		if (!noticePrepared) await this.#tools.preparePromptChangeNotice();
 		const plan = this.#pendingPlanApproval() && (await this.#buildQueuedPlanReference());
 		return {
 			commit: () => {
@@ -14818,6 +14919,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * `origin` decides the disposal contract: a direct prompt's preparation that begins once {@link beginDispose} has
 	 * run may still commit, while one already under way when the dispose begins, and any queued turn, commits nothing
 	 * on a disposed session. None commits once the dispose has ended the session's turns ({@link #disposeEndedTurns}).
+	 * `reason: "wake"` prepares a run that a message starts, not a prompt ({@link #prepareWakeStart}): it builds no
+	 * memory recall, gives the handlers an empty `prompt`, and applies their system prompt without their messages.
 	 */
 	async #prepareAgentStart(
 		message: AgentMessage,
@@ -14826,6 +14929,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		generation: number,
 		signal: AbortSignal | undefined,
 		origin: "direct" | "queued",
+		reason: "prompt" | "wake" = "prompt",
 	): Promise<QueuedMessagePreparation & { toolCommandDelivery: ToolCommandPromptDelivery; rollback(): void }> {
 		const sessionGeneration = this.#sessionGeneration;
 		const alreadyDisposing = this.#isDisposed && origin === "direct";
@@ -14863,10 +14967,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			laps.lap("memoryMs");
 			if (!isCurrent()) return cancelled;
 			const sourceBase = this.#tools.baseSystemPrompt;
-			const basePreparation = await this.#tools.buildSystemPromptForAgentStart(recallText, isCurrent, signal);
+			const basePreparation: Awaited<ReturnType<SessionTools["buildSystemPromptForAgentStart"]>> =
+				reason === "wake"
+					? { systemPrompt: sourceBase }
+					: await this.#tools.buildSystemPromptForAgentStart(recallText, isCurrent, signal);
 			laps.lap("systemPromptMs");
 			if (!isCurrent()) return cancelled;
-			const result = await this.#extensionRunner?.emitBeforeAgentStart(prompt, images, basePreparation.systemPrompt);
+			const result = await this.#extensionRunner?.emitBeforeAgentStart(
+				prompt,
+				images,
+				basePreparation.systemPrompt,
+				reason,
+			);
 			laps.lap("hooksMs");
 			if (!isCurrent()) return cancelled;
 			// Overrides are opaque replacements, not string patches. Re-run only policy preparation
@@ -14896,7 +15008,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 			}
 			const attribution = "attribution" in message ? message.attribution : undefined;
-			for (const payload of result?.messages ?? []) {
+			for (const payload of reason === "prompt" ? (result?.messages ?? []) : []) {
 				const normalized = normalizeCustomMessagePayload(payload);
 				const explicitAttribution =
 					payload !== null &&
@@ -14927,6 +15039,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// No await may separate ownership validation from publishing memory and policy.
 					if (!isCurrent() || !overrideIsCurrent()) return undefined;
 					if (basePreparation.commit?.() === false) return undefined;
+					this.#runStartPrepared = true;
 					this.#noteTurnSystemPromptOverride(result?.systemPrompt);
 					if (result?.systemPrompt !== undefined) {
 						this.#tools.setTurnSystemPromptOverride(result.systemPrompt, basePreparation.systemPrompt);
@@ -14991,8 +15104,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		generation: number,
 		signal: AbortSignal,
 		onSystemPrompt: (undo: () => void) => void,
+		reason: "prompt" | "wake" = "prompt",
 	): Promise<PreparedRunStart | undefined> {
-		const prepare = () => this.#prepareAgentStart(message, prompt, images, generation, signal, "direct");
+		const prepare = () => this.#prepareAgentStart(message, prompt, images, generation, signal, "direct", reason);
 		let preparation = await prepare();
 		if (!(await this.#admitRun(signal))) return undefined;
 		const commit = () => this.#tools.commitTurnSystemPrompt(() => preparation.commit(), onSystemPrompt);
@@ -15010,6 +15124,42 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			throw error;
 		}
 		return { messages, toolCommandDelivery: preparation.toolCommandDelivery, rollback: preparation.rollback };
+	}
+
+	/**
+	 * Prepares a run that a message starts, not a prompt: an agent-attributed message that triggers a turn, an IRC
+	 * wake, a background result, a batch of agent messages that starts a run, or a continuation after its turn ended.
+	 * Every run start asks before_agent_start (`reason: "wake"`), so the extensions' system prompt governs such a run
+	 * as it governs a prompt's. Commit it synchronously with the dispatch. Without `signal`, abort and dispose cancel it.
+	 */
+	async #prepareWakeStart(
+		message: AgentMessage,
+		origin: "direct" | "queued" = "direct",
+		signal?: AbortSignal,
+	): Promise<QueuedMessagePreparation> {
+		if (signal)
+			return this.#prepareAgentStart(message, "", undefined, this.#promptGeneration, signal, origin, "wake");
+		const setup = new AbortController();
+		this.#wakeSetupAbortControllers.add(setup);
+		try {
+			return await this.#prepareAgentStart(
+				message,
+				"",
+				undefined,
+				this.#promptGeneration,
+				setup.signal,
+				origin,
+				"wake",
+			);
+		} finally {
+			this.#wakeSetupAbortControllers.delete(setup);
+		}
+	}
+
+	/** The run's before_agent_start preparation ends with the run: its override lives only for this run. */
+	#endRunPreparation(): void {
+		this.#tools.clearTurnSystemPromptOverride();
+		this.#runStartPrepared = false;
 	}
 
 	/** The usage check of a run about to start. */
@@ -15518,7 +15668,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (nextTurnTake) this.#endNextTurnTake(nextTurnTake);
 			this.#runOpeners.delete(message);
 			// The per-turn before_agent_start override lives only for this turn.
-			this.#tools.clearTurnSystemPromptOverride();
+			this.#endRunPreparation();
 			this.#usagePreflightReadyForNextModelCall = false;
 			// Client ownership is released by #prompt's bracket, which settles
 			// after this frame returns; its wake re-checks parked steers
@@ -16790,7 +16940,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#resetPromptMaintenanceState();
 			}
 			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
-			const wake = await this.#prepareUserAuthoredWake(message, setupAbort.signal, sessionGeneration, undo => {
+			const wake = await this.#prepareMessageWake(message, setupAbort.signal, sessionGeneration, undo => {
 				returnSystemPrompt = undo;
 			});
 			prepared = wake?.messages;
@@ -16828,7 +16978,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A notice the preparation took for a turn that did not start goes to the next turn start or step.
 			if (prepared && (!claimed || turnError !== undefined)) this.#tools.returnPromptChangeNotice(prepared);
 			// The per-turn before_agent_start override lives only for this turn.
-			this.#tools.clearTurnSystemPromptOverride();
+			this.#endRunPreparation();
 			this.#usagePreflightReadyForNextModelCall = false;
 			this.#recovery.setAcceptTerminalEmptyStop(false);
 			this.#endInFlight(inFlightEpoch);
@@ -16856,36 +17006,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * A user-authored message starts user work, so it gets the same before_agent_start preparation as a
-	 * prompt; agent-attributed wakes go out unprepared, matching queued delivery. Both pass the usage check
-	 * ({@link #admitRun}). Returns the messages
-	 * to send with the preparation's give-back, or undefined when preparation was cancelled: a user-authored message
-	 * is then kept in the transcript without a turn (dropped only when the session it belonged to is gone).
+	 * A message that triggers a turn starts a run, so it gets before_agent_start preparation as a prompt does: a
+	 * user-authored message starts user work and is prepared as a prompt; an agent-attributed wake is prepared as a
+	 * wake ({@link #prepareWakeStart}). Both pass the usage check ({@link #admitRun}). Returns the messages to send
+	 * with the preparation's give-back, or undefined when preparation was cancelled: the message is then kept in the
+	 * transcript without a turn (dropped only when the session it belonged to is gone).
 	 */
-	async #prepareUserAuthoredWake(
+	async #prepareMessageWake(
 		message: CustomMessage,
 		signal: AbortSignal,
 		sessionGeneration: number,
 		onSystemPrompt: (undo: () => void) => void,
 	): Promise<{ messages: AgentMessage[]; rollback?: () => void } | undefined> {
-		if (!isUserAuthoredQueuedMessage(message)) {
-			return (await this.#admitRun(signal))
-				? { messages: await this.#leadWithPromptChangeNotice([message]) }
-				: undefined;
-		}
+		const userAuthored = isUserAuthoredQueuedMessage(message);
 		const images =
-			typeof message.content === "string"
+			!userAuthored || typeof message.content === "string"
 				? []
 				: message.content.filter((part): part is ImageContent => part.type === "image");
 		let prepared: PreparedRunStart | undefined;
 		try {
 			prepared = await this.#prepareAdmittedStart(
 				message,
-				this.#getCustomMessageTextContent(message),
+				userAuthored ? this.#getCustomMessageTextContent(message) : "",
 				images.length > 0 ? images : undefined,
 				this.#promptGeneration,
 				signal,
 				onSystemPrompt,
+				userAuthored ? "prompt" : "wake",
 			);
 		} catch (error) {
 			if (!(await this.#sessionGenerationChanged(sessionGeneration))) this.#recordWithoutTurn([message]);
@@ -16897,17 +17044,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!(await this.#sessionGenerationChanged(sessionGeneration))) this.#recordWithoutTurn([message]);
 			return undefined;
 		}
+		const messages = [message, ...prepared.messages];
+		// A wake's preparation builds no system prompt, so it prepared no held prompt change.
+		if (!userAuthored) return { messages: await this.#leadWithPromptChangeNotice(messages), rollback: prepared.rollback };
 		const notice = this.#tools.takePromptChangeNotice();
-		return {
-			messages: notice ? [notice, message, ...prepared.messages] : [message, ...prepared.messages],
-			rollback: prepared.rollback,
-		};
+		return { messages: notice ? [notice, ...messages] : messages, rollback: prepared.rollback };
 	}
 
 	/**
-	 * Prepares the notice of a held prompt change for a turn that runs no before_agent_start preparation, takes it,
-	 * and puts it ahead of `messages`, as a prompt's turn has it. Call it once the turn is admitted: a caller whose
-	 * turn then does not start gives the notice back ({@link SessionTools.returnPromptChangeNotice}).
+	 * Prepares the notice of a held prompt change for a turn whose preparation builds no system prompt (none, or a
+	 * wake's: {@link #prepareWakeStart}), takes it, and puts it ahead of `messages`, as a prompt's turn has it. Call it
+	 * once the turn is admitted: a caller whose turn then does not start gives the notice back
+	 * ({@link SessionTools.returnPromptChangeNotice}).
 	 */
 	async #leadWithPromptChangeNotice(messages: AgentMessage[]): Promise<AgentMessage[]> {
 		await this.#tools.preparePromptChangeNotice();
@@ -18889,6 +19037,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Cancel any awaited pre-dispatch setup (e.g. Hindsight auto-recall) so the
 			// admitted submission unwinds now instead of at the recall timeout (#12668).
 			this.#promptSetupAbortController?.abort(options?.reason);
+			for (const controller of this.#wakeSetupAbortControllers) controller.abort(options?.reason);
 			this.#scheduledHiddenNextTurnGeneration = undefined;
 			let manualCompactionCleanup: Promise<void> | undefined;
 			if (options?.preserveCompaction) {
