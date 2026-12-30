@@ -140,13 +140,22 @@ export interface BashPtyOptions {
 }
 
 /**
- * Heads the output when the embedded shell dropped part of it: the command
- * finished before its timeout, but past the timeout nothing took its output
- * for 2 s (5 s on Windows), so the shell stopped delivering it
- * (`ShellRunResult.outputDropped`). The exit code is still the command's.
+ * Heads the output when the native shell or PTY dropped part of it
+ * (`outputDropped`): its consumer stopped taking output, a stopped run was
+ * dropped before its output was read, or the bridge to JavaScript gave up on
+ * a callback. The exit code, when there is one, is still the command's.
  */
 export const OUTPUT_DROPPED_NOTICE =
-	"Output incomplete: the command finished before its timeout, but delivery of its output stalled after the timeout and the rest was dropped";
+	"Output incomplete: delivery of the command's output stalled and the rest was dropped";
+
+/** Joins a stopped command's notice when the native run also dropped part of its output. */
+const STOPPED_OUTPUT_DROPPED = "output delivery stalled and part of the output was dropped";
+
+/** The notice that heads a command's output, with the dropped-output note when `outputDropped`. */
+export function withDroppedNote(notice: string | undefined, outputDropped: boolean | undefined): string | undefined {
+	if (!outputDropped) return notice;
+	return notice ? `${notice}; ${STOPPED_OUTPUT_DROPPED}` : OUTPUT_DROPPED_NOTICE;
+}
 
 /** A command's captured output (the sink's summary, column-cap and middle-elision fields included) and how it ended. */
 export interface BashResult extends OutputSummary {
@@ -695,9 +704,12 @@ async function executeUserShellPty(run: {
 			cancelled: true,
 			timedOut: true,
 			...(await run.dump(
-				run.timeoutMs !== undefined
-					? `Command timed out after ${Math.round(run.timeoutMs / 1000)} seconds`
-					: "Command timed out",
+				withDroppedNote(
+					run.timeoutMs !== undefined
+						? `Command timed out after ${Math.round(run.timeoutMs / 1000)} seconds`
+						: "Command timed out",
+					result.outputDropped,
+				),
 			)),
 		};
 	}
@@ -705,13 +717,13 @@ async function executeUserShellPty(run: {
 		return {
 			exitCode: undefined,
 			cancelled: true,
-			...(await run.dump("Command cancelled")),
+			...(await run.dump(withDroppedNote("Command cancelled", result.outputDropped))),
 		};
 	}
 	return {
 		exitCode: result.exitCode,
 		cancelled: false,
-		...(await run.dump()),
+		...(await run.dump(withDroppedNote(undefined, result.outputDropped))),
 	};
 }
 
@@ -1001,7 +1013,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				cancelled: true,
 				timedOut: true,
 				...settleTrace(),
-				...(await dump(annotation)),
+				...(await dump(withDroppedNote(annotation, winner.result.outputDropped))),
 			};
 		}
 
@@ -1011,7 +1023,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				exitCode: undefined,
 				cancelled: true,
 				...settleTrace(),
-				...(await dump("Command cancelled")),
+				...(await dump(withDroppedNote("Command cancelled", winner.result.outputDropped))),
 			};
 		}
 
@@ -1055,7 +1067,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			workingDir: winner.result.workingDir,
 			...(minimizedMeta ? { minimized: minimizedMeta } : {}),
 			...settleTrace(),
-			...(await dump(winner.result.outputDropped ? OUTPUT_DROPPED_NOTICE : undefined)),
+			...(await dump(withDroppedNote(undefined, winner.result.outputDropped))),
 		};
 	} catch (err) {
 		resetSession = true;

@@ -740,6 +740,7 @@ export async function runClaudeMessagesCapture(args: ClaudeTraceCommandArgs = {}
 		TERM: "xterm-256color",
 	};
 	let ptyOutput = "";
+	let ptyOutputDropped = false;
 	const runPromise = session.start(
 		{
 			command,
@@ -757,7 +758,7 @@ export async function runClaudeMessagesCapture(args: ClaudeTraceCommandArgs = {}
 		},
 	);
 	try {
-		const outputSuffix = () => (ptyOutput.trim() ? `\n\nClaude output:\n${ptyOutput}` : "");
+		const outputSuffix = () => claudeOutputSuffix(ptyOutput, ptyOutputDropped);
 		void (async () => {
 			await Bun.sleep(args.inputDelayMs ?? DEFAULT_INPUT_DELAY_MS);
 			try {
@@ -771,7 +772,10 @@ export async function runClaudeMessagesCapture(args: ClaudeTraceCommandArgs = {}
 			error => ({ kind: "capture-error" as const, error }),
 		);
 		const ptyRace = runPromise.then(
-			() => ({ kind: "pty-exit" as const }),
+			result => {
+				ptyOutputDropped = result.outputDropped === true;
+				return { kind: "pty-exit" as const };
+			},
 			error => ({ kind: "pty-error" as const, error }),
 		);
 		const first = await Promise.race([captureRace, ptyRace]);
@@ -797,6 +801,12 @@ export async function runClaudeMessagesCapture(args: ClaudeTraceCommandArgs = {}
 		terminal.dispose();
 		await proxy.stop();
 	}
+}
+
+/** The Claude PTY output a capture failure ends with, marked when the PTY dropped part of it. */
+export function claudeOutputSuffix(ptyOutput: string, outputDropped: boolean): string {
+	const dropped = outputDropped ? "\n[omp: part of the PTY output was dropped]" : "";
+	return ptyOutput.trim() || dropped ? `\n\nClaude output:\n${ptyOutput}${dropped}` : "";
 }
 
 export async function runClaudeTraceCommand(args: ClaudeTraceCommandArgs = {}): Promise<void> {

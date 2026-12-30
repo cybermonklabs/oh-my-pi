@@ -1015,6 +1015,128 @@ exit 64
 		expect(result.output).toContain("first");
 	});
 
+	/** What a stopped command's notice adds when the native run dropped part of its output. */
+	const STOPPED_DROPPED = "output delivery stalled and part of the output was dropped";
+
+	it("says a timed-out command's output was dropped when the native shell dropped part of it", async () => {
+		// A run stopped by its deadline whose output did not all reach on_chunk (pi-shell's
+		// run_deadline rows): the timeout notice must not hide the drop.
+		vi.spyOn(piNatives.Shell.prototype, "run").mockImplementation((_options, onChunk) => {
+			onChunk?.(null, "first\n");
+			return Promise.resolve({ exitCode: undefined, cancelled: true, timedOut: true, outputDropped: true });
+		});
+
+		const result = await executeBash("printf 'first\\n'; sleep 10", {
+			cwd: tempDir,
+			timeout: 5000,
+			sessionKey: "timed-out-output-dropped",
+		});
+
+		expect(result).toMatchObject({ exitCode: undefined, cancelled: true, timedOut: true });
+		expect(result.output.split("\n")[0]).toBe(`[Command timed out after 5 seconds; ${STOPPED_DROPPED}]`);
+		expect(result.output).toContain("first");
+	});
+
+	it("says a cancelled command's output was dropped when the native shell dropped part of it", async () => {
+		vi.spyOn(piNatives.Shell.prototype, "run").mockImplementation((_options, onChunk) => {
+			onChunk?.(null, "first\n");
+			return Promise.resolve({ exitCode: undefined, cancelled: true, timedOut: false, outputDropped: true });
+		});
+
+		const result = await executeBash("printf 'first\\n'; sleep 10", {
+			cwd: tempDir,
+			timeout: 5000,
+			sessionKey: "cancelled-output-dropped",
+		});
+
+		expect(result).toMatchObject({ exitCode: undefined, cancelled: true });
+		expect(result.output.split("\n")[0]).toBe(`[Command cancelled; ${STOPPED_DROPPED}]`);
+	});
+
+	it("keeps a timed-out command's notice alone when the native shell dropped nothing", async () => {
+		// The control for the two rows above: the same native result without the flag.
+		vi.spyOn(piNatives.Shell.prototype, "run").mockImplementation((_options, onChunk) => {
+			onChunk?.(null, "first\n");
+			return Promise.resolve({ exitCode: undefined, cancelled: true, timedOut: true });
+		});
+
+		const result = await executeBash("printf 'first\\n'; sleep 10", {
+			cwd: tempDir,
+			timeout: 5000,
+			sessionKey: "timed-out-output-whole",
+		});
+
+		expect(result.output.split("\n")[0]).toBe("[Command timed out after 5 seconds]");
+	});
+
+	describe("on the user-shell PTY", () => {
+		const savedNoPty = Bun.env.PI_NO_PTY;
+
+		beforeEach(() => {
+			// The PTY run is a stub here, so the path is taken wherever PI_NO_PTY is set.
+			delete Bun.env.PI_NO_PTY;
+			const zsh = path.join(tempDir, "zsh");
+			fs.writeFileSync(zsh, "");
+			cfgShellPath.set(Settings.instance, zsh);
+			vi.spyOn(Settings.prototype, "getShellConfig").mockReturnValue({
+				shell: zsh,
+				args: ["-l", "-c"],
+				env: { PATH: Bun.env.PATH ?? "", HOME: tempDir },
+				prefix: undefined,
+			});
+		});
+
+		afterEach(() => {
+			if (savedNoPty === undefined) delete Bun.env.PI_NO_PTY;
+			else Bun.env.PI_NO_PTY = savedNoPty;
+		});
+
+		function stubPtyRun(result: piNatives.PtyRunResult) {
+			return vi.spyOn(piNatives.PtySession.prototype, "startArgv").mockImplementation((_options, onChunk) => {
+				onChunk?.(null, "first\r\n");
+				return Promise.resolve(result);
+			});
+		}
+
+		const ptyOptions = (sessionKey: string) => ({
+			cwd: tempDir,
+			timeout: 5000,
+			sessionKey,
+			useUserShell: true,
+			pty: { cols: 80, rows: 24, onChunk: () => {} },
+		});
+
+		it("heads a finished command's output with the notice when the PTY dropped part of it", async () => {
+			const startArgv = stubPtyRun({ exitCode: 0, cancelled: false, timedOut: false, outputDropped: true });
+			const result = await executeBash("printf 'first\\n'", ptyOptions("pty-output-dropped"));
+			expect(startArgv).toHaveBeenCalled();
+			expect(result).toMatchObject({ exitCode: 0, cancelled: false });
+			expect(result.output.split("\n")[0]).toBe(`[${OUTPUT_DROPPED_NOTICE}]`);
+			expect(result.output).toContain("first");
+		});
+
+		it("says a timed-out command's output was dropped when the PTY dropped part of it", async () => {
+			stubPtyRun({ exitCode: undefined, cancelled: true, timedOut: true, outputDropped: true });
+			const result = await executeBash("printf 'first\\n'", ptyOptions("pty-timed-out-dropped"));
+			expect(result).toMatchObject({ cancelled: true, timedOut: true });
+			expect(result.output.split("\n")[0]).toBe(`[Command timed out after 5 seconds; ${STOPPED_DROPPED}]`);
+		});
+
+		it("says a cancelled command's output was dropped when the PTY dropped part of it", async () => {
+			stubPtyRun({ exitCode: undefined, cancelled: true, timedOut: false, outputDropped: true });
+			const result = await executeBash("printf 'first\\n'", ptyOptions("pty-cancelled-dropped"));
+			expect(result.output.split("\n")[0]).toBe(`[Command cancelled; ${STOPPED_DROPPED}]`);
+		});
+
+		it("adds no notice when the PTY dropped nothing", async () => {
+			// The control for the PTY rows above.
+			const startArgv = stubPtyRun({ exitCode: 0, cancelled: false, timedOut: false });
+			const result = await executeBash("printf 'first\\n'", ptyOptions("pty-output-whole"));
+			expect(startArgv).toHaveBeenCalled();
+			expect(result.output.split("\n")[0]).toBe("first");
+		});
+	});
+
 	it("restores persistent sessions after native abort cleanup settles", async () => {
 		if (process.platform === "win32") {
 			return;

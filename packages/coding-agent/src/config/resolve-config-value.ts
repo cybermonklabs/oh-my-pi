@@ -131,7 +131,8 @@ export async function runShellCommand(
 			const result = await executeShell({ command, cwd, timeoutMs }, (err, chunk) => {
 				if (!err) output += chunk;
 			});
-			if (result.timedOut || result.exitCode !== 0) return undefined;
+			// Part of the value may be missing when the shell dropped output.
+			if (result.timedOut || result.exitCode !== 0 || result.outputDropped) return undefined;
 			const trimmed = output.trim();
 			return trimmed.length > 0 ? trimmed : undefined;
 		}

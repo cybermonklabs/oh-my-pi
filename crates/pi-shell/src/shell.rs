@@ -207,10 +207,13 @@ pub struct ShellRunResult {
 	pub timed_out:      bool,
 	pub minimized:      Option<MinimizerResult>,
 	pub working_dir:    Option<String>,
-	/// Output the command wrote was dropped: past the run's deadline, the
-	/// consumer of its output took no chunk for `DRAIN_STALL` (2 s, 5 s on
-	/// Windows), and what it had not taken was dropped. The exit status is
-	/// still the command's.
+	/// Output the command wrote did not all reach its consumer. Either past
+	/// the run's deadline the consumer took no chunk for `DRAIN_STALL` (2 s,
+	/// 5 s on Windows) and what it had not taken was dropped, or a stopped
+	/// run did not wind down within `CANCEL_RUN_GRACE` and was dropped before
+	/// the drain of its output ended. A run that went on after the drop keeps
+	/// the command's exit status; one that then timed out (a chain whose next
+	/// segment the deadline kept from starting) or was cancelled says so too.
 	#[serde(default)]
 	pub output_dropped: bool,
 }
@@ -493,15 +496,19 @@ impl CommandResult {
 	}
 }
 
-/// The result of a run cancelled by `reason`.
-const fn cancelled_result(reason: AbortReason) -> ShellRunResult {
+/// The result of a run stopped by `reason`. It still says that output was
+/// dropped (`output_dropped`) when a drain stalled past the deadline before
+/// the run stopped (`dropped`), or when the run did not wind down within
+/// `CANCEL_RUN_GRACE` and was dropped before the drain of its output ended
+/// (`abandoned`).
+const fn stopped_result(reason: AbortReason, dropped: bool, abandoned: bool) -> ShellRunResult {
 	ShellRunResult {
 		exit_code:      None,
 		cancelled:      matches!(reason, AbortReason::Signal),
 		timed_out:      matches!(reason, AbortReason::Timeout),
 		minimized:      None,
 		working_dir:    None,
-		output_dropped: false,
+		output_dropped: dropped || abandoned,
 	}
 }
 
@@ -554,6 +561,11 @@ impl RunDeadline {
 		let phase = self.phase.swap(Self::PAST, Ordering::SeqCst);
 		self.past.cancel();
 		phase != Self::DRAINING
+	}
+
+	/// Whether a drain stalled past the deadline and its output was dropped.
+	fn output_dropped(&self) -> bool {
+		self.dropped.load(Ordering::SeqCst)
 	}
 }
 
@@ -614,18 +626,27 @@ async fn drain_readers<F: Future>(
 /// What a run task gave: its value, or the reason tokio could not join it.
 type Joined<T> = std::result::Result<T, tokio::task::JoinError>;
 
+/// A run that [`await_run`] stopped: its result, and the run's own result
+/// when it wound down within the grace (`None`: dropped).
+struct Stopped<T> {
+	result: ShellRunResult,
+	ended:  Option<Joined<T>>,
+}
+
 /// Waits for the run `task` under `ct`. A deadline that finds the command
 /// ended lets the run go on ([`RunDeadline`]), and only an abort still stops
 /// it. A stopped run is given `CANCEL_RUN_GRACE` after `cancel`, then
-/// dropped (its command killed with `KILL`). `Err` is the reason the run was
-/// stopped, with the run's own result when it wound down within the grace
-/// (`None`: dropped): a caller keeps a session only that run left usable.
+/// dropped (its command killed with `KILL`). `Err` is the stopped run
+/// ([`Stopped`], boxed: a result is large): a caller keeps a session only
+/// that run left usable. Its result says that output was dropped when a
+/// drain stalled past the deadline first, and when the run was dropped
+/// before its drain ended.
 async fn await_run<T>(
 	task: &mut tokio::task::JoinHandle<T>,
 	ct: &CancelToken,
 	deadline: &RunDeadline,
 	cancel: &CancellationToken,
-) -> std::result::Result<Joined<T>, (AbortReason, Option<Joined<T>>)> {
+) -> std::result::Result<Joined<T>, Box<Stopped<T>>> {
 	let mut reason = tokio::select! {
 		res = &mut *task => return Ok(res),
 		reason = ct.wait() => reason,
@@ -642,19 +663,21 @@ async fn await_run<T>(
 		task.abort();
 		let _ = (&mut *task).await;
 	}
-	Err((reason, ended))
+	let result = stopped_result(reason, deadline.output_dropped(), ended.is_none());
+	Err(Box::new(Stopped { result, ended }))
 }
 
 /// A finished run's result: a run whose deadline kept its next command from
-/// starting timed out; one whose drain stalled past it reports the dropped
-/// output.
+/// starting timed out; either way, one whose drain stalled past the
+/// deadline reports the dropped output.
 fn run_result(res: Result<CommandResult>, deadline: &RunDeadline) -> Result<ShellRunResult> {
 	match res {
-		Err(err) if err.is::<DeadlinePassed>() => Ok(cancelled_result(AbortReason::Timeout)),
-		res => Ok(ShellRunResult {
-			output_dropped: deadline.dropped.load(Ordering::SeqCst),
-			..res?.into_run_result()
-		}),
+		Err(err) if err.is::<DeadlinePassed>() => {
+			Ok(stopped_result(AbortReason::Timeout, deadline.output_dropped(), false))
+		},
+		res => {
+			Ok(ShellRunResult { output_dropped: deadline.output_dropped(), ..res?.into_run_result() })
+		},
 	}
 }
 
@@ -693,7 +716,8 @@ async fn run_shell_session(
 
 	let res = match await_run(&mut run_task, ct, &deadline, &tokio_cancel).await {
 		Ok(res) => res,
-		Err((reason, ended)) => {
+		Err(stopped) => {
+			let Stopped { result, ended } = *stopped;
 			abort_state.clear().await;
 			// A run that wound down by itself leaves the session usable, with
 			// the background jobs earlier commands left running (a cancel
@@ -707,7 +731,7 @@ async fn run_shell_session(
 				*guard = None;
 				*active.lock() = None;
 			}
-			return Ok(cancelled_result(reason));
+			return Ok(result);
 		},
 	};
 	let res =
@@ -744,7 +768,7 @@ async fn run_shell_oneshot(
 
 	let joined = match await_run(&mut task, &ct, &deadline, &tokio_cancel).await {
 		Ok(result) => result,
-		Err((reason, _)) => return Ok(cancelled_result(reason)),
+		Err(stopped) => return Ok(stopped.result),
 	};
 
 	let res =
@@ -771,7 +795,7 @@ async fn run_shell_oneshot_streams(
 
 	let joined = match await_run(&mut task, &ct, &deadline, &tokio_cancel).await {
 		Ok(result) => result,
-		Err((reason, _)) => return Ok(cancelled_result(reason)),
+		Err(stopped) => return Ok(stopped.result),
 	};
 
 	let res =

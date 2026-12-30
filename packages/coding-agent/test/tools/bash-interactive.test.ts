@@ -182,4 +182,37 @@ describe("runInteractiveBashPty", () => {
 			expect((await runInShell("#!/bin/sh\nexit 127\n")).outcome).toBe("ran: 127");
 		},
 	);
+
+	/** A pty call whose PTY run is a stub that writes `first` and ends with `result`; the call's output. */
+	async function stubbedRun(result: {
+		exitCode: number;
+		cancelled: boolean;
+		timedOut: boolean;
+		outputDropped?: boolean;
+	}) {
+		const startArgv = vi.spyOn(PtySession.prototype, "startArgv").mockImplementation((_options, onChunk) => {
+			onChunk?.(null, "first\r\n");
+			return Promise.resolve(result);
+		});
+		const run = await runInteractiveBashPty(headlessUi(), {
+			command: "true",
+			cwd: tempDir.path(),
+			timeoutMs: 15_000,
+		});
+		expect(startArgv).toHaveBeenCalled();
+		return run.output;
+	}
+
+	// Failure mode: the PTY dropped part of the output and the overlay's result reads as the whole of it.
+	it("heads the output with a notice when the PTY dropped part of it", async () => {
+		const output = await stubbedRun({ exitCode: 0, cancelled: false, timedOut: false, outputDropped: true });
+		expect(output.split("\n")[0]).toBe(
+			"[Output incomplete: delivery of the command's output stalled and the rest was dropped]",
+		);
+		expect(output).toContain("first");
+	});
+
+	it("adds no notice when the PTY dropped nothing", async () => {
+		expect((await stubbedRun({ exitCode: 0, cancelled: false, timedOut: false })).split("\n")[0]).toBe("first");
+	});
 });

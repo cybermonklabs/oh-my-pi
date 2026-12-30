@@ -23,11 +23,12 @@ use napi_derive::napi;
 use parking_lot::Mutex;
 use pi_shell::output_decode::OutputDecoder;
 use portable_pty::{CommandBuilder, ExitStatus, PtySize, native_pty_system};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
 	js::into_string,
 	ps,
-	shell::{BRIDGE_QUEUE_CHUNKS, BridgeItem, FORWARD_STALL_TIMEOUT, pump_chunks},
+	shell::{BRIDGE_QUEUE_CHUNKS, BridgeItem, FORWARD_STALL_TIMEOUT, PumpEnd, pump_chunks},
 	task,
 };
 
@@ -98,11 +99,15 @@ pub struct PtyArgvStartOptions<'env> {
 #[napi(object)]
 pub struct PtyRunResult {
 	/// Exit code when the command completes.
-	pub exit_code: Option<i32>,
+	pub exit_code:      Option<i32>,
 	/// Whether command was cancelled by signal/user kill.
-	pub cancelled: bool,
+	pub cancelled:      bool,
 	/// Whether command timed out.
-	pub timed_out: bool,
+	pub timed_out:      bool,
+	/// True when output the command wrote did not all reach `on_chunk`: the
+	/// bridge to it gave up on a callback that did not return, or was stopped
+	/// after a cancel or timeout with output still in it. Absent otherwise.
+	pub output_dropped: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -502,14 +507,17 @@ fn run_pty_sync(
 		let _ = cancel_tx.send(ControlMessage::Cancelled { timed_out });
 	});
 	let in_js = Arc::new(AtomicBool::new(false));
-	let (pump_done_tx, pump_done_rx) = flume::bounded::<()>(1);
+	let (pump_done_tx, pump_done_rx) = flume::bounded::<PumpEnd>(1);
+	let stop_pump = CancellationToken::new();
 	let pump_task = {
 		let in_js = Arc::clone(&in_js);
+		let stop_pump = stop_pump.clone();
 		napi::tokio::spawn(async move {
-			pump_chunks(
+			let end = pump_chunks(
 				reader_rx,
 				FORWARD_STALL_TIMEOUT,
 				Some(in_js.as_ref()),
+				&stop_pump,
 				async move |payload| {
 					let Some(callback) = on_chunk.as_ref() else {
 						return true;
@@ -522,10 +530,9 @@ fn run_pty_sync(
 				},
 			)
 			.await;
-			let _ = pump_done_tx.send(());
+			let _ = pump_done_tx.send(end);
 		})
 	};
-	let abort_pump = pump_task.abort_handle();
 
 	let mut timed_out = false;
 	let mut cancelled = false;
@@ -625,19 +632,27 @@ fn run_pty_sync(
 	{
 		drop(master);
 	}
-	await_pty_output_drain(
+	let output_dropped = await_pty_output_drain(
 		pump_done_rx,
 		reader_thread,
 		queued,
 		&in_js,
 		cancelled || timed_out,
-		|| abort_pump.abort(),
+		|| stop_pump.cancel(),
 	);
-	drop(pump_task);
-	Ok(PtyRunResult { exit_code, cancelled, timed_out })
+	// A pump that did not observe its stop within the drain's bound.
+	pump_task.abort();
+	Ok(PtyRunResult {
+		exit_code,
+		cancelled,
+		timed_out,
+		output_dropped: output_dropped.then_some(true),
+	})
 }
 
-/// Wait for the JS pump after the child has exited and the master is dropped.
+/// Wait for the JS pump after the child has exited and the master is dropped,
+/// and say whether output was dropped: the pump says so ([`PumpEnd`]), or,
+/// after a cancel or timeout, it did not say how it ended in time.
 ///
 /// `queued` is a clone of the reader sender, used only to see whether the
 /// bridge still holds bytes (backpressure vs open slave). It is dropped as
@@ -650,17 +665,17 @@ fn run_pty_sync(
 /// permanently open slave (EOF never arrives, queue empty, no in-flight
 /// callback) may skip the unbounded wait. `stop_pump` is invoked on every
 /// abandonment path, then this waits up to `POST_CANCEL_DRAIN_TIMEOUT` for
-/// the pump task to observe abort so `start()` does not resolve while
+/// the pump task to observe the stop so `start()` does not resolve while
 /// `call_async` is still in Rust. An already-queued napi callback can still
 /// run once; TSFN work lives on the JS thread.
 fn await_pty_output_drain(
-	pump_done_rx: flume::Receiver<()>,
+	pump_done_rx: flume::Receiver<PumpEnd>,
 	reader_thread: std::thread::JoinHandle<()>,
 	queued: flume::Sender<ReaderEvent>,
 	in_js: &AtomicBool,
 	abandon_slow_js: bool,
 	stop_pump: impl FnOnce(),
-) {
+) -> bool {
 	let mut stop_pump = Some(stop_pump);
 
 	if abandon_slow_js {
@@ -668,28 +683,35 @@ fn await_pty_output_drain(
 			stop_pump();
 		}
 		drop(queued);
-		let _ = pump_done_rx.recv_timeout(POST_CANCEL_DRAIN_TIMEOUT);
+		let end = pump_done_rx.recv_timeout(POST_CANCEL_DRAIN_TIMEOUT);
 		if reader_thread.is_finished() {
 			let _ = reader_thread.join();
 		}
-		return;
+		return !matches!(end, Ok(PumpEnd::Delivered));
 	}
 
 	loop {
 		if reader_thread.is_finished() {
 			drop(queued);
-			// Unbounded by design (#7421, same as shell.rs `drain_handle.await`).
-			let _ = pump_done_rx.recv();
+			// Unbounded by design (#7421, same as shell.rs `await_drain`).
+			let end = pump_done_rx.recv();
 			let _ = reader_thread.join();
-			return;
+			return !matches!(end, Ok(PumpEnd::Delivered));
 		}
 
 		match pump_done_rx.recv_timeout(STUCK_SLAVE_IDLE) {
-			Ok(()) | Err(flume::RecvTimeoutError::Disconnected) => {
+			Ok(end) => {
 				if reader_thread.is_finished() {
 					let _ = reader_thread.join();
 				}
-				return;
+				return end == PumpEnd::Dropped;
+			},
+			// The pump ended without saying how: it may have dropped output.
+			Err(flume::RecvTimeoutError::Disconnected) => {
+				if reader_thread.is_finished() {
+					let _ = reader_thread.join();
+				}
+				return true;
 			},
 			Err(flume::RecvTimeoutError::Timeout) => {
 				if reader_thread.is_finished() {
@@ -700,8 +722,10 @@ fn await_pty_output_drain(
 						stop_pump();
 					}
 					drop(queued);
-					let _ = pump_done_rx.recv_timeout(POST_CANCEL_DRAIN_TIMEOUT);
-					return;
+					// Nothing was in the bridge when it was stopped: only a pump
+					// that took output since says it dropped some.
+					let end = pump_done_rx.recv_timeout(POST_CANCEL_DRAIN_TIMEOUT);
+					return matches!(end, Ok(PumpEnd::Dropped));
 				}
 			},
 		}
@@ -718,9 +742,11 @@ mod reader_queue_tests {
 		time::{Duration, Instant},
 	};
 
+	use tokio_util::sync::CancellationToken;
+
 	use super::{
-		BRIDGE_QUEUE_CHUNKS, POST_CANCEL_DRAIN_TIMEOUT, ReaderEvent, STUCK_SLAVE_IDLE,
-		await_pty_output_drain,
+		BRIDGE_QUEUE_CHUNKS, FORWARD_STALL_TIMEOUT, POST_CANCEL_DRAIN_TIMEOUT, PumpEnd, ReaderEvent,
+		STUCK_SLAVE_IDLE, await_pty_output_drain, pump_chunks,
 	};
 
 	#[test]
@@ -731,7 +757,7 @@ mod reader_queue_tests {
 		let in_js = AtomicBool::new(false);
 		std::thread::spawn(move || {
 			std::thread::sleep(Duration::from_millis(2500));
-			let _ = pump_tx.send(());
+			let _ = pump_tx.send(PumpEnd::Delivered);
 		});
 		let start = Instant::now();
 		await_pty_output_drain(pump_rx, reader, queued, &in_js, false, || {});
@@ -749,7 +775,7 @@ mod reader_queue_tests {
 		let (pump_tx, pump_rx) = flume::bounded(1);
 		std::thread::spawn(move || {
 			let _ = reader_rx.recv();
-			let _ = pump_tx.send(());
+			let _ = pump_tx.send(PumpEnd::Delivered);
 		});
 		let reader = std::thread::spawn(|| {});
 		let deadline = Instant::now() + Duration::from_secs(1);
@@ -768,7 +794,7 @@ mod reader_queue_tests {
 
 	#[test]
 	fn drain_gives_up_only_on_open_slave_idle() {
-		let (_pump_tx, pump_rx) = flume::bounded::<()>(1);
+		let (_pump_tx, pump_rx) = flume::bounded::<PumpEnd>(1);
 		let reader = std::thread::spawn(|| {
 			std::thread::park();
 		});
@@ -796,7 +822,7 @@ mod reader_queue_tests {
 		let in_js = AtomicBool::new(false);
 		std::thread::spawn(move || {
 			std::thread::sleep(Duration::from_millis(2500));
-			let _ = pump_tx.send(());
+			let _ = pump_tx.send(PumpEnd::Delivered);
 		});
 		let start = Instant::now();
 		await_pty_output_drain(pump_rx, reader, queued, &in_js, false, || {});
@@ -816,7 +842,7 @@ mod reader_queue_tests {
 		std::thread::spawn(move || {
 			std::thread::sleep(Duration::from_millis(2500));
 			in_js_flag.store(false, Ordering::Release);
-			let _ = pump_tx.send(());
+			let _ = pump_tx.send(PumpEnd::Delivered);
 		});
 		let start = Instant::now();
 		await_pty_output_drain(pump_rx, reader, queued, &in_js, false, || {});
@@ -828,7 +854,7 @@ mod reader_queue_tests {
 
 	#[test]
 	fn drain_cancel_does_not_wait_for_slow_js() {
-		let (_pump_tx, pump_rx) = flume::bounded::<()>(1);
+		let (_pump_tx, pump_rx) = flume::bounded::<PumpEnd>(1);
 		let reader = std::thread::spawn(std::thread::park);
 		let (queued, _) = flume::bounded::<ReaderEvent>(BRIDGE_QUEUE_CHUNKS);
 		let in_js = AtomicBool::new(true);
@@ -847,7 +873,7 @@ mod reader_queue_tests {
 
 	#[test]
 	fn drain_cancel_returns_once_pump_observes_stop() {
-		let (pump_tx, pump_rx) = flume::bounded::<()>(1);
+		let (pump_tx, pump_rx) = flume::bounded::<PumpEnd>(1);
 		let reader = std::thread::spawn(std::thread::park);
 		let (queued, _) = flume::bounded::<ReaderEvent>(BRIDGE_QUEUE_CHUNKS);
 		let in_js = AtomicBool::new(true);
@@ -859,6 +885,123 @@ mod reader_queue_tests {
 			start.elapsed() < POST_CANCEL_DRAIN_TIMEOUT,
 			"after stop disconnects the pump, cancel must not sit out the full drain timeout",
 		);
+	}
+
+	/// A reader thread that has already exited (its PTY reached EOF).
+	fn finished_reader() -> std::thread::JoinHandle<()> {
+		let reader = std::thread::spawn(|| {});
+		let deadline = Instant::now() + Duration::from_secs(1);
+		while !reader.is_finished() && Instant::now() < deadline {
+			std::thread::sleep(Duration::from_millis(1));
+		}
+		assert!(reader.is_finished(), "reader fixture must have exited");
+		reader
+	}
+
+	/// Runs a real pump over `rx` on a thread of its own, forwarding with
+	/// `forward`, and reports how it ended on the returned channel.
+	fn run_pump(
+		rx: flume::Receiver<ReaderEvent>,
+		stall: Duration,
+		stop: &CancellationToken,
+		forward: impl AsyncFnMut(String) -> bool + Send + 'static,
+	) -> flume::Receiver<PumpEnd> {
+		let (pump_tx, pump_rx) = flume::bounded::<PumpEnd>(1);
+		let stop = stop.clone();
+		std::thread::spawn(move || {
+			let runtime = tokio::runtime::Builder::new_current_thread()
+				.enable_time()
+				.build()
+				.expect("a runtime");
+			let end = runtime.block_on(pump_chunks(rx, stall, None, &stop, forward));
+			let _ = pump_tx.send(end);
+		});
+		pump_rx
+	}
+
+	/// A callback that never returns after the reader's EOF: the pump gives up
+	/// on it after its stall bound (here `STALL`, `FORWARD_STALL_TIMEOUT` in a
+	/// run), and the drain says the output was dropped.
+	#[test]
+	fn a_wedged_callback_marks_the_pty_output_dropped() {
+		const STALL: Duration = Duration::from_millis(100);
+		let (reader_tx, reader_rx) = flume::bounded::<ReaderEvent>(BRIDGE_QUEUE_CHUNKS);
+		reader_tx
+			.send(ReaderEvent::Chunk("x".into()))
+			.expect("queue accepts a chunk");
+		let queued = reader_tx.clone();
+		drop(reader_tx);
+		let stop = CancellationToken::new();
+		let pump_rx = run_pump(reader_rx, STALL, &stop, async |_payload: String| {
+			std::future::pending::<bool>().await
+		});
+		let in_js = AtomicBool::new(false);
+		let reader = finished_reader();
+		let dropped =
+			await_pty_output_drain(pump_rx, reader, queued, &in_js, false, || stop.cancel());
+		assert!(dropped, "the wedged callback dropped output");
+	}
+
+	/// The control: a callback that returns takes the chunk, and the drain says
+	/// nothing was dropped.
+	#[test]
+	fn a_callback_that_returns_leaves_the_pty_output_whole() {
+		let (reader_tx, reader_rx) = flume::bounded::<ReaderEvent>(BRIDGE_QUEUE_CHUNKS);
+		reader_tx
+			.send(ReaderEvent::Chunk("x".into()))
+			.expect("queue accepts a chunk");
+		let queued = reader_tx.clone();
+		drop(reader_tx);
+		let stop = CancellationToken::new();
+		let pump_rx =
+			run_pump(reader_rx, FORWARD_STALL_TIMEOUT, &stop, async |_payload: String| true);
+		let in_js = AtomicBool::new(false);
+		let reader = finished_reader();
+		let dropped =
+			await_pty_output_drain(pump_rx, reader, queued, &in_js, false, || stop.cancel());
+		assert!(!dropped, "every chunk reached the callback");
+	}
+
+	/// A cancel while a callback runs: the drain stops the pump, the batch in
+	/// that callback is dropped, and the drain says so.
+	#[test]
+	fn a_cancel_during_a_callback_marks_the_pty_output_dropped() {
+		let (queued, reader_rx) = flume::bounded::<ReaderEvent>(BRIDGE_QUEUE_CHUNKS);
+		queued
+			.send(ReaderEvent::Chunk("x".into()))
+			.expect("queue accepts a chunk");
+		let entered = Arc::new(AtomicBool::new(false));
+		let in_callback = Arc::clone(&entered);
+		let stop = CancellationToken::new();
+		let pump_rx =
+			run_pump(reader_rx, FORWARD_STALL_TIMEOUT, &stop, async move |_payload: String| {
+				in_callback.store(true, Ordering::Release);
+				tokio::time::sleep(Duration::from_secs(30)).await;
+				true
+			});
+		let deadline = Instant::now() + Duration::from_secs(5);
+		while !entered.load(Ordering::Acquire) && Instant::now() < deadline {
+			std::thread::sleep(Duration::from_millis(1));
+		}
+		assert!(entered.load(Ordering::Acquire), "the pump never entered the callback");
+		let in_js = AtomicBool::new(true);
+		let reader = std::thread::spawn(std::thread::park);
+		let dropped = await_pty_output_drain(pump_rx, reader, queued, &in_js, true, || stop.cancel());
+		assert!(dropped, "the stopped callback's batch was dropped");
+	}
+
+	/// The control: a cancel while the pump waits for output with nothing
+	/// queued drops nothing, and the drain says so.
+	#[test]
+	fn a_cancel_with_nothing_in_the_bridge_leaves_the_pty_output_whole() {
+		let (queued, reader_rx) = flume::bounded::<ReaderEvent>(BRIDGE_QUEUE_CHUNKS);
+		let stop = CancellationToken::new();
+		let pump_rx =
+			run_pump(reader_rx, FORWARD_STALL_TIMEOUT, &stop, async |_payload: String| true);
+		let in_js = AtomicBool::new(false);
+		let reader = std::thread::spawn(std::thread::park);
+		let dropped = await_pty_output_drain(pump_rx, reader, queued, &in_js, true, || stop.cancel());
+		assert!(!dropped, "nothing was in the bridge");
 	}
 }
 
