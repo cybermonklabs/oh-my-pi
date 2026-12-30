@@ -582,6 +582,9 @@ export class UiHelpers {
 		}
 
 		const linkTargets = getAssistantMessageLinkTargets(ctx);
+		// A replica replays the session's own messages, whose hot blocks outlive it (the session
+		// transcript may never have drawn them): its link selection writes nothing to them.
+		const linkSelection = { cacheTextBlocks: !replica };
 		// When each replayed call began running: with its result's time it dates the card's run, as live.
 		const entries = resume?.addedEntries ?? ctx.viewSession.sessionManager.getEntries();
 		// A subagent's view opens with its spawn's shared context; a replica shows history only.
@@ -757,7 +760,7 @@ export class UiHelpers {
 			if (message.role === "assistant") {
 				const timeline = splitAssistantMessageToolTimeline(message);
 				const assistant = ctx.presentAssistant(timeline.beforeTools, {
-					linkTargets: assistantMessageLinkTargets(message, linkTargets),
+					linkTargets: assistantMessageLinkTargets(message, linkTargets, linkSelection),
 				});
 				ctx.transcriptBlocks.set(message, assistant.block);
 				const usage = message.usage;
@@ -786,7 +789,7 @@ export class UiHelpers {
 					const offset = timeline.contentOffsets.get(toolCallId);
 					lastSegment?.turnUsage.set(undefined);
 					lastSegment = ctx.presentAssistant(segment, {
-						linkTargets: assistantMessageLinkTargets(segment, linkTargets),
+						linkTargets: assistantMessageLinkTargets(segment, linkTargets, linkSelection),
 						...(offset !== undefined ? { contentOffset: offset } : {}),
 					});
 				};
