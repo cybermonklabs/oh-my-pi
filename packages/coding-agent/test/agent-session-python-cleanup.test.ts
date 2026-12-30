@@ -98,14 +98,19 @@ const pythonResult = (output: string, cancelled = false): PythonResult => ({
 	stdinRequested: false,
 });
 
-/** Python is available and `PythonKernel.start` yields `kernels` in order, repeating the last. */
+/**
+ * Python is available and `PythonKernel.start` yields `kernels` in order, repeating the last. A real
+ * start returns a new process, so the double refuses to hand out a kernel that was shut down: the
+ * executor would replace it at once, forever, on microtasks that no test timeout can interrupt.
+ */
 function mockKernelStart(...kernels: FakeKernel[]) {
 	vi.spyOn(pythonKernel, "checkPythonKernelAvailability").mockResolvedValue({ ok: true });
-	const startSpy = vi
-		.spyOn(pythonKernel.PythonKernel, "start")
-		.mockResolvedValue(kernels.at(-1) as unknown as PythonKernelInstance);
-	for (const kernel of kernels.slice(0, -1)) startSpy.mockResolvedValueOnce(kernel as unknown as PythonKernelInstance);
-	return startSpy;
+	const queue = [...kernels];
+	return vi.spyOn(pythonKernel.PythonKernel, "start").mockImplementation(async () => {
+		const kernel = queue.length > 1 ? queue.shift()! : queue[0];
+		if (!kernel.alive) throw new Error("FakeKernel start: the kernel to serve was already shut down");
+		return kernel as unknown as PythonKernelInstance;
+	});
 }
 
 const throwing = (message: string) => () => {
@@ -265,19 +270,22 @@ describe("AgentSession python cleanup", () => {
 		let firstSettled = false;
 		const firstExecution = firstSession.executePython("print('first')").finally(() => (firstSettled = true));
 		await started;
+		// The second session becomes a kernel owner only after its call's asynchronous setup. Run its
+		// cell before the first session starts disposing, so that release finds the kernel shared and
+		// the first cell is released well inside the disposal drain deadline.
+		await secondSession.executePython("print('second')");
 		let firstDisposed = false;
 		const disposeFirst = firstSession.dispose().then(() => {
 			expect(blockedSettled).toBe(true);
 			expect(firstSettled).toBe(true);
 			firstDisposed = true;
 		});
-		const secondExecution = secondSession.executePython("print('second')");
 		await Bun.sleep(0);
 
 		expect([firstDisposed, blockedSettled, firstSettled, kernel.shutdownCalls]).toEqual([false, false, false, 0]);
 
 		gate.resolve(OK_EXECUTION);
-		await Promise.all([firstExecution, secondExecution, disposeFirst]);
+		await Promise.all([firstExecution, disposeFirst]);
 		await secondSession.executePython("print('third')");
 
 		expect(startSpy).toHaveBeenCalledTimes(1);
