@@ -341,8 +341,8 @@ function unquoted(value: string): string {
 /**
  * Every value `headers` sends that may be a credential, by what was sent rather than by what a header is called: the
  * whole value of each header not known to carry no secret, the token of a `Bearer`, `Basic` or `Token` value, each
- * part of a caller's User-Agent, and the value of each cookie, quoted and unquoted. A percent-encoded form of each is
- * matched where it is logged (`withoutSentCredentials`).
+ * part of a caller's User-Agent, and the value of each cookie, quoted and unquoted. An encoded or decoded form of each
+ * is matched where it is logged (`withoutSentCredentials`).
  */
 function sentCredentials(headers: Record<string, string>): string[] {
 	const values = new Set<string>();
@@ -461,25 +461,37 @@ function readingsOf(bytes: string): Reading[][] {
 }
 
 /**
- * Each run of the text `readings` reads (`readingsOf`) that writes `needle`, a value's bytes, each byte of it at a
- * depth of its own: its first byte, and the end of the longest such run from there.
+ * Each run of the text `readings` reads (`readingsOf`) that writes the value `value` reads (`readingsOf` of its bytes):
+ * each byte the text writes, at a depth of its own, matched to a byte the value writes, so a value a server decoded
+ * (its own `%` escape written as the byte the escape stands for, its `+` as a space) is found as well as one encoded
+ * again: its first byte, and the end of the longest such run from there.
  */
-function runsWriting(readings: readonly Reading[][], needle: string): [number, number][] {
+function runsWriting(readings: readonly Reading[][], value: readonly Reading[][]): [number, number][] {
 	const runs: [number, number][] = [];
-	if (!needle) return runs;
-	const first = needle.charCodeAt(0);
+	const last = value.length - 1;
+	if (last <= 0) return runs;
 	for (let start = 0; start < readings.length - 1; start++) {
-		if (!readings[start].some(reading => reading.byte === first)) continue;
-		let ends = [start];
-		for (let index = 0; index < needle.length && ends.length > 0; index++) {
-			const byte = needle.charCodeAt(index);
-			const next = new Set<number>();
-			for (const at of ends) {
-				for (const reading of readings[at]) if (reading.byte === byte) next.add(reading.end);
+		if (!readings[start].some(got => value[0].some(want => want.byte === got.byte))) continue;
+		// By each place in the value, the places in the text a run from `start` reached it at.
+		const reached = new Map<number, Set<number>>([[0, new Set([start])]]);
+		let longest = -1;
+		for (let at = 0; at < last; at++) {
+			for (const place of reached.get(at) ?? []) {
+				for (const want of value[at]) {
+					for (const got of readings[place]) {
+						if (got.byte !== want.byte) continue;
+						if (want.end === last) {
+							longest = Math.max(longest, got.end);
+							continue;
+						}
+						let next = reached.get(want.end);
+						if (!next) reached.set(want.end, (next = new Set()));
+						next.add(got.end);
+					}
+				}
 			}
-			ends = [...next];
 		}
-		if (ends.length > 0) runs.push([start, Math.max(...ends)]);
+		if (longest >= 0) runs.push([start, longest]);
 	}
 	return runs;
 }
@@ -491,26 +503,29 @@ function runsWriting(readings: readonly Reading[][], needle: string): [number, n
  * header included, in a logged header, the logged host or a logged segment of the path (`logTarget`), and no key the
  * server names. Each value is found as a server may write it: as it came, or with any of its characters
  * percent-encoded or form-encoded, in any mix of the two and any number of times over, each character at a depth of
- * its own (`readingsOf`, `runsWriting`), so a value that holds a `%` escape of its own, repeated with only some of its
- * other characters encoded (as a URL parser writes it), is found too. Each key shape, which holds no `%`, `+` or
- * space, is found in the text as it came and in each decode of it: the text with its percent escapes decoded
- * (`percentDecoded`: every escape, in either letter case), then that decoded again, until no escape is left. Each
- * decode is shorter than the one before it, so the decodes end. Each run of characters any of them covers becomes
- * one `[redacted]`, so a value that begins inside another, or overlaps a key, is hidden whole.
+ * its own, or decoded: each byte of the value is read the way each byte of the text is (`readingsOf`, `runsWriting`),
+ * so a value that holds a `%` escape of its own is found as it came, repeated with only some of its other characters
+ * encoded (as a URL parser writes it), and with that escape written as the byte it stands for and its `+` as a space
+ * (as a server that decodes it writes it). Each key shape, which holds no `%`, `+` or space, is found in the text as it
+ * came and in each decode of it: the text with its percent escapes decoded (`percentDecoded`: every escape, in either
+ * letter case), then that decoded again, until no escape is left. Each decode is shorter than the one before it, so
+ * the decodes end. Each run of characters any of them covers becomes one `[redacted]`, so a value that begins inside
+ * another, or overlaps a key, is hidden whole.
  *
- * Two limits:
+ * Three limits:
  * - a short sent value redacts the ordinary words of the log that hold it: with `x-api-key: en`, a `server: envoy`
  *   reads `[redacted]voy`. That is the same cost `PUBLIC_COOKIES` lists `locale` to avoid, and it costs log quality,
  *   never a secret.
  * - a value the request sent in its body, and a part of a sent value the server repeats without the rest, are not
  *   matched: a server that echoes either gets it logged as it came, unless it is key-shaped.
+ * - a value written in an encoding other than percent and form encoding (base64, a JSON `\u` escape) is not matched.
  */
 function withoutSentCredentials(text: string, credentials: string[]): string {
 	const hidden = new Uint8Array(text.length);
 	const asSent = textBytes(text);
 	const readings = readingsOf(asSent.bytes);
 	for (const credential of credentials) {
-		for (const [first, last] of runsWriting(readings, asBytes(credential))) {
+		for (const [first, last] of runsWriting(readings, readingsOf(asBytes(credential)))) {
 			hidden.fill(1, asSent.start[first], asSent.end[last - 1]);
 		}
 	}
