@@ -5,6 +5,7 @@ import { memoryNoticeErrorText } from "../memory-backend/messages";
 import { findPersistedRecall, persistRecall } from "../memory-backend/recall-entry";
 import type { MemoryPromptPreparation } from "../memory-backend/types";
 import type { AgentSession } from "../session/agent-session";
+import { endpointUrlWithoutCredentials } from "../utils/endpoint-url";
 import { type BankScope, ensureBankExists, type HindsightBankSet } from "./bank";
 import type { HindsightClientApi, MentalModelSummary, RetainResponse } from "./client";
 import type { HindsightConfig } from "./config";
@@ -941,14 +942,15 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	}
 
 	/**
-	 * Identifies the server, account, bank and tag filter a recall reads, so a persisted
-	 * recall is only reused for the same ones. The account is a hash of the API token.
+	 * Identifies the server, bank and tag filter a recall reads, so a persisted recall is only reused for the same
+	 * ones. The server is `hindsight.apiUrl` without a key its userinfo or query can carry
+	 * ({@link endpointUrlWithoutCredentials}). Nothing in it derives from a credential: the recall entry is written
+	 * into the session, which is stored, copied and read wherever the transcript is.
 	 */
 	#recallScope(): string {
 		return JSON.stringify([
 			"hindsight",
-			this.config.hindsightApiUrl,
-			Bun.hash(this.config.hindsightApiToken ?? "").toString(16),
+			this.config.hindsightApiUrl === null ? null : endpointUrlWithoutCredentials(this.config.hindsightApiUrl),
 			this.bankId,
 			this.recallTags ?? [],
 			this.recallTagsMatch ?? null,
