@@ -1592,12 +1592,20 @@ mod tests {
 	#[tokio::test(flavor = "multi_thread")]
 	async fn trace_tool_child_run_keeps_root_epoch_status_and_producer() {
 		use crate::bash::trace::history::HistoryData;
+		/// How long the probe waits for the tool child's run to end (a pass takes
+		/// about 2 s on a host at load 100).
+		const CHILD_END: Duration = Duration::from_secs(60);
 		let mut session = session();
 		let gates = tempfile::tempdir().unwrap();
 		let mut gate = crate::testkit::child::Gate::new();
 		gate.link(&gates.path().join("finish"));
+		// `timeout 0` sets no limit, so the tool child always runs `printf` to
+		// its end. With `timeout 1` the limit raced a loaded host: a `printf` not
+		// yet done at the deadline was signalled, its run ended with a status
+		// other than 0, and the probe, which waited for status 0 alone, spun with
+		// no end.
 		let script = format!(
-			"timeout 1 /usr/bin/printf hi; /bin/sh -c '{}' 3< {}; /usr/bin/false",
+			"timeout 0 /usr/bin/printf hi; /bin/sh -c '{}' 3< {}; /usr/bin/false",
 			crate::testkit::child::AWAIT_GATE,
 			gates.path().join("finish").display()
 		);
@@ -1607,23 +1615,44 @@ mod tests {
 			text_capture: true,
 			..RunOptions::new(script.as_str())
 		};
+		// The root run waits at the gate, so each run end before the gate opens
+		// is the tool child's. The probe takes the snapshot at the first one and
+		// opens the gate whatever it saw, so a child run that ends otherwise, or
+		// none within `CHILD_END`, fails the test instead of leaving the root run
+		// waiting.
 		let probe = async {
+			let since = std::time::Instant::now();
 			loop {
 				let snapshot = trace.snapshot();
-				if snapshot
+				let ends: Vec<i32> = snapshot
 					.history
 					.iter()
-					.any(|entry| matches!(entry.data, HistoryData::RunEnd { status: 0 }))
-				{
-					assert_eq!(snapshot.status, None, "a tool child cannot complete the root snapshot");
-					assert_eq!(trace_output(&snapshot), "hi");
+					.filter_map(|entry| match entry.data {
+						HistoryData::RunEnd { status } => Some(status),
+						_ => None,
+					})
+					.collect();
+				if !ends.is_empty() || since.elapsed() > CHILD_END {
 					gate.open();
-					break;
+					break (snapshot, ends);
 				}
-				tokio::task::yield_now().await;
+				tokio::time::sleep(Duration::from_millis(1)).await;
 			}
 		};
-		let (captured, ()) = tokio::join!(capture(&mut session, options), probe);
+		let (captured, (seen, ends)) = tokio::join!(capture(&mut session, options), probe);
+		let starts = seen
+			.history
+			.iter()
+			.filter(|entry| matches!(entry.data, HistoryData::RunStart))
+			.count();
+		assert!(
+			!ends.is_empty() && ends.iter().all(|&status| status == 0),
+			"the tool child's run must end with status 0 while the root run waits; its run ends read \
+			 {ends:?} (none within {CHILD_END:?} reads []), after {starts} run starts (the root's \
+			 and the child's make 2)"
+		);
+		assert_eq!(seen.status, None, "a tool child cannot complete the root snapshot");
+		assert_eq!(trace_output(&seen), "hi");
 		assert_eq!(captured.outcome.status, 1);
 		let snapshot = trace.snapshot();
 		assert_eq!(snapshot.status, Some(1));
