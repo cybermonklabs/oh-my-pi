@@ -1665,13 +1665,13 @@ def archive_selftest():
 
 
 def probe_selftest():
-    """reach-probe.py's own rows (its --selftest): fourteen rows, none red."""
+    """reach-probe.py's own rows (its --selftest): nineteen rows, none red."""
     p = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "reach-probe.py"), "--selftest"],
                        capture_output=True, text=True, timeout=300)
     print(p.stdout + p.stderr, end="")
     rows = p.stdout.count(" reach-probe: ")
-    if p.returncode != 0 or rows != 14:
-        print(f"MISMATCH reach-probe.py --selftest: exit {p.returncode}, {rows} row(s) of 14")
+    if p.returncode != 0 or rows != 19:
+        print(f"MISMATCH reach-probe.py --selftest: exit {p.returncode}, {rows} row(s) of 19")
         return 1
     return 0
 
