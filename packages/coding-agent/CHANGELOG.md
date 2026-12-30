@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Without a session file, a subagent launch refused because another agent already holds its id no longer leaves its temporary directory behind, and an adopted subagent that an SDK host disposes itself now releases what it held (its temporary transcript and output, or a retained worktree).
+- Without a session file, a kept-alive subagent whose adoption the lifecycle refuses (another agent took its id) no longer keeps its temporary directory for the life of the process.
+- An isolated kept-alive subagent whose release starts before its run's end capture (its session disposed itself before or during that capture) now captures the run's patch first; the release removed the worktree that capture reads.
+- Without a session file, evicting a kept-alive subagent's delivered result while a release of the subagent (or a park whose session a host then removed) still disposes its session no longer deletes the transcript that dispose writes; the temporary directory goes once that release has finished.
+- A subagent whose session cleanup outlived its run and then failed (the link to its worker closed) no longer leaves its temporary directory or its isolated worktree behind.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes

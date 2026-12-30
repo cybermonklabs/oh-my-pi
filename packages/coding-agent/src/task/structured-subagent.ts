@@ -37,7 +37,6 @@ import planModeSubagentPrompt from "../prompts/system/plan-mode-subagent.md" wit
 import subagentUserPromptTemplate from "../prompts/system/subagent-user-prompt.md" with { type: "text" };
 import isolationRecoveryHintTemplate from "../prompts/tools/isolation-recovery-hint.md" with { type: "text" };
 import salvagedChildHintTemplate from "../prompts/tools/salvaged-child-hint.md" with { type: "text" };
-import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { journalCompletion } from "../session/model-usage-journal";
 import { AUTO_THINKING, type TaskEffort } from "../thinking/levels";
@@ -735,6 +734,10 @@ interface TemporaryArtifactHolds {
 	releaseResult: () => Promise<void>;
 	/** The agent, whose transcript (`<id>.jsonl`) lives there for as long as it can be revived. */
 	releaseAgent: () => Promise<void>;
+	/** Say that the agent lifecycle took {@link TemporaryArtifactHolds.releaseAgent} over with the agent. */
+	markAgentAdopted: () => void;
+	/** Whether it did. A run whose launch never reached the lifecycle still owns that hold itself. */
+	agentAdopted: () => boolean;
 }
 
 /**
@@ -761,7 +764,15 @@ function holdTemporaryArtifacts(lease: ArtifactLease): TemporaryArtifactHolds {
 			return removal ?? Promise.resolve();
 		};
 	};
-	return { releaseResult: holder(), releaseAgent: holder() };
+	let adopted = false;
+	return {
+		releaseResult: holder(),
+		releaseAgent: holder(),
+		markAgentAdopted: () => {
+			adopted = true;
+		},
+		agentAdopted: () => adopted,
+	};
 }
 
 /**
@@ -1066,7 +1077,6 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 	const policy = await applySpawnHook(request, await resolveEffectiveSubagentPolicy(request));
 	const lease = await leaseArtifacts(request.session, request.invocationKind);
 	const temporaryHolds = lease.temporary ? holdTemporaryArtifacts(lease) : undefined;
-	let agentId: string | undefined;
 	let changesApplied: boolean | null = null;
 	let mergeSummary = "";
 	let requiresRecoveryArtifacts = false;
@@ -1090,7 +1100,6 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			...request.identity,
 			label: request.identity?.label ?? (request.invocationKind === "eval" ? "EvalAgent" : undefined),
 		});
-		agentId = id;
 		await refreshSkillsForAutoload(request.session, policy.agent);
 		const baseOptions = buildExecutorOptions(request, policy, lease, id);
 		baseOptions.onCleanupDeferred = completion => {
@@ -1100,7 +1109,10 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 		baseOptions.promptCacheMember = promptCacheMember;
 		// A kept-alive agent's lifecycle calls this when it finally releases the agent (or at once when it
 		// does not keep it), so its transcript outlives the delivered result for as long as it can be revived.
-		if (temporaryHolds) baseOptions.onRelease = temporaryHolds.releaseAgent;
+		if (temporaryHolds) {
+			baseOptions.onRelease = temporaryHolds.releaseAgent;
+			baseOptions.onReleaseAdopted = temporaryHolds.markAgentAdopted;
+		}
 		baseOptions.planReference = await loadPlanReference(request, policy);
 		let isolationContext: IsolationContext | null = null;
 		if (policy.isIsolated) {
@@ -1222,10 +1234,13 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 	} finally {
 		promptCacheMember?.leave();
 		if (temporaryHolds) {
-			// Only an agent the lifecycle adopted still holds the lease; it releases it with the agent.
-			if (agentId === undefined || !AgentLifecycleManager.global().has(agentId)) {
-				await temporaryHolds.releaseAgent();
-			}
+			// Only an agent the lifecycle adopted with this run's hook still holds the lease, and from then on the
+			// lifecycle alone lets go of that hold: when it releases the agent, when the registry removes it (once a
+			// park still disposing its session has finished), or at its own end. A release or removal already under
+			// way when this run ends still writes the transcript, so this run must not let go of the hold for it. A
+			// launch the registry refused never reached the lifecycle, and the lifecycle says nothing for an adoption
+			// it refused: this run lets go of the agent's hold itself then.
+			if (!temporaryHolds.agentAdopted()) await temporaryHolds.releaseAgent();
 			const shouldRetainArtifacts =
 				request.detached === true ||
 				retainSalvagedArtifact ||
@@ -1233,7 +1248,9 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 				(policy.isIsolated && (!policy.applyChanges || changesApplied === false || requiresRecoveryArtifacts));
 			if (!shouldRetainArtifacts) {
 				if (deferredCleanup) {
-					trackLateCleanup(deferredCleanup.then(temporaryHolds.releaseResult), {
+					// A deferred cleanup that failed (its worker's link closed, say) has stopped writing as well.
+					const releaseResult = temporaryHolds.releaseResult;
+					trackLateCleanup(deferredCleanup.then(releaseResult, releaseResult), {
 						resource: "artifacts",
 						artifactsDir: lease.artifactsDir,
 					});
