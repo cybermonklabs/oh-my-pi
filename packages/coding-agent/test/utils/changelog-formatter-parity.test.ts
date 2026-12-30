@@ -16,8 +16,9 @@
  * differs, the bytes on disk through a tree of them, so no clean filter changes what it reads; no
  * GIT_* variable but those that locate the repository reaches its git calls, and git reads no
  * replacement object. A changelog whose bytes are not UTF-8 text is UNKNOWN, and never rewritten,
- * also when its copy at a tag `--recover` reads is not UTF-8 text, or when its diff since the
- * baseline adds a note under a release heading and its copy at the baseline is not UTF-8 text.
+ * also when its copy at a tag `--recover` reads is not UTF-8 text or a blob git cannot read (a tag
+ * whose tree does not hold it has no copy), or when its diff since the baseline adds a note under a
+ * release heading and its copy at the baseline is not UTF-8 text.
  * `--recover` takes refs/clog as the bound of its tags only when HEAD's history holds it. A CRLF or
  * a lone CR is a line break, as LF is, write mode keeps a changelog's CRLF line breaks, and the
  * size ceiling is that of the file as written. A `--recover` that leaves a changelog UNKNOWN does
@@ -1635,6 +1636,82 @@ describe("the size ceiling is that of the file as written, in its line break", (
 				},
 				aiChangelogPath,
 			);
+		}, 60_000);
+	}
+});
+
+describe("--recover reads each tag's snapshot, or names the tag", () => {
+	const aiPath = "packages/ai/CHANGELOG.md";
+	const tuiPath = "packages/tui/CHANGELOG.md";
+	const intro = "# Changelog\n\n## [Unreleased]\n\n";
+	const release = (note: string) => `${intro}## [2.0.0] - 2025-01-01\n\n### Fixed\n\n- ${note}\n`;
+
+	/** An empty repository with no tag; `git` commits as `t`, with no user or system config. */
+	async function withRepo(run: (repoRoot: string, git: Git) => Promise<void>) {
+		const repoRoot = await fs.mkdtemp(path.join(os.tmpdir(), "changelog-tags-"));
+		try {
+			const identity = {
+				GIT_AUTHOR_NAME: "t",
+				GIT_AUTHOR_EMAIL: "t@t",
+				GIT_COMMITTER_NAME: "t",
+				GIT_COMMITTER_EMAIL: "t@t",
+			};
+			const git: Git = async (...args: string[]) =>
+				$`git ${args}`
+					.cwd(repoRoot)
+					.quiet()
+					.env(environmentWith({ GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null", ...identity }));
+			await git("init", "-b", "main");
+			await run(repoRoot, git);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	}
+
+	for (const [name, unreadable] of [
+		["a tag whose tree does not hold the changelog (the control)", false],
+		["a tag whose tree holds a blob git cannot read", true],
+	] as const) {
+		test(`a snapshot is absent only when the tag's tree does not hold it: ${name}`, async () => {
+			await withRepo(async (repoRoot, git) => {
+				const file = path.join(repoRoot, aiPath);
+				await Bun.write(path.join(repoRoot, tuiPath), release("tui"));
+				if (unreadable) await Bun.write(file, release("inaccessible"));
+				await git("add", "-A");
+				await git("commit", "-m", "v2.0.0");
+				await git("tag", "v2.0.0");
+				await Bun.write(file, release("fallback"));
+				await git("add", "-A");
+				await git("commit", "-m", "v2.1.0");
+				await git("tag", "v2.1.0");
+				await Bun.write(file, release("current"));
+				await git("commit", "-am", "the current changelog");
+				const entry = (await git("ls-tree", "v2.0.0", "--", aiPath)).text();
+				if (unreadable) {
+					const blob = entry.split(/\s+/)[2] ?? "";
+					const object = path.join(repoRoot, ".git", "objects", blob.slice(0, 2), blob.slice(2));
+					await fs.rename(object, `${object}.held`);
+				}
+				// The instrument: the tag's tree holds the changelog only in the unreadable case, and git
+				// reads no blob of it at that tag in either case.
+				expect(entry.includes(aiPath)).toBe(unreadable);
+				expect((await gitWith(repoRoot, {}, "cat-file", "blob", `v2.0.0:${aiPath}`)).exitCode).not.toBe(0);
+
+				const recovered = await runFormatter(repoRoot, ["--recover"]);
+
+				const written = await Bun.file(file).text();
+				if (!unreadable) {
+					expect(recovered.exitCode).toBe(0);
+					expect(written).toContain("- fallback");
+					return;
+				}
+				expect([
+					recovered.exitCode,
+					recovered.stdout.includes(`UNKNOWN: ${aiPath}: late notes not read: its text at v2.0.0 `),
+					written.includes("- fallback"),
+					written === release("current"),
+				]).toEqual([2, true, false, true]);
+			});
 		}, 60_000);
 	}
 });

@@ -1224,32 +1224,33 @@ async function gitMaybe(args: readonly string[], cwd: string): Promise<string | 
 class HistoricalTextError extends Error {}
 
 /**
- * The changelog at `changelogPath` in commit `rev`, read as the run reads the changelog itself
- * ({@link changelogText}): only UTF-8 text with no NUL byte, else a {@link HistoricalTextError} that
- * names `rev`. Undefined when `rev` holds no such file.
+ * The changelog at `changelogPath` in commit `rev`, which holds that path, read as the run reads the
+ * changelog itself ({@link changelogText}): only UTF-8 text with no NUL byte. Bytes that are not
+ * that, or a blob git cannot read (an object missing from the store), throw a
+ * {@link HistoricalTextError} that names `rev`: a file the tree holds is never taken as absent.
  */
-async function historicalChangelogText(
-	repoRoot: string,
-	rev: string,
-	changelogPath: string,
-): Promise<string | undefined> {
-	const result = await $`git ${GIT_GLOBAL_OPTIONS} ${["cat-file", "blob", `${rev}:${changelogPath}`]}`
-		.cwd(repoRoot)
-		.env(gitEnvironment())
-		.quiet()
-		.nothrow();
-	if (result.exitCode !== 0) return undefined;
+async function historicalChangelogText(repoRoot: string, rev: string, changelogPath: string): Promise<string> {
+	let bytes: Uint8Array;
 	try {
-		return changelogText(result.stdout);
+		bytes = await gitBytes(["cat-file", "blob", `${rev}:${changelogPath}`], repoRoot);
+	} catch (error) {
+		throw new HistoricalTextError(
+			`its text at ${rev} could not be read: git could not read it: ${gitErrorLine(error)}`,
+		);
+	}
+	try {
+		return changelogText(bytes);
 	} catch (error) {
 		throw new HistoricalTextError(`its text at ${rev} could not be read: ${(error as Error).message}`);
 	}
 }
 
 /**
- * The releases `--recover` restores, from every tag's snapshot of each changelog. A changelog whose
- * snapshot at some tag is not UTF-8 text is in `unread`, with the reason that names the tag, and has
- * no recovery: the run never rewrites it.
+ * The releases `--recover` restores, from every tag's snapshot of each changelog. A tag's tree says
+ * which changelogs it holds; one it does not hold is skipped. A changelog whose snapshot at some tag
+ * cannot be read as text (not UTF-8 text, or a blob git cannot read), or every changelog when git
+ * cannot read a tag's tree, is in `unread`, with a reason that names the tag, and has no recovery:
+ * the run never rewrites it.
  */
 async function collectHistoricalReleaseRecovery(
 	repoRoot: string,
@@ -1260,9 +1261,20 @@ async function collectHistoricalReleaseRecovery(
 	const recoveryByPath = new Map<string, HistoricalReleaseRecovery>();
 
 	for (const tag of tags) {
+		let held: Map<string, string>;
+		try {
+			held = await committedChangelogModes(repoRoot, tag);
+		} catch (error) {
+			for (const changelogPath of paths) {
+				if (unread.has(changelogPath)) continue;
+				unread.set(changelogPath, `the tree of ${tag} could not be read: ${gitErrorLine(error)}`);
+				recoveryByPath.delete(changelogPath);
+			}
+			continue;
+		}
 		for (const changelogPath of paths) {
-			if (unread.has(changelogPath)) continue;
-			let content: string | undefined;
+			if (unread.has(changelogPath) || !held.has(changelogPath)) continue;
+			let content: string;
 			try {
 				content = await historicalChangelogText(repoRoot, tag, changelogPath);
 			} catch (error) {
@@ -1270,7 +1282,6 @@ async function collectHistoricalReleaseRecovery(
 				recoveryByPath.delete(changelogPath);
 				continue;
 			}
-			if (content === undefined) continue;
 
 			const document = parseChangelog(content);
 			let recovery = recoveryByPath.get(changelogPath);
@@ -1425,13 +1436,13 @@ async function changelogOwnDiff(
 
 /**
  * The identities ({@link releaseIdentity}) of the releases the changelog held at `since`, read from
- * `baselinePath`, its path there; none when it did not exist there (or git cannot read it), so then
- * no item of it is promoted. Bytes there that are not UTF-8 text throw a {@link HistoricalTextError}.
+ * `baselinePath`, its path there, which the baseline's tree holds (the diff since the baseline says
+ * so). Bytes there that are not UTF-8 text, or a blob git cannot read, throw a
+ * {@link HistoricalTextError}.
  */
 async function baselineReleaseIdentities(repoRoot: string, since: string, baselinePath: string): Promise<Set<string>> {
 	const identities = new Set<string>();
 	const content = await historicalChangelogText(repoRoot, since, baselinePath);
-	if (content === undefined) return identities;
 	for (const section of parseChangelog(splitArchiveFooter(content).body).sections) {
 		if (isReleaseHeading(section.heading)) identities.add(releaseIdentity(section.heading));
 	}
@@ -1612,7 +1623,7 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 			}
 		}
 	}
-	// A changelog whose snapshot at a tag is not UTF-8 text: never rewritten.
+	// A changelog whose snapshot at a tag cannot be read as text: never rewritten.
 	const historicalUnread = new Map<string, string>();
 	const historicalRecoveryByPath = options.recover
 		? await collectHistoricalReleaseRecovery(repoRoot, paths, historicalUnread)
@@ -1848,7 +1859,8 @@ function usage(): string {
 		"[Unreleased] items copied forward by past bad releases are pruned even if the current file no",
 		"longer contains a matching released copy. A release missing from the file comes back, except",
 		"one behind its archive footer, which stays collapsed. A changelog whose snapshot at a tag is",
-		"not UTF-8 text is named, with the tag, on an UNKNOWN line, and never rewritten. After",
+		"not UTF-8 text, or one the tag's tree holds that git cannot read, is named, with the tag, on",
+		"an UNKNOWN line, and never rewritten; a tag whose tree does not hold it has no snapshot. After",
 		"committing a recovery, run --pin to mark it. While a changelog is UNKNOWN, recover it by hand",
 		"first: after --pin, --recover reads no tag that does not contain the pinned commit.",
 		"",
