@@ -5,6 +5,7 @@ import {
 	type Agent,
 	type AgentMessage,
 	type AgentTurnEndContext,
+	agentPauseGate,
 	lastContextIndex,
 	type MessageCountOptions,
 	resolveTelemetry,
@@ -5344,7 +5345,7 @@ export class SessionMaintenance {
 					signal,
 					{
 						...options,
-						...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry),
+						...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry, signal),
 						onPayload: this.#host.extensionRunner?.hasHandlers("before_provider_request")
 							? (payload, model, signal) =>
 									this.#host.extensionRunner?.emitBeforeProviderRequest(payload, model, signal)
@@ -5382,13 +5383,16 @@ export class SessionMaintenance {
 		throw this.#buildCompactionAuthError();
 	}
 
-	/** compact() options shared by the manual and auto summarization calls on `candidate`. */
+	/** compact() options shared by the manual and auto summarization calls on `candidate`, which `signal` cancels. */
 	#sessionSummaryOptions(
 		candidate: Model,
 		convertToLlm: SummaryOptions["convertToLlm"],
 		telemetry: SummaryOptions["telemetry"],
+		signal: AbortSignal,
 	): SummaryOptions {
 		return {
+			// /pause holds remote compaction requests, which bypass the side transport, like every model request.
+			beforeDispatch: agentPauseGate.dispatchHold(signal),
 			metadata: this.#host.agent.metadataForProvider(candidate.provider),
 			convertToLlm,
 			buildProviderContext: (summarized, retained, signal, model) =>
@@ -8170,7 +8174,7 @@ export class SessionMaintenance {
 									extraContext: compactionPrep.hookContext,
 									loadExtraContext: compactionPrep.loadMemoryContext,
 									remoteSystemPrompt: this.#host.agent.state.systemPrompt,
-									...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry),
+									...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry, autoCompactionSignal),
 									initiatorOverride: "agent",
 									codexCompaction,
 									// On the final soft fallback, split summaries recover independently: a failed

@@ -14,6 +14,7 @@
 import {
 	type AgentTelemetry,
 	type AgentTelemetryConfig,
+	agentPauseGate,
 	recordJudgmentTelemetry,
 	resolveTelemetry,
 } from "@oh-my-pi/pi-agent-core";
@@ -887,12 +888,14 @@ export class ChainJudge implements Judge {
 			const judge = createNativeJudge(model, { apiKey, headers });
 			const registry = this.#deps.registry;
 			return withCandidateSignal(
-				nativeJudge(
-					judge,
-					model,
-					this.#deps.cache,
-					attempt => this.#report(attempt),
-					route => servedCatalogModel(registry, model, route),
+				pauseHeld(
+					nativeJudge(
+						judge,
+						model,
+						this.#deps.cache,
+						attempt => this.#report(attempt),
+						route => servedCatalogModel(registry, model, route),
+					),
 				),
 				signal,
 			);
@@ -918,7 +921,7 @@ export class ChainJudge implements Judge {
 					startedAt: attempt.timestamp,
 				}),
 		});
-		return new TextJudge(backend);
+		return pauseHeld(new TextJudge(backend));
 	}
 }
 
@@ -964,6 +967,25 @@ class LocalTextBackend implements TextBackend {
 		});
 		return { text };
 	}
+}
+
+/**
+ * Holds each provider attempt of `judge` while the process is paused (`/pause`): a judge question is sent
+ * outside the agent loop, so the loop's own pause boundary never stops it. Callers arm their own deadline,
+ * which keeps running while a request is held; a pause that outlasts it fails the judgment, and the caller
+ * takes its no-judgment default, as it does for any missed deadline.
+ */
+function pauseHeld(judge: Judge): Judge {
+	return {
+		label: judge.label,
+		...(judge.supportsImages === undefined ? {} : { supportsImages: judge.supportsImages }),
+		judge<Q extends Questions>(request: JudgmentRequest<Q>, options?: JudgeOptions): Promise<JudgmentResult<Q>> {
+			return judge.judge(request, {
+				...options,
+				beforeDispatch: agentPauseGate.dispatchHold(options?.signal, options?.beforeDispatch),
+			});
+		},
+	};
 }
 
 /** Bind native transport cancellation even when a withCandidate callback omits its call options. */
@@ -1109,6 +1131,7 @@ function nativeJudge(
 						},
 						{
 							signal: options?.signal,
+							beforeDispatch: options?.beforeDispatch,
 							// Each request is priced at the model its own route reports, before a split judgment sums them.
 							priceUsage: (usage, route) => calculateCost((route && servedModel(route)) ?? model, usage),
 							onPartialUsage: usage => {
