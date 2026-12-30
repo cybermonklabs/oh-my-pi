@@ -4361,6 +4361,48 @@ def selftest():
               if shape else "  the control: the same failure with no shape reads FAIL",
               [got[("macos", c)]["status"] for c in PLATFORM_UNITS] + [vfs["failures"], "pi-vfs::b::y: nextest_outcomes.py:" in vfs["note"]],
               ["FAIL", want, "PASS", ["pi-vfs::b::y"], bool(shape)])
+    # A leg test the report's list does not hold is placed in its own crate: one that passed makes
+    # that crate UNKNOWN, naming it, beside another crate's failure, as it makes the platform
+    # UNKNOWN where the platform would pass. Red before (the platform's rule read only for a PASS
+    # verdict, and each crate took the platform's FAIL apart): pi-walker read PASS with a test the
+    # report does not list. The control: the same leg without that test reads PASS in pi-walker.
+    junit = os.path.join(leg, "junit.xml")
+    for extra, want in (('<testcase classname="pi-walker" name="c::q" time="1"></testcase>', "UNKNOWN"), ("", "PASS")):
+        write("pc/pc-report/tests.tsv", "platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run\n"
+              "macos\thead\tuser\tpi-shell\ta::x\tFAIL\t0/1\t0\t1\t0\t0\nmacos\thead\tuser\tpi-vfs\tb::y\tPASS\t1/1\t0\t0\t0\t0\n"
+              "macos\thead\tuser\tpi-walker\tc::z\tPASS\t1/1\t0\t0\t0\t0\n")
+        write("pc/pc-results-macos-head-user-1/junit.xml", '<testsuites><testsuite name="t">'
+              '<testcase classname="pi-shell" name="a::x" time="1"><failure message="left 1, right 2"/></testcase>'
+              '<testcase classname="pi-vfs" name="b::y" time="1"></testcase>'
+              f'<testcase classname="pi-walker" name="c::z" time="1"></testcase>{extra}</testsuite></testsuites>')
+        pc_report(commit, [("macos", "FAIL (1 failed: pi-shell a::x) run=3 ignored=0")])
+        got = {(r["row"], r["unit"]): r for r in platform_results(pc, commit)}
+        walker = got[("macos", "pi-walker")]
+        check("a platform leg test the report's list does not hold, that passed, makes its own crate UNKNOWN beside "
+              "another crate's failure" if extra else "  the control: the same leg without it reads PASS in that crate",
+              [got[("macos", c)]["status"] for c in PLATFORM_UNITS]
+              + ["pi-walker::c::q: the platform report's test list does not hold it" in walker["note"]],
+              ["FAIL", "PASS", want, bool(extra)])
+    os.remove(junit)
+    # A platform with a result no row names and an UNCHECKED test is read, the UNCHECKED test in its
+    # crate's unit with its self-skip line. Red before (the reader's word for the results no row
+    # names took the name of the per-test lines each case said): platform_results raised
+    # AttributeError. The probe's reach: pi-shell's note names the shape.
+    shape = "nextest_outcomes.py: no row names a <failure> of type 'test wat'"
+    write("pc/pc-report/tests.tsv", "platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run\tshape\n"
+          f"macos\thead\tuser\tpi-shell\ta::x\tFAIL\t0/1\t0\t1\t0\t0\t{shape}\n"
+          "macos\thead\tuser\tpi-vfs\tb::y\tUNCHECKED\t0/1\t0\t0\t0\t0\t\nmacos\thead\tuser\tpi-walker\tc::z\tPASS\t1/1\t0\t0\t0\t0\t\n")
+    pc_report(commit, [("macos", f"UNKNOWN (pc.py: a result this reader has no row for: pi-shell::a::x: {shape}){LEG_COUNTED}"
+                                 "FAIL (1 failed: pi-shell a::x) run=3 ignored=0")])
+    try:
+        got = {(r["row"], r["unit"]): r for r in platform_results(pc, commit)}
+        vfs = got[("macos", "pi-vfs")]
+        read = (vfs.get("unchecked"), bool(vfs.get("skip_lines", {}).get("pi-vfs::b::y")),
+                f"pi-shell::a::x: {shape}" in got[("macos", "pi-shell")]["note"])
+    except AttributeError as e:
+        read = ("raised", type(e).__name__, str(e)[:60])
+    check("a platform with a result no row names and an UNCHECKED test is read, the UNCHECKED test in its crate",
+          read, (["pi-vfs::b::y"], True, True))
     write("pc/pc-report/tests.tsv", "platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run\n"
           "macos\thead\tuser\tpi-shell\ta::x\tPASS\t1/1\t0\t0\t0\t0\nmacos\thead\tuser\tpi-shell\ta::y\tTIMEOUT\t0/1\t0\t0\t1\t0\n")
     pc_list([("pi-shell", "a::x", False), ("pi-shell", "a::y", False), ("pi-shell", "a::slow", True)])
@@ -6329,7 +6371,8 @@ def selftest():
         r, _ = platform_run(f"pcf-shapes-{n}", f"FAIL (1 failed: x) run={2 * n} ignored=0", "FAIL", f"0/{n}", many[:n])
         check("a platform unit's note names each of eight shapes no row names" if n == 8 else "  the control: two, each named",
               [i for i in range(1, n + 1) if f"'test wat {i}'" in r["note"]], list(range(1, n + 1)))
-    row_is = lambda out: next((v for v in ("UNKNOWN", "FAIL", "KNOWN", "PASS") if f"| macOS: pi-shell, platform checks | **{v}** |" in out), None)
+    row_is = lambda out: next((v for v in ("UNKNOWN", "FAIL", "KNOWN", "PASS")
+                               if f"| macOS: pi-shell, pi-vfs, pi-walker, platform checks | **{v}** |" in out), None)
     # A unit whose report counted a failure beside a pass its leg contradicts is weighed as any unit
     # beside a test this reader cannot read (rule (i)): a NEW failure it can read fails it, exit 1,
     # the contradicted test named UNKNOWN; beside known failures alone it reads UNKNOWN, and says
