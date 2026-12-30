@@ -12,8 +12,10 @@ of sami-checks' clippy-baseline.txt (crate<TAB>file<TAB>code<TAB>count<TAB>messa
            compile error with no code (its target was never linted), each place named
   KNOWN    findings, each within the list
   PASS     no finding
-  UNKNOWN  no list in the tree or a line of it that does not parse (named), no record or log, a log
-           line that looks like a cargo message and does not parse, an exit other than 0 or 101 (the
+  UNKNOWN  no list in the tree, a line of it that does not parse, or two lines of it that name
+           one finding (named), no record or log, a record of another attempt than the head
+           build's newest, a log line not read (one that starts with `{` and is not a whole cargo
+           message, or holds `{"reason"` after other text), an exit other than 0 or 101 (the
            time bound named), exit 101 with no finding of the crate's own, a compiler message of
            the crate that gives no finding the reader can place, a unit of the crate that cargo did
            not lint (each named), or the control not caught
@@ -88,18 +90,25 @@ def read_lines(path):
 
 
 def cargo_messages(path):
-    """([message], [number of a line that looks like a cargo message and does not parse]); None
-    when there is no log."""
+    """([message], [number of a line that is not read]); None when there is no log. A line that
+    starts with `{` must parse whole as a cargo message (a JSON object that starts with its
+    `"reason"`), so a record cut short, even to `{"reason`, is a line not read, never a line
+    skipped; so is a line that holds `{"reason"` after other text (a status line written into
+    it). The real logs hold neither: cargo's own text lines never start with `{`."""
     lines = read_lines(path)
     if lines is None:
         return None
     out, unread = [], []
     for n, line in enumerate(lines, 1):
-        if not line.startswith('{"reason":'):
+        if not line.lstrip().startswith("{") and '{"reason"' not in line:
             continue
         try:
-            out.append(json.loads(line))
+            m = json.loads(line) if line.startswith('{"reason":') else None
         except ValueError:
+            m = None
+        if isinstance(m, dict) and isinstance(m.get("reason"), str):
+            out.append(m)
+        else:
             unread.append(n)
     return out, unread
 
@@ -254,12 +263,13 @@ def not_linted(log, crate, metadata):
 
 
 def read_known(path):
-    """({(crate, file, code, message): count}, None), or (None, why) when the list is missing or a
-    line does not parse: the platform then reads UNKNOWN, the list named."""
+    """({(crate, file, code, message): count}, None), or (None, why) when the list is missing, a
+    line does not parse, or two lines name the same finding (both named; neither count is taken):
+    the platform then reads UNKNOWN, the list named."""
     lines = read_lines(path)
     if lines is None:
         return None, "no list"
-    known = {}
+    known, first = {}, {}
     for n, line in enumerate(lines, 1):
         if not line.strip() or line.startswith("#"):
             continue
@@ -267,6 +277,9 @@ def read_known(path):
         if len(parts) != 5 or not parts[3].isdigit():
             return None, f"line {n} is not crate<TAB>file<TAB>code<TAB>count<TAB>message"
         crate, f, code, count, msg = parts
+        if (crate, f, code, msg) in first:
+            return None, f"lines {first[(crate, f, code, msg)]} and {n} name the same finding ({crate} {f} {code}: {msg[:120]})"
+        first[(crate, f, code, msg)] = n
         known[(crate, f, code, msg)] = int(count)
     return known, None
 
@@ -326,8 +339,9 @@ def judge_crate(crate, c, d, known, metadata):
         gap += f"; {len(stale)} list line(s) with fewer places here are not called stale, as a unit not linted may hold them"
         stale = []
     if unread:
-        return r("UNKNOWN", beyond, f"log line(s) {', '.join(map(str, unread[:12]))} look like cargo messages and do not parse, "
-                                    "so their findings are unread", stale, within)
+        held = f"; {len(stale)} list line(s) with fewer places here are not called stale, as a line not read may hold them" if stale else ""
+        return r("UNKNOWN", beyond, f"log line(s) {', '.join(map(str, unread[:12]))} are not whole cargo messages (cut short, or "
+                                    f"behind other text), so their findings are unread{held}", (), within)
     lost = dropped(log, units(metadata, crate)[0], c["dir"], own)
     if lost:
         return r("UNKNOWN", beyond, f"{len(lost)} compiler message(s) of {crate} give no finding the reader can place, "
@@ -368,16 +382,38 @@ def list_lines(crate, c, d, known, metadata):
         else:
             out.append(f"{crate}\t{f}\t{code}\t{len(locs)}\t{msg}")
     if unread:
-        out.append(f"# {crate}: log lines that did not parse, so their findings are missing here: {', '.join(map(str, unread[:12]))}")
+        out.append(f"# {crate}: log lines not read (not whole cargo messages), so their findings are missing here: {', '.join(map(str, unread[:12]))}")
     return out
 
 
 RANK = {"FAIL": 0, "UNKNOWN": 1, "KNOWN": 2, "PASS": 3}
 
 
-def judge(platform, d, crates, head):
+def unlinted_features(metadata, crate):
+    """The features of CRATE that cargo does not turn on by default, sorted: `cargo clippy` lints
+    the default features alone, on every platform and in sami-checks' clippy row, so code under
+    them is linted nowhere. None when the metadata cannot be read or names no such package."""
+    try:
+        with open(metadata, encoding="utf-8") as f:
+            pkg = next((p for p in json.load(f)["packages"] if p["name"] == crate), None)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if pkg is None:
+        return None
+    feats = pkg.get("features") or {}
+    on, todo = set(), list(feats.get("default", ()))
+    while todo:
+        x = todo.pop()
+        if x in feats and x not in on:
+            on.add(x)
+            todo += feats[x]
+    return sorted(set(feats) - on - {"default"})
+
+
+def judge(platform, d, crates, head, attempt=None):
     """One platform's result: {platform, verdict, note, crates: [crate result], lines: [list line]}.
-    D is the folder lint wrote (OUT); CRATES the clippy input's; HEAD the commit the run tests."""
+    D is the folder lint wrote (OUT); CRATES the clippy input's; HEAD the commit the run tests;
+    ATTEMPT, when given, the run attempt whose record alone counts (the newest of the head build)."""
     def whole(note):
         return {"platform": platform, "verdict": "UNKNOWN", "note": note, "lines": [],
                 "crates": [dict(judge_crate(c, None, d, {}, ""), note=note) for c in crates]}
@@ -386,11 +422,15 @@ def judge(platform, d, crates, head):
         with open(os.path.join(d, "record.json"), encoding="utf-8") as f:
             rec = json.load(f)
     except (OSError, ValueError):
-        return whole("no clippy record: the head build job did not run its clippy step, or the scan refused its logs")
+        return whole("no clippy record" + (f" from attempt {attempt}" if attempt is not None else "")
+                     + ": the head build job did not run its clippy step, or the scan refused its logs")
     if rec.get("sha") != head:
         return whole(f"the clippy record is of {rec.get('sha') or '(no commit)'}, not the head {head}")
     if rec.get("platform") != platform:
         return whole(f"the clippy record is of the platform {rec.get('platform')}, not {platform}")
+    if attempt is not None and str(rec.get("attempt")) != str(attempt):
+        return whole(f"the clippy record is of attempt {rec.get('attempt') or '(none named)'}, not attempt {attempt}, "
+                     "the newest of the head build, so it is not the newest result")
     listed = KNOWN_IN_TREE.format(platform)
     known, why = read_known(os.path.join(d, "known.txt")) if rec.get("known") == "present" else (None, "no list")
     if known is None:
@@ -399,6 +439,8 @@ def judge(platform, d, crates, head):
         return whole(f"cargo metadata failed (exit {rec.get('metadata_exit')}), so no crate was linted")
     metadata = os.path.join(d, "metadata.json")
     results = [judge_crate(c, rec.get("crates", {}).get(c), d, known, metadata) for c in crates]
+    for x in results:
+        x["features_not_linted"] = unlinted_features(metadata, x["crate"]) or []
     lines = []
     for c in crates:
         lines += list_lines(c, rec.get("crates", {}).get(c), d, known, metadata)
@@ -407,35 +449,31 @@ def judge(platform, d, crates, head):
             "crates": results, "lines": lines, "rustc": rec.get("rustc", "?"), "clippy": rec.get("clippy", "?")}
 
 
-def head_build_dir(builds_dir, platform):
-    """The clippy folder of PLATFORM's head build in BUILDS_DIR: pc-build-<platform>-head/clippy, or,
-    where the artifact name carries the run attempt (pc-build-<platform>-head-a<N>), the newest
-    attempt that holds a clippy record (a re-run of failed legs builds nothing). With none, the
-    plain folder, which judge reads as no record."""
-    plain = os.path.join(str(builds_dir), f"pc-build-{platform}-head", "clippy")
-    if os.path.isdir(plain):
-        return plain
-    try:
-        names = os.listdir(str(builds_dir))
-    except OSError:
-        names = []
-    attempts = sorted(((int(m.group(1)), os.path.join(str(builds_dir), n, "clippy")) for n in names
-                       if (m := re.fullmatch(rf"pc-build-{re.escape(platform)}-head-a(\d+)", n))), reverse=True)
-    for _, p in attempts:
-        if os.path.isfile(os.path.join(p, "record.json")):
-            return p
-    return plain
-
-
-def report(builds_dir, out_dir, env):
+def report(builds_dir, out_dir, env, head_dirs=None):
     """The summary's clippy section (markdown lines) and whether it passed; writes
     OUT_DIR/clippy.json and OUT_DIR/clippy-lines-<platform>.txt. A platform the run asks for whose
-    result is not PASS or KNOWN fails the run."""
+    result is not PASS or KNOWN fails the run.
+
+    Only the newest attempt of each head build counts. HEAD_DIRS, {platform: (folder, attempt,
+    note)}, is the build folder (pc-build-<platform>-head-a<N>) of the attempt the caller found the
+    build job last ran in, and a note when it could not tell (the platform then reads no better
+    than UNKNOWN). Without it the folder is pc-build-<platform>-head, whose name holds no attempt:
+    its record must then be of this report's own attempt (GITHUB_RUN_ATTEMPT), since a record of
+    an older one may be the newest or may be one a newer attempt left no record beside."""
     crates = [c for c in env.get("PC_CLIPPY", "").split(",") if c]
     platforms = [p for p in env.get("PC_PLATFORMS", "").split(",") if p in PLATFORM_CFG]
     head = env.get("PC_HEAD", "")
-    dirs = {p: head_build_dir(builds_dir, p) for p in platforms}
-    got = [dict(judge(p, dirs[p], crates, head), artifact=os.path.basename(os.path.dirname(dirs[p]))) for p in platforms]
+    got = []
+    for p in platforms:
+        if head_dirs is None:
+            folder, attempt, why = os.path.join(str(builds_dir), f"pc-build-{p}-head"), env.get("GITHUB_RUN_ATTEMPT") or "1", ""
+        else:
+            folder, attempt, why = head_dirs[p]
+        g = dict(judge(p, os.path.join(str(folder), "clippy"), crates, head, attempt), artifact=os.path.basename(str(folder)))
+        if why:
+            g["note"] = "; ".join(x for x in (why, g["note"]) if x)
+            g["verdict"] = min((g["verdict"], "UNKNOWN"), key=RANK.get)
+        got.append(g)
     md = ["## Clippy on the macOS and Windows head trees", "",
           f"crates `{','.join(crates)}`, each linted with `cargo clippy --all-targets` on the head tree before its build and "
           "judged against the platform's list in the tree (`.github/platform-checks/clippy-known-<platform>.txt`): a finding "
@@ -466,6 +504,8 @@ def report(builds_dir, out_dir, env):
                 md.append(f"    - NOT LINTED `{u}`: {why}")
             for s in x["stale"][:40]:
                 md.append(f"    - STALE `{s}`")
+            for f in x.get("features_not_linted", []):
+                md.append(f"  - {x['crate']}: feature `{f}` is linted on no platform (clippy lints the default features)")
     md.append("")
     os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(str(out_dir), "clippy.json"), "w", encoding="utf-8") as f:
@@ -530,7 +570,8 @@ def lint(platform, tree, out):
     crates = [c for c in os.environ.get("PC_CLIPPY", "").split(",") if c]
     os.makedirs(out, exist_ok=True)
     rec = {"platform": platform, "sha": say(["git", "rev-parse", "HEAD"], tree), "rustc": say(["rustc", "-V"], tree),
-           "clippy": say(["cargo", "clippy", "-V"], tree), "target_dir": os.environ.get("CARGO_TARGET_DIR", ""), "crates": {}}
+           "clippy": say(["cargo", "clippy", "-V"], tree), "target_dir": os.environ.get("CARGO_TARGET_DIR", ""),
+           "attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""), "run_id": os.environ.get("GITHUB_RUN_ID", ""), "crates": {}}
 
     def save():
         with open(os.path.join(out, "record.json"), "w", encoding="utf-8") as f:
@@ -645,8 +686,12 @@ def selftest():
         def tgt(kind, name, test):
             return {"kind": [kind], "name": name, "src_path": f"C:\\t\\crates\\pi-shell\\{name}.rs", "test": test}
 
+        # Features: `utils` is on by default (and with it `util.cat`); `alloc-stats` and
+        # `no-safepoint-check` are not, so no platform lints their code.
         write("metadata.json", json.dumps({"workspace_root": "C:\\t", "packages": [{
-            "name": "pi-shell", "manifest_path": manifest, "targets": [
+            "name": "pi-shell", "manifest_path": manifest, "features": {
+                "default": ["utils"], "utils": ["util.cat", "dep:x"], "util.cat": [], "alloc-stats": [], "no-safepoint-check": []},
+            "targets": [
                 tgt("lib", "pi_shell", True), tgt("bin", "obash", True), tgt("test", "ta", True),
                 tgt("bench", "bb", False), tgt("example", "ex", False), tgt("custom-build", "build-script-build", False)]}]}))
 
@@ -730,7 +775,25 @@ def selftest():
         check("a dependency that did not compile: every unit named, no stale line",
               (r["verdict"], len(r["not_linted"]), r["stale"]), ("UNKNOWN", 8, []))
         r = jc(cast + cast[:50] + "\n")
-        check("a cargo message line that does not parse: UNKNOWN", (r["verdict"], "do not parse" in r["note"]), ("UNKNOWN", True))
+        check("a cargo message line that does not parse: UNKNOWN", (r["verdict"], "are not whole cargo messages" in r["note"]), ("UNKNOWN", True))
+        # A record cut short (a log line that ends inside its reason) is a line not read: a finding
+        # beyond the list cut to 8 bytes reads UNKNOWN, never PASS; cut beside a listed finding,
+        # UNKNOWN, never KNOWN, and the list line it may hold is not called stale.
+        for cut in ('{"reason', "{", '  {"reason":"compiler-mess'):
+            r = jc(cut + "\n", known_file="known-0.txt")
+            check(f"a record cut to {cut!r} alone: UNKNOWN, its line named", (r["verdict"], r["note"].startswith("log line(s) 9 ")),
+                  ("UNKNOWN", True))
+        r = jc(cast + hashes[:8] + "\n")
+        check("a record cut to 8 bytes beside a listed finding: UNKNOWN, no stale line", (r["verdict"], r["known"], r["stale"]),
+              ("UNKNOWN", 1, []))
+        # A cargo message behind other text on its line is not read: it is named, not skipped.
+        r = jc(cast + "    Checking pi-shell v0.1.0 " + hashes)
+        check("a cargo message behind a status line: UNKNOWN, its line named", (r["verdict"], r["note"].startswith("log line(s) 10 ")),
+              ("UNKNOWN", True))
+        # The control: cargo's own text lines (no `{` first, no `{"reason"`) are not cargo messages.
+        r = jc(cast + "   Compiling pi-shell v0.1.0 (C:\\t\\crates\\pi-shell)\nwarning: build failed, waiting for other jobs to finish...\n"
+                      "  --> crates\\pi-shell\\src\\lib.rs:1:1 {not json}\n")
+        check("cargo's text lines beside a listed finding: KNOWN", r["verdict"], "KNOWN")
         r = jc(msg("C:\\t\\target\\debug\\build\\pi-shell-0\\out\\gen.rs", 7, "clippy::doc_markdown", "x"), known_file="known-0.txt")
         check("a message of the crate the reader cannot place (outside its directory): UNKNOWN",
               (r["verdict"], "give no finding the reader can place" in r["note"]), ("UNKNOWN", True))
@@ -744,6 +807,13 @@ def selftest():
         check("a malformed list line is named", read_known(write("bad.txt", "pi-shell\tx\tcode\tmany\tmsg\n")),
               (None, "line 1 is not crate<TAB>file<TAB>code<TAB>count<TAB>message"))
         check("a missing list", read_known(os.path.join(d, "absent.txt")), (None, "no list"))
+        dup = ("pi-shell\tcrates/pi-shell/src/c.rs\tclippy::doc_markdown\t1\titem in documentation is missing backticks\n# between\n"
+               "pi-shell\tcrates/pi-shell/src/c.rs\tclippy::doc_markdown\t5\titem in documentation is missing backticks\n")
+        check("a list that names one finding twice is refused, both lines named", read_known(write("dup.txt", dup)),
+              (None, "lines 1 and 3 name the same finding (pi-shell crates/pi-shell/src/c.rs clippy::doc_markdown: "
+                     "item in documentation is missing backticks)"))
+        check("the same file, code and message under another crate is another finding",
+              read_known(write("two.txt", dup.replace("pi-shell\t", "pi-vfs\t", 1)))[1], None)
         write("c.log", whole + cast + hashes + broken)
         known, _ = read_known(os.path.join(d, "known-1.txt"))
         lines = list_lines("pi-shell", entry, d, known, meta)
@@ -764,7 +834,7 @@ def selftest():
         with open(os.path.join(pdir, "clippy-pi-shell.log"), "w", encoding="utf-8") as f:
             f.write(whole + cast)
         shutil.copyfile(os.path.join(d, "known-1.txt"), os.path.join(pdir, "known.txt"))
-        rec = {"platform": "windows", "sha": head, "known": "present", "metadata_exit": 0,
+        rec = {"platform": "windows", "sha": head, "known": "present", "metadata_exit": 0, "attempt": "1",
                "crates": {"pi-shell": dict(entry, log="clippy-pi-shell.log")}}
 
         def platform(r=rec, crates=("pi-shell",)):
@@ -772,7 +842,15 @@ def selftest():
                 json.dump(r, f)
             return judge("windows", pdir, list(crates), head)
 
-        check("a platform whose crates are KNOWN reads KNOWN", platform()["verdict"], "KNOWN")
+        g = platform()
+        check("a platform whose crates are KNOWN reads KNOWN, and names the features no platform lints",
+              (g["verdict"], g["crates"][0]["features_not_linted"]), ("KNOWN", ["alloc-stats", "no-safepoint-check"]))
+        check("the features of a crate the metadata lacks are not known", unlinted_features(meta, "pi-x"), None)
+        shutil.copyfile(os.path.join(d, "dup.txt"), os.path.join(pdir, "known.txt"))
+        g = platform()
+        check("a list in the tree that names one finding twice: UNKNOWN, both lines named",
+              (g["verdict"], "lines 1 and 3 name the same finding" in g["note"]), ("UNKNOWN", True))
+        shutil.copyfile(os.path.join(d, "known-1.txt"), os.path.join(pdir, "known.txt"))
         check("a crate of the input the record lacks: UNKNOWN", platform(crates=("pi-shell", "pi-vcs"))["verdict"], "UNKNOWN")
         check("a record of another commit", platform(dict(rec, sha="b" * 40))["verdict"], "UNKNOWN")
         g = platform(dict(rec, known="absent"))
@@ -789,33 +867,63 @@ def selftest():
         check("the report: a KNOWN platform passes, and clippy.json gives its verdict", (ok, back["head"], back["platforms"]["windows"]["verdict"]),
               (True, head, "KNOWN"))
         check("the report names the stale line", any("STALE `crates/pi-shell/src/c.rs" in l for l in md), True)
+        check("the report and clippy.json name each feature no platform lints",
+              ([l for l in md if "is linted on no platform" in l], back["platforms"]["windows"]["crates"][0]["features_not_linted"]),
+              (["  - pi-shell: feature `alloc-stats` is linted on no platform (clippy lints the default features)",
+                "  - pi-shell: feature `no-safepoint-check` is linted on no platform (clippy lints the default features)"],
+               ["alloc-stats", "no-safepoint-check"]))
         shutil.copyfile(os.path.join(d, "known-0.txt"), os.path.join(pdir, "known.txt"))
         md, ok = report(os.path.join(d, "builds"), os.path.join(d, "out"), env)
         check("the report: a finding beyond the list fails the run, named",
               (ok, any("FAILED `crates/pi-shell/src/sys/spawn/windows/mod.rs:40" in l for l in md)), (False, True))
         md, ok = report(os.path.join(d, "builds"), os.path.join(d, "out"), dict(env, PC_PLATFORMS="windows,macos"))
         check("the report: a platform with no record fails the run", ok, False)
-        # Artifact names that carry the run attempt (pc-build-<platform>-head-a<N>): the newest attempt
-        # with a clippy record is read, by number, and the summary names it.
-        builds = os.path.join(d, "builds")
-        os.rename(os.path.join(builds, "pc-build-windows-head"), os.path.join(builds, "pc-build-windows-head-a1"))
-        md, ok = report(builds, os.path.join(d, "out"), env)
-        check("attempt names: the only attempt is read", (ok, any("FAILED `crates/pi-shell/src/sys/spawn/windows/mod.rs:40" in l for l in md),
-              any("read from pc-build-windows-head-a1" in l for l in md)), (False, True, True))
-        os.makedirs(os.path.join(builds, "pc-build-windows-head-a2", "clippy"))
-        md, ok = report(builds, os.path.join(d, "out"), env)
-        check("attempt names: an attempt with no clippy record is passed over", (ok, any("read from pc-build-windows-head-a1" in l for l in md)),
-              (False, True))
-        shutil.rmtree(os.path.join(builds, "pc-build-windows-head-a2"))
-        shutil.copytree(os.path.join(builds, "pc-build-windows-head-a1"), os.path.join(builds, "pc-build-windows-head-a2"))
-        shutil.copyfile(os.path.join(d, "known-1.txt"), os.path.join(builds, "pc-build-windows-head-a2", "clippy", "known.txt"))
-        md, ok = report(builds, os.path.join(d, "out"), env)
-        check("attempt names: the newer attempt's record is read", (ok, any("read from pc-build-windows-head-a2" in l for l in md)), (True, True))
-        shutil.copytree(os.path.join(builds, "pc-build-windows-head-a1"), os.path.join(builds, "pc-build-windows-head-a10"))
-        with open(os.path.join(builds, "pc-build-windows-head-a10", "clippy", "record.json"), "w", encoding="utf-8") as f:
-            json.dump(dict(rec, sha="b" * 40), f)
-        md, ok = report(builds, os.path.join(d, "out"), env)
-        check("attempt names: attempt 10 is newer than attempt 2", (ok, any("read from pc-build-windows-head-a10" in l for l in md)), (False, True))
+        # Only the newest attempt of the head build counts. An artifact name with no attempt
+        # (pc-build-<platform>-head): the record must be of this report's own attempt.
+        builds, out = os.path.join(d, "builds"), os.path.join(d, "out")
+        plain, a1, a2 = (os.path.join(builds, f"pc-build-windows-head{s}") for s in ("", "-a1", "-a2"))
+
+        def put(folder, r):
+            with open(os.path.join(folder, "clippy", "record.json"), "w", encoding="utf-8") as f:
+                json.dump(r, f)
+
+        shutil.copyfile(os.path.join(d, "known-1.txt"), os.path.join(pdir, "known.txt"))
+        md, ok = report(builds, out, dict(env, GITHUB_RUN_ATTEMPT="2"))
+        check("a re-run whose record is of an older attempt: UNKNOWN, both attempts named",
+              (ok, any("the clippy record is of attempt 1, not attempt 2" in l for l in md)), (False, True))
+        put(plain, dict(rec, attempt=""))
+        md, ok = report(builds, out, env)
+        check("a record that names no attempt: UNKNOWN", (ok, any("attempt (none named), not attempt 1" in l for l in md)), (False, True))
+        put(plain, dict(rec, attempt="2"))
+        md, ok = report(builds, out, dict(env, GITHUB_RUN_ATTEMPT="2"))
+        check("a re-run in which the build ran again: its record is read", ok, True)
+        # Artifact names that carry the attempt (pc-build-<platform>-head-a<N>): the caller names
+        # the attempt the build job last ran in (pc.py: the run's job list).
+        os.rename(plain, a1)
+        put(a1, rec)
+        os.makedirs(a2)
+        md, ok = report(builds, out, env, {"windows": (a2, 2, "")})
+        check("the build ran again in attempt 2 and left no clippy record: UNKNOWN, not attempt 1's KNOWN",
+              (ok, any("no clippy record from attempt 2" in l for l in md), any("read from pc-build-windows-head-a2" in l for l in md)),
+              (False, True, True))
+        md, ok = report(builds, out, env, {"windows": (a1, 1, "")})
+        check("the build last ran in attempt 1: attempt 1's record is read", (ok, any("read from pc-build-windows-head-a1" in l for l in md)),
+              (True, True))
+        shutil.rmtree(a2)
+        shutil.copytree(a1, a2)
+        md, ok = report(builds, out, env, {"windows": (a2, 2, "")})
+        check("a record in attempt 2's folder that is of attempt 1: UNKNOWN",
+              (ok, any("the clippy record is of attempt 1, not attempt 2" in l for l in md)), (False, True))
+        put(a2, dict(rec, attempt="2"))
+        md, ok = report(builds, out, env, {"windows": (a2, 2, "")})
+        check("attempt 2's own record is read", (ok, any("read from pc-build-windows-head-a2" in l for l in md)), (True, True))
+        why = "the attempt it last ran in is UNKNOWN (the run's job list is incomplete); read attempt 2, its newest artifact"
+        md, ok = report(builds, out, env, {"windows": (a2, 2, why)})
+        check("a build whose last attempt the caller could not tell: no better than UNKNOWN, the reason named",
+              (ok, any(l.startswith(f"- windows: **UNKNOWN** ({why}") for l in md)), (False, True))
+        shutil.copyfile(os.path.join(d, "known-0.txt"), os.path.join(a2, "clippy", "known.txt"))
+        md, ok = report(builds, out, env, {"windows": (a2, 2, why)})
+        check("... and a finding beyond the list there still fails", (ok, any(l.startswith("- windows: **FAIL**") for l in md)), (False, True))
 
         check("plan: empty", plan({"PC_CLIPPY": "", "PC_PLATFORMS": "ubuntu"}), None)
         check("plan: a list and a platform", plan({"PC_CLIPPY": "pi-shell,pi-vcs", "PC_PLATFORMS": "macos"}), None)
@@ -827,8 +935,9 @@ def selftest():
         print(f"SELFTEST FAIL {m}")
     if misses:
         return 1
-    print("SELFTEST OK: clippy's reading of findings, units and the control, the known list (listed, new, stale, missing, "
-          "malformed), the platform's record and the report")
+    print("SELFTEST OK: clippy's reading of findings, units and the control, log lines cut short or behind other text, the "
+          "known list (listed, new, stale, missing, malformed, a finding named twice), the features no platform lints, the "
+          "platform's record, its attempt and the report")
     return 0
 
 

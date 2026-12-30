@@ -928,26 +928,33 @@ UNCODED_ERROR = "error"
 
 
 def cargo_messages(path):
-    """The cargo messages of a `--message-format=json` log, and the numbers of its lines that look
-    like cargo messages (`{"reason":`) but do not parse: ([message], [line number]). None when there
-    is no log."""
+    """The cargo messages of a `--message-format=json` log, and the numbers of its lines not read:
+    ([message], [line number]). None when there is no log. A line that starts with `{` must parse
+    whole as a cargo message (a JSON object that starts with its `"reason"`), so a record cut short,
+    even to `{"reason`, is a line not read, never a line skipped; so is a line that holds
+    `{"reason"` after other text (a status line written into it). cargo's own text lines never
+    start with `{`."""
     lines = read_lines(path)
     if lines is None:
         return None
     out, unread = [], []
     for n, line in enumerate(lines, 1):
-        if not line.startswith('{"reason":'):
+        if not line.lstrip().startswith("{") and '{"reason"' not in line:
             continue
         try:
-            out.append(json.loads(line))
+            m = json.loads(line) if line.startswith('{"reason":') else None
         except ValueError:
+            m = None
+        if isinstance(m, dict) and isinstance(m.get("reason"), str):
+            out.append(m)
+        else:
             unread.append(n)
     return out, unread
 
 
 def clippy_diagnostics(path):
-    """The findings in a `cargo clippy --message-format=json` log, and the numbers of its lines that
-    look like cargo messages (`{"reason":`) but do not parse: ({(file, code, message): {(line,
+    """The findings in a `cargo clippy --message-format=json` log, and the numbers of its lines not
+    read (cargo_messages: a record cut short, or one behind other text): ({(file, code, message): {(line,
     column)}}, [line number]). A finding is a compiler message with a primary span and a code: its
     lint or error code (diagnostic `code.code`), or UNCODED_ERROR for an error with none. The same
     finding in several of a crate's targets (a module that the lib test and a test binary both
@@ -1025,6 +1032,9 @@ def read_clippy_baseline(path):
         if len(parts) != 5 or not parts[3].isdigit():
             sys.exit(f"{path}:{n}: want crate<TAB>file<TAB>code<TAB>count<TAB>message")
         crate, f, code, count, msg = parts
+        if (crate, f, code, msg) in base:
+            first = next(i for i, l in enumerate(lines, 1) if l.split("\t", 4)[:3] + l.split("\t", 4)[4:] == [crate, f, code, msg])
+            sys.exit(f"{path}:{n}: the same finding as line {first} ({crate} {f} {code}: {msg[:120]}): one line a finding")
         base[(crate, f, code, msg)] = int(count)
     return base
 
@@ -1204,6 +1214,7 @@ def parse_clippy(log, exit_code, secs, crate, crate_dir, ctl_log, ctl_file, meta
         res = result("clippy", crate, "runner", status, exit_code, secs, failed=len(failures), failures=failures, note=note)
         res["baseline_fell"] = list(fell)
         res["not_linted"] = list(unlinted)
+        res["features_not_linted"] = clippy_unlinted_features(metadata, crate) or []
         return res
 
     if crate_dir == "-":
@@ -1411,18 +1422,26 @@ def platform_clippy_units():
     return [(p, PLATFORM_CLIPPY_UNIT, "runner") for p in PLATFORMS] if os.environ.get("SC_PLATFORM_CLIPPY") else []
 
 
-def platform_clippy_results(pc_dir, commit):
+PLATFORM_CLIPPY_RANK = ("FAIL", "UNKNOWN", "KNOWN", "PASS")
+
+
+def platform_clippy_results(pc_dir, commit, wanted):
     """One result per platform in PLATFORMS, unit `clippy`, from pc-report/clippy.json (the clippy
     step of the platform's head build, judged by .github/platform-checks/clippy.py against the
     platform's list in the tested tree). The status is the platform's verdict (PASS, KNOWN, FAIL,
     UNKNOWN); each finding beyond the list is a failure, `crate: file:line: code: message`; each stale
     list line is listed as the clippy row lists a fallen baseline line, never a failure; each unit
-    clippy did not lint is named. No clippy.json beside the report's verdicts.tsv, one that does not
-    parse, one of another commit, a platform it gives no result for, a FAIL with no finding named,
-    or a PASS or KNOWN with one reads UNKNOWN."""
+    clippy did not lint is named, and each feature no platform lints. WANTED: the crates the run
+    asked for (SC_PLATFORM_CLIPPY). No clippy.json beside the report's verdicts.tsv, one that does
+    not parse, one of another commit or of other crates than WANTED, a platform it gives no result
+    for, a crate of WANTED with no result there (or two), a crate result with no verdict, a platform
+    verdict better than its worst crate's, a FAIL with no finding named, or a PASS or KNOWN with one
+    reads UNKNOWN, each crate named."""
     def unknown(note, platforms=PLATFORMS):
         return [result(p, PLATFORM_CLIPPY_UNIT, "runner", "UNKNOWN", "-", 0, note=note) for p in platforms]
 
+    if not wanted:
+        return unknown("the run asked the platform checks for clippy on no crate")
     where = [dirpath for dirpath, _, names in os.walk(pc_dir) if "clippy.json" in names and "verdicts.tsv" in names]
     if len(where) != 1:
         return unknown(f"the platform checks' report has no clippy.json to read ({len(where)} found beside a verdicts.tsv)")
@@ -1434,6 +1453,8 @@ def platform_clippy_results(pc_dir, commit):
         return unknown(f"the platform checks' clippy.json does not read: {e}")
     if data.get("head") != commit:
         return unknown(f"the platform checks' clippy.json is of head {data.get('head') or '(none named)'}, not {commit}")
+    if not isinstance(data.get("crates"), list) or sorted(map(str, data["crates"])) != sorted(wanted):
+        return unknown(f"the platform checks linted the crates {data.get('crates')!r}, not {','.join(wanted)}, the run's")
     out = []
     for p in PLATFORMS:
         g = platforms.get(p) if isinstance(platforms, dict) else None
@@ -1441,11 +1462,26 @@ def platform_clippy_results(pc_dir, commit):
             out += unknown(f"the platform checks' clippy.json gives no result for {p}", [p])
             continue
         crates = [x for x in g["crates"] if isinstance(x, dict)]
+        names = [str(x.get("crate")) for x in crates]
+        gaps = [f"no result for {c}" for c in wanted if c not in names]
+        gaps += [f"{names.count(c)} results for {c}" for c in dict.fromkeys(names) if names.count(c) > 1]
+        gaps += [f"a result for {c}, which the run did not ask for" for c in dict.fromkeys(names) if c not in wanted]
+        gaps += [f"{x.get('crate')} gives no verdict ({x.get('verdict')!r})" for x in crates if x.get("verdict") not in PLATFORM_CLIPPY_RANK]
+        if len(crates) != len(g["crates"]):
+            gaps.append(f"{len(g['crates']) - len(crates)} crate result(s) that are not objects")
+        if g.get("verdict") not in PLATFORM_CLIPPY_RANK:
+            gaps.append(f"the platform gives no verdict ({g.get('verdict')!r})")
         failures = [f"{x.get('crate')}: {f}" for x in crates for f in x.get("failures") or ()]
-        status = g.get("verdict") if g.get("verdict") in ("PASS", "KNOWN", "FAIL", "UNKNOWN") else "UNKNOWN"
+        status = g.get("verdict") if g.get("verdict") in PLATFORM_CLIPPY_RANK else "UNKNOWN"
+        worst = min((x["verdict"] for x in crates if x.get("verdict") in PLATFORM_CLIPPY_RANK), key=PLATFORM_CLIPPY_RANK.index, default="UNKNOWN")
+        if PLATFORM_CLIPPY_RANK.index(status) > PLATFORM_CLIPPY_RANK.index(worst):
+            gaps.append(f"the platform reads {status}, better than its worst crate's {worst}")
         said = [f"{x.get('crate')} {x.get('verdict')}: {x.get('note')}" for x in crates if x.get("verdict") != "PASS"]
         note = "; ".join(([g["note"]] if g.get("note") else []) + said)[:2000]
-        if (status == "FAIL") != bool(failures):
+        if gaps:
+            note = f"the crate results do not hold the platform's verdict ({g.get('verdict')}): {'; '.join(gaps)}; {note}"[:2000]
+            status = "UNKNOWN"
+        elif (status == "FAIL") != bool(failures):
             note = f"the verdict ({g.get('verdict')}) and the findings it names ({len(failures)}) disagree; {note}"
             status = "UNKNOWN"
         r = result(p, PLATFORM_CLIPPY_UNIT, "runner", status, ",".join(str(x.get("exit", "-")) for x in crates) or "-",
@@ -1453,24 +1489,56 @@ def platform_clippy_results(pc_dir, commit):
         listed = PLATFORM_CLIPPY_LIST.format(p)
         r["baseline_fell"] = [f"{x.get('crate')}: {s} ({listed})" for x in crates for s in x.get("stale") or ()]
         r["not_linted"] = [[f"{x.get('crate')} {u}", why] for x in crates for u, why in x.get("not_linted") or ()]
+        r["features_not_linted"] = [f"{x.get('crate')} {f}" for x in crates for f in x.get("features_not_linted") or ()]
         out.append(r)
     return out
 
 
 def write_platform_clippy(pc_dir, out_dir):
     """The platform rows' clippy units, written beside their test units, when the run asked for
-    them (SC_PLATFORM_CLIPPY)."""
+    them (SC_PLATFORM_CLIPPY, the crates)."""
     if not os.environ.get("SC_PLATFORM_CLIPPY"):
         return
-    for r in platform_clippy_results(pc_dir, os.environ.get("SC_COMMIT", "")):
+    wanted = [c for c in os.environ["SC_PLATFORM_CLIPPY"].split(",") if c]
+    for r in platform_clippy_results(pc_dir, os.environ.get("SC_COMMIT", ""), wanted):
         with open(os.path.join(out_dir, f"{r['row']}-{PLATFORM_CLIPPY_UNIT}.json"), "w", encoding="utf-8") as f:
             json.dump(r, f)
         print(f"PLATFORM {r['row']} {PLATFORM_CLIPPY_UNIT} {r['status']}: {r['failed']} finding(s) beyond the list {r['note'][:300]}")
 
 
+def clippy_unlinted_features(metadata, crate):
+    """The features of CRATE that cargo does not turn on by default, sorted: clippy lints the
+    default features alone, in the clippy row and on every platform, so code under them is linted
+    nowhere. None when the metadata cannot be read or names no such package."""
+    try:
+        with open(metadata, encoding="utf-8") as f:
+            pkg = next((p for p in json.load(f)["packages"] if p["name"] == crate), None)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if pkg is None:
+        return None
+    feats = pkg.get("features") or {}
+    on, todo = set(), list(feats.get("default", ()))
+    while todo:
+        x = todo.pop()
+        if x in feats and x not in on:
+            on.add(x)
+            todo += feats[x]
+    return sorted(set(feats) - on - {"default"})
+
+
+def clippy_features_details(title, r):
+    """The summary's line naming each feature of a clippy unit that no platform lints, or none."""
+    fs = r.get("features_not_linted") or []
+    return [f"- **{title}** `{r['unit']}`: linted on no platform (clippy lints the default features alone): "
+            + ", ".join(f"feature `{f}`" for f in fs)] if fs else []
+
+
 def selftest_platform_clippy(check, d):
     """The platform rows' clippy units: platform_clippy_results on hand-made clippy.json files, and
-    the gate SC_PLATFORM_CLIPPY puts on the units expected and written."""
+    the gate SC_PLATFORM_CLIPPY puts on the units expected and written. And the readers both clippy
+    rows share: a log line cut short or behind other text, a baseline that names a finding twice,
+    the features no platform lints."""
     import contextlib
     import io
 
@@ -1480,14 +1548,14 @@ def selftest_platform_clippy(check, d):
     with open(os.path.join(rep, "verdicts.tsv"), "w", encoding="utf-8") as f:
         f.write("platform\ttree\tuser\tverdict\n")
 
-    def clippy_json(head, platforms):
+    def clippy_json(head, platforms, crates=("pi-shell",), wanted=("pi-shell",)):
         with open(os.path.join(rep, "clippy.json"), "w", encoding="utf-8") as f:
-            json.dump({"head": head, "crates": ["pi-shell"], "platforms": platforms}, f)
-        return {r["row"]: r for r in platform_clippy_results(os.path.join(d, "pcc"), commit)}
+            json.dump({"head": head, "crates": list(crates), "platforms": platforms}, f)
+        return {r["row"]: r for r in platform_clippy_results(os.path.join(d, "pcc"), commit, list(wanted))}
 
-    def crate(verdict, failures=(), stale=(), not_linted=(), note=""):
-        return {"crate": "pi-shell", "verdict": verdict, "exit": "0", "seconds": 30, "failures": list(failures), "known": 2,
-                "stale": list(stale), "not_linted": [list(x) for x in not_linted], "note": note}
+    def crate(verdict, failures=(), stale=(), not_linted=(), note="", name="pi-shell", features=()):
+        return {"crate": name, "verdict": verdict, "exit": "0", "seconds": 30, "failures": list(failures), "known": 2,
+                "stale": list(stale), "not_linted": [list(x) for x in not_linted], "note": note, "features_not_linted": list(features)}
 
     place = "crates/pi-shell/src/sys/spawn/windows/mod.rs:40: function_casts_as_integer: direct cast of function item into an integer"
     stale = "crates/pi-shell/src/c.rs: clippy::doc_markdown: item in documentation is missing backticks (0 here, 1 in the list): delete its line"
@@ -1508,8 +1576,89 @@ def selftest_platform_clippy(check, d):
           (got["windows"]["status"], got["macos"]["status"]), ("UNKNOWN", "UNKNOWN"))
     got = clippy_json("d" * 40, {p: {"verdict": "PASS", "note": "", "crates": [crate("PASS")]} for p in PLATFORMS})
     check("platform clippy: a clippy.json of another commit", {r["status"] for r in got.values()}, {"UNKNOWN"})
+    # Every crate the run asked for has one result, and the crates' verdicts hold the platform's:
+    # a PASS with no crate rows, with one crate missing, or beside a crate that reads UNKNOWN is
+    # UNKNOWN, each crate named.
+    two = ("pi-shell", "pi-vcs")
+
+    def win(verdict, rows, crates=two):
+        return clippy_json(commit, {"windows": {"verdict": verdict, "note": "", "crates": rows}}, crates, two)["windows"]
+
+    r = win("PASS", [crate("PASS"), crate("PASS", name="pi-vcs")])
+    check("platform clippy: every crate asked for PASS, the platform PASS: PASS (the control)", r["status"], "PASS")
+    r = win("PASS", [])
+    check("platform clippy: a PASS with no crate result: UNKNOWN, each crate named",
+          (r["status"], "no result for pi-shell; no result for pi-vcs" in r["note"]), ("UNKNOWN", True))
+    r = win("PASS", [crate("PASS")])
+    check("platform clippy: a PASS with one crate's result missing: UNKNOWN, the crate named",
+          (r["status"], "no result for pi-vcs" in r["note"], "no result for pi-shell" in r["note"]), ("UNKNOWN", True, False))
+    r = win("PASS", [crate("PASS"), crate("UNKNOWN", name="pi-vcs", note="no log")])
+    check("platform clippy: a PASS beside a crate that reads UNKNOWN: UNKNOWN, named",
+          (r["status"], "the platform reads PASS, better than its worst crate's UNKNOWN" in r["note"]), ("UNKNOWN", True))
+    r = win("KNOWN", [crate("KNOWN"), crate("KNOWN"), crate("PASS", name="pi-vcs")])
+    check("platform clippy: a crate with two results: UNKNOWN", (r["status"], "2 results for pi-shell" in r["note"]), ("UNKNOWN", True))
+    r = win("PASS", [crate("PASS"), crate("PASS", name="pi-vcs"), crate("PASS", name="pi-x")])
+    check("platform clippy: a result for a crate the run did not ask for: UNKNOWN",
+          (r["status"], "a result for pi-x, which the run did not ask for" in r["note"]), ("UNKNOWN", True))
+    r = win("PASS", [crate("PASS"), crate("MAYBE", name="pi-vcs")])
+    check("platform clippy: a crate result with no verdict: UNKNOWN", (r["status"], "pi-vcs gives no verdict ('MAYBE')" in r["note"]),
+          ("UNKNOWN", True))
+    r = win("PASS", [crate("PASS"), crate("PASS", name="pi-vcs")], crates=("pi-shell",))
+    check("platform clippy: a clippy.json of other crates than the run asked for: UNKNOWN",
+          (r["status"], r["note"].startswith("the platform checks linted the crates ['pi-shell'], not pi-shell,pi-vcs")), ("UNKNOWN", True))
+    r = win("UNKNOWN", [crate("KNOWN"), crate("PASS", name="pi-vcs")])
+    check("platform clippy: a platform worse than its crates (its attempt not known) keeps its UNKNOWN", r["status"], "UNKNOWN")
+    r = win("KNOWN", [crate("KNOWN", features=["alloc-stats", "no-safepoint-check"]), crate("PASS", name="pi-vcs")])
+    check("platform clippy: each feature no platform lints is named, by crate, in the unit and the summary",
+          (r["status"], r["features_not_linted"], clippy_features_details("Windows", r)),
+          ("KNOWN", ["pi-shell alloc-stats", "pi-shell no-safepoint-check"],
+           ["- **Windows** `clippy`: linted on no platform (clippy lints the default features alone): feature `pi-shell alloc-stats`, "
+            "feature `pi-shell no-safepoint-check`"]))
+    check("platform clippy: a run that asked for no crate", {x["status"] for x in platform_clippy_results(os.path.join(d, "pcc"), commit, [])},
+          {"UNKNOWN"})
     os.remove(os.path.join(rep, "clippy.json"))
-    check("platform clippy: no clippy.json", {r["status"] for r in platform_clippy_results(os.path.join(d, "pcc"), commit)}, {"UNKNOWN"})
+    check("platform clippy: no clippy.json", {r["status"] for r in platform_clippy_results(os.path.join(d, "pcc"), commit, ["pi-shell"])},
+          {"UNKNOWN"})
+
+    # The readers both clippy rows share. A line that starts with `{` must be a whole cargo message;
+    # a line holding `{"reason"` after other text is not read either; cargo's text lines are skipped.
+    artifact = json.dumps({"reason": "compiler-artifact", "target": {"kind": ["lib"], "name": "x"}})
+    finding = json.dumps({"reason": "compiler-message", "message": {"message": "m", "level": "warning", "code": {"code": "c"},
+                                                                    "spans": [{"file_name": "a.rs", "line_start": 1, "column_start": 1,
+                                                                               "is_primary": True}]}})
+    log = os.path.join(d, "pcc-messages.log")
+    with open(log, "w", encoding="utf-8") as f:
+        f.write("\n".join([artifact, '{"reason', "{", f"    Checking pi-shell v0.1.0 {finding}", "   Compiling x v0.1.0 (/t/x)",
+                           f"  {finding}", '{"reason":1}', "warning: a note {not json}", finding, '[1, 2]']) + "\n")
+    got = cargo_messages(log)
+    check("cargo messages: a record cut short (even to `{\"reason`), one behind other text or indented, and one with no reason "
+          "are lines not read; cargo's text lines are skipped",
+          ([m.get("reason") for m in got[0]], got[1]), (["compiler-artifact", "compiler-message"], [2, 3, 4, 6, 7]))
+    check("clippy findings: the whole message is read, the cut ones named", clippy_diagnostics(log), ({("a.rs", "c", "m"): {(1, 1)}}, [2, 3, 4, 6, 7]))
+    bl = os.path.join(d, "pcc-baseline.txt")
+    with open(bl, "w", encoding="utf-8") as f:
+        f.write("pi-vfs\tcrates/pi-vfs/src/a.rs\tclippy::x\t1\tm\n# between\npi-vfs\tcrates/pi-vfs/src/a.rs\tclippy::x\t4\tm\n")
+    try:
+        read_clippy_baseline(bl)
+        said = "read"
+    except SystemExit as e:
+        said = str(e)
+    check("clippy baseline: a finding named twice stops sc.py, both lines named",
+          said, f"{bl}:3: the same finding as line 1 (pi-vfs crates/pi-vfs/src/a.rs clippy::x: m): one line a finding")
+    with open(bl, "w", encoding="utf-8") as f:
+        f.write("pi-vfs\tcrates/pi-vfs/src/a.rs\tclippy::x\t1\tm\npi-vcs\tcrates/pi-vfs/src/a.rs\tclippy::x\t4\tm\n")
+    check("clippy baseline: the same place and lint under another crate is another finding", len(read_clippy_baseline(bl)), 2)
+    meta = os.path.join(d, "pcc-metadata.json")
+    with open(meta, "w", encoding="utf-8") as f:
+        json.dump({"workspace_root": "/t", "packages": [{"name": "pi-vfs", "manifest_path": "/t/crates/pi-vfs/Cargo.toml", "targets": [],
+                                                         "features": {"default": ["utils"], "utils": ["util.cat", "dep:y"], "util.cat": [],
+                                                                      "alloc-stats": [], "wayland-pipewire": ["dep:pipewire"]}}]}, f)
+    check("clippy features: those cargo does not turn on by default, by name; none known for a crate the metadata lacks",
+          (clippy_unlinted_features(meta, "pi-vfs"), clippy_unlinted_features(meta, "pi-x"), clippy_unlinted_features(log, "pi-vfs")),
+          (["alloc-stats", "wayland-pipewire"], None, None))
+    r = parse_clippy(os.path.join(d, "absent.log"), "0", 1, "pi-vfs", "crates/pi-vfs", log, "crates/pi-vfs/src/lib.rs", meta, bl)
+    check("clippy row: each crate's result names the features no platform lints", (r["status"], r["features_not_linted"]),
+          ("UNKNOWN", ["alloc-stats", "wayland-pipewire"]))
     kept = os.environ.pop("SC_PLATFORM_CLIPPY", None)
     out = os.path.join(d, "pcc-out")
     os.makedirs(out)
@@ -2564,6 +2713,7 @@ def cmd_summary(results_dir, build_dir, known_path=None):
             more("FAILED", r["failures"])
             for f in r.get("baseline_fell", []):
                 details.append(f"- **{title}** `{r['unit']}`: fewer here than in the clippy baseline (a change of the baseline, not a failure): {f}")
+            details += clippy_features_details(title, r)
             not_linted = {}
             for u, why in r.get("not_linted", []):
                 not_linted.setdefault(why, []).append(u)
@@ -4414,10 +4564,13 @@ def selftest():
               (rc, "| Windows: pi-shell, platform checks | **UNKNOWN** | 1 / 0 / 0 / 1 |" in out,
                "`clippy` (runner): UNKNOWN: no result" in out), (2, True, True))
         for p in PLATFORMS:
-            json.dump(result(p, PLATFORM_CLIPPY_UNIT, "runner", "KNOWN", "0", 1), open(os.path.join(res, f"{p}-clippy.json"), "w"))
+            json.dump(dict(result(p, PLATFORM_CLIPPY_UNIT, "runner", "KNOWN", "0", 1), features_not_linted=["pi-shell alloc-stats"]),
+                      open(os.path.join(res, f"{p}-clippy.json"), "w"))
         rc, out = summary()
-        check("summary: platform clippy units within their lists read KNOWN rows",
-              (rc, "| Windows: pi-shell, platform checks | **KNOWN** | 1 / 1 / 0 / 0 |" in out), (0, True))
+        check("summary: platform clippy units within their lists read KNOWN rows, and name the features no platform lints",
+              (rc, "| Windows: pi-shell, platform checks | **KNOWN** | 1 / 1 / 0 / 0 |" in out,
+               "`clippy`: linted on no platform (clippy lints the default features alone): feature `pi-shell alloc-stats`" in out),
+              (0, True, True))
     finally:
         os.environ.pop("SC_PLATFORM_CLIPPY", None)
         for p in PLATFORMS:
