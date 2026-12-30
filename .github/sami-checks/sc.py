@@ -5431,6 +5431,42 @@ def selftest():
         print("READER PROBE", label, "->", (got[0][:160] if got else "NO ROW"))
         check(f"READER PROBE a self-skip is not covered by a peer that {label}",
               f"| pi-builtins, nextest default profile, gVisor (uid 1000) | {want} |" in out, True)
+    # A retry's own absence records decide its outcome (record_retry): a retry whose records hold
+    # the test checked less than its name, so its pass is a skip; records that cannot be read leave
+    # the retry unread, so it is a failure with the reason; with no record it is a pass (the control).
+    rt = tempfile.mkdtemp(prefix="sc-retry-")
+    rlog = os.path.join(rt, "retry.log")
+    open(rlog, "w").write("".join(json.dumps(e) + chr(10) for e in (
+        {"type": "suite", "event": "started", "test_count": 1},
+        {"type": "test", "event": "started", "name": "ro"},
+        {"type": "test", "event": "ok", "name": "ro", "exec_time": 1.0},
+        {"type": "suite", "event": "ok", "passed": 1, "failed": 0, "ignored": 0, "measured": 0, "filtered_out": 0})))
+    held = os.path.join(rt, "held")
+    os.mkdir(held)
+    open(os.path.join(held, "ro"), "w").write("ABSENT: a retry fixture\n")
+    empty_records = os.path.join(rt, "empty")
+    os.mkdir(empty_records)
+    retry_got = {}
+    for label, where in (("records hold the test", held), ("records cannot be read", os.path.join(rt, "missing")),
+                         ("no record (the control)", empty_records)):
+        rpath = os.path.join(rt, label.replace(" ", "-") + ".json")
+        json.dump(result("gv-set-root", "pi-shell::x", "root", "FAIL", 101, 1, failed=1,
+                         tests=[("ro", 1.0)], failures=["ro"]), open(rpath, "w"))
+        out = record_retry(rpath, "ro", rlog, "the binary again, as root", absent_dir=where)
+        rec = json.load(open(rpath))["retries"]["ro"][-1]
+        retry_got[label] = (out, bool(rec.get("absent_unread")))
+    check("a retry's own absence records decide its outcome", retry_got,
+          {"records hold the test": ("skip", False), "records cannot be read": ("fail", True),
+           "no record (the control)": ("pass", False)})
+    # A gVisor unit whose log cannot be read has no readable absence records either, so it says so
+    # (absent_unread) and lends nothing; a host row's unread log does not (the control).
+    no_log = os.path.join(rt, "no-such.log")
+    gv_nolog = parse_libtest(no_log, "101", 1, "gv-set-root", "pi-shell::x", "root")
+    host_nolog = parse_libtest(no_log, "101", 1, "set-root", "pi-shell::x", "root")
+    check("a gVisor unit whose log cannot be read says its absence records are unread",
+          (gv_nolog["status"], bool(gv_nolog.get("absent_unread")), host_nolog["status"], bool(host_nolog.get("absent_unread"))),
+          ("UNKNOWN", True, "UNKNOWN", False))
+    shutil.rmtree(rt, ignore_errors=True)
     # A unit two jobs reported is rejected, and neither of its records lends a pass: with a
     # uid 1000 pass beside a uid 1000 self-skip of the same test, the pass used to cover root's
     # own self-skip, so root read PASS while uid 1000 read UNKNOWN (the reader's duplicate case).
