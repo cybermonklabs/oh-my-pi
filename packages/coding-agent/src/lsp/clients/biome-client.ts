@@ -244,7 +244,10 @@ export class BiomeClient implements LinterClient {
 			undefined,
 			this.#limits,
 		);
-		return result.exitCode === 0 ? await Bun.file(filePath).text() : content;
+		if (result.exitCode === 0) return await Bun.file(filePath).text();
+		// A run that failed, or that a bound ended, may have written part of its output: the file holds what this returns.
+		await Bun.write(filePath, content);
+		return content;
 	}
 
 	async lint(filePath: string, signal?: AbortSignal, budgetMs?: number): Promise<Diagnostic[]> {

@@ -329,6 +329,24 @@ child.unref();
 		expect(outcome).toEqual({ status: "fulfilled", value: content });
 	}, 40_000);
 
+	test("a format the runner's timeout ends after Biome began writing leaves the supplied content on disk", async () => {
+		const target = path.join(dir, "example.ts");
+		const { command, childPidFile, wrapperPidFile } = writeWrappedBiome(
+			"biome-partial-format",
+			`require("node:fs").writeFileSync(process.argv.at(-1), "export const val");\n${HANG}`,
+		);
+		const content = "export const value = 1;\n";
+		const formatting = client(command, { timeoutMs: 4_000 }).format(target, content);
+		const child = await waitForPid(childPidFile);
+		const wrapper = await waitForPid(wrapperPidFile);
+
+		const outcome = await settleWithin(formatting, 15_000);
+
+		expect(await waitUntil(() => !isRunning(child) && !isRunning(wrapper), 5_000)).toBe(true);
+		expect(outcome).toEqual({ status: "fulfilled", value: content });
+		expect(fs.readFileSync(target, "utf8")).toBe(content);
+	}, 40_000);
+
 	test("the exit of the process that runs the lint ends Biome's tree", async () => {
 		const { command, childPidFile, wrapperPidFile } = writeWrappedBiome("biome-wrapped-exit", HANG);
 		const host = path.join(dir, "exit-mid-lint.ts");
