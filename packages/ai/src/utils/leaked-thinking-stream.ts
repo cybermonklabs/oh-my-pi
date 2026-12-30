@@ -178,10 +178,10 @@ type AnchoredContent = { block: ProjectedContent; sourceIndex: number; order: nu
  * stopped before its end (its arguments are incomplete).
  */
 type SettlementCall = { call: ToolCall; position: number; open: boolean };
-/** An alignment's rank: the pairs it settles, then the pairs whose non-empty ids agree. */
-type AlignmentScore = readonly [settled: number, agreeingIds: number];
+/** An alignment's rank: the pairs it settles, then the pairs whose non-empty ids agree, then the pairs at one index. */
+type AlignmentScore = readonly [settled: number, agreeingIds: number, samePositions: number];
 
-const NO_ALIGNMENT: AlignmentScore = [0, 0];
+const NO_ALIGNMENT: AlignmentScore = [0, 0, 0];
 
 /** Two ids name different calls only when both name one: an empty id (`openai-completions` writes `""`) names none. */
 function idsContradict(left: string, right: string): boolean {
@@ -207,16 +207,24 @@ function maySettleInOrder(streamed: SettlementCall, terminal: SettlementCall): b
 	return Bun.deepEquals(streamed.call.arguments, terminal.call.arguments);
 }
 
+/** Whether the ids tell which entry `streamed` is: its id is not empty, and of `terminal` only `entry` carries it. */
+function idSinglesOut(streamed: SettlementCall, entry: SettlementCall, terminal: readonly SettlementCall[]): boolean {
+	const id = streamed.call.id;
+	return id !== "" && entry.call.id === id && terminal.filter(other => other.call.id === id).length === 1;
+}
+
 /** Compare two alignment ranks field by field, so no count of agreeing ids outranks one more settled pair. */
 function compareAlignments(left: AlignmentScore, right: AlignmentScore): number {
-	return left[0] - right[0] || left[1] - right[1];
+	return left[0] - right[0] || left[1] - right[1] || left[2] - right[2];
 }
 
 /**
  * The order-preserving pairing of `streamed` (in stream order) with `terminal` (in the terminal message's order)
- * that settles the most pairs; of those, the one with the most pairs whose ids agree; of those, the one that pairs
- * each streamed call with the earliest entry it can. Only the order of each side's calls counts, never a content
- * index, because an eventless block shifts every index after it.
+ * that settles the most pairs; of those, the one with the most pairs whose ids agree; of those, the one with the most
+ * pairs at the same content index; of those, the one that pairs each streamed call with the earliest entry it can.
+ * The order of each side's calls decides before any content index, because an eventless block shifts every index
+ * after it. An index only breaks a tie that nothing else breaks: a streamed call whose events count every block of
+ * the reply sits at the index of its own entry, not at that of a call before it that no event carried.
  */
 function alignInOrder(
 	streamed: readonly SettlementCall[],
@@ -232,7 +240,8 @@ function alignInOrder(
 		if (!call || !entry || !maySettleInOrder(call, entry)) return undefined;
 		const rest = best(i + 1, j + 1);
 		const agreeingId = call.call.id !== "" && call.call.id === entry.call.id ? 1 : 0;
-		return [rest[0] + 1, rest[1] + agreeingId];
+		const samePosition = call.position === entry.position ? 1 : 0;
+		return [rest[0] + 1, rest[1] + agreeingId, rest[2] + samePosition];
 	};
 	for (let i = streamed.length - 1; i >= 0; i--) {
 		for (let j = terminal.length - 1; j >= 0; j--) {
@@ -548,6 +557,13 @@ class LeakedThinkingProjector {
 	 *
 	 * A settled pair whose ids contradict each other is a renamed call (the two agree on name and arguments, or the
 	 * streamed call never ended), and it is logged with both ids.
+	 *
+	 * An ended call whose arguments the terminal message changed is the same call as no entry. When its id singles out
+	 * no entry (it is empty, or several entries carry it) and an entry of its tool is left over, either entry could be
+	 * it: a call no event carried may come before the call that streamed, and an event index that counts only the
+	 * streamed blocks then points at that earlier call. The order step still settles it, and the call keeps its streamed
+	 * arguments, since its tool may already have run; the pair is logged at warn with the tool, both ids and both
+	 * argument sets, so an entry whose arguments the streamed call replaced is never lost without a record.
 	 */
 	#settleToolCalls(message: AssistantMessage): Map<number, ProjectedContent> {
 		const open = new Set<ProjectedContent>();
@@ -580,7 +596,23 @@ class LeakedThinkingProjector {
 		}
 		const leftStreamed = streamed.filter(call => !settled.has(call));
 		const leftTerminal = terminal.filter(entry => !matches.has(entry.position));
-		for (const [call, entry] of alignInOrder(leftStreamed, leftTerminal)) settle(call, entry);
+		const ordered = alignInOrder(leftStreamed, leftTerminal);
+		for (const [call, entry] of ordered) settle(call, entry);
+		const leftOver = terminal.filter(entry => !matches.has(entry.position));
+		for (const [call, entry] of ordered) {
+			if (call.open || Bun.deepEquals(call.call.arguments, entry.call.arguments)) continue;
+			if (idSinglesOut(call, entry, terminal) || !leftOver.some(other => maySettleInOrder(call, other))) continue;
+			logger.warn(
+				"leaked thinking healer: a streamed tool call settles by order against an entry with other arguments",
+				{
+					name: entry.call.name,
+					streamedId: call.call.id,
+					terminalId: entry.call.id,
+					streamedArguments: call.call.arguments,
+					terminalArguments: entry.call.arguments,
+				},
+			);
+		}
 		for (const call of streamed) {
 			if (settled.has(call)) continue;
 			logger.warn("leaked thinking healer: streamed call missing from the terminal message", {

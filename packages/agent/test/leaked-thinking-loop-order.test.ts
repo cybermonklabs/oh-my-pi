@@ -2,9 +2,10 @@
  * What the agent loop runs for a reply whose terminal message names a call no event carried before a call that
  * streamed, relayed by a pi-native gateway with and without the gateway's own healer. The gateway's healer emits
  * the terminal-only call after the streamed one, so the client's healer sees them out of order; the loop must still
- * run each call once, in the order the model asked for.
+ * run each call once, in the order the model asked for. When the terminal message also changed the streamed call's
+ * arguments and no id tells its entry, the healer places it by its event index, and logs the placement at warn.
  */
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
 import type { AgentContext, AgentLoopConfig, AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core/types";
@@ -20,6 +21,7 @@ import {
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { wrapLeakedThinkingStream } from "@oh-my-pi/pi-ai/utils/leaked-thinking-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { logger } from "@oh-my-pi/pi-utils";
 import { withNativeDialectEnv } from "./helpers";
 
 const bundled = getBundledModel<"anthropic-messages">("anthropic", "claude-sonnet-4-5");
@@ -50,16 +52,20 @@ function reply(content: AssistantMessage["content"], stopReason: "toolUse" | "st
 	};
 }
 
-/** The endpoint's reply: `alpha` only in the terminal message, `beta` streamed at event index `streamedIndex`. */
-function upstream(ids: [string, string], streamedIndex: 0 | 1): AssistantMessageEvent[] {
+/**
+ * The endpoint's reply: `alpha` only in the terminal message, `beta` streamed at event index `streamedIndex` with the
+ * arguments `{ key: streamedKey }`, which the terminal message gives as `{ key: "beta" }`.
+ */
+function upstream(ids: [string, string], streamedIndex: 0 | 1, streamedKey = "beta"): AssistantMessageEvent[] {
 	const alpha: ToolCall = { type: "toolCall", id: ids[0], name: "lookup_note", arguments: { key: "alpha" } };
 	const beta: ToolCall = { type: "toolCall", id: ids[1], name: "lookup_note", arguments: { key: "beta" } };
+	const streamed: ToolCall = { ...beta, arguments: { key: streamedKey } };
 	const final = reply([alpha, beta], "toolUse");
-	const partial = streamedIndex === 0 ? reply([beta], "toolUse") : final;
+	const partial = reply(streamedIndex === 0 ? [streamed] : [alpha, streamed], "toolUse");
 	return [
 		{ type: "start", partial: reply([], "toolUse") },
 		{ type: "toolcall_start", contentIndex: streamedIndex, partial },
-		{ type: "toolcall_end", contentIndex: streamedIndex, toolCall: beta, partial },
+		{ type: "toolcall_end", contentIndex: streamedIndex, toolCall: streamed, partial },
 		{ type: "done", reason: "toolUse", message: final },
 	];
 }
@@ -143,4 +149,56 @@ describe("the agent loop runs a healed reply's calls once, in the terminal messa
 			expect(await runLoop(upstream(ids, 0), false)).toEqual(["alpha", "beta"]);
 		});
 	}
+});
+
+const PLACED = "leaked thinking healer: a streamed tool call settles by order against an entry with other arguments";
+
+/** The context of each placement the healer logs from here to the end of the row. */
+function capturePlacements(): unknown[] {
+	const placed: unknown[] = [];
+	vi.spyOn(logger, "warn").mockImplementation(((message: string, context?: unknown) => {
+		if (message === PLACED) placed.push(context);
+	}) as never);
+	return placed;
+}
+afterEach(() => {
+	vi.restoreAllMocks();
+});
+
+/** The placement record of the streamed `beta-draft` call settling the entry with `{ key: terminalKey }`. */
+function placement(id: string, terminalKey: string) {
+	return {
+		name: "lookup_note",
+		streamedId: id,
+		terminalId: id,
+		streamedArguments: { key: "beta-draft" },
+		terminalArguments: { key: terminalKey },
+	};
+}
+
+/**
+ * The terminal message changed the streamed call's arguments (`beta-draft` to `beta`), and the call keeps its
+ * streamed ones, since its tool may already have run. With no id to tell its entry, the healer places it by its event
+ * index: an index that counts every block is its own entry's, and the loop runs alpha; an index that counts only the
+ * streamed blocks is alpha's, which the healer cannot tell from a reply whose call no event carried comes second, so
+ * the loop runs the streamed call for alpha's entry, and the healer logs that placement with alpha's arguments.
+ */
+describe("an ended call whose arguments the terminal message changed, after a call no event carried", () => {
+	it("empty ids, the streamed call at its entry's event index: the loop runs alpha, then the streamed call", async () => {
+		const placed = capturePlacements();
+		const executed = await runLoop(upstream(["", ""], 1, "beta-draft"), false);
+		expect({ executed, placed }).toEqual({ executed: ["alpha", "beta-draft"], placed: [placement("", "beta")] });
+	});
+
+	it("empty ids, the event index counting only streamed blocks: the healer logs alpha's arguments", async () => {
+		const placed = capturePlacements();
+		const executed = await runLoop(upstream(["", ""], 0, "beta-draft"), false);
+		expect({ executed, placed }).toEqual({ executed: ["beta-draft", "beta"], placed: [placement("", "alpha")] });
+	});
+
+	it("control: distinct ids, the event index counting only streamed blocks: alpha runs, nothing logged", async () => {
+		const placed = capturePlacements();
+		const executed = await runLoop(upstream(["toolu_alpha", "toolu_beta"], 0, "beta-draft"), false);
+		expect({ executed, placed }).toEqual({ executed: ["alpha", "beta-draft"], placed: [] });
+	});
 });

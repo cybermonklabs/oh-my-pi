@@ -380,6 +380,18 @@ async function relayed(terminalId: string) {
 const RENAMES = "leaked thinking healer: the terminal message renames a streamed tool call";
 const MISSING = "leaked thinking healer: streamed call missing from the terminal message";
 const FORWARDED = "leaked thinking healer: forwarding a tool call the events did not carry";
+const PLACED = "leaked thinking healer: a streamed tool call settles by order against an entry with other arguments";
+
+/** The record of a `read` call streamed with `{ key: streamedKey }` settling an entry with `{ key: terminalKey }`. */
+function placement(id: string, streamedKey: string, terminalKey: string) {
+	return {
+		name: "read",
+		streamedId: id,
+		terminalId: id,
+		streamedArguments: { key: streamedKey },
+		terminalArguments: { key: terminalKey },
+	};
+}
 
 /** A call of tool `name` whose arguments are `{ key }`. */
 const keyed = (name: string, id: string, key = name): ToolCall => ({ type: "toolCall", id, name, arguments: { key } });
@@ -651,23 +663,79 @@ describe("the order step settles the most calls before it counts agreeing ids", 
 	/**
 	 * An ended call whose arguments the terminal message changed is the same call as no entry, so it settles in order:
 	 * against the entry that carries its id, not an earlier entry of the same tool with no id. That earlier entry is a
-	 * call no event carried, forwarded whole.
+	 * call no event carried, forwarded whole. The id decides, so nothing is logged.
 	 */
 	it("an agreeing id decides between two entries of the same tool", async () => {
+		const logs = captureLogs();
 		const streamed = keyed("read", "id_b", "draft");
 		const terminal = [keyed("read", "", "a"), keyed("read", "id_b", "b")];
-		expect(keys(await healEvents(sparseEvents(terminal, [[0, streamed]], msg), 1))).toEqual({
+		const healedReply = keys(await healEvents(sparseEvents(terminal, [[0, streamed]], msg), 1));
+		expect({ ...healedReply, placed: logged(logs, PLACED) }).toEqual({
 			calls: ["a", "draft"],
 			ends: ["draft", "a"],
+			placed: [],
 		});
 	});
 
-	it("control: with no entry carrying its id, the call settles against the first entry of its tool", async () => {
-		const streamed = keyed("read", "", "draft");
-		const terminal = [keyed("read", "", "a"), keyed("read", "", "b")];
-		expect(keys(await healEvents(sparseEvents(terminal, [[0, streamed]], msg), 1))).toEqual({
-			calls: ["draft", "b"],
-			ends: ["draft", "b"],
+	/**
+	 * With no id to tell its entry (empty ids, or one id all three carry), the call settles by order against one of two
+	 * entries of its tool; the other is a call no event carried, forwarded whole. An event index that counts every block
+	 * of the reply is the index of the call's own entry, so the call no event carried keeps its place. An event index
+	 * that counts only the streamed blocks points at the first entry instead, which the call then settles, and that
+	 * entry's arguments are not in the reply. Either way the placement is logged at warn with the tool, both ids and
+	 * both argument sets.
+	 */
+	for (const [label, id] of [
+		["empty ids", ""],
+		["one shared id", "id_x"],
+	] as const) {
+		it(`${label}, the streamed call at its entry's event index: the call no event carried stays, the placement is logged`, async () => {
+			const logs = captureLogs();
+			const streamed = keyed("read", id, "beta-draft");
+			const terminal = [keyed("read", id, "alpha"), keyed("read", id, "beta")];
+			const healedReply = keys(await healEvents(sparseEvents(terminal, [[1, streamed]], msg), 1));
+			expect({ ...healedReply, placed: logged(logs, PLACED) }).toEqual({
+				calls: ["alpha", "beta-draft"],
+				ends: ["beta-draft", "alpha"],
+				placed: [["warn", placement(id, "beta-draft", "beta")]],
+			});
+		});
+
+		it(`${label}, the streamed call's event index counting only streamed blocks: the first entry's arguments are logged`, async () => {
+			const logs = captureLogs();
+			const streamed = keyed("read", id, "beta-draft");
+			const terminal = [keyed("read", id, "alpha"), keyed("read", id, "beta")];
+			const healedReply = keys(await healEvents(sparseEvents(terminal, [[0, streamed]], msg), 1));
+			expect({ ...healedReply, placed: logged(logs, PLACED) }).toEqual({
+				calls: ["beta-draft", "beta"],
+				ends: ["beta-draft", "beta"],
+				placed: [["warn", placement(id, "beta-draft", "alpha")]],
+			});
+		});
+	}
+
+	for (const index of [0, 1] as const) {
+		it(`control: distinct ids, the streamed call at event index ${index}: each call kept, nothing logged`, async () => {
+			const logs = captureLogs();
+			const streamed = keyed("read", "id_beta", "beta-draft");
+			const terminal = [keyed("read", "id_alpha", "alpha"), keyed("read", "id_beta", "beta")];
+			const healedReply = keys(await healEvents(sparseEvents(terminal, [[index, streamed]], msg), 1));
+			expect({ ...healedReply, placed: logged(logs, PLACED) }).toEqual({
+				calls: ["alpha", "beta-draft"],
+				ends: ["beta-draft", "alpha"],
+				placed: [],
+			});
+		});
+	}
+
+	it("control: empty ids and one entry of the tool: the call settles it, nothing logged", async () => {
+		const logs = captureLogs();
+		const streamed = keyed("read", "", "beta-draft");
+		const healedReply = keys(await healEvents(sparseEvents([keyed("read", "", "beta")], [[0, streamed]], msg), 1));
+		expect({ ...healedReply, placed: logged(logs, PLACED) }).toEqual({
+			calls: ["beta-draft"],
+			ends: ["beta-draft"],
+			placed: [],
 		});
 	});
 });
