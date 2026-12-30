@@ -68,6 +68,9 @@ import {
 	useKeptTurnSessions,
 } from "./helpers/kept-turn-session";
 
+/** The error a refused read of the stored branch throws in these rows, which the user must be told of. */
+const STORED_BRANCH_UNREAD = "The stored branch could not be read";
+
 /** A Gemini answer whose only part is `text`, ending on `finishReason`, as one server-sent event. */
 function geminiAnswer(text: string, finishReason: string): string {
 	const chunk = {
@@ -340,18 +343,30 @@ describe("a kept and continued turn in the context rebuilt from the session file
 		sessionManager: SessionManager,
 		session: AgentSession,
 		continuation: string,
-	): Promise<{ publishThrows: () => number; refusedWrites: () => number }> => {
+	): Promise<{
+		publishThrows: () => number;
+		readThrows: () => number;
+		refusedWrites: () => number;
+		retryNotices: () => readonly string[];
+	}> => {
 		const publish = TurnRecovery.prototype.publishAnsweredRetry;
 		const isHistoryLoaded = sessionManager.isHistoryLoaded.bind(sessionManager);
 		const readReducer = sessionManager.readReducer.bind(sessionManager);
 		const patchEntries = sessionManager.patchEntries.bind(sessionManager);
 		let armed = false;
 		let publishThrows = 0;
+		let readThrows = 0;
 		let refusedWrites = 0;
+		// What the user is told of the end: a read that threw is reported, not thrown at the caller.
+		const retryNotices: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "notice" && event.source === "retry") retryNotices.push(event.message);
+		});
 		vi.spyOn(sessionManager, "isHistoryLoaded").mockImplementation(() => (armed ? false : isHistoryLoaded()));
 		vi.spyOn(sessionManager, "readReducer").mockImplementation((...args: Parameters<typeof readReducer>) => {
 			if (!armed) return readReducer(...args);
-			throw new Error("The stored branch could not be read");
+			readThrows++;
+			throw new Error(STORED_BRANCH_UNREAD);
 		});
 		vi.spyOn(sessionManager, "patchEntries").mockImplementation(async batch => {
 			try {
@@ -387,7 +402,12 @@ describe("a kept and continued turn in the context rebuilt from the session file
 		} finally {
 			held.mockRestore();
 		}
-		return { publishThrows: () => publishThrows, refusedWrites: () => refusedWrites };
+		return {
+			publishThrows: () => publishThrows,
+			readThrows: () => readThrows,
+			refusedWrites: () => refusedWrites,
+			retryNotices: () => retryNotices,
+		};
 	};
 
 	/**
@@ -2083,6 +2103,10 @@ describe("a kept and continued turn in the context rebuilt from the session file
 			let settled: string | undefined;
 			let refusedWrites = 0;
 			let shaken: ShakeResult | undefined;
+			const retryNotices: string[] = [];
+			session.subscribe(event => {
+				if (event.type === "notice" && event.source === "retry") retryNotices.push(event.message);
+			});
 			const patches = vi.spyOn(sessionManager, "patchEntries").mockImplementation(async batch => {
 				try {
 					return await patchEntries(batch);
@@ -2102,7 +2126,7 @@ describe("a kept and continued turn in the context rebuilt from the session file
 					if (!armed) return readReducer(...args);
 					armed = false;
 					readThrew = true;
-					throw new Error("The stored branch could not be read");
+					throw new Error(STORED_BRANCH_UNREAD);
 				});
 			const rewrites = vi.spyOn(sessionManager, "rewriteEntries").mockImplementation(async () => {
 				await rewriteEntries();
@@ -2151,7 +2175,9 @@ describe("a kept and continued turn in the context rebuilt from the session file
 			}
 			expect(intercepted).toBe(true);
 			expect(readThrew).toBe(failRead);
-			expect(publishThrew !== undefined).toBe(failRead);
+			// The caller's route goes on, and the user is told of the read that threw.
+			expect(publishThrew).toBeUndefined();
+			expect(retryNotices.some(notice => notice.includes(STORED_BRANCH_UNREAD))).toBe(failRead);
 			expect(settled).not.toBe("pending");
 			// No write was refused: a read that threw before any write is reported as that, not as a mark the
 			// session failed to write, and the user is told the two apart.
@@ -3275,7 +3301,11 @@ describe("a kept and continued turn in the context rebuilt from the session file
 		]);
 		const keptTurn = `assistant[text:${FIRST_TEXT}]`;
 		const continuation = `assistant[text:${CONTINUED_TEXT}]`;
-		const { publishThrows, refusedWrites } = await everyPublicationThrows(sessionManager, session, continuation);
+		const { publishThrows, readThrows, refusedWrites, retryNotices } = await everyPublicationThrows(
+			sessionManager,
+			session,
+			continuation,
+		);
 		const hasImage = (messages: readonly AgentMessage[]) =>
 			messages.some(message => {
 				if (!("content" in message) || !Array.isArray(message.content)) return false;
@@ -3283,7 +3313,9 @@ describe("a kept and continued turn in the context rebuilt from the session file
 					part => typeof part === "object" && part !== null && "type" in part && part.type === "image",
 				);
 			});
-		expect(publishThrows()).toBeGreaterThan(0);
+		expect(readThrows()).toBeGreaterThan(0);
+		expect(publishThrows()).toBe(0);
+		expect(retryNotices()).toEqual(expect.arrayContaining([expect.stringContaining(STORED_BRANCH_UNREAD)]));
 		expect(refusedWrites()).toBe(0);
 		expect(hasImage(session.agent.state.messages)).toBe(true);
 		const shaken = (await within(session.shake("images"), "shake")) as ShakeResult;
@@ -3305,8 +3337,14 @@ describe("a kept and continued turn in the context rebuilt from the session file
 		]);
 		const keptTurn = `assistant[text:${FIRST_TEXT}]`;
 		const continuation = `assistant[text:${CONTINUED_TEXT}]`;
-		const { publishThrows, refusedWrites } = await everyPublicationThrows(sessionManager, session, continuation);
-		expect(publishThrows()).toBeGreaterThan(0);
+		const { publishThrows, readThrows, refusedWrites, retryNotices } = await everyPublicationThrows(
+			sessionManager,
+			session,
+			continuation,
+		);
+		expect(readThrows()).toBeGreaterThan(0);
+		expect(publishThrows()).toBe(0);
+		expect(retryNotices()).toEqual(expect.arrayContaining([expect.stringContaining(STORED_BRANCH_UNREAD)]));
 		expect(refusedWrites()).toBe(0);
 		const compacted = await within(
 			session.compact().then(

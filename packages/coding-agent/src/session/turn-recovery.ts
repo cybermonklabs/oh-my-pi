@@ -868,7 +868,7 @@ type RecoveryStamp = RecoveryTarget & {
 type UnsavedOutcome = { error: string; outcomes: string[] };
 
 /** Why an end could not find the failed turns it records its outcome on, and each turn left without its outcome. */
-type UnreadOutcome = { error: unknown; turns: UnsavedOutcome[] };
+type UnreadOutcome = { error: unknown; turns: UnsavedOutcome[]; deferred: string[] };
 
 /**
  * The assistant entry of `branch` that `entryId` names, else the newest one
@@ -2220,10 +2220,29 @@ export class TurnRecovery {
 				throw new KeptTurnMarksUnpreparedError(error);
 			})
 			.then(stamps => this.#writeRecoveryStamps(stamps))
-			.catch(error => {
+			.catch(async error => {
 				this.#keepUnmarkedTurns(marking);
+				await this.#reportDeferredContinuation(error, marking);
 				throw error;
 			});
+	}
+
+	/**
+	 * Tells the user that the run's end could not mark `continued` the kept turns the live context holds, and names
+	 * each. They stay kept, so a later mark may still save it; a session reloaded before then does not show it.
+	 */
+	async #reportDeferredContinuation(error: unknown, turns: readonly AssistantMessage[]): Promise<void> {
+		const lost = this.#liveTurns(turns).map(
+			({ turn }) => `the failed turn (${turn.errorMessage || "no error text"})`,
+		);
+		if (lost.length === 0) return;
+		const cause = error instanceof KeptTurnMarksUnpreparedError ? error.cause : error;
+		const detail = cause instanceof Error ? cause.message : String(cause);
+		logger.warn("The run's end could not mark the kept turns continued", { error: detail, lost });
+		await this.#warnOfRetryEnd(
+			`The run ended, but the session could not save that the answer continued from ${lost.join(" and ")} (${detail}). It tries again at its next mark, so a session reloaded before then does not show it.`,
+			true,
+		);
 	}
 
 	/** Persists an otherwise skipped terminal empty error turn. */
@@ -3040,7 +3059,12 @@ export class TurnRecovery {
 		await this.#warnOfRetryEnd(
 			`The ${ended} ended, but the session could not ${unread} (${detail}).` +
 				(lost.length > 0 ? ` So it did not save ${lost.join(" or ")}.` : "") +
-				(outcome && outcome.turns.length > 0 ? " A reloaded session does not show that outcome." : ""),
+				(outcome && outcome.turns.length > 0 ? " A reloaded session does not show that outcome." : "") +
+				(outcome && outcome.deferred.length > 0
+					? ` It tries again at its next mark to save that the answer continued from ${outcome.deferred
+							.map(text => `the failed turn (${text})`)
+							.join(" and ")}.`
+					: ""),
 			lost.length > 0,
 		);
 	}
@@ -3303,10 +3327,12 @@ export class TurnRecovery {
 			for (const pending of pendingRetryErrors) {
 				lacking(pending.persistenceKey, pending.errorMessage, completion.status);
 			}
-			for (const { turn, persistenceKey } of this.#liveTurns(kept)) {
-				lacking(persistenceKey, turn.errorMessage, "continued from");
-			}
-			return { unread: { error, turns: turns.map(turn => ({ error: turn.error, outcomes: turn.outcomes })) } };
+			// The end leaves its kept turns to the next mark (`#keepUnmarkedTurns`): their `continued` is not lost yet,
+			// and the user is told the next mark tries again.
+			const deferred = this.#liveTurns(kept).map(({ turn }) => turn.errorMessage || "no error text");
+			return {
+				unread: { error, turns: turns.map(turn => ({ error: turn.error, outcomes: turn.outcomes })), deferred },
+			};
 		}
 	}
 
