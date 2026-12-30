@@ -26,6 +26,7 @@ import {
 	type AfterToolCallResult,
 	type Agent,
 	AgentBusyError,
+	agentPauseGate,
 	type AgentEvent,
 	type AgentContinueOptions,
 	type AgentMessage,
@@ -4033,7 +4034,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#showsTitle = this.#autoTitle || config.showsTitle === true;
 		this.#transformContext = config.transformContext ?? (messages => messages);
 		this.#persistentThinking = config.persistentThinking;
-		this.#sideStreamFn = config.sideStreamFn ?? streamSimple;
+		const sideStreamFn = config.sideStreamFn ?? streamSimple;
+		// Side requests (`/btw`, compaction summaries, the handoff) run outside the agent loop's pause boundary, so
+		// each attempt carries the pause gate's hold: /pause parks it until resume. The session's end cancels a
+		// parked request instead of sending it.
+		const disposed = new AbortController();
+		this.addDisposer(() => disposed.abort(new Error("Session disposed")));
+		this.#sideStreamFn = (model, context, options) => {
+			const lifetime = options?.signal ? AbortSignal.any([options.signal, disposed.signal]) : disposed.signal;
+			return sideStreamFn(model, context, {
+				...options,
+				beforeDispatch: agentPauseGate.dispatchHold(lifetime, options?.beforeDispatch),
+			});
+		};
 		this.#sideTools = config.sideTools;
 		this.#sideTernTool = config.sideTernTool;
 		this.#sideToolContext = config.sideGetToolContext;
