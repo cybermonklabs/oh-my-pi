@@ -32,6 +32,12 @@ workspace	runner	*	pi-vfs::dir_handle::tests::unix::a_masked_create_dir_at_retur
 # The workspace rows as root: root's unlink of the sidecar does not fail, so the refusal this test
 # checks cannot happen; the workspace runner row checks it.
 workspace	root	*	pi-natives::ipc::unix::tests::remove_bind_lock_fails_and_reports_no_removal_when_the_sidecar_stays	as root the unlink of the sidecar does not fail, so no refusal is checked here; the workspace runner row checks it
+# The macOS platform rows, as the runner's user: the first two need root for what they check, and
+# macOS has no /proc/self/fd to reach a FIFO's pin by anything but its name, which the third needs;
+# the Linux workspace rows (the root row for the first two) and rust_test check each.
+macos	runner	pi-vfs	pi-vfs::dir_handle::tests::unix::chown_at_changes_the_entry_named	not root, so chown_at to other ids, and of a symlink itself, is not checked here; the workspace root row and rust_test's root-alone run check it on Linux
+macos	runner	pi-vfs	pi-vfs::dir_handle::tests::unix::a_masked_create_dir_at_returns_the_error_of_setting_the_mode	not root, so no directory of another user can be put at the name and the second half is not checked here; the workspace root row and rust_test's root-alone run check it on Linux
+macos	runner	pi-vfs	pi-vfs::fifo::tests::a_drop_leaves_at_once_a_helper_whose_name_names_another_fifo	macOS has no /proc/self/fd, so nothing reaches the pin but its name and nothing is checked here; the workspace rows and rust_test check it on Linux
 # The gVisor rows: gVisor has no /proc/sys/fs/protected_fifos, so no plain open is refused in a
 # sticky directory and there is nothing to compare with; the host set and lib4 rows check it
 # (host.sh sets fs.protected_fifos to 1), as user and root, and so do rust_test's sticky-directory
