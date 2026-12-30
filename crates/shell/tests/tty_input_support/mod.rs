@@ -30,7 +30,7 @@ use std::{
 	time::{Duration, Instant},
 };
 
-use pi_shell::{bash::TtyInfo, sys::tty};
+use omp_shell::{bash::TtyInfo, sys::tty};
 
 use crate::obash_support::{command, finish, obash_path};
 
