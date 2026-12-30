@@ -22,6 +22,8 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { CompactionMethod } from "@oh-my-pi/pi-coding-agent/session/compaction-methods";
 import { observePromptCache } from "@oh-my-pi/pi-coding-agent/session/prompt-cache-observation";
+import { ConversationEdits } from "@oh-my-pi/pi-coding-agent/session/selection/conversation";
+import type { SelectionOutcome, Ticket } from "@oh-my-pi/pi-coding-agent/session/selection/types";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { promptCacheModelKey } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
@@ -35,6 +37,7 @@ import {
 	gatewaySessionOptions,
 	mockGatewayFetch,
 } from "../helpers/anthropic-gateway";
+import { sessionlessTicket } from "../helpers/send-ticket";
 
 const CONTEXT_WINDOW = 100_000;
 const THRESHOLD = 50_000;
@@ -108,7 +111,7 @@ describe("session maintenance compares models by serving route, API included", (
 	/** The session's model as the host reports it now; a test moves it to switch the session's route. */
 	let model: Model;
 	let events: { type: string; skipped?: boolean }[];
-	let setModelTemporary: Mock<SessionMaintenanceHost["setModelTemporary"]>;
+	let select: Mock<SessionMaintenanceHost["select"]>;
 	let runRecoveryCompactionWithRollback: Mock<SessionMaintenanceHost["runRecoveryCompactionWithRollback"]>;
 	let dropPersistedAssistantTurn: Mock<SessionMaintenanceHost["dropPersistedAssistantTurn"]>;
 	/** The `tried` set of the last route walk, as the host received it. */
@@ -136,6 +139,8 @@ describe("session maintenance compares models by serving route, API included", (
 			usageTokens?: number;
 			/** The Kimi Code API format this session's requests go out in; `auto` (the model's own) by default. */
 			kimiApiFormat?: "auto" | "openai" | "anthropic";
+			/** The host's commit point ticket (`SessionMaintenanceHost.ticket`); none by default. */
+			ticket?: SessionMaintenanceHost["ticket"];
 		} = {},
 	): SessionMaintenance {
 		const agent = new Agent({
@@ -164,6 +169,7 @@ describe("session maintenance compares models by serving route, API included", (
 		};
 		const host = {
 			agent,
+			conversation: new ConversationEdits(agent, () => {}),
 			sessionManager,
 			settings,
 			modelRegistry,
@@ -171,6 +177,8 @@ describe("session maintenance compares models by serving route, API included", (
 			sideStreamFn: async () => {
 				throw new Error("The compact seam should be used instead of the side stream");
 			},
+			// Each compaction takes the request builder's ticket when it starts; here the conversation never moves.
+			requestTicket: sessionlessTicket,
 			providerSessionState: new Map(),
 			buildVisibleCompactionContext: async () =>
 				sessionManager.buildSessionContext({ model, allowOpenAiNativeCompactionReplay: false }),
@@ -234,7 +242,8 @@ describe("session maintenance compares models by serving route, API included", (
 			dropPersistedAssistantTurn,
 			runRecoveryCompactionWithRollback,
 			parseRetryAfterMsFromError: () => undefined,
-			setModelTemporary,
+			select,
+			ticket: options.ticket ?? (() => undefined),
 			abort: async () => {},
 			abortHandoff: () => {},
 			chooseSideRoute: async (
@@ -267,7 +276,12 @@ describe("session maintenance compares models by serving route, API included", (
 		sessionManager = SessionManager.inMemory();
 		events = [];
 		lastTried = undefined;
-		setModelTemporary = vi.fn<SessionMaintenanceHost["setModelTemporary"]>(async () => {});
+		select = vi.fn<SessionMaintenanceHost["select"]>(async () => ({
+			kind: "committed",
+			generation: 1,
+			route: { installed: undefined },
+			failuresAfterCommit: [],
+		}));
 		runRecoveryCompactionWithRollback = vi.fn<SessionMaintenanceHost["runRecoveryCompactionWithRollback"]>(
 			async () => ({ continuationScheduled: false }),
 		);
@@ -556,12 +570,12 @@ describe("session maintenance compares models by serving route, API included", (
 			.mockResolvedValue({ continuationScheduled: false });
 
 		await maintenance.checkCompaction(turnOn(bundled("openai", "gpt-5"), { input: THRESHOLD + 10_000 }));
-		expect(setModelTemporary).not.toHaveBeenCalled();
+		expect(select).not.toHaveBeenCalled();
 		expect(autoCompaction).toHaveBeenCalledTimes(1);
 
 		// Control: the same turn on the session's own route promotes.
 		await maintenance.checkCompaction(turnOn(completions, { input: THRESHOLD + 10_000 }));
-		expect(setModelTemporary.mock.calls.map(call => routeOf(call[0] as Model))).toEqual([
+		expect(select.mock.calls.map(call => routeOf(call[0].model as Model))).toEqual([
 			"openai/gpt-4.1:openai-responses",
 		]);
 	});
@@ -576,9 +590,76 @@ describe("session maintenance compares models by serving route, API included", (
 
 		await maintenance.checkCompaction(turnOn(kimi, { input: THRESHOLD + 10_000 }));
 
-		expect(setModelTemporary.mock.calls.map(call => routeOf(call[0] as Model))).toEqual([
+		expect(select.mock.calls.map(call => routeOf(call[0].model as Model))).toEqual([
 			"openai/gpt-4.1:openai-responses",
 		]);
+	});
+
+	// session-maintenance `#promoteContextModel` (INFRA-3570 R3.7): the promotion is a decided choice. It takes its
+	// ticket before it reads the target's credential, so a selection that commits during that read is the later choice:
+	// the promotion's own selection answers superseded and writes nothing.
+	it("a context promotion decided before a newer selection writes nothing", async () => {
+		const completions = onApi(model, "openai-completions", { contextPromotionTarget: "openai/gpt-4.1" });
+		const newer = bundled("anthropic", "claude-sonnet-4-5");
+		model = completions;
+		appendSummarizableConversation();
+		// The host's commit point, as `SessionCommitPoint` answers: a ticket holds the selection generation it was taken
+		// at; a selection whose basis is an older generation is superseded and writes nothing; a commit moves the
+		// generation, the session's model and its journal.
+		let generation = 0;
+		const tickets = new WeakMap<object, number>();
+		const ticket = (): Ticket => {
+			const taken = {};
+			tickets.set(taken, generation);
+			return taken as Ticket;
+		};
+		const commit = (to: Model, role: string) => {
+			generation++;
+			model = to;
+			sessionManager.appendModelChange(`${to.provider}/${to.id}`, role);
+		};
+		select.mockImplementation(async intent => {
+			if (intent.basis !== undefined && tickets.get(intent.basis) !== generation) return { kind: "superseded" };
+			commit(intent.model as Model, intent.recordRole ?? "default");
+			return { kind: "committed", generation, route: { installed: model }, failuresAfterCommit: [] };
+		});
+		// A newer explicit selection commits while the promotion reads its target's credential.
+		const getApiKey = modelRegistry.getApiKey.bind(modelRegistry);
+		let landed = false;
+		vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async (target, ...rest) => {
+			if (!landed && target.id === "gpt-4.1") {
+				landed = true;
+				commit(newer, "default");
+			}
+			return getApiKey(target, ...rest);
+		});
+		const maintenance = createMaintenance({ asyncEnabled: false, contextPromotion: true, ticket });
+		vi.spyOn(maintenance, "runAutoCompaction").mockResolvedValue({ continuationScheduled: false });
+		const modelChanges = () =>
+			sessionManager
+				.getEntries()
+				.flatMap(entry => (entry.type === "model_change" ? [`${entry.model} ${entry.role ?? ""}`] : []));
+
+		await maintenance.checkCompaction(turnOn(completions, { input: THRESHOLD + 10_000 }));
+
+		expect({
+			landed,
+			promotions: await Promise.all(
+				select.mock.calls.map(async ([intent], index) => ({
+					route: routeOf(intent.model as Model),
+					outcome: (await (select.mock.results[index]?.value as Promise<SelectionOutcome> | undefined))?.kind,
+				})),
+			),
+			model: routeOf(model),
+			generation,
+			modelChanges: modelChanges(),
+		}).toEqual({
+			landed: true,
+			promotions: [{ route: "openai/gpt-4.1:openai-responses", outcome: "superseded" }],
+			model: routeOf(newer),
+			generation: 1,
+			modelChanges: ["anthropic/claude-sonnet-4-5 default"],
+		});
 	});
 
 	// session-maintenance `resolveContextPromotionTarget`: a configured target naming this model's own selector is a

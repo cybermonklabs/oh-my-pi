@@ -34,6 +34,7 @@
 			"files": ["packages/*/src/**/*.{ts,tsx}"],
 			"rules": {
 				"omp/model-route-census": "error",
+				"omp/provider-send": "error",
 				"omp/sql-store-error": "error"
 			}
 		}

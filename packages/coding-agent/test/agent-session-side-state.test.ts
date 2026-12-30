@@ -86,6 +86,8 @@ describe("one-shot side request state", () => {
 				authStorage: { usage: { ingestHeaders() {} }, oauth: { identity() {} } },
 				hasLazyRuntimeMetadata: () => false,
 				selectorSuppression: () => undefined,
+				// No cooldown runs: a run's route, prepared and committed through the commit point, holds until none ends.
+				earliestCooldownEnd: () => Number.POSITIVE_INFINITY,
 			} as never,
 			sideStreamFn,
 		});

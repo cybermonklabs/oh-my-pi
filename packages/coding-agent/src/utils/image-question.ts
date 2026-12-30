@@ -1,7 +1,7 @@
 import { agentPauseGate, instrumentedCompleteSimple, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
-import { type Api, type AssistantMessage, completeSimple, type Model, type Usage } from "@oh-my-pi/pi-ai";
+import type { Api, AssistantMessage, Model, Usage } from "@oh-my-pi/pi-ai";
 import { prompt } from "@oh-my-pi/pi-utils";
 import { extractTextContent } from "../commit/utils";
 import {
@@ -18,6 +18,7 @@ import type { LoadedImageInput } from "./image-loading";
 
 import { cfgImagesBlockImages } from "../modes/settings";
 import { cfgImagesQuestionTimeoutMs } from "../tools/settings";
+import { type CompleteImpl, sessionGates, withSendGates } from "../session/provider-send";
 
 /** Vision-capable model selected for an explicit image question. */
 export interface ResolvedImageQuestionModel {
@@ -86,7 +87,7 @@ export async function askImageQuestion(
 	image: LoadedImageInput,
 	question: string,
 	signal: AbortSignal | undefined,
-	completeImpl: typeof completeSimple = completeSimple,
+	completeImpl: CompleteImpl,
 ): Promise<ImageQuestionResult> {
 	if (cfgImagesBlockImages.get(session.settings)) {
 		throw new ToolError(
@@ -142,35 +143,36 @@ export async function askImageQuestion(
 	);
 	const reasoning = toReasoningEffort(resolveThinkingLevelForModel(model, configuredThinking));
 
-	session.costGate?.admit();
 	let response: AssistantMessage;
 	try {
-		response = await instrumentedCompleteSimple(
-			model,
-			{
-				systemPrompt: [prompt.render(imageQuestionSystemPromptTemplate)],
-				messages: [
-					{
-						role: "user",
-						content: [
-							{ type: "image", data: image.data, mimeType: image.mimeType },
-							{ type: "text", text: question },
-						],
-						timestamp: Date.now(),
-					},
-				],
-			},
-			{
-				apiKey: modelRegistry.resolver(model, session.getSessionId?.() ?? undefined),
-				signal: effectiveSignal,
-				reasoning,
-				// Each attempt holds at the provider boundary too, so a pause
-				// engaged once the budget runs still sends nothing.
-				beforeDispatch: agentPauseGate.dispatchHold(effectiveSignal),
-			},
-			{ telemetry, oneshotKind: "image_question", completeImpl },
+		// The send point puts the request under the session tree's gates: its cost gate refuses it, and adds its cost.
+		response = await withSendGates(sessionGates(session), () =>
+			instrumentedCompleteSimple(
+				model,
+				{
+					systemPrompt: [prompt.render(imageQuestionSystemPromptTemplate)],
+					messages: [
+						{
+							role: "user",
+							content: [
+								{ type: "image", data: image.data, mimeType: image.mimeType },
+								{ type: "text", text: question },
+							],
+							timestamp: Date.now(),
+						},
+					],
+				},
+				{
+					apiKey: modelRegistry.resolver(model, session.getSessionId?.() ?? undefined),
+					signal: effectiveSignal,
+					reasoning,
+					// Each attempt holds at the provider boundary too, so a pause
+					// engaged once the budget runs still sends nothing.
+					beforeDispatch: agentPauseGate.dispatchHold(effectiveSignal),
+				},
+				{ telemetry, oneshotKind: "image_question", completeImpl },
+			),
 		);
-		session.costGate?.record(response.usage.cost.total);
 	} catch (error) {
 		if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) {
 			if (timedOut()) throw new ToolError(formatTimeoutMessage());

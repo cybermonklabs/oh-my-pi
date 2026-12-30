@@ -472,6 +472,8 @@ describe("AgentSession prompt admission racing abort", () => {
 			missingKeyMayRecover: async () => false,
 			// The router reads each candidate's cooldown: none cools here.
 			selectorSuppression: () => undefined,
+			// No cooldown runs: a run's route, prepared and committed through the commit point, holds until none ends.
+			earliestCooldownEnd: () => Number.POSITIVE_INFINITY,
 		};
 		const { session } = await createSession(
 			[
@@ -529,6 +531,8 @@ describe("AgentSession prompt admission racing abort", () => {
 			},
 			missingKeyMayRecover: async () => false,
 			selectorSuppression: () => undefined,
+			// No cooldown runs: a run's route, prepared and committed through the commit point, holds until none ends.
+			earliestCooldownEnd: () => Number.POSITIVE_INFINITY,
 		};
 		const { session } = await createSession(
 			[

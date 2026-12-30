@@ -8,6 +8,7 @@ import type { GoalModeState } from "../goals/state";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { TodoItem } from "@oh-my-pi/pi-tui/tools/todo";
 import type { CustomMessage } from "./messages";
+import type { RouteReport } from "./selection/types";
 import type { CacheWarmingRefreshEnd, CacheWarmingRefreshStart } from "./cache-warmer";
 import type { BlockedKind } from "../utils/run-status";
 
@@ -87,6 +88,12 @@ export type AgentSessionEvent =
 	| { type: "retry_fallback_applied"; from: string; to: string; role: string; reason?: string }
 	| { type: "retry_fallback_succeeded"; model: string; role: string }
 	| { type: "model_changed" }
+	/**
+	 * A selection generation's route report settled (INFRA-3570 design section 1, "Outcome"): the route it installed or
+	 * kept, the stop that refused it, the fault that ended its preparation, or that a newer selection, a cancelled
+	 * attempt or the session's disposal answered it. Emitted once per generation, as the report settles.
+	 */
+	| { type: "route_report"; generation: number; report: RouteReport }
 	| { type: "config_warnings_changed" }
 	| { type: "advisor_cost_changed" }
 	| { type: "advisor_yielded" }

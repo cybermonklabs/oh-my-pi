@@ -2,6 +2,7 @@
 // answers: the return holds its stop on the call, which the agent loop takes whatever the callback returns.
 interface Agent {
 	setRouteHook(hook: (() => void) | undefined, onRouteChange?: () => void): void;
+	setSessionRouteHook(hook: { prepare(): unknown; commit(): unknown } | undefined): void;
 	addBeforeModelCall(gate: (context: unknown, signal: unknown, call: unknown) => unknown): () => void;
 }
 
@@ -13,10 +14,7 @@ export class AgentSession {
 		this.agent.addBeforeModelCall(async (_context, signal, call) => {
 			await this.#returnToRequestedModel(call, signal);
 		});
-		this.agent.setRouteHook(
-			() => undefined,
-			() => undefined,
-		);
+		this.agent.setSessionRouteHook({ prepare: () => undefined, commit: () => undefined });
 		this.agent.setRouteHook(undefined);
 	}
 

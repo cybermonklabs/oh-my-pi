@@ -16,6 +16,10 @@ import { runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as imageVisionFallback from "@oh-my-pi/pi-coding-agent/utils/image-vision-fallback";
 import { Snowflake } from "@oh-my-pi/pi-utils";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 function createBtwAssistant(): AssistantMessage {
 	return {
@@ -281,7 +285,7 @@ describe("AgentSession.branchFromBtw", () => {
 	});
 	it("does not record a late advisor turn into a /btw branch", async () => {
 		const activeSession = await createSession();
-		activeSession.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		activeSession.settings.setModelRole(selectionWriter, "advisor", "anthropic/claude-sonnet-4-5");
 		activeSession.toggleAdvisorEnabled();
 		const advisor = activeSession.getAdvisorAgent();
 		if (!advisor) throw new Error("Expected advisor agent to exist");

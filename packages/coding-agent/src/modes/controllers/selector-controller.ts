@@ -10,6 +10,7 @@ import {
 	getAgentDbPath,
 	getAgentDir,
 	getProjectDir,
+	isRecord,
 	logger,
 	normalizePathForComparison,
 	sanitizeText,
@@ -65,6 +66,8 @@ import {
 } from "../../session/foreign-session-import";
 import type { ForeignSessionInfo, ForeignSessionSource } from "../../session/foreign-session-store";
 import { previewModelCompactionPoint, setModelCompactionPoint } from "../../session/model-compaction-threshold";
+import { formatRoleModelValue } from "../../session/role-models";
+import type { EffortChoice, SelectionIntent, SelectionOutcome } from "../../session/selection/types";
 import { isTranscriptEntry, type TranscriptEntry } from "../../session/session-context";
 import { isUserRequestEntry } from "@oh-my-pi/pi-tui/chat/transcript-entry";
 import type { TurnAct, TurnMessage } from "@oh-my-pi/pi-tui/chat/transcript-actions";
@@ -85,12 +88,7 @@ import {
 	selectReportableAccounts,
 } from "../../slash-commands/helpers/usage-accounts";
 import { loadDailyActivity } from "../../stats/activity-client";
-import {
-	AUTO_THINKING,
-	type ConfiguredThinkingLevel,
-	concreteThinkingLevel,
-	parseConfiguredThinkingLevel,
-} from "@oh-my-pi/pi-tui/thinking";
+import { AUTO_THINKING, type ConfiguredThinkingLevel, parseConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { ToolSession } from "../../tools";
 import { AskTool } from "../../tools/ask";
 import { type AskToolDetails } from "@oh-my-pi/pi-tui/tools/ask";
@@ -135,7 +133,7 @@ import type { SessionObserverRegistry } from "@oh-my-pi/pi-tui/overlays/session-
 
 import { cfgAdvisorSyncBacklog } from "../../advisor/settings";
 import { cfgBranchSummaryEnabled } from "../../session/context-settings";
-import { cfgCycleOrder, cfgDisabledProviders, cfgModelRoleStorage } from "../../config/model-settings";
+import { cfgCycleOrder, cfgDisabledProviders, cfgModelRoles, cfgModelRoleStorage } from "../../config/model-settings";
 import { cfgDefaultThinkingLevel, cfgRetryFallbackChains, cfgSessionWorktreeScope } from "../../session/settings";
 import {
 	cfgStatusLineCompactThinkingLevel,
@@ -151,6 +149,7 @@ import {
 	cfgTreeFilterMode,
 } from "../settings";
 import { cfgTaskAgentModelOverrides } from "../../task/settings";
+import { FailuresAfterCommit } from "../../session/failures-after-commit";
 
 /** First-use boundary for provider auth catalog and dialog components. */
 async function loadProviderAuthUi() {
@@ -343,7 +342,7 @@ export class SelectorController {
 						providers: [...new Set(this.ctx.session.getAvailableModels().map(model => model.provider))].sort(
 							(a, b) => a.localeCompare(b),
 						),
-						settings: createSettingsHost(),
+						settings: createSettingsHost((id, value) => this.handleSettingChange(id, value)),
 						plugins: createPluginSettingsHost(getProjectDir()),
 						model: this.ctx.session.model,
 						imageBudget: this.ctx.ui.imageBudget,
@@ -351,7 +350,7 @@ export class SelectorController {
 						composerPreviewStatus: this.ctx.statusLine,
 					},
 					{
-						onChange: (id, value) => this.handleSettingChange(id, value),
+						onChange: () => {},
 						onThemePreview: async themeName => {
 							const result = await previewTheme(themeName);
 							if (result.success) {
@@ -712,18 +711,51 @@ export class SelectorController {
 		this.#mountMenu(menu, hub, () => this.#showFullscreenMenu(hub));
 	}
 
-	/**
-	 * Apply the side effects of a setting change the user made in this process
-	 * (settings selector, approved `cfg://` writes); the value is already stored.
-	 * Only `defaultThinkingLevel` needs this: it also switches the live session,
-	 * which config reloads and parent-session writes must not do. Every other
-	 * setting applies through handle listeners owned by the session and InteractiveMode.
-	 */
-	handleSettingChange(id: string, value: unknown): void {
-		if (id !== cfgDefaultThinkingLevel.id || typeof value !== "string") return;
-		const level = parseConfiguredThinkingLevel(value);
-		if (level === undefined || level === this.ctx.session.configuredThinkingLevel()) return;
-		this.ctx.session.setThinkingLevel(level);
+	handleSettingChange(id: string, value: unknown, useLayeredEffort = false): void {
+		const { session, settings } = this.ctx;
+		let intent: SelectionIntent;
+		if (id === cfgDefaultThinkingLevel.id) {
+			const defaultEffort =
+				value === undefined ? null : parseConfiguredThinkingLevel(typeof value === "string" ? value : undefined);
+			if (
+				defaultEffort === undefined ||
+				defaultEffort === ThinkingLevel.Off ||
+				defaultEffort === ThinkingLevel.Inherit
+			) {
+				throw new Error(`Invalid value for ${id}`);
+			}
+			const level =
+				useLayeredEffort || defaultEffort === null
+					? cfgDefaultThinkingLevel.get(settings.previewLayered({ defaultEffort }))
+					: defaultEffort;
+			intent = {
+				effort: { kind: "set", level },
+				defaultEffort,
+				record: level === session.configuredThinkingLevel() ? "none" : "derive",
+			};
+		} else if (id === cfgModelRoles.id && isRecord(value)) {
+			const entries = Object.keys(settings.getGlobalSettings().modelRoles ?? {});
+			const roles = new Set([...entries, ...Object.keys(value)]);
+			intent = {
+				roles: [...roles].map(role => {
+					const selector = Object.hasOwn(value, role) ? value[role] : undefined;
+					if (selector !== undefined && typeof selector !== "string") {
+						throw new Error(`Invalid model selector for role ${role}`);
+					}
+					return { role, value: selector, scope: "global" };
+				}),
+			};
+		} else {
+			throw new Error(`Cannot change selection setting ${id}`);
+		}
+		if (!this.#selectionCommitted(session.selectNow(intent))) throw new Error(`Could not change ${id}`);
+	}
+
+	#selectionCommitted(outcome: SelectionOutcome): boolean {
+		if (outcome.kind === "failed") throw outcome.error;
+		if (outcome.kind !== "committed") return false;
+		if (outcome.failuresAfterCommit.length > 0) throw outcome.failuresAfterCommit[0];
+		return true;
 	}
 
 	/**
@@ -969,69 +1001,49 @@ export class SelectorController {
 						configuredStorage === "project" ? `${targetScope === "project" ? "Project" : "Global"} ` : "";
 					const defaultStatusLabel = configuredStorage === "project" ? `${scopeLabel}default` : "Default";
 					try {
-						if (role === "default") {
-							// `auto` on the default role configures the active session. Other roles
-							// persist an explicit `:auto` suffix and must not mutate the current model.
-							const isAuto = thinkingLevel === AUTO_THINKING;
-							const concreteThinking = isAuto || thinkingLevel === undefined ? undefined : thinkingLevel;
-							const effectiveProvenance = this.ctx.settings.getModelRoleProvenance("default");
-							const shadowedGlobal =
-								configuredStorage === "project" &&
-								targetScope === "global" &&
-								(effectiveProvenance === "project" ||
-									effectiveProvenance === "overlay" ||
-									(effectiveProvenance === "runtime" &&
-										this.ctx.settings.isProjectModelRoleRuntimeOverrideActive("default")));
-							const shadowedProject =
-								configuredStorage === "project" &&
-								targetScope === "project" &&
-								effectiveProvenance === "overlay";
-							if (shadowedGlobal) {
-								this.ctx.settings.setModelRole(
-									"default",
-									formatModelSelectorValue(selectorValue, concreteThinking),
-								);
-								if (isAuto) {
-									cfgDefaultThinkingLevel.set(this.ctx.settings, AUTO_THINKING);
-								}
-							} else if (shadowedProject) {
-								this.ctx.settings.setProjectModelRole(
-									"default",
-									formatModelSelectorValue(selectorValue, concreteThinking),
-								);
-								if (isAuto) {
-									cfgDefaultThinkingLevel.set(this.ctx.settings, AUTO_THINKING);
-								}
-							} else {
-								const { switched } = await this.ctx.session.setModel(model, role, {
-									selector,
-									thinkingLevel: isAuto ? ThinkingLevel.Inherit : concreteThinking,
-									persist: targetScope === "global",
-								});
-								if (!switched) return false;
-								if (targetScope === "project") {
-									this.ctx.settings.setProjectModelRole(
-										"default",
-										formatModelSelectorValue(selectorValue, concreteThinking),
-									);
-								}
-								if (isAuto) {
-									this.ctx.session.setThinkingLevel(AUTO_THINKING, true);
-								} else if (concreteThinking && concreteThinking !== ThinkingLevel.Inherit) {
-									this.ctx.session.setThinkingLevel(concreteThinking);
-								}
-								this.ctx.statusLine.invalidate();
-								this.ctx.updateEditorBorderColor();
-							}
+						const { session, settings: hubSettings } = this.ctx;
+						const isDefault = role === "default";
+						const isAuto = isDefault && thinkingLevel === AUTO_THINKING;
+						const defaultEffort = isAuto ? AUTO_THINKING : undefined;
+						const roleLevel = isAuto ? undefined : thinkingLevel;
+						const provenance = hubSettings.getModelRoleProvenance(role);
+						const shadowed =
+							configuredStorage === "project" &&
+							(provenance === "overlay" ||
+								(targetScope === "global" &&
+									(provenance === "project" ||
+										(provenance === "runtime" &&
+											hubSettings.isProjectModelRoleRuntimeOverrideActive(role)))));
+						const switchModel = isDefault && !shadowed;
+						const value =
+							switchModel && targetScope === "global"
+								? formatRoleModelValue(
+										hubSettings,
+										session.modelRegistry,
+										role,
+										model,
+										selector,
+										thinkingLevel === AUTO_THINKING ? ThinkingLevel.Inherit : thinkingLevel,
+									)
+								: formatModelSelectorValue(selectorValue, roleLevel);
+						const level = isAuto ? AUTO_THINKING : thinkingLevel;
+						const effort: EffortChoice =
+							level !== undefined && level !== ThinkingLevel.Inherit
+								? { kind: "set", level }
+								: { kind: "reapply", preferredDefault: model.thinking?.defaultLevel };
+						const outcome = await session.select({
+							roles: [{ role, value, scope: targetScope }],
+							defaultEffort,
+							...(switchModel ? { model, effort, record: "derive" } : {}),
+						});
+						if (!this.#selectionCommitted(outcome)) return false;
+						if (switchModel) {
+							this.ctx.statusLine.invalidate();
+							this.ctx.updateEditorBorderColor();
+						}
+						if (isDefault) {
 							this.ctx.showStatus(`${defaultStatusLabel} model: ${selector ?? model.id}`);
 						} else {
-							// Other roles (smol, slow, custom): update settings, not the current model.
-							const modelRoleValue = formatModelSelectorValue(selectorValue, thinkingLevel);
-							if (targetScope === "project") {
-								this.ctx.settings.setProjectModelRole(role, modelRoleValue);
-							} else {
-								this.ctx.settings.setModelRole(role, modelRoleValue);
-							}
 							const roleInfo = getRoleInfo(role, settings);
 							this.ctx.showStatus(
 								`${scopeLabel}${roleInfo?.tag ?? roleInfo?.name ?? role} model: ${selector ?? model.id}`,
@@ -1053,75 +1065,52 @@ export class SelectorController {
 					const scopeLabel =
 						configuredStorage === "project" ? `${targetScope === "project" ? "Project" : "Global"} ` : "";
 					try {
-						const previousEffectiveRoleValue =
-							role === "default" ? this.ctx.settings.getModelRole("default") : undefined;
-						if (targetScope === "project") {
-							this.ctx.settings.clearProjectModelRole(role);
-						} else {
-							this.ctx.settings.setModelRole(role, undefined);
+						const { session, settings: hubSettings } = this.ctx;
+						const roles = [{ role, value: undefined, scope: targetScope }];
+						let fallbackModel: Model | undefined;
+						let effort: EffortChoice | undefined;
+						let defaultEffort: ConfiguredThinkingLevel | undefined;
+						if (role === "default") {
+							const preview = hubSettings.previewLayered({ roles });
+							const fallback = preview.getModelRole(role);
+							const provenance = preview.getModelRoleProvenance(role);
+							if (fallback && (provenance === "project" || provenance === "global")) {
+								const scoped = session.scopedModels.map(entry => entry.model);
+								const available = scoped.length > 0 ? scoped : session.getAvailableModels();
+								const resolved = resolveModelRoleValue(fallback, available, { settings: preview });
+								const current = session.requestedModel ?? session.model;
+								if (
+									resolved.model &&
+									(fallback !== hubSettings.getModelRole(role) ||
+										current?.provider !== resolved.model.provider ||
+										current?.id !== resolved.model.id)
+								) {
+									fallbackModel = resolved.model;
+									const level =
+										resolved.thinkingLevel ??
+										(resolved.explicitThinkingLevel ? undefined : cfgDefaultThinkingLevel.get(preview));
+									effort =
+										level !== undefined && level !== ThinkingLevel.Inherit
+											? { kind: "set", level }
+											: { kind: "reapply", preferredDefault: fallbackModel.thinking?.defaultLevel };
+									if (level === AUTO_THINKING) defaultEffort = level;
+								}
+							}
 						}
+						const outcome = await session.select({
+							roles,
+							defaultEffort,
+							...(fallbackModel ? { model: fallbackModel, effort, record: "derive" } : {}),
+						});
+						if (!this.#selectionCommitted(outcome)) return;
 						const roleInfo = getRoleInfo(role, settings);
 						this.ctx.showStatus(
 							`${scopeLabel}${roleInfo?.tag ?? roleInfo?.name ?? role} role cleared — auto-selection applies`,
 						);
-						// Clearing either persisted scope can also remove a captured
-						// runtime override. When that changes the effective default, or
-						// the live session runs a different model than it (an earlier
-						// in-session pick that a project role shadows), resolve the
-						// exposed persisted layer and switch the live session without
-						// writing it back to global settings. Overlay and runtime
-						// provenance remain authoritative and session-neutral.
-						if (role === "default") {
-							const fallbackRoleValue = this.ctx.settings.getModelRole("default");
-							const fallbackProvenance = this.ctx.settings.getModelRoleProvenance("default");
-							const exposesPersistedFallback =
-								fallbackProvenance === "project" || fallbackProvenance === "global";
-							if (fallbackRoleValue && exposesPersistedFallback) {
-								const scopedModels = this.ctx.session.scopedModels.map(sm => sm.model);
-								const availableModels =
-									scopedModels.length > 0 ? scopedModels : this.ctx.session.getAvailableModels();
-								const resolved = resolveModelRoleValue(fallbackRoleValue, availableModels, {
-									settings: this.ctx.settings,
-								});
-								const live = this.ctx.session.requestedModel ?? this.ctx.session.model;
-								const liveDiffers =
-									!live ||
-									!resolved.model ||
-									live.provider !== resolved.model.provider ||
-									live.id !== resolved.model.id;
-								if (resolved.model && (fallbackRoleValue !== previousEffectiveRoleValue || liveDiffers)) {
-									const fallbackModel = resolved.model;
-									const isAuto = resolved.thinkingLevel === AUTO_THINKING;
-									let concreteThinking = concreteThinkingLevel(resolved.thinkingLevel);
-									let isAutoFromDefault = false;
-									if (!resolved.explicitThinkingLevel && !concreteThinking) {
-										const defaultLevel = parseConfiguredThinkingLevel(
-											cfgDefaultThinkingLevel.get(this.ctx.settings),
-										);
-										if (defaultLevel === AUTO_THINKING) {
-											isAutoFromDefault = true;
-										} else if (defaultLevel) {
-											concreteThinking = defaultLevel;
-										}
-									}
-									const effectiveIsAuto = isAuto || isAutoFromDefault;
-									const { switched } = await this.ctx.session.setModel(fallbackModel, "default", {
-										persist: false,
-										thinkingLevel: effectiveIsAuto
-											? ThinkingLevel.Inherit
-											: (concreteThinking ?? ThinkingLevel.Inherit),
-									});
-									if (!switched) return;
-									if (effectiveIsAuto) {
-										this.ctx.session.setThinkingLevel(AUTO_THINKING, true);
-									} else if (concreteThinking && concreteThinking !== ThinkingLevel.Inherit) {
-										this.ctx.session.setThinkingLevel(concreteThinking);
-									}
-									this.ctx.statusLine.invalidate();
-									this.ctx.updateEditorBorderColor();
-									this.ctx.showStatus(`Default model: ${fallbackModel.provider}/${fallbackModel.id}`);
-								}
-							}
+						if (fallbackModel) {
+							this.ctx.statusLine.invalidate();
+							this.ctx.updateEditorBorderColor();
+							this.ctx.showStatus(`Default model: ${fallbackModel.provider}/${fallbackModel.id}`);
 						}
 					} catch (error) {
 						this.ctx.showError(error instanceof Error ? error.message : String(error));
@@ -1441,8 +1430,14 @@ export class SelectorController {
 		const at = branch.findIndex(e => e.id === entryId);
 		const dropped = at < 0 ? 0 : branch.slice(isUserTarget ? at : at + 1).filter(e => isUserRequestEntry(e)).length;
 		const draft = { text: this.ctx.editor.getText(), images: [...this.ctx.editor.pendingImages] };
+		// The transcript is rebuilt below, which clears a notice the session emitted while the move ran: a step that
+		// failed after the leaf moved is taken here and shown after that.
+		const failedAfterCommit = new FailuresAfterCommit();
 		try {
-			const result = await this.ctx.session.navigateTree(entryId, { summarize: false });
+			const result = await this.ctx.session.navigateTree(entryId, {
+				summarize: false,
+				failuresAfterCommit: failedAfterCommit,
+			});
 			if (result.cancelled) {
 				done();
 				this.ctx.showStatus("Navigation cancelled");
@@ -1478,6 +1473,9 @@ export class SelectorController {
 		} catch (error) {
 			done();
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
+		} finally {
+			// On every exit: a step of the work above that throws must not drop a failure of the move.
+			for (const message of failedAfterCommit.messages) this.ctx.showError(message);
 		}
 	}
 
@@ -1490,8 +1488,12 @@ export class SelectorController {
 		draft: { text: string; images: ImageContent[] } | undefined,
 	): Promise<void> {
 		if (!leafId) return;
+		const failedAfterCommit = new FailuresAfterCommit();
 		try {
-			const result = await this.ctx.session.navigateTree(leafId, { summarize: false });
+			const result = await this.ctx.session.navigateTree(leafId, {
+				summarize: false,
+				failuresAfterCommit: failedAfterCommit,
+			});
 			if (result.cancelled) {
 				this.ctx.showStatus("Navigation cancelled");
 				return;
@@ -1502,6 +1504,8 @@ export class SelectorController {
 			this.ctx.showStatus("Rewind undone");
 		} catch (error) {
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
+		} finally {
+			for (const message of failedAfterCommit.messages) this.ctx.showError(message);
 		}
 	}
 
@@ -1552,8 +1556,9 @@ export class SelectorController {
 		const previous = (await this.ctx.sessionManager.isSessionOnDisk())
 			? this.ctx.sessionManager.getSessionId()
 			: undefined;
+		const failedAfterCommit = new FailuresAfterCommit();
 		try {
-			if (!(await this.ctx.session.fork(entryId))) {
+			if (!(await this.ctx.session.fork(entryId, { failuresAfterCommit: failedAfterCommit }))) {
 				this.ctx.showError("Fork failed (session not persisted or cancelled)");
 				return;
 			}
@@ -1561,12 +1566,16 @@ export class SelectorController {
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 			return;
 		}
-		await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
-		await this.ctx.reloadTodos();
-		this.ctx.statusLine.invalidate();
-		this.ctx.showStatus(
-			previous ? `Forked into a new session · /resume ${previous} returns` : "Forked into a new session",
-		);
+		try {
+			await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
+			await this.ctx.reloadTodos();
+			this.ctx.statusLine.invalidate();
+			this.ctx.showStatus(
+				previous ? `Forked into a new session · /resume ${previous} returns` : "Forked into a new session",
+			);
+		} finally {
+			for (const message of failedAfterCommit.messages) this.ctx.showError(message);
+		}
 	}
 
 	showCopySelector(): void {
@@ -1721,6 +1730,8 @@ export class SelectorController {
 						this.ctx.ui.requestRender();
 					}
 
+					// Shown after the transcript rebuild below, which clears a notice the session emitted meanwhile.
+					const failedAfterCommit = new FailuresAfterCommit();
 					try {
 						let result = await this.ctx.session.navigateTree(entryId, {
 							summarize: wantsSummary,
@@ -1728,6 +1739,7 @@ export class SelectorController {
 							allowAskReopen: true,
 							// A person's `/tree` pick: input from outside the session.
 							origin: "outside",
+							failuresAfterCommit: failedAfterCommit,
 						});
 
 						// Selecting an `ask` toolResult doesn't land the leaf directly —
@@ -1745,6 +1757,7 @@ export class SelectorController {
 								allowAskReopen: true,
 								reanswerAskResult: reanswer,
 								origin: "outside",
+								failuresAfterCommit: failedAfterCommit,
 							});
 						}
 
@@ -1793,6 +1806,8 @@ export class SelectorController {
 							this.ctx.statusContainer.disposeChildren();
 						}
 						this.ctx.editor.onEscape = originalOnEscape;
+						// On every exit: a step of the work above that throws must not drop a failure of the move.
+						for (const message of failedAfterCommit.messages) this.ctx.showError(message);
 					}
 				},
 				() => {
@@ -2101,21 +2116,29 @@ export class SelectorController {
 		}
 
 		await this.ctx.prepareSessionSwitch();
-		const detached = await this.ctx.session.newSession();
+		// Shown after the transcript rebuild below, which clears a notice the session emitted while it moved.
+		const failedAfterCommit = new FailuresAfterCommit();
+		const detached = await this.ctx.session.newSession({
+			failuresAfterCommit: failedAfterCommit,
+		});
 		if (!detached) {
 			return false;
 		}
-		this.ctx.resetObserverRegistry();
-		this.#refreshSessionTerminalTitle();
+		try {
+			this.ctx.resetObserverRegistry();
+			this.#refreshSessionTerminalTitle();
 
-		this.ctx.clearTransientSessionUi();
-		this.ctx.statusLine.invalidate();
-		this.ctx.statusLine.resetActiveTime();
-		this.ctx.ui.requestRender();
-		this.ctx.updateEditorBorderColor();
-		await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
-		await this.ctx.reloadTodos();
-		this.ctx.ui.requestRender(true, { clearScrollback: true });
+			this.ctx.clearTransientSessionUi();
+			this.ctx.statusLine.invalidate();
+			this.ctx.statusLine.resetActiveTime();
+			this.ctx.ui.requestRender();
+			this.ctx.updateEditorBorderColor();
+			await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
+			await this.ctx.reloadTodos();
+			this.ctx.ui.requestRender(true, { clearScrollback: true });
+		} finally {
+			for (const message of failedAfterCommit.messages) this.ctx.showError(message);
+		}
 		return true;
 	}
 
@@ -2146,6 +2169,9 @@ export class SelectorController {
 		// AgentSession owns the transaction. It restores the complete source state
 		// if applying the target project's cwd fails, including in-memory sessions.
 		let modelFallbackWarning: string | undefined;
+		// A step that failed after the switch committed: the session is on the target, so the transcript is
+		// re-rendered for it and the failure is shown after that, as the fallback warning is.
+		const failedAfterCommit = new FailuresAfterCommit();
 		// Shown after the re-render below, which would clear it; a switch that does not
 		// commit renders nothing more, so a rollback's warning shows at once.
 		let memoryWarning: string | undefined;
@@ -2163,30 +2189,36 @@ export class SelectorController {
 				onModelFallback: warning => {
 					modelFallbackWarning = warning;
 				},
+				failuresAfterCommit: failedAfterCommit,
 			});
 		} finally {
 			if (!switched && memoryWarning) this.ctx.showWarning(memoryWarning);
 		}
 		if (!switched) return false;
-		this.ctx.clearTransientSessionUi();
-		const newCwd = this.ctx.sessionManager.getCwd();
-		const movedProject = normalizePathForComparison(newCwd) !== normalizePathForComparison(previousCwd);
-		this.#refreshSessionTerminalTitle();
-		this.ctx.updateEditorBorderColor();
+		try {
+			this.ctx.clearTransientSessionUi();
+			const newCwd = this.ctx.sessionManager.getCwd();
+			const movedProject = normalizePathForComparison(newCwd) !== normalizePathForComparison(previousCwd);
+			this.#refreshSessionTerminalTitle();
+			this.ctx.updateEditorBorderColor();
 
-		// Clear and re-render the chat
-		await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
-		await this.ctx.reloadTodos();
-		this.ctx.showStatus(
-			target.movedFrom
-				? `Resumed session, moved here from removed worktree ${shortenPath(target.movedFrom)}`
-				: movedProject
-					? `Resumed session in ${shortenPath(newCwd)}`
-					: "Resumed session",
-		);
-		if (continuation) this.ctx.showWarning(formatSessionContinuationNotice(continuation));
-		if (modelFallbackWarning) this.ctx.showWarning(modelFallbackWarning);
-		if (memoryWarning) this.ctx.showWarning(memoryWarning);
+			// Clear and re-render the chat
+			await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
+			await this.ctx.reloadTodos();
+			this.ctx.showStatus(
+				target.movedFrom
+					? `Resumed session, moved here from removed worktree ${shortenPath(target.movedFrom)}`
+					: movedProject
+						? `Resumed session in ${shortenPath(newCwd)}`
+						: "Resumed session",
+			);
+			if (continuation) this.ctx.showWarning(formatSessionContinuationNotice(continuation));
+			if (modelFallbackWarning) this.ctx.showWarning(modelFallbackWarning);
+			if (memoryWarning) this.ctx.showWarning(memoryWarning);
+		} finally {
+			// On every exit: a re-render or todo reload that throws must not drop a failure of the switch.
+			for (const message of failedAfterCommit.messages) this.ctx.showError(message);
+		}
 		return true;
 	}
 

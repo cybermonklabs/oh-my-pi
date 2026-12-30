@@ -150,6 +150,45 @@ export interface NonMessageTokenSource {
 	readonly renderedSkills?: readonly ContextSkill[];
 }
 
+/**
+ * A request surface prepared for one model, before anything of it is published: the system prompt
+ * and the tool schemas a request to that model would declare (the session's `PreparedView`). The
+ * fit of a run's route counts these, not the live session's.
+ */
+export interface PreparedRequestSurface {
+	readonly model?: Model;
+	readonly systemPrompt?: readonly string[];
+	readonly tools?: readonly ContextTool[];
+}
+
+/** Per prepared surface, the token source built from it and the model it was built for. */
+const SURFACE_TOKEN_SOURCES = new WeakMap<
+	PreparedRequestSurface,
+	{ model: Model | undefined; source: NonMessageTokenSource }
+>();
+
+/**
+ * The {@link NonMessageTokenSource} of a prepared surface, counted for `model` (the surface's own
+ * by default): the non-message total then takes the prompt and the tool schemas of the request it
+ * measures, instead of reading the live ones for the live model. One source per surface and model,
+ * so the cache {@link computeNonMessageTokens} keeps on its source holds across the repeated counts
+ * of one fit. Surfaces are caller-owned, so a WeakMap keeps this state off them.
+ */
+export function requestSurfaceSource(
+	surface: PreparedRequestSurface,
+	model: Model | undefined = surface.model,
+): NonMessageTokenSource {
+	const cached = SURFACE_TOKEN_SOURCES.get(surface);
+	if (cached && cached.model === model) return cached.source;
+	const source: NonMessageTokenSource = {
+		model,
+		systemPrompt: surface.systemPrompt,
+		agent: { state: { tools: surface.tools } },
+	};
+	SURFACE_TOKEN_SOURCES.set(surface, { model, source });
+	return source;
+}
+
 /** Shared empty system-prompt part list, avoiding an allocation per render. */
 export const EMPTY_STRING_PARTS: string[] = [];
 const EMPTY_TOOLS: readonly ContextTool[] = [];

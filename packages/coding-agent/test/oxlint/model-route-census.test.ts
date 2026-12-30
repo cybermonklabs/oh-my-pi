@@ -1,11 +1,12 @@
 /**
- * omp/model-route-census (scripts/oxlint/rules/model-route-census.mjs): every route-hook agent and every writer
- * and reader of `AgentBeforeModelCall` in `packages/<name>/src` is in the census, and the session's agent keeps
- * its return to the requested model. Real oxlint over scripts/oxlint/fixtures/model-route-census: each site
- * planted in `bad` is found at its line; each tree whose return gate does not call the return in its callback's own
- * body, is added to another agent or is bound and never called, is found; and `good` and the trees that hold the
- * census's sites with the gate in one of its accepted forms are clean. What the callback returns is not read: the
- * agent loop takes the stop the return holds on the call (packages/agent/test/agent-loop.test.ts).
+ * omp/model-route-census (scripts/oxlint/rules/model-route-census.mjs): every route-hook agent (a plain route hook
+ * or the session's own) and every writer and reader of `AgentBeforeModelCall` in `packages/<name>/src` is in the
+ * census, and the session's agent keeps its return to the requested model. Real oxlint over
+ * scripts/oxlint/fixtures/model-route-census: each site planted in `bad` is found at its line; each tree whose return
+ * gate does not call the return in its callback's own body, is added to another agent or is bound and never called,
+ * is found; and `good` and the trees that hold the census's sites with the gate in one of its accepted forms are
+ * clean. What the callback returns is not read: the agent loop takes the stop the return holds on the call
+ * (packages/agent/test/agent-loop.test.ts).
  */
 import { describe, expect, it } from "bun:test";
 import { lintFixture } from "./oxlint";
@@ -21,12 +22,14 @@ describe("omp/model-route-census", () => {
 			"omp/model-route-census packages/agent/src/planted-reader.ts:4",
 			// A caller of the host's single gate.
 			"omp/model-route-census packages/ai/src/planted-host-gate.ts:4",
-			// A second route hook where the census lists one.
-			"omp/model-route-census packages/coding-agent/src/sdk.ts:6",
+			// A second route hook where the census lists one, and a session route hook it does not list.
+			"omp/model-route-census packages/coding-agent/src/sdk.ts:7",
+			"omp/model-route-census packages/coding-agent/src/sdk.ts:8",
 			// The session's counts hold, but no added gate calls the return to the requested model.
 			"omp/model-route-census packages/coding-agent/src/session/agent-session.ts:1",
-			// A new route-hook agent.
-			"omp/model-route-census packages/coding-agent/src/session/planted-agent.ts:4",
+			// A new route-hook agent, plain and session (through an optional call).
+			"omp/model-route-census packages/coding-agent/src/session/planted-agent.ts:5",
+			"omp/model-route-census packages/coding-agent/src/session/planted-agent.ts:6",
 			// The advisor adds a gate.
 			"omp/model-route-census packages/coding-agent/src/session/session-advisors.ts:8",
 			// Route hooks through an optional member, a computed one, `.call`, `.apply` and `.bind`, a callee wrapped in

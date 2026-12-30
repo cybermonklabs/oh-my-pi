@@ -26,6 +26,7 @@ import {
 	type RouteAnswer,
 	type RouteCandidate,
 } from "@oh-my-pi/pi-coding-agent/session/model-router";
+import { ConversationEdits } from "@oh-my-pi/pi-coding-agent/session/selection/conversation";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { promptCacheModelKey } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
@@ -178,14 +179,16 @@ describe("the retry walk compares a route with the API", () => {
 		const resolver = options.resolver ?? ((model: Model) => model);
 		const events: { type: string; to?: string }[] = [];
 		const route = { serving: options.serving };
+		const agent = {
+			state: agentState,
+			replaceMessages(next: AgentMessage[]) {
+				agentState.messages = next;
+			},
+			resolveModel: resolver,
+		} as never;
 		const host: TurnRecoveryHost = {
-			agent: {
-				state: agentState,
-				replaceMessages(next: AgentMessage[]) {
-					agentState.messages = next;
-				},
-				resolveModel: resolver,
-			} as never,
+			agent,
+			conversation: new ConversationEdits(agent, () => {}),
 			sessionManager: {
 				getLastModelChangeRole: () => undefined,
 				getBranch: () => [],
@@ -215,6 +218,7 @@ describe("the retry walk compares a route with the API", () => {
 			promptGeneration: () => 0,
 			promptSequence: () => 0,
 			sessionId: () => "test-session",
+			sendFromCommitted: () => Promise.reject(new Error("no request is built in this test")),
 			emitSessionEvent: async event => {
 				events.push(event as { type: string; to?: string });
 			},
@@ -1010,9 +1014,10 @@ describe("a session compares the route a run installs or sends on with the reque
 	/**
 	 * An `AgentSession` on `initial` whose agent adopts models through `resolver`, with gpt-5.4's chain to Sonnet.
 	 * `keylessPrimary` leaves gpt-5.4 on Responses without a key; `holdFirstRun` holds the first run's request open
-	 * until `release()`. It records each `retry_fallback_applied` event's `to` and, for each prompt rebuild after a route
-	 * change (`SessionTools.syncAfterModelChange`), whether it was a fallback hop's (`retryFallback`): `rebuilds` all of
-	 * them, `betweenRuns` those no run was in flight for (the route a prompt serves before its preparation).
+	 * until `release()`. It records each `retry_fallback_applied` event's `to` and, for each request surface a route
+	 * change prepares (`SessionTools.prepareRequestSurface`, the commit installs it), whether it was a fallback hop's
+	 * (`retryFallback`): `rebuilds` all of them, `betweenRuns` those no run was in flight for (the route a prompt serves
+	 * before its preparation).
 	 */
 	async function sessionWith(options: {
 		initial: Model;
@@ -1088,14 +1093,14 @@ describe("a session compares the route a run installs or sends on with the reque
 		});
 		const rebuilds: boolean[] = [];
 		const betweenRuns: boolean[] = [];
-		const sync = SessionTools.prototype.syncAfterModelChange;
-		vi.spyOn(SessionTools.prototype, "syncAfterModelChange").mockImplementation(function (
+		const prepareSurface = SessionTools.prototype.prepareRequestSurface;
+		vi.spyOn(SessionTools.prototype, "prepareRequestSurface").mockImplementation(function (
 			this: SessionTools,
-			...args: Parameters<SessionTools["syncAfterModelChange"]>
+			...args: Parameters<SessionTools["prepareRequestSurface"]>
 		) {
-			rebuilds.push(args[2]?.retryFallback === true);
-			if (!session.agent.state.isStreaming) betweenRuns.push(args[2]?.retryFallback === true);
-			return sync.apply(this, args);
+			rebuilds.push(args[2].retryFallback);
+			if (!session.agent.state.isStreaming) betweenRuns.push(args[2].retryFallback);
+			return prepareSurface.apply(this, args);
 		});
 		return {
 			session,
@@ -1136,15 +1141,15 @@ describe("a session compares the route a run installs or sends on with the reque
 			answers.push(answer);
 			return answer;
 		};
-		// How many answers the resolver had given when the run's hook handed its route to the agent.
+		// How many answers the resolver had given when the run's route commit installed the route it prepared.
 		const answeredAtInstall: number[] = [];
-		const setModel = Agent.prototype.setModel;
-		vi.spyOn(Agent.prototype, "setModel").mockImplementation(function (
+		const installPrepared = Agent.prototype.installPrepared;
+		vi.spyOn(Agent.prototype, "installPrepared").mockImplementation(function (
 			this: Agent,
-			...args: Parameters<Agent["setModel"]>
+			...args: Parameters<Agent["installPrepared"]>
 		) {
 			answeredAtInstall.push(answers.length);
-			return setModel.apply(this, args);
+			return installPrepared.apply(this, args);
 		});
 		// gpt-5.4 on Responses has no key, so the run's hook installs Sonnet, whose adoption alternates.
 		const { session, sent } = await sessionWith({ initial: RESPONSES, resolver: alternate, keylessPrimary: true });
@@ -1376,6 +1381,9 @@ describe("a session compares the route a run installs or sends on with the reque
 		cleanups.push(() => session.dispose());
 		// The requested model moves to chat completions while a request still goes out on Responses.
 		if (requestOnCompletions) await session.setModel({ ...row, api: "openai-completions" } as Model);
+		// The run's admission issues each model call its ticket (`model-call`): this request stands in for a call of the
+		// run it admitted, and the send point checks that ticket.
+		vi.spyOn(session, "takeModelCallTicket").mockImplementationOnce(() => session.requestSend("model-call").ticket);
 		const stream = await session.agent.streamFn(
 			row,
 			{

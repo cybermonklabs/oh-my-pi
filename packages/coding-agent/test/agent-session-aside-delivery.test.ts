@@ -168,7 +168,7 @@ describe("AgentSession aside delivery", () => {
 			settings.setModelRole("default", `${model.provider}/${model.id}`);
 			const wait = new WaitTool({
 				cwd: tempDir.path(),
-				settings,
+				settings: settings as Settings,
 				asyncJobManager: manager,
 				getAgentId: () => "Main",
 				...(withRegistry ? { agentRegistry: AgentRegistry.global() } : {}),

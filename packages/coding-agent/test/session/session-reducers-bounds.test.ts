@@ -137,6 +137,40 @@ describe("the model context's bound", () => {
 		expect(path.some(entry => entry.id === second)).toBe(true);
 		expectFencedThenFull(s, first, modelContextReducer, undefined, buildSessionContext([...path], path.at(-1)!.id));
 	});
+
+	it("reads the values a resume restores with no message and no entry from before the cut", () => {
+		const s = SessionManager.inMemory();
+		s.appendModelChange("anthropic/claude-sonnet-4-5");
+		s.appendModelChange("openai/gpt-5.4", "smol");
+		s.appendThinkingLevelChange("high");
+		s.appendServiceTierChange({ openai: "flex" });
+		s.appendTtsrInjection(["early-rule"]);
+		s.appendModeChange("plan");
+		const early = s.appendMessage(user("an early request"));
+		s.appendMessage(assistant("an early answer"));
+		s.appendMessage(user("a middle request"));
+		const first = s.appendCompaction("one", undefined, s.appendMessage(user("kept one")), 10);
+		s.appendMessage(assistant("after the first"));
+		// A later compaction keeps an entry from before the first's cut, which the first record's context needs.
+		s.appendCompaction("two", undefined, early, 10);
+		s.appendMessage(user("next"));
+		onlyThisRecord(s, first);
+		const path = s.getBranch();
+		expect(() => readFromRecord(s, first, modelContextReducer, undefined)).toThrow(SessionHistoryNotLoadedError);
+		const full = buildSessionContext([...path], path.at(-1)!.id);
+		const { messages, ...values } = readFromRecord(s, first, modelContextReducer, { withoutMessages: true });
+		expect(messages).toEqual([]);
+		expect(values).toEqual({
+			thinkingLevel: full.thinkingLevel,
+			configuredThinkingLevel: full.configuredThinkingLevel,
+			serviceTier: full.serviceTier,
+			models: full.models,
+			injectedTtsrRules: full.injectedTtsrRules,
+			mode: full.mode,
+			modeData: full.modeData,
+		});
+		expect(values.models).toEqual({ default: "anthropic/claude-sonnet-4-5", smol: "openai/gpt-5.4" });
+	});
 });
 
 describe("the usage window's bound", () => {

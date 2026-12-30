@@ -1173,8 +1173,10 @@ describe("AgentSession retry fallback", () => {
 		});
 		settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}`);
 
+		// The model the render describes: a run's route prepares its surface before the commit installs the route
+		// (design section 3b, step 2), so a render inside that preparation is for the candidate.
 		const renderEditMode = (): string => {
-			const active = session?.model;
+			const active = session?.promptModel;
 			const selector = active ? `${active.provider}/${active.id}` : "";
 			return editVariantForModel(settings, selector) ?? "hashline";
 		};
@@ -1243,7 +1245,7 @@ describe("AgentSession retry fallback", () => {
 			toolRegistry: new Map(),
 			rebuildSystemPrompt: async () => {
 				rebuilds++;
-				const active = session?.model;
+				const active = session?.promptModel;
 				return { systemPrompt: [`model:${active?.provider}/${active?.id}`] };
 			},
 		});
@@ -1306,7 +1308,7 @@ describe("AgentSession retry fallback", () => {
 			modelRegistry,
 			toolRegistry: new Map(),
 			rebuildSystemPrompt: async () => {
-				const active = session?.model;
+				const active = session?.promptModel;
 				return { systemPrompt: [`model:${active?.provider}/${active?.id}`] };
 			},
 		});
@@ -2623,7 +2625,7 @@ describe("AgentSession retry fallback", () => {
 				toolRegistry: new Map([[edit.name, edit]]),
 				thinkingLevel: Effort.High,
 				rebuildSystemPrompt: async () => {
-					const active = current.model;
+					const active = current.promptModel;
 					const variant = active && editVariantForModel(settings, formatModelString(active));
 					const personality = cfgPersonality.get(current.toolCallSettings ?? settings);
 					const extra = heldSettings ? [`personality:${personality}`] : [];
@@ -2756,10 +2758,12 @@ describe("AgentSession retry fallback", () => {
 					return;
 				}
 				if (independent) {
-					agent.replaceMessages([
-						...agent.state.messages,
-						{ role: "user", content: independentText, timestamp: Date.now() },
-					]);
+					// The continuation's request is in the journal before it resumes, as a committed `ask` re-answer's is
+					// (`navigateTree`): the route a run commits installs the context it built from the journal (design
+					// section 3b, step 2), not messages written to the agent alone.
+					const independentMessage = { role: "user" as const, content: independentText, timestamp: Date.now() };
+					current.sessionManager.appendMessage(independentMessage);
+					agent.replaceMessages([...agent.state.messages, independentMessage]);
 					current.resumeAfterAskReanswer();
 				}
 
@@ -3277,7 +3281,7 @@ describe("AgentSession retry fallback", () => {
 				extensionRunner: new ExtensionRunner([extension], runtime, tempDir.path(), manager, modelRegistry),
 				toolRegistry: new Map([[edit.name, edit]]),
 				rebuildSystemPrompt: async () => {
-					if (current.model?.id !== fallback.id) return { systemPrompt: ["edit:hashline"] };
+					if (current.promptModel?.id !== fallback.id) return { systemPrompt: ["edit:hashline"] };
 					rebuilding.resolve();
 					await releaseRebuild.promise;
 					return { systemPrompt: ["edit:replace"] };

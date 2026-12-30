@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Judge } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Judge, JudgeOptions } from "@oh-my-pi/pi-ai";
 import { compileRuleCondition, type Rule } from "../../capability/rule";
 import { buildRuleFromMarkdown, createSourceMeta } from "../../discovery/helpers";
 import { judgeRules, TtsrManager, type TtsrOutput } from "../../export/ttsr";
@@ -298,6 +298,7 @@ export async function validateRuleAgainstAssistantHistory(
 	rule: Rule,
 	outputs: readonly TtsrOutput[],
 	judge: Judge | undefined,
+	judgeOptions?: JudgeOptions,
 ): Promise<RuleHistoryValidation> {
 	const manager = new TtsrManager();
 	if (!manager.addRule(rule)) {
@@ -307,7 +308,7 @@ export async function validateRuleAgainstAssistantHistory(
 		};
 	}
 	if (rule.question !== undefined) {
-		return validateQuestionRule(rule, rule.question, manager, outputs, judge);
+		return validateQuestionRule(rule, rule.question, manager, outputs, judge, judgeOptions);
 	}
 
 	const matches: TtsrOutput[] = [];
@@ -340,6 +341,7 @@ async function validateQuestionRule(
 	manager: TtsrManager,
 	outputs: readonly TtsrOutput[],
 	judge: Judge | undefined,
+	judgeOptions: JudgeOptions | undefined,
 ): Promise<RuleHistoryValidation> {
 	const reachable: TtsrOutput[] = [];
 	for (const output of outputs) {
@@ -359,7 +361,7 @@ async function validateQuestionRule(
 	const recent = reachable.slice(-MAX_JUDGED_VALIDATION_OUTPUTS);
 	let verdicts: Rule[][];
 	try {
-		verdicts = await Promise.all(recent.map(output => judgeRules(judge, output, [{ rule, question }])));
+		verdicts = await Promise.all(recent.map(output => judgeRules(judge, output, [{ rule, question }], judgeOptions)));
 	} catch (error) {
 		return {
 			matched: false,
@@ -384,8 +386,9 @@ export async function validateParsedRuleAgainstAssistantHistory(
 	candidate: ParsedGeneratedRule,
 	outputs: readonly TtsrOutput[],
 	judge: Judge | undefined,
+	judgeOptions?: JudgeOptions,
 ): Promise<ParsedRuleHistoryValidation> {
-	const validation = await validateRuleAgainstAssistantHistory(candidate.rule, outputs, judge);
+	const validation = await validateRuleAgainstAssistantHistory(candidate.rule, outputs, judge, judgeOptions);
 	if (validation.matched) {
 		return { candidate, validation, repairedCondition: false };
 	}
@@ -395,7 +398,7 @@ export async function validateParsedRuleAgainstAssistantHistory(
 		return { candidate, validation, repairedCondition: false };
 	}
 
-	const repairedValidation = await validateRuleAgainstAssistantHistory(repaired.rule, outputs, judge);
+	const repairedValidation = await validateRuleAgainstAssistantHistory(repaired.rule, outputs, judge, judgeOptions);
 	if (repairedValidation.matched) {
 		return { candidate: repaired, validation: repairedValidation, repairedCondition: true };
 	}

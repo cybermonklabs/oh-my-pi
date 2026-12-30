@@ -9,6 +9,10 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 test("keeps Gemini 3.6 advisor context and accepts a silent review", async () => {
 	const temp = TempDir.createSync("@issue-8223-");
@@ -51,7 +55,7 @@ test("keeps Gemini 3.6 advisor context and accepts a silent review", async () =>
 		advisorStreamFn,
 	});
 	try {
-		session.settings.setModelRole("advisor", "google/gemini-3.6-flash");
+		session.settings.setModelRole(selectionWriter, "advisor", "google/gemini-3.6-flash");
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 		const advisor = session.getAdvisorAgent();
 		if (!advisor) throw new Error("advisor did not start");

@@ -1,4 +1,5 @@
 import type { Model } from "@oh-my-pi/pi-ai";
+import { type SendTicket, type SendTarget, ticketedFetch } from "../session/provider-send";
 import type { ProviderFileClient, ProviderFileHandle, ProviderFileUploadRequest } from "./provider-file-types";
 import type { FetchImpl } from "./uploader-runtime";
 
@@ -74,6 +75,9 @@ function isOfficialGeminiModel(model: Model): boolean {
 	}
 }
 
+/** What each Files API request of this client is to the send point ({@link SendTarget}). */
+const UPLOAD_TARGET: SendTarget = { noModel: "provider-file", provider: "google" };
+
 /**
  * Create a native Gemini Files API client for a direct Google Generative AI model.
  * Unsupported model transports return `null` without issuing a network request.
@@ -88,11 +92,15 @@ export function createGeminiProviderFileClient(
 
 	return {
 		provider: "google",
-		async upload(request: ProviderFileUploadRequest): Promise<ProviderFileHandle> {
+		async upload(request: ProviderFileUploadRequest, ticket: SendTicket): Promise<ProviderFileHandle> {
 			const byteLength = request.bytes.byteLength;
+			// Both steps of the resumable upload go out under the request's ticket.
+			// `NO_MODEL_SENDS["provider-file"]`: a Files API upload runs no model, so the send point reads no cooldown
+			// for it; it takes Google's in-flight slot, and meets the ticket, `/pause` and the cost gate.
+			const send = ticketedFetch(ticket, fetchImpl, UPLOAD_TARGET);
 			let startResponse: Response;
 			try {
-				startResponse = await fetchImpl(GEMINI_FILES_UPLOAD_URL, {
+				startResponse = await send(GEMINI_FILES_UPLOAD_URL, {
 					method: "POST",
 					headers: {
 						"Content-Type": "application/json",
@@ -118,7 +126,7 @@ export function createGeminiProviderFileClient(
 
 			let finalizeResponse: Response;
 			try {
-				finalizeResponse = await fetchImpl(uploadUrl, {
+				finalizeResponse = await send(uploadUrl, {
 					method: "POST",
 					headers: {
 						"Content-Length": String(byteLength),
@@ -150,7 +158,7 @@ export function createGeminiProviderFileClient(
 				},
 			};
 		},
-		async delete(handle: ProviderFileHandle): Promise<void> {
+		async delete(handle: ProviderFileHandle, ticket: SendTicket): Promise<void> {
 			if (handle.provider !== "google")
 				throw new Error("Gemini Files API cannot delete a handle from another provider");
 			const name = handle.id;
@@ -159,7 +167,12 @@ export function createGeminiProviderFileClient(
 			}
 			let response: Response;
 			try {
-				response = await fetchImpl(`${GEMINI_FILES_RESOURCE_URL}/${name}`, {
+				// No model, as the upload above.
+				response = await ticketedFetch(
+					ticket,
+					fetchImpl,
+					UPLOAD_TARGET,
+				)(`${GEMINI_FILES_RESOURCE_URL}/${name}`, {
 					method: "DELETE",
 					headers: { "x-goog-api-key": credential },
 				});

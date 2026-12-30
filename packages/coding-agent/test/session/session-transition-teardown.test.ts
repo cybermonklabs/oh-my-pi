@@ -440,7 +440,9 @@ describe("a transition tears nothing of the outgoing session down before its com
 			});
 		});
 
-		it("that fails after it published stays on the new journal, which takes the next event once", async () => {
+		// The failure comes after the publish, the /new's commit: it resolves on the new journal (and reports the failure)
+		// rather than reject, which told the caller the session stayed on A.
+		it("that fails after it published stays on the new journal, resolves, and the journal takes the next event once", async () => {
 			using tempDir = TempDir.createSync("@omp-teardown-new-late-");
 			const { a, session } = await runA(tempDir);
 			spyOn(SessionMemory.prototype, "resetContextForNewTranscript").mockImplementationOnce(async () => {
@@ -456,7 +458,7 @@ describe("a transition tears nothing of the outgoing session down before its com
 				moved: created !== a,
 				inNew: await writesIn(created, "MARK_AFTER_FAILURE"),
 				inA: await writesIn(a, "MARK_AFTER_FAILURE"),
-			}).toEqual({ outcome: "failed: injected failure after the publish", moved: true, inNew: 1, inA: 0 });
+			}).toEqual({ outcome: "ran: true", moved: true, inNew: 1, inA: 0 });
 		});
 	});
 
@@ -1083,7 +1085,7 @@ describe("a transition tears nothing of the outgoing session down before its com
 		["/new that fails in its memory reset", "/new"],
 		["branch that fails clearing the advisor spend", "branch"],
 	] as const)(
-		"a %s after its commit gives up its session only once the outgoing journal has the kept event",
+		"a %s after its commit resolves as committed, reports the failure, and gives up its session only once the outgoing journal has the kept event",
 		async (_shape, transition) => {
 			using tempDir = TempDir.createSync("@omp-teardown-postcommit-write-");
 			const MARK = "MARK_KEPT_PAST_COMMIT";
@@ -1127,6 +1129,10 @@ describe("a transition tears nothing of the outgoing session down before its com
 					throw new Error("injected failure after the commit");
 				});
 			}
+			const notices: string[] = [];
+			session.subscribe(event => {
+				if (event.type === "notice") notices.push(`${event.level}: ${event.message}`);
+			});
 			const operation = outcomeOf(
 				transition === "/new" ? session.newSession() : session.branch(entryOf(session, A_LATER)),
 			);
@@ -1147,16 +1153,25 @@ describe("a transition tears nothing of the outgoing session down before its com
 			// Settled: the write landed before the transition gave up its session.
 			const atSettle = await writesIn(a, MARK);
 			const current = session.sessionManager.getSessionFile();
+			const moved =
+				transition === "/new"
+					? `Started new session ${session.sessionManager.getSessionId()}`
+					: `Branched into session ${session.sessionManager.getSessionId()}`;
+			const what = transition === "/new" ? "new session" : "branch";
+			// The step that failed came after the commit: the transition resolves with the session moved, and the
+			// failure is reported beside it. A rejection here would tell the caller the session stayed on A.
 			expect({
 				whileWriterHeld,
-				outcome,
+				committed: outcome.startsWith("ran: "),
 				moved: current !== a,
+				notices,
 				atSettle,
 				current: await writesIn(current, MARK),
 			}).toEqual({
 				whileWriterHeld: "pending",
-				outcome: "failed: injected failure after the commit",
+				committed: true,
 				moved: true,
+				notices: [`error: ${moved}, but finishing the ${what} failed: injected failure after the commit`],
 				atSettle: 1,
 				current: 0,
 			});

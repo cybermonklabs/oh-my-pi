@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
@@ -10,7 +11,8 @@ import { autosaveApprovedPlan, resolvePlanAutosaveDir } from "@oh-my-pi/pi-codin
 import type { PlanModeState } from "@oh-my-pi/pi-coding-agent/plan-mode/state";
 import type { PlanYolo } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { PrewalkCoordinator, type PrewalkCoordinatorHost } from "@oh-my-pi/pi-coding-agent/session/prewalk";
-import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { ConversationEdits } from "@oh-my-pi/pi-coding-agent/session/selection/conversation";
+import type { ServedSessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 import { cfgPlanAutosave, cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
@@ -152,12 +154,14 @@ describe("plan-yolo approval autosave", () => {
 		const localOptions = { getArtifactsDir: () => artifactsDir, getSessionId: () => "test-session" };
 		const host: PrewalkCoordinatorHost = {
 			agent: { steer: () => {} } as unknown as PrewalkCoordinatorHost["agent"],
-			sessionManager: { getCwd: () => cwd } as unknown as SessionManager,
+			conversation: new ConversationEdits({} as PrewalkCoordinatorHost["agent"], () => {}),
+			sessionManager: { getCwd: () => cwd } as unknown as ServedSessionManager,
 			settings,
 			model: () => undefined,
 			servingModel: () => undefined,
 			configuredThinkingLevel: () => undefined,
-			restoreThinkingLevel: () => {},
+			explicitGeneration: () => 0,
+			endHandoffOwnership: () => {},
 			requestedApiChosen: () => false,
 			resolveDefaultPrewalk: () => undefined,
 			resolveAutoPrewalkTarget: () => undefined,
@@ -165,8 +169,10 @@ describe("plan-yolo approval autosave", () => {
 			emitNotice: (level, message, source) => {
 				notices.push({ level, message, source });
 			},
-			setModelTemporary: async (...args: unknown[]) => {
+			selectModel: async (...args: unknown[]) => {
 				modelTemporaryCalls.push(args);
+				// The selection commits, and this host installs no route of its own.
+				return { kind: "committed", route: { installed: undefined }, served: undefined };
 			},
 			setActiveToolsByName: async () => {},
 			restoreNonMCPToolPresentation: async () => {},
@@ -254,4 +260,55 @@ describe("plan-yolo approval autosave", () => {
 
 		expect(applied).toEqual([["read"]]);
 	});
+
+	// If this regresses, plan-yolo claims its executor model when a newer selection committed while its own selection
+	// prepared: the host answers `superseded`, nothing of plan-yolo's was written, and the session requests the newer
+	// model, yet the approval says the executor implements. The claim follows the selection's commit alone (design
+	// section 1, "Outcome"). Control: the selection commits, and the approval names the executor.
+	for (const outcome of ["committed", "superseded"] as const) {
+		it(`plan-yolo claims its target only when its selection committed (${outcome})`, async () => {
+			const cwd = makeCwd();
+			const t = setupPlanYolo(cwd, path.join(cwd, "artifacts"), Settings.isolated({}));
+			const newer = buildModel({
+				id: "test-newer-choice",
+				name: "Test Newer Choice",
+				api: "anthropic-messages",
+				provider: "anthropic",
+				baseUrl: "https://example.invalid",
+				reasoning: true,
+				input: ["text", "image"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 200_000,
+				maxTokens: 8_192,
+			});
+			let requested: Model | undefined;
+			t.host.model = () => requested;
+			t.host.selectModel = async model => {
+				// A newer selection commits while this one reads the executor's metadata: it is the later choice.
+				if (outcome === "superseded") {
+					requested = newer;
+					return { kind: "superseded" };
+				}
+				requested = model;
+				return { kind: "committed", route: { installed: model }, served: model };
+			};
+			const coordinator = new PrewalkCoordinator(t.host, { planYolo: { target } satisfies PlanYolo });
+			await coordinator.armPlanYoloIfNeeded();
+			await Bun.write(resolveLocalUrlToPath("local://auth-plan.md", t.localOptions), "# Plan\n\nYolo.\n");
+			const handler = t.getHandler();
+			if (!handler) throw new Error("expected a plan proposal handler");
+			const result = (await handler("auth")) as { content: Array<{ type: string; text: string }> };
+			const implementer = outcome === "committed" ? target : newer;
+			expect({
+				result: result.content[0]?.text,
+				notice: t.notices.find(notice => notice.message.startsWith("Plan-yolo: plan approved"))?.message,
+			}).toEqual({
+				result: `Plan approved. Implementing now with ${implementer.id}.`,
+				notice:
+					outcome === "committed"
+						? `Plan-yolo: plan approved, switched to anthropic/${target.id} to implement "auth".`
+						: `Plan-yolo: plan approved; a newer model selection stands, so anthropic/${newer.id} implements "auth".`,
+			});
+		});
+	}
 });

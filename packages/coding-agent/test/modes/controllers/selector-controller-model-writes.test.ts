@@ -5,6 +5,7 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { type RawSettings, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgModelRoles } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -16,6 +17,10 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../../helpers/settings-test-state";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 const model = (id: string) => getBundledModel("anthropic", id) as Model;
 
@@ -78,6 +83,83 @@ describe("SelectorController model hub writes", () => {
 		return callbacks;
 	}
 
+	it.each(["global", "project", "shadowed global", "shadowed project"] as const)(
+		"assigns the %s default in one selection commit",
+		async placement => {
+			const agentDir = tempDir.join("agent");
+			const cwd = tempDir.path();
+			const target = "anthropic/claude-opus-4-5";
+			const original = "anthropic/claude-sonnet-4-5";
+			const scope = placement.endsWith("project") ? "project" : "global";
+			const overlayPath = tempDir.join("overlay.yml");
+			if (placement === "shadowed global") {
+				await Bun.write(tempDir.join(".omp", "config.yml"), YAML.stringify({ modelRoles: { default: original } }));
+			}
+			if (placement === "shadowed project") {
+				await Bun.write(overlayPath, YAML.stringify({ modelRoles: { default: original } }));
+			}
+			const settings = await Settings.init({
+				agentDir,
+				cwd,
+				overrides: { modelRoleStorage: placement === "global" ? "global" : "project" },
+				configFiles: placement === "shadowed project" ? [overlayPath] : [],
+			});
+			const { controller, showError } = start(settings, model("claude-sonnet-4-5"));
+			const generation = session!.publishedSelection.generation;
+			const observed: unknown[] = [];
+			const stop = settings.onEffectiveChange([cfgModelRoles], () => {
+				observed.push([session!.publishedSelection.generation, session!.model?.id]);
+			});
+			try {
+				const hub = openModelHub(controller);
+				expect(await hub.onAssign(model("claude-opus-4-5"), "default", undefined, target, scope)).toBe(true);
+				expect(showError).not.toHaveBeenCalled();
+				expect(session!.publishedSelection.generation).toBe(generation + 1);
+				const shadowed = placement.startsWith("shadowed");
+				expect(session!.model?.id).toBe(shadowed ? "claude-sonnet-4-5" : "claude-opus-4-5");
+				expect(
+					scope === "project" ? settings.getProjectModelRole("default") : settings.getGlobalModelRole("default"),
+				).toBe(target);
+				expect(observed).toEqual(shadowed ? [] : [[generation + 1, "claude-opus-4-5"]]);
+			} finally {
+				stop();
+			}
+		},
+	);
+
+	it("assigns and clears a non-default role through one selection per edit", async () => {
+		const settings = await Settings.init({ agentDir: tempDir.join("agent"), cwd: tempDir.path() });
+		const { controller } = start(settings, model("claude-sonnet-4-5"));
+		const generation = session!.publishedSelection.generation;
+		const observed: unknown[] = [];
+		const stop = settings.onEffectiveChange([cfgModelRoles], () => {
+			observed.push([session!.publishedSelection.generation, settings.getModelRole("slow"), session!.model?.id]);
+		});
+		try {
+			const hub = openModelHub(controller);
+			const selector = "anthropic/claude-opus-4-5";
+			expect(await hub.onAssign(model("claude-opus-4-5"), "slow", undefined, selector)).toBe(true);
+			await hub.onUnassign("slow");
+			expect(observed).toEqual([
+				[generation + 1, "anthropic/claude-opus-4-5", "claude-sonnet-4-5"],
+				[generation + 2, undefined, "claude-sonnet-4-5"],
+			]);
+		} finally {
+			stop();
+		}
+	});
+
+	it("clears a default with no saved fallback in a role-only selection", async () => {
+		const settings = await Settings.init({ agentDir: tempDir.join("agent"), cwd: tempDir.path() });
+		settings.setModelRole(selectionWriter, "default", "anthropic/claude-sonnet-4-5");
+		const { controller } = start(settings, model("claude-sonnet-4-5"));
+		const generation = session!.publishedSelection.generation;
+		await openModelHub(controller).onUnassign("default");
+		expect(settings.getModelRole("default")).toBeUndefined();
+		expect(session!.model?.id).toBe("claude-sonnet-4-5");
+		expect(session!.publishedSelection.generation).toBe(generation + 1);
+	});
+
 	it("saves only the edited fallback chain, never the chains a --config overlay supplies", async () => {
 		const agentDir = tempDir.join("agent");
 		const overlayPath = tempDir.join("overlay.yml");
@@ -109,6 +191,30 @@ describe("SelectorController model hub writes", () => {
 
 		expect(showError).not.toHaveBeenCalled();
 		expect(session?.model?.id).toBe("claude-opus-4-5");
+	});
+
+	it("clears a project default in the same selection that starts serving the global fallback", async () => {
+		const settings = await Settings.init({
+			agentDir: tempDir.join("agent"),
+			cwd: tempDir.path(),
+			overrides: { modelRoleStorage: "project" },
+		});
+		settings.setModelRole(selectionWriter, "default", "anthropic/claude-opus-4-5");
+		settings.setProjectModelRole(selectionWriter, "default", "anthropic/claude-sonnet-4-5");
+		const { controller, showError } = start(settings, model("claude-sonnet-4-5"));
+		const observed: unknown[] = [];
+		const stop = settings.onEffectiveChange([cfgModelRoles], () => {
+			const generation = session!.publishedSelection.generation;
+			observed.push([settings.getModelRole("default"), session!.model?.id, generation]);
+		});
+		try {
+			await openModelHub(controller).onUnassign("default");
+			expect(showError).not.toHaveBeenCalled();
+			expect(observed).toEqual([["anthropic/claude-opus-4-5", "claude-opus-4-5", 1]]);
+			expect(settings.getProjectModelRole("default")).toBeUndefined();
+		} finally {
+			stop();
+		}
 	});
 
 	it("refreshes the open hub once a confirmed compaction point has moved the model to its extended window", async () => {

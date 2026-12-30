@@ -8,6 +8,10 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 // Regression for https://github.com/can1357/oh-my-pi/issues/4579.
 //
@@ -103,7 +107,7 @@ describe("AgentSession advisor descriptor thinking level", () => {
 		expect(devinModel.reasoning).toBe(true);
 		expect(devinModel.thinking).toBeUndefined();
 
-		session.settings.setModelRole("advisor", `${devinModel.provider}/${devinModel.id}`);
+		session.settings.setModelRole(selectionWriter, "advisor", `${devinModel.provider}/${devinModel.id}`);
 
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 		expect(session.isAdvisorActive()).toBe(true);
@@ -127,7 +131,7 @@ describe("AgentSession advisor descriptor thinking level", () => {
 	it("Anthropic advisor with no configured thinking suffix still gets the medium default", () => {
 		// Guard against over-clamping: models that support `medium` MUST keep
 		// receiving it so the historical advisor thinking budget is preserved.
-		session.settings.setModelRole("advisor", `${anthropicModel.provider}/${anthropicModel.id}`);
+		session.settings.setModelRole(selectionWriter, "advisor", `${anthropicModel.provider}/${anthropicModel.id}`);
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 
 		const advisor = session.getAdvisorAgent();
@@ -142,7 +146,7 @@ describe("AgentSession advisor descriptor thinking level", () => {
 		// clamp helper preserves `off`; verifying that here so a future change
 		// to the descriptor doesn't route `off` through the Devin
 		// no-controllable-effort fallback and silently re-enable reasoning.
-		session.settings.setModelRole("advisor", `${devinModel.provider}/${devinModel.id}:off`);
+		session.settings.setModelRole(selectionWriter, "advisor", `${devinModel.provider}/${devinModel.id}:off`);
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 
 		const advisor = session.getAdvisorAgent();

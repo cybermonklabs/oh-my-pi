@@ -10,6 +10,7 @@ here instead. `oxlint .` runs these rules with the others, so `bun run lint:tool
 | `omp-plugin.mjs` | The plugin `.oxlintrc.json` loads (`jsPlugins`). Every `rules/<name>.mjs` is the rule `omp/<name>`; no list names it. |
 | `rules/<name>.mjs` | One rule per file. |
 | `repo-path.mjs` | `repoPath(context)`: the linted file's path from the repository root, for rules that key on it. |
+| `module-graph.mjs` | `moduleGraph(root)`: the repository file an import specifier loads (the workspace packages' `exports` maps, relative paths, index files, `.ts` for `.js`), and the declaration a name reaches through re-exports, for rules that decide by what an import reaches rather than by its text. |
 | `fixtures/<name>/<tree>/` | Each rule's fixture trees. `oxlint .` ignores them (`ignorePatterns`). |
 | `packages/coding-agent/test/oxlint/<name>.test.ts` | Each rule's test; the helper is `packages/coding-agent/test/oxlint/oxlint.ts`. |
 

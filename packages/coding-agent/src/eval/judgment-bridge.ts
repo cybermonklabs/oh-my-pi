@@ -37,6 +37,7 @@ import {
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { withBridgeTimeoutPause } from "./bridge-timeout";
 import { type EvalCompletionBridgeOptions, evalRequestSlots } from "./completion-bridge";
+import { noConversation } from "../session/provider-send";
 
 /** Synthetic bridge name reserved for the `judge()` helper across both runtimes. */
 export const EVAL_JUDGMENT_BRIDGE_NAME = "__judge__";
@@ -252,6 +253,7 @@ export function sessionJudge(
 		telemetry: session.getTelemetry?.(),
 		cache: sharedJudgmentCache(),
 		costGate: session.costGate,
+		ticket: noConversation("eval-judgment"),
 		onUsage:
 			onUsage && journal
 				? usage => {

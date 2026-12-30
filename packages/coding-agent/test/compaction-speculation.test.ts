@@ -12,10 +12,12 @@ import { type CompactionMethod, resolveSpeculationMethod } from "@oh-my-pi/pi-co
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { MaintenanceBusyError, type ManualPass } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
+import { ConversationEdits } from "@oh-my-pi/pi-coding-agent/session/selection/conversation";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
 import { hindsightBackend } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
 import * as snapcompactModule from "@oh-my-pi/snapcompact";
+import { sessionlessTicket } from "./helpers/send-ticket";
 
 import {
 	cfgCompaction,
@@ -111,6 +113,7 @@ describe("async speculative compaction", () => {
 		maintenanceSettings = settings;
 		const host = {
 			agent,
+			conversation: new ConversationEdits(agent, () => {}),
 			sessionManager,
 			settings,
 			modelRegistry,
@@ -118,6 +121,8 @@ describe("async speculative compaction", () => {
 			sideStreamFn: async () => {
 				throw new Error("The compact seam should be used instead of the side stream");
 			},
+			// Each compaction takes the request builder's ticket when it starts; here the conversation never moves.
+			requestTicket: sessionlessTicket,
 			providerSessionState: new Map(),
 			requiresVisibleCompaction: options.requiresVisibleCompaction,
 			buildVisibleCompactionContext: async () =>
@@ -181,7 +186,13 @@ describe("async speculative compaction", () => {
 			dropPersistedAssistantTurn: async () => undefined,
 			runRecoveryCompactionWithRollback: async () => ({ continuationScheduled: false }),
 			parseRetryAfterMsFromError: () => undefined,
-			setModelTemporary: async () => {},
+			select: async () => ({
+				kind: "committed",
+				generation: 1,
+				route: { installed: undefined },
+				failuresAfterCommit: [],
+			}),
+			ticket: () => undefined,
 			abort: options.abort ?? (async () => {}),
 			abortHandoff: () => {},
 			// No route cools here: a summary request's route is the first model it names that was not tried.
@@ -1533,6 +1544,16 @@ describe("async speculative compaction", () => {
 			return done;
 		}
 
+		/**
+		 * A route fit of `model` on a request with no messages of its own, true when it fits: what these rows read is
+		 * when the fit's wait for a held record ends, which the fit runs before it measures anything.
+		 */
+		function fitRouteNow(signal: AbortSignal, walkAwaits?: ManualPass): Promise<boolean> {
+			return maintenance
+				.fitRoute({ candidate: model, context: { messages: [] }, view: { model } }, signal, walkAwaits)
+				.then(answer => answer.kind !== "overflow");
+		}
+
 		function summarize() {
 			return vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
 				summary: "manual summary",
@@ -1708,7 +1729,7 @@ describe("async speculative compaction", () => {
 			const first = maintenance.beginManualPass("compact", "terminal");
 			await maintenance.compact(undefined, { pass: first });
 			const turn = new AbortController();
-			fit = maintenance.fitContextToRoute(model, turn.signal);
+			fit = fitRouteNow(turn.signal);
 			const waitedForFirst = !(await settlesWhileHeld(fit));
 			let successor: ManualPass | undefined;
 			await first.release(async context => {
@@ -1741,7 +1762,7 @@ describe("async speculative compaction", () => {
 			const handoff = maintenance.handoff();
 			await generating.promise;
 			const turn = new AbortController();
-			const fit = maintenance.fitContextToRoute(model, turn.signal);
+			const fit = fitRouteNow(turn.signal);
 			const waitedForHandoff = !(await settlesWhileHeld(fit));
 			turn.abort();
 			const endedOnAbort = await settlesWhileHeld(fit);
@@ -1757,9 +1778,9 @@ describe("async speculative compaction", () => {
 			const pass = maintenance.beginManualPass("compact", "terminal");
 			await maintenance.compact(undefined, { pass });
 			const turn = new AbortController();
-			const awaited = maintenance.fitContextToRoute(model, turn.signal, pass);
+			const awaited = fitRouteNow(turn.signal, pass);
 			const ownTurnWent = await settlesWhileHeld(awaited);
-			const other = maintenance.fitContextToRoute(model, turn.signal);
+			const other = fitRouteNow(turn.signal);
 			const otherWaited = !(await settlesWhileHeld(other));
 			await pass.release(async () => {});
 			await other;

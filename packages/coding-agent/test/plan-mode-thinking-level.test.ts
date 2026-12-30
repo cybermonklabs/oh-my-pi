@@ -15,6 +15,10 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
 import { cfgModelRoles } from "@oh-my-pi/pi-coding-agent/config/model-settings";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 describe("plan mode thinking level", () => {
 	let session: AgentSession;
@@ -45,7 +49,7 @@ describe("plan mode thinking level", () => {
 	});
 
 	function configureRoles(modelRoles: Record<string, string>): AgentSession {
-		cfgModelRoles.override(sessionSettings, modelRoles);
+		cfgModelRoles.writeOverride(selectionWriter, sessionSettings, modelRoles);
 		return session;
 	}
 

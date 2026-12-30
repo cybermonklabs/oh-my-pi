@@ -2,6 +2,7 @@
 // uncalled: the bound function is kept for disposal, so the gate is never added.
 interface Agent {
 	setRouteHook(hook: (() => void) | undefined, onRouteChange?: () => void): void;
+	setSessionRouteHook(hook: { prepare(): unknown; commit(): unknown } | undefined): void;
 	addBeforeModelCall(gate: (context: unknown, signal: unknown, call: unknown) => unknown): () => void;
 }
 
@@ -17,10 +18,7 @@ export class AgentSession {
 				this.#returnToRequestedModel(call, signal),
 			),
 		);
-		this.agent.setRouteHook(
-			() => undefined,
-			() => undefined,
-		);
+		this.agent.setSessionRouteHook({ prepare: () => undefined, commit: () => undefined });
 		this.agent.setRouteHook(undefined);
 	}
 

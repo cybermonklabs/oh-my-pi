@@ -3,19 +3,30 @@
  * those of its entry list, fed the deltas its worker's publisher sends: one object for a message both lists hold,
  * found without reading either list.
  */
-import { describe, expect, it } from "bun:test";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
+import { describe, expect, it, spyOn } from "bun:test";
+import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type AssistantMessage, Effort, type ToolResultMessage, type UserMessage } from "@oh-my-pi/pi-ai";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { ModelRegistry } from "../../src/config/model-registry";
+import { Settings } from "../../src/config/settings";
 import { deobfuscateAssistantContent } from "../../src/secrets/message-transform";
 import { SecretObfuscator } from "../../src/secrets/obfuscator";
+import { AgentSession } from "../../src/session/agent-session";
 import type { AgentSessionDisposeOptions, SessionFinalUsage } from "../../src/session/agent-session-types";
 import type { SessionEntry, SessionMessageEntry } from "../../src/session/session-entries";
+import { SessionManager } from "../../src/session/session-manager";
+import { SessionMemory } from "../../src/session/session-memory";
 import { emptyMirrorState, RemoteAgentSession, SessionHostClient } from "../../src/thread/remote-agent-session";
 import type { RemoteObject } from "../../src/thread/rpc";
-import type { SessionHostProtocol } from "../../src/thread/session-mirror";
-import { SESSION_HOST_SERVE } from "../../src/thread/session-publisher";
+import {
+	SessionBridgeClient,
+	type SessionBridgeProtocol,
+	type SessionHostProtocol,
+} from "../../src/thread/session-mirror";
+import { SESSION_HOST_SERVE, SessionPublisher } from "../../src/thread/session-publisher";
 import { MainSessionBridge } from "../../src/thread/services/agents";
-import { createAssistantMessage } from "../helpers/agent-session-setup";
+import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
 /** Messages the history tests append before they measure. */
 const HISTORY = 400;
@@ -430,5 +441,104 @@ describe("worker session mirror: the run's final usage over the dispose", () => 
 			after: 0,
 			handed: [{ cost: 0.7, subagentCost: 0 }],
 		});
+	});
+});
+
+describe("worker session mirror: a session transition's hold", () => {
+	// If this regresses, main's view of a worker session shows a switch's staged adoption (its effort) and the journal
+	// it moves to (leaf, name) while the switch still holds the conversation readers are given: before it commits,
+	// and for a switch that then rolls back, never.
+	it("a watched mirror during a held adoption sees the published selection's effort, leaf and name, not the agent's", async () => {
+		using dir = TempDir.createSync("@mirror-held-adoption-");
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected the bundled model anthropic/claude-sonnet-4-5");
+		const request = (text: string): UserMessage => ({ role: "user", content: text, timestamp: BASE });
+		// The target records another effort and its own name.
+		const target = SessionManager.create(dir.path(), dir.join("target"));
+		target.appendModelChange("anthropic/claude-sonnet-4-5");
+		target.appendThinkingLevelChange(Effort.High, Effort.High);
+		target.appendMessage(request("the target's request"));
+		await target.setSessionName("the target", "user");
+		await target.ensureOnDisk();
+		const targetFile = target.getSessionFile()!;
+		await target.close();
+		const manager = SessionManager.create(dir.path(), dir.join("departing"));
+		manager.appendModelChange("anthropic/claude-sonnet-4-5");
+		manager.appendMessage(request("the departing session's request"));
+		await manager.setSessionName("the departing session", "user");
+		await manager.ensureOnDisk();
+		const auth = createInMemoryAuthStorage();
+		auth.keys.setRuntime("anthropic", "test-key");
+		const session = new AgentSession({
+			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: manager,
+			settings: Settings.isolated({ "compaction.enabled": false }),
+			modelRegistry: new ModelRegistry(auth, dir.join("models.yml")),
+		});
+		session.setThinkingLevel(Effort.Low);
+		const departingLeaf = manager.getLeafId();
+		// The view main receives, as the publisher's view and view-patch notes build it.
+		const view: { agentEffort?: unknown; leafId?: unknown; sessionName?: unknown } = {};
+		const link: RemoteObject<SessionBridgeProtocol> = {
+			id: 1,
+			call: () => Promise.reject(new Error("nothing answers on this link")),
+			callSync: () => {
+				throw new Error("nothing answers on this link");
+			},
+			notify: (method: string, ...args: unknown[]) => {
+				if (method === "view" || method === "viewPatch") Object.assign(view, note(args[1]));
+			},
+		} as never;
+		const publisher = new SessionPublisher(session, new SessionBridgeClient(link));
+		const inHold = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const reset = SessionMemory.prototype.resetContextForNewTranscript;
+		let once = true;
+		const memory = spyOn(SessionMemory.prototype, "resetContextForNewTranscript").mockImplementation(
+			async function (this: SessionMemory) {
+				if (once) {
+					once = false;
+					inHold.resolve();
+					await release.promise;
+				}
+				return reset.call(this);
+			},
+		);
+		const seen = () => ({ effort: view.agentEffort, leaf: view.leafId, name: view.sessionName });
+		try {
+			publisher.watch(true);
+			const before = seen();
+			const switching = session.switchSession(targetFile);
+			await Promise.race([
+				inHold.promise,
+				switching.then(() => {
+					throw new Error("unreached: the switch's hold");
+				}),
+			]);
+			publisher.flush();
+			const during = {
+				view: seen(),
+				// The control: the agent holds the adoption the switch staged, and the manager the journal it moves to.
+				agent: session.agent.state.thinkingLevel,
+				manager: { leaf: manager.getLeafId() === departingLeaf, name: manager.getSessionName() },
+			};
+			release.resolve();
+			expect(await switching).toBe(true);
+			publisher.flush();
+			expect({ before, during, after: seen() }).toEqual({
+				before: { effort: Effort.Low, leaf: departingLeaf, name: "the departing session" },
+				during: {
+					view: { effort: Effort.Low, leaf: departingLeaf, name: "the departing session" },
+					agent: Effort.High,
+					manager: { leaf: false, name: "the target" },
+				},
+				after: { effort: Effort.High, leaf: session.sessionManager.getLeafId(), name: "the target" },
+			});
+		} finally {
+			release.resolve();
+			memory.mockRestore();
+			publisher.close();
+			await session.dispose();
+		}
 	});
 });

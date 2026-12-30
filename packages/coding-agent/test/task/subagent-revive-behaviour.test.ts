@@ -76,6 +76,10 @@ import {
 	userTexts,
 	WAKE_BODY,
 } from "./revive-harness";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 /** The alias a spawn names its role by; `modelRoles.task` maps it. */
 const ROLE_ALIAS = "@task";
@@ -149,11 +153,15 @@ function liveSession(id: string): AgentSession {
 	return localSession(AgentRegistry.global().get(id)?.session);
 }
 
-/** Records a session-local switch (a prewalk hand-off) to `model`, with the thinking level high, in `id`'s transcript. */
-function recordSessionLocalSwitch(id: string, model: string): void {
-	const sessionManager = liveSession(id).sessionManager;
-	sessionManager.appendModelChange(model, "prewalk");
-	sessionManager.appendThinkingLevelChange(Effort.High, Effort.High);
+/**
+ * Records a session-local switch (a prewalk hand-off) to `model`, with the thinking level high, in `id`'s transcript:
+ * the records alone, through the session's commit point, the only writer of a served journal's selection records.
+ */
+async function recordSessionLocalSwitch(id: string, model: string): Promise<void> {
+	await liveSession(id).select({
+		selection: "automatic",
+		record: { model: { selector: model, role: "prewalk" }, effort: { level: Effort.High, configured: Effort.High } },
+	});
 }
 
 /** The first `createAgentSession` call of `id`: its spawn's build. */
@@ -221,7 +229,7 @@ describe("the role moved and the spawn's provider reads as depleted", () => {
 		env = opened.env;
 		env.addModel("mock-role-moved");
 		await spawnAndPark(env, taskSpawn(env, opened.root.toolSession, id, { modelOverride: ROLE_ALIAS }));
-		env.settings.setModelRole("task", ROLE_MOVED_MODEL);
+		env.settings.setModelRole(selectionWriter, "task", ROLE_MOVED_MODEL);
 		readAsDepleted(env, "mock-model");
 		const cold = await reviveCold(env, id);
 		request = await wakeWithin(env, cold.session, id);
@@ -250,7 +258,7 @@ describe("a spawn whose model the session resolved from a pattern, revived warm"
 		env.addDiscoveredModel("mock-discovered");
 		env.addModel("mock-role-moved");
 		spawned = await spawnAndPark(env, taskSpawn(env, opened.root.toolSession, id, { modelOverride: ROLE_ALIAS }));
-		env.settings.setModelRole("task", ROLE_MOVED_MODEL);
+		env.settings.setModelRole(selectionWriter, "task", ROLE_MOVED_MODEL);
 		const warm = await env.revive(id);
 		request = await wakeWithin(env, warm.session, id);
 	}, 60_000);
@@ -281,7 +289,11 @@ describe("a thinking level change in the transcript, with no session-local switc
 		env.addModel("mock-thinking", { thinking: true });
 		// The fixture agent's thinking level is low; the transcript then records a change to high.
 		await env.spawn(taskSpawn(env, opened.root.toolSession, id, { modelOverride: THINKING_MODEL }));
-		liveSession(id).sessionManager.appendThinkingLevelChange(Effort.High, Effort.High);
+		// The record alone, through the session's commit point, the only writer of a served journal's selection records.
+		await liveSession(id).select({
+			selection: "automatic",
+			record: { effort: { level: Effort.High, configured: Effort.High } },
+		});
 		await env.park(id);
 		cold = await reviveCold(env, id);
 		request = await wakeWithin(env, cold.session, id);
@@ -311,7 +323,7 @@ describe("a session-local model switch in the transcript", () => {
 		// Two subagents in the same state, so each revive starts from the transcript the switch left.
 		for (const id of ["SwitchedWarm", "SwitchedCold"]) {
 			await env.spawn(taskSpawn(env, opened.root.toolSession, id, { modelOverride: THINKING_MODEL }));
-			recordSessionLocalSwitch(id, SWITCHED_MODEL);
+			await recordSessionLocalSwitch(id, SWITCHED_MODEL);
 			await env.park(id);
 		}
 		const warm = await env.revive("SwitchedWarm");
@@ -493,7 +505,7 @@ describe("the spawn's model gone after discovery, with a chain for the role", ()
 		await spawnAndPark(env, taskSpawn(env, opened.root.toolSession, id, { modelOverride: ROLE_ALIAS }));
 		env.removeModel(LEAVING_MODEL);
 		// The role now names a model that is not the next model of the chain.
-		env.settings.setModelRole("task", ROLE_MOVED_MODEL);
+		env.settings.setModelRole(selectionWriter, "task", ROLE_MOVED_MODEL);
 		warn = vi.spyOn(logger, "warn");
 		cold = await reviveCold(env, id);
 		request = await wakeWithin(env, cold.session, id);
@@ -538,7 +550,7 @@ describe("the spawn's model gone, no chain, a nested subagent", () => {
 		await env.park("ParkedParent");
 		env.removeModel(LEAVING_MODEL);
 		// The role now names a model other than the parent's.
-		env.settings.setModelRole("task", ROLE_MOVED_MODEL);
+		env.settings.setModelRole(selectionWriter, "task", ROLE_MOVED_MODEL);
 		warn = vi.spyOn(logger, "warn");
 		const live = await env.revive(liveChild);
 		liveParentRequest = await wakeWithin(env, live.session, liveChild);
@@ -681,7 +693,7 @@ const PER_CALL_CASES: PerCallCase[] = [
 		id: "PerCallUnapproved",
 		roles: { smol: PER_CALL_MODEL },
 		chain: [CHAIN_MODEL],
-		beforeRevive: env => env.settings.setModelRole("smol", undefined),
+		beforeRevive: env => env.settings.setModelRole(selectionWriter, "smol", undefined),
 		check: async (env, spawned) => {
 			await expect(env.revive(spawned.id)).rejects.toThrow(/is not approved for agent/);
 		},
@@ -700,7 +712,7 @@ const PER_CALL_CASES: PerCallCase[] = [
 		id: "PerCallUnapprovedChain",
 		roles: { smol: PER_CALL_MODEL, slow: CHAIN_MODEL },
 		chain: [CHAIN_MODEL],
-		beforeRevive: env => env.settings.setModelRole("smol", undefined),
+		beforeRevive: env => env.settings.setModelRole(selectionWriter, "smol", undefined),
 		check: (env, spawned) => expectRevivedOn(env, spawned.id, CHAIN_MODEL),
 	},
 ];
@@ -764,7 +776,7 @@ describe("a killed subagent revived cold by an IRC send", () => {
 		frames = recordFrames(env.eventBus);
 		await spawnAndPark(env, taskSpawn(env, opened.root.toolSession, id, { modelOverride: ROLE_ALIAS }));
 		await env.kill(id);
-		env.settings.setModelRole("task", ROLE_MOVED_MODEL);
+		env.settings.setModelRole(selectionWriter, "task", ROLE_MOVED_MODEL);
 		cfgTaskMaxRuntimeMs.override(env.settings, 0);
 	}, 60_000);
 
@@ -1128,7 +1140,7 @@ describe("a chain whose every model is gone after discovery", () => {
 		await spawnAndPark(env, taskSpawn(env, opened.root.toolSession, id, { modelOverride: ROLE_ALIAS }));
 		env.removeModel(LEAVING_MODEL);
 		env.removeModel(CHAIN_MODEL);
-		env.settings.setModelRole("task", ROLE_MOVED_MODEL);
+		env.settings.setModelRole(selectionWriter, "task", ROLE_MOVED_MODEL);
 		warn = vi.spyOn(logger, "warn");
 		const cold = await reviveCold(env, id);
 		request = await wakeWithin(env, cold.session, id);
@@ -1355,7 +1367,7 @@ describe("a session-local switch whose model is gone at the revive", () => {
 		for (const id of ["GoneSwitchWarm", "GoneSwitchCold"]) {
 			await env.spawn(taskSpawn(env, opened.root.toolSession, id, { modelOverride: THINKING_MODEL }));
 			// The registry never lists the switched model.
-			recordSessionLocalSwitch(id, gone);
+			await recordSessionLocalSwitch(id, gone);
 			await env.park(id);
 		}
 		const warm = await env.revive("GoneSwitchWarm");
@@ -1391,7 +1403,7 @@ describe("a session-local switch whose model's provider reads as depleted", () =
 		env.addModel("mock-switched", { thinking: true });
 		for (const id of ["DepletedSwitchWarm", "DepletedSwitchCold"]) {
 			await env.spawn(taskSpawn(env, opened.root.toolSession, id, { modelOverride: THINKING_MODEL }));
-			recordSessionLocalSwitch(id, SWITCHED_MODEL);
+			await recordSessionLocalSwitch(id, SWITCHED_MODEL);
 			await env.park(id);
 		}
 		readAsDepleted(env, "mock-switched");

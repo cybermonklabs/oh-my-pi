@@ -19,6 +19,10 @@ import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { __resetDirsFromEnvForTests, removeSyncWithRetries, setAgentDir, Snowflake } from "@oh-my-pi/pi-utils";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 function restoreEnv(key: string, value: string | undefined): void {
 	if (value === undefined) {
@@ -55,7 +59,7 @@ describe("restricted sessions sharing extension providers", () => {
 		authStorage = createInMemoryAuthStorage();
 		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
 		settings = Settings.isolated();
-		settings.setModelRole("default", `${providerName}/${modelId}`);
+		settings.setModelRole(selectionWriter, "default", `${providerName}/${modelId}`);
 		providerRequests = 0;
 	});
 

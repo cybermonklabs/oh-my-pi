@@ -34,6 +34,10 @@ import type { XdevState } from "@oh-my-pi/pi-coding-agent/tools/xdev";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { sendSessionUserInput } from "../src/extensibility/extensions/send-user-input-handler";
 import planModeReminderPrompt from "../src/prompts/system/plan-mode-tool-decision-reminder.md" with { type: "text" };
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 /** A stable, literal (non-templated) line of the reminder prompt, so the test
  *  pins the reminder by its real content rather than a hardcoded copy. */
@@ -252,7 +256,7 @@ describe("AgentSession plan-mode convergence", () => {
 				},
 			],
 		});
-		harness.session.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		harness.session.settings.setModelRole(selectionWriter, "advisor", "anthropic/claude-sonnet-4-5");
 		expect(harness.session.setAdvisorEnabled(true)).toBe(true);
 		const advisor = harness.session.getAdvisorAgent();
 		if (!advisor) throw new Error("Expected advisor agent to be live");

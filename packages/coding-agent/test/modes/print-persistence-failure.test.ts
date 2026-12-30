@@ -17,6 +17,7 @@ import { registerRpcPersistenceSurface } from "../../src/modes/rpc/rpc-mode";
 import type { AgentSession } from "../../src/session/agent-session";
 import {
 	LeftTranscriptWriteError,
+	type ServedSessionManager,
 	SessionManager,
 	SessionPersistenceIndeterminateError,
 } from "../../src/session/session-manager";
@@ -403,7 +404,7 @@ describe("headless persistence-failure surface", () => {
 		const frames: unknown[] = [];
 		const stderr = captureStderr();
 		const restoreWrites = failWrites();
-		registerRpcPersistenceSurface({ sessionManager: manager }, frame => {
+		registerRpcPersistenceSurface({ sessionManager: manager as ServedSessionManager }, frame => {
 			frames.push(frame);
 		});
 
@@ -438,7 +439,7 @@ describe("headless persistence-failure surface", () => {
 		const manager = makeSessionManager();
 		const frames: unknown[] = [];
 		const stderr = captureStderr();
-		registerRpcPersistenceSurface({ sessionManager: manager }, frame => {
+		registerRpcPersistenceSurface({ sessionManager: manager as ServedSessionManager }, frame => {
 			frames.push(frame);
 		});
 		const failure = new LeftTranscriptWriteError(
@@ -525,7 +526,7 @@ describe("headless persistence-failure surface", () => {
 		const frames: unknown[] = [];
 		const stderr = captureStderr();
 		try {
-			registerRpcPersistenceSurface({ sessionManager: manager }, frame => {
+			registerRpcPersistenceSurface({ sessionManager: manager as ServedSessionManager }, frame => {
 				frames.push(frame);
 			});
 		} finally {

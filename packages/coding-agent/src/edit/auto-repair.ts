@@ -14,7 +14,7 @@
  * raw candidates being reverts — hence the explicit revert rejection.
  */
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
-import { completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import { retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import { diffLineRuns, editDiffString, parseCodeStatus } from "@oh-my-pi/pi-natives";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
@@ -26,6 +26,7 @@ import repairPromptSource from "./auto-repair.md" with { type: "text" };
 import type { AppliedEditSnapshot } from "./blackbox";
 
 import { cfgEditAutoRepairEnabled } from "./settings";
+import { noConversation, sendComplete, sessionGates, withSendGates } from "../session/provider-send";
 
 /** Context lines shown around the culprit hunks. */
 const CONTEXT_LINES = 6;
@@ -385,25 +386,27 @@ export async function attemptEditAutoRepair(options: {
 	const complete = async (builtPrompt: string): Promise<string> => {
 		const response = await retryTransientCompletion(
 			async () => {
-				session.costGate?.admit();
-				const attempt = await completeSimple(
-					model,
-					{ messages: [{ role: "user", content: builtPrompt, timestamp: Date.now() }] },
-					{
-						apiKey: registry.resolver(model, sessionId),
-						sessionId,
-						maxTokens: COMPLETION_MAX_TOKENS,
-						disableReasoning: true,
-						signal,
-						// Each attempt holds at the provider boundary too: a pause
-						// engaged once the budget runs still sends nothing, and a
-						// pause that outlasts the budget skips the repair, leaving
-						// the edit with its parse warning, as any slow repair does.
-						beforeDispatch: agentPauseGate.dispatchHold(signal),
-					},
+				// The send point puts each attempt under the session tree's gates: its cost gate refuses it, and adds
+				// its cost, there.
+				return withSendGates(sessionGates(session), () =>
+					sendComplete(
+						model,
+						{ messages: [{ role: "user", content: builtPrompt, timestamp: Date.now() }] },
+						{
+							apiKey: registry.resolver(model, sessionId),
+							sessionId,
+							maxTokens: COMPLETION_MAX_TOKENS,
+							disableReasoning: true,
+							signal,
+							// Each attempt holds at the provider boundary too: a pause
+							// engaged once the budget runs still sends nothing, and a
+							// pause that outlasts the budget skips the repair, leaving
+							// the edit with its parse warning, as any slow repair does.
+							beforeDispatch: agentPauseGate.dispatchHold(signal),
+						},
+						noConversation("edit-auto-repair"),
+					),
 				);
-				session.costGate?.record(attempt.usage.cost.total);
-				return attempt;
 			},
 			{ signal, provider: model.provider },
 		);

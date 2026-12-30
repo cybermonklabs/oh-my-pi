@@ -121,7 +121,11 @@ import { settleRequestCapture } from "./provider-request-capture";
 import { describeUsageFallback } from "./retry-fallback-reason";
 import { CONTINUE_REMINDER_MESSAGE_TYPE, getLatestCompactionEntry } from "./session-context";
 import type { SessionEntry } from "./session-entries";
-import type { SessionManager } from "./session-manager";
+import { SessionHistoryNotLoadedError } from "./session-history-error";
+import type { ConversationEdits } from "./selection/conversation";
+import type { ServedSessionManager, SessionManager } from "./session-manager";
+import type { SessionSend } from "./provider-send";
+import { type SessionRequestPath, StaleRequestError } from "./session-request-census";
 import { isUserQueuedMessage } from "./queued-messages";
 import { resolveKimiApiFormat } from "./settings-stream-fn";
 import {
@@ -536,8 +540,16 @@ export type RequestBodyReadTimeoutRecovery =
 
 /** Capabilities borrowed from the owning AgentSession. */
 export interface TurnRecoveryHost {
+	/** Read the conversation here; edit it through {@link conversation}. */
 	agent: Agent;
-	sessionManager: SessionManager;
+	/**
+	 * The one path for an edit of the agent's conversation that keeps the session's selection (INFRA-3570 plan section
+	 * 4): each replace moves the commit point's conversation generation, so a selection prepared before it prepares
+	 * again.
+	 */
+	conversation: ConversationEdits;
+	/** The session's manager: its selection records are its commit point's, so the record methods are not on it. */
+	sessionManager: ServedSessionManager;
 	settings: Settings;
 	modelRegistry: ModelRegistry;
 	configWarnings: string[];
@@ -604,6 +616,12 @@ export interface TurnRecoveryHost {
 	 * the judge path need not provide it.
 	 */
 	unexpectedStopAbortSignal?(): AbortSignal;
+	/**
+	 * Build a request of `path` from the committed conversation and send it with `send`, built once more on a stale
+	 * refusal; a second refusal rejects with it (`AgentSession.sendFromCommitted`). The smart unexpected-stop judgment
+	 * reads the conversation only through this.
+	 */
+	sendFromCommitted<T>(path: SessionRequestPath, send: (request: SessionSend) => Promise<T>): Promise<T>;
 	sessionId(): string;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	/** Queues a hidden, agent-attributed context message for the session's next prompt (`retry.fallbackNotice`). */
@@ -2942,18 +2960,34 @@ export class TurnRecovery {
 			const sessionSignal = this.#host.unexpectedStopAbortSignal?.();
 			const onSessionAbort = (): void => controller.abort();
 			sessionSignal?.addEventListener("abort", onSessionAbort, { once: true });
-			const stop = { message: text, request: this.#latestOperatorRequest() };
 			let classification: boolean | undefined;
 			try {
-				classification = await classifyUnexpectedStop(stop, {
-					settings: this.#host.settings,
-					registry: this.#host.modelRegistry,
-					sessionId: this.#host.sessionId(),
-					model: this.#host.model() ?? undefined,
-					metadataResolver: (provider: string) => this.#host.agent.metadataForProvider(provider),
-					onUsage: journalJudgmentUsage(this.#host.sessionManager),
-					telemetry: this.#host.agent.telemetry,
-					signal: controller.signal,
+				// The operator's request comes from the request builder: the committed conversation, never a history a
+				// committed transition left behind; the judge's request goes out under that build's ticket.
+				classification = await this.#host.sendFromCommitted("unexpected-stop", request =>
+					classifyUnexpectedStop(
+						{ message: text, request: this.#latestOperatorRequest(request.messages) },
+						{
+							settings: this.#host.settings,
+							registry: this.#host.modelRegistry,
+							sessionId: this.#host.sessionId(),
+							model: this.#host.model() ?? undefined,
+							metadataResolver: (provider: string) => this.#host.agent.metadataForProvider(provider),
+							onUsage: journalJudgmentUsage(this.#host.sessionManager),
+							telemetry: this.#host.agent.telemetry,
+							signal: controller.signal,
+							ticket: request.ticket,
+						},
+					),
+				);
+			} catch (error) {
+				if (!(error instanceof StaleRequestError)) throw error;
+				// Refused as stale after the one rebuild: nothing was judged or sent, and the user hears the cause.
+				await this.#host.emitSessionEvent({
+					type: "notice",
+					level: "warning",
+					message: `The unexpected-stop judgment was not sent: ${error.message}`,
+					source: "unexpected-stop",
 				});
 			} finally {
 				clearTimeout(timeout);
@@ -2994,9 +3028,8 @@ export class TurnRecovery {
 		return true;
 	}
 
-	/** The operator's latest typed request, which a text-only stop is judged against. */
-	#latestOperatorRequest(): string | undefined {
-		const messages = this.#host.agent.state.messages;
+	/** The operator's latest typed request in `messages`, which a text-only stop is judged against. */
+	#latestOperatorRequest(messages: readonly AgentMessage[]): string | undefined {
 		for (let i = messages.length - 1; i >= 0; i--) {
 			const request = operatorTitleText(messages[i]!);
 			if (request !== undefined) return request;
@@ -3019,7 +3052,7 @@ export class TurnRecovery {
 		const lastMessage = messages[messages.length - 1];
 		const lastAssistant: AssistantMessage | undefined = lastMessage?.role === "assistant" ? lastMessage : undefined;
 		if (lastAssistant !== undefined && this.#isSameAssistantMessage(lastAssistant, assistantMessage)) {
-			this.#host.agent.replaceMessages(messages.slice(0, -1));
+			this.#host.conversation.replace(messages.slice(0, -1), "removeAssistantMessageFromActiveContext");
 			return;
 		}
 		// A miss means the failed turn is still in active context (or was never
@@ -3114,7 +3147,10 @@ export class TurnRecovery {
 
 		this.removeAssistantMessageFromActiveContext(assistantMessage, "accepted-terminal-empty-stop");
 		if (prunePrompt && this.#host.agent.state.messages.at(-1)?.role === "custom") {
-			this.#host.agent.replaceMessages(this.#host.agent.state.messages.slice(0, -1));
+			this.#host.conversation.replace(
+				this.#host.agent.state.messages.slice(0, -1),
+				"discardAcceptedTerminalEmptyStop",
+			);
 		}
 
 		if (!branchEntry) return;
@@ -3165,8 +3201,9 @@ export class TurnRecovery {
 			candidate => candidate.role === "assistant" && this.#isSameAssistantMessage(candidate, assistantMessage),
 		);
 		if (index >= 0) {
-			this.#host.agent.replaceMessages(
+			this.#host.conversation.replace(
 				messages.filter((candidate, at) => at < index || (at > index && !isTurnResult(candidate))),
+				"takeOutAssistantTurn",
 			);
 		}
 		const branch = this.#host.sessionManager.getBranch();
@@ -4224,9 +4261,16 @@ export class TurnRecovery {
 	 * The requested model changed (a person's, an extension's or prewalk's choice): the session no longer
 	 * serves on a fallback of the model before, and a move no turn was served on owes no notice. A run in flight
 	 * (`runInFlight`) keeps the route its hook chose: the fallback it serves on stays its own ({@link #runFallback}),
-	 * so the turns it still serves are that fallback's, until the next run's route.
+	 * so the turns it still serves are that fallback's, until the next run's route. Returns the undo of this change,
+	 * for a selection that fails before it publishes.
 	 */
-	onRequestedModelChanged(runInFlight: boolean): void {
+	onRequestedModelChanged(runInFlight: boolean): () => void {
+		const runFallback = this.#runFallback;
+		const fallbackRoutedFor = this.#fallbackRoutedFor;
+		const routedFallback = this.#routedFallback;
+		const servingChange = this.#servingChange;
+		const lastFailureReason = this.#lastFailureReason;
+		const requestedChangedAt = this.#requestedChangedAt;
 		if (!runInFlight) {
 			this.#runFallback = undefined;
 		} else if (this.#fallbackRouted && this.#routedFallback) {
@@ -4237,6 +4281,14 @@ export class TurnRecovery {
 		this.#servingChange = undefined;
 		this.#lastFailureReason = undefined;
 		this.#requestedChangedAt = Date.now();
+		return () => {
+			this.#runFallback = runFallback;
+			this.#fallbackRoutedFor = fallbackRoutedFor;
+			this.#routedFallback = routedFallback;
+			this.#servingChange = servingChange;
+			this.#lastFailureReason = lastFailureReason;
+			this.#requestedChangedAt = requestedChangedAt;
+		};
 	}
 
 	/**
@@ -4279,8 +4331,9 @@ export class TurnRecovery {
 		const messages = this.#host.agent.state.messages;
 		const index = messages.findLastIndex(isReply);
 		if (index >= 0) {
-			this.#host.agent.replaceMessages(
+			this.#host.conversation.replace(
 				messages.filter((candidate, at) => at < index || (at > index && !isRefusedCallResult(candidate))),
+				"dropRefusedTurn",
 			);
 		}
 		const branch = [...this.#host.sessionManager.getBranchView()];
@@ -4387,7 +4440,10 @@ export class TurnRecovery {
 	 * route whose key a walk of this saga did not find missing: the walk's
 	 * synchronous checks ({@link routeRequest}, `ModelRouter.chooseNow`). The
 	 * session then asks the provider not to resend a 429 itself, so the refusal
-	 * reaches the chain walk after one request.
+	 * reaches the chain walk after one request. A fit check that needs history the
+	 * session has not loaded (a route that reads before the newest compaction's
+	 * cut) answers no: the provider keeps its own resends, and the walk's own
+	 * choice reads that history.
 	 */
 	hasRateLimitFallback(model: Model): boolean {
 		const retrySettings = cfgRetry.get(this.#host.settings);
@@ -4397,16 +4453,21 @@ export class TurnRecovery {
 		if (!retrySettings.rateLimitWalksChain) return false;
 		if ((this.#host.getContextUsage()?.tokens ?? 0) > retrySettings.rateLimitFallbackMaxContextTokens) return false;
 		const request = this.routeRequest(this.#host.requestedModel() ?? model);
-		const answer = this.#host.modelRouter().chooseNow({
-			...request,
-			// The route `model` serves on is no other route: the same model on another API is ({@link #servesOn}). A key
-			// a walk of this saga found missing is read by name: the key read takes no API.
-			excludes: candidate =>
-				this.#dispatchesOn(candidate.model, model) ||
-				(this.#retryAttempt > 0 && this.#retryWalkKeyless.has(formatModelStringWithRouting(candidate.model))) ||
-				request.excludes?.(candidate) === true,
-		});
-		return answer.kind === "model";
+		try {
+			const answer = this.#host.modelRouter().chooseNow({
+				...request,
+				// The route `model` serves on is no other route: the same model on another API is ({@link #servesOn}). A
+				// key a walk of this saga found missing is read by name: the key read takes no API.
+				excludes: candidate =>
+					this.#dispatchesOn(candidate.model, model) ||
+					(this.#retryAttempt > 0 && this.#retryWalkKeyless.has(formatModelStringWithRouting(candidate.model))) ||
+					request.excludes?.(candidate) === true,
+			});
+			return answer.kind === "model";
+		} catch (error) {
+			if (error instanceof SessionHistoryNotLoadedError) return false;
+			throw error;
+		}
 	}
 
 	async #maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
@@ -6085,7 +6146,7 @@ export class TurnRecovery {
 			stopReason: tail.stopReason,
 			timestamp: tail.timestamp,
 		});
-		this.#host.agent.replaceMessages(messages.slice(0, -1));
+		this.#host.conversation.replace(messages.slice(0, -1), "stripFailedAssistantTail");
 	}
 
 	/**
@@ -6350,14 +6411,14 @@ export class TurnRecovery {
 			// Remove the failed/aborted assistant message plus its synthetic tool
 			// results (same as auto-retry does before re-attempting), keeping the
 			// trailing context deliveries the continuation is sent with.
-			this.#host.agent.replaceMessages([
-				...messages.slice(0, decision.turnEnd - 1),
-				...messages.slice(conversationEnd(messages)),
-			]);
+			this.#host.conversation.replace(
+				[...messages.slice(0, decision.turnEnd - 1), ...messages.slice(conversationEnd(messages))],
+				"retry",
+			);
 		} else if (decision.selected) {
 			this.#appendRetryReplacedEntry(decision.selected);
 			const stripped = this.#removeSelectedLeftOutTurn(messages, decision.selected);
-			if (stripped) this.#host.agent.replaceMessages(stripped);
+			if (stripped) this.#host.conversation.replace(stripped, "retry");
 		} else if (decision.stored) {
 			// The live context holds nothing of the stored turn: only the mark goes.
 			this.#appendRetryReplacedEntry(decision.stored);
@@ -6377,7 +6438,7 @@ export class TurnRecovery {
 
 		// Re-attempt the turn
 		// Named generation: this continuation carries on the work `retry()` has already rewritten
-		// (`replaceMessages`, `#appendRetryReplacedEntry` above), so a skip decided against whatever
+		// (`conversation.replace`, `#appendRetryReplacedEntry` above), so a skip decided against whatever
 		// run happens to be live leaves the failed turn stripped from context with no re-attempt
 		// while `retry()` still returns true.
 		this.#host.scheduleAgentContinue({
@@ -6412,7 +6473,7 @@ export class TurnRecovery {
 					const dropped = messages[i];
 					if (dropped?.role === "assistant") this.#appendRetryReplacedEntry(dropped);
 				}
-				this.#host.agent.replaceMessages([...messages.slice(0, tail), ...messages.slice(end)]);
+				this.#host.conversation.replace([...messages.slice(0, tail), ...messages.slice(end)], "prepareResume");
 			}
 			return prompt;
 		}
@@ -6438,7 +6499,7 @@ export class TurnRecovery {
 					changed = true;
 				}
 			}
-			if (changed) this.#host.agent.replaceMessages([...current]);
+			if (changed) this.#host.conversation.replace([...current], "prepareResume");
 		}
 		return prompt;
 	}
@@ -6582,7 +6643,7 @@ export class TurnRecovery {
 				this.#host.sessionManager.branch(anchorEntry.id);
 			});
 		}
-		this.#host.agent.replaceMessages(messages.slice(0, replayStart));
+		this.#host.conversation.replace(messages.slice(0, replayStart), "stripForToolReplay");
 	}
 
 	/** Waits for the persistence of the failed batch's boundary, the assistant turn at the context's end. */

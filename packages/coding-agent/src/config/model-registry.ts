@@ -512,7 +512,20 @@ export async function probeModelApiKey(
  * Model registry - loads and manages models, resolves API keys via AuthStorage.
  */
 export class ModelRegistry {
-	#models: Model<Api>[] = [];
+	/** The catalog's rows ({@link #models}). */
+	#modelsValue: Model<Api>[] = [];
+	/**
+	 * Moved by every write of what a route choice reads: the catalog's rows and each cooldown recorded or cleared
+	 * ({@link routeInputsRevision}).
+	 */
+	#routeInputsRevision = 0;
+	get #models(): Model<Api>[] {
+		return this.#modelsValue;
+	}
+	set #models(models: Model<Api>[]) {
+		this.#modelsValue = models;
+		this.#routeInputsRevision++;
+	}
 	#unprojectedModels: Model<Api>[] = [];
 	/**
 	 * Full-snapshot input to `#projectBaseModels`: resolved built-in, cached, and
@@ -983,6 +996,7 @@ export class ModelRegistry {
 				return;
 			case "clearCooldowns":
 				this.#suppressedSelectors.clear();
+				this.#routeInputsRevision++;
 				return;
 		}
 	}
@@ -5158,8 +5172,14 @@ export class ModelRegistry {
 
 		if (config.streamSimple && config.api) {
 			const streamSimple = config.streamSimple;
-			registerCustomApi(config.api, streamSimple, sourceId, (model, context, options) =>
-				streamSimple(model, context, options as SimpleStreamOptions),
+			// pi-ai reads the request's hold in the step that calls `streamSimple`; an extension that reads it at its
+			// own wire says so, and pi-ai records that (`CustomApiOptions.readsDispatchHoldAtWire`).
+			registerCustomApi(
+				config.api,
+				streamSimple,
+				sourceId,
+				(model, context, options) => streamSimple(model, context, options as SimpleStreamOptions),
+				{ readsDispatchHoldAtWire: config.readsDispatchHoldAtWire === true },
 			);
 		}
 
@@ -5438,6 +5458,7 @@ export class ModelRegistry {
 		const kept = existing && cooldownStands(existing, standing.untilMs, standing.walkOnly) ? existing : standing;
 		if (kept === standing) {
 			this.#suppressedSelectors.set(key, standing);
+			this.#routeInputsRevision++;
 			this.#recordMirrorChange({ kind: "cooldowns", entries: [[key, standing]] });
 		}
 		// A record of the name holds every route of it, so a route write never narrows one that outranks it: the
@@ -5465,6 +5486,7 @@ export class ModelRegistry {
 		const existing = this.#liveCooldown(key);
 		if (existing && cooldownStands(existing, cooldown.untilMs, cooldown.walkOnly, false)) return;
 		this.#suppressedSelectors.set(key, cooldown);
+		this.#routeInputsRevision++;
 	}
 
 	/**
@@ -5488,20 +5510,73 @@ export class ModelRegistry {
 	 * stricter of the route's own record and the one that holds every route of the name, so a record of another
 	 * route of the selector holds nothing here. Every reader that decides where a request goes — the send guard
 	 * and the model router — asks with the route it would send to. Without it the answer is the strictest record
-	 * under the name whatever route it holds, which is what a reader that only reports a cooling name needs.
+	 * under the name whatever route it holds, which is what a reader that only reports a cooling name needs. With
+	 * `records` (a session's own transcript records, which hold that session's requests before
+	 * {@link suppressSelector} shares them: a session switch shares the target's only at its commit), the records of
+	 * the same selector count too, a record of one route only for a read of that route or of the whole name.
 	 */
-	selectorSuppression(selector: string, routeKey?: string): SelectorCooldown | undefined {
-		const name = normalizeSuppressedSelector(selector, (provider, id) => this.find(provider, id) !== undefined);
+	selectorSuppression(
+		selector: string,
+		routeKey?: string,
+		records?: Iterable<SelectorCooldownRecord>,
+	): SelectorCooldown | undefined {
+		const hasLiveModel = (provider: string, id: string): boolean => this.find(provider, id) !== undefined;
+		const name = normalizeSuppressedSelector(selector, hasLiveModel);
 		const held = this.#liveCooldown(name);
-		if (routeKey !== undefined) return strictestCooldown(this.#liveCooldown(suppressionKey(name, routeKey)), held);
-		const routePrefix = suppressionKey(name, "");
 		let standing = held;
-		// Reading an ended record drops it; a map iteration carries on over a key it has already visited.
-		for (const key of this.#suppressedSelectors.keys()) {
-			if (!key.startsWith(routePrefix)) continue;
-			standing = strictestCooldown(this.#liveCooldown(key), standing);
+		if (routeKey !== undefined) {
+			standing = strictestCooldown(this.#liveCooldown(suppressionKey(name, routeKey)), held);
+		} else {
+			const routePrefix = suppressionKey(name, "");
+			// Reading an ended record drops it; a map iteration carries on over a key it has already visited.
+			for (const key of this.#suppressedSelectors.keys()) {
+				if (!key.startsWith(routePrefix)) continue;
+				standing = strictestCooldown(this.#liveCooldown(key), standing);
+			}
+		}
+		for (const record of records ?? []) {
+			if (!record.route || record.untilMs <= Date.now()) continue;
+			if (routeKey !== undefined && record.routeKey !== undefined && record.routeKey !== routeKey) continue;
+			if (normalizeSuppressedSelector(record.route, hasLiveModel) !== name) continue;
+			standing = strictestCooldown(standing, {
+				untilMs: record.untilMs,
+				cause: record.cause,
+				...(record.walkOnly ? { walkOnly: true } : {}),
+				...(record.routeKey !== undefined ? { routeKey: record.routeKey } : {}),
+			});
 		}
 		return standing;
+	}
+
+	/**
+	 * Moved by every write a route choice reads: a catalog change (models loaded, refreshed, registered, patched or
+	 * dropped) and a cooldown recorded, adopted from the owner or cleared. A cooldown that ends by its time alone does
+	 * not move it: {@link earliestCooldownEnd} bounds a choice by that time instead. No cooldown's start is stored, so a
+	 * new cooldown is seen here, as the write that records it.
+	 */
+	get routeInputsRevision(): number {
+		return this.#routeInputsRevision;
+	}
+
+	/**
+	 * The earliest end (epoch milliseconds) of the cooldowns running now for `selectors`, each read as
+	 * {@link selectorSuppression} reads it without a route: the record of the name and of every route of it. A choice
+	 * made from these selectors' cooldowns holds until then, when one of them ends by its time alone. `Infinity` when
+	 * none runs.
+	 */
+	earliestCooldownEnd(selectors: Iterable<string>): number {
+		let earliest = Number.POSITIVE_INFINITY;
+		const hasLiveModel = (provider: string, id: string): boolean => this.find(provider, id) !== undefined;
+		for (const selector of selectors) {
+			const name = normalizeSuppressedSelector(selector, hasLiveModel);
+			const routePrefix = suppressionKey(name, "");
+			for (const key of [...this.#suppressedSelectors.keys()]) {
+				if (key !== name && !key.startsWith(routePrefix)) continue;
+				const cooldown = this.#liveCooldown(key);
+				if (cooldown && cooldown.untilMs < earliest) earliest = cooldown.untilMs;
+			}
+		}
+		return earliest;
 	}
 
 	/**
@@ -5523,6 +5598,7 @@ export class ModelRegistry {
 	 */
 	clearSuppressedSelectors(): void {
 		this.#suppressedSelectors.clear();
+		this.#routeInputsRevision++;
 		this.#owner?.clearSuppressedSelectors();
 		this.#recordMirrorChange({ kind: "clearCooldowns" });
 	}
@@ -5570,6 +5646,15 @@ function strictestCooldown(
 	if (!a) return b;
 	if (!b) return a;
 	return cooldownStands(a, b.untilMs, b.walkOnly) ? a : b;
+}
+
+/**
+ * A cooldown a session's transcript records (a `model-cooldown` entry): its selector, and the cooldown as
+ * {@link SelectorCooldown} holds it. {@link ModelRegistry.selectorSuppression} reads such records beside its own.
+ */
+export interface SelectorCooldownRecord extends SelectorCooldown {
+	/** The cooling selector (`provider/id` with its `@upstream`); a record without one holds nothing. */
+	readonly route?: string;
 }
 
 /**
@@ -5738,6 +5823,8 @@ export interface ProviderConfigInput {
 	apiKey?: string;
 	api?: Api;
 	streamSimple?: (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => AssistantMessageEventStream;
+	/** Whether `streamSimple` reads the dispatch hold at its own wire (`CustomApiOptions.readsDispatchHoldAtWire`). */
+	readsDispatchHoldAtWire?: boolean;
 	headers?: Record<string, string>;
 	compat?: ModelSpec<Api>["compat"];
 	remoteCompaction?: RemoteCompactionConfig<Api>;

@@ -25,6 +25,10 @@ import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-se
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
 import { cfgWorktreeCleanSource } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { type BeginFakeManualPass, fakeManualPasses } from "./helpers/fake-manual-pass";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 interface FakeAcpBuiltinSession {
 	fastMode: boolean;
@@ -90,7 +94,8 @@ interface FakeAcpBuiltinSession {
 }
 
 function createRuntime() {
-	const settings = Settings.isolated();
+	// A plain `Settings`: a row replaces it with an instance loaded from disk.
+	const settings: Settings = Settings.isolated();
 	const output: string[] = [];
 	const session: FakeAcpBuiltinSession = {
 		fastMode: false,
@@ -261,6 +266,8 @@ function createRuntime() {
 			this._sessionName = name;
 			return true;
 		},
+		/** A fake session read whole: nothing to admit. */
+		async admitHistory() {},
 	};
 	return {
 		output,
@@ -857,7 +864,7 @@ describe("ACP builtin slash commands", () => {
 			{ provider: "anthropic", id: "claude-haiku-4-5", contextWindow: 200_000 },
 		];
 		session.getAvailableModels = () => available;
-		runtime.settings.setModelRole("smol", "anthropic/claude-haiku-4-5");
+		runtime.settings.setModelRole(selectionWriter, "smol", "anthropic/claude-haiku-4-5");
 		const temporarySpy = spyOn(session, "setModelTemporary").mockResolvedValue(undefined);
 
 		await executeAcpBuiltinSlashCommand("/switch @smol", runtime);

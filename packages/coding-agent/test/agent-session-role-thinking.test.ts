@@ -15,6 +15,10 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 
 import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 describe("AgentSession role model thinking behavior", () => {
 	let tempDir: TempDir;
@@ -60,6 +64,8 @@ describe("AgentSession role model thinking behavior", () => {
 		initialThinkingLevel: Effort;
 		modelRoles: Record<string, string>;
 		runtimeApiKeys?: Record<string, string>;
+		/** Writes the journal before the session serves it: then only the session records selections. */
+		seed?: (manager: SessionManager) => void;
 	}) {
 		const model = getAnthropicModelOrThrow(options.initialModelId);
 		const agent = new Agent({
@@ -79,11 +85,13 @@ describe("AgentSession role model thinking behavior", () => {
 
 		sessionSettings = Settings.isolated();
 		for (const [role, modelRoleValue] of Object.entries(options.modelRoles)) {
-			sessionSettings.setModelRole(role, modelRoleValue);
+			sessionSettings.setModelRole(selectionWriter, role, modelRoleValue);
 		}
+		const sessionManager = SessionManager.inMemory();
+		options.seed?.(sessionManager);
 		session = new AgentSession({
 			agent,
-			sessionManager: SessionManager.inMemory(),
+			sessionManager,
 			settings: sessionSettings,
 			modelRegistry,
 		});
@@ -514,7 +522,7 @@ describe("AgentSession role model thinking behavior", () => {
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		const sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
 		sessionSettings = Settings.isolated();
-		cfgDefaultThinkingLevel.set(sessionSettings, AUTO_THINKING);
+		cfgDefaultThinkingLevel.write(selectionWriter, sessionSettings, AUTO_THINKING);
 		session = new AgentSession({
 			agent,
 			sessionManager,
@@ -557,7 +565,7 @@ describe("AgentSession role model thinking behavior", () => {
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		const sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
 		sessionSettings = Settings.isolated();
-		cfgDefaultThinkingLevel.set(sessionSettings, AUTO_THINKING);
+		cfgDefaultThinkingLevel.write(selectionWriter, sessionSettings, AUTO_THINKING);
 		session = new AgentSession({
 			agent,
 			sessionManager,
@@ -600,7 +608,7 @@ describe("AgentSession role model thinking behavior", () => {
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		const sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
 		sessionSettings = Settings.isolated();
-		cfgDefaultThinkingLevel.set(sessionSettings, AUTO_THINKING);
+		cfgDefaultThinkingLevel.write(selectionWriter, sessionSettings, AUTO_THINKING);
 		session = new AgentSession({
 			agent,
 			sessionManager,
@@ -756,7 +764,7 @@ describe("AgentSession role model thinking behavior", () => {
 		});
 		authStorage.keys.setRuntime("openai", "test-key");
 		sessionSettings = Settings.isolated();
-		cfgDefaultThinkingLevel.set(sessionSettings, AUTO_THINKING);
+		cfgDefaultThinkingLevel.write(selectionWriter, sessionSettings, AUTO_THINKING);
 		session = new AgentSession({
 			agent,
 			sessionManager: SessionManager.inMemory(),
@@ -811,6 +819,12 @@ describe("AgentSession role model thinking behavior", () => {
 		const defaultModel = getAnthropicModelOrThrow("claude-sonnet-4-5");
 		const slowModel = getAnthropicModelOrThrow("claude-sonnet-4-6");
 
+		// A model_change for the "slow" role WITHOUT the active model switching
+		// to it — the session runs the default model. This is the stale state
+		// left behind when the model is changed through another surface (alt+m,
+		// temporary model, /model) after a role cycle. Written before the
+		// session serves the journal: a served journal takes selection records
+		// only from its session.
 		await createSession({
 			initialModelId: defaultModel.id,
 			initialThinkingLevel: Effort.High,
@@ -818,13 +832,9 @@ describe("AgentSession role model thinking behavior", () => {
 				default: `${defaultModel.provider}/${defaultModel.id}`,
 				slow: `${slowModel.provider}/${slowModel.id}`,
 			},
+			seed: manager => manager.appendModelChange(`${slowModel.provider}/${slowModel.id}`, "slow"),
 		});
 
-		// Record a model_change for the "slow" role WITHOUT switching the
-		// active model — the session still runs the default model. This is the
-		// stale state left behind when the model is changed through another
-		// surface (alt+m, temporary model, /model) after a role cycle.
-		session.sessionManager.appendModelChange(`${slowModel.provider}/${slowModel.id}`, "slow");
 		expect(session.sessionManager.getLastModelChangeRole()).toBe("slow");
 		expect(session.model?.id).toBe(defaultModel.id);
 

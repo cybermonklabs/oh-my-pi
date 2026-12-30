@@ -22,7 +22,7 @@ describe("browserDocumentation", () => {
 
 	// Off Linux the note depends on the settings alone, so a settings change shows in the next read.
 	it.skipIf(process.platform === "linux")("follows a browser.cdpUrl change after the prelude was built", () => {
-		const settings = Settings.isolated();
+		const settings: Settings = Settings.isolated();
 		const definition = createBrowserPreludeDefinition({ settings } as ToolSession, {
 			invoke: async () => ({ content: [] }),
 		});

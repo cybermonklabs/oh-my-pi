@@ -516,6 +516,7 @@ import {
 	cfgCompactionIdleTimeoutSeconds,
 	cfgCompactionMethodOrder,
 } from "../session/context-settings";
+import { FailuresAfterCommit, failureAfterCommitMessage } from "../session/failures-after-commit";
 
 /**
  * Settings with live interactive-UI side effects, keyed by id. One coalesced listener applies
@@ -2710,11 +2711,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			() => this.session.waitForUser(() => this.#promptAutoQaConsent(), "auto-QA consent", { kind: "permission" }),
 			Settings.instance,
 		);
-		// Same wiring for cfg:// writes: every settings change the agent makes is
-		// confirmed here, and `/save` persists to disk. Subagents and headless
-		// sessions are refused by the handler before reaching this host. Changes
-		// to this session's settings get the settings panel's in-process side
-		// effects (a `defaultThinkingLevel` change also switches the live session).
 		setCfgApprovalHost({
 			// With `ask.timeout` set the prompt settles on its own and the turn goes on, so it stays agent time,
 			// like a timed `ask`.
@@ -2726,9 +2722,12 @@ export class InteractiveMode implements InteractiveModeContext {
 							{ kind: "permission" },
 						)
 					: this.#promptCfgChange(request, options?.signal),
-			applied: change => {
-				if (change.settings !== this.session.settings) return;
-				this.#selectorController.handleSettingChange(change.path, change.value);
+			applied: () => {},
+			selectSetting: (id, value) => {
+				if (this.session.settings !== Settings.instance) {
+					throw new Error(`Saving ${id} requires the serving session to use the saved settings store.`);
+				}
+				this.#selectorController.handleSettingChange(id, value, true);
 			},
 			persistentSettings: Settings.instance,
 		});
@@ -3570,6 +3569,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!isSettingsInitialized()) return;
 		const memoryBefore = await memoryBeforeCwdMove(this.session);
 		await settings.reloadForCwd(cwd);
+		// An extension reducer's declaration can read these settings: admit the session's stored reader states again
+		// under them before the memory rebind below reads any.
+		await this.sessionManager.admitHistory();
 		const warning = await rebindMemoryBackendForCwd(this.session, memoryBefore);
 		if (warning) onWarning(warning);
 	}
@@ -10216,6 +10218,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			settings: this.settings,
 			registry: this.session.modelRegistry,
 			getSessionId: () => this.session.sessionId,
+			getCostGate: () => this.session.costGate,
 		});
 		return this.#sttController;
 	}
@@ -10610,20 +10613,34 @@ export class InteractiveMode implements InteractiveModeContext {
 		images?: ImageContent[],
 	): Promise<void> {
 		try {
-			const result = await this.session.branchFromBtw(question, assistantMessage, leafId, sessionId, images);
+			// Shown after the transcript rebuild below, which clears a notice the session emitted while it branched.
+			const failedAfterCommit = new FailuresAfterCommit();
+			const result = await this.session.branchFromBtw(question, assistantMessage, leafId, sessionId, images, {
+				failuresAfterCommit: failedAfterCommit,
+			});
 			if (result.cancelled) {
 				this.showStatus("/btw branch cancelled", { dim: true });
 				return;
 			}
-			await this.#btwController.dispose();
-			this.#omfgController.dispose();
-			this.#cleanseController.dispose();
-			await this.renderInitialMessages({ clearTerminalHistory: true });
-			this.updateEditorBorderColor();
-			this.showStatus(
-				result.sessionFile ? `Branched /btw to ${path.basename(result.sessionFile)}` : "Branched /btw",
-			);
+			// The branch committed: a dispose or re-render below that throws does not undo it, so it is reported with the
+			// branch's other failures after the commit, not as a branch that could not be made.
+			const moved = `Branched the /btw answer into session ${this.sessionManager.getSessionId()}`;
+			try {
+				await this.#btwController.dispose();
+				this.#omfgController.dispose();
+				this.#cleanseController.dispose();
+				await this.renderInitialMessages({ clearTerminalHistory: true });
+				this.updateEditorBorderColor();
+				this.showStatus(
+					result.sessionFile ? `Branched /btw to ${path.basename(result.sessionFile)}` : "Branched /btw",
+				);
+			} catch (error) {
+				failedAfterCommit.add(failureAfterCommitMessage(moved, "branch", error));
+			} finally {
+				for (const message of failedAfterCommit.messages) this.showError(message);
+			}
 		} catch (error) {
+			// Only a branch that rejected, which did not commit.
 			this.showError(`Cannot branch /btw: ${error instanceof Error ? error.message : String(error)}`);
 		}
 	}

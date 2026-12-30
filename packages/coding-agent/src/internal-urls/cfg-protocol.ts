@@ -12,7 +12,7 @@
  * Other sessions (subagents, print, RPC, ACP, background forks) never see the
  * scheme advertised and are refused so they never block on a prompt the user
  * did not start:
- * - `cfg://<setting>`         session-only runtime override
+ * - `cfg://<setting>`         session-only runtime override for ordinary settings
  * - `cfg://<setting>/save`    persisted to the global config.yml
  *
  * Credential values are always redacted.
@@ -22,6 +22,7 @@ import { fuzzyFilter } from "@oh-my-pi/pi-tui/fuzzy";
 import { type CfgWriteDetails, type CfgWriteOutcome } from "@oh-my-pi/pi-tui/tools/cfg-render";
 import { CFG_SAVE_SEGMENT, CFG_URL_PREFIX, parseCfgUrl } from "@oh-my-pi/pi-tui/tools/cfg-url";
 import { type AnySetting, all } from "../config/registry";
+import { isSelectionSetting } from "../config/selection-settings";
 import { PROVENANCE_LABELS, type SettingProvenance, type Settings } from "../config/settings";
 import cfgPromptDoc from "../prompts/internal-urls/cfg.md" with { type: "text" };
 import cfgEnvShadowedTemplate from "../prompts/tools/cfg-env-shadowed.md" with { type: "text" };
@@ -96,11 +97,9 @@ export type CfgApproval = "once" | "session" | "deny" | "timeout";
 export interface CfgApprovalHost {
 	/** Asks the user; dismissing the prompt must resolve `deny`. Aborts on `options.signal`. */
 	approve(request: CfgChangeRequest, options?: { signal?: AbortSignal }): Promise<CfgApproval>;
-	/**
-	 * Called once per settings instance whose value changed, so the host can apply
-	 * side effects reserved for the user's in-process choices (a `defaultThinkingLevel`
-	 * change also switches the live session).
-	 */
+	/** Apply a selection setting through the serving session's commit point. */
+	selectSetting?(id: string, value: unknown): void | Promise<void>;
+	/** Called once per settings instance whose value changed. */
 	applied(change: CfgAppliedChange): void;
 	persistentSettings: Settings;
 }
@@ -387,6 +386,10 @@ export class CfgProtocolHandler implements ProtocolHandler {
 			return { content: [{ type: "text", text }], details: { cfg: details } };
 		};
 
+		const selectionSetting = isSelectionSetting(leaf);
+		if (!save && selectionSetting) {
+			throw new Error(`Selection setting ${leaf.id} requires ${settingUrl}/${CFG_SAVE_SEGMENT}.`);
+		}
 		if (!save && Bun.deepEquals(previous, value)) return finish("unchanged");
 		// Refuse before prompting: approving a session change a non-fallback env var overrides is a no-op.
 		// A fallback env var yields to the override the write adds, so it does not shadow.
@@ -407,12 +410,18 @@ export class CfgProtocolHandler implements ProtocolHandler {
 				`Changing settings requires user approval, but no interactive UI is attached. Ask the user to change \`${leaf.id}\` themselves.`,
 			);
 		}
+		const selectSetting = selectionSetting ? host.selectSetting : undefined;
+		if (selectionSetting && !selectSetting) {
+			throw new Error(`The approval host cannot change selection settings such as ${leaf.id}.`);
+		}
+		const persistent = host.persistentSettings;
 		if (save) {
 			// Saving may still be meant for other projects, so ask anyway, but name the layer that wins here.
-			// A session sharing the persistent instance drops its own override on save, so it does not shadow.
-			const persistent = host.persistentSettings;
+			// Ordinary saves to a shared instance clear its runtime override.
 			const above = ABOVE_GLOBAL.filter(
-				layer => !(layer === "env" && leaf.envFallback) && !(layer === "runtime" && settings === persistent),
+				layer =>
+					!(layer === "env" && leaf.envFallback) &&
+					!(layer === "runtime" && settings === persistent && !selectionSetting),
 			);
 			const layer = saveShadowingLayer(leaf, persistent, value, above);
 			if (layer) {
@@ -431,6 +440,14 @@ export class CfgProtocolHandler implements ProtocolHandler {
 		}
 		if (answer === "deny") return finish("declined");
 
+		if (selectSetting) {
+			await selectSetting.call(host, leaf.id, value);
+			await persistent.flush();
+			host.applied({ path: leaf.id, value: leaf.get(persistent), settings: persistent, save });
+			const layer = shadowingLayer(leaf, persistent, value, ABOVE_GLOBAL);
+			return finish("applied", layer ? { layer, scope: persistent } : undefined);
+		}
+
 		if (!save) {
 			leaf.override(settings, value);
 			host.applied({ path: leaf.id, value: leaf.get(settings), settings, save });
@@ -438,7 +455,6 @@ export class CfgProtocolHandler implements ProtocolHandler {
 			const layer = shadowingLayer(leaf, settings, value, ABOVE_SESSION);
 			return finish("applied", layer ? { layer, scope: settings } : undefined);
 		}
-		const persistent = host.persistentSettings;
 		leaf.set(persistent, value);
 		await persistent.flush();
 		// A session sharing the persistent instance drops its override so the saved value

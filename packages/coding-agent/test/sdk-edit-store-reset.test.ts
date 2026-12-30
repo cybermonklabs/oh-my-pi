@@ -12,6 +12,10 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EditStore, hashlineFileHash } from "@oh-my-pi/pi-natives";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 const ADVISOR_MODEL = "anthropic/claude-sonnet-4-5";
 
@@ -99,7 +103,7 @@ describe("sdk edit-store session reset", () => {
 
 	/** Starts the session's default advisor and returns the tool session its `read` runs against. */
 	function startAdvisor(target: AgentSession): ToolSession {
-		target.settings.setModelRole("advisor", ADVISOR_MODEL);
+		target.settings.setModelRole(selectionWriter, "advisor", ADVISOR_MODEL);
 		expect(target.setAdvisorEnabled(true)).toBe(true);
 		return advisorToolSession(target);
 	}

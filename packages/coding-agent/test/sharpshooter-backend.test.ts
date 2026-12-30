@@ -58,7 +58,7 @@ describe("sharpshooter memory backend", () => {
 
 	it("dispatches ACP queue and sync commands to backend hooks", async () => {
 		const cwd = await makeTempDir("sharpshooter-acp-project");
-		const settings = Settings.isolated({ "memory.backend": "sharpshooter" });
+		const settings: Settings = Settings.isolated({ "memory.backend": "sharpshooter" });
 		const session = { settings } as AgentSession;
 		const output: string[] = [];
 		const queuePreview = spyOn(sharpshooterBackend, "queuePreview").mockResolvedValue("Pending delta");

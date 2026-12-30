@@ -5595,6 +5595,10 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 					firstChatDispatchAt ??= performance.now();
 				},
 				taskEffort,
+				// The SDK records a new session's initial model as the default role. Pin the child's own chain so a
+				// parent default sharing that model cannot steal its fallback routing; the SDK records it only where
+				// the session starts on the spawn's model. Resumed history keeps its role.
+				retryFallbackRole: hasExistingModelRole ? undefined : retryFallbackRole,
 				mcpToolScope: options.mcpToolScope,
 				cache,
 				settle: awaitAbortable,
@@ -5623,18 +5627,6 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 					// ":<agent>" would coalesce every such parent onto one family.
 					if (options.parentPromptCacheKey) {
 						sessionManager.setTaskSiblingCandidate(`${options.parentPromptCacheKey}:${agent.name}`);
-					}
-					// The SDK records a new session's initial model as the default role.
-					// Pin the child's own chain so a parent default sharing that model
-					// cannot steal its fallback routing. Resumed history keeps its role.
-					if (
-						!hasExistingModelRole &&
-						retryFallbackRole &&
-						model &&
-						created.model &&
-						formatModelStringWithRouting(created.model) === formatModelStringWithRouting(model)
-					) {
-						sessionManager.appendModelChange(formatModelStringWithRouting(model), retryFallbackRole);
 					}
 					sessionCreatedAt = performance.now();
 					monitor.setActiveSession(created);

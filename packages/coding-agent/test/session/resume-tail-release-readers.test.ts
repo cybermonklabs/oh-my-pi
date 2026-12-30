@@ -35,6 +35,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { readResumeIdSet } from "@oh-my-pi/pi-coding-agent/session/resume-record";
 import type { CompactionEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { ConversationEdits } from "@oh-my-pi/pi-coding-agent/session/selection/conversation";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { modelCooldownHoldMessage } from "@oh-my-pi/pi-coding-agent/session/model-cooldown-guard";
 import { decodeReducerState } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
@@ -369,12 +370,14 @@ async function onBothManagers<T>(f: Fixture, feature: (manager: SessionManager) 
  * read, every message already persisted.
  */
 function recoveryOver(manager: SessionManager, messages: AgentMessage[]): TurnRecovery {
+	const agent = {
+		state: { messages },
+		replaceMessages: (next: AgentMessage[]) => messages.splice(0, messages.length, ...next),
+		appendMessage: (message: AgentMessage) => messages.push(message),
+	} as unknown as Agent;
 	const host = {
-		agent: {
-			state: { messages },
-			replaceMessages: (next: AgentMessage[]) => messages.splice(0, messages.length, ...next),
-			appendMessage: (message: AgentMessage) => messages.push(message),
-		},
+		agent,
+		conversation: new ConversationEdits(agent, () => {}),
 		sessionManager: manager,
 		waitForSessionMessagePersistence: () => Promise.resolve(),
 		persistedAssistantEntryId: () => undefined,

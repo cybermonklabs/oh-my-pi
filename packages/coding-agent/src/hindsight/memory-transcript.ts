@@ -81,6 +81,7 @@ import {
 	type AppendEntryRecord,
 	type AppendExtractOptions,
 	extractMessagesFrom,
+	type HindsightMessageEntry,
 	isUserTurn,
 	messageEntryAt,
 } from "./transcript";
@@ -248,6 +249,8 @@ export interface MemoryTranscriptQuery {
 	/** Ask for the document's whole text, as a replace sends it ({@link appendRequestText}). */
 	readonly documentText?: boolean;
 	readonly recallTurns?: number;
+	/** Ask for the entry id of each recalled message ({@link MemoryTranscriptAnswer.recallEntryIds}). */
+	readonly recallEntryIds?: boolean;
 }
 
 /** An unfinished record ({@link findUnfinishedRecord}) by entry ids. */
@@ -280,6 +283,8 @@ export interface MemoryTranscriptAnswer {
 	mayComplete?: boolean;
 	/** The messages of the newest `recallTurns` user turns (`sliceLastTurnsByUserBoundary` of `extractMessages`). */
 	recallMessages?: HindsightMessage[];
+	/** {@link MemoryTranscriptQuery.recallEntryIds}: the session entry each of `recallMessages` came from, in order. */
+	recallEntryIds?: string[];
 	/** {@link MemoryTranscriptQuery.residentTail}: entries in file order, the first of them at file order `from`. */
 	residentTail?: { entries: SessionEntry[]; from: number };
 }
@@ -1120,10 +1125,23 @@ export const memoryTranscriptReducer: SessionReducer<
 		);
 		const answer: MemoryTranscriptAnswer = { userTurns, documentTime };
 		if (query.recallTurns !== undefined) {
-			answer.recallMessages = sliceLastTurnsByUserBoundary(
-				extractMessagesFrom(journal, state.bound ?? 0),
-				query.recallTurns,
-			);
+			const from = state.bound ?? 0;
+			if (query.recallEntryIds) {
+				const kept: HindsightMessageEntry[] = [];
+				for (let index = from; index < journal.length; index++) {
+					const message = messageEntryAt(journal, index);
+					if (message) kept.push(message);
+				}
+				// The slice is a suffix of what it was given.
+				const recallMessages = sliceLastTurnsByUserBoundary(
+					kept.map(entry => entry.message),
+					query.recallTurns,
+				);
+				answer.recallMessages = recallMessages;
+				answer.recallEntryIds = kept.slice(kept.length - recallMessages.length).map(entry => entry.entryId);
+			} else {
+				answer.recallMessages = sliceLastTurnsByUserBoundary(extractMessagesFrom(journal, from), query.recallTurns);
+			}
 		}
 		if (query.hasEntry !== undefined) answer.hasEntry = journal.some(entry => entry.id === query.hasEntry);
 		if (query.residentTail) answer.residentTail = residentEntries(state, query.residentTail.from, history);

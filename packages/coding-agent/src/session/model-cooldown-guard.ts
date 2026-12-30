@@ -1,5 +1,5 @@
 import { addModelCallGuard, type Model } from "@oh-my-pi/pi-ai";
-import type { ModelRegistry } from "../config/model-registry";
+import type { ModelRegistry, SelectorCooldownRecord } from "../config/model-registry";
 import { formatModelStringWithRouting, servingRouteKey } from "../config/model-resolver";
 
 const HOLD_PREFIX = "The route is cooling; no request goes to ";
@@ -35,10 +35,15 @@ const installed = new WeakMap<ModelRegistry, Map<object, InstalledGuard>>();
  * `@upstream`, and the request is held by its serving route (`servingRouteKey`: the API too), so a record a
  * transient failure left on one API of a model holds no request this guard sees on another API of it, which is
  * another route; a model-wide record (a usage limit, an account-policy denial, a content refusal) holds every
- * row of the name. `scope` is the session's model-call scope token. One guard per registry and scope;
- * returns the release.
+ * row of the name. `scope` is the session's model-call scope token; `recorded`, the cooldowns that session's own
+ * transcript records, which hold its requests before the registry shares them (a session switch shares the target's
+ * only at its commit). One guard per registry and scope; returns the release.
  */
-export function installModelCooldownGuard(registry: ModelRegistry, scope: object): () => void {
+export function installModelCooldownGuard(
+	registry: ModelRegistry,
+	scope: object,
+	recorded?: () => Iterable<SelectorCooldownRecord>,
+): () => void {
 	let byScope = installed.get(registry);
 	if (!byScope) {
 		byScope = new Map();
@@ -52,7 +57,7 @@ export function installModelCooldownGuard(registry: ModelRegistry, scope: object
 					const route = formatModelStringWithRouting(model);
 					// The route of the model this request goes out as — the one the agent adopted, which is what the
 					// checkpoint is handed — so a record of the model's other API holds nothing here.
-					const cooling = registry.selectorSuppression(route, servingRouteKey(model));
+					const cooling = registry.selectorSuppression(route, servingRouteKey(model), recorded?.());
 					return cooling && !cooling.walkOnly
 						? modelCooldownHoldMessage(route, cooling.untilMs, cooling.cause)
 						: undefined;

@@ -40,6 +40,10 @@ import { SubagentWorkerPool, setSubagentWorkerPoolForTests } from "../../src/thr
 import { EventBus } from "../../src/utils/event-bus";
 import type { ToolSession } from "../../src/tools";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
 const MODEL = "fake/fake-model";
@@ -1475,7 +1479,7 @@ describe("subagent runs routed into pooled workers", () => {
 	it(
 		"a cold revive in a subagent worker starts on the spawn's model, flags and custom tools",
 		async () => {
-			settings.setModelRole("task", MODEL);
+			settings.setModelRole(selectionWriter, "task", MODEL);
 			const customTools = createEvalCustomTools({ settings } as unknown as ToolSession, [LOOKUP_ROWS]);
 			// The agent lists `lsp`, which the spawn's LSP setting (off) keeps out of its tools.
 			const agent: AgentDefinition = { ...AGENT, tools: ["read", "bash", "lsp"] };
@@ -1495,7 +1499,7 @@ describe("subagent runs routed into pooled workers", () => {
 			worker.terminate("worker exited after the park");
 			await waitFor(() => pool.forThread(home)?.alive !== true);
 			// Between the park and the revive the role moves, and the root's LSP policy is on.
-			settings.setModelRole("task", "fake/fake-model-2");
+			settings.setModelRole(selectionWriter, "task", "fake/fake-model-2");
 			lifecycle.setPersistedSubagentReviverFactory(
 				createPersistedSubagentReviverFactory({
 					session: rootSession(),

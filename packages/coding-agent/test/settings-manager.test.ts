@@ -81,6 +81,10 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { cfgModelRoles, cfgDisabledProviders, cfgEnabledModels } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { cfgShellPath } from "@oh-my-pi/pi-coding-agent/exec/settings";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 /** Lets microtask-coalesced setting listeners run. */
 const tick = () => Promise.resolve();
@@ -493,7 +497,7 @@ describe("Settings", () => {
 			const corrupted = 'modelRoles:\n  default: keep/default\n  advisor: "unterminated\ncustom:\n  keep: true\n';
 			await Bun.write(projectConfigPath, corrupted);
 
-			settings.setProjectModelRole("smol", "new/smol");
+			settings.setProjectModelRole(selectionWriter, "smol", "new/smol");
 			await expect(settings.flush()).rejects.toThrow("Settings config is invalid");
 
 			expect(await Bun.file(projectConfigPath).exists()).toBe(false);
@@ -1171,7 +1175,7 @@ describe("Settings", () => {
 			const original = YAML.stringify({ modelRoles: { default: "keep/default" }, custom: { keep: true } }, null, 2);
 			await Bun.write(projectConfigPath, original);
 			const settings = await Settings.init({ cwd: projectDir, agentDir });
-			settings.setProjectModelRole("smol", "new/smol");
+			settings.setProjectModelRole(selectionWriter, "smol", "new/smol");
 			const readSpy = vi.spyOn(fs.promises, "readFile");
 			readSpy.mockRejectedValueOnce(new FsCodeError("EACCES", "injected read failure"));
 
@@ -1355,7 +1359,7 @@ describe("Settings", () => {
 		it("preserves runtime overrides and only signals semantic model-role changes", async () => {
 			await writeSettings({ modelRoles: { default: "openai/original" } });
 			const settings = await Settings.init({ cwd: projectDir, agentDir });
-			settings.overrideModelRoles({ runtime: "openai/runtime" });
+			settings.overrideModelRoles(selectionWriter, { runtime: "openai/runtime" });
 			let signalCount = 0;
 			const unsubscribe = cfgModelRoles.listen(settings, () => {
 				signalCount++;
@@ -1536,7 +1540,7 @@ describe("Settings", () => {
 			});
 
 			// Settings saves a change - should merge, not overwrite
-			cfgDefaultThinkingLevel.set(settings, Effort.High);
+			cfgDefaultThinkingLevel.write(selectionWriter, settings, Effort.High);
 			await settings.flush();
 
 			const savedSettings = await readSettings();
@@ -1620,7 +1624,7 @@ describe("Settings", () => {
 				defaultThinkingLevel: Effort.Low,
 			});
 
-			cfgDefaultThinkingLevel.set(settings, Effort.High);
+			cfgDefaultThinkingLevel.write(selectionWriter, settings, Effort.High);
 			await settings.flush();
 
 			const savedSettings = await readSettings();
@@ -1633,7 +1637,7 @@ describe("Settings", () => {
 			});
 
 			const settings = await Settings.init({ cwd: projectDir, agentDir });
-			cfgDefaultThinkingLevel.set(settings, Effort.High);
+			cfgDefaultThinkingLevel.write(selectionWriter, settings, Effort.High);
 
 			await writeSettings({
 				defaultThinkingLevel: Effort.Medium,
@@ -1650,7 +1654,7 @@ describe("Settings", () => {
 			});
 
 			const settings = await Settings.init({ cwd: projectDir, agentDir });
-			cfgDefaultThinkingLevel.set(settings, Effort.High);
+			cfgDefaultThinkingLevel.write(selectionWriter, settings, Effort.High);
 
 			await writeSettings({
 				defaultThinkingLevel: Effort.Low,
@@ -1698,10 +1702,10 @@ describe("Settings", () => {
 
 			const settings = await Settings.init({ cwd: projectDir, agentDir });
 
-			settings.overrideModelRoles({ default: "openai/gpt-5.2-codex" });
+			settings.overrideModelRoles(selectionWriter, { default: "openai/gpt-5.2-codex" });
 			expect(settings.getModelRole("default")).toBe("openai/gpt-5.2-codex");
 
-			settings.setModelRole("smol", "anthropic/claude-haiku-4-5");
+			settings.setModelRole(selectionWriter, "smol", "anthropic/claude-haiku-4-5");
 			await settings.flush();
 
 			const savedSettings = await readSettings();
@@ -1719,7 +1723,7 @@ describe("Settings", () => {
 			});
 
 			const settings = await Settings.init({ cwd: projectDir, agentDir });
-			settings.setModelRole("default", "openai/gpt-5.2-codex");
+			settings.setModelRole(selectionWriter, "default", "openai/gpt-5.2-codex");
 
 			await writeSettings({
 				modelRoles: { default: "moonshot/kimi-k3:max" },
@@ -1749,7 +1753,7 @@ describe("Settings", () => {
 			});
 
 			// This process makes one global-scope role switch and flushes.
-			settings.setModelRole("smol", "anthropic/claude-haiku-4-5");
+			settings.setModelRole(selectionWriter, "smol", "anthropic/claude-haiku-4-5");
 			await settings.flush();
 
 			const savedSettings = await readSettings();
@@ -1781,9 +1785,9 @@ describe("Settings", () => {
 				return result;
 			});
 
-			settings.setModelRole("smol", "anthropic/claude-haiku-4-5");
+			settings.setModelRole(selectionWriter, "smol", "anthropic/claude-haiku-4-5");
 			await firstSaveEntered.promise;
-			settings.setModelRole("advisor", "moonshot/kimi-k3:max");
+			settings.setModelRole(selectionWriter, "advisor", "moonshot/kimi-k3:max");
 			releaseFirstSave.resolve();
 			await firstSaveFinished.promise;
 
@@ -1816,10 +1820,10 @@ describe("Settings", () => {
 
 			const settings = await Settings.init({ cwd: projectDir, agentDir });
 
-			settings.overrideModelRoles({ default: "openai/gpt-5.2-codex" });
+			settings.overrideModelRoles(selectionWriter, { default: "openai/gpt-5.2-codex" });
 			expect(settings.getModelRole("default")).toBe("openai/gpt-5.2-codex");
 
-			cfgModelRoles.clearOverride(settings);
+			cfgModelRoles.clearOverrideWith(selectionWriter, settings);
 
 			expect(settings.getModelRole("default")).toBe("anthropic/claude-sonnet-4-5");
 		});
@@ -1834,7 +1838,7 @@ describe("Settings", () => {
 
 			expect(settings.getModelRole("default")).toBe("anthropic/claude-opus-4-5");
 
-			cfgModelRoles.clearOverride(settings);
+			cfgModelRoles.clearOverrideWith(selectionWriter, settings);
 
 			expect(settings.getModelRole("default")).toBe("anthropic/claude-opus-4-5");
 		});

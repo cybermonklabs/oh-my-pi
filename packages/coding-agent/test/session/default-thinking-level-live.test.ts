@@ -14,6 +14,10 @@ import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/setti
 import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/subagent-settings";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { createInteractiveModeContext } from "../helpers/interactive-mode-context";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 // `defaultThinkingLevel` seeds new sessions. A later write that is not the user's
 // in-process choice (config reload, another omp process, a parent session) must not
@@ -71,7 +75,7 @@ describe("defaultThinkingLevel on running sessions", () => {
 
 	it("keeps a subagent at its spawn-time level when the parent's default changes", async () => {
 		const parent = Settings.isolated();
-		cfgDefaultThinkingLevel.set(parent, Effort.High);
+		cfgDefaultThinkingLevel.write(selectionWriter, parent, Effort.High);
 		const subagent = await start(createSubagentSettings(parent), {
 			thinkingLevel: Effort.Low,
 			taskDepth: 1,
@@ -80,7 +84,7 @@ describe("defaultThinkingLevel on running sessions", () => {
 		});
 		expect(subagent.thinkingLevel).toBe(Effort.Low);
 
-		cfgDefaultThinkingLevel.set(parent, Effort.Minimal);
+		cfgDefaultThinkingLevel.write(selectionWriter, parent, Effort.Minimal);
 		// Settings listeners are coalesced onto one microtask.
 		await Promise.resolve();
 
@@ -97,13 +101,13 @@ describe("defaultThinkingLevel on running sessions", () => {
 		const session = await start(settings, { thinkingLevel: Effort.Low });
 
 		// A reload or another writer lands the new default in the settings layers.
-		cfgDefaultThinkingLevel.set(settings, Effort.Minimal);
+		cfgDefaultThinkingLevel.write(selectionWriter, settings, Effort.Minimal);
 		await Promise.resolve();
 		expect(session.thinkingLevel).toBe(Effort.Low);
 
 		// The settings panel (and approved `cfg://` writes) apply the user's choice live.
 		const controller = new SelectorController(createInteractiveModeContext({ session, settings }));
-		cfgDefaultThinkingLevel.set(settings, Effort.Medium);
+		cfgDefaultThinkingLevel.write(selectionWriter, settings, Effort.Medium);
 		controller.handleSettingChange(cfgDefaultThinkingLevel.id, Effort.Medium);
 		expect(session.thinkingLevel).toBe(Effort.Medium);
 	});

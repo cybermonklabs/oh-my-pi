@@ -12,6 +12,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 
 function createPrefixBindingModel(): Model<"anthropic-messages"> {
 	return buildModel({
@@ -127,6 +128,8 @@ function newSession(
 			find: (provider: string, id: string) => (provider === model.provider && id === model.id ? model : undefined),
 			isUsingOAuth: () => false,
 			selectorSuppression: () => undefined,
+			// No cooldown runs: a run's route, prepared and committed through the commit point, holds until none ends.
+			earliestCooldownEnd: () => Number.POSITIVE_INFINITY,
 		} as never,
 		toolRegistry,
 		builtInToolNames: ["read", "bash"],
@@ -227,7 +230,31 @@ describe("prefix-bound tool roster changes", () => {
 	});
 
 	describe("after a resume", () => {
-		/** Transcript of a process that sent its first turn with `toolNames` active. */
+		/** A transcript a live session writes to storage, for a later process to resume. */
+		interface StoredTranscript {
+			storage: MemorySessionStorage;
+			sessionManager: SessionManager;
+		}
+
+		function storedTranscript(): StoredTranscript {
+			const storage = new MemorySessionStorage();
+			const sessionManager = SessionManager.create("/cwd", "/sessions", storage, { suppressBreadcrumb: true });
+			return { storage, sessionManager };
+		}
+
+		/**
+		 * Resumes the transcript `live` wrote, as a new process does: once `live` has ended, through a manager of
+		 * its own opened from the stored file (`createAgentSession` takes one manager per session, and a session's
+		 * commit point serves only its own).
+		 */
+		async function resume(transcript: StoredTranscript, live: AgentSession): Promise<SessionManager> {
+			const file = transcript.sessionManager.getSessionFile();
+			if (!file) throw new Error("the live session stored no transcript");
+			await live.dispose();
+			return SessionManager.open(file, "/sessions", transcript.storage, { suppressBreadcrumb: true });
+		}
+
+		/** Transcript of a process that sent its first turn with `toolNames` active, opened for a resume. */
 		async function liveTranscript(
 			toolNames = ["read", "bash"],
 			operatorPromptDigest?: string,
@@ -236,7 +263,8 @@ describe("prefix-bound tool roster changes", () => {
 			replyEntryId: string;
 			systemPrompt: string[];
 		}> {
-			const sessionManager = SessionManager.inMemory();
+			const transcript = storedTranscript();
+			const { sessionManager } = transcript;
 			const live = newSession(createPrefixBindingModel(), { sessionManager, operatorPromptDigest });
 			sessions.push(live.session);
 			await live.session.setActiveToolPresentation(toolNames, []);
@@ -245,7 +273,11 @@ describe("prefix-bound tool roster changes", () => {
 				.getEntries()
 				.findLast(entry => entry.type === "message" && entry.message.role === "assistant");
 			if (!reply) throw new Error("live turn persisted no reply");
-			return { sessionManager, replyEntryId: reply.id, systemPrompt: live.systemPrompts[0]! };
+			return {
+				sessionManager: await resume(transcript, live.session),
+				replyEntryId: reply.id,
+				systemPrompt: live.systemPrompts[0]!,
+			};
 		}
 
 		it("sends the first request with the prompt the transcript was sent with when a tool registers late", async () => {
@@ -355,14 +387,16 @@ describe("prefix-bound tool roster changes", () => {
 		});
 
 		it("keeps the transcript's prompt when a late tool was frozen out mid-conversation", async () => {
-			const sessionManager = SessionManager.inMemory();
-			const live = newSession(createPrefixBindingModel(), { sessionManager });
+			const transcript = storedTranscript();
+			const live = newSession(createPrefixBindingModel(), { sessionManager: transcript.sessionManager });
 			sessions.push(live.session);
 			await live.session.setActiveToolPresentation(["read"], []);
 			await live.session.prompt("first");
 			await live.session.setActiveToolPresentation(["read", "bash"], []);
 			await live.session.prompt("second");
-			const resumed = newSession(createPrefixBindingModel(), { sessionManager });
+			const resumed = newSession(createPrefixBindingModel(), {
+				sessionManager: await resume(transcript, live.session),
+			});
 			sessions.push(resumed.session);
 			await resumed.session.setActiveToolPresentation(["read"], []);
 			await resumed.session.setActiveToolPresentation(["read", "bash"], []);
@@ -391,8 +425,8 @@ describe("prefix-bound tool roster changes", () => {
 		])(
 			"keeps the transcript's prompt when a call captured a newer prompt but $path",
 			async ({ stopBeforeDispatch }) => {
-				const sessionManager = SessionManager.inMemory();
-				const live = newSession(createPrefixBindingModel(), { sessionManager });
+				const transcript = storedTranscript();
+				const live = newSession(createPrefixBindingModel(), { sessionManager: transcript.sessionManager });
 				sessions.push(live.session);
 				await live.session.setActiveToolPresentation(["read"], []);
 				await live.session.prompt("first");
@@ -401,7 +435,9 @@ describe("prefix-bound tool roster changes", () => {
 				await live.session.refreshBaseSystemPrompt();
 				stopBeforeDispatch(live.session);
 				await live.session.prompt("second").catch(() => undefined);
-				const resumed = newSession(createPrefixBindingModel(), { sessionManager });
+				const resumed = newSession(createPrefixBindingModel(), {
+					sessionManager: await resume(transcript, live.session),
+				});
 				sessions.push(resumed.session);
 				await resumed.session.setActiveToolPresentation(["read"], []);
 				await resumed.session.setActiveToolPresentation(["read", "bash"], []);

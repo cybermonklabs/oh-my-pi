@@ -57,12 +57,14 @@ import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionEvent } from "../session/agent-session-events";
 import type { AgentViewToolSchema } from "../session/agent-session-handle";
 import type { SessionFinalUsage } from "../session/agent-session-types";
+import type { SessionSend } from "../session/provider-send";
 import {
 	isHiddenUserCompanion,
 	isUserAuthoredQueuedMessage,
 	toRestoredQueuedMessage,
 } from "../session/queued-messages";
 import type { SessionEntry } from "../session/session-entries";
+import { StaleRequestError } from "../session/session-request-census";
 import { serveSubagentParentInputs } from "../task/persisted-revive";
 import { sessionApprovalGrantKeys } from "../tools/approval-cache";
 import { isRpcProxy, type RpcServe } from "./rpc";
@@ -228,6 +230,12 @@ export class SessionPublisher {
 	#entriesRevision = 0;
 	#scheduled = false;
 	#closed = false;
+	/**
+	 * Side requests main's mirror opened here, by id (`sideRequestComplete`): every attempt of one id sends with the
+	 * one ticket its first attempt took. An entry goes when main releases it, when a send with it is refused as stale,
+	 * or when the publisher closes.
+	 */
+	readonly sideRequests = new Map<number, SessionSend>();
 	readonly #gate: QueuedMessageGate;
 	readonly #unsubscribe: () => void;
 	readonly #unsubscribeRunState: () => void;
@@ -325,6 +333,7 @@ export class SessionPublisher {
 		if (this.#closed) return;
 		this.flush();
 		this.#closed = true;
+		this.sideRequests.clear();
 		if (this.session.agent.queuedMessageGate === this.#gate) this.session.agent.queuedMessageGate = undefined;
 		this.#unsubscribe();
 		this.#unsubscribeRunState();
@@ -533,10 +542,13 @@ export class SessionPublisher {
 		const followUp = session.agent.peekFollowUpQueue().filter(isUserAuthoredQueuedMessage);
 		return {
 			providerSessionId: session.sessionId,
-			sessionName: manager.getSessionName(),
+			// The journal and the selection this session publishes, never a transition's provisional ones: while a
+			// transition holds the conversation, main's view keeps the leaf, the name and the effort of the
+			// conversation its readers are given, and the transition's publish sends them with its messages.
+			sessionName: session.publishedSessionName,
 			seanceSourceArtifactsDir: manager.getSeanceSourceArtifactsDir(),
-			leafId: manager.getLeafId(),
-			agentEffort: session.agent.state.thinkingLevel,
+			leafId: session.publishedLeafId,
+			agentEffort: session.publishedSelection.effort,
 			tools,
 			toolNames: previous && reuse("toolNames") ? previous.toolNames : [...sources.toolNames],
 			builtInTools:
@@ -703,6 +715,37 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 	enableIdleMaintenance: (publisher, options) => publisher.session.enableIdleMaintenance(options),
 	refreshIdleMaintenance: publisher => publisher.session.refreshIdleMaintenance(),
 	subagentParentInputs: (publisher, id, descriptors) => serveSubagentParentInputs(publisher.session, id, descriptors),
+	sideRequestComplete: async (publisher, id, path, model, context, options) => {
+		const session = publisher.session;
+		let request = publisher.sideRequests.get(id);
+		try {
+			// One ticket for every attempt of one rewrite: a stale refusal ends its retries, as it does on main.
+			if (!request) {
+				request = session.requestSend(path);
+				publisher.sideRequests.set(id, request);
+			}
+			const local = localModel(session, model);
+			const reply = await request.completeImpl(local, context, {
+				...options,
+				apiKey: session.modelRegistry.resolver(local, session.sessionId),
+				sessionId: session.sessionId,
+			});
+			const refused = request.refusal();
+			if (refused) {
+				publisher.sideRequests.delete(id);
+				return { refused: refused.message };
+			}
+			return { reply: toWireData(reply) };
+		} catch (error) {
+			const refused = request?.refusal() ?? (error instanceof StaleRequestError ? error : undefined);
+			if (!refused) throw error;
+			publisher.sideRequests.delete(id);
+			return { refused: refused.message };
+		}
+	},
+	releaseSideRequest: (publisher, id) => {
+		publisher.sideRequests.delete(id);
+	},
 };
 
 async function settle<T>(publisher: SessionPublisher, pending: Promise<T>): Promise<T> {

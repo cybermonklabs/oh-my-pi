@@ -1289,7 +1289,16 @@ describe("c-agents: every agent the router serves, and a stopped session", () =>
 		expect(run.requests).toEqual(["turn-return-b", "turn-return-b", "turn-return-a"]);
 	});
 
-	it.each(["aborted", "capped", "requested model changed", "moved to a new session", "disposed"] as const)(
+	// "selected another thinking level" moves the selection (`SessionCommitPoint.selectionGeneration`) and leaves the
+	// requested model as it is: the return decided before it is read again against the selection it was decided for.
+	it.each([
+		"aborted",
+		"capped",
+		"requested model changed",
+		"selected another thinking level",
+		"moved to a new session",
+		"disposed",
+	] as const)(
 		"a session %s while the return's readiness check reads the requested model's key starts no continuation and sends the requested model nothing",
 		async condition => {
 			const start = Date.now();
@@ -1330,9 +1339,11 @@ describe("c-agents: every agent the router serves, and a stopped session", () =>
 						? gate.reach()
 						: condition === "requested model changed"
 							? live.setModel(rows.sol)
-							: condition === "moved to a new session"
-								? live.newSession()
-								: live.dispose();
+							: condition === "selected another thinking level"
+								? live.setThinkingLevel(Effort.High)
+								: condition === "moved to a new session"
+									? live.newSession()
+									: live.dispose();
 			release.resolve();
 			await applied;
 			await settle(prompt);

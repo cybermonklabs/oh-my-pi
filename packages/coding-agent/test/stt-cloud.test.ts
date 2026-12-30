@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import * as transcription from "@oh-my-pi/pi-ai/transcription";
 import type { TranscriptionResult } from "@oh-my-pi/pi-ai/transcription";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -6,10 +7,15 @@ import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as asrClient from "@oh-my-pi/pi-coding-agent/stt/asr-client";
 import * as downloader from "@oh-my-pi/pi-coding-agent/stt/downloader";
+import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import { STTController } from "@oh-my-pi/pi-coding-agent/stt/stt-controller";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 
 import { cfgSttLanguage, cfgSttSubmitTrigger } from "@oh-my-pi/pi-coding-agent/stt/settings";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 const ZERO_USAGE = {
 	input: 0,
@@ -66,7 +72,7 @@ describe("STTController cloud transcription", () => {
 
 	it("buffers microphone PCM into a valid mono 16-bit WAV and commits the cloud transcript", async () => {
 		const model = getBundledModel("openai", "whisper-1");
-		settings.setModelRole("dictation", "openai/whisper-1");
+		settings.setModelRole(selectionWriter, "dictation", "openai/whisper-1");
 		cfgSttLanguage.set(settings, "en");
 		const registry = registryFor(model);
 		const transcribe = vi.spyOn(transcription, "transcribeAudio").mockResolvedValue({
@@ -126,6 +132,80 @@ describe("STTController cloud transcription", () => {
 		expect(options.showStatus).toHaveBeenCalledWith("Transcribing...");
 	});
 
+	// The dictation's request is a model call through the send point: it waits out `/pause` like the side streams, and
+	// reaches the wire only after the resume.
+	// The send point puts dictation under the session tree's gates: a session at its cost cap sends no transcription.
+	it.each([
+		{ spent: 0, sent: 1 },
+		{ spent: 2, sent: 0 },
+	])("sends the cloud transcription only under the session's cost cap (spent $spent)", async ({ spent, sent }) => {
+		const model = getBundledModel("openai", "whisper-1");
+		settings.setModelRole(selectionWriter, "dictation", "openai/whisper-1");
+		const posted: string[] = [];
+		vi.spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request) => {
+			posted.push(input instanceof Request ? input.url : String(input));
+			return Response.json({ text: "budget transcript" });
+		}) as unknown as typeof fetch);
+		const gate = new CostGate(Settings.isolated({ "session.maxCost": 1 }), spent, () => {});
+		let onAudio: ((error: Error | null, samples: Float32Array) => void) | undefined;
+		controller = new STTController(
+			callback => {
+				onAudio = callback;
+				return { stop: vi.fn() };
+			},
+			{ settings, registry: registryFor(model), getSessionId: () => "session-1", getCostGate: () => gate },
+		);
+		const editor = makeEditor();
+		const options = makeOptions();
+
+		await controller.toggle(editor, options);
+		onAudio?.(null, new Float32Array([0, 0.5]));
+		await controller.toggle(editor, options);
+
+		expect({ refused: gate.check() !== undefined, sent: posted.length }).toEqual({ refused: spent > 1, sent });
+		if (sent === 0) expect(options.showWarning).toHaveBeenCalledWith(expect.stringContaining("Cost cap reached"));
+	});
+
+	it("holds the cloud transcription request while /pause is engaged, and sends it on resume", async () => {
+		const model = getBundledModel("openai", "whisper-1");
+		settings.setModelRole(selectionWriter, "dictation", "openai/whisper-1");
+		const sent: boolean[] = [];
+		vi.spyOn(globalThis, "fetch").mockImplementation((async () => {
+			sent.push(agentPauseGate.paused);
+			return Response.json({ text: "paused transcript" });
+		}) as unknown as typeof fetch);
+		let onAudio: ((error: Error | null, samples: Float32Array) => void) | undefined;
+		controller = new STTController(
+			callback => {
+				onAudio = callback;
+				return { stop: vi.fn() };
+			},
+			{ settings, registry: registryFor(model), getSessionId: () => "session-1" },
+		);
+		const editor = makeEditor();
+		const options = makeOptions();
+
+		await controller.toggle(editor, options);
+		onAudio?.(null, new Float32Array([0, 0.5]));
+		agentPauseGate.pause();
+		try {
+			const stopped = controller.toggle(editor, options);
+			for (let turn = 0; turn < 50 && sent.length === 0; turn++) {
+				const { promise, resolve } = Promise.withResolvers<void>();
+				setImmediate(resolve);
+				await promise;
+			}
+			const sentWhilePaused = [...sent];
+			agentPauseGate.resume();
+			await stopped;
+
+			expect({ sentWhilePaused, sent }).toEqual({ sentWhilePaused: [], sent: [false] });
+			expect(editor.commitVolatileText).toHaveBeenCalledWith("paused transcript");
+		} finally {
+			agentPauseGate.resume();
+		}
+	});
+
 	it.each([
 		{ manualSubmit: true, submissions: 0, deletions: 0 },
 		{ manualSubmit: undefined, submissions: 1, deletions: 1 },
@@ -133,7 +213,7 @@ describe("STTController cloud transcription", () => {
 		"honors the capture submit policy for cloud dictation (manualSubmit=$manualSubmit)",
 		async ({ manualSubmit, submissions, deletions }) => {
 			const model = getBundledModel("openai", "whisper-1");
-			settings.setModelRole("dictation", "openai/whisper-1");
+			settings.setModelRole(selectionWriter, "dictation", "openai/whisper-1");
 			cfgSttSubmitTrigger.set(settings, "say-submit");
 			vi.spyOn(transcription, "transcribeAudio").mockResolvedValue({
 				text: "please review this submit.",
@@ -154,7 +234,7 @@ describe("STTController cloud transcription", () => {
 
 	it("aborts an in-flight cloud request when the controller is disposed", async () => {
 		const model = getBundledModel("openai", "whisper-1");
-		settings.setModelRole("dictation", "openai/whisper-1");
+		settings.setModelRole(selectionWriter, "dictation", "openai/whisper-1");
 		const registry = registryFor(model);
 		let requestSignal: AbortSignal | undefined;
 		const pending = Promise.withResolvers<TranscriptionResult>();
@@ -187,7 +267,7 @@ describe("STTController cloud transcription", () => {
 
 	it("keeps the mic off after a hold that begins and ends while the previous clip is transcribing", async () => {
 		const model = getBundledModel("openai", "whisper-1");
-		settings.setModelRole("dictation", "openai/whisper-1");
+		settings.setModelRole(selectionWriter, "dictation", "openai/whisper-1");
 		const transcribed = Promise.withResolvers<TranscriptionResult>();
 		vi.spyOn(transcription, "transcribeAudio").mockReturnValue(transcribed.promise);
 		const capture = vi.fn(() => ({ stop: vi.fn() }));
@@ -208,7 +288,7 @@ describe("STTController cloud transcription", () => {
 
 	it("keeps local-inference models on the streaming worker path", async () => {
 		const model = getBundledModel("local", "whisper-base");
-		settings.setModelRole("dictation", "local/whisper-base");
+		settings.setModelRole(selectionWriter, "dictation", "local/whisper-base");
 		const registry = registryFor(model);
 		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(true);
 		vi.spyOn(downloader, "downloadSttModel").mockResolvedValue(undefined);

@@ -30,6 +30,10 @@ import {
 	cfgProvidersWebSearchTimeoutSeconds,
 	cfgRetryFallbackChains,
 } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 const openAuthStorages: AuthStorage[] = [];
 
@@ -170,7 +174,7 @@ describe("executeSearch abort propagation", () => {
 		const primary = providers[0];
 		if (!primary) throw new Error("Provider chain must contain a primary candidate");
 		const config = await Settings.init({ inMemory: true });
-		config.setModelRole("web", `web/${primary.id}`);
+		config.setModelRole(selectionWriter, "web", `web/${primary.id}`);
 		cfgRetryFallbackChains.set(config, { web: providers.slice(1).map(candidate => `web/${candidate.id}`) });
 		const authStorage = createInMemoryAuthStorage();
 		openAuthStorages.push(authStorage);
@@ -195,7 +199,7 @@ describe("executeSearch abort propagation", () => {
 			}),
 		]);
 		const config = await Settings.init({ inMemory: true });
-		config.setModelRole("web", "web/brave");
+		config.setModelRole(selectionWriter, "web", "web/brave");
 		cfgRetryFallbackChains.set(config, { web: [] });
 		cfgProvidersWebSearchTimeoutSeconds.set(config, 180);
 
@@ -217,7 +221,7 @@ describe("executeSearch abort propagation", () => {
 			}),
 		]);
 		const config = await Settings.init({ inMemory: true });
-		config.setModelRole("web", "web/brave");
+		config.setModelRole(selectionWriter, "web", "web/brave");
 		cfgRetryFallbackChains.set(config, { web: [] });
 		cfgProvidersWebSearchTimeoutSeconds.set(config, 600);
 
@@ -238,7 +242,7 @@ describe("executeSearch abort propagation", () => {
 			}),
 		]);
 		const config = await Settings.init({ inMemory: true });
-		config.setModelRole("web", "web/brave");
+		config.setModelRole(selectionWriter, "web", "web/brave");
 		cfgRetryFallbackChains.set(config, { web: [] });
 		cfgProvidersWebSearchTimeoutSeconds.set(config, 0);
 

@@ -369,6 +369,74 @@ describe("prompt and triggered custom message run admission", () => {
 		}
 	}
 
+	// If this regresses, a context promotion decided before a person's choice publishes after it: the promotion read
+	// its target's credential before it read the selection revision.
+	for (const intervenes of [false, true]) {
+		it(`context promotion uses the selection from before its credential read (intervening choice=${intervenes})`, async () => {
+			using dir = TempDir.createSync("@promotion-revision-");
+			await Bun.write(dir.join("models.yml"), threeModelsYml());
+			const sessionFile = await seedWindowExhaustedSession(dir);
+			const promptText = "Continue the task on the selected large window.";
+			const promotedId = "claude-haiku-5-5";
+			const selectedId = "claude-sonnet-4-6";
+			const expected = intervenes ? selectedId : promotedId;
+			let requested: string | undefined;
+			const { requests } = await runSession(
+				dir,
+				sessionFile,
+				async live => {
+					const registry = live.modelRegistry;
+					const selected = registry.find("anthropic", selectedId);
+					if (!selected) throw new Error("Expected the fixture Sonnet route");
+					const readKey = registry.getApiKey.bind(registry);
+					const entered = Promise.withResolvers<void>();
+					const release = Promise.withResolvers<void>();
+					let held = false;
+					const hold = vi.spyOn(registry, "getApiKey").mockImplementation(async (model, ...args) => {
+						if (model.id === promotedId && !held) {
+							held = true;
+							entered.resolve();
+							await release.promise;
+						}
+						return readKey(model, ...args);
+					});
+					const running = live.prompt(promptText);
+					try {
+						await Promise.race([
+							entered.promise,
+							running.then(() => {
+								throw new Error("promotion did not read its credential");
+							}),
+						]);
+						if (intervenes) expect(await live.setModel(selected)).toEqual({ switched: true });
+						release.resolve();
+						await running;
+						await live.waitForIdle();
+						requested = live.requestedModel?.id;
+					} finally {
+						release.resolve();
+						await running.catch(() => {});
+						hold.mockRestore();
+					}
+				},
+				{
+					model: ["anthropic", "claude-opus-5-5"],
+					extensions: [],
+					settings: { "retry.enabled": false, "compaction.enabled": false, "contextPromotion.enabled": true },
+				},
+			);
+			const entries = await loadEntriesFromFile(sessionFile);
+			const state = {
+				requested,
+				sent: requests
+					.filter(request => JSON.stringify(request.messages).includes(promptText))
+					.map(request => (request as MessagesRequest & { model?: string }).model),
+				saved: entries.filter(entry => entry.type === "model_change").at(-1)?.model,
+			};
+			expect(state).toEqual({ requested: expected, sent: [expected], saved: `anthropic/${expected}` });
+		}, 60_000);
+	}
+
 	it("refuses a prompt run when before_agent_start switches from a healthy account to one in reserve under fail-closed", async () => {
 		using dir = TempDir.createSync("@pi-prompt-admission-healthy-to-reserve-");
 		await Bun.write(dir.join("models.yml"), twoAnthropicModelsYml());
@@ -1661,6 +1729,30 @@ describe("prompt and triggered custom message run admission", () => {
 		expect(copiesIn(requests[0]?.system, `${GUIDE} preparation=1`)).toBe(0);
 	}, 60_000);
 
+	// If this regresses, a run that outlives its session's dispose (past the drain deadline) keeps sending: a model call
+	// made after the session left its agent took a ticket from the request builder of a session that is gone.
+	it("sends no request for a model call its agent makes after the session finished disposing", async () => {
+		using dir = TempDir.createSync("@pi-prompt-admission-after-dispose-");
+		await Bun.write(dir.join("models.yml"), twoAnthropicModelsYml());
+		const { requests } = await runSession(
+			dir,
+			undefined,
+			async session => {
+				await session.dispose();
+				await session.agent
+					.prompt({ role: "user", content: "A call after the session left its agent.", timestamp: Date.now() })
+					.catch(() => {});
+			},
+			{
+				model: ["anthropic", "claude-opus-5-5"],
+				extensions: [],
+				settings: { "retry.enabled": false, "compaction.enabled": false },
+			},
+		);
+
+		expect(requests).toHaveLength(0);
+	}, 60_000);
+
 	it("sends a prompt admitted before the session begins disposing on the model its compaction check promoted it to, when the dispose comes during that check", async () => {
 		using dir = TempDir.createSync("@pi-prompt-admission-dispose-during-promotion-");
 		await Bun.write(dir.join("models.yml"), promotingModelsYml());
@@ -1736,7 +1828,8 @@ describe("prompt and triggered custom message run admission", () => {
 				await session.setModel(sonnet);
 				releaseTurn1.resolve();
 				await first;
-				const serveSpy = vi.spyOn(SessionTools.prototype, "syncAfterModelChange").mockImplementation(async () => {
+				// Serving the picked model prepares its request surface before the route's commit (design section 3b).
+				const serveSpy = vi.spyOn(SessionTools.prototype, "prepareRequestSurface").mockImplementation(async () => {
 					serveFailures++;
 					throw new Error("The requested model's view failed to rebuild.");
 				});

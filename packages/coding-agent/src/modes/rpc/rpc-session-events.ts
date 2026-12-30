@@ -99,6 +99,8 @@ export class RpcSessionEventForwarder {
 	}
 
 	forward(event: AgentSessionEvent): void {
+		// A route report is the session's own: it is no frame of the wire.
+		if (event.type === "route_report") return;
 		const frame = this.#stamp(event);
 		if (this.#filter && !this.#filter.has(frame.type)) return;
 		if (frame.type === "message_update" && this.#messageUpdates === "delta") {
@@ -112,7 +114,7 @@ export class RpcSessionEventForwarder {
 		this.#output(frame);
 	}
 
-	#stamp(event: AgentSessionEvent): RpcAgentSessionEventFrame {
+	#stamp(event: Exclude<AgentSessionEvent, { type: "route_report" }>): RpcAgentSessionEventFrame {
 		switch (event.type) {
 			case "message_start": {
 				const messageId = this.#mintMessageId();

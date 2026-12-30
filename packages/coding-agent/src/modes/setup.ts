@@ -31,8 +31,18 @@ export { ALL_SCENES, CURRENT_SETUP_VERSION, setupWizardAllowed };
 export type { SetupScene, SetupSceneHost } from "@oh-my-pi/pi-tui/setup/scenes/types";
 export { runStartupSplash } from "@oh-my-pi/pi-tui/setup/startup-splash";
 
+type SetupContext = Pick<
+	InteractiveModeContext,
+	"ui" | "statusLine" | "settings" | "openInBrowser" | "playWelcomeIntro" | "showError"
+> & {
+	session: Pick<
+		InteractiveModeContext["session"],
+		"select" | "model" | "requestedModel" | "modelRegistry" | "effectiveServiceTier" | "refreshScopedModels"
+	>;
+};
+
 /** Bind application preferences and runtime effects to the setup presentation. */
-export function createSetupHost(ctx: InteractiveModeContext): SetupHost {
+export function createSetupHost(ctx: SetupContext): SetupHost {
 	const modelSource = createModelBrowserSource(ctx.settings, model => ctx.session.effectiveServiceTier(model));
 	return {
 		ui: ctx.ui,
@@ -67,8 +77,15 @@ export function createSetupHost(ctx: InteractiveModeContext): SetupHost {
 		refreshModels: () => ctx.session.modelRegistry.refresh("online-if-uncached"),
 		selectModel: async (model, selector) => {
 			const projectScope = cfgModelRoleStorage.get(ctx.settings) === "project";
-			await ctx.session.setModel(model, "default", { selector, persist: !projectScope });
-			if (projectScope) ctx.settings.setProjectModelRole("default", selector);
+			const outcome = await ctx.session.select({
+				model,
+				roles: [{ role: "default", value: selector, scope: projectScope ? "project" : "global" }],
+				record: "derive",
+			});
+			if (outcome.kind === "failed") throw outcome.error;
+			if (outcome.kind === "committed" && outcome.failuresAfterCommit.length > 0) {
+				throw outcome.failuresAfterCommit[0];
+			}
 			await ctx.settings.flush();
 		},
 		refreshProvider: async provider => {

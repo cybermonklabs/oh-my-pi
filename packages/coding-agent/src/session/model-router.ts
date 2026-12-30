@@ -65,7 +65,7 @@ import type { AgentRouteStop, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Effort, Model } from "@oh-my-pi/pi-ai";
 import { calculateRateLimitBackoffMs, parseRateLimitReason } from "@oh-my-pi/pi-ai";
 import { modelSupportsEffortCeiling } from "@oh-my-pi/pi-tui/thinking";
-import { type ModelRegistry, probeModelApiKey } from "../config/model-registry";
+import { type ModelRegistry, probeModelApiKey, type SelectorCooldownRecord } from "../config/model-registry";
 import { formatModelStringWithRouting, servingRouteKey } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { cfgRetry } from "./settings";
@@ -237,6 +237,8 @@ export class ModelRouter {
 	readonly #settings: Settings;
 	readonly #sessionId: () => string | undefined;
 	readonly #onRecord: ((cooldown: RecordedCooldown) => void) | undefined;
+	readonly #recorded: (() => Iterable<SelectorCooldownRecord>) | undefined;
+	readonly #loadMissing: ((error: unknown) => Promise<boolean>) | undefined;
 
 	constructor(deps: {
 		registry: ModelRegistry;
@@ -245,11 +247,24 @@ export class ModelRouter {
 		sessionId?: () => string | undefined;
 		/** Hears each cooldown {@link recordFailure} records (the session writes it to its transcript). */
 		onRecord?: (cooldown: RecordedCooldown) => void;
+		/**
+		 * The cooldowns the asking session's own transcript records: each choice reads them beside the registry's, so
+		 * they hold that session's routes before the registry shares them (a session switch shares the target's only
+		 * at its commit).
+		 */
+		recorded?: () => Iterable<SelectorCooldownRecord>;
+		/**
+		 * Loads what a host test of a candidate read and the session has not loaded yet (the history before a
+		 * compaction's cut): true once it did, so {@link choose} asks again; false leaves the error to the asker.
+		 */
+		loadMissing?: (error: unknown) => Promise<boolean>;
 	}) {
 		this.#registry = deps.registry;
 		this.#settings = deps.settings;
 		this.#sessionId = deps.sessionId ?? (() => undefined);
 		this.#onRecord = deps.onRecord;
+		this.#recorded = deps.recorded;
+		this.#loadMissing = deps.loadMissing;
 	}
 
 	/**
@@ -304,24 +319,25 @@ export class ModelRouter {
 
 	/**
 	 * The running cooldown of `model` (and of `spelling`, a chain entry that names it) that holds every request to
-	 * it: the later of the registry's deadline for any of its keys. With `walk`, a walk-only record of a key
-	 * counts too: what a choice reads for a candidate it walks to ({@link cooldownOf}). A record of a transient
-	 * failure holds only the serving route it came from, so each key is read against the route a request would
-	 * leave from — `serving` when a resolver moves the model off its own row, else the model's own route
-	 * (`servingRouteKey`: the API too) — and holds no request of the same name on another API. `serving`'s own
-	 * selector is read too: a resolver may adopt the candidate as another model, whose record the send guard
-	 * reads before the request leaves, so a choice that skipped it would select a route that cannot send.
-	 * Undefined while none runs.
+	 * it: the later of the registry's deadline for any of its keys, or of the asking session's own records
+	 * (`recorded`). With `walk`, a walk-only record of a key counts too: what a choice reads for a candidate it walks
+	 * to ({@link cooldownOf}). A record of a transient failure holds only the serving route it came from, so each key
+	 * is read against the route a request would leave from — `serving` when a resolver moves the model off its own
+	 * row, else the model's own route (`servingRouteKey`: the API too) — and holds no request of the same name on
+	 * another API. `serving`'s own selector is read too: a resolver may adopt the candidate as another model, whose
+	 * record the send guard reads before the request leaves, so a choice that skipped it would select a route that
+	 * cannot send. Undefined while none runs.
 	 */
 	cooldown(model: Model, spelling?: string, walk = false, serving?: Model): CoolingRoute | undefined {
 		const route = formatModelStringWithRouting(model);
 		const servingKey = servingRouteKey(serving ?? model);
+		const recorded = this.#recorded && [...this.#recorded()];
 		const keys = new Set([route]);
 		if (spelling !== undefined) keys.add(spelling);
 		if (serving !== undefined) keys.add(formatModelStringWithRouting(serving));
 		let cooling: CoolingRoute | undefined;
 		for (const key of keys) {
-			const suppression = this.#registry.selectorSuppression(key, servingKey);
+			const suppression = this.#registry.selectorSuppression(key, servingKey, recorded);
 			if (!suppression || (suppression.walkOnly && !walk)) continue;
 			if (!cooling || suppression.untilMs > cooling.untilMs) {
 				cooling = { route, untilMs: suppression.untilMs, cause: suppression.cause };
@@ -380,8 +396,23 @@ export class ModelRouter {
 			: { kind: "blocked", cooling: soonest };
 	}
 
-	/** The one answer for `request`: see the module's doc comment. */
+	/**
+	 * The one answer for `request`: see the module's doc comment. A host test that reads what the session has not
+	 * loaded yet (a fit check of a model that stands before the newest compaction's cut reads the history before it)
+	 * waits for the session to load it (`loadMissing`), and the choice starts again; no route is chosen on a test that
+	 * could not read.
+	 */
 	async choose<T extends RouteCandidate>(request: RouteRequest<T>): Promise<RouteAnswer<T>> {
+		for (;;) {
+			try {
+				return await this.#chooseOnce(request);
+			} catch (error) {
+				if (!(await this.#loadMissing?.(error))) throw error;
+			}
+		}
+	}
+
+	async #chooseOnce<T extends RouteCandidate>(request: RouteRequest<T>): Promise<RouteAnswer<T>> {
 		const { signal } = request;
 		let soonest: CoolingRoute | undefined;
 		// Why the first candidate passed over did not serve: a route change names it as its reason.

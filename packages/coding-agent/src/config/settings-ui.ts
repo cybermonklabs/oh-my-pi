@@ -4,6 +4,7 @@ import { SETTING_TABS, type SettingsDisplayEntry, type SettingsHost } from "@oh-
 import { isSettingsInitialized, Settings, settings } from "./settings";
 import { orderedSettings } from "./all-settings";
 import { type AnySetting, lookup } from "./registry";
+import { isSelectionSetting } from "./selection-settings";
 
 import { cfgPlanAutosave, cfgPlanEnabled } from "../plan-mode/settings";
 import {
@@ -58,7 +59,7 @@ function envNote(setting: AnySetting): string {
  * edits the value of the settings layers, never an environment-supplied one (so an env credential
  * is never pre-filled or written to config); descriptions note an active environment variable.
  */
-export function createSettingsHost(): SettingsHost {
+export function createSettingsHost(selectSetting?: (id: string, value: unknown) => void): SettingsHost {
 	const entries: SettingsDisplayEntry[] = [];
 	for (const tab of SETTING_TABS) {
 		for (const setting of orderedSettings()) {
@@ -84,8 +85,24 @@ export function createSettingsHost(): SettingsHost {
 	return {
 		entries,
 		get: path => lookup(path)?.layered(settings),
-		set: (path, value) => resolve(path).set(settings, value),
-		unset: path => resolve(path).unset(settings),
+		set: (path, value) => {
+			const setting = resolve(path);
+			if (isSelectionSetting(setting)) {
+				if (!selectSetting) throw new Error(`Cannot change selection setting ${setting.id} without a session`);
+				selectSetting(setting.id, value);
+			} else {
+				setting.set(settings, value);
+			}
+		},
+		unset: path => {
+			const setting = resolve(path);
+			if (isSelectionSetting(setting)) {
+				if (!selectSetting) throw new Error(`Cannot change selection setting ${setting.id} without a session`);
+				selectSetting(setting.id, undefined);
+			} else {
+				setting.unset(settings);
+			}
+		},
 		normalizeProviderLimits: normalizeProviderMaxInFlightRequests,
 		validateProviderLimits: validateProviderMaxInFlightRequests,
 	};

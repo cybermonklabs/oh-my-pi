@@ -32,6 +32,7 @@ import {
 } from "../../capability";
 import { getActiveRules, onActiveRulesChange, type Rule, setActiveRules } from "../../capability/rule";
 import { type AnySetting, bindEffects, effectsSettings, lookup as lookupSetting } from "../../config/registry";
+import { mintMirrorWriter } from "../../config/selection-settings";
 import {
 	isSettingsInitialized,
 	Settings,
@@ -172,29 +173,33 @@ function settingById(id: string): AnySetting {
 	return setting;
 }
 
-/** Replays a worker mirror's write on its main instance. */
+/**
+ * Replays a worker mirror's write on its main instance. The mirror asserted the write's writer before it forwarded
+ * the write, so the replay writes any setting, a selection setting included, with the settings mirror's writer.
+ */
 function replayWrite(target: Settings, write: SettingsMirrorWrite): void {
+	const writer = mintMirrorWriter();
 	switch (write.op) {
 		case "writeValue":
-			return target.writeValue(settingById(write.id), write.value, write.layer);
+			return target.writeValue(writer, settingById(write.id), write.value, write.layer);
 		case "unsetGlobalValue":
-			return target.unsetGlobalValue(settingById(write.id));
+			return target.unsetGlobalValue(writer, settingById(write.id));
 		case "writeEntry":
-			return target.writeEntry(settingById(write.id), write.key, write.value);
+			return target.writeEntry(writer, settingById(write.id), write.key, write.value);
 		case "writeMember":
-			return target.writeMember(settingById(write.id), write.item, { member: write.member });
+			return target.writeMember(writer, settingById(write.id), write.item, { member: write.member });
 		case "pinDefaultValue":
-			return target.pinDefaultValue(settingById(write.id));
+			return target.pinDefaultValue(writer, settingById(write.id));
 		case "clearOverrideValue":
-			return target.clearOverrideValue(settingById(write.id));
+			return target.clearOverrideValue(writer, settingById(write.id));
 		case "setModelRole":
-			return target.setModelRole(write.role, write.modelId);
+			return target.setModelRole(writer, write.role, write.modelId);
 		case "setProjectModelRole":
-			return target.setProjectModelRole(write.role, write.modelId);
+			return target.setProjectModelRole(writer, write.role, write.modelId);
 		case "clearProjectModelRole":
-			return target.clearProjectModelRole(write.role);
+			return target.clearProjectModelRole(writer, write.role);
 		case "overrideModelRoles":
-			return target.overrideModelRoles(write.roles);
+			return target.overrideModelRoles(writer, write.roles);
 	}
 }
 

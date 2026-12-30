@@ -26,7 +26,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { logger, parseFlag } from "@oh-my-pi/pi-utils";
 import type { AnyUiMetadata, SubmenuOption, UiBase } from "@oh-my-pi/pi-tui/overlays/settings-defs";
-import type { SettingProvenance, Settings } from "./settings";
+import type { IsolatedSettings, SettingProvenance, Settings } from "./settings";
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Definitions
@@ -791,13 +791,15 @@ export class Setting<T, Id extends string = string> extends Derived<T> {
 	}
 
 	/**
-	 * Persists `value` to the global config; `undefined` removes the key ({@link unset}).
+	 * Persists `value` to the global config; `undefined` removes the key ({@link unset}). A
+	 * {@link SelectionSetting} is written through {@link SelectionSetting.write} instead.
 	 *
 	 * @throws Error when the value does not fit the definition (see {@link assertWritable}).
 	 */
+	set(this: OrdinaryWriteTarget, scope: ScopeLike, value: T): void;
 	set(scope: ScopeLike, value: T): void {
 		if (value === undefined) settingsOf(scope).unsetGlobalValue(this);
-		else settingsOf(scope).writeValue(this, this.#normalize(value), "global");
+		else settingsOf(scope).writeValue(this, this.normalized(value), "global");
 	}
 
 	/**
@@ -805,15 +807,17 @@ export class Setting<T, Id extends string = string> extends Derived<T> {
 	 *
 	 * @throws Error when the value does not fit the definition (see {@link assertWritable}).
 	 */
+	override(this: OrdinaryWriteTarget, scope: ScopeLike, value: T): void;
 	override(scope: ScopeLike, value: T): void {
 		if (value === undefined) settingsOf(scope).clearOverrideValue(this);
-		else settingsOf(scope).writeValue(this, this.#normalize(value), "override");
+		else settingsOf(scope).writeValue(this, this.normalized(value), "override");
 	}
 
 	/**
 	 * Removes the key from the persisted global config: any other layer or environment variable that
 	 * configures this setting still applies, otherwise the default.
 	 */
+	unset(this: OrdinaryWriteTarget, scope: ScopeLike): void;
 	unset(scope: ScopeLike): void {
 		settingsOf(scope).unsetGlobalValue(this);
 	}
@@ -824,8 +828,9 @@ export class Setting<T, Id extends string = string> extends Derived<T> {
 	 *
 	 * @throws Error when this is not a record setting or the entry does not fit the definition.
 	 */
+	setEntry(this: OrdinaryWriteTarget, scope: ScopeLike, key: string, value: RecordEntryOf<T> | undefined): void;
 	setEntry(scope: ScopeLike, key: string, value: RecordEntryOf<T> | undefined): void {
-		settingsOf(scope).writeEntry(this, key, value === undefined ? undefined : this.#normalizeEntry(key, value));
+		settingsOf(scope).writeEntry(this, key, value === undefined ? undefined : this.normalizedEntry(key, value));
 	}
 
 	/**
@@ -834,6 +839,7 @@ export class Setting<T, Id extends string = string> extends Derived<T> {
 	 *
 	 * @throws Error when this is not a list setting or the resulting list does not fit the definition.
 	 */
+	setMember(this: OrdinaryWriteTarget, scope: ScopeLike, item: string, options: { member: boolean }): void;
 	setMember(scope: ScopeLike, item: string, options: { member: boolean }): void {
 		settingsOf(scope).writeMember(this, item, options);
 	}
@@ -844,21 +850,24 @@ export class Setting<T, Id extends string = string> extends Derived<T> {
 	 * configures it, and dropped by a global write ({@link set}, {@link setEntry}, {@link setMember}) or
 	 * {@link unset} of this setting or when a reload or re-scope configures it (protocol-host defaults).
 	 */
+	pinDefault(this: OrdinaryWriteTarget, scope: ScopeLike): void;
 	pinDefault(scope: ScopeLike): void {
 		if (this.envValue() === undefined) settingsOf(scope).pinDefaultValue(this);
 	}
 
-	#normalize(value: T): unknown {
+	/** `value` normalized by the definition, as every write stores it. */
+	protected normalized(value: T): unknown {
 		return this.definition.normalize ? this.definition.normalize(value) : value;
 	}
 
 	/** `value` as the `key` entry of this record, normalized like a whole-record write. */
-	#normalizeEntry(key: string, value: unknown): unknown {
+	protected normalizedEntry(key: string, value: unknown): unknown {
 		const normalize = this.definition.normalize;
 		return normalize ? (normalize({ [key]: value }) as Record<string, unknown>)[key] : value;
 	}
 
 	/** Removes a runtime override, restoring the persisted/default value. */
+	clearOverride(this: OrdinaryWriteTarget, scope: ScopeLike): void;
 	clearOverride(scope: ScopeLike): void {
 		settingsOf(scope).clearOverrideValue(this);
 	}
@@ -882,6 +891,151 @@ export type RecordEntryOf<T> = T extends Readonly<Record<string, infer V>> ? V :
 export type AnySetting = Setting<unknown>;
 
 // ═══════════════════════════════════════════════════════════════════════════
+// Selection settings
+// ═══════════════════════════════════════════════════════════════════════════
+
+declare const WRITER: unique symbol;
+
+/** Who holds a {@link SelectionSettingsWriter}: each writer the INFRA-3570 design (section 5) names. */
+export type SelectionWriterHolder =
+	| "session-commit-point"
+	| "startup-overrides"
+	| "spawn-overlay"
+	| "settings-mirror"
+	| "setup-cli"
+	| "config-cli"
+	| "isolated-seed";
+
+/**
+ * The capability to write a {@link SelectionSetting}. `config/selection-settings.ts` mints it, one named function
+ * per holder. `Settings` asserts on its write path that a writer was minted, and takes the `"isolated-seed"`
+ * writer only on an instance built by `Settings.isolated()`.
+ */
+export interface SelectionSettingsWriter {
+	readonly [WRITER]: true;
+	readonly holder: SelectionWriterHolder;
+}
+
+/** Every writer {@link mintSelectionWriter} made: any other object (a cast) fails the assert in `Settings`. */
+const mintedWriters = new WeakSet<object>();
+
+/**
+ * For `config/` only: a new writer for `holder`. Code outside `config/` takes its writer from the named function
+ * of `config/selection-settings.ts` for its holder.
+ */
+export function mintSelectionWriter(holder: SelectionWriterHolder): SelectionSettingsWriter {
+	const writer = Object.freeze({ holder }) as unknown as SelectionSettingsWriter;
+	mintedWriters.add(writer);
+	return writer;
+}
+
+/** Whether `writer` came from {@link mintSelectionWriter}. */
+export function isMintedSelectionWriter(writer: unknown): writer is SelectionSettingsWriter {
+	return typeof writer === "object" && writer !== null && mintedWriters.has(writer);
+}
+
+let isolatedSeed: SelectionSettingsWriter | undefined;
+
+/** The writer the writer-less seeding forms pass; `Settings` takes it only on a `Settings.isolated()` instance. */
+export function isolatedSeedWriter(): SelectionSettingsWriter {
+	isolatedSeed ??= mintSelectionWriter("isolated-seed");
+	return isolatedSeed;
+}
+
+/** A setting the generic write entry points take: any setting but a {@link SelectionSetting}. */
+export type OrdinarySetting<T> = Setting<T> & { readonly selection?: never };
+
+/**
+ * The `this` of a handle's generic write methods: any handle but a {@link SelectionSetting}. It names no value
+ * type, so a call on a union of handles of different value types still resolves.
+ */
+export type OrdinaryWriteTarget = { readonly id: string; readonly selection?: never };
+
+/**
+ * A setting that is part of the session's model selection (`cfgModelRoles`, `cfgDefaultThinkingLevel`). The
+ * generic write entry points refuse it by type: the handle's `set`, `override`, `unset`, `setEntry`, `setMember`,
+ * `pinDefault` and `clearOverride`, and `Settings.writeValue`, `unsetGlobalValue`, `writeEntry`, `writeMember`,
+ * `pinDefaultValue` and `clearOverrideValue` without a writer. `Settings` also asserts the writer on its write path,
+ * so a cast does not get around the type. Only a holder of a {@link SelectionSettingsWriter} writes it; an instance
+ * built by `Settings.isolated()` also takes each method's writer-less seeding form.
+ */
+export class SelectionSetting<T, Id extends string = string> extends Setting<T, Id> {
+	/** The brand {@link OrdinarySetting} refuses. */
+	readonly selection = true as const;
+
+	/** {@link Setting.set} by `writer`: persists `value` to the global config; `undefined` removes the key. */
+	write(writer: SelectionSettingsWriter, scope: ScopeLike, value: T): void;
+	/** Seeds an isolated instance's global layer. */
+	write(scope: IsolatedSettings, value: T): void;
+	write(...args: [SelectionSettingsWriter, ScopeLike, T] | [IsolatedSettings, T]): void {
+		const [writer, scope, value] = args.length === 3 ? args : [isolatedSeedWriter(), ...args];
+		if (value === undefined) settingsOf(scope).unsetGlobalValue(writer, this);
+		else settingsOf(scope).writeValue(writer, this, this.normalized(value), "global");
+	}
+
+	/** {@link Setting.override} by `writer`: a runtime-only override; `undefined` removes it. */
+	writeOverride(writer: SelectionSettingsWriter, scope: ScopeLike, value: T): void;
+	/** Seeds an isolated instance's runtime layer. */
+	writeOverride(scope: IsolatedSettings, value: T): void;
+	writeOverride(...args: [SelectionSettingsWriter, ScopeLike, T] | [IsolatedSettings, T]): void {
+		const [writer, scope, value] = args.length === 3 ? args : [isolatedSeedWriter(), ...args];
+		if (value === undefined) settingsOf(scope).clearOverrideValue(writer, this);
+		else settingsOf(scope).writeValue(writer, this, this.normalized(value), "override");
+	}
+
+	/** {@link Setting.unset} by `writer`. */
+	unsetWith(writer: SelectionSettingsWriter, scope: ScopeLike): void;
+	/** Seeding form for an isolated instance. */
+	unsetWith(scope: IsolatedSettings): void;
+	unsetWith(...args: [SelectionSettingsWriter, ScopeLike] | [IsolatedSettings]): void {
+		const [writer, scope] = args.length === 2 ? args : [isolatedSeedWriter(), ...args];
+		settingsOf(scope).unsetGlobalValue(writer, this);
+	}
+
+	/** {@link Setting.setEntry} by `writer`. */
+	writeEntry(
+		writer: SelectionSettingsWriter,
+		scope: ScopeLike,
+		key: string,
+		value: RecordEntryOf<T> | undefined,
+	): void;
+	/** Seeding form for an isolated instance. */
+	writeEntry(scope: IsolatedSettings, key: string, value: RecordEntryOf<T> | undefined): void;
+	writeEntry(
+		...args:
+			| [SelectionSettingsWriter, ScopeLike, string, RecordEntryOf<T> | undefined]
+			| [IsolatedSettings, string, RecordEntryOf<T> | undefined]
+	): void {
+		const [writer, scope, key, value] = args.length === 4 ? args : [isolatedSeedWriter(), ...args];
+		const entry = value === undefined ? undefined : this.normalizedEntry(key, value);
+		settingsOf(scope).writeEntry(writer, this, key, entry);
+	}
+
+	/** {@link Setting.pinDefault} by `writer`. */
+	pinDefaultWith(writer: SelectionSettingsWriter, scope: ScopeLike): void;
+	/** Seeding form for an isolated instance. */
+	pinDefaultWith(scope: IsolatedSettings): void;
+	pinDefaultWith(...args: [SelectionSettingsWriter, ScopeLike] | [IsolatedSettings]): void {
+		const [writer, scope] = args.length === 2 ? args : [isolatedSeedWriter(), ...args];
+		if (this.envValue() === undefined) settingsOf(scope).pinDefaultValue(writer, this);
+	}
+
+	/** {@link Setting.clearOverride} by `writer`. */
+	clearOverrideWith(writer: SelectionSettingsWriter, scope: ScopeLike): void;
+	/** Seeding form for an isolated instance. */
+	clearOverrideWith(scope: IsolatedSettings): void;
+	clearOverrideWith(...args: [SelectionSettingsWriter, ScopeLike] | [IsolatedSettings]): void {
+		const [writer, scope] = args.length === 2 ? args : [isolatedSeedWriter(), ...args];
+		settingsOf(scope).clearOverrideValue(writer, this);
+	}
+}
+
+/** Whether `setting` is a {@link SelectionSetting}. */
+export function isSelectionSetting(setting: AnySetting): setting is SelectionSetting<unknown> {
+	return setting instanceof SelectionSetting;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // Registry
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -889,15 +1043,38 @@ const byId = new Map<string, AnySetting>();
 const ordered: AnySetting[] = [];
 
 /**
+ * Adds `handle` to the registry.
+ *
+ * @throws Error when its id is already registered.
+ */
+function add(handle: AnySetting): void {
+	if (byId.has(handle.id)) throw new Error(`Setting "${handle.id}" is registered twice`);
+	byId.set(handle.id, handle);
+	ordered.push(handle);
+}
+
+/**
  * Declares a setting and returns its typed handle.
  *
  * @throws Error when `id` is already registered.
  */
 export function register<const D extends SettingDefinition>(definition: D): Setting<DefinitionValue<D>, D["id"]> {
-	if (byId.has(definition.id)) throw new Error(`Setting "${definition.id}" is registered twice`);
 	const handle = new Setting<DefinitionValue<D>, D["id"]>(definition);
-	byId.set(definition.id, handle as AnySetting);
-	ordered.push(handle as AnySetting);
+	add(handle as AnySetting);
+	return handle;
+}
+
+/**
+ * Declares a selection setting ({@link SelectionSetting}) and returns its typed handle: the generic write methods
+ * refuse it, so only a holder of a {@link SelectionSettingsWriter} (or a `Settings.isolated()` seed) writes it.
+ *
+ * @throws Error when `id` is already registered.
+ */
+export function registerSelection<const D extends SettingDefinition>(
+	definition: D,
+): SelectionSetting<DefinitionValue<D>, D["id"]> {
+	const handle = new SelectionSetting<DefinitionValue<D>, D["id"]>(definition);
+	add(handle as AnySetting);
 	return handle;
 }
 

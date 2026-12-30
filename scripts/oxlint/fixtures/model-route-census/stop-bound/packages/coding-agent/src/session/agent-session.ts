@@ -1,6 +1,7 @@
 // The census's session, its return gate a block that binds the stop and returns it.
 interface Agent {
 	setRouteHook(hook: (() => void) | undefined, onRouteChange?: () => void): void;
+	setSessionRouteHook(hook: { prepare(): unknown; commit(): unknown } | undefined): void;
 	addBeforeModelCall(gate: (context: unknown, signal: unknown, call: unknown) => unknown): () => void;
 }
 
@@ -13,10 +14,7 @@ export class AgentSession {
 			const stop = await this.#returnToRequestedModel(call, signal);
 			return stop;
 		});
-		this.agent.setRouteHook(
-			() => undefined,
-			() => undefined,
-		);
+		this.agent.setSessionRouteHook({ prepare: () => undefined, commit: () => undefined });
 		this.agent.setRouteHook(undefined);
 	}
 

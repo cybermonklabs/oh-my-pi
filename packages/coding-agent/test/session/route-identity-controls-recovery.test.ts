@@ -22,6 +22,9 @@ import {
 	type ModelControlsHost,
 } from "@oh-my-pi/pi-coding-agent/session/model-controls";
 import { ModelRouter, type RouteAnswer, type RouteCandidate } from "@oh-my-pi/pi-coding-agent/session/model-router";
+import { ConversationEdits } from "@oh-my-pi/pi-coding-agent/session/selection/conversation";
+import type { SelectionIntent, SelectionOutcome, Ticket } from "@oh-my-pi/pi-coding-agent/session/selection/types";
+import { EffortStateWriter } from "@oh-my-pi/pi-coding-agent/session/selection/writers";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { promptCacheModelKey } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import {
@@ -52,21 +55,47 @@ function onOtherApi(model: Model): Model {
 // Claude Sonnet 5.5 takes per-message effort (`compat.supportsPerMessageEffort`), so `chillax` applies to it.
 const PER_MESSAGE = bundled("anthropic", "claude-sonnet-5-5");
 
+/** A host member these rows never reach: typed as the host declares it, absent at run time. */
+function unreached<T>(): T {
+	return undefined as T;
+}
+
 describe("ModelControls compares an input's effort route with the API", () => {
 	function controlsOn(model: () => Model): ModelControls {
-		return new ModelControls(
-			{
-				applyThinkingLevel: () => {},
-				model,
-				magicKeywordEnabled: () => true,
-				promptGeneration: () => 0,
-				sessionManager: { appendThinkingLevelChange: () => {} },
-				clearInheritedProviderPromptCacheKey: () => {},
-				emit: () => {},
-				emitNotice: () => {},
-			} as unknown as ModelControlsHost,
-			{ thinkingLevel: Effort.High },
-		);
+		// The host's commit point, reduced to its effort state: an effort-only choice writes the state the controls
+		// derive for it in one step and moves the selection generation. These controls run a pinned level, so no
+		// `auto` resolution is written.
+		const effort = new EffortStateWriter();
+		let generation = 0;
+		// Typed as the host, not cast to it: a member the host gains (a record writer, say) fails this fake's types
+		// rather than its first call at run time.
+		const host: ModelControlsHost = {
+			agent: unreached(),
+			settings: unreached(),
+			modelRegistry: unreached(),
+			sessionManager: unreached(),
+			providerSessionState: unreached(),
+			model,
+			sessionId: unreached(),
+			promptGeneration: () => 0,
+			effort: () => effort.fields,
+			select: unreached(),
+			selectNow: (intent: SelectionIntent): SelectionOutcome => {
+				if (intent.effort?.kind !== "set") throw new Error("Expected an effort-only choice");
+				effort.restore(controls.effortChange(intent.effort.level).snapshot);
+				generation++;
+				return { kind: "committed", generation, route: { installed: model() }, failuresAfterCommit: [] };
+			},
+			// A ticket is minted only by the commit point; these rows read its generation alone.
+			ticket: () => ({ generation }) as Ticket,
+			resolveEffort: () => false,
+			clearInheritedProviderPromptCacheKey: () => {},
+			magicKeywordEnabled: () => true,
+			emitNotice: () => {},
+		};
+		const controls = new ModelControls(host, {});
+		effort.restore(controls.initialThinkingSnapshot(Effort.High));
+		return controls;
 	}
 
 	function stageChillax(controls: ModelControls): InputThinkingCandidate {
@@ -264,13 +293,15 @@ describe("TurnRecovery compares a route with the API", () => {
 			return answer;
 		}) as typeof router.choose;
 		const agentState = { messages };
+		const agent = {
+			state: agentState,
+			replaceMessages(next: AgentMessage[]) {
+				agentState.messages = next;
+			},
+		} as never;
 		const host: TurnRecoveryHost = {
-			agent: {
-				state: agentState,
-				replaceMessages(next: AgentMessage[]) {
-					agentState.messages = next;
-				},
-			} as never,
+			agent,
+			conversation: new ConversationEdits(agent, () => {}),
 			sessionManager: {
 				getLastModelChangeRole: () => undefined,
 				getBranch: () => [],
@@ -300,6 +331,7 @@ describe("TurnRecovery compares a route with the API", () => {
 			promptGeneration: () => 0,
 			promptSequence: () => 0,
 			sessionId: () => "test-session",
+			sendFromCommitted: () => Promise.reject(new Error("no request is built in this test")),
 			emitSessionEvent: async () => {},
 			scheduleAgentContinue: () => {},
 			waitForSessionMessagePersistence: async () => {},

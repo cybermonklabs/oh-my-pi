@@ -53,6 +53,8 @@ interface HarnessOptions {
 	xdev?: XdevState;
 	/** Registers the built-in `write` only once plan mode asks for its transport, as a restricted tool set does. */
 	lazyBuiltInWrite?: boolean;
+	/** Writes the journal before the session serves it: then only the session records selections. */
+	seed?: (manager: SessionManager) => void;
 }
 
 describe("InteractiveMode plan.defaultOnStartup", () => {
@@ -112,6 +114,7 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 			toolRegistry.set(tool.name, tool);
 		}
 		const manager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), `active-${Bun.nanoseconds()}`));
+		options.seed?.(manager);
 		const createdSession = new AgentSession({
 			agent: new Agent({
 				initialState: {
@@ -562,15 +565,20 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 	});
 
 	it("preserves the restored model when resuming an active plan session", async () => {
+		// The resumed transcript, written before the session serves it.
 		const created = createHarness(
 			Settings.isolated({
 				"compaction.enabled": false,
 				modelRoles: { plan: "anthropic/claude-sonnet-4-6" },
 			}),
+			{
+				seed: manager => {
+					manager.appendModelChange("anthropic/claude-sonnet-4-5");
+					manager.appendModeChange("plan", { planFilePath: "local://PLAN.md" });
+					manager.appendMessage({ role: "user", content: "prior plan turn", timestamp: Date.now() });
+				},
+			},
 		);
-		created.sessionManager.appendModelChange("anthropic/claude-sonnet-4-5");
-		created.sessionManager.appendModeChange("plan", { planFilePath: "local://PLAN.md" });
-		created.sessionManager.appendMessage({ role: "user", content: "prior plan turn", timestamp: Date.now() });
 
 		await created.init({ suppressWelcomeIntro: true });
 

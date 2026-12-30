@@ -194,6 +194,13 @@ describe("subagent runtime model resolution", () => {
 		let candidates: string[] = [];
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
 			if (!options?.settings || !options.sessionManager) throw new Error("Expected child settings and history");
+			// Session creation records the spawn's own chain role with its model (`retryFallbackRole`).
+			if (options.retryFallbackRole && options.model) {
+				options.sessionManager.appendModelChange(
+					`${options.model.provider}/${options.model.id}`,
+					options.retryFallbackRole,
+				);
+			}
 			const recovery = new TurnRecovery({
 				model: () => primary,
 				thinkingLevel: () => undefined,

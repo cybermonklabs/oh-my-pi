@@ -167,6 +167,8 @@ import {
 
 import { cfgDisabledExtensions, cfgSkills, type SkillsSettings } from "../extensibility/settings";
 import { cfgExternalThinking, cfgIncludeModelInPrompt, cfgInlineToolDescriptors, cfgSkillful } from "./settings";
+import { cfgToolsFormat } from "./context-settings";
+import { resolveDialect } from "./tool-dialect";
 import { cfgStartupQuiet } from "../modes/settings";
 import {
 	cfgToolsApproval,
@@ -2049,6 +2051,22 @@ interface PromptApplyPlan {
 }
 
 /**
+ * The request surface prepared for one candidate route ({@link SessionTools.prepareRequestSurface}): the system
+ * prompt, tools and edit mode a request on `model` would carry, built without publishing any of them. `install()`
+ * publishes the render the preparation made, and does nothing where it made none. `inputsRevision` is
+ * {@link SessionTools.viewInputsRevision} as the surface was prepared, so the step that installs it sees that a
+ * tool-registry mutation, a settings change or a prompt-input change moved the view's inputs since.
+ */
+export interface PreparedView {
+	readonly model: Model;
+	readonly systemPrompt: readonly string[];
+	readonly tools: readonly AgentTool[];
+	readonly editMode: EditModeSetting;
+	readonly inputsRevision: number;
+	readonly install: () => void;
+}
+
+/**
  * The Model line a retry-fallback hop keeps ({@link SessionTools.keepModelLineForHop}): `line` names the model the
  * prompt was rendered for while the requests go to `requests`, the model the hop moved them to.
  */
@@ -2078,6 +2096,7 @@ export interface SessionToolsSnapshot {
 	readonly modelKey: string | undefined;
 	readonly modelLine: KeptModelLine | undefined;
 	readonly inlineDescriptors: boolean | undefined;
+	readonly nativeTools: boolean | undefined;
 	readonly appendOnly: boolean;
 	readonly settingsRead: ReadonlyMap<AnySetting, unknown>;
 	readonly unreadChanges: ReadonlyMap<AnySetting, unknown>;
@@ -2305,10 +2324,27 @@ export class SessionTools {
 	 * names ({@link promptModelString}); undefined while the line names the model the requests go to.
 	 */
 	#keptModelLine: KeptModelLine | undefined;
-	/** The model switch in progress, settled; see {@link settleModelSwitch}. */
-	#modelSwitch: Promise<void> | undefined;
+	/**
+	 * The revision of the inputs the derived view is built from: the tool registry and its presentation
+	 * ({@link runToolRegistryMutation}), the settings and the prompt inputs ({@link refreshBaseSystemPrompt}). Read
+	 * through {@link viewInputsRevision}; a {@link PreparedView} keeps the revision it was prepared from.
+	 */
+	#viewInputsRevision = 0;
+	/**
+	 * The model a render describes while a candidate's request surface is prepared
+	 * ({@link prepareRequestSurface}): inside that frame the render, the edit mode it resolves, the model it records
+	 * and the prompt's Model line ({@link promptModelString}) name the candidate, not the model the requests go to
+	 * now; `line` is the line that surface's prompt names. Nothing outside such a frame reads it.
+	 */
+	#renderModelScope = new AsyncLocalStorage<{ readonly model: Model; readonly line: string | undefined }>();
 	/** Inline-descriptor decision of the model the base prompt was rendered for. */
 	#promptInlineDescriptors: boolean | undefined;
+	/**
+	 * Whether the model the base prompt was rendered for calls its tools itself. A model with no native tool calling
+	 * takes a tool dialect, whose catalog the prompt carries and whose tools the provider schema leaves out, so a
+	 * prompt rendered for one of the two serves the other model badly: no catalog and no native tools.
+	 */
+	#promptNativeTools: boolean | undefined;
 	/** Whether the model the base prompt was rendered for uses the append-only Responses prompt layout. */
 	#promptAppendOnly = false;
 	#rebuildSystemPrompt: SessionToolsOptions["rebuildSystemPrompt"];
@@ -2481,6 +2517,7 @@ export class SessionTools {
 			modelKey: this.#promptModelKey,
 			modelLine: this.#keptModelLine,
 			inlineDescriptors: this.#promptInlineDescriptors,
+			nativeTools: this.#promptNativeTools,
 			appendOnly: this.#promptAppendOnly,
 			settingsRead: this.#promptSettingsRead,
 			unreadChanges: this.#promptUnreadChanges,
@@ -2526,6 +2563,7 @@ export class SessionTools {
 		this.#promptModelKey = state.modelKey;
 		this.#keptModelLine = state.modelLine;
 		this.#promptInlineDescriptors = state.inlineDescriptors;
+		this.#promptNativeTools = state.nativeTools;
 		this.#promptAppendOnly = state.appendOnly;
 		this.#promptSettingsRead = state.settingsRead;
 		this.#promptUnreadChanges = state.unreadChanges;
@@ -3051,11 +3089,25 @@ export class SessionTools {
 		}
 	}
 
-	/** Serializes every registry and presentation mutation for this session. */
+	/** Whether the caller runs inside this session's tool-registry mutation scope. */
+	get inToolRegistryMutation(): boolean {
+		return this.#toolRegistryMutationScope.getStore() === true;
+	}
+
+	/** The revision of the view's inputs; see {@link #viewInputsRevision}. */
+	get viewInputsRevision(): number {
+		return this.#viewInputsRevision;
+	}
+
+	/**
+	 * Serializes every registry and presentation mutation for this session. Each outer mutation moves
+	 * {@link viewInputsRevision} before it runs: a view prepared before it was prepared from inputs it may move.
+	 */
 	runToolRegistryMutation<T>(mutation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
 		if (this.#toolRegistryMutationScope.getStore()) return untilAborted(signal, mutation);
 		const serialized = this.#toolRegistryMutationTail.then(() => {
 			signal?.throwIfAborted();
+			this.#viewInputsRevision++;
 			return this.#toolRegistryMutationScope.run(true, mutation);
 		});
 		const operation = untilAborted(signal, serialized);
@@ -3173,7 +3225,16 @@ export class SessionTools {
 
 	/** Resolves the edit mode for the active model and settings; `"none"` when the edit tool is disabled. */
 	resolveActiveEditMode(): EditModeSetting {
-		return this.#editModeFor(this.#host.model());
+		return this.#editModeFor(this.renderModel);
+	}
+
+	/**
+	 * The model a render describes: the candidate inside a {@link prepareRequestSurface} frame, else the model the
+	 * requests go to now. Every model-dependent part of a prompt render (the tools' descriptions and edit mode, the
+	 * inline-descriptor choice) reads it, so the surface a route prepares before its commit describes that route.
+	 */
+	get renderModel(): Model | undefined {
+		return this.#renderModelScope.getStore()?.model ?? this.#host.model();
 	}
 
 	/** The edit mode `model` resolves to under the session's settings; `"none"` when the edit tool is disabled. */
@@ -3190,14 +3251,23 @@ export class SessionTools {
 		return shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(this.#host.settings), model.id);
 	}
 
-	/** The key of what a render for `model` selects by model: its Model line or policy, and its edit mode. */
+	/** Whether `model` calls its tools itself under the session's `tools.format`, rather than through a tool dialect. */
+	#nativeToolsFor(model: Model | undefined): boolean | undefined {
+		if (!model) return undefined;
+		return resolveDialect(cfgToolsFormat.get(this.#host.settings), model) === undefined;
+	}
+
+	/**
+	 * The key of what a render for `model` selects by model: its Model line or policy (the delegation bias, the
+	 * inline-descriptor decision and the tool dialect choice), and its edit mode.
+	 */
 	#promptModelKeyFor(model: Model | undefined): string | undefined {
 		if (!model) return undefined;
 		// Track what was rendered, not just the outgoing model's policy: an
 		// explicit selection can replace a provisional fallback of the same model.
 		const modelKey = cfgIncludeModelInPrompt.get(this.#host.settings)
 			? formatModelString(model)
-			: `delegation-bias:${resolveDelegationBias(model)}|inline-descriptors:${this.#inlineDescriptorsFor(model)}`;
+			: `delegation-bias:${resolveDelegationBias(model)}|inline-descriptors:${this.#inlineDescriptorsFor(model)}|native-tools:${this.#nativeToolsFor(model)}`;
 		return this.#host.agent.state.tools.some(tool => tool.name === "edit")
 			? `${modelKey}|edit-mode:${this.#editModeFor(model)}`
 			: modelKey;
@@ -3205,14 +3275,15 @@ export class SessionTools {
 
 	/**
 	 * Records, beside a committed base prompt, the model it was rendered for: its prompt key, inline-descriptor
-	 * decision and append-only layout. `model` is the model the committed render started on, not the one serving at
-	 * the commit: a render that read the model before a switch and commits after it is recorded for the model it
-	 * read, so the switch's {@link syncAfterModelChange} compares the new model with that one and rebuilds what
-	 * differs.
+	 * decision, tool dialect choice and append-only layout. `model` is the model the committed render started on, not
+	 * the one serving at the commit: a render that read the model before a switch and commits after it is recorded for
+	 * the model it read, so the switch's {@link syncAfterModelChange} compares the new model with that one and rebuilds
+	 * what differs.
 	 */
 	#recordPromptModel(model: Model | undefined): void {
 		this.#promptModelKey = this.#promptModelKeyFor(model);
 		this.#promptInlineDescriptors = this.#inlineDescriptorsFor(model);
+		this.#promptNativeTools = this.#nativeToolsFor(model);
 		this.#promptAppendOnly = isAppendOnlyModel(model);
 	}
 
@@ -3223,7 +3294,8 @@ export class SessionTools {
 	 * they move to another model, the line names that model.
 	 */
 	get promptModelString(): string | undefined {
-		return this.#modelLineFor(this.#host.model());
+		const scope = this.#renderModelScope.getStore();
+		return scope ? scope.line : this.#modelLineFor(this.#host.model());
 	}
 
 	/** The model the Model line names while the requests go to `model` ({@link promptModelString}). */
@@ -3260,7 +3332,9 @@ export class SessionTools {
 	 * line: re-rendering them changed the prompt's bytes, and the provider then wrote the whole cached conversation
 	 * again on every hop. It still rebuilds when the hop changes what the request must carry for the new model: the
 	 * edit-mode policy (#11983), or the inline-descriptor decision, which also turns provider-side description pruning
-	 * on or off (#14200), or the append-only Responses layout, which has no shared cached prefix with a non-append-only
+	 * on or off (#14200), or the tool dialect choice: a dialect's catalog rides in the prompt while the provider schema
+	 * leaves its tools out, so a prompt rendered for the other choice sends neither; or the append-only Responses layout,
+	 * which has no shared cached prefix with a non-append-only
 	 * model: that hop keeps no line, so its rebuild names the model the requests go to. The kept key makes a later
 	 * switch back to the rendered model a no-op.
 	 * A deliberate switch (`/model`, `setModel`, a context promotion) that moves the requests to another
@@ -3280,8 +3354,14 @@ export class SessionTools {
 			const currentModel = this.#host.model();
 			if (options?.retryFallback) {
 				const inlineDescriptorsChanged = this.#inlineDescriptorsFor(currentModel) !== this.#promptInlineDescriptors;
+				const nativeToolsChanged = this.#nativeToolsFor(currentModel) !== this.#promptNativeTools;
 				const appendOnlyChanged = isAppendOnlyModel(currentModel) !== this.#promptAppendOnly;
-				if (previousEditMode !== currentEditMode || inlineDescriptorsChanged || appendOnlyChanged) {
+				if (
+					previousEditMode !== currentEditMode ||
+					inlineDescriptorsChanged ||
+					nativeToolsChanged ||
+					appendOnlyChanged
+				) {
 					await this.refreshBaseSystemPrompt(options.isCurrent, options);
 				}
 				return;
@@ -3299,34 +3379,55 @@ export class SessionTools {
 	}
 
 	/**
-	 * Runs `modelSwitch`, a model selection from the agent's switch to the new model through its
-	 * {@link syncAfterModelChange}, as one step that main requests wait for ({@link settleModelSwitch}).
+	 * Prepares the request surface a run on `candidate` would carry, and publishes none of it: the system prompt
+	 * rendered for the candidate ({@link #prepareBaseSystemPrompt}), the tools that render lists, and the
+	 * candidate's edit mode. `from` is the model the requests go to now; `retryFallback` marks a hop down the retry
+	 * fallback chain, which keeps the prompt it was rendered with unless the hop changes what the request must carry
+	 * ({@link syncAfterModelChange}, whose decision this one is). A surface whose inputs did not move renders
+	 * nothing and installs nothing. Read-only: the kept Model line, the recorded prompt model and the base change
+	 * only when the commit that takes the candidate calls {@link PreparedView.install}.
 	 */
-	async trackModelSwitch<T>(modelSwitch: () => Promise<T>): Promise<T> {
-		const switching = modelSwitch();
-		const settled = switching.then(
-			() => undefined,
-			() => undefined,
-		);
-		this.#modelSwitch = settled;
-		try {
-			return await switching;
-		} finally {
-			if (this.#modelSwitch === settled) this.#modelSwitch = undefined;
-		}
-	}
-
-	/**
-	 * Resolves once the model switch in progress ({@link trackModelSwitch}) has ended, at once when none runs. The agent
-	 * takes the new model before its prompt is rebuilt, so a request sent between the two goes out on the new model with
-	 * the old prompt, and the rebuilt one then rewrites the whole cached conversation a second time at the next request.
-	 * Awaited before each main request; a request made inside a registry mutation does not wait, since the switch's
-	 * rebuild runs after that mutation.
-	 */
-	settleModelSwitch(): Promise<void> {
-		const modelSwitch = this.#modelSwitch;
-		if (!modelSwitch || this.#toolRegistryMutationScope.getStore()) return Promise.resolve();
-		return modelSwitch;
+	async prepareRequestSurface(
+		candidate: Model,
+		from: Model | undefined,
+		options: { retryFallback: boolean },
+	): Promise<PreparedView> {
+		return this.runToolRegistryMutation(async () => {
+			const liveEditMode = this.resolveActiveEditMode();
+			const editMode = this.#editModeFor(candidate);
+			const inputsRevision = this.#viewInputsRevision;
+			const activeToolNames = this.getActiveToolNames();
+			const tools = activeToolNames
+				.map(name => this.#toolRegistry.get(name))
+				.filter((tool): tool is AgentTool => tool != null);
+			const rebuilds = options.retryFallback
+				? liveEditMode !== editMode ||
+					this.#inlineDescriptorsFor(candidate) !== this.#promptInlineDescriptors ||
+					this.#nativeToolsFor(candidate) !== this.#promptNativeTools ||
+					isAppendOnlyModel(candidate) !== this.#promptAppendOnly
+				: (liveEditMode !== editMode && activeToolNames.includes("edit")) ||
+					((!from || !isSameServingRoute(from, candidate)) &&
+						this.#promptModelKeyFor(candidate) !== this.#promptModelKey);
+			// The Model line this surface's prompt names: the line a hop that keeps the cached prefix keeps (the model
+			// the requests left), else the candidate itself. The render reads it through {@link promptModelString}.
+			const line =
+				options.retryFallback && from && isAppendOnlyModel(from) === isAppendOnlyModel(candidate)
+					? this.#modelLineFor(from)
+					: this.#modelLineFor(candidate);
+			const prepared = rebuilds
+				? await this.#renderModelScope.run({ model: candidate, line }, () => this.#prepareBaseSystemPrompt())
+				: undefined;
+			return {
+				model: candidate,
+				systemPrompt: prepared?.systemPrompt ?? this.#baseSystemPrompt,
+				tools,
+				editMode,
+				inputsRevision,
+				install: () => {
+					prepared?.commit?.();
+				},
+			};
+		});
 	}
 
 	/** Enabled MCP tools in their current presentation partition. */
@@ -7810,11 +7911,11 @@ export class SessionTools {
 		// Re-render if the serving route changed while the async build was in flight. The commit records the model
 		// the committed render started on ({@link #recordPromptModel}): a switch after the last check, before the
 		// commit, leaves the record naming the model the prompt was rendered for, and the switch's sync rebuilds.
-		let renderModel = this.#host.model();
+		let renderModel = this.renderModel;
 		let renderModelKey = this.#promptModelKeyFor(renderModel);
 		let built = await this.#renderBasePrompt(rebuildSystemPrompt, listed, candidate, held?.before);
 		for (let retries = 0; retries < 2; retries++) {
-			const liveModel = this.#host.model();
+			const liveModel = this.renderModel;
 			const liveModelKey = this.#promptModelKeyFor(liveModel);
 			if (liveModelKey === renderModelKey || this.#host.isDisposed() || isCurrent?.() === false) break;
 			renderModel = liveModel;

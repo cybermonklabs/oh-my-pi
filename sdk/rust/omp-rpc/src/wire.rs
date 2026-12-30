@@ -3277,6 +3277,9 @@ pub struct ThinkingLevelCycleResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CancellationResult {
 	pub cancelled: bool,
+	/// Steps that failed after the transition committed, one message each; the session is where the command took it. Present only when one failed, and reported nowhere else.
+	#[serde(rename = "failuresAfterCommit", default, skip_serializing_if = "Option::is_none")]
+	pub failures_after_commit: Option<Vec<String>>,
 }
 
 /// `open_session` outcome; `resumed` is false when a fresh session was started.
@@ -3288,6 +3291,9 @@ pub struct OpenSessionResult {
 	pub session_id: String,
 	#[serde(rename = "sessionFile", default, skip_serializing_if = "Option::is_none")]
 	pub session_file: Option<String>,
+	/// Steps that failed after the transition committed, one message each; the session is where the command took it. Present only when one failed, and reported nowhere else.
+	#[serde(rename = "failuresAfterCommit", default, skip_serializing_if = "Option::is_none")]
+	pub failures_after_commit: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3339,6 +3345,9 @@ pub struct BranchMessage {
 pub struct BranchResult {
 	pub text: String,
 	pub cancelled: bool,
+	/// Steps that failed after the transition committed, one message each; the session is where the command took it. Present only when one failed, and reported nowhere else.
+	#[serde(rename = "failuresAfterCommit", default, skip_serializing_if = "Option::is_none")]
+	pub failures_after_commit: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3350,6 +3359,9 @@ pub struct NavigateTreeResult {
 	/// The target was a user message: its text, for the editor; the leaf moved to its parent.
 	#[serde(rename = "editorText", default, skip_serializing_if = "Option::is_none")]
 	pub editor_text: Option<String>,
+	/// Steps that failed after the transition committed, one message each; the session is where the command took it. Present only when one failed, and reported nowhere else.
+	#[serde(rename = "failuresAfterCommit", default, skip_serializing_if = "Option::is_none")]
+	pub failures_after_commit: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3592,6 +3604,9 @@ pub struct LogoutAccount {
 pub struct HandoffResult {
 	#[serde(rename = "savedPath", default, skip_serializing_if = "Option::is_none")]
 	pub saved_path: Option<String>,
+	/// Steps that failed after the transition committed, one message each; the session is where the command took it. Present only when one failed, and reported nowhere else.
+	#[serde(rename = "failuresAfterCommit", default, skip_serializing_if = "Option::is_none")]
+	pub failures_after_commit: Option<Vec<String>>,
 }
 
 /// `agentInvoked: false` means the prompt completed locally and no `prompt_result` follows.

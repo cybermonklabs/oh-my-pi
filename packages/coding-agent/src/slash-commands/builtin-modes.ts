@@ -429,8 +429,10 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 					);
 				}
 				try {
-					await runtime.session.setModel(match);
-					if (resolved.thinkingLevel !== undefined) runtime.session.setThinkingLevel(resolved.thinkingLevel);
+					// The effort is part of the selection: written in the step that publishes the model, and not at all
+					// when a newer selection is current by then.
+					if (resolved.thinkingLevel === undefined) await runtime.session.setModel(match);
+					else await runtime.session.setModel(match, "default", { effort: resolved.thinkingLevel });
 					await runtime.output(`Model set to ${match.provider}/${match.id}.`);
 					await runtime.notifyTitleChanged?.();
 					await runtime.notifyConfigChanged?.();
@@ -782,6 +784,12 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 					target.thinkingLevel,
 				);
 				if (result === "rejected") return commandConsumed();
+				if (result === "superseded") {
+					await runtime.output(
+						"Prewalk restart canceled: a newer model selection was made while the planning model was restored.",
+					);
+					return commandConsumed();
+				}
 				const sourceLabel = `${from} (${source.model.provider}/${source.model.id})`;
 				await runtime.output(
 					result === "armed"

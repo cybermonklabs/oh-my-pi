@@ -7,7 +7,6 @@
  * the depth it reaches before it either loses the array or drops the cat sound,
  * which makes the two failure modes separable from a single reply.
  */
-import { streamSimple } from "@oh-my-pi/pi-ai";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import {
 	type BenchRuntime,
@@ -20,6 +19,7 @@ import { initialArray } from "./actions";
 import { createIfBenchBoard, formatIfBenchScoreboard } from "@oh-my-pi/pi-tui/apps/if-bench-board";
 import { DEFAULT_NYA_MAX } from "./protocol";
 import { type IfBenchSummary, runIfBench } from "./runner";
+import { noConversation, sendStream } from "../session/provider-send";
 
 const DEFAULT_TURNS = 24;
 const DEFAULT_ARRAY_LENGTH = 24;
@@ -120,7 +120,9 @@ export async function runIfBenchCommand(
 			nyaMax,
 			maxTokens,
 			par,
-			stream: deps.streamSimple ?? streamSimple,
+			stream:
+				deps.streamSimple ??
+				((model, context, options) => sendStream(model, context, options, noConversation("if-bench"))),
 			now: deps.now ?? (() => performance.now()),
 			randomSessionId: deps.randomSessionId ?? (() => Bun.randomUUIDv7()),
 			sleep: deps.sleep,

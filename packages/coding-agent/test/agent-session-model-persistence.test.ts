@@ -17,6 +17,10 @@ import { AUTO_THINKING, resolveProvisionalAutoLevel } from "@oh-my-pi/pi-tui/thi
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 describe("AgentSession model persistence", () => {
 	let tempDir: TempDir;
@@ -124,7 +128,7 @@ describe("AgentSession model persistence", () => {
 			for (const role in modelRoles) {
 				const modelRoleValue = modelRoles[role];
 				if (modelRoleValue !== undefined) {
-					sessionSettings.setModelRole(role, modelRoleValue);
+					sessionSettings.setModelRole(selectionWriter, role, modelRoleValue);
 				}
 			}
 		}
@@ -281,7 +285,7 @@ describe("AgentSession model persistence", () => {
 		const initialModel = created.session.model;
 		if (!initialModel) throw new Error("Expected initial model to be set");
 		const defaultRoleValue = modelValue(initialModel);
-		created.settings.setModelRole("default", defaultRoleValue);
+		created.settings.setModelRole(selectionWriter, "default", defaultRoleValue);
 
 		const result = await created.session.cycleModel();
 
@@ -719,6 +723,76 @@ describe("AgentSession model persistence", () => {
 		);
 
 		expect(frames).toHaveLength(3);
+	});
+
+	it("installs the archive a switch onto another compaction reads at the route's frame payload budget", async () => {
+		const gpt = getBundledModel("openai", "gpt-5.4");
+		if (!gpt) throw new Error("Expected bundled openai/gpt-5.4");
+		const claude = getAnthropicModelOrThrow("claude-sonnet-4-5");
+		const authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
+		try {
+			for (const provider of ["anthropic", "openai"]) authStorage.keys.setRuntime(provider, "test-key");
+			const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
+			// A snapcompact archive every model reads, then an OpenAI remote compaction only an OpenAI model replays:
+			// the session serves on GPT, which reads the remote one, so the switch to Claude reads the archive's.
+			const settings = Settings.isolated();
+			settings.setModelRole("default", modelValue(gpt));
+			const sessionManager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "other-compaction"));
+			sessionManager.appendModelChange(modelValue(gpt));
+			const firstKeptEntryId = sessionManager.appendMessage({
+				role: "user",
+				content: "continue",
+				timestamp: Date.now(),
+			});
+			appendFrameArchive(sessionManager, firstKeptEntryId);
+			const keptId = sessionManager.appendMessage({
+				role: "user",
+				content: "after the archive",
+				timestamp: Date.now(),
+			});
+			const compactionItem = { type: "compaction", encrypted_content: "opaque-native-state" };
+			sessionManager.appendCompaction("Remote compaction.", "remote", keptId, 1_000, {
+				method: "remote",
+				preserveData: {
+					openaiRemoteCompaction: {
+						provider: gpt.provider,
+						replacementHistory: [
+							{ type: "message", role: "user", content: [{ type: "input_text", text: "retained request" }] },
+							compactionItem,
+						],
+						compactionItem,
+					},
+				},
+			});
+			const result = await createAgentSession({
+				cwd: tempDir.path(),
+				agentDir: tempDir.path(),
+				authStorage,
+				modelRegistry,
+				sessionManager,
+				settings,
+				disableExtensionDiscovery: true,
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+			});
+			session = result.session;
+			expect(session.model?.provider).toBe(gpt.provider);
+
+			await session.setModel(claude);
+
+			expect(session.model?.id).toBe(claude.id);
+			// Claude's own budget holds every frame; the default budget holds one.
+			expect(archiveImages(session.messages)).toBe(3);
+		} finally {
+			await session?.dispose();
+			session = undefined;
+			authStorage.close();
+		}
 	});
 
 	it.each([

@@ -94,7 +94,8 @@ const create = async (
 	name: string,
 	tools: string[],
 	agentId?: string,
-	sessionManager?: AgentSession["sessionManager"],
+	// A seed for the new session, which serves it from then on.
+	sessionManager?: SessionManager,
 ) => {
 	const { session } = await createAgentSession({
 		cwd,

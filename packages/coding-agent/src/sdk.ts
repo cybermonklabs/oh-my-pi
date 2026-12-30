@@ -29,13 +29,11 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
 import type { DiscoverAuthStorageOptions } from "@oh-my-pi/pi-ai/auth-broker/discover";
-import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import { anthropicHostRunsTool } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { isOpenAICodexWebSocketPreferred } from "@oh-my-pi/pi-ai/providers/openai-codex-transport";
 import { filterAppendOnlyMessages } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
-import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import type { Component } from "@oh-my-pi/pi-tui";
 import { $env } from "@oh-my-pi/pi-utils/env";
 import { getAgentDir, getModelDbPath, getProjectDir } from "@oh-my-pi/pi-utils/dirs";
@@ -231,7 +229,7 @@ import {
 	loadEffectiveAuthAccountPolicyConfig,
 } from "./session/auth-broker-config";
 import type { AuthStorage } from "./session/auth-storage";
-import { CostCapError, type CostGateApi, guardStreamFn } from "./session/cost-gate";
+import { CostCapError, type CostGateApi } from "./session/cost-gate";
 import {
 	CREDENTIAL_DISABLED_NOTICE_SOURCE,
 	formatCredentialDisabledNotice,
@@ -285,8 +283,16 @@ import {
 	type SystemPromptRebuilder,
 } from "./session/session-tools";
 import { pendingRequestCaptures, ProviderRequestCaptureTurn } from "./session/provider-request-capture";
+import { StaleRequestError } from "./session/session-request-census";
 import { anthropicSlowModeHasNoSiblingHeadroom } from "./session/anthropic-slow-mode";
 import { CacheWarmer } from "./session/cache-warmer";
+import {
+	carrySendTicket,
+	noConversation,
+	type SendTicket,
+	type SessionSend,
+	sendCodexPrewarm,
+} from "./session/provider-send";
 import { createSettingsAwareStreamFn, promptCacheModelKey, resolveKimiApiFormat } from "./session/settings-stream-fn";
 import { SnapcompactInlineTransformer } from "./session/snapcompact-inline";
 import { createSnapcompactSavingsRecorder } from "./session/snapcompact-savings-journal";
@@ -303,7 +309,6 @@ import {
 } from "./system-prompt";
 import type { AgentDefinition } from "./task/types";
 import { AgentOutputManager } from "./task/output-manager";
-import { wrapStreamFnWithProviderConcurrency } from "./task/provider-concurrency";
 import { sessionDelegationBias } from "./task/prompt-policy";
 import { spawnRootSessionId } from "./task/root-session";
 import { isScoutSpawnable } from "./task/spawn-policy";
@@ -406,6 +411,7 @@ import {
 	cfgSessionToolGates,
 } from "./tools/settings";
 import { cfgToolsFormat } from "./session/context-settings";
+import { resolveDialect } from "./session/tool-dialect";
 import { cfgAutolearnEnabled } from "./autolearn/settings";
 import { cfgBrowserEnabled } from "./tools/browser/settings";
 import {
@@ -709,6 +715,13 @@ export interface CreateAgentSessionOptions {
 	modelPatternFallbackRole?: string;
 	/** Validated inherited retry chain for a deferred singleton pattern; empty explicitly disables fallbacks. */
 	modelPatternDefaultFallbackChain?: string[];
+	/**
+	 * A spawn's own `retry.fallbackChains` role (`subagent:<id>`), installed for an explicit {@link model}. When the
+	 * session starts on that model, its history records the model under this role too, before the session's commit
+	 * point claims the selection records, so a parent `default` sharing the model cannot take its fallback routing.
+	 * The spawn leaves it unset where the history it resumes already records a role.
+	 */
+	retryFallbackRole?: string;
 	/**
 	 * Called with the model of every main-loop request before it is sent; throw to
 	 * refuse it. Per-call `model` subagents use it so no switch reaches a model the
@@ -1194,21 +1207,7 @@ export interface CreateAgentSessionResult {
 	subagentEventBus?: EventBus;
 }
 
-export type DialectFormat = "auto" | "native" | Dialect;
-
-export function resolveDialect(
-	format: DialectFormat,
-	model: (Pick<Model, "supportsTools"> & Partial<Pick<Model, "id">>) | undefined,
-): Dialect | undefined {
-	if (format === "native") return undefined;
-	if (format === "auto") {
-		if (model?.supportsTools !== false) return undefined;
-		if (!model.id) return "glm";
-		const preferred = preferredDialect(model.id);
-		return preferred === FALLBACK_DIALECT ? "glm" : preferred;
-	}
-	return format;
-}
+export { type DialectFormat, resolveDialect } from "./session/tool-dialect";
 
 // Re-exports
 
@@ -1979,12 +1978,23 @@ export function captureToolList(primary: readonly AgentTool[], capture: readonly
 	return tools;
 }
 
+/** What one capture replays and sends through: a build of the committed conversation, and its ticketed stream. */
+export type AutoLearnCaptureRequest = Pick<SessionSend, "messages" | "streamFn">;
+
 /** Dependencies used to construct an isolated auto-learn capture agent. */
 export interface AutoLearnCaptureRunnerOptions {
 	sourceAgent: Agent;
 	/** Resolves the capture tools per run, so live `autolearn.enabled` / backend changes apply. */
 	captureTools: () => AgentTool[];
-	createAgent: (options: AgentOptions) => Agent;
+	/** Builds the capture agent; it sends through `options.streamFn`, the capture request's own. */
+	createAgent: (options: AgentOptions & { streamFn: StreamFn }) => Agent;
+	/**
+	 * Builds the capture's request from the committed conversation and sends it (`AgentSession.sendFromCommitted` of
+	 * `autolearn-capture`): the capture replays `request.messages`, never the source agent's live history, and every
+	 * model call of its run goes out through `request.streamFn` under the build's ticket. A stale refusal builds once
+	 * more; a second one rejects.
+	 */
+	send: (capture: (request: AutoLearnCaptureRequest) => Promise<void>) => Promise<void>;
 	/** The cache key the primary loop sends for `model`; falls back to the source agent's key, then its session id. */
 	primaryPromptCacheKey?: (model: Model) => string | undefined;
 	onPayload?: SimpleStreamOptions["onPayload"];
@@ -2007,9 +2017,12 @@ function hostRunsTool(model: Model, name: string): boolean {
 export function createAutoLearnCaptureRunner(
 	options: AutoLearnCaptureRunnerOptions,
 ): (content: string, signal?: AbortSignal) => Promise<void> {
-	return async (content, signal) => {
-		const captureTools = options.captureTools();
-		if (captureTools.length === 0 || signal?.aborted) return;
+	const capture = async (
+		request: AutoLearnCaptureRequest,
+		content: string,
+		captureTools: AgentTool[],
+		signal: AbortSignal | undefined,
+	): Promise<void> => {
 		// One snapshot of the source turn before any await: the primary keeps running while a capture is built.
 		const source = options.sourceAgent.state;
 		const sourceModel = source.model;
@@ -2018,7 +2031,7 @@ export function createAutoLearnCaptureRunner(
 		const sourceThinkingLevel = source.thinkingLevel;
 		const sourceDisableReasoning = source.disableReasoning;
 		const sourceTools = [...source.tools];
-		const sourceMessages = [...source.messages];
+		const sourceMessages = [...request.messages];
 		const sourceSentToolDefinitions = options.sourceAgent.copySentToolDefinitions();
 		const capturePromptCacheKey =
 			options.primaryPromptCacheKey?.(sourceModel) ??
@@ -2083,6 +2096,7 @@ export function createAutoLearnCaptureRunner(
 			getApiKey: requestModel => options.sourceAgent.getApiKey?.(requestModel),
 			onPayload: options.onPayload,
 			onResponse: options.onResponse,
+			streamFn: request.streamFn,
 		});
 		captureAgent.setMetadataResolver(provider => options.sourceAgent.metadataForProvider(provider));
 		if (options.routeHook) captureAgent.setRouteHook(options.routeHook);
@@ -2118,6 +2132,11 @@ export function createAutoLearnCaptureRunner(
 			}
 			captureProviderSessionState.clear();
 		}
+	};
+	return async (content, signal) => {
+		const captureTools = options.captureTools();
+		if (captureTools.length === 0 || signal?.aborted) return;
+		await options.send(request => capture(request, content, captureTools, signal));
 	};
 }
 /**
@@ -2927,9 +2946,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 	try {
 		// Tools are built and run for the route that serves the run (the edit variant, hashline display), not for
-		// the requested model that route stands in for.
+		// the requested model that route stands in for. A prompt render reads the model it describes: a run's route
+		// renders the surface it prepares before its commit installs the route (`AgentSession.promptModel`).
+		const activeModel = (): Model | undefined => session?.promptModel ?? agent?.state.model ?? model;
 		const getActiveModelString = (): string | undefined => {
-			const active = agent?.state.model ?? model;
+			const active = activeModel();
 			return active && formatModelString(active);
 		};
 		// A child that inherits this session's model asks for the requested model, with its `@upstream` pin and the
@@ -3065,7 +3086,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getActiveModelString,
 			getRequestedModelPatterns,
 			getRequestedModelRouting: () => session?.requestedModelRouting,
-			getActiveModel: () => agent?.state.model ?? model,
+			getActiveModel: activeModel,
 			getServiceTierByFamily: () => session?.serviceTierByFamily,
 			getImageAttachments: () => session?.getImageAttachments() ?? [],
 			getPlanModeState: () => session?.getPlanModeState(),
@@ -4604,12 +4625,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					toolSession.deviceOnlyWrite !== true),
 		});
 
-		// Resolve the inline-descriptors setting of `source` against `target`, the
-		// active model by default. `auto` enforces the per-model policy (inline for
+		// Resolve the inline-descriptors setting of `source` against `target`, by
+		// default the model a render describes (`AgentSession.promptModel`), else the
+		// active model. `auto` enforces the per-model policy (inline for
 		// Gemini, off otherwise), so a mid-session model switch re-decides it. Prompt
 		// and agent (description pruning) must agree: every prompt rebuild re-syncs
 		// the agent's pruning.
-		const resolveInlineToolDescriptors = (source: Settings, target = agent?.state.model ?? model): boolean =>
+		const resolveInlineToolDescriptors = (source: Settings, target = activeModel()): boolean =>
 			shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(source), target?.id);
 		// The settings the requests read: the live ones, or while a held settings change keeps the bound prompt, the
 		// ones it was sent with.
@@ -4853,8 +4875,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const appendPrompt = composeAppendPrompt(appendParts, options.appendSystemPrompt);
 			// Owned/in-band tool dialects (non-native) require the full functions-
 			// namespace catalog; native tool calling lets the compact name list suffice.
-			const nativeTools =
-				resolveDialect(cfgToolsFormat.get(renderSettings), agent?.state.model ?? model) === undefined;
+			const nativeTools = resolveDialect(cfgToolsFormat.get(renderSettings), activeModel()) === undefined;
 			const includeWorkspaceTree = cfgIncludeWorkspaceTree.get(renderSettings);
 			if (includeWorkspaceTree && !workspaceTreePromise) {
 				const scan = scanWorkspaceTree();
@@ -5237,10 +5258,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// journals its reminders in the session, and only its injector hears of the
 		// session's compactions: an advisor's history is not the session's. A side
 		// request (`buildSideRequestContext`) is no part of the history either: it
-		// reads the conversation's image drops and changes none.
+		// reads the conversation's image drops and changes none. `loopTicket` is the
+		// ticket of the loop's current model call, for that loop's own requests: only
+		// the main loop's transform has one.
 		const createTransformProviderContext = (
 			injector = new DateCwdReminderInjector(),
 			imageClamp = new ProviderImageClamp(),
+			loopTicket?: () => SendTicket | undefined,
 		) => {
 			const sideImageClamp = imageClamp.sideRequestClamp();
 			return async (context: Context, transformModel: Model, request?: ProviderContextRequest): Promise<Context> => {
@@ -5257,7 +5281,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// cases they own (STB WebP), so this stays the backstop for everything
 				// else, and it runs before the blob broker uploads any of these bytes.
 				transformed = await dropUnreadableContextImages(transformed, transformModel);
-				transformed = await blobBroker.decorateContext(transformed, transformModel);
+				// Provider-file uploads go out under the request's ticket: a side request's own, or the ticket of the
+				// loop's model call the session admitted. A request without one uploads nothing (`provider-files.ts`).
+				transformed = await blobBroker.decorateContext(
+					transformed,
+					transformModel,
+					(request?.ticket as SendTicket | undefined) ?? (request?.sideRequest ? undefined : loopTicket?.()),
+				);
 				// Byte budget after decoration: URL/file-referenced images carry no inline bytes.
 				transformed = clamp.clampImageBytes(transformed, transformModel);
 				// Keep per-request volatility out of the system prompt: the date/cwd
@@ -5273,7 +5303,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const dateCwdReminder = new DateCwdReminderInjector(createSessionDateCwdReminderJournal(sessionManager));
 		// Each forced drop is kept in the session, so a resumed process drops the same images.
 		const mainImageClamp = new ProviderImageClamp(undefined, sessionImageDropRecord(sessionManager));
-		const transformProviderContext = createTransformProviderContext(dateCwdReminder, mainImageClamp);
+		const transformProviderContext = createTransformProviderContext(dateCwdReminder, mainImageClamp, () =>
+			session?.modelCallTicket(),
+		);
 		const onPayload = async (payload: unknown, model?: Model, signal?: AbortSignal) => {
 			return await extensionRunner.emitBeforeProviderRequest(payload, model, signal);
 		};
@@ -5317,26 +5349,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// and side-channel requests (`/btw`, `/omfg`, IRC auto-replies, handoff).
 		// Keeps OpenRouter sticky-routing variants, antigravity endpoint routing,
 		// in-flight caps, and the loop guard consistent across every provider call
-		// the session drives. Wrapped in a per-provider concurrency limiter so
-		// each LLM HTTP request — not the whole subagent lifecycle — holds the
-		// slot, preventing the nested-spawn deadlock from issue #3749.
-		// Every attempt this session sends (primary, side-channel, advisor, cache warming,
-		// image-source retries) passes the session tree's cost gate once it holds its
-		// concurrency slot, and adds its cost to the gate before releasing the slot.
+		// the session drives. It ends at the send point, which puts every attempt
+		// (primary, side-channel, advisor, cache warming, image-source retries) under
+		// the session tree's gates as it puts every other send: the provider's
+		// concurrency slot for the one request alone, not the whole subagent
+		// lifecycle (the nested-spawn deadlock of issue #3749), and the cost gate,
+		// read when the attempt starts and when it goes out, and charged its cost.
 		const settingsBoundStreamFn = wrapStreamFnWithBlobUrlFallback(
-			wrapStreamFnWithProviderConcurrency(
-				settings,
-				guardStreamFn(
-					createSettingsAwareStreamFn(settings, undefined, {
-						canAutoAccept: streamModel =>
-							anthropicSlowModeHasNoSiblingHeadroom(modelRegistry.authStorage, streamModel, session?.sessionId),
-						notify: (level, message) => session?.emitNotice(level, message, "anthropic-slow-mode"),
-						onLane: lane => session?.noteAnthropicSlowModeLane(lane),
-						disableServerSideFallback: options.disableServerSideFallback,
-					}),
-					currentCostGate,
-				),
-			),
+			createSettingsAwareStreamFn(settings, undefined, {
+				canAutoAccept: streamModel =>
+					anthropicSlowModeHasNoSiblingHeadroom(modelRegistry.authStorage, streamModel, session?.sessionId),
+				notify: (level, message) => session?.emitNotice(level, message, "anthropic-slow-mode"),
+				onLane: lane => session?.noteAnthropicSlowModeLane(lane),
+				disableServerSideFallback: options.disableServerSideFallback,
+			}),
 			() => blobBroker.current,
 		);
 		// Outbound credential-pattern redaction follows THIS session's `secrets.enabled` per
@@ -5346,7 +5372,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			withCredentialRedaction(cfgSecretsEnabled.get(settings), () =>
 				settingsBoundStreamFn(streamModel, context, streamOptions),
 			);
-		// Primary-agent (and its auto-learn capture twin) provider options read per
+		// Primary-agent provider options read per
 		// request, so `/settings` changes to budgets, Kimi format, or the Codex
 		// websocket policy reach the next call without a session recreate.
 		const primaryStreamFn: StreamFn = (streamModel, context, streamOptions) =>
@@ -5518,7 +5544,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
 				};
 				if (capture) beforeDispatch.onWireRequest = capture.observe;
-				const stream = primaryStreamFn(streamModel, context, wireOptions);
+				// The call goes out with the ticket its run's admission took from the request builder (`model-call`):
+				// the send point checks it as the last step before the request leaves, after the payload hooks and the
+				// loop's hold, and a call no admission saw is refused before anything is sent.
+				const stream = primaryStreamFn(
+					streamModel,
+					context,
+					carrySendTicket(wireOptions, session.takeModelCallTicket()),
+				);
 				// A request that waited for a provider slot is checked again when it goes out.
 				if (stream instanceof Promise) {
 					stream.catch(error => {
@@ -5669,6 +5702,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					Object.keys(initialServiceTierByFamily).length > 0 ? initialServiceTierByFamily : null,
 				);
 			}
+		}
+		// A spawn's chain role goes on record with the spawn's own model, after the entries above and before the
+		// session claims its selection records; a session that started on another model keeps the records above.
+		if (
+			options.retryFallbackRole &&
+			model &&
+			options.model &&
+			formatModelStringWithRouting(model) === formatModelStringWithRouting(options.model)
+		) {
+			sessionManager.appendModelChange(formatModelStringWithRouting(model), options.retryFallbackRole);
 		}
 
 		// Advisors share this session's extension runner (for the approval gate
@@ -6412,17 +6455,22 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 								await resolveApiKeyOnce(await options.getApiKey(codexModel))
 							: await modelRegistry.getApiKey(codexModel, providerSessionId);
 						if (!codexPrewarmApiKey) return;
-						// Load the transport only for an actual Codex prewarm, not unrelated session setup.
-						const { prewarmOpenAICodexResponses } =
-							await import("@oh-my-pi/pi-ai/providers/openai-codex-responses");
-						await logger.time("prewarmOpenAICodexResponses", prewarmOpenAICodexResponses, codexModel, {
-							apiKey: codexPrewarmApiKey,
-							sessionId: providerSessionId,
-							preferWebsockets: session.preferWebsockets,
-							providerSessionState: session.providerSessionState,
-							serviceTier: session.effectiveServiceTier(codexModel),
-							beforeDispatch: codexPrewarmHold,
-						});
+						// The send point loads the transport only for an actual Codex prewarm; the prewarm opens a
+						// connection and carries no conversation text (`NO_CONVERSATION_REQUESTS["codex-prewarm"]`).
+						await logger.time(
+							"prewarmOpenAICodexResponses",
+							sendCodexPrewarm,
+							codexModel,
+							{
+								apiKey: codexPrewarmApiKey,
+								sessionId: providerSessionId,
+								preferWebsockets: session.preferWebsockets,
+								providerSessionState: session.providerSessionState,
+								serviceTier: session.effectiveServiceTier(codexModel),
+								beforeDispatch: codexPrewarmHold,
+							},
+							noConversation("codex-prewarm"),
+						);
 					} catch (error) {
 						const errorMessage = error instanceof Error ? error.message : String(error);
 						logger.debug("Codex websocket prewarm failed", {
@@ -6534,6 +6582,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			onPayload,
 			onResponse,
 			routeHook: request => session.chooseReplayRoute(request),
+			send: async capture => {
+				try {
+					await session.sendFromCommitted("autolearn-capture", capture);
+				} catch (error) {
+					// Refused as stale after the one rebuild: nothing was sent, and the user hears the cause.
+					if (error instanceof StaleRequestError) {
+						session.emitNotice("warning", `The auto-learn capture was not sent: ${error.message}`, "autolearn");
+					}
+					throw error;
+				}
+			},
 			createAgent: captureOptions => {
 				const captureModel = captureOptions.initialState?.model;
 				const captureSessionId = captureOptions.sessionId;
@@ -6563,7 +6622,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					hideThinkingSummary: agent.hideThinkingSummary,
 					maxRetryDelayMs: agent.maxRetryDelayMs,
 					getToolContext: toolCall => toolContextStore.getContext(toolCall),
-					streamFn: primaryStreamFn,
+					// The capture request's ticketed stream: the session's sender, under the build's ticket.
+					streamFn: captureOptions.streamFn,
 					transformToolCallArguments,
 					// No fallback resolver: only `learn`/`manage_skill` execute here (the rest are refused
 					// copies), and the primary's resolver could reach main-session MCP tools.

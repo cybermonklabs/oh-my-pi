@@ -36,9 +36,10 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
+import { ConversationEdits } from "@oh-my-pi/pi-coding-agent/session/selection/conversation";
 import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { registerSessionReducer } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
-import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { FileSessionStorage, MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 
@@ -1020,6 +1021,7 @@ describe("snapcompact archive read by another model", () => {
 		const agent = new Agent({ initialState: { model: gpt, systemPrompt: [], tools: [], messages } });
 		const host = {
 			agent,
+			conversation: new ConversationEdits(agent, () => {}),
 			settings: Settings.isolated({ "compaction.enabled": false }),
 			model: () => gpt,
 			messages: () => agent.state.messages,
@@ -1402,8 +1404,11 @@ describe("snapcompact archive read by another model", () => {
 	});
 
 	it("stores a valid no-reasoning variant in place of a malformed one beside the archive", async () => {
-		const sessionManager = SessionManager.inMemory();
+		// Stored, so another session can open the transcript with a manager of its own.
+		const storage = new MemorySessionStorage();
+		const sessionManager = SessionManager.create("/cwd", "/sessions", storage, { suppressBreadcrumb: true });
 		await seedArchive(sessionManager, { summary: EXTENSION_SUMMARY });
+		await sessionManager.ensureOnDisk();
 		const compaction = latestCompaction(sessionManager);
 		// A variant with no summary, which the archive reads past: a reader renders one.
 		const malformed = { ...textVariant("malformed variant"), summary: "" };
@@ -1422,8 +1427,15 @@ describe("snapcompact archive read by another model", () => {
 		expect(sent.images.length).toBeGreaterThan(0);
 		expect(sent.images).toEqual(stored?.archive.frames.map(frame => frame.data) ?? []);
 
-		// Another session reads the variant stored in its place without rendering one.
-		const other = startSession(sessionManager, gpt);
+		// Another session reads the variant stored in its place without rendering one. It opens the stored transcript
+		// once this session has ended, with a manager of its own, as a resume does: `createAgentSession` takes one manager
+		// per session, and a session's commit point serves only its own.
+		await sessionManager.flush();
+		await session.dispose();
+		const file = sessionManager.getSessionFile();
+		if (!file) throw new Error("the session stored no transcript");
+		const reopened = await SessionManager.open(file, "/sessions", storage, { suppressBreadcrumb: true });
+		const other = startSession(reopened, gpt);
 		const again = requestContent(await other.session.convertMessagesToLlm(other.session.messages, undefined, claude));
 		expect(again.images).toEqual(sent.images);
 		expect(render).toHaveBeenCalledTimes(1);
@@ -2561,12 +2573,19 @@ process.stdout.write(JSON.stringify({ id: record.id, pid: process.pid }));
 		const sessionManager = SessionManager.create(tempDir, path.join(tempDir, "fork-route"));
 		await seedArchive(sessionManager, { summary: EXTENSION_SUMMARY });
 		await sessionManager.ensureOnDisk();
+		// The session's route hook, which a plain route hook would refuse to sit beside: the fork goes before it.
+		const registered = vi.spyOn(Agent.prototype, "setSessionRouteHook");
 		const { session, mock } = startSession(sessionManager, claude);
+		const sessionHook = registered.mock.calls.at(-1)?.[0];
+		if (!sessionHook) throw new Error("The session registered no route hook");
 		const sessionId = sessionManager.getSessionId();
 		// The run holds its own copy of the messages while its route is chosen; the journal is forked meanwhile.
-		session.agent.setRouteHook(async request => {
-			await sessionManager.fork();
-			return { model: request.model };
+		session.agent.setSessionRouteHook({
+			prepare: async request => {
+				await sessionManager.fork();
+				return sessionHook.prepare(request);
+			},
+			commit: (prepared, run) => sessionHook.commit(prepared, run),
 		});
 		await session.prompt("Continue.");
 		await session.waitForIdle();

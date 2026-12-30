@@ -98,6 +98,7 @@ import {
 	markReplyLeftOut,
 	type ReplyLeftOutCarrier,
 } from "../utils/block-symbols";
+import { refusedDispatch, refuseUnreadableHold } from "../utils/dispatch-hold";
 import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { finalizeErrorDisplayMessage, type RawHttpRequestDump } from "../utils/http-inspector";
@@ -2952,6 +2953,10 @@ const streamAnthropicOnce = (
 					// guard's error. The client's fetch holds the request again (the dispatch hold)
 					// and reads the guards once more in the same step as its send.
 					assertModelCallAllowed(model);
+					// A caller's own client sends through its own fetch, where no hold of this request is read.
+					if (options?.client && !transport) {
+						refuseUnreadableHold(options.beforeDispatch, "An injected Anthropic client");
+					}
 					anthropicRequest =
 						isOAuthToken && client.beta
 							? client.beta.messages.create({ ...wireParams, stream: true }, requestOptions)
@@ -3638,7 +3643,8 @@ const streamAnthropicOnce = (
 						streamedReplayUnsafeContent && caughtFailure instanceof AnthropicStreamRefusalError
 							? (caughtFailure.truncation ?? caughtFailure)
 							: caughtFailure;
-					if (transport) throw streamFailure;
+					// A dispatch hold's refusal sent nothing, and no recovery below sends it again.
+					if (transport || refusedDispatch(streamFailure)) throw streamFailure;
 					const threadRecovery = firstTokenTime === undefined ? threadTurn?.recover(streamFailure) : undefined;
 					if (threadRecovery) {
 						logger.warn(

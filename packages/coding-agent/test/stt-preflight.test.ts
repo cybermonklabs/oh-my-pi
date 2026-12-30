@@ -14,6 +14,10 @@ import {
 	restoreSettingsTestState,
 	type SettingsTestState,
 } from "./helpers/settings-test-state";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 const WHISPER_BASE_REPO = "onnx-community/whisper-base";
 const NEMOTRON_REPO = "csukuangfj2/sherpa-onnx-nemotron-speech-streaming-en-0.6b-160ms-int8-2026-04-25";
@@ -113,7 +117,7 @@ describe("STTController preflight", () => {
 	beforeEach(async () => {
 		state = beginSettingsTest();
 		await Settings.init({ inMemory: true });
-		settings.setModelRole("dictation", "local/whisper-base");
+		settings.setModelRole(selectionWriter, "dictation", "local/whisper-base");
 		vi.spyOn(asrClient.sttClient, "startStream").mockReturnValue({
 			pushAudio: vi.fn(),
 			stop: vi.fn().mockResolvedValue(""),
@@ -147,7 +151,7 @@ describe("STTController preflight", () => {
 	});
 
 	it("cached online model: opens the microphone only after the recognizer is ready", async () => {
-		settings.setModelRole("dictation", "local/nemotron-streaming-en-0.6b");
+		settings.setModelRole(selectionWriter, "dictation", "local/nemotron-streaming-en-0.6b");
 		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(true);
 		const called = Promise.withResolvers<void>();
 		const ready = Promise.withResolvers<void>();
@@ -171,7 +175,7 @@ describe("STTController preflight", () => {
 	});
 
 	it("does not open the microphone when disposed during online recognizer warmup", async () => {
-		settings.setModelRole("dictation", "local/nemotron-streaming-en-0.6b");
+		settings.setModelRole(selectionWriter, "dictation", "local/nemotron-streaming-en-0.6b");
 		vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(true);
 		const called = Promise.withResolvers<void>();
 		const ready = Promise.withResolvers<void>();
@@ -194,7 +198,7 @@ describe("STTController preflight", () => {
 	});
 
 	it("cancels a start still waiting for its model without a warning, then preflights again", async () => {
-		settings.setModelRole("dictation", "local/nemotron-streaming-en-0.6b");
+		settings.setModelRole(selectionWriter, "dictation", "local/nemotron-streaming-en-0.6b");
 		const called = Promise.withResolvers<void>();
 		// Like the worker host: an aborted wait ends as a failed download while the worker keeps loading.
 		const download = vi.spyOn(downloader, "downloadSttModel").mockImplementation((_key, _progress, options) => {
@@ -256,7 +260,7 @@ describe("STTController preflight", () => {
 		expect(isCached).toHaveBeenLastCalledWith("whisper-base");
 
 		// Switch the role model, then stop and re-start the gesture.
-		settings.setModelRole("dictation", "local/whisper-large-v3-turbo");
+		settings.setModelRole(selectionWriter, "dictation", "local/whisper-large-v3-turbo");
 		await controller.toggle(editor, makeOptions()); // recording -> idle
 		expect(controller.state).toBe("idle");
 		await controller.toggle(editor, makeOptions()); // idle -> recording
@@ -273,7 +277,7 @@ describe("STTController preflight", () => {
 	});
 
 	it("falls back to the full parakeet id when the dictation chain is empty", async () => {
-		settings.setModelRole("dictation", "missing/model");
+		settings.setModelRole(selectionWriter, "dictation", "missing/model");
 		const emptyRegistry: STTControllerDependencies["registry"] = {
 			getError: () => undefined,
 			getAvailable: () => [],

@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { APP_NAME, getProjectDir, getPythonEnvDir } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { formatKeyHint } from "@oh-my-pi/pi-tui/key-hint-format";
+import { mintSetupCliWriter } from "../config/selection-settings";
 import { Settings } from "../config/settings";
 import { ModelRegistry } from "../config/model-registry";
 import { resolveRoleChain } from "../config/model-resolver";
@@ -199,7 +200,7 @@ function buildSpeechComponents(settings: Settings, registry: ModelRegistry): Spe
 				const chosen = await selectSetupModel("Speech-to-Text model", sttOptions, current);
 				if (chosen === null) return false;
 				if (isSttModelKey(chosen)) {
-					settings.setModelRole("dictation", `local/${chosen}`);
+					settings.setModelRole(mintSetupCliWriter(), "dictation", `local/${chosen}`);
 					await settings.flush();
 				}
 				return true;
@@ -221,7 +222,7 @@ function buildSpeechComponents(settings: Settings, registry: ModelRegistry): Spe
 				const chosen = await selectSetupModel("Text-to-Speech model", ttsOptions, current);
 				if (chosen === null) return false;
 				if (isTtsLocalModelKey(chosen)) {
-					settings.setModelRole("speech", `local/${chosen}`);
+					settings.setModelRole(mintSetupCliWriter(), "speech", `local/${chosen}`);
 					await settings.flush();
 				}
 				return true;

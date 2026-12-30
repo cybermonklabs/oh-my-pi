@@ -47,8 +47,14 @@ import {
 	all as allSettings,
 	bindEffects,
 	inheritWarnings,
+	isMintedSelectionWriter,
+	isolatedSeedWriter,
+	isSelectionSetting,
 	lookup as lookupSetting,
+	type OrdinarySetting,
 	resetRegistryForTest,
+	type SelectionSettingsWriter,
+	type SettingValueOf,
 	settingValuesEqual,
 	type ValueCacheEntry,
 	type WarnState,
@@ -57,6 +63,7 @@ import {
 import "./all-settings";
 import { cfgDisabledProviders, cfgModelRoles, cfgModelRoleStorage } from "./model-settings";
 import { cfgShellPath } from "../exec/settings";
+import { cfgDefaultThinkingLevel } from "../session/settings";
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Types
@@ -78,6 +85,29 @@ export const PROVENANCE_LABELS: Record<SettingProvenance, string> = {
 /** Raw settings object as stored in YAML */
 export interface RawSettings {
 	[key: string]: unknown;
+}
+
+declare const ISOLATED: unique symbol;
+
+/**
+ * An instance built by {@link Settings.isolated}. Its role methods and the selection settings' handle methods take
+ * a writer-less seeding form, which writes with the `"isolated-seed"` writer; `Settings` refuses that writer on any
+ * other instance. The brand is required, so a plain instance takes no seeding form without a cast, and a cast one
+ * throws on its write path.
+ */
+export type IsolatedSettings = Settings & { readonly [ISOLATED]: true };
+
+/** One planned role write: `value` undefined clears the role in its scope. */
+export interface RoleWrite {
+	readonly role: string;
+	readonly value: string | undefined;
+	readonly scope: "global" | "project";
+}
+
+/** The writes {@link Settings.previewLayered} applies to its copy; `defaultEffort` null unsets the global value. */
+export interface PlannedSelectionWrites {
+	readonly roles?: readonly RoleWrite[];
+	readonly defaultEffort?: SettingValueOf<typeof cfgDefaultThinkingLevel> | null;
 }
 
 type YamlContentGeneration = {
@@ -773,6 +803,12 @@ export class Settings {
 	#layerGeneration = 0;
 	/** Observers of own-layer and scope changes ({@link onLayersChange}). */
 	#layerListeners = new Set<() => void>();
+	/** Set only by {@link Settings.isolated}: the `"isolated-seed"` writer writes this instance. */
+	#isolated = false;
+	/** Open {@link holdChangeListeners} holds; while any is open, change notifications wait in {@link #heldChanges}. */
+	#changeHolds = 0;
+	/** Settings whose change notification waits for the last hold to close, in first-change order. */
+	readonly #heldChanges = new Set<AnySetting>();
 
 	private constructor(options: SettingsOptions = {}) {
 		this.#cwd = path.normalize(options.cwd ?? getProjectDir());
@@ -879,15 +915,17 @@ export class Settings {
 	/**
 	 * Create an in-memory settings instance without affecting the global singleton.
 	 * A supplied storage handle remains shared for runtime data while setting overrides stay non-persistent.
+	 * Its selection settings take the writer-less seeding forms ({@link IsolatedSettings}); its overlays do not.
 	 */
 	static isolated(
 		overrides: Readonly<Record<string, unknown>> = {},
 		options: { storage?: AgentStorageApi | null } = {},
-	): Settings {
+	): IsolatedSettings {
 		const instance = new Settings({ inMemory: true, overrides });
 		instance.#storage = options.storage ?? null;
+		instance.#isolated = true;
 		instance.#rebuildMerged();
-		return instance;
+		return instance as IsolatedSettings;
 	}
 
 	/**
@@ -1218,11 +1256,25 @@ export class Settings {
 	 * Registry plumbing behind `Setting.set` / `Setting.override`: writes `value` for `setting` to the
 	 * global layer (persisted in the background; releases a soft pin, see {@link pinDefaultValue}) or
 	 * the runtime-override layer, then notifies change listeners (process-wide effects apply
-	 * synchronously). On an {@link overlay} both layers are local to the overlay.
+	 * synchronously). On an {@link overlay} both layers are local to the overlay. A selection setting
+	 * takes the form with its writer first (`SelectionSetting.write`, the settings mirror's replay).
 	 *
-	 * @throws Error when the value does not fit the definition's type or fails its `items`/`validate` check.
+	 * @throws Error when the value does not fit the definition's type or fails its `items`/`validate` check,
+	 * or when the writer may not write a selection setting here ({@link #assertSelectionWriter}).
 	 */
-	writeValue(setting: AnySetting, value: unknown, layer: "global" | "override"): void {
+	writeValue(setting: OrdinarySetting<unknown>, value: unknown, layer: "global" | "override"): void;
+	writeValue(writer: SelectionSettingsWriter, setting: AnySetting, value: unknown, layer: "global" | "override"): void;
+	writeValue(
+		...args:
+			| [AnySetting, unknown, "global" | "override"]
+			| [SelectionSettingsWriter, AnySetting, unknown, "global" | "override"]
+	): void {
+		const [writer, setting, value, layer] = args.length === 4 ? args : [undefined, ...args];
+		this.#assertSelectionWriter(setting, writer);
+		this.#writeValue(setting, value, layer);
+	}
+
+	#writeValue(setting: AnySetting, value: unknown, layer: "global" | "override"): void {
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "writeValue", id: setting.id, value, layer });
 		setting.assertWritable(value);
 		if (layer === "override" && setting === cfgModelRoles) {
@@ -1247,9 +1299,19 @@ export class Settings {
 	/**
 	 * Registry plumbing behind `Setting.unset`: removes `setting` from the global layer (the removal
 	 * is persisted in the background) and releases its soft pin, so the remaining layers — or else
-	 * the default — supply the value.
+	 * the default — supply the value. A selection setting takes the form with its writer first.
+	 *
+	 * @throws Error when the writer may not write a selection setting here ({@link #assertSelectionWriter}).
 	 */
-	unsetGlobalValue(setting: AnySetting): void {
+	unsetGlobalValue(setting: OrdinarySetting<unknown>): void;
+	unsetGlobalValue(writer: SelectionSettingsWriter, setting: AnySetting): void;
+	unsetGlobalValue(...args: [AnySetting] | [SelectionSettingsWriter, AnySetting]): void {
+		const [writer, setting] = args.length === 2 ? args : [undefined, ...args];
+		this.#assertSelectionWriter(setting, writer);
+		this.#unsetGlobalValue(setting);
+	}
+
+	#unsetGlobalValue(setting: AnySetting): void {
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "unsetGlobalValue", id: setting.id });
 		const current = getByPath(this.#global, setting.segments);
 		if (current === undefined && !this.#softPins.has(setting)) return;
@@ -1265,11 +1327,20 @@ export class Settings {
 	 * Registry plumbing behind `Setting.setEntry`: writes `value` as the `key` entry of record `setting`
 	 * in the global layer (`undefined` removes the entry). The record's other entries, and every entry
 	 * another layer supplies, stay untouched, and only that entry is persisted; otherwise like a global
-	 * {@link writeValue}.
+	 * {@link writeValue}. A selection setting takes the form with its writer first.
 	 *
-	 * @throws Error when `setting` is not a record or the entry fails the definition's `validate` check.
+	 * @throws Error when `setting` is not a record or the entry fails the definition's `validate` check,
+	 * or when the writer may not write a selection setting here ({@link #assertSelectionWriter}).
 	 */
-	writeEntry(setting: AnySetting, key: string, value: unknown): void {
+	writeEntry(setting: OrdinarySetting<unknown>, key: string, value: unknown): void;
+	writeEntry(writer: SelectionSettingsWriter, setting: AnySetting, key: string, value: unknown): void;
+	writeEntry(...args: [AnySetting, string, unknown] | [SelectionSettingsWriter, AnySetting, string, unknown]): void {
+		const [writer, setting, key, value] = args.length === 4 ? args : [undefined, ...args];
+		this.#assertSelectionWriter(setting, writer);
+		this.#writeEntry(setting, key, value);
+	}
+
+	#writeEntry(setting: AnySetting, key: string, value: unknown): void {
 		if (setting.type !== "record") throw new Error(`Setting ${setting.id} is not a record`);
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "writeEntry", id: setting.id, key, value });
 		if (value !== undefined) setting.assertWritable({ [key]: value });
@@ -1295,11 +1366,25 @@ export class Settings {
 	/**
 	 * Registry plumbing behind `Setting.setMember`: adds (`member`) or removes `item` in list `setting`
 	 * of the global layer, seeded from the default when that layer has no list, so the persisted list
-	 * changes by that item only; otherwise like a global {@link writeValue}.
+	 * changes by that item only; otherwise like a global {@link writeValue}. The form with a writer first
+	 * serves the settings mirror's replay, whose writer writes any setting.
 	 *
-	 * @throws Error when `setting` is not a list or the resulting list fails its `items`/`validate` check.
+	 * @throws Error when `setting` is not a list or the resulting list fails its `items`/`validate` check,
+	 * or when the writer may not write a selection setting here ({@link #assertSelectionWriter}).
 	 */
-	writeMember(setting: AnySetting, item: string, { member }: { member: boolean }): void {
+	writeMember(setting: OrdinarySetting<unknown>, item: string, options: { member: boolean }): void;
+	writeMember(writer: SelectionSettingsWriter, setting: AnySetting, item: string, options: { member: boolean }): void;
+	writeMember(
+		...args:
+			| [AnySetting, string, { member: boolean }]
+			| [SelectionSettingsWriter, AnySetting, string, { member: boolean }]
+	): void {
+		const [writer, setting, item, options] = args.length === 4 ? args : [undefined, ...args];
+		this.#assertSelectionWriter(setting, writer);
+		this.#writeMember(setting, item, options);
+	}
+
+	#writeMember(setting: AnySetting, item: string, { member }: { member: boolean }): void {
 		if (setting.type !== "array") throw new Error(`Setting ${setting.id} is not a list`);
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "writeMember", id: setting.id, item, member });
 		const list = getByPath(this.#global, setting.segments);
@@ -1308,7 +1393,7 @@ export class Settings {
 		if (present === member && !this.#softPins.has(setting)) return;
 		let next = [...base];
 		if (present !== member) next = member ? [...base, item] : base.filter(entry => entry !== item);
-		this.writeValue(setting, next, "global");
+		this.#writeValue(setting, next, "global");
 	}
 
 	/**
@@ -1334,13 +1419,23 @@ export class Settings {
 	 * Registry plumbing behind `Setting.pinDefault`: overrides `setting` with its default unless a
 	 * layer configures it, keeping the override soft — a global write or unset of the setting, or a
 	 * disk reload or re-scope that makes a persisted layer configure it, drops it, and an explicit
-	 * override/clear ends it.
+	 * override/clear ends it. A selection setting takes the form with its writer first.
+	 *
+	 * @throws Error when the writer may not write a selection setting here ({@link #assertSelectionWriter}).
 	 */
-	pinDefaultValue(setting: AnySetting): void {
+	pinDefaultValue(setting: OrdinarySetting<unknown>): void;
+	pinDefaultValue(writer: SelectionSettingsWriter, setting: AnySetting): void;
+	pinDefaultValue(...args: [AnySetting] | [SelectionSettingsWriter, AnySetting]): void {
+		const [writer, setting] = args.length === 2 ? args : [undefined, ...args];
+		this.#assertSelectionWriter(setting, writer);
+		this.#pinDefaultValue(setting);
+	}
+
+	#pinDefaultValue(setting: AnySetting): void {
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "pinDefaultValue", id: setting.id });
 		const value = setting.default;
 		if (value === undefined || this.isConfigured(setting)) return;
-		this.writeValue(setting, value, "override");
+		this.#writeValue(setting, value, "override");
 		this.#softPins.add(setting);
 	}
 
@@ -1361,8 +1456,21 @@ export class Settings {
 		return settled;
 	}
 
-	/** Registry plumbing behind `Setting.clearOverride`: drops the runtime override of `setting`. */
-	clearOverrideValue(setting: AnySetting): void {
+	/**
+	 * Registry plumbing behind `Setting.clearOverride`: drops the runtime override of `setting`. A
+	 * selection setting takes the form with its writer first.
+	 *
+	 * @throws Error when the writer may not write a selection setting here ({@link #assertSelectionWriter}).
+	 */
+	clearOverrideValue(setting: OrdinarySetting<unknown>): void;
+	clearOverrideValue(writer: SelectionSettingsWriter, setting: AnySetting): void;
+	clearOverrideValue(...args: [AnySetting] | [SelectionSettingsWriter, AnySetting]): void {
+		const [writer, setting] = args.length === 2 ? args : [undefined, ...args];
+		this.#assertSelectionWriter(setting, writer);
+		this.#clearOverrideValue(setting);
+	}
+
+	#clearOverrideValue(setting: AnySetting): void {
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "clearOverrideValue", id: setting.id });
 		if (setting === cfgModelRoles) {
 			this.#savedRuntimeModelRoleOverrides.clear();
@@ -1396,8 +1504,15 @@ export class Settings {
 		if (!Object.is(setting.get(this), prev)) this.#notifyChange(setting);
 	}
 
-	/** Runs the listeners observing `setting`, then forwards the change to overlay children. */
+	/**
+	 * Runs the listeners observing `setting`, then forwards the change to overlay children; while a
+	 * {@link holdChangeListeners} hold is open, queues it for the last hold's close instead.
+	 */
 	#notifyChange(setting: AnySetting): void {
+		if (this.#changeHolds > 0) {
+			this.#heldChanges.add(setting);
+			return;
+		}
 		const listeners = this.#changeListeners[setting.slot];
 		if (listeners) runChangeListeners(listeners, setting);
 		if (this.#childForwarders.size > 0) runChangeListeners(this.#childForwarders, setting);
@@ -1413,6 +1528,57 @@ export class Settings {
 		return () => {
 			for (const source of sources) this.#changeListeners[source.slot]?.delete(listener);
 		};
+	}
+
+	/**
+	 * Holds every change notification of this instance ({@link onEffectiveChange} listeners and overlay
+	 * children) until the returned hold is disposed, so a batch of writes (a selection commit's roles and
+	 * default effort) reaches its observers as one: when the last open hold closes, each setting that
+	 * changed meanwhile is notified once, in the order it first changed, with every write of the batch
+	 * already readable. Reads are not held. Disposing a hold twice closes it once.
+	 */
+	holdChangeListeners(): Disposable {
+		this.#changeHolds++;
+		let open = true;
+		return {
+			[Symbol.dispose]: () => {
+				if (!open) return;
+				open = false;
+				if (--this.#changeHolds > 0) return;
+				const held = [...this.#heldChanges];
+				this.#heldChanges.clear();
+				for (const setting of held) this.#notifyChange(setting);
+			},
+		};
+	}
+
+	/**
+	 * The write path's check of a selection setting's writer (INFRA-3570 design section 5): the writer
+	 * must come from `config/selection-settings.ts`, and the `"isolated-seed"` writer writes only an
+	 * instance built by {@link Settings.isolated}. A write with no writer (a cast past the types) throws.
+	 *
+	 * @throws Error when `setting` is a selection setting that `writer` may not write here.
+	 */
+	#assertSelectionWriter(setting: AnySetting, writer: SelectionSettingsWriter | undefined): void {
+		if (!isSelectionSetting(setting)) return;
+		if (writer === undefined) {
+			throw new Error(`Setting ${setting.id} is a selection setting: only a selection settings writer writes it`);
+		}
+		if (!isMintedSelectionWriter(writer)) {
+			throw new Error(
+				`Setting ${setting.id} is a selection setting: its writer was not minted by config/selection-settings`,
+			);
+		}
+		if (writer.holder === "isolated-seed" && !this.#isolated) {
+			throw new Error(
+				`Setting ${setting.id} is a selection setting: the isolated-seed writer writes only a Settings.isolated() instance`,
+			);
+		}
+	}
+
+	/** The writer of a writer-less role write: the isolated-seed writer on an isolated instance, else none. */
+	#seedWriter(): SelectionSettingsWriter | undefined {
+		return this.#isolated ? isolatedSeedWriter() : undefined;
 	}
 
 	/** Set once this instance is discarded; background saves become no-ops. */
@@ -2124,9 +2290,27 @@ export class Settings {
 	 * left untouched. The guard is precise so that a later clear, a late
 	 * `overrideModelRoles`, or a storage-mode transition does not leave a
 	 * stale skip in place.
+	 *
+	 * `modelRoles` is a selection setting: the writer comes first, or an isolated
+	 * instance seeds it without one.
+	 *
+	 * @throws Error when the writer may not write `modelRoles` here ({@link #assertSelectionWriter}).
 	 */
-	setModelRole(role: ModelRole | string, modelId: string | undefined): void {
+	setModelRole(this: IsolatedSettings, role: ModelRole | string, modelId: string | undefined): void;
+	setModelRole(writer: SelectionSettingsWriter, role: ModelRole | string, modelId: string | undefined): void;
+	setModelRole(
+		...args:
+			| [ModelRole | string, string | undefined]
+			| [SelectionSettingsWriter, ModelRole | string, string | undefined]
+	): void {
+		const [writer, role, modelId] = args.length === 3 ? args : [this.#seedWriter(), ...args];
+		this.#assertSelectionWriter(cfgModelRoles, writer);
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "setModelRole", role, modelId });
+		this.#writeModelRole(role, modelId);
+	}
+
+	/** {@link setModelRole}'s write, once its writer passed. */
+	#writeModelRole(role: ModelRole | string, modelId: string | undefined): void {
 		const prev = cfgModelRoles.get(this);
 		// Re-setting the persisted role (or clearing an absent one) stages no config.yml rewrite;
 		// the runtime-override sync below still applies.
@@ -2169,19 +2353,46 @@ export class Settings {
 		return !!this.getProjectModelRole(role);
 	}
 	/**
-	 * Set a model role in the current project's settings layer.
+	 * Set a model role in the current project's settings layer. The writer comes first, or an
+	 * isolated instance seeds it without one.
+	 *
+	 * @throws Error when the writer may not write `modelRoles` here ({@link #assertSelectionWriter}).
 	 */
-	setProjectModelRole(role: ModelRole | string, modelId: string): void {
+	setProjectModelRole(this: IsolatedSettings, role: ModelRole | string, modelId: string): void;
+	setProjectModelRole(writer: SelectionSettingsWriter, role: ModelRole | string, modelId: string): void;
+	setProjectModelRole(
+		...args: [ModelRole | string, string] | [SelectionSettingsWriter, ModelRole | string, string]
+	): void {
+		const [writer, role, modelId] = args.length === 3 ? args : [this.#seedWriter(), ...args];
+		this.#assertSelectionWriter(cfgModelRoles, writer);
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "setProjectModelRole", role, modelId });
+		this.#writeProjectModelRole(role, modelId);
+	}
+
+	/** {@link setProjectModelRole}'s write, once its writer passed. */
+	#writeProjectModelRole(role: ModelRole | string, modelId: string): void {
 		this.#setProjectModelRoleValue(role, modelId);
 		this.#captureRuntimeModelRoleOverride(role);
 		this.#updateRuntimeModelRoleOverride(role, modelId);
 	}
+
 	/**
-	 * Clear a model role from the current project's settings layer.
+	 * Clear a model role from the current project's settings layer. The writer comes first, or an
+	 * isolated instance seeds it without one.
+	 *
+	 * @throws Error when the writer may not write `modelRoles` here ({@link #assertSelectionWriter}).
 	 */
-	clearProjectModelRole(role: ModelRole | string): void {
+	clearProjectModelRole(this: IsolatedSettings, role: ModelRole | string): void;
+	clearProjectModelRole(writer: SelectionSettingsWriter, role: ModelRole | string): void;
+	clearProjectModelRole(...args: [ModelRole | string] | [SelectionSettingsWriter, ModelRole | string]): void {
+		const [writer, role] = args.length === 2 ? args : [this.#seedWriter(), ...args];
+		this.#assertSelectionWriter(cfgModelRoles, writer);
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "clearProjectModelRole", role });
+		this.#clearProjectModelRoleValue(role);
+	}
+
+	/** {@link clearProjectModelRole}'s write, once its writer passed. */
+	#clearProjectModelRoleValue(role: ModelRole | string): void {
 		this.#setProjectModelRoleValue(role, null);
 		this.#captureRuntimeModelRoleOverride(role);
 		this.#updateRuntimeModelRoleOverride(role, undefined);
@@ -2287,10 +2498,17 @@ export class Settings {
 		return normalized;
 	}
 
-	/*
-	 * Override model roles (helper for modelRoles record).
+	/**
+	 * Override model roles (helper for modelRoles record). The writer comes first, or an isolated
+	 * instance seeds them without one.
+	 *
+	 * @throws Error when the writer may not write `modelRoles` here ({@link #assertSelectionWriter}).
 	 */
-	overrideModelRoles(roles: ReadOnlyDict<string>): void {
+	overrideModelRoles(this: IsolatedSettings, roles: ReadOnlyDict<string>): void;
+	overrideModelRoles(writer: SelectionSettingsWriter, roles: ReadOnlyDict<string>): void;
+	overrideModelRoles(...args: [ReadOnlyDict<string>] | [SelectionSettingsWriter, ReadOnlyDict<string>]): void {
+		const [writer, roles] = args.length === 2 ? args : [this.#seedWriter(), ...args];
+		this.#assertSelectionWriter(cfgModelRoles, writer);
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "overrideModelRoles", roles: { ...roles } });
 		const next = this.#modelRolesFromLayer(this.#overrides);
 		for (const [role, modelId] of Object.entries(roles)) {
@@ -2300,6 +2518,40 @@ export class Settings {
 			}
 		}
 		this.#setRuntimeModelRoleOverrides(next);
+	}
+
+	/**
+	 * The layered settings as they would read with `planned` written (INFRA-3570 design section 1,
+	 * "Presets" step 2): a detached in-memory copy of this instance's own layers, reading through to the
+	 * same overlay parent, with each planned write applied by the path that write itself takes. A higher
+	 * layer therefore still decides over a planned lower write: a `--config` overlay or the project over a
+	 * planned global role, a runtime override over a planned default effort. Writes nothing here: no
+	 * layer, save, change listener or mirror of this instance changes.
+	 */
+	previewLayered(planned: PlannedSelectionWrites): Settings {
+		const view = new Settings({ inMemory: true, cwd: this.#cwd, agentDir: this.#agentDir });
+		view.#storage = this.#storage;
+		view.#parent = this.#parent;
+		view.#derived = this.#derived;
+		view.#global = structuredClone(this.#global);
+		view.#project = structuredClone(this.#project);
+		view.#configOverlay = structuredClone(this.#configOverlay);
+		view.#overrides = structuredClone(this.#overrides);
+		view.#softPins = new Set(this.#softPins);
+		view.#savedRuntimeModelRoleOverrides = new Map(this.#savedRuntimeModelRoleOverrides);
+		view.#projectShellPathSource = this.#projectShellPathSource;
+		view.#overlayShellPathSource = this.#overlayShellPathSource;
+		inheritWarnings(view, this);
+		view.#rebuildMerged();
+		for (const { role, value, scope } of planned.roles ?? []) {
+			if (scope === "global") view.#writeModelRole(role, value);
+			else if (value === undefined) view.#clearProjectModelRoleValue(role);
+			else view.#writeProjectModelRole(role, value);
+		}
+		const effort = planned.defaultEffort;
+		if (effort === null) view.#unsetGlobalValue(cfgDefaultThinkingLevel);
+		else if (effort !== undefined) view.#writeValue(cfgDefaultThinkingLevel, effort, "global");
+		return view;
 	}
 
 	// ─────────────────────────────────────────────────────────────────────────

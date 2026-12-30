@@ -2,6 +2,7 @@
 // function nested in its callback, which runs after the gate has answered: no stop is held for the call it gated.
 interface Agent {
 	setRouteHook(hook: (() => void) | undefined, onRouteChange?: () => void): void;
+	setSessionRouteHook(hook: { prepare(): unknown; commit(): unknown } | undefined): void;
 	addBeforeModelCall(gate: (context: unknown, signal: unknown, call: unknown) => unknown): () => void;
 }
 
@@ -14,10 +15,7 @@ export class AgentSession {
 			queueMicrotask(() => void this.#returnToRequestedModel(call, signal));
 			return undefined;
 		});
-		this.agent.setRouteHook(
-			() => undefined,
-			() => undefined,
-		);
+		this.agent.setSessionRouteHook({ prepare: () => undefined, commit: () => undefined });
 		this.agent.setRouteHook(undefined);
 	}
 

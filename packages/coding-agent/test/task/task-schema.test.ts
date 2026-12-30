@@ -13,6 +13,10 @@ import * as seanceModule from "@oh-my-pi/pi-coding-agent/task/seance";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 let taskSchemaSessionIndex = 0;
 
@@ -444,7 +448,7 @@ describe("task spawn validation", () => {
 		expect(tool.description).toContain("`mock/original-role` (smol)");
 		expect(tool.description).toContain("mock/original-allowed");
 
-		session.settings.overrideModelRoles({ smol: "mock/replacement-role" });
+		session.settings.overrideModelRoles(selectionWriter, { smol: "mock/replacement-role" });
 		cfgTaskPerCallModelAllow.override(session.settings, ["mock/replacement-role", "mock/replacement-allowed"]);
 		const refreshed = tool.description;
 		expect(refreshed).toContain("`mock/replacement-role` (smol)");

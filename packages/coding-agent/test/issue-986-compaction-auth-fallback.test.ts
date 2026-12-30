@@ -14,6 +14,10 @@ import { getTestModel } from "./helpers/model-fixtures";
 import { assistantMsg, userMsg } from "./utilities";
 
 import { cfgRetryBaseDelayMs, cfgRetryEnabled, cfgRetryMaxRetries } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { mintCommitPointWriter } from "@oh-my-pi/pi-coding-agent/config/selection-settings";
+
+/** Model roles and the default effort take a selection settings writer: the session commit point's (INFRA-3570). */
+const selectionWriter = mintCommitPointWriter();
 
 describe("issue #986 compaction auth fallback", () => {
 	let tempDir: TempDir;
@@ -264,8 +268,8 @@ describe("issue #986 compaction auth fallback", () => {
 	it("skips unauthenticated cross-provider candidates before enforcing the native boundary", async () => {
 		const { apiKeySpy, crossProviderModel, currentModel, sameProviderModel, triggerAutoCompaction } =
 			await createAutoNativeFallbackSession();
-		session.settings.setModelRole("smol", `${crossProviderModel.provider}/${crossProviderModel.id}`);
-		session.settings.setModelRole("slow", `${sameProviderModel.provider}/${sameProviderModel.id}`);
+		session.settings.setModelRole(selectionWriter, "smol", `${crossProviderModel.provider}/${crossProviderModel.id}`);
+		session.settings.setModelRole(selectionWriter, "slow", `${sameProviderModel.provider}/${sameProviderModel.id}`);
 		apiKeySpy.mockImplementation(async model =>
 			model.provider === crossProviderModel.provider ? undefined : "test-key",
 		);
