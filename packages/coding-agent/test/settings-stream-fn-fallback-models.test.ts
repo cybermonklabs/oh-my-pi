@@ -1,7 +1,13 @@
 import { describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgProvidersAnthropicServerSideFallbackModels } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { createSettingsAwareStreamFn } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
@@ -31,7 +37,7 @@ describe("providers.anthropic.serverSideFallbackModels", () => {
 	const fable = { id: "claude-fable-5", api: "anthropic-messages", provider: "anthropic" } as Model;
 	it.each<[string, unknown[], string[]]>([
 		["keeps configured order", ["claude-opus-5", "claude-opus-4-8"], ["claude-opus-5", "claude-opus-4-8"]],
-		["drops non-string and blank entries", [1, "claude-opus-5", null, "  "], ["claude-opus-5"]],
+		["drops non-string and blank entries", [1, "claude-opus-4-8", null, "  "], ["claude-opus-4-8"]],
 		["trims whitespace", [" claude-opus-5 ", "\tclaude-opus-4-8\n"], ["claude-opus-5", "claude-opus-4-8"]],
 		["caps at three", ["m1", "m2", "m3", "m4", "m5"], ["m1", "m2", "m3"]],
 		["empty chain disables fallbacks", [], []],
@@ -86,5 +92,71 @@ describe("providers.anthropic.serverSideFallbackModels", () => {
 		} finally {
 			warn.mockRestore();
 		}
+	});
+});
+
+function sseReply(): Response {
+	const usage = { input_tokens: 10, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+	const message = { id: "msg_1", type: "message", role: "assistant", content: [], model: "claude-fable-5", usage };
+	const events: Array<Record<string, unknown>> = [
+		{ type: "message_start", message: { ...message, stop_reason: null, stop_sequence: null } },
+		{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+		{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } },
+		{ type: "content_block_stop", index: 0 },
+		{ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } },
+		{ type: "message_stop" },
+	];
+	const body = events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+	return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+}
+
+/** Sends one request through the settings-aware stream, with settings read from a config.yml, and returns it. */
+async function sendWithConfig(configYml: string) {
+	const model = getBundledModel("anthropic", "claude-fable-5");
+	if (!model) throw new Error("Expected bundled anthropic claude-fable-5");
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "server-side-fallback-"));
+	try {
+		await fs.writeFile(path.join(dir, "config.yml"), configYml);
+		const settings = await Settings.loadReadOnly({ agentDir: dir, cwd: dir });
+		const sent: Array<{ body: Record<string, unknown>; betas: string }> = [];
+		const fetch = (async (_url: unknown, init?: RequestInit) => {
+			sent.push({
+				body: JSON.parse(requestBodyText(init) ?? "{}"),
+				betas: new Headers(init?.headers).get("anthropic-beta") ?? "",
+			});
+			return sseReply();
+		}) as FetchImpl;
+		const context: Context = { messages: [{ role: "user", content: "hi", timestamp: 0 }] };
+		const stream = await createSettingsAwareStreamFn(settings)(model, context, {
+			apiKey: "sk-ant-api03-test",
+			fetch,
+		});
+		await stream.result();
+		return sent[0];
+	} finally {
+		await fs.rm(dir, { recursive: true, force: true });
+	}
+}
+
+describe("providers.anthropic.serverSideFallbackModels from config.yml", () => {
+	it("sends the configured chain on the wire", async () => {
+		const sent = await sendWithConfig(
+			[
+				"providers:",
+				"  anthropic:",
+				"    serverSideFallback: true",
+				"    serverSideFallbackModels:",
+				"      - claude-opus-5",
+				"      - claude-opus-4-8",
+				"",
+			].join("\n"),
+		);
+		expect(sent?.betas).toContain("server-side-fallback-2026-06-01");
+		expect(sent?.body.fallbacks).toEqual([{ model: "claude-opus-5" }, { model: "claude-opus-4-8" }]);
+	});
+
+	it("sends the catalog chain when the key is not set", async () => {
+		const sent = await sendWithConfig(["providers:", "  anthropic:", "    serverSideFallback: true", ""].join("\n"));
+		expect(sent?.body.fallbacks).toEqual([{ model: "claude-opus-5" }]);
 	});
 });
