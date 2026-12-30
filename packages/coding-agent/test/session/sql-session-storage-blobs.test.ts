@@ -31,6 +31,7 @@ import {
 import { getAgentDir, getBlobsDir, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { SQL } from "bun";
+import { heldClientError, heldDriverText } from "../helpers/driver-text";
 import {
 	type GatedClient,
 	gatedClient,
@@ -1867,8 +1868,9 @@ describe("session blobs in the SQL session storage", () => {
 				expect((await db.row(sessionFile))?.content ?? "").toContain(IMAGE_HASH);
 				// The write waited for its blob before it began, so it ran once: without that wait its first
 				// transaction would find the row missing, roll back, and run again once the blob landed. A first
-				// write makes the row if it is missing, which MySQL spells `INSERT IGNORE INTO`.
-				const sessionRow = new RegExp(`^INSERT (?:IGNORE )?INTO \\S*\\b${db.table} \\(`);
+				// write makes the row if it is missing, which MySQL spells `INSERT IGNORE INTO`. Start-up's grants probe of
+				// the table (`INSERT … WHERE 1 = 0`) inserts no row and is not counted.
+				const sessionRow = new RegExp(`^INSERT (?:IGNORE )?INTO \\S*\\b${db.table} \\((?!.* WHERE 1 = 0$)`);
 				expect(queries.filter(query => sessionRow.test(query))).toHaveLength(1);
 				await manager.close();
 			});
@@ -2250,7 +2252,8 @@ describe("session blobs in the SQL session storage", () => {
 								sweeperQueries.push(statement.sql);
 							}),
 					});
-					const sessionRow = new RegExp(`^INSERT (?:IGNORE )?INTO \\S*\\b${db.table} \\(`);
+					// A session row's insert; start-up's grants probe of the table (`… WHERE 1 = 0`) inserts none.
+					const sessionRow = new RegExp(`^INSERT (?:IGNORE )?INTO \\S*\\b${db.table} \\((?!.* WHERE 1 = 0$)`);
 					let gate: GatedClient | undefined;
 					const queries: string[] = [];
 					const writer = await db.open({
@@ -2356,7 +2359,8 @@ describe("session blobs in the SQL session storage", () => {
 								),
 						}),
 					];
-					const sessionRow = new RegExp(`^INSERT (?:IGNORE )?INTO \\S*\\b${db.table} \\(`);
+					// A session row's insert; start-up's grants probe of the table (`… WHERE 1 = 0`) inserts none.
+					const sessionRow = new RegExp(`^INSERT (?:IGNORE )?INTO \\S*\\b${db.table} \\((?!.* WHERE 1 = 0$)`);
 					const p = await writeImageSession(db, storage, [IMAGE_BYTES]);
 					const content = (await db.row(p))?.content ?? "";
 					const [a, k1, k2, z] = ["a", "k1", "k2", "z"].map(name => db.dir.join("sessions", `${name}.jsonl`)) as [
@@ -2586,15 +2590,17 @@ describe("session blobs in the SQL session storage", () => {
 			// A replacing rename whose every attempt meets a destination created after its read: the collision is
 			// injected into each attempt's UPDATE (T4 above is the real one). After as many attempts as a
 			// deadlock's retry (5), the rename rejects with SessionRenameRaceError, the last collision its cause,
-			// and nothing changed.
+			// and nothing changed. The collision reaches the store as the client's errors do, held: the cause's
+			// message is the client's codes alone, and it keeps the client's own error as `driverError`.
 			it("rejects with SessionRenameRaceError, changing nothing, a rename whose every attempt meets a new destination", async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const renameRow = new RegExp(`^UPDATE \\S*\\b${db.table} SET path\\b`);
 				let collisions = 0;
+				let lastCollision: Error | undefined;
 				const collide = (query: string): void => {
 					if (!renameRow.test(query)) return;
 					collisions++;
-					throw Object.assign(
+					lastCollision = Object.assign(
 						new Error("Duplicate entry (injected)"),
 						{
 							mysql: { errno: 1062 },
@@ -2602,6 +2608,7 @@ describe("session blobs in the SQL session storage", () => {
 							sqlite: { code: "SQLITE_CONSTRAINT_PRIMARYKEY" },
 						}[adapter],
 					);
+					throw lastCollision;
 				};
 				const collided = (transaction: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 					unsafe(query, values) {
@@ -2628,17 +2635,27 @@ describe("session blobs in the SQL session storage", () => {
 				await renamer.drain();
 
 				const error = await rejection(renamer.rename(src, dst));
+				const cause = error instanceof Error ? error.cause : undefined;
 				expect({
 					name: error instanceof Error ? error.name : undefined,
 					raced: error instanceof SessionRenameRaceError ? [error.src, error.dst, error.attempts] : undefined,
-					cause: error instanceof Error && error.cause instanceof Error ? error.cause.message : undefined,
+					cause: cause instanceof Error ? cause.message : undefined,
+					causeHoldsLastCollision: cause instanceof Error && heldClientError(cause) === lastCollision,
+					causeWords: cause instanceof Error ? heldDriverText(cause) : undefined,
 					collisions,
 					paths: await db.paths(),
 					src: (await db.row(src))?.content,
 				}).toEqual({
 					name: "SessionRenameRaceError",
 					raced: [src, dst, 5],
-					cause: "Duplicate entry (injected)",
+					// MySQL's injected collision carries its error number alone, and the message names that number.
+					cause: {
+						mysql: "SQL client error 1062",
+						postgres: "SQL client error 23505",
+						sqlite: "SQL client error SQLITE_CONSTRAINT_PRIMARYKEY",
+					}[adapter],
+					causeHoldsLastCollision: true,
+					causeWords: "Duplicate entry (injected)",
 					collisions: 5,
 					paths: [src],
 					src: content,
@@ -3367,16 +3384,32 @@ describe("session blobs in the SQL session storage", () => {
 	});
 
 	it("refuses to start on MySQL when the blob table has no primary key or the login cannot insert into it", async () => {
-		const refused = String(
+		// The blob table without its key.
+		const keyless = String(
 			await rejection(
 				SqlSessionStorage.create({
-					client: mysqlStub((sql, values) => {
-						// The blob table without its key.
-						if (sql.includes("information_schema.KEY_COLUMN_USAGE") && String(values?.[0]).endsWith("_blobs")) {
-							return [];
-						}
+					client: mysqlStub(
+						(sql, values) =>
+							sql.includes("information_schema.KEY_COLUMN_USAGE") && String(values?.[0]).endsWith("_blobs")
+								? []
+								: undefined,
+						[],
+					),
+					claims: false,
+				}),
+			),
+		);
+		// A login the server refuses the blob table's insert probe for want of the privilege: the grants check, which
+		// runs before the table check, names the table and the grant.
+		const insertless = String(
+			await rejection(
+				SqlSessionStorage.create({
+					client: mysqlStub(sql => {
 						if (sql.startsWith("INSERT INTO omp_session_files_blobs") && sql.endsWith("WHERE 1 = 0")) {
-							throw new Error("INSERT command denied to user 'agent'@'%' for table 'omp_session_files_blobs'");
+							throw Object.assign(
+								new Error("INSERT command denied to user 'agent'@'%' for table 'omp_session_files_blobs'"),
+								{ code: "ERR_MYSQL_SERVER_ERROR", errno: 1142, sqlState: "42000" },
+							);
 						}
 						return undefined;
 					}, []),
@@ -3384,8 +3417,8 @@ describe("session blobs in the SQL session storage", () => {
 				}),
 			),
 		);
-		expect(refused).toContain("table omp_session_files_blobs has no primary key");
-		expect(refused).toContain("the store's login cannot INSERT on table omp_session_files_blobs");
+		expect(keyless).toContain("table omp_session_files_blobs has no primary key");
+		expect(insertless).toContain("Grant it INSERT on table omp_session_files_blobs.");
 	});
 });
 

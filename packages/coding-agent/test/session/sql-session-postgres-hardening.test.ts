@@ -15,7 +15,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { resolveSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
 import { pgOpening } from "@oh-my-pi/pi-coding-agent/session/sql-session-postgres-settings";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir, toError } from "@oh-my-pi/pi-utils";
 import {
 	postgresWriteIdleCapMs,
 	SESSION_LEASE_EXPIRY_MS,
@@ -24,6 +24,7 @@ import {
 	type SqlSessionStorageClient,
 	type SqlSessionStorageResult,
 	type SqlSessionStorageTransaction,
+	StoreError,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SQL } from "bun";
 import {
@@ -36,6 +37,18 @@ import {
 	type WireRecord,
 } from "./sql-session-lease-fixture";
 import { recordingClient, type SentStatement } from "./sql-statement-recorder";
+
+/**
+ * The driver's own text a refusal keeps where no printer reads it: under its cause's `driverError`, or, when the
+ * store itself refused, under that `StoreError`'s cause; "" if none.
+ */
+function heldDriverText(error: unknown): string {
+	const cause = error instanceof Error ? error.cause : undefined;
+	const held = cause instanceof Error ? Reflect.get(cause, "driverError") : undefined;
+	const driver =
+		held instanceof StoreError && held.cause instanceof Error ? Reflect.get(held.cause, "driverError") : held;
+	return driver instanceof Error ? driver.message : "";
+}
 
 // The heartbeat runs on the store's own interval timer, in real time; the
 // timings below keep that wait to a fraction of a second.
@@ -206,16 +219,31 @@ function recordingPostgres(sent: Sent[], server: FakeServer = {}): SqlSessionSto
 		}
 		if (sql.startsWith("SELECT path FROM")) return [{ path: "exists" }];
 		if (sql.startsWith("SELECT byte_len FROM")) return [{ byte_len: server.sizes?.[String(values?.[0])] ?? 0 }];
-		// The session row of a whole read, of a head and tail read, and of a window read, each with its title columns.
+		// The session row of a whole read, of a head and tail read, and of a window read, each with its title columns:
+		// an empty session, whose row holds none of any window, as its size and its counts say.
 		const untitled = { title: null, title_source: null, title_updated_at: null };
+		// Each row also says the path it is stored under: the one text value the read binds.
+		const path = (values ?? []).find(value => typeof value === "string");
 		if (/^SELECT 0 AS kind, 0 AS start_offset, content\b/.test(sql)) {
-			return [{ kind: 0, start_offset: 0, content: "", ...untitled }];
+			return [{ kind: 0, start_offset: 0, content: "", byte_len: 0, ...untitled, path }];
 		}
 		if (sql.startsWith("SELECT 0 AS kind, 0 AS start_offset, CASE")) {
-			return [{ kind: 0, start_offset: 0, head: new Uint8Array(), tail: new Uint8Array(), ...untitled }];
+			return [
+				{
+					kind: 0,
+					start_offset: 0,
+					head: new Uint8Array(),
+					tail: new Uint8Array(),
+					head_want: 0,
+					tail_want: 0,
+					byte_len: 0,
+					...untitled,
+					path,
+				},
+			];
 		}
 		if (sql.startsWith("SELECT 0 AS kind, 0 AS start_offset, byte_len")) {
-			return [{ kind: 0, start_offset: 0, byte_len: 0, bytes: new Uint8Array(), ...untitled }];
+			return [{ kind: 0, start_offset: 0, byte_len: 0, bytes: new Uint8Array(), want: 0, ...untitled, path }];
 		}
 		// An append: values path, the expected size (null for no check), mtime, then the bytes' length. The row grows
 		// from the size the check expected, or else from the size the table holds.
@@ -614,13 +642,31 @@ describe.skipIf(!pgUrl)("OMP_SESSION_SQL_CREATE_TABLE on PostgreSQL", () => {
 		await using login = await noCreateLogin([PARTS_TABLE]);
 
 		const permissionDenied = "permission denied for schema public";
-		const refused = await outcome(login.open(undefined));
+		const error = await login.open(undefined).then(
+			() => undefined,
+			(err: unknown) => err,
+		);
+		const refused = `${toError(error).name}: ${toError(error).message}`;
 
-		// A refusal that does not match shows whole.
+		// The refusal names the server's codes (42501, insufficient_privilege), the table the login may not make,
+		// and what to do; the server's sentence is the driver's, so it is only in the error the refusal holds as
+		// its cause, under the store's own error, as `driverError`, which no printer reads.
 		expect({
-			refusal: refused.includes(permissionDenied) ? permissionDenied : refused,
+			refusal: refused,
+			held: heldDriverText(error),
+			printed: Bun.inspect(error, { depth: 8 }).includes(permissionDenied),
 			made: await login.exists(PARTS_TABLE),
-		}).toEqual({ refusal: permissionDenied, made: false });
+		}).toEqual({
+			refusal:
+				`SessionStorageConfigError: OMP_SESSION_SQL_DSN_FILE names ${login.dir.join("dsn")}, but the session ` +
+				"database could not be opened (ERR_POSTGRES_SERVER_ERROR 42501): SqlSessionStorage: the store's login " +
+				`may not create table ${PARTS_TABLE} in schema "public". Grant it CREATE on that schema, or apply the ` +
+				'schema in docs/session.md ("SQL session storage") yourself and open the store with createTable: false ' +
+				"(OMP_SESSION_SQL_CREATE_TABLE=0).",
+			held: permissionDenied,
+			printed: false,
+			made: false,
+		});
 	}, 60_000);
 
 	it("refuses the login, with OMP_SESSION_SQL_CREATE_TABLE=0, at the table check naming omp_session_files_parts, and sends no CREATE", async () => {

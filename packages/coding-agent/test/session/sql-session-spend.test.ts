@@ -16,6 +16,7 @@ import * as path from "node:path";
 import { decodeSpendSummary, type SessionSpend } from "@oh-my-pi/pi-coding-agent/session/session-spend";
 import { SqlSessionStorage, type SqlSessionStorageClient } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SQL } from "bun";
+import { heldClientError } from "../helpers/driver-text";
 import { Longest, recordClient } from "../helpers/longest-value";
 import { LEASE_BACKENDS, type LeaseDb, openLeaseDb, transcript } from "./sql-session-lease-fixture";
 
@@ -131,11 +132,20 @@ function boundTogether(seen: Watch, from: number, ids: readonly string[]): boole
 		);
 }
 
-/** What `promise` settled as: `"ok"`, or the message it rejected with. */
-function outcome(promise: Promise<unknown>): Promise<string> {
+/**
+ * What `promise` settled as: `"ok"`, or the error it rejected with as the store hands a client's error on, held:
+ * its message (the client's codes alone) and the client's own words, which it keeps as its `driverError`.
+ */
+function outcome(promise: Promise<unknown>): Promise<"ok" | { message: string; words: string }> {
 	return promise.then(
-		() => "ok",
-		(error: unknown) => (error instanceof Error ? error.message : String(error)),
+		() => "ok" as const,
+		(error: unknown) => {
+			const driver = heldClientError(error);
+			return {
+				message: error instanceof Error ? error.message : String(error),
+				words: driver instanceof Error ? driver.message : String(driver),
+			};
+		},
 	);
 }
 
@@ -292,10 +302,12 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				};
 				seen.before = undefined;
 
+				// The injected refusal carries no code, so each held error's message names none.
+				const refused = { message: "SQL client error with no code", words: INJECTED };
 				expect({ whole, afterWhole, append, afterAppend }).toEqual({
-					whole: INJECTED,
+					whole: refused,
 					afterWhole: { reached: [9], content: header + one, spend: 0.5 },
-					append: INJECTED,
+					append: refused,
 					afterAppend: { reached: [0.75], byteLen: size, spend: 0.5 },
 				});
 				await writer.close().catch(() => undefined);

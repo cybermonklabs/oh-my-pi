@@ -19,6 +19,7 @@ import {
 	type SessionStorageIndexEntry,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { formatPersistenceFailure } from "@oh-my-pi/pi-coding-agent/modes/persistence-failure";
+import { driverText } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { failedWritePaths } from "@oh-my-pi/pi-coding-agent/session/session-storage-errors";
 import type { SqlSessionStorageTransaction } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { FILE, HEADER, ID, mustObserve } from "./sql-lease-commit-gate";
@@ -103,7 +104,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				let armed = false;
 				let release: GatedClient | undefined;
-				// While armed, a write of the session table fails in the client, before the server sees it.
+				// While armed, a write of the session table fails in the client, before the server sees it. The store
+				// holds a client's error under its codes alone, so these rows read the client's own text with driverText.
 				const failing = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 					unsafe(query, values) {
 						if (armed && /\b(?:INSERT|UPDATE)\b/i.test(query) && sessionTable(db.table).test(query)) {
@@ -138,7 +140,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					await mustObserve(gate.paused(), "the lease release's DELETE");
 					drain = storage.drain(FILE).then(
 						() => ({ text: "drained" }),
-						(error: Error) => ({ text: error.message, error }),
+						(error: Error) => ({ text: driverText(error), error }),
 					);
 					const early = await Promise.race([drain.then(({ text }) => text), Bun.sleep(50).then(() => "pending")]);
 					expect(early, "UNKNOWN: the drain did not wait for the lease release").toBe("pending");
@@ -146,7 +148,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					storage.writeTextSync(FILE, late);
 					const write = await storage.confirmWrites(FILE).then(
 						() => "landed",
-						(error: Error) => error.message,
+						(error: Error) => driverText(error),
 					);
 					armed = false;
 					expect(write.includes(FAILED_WRITE) ? "failed" : write, "UNKNOWN: the queued write's outcome").toBe(
@@ -159,7 +161,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					const { text: first, error } = await drain;
 					const second = await storage.drain(FILE).then(
 						() => "drained",
-						(failure: Error) => failure.message,
+						(failure: Error) => driverText(failure),
 					);
 					// The drain's rejection is the write's own error; it and the notice a person reads name the write's path.
 					const notice = error ? formatPersistenceFailure(error) : undefined;

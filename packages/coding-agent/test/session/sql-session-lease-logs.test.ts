@@ -13,6 +13,7 @@ import type {
 	SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { logger } from "@oh-my-pi/pi-utils";
+import { heldDriverText } from "../helpers/driver-text";
 import {
 	type LeaseDb,
 	openLeaseDb,
@@ -25,6 +26,8 @@ import {
 const ID = "01a1f000-0000-7000-8000-00000000c1a1";
 /** Driver text as a driver or a pooler could word a failure: it quotes the server it tried. */
 const DRIVER_TEXT = "connection to postgres://db.example:5432/sessions failed (lease log probe)";
+/** The message of the store's held client error for a PostgreSQL refusal with SQLSTATE 42501: its codes alone. */
+const DRIVER_CODES = "SQL client error ERR_POSTGRES_SERVER_ERROR 42501";
 const HEARTBEAT_FAILED = "SqlSessionStorage lease heartbeat failed";
 const READ_FAILED = "SqlSessionStorage could not read a session lease";
 const RELEASE_FAILED = "SqlSessionStorage could not release a session lease";
@@ -494,12 +497,13 @@ test("every error the store authors is a StoreError, so none loses its message t
 });
 
 postgresTest(
-	"a store opened without claims keeps the driver's message on the warning of a connection it cannot repair",
+	"a store opened without claims names the driver's codes, and not its message, on the warning of a connection it cannot repair",
 	async () => {
 		await using db = await openLeaseDb("postgres", POSTGRES!);
-		// No claims: this store writes no lease row, so its appends carry no lease fence and the promise of
-		// this member does not reach them. Dropping their message would take an operator's only account of
-		// why a connection was closed, for every append on every claimless store.
+		// No claims: this store writes no lease row, so its appends carry no lease fence and its repair warning
+		// keeps the `sqlstate` and `message` pair. The store holds every client error, so that message is the
+		// client's codes alone; the driver's own words, which can quote a connection string, stay under the error
+		// the append rejects with, as its held client error's `driverError`, which no printer reads.
 		let failing = false;
 		const failingAppends = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 			unsafe(query, values) {
@@ -530,13 +534,25 @@ postgresTest(
 		try {
 			failing = true;
 			const writer = storage.openWriter(db.dir.join("claimless.jsonl"));
-			await writer.append("one line\n").catch(() => undefined);
+			const appended = await writer.append("one line\n").then(
+				() => undefined,
+				(err: unknown) => err,
+			);
 			await writer.close().catch(() => undefined);
 			const repairs = warn.mock.calls.filter(([message]) => message === REPAIR_WARNING);
 			// A control: the injected failure really did reach the repair path, so an empty list below would
 			// be an empty read rather than a pass.
 			expect(repairs.length).toBeGreaterThan(0);
-			expect(repairs.map(([, context]) => (context as Record<string, unknown>).message)).toContain(DRIVER_TEXT);
+			expect(repairs.map(([, context]) => (context as Record<string, unknown>).message)).toEqual(
+				repairs.map(() => DRIVER_CODES),
+			);
+			const warned = Bun.inspect(warn.mock.calls, { depth: 8 });
+			// A control: the printed calls hold the warning's message, so the text below is looked for where it
+			// would be printed.
+			expect(warned).toContain(DRIVER_CODES);
+			expect(warned).not.toContain(DRIVER_TEXT);
+			// The driver's words are not lost: the append rejects with the client's error held, which keeps them.
+			expect(heldDriverText(appended)).toBe(DRIVER_TEXT);
 		} finally {
 			failing = false;
 			warn.mockRestore();

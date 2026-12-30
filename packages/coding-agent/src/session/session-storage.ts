@@ -335,8 +335,10 @@ const SESSION_STORE_UNAVAILABLE_CODE = "ERR_SESSION_STORE_UNAVAILABLE";
 /**
  * Error codes of a store that refuses writes, by kind: a file system that is full (`ENOSPC`, `EDQUOT`),
  * or that is read-only or denies the write; Bun's SQL client with a PostgreSQL connection refused,
- * closed or not answered; a SQLite database that is full, or read-only; and a store's
- * explicit temporary refusal ({@link storeUnavailable}).
+ * closed or not answered, or a MySQL or MariaDB connection closed (MySQL 8.4 and MariaDB 11.8 both give
+ * a connection the server ends, by `KILL CONNECTION` from another session among others, this code and
+ * no server error number); a SQLite database that is full, or read-only; and a store's explicit
+ * temporary refusal ({@link storeUnavailable}).
  */
 const STORE_REFUSED_CODES: Record<string, StoreRefusal> = {
 	ENOSPC: "outage",
@@ -347,6 +349,7 @@ const STORE_REFUSED_CODES: Record<string, StoreRefusal> = {
 	ERR_POSTGRES_CONNECTION_REFUSED: "outage",
 	ERR_POSTGRES_CONNECTION_CLOSED: "outage",
 	ERR_POSTGRES_CONNECTION_TIMEOUT: "outage",
+	ERR_MYSQL_CONNECTION_CLOSED: "outage",
 	SQLITE_FULL: "outage",
 	SQLITE_READONLY: "permission",
 	[SESSION_STORE_UNAVAILABLE_CODE]: "outage",
@@ -469,13 +472,311 @@ export function isSqlStoreError(error: unknown): boolean {
 function sqlStoreErrorIn(error: unknown, depth: number): boolean {
 	if (!(error instanceof Error) || depth > 4 || isWriterFault(error)) return false;
 	if (error instanceof AggregateError) {
-		const errors: unknown[] = error.errors;
+		const errors = classifiedMembers(error);
 		if (errors.some(isWriterFault)) return false;
 		return errors.some(inner => sqlStoreErrorIn(inner, depth + 1));
 	}
 	const { code } = error as { code?: unknown };
 	if (typeof code === "string" && SQL_STORE_CODE_RE.test(code)) return true;
 	return sqlStoreErrorIn(error.cause, depth + 1);
+}
+
+/** Five digits or upper-case letters: the SQL standard's SQLSTATE, which PostgreSQL and MySQL both send. */
+export const SQLSTATE_RE = /^[0-9A-Z]{5}$/;
+
+/**
+ * The shape of a driver's error code (`ERR_POSTGRES_CONNECTION_REFUSED`, `ERR_MYSQL_SERVER_ERROR`,
+ * `SQLITE_BUSY`): an upper-case identifier, nothing a sentence or a URL can pass as.
+ */
+export const DRIVER_CODE_RE = /^[A-Z][0-9A-Z_]{0,63}$/;
+
+/**
+ * A database client's error as this repository hands it on: its code and its SQLSTATE fields, each only when it
+ * has the shape of one, and a message made of those alone; the client's own error is kept as `driverError`,
+ * which is NOT enumerable.
+ *
+ * A driver's, a pooler's or a wrapped client's text can quote the connection string it tried, password and
+ * all, and every printer of an error prints its cause chain: `Bun.inspect` (and so `console.error` and
+ * `fatal`) and the logger's serialiser print each error's message, stack, enumerable fields and cause. None of
+ * them prints a field that is not enumerable. So an error with this one in its chain prints the codes and
+ * none of the client's words, while code that asks for the client's error by name still gets it whole.
+ *
+ * `code`, `errno` (PostgreSQL's SQLSTATE, or MySQL's and SQLite's error number), `sqlState` (MySQL's
+ * SQLSTATE) and `severity` (PostgreSQL's `FATAL`, `ERROR`, ...) keep the names the clients give them, and
+ * the client's error's `cause` is kept, held the same way, so every classifier that reads those fields or
+ * walks the chain reads them here unchanged. A classifier that must read the client's text uses
+ * {@link driverText}.
+ */
+export class SqlDriverError extends Error {
+	declare readonly code?: string;
+	declare readonly errno?: string | number;
+	declare readonly sqlState?: string;
+	declare readonly severity?: string;
+	/** The client's error as it was thrown; not enumerable, so no printer of this error prints it. */
+	declare readonly driverError: unknown;
+
+	/**
+	 * `ours` is an error this repository threw that the client hands back as the cause of its own (Bun's
+	 * transaction rejects with its rollback's error, whose cause is the callback's): it stays as it is.
+	 *
+	 * A client's error that cannot be read safely (see {@link readClientError}) is held under a fixed message,
+	 * with no code field and no cause.
+	 */
+	constructor(driverError: unknown, ours?: unknown, depth = 0) {
+		const { message, cause, fields } = readClientError<HeldParts>(
+			driverError,
+			() => {
+				const { cause, ...fields } = driverCodes(driverError);
+				const labels = driverLabels(fields);
+				return {
+					message: labels ? `SQL client error ${labels}` : "SQL client error with no code",
+					cause: heldCause(cause, ours, depth),
+					fields,
+				};
+			},
+			() => ({ message: UNREADABLE_CLIENT_ERROR, cause: undefined, fields: {} }),
+		);
+		super(message, cause === undefined ? undefined : { cause });
+		this.name = "SqlDriverError";
+		Object.assign(this, fields);
+		Object.defineProperty(this, "driverError", { value: driverError, enumerable: false });
+		reflectApply(weakSetAdd, heldClientErrors, [this]);
+	}
+
+	/**
+	 * `error` held: itself when it is held already ({@link isHeldClientError}: this module made it, whatever its
+	 * prototype says); for an `AggregateError`, an `AggregateError` with the client's own code fields and its `cause`
+	 * held as a {@link SqlDriverError} holds them, its errors held one by one, and the client's as its `driverError`;
+	 * else a {@link SqlDriverError} that holds it.
+	 *
+	 * A classifier reads an `AggregateError`'s own fields (a deadlock's `errno` and `sqlState`), or its errors and
+	 * not its own fields or cause (a refusal), as it reads a bare one; so each held one classifies as the bare one
+	 * does. The shape and the codes are kept at every depth a classifier reads (four), and an aggregate there keeps
+	 * its errors, held one level deeper as plain {@link SqlDriverError}s with no cause, where no classifier reads
+	 * them; past that only the cause chain is cut. A client's aggregate's errors are read by index into an array of
+	 * this module's own ({@link clientMembers}), so no `map` the client's array brings runs.
+	 */
+	static of(error: unknown, ours?: unknown, depth = 0): Error & SqlDriverCodes {
+		return readClientError<Error & SqlDriverCodes>(
+			error,
+			() => {
+				if (isHeldClientError(error)) return error;
+				if (!(error instanceof AggregateError) || depth > 4) return new SqlDriverError(error, ours, depth);
+				const inner = clientMembers(error);
+				const { cause, ...fields } = driverCodes(error);
+				const labels = driverLabels(fields);
+				const count = `${inner.length} error${inner.length === 1 ? "" : "s"}`;
+				const held = heldCause(cause, ours, depth);
+				const members: unknown[] = [];
+				for (let index = 0; index < inner.length; index++) {
+					const each = inner[index];
+					members[index] = each === ours ? each : SqlDriverError.of(each, ours, depth + 1);
+				}
+				const aggregate = new AggregateError(
+					members,
+					labels ? `SQL client error ${labels} (${count})` : `SQL client errors (${inner.length})`,
+					held === undefined ? undefined : { cause: held },
+				);
+				Object.assign(aggregate, fields);
+				Object.defineProperty(aggregate, "driverError", { value: error, enumerable: false });
+				reflectApply(weakSetAdd, heldClientErrors, [aggregate]);
+				return aggregate;
+			},
+			() => new SqlDriverError(error),
+		);
+	}
+}
+
+/**
+ * The message of a held client error that could not be read safely (see {@link readClientError}): fixed, so it
+ * holds none of the client's text and names none of its fields.
+ */
+const UNREADABLE_CLIENT_ERROR = "SQL client error that could not be read";
+
+/** The client errors a read of which threw (see {@link readClientError}): nothing more is read of them. */
+const unreadableClientErrors = new WeakSet<object>();
+
+/** What a {@link SqlDriverError} keeps of a client's error: its message, its cause held, its code fields. */
+interface HeldParts {
+	message: string;
+	cause: unknown;
+	fields: SqlDriverCodes;
+}
+
+/**
+ * `read()`, the one guard that every read a held error makes of a client's error goes through: its class
+ * (`instanceof` runs a proxy's `getPrototypeOf`), its code fields and cause, an aggregate's errors. A client's
+ * error is whatever it throws or rejects with, so each of those reads can run the client's code, and what that
+ * code throws can carry the client's text. When a read throws, or one threw before for `error`, this returns
+ * `unread()` instead: what was thrown is dropped, shown and kept nowhere, and nothing more of `error` is read.
+ * Each read goes through the engine's own functions, taken when this module loaded ({@link reflectGet}).
+ */
+function readClientError<T>(error: unknown, read: () => T, unread: () => T): T {
+	const object = (typeof error === "object" && error !== null) || typeof error === "function" ? error : undefined;
+	if (object !== undefined && reflectApply(weakSetHas, unreadableClientErrors, [object])) return unread();
+	try {
+		return read();
+	} catch {
+		if (object !== undefined) reflectApply(weakSetAdd, unreadableClientErrors, [object]);
+		return unread();
+	}
+}
+
+/**
+ * A held error's `cause`, of the client's error at `depth`: `ours` as it is, any other held one level deeper. Held
+ * as deep as a classifier reads a chain (four), and no deeper: a cause past that is dropped, not kept raw.
+ */
+function heldCause(cause: unknown, ours: unknown, depth: number): unknown {
+	if (cause === undefined || depth >= 4) return undefined;
+	return cause === ours ? cause : SqlDriverError.of(cause, ours, depth + 1);
+}
+
+/** The code fields a held client error keeps (see {@link SqlDriverError}). */
+export interface SqlDriverCodes {
+	readonly code?: string;
+	readonly errno?: string | number;
+	readonly sqlState?: string;
+	readonly severity?: string;
+}
+
+/**
+ * The engine's own functions every read of a client's value in this module goes through, taken when the module
+ * loads, before any client's code runs: that code (a getter, a proxy's trap, a wrapper's module) can replace the
+ * global `Reflect.get`, `Array.isArray` or `WeakSet.prototype.has` later, never these.
+ */
+const reflectGet = Reflect.get;
+const reflectApply = Reflect.apply;
+const isArray = Array.isArray;
+const weakSetHas = WeakSet.prototype.has;
+const weakSetAdd = WeakSet.prototype.add;
+
+/**
+ * The errors this module made to hold a client's: each {@link SqlDriverError} its constructor made, and each
+ * `AggregateError` {@link SqlDriverError.of} made. Only those two add to it, so it answers whether the store holds
+ * an error already, where a prototype cannot: a client's error can take `SqlDriverError.prototype` (or a proxy
+ * can answer it) without this module's constructor ever reading it.
+ */
+const heldClientErrors = new WeakSet<object>();
+
+/**
+ * Whether `value` is a client error this module holds (see {@link heldClientErrors}): a {@link SqlDriverError} its
+ * constructor made, or an `AggregateError` {@link SqlDriverError.of} made. Its prototype is never asked, so nothing
+ * of `value` is read and no code of a client's runs.
+ */
+export function isHeldClientError(value: unknown): value is Error & SqlDriverCodes {
+	return (
+		((typeof value === "object" && value !== null) || typeof value === "function") &&
+		reflectApply(weakSetHas, heldClientErrors, [value])
+	);
+}
+
+/**
+ * The items of a client's `array`, read into an array of this module's own: its `length`, then each index below it,
+ * each read once through {@link reflectGet}. No function found on `array` is called: not its `map`, `some` or
+ * iterator, which it can bring as members of its own or of a prototype of the client's. A `length` that is not a
+ * whole number from 0 to 2^32 - 1 (the most items an array holds) is 0. A getter there, or a proxy's trap, is a
+ * read, and runs: so a caller reads `array` inside a guard, and this throws what a read throws.
+ */
+export function readClientArray(array: object): unknown[] {
+	const length: unknown = reflectGet(array, "length");
+	const count = typeof length === "number" && length >= 0 && length <= 0xffff_ffff && length % 1 === 0 ? length : 0;
+	const items: unknown[] = [];
+	for (let index = 0; index < count; index++) items[index] = reflectGet(array, index);
+	return items;
+}
+
+/**
+ * The members of a client's `AggregateError`, copied by {@link readClientArray}: none when reading its `errors`
+ * throws or they are not an array (`Array.isArray`, which sees through a proxy). Throws what a read of their `length`
+ * or of a member throws, so {@link SqlDriverError.of} holds such an aggregate under the fixed message.
+ */
+function clientMembers(aggregate: object): unknown[] {
+	let errors: unknown;
+	try {
+		errors = reflectGet(aggregate, "errors");
+		if (!isArray(errors)) return [];
+	} catch {
+		return [];
+	}
+	return readClientArray(errors);
+}
+
+/**
+ * An `AggregateError`'s members as a classifier reads them: copied as {@link clientMembers} copies them, so no `some`
+ * or `map` that its array brings runs; none when a read of them throws, which a classifier answers no to.
+ */
+function classifiedMembers(error: AggregateError): unknown[] {
+	try {
+		return clientMembers(error);
+	} catch {
+		return [];
+	}
+}
+
+/**
+ * The code fields of a client's error that have the shape of one: a `code` that reads as an identifier or a
+ * SQLSTATE, an `errno` that is a number or a SQLSTATE, a `sqlState` that is a SQLSTATE, a `severity` of
+ * upper-case letters alone; and its `cause`, if it has one. Only an `Error` is read, as every classifier here
+ * reads only an `Error`, so a value a client rejects with classifies held as it did bare; each field is read
+ * once, and a field that throws on reading is one it does not have.
+ */
+function driverCodes(error: unknown): SqlDriverCodes & { cause?: unknown } {
+	if (!(error instanceof Error)) return {};
+	const field = (name: string): unknown => {
+		try {
+			return reflectGet(error, name);
+		} catch {
+			return undefined;
+		}
+	};
+	const code = field("code");
+	const errno = field("errno");
+	const sqlState = field("sqlState");
+	const severity = field("severity");
+	const cause = field("cause");
+	return {
+		...(typeof code === "string" && (DRIVER_CODE_RE.test(code) || SQLSTATE_RE.test(code)) ? { code } : {}),
+		...(typeof errno === "number" || (typeof errno === "string" && SQLSTATE_RE.test(errno)) ? { errno } : {}),
+		...(typeof sqlState === "string" && SQLSTATE_RE.test(sqlState) ? { sqlState } : {}),
+		...(typeof severity === "string" && /^[A-Z]{1,16}$/.test(severity) ? { severity } : {}),
+		...(cause !== undefined && cause !== null ? { cause } : {}),
+	};
+}
+
+/**
+ * The labels a held client error is named by, in a message or a refusal, in this order: the driver's `code`, the
+ * SQLSTATE (PostgreSQL's string `errno`, else MySQL's `sqlState`), then MySQL's error number (a numeric
+ * `errno`), which tells apart refusals MySQL sends under one SQLSTATE: under 42000, 1049 is an unknown database,
+ * 1044 a login with no right on the database, 1142 a table privilege it lacks. Each only when it has the shape
+ * of one: a code an identifier or a SQLSTATE, a SQLSTATE five upper-case letters or digits, an error number a
+ * non-negative integer (not a system call's negative errno). SQLite's numeric `errno` is the result code its
+ * `code` (`SQLITE_...`) already names, so it is not repeated.
+ */
+export function driverLabels({ code, errno, sqlState }: SqlDriverCodes): string {
+	const coded = code !== undefined && (DRIVER_CODE_RE.test(code) || SQLSTATE_RE.test(code)) ? code : undefined;
+	const sqlstate = typeof errno === "string" ? errno : sqlState;
+	const number =
+		typeof errno === "number" && Number.isSafeInteger(errno) && errno >= 0 && !coded?.startsWith("SQLITE_")
+			? String(errno)
+			: undefined;
+	return [coded, sqlstate !== undefined && SQLSTATE_RE.test(sqlstate) ? sqlstate : undefined, number]
+		.filter(label => label !== undefined)
+		.join(" ");
+}
+
+/**
+ * The text of a database client's error, for the few classifiers that must read it (PgBouncer's refusals
+ * share one SQLSTATE and differ only in it): the held error's own message for a held error, else `error`'s;
+ * "" for a message that cannot be read. For a classifier only, never for a message or a log.
+ */
+export function driverText(error: Error): string {
+	const held = isHeldClientError(error) ? reflectGet(error, "driverError") : error;
+	try {
+		const message: unknown = typeof held === "object" && held !== null ? reflectGet(held, "message") : held;
+		return typeof message === "string" ? message : "";
+	} catch {
+		return "";
+	}
 }
 
 /**
@@ -491,7 +792,7 @@ export function isSessionStoreOutage(error: unknown): boolean {
 function refusalOf(error: unknown, depth: number): StoreRefusal | undefined {
 	if (!(error instanceof Error) || depth > 4 || isWriterFault(error)) return undefined;
 	if (error instanceof AggregateError) {
-		const errors: unknown[] = error.errors;
+		const errors = classifiedMembers(error);
 		if (errors.some(isWriterFault)) return undefined;
 		const kinds = errors.map(inner => refusalOf(inner, depth + 1));
 		return kinds.includes("outage") ? "outage" : kinds.includes("permission") ? "permission" : undefined;
@@ -506,7 +807,7 @@ function refusalOf(error: unknown, depth: number): StoreRefusal | undefined {
 function pgSqlStateRefusal(error: Error): boolean {
 	const { errno } = error as { errno?: unknown };
 	if (typeof errno !== "string") return false;
-	if (errno === "08P01") return isPgBouncerRefusal(error.message);
+	if (errno === "08P01") return isPgBouncerRefusal(driverText(error));
 	return Object.hasOwn(STORE_REFUSED_SQLSTATES, errno);
 }
 
@@ -524,11 +825,45 @@ export function isIdleTransactionTimeout(error: unknown): boolean {
 function idleTimeoutIn(error: unknown, depth: number): boolean {
 	if (!(error instanceof Error) || depth > 4) return false;
 	if (error instanceof AggregateError) {
-		const errors: unknown[] = error.errors;
+		const errors = classifiedMembers(error);
 		return errors.some(inner => idleTimeoutIn(inner, depth + 1));
 	}
 	if ("errno" in error && error.errno === "25P03") return true;
 	return idleTimeoutIn(error.cause, depth + 1);
+}
+
+/**
+ * A claim of session `sessionId` the session store could not take: its database refused the claim (a missing
+ * privilege, a constraint) or did not answer it (a connection the server ended) on its last try (see
+ * {@link SessionAcquireOptions.waitMs}). Nothing was written to the session. The message names the session and
+ * the client's error codes ({@link driverLabels}), never the client's words; the error is the `cause`, held as
+ * every client error is. `leaseExpiresInMs` is set when the claim's outcome stayed unknown and the delete of the
+ * lease row it may have written failed too: that row then ages out by the lease clock within that long, and until
+ * then another process finds the session held. The CLI prints the message alone, as one `Error:` line.
+ */
+export class SessionClaimRefusedError extends Error {
+	readonly sessionId: string;
+	/** The client's error codes, or `""` when the error carries none. */
+	readonly codes: string;
+	readonly leaseExpiresInMs: number | undefined;
+
+	constructor(sessionId: string, cause: unknown, leaseExpiresInMs?: number) {
+		const codes = driverLabels(SqlDriverError.of(cause));
+		const left =
+			leaseExpiresInMs === undefined
+				? ""
+				: ", and the lease row it may have written could not be deleted: it expires by the lease clock within " +
+					`${Math.ceil(leaseExpiresInMs / 1000)} s`;
+		super(
+			`Session ${sessionId} could not be claimed: the session database failed the claim (${codes || "no error code"})${left}. ` +
+				`Nothing was written to the session; try again${leaseExpiresInMs === undefined ? "" : " once that row has expired"}.`,
+			{ cause },
+		);
+		this.name = "SessionClaimRefusedError";
+		this.sessionId = sessionId;
+		this.codes = codes;
+		this.leaseExpiresInMs = leaseExpiresInMs;
+	}
 }
 
 /** The process that holds a session's claim, as a waiting claimant is told. */
@@ -595,10 +930,17 @@ export interface SessionClaimOptions {
 export interface SessionAcquireOptions extends SessionClaimOptions {
 	/**
 	 * While another process holds the claim, wait up to this long for its
-	 * lease to go or expire, then claim. Without it a held claim refuses at
-	 * once. A SQLite claim, an OS lock that names no lease, does neither:
-	 * either way it keeps trying the lock for a moment, and never tries it
-	 * again past this (see `SQLITE_CLAIM_RELEASE_WINDOW_MS` in
+	 * lease to go or expire, then claim; while the claim fails with an outage
+	 * ({@link isSessionStoreOutage}: a connection the server ended, a database
+	 * that is down), claim again a second apart up to this long. Without it a
+	 * held claim refuses at once, and a claim that meets an outage is tried
+	 * once more, a second later: no wait means no wait for another holder,
+	 * not no second try. A failure of any other kind (a missing privilege, a
+	 * constraint), and an outage on the last try, rejects with
+	 * {@link SessionClaimRefusedError}. A SQLite claim of a lock another
+	 * process holds, an OS lock that names no lease, neither waits nor
+	 * refuses at once: either way it keeps trying the lock for a moment, and
+	 * never tries it again past this (see `SQLITE_CLAIM_RELEASE_WINDOW_MS` in
 	 * sql-session-storage.ts).
 	 */
 	waitMs?: number;
@@ -1095,7 +1437,11 @@ export interface SessionStorage {
 	 * {@link claimSession} for a session being opened, which answers only once
 	 * the claim is known held or refused: `null` when another process holds
 	 * it (after waiting up to `options.waitMs` for that holder's lease to go or
-	 * expire) or when `sessionPath` now holds a different session. Only SQL
+	 * expire) or when `sessionPath` now holds a different session. A claim
+	 * the database could not take is neither: it is tried again while it
+	 * meets an outage, as `options.waitMs` says, then rejects with
+	 * {@link SessionClaimRefusedError}, and never answers held unless the
+	 * database confirmed the claim's row. Only SQL
 	 * storage implements it; `SessionManager` claims an opened session through
 	 * it before anything else runs, and through `claimSession` at the first
 	 * write on other backends (or at open, for a launcher-named session that

@@ -43,7 +43,13 @@ import {
 	setProjectDir,
 } from "@oh-my-pi/pi-utils";
 import { runCli } from "../src/cli";
-import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
+import { refusingPostgres, stopRefusingServers } from "./helpers/refusing-sql-servers";
+import {
+	beginSettingsTest,
+	restoreEnvValue,
+	restoreSettingsTestState,
+	type SettingsTestState,
+} from "./helpers/settings-test-state";
 import { DEEP_LEVELS, nestedChainJson, nestingOf } from "../../ai/test/helpers/deep-nesting";
 
 let root: string;
@@ -75,7 +81,7 @@ afterEach(async () => {
 	stdoutSpy = undefined;
 	stderrSpy?.mockRestore();
 	stderrSpy = undefined;
-	process.exitCode = originalExitCode;
+	process.exitCode = originalExitCode ?? 0;
 	restoreSettingsTestState(settingsState);
 	settingsState = undefined;
 	// gc and Settings.init open agent.db under root; Windows cannot delete an open file.
@@ -3212,5 +3218,39 @@ describe("runGcCommand replay data stripping", () => {
 			{ type: "text", text: "first answer" },
 		]);
 		expect(after[4]).toBe(lines[4]);
+	});
+});
+
+describe("omp gc under session.storage: sql on a database that refuses", () => {
+	afterEach(() => {
+		stopRefusingServers();
+	});
+
+	test("reports the refusal by its message alone: no stack, no cause, none of the driver's text", async () => {
+		const sentinel = "POOLER_DSN_GC_5D21";
+		const dsnFile = path.join(root, "dsn");
+		await Bun.write(
+			dsnFile,
+			`${refusingPostgres("28P01", `pooler could not connect to postgres://omp:${sentinel}@db.example.invalid/s`)}\n`,
+		);
+		const saved = { storage: process.env.OMP_SESSION_STORAGE, dsnFile: process.env.OMP_SESSION_SQL_DSN_FILE };
+		restoreEnvValue("OMP_SESSION_STORAGE", "sql");
+		restoreEnvValue("OMP_SESSION_SQL_DSN_FILE", dsnFile);
+		try {
+			// Resolves: the command reports the refusal itself, rather than throwing it to the CLI's fatal handler,
+			// which prints the error whole.
+			await runCli(["gc", "--agent-dir", root, "--blobs"]);
+		} finally {
+			restoreEnvValue("OMP_SESSION_STORAGE", saved.storage);
+			restoreEnvValue("OMP_SESSION_SQL_DSN_FILE", saved.dsnFile);
+		}
+
+		const stderr = stderrWrites.join("");
+		expect(process.exitCode).toBe(1);
+		expect(stderr).toContain(
+			`Error: OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, but the session database could not be opened (ERR_POSTGRES_SERVER_ERROR 28P01)\n`,
+		);
+		expect(stderr).not.toContain("SqlDriverError");
+		expect(stderr).not.toContain(sentinel);
 	});
 });

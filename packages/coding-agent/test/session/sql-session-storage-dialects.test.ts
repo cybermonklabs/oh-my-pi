@@ -32,6 +32,7 @@ import {
 	readStoredParts,
 	readStoredSession,
 } from "../helpers/sql-session-storage";
+import { heldDriverText } from "../helpers/driver-text";
 import { POSTGRES_TRANSACTION_POOLER, reserveWrapped } from "./sql-session-lease-fixture";
 
 type SqlClient = InstanceType<typeof SQL>;
@@ -548,9 +549,14 @@ for (const { adapter, url } of BACKENDS) {
 			const before = storage.statSync(path).mtimeMs;
 
 			refuse.next = true;
-			await expect(
-				storage.updateSessionTitle(path, { title: "Lost", source: "user", updatedAt: "t2" }),
-			).rejects.toThrow("title write refused before its commit");
+			// The client's refusal reaches the caller held: its own text is kept as the held error's `driverError`.
+			const refused = await storage
+				.updateSessionTitle(path, { title: "Lost", source: "user", updatedAt: "t2" })
+				.then(
+					() => undefined,
+					(err: unknown) => err,
+				);
+			expect(heldDriverText(refused)).toBe("title write refused before its commit");
 			const afterFailure = {
 				local: await titlesOf(storage, path),
 				peer: await titlesOf(peer, path),
@@ -983,11 +989,17 @@ async function within<T>(promise: Promise<T>, what: string, ms = 20_000): Promis
 describe.skipIf(!MYSQL_URL)("SqlSessionStorage title updates and chunked reads on MySQL", () => {
 	const connect = (): Db => new Db("mysql", MYSQL_URL ?? "");
 
-	/** A client of one connection whose transactions run at READ COMMITTED, as on a server configured for it. */
-	const readCommitted = async (db: Db): Promise<SqlClient> => {
-		const client = db.connect({ max: 1 });
+	/**
+	 * Set the one connection of `client` to READ COMMITTED, as on a server configured for it, and check that it took.
+	 * Run it after a store on `client` opened: a MySQL open reserves a connection for its kept-table probe and closes
+	 * it, so a level set before the open leaves with that connection, and the pool's next one has the server's default.
+	 */
+	const readCommitted = async (client: SqlClient): Promise<void> => {
 		await client.unsafe("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED");
-		return client;
+		const [set] = (await client.unsafe("SELECT @@SESSION.transaction_isolation AS level")) as Array<{
+			level: string;
+		}>;
+		expect(set?.level).toBe("READ-COMMITTED");
 	};
 
 	const titleRowOf = async (db: Db, path: string): Promise<TitleRow | undefined> => {
@@ -1039,8 +1051,9 @@ describe.skipIf(!MYSQL_URL)("SqlSessionStorage title updates and chunked reads o
 			const path = "/sessions/p/taken.jsonl";
 			let created: TitleRow | undefined;
 			// At READ COMMITTED no gap lock of the update holds the other client's insert until the update commits.
+			const client = db.connect({ max: 1 });
 			const storage = await SqlSessionStorage.create({
-				client: racingTitleUpdate(await readCommitted(db), async (update, _query, values) => {
+				client: racingTitleUpdate(client, async (update, _query, values) => {
 					const result = await update();
 					const [title, title_source, title_updated_at, mtime_ms] = values as [
 						string | null,
@@ -1058,6 +1071,7 @@ describe.skipIf(!MYSQL_URL)("SqlSessionStorage title updates and chunked reads o
 				}),
 				table: db.table,
 			});
+			await readCommitted(client);
 			await storage.writeText(path, "session\n");
 			// Another process deletes the row; this store's index still lists the session.
 			await db.sql(`DELETE FROM ${db.table} WHERE path = ?`, [path]);
@@ -1081,9 +1095,10 @@ describe.skipIf(!MYSQL_URL)("SqlSessionStorage title updates and chunked reads o
 		const writer = await db.open();
 		const file = "/sessions/p/versions.jsonl";
 		await writer.writeText(file, versionBody(FIRST));
-		const connection = await readCommitted(db);
+		const connection = db.connect({ max: 1 });
 		const race = new StatementRace();
 		const reader = await SqlSessionStorage.create({ client: race.wrap(connection), table: db.table });
+		await readCommitted(connection);
 		// A store loads no row when it opens: every row first, so each read below sends the read's statements alone.
 		await reader.refresh();
 		const read = async (): Promise<string> => {

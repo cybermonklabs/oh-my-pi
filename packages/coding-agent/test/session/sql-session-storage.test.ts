@@ -20,6 +20,8 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
+import { heldClientError } from "../helpers/driver-text";
+import { rejectionOf } from "../helpers/rejection";
 import { readStoredParts, readStoredSession, readStoredSessions } from "../helpers/sql-session-storage";
 
 const MiB = 1024 * 1024;
@@ -274,7 +276,17 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 				`WHEN OLD.path = '${source}' BEGIN SELECT RAISE(ABORT, 'move rejected'); END`,
 		);
 
-		await expect(storage.rename(source, destination)).rejects.toThrow("move rejected");
+		// SQLite's refusal reaches the caller held: its message is the client's codes alone, and the trigger's own
+		// words are kept as the held error's `driverError`.
+		const refused = await rejectionOf(storage.rename(source, destination));
+		const driver = heldClientError(refused);
+		expect({
+			message: refused instanceof Error ? refused.message : String(refused),
+			words: driver instanceof Error ? driver.message : String(driver),
+		}).toEqual({
+			message: "SQL client error SQLITE_CONSTRAINT_TRIGGER",
+			words: expect.stringContaining("move rejected"),
+		});
 
 		expect(await storage.readText(source)).toBe("source\n");
 		expect(await storage.readText(destination)).toBe("destination\n");
@@ -452,7 +464,7 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		let paged = 0;
 		let pages = 0;
 		const { client } = recordQueries(raw, (query, rows) => {
-			if (!query.startsWith("SELECT start_offset, content FROM")) return;
+			if (!query.startsWith("SELECT start_offset, content, path FROM")) return;
 			pages++;
 			for (const row of rows as Array<{ content: string }>) paged += Buffer.byteLength(row.content);
 		});
@@ -578,7 +590,9 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		let fetched = 0;
 		const { client } = recordQueries(raw, (_query, rows) => {
 			for (const row of rows as Array<Record<string, unknown>>) {
-				for (const value of Object.values(row)) {
+				for (const [column, value] of Object.entries(row)) {
+					// The path a row says it is stored under is no byte of the session.
+					if (column === "path") continue;
 					if (typeof value === "string") fetched += Buffer.byteLength(value);
 					else if (value instanceof Uint8Array) fetched += value.byteLength;
 				}
@@ -1026,6 +1040,11 @@ interface FakeServer {
 	setting?: string;
 	/** The default the session started from; no row unless `setting` is set too. */
 	resetVal?: string;
+	/**
+	 * MySQL: a path's size, as the store reads it under the row lock after an append grew the row, and where its
+	 * stored bytes end then (the append's own bytes included); no row for a path this leaves out.
+	 */
+	sizes?: Readonly<Record<string, number>>;
 }
 
 const READ_ONLY_READ = "SELECT setting, reset_val FROM pg_settings WHERE name = 'default_transaction_read_only'";
@@ -1095,6 +1114,10 @@ function capturingClient(
 					return [{ column_name: "path" }, { column_name: "session_id" }];
 				}
 				if (sql.includes("information_schema.STATISTICS")) return [{ name: "omp_session_files_sid" }];
+				const size = server.sizes?.[String(values?.[0])];
+				const locksSize = /^SELECT byte_len FROM \S*omp_session_files WHERE path = \? FOR UPDATE$/.test(sql);
+				if (size !== undefined && locksSize) return [{ byte_len: size }];
+				if (size !== undefined && sql.endsWith(" AS stored_end")) return [{ stored_end: size }];
 				// A PostgreSQL title update answers the row it updated: the path it was bound.
 				if (sql.startsWith('UPDATE "public".omp_session_files SET title = ') && sql.endsWith(" RETURNING path")) {
 					return [{ path: values?.at(-1) }];
@@ -1282,7 +1305,8 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 	}
 
 	it("MySQL binds one value per `?` and no `VALUES(col)` in upserts", async () => {
-		const { client, queries } = capturingClient("mysql");
+		// The append grows a new row to the line's 6 bytes, which end where the stored bytes do.
+		const { client, queries } = capturingClient("mysql", { sizes: { "/s/m.jsonl": 6 } });
 		const storage = await createLoaded({ client });
 		await storage.writeText("/s/replace.jsonl", "body\n");
 		const writer = storage.openWriter("/s/m.jsonl");
@@ -1326,7 +1350,10 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 			5,
 		]);
 
-		const parts = queries.filter(q => q.sql.startsWith("INSERT INTO omp_session_files_parts"));
+		// The part inserts, not start-up's grants probe of the table, which inserts no row (`... WHERE 1 = 0`).
+		const parts = queries.filter(
+			q => q.sql.startsWith("INSERT INTO omp_session_files_parts") && !q.sql.endsWith(" WHERE 1 = 0"),
+		);
 		expect(parts.map(q => q.values)).toEqual([
 			["/s/replace.jsonl", 0, "body\n"],
 			[6, "chunk\n", "/s/m.jsonl", 6],
