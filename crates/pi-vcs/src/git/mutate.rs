@@ -2980,8 +2980,12 @@ fn publish_registration(common: &Path, admin: &Path, locked: &str) -> io::Result
 /// then meets the system's own rename, which on POSIX replaces an empty
 /// directory.
 fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+	#[cfg(test)]
+	let exclusive = !test_hooks::exclusive_rename_unsupported();
+	#[cfg(not(test))]
+	let exclusive = true;
 	#[cfg(any(target_os = "linux", target_os = "macos"))]
-	{
+	if exclusive {
 		use std::os::unix::ffi::OsStrExt;
 		let from_c = std::ffi::CString::new(from.as_os_str().as_bytes())?;
 		let to_c = std::ffi::CString::new(to.as_os_str().as_bytes())?;
@@ -2993,9 +2997,13 @@ fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
 			return Err(err);
 		}
 	}
+	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+	let _ = exclusive;
 	if fs::symlink_metadata(to).is_ok() {
 		return Err(io::ErrorKind::AlreadyExists.into());
 	}
+	#[cfg(test)]
+	test_hooks::before_fallback_publish(to);
 	fs::rename(from, to).map_err(|err| {
 		if fs::symlink_metadata(to).is_ok() {
 			io::Error::new(io::ErrorKind::AlreadyExists, err)
@@ -3135,6 +3143,8 @@ mod test_hooks {
 		static BEFORE_TREE_REMOVAL: RefCell<Option<Hook>> = const { RefCell::new(None) };
 		static AFTER_REGISTRATION_MOVED: RefCell<Option<Hook>> = const { RefCell::new(None) };
 		static AFTER_REGISTRATION_MADE: RefCell<Option<Hook>> = const { RefCell::new(None) };
+		static EXCLUSIVE_RENAME_UNSUPPORTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+		static BEFORE_FALLBACK_PUBLISH: RefCell<Option<Hook>> = const { RefCell::new(None) };
 		static BEFORE_ENTRY_OPEN: RefCell<Option<Hook>> = const { RefCell::new(None) };
 		#[cfg(target_os = "linux")]
 		static UNLINK_ERROR: RefCell<Option<ErrnoHook>> = const { RefCell::new(None) };
@@ -3263,6 +3273,31 @@ mod test_hooks {
 		});
 	}
 
+	/// Makes a publish on this thread find no rename that replaces nothing,
+	/// as on a filesystem without one, until [`clear`].
+	pub fn set_exclusive_rename_unsupported() {
+		EXCLUSIVE_RENAME_UNSUPPORTED.with(|slot| slot.set(true));
+	}
+
+	pub fn exclusive_rename_unsupported() -> bool {
+		EXCLUSIVE_RENAME_UNSUPPORTED.with(std::cell::Cell::get)
+	}
+
+	/// Runs `hook` with the registration's administrative directory just
+	/// before a publish on this thread without a rename that replaces nothing
+	/// makes it appear in `worktrees/`, until [`clear`].
+	pub fn set_before_fallback_publish(hook: impl FnMut(&Path) + 'static) {
+		BEFORE_FALLBACK_PUBLISH.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+	}
+
+	pub fn before_fallback_publish(admin: &Path) {
+		BEFORE_FALLBACK_PUBLISH.with(|slot| {
+			if let Some(hook) = slot.borrow_mut().as_mut() {
+				hook(admin);
+			}
+		});
+	}
+
 	/// Runs `hook` with the registration's administrative directory just
 	/// before a failed add on this thread releases its marker, until
 	/// [`clear`].
@@ -3275,6 +3310,8 @@ mod test_hooks {
 		BEFORE_TREE_REMOVAL.with(|slot| *slot.borrow_mut() = None);
 		AFTER_REGISTRATION_MOVED.with(|slot| *slot.borrow_mut() = None);
 		AFTER_REGISTRATION_MADE.with(|slot| *slot.borrow_mut() = None);
+		EXCLUSIVE_RENAME_UNSUPPORTED.with(|slot| slot.set(false));
+		BEFORE_FALLBACK_PUBLISH.with(|slot| *slot.borrow_mut() = None);
 		BEFORE_ENTRY_OPEN.with(|slot| *slot.borrow_mut() = None);
 		#[cfg(target_os = "linux")]
 		UNLINK_ERROR.with(|slot| *slot.borrow_mut() = None);
@@ -4913,6 +4950,33 @@ mod tests {
 		assert_eq!(git(&tree, &["rev-parse", "HEAD"]), git(temp.path(), &["rev-parse", "HEAD"]));
 	}
 
+	/// The repository of [`fixture`], made with `maintenance.auto` off before
+	/// its commit, so the commit starts no background `git maintenance run
+	/// --auto`. From git 2.54 on that run prunes the `worktrees/` entries that
+	/// hold neither `locked` nor `gitdir` when it finds one, so an empty entry
+	/// a row makes there as another registrar's could go for a reason of
+	/// git's own, at a moment the row does not choose, and the row would read
+	/// that as the add's doing.
+	fn fixture_without_background_maintenance() -> (TempDir, GitRepo) {
+		let temp = tempfile::tempdir().unwrap();
+		git(temp.path(), &["init", "-q", "-b", "main"]);
+		for [key, value] in [
+			["maintenance.auto", "false"],
+			["user.name", "Test"],
+			["user.email", "test@example.com"],
+			["core.hooksPath", ".git/hooks"],
+			["core.autocrlf", "false"],
+		] {
+			git(temp.path(), &["config", key, value]);
+		}
+		fs::write(temp.path().join("a"), "one\n").unwrap();
+		fs::write(temp.path().join("b"), "two\n").unwrap();
+		git(temp.path(), &["add", "."]);
+		git(temp.path(), &["commit", "-qm", "base"]);
+		let repo = GitRepo::require(temp.path()).unwrap();
+		(temp, repo)
+	}
+
 	/// An add's registration takes no entry already in `worktrees/`: an empty
 	/// directory there (another add's, made in place by git or by an older
 	/// add) stays as it is, the add's staged registration is removed, and the
@@ -4920,7 +4984,7 @@ mod tests {
 	/// name lands, locked.
 	#[test]
 	fn publishing_a_registration_replaces_nothing() {
-		let (_temp, repo) = fixture();
+		let (_temp, repo) = fixture_without_background_maintenance();
 		let common = repo.info().common_dir.clone();
 		let taken = common.join("worktrees").join("wt");
 		fs::create_dir_all(&taken).unwrap();
@@ -4972,6 +5036,180 @@ mod tests {
 			fresh.join("locked").is_file(),
 			"a fresh staged registration, a live add's, was removed"
 		);
+	}
+
+	/// The pid of a process that has ended and been reaped.
+	#[cfg(unix)]
+	fn ended_pid() -> u32 {
+		let mut child = std::process::Command::new("sh")
+			.args(["-c", "exit 0"])
+			.spawn()
+			.unwrap();
+		let pid = child.id();
+		child.wait().unwrap();
+		pid
+	}
+
+	/// A directory in the common directory whose name only starts as a
+	/// staged registration's does is not one an add staged: an operator's
+	/// backup under that name, as old as a stale staging, stays with its bytes
+	/// and the add names it in its notes. The controls: the registration a
+	/// killed add staged (the staging name, `locked` alone, a process that
+	/// has ended) goes, and the add names it too; one whose process still
+	/// runs stays.
+	#[cfg(unix)]
+	#[test]
+	fn an_add_keeps_and_names_a_prefixed_directory_no_add_staged() {
+		let (temp, repo) = fixture();
+		let common = repo.info().common_dir.clone();
+		let backup = common.join(format!("{STAGED_REGISTRATION}operator-backup"));
+		fs::create_dir(&backup).unwrap();
+		fs::write(backup.join("saved"), b"operator bytes").unwrap();
+		let killed = common.join(format!("{STAGED_REGISTRATION}{}-1-0", ended_pid()));
+		let live = common.join(format!("{STAGED_REGISTRATION}{}-1-0", std::process::id()));
+		for staged in [&killed, &live] {
+			fs::create_dir(staged).unwrap();
+			fs::write(staged.join("locked"), LOCK_WHILE_ADDING).unwrap();
+		}
+		let then = std::time::SystemTime::now()
+			- STALE_STAGED_REGISTRATION
+			- std::time::Duration::from_secs(60);
+		for dir in [&backup, &killed, &live] {
+			fs::File::open(dir).unwrap().set_modified(then).unwrap();
+		}
+		let trees = tempfile::tempdir().unwrap();
+		let tree = trees.path().join("wt");
+		let added = repo
+			.worktree_add(&tree, "main", WorktreeAddOptions {
+				detach:       true,
+				clone:        WorktreeClone::Off,
+				keep_changes: false,
+				lock:         None,
+			})
+			.unwrap();
+		assert_eq!(git(&tree, &["rev-parse", "HEAD"]), git(temp.path(), &["rev-parse", "HEAD"]));
+		assert_eq!(
+			fs::read(backup.join("saved")).ok().as_deref(),
+			Some(&b"operator bytes"[..]),
+			"the add deleted a directory no add staged; notes: {:?}",
+			added.notes
+		);
+		assert!(!killed.exists(), "the registration a killed add staged was left behind");
+		assert!(
+			live.join("locked").is_file(),
+			"the staged registration of a process that still runs was removed"
+		);
+		let named = |dir: &Path| {
+			let shown = dir.display().to_string();
+			added.notes.iter().any(|note| note.contains(&shown))
+		};
+		assert!(named(&killed), "the add did not name what it removed: {:?}", added.notes);
+		assert!(named(&backup), "the add did not name what it kept: {:?}", added.notes);
+	}
+
+	/// Where no rename replaces nothing (a filesystem without one), the
+	/// publish still takes no entry another registrar makes at the moment it
+	/// publishes: an empty directory made there between its check and its
+	/// move stays empty, and the add takes the next name. The control: the
+	/// add completes by that path, its registration naming its tree.
+	#[test]
+	fn a_publish_without_an_exclusive_rename_keeps_an_entry_made_at_that_moment() {
+		let (temp, repo) = fixture_without_background_maintenance();
+		let trees = tempfile::tempdir().unwrap();
+		let tree = trees.path().join("wt");
+		let planted = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+		let record = std::rc::Rc::clone(&planted);
+		test_hooks::set_exclusive_rename_unsupported();
+		test_hooks::set_before_fallback_publish(move |admin| {
+			if record.borrow().is_empty() {
+				fs::create_dir(admin).unwrap();
+				record.borrow_mut().push(admin.to_path_buf());
+			}
+		});
+		let added = repo.worktree_add(&tree, "main", WorktreeAddOptions {
+			detach:       true,
+			clone:        WorktreeClone::Off,
+			keep_changes: false,
+			lock:         None,
+		});
+		test_hooks::clear();
+		let planted = planted.take();
+		assert_eq!(planted.len(), 1, "the seam made {} entries, not one", planted.len());
+		let mut left = fs::read_dir(&planted[0])
+			.unwrap()
+			.map(|entry| entry.unwrap().file_name())
+			.collect::<Vec<_>>();
+		left.sort();
+		assert!(
+			left.is_empty(),
+			"the publish replaced an entry made at the moment it published: {} now holds {left:?}",
+			planted[0].display()
+		);
+		if let Err(err) = added {
+			panic!("the add failed where no rename replaces nothing: {err}");
+		}
+		let registered = fs::read_dir(repo.info().common_dir.join("worktrees"))
+			.unwrap()
+			.map(|entry| entry.unwrap().path())
+			.filter(|admin| {
+				registered_tree(admin).is_some_and(|at| resolve_leaf(&at) == resolve_leaf(&tree))
+			})
+			.collect::<Vec<_>>();
+		assert_eq!(registered.len(), 1, "no single registration names the tree: {registered:?}");
+		assert_eq!(git(&tree, &["rev-parse", "HEAD"]), git(temp.path(), &["rev-parse", "HEAD"]));
+	}
+
+	/// The longest name the filesystem holds as one path component.
+	#[cfg(unix)]
+	fn name_max(dir: &Path) -> usize {
+		use std::os::unix::ffi::OsStrExt;
+		let dir = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
+		// SAFETY: `dir` is a live NUL-terminated path.
+		let max = unsafe { libc::pathconf(dir.as_ptr(), libc::_PC_NAME_MAX) };
+		usize::try_from(max).unwrap_or_else(|_| panic!("pathconf gave no name bound: {max}"))
+	}
+
+	/// An add takes a tree whose name is as long as the filesystem allows,
+	/// as git does: the registration takes that name, and nothing the add
+	/// makes on the way may be longer. The control: one byte more is past
+	/// the filesystem's bound, so that add fails, and leaves no registration
+	/// or staging behind.
+	#[cfg(unix)]
+	#[test]
+	fn an_add_takes_the_longest_name_the_filesystem_holds() {
+		let (temp, repo) = fixture();
+		let common = repo.info().common_dir.clone();
+		let trees = tempfile::tempdir().unwrap();
+		let bound = name_max(trees.path()).min(name_max(&common));
+		let options = || WorktreeAddOptions {
+			detach:       true,
+			clone:        WorktreeClone::Off,
+			keep_changes: false,
+			lock:         None,
+		};
+		let longest = trees.path().join("w".repeat(bound));
+		if let Err(err) = repo.worktree_add(&longest, "main", options()) {
+			panic!("an add of a {bound}-byte name, the filesystem's bound, failed: {err}");
+		}
+		assert_eq!(git(&longest, &["rev-parse", "HEAD"]), git(temp.path(), &["rev-parse", "HEAD"]));
+		let over = trees.path().join("x".repeat(bound + 1));
+		assert!(
+			repo.worktree_add(&over, "main", options()).is_err(),
+			"an add of a {}-byte name, past the filesystem's {bound}, succeeded",
+			bound + 1
+		);
+		let names = |dir: &Path| {
+			fs::read_dir(dir)
+				.unwrap()
+				.map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+				.collect::<Vec<_>>()
+		};
+		assert_eq!(names(&common.join("worktrees")), vec!["w".repeat(bound)]);
+		let staged = names(&common)
+			.into_iter()
+			.filter(|name| name.starts_with(STAGED_REGISTRATION))
+			.collect::<Vec<_>>();
+		assert!(staged.is_empty(), "a failed add left its staging: {staged:?}");
 	}
 
 	#[test]
