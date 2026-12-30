@@ -22,7 +22,7 @@ use napi::{
 use napi_derive::napi;
 use parking_lot::Mutex;
 use pi_shell::output_decode::OutputDecoder;
-use portable_pty::{CommandBuilder, ExitStatus, PtySize, native_pty_system};
+use portable_pty::{ExitStatus, PtySize, native_pty_system};
 
 use crate::{
 	js::into_string,
@@ -98,17 +98,47 @@ pub struct PtyArgvStartOptions<'env> {
 #[napi(object)]
 pub struct PtyRunResult {
 	/// Exit code when the command completes.
-	pub exit_code: Option<i32>,
+	pub exit_code:          Option<i32>,
 	/// Whether command was cancelled by signal/user kill.
-	pub cancelled: bool,
+	pub cancelled:          bool,
 	/// Whether command timed out.
-	pub timed_out: bool,
+	pub timed_out:          bool,
+	/// When the child may hold a descriptor of this process open (it could
+	/// not be shown to have marked every one close-on-exec): the warning
+	/// naming the limit. omp's log file gets it too; when that file cannot
+	/// take it, the warning says so.
+	pub descriptor_warning: Option<String>,
 }
 
 #[derive(Clone)]
 enum PtyCommand {
 	Shell { command: String, shell: Option<String> },
 	Argv { application: String, args: Vec<String> },
+}
+
+impl PtyCommand {
+	/// The program and its arguments: a shell command runs as
+	/// `<shell> -lc <command>`, with `/c` for cmd and `-Command` for
+	/// PowerShell.
+	fn argv(&self) -> Vec<String> {
+		match self {
+			Self::Shell { command, shell } => {
+				let shell = shell.as_deref().unwrap_or("sh");
+				let lower = shell.to_lowercase();
+				let flag = if lower.ends_with("cmd.exe") || lower.ends_with("cmd") {
+					"/c"
+				} else if lower.contains("powershell") || lower.contains("pwsh") {
+					"-Command"
+				} else {
+					"-lc"
+				};
+				vec![shell.to_owned(), flag.to_owned(), command.clone()]
+			},
+			Self::Argv { application, args } => std::iter::once(application.clone())
+				.chain(args.iter().cloned())
+				.collect(),
+		}
+	}
 }
 
 #[derive(Clone)]
@@ -315,6 +345,774 @@ impl PtySession {
 	}
 }
 
+/// The Unix spawn of a PTY child.
+///
+/// portable-pty's `SlavePty::spawn_command` closes every descriptor above 2
+/// in its `pre_exec`, the close-on-exec pipe std reports a failed `exec` on
+/// among them. std's child then cannot write the error and aborts on its own
+/// assertion (`fatal runtime error: assertion failed:
+/// output.write(&bytes).is_ok(), aborting`), so a failed `exec` (a script
+/// whose `#!` interpreter is not installed) came back as a child that died of
+/// `SIGABRT`: the host's own crash handler, which the fork inherits, wrote
+/// its crash report into the terminal ("Bun has crashed"), and the kernel
+/// dumped the fork's core, the host's whole address space. Where
+/// `kernel.core_pattern` names a pipe (systemd-coredump on Ubuntu 24.04 and
+/// most Linux distributions) the kernel ignores `RLIMIT_CORE`, and writing
+/// that core took longer than the run's whole deadline: in the sami-checks
+/// `ts-ca` row the child sat in `anon_pipe_write` until the 10 s timeout.
+///
+/// `unix_spawn::spawn` starts the child portable-pty starts (the program
+/// resolved as `CommandBuilder::as_command` resolves it, the same environment,
+/// working directory, signal dispositions and mask, a new session with the PTY
+/// as its controlling terminal), but it marks the inherited descriptors
+/// close-on-exec instead of closing them. std's pipe then stays open until
+/// the `exec`: a failed `exec` is a spawn error that carries the OS error,
+/// and its child exits at once, with no core.
+/// Where the child can list no descriptor (no `close_range`, no descriptor
+/// directory), it marks each number below the hard `RLIMIT_NOFILE`: a
+/// descriptor at or above a hard limit lowered after it was opened stays open
+/// in the program. The child reports which way it marked; unless this
+/// process reads that the child reached every descriptor, it warns, naming the
+/// limit: in the PTY result (`descriptor_warning`) and in omp's log file (the
+/// part the JS logger named last, see `crate::log_file`) for each such spawn,
+/// and on its stderr once per process, and again for a later spawn under a
+/// lower hard limit than every warning written names. A PTY call only queues
+/// the stderr warning; one thread writes it (see `unix_spawn::warning`), so
+/// the warning may wait there for a reader while no PTY call does.
+#[cfg(unix)]
+mod unix_spawn {
+	use std::{
+		collections::{BTreeMap, HashMap},
+		ffi::{CStr, CString, OsStr, OsString},
+		fs::{File, OpenOptions},
+		io::{self, Read},
+		os::{
+			fd::{AsRawFd, FromRawFd},
+			unix::{
+				ffi::{OsStrExt, OsStringExt},
+				fs::OpenOptionsExt,
+				process::CommandExt,
+			},
+		},
+		path::{Component, Path, PathBuf},
+		process::{Child, Command, Stdio},
+	};
+
+	use anyhow::{Context, bail};
+	use portable_pty::MasterPty;
+
+	/// Run `argv` on the terminal `master` belongs to, in `cwd` (the home
+	/// directory when it is not a directory), with this process's
+	/// environment less the repository-location variables, then `env`.
+	pub(super) fn spawn(
+		master: &dyn MasterPty,
+		argv: &[String],
+		cwd: Option<&str>,
+		env: Option<&HashMap<String, String>>,
+	) -> anyhow::Result<(Child, Option<String>)> {
+		let (program, args) = argv.split_first().context("no program to run")?;
+		let env = child_env(env);
+		let home = home_dir(&env);
+		let dir = cwd
+			.map(Path::new)
+			.filter(|dir| dir.is_dir())
+			.unwrap_or(home.as_path());
+		let resolved = search_path(OsStr::new(program), dir, env.get(OsStr::new("PATH")))?;
+		let slave = open_slave(master)?;
+		let ceiling = descriptor_ceiling();
+		let mut cmd = Command::new(resolved);
+		cmd.arg0(program)
+			.args(args)
+			.current_dir(dir)
+			.env_clear()
+			.envs(&env)
+			.stdin(Stdio::from(slave.try_clone()?))
+			.stdout(Stdio::from(slave.try_clone()?))
+			.stderr(Stdio::from(slave));
+		// The child writes one byte here naming the way it marked. Both ends
+		// are close-on-exec, so the program never holds either.
+		let (report_read, report_write) = io::pipe()?;
+		set_nonblocking(&report_read)?;
+		let report = report_write.as_raw_fd();
+		// SAFETY: the hook runs in the forked child before `exec`, on values
+		// computed before the fork, and calls only async-signal-safe functions
+		// that allocate nothing, but for `opendir` on macOS (see
+		// `mark_listed`).
+		unsafe {
+			cmd.pre_exec(move || prepare_child(ceiling, report));
+		}
+		// `cmd` holds the parent's copies of the slave until it is dropped at
+		// return, so the reader sees the terminal close once the child exits.
+		let spawned = cmd.spawn();
+		// The child wrote before its `exec`, and `spawn` returns only after the
+		// `exec` (or the child's report of its error), so the byte is already
+		// in the pipe when there is one: the read never waits.
+		drop(report_write);
+		let child = spawned?;
+		let warning = warning::after_spawn(unreached(&report_read).map(|cause| (ceiling, cause)));
+		Ok((child, warning))
+	}
+
+	/// The child's report bytes: it marked every descriptor by `close_range`
+	/// or by listing them, or it counted to the hard limit.
+	const REPORT_RANGE: u8 = b'r';
+	const REPORT_LISTED: u8 = b'l';
+	const REPORT_COUNTED: u8 = b'c';
+
+	/// Why this process cannot tell that a child marked every descriptor it
+	/// holds.
+	enum Unreached {
+		/// The child counted to the hard limit.
+		Counted,
+		/// The child sent no report (its write failed).
+		NoReport,
+		/// This process could not read the report.
+		Unread(io::Error),
+	}
+
+	/// `None` when the child reported that it marked every descriptor it
+	/// holds; else why that is not known.
+	fn unreached(report: &io::PipeReader) -> Option<Unreached> {
+		let mut byte = [0; 1];
+		loop {
+			match (&*report).read(&mut byte) {
+				Ok(1) if matches!(byte[0], REPORT_RANGE | REPORT_LISTED) => return None,
+				Ok(1) if byte[0] == REPORT_COUNTED => return Some(Unreached::Counted),
+				Ok(_) => return Some(Unreached::NoReport),
+				Err(err) if err.kind() == io::ErrorKind::Interrupted => {},
+				Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+					return Some(Unreached::NoReport);
+				},
+				Err(err) => return Some(Unreached::Unread(err)),
+			}
+		}
+	}
+
+	/// `pipe` reads without waiting: `WouldBlock` when it holds nothing.
+	fn set_nonblocking(pipe: &io::PipeReader) -> io::Result<()> {
+		let fd = pipe.as_raw_fd();
+		// SAFETY: fcntl on a descriptor `pipe` owns, with scalar arguments.
+		let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+		// SAFETY: as above.
+		if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+			return Err(io::Error::last_os_error());
+		}
+		Ok(())
+	}
+
+	/// The descriptor warning. Each spawn that may have left a descriptor
+	/// open gets it in its PTY result and in omp's log file; this process's
+	/// stderr gets it once per process, and again under a lower hard limit.
+	/// A spawn only queues the stderr warning, under a short lock; one thread
+	/// writes it, with the lock released (see `write_queued`).
+	mod warning {
+		use std::{
+			sync::{Condvar, Mutex, MutexGuard, PoisonError},
+			thread,
+			time::{Duration, Instant},
+		};
+
+		use super::Unreached;
+
+		struct State {
+			/// The lowest hard limit a whole written warning named;
+			/// `c_int::MAX` until one is.
+			warned:    libc::c_int,
+			/// The lowest hard limit due to be named, with the warning's
+			/// opening, until the writer takes it.
+			pending:   Option<(libc::c_int, String)>,
+			/// The limit of the warning the writer is writing.
+			writing:   Option<libc::c_int>,
+			/// A warning whose write failed: its limit, its bytes, and how
+			/// many of them are written.
+			failed:    Option<(libc::c_int, Vec<u8>, usize)>,
+			/// Whether the writer is to write what is due. A spawn sets it while
+			/// a warning is due, failed or being written; the writer clears it
+			/// when it takes a warning and sets it again when the write
+			/// succeeds. So after a failed write it holds only when a spawn
+			/// came during that write.
+			requested: bool,
+			/// Whether the writer thread runs.
+			writer:    bool,
+		}
+
+		static STATE: Mutex<State> = Mutex::new(State {
+			warned:    libc::c_int::MAX,
+			pending:   None,
+			writing:   None,
+			failed:    None,
+			requested: false,
+			writer:    false,
+		});
+		static WAKE: Condvar = Condvar::new();
+
+		/// How long the writer waits for a nonblocking stderr that takes
+		/// nothing (`EAGAIN`; `O_NONBLOCK` belongs to the open file description,
+		/// so any process sharing it can set it) before it leaves the warning
+		/// for the next spawn.
+		const STDERR_WAIT: Duration = Duration::from_secs(5);
+		/// How often, in milliseconds, that wait looks at descriptor 2 again,
+		/// so a stderr put back in the meantime gets the warning.
+		const STDERR_LOOK_MS: libc::c_int = 100;
+
+		fn lock() -> MutexGuard<'static, State> {
+			STATE.lock().unwrap_or_else(PoisonError::into_inner)
+		}
+
+		/// After each spawn that started its program. When `fallback` names a
+		/// limit the child may have left a descriptor at or above, log the
+		/// warning and return it for the PTY result, which also names a log file
+		/// that could not take it. Then ask the writer for what stderr is due (a
+		/// failed write is tried again) and wake it. Never waits for stderr.
+		pub(super) fn after_spawn(fallback: Option<(libc::c_int, Unreached)>) -> Option<String> {
+			let noted = fallback.map(|(ceiling, cause)| {
+				let opening = opening(&cause);
+				let warning = format!("pi-natives: warning: {}", sentence(&opening, ceiling));
+				let reported = match crate::log_file::warn(&warning) {
+					Err(reason) => format!("{warning} This warning is not in omp's log file: {reason}."),
+					Ok(_) => warning,
+				};
+				(ceiling, opening, reported)
+			});
+			let mut state = lock();
+			if let Some((ceiling, opening, _)) = &noted {
+				state.note(*ceiling, opening);
+			}
+			if state.pending.is_some() || state.failed.is_some() || state.writing.is_some() {
+				state.requested = true;
+				if !state.writer {
+					state.writer = thread::Builder::new()
+						.name("pi-natives-warning".into())
+						.spawn(write_queued)
+						.is_ok();
+				}
+				WAKE.notify_one();
+			}
+			drop(state);
+			noted.map(|(_, _, warning)| warning)
+		}
+
+		/// The writer thread: write each warning due to descriptor 2, with the
+		/// lock released. It waits while stderr takes nothing: in write(2) on
+		/// a blocking stderr, as long as the kernel holds it there, and by
+		/// poll for up to `STDERR_WAIT` on a nonblocking one. A write that
+		/// fails is tried again at once when a spawn came during it, else when
+		/// the next spawn asks.
+		fn write_queued() {
+			let mut state = lock();
+			loop {
+				if !state.requested || (state.pending.is_none() && state.failed.is_none()) {
+					state.requested = false;
+					state = WAKE.wait(state).unwrap_or_else(PoisonError::into_inner);
+					continue;
+				}
+				state.requested = false;
+				let (ceiling, text, mut written) = if let Some(failed) = state.failed.take() {
+					failed
+				} else if let Some((ceiling, opening)) = state.pending.take() {
+					if ceiling >= state.warned {
+						state.requested = true;
+						continue;
+					}
+					(ceiling, stderr_line(&opening, ceiling).into_bytes(), 0)
+				} else {
+					continue;
+				};
+				state.writing = Some(ceiling);
+				drop(state);
+				let whole = write_all(&text, &mut written);
+				state = lock();
+				state.writing = None;
+				if whole {
+					state.warned = state.warned.min(ceiling);
+					state.requested = true;
+				} else {
+					state.failed = Some((ceiling, text, written));
+				}
+			}
+		}
+
+		impl State {
+			/// A child may have left a descriptor at or above `ceiling` open:
+			/// a stderr warning is due unless one written, being written,
+			/// failed or due names `ceiling` or a lower limit.
+			fn note(&mut self, ceiling: libc::c_int, opening: &str) {
+				let named = [
+					self.writing,
+					self.failed.as_ref().map(|f| f.0),
+					self.pending.as_ref().map(|p| p.0),
+				]
+				.into_iter()
+				.flatten()
+				.fold(self.warned, libc::c_int::min);
+				if ceiling < named {
+					self.pending = Some((ceiling, opening.to_owned()));
+				}
+			}
+		}
+
+		/// How the warning opens, naming why the descriptors may be open.
+		fn opening(cause: &Unreached) -> String {
+			match cause {
+				Unreached::Counted => "a PTY child could not list its open descriptors (no \
+				                       close_range, no descriptor directory), so before the program \
+				                       started it closed only those"
+					.into(),
+				Unreached::NoReport => "a PTY child sent no report of how it closed its inherited \
+				                        descriptors, so before the program started it may have closed \
+				                        only those"
+					.into(),
+				Unreached::Unread(err) => format!(
+					"this process could not read a PTY child's report of how it closed its inherited \
+					 descriptors ({err}), so before the program started the child may have closed only \
+					 those"
+				),
+			}
+		}
+
+		/// The warning's body: `opening` and the limit.
+		fn sentence(opening: &str, ceiling: libc::c_int) -> String {
+			format!(
+				"{opening} below the hard RLIMIT_NOFILE, {ceiling}; any descriptor this process holds \
+				 at or above {ceiling} without close-on-exec may stay open in the program."
+			)
+		}
+
+		/// The stderr line.
+		fn stderr_line(opening: &str, ceiling: libc::c_int) -> String {
+			format!(
+				"pi-natives: warning: {} This warning is shown once per process, and again for a \
+				 later spawn under a lower hard limit.\n",
+				sentence(opening, ceiling)
+			)
+		}
+
+		/// Write `text[*written..]` to descriptor 2: whether the whole of it is
+		/// written. A blocking stderr is waited for in write(2). A nonblocking
+		/// one that takes nothing (`EAGAIN`) is waited for by poll, looking at
+		/// descriptor 2 again every `STDERR_LOOK_MS`, until it takes a byte, and
+		/// for at most `STDERR_WAIT` since it last took one.
+		fn write_all(text: &[u8], written: &mut usize) -> bool {
+			let mut stalled: Option<Instant> = None;
+			while *written < text.len() {
+				let rest = &text[*written..];
+				// SAFETY: write reads `rest.len()` bytes of a live slice.
+				let wrote =
+					unsafe { libc::write(libc::STDERR_FILENO, rest.as_ptr().cast(), rest.len()) };
+				if let Ok(took) = usize::try_from(wrote) {
+					if took == 0 {
+						return false;
+					}
+					*written += took;
+					stalled = None;
+					continue;
+				}
+				match std::io::Error::last_os_error().kind() {
+					std::io::ErrorKind::Interrupted => {},
+					std::io::ErrorKind::WouldBlock => {
+						let since = *stalled.get_or_insert_with(Instant::now);
+						if since.elapsed() >= STDERR_WAIT {
+							return false;
+						}
+						let mut stderr = libc::pollfd {
+							fd:      libc::STDERR_FILENO,
+							events:  libc::POLLOUT,
+							revents: 0,
+						};
+						// SAFETY: poll reads and fills one live pollfd.
+						unsafe { libc::poll(&raw mut stderr, 1, STDERR_LOOK_MS) };
+					},
+					_ => return false,
+				}
+			}
+			true
+		}
+	}
+
+	/// This process's environment, `SHELL` from the password database when
+	/// it has none, less the repository-location variables (the terminal's
+	/// `git` finds the repository from the working directory), then `extra`,
+	/// which wins.
+	fn child_env(extra: Option<&HashMap<String, String>>) -> BTreeMap<OsString, OsString> {
+		let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+		if !env.contains_key(OsStr::new("SHELL")) {
+			env.insert("SHELL".into(), passwd_shell());
+		}
+		for name in pi_shell::shell::GIT_REPO_LOCATION_ENV_VARS {
+			env.remove(OsStr::new(name));
+		}
+		for (key, value) in extra.into_iter().flatten() {
+			env.insert(key.into(), value.into());
+		}
+		env
+	}
+
+	/// `HOME` of the child's environment, else the password database's home
+	/// directory, else `/`.
+	fn home_dir(env: &BTreeMap<OsString, OsString>) -> PathBuf {
+		if let Some(home) = env.get(OsStr::new("HOME")) {
+			return PathBuf::from(home);
+		}
+		passwd_field(|entry| entry.pw_dir).map_or_else(|| PathBuf::from("/"), PathBuf::from)
+	}
+
+	/// The password database's shell when it is executable, else `/bin/sh`.
+	fn passwd_shell() -> OsString {
+		passwd_field(|entry| entry.pw_shell)
+			.filter(|shell| access(Path::new(shell), libc::X_OK).is_ok())
+			.unwrap_or_else(|| "/bin/sh".into())
+	}
+
+	/// A string field of this user's password database entry.
+	fn passwd_field(field: impl Fn(&libc::passwd) -> *mut libc::c_char) -> Option<OsString> {
+		let mut buf = vec![0 as libc::c_char; 16 * 1024];
+		// SAFETY: an all-zero passwd is a valid value for getpwuid_r to fill.
+		let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+		let mut found: *mut libc::passwd = std::ptr::null_mut();
+		// SAFETY: getpwuid_r fills `entry` with pointers into `buf`, which
+		// outlives every read below, and sets `found` to `entry` or null.
+		let status = unsafe {
+			libc::getpwuid_r(
+				libc::getuid(),
+				&raw mut entry,
+				buf.as_mut_ptr(),
+				buf.len(),
+				&raw mut found,
+			)
+		};
+		if status != 0 || found.is_null() {
+			return None;
+		}
+		let value = field(&entry);
+		if value.is_null() {
+			return None;
+		}
+		// SAFETY: a non-null field of a filled entry is a NUL-terminated
+		// string in `buf`.
+		let bytes = unsafe { CStr::from_ptr(value) }.to_bytes().to_vec();
+		Some(OsString::from_vec(bytes))
+	}
+
+	/// `access(2)` of `path` for `mode`.
+	fn access(path: &Path, mode: libc::c_int) -> io::Result<()> {
+		let path = CString::new(path.as_os_str().as_bytes())?;
+		// SAFETY: `path` is a NUL-terminated string.
+		if unsafe { libc::access(path.as_ptr(), mode) } == 0 {
+			Ok(())
+		} else {
+			Err(io::Error::last_os_error())
+		}
+	}
+
+	/// The file `exe` names, as portable-pty's `CommandBuilder` finds it: a
+	/// name with no directory is looked up in the child's `PATH`, each entry
+	/// taken from `cwd`; a name that starts with `.` or `..` is taken from
+	/// `cwd` alone; and the file must be executable and not a directory.
+	fn search_path(exe: &OsStr, cwd: &Path, path: Option<&OsString>) -> anyhow::Result<PathBuf> {
+		let exe_path = Path::new(exe);
+		if exe_path.is_relative() {
+			if matches!(exe_path.components().next(), Some(Component::CurDir | Component::ParentDir)) {
+				let abs_path = cwd.join(exe_path);
+				if abs_path.is_dir() {
+					bail!("Unable to spawn {} because it is a directory", abs_path.display());
+				} else if access(&abs_path, libc::X_OK).is_ok() {
+					return Ok(abs_path);
+				} else if access(&abs_path, libc::F_OK).is_ok() {
+					bail!("Unable to spawn {} because it is not executable", abs_path.display());
+				}
+				bail!("Unable to spawn {} because it does not exist", abs_path.display());
+			}
+			let mut errors = vec![];
+			if let Some(path) = path {
+				for entry in std::env::split_paths(path) {
+					let candidate = cwd.join(&entry).join(exe_path);
+					if candidate.is_dir() {
+						errors.push(format!("{} exists but is a directory", candidate.display()));
+					} else if access(&candidate, libc::X_OK).is_ok() {
+						return Ok(candidate);
+					} else if access(&candidate, libc::F_OK).is_ok() {
+						errors.push(format!("{} exists but is not executable", candidate.display()));
+					}
+				}
+				errors.push(format!("No viable candidates found in PATH {}", path.display()));
+			} else {
+				errors.push("Unable to resolve the PATH".to_owned());
+			}
+			bail!("Unable to spawn {} because:\n{}", exe_path.display(), errors.join(".\n"));
+		}
+		if exe_path.is_dir() {
+			bail!("Unable to spawn {} because it is a directory", exe_path.display());
+		}
+		if let Err(err) = access(exe_path, libc::X_OK) {
+			if access(exe_path, libc::F_OK).is_ok() {
+				bail!("Unable to spawn {} because it is not executable ({err})", exe_path.display());
+			}
+			bail!(
+				"Unable to spawn {} because it doesn't exist on the filesystem ({err})",
+				exe_path.display()
+			);
+		}
+		Ok(exe_path.to_path_buf())
+	}
+
+	/// The terminal `master` belongs to, opened again without becoming this
+	/// process's controlling terminal and close-on-exec; the child gets it as
+	/// 0, 1 and 2. On Linux it is opened from the master itself
+	/// (`TIOCGPTPEER`, Linux 4.13 and later), which needs no `/dev/pts` name
+	/// this process can reach, as portable-pty's own spawn needed none;
+	/// elsewhere, or where that request is refused, it is opened by its name.
+	fn open_slave(master: &dyn MasterPty) -> anyhow::Result<File> {
+		#[cfg(target_os = "linux")]
+		if let Some(fd) = master.as_raw_fd() {
+			let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+			// SAFETY: TIOCGPTPEER takes the open flags as its argument and
+			// returns a new descriptor, or -1 when the request is refused.
+			let peer = unsafe { libc::ioctl(fd, libc::TIOCGPTPEER, flags) };
+			if peer >= 0 {
+				// SAFETY: `peer` is a new descriptor that nothing else owns.
+				return Ok(unsafe { File::from_raw_fd(peer) });
+			}
+		}
+		let name = master
+			.tty_name()
+			.context("the PTY has no terminal name to open")?;
+		OpenOptions::new()
+			.read(true)
+			.write(true)
+			.custom_flags(libc::O_NOCTTY)
+			.open(&name)
+			.with_context(|| format!("Unable to open the PTY {}", name.display()))
+	}
+
+	/// The number the last fallback of `mark_inherited_close_on_exec` counts
+	/// up to: this process's hard `RLIMIT_NOFILE`, at most 2^20 (an
+	/// unlimited limit). A lowered limit leaves open the descriptors above
+	/// it, so the fallbacks before this one list the open descriptors; one
+	/// at or above a hard limit lowered after it was opened is not reached by
+	/// this one, which the child reports (`warning`).
+	fn descriptor_ceiling() -> libc::c_int {
+		let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+		// SAFETY: getrlimit writes the struct it is given.
+		let hard = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } == 0 {
+			limit.rlim_max.max(limit.rlim_cur)
+		} else {
+			1 << 20
+		};
+		libc::c_int::try_from(hard.min(1 << 20)).unwrap_or(1 << 20)
+	}
+
+	/// In the forked child: the signal dispositions portable-pty resets back
+	/// to their defaults, an empty signal mask, a new session with the PTY
+	/// (descriptor 0) as its controlling terminal, and every descriptor
+	/// above 2 close-on-exec.
+	fn prepare_child(ceiling: libc::c_int, report: libc::c_int) -> io::Result<()> {
+		// SAFETY: signal, sigemptyset, sigprocmask, setsid and ioctl are
+		// async-signal-safe; the set is initialized by sigemptyset.
+		unsafe {
+			for signal in
+				[libc::SIGCHLD, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGALRM]
+			{
+				libc::signal(signal, libc::SIG_DFL);
+			}
+			let mut empty: libc::sigset_t = std::mem::zeroed();
+			libc::sigemptyset(&raw mut empty);
+			libc::sigprocmask(libc::SIG_SETMASK, &raw const empty, std::ptr::null_mut());
+			if libc::setsid() == -1 {
+				return Err(io::Error::last_os_error());
+			}
+			// The ioctl request's integer type differs between platforms.
+			let tiocsctty = libc::TIOCSCTTY as _;
+			if libc::ioctl(0, tiocsctty, 0) == -1 {
+				return Err(io::Error::last_os_error());
+			}
+		}
+		mark_inherited_close_on_exec(ceiling, report)
+	}
+
+	/// Every descriptor from 3 up close-on-exec, whatever its number, so none
+	/// this process holds without the flag reaches the program, while std's
+	/// pipe still reports a failed `exec`. The first way that works: one
+	/// `close_range` (Linux 5.11 and later); each descriptor the process's
+	/// descriptor directory lists (`/proc/self/fd` on Linux, `/dev/fd` on
+	/// macOS); each number below `ceiling`. One byte to `report` names the
+	/// way that marked them; the parent warns that a descriptor at or above
+	/// `ceiling` may stay open unless it reads the first two. A descriptor
+	/// that is open but cannot be marked fails the spawn with that error.
+	fn mark_inherited_close_on_exec(ceiling: libc::c_int, report: libc::c_int) -> io::Result<()> {
+		let way = if close_range_cloexec() {
+			REPORT_RANGE
+		} else if let Some(marked) = mark_listed() {
+			marked?;
+			REPORT_LISTED
+		} else {
+			(3..ceiling).try_for_each(mark_close_on_exec)?;
+			REPORT_COUNTED
+		};
+		// SAFETY: write is async-signal-safe and reads one byte of a local. A
+		// write that fails leaves the parent without a report, which it warns
+		// of.
+		unsafe { libc::write(report, (&raw const way).cast(), 1) };
+		Ok(())
+	}
+
+	/// `fd` close-on-exec; nothing when it is not open.
+	fn mark_close_on_exec(fd: libc::c_int) -> io::Result<()> {
+		// SAFETY: fcntl takes scalars; on a number that is not open it fails
+		// with EBADF.
+		let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+		if flags == -1 {
+			let err = io::Error::last_os_error();
+			return if err.raw_os_error() == Some(libc::EBADF) {
+				Ok(())
+			} else {
+				Err(err)
+			};
+		}
+		if flags & libc::FD_CLOEXEC != 0 {
+			return Ok(());
+		}
+		// SAFETY: as above, on a descriptor that is open.
+		if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == -1 {
+			return Err(io::Error::last_os_error());
+		}
+		Ok(())
+	}
+
+	/// The descriptor a directory entry's name spells, `None` for any other
+	/// name (`.`, `..`).
+	fn descriptor_named(name: &[u8]) -> Option<libc::c_int> {
+		if name.is_empty() {
+			return None;
+		}
+		name.iter().try_fold(0 as libc::c_int, |fd, &digit| {
+			if digit.is_ascii_digit() {
+				fd.checked_mul(10)?
+					.checked_add(libc::c_int::from(digit - b'0'))
+			} else {
+				None
+			}
+		})
+	}
+
+	/// Each descriptor from 3 up that `/proc/self/fd` lists close-on-exec,
+	/// read with `getdents64` into a buffer on the stack (no allocation in
+	/// the forked child); `None` when the directory cannot be read, and the
+	/// next way runs.
+	#[cfg(target_os = "linux")]
+	fn mark_listed() -> Option<io::Result<()>> {
+		let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+		// SAFETY: open takes a NUL-terminated path and scalars.
+		let dir = unsafe { libc::open(c"/proc/self/fd".as_ptr(), flags) };
+		if dir == -1 {
+			return None;
+		}
+		let marked = mark_entries(dir);
+		// SAFETY: `dir` is this function's own descriptor.
+		unsafe { libc::close(dir) };
+		marked
+	}
+
+	/// The entries of the open descriptor directory `dir`, as `mark_listed`.
+	#[cfg(target_os = "linux")]
+	fn mark_entries(dir: libc::c_int) -> Option<io::Result<()>> {
+		// An entry: d_ino (8 bytes), d_off (8), d_reclen (2), d_type (1), then
+		// the NUL-terminated name.
+		const NAME_AT: usize = 19;
+		let mut buf = [0_u8; 4096];
+		loop {
+			// SAFETY: getdents64 writes at most `buf.len()` bytes into `buf`.
+			let read =
+				unsafe { libc::syscall(libc::SYS_getdents64, dir, buf.as_mut_ptr(), buf.len()) };
+			let Ok(read) = usize::try_from(read) else {
+				return None;
+			};
+			if read == 0 {
+				return Some(Ok(()));
+			}
+			let mut at = 0;
+			while at + NAME_AT <= read {
+				let len = usize::from(u16::from_ne_bytes([buf[at + 16], buf[at + 17]]));
+				if len < NAME_AT || at + len > read {
+					return None;
+				}
+				let name = &buf[at + NAME_AT..at + len];
+				let name = name.split(|&byte| byte == 0).next().unwrap_or(name);
+				if let Some(fd) = descriptor_named(name).filter(|&fd| fd > 2 && fd != dir)
+					&& let Err(err) = mark_close_on_exec(fd)
+				{
+					return Some(Err(err));
+				}
+				at += len;
+			}
+		}
+	}
+
+	/// Each descriptor from 3 up that `/dev/fd` lists close-on-exec; `None`
+	/// when the directory cannot be read, and the next way runs. `opendir`
+	/// allocates: libSystem's malloc is set up again in the child of a
+	/// `fork` (its own fork handlers), which CPython's `subprocess` relies on
+	/// for the same walk on macOS.
+	#[cfg(target_os = "macos")]
+	fn mark_listed() -> Option<io::Result<()>> {
+		// SAFETY: opendir takes a NUL-terminated path.
+		let dir = unsafe { libc::opendir(c"/dev/fd".as_ptr()) };
+		if dir.is_null() {
+			return None;
+		}
+		// SAFETY: `dir` is an open directory stream.
+		let own = unsafe { libc::dirfd(dir) };
+		let marked = loop {
+			// SAFETY: errno is this thread's; readdir sets it only on an error.
+			unsafe { *libc::__error() = 0 };
+			// SAFETY: `dir` is an open directory stream.
+			let entry = unsafe { libc::readdir(dir) };
+			if entry.is_null() {
+				// SAFETY: as above.
+				break (unsafe { *libc::__error() } == 0).then_some(Ok(()));
+			}
+			// SAFETY: a non-null entry holds a NUL-terminated name.
+			let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+			if let Some(fd) = descriptor_named(name.to_bytes()).filter(|&fd| fd > 2 && fd != own)
+				&& let Err(err) = mark_close_on_exec(fd)
+			{
+				break Some(Err(err));
+			}
+		};
+		// SAFETY: `dir` is this function's own stream.
+		unsafe { libc::closedir(dir) };
+		marked
+	}
+
+	/// No descriptor directory this code reads elsewhere.
+	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+	const fn mark_listed() -> Option<io::Result<()>> {
+		None
+	}
+
+	/// `close_range` with `CLOSE_RANGE_CLOEXEC` over every descriptor from 3
+	/// up; false where the kernel refuses it.
+	#[cfg(target_os = "linux")]
+	fn close_range_cloexec() -> bool {
+		// SAFETY: close_range takes scalars; with CLOSE_RANGE_CLOEXEC it only
+		// sets the flag.
+		let marked = unsafe {
+			libc::syscall(
+				libc::SYS_close_range,
+				3 as libc::c_uint,
+				libc::c_uint::MAX,
+				libc::CLOSE_RANGE_CLOEXEC,
+			)
+		};
+		marked == 0
+	}
+
+	/// No `close_range` off Linux.
+	#[cfg(not(target_os = "linux"))]
+	const fn close_range_cloexec() -> bool {
+		false
+	}
+}
+
 fn run_pty_sync(
 	config: PtyRunConfig,
 	on_chunk: Option<ThreadsafeFunction<String, UnknownReturnValue>>,
@@ -362,51 +1160,51 @@ fn run_pty_sync(
 			.map_err(|err| Error::from_reason(format!("Failed to open PTY: {err}")))?
 	};
 
-	let mut cmd = match config.command {
-		PtyCommand::Shell { command, shell } => {
-			let shell = shell.as_deref().unwrap_or("sh");
-			let mut cmd = CommandBuilder::new(shell);
-			let lower = shell.to_lowercase();
-			if lower.ends_with("cmd.exe") || lower.ends_with("cmd") {
-				cmd.arg("/c");
-			} else if lower.contains("powershell") || lower.contains("pwsh") {
-				cmd.arg("-Command");
-			} else {
-				cmd.arg("-lc");
-			}
-			cmd.arg(command);
-			cmd
-		},
-		PtyCommand::Argv { application, args } => {
-			let mut cmd = CommandBuilder::new(application);
-			for arg in args {
-				cmd.arg(arg);
-			}
-			cmd
-		},
-	};
-	if let Some(cwd) = config.cwd.as_ref() {
-		cmd.cwd(cwd);
-	}
-	// `CommandBuilder` starts from this process's environment, so drop
-	// repo-location overrides before the explicit env below is applied: the
-	// terminal's `git` rediscovers the repository from `cwd`, while a
-	// caller-supplied value still wins.
-	for name in pi_shell::shell::GIT_REPO_LOCATION_ENV_VARS {
-		cmd.env_remove(name);
-	}
-	if let Some(env) = config.env.as_ref() {
-		for (key, value) in env {
-			cmd.env(key, value);
-		}
-	}
+	let argv = config.command.argv();
+	// The writer and the reader come from the master before the child starts:
+	// a failure here starts no child, so none is left unreaped, and no
+	// descriptor warning is logged for a call that returns this error.
+	let mut writer = pair
+		.master
+		.take_writer()
+		.map_err(|err| Error::from_reason(format!("Failed to create PTY writer: {err}")))?;
+	let mut reader = pair
+		.master
+		.try_clone_reader()
+		.map_err(|err| Error::from_reason(format!("Failed to create PTY reader: {err}")))?;
 	ct.heartbeat()
 		.map_err(|err| Error::from_reason(format!("PTY setup cancelled before spawn: {err}")))?;
 
-	let mut child = pair
-		.slave
-		.spawn_command(cmd)
-		.map_err(|err| Error::from_reason(format!("Failed to spawn PTY command: {err}")))?;
+	#[cfg(unix)]
+	let spawned =
+		unix_spawn::spawn(&*pair.master, &argv, config.cwd.as_deref(), config.env.as_ref()).map(
+			|(child, warning)| {
+				(Box::new(child) as Box<dyn portable_pty::Child + Send + Sync>, warning)
+			},
+		);
+	#[cfg(not(unix))]
+	let spawned = {
+		let mut cmd =
+			portable_pty::CommandBuilder::from_argv(argv.into_iter().map(Into::into).collect());
+		if let Some(cwd) = config.cwd.as_ref() {
+			cmd.cwd(cwd);
+		}
+		// `CommandBuilder` starts from this process's environment, so drop
+		// repo-location overrides before the explicit env below is applied:
+		// the terminal's `git` rediscovers the repository from `cwd`, while a
+		// caller-supplied value still wins.
+		for name in pi_shell::shell::GIT_REPO_LOCATION_ENV_VARS {
+			cmd.env_remove(name);
+		}
+		if let Some(env) = config.env.as_ref() {
+			for (key, value) in env {
+				cmd.env(key, value);
+			}
+		}
+		pair.slave.spawn_command(cmd).map(|child| (child, None))
+	};
+	let (mut child, descriptor_warning) =
+		spawned.map_err(|err| Error::from_reason(format!("Failed to spawn PTY command: {err}")))?;
 	drop(pair.slave);
 	let child_process_id = child.process_id();
 	let child_pid = child_process_id.and_then(|value| i32::try_from(value).ok());
@@ -424,9 +1222,6 @@ fn run_pty_sync(
 	// kills, and whose waiter thread reaps, correctly.
 
 	let master = pair.master;
-	let mut writer = master
-		.take_writer()
-		.map_err(|err| Error::from_reason(format!("Failed to create PTY writer: {err}")))?;
 	// ConPTY sends ESC[6n (cursor position query) and blocks until we reply.
 	// Reply with cursor at 1,1 so it unblocks the child spawn.
 	// Only needed on Windows; on Unix/macOS this would corrupt stdin.
@@ -435,9 +1230,6 @@ fn run_pty_sync(
 		let _ = writer.write_all(b"\x1b[1;1R");
 		let _ = writer.flush();
 	}
-	let mut reader = master
-		.try_clone_reader()
-		.map_err(|err| Error::from_reason(format!("Failed to create PTY reader: {err}")))?;
 
 	// The reader→JS queue is bounded like the bash bridge (#4078): a full queue
 	// parks the reader's `send`, filling the OS PTY buffer and backpressuring
@@ -634,7 +1426,7 @@ fn run_pty_sync(
 		|| abort_pump.abort(),
 	);
 	drop(pump_task);
-	Ok(PtyRunResult { exit_code, cancelled, timed_out })
+	Ok(PtyRunResult { exit_code, cancelled, timed_out, descriptor_warning })
 }
 
 /// Wait for the JS pump after the child has exited and the master is dropped.

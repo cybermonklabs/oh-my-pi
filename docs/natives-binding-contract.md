@@ -21,12 +21,13 @@ There is no `NativeBindings` declaration-merging lifecycle or `packages/natives/
 | `@oh-my-pi/pi-natives/desktop`   | `createDesktopSession(options): DesktopSession`; addon load is deferred until invocation.                                       |
 | `@oh-my-pi/pi-natives/clipboard` | `copyToClipboard(text)` and `readImageFromClipboard()` plus the `ClipboardImage` type; addon load is deferred until invocation. |
 
-Four additional public subpaths are lazy:
+Five additional public subpaths are lazy:
 
 - `@oh-my-pi/pi-natives/path`: `expandWindowsLongPath(path)` and `getWindowsShortPath(path)`; native loading occurs only on Windows, while other platforms return the input unchanged.
 - `@oh-my-pi/pi-natives/vcs`: repository discovery/requirements (`git`, `repo`, `repoForDisplay`, `require`, `requireGit`, `gitInfo`, `jj`, `isPureJj`), clone/detach/patch helpers, VCS error predicates, and `watch`. Native-backed calls load and memoize the addon. `repoForDisplay` prefers Jujutsu on equal-root ties; `repo` retains Git-safe discovery precedence.
 - `@oh-my-pi/pi-natives/natives-dir`: `getNativesDir()`, the one natives directory the addon loader and pi-utils both use ([The natives directory](natives-addon-loader-runtime.md#the-natives-directory) has the rule); `resolveAbsoluteDir(value)`, which reads a directory override as the rule and pi-utils' process-global roots do; and the handoff by which omp gives its answer to a child that is omp: `NATIVES_DIR_HANDOFF_ENV_KEY`, `nativesDirHandoff(env, { parent, dir })`, `nativesDirHandoffDir(value, addressee)` and `startedWithNativesDirHandoff()`. It loads no addon.
 - `@oh-my-pi/pi-natives/sqlite-locks`: `installSqliteLockShim()` (Linux) and `heldFileKind(path)`; the addon loads on the first call.
+- `@oh-my-pi/pi-natives/log-file`: `setNativeLogFile(path)`, by which the logger names the log part it writes, for the records the addon writes itself (the PTY descriptor warning). It loads no addon: the name is kept and handed to the addon when `native/index.js` loads it.
 
 Do not import unexported `native/*` implementation paths from package consumers.
 
