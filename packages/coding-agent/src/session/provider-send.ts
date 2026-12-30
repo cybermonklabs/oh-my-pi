@@ -99,7 +99,7 @@ import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/register-builtins";
 import { acquireProviderInFlightPermit } from "@oh-my-pi/pi-ai/stream";
 import { chatDispatchModel, dispatchWhenOpen, guardReadFollows } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import { transportFetch, withTransportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { followingRedirects } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
@@ -988,6 +988,9 @@ export function ticketedTransportFetch(ticket: SendTicket, model: Model<Api>, ho
  * One stream a provider's own function sends (`open`), under the model-call guards and the send's gates as
  * {@link sendStream} has them: the cost gate read before anything is built, the in-flight caps (pi-ai's chat dispatch
  * takes no slot for a provider's own function), the ticket's hold over the caller's, and the reply's cost metered.
+ * The options carry the transport fetch as pi-ai's chat dispatch builds it (`withTransportFetch`), with the ticket's
+ * hold inside: each HTTP attempt and each redirect hop reads the guards in the step that sends, after the provider's
+ * last hook (`onPayload`), where a provider's own fetch would fall back to the global one.
  */
 function sendProviderStream<TOptions extends { signal?: AbortSignal; beforeDispatch?: DispatchHold }>(
 	model: Model<Api>,
@@ -1000,10 +1003,19 @@ function sendProviderStream<TOptions extends { signal?: AbortSignal; beforeDispa
 	const gate = gates?.costGate();
 	const opening = openWithinCaps(gates, model.provider, options.signal, false, () =>
 		guardModelCall(model, () =>
-			open({
-				...options,
-				beforeDispatch: ticketHold(ticket, options.signal, options.beforeDispatch, undefined, gates, () => model),
-			}),
+			open(
+				withTransportFetch(model, {
+					...options,
+					beforeDispatch: ticketHold(
+						ticket,
+						options.signal,
+						options.beforeDispatch,
+						undefined,
+						gates,
+						() => model,
+					),
+				}),
+			),
 		),
 	);
 	const stream = opening instanceof Promise ? endingOnRefusal(opening, undefined) : opening;
