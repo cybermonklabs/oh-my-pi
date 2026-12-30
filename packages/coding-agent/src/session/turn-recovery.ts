@@ -2215,7 +2215,7 @@ export class TurnRecovery {
 		// them to the next mark ({@link #keepUnmarkedTurns}), as the end of a saga does. A preparation that threw
 		// before the write carries its own name there too.
 		const marking = [...this.#keptTurns];
-		return this.#continuedStamps()
+		return this.#continuedStamps(undefined, "run")
 			.catch(error => {
 				throw new KeptTurnMarksUnpreparedError(error);
 			})
@@ -2229,18 +2229,23 @@ export class TurnRecovery {
 
 	/**
 	 * Tells the user that the run's end could not mark `continued` the kept turns the live context holds, and names
-	 * each. They stay kept, so a later mark may still save it; a session reloaded before then does not show it.
+	 * each. They stay kept, so a later mark may still save it. A read that failed wrote nothing, so a session reloaded
+	 * before then does not show it; a write that failed may still have landed (the store's latched failure does not
+	 * say), so the warning says only that it may not.
 	 */
 	async #reportDeferredContinuation(error: unknown, turns: readonly AssistantMessage[]): Promise<void> {
 		const lost = this.#liveTurns(turns).map(
 			({ turn }) => `the failed turn (${turn.errorMessage || "no error text"})`,
 		);
 		if (lost.length === 0) return;
-		const cause = error instanceof KeptTurnMarksUnpreparedError ? error.cause : error;
+		const unread = error instanceof KeptTurnMarksUnpreparedError;
+		const cause = unread ? error.cause : error;
 		const detail = cause instanceof Error ? cause.message : String(cause);
 		logger.warn("The run's end could not mark the kept turns continued", { error: detail, lost });
 		await this.#warnOfRetryEnd(
-			`The run ended, but the session could not save that the answer continued from ${lost.join(" and ")} (${detail}). It tries again at its next mark, so a session reloaded before then does not show it.`,
+			unread
+				? `The run ended, but the session could not save that the answer continued from ${lost.join(" and ")} (${detail}). It tries again at its next mark, so a session reloaded before then does not show it.`
+				: `The run ended, but the session may not have saved that the answer continued from ${lost.join(" and ")} (${detail}). It tries again at its next mark, so a session reloaded before then may not show it.`,
 			true,
 		);
 	}
@@ -3444,8 +3449,12 @@ export class TurnRecovery {
 	 * stamp is derived from it. Forgets every kept turn: one the live context
 	 * dropped (a compaction, a switch across a compaction boundary, a prune)
 	 * stays unmarked, as the context rebuilt from the session leaves it out too.
+	 * One the live context holds but the branch it read has no entry for gets no
+	 * stamp either, and the context rebuilt from the session leaves it out while
+	 * the live one keeps it: the user is told, and each such turn is named
+	 * (`ended`: the run's end is the mark).
 	 */
-	async #continuedStamps(taken?: AssistantMessage[]): Promise<RecoveryStamp[]> {
+	async #continuedStamps(taken?: AssistantMessage[], ended?: "run"): Promise<RecoveryStamp[]> {
 		const turns = taken ?? this.#keptTurns;
 		if (!taken) this.#keptTurns = [];
 		if (turns.length === 0) return [];
@@ -3472,13 +3481,29 @@ export class TurnRecovery {
 			held.every(turn => targetOf(newest, turn)),
 		);
 		const stamps: RecoveryStamp[] = [];
+		const unfound: AssistantMessage[] = [];
 		for (const turn of held) {
 			const target = targetOf(branch, turn);
-			if (target && !stamps.some(stamp => stamp.entryId === target.entryId)) {
+			if (!target) unfound.push(turn.turn);
+			else if (!stamps.some(stamp => stamp.entryId === target.entryId)) {
 				stamps.push({ ...target, continued: true, turnError: turn.turn.errorMessage });
 			}
 		}
+		if (unfound.length > 0) await this.#reportUnfoundContinuation(unfound, ended);
 		return stamps;
+	}
+
+	/**
+	 * Tells the user that a mark found no entry in the stored branch for kept turns the live context holds, so it saved
+	 * no `continued` on them, and names each: a reloaded session leaves them out of the conversation.
+	 */
+	async #reportUnfoundContinuation(turns: readonly AssistantMessage[], ended: "run" | undefined): Promise<void> {
+		const lost = turns.map(turn => `the failed turn (${turn.errorMessage || "no error text"})`);
+		logger.warn("A mark found no stored entry for kept turns the live context holds", { ended, lost });
+		await this.#warnOfRetryEnd(
+			`${ended === "run" ? "The run ended, but the session" : "The session"} could not find ${lost.join(" or ")} in its saved conversation. So it did not save that the answer continued from ${turns.length === 1 ? "it" : "them"}, and a reloaded session leaves ${turns.length === 1 ? "it" : "them"} out.`,
+			true,
+		);
 	}
 
 	/**
