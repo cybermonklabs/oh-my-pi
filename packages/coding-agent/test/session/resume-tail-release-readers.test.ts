@@ -173,6 +173,8 @@ async function onBothPaths<T>(
 		reply?: (turn: number) => Response;
 		/** After each run's close, read what a full open of the stored session gives ({@link reopenedOutcome}). */
 		reopen?: boolean;
+		/** With `reopen`, that outcome also holds the newest entry whose transcript state holds a body digest. */
+		reopenDigests?: boolean;
 		/**
 		 * The full run reads the stored bytes without their resume records ({@link withoutResumeRecords}), so no reader
 		 * starts from a record: a full open. Off, it reads them with the records, as a feature whose stored session is
@@ -220,7 +222,7 @@ async function onBothPaths<T>(
 			unfixClock();
 			undo();
 		}
-		if (open.reopen) run.stored = await reopenedOutcome(f);
+		if (open.reopen) run.stored = await reopenedOutcome(f, undefined, { digests: open.reopenDigests });
 		runs.push(run);
 	}
 	return [runs[0]!, runs[1]!];
@@ -322,8 +324,8 @@ function sessionOutcome(manager: SessionManager, requests: readonly unknown[]): 
  * line) and taken again over that entry with each whole minted id named by its order in the line: a run's id, which
  * its messages record, is made when the run starts, after a different count of ids on each path
  * ({@link withMintedIdsNamed}), which changes the digest of its body and nothing else. A digest that does not match
- * its line's entry stays as stored. With `plant`, each digest whose line holds a minted id is first replaced by
- * `plant.digest` (counted): the control that a wrong digest is not taken again.
+ * its line's entry stays as stored. With `plant`, each digest with a stored line is first replaced by `plant.digest`
+ * (counted): the control that a wrong digest is not taken again.
  */
 function withBodyDigestsNamed(
 	entry: SessionEntry,
@@ -335,7 +337,7 @@ function withBodyDigestsNamed(
 	for (const item of Object.values(state?.items ?? {})) {
 		if (!item.line) continue;
 		const line = new TextDecoder().decode(file.subarray(item.line.start, item.line.start + item.line.bytes));
-		if (plant && /\b00000000-0000-4000-8000-0000001[0-9a-f]{5}\b/.test(line)) {
+		if (plant) {
 			item.digest = plant.digest;
 			plant.count++;
 		}
@@ -351,12 +353,40 @@ function withBodyDigestsNamed(
 }
 
 /**
+ * The newest of `entries` whose memory transcript state holds a body digest with a stored line,
+ * {@link withBodyDigestsNamed} (with `plant`, when given), without its {@link TIMINGS}; `null` where none does.
+ */
+function newestDigests(
+	entries: readonly SessionEntry[],
+	file: Uint8Array,
+	plant?: { digest: string; count: number },
+): unknown {
+	const holdsDigest = (entry: SessionEntry) => {
+		const plain = withRecordStatesDecoded(entry) as { resume?: { reducers: { states: Record<string, unknown> } } };
+		const state = plain.resume?.reducers.states[memoryTranscriptReducer.id] as MemoryTranscriptState | undefined;
+		return Object.values(state?.items ?? {}).some(item => item.line !== undefined);
+	};
+	const entry = entries.findLast(holdsDigest);
+	if (!entry) return null;
+	return JSON.parse(
+		JSON.stringify(withBodyDigestsNamed(entry, file, plant), (key, value) =>
+			Object.hasOwn(TIMINGS, key) ? undefined : value,
+		),
+	);
+}
+
+/**
  * What a later full open of the fixture's stored session gives, {@link withMintedIdsNamed}: a {@link storedOutcome}
  * whose newest entries are {@link withBodyDigestsNamed} (with `plant`, when given), and the newest messages of the
  * context it rebuilds for the model, without their {@link TIMINGS}. Every compaction record's id filter holds each
- * entry before its cut ({@link idsMissingFromRecords}).
+ * entry before its cut ({@link idsMissingFromRecords}). With `digests`, it also holds the newest entry whose memory
+ * transcript state holds a body digest with a stored line, {@link withBodyDigestsNamed} the same way (none: `null`).
  */
-async function reopenedOutcome(f: Fixture, plant?: { digest: string; count: number }): Promise<string> {
+async function reopenedOutcome(
+	f: Fixture,
+	plant?: { digest: string; count: number },
+	options: { digests?: boolean } = {},
+): Promise<string> {
 	const reopened = await SessionManager.open(f.file, f.dir, new FullReadStorage(), { suppressBreadcrumb: true });
 	const semantic = watchFullHistoryReads(reopened);
 	try {
@@ -369,6 +399,7 @@ async function reopenedOutcome(f: Fixture, plant?: { digest: string; count: numb
 			shape: shapeOf(entries),
 			newest: withoutTimings(entries.slice(-6).map(entry => withBodyDigestsNamed(entry, file, plant))),
 			leaf: reopened.getLeafId(),
+			...(options.digests && { digests: newestDigests(entries, file, plant) }),
 		};
 		const context = withoutTimings(reopened.buildSessionContext().messages.slice(-6));
 		semantic.check();
@@ -1426,23 +1457,95 @@ describe("release readers after a partial resume", () => {
 				options: retryOn(),
 				reply: turn => (turn <= 2 ? RECOVERED_REPLIES["a rate limit after visible text"]!() : answer(turn)),
 				reopen: true,
+				reopenDigests: true,
 			},
 		);
 		expect(partial.stored).toBe(full.stored);
 		expect(partial.result).toBe(full.result);
 		expect(partial).toMatchObject({ fences: 0, loaded: true });
-		// Both failed turns were stamped continued and recovered in the full run (a stamp shows twice: in the entry the
-		// reopen patched and in the `entry_patch` record that names it).
-		expect((full.stored!.match(/"continued":true/g) ?? []).length).toBe(4);
+		// Both failed turns were stamped continued and recovered in the full run. The stamp shows five times: in the
+		// second turn's entry the reopen patched (the first turn's entry is older than the newest entries compared), twice
+		// in the `entry_patch` record that names both turns, and in both turns of the rebuilt context. The first turn's
+		// stamp patches an entry the public compaction covers, so that compaction is invalid from then on and the context
+		// sends the turn in place of its summary (round 4b design, 5.4a); before, the context held the summary and the
+		// second turn only.
+		expect((full.stored!.match(/"continued":true/g) ?? []).length).toBe(5);
 		expect((full.stored!.match(/"status":"recovered"/g) ?? []).length).toBeGreaterThanOrEqual(2);
 		// The control: a digest that does not match its line's entry stays as stored, so the comparison above sees a
-		// wrong digest on either path. The same open with a wrong digest planted on each line that holds a run's id
-		// differs from the one without.
+		// wrong digest on either path. The newest entries hold no digest here (the public compaction that held the run's
+		// lines reads as invalidated), so the outcome also holds the newest entry that holds one, and the same open with
+		// a wrong digest planted on each of its lines differs from the one without.
 		const plant = { digest: "planted-digest", count: 0 };
-		const clean = await reopenedOutcome(f);
+		const clean = await reopenedOutcome(f, undefined, { digests: true });
 		expect(clean).toBe(full.stored!);
-		expect(await reopenedOutcome(f, plant)).not.toBe(clean);
+		expect(JSON.parse(clean).stored.digests).not.toBeNull();
+		expect(await reopenedOutcome(f, plant, { digests: true })).not.toBe(clean);
 		expect(plant.count).toBeGreaterThan(0);
+	}, 120_000);
+
+	// A `continued` stamp is an `entry_patch` record that targets the stamped turn. A public compaction appended while the
+	// retry waits, kept from a hidden message after the failed turn, covers that turn: the stamp makes the compaction
+	// invalid, its write records `compaction_invalidated` for it, and a reopen sends the stamped turn in place of the
+	// summary (round 4b design, 5.4a). The same after a partial resume as after a full one.
+	it("invalidates a public compaction whose covered turn a continued stamp patches, as after a full resume, retry on", async () => {
+		using dir = TempDir.createSync("@omp-resume-release-stamp-invalidates-");
+		const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
+		const [partial, full] = await onBothPaths(
+			f,
+			async ({ session, manager, requests }) => {
+				let compactionId: string | null | undefined;
+				const unsubscribe = session.subscribe(event => {
+					if (event.type !== "auto_retry_start" || compactionId !== undefined) return;
+					appendPublicCompaction(
+						{ at: "auto_retry_start", keptFrom: "custom_message", rebuild: false },
+						session,
+						manager,
+					);
+					compactionId = manager.getLeafId();
+				});
+				try {
+					await session.prompt("the next request");
+					await session.waitForIdle();
+				} finally {
+					unsubscribe();
+				}
+				if (!compactionId) throw new Error("Expected a public compaction while the retry waits");
+				const read = manager.getEntry(compactionId);
+				return {
+					requests: withMintedIdsNamed(requests),
+					invalid: manager.getInvalidCompactionIds().has(compactionId),
+					read: read?.type === "custom" ? `custom:${read.customType}` : read?.type,
+				};
+			},
+			{
+				options: retryOn(),
+				reply: turn => (turn === 1 ? RECOVERED_REPLIES["a rate limit after visible text"]!() : answer(turn)),
+				reopen: true,
+			},
+		);
+		expect(partial.stored).toBe(full.stored);
+		expect(partial.result).toEqual(full.result);
+		expect(partial).toMatchObject({ fences: 0, loaded: true });
+		// The live session reads the compaction as invalid, and the stored session holds the record that says so.
+		expect(full.result).toMatchObject({ invalid: true, read: "custom:invalidated_compaction" });
+		const reopened = JSON.parse(full.stored!) as {
+			stored: { newest: { type: string; customType?: string; data?: { compactionIds?: unknown[] } }[] };
+			context: { role: string; stopReason?: string; continued?: boolean }[];
+		};
+		expect(
+			reopened.stored.newest.flatMap(entry =>
+				entry.type === "custom" && entry.customType === "compaction_invalidated"
+					? (entry.data?.compactionIds ?? [])
+					: [],
+			),
+		).toHaveLength(1);
+		// The rebuilt context sends the stamped turn, not the summary.
+		expect(reopened.context.some(message => message.role === "compactionSummary")).toBe(false);
+		expect(
+			reopened.context.some(
+				message => message.role === "assistant" && message.stopReason === "error" && message.continued === true,
+			),
+		).toBe(true);
 	}, 120_000);
 
 	// A resume record as the build before `core.last-message` wrote it, without that reducer's state and under the

@@ -1676,7 +1676,8 @@ describe("a kept and continued turn in the context rebuilt from the session file
 	// entry is appended, so the overflow this one recovers from is not recovered, the run reports the write's error,
 	// and the conversation the session holds is the one it had, with the first half of the answer in it. Before,
 	// the compaction committed over a file that did not mark the turn, and the context it rebuilt lost that half.
-	// The turn stays kept for a later mark, which the row of the refused write before this one reads.
+	// The turn stays kept for a later mark, which the row of the refused write before this one reads. The mark is the
+	// compaction's own write, so it does not refuse the summary: the compaction that commits builds it once.
 	it.each([{ fail: false }, { fail: true }] as const)(
 		"fails an overflow compaction when the mark of a kept turn is not written (fail: $fail)",
 		async ({ fail }) => {
@@ -1714,6 +1715,7 @@ describe("a kept and continued turn in the context rebuilt from the session file
 			session.subscribe(event => {
 				if (event.type === "auto_compaction_end" && event.result !== undefined) compacted = true;
 			});
+			const summariesBefore = sessions.compactionSummaries;
 			try {
 				await session.prompt("Answer in two parts");
 				await session.waitForIdle();
@@ -1723,6 +1725,7 @@ describe("a kept and continued turn in the context rebuilt from the session file
 			const keptTurn = `assistant[text:${FIRST_TEXT}]`;
 			// The compaction committed and its continuation ran, or it failed and neither did.
 			expect({ compacted, rejected: rejected > 0 }).toEqual({ compacted: !fail, rejected: fail });
+			if (!fail) expect(sessions.compactionSummaries - summariesBefore).toBe(1);
 			// The conversation the session holds is the one it had, with the first half of the answer in it.
 			expect(modelConversation(session.agent.state.messages)).toContain(keptTurn);
 		},

@@ -126,6 +126,16 @@
 	overflow-wrap: anywhere;
 }
 
+/* Rows the drawer could not give back their own fields (the transcript is longer than one read). */
+.ag-fetch-notice {
+	padding: 10px;
+	color: var(--warn);
+	font-size: 12px;
+	text-align: center;
+	border-top: 1px solid color-mix(in srgb, var(--warn) 25%, transparent);
+	overflow-wrap: anywhere;
+}
+
 /* ── Status dot ───────────────────────────────────────────────────── */
 
 .ag-dot {

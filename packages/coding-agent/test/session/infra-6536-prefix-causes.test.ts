@@ -1017,6 +1017,8 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		await seedManager.flush();
 		const sessionFile = seedManager.getSessionFile();
 		if (!sessionFile) throw new Error("Expected a persisted seed session");
+		// The process writes the seed itself: a writer that still held it would leave the process a sibling.
+		await seedManager.close();
 
 		const openaiRequests: (GatewayRequest & { model?: string })[] = [];
 		const healthChecks: string[] = [];
@@ -1103,6 +1105,150 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(history).toContain("Retry this on Claude.");
 		expect(history).not.toContain(PLACEHOLDER);
 		expect(history).not.toContain(NATIVE_STATE);
+	}, 60_000);
+
+	// A process that opens a journal another writer holds goes on in a sibling with a debt to that journal, and a summary
+	// that crosses a debt is invalid until a compaction regenerates it: the wake's request sends the turns it covered.
+	it("O1: a wake's cross-provider switch on a session another writer holds sends the turns behind the crossed compaction and no native state", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-wake-held-compaction-");
+		await Bun.write(
+			dir.join("models.yml"),
+			`providers:
+  openai:
+    baseUrl: ${GATEWAY}
+    api: openai-responses
+    auth: apiKey
+    apiKey: gateway-test-key
+    models:
+      - {id: gpt-5.4, name: GPT-5.4, reasoning: true, input: [text], contextWindow: 400000, maxTokens: 128000, cost: {input: 2.5, output: 15, cacheRead: 0.25, cacheWrite: 0}}
+  anthropic:
+    baseUrl: ${GATEWAY}
+    api: anthropic-messages
+    auth: apiKey
+    apiKey: gateway-test-key
+    models:
+      - {id: claude-opus-5-5, name: Claude Opus 5.5, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5}}
+`,
+		);
+		const FACT = "COMPACTED-FACT: build target is arm64.";
+		const PLACEHOLDER = "Remote compaction preserved provider-native history for this session.";
+		const NATIVE_STATE = "opaque-native-state";
+		const gptAssistant = (
+			content: AssistantMessage["content"],
+			extra: Partial<AssistantMessage> = {},
+		): AssistantMessage => ({
+			role: "assistant",
+			content,
+			api: "openai-responses",
+			provider: "openai",
+			model: "gpt-5.4",
+			usage: {
+				input: 100,
+				output: 10,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 110,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: Date.now(),
+			...extra,
+		});
+		const seedManager = SessionManager.create(dir.path(), dir.join("sessions"));
+		try {
+			seedManager.appendMessage({ role: "user", content: FACT, timestamp: Date.now() });
+			const compactedId = seedManager.appendMessage(gptAssistant([{ type: "text", text: "Noted arm64." }]));
+			const compactionItem = { type: "compaction", encrypted_content: NATIVE_STATE };
+			seedManager.appendCompaction(PLACEHOLDER, "Remote compaction", compactedId, 800, {
+				method: "remote",
+				preserveData: {
+					openaiRemoteCompaction: { provider: "openai", replacementHistory: [compactionItem], compactionItem },
+				},
+			});
+			seedManager.appendMessage({ role: "user", content: "After compaction.", timestamp: Date.now() });
+			seedManager.appendMessage(gptAssistant([{ type: "text", text: "Post-compaction reply." }]));
+			seedManager.appendMessage({ role: "user", content: "Retry this on Claude.", timestamp: Date.now() });
+			seedManager.appendMessage(
+				gptAssistant([], { stopReason: "error", errorStatus: 429, errorMessage: "Rate limited" }),
+			);
+			await seedManager.flush();
+			const sessionFile = seedManager.getSessionFile();
+			if (!sessionFile) throw new Error("Expected a persisted seed session");
+
+			const openaiRequests: (GatewayRequest & { model?: string })[] = [];
+			const switchToClaudeOnWake: ExtensionFactory = pi => {
+				pi.on("before_agent_start", async (event, ctx) => {
+					if (event.reason === "wake") {
+						const claude = ctx.modelRegistry.find("anthropic", "claude-opus-5-5");
+						if (!claude) throw new Error("Expected claude-opus-5-5");
+						await pi.setModel(claude);
+					}
+					return { systemPrompt: [...event.systemPrompt, GUIDE] };
+				});
+			};
+			const { sessionFile: written } = await runProcess(
+				dir,
+				sessionFile,
+				async (session, _nextRequest, requests) => {
+					vi.spyOn(globalThis, "fetch").mockImplementation(
+						asGlobalFetch(async (input, init) => {
+							const url = String(input);
+							if (url.endsWith("/responses")) {
+								openaiRequests.push(JSON.parse(requestBodyText(init) ?? "{}"));
+								return completionsAnswer("openai-responses", openaiRequests.length);
+							}
+							if (url === `${GATEWAY}/v1/messages`) {
+								requests.push(JSON.parse(requestBodyText(init) ?? "{}"));
+								return answer(requests.length, { cacheWriteTokens: 100 });
+							}
+							throw new Error(`Unexpected request to ${url}`);
+						}),
+					);
+					expect(await session.retry()).toBe(true);
+					await session.waitForIdle();
+					// Preconditions: the process went on in a sibling of the held journal, where the compaction crossed
+					// the debt; the wake's switch to Claude waits for the next run.
+					expect(session.sessionManager.getHeader()?.parentSession).toBe(seedManager.getSessionId());
+					expect(session.sessionManager.getInvalidCompactionIds().size).toBe(1);
+					expect(session.model?.id).toBe("gpt-5.4");
+					expect(session.requestedModel?.id).toBe("claude-opus-5-5");
+					expect(requests).toHaveLength(0);
+				},
+				{
+					provider: "openai",
+					model: "gpt-5.4",
+					extensions: [switchToClaudeOnWake],
+					replaceExtensions: true,
+					bindExtensions: true,
+					toolNames: ["read", "edit"],
+					settings: {
+						"compaction.enabled": false,
+						"retry.enabled": false,
+						"retry.usageAwareFallback": true,
+						includeModelInPrompt: true,
+						"edit.modelVariants": { "gpt-5.4": "patch", "claude-opus-5-5": "replace" },
+					},
+					setupAuth: authStorage => {
+						vi.spyOn(authStorage.health, "model").mockImplementation(async () => ({
+							state: "healthy",
+							accounts: [],
+						}));
+					},
+				},
+			);
+
+			expect(written).not.toBe(sessionFile);
+			expect(openaiRequests).toHaveLength(1);
+			expect(openaiRequests[0]?.model).toBe("gpt-5.4");
+			expect(JSON.stringify(openaiRequests[0])).not.toContain(NATIVE_STATE);
+			expect(JSON.stringify(openaiRequests[0])).not.toContain(PLACEHOLDER);
+			expect(copiesIn(openaiRequests[0], FACT)).toBe(1);
+			expect(copiesIn(openaiRequests[0], "Post-compaction reply.")).toBe(1);
+			expect(copiesIn(openaiRequests[0], "Retry this on Claude.")).toBe(1);
+			expect(JSON.stringify(openaiRequests[0])).toContain(GUIDE);
+		} finally {
+			await seedManager.close();
+		}
 	}, 60_000);
 
 	it("O1: a wake that requests a healthy model while its serving route enters reserve is refused now and serves the healthy model on the next run", async () => {

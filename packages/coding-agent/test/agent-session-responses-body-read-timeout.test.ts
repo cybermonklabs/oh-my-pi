@@ -15,6 +15,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import {
 	FileSessionStorage,
 	type SessionStorage,
@@ -786,6 +787,36 @@ describe("AgentSession Responses request-body timeout recovery", () => {
 		}
 	});
 
+	it("writes no failed turn after a newer turn's input that landed before the stop", async () => {
+		const artifactStarted = Promise.withResolvers<void>();
+		const releaseArtifact = Promise.withResolvers<{ id?: string; path?: string }>();
+		const harness = await createSessionHarness();
+		const allocateArtifactPath = vi
+			.spyOn(harness.sessionManager, "allocateArtifactPath")
+			.mockImplementation(async () => {
+				artifactStarted.resolve();
+				return await releaseArtifact.promise;
+			});
+		try {
+			const prompt = harness.session.prompt("continue");
+			await artifactStarted.promise;
+			// A newer turn's input is stored while the shake waits: the old failure, written after it, would read as the
+			// newer turn's outcome.
+			harness.sessionManager.appendMessage({ role: "user", content: "newer turn's input", timestamp: Date.now() });
+			const abort = harness.session.abort({ reason: "negative-test-cancel-after-newer-input" });
+			releaseArtifact.resolve({});
+			await abort;
+			await prompt;
+			await harness.session.waitForIdle();
+			expect(harness.requests).toHaveLength(1);
+			expect(persistedAssistantErrors(harness)).toHaveLength(0);
+			expect(activeAssistantErrors(harness)).toHaveLength(0);
+		} finally {
+			allocateArtifactPath.mockRestore();
+			await harness.cleanup();
+		}
+	});
+
 	it("keeps the committed rewrite authoritative after abort during the durable write", async () => {
 		const recordStarted = Promise.withResolvers<void>();
 		const releaseRecord = Promise.withResolvers<void>();
@@ -848,4 +879,66 @@ describe("AgentSession Responses request-body timeout recovery", () => {
 			await harness.cleanup();
 		}
 	}, 30_000);
+});
+
+// A payload refusal a blocked compaction ends is written after the compaction check: a newer turn's input stored while
+// the check waits ends the branch, and the old refusal written after it would read as that turn's outcome. The terminal
+// step writes it outside goal mode, and the active-goal pre-empt writes it in goal mode.
+describe("late payload refusal on a newer journal tail", () => {
+	for (const activeGoal of [false, true]) {
+		for (const newerInput of [false, true]) {
+			const label = `active goal: ${activeGoal}, newer input: ${newerInput}`;
+			it(`records the blocked payload refusal only for its own input (${label})`, async () => {
+				const entered = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const harness = await createSessionHarness({
+					retryEnabled: false,
+					respond: () => new Response(null, { status: 413 }),
+				});
+				if (activeGoal) {
+					const now = Date.now();
+					harness.session.setGoalModeState({
+						enabled: true,
+						mode: "active",
+						goal: {
+							id: "goal-late-payload",
+							objective: "finish the ongoing work",
+							status: "active",
+							tokensUsed: 0,
+							timeUsedSeconds: 0,
+							createdAt: now,
+							updatedAt: now,
+						},
+					});
+				}
+				const check = vi.spyOn(SessionMaintenance.prototype, "checkCompaction").mockImplementation(async () => {
+					entered.resolve();
+					await release.promise;
+					return { continuationScheduled: false, automaticContinuationBlocked: true };
+				});
+				const prompt = harness.session.prompt("continue");
+				try {
+					await withTimeout(entered.promise, 5000, "the compaction check did not run");
+					expect(harness.requests).toHaveLength(1);
+					expect(persistedAssistantErrors(harness)).toHaveLength(0);
+					if (newerInput) {
+						harness.sessionManager.appendMessage({
+							role: "user",
+							content: "newer turn's input",
+							timestamp: Date.now(),
+						});
+					}
+					release.resolve();
+					await prompt;
+					await harness.session.waitForIdle();
+					expect(persistedAssistantErrors(harness)).toHaveLength(newerInput ? 0 : 1);
+				} finally {
+					release.resolve();
+					await prompt.catch(() => undefined);
+					check.mockRestore();
+					await harness.cleanup();
+				}
+			});
+		}
+	}
 });

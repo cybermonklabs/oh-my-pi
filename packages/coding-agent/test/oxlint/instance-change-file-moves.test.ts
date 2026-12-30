@@ -6,8 +6,12 @@
  * a session manager (`sessionManager`, `config.sessionManager`, `manager`). Real oxlint over
  * scripts/oxlint/fixtures/instance-change-file-moves: `bad` plants each way the census breaks (a file change outside a
  * transition, called, called by a literal key or taken off the manager, under any local name; a keep with a call more
- * or fewer than it counts or none; and the session manager's lists gone stale both ways) and each is found at its
- * line; `good`, which holds the census's session manager and its listed keeps, is clean.
+ * than it counts, or none; and the session manager's lists gone stale both ways) and each is found at its line;
+ * `good`, which holds the census's session manager and its listed keeps, is clean. No keep counts more than one call,
+ * so none can hold fewer than it counts but more than none. The startup claim reads the journal again and takes in what
+ * another writer wrote there, so it is no entry: `good` calls it twice outside a transition. A member sets the session
+ * file by assigning `#sessionFile` or by a call of its journal holder that changes the holder's path
+ * (`this.#journalHolder.startSession(`, `leave(`, …): `bad` plants one of each unlisted, and `good` lists one of each.
  */
 import { describe, expect, it } from "bun:test";
 import { lintFixture } from "./oxlint";
@@ -21,8 +25,6 @@ describe("omp/instance-change-file-moves", () => {
 
 		// Each finding's place, and the words in its message that name what broke there.
 		const expected: Array<[string, string]> = [
-			// The listed startup claim holds one call where the keep counts two.
-			["packages/coding-agent/src/main.ts:1", 'counts 2 call(s) at the site "claimOpenedSession"'],
 			// A branch copy through a nested session-manager receiver, a call by a literal key on another manager, and
 			// a member taken off one. (A shared entry off a name that is no writer field and no manager's name, at :17,
 			// stays quiet.)
@@ -46,15 +48,16 @@ describe("omp/instance-change-file-moves", () => {
 			// Outside the class: the site is the file and the call.
 			[`${SESSION}:51`, "agent-session.ts createBranchedSession)"],
 			// The session manager's lists: a listed file change that is gone (reported at the class), one that no
-			// longer assigns the file, one that assigns it unlisted, a stale entry, an unlisted entry, an unlisted
-			// static member and a stale one.
-			[`${MANAGER}:2`, "MANAGER_FILE_CHANGES lists SessionManager.#moveOffSessionFile"],
-			[`${MANAGER}:31`, "SessionManager.#runParentMoveFollow, which no longer assigns"],
-			[`${MANAGER}:38`, "SessionManager.#adoptFile assigns #sessionFile but is not in MANAGER_FILE_CHANGES"],
-			[`${MANAGER}:63`, "FILE_CHANGE_ENTRIES lists SessionManager.persistCopy"],
-			[`${MANAGER}:72`, "SessionManager.adoptSession reaches a move"],
-			[`${MANAGER}:105`, "static SessionManager.openForeign reaches a move"],
-			[`${MANAGER}:132`, "STATIC_MANAGERS lists SessionManager.inMemory"],
+			// longer sets the file, one that assigns it unlisted and one that sets it through the journal holder
+			// unlisted, a stale entry, an unlisted entry, an unlisted static member and a stale one.
+			[`${MANAGER}:2`, "MANAGER_FILE_CHANGES lists SessionManager.#leaveJournal"],
+			[`${MANAGER}:28`, "SessionManager.#nameMovedJournal, which no longer sets the session file"],
+			[`${MANAGER}:35`, "SessionManager.#adoptFile sets the session file but is not in MANAGER_FILE_CHANGES"],
+			[`${MANAGER}:60`, "FILE_CHANGE_ENTRIES lists SessionManager.persistCopy"],
+			[`${MANAGER}:69`, "SessionManager.adoptSession reaches a move"],
+			[`${MANAGER}:80`, "SessionManager.#takeHeldFile sets the session file but is not in MANAGER_FILE_CHANGES"],
+			[`${MANAGER}:114`, "static SessionManager.openForeign reaches a move"],
+			[`${MANAGER}:141`, "STATIC_MANAGERS lists SessionManager.inMemory"],
 			// A command that drops the file itself: /session delete is a keep only through the session.
 			["packages/coding-agent/src/slash-commands/builtin-session.ts:6", "builtin-session.ts dropSession"],
 			["packages/coding-agent/src/slash-commands/builtin-session.ts:7", "builtin-session.ts newSession)"],

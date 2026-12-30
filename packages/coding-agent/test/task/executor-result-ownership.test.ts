@@ -214,6 +214,7 @@ function createHarness(options: HarnessOptions): AgentSession {
 		extensionRunner: undefined,
 		sessionManager: {
 			appendSessionInit: () => {},
+			getSessionFile: () => undefined,
 			...(options.switchesSession
 				? { getSessionId: () => (prompts === 0 ? "the session the drive began on" : "the session it switched to") }
 				: {}),

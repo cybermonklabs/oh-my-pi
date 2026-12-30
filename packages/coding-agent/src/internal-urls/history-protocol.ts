@@ -42,6 +42,8 @@ import {
 	type PythonExecutionMessage,
 } from "../session/messages";
 import { loadSessionMessagesReadOnly } from "../session/session-loader";
+import { invalidSummaryIds } from "../session/compaction-provenance";
+import { projectWithheld } from "../session/withheld";
 import { defaultSessionStorage, type SessionStorage } from "../session/session-storage";
 import type { SessionEntry } from "../session/session-entries";
 import historyPromptDoc from "../prompts/internal-urls/history.md" with { type: "text" };
@@ -483,7 +485,8 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		if (!branch) {
 			throw new Error("history://current/full requires a bound live session branch");
 		}
-		const content = formatCurrentBranchFullHistory(branch);
+		const invalid = invalidSummaryIds(branch, { journalLineage: [] });
+		const content = formatCurrentBranchFullHistory(projectWithheld(branch, undefined, invalid));
 		return {
 			url: url.href,
 			content,

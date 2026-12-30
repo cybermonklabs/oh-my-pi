@@ -21,7 +21,12 @@ import {
 	cfgContextPromotionEnabled,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { readResumeRecord } from "@oh-my-pi/pi-coding-agent/session/resume-record";
-import type { CompactionEntry, FileEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import {
+	type CompactionEntry,
+	type FileEntry,
+	RESUME_RECORD_VERSION,
+	type SessionEntry,
+} from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
@@ -554,7 +559,7 @@ for (const kind of STORES) {
 		it("refuse a version 2 record by its version alone: the session opens whole, with the same totals", async () => {
 			const data = await SESSIONS[1]![1]();
 			const text = new TextDecoder().decode(data.bytes);
-			const older = text.replace('"resume":{"version":3,', '"resume":{"version":2,');
+			const older = text.replace(`"resume":{"version":${RESUME_RECORD_VERSION},`, '"resume":{"version":2,');
 			expect(older).not.toBe(text);
 			const { opened, full } = await openBoth(data, kind, new TextEncoder().encode(older));
 			expect(opened.isHistoryLoaded()).toBe(true);

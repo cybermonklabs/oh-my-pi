@@ -16,33 +16,31 @@
  * result's blobs are read once.
  *
  * Byte-offset tail readers (the Agent Hub transcript viewer, the collab agent
- * drawer, RPC subagent streaming) parse each line once as it lands and cannot
- * blank a line they already emitted, so they show pruned results in full.
+ * drawer, the RPC clients' subagent transcript reads) read a transcript in
+ * windows: each window's records apply to its entries in journal order, and the
+ * reader replays the records, in the same order, over entries of earlier windows
+ * (`EntryPatchReplay`, which reads a prune as the patch that blanks the result).
  *
  * A later full rewrite folds the blanked content inline and keeps the records;
  * replaying a record over already-blanked content changes nothing.
  */
 import { blankToolResult, type ToolResultPrune } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import { logger } from "@oh-my-pi/pi-utils";
-import type { EntryPatchTargets } from "./entry-patches";
+import {
+	applyRecordsInJournalOrder,
+	isToolResultPruneData,
+	TOOL_RESULT_PRUNE_CUSTOM_TYPE,
+	type ToolResultPruneData,
+} from "@oh-my-pi/pi-utils/session-reader-projection";
+import { applyEntryPatches, type EntryPatchTargets } from "./entry-patches";
 import type { FileEntry, SessionEntry } from "./session-entries";
 
-export const TOOL_RESULT_PRUNE_CUSTOM_TYPE = "tool_result_prune";
-
-/** One blanked tool result as persisted in a prune record. */
-export interface ToolResultPruneRecord {
-	/** Id of the `toolResult` message entry to blank. */
-	readonly entryId: string;
-	/** Placeholder text that replaces the result's content. */
-	readonly notice: string;
-	/** `prunedAt` stamped on the result. */
-	readonly prunedAt: number;
-}
-
-/** `data` of a `tool_result_prune` custom entry. */
-export interface ToolResultPruneData {
-	readonly results: readonly ToolResultPruneRecord[];
-}
+export {
+	isToolResultPruneData,
+	TOOL_RESULT_PRUNE_CUSTOM_TYPE,
+	type ToolResultPruneData,
+	type ToolResultPruneRecord,
+} from "@oh-my-pi/pi-utils/session-reader-projection";
 
 /** `data` of a `tool_result_prune` record that blanks no result. */
 export const EMPTY_TOOL_RESULT_PRUNE_DATA: ToolResultPruneData = { results: [] };
@@ -54,29 +52,6 @@ export const EMPTY_TOOL_RESULT_PRUNE_DATA: ToolResultPruneData = { results: [] }
  */
 export function toToolResultPruneData(pruned: readonly ToolResultPrune[]): ToolResultPruneData {
 	return { results: pruned.map(({ entryId, notice, prunedAt }) => ({ entryId, notice, prunedAt })) };
-}
-
-function isToolResultPruneRecord(value: unknown): value is ToolResultPruneRecord {
-	return (
-		typeof value === "object" &&
-		value !== null &&
-		"entryId" in value &&
-		typeof value.entryId === "string" &&
-		"notice" in value &&
-		typeof value.notice === "string" &&
-		"prunedAt" in value &&
-		typeof value.prunedAt === "number"
-	);
-}
-
-export function isToolResultPruneData(value: unknown): value is ToolResultPruneData {
-	return (
-		typeof value === "object" &&
-		value !== null &&
-		"results" in value &&
-		Array.isArray(value.results) &&
-		value.results.every(isToolResultPruneRecord)
-	);
 }
 
 /**
@@ -122,4 +97,33 @@ export function applyToolResultPrunes(entries: readonly FileEntry[], targets?: E
 		}
 	}
 	return blanked;
+}
+
+/**
+ * Replay the `tool_result_prune` and `entry_patch` records of `entries` in journal order: a prune after a patch blanks
+ * the patched result, and a patch after a prune sets its fields over the blank. `targets` finds the entry a record
+ * names; by default it is one of `entries`. Returns whether a prune blanked a result and whether a patch set a field.
+ */
+export function applySessionRecords(
+	entries: readonly FileEntry[],
+	targets?: EntryPatchTargets,
+): { pruned: boolean; patched: boolean } {
+	let byId: Map<string, SessionEntry> | undefined;
+	const lookup: EntryPatchTargets = targets ?? {
+		get(id) {
+			if (!byId) {
+				byId = new Map();
+				for (const entry of entries) if (entry.type !== "session") byId.set(entry.id, entry);
+			}
+			return byId.get(id);
+		},
+	};
+	return applyRecordsInJournalOrder(
+		entries,
+		{
+			prunes: records => applyToolResultPrunes(records, lookup),
+			patches: records => applyEntryPatches(records, lookup),
+		},
+		lookup,
+	);
 }

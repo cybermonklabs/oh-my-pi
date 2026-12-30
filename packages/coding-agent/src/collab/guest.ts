@@ -530,11 +530,13 @@ export class CollabGuestLink {
 		this.#clearSnapshotProgressTimer();
 		if (!pending || this.#left) return;
 		const replicaPath = path.join(getConfigRootDir(), "collab", `${this.#roomId}-${this.#replicaId}.jsonl`);
-		// A child of the host's session, as a sibling move is.
+		// A child of the host's session, as a sibling move is. Like every copy of a journal, it keeps the
+		// host's id in its summary lineage: the host's summaries name the host's journal as their source.
 		const header = {
 			...pending.header,
 			id: this.#replicaId,
 			parentSession: pending.header.id,
+			summaryJournalLineage: [pending.header.id, ...(pending.header.summaryJournalLineage ?? [])],
 			providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(pending.header),
 		};
 		// An entry whose parent the snapshot lacks goes on from the leaf the entries
@@ -705,7 +707,11 @@ export class CollabGuestLink {
 					// holds, as the host's patchEntries did (an elided `content`, a
 					// tool result's `prunedAt`), so the messages built from them
 					// change too. The record is a `custom` entry: never shown.
-					if (applyEntryPatches([entry], { get: id => sessionManager.getEntry(id) })) {
+					if (
+						applyEntryPatches([entry], {
+							get: id => (sessionManager.isEntryWithheld(id) ? undefined : sessionManager.getEntry(id)),
+						})
+					) {
 						this.#ctx.session.agent.replaceMessages(this.#ctx.session.buildDisplaySessionContext().messages);
 					}
 				} else if (entry.type === "message") {
@@ -759,7 +765,13 @@ export class CollabGuestLink {
 				const resolve = this.#pendingTranscripts.get(frame.reqId);
 				if (resolve) {
 					this.#pendingTranscripts.delete(frame.reqId);
-					resolve({ text: frame.text, newSize: frame.newSize, error: frame.error });
+					resolve({
+						text: frame.text,
+						newSize: frame.newSize,
+						error: frame.error,
+						nextByte: frame.nextByte,
+						projectionRevision: frame.projectionRevision,
+					});
 				}
 				break;
 			}

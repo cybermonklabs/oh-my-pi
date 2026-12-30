@@ -58,6 +58,7 @@ import { createAutoresearchExtension } from "./autoresearch";
 import { autoresearchControlReducer } from "./autoresearch/state";
 import { loadCapability, reset as resetCapabilities } from "./capability";
 import {
+	getActiveRules,
 	MAIN_AGENT_RULE_NAME,
 	publishActiveRules,
 	type Rule,
@@ -157,6 +158,7 @@ import {
 } from "./extensibility/skill-descriptions";
 import { resolvePath } from "./extensibility/utils";
 import {
+	getActiveSkills,
 	type LoadSkillsOptions,
 	loadSkills as loadSkillsInternal,
 	publishActiveSkills,

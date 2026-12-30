@@ -3540,6 +3540,53 @@ pub struct SubagentMessages {
 	pub reset: bool,
 	pub entries: Vec<Map<String, Value>>,
 	pub messages: Vec<AgentMessage>,
+	/// Changes when entries from an earlier page need to be read again.
+	#[serde(rename = "projectionRevision", default, skip_serializing_if = "Option::is_none")]
+	pub projection_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WithheldJournalReference {
+	pub path: String,
+	#[serde(rename = "sessionId")]
+	pub session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WithheldEntryInfo {
+	#[serde(rename = "conflictId")]
+	pub conflict_id: String,
+	#[serde(rename = "entryId")]
+	pub entry_id: String,
+	pub journal: WithheldJournalReference,
+	#[serde(rename = "takeLeftAvailable")]
+	pub take_left_available: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WithheldLeftPreview {
+	pub fields: Map<String, Value>,
+	#[serde(rename = "previewToken")]
+	pub preview_token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreviewWithheldOutcome {
+	pub ok: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub reason: Option<PreviewWithheldOutcomeReason>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub preview: Option<WithheldLeftPreview>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResolveWithheldOutcome {
+	pub ok: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub reason: Option<ResolveWithheldOutcomeReason>,
+	/// The new current version when the preview changed.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub preview: Option<WithheldLeftPreview>,
 }
 
 /// Side-question turn lifecycle; `interrupted` marks a turn whose process died while it ran.
@@ -5499,6 +5546,9 @@ pub struct GetSubagentMessagesParams {
 	pub session_file: Option<String>,
 	#[serde(rename = "fromByte", default, skip_serializing_if = "Option::is_none")]
 	pub from_byte: Option<i64>,
+	/// Pass the last reply's projection revision to reset if an older entry changed.
+	#[serde(rename = "projectionRevision", default, skip_serializing_if = "Option::is_none")]
+	pub projection_revision: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5653,6 +5703,25 @@ pub struct GetSessionLeaseParams {
 pub struct GetSessionLeaseResult {
 	pub held: Vec<String>,
 	pub unknown: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ListWithheldEntriesResult {
+	pub entries: Vec<WithheldEntryInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreviewWithheldLeftParams {
+	#[serde(rename = "conflictId")]
+	pub conflict_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResolveWithheldEntryParams {
+	#[serde(rename = "conflictId")]
+	pub conflict_id: String,
+	/// Choose `{kind: 'keep'}`, `{kind: 'retire'}`, `{kind: 'replace', text}`, or `{kind: 'take-left', previewToken}`.
+	pub choice: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6054,6 +6123,45 @@ impl<'de> Deserialize<'de> for LitCompleted {
 			Ok(Self)
 		} else {
 			Err(D::Error::custom(format!("expected \"completed\", got {value}")))
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PreviewWithheldOutcomeReason {
+	#[serde(rename = "stale-conflict")]
+	StaleConflict,
+	#[serde(rename = "source-unavailable")]
+	SourceUnavailable,
+}
+
+impl PreviewWithheldOutcomeReason {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::StaleConflict => "stale-conflict",
+			Self::SourceUnavailable => "source-unavailable",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ResolveWithheldOutcomeReason {
+	#[serde(rename = "stale-conflict")]
+	StaleConflict,
+	#[serde(rename = "source-unavailable")]
+	SourceUnavailable,
+	#[serde(rename = "preview-changed")]
+	PreviewChanged,
+}
+
+impl ResolveWithheldOutcomeReason {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::StaleConflict => "stale-conflict",
+			Self::SourceUnavailable => "source-unavailable",
+			Self::PreviewChanged => "preview-changed",
 		}
 	}
 }
@@ -6732,6 +6840,9 @@ pub struct GetSubagentMessagesCommand {
 	pub session_file: Option<String>,
 	#[serde(rename = "fromByte", default, skip_serializing_if = "Option::is_none")]
 	pub from_byte: Option<i64>,
+	/// Pass the last reply's projection revision to reset if an older entry changed.
+	#[serde(rename = "projectionRevision", default, skip_serializing_if = "Option::is_none")]
+	pub projection_revision: Option<String>,
 }
 
 impl Command for GetSubagentMessagesCommand {
@@ -7198,6 +7309,56 @@ impl Command for GetSessionLeaseCommand {
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		serde_json::from_value::<GetSessionLeaseResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// List session entries withheld after conflicting journal edits.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ListWithheldEntriesCommand {}
+
+impl Command for ListWithheldEntriesCommand {
+	const NAME: &'static str = "list_withheld_entries";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = Vec<WithheldEntryInfo>;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<ListWithheldEntriesResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.entries)
+	}
+}
+
+/// Read the current left journal's entry for confirmation before choosing take-left.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreviewWithheldLeftCommand {
+	#[serde(rename = "conflictId")]
+	pub conflict_id: String,
+}
+
+impl Command for PreviewWithheldLeftCommand {
+	const NAME: &'static str = "preview_withheld_left";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = PreviewWithheldOutcome;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<PreviewWithheldOutcome>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// Resolve a still-open conflict, using the preview token when choosing take-left.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResolveWithheldEntryCommand {
+	#[serde(rename = "conflictId")]
+	pub conflict_id: String,
+	/// Choose `{kind: 'keep'}`, `{kind: 'retire'}`, `{kind: 'replace', text}`, or `{kind: 'take-left', previewToken}`.
+	pub choice: Map<String, Value>,
+}
+
+impl Command for ResolveWithheldEntryCommand {
+	const NAME: &'static str = "resolve_withheld_entry";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = ResolveWithheldOutcome;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<ResolveWithheldOutcome>(data.unwrap_or_else(|| Value::Object(Map::new())))
 	}
 }
 

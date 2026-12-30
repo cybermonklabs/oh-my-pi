@@ -164,11 +164,16 @@ type Client struct {
 
 	// entryRecordParents holds each `entry_patch` record GetEntries read since
 	// its last read of the whole history, for the entries of later reads;
-	// subagentRecordParents, by session file, each record GetSubagentMessages
-	// hid since its last read of that transcript from the start.
+	// subagentReads, by session file, what GetSubagentMessages read since its
+	// last read of that transcript from the start; subagentRereadThrough, by
+	// session file, the NextByte of the reply that made GetSubagentMessages
+	// read the transcript again from byte 0 because it could not set back an
+	// earlier entry (a reply that starts before it lies in bytes that read
+	// covered: reading again would come back to the same reply).
 	entryPatchMu          sync.Mutex
 	entryRecordParents    recordParents
-	subagentRecordParents map[string]recordParents
+	subagentReads         map[string]*subagentRead
+	subagentRereadThrough map[string]int64
 }
 
 // Start starts cmd (for example `exec.Command("omp", "--mode", "rpc")`; set

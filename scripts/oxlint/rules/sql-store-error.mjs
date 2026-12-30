@@ -229,7 +229,7 @@ const IMPORTS = new Map([
 	[
 		"./session-storage",
 		{
-			why: "the session storage contract: ids, leases and its typed refusals",
+			why: "the session storage contract: ids, headers, body digests, leases and its typed refusals",
 			names: [
 				"canonicalSessionIdPrefixEnd",
 				"isCanonicalSessionIdPrefix",
@@ -238,10 +238,12 @@ const IMPORTS = new Map([
 				"SessionLeaseLostError",
 				"SessionReadConflictError",
 				"SessionWriteConflictError",
+				"sessionBodyDigest",
 				"sessionHeaderIdInPrefix",
 				"sessionIdRowKey",
 				"sessionLeaseId",
 				"storeUnavailable",
+				"storedHeaderNamesAnotherSession",
 				"storedSessionHeader",
 				"storedSessionId",
 				"tryAcquireSessionLease",

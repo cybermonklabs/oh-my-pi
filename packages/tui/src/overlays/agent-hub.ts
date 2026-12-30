@@ -298,6 +298,8 @@ function activityClock(timestamp: number): string {
 export interface AgentHubRemoteTranscript {
 	text: string;
 	newSize: number;
+	nextByte?: number;
+	projectionRevision?: string;
 	/** Terminal read failure reported by the host; guests should surface it instead of retrying hot. */
 	error?: string;
 }

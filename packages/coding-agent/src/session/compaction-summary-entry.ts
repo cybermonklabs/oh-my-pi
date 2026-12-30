@@ -10,12 +10,17 @@
  * unknown. The link also names the archive the summary's blocks were built from ({@link compactionArchiveKey}), so a
  * reader can tell that a patch has added, removed or replaced it since.
  */
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { CompactionSummaryMessage } from "@oh-my-pi/pi-agent-core/compaction/messages";
+import { type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
+import { compactionKeptStart, countResponsesHistoryTokens } from "@oh-my-pi/pi-agent-core/compaction";
+import {
+	type CompactionSummaryMessage,
+	createCompactionSummaryMessage,
+	getMessageFromEntry,
+} from "@oh-my-pi/pi-agent-core/compaction/messages";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isBlobRef, parseBlobRef } from "./blob-store";
-import type { CompactionEntry } from "./session-entries";
+import type { CompactionEntry, SessionEntry } from "./session-entries";
 
 /**
  * One journal as session managers hold it, compared by identity: kept through a move, a rename and a reload of that
@@ -24,6 +29,7 @@ import type { CompactionEntry } from "./session-entries";
  * journal it was copied from, whose entries it holds under the same ids.
  */
 export interface Journal {
+	readonly journalId?: string;
 	readonly copiedFrom?: Journal;
 }
 
@@ -86,6 +92,7 @@ interface PartKey {
 	/** The blob references the digest counted as references a request cannot read: the key holds only while each of
 	 *  them still reads as one, whichever writer puts the blob in the store. */
 	readonly unreadable: readonly string[];
+	readonly sources?: readonly unknown[];
 }
 
 /** The key of the archive in each compaction entry's slot ({@link compactionArchiveKey}). */
@@ -135,8 +142,15 @@ function archiveSlot(entry: CompactionEntry): Record<string, unknown> | undefine
 export function compactionArchiveKey(entry: CompactionEntry, resolve: FrameDataResolver): object | undefined {
 	const slot = archiveSlot(entry);
 	if (!slot) return undefined;
-	return partKey(archiveKeys, archiveKeyHolders, entry, slot, resolve, unreadable =>
-		archiveDigest(slot, resolve, unreadable, "withoutThinking"),
+	const sources = [entry.summary, compactionFileDetails(entry)];
+	return partKey(
+		archiveKeys,
+		archiveKeyHolders,
+		entry,
+		slot,
+		resolve,
+		unreadable => archiveDigest(slot, resolve, unreadable, "withoutThinking"),
+		sources,
 	);
 }
 
@@ -162,6 +176,7 @@ function partKey(
 	slot: object,
 	resolve: FrameDataResolver,
 	digest: (unreadable: string[]) => string,
+	sources?: readonly unknown[],
 ): object {
 	const last = keys.get(entry);
 	const known = last?.key.deref();
@@ -169,14 +184,22 @@ function partKey(
 		known &&
 		last?.writes === archiveWrites &&
 		last.slot.deref() === slot &&
+		Bun.deepEquals(last.sources, sources) &&
 		last.unreadable.every(reference => resolve(reference) === undefined)
 	) {
 		return known;
 	}
 	const unreadable: string[] = [];
 	const read = digest(unreadable);
-	const key = known && last?.digest === read ? known : {};
-	keys.set(entry, { slot: new WeakRef(slot), writes: archiveWrites, digest: read, key: new WeakRef(key), unreadable });
+	const key = known && last?.digest === read && Bun.deepEquals(last.sources, sources) ? known : {};
+	keys.set(entry, {
+		slot: new WeakRef(slot),
+		writes: archiveWrites,
+		digest: read,
+		key: new WeakRef(key),
+		unreadable,
+		sources,
+	});
 	let held = holders.get(slot);
 	if (!held) {
 		held = new WeakMap();
@@ -253,10 +276,29 @@ export function isStoredVariant(view: snapcompact.ArchiveView, stored: unknown):
 	return (
 		isRecord(stored) &&
 		stored.summary === view.summary &&
+		stored.renderedSummary === view.renderedSummary &&
 		stored.forEntry === view.forEntry &&
 		isRecord(stored.archive) &&
 		sameArchive(view.archive as unknown as Record<string, unknown>, stored.archive)
 	);
+}
+
+/**
+ * Whether two `preserveData` values of a compaction are the same by value, the no-reasoning variant stored beside its
+ * snapcompact archive (`withoutThinking`) aside, as {@link sameArchive} leaves it out: a patch that only stores that
+ * variant changes nothing a context build reads.
+ */
+export function samePreserveDataBesideVariant(a: unknown, b: unknown): boolean {
+	return Bun.deepEquals(withoutStoredVariant(a), withoutStoredVariant(b));
+}
+
+/** `preserveData` with its snapcompact slot's `withoutThinking` left out. */
+function withoutStoredVariant(preserveData: unknown): unknown {
+	if (!isRecord(preserveData)) return preserveData;
+	const slot = preserveData[snapcompact.PRESERVE_KEY];
+	if (!isRecord(slot) || !Object.hasOwn(slot, "withoutThinking")) return preserveData;
+	const { withoutThinking: _variant, ...archive } = slot;
+	return { ...preserveData, [snapcompact.PRESERVE_KEY]: archive };
 }
 
 /** Whether two archive slots hold the same archive, a no-reasoning variant stored beside it aside. */
@@ -283,4 +325,130 @@ function sameFrames(a: unknown, b: unknown): boolean {
 			keys.every(key => Object.hasOwn(other, key) && frame[key] === other[key])
 		);
 	});
+}
+
+/** File-operation fields used by the archive renderer and its stored variant. */
+export function compactionFileDetails(entry: CompactionEntry): snapcompact.CompactionDetails | undefined {
+	if (!isRecord(entry.details)) return undefined;
+	const { readFiles, modifiedFiles } = entry.details;
+	return {
+		readFiles: Array.isArray(readFiles) ? readFiles.filter((file): file is string => typeof file === "string") : [],
+		modifiedFiles: Array.isArray(modifiedFiles)
+			? modifiedFiles.filter((file): file is string => typeof file === "string")
+			: [],
+	};
+}
+
+/**
+ * Drop a stale variant and count the accepted summary or native replacement together with its kept tail.
+ * The estimate uses journal entries because another writer's fixed prompt is unavailable on a take-in.
+ */
+export function reconcileCompactionDerivedFields(
+	entry: CompactionEntry,
+	previous?: CompactionEntry,
+	resolveFrameData?: snapcompact.HistoryBlockOptions["resolveFrameData"],
+	readLoadedBranch?: () => readonly SessionEntry[],
+): void {
+	const slot = archiveSlot(entry);
+	const archive = snapcompact.getPreservedArchive(entry.preserveData);
+	if (
+		slot &&
+		Object.hasOwn(slot, "withoutThinking") &&
+		(!archive || !snapcompact.storedVariantFor(archive, entry.id, entry.summary, compactionFileDetails(entry)))
+	) {
+		const { withoutThinking: _invalid, ...source } = slot;
+		entry.preserveData = { ...entry.preserveData, [snapcompact.PRESERVE_KEY]: source };
+		noteArchiveWrite();
+	}
+	if (
+		!previous ||
+		(previous.summary === entry.summary &&
+			(samePreserveDataBesideVariant(previous.preserveData, entry.preserveData) ||
+				(resolveFrameData !== undefined &&
+					archiveDigest(withoutStoredVariant(previous.preserveData), resolveFrameData, []) ===
+						archiveDigest(withoutStoredVariant(entry.preserveData), resolveFrameData, []))))
+	) {
+		return;
+	}
+	const tokenizer = new Tokenizer();
+	const archiveBlocks = archive ? snapcompact.historyBlocks(archive, { resolveFrameData }) : undefined;
+	const native = entry.preserveData?.openaiRemoteCompaction;
+	const replacement =
+		isRecord(native) && Array.isArray(native.replacementHistory) ? native.replacementHistory : undefined;
+	const summaryTokens = replacement
+		? countResponsesHistoryTokens(replacement, tokenizer)
+		: tokenizer.countMessage(
+				createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp, {
+					blocks: archiveBlocks,
+				}),
+			);
+	const branch = readLoadedBranch?.();
+	const end = branch?.findIndex(candidate => candidate.id === entry.id) ?? -1;
+	const begin = branch && end >= 0 ? compactionKeptStart(branch, entry, end) : end;
+	const kept = branch?.slice(begin, end).flatMap(candidate => getMessageFromEntry(candidate) ?? []) ?? [];
+	entry.tokensAfter = summaryTokens + tokenizer.countMessages(kept, { excludeEncryptedReasoning: true });
+}
+
+const MESSAGE_WRITES: Record<string, true> = {
+	content: true,
+	images: true,
+	"details.images": true,
+	files: true,
+	prunedAt: true,
+	elidedOutputTokens: true,
+	contextSnapshot: true,
+	retryRecovery: true,
+	continued: true,
+};
+
+function isMaintenanceWrite(entryType: SessionEntry["type"], path: string): boolean {
+	if (entryType === "compaction") {
+		const variant = `preserveData.${snapcompact.PRESERVE_KEY}.withoutThinking`;
+		return path === "warning" || path === "tokensAfter" || path === variant || path.startsWith(`${variant}.`);
+	}
+	if (entryType === "custom_message") return path === "content";
+	if (entryType !== "message" || !path.startsWith("message.")) return false;
+	const field = path.slice("message.".length);
+	return (
+		Object.hasOwn(MESSAGE_WRITES, field) || field.startsWith("contextSnapshot.") || field.startsWith("retryRecovery.")
+	);
+}
+
+type InPlaceWriteObserver = (entryType: SessionEntry["type"], fieldPath: string) => void;
+let inPlaceWriteObserver: InPlaceWriteObserver | undefined;
+
+/** Installs the test-only census of actual in-place changes. */
+export function observeInPlaceWrites(observer: InPlaceWriteObserver): () => void {
+	const previous = inPlaceWriteObserver;
+	inPlaceWriteObserver = observer;
+	return () => {
+		inPlaceWriteObserver = previous;
+	};
+}
+
+export function inPlaceWriteCensusEnabled(): boolean {
+	return inPlaceWriteObserver !== undefined;
+}
+
+/** The in-place writers from the compaction provenance census. */
+export function noteInPlaceWrite(before: SessionEntry, after: SessionEntry): void {
+	if (!inPlaceWriteObserver) return;
+	const report = (path: string): void => {
+		if (!isMaintenanceWrite(after.type, path))
+			throw new Error(`Unclassified in-place write to ${after.type}.${path}`);
+		inPlaceWriteObserver?.(after.type, path);
+	};
+	const compare = (oldValue: unknown, newValue: unknown, path: string): void => {
+		if (Bun.deepEquals(oldValue, newValue)) return;
+		if (isRecord(oldValue) || isRecord(newValue)) {
+			const oldFields = isRecord(oldValue) ? oldValue : {};
+			const newFields = isRecord(newValue) ? newValue : {};
+			for (const key of new Set([...Object.keys(oldFields), ...Object.keys(newFields)])) {
+				compare(oldFields[key], newFields[key], path ? `${path}.${key}` : key);
+			}
+		} else {
+			report(path);
+		}
+	};
+	compare(before, after, "");
 }

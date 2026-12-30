@@ -20,8 +20,10 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { isEnoent, logger, TempDir, toError } from "@oh-my-pi/pi-utils";
-import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
-import { transcriptByteChunks } from "./session-loader";
+import type { SessionStorageFullRead } from "./indexed-session-storage";
+import { ARCHIVED_SESSION_SUFFIX } from "./session-archive";
+import { SESSION_TITLE_SLOT_BYTES, type SessionHeader } from "./session-entries";
+import { adoptedSessionHeader, transcriptByteChunks } from "./session-loader";
 import {
 	artifactsKeyPrefix,
 	artifactsTreeKeys,
@@ -30,11 +32,19 @@ import {
 	FileSessionStorage,
 	LINE_STREAM_CHUNK,
 	retryRacedRead,
+	type SessionAncestorCondition,
+	sessionBodyDigest,
+	type SessionBodyFingerprint,
 	type SessionStorage,
 	type SessionStorageWriter,
 	SessionWriteConflictError,
 } from "./session-storage";
 import { parseTitleSlotFromContent, titleUpdateFromSlot } from "./session-title-slot";
+
+export function artifactsDirectoryFor(sessionFile: string | undefined): string | null {
+	if (!sessionFile?.endsWith(".jsonl")) return null;
+	return sessionFile.slice(0, -".jsonl".length);
+}
 
 /**
  * Every file `storage` holds under `dir` whose name matches `pattern`
@@ -232,6 +242,7 @@ function* stagedTranscriptText(staged: string): Iterable<string> {
  * copy and throws. A full rewrite or delete of `from` between two chunks
  * removes the partial copy and copies `from` again from its start, as often
  * as {@link retryRacedRead} allows.
+ *
  */
 export async function copyTranscript(storage: SessionStorage, from: string, to: string): Promise<boolean> {
 	// A key-indexed store opens a writer only on a path it loaded: the destination is loaded by its key first.
@@ -242,6 +253,186 @@ export async function copyTranscript(storage: SessionStorage, from: string, to: 
 	if (title) await storage.updateSessionTitle(to, title);
 	return true;
 }
+
+/** The destination body this carry last published and a hint about its source. */
+export interface CarriedVersion {
+	size: number;
+	fingerprint: SessionBodyFingerprint;
+	/** Journal identity from these same source bytes. A different journal cannot replace this branch. */
+	journal: string;
+	/** What the source looked like when this body was read from it, for a pass that need not read it again. */
+	source?: { size: number; mtimeMs: number };
+}
+
+/** A body a carried copy publishes ({@link readCarriedBody}), with the version it will be once published. */
+export interface CarriedBody extends CarriedVersion {
+	/** Whole records only, so a source read between two appends publishes nothing of its torn last record. */
+	body: string;
+	parentSession: string | undefined;
+}
+
+/**
+ * The transcript at `from` as a carried copy would publish it, or `undefined` when it is gone or holds no whole
+ * record yet. The body ends at its last *complete* record: a source caught between the two writes of one append
+ * ends mid-record, and half a record is not a transcript, so the rest waits for the pass that finds it whole. A
+ * final record that is complete but carries no terminal newline is read (a load accepts it, so cutting it would
+ * drop a valid entry from every copy) and then **terminated**: the copy is a file another writer appends to, and
+ * an append at an unterminated boundary would join its record to the one before it on a single line, which the
+ * next load reads as one malformed record. The source's missing newline is the source's business.
+ */
+export async function readCarriedBody(storage: SessionStorage, from: string): Promise<CarriedBody | undefined> {
+	let text: string;
+	try {
+		text = await storage.readText(from);
+	} catch (err) {
+		if (isEnoent(err)) return undefined;
+		throw err;
+	}
+	const terminated = text.lastIndexOf("\n") + 1;
+	const tail = text.slice(terminated);
+	const body = tail.trim().length > 0 && isCompleteRecord(tail) ? `${text}\n` : text.slice(0, terminated);
+	if (!body) return undefined;
+	const size = Buffer.byteLength(body, "utf8");
+	// The complete body lets header adoption use these exact bytes without reopening the source.
+	const header = await adoptedSessionHeader(from, storage, size, body, size);
+	if (!header) return undefined;
+	return {
+		body,
+		size,
+		fingerprint: carriedFingerprint(body),
+		journal: JSON.stringify([header.id, carriedJournalStamp(header)]),
+		parentSession: header.parentSession,
+	};
+}
+
+function carriedFingerprint(body: string): SessionBodyFingerprint {
+	return {
+		digest: sessionBodyDigest(body),
+		title: titleUpdateFromSlot(parseTitleSlotFromContent(body)),
+	};
+}
+
+/** Whether `line` is a whole record as a load reads one: a JSON value, and not the half of one a torn write left. */
+function isCompleteRecord(line: string): boolean {
+	try {
+		JSON.parse(line);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/** Header fields that distinguish a journal from a replacement reusing its ID. */
+export function carriedJournalStamp(header: SessionHeader): string {
+	return JSON.stringify([header.timestamp, header.cwd, header.parentSession ?? null]);
+}
+
+/**
+ * A destination parent backed by the exact stored root bytes and every successful publish below it.
+ * The only way to extend it is to publish a direct child while the same write fence checks the whole chain.
+ */
+export class CarriedDestination {
+	private constructor(
+		private readonly storage: SessionStorage,
+		private readonly parent: SessionAncestorCondition,
+		private readonly ancestors: readonly SessionAncestorCondition[],
+	) {}
+
+	static async readRoot(
+		storage: SessionStorage,
+		file: string,
+		journal: { id: string; stamp: string },
+	): Promise<CarriedDestination | undefined> {
+		if (!storage.comparesSessionBody) return undefined;
+		let snapshot: string | SessionStorageFullRead;
+		try {
+			await storage.refresh?.({ paths: [file] });
+			snapshot = await storage.readText(file, "stored");
+		} catch (error) {
+			if (isEnoent(error)) return undefined;
+			throw error;
+		}
+		// Hash the exact stored bytes, with any separate title metadata from the same read.
+		const text = typeof snapshot === "string" ? snapshot : snapshot.text;
+		const size = Buffer.byteLength(text, "utf8");
+		const header = await adoptedSessionHeader(file, storage, size, text, size);
+		if (!header || header.id !== journal.id || carriedJournalStamp(header) !== journal.stamp) return undefined;
+		const title =
+			typeof snapshot === "string" ? titleUpdateFromSlot(parseTitleSlotFromContent(text)) : snapshot.title;
+		const fingerprint = { digest: sessionBodyDigest(text), title };
+		return new CarriedDestination(storage, { path: file, size, fingerprint }, []);
+	}
+
+	/**
+	 * {@link tryPublishChild}, answering only with the destination it placed, or `undefined` when it placed nothing.
+	 */
+	async publishChild(
+		to: string,
+		body: CarriedBody,
+		previous: CarriedVersion | null,
+	): Promise<CarriedDestination | undefined> {
+		const outcome = await this.tryPublishChild(to, body, previous);
+		return "placed" in outcome ? outcome.placed : undefined;
+	}
+
+	/**
+	 * Publish `body` at `to`, a direct child of this destination, and say why when nothing was placed.
+	 *
+	 * The collector follows directories, so a header naming the root cannot authorize a grandchild at a deeper
+	 * path. The store checks each ancestor and the target in the same operation that installs the new bytes.
+	 * The title travels in those bytes, also supplying the separately indexed title on keyed stores. An archive of
+	 * the same name (`<name>.jsonl.gz`) shares the child's directory and its logical name, and the collector prefers
+	 * a live journal to it: an archive there of another journal refuses the publish as an occupied `to` does. That
+	 * check runs before the fenced write, as the move's own archive check does.
+	 */
+	async tryPublishChild(to: string, body: CarriedBody, previous: CarriedVersion | null): Promise<CarryOutcome> {
+		if (previous && previous.journal !== body.journal) return { refused: "journal" };
+		const stem = artifactsDirectoryFor(this.parent.path);
+		if (stem === null) return { refused: "place" };
+		const prefix = artifactsKeyPrefix(stem);
+		if (!to.startsWith(prefix) || path.basename(to) !== to.slice(prefix.length)) return { refused: "place" };
+		const ancestors = [...this.ancestors, this.parent];
+		const archive = to.endsWith(".jsonl") ? `${to.slice(0, -".jsonl".length)}${ARCHIVED_SESSION_SUFFIX}` : undefined;
+		await this.storage.load?.({ paths: archive === undefined ? [to] : [to, archive] });
+		if (archive !== undefined && (await this.storage.exists(archive))) {
+			const archived = await readCarriedBody(this.storage, archive).catch(() => undefined);
+			if (archived?.journal !== body.journal) return { refused: "destination" };
+		}
+		try {
+			await this.storage.writeTextAtomic(to, body.body, {
+				expectedSize: previous?.size ?? null,
+				expectedBody: previous?.fingerprint,
+				expectedAncestors: ancestors,
+			});
+		} catch (error) {
+			if (!(error instanceof SessionWriteConflictError)) throw error;
+			if (ancestors.some(ancestor => ancestor.path === error.path)) return { refused: "ancestor" };
+			// The same journal at `to`, written by another writer of it (the child itself, once it followed its parent
+			// there): the destination holds this transcript, and nothing of it is lost.
+			const held = await readCarriedBody(this.storage, to).catch(() => undefined);
+			return { refused: held?.journal === body.journal ? "own" : "destination" };
+		}
+		return {
+			placed: new CarriedDestination(
+				this.storage,
+				{ path: to, size: body.size, fingerprint: body.fingerprint },
+				ancestors,
+			),
+		};
+	}
+}
+
+/**
+ * What {@link CarriedDestination.tryPublishChild} did: the destination it placed, or why it placed nothing. `journal`:
+ * the source is now another journal than the one this carry placed there before, so not this carry's to place.
+ * `place`: `to` is no direct child of the destination's own key. `own`: `to` holds this same journal already, from
+ * another writer of it. `destination`: `to`, or its archive, holds another journal or another body than the
+ * condition named. `ancestor`: an ancestor no longer holds the body the carry read or published, so its chain must be
+ * read again.
+ */
+export type CarryOutcome =
+	| { placed: CarriedDestination }
+	| { refused: "journal" | "place" | "own" | "destination" | "ancestor" };
 
 /**
  * Copy one pass and return the transcript's head, or `undefined` after a missing source is cleaned up. Publish

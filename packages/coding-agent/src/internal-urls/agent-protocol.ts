@@ -44,6 +44,7 @@ import agentProgressTemplate from "../prompts/tools/agent-url-progress.md" with 
 import agentSupersededTemplate from "../prompts/tools/agent-url-superseded.md" with { type: "text" };
 import { loadSessionMessagesReadOnly } from "../session/session-loader";
 import { defaultSessionStorage, type SessionStorage, sessionTreeStorage } from "../session/session-storage";
+import { WITHHELD_ENTRY_CUSTOM_TYPE } from "../session/withheld";
 import { artifactsDirsFromRegistry, callerDiskFiles } from "./registry-helpers";
 import type {
 	InternalResource,
@@ -184,10 +185,14 @@ function yieldSections(messages: readonly AgentMessage[]): YieldSection[] {
 	return sections;
 }
 
-/** Text of the newest assistant message that has any. */
-function lastAssistantText(messages: readonly AgentMessage[]): string | undefined {
+/** Text of the newest assistant message or withheld entry that has any. */
+function lastProgressText(messages: readonly AgentMessage[]): string | undefined {
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const message = messages[i]!;
+		if (message.role === "custom" && message.customType === WITHHELD_ENTRY_CUSTOM_TYPE) {
+			if (typeof message.content === "string" && message.content.trim()) return message.content.trim();
+			continue;
+		}
 		if (message.role !== "assistant") continue;
 		const text = message.content
 			.flatMap(block => (block.type === "text" ? [block.text] : []))
@@ -422,7 +427,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			source = "session file (read-only)";
 		}
 		const sections = yieldSections(messages);
-		const lastText = lastAssistantText(messages);
+		const lastText = lastProgressText(messages);
 		const content = `${prompt.render(agentProgressTemplate, {
 			id: ref.id,
 			status: ref.status,

@@ -775,6 +775,38 @@ export interface SubagentMessages {
 	reset: boolean;
 	entries: Record<string, unknown>[];
 	messages: AgentMessage[];
+	/** Changes when entries from an earlier page need to be read again. */
+	projectionRevision?: string;
+}
+
+export interface WithheldJournalReference {
+	path: string;
+	sessionId: string;
+}
+
+export interface WithheldEntryInfo {
+	conflictId: string;
+	entryId: string;
+	journal: WithheldJournalReference;
+	takeLeftAvailable: boolean;
+}
+
+export interface WithheldLeftPreview {
+	fields: Record<string, unknown>;
+	previewToken: string;
+}
+
+export interface PreviewWithheldOutcome {
+	ok: boolean;
+	reason?: "stale-conflict" | "source-unavailable";
+	preview?: WithheldLeftPreview;
+}
+
+export interface ResolveWithheldOutcome {
+	ok: boolean;
+	reason?: "stale-conflict" | "source-unavailable" | "preview-changed";
+	/** The new current version when the preview changed. */
+	preview?: WithheldLeftPreview;
 }
 
 /** Side-question turn lifecycle; `interrupted` marks a turn whose process died while it ran. */
@@ -1734,6 +1766,8 @@ export interface GetSubagentMessagesParams {
 	subagentId?: string;
 	sessionFile?: string;
 	fromByte?: number;
+	/** Pass the last reply's projection revision to reset if an older entry changed. */
+	projectionRevision?: string;
 }
 
 export interface CancelSubagentParams {
@@ -1846,6 +1880,20 @@ export interface GetSessionLeaseParams {
 export interface GetSessionLeaseResult {
 	held: string[];
 	unknown: string[];
+}
+
+export interface ListWithheldEntriesResult {
+	entries: WithheldEntryInfo[];
+}
+
+export interface PreviewWithheldLeftParams {
+	conflictId: string;
+}
+
+export interface ResolveWithheldEntryParams {
+	conflictId: string;
+	/** Choose `{kind: 'keep'}`, `{kind: 'retire'}`, `{kind: 'replace', text}`, or `{kind: 'take-left', previewToken}`. */
+	choice: Record<string, unknown>;
 }
 
 export interface ExportHtmlParams {
@@ -2028,6 +2076,9 @@ export interface RpcWireCommands {
 	abort_bash: { params: undefined; result: undefined };
 	get_session_stats: { params: undefined; result: SessionStats };
 	get_session_lease: { params: GetSessionLeaseParams; result: GetSessionLeaseResult };
+	list_withheld_entries: { params: undefined; result: ListWithheldEntriesResult };
+	preview_withheld_left: { params: PreviewWithheldLeftParams; result: PreviewWithheldOutcome };
+	resolve_withheld_entry: { params: ResolveWithheldEntryParams; result: ResolveWithheldOutcome };
 	export_html: { params: ExportHtmlParams; result: ExportHtmlResult };
 	switch_session: { params: SwitchSessionParams; result: CancellationResult };
 	branch: { params: BranchParams; result: BranchResult };

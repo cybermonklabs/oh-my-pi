@@ -2,13 +2,15 @@
 // another conversation's file, and each listed static member reaches one through a manager of its own.
 export class SessionManager {
 	#sessionFile: string | undefined;
+	#journalHolder = new JournalHolder();
 
 	getSessionFile(): string | undefined {
 		return this.#sessionFile;
 	}
 
+	// Sets the session file through the journal holder, as an assignment does.
 	#resetToNewSession(): void {
-		this.#sessionFile = "new";
+		this.#journalHolder.startSession("new", "id");
 	}
 
 	#loadSessionFile(file: string): void {
@@ -32,24 +34,22 @@ export class SessionManager {
 		this.#sessionFile = `${dir}/moved`;
 	}
 
-	#moveOffSessionFile(): void {
-		this.#sessionFile = "own";
-	}
-
-	#runParentMoveFollow(dir: string): void {
-		this.#sessionFile = `${dir}/followed`;
+	#leaveJournal(dir: string): void {
+		this.#journalHolder.leave({ path: `${dir}/own` });
 	}
 
 	restoreState(snapshot: { sessionFile: string | undefined }): void {
-		this.#sessionFile = snapshot.sessionFile;
+		this.#journalHolder.restore({ path: snapshot.sessionFile });
 	}
 
 	#setSessionFile(file: string): void {
 		this.#loadSessionFile(file);
 	}
 
+	// Takes in what another writer wrote there, or leaves a journal another session replaced: the conversation goes
+	// on, so the claim is no entry.
 	#reloadIfWrittenElsewhere(): void {
-		if (this.#sessionFile) this.#setSessionFile(this.#sessionFile);
+		if (this.#sessionFile) this.#leaveJournal(this.#sessionFile);
 	}
 
 	async claimOpenedSession(): Promise<void> {
@@ -75,8 +75,12 @@ export class SessionManager {
 	// Keeps the conversation: a move.
 	async moveTo(dir: string): Promise<void> {
 		this.#nameMovedJournal(dir);
-		this.#moveOffSessionFile();
-		this.#runParentMoveFollow(dir);
+		this.#leaveJournal(dir);
+	}
+
+	// Another holder's calls: none of this manager's.
+	adoptHolder(other: JournalHolder): void {
+		other.startSession("other", "id");
 	}
 
 	// Another manager's file and calls: the clone's.
@@ -99,8 +103,16 @@ export class SessionManager {
 		return manager;
 	}
 
+	// A fresh open: the manager it makes starts a session at the path given.
+	static #openFresh(file: string): SessionManager | undefined {
+		if (!file) return undefined;
+		const manager = new SessionManager();
+		manager.#resetToNewSession();
+		return manager;
+	}
+
 	static open(file: string): SessionManager {
-		return SessionManager.#open(file);
+		return SessionManager.#openFresh(file) ?? SessionManager.#open(file);
 	}
 
 	static openRelocated(file: string): SessionManager {

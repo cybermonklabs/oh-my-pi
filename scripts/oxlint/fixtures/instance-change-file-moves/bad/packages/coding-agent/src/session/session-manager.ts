@@ -1,6 +1,7 @@
-// The census's lists gone stale: #moveOffSessionFile is gone, so its listing is reported at the class.
+// The census's lists gone stale: #leaveJournal is gone, so its listing is reported at the class.
 export class SessionManager {
 	#sessionFile: string | undefined;
+	#journalHolder = new JournalHolder();
 
 	#resetToNewSession(): void {
 		this.#sessionFile = "new";
@@ -23,12 +24,8 @@ export class SessionManager {
 		this.#sessionFile = "fork";
 	}
 
-	#nameMovedJournal(dir: string): void {
-		this.#sessionFile = `${dir}/moved`;
-	}
-
-	// Listed, and no longer assigns the session file.
-	#runParentMoveFollow(_dir: string): void {}
+	// Listed, and no longer sets the session file.
+	#nameMovedJournal(_dir: string): void {}
 
 	restoreState(snapshot: { sessionFile: string | undefined }): void {
 		this.#sessionFile = snapshot.sessionFile;
@@ -44,7 +41,7 @@ export class SessionManager {
 	}
 
 	#reloadIfWrittenElsewhere(): void {
-		if (this.#sessionFile) this.#setSessionFile(this.#sessionFile);
+		if (this.#sessionFile) this.#nameMovedJournal(this.#sessionFile);
 	}
 
 	async claimOpenedSession(): Promise<void> {
@@ -76,7 +73,12 @@ export class SessionManager {
 
 	async moveTo(dir: string): Promise<void> {
 		this.#nameMovedJournal(dir);
-		this.#runParentMoveFollow(dir);
+		this.#takeHeldFile(dir);
+	}
+
+	// Sets the session file through the journal holder, and is not listed.
+	#takeHeldFile(file: string): void {
+		this.#journalHolder.firstOpen(file, "id");
 	}
 
 	static #open(file: string): SessionManager {
@@ -85,8 +87,15 @@ export class SessionManager {
 		return manager;
 	}
 
+	static #openFresh(file: string): SessionManager | undefined {
+		if (!file) return undefined;
+		const manager = new SessionManager();
+		manager.#resetToNewSession();
+		return manager;
+	}
+
 	static open(file: string): SessionManager {
-		return SessionManager.#open(file);
+		return SessionManager.#openFresh(file) ?? SessionManager.#open(file);
 	}
 
 	static openRelocated(file: string): SessionManager {

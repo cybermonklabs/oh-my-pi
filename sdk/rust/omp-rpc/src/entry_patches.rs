@@ -20,7 +20,10 @@
 //! Records apply in file order, so the newest value of a field wins, and
 //! applying them again changes nothing.
 
-use std::collections::{HashMap, VecDeque};
+use std::{
+	borrow::Cow,
+	collections::{HashMap, VecDeque},
+};
 
 use serde_json::{Map, Value};
 
@@ -194,6 +197,99 @@ pub fn entry_patches_of(
 	patches_in(record.get("data")?)
 }
 
+/// `customType` of a `tool_result_prune` record: the tool results a prune
+/// pass blanked in place.
+pub const TOOL_RESULT_PRUNE_CUSTOM_TYPE: &str = "tool_result_prune";
+
+/// Whether `value` is the `data` of a well-formed `tool_result_prune` record:
+/// a list of results, each with a string `entryId`, a string `notice` and a
+/// numeric `prunedAt`.
+fn is_tool_result_prune_data(value: &Value) -> bool {
+	value
+		.get("results")
+		.and_then(Value::as_array)
+		.is_some_and(|results| {
+			results.iter().all(|result| {
+				result.get("entryId").is_some_and(Value::is_string)
+					&& result.get("notice").is_some_and(Value::is_string)
+					&& result.get("prunedAt").is_some_and(Value::is_number)
+			})
+		})
+}
+
+/// Whether `entry` is a record a reader replays over the entries it holds:
+/// an `entry_patch` or a `tool_result_prune` record.
+pub fn is_replayed_record(entry: &Map<String, Value>) -> bool {
+	entry.get("type").and_then(Value::as_str) == Some("custom")
+		&& matches!(
+			entry.get("customType").and_then(Value::as_str),
+			Some(ENTRY_PATCH_CUSTOM_TYPE | TOOL_RESULT_PRUNE_CUSTOM_TYPE)
+		)
+}
+
+/// Patches of a record, read from the record (its `data` may be taken out)
+/// and its `data`, or `None` when the `data` is malformed.
+type PatchesIn =
+	for<'r, 'a> fn(&'r Map<String, Value>, &'a Value) -> Option<Vec<Cow<'a, Map<String, Value>>>>;
+
+/// The patches of `data`, an `entry_patch` record's `data`, as
+/// [`apply_entry_patches`] reads them.
+fn entry_patches_in<'a>(
+	_record: &Map<String, Value>,
+	data: &'a Value,
+) -> Option<Vec<Cow<'a, Map<String, Value>>>> {
+	Some(patches_in(data)?.map(Cow::Borrowed).collect())
+}
+
+/// The patches of `data`, the `data` of `record`, a replayed record, as
+/// [`replayed_patches_of`] gives them.
+fn replayed_patches_in<'a>(
+	record: &Map<String, Value>,
+	data: &'a Value,
+) -> Option<Vec<Cow<'a, Map<String, Value>>>> {
+	match record.get("customType").and_then(Value::as_str) {
+		Some(ENTRY_PATCH_CUSTOM_TYPE) => entry_patches_in(record, data),
+		Some(TOOL_RESULT_PRUNE_CUSTOM_TYPE) if is_tool_result_prune_data(data) => Some(
+			data["results"]
+				.as_array()?
+				.iter()
+				.map(|result| {
+					let mut message = Map::new();
+					message.insert(
+						"content".to_owned(),
+						Value::Array(vec![Value::Object(Map::from_iter([
+							("type".to_owned(), Value::from("text")),
+							("text".to_owned(), result["notice"].clone()),
+						]))]),
+					);
+					message.insert("prunedAt".to_owned(), result["prunedAt"].clone());
+					let mut patch = Map::new();
+					patch.insert("entryId".to_owned(), result["entryId"].clone());
+					patch.insert("message".to_owned(), Value::Object(message));
+					Cow::Owned(patch)
+				})
+				.collect(),
+		),
+		_ => None,
+	}
+}
+
+/// The patches `record` sets, in its order, or `None` when its `data` is
+/// malformed or it is not a replayed record ([`is_replayed_record`]). An
+/// `entry_patch` record gives the patches [`entry_patches_of`] gives. A
+/// `tool_result_prune` record gives one patch per result it blanks,
+/// `{ "entryId", "message": { "content": [{ "type": "text", "text": notice }],
+/// "prunedAt" } }`, setting the result's `content` to its notice and its
+/// `prunedAt`, as a load's prune does. A reader that applies these in file
+/// order keeps journal order between the two kinds: a prune after a patch
+/// blanks the patched result, and a patch after a prune sets its fields over
+/// the blank.
+pub fn replayed_patches_of(
+	record: &Map<String, Value>,
+) -> Option<Vec<Cow<'_, Map<String, Value>>>> {
+	replayed_patches_in(record, record.get("data")?)
+}
+
 /// The id of the entry `patch` names.
 pub fn patch_entry_id(patch: &Map<String, Value>) -> &str {
 	patch
@@ -361,17 +457,41 @@ fn with_record_data<R>(
 /// set.
 pub fn apply_entry_patches(
 	entries: &mut [Map<String, Value>],
+	on_skip: impl FnMut(EntryPatchSkip),
+) -> bool {
+	apply_records(entries, is_entry_patch_record, entry_patches_in, on_skip)
+}
+
+/// [`apply_entry_patches`] over the `entry_patch` and the `tool_result_prune`
+/// records of `entries`, in journal order, as [`replayed_patches_of`] reads
+/// them: a prune after a patch blanks the patched result, and a patch after a
+/// prune sets its fields over the blank, as a load of the transcript does.
+/// Applying them again over entries they already made effective changes
+/// nothing.
+pub fn apply_session_records(
+	entries: &mut [Map<String, Value>],
+	on_skip: impl FnMut(EntryPatchSkip),
+) -> bool {
+	apply_records(entries, is_replayed_record, replayed_patches_in, on_skip)
+}
+
+/// Sets, in place, the patches `patches_of` reads from each entry `is_record`
+/// holds, in file order, as [`apply_entry_patches`] describes.
+fn apply_records(
+	entries: &mut [Map<String, Value>],
+	is_record: fn(&Map<String, Value>) -> bool,
+	patches_of: PatchesIn,
 	mut on_skip: impl FnMut(EntryPatchSkip),
 ) -> bool {
 	let mut by_id: Option<HashMap<String, usize>> = None;
 	let mut changed = false;
 	for index in 0..entries.len() {
-		if !is_entry_patch_record(&entries[index]) {
+		if !is_record(&entries[index]) {
 			continue;
 		}
 		let record_id = record_id_of(&entries[index]);
 		with_record_data(entries, index, |entries, data| {
-			let Some(patches) = data.and_then(patches_in) else {
+			let Some(patches) = data.and_then(|data| patches_of(&entries[index], data)) else {
 				on_skip(EntryPatchSkip {
 					reason:    EntryPatchSkipReason::Malformed,
 					record_id: record_id.clone(),
@@ -388,7 +508,7 @@ pub fn apply_entry_patches(
 				}
 				by_id
 			});
-			for patch in patches {
+			for patch in &patches {
 				let entry_id = patch_entry_id(patch);
 				let skip = |reason| EntryPatchSkip {
 					reason,

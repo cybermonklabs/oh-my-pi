@@ -588,11 +588,12 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		try {
 			await ours.rewriteEntries();
 			for (const turn of ourTurnsAfter) ours.appendMessage(userTurn(turn));
-			// The first attempt and every read-back retry meet a fresh racing turn; one more publishes the sibling,
-			// and the reconcile of the journal it left — read once that body landed — publishes it once more, with
-			// what the racing writer committed in between. Later appends go incremental.
+			// The first attempt and every read-back retry meet a fresh racing turn; one more publishes the sibling, which
+			// holds every racing turn, since the move off reads the file again first. The reconcile of the journal it
+			// left, read once that body landed, finds nothing the sibling lacks, so it settles without publishing the
+			// same entries again. Later appends go incremental.
 			expect(racingTurns).toHaveLength(4);
-			expect(fullRewrites.reduce((calls, spy) => calls + spy.mock.calls.length, 0)).toBe(6);
+			expect(fullRewrites.reduce((calls, spy) => calls + spy.mock.calls.length, 0)).toBe(5);
 			await ours.flush();
 		} finally {
 			for (const spy of fullRewrites) spy.mockRestore();
@@ -617,6 +618,12 @@ describe("SessionManager cross-process rewrite freshness", () => {
 			suppressBreadcrumb: true,
 		});
 		expect(userTurnsOf(moved.getBranch())).toEqual(["our turn before the conflict", ...ourTurnsAfter]);
+		// Settling the reconcile without a second publish left nothing out: the racing turns are side entries here.
+		expect(userTurnsOf(moved.getEntries())).toEqual([
+			"our turn before the conflict",
+			...racingTurns,
+			...ourTurnsAfter,
+		]);
 		await moved.close();
 	});
 

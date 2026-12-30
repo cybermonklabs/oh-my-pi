@@ -311,32 +311,72 @@ client.on_subagent_progress(
     lambda e: print(e.payload.agent, e.payload.progress.get("toolCount"))
 )
 
+def last_with_id(held: list[dict], entry_id: str) -> int | None:
+    return next((at for at in reversed(range(len(held))) if held[at]["id"] == entry_id), None)
+
+
 for snapshot in client.get_subagents():
-    page = client.get_subagent_messages(subagent_id=snapshot.id)
-    more = client.get_subagent_messages(
-        subagent_id=snapshot.id, from_byte=page.next_byte
-    )
-    # A record in the later reply that changes an entry the earlier one returned:
-    held = {entry["id"]: entry for entry in page.entries}
-    for patch in more.entry_patches:
-        target = held.get(patch["entryId"])
-        if target is not None and entry_accepts_patch(target, patch):
-            set_patched_fields(target, patch)  # the dict in place, and its "message"
+    held: list[dict] = []  # the transcript's entries, in file order
+    next_byte = 0
+    while True:
+        read = client.get_subagent_messages(subagent_id=snapshot.id, from_byte=next_byte)
+        if read.reset:
+            held.clear()
+        # Entries an earlier reply returned, with their own values again.
+        for entry in read.restored_entries:
+            at = last_with_id(held, entry["id"])
+            if at is not None:
+                held[at] = entry
+        # Records in this reply that change an entry an earlier reply returned.
+        for patch in read.entry_patches:
+            at = last_with_id(held, patch["entryId"])
+            if at is not None and entry_accepts_patch(held[at], patch):
+                set_patched_fields(held[at], patch)  # the dict in place, and its "message"
+        held.extend(read.entries)
+        if read.next_byte == next_byte:
+            break
+        next_byte = read.next_byte
 
 client.steer_subagent("OmpWorker", "Drop the glob, keep the direct path.")
 cancelled = client.cancel_subagent("OmpWorker")  # False when not running
 ```
 
-`get_subagent_messages()` applies each reply's `entry_patch` records to its
-entries, lists no record, and returns the patches of records whose target the
-reply lacks (an entry an earlier reply returned) as `entry_patches`, in file
+`get_subagent_messages()` applies each reply's `entry_patch` and `tool_result_prune` records to its entries in journal order, lists no `entry_patch` record (a `tool_result_prune` record stays among the entries), and returns the patches of those records, a prune as the patch that sets the result's `content` to its notice and its `prunedAt`, whose target the reply lacks (an entry an earlier reply returned) as `entry_patches`, in file
 order. An entry whose parent is a record takes the record's parent, also for a
 record an earlier reply of the same session file returned since its last read
 from the start (`from_byte` 0, or `reset`): for that the client keeps the id
-and parent of each record it hid, per session file, and no entry. Apply the
-patches to the entries you hold with `entry_accepts_patch` and
-`set_patched_fields` from `omp_rpc.entry_patches`, as above. A message in
+and parent of each record it hid, per session file, and no entry. Apply each
+patch to the last entry you hold with its `entryId`, with `entry_accepts_patch`
+and `set_patched_fields` from `omp_rpc.entry_patches`, as above. A message in
 `messages` is its entry's `message` dict, so it changes with it.
+
+A record can lie before the entry it names (a `tool_result_prune` written
+before the result it blanks was read back), and a reply can end between them.
+The client lists the patches of such a record as well, and keeps the patches of
+every record it reads, per session file and entry id, until a read from the
+start: when an entry with that id arrives in a later reply, it sets their fields
+on it before the records of its own reply. So you apply a patch only to an
+entry an earlier reply gave you, as above, and never keep one for an entry you
+have not read. A patch whose target never arrives stays listed and is never
+dropped.
+
+Of the entries that share an id, a record names the last in the file. When an
+entry arrives with the id of an entry an earlier reply returned and records
+name it, the earlier entry must hold its own values again:
+
+- If the client set the records' fields on the earlier entry itself, it sets
+  its values back on that dict (and its `message`) and lists it in
+  `restored_entries`; put each in place of the last entry you hold with its id
+  before you apply `entry_patches`, as above.
+- Otherwise (the server applied a record in the earlier entry's reply, or you
+  applied a listed patch to it), the client reads the transcript again from
+  byte 0 and returns that reply, with `reset` set.
+- If that read would come back to the same reply (a transcript longer than one
+  reply), it returns the reply instead and lists the ids of those earlier
+  entries in `unrestored_entry_ids`: they still hold the records' fields. It
+  keeps the `next_byte` of the reply that last made it read again, per session
+  file, and does not read again for a reply that starts before it until the
+  server reports `reset`.
 
 At `"events"`, `on_subagent_event()` delivers each subagent's own session
 events as `SubagentEvent.payload.event` (an `UnknownNotification` when it cannot

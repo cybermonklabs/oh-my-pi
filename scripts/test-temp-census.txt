@@ -15,15 +15,15 @@ scripts/test-temp-guard.ts gives each test file a temporary directory of its own
 changes the system's.
 
 ## Test, bench and test-helper files (packages/*/test/**, packages/*/bench/**)
-files read: 5120
-sites: 4028 in 1402 files
+files read: 5234
+sites: 4041 in 1409 files
 
 kind            sites  files  meaning
-literal-temp     1603    423  a string or template that starts with /tmp, /var/tmp, /dev/shm or /private/tmp
+literal-temp     1614    428  a string or template that starts with /tmp, /var/tmp, /dev/shm or /private/tmp
 fixed-temp         33     15  os.tmpdir() or TMPDIR/TMP/TEMP joined with only fixed parts
 dynamic-temp      148    108  os.tmpdir() or TMPDIR joined with a computed part, not through mkdtemp
 bare-temp          96     56  os.tmpdir() or TMPDIR used alone (passed, compared, assigned)
-owned-temp       1831    896  the prefix of an mkdtemp call under os.tmpdir() or TMPDIR
+owned-temp       1833    898  the prefix of an mkdtemp call under os.tmpdir() or TMPDIR
 restore-temp       16      9  TMPDIR saved to put it back
 literal-home      111     52  a string or template that starts with ~ or $HOME
 fixed-home         61     40  os.homedir(), HOME or an XDG_* directory joined with only fixed parts
@@ -33,7 +33,7 @@ owned-home          1      1  the prefix of an mkdtemp call under the home direc
 restore-home       13     10  HOME or an XDG_* directory saved to put it back
 
 ## Product source (packages/*/src/**)
-files read: 3106
+files read: 3115
 sites: 280 in 132 files
 
 kind            sites  files  meaning
@@ -47,7 +47,7 @@ fixed-home         24     17  os.homedir(), HOME or an XDG_* directory joined wi
 dynamic-home       21     20  os.homedir(), HOME or an XDG_* directory joined with a computed part
 bare-home          57     39  os.homedir(), HOME or an XDG_* directory used alone
 
-## Test files with a site that is not an mkdtemp prefix or a saved value (661)
+## Test files with a site that is not an mkdtemp prefix or a saved value (666)
 
 packages/agent/test/agent-loop.test.ts  literal-temp=1
 packages/agent/test/agent.test.ts  literal-temp=1
@@ -136,6 +136,8 @@ packages/coding-agent/test/cli/skill-list.test.ts  literal-home=1
 packages/coding-agent/test/collab/chunked-welcome.test.ts  literal-temp=1
 packages/coding-agent/test/collab/controller.test.ts  literal-temp=2
 packages/coding-agent/test/collab/entry-patch-replication.test.ts  literal-temp=1
+packages/coding-agent/test/collab/fork4b-r6-browser-prune-replay.test.ts  literal-temp=3
+packages/coding-agent/test/collab/fork4b-r7-browser-row-identity.test.ts  literal-temp=3
 packages/coding-agent/test/collab/guest-bus-mirror.test.ts  literal-temp=2
 packages/coding-agent/test/collab/guest-idle-reconciler.test.ts  literal-temp=1
 packages/coding-agent/test/collab/guest-lifecycle-mirror.test.ts  literal-temp=2
@@ -145,7 +147,7 @@ packages/coding-agent/test/collab/helpers/throttled-host.ts  literal-temp=1
 packages/coding-agent/test/collab/host-no-peer-gate.test.ts  literal-temp=2
 packages/coding-agent/test/collab/host-registry.test.ts  literal-temp=2
 packages/coding-agent/test/collab/host-stream-supersede.test.ts  literal-temp=1
-packages/coding-agent/test/collab/host-transcript-storage.test.ts  literal-temp=5
+packages/coding-agent/test/collab/host-transcript-storage.test.ts  literal-temp=7
 packages/coding-agent/test/collab/read-only.test.ts  literal-temp=2
 packages/coding-agent/test/collab/registry.test.ts  literal-temp=2
 packages/coding-agent/test/collab/replication-shrink.test.ts  literal-temp=2
@@ -400,6 +402,9 @@ packages/coding-agent/test/session/default-thinking-level-live.test.ts  dynamic-
 packages/coding-agent/test/session/dump-all-archive.test.ts  literal-temp=1
 packages/coding-agent/test/session/emit-listener-isolation.test.ts  dynamic-temp=1
 packages/coding-agent/test/session/entry-patch-projections.test.ts  literal-temp=2
+packages/coding-agent/test/session/fork4b-r6-hub-prune-replay.test.ts  literal-temp=1
+packages/coding-agent/test/session/fork4b-r8-hub-duplicate-ids.test.ts  literal-temp=1
+packages/coding-agent/test/session/fork4b-reader-windows.test.ts  literal-temp=1
 packages/coding-agent/test/session/infra-6536-prefix-causes.test.ts  literal-temp=1
 packages/coding-agent/test/session/infra-6974-append-only.test.ts  bare-temp=1 bare-home=1
 packages/coding-agent/test/session/journal-ns/native.test.ts  fixed-home=1

@@ -64,6 +64,7 @@ import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
 import { describeThrown, FailuresAfterCommit, failureAfterCommitMessage } from "../../session/failures-after-commit";
 import { findMostRecentSessionWithContinuation } from "../../session/session-listing";
 import { probeSessionLeases } from "../../session/session-storage";
+import type { LeftPreview, ResolveWithheldChoice } from "../../session/session-manager";
 import {
 	assertSessionsOnDisk,
 	NO_SESSION_LEASE_REASON,
@@ -130,6 +131,7 @@ import type {
 	RpcSessionState,
 	RpcSubagentSubscriptionLevel,
 	RpcTransitionFailures,
+	RpcWithheldLeftPreview,
 } from "./rpc-types";
 
 const INVALID_TEXT_CURSOR_ERROR = "cursor must be an integer UTF-16 offset within text";
@@ -1899,6 +1901,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const extensionUserMessageTracker = new RpcExtensionUserMessageTracker();
 	const wordPredictor = new RpcWordPredictor();
 	const btw = new RpcBtwController(session, output);
+	let withheldPreview: { sessionId: string; conflictId: string; token: string; preview: LeftPreview } | undefined;
+	const holdWithheldPreview = (conflictId: string, preview: LeftPreview): RpcWithheldLeftPreview => {
+		const token = crypto.randomUUID();
+		withheldPreview = { sessionId: session.sessionId, conflictId, token, preview };
+		return { fields: preview.fields, previewToken: token };
+	};
 	// A continuation abandoned while waiting leaves nothing to end the activity stretch: re-check settlement.
 	const goalController = new RpcGoalController(session, () => void settleWatcher.check());
 	// A scheduled or held goal turn will start a turn: every settle report treats it as busy,
@@ -2916,6 +2924,63 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				return success(id, "get_available_commands", { commands: await getAvailableCommands() });
 			}
 
+			case "list_withheld_entries":
+				await session.sessionManager.takeInForeignWrites();
+				return success(id, command.type, { entries: session.sessionManager.listWithheldEntries() });
+
+			case "preview_withheld_left": {
+				withheldPreview = undefined;
+				if (typeof command.conflictId !== "string" || !command.conflictId) {
+					return error(id, command.type, "A conflict id is required.");
+				}
+				const result = await session.sessionManager.previewWithheldLeft(command.conflictId);
+				return success(
+					id,
+					command.type,
+					result.ok ? { ok: true, preview: holdWithheldPreview(command.conflictId, result.preview) } : result,
+				);
+			}
+
+			case "resolve_withheld_entry": {
+				const held = withheldPreview;
+				withheldPreview = undefined;
+				const { conflictId, choice } = command;
+				if (typeof conflictId !== "string" || !conflictId || !isRecord(choice)) {
+					return error(id, command.type, "A conflict id and a resolution choice are required.");
+				}
+				let resolution: ResolveWithheldChoice;
+				switch (choice.kind) {
+					case "keep":
+					case "retire":
+						resolution = { kind: choice.kind };
+						break;
+					case "replace":
+						if (typeof choice.text !== "string") return error(id, command.type, "Replacement text is required.");
+						resolution = { kind: "replace", text: choice.text };
+						break;
+					case "take-left":
+						if (
+							held?.sessionId !== session.sessionId ||
+							held.conflictId !== conflictId ||
+							held.token !== choice.previewToken
+						) {
+							return error(id, command.type, "Preview the current left version before choosing take-left.");
+						}
+						resolution = { kind: "take-left", preview: held.preview };
+						break;
+					default:
+						return error(id, command.type, "Choose keep, retire, replace, or take-left.");
+				}
+				const outcome = await session.sessionManager.resolveWithheldEntry(conflictId, resolution);
+				return success(
+					id,
+					command.type,
+					!outcome.ok && outcome.reason === "preview-changed"
+						? { ...outcome, preview: holdWithheldPreview(conflictId, outcome.preview) }
+						: outcome,
+				);
+			}
+
 			case "get_entries": {
 				// The listing holds every entry: those before the newest compaction's cut are read first.
 				if (session.sessionManager.isHistoryLoaded?.() === false) await session.sessionManager.loadHistory();
@@ -3063,6 +3128,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						sessionFile,
 						command.fromByte,
 						session.sessionManager.getStorage(),
+						command.projectionRevision,
 					);
 					return success(id, "get_subagent_messages", transcript);
 				} catch (err) {

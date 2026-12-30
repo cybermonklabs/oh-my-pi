@@ -4,9 +4,10 @@
 // The instance is what the owner rule admits an owner's report by: a session that moved to another conversation's
 // file and kept its instance would take a report its new conversation never asked for. So:
 //
-// - In packages/coding-agent/src/session/session-manager.ts, the members of `SessionManager` that assign
-//   `#sessionFile` are exactly MANAGER_FILE_CHANGES. Its `undefined` entries move the session to another
-//   conversation's file. The public instance members that reach one of those, through the class's own calls, are
+// - In packages/coding-agent/src/session/session-manager.ts, the members of `SessionManager` that set the session
+//   file are exactly MANAGER_FILE_CHANGES: a member sets it by assigning `#sessionFile`, or by a call of the journal
+//   holder that changes its path (JOURNAL_HOLDER_CHANGES), where `#sessionFile` reads that holder's path. Its
+//   `undefined` entries move the session to another conversation's file. The public instance members that reach one of those, through the class's own calls, are
 //   exactly FILE_CHANGE_ENTRIES, and the static members that do are exactly STATIC_MANAGERS: a rule linting another
 //   file cannot read session-manager.ts, so the entries are a list here, and linting session-manager.ts reports the
 //   list once it goes stale.
@@ -66,15 +67,14 @@ const MANAGER_FILE_CHANGES = {
 	createBranchedSession: undefined,
 	fork: undefined,
 	"#nameMovedJournal": "a move, or a move whose undo failed: the same transcript at the path the move took it to",
-	"#moveOffSessionFile": "a move off a file another process writes: the same transcript in a file of its own",
-	"#runParentMoveFollow": "follows the parent session's move: the same transcript in the moved directory",
+	"#leaveJournal":
+		"a move off a journal another writer holds or replaced: the same transcript in a file of its own, or the " +
+		"copy the parent session's move made of it",
 	restoreState: "a transition's rollback: the state the transition left, whose id its instance change puts back",
 };
 
 /** The public instance members of `SessionManager` that reach a move to another conversation's file, and how. */
 const FILE_CHANGE_ENTRIES = {
-	claimOpenedSession:
-		"re-reads the file another process wrote (#reloadIfWrittenElsewhere), loading it again (#loadSessionFile)",
 	createBranchedSession: "copies the branch to a new session file",
 	dropSession: "ends the session's file (#endDroppedSessionFile)",
 	fork: "copies the whole session to a new session file",
@@ -90,6 +90,7 @@ const STATIC_MANAGER_REASON = "a static member makes a manager of its own: no se
 const STATIC_MANAGERS = [
 	"#appendToFile",
 	"#open",
+	"#openFresh",
 	"appendCustomEntriesToFile",
 	"continueRecent",
 	"create",
@@ -120,12 +121,6 @@ const KEEPS_THE_CONVERSATION = {
 		dropSession: {
 			sites: 1,
 			why: "removes the file of a subagent session fork that never became ready: nothing ran in it",
-		},
-	},
-	"packages/coding-agent/src/main.ts": {
-		claimOpenedSession: {
-			sites: 2,
-			why: "claims the session startup opened, at once or after waiting out its holder, before any session runs on it",
 		},
 	},
 	"packages/coding-agent/src/session/foreign-session-import.ts": {
@@ -159,6 +154,22 @@ function sessionFileAssigned(node) {
 		(object?.type === "ThisExpression" || (object?.type === "Identifier" && object.name === "manager")) &&
 		memberName(left) === "#sessionFile"
 	);
+}
+
+/** The calls of the session's journal holder (`this.#journalHolder.x(`) that change its path, the session file. */
+const JOURNAL_HOLDER_CHANGES = new Set(["firstOpen", "leave", "nothingToOwe", "restore", "startSession"]);
+
+/**
+ * `this.#journalHolder.x(…)` or `manager.#journalHolder.x(…)` for a call x of JOURNAL_HOLDER_CHANGES: a change of the
+ * session file, as an assignment of `#sessionFile` is ({@link sessionFileAssigned}).
+ */
+function sessionFileChangedByHolder(call) {
+	const callee = unwrap(call.callee);
+	if (callee?.type !== "MemberExpression" || !JOURNAL_HOLDER_CHANGES.has(memberName(callee))) return false;
+	const holder = unwrap(callee.object);
+	if (holder?.type !== "MemberExpression" || memberName(holder) !== "#journalHolder") return false;
+	const object = unwrap(holder.object);
+	return object?.type === "ThisExpression" || (object?.type === "Identifier" && object.name === "manager");
 }
 
 /** The record key a call in a member (static when `fromStatic`) names among `records`; undefined when none. */
@@ -250,11 +261,11 @@ export default {
 				"No class SessionManager in this file: omp/instance-change-file-moves cannot read the session " +
 				"manager's file changes. Point the rule at the class that holds them.",
 			unlistedAssign:
-				"SessionManager.{{member}} assigns #sessionFile but is not in MANAGER_FILE_CHANGES. " +
+				"SessionManager.{{member}} sets the session file but is not in MANAGER_FILE_CHANGES. " +
 				`Add it to ${RULE_FILE}: undefined when it moves the session to another conversation's file, ` +
 				"else why it keeps the conversation.",
 			staleAssign:
-				"MANAGER_FILE_CHANGES lists SessionManager.{{member}}, which no longer assigns #sessionFile. " +
+				"MANAGER_FILE_CHANGES lists SessionManager.{{member}}, which no longer sets the session file. " +
 				`Remove it from ${RULE_FILE}.`,
 			unlistedEntry:
 				"SessionManager.{{member}} reaches a move to another conversation's file and is not in " +
@@ -300,6 +311,7 @@ export default {
 				CallExpression(node) {
 					const member = tracker.current("SessionManager");
 					if (!member) return;
+					if (sessionFileChangedByHolder(node)) member.facts.assigns = true;
 					(member.facts.pending ??= []).push(node);
 				},
 				"Program:exit"() {

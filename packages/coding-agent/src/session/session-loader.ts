@@ -17,6 +17,7 @@ import {
 	tryParseJson,
 	visitJsonlValueRanges,
 } from "@oh-my-pi/pi-utils";
+import { entryPatchesOf, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { stripBom } from "../edit/normalize";
 import { Semaphore } from "../task/parallel";
@@ -43,9 +44,11 @@ import {
 	resolveImageDataUrlSync,
 } from "./blob-store";
 import { buildSessionContext } from "./session-context";
+import { compactionRecordTargets, invalidSummaryIds } from "./compaction-provenance";
 import {
 	activeBranch,
 	type CompactionEntry,
+	type CustomEntry,
 	type FileEntry,
 	type RawFileEntry,
 	type SessionEntry,
@@ -71,9 +74,20 @@ import {
 	slottedTitle,
 	titleUpdateFromSlot,
 } from "./session-title-slot";
-import { applyEntryPatches } from "./entry-patches";
-import { applyToolResultPrunes } from "./tool-result-prunes";
-import { rememberStoredSessionLine, type StoredSessionLine } from "./session-entry-ranges";
+import { isToolResultPruneData, TOOL_RESULT_PRUNE_CUSTOM_TYPE } from "./tool-result-prunes";
+import {
+	applyRecordsForReader,
+	COMPACTION_INVALIDATED_CUSTOM_TYPE,
+	isWithheldDecision,
+	readerJournalLineage,
+	type SessionReaderProjection,
+	withheldState,
+} from "./withheld";
+import { observeSessionRead } from "./session-reader-census";
+import { rememberStoredSessionLine, type StoredSessionLine, withLineDigest } from "./session-entry-ranges";
+
+/** The line ending a stored line's digest includes (see `storedLineDigest`). */
+const LINE_FEED = Buffer.from("\n");
 
 const LF = new Uint8Array([0x0a]);
 
@@ -308,7 +322,8 @@ export function parseSessionContent(content: string, title?: SessionTitleUpdate)
 				return;
 			}
 			byteAt += Buffer.byteLength(body.slice(rangedThrough, lineStart), "utf8");
-			const range = { start: byteAt, bytes: Buffer.byteLength(body.slice(lineStart, lineEnd), "utf8") };
+			const line = body.slice(lineStart, lineEnd);
+			const range = withLineDigest({ start: byteAt, bytes: Buffer.byteLength(line, "utf8") }, line);
 			rememberStoredSessionLine(entry as FileEntry, range);
 			previousLine = { start: lineStart, end: lineEnd, range };
 			rangedThrough = lineEnd;
@@ -610,7 +625,13 @@ async function visitSuffixChunks(
 			malformedRecords++;
 			return;
 		}
-		rememberStoredSessionLine(entry, { start: offset, bytes: line.byteLength + (terminated ? 1 : 0) });
+		rememberStoredSessionLine(
+			entry,
+			withLineDigest(
+				{ start: offset, bytes: line.byteLength + (terminated ? 1 : 0) },
+				terminated ? Buffer.concat([line, LINE_FEED]) : line,
+			),
+		);
 		visit(entry, offset);
 	};
 	try {
@@ -1074,7 +1095,10 @@ class TranscriptRecordParser {
 					const lineEnd = newline === -1 ? input.length : newline + 1;
 					const from = this.#bytesConsumed + consumed + lineStart;
 					const to = Math.min(this.#bytesReceived, this.#bytesConsumed + consumed + lineEnd);
-					rememberStoredSessionLine(value as FileEntry, { start: from, bytes: to - from });
+					rememberStoredSessionLine(
+						value as FileEntry,
+						withLineDigest({ start: from, bytes: to - from }, input.subarray(lineStart, lineStart + (to - from))),
+					);
 				});
 				for (const value of values) {
 					if (this.recordsSeen >= this.#maxRecords) {
@@ -1162,6 +1186,7 @@ export async function visitEntriesFromFileStream(
 	visit: (entry: FileEntry) => void | boolean,
 	options: VisitEntriesFromFileStreamOptions = {},
 ): Promise<SessionTitleUpdate | undefined> {
+	observeSessionRead("visitEntriesFromFileStream", filePath);
 	let bytesSinceYield = 0;
 	let entriesSinceYield = 0;
 	const maxRecords = Math.max(0, options.maxRecords ?? Number.POSITIVE_INFINITY);
@@ -1326,6 +1351,7 @@ export async function loadEntriesFromFileStream(
 	options?: Pick<LoadSessionOptions, "throwIfMissing" | "digest" | "storage"> &
 		Pick<VisitEntriesFromFileStreamOptions, "chunks">,
 ): Promise<SessionLoadResult> {
+	observeSessionRead("loadEntriesFromFileStream", filePath);
 	const entries: FileEntry[] = [];
 	let malformedRecords = 0;
 	let bytesConsumed = 0;
@@ -1750,16 +1776,15 @@ export async function hasFileAsPathComponent(filePath: string): Promise<boolean>
 
 /**
  * Load and validate a session while retaining malformed-record diagnostics.
- * The entries are the file's lines, raw: its `tool_result_prune` and
- * `entry_patch` records are among them, unapplied. A caller that shows or
- * derives from the entries migrates them, then calls `applyToolResultPrunes`
- * and `applyEntryPatches`, as `loadSessionMessagesReadOnly` does.
+ * The entries are the file's lines, with records unapplied. A caller that
+ * displays or sends them uses {@link applyRecordsForReader}.
  */
 export async function loadSessionFile(
 	filePath: string,
 	storage: SessionStorage = defaultSessionStorage(),
 	options: LoadSessionOptions = {},
 ): Promise<SessionLoadResult> {
+	observeSessionRead("loadSessionFile", filePath);
 	try {
 		let statSize: number;
 		if (options.refresh) {
@@ -2108,6 +2133,170 @@ export async function visitEntriesFromFile(
 	storage: SessionStorage = defaultSessionStorage(),
 ): Promise<void> {
 	await visitSessionFile(filePath, storage, visit, { throwIfMissing: true });
+}
+
+/** Deciding records may be outside the byte window that a journal reader will display. */
+export async function readWithheldDecisions(filePath: string, storage: SessionStorage): Promise<CustomEntry[]> {
+	const decisions: CustomEntry[] = [];
+	if (storage.scanLines) {
+		await storage.scanLines(filePath, line => {
+			if (line.includes("fork_conflict") || line.includes("\\u")) {
+				const entry = tryParseJson<FileEntry>(line);
+				if (entry && isWithheldDecision(entry)) decisions.push(entry);
+			}
+			return false;
+		});
+		return decisions;
+	}
+	await visitEntriesFromFileStream(
+		filePath,
+		entry => {
+			if (isWithheldDecision(entry)) decisions.push(entry);
+		},
+		{ storage, throwIfMissing: true },
+	);
+	return decisions;
+}
+
+interface TranscriptPage {
+	fromByte: number;
+	text: string;
+}
+
+/** Verify that this page's text also occurs in the stream supplying its decisions. */
+function verifyTranscriptPage(filePath: string, page: TranscriptPage) {
+	const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+	let skip = Math.max(0, page.fromByte);
+	let matched = 0;
+
+	function compare(decoded: string): void {
+		const prefix = decoded.slice(0, page.text.length - matched);
+		if (!page.text.startsWith(prefix, matched)) throw new SessionReadConflictError(filePath);
+		matched += prefix.length;
+	}
+
+	return {
+		onChunk(chunk: Uint8Array) {
+			if (matched === page.text.length) return;
+			const start = Math.min(skip, chunk.length);
+			skip -= start;
+			if (start < chunk.length) compare(decoder.decode(chunk.subarray(start), { stream: true }));
+		},
+		finish() {
+			compare(decoder.decode());
+			if (matched !== page.text.length) throw new SessionReadConflictError(filePath);
+		},
+	};
+}
+
+/** Match the identifiable records used by readers whose slices may omit or overlay the title slot. */
+function verifyTranscriptRecords(filePath: string, records: readonly FileEntry[]) {
+	const pending = new Map<string, Set<string>>();
+	for (const entry of records) {
+		if (entry.type === "session" || typeof entry.id !== "string") continue;
+		const versions = pending.get(entry.id) ?? new Set<string>();
+		versions.add(JSON.stringify(entry));
+		pending.set(entry.id, versions);
+	}
+	return {
+		observe(entry: FileEntry) {
+			const versions = pending.get(entry.id);
+			if (versions?.delete(JSON.stringify(entry)) && versions.size === 0) pending.delete(entry.id);
+		},
+		finish() {
+			if (pending.size > 0) throw new SessionReadConflictError(filePath);
+		},
+	};
+}
+
+/** Read only the metadata and record effects a bounded transcript window needs from the rest of its journal. */
+export async function readSessionReaderProjection(
+	filePath: string,
+	storage: SessionStorage,
+	window: readonly FileEntry[],
+	verify?: TranscriptPage | { matchWindowRecords: true },
+): Promise<SessionReaderProjection> {
+	const journalShape: FileEntry[] = [];
+	const decisions: FileEntry[] = [];
+	const windowIds = new Set(window.map(entry => entry.id));
+	let journalLineage: readonly string[] = [];
+	const page = verify && "text" in verify ? verifyTranscriptPage(filePath, verify) : undefined;
+	const records = verify && "matchWindowRecords" in verify ? verifyTranscriptRecords(filePath, window) : undefined;
+	await visitEntriesFromFileStream(
+		filePath,
+		entry => {
+			records?.observe(entry);
+			if (entry.type === "session") {
+				journalLineage = readerJournalLineage(entry);
+				return;
+			}
+			const { id, parentId, timestamp } = entry;
+			const identity = { id, parentId, timestamp };
+			if (isWithheldDecision(entry)) {
+				decisions.push(entry);
+				journalShape.push(entry);
+			} else if (entry.type === "compaction" || entry.type === "branch_summary") {
+				const provenance = "provenance" in entry ? { provenance: entry.provenance } : {};
+				if (entry.type === "compaction") {
+					journalShape.push({
+						...identity,
+						...provenance,
+						type: "compaction",
+						summary: "",
+						firstKeptEntryId: entry.firstKeptEntryId,
+						tokensBefore: entry.tokensBefore,
+						providerReplayThroughEntryId: entry.providerReplayThroughEntryId,
+						preserveData:
+							entry.preserveData?.openaiRemoteCompaction === undefined
+								? undefined
+								: { openaiRemoteCompaction: true },
+					});
+				} else {
+					journalShape.push({
+						...identity,
+						...provenance,
+						type: "branch_summary",
+						summary: "",
+						fromId: entry.fromId,
+					});
+				}
+			} else if (
+				entry.type === "reset_boundary" ||
+				(entry.type === "custom" && entry.customType === COMPACTION_INVALIDATED_CUSTOM_TYPE)
+			) {
+				journalShape.push(entry);
+			} else {
+				const targets = compactionRecordTargets(entry);
+				journalShape.push({
+					...identity,
+					type: "custom",
+					customType: targets.length ? "entry_patch" : "reader_entry",
+					...(targets.length ? { data: { patches: targets.map(entryId => ({ entryId })) } } : {}),
+				});
+				if (isEntryPatchRecord(entry)) {
+					const patches = entryPatchesOf(entry)?.filter(patch => windowIds.has(patch.entryId));
+					if (patches?.length)
+						decisions.push({ ...identity, type: "custom", customType: "entry_patch", data: { patches } });
+				} else if (
+					entry.type === "custom" &&
+					entry.customType === TOOL_RESULT_PRUNE_CUSTOM_TYPE &&
+					isToolResultPruneData(entry.data)
+				) {
+					const results = entry.data.results.filter(result => windowIds.has(result.entryId));
+					if (results.length)
+						decisions.push({ ...identity, type: "custom", customType: entry.customType, data: { results } });
+				}
+			}
+		},
+		{ storage, throwIfMissing: true, onChunk: page?.onChunk },
+	);
+	page?.finish();
+	records?.finish();
+	return {
+		state: withheldState(journalShape),
+		invalid: invalidSummaryIds(journalShape, { journalLineage }),
+		decisions,
+	};
 }
 
 /** A persisted blob reference and the place that holds it. */
@@ -2561,11 +2750,10 @@ export async function loadSessionMessagesReadOnly(
 	const entries = await loadEntriesFromFile(filePath, storage);
 	if (entries.length === 0) return [];
 	migrateToCurrentVersion(entries);
-	applyToolResultPrunes(entries);
-	applyEntryPatches(entries);
-	for (const entry of entries) repairTruncatedSnapcompactFrames(entry);
+	const projected = applyRecordsForReader(entries);
+	for (const entry of projected) repairTruncatedSnapcompactFrames(entry);
 	const blobs = new BlobStore(getBlobsDir(), storage.blobTier);
-	const sessionEntries = entries.filter((e): e is SessionEntry => e.type !== "session");
+	const sessionEntries = projected.filter((e): e is SessionEntry => e.type !== "session");
 	// Frames resolve lazily below, so the ones this machine lacks are drawn first.
 	await restoreSnapcompactFrames(sessionEntries, blobs);
 	const { messages } = buildSessionContext(sessionEntries, undefined, undefined, {

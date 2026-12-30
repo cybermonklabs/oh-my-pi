@@ -1002,6 +1002,69 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 		}
 	});
 
+	// The audit reads every index entry's collation against the one list of those the store supports
+	// (docs/session.md): PostgreSQL's own, every collation in `pg_catalog`, and any ICU collation, deterministic or
+	// not, wherever `CREATE COLLATION` made it. A row for each kind it accepts, and one for a kind it refuses, a libc
+	// collation made outside `pg_catalog`: that refusal names the index and the collation.
+	const COLLATION_KINDS: Array<{ kind: string; collation: string; made?: string; opens: boolean }> = [
+		{ kind: "the database default", collation: 'pg_catalog."default"', opens: true },
+		{ kind: "PostgreSQL's own libc collation (POSIX)", collation: 'pg_catalog."POSIX"', opens: true },
+		{ kind: "PostgreSQL's own ICU collation (und-x-icu)", collation: 'pg_catalog."und-x-icu"', opens: true },
+		{
+			kind: "an ICU collation CREATE COLLATION made",
+			collation: "icu",
+			made: "provider = icu, locale = 'th-TH'",
+			opens: true,
+		},
+		{
+			kind: "a nondeterministic ICU collation CREATE COLLATION made",
+			collation: "icu_ci",
+			made: "provider = icu, locale = 'und-u-ks-level2', deterministic = false",
+			opens: true,
+		},
+		{
+			kind: "a libc collation CREATE COLLATION made",
+			collation: "libc",
+			made: "provider = libc, locale = 'C'",
+			opens: false,
+		},
+	];
+	for (const { kind, collation, made, opens } of COLLATION_KINDS) {
+		it(`${opens ? "opens with" : "refuses"} an index of a store table in ${kind}`, async () => {
+			await using db = await openLeaseDb("postgres", pgUrl ?? "");
+			await db.open({ claims: false });
+			// A collation the case makes is the store table's, in public: its name does not meet another case's.
+			const name = made ? `public.${db.table}_${collation}` : collation;
+			try {
+				if (made) await db.sql(`CREATE COLLATION ${name} (${made})`);
+				await db.sql(`CREATE INDEX ${db.table}_coll ON ${db.table} (path COLLATE ${name})`);
+				const client = new SQL(db.dsn);
+				let outcome: string;
+				try {
+					outcome = await SqlSessionStorage.create({
+						client,
+						table: db.table,
+						leaseTable: db.leaseTable,
+						claims: false,
+					}).then(
+						() => "opened",
+						(err: unknown) => String(err),
+					);
+				} finally {
+					await client.end();
+				}
+				expect(outcome).toEqual(
+					opens
+						? "opened"
+						: expect.stringContaining(`${db.table}_coll in collation ${name}, which the store does not support`),
+				);
+			} finally {
+				await db.sql(`DROP INDEX IF EXISTS ${db.table}_coll`);
+				if (made) await db.sql(`DROP COLLATION IF EXISTS ${name}`);
+			}
+		});
+	}
+
 	it("reads a session whose path holds quotes, backslashes, dollar quotes and placeholders", async () => {
 		await using db = await openLeaseDb("postgres", pgUrl ?? "");
 		const writer = await db.open({ claims: false });

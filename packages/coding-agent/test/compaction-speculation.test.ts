@@ -178,6 +178,7 @@ describe("async speculative compaction", () => {
 			shake: async () => ({ modified: false, tokensRemoved: 0 }),
 			dropImages: async () => ({ removed: 0 }),
 			applyPendingPrompt: options.applyPendingPrompt ?? (async () => {}),
+			takeInForeignWrites: async () => {},
 			generateHandoffDocument: options.generateHandoffDocument ?? (async () => undefined),
 			removeAssistantMessageFromActiveContext: () => {},
 			dropPersistedAssistantTurn: async () => undefined,

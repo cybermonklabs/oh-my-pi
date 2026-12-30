@@ -36,6 +36,8 @@ import {
 	MAX_STORED_SESSION_ID_CHARS,
 	readClientArray,
 	type SessionAcquireOptions,
+	type SessionAncestorCondition,
+	type SessionBodyFingerprint,
 	type SessionClaimHolder,
 	type SessionClaimOptions,
 	SessionClaimRefusedError,
@@ -45,11 +47,13 @@ import {
 	type SessionStorage,
 	SessionCaptureReservedError,
 	SessionWriteConflictError,
+	sessionBodyDigest,
 	sessionHeaderIdInPrefix,
 	sessionIdRowKey,
 	sessionLeaseId,
 	storeUnavailable,
 	storedSessionHeader,
+	storedHeaderNamesAnotherSession,
 	storedSessionId,
 	tryAcquireSessionLease,
 } from "./session-storage";
@@ -3308,7 +3312,8 @@ const PG_TABLE_COLUMNS = statement(
  * alone) is refused too, so the check fails closed. And a foreign key of
  * another table that references it: the store's updates and deletes fire that
  * key's referential action on the other table, and so the other table's
- * triggers.
+ * triggers. Beside those, an index entry in a collation the store does not
+ * support: neither PostgreSQL's own nor an ICU one.
  */
 const PG_TABLE_OBJECTS = statement(
 	"postgres",
@@ -3330,16 +3335,25 @@ const PG_TABLE_OBJECTS = statement(
 		// the store inserts, and has neither an expression nor a predicate. A planter cannot make an operator class
 		// in `pg_catalog`, so the namespace alone is the test: PostgreSQL's own non-default classes
 		// (`text_pattern_ops`, the standard remedy for `LIKE 'prefix%'` on a non-C database, and `pg_trgm`'s once
-		// installed there) run PostgreSQL's code and stay accepted. An index entry's collation is not tested: a
-		// collation names a provider and a locale and runs no function of anyone's, and a column in a collation
-		// that `CREATE COLLATION` made (in the login's schema, never `pg_catalog`) is a deployment the store
-		// supports, a nondeterministic ICU one included (see DialectQueries.deleteStagedUnder and docs/session.md).
+		// installed there) run PostgreSQL's code and stay accepted.
 		"UNION ALL SELECT 'index class', i.indexrelid::pg_catalog.regclass::text FROM pg_catalog.pg_index i " +
 		"WHERE i.indrelid = pg_catalog.to_regclass(@table) AND " +
 		"EXISTS (SELECT FROM pg_catalog.unnest(i.indclass::pg_catalog.oid[]) AS u(oid) " +
 		"JOIN pg_catalog.pg_opclass o ON o.oid = u.oid " +
 		"JOIN pg_catalog.pg_namespace n ON n.oid = o.opcnamespace " +
 		"WHERE n.nspname <> 'pg_catalog') " +
+		// The one list of the collations an index entry may have, those docs/session.md says the store supports:
+		// PostgreSQL's own, every collation in `pg_catalog` (the database default, `C`, `POSIX`, the libc locales
+		// and the ICU collations initdb made), and any ICU collation, deterministic or not, wherever
+		// `CREATE COLLATION` made it (a case-insensitive `path` column: its directory reads compare in
+		// `COLLATE "C"`, `startsWith` and `underDirectory`). Every other collation, a libc or builtin one made
+		// outside `pg_catalog`, is refused.
+		"UNION ALL SELECT DISTINCT 'index collation', " +
+		"i.indexrelid::pg_catalog.regclass::text || ' in collation ' || l.oid::pg_catalog.regcollation::text " +
+		"FROM pg_catalog.pg_index i CROSS JOIN LATERAL pg_catalog.unnest(i.indcollation::pg_catalog.oid[]) AS v(oid) " +
+		"JOIN pg_catalog.pg_collation l ON l.oid = v.oid " +
+		"JOIN pg_catalog.pg_namespace m ON m.oid = l.collnamespace " +
+		"WHERE i.indrelid = pg_catalog.to_regclass(@table) AND m.nspname <> 'pg_catalog' AND l.collprovider <> 'i' " +
 		"UNION ALL SELECT 'inheritance', h.inhrelid::pg_catalog.regclass::text FROM pg_catalog.pg_inherits h " +
 		"WHERE h.inhparent = pg_catalog.to_regclass(@table) " +
 		"UNION ALL SELECT CASE WHEN c.relispartition THEN 'partition of' ELSE 'inherits from' END, " +
@@ -6278,6 +6292,7 @@ function heldErrorsClient(client: SqlSessionStorageClient): SqlSessionStorageCli
 }
 
 class SqlSessionStorageBackend implements SessionStorageBackend {
+	readonly comparesSessionBody = true;
 	readonly #client: SqlSessionStorageClient;
 	/** The client reads run on ({@link SqlSessionStorageOptions.readClient}); `#client` on SQLite. */
 	readonly #readClient: SqlSessionStorageClient;
@@ -9787,7 +9802,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					"relation kind": `relation kind ${object.name}, not an ordinary table`,
 					constraint: `constraint ${object.name}, not a primary key, unique or not-null constraint`,
 					index: `index ${object.name} on an expression or with a predicate`,
-					"index class": `index ${object.name} on an operator class the store does not declare`,
+					"index class": `index ${object.name} on an operator class outside pg_catalog`,
+					"index collation": `index ${object.name}, which the store does not support (it takes PostgreSQL's own collations and ICU ones)`,
 					inheritance: `table ${object.name} inheriting from it`,
 					"referenced by": `a foreign key of table ${object.name} referencing it`,
 				}[object.kind] ?? `${object.kind} ${object.name}`,
@@ -10140,6 +10156,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	async readFull(path: string): Promise<SessionStorageFullRead | null> {
 		const rows = (await this.#exclusive(() => this.#readOne("readFull", this.#q.readFull, { path }))) as ContentRow[];
+		return this.#fullReadFromRows(path, rows);
+	}
+
+	#fullReadFromRows(path: string, rows: ContentRow[]): SessionStorageFullRead | null {
 		let session: ContentRow | undefined;
 		const parts: Array<WindowPiece & { text: string }> = [];
 		for (const row of rows) {
@@ -11238,6 +11258,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
 		spend?: SessionSpend,
+		expectedBody?: SessionBodyFingerprint,
+		expectedAncestors?: readonly SessionAncestorCondition[],
+		sessionId?: string,
 	): Promise<void> {
 		const bytes = Buffer.from(content, "utf8");
 		// The blobs this content names land first, behind this session's earlier images only (see SqlBlobTier). One
@@ -11251,7 +11274,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		await this.#withBlobRefs(path, named, allowGone =>
 			this.#fencedTransaction("writeFull", fences, async transaction => {
 				this.#wrote(path);
-				await this.#replaceRow(transaction, path, mtimeMs, title, bytes.byteLength, expectedSize);
+				await this.#replaceRow(
+					transaction,
+					path,
+					mtimeMs,
+					title,
+					bytes.byteLength,
+					expectedSize,
+					expectedBody,
+					expectedAncestors,
+					sessionId,
+				);
 				// A created session also drops parts orphaned under its path.
 				await this.#replaceParts(transaction, path, bytes);
 				await this.#setIdRow(transaction, path, sid);
@@ -11284,6 +11317,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
 		spend?: SessionSpend,
+		sessionId?: string,
 	): Promise<void> {
 		const now = Date.now();
 		const prefix = this.#stagingPrefix(path);
@@ -11333,7 +11367,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					// The session's size as this write finds it under the row lock: the
 					// size check's, or, for a write without one, read here.
 					const sessionSize = expectedSize === undefined ? await this.#lockSize(transaction, path) : expectedSize;
-					await this.#replaceRow(transaction, path, mtimeMs, title, byteLength, expectedSize);
+					await this.#replaceRow(
+						transaction,
+						path,
+						mtimeMs,
+						title,
+						byteLength,
+						expectedSize,
+						undefined,
+						undefined,
+						sessionId,
+					);
 					await this.#deleteStaging(transaction, prefix, stagingAt(now - STALE_STAGING_MS));
 					const stagedParts = (await run(transaction, this.#q.stagedBytes, { path: staging })) as StagedPartRow[];
 					const found = stagedParts.reduce((total, part) => total + rowCount(part.len, "stagedBytes.len"), 0);
@@ -11364,7 +11408,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/**
 	 * Lock `path`'s row for a full write and give it the new metadata: insert
 	 * it when `expectedSize` is null (a conflict when it exists), otherwise
-	 * check its `byte_len` against `expectedSize` when given, then upsert it.
+	 * check its `byte_len` against `expectedSize` when given, and that the
+	 * bytes it holds name no other session than `sessionId`, the session the
+	 * caller writes ({@link #checkSameSession}; a caller that replaces a path
+	 * with another session's content passes none), then upsert it.
 	 */
 	async #replaceRow(
 		transaction: SqlSessionStorageTransaction,
@@ -11373,6 +11420,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		title: SessionTitleUpdate | undefined,
 		byteLength: number,
 		expectedSize: number | null | undefined,
+		expectedBody?: SessionBodyFingerprint,
+		expectedAncestors?: readonly SessionAncestorCondition[],
+		sessionId?: string,
 	): Promise<void> {
 		const row = {
 			path,
@@ -11382,20 +11432,106 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			title_updated_at: title?.updatedAt ?? null,
 			len: byteLength,
 		};
-		if (expectedSize === null) {
-			const result = await run(transaction, this.#q.insertRowIfMissing, row);
-			const inserted = this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1;
-			if (!inserted) throw new SessionWriteConflictError(path, null, await this.#lockSize(transaction, path));
-			return;
+		const destination = { path, size: expectedSize, fingerprint: expectedBody };
+		const checks = expectedAncestors?.length
+			? [...expectedAncestors, destination].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+			: [destination];
+		// Lock in path order before the first consistent body read fixes MySQL's repeatable-read snapshot.
+		for (const check of checks) {
+			if (check.size === null) {
+				const result = await run(transaction, this.#q.insertRowIfMissing, row);
+				const inserted = this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1;
+				if (!inserted) throw new SessionWriteConflictError(path, null, await this.#lockSize(transaction, path));
+			} else if (check.size !== undefined || expectedAncestors?.length) {
+				const actual = await this.#lockSize(transaction, check.path);
+				if (check.size !== undefined && actual !== check.size) {
+					throw new SessionWriteConflictError(check.path, check.size, actual);
+				}
+			}
 		}
-		// The size check reads `byte_len` under the row lock rather than
-		// trusting a conditional UPDATE's row count, which MySQL reports
-		// as 0 for a matched row whose values did not change.
-		if (expectedSize !== undefined) {
-			const actualSize = await this.#lockSize(transaction, path);
-			if (actualSize !== expectedSize) throw new SessionWriteConflictError(path, expectedSize, actualSize);
+		for (const check of checks) {
+			if (check.fingerprint && typeof check.size === "number") {
+				await this.#assertLockedBody(transaction, check.path, check.size, check.fingerprint);
+			}
 		}
-		await run(transaction, this.#q.upsertRow, row);
+		// The caller's own session, checked after the locks and with the body reads: another writer may have put
+		// another session's journal at the path, of the length this write expects.
+		if (typeof expectedSize === "number") await this.#checkSameSession(transaction, path, sessionId, expectedSize);
+		if (expectedSize !== null) await run(transaction, this.#q.upsertRow, row);
+	}
+
+	async #assertLockedBody(
+		transaction: SqlSessionStorageTransaction,
+		path: string,
+		expectedSize: number,
+		expectedBody: SessionBodyFingerprint,
+	): Promise<void> {
+		const rows = (await run(transaction, this.#q.readFull, { path })) as ContentRow[];
+		const current = this.#fullReadFromRows(path, rows);
+		if (
+			!current ||
+			sessionBodyDigest(current.text) !== expectedBody.digest ||
+			current.title?.title !== expectedBody.title?.title ||
+			current.title?.source !== expectedBody.title?.source ||
+			current.title?.updatedAt !== expectedBody.title?.updatedAt
+		) {
+			throw new SessionWriteConflictError(path, expectedSize, expectedSize);
+		}
+	}
+
+	/**
+	 * Refuse ({@link SessionWriteConflictError}) a write of session
+	 * `sessionId` checked at `size` when the bytes `path` holds start with a
+	 * header naming another session ({@link storedHeaderNamesAnotherSession}):
+	 * another writer put another session's journal at the path, of that
+	 * length. The caller holds the session row's lock, which every writer of
+	 * the bytes takes first, so this statement, after it in the same
+	 * transaction, reads the committed head: PostgreSQL takes a snapshot per
+	 * statement; on MySQL it is a plain consistent read, not a locking one, so
+	 * at REPEATABLE READ it fixes the transaction's snapshot for every
+	 * consistent read after it, the update's own read-back among them. That
+	 * snapshot is taken under the row lock, so it holds the committed head
+	 * and the committed row alike. The header is read from the
+	 * bytes, not the id row, which is a hint and which no-ids mode lacks; a
+	 * header that cannot be read refuses nothing.
+	 *
+	 * The rule reads the whole header window, the first
+	 * {@link SESSION_HEADER_PREFIX_BYTES} of the `size` bytes the caller
+	 * checked under the lock, as every read of these rows does
+	 * ({@link tiledWindow}): a client that leaves out the session row or a part
+	 * that holds the header, answers a row short or past its bytes, or moves a
+	 * part, is refused by name, and the write with it, rather than let the
+	 * write replace a header it never saw.
+	 */
+	async #checkSameSession(
+		transaction: SqlSessionStorageTransaction,
+		path: string,
+		sessionId: string | undefined,
+		size: number,
+	): Promise<void> {
+		if (sessionId === undefined) return;
+		const rows = (await run(transaction, this.#q.readSlices, {
+			path,
+			prefix: SESSION_HEADER_PREFIX_BYTES,
+			suffix: 0,
+		})) as SliceRow[];
+		let session = false;
+		const pieces: Array<{ at: number; bytes: Uint8Array }> = [];
+		for (const row of rows) {
+			// With no suffix the statement reads no tail: its rows are the session row (kind 0) and the parts of the
+			// prefix (kind 1). Each row holds the bytes of the prefix its own count says it holds ({@link windowRowBytes}).
+			const kind = rowKind(row.kind, "readSlices.kind", 1);
+			if (kind === 0 && session) columnRefused(CLIENT_ROWS_OVERLAP, "readSlices.kind");
+			if (kind === 0) session = true;
+			pieces.push({
+				at: kind === 0 ? 0 : rowCount(row.start_offset, "readSlices.start_offset"),
+				bytes:
+					windowRowBytes(row.head, rowCount(row.head_want, "readSlices.head"), "readSlices.head") ?? EMPTY_BYTES,
+			});
+		}
+		const prefix = tiledWindow(pieces, 0, Math.min(SESSION_HEADER_PREFIX_BYTES, size), "readSlices.head");
+		const found = storedHeaderNamesAnotherSession(utf8DecoderKeepingBom.decode(prefix), sessionId);
+		if (found !== undefined) throw new SessionWriteConflictError(path, size, size, found);
 	}
 
 	/**
@@ -11509,19 +11645,32 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/**
 	 * Rejects with `ENOENT`, writing nothing, when the table holds no row at
 	 * `path` as the update runs; on MySQL also when the update changes no row
-	 * and the row read after it does not hold every value the update set. A
-	 * spend summary valid for the row before the update is valid after it,
-	 * judged by the row's size and time from before the update as the update
-	 * proved them. On PostgreSQL the update answers them itself
-	 * ({@link SpendQueries.updateTitleReturning}). On SQLite they are read as
-	 * the transaction's first statement, and on MySQL before the transaction
-	 * (so that no consistent read fixes its REPEATABLE READ snapshot before the
-	 * update, see the read after it); the update then runs only while the row
-	 * still holds them ({@link SpendQueries.updateTitleIf}), and unconditionally
-	 * when it does not, carrying no summary. A summary bound to them takes the
-	 * new time ({@link #carrySpend}).
+	 * and the row read after it does not hold every value the update set. With
+	 * `expectedSize`, a store that claims sessions first checks the row's size
+	 * under its lock, as an append does ({@link #checkAppendSize}), and that
+	 * the bytes name no other session than `sessionId`
+	 * ({@link #checkSameSession}), and rejects with
+	 * {@link SessionWriteConflictError}, writing nothing, when another writer
+	 * changed the session since the title was decided, or put another session
+	 * at the path. A spend summary valid for the row before the update is
+	 * valid after it, judged by the row's size and time from before the update
+	 * as the update proved them. On PostgreSQL the update answers them itself
+	 * ({@link SpendQueries.updateTitleReturning}). On SQLite they are read in
+	 * the transaction, before the update, and on MySQL before the transaction
+	 * (so that no consistent read of this method's own fixes its REPEATABLE
+	 * READ snapshot before the update, see the read after it); the update then
+	 * runs only while the row still holds them
+	 * ({@link SpendQueries.updateTitleIf}), and unconditionally when it does
+	 * not, carrying no summary. A summary bound to them takes the new time
+	 * ({@link #carrySpend}).
 	 */
-	async updateSessionTitle(path: string, title: SessionTitleUpdate, mtimeMs: number): Promise<void> {
+	async updateSessionTitle(
+		path: string,
+		title: SessionTitleUpdate,
+		mtimeMs: number,
+		expectedSize?: number,
+		sessionId?: string,
+	): Promise<void> {
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
 		const values = {
@@ -11536,6 +11685,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const before =
 			this.#spend && this.#adapter === "mysql" ? await this.#read("updateSessionTitle", stateIn) : undefined;
 		await this.#fencedTransaction("updateSessionTitle", fences, async transaction => {
+			await this.#checkAppendSize(transaction, path, expectedSize, sessionId);
 			const updated = (result: SqlSessionStorageResult): boolean =>
 				this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1;
 			const returning = this.#spend ? this.#q.spend.updateTitleReturning : undefined;
@@ -11562,9 +11712,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				// MySQL reports `affectedRows: 0` both for no row and for a matched row the update left as it was (the
 				// same title, source, time and `mtime_ms`), so only a read tells them apart. A row the read finds may be
 				// one another client created after the update matched none (no gap lock holds that insert back at READ
-				// COMMITTED): only a row that holds every value the update set counts as stored. The fences read with
-				// locks, so at REPEATABLE READ this read is the transaction's first consistent read, taken after the
-				// update: it sees the row the update matched as committed, and the check holds at either level.
+				// COMMITTED): only a row that holds every value the update set counts as stored. At REPEATABLE READ this
+				// is a consistent read of the transaction's snapshot, which is not always fixed here: a checked update's
+				// header read (`#checkSameSession`) is a plain read before the update, and fixes it first. Either way the
+				// snapshot is taken while this transaction holds the session row's lock (the size read and the update
+				// both lock it), which every writer of the row takes first, so no other writer changed the row between
+				// that snapshot and this read; it is the row the update matched, as committed, and the check holds at
+				// either level.
 				const [row] =
 					this.#adapter === "mysql" ? ((await run(transaction, this.#q.titleRow, { path })) as TitleRow[]) : [];
 				const stored =
@@ -12599,16 +12753,22 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * write (another writer that claims nothing, such as an older omp, changed
 	 * or replaced the file), so `SessionManager` can read the file back and
 	 * keep that writer's entries, or move off, instead of mixing this
-	 * session's lines into whatever the file now holds.
+	 * session's lines into whatever the file now holds; and to set a title it
+	 * decided from bytes another writer has changed since, or that name
+	 * another session than `sessionId` ({@link #checkSameSession}; appends
+	 * pass none). The size is read under the row's lock, held to the end of
+	 * the transaction.
 	 */
 	async #checkAppendSize(
 		transaction: SqlSessionStorageTransaction,
 		path: string,
 		expectedSize: number | undefined,
+		sessionId?: string,
 	): Promise<void> {
 		if (expectedSize === undefined || !this.#gate) return;
 		const actualSize = await this.#lockSize(transaction, path);
 		if ((actualSize ?? 0) !== expectedSize) throw new SessionWriteConflictError(path, expectedSize, actualSize);
+		await this.#checkSameSession(transaction, path, sessionId, expectedSize);
 	}
 
 	async truncate(path: string, mtimeMs: number): Promise<void> {

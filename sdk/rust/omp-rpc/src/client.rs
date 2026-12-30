@@ -33,8 +33,9 @@ use serde_json::{Map, Value};
 use crate::{
 	deep::{self, SERDE_JSON_MAX_DEPTH, drop_deep, drop_deep_tree_data, nests_deeper_than},
 	entry_patches::{
-		RecordParents, apply_entry_patches, entries_past_records, is_entry_patch_data,
-		is_entry_patch_record, patch_entry_id, relink, tree_past_records,
+		RecordParents, apply_session_records, entries_past_records, entry_accepts_patch,
+		is_replayed_record, patch_entry_id, relink, replayed_patches_of, set_patched_fields,
+		tree_past_records,
 	},
 	frame::{FrameDecoder, MAX_FRAME_BYTES, MAX_REASSEMBLED_BYTES},
 	host_tool::{HostTool, HostToolContext, text_payload},
@@ -784,17 +785,35 @@ impl Drop for Collector<'_> {
 }
 
 /// A `get_subagent_messages` reply as [`Client::get_subagent_messages`]
-/// returns it: `entry_patch` records applied within the reply and not listed.
+/// returns it: `entry_patch` and `tool_result_prune` records applied within
+/// the reply in journal order, and the `entry_patch` records not listed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubagentTranscriptRead {
-	/// The reply. `entries` lists no record; an entry whose parent is a record
-	/// takes the record's parent. `messages` are the messages of `entries`.
-	pub reply:         SubagentMessages,
-	/// The patches of this reply's records that name an entry not in this
-	/// reply (one an earlier call returned), in file order, as
-	/// [`entry_patches_of`](crate::entry_patches::entry_patches_of) gives them:
-	/// `{ "entryId", "entry"?, "message"? }`.
-	pub entry_patches: Vec<Map<String, Value>>,
+	/// The reply. `entries` lists no patch record. A child of a patch record
+	/// takes the record's parent. `messages` includes the server's withheld
+	/// placeholders.
+	pub reply:                SubagentMessages,
+	/// The patches of this reply's `entry_patch` and `tool_result_prune`
+	/// records that name an entry not in this reply (one an earlier call
+	/// returned, or one no reply returned yet), in file order, as
+	/// [`replayed_patches_of`](crate::entry_patches::replayed_patches_of)
+	/// gives them: `{ "entryId", "entry"?, "message"? }`, a prune as the patch
+	/// that blanks the result. A caller applies each to the last entry it
+	/// holds with its `entryId`.
+	pub entry_patches:        Vec<Map<String, Value>>,
+	/// Entries an earlier call returned, as they hold their values from
+	/// before the records again, because an entry of this reply has their id
+	/// and takes those records: of the entries that share an id, the records
+	/// name the last in the file. A caller puts each in place of the last
+	/// entry it holds with its id, before it adds this reply's entries, and
+	/// decodes its `message` again.
+	pub restored_entries:     Vec<Map<String, Value>>,
+	/// Ids of entries an earlier call returned that still hold fields of
+	/// records an entry of this reply with their id now takes, because the
+	/// client could not set them back (it does not hold their values from
+	/// before the records) and reading again from byte 0 would come back to
+	/// this reply. Empty unless such an entry exists.
+	pub unrestored_entry_ids: Vec<String>,
 }
 
 /// Takes the array at `key` of `object` when every item is an object.
@@ -817,34 +836,210 @@ fn take_objects(object: &mut Map<String, Value>, key: &str) -> Option<Vec<Map<St
 	)
 }
 
-/// The message of `entry`, a `message` entry.
-fn message_of(entry: &Map<String, Value>) -> Option<&Value> {
-	if entry.get("type").and_then(Value::as_str) != Some("message") {
-		return None;
+/// `customType` of the placeholder a projected reply shows for a withheld
+/// entry.
+const WITHHELD_ENTRY_CUSTOM_TYPE: &str = "withheld_entry";
+
+/// The messages of `entries`: the message of each `message` entry and, for
+/// each withheld entry placeholder, the next withheld placeholder of
+/// `projected`, the server's `messages`.
+fn messages_of(entries: &[Map<String, Value>], projected: &[Value]) -> Vec<Value> {
+	let mut withheld = projected.iter().filter(|message| {
+		message.get("role").and_then(Value::as_str) == Some("custom")
+			&& message.get("customType").and_then(Value::as_str) == Some(WITHHELD_ENTRY_CUSTOM_TYPE)
+	});
+	let mut messages = Vec::new();
+	for entry in entries {
+		match entry.get("type").and_then(Value::as_str) {
+			Some("message") => {
+				if let Some(message) = entry.get("message") {
+					messages.push(message.clone());
+				}
+			},
+			Some("custom_message")
+				if entry.get("customType").and_then(Value::as_str)
+					== Some(WITHHELD_ENTRY_CUSTOM_TYPE) =>
+			{
+				if let Some(placeholder) = withheld.next() {
+					messages.push(placeholder.clone());
+				}
+			},
+			_ => {},
+		}
 	}
-	entry.get("message")
+	messages
+}
+
+/// What [`Client::get_subagent_messages`] read of one transcript since its
+/// last read from the start.
+#[derive(Default)]
+struct SubagentRead {
+	/// Each `entry_patch` record it hid, with its parent past records.
+	parents:  RecordParents,
+	/// The patches of every `entry_patch` and `tool_result_prune` record it
+	/// read, by the id they name, in file order.
+	records:  HashMap<String, Vec<Map<String, Value>>>,
+	/// The id of each entry a reply returned. For the last entry with the id,
+	/// a copy of it as the server sent it, when it took the fields of records
+	/// an earlier reply held for it and no record of its own reply named it
+	/// (the server set none): the entry as a read of the whole transcript
+	/// gives it once a later entry with its id takes the records. `None` when
+	/// the client cannot set it back (the server set the fields of a record
+	/// on it, or no record named it before it arrived, so a later record
+	/// reached it through the caller).
+	returned: HashMap<String, Option<Map<String, Value>>>,
+}
+
+/// What [`Client::get_subagent_messages`] read of each subagent transcript.
+#[derive(Default)]
+struct SubagentReads {
+	/// By session file, since its last read from the start.
+	reads:          HashMap<String, SubagentRead>,
+	/// By session file, the `nextByte` of the reply that made
+	/// [`Client::get_subagent_messages`] read the transcript again from byte
+	/// 0 because it could not set back an earlier entry. A reply that starts
+	/// before it lies in bytes that read covered: reading again would come
+	/// back to the same reply.
+	reread_through: HashMap<String, i64>,
+}
+
+/// What [`SubagentReads::take`] made of one reply, beside its entries.
+#[derive(Default)]
+struct SubagentWindow {
+	entry_patches:        Vec<Map<String, Value>>,
+	restored_entries:     Vec<Map<String, Value>>,
+	unrestored_entry_ids: Vec<String>,
+}
+
+impl SubagentReads {
+	/// Applies to the entries of `object`, a `get_subagent_messages` reply,
+	/// the records earlier replies of its session file read that name them,
+	/// sets back the earlier entries those records leave, and keeps this
+	/// reply's records and entries for the replies after it. `object` then
+	/// holds the entries past their `entry_patch` records, and their messages.
+	fn take(&mut self, object: &mut Map<String, Value>) -> SubagentWindow {
+		let mut window = SubagentWindow::default();
+		let Some(mut entries) = take_objects(object, "entries") else {
+			return window;
+		};
+		let from_start = object.get("fromByte").and_then(Value::as_i64) == Some(0)
+			|| object.get("reset").and_then(Value::as_bool) == Some(true);
+		let file = object
+			.get("sessionFile")
+			.and_then(Value::as_str)
+			.unwrap_or_default()
+			.to_owned();
+		if from_start {
+			self.reads.remove(&file);
+		}
+		let state = self.reads.entry(file).or_default();
+		// Of two entries of this reply with one id, the later is the one a
+		// record names.
+		let mut targets: HashMap<String, usize> = HashMap::new();
+		let mut order: Vec<String> = Vec::new();
+		for (index, entry) in entries.iter().enumerate() {
+			if entry.get("type").and_then(Value::as_str) == Some("session") {
+				continue;
+			}
+			if let Some(id) = entry.get("id").and_then(Value::as_str) {
+				if targets.insert(id.to_owned(), index).is_none() {
+					order.push(id.to_owned());
+				}
+			}
+		}
+		let own: Vec<Map<String, Value>> = entries
+			.iter()
+			.filter(|entry| is_replayed_record(entry))
+			.flat_map(|entry| replayed_patches_of(entry).into_iter().flatten())
+			.map(|patch| patch.into_owned())
+			.collect();
+		let named: HashSet<&str> = own.iter().map(|patch| patch_entry_id(patch)).collect();
+		let mut sent: HashMap<String, Map<String, Value>> = HashMap::new();
+		for id in &order {
+			let Some(earlier) = state.records.get(id) else {
+				continue;
+			};
+			if let Some(returned) = state.returned.get(id) {
+				// The records of earlier replies name this entry now, not the
+				// one an earlier call returned.
+				match returned {
+					Some(copy) => window.restored_entries.push(copy.clone()),
+					None => window.unrestored_entry_ids.push(id.clone()),
+				}
+			}
+			let target = &mut entries[targets[id]];
+			if !named.contains(id.as_str()) {
+				sent.insert(id.clone(), target.clone());
+			}
+			for patch in earlier {
+				if entry_accepts_patch(target, patch) {
+					set_patched_fields(target, patch);
+				}
+			}
+		}
+		// This reply's own records lie after those: they set their fields
+		// again over them.
+		apply_session_records(&mut entries, |_| {});
+		for patch in own {
+			let id = patch_entry_id(&patch).to_owned();
+			if !targets.contains_key(&id) {
+				window.entry_patches.push(patch.clone());
+			}
+			state.records.entry(id).or_default().push(patch);
+		}
+		let mut parents_of: HashMap<String, Option<Value>> = HashMap::new();
+		let entries = entries_past_records(entries, &mut state.parents);
+		for entry in &entries {
+			if entry.get("type").and_then(Value::as_str) == Some("session") {
+				continue;
+			}
+			if let Some(id) = entry.get("id").and_then(Value::as_str) {
+				parents_of.insert(id.to_owned(), entry.get("parentId").cloned());
+			}
+		}
+		for id in order {
+			let copy = sent.remove(&id).map(|mut copy| {
+				match parents_of.get(&id).cloned().flatten() {
+					Some(parent) => copy.insert("parentId".to_owned(), parent),
+					None => copy.remove("parentId"),
+				};
+				copy
+			});
+			state.returned.insert(id, copy);
+		}
+		let projected = match object.get("messages") {
+			Some(Value::Array(messages)) => messages.as_slice(),
+			_ => &[],
+		};
+		let messages = messages_of(&entries, projected);
+		object.insert("messages".to_owned(), Value::Array(messages));
+		object.insert(
+			"entries".to_owned(),
+			Value::Array(entries.into_iter().map(Value::Object).collect()),
+		);
+		window
+	}
 }
 
 /// A connected `omp --mode rpc` server.
 pub struct Client {
-	shared:                  Arc<Shared>,
+	shared:               Arc<Shared>,
 	/// The spawned server; its process group is torn down on close.
-	child:                   Option<Child>,
-	reader:                  Option<JoinHandle<()>>,
-	next_id:                 AtomicU64,
-	ready:                   ReadyEvent,
-	protocol_version:        u32,
-	default_timeout:         Duration,
+	child:                Option<Child>,
+	reader:               Option<JoinHandle<()>>,
+	next_id:              AtomicU64,
+	ready:                ReadyEvent,
+	protocol_version:     u32,
+	default_timeout:      Duration,
 	/// Serializes each host tool / URI replacement with its registration
 	/// round trip, so the server and the dispatch registry agree.
-	registration:            Mutex<()>,
+	registration:         Mutex<()>,
 	/// Each `entry_patch` record [`Client::get_entries`] read since its last
 	/// read of the whole history, with its parent past records.
-	entry_record_parents:    Mutex<RecordParents>,
-	/// By session file, each `entry_patch` record
-	/// [`Client::get_subagent_messages`] hid since its last read of that
-	/// transcript from the start, with its parent past records.
-	subagent_record_parents: Mutex<HashMap<String, RecordParents>>,
+	entry_record_parents: Mutex<RecordParents>,
+	/// What [`Client::get_subagent_messages`] read of each subagent
+	/// transcript.
+	subagent_reads:       Mutex<SubagentReads>,
 }
 
 /// Builds the command frame `{"id", "type", ...params}`.
@@ -953,7 +1148,7 @@ impl Client {
 			default_timeout: options.default_timeout,
 			registration: Mutex::new(()),
 			entry_record_parents: Mutex::default(),
-			subagent_record_parents: Mutex::default(),
+			subagent_reads: Mutex::default(),
 		};
 		// From here on an early return drops `client`, which tears everything down.
 		client.ready = match ready_rx.recv_timeout(options.ready_timeout) {
@@ -1272,19 +1467,47 @@ impl Client {
 	/// `get_subagent_messages`: the entries of a subagent transcript from
 	/// `from_byte` (pass the last reply's `next_byte`).
 	///
-	/// The server reads the transcript file in windows. The `entry_patch`
-	/// records of this reply apply to its entries, as the server applies them,
-	/// and are not listed; an entry whose parent is a record takes the
-	/// record's parent, also for a record an earlier call returned from the
-	/// same session file since its last read from the start (`fromByte` 0, or
-	/// `reset`). For that the client keeps the id and parent of each record it
-	/// hid, per session file, and no entry. A patch that names an entry not in
-	/// this reply, one an earlier call returned, is listed in `entry_patches`,
-	/// in file order: a caller that holds the entries of earlier calls applies
-	/// each patch, in order, to the entry with its `entryId` when
+	/// The server reads the transcript file in windows. The `entry_patch` and
+	/// `tool_result_prune` records of this reply apply to its entries in
+	/// journal order, as the server applies them (a prune after a patch
+	/// leaves the prune notice, a patch after a prune its fields), with
+	/// [`apply_session_records`](crate::entry_patches::apply_session_records),
+	/// and the `entry_patch` records are not listed; an entry whose parent is
+	/// a record takes the record's parent, also for a record an earlier call
+	/// returned from the same session file since its last read from the start
+	/// (`fromByte` 0, or `reset`). For that the client keeps the id and parent
+	/// of each record it hid, per session file. `messages` are the messages of
+	/// `entries`, with the server's withheld placeholders. A patch or prune
+	/// that names an entry not in this reply is listed in `entry_patches`, in
+	/// file order, a prune as the patch that blanks the result: a caller that
+	/// holds the entries of earlier calls applies each patch, in order, to the
+	/// last entry it holds with its `entryId` when
 	/// [`entry_accepts_patch`](crate::entry_patches::entry_accepts_patch) holds,
 	/// with [`set_patched_fields`](crate::entry_patches::set_patched_fields),
 	/// and decodes that entry's `message` again.
+	///
+	/// The client keeps, per session file, the patches of every record it read
+	/// since its last read from the start, by the id they name, so the entries
+	/// come out as a read of the transcript up to `next_byte` gives them: of
+	/// the entries that share an id, the records name the last in the file. A
+	/// record can lie before the entry it names, and a window read can end
+	/// between them: its patches are listed too, and set on that entry, before
+	/// the records of the entry's own reply, when a reply returns it. When a
+	/// reply returns an entry with the id of an entry an earlier call returned
+	/// and records named that id before, the client sets those records' fields
+	/// on the new entry, and lists the earlier entry, with its values from
+	/// before the records, in `restored_entries`. It can do that only for an
+	/// earlier entry whose records it set itself, records read in an earlier
+	/// reply than the entry. Otherwise (the server set them, or the caller did
+	/// from `entry_patches`) it reads the transcript again from byte 0 and
+	/// returns that read with `reset`, so the caller drops what it read
+	/// before; a server window holds every entry and record it read with their
+	/// effects. When the read again would come back to this reply (the earlier
+	/// entry and a record lie in one server window and the later entry in a
+	/// later one, in a transcript longer than one window), it does not read
+	/// again and lists the earlier entry's id in `unrestored_entry_ids`. A
+	/// patch whose target never arrives stays listed. A read from the start
+	/// (`fromByte` 0, or `reset`) drops what the client kept for the file.
 	///
 	/// [`call`](Self::call) with a [`GetSubagentMessagesCommand`] returns the
 	/// reply as the server sent it.
@@ -1293,61 +1516,58 @@ impl Client {
 		command: &GetSubagentMessagesCommand,
 	) -> Result<SubagentTranscriptRead, Error> {
 		let mut data = self.command_data(command)?;
-		let mut entry_patches = Vec::new();
-		if let Some(Value::Object(object)) = &mut data
-			&& let Some(mut entries) = take_objects(object, "entries")
-		{
-			apply_entry_patches(&mut entries, |_| {});
-			let ids: HashSet<String> = entries
-				.iter()
-				.filter(|entry| entry.get("type").and_then(Value::as_str) != Some("session"))
-				.filter_map(|entry| entry.get("id").and_then(Value::as_str))
-				.map(str::to_owned)
-				.collect();
-			for entry in &mut entries {
-				if !is_entry_patch_record(entry) || !entry.get("data").is_some_and(is_entry_patch_data)
-				{
-					continue;
-				}
-				// The record is not listed: its patches move out of it.
-				if let Some(Value::Array(patches)) = entry
-					.get_mut("data")
-					.and_then(|data| data.get_mut("patches"))
-				{
-					for patch in std::mem::take(patches) {
-						if let Value::Object(patch) = patch
-							&& !ids.contains(patch_entry_id(&patch))
-						{
-							entry_patches.push(patch);
-						}
-					}
-				}
-			}
-			let from_start = object.get("fromByte").and_then(Value::as_i64) == Some(0)
-				|| object.get("reset").and_then(Value::as_bool) == Some(true);
+		let mut window = SubagentWindow::default();
+		if let Some(Value::Object(object)) = &mut data {
+			let mut reads = self
+				.subagent_reads
+				.lock()
+				.unwrap_or_else(PoisonError::into_inner);
 			let file = object
 				.get("sessionFile")
 				.and_then(Value::as_str)
-				.unwrap_or_default();
-			let mut transcripts = self
-				.subagent_record_parents
-				.lock()
-				.unwrap_or_else(PoisonError::into_inner);
-			if from_start {
-				transcripts.remove(file);
+				.unwrap_or_default()
+				.to_owned();
+			if object.get("reset").and_then(Value::as_bool) == Some(true) {
+				// The server read the transcript again from its start: offsets
+				// of earlier reads no longer apply.
+				reads.reread_through.remove(&file);
 			}
-			let parents = transcripts.entry(file.to_owned()).or_default();
-			let entries = entries_past_records(entries, parents);
-			drop(transcripts);
-			let messages = entries.iter().filter_map(message_of).cloned().collect();
-			object.insert("messages".to_owned(), Value::Array(messages));
-			object.insert(
-				"entries".to_owned(),
-				Value::Array(entries.into_iter().map(Value::Object).collect()),
-			);
+			window = reads.take(object);
+			let from_byte = object
+				.get("fromByte")
+				.and_then(Value::as_i64)
+				.unwrap_or_default();
+			let through = reads.reread_through.get(&file).copied().unwrap_or_default();
+			if !window.unrestored_entry_ids.is_empty() && from_byte >= through {
+				let next_byte = object
+					.get("nextByte")
+					.and_then(Value::as_i64)
+					.unwrap_or_default();
+				reads.reread_through.insert(file.clone(), next_byte);
+				drop(reads);
+				let mut again = self.command_data(&GetSubagentMessagesCommand {
+					session_file: Some(file),
+					from_byte: Some(0),
+					..GetSubagentMessagesCommand::default()
+				})?;
+				if let Some(Value::Object(object)) = &mut again {
+					object.insert("reset".to_owned(), Value::Bool(true));
+					window = self
+						.subagent_reads
+						.lock()
+						.unwrap_or_else(PoisonError::into_inner)
+						.take(object);
+				}
+				data = again;
+			}
 		}
 		let reply = GetSubagentMessagesCommand::decode(data)?;
-		Ok(SubagentTranscriptRead { reply, entry_patches })
+		Ok(SubagentTranscriptRead {
+			reply,
+			entry_patches: window.entry_patches,
+			restored_entries: window.restored_entries,
+			unrestored_entry_ids: window.unrestored_entry_ids,
+		})
 	}
 
 	/// Closes the client and tears the server down: cancels host work, closes

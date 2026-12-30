@@ -54,7 +54,7 @@ async function openViewer(sessionFile: string, observed: ObservableSession[]): P
 		status: "parked",
 	});
 	const ui = { requestRender: () => {}, requestComponentRender: () => {} } as unknown as TUI;
-	const reads = vi.spyOn(agentTranscriptSource, "readFrom");
+	const reads = vi.spyOn(agentTranscriptSource, "readProjectedFrom");
 	const viewer = new AgentTranscriptViewer({
 		transcript: agentTranscriptSource,
 		agentId: SESSION_ID,
@@ -68,8 +68,13 @@ async function openViewer(sessionFile: string, observed: ObservableSession[]): P
 		onClose: () => {},
 		onHubClose: () => {},
 	});
-	await reads.mock.results[0]?.value;
-	reads.mockRestore();
+	try {
+		const firstRead = reads.mock.results[0];
+		if (!firstRead || firstRead.type !== "return") throw new Error("UNKNOWN: no projected transcript read");
+		await firstRead.value;
+	} finally {
+		reads.mockRestore();
+	}
 	return viewer;
 }
 

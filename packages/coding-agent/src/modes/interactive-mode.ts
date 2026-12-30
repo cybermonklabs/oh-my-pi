@@ -2958,7 +2958,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		// refresh) gets the terminal title + accent updates from here. Registered
 		// before initHooksAndCustomTools/#reconcileModeFromSession/#enterPlanMode —
 		// all of which can reach setSessionName during init.
+		const updateWithheldStatus = () => {
+			const count = this.sessionManager.listWithheldEntries().length;
+			this.statusLine.setHookStatus("withheld-entries", count === 0 ? undefined : `${count} withheld · /withheld`);
+			this.ui.requestRender();
+		};
+		updateWithheldStatus();
 		this.#eventBusUnsubscribers.push(
+			this.sessionManager.onWithheldChange(updateWithheldStatus),
 			this.sessionManager.onPersistenceError(error => {
 				// A transcript a transition left lacks what it could not write: nothing retries it, and this session saves.
 				if (error instanceof LeftTranscriptWriteError) {
@@ -2987,6 +2994,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.session.registerSessionChangeCallback(() => {
 				reportTernSession();
 				void this.#syncSessionPinned();
+				updateWithheldStatus();
 			}),
 		);
 		this.#syncEditorMaxHeight();

@@ -9,6 +9,8 @@ import {
 	byteLimit,
 	byteOffset,
 	byteWindow,
+	type SessionAncestorCondition,
+	type SessionBodyFingerprint,
 	SessionLeaseLostError,
 	sessionLeaseId,
 	sessionLeaseRoot,
@@ -20,10 +22,12 @@ import {
 	type SessionStorageWriter,
 	type SessionStorageWriteOptions,
 	type SessionStoreWaitsSaid,
+	type SessionTitleWriteOptions,
 	type WriteTextAtomicOptions,
 } from "./session-storage";
 import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
 import { assertStoredSessionRange } from "./session-entry-ranges";
+import { observeSessionRead } from "./session-reader-census";
 import type { SessionSpend } from "./session-spend";
 import { eexist, enoent, SessionIndexScopeError } from "./session-storage-errors";
 import {
@@ -332,13 +336,19 @@ export interface SessionStorageBackend {
 		headBytes: number,
 		byRevision?: boolean,
 	): Promise<(SessionStoredCover & { readonly mtimeMs: number }) | null>;
+	/** Whether {@link writeFull} checks the destination and ancestor bodies inside its write fence. */
+	readonly comparesSessionBody?: boolean;
 	/**
 	 * Replace content, atomically rejecting when the shared backend's current
 	 * UTF-8 byte length differs from `expectedSize`. With `spend`, the writer's
 	 * spend summary over that content (`spend.size` its byte length), kept
 	 * beside the bytes in the same transaction or script, bound to this write
 	 * (see {@link readSpend}); without one, no summary the path held reads as
-	 * valid after the write.
+	 * valid after the write. With a numeric `expectedSize`, a backend that
+	 * checks `sessionId` (SQL storage that claims sessions) also rejects when
+	 * the stored bytes start with a header naming another session: the caller
+	 * writes its own session, not whatever took the path. A caller that
+	 * replaces a path with another session's content passes none.
 	 */
 	writeFull(
 		path: string,
@@ -347,6 +357,9 @@ export interface SessionStorageBackend {
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
 		spend?: SessionSpend,
+		expectedBody?: SessionBodyFingerprint,
+		expectedAncestors?: readonly SessionAncestorCondition[],
+		sessionId?: string,
 	): Promise<void>;
 	/**
 	 * {@link writeFull} of the UTF-8 bytes `chunks` yields, `byteLength` in all,
@@ -367,6 +380,7 @@ export interface SessionStorageBackend {
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
 		spend?: SessionSpend,
+		sessionId?: string,
 	): Promise<void>;
 	/**
 	 * Append `line`. `expectedSize` is the size this store's index held for
@@ -400,8 +414,18 @@ export interface SessionStorageBackend {
 	/**
 	 * Set the session's title metadata and time; its stored bytes and size stay as they are. Rejects with
 	 * `ENOENT`, writing nothing, when the store holds no session at `path`. A spend summary valid before stays valid.
+	 * `expectedSize`, set, is the size of the session the title was decided from, which a backend that guards appends
+	 * (SQL storage that claims sessions) checks the stored size against in the update's own transaction, with
+	 * `sessionId` the session's header names, rejecting with `SessionWriteConflictError` and writing nothing when
+	 * another writer changed the session since or put another session at the path; others ignore both.
 	 */
-	updateSessionTitle(path: string, title: SessionTitleUpdate, mtimeMs: number): Promise<void>;
+	updateSessionTitle(
+		path: string,
+		title: SessionTitleUpdate,
+		mtimeMs: number,
+		expectedSize?: number,
+		sessionId?: string,
+	): Promise<void>;
 	truncate(path: string, mtimeMs: number): Promise<void>;
 	/**
 	 * The spend summaries of `paths` ({@link SessionStorage.readSpend}): for each path the store holds, the cost of
@@ -491,10 +515,12 @@ interface EnqueueOptions {
 	trackDrain: boolean;
 	/**
 	 * Chain on the uncaught per-path pending op so an op queued behind a
-	 * failed one fail-fasts instead of running. Only positional publishes
-	 * with no backend CAS token (backend.append) opt in: absolute publishes
-	 * carry their own backend validation and run to converge (e.g. a
-	 * superseding title update over a failed one).
+	 * failed one fail-fasts instead of running. Positional publishes with no
+	 * backend CAS token (backend.append) opt in, and so does a title update
+	 * checked against the size the ops before it leave: a failed one would
+	 * leave another size. Absolute publishes carry their own backend
+	 * validation and run to converge (e.g. a superseding title update over a
+	 * failed one).
 	 */
 	abortOnPredecessorFailure?: boolean;
 	/**
@@ -1003,6 +1029,7 @@ function chunkReads(
 		maxBytes?: number,
 	): AsyncIterable<SessionStorageChunk>;
 	function reads(path: string, fromByte = 0, view?: "stored", maxBytes?: number): AsyncIterable<SessionStorageChunk> {
+		observeSessionRead("readChunks", path);
 		return view === "stored" ? stored(path, fromByte, maxBytes) : titled(path, fromByte);
 	}
 	return reads;
@@ -1024,6 +1051,7 @@ function refreshingTextReads(
 	function reads(path: string): Promise<string>;
 	function reads(path: string, view: "stored"): Promise<SessionStorageFullRead>;
 	async function reads(path: string, view?: "stored"): Promise<string | SessionStorageFullRead> {
+		observeSessionRead("readTextRefreshing", path);
 		const read = await stored(path);
 		if (view === "stored") return read;
 		return read.title ? overlayTitleSlotContent(read.text, read.title) : read.text;
@@ -1042,6 +1070,7 @@ function refreshingCappedTextReads(
 		maxBytes: number,
 		view?: "stored",
 	): Promise<string | SessionStorageFullRead | undefined> {
+		observeSessionRead("readTextRefreshingCapped", path);
 		const read = await stored(path, maxBytes);
 		if (view === "stored" || read === undefined) return read;
 		return read.title ? overlayTitleSlotContent(read.text, read.title) : read.text;
@@ -1059,6 +1088,7 @@ function refreshingChunkReads(
 	function reads(path: string): AsyncIterable<Uint8Array>;
 	function reads(path: string, view: "stored"): AsyncIterable<SessionStorageChunk>;
 	function reads(path: string, view?: "stored"): AsyncIterable<SessionStorageChunk> {
+		observeSessionRead("readChunksRefreshing", path);
 		return view === "stored" ? stored(path) : titledChunks(stored(path), 0);
 	}
 	return reads;
@@ -1166,6 +1196,9 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * caller tracking a durable byte size must wait for {@link drain}.
 	 */
 	readonly defersSyncPublish = true;
+	get comparesSessionBody(): boolean {
+		return this.#backend.comparesSessionBody === true;
+	}
 	/**
 	 * The bytes from byte `fromByte`, read from the backend in chunks. Set only
 	 * when the backend has its own {@link SessionStorageBackend.readChunks}, so a
@@ -1331,6 +1364,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		}
 		if (backend.readRange) {
 			this.readBytesRange = async (path, start, bytes) => {
+				observeSessionRead("readBytesRange", path);
 				assertStoredSessionRange(start, bytes);
 				await this.#prepareChunkRead(path);
 				const read = await backend.readRange!(path, start, bytes);
@@ -2146,7 +2180,13 @@ export class IndexedSessionStorage implements SessionStorage {
 	writeTextSync(path: string, content: string, options?: SessionStorageWriteOptions): void {
 		this.#requireLoaded(path);
 		this.#assertExpectedSize(path, options?.expectedSize);
-		this.#queueFullWrite(path, this.#bodies.text(path, content), options?.expectedSize, options?.spendCost);
+		this.#queueFullWrite(
+			path,
+			this.#bodies.text(path, content),
+			options?.expectedSize,
+			options?.spendCost,
+			options?.sessionId,
+		);
 	}
 
 	/**
@@ -2160,7 +2200,13 @@ export class IndexedSessionStorage implements SessionStorage {
 	writeLinesSync(path: string, lines: Iterable<string>, options?: SessionStorageWriteOptions): void {
 		this.#requireLoaded(path);
 		this.#assertExpectedSize(path, options?.expectedSize);
-		this.#queueFullWrite(path, this.#bodies.linesSync(path, lines), options?.expectedSize, options?.spendCost);
+		this.#queueFullWrite(
+			path,
+			this.#bodies.linesSync(path, lines),
+			options?.expectedSize,
+			options?.spendCost,
+			options?.sessionId,
+		);
 	}
 
 	/** Install `body` in the index and queue its publish, tracked by {@link drain}. */
@@ -2169,14 +2215,17 @@ export class IndexedSessionStorage implements SessionStorage {
 		body: FullBody,
 		expectedSize: number | null | undefined,
 		spendCost: number | undefined,
+		sessionId: string | undefined,
 	): void {
 		const previous = this.#index.get(path);
 		const mtimeMs = this.#allocMtimeMs();
 		this.#setIndex(path, body.byteLength, mtimeMs);
 		this.#pushFrame(path, { mtimeMs, previous });
-		const write = this.#enqueuePath(path, () => body.publish(mtimeMs, expectedSize, undefined, spendCost), {
-			trackDrain: true,
-		});
+		const write = this.#enqueuePath(
+			path,
+			() => body.publish(mtimeMs, expectedSize, undefined, spendCost, sessionId),
+			{ trackDrain: true },
+		);
 		this.#trackFrame(path, mtimeMs, write);
 		if (body.release) void write.then(body.release, body.release);
 	}
@@ -2184,25 +2233,65 @@ export class IndexedSessionStorage implements SessionStorage {
 	/**
 	 * Set `path`'s title in the backend's metadata. The index takes only the
 	 * update's time: readers read the title with the bytes, from the backend.
+	 * With `options.expectedSize` the update is checked: the caller's size is
+	 * what this store holds for the path, every write it queued before the
+	 * call included, and the backend refuses the update when its stored size
+	 * is not that one, or its stored header names another session than
+	 * `options.sessionId`. When the store is open, the path loaded and no
+	 * asynchronous write of it waits for its turn, the index is checked and the
+	 * update queued in the same step, so no refresh and no later write of the
+	 * caller comes between them. A checked update queues behind the path's last
+	 * operation uncaught: a write of this store the backend refused (one that
+	 * met another writer's bytes, of whatever length) refuses it too.
 	 */
-	async updateSessionTitle(path: string, title: SessionTitleUpdate): Promise<void> {
+	async updateSessionTitle(
+		path: string,
+		title: SessionTitleUpdate,
+		options?: SessionTitleWriteOptions,
+	): Promise<void> {
+		const expectedSize = options?.expectedSize;
+		if (
+			expectedSize !== undefined &&
+			!this.#deferredOpen &&
+			this.#pathLoaded(path) &&
+			!this.#asyncWriteTail.has(path)
+		) {
+			await this.#queueTitleUpdate(path, title, options);
+			return;
+		}
 		await this.#inAsyncWriteOrder([path], async () => {
 			if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
-			const previous = this.#index.get(path);
-			if (!previous) throw enoent(path);
-			const mtimeMs = this.#allocMtimeMs();
-			this.#index.set(path, { ...previous, mtimeMs });
-			this.#pushFrame(path, { mtimeMs, previous });
-			const pending = this.#enqueuePath(path, () => this.#backend.updateSessionTitle(path, title, mtimeMs), {
-				trackDrain: false,
-			});
-			this.#trackFrame(path, mtimeMs, pending);
-			try {
-				await pending;
-			} catch (err) {
-				throw toError(err);
-			}
+			await this.#queueTitleUpdate(path, title, options);
 		});
+	}
+
+	/**
+	 * Queue the backend's update of `path`'s title, after checking the index against `options.expectedSize` when it
+	 * is set (synchronously, before the first await), and settle the index frame with it.
+	 */
+	async #queueTitleUpdate(
+		path: string,
+		title: SessionTitleUpdate,
+		options: SessionTitleWriteOptions | undefined,
+	): Promise<void> {
+		const expectedSize = options?.expectedSize;
+		const previous = this.#index.get(path);
+		if (!previous) throw enoent(path);
+		if (expectedSize !== undefined) this.#assertExpectedSize(path, expectedSize);
+		const mtimeMs = this.#allocMtimeMs();
+		this.#index.set(path, { ...previous, mtimeMs });
+		this.#pushFrame(path, { mtimeMs, previous });
+		const pending = this.#enqueuePath(
+			path,
+			() => this.#backend.updateSessionTitle(path, title, mtimeMs, expectedSize, options?.sessionId),
+			{ trackDrain: false, abortOnPredecessorFailure: expectedSize !== undefined },
+		);
+		this.#trackFrame(path, mtimeMs, pending);
+		try {
+			await pending;
+		} catch (err) {
+			throw toError(err);
+		}
 	}
 
 	statSync(path: string): SessionStorageStat {
@@ -2814,7 +2903,12 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	async writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
-		await this.#publishAtomic(path, options, () => this.#bodies.text(path, content));
+		if ((options?.expectedBody || options?.expectedAncestors?.length) && !this.comparesSessionBody) {
+			throw new Error("This session storage cannot compare bodies when publishing a replacement");
+		}
+		await this.#publishAtomic(path, options, () =>
+			this.#bodies.text(path, content, options?.expectedBody, options?.expectedAncestors),
+		);
 	}
 
 	/**
@@ -2826,13 +2920,19 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * the joined lines (see {@link FullBodies.lines}).
 	 */
 	async writeLinesAtomic(path: string, lines: Iterable<string>, options?: WriteTextAtomicOptions): Promise<void> {
+		if (options?.expectedBody || options?.expectedAncestors?.length) {
+			return this.writeTextAtomic(path, Array.from(lines).join(""), options);
+		}
 		await this.#publishAtomic(path, options, () => this.#bodies.lines(path, lines));
 	}
 
 	/**
 	 * Publish the body `prepare` makes once the guards pass, then settle the
 	 * optimistic index frame: a failed publish whose body the backend holds
-	 * anyway counts as landed. The write takes its place among the path's
+	 * anyway counts as landed, unless the store refused it as a conflict, it
+	 * must find the path empty (an exclusive create), or it checks a body or
+	 * ancestors (a carry's fenced publish). The write takes
+	 * its place among the path's
 	 * asynchronous writes when it is called ({@link #reserveAsyncWrite}) and
 	 * prepares its body at once, while the writes called before it settle; a
 	 * write called after it waits until it has settled (its publish and any
@@ -2891,7 +2991,13 @@ export class IndexedSessionStorage implements SessionStorage {
 				await this.#enqueuePath(
 					path,
 					async () => {
-						await ready.publish(mtimeMs, options?.expectedSize, mayPublish, options?.spendCost);
+						await ready.publish(
+							mtimeMs,
+							options?.expectedSize,
+							mayPublish,
+							options?.spendCost,
+							options?.sessionId,
+						);
 						if (refused) return false;
 					},
 					{ trackDrain: false },
@@ -2900,7 +3006,26 @@ export class IndexedSessionStorage implements SessionStorage {
 			} catch (err) {
 				const error = toError(err);
 				try {
-					if (await ready.isStored()) {
+					// A write that landed and lost only its acknowledgement is not a failure: the stored text is
+					// this body, so a publish whose failure leaves its outcome unknown reads the body back. A
+					// session's full rewrite, checked against a size (`expectedSize`), is one. Three kinds of publish
+					// do not read back. One the store refused (`SessionWriteConflictError`: its condition, a size or
+					// `null` for "must hold nothing", was not met) stored nothing, so a matching body there is
+					// another writer's, and the caller is told so. An exclusive create (`expectedSize: null`) asks
+					// whether *this* launch made the path, and a refusal whose answer was lost reaches here as a
+					// transport error while another launch's identical header sits there: `createWithSessionId`
+					// and `createUncopiedMark` rest their ownership on this answer. And a fenced publish that checks
+					// a body or ancestors (`expectedBody`, `expectedAncestors`) asks whether *this* write is the one
+					// that stored it, which a matching body cannot answer, since another writer of the same journal
+					// may have stored it: a carry rests its ownership of a destination on this answer
+					// (`placeCarriedTranscript`).
+					if (
+						!(error instanceof SessionWriteConflictError) &&
+						options?.expectedSize !== null &&
+						options?.expectedBody === undefined &&
+						!options?.expectedAncestors?.length &&
+						(await ready.isStored())
+					) {
 						this.#dropFrame(path, mtimeMs);
 						return;
 					}

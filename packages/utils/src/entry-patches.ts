@@ -224,6 +224,68 @@ export function entryPatchesOf(record: EntryPatchRecord): readonly EntryPatch[] 
 	return isEntryPatchData(data) ? data.patches : undefined;
 }
 
+/** `customType` of a `tool_result_prune` record: the tool results a prune pass blanked in place. */
+export const TOOL_RESULT_PRUNE_CUSTOM_TYPE = "tool_result_prune";
+
+/** One tool result a `tool_result_prune` record blanks. */
+export interface ToolResultPruneRecord {
+	readonly entryId: string;
+	readonly notice: string;
+	readonly prunedAt: number;
+}
+
+/** `data` of a `tool_result_prune` record. */
+export interface ToolResultPruneData {
+	readonly results: readonly ToolResultPruneRecord[];
+}
+
+/** A `tool_result_prune` record as read from a transcript line. */
+export interface ToolResultPruneEntry {
+	readonly type: "custom";
+	readonly customType: typeof TOOL_RESULT_PRUNE_CUSTOM_TYPE;
+	readonly id?: string;
+	readonly data?: unknown;
+}
+
+export function isToolResultPruneData(data: unknown): data is ToolResultPruneData {
+	return (
+		isRecord(data) &&
+		Array.isArray(data.results) &&
+		data.results.every(
+			item =>
+				isRecord(item) &&
+				typeof item.entryId === "string" &&
+				typeof item.notice === "string" &&
+				typeof item.prunedAt === "number",
+		)
+	);
+}
+
+/** Whether `entry` is a record a reader replays over the entries it holds: an `entry_patch` or a `tool_result_prune`. */
+export function isReplayedRecord<E extends object>(entry: E): entry is E & (EntryPatchRecord | ToolResultPruneEntry) {
+	return (
+		isRecord(entry) &&
+		entry.type === "custom" &&
+		(entry.customType === ENTRY_PATCH_CUSTOM_TYPE || entry.customType === TOOL_RESULT_PRUNE_CUSTOM_TYPE)
+	);
+}
+
+/**
+ * The patches `record` sets, in its order, or `undefined` when its `data` is malformed. For a `tool_result_prune`
+ * record: one patch per result it blanks, setting the result's `content` to its notice and its `prunedAt`, as a load's
+ * prune does (`blankToolResult`), so a reader that applies these in file order keeps journal order between the two
+ * kinds: a prune after a patch blanks the patched result, and a patch after a prune sets its fields over the blank.
+ */
+export function replayedPatchesOf(record: EntryPatchRecord | ToolResultPruneEntry): readonly EntryPatch[] | undefined {
+	if (record.customType === ENTRY_PATCH_CUSTOM_TYPE) return entryPatchesOf(record);
+	const data = record.data;
+	if (!isToolResultPruneData(data)) return undefined;
+	return data.results.map(({ entryId, notice, prunedAt }) => ({
+		entryId,
+		message: { content: [{ type: "text", text: notice }], prunedAt },
+	}));
+}
+
 /**
  * UTF-8 bytes of the `customType` of an `entry_patch` record as JSON writes it:
  * the line of every record holds them, so a reader of raw bytes parses only
@@ -269,7 +331,7 @@ export function entryPatchRecordsIn(text: string): EntryPatchRecord[] {
 }
 
 /** Id of `record`, for a skip report. */
-function recordIdOf(record: EntryPatchRecord): string | undefined {
+function recordIdOf(record: { readonly id?: string }): string | undefined {
 	return typeof record.id === "string" ? record.id : undefined;
 }
 
@@ -537,7 +599,10 @@ function lineOf<E extends object>(held: HeldTarget<E>): string {
  * applies every record read so far to them: a record to a target from an
  * earlier window, which {@link add} returns so the reader can show it again,
  * and a record read before its target (a window read out of file order) as
- * soon as the target arrives. Of two patches that set one field, the later in
+ * soon as the target arrives. The records are the `entry_patch` and the
+ * `tool_result_prune` records, as {@link replayedPatchesOf} reads them, so a
+ * prune and a patch of one tool result apply in journal order, as a load
+ * applies them. Of two patches that set one field, the later in
  * the file wins, in whatever order their windows arrive; within one record,
  * the later in its list, as {@link applyEntryPatches} decides. Of entries that
  * share an id, the records set fields on the last in the file only: when a
@@ -606,9 +671,9 @@ export class EntryPatchReplay<E extends object> {
 		}
 		for (let index = 0; index < entries.length; index++) {
 			const entry = entries[index]!;
-			if (!isEntryPatchRecord(entry)) continue;
+			if (!isReplayedRecord(entry)) continue;
 			const recordId = recordIdOf(entry);
-			const patches = entryPatchesOf(entry);
+			const patches = replayedPatchesOf(entry);
 			if (!patches) {
 				this.#hooks.onSkip?.({ reason: "malformed", recordId });
 				continue;

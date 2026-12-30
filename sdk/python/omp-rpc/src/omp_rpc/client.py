@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import base64
 import binascii
+import copy
+import dataclasses
 import json
 import os
 import queue
@@ -55,11 +57,13 @@ from ._wire_runtime import (
 )
 from .entry_patches import (
     RecordParents,
-    apply_entry_patches,
+    apply_session_records,
     entries_past_records,
-    entry_patches_of,
-    is_entry_patch_record,
+    entry_accepts_patch,
+    is_replayed_record,
     past_records,
+    replayed_patches_of,
+    set_patched_fields,
     tree_past_records,
 )
 from .host_tools import HostTool, HostToolContext
@@ -569,24 +573,104 @@ class _PromptLifecycleCoordinator:
 class SubagentTranscriptRead(SubagentMessages):
     """A `get_subagent_messages` reply as `RpcClient.get_subagent_messages` returns it.
 
-    Its `entry_patch` records are applied within the reply and not listed; an
-    entry whose parent is a record takes the record's parent, and `messages`
-    are the `message` objects of `entries`.
+    Its `entry_patch` records are applied within the reply and filtered from
+    `entries`, with its `tool_result_prune` records, in journal order. An
+    entry whose parent is a record takes that record's parent. `messages`
+    includes the server's withheld placeholders alongside the message objects
+    of `entries`.
     """
 
     entry_patches: tuple[JsonObject, ...] = ()
-    """The patches of this reply's records that name an entry not in this reply
-    (one an earlier call returned), in file order, as `entry_patches_of` gives
-    them: `{"entryId", "entry"?, "message"?}`."""
+    """The patches of this reply's `entry_patch` and `tool_result_prune`
+    records that name an entry not in this reply (one an earlier call
+    returned, or one no reply returned yet), in file order, as
+    `replayed_patches_of` gives them: `{"entryId", "entry"?, "message"?}`. A
+    prune is the patch that sets the result's `content` to its notice and its
+    `prunedAt`. A caller applies each to the last entry it holds with its
+    `entryId`."""
+
+    restored_entries: tuple[JsonObject, ...] = ()
+    """Entries an earlier call returned that hold their values from before
+    the records again, because an entry of this reply has their id and takes
+    those records: of the entries that share an id, the records name the last
+    in the file. Each is the dict the earlier call returned, set back in
+    place (its `message` too); a caller that keeps copies puts each in place
+    of the last entry it holds with its id, before it adds this reply's
+    entries."""
+
+    unrestored_entry_ids: tuple[str, ...] = ()
+    """Ids of entries an earlier call returned that still hold fields of
+    records an entry of this reply with their id now takes, because the
+    client could not set them back (it does not hold their values from
+    before the records) and reading again from byte 0 would come back to this
+    reply. Empty unless such an entry exists."""
 
 
-def _messages_of(entries: Sequence[JsonObject]) -> tuple[AgentMessage, ...]:
-    """The `message` objects of the `message` entries among `entries`."""
-    return tuple(
-        cast(AgentMessage, entry["message"])
-        for entry in entries
-        if entry.get("type") == "message" and isinstance(entry.get("message"), dict)
+@dataclass(slots=True)
+class _ReturnedEntry:
+    """The last entry with one id `get_subagent_messages` returned, when it can set that entry back."""
+
+    entry: JsonObject
+    """The entry returned, which took the fields of records an earlier reply held for it."""
+    sent: JsonObject
+    """A copy of `entry` as the server sent it, before the client set those
+    fields: no record of its own reply named it, so the server set none. It is
+    the entry as a read of the whole transcript gives it once a later entry
+    with its id takes the records."""
+
+
+@dataclass(slots=True)
+class _SubagentReadState:
+    """What `get_subagent_messages` read of one transcript since its last read from the start."""
+
+    record_parents: RecordParents = field(default_factory=dict)
+    """Each `entry_patch` record it hid, with its parent past records."""
+    records: dict[str, list[JsonObject]] = field(default_factory=dict)
+    """The patches of every `entry_patch` and `tool_result_prune` record it
+    read, by the id they name, in file order."""
+    returned: dict[str, _ReturnedEntry | None] = field(default_factory=dict)
+    """The id of each entry a reply returned. For the last entry with the id,
+    how to set it back when a later entry with its id takes its records:
+    None when the client cannot (the server set the fields of a record on it,
+    or no record named it before it arrived, so a later record reached it
+    through the caller)."""
+
+
+def _set_back(entry: JsonObject, sent: JsonObject) -> None:
+    """Make `entry` hold `sent`'s fields again, in place, keeping its `message` dict."""
+    for key in [key for key in entry if key not in sent]:
+        del entry[key]
+    for key, value in sent.items():
+        own = entry.get(key)
+        if key == "message" and isinstance(own, dict) and isinstance(value, dict):
+            for inner in [inner for inner in own if inner not in value]:
+                del own[inner]
+            own.update(value)
+        else:
+            entry[key] = value
+
+
+def _messages_of(
+    entries: Sequence[JsonObject], projected: Sequence[AgentMessage]
+) -> tuple[AgentMessage, ...]:
+    withheld = iter(
+        message
+        for message in projected
+        if message.get("role") == "custom"
+        and message.get("customType") == "withheld_entry"
     )
+    messages: list[AgentMessage] = []
+    for entry in entries:
+        if entry.get("type") == "message" and isinstance(entry.get("message"), dict):
+            messages.append(cast(AgentMessage, entry["message"]))
+        elif (
+            entry.get("type") == "custom_message"
+            and entry.get("customType") == "withheld_entry"
+        ):
+            placeholder = next(withheld, None)
+            if placeholder is not None:
+                messages.append(placeholder)
+    return tuple(messages)
 
 
 class RpcClient(WireClient):
@@ -717,12 +801,17 @@ class RpcClient(WireClient):
         self._host_tool_completed_listeners: list[HostToolCompletedListener] = []
         # The `entry_patch` records `get_entries` read since its last read of
         # the whole history, for the entries of later `since` reads; and, by
-        # session file, the records `get_subagent_messages` hid since its last
-        # read of that transcript from the start, for the entries of later
-        # reads.
+        # session file, what `get_subagent_messages` read since its last read
+        # of that transcript from the start, for the entries of later reads.
         self._entry_patch_lock = threading.Lock()
         self._entry_record_parents: RecordParents = {}
-        self._subagent_record_parents: dict[str, RecordParents] = {}
+        self._subagent_reads: dict[str, _SubagentReadState] = {}
+        # Per session file, the `nextByte` of the reply that made
+        # `get_subagent_messages` read the transcript again from byte 0
+        # because it could not set back an earlier entry. A reply that starts
+        # before it lies in bytes that read covered: reading again would come
+        # back to the same reply.
+        self._subagent_reread_through: dict[str, int] = {}
 
     def __enter__(self) -> RpcClient:
         return self.start()
@@ -1240,54 +1329,152 @@ class RpcClient(WireClient):
         subagent_id: str | None = None,
         session_file: str | None = None,
         from_byte: int | None = None,
+        projection_revision: str | None = None,
     ) -> SubagentTranscriptRead:
         """Read a subagent transcript by id or registered session file (`subagent_id` wins).
 
-        Pass the last reply's `next_byte` as `from_byte` to read on. The server
-        reads the transcript file in windows. The `entry_patch` records of this
-        reply apply to its entries, as the server applies them, and are not
-        listed; an entry whose parent is a record takes the record's parent,
-        also for a record an earlier call returned from the same session file
-        since its last read from the start (`from_byte` 0, or `reset`). For
-        that the client keeps the id and parent of each record it hid, per
-        session file, and no entry. A patch that names an entry not in this
-        reply, one an earlier call returned, is listed in `entry_patches`, in
-        file order: a caller that holds the entries of earlier calls applies
-        each patch, in order, to the entry with its `entryId` when
+        Pass the last reply's `next_byte` as `from_byte` and its
+        `projection_revision` with it. If `reset` is set, discard earlier
+        pages before applying this reply. The `entry_patch` and
+        `tool_result_prune` records of this reply apply to its entries in
+        journal order, as the server applies them (a prune after a patch
+        leaves the prune notice, a patch after a prune its fields), and the
+        `entry_patch` records are not listed; an entry whose parent is a record
+        takes the record's parent, also for a record an earlier call returned
+        from the same session file since its last read from the start
+        (`from_byte` 0, or `reset`). For that the client keeps the id and
+        parent of each record it hid, per session file. A patch or prune that
+        names an entry not in this reply is listed in `entry_patches`, in file
+        order, a prune as the patch that blanks the result: a caller that
+        holds the entries of earlier calls applies each patch, in order, to the
+        last entry it holds with its `entryId` when
         `omp_rpc.entry_patches.entry_accepts_patch(entry, patch)` holds, with
         `omp_rpc.entry_patches.set_patched_fields(entry, patch)`. That changes
         the entry in place, and its `message`, the object earlier calls
         returned in `messages`, with it.
+
+        The client keeps, per session file, the patches of every record it
+        read since its last read from the start, by the id they name, so the
+        entries come out as a read of the transcript up to `next_byte` gives
+        them: of the entries that share an id, the records name the last in
+        the file. A record can lie before the entry it names, and a window
+        read can end between them: its patches are listed too, and set on that
+        entry, before the records of the entry's own reply, when a reply
+        returns it. When a reply returns an entry with the id of an entry an
+        earlier call returned and records named that id before, the client
+        sets those records' fields on the new entry, and sets the earlier entry
+        back to its values from before the records, in place, listing it in
+        `restored_entries`. It can do that only for an earlier entry whose
+        records it set itself, records read in an earlier reply than the
+        entry. Otherwise (the server set them, or the caller did from
+        `entry_patches`) it reads the transcript again from byte 0 and returns
+        that read with `reset`, so the caller drops what it read before; a
+        server window holds every entry and record it read with their
+        effects. When the read again would come back to this reply (the
+        earlier entry and a record lie in one server window and the later entry
+        in a later one, in a transcript longer than one window), it does not
+        read again and lists the earlier entry's id in `unrestored_entry_ids`.
+        A patch whose target never arrives stays listed. A read from the start
+        (`from_byte` 0, or `reset`) drops what the client kept for the file.
         """
         read = super().get_subagent_messages(
-            subagent_id=subagent_id, session_file=session_file, from_byte=from_byte
+            subagent_id=subagent_id,
+            session_file=session_file,
+            from_byte=from_byte,
+            projection_revision=projection_revision,
         )
-        ids = {
-            entry["id"]
+        with self._entry_patch_lock:
+            if read.reset:
+                # The server read the transcript again from its start: offsets
+                # of earlier reads no longer apply.
+                self._subagent_reread_through.pop(read.session_file, None)
+            taken = self._take_subagent_window(read)
+            if not taken.unrestored_entry_ids or read.from_byte < (
+                self._subagent_reread_through.get(read.session_file, 0)
+            ):
+                return taken
+            self._subagent_reread_through[read.session_file] = read.next_byte
+        again = super().get_subagent_messages(
+            session_file=read.session_file, from_byte=0
+        )
+        with self._entry_patch_lock:
+            return self._take_subagent_window(dataclasses.replace(again, reset=True))
+
+    def _take_subagent_window(self, read: SubagentMessages) -> SubagentTranscriptRead:
+        """Apply to `read`'s entries the records earlier replies of its file read that name them.
+
+        Sets back the earlier entries those records leave, and keeps this
+        reply's records and entries for the replies after it. The caller holds
+        `_entry_patch_lock`.
+        """
+        state = self._subagent_reads.get(read.session_file)
+        if state is None or read.from_byte == 0 or read.reset:
+            state = _SubagentReadState()
+            self._subagent_reads[read.session_file] = state
+        # Of two entries of this reply with one id, the later is the one a
+        # record names.
+        targets: dict[str, JsonObject] = {
+            entry_id: entry
             for entry in read.entries
-            if entry.get("type") != "session" and isinstance(entry.get("id"), str)
+            if entry.get("type") != "session"
+            and isinstance(entry_id := entry.get("id"), str)
         }
-        patches = tuple(
+        own = [
             patch
             for entry in read.entries
-            if is_entry_patch_record(entry)
-            for patch in entry_patches_of(entry) or ()
-            if patch["entryId"] not in ids
-        )
-        apply_entry_patches(read.entries)
-        with self._entry_patch_lock:
-            if read.from_byte == 0 or read.reset:
-                self._subagent_record_parents.pop(read.session_file, None)
-            parents = self._subagent_record_parents.setdefault(read.session_file, {})
-            entries = tuple(entries_past_records(read.entries, parents))
+            if is_replayed_record(entry)
+            for patch in replayed_patches_of(entry) or ()
+        ]
+        named = {patch["entryId"] for patch in own}
+        restored: list[JsonObject] = []
+        unrestored: list[str] = []
+        sent: dict[str, JsonObject] = {}
+        for entry_id, target in targets.items():
+            earlier = state.records.get(entry_id)
+            if earlier is None:
+                continue
+            if entry_id in state.returned:
+                # The records of earlier replies name this entry now, not the
+                # one an earlier call returned.
+                returned = state.returned[entry_id]
+                if returned is None:
+                    unrestored.append(entry_id)
+                else:
+                    _set_back(returned.entry, returned.sent)
+                    restored.append(returned.entry)
+            if entry_id not in named:
+                sent[entry_id] = copy.deepcopy(target)
+            for patch in earlier:
+                if entry_accepts_patch(target, patch):
+                    set_patched_fields(target, patch)
+        # This reply's own records lie after those: they set their fields
+        # again over them.
+        apply_session_records(read.entries)
+        patches: list[JsonObject] = []
+        for patch in own:
+            entry_id = cast(str, patch["entryId"])
+            if entry_id not in targets:
+                patches.append(patch)
+            state.records.setdefault(entry_id, []).append(patch)
+        entries = tuple(entries_past_records(read.entries, state.record_parents))
+        for entry_id, target in targets.items():
+            copied = sent.get(entry_id)
+            if copied is not None:
+                copied["parentId"] = target.get("parentId")
+            state.returned[entry_id] = (
+                None if copied is None else _ReturnedEntry(entry=target, sent=copied)
+            )
         return SubagentTranscriptRead(
             session_file=read.session_file,
             from_byte=read.from_byte,
             next_byte=read.next_byte,
             reset=read.reset,
             entries=entries,
-            messages=_messages_of(entries),
-            entry_patches=patches,
+            messages=_messages_of(entries, read.messages),
+            projection_revision=read.projection_revision,
+            entry_patches=tuple(patches),
+            restored_entries=tuple(restored),
+            unrestored_entry_ids=tuple(unrestored),
         )
 
     def set_custom_tools(self, tools: Sequence[HostTool[Any, Any]]) -> tuple[str, ...]:

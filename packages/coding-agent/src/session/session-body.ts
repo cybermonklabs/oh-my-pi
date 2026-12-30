@@ -15,6 +15,8 @@ import { BLOCK_ZSTD_LEVEL } from "./block-zstd-level";
 import type { SessionStorageBackend } from "./indexed-session-storage";
 import {
 	LINE_STREAM_CHUNK,
+	type SessionAncestorCondition,
+	type SessionBodyFingerprint,
 	SessionLeaseLostError,
 	SessionWriteConflictError,
 	sessionHeaderIdInPrefix,
@@ -48,12 +50,16 @@ export interface FullBody {
 	 * before the write starts or, for a streamed write, at the stream's end.
 	 * With `spendCost`, the writer's spend over the body goes with the write
 	 * (`SessionStorageBackend.writeFull`), bound to the body's byte length.
+	 * `sessionId`, with a size to check against, is the session the caller
+	 * writes: a backend that checks it refuses a path whose stored header
+	 * names another session.
 	 */
 	publish(
 		mtimeMs: number,
 		expectedSize: number | null | undefined,
 		mayPublish?: () => boolean,
 		spendCost?: number,
+		sessionId?: string,
 	): Promise<void>;
 	/** Whether the backend holds exactly this body. */
 	isStored(): Promise<boolean>;
@@ -487,15 +493,30 @@ export class FullBodies {
 		this.#storedChunks = storedChunks;
 	}
 
-	text(path: string, content: string): FullBody {
+	text(
+		path: string,
+		content: string,
+		expectedBody?: SessionBodyFingerprint,
+		expectedAncestors?: readonly SessionAncestorCondition[],
+	): FullBody {
 		const title = titleUpdateFromSlot(parseTitleSlotFromContent(content));
 		return {
 			byteLength: Buffer.byteLength(content, "utf-8"),
 			title,
-			publish: async (mtimeMs, expectedSize, mayPublish, spendCost) => {
+			publish: async (mtimeMs, expectedSize, mayPublish, spendCost, sessionId) => {
 				if (mayPublish?.() === false) return;
 				const spend = spendOver(spendCost, Buffer.byteLength(content, "utf-8"));
-				await this.#backend.writeFull(path, content, mtimeMs, title, expectedSize, spend);
+				await this.#backend.writeFull(
+					path,
+					content,
+					mtimeMs,
+					title,
+					expectedSize,
+					spend,
+					expectedBody,
+					expectedAncestors,
+					sessionId,
+				);
 			},
 			// The stored text as it is: the title metadata the read returns beside it is not the body's.
 			isStored: async () => (await this.#backend.readFull(path))?.text === content,
@@ -578,7 +599,7 @@ export class FullBodies {
 		return {
 			byteLength: kept.byteLength,
 			title: kept.title,
-			publish: (mtimeMs, expectedSize, mayPublish, spendCost) =>
+			publish: (mtimeMs, expectedSize, mayPublish, spendCost, sessionId) =>
 				publishStream(
 					chunks =>
 						writeFullStream.call(
@@ -590,6 +611,7 @@ export class FullBodies {
 							kept.title,
 							expectedSize,
 							spendOver(spendCost, kept.byteLength),
+							sessionId,
 						),
 					kept.chunks(),
 					mayPublish,
@@ -662,7 +684,7 @@ export class FullBodies {
 		return {
 			byteLength: measured.bytes,
 			title: measured.title,
-			publish: async (mtimeMs, expectedSize, mayPublish, spendCost) => {
+			publish: async (mtimeMs, expectedSize, mayPublish, spendCost, sessionId) => {
 				try {
 					await publishStream(
 						chunks =>
@@ -675,6 +697,7 @@ export class FullBodies {
 								measured.title,
 								expectedSize,
 								spendOver(spendCost, measured.bytes),
+								sessionId,
 							),
 						streamLines(lines, measured),
 						mayPublish,

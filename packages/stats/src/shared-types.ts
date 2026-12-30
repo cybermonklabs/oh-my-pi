@@ -1042,7 +1042,7 @@ export interface TraceSpan {
 export interface TraceMarker {
 	/** ms epoch. */
 	time: number;
-	kind: "compaction" | "model_change" | "mode_change" | "reset" | "session_exit";
+	kind: "compaction" | "model_change" | "mode_change" | "reset" | "session_exit" | "withheld";
 	/** e.g. "compaction 142k→38k", model id, mode name, exit kind. */
 	label: string;
 }

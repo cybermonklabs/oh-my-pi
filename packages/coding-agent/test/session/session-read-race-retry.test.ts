@@ -15,6 +15,7 @@
  */
 import { describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
+import type { SessionStorageChunk } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { findSessionContinuation } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { loadSessionFile, parseSessionEntries } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { copySessionArtifacts, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -105,6 +106,70 @@ describe("a streamed read that a full rewrite races on every pass", () => {
 /** A session file of `db` named for `id`, created `second` seconds after the fixture's epoch. */
 function sessionPath(db: LeaseDb, id: string, second = 0): string {
 	return path.join(db.dir.path(), "sessions", "-project-", `2026-11-17T00-00-0${second}-000Z_${id}.jsonl`);
+}
+
+/** A store that reads in chunks, in both views, as `SqlSessionStorage` does. */
+interface ChunkedReader {
+	readChunks(path: string, fromByte?: number): AsyncIterable<Uint8Array>;
+	readChunks(path: string, fromByte: number, view: "stored", maxBytes?: number): AsyncIterable<SessionStorageChunk>;
+	readChunksWithHead?(path: string, fromByte: number, headBytes: number): AsyncIterable<SessionStorageChunk>;
+}
+
+/**
+ * Make `race` run once, right before a read of `file` through `reader` starts, when an earlier read of it has
+ * yielded `wholeBytes` bytes or more: after a read of the whole journal and before the next read of it.
+ */
+function raceAfterWholeRead(
+	reader: ChunkedReader,
+	file: string,
+	wholeBytes: number,
+	race: () => Promise<void>,
+): { ran: boolean } {
+	const state = { ran: false };
+	let armed = false;
+	const raced = <T>(chunkPath: string, read: () => AsyncIterable<T>) =>
+		(async function* () {
+			if (chunkPath !== file) {
+				yield* read();
+				return;
+			}
+			if (armed && !state.ran) {
+				state.ran = true;
+				await race();
+			}
+			let yielded = 0;
+			for await (const chunk of read()) {
+				if (chunk instanceof Uint8Array) yielded += chunk.byteLength;
+				yield chunk;
+			}
+			if (yielded >= wholeBytes) armed = true;
+		})();
+	const readChunks = reader.readChunks.bind(reader);
+	function racedChunks(chunkPath: string, fromByte?: number): AsyncIterable<Uint8Array>;
+	function racedChunks(
+		chunkPath: string,
+		fromByte: number,
+		view: "stored",
+		maxBytes?: number,
+	): AsyncIterable<SessionStorageChunk>;
+	function racedChunks(
+		chunkPath: string,
+		fromByte?: number,
+		view?: "stored",
+		maxBytes?: number,
+	): AsyncIterable<SessionStorageChunk> {
+		return raced<SessionStorageChunk>(chunkPath, () =>
+			view === "stored" ? readChunks(chunkPath, fromByte ?? 0, view, maxBytes) : readChunks(chunkPath, fromByte),
+		);
+	}
+	spyOn(reader, "readChunks").mockImplementation(racedChunks);
+	const withHead = reader.readChunksWithHead?.bind(reader);
+	if (withHead) {
+		spyOn(reader, "readChunksWithHead").mockImplementation((chunkPath: string, fromByte: number, headBytes: number) =>
+			raced(chunkPath, () => withHead(chunkPath, fromByte, headBytes)),
+		);
+	}
+	return state;
 }
 
 for (const { adapter, url } of LEASE_BACKENDS) {
@@ -269,6 +334,52 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				fills: padFills(parseSessionEntries(paddedTranscript(ID, "first", "a", 9).join(""))),
 				notices: ["replaced"],
 				left: true,
+			});
+		}, 120_000);
+
+		it("keeps its own body in a sibling when a writer that claims nothing rewrites the session between the claim's check and its read again", async () => {
+			// If this regresses, a claim whose check found every entry this manager read as it read it, and another
+			// holder's appended entry, reads the session again after an older omp (which claims nothing) rewrote it,
+			// and takes that body in: the session goes on from the other writer's entries, its own lost with no notice.
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const file = sessionPath(db, ID);
+			const holder = await db.open({ lease: STILL });
+			const release = await holder.acquireSessionClaim?.(ID, file);
+			await holder.writeLinesAtomic(file, paddedTranscript(ID, "first", "a", 9));
+			await holder.drain();
+			const reader = await db.open({ lease: STILL });
+			await reader.refresh();
+			const manager = await SessionManager.open(file, undefined, reader, { suppressBreadcrumb: true });
+			const notices: string[] = [];
+			manager.onPersistenceNotice(notice => notices.push(notice.reason));
+			// The holder adds a pad before it lets go: the stored size is not the one the manager loaded, and the
+			// journal still holds each entry the manager read as it read it.
+			const appended = paddedTranscript(ID, "first", "a", 10);
+			await holder.writeLinesAtomic(file, appended, { expectedSize: holder.statSync(file).size });
+			await holder.drain();
+			release?.();
+			await holder.drain();
+			const older = await db.open({ lease: STILL, claims: false });
+			const race = raceAfterWholeRead(reader, file, Buffer.byteLength(appended.join("")), async () => {
+				await older.refresh();
+				await older.writeLinesAtomic(file, paddedTranscript(ID, "first", "c", 10), {
+					expectedSize: older.statSync(file).size,
+				});
+				await older.drain();
+			});
+
+			await manager.claimOpenedSession();
+
+			const fills = padFills(manager.getEntries());
+			const left = manager.getSessionFile() !== file;
+			const journal = padFills(parseSessionEntries((await db.row(file))?.content ?? ""));
+			await manager.close();
+			expect({ ran: race.ran, fills, notices, left, journal }).toEqual({
+				ran: true,
+				fills: padFills(parseSessionEntries(paddedTranscript(ID, "first", "a", 9).join(""))),
+				notices: ["replaced"],
+				left: true,
+				journal: "cccccccccc",
 			});
 		}, 120_000);
 	});

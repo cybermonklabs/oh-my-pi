@@ -5,13 +5,7 @@ import type { Message } from "@oh-my-pi/pi-ai";
 import { textContent } from "@oh-my-pi/pi-tui/chat/transcript-entry";
 import type { SessionListing } from "@oh-my-pi/pi-tui/overlays/session-selector";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
-import {
-	applyEntryPatches,
-	ENTRY_PATCH_CUSTOM_TYPE,
-	type EntryPatchRecord,
-	entryPatchRecordsIn,
-	isEntryPatchRecord,
-} from "@oh-my-pi/pi-utils/entry-patches";
+import { ENTRY_PATCH_CUSTOM_TYPE, entryPatchRecordsIn, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 import { hasFsCode, isEacces, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
@@ -19,10 +13,18 @@ import { parseJsonlLenient } from "@oh-my-pi/pi-utils/stream";
 import { isRecord, toError } from "@oh-my-pi/pi-utils/type-guards";
 import { EVAL_STATE_CONTEXT_TYPE } from "../eval/state";
 import { mapWithConcurrencyLimit } from "../task/parallel";
+import { invalidSummaryIds } from "./compaction-provenance";
 import { findArchivedSessionFiles } from "./session-archive";
-import type { SessionHeader } from "./session-entries";
+import type { CustomEntry, FileEntry, SessionHeader, SessionMessageEntry } from "./session-entries";
 import { WHOLE_SESSION_ID_RE } from "./session-id-format";
-import { readAdoptionSlices, readSessionHeaderId, sessionHeaderAdoption, visitEntriesFromFile } from "./session-loader";
+import {
+	readAdoptionSlices,
+	readSessionHeaderId,
+	readSessionReaderProjection,
+	readWithheldDecisions,
+	sessionHeaderAdoption,
+	visitEntriesFromFile,
+} from "./session-loader";
 import { computeDefaultSessionDir } from "./session-paths";
 import {
 	defaultSessionStorage,
@@ -42,6 +44,14 @@ import {
 import { listSessionTitles, lookupSessionTitle, recordSessionTitle, recordSessionTitles } from "./session-index";
 import { overlayTitleSlotPrefix, type SessionTitleUpdate, slottedTitle } from "./session-title-slot";
 import { sortPinnedFirst } from "./session-pins";
+import {
+	applyRecordsForReader,
+	isWithheldDecision,
+	readerJournalLineage,
+	WITHHELD_ENTRY_CUSTOM_TYPE,
+	type WithheldState,
+	withheldState,
+} from "./withheld";
 
 /**
  * Coarse lifecycle status of a session, derived from its last persisted message.
@@ -59,7 +69,13 @@ import { sortPinnedFirst } from "./session-pins";
  */
 export type SessionStatus = "complete" | "interrupted" | "aborted" | "error" | "pending" | "unknown";
 
-export interface SessionInfo {
+/**
+ * A session's file and its header: what a whole-id lookup reads of the session it finds
+ * ({@link resolveResumableSession}), from the windows that hold the header alone. It holds no
+ * entry's text, no message count and no status, so a caller of the lookup cannot read one it
+ * did not read.
+ */
+export interface ResolvedSession {
 	path: string;
 	id: string;
 	/** Working directory where the session was started. Empty string for old sessions. */
@@ -71,27 +87,34 @@ export interface SessionInfo {
 	continuationOf?: string;
 	created: Date;
 	modified: Date;
-	messageCount: number;
 	/**
 	 * Persisted assistant turns; zero means the agent never replied (0-turn session).
-	 * A whole-id candidate scan in a project session directory leaves this unset when the file runs
-	 * past its first 4 KiB and the prefix holds no turn.
+	 * A whole-id lookup leaves this unset when the file runs past its first 4 KiB and the
+	 * prefix holds no turn.
 	 */
 	assistantTurns?: number;
 	/** File size in bytes on disk; used for compact list rendering. */
 	size: number;
+}
+
+/**
+ * A session as a listing shows it: its {@link ResolvedSession}, its message count, its entries' text
+ * and its status.
+ */
+export interface SessionInfo extends ResolvedSession {
+	messageCount: number;
 	firstMessage: string;
 	allMessagesText: string;
 	/**
 	 * Coarse lifecycle status from the session's last persisted message. Optional:
-	 * synthesized {@link SessionInfo}s (cross-project stubs, tests) and the match a
-	 * whole session id finds in the session directories leave it unset.
+	 * synthesized {@link SessionInfo}s (cross-project stubs, tests) leave it unset.
 	 */
 	status?: SessionStatus;
 }
 
 export interface ResolvedSessionMatch {
-	session: SessionInfo;
+	/** A whole id's match is its {@link ResolvedSession} alone; any other key's is read as a listing reads it. */
+	session: ResolvedSession;
 	/** `archive`: the match is a `gc --archive` copy and is restored when opened. */
 	scope: "local" | "global" | "archive";
 }
@@ -209,7 +232,7 @@ export function sessionDisplayName(info: SessionInfo): string {
  * the last `message` entry and classify by its role / stop reason, with the
  * fields `records` (the window's `entry_patch` records, in file order) set on it.
  */
-function deriveSessionStatus(suffix: string, records: readonly EntryPatchRecord[]): SessionStatus {
+function deriveSessionStatus(suffix: string, records: CustomEntry[], projection: ListingProjection): SessionStatus {
 	if (!suffix) return "unknown";
 	const lines = suffix.split("\n");
 	for (let i = lines.length - 1; i >= 0; i--) {
@@ -218,16 +241,15 @@ function deriveSessionStatus(suffix: string, records: readonly EntryPatchRecord[
 		// cheaply rejects blank lines and the leading partial fragment without
 		// attempting to parse a multi-KB tail of a truncated line.
 		if (line.charCodeAt(0) !== 123) continue;
-		let entry: { type?: string; message?: TailMessage };
+		let entry: FileEntry;
 		try {
 			entry = JSON.parse(line);
 		} catch {
 			continue;
 		}
-		if (entry.type === "message" && entry.message) {
-			// A record that sets the turn's content decides whether it ends in tool calls.
-			if (records.length > 0) applyEntryPatches<object>([entry, ...records]);
-			return statusFromTailMessage(entry.message);
+		if (entry?.type === "message" && entry.message) {
+			const [effective] = applyRecordsForReader([entry, ...records], projection);
+			return effective?.type === "message" ? statusFromTailMessage(effective.message) : "unknown";
 		}
 	}
 	return "unknown";
@@ -346,11 +368,7 @@ function countAssistantMarkers(content: string): number {
 	return countRoleMarkers(content, "assistant");
 }
 
-/** A `message` entry whose message is a user or assistant turn, as its line holds it. */
-interface TurnEntry {
-	type: "message";
-	message: Message;
-}
+type TurnEntry = SessionMessageEntry & { message: Message };
 
 /**
  * The entry of a complete `message` record line when it is a user or
@@ -361,21 +379,21 @@ interface TurnEntry {
  */
 function parseTurnLine(line: string): TurnEntry | undefined {
 	if (!line.includes('"user"') && !line.includes('"assistant"')) return undefined;
-	let record: { type?: unknown; message?: Message };
+	let record: FileEntry;
 	try {
 		record = JSON.parse(line);
 	} catch {
 		return undefined;
 	}
-	if (record.type !== "message") return undefined;
+	if (record?.type !== "message") return undefined;
 	const role = record.message?.role;
 	return role === "user" || role === "assistant" ? (record as TurnEntry) : undefined;
 }
 
 /** The `entry_patch` record of a complete line; only a line that names the record's type is parsed. */
-function parseEntryPatchLine(line: string): EntryPatchRecord | undefined {
+function parseEntryPatchLine(line: string): CustomEntry | undefined {
 	if (!line.includes(ENTRY_PATCH_CUSTOM_TYPE)) return undefined;
-	let value: unknown;
+	let value: CustomEntry;
 	try {
 		value = JSON.parse(line);
 	} catch {
@@ -544,31 +562,51 @@ async function adoptedListHeader(
 	}
 }
 
+interface ListingProjection {
+	window: true;
+	state: WithheldState;
+	decisions: readonly FileEntry[];
+	invalid?: ReadonlySet<string>;
+}
+
+/** The decisions a journal the windows hold whole (`complete`) takes, read from it alone. */
+function completeProjection(complete: FileEntry[]): ListingProjection {
+	const journalLineage = readerJournalLineage(complete.find(entry => entry.type === "session"));
+	return {
+		window: true,
+		decisions: complete.filter(entry => entry.type === "custom"),
+		state: withheldState(complete),
+		invalid: invalidSummaryIds(complete, { journalLineage }),
+	};
+}
+
 /**
- * A listing read's head (`content`, the first {@link SESSION_LIST_PREFIX_BYTES}) and tail window as a
- * listing parses them: the head's entries, with the head's own `entry_patch` records and then the tail's
- * applied, in file order (a tail that overlaps the head repeats some, which changes nothing). The header
- * is the one its load adopts ({@link listedHeader}), or the stored one ({@link storedListHeader}).
+ * The decisions a listing's windows (`window`) take from the whole journal: from `complete`, the journal when the
+ * windows hold all of it, else from a read of the journal.
  */
-function parseListedHead(
-	content: string,
-	suffix: string,
-): { entries: Array<Record<string, unknown>>; tailRecords: EntryPatchRecord[] } {
-	const entries = parseJsonlLenient<Record<string, unknown>>(content);
-	const tailRecords = entryPatchRecordsIn(suffix);
-	applyEntryPatches<object>(tailRecords.length > 0 ? [...entries, ...tailRecords] : entries);
-	return { entries, tailRecords };
+async function listingProjection(
+	file: string,
+	storage: SessionStorage,
+	window: FileEntry[],
+	complete?: FileEntry[],
+): Promise<ListingProjection> {
+	if (complete) return completeProjection(complete);
+	const decisions = await readWithheldDecisions(file, storage);
+	if (window.some(entry => entry.type === "compaction") || decisions.length > 0) {
+		const projection = await readSessionReaderProjection(file, storage, window, { matchWindowRecords: true });
+		return { window: true, ...projection };
+	}
+	return { window: true, decisions, state: withheldState(decisions) };
 }
 
 /**
  * The title a listing shows: the header's; without one, unless the header has a title slot (a cleared slot
  * suppresses the fallback), the short summary of the head's last compaction.
  */
-function listedTitle(header: SessionListHeader, entries: Array<Record<string, unknown>>): string | undefined {
+function listedTitle(header: SessionListHeader, entries: FileEntry[]): string | undefined {
 	if (header.title !== undefined || header.hasTitleSlot) return header.title;
 	let shortSummary: string | undefined;
-	for (let i = 1; i < entries.length; i++) {
-		const entry = entries[i] as { type?: string; shortSummary?: string };
+	for (const entry of entries) {
 		if (entry.type === "compaction" && typeof entry.shortSummary === "string") shortSummary = entry.shortSummary;
 	}
 	return shortSummary;
@@ -586,19 +624,16 @@ function getSessionListWorkerCount(fileCount: number): number {
 interface SessionScanOptions {
 	withStatus: boolean;
 	fresh?: boolean;
-	lineScan?: boolean;
 }
 
 /**
  * Scan a single session file into a {@link SessionInfo}. Reads the 4 KB
- * prefix, plus the 32 KB tail when `withStatus` is set; unless `lineScan` is
- * false, a record the windows miss is recovered by one
- * {@link SessionStorage.scanLines} pass. A full rewrite between two chunks of
- * that pass fails it: the scan then runs again from a new stat, so every
- * field of the result, and the stat it is cached under, come from one body.
- * Without the pass, what the windows miss stays unknown: the prompt falls
- * back as on a storage without `scanLines`, and `assistantTurns` is unset
- * when the windows hold no turn of a file longer than the prefix.
+ * prefix, plus the 32 KB tail when `withStatus` is set; a record the windows
+ * miss is recovered by one {@link SessionStorage.scanLines} pass. A full
+ * rewrite between two chunks of that pass fails it: the scan then runs again
+ * from a new stat, so every field of the result, and the stat it is cached
+ * under, come from one body. A whole-id lookup reads the windows alone
+ * ({@link scanSessionHead}).
  *
  * `entry_patch` records apply as follows. The records of the prefix and of
  * the tail window apply to the entries the prefix holds and to the last turn
@@ -615,7 +650,7 @@ interface SessionScanOptions {
 async function scanSessionFile(
 	file: string,
 	storage: SessionStorage,
-	{ withStatus, fresh = false, lineScan = true }: SessionScanOptions,
+	{ withStatus, fresh = false }: SessionScanOptions,
 	knownStat?: SessionStorageStat,
 ): Promise<SessionInfo | undefined> {
 	let passes = 0;
@@ -625,7 +660,6 @@ async function scanSessionFile(
 			return scanSessionFileOnce(file, storage, withStatus, passes === 1 ? knownStat : undefined, {
 				lastPass: passes > RACED_READ_RETRIES,
 				fresh,
-				lineScan,
 			});
 		});
 	} catch {
@@ -644,15 +678,14 @@ async function scanSessionFile(
  * listing's lenient read, and caches nothing. Any other pass reads the
  * display bytes for prompt and status, cached by stat. Its row names the file
  * by the header and title its load adopts ({@link listedHeader}), judged from
- * the adoption head ({@link readListSlices}). Without `lineScan` the pass
- * reads the windows alone.
+ * the adoption head ({@link readListSlices}).
  */
 async function scanSessionFileOnce(
 	file: string,
 	storage: SessionStorage,
 	withStatus: boolean,
 	knownStat: SessionStorageStat | undefined,
-	options: { lastPass: boolean; fresh: boolean; lineScan: boolean },
+	options: { lastPass: boolean; fresh: boolean },
 ): Promise<SessionInfo | undefined> {
 	let stat: SessionStorageStat;
 	// A key-indexed store answers the synchronous stat only for a path it loaded.
@@ -664,9 +697,9 @@ async function scanSessionFileOnce(
 		return undefined;
 	}
 	const cache = getSessionScanCache(storage);
-	// `withStatus` (the tail window) and `lineScan` (the line pass) change what a
-	// scan reads and returns, so each variant is cached under its own key.
-	const cacheKey = `${withStatus ? "s" : "h"}${options.lineScan ? "" : "w"}\0${file}`;
+	// `withStatus` (the tail window) changes what a scan reads and returns, so
+	// each variant is cached under its own key.
+	const cacheKey = `${withStatus ? "s" : "h"}\0${file}`;
 	const cached = cache.get(cacheKey);
 	if (!options.fresh && cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
 		return cached.info ? { ...cached.info } : undefined;
@@ -683,7 +716,8 @@ async function scanSessionFileOnce(
 			[content, suffix, adoption] = await readListSlices(storage, file, suffixBytes, stat.size);
 		}
 		const { size, mtime } = stat;
-		const { entries, tailRecords } = parseListedHead(content, suffix);
+		const headEntries = parseJsonlLenient<FileEntry>(content).filter(isRecord);
+		const tailRecords = entryPatchRecordsIn(suffix) as CustomEntry[];
 		const header = options.fresh
 			? await storedListHeader(file, storage, content, title, size)
 			: adoption && (await listedHeader(file, storage, adoption, size));
@@ -693,31 +727,41 @@ async function scanSessionFileOnce(
 			if (!options.fresh) cache.set(cacheKey, { mtimeMs: stat.mtimeMs, size: stat.size, info: undefined });
 			return undefined;
 		}
+		const tailEntries = parseJsonlLenient<FileEntry>(suffix).filter(isRecord);
+		const storedHead = adoption?.head ?? content;
+		const complete =
+			size <= suffixBytes && Buffer.byteLength(suffix) < suffixBytes
+				? tailEntries
+				: size <= SESSION_LIST_PREFIX_BYTES && Buffer.byteLength(storedHead) < SESSION_LIST_PREFIX_BYTES
+					? parseJsonlLenient<FileEntry>(storedHead).filter(isRecord)
+					: undefined;
+		const projection = await listingProjection(file, storage, [...headEntries, ...tailEntries], complete);
+		const entries = applyRecordsForReader([...headEntries, ...tailRecords], projection);
 
 		let parsedMessageCount = 0;
 		let assistantTurns = 0;
 		let firstMessage = "";
 		const allMessages: string[] = [];
 
-		for (let i = 1; i < entries.length; i++) {
-			const entry = entries[i] as { type?: string; message?: Message };
-
-			if (entry.type === "message" && entry.message) {
+		for (let i = 0; i < headEntries.length; i++) {
+			const entry = entries[i]!;
+			const raw = headEntries[i]!;
+			if (raw.type === "message" && raw.message) {
 				parsedMessageCount++;
-				if (entry.message.role === "assistant") assistantTurns++;
-
-				if (entry.message.role === "user" || entry.message.role === "assistant") {
-					const messageText = textContent(entry.message.content, " ");
-
-					if (messageText) {
-						allMessages.push(messageText);
-
-						if (!firstMessage && entry.message.role === "user") {
-							firstMessage = messageText;
-						}
-					}
-				}
+				if (raw.message.role === "assistant") assistantTurns++;
 			}
+			const message = entry.type === "message" ? entry.message : undefined;
+			const withheld = entry.type === "custom_message" && entry.customType === WITHHELD_ENTRY_CUSTOM_TYPE;
+			const role = message?.role ?? (withheld && raw.type === "message" ? raw.message?.role : undefined);
+			let messageText = "";
+			if (withheld && (role === "user" || role === "assistant")) {
+				messageText = textContent(entry.content, " ");
+			} else if (message?.role === "user" || message?.role === "assistant") {
+				messageText = textContent(message.content, " ");
+			}
+			if (!messageText) continue;
+			allMessages.push(messageText);
+			if (!firstMessage && role === "user") firstMessage = messageText;
 		}
 
 		assistantTurns = Math.max(assistantTurns, countAssistantMarkers(content), countAssistantMarkers(suffix));
@@ -727,10 +771,10 @@ async function scanSessionFileOnce(
 		// window. Recover both in one line-boundary pass rather than trusting the gap.
 		const needPrompt = !firstMessage;
 		const needTurn = assistantTurns === 0;
-		if ((needPrompt || needTurn) && size > SESSION_LIST_PREFIX_BYTES && options.lineScan && storage.scanLines) {
+		if ((needPrompt || needTurn) && size > SESSION_LIST_PREFIX_BYTES && storage.scanLines) {
 			let promptEntry: TurnEntry | undefined;
 			// The records the scan read while it looked for the prompt, in file order.
-			const scannedRecords: EntryPatchRecord[] = [];
+			const scannedRecords: CustomEntry[] = [];
 			let turn = false;
 			try {
 				await storage.scanLines(file, line => {
@@ -765,17 +809,31 @@ async function scanSessionFileOnce(
 			}
 			if (turn) assistantTurns = 1;
 			if (promptEntry) {
-				// The records the scan read, then the tail's, in file order: a tail the scan reached repeats some, which changes nothing.
-				applyEntryPatches<object>([promptEntry, ...scannedRecords, ...tailRecords]);
-				// Cap at what a prompt read from the prefix could hold.
-				const prompt = textContent(promptEntry.message.content, " ").slice(0, SESSION_LIST_PREFIX_BYTES);
+				const promptProjection = complete
+					? projection
+					: await listingProjection(file, storage, [promptEntry, ...scannedRecords, ...tailRecords]);
+				const [effective] = applyRecordsForReader(
+					[promptEntry, ...scannedRecords, ...tailRecords],
+					promptProjection,
+				);
+				const projectedContent =
+					effective?.type === "message" && effective.message.role === "user"
+						? effective.message.content
+						: effective?.type === "custom_message" && effective.customType === WITHHELD_ENTRY_CUSTOM_TYPE
+							? effective.content
+							: "";
+				const prompt = textContent(projectedContent, " ").slice(0, SESSION_LIST_PREFIX_BYTES);
 				if (prompt) {
 					firstMessage = prompt;
 					allMessages.unshift(prompt);
 				}
 			}
 		}
-		firstMessage ||= extractFirstDisplayMessageFromPrefix(content) ?? "";
+		// A partial JSON line cannot be projected as an entry. Only use that
+		// fallback when there are no decisions that could change its body.
+		if (!projection.decisions.some(isWithheldDecision)) {
+			firstMessage ||= extractFirstDisplayMessageFromPrefix(content) ?? "";
+		}
 		const messageCount = Math.max(parsedMessageCount, countMessageMarkers(content));
 		const info: SessionInfo = {
 			path: file,
@@ -787,12 +845,11 @@ async function scanSessionFileOnce(
 			created: new Date(header.timestamp ?? ""),
 			modified: mtime,
 			messageCount,
-			// Without the line pass a turn the windows miss is unknown, not absent.
-			assistantTurns: needTurn && size > SESSION_LIST_PREFIX_BYTES && !options.lineScan ? undefined : assistantTurns,
+			assistantTurns,
 			size,
 			firstMessage: firstMessage || "(no messages)",
 			allMessagesText: allMessages.length > 0 ? allMessages.join(" ") : firstMessage,
-			status: withStatus ? deriveSessionStatus(suffix, tailRecords) : undefined,
+			status: withStatus ? deriveSessionStatus(suffix, tailRecords, projection) : undefined,
 		};
 		// The cache keeps its own shallow copy; hits also hand out copies, so
 		// callers can never mutate the shared cached object.
@@ -805,13 +862,72 @@ async function scanSessionFileOnce(
 	}
 }
 
-async function collectSessionsFromFileStride(
+/**
+ * What a whole-id lookup reads of `file` ({@link sessionHoldingId}): its stat, and its header judged by the
+ * stored-header rule ({@link storedListHeader}) from the file's 4 KB prefix as stored now (the stored header
+ * window only when the header line runs past it), with nothing cached. No other byte is read, so no entry's
+ * text, no message count and no status is known, and the {@link ResolvedSession} holds none: `assistantTurns` is unset when the
+ * prefix holds no turn of a file longer than it, and a compaction's title is taken only when the prefix holds
+ * the whole journal. A full rewrite that races the read runs it again from a new stat.
+ */
+async function scanSessionHead(file: string, storage: SessionStorage): Promise<ResolvedSession | undefined> {
+	try {
+		return await retryRacedRead(async () => {
+			// A key-indexed store answers the synchronous stat only for a path it loaded.
+			await storage.load?.({ paths: [file] });
+			let stat: SessionStorageStat;
+			try {
+				stat = storage.statSync(file);
+			} catch {
+				return undefined;
+			}
+			try {
+				const [content, , title] = await readStoredSlices(storage, file, SESSION_LIST_PREFIX_BYTES, 0);
+				const { size, mtime } = stat;
+				const header = await storedListHeader(file, storage, content, title, size);
+				if (!header) return undefined;
+				const headEntries = parseJsonlLenient<FileEntry>(content).filter(isRecord);
+				const complete =
+					size <= SESSION_LIST_PREFIX_BYTES && Buffer.byteLength(content) < SESSION_LIST_PREFIX_BYTES;
+				let assistantTurns = 0;
+				for (const entry of headEntries) {
+					if (entry.type === "message" && entry.message?.role === "assistant") assistantTurns++;
+				}
+				assistantTurns = Math.max(assistantTurns, countAssistantMarkers(content));
+				return {
+					path: file,
+					id: header.id,
+					cwd: header.cwd ?? "",
+					title: listedTitle(
+						header,
+						complete ? applyRecordsForReader(headEntries, completeProjection(headEntries)) : [],
+					),
+					parentSessionPath: header.parentSession,
+					continuationOf: header.continuationOf,
+					created: new Date(header.timestamp ?? ""),
+					modified: mtime,
+					// A turn the prefix misses is unknown, not absent.
+					assistantTurns: assistantTurns === 0 && size > SESSION_LIST_PREFIX_BYTES ? undefined : assistantTurns,
+					size,
+				};
+			} catch (error) {
+				// A raced read runs the whole scan again from a new stat.
+				if (error instanceof SessionReadConflictError) throw error;
+				return undefined;
+			}
+		});
+	} catch {
+		return undefined;
+	}
+}
+
+async function collectSessionsFromFileStride<T>(
 	files: readonly string[],
-	scan: (file: string) => Promise<SessionInfo | undefined>,
+	scan: (file: string) => Promise<T | undefined>,
 	startIndex: number,
 	stride: number,
-): Promise<SessionInfo[]> {
-	const sessions: SessionInfo[] = [];
+): Promise<T[]> {
+	const sessions: T[] = [];
 
 	for (let i = startIndex; i < files.length; i += stride) {
 		const session = await scan(files[i]);
@@ -822,10 +938,10 @@ async function collectSessionsFromFileStride(
 }
 
 /** The rows `scan` returns for `files`, newest first, read by a bounded number of workers striding over `files`. */
-async function collectSessions(
+async function collectSessions<T extends Pick<ResolvedSession, "modified" | "created" | "path">>(
 	files: readonly string[],
-	scan: (file: string) => Promise<SessionInfo | undefined>,
-): Promise<SessionInfo[]> {
+	scan: (file: string) => Promise<T | undefined>,
+): Promise<T[]> {
 	const workerCount = getSessionListWorkerCount(files.length);
 	const sessions =
 		workerCount === 1
@@ -843,8 +959,7 @@ async function collectSessions(
 
 /**
  * The sessions `files` hold, newest first. `fresh` (a lookup that opens what it finds) reads each head as stored
- * now, judges stored headers and caches nothing ({@link scanSessionFileOnce}); a listing keeps the cache. Without
- * `lineScan` no line pass reads past the windows.
+ * now, judges stored headers and caches nothing ({@link scanSessionFileOnce}); a listing keeps the cache.
  */
 function collectSessionsFromFiles(
 	files: string[],
@@ -1239,14 +1354,23 @@ async function readListedHead(
 ): Promise<ListedHead | undefined> {
 	try {
 		const [content, , adoption] = await readListSlices(storage, file, 0, stat.size);
-		const { entries } = parseListedHead(content, "");
+		const entries = parseJsonlLenient<FileEntry>(content).filter(isRecord);
 		const header = await listedHeader(file, storage, adoption, stat.size);
 		if (!header) return undefined;
+		let effective = entries;
+		if (header.title === undefined && !header.hasTitleSlot && entries.some(entry => entry.type === "compaction")) {
+			const complete =
+				stat.size <= SESSION_LIST_PREFIX_BYTES && Buffer.byteLength(adoption.head) < SESSION_LIST_PREFIX_BYTES
+					? parseJsonlLenient<FileEntry>(adoption.head).filter(isRecord)
+					: undefined;
+			const projection = await listingProjection(file, storage, entries, complete);
+			effective = applyRecordsForReader(entries, projection);
+		}
 		return {
 			path: file,
 			id: header.id,
 			cwd: header.cwd ?? "",
-			title: listedTitle(header, entries),
+			title: listedTitle(header, effective),
 			created: new Date(header.timestamp ?? ""),
 			modified: stat.mtime,
 		};
@@ -1827,7 +1951,7 @@ export async function findSessionContinuation(
 /** The session a resume key names, and the copy of its conversation to open (see {@link resolveResumeTarget}). */
 export interface ResumeTarget {
 	/** The copy to open: `match`, or the copy its conversation went on in. */
-	session: SessionInfo;
+	session: ResolvedSession;
 	/** Set when `session` is not the session the key named; the caller reports it to the user. */
 	continuation?: SessionContinuation;
 }
@@ -2653,24 +2777,22 @@ function isSessionStorage(value: SessionStorage | ResolveResumableSessionOptions
  * `sessionArg`: each file's stored header is read, and within a group the
  * session a listing puts first among those whose header holds the id wins.
  * A file whose header names another session, or no session, is no match. A
- * lookup reads no status and no line pass: only each file's 4 KB prefix (the
- * stored header window only when the header line runs past it), so a large
- * session costs no read past it before the open that follows reads it.
+ * lookup reads only each file's 4 KB prefix (the stored header window only
+ * when the header line runs past it), so a large session costs no read past
+ * it before the open that follows reads it, and its match is the session's
+ * {@link ResolvedSession}: no entry's text and no status ({@link scanSessionHead}).
  */
 async function sessionHoldingId(
 	sessionArg: string,
 	groups: ReadonlyArray<readonly string[]>,
 	storage: SessionStorage,
-): Promise<SessionInfo | undefined> {
+): Promise<ResolvedSession | undefined> {
+	const id = sessionArg.toLowerCase();
 	for (const files of groups) {
 		if (files.length === 0) continue;
-		// The fresh scan judges the stored header, even when size and time match a cached listing.
-		const sessions = await collectSessionsFromFiles([...files], storage, {
-			withStatus: false,
-			fresh: true,
-			lineScan: false,
-		});
-		const match = findResumeMatch(sessions, sessionArg, true);
+		// The fresh read judges the stored header, even when size and time match a cached listing.
+		const sessions = await collectSessions(files, file => scanSessionHead(file, storage));
+		const match = sessions.find(session => session.id.toLowerCase() === id);
 		if (match) return match;
 	}
 	return undefined;
@@ -3016,10 +3138,7 @@ async function resolveResumable(
 		cwd: "",
 		created: new Date(0),
 		modified: new Date(0),
-		messageCount: 0,
 		size: 0,
-		firstMessage: "",
-		allMessagesText: "",
 	};
 	return { session, scope: "archive" };
 }

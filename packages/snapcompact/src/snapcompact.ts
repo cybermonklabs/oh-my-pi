@@ -633,6 +633,8 @@ export interface Archive {
 	/** Full kept archive source (oldest to newest, normalized, bounded to the
 	 *  rendered budget) — the single source re-rendered each compaction. */
 	text?: string;
+	/** The layout's kept text when a stored variant records its full source in {@link text}. */
+	renderedText?: string;
 	/** Oldest text region kept verbatim around the imaged middle. */
 	textHead?: string;
 	/** Newest text region kept verbatim around the imaged middle. */
@@ -648,6 +650,8 @@ export interface Archive {
 export interface ArchiveView {
 	summary: string;
 	archive: Archive;
+	/** The rendered guide combined with the entry's summary when this variant was persisted. */
+	renderedSummary?: string;
 	/** Of a stored {@link Archive.withoutThinking}: the id of the compaction
 	 *  entry it was made for, whose summary's own words its `summary` holds.
 	 *  Absent on one stored before this was recorded. */
@@ -1796,6 +1800,7 @@ function validateArchive(candidate: unknown): Archive | undefined {
 	const text = typeof archive.text === "string" && archive.text.length > 0 ? archive.text : undefined;
 	const textHead = typeof archive.textHead === "string" && archive.textHead.length > 0 ? archive.textHead : undefined;
 	const textTail = typeof archive.textTail === "string" && archive.textTail.length > 0 ? archive.textTail : undefined;
+	const renderedText = typeof archive.renderedText === "string" ? archive.renderedText : undefined;
 	// A text-only archive (everything fit in the plain-text regions) is valid;
 	// only an archive carrying neither frames nor text is empty.
 	if (frames.length === 0 && text === undefined && textHead === undefined && textTail === undefined) return undefined;
@@ -1804,6 +1809,7 @@ function validateArchive(candidate: unknown): Archive | undefined {
 		totalChars: typeof archive.totalChars === "number" ? archive.totalChars : 0,
 		truncatedChars: typeof archive.truncatedChars === "number" ? archive.truncatedChars : 0,
 		...(text !== undefined ? { text } : {}),
+		...(renderedText !== undefined ? { renderedText } : {}),
 		...(textHead !== undefined ? { textHead } : {}),
 		...(textTail !== undefined ? { textTail } : {}),
 	};
@@ -1815,25 +1821,46 @@ export function getPreservedArchive(preserveData: Record<string, unknown> | unde
 	const slot = preserveData?.[PRESERVE_KEY];
 	const archive = validateArchive(slot);
 	if (!archive || !isRecord(slot) || !isRecord(slot.withoutThinking)) return archive;
-	const { summary, archive: variant, forEntry } = slot.withoutThinking;
+	const { summary, renderedSummary, archive: variant, forEntry } = slot.withoutThinking;
 	if (typeof summary !== "string" || !summary) return archive;
 	const variantArchive = validateArchive(variant);
 	if (!variantArchive) return archive;
 	const view: ArchiveView = { summary, archive: variantArchive };
+	if (typeof renderedSummary === "string") view.renderedSummary = renderedSummary;
 	if (typeof forEntry === "string") view.forEntry = forEntry;
 	return { ...archive, withoutThinking: view };
 }
 
-/**
- * `archive`'s stored no-reasoning variant ({@link Archive.withoutThinking}) for the compaction entry `entryId` holding
- * it: a variant holds the own words of the summary of the entry it was made for, so another entry that holds the same
- * archive object reads none and gets its own. A variant that names no entry (stored before that was recorded), and
- * any variant for a reader that names no entry, is read as stored.
- */
-export function storedVariantFor(archive: Archive, entryId: string | undefined): ArchiveView | undefined {
+/** A stored variant must still describe both the summary and the archive its entry holds. */
+export function storedVariantFor(
+	archive: Archive,
+	entryId: string | undefined,
+	summary: string,
+	details?: CompactionDetails,
+): ArchiveView | undefined {
 	const variant = archive.withoutThinking;
-	if (!variant) return undefined;
-	return entryId === undefined || variant.forEntry === undefined || variant.forEntry === entryId ? variant : undefined;
+	if (!variant || (entryId !== undefined && variant.forEntry !== undefined && variant.forEntry !== entryId)) {
+		return undefined;
+	}
+	if (
+		variant.renderedSummary === undefined ||
+		variant.summary !== viewSummary(summary, variant.renderedSummary, true)
+	) {
+		return undefined;
+	}
+	const archiveText = archiveTextWithoutThinking(archive);
+	if (!archiveText || variant.archive.text !== archiveText) return undefined;
+	const head = variant.archive.textHead ?? "";
+	const tail = variant.archive.textTail ?? "";
+	const sourceTail = tail.startsWith(DIM_ON) ? tail.slice(DIM_ON.length) : tail;
+	if (!archiveText.startsWith(head) || !archiveText.endsWith(sourceTail)) return undefined;
+	const fileOps = createFileOps();
+	for (const file of details?.readFiles ?? []) fileOps.read.add(file);
+	for (const file of details?.modifiedFiles ?? []) fileOps.edited.add(file);
+	const files = computeFileLists(fileOps);
+	const expectedFiles = formatFileList(files.readFiles, files.modifiedFiles, fileOps.read);
+	if ((summaryFileSection(variant.renderedSummary) ?? "") !== expectedFiles) return undefined;
+	return variant;
 }
 
 /** Drop the persisted frame archive ({@link PRESERVE_KEY}) from `preserveData`,
@@ -2238,7 +2265,8 @@ function docSlices(middle: string, frames: readonly Frame[]): string[] | undefin
  * source does not split into the recorded frames.
  */
 function framePages(archive: Archive): string[] | undefined {
-	const { text, frames } = archive;
+	const { frames } = archive;
+	const text = archive.renderedText ?? archive.text;
 	const head = archive.textHead ?? "";
 	const tail = archive.textTail ?? "";
 	if (!text || text.length < head.length + tail.length || !text.startsWith(head) || !text.endsWith(tail)) {
@@ -2544,6 +2572,11 @@ function sourceForReaderWithoutThinking(archive: Archive): string {
 		.join(NEWLINE_GLYPH);
 }
 
+/** Source text for a persisted no-reasoning view, before the frame layout bounds its display. */
+export function archiveTextWithoutThinking(archive: Archive): string {
+	return elideDataUrls(textWithoutThinking(elideDataUrls(sourceForReaderWithoutThinking(archive), "archive")));
+}
+
 /**
  * What a reader that excludes assistant reasoning reads for the compaction
  * entry `entryId` whose summary is `summary` and archive `archive`: the
@@ -2564,7 +2597,7 @@ export function viewWithoutThinking(
 	details?: CompactionDetails,
 	entryId?: string,
 ): ArchiveView {
-	const stored = storedVariantFor(archive, entryId);
+	const stored = storedVariantFor(archive, entryId, summary, details);
 	if (stored) return stored;
 	if (!archiveIncludesThinking(summary, archive)) return { summary, archive };
 	const source = sourceForReaderWithoutThinking(archive);

@@ -1370,6 +1370,10 @@ fn patch_record(id: &str, parent: &str, patches: Value) -> Value {
 	json!({"type": "custom", "customType": "entry_patch", "id": id, "parentId": parent, "timestamp": "t", "data": {"patches": patches}})
 }
 
+fn prune_record(id: &str, parent: &str, entry_id: &str) -> Value {
+	json!({"type": "custom", "customType": "tool_result_prune", "id": id, "parentId": parent, "timestamp": "t", "data": {"results": [{"entryId": entry_id, "notice": "prune notice", "prunedAt": 10}]}})
+}
+
 /// A `get_subagent_messages` answer as the server's reader gives one: the
 /// window's entries, and the messages of its message entries.
 fn subagent_reply(file: &str, from_byte: i64, next_byte: i64, entries: Vec<Value>) -> Value {
@@ -1379,6 +1383,57 @@ fn subagent_reply(file: &str, from_byte: i64, next_byte: i64, entries: Vec<Value
 		.map(|entry| entry["message"].clone())
 		.collect();
 	json!({"sessionFile": file, "fromByte": from_byte, "nextByte": next_byte, "reset": false, "entries": entries, "messages": messages})
+}
+
+#[test]
+fn get_subagent_messages_keeps_the_projected_reset_messages() {
+	let (client, _events, mut server) = connect(ready_v1(), Vec::new());
+	let script = thread::spawn(move || {
+		let request = server.expect("get_subagent_messages");
+		assert_eq!(request["fromByte"], 100);
+		assert_eq!(request["projectionRevision"], "");
+		let held = json!({
+			"type": "custom_message", "customType": "withheld_entry", "id": "held",
+			"parentId": null, "timestamp": "t", "content": "held is withheld", "display": true
+		});
+		let mut reply = subagent_reply("/s.jsonl", 0, 175, vec![
+			held,
+			user_entry("visible", Some("held"), "visible neighbor"),
+		]);
+		reply["reset"] = json!(true);
+		reply["projectionRevision"] = json!("conflict");
+		reply["messages"].as_array_mut().unwrap().insert(
+			0,
+			json!({
+				"role": "custom", "customType": "withheld_entry", "content": "held is withheld",
+				"timestamp": 1, "display": true
+			}),
+		);
+		server.respond(&request, reply);
+		server
+	});
+	let read = client
+		.get_subagent_messages(&GetSubagentMessagesCommand {
+			session_file: Some("/s.jsonl".into()),
+			from_byte: Some(100),
+			projection_revision: Some(String::new()),
+			..GetSubagentMessagesCommand::default()
+		})
+		.unwrap();
+	drop(script.join().unwrap());
+
+	assert!(read.reply.reset);
+	assert_eq!(read.reply.projection_revision.as_deref(), Some("conflict"));
+	assert_eq!(read.reply.entries[0]["id"], "held");
+	let messages = serde_json::to_value(&read.reply.messages).unwrap();
+	assert!(
+		messages
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|message| message["content"] == "visible neighbor")
+	);
+	assert_eq!(messages[0]["customType"], "withheld_entry");
 }
 
 fn ids_and_parents(entries: &[Map<String, Value>]) -> Vec<(Value, Value)> {
@@ -1428,6 +1483,7 @@ fn get_subagent_messages_returns_the_patch_of_a_later_record() {
 		subagent_id: None,
 		session_file: Some(file.to_owned()),
 		from_byte,
+		..GetSubagentMessagesCommand::default()
 	};
 	let mut first = client
 		.get_subagent_messages(&command("/s.jsonl", None))
@@ -1496,6 +1552,7 @@ fn get_subagent_messages_applies_a_record_within_its_reply() {
 		subagent_id: None,
 		session_file: Some(file.to_owned()),
 		from_byte,
+		..GetSubagentMessagesCommand::default()
 	};
 	let read = client
 		.get_subagent_messages(&command("/s.jsonl", Some(100)))
@@ -1524,6 +1581,480 @@ fn get_subagent_messages_applies_a_record_within_its_reply() {
 			.collect::<Vec<_>>(),
 		[json!({"entryId": "a0", "message": {"elidedOutputTokens": 9}})]
 	);
+}
+
+// The server applies a window's patch and prune records in journal order; the
+// client applies them again within the reply. If it applied the patch records
+// alone, a patch the prune came after would bring the pruned output back (a
+// later prune must leave the prune notice).
+#[test]
+fn get_subagent_messages_keeps_journal_order_within_a_reply() {
+	let patch = patch_record(
+		"p1",
+		"t1",
+		json!([{"entryId": "t1", "message": {"content": [{"type": "text", "text": "patched output"}]}}]),
+	);
+	let prune = prune_record("x1", "t1", "t1");
+	let mut wrong = Vec::new();
+	for (order, records, expected) in [
+		("prune only", vec![prune.clone()], "prune notice"),
+		("patch then prune", vec![patch.clone(), prune.clone()], "prune notice"),
+		("prune then patch", vec![prune.clone(), patch.clone()], "patched output"),
+		("patch only", vec![patch.clone()], "patched output"),
+	] {
+		// As the server sends it (records applied) and as an older one did (not
+		// applied).
+		for served in [expected, "heavy"] {
+			let (client, _events, mut server) = connect(ready_v1(), Vec::new());
+			let mut window = vec![user_entry("u1", None, "go"), tool_result_entry("t1", "u1", served)];
+			window.extend(records.iter().cloned());
+			let script = thread::spawn(move || {
+				let request = server.expect("get_subagent_messages");
+				server.respond(&request, subagent_reply("/s.jsonl", 0, 100, window));
+				server
+			});
+			let read = client
+				.get_subagent_messages(&GetSubagentMessagesCommand {
+					session_file: Some("/s.jsonl".into()),
+					..GetSubagentMessagesCommand::default()
+				})
+				.unwrap();
+			drop(script.join().unwrap());
+
+			let expected = json!([{"type": "text", "text": expected}]);
+			let result = read.reply.entries.iter().find(|entry| entry["id"] == "t1");
+			let messages = serde_json::to_value(&read.reply.messages).unwrap();
+			// The result entry's content, its message's content, and the patches
+			// listed.
+			let got = (
+				result.map(|entry| entry["message"]["content"].clone()),
+				messages[1]["content"].clone(),
+				read.entry_patches.len(),
+			);
+			if got != (Some(expected.clone()), expected, 0) {
+				wrong.push(format!("{order}, served {served:?}: got {got:?}"));
+			}
+		}
+	}
+	assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// A prune can land in a later window than the result it blanks, and a patch
+// can follow that prune in a window after it. The client lists each as a
+// patch in file order, so a caller that holds the result shows the notice
+// after the prune and the patch after the later patch.
+#[test]
+fn get_subagent_messages_returns_the_prune_of_an_earlier_reply() {
+	let (client, _events, mut server) = connect(ready_v1(), Vec::new());
+	let patched = json!([{"entryId": "t1", "message": {"content": [{"type": "text", "text": "patched output"}]}}]);
+	let later =
+		json!([{"entryId": "t1", "message": {"content": [{"type": "text", "text": "later patch"}]}}]);
+	let replies = vec![
+		subagent_reply("/s.jsonl", 0, 100, vec![
+			user_entry("u1", None, "go"),
+			tool_result_entry("t1", "u1", "patched output"),
+			patch_record("p1", "t1", patched),
+		]),
+		subagent_reply("/s.jsonl", 100, 200, vec![prune_record("x1", "p1", "t1")]),
+		subagent_reply("/s.jsonl", 200, 300, vec![patch_record("p2", "x1", later)]),
+	];
+	let script = thread::spawn(move || {
+		for reply in replies {
+			let request = server.expect("get_subagent_messages");
+			server.respond(&request, reply);
+		}
+		server
+	});
+	let command = |from_byte| GetSubagentMessagesCommand {
+		session_file: Some("/s.jsonl".into()),
+		from_byte,
+		..GetSubagentMessagesCommand::default()
+	};
+	let mut first = client.get_subagent_messages(&command(None)).unwrap();
+	let mut shown = Vec::new();
+	for from_byte in [100, 200] {
+		let read = client
+			.get_subagent_messages(&command(Some(from_byte)))
+			.unwrap();
+		// What a caller that holds the earlier entries does with the patches.
+		for patch in &read.entry_patches {
+			let id = entry_patches::patch_entry_id(patch);
+			if let Some(target) = first
+				.reply
+				.entries
+				.iter_mut()
+				.find(|entry| entry["id"] == id)
+				&& entry_patches::entry_accepts_patch(target, patch)
+			{
+				entry_patches::set_patched_fields(target, patch);
+			}
+		}
+		let held = first.reply.entries.iter().find(|entry| entry["id"] == "t1");
+		shown.push(held.unwrap()["message"]["content"].clone());
+	}
+	drop(script.join().unwrap());
+
+	assert_eq!(shown, [
+		json!([{"type": "text", "text": "prune notice"}]),
+		json!([{"type": "text", "text": "later patch"}]),
+	]);
+	let held = first.reply.entries.iter().find(|entry| entry["id"] == "t1");
+	assert_eq!(held.unwrap()["message"]["prunedAt"], 10);
+	// The caller decodes the entry's message again; the wire type holds
+	// `prunedAt` as a float.
+	let message = AgentMessage::from_value(held.unwrap()["message"].clone()).unwrap();
+	let decoded = serde_json::to_value(&message).unwrap();
+	assert_eq!(decoded["prunedAt"].as_f64(), Some(10.0));
+	assert_eq!(decoded["content"], json!([{"type": "text", "text": "later patch"}]));
+}
+
+// A record can lie before the result it names, and a window read can end
+// between them. The client holds the record and sets its fields when the
+// result arrives, so the result reads as a read of the whole transcript gives
+// it. If the client only listed the record, the caller, which holds no entry
+// with that id yet, would have nothing to apply it to and the prune would be
+// lost.
+#[test]
+fn get_subagent_messages_holds_a_record_read_before_its_target() {
+	let (client, _events, mut server) = connect(ready_v1(), Vec::new());
+	let rows = || {
+		vec![
+			user_entry("u1", None, "go"),
+			prune_record("x1", "u1", "t1"),
+			tool_result_entry("t1", "x1", "heavy tool output"),
+			tool_result_entry("t2", "t1", "heavy tool output"),
+		]
+	};
+	let replies = vec![
+		subagent_reply("/s.jsonl", 0, 100, rows()[..2].to_vec()),
+		subagent_reply("/s.jsonl", 100, 200, rows()[2..].to_vec()),
+		// Control: the same transcript in one reply.
+		subagent_reply("/whole.jsonl", 0, 200, rows()),
+	];
+	let script = thread::spawn(move || {
+		for reply in replies {
+			let request = server.expect("get_subagent_messages");
+			server.respond(&request, reply);
+		}
+		server
+	});
+	let command = |file: &str, from_byte| GetSubagentMessagesCommand {
+		session_file: Some(file.into()),
+		from_byte,
+		..GetSubagentMessagesCommand::default()
+	};
+	let contents = |read: &SubagentTranscriptRead| {
+		read
+			.reply
+			.entries
+			.iter()
+			.filter(|entry| entry["type"] == "message")
+			.filter(|entry| entry["message"]["role"] == "toolResult")
+			.map(|entry| (entry["id"].clone(), entry["message"]["content"].clone()))
+			.collect::<Vec<_>>()
+	};
+	let first = client
+		.get_subagent_messages(&command("/s.jsonl", None))
+		.unwrap();
+	// The first reply lists the record whose target it has not read.
+	assert_eq!(
+		first
+			.entry_patches
+			.iter()
+			.map(|patch| entry_patches::patch_entry_id(patch))
+			.collect::<Vec<_>>(),
+		["t1"]
+	);
+	let second = client
+		.get_subagent_messages(&command("/s.jsonl", Some(100)))
+		.unwrap();
+	let whole = client
+		.get_subagent_messages(&command("/whole.jsonl", None))
+		.unwrap();
+	drop(script.join().unwrap());
+
+	let want = vec![
+		(json!("t1"), json!([{"type": "text", "text": "prune notice"}])),
+		(json!("t2"), json!([{"type": "text", "text": "heavy tool output"}])),
+	];
+	assert_eq!(contents(&whole), want);
+	assert_eq!(contents(&second), want);
+	assert!(second.entry_patches.is_empty());
+}
+
+// Two entries of a transcript can share an id. Of the entries that share an
+// id, a record names the last in the file, so a read of the whole transcript
+// sets the record's fields on the later entry and leaves the earlier one as
+// written. Each row reads in replies as a caller following
+// `get_subagent_messages`'s contract and compares with one reply of the whole
+// transcript. If the client kept a record on the first entry with its id, the
+// earlier entry would show the record and the later one would not.
+
+/// What a caller of `get_subagent_messages` holds.
+#[derive(Default)]
+struct SubagentCaller {
+	held: Vec<Map<String, Value>>,
+	next: i64,
+}
+
+impl SubagentCaller {
+	/// Reads the next reply of `file` and does with it what
+	/// `get_subagent_messages`'s contract says a caller does.
+	fn read(&mut self, client: &Client, file: &str) -> SubagentTranscriptRead {
+		let read = client
+			.get_subagent_messages(&GetSubagentMessagesCommand {
+				session_file: Some(file.into()),
+				from_byte: Some(self.next),
+				..GetSubagentMessagesCommand::default()
+			})
+			.unwrap();
+		if read.reply.reset {
+			self.held.clear();
+		}
+		for restored in &read.restored_entries {
+			if let Some(at) = self
+				.held
+				.iter()
+				.rposition(|entry| entry["id"] == restored["id"])
+			{
+				self.held[at] = restored.clone();
+			}
+		}
+		for patch in &read.entry_patches {
+			let id = entry_patches::patch_entry_id(patch);
+			if let Some(target) = self.held.iter_mut().rev().find(|entry| entry["id"] == id)
+				&& entry_patches::entry_accepts_patch(target, patch)
+			{
+				entry_patches::set_patched_fields(target, patch);
+			}
+		}
+		self.held.extend(read.reply.entries.iter().cloned());
+		self.next = read.reply.next_byte;
+		read
+	}
+}
+
+/// Answers `get_subagent_messages` requests with `replies` in turn; gives the
+/// server back with the `fromByte` of each request. A test drops its client
+/// before it joins, so a client that asks for fewer replies than the script
+/// holds ends the script, and the test's asserts report what it asked.
+fn answer_each(
+	mut server: Server,
+	replies: Vec<Value>,
+) -> thread::JoinHandle<(Server, Vec<Value>)> {
+	thread::spawn(move || {
+		let mut froms = Vec::new();
+		for reply in replies {
+			let mut line = String::new();
+			if server.input.read_line(&mut line).unwrap() == 0 {
+				break;
+			}
+			let request: Value = serde_json::from_str(&line).unwrap();
+			assert_eq!(request["type"], "get_subagent_messages", "{request}");
+			froms.push(request["fromByte"].clone());
+			server.respond(&request, reply);
+		}
+		(server, froms)
+	})
+}
+
+/// The texts of the tool results among `entries`, in order.
+fn result_texts(entries: &[Map<String, Value>]) -> Vec<Value> {
+	entries
+		.iter()
+		.filter(|entry| entry["type"] == "message" && entry["message"]["role"] == "toolResult")
+		.map(|entry| entry["message"]["content"][0]["text"].clone())
+		.collect()
+}
+
+fn duplicate_rows() -> Vec<Value> {
+	vec![
+		user_entry("u1", None, "go"),
+		tool_result_entry("t1", "u1", "first output"),
+		prune_record("x1", "u1", "t1"),
+		tool_result_entry("t1", "u1", "second output"),
+	]
+}
+
+#[test]
+fn get_subagent_messages_moves_a_held_record_to_a_later_entry_with_its_id() {
+	let (client, _events, server) = connect(ready_v1(), Vec::new());
+	let rows = duplicate_rows();
+	let (user, first, prune, second) = (&rows[0], &rows[1], &rows[2], &rows[3]);
+	let script = answer_each(server, vec![
+		subagent_reply("/s.jsonl", 0, 100, vec![user.clone(), prune.clone()]),
+		subagent_reply("/s.jsonl", 100, 200, vec![first.clone()]),
+		subagent_reply("/s.jsonl", 200, 300, vec![second.clone()]),
+		// Control: the same transcript in one reply.
+		subagent_reply("/whole.jsonl", 0, 300, vec![
+			user.clone(),
+			prune.clone(),
+			first.clone(),
+			second.clone(),
+		]),
+	]);
+	let mut caller = SubagentCaller::default();
+	let replies: Vec<_> = (0..3).map(|_| caller.read(&client, "/s.jsonl")).collect();
+	let whole = SubagentCaller::default().read(&client, "/whole.jsonl");
+	drop(client);
+	let (_server, froms) = script.join().unwrap();
+
+	assert_eq!(result_texts(&whole.reply.entries), [json!("first output"), json!("prune notice")]);
+	assert_eq!(result_texts(&caller.held), result_texts(&whole.reply.entries));
+	assert!(replies.iter().all(|read| !read.reply.reset));
+	assert_eq!(froms, [json!(0), json!(100), json!(200), json!(0)]);
+	assert_eq!(result_texts(&replies[2].restored_entries), [json!("first output")]);
+	assert!(replies[2].unrestored_entry_ids.is_empty());
+}
+
+#[test]
+fn get_subagent_messages_reads_again_when_it_cannot_set_an_entry_back() {
+	let rows = duplicate_rows();
+	for (shape, windows) in [
+		("record in the earlier entry's reply", vec![rows[..3].to_vec(), rows[3..].to_vec()]),
+		("record in a reply between them", vec![
+			rows[..2].to_vec(),
+			rows[2..3].to_vec(),
+			rows[3..].to_vec(),
+		]),
+	] {
+		let (client, _events, server) = connect(ready_v1(), Vec::new());
+		let count = windows.len() as i64;
+		let mut replies: Vec<Value> = windows
+			.into_iter()
+			.zip(0..)
+			.map(|(window, index)| subagent_reply("/s.jsonl", 100 * index, 100 * (index + 1), window))
+			.collect();
+		// The client reads again from byte 0: the whole transcript.
+		replies.push(subagent_reply("/s.jsonl", 0, 100 * count, rows.clone()));
+		replies.push(subagent_reply("/whole.jsonl", 0, 100 * count, rows.clone()));
+		let script = answer_each(server, replies);
+		let mut caller = SubagentCaller::default();
+		let last = (0..count)
+			.map(|_| caller.read(&client, "/s.jsonl"))
+			.last()
+			.unwrap();
+		let whole = SubagentCaller::default().read(&client, "/whole.jsonl");
+		drop(client);
+		let (_server, froms) = script.join().unwrap();
+
+		assert_eq!(
+			result_texts(&whole.reply.entries),
+			[json!("first output"), json!("prune notice")],
+			"{shape}"
+		);
+		assert_eq!(result_texts(&caller.held), result_texts(&whole.reply.entries), "{shape}");
+		assert!(last.reply.reset, "{shape}");
+		assert_eq!(last.reply.from_byte, 0, "{shape}");
+		assert_eq!(
+			froms[froms.len() - 3..froms.len() - 1],
+			[json!(100 * (count - 1)), json!(0)],
+			"{shape}"
+		);
+	}
+}
+
+#[test]
+fn get_subagent_messages_lists_an_entry_reading_again_cannot_set_back() {
+	// A transcript longer than one server window: from byte 0 the window ends
+	// after the prune, so a read again reaches the same two replies.
+	let (client, _events, server) = connect(ready_v1(), Vec::new());
+	let rows = duplicate_rows();
+	let head = subagent_reply("/s.jsonl", 0, 100, rows[..3].to_vec());
+	let tail = subagent_reply("/s.jsonl", 100, 200, rows[3..].to_vec());
+	let script = answer_each(server, vec![head.clone(), tail.clone(), head, tail]);
+	let mut caller = SubagentCaller::default();
+	let replies: Vec<_> = (0..3).map(|_| caller.read(&client, "/s.jsonl")).collect();
+	drop(client);
+	let (_server, froms) = script.join().unwrap();
+
+	assert_eq!(
+		replies
+			.iter()
+			.map(|read| read.reply.reset)
+			.collect::<Vec<_>>(),
+		[false, true, false]
+	);
+	assert_eq!(froms, [json!(0), json!(100), json!(0), json!(100)]);
+	assert_eq!(result_texts(&replies[2].reply.entries), [json!("prune notice")]);
+	assert_eq!(replies[2].unrestored_entry_ids, ["t1"]);
+}
+
+#[test]
+fn get_subagent_messages_distinct_ids_take_no_restore() {
+	let (client, _events, server) = connect(ready_v1(), Vec::new());
+	let script = answer_each(server, vec![
+		subagent_reply("/s.jsonl", 0, 100, vec![
+			user_entry("u1", None, "go"),
+			tool_result_entry("t1", "u1", "first output"),
+			prune_record("x1", "u1", "t1"),
+		]),
+		subagent_reply("/s.jsonl", 100, 200, vec![tool_result_entry("t2", "u1", "second output")]),
+	]);
+	let mut caller = SubagentCaller::default();
+	let replies: Vec<_> = (0..2).map(|_| caller.read(&client, "/s.jsonl")).collect();
+	drop(client);
+	let (_server, froms) = script.join().unwrap();
+
+	assert_eq!(result_texts(&caller.held), [json!("prune notice"), json!("second output")]);
+	assert!(replies.iter().all(|read| !read.reply.reset));
+	assert_eq!(froms, [json!(0), json!(100)]);
+}
+
+// A current server sets `projectionRevision` on every reply. `messages` must
+// follow the entries the client patched there too, and keep the server's
+// withheld placeholders in their places.
+#[test]
+fn get_subagent_messages_rebuilds_the_messages_of_a_projected_reply() {
+	let (client, _events, server) = connect(ready_v1(), Vec::new());
+	let projected = |mut reply: Value| {
+		reply["projectionRevision"] = json!("");
+		reply
+	};
+	let mut withheld = projected(subagent_reply("/s.jsonl", 200, 300, vec![
+		json!({"type": "custom_message", "customType": "withheld_entry", "id": "w1", "parentId": "u1", "timestamp": "t", "content": "Entry w1 withheld.", "display": true}),
+		tool_result_entry("t2", "w1", "heavy tool output"),
+		prune_record("x2", "t2", "t2"),
+	]));
+	withheld["messages"].as_array_mut().unwrap().insert(
+		0,
+		json!({"role": "custom", "customType": "withheld_entry", "content": "Entry w1 withheld.", "display": true, "timestamp": 4}),
+	);
+	let script = answer_each(server, vec![
+		projected(subagent_reply("/s.jsonl", 0, 100, vec![
+			user_entry("u1", None, "go"),
+			prune_record("x1", "u1", "t1"),
+		])),
+		projected(subagent_reply("/s.jsonl", 100, 200, vec![tool_result_entry(
+			"t1",
+			"x1",
+			"heavy tool output",
+		)])),
+		withheld,
+	]);
+	let mut caller = SubagentCaller::default();
+	let replies: Vec<_> = (0..3).map(|_| caller.read(&client, "/s.jsonl")).collect();
+	drop(client);
+	drop(script.join().unwrap());
+	let shown = |read: &SubagentTranscriptRead| {
+		serde_json::to_value(&read.reply.messages)
+			.unwrap()
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|message| match message["role"].as_str().unwrap() {
+				"toolResult" => {
+					format!("toolResult: {}", message["content"][0]["text"].as_str().unwrap())
+				},
+				role => role.to_owned(),
+			})
+			.collect::<Vec<_>>()
+	};
+
+	assert_eq!(result_texts(&replies[1].reply.entries), [json!("prune notice")]);
+	assert_eq!(shown(&replies[1]), ["toolResult: prune notice"]);
+	// Control: the placeholder stays among the messages, in its place.
+	assert_eq!(shown(&replies[2]), ["custom", "toolResult: prune notice"]);
 }
 
 // A poll ends where the file ends, so a record an elide pass appends last ends
@@ -1560,6 +2091,7 @@ fn get_subagent_messages_relinks_past_a_record_that_ended_an_earlier_reply() {
 		subagent_id: None,
 		session_file: Some(file.to_owned()),
 		from_byte,
+		..GetSubagentMessagesCommand::default()
 	};
 	let mut reads = Vec::new();
 	for (file, from_byte) in [

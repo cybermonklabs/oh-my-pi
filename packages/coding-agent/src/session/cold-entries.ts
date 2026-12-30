@@ -34,6 +34,7 @@ import {
 	COLD_OWNER,
 	COLD_ROLLOVER_REQUEST,
 	COLD_STORED_PROMPT_DIGEST,
+	COLD_SUMMARY_TARGETS,
 	type ColdEntryMarkSlots,
 	type ColdMessageSlots,
 	customMessageKind,
@@ -41,6 +42,7 @@ import {
 } from "./cold-message";
 import { belongsCold, type ColdBoundary, coldKindOf } from "./cold-entry-policy";
 import { type ColdEntryStore, type ColdRecord, paceCollection } from "./cold-entry-store";
+import { compactionRecordTargets } from "./compaction-provenance";
 import type { EntryPatchTargets } from "./entry-patches";
 import { forgetConvertMemo } from "./messages";
 import { isRolloverRequestEntry } from "./session-context";
@@ -62,6 +64,8 @@ export const COLD_STRING_MAX_UNITS = 64;
  * long measured session) fits, as do small tool and card details.
  */
 export const COLD_JSON_MAX_BYTES = 320;
+/** The {@link COLD_SUMMARY_TARGETS} of a cold `custom` entry whose record changes no summary's input. */
+const NO_SUMMARY_TARGETS: readonly string[] = Object.freeze([]);
 
 /** Fields that always stay data: the tree structure every walk reads. */
 const ENTRY_FIELDS_IN_MEMORY: ReadonlySet<string> = new Set(["type", "id", "parentId", "timestamp", "activeLeafId"]);
@@ -513,13 +517,17 @@ export function convertToColdEntry(
 	const record = former && store.holds(former, data) ? former : store.append(data);
 	delete slots[COLD_FORMER];
 	// Decided while every value is still in memory; see COLD_ROLLOVER_REQUEST, COLD_CUSTOM_MESSAGE_KIND,
-	// COLD_APPROVED_PLAN_FILE, COLD_EVAL_CALL and COLD_STORED_PROMPT_DIGEST.
+	// COLD_APPROVED_PLAN_FILE, COLD_EVAL_CALL, COLD_STORED_PROMPT_DIGEST and COLD_SUMMARY_TARGETS.
 	if (entry.type === "custom_message") setHiddenSlot(entry, COLD_ROLLOVER_REQUEST, isRolloverRequestEntry(entry));
 	else if (entry.type === "mode_change") setHiddenSlot(entry, COLD_APPROVED_PLAN_FILE, approvedPlanFileOf(entry));
 	else if (entry.type === "message" && isRecord(message) && message.role === "assistant") {
 		setHiddenSlot(entry, COLD_EVAL_CALL, isEvalActivityEntry(entry));
 	} else if (entry.type === "custom" && entry.customType === SYSTEM_PROMPT_CUSTOM_TYPE) {
 		setHiddenSlot(entry, COLD_STORED_PROMPT_DIGEST, storedPromptOfEntry(entry)?.digest ?? null);
+	}
+	if (entry.type === "custom") {
+		const targets = compactionRecordTargets(entry);
+		setHiddenSlot(entry, COLD_SUMMARY_TARGETS, targets.length > 0 ? targets : NO_SUMMARY_TARGETS);
 	}
 	const customKind = customMessageKind(entry);
 	if (customKind !== undefined) setHiddenSlot(entry, COLD_CUSTOM_MESSAGE_KIND, customKind);

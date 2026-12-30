@@ -16,13 +16,7 @@ import {
 	readFileRange,
 	stringifyDeepJson,
 } from "@oh-my-pi/pi-utils";
-import {
-	applyEntryPatches,
-	type EntryPatchRecord,
-	entryPatchMarkerAt,
-	entryPatchRecordsIn,
-	isEntryPatchRecord,
-} from "@oh-my-pi/pi-utils/entry-patches";
+import { ENTRY_PATCH_CUSTOM_TYPE, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 
 import { type ModelRegistry, probeModelApiKey } from "../config/model-registry";
 import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model-resolver";
@@ -35,6 +29,7 @@ import readPathTemplate from "../prompts/memories/read-path.md" with { type: "te
 import stageOneInputTemplate from "../prompts/memories/stage_one_input.md" with { type: "text" };
 import stageOneSystemTemplate from "../prompts/memories/stage_one_system.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
+import type { FileEntry } from "../session/session-entries";
 import { transcriptByteChunks } from "../session/session-loader";
 import {
 	defaultSessionStorage,
@@ -46,6 +41,16 @@ import {
 	type SessionStorage,
 	type SessionStorageStat,
 } from "../session/session-storage";
+import { observeSessionRead } from "../session/session-reader-census";
+import { TOOL_RESULT_PRUNE_CUSTOM_TYPE } from "../session/tool-result-prunes";
+import {
+	applyRecordsForReader,
+	FORK_CONFLICT_CUSTOM_TYPE,
+	isWithheldDecision,
+	type WithheldState,
+	withheldPlaceholderText,
+	withheldState,
+} from "../session/withheld";
 import {
 	claimStage1Jobs,
 	clearMemoryData as clearMemoryDataInDb,
@@ -821,20 +826,37 @@ function shouldPersistResponseItemForMemories(message: AgentMessage): boolean {
 	return false;
 }
 
-/**
- * The persistable messages of `payload`, complete lines of a rollout, each
- * carrying the fields `records` (the rollout's `entry_patch` records, in file
- * order) set on it, as a rollout written with those fields inline holds them.
- */
-function extractPersistableMessages(payload: string, records: readonly EntryPatchRecord[]): AgentMessage[] {
-	const rows = parseJsonlLenient(payload);
-	if (!Array.isArray(rows)) return [];
-	const entries: Record<string, unknown>[] = [];
-	// The records are applied from `records`, which holds every one in file order.
-	for (const row of rows) if (isRecord(row) && !isEntryPatchRecord(row)) entries.push(row);
-	if (records.length > 0) applyEntryPatches<object>([...entries, ...records]);
+interface RolloutRecords {
+	entries: FileEntry[];
+	state: WithheldState;
+}
+
+/** Complete lines of a rollout, with its journal records applied before any message is selected. */
+function extractPersistableMessages(payload: string, records: RolloutRecords): AgentMessage[] {
+	const rows = parseJsonlLenient<FileEntry>(payload);
+	const window = rows.filter(row => isRecord(row) && !isEntryPatchRecord(row));
+	const messagePositions: number[] = [];
+	for (const [index, row] of window.entries()) {
+		if (row.type === "message") messagePositions.push(index);
+	}
+	if (messagePositions.length === 0) return [];
+	const entries = applyRecordsForReader([...window, ...records.entries], {
+		window: true,
+		state: records.state,
+		decisions: records.entries,
+	});
 	const messages: AgentMessage[] = [];
-	for (const entry of entries) {
+	for (const index of messagePositions) {
+		const entry = entries[index]!;
+		if (entry.type === "custom_message" && records.state.open.has(entry.id)) {
+			messages.push({
+				role: "developer",
+				content: withheldPlaceholderText(entry.id),
+				attribution: "agent",
+				timestamp: Date.parse(entry.timestamp),
+			});
+			continue;
+		}
 		if (entry.type !== "message") continue;
 		const maybeMessage = entry.message;
 		if (!maybeMessage || typeof maybeMessage !== "object") continue;
@@ -887,7 +909,7 @@ async function* frontWindows(rollout: RolloutBytes): AsyncGenerator<Uint8Array> 
 /** Persistable messages from the end of the rollout, in reverse file order, read window by window. */
 async function* persistableMessagesFromBack(
 	rollout: RolloutBytes,
-	records: readonly EntryPatchRecord[],
+	records: RolloutRecords,
 ): AsyncGenerator<AgentMessage> {
 	const decoder = new TextDecoder();
 	let carry: Uint8Array | undefined;
@@ -934,7 +956,7 @@ async function* rolloutLineWindows(
 /** Persistable messages of a rollout read as `chunks`, in file order, with `records` applied. */
 async function* persistableMessagesFromChunks(
 	chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
-	records: readonly EntryPatchRecord[],
+	records: RolloutRecords,
 ): AsyncGenerator<AgentMessage> {
 	const decoder = new TextDecoder();
 	for await (const lines of rolloutLineWindows(chunks))
@@ -942,21 +964,43 @@ async function* persistableMessagesFromChunks(
 }
 
 /**
- * The `entry_patch` records of a rollout read as `chunks`, in file order. A
- * record sets fields on messages before it, so the messages are read after
- * every record is known. Only windows and lines that hold the record's custom
- * type are decoded and parsed: the scan reads the rollout but parses none of
- * its messages.
+ * A record can affect a message in any window. Gather records in file order
+ * before reading the messages, without retaining or parsing their bodies here.
  */
-async function rolloutPatchRecords(
-	chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
-): Promise<EntryPatchRecord[]> {
+async function rolloutRecords(chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>): Promise<RolloutRecords> {
 	const decoder = new TextDecoder();
-	const records: EntryPatchRecord[] = [];
+	const entries: FileEntry[] = [];
 	for await (const lines of rolloutLineWindows(chunks)) {
-		if (entryPatchMarkerAt(lines) !== -1) records.push(...entryPatchRecordsIn(decoder.decode(lines)));
+		const bytes = Buffer.from(lines.buffer, lines.byteOffset, lines.byteLength);
+		if (
+			!bytes.includes(ENTRY_PATCH_CUSTOM_TYPE) &&
+			!bytes.includes(TOOL_RESULT_PRUNE_CUSTOM_TYPE) &&
+			!bytes.includes(FORK_CONFLICT_CUSTOM_TYPE) &&
+			!bytes.includes("\\u")
+		) {
+			continue;
+		}
+		for (const line of decoder.decode(lines).split("\n")) {
+			if (
+				!line.includes(ENTRY_PATCH_CUSTOM_TYPE) &&
+				!line.includes(TOOL_RESULT_PRUNE_CUSTOM_TYPE) &&
+				!line.includes(FORK_CONFLICT_CUSTOM_TYPE) &&
+				!line.includes("\\u")
+			) {
+				continue;
+			}
+			const [entry] = parseJsonlLenient<FileEntry>(line);
+			if (
+				isRecord(entry) &&
+				(isEntryPatchRecord(entry) ||
+					isWithheldDecision(entry) ||
+					(entry.type === "custom" && entry.customType === TOOL_RESULT_PRUNE_CUSTOM_TYPE))
+			) {
+				entries.push(entry);
+			}
+		}
 	}
-	return records;
+	return { entries, state: withheldState(entries) };
 }
 
 /**
@@ -985,15 +1029,15 @@ const STAGE1_MESSAGE_JSON = { probeDepth: true } as const;
 /**
  * The stage-1 payload of the rollout whose persistable messages `messages`
  * gives in file order: the head, and when the whole does not fit, the tail,
- * read from the back windows of `rollout` (a file) with its `entry_patch`
- * records applied, or, with no file, kept from `messages` as they pass: the
+ * read from the back windows of `rollout` (a file) with its journal records
+ * applied, or, with no file, kept from `messages` as they pass: the
  * newest, the fewest whose text reaches the tail budget, as the back windows
  * would give them.
  */
 async function stage1Items(
 	messages: AsyncIterable<AgentMessage>,
 	tokenLimit: number,
-	rollout?: { bytes: RolloutBytes; records: readonly EntryPatchRecord[] },
+	rollout?: { bytes: RolloutBytes; records: RolloutRecords },
 ): Promise<string> {
 	const maxChars = tokenLimit * 4;
 	const headChars = Math.floor(maxChars * 0.6);
@@ -1085,10 +1129,10 @@ export async function buildStage1RolloutItems(
 			// Without chunked reads the text is read whole either way: once, for both passes.
 			if (!storage.readChunks) {
 				const whole = [new TextEncoder().encode(await storage.readText(rolloutPath))];
-				return stage1Items(persistableMessagesFromChunks(whole, await rolloutPatchRecords(whole)), tokenLimit);
+				return stage1Items(persistableMessagesFromChunks(whole, await rolloutRecords(whole)), tokenLimit);
 			}
 			const first = new Bun.CryptoHasher("sha256");
-			const records = await rolloutPatchRecords(hashedRolloutRead(rolloutPath, storage, first));
+			const records = await rolloutRecords(hashedRolloutRead(rolloutPath, storage, first));
 			// The message pass reads every chunk (no file tail ends it early), so its digest covers the whole body.
 			const messages = hashedRolloutRead(rolloutPath, storage, new Bun.CryptoHasher("sha256"), first.digest("hex"));
 			return stage1Items(persistableMessagesFromChunks(messages, records), tokenLimit);
@@ -1097,9 +1141,10 @@ export async function buildStage1RolloutItems(
 	const handle = await fs.open(rolloutPath, "r");
 	try {
 		if (tokenLimit <= 0) return "";
+		observeSessionRead("readRawFile", rolloutPath);
 		// The records and the messages are read through one descriptor: both come from the file it opened.
 		const rollout = await heldRolloutFile(handle);
-		const records = await rolloutPatchRecords(frontWindows(rollout));
+		const records = await rolloutRecords(frontWindows(rollout));
 		return await stage1Items(persistableMessagesFromChunks(frontWindows(rollout), records), tokenLimit, {
 			bytes: rollout,
 			records,

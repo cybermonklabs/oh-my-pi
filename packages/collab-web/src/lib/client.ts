@@ -111,12 +111,16 @@ function isCoalescable(frame: HostFrame): boolean {
 
 /**
  * One fetch-transcript round trip.
- * - `rows`: decoded JSONL from `fromByte`; `newSize` is the next offset base.
+ * - `rows`: decoded JSONL from `fromByte`; `nextByte`, else `newSize`, is the
+ *   next offset base. A projected window (a `projectionRevision` that is not
+ *   empty) holds its entries with their records applied.
  * - `error`: terminal read failure reported by the host (unchanged cursor);
  *   callers must surface it and stop polling instead of hot retrying.
  * Transient failures (timeout, session end) resolve `null` and are retryable.
  */
-export type TranscriptResult = { kind: "rows"; text: string; newSize: number } | { kind: "error"; message: string };
+export type TranscriptResult =
+	| { kind: "rows"; text: string; newSize: number; nextByte?: number; projectionRevision?: string }
+	| { kind: "error"; message: string };
 
 interface PendingTranscript {
 	resolve: (result: TranscriptResult | null) => void;
@@ -144,10 +148,11 @@ export class GuestClient {
 	/**
 	 * Snapshot in flight since `welcome`: chunk entries, plus live `entry`
 	 * frames that arrived meanwhile (published after the snapshot, at the tail;
-	 * their `entry_patch` records apply to the snapshot's entries).
+	 * their `entry_patch` and `tool_result_prune` records apply to the
+	 * snapshot's entries).
 	 */
 	#pendingSnapshot: { entries: SessionEntry[]; live: TranscriptLine[]; total: number } | null = null;
-	/** The `entry_patch` records of the transcript on screen, applied to its entries. */
+	/** The `entry_patch` and `tool_result_prune` records of the transcript on screen, applied in journal order. */
 	readonly #patches = new EntryPatchReplay<TranscriptLine>();
 	#state: SessionState | null = null;
 	#agents: readonly AgentSnapshot[] = [];
@@ -422,14 +427,12 @@ export class GuestClient {
 					break;
 				}
 				const changed = this.#patches.add([entry]);
-				if (isShownEntry(entry)) {
-					this.#entries.push(entry);
-				} else {
-					// An `entry_patch` record sets fields on entries already on
-					// screen and is never a row itself.
-					if (changed.length === 0) break;
-					this.#entries = repaintPatchedRows(this.#entries, changed);
-				}
+				// A record sets fields on entries already on screen and is never a row itself; a row with the id
+				// of an earlier one takes that one's records, and the earlier row gets back its own values. Either
+				// way the changed rows are painted again, before a new row joins them, as the last row with its id.
+				if (changed.length > 0) this.#entries = repaintPatchedRows(this.#entries, changed);
+				if (isShownEntry(entry)) this.#entries.push(entry);
+				else if (changed.length === 0) break;
 				this.#publishedEntries = [...this.#entries];
 				break;
 			}
@@ -482,7 +485,13 @@ export class GuestClient {
 					pending.resolve(
 						frame.error !== undefined
 							? { kind: "error", message: frame.error }
-							: { kind: "rows", text: frame.text, newSize: frame.newSize },
+							: {
+									kind: "rows",
+									text: frame.text,
+									newSize: frame.newSize,
+									nextByte: frame.nextByte,
+									projectionRevision: frame.projectionRevision,
+								},
 					);
 				}
 				break;

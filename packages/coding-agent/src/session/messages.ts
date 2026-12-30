@@ -5,6 +5,7 @@
  * and provides a transformer to convert them to LLM-compatible messages.
  */
 import { type AgentMessage, isProviderRefusalMessage, isSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
+import { copyCompactionSummaryEntry } from "./compaction-summary-entry";
 import {
 	isUserInterruptAbort,
 	isCustomMessageContent,
@@ -1506,6 +1507,40 @@ export function withoutTrailingRepliesOutsideRuns(messages: readonly AgentMessag
 	let end = messages.length;
 	while (end > 0 && (isReplyOutsideRuns(messages[end - 1]!) || isSyntheticToolResultMessage(messages[end - 1]))) end--;
 	return [...messages.slice(0, end), ...messages.slice(end).filter(message => !isReplyOutsideRuns(message))];
+}
+
+/** The stored entry each message a session context build handed out stands for ({@link projectedEntryId}). */
+const projectedEntries = new WeakMap<object, string>();
+
+/**
+ * The id of the stored entry `message` stands for, when a session context build handed it out (the stored message
+ * itself, or the copy it made: a custom message, a summary, a failed or cut reply, a carrier of left-out turns) or
+ * when it is a copy of such a message ({@link copyProjectedEntry}); `undefined` for a message only the live context
+ * holds.
+ */
+export function projectedEntryId(message: object): string | undefined {
+	return projectedEntries.get(message);
+}
+
+/** Record that a session context build handed out `message` for the stored entry `entryId`. */
+export function markProjectedEntry(message: object, entryId: string): void {
+	projectedEntries.set(message, entryId);
+}
+
+/** Record that `copy`, made from `message`, stands for the stored entry `message` stands for. */
+export function copyProjectedEntry(copy: object, message: object): void {
+	const entryId = projectedEntries.get(message);
+	if (entryId !== undefined) projectedEntries.set(copy, entryId);
+}
+
+/**
+ * Give `copy`, made from the live message `message`, what `message` knows of where it came from: the stored entry it
+ * stands for ({@link copyProjectedEntry}), and, for a compaction summary, the compaction its archive is read from
+ * (`copyCompactionSummaryEntry`). Every place that copies a live message for the conversation goes through this.
+ */
+export function copyEntryProvenance(copy: AgentMessage, message: AgentMessage): void {
+	copyProjectedEntry(copy, message);
+	copyCompactionSummaryEntry(copy, message);
 }
 
 /** True when a message is kept out of model context (e.g. `!!` bash or `$$` python runs). */

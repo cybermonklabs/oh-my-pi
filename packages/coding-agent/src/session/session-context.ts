@@ -37,6 +37,8 @@ import {
 	isReplyOutsideRuns,
 	isResultOfTurn,
 	kPersistedSessionEntryId,
+	copyEntryProvenance,
+	markProjectedEntry,
 	type PersistedAssistantMessage,
 	PREWALK_PLAN_MESSAGE_TYPE,
 	RETRY_REPLACED_TURN_ENTRY_TYPE,
@@ -46,12 +48,8 @@ import {
 	withoutLeftOutTurns,
 } from "./messages";
 import { coldRolloverRequestMark } from "./cold-message";
-import {
-	compactionArchiveKey,
-	copyCompactionSummaryEntry,
-	type Journal,
-	setCompactionSummaryEntry,
-} from "./compaction-summary-entry";
+import { INVALIDATED_COMPACTION_CUSTOM_TYPE, invalidSummaryIds } from "./compaction-provenance";
+import { compactionArchiveKey, type Journal, setCompactionSummaryEntry } from "./compaction-summary-entry";
 import {
 	CONTEXT_NOTES_ENTRY_TYPE,
 	contextNotesEntriesRead,
@@ -111,7 +109,9 @@ function rebuiltReply(message: PersistedAssistantMessage, entryId: string): Pers
 	if (message.stopReason !== "error" && message.stopReason !== "aborted" && message.stopReason !== "length") {
 		return message;
 	}
-	return { ...message, [kPersistedSessionEntryId]: entryId };
+	const copy: PersistedAssistantMessage = { ...message, [kPersistedSessionEntryId]: entryId };
+	markProjectedEntry(copy, entryId);
+	return copy;
 }
 
 /** `turn`, without the turns a rebuild left out after it, followed by those turns: all of them in path order. */
@@ -384,6 +384,10 @@ export interface BuildSessionContextOptions {
 	 * linked to none.
 	 */
 	journal?: Journal;
+	/** Journal-wide invalidation, including records outside this branch and changes awaiting a write. */
+	invalidCompactionIds?: ReadonlySet<string>;
+	/** Accepted journal ids when the caller has the complete journal and no precomputed invalidation. */
+	journalLineage?: readonly string[];
 }
 
 /** Options for `AgentSession.buildTranscriptSessionContext` (via `SessionProviderBoundary`). */
@@ -442,6 +446,27 @@ export function getOpenAiRemoteCompactionPayload(
 	};
 }
 
+/**
+ * The fields a compaction's summary message takes from the compaction itself, as {@link buildSessionContext} builds it:
+ * a patch of the compaction can change each of them (its dead-end warning, the tokens it left, the native replay its
+ * `preserveData` holds). A reader of a summary compares these by value with the summary it holds.
+ */
+export interface CompactionSummaryProjection {
+	warning: string | undefined;
+	tokensAfter: number | undefined;
+	providerPayload: ProviderPayload | undefined;
+}
+
+/** {@link CompactionSummaryProjection} of `compaction`. */
+export function compactionSummaryProjection(compaction: CompactionEntry): CompactionSummaryProjection {
+	return {
+		warning: compaction.warning,
+		tokensAfter: compaction.tokensAfter,
+		providerPayload:
+			getOpenAiRemoteCompactionPayload(compaction) ?? getAnthropicCompactionPayload(compaction.preserveData),
+	};
+}
+
 /** Session entries that replay as transcript messages: persisted messages and custom messages. */
 export type TranscriptEntry = SessionMessageEntry | CustomMessageEntry;
 
@@ -491,6 +516,25 @@ export function isOrphanedSyntheticResult(branch: () => readonly SessionEntry[],
 	return true;
 }
 
+/** Remove synthetic placeholders whose calls are absent from the messages that will be replayed. */
+export function dropOrphanedSyntheticToolResults(messages: AgentMessage[]): boolean {
+	const emittedToolCallIds = new Set<string>();
+	for (const message of messages) {
+		if (message.role !== "assistant") continue;
+		for (const block of message.content) {
+			if (block.type === "toolCall") emittedToolCallIds.add(block.id);
+		}
+	}
+	let dropped = false;
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const message = messages[i];
+		if (!isSyntheticToolResultMessage(message) || emittedToolCallIds.has(message.toolCallId)) continue;
+		messages.splice(i, 1);
+		dropped = true;
+	}
+	return dropped;
+}
+
 /**
  * The newest compaction on `path` allowed by the replay policy and readable by
  * `model`, or null when there is none. Without a model, only the replay policy
@@ -500,10 +544,13 @@ export function getReadableCompactionEntry(
 	path: readonly SessionEntry[],
 	model: Model | undefined,
 	allowOpenAiNativeCompactionReplay = true,
+	invalidIds?: ReadonlySet<string>,
 ): CompactionEntry | null {
 	for (let i = path.length - 1; i >= 0; i--) {
 		const entry = path[i];
+		if (entry.type === "custom" && entry.customType === INVALIDATED_COMPACTION_CUSTOM_TYPE) return null;
 		if (entry.type !== "compaction") continue;
+		if (invalidIds?.has(entry.id)) return null;
 		if (allowOpenAiNativeCompactionReplay === false && entry.preserveData?.openaiRemoteCompaction !== undefined) {
 			continue;
 		}
@@ -582,6 +629,8 @@ export function buildSessionContext(
 	}
 
 	const path = branchPath(leaf, byId, options?.fence);
+	const invalidIds =
+		options?.invalidCompactionIds ?? invalidSummaryIds(entries, { journalLineage: options?.journalLineage ?? [] });
 
 	// Extract settings and find compaction
 	let thinkingLevel: string | undefined = "off";
@@ -627,7 +676,9 @@ export function buildSessionContext(
 				models.default = `${entry.message.provider}/${entry.message.model}`;
 			}
 		} else if (entry.type === "compaction") {
-			compaction = entry;
+			compaction = invalidIds.has(entry.id) ? null : entry;
+		} else if (entry.type === "custom" && entry.customType === INVALIDATED_COMPACTION_CUSTOM_TYPE) {
+			compaction = null;
 		} else if (entry.type === "ttsr_injection") {
 			// Collect injected TTSR rule names
 			for (const ruleName of entry.injectedRules) {
@@ -641,7 +692,12 @@ export function buildSessionContext(
 	const modeData = lastModeChange?.data;
 
 	if (!options?.transcript && (options?.model || options?.allowOpenAiNativeCompactionReplay === false)) {
-		compaction = getReadableCompactionEntry(path, options?.model, options?.allowOpenAiNativeCompactionReplay);
+		compaction = getReadableCompactionEntry(
+			path,
+			options?.model,
+			options?.allowOpenAiNativeCompactionReplay,
+			invalidIds,
+		);
 	}
 	const injectedTtsrRules = Array.from(injectedTtsrRulesSet);
 
@@ -692,6 +748,7 @@ export function buildSessionContext(
 
 	const pushMessage = (msg: AgentMessage, entryId?: string) => {
 		messages.push(msg);
+		if (entryId !== undefined) markProjectedEntry(msg, entryId);
 		if (messageEntryIds) messageEntryIds.push(entryId ?? "");
 		if (!options?.transcript) return;
 		cacheMissExplainedAt.push(trackMessageCacheState(msg));
@@ -755,7 +812,7 @@ export function buildSessionContext(
 		const previous = messages.at(-1);
 		if (previous && (leftOutTurns.length > 0 || replyLeftOut)) {
 			const carrier: AgentMessage & LeftOutTurnsCarrier & ReplyLeftOutCarrier = { ...previous };
-			copyCompactionSummaryEntry(carrier, previous);
+			copyEntryProvenance(carrier, previous);
 			if (leftOutTurns.length > 0) {
 				setLeftOutTurns(carrier, [...(getLeftOutTurns(previous) ?? []), ...leftOutTurns]);
 			}
@@ -826,7 +883,12 @@ export function buildSessionContext(
 			}
 			const message = customMessageEntryMessage(entry);
 			if (message) pushMessage(message, entry.id);
-		} else if (entry.type === "branch_summary" && entry.summary && !rewindSummaryIds.has(entry.id)) {
+		} else if (
+			entry.type === "branch_summary" &&
+			!invalidIds.has(entry.id) &&
+			entry.summary &&
+			!rewindSummaryIds.has(entry.id)
+		) {
 			keepLeftOutTurns();
 			pushMessage(createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp), entry.id);
 		}
@@ -836,7 +898,7 @@ export function buildSessionContext(
 	// replacement is the same compaction point and supersedes its source entry.
 	const pushCompactionDivider = (index: number): void => {
 		const entry = path[index];
-		if (entry?.type !== "compaction") return;
+		if (entry?.type !== "compaction" || invalidIds.has(entry.id)) return;
 		const replacement = path[index + 1];
 		if (
 			replacement?.type === "compaction" &&
@@ -907,11 +969,12 @@ export function buildSessionContext(
 			appendMessage(path[i]);
 		}
 	} else if (compaction) {
-		const remotePayload = getOpenAiRemoteCompactionPayload(compaction);
+		// What the summary takes from the compaction itself; a reader of a summary held from before compares it.
+		const projection = compactionSummaryProjection(compaction);
 		// Anthropic server compaction persists a plain-text summary plus its
 		// native replay; the kept tail still comes from entries below.
 		const anthropicPayload = getAnthropicCompactionPayload(compaction.preserveData);
-		const providerPayload = remotePayload ?? anthropicPayload;
+		const providerPayload = projection.providerPayload;
 
 		// Find compaction index in path
 		const compactionIdx = path.findIndex(e => e.type === "compaction" && e.id === compaction.id);
@@ -950,9 +1013,9 @@ export function buildSessionContext(
 				shortSummary: compaction.shortSummary,
 				providerPayload,
 				blocks: snapcompactHistoryBlocksForContext(snapcompactArchive, options),
-				warning: compaction.warning,
+				warning: projection.warning,
 				method: compaction.method,
-				tokensAfter: compaction.tokensAfter,
+				tokensAfter: projection.tokensAfter,
 				historyRewriteAt,
 			},
 		);
@@ -971,6 +1034,8 @@ export function buildSessionContext(
 		// compacted context before recent messages.
 		if (!options?.transcript) {
 			pushMessage(compactionSummaryMsg);
+			// Tagged here, not through `pushMessage`, which would also change what `messageEntryIds` holds for it.
+			markProjectedEntry(compactionSummaryMsg, compaction.id);
 		}
 
 		// Notes-backed windows do not summarize a discarded turn prefix. Recover
@@ -1087,11 +1152,15 @@ export function buildSessionContext(
 					if (messages[insertAt]?.role === "assistant") insertAt++;
 					while (messages[insertAt]?.role === "toolResult") insertAt++;
 				}
-				messages.splice(
-					insertAt,
-					0,
-					createCustomMessage(CONTEXT_NOTES_ENTRY_TYPE, renderedNotes, false, undefined, sourceEntry.timestamp),
+				const notesMessage = createCustomMessage(
+					CONTEXT_NOTES_ENTRY_TYPE,
+					renderedNotes,
+					false,
+					undefined,
+					sourceEntry.timestamp,
 				);
+				markProjectedEntry(notesMessage, sourceEntry.id);
+				messages.splice(insertAt, 0, notesMessage);
 			}
 		}
 	}
@@ -1148,6 +1217,7 @@ export function buildSessionContext(
 			messages.splice(i, 1);
 		} else {
 			const rewritten = { ...message, content: normalized };
+			copyEntryProvenance(rewritten, message);
 			if (options?.transcript) {
 				// Display transcript: keep the turn (even content-less) and mark
 				// how many calls were dropped so the TUI renders a placeholder
@@ -1228,7 +1298,7 @@ export function buildSessionContext(
 			const previous = messages[i - 1];
 			if (previous) {
 				const carrier: AgentMessage & LeftOutTurnsCarrier & ReplyLeftOutCarrier = { ...previous };
-				copyCompactionSummaryEntry(carrier, previous);
+				copyEntryProvenance(carrier, previous);
 				// Only a reply that wrote no text and no tool call, as the provider drops it from a live request: a
 				// stand-in in a written reply's place would tell the model that the turn wrote nothing.
 				if (shouldDropTruncatedThinkingOnlyAssistant(message)) markReplyLeftOut(carrier);
@@ -1239,34 +1309,8 @@ export function buildSessionContext(
 		}
 	}
 
-	// Heal a session whose history already carries an orphaned synthetic result:
-	// a not-executed placeholder whose `tool_use` is in no assistant turn on this
-	// path. A refused turn was dropped at persist time while the placeholders its
-	// calls produced were stored, so every later request replayed them as bare
-	// user messages — and the provider's refusal text used to be quoted inside
-	// them, which made the classifier refuse the next turn too, forever.
-	// Nothing below re-pairs such a result: the dangling-call pass
-	// above strips unanswered calls, never unanchored results.
-	//
-	// The predicate is the pairing itself, so it cannot miss a case or invent
-	// one: keep every result whose call is present, drop only a synthetic
-	// not-executed result whose call is absent. A real tool result is never
-	// synthetic, so it is never a candidate however its turn was stored.
-	if (!options?.transcript) {
-		const emittedToolCallIds = new Set<string>();
-		for (const message of messages) {
-			if (message.role !== "assistant") continue;
-			for (const block of message.content) {
-				if (block.type === "toolCall") emittedToolCallIds.add(block.id);
-			}
-		}
-		for (let i = messages.length - 1; i >= 0; i--) {
-			const message = messages[i];
-			if (!isSyntheticToolResultMessage(message)) continue;
-			if (emittedToolCallIds.has(message.toolCallId)) continue;
-			messages.splice(i, 1);
-		}
-	}
+	// A refused turn can leave a synthetic result behind. Drop it before it is sent as a standalone user message.
+	if (!options?.transcript) dropOrphanedSyntheticToolResults(messages);
 
 	return {
 		messages,
@@ -1309,7 +1353,9 @@ function isContextEntry(entry: SessionEntry): boolean {
 		entry.type === "ttsr_injection" ||
 		entry.type === "mode_change" ||
 		(entry.type === "custom" &&
-			(entry.customType === CONTEXT_NOTES_ENTRY_TYPE || entry.customType === RETRY_REPLACED_TURN_ENTRY_TYPE))
+			(entry.customType === CONTEXT_NOTES_ENTRY_TYPE ||
+				entry.customType === RETRY_REPLACED_TURN_ENTRY_TYPE ||
+				entry.customType === INVALIDATED_COMPACTION_CUSTOM_TYPE))
 	);
 }
 
@@ -1403,7 +1449,12 @@ function checkModelContextBound(
 	options: BuildSessionContextOptions | undefined,
 ): void {
 	if (options?.transcript) throw pastReducerBound(modelContextReducer, "a transcript reads every entry");
-	const compaction = getReadableCompactionEntry(path, options?.model, options?.allowOpenAiNativeCompactionReplay);
+	const compaction = getReadableCompactionEntry(
+		path,
+		options?.model,
+		options?.allowOpenAiNativeCompactionReplay,
+		options?.invalidCompactionIds,
+	);
 	const compactionIndex = compaction ? path.indexOf(compaction) : -1;
 	const reset = path.findLastIndex(entry => entry.type === "reset_boundary");
 	if (reset >= 0 && reset > compactionIndex) {

@@ -390,6 +390,8 @@ export interface EveryKindSession {
 	file: string;
 	/** A request before the newest compaction's cut, on the leaf's path. */
 	olderRequest: string;
+	/** The older compaction, before the newest one's cut. */
+	older: string;
 	/** The newest compaction. */
 	newest: string;
 }
@@ -406,11 +408,12 @@ export type NewestCompaction = "keeps" | "unreplayable" | "keeps-none-ended" | "
 /**
  * A session of about 1.5 MB at a new file under `dir` with every entry kind a resume reads, a side branch, a
  * to-do set and then cleared, credential pins of two providers, and two compactions, the newest of the shape
- * `newest` names near the end. Write it while {@link deterministic}.
+ * `newest` names near the end. With `invalidOlder`, an edit of a message the older compaction summarized, written
+ * before the newest compaction's cut, makes the older one invalid. Write it while {@link deterministic}.
  */
 export async function generateEveryKindSession(
 	dir: string,
-	options: { newest?: NewestCompaction } = {},
+	options: { newest?: NewestCompaction; invalidOlder?: boolean } = {},
 ): Promise<EveryKindSession> {
 	await declareResumeExtensions(dir);
 	const shape = options.newest ?? "keeps";
@@ -434,7 +437,10 @@ export async function generateEveryKindSession(
 	manager.appendCredentialPin("anthropic", "anthropic-pin");
 	manager.appendMessage(assistant("pinned", "anthropic"));
 	const padded = pad(manager, file, 1000 * KiB);
-	manager.appendCompaction("summary one", undefined, padded.at(-20)!, 1000);
+	const older = manager.appendCompaction("summary one", undefined, padded.at(-20)!, 1000);
+	if (options.invalidOlder) {
+		await manager.patchEntries([{ entryId: padded[0]!, message: { content: "the edited first padding request" } }]);
+	}
 	appendEveryKind(manager, 3);
 	// A to-do cleared by the user: a resume restores an empty list.
 	manager.appendCustomEntry("user_todo_edit", { phases: [] });
@@ -454,7 +460,7 @@ export async function generateEveryKindSession(
 		manager.appendMessage(user("the last request"));
 		manager.appendMessage(assistant("the last answer", "anthropic"));
 		await manager.close();
-		return { file, olderRequest, newest };
+		return { file, olderRequest, older, newest };
 	}
 	appendEveryKind(manager, 4);
 	appendRewoundCheckpoint(manager);
@@ -490,7 +496,7 @@ export async function generateEveryKindSession(
 		});
 	}
 	await manager.close();
-	return { file, olderRequest, newest };
+	return { file, olderRequest, older, newest };
 }
 
 /**

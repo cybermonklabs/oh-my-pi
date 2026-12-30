@@ -425,6 +425,8 @@ After summary generation (or hook-provided summary), agent session:
 4. Synchronizes active todo phases from the rebuilt branch and closes provider sessions whose history was rewritten.
 5. Emits `session_compact` hook event.
 
+Just before the append, the pass writes the `continued` marks of the kept failed turns the live context holds (`SessionMaintenanceHost.markKeptTurns`), so the rebuild keeps them. The append is checked against the content revision the summary's inputs were read at, moved on only by the revisions those marks' own writes made (`SessionMaintenanceHost.keptTurnMarkRevisions`). Any other write in that window, such as an in-place edit that revokes a value the summary quotes, makes the append refuse the summary: the pass builds it again from the current inputs, or commits nothing. The snapcompact frame rescue checks its append the same way.
+
 ## Branch summarization pipeline
 
 Branch summarization is tied to tree navigation, not token overflow.

@@ -271,6 +271,8 @@ interface KeptTurnSessions {
 	readonly requestMessages: readonly AgentMessage[][];
 	/** Settles once a `held` answer of this case has sent its frames and waits for the abort. */
 	readonly answerHeld: Promise<void>;
+	/** The summaries the compaction hook ({@link KeptTurnSessionOptions.compactionSummary}) gave in this case. */
+	readonly compactionSummaries: number;
 	/**
 	 * The case's `scheduler.wait`, which ends at once and moves the mocked
 	 * clocks on by its delay; a case may wrap its implementation.
@@ -309,6 +311,7 @@ export function useKeptTurnSessions(): KeptTurnSessions {
 	let requests = 0;
 	let requestMessages: AgentMessage[][] = [];
 	let answerHeld = Promise.withResolvers<void>();
+	let compactionSummaries = 0;
 	let schedulerWait: Mock<typeof scheduler.wait> | undefined;
 	const drawn = new WeakMap<AgentSession, AssistantMessage[]>();
 
@@ -327,6 +330,9 @@ export function useKeptTurnSessions(): KeptTurnSessions {
 		},
 		get answerHeld() {
 			return answerHeld.promise;
+		},
+		get compactionSummaries() {
+			return compactionSummaries;
 		},
 		get tempDir() {
 			return setUp(tempDir, "tempDir");
@@ -458,15 +464,18 @@ export function useKeptTurnSessions(): KeptTurnSessions {
 		const runtime = new ExtensionRuntime();
 		const extension = await loadExtensionFromFactory(
 			pi => {
-				pi.on("session_before_compact", async event => ({
-					compaction: {
-						summary,
-						shortSummary: undefined,
-						firstKeptEntryId: event.preparation.firstKeptEntryId,
-						tokensBefore: event.preparation.tokensBefore,
-						details: {},
-					},
-				}));
+				pi.on("session_before_compact", async event => {
+					compactionSummaries++;
+					return {
+						compaction: {
+							summary,
+							shortSummary: undefined,
+							firstKeptEntryId: event.preparation.firstKeptEntryId,
+							tokensBefore: event.preparation.tokensBefore,
+							details: {},
+						},
+					};
+				});
 			},
 			cwd,
 			new EventBus(),
@@ -496,6 +505,7 @@ export function useKeptTurnSessions(): KeptTurnSessions {
 		requests = 0;
 		requestMessages = [];
 		answerHeld = Promise.withResolvers<void>();
+		compactionSummaries = 0;
 		modelRegistry?.clearSuppressedSelectors();
 		vi.spyOn(envApiKey, "getEnvApiKey").mockReturnValue(undefined);
 		vi.spyOn(AnthropicMessages.prototype, "create").mockImplementation((_params, options) => {
