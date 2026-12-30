@@ -32,7 +32,10 @@ import {
 	type AgentMetricsSummary,
 	type AgentRef,
 	type AgentRegistryApi,
+	bareAgentId,
+	collectAgentFamily,
 	MAIN_AGENT_ID,
+	qualifyPersistedAgentId,
 } from "./agent-registry";
 import { EXTENSION_AGENT_ENTRY, type PersistedScanOptions, sessionFileBelongsToRoot } from "./persisted-agents";
 import { getAgentTombstonePath, localMarkerOfStoredAgent } from "./agent-tombstone";
@@ -762,18 +765,25 @@ export async function scanPersistedSubagents(
 	// The main session a restored agent's record names (`history.rootSessionId`): the one whose tree this restores.
 	let rootSessionId: Promise<string | undefined> | undefined =
 		options.rootSessionId === undefined ? undefined : Promise.resolve(options.rootSessionId);
-	const readRootSessionId = () => (rootSessionId ??= readPersistedHeaderId(sessionFile, storage));
+	// A subagent's own transcript names that subagent's session in its header, which is no main session's.
+	const scanner = options.rootParentId === undefined ? undefined : registry.get(options.rootParentId);
+	const readRootSessionId = () =>
+		(rootSessionId ??=
+			options.rootParentId !== undefined && scanner?.kind !== "main"
+				? Promise.resolve(scanner?.history?.rootSessionId)
+				: readPersistedHeaderId(sessionFile, storage));
 	const transcripts: PersistedTranscript[] = [];
 	await registerPersistedSubagentsFromDir(
 		registry,
 		root,
-		undefined,
+		options.rootParentId,
 		vibeOwned,
 		readRootSessionId,
 		transcripts,
 		shouldContinue,
 		sessionFile,
 		storage,
+		options.rootParentId !== undefined,
 		options.owned,
 		options.onCopiedRef,
 	);
@@ -806,6 +816,33 @@ export async function scanPersistedSubagents(
 	await Promise.all(workers);
 }
 
+/** Keep a transcript's existing scoped key, or choose a free key without replacing another generation. */
+function scopedPersistedAgentId(
+	registry: AgentRegistryApi,
+	ownerId: string,
+	fsId: string,
+	sessionFile: string,
+): string {
+	// Reuse identity even if an earlier generation's bare or qualified slot was released.
+	for (const ref of registry.list()) {
+		if (ref.parentId === ownerId && ref.sessionFile === sessionFile && bareAgentId(ref.id, ownerId) === fsId) {
+			return ref.id;
+		}
+	}
+	const bare = registry.get(fsId);
+	if (
+		!bare ||
+		(collectAgentFamily(registry, ownerId).has(fsId) &&
+			(bare.sessionFile === null || bare.sessionFile === sessionFile))
+	) {
+		return fsId;
+	}
+	for (let ordinal = 1; ; ordinal++) {
+		const id = qualifyPersistedAgentId(ownerId, fsId, ordinal);
+		if (!registry.get(id)) return id;
+	}
+}
+
 async function registerPersistedSubagentsFromDir(
 	registry: AgentRegistryApi,
 	dir: string,
@@ -816,6 +853,8 @@ async function registerPersistedSubagentsFromDir(
 	shouldContinue: () => boolean,
 	rootSessionFile: string,
 	storage: SessionStorage | undefined,
+	// Unscoped roster refreshes retain their existing cross-root supersession behavior.
+	scoped: boolean,
 	owned?: Map<string, string>,
 	onCopiedRef?: (ref: AgentRef) => void,
 ): Promise<void> {
@@ -902,10 +941,12 @@ async function registerPersistedSubagentsFromDir(
 			}
 			continue;
 		}
-		const id = name.slice(0, -6);
+		const fsId = name.slice(0, -6);
+		const ownerId = parentId ?? MAIN_AGENT_ID;
+		let id = scoped ? scopedPersistedAgentId(registry, ownerId, fsId, sessionFile) : fsId;
 		const existing = registry.get(id);
 		const sameStorage = !!existing && agentTranscriptStorage(existing) === storage;
-		if ((!sameStorage || existing?.sessionFile !== sessionFile) && (await vibeOwned()).has(id)) continue;
+		if ((!sameStorage || existing?.sessionFile !== sessionFile) && (await vibeOwned()).has(fsId)) continue;
 		let tombstoned = false;
 		try {
 			if (storage) {
@@ -983,7 +1024,11 @@ async function registerPersistedSubagentsFromDir(
 			// Metadata reads yield. A spawn may claim the id while this scan is
 			// inspecting the file; never replace that live generation with a
 			// transcript-derived parked ref.
-			const current = registry.get(id);
+			let current = registry.get(id);
+			if (scoped && expected === null && current && current.sessionFile !== sessionFile) {
+				id = scopedPersistedAgentId(registry, ownerId, fsId, sessionFile);
+				current = registry.get(id);
+			}
 			const stillUnclaimed = expected === null && !current;
 			const stillReplaceable =
 				expected !== null && current === expected && current.status === "parked" && current.session === null;
@@ -993,9 +1038,9 @@ async function registerPersistedSubagentsFromDir(
 			if ((stillUnclaimed || stillReplaceable) && !(metadata.incomplete && !tombstoned)) {
 				const input = {
 					id,
-					displayName: id,
+					displayName: fsId,
 					kind: "sub" as const,
-					parentId: parentId ?? MAIN_AGENT_ID,
+					parentId: ownerId,
 					session: null,
 					sessionFile,
 					sessionStorage: storage,
@@ -1021,7 +1066,7 @@ async function registerPersistedSubagentsFromDir(
 		}
 		// A transcript stem is not proof of a child directory: "." and ".."
 		// revisit ancestors, and symlinks can point back into the same tree.
-		if (storage ? id && id !== "." && id !== ".." : childDirectories.has(id)) {
+		if (storage ? fsId && fsId !== "." && fsId !== ".." : childDirectories.has(fsId)) {
 			await registerPersistedSubagentsFromDir(
 				registry,
 				sessionFile.slice(0, -6),
@@ -1032,6 +1077,7 @@ async function registerPersistedSubagentsFromDir(
 				shouldContinue,
 				rootSessionFile,
 				storage,
+				scoped,
 				owned,
 				onCopiedRef,
 			);

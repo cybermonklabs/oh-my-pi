@@ -6,6 +6,8 @@ import { type AgentRef, type AgentRegistryApi, agentTranscriptStorage, MAIN_AGEN
 export interface PersistedScanOptions {
 	shouldContinue?: () => boolean;
 	hydrateHistory?: boolean;
+	/** Attribute direct children to this session id and qualify collisions instead of replacing another family's refs. */
+	rootParentId?: string;
 	storage?: SessionStorage;
 	/**
 	 * When supplied, every (id → sessionFile) pair this scan restores or
@@ -360,7 +362,14 @@ export async function ensurePersistedRoster(
 	}
 }
 
-/** Register persisted subagent and advisor transcripts as parked registry refs. */
+/**
+ * Register persisted subagent and advisor transcripts as parked registry refs.
+ *
+ * `rootParentId` attributes the direct children of `sessionFile`'s own directory to that id instead of the
+ * {@link MAIN_AGENT_ID} default; deeper ones already inherit their direct parent's id. Each agent a scan restores
+ * records the main session whose tree it joins (`history.rootSessionId`): the one `sessionFile`'s header names, or,
+ * when `rootParentId` names a subagent, the one that agent's record names (none if the registry does not hold it).
+ */
 export async function registerPersistedSubagents(
 	registry: AgentRegistryApi,
 	sessionFile: string | null | undefined,
