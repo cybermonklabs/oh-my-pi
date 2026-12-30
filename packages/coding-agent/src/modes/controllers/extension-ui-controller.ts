@@ -1937,7 +1937,8 @@ export class ExtensionUiController {
 				options?.deliverAs === "followUp" ||
 				options?.deliverAs === "aside");
 		if (startsTurn && this.#rejectGuestExtensionTurn()) return;
-		this.#dispatchExtensionSend(async () => {
+		const held = this.ctx.session.extensionRunner?.sends?.holding === true;
+		const task = this.#dispatchExtensionSend(async () => {
 			const wasStreaming = this.ctx.session.isStreaming;
 			const messageCountBefore = this.ctx.session.messages.length;
 			await this.ctx.session.sendCustomMessage(normalized, options);
@@ -1946,9 +1947,11 @@ export class ExtensionUiController {
 			// paints it and nothing else in the transcript changed.
 			const silentAppend = options?.deliverAs === "nextTurn" && !startsTurn;
 			this.#applyCustomMessageDisplay(wasStreaming, normalized, silentAppend ? messageCountBefore : undefined);
-		}).catch((err: unknown) => {
+		});
+		task.catch((err: unknown) => {
 			this.ctx.showError(`Extension sendMessage failed: ${errorMessage(err)}`);
 		});
+		return held ? Promise.resolve() : task;
 	};
 
 	/** Every `sendUserMessage` form prompts or queues a user turn (see `AgentSession.sendUserMessage`). */

@@ -49,6 +49,15 @@ export class ExtensionSendQueue {
 		}
 	}
 
+	/**
+	 * Whether a {@link withHeld} task runs, so a send {@link dispatch} starts now waits for it to settle. That task
+	 * runs the extensions' own handlers: one that awaited such a send's delivery would wait on itself. The hosts'
+	 * `sendMessage` therefore resolves a held send once it is accepted.
+	 */
+	get holding(): boolean {
+		return this.#hold !== undefined;
+	}
+
 	/** Starts `send` now, or once the active {@link withHeld} task settles. */
 	dispatch<T>(send: () => Promise<T>): Promise<T> {
 		const hold = this.#hold;

@@ -2653,6 +2653,11 @@ export interface ExtensionAPI {
 	 *
 	 * `origin: "outside"` marks a message that relays input from outside the session (a person, or a
 	 * harness on their behalf). Unset, the message counts as made inside the session.
+	 *
+	 * Resolves once the message is delivered: queued, appended or folded, and for a turn this call starts, once that
+	 * turn ends. Rejects when the send fails. The host reports a failed send too, so a caller need not await. A send
+	 * from a `session_start` or `resources_discover` handler is held until those handlers return: it resolves once
+	 * accepted, and only the host reports how it ends.
 	 */
 	sendMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
@@ -2661,7 +2666,7 @@ export interface ExtensionAPI {
 			deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
 			origin?: InputOrigin;
 		},
-	): void;
+	): Promise<void>;
 
 	/** Send a user prompt: idle starts a turn; streaming queues as steer unless deliverAs is set.
 	 *  `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight tool
@@ -2949,6 +2954,10 @@ export interface ExtensionShortcut {
 
 type HandlerFn = (...args: unknown[]) => Promise<unknown>;
 
+/**
+ * A host's {@link ExtensionAPI.sendMessage}: returns the send, which settles as that method says. A handler that
+ * returns nothing gives the extension a promise that resolves at once.
+ */
 export type SendMessageHandler = <T = unknown>(
 	message: CustomMessagePayload<T>,
 	/**
@@ -2959,7 +2968,7 @@ export type SendMessageHandler = <T = unknown>(
 	 * tool batch, except that it ends a running interruptible `wait`; idle starts a turn regardless of `triggerTurn` (plan mode folds into context).
 	 */
 	options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside"; origin?: InputOrigin },
-) => void;
+) => Promise<void> | void;
 
 /** `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight tool
  *  batch while streaming, except that it ends a running interruptible `wait`; idle still starts a turn. */

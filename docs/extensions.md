@@ -433,6 +433,14 @@ immediately; `"nextTurn"` delivery does not emit that immediate display event.
 ACP clients can defer agent-initiated turns, in which case requests that would
 start one are retained as hidden next-turn messages.
 
+`pi.sendMessage` returns a promise that resolves once the message is delivered
+(queued, appended or folded, and for a turn it starts, once that turn ends) and
+rejects when the send fails. The host reports a failed send too, so a caller that
+does not await it leaves no unhandled rejection. A send made from a
+`session_start` or `resources_discover` handler is held until those handlers
+return, so a handler can await it: it resolves once accepted, and only the host
+reports how it ends.
+
 No turn starts while `/new`, `/clear`, a session switch or a reload replaces the
 conversation. A message that starts no turn is saved at once in the session that
 is being left. A message that asks for a turn (`triggerTurn`, or `"aside"` while

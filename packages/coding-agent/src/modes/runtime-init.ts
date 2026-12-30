@@ -107,6 +107,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 		// ExtensionActions
 		{
 			sendMessage: (message, sendOptions) => {
+				const held = runner.sends.holding;
 				const sendTask = runner.sends.dispatch(() => session.sendCustomMessage(message, sendOptions));
 				trackExtensionSend?.(sendTask);
 				if (sendOptions?.triggerTurn || sendOptions?.deliverAs === "aside") {
@@ -137,6 +138,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 						reportSendError("extension_send", toError(e));
 					}),
 				);
+				return held ? Promise.resolve() : sendTask.then(() => {});
 			},
 			sendUserMessage: (content, sendOptions) => {
 				const sendTask = runner.sends.dispatch(() => session.sendUserMessage(content, sendOptions));

@@ -56,6 +56,7 @@ import type {
 	PreparedExtension,
 	ProviderConfig,
 	RegisteredCommand,
+	SendMessageHandler,
 	SendUserInputOptions,
 	SendUserInputResult,
 	ShortcutConflict,
@@ -496,9 +497,12 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 
 	sendMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
-		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" },
-	): void {
-		this.#runtime.sendMessage(message, options);
+		options?: Parameters<SendMessageHandler>[1],
+	): Promise<void> {
+		const sent = Promise.resolve(this.#runtime.sendMessage(message, options));
+		// The host reports a failed send itself, so an extension that does not await this leaves nothing unhandled.
+		sent.catch(() => {});
+		return sent;
 	}
 
 	sendUserMessage(content: string | (TextContent | ImageContent)[], options?: SendUserMessageOptions): Promise<void> {
