@@ -885,7 +885,7 @@ export interface ExtensionContext {
 	hasPendingMessages(): boolean;
 	/** Remove tagged inputs still waiting. With `forInterrupt`, call `abort()` in the same synchronous turn. */
 	withdrawQueued?: (tags: readonly string[], options?: { readonly forInterrupt?: boolean }) => WithdrawQueuedResult;
-	/** Present where `withdrawQueued` also takes a `pi.sendMessage` card by its `tag`. */
+	/** `true` where `withdrawQueued` also takes a `pi.sendMessage` card by its `tag`, `undefined` elsewhere. */
 	readonly withdrawsQueuedCards?: true;
 	/** Gracefully shutdown and exit. */
 	shutdown(): void;
