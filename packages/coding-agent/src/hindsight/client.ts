@@ -100,6 +100,20 @@ export interface ListDocumentsResponse {
 	[key: string]: unknown;
 }
 
+/** `GET /v1/default/banks/{bank_id}/config`: the bank's resolved config and its own overrides. */
+export interface HindsightBankConfig {
+	bank_id?: string;
+	config?: { store_document_text?: boolean; [key: string]: unknown };
+	overrides?: Record<string, unknown>;
+	[key: string]: unknown;
+}
+
+/** An entity a retained item names, as Hindsight's `EntityInput`. */
+export interface RetainEntity {
+	text: string;
+	type: string;
+}
+
 /** Mirrors the shape accepted by `POST /v1/default/banks/{bank_id}/memories`. */
 export interface MemoryItemInput {
 	content: string;
@@ -113,6 +127,7 @@ export interface MemoryItemInput {
 	/** Per-item extraction strategy override. */
 	strategy?: string;
 	updateMode?: UpdateMode;
+	entities?: RetainEntity[];
 }
 
 export interface RetainOptions extends HindsightRequestOptions {
@@ -123,6 +138,9 @@ export interface RetainOptions extends HindsightRequestOptions {
 	async?: boolean;
 	tags?: string[];
 	updateMode?: UpdateMode;
+	/** Async retains only: the request's idempotency key; a replay of the same id answers the original operation. */
+	operationId?: string;
+	entities?: RetainEntity[];
 }
 
 export interface RetainBatchOptions extends HindsightRequestOptions {
@@ -296,6 +314,7 @@ export interface HindsightClientApi {
 	refreshMentalModel(bankId: string, mentalModelId: string): Promise<RefreshMentalModelResponse>;
 	deleteMentalModel(bankId: string, mentalModelId: string): Promise<boolean>;
 	getMentalModelHistory(bankId: string, mentalModelId: string): Promise<MentalModelHistoryEntry[]>;
+	getBankConfig(bankId: string): Promise<HindsightBankConfig>;
 }
 
 export class HindsightApi implements HindsightClientApi {
@@ -331,6 +350,7 @@ export class HindsightApi implements HindsightClientApi {
 			documentId: options?.documentId,
 			tags: options?.tags,
 			updateMode: options?.updateMode,
+			entities: options?.entities,
 		});
 
 		return this.#request<RetainResponse>(
@@ -338,7 +358,7 @@ export class HindsightApi implements HindsightClientApi {
 			`/v1/default/banks/${encodeURIComponent(bankId)}/memories`,
 			"retain",
 			{
-				body: { items: [item], async: options?.async },
+				body: { items: [item], async: options?.async, operation_id: options?.operationId },
 				signal: options?.signal,
 				timeoutMs: this.#retainTimeoutMs,
 			},
@@ -616,6 +636,16 @@ export class HindsightApi implements HindsightClientApi {
 		return response.items ?? [];
 	}
 
+	/** The bank's resolved config (`config`) and its own overrides (`overrides`). */
+	async getBankConfig(bankId: string): Promise<HindsightBankConfig> {
+		return this.#request<HindsightBankConfig>(
+			"GET",
+			`/v1/default/banks/${encodeURIComponent(bankId)}/config`,
+			"getBankConfig",
+			{},
+		);
+	}
+
 	async #request<T>(method: string, path: string, operation: string, opts?: RequestOptions): Promise<T> {
 		let url = `${this.#baseUrl}${path}`;
 		if (opts?.query) {
@@ -680,6 +710,7 @@ interface BuiltMemoryItem {
 	observation_scopes?: "per_tag" | "combined" | "all_combinations" | string[][];
 	strategy?: string;
 	update_mode?: UpdateMode;
+	entities?: RetainEntity[];
 }
 
 function buildMemoryItem(item: MemoryItemInput): BuiltMemoryItem {
@@ -694,6 +725,7 @@ function buildMemoryItem(item: MemoryItemInput): BuiltMemoryItem {
 	if (item.observationScopes !== undefined) out.observation_scopes = item.observationScopes;
 	if (item.strategy !== undefined) out.strategy = item.strategy;
 	if (item.updateMode !== undefined) out.update_mode = item.updateMode;
+	if (item.entities !== undefined) out.entities = item.entities;
 	return out;
 }
 

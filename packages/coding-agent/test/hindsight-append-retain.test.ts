@@ -1,0 +1,182 @@
+/**
+ * `hindsight.retainMode: append` over a real session manager and a fake bank. The settings come
+ * through the registry: a value it does not accept is left out, as a settings file's is, so on a
+ * tree without the mode the config falls back to its default and a case fails on an assertion.
+ */
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { lookup as lookupSetting } from "@oh-my-pi/pi-coding-agent/config/registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type {
+	BankProfileResponse,
+	CreateBankOptions,
+	RetainOptions,
+	RetainResponse,
+} from "@oh-my-pi/pi-coding-agent/hindsight/client";
+import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
+import { loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
+import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { TempDir } from "@oh-my-pi/pi-utils";
+
+/** One retain the bank received; the append mode's own options are read loosely, so this file loads on any client. */
+interface SentRetain {
+	transcript: string;
+	options: RetainOptions & { operationId?: string; entities?: { text: string; type: string }[] };
+}
+
+/** A bank that answers every request and keeps each retain. */
+class FakeBank extends HindsightApi {
+	readonly retains: SentRetain[] = [];
+
+	constructor() {
+		super({ baseUrl: "http://localhost:8888" });
+		// On the instance, so the class type-checks whether or not `HindsightApi` declares them.
+		Reflect.set(this, "getBankConfig", async (bankId: string) => ({
+			bank_id: bankId,
+			config: { store_document_text: true },
+			overrides: {},
+		}));
+		Reflect.set(this, "getOperation", async (_bankId: string, operationId: string) => ({
+			operation_id: operationId,
+			status: "completed",
+		}));
+	}
+
+	override async createBank(bankId: string, _options?: CreateBankOptions): Promise<BankProfileResponse> {
+		return { bank_id: bankId };
+	}
+
+	override async retain(_bankId: string, transcript: string, options?: RetainOptions): Promise<RetainResponse> {
+		this.retains.push({ transcript, options: options ?? {} });
+		return {};
+	}
+}
+
+/** Settings as a settings file gives them: each one the registry does not accept is left out. */
+function hindsightSettings(overrides: Readonly<Record<string, unknown>> = {}): Settings {
+	const requested: Record<string, unknown> = {
+		"memory.backend": "hindsight",
+		"hindsight.apiUrl": "http://localhost:8888",
+		"hindsight.scoping": "global",
+		"hindsight.autoRecall": false,
+		"hindsight.autoRetain": true,
+		"hindsight.retainMode": "append",
+		"hindsight.retainEveryNTurns": 1,
+		"hindsight.retainOverlapTurns": 0,
+		"hindsight.mentalModelsEnabled": false,
+		...overrides,
+	};
+	const accepted: Record<string, unknown> = {};
+	for (const [id, value] of Object.entries(requested)) {
+		if (lookupSetting(id)?.accepts(value)) accepted[id] = value;
+	}
+	return Settings.isolated(accepted);
+}
+
+/** One omp process's Hindsight state over a session file in `dir`, with the session's turn-end listener. */
+class AppendProcess {
+	readonly bank = new FakeBank();
+	readonly sessionManager: SessionManager;
+	readonly state: HindsightSessionState;
+	readonly #listeners = new Set<(event: AgentSessionEvent) => void>();
+
+	constructor(dir: TempDir, overrides: Readonly<Record<string, unknown>> = {}) {
+		this.sessionManager = SessionManager.create(dir.path(), dir.join("sessions"));
+		const settings = hindsightSettings(overrides);
+		const session = {
+			sessionManager: this.sessionManager,
+			settings,
+			subscribe: (listener: (event: AgentSessionEvent) => void) => {
+				this.#listeners.add(listener);
+				return () => this.#listeners.delete(listener);
+			},
+			emitNotice: () => {},
+		} as object as AgentSession;
+		this.state = new HindsightSessionState({
+			sessionId: this.sessionManager.getSessionId(),
+			client: this.bank,
+			bankId: "bank",
+			config: loadHindsightConfig(settings),
+			session,
+			banksSet: new Set<string>(),
+			agentDir: dir.join("agent"),
+		});
+		this.state.attachSessionListeners();
+	}
+
+	/** A user turn `text`, its reply `reply to <text>`, then the turn's end; resolves once its retain settles. */
+	async turn(text: string, toolCalls: AssistantMessage["content"] = []): Promise<void> {
+		this.sessionManager.appendMessage({ role: "user", content: text, timestamp: Date.now() });
+		this.sessionManager.appendMessage(assistantMessage([{ type: "text", text: `reply to ${text}` }, ...toolCalls]));
+		for (const listener of this.#listeners) listener({ type: "agent_end", messages: [] });
+		// Queued behind the turn's retain, which it waits for; it finds no turn left to send.
+		await this.state.retainRemainingTurns();
+	}
+
+	async exit(): Promise<void> {
+		this.state.dispose();
+		await this.sessionManager.flush();
+		await this.sessionManager.close();
+	}
+}
+
+function assistantMessage(content: AssistantMessage["content"]): AssistantMessage {
+	return {
+		role: "assistant",
+		content,
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "test",
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "stop",
+		timestamp: Date.now(),
+	};
+}
+
+describe("hindsight.retainMode: append", () => {
+	let dir: TempDir;
+	let omp: AppendProcess | undefined;
+
+	beforeEach(() => {
+		dir = TempDir.createSync("@hindsight-append-");
+	});
+
+	afterEach(async () => {
+		await omp?.exit();
+		omp = undefined;
+		dir.removeSync();
+	});
+
+	it("is a value the settings accept", () => {
+		expect(lookupSetting("hindsight.retainMode")?.accepts("append")).toBe(true);
+		expect(loadHindsightConfig(hindsightSettings()).retainMode).toBe("append");
+	});
+
+	it("sends each turn once: the second retain appends only turn 2 to the same document", async () => {
+		omp = new AppendProcess(dir);
+		await omp.turn("question one");
+		await omp.turn("question two");
+
+		const [first, second] = omp.bank.retains;
+		expect(omp.bank.retains).toHaveLength(2);
+		expect(first.transcript).toContain("question one");
+		expect(second.transcript).toContain("question two");
+		expect(second.transcript).toContain("reply to question two");
+		// Full-session would send the whole session again; append sends only what no write holds.
+		expect(second.transcript).not.toContain("question one");
+		expect(second.options.updateMode).toBe("append");
+		expect(second.options.documentId).toBe(first.options.documentId);
+		expect(second.options.operationId).toBeString();
+		expect(second.options.operationId).not.toBe(first.options.operationId);
+	});
+});

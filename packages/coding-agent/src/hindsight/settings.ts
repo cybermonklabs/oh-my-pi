@@ -152,13 +152,14 @@ export const cfgHindsightRetainMode = register({
 	id: "hindsight.retainMode",
 	env: "HINDSIGHT_RETAIN_MODE",
 	type: "enum",
-	values: ["full-session", "last-turn"] as const,
+	values: ["full-session", "last-turn", "append"] as const,
 	default: "full-session",
 	ui: {
 		tab: "memory",
 		group: "Hindsight",
 		label: "Hindsight Retain Mode",
-		description: "full-session = upsert one document per session, last-turn = chunked",
+		description:
+			"full-session = upsert one document per session, last-turn = chunked, append = one document per session, appended to",
 		options: [
 			{
 				value: "full-session",
@@ -166,6 +167,11 @@ export const cfgHindsightRetainMode = register({
 				description: "Upsert one document per session (recommended)",
 			},
 			{ value: "last-turn", label: "Last turn", description: "Chunked retention sliced by turn boundaries" },
+			{
+				value: "append",
+				label: "Append",
+				description: "One document per session, appended to; tool calls are sent as action turns",
+			},
 		],
 		condition: "hindsightActive",
 	},

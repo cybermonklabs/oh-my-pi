@@ -7,6 +7,7 @@ import type { MemoryPromptPreparation } from "../memory-backend/types";
 import type { AgentSession } from "../session/agent-session";
 import { type BankScope, ensureBankExists, type HindsightBankSet } from "./bank";
 import type { HindsightClientApi, MentalModelSummary, RetainResponse } from "./client";
+import { HindsightAppendRetainer } from "./append-retain";
 import type { HindsightConfig } from "./config";
 import {
 	composeRecallQuery,
@@ -481,6 +482,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	/** Alias states delegate persistence config to a primary parent state. */
 	aliasOf?: HindsightSessionStateApi;
 	readonly retainQueue: HindsightRetainQueue;
+	/** The `append` mode's retains ({@link HindsightAppendRetainer}). */
+	readonly #appendRetainer: HindsightAppendRetainer;
 
 	constructor(options: HindsightSessionStateOptions) {
 		this.sessionId = options.sessionId;
@@ -499,6 +502,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.hasRecalledForFirstTurn = options.hasRecalledForFirstTurn ?? false;
 		this.aliasOf = options.aliasOf;
 		this.retainQueue = new HindsightRetainQueue(this, options.agentDir ?? getAgentDir());
+		this.#appendRetainer = new HindsightAppendRetainer(this, kind => void this.#requestRetain(kind));
 		this.#turnsAtTrackingStart = this.#currentUserTurns();
 	}
 
@@ -782,6 +786,16 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			kind === "remaining" ? Math.max(this.lastRetainedTurn, this.#turnsAtTrackingStart) : this.lastRetainedTurn;
 		const newTurns = userTurns - retainedThrough;
 		if (newTurns < (kind === "remaining" ? 1 : this.config.retainEveryNTurns)) return;
+		if (this.config.retainMode === "append") {
+			const everyNTurns = kind === "remaining" ? 1 : this.config.retainEveryNTurns;
+			const through = await this.#appendRetainer.retain(
+				kind,
+				{ lastUserTurn: retainedThrough, everyNTurns },
+				signal,
+			);
+			if (through !== undefined) this.lastRetainedTurn = through;
+			return;
+		}
 		const messages = extractMessages(entries, start);
 		if (messages.length === 0) return;
 
@@ -836,6 +850,11 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	}
 
 	async #forceRetain(): Promise<void> {
+		if (this.config.retainMode === "append") {
+			const through = await this.#appendRetainer.retain("forced", undefined);
+			if (through !== undefined) this.lastRetainedTurn = through;
+			return;
+		}
 		const manager = this.session.sessionManager;
 		const entries = manager.getEntries();
 		const messages = extractMessages(entries, retentionStart(entries, manager.getHeader?.()));
@@ -1115,6 +1134,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.unsubscribe?.();
 		this.unsubscribe = undefined;
 		this.retainQueue.dispose();
+		this.#appendRetainer.dispose();
 	}
 
 	async #proposeHeadRefreshAfter(

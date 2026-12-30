@@ -55,7 +55,7 @@ export interface HindsightConfig {
 	autoRecall: boolean;
 	autoRetain: boolean;
 
-	retainMode: "full-session" | "last-turn";
+	retainMode: "full-session" | "last-turn" | "append";
 	retainEveryNTurns: number;
 	retainOverlapTurns: number;
 	retainContext: string;
