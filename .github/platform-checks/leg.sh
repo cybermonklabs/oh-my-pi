@@ -12,6 +12,10 @@ mkdir -p "$res"
 	echo "tree=$PC_TREE"
 	echo "who=$PC_WHO"
 	echo "leg=$PC_LEG"
+	# The run and attempt this leg ran in: the report reads a leg that names another, or none, as
+	# UNKNOWN, never as the result of the attempt its job last ran in.
+	echo "run_id=${GITHUB_RUN_ID:-}"
+	echo "attempt=${GITHUB_RUN_ATTEMPT:-}"
 	echo "offset=$PC_OFFSET"
 	echo "count=$PC_COUNT"
 	echo "image=${ImageOS:-?}/${ImageVersion:-?}"
