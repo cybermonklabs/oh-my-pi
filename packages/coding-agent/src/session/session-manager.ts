@@ -170,6 +170,7 @@ import {
 	type SessionStorageWriter,
 	SessionWriteConflictError,
 } from "./session-storage";
+import { inSessionStorePhase, timeSessionStoreWait } from "./session-store-wait";
 import { type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
 import {
 	additionalWorkspaceDirectories,
@@ -1940,11 +1941,20 @@ export class SessionManager {
 
 	async #drainAndCloseWriter(): Promise<void> {
 		try {
-			await this.#scheduleDiskWork(
-				async () => {
-					await this.#closeWriterHandle();
+			// A switch, restore or move waits here behind every queued write of the session, as long as a close.
+			await inSessionStorePhase(
+				{
+					wait: "the session's disk work, then the writer close",
+					session: this.#sessionId,
+					path: this.#sessionFile,
 				},
-				{ ignorePriorError: true, ignoreEpoch: true },
+				() =>
+					this.#scheduleDiskWork(
+						async () => {
+							await this.#closeWriterHandle();
+						},
+						{ ignorePriorError: true, ignoreEpoch: true },
+					),
 			);
 		} finally {
 			this.#writer = undefined;
@@ -2378,16 +2388,31 @@ export class SessionManager {
 		if (this.#released) return;
 
 		const startEpoch = this.#diskEpoch;
-		await this.#scheduleDiskWork(
-			async () => {
-				if (await this.#runFencedAtomicRewrite(startEpoch)) {
-					this.#fileIsCurrent = true;
-					this.#materializeBreadcrumb();
-					this.#rewriteRequired = false;
-					this.#hasTitleSlot = true;
-				}
-			},
-			{ epoch: startEpoch },
+		const sessionFile = this.#sessionFile;
+		// Inside a call's wait (rewriteEntries, a flush) this is a phase of it. A rewrite no call covers
+		// (ensureOnDisk, rollbackMove, fork, moveTo) is a wait of its own, so its held publish is said.
+		await inSessionStorePhase(
+			{ wait: "the rewrite of the session", session: this.#sessionId, path: sessionFile },
+			() =>
+				// Named apart, so a held publish reads apart from a queue behind earlier work.
+				inSessionStorePhase({ wait: "the disk work queued before the rewrite", path: sessionFile }, () =>
+					this.#scheduleDiskWork(
+						async () => {
+							// No path: the rewrite picks its target only after its writer closed (a refused claim moves it
+							// to a sibling), and its publish names the target it writes.
+							const published = await inSessionStorePhase({ wait: "the rewrite's body and writer close" }, () =>
+								this.#runFencedAtomicRewrite(startEpoch),
+							);
+							if (published) {
+								this.#fileIsCurrent = true;
+								this.#materializeBreadcrumb();
+								this.#rewriteRequired = false;
+								this.#hasTitleSlot = true;
+							}
+						},
+						{ epoch: startEpoch },
+					),
+				),
 		);
 	}
 
@@ -2449,9 +2474,16 @@ export class SessionManager {
 					commitGuard: () => !this.#released && this.#diskEpoch === epoch,
 				};
 				try {
-					await (this.#storage.writeLinesAtomic
-						? this.#storage.writeLinesAtomic(sessionFile, body.lines, options)
-						: this.#storage.writeTextAtomic(sessionFile, joinSessionLines(body.lines), options));
+					// Named here, at the target it writes: the path read when the rewrite was queued can be one a
+					// refused claim moved it off. Outside any wait (the title fallback) this is a wait of its own.
+					const target = sessionFile;
+					await inSessionStorePhase(
+						{ wait: "the atomic publish of the rewrite", session: this.#sessionId, path: target },
+						() =>
+							this.#storage.writeLinesAtomic
+								? this.#storage.writeLinesAtomic(target, body.lines, options)
+								: this.#storage.writeTextAtomic(target, joinSessionLines(body.lines), options),
+					);
 				} catch (error) {
 					if (await this.#recoverFromWriteConflict(error, recoveries)) {
 						recoveries++;
@@ -2736,30 +2768,35 @@ export class SessionManager {
 
 		const epoch = this.#diskEpoch;
 		const line = this.#lineFor(entry);
-		await this.#scheduleDiskWork(
-			async () => {
-				if (this.#released) return;
-				const sessionFile = this.#sessionFile;
-				if (!sessionFile) return;
-				try {
-					// A fenced rewrite ahead of this task can already have published
-					// the entry: its loop writes the whole transcript again when the
-					// title changed while its body published.
-					if (!this.#landedRewriteHolds(sessionFile, entry)) {
-						await this.#appendWriter().append(line);
-						this.#recordDurableAppend(line);
-					}
-					await this.#storage.updateSessionTitle(sessionFile, update);
-					if (this.#diskEpoch === epoch) this.#fileIsCurrent = true;
-				} catch {
-					if (!(await this.#runFencedAtomicRewrite(epoch))) return;
-					this.#clearDiskError();
-					this.#fileIsCurrent = true;
-					this.#rewriteRequired = false;
-					this.#hasTitleSlot = true;
-				}
-			},
-			{ epoch },
+		// A title change awaits its append, its title slot and, on failure, a fenced rewrite: as long as a flush.
+		await inSessionStorePhase(
+			{ wait: "the title update of the session", session: this.#sessionId, path: this.#sessionFile },
+			() =>
+				this.#scheduleDiskWork(
+					async () => {
+						if (this.#released) return;
+						const sessionFile = this.#sessionFile;
+						if (!sessionFile) return;
+						try {
+							// A fenced rewrite ahead of this task can already have published
+							// the entry: its loop writes the whole transcript again when the
+							// title changed while its body published.
+							if (!this.#landedRewriteHolds(sessionFile, entry)) {
+								await this.#appendWriter().append(line);
+								this.#recordDurableAppend(line);
+							}
+							await this.#storage.updateSessionTitle(sessionFile, update);
+							if (this.#diskEpoch === epoch) this.#fileIsCurrent = true;
+						} catch {
+							if (!(await this.#runFencedAtomicRewrite(epoch))) return;
+							this.#clearDiskError();
+							this.#fileIsCurrent = true;
+							this.#rewriteRequired = false;
+							this.#hasTitleSlot = true;
+						}
+					},
+					{ epoch },
+				),
 		);
 	}
 
@@ -3987,19 +4024,40 @@ export class SessionManager {
 		});
 	}
 
-	/** Flush pending writes. Call before switching sessions or on shutdown. */
-	async flush(): Promise<void> {
+	/**
+	 * Flush pending writes. Call before switching sessions or on shutdown. While pending it says what it waits for
+	 * at each interval ({@link timeSessionStoreWait}): on 2026-12-29 thirteen sessions' flushes waited 96 minutes
+	 * in the store drain with no line. The timer returns the body's own promise, so the flush queues its steps and
+	 * settles at the same turns as without it.
+	 */
+	flush(): Promise<void> {
+		return timeSessionStoreWait(
+			{ wait: "the flush of the session", session: this.#sessionId, path: this.#sessionFile },
+			() => this.#flushBody(),
+		);
+	}
+
+	async #flushBody(): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
-		await this.#scheduleDiskWork(async () => {
-			if (this.#writer?.isOpen()) await this.#writer.flush();
-		});
+		const sessionFile = this.#sessionFile;
+		await timeSessionStoreWait({ wait: "the session's disk work, then its writer", path: sessionFile }, () =>
+			this.#scheduleDiskWork(async () => {
+				if (this.#writer?.isOpen()) await this.#writer.flush();
+			}),
+		);
 		// Drain any fire-and-forget backing writes (e.g. `writeTextSync` queued
 		// on IndexedSessionStorage during `flushSync`) so callers relying on
 		// flush() see the write durably visible to readers.
-		await this.#scheduleDiskWork(async () => {
-			await this.#storage.drain();
-		});
-		await this.#pendingArtifactCopy?.done;
+		await timeSessionStoreWait({ wait: "the session's disk work, then the store drain", path: sessionFile }, () =>
+			this.#scheduleDiskWork(async () => {
+				await this.#storage.drain();
+			}),
+		);
+		const copy = this.#pendingArtifactCopy;
+		// Awaited with no copy too, as before: `await undefined` is a turn that callers resume after.
+		await (copy
+			? timeSessionStoreWait({ wait: "the artifact copy", path: copy.sessionFile }, () => copy.done)
+			: undefined);
 		if (this.#diskFailure) throw this.#diskFailure;
 	}
 
@@ -4084,8 +4142,19 @@ export class SessionManager {
 		}
 	}
 
-	/** Flush, then close the append writer. */
-	async close(): Promise<void> {
+	/**
+	 * Flush, then close the append writer. While pending it says what it waits for at each interval
+	 * ({@link timeSessionStoreWait}); a store step inside it names its phase and cannot stop that timer. The timer
+	 * returns the body's own promise, so the close settles, and releases the move gate, at the same turn as without it.
+	 */
+	close(): Promise<void> {
+		return timeSessionStoreWait(
+			{ wait: "the close of the session", session: this.#sessionId, path: this.#sessionFile },
+			() => this.#closeBody(),
+		);
+	}
+
+	async #closeBody(): Promise<void> {
 		using _writer = this.#moveWriter.enter();
 		if (!this.#persist) return;
 		// Closing gives up this process's ownership claims, those that switches in flight hold
@@ -4094,28 +4163,39 @@ export class SessionManager {
 		this.#sessionClaim = undefined;
 		for (const claim of this.#switchClaims.values()) SessionManager.#giveUpClaim(claim);
 		this.#switchClaims.clear();
+		const sessionFile = this.#sessionFile;
 		// A prior `flushSync` can self-conflict with this manager's own
 		// unconfirmed deferred publish; drain despite the latch so that
 		// publish can still confirm before we give up on the transcript.
-		await this.#scheduleDiskWork(
-			async () => {
-				const hadWriter = this.#writer !== undefined;
-				await this.#closeWriterHandle();
-				if (hadWriter || (this.#sessionFile && this.#storage.existsSync(this.#sessionFile)))
-					this.#fileIsCurrent = true;
-			},
-			{ ignorePriorError: true },
+		await timeSessionStoreWait({ wait: "the session's disk work, then the writer close", path: sessionFile }, () =>
+			this.#scheduleDiskWork(
+				async () => {
+					const hadWriter = this.#writer !== undefined;
+					await this.#closeWriterHandle();
+					if (hadWriter || (this.#sessionFile && this.#storage.existsSync(this.#sessionFile)))
+						this.#fileIsCurrent = true;
+				},
+				{ ignorePriorError: true },
+			),
 		);
-		await this.#pendingArtifactCopy?.done;
-		await this.#dropIfEmptyAndNoDraft();
+		const copy = this.#pendingArtifactCopy;
+		// Awaited with no copy too, as before: `await undefined` is a turn that callers resume after.
+		await (copy
+			? timeSessionStoreWait({ wait: "the artifact copy", path: copy.sessionFile }, () => copy.done)
+			: undefined);
+		await timeSessionStoreWait({ wait: "the drop of an empty session", path: sessionFile }, () =>
+			this.#dropIfEmptyAndNoDraft(),
+		);
 		// Wait for any queued backing writes (IndexedSessionStorage per-path
 		// tail) to become durable so a graceful shutdown does not exit while
 		// a fire-and-forget publish is still on the wire.
-		await this.#scheduleDiskWork(
-			async () => {
-				await this.#storage.drain();
-			},
-			{ ignorePriorError: true },
+		await timeSessionStoreWait({ wait: "the session's disk work, then the store drain", path: sessionFile }, () =>
+			this.#scheduleDiskWork(
+				async () => {
+					await this.#storage.drain();
+				},
+				{ ignorePriorError: true },
+			),
 		);
 		if (
 			(this.#diskFailure || this.#sealSupersededWaitingEntries) &&
@@ -4133,14 +4213,16 @@ export class SessionManager {
 			const operationError =
 				this.#diskFailure ?? new Error("Session entries recorded during a superseded rewrite were not saved.");
 			this.#sealSupersededWaitingEntries = false;
-			const sessionFile = this.#sessionFile;
-			await this.#scheduleDiskWork(
-				async () => {
-					await this.#publishAuthoritativeBody(sessionFile, operationError);
-					this.#clearDiskError();
-				},
-				{ ignorePriorError: true },
-			).catch(() => undefined);
+			const terminalFile = this.#sessionFile;
+			await timeSessionStoreWait({ wait: "the terminal publish", path: terminalFile }, () =>
+				this.#scheduleDiskWork(
+					async () => {
+						await this.#publishAuthoritativeBody(terminalFile, operationError);
+						this.#clearDiskError();
+					},
+					{ ignorePriorError: true },
+				).catch(() => undefined),
+			);
 		}
 		if (this.#diskFailure) throw this.#diskFailure;
 	}
@@ -5030,9 +5112,18 @@ export class SessionManager {
 
 	/**
 	 * Rewrite the session file after in-place entry updates (e.g. pruning old tool
-	 * outputs). Use sparingly.
+	 * outputs). Use sparingly. A durable discard ends here, so while pending it says what it waits for at each
+	 * interval ({@link timeSessionStoreWait}), also while it waits behind earlier queued disk work. The timer returns
+	 * the body's own promise, so the rewrite settles at the same turn as without it.
 	 */
-	async rewriteEntries(): Promise<void> {
+	rewriteEntries(): Promise<void> {
+		return timeSessionStoreWait(
+			{ wait: "the rewrite of the session", session: this.#sessionId, path: this.#sessionFile },
+			() => this.#rewriteEntriesBody(),
+		);
+	}
+
+	async #rewriteEntriesBody(): Promise<void> {
 		using _writer = this.#moveWriter.enter();
 		this.#bodyRevision++;
 		if (!this.#persist || !this.#sessionFile) return;

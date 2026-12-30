@@ -17,6 +17,8 @@ export {
 	tryAcquireSessionLease,
 	type SessionLeaseReport,
 } from "./lease-client";
+// The wait interval belongs with the storage API: hosts and tests set it where they configure storage.
+export { SESSION_WAIT_SAYS_AFTER_MS, setSessionWaitSaysAfterMs } from "./session-store-wait";
 import { readSessionHeaderIdSync } from "./session-header-id";
 import { overlayTitleSlotContent, type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
 import { purgeDeletedSessionRows } from "./session-db-purge";

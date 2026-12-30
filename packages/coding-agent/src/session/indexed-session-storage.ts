@@ -11,6 +11,12 @@ import {
 } from "./session-storage";
 import { enoent } from "./session-storage-errors";
 import {
+	insideSessionStoreWait,
+	type SessionStoreWaitPending,
+	type SessionStoreWaitStep,
+	timeSessionStoreWait,
+} from "./session-store-wait";
+import {
 	overlayTitleSlotContent,
 	overlayTitleSlotPrefix,
 	parseTitleSlotFromContent,
@@ -154,13 +160,14 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	async initialize(): Promise<void> {
-		await this.#backend.init();
+		await this.#timed({ wait: "the start of the store backend" }, () => this.#backend.init());
 		await this.refresh();
 	}
 
 	async refresh(): Promise<void> {
-		await this.drain();
-		const rows = await this.#backend.loadIndex();
+		// Timed outside the virtual call, so a subclass that waits after its base drain is still said.
+		await timeSessionStoreWait({ wait: "the drain before the index refresh" }, () => this.drain());
+		const rows = await this.#timed({ wait: "the load of the store index" }, () => this.#backend.loadIndex());
 		this.#index.clear();
 		for (const row of rows) {
 			const title = row.titleUpdatedAt
@@ -170,7 +177,20 @@ export class IndexedSessionStorage implements SessionStorage {
 		}
 	}
 
-	async drain(): Promise<void> {
+	/**
+	 * Wait for every queued backend operation, then report the first failure of a drain-tracked publish not
+	 * reported before. The wait is said at each interval ({@link timeSessionStoreWait}), with the paths still
+	 * pending: on 2026-12-29 thirteen sessions' flushes waited here 96 minutes behind one held write with no line.
+	 * The timer returns the body's own promise: an extra await here would take the error slot a turn later, and a
+	 * concurrent drain could take the error this one took before.
+	 */
+	drain(): Promise<void> {
+		return timeSessionStoreWait({ wait: "the drain of the whole store", pending: () => this.#pendingPaths() }, () =>
+			this.#drainEverything(),
+		);
+	}
+
+	async #drainEverything(): Promise<void> {
 		// Quiesce EVERY pending backend operation, not just the drain-tracked
 		// fire-and-forget publishes: an atomic write whose commit guard passed
 		// just before a terminal seal is still on the wire with
@@ -182,6 +202,35 @@ export class IndexedSessionStorage implements SessionStorage {
 		const error = this.#firstDrainError;
 		this.#firstDrainError = undefined;
 		if (error) throw error;
+	}
+
+	/** Every path with queued work, for the wait line of the whole-store drain. */
+	#pendingPaths(): SessionStoreWaitPending {
+		const paths = [...this.#pathPending.keys()];
+		return { count: paths.length, sample: paths.slice(0, 5) };
+	}
+
+	/**
+	 * Run a store call a caller awaits. Outside any timed wait (a session load, a listing read, a draft or marker
+	 * write, a delete) it is a wait of its own: each such call can queue behind held work on its path, or hold in
+	 * the backend, and would otherwise hold its caller with no line. Inside a wait, the caller's phase already
+	 * names it, and a phase of its own would hide that name. Returns `call`'s own promise: no turn is added.
+	 */
+	#timed<T>(what: SessionStoreWaitStep, call: () => Promise<T>): Promise<T> {
+		if (insideSessionStoreWait()) return call();
+		return timeSessionStoreWait(what, call);
+	}
+
+	/** A store call's wait on `paths`: which of them still have work queued (its own operation included). */
+	#callWait(wait: string, paths: readonly string[]): SessionStoreWaitStep {
+		return {
+			wait,
+			path: paths[0],
+			pending: () => {
+				const queued = paths.filter(path => this.#pathPending.has(path));
+				return { count: queued.length, sample: queued.slice(0, 5) };
+			},
+		};
 	}
 
 	ensureDirSync(_dir: string): void {
@@ -213,7 +262,9 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * write rather than a later one.
 	 */
 	confirmWrites(path: string): Promise<void> {
-		return this.#awaitPath(path);
+		return this.#timed(this.#callWait("the confirmation of a store path's writes", [path]), () =>
+			this.#awaitPath(path),
+		);
 	}
 
 	writeTextSync(path: string, content: string, options?: SessionStorageWriteOptions): void {
@@ -227,7 +278,13 @@ export class IndexedSessionStorage implements SessionStorage {
 		this.#trackFrame(path, mtimeMs, write);
 	}
 
-	async updateSessionTitle(path: string, title: SessionTitleUpdate): Promise<void> {
+	updateSessionTitle(path: string, title: SessionTitleUpdate): Promise<void> {
+		return this.#timed(this.#callWait("the title update of a store path", [path]), () =>
+			this.#updateSessionTitleBody(path, title),
+		);
+	}
+
+	async #updateSessionTitleBody(path: string, title: SessionTitleUpdate): Promise<void> {
 		await this.#awaitPath(path);
 		const previous = this.#index.get(path);
 		if (!previous) throw enoent(path);
@@ -277,7 +334,11 @@ export class IndexedSessionStorage implements SessionStorage {
 		return Promise.resolve(this.existsSync(path));
 	}
 
-	async readText(path: string): Promise<string> {
+	readText(path: string): Promise<string> {
+		return this.#timed(this.#callWait("the read of a store path", [path]), () => this.#readTextBody(path));
+	}
+
+	async #readTextBody(path: string): Promise<string> {
 		const entry = this.#index.get(path);
 		if (!entry) throw enoent(path);
 		await this.#awaitPath(path);
@@ -287,7 +348,13 @@ export class IndexedSessionStorage implements SessionStorage {
 		return title ? overlayTitleSlotContent(content, title) : content;
 	}
 
-	async readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {
+	readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {
+		return this.#timed(this.#callWait("the slice read of a store path", [path]), () =>
+			this.#readTextSlicesBody(path, prefixBytes, suffixBytes),
+		);
+	}
+
+	async #readTextSlicesBody(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {
 		const entry = this.#index.get(path);
 		if (!entry) throw enoent(path);
 		const prefixLimit = normalizeByteLimit(prefixBytes);
@@ -305,7 +372,11 @@ export class IndexedSessionStorage implements SessionStorage {
 		}
 	}
 
-	async writeText(path: string, content: string): Promise<void> {
+	writeText(path: string, content: string): Promise<void> {
+		return this.#timed(this.#callWait("the write of a store path", [path]), () => this.#writeTextBody(path, content));
+	}
+
+	async #writeTextBody(path: string, content: string): Promise<void> {
 		await this.#awaitPath(path);
 		const { mtimeMs, title } = this.#indexWrite(path, content);
 		const pending = this.#enqueuePath(path, () => this.#backend.writeFull(path, content, mtimeMs, title), {
@@ -315,7 +386,13 @@ export class IndexedSessionStorage implements SessionStorage {
 		await pending;
 	}
 
-	async writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
+	writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
+		return this.#timed(this.#callWait("the atomic write of a store path", [path]), () =>
+			this.#writeTextAtomicBody(path, content, options),
+		);
+	}
+
+	async #writeTextAtomicBody(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
 		const commitGuard = options?.commitGuard;
 		if (commitGuard && !commitGuard()) return;
 		await this.#awaitPath(path);
@@ -360,7 +437,11 @@ export class IndexedSessionStorage implements SessionStorage {
 		}
 	}
 
-	async rename(src: string, dst: string): Promise<void> {
+	rename(src: string, dst: string): Promise<void> {
+		return this.#timed(this.#callWait("the move of a store path", [src, dst]), () => this.#renameBody(src, dst));
+	}
+
+	async #renameBody(src: string, dst: string): Promise<void> {
 		await this.#awaitPath(src);
 		await this.#awaitPath(dst);
 		const entry = this.#index.get(src);
@@ -385,7 +466,11 @@ export class IndexedSessionStorage implements SessionStorage {
 		}
 	}
 
-	async unlink(path: string): Promise<void> {
+	unlink(path: string): Promise<void> {
+		return this.#timed(this.#callWait("the removal of a store path", [path]), () => this.#unlinkBody(path));
+	}
+
+	async #unlinkBody(path: string): Promise<void> {
 		await this.#awaitPath(path);
 		const previous = this.#index.get(path);
 		if (!previous) throw enoent(path);
@@ -400,7 +485,16 @@ export class IndexedSessionStorage implements SessionStorage {
 		}
 	}
 
-	async deleteSessionWithArtifacts(
+	deleteSessionWithArtifacts(
+		sessionPath: string,
+		options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string },
+	): Promise<void> {
+		return this.#timed(this.#callWait("the delete of a session and its artifacts", [sessionPath]), () =>
+			this.#deleteSessionWithArtifactsBody(sessionPath, options),
+		);
+	}
+
+	async #deleteSessionWithArtifactsBody(
 		sessionPath: string,
 		options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string },
 	): Promise<void> {
@@ -702,6 +796,9 @@ class IndexedSessionStorageWriter implements SessionStorageWriter {
 	#error: Error | undefined;
 	#onError: ((err: Error) => void) | undefined;
 	#pendingChain: Promise<void> = Promise.resolve();
+	/** The newest pending chain a caller with no wait of its own is waiting for, and whether a timed wait covers it. */
+	#standaloneTarget: Promise<void> = Promise.resolve();
+	#standaloneTimed = false;
 
 	constructor(
 		storage: IndexedSessionStorage,
@@ -755,7 +852,37 @@ class IndexedSessionStorageWriter implements SessionStorageWriter {
 
 	async flush(): Promise<void> {
 		if (this.#error) throw this.#error;
-		await this.#pendingChain;
+		const chain = this.#pendingChain;
+		const what = {
+			wait: `the writer flush of ${this.#path}`,
+			path: this.#path,
+			// Only this writer's path: the store's newest operation on it can be one queued after this chain (a move),
+			// covering paths this flush does not wait for.
+			pending: () => ({ count: 1, sample: [this.#path] }),
+		};
+		if (insideSessionStoreWait()) {
+			await timeSessionStoreWait(what, () => chain);
+		} else {
+			// The manager confirms each append with its own flush, and each append makes a new chain. Those callers
+			// share one timed wait that lasts until the newest chain any of them waits for settles, so a held store
+			// says one line per interval for the writer, not one per append. Each caller still returns at its own chain.
+			this.#standaloneTarget = chain;
+			if (!this.#standaloneTimed) {
+				this.#standaloneTimed = true;
+				// Chains never reject (#trackPromise catches), so nothing awaits this wait but its own timer.
+				void timeSessionStoreWait(what, async () => {
+					// Chains settle in order, so the newest covers every earlier one.
+					for (let target = this.#standaloneTarget; ; target = this.#standaloneTarget) {
+						await target;
+						if (target !== this.#standaloneTarget) continue;
+						// Cleared in the same turn as the last check: a caller arriving after it starts a new wait.
+						this.#standaloneTimed = false;
+						return;
+					}
+				});
+			}
+			await chain;
+		}
 		if (this.#error) throw this.#error;
 	}
 
