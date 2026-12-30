@@ -41,7 +41,10 @@ async function startWorker(): Promise<{ worker: SubagentWorker; probe: AgentsPro
 		services: [identityThreadService, agentsThreadService, probeService],
 		initTimeoutMs: 60_000,
 	});
-	cleanups.push(() => worker.terminate("test end"));
+	cleanups.push(async () => {
+		worker.terminate("test end");
+		await worker.ended;
+	});
 	await worker.ready;
 	return { worker, probe: await probe.promise };
 }
@@ -475,8 +478,11 @@ describe("agent bridging across subagent workers", () => {
 		const remote = mirrorOf(parked.session);
 
 		const pending = remote.prompt("never answered");
+		void pending.catch(() => {});
 		await waitFor(() => remote.isStreaming);
 		worker.terminate("killed by test");
+		expect(remote.closed).toBe(false);
+		expect(parked.session).toBe(remote);
 
 		await expect(pending).rejects.toThrow(worker.threadId);
 		expect(remote.closed).toBe(true);

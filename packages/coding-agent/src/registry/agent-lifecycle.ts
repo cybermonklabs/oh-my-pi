@@ -41,6 +41,18 @@ import { getAgentTombstonePath } from "./agent-tombstone";
 /** `wait` aborts at the lifecycle's teardown deadline: a revive still running then stops holding a subagent worker. */
 export type AgentReviver = (expected: AgentRef, wait?: AbortSignal) => Promise<AgentSessionHandle>;
 
+export interface WorkerRetirement {
+	readonly ended: Promise<void>;
+	readonly deadline: AbortSignal;
+}
+
+export class WorkerRetirementPendingError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "WorkerRetirementPendingError";
+	}
+}
+
 const AGENT_RELEASE_GRACE_MS = 5000;
 
 async function persistAgentTombstone(ref: AgentRef, sessionFile: string): Promise<void> {
@@ -144,6 +156,7 @@ interface ParkInFlight {
 	ref: AgentRef;
 	/** Resolves when the park attempt finishes (success, cancel, or dispose error). */
 	promise: Promise<void>;
+	retirement?: WorkerRetirement;
 	/** Cancel before the session is detached. Returns true if cancel took effect. */
 	cancel: () => boolean;
 	/** True once cancel() succeeded (ensureLive kept the live session). */
@@ -350,9 +363,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * release, and the next {@link ensureLive} cold-revives through the persisted
 	 * reviver factory. Main-thread bridging only. Returns true when dropped.
 	 */
-	forgetReviver(id: string, revive: AgentReviver): boolean {
+	forgetReviver(id: string, revive: AgentReviver, retirement?: WorkerRetirement): boolean {
 		const adopted = this.#adopted.get(id);
 		if (adopted?.revive !== revive) return false;
+		if (retirement) this.parkUntilWorkerEnds(adopted.ref, retirement);
 		clearTimeout(adopted.timer);
 		adopted.timer = undefined;
 		adopted.revive = undefined;
@@ -514,6 +528,29 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		return park.promise;
 	}
 
+	/** Fence this exact ref until the retiring thread can no longer own its transcript. */
+	parkUntilWorkerEnds(ref: AgentRef, retirement: WorkerRetirement): void {
+		const id = ref.id;
+		if (this.#registry.get(id) !== ref) return;
+		const prior = this.#parks.get(id);
+		if (prior?.ref === ref && prior.retirement === retirement) return;
+		const ended = retirement.ended.then(() => {
+			park.retirement = undefined;
+		});
+		const park: ParkInFlight = {
+			ref,
+			retirement,
+			promise: Promise.allSettled([prior?.ref === ref ? prior.promise : undefined, ended]).then(() => {}),
+			cancel: () => false,
+			cancelled: false,
+			detached: true,
+		};
+		this.#parks.set(id, park);
+		void park.promise.finally(() => {
+			if (this.#parks.get(id) === park) this.#parks.delete(id);
+		});
+	}
+
 	/**
 	 * Return the live session, reviving from the sessionFile if parked or
 	 * killed. Concurrent calls share one in-flight revive.
@@ -549,13 +586,24 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			// Cancel before detach; otherwise wait for disposal. Neither path may hand out
 			// (or cold-revive) a newer owner of the id after the await.
 			const kept = ref.session && !park.detached && park.cancel();
-			await park.promise;
+			const deadline = park.retirement?.deadline;
+			try {
+				await untilAborted(deadline, park.promise);
+			} catch (error) {
+				if (deadline?.aborted) {
+					throw new WorkerRetirementPendingError(`Agent "${id}" is still waiting for its worker to stop.`);
+				}
+				throw error;
+			}
 			// Release can be waiting on this same park, before it marks or unregisters the ref;
 			// other owners (task executor, vibe runtime) mark a turn aborted without release.
 			const becameAborted = !wasKilled && ref.status === "aborted";
 			if (this.#registry.get(id) !== ref || this.#releasing.has(ref) || becameAborted) {
 				throw new Error(`Agent "${id}" changed while waiting for its session to park.`);
 			}
+			// Worker retirement can replace the awaited park with a fence that also waits for native close.
+			const current = this.#parks.get(id);
+			if (current !== park && current?.ref === ref) return this.ensureLive(id);
 			if (kept && ref.session) {
 				// Park cleared the idle timer; re-arm so TTL park still works.
 				const adopted = this.#adopted.get(id);

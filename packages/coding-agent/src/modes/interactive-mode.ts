@@ -45,6 +45,7 @@ import {
 import chalk from "@oh-my-pi/pi-utils/chalk";
 
 import { requestSupervisedRestart } from "../cli/restart-supervisor";
+import { existingSubagentWorkerPool } from "../thread/subagent-worker";
 import type { CollabGuestLink } from "../collab/guest";
 import { CollabController } from "../collab/controller";
 import type { CollabHost } from "../collab/host";
@@ -7011,6 +7012,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		const cmd = buildResumeArgv(sessionFile, this.sessionManager.getCwd());
 		const resumeToken = getProgramResumeToken();
 		await postmortem.cleanup();
+		// Restart can replace the process without running exit-only hooks.
+		await existingSubagentWorkerPool()?.dispose();
 		await postmortem.drainStdout();
 		try {
 			const handoff = requestSupervisedRestart(cmd, resumeToken);

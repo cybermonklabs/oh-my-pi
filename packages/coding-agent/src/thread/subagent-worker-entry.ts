@@ -5,7 +5,7 @@
  * either through the CLI host selector (`__omp_worker_subagent`, which installs
  * a buffering inbox before importing this module) or directly as a module URL
  * (tests, SDK embedding). The first message is the raw
- * {@link SubagentWorkerInit}; everything after it is an RPC frame.
+ * {@link SubagentWorkerInit}. A retirement command ends the worker so Bun can deliver frames it already posted.
  *
  * Its first import routes every log record to main (`./worker-log-install`)
  * before the rest of its graph evaluates. Like the CLI's network bootstrap, it
@@ -24,10 +24,18 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
 import { captureCpuProfile } from "../debug/profiler";
 import { isThreadId, setCurrentThreadId } from "./identity";
-import type { SubagentWorkerInit, SubagentWorkerReady, WorkerThreadLink } from "./protocol";
+import {
+	SUBAGENT_WORKER_RETIRE,
+	type SubagentWorkerInit,
+	type SubagentWorkerReady,
+	type WorkerThreadLink,
+} from "./protocol";
 import { type RpcFrame, RpcLink } from "./rpc";
 import { THREAD_SERVICES } from "./services/index";
 import { warmUpSubagentWorker } from "./worker-warm-up";
+
+// Extensions can temporarily replace process.exit while the worker is serving messages.
+const exitWorker = process.exit.bind(process);
 
 installGlobalProxyFetch();
 
@@ -89,6 +97,7 @@ function start(init: SubagentWorkerInit): void {
 }
 
 function dispatch(message: unknown): void {
+	if (message === SUBAGENT_WORKER_RETIRE) exitWorker(0);
 	if (!started) {
 		if (!isInit(message)) {
 			logger.warn("Subagent worker dropped a message received before init");

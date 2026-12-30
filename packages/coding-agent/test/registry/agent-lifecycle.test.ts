@@ -96,6 +96,47 @@ describe("AgentLifecycleManager", () => {
 		lifecycle.setPersistedSubagentReviverFactory(factory, () => ttl);
 	const tombstoneExists = (sessionFile: string) => Bun.file(`${sessionFile}.tombstone`).exists();
 
+	it("a queued revive waits for a retirement fence that replaces its park", async () => {
+		using dir = TempDir.createSync("omp-lifecycle-retirement-replaces-park-");
+		const stub = gatedSessionStub();
+		const id = "retiring-child";
+		const ref = registerIdleSub(id, stub.session, dir.join("child.jsonl"));
+		const warm = async () => {
+			throw new Error("the retired worker's warm reviver was used");
+		};
+		lifecycle.adopt(id, { idleTtlMs: 0, revive: warm });
+		const manager = lifecycle as AgentLifecycleManager;
+		const ended = Promise.withResolvers<void>();
+		const retirement = new AbortController();
+		let workerEnded = false;
+		const factoryCalls: boolean[] = [];
+		const revivedSession = makeSessionStub().session;
+		coldFactory(async () => {
+			factoryCalls.push(workerEnded);
+			return async () => revivedSession;
+		});
+		const ordinaryPark = lifecycle.park(id);
+		await stub.disposing.promise;
+		// This revive starts waiting on the ordinary park before retirement replaces it.
+		const queued = lifecycle.ensureLive(id).catch((error: unknown) => error);
+		try {
+			expect(manager.forgetReviver(id, warm, { ended: ended.promise, deadline: retirement.signal })).toBe(true);
+			stub.finish.resolve();
+			await ordinaryPark;
+			await Bun.sleep(0);
+			expect(factoryCalls).toEqual([]);
+			workerEnded = true;
+			ended.resolve();
+			expect(await queued).toBe(revivedSession);
+			expect(factoryCalls).toEqual([true]);
+			expect(registry.get(id)).toBe(ref);
+		} finally {
+			workerEnded = true;
+			ended.resolve();
+			await queued;
+		}
+	});
+
 	it("registerIfAvailable never replaces a collision and reuses only the exact expected ref", () => {
 		const parked = registerIdleSub("generation-Sub", null);
 		registry.setStatus("generation-Sub", "parked", parked);

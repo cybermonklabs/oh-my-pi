@@ -582,7 +582,7 @@ describe("a parked subagent's MCP tool view", () => {
 				setSubagentWorkerPoolForTests(pool);
 				releases.push(() => {
 					setSubagentWorkerPoolForTests(undefined);
-					pool.dispose();
+					return pool.dispose();
 				});
 			}
 			releases.push(() => AgentLifecycleManager.global().dispose());

@@ -85,7 +85,7 @@ it("stores SDK task transcripts in the parent backend and revives them without a
 		}
 	} finally {
 		setSubagentWorkerPoolForTests(undefined);
-		pool.dispose();
+		await pool.dispose();
 		await session.dispose();
 		authStorage.close();
 	}
