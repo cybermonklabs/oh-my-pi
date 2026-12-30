@@ -64,6 +64,7 @@ import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
 import {
 	coldEntryForPersistence,
+	compactColdStore,
 	convertColdEntries,
 	convertToColdEntry,
 	copyColdEntry,
@@ -2278,6 +2279,8 @@ export class SessionManager {
 	readonly #coldStoreEnabled: boolean;
 	/** The store new cold entries go to; created when the first entry turns cold. */
 	#coldStore: ColdEntryStore | undefined;
+	/** The bytes of {@link #coldStore} at the last check for records no entry names ({@link #compactColdStore}). */
+	#coldStoreBytesChecked = 0;
 	/** The model the cut was last computed for (see `coldCutPathIndex`); unset until a context build names one. */
 	#coldCutModel: Model | undefined;
 	/**
@@ -6087,6 +6090,30 @@ export class SessionManager {
 		this.#closeLeftColdStore = false;
 		store?.retain();
 		this.#coldStore = store;
+		this.#coldStoreBytesChecked = 0;
+	}
+
+	/**
+	 * Rewrite the cold store without the records that no entry names, and
+	 * make the new store the one new cold entries go to ({@link compactColdStore}).
+	 * A check reads every entry, so it runs only after the store has grown by
+	 * an eighth since the last check. Only a store that no other manager holds
+	 * is rewritten: a clone that shares the entries would then read them from a
+	 * store that only this manager holds, and this manager's close closes it.
+	 */
+	#compactColdStore(): void {
+		const store = this.#coldStore;
+		if (!store?.writable || store.holders !== 1) return;
+		if (store.bytes - this.#coldStoreBytesChecked < store.bytes / 8) return;
+		this.#coldStoreBytesChecked = store.bytes;
+		const compacted = compactColdStore(this.#entries, store);
+		if (!compacted) return;
+		// Not #adoptColdStore: a failed close that left the store open for these
+		// entries must close the store that they now name.
+		compacted.retain();
+		this.#coldStore = compacted;
+		this.#coldStoreBytesChecked = compacted.bytes;
+		store.release(false);
 	}
 
 	/**
@@ -6117,6 +6144,7 @@ export class SessionManager {
 		const entries = this.#entries;
 		if (phase === "convert") {
 			convertColdEntries(entries, boundary, () => this.#openColdStore());
+			this.#compactColdStore();
 			return;
 		}
 		hydrateKeptEntries(entries, boundary);
@@ -11542,7 +11570,10 @@ export class SessionManager {
 		if (!entry) throw new Error(`Entry ${id} not found`);
 		const wasCold = hydrateColdEntry(entry);
 		const result = update(entry);
-		if (wasCold) convertToColdEntry(entry, () => this.#openColdStore());
+		if (wasCold) {
+			convertToColdEntry(entry, () => this.#openColdStore());
+			this.#compactColdStore();
+		}
 		return result;
 	}
 

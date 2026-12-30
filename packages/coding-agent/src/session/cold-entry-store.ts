@@ -148,6 +148,20 @@ let openFailureLogged = false;
  */
 const storeRegistry = new FinalizationRegistry<PrivateTempFile>(file => file.close());
 
+/** Whether a store whose rewrite failed was reported; once per process is enough. */
+let rewriteFailureLogged = false;
+
+/**
+ * Run one full collection once the current task has ended. A store that a
+ * rewrite replaced ({@link ColdEntryStore.rewrite}) closes its file when it is
+ * collected, and only then is the file's disk free; the engine's own next full
+ * collection can come much later. The collection runs outside the rewrite's
+ * frames, which still refer to the store.
+ */
+function collectReplacedStoreSoon(): void {
+	setTimeout(() => Bun.gc(true), 0).unref();
+}
+
 interface CachedRecord {
 	readonly entry: Readonly<Record<string, unknown>>;
 	/** The record's size with its images resolved ({@link freezeAndMeasure}), at least its bytes in the store. */
@@ -267,6 +281,11 @@ export class ColdEntryStore {
 		return this.#bytes;
 	}
 
+	/** Managers holding the store ({@link retain}). */
+	get holders(): number {
+		return this.#holders;
+	}
+
 	/** Whether new records are kept compressed in memory: the store has no file, or a write to it failed. */
 	get inMemory(): boolean {
 		return this.#inMemory;
@@ -380,6 +399,38 @@ export class ColdEntryStore {
 		this.#bytes += data.length;
 		if (this.#pendingBytes >= WRITE_BATCH_BYTES) this.#flush();
 		return record;
+	}
+
+	/**
+	 * A new store with a copy of each record in `records`, which are records
+	 * of this store in offset order. The result maps the offset of each record
+	 * here to its copy. A compaction uses this to drop the records that no
+	 * entry names (`compactColdStore` in cold-entries.ts). The new store is
+	 * made as {@link open} makes one, so its writes leave the free space that
+	 * {@link refuseNearlyFull} keeps, and go to compressed memory where its file
+	 * cannot take them. When a record cannot be read, the new store closes, the
+	 * result is undefined, and this store stays as it was. When the copy is
+	 * made and this store has a file, a full collection runs after the current
+	 * task. So when nothing else refers to this store, it closes its file soon.
+	 */
+	rewrite(records: readonly ColdRecord[]): { store: ColdEntryStore; moved: Map<number, ColdRecord> } | undefined {
+		if (this.#closed) return undefined;
+		const store = ColdEntryStore.open(this.#blobs);
+		const moved = new Map<number, ColdRecord>();
+		try {
+			for (const record of records) moved.set(record.offset, store.append(this.#read(record)));
+		} catch (error) {
+			store.close();
+			if (!rewriteFailureLogged) {
+				rewriteFailureLogged = true;
+				logger.warn("Older session entries stay in their store: copying the records the entries name failed", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+			return undefined;
+		}
+		if (this.#file) collectReplacedStoreSoon();
+		return { store, moved };
 	}
 
 	/** Whether `record` of this store holds exactly `data`, so an entry that goes cold unchanged can take it back. */
