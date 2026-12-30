@@ -112,6 +112,7 @@
 		"ci:test:coding-agent:ui": "bun scripts/ci-test-ts.ts coding-agent-ui",
 		"ci:test:coding-agent:runtime": "bun scripts/ci-test-ts.ts coding-agent-runtime",
 		"ci:test:coding-agent:native": "bun scripts/ci-test-ts.ts coding-agent-native",
+		"ci:test:coding-agent:memory": "bun scripts/ci-test-ts.ts coding-agent-memory",
 		"ci:test:coding-agent:heavy": "bun scripts/ci-test-ts.ts coding-agent-heavy",
 		"ci:test:smoke": "bun packages/coding-agent/src/cli.ts --version && bun packages/coding-agent/src/cli.ts --help && bun packages/coding-agent/src/cli.ts stats --help && bun packages/coding-agent/src/cli.ts --smoke-test",
 		"ci:test:install-methods": "bash scripts/install-tests/run-ci.sh",

@@ -136,7 +136,7 @@ describe("a retry's end, or the run's, that cannot save what it records", () => 
 					? stack.includes("#persistTerminalEmptyErrorTurn")
 						? "append guard"
 						: "close snapshot"
-					: args[0] === turnPersistenceReducer && stack.includes("#buildPersistedMessageKeys")
+					: args[0] === turnPersistenceReducer && stack.includes("buildPersistedMessageKeys")
 						? "persistence index"
 						: "other reducer";
 			const refuse =
@@ -297,7 +297,7 @@ describe("a retry's end, or the run's, that cannot save what it records", () => 
 				(fault === "all" ||
 					(fault === "index" &&
 						args[0] === turnPersistenceReducer &&
-						(new Error().stack ?? "").includes("#buildPersistedMessageKeys")));
+						(new Error().stack ?? "").includes("buildPersistedMessageKeys")));
 			if (!refuse) return read(...args);
 			refused++;
 			throw new Error(DENIED);

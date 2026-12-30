@@ -263,7 +263,7 @@ function checkpoint(branch: readonly SessionEntry[]) {
 	return pending ? { pending } : { completed };
 }
 
-/** `AgentSession.#adoptPlanApprovalFromBranch` over `branch`. */
+/** `AgentSession.adoptPlanApprovalFromBranch` over `branch`. */
 function planApproval(branch: readonly SessionEntry[]): string | undefined {
 	for (let index = branch.length - 1; index >= 0; index--) {
 		const entry = branch[index]!;

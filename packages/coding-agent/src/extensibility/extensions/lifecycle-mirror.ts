@@ -19,7 +19,7 @@
  * `collab/host.ts`).
  *
  * The `agent_end` shape mirrors the session's public-notification shape
- * (`#emitAgentEndNotification`): `messages` plus the continuation and async-wait
+ * (`emitAgentEndNotification`): `messages` plus the continuation and async-wait
  * flags. The session-layer `isTerminal: false` marks a non-final settle, either
  * an automatic continuation or a background-job wait; the latter has
  * `awaitingAsyncWork: true`. Older hosts omit these flags and such settles
@@ -248,7 +248,7 @@ export function extensionEventFromSessionEvent(
  * `turn_end`).
  *
  * Emissions are chained onto one promise queue — like the session's
- * `#queueExtensionEvent` — so handler completion order matches event order
+ * `queueExtensionEvent` — so handler completion order matches event order
  * even when a handler awaits. Unlike the session, delivery is never awaited
  * inline: a slow extension handler must not stall the guest's frame
  * application.
