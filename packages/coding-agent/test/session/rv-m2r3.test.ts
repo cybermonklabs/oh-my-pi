@@ -62,8 +62,16 @@ interface Tap {
 	capture(pred: Pred): { query?: string; values?: unknown };
 }
 
-/** `client`, logging each statement and error, with one-shot hooks before or after a matching statement. */
-function tap(client: SqlSessionStorageClient, name: string): Tap {
+/**
+ * `client`, logging each statement and error, with one-shot hooks before or after a matching statement. With
+ * `flushStatsOnCommit` (PostgreSQL 15 and later), each transaction asks its backend, on its own connection and
+ * unlogged, to flush its pending statistics at its next chance (`pg_stat_force_next_flush()`) just before its
+ * `COMMIT`. The backend takes that chance as it goes idle after the `COMMIT`, before it reports ready for the next
+ * statement, so `pg_stat_user_tables` holds the transaction's counts once the store's write returns. Without it a
+ * backend flushes them as it goes idle only when a second has passed since its last flush, else up to ten seconds
+ * later (pgstat.c, PGSTAT_MIN_INTERVAL and PGSTAT_IDLE_INTERVAL).
+ */
+function tap(client: SqlSessionStorageClient, name: string, { flushStatsOnCommit = false } = {}): Tap {
 	const log: string[] = [];
 	const sent: string[] = [];
 	const befores: Array<{ pred: Pred; run: () => Promise<void> }> = [];
@@ -84,6 +92,8 @@ function tap(client: SqlSessionStorageClient, name: string): Tap {
 			log.push(`${name}> ${query.replace(/\s+/g, " ").slice(0, 150)}`);
 			let result: Awaited<ReturnType<SqlSessionStorageTransaction["unsafe"]>>;
 			try {
+				if (flushStatsOnCommit && query === "COMMIT")
+					await executor.unsafe("SELECT pg_catalog.pg_stat_force_next_flush()", []);
 				result = await executor.unsafe(query, values);
 			} catch (err) {
 				const e = err as { message?: string; errno?: unknown; code?: unknown };
@@ -118,14 +128,14 @@ function tap(client: SqlSessionStorageClient, name: string): Tap {
 async function tapped(
 	db: LeaseDb,
 	name: string,
-	options: { claims?: boolean; createTable?: boolean } = {},
+	{ flushStatsOnCommit, ...options }: { claims?: boolean; createTable?: boolean; flushStatsOnCommit?: boolean } = {},
 ): Promise<{ s: SqlSessionStorage; t: Tap }> {
 	let t: Tap | undefined;
 	const s = await db.open({
 		claims: false,
 		...options,
 		wrap: client => {
-			t = tap(client, name);
+			t = tap(client, name, { flushStatsOnCommit });
 			return t.client;
 		},
 	});
@@ -627,109 +637,262 @@ for (const invalidOnly of [false, true]) {
 	);
 }
 
-// ---- 5. The PostgreSQL append statement's newline count, replayed in transactions the test opens --------------
+// ---- 5. The PostgreSQL append statement's answer on the bytes before it, replayed in transactions the test opens ---
+// PostgreSQL's append is one statement (`DialectQueries.pgAppend` in sql-session-storage.ts). It returns no newline
+// count any more: it counts the newlines of the bytes before the append itself, from its snapshot, and uses that count
+// only when the snapshot holds the version of the session row its upsert (`grown`) updated, the one whose `xmax` is the
+// `xmin` of the version `grown` wrote (`fresh`). It answers `stale` (not `fresh`) for bytes inside the header window,
+// and the store then counts those bytes again after the row's lock, in a statement of its own
+// (`IdQueries.newlinesBefore`, which ends `AS newlines`; `#pgAppendRows` runs `#idRowOfAppend` on `stale`).
+/** How the append statement starts (`DialectQueries.pgAppend`). */
+const PG_APPEND_HEAD = "WITH size AS MATERIALIZED (";
+/** The append statement with the id row rule: the variant that answers `stale` and `undecided`. */
+const isPgAppend: Pred = query => query.startsWith(PG_APPEND_HEAD) && query.includes(" AS undecided");
+/** The store's own count of the bytes before an append (`IdQueries.newlinesBefore`). */
+const isNewlinesBefore: Pred = query => query.trimEnd().endsWith(" AS newlines");
+/** Whether a backend that the backend `holder` blocks waits now; with `waiter`, only whether that backend does. */
+async function blockedBy(db: LeaseDb, holder: number, waiter?: number): Promise<boolean> {
+	const [row] = await db.sql(
+		"SELECT count(*) AS n FROM pg_stat_activity WHERE CAST(@1 AS integer) = ANY (pg_blocking_pids(pid)) " +
+			"AND (CAST(@2 AS integer) IS NULL OR pid = CAST(@2 AS integer))",
+		[holder, waiter ?? null],
+	);
+	return Number(row?.n) > 0;
+}
+/** Poll `check` until it holds or `ms` pass. A lock wait on the server sends the client no event to await. */
+async function until(check: () => Promise<boolean>, ms: number): Promise<boolean> {
+	for (const deadline = Date.now() + ms; Date.now() < deadline; await Bun.sleep(5)) if (await check()) return true;
+	return false;
+}
+/** One row of the append statement, as `#pgAppendRows` reads it. */
+interface AppendAnswer {
+	size: number | null;
+	byte_len: number | null;
+	locked: unknown;
+	stale: boolean | null;
+	undecided: boolean | null;
+}
 it.skipIf(!PG)(
-	"XMAX postgres: the append's own newline count under a second append, a savepoint, a key-share lock, a prior row lock, a concurrent update and HOT updates",
+	"XMAX postgres: the append statement's stale answer, which decides whether its own newline count stands, under a second append, a savepoint, a released savepoint's lock, its own row lock, a key-share lock and a concurrent update; the appends update the session row as HOT updates",
 	async () => {
 		await using db = await openLeaseDb("postgres", PG as string);
-		const st = await tapped(db, "a");
-		const captured = st.t.capture(q => q.startsWith("WITH s AS ("));
+		const st = await tapped(db, "a", { flushStatsOnCommit: true });
+		const captured = st.t.capture(isPgAppend);
 		const P = sessionPath(7);
-		const hot = async () =>
-			Number(
-				(await db.sql("SELECT n_tup_hot_upd AS n FROM pg_stat_user_tables WHERE relname = @1", [db.table]))[0]?.n ??
-					-1,
+		const LAST = '{"n":19}\n';
+		const stats = async () => {
+			const [row] = await db.sql(
+				"SELECT n_tup_upd AS upd, n_tup_hot_upd AS hot FROM pg_stat_user_tables WHERE relname = @1",
+				[db.table],
 			);
+			if (!row) throw new Error(`XMAX: pg_stat_user_tables has no row for ${db.table}`);
+			return { upd: Number(row.upd), hot: Number(row.hot) };
+		};
 		await st.s.writeText(P, '{"type":"note"}\n');
 		await st.s.drain();
-		const hot0 = await hot();
+		const sentBefore = st.t.sent.length;
+		const stats0 = await stats();
 		const w = st.s.openWriter(P);
 		for (let i = 0; i < 20; i++) await w.append(`{"n":${i}}\n`);
 		await w.close();
 		await st.s.drain();
-		// pg_stat counters land with a delay.
-		await Bun.sleep(700);
-		const hot1 = await hot();
-		const ownCounts = st.t.sent.filter(q => q.trimEnd().endsWith("AS newlines")).length;
+		const stats1 = await stats();
+		const appended = st.t.sent.slice(sentBefore);
 		const { query, values } = captured;
-		const content = (await db.row(P))?.content ?? "";
-		const count = content.split("\n").length - 1;
+		if (query === undefined || !Array.isArray(values)) {
+			const heads = [...new Set(appended.map(q => q.replace(/\s+/g, " ").slice(0, 40)))];
+			throw new Error(
+				`XMAX: captured no append statement (one that starts "${PG_APPEND_HEAD}" and answers undecided) in the ${appended.length} statements of 20 appends; they start: ${JSON.stringify(heads)}`,
+			);
+		}
+		// The statement captured last is the last append's: it carries that line and nothing else.
+		expect(values.filter(v => typeof v === "string" && v.startsWith('{"n":'))).toEqual([LAST]);
+		const appendStatements = appended.filter(isPgAppend).length;
+		const stored = await db.row(P);
+		if (!stored) throw new Error(`XMAX: ${P} has no row after the appends`);
+		// Each append took one statement and one update of the session row. The update sets `byte_len` and `mtime_ms`,
+		// which no index of the table holds (its indexes are on `path`), and the row is alone on its page, so PostgreSQL
+		// makes each one a HOT update.
+		expect({
+			appendStatements,
+			updates: stats1.upd - stats0.upd,
+			hotUpdates: stats1.hot - stats0.hot,
+			ownCounts: appended.filter(isNewlinesBefore).length,
+			newlines: stored.content.split("\n").length - 1,
+		}).toEqual({ appendStatements: 20, updates: 20, hotUpdates: 20, ownCounts: 0, newlines: 21 });
+
+		const before = stored.byteLen;
+		const len = Buffer.byteLength(LAST);
+		// What the statement answers for the bytes it appends again at the end of the file (`DialectQueries.pgAppend`):
+		// `size` is null with no size check (this store claims no sessions, so `@expected` is null); `byte_len` is the
+		// grown size; `locked` is null with no blob hashes; the bytes land inside the header window, so `stale` is
+		// `NOT fresh`; `undecided` comes from the header step, which runs only for a fresh snapshot of bytes that
+		// hold fewer than two newlines, and these hold 21, so it is null either way.
+		const answer = (stale: boolean, nth = 1): AppendAnswer => ({
+			size: null,
+			byte_len: before + nth * len,
+			locked: null,
+			stale,
+			undecided: null,
+		});
 		const conn = new SQL({ url: db.dsn, max: 1 });
 		const other = new SQL({ url: db.dsn, max: 1 });
 		class Rollback extends Error {
-			constructor(readonly out: unknown[]) {
+			constructor(readonly out: AppendAnswer[]) {
 				super("rollback");
 			}
 		}
-		const replay = async (setup: (t: SQL) => Promise<void>, times = 1): Promise<unknown[]> => {
+		let replayPid: number | undefined;
+		// Every replay rolls back. An error of the statement, or of its setup, fails the case.
+		const replay = async (setup: (t: SQL) => Promise<void>, times = 1): Promise<AppendAnswer[]> => {
 			try {
 				await conn.begin(async t => {
-					await setup(t as unknown as SQL);
-					const out: unknown[] = [];
+					const tx = t as unknown as SQL;
+					replayPid = Number((await tx.unsafe("SELECT pg_backend_pid() AS pid"))[0].pid);
+					// A lock wait the setup does not expect fails the replay rather than the case's timeout.
+					await tx.unsafe("SET LOCAL lock_timeout = '10s'");
+					await setup(tx);
+					const out: AppendAnswer[] = [];
 					for (let k = 0; k < times; k++) {
-						const [row] = (await t.unsafe(query as string, values as unknown[])) as Array<{ newlines: unknown }>;
-						out.push(row ? (row.newlines === null ? null : Number(row.newlines)) : "no row");
+						const rows = (await tx.unsafe(query, values)) as Array<Record<string, unknown>>;
+						if (rows.length !== 1) throw new Error(`XMAX: the append statement returned ${rows.length} rows`);
+						const [row] = rows as [Record<string, unknown>];
+						out.push({
+							size: row.size === null ? null : Number(row.size),
+							byte_len: row.byte_len === null ? null : Number(row.byte_len),
+							locked: row.locked,
+							stale: row.stale as boolean | null,
+							undecided: row.undecided as boolean | null,
+						});
 					}
 					throw new Rollback(out);
 				});
 			} catch (err) {
 				if (err instanceof Rollback) return err.out;
-				return [String(err).slice(0, 120)];
+				throw err;
 			}
-			return [];
+			throw new Error("XMAX: a replay committed");
 		};
-		const results: Record<string, unknown> = {};
+		/** `other` holds the session row with `lock` until `release()`, then runs `then` and commits. */
+		const hold = async (lock: "FOR KEY SHARE" | "FOR UPDATE", then?: (t: SQL) => Promise<void>) => {
+			const held = Promise.withResolvers<number>();
+			const release = Promise.withResolvers<void>();
+			const holding = other.begin(async t => {
+				const tx = t as unknown as SQL;
+				const pid = Number((await tx.unsafe("SELECT pg_backend_pid() AS pid"))[0].pid);
+				await tx.unsafe(`SELECT 1 FROM ${db.table} WHERE path = $1 ${lock}`, [P]);
+				held.resolve(pid);
+				await release.promise;
+				await then?.(tx);
+			});
+			holding.catch(err => held.reject(err));
+			const holder = await held.promise;
+			return {
+				holder,
+				async release(): Promise<void> {
+					release.resolve();
+					await holding;
+				},
+			};
+		};
+		const results: Record<string, AppendAnswer[]> = {};
+		let storeOwnCounts = -1;
+		let storeRow: { content: string; byteLen: number } | undefined;
 		try {
+			// The statement's own update: the old version's `xmax` is the transaction's ID, the new one's `xmin`.
 			results.plain = await replay(async () => {});
+			// The second sees the first's version, whose `xmax` its own update sets to the same ID.
 			results.secondInSameTransaction = await replay(async () => {}, 2);
+			// Both versions carry the savepoint's subtransaction ID, which is why the statement compares with the new
+			// version's `xmin` and not `pg_current_xact_id()`, the top transaction's (`DialectQueries.pgAppend`).
 			results.inSavepoint = await replay(async t => void (await t.unsafe("SAVEPOINT rv")));
+			// A lock a released savepoint took is a lock of another subtransaction ID: PostgreSQL keeps it with the
+			// update in a MultiXact (heapam.c, compute_new_xmax_infomask), so `xmax` is no transaction's ID: stale.
 			results.afterReleasedSavepoint = await replay(async t => {
 				await t.unsafe("SAVEPOINT rv");
 				await t.unsafe(`SELECT 1 FROM ${db.table} WHERE path = $1 FOR UPDATE`, [P]);
 				await t.unsafe("RELEASE SAVEPOINT rv");
 			});
+			// The transaction's own lock and its update share one ID: PostgreSQL keeps that one ID as `xmax`.
 			results.afterOwnRowLock = await replay(
 				async t => void (await t.unsafe(`SELECT byte_len FROM ${db.table} WHERE path = $1 FOR UPDATE`, [P])),
 			);
-			// Another transaction holds a key-share lock: the update's xmax becomes a MultiXact.
+			// Another transaction's key-share lock: the update's `xmax` becomes a MultiXact of both: stale.
 			{
-				const held = Promise.withResolvers<void>();
-				const done = Promise.withResolvers<void>();
-				const holding = other.begin(async t => {
-					await t.unsafe(`SELECT 1 FROM ${db.table} WHERE path = $1 FOR KEY SHARE`, [P]);
-					held.resolve();
-					await done.promise;
-				});
-				await held.promise;
-				results.underForeignKeyShare = await replay(async () => {});
-				done.resolve();
-				await holding;
+				const lock = await hold("FOR KEY SHARE");
+				try {
+					results.underForeignKeyShare = await replay(async () => {});
+				} finally {
+					await lock.release();
+				}
 			}
-			// Another transaction updates the row and commits while the replay's statement waits for it.
+			// Another transaction updates the row and commits while the statement waits for its lock: the snapshot
+			// holds the version that transaction updated, whose `xmax` is that transaction's ID: stale.
 			{
-				const held = Promise.withResolvers<void>();
-				const go = Promise.withResolvers<void>();
-				const holding = other.begin(async t => {
-					await t.unsafe(`SELECT 1 FROM ${db.table} WHERE path = $1 FOR UPDATE`, [P]);
-					held.resolve();
-					await go.promise;
+				const lock = await hold("FOR UPDATE", async t => {
 					await t.unsafe(`UPDATE ${db.table} SET mtime_ms = mtime_ms + 1 WHERE path = $1`, [P]);
 				});
-				await held.promise;
-				const replaying = replay(async () => {});
-				await untilWaits(db, 1, 5000);
-				go.resolve();
-				await holding;
-				results.afterConcurrentUpdate = await replaying;
+				try {
+					replayPid = undefined;
+					const replaying = replay(async () => {});
+					// The replay's own backend, blocked by the holder's: no other waiter on the server counts.
+					const waited = await until(
+						async () => replayPid !== undefined && (await blockedBy(db, lock.holder, replayPid)),
+						5000,
+					);
+					if (!waited) throw new Error("XMAX: the replayed statement never waited for the holder's row lock");
+					await lock.release();
+					results.afterConcurrentUpdate = await replaying;
+				} finally {
+					await lock.release();
+				}
+			}
+			// The store under the same race: its statement answers stale, so it counts the bytes again after the lock,
+			// once (`#pgAppendRows`), and the file it stores is whole.
+			{
+				const ownBefore = st.t.sent.filter(isNewlinesBefore).length;
+				const lock = await hold("FOR UPDATE", async t => {
+					await t.unsafe(`UPDATE ${db.table} SET mtime_ms = mtime_ms + 1 WHERE path = $1`, [P]);
+				});
+				const raced = st.s.openWriter(P);
+				try {
+					const appending = raced.append('{"n":"raced"}\n');
+					if (!(await until(() => blockedBy(db, lock.holder), 5000)))
+						throw new Error("XMAX: the store's append never waited for the holder's row lock");
+					await lock.release();
+					await appending;
+				} finally {
+					await lock.release();
+					await raced.close();
+				}
+				await st.s.drain();
+				storeOwnCounts = st.t.sent.filter(isNewlinesBefore).length - ownBefore;
+				storeRow = await db.row(P);
 			}
 		} finally {
 			await conn.end();
 			await other.end();
 		}
 		console.log(
-			`XMAX ${JSON.stringify({ count, hotUpdates: hot1 - hot0, ownCountStatements: ownCounts, statement: String(query).slice(0, 400), results })}`,
+			`XMAX ${JSON.stringify({ appendStatements, stats: { before: stats0, after: stats1 }, storeOwnCounts, statement: query.slice(0, 120), results })}`,
 		);
-		expect(ownCounts).toBe(0);
+		expect(results).toEqual({
+			plain: [answer(false)],
+			secondInSameTransaction: [answer(false), answer(false, 2)],
+			inSavepoint: [answer(false)],
+			afterReleasedSavepoint: [answer(true)],
+			afterOwnRowLock: [answer(false)],
+			underForeignKeyShare: [answer(true)],
+			afterConcurrentUpdate: [answer(true)],
+		});
+		const whole = `${stored.content}{"n":"raced"}\n`;
+		expect({
+			storeOwnCounts,
+			storeRow: storeRow && { content: storeRow.content, byteLen: storeRow.byteLen },
+		}).toEqual({
+			storeOwnCounts: 1,
+			storeRow: { content: whole, byteLen: Buffer.byteLength(whole) },
+		});
 	},
 	60_000,
 );
