@@ -42,6 +42,7 @@ import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as isolationRunner from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
 import {
 	buildStructuredSubagentRecoveryHint,
+	CHILD_SHUTDOWN_EXIT_WAIT_MS,
 	resolveEffectiveSubagentPolicy,
 	runStructuredSubagent,
 	StructuredSubagentError,
@@ -51,7 +52,7 @@ import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/subagent-
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { SingleResult, TaskParams } from "@oh-my-pi/pi-tui/tools/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { __resetDirsFromEnvForTests, postmortem, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { letRefusedReleaseRun } from "../helpers/release-race";
 import { createSessionDefaults } from "../helpers/session-defaults";
@@ -1603,6 +1604,138 @@ describe("structured subagent primitive", () => {
 				}
 			},
 		);
+	});
+
+	describe("a temporary lease's removal holds a process exit", () => {
+		// A removal often starts as its session ends, just before the process exits (print mode quits at once).
+		interface ExitWait {
+			wait: () => unknown;
+			exitOnly?: boolean;
+			cancelled: boolean;
+		}
+
+		/** The waits registered with postmortem, by id; each records whether it was taken back. */
+		function captureExitWaits(): Map<string, ExitWait> {
+			const waits = new Map<string, ExitWait>();
+			const register = postmortem.register;
+			vi.spyOn(postmortem, "register").mockImplementation((id, callback, options) => {
+				const cancel = register(id, callback, options);
+				const entry: ExitWait = {
+					wait: () => callback(postmortem.Reason.EXIT),
+					exitOnly: options?.exitOnly,
+					cancelled: false,
+				};
+				waits.set(id, entry);
+				return () => {
+					entry.cancelled = true;
+					cancel();
+				};
+			});
+			return waits;
+		}
+
+		/** Whether `promise` settles within the current turn of the event loop. */
+		async function settlesNow(promise: Promise<unknown>): Promise<boolean> {
+			let settled = false;
+			const mark = () => {
+				settled = true;
+			};
+			void promise.then(mark, mark);
+			await Bun.sleep(0);
+			return settled;
+		}
+
+		/** A failed run, whose lease goes at its end; `shutdown`, when given, is the child's shutdown still going on. */
+		function failedRun(shutdown?: Promise<void>): string[] {
+			const leases: string[] = [];
+			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+				leases.push(options.artifactsDir ?? "");
+				if (shutdown) options.onCleanupDeferred?.(shutdown);
+				return { ...result(), exitCode: 1, error: "agent failed" };
+			});
+			return leases;
+		}
+
+		it("waits for a removal that is still running", async () => {
+			mockDiscovery();
+			const waits = captureExitWaits();
+			const leases = failedRun();
+			const removing = Promise.withResolvers<void>();
+			const finish = Promise.withResolvers<void>();
+			const remove = fs.rm;
+			vi.spyOn(fs, "rm").mockImplementation(async (target, options) => {
+				if (target === leases[0]) {
+					removing.resolve();
+					await finish.promise;
+				}
+				return remove(target, options);
+			});
+			const run = runStructuredSubagent(request());
+			await removing.promise;
+			const exitWait = waits.get(`artifacts-removal:${leases[0]}`);
+			expect(exitWait).toMatchObject({ exitOnly: true, cancelled: false });
+			const exiting = Promise.resolve(exitWait?.wait());
+			expect(await settlesNow(exiting)).toBe(false);
+			finish.resolve();
+			await run;
+			await exiting;
+			await expect(fs.stat(leases[0]!)).rejects.toThrow();
+			expect(exitWait?.cancelled).toBe(true);
+		});
+
+		it("waits for a removal held back by a child that is still shutting down", async () => {
+			mockDiscovery();
+			const waits = captureExitWaits();
+			const shutdown = Promise.withResolvers<void>();
+			const leases = failedRun(shutdown.promise);
+			await runStructuredSubagent(request());
+			const exitWait = waits.get(`artifacts-release:${leases[0]}`);
+			expect(exitWait).toMatchObject({ exitOnly: true, cancelled: false });
+			const exiting = Promise.resolve(exitWait?.wait());
+			expect(await settlesNow(exiting)).toBe(false);
+			expect(await fs.stat(leases[0]!)).toBeDefined();
+			shutdown.resolve();
+			await exiting;
+			await expect(fs.stat(leases[0]!)).rejects.toThrow();
+			expect(exitWait?.cancelled).toBe(true);
+		});
+
+		it("removes the lease once a child's shutdown fails", async () => {
+			mockDiscovery();
+			const waits = captureExitWaits();
+			const shutdown = Promise.withResolvers<void>();
+			const leases = failedRun(shutdown.promise);
+			await runStructuredSubagent(request());
+			const exitWait = waits.get(`artifacts-release:${leases[0]}`);
+			expect(exitWait).toBeDefined();
+			shutdown.reject(new Error("child shutdown failed"));
+			await Promise.resolve(exitWait?.wait()).catch(() => {});
+			await expect(fs.stat(leases[0]!)).rejects.toThrow();
+			expect(artifactsDirsFromRegistry()).toEqual([]);
+		});
+
+		it("stops holding the exit for a child that has not finished shutting down after its bound, and keeps that child's lease", async () => {
+			// The exit's later callbacks (a SQL store's lease release) wait for this one: a child that never finishes
+			// must not hold them for the exit's whole cleanup deadline.
+			mockDiscovery();
+			const waits = captureExitWaits();
+			const shutdown = Promise.withResolvers<void>();
+			const leases = failedRun(shutdown.promise);
+			await runStructuredSubagent(request());
+			const exitWait = waits.get(`artifacts-release:${leases[0]}`);
+			const started = performance.now();
+			await Promise.resolve(exitWait?.wait());
+			const waitedMs = performance.now() - started;
+			expect(waitedMs).toBeGreaterThanOrEqual(CHILD_SHUTDOWN_EXIT_WAIT_MS - 50);
+			expect(waitedMs).toBeLessThan(CHILD_SHUTDOWN_EXIT_WAIT_MS + 1_000);
+			expect(await fs.stat(leases[0]!)).toBeDefined();
+			expect(exitWait?.cancelled).toBe(false);
+			// The child finishes after all: its lease goes, and the hold is taken back.
+			shutdown.resolve();
+			for (let turn = 0; turn < 200 && !exitWait?.cancelled; turn++) await Bun.sleep(5);
+			expect(exitWait?.cancelled).toBe(true);
+			await expect(fs.stat(leases[0]!)).rejects.toThrow();
+		});
 	});
 
 	it("reports a run that failed before yielding as unavailable, not schema-invalid", async () => {

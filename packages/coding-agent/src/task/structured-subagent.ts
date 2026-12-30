@@ -7,7 +7,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
-import { $env, isEnoent, logger, prompt, Snowflake } from "@oh-my-pi/pi-utils";
+import { $env, isEnoent, logger, postmortem, prompt, Snowflake } from "@oh-my-pi/pi-utils";
 import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
@@ -819,14 +819,48 @@ async function leaseArtifacts(
 }
 
 /**
+ * How long a process exit waits for a child that is still shutting down before it removes that child's lease. The
+ * wait runs with the exit's other cleanup callbacks, so the ones that start after those (a SQL store's lease release)
+ * wait for it too: a child that never finishes must not hold them for the exit's whole cleanup deadline.
+ */
+export const CHILD_SHUTDOWN_EXIT_WAIT_MS = 2_000;
+
+/**
+ * Keep a process exit waiting for `work`, within the exit's cleanup deadline, until it settles; with `boundMs`, for
+ * that long at most.
+ */
+function holdExitUntil(id: string, work: Promise<void>, boundMs?: number): void {
+	const hold = boundMs === undefined ? () => work : () => settledWithin(work, boundMs);
+	const stop = postmortem.register(id, hold, { exitOnly: true });
+	void work.then(stop, stop);
+}
+
+/** `work`, or nothing once `ms` have passed first. */
+async function settledWithin(work: Promise<void>, ms: number): Promise<void> {
+	const elapsed = Promise.withResolvers<void>();
+	const timer = setTimeout(elapsed.resolve, ms);
+	try {
+		await Promise.race([work, elapsed.promise]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/**
  * Remove a temporary lease: the transcripts of the subagents it held, then the
  * directory with their tool artifacts. The task executor writes those
  * transcripts (`<lease>/<Id>.jsonl`, `<lease>/<Id>/<Id.Sub>.jsonl`) through
  * the lease's storage, which keeps them as rows rather than files under
  * `session.storage: sql`, so removing the directory alone would leave them in
- * the database.
+ * the database. A process exit waits for the removal: it often starts as a session ends, just before the exit.
  */
-async function removeTemporaryLease(lease: ArtifactLease): Promise<void> {
+function removeTemporaryLease(lease: ArtifactLease): Promise<void> {
+	const removal = removeTemporaryLeaseNow(lease);
+	holdExitUntil(`artifacts-removal:${lease.artifactsDir}`, removal);
+	return removal;
+}
+
+async function removeTemporaryLeaseNow(lease: ArtifactLease): Promise<void> {
 	try {
 		const { storage } = lease;
 		// A key-indexed store lists only directories it loaded: the lease's, which its subagents wrote through this store.
@@ -843,6 +877,24 @@ async function removeTemporaryLease(lease: ArtifactLease): Promise<void> {
 		// Also when a removal step failed: the lease is no longer anyone's to read.
 		lease.registration?.end();
 	}
+}
+
+/**
+ * `cleanup`, held back until the run's deferred cleanup settles either way: a child still shutting down may write to
+ * the lease until then. A process exit waits for it, for {@link CHILD_SHUTDOWN_EXIT_WAIT_MS} at most: a child that
+ * has not finished shutting down by then keeps its lease. Made here, not in {@link runStructuredSubagent}, so a job
+ * that keeps the closure keeps nothing of the run. Exported for the exit test of a SQL store's lease release.
+ */
+export function afterDeferredCleanup(
+	pending: Promise<void>,
+	cleanup: () => Promise<void>,
+	artifactsDir: string,
+): () => Promise<void> {
+	return () => {
+		const work = pending.then(cleanup, cleanup);
+		holdExitUntil(`artifacts-release:${artifactsDir}`, work, CHILD_SHUTDOWN_EXIT_WAIT_MS);
+		return work;
+	};
 }
 
 /**
@@ -1364,7 +1416,9 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			// The cleanup the run left going on may still write here (a failed
 			// isolated run's late release), so the artifacts go only after it.
 			const lateCleanup = deferredCleanup;
-			const removeArtifacts = lateCleanup ? () => lateCleanup.then(cleanupArtifacts) : cleanupArtifacts;
+			const removeArtifacts = lateCleanup
+				? afterDeferredCleanup(lateCleanup, cleanupArtifacts, lease.artifactsDir)
+				: cleanupArtifacts;
 			const shouldRetainArtifacts =
 				request.detached === true ||
 				retainSalvagedArtifact ||
