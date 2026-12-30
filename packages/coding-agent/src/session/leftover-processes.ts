@@ -5,7 +5,7 @@ import type { AsyncJob, AsyncJobManagerApi } from "../async";
 import { heldShellProcesses } from "../exec/bash-executor";
 import { shellJobController } from "../exec/shell-job-controller";
 import { killLeftoverProcesses, type LeftoverProcess, listLeftoverProcesses } from "../exec/session-processes";
-import { cfgBashReapBackground } from "../exec/settings";
+import { reapsBackground } from "../exec/settings";
 import { listRegisteredServicePids } from "../launch/services";
 import leftoverProcessesPrompt from "../prompts/system/leftover-processes.md" with { type: "text" };
 import type { ToolSession } from "../tools";
@@ -15,9 +15,9 @@ import type { SessionManager } from "./session-manager";
 /** How long a service listing may hold up a yield or a dispose. */
 const SERVICE_LIST_TIMEOUT_MS = 5_000;
 
-/** Only an interactive host scans, and only while `bash.reapBackground` is on. */
+/** Only a host that reaps what bash calls leave running scans for it: see {@link reapsBackground}. */
 function scansLeftovers(toolSession: ToolSession | undefined): toolSession is ToolSession {
-	return toolSession?.backgroundLifecycle === "interactive" && cfgBashReapBackground.get(toolSession.settings);
+	return toolSession !== undefined && reapsBackground(toolSession.backgroundLifecycle, toolSession.settings);
 }
 
 /** Capabilities the leftover-process tracker borrows from its owning session. */

@@ -9,6 +9,7 @@ import {
 } from "../async/job-manager";
 import { jobOutputSources, primaryOutputSource, RESULT_TAIL_LINES, shellJobOutputs } from "../async/job-output";
 import { type NotifyAllowance, type NotifyPattern, OutputNotifier } from "../async/notify";
+import { reapsBackground } from "./settings";
 import bashPromoted from "../prompts/tools/bash-promoted.md" with { type: "text" };
 import type { ToolSession } from "../tools/registry";
 import { formatTimeoutNotice } from "../tools/details/bash";
@@ -32,6 +33,8 @@ export interface ShellJobLaunch {
 	/** In strict scope even the default (or a capped zero) shares the effective, pausable root deadline. */
 	commandDeadline?: ShellDeadline;
 	lifecycle: "interactive" | "externalHost";
+	/** The host kills the launch's children at session end ({@link reapsBackground}); unset follows `lifecycle`. */
+	reapsBackground?: boolean;
 	/** An external host that opted in to waiting for finite-deadline jobs. */
 	waitShellJobs?: boolean;
 	notify?: NotifyPattern;
@@ -81,6 +84,7 @@ export function shellJobLaunch(
 		strictScope: !!session.strictJobScope,
 		commandDeadline: session.strictJobScope ? deadline : undefined,
 		lifecycle: session.backgroundLifecycle ?? "externalHost",
+		reapsBackground: reapsBackground(session.backgroundLifecycle, session.settings),
 		waitShellJobs: session.waitShellJobs,
 		openAsyncNotify: session.openAsyncNotify?.bind(session),
 		saveArtifact: session.allocateOutputArtifact ? text => saveOutputArtifact(session, text) : undefined,
@@ -102,7 +106,8 @@ export interface PublishedShellJob {
 	readonly streams: boolean;
 }
 
-export function shellJobNotice(jobs: readonly PublishedShellJob[], interactive: boolean): string {
+/** `reaps`: the host kills the jobs at session end, which only an interactive host does. */
+export function shellJobNotice(jobs: readonly PublishedShellJob[], interactive: boolean, reaps = interactive): string {
 	const now = Date.now();
 	return prompt
 		.render(bashPromoted, {
@@ -117,6 +122,7 @@ export function shellJobNotice(jobs: readonly PublishedShellJob[], interactive: 
 						: `deadline in ${formatDuration(Math.max(0, deadlineAt - now))}`,
 			})),
 			interactive,
+			reaps,
 		})
 		.trim();
 }
@@ -315,7 +321,7 @@ export class ShellJobController {
 								{ ...launch, parentJobId: jobId },
 								deadlineAt,
 							);
-							text += `\n\n${shellJobNotice(children, launch.lifecycle === "interactive")}`;
+							text += `\n\n${shellJobNotice(children, launch.lifecycle === "interactive", launch.reapsBackground)}`;
 						}
 					}
 					try {

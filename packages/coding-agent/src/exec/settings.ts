@@ -2,7 +2,7 @@
  * Settings declared by this domain (see `config/registry.ts`). Declaration order is the
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
-import { combine, register, type SettingValueOf } from "../config/registry";
+import { combine, register, type ScopeLike, type SettingValueOf } from "../config/registry";
 
 /** One bash-interceptor rule: commands matching `pattern` are redirected to `tool`. */
 export interface BashInterceptorRule {
@@ -153,6 +153,14 @@ export const cfgBashReapBackground = register({
 			"On an interactive host, remind the agent about processes its bash calls left running (`cmd &`, `nohup`) when it stops, and kill those not registered as services at session end. Off: no process scan, reminder or kill",
 	},
 });
+
+/**
+ * Whether the host ends what a session's bash calls left running (`cmd &`, `nohup`) with the
+ * session: only an interactive host does, and only while `bash.reapBackground` is on.
+ */
+export function reapsBackground(lifecycle: "interactive" | "externalHost" | undefined, scope: ScopeLike): boolean {
+	return lifecycle === "interactive" && cfgBashReapBackground.get(scope);
+}
 
 export const cfgBashGitGuard = register({
 	id: "bash.gitGuard",

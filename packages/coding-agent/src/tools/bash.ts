@@ -123,6 +123,7 @@ import {
 	cfgBashAllowCompoundCommands,
 	cfgBashGitGuard,
 	cfgBashPatterns,
+	reapsBackground,
 } from "../exec/settings";
 import { cfgDisplayShellVisualization } from "../modes/settings";
 import { cfgWorktreeClone, ovnfsCommand } from "../task/settings";
@@ -1459,8 +1460,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const fork = "fork" in result ? result.fork : undefined;
 		if (fork && !fork.carried) notices.push(FORK_STATE_LOST_NOTICE);
 		const published = "backgroundJobs" in result ? result.backgroundJobs : undefined;
-		if (published?.length)
-			notices.push(shellJobNotice(published, this.session.backgroundLifecycle === "interactive"));
+		if (published?.length) {
+			const lifecycle = this.session.backgroundLifecycle;
+			notices.push(
+				shellJobNotice(published, lifecycle === "interactive", reapsBackground(lifecycle, this.session.settings)),
+			);
+		}
 		if (fork?.jobs) notices.push(FORK_JOBS_NOTICE);
 		if (notices.length > 0) outputLines.push("", ...notices);
 		// Shaped output already leads with its exit status.

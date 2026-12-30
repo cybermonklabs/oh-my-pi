@@ -319,7 +319,12 @@ export interface AsyncJobProcess {
 export type AsyncJobDeliverySink = (jobId: string, text: string, job?: AsyncJob) => void | Promise<void>;
 
 export interface AsyncJobManagerOptions {
-	backgroundLifecycle?: "interactive" | "externalHost";
+	/**
+	 * How shell children end when an owner's jobs are reaped or the manager is disposed:
+	 * `"interactive"` cancels them; otherwise their rows retire and the processes keep running.
+	 * A function is read at each close.
+	 */
+	backgroundLifecycle?: "interactive" | "externalHost" | (() => "interactive" | "externalHost");
 	/**
 	 * Delivery sink for UNOWNED completions (jobs registered without an
 	 * `ownerId`). Owned deliveries route exclusively through
@@ -645,7 +650,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #projectHolds = new Map<string | undefined, number>();
 	readonly #artifactCleanups = new Set<AsyncJob>();
 	#nextGeneration = 1;
-	readonly #interactive: boolean;
+	readonly #interactive: () => boolean;
 	readonly #retire = new Map<string, NonNullable<AsyncJobRegisterOptions["onRetire"]>>();
 	readonly #notifySinks = new Map<string, (batch: JobNotify) => void>();
 	readonly #deliveries: AsyncJobDelivery[] = [];
@@ -756,7 +761,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 	constructor(options: AsyncJobManagerOptions) {
 		this.#onJobComplete = options.onJobComplete;
-		this.#interactive = options.backgroundLifecycle === "interactive";
+		const lifecycle = options.backgroundLifecycle;
+		this.#interactive =
+			typeof lifecycle === "function" ? () => lifecycle() === "interactive" : () => lifecycle === "interactive";
 		this.#maxRunningJobsOption = options.maxRunningJobs;
 		this.#retentionMs = Math.max(0, Math.floor(options.retentionMs ?? DEFAULT_RETENTION_MS));
 		this.#retainedArtifactsCleanupGraceMs = Math.max(
@@ -1400,7 +1407,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * user-visible Task wait without losing ownership of the live work.
 	 */
 	async cancelAndReapOwnerJobs(ownerId: string, deadlineAt: number): Promise<AsyncJobReapResult> {
-		this.#closeJobs({ ownerId }, this.#interactive);
+		this.#closeJobs({ ownerId }, this.#interactive());
 		const timeoutMs = Math.max(0, deadlineAt - Date.now());
 		const settled = await this.waitForOwnerJobs(ownerId, { timeoutMs });
 		if (settled) {
@@ -1481,7 +1488,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	async dispose(options?: { timeoutMs?: number }): Promise<boolean> {
 		this.#disposed = true;
 		this.#clearEvictionTimers();
-		this.#closeJobs(undefined, this.#interactive, ASYNC_JOB_MANAGER_SHUTDOWN_REASON);
+		this.#closeJobs(undefined, this.#interactive(), ASYNC_JOB_MANAGER_SHUTDOWN_REASON);
 		const timeoutMs = Math.max(options?.timeoutMs ?? 3_000, 0);
 		const deadline = Date.now() + timeoutMs;
 		const jobsSettled = await this.#waitForAllUntil(deadline);
