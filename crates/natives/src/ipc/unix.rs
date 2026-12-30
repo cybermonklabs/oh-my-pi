@@ -359,3 +359,51 @@ impl Stream {
 		Ok(WriteFinish::HalfClosed)
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use std::{io::Write as _, os::unix::net::UnixListener as StdUnixListener};
+
+	use super::*;
+
+	/// A [`Listener`] on a new socket named for `name`, and the socket's path.
+	fn listener(name: &str) -> (Listener, PathBuf) {
+		let path = std::env::temp_dir().join(format!("omp-ipc-{name}-{}.sock", std::process::id()));
+		let _ = fs::remove_file(&path);
+		let std_listener = StdUnixListener::bind(&path).expect("bind");
+		std_listener.set_nonblocking(true).expect("nonblocking");
+		let listener = UnixListener::from_std(std_listener).expect("register with tokio");
+		(Listener(listener), path)
+	}
+
+	/// The control: a peer of this user that keeps its connection open is accepted.
+	#[tokio::test]
+	async fn accepts_a_peer_that_stays_connected() {
+		let (mut listener, path) = listener("open-peer");
+		let mut peer = StdUnixStream::connect(&path).expect("connect");
+		peer.write_all(b"line\n").expect("write");
+		let accepted = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await;
+		let _ = fs::remove_file(&path);
+		assert!(
+			matches!(accepted, Ok(Ok(_))),
+			"the peer was not accepted within 2 s"
+		);
+		drop(peer);
+	}
+
+	/// A peer of this user that wrote and closed before its accept is accepted, not dropped. On macOS tokio's
+	/// `peer_cred` asks `LOCAL_PEEREPID` first, which XNU refuses with ENOTCONN once the peer has closed.
+	#[tokio::test]
+	async fn accepts_a_peer_that_wrote_and_closed_before_its_accept() {
+		let (mut listener, path) = listener("closed-peer");
+		let mut peer = StdUnixStream::connect(&path).expect("connect");
+		peer.write_all(b"line\n").expect("write");
+		drop(peer);
+		let accepted = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await;
+		let _ = fs::remove_file(&path);
+		assert!(
+			matches!(accepted, Ok(Ok(_))),
+			"the peer that wrote and closed was not accepted within 2 s"
+		);
+	}
+}
