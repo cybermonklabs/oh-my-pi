@@ -31,7 +31,7 @@ use std::{
 	future::{self, Future},
 	panic::{AssertUnwindSafe, catch_unwind},
 	pin::pin,
-	sync::LazyLock,
+	sync::{Arc, Mutex, PoisonError},
 };
 
 use futures::FutureExt;
@@ -497,14 +497,23 @@ where
 /// runtime and every child lands back on the host's workers. Spawning the
 /// parent here makes the whole descendant tree inherit this runtime.
 ///
-/// Never dropped: dropping a runtime from inside another one panics, and this
-/// lives as long as the addon.
+/// Never dropped: dropping a runtime from inside another one panics, and the
+/// slot keeps one reference for as long as the addon lives.
+static FS_RUNTIME: Mutex<Option<Arc<tokio::runtime::Runtime>>> = Mutex::new(None);
+
+/// Build [`FS_RUNTIME`].
 ///
 /// At most [`FS_RUNTIME_WORKER_THREADS_CAP`] workers, not Tokio's one per CPU:
 /// on a 288-CPU host that default alone put 288 threads in every process. An
 /// explicit `TOKIO_WORKER_THREADS` still sets the count
 /// ([`crate::pool_threads`]).
-static FS_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+///
+/// When the OS refuses a thread start (EAGAIN) before any worker of this
+/// runtime runs, Tokio's builder panics ("OS can't spawn worker thread")
+/// instead of returning an error. No thread of the runtime is left then:
+/// Tokio panics only while its blocking pool has no thread, and queues the
+/// rest of a start the OS refused part of.
+fn build_filesystem_runtime() -> std::io::Result<tokio::runtime::Runtime> {
 	tokio::runtime::Builder::new_multi_thread()
 		.worker_threads(crate::pool_threads("TOKIO_WORKER_THREADS", FS_RUNTIME_WORKER_THREADS_CAP))
 		// A distinct name so these threads are tellable apart from the
@@ -512,8 +521,28 @@ static FS_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 		.thread_name("pi-fs-worker")
 		.enable_all()
 		.build()
-		.expect("filesystem runtime")
-});
+}
+
+/// [`FS_RUNTIME`], built by the first call that needs it.
+///
+/// A build that fails returns its error and leaves the slot empty, so the
+/// next call builds again. As a `LazyLock`, the runtime stayed unusable after
+/// one refused thread start: the panic poisoned the lock, and every later
+/// walk in the process failed with "LazyLock instance has previously been
+/// poisoned" even once threads could start.
+fn fs_runtime() -> Result<Arc<tokio::runtime::Runtime>> {
+	// Held across the build, so two first callers do not both build one. The
+	// build's panic is caught, so nothing panics while the lock is held.
+	let mut slot = FS_RUNTIME.lock().unwrap_or_else(PoisonError::into_inner);
+	if let Some(runtime) = slot.as_ref() {
+		return Ok(Arc::clone(runtime));
+	}
+	let runtime =
+		catch_worker_panic("filesystem runtime", build_filesystem_runtime)?.map_err(|err| {
+			Error::from_reason(format!("native task `filesystem runtime` failed: {err}"))
+		})?;
+	Ok(Arc::clone(slot.insert(Arc::new(runtime))))
+}
 
 /// A walk runs `PI_WALK_WORKERS` directory tasks (8 by default; the variable
 /// can raise it), and native grep searches files on those same tasks. Each task
@@ -543,6 +572,10 @@ where
 	Fut: Future<Output = Result<T>> + Send + 'static,
 	T: Send + 'static,
 {
+	let runtime = match fs_runtime() {
+		Ok(runtime) => runtime,
+		Err(err) => return Some(Err(err)),
+	};
 	let cancellation = CancellationToken::new();
 	let _cancel_on_exit = cancellation.clone().drop_guard();
 	let fs = fs.with_cancellation(cancellation.clone());
@@ -554,7 +587,7 @@ where
 	// instead.
 	let stop = pi_walker::walk::Stop::new();
 	let _stop_on_exit = stop.clone().on_drop();
-	let spawned = FS_RUNTIME.spawn(async move {
+	let spawned = runtime.spawn(async move {
 		let _guard = profile_region(tag);
 		let _work = native_work();
 		let mut work = pin!(stop.scope(work(fs)));
@@ -596,14 +629,22 @@ where
 /// this returns. A walk that does own a promise goes through
 /// [`run_filesystem_future`] instead.
 ///
-/// `None` when the work panicked or was aborted; a panic is logged, since
-/// there is no promise here to reject with it.
+/// `None` when the work panicked or was aborted, or the runtime did not
+/// start; a panic or a failed start is logged, since there is no promise
+/// here to reject with it.
 pub(crate) async fn on_filesystem_runtime<T, Fut>(tag: &'static str, work: Fut) -> Option<T>
 where
 	Fut: Future<Output = T> + Send + 'static,
 	T: Send + 'static,
 {
-	let spawned = FS_RUNTIME.spawn(async move {
+	let runtime = match fs_runtime() {
+		Ok(runtime) => runtime,
+		Err(err) => {
+			log::error!("{}", err.reason);
+			return None;
+		},
+	};
+	let spawned = runtime.spawn(async move {
 		let _guard = profile_region(tag);
 		let _work = native_work();
 		let mut work = pin!(work);
@@ -1300,5 +1341,95 @@ mod tests {
 			panic!("an elapsed deadline settled as an abort ({reason:?})")
 		});
 		assert_eq!(rejected.unwrap_err().reason, "Aborted: Timeout");
+	}
+
+	/// A refused thread start does not disable the filesystem runtime for the
+	/// rest of the process: the calls that meet it fail, and the calls after
+	/// threads can start again run. As a `LazyLock`, the runtime's first build
+	/// panicked, the panic poisoned the lock, and every later call panicked
+	/// with "LazyLock instance has previously been poisoned".
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_refused_thread_start_does_not_disable_the_filesystem_runtime() {
+		crate::testing::run_in_child(module_path!(), "refused_thread_start_child");
+	}
+
+	/// The body of the test above. It runs in a child process: the limit is
+	/// process-wide, and the runtime must not exist yet.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn refused_thread_start_child() {
+		use crate::{crash_handler::panic_payload, testing};
+
+		if !testing::is_child(module_path!(), "refused_thread_start_child") {
+			return;
+		}
+		eprintln!("CHILD: start");
+		let host = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.unwrap();
+		let on_runtime = |tag| {
+			catch_unwind(AssertUnwindSafe(|| {
+				host.block_on(on_filesystem_runtime(tag, async { 7_u32 }))
+			}))
+		};
+		let walk = |tag| {
+			catch_unwind(AssertUnwindSafe(|| {
+				host.block_on(run_filesystem_future(
+					tag,
+					CancelToken::new(None, None),
+					Fs::native(),
+					|_fs| async { Ok(7_u32) },
+				))
+			}))
+		};
+
+		let Some(previous) = testing::refuse_thread_starts() else {
+			return;
+		};
+		let first = on_runtime("refused");
+		let second = walk("refused");
+		testing::set_nproc_soft(previous);
+
+		for attempt in 1..=3 {
+			match on_runtime("later") {
+				Ok(value) => assert_eq!(value, Some(7), "attempt {attempt}: the work did not run"),
+				Err(payload) => panic!(
+					"attempt {attempt} after threads could start again: the filesystem runtime still \
+					 panics: {}",
+					panic_payload(&*payload)
+				),
+			}
+			match walk("later") {
+				Ok(Some(Ok(value))) => assert_eq!(value.into_inner(), 7),
+				Ok(Some(Err(err))) => panic!("attempt {attempt}: the walk failed: {}", err.reason),
+				Ok(None) => panic!("attempt {attempt}: the walk was cancelled"),
+				Err(payload) => panic!(
+					"attempt {attempt} after threads could start again: the walk still panics: {}",
+					panic_payload(&*payload)
+				),
+			}
+		}
+		match first {
+			Ok(value) => assert_eq!(value, None, "work ran though no thread could start"),
+			Err(payload) => panic!(
+				"the refused start panicked out of the call instead of failing it: {}",
+				panic_payload(&*payload)
+			),
+		}
+		match second {
+			Ok(Some(Err(err))) => {
+				eprintln!("refused walk rejected with: {}", err.reason);
+				assert!(err.reason.contains("filesystem runtime"), "{}", err.reason);
+			},
+			Ok(Some(Ok(_))) => panic!("the walk ran though no thread could start"),
+			Ok(None) => panic!("the refused walk was cancelled, not rejected"),
+			Err(payload) => panic!(
+				"the refused start panicked out of the walk instead of rejecting it: {}",
+				panic_payload(&*payload)
+			),
+		}
+		eprintln!("CHILD: done");
 	}
 }
