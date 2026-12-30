@@ -617,8 +617,9 @@ impl GitRepo {
 
 	/// Create a linked worktree and materialize its checkout.
 	///
-	/// The registration exists, locked as `git worktree add` locks it, before
-	/// the first entry is written, and holds an add-in-progress marker the
+	/// The registration appears in `worktrees/` already locked (with the
+	/// caller's reason, or git's `initializing`), so no `git worktree prune`
+	/// takes it while the add runs. It holds an add-in-progress marker the
 	/// adding process keeps locked until the add finishes. Every failure
 	/// removes the tree and the registration. An add that dies before it
 	/// finishes (a signal, a timeout's kill) leaves its registration locked;
@@ -750,10 +751,12 @@ impl GitRepo {
 	/// touched nothing at that entry or had emptied that directory and then
 	/// could not remove it. The token stays on the emptied directory.
 	/// Registrations earlier reclaims moved out of git's view and did not delete
-	/// go first. Returns one note per removal, for the caller to show.
+	/// go first, with stale ones earlier adds staged and never moved in.
+	/// Returns one note per removal, for the caller to show.
 	pub fn worktree_reclaim_abandoned(&self, path: &Path) -> Result<Vec<String>> {
 		let common = &self.info().common_dir;
 		sweep_moved_registrations(common);
+		sweep_stale_staged_registrations(common);
 		let Ok(entries) = fs::read_dir(common.join("worktrees")) else {
 			return Ok(Vec::new());
 		};
@@ -2188,19 +2191,13 @@ impl PendingWorktree {
 		fs::create_dir_all(&root)?;
 		let admin = loop {
 			let admin = root.join(worktree_admin_name(common, path));
-			match fs::create_dir(&admin) {
+			match publish_registration(common, &admin, &lock_text(lock)) {
 				Ok(()) => break admin,
 				Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {},
 				Err(err) => return Err(err.into()),
 			}
 		};
-		#[cfg(test)]
-		test_hooks::after_registration_made(&admin);
-		let locked = match lock {
-			Some(reason) if !reason.is_empty() && !reason.ends_with('\n') => format!("{reason}\n"),
-			Some(reason) => reason.to_owned(),
-			None => LOCK_WHILE_ADDING.to_owned(),
-		};
+		let locked = lock_text(lock);
 		let mut pending = Self {
 			path: path.to_path_buf(),
 			admin,
@@ -2213,9 +2210,6 @@ impl PendingWorktree {
 				.map(|meta| meta.permissions()),
 			finished: false,
 		};
-		// The lock comes first, as in git's own add, so `git worktree prune`
-		// never takes the registration while it is being written.
-		fs::write(pending.admin.join("locked"), &pending.locked)?;
 		pending.marker = lock_marker(&pending.admin, &pending.record(None))?;
 		fs::write(
 			pending.admin.join("gitdir"),
@@ -2918,6 +2912,147 @@ fn reclaim_tree(
 		Ok(_) => Err(refuse(
 			"and the directory there cannot be told apart from one made again in its place",
 		)),
+	}
+}
+
+/// What a registration's `locked` holds for `lock`, as `git worktree add
+/// --lock --reason <lock>` writes it: git's `write_file` completes non-empty
+/// content that lacks a final newline with one, and writes an empty reason as
+/// an empty file. Without a lock, git's `initializing` while the add runs.
+fn lock_text(lock: Option<&str>) -> String {
+	match lock {
+		Some(reason) if !reason.is_empty() && !reason.ends_with('\n') => format!("{reason}\n"),
+		Some(reason) => reason.to_owned(),
+		None => LOCK_WHILE_ADDING.to_owned(),
+	}
+}
+
+/// Prefix of a registration an add makes, locked, outside `worktrees/` and
+/// then moves in whole ([`publish_registration`]).
+const STAGED_REGISTRATION: &str = "omp-adding-worktree-";
+
+/// How old a staged registration must be before an add takes it for one a
+/// killed add left: a live add moves its own into `worktrees/` at once.
+const STALE_STAGED_REGISTRATION: std::time::Duration = std::time::Duration::from_hours(1);
+
+/// Makes the registration `admin`, an entry of `common`'s `worktrees/`,
+/// appear there already holding `locked`. Git's `worktree prune` removes at
+/// once a registration that has neither `locked` nor `gitdir`, and git from
+/// 2.54 on runs it in the background after a commit (`git maintenance run
+/// --auto`), so a registration made in place and locked after can be
+/// deleted under the add. This one is made in `common`, where git looks for
+/// no registration, and moved in by one rename that replaces nothing:
+/// anything at `admin` fails it with `AlreadyExists`. A prune that leaves
+/// `worktrees/` empty removes the directory (git's
+/// `delete_worktrees_dir_if_empty`), so it is made again once. On a failure
+/// the staged registration is removed.
+fn publish_registration(common: &Path, admin: &Path, locked: &str) -> io::Result<()> {
+	let name = admin
+		.file_name()
+		.map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+	let stamp = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.map_or(0, |since| since.as_nanos());
+	let staged = common.join(format!("{STAGED_REGISTRATION}{name}-{}-{stamp}", std::process::id()));
+	fs::create_dir(&staged)?;
+	let mut published =
+		fs::write(staged.join("locked"), locked).and_then(|()| rename_no_replace(&staged, admin));
+	if let Err(err) = &published
+		&& err.kind() == io::ErrorKind::NotFound
+		&& staged.is_dir()
+		&& let Some(root) = admin.parent()
+	{
+		published = fs::create_dir_all(root).and_then(|()| rename_no_replace(&staged, admin));
+	}
+	if published.is_err() {
+		let _ = fs::remove_dir_all(&staged);
+	}
+	published?;
+	#[cfg(test)]
+	test_hooks::after_registration_made(admin);
+	Ok(())
+}
+
+/// Renames `from` to `to` unless something is at `to`, which fails with
+/// `AlreadyExists` and changes nothing. Linux and macOS check and rename in
+/// one step. Elsewhere, and on a filesystem that cannot (`EINVAL`), `to` is
+/// checked first; something made there between the check and the rename
+/// then meets the system's own rename, which on POSIX replaces an empty
+/// directory.
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	{
+		use std::os::unix::ffi::OsStrExt;
+		let from_c = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+		let to_c = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+		if rename_exclusive(&from_c, &to_c) == 0 {
+			return Ok(());
+		}
+		let err = io::Error::last_os_error();
+		if !matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)) {
+			return Err(err);
+		}
+	}
+	if fs::symlink_metadata(to).is_ok() {
+		return Err(io::ErrorKind::AlreadyExists.into());
+	}
+	fs::rename(from, to).map_err(|err| {
+		if fs::symlink_metadata(to).is_ok() {
+			io::Error::new(io::ErrorKind::AlreadyExists, err)
+		} else {
+			err
+		}
+	})
+}
+
+/// `renameat2` with `RENAME_NOREPLACE`: `EEXIST` when anything is at `to`.
+#[cfg(target_os = "linux")]
+fn rename_exclusive(from: &std::ffi::CStr, to: &std::ffi::CStr) -> libc::c_int {
+	// SAFETY: both pointers are live NUL-terminated paths, and the flag is
+	// the documented no-replace one.
+	unsafe {
+		libc::renameat2(
+			libc::AT_FDCWD,
+			from.as_ptr(),
+			libc::AT_FDCWD,
+			to.as_ptr(),
+			libc::RENAME_NOREPLACE,
+		)
+	}
+}
+
+/// `renamex_np` with `RENAME_EXCL`: `EEXIST` when anything is at `to`.
+#[cfg(target_os = "macos")]
+fn rename_exclusive(from: &std::ffi::CStr, to: &std::ffi::CStr) -> libc::c_int {
+	// SAFETY: both pointers are live NUL-terminated paths, and the flag is
+	// the documented no-replace one.
+	unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) }
+}
+
+/// Deletes the registrations earlier adds staged more than
+/// [`STALE_STAGED_REGISTRATION`] ago and never moved into `worktrees/` (a
+/// kill between the two). Git never reads them; a fresh one is a live add's,
+/// and stays. A failure is left for the next add.
+fn sweep_stale_staged_registrations(common: &Path) {
+	let Ok(entries) = fs::read_dir(common) else {
+		return;
+	};
+	for entry in entries.filter_map(std::result::Result::ok) {
+		let stale = entry
+			.metadata()
+			.and_then(|meta| meta.modified())
+			.ok()
+			.and_then(|at| at.elapsed().ok())
+			.is_some_and(|age| age > STALE_STAGED_REGISTRATION);
+		if stale
+			&& entry.file_type().is_ok_and(|kind| kind.is_dir())
+			&& entry
+				.file_name()
+				.to_string_lossy()
+				.starts_with(STAGED_REGISTRATION)
+		{
+			let _ = fs::remove_dir_all(entry.path());
+		}
 	}
 }
 
@@ -4776,6 +4911,67 @@ mod tests {
 		}
 		assert!(admin.join("gitdir").is_file(), "the prune removed the add's registration");
 		assert_eq!(git(&tree, &["rev-parse", "HEAD"]), git(temp.path(), &["rev-parse", "HEAD"]));
+	}
+
+	/// An add's registration takes no entry already in `worktrees/`: an empty
+	/// directory there (another add's, made in place by git or by an older
+	/// add) stays as it is, the add's staged registration is removed, and the
+	/// add can take the next name. The control: the same publish of a free
+	/// name lands, locked.
+	#[test]
+	fn publishing_a_registration_replaces_nothing() {
+		let (_temp, repo) = fixture();
+		let common = repo.info().common_dir.clone();
+		let taken = common.join("worktrees").join("wt");
+		fs::create_dir_all(&taken).unwrap();
+		let err = publish_registration(&common, &taken, LOCK_WHILE_ADDING).unwrap_err();
+		assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+		assert!(
+			fs::read_dir(&taken).unwrap().next().is_none(),
+			"the publish replaced or wrote into an entry another add holds"
+		);
+		let staged: Vec<_> = fs::read_dir(&common)
+			.unwrap()
+			.filter_map(std::result::Result::ok)
+			.map(|entry| entry.file_name())
+			.filter(|name| name.to_string_lossy().starts_with(STAGED_REGISTRATION))
+			.collect();
+		assert!(staged.is_empty(), "a failed publish left its staged registration: {staged:?}");
+		let free = common.join("worktrees").join("wt1");
+		publish_registration(&common, &free, LOCK_WHILE_ADDING).unwrap();
+		assert_eq!(fs::read_to_string(free.join("locked")).unwrap(), LOCK_WHILE_ADDING);
+	}
+
+	/// A registration an add staged and never moved in (killed between the
+	/// two) goes at a later add once it is stale; a fresh one, which a live
+	/// add is about to move in, stays.
+	#[cfg(unix)]
+	#[test]
+	fn a_reclaim_deletes_only_stale_staged_registrations() {
+		let (_temp, repo) = fixture();
+		let common = repo.info().common_dir.clone();
+		let stale = common.join(format!("{STAGED_REGISTRATION}wt-123-456"));
+		let fresh = common.join(format!("{STAGED_REGISTRATION}wt-123-789"));
+		for staged in [&stale, &fresh] {
+			fs::create_dir(staged).unwrap();
+			fs::write(staged.join("locked"), LOCK_WHILE_ADDING).unwrap();
+		}
+		let then = std::time::SystemTime::now()
+			- STALE_STAGED_REGISTRATION
+			- std::time::Duration::from_secs(60);
+		fs::File::open(&stale).unwrap().set_modified(then).unwrap();
+		let trees = tempfile::tempdir().unwrap();
+		assert!(
+			repo
+				.worktree_reclaim_abandoned(&trees.path().join("unrelated"))
+				.unwrap()
+				.is_empty()
+		);
+		assert!(!stale.exists(), "a stale staged registration was left behind");
+		assert!(
+			fresh.join("locked").is_file(),
+			"a fresh staged registration, a live add's, was removed"
+		);
 	}
 
 	#[test]
