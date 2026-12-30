@@ -4459,6 +4459,143 @@ def selftest():
            "the kernel refused it: EACCES" in unreached_res["note"],
            unreached_res["unattested"]["failures"]),
           ("FAIL", ["b"], "UNKNOWN", [], [], 0, True, ["b"]))
+    # The command lines the runner calls read the refusal themselves: `sc.py libtest` (a log with a
+    # failure and a log that passes) and `sc.py gv-control`, with and without --unreached, as
+    # gvisor-run.sh passes it. The row above calls unattested() itself, so an arm that dropped the
+    # wrap still passed it. Where this sc.py also takes --absent (the gVisor rows' absence records),
+    # both flags in either order, and --absent alone: there a gVisor row's run that names no
+    # records is UNKNOWN, so the passing logs read PASS only when the arm passes the directory on.
+    # The control: without the refusal each arm prints its parser's own verdict, in the runner's
+    # shape FAIL, PASS and PASS.
+    sc_self = os.path.abspath(__file__)
+    arm_refusal = "the kernel refused it: EACCES"
+    orphan_log = os.path.join(d, "gv-orphan-unreached.log")
+    open(orphan_log, "w").write("".join(json.dumps(ev) + chr(10) for ev in (
+        [{"type": "suite", "event": "started", "test_count": len(ORPHAN_CONTROL_TESTS)}]
+        + [ev for t in ORPHAN_CONTROL_TESTS for ev in ({"type": "test", "event": "started", "name": t},
+                                                      {"type": "test", "event": "ok", "name": t, "exec_time": 0.1})]
+        + [{"type": "suite", "event": "ok", "passed": len(ORPHAN_CONTROL_TESTS), "failed": 0, "ignored": 0,
+            "measured": 0, "filtered_out": 0}])))
+
+    def arm(*arm_args):
+        """What one command line printed: status, passed, tests, failures, whether the note names
+        the refusal, and the verdict kept under unattested."""
+        gv_proc = subprocess.run([sys.executable, sc_self, *arm_args], capture_output=True, text=True)
+        if gv_proc.returncode:
+            return ("exit", gv_proc.returncode, gv_proc.stderr.strip()[-200:])
+        gv_res = json.loads(gv_proc.stdout)
+        return (gv_res["status"], gv_res["passed"], len(gv_res["tests"]), gv_res["failures"],
+                arm_refusal in gv_res["note"], (gv_res.get("unattested") or {}).get("status"))
+
+    lib_args = [gv_log, "101", "2", "gv-set-root", "pi-shell::x", "root"]
+    pass_args = [orphan_log, "0", "2", "gv-set-root", "pi-shell::x", "root"]
+    ctl_args = [orphan_log, "0", "2", "gv-orphan-root", "testkit::suites::orphan_jobs", "root"]
+    arm_shapes = [([], {})]
+    if "take_absent" in globals():
+        no_records = os.path.join(d, "gv-unreached-absent")
+        os.mkdir(no_records)
+        arm_shapes.append((["--absent", no_records], {"absent_dir": no_records}))
+    got_arms, want_arms = {}, {}
+    for arm_extra, arm_kw in arm_shapes:
+        runner_shape = []  # the last shape is the runner's: the flags gvisor-run.sh passes
+        for arm_cmd, arm_name, arm_args, arm_own in (
+                ("libtest", "libtest, a failure", lib_args, parse_libtest(*lib_args, **arm_kw)),
+                ("libtest", "libtest, a pass", pass_args, parse_libtest(*pass_args, **arm_kw)),
+                ("gv-control", "gv-control", ctl_args, gv_control(*ctl_args, **arm_kw))):
+            arm_with = f"{arm_name} {arm_extra[0]}" if arm_extra else arm_name
+            arm_plain = (arm_own["status"], arm_own["passed"], len(arm_own["tests"]), arm_own["failures"],
+                         False, None)
+            arm_refused = ("UNKNOWN", 0, 0, [], True, arm_own["status"])
+            runner_shape.append(arm_own["status"])
+            got_arms[arm_with], want_arms[arm_with] = arm(arm_cmd, *arm_args, *arm_extra), arm_plain
+            got_arms[f"{arm_with} --unreached"] = arm(arm_cmd, *arm_args, *arm_extra, "--unreached", arm_refusal)
+            want_arms[f"{arm_with} --unreached"] = arm_refused
+            if arm_extra:
+                got_arms[f"{arm_name} --unreached {arm_extra[0]}"] = arm(arm_cmd, *arm_args, "--unreached",
+                                                                         arm_refusal, *arm_extra)
+                want_arms[f"{arm_name} --unreached {arm_extra[0]}"] = arm_refused
+    check("the libtest and gv-control command lines read --unreached (and --absent where this sc.py takes it)",
+          got_arms, want_arms)
+    check("  the control: without the refusal, in the runner's shape, the arms read FAIL, PASS and PASS",
+          runner_shape, ["FAIL", "PASS", "PASS"])
+    # gvisor-run.sh's digest, end to end: the set part of one gVisor job as root, from the REACH
+    # probe to the unit records, run here outside a sandbox (SC_GV_ROOT holds its /sc and
+    # /scratch). Four runs: no build.env in /sc/meta, an empty obash_sha256, another file's digest,
+    # obash's own. The first three must say why on the REACH line and write every unit (the set
+    # binary, lib4 and the orphan control) UNKNOWN through the command lines above. obash's own
+    # digest is the control, whose units pass, so these rows can pass and can fail. A runner that
+    # hashed the binary itself, took a missing digest for a pass, or dropped the refusal turns
+    # the first rows red (the mutants of round 6). Stand-ins: dmesg (gVisor's banner), unshare
+    # (runs its command), chmod, install and chown (root's steps on paths this user does not own),
+    # obash (a script that answers --supported) and the pi-shell test binary (libtest's JSON, the
+    # orphan control's tests by name).
+    gv = os.path.join(d, "gv-run")
+    gv_stubs, gv_target, gv_tree, gv_ws = (os.path.join(gv, n) for n in ("stubs", "target", "tree", "ws"))
+    for gv_dir in (gv_stubs, os.path.join(gv_target, "debug"), os.path.join(gv_tree, "crates", "pi-shell"),
+                   os.path.join(gv_tree, ".config"), os.path.join(gv_tree, ".github", "sami-checks"), gv_ws):
+        os.makedirs(gv_dir)
+    os.symlink(os.path.dirname(os.path.dirname(os.path.dirname(sc_self))), os.path.join(gv_ws, "tool"))
+    shutil.copy(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(sc_self))), ".config", "nextest.toml"),
+                os.path.join(gv_tree, ".config"))
+    shutil.copy(os.path.join(os.path.dirname(sc_self), "known-failures.txt"),
+                os.path.join(gv_tree, ".github", "sami-checks"))
+    for stub_name, stub_body in (("dmesg", 'echo "[    0.000000] Starting gVisor..."\n'),
+                                 ("unshare", 'while [ "${1#--}" != "$1" ]; do shift; done\nexec "$@"\n'),
+                                 ("chmod", "exit 0\n"), ("chown", "exit 0\n"),
+                                 ("install", 'for a; do last=$a; done\nmkdir -p "$last"\n')):
+        open(os.path.join(gv_stubs, stub_name), "w").write("#!/bin/sh\n" + stub_body)
+        os.chmod(os.path.join(gv_stubs, stub_name), 0o755)
+    gv_obash = b'#!/bin/sh\n[ "$1" = --supported ] && echo \'["trap","kill","job-control","fifo"]\'\n'
+    open(os.path.join(gv_target, "debug", "obash"), "wb").write(gv_obash)
+    os.chmod(os.path.join(gv_target, "debug", "obash"), 0o755)
+    gv_test_bin = os.path.join(gv_target, "debug", "pi_shell-selftest")
+    open(gv_test_bin, "w").write(
+        f"#!{sys.executable}\nimport json, sys\nargs = sys.argv[1:]\nif '--list' in args:\n    sys.exit(1)\n"
+        f"names = {list(ORPHAN_CONTROL_TESTS)!r} if 'testkit::suites::orphan_jobs' in args else ['tests::a']\n"
+        "events = [{'type': 'suite', 'event': 'started', 'test_count': len(names)}]\n"
+        "for n in names:\n"
+        "    events += [{'type': 'test', 'event': 'started', 'name': n},\n"
+        "               {'type': 'test', 'event': 'ok', 'name': n, 'exec_time': 0.01}]\n"
+        "events.append({'type': 'suite', 'event': 'ok', 'passed': len(names), 'failed': 0, 'ignored': 0,\n"
+        "               'measured': 0, 'filtered_out': 0})\n"
+        "print(chr(10).join(json.dumps(e) for e in events))\n")
+    os.chmod(gv_test_bin, 0o755)
+    gv_own_digest = hashlib.sha256(gv_obash).hexdigest()
+    gv_other_digest = hashlib.sha256(b"another file\n").hexdigest()
+    gv_env = dict(os.environ, PATH=gv_stubs + os.pathsep + os.environ.get("PATH", ""), GITHUB_WORKSPACE=gv_ws,
+                  CARGO_TARGET_DIR=gv_target, SC_TREE=gv_tree, SC_GV_SET_SHARDS="1", SC_BIN_BOUND="120",
+                  SC_TEST_PATH=os.environ.get("PATH", ""))
+    for gv_k, (gv_label, gv_recorded, gv_says) in enumerate((
+            ("no build.env in /sc/meta", None, "no expected digest"),
+            ("an empty obash_sha256 in build.env", "", "no expected digest"),
+            ("another file's digest in build.env", gv_other_digest, "it is not the obash this job built"),
+            ("obash's own digest in build.env (the control)", gv_own_digest, ""))):
+        gv_top = os.path.join(gv, f"run{gv_k}")
+        os.makedirs(os.path.join(gv_top, "sc", "meta"))
+        json.dump({"rust-binaries": {PI_SHELL: {"binary-id": PI_SHELL, "binary-path": gv_test_bin}}},
+                  open(os.path.join(gv_top, "sc", "meta", "binaries-metadata.json"), "w"))
+        if gv_recorded is not None:
+            open(os.path.join(gv_top, "sc", "meta", "build.env"), "w").write(f"exit=0\nobash_sha256={gv_recorded}\n")
+        gv_proc = subprocess.run(["bash", os.path.join(os.path.dirname(sc_self), "gvisor-run.sh"), "root", "set", "1"],
+                                 env=dict(gv_env, SC_GV_ROOT=gv_top), capture_output=True, text=True, timeout=600)
+        gv_reach = next((ln for ln in gv_proc.stdout.splitlines() if ln.startswith("REACH root: ")),
+                        f"no REACH line, exit {gv_proc.returncode}: {(gv_proc.stdout + gv_proc.stderr)[-300:]}")
+        gv_said = ("does not reach: " + gv_says if " does not reach " in gv_reach and gv_says in gv_reach
+                   else "reaches" if " root of a user namespace reaches " in gv_reach else gv_reach[:200])
+        gv_units = {}
+        for gv_unit in (f"{PI_SHELL}.json", "gv-lib4.json", "gv-orphan.json"):
+            try:
+                gv_res = json.load(open(os.path.join(gv_top, "sc", "res", gv_unit)))
+            except (OSError, ValueError) as gv_err:
+                gv_units[gv_unit] = f"unreadable: {gv_err}"
+                continue
+            gv_units[gv_unit] = (gv_res["status"], bool(gv_says) and gv_says in gv_res["note"],
+                                 (gv_res.get("unattested") or {}).get("status"))
+        gv_want = ("UNKNOWN", True, "PASS") if gv_says else ("PASS", False, None)
+        check(f"gvisor-run.sh with {gv_label}",
+              (gv_said, f"the build recorded [{gv_recorded or 'none'}]" in gv_reach, gv_proc.returncode, gv_units),
+              ("does not reach: " + gv_says if gv_says else "reaches", True, 0,
+               {f"{PI_SHELL}.json": gv_want, "gv-lib4.json": gv_want, "gv-orphan.json": gv_want}))
     # A unit two jobs reported is UNKNOWN.
     json.dump(result("checkts", "check:ts", "runner", "PASS", 0, 1, passed=1), open(os.path.join(res, "dup.json"), "w"))
     rc, out = summary()

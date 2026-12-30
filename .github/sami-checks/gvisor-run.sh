@@ -22,7 +22,10 @@ set -uo pipefail
 who=$1 part=$2 shard=$3
 tool=$GITHUB_WORKSPACE/tool/.github/sami-checks
 per_test=$GITHUB_WORKSPACE/tool/.github/sami/libtest-bound.py
-res=/sc/res
+# SC_GV_ROOT (unset in the sandbox) puts /sc and /scratch below a directory of its own: sc.py's
+# selftest runs the set part here outside a sandbox, from the REACH probe to the unit records.
+top=${SC_GV_ROOT:-}
+res=$top/sc/res
 mkdir -p "$res/logs"
 b=$(dmesg 2>&1)
 case "${b%%$'\n'*}" in
@@ -34,7 +37,7 @@ case $who in
 	root) as=() user=root ;;
 	*) echo "::error::WHO is uid1000 or root, not '$who'"; exit 1 ;;
 esac
-home=/scratch/home-$who tmp=/scratch/tmp-$who fold=/scratch/fold/tmp-$who
+home=$top/scratch/home-$who tmp=$top/scratch/tmp-$who fold=$top/scratch/fold/tmp-$who
 mkdir -p "$home" "$tmp"
 [ "$who" = uid1000 ] && chown 1000:1000 "$home" "$tmp"
 # Every directory above the workspace open to every user to search, as host.sh opens the host's.
@@ -74,7 +77,7 @@ probe=$(cd "$(dirname "$0")" && pwd)/reach-probe.py
 # /sc/meta by gvisor.sh): hashing the path here would compare the file with itself. A record that
 # is missing, or that holds no 64-hex-digit digest, leaves it empty, and the probe then reads
 # "no expected digest" and every unit of this leg reads UNKNOWN.
-built=$(sed -n 's/^obash_sha256=//p' /sc/meta/build.env 2> /dev/null | tail -n 1)
+built=$(sed -n 's/^obash_sha256=//p' "$top/sc/meta/build.env" 2> /dev/null | tail -n 1)
 case $built in *[!0-9a-f]* | "") built= ;; esac
 [ "${#built}" -eq 64 ] || built=
 ns=$("${as[@]}" unshare --user --map-root-user python3 "$probe" "$bin" "$built" 2>&1 | tr '\n' ' ')
@@ -129,7 +132,7 @@ print("execveat on a descriptor: " + ("yes" if code == 0 else "no, exit " + str(
 # The sticky-directory FIFO (host.sh's): mode 0666, uid 65534, in a 1777 directory of root's. The
 # test that opens it reads fs.protected_fifos first, which gVisor does not have, so it checks nothing
 # here (known-failures.txt lists its skip for the gVisor rows).
-fifo=/scratch/sticky/report.txt
+fifo=$top/scratch/sticky/report.txt
 if ! { install -d -o root -g root -m 1777 "$(dirname "$fifo")" && mkfifo -m 0666 "$fifo" && chown 65534:65534 "$fifo"; }; then
 	echo "::error::the sticky FIFO $fifo was not made"
 	exit 1
@@ -153,9 +156,9 @@ if [ "$part" = set ]; then
 			--package pi-shell -- "$bin" -Z unstable-options --format json --report-time --show-output "$@") > "$out" 2>&1 < /dev/null
 	}
 	threads=(--test-threads=4)
-	python3 "$tool/sc.py" shard "$who" "$shard" "$SC_GV_SET_SHARDS" /sc/meta/binaries-metadata.json "$tool/pi-shell-seconds.txt" > /scratch/shard.tsv ||
+	python3 "$tool/sc.py" shard "$who" "$shard" "$SC_GV_SET_SHARDS" "$top/sc/meta/binaries-metadata.json" "$tool/pi-shell-seconds.txt" > "$top/scratch/shard.tsv" ||
 		{ echo "::error::sc.py shard failed"; exit 1; }
-	echo "SHARD $who $shard: $(wc -l < /scratch/shard.tsv) binaries: $(cut -f1 /scratch/shard.tsv | tr '\n' ' ')"
+	echo "SHARD $who $shard: $(wc -l < "$top/scratch/shard.tsv") binaries: $(cut -f1 "$top/scratch/shard.tsv" | tr '\n' ' ')"
 	n=0
 	while IFS=$'\t' read -r ident bin; do
 		n=$((n + 1))
@@ -197,7 +200,7 @@ if [ "$part" = set ]; then
 			python3 "$tool/sc.py" gv-control "$olog" "$orc" "$osecs" "gv-orphan-$who" testkit::suites::orphan_jobs "$who" "${unreached[@]}" > "$res/gv-orphan.json"
 			echo "CONTROL orphan_jobs $who exit=$orc ${osecs}s $(python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print(r["status"], "passed", r["passed"], "failed", r["failed"], r["note"])' "$res/gv-orphan.json")"
 		fi
-	done < /scratch/shard.tsv
+	done < "$top/scratch/shard.tsv"
 	echo "SHARD $who $shard done: $n binaries"
 	exit 0
 fi
