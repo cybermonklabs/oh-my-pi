@@ -409,16 +409,78 @@ async function backendGone(db: SQL, pid: number): Promise<boolean> {
 	return Number(row?.n) === 0;
 }
 
-/** End the pooled leg's server connections a case used, so the next case meets a clean one. */
-async function terminate(pids: Iterable<number>): Promise<void> {
+/** A server connection of a pool entry, linked to a client of this leg by the transaction that client keeps open. */
+interface PoolHold {
+	readonly sql: SQL;
+	readonly connection: ReservedSQL;
+	readonly pid: number;
+}
+
+/**
+ * A new client of `url`'s pool entry in a transaction, and the server connection the pool linked to it. A
+ * transaction-mode pool links that server connection to no other client until the transaction ends.
+ */
+async function holdPoolConnection(url: string): Promise<PoolHold> {
+	const sql = new SQL(url, { max: 1 });
+	try {
+		const connection = await within(sql.reserve(), READ_BOUND_MS, "a cleanup client of the pool");
+		await within(connection.unsafe(`${LEFT_MARKER} BEGIN`), READ_BOUND_MS, "the cleanup client's BEGIN");
+		const [row] = (await connection.unsafe(`${LEFT_MARKER} SELECT pg_catalog.pg_backend_pid() AS pid`)) as Rows;
+		return { sql, connection, pid: Number(row?.pid) };
+	} catch (error) {
+		await sql.close({ timeout: 0 }).catch(() => undefined);
+		throw error;
+	}
+}
+
+/**
+ * End the server connections of `pids` that `url`'s pool entry hands this leg, so the next case meets a clean one.
+ * Each is ended only while a transaction of this leg holds it: the pool links a server connection to one client until
+ * that client's transaction ends, so the end reaches no other client of the entry (another test file on the same URL
+ * and login). A connection the leg cannot take that way is left alone, and named.
+ */
+async function terminate(url: string, pids: Iterable<number>): Promise<void> {
 	const db = admin;
 	if (!db) return;
-	for (const pid of new Set(pids)) {
-		await db.unsafe("SELECT pg_catalog.pg_terminate_backend($1::int)", [pid]).catch(() => undefined);
-		await until(() => backendGone(db, pid), READ_BOUND_MS, {
-			what: `the end of backend ${pid}`,
-			pollMs: POLL_MS,
-		}).catch(() => undefined);
+	const wanted = new Set(pids);
+	const holds: PoolHold[] = [];
+	const ended = new Set<number>();
+	try {
+		for (;;) {
+			const free: number[] = [];
+			for (const pid of wanted) {
+				if (!holds.some(hold => hold.pid === pid) && !(await backendGone(db, pid))) free.push(pid);
+			}
+			if (free.length === 0) break;
+			const hold = await holdPoolConnection(url).catch(() => undefined);
+			if (!hold) break;
+			holds.push(hold);
+			// Not a wanted one: those are in use elsewhere, or the pool had another idle connection to give first.
+			// The leg stops here and names the rest below; it ends no connection it does not hold.
+			if (!free.includes(hold.pid)) break;
+		}
+		for (const hold of holds) {
+			if (!wanted.has(hold.pid)) continue;
+			await db.unsafe("SELECT pg_catalog.pg_terminate_backend($1::int)", [hold.pid]).catch(() => undefined);
+			await until(() => backendGone(db, hold.pid), READ_BOUND_MS, {
+				what: `the end of backend ${hold.pid}`,
+				pollMs: POLL_MS,
+			}).catch(() => undefined);
+			ended.add(hold.pid);
+		}
+	} finally {
+		for (const hold of holds) {
+			if (!ended.has(hold.pid)) await hold.connection.unsafe(`${LEFT_MARKER} ROLLBACK`).catch(() => undefined);
+			try {
+				hold.connection.release();
+			} catch {}
+			await hold.sql.close({ timeout: 0 }).catch(() => undefined);
+		}
+	}
+	for (const pid of wanted) {
+		if (!ended.has(pid) && !(await backendGone(db, pid))) {
+			console.log(`left-setting pooled cleanup left backend ${pid}: no transaction of the leg could hold it`);
+		}
 	}
 	// PgBouncer drops a server connection when the ended backend's FATAL reaches it; nothing tells the test when it did.
 	await Bun.sleep(200);
@@ -1111,7 +1173,7 @@ async function runCase(spec: CaseSpec): Promise<void> {
 			);
 		}
 		await harness?.end().catch(() => undefined);
-		if (LEG === "pooled") await terminate([...(harness?.record.pids ?? []), ...seen]);
+		if (LEG === "pooled") await terminate(STORE, [...(harness?.record.pids ?? []), ...seen]);
 		await dropTables(tables);
 	}
 	expect({
@@ -1622,7 +1684,7 @@ describe("SQL session store under a session setting another client left on Postg
 					expect(closed).toEqual([]);
 				} finally {
 					await harness.end().catch(() => undefined);
-					if (LEG === "pooled") await terminate([...harness.record.pids, ...seen]);
+					if (LEG === "pooled") await terminate(STORE, [...harness.record.pids, ...seen]);
 					await dropTables(tables);
 				}
 			},
@@ -1811,7 +1873,7 @@ describe("SQL session store under a session setting another client left on Postg
 						await settle([opened.storage]);
 					} finally {
 						await harness?.end();
-						await terminate([...(harness?.record.pids ?? []), ...seen]);
+						await terminate(STORE, [...(harness?.record.pids ?? []), ...seen]);
 						await dropTables(tables);
 					}
 				},
@@ -1875,7 +1937,7 @@ describe("SQL session store under a session setting another client left on Postg
 							await holder.sql.close({ timeout: 0 }).catch(() => undefined);
 						}
 						await harness?.end();
-						await terminate([...(harness?.record.pids ?? []), ...holders.map(holder => holder.pid)]);
+						await terminate(POOL4_URL, [...(harness?.record.pids ?? []), ...holders.map(holder => holder.pid)]);
 						await dropTables(tables);
 					}
 				},
