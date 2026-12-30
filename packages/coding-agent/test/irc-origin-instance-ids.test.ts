@@ -4600,3 +4600,84 @@ describe("a retirement keeps the result a report holds for a notice it hands on"
 		}, 15_000);
 	}
 });
+
+describe("a lost report's notice goes to the owner of the result it promises", () => {
+	// If this regresses, the notice that a report was lost goes to the owner the report's claim recorded, although a
+	// retirement that hands the sender's notices on gave the row to the next owner while the report was out. The
+	// row comes back under the next owner; the notice tells the sender that `wait` takes the result there, and the
+	// sender's `wait` cannot find the row. The next owner is told nothing. Each session refuses its IRC delivery, so
+	// the bus keeps the notice in the mailbox of the name it went to.
+	for (const handOn of [false, true]) {
+		it(`goes to the owner the row has as the report is lost (${handOn ? "handed on" : "kept"})`, async () => {
+			const sender = realSession("Sender", "sender");
+			const root = realSession("Root", "root");
+			register("Sender", sender);
+			register("Root", root);
+			for (const recipient of [sender, root]) {
+				vi.spyOn(recipient, "deliverIrcMessage").mockRejectedValue(new Error("the mailbox keeps the notice"));
+			}
+			const manager = new AsyncJobManager({ retentionMs: 60_000 });
+			cleanups.push(() => manager.dispose());
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			cleanups.push(() => release.resolve());
+			cleanups.push(
+				manager.registerDeliverySink(
+					"Sender",
+					async (): Promise<typeof DELIVERY_REFUSED | undefined> => {
+						entered.resolve();
+						await release.promise;
+						return handOn ? DELIVERY_REFUSED : undefined;
+					},
+					{ instanceId: () => "sender" },
+				),
+			);
+			cleanups.push(manager.registerDeliverySink("Root", () => undefined, { instanceId: () => "root" }));
+			const id = manager.register(
+				"message",
+				"failure",
+				async () => {
+					throw new Error("the message reached no one");
+				},
+				{
+					ownerId: "Sender",
+					ownerInstanceId: "sender",
+					agentId: "Child",
+					messageFailureOwners: [{ id: "Root", instanceId: "root" }],
+					queued: true,
+				},
+			);
+			await entered.promise;
+			const row = manager.getJob(id);
+			if (row?.registration === undefined) throw new Error("the message left no row");
+			const ref = { id, registration: row.registration };
+			const claim = manager.claimResult(ref, { route: "report", instanceId: undefined, holdsEntry: undefined });
+			expect(claim.won).toBe(true);
+			expect(manager.evictCompletedJobs({ ownerId: "Sender" })).toBe(1);
+			if (handOn) manager.retireRegistrations([ref], "Sender", "switch", { handOnNotices: true });
+			release.resolve();
+			expect(await manager.drainDeliveries({ timeoutMs: 3_000 })).toBe(true);
+			const notice = Promise.withResolvers<{ to: string; held: boolean }>();
+			const bus = IrcBus.global();
+			const send = bus.send.bind(bus);
+			vi.spyOn(bus, "send").mockImplementation(async (message, signal, onKept) => {
+				const receipt = await send(message, signal, onKept);
+				if (message.body.includes(`Job ${id} keeps its result`)) {
+					notice.resolve({ to: message.to, held: receipt.kept === true });
+				}
+				return receipt;
+			});
+			// The report is lost: its sender gives it up.
+			manager.settleResultClaim(ref, false);
+			const told = await Promise.race([notice.promise, Bun.sleep(3_000).then(() => undefined)]);
+			const owner = handOn ? "Root" : "Sender";
+			const other = handOn ? "Sender" : "Root";
+			expect({
+				owner: manager.getJob(id)?.ownerId,
+				ownersWait: manager.getAllJobs({ ownerId: owner }).some(job => job.id === id),
+				othersWait: manager.getAllJobs({ ownerId: other }).some(job => job.id === id),
+				told,
+			}).toEqual({ owner, ownersWait: true, othersWait: false, told: { to: owner, held: true } });
+		}, 15_000);
+	}
+});
