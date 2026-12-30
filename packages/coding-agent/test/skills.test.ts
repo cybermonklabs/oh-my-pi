@@ -95,6 +95,7 @@ afterAll(async () => {
 describe("skill discovery", () => {
 	const expectedFixtureSkillOrder = [
 		"bad--name",
+		"child-skill",
 		"different-name",
 		"Invalid_Name",
 		"this-is-a-very-long-skill-name-that-exceeds-the-sixty-four-character-limit-set-by-the-standard",
