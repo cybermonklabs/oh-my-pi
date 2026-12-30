@@ -60,6 +60,7 @@
 
 ### Fixed
 
+- `read agent://<id>` of a subagent below the caller, or in the main agent's session tree, no longer waits on the session store when the subagent has published or its session is live: its `<id>.md` is read from the directory of its transcript, and without one its progress comes from its session. Every other `agent://` read and locate, a parked subagent's progress among them, ends when the call is aborted, or after one minute with an error that says to read again later; `read` locates and then resolves, so a store that answers slowly can hold one read up to two minutes. Before, one such read on a pod whose SQL session store had no free connection waited five hours, and its session took no queued message until it ended.
 - A plugin's `omp.skills` (or `pi.skills`) folders in its `package.json` are read again, inside the plugin's own folder only, and a skill folder one level down (`skills/<group>/<skill>/SKILL.md`) is found again.
 - `pi.sendMessage` returns a promise again that settles with the delivery and rejects when the send fails, so an extension can tell a message that did not arrive.
 - A message that an extension sends as `aside`, or that waited for a session change, is no longer stored twice when its turn is stopped while another run still ends.
