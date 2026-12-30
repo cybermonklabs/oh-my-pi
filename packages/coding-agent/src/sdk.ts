@@ -103,6 +103,7 @@ import {
 	resolveConfiguredModelPatterns,
 	type ResolvedModelRoleValue,
 	resolveModelRoleValue,
+	type RestoredSessionModel,
 	resolveSessionModelSelector,
 	sessionModelDiscoveryProviders,
 	tryResolveStartupModelRole,
@@ -301,6 +302,7 @@ import {
 	type RetryFallbackResolutionContext,
 	resolveRetryFallbackChainKey,
 } from "./session/retry-fallback-chains";
+import { resolveRetiredSessionModel, retiredSessionModelMigrationProviders } from "./session/retired-session-model";
 import { describeUsageFallback, earliestUsageReset } from "./session/retry-fallback-reason";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
@@ -3869,24 +3871,39 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// honors the last active role in either case.
 		const sessionRetryLimit = restoredSessionModelIndex >= 0 ? restoredSessionModelIndex : sessionModelStrings.length;
 		if (!hasExplicitModel && sessionRetryLimit > 0) {
+			const retryCandidates = sessionModelStrings.slice(0, sessionRetryLimit);
+			const adoptRestoredSessionModel = (restored: RestoredSessionModel, index: number): void => {
+				const restoredModel = restored.model;
+				model = restoredModel;
+				modelFallbackMessage = undefined;
+				restoredSessionModelIndex = index;
+				restoredSessionThinkingLevel = restored.thinkingLevel;
+				// Recompute thinking-level from scratch against the reclaimed
+				// model: any value derived from the earlier fallback model's
+				// `thinking.defaultLevel` must not become sticky.
+				adoptThinkingForModel(restoredModel);
+				void prewarmModelConnection(restoredModel);
+			};
 			const restoreSessionModel = (): boolean => {
-				for (let i = 0; i < sessionRetryLimit; i++) {
-					const restored = resolveSessionModelSelector(modelRegistry, sessionModelStrings[i], restoreKeyless);
+				for (let i = 0; i < retryCandidates.length; i++) {
+					const restored = resolveSessionModelSelector(modelRegistry, retryCandidates[i], restoreKeyless);
 					if (restored) {
-						const restoredModel = restored.model;
-						model = restoredModel;
-						modelFallbackMessage = undefined;
-						restoredSessionModelIndex = i;
-						restoredSessionThinkingLevel = restored.thinkingLevel;
-						// Recompute thinking-level from scratch against the reclaimed
-						// model: any value derived from the earlier fallback model's
-						// `thinking.defaultLevel` must not become sticky.
-						adoptThinkingForModel(restoredModel);
-						void prewarmModelConnection(restoredModel);
+						adoptRestoredSessionModel(restored, i);
 						return true;
 					}
 				}
 				return false;
+			};
+			// A saved model whose provider was removed moves to the same model
+			// under the provider its own model-key `retry.fallbackChains` entry names.
+			const migrateRetiredSessionModel = (): void => {
+				for (let i = 0; i < retryCandidates.length; i++) {
+					const resolution = resolveRetiredSessionModel(modelRegistry, settings, retryCandidates[i]);
+					if (resolution.kind === "migrated") {
+						adoptRestoredSessionModel(resolution, i);
+						return;
+					}
+				}
 			};
 			if (!restoreSessionModel()) {
 				// The saved candidates weren't in the static+cached catalog. If any
@@ -3895,12 +3912,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// trigger a cache-aware, provider-scoped discovery pass and retry
 				// before resume silently downgrades to the default role. The
 				// registry coalesces this with any matching request already running
-				// in the SDK's startup background refresh.
+				// in the SDK's startup background refresh. The same pass fetches the
+				// chain targets of a saved model whose provider was removed.
+				const disabledProviders = disabledProviderIds(settings);
 				const candidateProviders = sessionModelDiscoveryProviders(
 					modelRegistry,
-					sessionModelStrings.slice(0, sessionRetryLimit),
-					disabledProviderIds(settings),
+					retryCandidates,
+					disabledProviders,
 				);
+				for (const selector of retryCandidates) {
+					for (const provider of retiredSessionModelMigrationProviders(modelRegistry, settings, selector)) {
+						if (!disabledProviders.has(provider)) candidateProviders.add(provider);
+					}
+				}
+				let restored = false;
 				if (candidateProviders.size > 0) {
 					// This skips the static reload and all-other-runtime restore
 					// performed by `refreshProvider`, so unrelated runtime providers
@@ -3908,8 +3933,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					await logger.time("restoreSessionModelDiscoveryFallback", () =>
 						modelRegistry.refreshDiscoverableProviders(candidateProviders, "online-if-uncached"),
 					);
-					restoreSessionModel();
+					restored = restoreSessionModel();
 				}
+				if (!restored) migrateRetiredSessionModel();
 			}
 		}
 		// Exhaust persisted candidates (including configured and extension discovery)

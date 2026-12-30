@@ -1687,6 +1687,48 @@ it.each([1, 2])("names what an agent under qualified id %s spawns by its bare na
 	expect(created.options).toMatchObject({ agentId: id, parentTaskPrefix: "Worker" });
 });
 
+describe("cold revival of a saved model whose provider was removed", () => {
+	const RETIRED = "retired-gateway/anthropic/claude-sonnet-4-5";
+
+	/** Cold-revives, over the real SDK with Anthropic keyed, a subagent last saved on `RETIRED` with no spawn model. */
+	async function reviveOnRetired(chains: Record<string, string[]>) {
+		const cwd = makeTempDir();
+		const manager = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		const sessionFile = manager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected a persisted session file");
+		manager.appendSessionInit({
+			systemPrompt: ["persisted prompt"],
+			task: "persisted task",
+			tools: ["read", "yield"],
+		});
+		manager.appendModelChange(RETIRED);
+		manager.appendMessage({ ...createAssistantMessage("persisted"), model: "claude-sonnet-4-5" });
+		await manager.close();
+		const ref = registerAgent("persisted-restricted", createRef(sessionFile));
+		const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
+		cleanups.push(() => authStorage.close());
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
+		const settings = Settings.isolated({ "retry.fallbackChains": chains });
+		const reviver = await reviverFor(cwd, ref, { authStorage, modelRegistry, settings });
+		const session = localSession(await reviver(ref));
+		cleanups.unshift(() => session.dispose());
+		return session;
+	}
+
+	it("revives on the same model under the provider the saved model's chain key names", async () => {
+		const session = await reviveOnRetired({ [RETIRED]: ["anthropic/claude-sonnet-4-5"] });
+		expect(`${session.model?.provider}/${session.model?.id}`).toBe("anthropic/claude-sonnet-4-5");
+		expect(session.messages.length).toBeGreaterThan(0);
+	});
+
+	it("refuses without a chain key for the saved model", async () => {
+		await expect(reviveOnRetired({ default: ["anthropic/claude-sonnet-4-5"] })).rejects.toThrow(
+			`Could not restore model ${RETIRED}`,
+		);
+	});
+});
+
 describe("fail-closed revival", () => {
 	/** The factory's lock-free peek succeeds; the returned reviver runs later under the writer lock. */
 	async function peeked() {

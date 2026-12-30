@@ -56,6 +56,7 @@
 
 ### Fixed
 
+- A session saved on a model whose provider no longer exists resumes on the same model under the provider that the saved model's own `retry.fallbackChains` key names. Before, print and RPC mode and a subagent's cold revival refused to start, and interactive mode moved to the default model. A role key, a provider wildcard or an entry for a different model does not move it.
 - A side request (`/btw`, or an extension's `ctx.runEphemeralTurn`) that is still being prepared when its session closes is refused instead of going out with the secrets it should hide, and a session used again after its close still masks them.
 - A message that an extension sent with `triggerTurn` stays in the conversation when the usage check refuses its turn or Escape ends it; before, it was lost.
 - A turn that found no key for GitHub Copilot no longer deletes the stored login; only an answer of GitHub that rejects the token does.

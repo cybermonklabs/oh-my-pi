@@ -1445,6 +1445,91 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(modelFallbackMessage).toBeUndefined();
 	});
 
+	/** Saved on a provider since removed; its new home serves the same model id. */
+	const RETIRED = "retired-gateway/openai/gpt-4o-mini";
+	const MIGRATED = "openai/gpt-4o-mini";
+
+	/** A transcript saved on `saved` (a `[selector, role]` pair keeps a role), with OpenAI keyed unless `keyed` is false. */
+	function retiredResumeOptions(
+		chains: Record<string, string[]> = { [RETIRED]: [MIGRATED] },
+		{ saved = [RETIRED], keyed = true }: { saved?: Array<string | [string, string]>; keyed?: boolean } = {},
+	) {
+		const options = resumeOptions();
+		hideEnvAuth(options.authStorage);
+		if (keyed) options.authStorage.keys.setRuntime("openai", "test-key");
+		options.sessionManager = SessionManager.inMemory();
+		for (const entry of saved) {
+			const [selector, role] = typeof entry === "string" ? [entry, undefined] : entry;
+			options.sessionManager.appendModelChange(selector, role);
+		}
+		options.settings = withRoles({ default: SONNET }, { "retry.fallbackChains": chains });
+		return options;
+	}
+
+	test.each([
+		["headless", {}],
+		["tool-UI-only", { hasUI: true, allowSessionModelFallback: false }],
+		["interactive", { hasUI: true }],
+	] as Array<[string, CreateAgentSessionOptions]>)(
+		"resumes a %s session on the same model under the provider its saved model's chain key names",
+		async (_host, host) => {
+			const { session, modelFallbackMessage } = await start({ ...retiredResumeOptions(), ...host });
+			expect(modelKey(session.model)).toBe(MIGRATED);
+			expect(modelFallbackMessage).toBeUndefined();
+		},
+	);
+
+	test("moves a removed provider's preferred role before an older saved default", async () => {
+		const { session } = await start(retiredResumeOptions(undefined, { saved: [SONNET, [RETIRED, "task"]] }));
+		expect(modelKey(session.model)).toBe(MIGRATED);
+	});
+
+	test("discovers a cold chain target before moving a removed provider's saved model", async () => {
+		const saved = "retired-provider/cached-runtime-model";
+		const { session } = await start({
+			...retiredResumeOptions({ [saved]: ["runtime-provider/cached-runtime-model"] }, { saved: [saved] }),
+			extensions: [dynamicOnlyProviderExtension],
+		});
+		expect(modelKey(session.model)).toBe("runtime-provider/cached-runtime-model");
+	});
+
+	test.each<{ name: string; chains: Record<string, string[]>; keyed?: boolean }>([
+		{ name: "no chain key", chains: {} },
+		{ name: "only a role key", chains: { default: [MIGRATED] } },
+		{ name: "only a wildcard key", chains: { "retired-gateway/*": [MIGRATED] } },
+		{ name: "a chain to a different model", chains: { [RETIRED]: [SONNET] } },
+		{ name: "a chain target without credentials", chains: { [RETIRED]: [MIGRATED] }, keyed: false },
+	])("refuses a headless resume of a removed provider's saved model with $name", async ({ chains, keyed }) => {
+		await expect(start(retiredResumeOptions(chains, { keyed }))).rejects.toThrow(
+			`Could not restore model ${RETIRED}`,
+		);
+	});
+
+	/** An extension provider serving `gpt-4o-mini` under its own key. */
+	const mirrorProvider: ExtensionFactory = pi => {
+		pi.registerProvider("mirror-provider", {
+			baseUrl: "https://mirror.example.com/v1",
+			apiKey: "RUNTIME_KEY",
+			api: "openai-completions",
+			models: [inlineModel("gpt-4o-mini")],
+		});
+	};
+	const MIRROR = "mirror-provider/gpt-4o-mini";
+
+	// The same chain moves a removed provider's model and leaves a registered one's alone:
+	// a provider that is still registered, even without credentials, is not a removed one.
+	test.each([
+		{ name: "moves a removed", saved: "retired-mirror/gpt-4o-mini", restores: true },
+		{ name: "refuses a registered", saved: MIGRATED, restores: false },
+	])("$name provider's saved model through a chain to an extension provider", async ({ saved, restores }) => {
+		const startup = start({
+			...retiredResumeOptions({ [saved]: [MIRROR] }, { saved: [saved], keyed: false }),
+			extensions: [mirrorProvider],
+		});
+		if (restores) expect(modelKey((await startup).session.model)).toBe(MIRROR);
+		else await expect(startup).rejects.toThrow(`Could not restore model ${saved}`);
+	});
+
 	/** A fresh persisted session on the settings default, ready to switch at runtime. */
 	const switchOptions = () => ({
 		...resumeOptions(),
