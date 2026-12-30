@@ -17,10 +17,14 @@ use crate::{
 	types::{DiffOptions, NumstatEntry, ShowResult},
 };
 
+/// One changed path. The paths are the bytes git stores: two names that
+/// differ only in bytes that are not UTF-8 are two changes, and the
+/// worktree side is read from the name itself. They are rendered as text
+/// only where text leaves: the patch, the path list and the counts.
 #[derive(Clone)]
 struct FileChange {
-	old_path:     String,
-	new_path:     String,
+	old_path:     BString,
+	new_path:     BString,
 	old_id:       gix::ObjectId,
 	new_id:       gix::ObjectId,
 	old_mode:     Option<gix::objs::tree::EntryMode>,
@@ -66,7 +70,7 @@ impl GitRepo {
 		let repo = self.gix()?;
 		Ok(collect_changes(&repo, options)?
 			.into_iter()
-			.map(|change| change.new_path)
+			.map(|change| path_string(change.new_path.as_ref()))
 			.collect())
 	}
 
@@ -79,7 +83,7 @@ impl GitRepo {
 			.into_iter()
 			.zip(rendered)
 			.map(|(change, rendered)| NumstatEntry {
-				path:    change.new_path,
+				path:    path_string(change.new_path.as_ref()),
 				added:   rendered.added,
 				removed: rendered.removed,
 			})
@@ -120,13 +124,13 @@ impl GitRepo {
 		let new_id = write_no_index_blob(&repo, right_file.as_ref())?;
 		let null = repo.object_hash().null();
 		let change = FileChange {
-			old_path,
-			new_path,
-			old_id: old_id.unwrap_or(null),
-			new_id: new_id.unwrap_or(null),
-			old_mode: left_file.as_ref().map(|file| file.mode),
-			new_mode: right_file.as_ref().map(|file| file.mode),
-			similarity: None,
+			old_path:     old_path.into(),
+			new_path:     new_path.into(),
+			old_id:       old_id.unwrap_or(null),
+			new_id:       new_id.unwrap_or(null),
+			old_mode:     left_file.as_ref().map(|file| file.mode),
+			new_mode:     right_file.as_ref().map(|file| file.mode),
+			similarity:   None,
 			worktree_new: false,
 		};
 		let mut cache = repo
@@ -241,8 +245,8 @@ fn tree_changes(
 		use gix::object::tree::diff::ChangeDetached;
 		let item = match change {
 			ChangeDetached::Addition { location, entry_mode, id, .. } => FileChange {
-				old_path:     path_string(location.as_ref()),
-				new_path:     path_string(location.as_ref()),
+				old_path:     location.clone(),
+				new_path:     location,
 				old_id:       null,
 				new_id:       id,
 				old_mode:     None,
@@ -251,8 +255,8 @@ fn tree_changes(
 				worktree_new: false,
 			},
 			ChangeDetached::Deletion { location, entry_mode, id, .. } => FileChange {
-				old_path:     path_string(location.as_ref()),
-				new_path:     path_string(location.as_ref()),
+				old_path:     location.clone(),
+				new_path:     location,
 				old_id:       id,
 				new_id:       null,
 				old_mode:     Some(entry_mode),
@@ -267,8 +271,8 @@ fn tree_changes(
 				entry_mode,
 				id,
 			} => FileChange {
-				old_path:     path_string(location.as_ref()),
-				new_path:     path_string(location.as_ref()),
+				old_path:     location.clone(),
+				new_path:     location,
 				old_id:       previous_id,
 				new_id:       id,
 				old_mode:     Some(previous_entry_mode),
@@ -291,8 +295,8 @@ fn tree_changes(
 					continue;
 				}
 				FileChange {
-					old_path:     path_string(source_location.as_ref()),
-					new_path:     path_string(location.as_ref()),
+					old_path:     source_location,
+					new_path:     location,
 					old_id:       source_id,
 					new_id:       id,
 					old_mode:     Some(source_entry_mode),
@@ -312,8 +316,8 @@ fn tree_changes(
 			continue;
 		}
 		if pathspec.as_mut().is_none_or(|spec| {
-			spec.is_included(item.old_path.as_bytes().as_bstr(), Some(false))
-				|| spec.is_included(item.new_path.as_bytes().as_bstr(), Some(false))
+			spec.is_included(item.old_path.as_bstr(), Some(false))
+				|| spec.is_included(item.new_path.as_bstr(), Some(false))
 		}) {
 			out.push(item);
 		}
@@ -440,8 +444,8 @@ fn index_change(repo: &gix::Repository, change: gix::diff::index::Change) -> Res
 	let null = repo.object_hash().null();
 	let result = match change {
 		ChangeRef::Addition { location, entry_mode, id, .. } => FileChange {
-			old_path:     path_string(location.as_ref()),
-			new_path:     path_string(location.as_ref()),
+			old_path:     location.clone().into_owned(),
+			new_path:     location.into_owned(),
 			old_id:       null,
 			new_id:       id.into_owned(),
 			old_mode:     None,
@@ -450,8 +454,8 @@ fn index_change(repo: &gix::Repository, change: gix::diff::index::Change) -> Res
 			worktree_new: false,
 		},
 		ChangeRef::Deletion { location, entry_mode, id, .. } => FileChange {
-			old_path:     path_string(location.as_ref()),
-			new_path:     path_string(location.as_ref()),
+			old_path:     location.clone().into_owned(),
+			new_path:     location.into_owned(),
 			old_id:       id.into_owned(),
 			new_id:       null,
 			old_mode:     index_mode(entry_mode)?,
@@ -467,8 +471,8 @@ fn index_change(repo: &gix::Repository, change: gix::diff::index::Change) -> Res
 			id,
 			..
 		} => FileChange {
-			old_path:     path_string(location.as_ref()),
-			new_path:     path_string(location.as_ref()),
+			old_path:     location.clone().into_owned(),
+			new_path:     location.into_owned(),
 			old_id:       previous_id.into_owned(),
 			new_id:       id.into_owned(),
 			old_mode:     index_mode(previous_entry_mode)?,
@@ -491,8 +495,8 @@ fn index_change(repo: &gix::Repository, change: gix::diff::index::Change) -> Res
 			}
 			let identical = source_id == id;
 			FileChange {
-				old_path:     path_string(source_location.as_ref()),
-				new_path:     path_string(location.as_ref()),
+				old_path:     source_location.into_owned(),
+				new_path:     location.into_owned(),
 				old_id:       source_id.into_owned(),
 				new_id:       id.into_owned(),
 				old_mode:     index_mode(source_entry_mode)?,
@@ -561,7 +565,6 @@ fn worktree_changes(repo: &gix::Repository, files: &[String]) -> Result<Vec<File
 		if new_mode.is_some() && old_id == new_id && old_mode == new_mode {
 			continue;
 		}
-		let path = path_string(path.as_ref());
 		out.push(FileChange {
 			old_path: path.clone(),
 			new_path: path,
@@ -694,7 +697,7 @@ fn change_input_bytes(repo: &gix::Repository, change: &FileChange) -> usize {
 	let new_bytes = if change.worktree_new {
 		repo
 			.workdir()
-			.and_then(|dir| std::fs::symlink_metadata(dir.join(&change.new_path)).ok())
+			.and_then(|dir| std::fs::symlink_metadata(dir.join(change.new_path.to_path_lossy())).ok())
 			.map_or(0, |meta| usize::try_from(meta.len()).unwrap_or(usize::MAX))
 	} else {
 		blob_bytes(change.new_id)
@@ -732,7 +735,7 @@ fn render_change(
 		.set_resource(
 			change.old_id,
 			old_kind,
-			change.old_path.as_bytes().as_bstr(),
+			change.old_path.as_bstr(),
 			gix::diff::blob::ResourceKind::OldOrSource,
 			repo,
 		)
@@ -741,7 +744,7 @@ fn render_change(
 		.set_resource(
 			change.new_id,
 			new_kind,
-			change.new_path.as_bytes().as_bstr(),
+			change.new_path.as_bstr(),
 			gix::diff::blob::ResourceKind::NewOrDestination,
 			repo,
 		)
@@ -752,9 +755,9 @@ fn render_change(
 
 	let mut text = String::new();
 	text.push_str("diff --git a/");
-	text.push_str(&change.old_path);
+	text.push_str(&change.old_path.to_str_lossy());
 	text.push_str(" b/");
-	text.push_str(&change.new_path);
+	text.push_str(&change.new_path.to_str_lossy());
 	text.push('\n');
 	let is_binary = matches!(
 		prepared.operation,
@@ -824,7 +827,11 @@ fn render_change(
 }
 
 fn render_gitlink(change: &FileChange) -> Rendered {
-	let mut text = format!("diff --git a/{} b/{}\n", change.old_path, change.new_path);
+	let mut text = format!(
+		"diff --git a/{} b/{}\n",
+		change.old_path.to_str_lossy(),
+		change.new_path.to_str_lossy()
+	);
 	// Gitlinks have no content to score, so only an exact-id rename carries a
 	// meaningful similarity; the "compute later" sentinel has nothing to
 	// compute.
@@ -860,10 +867,10 @@ fn append_metadata(out: &mut String, change: &FileChange, similarity: Option<u8>
 	if let Some(similarity) = similarity {
 		let _ = writeln!(out, "similarity index {similarity}%");
 		out.push_str("rename from ");
-		out.push_str(&change.old_path);
+		out.push_str(&change.old_path.to_str_lossy());
 		out.push('\n');
 		out.push_str("rename to ");
-		out.push_str(&change.new_path);
+		out.push_str(&change.new_path.to_str_lossy());
 		out.push('\n');
 	}
 	match (change.old_mode, change.new_mode) {
@@ -1577,7 +1584,7 @@ fn push_range(out: &mut String, start: u32, len: u32) {
 fn push_old_path(out: &mut String, change: &FileChange) {
 	if change.old_mode.is_some() {
 		out.push_str("a/");
-		out.push_str(&change.old_path);
+		out.push_str(&change.old_path.to_str_lossy());
 	} else {
 		out.push_str("/dev/null");
 	}
@@ -1586,7 +1593,7 @@ fn push_old_path(out: &mut String, change: &FileChange) {
 fn push_new_path(out: &mut String, change: &FileChange) {
 	if change.new_mode.is_some() {
 		out.push_str("b/");
-		out.push_str(&change.new_path);
+		out.push_str(&change.new_path.to_str_lossy());
 	} else {
 		out.push_str("/dev/null");
 	}

@@ -1305,7 +1305,7 @@ pub fn detach_git_dir(
 	fs::create_dir_all(&objects_info)?;
 	fs::write(objects_info.join("alternates"), alternates)?;
 	for (name, id) in refs {
-		write_loose_ref(&git_entry, &name, id)?;
+		write_loose_ref(&git_entry, name.as_bstr(), id)?;
 	}
 	if let Some(head) = head {
 		fs::write(git_entry.join("HEAD"), head)?;
@@ -1497,17 +1497,25 @@ fn index_for_tree(
 	}
 }
 
+/// The untracked paths a stage takes, as the bytes the worktree walk read:
+/// `git add -A` walks in-process too. `git ls-files` prints text, which
+/// carries a name that is not UTF-8 as U+FFFD; staged from that text, such a
+/// name named no file and was left out.
 fn collect_stage_paths(
 	repo: &GitRepo,
 	requested: &BTreeSet<String>,
 	all: bool,
 ) -> Result<BTreeSet<BString>> {
-	let untracked = if all || requested.contains("") {
-		repo.ls_files(true, true)?
+	let everything = BTreeSet::new();
+	let scope = if all || requested.contains("") {
+		&everything
 	} else {
-		repo.ls_files_at_paths(true, true, requested)?
+		requested
 	};
-	Ok(untracked.into_iter().map(BString::from).collect())
+	Ok(repo
+		.untracked_path_bytes(true, scope, "git add")?
+		.into_iter()
+		.collect())
 }
 
 fn normalize_stage_path(path: &str) -> String {
@@ -1929,7 +1937,7 @@ fn restore_index_paths(
 
 /// Whether the index path `path` is `wanted` or lies under it, compared as
 /// bytes: a name that is not UTF-8 matches only a request for its own bytes.
-fn path_matches(path: &BStr, wanted: &str) -> bool {
+pub(super) fn path_matches(path: &BStr, wanted: &str) -> bool {
 	let wanted = wanted.trim_end_matches('/').as_bytes();
 	path.as_bytes() == wanted
 		|| path
@@ -3391,7 +3399,10 @@ fn tracked_worktree_dirty(repo: &GitRepo) -> Result<bool> {
 	Ok(false)
 }
 
-fn snapshot_refs(repo: &gix::Repository) -> Result<Vec<(String, gix::hash::ObjectId)>> {
+/// Every ref and the object it peels to, the name as the bytes git stores:
+/// two names that differ only in bytes that are not UTF-8 are two refs, and
+/// a rendered name is a third.
+fn snapshot_refs(repo: &gix::Repository) -> Result<Vec<(BString, gix::hash::ObjectId)>> {
 	let platform = repo
 		.references()
 		.map_err(|e| Error::backend("git detach", e))?;
@@ -3401,7 +3412,7 @@ fn snapshot_refs(repo: &gix::Repository) -> Result<Vec<(String, gix::hash::Objec
 	let mut out = Vec::new();
 	for reference in iter {
 		let mut reference = reference.map_err(|e| Error::backend("git detach", e))?;
-		let name = reference.name().as_bstr().to_str_lossy().into_owned();
+		let name = reference.name().as_bstr().to_owned();
 		if let Ok(id) = reference.peel_to_id() {
 			out.push((name, id.detach()));
 		}
@@ -3448,8 +3459,8 @@ fn registered_admin(git_entry: &Path) -> Result<Option<PathBuf>> {
 	Ok((real_back == real_entry).then_some(admin))
 }
 
-fn write_loose_ref(git_dir: &Path, name: &str, id: gix::hash::ObjectId) -> Result<()> {
-	let path = git_dir.join(name);
+fn write_loose_ref(git_dir: &Path, name: &BStr, id: gix::hash::ObjectId) -> Result<()> {
+	let path = git_dir.join(name.to_path_lossy());
 	if let Some(parent) = path.parent() {
 		fs::create_dir_all(parent)?;
 	}
@@ -5058,6 +5069,37 @@ mod tests {
 		assert!(
 			status.contains("tests/e2e/visible.txt"),
 			"unignored sibling should be staged:\n{status}"
+		);
+	}
+
+	/// Staging every path stages a nested repository as a gitlink to its
+	/// HEAD, under its own name, as `git add -A` does, beside a plain file.
+	#[test]
+	fn stage_all_stages_a_nested_repository_as_a_gitlink() {
+		let (temp, repo) = fixture();
+		let sub = temp.path().join("sub");
+		fs::create_dir(&sub).unwrap();
+		git(&sub, &["init", "-q", "-b", "main"]);
+		for (key, value) in [
+			("user.name", "Test"),
+			("user.email", "test@example.com"),
+			("core.hooksPath", ".git/hooks"),
+			("maintenance.auto", "false"),
+		] {
+			git(&sub, &["config", key, value]);
+		}
+		fs::write(sub.join("inner"), "inner\n").unwrap();
+		git(&sub, &["add", "."]);
+		git(&sub, &["commit", "-qm", "inner"]);
+		let head = git(&sub, &["rev-parse", "HEAD"]);
+		fs::write(temp.path().join("c"), "three\n").unwrap();
+		let blob = git(temp.path(), &["hash-object", "c"]);
+
+		repo.stage_files(&[]).unwrap();
+
+		assert_eq!(
+			git(temp.path(), &["ls-files", "-s", "--", "c", "sub"]),
+			format!("100644 {blob} 0\tc\n160000 {head} 0\tsub")
 		);
 	}
 

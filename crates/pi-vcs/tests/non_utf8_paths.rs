@@ -16,8 +16,10 @@ use std::{
 };
 
 use pi_vcs::{
-	git::GitRepo,
-	types::{CleanOptions, ResetMode, RestoreOptions},
+	git::{GitRepo, detach_git_dir},
+	types::{
+		CleanOptions, DetachGitDirResult, DiffOptions, NumstatEntry, ResetMode, RestoreOptions,
+	},
 };
 use tempfile::TempDir;
 
@@ -43,6 +45,29 @@ fn git(dir: &Path, args: &[&str]) -> String {
 		.unwrap()
 		.trim_end()
 		.to_owned()
+}
+
+/// `git` with arguments that need not be UTF-8, its output as bytes.
+fn git_bytes(dir: &Path, args: &[&[u8]]) -> Vec<u8> {
+	let output = Command::new("git")
+		.arg("-C")
+		.arg(dir)
+		.args(args.iter().map(|arg| OsStr::from_bytes(arg)))
+		.output()
+		.unwrap();
+	assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+	output.stdout
+}
+
+fn counts(path: &str, added: u32, removed: u32) -> NumstatEntry {
+	NumstatEntry { path: path.to_owned(), added: Some(added), removed: Some(removed) }
+}
+
+/// Per-file counts in path order: the order two changes leave the diff in
+/// is not what a row checks.
+fn sorted(mut entries: Vec<NumstatEntry>) -> Vec<NumstatEntry> {
+	entries.sort_by(|left, right| left.path.cmp(&right.path));
+	entries
 }
 
 fn commit_all(dir: &Path, message: &str) -> String {
@@ -278,4 +303,186 @@ fn a_checkout_reads_a_clean_name_and_link_as_clean() {
 		"the checkout does not match side:\n{}",
 		git(&root, &["status", "--porcelain", "--untracked-files=all"])
 	);
+}
+
+/// Staging every path stages an untracked name that is not UTF-8 beside a
+/// UTF-8 one: the stage walks the worktree as bytes, as `git add -A` does.
+#[test]
+fn staging_every_path_stages_an_untracked_name() {
+	let (_temp, root, repo) = fixture();
+	fs::write(root.join(name(0xfd)), "new\n").unwrap();
+	fs::write(root.join("y.txt"), "new\n").unwrap();
+	assert_eq!(status(&root), "?? \"x\\375\"\n?? y.txt", "the control: both names are untracked");
+
+	repo.stage_files(&[]).unwrap();
+
+	assert_eq!(status(&root), "A  \"x\\375\"\nA  y.txt", "the stage left an untracked name out");
+}
+
+/// A stage of a directory stages each untracked name below it, the one
+/// that is not UTF-8 too, and nothing outside it.
+#[test]
+fn staging_a_directory_stages_an_untracked_name_below_it() {
+	let (_temp, root, repo) = fixture();
+	fs::create_dir(root.join("d")).unwrap();
+	fs::write(root.join("d").join(name(0xfd)), "new\n").unwrap();
+	fs::write(root.join("d/y.txt"), "new\n").unwrap();
+	fs::write(root.join("z.txt"), "outside\n").unwrap();
+
+	repo.stage_files(&["d".to_owned()]).unwrap();
+
+	assert_eq!(
+		status(&root),
+		"A  \"d/x\\375\"\nA  d/y.txt\n?? z.txt",
+		"the stage of d left an untracked name out, or took one outside d"
+	);
+}
+
+/// The tracked list holds both names that render alike, each once.
+#[test]
+fn the_tracked_list_keeps_names_that_render_alike() {
+	let (_temp, _root, repo) = fixture();
+
+	assert_eq!(repo.ls_files(false, true).unwrap(), vec!["link", "x\u{FFFD}", "x\u{FFFD}"]);
+}
+
+/// `.gitmodules` is read as bytes: a submodule path that is not UTF-8 is
+/// listed, with U+FFFD, beside the others, and the others stay listed.
+#[test]
+fn submodule_paths_list_a_path_that_is_not_utf8() {
+	let (_temp, root, repo) = fixture();
+	for dir in [OsStr::new("plain"), name(0xfd)] {
+		fs::create_dir_all(root.join(dir).join(".git")).unwrap();
+	}
+	let plain = b"[submodule \"plain\"]\n\tpath = plain\n".to_vec();
+	fs::write(root.join(".gitmodules"), &plain).unwrap();
+	assert_eq!(repo.submodule_paths().unwrap(), vec!["plain"], "the control: a UTF-8 file");
+	let mut both = plain;
+	both.extend_from_slice(b"[submodule \"other\"]\n\tpath = x\xfd\n");
+	fs::write(root.join(".gitmodules"), both).unwrap();
+
+	assert_eq!(repo.submodule_paths().unwrap(), vec!["plain", "x\u{FFFD}"]);
+}
+
+/// A diff of the worktree against a commit keeps each changed name apart:
+/// two names that render alike are two changes, each with its own lines.
+#[test]
+fn a_diff_against_a_commit_keeps_names_that_render_alike_apart() {
+	let (_temp, root, repo) = fixture();
+	fs::write(root.join("y.txt"), "one\n").unwrap();
+	commit_all(&root, "add y.txt");
+	fs::write(root.join(name(0xfe)), "two\n").unwrap();
+	fs::write(root.join(name(0xff)), "three\n").unwrap();
+	fs::write(root.join("y.txt"), "two\n").unwrap();
+	let options = DiffOptions { base: Some("HEAD".to_owned()), ..DiffOptions::default() };
+
+	assert_eq!(sorted(repo.numstat(&options).unwrap()), vec![
+		counts("x\u{FFFD}", 1, 1),
+		counts("x\u{FFFD}", 1, 1),
+		counts("y.txt", 1, 1),
+	]);
+	let patch = repo.diff_text(&options).unwrap();
+	assert!(patch.contains("-one\n+two\n") && patch.contains("-one\n+three\n"), "{patch}");
+}
+
+/// A name changed in the index and again in the worktree is one change from
+/// the commit to the worktree: the worktree side joins the staged change
+/// under the name's own bytes instead of replacing it.
+#[test]
+fn a_diff_against_a_commit_joins_a_names_staged_and_worktree_changes() {
+	let (_temp, root, repo) = fixture();
+	fs::write(root.join(name(0xfe)), "two\n").unwrap();
+	git_bytes(&root, &[b"add", b"--", b"x\xfe"]);
+	fs::write(root.join(name(0xfe)), "three\n").unwrap();
+	let options = DiffOptions { base: Some("HEAD".to_owned()), ..DiffOptions::default() };
+
+	assert_eq!(repo.numstat(&options).unwrap(), vec![counts("x\u{FFFD}", 1, 1)]);
+	let patch = repo.diff_text(&options).unwrap();
+	assert!(patch.contains("-one\n+three\n") && !patch.contains("two"), "{patch}");
+}
+
+/// A diff of the worktree against the index reads each changed name's own
+/// file: a change to one name is a change, not a removal.
+#[test]
+fn a_worktree_diff_reads_the_changed_names_own_file() {
+	let (_temp, root, repo) = fixture();
+	fs::write(root.join("y.txt"), "one\n").unwrap();
+	commit_all(&root, "add y.txt");
+	fs::write(root.join(name(0xfe)), "two\n").unwrap();
+	fs::write(root.join("y.txt"), "two\n").unwrap();
+
+	assert_eq!(sorted(repo.numstat(&DiffOptions::default()).unwrap()), vec![
+		counts("x\u{FFFD}", 1, 1),
+		counts("y.txt", 1, 1),
+	]);
+	let patch = repo.diff_text(&DiffOptions::default()).unwrap();
+	assert_eq!(patch.matches("-one\n+two\n").count(), 2, "{patch}");
+	// The changed name keeps its file on the worktree side: read under
+	// another name, it reads as deleted.
+	assert!(!patch.contains("deleted file mode"), "{patch}");
+}
+
+/// A tag whose name is not UTF-8 is listed, with U+FFFD, not left out.
+#[test]
+fn tags_at_list_a_tag_name_that_is_not_utf8() {
+	let (_temp, root, repo) = fixture();
+	git(&root, &["tag", "v1"]);
+	assert_eq!(repo.tags_at("HEAD").unwrap(), vec!["v1"], "the control: a UTF-8 tag");
+	git_bytes(&root, &[b"update-ref", b"refs/tags/x\xfd", b"HEAD"]);
+
+	let mut tags = repo.tags_at("HEAD").unwrap();
+	tags.sort();
+	assert_eq!(tags, vec!["v1", "x\u{FFFD}"]);
+}
+
+/// A remote whose name is not UTF-8 is listed, with U+FFFD, not left out;
+/// two that render alike are two remotes.
+#[test]
+fn remote_list_lists_remote_names_that_are_not_utf8() {
+	let (_temp, root, repo) = fixture();
+	git(&root, &["remote", "add", "origin", "/nowhere"]);
+	assert_eq!(repo.remote_list().unwrap(), vec!["origin"], "the control: a UTF-8 remote");
+	let mut config = fs::read(root.join(".git/config")).unwrap();
+	config.extend_from_slice(
+		b"[remote \"x\xfe\"]\n\turl = /nowhere\n[remote \"x\xff\"]\n\turl = /nowhere\n",
+	);
+	fs::write(root.join(".git/config"), config).unwrap();
+
+	assert_eq!(repo.remote_list().unwrap(), vec!["origin", "x\u{FFFD}", "x\u{FFFD}"]);
+}
+
+/// Detaching a linked worktree writes each ref under its own bytes: two
+/// branch names that render alike keep their own commits, and no third
+/// name appears.
+#[test]
+fn detaching_a_worktree_keeps_branch_names_that_render_alike() {
+	let (temp, root, _repo) = fixture();
+	let first = git(&root, &["rev-parse", "HEAD"]);
+	fs::write(root.join("y.txt"), "two\n").unwrap();
+	let second = commit_all(&root, "second");
+	git_bytes(&root, &[b"update-ref", b"refs/heads/x\xfe", first.as_bytes()]);
+	git_bytes(&root, &[b"update-ref", b"refs/heads/x\xff", second.as_bytes()]);
+	let tree = temp.path().join("wt");
+	git(&root, &["worktree", "add", "-q", "--detach", tree.to_str().unwrap(), "HEAD"]);
+	let refs = |dir: &Path| {
+		git_bytes(dir, &[b"for-each-ref", b"--format=%(objectname) %(refname)", b"refs/heads"])
+	};
+	let expected = {
+		let mut bytes = format!("{second} refs/heads/main\n").into_bytes();
+		bytes.extend_from_slice(format!("{first} refs/heads/x").as_bytes());
+		bytes.extend_from_slice(b"\xfe\n");
+		bytes.extend_from_slice(format!("{second} refs/heads/x").as_bytes());
+		bytes.extend_from_slice(b"\xff\n");
+		bytes
+	};
+	assert_eq!(refs(&tree), expected, "the control: the linked tree reads both refs");
+
+	assert_eq!(detach_git_dir(&tree, &root.join(".git")).unwrap(), DetachGitDirResult::Detached);
+
+	assert_eq!(
+		String::from_utf8_lossy(&refs(&tree)),
+		String::from_utf8_lossy(&expected),
+		"the detached tree lost a ref or wrote one under another name"
+	);
+	assert_eq!(refs(&tree), expected, "the names are the bytes git stores");
 }

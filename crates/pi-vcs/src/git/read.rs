@@ -150,15 +150,12 @@ impl GitRepo {
 			let id = reference
 				.peel_to_id()
 				.map_err(|err| Error::backend("git tags", err))?;
+			// A tag name need not be UTF-8: it is listed with U+FFFD, as every
+			// returned name is, never left out.
 			if id == target
-				&& let Some(name) = reference
-					.name()
-					.as_bstr()
-					.to_str()
-					.ok()
-					.and_then(|n| n.strip_prefix("refs/tags/"))
+				&& let Some(name) = reference.name().as_bstr().strip_prefix(b"refs/tags/")
 			{
-				tags.push(name.to_owned());
+				tags.push(name.to_str_lossy().into_owned());
 			}
 		}
 		version_sort_desc(&mut tags);
@@ -592,6 +589,8 @@ impl GitRepo {
 			return cli_lines(self.root(), &["remote"]);
 		}
 		let repo = self.gix_fresh()?;
+		// Collected as bytes and rendered at the end: two names that differ
+		// only in bytes that are not UTF-8 render alike and stay two entries.
 		let mut names = BTreeSet::new();
 		for section in repo
 			.config_snapshot()
@@ -599,15 +598,14 @@ impl GitRepo {
 			.into_iter()
 			.flatten()
 		{
-			if let Some(name) = section
-				.header()
-				.subsection_name()
-				.and_then(|v| v.to_str().ok())
-			{
+			if let Some(name) = section.header().subsection_name() {
 				names.insert(name.to_owned());
 			}
 		}
-		Ok(names.into_iter().collect())
+		Ok(names
+			.into_iter()
+			.map(|name| name.to_str_lossy().into_owned())
+			.collect())
 	}
 
 	/// Return a remote's fetch URL.
@@ -957,21 +955,46 @@ impl GitRepo {
 		if !others {
 			let repo = self.gix()?;
 			let index = load_index_or_empty(&repo, "git ls-files")?;
-			let mut out: Vec<_> = index
+			// Sorted and deduplicated as the bytes the index holds, then
+			// rendered: two names that differ only in bytes that are not UTF-8
+			// render alike, and a dedup of the text would drop one of them.
+			let mut out: Vec<&BStr> = index
 				.entries()
 				.iter()
 				.filter(|e| e.stage() == gix::index::entry::Stage::Unconflicted)
-				.map(|e| bytes_to_path(e.path(&index)))
+				.map(|e| e.path(&index))
 				.filter(|path| {
-					paths.is_empty() || paths.iter().any(|wanted| path_matches(path, wanted))
+					paths.is_empty()
+						|| paths
+							.iter()
+							.any(|wanted| super::mutate::path_matches(path, wanted))
 				})
 				.collect();
 			out.sort();
 			out.dedup();
-			return Ok(out);
+			return Ok(out.into_iter().map(bytes_to_path).collect());
 		}
+		Ok(self
+			.untracked_path_bytes(exclude_standard, paths, "git ls-files")?
+			.iter()
+			.map(|path| bytes_to_path(path.as_bstr()))
+			.collect())
+	}
+
+	/// The in-process walk behind `git ls-files --others`: the untracked
+	/// paths below `paths` (every path when it is empty), and the ignored ones
+	/// too unless `exclude_standard`, sorted, as the bytes the walk read. A
+	/// name that is not UTF-8 stays itself here; `git ls-files` prints text,
+	/// which carries such a name as U+FFFD and so names no file. Staging
+	/// reads this list, as `git add -A` walks the worktree in-process.
+	pub(crate) fn untracked_path_bytes(
+		&self,
+		exclude_standard: bool,
+		paths: &BTreeSet<String>,
+		context: &'static str,
+	) -> Result<Vec<BString>> {
 		let repo = self.gix()?;
-		let mut platform = status_with_fresh_index(&repo, "git ls-files")?
+		let mut platform = status_with_fresh_index(&repo, context)?
 			.untracked_files(gix::status::UntrackedFiles::Files);
 		if !exclude_standard {
 			platform = platform.dirwalk_options(|opts| {
@@ -984,17 +1007,17 @@ impl GitRepo {
 					.iter()
 					.map(|path| literal_pathspec(path).into_bytes().into()),
 			)
-			.map_err(|e| Error::backend("git ls-files", e))?;
+			.map_err(|e| Error::backend(context, e))?;
 		let mut out = Vec::new();
 		for item in &mut iter {
 			if let gix::status::index_worktree::Item::DirectoryContents { entry, .. } =
-				item.map_err(|e| Error::backend("git ls-files", e))?
+				item.map_err(|e| Error::backend(context, e))?
 			{
 				let wanted = entry.status == gix::dir::entry::Status::Untracked
 					|| (!exclude_standard
 						&& matches!(entry.status, gix::dir::entry::Status::Ignored(_)));
 				if wanted {
-					out.push(bytes_to_path(entry.rela_path.as_bstr()));
+					out.push(entry.rela_path);
 				}
 			}
 		}
@@ -1046,22 +1069,27 @@ impl GitRepo {
 		Ok(out)
 	}
 
-	/// List checked-out submodule paths recursively.
+	/// List checked-out submodule paths recursively. Each path is walked as
+	/// the bytes `.gitmodules` holds and rendered at the end, so a path that
+	/// is not UTF-8 is listed, with U+FFFD, beside the others.
 	pub fn submodule_paths(&self) -> Result<Vec<String>> {
 		let mut out = Vec::new();
-		let mut queue = VecDeque::from([(self.root().to_owned(), String::new())]);
+		let mut queue = VecDeque::from([(self.root().to_owned(), BString::default())]);
 		while let Some((root, prefix)) = queue.pop_front() {
 			for path in parse_gitmodules(&root.join(".gitmodules")) {
-				let full = root.join(&path);
+				let full = root.join(path.to_path_lossy());
 				if !full.join(".git").exists() {
 					continue;
 				}
 				let joined = if prefix.is_empty() {
 					path
 				} else {
-					format!("{prefix}/{path}")
+					let mut joined = prefix.clone();
+					joined.push(b'/');
+					joined.extend_from_slice(&path);
+					joined
 				};
-				out.push(joined.clone());
+				out.push(bytes_to_path(joined.as_bstr()));
 				queue.push_back((full, joined));
 			}
 		}
@@ -1471,23 +1499,27 @@ fn path_matches(path: &str, wanted: &str) -> bool {
 }
 /// `path =` values from `.gitmodules`, keeping only plain relative paths:
 /// like Git, reject absolute, `.`, and `..` components, which could escape
-/// the checkout or make the recursive walk revisit a parent forever.
-fn parse_gitmodules(path: &Path) -> Vec<String> {
-	let Ok(content) = std::fs::read_to_string(path) else {
+/// the checkout or make the recursive walk revisit a parent forever. The
+/// file is read as bytes, as git reads it: a value that is not UTF-8 is a
+/// path on Unix, and read as text the whole file failed and every
+/// submodule was dropped. Where a path is Unicode text (Windows), such a
+/// value names no file and is skipped alone.
+fn parse_gitmodules(path: &Path) -> Vec<BString> {
+	let Ok(content) = std::fs::read(path) else {
 		return Vec::new();
 	};
 	content
 		.lines()
 		.filter_map(|line| {
-			let line = line.trim();
-			let (key, value) = line.split_once('=')?;
-			let value = value.trim();
-			(key.trim().eq_ignore_ascii_case("path")
+			let (key, value) = line.trim_ascii().split_once_str("=")?;
+			let value = value.trim_ascii();
+			let relative = value.to_path().ok()?;
+			(key.trim_ascii().eq_ignore_ascii_case(b"path")
 				&& !value.is_empty()
-				&& Path::new(value)
+				&& relative
 					.components()
 					.all(|component| matches!(component, std::path::Component::Normal(_))))
-			.then(|| value.to_owned())
+			.then(|| BString::from(value))
 		})
 		.collect()
 }

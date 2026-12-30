@@ -6620,6 +6620,7 @@ dependencies = [
  "gix-utils",
  "jj-lib",
  "libc",
+ "log",
  "pi-iso",
  "tempfile",
  "thiserror 2.0.21",
