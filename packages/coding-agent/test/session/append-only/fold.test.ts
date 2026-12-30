@@ -22,6 +22,7 @@ import {
 	expectPrefix,
 	expectPromptChange,
 	expectSequence,
+	expectUnchangedTools,
 	findModel,
 	GPT61,
 	GPT62,
@@ -119,6 +120,33 @@ inventory("/refresh", () => ({
 		expect(wireNotices(refreshed!, later!), "extra developer item after /refresh").toEqual([]);
 	},
 }));
+
+inventory(
+	"context.applyToolChangesImmediately where no tool change is carried",
+	() => ({
+		count: 3,
+		modelsYml: models =>
+			models.replaceAll(
+				"compat: {supportsDeveloperRole: true}",
+				"compat: {supportsDeveloperRole: true, supportsAdditionalTools: false}",
+			),
+		options: {
+			settings: Settings.isolated({ ...defaultSettings, "context.applyToolChangesImmediately": true }),
+		},
+		async drive({ session }) {
+			await session.prompt("First turn.");
+			await session.refreshRpcHostTools([lookupTool()]);
+			await session.prompt("After adding the tool.");
+			await session.prompt("One more turn.");
+		},
+		assert(requests) {
+			const [first, changed, later] = logical(requests);
+			expectUnchangedTools(first!, changed!, "the setting rewrote the declared tools");
+			expectUnchangedTools(first!, later!, "the declared tools changed a turn later");
+		},
+	}),
+	APPEND_ONLY_TARGETS,
+);
 
 inventory("model-switch Opus and GPT-6.2", target => {
 	const alternate = target.model === OPUS ? GPT62 : OPUS;

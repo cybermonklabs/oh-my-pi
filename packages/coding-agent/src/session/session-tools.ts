@@ -2083,10 +2083,12 @@ export class SessionTools {
 		);
 		const changed = signature !== this.#headSignature;
 		// `context.applyToolChangesImmediately` trades the cached prefix for tools that apply at once,
-		// where the provider cannot carry the change after the prefix for free.
+		// where the provider cannot carry the change after the prefix for free. An append-only model has no
+		// such trade: its earlier input never changes before a compaction.
 		const model = this.#host.model();
 		const immediate =
-			cfgApplyToolChangesImmediately.get(this.#host.settings) === true && !(model && this.#carries(model));
+			cfgApplyToolChangesImmediately.get(this.#host.settings) === true &&
+			!(model && (this.#carries(model) || isAppendOnlyModel(model)));
 		const fold = (force || changed) && (this.#headFoldAllowed(force) || immediate);
 		// A new model's first head reuses the rendered prompt when nothing it renders from changed.
 		const reusePrompt =
