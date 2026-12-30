@@ -5,7 +5,7 @@
  * whole current prompt, also after a restart, and is told once: a later request carries the earlier notice from its
  * history and no second copy.
  */
-import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -68,6 +68,11 @@ function promptChangeNotices(request: MessagesRequest): string[] {
 	};
 	visit(request.messages);
 	return notices;
+}
+
+/** Whether `message` is a prompt-change notice. */
+function isPromptChangeMessage(message: AgentMessage): boolean {
+	return message.role === "custom" && message.customType === "system-prompt-change";
 }
 
 /** The real clock, read before any test moves it. */
@@ -583,6 +588,46 @@ describe("notices of a changed system prompt", () => {
 	}, 60_000);
 
 	/**
+	 * Queues another agent's message and runs its batch, then stops the run once the batch's request holds the
+	 * prompt-change notice, before that request goes out: the core puts the batch back and drops what the batch's
+	 * preparation added, the notice with it. Then empties the queues.
+	 */
+	async function stopQueuedBatchBeforeItsRequest(session: AgentSession): Promise<void> {
+		let stopped = false;
+		const removeHook = session.agent.addBeforeModelCallHook((_signal, context) => {
+			if (stopped || !context.messages.some(isPromptChangeMessage)) return;
+			stopped = true;
+			session.agent.abort();
+		});
+		try {
+			session.agent.followUp({
+				role: "custom",
+				customType: "extension-message",
+				content: "queued opener",
+				attribution: "agent",
+				display: true,
+				timestamp: Date.now(),
+			});
+			await session.agent.continue(undefined, { queuedOnly: true });
+		} finally {
+			removeHook();
+		}
+		// Precondition: the batch took the notice, and the stop dropped it with the batch.
+		expect(stopped).toBe(true);
+		expect(session.agent.state.messages.some(isPromptChangeMessage)).toBe(false);
+		session.agent.replaceQueues([], []);
+		await session.waitForIdle();
+	}
+
+	it("tells the next turn a held prompt change that a queued batch took and dropped when its run stopped", async () => {
+		const { stored, resumed } = await restartWithNewRules(async session => {
+			await stopQueuedBatchBeforeItsRequest(session);
+			await session.prompt("third");
+		});
+		expectToldOnce(stored, resumed, 1);
+	}, 60_000);
+
+	/**
 	 * Two transcripts sent with the same prompt; a third process resumes the first with new rules, runs `steps` on it,
 	 * then switches to the second and prompts. Returns the second transcript's stored request, and what the third
 	 * process sent before and after the switch.
@@ -615,6 +660,12 @@ describe("notices of a changed system prompt", () => {
 		return { stored, before, after };
 	}
 
+	it("tells another transcript with the same prompt its notice after a queued batch here dropped one", async () => {
+		const { stored, before, after } = await switchToSameHead(stopQueuedBatchBeforeItsRequest);
+		expect(before).toEqual([]);
+		expectToldOnce(stored, after, 1);
+	}, 60_000);
+
 	it("tells another transcript with the same prompt its notice after this one told its own", async () => {
 		const { stored, before, after } = await switchToSameHead(async session => {
 			await session.prompt("second source");
@@ -623,4 +674,76 @@ describe("notices of a changed system prompt", () => {
 		expect(before.map(request => promptChangeNotices(request).length)).toEqual([1]);
 		expectToldOnce(stored, after, 1);
 	}, 60_000);
+
+	it("starts a background result's turn before a later window's peer message while that turn renders its notice", async () => {
+		const { resumed } = await restartWithNewRules(async session => {
+			// Told here: the later turns render the notice again, and find nothing new to tell.
+			await session.prompt("second");
+			const time = loggerModule.time as (
+				op: string,
+				fn: (...args: unknown[]) => unknown,
+				...args: unknown[]
+			) => unknown;
+			const rendering = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			let held = false;
+			vi.spyOn(loggerModule, "time").mockImplementation(((
+				op: string,
+				fn: (...args: unknown[]) => unknown,
+				...args
+			) => {
+				const render = op === "resolveActiveRepoContext" && new Error().stack?.includes("renderPromptChangeNotice");
+				if (!held && render) {
+					held = true;
+					rendering.resolve();
+					return release.promise.then(() => time(op, fn, ...args));
+				}
+				return time(op, fn, ...args);
+			}) as typeof loggerModule.time);
+			const remove = session.yieldQueue.register<string>("test-job-result", {
+				build: results => ({
+					role: "custom",
+					customType: "test-job-result",
+					content: results.join("\n"),
+					display: true,
+					attribution: "agent",
+					timestamp: Date.now(),
+				}),
+			});
+			const receipt = session.yieldQueue.enqueueWithReceipt("test-job-result", "RESULT_OF_THE_FIRST_WINDOW");
+			try {
+				// The result's window closed, and its turn renders the notice.
+				await Promise.race([
+					rendering.promise,
+					Bun.sleep(10_000).then(() => {
+						throw new Error("The result's turn rendered no notice");
+					}),
+				]);
+				await session.deliverIrcMessage({
+					id: "m1",
+					from: "Peer",
+					to: "Main",
+					body: "PEER_MESSAGE_OF_A_LATER_WINDOW",
+					ts: Date.now(),
+				});
+				// The peer's window closes about a second later, while the render is held. A wake that claims the
+				// session then shows at once; without one, wait out twice the window.
+				const until = performance.now() + 2_000;
+				while (!session.isStreaming && performance.now() < until) await Bun.sleep(10);
+				// Precondition: no turn started while the render was held.
+				expect(session.agent.state.isStreaming).toBe(false);
+			} finally {
+				release.resolve();
+				await receipt;
+				await session.waitForIdle();
+				remove();
+			}
+		});
+		const delivered = JSON.stringify(resumed.slice(1).map(request => request.messages));
+		expect(delivered).toContain("RESULT_OF_THE_FIRST_WINDOW");
+		expect(delivered).toContain("PEER_MESSAGE_OF_A_LATER_WINDOW");
+		expect(delivered.indexOf("RESULT_OF_THE_FIRST_WINDOW")).toBeLessThan(
+			delivered.indexOf("PEER_MESSAGE_OF_A_LATER_WINDOW"),
+		);
+	}, 30_000);
 });

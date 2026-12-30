@@ -2157,6 +2157,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#idleDeliveryWindow: AbortSignal | undefined;
 	/** The yield queue's pending idle flush, run as the window closes unless an IRC wake takes its deliveries. */
 	#idleYieldFlush: (() => Promise<void>) | undefined;
+	/** The prompt-change preparation of an idle flush a closed window ran, until the flush checks it may start. */
+	#idleFlushPreparation: Promise<void> | undefined;
 	/** {@link subscribeWakeState} listeners. */
 	readonly #wakeStateListeners = new Set<() => void>();
 	/** {@link onBeforeSessionSwitchHooks} listeners. */
@@ -3020,6 +3022,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * along ({@link #foldIdleDeliveriesIntoPrompt}), and what it leaves is delivered once it settles.
 	 */
 	async #closeIdleDeliveryWindow(): Promise<void> {
+		// The flush of an earlier window may still prepare its turn: it starts first, and what this window holds
+		// follows it, as it would follow a flush that started at once.
+		const earlierFlush = this.#idleFlushPreparation;
+		if (earlierFlush) await earlierFlush;
 		const flushYield = this.#idleYieldFlush;
 		this.#idleYieldFlush = undefined;
 		if (this.#hasAdmittedRunSubmission()) {
@@ -4177,9 +4183,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			scheduleIdleFlush: run => {
 				// The flush starts its turn synchronously after its idle check (`injectIdle`): prepare a held
-				// prompt change before it.
+				// prompt change before it. A window that closes meanwhile waits for it (#closeIdleDeliveryWindow).
 				this.#idleYieldFlush = async () => {
-					await this.#tools.preparePromptChangeNotice();
+					const preparation = this.#tools.preparePromptChangeNotice();
+					this.#idleFlushPreparation = preparation;
+					await preparation;
+					if (this.#idleFlushPreparation === preparation) this.#idleFlushPreparation = undefined;
 					await run();
 				};
 				this.#openIdleDeliveryWindow();
@@ -14322,7 +14331,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<QueuedMessagePreparation> | undefined => {
 		const userMessages = messages.filter(isUserAuthoredQueuedMessage);
 		const first = userMessages[0];
-		if (!first) return this.#tools.promptChangeNoticeMayBeDue ? this.#withPromptChangeNotice() : undefined;
+		if (!first) return this.#tools.promptChangeNoticeMayBeDue ? this.#withPromptChangeNotice(messages) : undefined;
 		const text: string[] = [];
 		const images: ImageContent[] = [];
 		for (const message of userMessages) {
@@ -14345,21 +14354,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			queue === "followUp" && userMessages.some(message => this.#isUserTask(message))
 				? this.#prepareQueuedUserTask(first, promptText, preparationImages, signal)
 				: this.#prepareAgentStart(first, promptText, preparationImages, this.#promptGeneration, signal, "queued");
-		return this.#withPromptChangeNotice(this.#commitOnDelivery(preparation, messages, promptText));
+		return this.#withPromptChangeNotice(messages, this.#commitOnDelivery(preparation, messages, promptText));
 	};
 
 	/**
-	 * Tells a held prompt change after a delivered queued batch, whoever queued it: a person's batch prepared the
-	 * notice with its turn's preparation (`pending`); a batch an agent or an extension queued prepares it here.
+	 * Tells a held prompt change after a delivered queued batch (`batch`), whoever queued it: a person's batch prepared
+	 * the notice with its turn's preparation (`pending`); a batch an agent or an extension queued prepares it here.
 	 */
-	async #withPromptChangeNotice(pending?: Promise<QueuedMessagePreparation>): Promise<QueuedMessagePreparation> {
+	async #withPromptChangeNotice(
+		batch: readonly AgentMessage[],
+		pending?: Promise<QueuedMessagePreparation>,
+	): Promise<QueuedMessagePreparation> {
 		const preparation = pending ? await pending : undefined;
 		if (!pending) await this.#tools.preparePromptChangeNotice();
 		return {
 			commit: () => {
 				const additional = preparation ? preparation.commit() : [];
 				if (additional === undefined) return undefined;
-				const notice = this.#tools.takePromptChangeNotice();
+				// A run that stops before the batch's request puts the batch back and drops the notice: it counts as
+				// told only while the batch is on its way into a request or went out with one.
+				const notice = this.#tools.takePromptChangeNotice(() => {
+					const undelivered = this.agent.peekUndeliveredQueuedMessages();
+					return batch.some(message => undelivered.includes(message) || this.agent.hasEmittedRunInput(message));
+				});
 				return notice ? [...additional, notice] : additional;
 			},
 		};
