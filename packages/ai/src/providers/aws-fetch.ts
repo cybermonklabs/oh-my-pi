@@ -6,6 +6,7 @@
  * requests itself (`amazon-bedrock.ts`).
  */
 import type { FetchImpl } from "../types";
+import { fetchAuthorizedAtWire, withoutDispatchHold } from "../utils/transport-fetch";
 import { invalidateAwsCredentialCache, resolveAwsCredentials } from "./aws-credentials";
 import { signRequest } from "./aws-sigv4";
 
@@ -52,30 +53,43 @@ function createSignedFetch(options: AwsFetchOptions, baseFetch: FetchImpl): Fetc
 		// A signed header the request does not send fails verification, so a
 		// body-less GET signs no content-type.
 		const contentType = headers.get("content-type");
-		const credentials = await resolveAwsCredentials({
-			profile,
-			region,
-			signal: init?.signal ?? options.signal,
-			fetch: baseFetch,
-		});
-		const signed = await signRequest({
-			method,
-			host: url.host,
-			path: url.pathname,
-			query: url.search.slice(1),
-			body,
-			region,
-			service,
-			credentials,
-			headers: contentType ? { "content-type": contentType } : undefined,
-		});
-		headers.set("authorization", signed.authorization);
-		headers.set("x-amz-date", signed["x-amz-date"]);
-		headers.set("x-amz-content-sha256", signed["x-amz-content-sha256"]);
-		if (signed["x-amz-security-token"]) headers.set("x-amz-security-token", signed["x-amz-security-token"]);
-		const response = await baseFetch(
+		// A SigV4 signature carries the time it was made, and AWS rejects one more
+		// than five minutes old. A dispatch hold that a human releases outlasts
+		// that, so the request is signed where it leaves: after the transport's
+		// holds open, on every attempt. Credentials are looked up there too, since
+		// temporary ones can expire during the same wait.
+		const authorize = async (wireInit: RequestInit): Promise<RequestInit> => {
+			// A credential lookup is this request's prerequisite, not inference
+			// traffic: it goes out unheld under its own timeouts.
+			const credentials = await resolveAwsCredentials({
+				profile,
+				region,
+				signal: init?.signal ?? options.signal,
+				fetch: withoutDispatchHold(baseFetch),
+			});
+			const signed = await signRequest({
+				method,
+				host: url.host,
+				path: url.pathname,
+				query: url.search.slice(1),
+				body,
+				region,
+				service,
+				credentials,
+				headers: contentType ? { "content-type": contentType } : undefined,
+			});
+			const wireHeaders = new Headers(wireInit.headers);
+			wireHeaders.set("authorization", signed.authorization);
+			wireHeaders.set("x-amz-date", signed["x-amz-date"]);
+			wireHeaders.set("x-amz-content-sha256", signed["x-amz-content-sha256"]);
+			if (signed["x-amz-security-token"]) wireHeaders.set("x-amz-security-token", signed["x-amz-security-token"]);
+			return { ...wireInit, headers: wireHeaders };
+		};
+		const response = await fetchAuthorizedAtWire(
+			baseFetch,
 			url,
 			method === "GET" || method === "HEAD" ? { ...init, method, headers } : { ...init, method, headers, body },
+			authorize,
 		);
 		if (response.status === 401 || response.status === 403) invalidateAwsCredentialCache({ profile, region });
 		return response;

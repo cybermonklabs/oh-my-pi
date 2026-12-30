@@ -54,24 +54,12 @@ import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
 import { armPreResponseTimeout, getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
 import { toolWireSchema } from "../utils/schema/wire";
-<<<<<<< HEAD
 import { notifyProviderRetry } from "../utils/retry-wait";
-||||||| 571236a1085b
-=======
 import { fetchAuthorizedAtWire, withoutDispatchHold } from "../utils/transport-fetch";
->>>>>>> 899836acd5f0
 import { invalidateAwsCredentialCache, resolveAwsCredentials } from "./aws-credentials";
 import { decodeEventStream } from "./aws-eventstream";
-<<<<<<< HEAD
-import { signRequest } from "./aws-sigv4";
-import { logDroppedThinking, streamBedrockAnthropicCompaction } from "./anthropic";
-||||||| 571236a1085b
-import { signRequest } from "./aws-sigv4";
-import { isThinkingPrefixBindingError, logDroppedThinking, streamBedrockAnthropicCompaction } from "./anthropic";
-=======
 import { type AwsCredentials, signRequest } from "./aws-sigv4";
-import { isThinkingPrefixBindingError, logDroppedThinking, streamBedrockAnthropicCompaction } from "./anthropic";
->>>>>>> 899836acd5f0
+import { logDroppedThinking, streamBedrockAnthropicCompaction } from "./anthropic";
 import type { AnthropicMessagesClientLike, AnthropicRequestOptions } from "./anthropic-client";
 import { supportsBedrockConverseCompaction } from "./anthropic-compaction";
 import { isAnthropicNarrationSignature } from "./anthropic-signature";
@@ -1259,7 +1247,6 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 				}
 			}
 			const result = await AIError.finalize(error, { api: model.api, signal: options.signal, rawRequestDump });
-<<<<<<< HEAD
 			const contextWindow = model.contextWindow ?? 0;
 			// Converse uses the same diagnostic for unrelated validation failures. Only
 			// turn it into a compaction signal on an opted-in model near its effective window.
@@ -1277,10 +1264,6 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 					result.id = AIError.addFlag(result.id, AIError.Flag.ContextOverflow);
 				}
 			}
-			failStream(stream, output, { ...result, message: result.message + diagnostics }, startTime, firstTokenTime);
-||||||| 571236a1085b
-			failStream(stream, output, { ...result, message: result.message + diagnostics }, startTime, firstTokenTime);
-=======
 			failStream(
 				stream,
 				output,
@@ -1288,7 +1271,6 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 				startTime,
 				firstTokenTime,
 			);
->>>>>>> 899836acd5f0
 		}
 	})();
 
@@ -1899,22 +1881,11 @@ function buildAdditionalModelRequestFields(
 	const reasoning = options.reasoning;
 	if (!model.reasoning) return undefined;
 	if (!reasoning) {
-<<<<<<< HEAD
-		if (model.compat.disabledThinking === "disabled") {
+		if (sendsThinkingDisabled(model, reasoning)) {
 			return { thinking: { type: "disabled" }, output_config: { effort: "low" } };
 		}
 		if (model.compat.disabledThinking === "low-effort") return { output_config: { effort: "low" } };
 		return undefined;
-||||||| 571236a1085b
-		if (model.compat.disabledThinking === "disabled") {
-			return { thinking: { type: "disabled" }, output_config: { effort: "low" } };
-		}
-		return undefined;
-=======
-		return sendsThinkingDisabled(model, reasoning)
-			? { thinking: { type: "disabled" }, output_config: { effort: "low" } }
-			: undefined;
->>>>>>> 899836acd5f0
 	}
 
 	const mode = model.thinking?.mode;

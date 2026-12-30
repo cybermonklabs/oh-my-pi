@@ -1,24 +1,14 @@
-<<<<<<< HEAD
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { stencilCloudTunnelUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { isUnexpectedSocketCloseMessage, resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils";
 import { ConnectionLostBeforeResponseError } from "../error";
-||||||| 571236a1085b
-import { resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils";
-=======
-import { resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils";
 import { assertModelCallAllowed } from "../model-call-guard";
->>>>>>> 899836acd5f0
 import type * as CoworkFetchModule from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
-<<<<<<< HEAD
 import { piNativeTunnelUrl } from "../providers/pi-native-client";
-||||||| 571236a1085b
-=======
 import type { Api, DispatchHold, FetchImpl, Model, TransportWrapper } from "../types";
 import { dispatchWhenOpen, notifyRequestDispatched, observeWireRequest } from "./dispatch-hold";
 import { preResponseGuard } from "./idle-iterator";
->>>>>>> 899836acd5f0
 
 // Lazy loader: keeps cowork-fetch (node:https, internal:http, node:tls, node:zlib)
 // off CLI startup until an Anthropic Messages request actually runs.
@@ -87,12 +77,22 @@ async function fetchNamingLostConnection(
 	}
 }
 
+/** How a build reaches the wire past its base fetch; every rebuild of it keeps this. */
+interface TransportRoute {
+	/** Whether the base is the model's default fetch, whose lost connections {@link fetchNamingLostConnection} names. */
+	namesLostConnection: boolean;
+	/** The request's `deltaTunnel` option ({@link transportFetch}). */
+	deltaTunnel?: { sessionId?: string };
+}
+
 /** What {@link transportFetch} stamps on a fetch it built. */
 interface TransportFetchStamp {
 	/** The model it was built for, so {@link withoutDispatchHold} can rebuild it. */
 	model: Model<Api>;
 	/** The fetch it wraps, so a later hold rebuilds from it instead of layering onto it. */
 	base: FetchImpl;
+	/** How it reaches the wire past `base`, so a rebuild sends the same way. */
+	route: TransportRoute;
 	/**
 	 * Every hold the build awaits, in the order they were supplied. A live
 	 * build's list grows in place, and every fetch layered over that build
@@ -123,23 +123,12 @@ type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: TransportFetchStamp };
 
 /**
  * The one fetch every inference request goes through. Per call it applies, in
-<<<<<<< HEAD
- * order: the inference User-Agent default, `NODE_EXTRA_CA_CERTS`, the
- * proxy, and `PI_REQ_DEBUG` request/response recording — then
- * calls `fetchImpl` (or the model's default fetch) exactly once. A connection
- * the default fetch loses before the response is reported with the request's
- * elapsed time and body size.
-||||||| 571236a1085b
- * order: the inference User-Agent default, `NODE_EXTRA_CA_CERTS`, the
- * proxy, and `PI_REQ_DEBUG` request/response recording — then
- * calls `fetchImpl` (or the model's default fetch) exactly once.
-=======
  * order: the caller's `wrap` (outermost), the inference User-Agent default,
  * `NODE_EXTRA_CA_CERTS`, the per-provider proxy, `PI_REQ_DEBUG` request
  * recording, then the caller's dispatch holds — and then calls `fetchImpl` (or
- * the model's default fetch) exactly once. Providers never layer transport
- * concerns themselves.
->>>>>>> 899836acd5f0
+ * the model's default fetch) exactly once. A connection the default fetch
+ * loses before the response is reported with the request's elapsed time and
+ * body size. Providers never layer transport concerns themselves.
  *
  * `hold` is the caller's `beforeDispatch`. It belongs here because this is the
  * only place every HTTP attempt passes through: a provider's own retry loop
@@ -154,21 +143,10 @@ type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: TransportFetchStamp };
  * awaited. As the POST is handed to `fetchImpl`, in that same step, each hold
  * is told it goes out ({@link DispatchHold.onDispatch}).
  *
-<<<<<<< HEAD
  * `deltaTunnel` (the request's `deltaTunnel` option, with its session id) sends
  * the provider's inference POSTs through its WebSocket delta tunnel when it has
  * one ({@link deltaTunnelUrl}); without it no socket is ever opened.
  *
- * Idempotent: the built fetch is stamped and returned as-is on later passes.
- * `streamSimple` re-enters `stream`, and `streamSimpleRequest` re-enters itself
- * on auth retries, so without the stamp each entry point would add another
- * layer (three PI_REQ_DEBUG dumps for one request).
-||||||| 571236a1085b
- * Idempotent: the built fetch is stamped and returned as-is on later passes.
- * `streamSimple` re-enters `stream`, and `streamSimpleRequest` re-enters itself
- * on auth retries, so without the stamp each entry point would add another
- * layer (three PI_REQ_DEBUG dumps for one request).
-=======
  * `wrap` is the caller's `wrapTransport`: a wrapper around the built fetch,
  * for a caller that must *see* each attempt and its response — the only way
  * to answer a provider SDK's own HTTP retry loop, whose budget is a
@@ -191,29 +169,15 @@ type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: TransportFetchStamp };
  * counted. So a hold added later gates that build — the fetch passed in, and
  * every reference to it, waits on the hold from then on — and a wrapper added
  * later is layered outside it, sharing its holds.
->>>>>>> 899836acd5f0
  */
 export function transportFetch(
 	model: Model<Api>,
 	fetchImpl: FetchImpl | undefined,
-<<<<<<< HEAD
-	beforeDispatch?: () => void,
-	deltaTunnel?: { sessionId?: string },
-||||||| 571236a1085b
-	beforeDispatch?: () => void,
-=======
 	hold?: DispatchHold,
 	wrap?: TransportWrapper,
->>>>>>> 899836acd5f0
+	deltaTunnel?: { sessionId?: string },
 ): FetchImpl {
 	const given = fetchImpl as TransportFetch | undefined;
-<<<<<<< HEAD
-	if (given?.[TRANSPORT_FETCH]) return given;
-	const direct =
-||||||| 571236a1085b
-	if (given?.[TRANSPORT_FETCH]) return given;
-	const base =
-=======
 	const stamp = given?.[TRANSPORT_FETCH];
 	const addHold = hold && stamp?.holds.includes(hold) !== true ? hold : undefined;
 	const addWrap = wrap && stamp?.wraps.includes(wrap) !== true ? wrap : undefined;
@@ -226,17 +190,13 @@ export function transportFetch(
 	}
 	const base =
 		stamp?.base ??
->>>>>>> 899836acd5f0
 		given ??
 		(model.provider === "anthropic" && model.api === "anthropic-messages" ? lazyCoworkFetch : globalThis.fetch);
-<<<<<<< HEAD
-	const http: FetchImpl = given ?? ((input, init) => fetchNamingLostConnection(direct, input, init));
-||||||| 571236a1085b
-=======
 	const holds = stamp ? [...stamp.holds] : [];
 	if (addHold) holds.push(addHold);
 	const wraps = addWrap ? [...(stamp?.wraps ?? []), addWrap] : (stamp?.wraps ?? []);
-	return buildTransportFetch(model, base, holds, wraps, wraps.length > 0);
+	const route: TransportRoute = stamp?.route ?? { namesLostConnection: given === undefined, deltaTunnel };
+	return buildTransportFetch(model, base, holds, wraps, wraps.length > 0, route);
 }
 
 /**
@@ -270,7 +230,7 @@ export function withoutDispatchHold(fetchImpl: FetchImpl): FetchImpl {
 	if (!stamp || (stamp.holds.length === 0 && !stamp.live)) return fetchImpl;
 	// Not live, so a hold given for it later builds another transport instead
 	// of gating this one.
-	stamp.unheld ??= buildTransportFetch(stamp.model, stamp.base, [], [], false);
+	stamp.unheld ??= buildTransportFetch(stamp.model, stamp.base, [], [], false, stamp.route);
 	return stamp.unheld;
 }
 
@@ -331,21 +291,25 @@ function buildTransportFetch(
 	holds: DispatchHold[],
 	wraps: readonly TransportWrapper[],
 	live: boolean,
+	route: TransportRoute,
 ): TransportFetch {
->>>>>>> 899836acd5f0
 	const proxyUrl = getProxyForProvider(model.provider);
 	// Cowork uses node:https, which does not read the standard proxy variables.
-	const proxyFallback = direct === lazyCoworkFetch ? "standard" : undefined;
+	const proxyFallback = base === lazyCoworkFetch ? "standard" : undefined;
+	const { namesLostConnection, deltaTunnel } = route;
+	const http: FetchImpl = namesLostConnection
+		? (input, init) => fetchNamingLostConnection(base, input, init)
+		: base;
 	// The tunnel sits below the debug recorder: PI_REQ_DEBUG still sees whole requests and responses.
 	const tunnelUrl = deltaTunnel ? deltaTunnelUrl(model) : undefined;
-	const base =
+	const tunnel =
 		deltaTunnel && tunnelUrl
 			? lazyTunnelFetch(http, {
 					url: tunnelUrl,
 					sessionId: deltaTunnel.sessionId,
 					lane: model.transport === "pi-native" ? model.provider : undefined,
 				})
-			: http;
+			: undefined;
 
 	const inner: FetchImpl = async (input, init) => {
 		const method = init?.method ?? (input instanceof Request ? input.method : "GET");
@@ -362,11 +326,17 @@ function buildTransportFetch(
 		const deadline = preResponseGuard(signal);
 		deadline?.suspend();
 		// Resolve the lazy default before the barrier: its import must not await
-		// between the final probe and the actual network request.
-		const wireFetch =
+		// between the final probe and the actual network request. The delta
+		// tunnel loads its own module on its first request.
+		const direct =
 			base === lazyCoworkFetch
 				? await (coworkFetchPromise ??= import("../providers/cowork-fetch").then(m => m.coworkFetch))
 				: base;
+		const wireFetch: FetchImpl =
+			tunnel ??
+			(namesLostConnection
+				? (request, requestInit) => fetchNamingLostConnection(direct, request, requestInit)
+				: direct);
 		init = withInferenceUserAgent(input, init);
 		const extraCa = resolveExtraCa();
 		if (extraCa) init = withExtraCaInit(init, extraCa);
@@ -417,18 +387,11 @@ function buildTransportFetch(
 		);
 		return debug ? debug.wrapResponse(response) : response;
 	};
-<<<<<<< HEAD
-	if (direct.preconnect) fetch.preconnect = direct.preconnect;
-	fetch[TRANSPORT_FETCH] = true;
-||||||| 571236a1085b
-	if (base.preconnect) fetch.preconnect = base.preconnect;
-	fetch[TRANSPORT_FETCH] = true;
-=======
 	// Outermost: an attempt the caller's wrapper declines never reaches the
 	// preparation, the hold or the wire above.
 	const fetch = wraps.reduce<TransportFetch>((wrapped, wrap) => wrap(wrapped), inner);
 	if (base.preconnect) fetch.preconnect = base.preconnect;
-	fetch[TRANSPORT_FETCH] = { model, base, holds, wraps, live };
+	fetch[TRANSPORT_FETCH] = { model, base, route, holds, wraps, live };
 	return fetch;
 }
 
@@ -442,11 +405,11 @@ function layerWrapper(live: TransportFetch, stamp: TransportFetchStamp, wrap: Tr
 	fetch[TRANSPORT_FETCH] = {
 		model: stamp.model,
 		base: stamp.base,
+		route: stamp.route,
 		holds: stamp.holds,
 		wraps: [...stamp.wraps, wrap],
 		live: true,
 	};
->>>>>>> 899836acd5f0
 	return fetch;
 }
 
@@ -484,23 +447,6 @@ export function resetDispatchOriginsForTesting(): void {
 	dispatchOrigins.clear();
 }
 
-<<<<<<< HEAD
-/** Options-bag form of {@link transportFetch}; returns `options` untouched when its fetch is already built. */
-export function withTransportFetch<T extends { fetch?: FetchImpl; deltaTunnel?: boolean; sessionId?: string }>(
-	model: Model<Api>,
-	options: T,
-): T {
-	const fetch = transportFetch(
-		model,
-		options.fetch,
-		undefined,
-		options.deltaTunnel === true ? { sessionId: options.sessionId } : undefined,
-	);
-||||||| 571236a1085b
-/** Options-bag form of {@link transportFetch}; returns `options` untouched when its fetch is already built. */
-export function withTransportFetch<T extends { fetch?: FetchImpl }>(model: Model<Api>, options: T): T {
-	const fetch = transportFetch(model, options.fetch);
-=======
 /**
  * Options-bag form of {@link transportFetch}; returns `options` untouched when
  * its fetch is already built and it neither gates nor observes anything. A
@@ -509,9 +455,20 @@ export function withTransportFetch<T extends { fetch?: FetchImpl }>(model: Model
  * other.
  */
 export function withTransportFetch<
-	T extends { fetch?: FetchImpl; beforeDispatch?: DispatchHold; wrapTransport?: TransportWrapper },
+	T extends {
+		fetch?: FetchImpl;
+		beforeDispatch?: DispatchHold;
+		wrapTransport?: TransportWrapper;
+		deltaTunnel?: boolean;
+		sessionId?: string;
+	},
 >(model: Model<Api>, options: T): T {
-	const fetch = transportFetch(model, options.fetch, options.beforeDispatch, options.wrapTransport);
->>>>>>> 899836acd5f0
+	const fetch = transportFetch(
+		model,
+		options.fetch,
+		options.beforeDispatch,
+		options.wrapTransport,
+		options.deltaTunnel === true ? { sessionId: options.sessionId } : undefined,
+	);
 	return fetch === options.fetch ? options : { ...options, fetch };
 }
