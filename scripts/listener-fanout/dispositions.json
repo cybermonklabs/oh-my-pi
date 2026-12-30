@@ -88,29 +88,9 @@
 		{
 			"kind": "excluded",
 			"file": "packages/coding-agent/src/async/job-manager.ts",
-			"line": 984,
-			"fingerprint": "6d4ad6eeadd954dba83676217d101da03e5c98dccd7ba72c3bb14f9e37d663ae",
-			"reason": "No registered subscriber delivery at this candidate. Operation inspected: 986: this.acknowledgeDeliveries([job.id]) / 987: this.#evictJob(job.id)"
-		}
-	],
-	[
-		"packages/coding-agent/src/async/job-manager.ts :: AsyncJobManager.dispose :: this.#retainedCleanupGraces",
-		{
-			"kind": "excluded",
-			"file": "packages/coding-agent/src/async/job-manager.ts",
-			"line": 1148,
-			"fingerprint": "a8f5539c4fef01b0869b61bb3a3668cc8e07d04a73a7aed801e40d8919321085",
-			"reason": "Resolves internal promise waiters. The entries are promise resolvers without externally supplied callback bodies."
-		}
-	],
-	[
-		"packages/coding-agent/src/async/job-manager.ts :: AsyncJobManager.dispose :: this.#pendingRetainedCleanups",
-		{
-			"kind": "excluded",
-			"file": "packages/coding-agent/src/async/job-manager.ts",
-			"line": 1155,
-			"fingerprint": "600eb51e253dba69ce6ec3c0fbdcdf97edec21a3cc70db24c47f65b3e8173d8d",
-			"reason": "Wires, removes, or restores callback registrations. The callback body runs at a separate dispatch site."
+			"line": 904,
+			"fingerprint": "ccb43e07ff87709dbfcb1e66c4e97ae0e91c099c130ee63e1b80fe0cf2c4b54b",
+			"reason": "No registered subscriber delivery at this candidate. Operation inspected: 906: this.acknowledgeDeliveries([job.id])"
 		}
 	],
 	[
@@ -2605,13 +2585,23 @@
 		}
 	],
 	[
+		"packages/coding-agent/src/internal-urls/history-protocol.ts :: matchDiskTranscript :: owned",
+		{
+			"kind": "excluded",
+			"file": "packages/coding-agent/src/internal-urls/history-protocol.ts",
+			"line": 198,
+			"fingerprint": "aa02c3520b2037474b81ae337692710c827c3134c887e224b975b034f15b47e0",
+			"reason": "No registered subscriber delivery at this candidate. Operation inspected: 198: id.toLowerCase()"
+		}
+	],
+	[
 		"packages/coding-agent/src/internal-urls/history-protocol.ts :: HistoryProtocolHandler.#lookup :: visible",
 		{
 			"kind": "excluded",
 			"file": "packages/coding-agent/src/internal-urls/history-protocol.ts",
-			"line": 480,
-			"fingerprint": "440d77cbeb5c953977bb460f580cca2ad1373a8e8fbba07f89f79867a500e81b",
-			"reason": "No registered subscriber delivery at this candidate. Operation inspected: 481: candidate.id.toLowerCase()"
+			"line": 559,
+			"fingerprint": "d728518088cdf2ff008fb243c0be9d58e42e857005244cc3c3bd29e079e712d7",
+			"reason": "No registered subscriber delivery at this candidate. Operation inspected: 560: candidate.id.toLowerCase()"
 		}
 	],
 	[
