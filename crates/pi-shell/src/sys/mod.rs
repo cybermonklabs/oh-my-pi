@@ -90,14 +90,21 @@ pub const PATH_MAX: usize = 4096;
 /// and 33 out of a set it sets, so it would drop a block of them the thread
 /// had (one made with the system call). Async-signal-safe: a forked child
 /// calls it too.
+///
+/// # Errors
+///
+/// When the system refuses the call (a syscall filter may). The thread then
+/// keeps the mask it has, with the signals its caller blocked still
+/// blocked: the caller fails with the error, or, where it has no way to
+/// report it, records it ([`mask_not_restored`]).
 #[cfg(unix)]
-pub(crate) fn restore_mask(old: &libc::sigset_t) {
+pub(crate) fn restore_mask(old: &libc::sigset_t) -> std::io::Result<()> {
 	#[cfg(any(target_os = "linux", target_os = "android"))]
 	{
 		const _: () = assert!(size_of::<libc::sigset_t>() >= size_of::<u64>());
 		// SAFETY: `old` is an initialized set at least as large as the
 		// kernel's, which the kernel only reads; no old set is wanted.
-		unsafe {
+		let rc = unsafe {
 			libc::syscall(
 				libc::SYS_rt_sigprocmask,
 				libc::SIG_SETMASK,
@@ -106,11 +113,53 @@ pub(crate) fn restore_mask(old: &libc::sigset_t) {
 				size_of::<u64>(),
 			)
 		};
+		if rc == 0 {
+			Ok(())
+		} else {
+			Err(std::io::Error::last_os_error())
+		}
 	}
 	#[cfg(not(any(target_os = "linux", target_os = "android")))]
 	{
 		// SAFETY: `old` is the mask pthread_sigmask gave this thread.
-		unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, old, std::ptr::null_mut()) };
+		let rc = unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, old, std::ptr::null_mut()) };
+		if rc == 0 {
+			Ok(())
+		} else {
+			Err(std::io::Error::from_raw_os_error(rc))
+		}
+	}
+}
+
+/// The errno of a refused return of a thread's mask that its caller had no
+/// way to report ([`mask_not_restored`]); 0 for none.
+static UNREPORTED_MASK: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Record `err`, a refused return of the calling thread's mask that its
+/// caller has no way to report (the job control's terminal handovers, whose
+/// errors it ignores). That thread keeps signals blocked, so a trap of one
+/// may never run: the engine fails its next command with the error
+/// ([`take_unreported_mask`]). Process-wide, as the engine's work moves
+/// between threads.
+#[cfg(unix)]
+pub(crate) fn mask_not_restored(err: &std::io::Error) {
+	let errno = err
+		.raw_os_error()
+		.filter(|&e| e != 0)
+		.unwrap_or(libc::EPERM);
+	UNREPORTED_MASK.store(errno, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The refused return of a mask [`mask_not_restored`] recorded, once.
+pub(crate) fn take_unreported_mask() -> Option<std::io::Error> {
+	use std::sync::atomic::Ordering;
+	// Every command asks: a read, without a write, where nothing was refused.
+	if UNREPORTED_MASK.load(Ordering::Relaxed) == 0 {
+		return None;
+	}
+	match UNREPORTED_MASK.swap(0, Ordering::SeqCst) {
+		0 => None,
+		errno => Some(std::io::Error::from_raw_os_error(errno)),
 	}
 }
 

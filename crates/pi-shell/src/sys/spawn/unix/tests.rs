@@ -4267,6 +4267,154 @@ mod refused_calls {
 		);
 	}
 
+	/// A filter that refuses, with [`REFUSED`], a `SIG_SETMASK` with a set on
+	/// the stack `stack` made through libc's `syscall` from `caller`: the
+	/// return of a thread's mask (`crate::sys::restore_mask`, the vfork
+	/// module's `sigprocmask`). glibc's own mask calls (`pthread_sigmask`,
+	/// its return of the mask in `pthread_create`) make the system call
+	/// themselves, and run.
+	fn refuse_restore(stack: Range<u64>, caller: Range<u64>) -> Filter {
+		let restore =
+			[Cond::Is(0, libc::SIG_SETMASK as u32), Cond::In(1, stack), Cond::Caller(caller)];
+		Filter::default().refuse(libc::SYS_rt_sigprocmask, &restore, REFUSED)
+	}
+
+	/// The spawn of `/bin/sh -c :` by the bare `fork` of a spawn whose child
+	/// applies redirections itself; its exit status once it ran.
+	fn fork_spawn() -> io::Result<super::ExitStatus> {
+		let env = super::EnvView::default();
+		let a = super::sh(":");
+		let mut sp = super::spec(&a, &env, super::NEW);
+		sp.redirs = Some(super::ChildRedirs {
+			list:      vec![super::ChildRedir::Close { fd: 9 }],
+			exec_diag: super::BString::from("test: /bin/sh: "),
+		});
+		super::NativeSpawner::default()
+			.spawn(sp)
+			.map(|mut p| super::wait(&mut p))
+	}
+
+	/// The status and the standard error of `true 2> true.err`, run in a
+	/// shell in `dir` on the calling thread.
+	fn run_true(dir: &std::path::Path) -> (Option<i32>, String) {
+		let shell = crate::shell::Shell::new(None);
+		let run = super::run_in(dir, "true 2> true.err".to_owned());
+		let ran = super::one_thread()
+			.block_on(shell.run(run, None, crate::cancel::CancelToken::default()))
+			.expect("the run");
+		let stderr = std::fs::read_to_string(dir.join("true.err")).unwrap_or_default();
+		(ran.exit_code, stderr)
+	}
+
+	/// Failure mode: a spawn whose child applies its redirections (the bare
+	/// `fork`) cannot give the spawning thread its mask back after the fork
+	/// ([`refuse_restore`]), and succeeds anyway: the thread keeps every
+	/// signal blocked, and a trap of one never runs. The spawn fails with
+	/// the error, and leaves no child.
+	#[test]
+	fn a_refused_return_of_the_mask_after_a_fork_fails_the_spawn() {
+		if !alone("a_refused_return_of_the_mask_after_a_fork_fails_the_spawn") {
+			return;
+		}
+		let syscall = libc_syscall();
+		let spawned = under(false, |stack| refuse_restore(stack, syscall), fork_spawn);
+		assert_ne!(
+			spawned.mask & (1 << (libc::SIGTRAP - 1)),
+			0,
+			"UNKNOWN: the filter refused no return of the mask after the fork"
+		);
+		assert_eq!(
+			spawned
+				.result
+				.as_ref()
+				.err()
+				.and_then(io::Error::raw_os_error),
+			Some(REFUSED),
+			"the spawn, its return of the mask refused: {:?}",
+			spawned.result
+		);
+		assert_no_child();
+	}
+
+	/// Failure mode: a terminal handover (`crate::sys::tty::set_foreground`,
+	/// whose errors the job control ignores) cannot give the thread its mask
+	/// back ([`refuse_restore`]), and nothing reports it: the thread keeps
+	/// `SIGTTOU` blocked, and the next command runs as if a trap of it could
+	/// run (status 0, nothing on its standard error). The handover fails
+	/// with the error, and the shell's next command fails with it instead
+	/// of running: status 126, `signal mask not restored: Operation not
+	/// permitted` on its standard error.
+	#[test]
+	fn a_refused_return_of_the_mask_after_a_terminal_handover_fails_the_next_command() {
+		if !alone("a_refused_return_of_the_mask_after_a_terminal_handover_fails_the_next_command") {
+			return;
+		}
+		let dir = tempfile::tempdir().expect("the test's directory");
+		// Any descriptor serves as the terminal: its `tcsetpgrp` fails
+		// (`ENOTTY`), harmlessly, between the block and the return.
+		let null = std::fs::File::open("/dev/null").unwrap();
+		let syscall = libc_syscall();
+		let handed = under(
+			false,
+			|stack| refuse_restore(stack, syscall),
+			|| {
+				// SAFETY: getpgrp only reads this process's group.
+				let pgid = unsafe { libc::getpgrp() };
+				crate::sys::tty::set_foreground(std::os::fd::AsRawFd::as_raw_fd(&null), pgid)
+			},
+		);
+		assert_ne!(
+			handed.mask & (1 << (libc::SIGTTOU - 1)),
+			0,
+			"UNKNOWN: the filter refused no return of the mask after the handover"
+		);
+		let errno = handed
+			.result
+			.as_ref()
+			.err()
+			.and_then(io::Error::raw_os_error);
+		// The shell runs on this thread, which has no filter.
+		let (status, stderr) = run_true(dir.path());
+		assert_eq!(
+			(errno, status, stderr.ends_with("signal mask not restored: Operation not permitted\n")),
+			(Some(REFUSED), Some(126), true),
+			"the handover's errno, then the next command's status, and its standard error {stderr:?}"
+		);
+	}
+
+	/// Control for the two rows above: a filter of the same shape whose
+	/// calls must come from an address no code makes them from (the first
+	/// page) refuses nothing, so the spawn by `fork` runs (status 0), the
+	/// handover fails only as `tcsetpgrp` does on `/dev/null` (`ENOTTY`),
+	/// the thread gets its mask back, and the shell's next command runs
+	/// (status 0, nothing on its standard error).
+	#[test]
+	fn a_mask_filter_that_refuses_nothing_leaves_forks_handovers_and_commands_alone() {
+		if !alone("a_mask_filter_that_refuses_nothing_leaves_forks_handovers_and_commands_alone") {
+			return;
+		}
+		let dir = tempfile::tempdir().expect("the test's directory");
+		let null = std::fs::File::open("/dev/null").unwrap();
+		let ran = under(
+			false,
+			|stack| refuse_restore(stack, 0..4096),
+			|| {
+				let spawned = fork_spawn().map_err(|e| e.raw_os_error());
+				// SAFETY: getpgrp only reads this process's group.
+				let pgid = unsafe { libc::getpgrp() };
+				let fd = std::os::fd::AsRawFd::as_raw_fd(&null);
+				let handed = crate::sys::tty::set_foreground(fd, pgid).map_err(|e| e.raw_os_error());
+				(spawned, handed)
+			},
+		);
+		let (status, stderr) = run_true(dir.path());
+		assert_eq!(
+			(ran.result, ran.mask, status, stderr.as_str()),
+			((Ok(super::ExitStatus::Exited(0)), Err(Some(libc::ENOTTY))), THREAD_MASK, Some(0), ""),
+			"the spawn and the handover, the thread's mask, then the next command"
+		);
+	}
+
 	/// Failure mode: the program starts without a limit its child could not
 	/// set, or the child sets it through musl's `setrlimit`, which answers
 	/// `prlimit64`'s `ENOSYS` with `__synccall`: the threads' lock, taken in

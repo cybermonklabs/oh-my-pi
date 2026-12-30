@@ -2645,6 +2645,18 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 	let argv0 = |vp: &mut Vproc| st(vp).argv[0].clone();
 	let jobspec = st(vp).exec_as.is_none() && st(vp).argv[0].starts_with(b"%");
 	stage_command_runs(vp, matches!(target, Target::Intrinsic(IntrinsicId::Jobs)));
+	// A thread of the shell could not get its signal mask back, where
+	// nothing could report it (`crate::sys::mask_not_restored`): signals
+	// stay blocked there, so this command fails with the error instead of
+	// running as if a trap of one could run.
+	if let Some(err) = crate::sys::take_unreported_mask() {
+		k.diag(cx, vp, line, Diag::MaskNotRestored { err });
+		let s = st(vp);
+		s.status = 126;
+		s.stage = Stage::Output;
+		exec_failed(k, cx, vp);
+		return None;
+	}
 	// A job that settles here with no program takes the signals `kill` held
 	// for it before its command runs; the op runs again then.
 	if !k.bangs.is_empty() {

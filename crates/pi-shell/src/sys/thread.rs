@@ -55,7 +55,9 @@ where
 			libc::pthread_sigmask(libc::SIG_BLOCK, &raw const blocked, &raw mut old);
 		}
 		let spawned = builder.spawn(f);
-		crate::sys::restore_mask(&old);
+		if let Err(refused) = crate::sys::restore_mask(&old) {
+			crate::sys::mask_not_restored(&refused);
+		}
 		spawned
 	}
 	#[cfg(not(unix))]

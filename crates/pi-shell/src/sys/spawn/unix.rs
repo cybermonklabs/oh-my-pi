@@ -628,8 +628,10 @@ fn job_terminal(place: Place, pgroup: PgroupSpec) -> io::Result<Option<RawFd>> {
 /// by now (the shell after its job took the terminal). The mask goes back
 /// through `crate::sys::restore_mask`, which keeps a block of glibc's
 /// signals 32 and 33. Async-signal-safe: the forked child calls it before
-/// it execs.
-fn attach_tty(tty: RawFd, pgid: i32) {
+/// it execs. A failed `tcsetpgrp` is not an error (the child may have
+/// taken the terminal first); a refused block (nothing is done) or a
+/// refused return of the mask (the thread keeps `SIGTTOU` blocked) is.
+fn attach_tty(tty: RawFd, pgid: i32) -> io::Result<()> {
 	// SAFETY: sigset_t is plain data; the calls only read and write the sets
 	// passed, and tcsetpgrp takes no pointers.
 	unsafe {
@@ -637,9 +639,12 @@ fn attach_tty(tty: RawFd, pgid: i32) {
 		let mut old = std::mem::zeroed::<libc::sigset_t>();
 		libc::sigemptyset(&raw mut ttou);
 		libc::sigaddset(&raw mut ttou, libc::SIGTTOU);
-		libc::pthread_sigmask(libc::SIG_BLOCK, &raw const ttou, &raw mut old);
+		let blocked = libc::pthread_sigmask(libc::SIG_BLOCK, &raw const ttou, &raw mut old);
+		if blocked != 0 {
+			return Err(io::Error::from_raw_os_error(blocked));
+		}
 		libc::tcsetpgrp(tty, pgid);
-		crate::sys::restore_mask(&old);
+		crate::sys::restore_mask(&old)
 	}
 }
 
@@ -1014,8 +1019,13 @@ fn started(
 		let want = if pgid == 0 { pid } else { pgid };
 		// SAFETY: plain syscall without pointer arguments.
 		unsafe { libc::setpgid(pid, want) };
-		if let Some(tty) = tty {
-			attach_tty(tty, want);
+		if let Some(tty) = tty
+			&& let Err(e) = attach_tty(tty, want)
+		{
+			// A refused block or return of this thread's mask fails the
+			// start: the child goes (unreaped, so the pid is still ours).
+			kill_and_reap(pid);
+			return Err(e);
 		}
 	}
 	let scope = Scope::of(place, pid);
@@ -1402,7 +1412,7 @@ fn fork_exec(prog: &Program<'_>, fds: &[(i32, Source)], place: Place) -> io::Res
 			// std placed the child in its group already; it takes the
 			// terminal while it still has the shell's dispositions.
 			if let Some(tty) = tty {
-				attach_tty(tty, libc::getpgrp());
+				attach_tty(tty, libc::getpgrp())?;
 			}
 			libc::umask(mask);
 			for &(target, src) in &extra {
@@ -1843,22 +1853,32 @@ fn fork_redirs(
 	// pending until the child's dispositions are the program's.
 	// SAFETY: sigset_t is plain data; the calls only read and write the
 	// sets passed.
-	let old = unsafe {
+	let (old, blocked) = unsafe {
 		let mut all = std::mem::zeroed::<libc::sigset_t>();
 		let mut old = std::mem::zeroed::<libc::sigset_t>();
 		libc::sigfillset(&raw mut all);
-		libc::pthread_sigmask(libc::SIG_BLOCK, &raw const all, &raw mut old);
-		old
+		let blocked = libc::pthread_sigmask(libc::SIG_BLOCK, &raw const all, &raw mut old);
+		(old, blocked)
 	};
+	// Refused: no fork with the signals open.
+	if blocked != 0 {
+		return Err(io::Error::from_raw_os_error(blocked));
+	}
 	// SAFETY: the child calls only async-signal-safe functions on data
 	// prepared above, without allocating, and ends in `execve` or `_exit`.
 	let pid = unsafe { libc::fork() };
 	// Read before the restore, which sets `errno` where it fails.
 	let forked = (pid < 0).then(io::Error::last_os_error);
-	if pid != 0 {
+	if pid != 0
+		&& let Err(refused) = crate::sys::restore_mask(&old)
+	{
 		// Restores the mask saved above, a block of glibc's signals 32 and
-		// 33 included (`restore_mask`).
-		crate::sys::restore_mask(&old);
+		// 33 included. Refused: this thread keeps every signal blocked, so
+		// the spawn fails with that error, and the child goes.
+		if pid > 0 {
+			kill_and_reap(pid);
+		}
+		return Err(refused);
 	}
 	if let Some(err) = forked {
 		return Err(err);
@@ -1879,8 +1899,10 @@ fn fork_redirs(
 					if libc::setpgid(0, pgid) < 0 && pgid != 0 {
 						libc::setpgid(0, 0);
 					}
-					if let Some(tty) = prog.tty {
-						attach_tty(tty, libc::getpgrp());
+					if let Some(tty) = prog.tty
+						&& let Err(e) = attach_tty(tty, libc::getpgrp())
+					{
+						child_fail(&exec_diag, e.raw_os_error().unwrap_or(libc::EPERM), 126, texts);
 					}
 				},
 				Place::Inherit => {},
@@ -1919,8 +1941,11 @@ fn fork_redirs(
 			))]
 			internal::apply(glibc_ignored);
 			// Only now may pending signals arrive: they act as on the program.
+			// Refused, the program would start with every signal blocked.
 			let empty = std::mem::zeroed::<libc::sigset_t>();
-			libc::sigprocmask(libc::SIG_SETMASK, &raw const empty, std::ptr::null_mut());
+			if libc::sigprocmask(libc::SIG_SETMASK, &raw const empty, std::ptr::null_mut()) != 0 {
+				child_fail(&exec_diag, errno(), 126, texts);
+			}
 			for (res, lim) in &limits {
 				if libc::setrlimit(*res, lim) != 0 {
 					child_fail(&exec_diag, errno(), 126, texts);
@@ -2668,6 +2693,13 @@ fn reap(pid: i32) {
 	while unsafe { libc::waitpid(pid, &raw mut st, 0) } < 0
 		&& io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
 	{}
+}
+
+/// KILL `pid`, our unreaped child whose start failed, and reap it.
+fn kill_and_reap(pid: i32) {
+	// SAFETY: plain syscall; `pid` is our unreaped child, so not recycled.
+	unsafe { libc::kill(pid, libc::SIGKILL) };
+	reap(pid);
 }
 
 /// A spawned external. Its process is never reaped while this exists, so
