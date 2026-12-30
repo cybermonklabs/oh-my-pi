@@ -29,10 +29,12 @@
  * reads them back into the cold store's cache of the records it read last.
  *
  * A request's own copies of those messages are not values the live context keeps: every message reaches an
- * api as a copy built new from its role's provider fields (`toProviderContext`), and a turn with a tool call
- * as fragments of its own, each made for the one request. They are read apart from the holders above, by
- * identity, because a holder that keeps one after its request may discard the body first, leaving the message
- * itself as all there is to see.
+ * api as a copy built new from its role's provider fields (`toProviderContext`), its content and blocks built
+ * new too, and a turn with a tool call as fragments of its own, each made for the one request. They are read
+ * apart from the holders above, by identity, because a holder that keeps one after its request may discard the
+ * body first, leaving the message itself as all there is to see. So each is followed whether or not it carries
+ * a body's marker, and judged by the turn it belongs to: the warm-up turn and its answer carry none. Both copies
+ * are followed: the one `stream` hands the provider route, and the one the mock projects from it and reads.
  *
  * Compiled code is counted in the heap and can keep objects alive, so the probe runs with the JIT off and has
  * the engine drop the code of functions that stopped running at the next collection.
@@ -53,6 +55,9 @@ interface ProbeResult {
 	dateCwdKeysSeenBefore: number;
 	keysUnseenBefore: string[];
 	requestCopiesObserved: number;
+	unmarkedRequestCopiesObserved: number;
+	sentRequestCopiesObserved: number;
+	warmUpRequestCopyObserved: boolean;
 	reachableAtCompaction: string[];
 	requestCopiesAtCompaction: string[];
 	agentMessagesAtCompaction: string[];
@@ -104,6 +109,9 @@ function isProbeResult(value: unknown): value is ProbeResult {
 		typeof fields.persistedKeysSeenBefore === "number" &&
 		typeof fields.dateCwdKeysSeenBefore === "number" &&
 		typeof fields.requestCopiesObserved === "number" &&
+		typeof fields.unmarkedRequestCopiesObserved === "number" &&
+		typeof fields.sentRequestCopiesObserved === "number" &&
+		typeof fields.warmUpRequestCopyObserved === "boolean" &&
 		typeof fields.dateCwdInjectionAfterNextRequest === "boolean" &&
 		typeof fields.dateCwdInjectionAtCompaction === "boolean" &&
 		typeof fields.tokenizerChecked === "number" &&
@@ -166,9 +174,14 @@ function probeOnce(): Promise<{ output: string; result: ProbeResult }> {
 		}
 		// No message of the last request is a value a holder of the session keeps: the provider boundary builds
 		// each one new (`toProviderContext`), so the request's messages are all its own copies, which the
-		// readings follow by identity (`requestCopiesObserved` below).
+		// readings follow by identity (`requestCopiesObserved` below): the route's (`sent`) and the mock's. They
+		// follow a copy with no marker as one with a marker: the warm-up turn's, whose user message and answer
+		// carry no body.
 		expect(result.observed["last request message"] ?? 0, output).toBe(0);
 		expect(result.requestCopiesObserved, output).toBeGreaterThan(0);
+		expect(result.unmarkedRequestCopiesObserved, output).toBeGreaterThan(0);
+		expect(result.sentRequestCopiesObserved, output).toBeGreaterThan(0);
+		expect(result.warmUpRequestCopyObserved, output).toBe(true);
 		expect(result.unheldBefore, output).toEqual([]);
 		expect(result.persistedKeyTargets, output).toBeGreaterThan(0);
 		expect(result.dateCwdKeyTargets, output).toBeGreaterThan(0);

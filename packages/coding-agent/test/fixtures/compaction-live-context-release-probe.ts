@@ -5,8 +5,9 @@
  * and runs one more turn. Before the compaction it takes weak references to what the live context holds for
  * each of those messages: the bodies, the Agent's own message objects, the fragments `convertToLlm` keeps,
  * the steering wrappers `wrapSteeringForModel` keeps, the `convertToLlm` output it keeps for the messages
- * array, the append-only log's entries and the messages of the last request, and the copy of the first turn
- * the date/cwd reminder injector sent. It reads twice: right after `session.compact()` returns, before any
+ * array, the append-only log's entries, the messages of the last request (both the copies `stream` hands the
+ * provider route and the mock's own copies of them), and the copy of the first turn the date/cwd reminder
+ * injector sent. It reads twice: right after `session.compact()` returns, before any
  * further request, and after the next request. Two holders key every message by a short string: the
  * session's persisted-message index and the date/cwd reminder injector; the probe reads which of their keys
  * for the messages' assistant turns and tool results the heap holds before the compaction and at each
@@ -24,8 +25,9 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import type { Api, Context, Message, Model } from "@oh-my-pi/pi-ai";
-import { type MockResponse, MockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import type { Api, Context, Message, Model, ProviderContext } from "@oh-my-pi/pi-ai";
+import { getCustomApi, registerCustomApi } from "@oh-my-pi/pi-ai/api-registry";
+import { MOCK_API, type MockResponse, MockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -169,7 +171,31 @@ DateCwdReminderInjector.prototype.transform = function (
 	return transformed;
 };
 
-registerMockApi("test/compaction-live-context-release-probe");
+const PROBE_API_SOURCE = "test/compaction-live-context-release-probe";
+/**
+ * The copies of each request's messages that `stream` and `streamSimple` hand the registered route (`sent`, which
+ * `toProviderContext` builds new for the request), keyed by the context the mock records for that request. The
+ * registered route projects them again before the mock reads them (`providerRequestContext`), so the mock's record
+ * holds copies of its own: a holder on the way to the route that keeps `sent` past the request keeps none of the
+ * mock's, and only these show it. Recorded as the request is made, while each still has its body, by weak
+ * reference only.
+ */
+const sentCopiesOf = new WeakMap<object, RequestCopy[]>();
+registerMockApi(PROBE_API_SOURCE);
+const mockRoute = getCustomApi(MOCK_API);
+if (!mockRoute) throw new Error("registerMockApi registered no route");
+registerCustomApi(
+	MOCK_API,
+	(model, context, options) => {
+		const copies = sentCopies(context);
+		const calls = mock.calls.length;
+		const stream = mockRoute.streamSimple(model, context, options);
+		const call = mock.calls.length > calls ? mock.calls.at(-1) : undefined;
+		if (call) sentCopiesOf.set(call.context, copies);
+		return stream;
+	},
+	PROBE_API_SOURCE,
+);
 const authStorage = createInMemoryAuthStorage();
 authStorage.keys.setRuntime("mock", "test-key");
 const modelRegistry = new MockFirstModelRegistry(authStorage);
@@ -229,21 +255,84 @@ interface Observed {
 
 const observed: Observed[] = [];
 /**
- * The messages of the last request no holder of the session keeps: the copy built new from its role's provider
- * fields that every message reaches an api as (`toProviderContext`), and the fragments a turn with a tool call
- * reaches it as (`convertToLlm`). Each is made for the one request, so none is held when the request is over and
- * none is a value the precondition reads; a holder that keeps one past the cut keeps that message itself, with or
- * without the body it was sent with, which the readings of {@link copiesHeld} find by identity.
+ * The objects of the last request no holder of the session keeps: each message built new from its role's
+ * provider fields that every message reaches an api as (`toProviderContext`), its content array and its blocks,
+ * and the fragments a turn with a tool call reaches it as (`convertToLlm`). The route gets one such copy
+ * (`sent`, from `stream` or `streamSimple`) and the mock reads a second it projects from that one; both are
+ * followed. Each is made for the one request, so none is held when the request is over and none is a value the
+ * precondition reads; a holder that keeps one past the cut keeps that message itself, with or without the body
+ * it was sent with, which the readings of {@link copiesHeld} find by identity. Each is followed whether or not it
+ * carries a marker: a message with no body (the warm-up turn and its answer) and one whose body a holder removed
+ * are still that turn's, so each copy is named by its marker when it has one and by its provider turn
+ * otherwise, and a reading judges it by its turn.
  */
-const requestCopies: Observed[] = [];
+const requestCopies: RequestCopy[] = [];
+
+interface RequestCopy {
+	/**
+	 * `sent ` for the route's copy, then the copy's marker when it carries one, else its provider turn in the
+	 * probe's own format; then its part.
+	 */
+	label: string;
+	marker: string | undefined;
+	/** The provider turn of the message the copy belongs to ({@link turnId}), as the cut's turns are read. */
+	turn: string | undefined;
+	/** Whether the copy belongs to the warm-up turn's user message, which carries no marker. */
+	warmUp: boolean;
+	/** Whether the copy is the message itself rather than its content array or a block of it. */
+	message: boolean;
+	/** Whether the copy is the one `stream` or `streamSimple` handed the route, rather than the mock's. */
+	sent: boolean;
+	ref: WeakRef<object>;
+}
 
 function observe(holder: string, value: object, marker = markerOf(value)): void {
 	if (marker) observed.push({ holder, marker, ref: new WeakRef(value) });
 }
 
-function observeRequestCopy(value: object): void {
-	const marker = markerOf(value);
-	if (marker) requestCopies.push({ holder: "request copy", marker, ref: new WeakRef(value) });
+/**
+ * Follows a request's copy of `message` and the content array and blocks built with it into `into`, by identity:
+ * with no marker as with one. A turn the injector does not key (a reminder control, its own) has no turn, and only
+ * its marker can place it before the cut.
+ */
+function observeRequestCopy(
+	into: RequestCopy[],
+	message: Context["messages"][number],
+	turn: ProviderTurn | undefined,
+	sent: boolean,
+): void {
+	const marker = markerOf(message);
+	const id = turn ? turnId(turn) : undefined;
+	const named = marker ?? (turn ? `unmarked ${id}#${turn.ordinal}` : "unmarked reminder control");
+	const label = sent ? `sent ${named}` : named;
+	const warmUp = message.role === "user" && textOf(message).includes(WARM_UP);
+	const follow = (value: object, part: string | undefined): void => {
+		into.push({
+			label: part ? `${label} ${part}` : label,
+			marker,
+			turn: id,
+			warmUp,
+			message: part === undefined,
+			sent,
+			ref: new WeakRef(value),
+		});
+	};
+	follow(message, undefined);
+	if (!Array.isArray(message.content)) return;
+	follow(message.content, "content");
+	message.content.forEach((block: unknown, index: number) => {
+		if (typeof block === "object" && block !== null) follow(block, `block ${index}`);
+	});
+}
+
+/** The copies of the messages of `context`, as the route got it, each with its provider turn. */
+function sentCopies(context: ProviderContext): RequestCopy[] {
+	// Read only: a provider message has the fields of its role's message that the probe reads.
+	const messages = context.messages as unknown as readonly Message[];
+	const turnOf = new Map<object, ProviderTurn>(providerTurnsOf(messages).map(({ message, turn }) => [message, turn]));
+	const copies: RequestCopy[] = [];
+	for (const message of messages) observeRequestCopy(copies, message, turnOf.get(message), true);
+	return copies;
 }
 
 /** A turn of a provider request as the date/cwd reminder injector keys it (`#keysOf` in date-cwd-reminder.ts). */
@@ -256,19 +345,19 @@ interface ProviderTurn {
 }
 
 /**
- * The turns of `messages` the injector keys (the reminder controls are its own). Counted under strings of the
- * probe's own format: the probe keeps no string equal to a key it looks for in the heap.
+ * The turns of `messages` the injector keys (the reminder controls are its own), each with its message. Counted
+ * under strings of the probe's own format: the probe keeps no string equal to a key it looks for in the heap.
  */
-function providerTurns(messages: readonly Message[]): ProviderTurn[] {
+function providerTurnsOf(messages: readonly Message[]): Array<{ message: Message; turn: ProviderTurn }> {
 	const counts = new Map<string, number>();
-	const turns: ProviderTurn[] = [];
+	const turns: Array<{ message: Message; turn: ProviderTurn }> = [];
 	for (const message of messages) {
 		if (isDateCwdReminderControl(message)) continue;
 		const attribution = message.role === "user" || message.role === "developer" ? message.attribution : undefined;
 		const id = turnId({ role: message.role, timestamp: message.timestamp, attribution });
 		const ordinal = counts.get(id) ?? 0;
 		counts.set(id, ordinal + 1);
-		turns.push({ role: message.role, timestamp: message.timestamp, attribution, ordinal });
+		turns.push({ message, turn: { role: message.role, timestamp: message.timestamp, attribution, ordinal } });
 	}
 	return turns;
 }
@@ -383,8 +472,11 @@ function observeLiveContext(): void {
 		sessionHeld.add(fragment);
 		if (!entryMessages.has(fragment)) observe("append-only log entry", fragment);
 	}
-	const lastRequest = mock.calls.at(-1)?.context.messages ?? [];
-	lastRequestTurns = providerTurns(lastRequest);
+	const lastCall = mock.calls.at(-1);
+	const lastRequest = lastCall?.context.messages ?? [];
+	const lastRequestOfTurns = providerTurnsOf(lastRequest);
+	lastRequestTurns = lastRequestOfTurns.map(({ turn }) => turn);
+	const turnOf = new Map<object, ProviderTurn>(lastRequestOfTurns.map(({ message, turn }) => [message, turn]));
 	// Once its request is done, only the injector keeps this copy: the request had a copy of it of its own.
 	const injected = injectorFirstTurn?.deref();
 	if (injected && !entryMessages.has(injected)) {
@@ -396,23 +488,37 @@ function observeLiveContext(): void {
 	// built new from its role's provider fields (`toProviderContext`), and a turn with a tool call as fragments of
 	// its own (`convertToLlm`); both are made for the one request and kept by nothing once it is over. What such a
 	// copy keeps alive while it lives is the body it shares, which the `body` holder observes; the copy itself is
-	// observed apart, as a holder of it past the cut keeps that message whether or not it still has the body.
+	// observed apart, with or without a marker, as a holder of it past the cut keeps that message whether or not it
+	// still has the body.
 	for (const fragment of lastRequest) {
 		if (entryMessages.has(fragment)) continue;
 		if (sessionHeld.has(fragment)) observe("last request message", fragment);
-		else observeRequestCopy(fragment);
+		else observeRequestCopy(requestCopies, fragment, turnOf.get(fragment), false);
+	}
+	// The copies the route got for the same request (`sent`), followed as it was made, are read as the mock's are.
+	for (const copy of (lastCall && sentCopiesOf.get(lastCall.context)) ?? []) {
+		const message = copy.message ? copy.ref.deref() : undefined;
+		if (message && entryMessages.has(message)) continue;
+		if (message && sessionHeld.has(message)) observe("last request message", message, copy.marker);
+		else requestCopies.push(copy);
 	}
 	// The mock's own record of the requests is the probe's, not the session's.
 	mock.reset();
 }
 
+/** Whether `copy` is of a message before the cut: by its marker when it carries one, else by its provider turn. */
+function isCutCopy(copy: RequestCopy, markers: ReadonlySet<string>, turns: ReadonlySet<string>): boolean {
+	return (copy.marker !== undefined && markers.has(copy.marker)) || (copy.turn !== undefined && turns.has(copy.turn));
+}
+
 /**
- * The marker of each message of the last request, copied for it alone, that something still keeps: by its
- * identity, so a holder that keeps the message and discards its body is one of these and holds no body.
+ * The label of each object of the last request, built for it alone, of a message before the cut that something
+ * still keeps: by its identity, so a holder that keeps the message and discards its body is one of these and holds
+ * no body, and a message that never carried a marker is read as one that did.
  */
-function copiesHeld(markers: ReadonlySet<string>): string[] {
-	const held = requestCopies.filter(({ marker, ref }) => markers.has(marker) && ref.deref() !== undefined);
-	return [...new Set(held.map(({ marker }) => marker))].sort();
+function copiesHeld(markers: ReadonlySet<string>, turns: ReadonlySet<string>): string[] {
+	const held = requestCopies.filter(copy => isCutCopy(copy, markers, turns) && copy.ref.deref() !== undefined);
+	return [...new Set(held.map(({ label }) => label))].sort();
 }
 
 /** `holder marker` of each observed value whose marker is in `markers` and is still reachable. */
@@ -515,20 +621,24 @@ const kept = markersIn(
 const preCut = new Set([...everyMarker].filter(marker => !kept.has(marker)));
 // The turns of the last request before the compaction that the compacted history no longer holds.
 const liveTurns = new Set(
-	providerTurns(convertMessagesForContextView(session.agent.state.messages).map(({ message }) => message)).map(turnId),
+	providerTurnsOf(convertMessagesForContextView(session.agent.state.messages).map(({ message }) => message)).map(
+		({ turn }) => turnId(turn),
+	),
 );
 const preCutTurns = lastRequestTurns.filter(turn => !liveTurns.has(turnId(turn)));
+// The same turns, as a request copy names the turn it belongs to.
+const preCutTurnIds = new Set(preCutTurns.map(turnId));
 
 // Every value of a message before the cut released: the live ones, the copies a request was sent as, and the
 // reminder's injection.
 const released = (): boolean =>
-	reachable(preCut).length === 0 && copiesHeld(preCut).length === 0 && !injectionReachable();
+	reachable(preCut).length === 0 && copiesHeld(preCut, preCutTurnIds).length === 0 && !injectionReachable();
 
 // At the compaction itself, before any further request: an idle session after `/compact` may send none for a
 // long time.
 await collect(released);
 const reachableAtCompaction = reachable(preCut);
-const requestCopiesAtCompaction = copiesHeld(preCut);
+const requestCopiesAtCompaction = copiesHeld(preCut, preCutTurnIds);
 const dateCwdInjectionAtCompaction = injectionReachable();
 const agentMessagesAtCompaction = [...markersIn(JSON.stringify(session.agent.state.messages))]
 	.filter(marker => preCut.has(marker))
@@ -551,7 +661,7 @@ await session.waitForIdle();
 mock.reset();
 await collect(released);
 const reachableAfterNextRequest = reachable(preCut);
-const requestCopiesAfterNextRequest = copiesHeld(preCut);
+const requestCopiesAfterNextRequest = copiesHeld(preCut, preCutTurnIds);
 const dateCwdInjectionAfterNextRequest = injectionReachable();
 const afterNextRequest = readHeap(preCut, () => heldKeyTargets(preCutIds, preCutTurns));
 const heapStringsAfterNextRequest = afterNextRequest.markers;
@@ -580,6 +690,9 @@ const transcriptMissing = [...preCut].filter(marker => !transcript.includes(`[[$
 // is one that reading cannot call unheld. Every reading still looks for them all.
 const preCutKeys = heldKeyLabels(preCutIds, preCutTurns);
 const keysUnseenBefore = preCutKeys.filter(label => !keysHeldBefore.has(label)).sort();
+// The request's own copies of the messages before the cut that the readings followed, marked or not, the
+// route's and the mock's.
+const cutRequestMessages = requestCopies.filter(copy => copy.message && isCutCopy(copy, preCut, preCutTurnIds));
 
 liveSession = undefined;
 await session.dispose();
@@ -600,7 +713,10 @@ process.stdout.write(
 		persistedKeysSeenBefore: seenOf(preCutKeys, PERSISTED_INDEX, keysHeldBefore),
 		dateCwdKeysSeenBefore: seenOf(preCutKeys, DATE_CWD_REMINDER, keysHeldBefore),
 		keysUnseenBefore,
-		requestCopiesObserved: requestCopies.filter(({ marker }) => preCut.has(marker)).length,
+		requestCopiesObserved: cutRequestMessages.length,
+		unmarkedRequestCopiesObserved: cutRequestMessages.filter(({ marker }) => marker === undefined).length,
+		sentRequestCopiesObserved: cutRequestMessages.filter(({ sent }) => sent).length,
+		warmUpRequestCopyObserved: cutRequestMessages.some(({ warmUp }) => warmUp),
 		reachableAtCompaction,
 		requestCopiesAtCompaction,
 		agentMessagesAtCompaction,
