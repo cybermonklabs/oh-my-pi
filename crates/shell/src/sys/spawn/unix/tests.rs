@@ -689,8 +689,6 @@ fn check_tool_nice(
 		let runs = || std::fs::read_link(format!("/proc/{program}/exe")).unwrap();
 		// The helper reports once the exec closed its pipe, which the kernel
 		// does after the process has the new program: no lag is allowed here.
-		// A helper that died before its report (a zombie here) ends the wait
-		// for it early too.
 		assert!(
 			!measured || image == sh,
 			"when the exec of {program} was reported it ran {image:?}, not {sh:?}; now {:?}, {:?}; \
