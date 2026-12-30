@@ -97,6 +97,8 @@ type PositionName =
 	| "requestCapture"
 	| "requestControlTools"
 	| "requestControlEffort"
+	| "responsesEffortControls"
+	| "responsesEffortAnchor"
 	| "toolResultMetadata"
 	| "screenshot"
 	| "videoReadOutput"
@@ -350,6 +352,7 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 						retryRecovery: "retryRecovery",
 						requestControls: "requestControls",
 						requestCapture: "requestCapture",
+						responsesEffortControls: "responsesEffortControls",
 					},
 					elements: { inputTransformations: "inputTransformation" },
 				},
@@ -394,6 +397,14 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 	requestControlTools: { stringArrays: ["declared", "deferred", "active"] },
 	/** KR4. */
 	requestControlEffort: { strings: ["topLevel", "tail"] },
+	/** KR4: an assistant message's `responsesEffortControls`. */
+	responsesEffortControls: {
+		strings: ["baseEffort", "currentEffort"],
+		objects: { baseAnchor: "responsesEffortAnchor" },
+		elements: { transitions: "responsesEffortAnchor" },
+	},
+	/** KR4: its `baseAnchor` and each of its `transitions`. */
+	responsesEffortAnchor: { strings: ["anchor", "effort"] },
 	/** KR4: a tool result's `providerMetadata`. */
 	toolResultMetadata: {
 		strings: ["type"],
