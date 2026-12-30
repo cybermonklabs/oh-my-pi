@@ -12,6 +12,7 @@
 - `addModelCallGuard({ refuse }, scope?)` registers a check that `stream`, `streamSimple` (so `complete` and `completeSimple` too) and native judges of a catalog model ask before they build a request. A held call sends nothing and ends with an error reply marked `heldByModelCallGuard`, or throws `ModelCallRefusedError`; it is not retried and does not count as a failure of the provider. `runInModelCallScope(scope, fn)` keeps a guard with a scope to that scope's calls, and `StreamOptions.routeChosen` passes a call whose model a router chose.
 - `StreamOptions.retryRateLimits: false` hands an HTTP 429 back after one request, with its retry hint in the error, for a caller that can send the request to another model. Anthropic Messages, OpenAI chat completions, OpenAI Responses, Azure OpenAI Responses and GitLab Duo's routes to them repeat it otherwise, up to 10 times on Anthropic Messages. `retryTransientCompletion` and `AuthGatewayRouter.route` take the same option, and `supportsRateLimitRetryControl(model)` tells whether a model's provider reads it.
 - `gatewayChatAdmission` and `gatewayCanServe` tell what the auth gateway's chat route would do with a request before it sends anything.
+- `isCreditBalanceTooLow(message)` recognizes Anthropic's rejection for an empty prepaid balance, and `calculateCreditBalanceBackoffMs` gives the wait before the request is worth repeating.
 
 ### Fixed
 

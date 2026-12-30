@@ -22,7 +22,13 @@ import type {
 	ToolChoice,
 	AnthropicFallbackCreditHandle,
 } from "@oh-my-pi/pi-ai";
-import { calculateRateLimitBackoffMs, isBillingCapUsageLimit, parseRateLimitReason } from "@oh-my-pi/pi-ai";
+import {
+	calculateCreditBalanceBackoffMs,
+	calculateRateLimitBackoffMs,
+	isBillingCapUsageLimit,
+	isCreditBalanceTooLow,
+	parseRateLimitReason,
+} from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { shouldDropTruncatedThinkingOnlyAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
@@ -4530,9 +4536,14 @@ export class TurnRecovery {
 		// by the stated wait so an unrelated large backoff cannot sneak
 		// through.
 		const maxDelayMs = retrySettings.maxDelayMs;
-		// An out-of-credit account has no reset to wait for. Even when the
+		// An empty Anthropic balance is asked again on its own short wait, not after the quota heuristic's.
+		const emptyBalance = !staleUsageLimit && isCreditBalanceTooLow(errorMessage);
+		if (emptyBalance && !switchedCredential) {
+			delayMs = calculateCreditBalanceBackoffMs(parsedRetryAfterMs, maxDelayMs);
+		}
+		// Any other out-of-credit account has no reset to wait for. Even when the
 		// 30-minute quota heuristic fits the cap, only a fallback can recover it.
-		const billingCap = !staleUsageLimit && isBillingCapUsageLimit(message.errorStatus, errorMessage);
+		const billingCap = !staleUsageLimit && !emptyBalance && isBillingCapUsageLimit(message.errorStatus, errorMessage);
 		const exceedsDelayCap = (waitMs: number): boolean => {
 			const waitForUsageReset =
 				retrySettings.waitForUsageReset === true &&
@@ -4637,7 +4648,7 @@ export class TurnRecovery {
 					!staleUsageLimit &&
 					!thinkingLoop &&
 					!sameModelSteerReplay &&
-					(!waitForSiblingCredential || billingCap) &&
+					(!waitForSiblingCredential || billingCap || emptyBalance) &&
 					!refusalWalkRepeats &&
 					!(rateLimited && this.#staysOnRateLimit(preserveFailedTurn ? undefined : message)) &&
 					!connectionHold) ||

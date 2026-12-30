@@ -187,6 +187,8 @@ If the delay exceeds `retry.maxDelayMs` and no switch succeeds, retry normally f
 
 Usage-limit waits run to a wall-clock deadline, so time the machine spends asleep counts toward the reset; ordinary backoff stays monotonic. They end early when an account signed in during the wait, in this or another omp process, can serve the request.
 
+An empty Anthropic prepaid balance (`Your credit balance is too low`) goes to another account or a fallback at once. Without either, the same request is repeated after 30 to 37.5 seconds, or after a longer wait the provider names, within `retry.maxRetries`: with the default of 10 retries at least five minutes, in which a top-up or an automatic reload lets the turn go on. Other spent balances and spend caps end the turn, since waiting does not lift them.
+
 A provider repeats a refused request itself before its error reaches this policy: up to 10 times on Anthropic Messages and 5 on the OpenAI APIs, each after the wait it was told. A rate limit (HTTP 429) is not repeated there while another route could take the turn: every request asks the router first, and with an answer the 429 comes back after one request and the turn goes to that route. The repeats stay on when no route can take it, `retry.fallbackOn` is `usage-limit`, the context is past `retry.rateLimitFallbackMaxContextTokens`, or the turn would be retried on its model anyway because of signed thinking. Auto-compaction, advisors, titles and `omp auth-gateway stdio` do the same with their own next model.
 
 ## Abort mechanics

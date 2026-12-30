@@ -63,6 +63,9 @@ const DAY = 24 * 3_600_000;
 const RATE_LIMIT_ERROR =
 	'429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account\'s rate limit. Please try again later."}}';
 const QUOTA_ERROR = "429 quota exceeded for this account";
+const NO_CREDIT_SENTENCE =
+	"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.";
+const NO_CREDIT = `400 {"type":"error","error":{"type":"invalid_request_error","message":"${NO_CREDIT_SENTENCE}"},"request_id":"req_1"}`;
 const CODEX_BODY_READ_ERROR =
 	"Anthropic stream error (api_error): Transport error reading Codex response body: error decoding response body";
 const CYBER_POLICY_ERROR =
@@ -1325,10 +1328,8 @@ describe("AgentSession retry delay cap", () => {
 		});
 	});
 
-	it.each(["sibling", "fallback", "exhausted"] as const)("recovers a spent Anthropic balance: %s", async outcome => {
+	it.each(["sibling", "fallback"] as const)("recovers a spent Anthropic balance: %s", async outcome => {
 		const keys = ["anthropic-key-1", "anthropic-key-2"];
-		const spent =
-			'400 {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}';
 		authStorage.keys.removeRuntime("anthropic");
 		authStorage.keys.setRuntime("openai", "openai-fallback-key");
 		await authStorage.credentials.set("anthropic", apiKeys(keys));
@@ -1337,7 +1338,6 @@ describe("AgentSession retry delay cap", () => {
 			pool: true,
 			settings: {
 				"retry.maxDelayMs": 1_800_000,
-				"retry.modelFallback": outcome !== "exhausted",
 				"retry.fallbackOn": "usage-limit",
 				"retry.fallbackChains": { default: [GPT55] },
 			},
@@ -1346,21 +1346,85 @@ describe("AgentSession retry delay cap", () => {
 				const key = keyOf(options);
 				attemptedKeys.push(key);
 				if (outcome === "sibling" && key !== attemptedKeys[0]) return { content: ["answered by sibling"] };
-				return { throw: spent };
+				return { throw: NO_CREDIT };
 			},
 		});
 
 		expect(attemptedKeys.sort()).toEqual(keys);
 		expect(requested).toEqual(outcome === "fallback" ? [SONNET, SONNET, GPT55] : [SONNET, SONNET]);
 		expect(Math.max(0, ...waits())).toBeLessThan(1_800_000);
-		if (outcome === "exhausted") {
-			expect(lastAssistant(session)).toMatchObject({ stopReason: "error", errorMessage: spent });
-		} else {
-			expect(lastAssistant(session)).toMatchObject({
-				stopReason: "stop",
-				content: [{ type: "text", text: `answered by ${outcome}` }],
+		expect(lastAssistant(session)).toMatchObject({
+			stopReason: "stop",
+			content: [{ type: "text", text: `answered by ${outcome}` }],
+		});
+	});
+
+	describe("a spent Anthropic balance with no other account or model", () => {
+		const delays = (events: ReturnType<typeof recordEvents>) =>
+			events("auto_retry_start").map(event => event.delayMs);
+
+		it.each([
+			{ form: "an HTTP 400", error: NO_CREDIT },
+			{ form: "an HTTP 400 with its request dump", error: `${NO_CREDIT}\nraw-http-request=/logs/1.json` },
+			{ form: "a stream error", error: `Anthropic stream error (invalid_request_error): ${NO_CREDIT_SENTENCE}` },
+			{ form: "a stated wait", error: `${NO_CREDIT} retry-after-ms=60000`, delayMs: 63_750 },
+			{ form: "the longest wait allowed", error: NO_CREDIT, maxDelayMs: 30_000, delayMs: 30_000 },
+		])("is asked again after a while: $form", async ({ error, maxDelayMs = 300_000, delayMs = 33_750 }) => {
+			vi.spyOn(Math, "random").mockReturnValue(0.5);
+			const { session, requested, events } = await run({
+				settings: { "retry.maxDelayMs": maxDelayMs },
+				replies: [{ throw: error }, { content: ["topped up"] }],
 			});
-		}
+
+			expect(requested).toEqual([SONNET, SONNET]);
+			expect(delays(events)).toEqual([delayMs]);
+			expect(lastAssistant(session).content).toEqual([{ type: "text", text: "topped up" }]);
+		});
+
+		it("is asked for five minutes, then ends the turn with the provider's error", async () => {
+			const { session, requested, events } = await run({ replies: [{ throw: NO_CREDIT }] });
+
+			expect(requested).toHaveLength(11);
+			expect(delays(events)).toHaveLength(10);
+			expect(Math.min(...delays(events))).toBeGreaterThanOrEqual(30_000);
+			expect(Math.max(...delays(events))).toBeLessThanOrEqual(37_500);
+			expect(lastAssistant(session)).toMatchObject({
+				stopReason: "error",
+				errorMessage: `Retry budget exhausted after 10 retries: ${NO_CREDIT}`,
+			});
+		});
+
+		it("is asked again with every stored account spent", async () => {
+			const keys = ["anthropic-key-1", "anthropic-key-2"];
+			authStorage.keys.removeRuntime("anthropic");
+			await authStorage.credentials.set("anthropic", apiKeys(keys));
+			const attemptedKeys: string[] = [];
+			const { session, events } = await run({
+				pool: true,
+				replies: ({ n, options }) => {
+					attemptedKeys.push(keyOf(options));
+					return n > 4 ? { content: ["topped up"] } : { throw: NO_CREDIT };
+				},
+			});
+
+			expect(attemptedKeys.slice(0, 2).sort()).toEqual(keys);
+			expect(attemptedKeys).toHaveLength(5);
+			expect(delays(events).map(ms => ms >= 30_000 && ms <= 37_500)).toEqual([false, true, true, true]);
+			expect(lastAssistant(session).content).toEqual([{ type: "text", text: "topped up" }]);
+		});
+
+		it.each([
+			{ why: "retry.maxDelayMs is under the wait", error: NO_CREDIT, maxDelayMs: 20_000 },
+			{ why: "the sentence is quoted in another rejection", error: `400 Invalid schema: ${NO_CREDIT.slice(4)}` },
+		])("ends the turn at once when $why", async ({ error, maxDelayMs = 300_000 }) => {
+			const { session, requested } = await run({
+				settings: { "retry.maxDelayMs": maxDelayMs },
+				replies: [{ throw: error }, { content: ["topped up"] }],
+			});
+
+			expect(requested).toEqual([SONNET]);
+			expect(lastAssistant(session)).toMatchObject({ stopReason: "error", errorMessage: error });
+		});
 	});
 
 	it("moves a Devin session off a login whose weekly quota is spent", async () => {
