@@ -1,8 +1,9 @@
 /**
  * A SQL session store compares the revision a manager read (byte length and the row's tag) before a manager write:
  * SM1 (a write after another store changed the journal the manager read), SM2 (the drop of the journal the manager
- * holds), SM3 (the creation cleanup of `createWithSessionId`) and SM4 (a manager's read of a file stops counting once
- * it moves to another file), on SQLite, PostgreSQL and MySQL (`OMP_TEST_SQL_POSTGRES_URL`, `OMP_TEST_SQL_MYSQL_URL`).
+ * holds), SM3 (the creation cleanup of `createWithSessionId`), SM4 (a manager's read of a file stops counting once
+ * it moves to another file) and MWD (the drop after its drain's refusal waits for the recovery that refusal starts),
+ * on SQLite, PostgreSQL and MySQL (`OMP_TEST_SQL_POSTGRES_URL`, `OMP_TEST_SQL_MYSQL_URL`).
  * Every row asserts the stored rows directly (`LeaseDb.row`) and the refusal or its absence. Each stimulus uses only
  * calls the base store has, so the file runs on the base (where the same-length rows fail) and on this change.
  * No sleep or timer: each race is ordered by a wrapper of the storage call it races, and awaits.
@@ -810,6 +811,150 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				setDefaultSessionStorage(previous);
 			}
 		}, 120_000);
+	});
+}
+
+const SEED_TURN = "the seed turn";
+/** The peer's turn: the seed turn changed, of the same byte length. */
+const PEER_TURN = "the peer turn";
+
+/** A session of one turn at `<sessions>/project/active.jsonl`, written through `writer`. */
+async function seed(db: LeaseDb, writer: SqlSessionStorage, cwd: string) {
+	const sessionDir = db.dir.join("sessions", "project");
+	const file = path.join(sessionDir, "active.jsonl");
+	await writer.writeText(file, transcript(Bun.randomUUIDv7(), SEED_TURN, cwd));
+	await writer.drain();
+	return { sessionDir, file };
+}
+
+/**
+ * Another store's whole write of `file`: its stored bytes with the seed turn changed to the peer's, of the same byte
+ * length. Its tag changes; its length does not. Returns the bytes it wrote, read back.
+ */
+async function peerRewrite(db: LeaseDb, writer: SqlSessionStorage, file: string): Promise<string> {
+	const current = (await db.row(file))!;
+	expect(current.content).toContain(SEED_TURN);
+	const changed = current.content.replace(SEED_TURN, PEER_TURN);
+	expect(Buffer.byteLength(changed)).toBe(Buffer.byteLength(current.content));
+	await writer.refresh({ paths: [file] });
+	await writer.writeText(file, changed);
+	await writer.drain();
+	expect((await db.row(file))?.content).toBe(changed);
+	return changed;
+}
+
+/** What a row holds: `absent`, the peer's bytes (`peer`), or other bytes. */
+function held(row: { content: string } | undefined, peer: string | undefined): string {
+	if (row === undefined) return "absent";
+	return peer !== undefined && row.content === peer ? "the peer's" : "other";
+}
+
+/** `turns` turns of the event loop (`setImmediate`), with no timer: the bound of a wait the code may never end. */
+async function loopTurns(turns: number): Promise<void> {
+	for (let turn = 0; turn < turns; turn++) {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		setImmediate(resolve);
+		await promise;
+	}
+}
+
+const CASES = [
+	{ control: false, row: "MW" },
+	{ control: true, row: "MWctl" },
+] as const;
+
+for (const { adapter, url } of LEASE_BACKENDS) {
+	// MWD: claims off. Another store rewrites the journal at its length; the manager then queues a turn and does not
+	// flush it; then the drop. The drop's drain sends the turn, the pin refuses it, and the recovery that refusal starts
+	// moves the session to a sibling with the turn. The drop waits for that recovery, so it deletes nothing. The
+	// stimulus orders the recovery after the drop's delete starts: it holds the store's `confirmWrites`, which the
+	// recovery awaits before it moves off, until the delete starts (or for a bounded number of event-loop turns, when
+	// none starts), and it sends the delete once the session moved off (its "replaced" notice). A drop that does not
+	// wait for the recovery then deletes the journal while it holds the other store's session, with no pin left to
+	// compare it against. In the control no other store writes, the turn lands, and the drop deletes the journal.
+	describe.skipIf(!url)(`MWD the drop after its drain's refusal (${adapter})`, () => {
+		for (const { control, row } of CASES) {
+			it(`${row}D ${adapter}: ${control ? "no other write, the drop deletes" : "the drop waits for the recovery, the other store's journal stays"}`, async () => {
+				await using db = await openLeaseDb(adapter, url!);
+				const writer = await db.open({ claims: false });
+				const { file } = await seed(db, writer, db.dir.path());
+				const store = await db.open({ claims: false });
+				const manager = await SessionManager.open(file, undefined, store, { suppressBreadcrumb: true });
+				const notices: SessionPersistenceNotice[] = [];
+				const movedOff = Promise.withResolvers<void>();
+				manager.onPersistenceNotice(notice => {
+					notices.push(notice);
+					if (notice.reason === "replaced") movedOff.resolve();
+				});
+				try {
+					const peer = control ? undefined : await peerRewrite(db, writer, file);
+					const queued = "mine: a turn queued before the drop";
+					manager.appendMessage(userTurn(queued));
+					let armed = false;
+					const deleteStarted = Promise.withResolvers<void>();
+					const realConfirm = store.confirmWrites.bind(store);
+					Object.defineProperty(store, "confirmWrites", {
+						configurable: true,
+						value: async (...args: Parameters<typeof realConfirm>) => {
+							if (armed) await Promise.race([deleteStarted.promise, loopTurns(50)]);
+							return realConfirm(...args);
+						},
+					});
+					let deleteSent = false;
+					const realDelete = store.deleteSessionWithArtifacts.bind(store);
+					Object.defineProperty(store, "deleteSessionWithArtifacts", {
+						configurable: true,
+						value: async (...args: Parameters<typeof realDelete>) => {
+							if (armed && args[0] === file) {
+								deleteSent = true;
+								deleteStarted.resolve();
+								await Promise.race([movedOff.promise, loopTurns(50)]);
+							}
+							return realDelete(...args);
+						},
+					});
+					armed = true;
+					const drop = await manager.dropSession(file).then(
+						() => "deleted",
+						(error: unknown) =>
+							error instanceof Error &&
+							/it changed after this session read it, and this session moved to .*Nothing was deleted\.$/.test(
+								error.message,
+							)
+								? "refused, moved to a sibling"
+								: error instanceof Error
+									? `${error.name}: ${error.message}`
+									: String(error),
+					);
+					armed = false;
+					const afterDrop = held(await db.row(file), peer);
+					const sibling = manager.getSessionFile();
+					const close = await outcome(manager.close());
+					const siblingRow = sibling !== undefined && sibling !== file ? await db.row(sibling) : undefined;
+					const result = {
+						drop,
+						afterDrop,
+						close,
+						siblingHoldsTurn: siblingRow?.content.includes(queued) ?? false,
+						notices: notices.map(notice => String(notice.reason)),
+					};
+					console.log("MWD", JSON.stringify({ adapter, control, deleteSent, result }));
+					expect(result).toEqual(
+						control
+							? { drop: "deleted", afterDrop: "absent", close: "ok", siblingHoldsTurn: false, notices: [] }
+							: {
+									drop: "refused, moved to a sibling",
+									afterDrop: "the peer's",
+									close: "ok",
+									siblingHoldsTurn: true,
+									notices: ["replaced"],
+								},
+					);
+				} finally {
+					await manager.close().catch(() => undefined);
+				}
+			}, 120_000);
+		}
 	});
 }
 
