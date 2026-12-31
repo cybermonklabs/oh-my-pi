@@ -256,7 +256,7 @@ pub fn perform(
 			// regular file): a file it may not run is no find, where bash
 			// shows one when nothing better is there.
 			let zsh = vp.mode.dialect() == crate::bash::ids::Dialect::Zsh;
-			match path_search(&mut tcx, cx, sc, zsh, zsh) {
+			match path_search(&mut tcx, cx, sc, false, false) {
 				// Windows reports the probed path: `shown_candidate` splits PATH
 				// on `:` and its `idx` stops addressing one entry once every
 				// entry expands to a name plus its PATHEXT candidates.
