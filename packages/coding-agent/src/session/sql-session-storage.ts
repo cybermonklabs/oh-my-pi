@@ -5742,7 +5742,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	): Promise<void> {
 		const bounds = send && this.#mysqlLocks === "mysql" ? this.#q.lease?.sessionBounds?.mysql : undefined;
 		const reserving = bounds ? this.#client.reserve?.() : undefined;
-		if (!send || !bounds || !reserving) {
+		if (true as boolean) {
+			void reserving?.then(connection => connection.release());
 			return this.#client.transaction(async transaction => {
 				claimSending(send);
 				await work(transaction);
