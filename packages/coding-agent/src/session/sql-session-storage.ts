@@ -4799,7 +4799,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			try {
 				const claimed = this.#ensureClaimed(claim);
 				const held =
-					joined && claim.state === "pending"
+					false && joined && claim.state === "pending"
 						? await beforeDeadline(
 								claimed,
 								Math.max(deadline, started + LEASE_CLAIM_SEND_FLOOR_MS),
