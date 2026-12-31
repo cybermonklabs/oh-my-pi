@@ -6,6 +6,7 @@ import {
 	__collectLegacyPiExtensionSourcesForTests,
 	__rewriteLegacyExtensionSourceForTests,
 	ensureGraphCommonJsRequireRegistered,
+	loadLegacyPiModule,
 } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
 import { dep, extEntry, loadLegacy, mainDep, pkgJson, rewrite, src, useFixtureDirs } from "../helpers/tcodingagen27";
 
@@ -366,6 +367,97 @@ describe("legacy-pi in-place module loading (issue #1674)", () => {
 		const dir = await writePackage({ "index.cjs": 'const key = "answer";\nObject.assign(exports, { [key]: 42 });' });
 		expect(await loadLegacy(dir, "index.cjs")).toMatchObject({ answer: 42 });
 	});
+
+	// The control for the two rows below: an entry with no TypeScript sibling, and a TypeScript entry, in one process.
+	it.each([true, false])(
+		"loads a .js entry with no .ts sibling and a .ts entry in one process (reload: %p)",
+		async reload => {
+			const dir = await writePackage({
+				"package.json": pkgJson("no-sibling"),
+				"alone.js": 'export const loaded = "alone.js";\n',
+				"typed.ts": 'export const loaded = "typed.ts";\n',
+			});
+			expect(await loadLegacyPiModule(path.join(dir, "typed.ts"), { reload })).toMatchObject({ loaded: "typed.ts" });
+			expect(await loadLegacyPiModule(path.join(dir, "alone.js"), { reload })).toMatchObject({ loaded: "alone.js" });
+		},
+	);
+
+	// Bun keeps a directory's listing from its first lookup there, and resolves a `.js` path that listing lacks to its
+	// TypeScript sibling: the module shared once per process (a custom tool's) would be the sibling's.
+	it("loads a shared .js module written beside a .ts module this process already loaded, not the .ts module", async () => {
+		const dir = await writePackage({
+			"package.json": pkgJson("shared-sibling"),
+			"same.ts": 'export const loaded = "same.ts";\n',
+		});
+		const shared = { reload: false };
+		expect(await loadLegacyPiModule(path.join(dir, "same.ts"), shared)).toMatchObject({ loaded: "same.ts" });
+
+		await Bun.write(path.join(dir, "same.js"), 'export const loaded = "same.js";\n');
+
+		expect(await loadLegacyPiModule(path.join(dir, "same.js"), shared)).toMatchObject({ loaded: "same.js" });
+	});
+
+	// A hard link is the file under a second name: the stale listing resolves the new `.js` name to the `.ts` sibling,
+	// which shares its inode, so only the path tells the module Bun was asked for from the one it found.
+	it.each([true, false])(
+		"runs a .js module hard-linked to a .ts module this process already loaded from its own path (reload: %p)",
+		async reload => {
+			const dir = await writePackage({
+				"package.json": pkgJson("hard-linked-sibling"),
+				"same.ts": "export const loadedFrom = import.meta.url;\n",
+			});
+			const sibling = await loadLegacyPiModule(path.join(dir, "same.ts"), { reload });
+			expect(Reflect.get(Object(sibling), "loadedFrom")).toStartWith(await realUrl(path.join(dir, "same.ts")));
+
+			await fs.link(path.join(dir, "same.ts"), path.join(dir, "same.js"));
+
+			const entry = await loadLegacyPiModule(path.join(dir, "same.js"), { reload });
+			expect(Reflect.get(Object(entry), "loadedFrom")).toStartWith(await realUrl(path.join(dir, "same.js")));
+		},
+	);
+
+	// The entry check acts only on Bun's TypeScript sibling, and makes the import's own lookup: an `onResolve` hook that
+	// sends the entry to another file for every importer gets what it asked for, and one that does so only for a lookup
+	// from the entry's directory, which the import does not make, changes nothing.
+	it.each([
+		["other.js", "every importer", false, true, "other.js"],
+		["other.js", "every importer", false, false, "other.js"],
+		["entry.ts", "the entry's directory", false, true, "entry.js"],
+		["entry.ts", "the entry's directory", false, false, "entry.js"],
+		["other.js", "the entry's directory", true, true, "entry.js"],
+		["other.js", "the entry's directory", true, false, "entry.js"],
+	])(
+		"loads what the import resolves when an onResolve hook sends the entry to %s for %s (entry written late: %p, reload: %p)",
+		async (target, importers, late, reload, loaded) => {
+			const dir = await fs.realpath(
+				await writePackage({
+					"package.json": pkgJson("hooked-entry"),
+					"entry.ts": 'export const loaded = "entry.ts";\n',
+					"other.js": 'export const loaded = "other.js";\n',
+					...(late ? {} : { "entry.js": 'export const loaded = "entry.js";\n' }),
+				}),
+			);
+			const entry = path.join(dir, "entry.js");
+			const filter = new RegExp(`^${entry.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(\\?.*)?$`);
+			Bun.plugin({
+				name: `redirect ${entry}`,
+				setup(build) {
+					build.onResolve({ filter }, args =>
+						importers === "every importer" || args.importer === dir
+							? { path: path.join(dir, target) }
+							: undefined,
+					);
+				},
+			});
+			if (late) {
+				expect(await loadLegacyPiModule(path.join(dir, "entry.ts"), { reload })).toMatchObject({
+					loaded: "entry.ts",
+				});
+				await Bun.write(entry, 'export const loaded = "entry.js";\n');
+			}
+			expect(await loadLegacyPiModule(entry, { reload })).toMatchObject({ loaded });
+		},
+	);
 
 	it("discovers dynamic CommonJS exports while preserving import/require identity across reloads", async () => {
 		const directSource = (answer: number, version: string) =>
