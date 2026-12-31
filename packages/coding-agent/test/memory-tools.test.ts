@@ -468,10 +468,8 @@ describe("Hindsight memory tools", () => {
 	it("the recall tool neither waits for the pause nor ends it", async () => {
 		const recallSpy = vi.spyOn(HindsightApi.prototype, "recall").mockRejectedValue(new Error("HTTP 503"));
 		const state = registerState({ config: { autoRecall: true, mentalModelsEnabled: false } });
-		// Left uncommitted so the second automatic attempt can only be held off by the pause.
-		const failed = await state.beforeAgentStartPrompt("Where is the deploy host?");
-		expect(failed?.context).toBeUndefined();
-		expect(typeof failed?.commit).toBe("function");
+		// A failed recall adopts nothing, so only the pause can hold off the second automatic attempt.
+		expect(await state.beforeAgentStartPrompt("Where is the deploy host?")).toBeUndefined();
 		expect(state.hasRecalledForFirstTurn).toBe(false);
 		expect(recallSpy).toHaveBeenCalledTimes(1);
 
@@ -484,9 +482,7 @@ describe("Hindsight memory tools", () => {
 		});
 		expect(recallSpy).toHaveBeenCalledTimes(2);
 
-		const paused = await state.beforeAgentStartPrompt("And the staging host?");
-		expect(paused?.context).toBeUndefined();
-		expect(typeof paused?.commit).toBe("function");
+		expect(await state.beforeAgentStartPrompt("And the staging host?")).toBeUndefined();
 		expect(recallSpy).toHaveBeenCalledTimes(2);
 	});
 });
