@@ -71,6 +71,7 @@
 - A `write` or `read` of `xd://<tool>`, the form of 18.x for plugin tools, names the bash command that replaced it. Before, the error proposed to write a file by that name.
 - A background result that a stopped or failed run left to the transcript no longer keeps the session busy: its delivery ends when the result is stored, so later runs end.
 - A memory recall that came late, after the backend failed at the first prompt, survives a compaction between two tool calls. Before, the prompt rendered after the compaction still took it as on its way, and the rest of the session had no memories.
+- Plan, goal and vibe mode keep their instructions when a run's history is replaced (a compaction, a rewind, a fallback to a model that cannot read the last compaction): the run's next request carries them again, at its end. Before, the model went on without them until the next prompt, so in plan mode nothing told it any more to leave the working tree alone.
 - A `task` result says that the subagent crossed its request budget (`<budget-notice>`), so a wrap-up of unfinished work no longer reads as an ordinary completion.
 - A rate limit that cuts a reply after its first visible text keeps that text, waits or changes the model, and goes on from there, instead of ending the turn with an error
 - `gh` and `glab` get the environment of the moment they run, so a variable that a session hook set, such as `OMP_SESSION_ID`, reaches them

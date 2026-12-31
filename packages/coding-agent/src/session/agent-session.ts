@@ -2142,6 +2142,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#planReferencePath = "local://PLAN.md";
 	/** The approval in force: each approval is a symbol of its own, also one of the same file. */
 	#planReferenceApproval: symbol | undefined;
+	/** Types of the custom messages the history held each time a rebuild replaced it ({@link #replaceHistory}). */
+	readonly #replacedCustomTypes = new Set<string>();
 	/** The approval each reference was built for, until the transcript records it. */
 	readonly #unrecordedPlanReferences = new WeakMap<AgentMessage, symbol>();
 	#clientBridge: ClientBridge | undefined;
@@ -4384,6 +4386,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (context?.willContinue) this.#steerAnthropicWrapUp();
 			await this.#advisors.onPrimaryTurnEnd(messages, context?.willContinue, signal);
 			await this.#maintenance.maintainContextMidRun(messages, signal, context);
+			// The run goes on without a prompt, which is what brings a mode's instructions otherwise.
+			if (!signal?.aborted && (context?.willContinue || this.agent.hasQueuedMessages())) {
+				messages.push(...(await this.#restoreModeInstructions(messages)));
+			}
 		});
 		this.yieldQueue = new YieldQueue({
 			// A transition swaps the transcript under the agent, and a scheduled
@@ -8906,6 +8912,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			for (;;) {
 				try {
+					// After a finished reply only queued input starts a run: a message added there would start one itself.
+					if (!this.agent.state.isStreaming && this.agent.state.messages.at(-1)?.role !== "assistant") {
+						await this.#restoreModeInstructions(this.agent.state.messages);
+					}
 					// While a user interrupt suppresses auto-resume, only a queued steer or a tagged follow-up
 					// authorizes this drain, and it must still be there when the drain claims the agent: a
 					// withdrawal can remove it in between.
@@ -13221,6 +13231,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	replaceMessagesFromSessionContext(messages: AgentMessage[]): void {
 		this.#persistRebuiltEvalStateContext(messages);
+		this.#replaceHistory(messages);
+	}
+
+	/** Makes rebuilt messages the live history; {@link #restoreModeInstructions} adds what a run still needs of the old. */
+	#replaceHistory(messages: AgentMessage[]): void {
+		for (const message of this.agent.state.messages) {
+			if (message.role === "custom") this.#replacedCustomTypes.add(message.customType);
+		}
 		this.agent.replaceMessages(messages);
 	}
 
@@ -13943,6 +13961,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			attribution: "agent",
 			timestamp: Date.now(),
 		};
+	}
+
+	/**
+	 * Appends to the history the instructions of each active mode that a rebuild replaced and `context`, which the next
+	 * request sends, lacks. Returns them. A mode whose instructions the history never held gets none, as its own
+	 * message is still on the way; neither does one whose newer message waits in the steering queue.
+	 */
+	async #restoreModeInstructions(context: readonly AgentMessage[]): Promise<CustomMessage[]> {
+		if (this.#replacedCustomTypes.size === 0) return [];
+		const active = [await this.#buildPlanModeMessage(), this.#buildGoalModeMessage(), this.#buildVibeModeMessage()];
+		const missing = new Set(this.#replacedCustomTypes);
+		for (const held of [context, this.agent.peekSteeringQueue()]) {
+			for (const message of held) if (message.role === "custom") missing.delete(message.customType);
+		}
+		const restored = active.filter(
+			(message): message is CustomMessage => message !== null && missing.has(message.customType),
+		);
+		for (const message of restored) {
+			this.agent.emitExternalEvent({ type: "message_start", message });
+			this.agent.emitExternalEvent({ type: "message_end", message });
+		}
+		return restored;
 	}
 
 	#sanitizeGoalTodoText(text: string): string {
@@ -21690,7 +21730,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			(this.#providerBoundary.readsOtherCompaction(currentModel, model) ||
 				(!model && frameDataBytesBudget(currentModel) !== frameDataBytesBudget(model)))
 		) {
-			this.agent.replaceMessages(this.buildDisplaySessionContext(model).messages);
+			this.#replaceHistory(this.buildDisplaySessionContext(model).messages);
 		}
 
 		await this.#reconcileModelDependentState();
