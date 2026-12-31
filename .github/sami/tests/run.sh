@@ -17,8 +17,8 @@
 #     bazelisk query, build and info, and test binaries that list their tests
 #     (cases E*); rust-test-listings-drift.sh (cases D*).
 #   - rust-test-tmpdir.sh, and libtest-bound.py (its own selftest) under it.
-#   - release-candidate.sh, publish's checks, by release-candidate-harness.sh
-#     with a stub in place of gh (cases RC-*).
+#   - release-candidate.sh, publish's and candidate's checks, by
+#     release-candidate-harness.sh with a stub in place of gh (cases RC-*).
 #   - push-release-tag.sh, the SSH tag transport and credential cleanup, by
 #     push-release-tag-harness.sh with offline transports (ST-ssh-tag-harness).
 #   - carry-check.sh, against committed Git fixtures (cases CC-*); includes
@@ -41,6 +41,13 @@
 #     the step notes_lint allows, with shell: bash; the step right after it
 #     uploads those notes as upload-notes; and attest needs carry, so the
 #     notes it attests passed the check (notes_lint, W93 to W100).
+#   - sami-build.yml's candidate, which tells publish whether release-candidate
+#     has a sami-build run at the pushed commit: it holds actions: read and
+#     contents: read alone, has no cache-mode, environment, continue-on-error
+#     or cache step, runs on the push-to-sami test that publish's if: holds
+#     too, and checks out with publish's checkout; publish needs it and runs
+#     only when it found a run (candidate_job_lint, W101 to W111 and W115;
+#     cache_lint reads it too, W112 to W114).
 #   - the candidate branch: every file that names the branch a candidate is
 #     pushed to names the same one (candidate_lint, cases C*).
 #   - the build seed: gate-seed.sh, against stubs of bazelisk and gh (its
@@ -2337,17 +2344,17 @@ if [ -z "$only" ] || [[ L1-libtest-bound-selftest =~ $only ]]; then
 fi
 
 # --- release-candidate.sh ------------------------------------------------------
-# release-candidate-harness.sh checks publish's find and verify against a stub
-# gh. Each case it declares (case_, fcase, or a check that prints PASS or FAIL
-# itself) on a line that is not a comment is a case here, named RC-<its
-# name>, and fails unless the harness reports it exactly once, as PASS, and
-# reaches its summary line. RC-harness-summary fails unless that line counts
-# at least one passed and 0 failed, so a case this list misses cannot fail
-# unseen. verify needs GNU find (-printf) and sha256sum; a runner that lacks
-# either (macOS's find has no -printf) skips the cases, counts them, and
-# names what it lacks.
+# release-candidate-harness.sh checks publish's find and verify, and
+# candidate's exists, against a stub gh. Each case it declares (case_, fcase,
+# ecase, or a check that prints PASS or FAIL itself) on a line that is not a
+# comment is a case here, named RC-<its name>, and fails unless the harness
+# reports it exactly once, as PASS, and reaches its summary line.
+# RC-harness-summary fails unless that line counts at least one passed and 0
+# failed, so a case this list misses cannot fail unseen. verify needs GNU
+# find (-printf) and sha256sum; a runner that lacks either (macOS's find has
+# no -printf) skips the cases, counts them, and names what it lacks.
 rc_harness="$here/release-candidate-harness.sh"
-rc_names="$(grep -vE '^[[:space:]]*#' "$rc_harness" | grep -oE '(case_|fcase) [A-Za-z0-9-]+|echo "PASS [A-Za-z0-9-]+"' | sed -E 's/^(case_|fcase) //; s/^echo "PASS //; s/"$//' | sort -u)
+rc_names="$(grep -vE '^[[:space:]]*#' "$rc_harness" | grep -oE '(case_|fcase|ecase) [A-Za-z0-9-]+|echo "PASS [A-Za-z0-9-]+"' | sed -E 's/^(case_|fcase|ecase) //; s/^echo "PASS //; s/"$//' | sort -u)
 harness-summary"
 rc_want=()
 for n in $rc_names; do
@@ -3114,6 +3121,13 @@ wlint W37-release-cache-prune-gh-caches-in-a-comment 1 'release_cache_prune call
 # A push to another ref only restores, sami included: the guard names
 # release-candidate (W38).
 wlint W38-release-binary-save-on-sami 1 'release_binary saves a cache on an event other than a push to release-candidate$' "s/github.ref == 'refs\/heads\/release-candidate' \&\& !cancelled() \&\& steps.release-cache-bound/github.ref == 'refs\/heads\/sami' \&\& !cancelled() \&\& steps.release-cache-bound/" ''
+# candidate, which tells publish whether a candidate run exists, holds no
+# cache token either: cache_lint reads it as any job but release_binary, and
+# refuses a cache-mode of its own (W112), a cache step (W113) and actions:
+# write (W114). candidate_job_lint (W101 to W111, W115) holds the whole job.
+wlint W112-candidate-cache-mode-write 1 'candidate has a cache-mode line other than \[    cache-mode: none\]: \[    cache-mode: write\]' 's/^  candidate:$/&\n    cache-mode: write/' ''
+wlint W113-candidate-cache-step 1 'candidate has an actions/cache step' 's|^      - name: Look for a candidate run$|      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0\n&|' ''
+wlint W114-candidate-actions-write 1 'candidate names an actions permission other than read or none, which only release_cache_prune may hold: \[      actions: write\]' '/^  candidate:$/,/^  publish:$/s/^      actions: read$/      actions: write/' ''
 # attest holds id-token: write, so it runs no member code: no action but
 # download-artifact and attest-build-provenance (W40), each pinned by commit
 # (W51), no run step (W41, W48 in flow style), no download of another run's
@@ -3393,6 +3407,131 @@ plint W88-run-posts-a-release-through-gh-api 1 '^the workflow names action-gh-re
 # tag at the default branch, and the tag step would then pass over it or stop.
 plint W92-publish-releases-before-the-tag-step 1 '^publish has no step before its release step that is exactly the tag step this lint allows, so the release could be made without the tag at the built commit: $' '/^      - name: Tag the verified commit over SSH$/,/^        run: bash \.github\/sami\/push-release-tag\.sh$/{H;d;};/^          body_path: \${{ steps\.verify\.outputs\.notes_path }}$/{p;x;s/^\n//;}'
 
+# candidate_job_lint <workflow>: candidate, the job that tells publish whether
+# release-candidate has a sami-build run at the pushed commit, holds
+# actions: read and contents: read and no other permission; it sets no
+# cache-mode, environment or continue-on-error and has no cache step; its
+# if: is the push-to-sami test that publish's if: holds too; it checks out
+# with publish's checkout, pinned by the same commit; and it gives publish
+# its exists output. publish needs it and runs only when that output reads
+# true. A candidate job with a write permission could change the repository
+# or its runs, and one with a cache token could save an entry that
+# release_binary restores; one with continue-on-error would end a failed
+# search green; one on a narrower if: would skip publish on a release push
+# and end that run green; one whose checkout came from another commit could
+# run other code under its token; and a publish that does not need it, or
+# does not test its output, ends red each push with no candidate run, as
+# before. The lint holds the job's lines, comments aside, to exactly the
+# lines below (the checkout's commit pin aside, which must be the commit of
+# publish's checkout), and publish's needs: and if: to exactly the two lines
+# below. It reads the workflow through yaml_lines, as publish_lint does, and
+# the workflow must name candidate and publish once each, under jobs.
+candidate_job="$(
+	cat <<'EOF'
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/sami' }}
+    name: Find a candidate run of this commit
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      exists: ${{ steps.exists.outputs.exists }}
+    env:
+      CANDIDATE_BRANCH: release-candidate
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Job identity
+        env:
+          SC_JOB: "sami-build.yml:candidate"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
+      - uses: actions/checkout@<commit>
+        with:
+          persist-credentials: false
+      - name: Look for a candidate run
+        id: exists
+        run: bash .github/sami/release-candidate.sh exists
+EOF
+)"
+publish_gate="$(
+	cat <<'EOF'
+    needs: candidate
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/sami' && needs.candidate.outputs.exists == 'true' }}
+EOF
+)"
+candidate_job_lint() {
+	local wf="$1" rc=0 d j n pin_c pin_p
+	d="$(mktemp -d "$scratch/candidate-job.XXXXXX")"
+	yaml_lines "$wf" >"$d/lines.tsv"
+	if grep -q '^BAD' "$d/lines.tsv"; then
+		echo "the workflow has lines outside the form this lint reads line by line: $(grep '^BAD' "$d/lines.tsv" | cut -f 2- | awk -F'\t' '{ printf "%s[%s: %s: %s]", (NR > 1 ? " " : ""), $1, $2, $3 }')"
+		return 1
+	fi
+	cut -f 2- "$d/lines.tsv" >"$d/structure.yml"
+	for j in candidate publish; do
+		n="$(awk -v j="  $j:" '/^[^ ]/ { root = $0 } $0 == j { n++; if (root != "jobs:") n += 100 } END { print n + 0 }' "$d/structure.yml")"
+		if [ "$n" != 1 ]; then
+			echo "the workflow does not name $j exactly once, under jobs: ($n)"
+			return 1
+		fi
+		awk -v j="  $j:" '$0 == j { on = 1; next } on { match($0, /^ */); if (RLENGTH <= 2) exit; print }' "$d/structure.yml" >"$d/$j.yml"
+	done
+	sed -E 's/^(      - uses: actions\/checkout@)[0-9a-f]{40}( +#.*)?$/\1<commit>/' "$d/candidate.yml" >"$d/candidate.txt"
+	if [ "$(cat "$d/candidate.txt")" != "$candidate_job" ]; then
+		echo "candidate is not exactly the job this lint allows: $(step_diff "$candidate_job" "$d/candidate.txt")"
+		rc=1
+	fi
+	# Its checkout is publish's one checkout: the same action at the same commit.
+	pin_c="$(grep -oE '^      - uses: actions/checkout@[0-9a-f]{40}' "$d/candidate.yml" | sed 's/^ *- uses: //' || true)"
+	pin_p="$(grep -oE '^      - uses: actions/checkout@[0-9a-f]{40}' "$d/publish.yml" | sed 's/^ *- uses: //' || true)"
+	if [ -z "$pin_p" ] || [ "$(printf '%s\n' "$pin_p" | grep -c .)" != 1 ] || [ "$pin_c" != "$pin_p" ]; then
+		echo "candidate's checkout [$pin_c] is not publish's one checkout [$pin_p], so it could run code from another commit"
+		rc=1
+	fi
+	grep -E '^    (needs|if):' "$d/publish.yml" >"$d/gate.txt" || true
+	if [ "$(cat "$d/gate.txt")" != "$publish_gate" ]; then
+		echo "publish's needs: and if: are not exactly the two lines this lint allows, so publish need not wait for candidate or run only when it found a run: $(step_diff "$publish_gate" "$d/gate.txt")"
+		rc=1
+	fi
+	if [ "$rc" = 0 ]; then
+		echo "candidate: exactly the job this lint allows: actions: read and contents: read, no cache-mode, environment, continue-on-error or cache step, the push-to-sami test of publish's if:, publish's checkout; publish needs it and runs only when its exists output is true"
+	fi
+	return "$rc"
+}
+# cjlint <name> <want> <message regex> <sed for sami-build.yml>:
+# candidate_job_lint on the repository's workflow, edited by the sed script
+# (an empty one leaves it as it is).
+cjlint() {
+	local name="$1" want="$2" msg="$3" w out rc
+	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	w="$(mktemp -d "$scratch/cjlint.XXXXXX")"
+	sed -e "${4:-p;d}" "$repo/.github/workflows/sami-build.yml" >"$w/sami-build.yml"
+	if [ -n "${4:-}" ] && cmp -s "$repo/.github/workflows/sami-build.yml" "$w/sami-build.yml"; then
+		verdict "$name" "$want" 98 "$msg" "cjlint: the edit changed nothing"
+		return 0
+	fi
+	out="$(candidate_job_lint "$w/sami-build.yml" 2>&1)"
+	rc=$?
+	verdict "$name" "$want" "$rc" "$msg" "$out"
+}
+cjlint W101-candidate-job-and-publish-gate 0 "^candidate: exactly the job this lint allows" ''
+cjlint W102-candidate-contents-write 1 "^candidate is not exactly the job this lint allows: \\[- {7}contents: read\\] \\[\\+ {7}contents: write\\]$" '/^  candidate:$/,/^  publish:$/s/^      contents: read$/      contents: write/'
+cjlint W103-candidate-actions-write 1 "^candidate is not exactly the job this lint allows: \\[- {7}actions: read\\] \\[\\+ {7}actions: write\\]$" '/^  candidate:$/,/^  publish:$/s/^      actions: read$/      actions: write/'
+cjlint W104-candidate-write-all 1 "^candidate is not exactly the job this lint allows: \\[- {5}permissions:\\] \\[- {7}contents: read\\] \\[- {7}actions: read\\] \\[\\+ {5}permissions: write-all\\]$" '/^  candidate:$/,/^  publish:$/{/^      contents: read$/d;/^      actions: read$/d;s/^    permissions:$/    permissions: write-all/;}'
+cjlint W105-candidate-cache-mode-write 1 "^candidate is not exactly the job this lint allows: \\[\\+ {5}cache-mode: write\\]$" 's/^  candidate:$/&\n    cache-mode: write/'
+cjlint W106-candidate-cache-step 1 "^candidate is not exactly the job this lint allows: \\[\\+ {7}- uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4\\.3\\.0\\]$" 's|^      - name: Look for a candidate run$|      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0\n&|'
+cjlint W107-candidate-environment 1 "^candidate is not exactly the job this lint allows: \\[\\+ {5}environment: sami-release-tag\\]$" 's/^  candidate:$/&\n    environment: sami-release-tag/'
+cjlint W108-candidate-continue-on-error 1 "^candidate is not exactly the job this lint allows: \\[\\+ {5}continue-on-error: true\\]$" 's/^  candidate:$/&\n    continue-on-error: true/'
+cjlint W109-candidate-on-every-push 1 "^candidate is not exactly the job this lint allows: \\[- {5}if: .*refs/heads/sami' \\}\\}\\] \\[\\+ {5}if: \\\$\\{\\{ github\\.event_name == 'push' \\}\\}\\]$" "/^  candidate:\$/,/^  publish:\$/s/ && github\\.ref == 'refs\\/heads\\/sami' }}\$/ }}/"
+cjlint W110-publish-without-needs 1 "^publish's needs: and if: are not exactly the two lines this lint allows, so publish need not wait for candidate or run only when it found a run: \\[- {5}needs: candidate\\]$" '/^    needs: candidate$/d'
+cjlint W111-publish-runs-without-a-candidate-run 1 "^publish's needs: and if: are not exactly the two lines this lint allows, so publish need not wait for candidate or run only when it found a run: \\[- {5}if: .* && needs\\.candidate\\.outputs\\.exists == 'true' \\}\\}\\] \\[\\+ {5}if: .*refs/heads/sami' \\}\\}\\]$" "s/ && needs\\.candidate\\.outputs\\.exists == 'true' }}\$/ }}/"
+# A checkout pinned by another commit keeps the lines the job allows, but not
+# publish's checkout.
+NOT_MSG='is not exactly the job' cjlint W115-candidate-checkout-at-another-commit 1 "^candidate's checkout \\[actions/checkout@0{40}\\] is not publish's one checkout \\[actions/checkout@[0-9a-f]{40}\\], so it could run code from another commit$" '/^  candidate:$/,/^  publish:$/s/actions\/checkout@[0-9a-f]\{40\}/actions\/checkout@0000000000000000000000000000000000000000/'
+
 # notes_lint <workflow>: the notes that attest signs, and that publish later
 # takes as the release body, are the file that carry's check wrote and
 # passed. carry-check.sh with --notes writes the notes, and fails on a
@@ -3528,11 +3667,12 @@ nlint W100-carry-check-shell-not-pinned 1 "^carry has no step that is exactly th
 # is pushed to names one branch. The places: sami-build.yml's push trigger
 # (beside sami), each github.ref test in its jobs and steps (beside sami:
 # release_binary's cache bound and save steps, attest, release_cache_prune),
-# publish's CANDIDATE_BRANCH, sami-checks.yml's push trigger and its run
-# name's github.ref test, sc.py plan's push ref, and
+# candidate's and publish's CANDIDATE_BRANCH, sami-checks.yml's push trigger
+# and its run name's github.ref test, sc.py plan's push ref, and
 # release-candidate-harness.sh's CANDIDATE_BRANCH. release-candidate.sh
-# names the branch only as $CANDIDATE_BRANCH: once in its run search, once in
-# its signer and once in its --source-ref, and no refs/heads/<name> literally.
+# names the branch only as $CANDIDATE_BRANCH: once in its run search (which
+# find and exists share), once in its signer and once in its --source-ref,
+# and no refs/heads/<name> literally.
 # A place that names no branch, or a file it cannot read, is UNKNOWN, and
 # fails: a check that read nothing has not passed.
 push_branches() { # <workflow>: the branches of on.push.branches, one a line
@@ -3640,17 +3780,17 @@ clint() {
 cb_build=.github/workflows/sami-build.yml
 cb_checks=.github/workflows/sami-checks.yml
 cb_rc=.github/sami/release-candidate.sh
-# C0: the files as they are name one branch. C1 to C13 each put the old name,
-# sami-candidate, back in one place, and each fails (C1 and C3 are the only
-# two that cache_lint also sees, as W1 and W39). C14 and C15: a place that
-# names nothing is UNKNOWN.
+# C0: the files as they are name one branch. C1 to C13 and C16 each put the
+# old name, sami-candidate, back in one place, and each fails (C1 and C3 are
+# the only two that cache_lint also sees, as W1 and W39). C14 and C15: a
+# place that names nothing is UNKNOWN.
 NOT_MSG='INCONSISTENT|UNKNOWN|otherwise than|literally' clint C0-candidate-branch-one-name 0 '^CONSISTENT: the candidate branch is release-candidate, in 7 places'
 clint C1-attest-if 1 'INCONSISTENT: the candidate branch has 2 names: release-candidate sami-candidate' "$cb_build" "/{{ github.event_name == 'push' && github.ref == 'refs\\/heads\\/release-candidate' }}/s/release-candidate/sami-candidate/"
 clint C2-cache-bound-if 1 'INCONSISTENT' "$cb_build" '/steps.release-cache.outputs.cache-hit/s/refs\/heads\/release-candidate/refs\/heads\/sami-candidate/'
 clint C3-cache-save-if 1 'INCONSISTENT' "$cb_build" '/steps.release-cache-bound.outputs.save/s/refs\/heads\/release-candidate/refs\/heads\/sami-candidate/'
 clint C4-release-cache-prune-if 1 'INCONSISTENT' "$cb_build" "/!cancelled() && github.event_name == 'push' && github.ref/s/release-candidate/sami-candidate/"
 clint C5-build-push-trigger 1 'INCONSISTENT' "$cb_build" 's/^      - release-candidate$/      - sami-candidate/'
-clint C6-publish-candidate-branch 1 'INCONSISTENT' "$cb_build" 's/CANDIDATE_BRANCH: release-candidate/CANDIDATE_BRANCH: sami-candidate/'
+clint C6-publish-candidate-branch 1 'INCONSISTENT' "$cb_build" '/^  publish:$/,$s/CANDIDATE_BRANCH: release-candidate/CANDIDATE_BRANCH: sami-candidate/'
 clint C7-checks-push-trigger 1 'INCONSISTENT' "$cb_checks" 's/^      - release-candidate$/      - sami-candidate/'
 clint C8-checks-run-name 1 'INCONSISTENT' "$cb_checks" '/&& format(/s/refs\/heads\/release-candidate/refs\/heads\/sami-candidate/'
 clint C9-sc-plan-push-ref 1 'INCONSISTENT' .github/sami-checks/sc.py 's/ref == "refs\/heads\/release-candidate"/ref == "refs\/heads\/sami-candidate"/'
@@ -3660,6 +3800,7 @@ clint C12-find-run-search-branch 1 "release-candidate.sh's run search names the 
 clint C13-rc-harness-candidate-branch 1 'INCONSISTENT' .github/sami/tests/release-candidate-harness.sh 's/CANDIDATE_BRANCH=release-candidate/CANDIDATE_BRANCH=sami-candidate/'
 clint C14-checks-trigger-names-none 1 'UNKNOWN: sami-checks.yml push trigger names no branch' "$cb_checks" '/^      - release-candidate$/d'
 clint C15-sc-py-empty 1 'UNKNOWN: sc.py plan push ref names no branch' .github/sami-checks/sc.py 'd'
+clint C16-candidate-job-candidate-branch 1 'INCONSISTENT' "$cb_build" '/^  candidate:$/,/^  publish:$/s/CANDIDATE_BRANCH: release-candidate/CANDIDATE_BRANCH: sami-candidate/'
 
 # --- rust-test-parity.sh ---------------------------------------------------------
 # prun <name> <want> <message regex> <rules: JSON lines>: the parity script in

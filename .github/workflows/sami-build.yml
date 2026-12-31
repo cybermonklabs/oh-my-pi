@@ -8,9 +8,9 @@ run-name: ${{ inputs.request_id && format('{0} · {1}', github.workflow, inputs.
 # sjawhar-agent[bot] can push release-candidate and sami (below), and the
 # jobs here decide what each push publishes.
 #   1. Push the composed candidate to release-candidate. That push runs every
-#      job here but publish: bazel_lock (MODULE.bazel.lock against the
-#      composed tree), carry, version, release_binary (it builds,
-#      smoke-tests and uploads the archives), attest (it attests the
+#      job here but candidate and publish: bazel_lock (MODULE.bazel.lock
+#      against the composed tree), carry, version, release_binary (it
+#      builds, smoke-tests and uploads the archives), attest (it attests the
 #      archives, their sidecars and the release notes) and
 #      release_cache_prune. The same push runs sami-checks.yml, the Rust
 #      tests (sami-rust-test.yml) among its checks; they report, and publish
@@ -23,17 +23,21 @@ run-name: ${{ inputs.request_id && format('{0} · {1}', github.workflow, inputs.
 #      (the command is in the summary) and go back to step 2. Its run reads
 #      the lock current and builds.
 #   3. Fast-forward sami to exactly that commit.
-#   4. The push to sami runs only publish; it never rebuilds. Releases use
-#      that run's attested archives, their sidecars and complete attested
-#      notes, unchanged. See publish's shared-action limitation and manual
-#      procedure below.
+#   4. The push to sami runs only candidate and publish; neither rebuilds.
+#      Releases use that run's attested archives, their sidecars and complete
+#      attested notes, unchanged. See publish's shared-action limitation and
+#      manual procedure below.
 # For a pushed sami commit that carries this file and
-# .github/sami/release-candidate.sh as they are here: with no green
-# release-candidate run of that commit, publish fails and publishes nothing. An
-# archive whose sha256 is not the one the candidate run attested is refused
-# and named with both digests, and nothing is published. A candidate whose
-# carry check named a release older than the newest one is refused too: a
-# release published after that check was not compared with it. A run on sami
+# .github/sami/release-candidate.sh as they are here: with no sami-build run
+# of a push to release-candidate at that commit, of any status, the candidate
+# job writes the notice "no candidate at <commit>: nothing to publish",
+# publish does not run, and the run is green: such a push is no release.
+# With such runs of which none is green (each failed, was cancelled, or is
+# queued or running), publish fails and publishes nothing. An archive whose
+# sha256 is not the one the candidate run attested is refused and named with
+# both digests, and nothing is published. A candidate whose carry check named
+# a release older than the newest one is refused too: a release published
+# after that check was not compared with it. A run on sami
 # other than that push (a dispatch) runs no job. A dispatch on another ref
 # builds and smoke-tests, and attests nothing, while that ref carries this
 # file: GitHub runs the dispatched ref's own sami-build.yml, so a ref whose copy
@@ -73,11 +77,12 @@ permissions:
 
 # Only release_binary may restore or save GitHub Actions caches: it sets
 # cache-mode: write, and every other job gets a cache token that can do
-# neither. Harness cases W1 to W5, W9 to W11, W13 to W22, W26, W27 and W38
-# (.github/sami/tests/run.sh) keep it so. The Rust tests, which run test code
-# with root on their runners on the same push, are in sami-rust-test.yml,
-# whose jobs have cache-mode none (its header says which cases keep it so),
-# so that code cannot write an entry that release_binary restores.
+# neither. Harness cases W1 to W5, W9 to W11, W13 to W22, W26, W27, W38 and
+# W112 to W114 (.github/sami/tests/run.sh) keep it so. The Rust tests, which
+# run test code with root on their runners on the same push, are in
+# sami-rust-test.yml, whose jobs have cache-mode none (its header says which
+# cases keep it so), so that code cannot write an entry that release_binary
+# restores.
 # https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#cache-mode
 cache-mode: none
 
@@ -827,18 +832,65 @@ jobs:
               if (later) printf "LATER %d entries a later push saved while this job ran\n", later
               printf "CACHES %d entries of this ref after, %.2f GB\n", total, s / 1e9; exit bad }' caches.tsv after.tsv
 
+  candidate:
+    # A push to sami runs this job and publish, and nothing else. This job
+    # asks whether release-candidate has a sami-build run of a push at the
+    # pushed commit, of any status (.github/sami/release-candidate.sh
+    # exists). With none, the push is no release: the job writes the notice
+    # "no candidate at <commit>: nothing to publish", publish does not run,
+    # and the run is green. Before this job every such push ended red, in
+    # publish's search for the candidate (run 53010585846). With one or more,
+    # publish runs and takes only a green one, so when none of them is green
+    # (each failed, was cancelled, or is queued or running) publish fails. A
+    # failed or incomplete query fails this job: publish does not run, and
+    # the run is red. The job holds actions: read, to list the runs, and
+    # contents: read; it has no environment, no cache-mode of its own and no
+    # cache step. Its if: is the push-to-sami test that publish's if: holds
+    # too; its checkout is publish's. publish needs it and runs only when it
+    # reads exists=true. Harness cases W101 to W115
+    # (.github/sami/tests/run.sh) keep it so.
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/sami' }}
+    name: Find a candidate run of this commit
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      exists: ${{ steps.exists.outputs.exists }}
+    env:
+      CANDIDATE_BRANCH: release-candidate
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "sami-build.yml:candidate"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Look for a candidate run
+        id: exists
+        run: bash .github/sami/release-candidate.sh exists
+
   publish:
-    # A push to sami runs only this job, and it builds nothing. It takes the
-    # green sami-build run of release-candidate at the same commit, downloads
-    # that run's archives, their sidecars and the release notes, and
-    # publishes them only after .github/sami/release-candidate.sh checks that
-    # each one is a file that run attested (its attest job, on the push,
+    # A push to sami runs only candidate and this job, and neither builds
+    # anything. This job runs when candidate found a sami-build run of
+    # release-candidate at the same commit. It takes the green one,
+    # downloads that run's archives, their sidecars and the release notes,
+    # and publishes them only after .github/sami/release-candidate.sh checks
+    # that each one is a file that run attested (its attest job, on the push,
     # signed by sami-build.yml at refs/heads/release-candidate) and that there
     # is exactly one archive and its sidecar per release target. A red
-    # release_binary or attest leaves the candidate run red, so no run is
-    # found and nothing is published; sami-checks.yml's run, the Rust tests
-    # among it, is not read. The checkout has the tags: the check names the
-    # newest release, which the candidate's notes must name.
+    # release_binary or attest leaves the candidate run red, so no green run
+    # is found, this job fails and nothing is published; sami-checks.yml's
+    # run, the Rust tests among it, is not read. The checkout has the tags:
+    # the check names the newest release, which the candidate's notes must
+    # name.
     # The complete UTF-8 release body is the verified carry-notes.md file:
     # Previous release first, then Automated build and Commit information,
     # carry findings and disclosures. No prefix or suffix may be added, so
@@ -891,13 +943,20 @@ jobs:
     #    the tag:
     #      gh release delete "$tag" --repo cybermonklabs/oh-my-pi --yes
     #      git push origin ":refs/tags/$tag"
-    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/sami' }}
+    # This job runs on candidate's if:, and only when candidate found a
+    # sami-build run of release-candidate at the commit (W101 to W115).
+    needs: candidate
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/sami' && needs.candidate.outputs.exists == 'true' }}
     runs-on: ubuntu-22.04
     environment: sami-release-tag
-    # One publish at a time: a second push to sami waits for the first, and
-    # then its notes check sees the release the first one published. GitHub
-    # keeps one waiting run per group; a third push cancels the waiting one,
-    # which then publishes nothing.
+    # One publish at a time: a second publish waits for the one that reached
+    # the group first, and then its notes check sees the release that one
+    # published. publish asks for the group when its run's candidate job has
+    # ended, so of two pushes close together the later one can publish first;
+    # the notes check then refuses the earlier one, and nothing wrong is
+    # published. GitHub keeps one waiting run per group; a third publish
+    # cancels the waiting one, which then publishes nothing. A push with no
+    # candidate run does not ask for the group.
     concurrency:
       group: sami-publish
       cancel-in-progress: false
