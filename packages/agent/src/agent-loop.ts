@@ -2350,6 +2350,8 @@ interface PreparedProviderCall {
 	context: Context;
 	promptToolWireTools: Context["tools"];
 	ownedDialect: Dialect | undefined;
+	/** Records this call's per-call messages as the previous main request's, once the provider answers it. */
+	perCallMessagesSent?: () => void;
 	/** Steering source offered to the provider for this call. */
 	liveSteering?: LiveSteeringChannel;
 	/** The run's route was chosen for this call and no pause held the run since ({@link StreamOptions.routeChosen}). */
@@ -2508,6 +2510,9 @@ async function prepareProviderCall(
 	if (config.transformProviderContext) {
 		llmContext = await config.transformProviderContext(llmContext, model, signal);
 	}
+	// After the transform, which still tells the messages rebuilt for this call by their mark.
+	const perCall = config.repeatedPerCallMessages?.settle(llmContext.messages);
+	if (perCall && perCall.messages !== llmContext.messages) llmContext = { ...llmContext, messages: perCall.messages };
 	laps?.lap("transformProviderContextMs");
 
 	let promptToolWireTools: Context["tools"];
@@ -2544,7 +2549,7 @@ async function prepareProviderCall(
 		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext, llmContext.inactiveTools);
 	}
 	laps?.lap("finishContextMs");
-	return { model, context: llmContext, promptToolWireTools, ownedDialect, laps };
+	return { model, context: llmContext, promptToolWireTools, ownedDialect, perCallMessagesSent: perCall?.sent, laps };
 }
 
 /**
@@ -2654,6 +2659,7 @@ async function streamAssistantResponse(
 	const userOnResponse = config.onResponse;
 	const captureOnResponse: AgentLoopConfig["onResponse"] = (response, modelInfo) => {
 		capturedHeaders = response.headers;
+		providerCall.perCallMessagesSent?.();
 		return userOnResponse?.(response, modelInfo);
 	};
 

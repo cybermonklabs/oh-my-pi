@@ -49,6 +49,7 @@ import {
 import { agentPauseGate } from "./pause";
 import lateToolResultPrompt from "./prompts/late-tool-result.md" with { type: "text" };
 import { filterProviderReplayMessages } from "./replay-policy";
+import { RepeatedPerCallMessages } from "./repeated-per-call-messages";
 import { SentToolDefinitions } from "./sent-tool-definitions";
 import { sameToolSchemas, sameToolSpec, type WireTools, wireModelKey } from "./wire-tools";
 import { Tokenizer } from "./tokenizer";
@@ -487,6 +488,8 @@ export class Agent {
 	#transformProviderContext?: AgentOptions["transformProviderContext"];
 	#transformSideProviderContext?: AgentOptions["transformSideProviderContext"];
 	#sentToolDefinitions = new SentToolDefinitions();
+	/** What this Agent's previous main request sent per call; side requests leave it alone. */
+	readonly #repeatedPerCallMessages = new RepeatedPerCallMessages();
 	#standbyTools: AgentTool[] = [];
 	#steeringQueue: AgentMessage[] = [];
 	#followUpQueue: AgentMessage[] = [];
@@ -2744,6 +2747,7 @@ export class Agent {
 			convertToLlm: this.#convertToLlm,
 			transformProviderContext: this.#transformProviderContext,
 			sentToolDefinitions: this.#sentToolDefinitions,
+			repeatedPerCallMessages: this.#repeatedPerCallMessages,
 			transformContext: this.#transformContext,
 			onPayload: this.#onPayload,
 			onResponse: this.#onResponse,
