@@ -2549,7 +2549,8 @@ export interface Context {
 	/**
 	 * When an extension last deliberately replaced the leading system prompt (ms since epoch). A Responses model that
 	 * binds its reasoning to the prompt prefix (`thinking.prefixBinding`) replays no reasoning from turns at or before
-	 * it, and a payload hook may not change the previous response ID such a request was built with.
+	 * it, and one that reads its input append-only no prompt notice either (`DeveloperMessage.promptChange`). A payload
+	 * hook may not change the previous response ID such a request was built with.
 	 */
 	systemPromptReplacedAt?: number;
 	messages: Message[];
