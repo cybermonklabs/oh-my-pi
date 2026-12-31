@@ -1001,10 +1001,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				...this.#stageRecall(generation, persisted.text, false),
 			};
 		}
-		if (this.#skipRecallAfterFailure()) {
-			// Delivery without recall still freezes this transcript's prompt, just like a failed recall.
-			return { context: undefined, ...this.#stageRecall(generation, "", false) };
-		}
+		if (this.#skipRecallAfterFailure()) return undefined;
 
 		const history = extractMessages(this.session.sessionManager.getEntries());
 		const queryMessages = [...history, { role: "user" as const, content: latestPrompt }];
@@ -1016,11 +1013,9 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			HINDSIGHT_RECALL_MAX_QUERY_TOKENS,
 		);
 		const { context, ok } = await this.recallForContext(truncated, signal);
-		// A cancelled turn sends nothing, so the next prompt is still the first turn.
-		if (signal?.aborted) return undefined;
-		if (this.#recallGeneration !== generation) return undefined;
-		// Delivery after a failed recall freezes the cached system prompt; preparation alone does not (#21424).
-		if (!ok) return { context: undefined, ...this.#stageRecall(generation, "", false) };
+		// A cancelled turn sends nothing, so the next prompt is still the first turn. A failed recall adopts nothing
+		// either: the session sends a later one after the newest content where a new block would break a cached prompt.
+		if (!ok || signal?.aborted || this.#recallGeneration !== generation) return undefined;
 
 		return {
 			context: context ?? undefined,
