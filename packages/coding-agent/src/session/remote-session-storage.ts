@@ -21,9 +21,10 @@
  *   keeps; the blob tier's `store` is a notification on the same port, so it is admitted before any later transcript
  *   write that names its blob;
  * - a callback in an option (a claim's `onLost`, a write's `onPublished`) is called back asynchronously;
- * - every object a caller passes (an option bag, a scope, a title update) crosses key by key through an encoder that
- *   names each key of its type (`OptionEncoder`): a key with no encoder fails the type check, and one a caller passes
- *   anyway is refused with the method and the key. A directory snapshot goes back only to the thread that made it.
+ * - every object a caller passes (an option bag, a scope, a title update, a spooled entry) crosses key by key through
+ *   an encoder that names each key of its type (`OptionEncoder`, `wireEntry`): a key with no encoder fails the type
+ *   check, and one a caller passes anyway is refused with the method and the key. A directory snapshot goes back only
+ *   to the thread that made it, and the shared coordination carries primitives alone (`SessionCoordinationValue`).
  *
  * The client mirrors the opened store's optional members exactly: the storage thread reports them at open.
  */
@@ -37,22 +38,24 @@ import type {
 	SessionStorageIndexEntry,
 	SessionStorageReadTitle,
 } from "./indexed-session-storage";
-import type {
-	SessionAcquireOptions,
-	SessionArtifactPaths,
-	SessionClaimHolder,
-	SessionClaimOptions,
-	SessionLine,
-	SessionOwnerUpdate,
-	SessionStorage,
-	SessionStorageScope,
-	SessionStorageStat,
-	SessionStorageWriteOptions,
-	SessionStorageWriter,
-	SessionWriterOptions,
-	TranscriptDirectorySnapshot,
-	TranscriptIndexSnapshot,
-	WriteTextAtomicOptions,
+import {
+	deliverSessionCoordination,
+	type SessionAcquireOptions,
+	type SessionArtifactPaths,
+	type SessionClaimHolder,
+	type SessionClaimOptions,
+	type SessionCoordination,
+	type SessionLine,
+	type SessionOwnerUpdate,
+	type SessionStorage,
+	type SessionStorageScope,
+	type SessionStorageStat,
+	type SessionStorageWriteOptions,
+	type SessionStorageWriter,
+	type SessionWriterOptions,
+	type TranscriptDirectorySnapshot,
+	type TranscriptIndexSnapshot,
+	type WriteTextAtomicOptions,
 } from "./session-storage";
 import type { SessionTitleUpdate } from "./session-title-slot";
 import {
@@ -73,6 +76,7 @@ import {
 	type StorageSnapshotProtocol,
 	type StorageWriterProtocol,
 } from "./storage-thread-protocol";
+import type { SpoolEntry } from "./storage-thread-spool";
 
 type ClientLink = RpcLink<StorageClientApi, StorageServerApi>;
 
@@ -171,6 +175,18 @@ const WRITER_OPTIONS: OptionEncoder<SessionWriterOptions> = {
 /** A scope of `refresh`, `load` and `refreshAndFindPathsById`. */
 const SCOPE: OptionEncoder<SessionStorageScope> = { dirs: copied, paths: copied, prefixes: copied };
 const TITLE_UPDATE: OptionEncoder<SessionTitleUpdate> = { title: copied, source: copied, updatedAt: copied };
+
+/**
+ * A spooled entry as it crosses: each field of `SpoolEntry` named once, so a field added to it fails the type check
+ * here until someone writes how it crosses, and a field a caller passes anyway is refused.
+ */
+function wireEntry({ id, parentId, line, ...rest }: SpoolEntry): SpoolEntry {
+	const [extra] = Object.keys(rest);
+	if (extra !== undefined) {
+		throw new TypeError(`spoolAccept: the storage thread client has no encoder for entry field ${extra}`);
+	}
+	return { id, parentId, line } satisfies Required<SpoolEntry> & Record<keyof SpoolEntry, WireData>;
+}
 
 interface GuardEntry {
 	readonly guard: () => boolean;
@@ -327,6 +343,11 @@ export interface RemoteSessionStorageOptions {
 	 * answer. A worker client never sets it: its loop is its thread's life.
 	 */
 	readonly unreferenced?: boolean;
+	/**
+	 * A subagent worker's client: every entry its managers make is handed to the storage thread's spool before it
+	 * counts as made ({@link RemoteSessionStorage.spoolAccept}), so the worker's death loses none of them.
+	 */
+	readonly spool?: boolean;
 }
 
 /** Hold this thread's event loop open through a client's ports, or let it go (see {@link RemoteSessionStorageOptions}). */
@@ -344,6 +365,19 @@ export class RemoteSessionStorage implements SessionStorage {
 	readonly blobTier?: SessionBlobTier;
 	/** Which thread this client serves, e.g. `main` or `w2`. */
 	readonly client: string;
+	/** Shared with the managers of main and the other workers through the storage thread. */
+	readonly coordination: SessionCoordination;
+	/**
+	 * Hand entries a manager made on `path` to the storage thread's spool (`./storage-thread-spool`); the call waits
+	 * for the thread's acceptance, so an entry counts as made only once the thread owns it. Present only on a
+	 * subagent worker's client: main's death is the process's.
+	 */
+	readonly spoolAccept?: (
+		path: string,
+		entries: readonly SpoolEntry[],
+		prefix: string | undefined,
+		materialize: boolean,
+	) => void;
 	readonly #link: ClientLink;
 	readonly #guards = new Set<GuardEntry>();
 	#guardCheckQueued = false;
@@ -375,6 +409,14 @@ export class RemoteSessionStorage implements SessionStorage {
 			},
 		);
 		if (options.unreferenced) holdPorts(ends, false);
+		// What the managers of other threads publish reaches this thread's managers.
+		this.#link.onNotify("coordEvent", (topic, payload) => deliverSessionCoordination(topic, payload, this));
+		this.coordination = {
+			put: (table, key, value) => this.#link.notify("coordPut", table, key, value),
+			get: (table, key) => this.#link.call("coordGet", table, key),
+			whenClear: (table, key) => this.#link.call("coordWhenClear", table, key),
+			publish: (topic, payload) => this.#link.notify("coordPublish", topic, payload),
+		};
 		this.#link.importClass<SessionStorageWriter, StorageWriterProtocol>(
 			STORAGE_WRITER_KIND,
 			remote => new RemoteWriter(remote, this),
@@ -399,7 +441,15 @@ export class RemoteSessionStorage implements SessionStorage {
 			if (!present.has(name)) Object.defineProperty(this, name, { value: undefined });
 		}
 		for (const name of STORAGE_UNSERVED_METHODS) Object.defineProperty(this, name, { value: undefined });
+		// The thread hears first that this client spools: a drop of a session this client's managers may hold then
+		// closes its spool of that path, whether or not it spooled an entry there yet.
+		if (options.spool) this.#link.notify("spoolClient");
 		if (capabilities.blobTier) this.blobTier = this.#link.callSync("blobTier") as SessionBlobTier;
+		if (options.spool) {
+			this.spoolAccept = (path, entries, prefix, materialize) => {
+				this.#link.callSync("spoolAccept", path, entries.map(wireEntry), prefix, materialize);
+			};
+		}
 	}
 
 	/** Whether the link is closed (the storage thread or this client went away). */
@@ -417,7 +467,10 @@ export class RemoteSessionStorage implements SessionStorage {
 		return this.#link.call("ping", nonce);
 	}
 
-	/** Main's exit coordinator: drain the store and release its claims, all within the one bound `boundMs`. */
+	/**
+	 * Main's exit coordinator: adopt closed clients' spooled entries, drain the store and release its claims, all within
+	 * the one bound `boundMs`.
+	 */
 	drainAndRelease(boundMs: number): Promise<StorageExitOutcome> {
 		return this.#link.call("drainAndRelease", boundMs);
 	}
