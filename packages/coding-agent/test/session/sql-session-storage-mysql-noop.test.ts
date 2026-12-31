@@ -74,6 +74,8 @@ function mysqlFake(): {
 					errno: 1142,
 				});
 			}
+			// The server's version, read once at start-up.
+			if (sql === "SELECT VERSION() AS version") return mysqlResult(0, [{ version: "8.4.0" }]);
 			if (sql.startsWith("CREATE TABLE") || sql.startsWith("ALTER TABLE")) return mysqlResult(0);
 			// A fresh table: the column probe finds nothing, so the store adds every column.
 			if (sql.startsWith("SELECT column_name")) return mysqlResult(0);
