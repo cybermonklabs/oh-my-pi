@@ -31,7 +31,7 @@ import {
 	type SessionStorageReadTitle,
 	titledBytes,
 } from "./indexed-session-storage";
-import type { JournalRevision } from "./journal-revision";
+import type { JournalRevision, JournalTitle } from "./journal-revision";
 import { isArchivedSessionPath } from "./session-archive";
 import {
 	blobExtensionForAudioMimeType,
@@ -237,6 +237,16 @@ export interface SessionLoadResult {
 	 * unset elsewhere.
 	 */
 	sourceRevision?: JournalRevision;
+	/**
+	 * With {@link sourceRevision}: a SHA-256 hasher fed exactly the stored bytes the read parsed (`sourceSize` of them),
+	 * never fed again, which a pin of that revision keeps as the bytes the row holds there.
+	 */
+	sourceStored?: Bun.CryptoHasher;
+	/**
+	 * With {@link sourceRevision}: the title metadata the read found beside the bytes, as the storage keeps it (none
+	 * where the row records none), which a pin of that revision keeps as the row's title there.
+	 */
+	sourceTitle?: JournalTitle;
 	/** The file at the path right before the read ({@link SessionStorageStat.identity}). */
 	sourceIdentity?: string;
 	contentSnapshot?: SessionContentSnapshot;
@@ -911,6 +921,8 @@ export async function loadEntriesFromFileStream(
 		options?.contentSnapshotBytes === undefined ? undefined : new SessionContentHasher(options.contentSnapshotBytes);
 	let titleSlot: SessionTitleUpdate | undefined;
 	let sourceRevision: JournalRevision | undefined;
+	let sourceStored: Bun.CryptoHasher | undefined;
+	let sourceTitle: JournalTitle | undefined;
 	try {
 		titleSlot = await visitEntriesFromFileStream(
 			filePath,
@@ -925,12 +937,15 @@ export async function loadEntriesFromFileStream(
 				chunks: options?.chunks,
 				onStart: start => {
 					sourceRevision = start.journalRevision;
+					if (sourceRevision !== undefined) sourceStored = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM);
+					sourceTitle = { title: start.title };
 				},
 				// Exactly the bytes parsed, before title folding, migrations or blob resolution.
 				onStoredChunk: chunk => {
 					storedSeen = true;
 					bytesConsumed += chunk.byteLength;
 					digests?.stored.update(chunk);
+					sourceStored?.update(chunk);
 					fingerprint?.update(chunk);
 				},
 				onChunk: digests
@@ -956,7 +971,7 @@ export async function loadEntriesFromFileStream(
 		titleSlot,
 		malformedRecords,
 		sourceSize: bytesConsumed,
-		...(sourceRevision !== undefined ? { sourceRevision } : {}),
+		...(sourceRevision !== undefined ? { sourceRevision, sourceStored, sourceTitle } : {}),
 		sourceFingerprint,
 		contentSnapshot: fingerprint?.finish().snapshot,
 		invalidHeader: entries.length > 0 ? !isValidSessionHeader(entries[0]) : malformedRecords > 0,
@@ -1099,7 +1114,11 @@ async function loadSessionText(
 ): Promise<SessionLoadResult> {
 	const reader = sessionContentReader(text, title);
 	const loaded = reader.result(await parseJsonlLenientAsync<FileEntry>(reader.body, reader));
-	if (sourceRevision !== undefined) loaded.sourceRevision = sourceRevision;
+	if (sourceRevision !== undefined) {
+		loaded.sourceRevision = sourceRevision;
+		loaded.sourceStored = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM).update(text);
+		loaded.sourceTitle = { title };
+	}
 	if (options?.digest) {
 		const stored = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM).update(text).digest("hex");
 		// A title can project a short stored transcript to a whole 256-byte slot, so the display bytes are not `text`.
@@ -1224,6 +1243,10 @@ export interface SessionFileVisit {
 	sourceSize: number | null;
 	/** See {@link SessionLoadResult.sourceRevision}. */
 	sourceRevision?: JournalRevision;
+	/** See {@link SessionLoadResult.sourceStored}. */
+	sourceStored?: Bun.CryptoHasher;
+	/** See {@link SessionLoadResult.sourceTitle}. */
+	sourceTitle?: JournalTitle;
 	/** See {@link SessionLoadResult.sourceIdentity}. */
 	sourceIdentity?: string;
 	/** Raw post-header prefix fingerprint of the bytes visited, when requested. */
@@ -1266,7 +1289,9 @@ export async function visitLoadedSession(
 		titleSlot: loaded.titleSlot,
 		malformedRecords: loaded.malformedRecords,
 		sourceSize: loaded.sourceSize ?? null,
-		...(loaded.sourceRevision !== undefined ? { sourceRevision: loaded.sourceRevision } : {}),
+		...(loaded.sourceRevision !== undefined
+			? { sourceRevision: loaded.sourceRevision, sourceStored: loaded.sourceStored, sourceTitle: loaded.sourceTitle }
+			: {}),
 		sourceIdentity: loaded.sourceIdentity,
 		contentSnapshot: loaded.contentSnapshot,
 		invalidHeader: loaded.invalidHeader,
@@ -1310,6 +1335,8 @@ export async function visitSessionFile(
 	let malformedRecords = 0;
 	let sourceSize = 0;
 	let sourceRevision: JournalRevision | undefined;
+	let sourceStored: Bun.CryptoHasher | undefined;
+	let sourceTitle: JournalTitle | undefined;
 	let sawEntry = false;
 	let invalidHeader = false;
 	let visitorError: { error: unknown } | undefined;
@@ -1341,9 +1368,12 @@ export async function visitSessionFile(
 				},
 				onStart: start => {
 					sourceRevision = start.journalRevision;
+					if (sourceRevision !== undefined) sourceStored = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM);
+					sourceTitle = { title: start.title };
 				},
 				onStoredChunk: chunk => {
 					sourceSize += chunk.byteLength;
+					sourceStored?.update(chunk);
 					fingerprint?.update(chunk);
 				},
 			},
@@ -1352,7 +1382,7 @@ export async function visitSessionFile(
 			titleSlot,
 			malformedRecords,
 			sourceSize,
-			...(sourceRevision !== undefined ? { sourceRevision } : {}),
+			...(sourceRevision !== undefined ? { sourceRevision, sourceStored, sourceTitle } : {}),
 			sourceIdentity,
 			contentSnapshot: fingerprint?.finish().snapshot,
 			invalidHeader: invalidHeader || (!sawEntry && malformedRecords > 0),
