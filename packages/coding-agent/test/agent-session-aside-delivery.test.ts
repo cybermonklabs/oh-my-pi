@@ -1287,6 +1287,25 @@ describe("AgentSession aside delivery", () => {
 		return { session, mock, texts: mock.calls.at(-1)!.context.messages.map(llmText) };
 	}
 
+	it("saves two inputs with the same words and the same time as two rows, each with its caller's tag", async () => {
+		const { session } = await queueWhileBusy(async session => {
+			const now = Date.now();
+			const clock = spyOn(Date, "now").mockReturnValue(now);
+			try {
+				await session.joinActiveTurn("the same words", undefined, { tag: "m-1" });
+				await session.joinActiveTurn("the same words", undefined, { tag: "m-2" });
+			} finally {
+				clock.mockRestore();
+			}
+		});
+		const rows = session.sessionManager
+			.getEntries()
+			.flatMap(entry => (entry.type === "message" && entry.message.role === "user" ? [entry.message] : []))
+			.filter(message => message.tag !== undefined);
+		expect(rows.map(row => row.tag)).toEqual(["m-1", "m-2"]);
+		expect(new Set(rows.map(row => row.timestamp)).size).toBe(1);
+	});
+
 	// The TUI's `->` queue shorthand while busy, messages held during compaction, RPC
 	// steer/follow_up, ACP steering, and extensions' queued sendUserMessage reach the
 	// session through these; a mid-stream prompt steer must match an idle prompt (#14093).

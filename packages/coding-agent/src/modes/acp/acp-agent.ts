@@ -487,6 +487,14 @@ const STEERING_BLOCK_STRING_FIELDS: Record<string, string[]> = {
 	resource: [],
 };
 
+const MESSAGE_ID_KEY = "dev.theorem.legion/messageId";
+
+/** The client's own ID of a message, which its saved row keeps as `tag`. */
+function messageIdOf(meta: unknown): string | undefined {
+	const id = (meta as { [key: string]: unknown } | null | undefined)?.[MESSAGE_ID_KEY];
+	return typeof id === "string" ? id : undefined;
+}
+
 /**
  * `_meta.steering.queue` of a `_session/steering` request — the omp-specific
  * opt-in routing the message to the native follow-up queue instead of the
@@ -1271,6 +1279,8 @@ export class AcpAgent implements Agent {
 			// agent-shell gate `_session/steering` on it.
 			_meta: {
 				steering: { supported: true },
+				// The agent keeps a client's ID of a message in the saved row, so only a stored session has it.
+				...(this.#persistSessions ? { [MESSAGE_ID_KEY]: true } : {}),
 				// Granted flags only, so a client never relies on one the agent does not honor.
 				...(requestedOmp === undefined ? {} : { omp: { agentTurns: this.#agentTurns } }),
 			},
@@ -1532,20 +1542,22 @@ export class AcpAgent implements Agent {
 				// flight on the session still lands on AgentSession's busy guard. Type that
 				// failure for the wire instead of letting transport.ts wrap it as a generic
 				// -32603 internal error.
-				this.#runPromptOrCommand(record, converted.text, converted.images).catch((error: unknown) => {
-					this.#finishPrompt(
-						record,
-						undefined,
-						error instanceof AgentBusyError
-							? RequestError.sessionBusy(error.message, {
-									reason: "session_busy",
-									hint: "steer|followUp|wait",
-								})
-							: error instanceof PromptPreflightError
-								? promptFailure({ message: error.message, retryable: false })
-								: error,
-					);
-				});
+				this.#runPromptOrCommand(record, converted.text, converted.images, messageIdOf(params._meta)).catch(
+					(error: unknown) => {
+						this.#finishPrompt(
+							record,
+							undefined,
+							error instanceof AgentBusyError
+								? RequestError.sessionBusy(error.message, {
+										reason: "session_busy",
+										hint: "steer|followUp|wait",
+									})
+								: error instanceof PromptPreflightError
+									? promptFailure({ message: error.message, retryable: false })
+									: error,
+						);
+					},
+				);
 
 				return await promptTurn.promise;
 			});
@@ -1901,9 +1913,14 @@ export class AcpAgent implements Agent {
 		};
 	}
 
-	async #runPromptOrCommand(record: ManagedSessionRecord, text: string, images: AgentImageContent[]): Promise<void> {
+	async #runPromptOrCommand(
+		record: ManagedSessionRecord,
+		text: string,
+		images: AgentImageContent[],
+		tag?: string,
+	): Promise<void> {
 		const promptTurn = record.promptTurn;
-		const skillResult = await this.#tryRunSkillCommand(record, text, images);
+		const skillResult = await this.#tryRunSkillCommand(record, text, images, tag);
 		if (skillResult || promptTurn?.cancelRequested) {
 			return;
 		}
@@ -1938,6 +1955,7 @@ export class AcpAgent implements Agent {
 					images,
 					origin: "outside",
 					throwOnDrop: true,
+					tag,
 				});
 				// A residual prompt can itself resolve locally (extension command,
 				// custom-TS command, file prompt template). No agent turn means no
@@ -1968,7 +1986,7 @@ export class AcpAgent implements Agent {
 
 		const extensionPromptBaseline = new Set(record.extensionUserMessageTasks);
 		// An ACP client's prompt: input from outside the session. A dropped prompt rejects, as above.
-		const agentInvoked = await record.session.prompt(text, { images, origin: "outside", throwOnDrop: true });
+		const agentInvoked = await record.session.prompt(text, { images, origin: "outside", throwOnDrop: true, tag });
 		// Extension and custom-TS commands are handled locally inside session.prompt().
 		// An ACP extension command can still call pi.sendUserMessage(), which starts
 		// an async nested prompt through the extension runtime. Keep the ACP turn
@@ -1985,6 +2003,7 @@ export class AcpAgent implements Agent {
 		record: ManagedSessionRecord,
 		text: string,
 		images: AgentImageContent[],
+		tag?: string,
 	): Promise<boolean> {
 		if (!record.session.skillsSettings?.enableSkillCommands) {
 			return false;
@@ -2000,11 +2019,10 @@ export class AcpAgent implements Agent {
 		const built = await record.session.buildUserSkillPrompt(skill, parsed);
 		// A dropped skill message starts no turn: it rejects, as a dropped prompt does, so the request fails rather than
 		// waiting for an `agent_end` that never comes.
-		await record.session.promptCustomMessage(createSkillPromptMessage(built, images), {
-			streamingBehavior: "steer",
-			origin: "outside",
-			throwOnDrop: true,
-		});
+		await record.session.promptCustomMessage(
+			{ ...createSkillPromptMessage(built, images), tag },
+			{ streamingBehavior: "steer", origin: "outside", throwOnDrop: true },
+		);
 		return true;
 	}
 
@@ -2237,6 +2255,7 @@ export class AcpAgent implements Agent {
 			const admitted = await record.session.joinActiveTurn(converted.text, converted.images, {
 				queue,
 				agentRuns: this.#agentTurns,
+				tag: messageIdOf(params._meta),
 			});
 			if (!admitted) {
 				// Not admitted only when no client prompt owns the turn:

@@ -72,6 +72,14 @@ describe("readers migrated for partial SDK startup and its first turn", () => {
 		expect(turnPersistenceReducer.read(spliced, 0, { message: unrelated }).present).toBe(false);
 	});
 
+	// If this regresses, a record whose filters hold keys of another form is read as it is: a message that the session
+	// has saved before the cut then counts as absent, and is saved again.
+	it("has a version of its own for the form of the keys that a stored filter holds", () => {
+		const { version } = turnPersistenceReducer;
+		const key = sessionMessagePersistenceKey({ ...user("a request", 10), attribution: "user", tag: "m-1" });
+		expect({ version, key }).toEqual({ version: 3, key: "user:10:user:m-1" });
+	});
+
 	it("keeps every pre-cut duplicate fenced when packed persistence states compose through JSON", () => {
 		const session = SessionManager.inMemory();
 		const older = Array.from({ length: 256 }, (_, index) => user(`older ${index}`, index + 1));

@@ -16423,7 +16423,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async joinActiveTurn(
 		text: string,
 		images?: ImageContent[],
-		options?: { queue?: "steering" | "followUp"; agentRuns?: boolean },
+		options?: { queue?: "steering" | "followUp"; agentRuns?: boolean; tag?: string },
 	): Promise<boolean> {
 		// Liveness first: an idle session hands the content back
 		// (`promptRequired` at the ACP bridge) without validating it — the
@@ -16482,6 +16482,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return await this.#queueUserMessage(expandPromptTemplate(text, [...this.#promptTemplates]), images, mode, {
 			timestamp: Date.now(),
 			rawText: text,
+			tag: options?.tag,
 			requireActiveRun: agentRun ? "any" : "client",
 			skipIdleDrain: true,
 		});
