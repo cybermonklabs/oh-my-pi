@@ -1597,6 +1597,13 @@ export function collectBlobRefHashes(value: unknown, into: Set<string>): void {
 	});
 }
 
+/** Whether {@link repairTruncatedSnapcompactFrames} changes `entry`: a compaction whose archive holds a truncated frame. */
+export function holdsTruncatedSnapcompactFrames(entry: FileEntry): boolean {
+	if (entry.type !== "compaction") return false;
+	const archive = snapcompact.getPreservedArchive(entry.preserveData);
+	return archive?.frames.some(frame => isPersistenceTruncatedString(frame.data)) ?? false;
+}
+
 /**
  * Older persistence versions truncated oversized frame base64 in place. Recover
  * those archives from their retained source text so an already-wedged session
