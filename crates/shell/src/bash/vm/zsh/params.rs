@@ -1962,7 +1962,8 @@ fn store_param_as(ex: &mut Expander<'_, '_>, pm: &Param, trace: bool, store: Sto
 /// [`builtins::resets_hash`]: crate::bash::vm::builtins::resets_hash
 fn search_var_changed(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<()> {
 	if crate::bash::vm::builtins::resets_hash(ex.k.engine.config().platform, name)
-		&& !state::hidden_local(&ex.k.root, ex.cx.store, ex.vp, name)?
+		&& !state::lookup_declared(&ex.k.root, ex.cx.store, ex.vp, name)?
+			.is_some_and(|v| v.attrs.contains(Attrs::ZSH_HIDE))
 	{
 		crate::bash::vm::builtins::flush_hash(&mut ex.k.root, ex.cx.store, ex.vp)?;
 	}
