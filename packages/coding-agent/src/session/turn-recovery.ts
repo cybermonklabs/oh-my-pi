@@ -2671,43 +2671,76 @@ export class TurnRecovery {
 
 	#discardAcceptedTerminalEmptyStop(assistantMessage: AssistantMessage): void {
 		const branch = this.#host.sessionManager.getBranchView();
-		const branchIndex = branch.findLastIndex(
+		const replyIndex = branch.findLastIndex(
 			entry =>
 				entry.type === "message" &&
 				entry.message.role === "assistant" &&
 				this.#isSameAssistantMessage(entry.message, assistantMessage),
 		);
-		const branchEntry = branchIndex >= 0 ? branch[branchIndex] : undefined;
-		// A branch entry's parent is the entry before it on the branch.
-		const parentEntry =
-			branchEntry?.parentId === null || branchEntry?.parentId === undefined ? undefined : branch[branchIndex - 1];
-		const prunePrompt = parentEntry?.type === "custom_message";
-
-		this.removeAssistantMessageFromActiveContext(assistantMessage, "accepted-terminal-empty-stop");
-		const messages = this.#host.agent.state.messages;
-		const promptIndex = lastContextIndex(messages);
-		if (prunePrompt && messages[promptIndex]?.role === "custom") {
-			this.#host.agent.replaceMessages(messages.toSpliced(promptIndex, 1));
+		// The custom prompt the reply answered is the row before it on the branch, past the rows kept out of context
+		// stored between them (a fleet row is saved where it showed, mid-run).
+		let promptIndex = replyIndex - 1;
+		while (promptIndex >= 0) {
+			const row = branch[promptIndex]!;
+			if (row.type !== "custom_message" || row.excludeFromContext !== true) break;
+			promptIndex--;
 		}
+		const promptRow = promptIndex >= 0 ? branch[promptIndex] : undefined;
+		const prompt = promptRow?.type === "custom_message" ? promptRow : undefined;
 
-		if (!branchEntry) return;
-		this.#cutBranchBefore(branch, prunePrompt ? branchIndex - 1 : branchIndex);
+		this.#takeAcceptedEmptyStopOutOfContext(assistantMessage, prompt);
+
+		if (replyIndex < 0) return;
+		this.#cutBranchOut(branch, prompt ? promptIndex : replyIndex, replyIndex);
 		this.#host.sessionManager.appendCustomEntry("accepted-terminal-empty-stop");
 	}
 
 	/**
-	 * Move the persisted leaf to the parent of `branch[cutIndex]`, dropping that entry and the rest of the
-	 * branch, then re-append the rows kept out of context that trailed it: they belong to the transcript,
-	 * not to the discarded turn, and active context keeps them too.
+	 * Takes the accepted empty reply out of the agent's messages wherever it sits, and the custom prompt it answered
+	 * when the stored branch takes that prompt off too: the last context message before the reply, when it is that
+	 * stored prompt (same type and time). A message that landed after the reply, such as an advisor card, stays.
 	 */
-	#cutBranchBefore(branch: readonly SessionEntry[], cutIndex: number): void {
-		const parentId = branch[cutIndex]!.parentId;
-		const kept = branch
-			.slice(cutIndex + 1)
-			.filter(
-				(entry): entry is CustomMessageEntry =>
-					entry.type === "custom_message" && entry.excludeFromContext === true,
-			);
+	#takeAcceptedEmptyStopOutOfContext(
+		assistantMessage: AssistantMessage,
+		prompt: CustomMessageEntry | undefined,
+	): void {
+		const messages = this.#host.agent.state.messages;
+		const conversation = expandLeftOutTurns(messages);
+		const at = this.#assistantIndex(conversation, assistantMessage);
+		if (at < 0) {
+			logger.debug("agent active context assistant removal missed", {
+				reason: "accepted-terminal-empty-stop",
+				candidateTimestamp: assistantMessage.timestamp,
+			});
+			return;
+		}
+		let promptAt: number | undefined;
+		if (prompt) {
+			let candidate = at - 1;
+			while (candidate >= 0 && isExcludedFromContext(conversation[candidate]!)) candidate--;
+			const message = conversation[candidate];
+			if (
+				message?.role === "custom" &&
+				message.customType === prompt.customType &&
+				message.timestamp === Date.parse(prompt.timestamp)
+			) {
+				promptAt = indexBeforeExpansion(messages, candidate);
+			}
+		}
+		// Taking the reply out keeps every message before it at its index, the prompt too.
+		const remaining = withoutFailedTurn(messages, conversation[at] as AssistantMessage);
+		this.#host.agent.replaceMessages(promptAt === undefined ? remaining : remaining.toSpliced(promptAt, 1));
+	}
+
+	/**
+	 * Move the persisted leaf to the parent of `branch[first]`, taking the entries at `first` and `last` off the
+	 * branch, then copy every other row stored after `branch[first]` back onto it, in order. Those rows belong to the
+	 * transcript, not to the discarded turn, and active context keeps them too: the rows kept out of context, and a
+	 * newer turn's input stored while the run's end waited.
+	 */
+	#cutBranchOut(branch: readonly SessionEntry[], first: number, last: number): void {
+		const parentId = branch[first]!.parentId;
+		const kept = branch.filter((_, index) => index > first && index !== last);
 		this.#host.withBranchTransition(() => {
 			if (parentId === null) {
 				this.#host.sessionManager.resetLeaf();
@@ -2715,17 +2748,7 @@ export class TurnRecovery {
 				this.#host.sessionManager.branch(parentId);
 			}
 		});
-		for (const entry of kept) {
-			this.#host.sessionManager.appendCustomMessageEntry(
-				entry.customType,
-				entry.content,
-				entry.display,
-				entry.details,
-				entry.attribution,
-				new Date(entry.timestamp).getTime(),
-				true,
-			);
-		}
+		if (kept.length > 0) this.#host.sessionManager.appendEntryCopies(kept);
 	}
 
 	/**
