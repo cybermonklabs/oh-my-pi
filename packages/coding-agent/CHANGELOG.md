@@ -60,6 +60,7 @@
 
 ### Fixed
 
+- A `write` or `edit` that is aborted after its change landed reports the change instead of an abort (`write` adds a note), and an aborted `write`, `edit` or `conflict://` write starts no further file write: a multi-file `edit`, magic-mode `edit` or `conflict://*` write names the files it changed and those it left.
 - A plugin's `omp.skills` (or `pi.skills`) folders in its `package.json` are read again, inside the plugin's own folder only, and a skill folder one level down (`skills/<group>/<skill>/SKILL.md`) is found again.
 - `pi.sendMessage` returns a promise again that settles with the delivery and rejects when the send fails, so an extension can tell a message that did not arrive.
 - A message that an extension sends as `aside`, or that waited for a session change, is no longer stored twice when its turn is stopped while another run still ends.
