@@ -22,6 +22,7 @@ function printSession(cwd: string, overrides: Partial<AgentSession> = {}) {
 			prompts.push(text);
 		},
 		getLastAssistantMessage: () => undefined,
+		state: { messages: [] },
 		dispose: async () => {},
 		...overrides,
 	} as unknown as AgentSession;

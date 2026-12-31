@@ -13481,6 +13481,16 @@ export class SessionManager {
 	}
 
 	/**
+	 * Whether the session file still lacks the fields {@link patchEntries} set on `entryId`. Only a patch of a line of
+	 * {@link TRANSCRIPT_READ_CAP} bytes or more can: a whole write carries it, which can fail or be skipped, appends do
+	 * not, and `close()` does not write it either. Any other patch is an appended record, which `flush()` and `close()`
+	 * report like every entry.
+	 */
+	lacksPatchOf(entryId: string): boolean {
+		return this.#oversizedLines.has(entryId) && this.#owesEdit();
+	}
+
+	/**
 	 * Append a custom message entry (for extensions) that participates in LLM context.
 	 * @param customType Hook identifier for filtering on reload
 	 * @param content Message content (string or TextContent/ImageContent array)
