@@ -631,6 +631,8 @@ import { ModelControls, type ModelControlsHost } from "./model-controls";
 import { installModelCooldownGuard } from "./model-cooldown-guard";
 import {
 	type CappedRoute,
+	type CoolingRoute,
+	describeCooldownWait,
 	keylessServing,
 	knownCoolingCause,
 	MODEL_COOLDOWN_ENTRY_TYPE,
@@ -2422,6 +2424,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * that takes the turn.
 	 */
 	#routeLeft: { run: number; generation: number } | undefined;
+	/**
+	 * The cooldown (route and end) a wait notice last named ({@link #noticeRouteWait}), and the run that named it, by
+	 * the run's abort signal (held weakly): another run names the cooldown it waits for again.
+	 */
+	#routeWaitNamed: { cooling: string; run: WeakRef<AbortSignal> } | undefined;
 	#detachUsageBeforeQueueDequeue: (() => void) | undefined;
 	#detachUsageBeforeModelCall: (() => void) | undefined;
 	/** Claude account lane (`cred:<id>`/`key:<hash>`) that served the latest Anthropic request. */
@@ -21405,7 +21412,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (signal.aborted) return { model: this.model! };
 			// A choice made while the router answered is chosen for before anything serves the earlier one.
 			if (this.requestedModel !== requested) continue;
-			if (answer.kind === "wait") return { wait: Math.max(0, answer.cooling.untilMs - Date.now()) };
+			if (answer.kind === "wait") {
+				this.#noticeRouteWait(answer.cooling, signal);
+				return { wait: Math.max(0, answer.cooling.untilMs - Date.now()) };
+			}
 			if (answer.kind === "blocked") return { blocked: this.#router.stopFor(answer.cooling) };
 			const candidate =
 				answer.kind === "model"
@@ -21430,6 +21440,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			return { model: this.model! };
 		}
+	}
+
+	/**
+	 * The route hook's answer that makes the run of `signal` wait for `cooling`: the `model-router` warning and a warn
+	 * line name the route, the cause and the end whenever the cooldown differs from the one the run named last. The
+	 * agent loop asks the hook again after each sleep, so a look that finds the same cooldown (the wall clock behind
+	 * the monotonic one) says nothing. A cooldown another failure renewed or replaced is named with its own end, and so
+	 * is one the run comes back to after it waited for another route's, so the last notice names the wait in force.
+	 */
+	#noticeRouteWait(cooling: CoolingRoute, signal: AbortSignal): void {
+		const named = `${cooling.route}@${cooling.untilMs}`;
+		const last = this.#routeWaitNamed;
+		if (last?.cooling === named && last.run.deref() === signal) return;
+		this.#routeWaitNamed = { cooling: named, run: new WeakRef(signal) };
+		this.emitNotice("warning", describeCooldownWait(cooling), "model-router");
+		logger.warn("Run waits for a cooling model route", {
+			sessionId: this.sessionManager.getSessionId(),
+			route: cooling.route,
+			cause: cooling.cause,
+			until: new Date(cooling.untilMs).toISOString(),
+			waitMs: Math.max(0, cooling.untilMs - Date.now()),
+		});
 	}
 
 	/**
