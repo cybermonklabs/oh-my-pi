@@ -642,6 +642,7 @@ import {
 	providerRefusalData,
 	refusalReportFileName,
 } from "./provider-refusal";
+import { pendingRequestCaptures, settleRequestCapture } from "./provider-request-capture";
 import {
 	isAdvisorCard,
 	isDisplayableQueuedMessage,
@@ -821,6 +822,7 @@ import { cfgAdvisorEnabled, cfgAdvisorMaxNotesPerUpdate } from "../advisor/setti
 import { cfgDisasmBackend } from "../disasm/active";
 import { cfgBrowserEnabled, cfgBrowserFreezeOnTurnEnd, cfgBrowserIdleCloseSec } from "../tools/browser/settings";
 import {
+	cfgCaptureProviderRequests,
 	cfgClaudeResets,
 	cfgCodexResets,
 	cfgDefaultThinkingLevel,
@@ -2288,6 +2290,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#turnIndex = 0;
 	#messageEndPersistenceTail: Promise<void> = Promise.resolve();
 	#pendingMessageEndPersistence = new Map<string, Promise<void>>();
+	/** The reply whose request capture settles before the reply is stored; its tool results wait behind it. */
+	#settlingJournalCapture?: AgentMessage;
+	/**
+	 * A reply kept although the user interrupted while its request capture settled. Run output of its prompt that ended
+	 * before the interrupt and waited behind the settle is kept with it; of tool results, only those of kept replies.
+	 */
+	#keptAcrossInterrupt?: {
+		promptGeneration: number;
+		sessionGeneration: number;
+		owned: () => boolean;
+		branchSelectionVersion: number;
+		callIds: Set<string>;
+	};
 	#sentImages: SentImages | undefined;
 	readonly #persistedMessageKeys = new TurnPersistenceIndex();
 	readonly #promptPreludes = new WeakMap<AgentMessage, boolean>();
@@ -6960,6 +6975,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			| PythonExecutionMessage
 			| FileMentionMessage,
 	): string {
+		if (message.role === "assistant" && !message.requestCapture) {
+			// A reply of an opted-in session says why it has no capture.
+			const optIn = cfgCaptureProviderRequests.provenance(this.settings);
+			if ((optIn === "global" || optIn === "overlay") && cfgCaptureProviderRequests.get(this.settings)) {
+				message.requestCapture = { status: "UNCAPTURED", reason: "no-capture" };
+			}
+		}
 		const entryId = this.sessionManager.appendMessage(message);
 		if (message.role === "assistant") {
 			(message as PersistedAssistantMessage)[kPersistedSessionEntryId] = entryId;
@@ -7024,12 +7046,37 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (lastAssistant?.role !== "assistant") return;
 		const knownCalls = new Set(lastAssistant.content.flatMap(block => (block.type === "toolCall" ? [block.id] : [])));
+		// A reply whose request capture still settles is not stored yet: its results go behind it.
+		const deferred: AgentMessage[] | undefined =
+			this.#settlingJournalCapture === lastAssistant || pendingRequestCaptures.has(lastAssistant) ? [] : undefined;
 		for (let index = start; index < messages.length; index++) {
 			const message = messages[index];
 			if (message.role !== "toolResult" || !knownCalls.has(message.toolCallId)) continue;
 			if (semanticToolResult(message.toolName, message)?.toolName === "rewind") continue;
-			this.#persistSessionMessageIfMissing(message);
+			if (deferred) deferred.push(message);
+			else this.#persistSessionMessageIfMissing(message);
 		}
+		if (!deferred?.length) return;
+		// Queued, not awaited: the capture can wait for a switch to commit or roll back, and the switch waits for this.
+		const owned = this.#transcriptOwner();
+		const sessionGeneration = this.#sessionGeneration;
+		const branchSelectionVersion = this.sessionManager.getBranchSelectionVersion();
+		const assistant = lastAssistant;
+		const ownsJournal = () => owned() && this.sessionManager.getBranchSelectionVersion() === branchSelectionVersion;
+		this.#messageEndPersistenceTail = this.#messageEndPersistenceTail
+			.then(async () => {
+				if (
+					(this.#sessionGeneration !== sessionGeneration &&
+						(await this.#sessionGenerationChanged(sessionGeneration))) ||
+					!this.#sessionMessageAlreadyPersisted(assistant)
+				)
+					return;
+				for (const message of deferred) {
+					if (!ownsJournal()) return;
+					this.#persistSessionMessageIfMissing(message);
+				}
+			})
+			.catch(error => logger.warn("Persisting disconnected tool results failed", { error: String(error) }));
 	}
 
 	#noteRunStart(): void {
@@ -7226,12 +7273,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// An abort ends the prompt, not the conversation: input the run took stays part of it.
 		const runOutput = message.role === "assistant" || message.role === "toolResult";
 		if (runOutput ? this.#promptGeneration !== promptGeneration : !owned()) {
-			// The message has already left the agent queue. If it was a deferred TTSR
-			// delivery, queue cleanup cannot clear its reservation.
-			if (message.role === "custom" && message.customType === "ttsr-injection") {
-				this.#ttsr.releaseDeferredReservationFromDetails(message.details);
+			// No await on this path unless a reply was kept behind a settled capture.
+			const keep =
+				runOutput &&
+				this.#keptAcrossInterrupt?.promptGeneration === promptGeneration &&
+				(await this.#keptBehindSettledCapture(promptGeneration, owned));
+			if (keep && message.role === "toolResult") {
+				if (
+					this.#keptAcrossInterrupt?.callIds.delete(message.toolCallId) &&
+					(message.isError || semanticToolResult(message.toolName, message)?.toolName !== "rewind")
+				) {
+					this.#persistSessionMessageIfMissing(message);
+				}
+				return;
 			}
-			return;
+			if (!keep) {
+				// The message has already left the agent queue. If it was a deferred TTSR
+				// delivery, queue cleanup cannot clear its reservation.
+				if (message.role === "custom" && message.customType === "ttsr-injection") {
+					this.#ttsr.releaseDeferredReservationFromDetails(message.details);
+				}
+				return;
+			}
 		}
 		if (message.role === "hookMessage" || message.role === "custom") {
 			// One-run instructions must not return from persisted history: prewalk
@@ -7272,7 +7335,72 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#saveRefusalReport(message);
 			return;
 		}
+		if (message.role === "assistant" && pendingRequestCaptures.has(message)) {
+			const sessionGeneration = this.#sessionGeneration;
+			const branchSelectionVersion = this.sessionManager.getBranchSelectionVersion();
+			this.#settlingJournalCapture = message;
+			try {
+				await settleRequestCapture(message);
+				// An abort ends the prompt, not its journal. A switch can still roll back; a committed switch, a reset or
+				// another branch disowns the reply.
+				if (
+					(this.#sessionGeneration !== sessionGeneration &&
+						(await this.#sessionGenerationChanged(sessionGeneration))) ||
+					!owned() ||
+					this.sessionManager.getBranchSelectionVersion() !== branchSelectionVersion ||
+					this.#sessionMessageAlreadyPersisted(message)
+				)
+					return;
+			} finally {
+				this.#settlingJournalCapture = undefined;
+			}
+			if (this.#promptGeneration !== promptGeneration) {
+				this.#persistSessionMessageIfMissing(message, archiveFrames);
+				this.#keepAcrossInterrupt(message, promptGeneration, sessionGeneration, owned, branchSelectionVersion);
+				return;
+			}
+		}
 		this.#persistSessionMessageIfMissing(message, archiveFrames);
+		// After an interrupt, only a reply kept behind a settled capture (above) gets here.
+		if (message.role === "assistant" && this.#promptGeneration !== promptGeneration) {
+			const branchSelectionVersion = this.sessionManager.getBranchSelectionVersion();
+			this.#keepAcrossInterrupt(message, promptGeneration, this.#sessionGeneration, owned, branchSelectionVersion);
+		}
+	}
+
+	/** Once `reply` is stored after an interrupt, the results of its tool calls and later run output of its prompt follow it. */
+	#keepAcrossInterrupt(
+		reply: AssistantMessage,
+		promptGeneration: number,
+		sessionGeneration: number,
+		owned: () => boolean,
+		branchSelectionVersion: number,
+	): void {
+		if (!this.#sessionMessageAlreadyPersisted(reply)) return;
+		const kept =
+			this.#keptAcrossInterrupt?.promptGeneration === promptGeneration ? this.#keptAcrossInterrupt : undefined;
+		const callIds = kept?.callIds ?? new Set<string>();
+		for (const block of reply.content) if (block.type === "toolCall") callIds.add(block.id);
+		this.#keptAcrossInterrupt = kept ?? {
+			promptGeneration,
+			sessionGeneration,
+			owned,
+			branchSelectionVersion,
+			callIds,
+		};
+	}
+
+	/** Whether run output of a prompt that an interrupt ended follows a reply kept behind its settled capture. */
+	async #keptBehindSettledCapture(promptGeneration: number, owned: () => boolean): Promise<boolean> {
+		const kept = this.#keptAcrossInterrupt;
+		if (kept?.promptGeneration !== promptGeneration) return false;
+		// As for that reply: a switch can still roll back; a committed switch, a reset or another branch disowns it.
+		if (
+			this.#sessionGeneration !== kept.sessionGeneration &&
+			(await this.#sessionGenerationChanged(kept.sessionGeneration))
+		)
+			return false;
+		return kept.owned() && owned() && kept.branchSelectionVersion === this.sessionManager.getBranchSelectionVersion();
 	}
 
 	/** Keep the shareable timeline separate from opt-in, request-tagged raw payloads; a write failure must not change recovery. */
