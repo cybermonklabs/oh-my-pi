@@ -579,7 +579,6 @@ fn findcmd(ctx: &mut Ctx<'_, '_>, name: &[u8], defpath: bool) -> Result<Option<B
 	}
 	if !defpath
 		&& let Some(Record::CmdHash { path, .. }) = ctx.record(Key::CmdHash(BStr::new(name)))?
-		&& iscom(ctx, &path)?
 	{
 		return Ok(Some(path));
 	}
