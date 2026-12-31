@@ -11290,8 +11290,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#isDisposed = true;
 		this.#wakeInFlightDrainWaiters();
 		this.#wakeQueueDrainWaiters();
-		// What a park held ends without its turn: it sees `#isDisposed`.
-		void this.releaseParkHold();
 		for (const dispose of this.#disposers.splice(0)) dispose();
 		if (this.#runActive) this.#closeRun();
 		this.#modelDiscoveryAbortController.abort();
