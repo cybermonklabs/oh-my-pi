@@ -198,7 +198,10 @@ export interface VisitEntriesFromFileStreamOptions {
 export interface LoadSessionOptions {
 	/** Propagate ENOENT instead of treating the path as a new empty session. */
 	throwIfMissing?: boolean;
-	/** Record {@link SessionLoadResult.sourceFingerprint} for a later {@link sessionSnapshotFingerprint} comparison. */
+	/**
+	 * Record {@link SessionLoadResult.sourceFingerprint} for a later {@link sessionSnapshotFingerprint} comparison, and
+	 * {@link SessionLoadResult.sourceDigest}.
+	 */
 	digest?: boolean;
 	/** Verify this many raw post-header bytes from the snapshot actually loaded. */
 	contentSnapshotBytes?: number;
@@ -232,6 +235,12 @@ export interface SessionLoadResult {
 	 * a fail-closed open compares to tell whether this parse still describes the stored session.
 	 */
 	sourceFingerprint?: string;
+	/**
+	 * The SHA-256, in hex, of the stored bytes parsed (`sourceSize` of them, before any title slot is laid over their
+	 * head), when the load was asked for a digest: what a later read of the path compares its first bytes with, to tell
+	 * whether the store still holds what this load read.
+	 */
+	sourceDigest?: string;
 	/** Whether non-empty session data was found without a valid leading session header. */
 	invalidHeader: boolean;
 }
@@ -929,9 +938,10 @@ export async function loadEntriesFromFileStream(
 		if (options?.throwIfMissing || !isEnoent(err)) throw err;
 	}
 	let sourceFingerprint: string | undefined;
+	let sourceDigest: string | undefined;
 	if (digests) {
-		const stored = digests.stored.digest("hex");
-		sourceFingerprint = snapshotFingerprint(stored, digests.display?.digest("hex") ?? stored);
+		sourceDigest = digests.stored.digest("hex");
+		sourceFingerprint = snapshotFingerprint(sourceDigest, digests.display?.digest("hex") ?? sourceDigest);
 	}
 	return {
 		entries,
@@ -939,6 +949,7 @@ export async function loadEntriesFromFileStream(
 		malformedRecords,
 		sourceSize: bytesConsumed,
 		sourceFingerprint,
+		sourceDigest,
 		contentSnapshot: fingerprint?.finish().snapshot,
 		invalidHeader: entries.length > 0 ? !isValidSessionHeader(entries[0]) : malformedRecords > 0,
 	};
@@ -1086,6 +1097,9 @@ async function loadSessionText(
 			? new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM).update(overlayTitleSlotContent(text, title)).digest("hex")
 			: stored;
 		loaded.sourceFingerprint = snapshotFingerprint(stored, display);
+		// The text a whole read decodes: the stored bytes, unless they start with a byte-order mark or hold invalid
+		// UTF-8, and then a later read of the stored bytes reads as changed.
+		loaded.sourceDigest = stored;
 	}
 	return loaded.invalidHeader ? { ...loaded, entries: [] } : loaded;
 }
@@ -1205,6 +1219,8 @@ export interface SessionFileVisit {
 	sourceIdentity?: string;
 	/** Raw post-header prefix fingerprint of the bytes visited, when requested. */
 	contentSnapshot?: SessionContentSnapshot;
+	/** {@link SessionLoadResult.sourceDigest} of the `sourceSize` bytes visited, when the visit was asked for a digest. */
+	sourceDigest?: string;
 	/** Non-empty session data without a valid leading session header: nothing was visited. */
 	invalidHeader: boolean;
 }
@@ -1245,6 +1261,7 @@ export async function visitLoadedSession(
 		sourceSize: loaded.sourceSize ?? null,
 		sourceIdentity: loaded.sourceIdentity,
 		contentSnapshot: loaded.contentSnapshot,
+		sourceDigest: loaded.sourceDigest,
 		invalidHeader: loaded.invalidHeader,
 	};
 }
@@ -1290,6 +1307,7 @@ export async function visitSessionFile(
 	let visitorError: { error: unknown } | undefined;
 	const fingerprint =
 		options.contentSnapshotBytes === undefined ? undefined : new SessionContentHasher(options.contentSnapshotBytes);
+	const digest = options.digest ? new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM) : undefined;
 	try {
 		const titleSlot = await visitEntriesFromFileStream(
 			filePath,
@@ -1317,6 +1335,7 @@ export async function visitSessionFile(
 				onStoredChunk: chunk => {
 					sourceSize += chunk.byteLength;
 					fingerprint?.update(chunk);
+					digest?.update(chunk);
 				},
 			},
 		);
@@ -1326,6 +1345,7 @@ export async function visitSessionFile(
 			sourceSize,
 			sourceIdentity,
 			contentSnapshot: fingerprint?.finish().snapshot,
+			sourceDigest: digest?.digest("hex"),
 			invalidHeader: invalidHeader || (!sawEntry && malformedRecords > 0),
 		};
 	} catch (caught) {
