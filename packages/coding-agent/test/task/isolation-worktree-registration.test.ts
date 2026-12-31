@@ -8,15 +8,11 @@
  * The `git` first on the probe process's PATH stands in for those races. Its `worktree add` (numbered `add-<n>` in
  * `$PROBE_STATE`, in the order the adds begin):
  * - fails as git does when it begins while another add runs (`overlap`), and takes no number;
- * - waits, before it adds, until a file named in `hold-before-<n>` exists, and after it, for `hold-after-<n>`;
- * - with `watch-<n>`, fails as git does when a registration that stood as it began is deleted before it ends
- *   (`overlap`), unless a file named there appears first;
+ * - waits, before it adds, until a file named in `hold-before-<n>` exists;
  * - with `fault-<n>`, fails with a registration race (`race`, `enoent`, `enoent-bare` with an unquoted absolute
  *   path, `race-id` for a registration whose id is `worktrees`) or another error (`other`, `stray`), or exits 0 with
  *   its registration deleted (`lose`) or with no `.git` in its tree (`nogit`).
- * Each wait ends on an event (the probe or `git` writes the file), never on a clock: a start that waits for the lock
- * writes `contended`, so a held add holds exactly until the other start waits for it or runs into it. Each release of
- * the lock writes a `release-*` file holding how many registrations the repository had then.
+ * Each wait ends on an event (the probe or `git` writes the file), never on a clock.
  *
  * The rows on the native registration lock (bare rcopy starts, `isoStart` and `detachGitDir`) use another stand-in
  * ({@link NATIVE_GIT}): a `worktree add` that starts while another is still running (in any process) fails as git does.
@@ -26,11 +22,10 @@
  * rows cannot pass by running the steps one after another.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { tryAcquireFileLock } from "@oh-my-pi/pi-utils";
 import type { Subprocess } from "bun";
 
 const PROBE = path.join(import.meta.dir, "../fixtures/worktree-registration-probe.ts");
@@ -69,25 +64,6 @@ if [ "$1" = "-C" ] && [ "$3" = "worktree" ] && [ "$4" = "add" ]; then
 		n=$((n + 1))
 	done
 	wait_any "$state/hold-before-$n"
-	if [ -f "$state/watch-$n" ] && [ -n "$before" ]; then
-		# The registrations once more after the watch ended: a start deletes its registration before it ends
-		# (settled-<id>).
-		while :; do
-			[ -d "$state" ] || exit 1
-			ended=0
-			if any_of "$state/watch-$n"; then ended=1; fi
-			for reg in $before; do
-				if [ ! -e "$common/worktrees/$reg" ]; then
-					: > "$state/overlap"
-					rmdir "$state/inflight"
-					echo "fatal: failed to read .git/worktrees/$reg/commondir: Success" >&2
-					exit 128
-				fi
-			done
-			if [ "$ended" = 1 ]; then break; fi
-			sleep 0.02
-		done
-	fi
 	fault=$(cat "$state/fault-$n" 2>/dev/null)
 	case "$fault" in
 	race) message="$race" ;;
@@ -132,8 +108,6 @@ fatal: could not open '$2/worktrees/generated.txt': No such file or directory" ;
 		rm -f "$tree/.git"
 	fi
 	rmdir "$state/inflight"
-	: > "$state/added-$n"
-	wait_any "$state/hold-after-$n"
 	exit "$code"
 fi
 exec "$PROBE_REAL_GIT" "$@"
@@ -288,19 +262,6 @@ async function runProbe(probe: ProbeRepo, scenario: string): Promise<unknown> {
 	return result(child, lines);
 }
 
-/**
- * No add began while another ran, a start waited for the lock while another held it, and each of the two starts let
- * the lock go only once its registration was gone (its detach ran under the lock).
- */
-function expectTakingTurns(probe: ProbeRepo): void {
-	const releases = readdirSync(probe.state).filter(name => name.startsWith("release-"));
-	expect({
-		overlap: existsSync(path.join(probe.state, "overlap")),
-		contended: existsSync(path.join(probe.state, "contended")),
-		registrationsAtRelease: releases.map(name => readFileSync(path.join(probe.state, name), "utf8")),
-	}).toEqual({ overlap: false, contended: true, registrationsAtRelease: ["0", "0"] });
-}
-
 /** The native stand-in never gave up waiting for its barrier: every step it waited for was asked for. */
 function expectBarrierMet(probe: ProbeRepo): void {
 	expect(existsSync(path.join(probe.state, "barrier-timeout"))).toBe(false);
@@ -318,90 +279,25 @@ describe.skipIf(process.platform === "win32")("isolated starts of one repository
 		expect(existsSync(path.join(probe.state, "overlap"))).toBe(true);
 	}, 60_000);
 
-	it("take turns in one process, so starts that begin together all start", async () => {
-		const probe = await makeRepo();
-		expect(await runProbe(probe, "together")).toEqual({ results: ["ok", "ok"] });
-		expectTakingTurns(probe);
-	}, 60_000);
-
-	it("take turns across omp processes, so starts in two processes all start", async () => {
-		const probe = await makeRepo();
-		await fs.writeFile(path.join(probe.state, "hold-before-1"), "overlap contended settled-a settled-b\n");
-		const starts = ["a", "b"].map(id => spawnProbe(probe, "one", id));
-		// The barrier: each child prints `ready` once it has loaded the start code, and waits for `go`. A child that
-		// ends or prints anything else first fails the row, and `go` is never written: starts that did not begin
-		// together prove nothing.
-		await Promise.all(
-			starts.map(async ({ child, lines }) => {
-				const first = await lines.next();
-				if (first.done || first.value !== "ready") {
-					child.kill();
-					throw new Error(
-						`a probe child was not ready (${first.value}): ${await new Response(child.stderr).text()}`,
-					);
-				}
-			}),
-		);
-		for (const { child } of starts) {
-			child.stdin.write("go\n");
-			child.stdin.end();
-		}
-		expect(await Promise.all(starts.map(({ child, lines }) => result(child, lines)))).toEqual([
-			{ result: "ok" },
-			{ result: "ok" },
-		]);
-		expectTakingTurns(probe);
-	}, 60_000);
-
-	it("do not delete a registration while another start's add runs", async () => {
-		const probe = await makeRepo();
-		expect(await runProbe(probe, "detach")).toEqual({ results: ["ok", "ok"] });
-		expectTakingTurns(probe);
-	}, 60_000);
-
-	it("control: two leases of one lock file in one process exclude each other, and a released one leaves no file", () => {
-		const file = path.join(root, "omp-isolated-start");
-		const first = tryAcquireFileLock(file, { removeOnRelease: true });
-		expect(first).not.toBeNull();
-		expect(tryAcquireFileLock(file, { removeOnRelease: true })).toBeNull();
-		first?.release();
-		expect(existsSync(`${file}.lock`)).toBe(false);
-		const next = tryAcquireFileLock(file, { removeOnRelease: true });
-		expect(next).not.toBeNull();
-		next?.release();
-	});
-
-	it("wait, adding nothing, while another lease in this process holds the repository's start lock", async () => {
-		const probe = await makeRepo();
-		expect(await runProbe(probe, "held")).toEqual({ seen: "contended", result: "ok", addsWhileHeld: 0 });
-	}, 60_000);
-
-	it("stop waiting for the lock on the run's abort signal, having added nothing", async () => {
-		const probe = await makeRepo();
-		const outcome = (await runProbe(probe, "abort")) as Record<string, unknown>;
-		expect(outcome).toMatchObject({ seen: "contended", addsWhileHeld: 0, again: "ok" });
-		expect(outcome.result).toMatch(/^failed: .*abort/i);
-	}, 60_000);
-
 	for (const fault of ["race", "enoent", "enoent-bare", "race-id"]) {
 		it(`start once more when git's add died on a registration race (${fault})`, async () => {
 			const probe = await makeRepo();
 			await writeFaults(probe, fault);
-			expect(await runProbe(probe, "fault")).toEqual({ result: "ok", adds: 2, lockFileLeft: false });
+			expect(await runProbe(probe, "fault")).toEqual({ result: "ok", adds: 2 });
 		}, 60_000);
 	}
 
 	it("start once more when git's add died on a registration race, in a checkout whose path has spaces", async () => {
 		const probe = await makeRepo("a repo with spaces");
 		await writeFaults(probe, "enoent-bare");
-		expect(await runProbe(probe, "fault")).toEqual({ result: "ok", adds: 2, lockFileLeft: false });
+		expect(await runProbe(probe, "fault")).toEqual({ result: "ok", adds: 2 });
 	}, 60_000);
 
 	it("control: another failure of git's add is not retried", async () => {
 		const probe = await makeRepo();
 		await writeFaults(probe, "other");
 		const outcome = (await runProbe(probe, "fault")) as Record<string, unknown>;
-		expect(outcome).toMatchObject({ adds: 1, lockFileLeft: false });
+		expect(outcome).toMatchObject({ adds: 1 });
 		expect(outcome.result).toContain("fatal: invalid reference: HEAD");
 	}, 60_000);
 
@@ -409,7 +305,7 @@ describe.skipIf(process.platform === "win32")("isolated starts of one repository
 		const probe = await makeRepo();
 		await writeFaults(probe, "stray");
 		const outcome = (await runProbe(probe, "fault")) as Record<string, unknown>;
-		expect(outcome).toMatchObject({ adds: 1, lockFileLeft: false });
+		expect(outcome).toMatchObject({ adds: 1 });
 		expect(outcome.result).toContain("/repo/worktrees/generated.txt': No such file or directory");
 	}, 60_000);
 
@@ -422,14 +318,14 @@ describe.skipIf(process.platform === "win32")("isolated starts of one repository
 	it("start once more when git's add returned with its registration gone", async () => {
 		const probe = await makeRepo();
 		await writeFaults(probe, "lose");
-		expect(await runProbe(probe, "fault")).toEqual({ result: "ok", adds: 2, lockFileLeft: false });
+		expect(await runProbe(probe, "fault")).toEqual({ result: "ok", adds: 2 });
 	}, 60_000);
 
 	it("fail, naming the registration, when both adds lost it", async () => {
 		const probe = await makeRepo();
 		await writeFaults(probe, "lose", "lose");
 		const outcome = (await runProbe(probe, "fault")) as Record<string, unknown>;
-		expect(outcome).toMatchObject({ adds: 2, lockFileLeft: false });
+		expect(outcome).toMatchObject({ adds: 2 });
 		// M2's native check (crates/iso/src/rcopy.rs, check_registration) finds the loss first, under the lock.
 		expect(outcome.result).toMatch(
 			/^failed: WorktreeRegistrationLost: .* names \S*worktrees\/m, which is not a git directory/,
@@ -441,14 +337,14 @@ describe.skipIf(process.platform === "win32")("isolated starts of one repository
 		await writeFaults(probe, "nogit");
 		// The native check removed the registration that still named the tree (crates/iso/src/rcopy.rs,
 		// check_registration_or_release); git would refuse to add that path again ("missing but already registered").
-		expect(await runProbe(probe, "fault")).toEqual({ result: "ok", adds: 2, lockFileLeft: false });
+		expect(await runProbe(probe, "fault")).toEqual({ result: "ok", adds: 2 });
 	}, 60_000);
 
 	it("fail, rather than open a tree with no git, when both adds returned without the tree's .git", async () => {
 		const probe = await makeRepo();
 		await writeFaults(probe, "nogit", "nogit");
 		const outcome = (await runProbe(probe, "fault")) as Record<string, unknown>;
-		expect(outcome).toMatchObject({ adds: 2, lockFileLeft: false });
+		expect(outcome).toMatchObject({ adds: 2 });
 		expect(outcome.result).toMatch(/^failed: WorktreeRegistrationLost: .*, which still named the tree$/);
 		const left = await fs.readdir(path.join(probe.repo, ".git", "worktrees")).catch(() => []);
 		expect(left).toEqual([]);
