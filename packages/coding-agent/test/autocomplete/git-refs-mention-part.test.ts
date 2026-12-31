@@ -1,7 +1,7 @@
 /**
  * Contract: the Git mention list reads its recent commits with one `git log` process, not the native log, and
  * branches, tags and status do not wait for it. Its rows are the ones the native log gave; without git, or with a
- * failing git, the list works without commits and shows no error.
+ * failing git, the list works without commits and shows no error. Reading them runs no program the repository names.
  */
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -45,6 +45,24 @@ function repository(subjects: readonly string[]): string {
 		git(dir, "commit", "-q", "-m", subject);
 	}
 	return dir;
+}
+
+/** Gives the newest commit a signature, which no key made. */
+function signHead(dir: string): void {
+	const commit = Bun.spawnSync(["git", "cat-file", "commit", "HEAD"], { cwd: dir }).stdout.toString();
+	const signed = commit.replace(
+		"\n\n",
+		"\ngpgsig -----BEGIN PGP SIGNATURE-----\n x\n -----END PGP SIGNATURE-----\n\n",
+	);
+	const write = ["git", "hash-object", "-t", "commit", "-w", "--stdin"];
+	git(
+		dir,
+		"update-ref",
+		"HEAD",
+		Bun.spawnSync(write, { cwd: dir, stdin: Buffer.from(signed) })
+			.stdout.toString()
+			.trim(),
+	);
 }
 
 const commitQuery: MentionQuery = {
@@ -117,6 +135,28 @@ describe("GitRefsMentionPart recent commits", () => {
 		expect(result).not.toBe("no answer");
 		expect(rows(result === "no answer" ? null : result)).toEqual(expected);
 		expect(expected.map(row => row.slice(8))).toEqual([...subjects].reverse());
+	});
+
+	it("lists signed commits and runs no signature checker that the repository's config names", async () => {
+		const dir = repository(["first", "second"]);
+		const outside = TempDir.createSync("pi-named-program-");
+		temps.push(outside);
+		const ran = path.join(outside.path(), "ran");
+		const program = path.join(outside.path(), "program");
+		fs.writeFileSync(program, `#!/bin/sh\ntouch '${ran}'\nexit 1\n`);
+		fs.chmodSync(program, 0o755);
+		signHead(dir);
+		git(dir, "config", "log.showSignature", "true");
+		git(dir, "config", "gpg.program", program);
+		git(dir, "log", "--oneline");
+		expect(fs.existsSync(ran)).toBe(true);
+		fs.rmSync(ran);
+
+		const result = await answer(new GitRefsMentionPart(() => dir), commitQuery);
+
+		expect(result).not.toBe("no answer");
+		expect(rows(result === "no answer" ? null : result).map(row => row.slice(8))).toEqual(["second", "first"]);
+		expect(fs.existsSync(ran)).toBe(false);
 	});
 
 	it("works without commits and shows no error when git is not on the PATH", async () => {

@@ -33,6 +33,13 @@ const COMMIT_LOG_TIMEOUT_MS = 10_000;
 const COMMIT_LOG_WAIT_MS = 250;
 /** Variables that point git at another repository than the one its working dir is in. */
 const GIT_LOCATION_ENV = ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"] as const;
+/**
+ * The list reads a repository before anyone has trusted it, so its git runs no program that the repository's config
+ * names, as the native reads do: no fsmonitor hook (empty, since git before 2.36 would run `false` as a hook), no
+ * signature checker, and no remote command for a lazy fetch.
+ */
+const GIT_UNTRUSTED_ARGS = ["-c", "core.fsmonitor=", "-c", "log.showSignature=false"] as const;
+const GIT_UNTRUSTED_ENV = { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" } as const;
 const SNAPSHOT_TTL_MS = 15_000;
 const HEX_PREFIX_RE = /^[0-9a-f]{5,40}$/i;
 const TAG_HINT_RE = /^v\d/i;
@@ -44,7 +51,12 @@ const TAG_HINT_RE = /^v\d/i;
  * process's exit) ends it.
  */
 async function gitLogOnelines(cwd: string, count: number): Promise<string[]> {
-	const env: Record<string, string | undefined> = { ...Bun.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" };
+	const env: Record<string, string | undefined> = {
+		...Bun.env,
+		...GIT_UNTRUSTED_ENV,
+		GIT_OPTIONAL_LOCKS: "0",
+		GIT_TERMINAL_PROMPT: "0",
+	};
 	for (const name of GIT_LOCATION_ENV) delete env[name];
 	let child: Bun.Subprocess<"ignore", "pipe", "ignore"> | undefined;
 	const stop = () => child?.kill();
@@ -53,7 +65,18 @@ async function gitLogOnelines(cwd: string, count: number): Promise<string[]> {
 	timer.unref();
 	try {
 		child = Bun.spawn(
-			["git", "-C", cwd, "--no-pager", "log", `-${count}`, "--oneline", "--no-decorate", "--no-color"],
+			[
+				"git",
+				...GIT_UNTRUSTED_ARGS,
+				"-C",
+				cwd,
+				"--no-pager",
+				"log",
+				`-${count}`,
+				"--oneline",
+				"--no-decorate",
+				"--no-color",
+			],
 			{
 				env,
 				stdin: "ignore",
