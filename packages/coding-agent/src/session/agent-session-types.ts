@@ -130,6 +130,8 @@ export interface HandedOffJob {
 
 /** A no-turn append. Held records are all made and saved before any of their paints run. */
 export interface IdleRecord {
+	/** The message it appends, by which a withdrawal finds the record while it is held. */
+	readonly message?: AgentMessage;
 	readonly make?: () => void;
 	readonly save?: () => void;
 	readonly paint?: () => void;

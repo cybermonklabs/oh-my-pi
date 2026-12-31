@@ -116,13 +116,22 @@ type CustomMessagePayloadField =
 	| "display"
 	| "details"
 	| "attribution"
-	| "excludeFromContext";
+	| "excludeFromContext"
+	| "tag";
 
 /** Public input accepted by `pi.sendMessage` and `AgentSession.sendCustomMessage`. */
 export type CustomMessagePayload<T = unknown> = string | Partial<Pick<CustomMessage<T>, CustomMessagePayloadField>>;
 
 /** Custom message payload after applying runtime defaults. */
 export type NormalizedCustomMessagePayload<T = unknown> = Pick<CustomMessage<T>, CustomMessagePayloadField>;
+
+/**
+ * The tag by which `withdrawQueued` can take a custom message back. An `excludeFromContext` row never reaches the
+ * model, so there is nothing to withdraw.
+ */
+export function withdrawalTagOf(payload: NormalizedCustomMessagePayload): string | undefined {
+	return payload.excludeFromContext ? undefined : payload.tag;
+}
 
 /** Details persisted on a `/tan` background-dispatch breadcrumb. */
 export interface BackgroundTanDispatchDetails {
@@ -306,6 +315,7 @@ export function normalizeCustomMessagePayload<T = unknown>(
 		details: payload.details,
 		attribution: normalizeCustomMessageAttribution(payload.attribution),
 		...(payload.excludeFromContext === true ? { excludeFromContext: true } : {}),
+		...(typeof payload.tag === "string" ? { tag: payload.tag } : {}),
 	};
 }
 
@@ -359,7 +369,7 @@ export interface CustomMessage<T = unknown> {
 	startedTurn?: boolean;
 	/** Rendered and saved, never sent to the model (like `!!` bash rows). */
 	excludeFromContext?: boolean;
-	/** Caller correlation id for the input this message came from (an extension's `sendUserInput` `tag`). */
+	/** Caller correlation id for the input this message came from (`tag` of `sendUserInput` or `sendMessage`). */
 	tag?: string;
 	timestamp: number;
 }
