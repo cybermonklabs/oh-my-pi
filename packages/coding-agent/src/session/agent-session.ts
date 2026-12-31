@@ -9760,6 +9760,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** A fold drops an inherited cache key when it changed bytes, and is persisted ahead of the next model call. */
 	#onHeadFolded(fold: HeadFold): void {
 		if (fold.changed) this.#clearInheritedProviderPromptCacheKey();
+		const [provider = "", modelId = ""] = fold.modelKey.split("\u0000");
+		// An append-only model's carried tool change rides its tool controls after the sent head, and that
+		// head stays the one on record until a compaction.
+		if (fold.cause === "tool-change" && isAppendOnlyModel(this.#modelRegistry.find(provider, modelId))) return;
 		// A fold that reproduced the branch's persisted head changes nothing on disk or on the wire.
 		const persisted = this.#unpersistedHead ? undefined : this.#persistedHeadFor(this.model);
 		if (
@@ -9772,10 +9776,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#unpersistedHead = fold;
 		// A carried tool change rides the provider's tool controls after the cached prefix: content
 		// already sent keeps its form. A fold moves only its own model's prefix.
-		if (fold.cause !== "tool-change") {
-			const [provider = "", modelId = ""] = fold.modelKey.split("\u0000");
-			this.#moveModelPrefix(provider, modelId);
-		}
+		if (fold.cause !== "tool-change") this.#moveModelPrefix(provider, modelId);
 	}
 
 	#moveModelPrefix(provider: string, modelId: string): void {
@@ -15580,6 +15581,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				? this.#tools.takeMcpInstructionsNotice()
 				: undefined;
 			const sessionAgentNotice = isUserQueuedMessage(message) ? this.#tools.takeSessionAgentNotice() : undefined;
+			const taskAgentNotice = isUserQueuedMessage(message) ? this.#tools.takeTaskAgentNotice() : undefined;
+			const perCallModelNotice = isUserQueuedMessage(message) ? this.#tools.takePerCallModelNotice() : undefined;
 			// Changed rules may not wait for a person, as tool and skill notices do: every turn start tells them.
 			const promptChangeNotice = this.#tools.takePromptChangeNotice();
 			// After the prompt change notice: a skill list that notice holds is not told again.
@@ -15600,6 +15603,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				evalPreludeNotice ||
 				mcpInstructionsNotice ||
 				sessionAgentNotice ||
+				taskAgentNotice ||
+				perCallModelNotice ||
 				skillNotice ||
 				promptChangeNotice ||
 				recoveryNotice ||
@@ -15613,6 +15618,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					...(toolRosterNotice ? [toolRosterNotice] : []),
 					...(evalPreludeNotice ? [evalPreludeNotice] : []),
 					...(mcpInstructionsNotice ? [mcpInstructionsNotice] : []),
+					...(taskAgentNotice ? [taskAgentNotice] : []),
+					...(perCallModelNotice ? [perCallModelNotice] : []),
 					...(skillNotice ? [skillNotice] : []),
 					...(imageDescriptionNotice ? [imageDescriptionNotice] : []),
 					...(recoveryNotice ? [recoveryNotice] : []),

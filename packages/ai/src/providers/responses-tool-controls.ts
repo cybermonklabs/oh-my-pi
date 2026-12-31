@@ -1,9 +1,10 @@
-import type { AssistantMessage, Context, Message, ResponsesToolControls, ToolChoice } from "../types";
+import type { AssistantMessage, Context, Message, ResponsesToolControls, Tool, ToolChoice } from "../types";
 import type { CapturedHttpErrorResponse } from "../utils/http-inspector";
 import { isOpenAIRequestValidationError } from "./openai-request-error";
 import type { OpenAIStrictToolsScope } from "./openai-shared";
 import { countsTowardMessageIndex } from "../utils/empty-error-turn";
 import { declaredToolDefinitions, planToolChanges, type ToolTurn } from "../utils/tool-changes";
+import { toolWireSchema } from "../utils/schema";
 
 /** Session-latch key for a model scope whose endpoint rejected `additional_tools` items. */
 export function additionalToolsScopeKey(scope: OpenAIStrictToolsScope): string {
@@ -49,9 +50,10 @@ export function recordResponsesToolControls(
  * Keep top-level `tools` byte-stable across a transcript (`supportsAdditionalTools`): the
  * declaration the transcript's newest live record made stays, every tool enabled since rides a
  * developer `additional_tools` item at the position it was first sent (replayed there on every
- * later request), and tools no longer enabled stay declared (the host refuses their calls). A tool
- * added that way and redefined since keeps its first definition there (`context.supersededTools`)
- * and is defined again by a later item (see `redefinableTools`).
+ * later request), and tools no longer enabled stay declared (the host refuses their calls). That item
+ * replays the definition it was sent with, as its record holds it (`context.supersededTools` for a
+ * record from a release that kept only names), and a tool redefined since is defined again by a later
+ * item (see `redefinableTools`).
  * Without a live record (first request, rewritten history) the request declares its tools as-is.
  */
 export function planResponsesToolControls(
@@ -62,6 +64,8 @@ export function planResponsesToolControls(
 	if (!enabled || !context.tools) return { context, record: undefined };
 	const turns: ToolTurn[] = [];
 	let latest: ResponsesToolControls | undefined;
+	/** What each replayed item added, as sent. */
+	const asSent = new Map<string, Tool>();
 	// A record stores its index counted past empty error turns, which a rebuilt session omits.
 	let counted = 0;
 	context.messages.forEach((message, index) => {
@@ -70,11 +74,18 @@ export function planResponsesToolControls(
 		if (message.role !== "assistant" || message.responsesToolControls?.messageIndex !== at) return;
 		if (message.provider !== model.provider || message.model !== model.id) return;
 		latest = message.responsesToolControls;
-		turns.push({ index, added: latest.added, redefined: latest.redefined });
+		const added = latest.added.map(tool => {
+			if (typeof tool === "string") return tool;
+			asSent.set(tool.name, tool);
+			return tool.name;
+		});
+		turns.push({ index, added, redefined: latest.redefined });
 	});
 	// Only a tool an item added can be redefined by another: a top-level one moves with the declaration.
 	const topLevel = new Set(latest?.declared);
 	const definitions = declaredToolDefinitions(context, name => latest !== undefined && !topLevel.has(name));
+	// An item replays the definition it was sent with: a resumed context may lack the tool or define it anew.
+	for (const [name, tool] of asSent) if (!topLevel.has(name)) definitions.set(name, tool);
 	// A recorded name without a definition cannot be re-sent: accepted cache miss (e.g. after a resume).
 	const declared = (latest?.declared ?? context.tools.map(tool => tool.name)).filter(name => definitions.has(name));
 	const end = context.messages.length;
@@ -89,8 +100,15 @@ export function planResponsesToolControls(
 	const record: ResponsesToolControls = {
 		messageIndex: counted,
 		declared,
-		added: own?.added.flatMap(({ name, definition }) => (definition ? [] : [name])) ?? [],
+		// Kept with plain JSON schemas, as a session file gives them back.
+		added:
+			own?.added.flatMap(({ name, definition }) => {
+				if (definition) return [];
+				const tool = definitions.get(name)!;
+				return [{ ...tool, parameters: toolWireSchema(tool) }];
+			}) ?? [],
 		...(plan.redefined ? { redefined: plan.redefined } : {}),
+		...(latest?.withoutStrict ? { withoutStrict: true as const } : {}),
 	};
 	const tools = declared.map(name => definitions.get(name)!);
 	if (plan.steps.length === 0) return { context: { ...context, tools }, record };

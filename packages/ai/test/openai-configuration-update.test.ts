@@ -132,6 +132,27 @@ describe("planStableOpenAIEffort", () => {
 		expect(compacted).toHaveLength(2);
 		expect(state.baseEffort).toBe("high");
 	});
+
+	it("keeps the baseline without configuration_update until the history under it is rewritten", () => {
+		const state = createOpenAIEffortControlState<string>("session");
+		expect(planStableOpenAIEffort(state, [user("one")], "high", undefined, false)).toBe("high");
+
+		// The change waits: no update item, and the request-level effort stays.
+		const changed = [user("one"), assistant("msg_1", "a"), user("two")];
+		expect(planStableOpenAIEffort(state, changed, "low", undefined, false)).toBe("high");
+		expect(changed).toHaveLength(3);
+		const later = [user("one"), assistant("msg_1", "a"), user("two"), assistant("msg_2", "b"), user("three")];
+		expect(planStableOpenAIEffort(state, later, "low", undefined, false)).toBe("high");
+		expect(later).toHaveLength(5);
+		expect(state.transitions).toEqual([]);
+
+		// A compaction rewrote the history under the baseline: the next request runs at its own effort.
+		const compacted = [{ type: "compaction", encrypted_content: "fixture" }, user("four")];
+		expect(planStableOpenAIEffort(state, compacted, "low", undefined, false)).toBe("low");
+		expect(compacted).toHaveLength(2);
+		const after = [{ type: "compaction", encrypted_content: "fixture" }, user("four"), assistant("msg_4", "d")];
+		expect(planStableOpenAIEffort(state, [...after, user("five")], "high", undefined, false)).toBe("low");
+	});
 });
 
 describe("openai-codex configuration_update", () => {
@@ -457,6 +478,90 @@ describe("openai-responses configuration_update", () => {
 		expect(requestEffort(bodies[3])).toBe("medium");
 		expectUpdate(bodies[3], "low");
 	});
+
+	/** The same model with its reasoning bound to the prompt prefix: it reads its input append-only. */
+	const appendOnlyModel = {
+		...model,
+		thinking: { ...model.thinking!, prefixBinding: true },
+	} as Model<"openai-responses">;
+
+	it.each(["disableReasoning", "forceReasoningOff"] as const)(
+		"runs Off at the lowest effort through configuration_update on an append-only model (%s)",
+		async off => {
+			expect(appendOnlyModel.compat.requiresReasoningOffJuiceInstruction).toBe(true);
+			const providerSessionState = new Map<string, ProviderSessionState>();
+			const bodies: RequestBody[] = [];
+			const fetch: FetchImpl = async (_input, init) => {
+				bodies.push(JSON.parse(String(init?.body)) as RequestBody);
+				return sse(`resp_${bodies.length}`);
+			};
+			const run = (
+				messages: Context["messages"],
+				options: { reasoning?: "high"; disableReasoning?: boolean; forceReasoningOff?: boolean },
+			) =>
+				streamOpenAIResponses(
+					appendOnlyModel,
+					{ systemPrompt: ["stable system"], messages },
+					{ apiKey: "test-key", fetch, providerSessionState, sessionId: "append-only-off-session", ...options },
+				).result();
+			const firstUser = { role: "user" as const, content: "first", timestamp: 1 };
+			const firstResponse = await run([firstUser], { reasoning: "high" });
+			await run(
+				[firstUser, firstResponse, { role: "user", content: "second", timestamp: 2 }],
+				off === "disableReasoning" ? { disableReasoning: true } : { forceReasoningOff: true },
+			);
+			expect(bodies).toHaveLength(2);
+			expect(bodies[0]!.reasoning).toEqual({ effort: "high", summary: "auto" });
+			expect(bodies[1]!.reasoning).toEqual(bodies[0]!.reasoning);
+			expectUpdate(bodies[1]!, "low");
+			expect(JSON.stringify(bodies[1])).not.toMatch(/"effort":"none"|Juice:/);
+		},
+	);
+
+	it.each([
+		["configuration_update", true, "low"],
+		["no configuration_update", false, undefined],
+	] as const)(
+		"plans a restarted append-only conversation against the effort its responses recorded (%s)",
+		async (_name, updates, changed) => {
+			const target = {
+				...appendOnlyModel,
+				compat: { ...appendOnlyModel.compat, supportsConfigurationUpdate: updates },
+			} as Model<"openai-responses">;
+			const bodies: RequestBody[] = [];
+			const fetch: FetchImpl = async (_input, init) => {
+				bodies.push(JSON.parse(String(init?.body)) as RequestBody);
+				return sse(`resp_${bodies.length}`);
+			};
+			const run = (
+				messages: Context["messages"],
+				reasoning: "high" | "low",
+				providerSessionState: Map<string, ProviderSessionState>,
+			) =>
+				streamOpenAIResponses(
+					target,
+					{ systemPrompt: ["stable system"], messages },
+					{ apiKey: "test-key", fetch, providerSessionState, sessionId: "restarted-session", reasoning },
+				).result();
+			const before = new Map<string, ProviderSessionState>();
+			const u1 = { role: "user" as const, content: "first", timestamp: 1 };
+			const a1 = await run([u1], "high", before);
+			const u2 = { role: "user" as const, content: "second", timestamp: 2 };
+			const a2 = await run([u1, a1, u2], "low", before);
+
+			// A restart: the provider session state is new, the transcript holds the records.
+			const restored = JSON.parse(JSON.stringify([u1, a1, u2, a2])) as Context["messages"];
+			const u3 = { role: "user" as const, content: "third", timestamp: 3 };
+			await run([...restored, u3], "low", new Map<string, ProviderSessionState>());
+			expect(bodies).toHaveLength(3);
+			expect(bodies[2]!.reasoning).toEqual(bodies[0]!.reasoning);
+			const sent = inputItems(bodies[2]);
+			expect(sent.filter(item => item.type === "configuration_update")).toEqual(changed ? [update(changed)] : []);
+			const second = sent.find(item => item.role === "user" && JSON.stringify(item).includes('"second"'));
+			if (changed) expect(sent[sent.indexOf(second!) - 1]).toEqual(update(changed));
+			expect(a2.responsesEffortControls).toMatchObject({ baseEffort: "high", currentEffort: changed ?? "high" });
+		},
+	);
 
 	const proxy = { provider: "astra-proxy", baseUrl: "https://proxy.example.com/v1" };
 	it.each([
