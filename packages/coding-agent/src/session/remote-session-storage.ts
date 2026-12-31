@@ -60,6 +60,7 @@ import {
 import type { SessionTitleUpdate } from "./session-title-slot";
 import {
 	BLOB_TIER_OPTIONAL_METHODS,
+	carriedRefusalPath,
 	STORAGE_BLOB_TIER_KIND,
 	STORAGE_ITERATOR_KIND,
 	STORAGE_MIRRORED_METHODS,
@@ -369,15 +370,16 @@ export class RemoteSessionStorage implements SessionStorage {
 	readonly coordination: SessionCoordination;
 	/**
 	 * Hand entries a manager made on `path` to the storage thread's spool (`./storage-thread-spool`); the call waits
-	 * for the thread's acceptance, so an entry counts as made only once the thread owns it. Present only on a
-	 * subagent worker's client: main's death is the process's.
+	 * for the thread's acceptance, so an entry counts as made only once the thread owns it. Answers whether the thread
+	 * kept them (`false`: the path's session is being dropped). Present only on a subagent worker's client: main's
+	 * death is the process's.
 	 */
 	readonly spoolAccept?: (
 		path: string,
 		entries: readonly SpoolEntry[],
 		prefix: string | undefined,
 		materialize: boolean,
-	) => void;
+	) => boolean;
 	readonly #link: ClientLink;
 	readonly #guards = new Set<GuardEntry>();
 	#guardCheckQueued = false;
@@ -446,9 +448,8 @@ export class RemoteSessionStorage implements SessionStorage {
 		if (options.spool) this.#link.notify("spoolClient");
 		if (capabilities.blobTier) this.blobTier = this.#link.callSync("blobTier") as SessionBlobTier;
 		if (options.spool) {
-			this.spoolAccept = (path, entries, prefix, materialize) => {
+			this.spoolAccept = (path, entries, prefix, materialize) =>
 				this.#link.callSync("spoolAccept", path, entries.map(wireEntry), prefix, materialize);
-			};
 		}
 	}
 
@@ -784,6 +785,15 @@ export class RemoteSessionStorage implements SessionStorage {
 	}
 	drain(path?: string): Promise<void> {
 		return this.#async("drain", path);
+	}
+	/**
+	 * The key the store recorded `error` under, as the thread sent it with the error ({@link carriedRefusalPath}): the
+	 * store keys its answer by the error object, and only a copy reaches this client. The thread asked the store with
+	 * the path of the drain that rejected with this copy, so a caller that reads the error it caught gets that
+	 * drain's answer. `undefined` for an error that crossed without one (never recorded, or frozen).
+	 */
+	refusalPath?(error: unknown, _drained?: string): string | undefined {
+		return carriedRefusalPath(error);
 	}
 	/**
 	 * The store's session scan. `files` is a callback, which the storage thread must not call back synchronously, so
