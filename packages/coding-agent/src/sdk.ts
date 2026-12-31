@@ -102,13 +102,13 @@ import {
 	parseModelPattern,
 	pickDefaultAvailableModel,
 	providerModelHint,
+	refreshSessionModelProviders,
 	resolveAllowedModels,
 	resolveCliModel,
 	resolveConfiguredModelPatterns,
 	type ResolvedModelRoleValue,
 	resolveModelRoleValue,
 	resolveSessionModelSelector,
-	sessionModelDiscoveryProviders,
 	tryResolveStartupModelRole,
 } from "./config/model-resolver";
 import { formatModelSelectorValue, parseModelString } from "./config/model-selector";
@@ -3923,26 +3923,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			};
 			if (!restoreSessionModel()) {
 				// The saved candidates weren't in the static+cached catalog. If any
-				// belongs to a discovery-backed provider that hasn't been fetched
-				// yet (models.yml `discovery:` or extension `fetchDynamicModels`),
-				// trigger a cache-aware, provider-scoped discovery pass and retry
-				// before resume silently downgrades to the default role. The
-				// registry coalesces this with any matching request already running
-				// in the SDK's startup background refresh.
-				const candidateProviders = sessionModelDiscoveryProviders(
-					modelRegistry,
-					sessionModelStrings.slice(0, sessionRetryLimit),
-					disabledProviderIds(settings),
+				// belongs to a provider whose discovery could list it (models.yml
+				// `discovery:`, extension `fetchDynamicModels`, or a built-in model
+				// manager whose cached list this build lacks), run a cache-aware,
+				// provider-scoped discovery pass and retry before resume silently
+				// downgrades to the default role. The pass skips the static reload
+				// and all-other-runtime restore performed by `refreshProvider`, so
+				// unrelated runtime providers continue independently.
+				const refreshed = await logger.time("restoreSessionModelDiscoveryFallback", () =>
+					refreshSessionModelProviders(
+						modelRegistry,
+						sessionModelStrings.slice(0, sessionRetryLimit),
+						disabledProviderIds(settings),
+					),
 				);
-				if (candidateProviders.size > 0) {
-					// This skips the static reload and all-other-runtime restore
-					// performed by `refreshProvider`, so unrelated runtime providers
-					// continue independently.
-					await logger.time("restoreSessionModelDiscoveryFallback", () =>
-						modelRegistry.refreshDiscoverableProviders(candidateProviders, "online-if-uncached"),
-					);
-					restoreSessionModel();
-				}
+				if (refreshed) restoreSessionModel();
 			}
 		}
 		// Exhaust persisted candidates (including configured and extension discovery)

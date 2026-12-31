@@ -197,10 +197,10 @@ import {
 	disabledProviderIds,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
+	refreshSessionModelProviders,
 	type ResolvedModelRoleValue,
 	resolveCliModel,
 	resolveSessionModelSelector,
-	sessionModelDiscoveryProviders,
 	withUpstreamPinOf,
 } from "../config/model-resolver";
 import { expandPromptTemplate, type PromptTemplate } from "../config/prompt-templates";
@@ -22715,28 +22715,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * First restorable saved session model, resolved like startup resume: when
-	 * none is in the catalog, refresh the discovery-backed providers among them
-	 * once and retry.
+	 * a selector before the first restorable one (or any, when none restores)
+	 * misses the catalog, refresh the providers whose discovery could list those
+	 * selectors once and retry them before settling for the later one.
 	 */
 	async #resolveSessionModel(selectors: readonly string[]): Promise<Model | undefined> {
 		const keyless = this.sessionManager.servedByFallback();
-		const resolve = (): Model | undefined => {
-			for (const selector of selectors) {
-				const restored = resolveSessionModelSelector(this.#modelRegistry, selector, { keyless });
-				if (restored) return restored.model;
+		const resolve = (limit: number): { index: number; model: Model } | undefined => {
+			for (let index = 0; index < limit; index++) {
+				const restored = resolveSessionModelSelector(this.#modelRegistry, selectors[index], { keyless });
+				if (restored) return { index, model: restored.model };
 			}
 			return undefined;
 		};
-		const restored = resolve();
-		if (restored) return restored;
-		const providers = sessionModelDiscoveryProviders(
+		const restored = resolve(selectors.length);
+		const limit = restored?.index ?? selectors.length;
+		if (limit === 0) return restored?.model;
+		const refreshed = await refreshSessionModelProviders(
 			this.#modelRegistry,
-			selectors,
+			selectors.slice(0, limit),
 			disabledProviderIds(this.settings),
 		);
-		if (providers.size === 0) return undefined;
-		await this.#modelRegistry.refreshDiscoverableProviders(providers, "online-if-uncached");
-		return resolve();
+		return (refreshed ? resolve(limit)?.model : undefined) ?? restored?.model;
 	}
 
 	/**
