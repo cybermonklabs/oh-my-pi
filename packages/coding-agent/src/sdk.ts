@@ -62,7 +62,7 @@ import { isProjectTrusted } from "@oh-my-pi/pi-utils/project-trust";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
-import { DEFAULT_FRAME_DATA_BYTES_BUDGET, frameDataBytesBudget } from "@oh-my-pi/snapcompact";
+import { DEFAULT_FRAME_DATA_BYTES_BUDGET, frameDataBytesBudget, readerIncludesThinking } from "@oh-my-pi/snapcompact";
 import { discoverAdvisorConfigs } from "./advisor/config";
 import { cfgAdvisorEnabled } from "./advisor/settings";
 import { branchReferences } from "./atoms/branch-references";
@@ -277,14 +277,20 @@ import {
 	CREDENTIAL_DISABLED_NOTICE_SOURCE,
 	formatCredentialDisabledNotice,
 } from "./session/credential-disabled-notice";
-import { createSessionDateCwdReminderJournal, DateCwdReminderInjector } from "./session/date-cwd-reminder";
+import {
+	createSessionDateCwdReminderJournal,
+	DateCwdReminderInjector,
+	type HeldTurn,
+} from "./session/date-cwd-reminder";
 import { SentImages } from "./session/sent-images";
 import { createInterruptedToolResults, createInterruptedTurnAbortMessage } from "./session/exit-diagnostics";
 import { findInlineSloppyEdit, recoverInlineSloppyEdit } from "./session/inline-edit-recovery";
 import { PersistentThinking } from "./session/persistent-thinking";
 import {
 	type CustomMessage,
+	convertMessagesForContextView,
 	convertToLlm,
+	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
 	replaceLlmImagesWithText,
 	USER_INTERRUPT_LABEL,
@@ -5724,6 +5730,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const createTransformProviderContext = (
 			dateCwdReminder = new DateCwdReminderInjector(),
 			sent = new SentImages({ epoch: sentFormEpoch }),
+			heldTurns?: (model: Model) => (() => readonly HeldTurn[]) | undefined,
 		) => {
 			return async (context: Context, transformModel: Model, signal?: AbortSignal): Promise<Context> => {
 				// First, so the obfuscator also redacts secrets a description read off an image.
@@ -5780,11 +5787,32 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					transformed,
 					formatLocalCalendarDate(),
 					normalizePromptPath(sessionManager.getCwd()),
+					heldTurns?.(transformModel),
 				);
 			};
 		};
 		const mainReminder = new DateCwdReminderInjector(createSessionDateCwdReminderJournal(sessionManager));
-		const transformProviderContext = createTransformProviderContext(mainReminder, sentImages);
+		// A request on a model that is not sent the history's interrupted-thinking notes leaves them out, and a later
+		// request on a model that is sent them sends them again: the injector is then given the history's turns, so the
+		// reminders placed on a note, and on the turns that share its key, stay with them. Only then is it converted.
+		const mainHeldTurns = (model: Model): (() => readonly HeldTurn[]) | undefined => {
+			const messages = agent.state.messages;
+			const leavesOutNotes =
+				!readerIncludesThinking(model) &&
+				messages.some(
+					message =>
+						message.role === "custom" &&
+						message.customType === INTERRUPTED_THINKING_MESSAGE_TYPE &&
+						!message.excludeFromContext,
+				);
+			if (!leavesOutNotes) return undefined;
+			return () =>
+				convertMessagesForContextView(messages, model, { anyReader: true }).map(({ message, readerOnly }) => ({
+					message,
+					sent: readerOnly !== true,
+				}));
+		};
+		const transformProviderContext = createTransformProviderContext(mainReminder, sentImages, mainHeldTurns);
 		const onPayload = async (payload: unknown, model?: Model, signal?: AbortSignal) => {
 			return await extensionRunner.emitBeforeProviderRequest(payload, model, signal);
 		};
@@ -6007,7 +6035,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// `/btw` and asides read the main conversation's cached prompt: its reminders, and its images as sent. What
 			// they add to the images stays theirs.
 			transformSideProviderContext: (context, model, signal) =>
-				createTransformProviderContext(mainReminder, sentImages.fork())(context, model, signal),
+				createTransformProviderContext(mainReminder, sentImages.fork(), mainHeldTurns)(context, model, signal),
 			steeringMode: cfgSteeringMode.get(settings),
 			followUpMode: cfgFollowUpMode.get(settings),
 			interruptMode: cfgInterruptMode.get(settings),
