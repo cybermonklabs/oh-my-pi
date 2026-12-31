@@ -2480,6 +2480,8 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 			.any(|(n, _)| n.as_slice() == b"PATH" || (windows && n.as_slice() == b"PATHEXT"));
 		let mut sc = exec::take_scratch(vp);
 		let name = sc.exec.as_ref().map_or_default(|e| e.argv[0].clone());
+		let zsh = vp.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+		let platform = k.engine.config().platform;
 		if sc.io.as_ref().is_none_or(|io| io.search.is_none()) {
 			let hashed = if preferred || std_path || temp_path {
 				None
@@ -2492,121 +2494,316 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 			let checkhash =
 				state::option(&mut k.root, cx.store, vp, crate::bash::store::OptId::Checkhash)
 					.unwrap_or(false);
-			match hashed {
-				// bash runs a hashed name without searching PATH.
-				Some((path, hits)) if !checkhash => {
-					let rec = Record::CmdHash { path: path.clone(), hits: Record::cmd_hit(hits) };
-					let key = KeyBuf::CmdHash(name.clone());
-					state::store_record(&mut k.root, cx.store, vp, key, Some(rec));
-					// `hash` keeps bash's display path (`./e` for an empty
-					// PATH entry): a file relative to the shell's cwd.
-					let target = absolute(&vp.cwd, &path);
-					sc.exec.as_mut().expect("exec").target = Some(Target::External(target));
-				},
-				hashed => {
-					let path = if std_path {
-						BString::from(probe::standard_path(k.engine.config().platform))
-					} else {
-						state::lookup_special(&k.root, cx.store, vp, b"PATH")
-							.ok()
-							.flatten()
-							.and_then(|v| v.as_scalar().map(BString::from))
-							.unwrap_or_default()
+			let path = if std_path {
+				BString::from(probe::standard_path(platform))
+			} else {
+				state::lookup_special(&k.root, cx.store, vp, b"PATH")
+					.ok()
+					.flatten()
+					.and_then(|v| v.as_scalar().map(BString::from))
+					.unwrap_or_default()
+			};
+			let extensions = probe::executable_extensions(k, cx, vp);
+			// zsh `execute`: the command table's entry for the name runs
+			// first; one a search made after the relative `$PATH` elements
+			// before its directory, which the working directory decides (zsh
+			// 5.9: `PATH=b:$A; p; cd /; p` runs `b/p`, then `$A/p`), one
+			// `hash NAME=PATH` made as it is. When it cannot run (removed, a
+			// directory, a file it may not run) every element is tried in
+			// turn (zsh 5.9: `PATH=$B:$A; p; rm $B/p; p` runs `$A/p`), and the
+			// table keeps the entry: a run that had one hashes nothing.
+			let zsh_entry = match &hashed {
+				Some((entry, hits)) if zsh && !checkhash && !name.contains(&b'/') => {
+					let every = |e: Option<&[u8]>| {
+						probe::zsh_candidates(&path, &name, &vp.cwd, platform, &extensions, e)
 					};
-					// `checkhash`: the hashed path first, if it is still an
-					// executable file.
-					// zsh `pathdirs` (a name with a slash searched): the name
-					// itself first.
-					let mut cands: Vec<BString> = hashed
-						.map(|(p, _)| absolute(&vp.cwd, &p))
-						.into_iter()
-						.chain(
-							(vp.mode.dialect() == crate::bash::ids::Dialect::Zsh && name.contains(&b'/'))
-								.then(|| absolute(&vp.cwd, &name)),
-						)
-						.collect();
-					let extensions = probe::executable_extensions(k, cx, vp);
-					cands.extend(candidates(
-						&path,
-						&name,
-						&vp.cwd,
-						k.engine.config().platform,
-						&extensions,
-					));
-					sc.io().search =
-						Some(Box::new(PathSearch { cands, idx: 0, checking_exec: false, nonexec: None }));
+					let cands: Vec<BString> = if hits & Record::CMD_PINNED == 0 {
+						every(Some(entry)).into_iter().map(|c| c.file).collect()
+					} else {
+						std::iter::once(absolute(&vp.cwd, entry))
+							.chain(every(None).into_iter().map(|c| c.file))
+							.collect()
+					};
+					Some((entry.clone(), cands))
 				},
+				_ => None,
+			};
+			if let Some((entry, cands)) = zsh_entry {
+				sc.io().search = Some(Box::new(PathSearch {
+					cands,
+					idx: 0,
+					checking_exec: false,
+					nonexec: None,
+					relative: Vec::new(),
+					run: None,
+					entries: Vec::new(),
+					hashed: Some(entry),
+				}));
+			} else {
+				// bash `phash_search`: an entry of a relative element, or one
+				// found after `.` in `$PATH` (`HASH_CHKDOT`), runs its `./`
+				// spelling when that is an executable file
+				// ([`probe::bash_dotted`]).
+				let dotted = match &hashed {
+					Some((entry, hits)) if !zsh && !checkhash => probe::bash_dotted(
+						&name,
+						entry,
+						hits & Record::CMD_CHKDOT != 0,
+						&vp.cwd,
+						platform,
+						&extensions,
+					),
+					_ => Vec::new(),
+				};
+				match hashed {
+					Some((path, hits)) if !dotted.is_empty() => {
+						let rec = Record::CmdHash { path: path.clone(), hits: Record::cmd_hit(hits) };
+						let key = KeyBuf::CmdHash(name.clone());
+						state::store_record(&mut k.root, cx.store, vp, key, Some(rec));
+						sc.io().search = Some(Box::new(PathSearch {
+							cands:         dotted.into_iter().map(|(file, _)| file).collect(),
+							idx:           0,
+							checking_exec: false,
+							nonexec:       None,
+							relative:      Vec::new(),
+							run:           None,
+							entries:       Vec::new(),
+							hashed:        Some(path),
+						}));
+					},
+					// bash runs a hashed name without searching PATH.
+					Some((path, hits)) if !checkhash => {
+						let rec = Record::CmdHash { path: path.clone(), hits: Record::cmd_hit(hits) };
+						let key = KeyBuf::CmdHash(name.clone());
+						state::store_record(&mut k.root, cx.store, vp, key, Some(rec));
+						let target = absolute(&vp.cwd, &path);
+						sc.exec.as_mut().expect("exec").target = Some(Target::External(target));
+					},
+					hashed => {
+						// `checkhash`: the hashed path first (for bash after its
+						// `./` spellings), if it is still an executable file.
+						// zsh `pathdirs` (a name with a slash searched): the
+						// name itself first.
+						let pathdirs = zsh && name.contains(&b'/');
+						let mut cands: Vec<BString> = Vec::new();
+						let mut entries: Vec<(BString, bool)> = Vec::new();
+						if let Some((p, hits)) = hashed {
+							if !zsh {
+								let chkdot = hits & Record::CMD_CHKDOT != 0;
+								let dotted =
+									probe::bash_dotted(&name, &p, chkdot, &vp.cwd, platform, &extensions);
+								for (file, _) in dotted {
+									cands.push(file);
+									entries.push((p.clone(), chkdot));
+								}
+								entries.push((p.clone(), chkdot));
+							}
+							cands.push(absolute(&vp.cwd, &p));
+						}
+						cands.extend(pathdirs.then(|| absolute(&vp.cwd, &name)));
+						// zsh: which come from a relative element, whose find
+						// is not hashed; each file is spelled as zsh joins it
+						// (`dir/` and the name give `dir//name`).
+						let mut relative = Vec::new();
+						if zsh {
+							let first = cands.is_empty();
+							for c in
+								probe::zsh_candidates(&path, &name, &vp.cwd, platform, &extensions, None)
+							{
+								if first {
+									relative.push(c.relative);
+								}
+								cands.push(c.file);
+							}
+						} else {
+							cands.extend(candidates(&path, &name, &vp.cwd, platform, &extensions));
+						}
+						// bash hashes a find in a relative element as spelled.
+						if !zsh {
+							entries.extend(probe::bash_entries(
+								&path,
+								&name,
+								&vp.cwd,
+								platform,
+								&extensions,
+							));
+						}
+						sc.io().search = Some(Box::new(PathSearch {
+							cands,
+							idx: 0,
+							checking_exec: false,
+							nonexec: None,
+							relative,
+							run: None,
+							entries,
+							hashed: None,
+						}));
+					},
+				}
 			}
 		}
 		// A hashed name ran without a search (its target is set).
-		let zsh = vp.mode.dialect() == crate::bash::ids::Dialect::Zsh;
-		let found = if sc.io.as_ref().is_some_and(|io| io.search.is_some()) {
-			let mut tcx = Context::from_waker(&k.waker);
-			Some(probe::path_search(&mut tcx, cx, &mut sc, preferred, zsh))
-		} else {
-			None
+		let hashall = |k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc| {
+			state::option(&mut k.root, cx.store, vp, crate::bash::store::OptId::Hashall)
+				.unwrap_or(true)
 		};
-		let refused = matches!(found, Some(Search::Refused(_)));
-		let flow = match found {
-			None => None,
-			Some(Search::Found(path) | Search::Refused(path)) => {
-				sc.io().search = None;
-				// bash hashes every command it finds in PATH (not with a
-				// temporary PATH), one it cannot run too. zsh hashes only one
-				// it can run (`hashcmd`'s `iscom`), and no `pathdirs` name
-				// (with a slash).
-				if !preferred
-					&& !temp_path
-					&& (!zsh || (!refused && !name.contains(&b'/')))
-					&& state::option(&mut k.root, cx.store, vp, crate::bash::store::OptId::Hashall)
-						.unwrap_or(true)
-				{
-					let hits = match state::record(cx.store, vp, Key::CmdHash(BStr::new(&name))) {
-						Ok(Some(Record::CmdHash { path: old, hits })) if *old == path => {
-							Record::cmd_hit(*hits)
-						},
-						_ => 1,
+		let flow = loop {
+			let found = if sc.io.as_ref().is_some_and(|io| io.search.is_some()) {
+				let mut tcx = Context::from_waker(&k.waker);
+				Some(probe::path_search(&mut tcx, cx, &mut sc, preferred, zsh))
+			} else {
+				None
+			};
+			let refused = matches!(found, Some(Search::Refused(_)));
+			match found {
+				None => break None,
+				Some(Search::Found(path) | Search::Refused(path)) => {
+					let search = sc.io().search.take().expect("a search found it");
+					// bash `phash_search`: the entry's `./` spelling runs when
+					// it is an executable file; else the entry or a new search.
+					// zsh: the entry, else the first command of the search
+					// after it, runs; a file none of them may run is refused
+					// (`permission denied`), and the table keeps the entry.
+					if let Some(entry) = search.hashed {
+						if !refused || zsh {
+							sc.exec.as_mut().expect("exec").target = Some(Target::External(path));
+							break None;
+						}
+						if bash_hash_fallback(k, cx, vp, &mut sc, &name, &entry) {
+							continue;
+						}
+						break None;
+					}
+					// zsh `hashcmd` after a find in a relative element: the
+					// first command in an absolute one is hashed; the command
+					// runs the find.
+					if let Some(run) = search.run {
+						if !refused {
+							let rec = Record::CmdHash { path, hits: 1 };
+							state::store_record(
+								&mut k.root,
+								cx.store,
+								vp,
+								KeyBuf::CmdHash(name),
+								Some(rec),
+							);
+						}
+						sc.exec.as_mut().expect("exec").target = Some(Target::External(run));
+						break None;
+					}
+					// zsh hashes no file of a relative element (zsh 5.9:
+					// `PATH=b:$A; p; hash` runs `b/p` and shows `p=$A/p`);
+					// without an entry the search goes on for the one to hash.
+					if search.relative.get(search.idx) == Some(&true) {
+						let entry = state::record(cx.store, vp, Key::CmdHash(BStr::new(&name)))
+							.ok()
+							.flatten()
+							.is_some();
+						if !preferred && !refused && !entry && !temp_path && hashall(k, cx, vp) {
+							let rest: Vec<BString> = search
+								.cands
+								.iter()
+								.zip(&search.relative)
+								.skip(search.idx + 1)
+								.filter(|&(_, &r)| !r)
+								.map(|(c, _)| c.clone())
+								.collect();
+							sc.io().search = Some(Box::new(PathSearch {
+								cands:         rest,
+								idx:           0,
+								checking_exec: false,
+								nonexec:       None,
+								relative:      Vec::new(),
+								run:           Some(path),
+								entries:       Vec::new(),
+								hashed:        None,
+							}));
+							continue;
+						}
+						sc.exec.as_mut().expect("exec").target = Some(Target::External(path));
+						break None;
+					}
+					// bash hashes every command it finds in PATH (not with a
+					// temporary PATH), one it cannot run too. zsh hashes only
+					// one it can run (`hashcmd`'s `iscom`), and no `pathdirs`
+					// name (with a slash).
+					if !preferred
+						&& !temp_path
+						&& (!zsh || (!refused && !name.contains(&b'/')))
+						&& hashall(k, cx, vp)
+					{
+						// bash hashes the find as spelled ([`probe::bash_entries`]).
+						let (entry, chkdot) = search
+							.entries
+							.get(search.idx)
+							.cloned()
+							.unwrap_or_else(|| (path.clone(), false));
+						let mark = if chkdot { Record::CMD_CHKDOT } else { 0 };
+						let hits = match state::record(cx.store, vp, Key::CmdHash(BStr::new(&name))) {
+							Ok(Some(Record::CmdHash { path: old, hits })) if *old == entry => {
+								Record::cmd_hit(*hits) & !Record::CMD_CHKDOT
+							},
+							_ => 1,
+						};
+						let rec = Record::CmdHash { path: entry, hits: hits | mark };
+						state::store_record(&mut k.root, cx.store, vp, KeyBuf::CmdHash(name), Some(rec));
+					}
+					sc.exec.as_mut().expect("exec").target = Some(Target::External(path));
+					break None;
+				},
+				Some(Search::NotFound) => {
+					// No command in an absolute element to hash: the find in a
+					// relative one still runs (zsh 5.9: `PATH=b; p` runs `b/p`).
+					let search = sc.io().search.take();
+					if let Some(entry) = search
+						.as_ref()
+						.and_then(|s| s.hashed.clone())
+						.filter(|_| !zsh)
+					{
+						if bash_hash_fallback(k, cx, vp, &mut sc, &name, &entry) {
+							continue;
+						}
+						break None;
+					}
+					if let Some(run) = search.and_then(|s| s.run) {
+						sc.exec.as_mut().expect("exec").target = Some(Target::External(run));
+						break None;
+					}
+					// The host's stand-in for a missing tool, unless a not-found
+					// hook handles it; `exec` keeps its not-found handling (a
+					// process image cannot be a native).
+					let exec = sc.exec.as_mut().expect("exec");
+					let rctx = ResolveCtx { has_slash: false, via: Via::Plain };
+					let target = if let Some(original) = fallback {
+						original
+					} else if exec.exec_as.is_none()
+						&& cx.host.defers_to_path(BStr::new(&name), &exec.argv)
+					{
+						// A deferred command whose shadowed program `PATH` lacks:
+						// the host's own command after all.
+						cx.host
+							.resolve(BStr::new(&name), exec::mode_of(vp), rctx)
+							.into()
+					} else if exec.exec_as.is_none()
+						&& vp.lineage.detached
+						&& cx.host.resolve(BStr::new(&name), exec::mode_of(vp), rctx)
+							== Resolved::SelfShell
+					{
+						// A detached tree's shell `PATH` lacks: the engine's own.
+						Target::SelfShell
+					} else if exec.exec_as.is_none()
+						&& !has_not_found_hook(cx, vp)
+						&& let Some(native) = cx.host.fallback(BStr::new(&name))
+					{
+						Target::Native(native)
+					} else {
+						Target::NotFound
 					};
-					let rec = Record::CmdHash { path: path.clone(), hits };
-					state::store_record(&mut k.root, cx.store, vp, KeyBuf::CmdHash(name), Some(rec));
-				}
-				sc.exec.as_mut().expect("exec").target = Some(Target::External(path));
-				None
-			},
-			Some(Search::NotFound) => {
-				sc.io().search = None;
-				// The host's stand-in for a missing tool, unless a not-found
-				// hook handles it; `exec` keeps its not-found handling (a
-				// process image cannot be a native).
-				let exec = sc.exec.as_mut().expect("exec");
-				let rctx = ResolveCtx { has_slash: false, via: Via::Plain };
-				let target = if let Some(original) = fallback {
-					original
-				} else if exec.exec_as.is_none() && cx.host.defers_to_path(BStr::new(&name), &exec.argv)
-				{
-					// A deferred command whose shadowed program `PATH` lacks:
-					// the host's own command after all.
-					cx.host
-						.resolve(BStr::new(&name), exec::mode_of(vp), rctx)
-						.into()
-				} else if exec.exec_as.is_none()
-					&& vp.lineage.detached
-					&& cx.host.resolve(BStr::new(&name), exec::mode_of(vp), rctx) == Resolved::SelfShell
-				{
-					// A detached tree's shell `PATH` lacks: the engine's own.
-					Target::SelfShell
-				} else if exec.exec_as.is_none()
-					&& !has_not_found_hook(cx, vp)
-					&& let Some(native) = cx.host.fallback(BStr::new(&name))
-				{
-					Target::Native(native)
-				} else {
-					Target::NotFound
-				};
-				exec.target = Some(target);
-				None
-			},
-			Some(Search::Pending(key)) => Some(Flow::Block(key)),
+					exec.target = Some(target);
+					break None;
+				},
+				Some(Search::Pending(key)) => break Some(Flow::Block(key)),
+			}
 		};
 		vp.frames.last_mut().expect("frame").scratch = Some(sc);
 		if flow.is_some() {
@@ -2636,6 +2833,45 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 		k.emit_op_at(cx, vp, op.node, data, t_ns);
 	}
 	None
+}
+
+/// bash `phash_search` after no `./` spelling of `name`'s hash entry
+/// `entry` is an executable file ([`probe::bash_dotted`]): a `./p` entry
+/// of the working directory gives no answer, and `$PATH` is searched
+/// again (`true`: the search goes on, and its find is hashed); any other
+/// entry runs (`PATH=b:$A; p; cd /; p` fails: `b/p: No such file or
+/// directory`, as in bash 5.2).
+fn bash_hash_fallback(
+	k: &mut Kernel,
+	cx: &mut Cx<'_>,
+	vp: &Vproc,
+	sc: &mut Scratch,
+	name: &[u8],
+	entry: &BString,
+) -> bool {
+	let platform = k.engine.config().platform;
+	if probe::bash_entry_gone(entry) {
+		let path = state::lookup_special(&k.root, cx.store, vp, b"PATH")
+			.ok()
+			.flatten()
+			.and_then(|v| v.as_scalar().map(BString::from))
+			.unwrap_or_default();
+		let extensions = probe::executable_extensions(k, cx, vp);
+		sc.io().search = Some(Box::new(PathSearch {
+			cands:         candidates(&path, name, &vp.cwd, platform, &extensions),
+			idx:           0,
+			checking_exec: false,
+			nonexec:       None,
+			relative:      Vec::new(),
+			run:           None,
+			entries:       probe::bash_entries(&path, name, &vp.cwd, platform, &extensions),
+			hashed:        None,
+		}));
+		return true;
+	}
+	let target = probe::absolute_on(&vp.cwd, entry, platform);
+	sc.exec.as_mut().expect("exec").target = Some(Target::External(target));
+	false
 }
 
 /// Prefix assignments as variables of a temporary or function scope; in
@@ -3367,10 +3603,9 @@ fn spawned_external(
 			st(vp).target = Some(Target::Refused { path, code });
 		},
 		Err(err) => {
-			// bash names the file it tried: the PATH (or hash table)
-			// result, a name with `/` as written.
-			let name = st(vp).argv[0].clone();
-			let name = if names_path(k, &name) { name } else { path };
+			// bash names the file it tried ([`bash_tried`]); the search
+			// ran it, so it was an executable file then.
+			let name = bash_tried(k, cx, vp, &path, true);
 			let (diag, status) = spawn_error(name, err);
 			k.diag(cx, vp, line, diag);
 			let s = st(vp);
@@ -6719,12 +6954,6 @@ fn refused(
 		return zsh_refused(k, vp, cx, line, path, code);
 	}
 	let err = std::io::Error::from_raw_os_error(code);
-	// bash names the file it tried: the PATH (or hash table) result, a name
-	// with `/` as written.
-	let name = {
-		let n = st(vp).argv[0].clone();
-		if names_path(k, &n) { n } else { path.clone() }
-	};
 	let enoent = err.kind() == ErrorKind::NotFound;
 	let mut status = if enoent { 127 } else { 126 };
 	let stat = match command_probe(k, cx, vp, &Probe::Stat { path: path.clone(), follow: true }) {
@@ -6732,36 +6961,37 @@ fn refused(
 		Ok(ProbeResult::Stat(stat)) => stat,
 		Ok(_) => None,
 	};
-	let diag = if stat.as_ref().is_some_and(|s| s.kind == StatKind::Dir) {
+	let dir = stat.as_ref().is_some_and(|s| s.kind == StatKind::Dir);
+	// bash's `executable_file`: it exists and may be executed.
+	let executable = !dir
+		&& stat.is_some()
+		&& match command_probe(k, cx, vp, &Probe::Access { path: path.clone(), mode: 4 }) {
+			Err(key) => return Some(Flow::Block(key)),
+			Ok(ProbeResult::Ok(ok)) => ok,
+			Ok(_) => false,
+		};
+	let name = bash_tried(k, cx, vp, path, executable);
+	let diag = if dir {
 		Diag::IsADirectory { name }
+	} else if !executable
+		|| matches!(err.kind(), ErrorKind::ArgumentListTooLong)
+		|| is_spawn_oom(&err, k.engine.config().platform)
+	{
+		Diag::Refused { name, err }
 	} else {
-		// bash's `executable_file`: it exists and may be executed.
-		let executable = stat.is_some()
-			&& match command_probe(k, cx, vp, &Probe::Access { path: path.clone(), mode: 4 }) {
-				Err(key) => return Some(Flow::Block(key)),
-				Ok(ProbeResult::Ok(ok)) => ok,
-				Ok(_) => false,
-			};
-		if !executable
-			|| matches!(err.kind(), ErrorKind::ArgumentListTooLong)
-			|| is_spawn_oom(&err, k.engine.config().platform)
-		{
-			Diag::Refused { name, err }
+		let head_req = Probe::ReadHead { path: path.clone(), max: EXEC_HEADER_PROBE_BYTES };
+		let text = match command_probe(k, cx, vp, &head_req) {
+			Err(key) => return Some(Flow::Block(key)),
+			Ok(ProbeResult::Bytes(Ok(text))) => text,
+			Ok(_) => BString::default(),
+		};
+		if text.starts_with(b"#!") {
+			status = 126;
+			Diag::BadInterpreter { name, interp: interpreter(&text), err }
+		} else if enoent {
+			Diag::RequiredFileMissing { name }
 		} else {
-			let head_req = Probe::ReadHead { path: path.clone(), max: EXEC_HEADER_PROBE_BYTES };
-			let text = match command_probe(k, cx, vp, &head_req) {
-				Err(key) => return Some(Flow::Block(key)),
-				Ok(ProbeResult::Bytes(Ok(text))) => text,
-				Ok(_) => BString::default(),
-			};
-			if text.starts_with(b"#!") {
-				status = 126;
-				Diag::BadInterpreter { name, interp: interpreter(&text), err }
-			} else if enoent {
-				Diag::RequiredFileMissing { name }
-			} else {
-				Diag::Refused { name, err }
-			}
+			Diag::Refused { name, err }
 		}
 	};
 	if busy_rendered(k, vp, cx, line, &diag, status) {
@@ -6775,6 +7005,44 @@ fn refused(
 	s.stage = Stage::Output;
 	exec_failed(k, cx, vp);
 	None
+}
+
+/// The name bash reports a refused external `path` by, the file it tried:
+/// a command name with `/` as written; else the hash table entry its
+/// search left, as `phash_search` spelled it (`b/p: No such file or
+/// directory` after a `cd` away from a relative `$PATH` element, `./b/p`
+/// when that `./` spelling was run: [`probe::bash_dotted`], tried when
+/// `executable`); else `path`.
+fn bash_tried(
+	k: &Kernel,
+	cx: &mut Cx<'_>,
+	vp: &mut Vproc,
+	path: &BString,
+	executable: bool,
+) -> BString {
+	let name = st(vp).argv[0].clone();
+	if names_path(k, &name) {
+		return name;
+	}
+	let Ok(Some(Record::CmdHash { path: entry, hits })) =
+		state::record(cx.store, vp, Key::CmdHash(BStr::new(&name))).map(|r| r.cloned())
+	else {
+		return path.clone();
+	};
+	let platform = k.engine.config().platform;
+	let exts = probe::executable_extensions(k, cx, vp);
+	let chkdot = hits & Record::CMD_CHKDOT != 0;
+	let dotted = probe::bash_dotted(&name, &entry, chkdot, &vp.cwd, platform, &exts)
+		.into_iter()
+		.find(|(file, _)| file == path)
+		.map(|(_, shown)| shown);
+	let plain = (probe::absolute_on(&vp.cwd, &entry, platform) == *path).then_some(entry);
+	match (dotted, plain) {
+		(Some(shown), Some(_)) if executable => shown,
+		(_, Some(entry)) => entry,
+		(Some(shown), None) => shown,
+		(None, None) => path.clone(),
+	}
 }
 
 /// zsh `zexecve` after `ENOENT` or `ENOEXEC` for `path`. A `#!` line: with
