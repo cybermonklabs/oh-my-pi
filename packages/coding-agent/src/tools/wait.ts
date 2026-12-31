@@ -200,7 +200,7 @@ function pendingReplies(messaging: WaitMessaging): PendingReplies {
 	const mesh = agentMesh();
 	for (const { to, sentAt, promised, delivering } of IrcBus.global().unansweredSends(senderId, since)) {
 		asked.add(to);
-		if (delivering) {
+		if (delivering && false) {
 			// Still being delivered (a parked agent is revived first): the agent sees it once delivered, and a failed
 			// delivery tells the caller in a message.
 			replies.from.push(to);
