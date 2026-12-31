@@ -192,6 +192,7 @@ function mainRegisterOptions(options: WireRegisterOptions | undefined, feed: Job
 		onProgress: options?.onProgress,
 		queued: options?.queued,
 		foreground: options?.foreground,
+		noDeadline: options?.noDeadline,
 		intent: options?.intent,
 		process: feed?.process,
 		widgetInputs: feed?.widgetInputs,

@@ -343,6 +343,7 @@ export class RemoteAsyncJobManager
 			onProgress: options?.onProgress,
 			queued: options?.queued,
 			foreground: options?.foreground,
+			noDeadline: options?.noDeadline,
 			intent: options?.intent,
 			feed: feed?.wire(),
 			onDiscard: inputs ? this.#discarded : undefined,

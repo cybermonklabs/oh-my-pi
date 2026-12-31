@@ -214,6 +214,8 @@ export interface AsyncJob {
 	process?: AsyncJobProcess;
 	/** What the job's live widget reads; set by bash and task jobs. */
 	widgetInputs?: JobWidgetInputs;
+	/** A shell command whose caller disabled its deadline, so it may run for as long as the session. */
+	noDeadline?: boolean;
 	/**
 	 * Job is registered but parked behind a caller-managed gate (e.g. a task
 	 * batch semaphore). Queued jobs do not count toward the running-job limit
@@ -379,6 +381,8 @@ export interface AsyncJobRegisterOptions {
 	request?: string;
 	/** See {@link AsyncJob.widgetInputs}. */
 	widgetInputs?: JobWidgetInputs;
+	/** See {@link AsyncJob.noDeadline}. */
+	noDeadline?: boolean;
 }
 
 /**
@@ -726,6 +730,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			agentId: options?.agentId,
 			process: options?.process,
 			widgetInputs: options?.widgetInputs,
+			...(options?.noDeadline ? { noDeadline: true } : {}),
 			queued: options?.queued === true,
 			...(options?.foreground ? { foreground: true } : {}),
 		};

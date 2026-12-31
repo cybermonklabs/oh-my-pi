@@ -101,6 +101,7 @@ export interface WireRegisterOptions {
 	readonly onProgress?: (text: string, details?: AsyncJobDetails) => void | Promise<void>;
 	readonly queued?: boolean;
 	readonly foreground?: boolean;
+	readonly noDeadline?: boolean;
 	readonly intent?: string;
 	readonly feed?: WireJobFeed;
 	/** Main discarded this released foreground row; never called after promotion. */

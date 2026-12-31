@@ -23,7 +23,7 @@ afterEach(() => workers.stop(), TEARDOWN_TIMEOUT_MS);
 async function registerJob(
 	probe: Probe,
 	manager: AsyncJobManager,
-	options: { id?: string; foreground?: boolean; inputs?: boolean },
+	options: { id?: string; foreground?: boolean; inputs?: boolean; noDeadline?: boolean },
 ): Promise<string> {
 	const id = await probe("registerJob", manager, "Worker", options);
 	if (typeof id !== "string") throw new Error("registerJob returned no id");
@@ -363,4 +363,25 @@ it("keeps a silent result from a worker available without pushing it to its owne
 	await manager.drainDeliveries();
 	expect(manager.getJob(silent)).toMatchObject({ status: "completed", resultText: "silent result" });
 	expect(notices).toEqual(["normal result"]);
+}, 30_000);
+
+it("marks main's row of a worker's job without a deadline, also once the worker's parent owns the job", async () => {
+	// If this regresses, a client that takes agent turns is told to wait for a command that never has to end, once
+	// a finished subagent handed it to the agent of the client.
+	const manager = workers.newManager();
+	const probe = await workers.start();
+	const endless = await registerJob(probe, manager, { id: "endless", noDeadline: true });
+	const bounded = await registerJob(probe, manager, { id: "bounded" });
+	const marks = () => [endless, bounded].map(id => [manager.getJob(id)?.ownerId, manager.getJob(id)?.noDeadline]);
+	expect(marks()).toEqual([
+		["Worker", true],
+		["Worker", undefined],
+	]);
+	manager.transferJobs([endless, bounded], "Main");
+	expect(marks()).toEqual([
+		["Main", true],
+		["Main", undefined],
+	]);
+	await settle(probe, manager, endless);
+	await settle(probe, manager, bounded);
 }, 30_000);

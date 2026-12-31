@@ -1962,6 +1962,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			{
 				ownerId: this.session.getAgentId?.() ?? undefined,
 				foreground: options.foreground,
+				noDeadline: options.timeoutMs === undefined,
 				process: {
 					command: observableCommand,
 					cwd: observableCwd,

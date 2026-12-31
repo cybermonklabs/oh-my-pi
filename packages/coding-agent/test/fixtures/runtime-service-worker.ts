@@ -116,6 +116,7 @@ interface JobOptions {
 	foreground?: boolean;
 	/** Give the job a process and a tap as its widget inputs, which this fixture holds only weakly. */
 	inputs?: boolean;
+	noDeadline?: boolean;
 }
 
 function jobOptions(value: unknown): JobOptions {
@@ -125,6 +126,7 @@ function jobOptions(value: unknown): JobOptions {
 		id: typeof id === "string" ? id : undefined,
 		foreground: Reflect.get(value, "foreground") === true,
 		inputs: Reflect.get(value, "inputs") === true,
+		noDeadline: Reflect.get(value, "noDeadline") === true,
 	};
 }
 
@@ -168,6 +170,7 @@ function registerJob(jobs: AsyncJobManagerApi, ownerId: string, options: JobOpti
 		ownerId,
 		id: options.id,
 		foreground: options.foreground,
+		noDeadline: options.noDeadline,
 		...(options.inputs ? weakTapInputs(entry) : {}),
 	});
 	bodies.set(id, entry);
