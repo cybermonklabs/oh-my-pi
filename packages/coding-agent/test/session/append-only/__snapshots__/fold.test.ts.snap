@@ -528,7 +528,13 @@ exports[`settings-change / claude-opus-5-5 1`] = `
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "type": "boolean",
+          },
           "command": {
+            "type": "string",
+          },
+          "cwd": {
             "type": "string",
           },
           "name": {
@@ -993,8 +999,28 @@ exports[`settings-change / gpt-6.1-sol 1`] = `
       "parameters": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
           "command": {
             "type": "string",
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
           },
           "name": {
             "anyOf": [
@@ -1102,7 +1128,9 @@ exports[`settings-change / gpt-6.1-sol 1`] = `
         "required": [
           "command",
           "timeout",
+          "cwd",
           "pty",
+          "async",
           "notify",
           "name",
           "ready",
@@ -1497,7 +1525,13 @@ exports[`forced-rebuild replaceSkills / claude-opus-5-5 1`] = `
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "type": "boolean",
+          },
           "command": {
+            "type": "string",
+          },
+          "cwd": {
             "type": "string",
           },
           "name": {
@@ -1838,8 +1872,28 @@ exports[`forced-rebuild replaceSkills / gpt-6.1-sol 1`] = `
       "parameters": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
           "command": {
             "type": "string",
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
           },
           "name": {
             "anyOf": [
@@ -1947,7 +2001,9 @@ exports[`forced-rebuild replaceSkills / gpt-6.1-sol 1`] = `
         "required": [
           "command",
           "timeout",
+          "cwd",
           "pty",
+          "async",
           "notify",
           "name",
           "ready",
@@ -2342,7 +2398,13 @@ exports[`forced-rebuild /add-dir / claude-opus-5-5 1`] = `
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "type": "boolean",
+          },
           "command": {
+            "type": "string",
+          },
+          "cwd": {
             "type": "string",
           },
           "name": {
@@ -2683,8 +2745,28 @@ exports[`forced-rebuild /add-dir / gpt-6.1-sol 1`] = `
       "parameters": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
           "command": {
             "type": "string",
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
           },
           "name": {
             "anyOf": [
@@ -2792,7 +2874,9 @@ exports[`forced-rebuild /add-dir / gpt-6.1-sol 1`] = `
         "required": [
           "command",
           "timeout",
+          "cwd",
           "pty",
+          "async",
           "notify",
           "name",
           "ready",
@@ -3167,7 +3251,13 @@ exports[`/refresh / claude-opus-5-5 1`] = `
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "type": "boolean",
+          },
           "command": {
+            "type": "string",
+          },
+          "cwd": {
             "type": "string",
           },
           "name": {
@@ -3488,8 +3578,28 @@ exports[`/refresh / gpt-6.1-sol 1`] = `
       "parameters": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
           "command": {
             "type": "string",
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
           },
           "name": {
             "anyOf": [
@@ -3597,7 +3707,9 @@ exports[`/refresh / gpt-6.1-sol 1`] = `
         "required": [
           "command",
           "timeout",
+          "cwd",
           "pty",
+          "async",
           "notify",
           "name",
           "ready",
@@ -3869,7 +3981,13 @@ exports[`model-switch Opus and GPT-6.2 / gpt-6.2-sol gateway 1`] = `
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "type": "boolean",
+          },
           "command": {
+            "type": "string",
+          },
+          "cwd": {
             "type": "string",
           },
           "name": {
@@ -4206,7 +4324,13 @@ exports[`model-switch Opus and GPT-6.2 / gpt-6.2-sol api.openai.com 1`] = `
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "type": "boolean",
+          },
           "command": {
+            "type": "string",
+          },
+          "cwd": {
             "type": "string",
           },
           "name": {
@@ -4597,7 +4721,13 @@ exports[`model-switch Opus and GPT-6.2 / claude-opus-5-5 1`] = `
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "type": "boolean",
+          },
           "command": {
+            "type": "string",
+          },
+          "cwd": {
             "type": "string",
           },
           "name": {
@@ -5146,7 +5276,13 @@ exports[`model-switch Opus and GPT-6.2 / gpt-6.1-sol 1`] = `
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "type": "boolean",
+          },
           "command": {
+            "type": "string",
+          },
+          "cwd": {
             "type": "string",
           },
           "name": {
@@ -5194,8 +5330,28 @@ exports[`model-switch Opus and GPT-6.2 / gpt-6.1-sol 1`] = `
       "parameters": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
           "command": {
             "type": "string",
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
           },
           "name": {
             "anyOf": [
@@ -5303,7 +5459,9 @@ exports[`model-switch Opus and GPT-6.2 / gpt-6.1-sol 1`] = `
         "required": [
           "command",
           "timeout",
+          "cwd",
           "pty",
+          "async",
           "notify",
           "name",
           "ready",
@@ -5475,8 +5633,28 @@ exports[`model-switch retry.fallbackChains / gpt-6.2-sol gateway 1`] = `
       "parameters": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
           "command": {
             "type": "string",
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
           },
           "name": {
             "anyOf": [
@@ -5584,7 +5762,9 @@ exports[`model-switch retry.fallbackChains / gpt-6.2-sol gateway 1`] = `
         "required": [
           "command",
           "timeout",
+          "cwd",
           "pty",
+          "async",
           "notify",
           "name",
           "ready",
@@ -5731,8 +5911,28 @@ exports[`model-switch retry.fallbackChains / gpt-6.2-sol api.openai.com 1`] = `
       "parameters": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
           "command": {
             "type": "string",
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
           },
           "name": {
             "anyOf": [
@@ -5840,7 +6040,9 @@ exports[`model-switch retry.fallbackChains / gpt-6.2-sol api.openai.com 1`] = `
         "required": [
           "command",
           "timeout",
+          "cwd",
           "pty",
+          "async",
           "notify",
           "name",
           "ready",
@@ -6319,7 +6521,13 @@ exports[`model-switch retry.fallbackChains / claude-opus-5-5 1`] = `
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "type": "boolean",
+          },
           "command": {
+            "type": "string",
+          },
+          "cwd": {
             "type": "string",
           },
           "name": {
@@ -6367,8 +6575,28 @@ exports[`model-switch retry.fallbackChains / claude-opus-5-5 1`] = `
       "parameters": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
           "command": {
             "type": "string",
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
           },
           "name": {
             "anyOf": [
@@ -6476,7 +6704,9 @@ exports[`model-switch retry.fallbackChains / claude-opus-5-5 1`] = `
         "required": [
           "command",
           "timeout",
+          "cwd",
           "pty",
+          "async",
           "notify",
           "name",
           "ready",
@@ -6802,8 +7032,28 @@ exports[`model-switch retry.fallbackChains / gpt-6.1-sol 1`] = `
       "parameters": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
           "command": {
             "type": "string",
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
           },
           "name": {
             "anyOf": [
@@ -6911,7 +7161,9 @@ exports[`model-switch retry.fallbackChains / gpt-6.1-sol 1`] = `
         "required": [
           "command",
           "timeout",
+          "cwd",
           "pty",
+          "async",
           "notify",
           "name",
           "ready",
@@ -7474,7 +7726,13 @@ exports[`compaction / claude-opus-5-5 1`] = `
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "type": "boolean",
+          },
           "command": {
+            "type": "string",
+          },
+          "cwd": {
             "type": "string",
           },
           "name": {
@@ -7848,8 +8106,28 @@ exports[`compaction / gpt-6.1-sol 1`] = `
       "parameters": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
           "command": {
             "type": "string",
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
           },
           "name": {
             "anyOf": [
@@ -7957,7 +8235,9 @@ exports[`compaction / gpt-6.1-sol 1`] = `
         "required": [
           "command",
           "timeout",
+          "cwd",
           "pty",
+          "async",
           "notify",
           "name",
           "ready",
@@ -8414,6 +8694,12 @@ exports[`notice-kinds tool-roster-notice / claude-opus-5-5 1`] = `
                 "task": {
                   "type": "string",
                 },
+                "tools": {
+                  "items": {
+                    "type": "string",
+                  },
+                  "type": "array",
+                },
                 "wake": {
                   "enum": [
                     "each",
@@ -8754,6 +9040,12 @@ exports[`notice-kinds tool-roster-notice / gpt-6.1-sol 1`] = `
                 },
                 "task": {
                   "type": "string",
+                },
+                "tools": {
+                  "items": {
+                    "type": "string",
+                  },
+                  "type": "array",
                 },
                 "wake": {
                   "enum": [
@@ -9174,7 +9466,13 @@ exports[`notice-kinds tool-command-mount-notice / claude-opus-5-5 1`] = `
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "type": "boolean",
+          },
           "command": {
+            "type": "string",
+          },
+          "cwd": {
             "type": "string",
           },
           "name": {
@@ -9579,6 +9877,12 @@ exports[`notice-kinds tool-command-mount-notice / claude-opus-5-5 1`] = `
                 },
                 "task": {
                   "type": "string",
+                },
+                "tools": {
+                  "items": {
+                    "type": "string",
+                  },
+                  "type": "array",
                 },
                 "wake": {
                   "enum": [
@@ -10077,8 +10381,28 @@ exports[`notice-kinds tool-command-mount-notice / gpt-6.1-sol 1`] = `
       "parameters": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
           "command": {
             "type": "string",
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
           },
           "name": {
             "anyOf": [
@@ -10186,7 +10510,9 @@ exports[`notice-kinds tool-command-mount-notice / gpt-6.1-sol 1`] = `
         "required": [
           "command",
           "timeout",
+          "cwd",
           "pty",
+          "async",
           "notify",
           "name",
           "ready",
@@ -10606,6 +10932,12 @@ exports[`notice-kinds tool-command-mount-notice / gpt-6.1-sol 1`] = `
                 },
                 "task": {
                   "type": "string",
+                },
+                "tools": {
+                  "items": {
+                    "type": "string",
+                  },
+                  "type": "array",
                 },
                 "wake": {
                   "enum": [
@@ -11227,6 +11559,12 @@ exports[`notice-kinds instruction-section-notice / claude-opus-5-5 1`] = `
                 "task": {
                   "type": "string",
                 },
+                "tools": {
+                  "items": {
+                    "type": "string",
+                  },
+                  "type": "array",
+                },
                 "wake": {
                   "enum": [
                     "each",
@@ -11545,6 +11883,12 @@ exports[`notice-kinds instruction-section-notice / gpt-6.1-sol 1`] = `
                 },
                 "task": {
                   "type": "string",
+                },
+                "tools": {
+                  "items": {
+                    "type": "string",
+                  },
+                  "type": "array",
                 },
                 "wake": {
                   "enum": [
@@ -11962,6 +12306,12 @@ exports[`notice-kinds eval-prelude-notice / claude-opus-5-5 1`] = `
                 "task": {
                   "type": "string",
                 },
+                "tools": {
+                  "items": {
+                    "type": "string",
+                  },
+                  "type": "array",
+                },
                 "wake": {
                   "enum": [
                     "each",
@@ -12280,6 +12630,12 @@ exports[`notice-kinds eval-prelude-notice / gpt-6.1-sol 1`] = `
                 },
                 "task": {
                   "type": "string",
+                },
+                "tools": {
+                  "items": {
+                    "type": "string",
+                  },
+                  "type": "array",
                 },
                 "wake": {
                   "enum": [
@@ -12697,6 +13053,12 @@ exports[`notice-kinds session-agent-notice / claude-opus-5-5 1`] = `
                 "task": {
                   "type": "string",
                 },
+                "tools": {
+                  "items": {
+                    "type": "string",
+                  },
+                  "type": "array",
+                },
                 "wake": {
                   "enum": [
                     "each",
@@ -13015,6 +13377,12 @@ exports[`notice-kinds session-agent-notice / gpt-6.1-sol 1`] = `
                 },
                 "task": {
                   "type": "string",
+                },
+                "tools": {
+                  "items": {
+                    "type": "string",
+                  },
+                  "type": "array",
                 },
                 "wake": {
                   "enum": [
@@ -13422,6 +13790,12 @@ exports[`notice-kinds task-agent-notice / claude-opus-5-5 1`] = `
                 "task": {
                   "type": "string",
                 },
+                "tools": {
+                  "items": {
+                    "type": "string",
+                  },
+                  "type": "array",
+                },
                 "wake": {
                   "enum": [
                     "each",
@@ -13730,6 +14104,12 @@ exports[`notice-kinds task-agent-notice / gpt-6.1-sol 1`] = `
                 },
                 "task": {
                   "type": "string",
+                },
+                "tools": {
+                  "items": {
+                    "type": "string",
+                  },
+                  "type": "array",
                 },
                 "wake": {
                   "enum": [
@@ -14137,6 +14517,12 @@ exports[`notice-kinds per-call-model-notice / claude-opus-5-5 1`] = `
                 "task": {
                   "type": "string",
                 },
+                "tools": {
+                  "items": {
+                    "type": "string",
+                  },
+                  "type": "array",
+                },
                 "wake": {
                   "enum": [
                     "each",
@@ -14445,6 +14831,12 @@ exports[`notice-kinds per-call-model-notice / gpt-6.1-sol 1`] = `
                 },
                 "task": {
                   "type": "string",
+                },
+                "tools": {
+                  "items": {
+                    "type": "string",
+                  },
+                  "type": "array",
                 },
                 "wake": {
                   "enum": [
@@ -14862,6 +15254,12 @@ exports[`notice-kinds skill-notice / claude-opus-5-5 1`] = `
                 "task": {
                   "type": "string",
                 },
+                "tools": {
+                  "items": {
+                    "type": "string",
+                  },
+                  "type": "array",
+                },
                 "wake": {
                   "enum": [
                     "each",
@@ -15180,6 +15578,12 @@ exports[`notice-kinds skill-notice / gpt-6.1-sol 1`] = `
                 },
                 "task": {
                   "type": "string",
+                },
+                "tools": {
+                  "items": {
+                    "type": "string",
+                  },
+                  "type": "array",
                 },
                 "wake": {
                   "enum": [
@@ -15597,6 +16001,12 @@ exports[`notice-kinds settings-notice / claude-opus-5-5 1`] = `
                 "task": {
                   "type": "string",
                 },
+                "tools": {
+                  "items": {
+                    "type": "string",
+                  },
+                  "type": "array",
+                },
                 "wake": {
                   "enum": [
                     "each",
@@ -15915,6 +16325,12 @@ exports[`notice-kinds settings-notice / gpt-6.1-sol 1`] = `
                 },
                 "task": {
                   "type": "string",
+                },
+                "tools": {
+                  "items": {
+                    "type": "string",
+                  },
+                  "type": "array",
                 },
                 "wake": {
                   "enum": [
