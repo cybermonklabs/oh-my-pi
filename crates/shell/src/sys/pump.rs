@@ -604,9 +604,16 @@ impl Drop for Pumps {
 ///
 /// On macOS the end of the input may reach only some of the children that wait
 /// for it ([`os::Channel::end_again`]). So the feed repeats it for as long as
-/// it has holders ([`Ended`]). A process that outlives them all and still waits
-/// in the pipe then is not served. And a process that reads on and on past the
-/// end can take the repeats from one that waits.
+/// it has holders ([`Ended`]), and after its close until no process holds the
+/// pipe open for reading, for at most 2 s (`os::imp::kicks`); a process that
+/// ends, such as obash after a signal it caught, waits up to a quarter of a
+/// second for those ([`os::settle_kicks`]), then they end with it. A repeat
+/// may serve no child, and a child still asleep in the pipe once they have
+/// stopped is not served: one that every repeat missed, or that began its
+/// read just as the last one came. And a process that reads on and on past
+/// the end can take the repeats from one that waits. The shell reads the pipe
+/// only while a write end is open ([`os::Channel::close`]), so it never takes
+/// the end itself.
 pub struct Feed(Arc<Bridge>);
 
 /// What a [`Feed`] shares with the engine object it is fed from.
@@ -765,9 +772,16 @@ impl Feed {
 		self.0.fd.same(fd) && !self.0.state.lock().over
 	}
 
-	/// A duplicate of the child's end for one more child fd.
-	pub fn child_end(&self) -> io::Result<fs::File> {
-		self.0.state.lock().channel.child_end()
+	/// A duplicate of the child's end for one more child fd; `None` once the
+	/// feed has ended, as another feed of the object may read it ahead by
+	/// then: the caller chooses again ([`Self::feeds`]). Asked under the lock
+	/// the end takes, so no child gets the end of a feed that ended.
+	pub fn child_end(&self) -> io::Result<Option<fs::File>> {
+		let st = self.0.state.lock();
+		if st.over {
+			return Ok(None);
+		}
+		st.channel.child_end().map(Some)
 	}
 
 	/// Advance the pump; `cx`'s task is woken when it can go on.
@@ -1049,7 +1063,10 @@ mod feed_tests {
 		for channel in channels() {
 			let fd = FdRef::mem(MemBuf::new(Arc::clone(&data)));
 			let feed = Feed::over(fd.clone(), channel);
-			let child = feed.child_end().unwrap();
+			let child = feed
+				.child_end()
+				.unwrap()
+				.expect("a feed that has not ended");
 			let offset = || fd.seek(io::SeekFrom::Current(0)).unwrap() as usize;
 
 			let mut got = child_read(&feed, &child, 3000);
@@ -1136,7 +1153,10 @@ mod feed_tests {
 		{
 			let fd = FdRef::mem(MemBuf::new(Arc::clone(&data)));
 			let feed = Feed::over(fd.clone(), channel);
-			let mut end = feed.child_end().unwrap();
+			let mut end = feed
+				.child_end()
+				.unwrap()
+				.expect("a feed that has not ended");
 			let child = thread::spawn(move || {
 				let mut got = Vec::new();
 				let mut buf = [0; 5000];
@@ -1189,7 +1209,10 @@ mod feed_tests {
 			for channel in channels() {
 				let fd = FdRef::mem(MemBuf::new(Arc::clone(&data)));
 				let feed = Feed::over(fd.clone(), channel);
-				let child = feed.child_end().unwrap();
+				let child = feed
+					.child_end()
+					.unwrap()
+					.expect("a feed that has not ended");
 				feed.poll(&Context::from_waker(Waker::noop()));
 				let mut got = child_read(&feed, &child, len);
 				assert_eq!(got.len(), len);
@@ -1231,7 +1254,10 @@ mod feed_tests {
 			feed.poll(&Context::from_waker(&holder));
 			let (done, ends) = std::sync::mpsc::channel();
 			for _ in 0..CHILDREN {
-				let mut child = feed.child_end().unwrap();
+				let mut child = feed
+					.child_end()
+					.unwrap()
+					.expect("a feed that has not ended");
 				let (done, holder) = (done.clone(), holder.clone());
 				thread::spawn(move || {
 					done.send(child.read(&mut [0; 1]).unwrap()).unwrap();
@@ -1356,6 +1382,27 @@ mod feed_tests {
 		}
 		let got = reader.join().unwrap();
 		assert!(got[..] == data[..], "{} bytes", got.len());
+	}
+
+	// Failure mode: a feed a spawner chose for a child ends before it hands
+	// the child its end, as the feed another spawner makes for the same
+	// object ends it (`FdRef::read_ahead`); the child gets the end of a feed
+	// that ended (on macOS, where the close lets the end go, the spawn fails),
+	// not its input.
+	#[test]
+	fn a_feed_that_ended_gives_no_child_its_end() {
+		let data = stream(64);
+		let fd = FdRef::mem(MemBuf::new(Arc::clone(&data)));
+		let first = Feed::new(fd.clone()).expect("a feed");
+		assert!(first.child_end().unwrap().is_some(), "the end of a live feed");
+		let second = Feed::new(fd.clone()).expect("a feed");
+		assert!(!first.feeds(&fd), "the second feed ended the first");
+		assert!(first.child_end().unwrap().is_none(), "the end of a feed that ended");
+		let child = second
+			.child_end()
+			.unwrap()
+			.expect("the end of the live feed");
+		assert!(child_read(&second, &child, 64)[..] == data[..], "the input, from the live feed");
 	}
 
 	#[derive(Default)]
@@ -1786,7 +1833,10 @@ mod tests {
 			"the engine pipe is empty: not ready by itself"
 		);
 		let in_pipe = || feed.0.state.lock().channel.holds();
-		let mut child = feed.child_end().unwrap();
+		let mut child = feed
+			.child_end()
+			.unwrap()
+			.expect("a feed that has not ended");
 		let mut emptied = vec![0u8; in_pipe()];
 		child.read_exact(&mut emptied).unwrap();
 		assert_eq!(in_pipe(), 0, "the OS pipe is empty");
@@ -1974,5 +2024,252 @@ mod tests {
 			.zip(0u32..)
 			.find(|(w, i)| *w != i.to_be_bytes());
 		assert!(first_wrong.is_none(), "out of order at word {:?}", first_wrong.map(|(_, i)| i));
+	}
+
+	// Failure mode (macOS): the shell reads a FIFO feed that no write end
+	// holds open: a read a child got ahead of returns the end of file, which
+	// XNU then takes away from the children, so one asleep in the FIFO sleeps
+	// on (obash's `child | cat`, whose shell had read the FIFO to its end at
+	// its close, when a signal it caught ended it). Or the close leaves the
+	// FIFO's bytes behind where it can open a write end of its own.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_fifo_feed_is_read_only_while_a_write_end_is_open() {
+		let dir = tempfile::tempdir().unwrap();
+		let (mut pipe, mut channel) = os::Channel::fifo(dir.path()).unwrap();
+		let cx = Context::from_waker(Waker::noop());
+		assert!(matches!(pipe.poll_write(&cx, b"abc"), Poll::Ready(Ok(3))));
+		let back = channel.recall(Some(&mut pipe), &[], Waker::noop());
+		assert!(matches!(&back, Poll::Ready((b, 0)) if b == b"abc"), "with our write end: {back:?}");
+		assert!(matches!(pipe.poll_write(&cx, b"def"), Poll::Ready(Ok(3))));
+		drop(pipe);
+		let back = channel.recall(None, &[], Waker::noop());
+		assert!(matches!(&back, Poll::Ready((b, 0)) if b.is_empty()), "without one: {back:?}");
+		assert_eq!(channel.close(None, b"gh"), b"defgh", "the close opens one of its own");
+	}
+
+	// Failure mode (macOS): a FIFO feed opens a new write end by its name once
+	// that name is another FIFO's; the feed's own then has none, and a read of
+	// it may take a child's end of file.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_fifo_feed_opens_no_write_end_of_another_fifo_at_its_name() {
+		let dir = tempfile::tempdir().unwrap();
+		let (pipe, channel) = os::Channel::fifo(dir.path()).unwrap();
+		drop(pipe);
+		assert!(channel.writer().is_some(), "its own FIFO");
+		let _other = other_fifo_at(&channel, b"");
+		assert!(channel.writer().is_none(), "another FIFO at its name");
+	}
+
+	// Failure mode (macOS): the close of a FIFO feed, whose first read of the
+	// FIFO opens a reader of its own by the FIFO's name, takes the bytes of
+	// another FIFO put there, and leaves the feed's own to nobody; or the
+	// repeats of its end open that other FIFO and remove it.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_fifo_feeds_close_takes_nothing_from_another_fifo_at_its_name_and_leaves_it() {
+		let dir = tempfile::tempdir().unwrap();
+		let (mut pipe, mut channel) = os::Channel::fifo(dir.path()).unwrap();
+		let mut child = channel.child_end().unwrap();
+		let cx = Context::from_waker(Waker::noop());
+		assert!(matches!(pipe.poll_write(&cx, b"abc"), Poll::Ready(Ok(3))));
+		let fifo_dir = channel.fifo_dir().unwrap().to_owned();
+		let ((mut other, _writer), name) = other_fifo_at(&channel, b"xyz");
+		let back = channel.close(Some(pipe), &[]);
+		assert!(back.is_empty(), "the close took {back:?}");
+		drop(channel);
+		let mut ours = [0; 8];
+		let n = child.read(&mut ours).unwrap();
+		assert_eq!(&ours[..n], b"abc", "the child's bytes");
+		drop(child);
+		// What has the FIFO's name is not the FIFO made: the repeats end.
+		let limit = Instant::now() + Duration::from_secs(5);
+		while os::kicks::due(&fifo_dir) {
+			assert!(Instant::now() < limit, "the repeats of the end go on");
+			std::thread::sleep(Duration::from_millis(10));
+		}
+		let mut theirs = [0; 8];
+		let n = other.read(&mut theirs).unwrap();
+		assert_eq!(&theirs[..n], b"xyz", "the other FIFO's bytes");
+		let st = std::fs::symlink_metadata(&name).expect("the other FIFO stays");
+		assert!(std::os::unix::fs::FileTypeExt::is_fifo(&st.file_type()));
+	}
+
+	/// macOS: another FIFO, holding `bytes`, put in the place of `channel`'s:
+	/// a reader and a writer of it, both non-blocking, and its path.
+	#[cfg(target_os = "macos")]
+	fn other_fifo_at(
+		channel: &os::Channel,
+		bytes: &[u8],
+	) -> ((std::fs::File, std::fs::File), std::path::PathBuf) {
+		use std::{
+			io::Write as _,
+			os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+		};
+
+		let path = channel.fifo_dir().expect("a FIFO").join("pipe");
+		std::fs::remove_file(&path).unwrap();
+		let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+		// SAFETY: `name` is NUL-terminated.
+		assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+		let open = |write: bool| {
+			std::fs::OpenOptions::new()
+				.read(!write)
+				.write(write)
+				.custom_flags(libc::O_NONBLOCK)
+				.open(&path)
+				.unwrap()
+		};
+		// The reader first, as a write open of a FIFO with none fails.
+		let reader = open(false);
+		let mut writer = open(true);
+		writer.write_all(bytes).unwrap();
+		((reader, writer), path)
+	}
+
+	// Failure mode (macOS): the close of a FIFO feed's last write end ends
+	// only some of the children asleep in it, as the first read to return
+	// takes the end of file away from the others; once nothing holds the feed
+	// (the readers of a pipeline whose shell ended of a signal it caught), no
+	// repeat of the end comes. Or its FIFO stays behind once they are gone.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_fifo_feeds_close_ends_every_child_asleep_in_it_then_goes() {
+		const CHILDREN: usize = 8;
+		let dir = tempfile::tempdir().unwrap();
+		for round in 1..=5 {
+			let (pipe, mut channel) = os::Channel::fifo(dir.path()).unwrap();
+			let fifo_dir = channel.fifo_dir().unwrap().to_owned();
+			let (done, ended) = std::sync::mpsc::channel();
+			let (ready, ids) = std::sync::mpsc::channel();
+			for _ in 0..CHILDREN {
+				let mut child = channel.child_end().unwrap();
+				let (done, ready) = (done.clone(), ready.clone());
+				std::thread::spawn(move || {
+					let _ = ready.send(this_thread());
+					let read = child.read(&mut [0; 1]).map_err(|e| e.to_string());
+					drop(child);
+					let _ = done.send(read);
+				});
+			}
+			let ids: Vec<u64> = (0..CHILDREN).map(|_| ids.recv().unwrap()).collect();
+			// Each in its read: nothing else after its report waits, and it
+			// waits at two looks 20 ms apart.
+			let limit = Instant::now() + Duration::from_secs(10);
+			loop {
+				if ids.iter().all(|&id| waits(id)) {
+					std::thread::sleep(Duration::from_millis(20));
+					if ids.iter().all(|&id| waits(id)) {
+						break;
+					}
+				}
+				assert!(Instant::now() < limit, "round {round}: the children never all slept");
+				std::thread::sleep(Duration::from_millis(5));
+			}
+			assert!(channel.close(Some(pipe), &[]).is_empty());
+			drop(channel);
+			for child in 1..=CHILDREN {
+				match ended.recv_timeout(Duration::from_secs(10)) {
+					Ok(Ok(0)) => {},
+					Ok(other) => panic!("round {round}: child {child} read {other:?}"),
+					Err(_) => {
+						panic!("round {round}: {} of {CHILDREN} children sleep on", CHILDREN - child + 1)
+					},
+				}
+			}
+			// The thread that repeats the end removes the FIFO once no child
+			// holds it, within the 2 s of its repeats.
+			let limit = Instant::now() + Duration::from_secs(5);
+			while fifo_dir.exists() {
+				assert!(Instant::now() < limit, "round {round}: the FIFO stays");
+				std::thread::sleep(Duration::from_millis(10));
+			}
+		}
+	}
+
+	/// macOS: the calling thread's id (`pthread_threadid_np`).
+	#[cfg(target_os = "macos")]
+	fn this_thread() -> u64 {
+		let mut id = 0;
+		// SAFETY: fills `id` with the id of the calling thread.
+		assert_eq!(unsafe { libc::pthread_threadid_np(libc::pthread_self(), &raw mut id) }, 0);
+		id
+	}
+
+	/// macOS: whether thread `id` of this process waits, asleep in a call
+	/// (`TH_STATE_WAITING` in its `proc_threadinfo`).
+	#[cfg(target_os = "macos")]
+	fn waits(id: u64) -> bool {
+		// `sys/proc_info.h`: a thread's info by its 64-bit id.
+		const PROC_PIDTHREADID64INFO: libc::c_int = 15;
+		// SAFETY: plain data, for `proc_pidinfo` to fill.
+		let mut info: libc::proc_threadinfo = unsafe { std::mem::zeroed() };
+		let size = libc::c_int::try_from(size_of::<libc::proc_threadinfo>()).unwrap();
+		// SAFETY: `info` is `size` bytes.
+		let got = unsafe {
+			libc::proc_pidinfo(
+				libc::getpid(),
+				PROC_PIDTHREADID64INFO,
+				id,
+				(&raw mut info).cast(),
+				size,
+			)
+		};
+		got == size && info.pth_run_state == libc::TH_STATE_WAITING
+	}
+
+	// Failure mode (macOS): the end of a process waits for the repeats of its
+	// feeds' ends with no bound while a child holds a FIFO and does not read
+	// it, or returns with a FIFO still there: one it cut short, or one whose
+	// repeats ended just before it returned. In a process of its own, as the
+	// wait is for every feed of the process.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn settling_the_ends_of_feeds_waits_a_quarter_second_and_removes_their_fifos() {
+		const NAME: &str =
+			"sys::pump::tests::settling_the_ends_of_feeds_waits_a_quarter_second_and_removes_their_fifos";
+		const CHILD: &str = "OMP_SHELL_SETTLE_KICKS_CHILD";
+		if std::env::var_os(CHILD).is_none() {
+			let out = std::process::Command::new(std::env::current_exe().unwrap())
+				.args(["--exact", NAME, "--nocapture"])
+				.env(CHILD, "1")
+				.output()
+				.unwrap();
+			let stdout = String::from_utf8_lossy(&out.stdout);
+			let stderr = String::from_utf8_lossy(&out.stderr);
+			assert!(out.status.success(), "{stdout}\n{stderr}");
+			assert!(stdout.contains("1 passed"), "the test did not run in the child: {stdout}");
+			return;
+		}
+		let dir = tempfile::tempdir().unwrap();
+		let (pipe, mut channel) = os::Channel::fifo(dir.path()).unwrap();
+		let fifo_dir = channel.fifo_dir().unwrap().to_owned();
+		// A holder that does not read: no `ENXIO` ends the repeats.
+		let held = channel.child_end().unwrap();
+		assert!(channel.close(Some(pipe), &[]).is_empty());
+		drop(channel);
+		let start = Instant::now();
+		os::settle_kicks();
+		let took = start.elapsed();
+		assert!(
+			took >= Duration::from_millis(200) && took < Duration::from_secs(1),
+			"settled in {took:?}"
+		);
+		assert!(!fifo_dir.exists(), "the FIFO stays after the wait");
+		drop(held);
+		// No holder: the first repeat says `ENXIO` and the repeats end, which
+		// ends the wait early; the FIFO must be gone by then.
+		for round in 1..=20 {
+			let (pipe, mut channel) = os::Channel::fifo(dir.path()).unwrap();
+			let fifo_dir = channel.fifo_dir().unwrap().to_owned();
+			assert!(channel.close(Some(pipe), &[]).is_empty());
+			drop(channel);
+			let start = Instant::now();
+			os::settle_kicks();
+			let took = start.elapsed();
+			assert!(took < Duration::from_millis(200), "round {round}: settled in {took:?}");
+			assert!(!fifo_dir.exists(), "round {round}: the FIFO stays after the wait");
+		}
 	}
 }
