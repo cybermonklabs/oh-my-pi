@@ -871,6 +871,30 @@ describe("model cache materialized round trip", () => {
 		expect(model?.compatConfig).toEqual(sparse);
 	});
 
+	cacheTest("rediscovers proxy rows that builder 2 materialized with the obfuscation opt-out", async cacheDbPath => {
+		// Builder 2 set `supportsObfuscationOptOut` on every `openai`-provider row, a proxy's too. Trusting
+		// such a row would keep sending `stream_options` to the proxy, so it must be rediscovered.
+		const proxied = respSpec({ provider: "openai", id: "gpt-proxied", baseUrl: GATEWAY });
+		const source = discovery([proxied]);
+		const options = authoritative(cacheDbPath, source);
+		await resolveProviderModels(options, "online");
+		const [persisted] = persistedModels<Model<"openai-responses">>(cacheDbPath);
+		expectFields(persisted, { provider: "openai", baseUrl: GATEWAY });
+		expect(persisted!.compat.supportsObfuscationOptOut).toBe(false);
+
+		persisted!.compat.supportsObfuscationOptOut = true;
+		const current = String(cacheColumn(cacheDbPath, "materialization_policy"));
+		const builder2 = current.replace(/:builder-\d+:/, ":builder-2:");
+		expect(builder2).toContain(":builder-2:");
+		const update = "UPDATE model_cache SET models = ?, materialization_policy = ?";
+		withDb(cacheDbPath, db => db.run(update, [JSON.stringify([persisted]), builder2]));
+		const offline = await resolveProviderModels<"openai-responses">(options, "offline");
+		expect(byId(offline.models, proxied.id)).toBeUndefined();
+		const online = await resolveProviderModels<"openai-responses">(options, "online");
+		expect(byId(online.models, proxied.id)?.compat.supportsObfuscationOptOut).toBe(false);
+		expect(source.fetches).toBe(2);
+	});
+
 	cacheTest("keeps bundled runner models when authoritative chat discovery collides or empties", async cacheDbPath => {
 		const image: ModelSpec = { ...chatSpec({ id: "collision", provider: PROVIDER }), ...imageRunner };
 		const speech: ModelSpec = { ...image, id: "tts-only", kind: "tts", api: "openai-speech" };
