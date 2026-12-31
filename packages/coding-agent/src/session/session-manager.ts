@@ -237,6 +237,7 @@ import {
 	visitLoadedSession,
 	visitSessionFile,
 } from "./session-loader";
+import type { JournalRevision } from "./journal-revision";
 import { generateId, lacksEntryId, SessionEntryMigration } from "./session-migrations";
 // Registers the compaction-change and cold-mark indexes before any manager creates its indexes.
 import "./cold-mark-changes";
@@ -283,6 +284,7 @@ import {
 	SESSION_HEADER_PREFIX_BYTES,
 	sessionHeaderIdInPrefix,
 	type SessionClaimHolder,
+	type SessionDeleteBase,
 	sessionJournalLiveness,
 	SessionLeaseFenceTimeoutError,
 	SessionLeaseLostError,
@@ -297,7 +299,7 @@ import {
 	sessionLeaseId,
 	sessionLeaseRoot,
 } from "./session-storage";
-import { type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
+import { overlayTitleSlotContent, type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
 import {
 	copyTranscriptTree,
 	moveTranscriptTree,
@@ -3226,6 +3228,16 @@ export class SessionManager {
 		}
 	}
 
+	/**
+	 * The assignment of {@link #sessionFile}. A change of path drops this manager's pin of the file it left
+	 * ({@link SessionStorage.pinRevision}), whichever way the file changes, also where no change is reported.
+	 */
+	#assignSessionFile(next: string | undefined): void {
+		const previous = this.#sessionFile;
+		this.#sessionFile = next;
+		if (previous !== undefined && previous !== next) this.#storage.unpinRevision?.(previous, this);
+	}
+
 	#notifySessionFileChanged(previousSessionFile: string | undefined): void {
 		if (this.#sessionFile === previousSessionFile) return;
 		this.#notifyLocationListeners();
@@ -3781,7 +3793,7 @@ export class SessionManager {
 		this.#closeWriterEventually();
 		SessionManager.#releaseClaimRef(this.#sessionClaim);
 		this.#sessionClaim = undefined;
-		this.#sessionFile = next;
+		this.#assignSessionFile(next);
 		// The parent's copy holds a copy of this transcript, which this manager goes on in.
 		this.#journal = { copiedFrom: this.#journal };
 		this.#heldAdoptionFile = undefined;
@@ -3941,7 +3953,8 @@ export class SessionManager {
 			body.identity = identity;
 		};
 		if (stored.size === null || !this.#keepsStored()) {
-			return { expectedSize: stored.size, expectedIdentity: stored.identity, onPublished };
+			// The write sends this manager's pin of the file, if it holds one: the revision of the read it adopted.
+			return { expectedSize: stored.size, expectedIdentity: stored.identity, onPublished, pinOwner: this };
 		}
 		logger.warn("Kept a session copy's whole transcript from replacing the stored one", { sessionFile: target });
 		return { expectedSize: null, onPublished };
@@ -4407,6 +4420,8 @@ export class SessionManager {
 	 * ({@link #recoverOwnFirstPublish}).
 	 */
 	async #recoverFromWriteConflict(error: unknown, recoveries: number, queued = false): Promise<string | undefined> {
+		// A refusal of the adoption pin leaves the journal before anything below reads or merges it.
+		if (this.#isPinnedRefusal(error)) return this.#leavePinnedJournal(error);
 		if (
 			queued &&
 			error instanceof SessionWriteConflictError &&
@@ -4547,8 +4562,11 @@ export class SessionManager {
 	 * {@link #rewriteAtomically} and {@link #appendToCurrentSessionFile}).
 	 */
 	#recoverQueuedConflict(error: unknown, sessionFile: string): boolean {
-		if (!this.#recoversQueuedConflicts() || !(error instanceof SessionWriteConflictError)) return false;
-		if (sessionFile !== this.#sessionFile || !this.#conflictedSessionFile(error, true)) return false;
+		// A refusal of the adoption pin is recovered on every store that pins (see #leavePinnedJournal).
+		const pinned = sessionFile === this.#sessionFile && this.#isPinnedRefusal(error);
+		if (!pinned && (!this.#recoversQueuedConflicts() || !(error instanceof SessionWriteConflictError))) return false;
+		if (!pinned && (sessionFile !== this.#sessionFile || !this.#conflictedSessionFile(error, true))) return false;
+		if (!(error instanceof SessionWriteConflictError)) return false;
 		this.#takenOverConflicts.add(error);
 		if (!this.#appendsOnly()) {
 			this.#fileIsCurrent = false;
@@ -4597,6 +4615,46 @@ export class SessionManager {
 			});
 		this.#queuedConflictRecovery = recovery;
 		return true;
+	}
+
+	/**
+	 * Pin the read a load adopts, so the first write after it is compared against the revision that read started
+	 * on, its size and its tag. Only a read whose statement returned a revision (SQL storage).
+	 */
+	#pinAdoptedRead(file: string, sourceSize: number | null, revision: JournalRevision | undefined): void {
+		if (sourceSize === null || revision === undefined || revision === "absent") return;
+		this.#storage.pinRevision?.(file, { size: sourceSize, tag: revision.tag }, this);
+	}
+
+	/** Whether `error` is the storage's refusal of the adoption pin of this manager's session file. */
+	#isPinnedRefusal(error: unknown): error is SessionWriteConflictError {
+		const sessionFile = this.#sessionFile;
+		return (
+			error instanceof SessionWriteConflictError &&
+			error.pinned === true &&
+			sessionFile !== undefined &&
+			path.resolve(error.path) === path.resolve(sessionFile)
+		);
+	}
+
+	/**
+	 * The journal no longer holds the read this session adopted: another store changed it, at the same size or not.
+	 * Its entries may name parents the journal lacks, so leave it as `replaced`, merging nothing into it, once this
+	 * manager's own queued writes settled. Returns the sibling, where the caller publishes the whole transcript.
+	 * Once the session left, the store forgets `error` ({@link SessionStorage.dropRecoveredRefusal}): its entries
+	 * go to the sibling, so no later drain reports it again.
+	 */
+	async #leavePinnedJournal(error: SessionWriteConflictError): Promise<string | undefined> {
+		const journal = this.#sessionFile as string;
+		this.#takenOverConflicts.add(error);
+		if (this.#storage.defersSyncPublish) {
+			await this.#storage.confirmWrites?.(journal).catch(() => undefined);
+			if (this.#sessionFile !== journal) return this.#sessionFile;
+		}
+		const sibling = this.#moveOffSessionFile("replaced", { why: "the journal changed after this session read it" });
+		this.#storage.unpinRevision?.(journal, this);
+		if (sibling) this.#storage.dropRecoveredRefusal?.(error);
+		return sibling;
 	}
 
 	/**
@@ -4666,7 +4724,7 @@ export class SessionManager {
 			providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(this.#header),
 		};
 		this.#closeWriterEventually();
-		this.#sessionFile = to;
+		this.#assignSessionFile(to);
 		// The sibling is a copy of the journal left behind.
 		this.#journal = { copiedFrom: this.#journal };
 		// A switch loading its new file leaves this sibling, not the session moved off (see #activeSwitch).
@@ -5021,6 +5079,8 @@ export class SessionManager {
 		this.#writer = this.#storage.openWriter(writerFile, {
 			flags: "a",
 			managed: true,
+			// The appends send this manager's pin of the file, and no other manager's.
+			pinOwner: this,
 			expectedIdentity: this.#expectedIdentity,
 			// Another writer changed the file under a queued append: recover as a write-time conflict does.
 			onError: err => {
@@ -6159,7 +6219,7 @@ export class SessionManager {
 					return false;
 				}
 				try {
-					await this.#storage.updateSessionTitle(sessionFile, this.#storedTitle());
+					await this.#storage.updateSessionTitle(sessionFile, this.#storedTitle(), { pinOwner: this });
 					return false;
 				} catch {
 					this.#rewriteRequired = true;
@@ -6264,11 +6324,12 @@ export class SessionManager {
 		this.#adoptedArtifactManager = null;
 
 		if (this.#persist) {
-			this.#sessionFile =
+			const sessionFile =
 				forcedSessionFile ??
 				reservation?.sessionFile ??
 				path.join(this.#sessionDir, `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
-			this.#holdPath(this.#sessionFile);
+			this.#assignSessionFile(sessionFile);
+			this.#holdPath(sessionFile);
 			if (reservedClaim && reservation) {
 				this.#switchClaims.delete(reservation);
 				SessionManager.#releaseClaimRef(this.#sessionClaim);
@@ -6279,9 +6340,9 @@ export class SessionManager {
 					throw new SessionIdError(`Session id ${this.#sessionId} is already in use.`);
 				}
 			}
-			this.#rememberBreadcrumb(this.#cwd, this.#sessionFile, true);
+			this.#rememberBreadcrumb(this.#cwd, sessionFile, true);
 		} else {
-			this.#sessionFile = undefined;
+			this.#assignSessionFile(undefined);
 		}
 
 		this.#setArchiveRestoreNotice(undefined);
@@ -6768,7 +6829,7 @@ export class SessionManager {
 		// A change the host still owes stays the host's.
 		clone.#rewriteRequired = false;
 		if (!persist) {
-			clone.#sessionFile = undefined;
+			clone.#assignSessionFile(undefined);
 			clone.#setArchiveRestoreNotice(undefined);
 			clone.#archiveLineage = undefined;
 			clone.#expectFile(null);
@@ -6822,6 +6883,9 @@ export class SessionManager {
 		this.#closeWriterEventually();
 		this.#diskTail = Promise.resolve();
 		this.#clearDiskError();
+		// A restored state leaves the file this manager had: its pin of that file goes, as #assignSessionFile drops it.
+		if (previousSessionFile !== undefined && previousSessionFile !== snapshot.sessionFile)
+			this.#storage.unpinRevision?.(previousSessionFile, this);
 
 		this.#cwd = snapshot.cwd;
 		this.#sessionDir = snapshot.sessionDir;
@@ -7641,7 +7705,7 @@ export class SessionManager {
 			this.#sessionClaim = undefined;
 			this.#forgetMoveOffs();
 		}
-		this.#sessionFile = resolvedSessionFile;
+		this.#assignSessionFile(resolvedSessionFile);
 		this.#archiveLineage = archiveLineage;
 		this.#durable = undefined;
 		this.#pendingDurabilityNotifications = [];
@@ -7664,6 +7728,7 @@ export class SessionManager {
 			// immediately.
 			this.#resetToNewSession(options?.newSession, resolvedSessionFile);
 			this.#expectFile(sourceSize, loaded.sourceIdentity);
+			this.#pinAdoptedRead(resolvedSessionFile, sourceSize, loaded.sourceRevision);
 			if (await this.#writeNewSessionFile()) this.#fileIsCurrent = true;
 			this.#setArchiveRestoreNotice(archiveNotice);
 			return;
@@ -7711,6 +7776,7 @@ export class SessionManager {
 			count: this.#entries.length,
 		};
 		this.#expectFile(sourceSize, loaded.sourceIdentity);
+		this.#pinAdoptedRead(resolvedSessionFile, sourceSize, loaded.sourceRevision);
 		this.#oversizedLines = loaded.oversizedLines;
 		this.#additionalDirectories = header.additionalDirectories ?? [];
 		this.#titleUpdatedAt = titleSlot?.updatedAt ?? header.timestamp;
@@ -8426,10 +8492,24 @@ export class SessionManager {
 				// A failed append's error, raised again on close, concerns only the
 				// file being deleted.
 			}
+			// The drain can move this session off the journal (the journal's revision refused one of its writes): the
+			// journal then holds another writer's session, and this session's entries are in the sibling, so the drop
+			// deletes nothing.
+			if (this.#sessionFile !== sessionFile) {
+				throw new Error(
+					`Cannot delete session "${sessionPath}": it changed after this session read it, and this session ` +
+						`moved to ${this.#sessionFile ?? "no file"}. Nothing was deleted.`,
+				);
+			}
 			let failure: unknown;
 			try {
+				// The delete is compared against the size this manager expects (and, while the adoption pin holds,
+				// the storage sends the pin instead): a refusal is a delete that did not happen.
+				const expectedSize = this.#expectedDiskSize;
 				await SessionManager.deleteSessionFile(sessionPath, this.#storage, {
 					recapJournalPath: this.#recapJournalPath,
+					...(typeof expectedSize === "number" ? { expectedSize } : {}),
+					pinOwner: this,
 				});
 			} catch (err) {
 				if (!isEnoent(err)) failure = err;
@@ -8445,6 +8525,17 @@ export class SessionManager {
 				throw failure;
 			}
 			this.#pendingDrop = undefined;
+			// The delete compared what this session read or last wrote, and the journal holds something else (with the
+			// pin, or by its size after an own write): the session leaves it for a sibling, as a pinned refusal of any
+			// other write does, so no later write lays this session's body back over the other writer's change.
+			if (
+				failure instanceof SessionWriteConflictError &&
+				this.#sessionFile === sessionFile &&
+				path.resolve(failure.path) === path.resolve(sessionFile)
+			) {
+				await this.#leavePinnedJournal(failure);
+				throw failure;
+			}
 			if (this.#sessionFile === sessionFile) {
 				if (this.#storage.defersSyncPublish) {
 					if (!this.#allEntriesHandedToStorage()) drop.deferredRewrite = true;
@@ -8483,7 +8574,7 @@ export class SessionManager {
 	#endDroppedSessionFile(sessionFile: string): void {
 		if (this.#sessionFile !== sessionFile) return;
 		this.#droppedSessionFile = sessionFile;
-		this.#sessionFile = undefined;
+		this.#assignSessionFile(undefined);
 		this.#durable = undefined;
 		this.#parentLeaseRefusedFile = undefined;
 		this.#refusedSessionSwitch = undefined;
@@ -8604,7 +8695,7 @@ export class SessionManager {
 	static async deleteSessionFile(
 		sessionPath: string,
 		storage: SessionStorage = defaultSessionStorage(),
-		options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string },
+		options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string } & SessionDeleteBase,
 	): Promise<void> {
 		let release = (): void => {};
 		if (storage.acquireSessionClaim) {
@@ -8742,7 +8833,8 @@ export class SessionManager {
 		this.#setArchiveRestoreNotice(undefined);
 		this.#taskSiblingCandidate = undefined;
 		this.#pendingDurabilityNotifications = [];
-		this.#sessionFile = path.join(this.#sessionDir, `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
+		const newSessionFile = path.join(this.#sessionDir, `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
+		this.#assignSessionFile(newSessionFile);
 		this.#durable = undefined;
 		this.#expectFile(null);
 		this.#oversizedLines = new Set();
@@ -8818,8 +8910,8 @@ export class SessionManager {
 		let landed = false;
 		try {
 			try {
-				if (this.#storage.renameNoReplace) await this.#storage.renameNoReplace(from, to);
-				else await this.#storage.rename(from, to);
+				if (this.#storage.renameNoReplace) await this.#storage.renameNoReplace(from, to, { pinOwner: this });
+				else await this.#storage.rename(from, to, { pinOwner: this });
 			} catch (error) {
 				if (!(this.#storage instanceof FileSessionStorage) || !isFsError(error) || error.code !== "EXDEV")
 					throw error;
@@ -9162,7 +9254,7 @@ export class SessionManager {
 					];
 				}
 
-				this.#sessionFile = newSessionFile;
+				this.#assignSessionFile(newSessionFile);
 				this.#durable = undefined;
 				// The freshness expectation must describe the NEW path. A successful
 				// rename carried this manager's tracked bytes to `newSessionFile`, so
@@ -9947,6 +10039,7 @@ export class SessionManager {
 
 	/** Give back every hold on a file's key scope this manager took (see {@link #heldPaths}). */
 	#releaseHeldPaths(): void {
+		for (const file of this.#heldPaths) this.#storage.unpinRevision?.(file, this);
 		for (const file of this.#heldPaths) this.#storage.releasePath?.(file);
 		this.#heldPaths.clear();
 	}
@@ -12864,14 +12957,14 @@ export class SessionManager {
 		this.#parentLeaseRefusedFile = undefined;
 
 		if (!this.#persist) {
-			this.#sessionFile = undefined;
+			this.#assignSessionFile(undefined);
 			this.#fileIsCurrent = false;
 			this.#rewriteRequired = false;
 			this.#notifySessionFileChanged(sourceSessionFile);
 			return undefined;
 		}
 
-		this.#sessionFile = newSessionFile;
+		this.#assignSessionFile(newSessionFile);
 		this.#durable = undefined;
 		if (options?.copyArtifacts && sourceSessionFile) {
 			this.#pendingArtifactCopy = {
@@ -12970,11 +13063,15 @@ export class SessionManager {
 			manager.#resetToNewSession({ sessionId }, file);
 			if (storage.defersSyncPublish) {
 				let published = false;
+				// The bytes the creation wrote: on a storage that compares tags, the cleanup below deletes only a row
+				// that still holds exactly these.
+				let createdText: string | undefined;
 				try {
 					const body = manager.#serializeBody();
+					createdText = Array.from(body.lines).join("");
 					await (storage.writeLinesAtomic
 						? storage.writeLinesAtomic(file, body.lines, { expectedSize: null })
-						: storage.writeTextAtomic(file, Array.from(body.lines).join(""), { expectedSize: null }));
+						: storage.writeTextAtomic(file, createdText, { expectedSize: null }));
 					manager.#recordPublish(body.stamp, body.bytes, body.oversizedLines, true);
 					published = true;
 				} catch (error) {
@@ -12988,7 +13085,9 @@ export class SessionManager {
 				manager.#forceFileCreation = true;
 				if (!storage.claimSession && (await manager.#anotherSessionNamesThisId())) {
 					await manager.close();
-					await storage.deleteSessionWithArtifacts(file);
+					if (!storage.comparesTags) await storage.deleteSessionWithArtifacts(file);
+					else if (createdText !== undefined)
+						await SessionManager.#deleteIfStillCreated(storage, file, createdText);
 					await storage.drain();
 					return { status: "owned-elsewhere" };
 				}
@@ -13024,6 +13123,25 @@ export class SessionManager {
 				options.onWait?.(undefined);
 			}
 			await Bun.sleep(Math.min(OPEN_FILE_CLAIM_RETRY_MS, left));
+		}
+	}
+
+	/**
+	 * The creation cleanup on a storage that compares tags: read `file` once, and delete it on that read's revision
+	 * only when the read holds exactly `text`, the bytes the creation wrote, both as stored and with the read's title
+	 * laid over them (a title another writer set changes the second). A row another writer changed, before the read
+	 * or after it, stays.
+	 */
+	static async #deleteIfStillCreated(storage: SessionStorage, file: string, text: string): Promise<void> {
+		const read = await storage.readText(file, "stored").catch(() => undefined);
+		if (read === undefined || typeof read === "string" || read.text !== text) return;
+		if ((read.title ? overlayTitleSlotContent(read.text, read.title) : read.text) !== text) return;
+		const revision = read.journalRevision;
+		if (revision === undefined || revision === "absent") return;
+		try {
+			await storage.deleteSessionWithArtifacts(file, { expectedSize: revision.size, expectedTag: revision.tag });
+		} catch (error) {
+			if (!(error instanceof SessionWriteConflictError) && !isEnoent(error)) throw error;
 		}
 	}
 

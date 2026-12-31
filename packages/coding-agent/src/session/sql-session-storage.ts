@@ -17,6 +17,15 @@ import {
 	type SessionStorageStoredWindow,
 	type SessionStorageWindowRead,
 } from "./indexed-session-storage";
+import {
+	type JournalRevision,
+	type JournalTag,
+	type JournalWriteBase,
+	newWriteId,
+	sameRevision,
+	writeIdTag,
+	xminTag,
+} from "./journal-revision";
 import { SESSION_TITLE_SLOT_BYTES, SESSION_TITLE_SLOT_ENTRY_TYPE } from "./session-entries";
 import { CANONICAL_SESSION_ID_RE } from "./session-id-format";
 import { STALE_STAGING_MS, utf8PartEnd, utf8Parts } from "./session-staging";
@@ -81,10 +90,12 @@ export interface SqlSessionStorageTransaction {
  * - `COMMIT`, or `ROLLBACK` after an error. The store reads the `command` tag
  *   of the `COMMIT` answer, as `Bun.SQL` gives it: `ROLLBACK` there fails the
  *   operation.
- * On MySQL the store runs on it a chunked read's snapshot transaction, which
- * it opens and ends itself: `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`,
- * `START TRANSACTION`, the statements that read the title and the bytes, then
- * `COMMIT`; the check at the read's end runs after that, on the client.
+ * On MySQL the store runs on it the snapshot transaction of a chunked read
+ * and of each read that returns a revision (a whole read and
+ * `readStoredRevision`), which it opens and ends itself: `SET TRANSACTION
+ * ISOLATION LEVEL REPEATABLE READ`, `START TRANSACTION`, the read's
+ * statements, then `COMMIT`; a chunked read's check at its end runs after
+ * that, on the client.
  * So a wrapper's `reserve()` must hand back one real server connection that
  * sends each message of the store to that connection, and nothing else:
  * `SET LOCAL`, the transaction, its level, its snapshot and its locks hold
@@ -106,7 +117,7 @@ export interface SqlSessionStorageReservedConnection extends SqlSessionStorageTr
  * or `transaction()`: it runs every statement on a connection that
  * `reserve()` gives it (see {@link SqlSessionStorageReservedConnection}), so
  * a PostgreSQL client must provide `reserve()`. On MySQL the store calls it
- * only for a chunked read's snapshot (see `reserve`); SQLite never calls it.
+ * only for a read's snapshot (see `reserve`); SQLite never calls it.
  */
 export interface SqlSessionStorageClient extends SqlSessionStorageTransaction {
 	transaction(callback: (transaction: SqlSessionStorageTransaction) => Promise<void>): Promise<void>;
@@ -114,10 +125,13 @@ export interface SqlSessionStorageClient extends SqlSessionStorageTransaction {
 	 * One server connection for the store alone (see
 	 * {@link SqlSessionStorageReservedConnection}); `Bun.SQL` provides it. On
 	 * PostgreSQL the store runs every transaction on one. On MySQL a chunked
-	 * read from inside the title slot runs its snapshot transaction on one, at
-	 * REPEATABLE READ whatever the server's default level is; without
-	 * `reserve()` that transaction runs in `transaction()`, at the server's
-	 * default level. SQLite never calls it.
+	 * read from inside the title slot, a whole read and `readStoredRevision`
+	 * each run their snapshot transaction on one, at REPEATABLE READ whatever
+	 * the level of the session or the server is; without `reserve()` that
+	 * transaction runs in `transaction()`, at that level, and its first
+	 * statement locks the session row in share mode, so the read waits for a
+	 * writer of the row and keeps the next one out until it ends. SQLite never
+	 * calls it.
 	 */
 	reserve?(): Promise<SqlSessionStorageReservedConnection>;
 	/**
@@ -387,9 +401,22 @@ interface DialectQueries {
 	 * where it left the rule to the store. A client that drops or flips one of
 	 * the three answers leaves them disagreeing, and the store refuses.
 	 */
-	pgAppend: ((rung: number, idRows: boolean) => Statement) | undefined;
+	pgAppend: ((rung: number, idRows: boolean, tagged?: boolean) => Statement) | undefined;
 	/** The session's `byte_len`, row-locked for the rest of the transaction where the dialect can. */
 	lockSize: Statement;
+	/**
+	 * The session row's `byte_len` and tag (`xmin::text` on PostgreSQL, `write_id` elsewhere), row-locked for the
+	 * rest of the transaction where the dialect can, as {@link lockSize} locks it.
+	 */
+	lockRevision: Statement;
+	/** The session row's `byte_len` and tag, read without a lock. */
+	storedRevision: Statement;
+	/**
+	 * MySQL: the session row's `byte_len` and `write_id`, locked in share mode (`LOCK IN SHARE MODE`): the first
+	 * statement of a read that returns a revision on a client without `reserve()` (see
+	 * `SqlSessionStorageBackend.#inRevisionSnapshot`). Undefined on PostgreSQL and SQLite.
+	 */
+	shareRevision: Statement | undefined;
 	/**
 	 * Where `path`'s stored bytes end (`stored_end`), in UTF-8 bytes on every database encoding: where its last part
 	 * ends, else where the session row's own content ends (a part starts where the bytes before it end), read from
@@ -1055,6 +1082,11 @@ interface SizeRow {
 	stored_end?: unknown;
 }
 
+/** `lockRevision` and `storedRevision` row, and the tag `readFull` and `readChunksStart` read beside the size. */
+interface RevisionRow extends SizeRow {
+	tag?: string | Uint8Array | null;
+}
+
 /** What one PostgreSQL append statement writes (see `SqlSessionStorageBackend.#pgAppendRows`). */
 interface PgAppend {
 	readonly path: string;
@@ -1064,6 +1096,8 @@ interface PgAppend {
 	readonly len: number;
 	readonly mtimeMs: number;
 	readonly expectedSize: number | undefined;
+	/** The tag the row must hold beside `expectedSize`, compared under the size CTE's lock. */
+	readonly expectedTag?: JournalTag;
 	/** The blobs the bytes name. */
 	readonly named: ReadonlySet<string>;
 	readonly allowGone: boolean;
@@ -1076,6 +1110,8 @@ interface PgAppendRow {
 	size: number | bigint | string | null;
 	byte_len: number | bigint | string | null;
 	locked: string[] | null;
+	/** Tagged statements: the locked row's `xmin` before the append. */
+	tag?: string | null;
 	/**
 	 * With `idRows`, for bytes that land past 0 within the header window: true when the statement's snapshot did
 	 * not hold the session row it locked, so it applied no id row rule to them; null for bytes outside the window.
@@ -1107,7 +1143,7 @@ interface ReadOnlySettingsRow {
 }
 
 /** `readFull` row: kind 0 is the session row's own content, with its title and size, kind 1 a part. */
-interface ContentRow extends TitleColumns, SizeRow, PathRow {
+interface ContentRow extends TitleColumns, RevisionRow, PathRow {
 	kind: number | string;
 	start_offset: number | bigint | string;
 	content: string;
@@ -1175,6 +1211,8 @@ interface ChunksStartRow extends TitleColumns, PathRow {
 	titles_out?: number | bigint | string | null;
 	/** PostgreSQL: the session row's `xmin` as text; null elsewhere. */
 	row_id?: string | null;
+	/** The row's tag beside its size (`write_id`, or `xmin` as text on PostgreSQL). */
+	tag?: string | Uint8Array | null;
 	/** MySQL: the start of the session's last part (see `DialectQueries.readChunksStart`), null when there is none. */
 	tail_part?: number | bigint | string | null;
 	/** MySQL: the SHA-256 in hex of that part's start in decimal, ":" and its bytes. */
@@ -1294,6 +1332,18 @@ interface ChunksPass {
 	 * The check at the read's end runs after it ended, on the client.
 	 */
 	snapshot?: SqlSessionStorageTransaction;
+	/**
+	 * The revision of the row the first query read. On MySQL only for a read in a snapshot transaction
+	 * ({@link snapshot}): the first query of a read outside one reads at the level of the session or the server, at
+	 * READ UNCOMMITTED a peer's uncommitted row, so such a read gives none.
+	 */
+	journalRevision?: JournalRevision;
+	/**
+	 * MySQL, a read in a snapshot transaction that a client without `reserve()` runs in `transaction()`: the row's
+	 * revision as that transaction's first statement locked it in share mode
+	 * (`SqlSessionStorageBackend.#shareRevision`), which the first query's row must equal.
+	 */
+	locked?: JournalRevision;
 	/** The title metadata the first query read with the size: what the read's start record gives. */
 	title?: SessionTitleUpdate;
 	/**
@@ -1609,9 +1659,10 @@ const ROW_INTEGER_BYTES = 20;
  * size, its content's length, its first part, that part's row identity and
  * the session row's (PostgreSQL's come as text of at most 10 digits), whether
  * the title columns came back, MySQL's last part and the kind of each row as
- * integers, and MySQL's 64 hex digits of the last part's digest.
+ * integers, MySQL's 64 hex digits of the last part's digest, and the row's tag
+ * (`write_id`, at most 36 characters of ASCII; `xmin` as text on PostgreSQL).
  */
-const CHUNKS_START_FIXED_BYTES = 9 * ROW_INTEGER_BYTES + 64;
+const CHUNKS_START_FIXED_BYTES = 9 * ROW_INTEGER_BYTES + 64 + 36;
 /** Hex digits of a SHA-256 in hex, as MySQL's `SHA2(…, 256)` answers it. */
 const SHA256_HEX_BYTES = 64;
 /**
@@ -2173,6 +2224,39 @@ function statement(adapter: SqlSessionStorageAdapter, template: string): Stateme
 	return { sql, params };
 }
 
+/** A tagged full write's base: the size and the tag the session row must hold (`size` undefined compares the tag alone). */
+interface TaggedRowBase {
+	readonly size: number | undefined;
+	readonly tag: JournalTag;
+}
+
+/**
+ * What a full write compares on the session row it locks (`SqlSessionStorageBackend.#replaceRow`): `null` inserts
+ * only a missing row; a number checks the row's size; a {@link TaggedRowBase} its size and tag; `undefined` nothing.
+ */
+type RowBase = number | null | undefined | TaggedRowBase;
+
+/**
+ * A full write's {@link RowBase}: the caller's size check, or, for a base that carries a tag, that size and tag. A
+ * create-only base (`expectedSize: null`), tagged or not, stays `null`: one insert of a missing row, which refuses a
+ * row a peer made in the same statement, whatever its tag.
+ */
+function rowBase(sizeCheck: number | null | undefined, base: JournalWriteBase | undefined): RowBase {
+	if (base?.expectedTag === undefined) return sizeCheck;
+	if (base.expectedSize === null) return null;
+	return { size: base.expectedSize, tag: base.expectedTag };
+}
+
+function isTaggedRowBase(value: RowBase): value is TaggedRowBase {
+	return typeof value === "object" && value !== null;
+}
+
+/** SQLite: a `write_id` as a statement returned it, for a bind (`null` stays `null`). */
+function rawWriteId(value: string | Uint8Array | null | undefined): string | null {
+	if (value === null || value === undefined) return null;
+	return typeof value === "string" ? value : Buffer.from(value).toString("latin1");
+}
+
 function run(
 	executor: SqlSessionStorageTransaction,
 	query: Statement,
@@ -2189,13 +2273,30 @@ function run(
 }
 
 /**
- * The level of a MySQL chunked read's snapshot transaction (see
- * `SqlSessionStorageBackend.#inReadSnapshot`), sent on its reserved connection
- * right before `START TRANSACTION`. Without `SESSION` or `GLOBAL` it applies
- * to the next transaction on that connection alone; MySQL and MariaDB refuse
- * it inside a transaction, so no transaction `transaction()` opens can set it.
+ * The level of a MySQL read's snapshot transaction (see
+ * `SqlSessionStorageBackend.#inReadSnapshot` and `#inRevisionSnapshot`), sent
+ * on its reserved connection right before `START TRANSACTION`. Without
+ * `SESSION` or `GLOBAL` it applies to the next transaction on that connection
+ * alone; MySQL and MariaDB refuse it inside a transaction, so no transaction
+ * `transaction()` opens can set it.
  */
 const MYSQL_SNAPSHOT_LEVEL = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ";
+
+/**
+ * Open a MySQL read's snapshot transaction on `connection`, which `reserve()`
+ * gave the read: {@link MYSQL_SNAPSHOT_LEVEL}, then `START TRANSACTION`. A
+ * connection on which either fails is closed, so no caller gets it with that
+ * level pending or the transaction open, and the error thrown.
+ */
+async function openReadSnapshot(connection: SqlSessionStorageReservedConnection): Promise<void> {
+	try {
+		await connection.unsafe(MYSQL_SNAPSHOT_LEVEL);
+		await connection.unsafe("START TRANSACTION");
+	} catch (err) {
+		await connection.close();
+		throw err;
+	}
+}
 
 /**
  * End a MySQL read's snapshot transaction on `connection` and give the
@@ -2600,14 +2701,23 @@ function buildQueries(
 	// under a path with no session row are no file's, so an answer that holds a part without its session row is a
 	// client's.
 	const ownSession = `EXISTS (SELECT 1 FROM ${table} WHERE path = @path)`;
-	const rowColumns = "path, content, mtime_ms, title, title_source, title_updated_at, byte_len";
-	const rowValues = "@path, '', @mtime, @title, @title_source, @title_updated_at, @len";
+	// MySQL, MariaDB and SQLite keep a row's tag in `write_id`, set by every statement that writes the row;
+	// PostgreSQL's tag is `xmin`, which the server moves. `@write_id` is each write's fresh id.
+	const writesId = adapter !== "postgres";
+	const tagOf = (row: string): string => (writesId ? `${row}write_id` : `CAST(${row}xmin AS text)`);
+	const setsId = writesId ? ", write_id = @write_id" : "";
+	const rowColumns = `path, content, mtime_ms, title, title_source, title_updated_at, byte_len${writesId ? ", write_id" : ""}`;
+	const rowValues = `@path, '', @mtime, @title, @title_source, @title_updated_at, @len${writesId ? ", @write_id" : ""}`;
 	// How PostgreSQL and SQLite grow an existing session row by the new row's `byte_len` and set its time.
 	const growOnConflict = `ON CONFLICT (path) DO UPDATE SET byte_len = ${table}.byte_len + excluded.byte_len, mtime_ms = excluded.mtime_ms`;
 	// Grow the session row by `@len` bytes, inserting it when missing: the first step of an append and of a batch.
-	const growRow =
-		`INSERT INTO ${table} (path, content, mtime_ms, byte_len) VALUES (@path, '', @mtime, @len) ` +
-		(mysql ? "ON DUPLICATE KEY UPDATE byte_len = byte_len + @len, mtime_ms = @mtime" : growOnConflict);
+	const growRow = writesId
+		? `INSERT INTO ${table} (path, content, mtime_ms, byte_len, write_id) VALUES (@path, '', @mtime, @len, @write_id) ` +
+			(mysql
+				? "ON DUPLICATE KEY UPDATE byte_len = byte_len + @len, mtime_ms = @mtime, write_id = @write_id"
+				: `${growOnConflict}, write_id = excluded.write_id`)
+		: `INSERT INTO ${table} (path, content, mtime_ms, byte_len) VALUES (@path, '', @mtime, @len) ` +
+			(mysql ? "ON DUPLICATE KEY UPDATE byte_len = byte_len + @len, mtime_ms = @mtime" : growOnConflict);
 	// Where the stored bytes of `@path` end, the end of its last part or else of the session row's own content, as
 	// SQLite's statement that grows the row returns it before a part is written (see DialectQueries.storedEnd).
 	const grownFrom =
@@ -2716,11 +2826,11 @@ function buildQueries(
 			mysql: `CHAR_LENGTH(${column}) - CHAR_LENGTH(REPLACE(${column}, CHAR(10 USING utf8mb4), ''))`,
 			sqlite: `length(${column}) - length(replace(${column}, char(10), ''))`,
 		})[adapter];
-	// PostgreSQL's append statement for a rung of PG_APPEND_RUNGS, with or without the id row rule (see
-	// DialectQueries.pgAppend). Each text is built once: the client prepares a text once per connection.
+	// PostgreSQL's append statement for a rung of PG_APPEND_RUNGS, with or without the id row rule, and tagged or not
+	// (see DialectQueries.pgAppend). Each text is built once: the client prepares a text once per connection.
 	const pgAppends = new Map<string, Statement>();
-	const pgAppend = (rung: number, idRows: boolean): Statement => {
-		const key = `${rung}:${idRows}`;
+	const pgAppend = (rung: number, idRows: boolean, tagged = false): Statement => {
+		const key = `${rung}:${idRows}${tagged ? ":tagged" : ""}`;
 		const built = pgAppends.get(key);
 		if (built) return built;
 		const len = bigint("@len");
@@ -2769,12 +2879,22 @@ function buildQueries(
 			`WHERE ${ids}.session_id IS DISTINCT FROM excluded.session_id), ` +
 			`id_gone AS (DELETE FROM ${ids} WHERE path = @path ` +
 			"AND EXISTS (SELECT 1 FROM named AS n WHERE n.sid IS NULL)), ";
+		// A tagged append: the size CTE locks the row and reads its `xmin` too, and the gate takes both from it (the
+		// row as it is once the lock is held), in this one statement: no round trip more.
+		const sizeStep = tagged
+			? `WITH size AS MATERIALIZED (SELECT byte_len, CAST(xmin AS text) AS tag FROM ${table} WHERE path = @path ` +
+				`AND ${expected} IS NOT NULL FOR UPDATE), `
+			: `WITH size AS MATERIALIZED (SELECT byte_len FROM ${table} WHERE path = @path AND ${expected} IS NOT NULL ` +
+				"FOR UPDATE), ";
+		const gate = tagged
+			? `WHERE EXISTS (SELECT 1 FROM size) AND (SELECT byte_len FROM size) = ${expected} ` +
+				"AND (SELECT tag FROM size) = CAST(@tag AS text) "
+			: `WHERE ${expected} IS NULL OR coalesce((SELECT byte_len FROM size), 0) = ${expected} `;
 		const made = sql(
-			`WITH size AS MATERIALIZED (SELECT byte_len FROM ${table} WHERE path = @path AND ${expected} IS NOT NULL ` +
-				"FOR UPDATE), " +
+			sizeStep +
 				`grown AS (INSERT INTO ${table} (path, content, mtime_ms, byte_len) ` +
 				`SELECT CAST(@path AS text), '', ${bigint("@mtime")}, ${len} ` +
-				`WHERE ${expected} IS NULL OR coalesce((SELECT byte_len FROM size), 0) = ${expected} ` +
+				gate +
 				`${growOnConflict} RETURNING byte_len${idRows ? ", xmin AS row_xid" : ""}), ` +
 				// A slot past the parts holds NULL.
 				`v (o, c) AS (VALUES ${slots.join(", ")}), ` +
@@ -2789,6 +2909,7 @@ function buildQueries(
 				"AND (SELECT count(*) FROM locked) >= 0 ON CONFLICT (path, sha256) DO NOTHING) " +
 				"SELECT (SELECT byte_len FROM size) AS size, (SELECT byte_len FROM grown) AS byte_len, " +
 				"(SELECT array_agg(sha256) FROM locked) AS locked" +
+				(tagged ? ", (SELECT tag FROM size) AS tag" : "") +
 				(idRows
 					? `, ${pgStale} AS stale, ${pgUndecided} AS undecided, ` +
 						`NOT (coalesce(${pgStale}, false) OR coalesce(${pgUndecided}, false)) AS decided`
@@ -2814,7 +2935,13 @@ function buildQueries(
 		// reuses rowids, and so does SQLite for a part the rule has no room for (see DialectQueries.partRowids).
 		(adapter === "sqlite"
 			? `AND (@last < 0 OR EXISTS (SELECT 1 FROM ${parts} AS q WHERE q.path = @path AND q.start_offset = @last ` +
-				"AND q.content = @last_content)) "
+				"AND q.content = @last_content)) " +
+				// The session row still has the tag the read's first query returned. A delete and a re-create within
+				// the rowid rule's millisecond give the first part its rowid back, but the row a fresh `write_id`;
+				// every write of this store sets it, so no page yields another revision's bytes under the start
+				// record's. A NULL `write_id` both times (an older writer's row) passes and proves nothing: the read's
+				// end check, which every SQLite read with a page runs, confirms the page then (#confirmChunks).
+				`AND EXISTS (SELECT 1 FROM ${table} AS s WHERE s.path = @path AND s.write_id IS @start_write_id) `
 			: "");
 	// One page of a chunked read (see DialectQueries.readParts): the parts from `@next` up to `@end`, with
 	// `pageChecks`; then only those up to the last one whose bytes (`rowBytes`, what the page returns of the part),
@@ -2896,6 +3023,15 @@ function buildQueries(
 				ddl: `ALTER TABLE ${table} ADD COLUMN title_updated_at ${mysql ? "VARCHAR(64) NULL" : "TEXT"}`,
 			},
 			{ column: "byte_len", ddl: `ALTER TABLE ${table} ADD COLUMN byte_len ${integer}${mysql ? " NULL" : ""}` },
+			// The row's tag on MySQL, MariaDB and SQLite; no backfill (an older build's row keeps NULL, `w:-`).
+			...(writesId
+				? [
+						{
+							column: "write_id",
+							ddl: `ALTER TABLE ${table} ADD COLUMN write_id ${mysql ? "VARCHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL" : "TEXT"}`,
+						},
+					]
+				: []),
 		],
 		backfillByteLen: `UPDATE ${table} SET byte_len = ${contentByteLength} WHERE byte_len IS NULL`,
 		columns: sql(
@@ -2946,6 +3082,13 @@ function buildQueries(
 		growRow: sql(grownRow),
 		pgAppend: adapter === "postgres" ? pgAppend : undefined,
 		lockSize: sql(`SELECT byte_len FROM ${table} WHERE path = @path${adapter === "sqlite" ? "" : " FOR UPDATE"}`),
+		lockRevision: sql(
+			`SELECT byte_len, ${tagOf("")} AS tag FROM ${table} WHERE path = @path${adapter === "sqlite" ? "" : " FOR UPDATE"}`,
+		),
+		storedRevision: sql(`SELECT byte_len, ${tagOf("")} AS tag FROM ${table} WHERE path = @path`),
+		shareRevision: mysql
+			? sql(`SELECT byte_len, ${tagOf("")} AS tag FROM ${table} WHERE path = @path LOCK IN SHARE MODE`)
+			: undefined,
 		// PostgreSQL's `octet_length` of text counts the database encoding's bytes, which on LATIN1 are not UTF-8's.
 		storedEnd: sql(
 			`SELECT coalesce((SELECT start_offset + ${utf8Length} FROM ${parts} WHERE path = @path ` +
@@ -2956,10 +3099,12 @@ function buildQueries(
 			`INSERT INTO ${table} (${rowColumns}) VALUES (${rowValues}) ` +
 				(mysql
 					? "ON DUPLICATE KEY UPDATE content = '', mtime_ms = @mtime, title = @title, " +
-						"title_source = @title_source, title_updated_at = @title_updated_at, byte_len = @len"
+						"title_source = @title_source, title_updated_at = @title_updated_at, byte_len = @len" +
+						setsId
 					: "ON CONFLICT (path) DO UPDATE SET content = excluded.content, mtime_ms = excluded.mtime_ms, " +
 						"title = excluded.title, title_source = excluded.title_source, " +
-						"title_updated_at = excluded.title_updated_at, byte_len = excluded.byte_len"),
+						"title_updated_at = excluded.title_updated_at, byte_len = excluded.byte_len" +
+						(writesId ? ", write_id = excluded.write_id" : "")),
 		),
 		insertRowIfMissing: sql(
 			mysql
@@ -2987,19 +3132,20 @@ function buildQueries(
 				: `INSERT INTO ${parts} (path, start_offset, content) VALUES (@path, @offset, @content)`,
 		),
 		renameRow: sql(
-			`UPDATE ${table} SET path = @dst, mtime_ms = @mtime WHERE path = @src${mysql ? "" : " RETURNING path"}`,
+			`UPDATE ${table} SET path = @dst, mtime_ms = @mtime${setsId} WHERE path = @src${mysql ? "" : " RETURNING path"}`,
 		),
 		renameParts: sql(`UPDATE ${parts} SET path = @dst WHERE path = @src`),
 		exists: sql(`SELECT path FROM ${table} WHERE path = @path`),
 		updateTitle: sql(
 			`UPDATE ${table} SET title = @title, title_source = @title_source, title_updated_at = @title_updated_at, ` +
-				`mtime_ms = @mtime WHERE path = @path${mysql ? "" : " RETURNING path"}`,
+				`mtime_ms = @mtime${setsId} WHERE path = @path${mysql ? "" : " RETURNING path"}`,
 		),
 		titleRow: sql(`SELECT ${TITLE_COLUMNS}, mtime_ms FROM ${table} WHERE path = @path`),
-		// The title columns are the session row's; a part's row has none.
+		// The title columns are the session row's; a part's row has none. The row's tag beside its size.
 		readFull: sql(
-			`SELECT 0 AS kind, 0 AS start_offset, content, ${TITLE_COLUMNS}, byte_len, path FROM ${table} WHERE path = @path ` +
-				`UNION ALL SELECT 1, start_offset, content, NULL, NULL, NULL, NULL, path ` +
+			`SELECT 0 AS kind, 0 AS start_offset, content, ${TITLE_COLUMNS}, byte_len, path, ${tagOf("")} AS tag ` +
+				`FROM ${table} WHERE path = @path ` +
+				`UNION ALL SELECT 1, start_offset, content, NULL, NULL, NULL, NULL, path, NULL ` +
 				`FROM ${parts} WHERE path = @path AND ${ownSession}`,
 		),
 		// The session row holds bytes [0, length(content)), its parts the rest.
@@ -3117,6 +3263,8 @@ function buildQueries(
 						`(SELECT ${partDigestOf("t.start_offset", "cast(t.content AS binary)")} ${tailPart}) AS tail_digest`
 					: "") +
 				`, ${adapter === "postgres" ? "CAST(r.xmin AS text)" : "NULL"} AS row_id` +
+				// The row's tag, which the start record's revision names.
+				`, ${tagOf("r.")} AS tag` +
 				`, 0 AS kind, r.path FROM ${table} AS r WHERE r.path = @path` +
 				// The session's first part, beside its row and only there (`ownSession`): an answer that leaves the
 				// row out still holds a part of the file, which the read refuses rather than read as a file that is
@@ -3124,7 +3272,7 @@ function buildQueries(
 				// of the part comes back, only its path.
 				` UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL` +
 				(mysql ? ", NULL, NULL" : "") +
-				`, NULL, 1, q.path FROM ${parts} AS q WHERE q.path = @path AND ${ownSession} AND q.start_offset = ` +
+				`, NULL, NULL, 1, q.path FROM ${parts} AS q WHERE q.path = @path AND ${ownSession} AND q.start_offset = ` +
 				`(SELECT min(m.start_offset) FROM ${parts} AS m WHERE m.path = @path) ORDER BY kind`,
 		),
 		// The title columns readChunksStart had no room for, in pieces: each column's UTF-8 length and `@*_take`
@@ -4918,6 +5066,8 @@ interface LeaseFence {
 }
 
 class SqlSessionStorageBackend implements SessionStorageBackend {
+	/** Reads return a revision and writes compare a tag beside the size (`xmin`, or `write_id`). */
+	readonly comparesTags = true;
 	readonly #client: SqlSessionStorageClient;
 	readonly #adapter: SqlSessionStorageAdapter;
 	readonly #table: string;
@@ -6864,13 +7014,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		});
 	}
 
-	async #retryConflicts(write: () => Promise<unknown>): Promise<void> {
+	/**
+	 * Run `write` again on a retryable conflict ({@link isRetryableConflict}), and on an error `alsoRetry` accepts,
+	 * up to {@link WRITE_ATTEMPTS} attempts in all; the last attempt's error is thrown.
+	 */
+	async #retryConflicts(write: () => Promise<unknown>, alsoRetry?: (error: unknown) => boolean): Promise<void> {
 		for (let attempt = 1; ; attempt++) {
 			try {
 				await write();
 				return;
 			} catch (err) {
-				if (attempt >= WRITE_ATTEMPTS || !isRetryableConflict(err)) throw err;
+				if (attempt >= WRITE_ATTEMPTS || !(isRetryableConflict(err) || alsoRetry?.(err) === true)) throw err;
 				await Bun.sleep(Math.random() * 20 * attempt);
 			}
 		}
@@ -6900,6 +7054,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const sessionColumns = await this.#columns(this.#table);
 		if (sessionColumns.size === 0) missing.push(`table ${this.#table}`);
 		else if (!sessionColumns.has("byte_len")) missing.push(`column ${this.#table}.byte_len`);
+		// The tag column, on every engine but PostgreSQL (whose tag is `xmin`); the DDL to run is named.
+		const writeIdColumn = this.#q.addColumns.find(added => added.column === "write_id");
+		if (sessionColumns.size > 0 && writeIdColumn && !sessionColumns.has("write_id")) {
+			missing.push(`column ${this.#table}.write_id (run: ${writeIdColumn.ddl})`);
+		}
 		if ((await this.#columns(partsTable)).size === 0) missing.push(`table ${partsTable}`);
 		if ((await this.#columns(blobsTable)).size === 0) missing.push(`table ${blobsTable}`);
 		if ((await this.#columns(refsTable)).size === 0) missing.push(`table ${refsTable}`);
@@ -7260,8 +7419,28 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}));
 	}
 
+	/**
+	 * The stored text and its title and the revision of the row it read, from one `UNION ALL` statement of the row
+	 * and its parts. On PostgreSQL that statement runs in the store's READ COMMITTED transaction, whose statement
+	 * reads one committed snapshot; on SQLite alone on the database ({@link #exclusive}). On MySQL it runs in
+	 * {@link #inRevisionSnapshot}: on its own, at a session's or a server's READ UNCOMMITTED, it reads a peer's
+	 * uncommitted row with the parts the peer has not replaced yet, a revision with bytes that no committed state
+	 * holds.
+	 */
 	async readFull(path: string): Promise<SessionStorageFullRead | null> {
-		const rows = (await this.#exclusive(() => this.#readOne("readFull", this.#q.readFull, { path }))) as ContentRow[];
+		const rows = (await this.#exclusive(() =>
+			this.#adapter === "mysql"
+				? this.#inRevisionSnapshot(
+						path,
+						snapshot => run(snapshot, this.#q.readFull, { path }),
+						read =>
+							this.#revisionOf(
+								path,
+								(read as ContentRow[]).find(row => rowKind(row.kind, "readFull.kind", 1) === 0),
+							),
+					)
+				: this.#readOne("readFull", this.#q.readFull, { path }),
+		)) as ContentRow[];
 		let session: ContentRow | undefined;
 		const parts: Array<WindowPiece & { text: string }> = [];
 		for (const row of rows) {
@@ -7294,7 +7473,141 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			size,
 			"readFull.content",
 		);
-		return { text: pieces.map(piece => piece.text).join(""), title: rowTitle(session) };
+		return {
+			text: pieces.map(piece => piece.text).join(""),
+			title: rowTitle(session),
+			journalRevision: { size, tag: this.#tagOf(session.tag) },
+		};
+	}
+
+	/**
+	 * `path`'s revision now, from one statement: `absent` when it has no row. On MySQL the statement runs in
+	 * {@link #inRevisionSnapshot}, as {@link readFull}'s does: at READ UNCOMMITTED it reads a peer's uncommitted tag.
+	 */
+	async readStoredRevision(path: string): Promise<JournalRevision> {
+		const query = this.#q.storedRevision;
+		const [row] = (await this.#exclusive(() =>
+			this.#adapter === "mysql"
+				? this.#inRevisionSnapshot(
+						path,
+						snapshot => run(snapshot, query, { path }),
+						read => this.#revisionOf(path, (read as RevisionRow[])[0]),
+					)
+				: this.#readOne("readFull", query, { path }),
+		)) as RevisionRow[];
+		return this.#revisionOf(path, row);
+	}
+
+	/** The revision of `path`'s row as a statement read it (`byte_len` and the tag); `absent` for no row. */
+	#revisionOf(path: string, row: RevisionRow | undefined): JournalRevision {
+		return row
+			? { size: this.#measured(path, row.byte_len, "revision.byte_len"), tag: this.#tagOf(row.tag) }
+			: "absent";
+	}
+
+	/**
+	 * MySQL: `read`, a read that returns `path`'s revision, with its statements in one committed snapshot of the row
+	 * and its parts that the store enforces, whatever the level of the session or the server.
+	 * - With `reserve()`: on the reserved connection, in a transaction at REPEATABLE READ ({@link openReadSnapshot}),
+	 *   ended by `COMMIT` ({@link endReadSnapshot}), as {@link #inReadSnapshot} runs a chunked read. A consistent
+	 *   read at that level reads committed versions of one snapshot and waits for no lock.
+	 * - Without: in `transaction()`, whose first statement locks the row in share mode ({@link #shareRevision}).
+	 *   That waits for a writer of the row to end and keeps the next one out until the read ends; every writer of a
+	 *   path's parts first locks its row, so the row and its parts are committed and stay as they are while `read`
+	 *   runs, at any level. A row the lock finds absent gives `[]` without `read`; otherwise `revisionOf(read's
+	 *   result)` must be the locked row's revision, or the read fails with {@link SessionReadConflictError}. The
+	 *   transaction runs again on a retryable conflict and on that {@link SessionReadConflictError}
+	 *   ({@link #retryConflicts}), within one count of {@link WRITE_ATTEMPTS} attempts; the last attempt's error is
+	 *   thrown.
+	 */
+	async #inRevisionSnapshot(
+		path: string,
+		read: (snapshot: SqlSessionStorageTransaction) => Promise<SqlSessionStorageResult>,
+		revisionOf: (result: SqlSessionStorageResult) => JournalRevision,
+	): Promise<SqlSessionStorageResult> {
+		const reserving = this.#client.reserve?.();
+		if (!reserving) {
+			let result: SqlSessionStorageResult = [];
+			await this.#retryConflicts(
+				() =>
+					this.#client.transaction(async transaction => {
+						result = [];
+						const locked = await this.#shareRevision(transaction, path);
+						if (locked === "absent") return;
+						const rows = await read(transaction);
+						if (!sameRevision(revisionOf(rows), locked)) throw new SessionReadConflictError(path);
+						result = rows;
+					}),
+				// A read whose revision is not the one its share lock holds reads again.
+				error => error instanceof SessionReadConflictError,
+			);
+			return result;
+		}
+		const connection = await reserving;
+		await openReadSnapshot(connection);
+		let result: SqlSessionStorageResult;
+		try {
+			result = await read(connection);
+		} catch (err) {
+			// The read's own error is the one thrown, whatever the end of its transaction gives.
+			await endReadSnapshot(connection).catch(() => undefined);
+			throw err;
+		}
+		await endReadSnapshot(connection);
+		return result;
+	}
+
+	/**
+	 * MySQL, a read without `reserve()`: `path`'s row and its revision, locked in share mode for the rest of
+	 * `transaction` ({@link DialectQueries.shareRevision}); `absent` when it has none.
+	 */
+	async #shareRevision(transaction: SqlSessionStorageTransaction, path: string): Promise<JournalRevision> {
+		const query = this.#q.shareRevision;
+		if (!query) throw new Error("SqlSessionStorage: a share-mode revision lock on an engine other than MySQL");
+		const [row] = (await run(transaction, query, { path })) as RevisionRow[];
+		return this.#revisionOf(path, row);
+	}
+
+	/** The tag of a row whose tag column read `value` (`xmin` as text, or `write_id`). */
+	#tagOf(value: unknown): JournalTag {
+		let text: string | null;
+		if (value === null || value === undefined) text = null;
+		else if (typeof value === "string") text = value;
+		else if (value instanceof Uint8Array) text = Buffer.from(value).toString("latin1");
+		else columnRefused("a tag that is not text", "revision.tag", typeof value);
+		return this.#adapter === "postgres" ? xminTag(text ?? "") : writeIdTag(text);
+	}
+
+	/** `path`'s row and its tag, locked as {@link DialectQueries.lockSize} locks it; `absent` when it has none. */
+	async #lockRevision(transaction: SqlSessionStorageTransaction, path: string): Promise<JournalRevision> {
+		const [row] = (await run(transaction, this.#q.lockRevision, { path })) as RevisionRow[];
+		return this.#revisionOf(path, row);
+	}
+
+	/**
+	 * Compare `path`'s row, locked, with a write's base: its size with `expectedSize` (a `null` base expects no row)
+	 * and, when given, its tag with `expectedTag`. A row that differs refuses the write with
+	 * {@link SessionWriteConflictError}, carrying the locked row's revision.
+	 */
+	async #checkRevision(
+		transaction: SqlSessionStorageTransaction,
+		path: string,
+		expectedSize: number | null | undefined,
+		expectedTag: JournalTag | undefined,
+	): Promise<JournalRevision> {
+		const found = await this.#lockRevision(transaction, path);
+		const matches =
+			found === "absent"
+				? expectedSize === null
+				: (expectedSize === undefined || found.size === expectedSize) &&
+					(expectedTag === undefined || found.tag === expectedTag);
+		if (!matches) {
+			throw new SessionWriteConflictError(path, expectedSize ?? null, found === "absent" ? null : found.size, {
+				foundRevision: found,
+				tagged: expectedTag !== undefined,
+			});
+		}
+		return found;
 	}
 
 	async readSlices(
@@ -7641,6 +7954,19 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * snapshot when reserve() is available. The snapshot ends and returns its
 	 * connection before the end digest query, so two readers cannot each hold
 	 * one connection while waiting for another in a pool of two.
+	 *
+	 * The start record carries the revision of the row the first query read
+	 * (`journalRevision`). On MySQL that is a committed revision only in the
+	 * snapshot transaction (with `reserve()` at REPEATABLE READ; without, a
+	 * transaction whose first statement locks the row in share mode), so a
+	 * MySQL read from past the title slot, which runs in none, gives no
+	 * revision. On SQLite the first query counts as a query of what the read
+	 * gives whatever the read's offset, as its start record names the size,
+	 * the revision and the title its bytes belong to: the check at the read's
+	 * end runs for one page too, and a check pass must find that size,
+	 * revision and title beside the bytes. A page's tag compare proves nothing
+	 * where the row's `write_id` is NULL (NULL is no tag), nor where an older
+	 * writer keeps the tag; this check vouches there.
 	 */
 	async *readChunks(path: string, fromByte: number, maxBytes?: number): AsyncGenerator<SessionStorageChunk> {
 		const digestQuery = this.#q.readChunksDigest;
@@ -7656,7 +7982,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		let failed = false;
 		try {
 			if (this.#adapter === "mysql" && fromByte < SESSION_TITLE_SLOT_BYTES) {
-				yield* this.#inReadSnapshot(snapshot => this.#readChunksIn(path, fromByte, maxBytes, pass, snapshot));
+				yield* this.#inReadSnapshot(path, (snapshot, locked) =>
+					this.#readChunksIn(path, fromByte, maxBytes, pass, snapshot, locked),
+				);
 			} else {
 				yield* this.#readChunksIn(path, fromByte, maxBytes, pass, undefined);
 			}
@@ -7693,7 +8021,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/**
 	 * The start record and the bytes of {@link readChunks}, at most `maxBytes` of them with a limit, recorded in
-	 * `pass`; its statements in `snapshot` while it has one (MySQL).
+	 * `pass`; its statements in `snapshot` while it has one (MySQL), whose row is `locked` when its transaction
+	 * locked it ({@link #inClientTransaction}).
 	 */
 	async *#readChunksIn(
 		path: string,
@@ -7701,15 +8030,18 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		maxBytes: number | undefined,
 		pass: ChunksPass,
 		snapshot: SqlSessionStorageTransaction | undefined,
+		locked?: JournalRevision,
 	): AsyncGenerator<SessionStorageChunk> {
 		pass.snapshot = snapshot;
+		pass.locked = locked;
 		try {
 			const start = await this.#startPass(path, fromByte, pass, maxBytes);
-			yield { title: pass.title };
+			yield { title: pass.title, journalRevision: pass.journalRevision };
 			yield* this.#passBytes(path, fromByte, pass, start, maxBytes);
 		} finally {
 			// The snapshot transaction ends right after this; nothing at the read's end runs in it.
 			pass.snapshot = undefined;
+			pass.locked = undefined;
 		}
 	}
 
@@ -7725,8 +8057,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * ends, fails, or its consumer closes it; it holds no lock. A connection
 	 * on which the opening or the `COMMIT` fails is closed, so no caller gets
 	 * it with that level pending or the transaction open. A client without
-	 * `reserve()` runs the transaction in `transaction()`, at the server's
-	 * default level ({@link #inClientTransaction}).
+	 * `reserve()` runs the transaction in `transaction()`, whose first
+	 * statement locks `path`'s row in share mode ({@link #inClientTransaction}).
 	 *
 	 * The snapshot gives the read its title and its bytes from one version of
 	 * the session, but a read inside it sees no rewrite that another store
@@ -7749,21 +8081,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * for ever for the other's.
 	 */
 	async *#inReadSnapshot(
-		read: (snapshot: SqlSessionStorageTransaction) => AsyncGenerator<SessionStorageChunk>,
+		path: string,
+		read: (snapshot: SqlSessionStorageTransaction, locked?: JournalRevision) => AsyncGenerator<SessionStorageChunk>,
 	): AsyncGenerator<SessionStorageChunk> {
 		const reserving = this.#client.reserve?.();
 		if (!reserving) {
-			yield* this.#inClientTransaction(read);
+			yield* this.#inClientTransaction(path, read);
 			return;
 		}
 		const connection = await reserving;
-		try {
-			await connection.unsafe(MYSQL_SNAPSHOT_LEVEL);
-			await connection.unsafe("START TRANSACTION");
-		} catch (err) {
-			await connection.close();
-			throw err;
-		}
+		await openReadSnapshot(connection);
 		let failed = false;
 		try {
 			yield* read(connection);
@@ -7780,24 +8107,30 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/**
 	 * {@link #inReadSnapshot} on a client without `reserve()`: one
 	 * `transaction()`, open until the read ends, fails, or its consumer closes
-	 * it, at the server's default level.
+	 * it, at the level of the session or the server. Its first statement locks
+	 * `path`'s row in share mode ({@link #shareRevision}), as
+	 * {@link #inRevisionSnapshot} does, so the read waits for a writer of the
+	 * row to end and keeps the next one out until it ends, whatever that level
+	 * is; `read` gets the locked revision, which its first query's row must
+	 * equal ({@link #startPass}).
 	 */
 	async *#inClientTransaction(
-		read: (snapshot: SqlSessionStorageTransaction) => AsyncGenerator<SessionStorageChunk>,
+		path: string,
+		read: (snapshot: SqlSessionStorageTransaction, locked: JournalRevision) => AsyncGenerator<SessionStorageChunk>,
 	): AsyncGenerator<SessionStorageChunk> {
-		const opened = Promise.withResolvers<SqlSessionStorageTransaction>();
+		const opened = Promise.withResolvers<{ snapshot: SqlSessionStorageTransaction; locked: JournalRevision }>();
 		const ended = Promise.withResolvers<void>();
 		const transaction = this.#client.transaction(async snapshot => {
-			opened.resolve(snapshot);
+			opened.resolve({ snapshot, locked: await this.#shareRevision(snapshot, path) });
 			await ended.promise;
 		});
 		// A transaction that fails before it opens fails the read; one that fails later fails it where it ends,
 		// unless the read failed already: the read's own error is the one thrown.
 		transaction.catch((err: unknown) => opened.reject(err));
-		const snapshot = await opened.promise;
+		const { snapshot, locked } = await opened.promise;
 		let failed = false;
 		try {
-			yield* read(snapshot);
+			yield* read(snapshot, locked);
 		} catch (err) {
 			failed = true;
 			throw err;
@@ -7822,7 +8155,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * its row, with the session's size, and the title it read, recorded in
 	 * `pass`. A path too long for the bound of the read's statements, which
 	 * return it twice in the first, is refused by name with its size before
-	 * any statement runs ({@link READ_PAGE_BYTES}).
+	 * any statement runs ({@link READ_PAGE_BYTES}). With the row's revision,
+	 * which on MySQL only a read in a snapshot transaction gives
+	 * ({@link ChunksPass.journalRevision}); in one whose transaction locked the
+	 * row, a row that the lock found absent reads `ENOENT` and the row read
+	 * must have the locked revision.
 	 */
 	async #startPass(
 		path: string,
@@ -7838,6 +8175,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					`${Math.floor((READ_PAGE_BYTES - CHUNKS_START_FIXED_BYTES) / 2)} bytes`,
 			);
 		}
+		if (pass.locked === "absent") throw enoent(path);
 		const { row_from, take } = readFromBounds(fromByte, maxBytes);
 		const rows = (await this.#exclusive(async () => {
 			// The read's own pass on SQLite: its start mark, with no write of this client between it and the query.
@@ -7862,6 +8200,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		const size = this.#measured(path, row.byte_len, "readChunksStart.byte_len");
 		pass.title = rowTitle(titlesLeftOut(row) ? await this.#startTitle(path, pass, row) : row);
+		const revision: JournalRevision = { size, tag: this.#tagOf(row.tag) };
+		if (pass.locked !== undefined && !sameRevision(revision, pass.locked)) throw new SessionReadConflictError(path);
+		pass.journalRevision = this.#adapter === "mysql" && !pass.snapshot ? undefined : revision;
 		return { row, size };
 	}
 
@@ -7963,7 +8304,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		at: number,
 		left: number,
 		ownBytes: number,
-		anchor: { anchor: number; anchor_id: number | string | null; row_id: string | null },
+		anchor: {
+			anchor: number;
+			anchor_id: number | string | null;
+			row_id: string | null;
+			start_write_id: string | null;
+		},
 	): Promise<Uint8Array> {
 		const room = READ_PAGE_BYTES - Buffer.byteLength(path) - ROW_INTEGER_BYTES;
 		if (room < 1) {
@@ -8116,7 +8462,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				`${path}: part ${firstPart} for a read from byte ${fromByte}, the row's own content ${ownBytes} bytes`,
 			);
 		}
-		const anchor = { anchor: firstPart, anchor_id: row.first_id, row_id: row.row_id ?? null };
+		// SQLite: the tag every page compares (DialectQueries.readParts), as the first query read it; ignored elsewhere.
+		const anchor = {
+			anchor: firstPart,
+			anchor_id: row.first_id,
+			row_id: row.row_id ?? null,
+			start_write_id: rawWriteId(row.tag),
+		};
 		pass.first = firstPart < 0 ? ownBytes : firstPart;
 		pass.next = pass.first;
 		let skip = Math.max(0, fromByte - pass.next);
@@ -8136,8 +8488,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			windowRowBytes(row.head, Math.min(wantHead, chunksStartRoom(path, row)), "readChunksStart.head") ??
 			EMPTY_BYTES;
 		// The first query gave the head, or, for a read whose storage lays the title over its bytes and that
-		// runs in no snapshot, the title: the end check pairs it with the pages, as a head.
-		if (rowHead.byteLength > 0 || (pass.title && fromByte < SESSION_TITLE_SLOT_BYTES && !pass.snapshot)) {
+		// runs in no snapshot, the title: the end check pairs it with the pages, as a head. On SQLite it always
+		// gives the size, the revision and the title the start record names, which the pages must belong to as much
+		// as a head, so one page runs the end check too.
+		if (
+			rowHead.byteLength > 0 ||
+			(pass.title && fromByte < SESSION_TITLE_SLOT_BYTES && !pass.snapshot) ||
+			this.#adapter === "sqlite"
+		) {
 			pass.sources++;
 		}
 		if (wantHead > 0) {
@@ -8262,18 +8620,25 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/**
 	 * SQLite: fail with {@link SessionReadConflictError} unless the bytes a
 	 * chunked read yielded (`read`, from `fromByte`) are still stored there,
-	 * when the database or this client's writes of `path` moved since the read
-	 * took `read.mark` (see {@link #sqliteMark}). A check pass then reads exactly
+	 * with the size, the revision and the title its start record gave, when
+	 * the database or this client's writes of `path` moved since the read took
+	 * `read.mark` (see {@link #sqliteMark}). A check pass then reads exactly
 	 * that range again, with the checks of every page, and must give as many
-	 * bytes with the same SHA-256, or the read is a conflict at once. A write
-	 * during that pass can make it read the same mix the read yielded, so when
-	 * the mark moved during it a second check pass must match too: a read end
-	 * runs at most two check passes.
+	 * bytes with the same SHA-256, and its first query that size, revision and
+	 * title, or the read is a conflict at once. So a write of the session
+	 * committed after the read's first query, an append included, fails the
+	 * read: the start record and the bytes describe one committed state, also
+	 * where a page's tag compare proves nothing (a `write_id` that is NULL, or
+	 * that an older writer keeps). A write during that pass can make it read
+	 * the same mix the read yielded, so when the mark moved during it a second
+	 * check pass must match too: a read end runs at most two check passes.
 	 */
 	async #confirmChunks(path: string, fromByte: number, read: ChunksPass): Promise<void> {
 		const before = await this.#exclusive(() => this.#sqliteMark(path));
 		if (before === read.mark) return;
 		const yieldedHash = read.hash?.digest("hex");
+		// The start record the read gave, which the pass's first query must give again, beside its bytes.
+		const named = read.journalRevision;
 		const check = async (): Promise<void> => {
 			const checked: ChunksPass = { yielded: 0, first: 0, next: 0, sources: 0 };
 			let stored: { hash: string; bytes: number };
@@ -8285,11 +8650,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				throw err;
 			}
 			if (stored.bytes !== read.yielded || stored.hash !== yieldedHash) throw new SessionReadConflictError(path);
+			// The state the pass read has the start record's size and revision, and its title, whatever the read's
+			// offset: a state with the read's bytes but another size or title holds no start record the read gave. A
+			// tag that moved since fails too: an older writer keeps the tag, so the tag the pages compared does not
+			// prove the pages read the start record's state before it moved.
+			if (!sameRevision(checked.journalRevision, named)) throw new SessionReadConflictError(path);
 			if (
-				fromByte < SESSION_TITLE_SLOT_BYTES &&
-				(checked.title?.title !== read.title?.title ||
-					checked.title?.source !== read.title?.source ||
-					checked.title?.updatedAt !== read.title?.updatedAt)
+				checked.title?.title !== read.title?.title ||
+				checked.title?.source !== read.title?.source ||
+				checked.title?.updatedAt !== read.title?.updatedAt
 			) {
 				throw new SessionReadConflictError(path);
 			}
@@ -8338,8 +8707,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		content: string,
 		mtimeMs: number,
 		title?: SessionTitleUpdate,
-		expectedSize?: number | null,
+		sizeCheck?: number | null,
+		base?: JournalWriteBase,
 	): Promise<void> {
+		// A tagged base compares its size and tag under the row lock (#replaceRow), in place of the size check alone.
+		const expectedSize = rowBase(sizeCheck, base);
 		const bytes = Buffer.from(content, "utf8");
 		// The blobs this content names land first (see SqlBlobTier). A blob queued before them whose write's
 		// repairs are spent ends that land's pass, so this write is rejected for a named blob the pass did not try.
@@ -8401,9 +8773,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		byteLength: number,
 		mtimeMs: number,
 		title?: SessionTitleUpdate,
-		expectedSize?: number | null,
+		sizeCheck?: number | null,
 		again?: () => AsyncIterable<Uint8Array>,
+		base?: JournalWriteBase,
 	): Promise<void> {
+		// As in writeFull: a tagged base is compared under the row lock (#replaceRow).
+		const expectedSize = rowBase(sizeCheck, base);
 		const now = Date.now();
 		const prefix = this.#stagingPrefix(path);
 		const stagingAt = (epochMs: number): string => `${prefix}${String(epochMs).padStart(STAGING_EPOCH_DIGITS, "0")}`;
@@ -8476,21 +8851,34 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			await this.#withBlobRefs(named.hashes, allowGone =>
 				fenced(async transaction => {
 					this.#wrote(path);
-					// The session's size as this write finds it under the row lock: the
-					// size check's, or, for a write without one, read here.
-					const sessionSize = expectedSize === undefined ? await this.#lockSize(transaction, path) : expectedSize;
-					await this.#replaceRow(transaction, path, mtimeMs, title, byteLength, expectedSize);
+					// The session's size as this write finds it under the row lock: the size check's, or, for a write
+					// without one, read here; for a tagged base, the row its compare locked (#replaceRow), which a
+					// refusal below carries.
+					const sized = isTaggedRowBase(expectedSize)
+						? null
+						: expectedSize === undefined
+							? await this.#lockSize(transaction, path)
+							: expectedSize;
+					const locked = await this.#replaceRow(transaction, path, mtimeMs, title, byteLength, expectedSize);
+					const sessionSize = locked === undefined ? sized : locked === "absent" ? null : locked.size;
+					// A write that carried a tag refuses as every tagged write does, so the indexed layer reports the
+					// refusal and reads no body back as proof that the write landed.
+					const refused = () =>
+						new SessionWriteConflictError(
+							path,
+							sessionSize,
+							sessionSize,
+							locked !== undefined ? { foundRevision: locked, tagged: true } : {},
+						);
 					await this.#deleteStaging(transaction, prefix, stagingAt(now - STALE_STAGING_MS));
 					const stagedParts = (await run(transaction, this.#q.stagedBytes, { path: staging })) as StagedPartRow[];
 					const found = stagedParts.reduce((total, part) => total + rowCount(part.len, "stagedBytes.len"), 0);
 					// A delete or rename of the session deleted this write's staging parts after they were written.
-					if (found !== staged) throw new SessionWriteConflictError(path, sessionSize, sessionSize);
+					if (found !== staged) throw refused();
 					// PostgreSQL: the kept parts stay, unless another writer changed them since the layout read. This
 					// write staged only the bytes before them, so it then fails as a conflict and replaces nothing.
 					if (!kept) await this.#deleteParts(transaction, path);
-					else if (!(await this.#keepParts(transaction, path, kept))) {
-						throw new SessionWriteConflictError(path, sessionSize, sessionSize);
-					}
+					else if (!(await this.#keepParts(transaction, path, kept))) throw refused();
 					// As a rename moves `src`'s parts (see #moveOnce), only when there are some: on MySQL an update
 					// that finds no row still locks a gap.
 					if (stagedParts.length > 0) await run(transaction, this.#q.renameParts, { src: staging, dst: path });
@@ -8514,9 +8902,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * Lock `path`'s row for a full write and give it the new metadata: insert
-	 * it when `expectedSize` is null (a conflict when it exists), otherwise
-	 * check its `byte_len` against `expectedSize` when given, then upsert it.
+	 * Lock `path`'s row for a full write and give it the new metadata and a
+	 * fresh tag (`write_id`): insert it when `expectedSize` is null (a conflict
+	 * when it exists), otherwise check its `byte_len` against `expectedSize`
+	 * when given, or, for a tagged base, its size and tag
+	 * ({@link #checkRevision}), then upsert it. Gives the row a tagged base's
+	 * compare locked; `undefined` for any other base.
 	 */
 	async #replaceRow(
 		transaction: SqlSessionStorageTransaction,
@@ -8524,8 +8915,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		mtimeMs: number,
 		title: SessionTitleUpdate | undefined,
 		byteLength: number,
-		expectedSize: number | null | undefined,
-	): Promise<void> {
+		expectedSize: RowBase,
+	): Promise<JournalRevision | undefined> {
 		const row = {
 			path,
 			mtime: mtimeMs,
@@ -8533,21 +8924,26 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			title_source: title?.source ?? null,
 			title_updated_at: title?.updatedAt ?? null,
 			len: byteLength,
+			write_id: newWriteId(),
 		};
 		if (expectedSize === null) {
 			const result = await run(transaction, this.#q.insertRowIfMissing, row);
 			const inserted = this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1;
 			if (!inserted) throw new SessionWriteConflictError(path, null, await this.#lockSize(transaction, path));
-			return;
+			return undefined;
 		}
-		// The size check reads `byte_len` under the row lock rather than
-		// trusting a conditional UPDATE's row count, which MySQL reports
-		// as 0 for a matched row whose values did not change.
-		if (expectedSize !== undefined) {
+		let locked: JournalRevision | undefined;
+		if (isTaggedRowBase(expectedSize)) {
+			locked = await this.#checkRevision(transaction, path, expectedSize.size, expectedSize.tag);
+		} else if (expectedSize !== undefined) {
+			// The size check reads `byte_len` under the row lock rather than
+			// trusting a conditional UPDATE's row count, which MySQL reports
+			// as 0 for a matched row whose values did not change.
 			const actualSize = await this.#lockSize(transaction, path);
 			if (actualSize !== expectedSize) throw new SessionWriteConflictError(path, expectedSize, actualSize);
 		}
 		await run(transaction, this.#q.upsertRow, row);
+		return locked;
 	}
 
 	async #lockSize(transaction: SqlSessionStorageTransaction, path: string): Promise<number | null> {
@@ -8684,7 +9080,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		return true;
 	}
 
-	async updateSessionTitle(path: string, title: SessionTitleUpdate, mtimeMs: number): Promise<void> {
+	async updateSessionTitle(
+		path: string,
+		title: SessionTitleUpdate,
+		mtimeMs: number,
+		base?: JournalWriteBase,
+	): Promise<void> {
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
 		const values = {
@@ -8693,9 +9094,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			title_source: title.source ?? null,
 			title_updated_at: title.updatedAt,
 			mtime: mtimeMs,
+			write_id: newWriteId(),
 		};
 		await this.#fencedTransaction("updateSessionTitle", fences, async transaction => {
 			this.#wrote(path);
+			// A tagged base compares the row, locked, before the update.
+			if (base?.expectedTag !== undefined) {
+				await this.#checkRevision(transaction, path, base.expectedSize, base.expectedTag);
+			}
 			const result = await run(transaction, this.#q.updateTitle, values);
 			if (this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1) return;
 			// Zero means either unchanged or absent. At READ COMMITTED a peer may insert a replacement
@@ -8717,8 +9123,23 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		});
 	}
 
-	async append(path: string, line: string, mtimeMs: number, expectedSize?: number): Promise<void> {
-		const values = { path, content: line, mtime: mtimeMs, len: Buffer.byteLength(line, "utf8") };
+	async append(
+		path: string,
+		line: string,
+		mtimeMs: number,
+		expectedSize?: number,
+		base?: JournalWriteBase,
+	): Promise<void> {
+		const values = {
+			path,
+			content: line,
+			mtime: mtimeMs,
+			len: Buffer.byteLength(line, "utf8"),
+			write_id: newWriteId(),
+		};
+		// A tagged base's size and tag, compared whether or not this store claims sessions.
+		const expectedTag = base?.expectedTag;
+		if (expectedTag !== undefined) expectedSize = base?.expectedSize ?? undefined;
 		// The blobs this line names land first (see SqlBlobTier). A blob queued before them whose write's
 		// repairs are spent ends that land's pass, so this write is rejected for a named blob the pass did not try.
 		const named = namedBlobHashes(line);
@@ -8736,6 +9157,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						len: values.len,
 						mtimeMs,
 						expectedSize,
+						expectedTag,
 						named,
 						allowGone,
 						head: () => line,
@@ -8743,7 +9165,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					return;
 				}
 				this.#wrote(path);
-				await this.#checkAppendSize(transaction, path, expectedSize);
+				await this.#checkAppendSize(transaction, path, expectedSize, expectedTag);
 				// On SQLite the part's rowid comes from the clock read here, after any delete it follows (see partRowids).
 				const answers: SqlSessionStorageResult[] = [];
 				for (const query of this.#q.append)
@@ -8777,20 +9199,28 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * runs after it, in statements of its own ({@link #idRowOfAppend}).
 	 * Throws, so the transaction rolls back: {@link SessionWriteConflictError}
 	 * when the size check found another size, as {@link #checkAppendSize}
-	 * does, and {@link BlobsGoneError} for a blob of this store's that a
-	 * delete took, unless `allowGone`, as {@link #addRefs} does.
+	 * does, or, for a tagged append, another size or tag (compared in the
+	 * statement under the row lock, whether or not this store claims), and
+	 * {@link BlobsGoneError} for a blob of this store's that a delete took,
+	 * unless `allowGone`, as {@link #addRefs} does.
 	 */
 	async #pgAppendRows(transaction: SqlSessionStorageTransaction, append: PgAppend): Promise<void> {
 		const { path, parts, len, expectedSize, named } = append;
 		const build = this.#q.pgAppend;
 		if (!build) throw new Error("SqlSessionStorage: a PostgreSQL append statement on another engine");
+		const expectedTag = append.expectedTag;
+		const tagged = expectedTag !== undefined && expectedSize !== undefined;
+		// The size the statement compares: a tagged append's always, else a claiming store's.
+		const checked = tagged || (this.#gate !== undefined && expectedSize !== undefined) ? expectedSize : undefined;
 		const values: Record<string, string | number | boolean | readonly string[] | null> = {
 			path,
 			mtime: append.mtimeMs,
 			len,
-			expected: this.#gate !== undefined && expectedSize !== undefined ? expectedSize : null,
+			expected: checked ?? null,
 			hashes: [...named],
 		};
+		// A tag of another kind (`w:…`, or `none`) matches no `xmin`.
+		if (tagged) values.tag = expectedTag.startsWith("x:") ? expectedTag.slice(2) : "none";
 		if (this.#ids) {
 			values.sid_read = len > 0 && expectedSize === 0;
 			values.sid = values.sid_read ? (storedSessionId(append.head()) ?? null) : null;
@@ -8811,13 +9241,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			values[`o${n}`] = part?.offset ?? null;
 			values[`c${n}`] = part?.content ?? null;
 		}
-		const [row] = (await run(transaction, build(rung, this.#ids), values)) as PgAppendRow[];
+		const [row] = (await run(transaction, build(rung, this.#ids, tagged), values)) as PgAppendRow[];
 		if (!row) throw new Error(`SqlSessionStorage: the append statement of ${path} returned no row`);
 		if (row.byte_len === null) {
+			const size = row.size === null ? null : rowCount(row.size, "pgAppend.size");
 			throw new SessionWriteConflictError(
 				path,
 				expectedSize ?? null,
-				row.size === null ? null : rowCount(row.size, "pgAppend.size"),
+				size,
+				tagged
+					? { foundRevision: size === null ? "absent" : { size, tag: this.#tagOf(row.tag) }, tagged: true }
+					: {},
 			);
 		}
 		const landed = rowCount(row.byte_len, "pgAppend.byte_len") - len;
@@ -8827,7 +9261,6 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// ({@link #checkLanded}): the statement wrote the parts it carried, up to the first one it did not.
 		if (ruleLeft || carried < parts.length) {
 			const written = parts[carried]?.offset ?? len;
-			const checked = this.#gate !== undefined && expectedSize !== undefined ? expectedSize : undefined;
 			await this.#checkLanded(transaction, path, landed, written, checked, "pgAppend.byte_len");
 		}
 		// The parts the statement could not carry, after the row grew.
@@ -9489,7 +9922,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * failure (the COMMIT's own, which may have landed; the fence's or the
 	 * claim's, which have their own errors) is thrown as it is.
 	 */
-	async appendBatch(path: string, lines: readonly string[], mtimeMs: number, expectedSize?: number): Promise<void> {
+	async appendBatch(
+		path: string,
+		lines: readonly string[],
+		mtimeMs: number,
+		expectedSize?: number,
+		base?: JournalWriteBase,
+	): Promise<void> {
+		// As in append: the batch is one write, whose base is its first line's.
+		const expectedTag = base?.expectedTag;
+		if (expectedTag !== undefined) expectedSize = base?.expectedSize ?? undefined;
+		const writeId = newWriteId();
 		// The blobs these lines name land first (see SqlBlobTier), as each line's own append lands its own.
 		const named = new Set<string>();
 		for (const line of lines) for (const hash of namedBlobHashes(line)) named.add(hash);
@@ -9522,6 +9965,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 								len,
 								mtimeMs,
 								expectedSize,
+								expectedTag,
 								named,
 								allowGone,
 								head: () => appendedHead(lines),
@@ -9529,8 +9973,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 							return;
 						}
 						this.#wrote(path);
-						await this.#checkAppendSize(transaction, path, expectedSize);
-						const [grown] = (await run(transaction, this.#q.growRow, { path, mtime: mtimeMs, len })) as SizeRow[];
+						await this.#checkAppendSize(transaction, path, expectedSize, expectedTag);
+						const [grown] = (await run(transaction, this.#q.growRow, {
+							path,
+							mtime: mtimeMs,
+							len,
+							write_id: writeId,
+						})) as SizeRow[];
 						const size =
 							this.#adapter === "mysql"
 								? await this.#lockSize(transaction, path)
@@ -9542,7 +9991,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						// Where the parts land, before any is written: a size a client answered short or long would put
 						// them over bytes the file holds, or past a gap ({@link #checkLanded}).
 						const end =
-							this.#gate && expectedSize !== undefined
+							(this.#gate || expectedTag !== undefined) && expectedSize !== undefined
 								? expectedSize
 								: this.#adapter === "mysql"
 									? undefined
@@ -9598,17 +10047,23 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		transaction: SqlSessionStorageTransaction,
 		path: string,
 		expectedSize: number | undefined,
+		expectedTag?: JournalTag,
 	): Promise<void> {
+		// A tagged base is compared on every store, with claims or without.
+		if (expectedTag !== undefined) {
+			await this.#checkRevision(transaction, path, expectedSize, expectedTag);
+			return;
+		}
 		if (expectedSize === undefined || !this.#gate) return;
 		const actualSize = await this.#lockSize(transaction, path);
 		if ((actualSize ?? 0) !== expectedSize) throw new SessionWriteConflictError(path, expectedSize, actualSize);
 	}
 
-	async truncate(path: string, mtimeMs: number): Promise<void> {
-		await this.writeFull(path, "", mtimeMs);
+	async truncate(path: string, mtimeMs: number, base?: JournalWriteBase): Promise<void> {
+		await this.writeFull(path, "", mtimeMs, undefined, undefined, base);
 	}
 
-	async remove(paths: string[], dir?: string): Promise<void> {
+	async remove(paths: string[], dir?: string, base?: JournalWriteBase): Promise<void> {
 		// The range under `dir` runs from `dir` without its final "/" up to `dir` with that "/" made "0": in code-point
 		// order (PostgreSQL's `COLLATE "C"`) and under MySQL's PAD SPACE every path under `dir` sorts within it,
 		// whatever follows the "/" (see DialectQueries.deleteStagedUnder). The lock of the rows under `dir` reads that
@@ -9625,6 +10080,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// all their locks are then held before the first parts look (see #deleteParts).
 			const lock = await this.#lockSessionRowsForWrite(transaction, paths, there, under);
 			const { present } = lock;
+			// With a base, the first path's row is compared under that lock before any delete; a row the lock did not
+			// find, or that is gone, reads ENOENT, as the caller reads a missing session.
+			const based = paths[0];
+			if (base && based !== undefined && (base.expectedSize !== undefined || base.expectedTag !== undefined)) {
+				if (present && !present.has(based)) throw enoent(based);
+				const found = await this.#lockRevision(transaction, based);
+				if (found === "absent") throw enoent(based);
+				await this.#checkRevision(transaction, based, base.expectedSize ?? undefined, base.expectedTag);
+			}
 			const rowsUnder = this.#q.sessionRowsUnder;
 			const locked = under && rowsUnder ? ((await run(transaction, rowsUnder, under)) as PathRow[]) : lock.locked;
 			const ordered = [...new Set(paths)].sort();
@@ -9809,7 +10273,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 	}
 
-	async move(src: string, dst: string, mtimeMs: number, noReplace = false): Promise<void> {
+	async move(src: string, dst: string, mtimeMs: number, noReplace = false, base?: JournalWriteBase): Promise<void> {
 		if (src === dst) {
 			const rows = await this.#exclusive(() => this.#readOne("move", this.#q.exists, { path: src }));
 			if (rows.length === 0) throw enoent(src);
@@ -9824,7 +10288,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// rejects with EEXIST instead.
 		for (let attempt = 1; ; attempt++) {
 			try {
-				await this.#moveOnce(src, dst, mtimeMs, noReplace, fences);
+				await this.#moveOnce(src, dst, mtimeMs, noReplace, fences, base);
 				break;
 			} catch (err) {
 				if (!isPrimaryKeyViolation(err)) throw err;
@@ -9841,8 +10305,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		mtimeMs: number,
 		noReplace: boolean,
 		fences: readonly LeaseFence[],
+		base?: JournalWriteBase,
 	): Promise<void> {
 		const there = await this.#sessionRowsThere("move", [src, dst]);
+		const writeId = newWriteId();
 		await this.#fencedTransaction("move", fences, async transaction => {
 			this.#wrote(src);
 			this.#wrote(dst);
@@ -9850,12 +10316,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// with no row is taken by the UPDATE below, after `src`'s (see docs/session.md, "Races").
 			const { present } = await this.#lockSessionRowsForWrite(transaction, [src, dst], there);
 			if (present && !present.has(src)) throw enoent(src);
+			// The source's size and tag, compared under that lock; the destination keeps its own checks.
+			if (base?.expectedTag !== undefined) {
+				await this.#checkRevision(transaction, src, base.expectedSize, base.expectedTag);
+			}
 			if (!noReplace && (!present || present.has(dst))) await run(transaction, this.#q.deleteRow, { path: dst });
 			// One statement renames the row, so the primary key refuses a `dst`
 			// row that exists, or that another client inserts concurrently (the
 			// UPDATE waits on its uncommitted key); the thrown error rolls the
 			// transaction back with both paths untouched.
-			const result = await run(transaction, this.#q.renameRow, { src, dst, mtime: mtimeMs });
+			const result = await run(transaction, this.#q.renameRow, { src, dst, mtime: mtimeMs, write_id: writeId });
 			const moved = this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1;
 			if (!moved) throw enoent(src);
 			// Both rows are locked now, before the parts look (see #deleteParts):

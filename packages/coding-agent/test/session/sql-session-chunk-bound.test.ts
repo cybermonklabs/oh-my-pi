@@ -25,8 +25,8 @@ import { LEASE_BACKENDS, type LeaseDb, openLeaseDb, reserveWrapped, transcript }
 const KiB = 1024;
 const MiB = 1024 * KiB;
 const READ_PAGE_BYTES = 12 * MiB + 4 * KiB;
-/** What the first statement of a chunked read counts beside its head, its title and its two paths. */
-const CHUNKS_START_FIXED_BYTES = 9 * 20 + 64;
+/** What the first statement of a chunked read counts beside its head, its title and its two paths (with the row's tag). */
+const CHUNKS_START_FIXED_BYTES = 9 * 20 + 64 + 36;
 const HEAVY = 300_000;
 const PG_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
 const LATIN1_URL = process.env.OMP_TEST_SQL_POSTGRES_LATIN1_URL;

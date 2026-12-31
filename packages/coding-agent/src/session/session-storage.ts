@@ -31,6 +31,7 @@ import {
 	updateSessionOwner,
 } from "./lease-client";
 import type { SessionTitleSlotEntry } from "./session-entries";
+import type { JournalRevision, JournalTag } from "./journal-revision";
 import { readSessionHeaderIdSync } from "./session-header-id";
 import { CANONICAL_SESSION_ID_RE } from "./session-id-format";
 import {
@@ -340,6 +341,38 @@ export interface SessionStorageWriteOptions {
 	expectedIdentity?: string;
 	/** Told which file the write put at the target, before another cooperating writer can replace it. */
 	onPublished?: (identity: string | undefined) => void;
+	/**
+	 * SQL storage ({@link SessionStorage.comparesTags}): the row's tag the write expects beside `expectedSize`; the
+	 * write is refused when either differs. Ignored by a storage that compares no tag.
+	 */
+	expectedTag?: JournalTag;
+	/** The caller whose pin of the path, if it set one, the write sends as its base ({@link SessionWriteOwner}). */
+	pinOwner?: object;
+}
+
+/**
+ * Who makes a write, for {@link SessionStorage.pinRevision}: the write sends `pinOwner`'s pin of its path as its base,
+ * and no other caller's. A write without `pinOwner` sends no pin.
+ */
+export interface SessionWriteOwner {
+	/** The caller that set the pin (the manager that adopted the read). */
+	pinOwner?: object;
+}
+
+/** {@link SessionStorage.deleteSessionWithArtifacts}' base: the session row the delete expects, on SQL storage. */
+export interface SessionDeleteBase extends SessionWriteOwner {
+	/** The session row's `byte_len` the delete expects; the delete is refused, deleting nothing, when it differs. */
+	expectedSize?: number;
+	/** The row's tag beside `expectedSize` ({@link SessionStorageWriteOptions.expectedTag}). */
+	expectedTag?: JournalTag;
+}
+
+/** What a tagged refusal adds to {@link SessionWriteConflictError}. */
+export interface SessionWriteConflictRevision {
+	/** The revision of the row the refused write locked. */
+	foundRevision?: JournalRevision;
+	/** The refused write carried a tag (SQL storage). */
+	tagged?: boolean;
 }
 
 /**
@@ -350,8 +383,19 @@ export class SessionWriteConflictError extends Error {
 	readonly path: string;
 	readonly expectedSize: number | null;
 	readonly actualSize: number | null;
+	/** The revision of the row the refused write locked, when the write carried a tag. */
+	readonly foundRevision: JournalRevision | undefined;
+	/** The refused write carried a tag: a known refusal, never read back as landed. */
+	readonly tagged: boolean;
+	/** The refused write carried the storage's pin (see {@link SessionStorage.pinRevision}); set by the storage. */
+	pinned = false;
 
-	constructor(path: string, expectedSize: number | null, actualSize: number | null) {
+	constructor(
+		path: string,
+		expectedSize: number | null,
+		actualSize: number | null,
+		revision: SessionWriteConflictRevision = {},
+	) {
 		const expected = expectedSize === null ? "missing" : `${expectedSize} bytes`;
 		const actual =
 			actualSize === null
@@ -362,6 +406,8 @@ export class SessionWriteConflictError extends Error {
 		this.path = path;
 		this.expectedSize = expectedSize;
 		this.actualSize = actualSize;
+		this.foundRevision = revision.foundRevision;
+		this.tagged = revision.tagged === true;
 	}
 }
 
@@ -900,7 +946,7 @@ export interface SessionStorage {
 	 * backends can store the semantic title fields and synthesize the slot when
 	 * reading.
 	 */
-	updateSessionTitle(path: string, update: SessionTitleUpdate): Promise<void>;
+	updateSessionTitle(path: string, update: SessionTitleUpdate, options?: SessionWriteOwner): Promise<void>;
 	statSync(path: string): SessionStorageStat;
 	/**
 	 * The stored byte length from a fresh backend read, before any display title overlay.
@@ -1171,24 +1217,55 @@ export interface SessionStorage {
 	writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void>;
 	/** Streaming {@link writeTextAtomic}, optional on the same terms as {@link writeLinesSync}. */
 	writeLinesAtomic?(path: string, lines: Iterable<SessionLine>, options?: WriteTextAtomicOptions): Promise<void>;
-	rename(path: string, nextPath: string): Promise<void>;
+	rename(path: string, nextPath: string, options?: SessionWriteOwner): Promise<void>;
 	/**
 	 * {@link rename} that never replaces: when `nextPath` is taken, including
 	 * by another client of a shared store while the rename runs, it rejects
 	 * with `EEXIST` naming `nextPath` and changes neither path. Optional: only
 	 * key-indexed backends (`session.storage: sql`) implement it.
 	 */
-	renameNoReplace?(path: string, nextPath: string): Promise<void>;
+	renameNoReplace?(path: string, nextPath: string, options?: SessionWriteOwner): Promise<void>;
 	unlink(path: string): Promise<void>;
 	/**
 	 * Delete a session transcript and its artifacts, then purge the session's
 	 * rows from history.db and stats.db (`purgeDeletedSessionRows`), and from
-	 * `recapJournalPath` when the session journals its recaps there.
+	 * `recapJournalPath` when the session journals its recaps there. With
+	 * `expectedSize` or `expectedTag` (SQL storage), the delete is refused,
+	 * deleting nothing, unless the session row is that base.
 	 */
 	deleteSessionWithArtifacts(
 		sessionPath: string,
-		options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string },
+		options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string } & SessionDeleteBase,
 	): Promise<void>;
+	/**
+	 * SQL storage: reads return a {@link JournalRevision} and writes compare a tag beside the size. Unset on file,
+	 * memory and Redis storage, which ignore every option that carries a tag.
+	 */
+	readonly comparesTags?: boolean;
+	/** The revision `path`'s row holds now, from one statement: `absent` when it has none. Only with {@link comparesTags}. */
+	readStoredRevision?(path: string): Promise<JournalRevision>;
+	/**
+	 * Pin `path` to `revision` for `owner`: the next backend write of `path` through this storage that `owner` makes
+	 * (`pinOwner: owner`), whatever its kind, is compared against it, unless it gives a tagged base of its own. A
+	 * write of another caller sends only its own pin, or none. Released when such a write changes the row by its own
+	 * answer; kept when one is refused or changes nothing (a publish its commit guard cancels, a rename onto itself);
+	 * made to match nothing when one's outcome is unknown. One pin per path and owner. Only with {@link comparesTags}.
+	 */
+	pinRevision?(path: string, revision: { size: number; tag: JournalTag }, owner: object): void;
+	/** Drop `owner`'s pin of `path`; another owner's pin of it stays. */
+	unpinRevision?(path: string, owner: object): void;
+	/**
+	 * Whether `owner` holds a pin of `path` ({@link pinRevision}): one set and not yet released, so no write of
+	 * `owner` has changed the row since. Only with {@link comparesTags}.
+	 */
+	holdsPin?(path: string, owner: object): boolean;
+	/**
+	 * Forget `refusal`, a write this storage refused for its pin ({@link SessionWriteConflictError.pinned}), once the
+	 * pin's owner recovered from it: the owner left the path for a sibling that carries the refused entries, so no
+	 * later {@link drain} reports it again. A pinned refusal its owner did not recover, and every other failure, stays
+	 * to be reported. Only with {@link comparesTags}.
+	 */
+	dropRecoveredRefusal?(refusal: SessionWriteConflictError): void;
 	/**
 	 * Serialize a synchronous mutation with the backend's writers. File storage
 	 * coordinates across processes when a daemon is running, otherwise only locally.
@@ -1371,6 +1448,8 @@ interface SessionWriterOptions {
 	 * throws {@link SessionWriteConflictError}; without it, the writer goes on in the file that is there.
 	 */
 	expectedIdentity?: string;
+	/** Whose pin of the path the writer's writes send ({@link SessionWriteOwner}). */
+	pinOwner?: object;
 }
 
 const writerRegistry = new FinalizationRegistry<{ fd: number; lease?: LeaseHandle }>(({ fd, lease }) => {
