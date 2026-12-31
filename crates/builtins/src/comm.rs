@@ -79,9 +79,10 @@ impl OrderChecker {
 		Self { last_line: Vec::new(), file_num, check_order, has_error: false }
 	}
 
+	/// Whether `line` may follow the last line kept ([`OrderChecker::keep`]):
+	/// the first line out of order is reported.
 	fn verify_order(&mut self, line: &[u8], order: &LineOrder, stderr: &mut impl Write) -> bool {
 		if self.last_line.is_empty() {
-			self.last_line = line.to_vec();
 			return true;
 		}
 		let ordered = order.cmp(line, &self.last_line).is_ge();
@@ -89,28 +90,42 @@ impl OrderChecker {
 			let _ = writeln!(stderr, "comm: file {} is not in sorted order", self.file_num.as_str());
 			self.has_error = true;
 		}
-		self.last_line.clear();
-		self.last_line.extend_from_slice(line);
 		ordered || !self.check_order
+	}
+
+	/// Keeps `line`, verified and written, as the last line for the next
+	/// check. It takes `line`'s buffer and gives `line` its own, so comm holds
+	/// the line once, never a copy beside it.
+	fn keep(&mut self, line: &mut Vec<u8>) {
+		std::mem::swap(&mut self.last_line, line);
 	}
 }
 
 struct LineReader<'a> {
 	line_ending: u8,
 	input:       Box<dyn BufRead + 'a>,
+	/// The most bytes comm holds at one time ([`Host::input_limit`]).
+	limit:       usize,
 }
 
 impl<'a> LineReader<'a> {
-	fn new(input: Box<dyn BufRead + 'a>, line_ending: LineEnding) -> Self {
-		Self { input, line_ending: line_ending.into() }
+	fn new(input: Box<dyn BufRead + 'a>, line_ending: LineEnding, limit: usize) -> Self {
+		Self { input, line_ending: line_ending.into(), limit }
 	}
 
-	fn read_line(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
-		let result = self.input.read_until(self.line_ending, buf)?;
-		if result != 0 && !buf.ends_with(&[self.line_ending]) {
+	/// Appends the next line to `buf`, ended with the line ending if the input
+	/// does not end it. It is input held, beside the `beside` bytes comm holds
+	/// with it (the other file's line, the last line of each file kept for
+	/// the order check): past the limit together the read fails, and so does
+	/// the ending comm adds.
+	fn read_line(&mut self, buf: &mut Vec<u8>, beside: usize) -> io::Result<()> {
+		crate::held::read_until_beside(&mut *self.input, self.line_ending, buf, beside, self.limit)?;
+		if !buf.is_empty() && !buf.ends_with(&[self.line_ending]) {
+			crate::held::check_limit(buf.len() + 1 + beside, self.limit)?;
+			crate::held::reserve(buf, 1, self.limit - beside);
 			buf.push(self.line_ending);
 		}
-		Ok(result)
+		Ok(())
 	}
 }
 
@@ -151,8 +166,45 @@ fn write_delimited(writer: &mut impl Write, delim: &[u8], line: &[u8]) -> io::Re
 	writer.write_all(line)
 }
 
-fn read_context(reader: &mut LineReader<'_>, buf: &mut Vec<u8>, name: &OsStr) -> Result<usize, String> {
-	reader.read_line(buf).map_err(|e| format!("{}: {e}", name.maybe_quote()))
+/// Whether the memory comm holds in `line` and `others`, their capacities, is
+/// within `limit` and the one byte past it that a read keeps.
+fn holds_within(line: &Vec<u8>, others: &[&mut Vec<u8>; 3], limit: usize) -> bool {
+	others
+		.iter()
+		.fold(line.capacity(), |sum, other| sum + other.capacity())
+		<= limit.saturating_add(1)
+}
+
+/// Reads the next line of `reader` into the empty `line`; 0 at the end. All
+/// comm holds at one time counts against one limit, each buffer by the memory
+/// it keeps (its capacity): `line` and the `others` held with it, the other
+/// file's line and the last line of each file kept for the order check. When
+/// the spare capacity of the others leaves the line too little room, they
+/// give it back and the read goes on.
+fn read_context(
+	reader: &mut LineReader<'_>,
+	line: &mut Vec<u8>,
+	mut others: [&mut Vec<u8>; 3],
+	name: &OsStr,
+) -> Result<usize, String> {
+	let limit = reader.limit;
+	debug_assert!(holds_within(line, &others, limit), "comm holds its lines within the limit");
+	let mut read = |others: &[&mut Vec<u8>; 3]| {
+		reader.read_line(line, others.iter().map(|other| other.capacity()).sum())
+	};
+	let mut result = read(&others);
+	if result.as_ref().is_err_and(crate::held::is_too_long)
+		&& others.iter().any(|other| other.capacity() > other.len())
+	{
+		for other in &mut others {
+			other.shrink_to_fit();
+		}
+		result = read(&others);
+	}
+	debug_assert!(holds_within(line, &others, limit), "comm holds its lines within the limit");
+	result
+		.map(|()| line.len())
+		.map_err(|e| format!("{}: {e}", name.maybe_quote()))
 }
 
 fn compare(
@@ -173,15 +225,16 @@ fn compare(
 			+ usize::from(!opts.get_flag(options::COLUMN_2)),
 	);
 	let (mut ra, mut rb) = (Vec::new(), Vec::new());
-	let mut na = read_context(a, &mut ra, name1)?;
-	let mut nb = read_context(b, &mut rb, name2)?;
-	let (mut n1, mut n2, mut n3) = (0usize, 0usize, 0usize);
 	let explicit = opts.get_flag(options::CHECK_ORDER);
 	let should_check = !opts.get_flag(options::NO_CHECK_ORDER) && (explicit || !identical);
 	let (mut c1, mut c2) = (
 		OrderChecker::new(FileNumber::One, explicit),
 		OrderChecker::new(FileNumber::Two, explicit),
 	);
+	// All comm holds at one time counts against one limit ([`read_context`]).
+	let mut na = read_context(a, &mut ra, [&mut rb, &mut c1.last_line, &mut c2.last_line], name1)?;
+	let mut nb = read_context(b, &mut rb, [&mut ra, &mut c1.last_line, &mut c2.last_line], name2)?;
+	let (mut n1, mut n2, mut n3) = (0usize, 0usize, 0usize);
 	let mut delayed_error = false;
 	while na != 0 || nb != 0 {
 		let ord = match (na, nb) {
@@ -197,8 +250,11 @@ fn compare(
 				if !opts.get_flag(options::COLUMN_1) {
 					stdout.write_all(&ra).map_err(|e| format!("write error: {e}"))?;
 				}
+				if should_check {
+					c1.keep(&mut ra);
+				}
 				ra.clear();
-				na = read_context(a, &mut ra, name1)?;
+				na = read_context(a, &mut ra, [&mut rb, &mut c1.last_line, &mut c2.last_line], name1)?;
 				n1 += 1;
 			},
 			Ordering::Greater => {
@@ -209,8 +265,11 @@ fn compare(
 					write_delimited(&mut *stdout, col2.as_bytes(), &rb)
 						.map_err(|e| format!("write error: {e}"))?;
 				}
+				if should_check {
+					c2.keep(&mut rb);
+				}
 				rb.clear();
-				nb = read_context(b, &mut rb, name2)?;
+				nb = read_context(b, &mut rb, [&mut ra, &mut c1.last_line, &mut c2.last_line], name2)?;
 				n2 += 1;
 			},
 			Ordering::Equal => {
@@ -223,10 +282,14 @@ fn compare(
 					write_delimited(&mut *stdout, col3.as_bytes(), &ra)
 						.map_err(|e| format!("write error: {e}"))?;
 				}
+				if should_check {
+					c1.keep(&mut ra);
+					c2.keep(&mut rb);
+				}
 				ra.clear();
 				rb.clear();
-				na = read_context(a, &mut ra, name1)?;
-				nb = read_context(b, &mut rb, name2)?;
+				na = read_context(a, &mut ra, [&mut rb, &mut c1.last_line, &mut c2.last_line], name1)?;
+				nb = read_context(b, &mut rb, [&mut ra, &mut c1.last_line, &mut c2.last_line], name2)?;
 				n3 += 1;
 			},
 		}
@@ -256,14 +319,19 @@ fn open_file<'a>(
 	resolved: &Path,
 	stdin: Option<&'a mut dyn Read>,
 	ending: LineEnding,
+	limit: usize,
 ) -> io::Result<LineReader<'a>> {
 	if name == "-" {
-		return Ok(LineReader::new(Box::new(BufReader::new(stdin.expect("stdin operand"))), ending));
+		return Ok(LineReader::new(
+			Box::new(BufReader::new(stdin.expect("stdin operand"))),
+			ending,
+			limit,
+		));
 	}
 	if fs.metadata(resolved)?.is_dir() {
 		return Err(io::Error::other("is a directory"));
 	}
-	Ok(LineReader::new(Box::new(BufReader::new(fs.open(resolved)?)), ending))
+	Ok(LineReader::new(Box::new(BufReader::new(fs.open(resolved)?)), ending, limit))
 }
 
 /// Parsed `comm` invocation.
@@ -305,30 +373,31 @@ impl Utility for Comm {
 		};
 		let ending = LineEnding::from_zero_flag(self.matches.get_flag(options::ZERO_TERMINATED));
 		let order = LineOrder { collator: shell_collator(host), ending: ending.into() };
+		let limit = host.input_limit();
 		// Taken before the `LineReader`s below hold `&mut host.stdin`; a
 		// method borrow of `host` would otherwise conflict with them.
 		let mut stdout = host.stdout_writer();
 		let opened: Result<_, (&OsStr, io::Error)> = if name1 == "-" {
-			open_file(&fs, name2, &path2, None, ending)
+			open_file(&fs, name2, &path2, None, ending, limit)
 				.map_err(|e| (name2.as_os_str(), e))
 				.and_then(|f2| {
-					open_file(&fs, name1, &path1, Some(&mut host.stdin), ending)
+					open_file(&fs, name1, &path1, Some(&mut host.stdin), ending, limit)
 						.map(|f1| (f1, f2))
 						.map_err(|e| (name1.as_os_str(), e))
 				})
 		} else if name2 == "-" {
-			open_file(&fs, name1, &path1, None, ending)
+			open_file(&fs, name1, &path1, None, ending, limit)
 				.map_err(|e| (name1.as_os_str(), e))
 				.and_then(|f1| {
-					open_file(&fs, name2, &path2, Some(&mut host.stdin), ending)
+					open_file(&fs, name2, &path2, Some(&mut host.stdin), ending, limit)
 						.map(|f2| (f1, f2))
 						.map_err(|e| (name2.as_os_str(), e))
 				})
 		} else {
-			open_file(&fs, name1, &path1, None, ending)
+			open_file(&fs, name1, &path1, None, ending, limit)
 				.map_err(|e| (name1.as_os_str(), e))
 				.and_then(|f1| {
-					open_file(&fs, name2, &path2, None, ending)
+					open_file(&fs, name2, &path2, None, ending, limit)
 						.map(|f2| (f1, f2))
 						.map_err(|e| (name2.as_os_str(), e))
 				})
@@ -386,7 +455,101 @@ mod tests {
 	use std::fs;
 
 	use super::Comm;
-	use crate::host::run_util;
+	use crate::host::{run_util, run_util_limited};
+
+	/// Contract: comm holds the current line of both files, and the last line
+	/// of each kept for the order check, at one time; they count together
+	/// against one limit: lines each within the limit that together pass it
+	/// fail with the named error and status 1, GNU comm's for a failed read:
+	/// GNU coreutils 9.5 src/comm.c:296-297 `if (ferror (streams[i]))` /
+	/// `error (EXIT_FAILURE, errno, "%s", quotef (infiles[i]))`, and a buffer
+	/// it cannot grow is `xalloc_die`, `exit_failure` = `EXIT_FAILURE`
+	/// (lib/xalloc-die.c:34, lib/exitfail.c:24).
+	#[test]
+	fn lines_held_together_past_the_limit_fail_with_the_named_error() {
+		let comm = |argv: &[&str], cwd: &std::path::Path| run_util_limited::<Comm>(argv, "", cwd, 10);
+		let dir = tempfile::tempdir().unwrap();
+		fs::write(dir.path().join("a"), "aaaaaa\n").unwrap();
+		fs::write(dir.path().join("b"), "bbbbbb\n").unwrap();
+		let (code, capture) = comm(&["a", "b"], dir.path());
+		assert_eq!((code, capture.out().as_str()), (1, ""));
+		assert_eq!(capture.err(), "comm: b: input exceeds 10 bytes, the most a read keeps\n");
+		// The last line of `c`, kept for the order check, is held beside the
+		// next one and `d`'s line: 5 + 5 + 3 bytes.
+		fs::write(dir.path().join("c"), "aaaa\nbbbb\n").unwrap();
+		fs::write(dir.path().join("d"), "zz\n").unwrap();
+		let (code, capture) = comm(&["c", "d"], dir.path());
+		assert_eq!(code, 1);
+		assert_eq!(capture.err(), "comm: c: input exceeds 10 bytes, the most a read keeps\n");
+		let (code, capture) = comm(&["--nocheck-order", "c", "d"], dir.path());
+		assert_eq!(
+			(code, capture.out(), capture.err()),
+			(0, "aaaa\nbbbb\n\tzz\n".to_owned(), String::new())
+		);
+	}
+
+	/// Runs comm in `dir` with the input limit `limit`.
+	fn comm_limited(argv: &[&str], dir: &std::path::Path, limit: usize) -> (i32, String, String) {
+		let (code, capture) = run_util_limited::<Comm>(argv, "", dir, limit);
+		(code, capture.out(), capture.err())
+	}
+
+	/// Contract: the line kept for the order check is the line comm read, not
+	/// a copy beside it, so a line of exactly the limit passes
+	/// `--check-order`. Failure mode: comm copied the line while it still held
+	/// it, two copies at once. `read_context` asserts in debug builds that
+	/// what comm holds stays within the limit, so a copy fails the run.
+	#[test]
+	fn the_line_kept_for_the_order_check_is_held_once() {
+		let dir = tempfile::tempdir().unwrap();
+		let line = "x".repeat(15) + "\n";
+		fs::write(dir.path().join("a"), &line).unwrap();
+		fs::write(dir.path().join("b"), "").unwrap();
+		assert_eq!(
+			comm_limited(&["--check-order", "a", "b"], dir.path(), 16),
+			(0, line, String::new())
+		);
+	}
+
+	/// Contract: each buffer counts by the memory it keeps, its capacity, and
+	/// a buffer that keeps more than its line gives the rest back when the
+	/// next line needs the room: a long line, a short one, and a long line of
+	/// the other file pass. Failure modes: the buffer of the first long line,
+	/// kept for the next read, held its capacity beside the second long line
+	/// (`read_context` asserts the bound in debug builds); or that capacity
+	/// refused the second line.
+	#[test]
+	fn spare_capacity_counts_and_is_given_back() {
+		let dir = tempfile::tempdir().unwrap();
+		let (long_a, long_d) = ("a".repeat(40), "d".repeat(40));
+		fs::write(dir.path().join("a"), format!("{long_a}\nb\n")).unwrap();
+		fs::write(dir.path().join("b"), format!("c\n{long_d}\n")).unwrap();
+		assert_eq!(
+			comm_limited(&["a", "b"], dir.path(), 64),
+			(0, format!("{long_a}\nb\n\tc\n\t{long_d}\n"), String::new())
+		);
+	}
+
+	/// Contract: the line ending comm adds to a last line without one is held
+	/// with it: a last line of exactly the limit without its ending fails with
+	/// the named error and writes nothing; one a byte shorter passes. Failure
+	/// mode: comm added the ending past the limit and wrote the line with
+	/// status 0.
+	#[test]
+	fn the_ending_added_to_a_last_line_counts_against_the_limit() {
+		let dir = tempfile::tempdir().unwrap();
+		fs::write(dir.path().join("a"), "x".repeat(16)).unwrap();
+		fs::write(dir.path().join("b"), "x".repeat(15)).unwrap();
+		fs::write(dir.path().join("e"), "").unwrap();
+		assert_eq!(
+			comm_limited(&["a", "e"], dir.path(), 16),
+			(1, String::new(), "comm: a: input exceeds 16 bytes, the most a read keeps\n".to_owned())
+		);
+		assert_eq!(
+			comm_limited(&["b", "e"], dir.path(), 16),
+			(0, "x".repeat(15) + "\n", String::new())
+		);
+	}
 
 	#[test]
 	fn compares_three_columns_and_resolves_relative_paths() {

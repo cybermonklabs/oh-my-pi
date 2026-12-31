@@ -5,7 +5,7 @@
 use std::{
 	cell::RefCell,
 	ffi::OsString,
-	io::{self, BufRead, BufReader, Read, Write},
+	io::{self, BufReader, Read, Write},
 	iter::Cycle,
 	rc::Rc,
 	slice::Iter,
@@ -113,6 +113,7 @@ fn paste(
 ) -> Result<(), String> {
 	let delimiters = parse_delimiters(delimiters)?;
 	let mut prepared = Vec::with_capacity(filenames.len());
+	let names: Vec<OsString> = filenames.clone();
 	for filename in filenames {
 		if filename == "-" {
 			prepared.push(PreparedSource::StandardInput);
@@ -127,6 +128,7 @@ fn paste(
 	// Writer first: `stdout_writer` method-borrows `host`, which must not
 	// overlap the `&mut host.stdin` held by the readers.
 	let mut stdout = host.stdout_writer();
+	let limit = host.input_limit();
 	let stdin = Rc::new(RefCell::new(BufReader::new(&mut host.stdin)));
 	let mut sources = prepared
 		.into_iter()
@@ -146,19 +148,21 @@ fn paste(
 	let mut delimiter_state = DelimiterState::new(&delimiters);
 	let mut output = Vec::new();
 	if serial {
-		for source in &mut sources {
+		for (source, name) in sources.iter_mut().zip(&names) {
 			output.clear();
 			loop {
-				if source.read_until(line_ending, &mut output).map_err(|err| strip_errno(&err))?
+				if source
+					.read_until(line_ending, &mut output, limit)
+					.map_err(|err| read_failed(name, &err))?
 					== 0
 				{
 					break;
 				}
 				remove_trailing_line_ending(line_ending, &mut output);
-				delimiter_state.write_delimiter(&mut output);
+				append(&mut output, delimiter_state.next_delimiter(), limit, name)?;
 			}
 			delimiter_state.remove_trailing_delimiter(&mut output);
-			output.push(line_ending);
+			append(&mut output, &[line_ending], limit, name)?;
 			stdout.write_all(&output).map_err(|err| strip_errno(&err))?;
 		}
 	} else {
@@ -166,31 +170,61 @@ fn paste(
 		loop {
 			output.clear();
 			let mut eof_count = 0;
+			// The input whose line the output line took last: a refusal of
+			// what paste adds names it.
+			let mut last = None;
 			for (i, source) in sources.iter_mut().enumerate() {
 				if eof[i] {
 					eof_count += 1;
 				} else if source
-					.read_until(line_ending, &mut output)
-					.map_err(|err| strip_errno(&err))?
+					.read_until(line_ending, &mut output, limit)
+					.map_err(|err| read_failed(&names[i], &err))?
 					== 0
 				{
 					eof[i] = true;
 					eof_count += 1;
 				} else {
 					remove_trailing_line_ending(line_ending, &mut output);
+					last = Some(i);
 				}
-				delimiter_state.write_delimiter(&mut output);
+				append(
+					&mut output,
+					delimiter_state.next_delimiter(),
+					limit,
+					&names[last.unwrap_or(i)],
+				)?;
 			}
 			if eof_count == source_count {
 				break;
 			}
 			delimiter_state.remove_trailing_delimiter(&mut output);
-			output.push(line_ending);
+			append(&mut output, &[line_ending], limit, &names[last.unwrap_or_default()])?;
 			stdout.write_all(&output).map_err(|err| strip_errno(&err))?;
 			delimiter_state.reset_to_first_delimiter();
 		}
 	}
 	stdout.flush().map_err(|err| strip_errno(&err))
+}
+
+/// A read of input `name` failed: `NAME: ERROR`, GNU's report.
+fn read_failed(name: &OsString, err: &io::Error) -> String {
+	format!("{}: {}", name.display(), strip_errno(err))
+}
+
+/// Appends `bytes` that paste adds to the line it builds in `output` (a
+/// delimiter, the line ending). They are held with its input, so past
+/// `limit` together they fail as a read of `name` past it does, and `output`
+/// grows no further than the limit leaves (asserted in debug builds).
+fn append(output: &mut Vec<u8>, bytes: &[u8], limit: usize, name: &OsString) -> Result<(), String> {
+	debug_assert!(
+		output.capacity() <= limit.saturating_add(1),
+		"paste holds its line within the limit"
+	);
+	crate::held::check_limit(output.len() + bytes.len(), limit)
+		.map_err(|err| read_failed(name, &io::Error::from(err)))?;
+	crate::held::reserve(output, bytes.len(), limit);
+	output.extend_from_slice(bytes);
+	Ok(())
 }
 
 fn write_single_input_source(
@@ -305,14 +339,16 @@ impl<'a> DelimiterState<'a> {
 		}
 	}
 
-	fn write_delimiter(&mut self, output: &mut Vec<u8>) {
+	/// The delimiter that follows the next line: none, the one, or the next
+	/// of the list.
+	fn next_delimiter(&mut self) -> &'a [u8] {
 		match self {
-			Self::NoDelimiters => {},
-			Self::OneDelimiter(d) => output.extend_from_slice(d),
+			Self::NoDelimiters => &[],
+			Self::OneDelimiter(d) => *d,
 			Self::MultipleDelimiters { current, iterator, .. } => {
 				let d = iterator.next().unwrap();
-				output.extend_from_slice(d);
 				*current = d;
+				d
 			},
 		}
 	}
@@ -337,26 +373,17 @@ impl Read for InputSource<'_> {
 	}
 }
 
-impl BufRead for InputSource<'_> {
-	fn fill_buf(&mut self) -> io::Result<&[u8]> {
+impl InputSource<'_> {
+	/// Appends the next line (through `byte`) to `buf`. `buf` is all the
+	/// input paste holds at one time (one output line: the current line of
+	/// every input and the delimiters between them, or a whole input with
+	/// `-s`), so they count together against `limit`: past it the read fails.
+	fn read_until(&mut self, byte: u8, buf: &mut Vec<u8>, limit: usize) -> io::Result<usize> {
 		match self {
-			Self::File(reader) => reader.fill_buf(),
-			Self::StandardInput(_) => Err(io::Error::other(
-				"standard input does not support direct buffer access",
-			)),
-		}
-	}
-
-	fn consume(&mut self, amount: usize) {
-		if let Self::File(reader) = self {
-			reader.consume(amount);
-		}
-	}
-
-	fn read_until(&mut self, byte: u8, buf: &mut Vec<u8>) -> io::Result<usize> {
-		match self {
-			Self::File(reader) => reader.read_until(byte, buf),
-			Self::StandardInput(stdin) => stdin.borrow_mut().read_until(byte, buf),
+			Self::File(reader) => crate::held::read_until(reader, byte, buf, limit),
+			Self::StandardInput(stdin) => {
+				crate::held::read_until(&mut *stdin.borrow_mut(), byte, buf, limit)
+			},
 		}
 	}
 }
@@ -366,11 +393,97 @@ mod tests {
 	use std::{fs, path::Path};
 
 	use super::Paste;
-	use crate::host::run_util;
+	use crate::host::{run_util, run_util_limited};
 
 	fn paste(argv: &[&str], stdin: &str, cwd: &Path) -> (i32, Vec<u8>, String) {
 		let (code, capture) = run_util::<Paste>(argv, stdin, cwd);
 		(code, capture.stdout(), capture.err())
+	}
+
+	/// Contract: paste holds the current line of every input at one time, and
+	/// they count together against one limit: lines each within the limit
+	/// that together pass it fail with the named error and status 1; so does a
+	/// whole input past it with `-s`. The status is GNU paste's for a failed
+	/// read: GNU coreutils 9.5 src/paste.c:264-267 (parallel) and :407-410
+	/// (`-s`) `error (0, err, "%s", quotef (...))` / `ok = false`, and :516
+	/// `return ok ? EXIT_SUCCESS : EXIT_FAILURE`.
+	#[test]
+	fn lines_held_together_past_the_limit_fail_with_the_named_error() {
+		let paste = |argv: &[&str], cwd: &Path| {
+			let (code, capture) = run_util_limited::<Paste>(argv, "", cwd, 10);
+			(code, capture.stdout(), capture.err())
+		};
+		let dir = tempfile::tempdir().unwrap();
+		fs::write(dir.path().join("a"), "aaaaaa\n").unwrap();
+		fs::write(dir.path().join("b"), "bbbbbb\n").unwrap();
+		fs::write(dir.path().join("c"), "c\n".repeat(6)).unwrap();
+		let (code, out, err) = paste(&["a", "b"], dir.path());
+		assert_eq!(
+			(code, out.as_slice(), err.as_str()),
+			(1, b"".as_slice(), "paste: b: input exceeds 10 bytes, the most a read keeps\n")
+		);
+		let (code, _, err) = paste(&["-s", "c"], dir.path());
+		assert_eq!(
+			(code, err.as_str()),
+			(1, "paste: c: input exceeds 10 bytes, the most a read keeps\n")
+		);
+		assert_eq!(
+			paste(&["a", "c"], dir.path()),
+			(0, b"aaaaaa\tc\n\tc\n\tc\n\tc\n\tc\n\tc\n".to_vec(), String::new())
+		);
+	}
+
+	/// Runs paste in `dir` with the input limit `limit`.
+	fn paste_limited(argv: &[&str], dir: &Path, limit: usize) -> (i32, Vec<u8>, String) {
+		let (code, capture) = run_util_limited::<Paste>(argv, "", dir, limit);
+		(code, capture.stdout(), capture.err())
+	}
+
+	/// Contract: the line ending paste adds to its line is held with the
+	/// input: a last line of exactly the limit without its ending fails with
+	/// the named error and writes nothing, with `-s` and in parallel; one a
+	/// byte shorter is written. Failure mode: paste added the ending past the
+	/// limit and wrote the limit and one byte more with status 0 (at the
+	/// default limit, its 256 MiB buffer grew to 512 MiB).
+	#[test]
+	fn the_ending_paste_adds_counts_against_the_limit() {
+		let dir = tempfile::tempdir().unwrap();
+		fs::write(dir.path().join("f"), "x".repeat(64)).unwrap();
+		fs::write(dir.path().join("g"), "x".repeat(63)).unwrap();
+		fs::write(dir.path().join("e"), "").unwrap();
+		let refused = "paste: f: input exceeds 64 bytes, the most a read keeps\n";
+		for argv in [&["-s", "-d", "\\0", "f"][..], &["-d", "\\0", "f", "e"]] {
+			assert_eq!(
+				paste_limited(argv, dir.path(), 64),
+				(1, Vec::new(), refused.to_owned()),
+				"{argv:?}"
+			);
+		}
+		let fits = format!("{}\n", "x".repeat(63)).into_bytes();
+		for argv in [&["-s", "-d", "\\0", "g"][..], &["-d", "\\0", "g", "e"]] {
+			assert_eq!(
+				paste_limited(argv, dir.path(), 64),
+				(0, fits.clone(), String::new()),
+				"{argv:?}"
+			);
+		}
+	}
+
+	/// Contract: a delimiter paste adds is held with the input too: past the
+	/// limit the line fails with the named error, naming the input whose line
+	/// the output line took last, and the buffer never grows past the limit
+	/// (`append` asserts it in debug builds). Failure mode: paste added
+	/// delimiters unchecked, doubled its buffer, and wrote the limit and one
+	/// byte more with status 0.
+	#[test]
+	fn delimiters_count_against_the_limit() {
+		let dir = tempfile::tempdir().unwrap();
+		fs::write(dir.path().join("a"), "aaaaaaaaa\n").unwrap();
+		fs::write(dir.path().join("e"), "").unwrap();
+		assert_eq!(
+			paste_limited(&["a", "e"], dir.path(), 10),
+			(1, Vec::new(), "paste: a: input exceeds 10 bytes, the most a read keeps\n".to_owned())
+		);
 	}
 
 	#[test]

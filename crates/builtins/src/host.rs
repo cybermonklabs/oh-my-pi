@@ -212,6 +212,8 @@ pub(crate) struct Host {
 	pub(crate) source_snapshot: Option<Arc<SourceSnapshot>>,
 	/// [`Invocation::too_long_to_caller`].
 	too_long_to_caller:    Option<Arc<AtomicI32>>,
+	/// [`Invocation::input_limit`].
+	input_limit:           usize,
 	/// The memory-backed stdout and stderr of an async utility; `None` for a
 	/// sync one, whose writers deliver on every write.
 	async_out:             Option<AsyncStreams>,
@@ -1336,6 +1338,14 @@ impl Host {
 	#[must_use]
 	pub fn too_long_to_caller(&self) -> bool {
 		self.too_long_to_caller.is_some()
+	}
+
+	/// The most bytes of input the utility may hold at one time
+	/// ([`Invocation::input_limit`]): a whole input, a line, or all the lines
+	/// it keeps together ([`crate::held`]).
+	#[must_use]
+	pub const fn input_limit(&self) -> usize {
+		self.input_limit
 	}
 
 	/// Hands `error`, a refusal of the utility's command as too long, to the
@@ -3865,6 +3875,14 @@ pub struct Invocation {
 	/// ([`Host::hand_up_too_long`]), prints nothing for it, and exits 126.
 	/// Zero until then; `None` when nobody asks.
 	pub too_long_to_caller: Option<Arc<AtomicI32>>,
+	/// The most bytes of input the extra may hold at one time: a whole input
+	/// (`sort`, `tac`), a line (`tail -n 1`) or the lines it keeps together
+	/// (`comm`, `paste`). Past it the extra fails with the shell's own text
+	/// for a read past its limit ([`crate::held::TooLong`]). The shell sets
+	/// its engine's bound on one read (`EngineConfig::input_limit`);
+	/// [`Invocation::new`] starts at [`crate::held::DEFAULT_LIMIT`], the
+	/// engine's default.
+	pub input_limit:    usize,
 }
 
 impl Invocation {
@@ -3887,6 +3905,7 @@ impl Invocation {
 			speech: None,
 			source_snapshot: None,
 			too_long_to_caller: None,
+			input_limit: crate::held::DEFAULT_LIMIT,
 		}
 	}
 
@@ -3907,6 +3926,7 @@ impl Invocation {
 			speech,
 			source_snapshot,
 			too_long_to_caller,
+			input_limit,
 		} = self;
 		Opened {
 			name: if name.is_empty() { default_name.to_string() } else { name },
@@ -3925,6 +3945,7 @@ impl Invocation {
 			speech,
 			source_snapshot,
 			too_long_to_caller,
+			input_limit,
 		}
 	}
 }
@@ -3945,6 +3966,7 @@ pub(crate) struct Opened {
 	pub source_snapshot: Option<Arc<SourceSnapshot>>,
 	pub speech:         Option<Arc<dyn SpeechHost>>,
 	pub too_long_to_caller: Option<Arc<AtomicI32>>,
+	pub input_limit:    usize,
 }
 
 impl Opened {
@@ -4313,6 +4335,7 @@ fn build_host(invocation: Opened, spec: Spec) -> Result<Host, Early> {
 		speech,
 		source_snapshot,
 		too_long_to_caller,
+		input_limit,
 		..
 	} = invocation;
 	let (stdin, stdout, stderr_file) = match (or_null(stdin), or_null(stdout), or_null(stderr_file)) {
@@ -4420,6 +4443,7 @@ fn build_host(invocation: Opened, spec: Spec) -> Result<Host, Early> {
 		speech,
 		source_snapshot,
 		too_long_to_caller,
+		input_limit,
 		async_out,
 		stdin_source: None,
 		#[cfg(all(test, unix, feature = "util.rm"))]
@@ -5623,6 +5647,7 @@ mod testing {
 				speech:                None,
 				source_snapshot:       None,
 				too_long_to_caller:    None,
+				input_limit:           crate::held::DEFAULT_LIMIT,
 				async_out,
 				stdin_source:          None,
 				#[cfg(all(unix, feature = "util.rm"))]
@@ -5880,6 +5905,24 @@ mod testing {
 		for (key, value) in env {
 			host.set_test_var(key, value);
 		}
+		let code = match parse_for_test::<U>(spec, argv, &mut host) {
+			Ok(parsed) => run_caught::<U>(parsed, &mut host),
+			Err(code) => code,
+		};
+		(code, capture)
+	}
+
+	/// [`run_util`] with the input limit `limit` in place of the default
+	/// ([`Invocation::input_limit`]), so a test reaches it with a few bytes.
+	pub(crate) fn run_util_limited<U: Utility>(
+		argv: &[&str],
+		stdin: &str,
+		cwd: impl Into<PathBuf>,
+		limit: usize,
+	) -> (i32, Capture) {
+		let spec = Spec::of_sync::<U>();
+		let (mut host, capture) = test_host(spec, stdin, cwd);
+		host.input_limit = limit;
 		let code = match parse_for_test::<U>(spec, argv, &mut host) {
 			Ok(parsed) => run_caught::<U>(parsed, &mut host),
 			Err(code) => code,
@@ -7928,7 +7971,7 @@ mod testing {
 #[allow(unused_imports, reason = "used by utility test modules, which are feature-gated")]
 pub(crate) use testing::{
 	Capture, TestRunner, run_async_util, run_extra, run_extra_bytes, run_extra_cancellable, run_proc,
-	run_script, run_util, run_util_env,
+	run_script, run_util, run_util_env, run_util_limited,
 };
 #[cfg(all(test, target_os = "linux"))]
 #[allow(unused_imports, reason = "used by the rm and touch test modules, which are feature-gated")]

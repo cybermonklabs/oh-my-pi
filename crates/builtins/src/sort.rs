@@ -474,7 +474,7 @@ use omp_vfs::BlockingFs;
 
 use super::{
 	AtomicOrdering, GlobalSettings, SortError, SortResult,
-	chunks::{self, Chunk, RecycledChunk},
+	chunks::{self, Chunk, Holding, RecycledChunk},
 	compare_by, open,
 };
 
@@ -494,20 +494,25 @@ pub fn check(fs: &BlockingFs, path: &OsStr, settings: &GlobalSettings) -> SortRe
 		Ordering::Equal
 	};
 	let file = open(fs, path)?;
+	// Two chunks go round, the one checked and the one read next, so each
+	// takes half the limit on input held at most. When the buffer size is
+	// smaller than 100KiB we choose it instead of the default. this improves
+	// testability.
+	let share = settings
+		.buffer_size
+		.min(100 * 1024)
+		.min(settings.input_room() / 2);
 	let (recycled_sender, recycled_receiver) = flume::bounded(2);
 	let (loaded_sender, loaded_receiver) = flume::bounded(2);
-	thread::spawn({
+	// Its error (a read error, a line past the held-input limit) ends the
+	// chunks early, which would pass for the end of an input in order: it is
+	// reported once the chunks stop.
+	let reading = thread::spawn({
 		let settings = settings.clone();
-		move || reader(file, &recycled_receiver, &loaded_sender, &settings)
+		move || reader(file, &recycled_receiver, &loaded_sender, &settings, share)
 	});
 	for _ in 0..2 {
-		let _ = recycled_sender.send(RecycledChunk::new(if settings.buffer_size < 100 * 1024 {
-			// when the buffer size is smaller than 100KiB we choose it instead of the
-			// default. this improves testability.
-			settings.buffer_size
-		} else {
-			100 * 1024
-		}));
+		let _ = recycled_sender.send(RecycledChunk::new(share));
 	}
 
 	let mut prev_chunk: Option<Chunk> = None;
@@ -558,17 +563,24 @@ pub fn check(fs: &BlockingFs, path: &OsStr, settings: &GlobalSettings) -> SortRe
 	if settings.cancel.load(AtomicOrdering::Relaxed) {
 		return Err(SortError::Cancelled);
 	}
-	Ok(())
+	// The chunks stopped, so the reader has returned or is returning.
+	match reading.join() {
+		Ok(read) => read,
+		Err(panic) => std::panic::resume_unwind(panic),
+	}
 }
 
-/// The function running on the reader thread.
+/// The function running on the reader thread. Its chunks without a budget
+/// each take `share` bytes of short lines.
 fn reader(
 	mut file: Box<dyn Read + Send>,
 	receiver: &Receiver<RecycledChunk>,
 	sender: &Sender<Chunk>,
 	settings: &GlobalSettings,
+	share: usize,
 ) -> SortResult<()> {
 	let mut carry_over = vec![];
+	let mut holding = Holding::new(settings, share);
 	while let Ok(recycled_chunk) = receiver.recv() {
 		if settings.cancel.load(AtomicOrdering::Relaxed) {
 			break;
@@ -582,6 +594,7 @@ fn reader(
 			&mut iter::empty(),
 			settings.line_ending.into(),
 			settings,
+			&mut holding,
 		)?;
 		if !should_continue {
 			break;
@@ -625,6 +638,45 @@ const COLLATION_KEY_BYTES_PER_BYTE: usize = 3;
 const COLLATION_KEY_FIXED_BYTES: usize = 8;
 /// The smallest heap block holding a parsed `-g` number's digits.
 const BIG_NUMBER_ALLOCATION: usize = 32;
+
+/// How much of its input a chunk's buffer may hold (input held,
+/// [`GlobalSettings::input_limit`]).
+#[derive(Clone, Copy, Debug)]
+struct Cap {
+	/// The limit, which a read past it names.
+	limit: usize,
+	/// What the limit leaves beside the input the reader holds already: the
+	/// buffer never holds more, and a line that does not fit in it fails.
+	hard:  usize,
+	/// The bytes of short lines a chunk without a budget takes: past them,
+	/// it ends once it holds a whole line.
+	soft:  usize,
+}
+
+/// The input one reader holds at one time: the lines of the chunks it sent
+/// and has not had back, and the bytes it carries over to its next chunks,
+/// of every input it reads. All of it counts against one limit (input
+/// held, [`GlobalSettings::input_limit`]), with the operand names sort
+/// keeps.
+#[derive(Debug)]
+pub struct Holding {
+	held:  usize,
+	/// [`Cap::soft`] of its chunks without a budget.
+	share: usize,
+}
+
+impl Holding {
+	/// A reader whose chunks without a budget each take `share` bytes of
+	/// short lines.
+	pub fn new(settings: &GlobalSettings, share: usize) -> Self {
+		Self { held: settings.names_held, share }
+	}
+
+	/// `chunk` is back, and the reader drops it: its input has ended.
+	pub fn release(&mut self, chunk: &RecycledChunk) {
+		self.held = self.held.saturating_sub(chunk.held);
+	}
+}
 
 /// What a chunk holds in memory, as counted against its budget: its input
 /// buffer, and the data derived from its records. Each record costs
@@ -760,11 +812,13 @@ impl Chunk {
 				collation_key_buffer: std::mem::take(&mut contents.line_data.collation_key_buffer),
 				collation_key_ends: std::mem::take(&mut contents.line_data.collation_key_ends),
 				token_buffer: std::mem::take(&mut contents.token_buffer),
-				// buffer is set below after we consume `self`
+				// buffer and held are set below after we consume `self`
 				buffer: Vec::new(),
+				held: 0,
 			}
 		});
 		recycled_contents.buffer = self.into_owner();
+		recycled_contents.held = recycled_contents.buffer.len();
 		recycled_contents
 	}
 
@@ -787,6 +841,9 @@ pub struct RecycledChunk {
 	collation_key_ends:   Vec<usize>,
 	token_buffer:         Vec<Range<usize>>,
 	buffer:               Vec<u8>,
+	/// The input the chunk held: its lines, the length of its buffer. Its
+	/// reader counts them until it reads into the buffer again.
+	held:                 usize,
 }
 
 impl RecycledChunk {
@@ -801,6 +858,7 @@ impl RecycledChunk {
 			collation_key_ends:   Vec::new(),
 			token_buffer:         Vec::new(),
 			buffer:               vec![0; capacity],
+			held:                 0,
 		}
 	}
 }
@@ -819,16 +877,19 @@ impl RecycledChunk {
 ///
 /// * `sender`: The sender to send the lines to the sorter.
 /// * `recycled_chunk`: The recycled chunk, as returned by `Chunk::recycle`.
-///   (i.e. `buffer.len()` should be equal to `buffer.capacity()`)
 /// * `budget`: The memory the chunk may hold, counted by [`ChunkCost`]: its
 ///   input buffer and the data derived from its records. The buffer grows
-///   until the chunk reaches it. If None, the buffer does not grow, unless
-///   needed to read at least two lines.
+///   until the chunk reaches it. If None, the chunk takes its share of short
+///   lines (see [`Holding::new`]), and past it reads only until it holds a
+///   whole line.
 /// * `carry_over`: The bytes that must be carried over in between invocations.
 /// * `file`: The current file.
 /// * `next_files`: What `file` should be updated to next.
 /// * `separator`: The line separator.
 /// * `settings`: The global settings.
+/// * `holding`: What the reader holds: the chunk takes no more of its input
+///   than the limit on input held leaves beside the rest, and its lines and
+///   the bytes it carries over count from then on.
 #[allow(clippy::too_many_arguments)]
 pub fn read<T: Read>(
 	sender: &Sender<Chunk>,
@@ -839,6 +900,7 @@ pub fn read<T: Read>(
 	next_files: &mut impl Iterator<Item = SortResult<T>>,
 	separator: u8,
 	settings: &GlobalSettings,
+	holding: &mut Holding,
 ) -> SortResult<bool> {
 	let RecycledChunk {
 		lines,
@@ -850,7 +912,17 @@ pub fn read<T: Read>(
 		collation_key_ends,
 		mut token_buffer,
 		mut buffer,
+		held,
 	} = recycled_chunk;
+	// The lines that buffer held are done with, and the bytes carried over
+	// move into it: the chunk may take what the limit leaves beside the rest
+	// the reader holds.
+	holding.held = holding.held.saturating_sub(held + carry_over.len());
+	let cap = Cap {
+		limit: settings.input_limit,
+		hard:  settings.input_limit.saturating_sub(holding.held),
+		soft:  holding.share,
+	};
 	if buffer.len() < carry_over.len() {
 		// Separate carry_over and copy them to avoid cost of 0 fill buffer.
 		// Exactly, as `Vec`'s growth would reserve more than the budget counts.
@@ -881,16 +953,20 @@ pub fn read<T: Read>(
 		start_offset,
 		separator,
 		&settings.cancel,
+		cap,
 	)?;
 	// The bytes read past this chunk's end wait for the next one, in a copy
 	// of exactly their size: the reader holds it while the chunk is sorted.
 	let carried = fill.filled - fill.complete;
 	fit(carry_over, carried);
 	carry_over.extend_from_slice(&buffer[fill.complete..fill.filled]);
-	if budget.is_some() {
-		// The buffer keeps the length of the largest chunk so far; a chunk of
-		// shorter lines does not need it.
-		buffer.truncate(fill.complete);
+	holding.held += carried;
+	// The chunk keeps its whole lines only. With a budget, the buffer would
+	// keep the length of the largest chunk so far, which a chunk of shorter
+	// lines does not need; without one, it keeps the capacity of its share
+	// for the next chunk, and gives back what a long line took past it.
+	buffer.truncate(fill.complete);
+	if budget.is_some() || buffer.capacity() > holding.share {
 		buffer.shrink_to_fit();
 	}
 	if settings.cancel.load(AtomicOrdering::Relaxed) {
@@ -941,6 +1017,7 @@ pub fn read<T: Read>(
 		// checker) stops early after hitting an error or a closed output. Stop
 		// reading gracefully; the real error is reported by that other thread.
 		let chunk = payload?;
+		holding.held += read;
 		// A cancelled parse stops part way; the chunk is not the input.
 		if settings.cancel.load(AtomicOrdering::Relaxed) || sender.send(chunk).is_err() {
 			return Ok(false);
@@ -1031,7 +1108,8 @@ struct Fill {
 /// Read from `file` into `buffer`.
 ///
 /// This function makes sure that at least two lines are read (unless we reach
-/// EOF and there's no next file), growing the buffer if necessary.
+/// EOF and there's no next file, or the chunk is full or past its share, see
+/// `budget` and `cap`), growing the buffer if necessary.
 /// The last line is likely to not have been fully read into the buffer. Its
 /// bytes must be copied to the front of the buffer for the next invocation so
 /// that it can be continued to be read (see [`Fill`] and `start_offset`).
@@ -1051,12 +1129,17 @@ struct Fill {
 ///   except that a read into buffer the chunk already holds asks for at
 ///   least `ALLOC_CHUNK_SIZE` bytes while any room is left. The lines such
 ///   a read takes past the budget are left for the next chunk. If None, the
-///   buffer does not grow, unless needed to read at least two lines.
+///   chunk takes [`Cap::soft`] bytes of short lines, and past them reads,
+///   that many bytes at a time, only until it holds a whole line.
 /// * `start_offset`: The amount of bytes at the start of `buffer` that were
 ///   carried over from the previous read and should not be overwritten.
 /// * `separator`: The byte that separates lines.
-/// * `cancel`: Once set, reading stops and nothing is returned: a line with
-///   no end, such as `/dev/zero` without `-z`, grows the buffer forever.
+/// * `cancel`: Once set, reading stops and nothing is returned.
+/// * `cap`: How much input the buffer may hold. It never holds more than
+///   [`Cap::hard`]: a full buffer ends the chunk after its last whole line,
+///   and with none, its first line, a line with no end such as `/dev/zero`
+///   without `-z` included, fails with [`crate::held::TooLong`] instead of
+///   growing the buffer forever.
 #[allow(clippy::too_many_arguments)]
 fn read_to_buffer<T: Read>(
 	file: &mut T,
@@ -1066,9 +1149,12 @@ fn read_to_buffer<T: Read>(
 	start_offset: usize,
 	separator: u8,
 	cancel: &std::sync::atomic::AtomicBool,
+	cap: Cap,
 ) -> SortResult<Fill> {
 	let mut filled = start_offset;
 	let mut separators = memchr_iter(separator, &buffer[..filled]).count();
+	// Where the line not ended yet starts.
+	let mut line_start = memrchr(separator, &buffer[..filled]).map_or(0, |end| end + 1);
 	// Lines carried over past the previous chunk's budget can pass this one's.
 	if let Some(fill) = cut_at_budget(buffer, 0, filled, 0, separators, separator, budget) {
 		return Ok(fill);
@@ -1077,44 +1163,60 @@ fn read_to_buffer<T: Read>(
 		if cancel.load(AtomicOrdering::Relaxed) {
 			return Ok(Fill { complete: 0, filled: 0, separators: 0, more: false });
 		}
-		let room = match budget {
-			Some((budget, cost)) => cost.room(budget, buffer.len(), filled, separators),
-			None => buffer.len() - filled,
-		};
-		// What a read asks for at least. Bytes read into buffer the chunk
-		// already holds cost only the records they add, so a chunk that
-		// recycled a full buffer and its record vectors starts with a few
-		// bytes of room and would otherwise read the whole buffer a few
-		// bytes per `read` call. What a read takes past the chunk's end
-		// waits for the next chunk, so it asks for no more than one chunk's
-		// budget, and never for less than `MIN_READ_SIZE`.
-		let step = match budget {
-			Some((budget, _)) => ALLOC_CHUNK_SIZE.min(budget.max(MIN_READ_SIZE)),
-			None => ALLOC_CHUNK_SIZE,
-		};
-		let want = if room > 0 {
-			room.max(step.min(buffer.len() - filled))
-		} else if separators >= 2 {
-			// The chunk is full. The separator ends the last whole line, so
-			// it is not carried over.
-			let complete = memrchr(separator, &buffer[..filled]).map_or(0, |end| end + 1);
-			return Ok(Fill { complete, filled, separators, more: true });
-		} else {
-			// We need to read more lines.
-			step
-		};
-		if buffer.len() == filled {
-			// Doubling, so a large budget is not zero-filled ahead of a small
-			// input; growth within `want` keeps the chunk within its budget.
-			// `Vec`'s own growth would reserve twice the capacity, which the
-			// budget, counted on the length, does not allow for, so the room
-			// is reserved exactly.
-			let grown = filled + want.min(filled.max(ALLOC_CHUNK_SIZE));
-			buffer.reserve_exact(grown - buffer.len());
-			buffer.resize(grown, 0);
+		// Nothing more fits beside what the reader holds already: the chunk
+		// ends after its last whole line, or, holding none, its first line,
+		// with the separator it still needs, passes the limit. Holding
+		// nothing, one byte tells an input that has ended from one that goes
+		// on.
+		let full = filled >= cap.hard;
+		if full && line_start > 0 {
+			return Ok(Fill { complete: line_start, filled, separators, more: true });
 		}
-		let end = buffer.len().min(filled + want);
-		match file.read(&mut buffer[filled..end]) {
+		if full && filled > 0 {
+			return Err(SortError::too_long(cap.limit));
+		}
+		let read = if full {
+			file.read(&mut [0u8; 1])
+		} else {
+			let room = match budget {
+				Some((budget, cost)) => cost.room(budget, buffer.len(), filled, separators),
+				None => cap.soft.saturating_sub(filled),
+			};
+			// What a read asks for at least. Bytes read into buffer the chunk
+			// already holds cost only the records they add, so a chunk that
+			// recycled a full buffer and its record vectors starts with a few
+			// bytes of room and would otherwise read the whole buffer a few
+			// bytes per `read` call. What a read takes past the chunk's end
+			// waits for the next chunk, so it asks for no more than one chunk's
+			// budget, and never for less than `MIN_READ_SIZE`. Without a
+			// budget, a read past the chunk's share takes no more than the
+			// share, so the lines after its first line stay within one.
+			let step = match budget {
+				Some((budget, _)) => ALLOC_CHUNK_SIZE.min(budget.max(MIN_READ_SIZE)),
+				None => ALLOC_CHUNK_SIZE.min(cap.soft.max(1)),
+			};
+			// A full chunk takes two lines; past its share, one.
+			let lines = if budget.is_some() { 2 } else { 1 };
+			let want = if room > 0 && budget.is_none() {
+				room
+			} else if room > 0 {
+				room.max(step.min(buffer.len() - filled))
+			} else if separators >= lines {
+				// The chunk is full. The separator ends the last whole line, so
+				// it is not carried over.
+				let complete = memrchr(separator, &buffer[..filled]).map_or(0, |end| end + 1);
+				return Ok(Fill { complete, filled, separators, more: true });
+			} else {
+				// We need to read more lines.
+				step
+			};
+			if buffer.len() == filled {
+				grow_for_read(buffer, filled, want, room > 0, cap.hard);
+			}
+			let end = buffer.len().min(filled + want).min(cap.hard);
+			file.read(&mut buffer[filled..end])
+		};
+		match read {
 			Ok(0) => {
 				// This file has been fully read. Its last line, read now or
 				// carried over, must end before the next file's first line.
@@ -1123,15 +1225,21 @@ fn read_to_buffer<T: Read>(
 					filled += 1;
 					separators += 1;
 				}
+				line_start = filled;
 				if let Some(next_file) = next_files.next() {
 					*file = next_file?;
 				} else {
 					return Ok(Fill { complete: filled, filled, separators, more: false });
 				}
 			},
+			// The byte that shows the input goes on.
+			Ok(_) if full => return Err(SortError::too_long(cap.limit)),
 			Ok(n) => {
 				let start = filled;
 				filled += n;
+				if let Some(end) = memrchr(separator, &buffer[start..filled]) {
+					line_start = start + end + 1;
+				}
 				let added = memchr_iter(separator, &buffer[start..filled]).count();
 				if let Some(fill) = cut_at_budget(buffer, start, filled, separators, added, separator, budget) {
 					return Ok(fill);
@@ -1144,6 +1252,42 @@ fn read_to_buffer<T: Read>(
 			Err(e) => return Err(SortError::message(e.to_string())),
 		}
 	}
+}
+
+/// Make `buffer` (all of it filled) one read longer: by `want`, at most
+/// [`ALLOC_CHUNK_SIZE`], so only the bytes the next read takes are
+/// zero-filled, never a budget's worth ahead of a short input.
+///
+/// The capacity grows geometrically, so a long line costs a few copies of
+/// the buffer, not one per read: one per read, on an allocator that moves a
+/// large block to grow it (Windows), copies the line thousands of times with
+/// both blocks live. It never passes `line_cap`, the most input the buffer
+/// may hold ([`Cap::hard`]); a doubling that would stop just short
+/// of it goes to it at once, as a last copy of a few bytes would hold the
+/// old and the new block together. Within the budget (`within_budget`: the
+/// chunk has room) it never passes `filled + want` either: the budget counts
+/// the length, and `Vec`'s own growth would reserve twice the capacity.
+fn grow_for_read(
+	buffer: &mut Vec<u8>,
+	filled: usize,
+	want: usize,
+	within_budget: bool,
+	line_cap: usize,
+) {
+	let len = (filled + want.min(ALLOC_CHUNK_SIZE))
+		.min(line_cap)
+		.max(filled + 1);
+	if len > buffer.capacity() {
+		let mut cap = len.max(buffer.capacity().saturating_mul(2)).min(line_cap);
+		if line_cap - cap < cap / 2 {
+			cap = line_cap;
+		}
+		if within_budget {
+			cap = cap.min(filled.saturating_add(want));
+		}
+		buffer.reserve_exact(cap.max(len) - buffer.len());
+	}
+	buffer.resize(len, 0);
 }
 
 /// Where a chunk of `buffer[..filled]` ends to stay within `budget`, if the
@@ -1232,6 +1376,7 @@ mod tests {
 			&mut iter::empty::<SortResult<&[u8]>>(),
 			b'\n',
 			&settings,
+			&mut Holding::new(&settings, usize::MAX),
 		)
 		.expect("read must not error on a disconnected receiver");
 
@@ -1258,6 +1403,7 @@ mod tests {
 			&mut iter::empty::<SortResult<&[u8]>>(),
 			b'\n',
 			&settings,
+			&mut Holding::new(&settings, usize::MAX),
 		)
 		.expect("read");
 
@@ -1277,6 +1423,7 @@ mod tests {
 		let mut input = input;
 		let mut carry_over = Vec::new();
 		let mut recycled = RecycledChunk::new(8 * 1024);
+		let mut holding = Holding::new(settings, usize::MAX);
 		let mut largest = 0;
 		let mut chunks = 0;
 		loop {
@@ -1289,6 +1436,7 @@ mod tests {
 				&mut iter::empty::<SortResult<&[u8]>>(),
 				b'\n',
 				settings,
+				&mut holding,
 			)
 			.expect("read");
 			let Ok(chunk) = receiver.try_recv() else { break };
@@ -1414,12 +1562,55 @@ mod tests {
 			0,
 			b'\n',
 			&settings.cancel,
+			Cap {
+				limit: settings.input_limit,
+				hard:  settings.input_limit,
+				soft:  settings.input_limit,
+			},
 		)
 		.expect("read");
 		assert!(fill.more, "the input is larger than one chunk");
 		assert!(fill.complete > BUDGET / 4, "a chunk of only {} bytes", fill.complete);
 		let held = buffer.capacity();
 		assert!(held <= BUDGET, "the buffer holds {held} bytes for a budget of {BUDGET}");
+	}
+
+	// Failure mode: a line longer than the chunk's budget grew the buffer by
+	// one read (64 KiB) at a time, each growth a reallocation: on Windows,
+	// which moves a large block to grow it, `cat xs | sort` of a 384 MiB line
+	// took 88 s and peaked at 497 MiB, old and new block live together. And
+	// within the budget the buffer was zero-filled a doubling ahead of data.
+	#[test]
+	fn a_long_line_grows_the_buffer_geometrically_up_to_its_cap() {
+		const LINE_CAP: usize = (4 << 20) + 1;
+		for within_budget in [false, true] {
+			let mut buffer = Vec::new();
+			let mut grows = 0;
+			let mut capacity = 0;
+			while buffer.len() < LINE_CAP {
+				let filled = buffer.len();
+				let want = if within_budget {
+					LINE_CAP
+				} else {
+					ALLOC_CHUNK_SIZE
+				};
+				super::grow_for_read(&mut buffer, filled, want, within_budget, LINE_CAP);
+				assert!(
+					buffer.len() - filled <= ALLOC_CHUNK_SIZE,
+					"zero-filled {} bytes ahead",
+					buffer.len() - filled
+				);
+				if buffer.capacity() != capacity {
+					grows += 1;
+					capacity = buffer.capacity();
+				}
+				assert!(capacity <= LINE_CAP, "capacity {capacity} past the line's cap {LINE_CAP}");
+			}
+			// 64 KiB doubled to 2 MiB, then the cap at once: 4 MiB would stop
+			// one byte short of it.
+			assert_eq!(grows, 7, "within budget: {within_budget}");
+			assert_eq!(capacity, LINE_CAP);
+		}
 	}
 
 	// Failure mode: a chunk that recycled a large buffer read up to 64 KiB
@@ -1440,6 +1631,7 @@ mod tests {
 		let mut carry_over = Vec::new();
 		let mut largest = 0;
 		let mut recycled = RecycledChunk::new(8 * 1024);
+		let mut holding = Holding::new(&settings, usize::MAX);
 		loop {
 			let more = read(
 				&sender,
@@ -1450,6 +1642,7 @@ mod tests {
 				&mut iter::empty::<SortResult<&[u8]>>(),
 				b'\n',
 				&settings,
+				&mut holding,
 			)
 			.expect("read");
 			let Ok(chunk) = receiver.try_recv() else { break };
@@ -1569,6 +1762,7 @@ mod tests {
 		let mut file = CountingReader { input: &input, reads: 0 };
 		let mut carry_over = Vec::new();
 		let mut recycled = RecycledChunk::new(8 * 1024);
+		let mut holding = Holding::new(&settings, usize::MAX);
 		loop {
 			let more = read(
 				&sender,
@@ -1579,6 +1773,7 @@ mod tests {
 				&mut iter::empty::<SortResult<CountingReader<'_>>>(),
 				b'\n',
 				&settings,
+				&mut holding,
 			)
 			.expect("read");
 			let Ok(chunk) = receiver.try_recv() else { break };
@@ -1683,7 +1878,7 @@ mod threaded {
 
 use std::{
 	cmp::Ordering,
-	io::{Read, Write},
+	io::Write,
 	thread,
 };
 
@@ -1691,13 +1886,12 @@ use flume::{Receiver, Sender};
 use itertools::Itertools;
 
 use super::super::{
-	GlobalSettings, Line, OpenFile, Output, SortError, SortResult,
-	chunks::{self, Chunk, RecycledChunk},
+	AtomicOrdering, GlobalSettings, Line, OpenFile, Operand, Output, SortError, SortResult,
+	chunks::{self, Chunk, Holding, RecycledChunk},
 	compare_by, merge,
 	merge::{WriteableCompressedTmpFile, WriteablePlainTmpFile, WriteableTmpFile},
 	print_sorted, sort_by, strip_errno,
 	tmp_dir::{TmpDirWrapper, TmpFile},
-	AtomicOrdering,
 };
 
 // Note: update `test_sort::test_start_buffer` if this size is changed
@@ -1712,7 +1906,7 @@ const DEFAULT_BUF_SIZE: usize = 8 * 1024;
 /// while the other sorts each chunk in memory. Once all chunks are written,
 /// they are merged back together for final output.
 pub fn ext_sort(
-	files: &mut impl Iterator<Item = SortResult<Box<dyn Read + Send>>>,
+	files: &mut impl Iterator<Item = SortResult<Operand>>,
 	settings: &GlobalSettings,
 	output: Output,
 	tmp_dir: &mut TmpDirWrapper,
@@ -1795,7 +1989,7 @@ pub fn ext_sort(
 }
 
 fn reader_writer<
-	F: Iterator<Item = SortResult<Box<dyn Read + Send>>>,
+	F: Iterator<Item = SortResult<Operand>>,
 	Tmp: WriteableTmpFile + 'static,
 >(
 	files: F,
@@ -1809,9 +2003,10 @@ fn reader_writer<
 
 	// One chunk is sorted while the next is read, so each gets half the
 	// buffer: as with GNU sort, `-S` bounds the memory of both, records
-	// included. The automatic size has its floor already (see
+	// included. Half the limit on input held at most, too: the two hold
+	// their input at once. The automatic size has its floor already (see
 	// `buffer_hint::automatic_buffer_size`).
-	let chunk_budget = settings.buffer_size / 2;
+	let chunk_budget = settings.buffer_size.min(settings.input_room()) / 2;
 	let read_result: ReadResult<Tmp> =
 		read_write_loop(files, tmp_dir, separator, chunk_budget, settings, receiver, sender)?;
 	// A cancelled sorter stops mid-input; what was read is not the answer.
@@ -1906,7 +2101,7 @@ enum ReadResult<I: WriteableTmpFile> {
 }
 /// The function that is executed on the reader/writer thread.
 fn read_write_loop<I: WriteableTmpFile>(
-	mut files: impl Iterator<Item = SortResult<Box<dyn Read + Send>>>,
+	mut files: impl Iterator<Item = SortResult<Operand>>,
 	tmp_dir: &mut TmpDirWrapper,
 	separator: u8,
 	chunk_budget: usize,
@@ -1917,8 +2112,12 @@ fn read_write_loop<I: WriteableTmpFile>(
 	let mut file = files.next().unwrap()?;
 
 	let mut carry_over = vec![];
+	// The chunks have budgets, not shares.
+	let mut holding = Holding::new(settings, usize::MAX);
 	// kick things off with two reads
 	for _ in 0..2 {
+		// A read past the limit names the input read last: `file` is the
+		// one the read moved to.
 		let should_continue = chunks::read(
 			&sender,
 			RecycledChunk::new(chunk_budget.min(DEFAULT_BUF_SIZE)),
@@ -1928,7 +2127,9 @@ fn read_write_loop<I: WriteableTmpFile>(
 			&mut files,
 			separator,
 			settings,
-		)?;
+			&mut holding,
+		)
+		.map_err(|error| error.named(&file.name))?;
 
 		if !should_continue {
 			drop(sender);
@@ -1969,7 +2170,9 @@ fn read_write_loop<I: WriteableTmpFile>(
 				&mut files,
 				separator,
 				settings,
-			)?;
+				&mut holding,
+			)
+			.map_err(|error| error.named(&file.name))?;
 			if !should_continue {
 				sender_option = None;
 			}
@@ -2007,7 +2210,7 @@ fn write_lines<T: Write>(lines: &[Line], writer: &mut T, separator: u8) {
 
 #[cfg(test)]
 mod tests {
-	use std::io::{Cursor, Read};
+	use std::{ffi::OsString, io::Cursor};
 
 	use omp_vfs::BlockingFs;
 
@@ -2029,8 +2232,8 @@ mod tests {
 		let out_dir = tempfile::tempdir().expect("temp dir");
 		let out_path = out_dir.path().join("sorted.txt");
 
-		let mut files =
-			std::iter::once(Ok(Box::new(Cursor::new(input.into_bytes())) as Box<dyn Read + Send>));
+		let reader = Box::new(Cursor::new(input.into_bytes()));
+		let mut files = std::iter::once(Ok(Operand { name: OsString::from("-"), reader }));
 		let fs = BlockingFs::native();
 		let output = Output::new(&fs, Some(out_path.as_os_str()), None).expect("open output");
 		let mut tmp_dir = TmpDirWrapper::new(fs, std::env::temp_dir());
@@ -2064,12 +2267,12 @@ mod wasi {
 //! WASI single-threaded sort: read all input into memory, sort, and output.
 //! Threads are not available on WASI, so we bypass the chunked/threaded path.
 
-use std::{cmp::Ordering, io::Read};
+use std::{cmp::Ordering, path::PathBuf};
 
 use itertools::Itertools;
 
 use super::super::{
-	AtomicOrdering, GlobalSettings, OpenFile, Output, SortError, SortResult,
+	AtomicOrdering, GlobalSettings, OpenFile, Operand, Output, SortError, SortResult,
 	chunks::{self, Chunk},
 	compare_by, print_sorted, sort_by,
 	tmp_dir::TmpDirWrapper,
@@ -2078,7 +2281,7 @@ use super::super::{
 /// Sort files by reading all input into memory, sorting in a single thread, and
 /// outputting directly.
 pub fn ext_sort(
-	files: &mut impl Iterator<Item = SortResult<Box<dyn Read + Send>>>,
+	files: &mut impl Iterator<Item = SortResult<Operand>>,
 	settings: &GlobalSettings,
 	output: Output,
 	_tmp_dir: &mut TmpDirWrapper,
@@ -2086,12 +2289,19 @@ pub fn ext_sort(
 ) -> SortResult<()> {
 	let separator = settings.line_ending.into();
 	// Read all input into memory at once. Unlike the threaded path which uses
-	// chunked buffered reads, WASI has no threads so we accept the memory cost.
-	// Note: there is no size limit here — WASI targets are expected to handle
-	// moderately sized inputs; very large files may cause OOM.
+	// chunked buffered reads, WASI has no threads so we accept the memory cost,
+	// up to the limit on input held.
 	let mut input = Vec::new();
 	for file in files {
-		file?.read_to_end(&mut input)?;
+		let mut file = file?;
+		let read = crate::held::read_to_end(&mut file, &mut input, settings.input_room());
+		read.map_err(|error| {
+			if crate::held::is_too_long(&error) {
+				SortError::too_long(settings.input_limit).named(&file.name)
+			} else {
+				SortError::ReadFailed { path: PathBuf::from(&file.name), error }
+			}
+		})?;
 	}
 	if input.is_empty() {
 		return Ok(());
@@ -2161,10 +2371,20 @@ use omp_vfs::{BlockingFs, File};
 
 use super::{
 	AtomicOrdering, Compressor, GlobalSettings, Output, SortError, SortResult,
-	chunks::{self, Chunk, RecycledChunk},
+	chunks::{self, Chunk, Holding, RecycledChunk},
 	StdinOperand, compare_by, current_open_fd_count, fd_soft_limit, open_operand,
 	tmp_dir::{TmpDirWrapper, TmpFile},
 };
+
+/// What a merge reads of each input at a time, in each of the two chunks it
+/// keeps of each, while the limit on input held leaves room for all of them.
+const MERGE_CHUNK_SIZE: usize = 8 * 1024;
+
+/// The bytes of short lines each of the two chunks of each of `inputs`
+/// takes: all of them hold their input at once, within the limit.
+fn merge_share(settings: &GlobalSettings, inputs: usize) -> usize {
+	MERGE_CHUNK_SIZE.min(settings.input_room() / (2 * inputs.max(1)))
+}
 
 /// If the output file occurs in the input files as well, copy the contents of
 /// the output file and replace its occurrences in the inputs with that copy.
@@ -2206,7 +2426,10 @@ fn effective_merge_batch_size(settings: &GlobalSettings) -> usize {
 	const RESERVED_CTRL_C: usize = 2;
 	const RESERVED_RANDOM_SOURCE: usize = 1;
 	const SAFETY_MARGIN: usize = 1;
-	let mut batch_size = settings.merge_batch_size.max(MIN_BATCH_SIZE);
+	// Every input keeps two chunks: under a small limit on input held, a
+	// merge takes few inputs at a time rather than chunks of a few bytes.
+	let room_for = (settings.input_room() / (2 * MERGE_CHUNK_SIZE)).max(MIN_BATCH_SIZE);
+	let mut batch_size = settings.merge_batch_size.max(MIN_BATCH_SIZE).min(room_for);
 
 	if let Some(limit) = fd_soft_limit() {
 		let open_fds = current_open_fd_count().unwrap_or(3);
@@ -2225,7 +2448,7 @@ fn effective_merge_batch_size(settings: &GlobalSettings) -> usize {
 	batch_size
 }
 
-/// Merge pre-sorted `Box<dyn Read>`s.
+/// Merge pre-sorted `Box<dyn Read>`s, `names` the operands as given.
 ///
 /// If `settings.merge_batch_size` is greater than the length of `files`,
 /// intermediate files will be used. If `settings.compress` is `Some`,
@@ -2234,14 +2457,16 @@ pub fn merge(
 	fs: &BlockingFs,
 	stdin: &StdinOperand,
 	files: &mut [OsString],
+	names: &[OsString],
 	settings: &GlobalSettings,
 	output: Output,
 	tmp_dir: &mut TmpDirWrapper,
 ) -> SortResult<()> {
 	replace_output_file_in_input_files(fs, files, output.as_output_name(), tmp_dir)?;
-	let files = files
-		.iter()
-		.map(|file| open_operand(fs, stdin, file).map(|file| PlainMergeInput { inner: file }));
+	let files = files.iter().zip(names).map(|(file, name)| {
+		open_operand(fs, stdin, file)
+			.map(|file| PlainMergeInput { inner: file, name: name.clone() })
+	});
 	if settings.compress.is_none() {
 		merge_with_file_limit::<_, _, WriteablePlainTmpFile>(files, settings, output, tmp_dir)
 	} else {
@@ -2318,29 +2543,40 @@ fn merge_without_limit<M: MergeInput + 'static, F: Iterator<Item = SortResult<M>
 	files: F,
 	settings: &GlobalSettings,
 ) -> SortResult<FileMerger<'_>> {
+	let files = files.collect::<SortResult<Vec<M>>>()?;
+	// Every input keeps two chunks, and all of them hold their input at once.
+	let share = merge_share(settings, files.len());
 	let (request_sender, request_receiver) = flume::unbounded();
-	let mut reader_files = Vec::with_capacity(files.size_hint().0);
-	let mut loaded_receivers = Vec::with_capacity(files.size_hint().0);
-	for (file_number, file) in files.enumerate() {
+	let mut reader_files = Vec::with_capacity(files.len());
+	let mut loaded_receivers = Vec::with_capacity(files.len());
+	for (file_number, file) in files.into_iter().enumerate() {
 		let (sender, receiver) = flume::bounded(2);
 		loaded_receivers.push(receiver);
-		reader_files.push(Some(ReaderFile { file: file?, sender, carry_over: vec![] }));
+		reader_files.push(Some(ReaderFile { file, sender, carry_over: vec![] }));
 		// Send the initial chunk to trigger a read for each file
 		request_sender
-			.send((file_number, RecycledChunk::new(8 * 1024)))
+			.send((file_number, RecycledChunk::new(share)))
 			.unwrap();
 	}
 
 	// Send the second chunk for each file
 	for file_number in 0..reader_files.len() {
 		request_sender
-			.send((file_number, RecycledChunk::new(8 * 1024)))
+			.send((file_number, RecycledChunk::new(share)))
 			.unwrap();
 	}
 
 	let reader_join_handle = thread::spawn({
 		let settings = settings.clone();
-		move || reader(&request_receiver, &mut reader_files, &settings, settings.line_ending.into())
+		move || {
+			reader(
+				&request_receiver,
+				&mut reader_files,
+				&settings,
+				settings.line_ending.into(),
+				share,
+			)
+		}
 	});
 
 	let mut mergeable_files = vec![];
@@ -2374,13 +2610,18 @@ struct ReaderFile<M: MergeInput> {
 	carry_over: Vec<u8>,
 }
 
-/// The function running on the reader thread.
+/// The function running on the reader thread. Its chunks each take `share`
+/// bytes of short lines.
 fn reader(
 	recycled_receiver: &Receiver<(usize, RecycledChunk)>,
 	files: &mut [Option<ReaderFile<impl MergeInput>>],
 	settings: &GlobalSettings,
 	separator: u8,
+	share: usize,
 ) -> SortResult<()> {
+	// One for all the inputs: the chunks of each hold their input beside
+	// those of the others.
+	let mut holding = Holding::new(settings, share);
 	let mut read_all = || -> SortResult<()> {
 		while let Ok((file_idx, recycled_chunk)) = recycled_receiver.recv() {
 			if settings.cancel.load(AtomicOrdering::Relaxed) {
@@ -2396,13 +2637,21 @@ fn reader(
 					&mut iter::empty(),
 					separator,
 					settings,
-				)?;
+					&mut holding,
+				)
+				.map_err(|error| match file.name() {
+					Some(name) => error.named(name),
+					None => error,
+				})?;
 				if !should_continue {
 					// Remove the file from the list by replacing it with `None`.
 					let ReaderFile { file, .. } = files[file_idx].take().unwrap();
 					// Depending on the kind of the `MergeInput`, this may delete the file:
 					file.finished_reading()?;
 				}
+			} else {
+				// Its input has ended.
+				holding.release(&recycled_chunk);
 			}
 		}
 		Ok(())
@@ -2522,6 +2771,19 @@ impl FileMerger<'_> {
 
 			let was_last_line_for_file = file.current_chunk.lines().len() == file.line_idx + 1;
 
+			// If nothing is referencing the previous chunk anymore, this means that the
+			// previous line was the last line of the chunk. We can recycle the chunk,
+			// and do so before waiting for this file's next chunk: a chunk past its
+			// share holds one line, and its reader reads the next chunk into this one.
+			if let Some(prev) = prev
+				&& let Ok(prev_chunk) = Rc::try_unwrap(prev.chunk)
+			{
+				self
+					.request_sender
+					.send((prev.file_number, prev_chunk.recycle()))
+					.ok();
+			}
+
 			if was_last_line_for_file {
 				if let Ok(next_chunk) = file.receiver.recv() {
 					let mut file = self.heap.peek_mut().unwrap();
@@ -2534,17 +2796,6 @@ impl FileMerger<'_> {
 				// This will cause the comparison to use a different line and the heap to
 				// readjust.
 				self.heap.peek_mut().unwrap().line_idx += 1;
-			}
-
-			if let Some(prev) = prev
-				&& let Ok(prev_chunk) = Rc::try_unwrap(prev.chunk)
-			{
-				// If nothing is referencing the previous chunk anymore, this means that the
-				// previous line was the last line of the chunk. We can recycle the chunk.
-				self
-					.request_sender
-					.send((prev.file_number, prev_chunk.recycle()))
-					.ok();
 			}
 		}
 		Ok(!self.heap.is_empty())
@@ -2639,6 +2890,11 @@ pub trait MergeInput: Send {
 	/// Implementations may delete the backing file.
 	fn finished_reading(self) -> SortResult<()>;
 	fn as_read(&mut self) -> &mut Self::InnerRead;
+	/// The name diagnostics give the input: the operand as given, none for
+	/// a temporary file.
+	fn name(&self) -> Option<&OsStr> {
+		None
+	}
 }
 
 pub struct WriteablePlainTmpFile {
@@ -2882,6 +3138,7 @@ impl MergeInput for CompressedTmpMergeInput {
 
 pub struct PlainMergeInput<R: Read + Send> {
 	inner: R,
+	name:  OsString,
 }
 impl<R: Read + Send> MergeInput for PlainMergeInput<R> {
 	type InnerRead = R;
@@ -2895,6 +3152,10 @@ impl<R: Read + Send> MergeInput for PlainMergeInput<R> {
 
 	fn as_read(&mut self) -> &mut Self::InnerRead {
 		&mut self.inner
+	}
+
+	fn name(&self) -> Option<&OsStr> {
+		Some(self.name.as_os_str())
 	}
 }
 
@@ -3471,7 +3732,7 @@ use std::{
 	ffi::{OsStr, OsString},
 	fmt::NumBuffer,
 	hash::{Hash, Hasher},
-	io::{BufRead, BufReader, BufWriter, Read, Write},
+	io::{BufReader, BufWriter, Read, Write},
 	num::IntErrorKind,
 	ops::Range,
 	path::{Path, PathBuf},
@@ -3507,6 +3768,7 @@ use uucore::{
 };
 
 use crate::{
+	held,
 	host::{Host, Utility, format_usage, rayon_global_pool_available},
 	locale::{collation_locale_failed, numeric_symbols, shell_collator, shell_locale},
 	sort::{
@@ -3571,6 +3833,67 @@ fn materialize_stdin(
 		*file = path.into_os_string();
 	}
 	Ok(())
+}
+
+/// The operand names a `--files0-from` list holds, read from `list` (the
+/// file `files0_from`, `files0_arg` as given). Each name is checked as it
+/// arrives, so a list that does not end fails at its first bad name, and
+/// the names kept, with the one being read, stay within `limit`. Returns
+/// the names and the bytes they take.
+fn files0_names(
+	list: impl Read,
+	files0_arg: &OsStr,
+	files0_from: &Path,
+	limit: usize,
+) -> SortResult<(Vec<OsString>, usize)> {
+	// sort errors with "cannot read: -" for its own stdin
+	let read_path = if files0_arg == OsStr::new(STDIN_FILE) {
+		Path::new(STDIN_FILE)
+	} else {
+		files0_from
+	};
+	let too_long = || SortError::too_long(limit).named(files0_arg);
+	let failed = |error: std::io::Error| {
+		if held::is_too_long(&error) {
+			too_long()
+		} else {
+			SortError::ReadFailed { path: read_path.to_owned(), error }
+		}
+	};
+	let mut list = BufReader::new(list);
+	let mut names: Vec<OsString> = Vec::new();
+	// The bytes of the names kept; their slots count too.
+	let mut bytes = 0;
+	for line_num in 1.. {
+		let mut name = Vec::new();
+		let beside = bytes + names.capacity() * size_of::<OsString>();
+		let read = held::read_until_beside(&mut list, 0, &mut name, beside, limit);
+		if read.map_err(&failed)? == 0 {
+			break;
+		}
+		// A NUL ends each name; the last one may have none.
+		if name.last() == Some(&0) {
+			name.pop();
+		}
+		let name =
+			String::from_utf8(name).expect("Could not parse string from zero terminated input.");
+		match name.as_str() {
+			STDIN_FILE => return Err(SortError::MinusInStdIn),
+			"" => {
+				return Err(SortError::ZeroLengthFileName { file: files0_from.to_owned(), line_num });
+			},
+			_ => {},
+		}
+		bytes += name.capacity();
+		names.push(OsString::from(name));
+		held::check_limit(bytes + names.capacity() * size_of::<OsString>(), limit)
+			.map_err(|_| too_long())?;
+	}
+	if names.is_empty() {
+		return Err(SortError::EmptyInputFile { file: files0_from.to_owned() });
+	}
+	let kept = bytes + names.capacity() * size_of::<OsString>();
+	Ok((names, kept))
 }
 
 mod options {
@@ -3651,6 +3974,11 @@ pub enum SortError {
 	#[error("cannot read: {}: {}", .path.maybe_quote(), strip_errno(.error))]
 	ReadFailed { path: PathBuf, error: std::io::Error },
 
+	/// A read past the limit on input held, which names its input once the
+	/// reader knows it.
+	#[error("{}", format_too_long(.file.as_deref(), .error))]
+	TooLong { file: Option<OsString>, error: held::TooLong },
+
 	#[error("failed to open temporary file: {}", strip_errno(.error))]
 	OpenTmpFileFailed { error: std::io::Error },
 
@@ -3689,6 +4017,22 @@ impl SortError {
 		Self::Message(message.into())
 	}
 
+	/// A read past `limit` of an input not named yet.
+	fn too_long(limit: usize) -> Self {
+		Self::TooLong { file: None, error: held::TooLong { limit } }
+	}
+
+	/// This error, naming `file` as the input of a read past the limit that
+	/// names none yet.
+	fn named(self, file: &OsStr) -> Self {
+		match self {
+			Self::TooLong { file: None, error } => {
+				Self::TooLong { file: Some(file.to_owned()), error }
+			},
+			error => error,
+		}
+	}
+
 	fn code(&self) -> i32 {
 		if matches!(self, Self::Disorder { .. }) { 1 } else { 2 }
 	}
@@ -3701,6 +4045,15 @@ fn format_disorder(file: &OsString, line_number: &usize, line: &String, silent: 
 		String::new()
 	} else {
 		format!("{}:{}: disorder: {}", file.maybe_quote(), line_number, line)
+	}
+}
+
+/// A read past the limit: `sort: FILE: input exceeds ...`, the shell's own
+/// text after the input's name.
+fn format_too_long(file: Option<&OsStr>, error: &held::TooLong) -> String {
+	match file {
+		Some(file) => format!("{}: {error}", file.maybe_quote()),
+		None => error.to_string(),
 	}
 }
 
@@ -3841,6 +4194,13 @@ pub struct GlobalSettings {
 	parallelism:             Parallelism,
 	precomputed:             Precomputed,
 	cancel:                  Arc<AtomicBool>,
+	/// The most bytes of input sort holds at one time: its chunks, the bytes
+	/// carried between them, the `--files0-from` list
+	/// ([`Host::input_limit`](crate::host::Host::input_limit)).
+	input_limit:             usize,
+	/// The bytes sort keeps of the operands a `--files0-from` list names,
+	/// held beside its input while it reads it.
+	names_held:              usize,
 }
 
 /// The pool `sort_by` runs on.
@@ -3900,6 +4260,12 @@ struct Precomputed {
 }
 
 impl GlobalSettings {
+	/// What the limit on input held leaves for the input beside the operand
+	/// names sort keeps.
+	const fn input_room(&self) -> usize {
+		self.input_limit.saturating_sub(self.names_held)
+	}
+
 	/// Parse a SIZE string into a number of bytes.
 	/// A size string comprises an integer and an optional unit.
 	/// The unit may be k, K, m, M, g, G, t, T, P, E, Z, Y (powers of 1024), b
@@ -4048,6 +4414,8 @@ impl Default for GlobalSettings {
 			parallelism:             Parallelism::Global,
 			cancel:                  Arc::new(AtomicBool::new(false)),
 			precomputed:             Precomputed::default(),
+			input_limit:             held::DEFAULT_LIMIT,
+			names_held:              0,
 		}
 	}
 }
@@ -5696,6 +6064,7 @@ fn uu_sort(host: &mut Host, matches: &ArgMatches, legacy_warnings: &[LegacyKeyWa
 	let mut settings = GlobalSettings {
 		numeric_locale: detect_numeric_locale(host),
 		cancel: host.cancel_flag(),
+		input_limit: host.input_limit(),
 		..Default::default()
 	};
 	// Prevent -o/--output to be specified multiple times
@@ -5712,8 +6081,9 @@ fn uu_sort(host: &mut Host, matches: &ArgMatches, legacy_warnings: &[LegacyKeyWa
 	}
 
 	// check whether user specified a zero terminated list of files for input,
-	// otherwise read files from args
-	let mut check_name = None;
+	// otherwise read files from args. `names` are the operands as given, which
+	// diagnostics name.
+	let mut names: Vec<OsString> = Vec::new();
 	let mut files: Vec<OsString> = if matches.contains_id(options::FILES0_FROM) {
 		let files0_arg = matches
 			.get_one::<OsString>(options::FILES0_FROM)
@@ -5726,45 +6096,29 @@ fn uu_sort(host: &mut Host, matches: &ArgMatches, legacy_warnings: &[LegacyKeyWa
 			return Err(SortError::FileOperandsCombined { file: s.into() }.into());
 		}
 
-		let mut files = Vec::new();
-
+		// The list and the names taken from it are input held: past the limit
+		// the read fails as any read of the list does.
+		let limit = settings.input_limit;
 		// sort errors with "cannot open: [...]" instead of "cannot read: [...]" here
-		let reader: Box<dyn Read + Send> = if files0_arg == OsStr::new(STDIN_FILE) {
-			let mut bytes = Vec::new();
-			host.stdin
-				.read_to_end(&mut bytes)
-				.map_err(|error| SortError::ReadFailed { path: PathBuf::from(STDIN_FILE), error })?;
-			Box::new(std::io::Cursor::new(bytes))
+		let (list, kept) = if files0_arg == OsStr::new(STDIN_FILE) {
+			files0_names(&mut host.stdin, &files0_arg, &files0_from, limit)?
 		} else {
-			open_with_open_failed_error(&fs, &files0_from)?
+			let reader = open_with_open_failed_error(&fs, &files0_from)?;
+			files0_names(reader, &files0_arg, &files0_from, limit)?
 		};
-		let buf_reader = BufReader::new(reader);
-		for (line_num, line_res) in buf_reader.split(b'\0').enumerate() {
-			let line =
-				line_res.map_err(|error| SortError::ReadFailed { path: files0_from.clone(), error })?;
-			let f =
-				std::str::from_utf8(&line).expect("Could not parse string from zero terminated input.");
-			match f {
-				STDIN_FILE => {
-					return Err(SortError::MinusInStdIn.into());
-				},
-				"" => {
-					return Err(
-						SortError::ZeroLengthFileName { file: files0_from, line_num: line_num + 1 }
-							.into(),
-					);
-				},
-				_ => {},
-			}
-
-			if check_name.is_none() {
-				check_name = Some(OsString::from(f));
-			}
-			files.push(host.resolve(OsStr::new(f)).into_os_string());
+		// Sort keeps the operands resolved, beside their names: in a long
+		// working directory each is far longer than its name.
+		let mut files = Vec::with_capacity(list.len());
+		let mut kept = kept + list.len() * size_of::<OsString>();
+		for name in &list {
+			let file = host.resolve(name).into_os_string();
+			kept += file.capacity();
+			held::check_limit(kept, limit)
+				.map_err(|_| SortError::too_long(limit).named(&files0_arg))?;
+			files.push(file);
 		}
-		if files.is_empty() {
-			return Err(SortError::EmptyInputFile { file: files0_from }.into());
-		}
+		settings.names_held = kept;
+		names = list;
 		files
 	} else {
 		matches
@@ -5772,9 +6126,7 @@ fn uu_sort(host: &mut Host, matches: &ArgMatches, legacy_warnings: &[LegacyKeyWa
 			.map(|values| {
 				values
 					.map(|file| {
-						if check_name.is_none() {
-							check_name = Some(file.clone());
-						}
+						names.push(file.clone());
 						if file == OsStr::new(STDIN_FILE) {
 							file.clone()
 						} else {
@@ -5918,6 +6270,7 @@ fn uu_sort(host: &mut Host, matches: &ArgMatches, legacy_warnings: &[LegacyKeyWa
 	if files.is_empty() {
 		/* if no file, default to stdin */
 		files.push(OsString::from(STDIN_FILE));
+		names.push(OsString::from(STDIN_FILE));
 	} else if settings.check && files.len() != 1 {
 		return Err(SortError::message(format!("extra operand {} not allowed with -c", files[1].quote())));
 	}
@@ -6021,16 +6374,22 @@ fn uu_sort(host: &mut Host, matches: &ArgMatches, legacy_warnings: &[LegacyKeyWa
 
 	settings.init_precomputed();
 
-	exec(&fs, &stdin_operand, &mut files, &settings, output, &mut tmp_dir, host.stderr_clone())
-		.map_err(|error| match error {
-			SortError::Disorder { line_number, line, silent, .. } => SortError::Disorder {
-				file: check_name.unwrap_or_else(|| OsString::from(STDIN_FILE)),
-				line_number,
-				line,
-				silent,
-			},
-			error => error,
-		})
+	exec(
+		&fs,
+		&stdin_operand,
+		&mut files,
+		&names,
+		&settings,
+		output,
+		&mut tmp_dir,
+		host.stderr_clone(),
+	)
+	.map_err(|error| match error {
+		SortError::Disorder { line_number, line, silent, .. } => {
+			SortError::Disorder { file: names[0].clone(), line_number, line, silent }
+		},
+		error => error,
+	})
 }
 
 fn uu_app() -> Command {
@@ -6274,25 +6633,30 @@ fn uu_app() -> Command {
 		)
 }
 
+/// Run the mode `settings` asks for on `files`, `names` the operands as given.
 fn exec(
 	fs: &BlockingFs,
 	stdin: &StdinOperand,
 	files: &mut [OsString],
+	names: &[OsString],
 	settings: &GlobalSettings,
 	output: Output,
 	tmp_dir: &mut TmpDirWrapper,
 	stderr: OpenFile,
 ) -> SortResult<()> {
 	if settings.merge {
-		merge::merge(fs, stdin, files, settings, output, tmp_dir)
+		merge::merge(fs, stdin, files, names, settings, output, tmp_dir)
 	} else if settings.check {
 		if files.len() > 1 {
 			Err(SortError::message("only one file allowed with -c"))
 		} else {
-			check::check(fs, files.first().unwrap(), settings)
+			// The operand as given, not the copy of stdin `-c` reads.
+			check::check(fs, files.first().unwrap(), settings).map_err(|error| error.named(&names[0]))
 		}
 	} else {
-		let mut lines = files.iter().map(|file| open_operand(fs, stdin, file));
+		let mut lines = files.iter().zip(names).map(|(file, name)| {
+			open_operand(fs, stdin, file).map(|reader| Operand { name: name.clone(), reader })
+		});
 		ext_sort(&mut lines, settings, output, tmp_dir, stderr)
 	}
 }
@@ -6912,6 +7276,19 @@ fn open_operand(
 	if path.as_ref() == OsStr::new(STDIN_FILE) { Ok(stdin.take()) } else { open(fs, path) }
 }
 
+/// An input operand open for reading, with the name diagnostics give it: the
+/// operand as given.
+pub struct Operand {
+	name:   OsString,
+	reader: Box<dyn Read + Send>,
+}
+
+impl Read for Operand {
+	fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+		self.reader.read(buf)
+	}
+}
+
 fn open(fs: &BlockingFs, path: impl AsRef<OsStr>) -> SortResult<Box<dyn Read + Send>> {
 	let path = Path::new(path.as_ref());
 	match fs.open(path) {
@@ -6953,7 +7330,7 @@ fn format_error_message(error: &ParseSizeError, s: &str, option: &str) -> String
 mod tests {
 
 	use super::*;
-	use crate::host::run_util;
+	use crate::host::{run_util, run_util_limited};
 
 	fn tokenize_helper(line: &[u8], separator: Option<u8>) -> Vec<Field> {
 		let mut buffer = vec![];
@@ -7479,5 +7856,167 @@ mod tests {
 		let (code, capture) = run_util::<Sort>(&["-o", "-t=", "in"], "", dir.path());
 		assert_eq!(code, 0, "{}", capture.err());
 		assert_eq!(std::fs::read_to_string(dir.path().join("-t=")).expect("output"), "c\nd\n");
+	}
+
+	/// Contract: everything sort holds at one time, its chunks, the bytes it
+	/// carries between them and the operand names, counts against the limit:
+	/// past it sort fails with the named error; lines within it sort however
+	/// much input there is. `--files0-from` holds its list the
+	/// same way. The status is GNU sort's for a failed read, also under `-c`,
+	/// 2: GNU coreutils 9.5 src/sort.c:126 `SORT_FAILURE = 2`; :1802-1803
+	/// `fillbuf` calls `sort_die (_("read failed"), file)`, which is
+	/// `error (SORT_FAILURE, ...)` (:403-405); under `-c` that read is in
+	/// `check` (:2965), before `exit (... SORT_OUT_OF_ORDER)` (:4861); a
+	/// buffer it cannot grow is `xalloc_die`, which exits with SORT_FAILURE
+	/// after :4351 `initialize_exit_failure (SORT_FAILURE)`; `--files0-from`:
+	/// :4731-4732 `error (SORT_FAILURE, 0, _("cannot read file names from %s")`.
+	#[test]
+	fn held_input_past_the_limit_fails_with_the_named_error() {
+		let sort = |args: &[&str], stdin: &str| run_util_limited::<Sort>(args, stdin, "/", 64);
+		for args in [&[][..], &["-m", "-"], &["-c"]] {
+			let (code, capture) = sort(args, &"x".repeat(100));
+			assert_eq!(code, 2, "{args:?}: {}", capture.err());
+			assert_eq!(
+				capture.err(),
+				"sort: -: input exceeds 64 bytes, the most a read keeps\n",
+				"{args:?}"
+			);
+		}
+		let input: String = (0..50).rev().map(|i| format!("line{i:02}\n")).collect();
+		let (code, capture) = sort(&[], &input);
+		assert_eq!((code, capture.err().as_str()), (0, ""));
+		assert!(capture.out().starts_with("line00\nline01\n") && capture.out().ends_with("line49\n"));
+		let list = "a\0".repeat(40);
+		let (code, capture) = sort(&["--files0-from=-"], &list);
+		assert_eq!(code, 2, "{}", capture.err());
+		assert_eq!(capture.err(), "sort: -: input exceeds 64 bytes, the most a read keeps\n");
+	}
+
+	/// The status and the error of a read past the 64-byte limit of the input
+	/// `name`.
+	fn assert_refused(args: &[&str], (code, capture): (i32, crate::host::Capture), name: &str) {
+		assert_eq!(code, 2, "{args:?}: {}", capture.err());
+		assert_eq!(
+			capture.err(),
+			format!("sort: {name}: input exceeds 64 bytes, the most a read keeps\n"),
+			"{args:?}"
+		);
+	}
+
+	/// A line past the limit is refused also when its separator arrives in
+	/// the read that passes the limit; a line with its separator within the
+	/// limit sorts.
+	#[test]
+	fn a_terminated_line_past_the_limit_fails() {
+		let sort = |args: &[&str], stdin: &str| run_util_limited::<Sort>(args, stdin, "/", 64);
+		for args in [&[][..], &["-m", "-"], &["-c"]] {
+			let line = format!("{}\n", "x".repeat(65));
+			let result = sort(args, &line);
+			assert_eq!(result.1.out(), "", "{args:?}");
+			assert_refused(args, result, "-");
+
+			let line = format!("{}\n", "x".repeat(63));
+			let (code, capture) = sort(args, &line);
+			assert_eq!((code, capture.err().as_str()), (0, ""), "{args:?}");
+			let out = if args == ["-c"] { "" } else { line.as_str() };
+			assert_eq!(capture.out(), out, "{args:?}");
+		}
+	}
+
+	/// `-S` larger than the limit gives the chunks no more than the limit
+	/// together: short lines still sort, through temporary files.
+	#[test]
+	fn a_large_buffer_size_sorts_short_records_within_the_limit() {
+		let input: String = (0..50).rev().map(|i| format!("line{i:02}\n")).collect();
+		let (code, capture) = run_util_limited::<Sort>(&["-S", "1G"], &input, "/", 64);
+		assert_eq!((code, capture.err().as_str()), (0, ""));
+		let sorted: String = (0..50).map(|i| format!("line{i:02}\n")).collect();
+		assert_eq!(capture.out(), sorted);
+	}
+
+	/// The chunk sorted and the one read next hold their lines at the same
+	/// time: two lines within the limit each, past it together, fail.
+	#[test]
+	fn records_sorted_together_count_against_one_limit() {
+		let input = format!("{}\n{}\n", "a".repeat(40), "b".repeat(40));
+		for args in [&[][..], &["-S", "1G"]] {
+			let result = run_util_limited::<Sort>(args, &input, "/", 64);
+			assert_refused(args, result, "-");
+		}
+	}
+
+	/// A merge holds a chunk of each of its inputs at once: two inputs
+	/// within the limit each, past it together, fail, naming the input whose
+	/// read passed it.
+	#[test]
+	fn merged_inputs_count_against_one_limit() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let args = ["-m", "a", "b"];
+		std::fs::write(dir.path().join("a"), format!("{}\n", "a".repeat(40))).expect("fixture");
+		std::fs::write(dir.path().join("b"), format!("{}\n", "b".repeat(40))).expect("fixture");
+		let result = run_util_limited::<Sort>(&args, "", dir.path(), 64);
+		assert!(!result.1.out().contains('b'), "{}", result.1.out());
+		assert_refused(&args, result, "b");
+
+		std::fs::write(dir.path().join("a"), format!("{}\n", "a".repeat(20))).expect("fixture");
+		std::fs::write(dir.path().join("b"), format!("{}\n", "b".repeat(20))).expect("fixture");
+		let (code, capture) = run_util_limited::<Sort>(&args, "", dir.path(), 64);
+		assert_eq!((code, capture.err().as_str()), (0, ""));
+		assert_eq!(capture.out(), format!("{}\n{}\n", "a".repeat(20), "b".repeat(20)));
+	}
+
+	/// Sort keeps the `--files0-from` operands resolved: in a long working
+	/// directory, short names hold far more than their own length.
+	#[test]
+	fn files0_operands_count_as_resolved() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let deep = dir.path().join("d".repeat(120));
+		std::fs::create_dir(&deep).expect("fixture");
+		std::fs::write(deep.join("a"), "x\n").expect("fixture");
+		let list = "a\0".repeat(20);
+		let (code, capture) = run_util_limited::<Sort>(&["--files0-from=-"], &list, &deep, 2048);
+		assert_eq!(code, 2, "{}", capture.err());
+		assert_eq!(capture.err(), "sort: -: input exceeds 2048 bytes, the most a read keeps\n");
+		assert_eq!(capture.out(), "");
+
+		let (code, capture) = run_util_limited::<Sort>(&["--files0-from=-"], &list, &deep, 64 << 10);
+		assert_eq!((code, capture.err().as_str()), (0, ""));
+		assert_eq!(capture.out(), "x\n".repeat(20));
+	}
+
+	/// A `--files0-from` list that sends one empty name and then would wait,
+	/// as a pipe whose writer stays open: it fails at that name, and reads no
+	/// further.
+	struct OneEmptyName(bool);
+
+	impl std::io::Read for OneEmptyName {
+		fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+			if std::mem::replace(&mut self.0, true) {
+				return Err(std::io::Error::other("read past the first name"));
+			}
+			buf[0] = 0;
+			Ok(1)
+		}
+	}
+
+	#[test]
+	fn a_files0_list_fails_at_its_first_bad_name_before_reading_on() {
+		let (name, list) = (std::ffi::OsStr::new("list"), std::path::Path::new("/d/list"));
+		let error =
+			files0_names(OneEmptyName(false), name, list, 1 << 20).expect_err("an empty name");
+		assert!(matches!(error, SortError::ZeroLengthFileName { line_num: 1, .. }), "{error}");
+	}
+
+	/// A read past the limit names its input: the file the ordinary sort
+	/// moved to, the merge input, the `-c` operand.
+	#[test]
+	fn a_read_past_the_limit_names_its_input() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		std::fs::write(dir.path().join("a"), "a\n").expect("fixture");
+		std::fs::write(dir.path().join("b"), format!("{}\n", "b".repeat(80))).expect("fixture");
+		for args in [&["a", "b"][..], &["-m", "a", "b"], &["-c", "b"]] {
+			let result = run_util_limited::<Sort>(args, "", dir.path(), 64);
+			assert_refused(args, result, "b");
+		}
 	}
 }
