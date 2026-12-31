@@ -23,6 +23,7 @@ import { createCodexProviderStreamError } from "@oh-my-pi/pi-ai/providers/openai
 import * as aiStream from "@oh-my-pi/pi-ai/stream";
 import { claudeUsageProvider } from "@oh-my-pi/pi-ai/usage/claude";
 import { openaiCodexUsageProvider } from "@oh-my-pi/pi-ai/usage/openai-codex";
+import * as codexResets from "@oh-my-pi/pi-ai/usage/openai-codex-reset";
 import { opencodeGoUsageProvider } from "@oh-my-pi/pi-ai/usage/opencode-go";
 import { kCursorExecResolved, kStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -221,6 +222,12 @@ describe("AgentSession retry delay cap", () => {
 		// A live env var now overrides a stored static api_key; these tests rotate stored
 		// credentials, so neutralize env resolution (ignores every provider's ambient env key).
 		vi.spyOn(envApiKey, "getEnvApiKey").mockReturnValue(undefined);
+		// No test here may reach a live usage or saved-reset endpoint: the fake tokens must stay on this box, and a
+		// failed request's retry would land its wait on a later test's scheduler spy. A test that needs a usage
+		// report gives its own storage a provider or a fetch.
+		vi.spyOn(claudeUsageProvider, "fetchUsage").mockResolvedValue(null);
+		vi.spyOn(openaiCodexUsageProvider, "fetchUsage").mockResolvedValue(null);
+		vi.spyOn(codexResets, "listCodexResetCredits").mockResolvedValue(null);
 		for (const provider of ["anthropic", "openai-codex", "opencode-go"]) {
 			await authStorage.credentials.remove(provider);
 		}
@@ -1062,6 +1069,8 @@ describe("AgentSession retry delay cap", () => {
 	it("keeps a free OpenCode Go chain entry under a long Go usage limit", async () => {
 		// Go's usage limit caps the subscription models only; its free models keep answering (issue #23359).
 		const goFree = "opencode-go/subq-savant-1.4-free";
+		// This scenario's limit comes from the 429, not from a live usage endpoint.
+		vi.spyOn(opencodeGoUsageProvider, "fetchUsage").mockResolvedValue(null);
 		await authStorage.credentials.set("opencode-go", apiKeys(["opencode-go-key"]));
 		const { session, requested, events } = await run({
 			model: GO_FLASH,
@@ -1135,8 +1144,6 @@ describe("AgentSession retry delay cap", () => {
 	it("waits for the earliest sibling unblock instead of failing the delay cap", async () => {
 		// Regression: with every sibling momentarily blocked, a usage-limit 429 with a multi-hour retry-after
 		// adopted the full provider wait and tripped the fail-fast cap, though a sibling was usable seconds later.
-		// The sibling's unblock comes from its stored block, not from a live usage endpoint.
-		vi.spyOn(claudeUsageProvider, "fetchUsage").mockResolvedValue(null);
 		// Keep the sibling blocked until the session actually waits for it.
 		const waitSpy = mockSchedulerWaitWithClock({ freeze: true });
 		authStorage.keys.removeRuntime("anthropic");
