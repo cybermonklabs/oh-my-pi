@@ -2792,7 +2792,7 @@ export class SessionTools {
 	get committedHead(): PersistedHead | undefined {
 		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
 		if (!head) return undefined;
-		const { modelKey, systemPrompt, wire, promptHash, toolsHash, parameterHashes } = head;
+		const { modelKey, systemPrompt, wire, promptHash, toolsHash, parameterHashes, promptToolNames } = head;
 		return {
 			modelKey,
 			systemPrompt,
@@ -2800,6 +2800,7 @@ export class SessionTools {
 			promptHash,
 			toolsHash,
 			parameterHashes: Object.fromEntries(parameterHashes),
+			promptToolNames,
 		};
 	}
 

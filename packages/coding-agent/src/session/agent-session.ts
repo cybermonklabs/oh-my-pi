@@ -829,6 +829,7 @@ import { LeftoverProcessTracker } from "./leftover-processes";
 import { EAGER_TODO_PRELUDE_MESSAGE_TYPE, TodoTracker, type TodoTrackerHost } from "./todo-tracker";
 import { TtsrCoordinator, type TtsrCoordinatorHost } from "./ttsr-coordinator";
 import { isGuardedWireApi, PrefixEpochGuard } from "./prefix-epoch-guard";
+import { payloadKeepsHead } from "./head-keeping-payload";
 
 import { cfgAdvisorEnabled, cfgAdvisorMaxNotesPerUpdate } from "../advisor/settings";
 import { cfgDisasmBackend } from "../disasm/active";
@@ -2288,10 +2289,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * before it may fold again, and no other event folds one (see {@link #headFoldAllowed}).
 	 */
 	#compactionHeadSeq = Number.NEGATIVE_INFINITY;
-	/** The latest fold not yet written to the branch; written when a primary model call sends it. */
+	/**
+	 * The latest fold not yet written to the branch; written when a primary model call sends it, or, for a model that
+	 * reads its input append-only, once the provider accepts that call ({@link #writeHead}). A later fold for another
+	 * model replaces it; an append-only head no accepted call wrote is then written from the live head
+	 * ({@link #unrecordedAppendOnlyHead}).
+	 */
 	#unpersistedHead: HeadFold | undefined;
 	/** The unwritten fold the model call in flight captured; written once that call goes out. */
 	#inFlightFold: HeadFold | undefined;
+	/**
+	 * The head the main request in flight sends to a model that reads its input append-only, written once the
+	 * provider accepts that request, and only when its payload keeps the prefix ({@link #settleAcceptingHead}).
+	 */
+	#acceptingHead: { fold: HeadFold; data: PersistedHeadData; keepsPrefix: boolean } | undefined;
 	/**
 	 * Sanctioned moves of every model's request prefix so far: forced events, transcript changes and
 	 * message-layer rewrites. With {@link #modelPrefixEpochs}, the epoch the transforms that keep a sent
@@ -4689,6 +4700,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const model = this.model;
 			if (!model || !isAppendOnlyModel(model) || this.#inFlightFold?.modelKey !== wireModelKey(model)) {
 				this.#persistFoldedHead();
+				this.#persistUnrecordedHead();
 			}
 			this.#tools.markHeadSent();
 		});
@@ -7924,6 +7936,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.agent.steer(checkpointReminder);
 		}
 
+		// The provider accepted the request once its reply streams content, or once the reply ends with neither an
+		// error nor an abort. A reply that ends before any content shows no acceptance; its head stays unwritten.
+		if (
+			event.type === "message_update" &&
+			event.message.role === "assistant" &&
+			event.assistantMessageEvent.type !== "start"
+		) {
+			this.#settleAcceptingHead(true);
+		}
+		if (event.type === "message_end" && event.message.role === "assistant") {
+			const reply = event.message;
+			const output = reply.content.some(block => block.type !== "text" || block.text.length > 0);
+			this.#settleAcceptingHead(output || (reply.stopReason !== "error" && reply.stopReason !== "aborted"));
+		}
 		// Local completion time for prompt→yield timing: stamped here, not by the
 		// provider, so the usage row's Δ is exact and provider-independent — some
 		// providers never report `duration` (gitlab-duo) or stamp `timestamp` at
@@ -7941,6 +7967,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#replyPendingFor = undefined;
 			this.#tools.clearHeadInFlight();
 			this.#inFlightFold = undefined;
+			this.#acceptingHead = undefined;
 		}
 		if (event.type === "turn_start") {
 			this.#advisors.onPrimaryTurnStart();
@@ -9969,6 +9996,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#pinnedTextVerbosity.clear();
 		this.#unpersistedHead = undefined;
 		this.#inFlightFold = undefined;
+		this.#acceptingHead = undefined;
 		this.#lastTurnSystemPromptOverride = undefined;
 		// A compaction of the transcript left behind folds nothing in this one.
 		this.#compactionHeadSeq = Number.NEGATIVE_INFINITY;
@@ -10195,13 +10223,51 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Writes the fold the dispatched request captured to the branch as that request goes out. A fold
 	 * made while it was in flight stays unpersisted until a request sends it. `sent` is the leading run an
 	 * append-only model's request sent for the fold's prompt, and `override` the per-turn override it sent
-	 * in place of that prompt ({@link SessionTools.keepSentSystemPrompt}).
+	 * in place of that prompt ({@link SessionTools.keepSentSystemPrompt}). A request to a model that reads its
+	 * input append-only may carry no fold of its own while the branch holds no record of that model's live head;
+	 * {@link #persistUnrecordedHead} writes it then.
 	 */
 	#persistFoldedHead(sent?: readonly string[], override?: readonly string[]): void {
 		const fold = this.#inFlightFold;
 		if (!fold) return;
 		this.#inFlightFold = undefined;
-		if (this.#unpersistedHead === fold) this.#unpersistedHead = undefined;
+		this.#writeHead(fold, sent, override);
+	}
+
+	/**
+	 * Writes the live head of a model that reads its input append-only, as a main request to it goes out with no
+	 * fold of its own and the branch holds no record of that head ({@link #unrecordedAppendOnlyHead}). `sent` and
+	 * `override` are that request's, as in {@link #persistFoldedHead}.
+	 */
+	#persistUnrecordedHead(sent?: readonly string[], override?: readonly string[]): void {
+		const unrecorded = this.#unrecordedAppendOnlyHead();
+		if (unrecorded) this.#writeHead(unrecorded, sent, override);
+	}
+
+	/**
+	 * The live head of the current model when that model reads its input append-only and the branch holds no record
+	 * of it. Its fold went unwritten while no request that sent it was accepted, and a fold for another model then
+	 * replaced it in {@link #unpersistedHead}; a switch back restores the head without a fold. Without the record a
+	 * restart renders a new head.
+	 */
+	#unrecordedAppendOnlyHead(): HeadFold | undefined {
+		const model = this.model;
+		if (!model || !isAppendOnlyModel(model)) return undefined;
+		const head = this.#tools.committedHead;
+		if (!head || head.modelKey !== wireModelKey(model)) return undefined;
+		const recorded = this.#persistedHeadFor(model);
+		if (recorded?.promptHash === head.promptHash && recorded.toolsHash === head.toolsHash) return undefined;
+		return { ...head, changed: false, cause: "unrecorded" };
+	}
+
+	/**
+	 * Writes a fold's head: `sent` is the leading run the request writing it sent for the fold's prompt, which the
+	 * head then records as built, and `override` the per-turn override that request sent in place of it. A model
+	 * that reads its input append-only has its head written only once the provider accepts the request that sends
+	 * it ({@link #settleAcceptingHead}); until then the fold stays unwritten, so a request that is rejected, or
+	 * whose payload keeps no prefix, leaves it for the next request to write.
+	 */
+	#writeHead(fold: HeadFold, sent?: readonly string[], override?: readonly string[]): void {
 		const data: PersistedHeadData = {
 			version: VERSION,
 			modelKey: fold.modelKey,
@@ -10211,7 +10277,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			parameterHashes: fold.parameterHashes,
 			promptToolNames: fold.promptToolNames,
 		};
+		const model = this.model;
+		if (model && isAppendOnlyModel(model) && fold.modelKey === wireModelKey(model)) {
+			this.#acceptingHead = { fold, data, keepsPrefix: true };
+			return;
+		}
+		if (this.#unpersistedHead === fold) this.#unpersistedHead = undefined;
 		this.sessionManager.appendCustomEntry(COMMITTED_HEAD_CUSTOM_TYPE, data);
+	}
+
+	/**
+	 * A main request's payload, as the hook left it, that keeps no prefix ({@link payloadKeepsHead}): its tools
+	 * carry MCP credentials, or it no longer sends the system prompt. It writes no head.
+	 */
+	#noteAcceptingHeadPayload(model: Model, payload: unknown): void {
+		const pending = this.#acceptingHead;
+		if (!pending || pending.fold.modelKey !== wireModelKey(model)) return;
+		if (!payloadKeepsHead(payload, pending.data.systemPrompt)) pending.keepsPrefix = false;
+	}
+
+	/** Writes the head of the request in flight if the provider `accepted` it and it kept the prefix; else drops it. */
+	#settleAcceptingHead(accepted: boolean): void {
+		const pending = this.#acceptingHead;
+		if (!pending) return;
+		this.#acceptingHead = undefined;
+		if (!accepted || !pending.keepsPrefix) return;
+		if (this.#unpersistedHead === pending.fold) this.#unpersistedHead = undefined;
+		this.sessionManager.appendCustomEntry(COMMITTED_HEAD_CUSTOM_TYPE, pending.data);
 	}
 
 	/** Count of forced head-fold events so far (mode changes, compaction, explicit reloads, extension rewrites). */
@@ -22112,7 +22204,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * On a model that reads its input append-only, a main request sends, after the payload hook, the leading run
 	 * its head was first sent with ({@link SessionTools.keepSentSystemPrompt}); the request that sends a fold
-	 * writes it with the run it sent.
+	 * writes it with the run it sent, and so does a request that writes the live head with no fold of its own
+	 * ({@link #persistUnrecordedHead}).
 	 */
 	#keepSentSystemPrompt(
 		model: Model,
@@ -22120,11 +22213,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): NonNullable<SimpleStreamOptions["onPayload"]> {
 		// Captured now: a cache-warming request reuses this hook after a later request captured another fold.
 		const captured = this.#inFlightFold?.modelKey === wireModelKey(model) ? this.#inFlightFold : undefined;
+		// With no fold of its own, the head this request's dispatch put up for writing, if it had no record.
+		const pending = this.#acceptingHead;
+		const unrecorded = !captured && pending?.fold.cause === "unrecorded" ? pending : undefined;
 		return async (payload, requestModel, signal) => {
 			const replacement = upstreamOnPayload ? await upstreamOnPayload(payload, requestModel, signal) : undefined;
 			const fold = captured && this.#inFlightFold === captured ? captured : undefined;
-			const kept = this.#tools.keepSentSystemPrompt(requestModel ?? model, payload, replacement ?? payload, fold);
+			const live = unrecorded && this.#acceptingHead === unrecorded ? unrecorded.fold : undefined;
+			const kept = this.#tools.keepSentSystemPrompt(
+				requestModel ?? model,
+				payload,
+				replacement ?? payload,
+				fold ?? live,
+			);
 			if (fold) this.#persistFoldedHead(kept.sent, kept.override);
+			else if (live && kept.sent) this.#writeHead(live, kept.sent, kept.override);
 			return kept.payload ?? replacement;
 		};
 	}
@@ -22138,6 +22241,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const replacement = upstreamOnPayload ? await upstreamOnPayload(payload, requestModel, signal) : undefined;
 			const effective = replacement ?? payload;
 			const targetModel = requestModel ?? model;
+			if (role === "main") this.#noteAcceptingHeadPayload(targetModel, effective);
 			if (isGuardedWireApi(targetModel.api) && effective !== null && typeof effective === "object") {
 				this.#prefixEpochGuard.observe({
 					api: targetModel.api,
