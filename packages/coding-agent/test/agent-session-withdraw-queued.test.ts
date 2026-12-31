@@ -18,6 +18,7 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import type {
+	ExtensionAPI,
 	InputEventResult,
 	SendUserInputResult,
 	WithdrawQueuedResult,
@@ -25,8 +26,10 @@ import type {
 import * as memoryBackend from "@oh-my-pi/pi-coding-agent/memory-backend/resolve";
 import type { MemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/types";
 import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { BashRunner } from "@oh-my-pi/pi-coding-agent/session/bash-runner";
 import {
 	cfgCompactionEnabled,
 	cfgCompactionKeepRecentTokens,
@@ -126,6 +129,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 			beforeCompact?: () => Promise<void>;
 			onAgentStart?: (prompt: string) => void | Promise<void>;
 			onSwitch?: () => Promise<void>;
+			onLoad?: (pi: ExtensionAPI) => void;
 			advisorStreamFn?: StreamFn;
 			tools?: AgentTool[];
 			nativeJudge?: boolean;
@@ -162,10 +166,12 @@ describe("AgentSession tagged queue withdrawal", () => {
 		const inputHandlers = options?.inputHandlers ?? [];
 		const onAgentStart = options?.onAgentStart;
 		const onSwitch = options?.onSwitch;
-		if (onInput || beforeCompact || onAgentStart || onSwitch || inputHandlers.length > 0) {
+		const onLoad = options?.onLoad;
+		if (onInput || beforeCompact || onAgentStart || onSwitch || onLoad || inputHandlers.length > 0) {
 			const runtime = new ExtensionRuntime();
 			const extension = await loadExtensionFromFactory(
 				pi => {
+					onLoad?.(pi);
 					if (onInput) {
 						pi.on("input", async event => {
 							await onInput(event.text);
@@ -3367,5 +3373,218 @@ describe("AgentSession tagged queue withdrawal", () => {
 		} finally {
 			queueIdleWake.mockRestore();
 		}
+	});
+
+	it.each([{ joined: false }, { joined: true }])(
+		"C47: a next-turn card is taken as soon as the run of its own turn starts (it joined another card's turn: $joined)",
+		async ({ joined }) => {
+			const streaming = Promise.withResolvers<void>();
+			const finish = Promise.withResolvers<void>();
+			const waiting = Promise.withResolvers<void>();
+			let result: WithdrawQueuedResult | undefined;
+			const { session, manager, mock } = await createSession(
+				[
+					async () => {
+						streaming.resolve();
+						await finish.promise;
+						return { content: ["working"] };
+					},
+				],
+				undefined,
+				false,
+				{
+					onLoad: pi =>
+						pi.registerCommand("take-back", {
+							handler: async (_args, ctx) => {
+								const idle = ctx.waitForIdle();
+								waiting.resolve();
+								await idle;
+								result = ctx.withdrawQueued?.([TAG]);
+							},
+						}),
+				},
+			);
+			const errors: string[] = [];
+			await initializeExtensions(session, {
+				reportSendError: (_action, error) => errors.push(error.message),
+				reportRuntimeError: error => errors.push(error.error),
+			});
+			const flushing = Promise.withResolvers<void>();
+			const flushed = Promise.withResolvers<void>();
+			let flush: { mockRestore(): void } | undefined;
+			const running = session.prompt("first task");
+			let command: Promise<unknown> | undefined;
+			try {
+				await streaming.promise;
+				if (joined) {
+					flush = spyOn(BashRunner.prototype, "flushPending").mockImplementationOnce(async () => {
+						flushing.resolve();
+						await flushed.promise;
+					});
+					await sendCard(session, "nextTurn", OTHER, OTHER_TAG);
+					await withTimeout(flushing.promise, 10_000, "the card's turn did not begin");
+				}
+				await session.sendCustomMessage(
+					{ customType: "bridge-card", content: TARGET, display: true, tag: TAG },
+					{ deliverAs: "nextTurn", triggerTurn: !joined },
+				);
+				const parked = nextIdleWait(session);
+				flushed.resolve();
+				await parked;
+				// The command waits for the same run as the card's turn and after it, so it goes on right behind the claim.
+				command = session.prompt("/take-back");
+				await withTimeout(waiting.promise, 10_000, "the command did not wait for the active run");
+				finish.resolve();
+				await Promise.all([running, command]);
+				await settle(session);
+				const requests = cardCounts(mock, 1)[0];
+				expect({ requests, withdrawn: result?.withdrawn.map(({ tag }) => tag) }).toEqual({
+					requests: 1,
+					withdrawn: [],
+				});
+				expect(result).toEqual({ withdrawn: [], taken: [TAG] });
+				expect(mock.calls).toHaveLength(2);
+				expect(cardRows(manager)).toContainEqual({ text: TARGET, tag: TAG });
+				expect(errors).toEqual([]);
+			} finally {
+				flushed.resolve();
+				flush?.mockRestore();
+				finish.resolve();
+				await Promise.all([running, command]);
+			}
+		},
+	);
+
+	it.each([
+		{ deliverAs: "nextTurn", refusal: "another run has the agent", withdrawn: true },
+		{ deliverAs: "nextTurn", refusal: "another run has the agent", withdrawn: false },
+		{ deliverAs: "nextTurn", refusal: "the run cannot start", withdrawn: true },
+		{ deliverAs: "nextTurn", refusal: "the run cannot start", withdrawn: false },
+		{ deliverAs: "steer", refusal: "another run has the agent", withdrawn: true },
+		{ deliverAs: "aside", refusal: "another run has the agent", withdrawn: true },
+	] as const)(
+		"C48: a $deliverAs card waits again once the agent refused its run because $refusal (withdrawn then: $withdrawn)",
+		async ({ deliverAs, refusal, withdrawn }) => {
+			const streaming = Promise.withResolvers<void>();
+			const finish = Promise.withResolvers<void>();
+			const otherStreaming = Promise.withResolvers<void>();
+			const finishOther = Promise.withResolvers<void>();
+			const held =
+				(reached: PromiseWithResolvers<void>, release: PromiseWithResolvers<void>): MockHandler =>
+				async () => {
+					reached.resolve();
+					await release.promise;
+					return { content: ["working"] };
+				};
+			const busy = refusal === "another run has the agent";
+			const ownTurn = deliverAs !== "nextTurn";
+			const { session, manager, mock } = await createSession([
+				...(ownTurn ? [] : [held(streaming, finish)]),
+				...(busy ? [held(otherStreaming, finishOther)] : []),
+			]);
+			const refused = Promise.withResolvers<WithdrawQueuedResult | undefined>();
+			/** Asks for the card back from the moment of the refusal on, until an answer no longer calls it taken. */
+			const watchClaims = () => {
+				const { prompt } = session.agent;
+				return spyOn(session.agent, "prompt").mockImplementation((...args) => {
+					const free = !session.agent.state.isStreaming;
+					const run: Promise<void> = busy
+						? Reflect.apply(prompt, session.agent, args)
+						: Promise.reject(new Error("the run cannot start"));
+					// The agent takes the card, so no refusal follows: let the values below fail, not the wait.
+					if (busy && free && JSON.stringify(args[0]).includes(TARGET)) {
+						refused.resolve(withdrawn ? withdraw(session, [TAG]) : undefined);
+					}
+					void run.catch(async () => {
+						let result = withdrawn ? withdraw(session, [TAG]) : undefined;
+						// Bounded, because microtasks alone would keep the other run from ending.
+						for (let turn = 0; result && result.taken.length > 0 && turn < 100; turn++) {
+							await Promise.resolve();
+							result = withdraw(session, [TAG]);
+						}
+						refused.resolve(result);
+					});
+					return run;
+				});
+			};
+			const setup = ownTurn ? holdTurnSetup() : undefined;
+			const running = ownTurn ? undefined : session.prompt("first task");
+			let claims: { mockRestore(): void } | undefined;
+			let sending: Promise<unknown> | undefined;
+			let other: Promise<unknown> | undefined;
+			try {
+				if (setup) {
+					sending = sendCard(session, deliverAs, TARGET, TAG, "user");
+					await setup.reached;
+					other = session.agent.prompt("another task");
+					await otherStreaming.promise;
+					claims = watchClaims();
+					setup.release();
+				} else {
+					await streaming.promise;
+					const parked = nextIdleWait(session);
+					sending = sendCard(session, deliverAs, TARGET, TAG);
+					await parked;
+					claims = watchClaims();
+					if (busy) {
+						// The last step before the claim that a test can reach: the other run starts there.
+						const breakdown = session.getContextBreakdown.bind(session);
+						spyOn(session, "getContextBreakdown").mockImplementation(options => {
+							if (options?.pendingMessages) other ??= session.agent.prompt("another task");
+							return breakdown(options);
+						});
+					}
+					finish.resolve();
+				}
+				const result = await withTimeout(refused.promise, 10_000, "the agent did not refuse the card's run");
+				claims.mockRestore();
+				finishOther.resolve();
+				await Promise.all([running, sending, other]);
+				await settle(session);
+				if (!busy) await session.prompt("one more prompt");
+				const back = withdrawnCard(ownTurn ? "aside" : "nextTurn");
+				expect(result).toEqual(withdrawn ? back : undefined);
+				expect(cardRows(manager)).toEqual(withdrawn ? [] : [{ text: TARGET, tag: TAG }]);
+				expect(mock.calls).toHaveLength(ownTurn ? 1 : busy && !withdrawn ? 3 : 2);
+				expect(cardCounts(mock, -1)).toEqual([withdrawn ? 0 : 1, 0, 0]);
+			} finally {
+				claims?.mockRestore();
+				setup?.release();
+				setup?.restore();
+				finish.resolve();
+				finishOther.resolve();
+				await Promise.all([running, sending, other]);
+			}
+		},
+	);
+
+	it("C49: a listener that hears of one card held by a session switch takes back the card that the switch sends next", async () => {
+		let result: WithdrawQueuedResult | undefined;
+		const { session, manager, mock, temp } = await createSession([], undefined, true, {
+			onSwitch: async () => {
+				await session.sendCustomMessage({
+					customType: "bridge-card",
+					content: OTHER,
+					display: true,
+					tag: OTHER_TAG,
+				});
+				await sendCard(session, "steer", TARGET, TAG);
+			},
+		});
+		const target = SessionManager.create(temp.path(), temp.join("sessions"));
+		target.appendMessage({ role: "user", content: "target", timestamp: Date.now() });
+		await target.ensureOnDisk();
+		const targetFile = target.getSessionFile()!;
+		await target.close();
+		await session.prompt("earlier task");
+		session.subscribe(event => {
+			if (event.type !== "message_start" || event.message.role !== "custom") return;
+			if (event.message.content === OTHER) result = withdraw(session, [TAG]);
+		});
+		expect(await session.switchSession(targetFile)).toBe(true);
+		await settle(session);
+		expect(cardRows(manager)).toEqual([{ text: OTHER, tag: OTHER_TAG }]);
+		expect(mock.calls).toHaveLength(1);
+		expect(result).toEqual(withdrawnCard("aside"));
 	});
 });
