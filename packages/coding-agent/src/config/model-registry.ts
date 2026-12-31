@@ -762,11 +762,34 @@ interface FullCatalog extends Array<Model<Api>> {
 	[kAvailability]?: { known: readonly string[]; providers: Map<string, boolean> };
 }
 
+/** Whether `models` still holds exactly `members`, in order: nobody mutated a shared {@link ModelRegistry.getAvailable} array. */
+function sameModels(models: readonly Model<Api>[], members: readonly Model<Api>[]): boolean {
+	if (models.length !== members.length) return false;
+	for (let i = 0; i < models.length; i++) if (models[i] !== members[i]) return false;
+	return true;
+}
+
+/** One {@link ModelRegistry.getAvailable} answer and the values it was computed from. */
+interface AvailableMemo {
+	generation: number;
+	key: string;
+	validUntil: number;
+	models: Model<Api>[];
+	members: readonly Model<Api>[];
+}
+
 /**
  * Model registry - loads and manages models, resolves API keys via AuthStorage.
  */
 export class ModelRegistry {
-	#models: FullCatalog = [];
+	#catalog: FullCatalog = [];
+	get #models(): FullCatalog {
+		return this.#catalog;
+	}
+	set #models(models: FullCatalog) {
+		this.#catalog = models;
+		this.#catalogChanged();
+	}
 	#unprojectedModels: Model<Api>[] = [];
 	/**
 	 * Full-snapshot input to `#projectBaseModels`: resolved built-in, cached, and
@@ -795,7 +818,14 @@ export class ModelRegistry {
 	#catalogMetricRows: Model<Api>[] = [];
 	#catalogMetricRowKeys = new Set<string>();
 	#internedStaticModels: Map<string, Model<Api>> = new Map();
-	#knownProviderNames?: readonly string[];
+	#knownProviders?: readonly string[];
+	get #knownProviderNames(): readonly string[] | undefined {
+		return this.#knownProviders;
+	}
+	set #knownProviderNames(providers: readonly string[] | undefined) {
+		this.#knownProviders = providers;
+		if (providers === undefined) this.#catalogChanged();
+	}
 	// Keep the last lazy scope, not every possible combination of available providers.
 	#staticProjection?: {
 		providers: Set<string> | undefined;
@@ -807,6 +837,18 @@ export class ModelRegistry {
 	};
 	#providerLookupSnapshots: Map<string, Model<Api>[]> = new Map();
 	#fullKindSnapshots = new WeakMap<Model<Api>[], Partial<Record<ModelKind, Model<Api>[]>>>();
+	/**
+	 * Advances whenever an input of the catalog or of {@link getAvailable}'s roster filter changes: a catalog
+	 * published or dropped, a provider's rows invalidated, a cache or discovery landing, a static load and a
+	 * runtime registration change ({@link catalogGeneration}).
+	 */
+	#catalogGeneration = 0;
+	/** {@link getAvailable}'s last answer per kind; emptied when {@link #catalogGeneration} advances. */
+	#availableMemo = new Map<ModelKind | "all", AvailableMemo>();
+	/** Replaced whenever {@link getAvailable} computes again or {@link #catalogGeneration} advances ({@link availableRevision}). */
+	#availableRevision: object = {};
+	/** The providers whose availability decides {@link getAvailable}'s rows, for one generation and catalog form. */
+	#availabilityProviders?: { generation: number; full: boolean; providers: readonly string[] };
 	#customProviderApiKeys: Map<string, string> = new Map();
 	// Every command-backed (`!cmd`) config value a provider carries — apiKey plus
 	// provider/model-override header values — keyed by provider. The 401 auth
@@ -1335,15 +1377,19 @@ export class ModelRegistry {
 		switch (change.kind) {
 			case "register":
 				this.#registerProvider(change.name, change.config, change.sourceId);
+				this.#catalogChanged();
 				return;
 			case "unregister":
 				this.#unregisterProvider(change.name);
+				this.#catalogChanged();
 				return;
 			case "clearSources":
 				this.#clearSourceRegistrations(change.sourceIds);
+				this.#catalogChanged();
 				return;
 			case "syncSources":
 				this.#syncExtensionSources(change.activeSourceIds);
+				this.#catalogChanged();
 				return;
 			case "reload":
 				this.#reloadStaticModels({ force: true });
@@ -1378,6 +1424,7 @@ export class ModelRegistry {
 			apply();
 		} finally {
 			this.#mirrorChangeDepth--;
+			this.#catalogChanged();
 		}
 		if (outermost) this.#recordMirrorChange(change);
 	}
@@ -2354,6 +2401,7 @@ export class ModelRegistry {
 		this.#loadDetectedEndpointTypes();
 		this.#lastStaticLoadMtime = this.#modelsConfigFile.getMtimeMs();
 		this.#syncLiteLLMUsage();
+		this.#catalogChanged();
 	}
 
 	/**
@@ -2385,6 +2433,12 @@ export class ModelRegistry {
 			if (!disabled.has(provider)) providers.set(provider, litellmUsageProvider);
 		}
 		this.authStorage.usage.replaceConfiguredProviders(providers);
+	}
+
+	#catalogChanged(): void {
+		this.#catalogGeneration++;
+		this.#availableMemo.clear();
+		this.#availableRevision = {};
 	}
 
 	/** Discard the composed catalog and its lookup memos; the next reader recomposes from the loaded inputs. */
@@ -6189,8 +6243,9 @@ export class ModelRegistry {
 	 * per provider instead of once per model, which matters when filtering the
 	 * full bundled catalog (thousands of models, ~50 providers).
 	 */
-	#createProviderAvailabilityCheck(): (provider: string) => boolean {
-		const disabledProviders = getDisabledProviderIdsFromSettings(this.#settings);
+	#createProviderAvailabilityCheck(
+		disabledProviders: ReadonlySet<string> = getDisabledProviderIdsFromSettings(this.#settings),
+	): (provider: string) => boolean {
 		const byProvider = new Map<string, boolean>();
 		return provider => {
 			let available = byProvider.get(provider);
@@ -6463,8 +6518,15 @@ export class ModelRegistry {
 	 * pass `"all"` when the caller is intentionally selecting across kinds.
 	 */
 	getAvailableForProviders(providers: ReadonlySet<string>, kind: ModelKind | "all" = "chat"): Model<Api>[] {
+		return this.#availableForProviders(providers, kind, this.#createProviderAvailabilityCheck());
+	}
+
+	#availableForProviders(
+		providers: ReadonlySet<string>,
+		kind: ModelKind | "all",
+		isProviderAvailable: (provider: string) => boolean,
+	): Model<Api>[] {
 		const requested = new Set([...providers].map(provider => provider.trim().toLowerCase()).filter(Boolean));
-		const isProviderAvailable = this.#createProviderAvailabilityCheck();
 		const full = this.#fullSnapshotForRead();
 		if (full) {
 			// Both provider checks once per provider, not per model.
@@ -6501,13 +6563,99 @@ export class ModelRegistry {
 	}
 
 	/**
+	 * The providers whose availability decides {@link getAvailable}'s rows: with the full catalog composed, each
+	 * provider of its rows that the known providers name; before, the known providers.
+	 */
+	#availabilityProviderList(full: boolean): readonly string[] {
+		const cached = this.#availabilityProviders;
+		if (cached?.generation === this.#catalogGeneration && cached.full === full) return cached.providers;
+		const known = this.#knownStaticProviders();
+		const requested = new Set(known.map(provider => provider.trim().toLowerCase()).filter(Boolean));
+		const listed = full ? new Set(this.#models.map(model => model.provider)) : known;
+		const providers = [...listed].filter(provider => requested.has(provider.toLowerCase()));
+		this.#availabilityProviders = { generation: this.#catalogGeneration, full, providers };
+		return providers;
+	}
+
+	/**
+	 * Advances whenever an input of the catalog or of {@link getAvailable}'s roster filter changes: a catalog
+	 * published or dropped, a provider's rows invalidated, a cache or discovery landing, a static load and a
+	 * runtime registration change. A reader that keeps what it derived from the catalog keys on it.
+	 */
+	get catalogGeneration(): number {
+		return this.#catalogGeneration;
+	}
+
+	/**
+	 * An object the registry replaces whenever {@link getAvailable} computes its rows again, for any kind, and
+	 * whenever the {@link catalogGeneration} advances. A reader that keeps what it derived from the available models
+	 * keeps it on this object, held weakly, and reads it after {@link getAvailable}: the kept value is then dropped
+	 * with the object once the answer can differ, though the reader asks for nothing more.
+	 */
+	get availableRevision(): object {
+		return this.#availableRevision;
+	}
+
+	/**
 	 * Get available models of one catalog kind.
 	 * This is a fast auth check that doesn't refresh OAuth tokens. The default
 	 * is chat-only; pass `"all"` to include authenticated and keyless runners.
+	 *
+	 * The same array comes back while every value it is computed from stays the same: the
+	 * {@link catalogGeneration}, the registry's disabled providers, each listed provider's availability, and, before
+	 * the full catalog is composed, the static policy inputs, the selector rules, the collapsed-variant aliases,
+	 * whether the Vertex address environment is set, and the next dated price change. A read does not compose the
+	 * full catalog. A lazy read that lands the cached rows of the providers it lists moves the generation itself, so
+	 * it reads once more (at most three times) and keeps that answer. Before the full catalog is composed, a
+	 * whole-catalog model modifier that can run makes each call compose its rows again. Treat the result as
+	 * read-only: a mutated array is detected and computed again, but other holders of it see the change.
 	 */
 	getAvailable(kind: ModelKind | "all" = "chat"): Model<Api>[] {
 		if (this.#mirrorFullSnapshotPending) this.#ensureFullSnapshot();
-		return this.getAvailableForProviders(new Set(this.#knownStaticProviders()), kind);
+		for (let attempt = 1; ; attempt++) {
+			const generation = this.#catalogGeneration;
+			const full = this.#hasFullSnapshot;
+			const disabled = getDisabledProviderIdsFromSettings(this.#settings);
+			const isProviderAvailable = this.#createProviderAvailabilityCheck(disabled);
+			let signature = `${[...disabled].sort().join("\n")}\0`;
+			for (const provider of this.#availabilityProviderList(full)) {
+				signature += isProviderAvailable(provider) ? "1" : "0";
+			}
+			const known = new Set(this.#knownStaticProviders());
+			if (!full && this.#modelModifierCanApply()) {
+				this.#availableMemo.clear();
+				this.#availableRevision = {};
+				return this.#availableForProviders(known, kind, isProviderAvailable);
+			}
+			const key = full
+				? signature
+				: [
+						signature,
+						this.#staticPolicyKey(),
+						cascadeRulesRevision(),
+						collapsedVariantAliasRevision(),
+						vertexUrlTemplateValues() ? 1 : 0,
+					].join("\0");
+			const memo = this.#availableMemo.get(kind);
+			if (
+				memo?.generation === generation &&
+				memo.key === key &&
+				Date.now() < memo.validUntil &&
+				sameModels(memo.models, memo.members)
+			) {
+				return memo.models;
+			}
+			const models = this.#availableForProviders(known, kind, isProviderAvailable);
+			this.#availableRevision = {};
+			if (this.#catalogGeneration === generation) {
+				const validUntil = full
+					? Number.POSITIVE_INFINITY
+					: (this.#staticProjection?.validUntil ?? Number.POSITIVE_INFINITY);
+				this.#availableMemo.set(kind, { generation, key, validUntil, models, members: models.slice() });
+				return models;
+			}
+			if (attempt === 3) return models;
+		}
 	}
 
 	/**
