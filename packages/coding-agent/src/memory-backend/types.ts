@@ -7,6 +7,7 @@
  */
 
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { SendPolicy } from "@oh-my-pi/pi-ai/utils/send-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 import type { HindsightSessionStateApi } from "../hindsight/state";
@@ -193,13 +194,16 @@ export interface MemoryBackend {
 	 * list (which becomes part of the summarization prompt). Return `undefined`
 	 * to inject nothing — the local backend takes this branch because its
 	 * summary is already part of the system prompt. `signal` aborts when the
-	 * compaction pass is cancelled or superseded.
+	 * compaction pass is cancelled or superseded. Under a remote compaction
+	 * attempt's `policy`, each request the recall sends answers to it, and a
+	 * request the policy cannot reach is not sent.
 	 */
 	preCompactionContext?(
 		messages: AgentMessage[],
 		settings: Settings,
 		session?: AgentSession,
 		signal?: AbortSignal,
+		policy?: SendPolicy,
 	): Promise<string | undefined>;
 
 	/**

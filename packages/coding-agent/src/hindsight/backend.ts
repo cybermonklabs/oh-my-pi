@@ -8,6 +8,7 @@
  */
 
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { SendPolicy } from "@oh-my-pi/pi-ai/utils/send-policy";
 import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import type { MemoryBackend, MemoryBackendStartOptions, MemoryPromptPreparation } from "../memory-backend/types";
@@ -145,6 +146,7 @@ export const hindsightBackend: MemoryBackend = {
 		settings: Settings,
 		session?: AgentSession,
 		signal?: AbortSignal,
+		policy?: SendPolicy,
 	): Promise<string | undefined> {
 		const config = loadHindsightConfig(settings);
 		if (!isHindsightConfigured(config)) return undefined;
@@ -153,7 +155,7 @@ export const hindsightBackend: MemoryBackend = {
 		if (!state) return undefined;
 
 		const flat = flattenMessagesForRecall(messages);
-		return await state.recallForCompaction(flat, signal);
+		return await state.recallForCompaction(flat, signal, policy);
 	},
 
 	async applySettings(session: AgentSession): Promise<void> {

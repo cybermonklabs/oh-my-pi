@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
+import type { SendPolicy } from "@oh-my-pi/pi-ai/utils/send-policy";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	createHindsightClient,
@@ -16,7 +17,7 @@ import {
 import { HINDSIGHT_NOTICE_SOURCE, HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { logger, TempDir } from "@oh-my-pi/pi-utils";
+import { FetchRefusedError, logger, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 
 const config = {
@@ -812,5 +813,103 @@ describe("Hindsight automatic recall after a failure", () => {
 
 		expect((await promptAt(primary.state, T0 + 1_000))?.context).toBeUndefined();
 		expect(client.calls).toBe(1);
+	});
+});
+
+describe("a remote compaction's memory recall under its send policy", () => {
+	const messages = [{ role: "user" as const, content: "where is the deploy host?" }];
+
+	/** A loopback Hindsight server that answers each recall with one memory; `hits.recalls` counts the recalls. */
+	function recallServer() {
+		const hits = { recalls: 0 };
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(request) {
+				if (!new URL(request.url).pathname.endsWith("/memories/recall")) return Response.json({});
+				hits.recalls++;
+				return Response.json({ results: [{ id: "m1", text: "the deploy host is alpha-7" }] });
+			},
+		});
+		servers.push(server);
+		return { hits, client: new HindsightApi({ baseUrl: server.url.origin }) };
+	}
+
+	/** A send policy whose admission counts its asks, and refuses each while `refuses`. */
+	function sendPolicy(refuses: boolean) {
+		const asks = { admit: 0 };
+		const policy: SendPolicy = {
+			admit: () => {
+				asks.admit++;
+				if (refuses) throw new FetchRefusedError("a route that cannot read the compaction joined");
+			},
+			admitCredential: () => {},
+			refuse: error => {
+				throw error;
+			},
+			refusal: () => undefined,
+		};
+		return { asks, policy };
+	}
+
+	it("a refused recall sends nothing; the refusal reaches the compaction as it is, with no recall-failure notice", async () => {
+		const { hits, client } = recallServer();
+		const { state, notices } = start(newSessionManager(), client);
+		const { asks, policy } = sendPolicy(true);
+		const outcome = await state.recallForCompaction(messages, undefined, policy).then(
+			() => "recalled",
+			(error: unknown) => error,
+		);
+		expect({ refused: outcome instanceof FetchRefusedError, recalls: hits.recalls, ...asks, notices }).toEqual({
+			refused: true,
+			recalls: 0,
+			admit: 1,
+			notices: [],
+		});
+	});
+
+	it("control: an admitted recall is sent once, and its memory reaches the compaction", async () => {
+		const { hits, client } = recallServer();
+		const { state, notices } = start(newSessionManager(), client);
+		const { asks, policy } = sendPolicy(false);
+		const context = await state.recallForCompaction(messages, undefined, policy);
+		expect(context).toContain("the deploy host is alpha-7");
+		expect({ recalls: hits.recalls, ...asks, notices }).toEqual({ recalls: 1, admit: 1, notices: [] });
+	});
+
+	/** A client whose requests go out from another thread (not a {@link HindsightApi}): each call answers at once. */
+	function otherThreadClient() {
+		const recall = vi.fn(async (): Promise<RecallResponse> => ({
+			results: [{ id: "m1", text: "the deploy host is alpha-7" }],
+		}));
+		const client = new Proxy({ recall } as Record<string, unknown>, {
+			get: (target, key) => (typeof key === "string" && key in target ? target[key] : async () => ({})),
+		}) as unknown as HindsightClientApi;
+		return { recall, client };
+	}
+
+	it("a client on another thread, which the policy cannot reach, is not asked: the recall is skipped with a notice", async () => {
+		const { recall, client } = otherThreadClient();
+		const { state, notices } = start(newSessionManager(), client);
+		const { asks, policy } = sendPolicy(false);
+		expect(await state.recallForCompaction(messages, undefined, policy)).toBeUndefined();
+		expect({ calls: recall.mock.calls.length, ...asks, notices }).toEqual({
+			calls: 0,
+			admit: 0,
+			notices: [
+				{
+					level: "warning",
+					message: "Memory recall skipped for the remote compaction: its request goes out from another thread.",
+					source: HINDSIGHT_NOTICE_SOURCE,
+				},
+			],
+		});
+	});
+
+	it("control: with no send policy, a client on another thread recalls for the compaction", async () => {
+		const { recall, client } = otherThreadClient();
+		const { state, notices } = start(newSessionManager(), client);
+		expect(await state.recallForCompaction(messages)).toContain("the deploy host is alpha-7");
+		expect({ calls: recall.mock.calls.length, notices }).toEqual({ calls: 1, notices: [] });
 	});
 });

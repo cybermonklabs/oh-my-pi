@@ -103,7 +103,8 @@ import { withResolvedHeaders } from "./utils/model-headers";
 import { withResponseCredential } from "./utils/provider-response";
 import { withThinkingLoopGuard } from "./utils/thinking-loop";
 import { withDefusedToolMarkup } from "./utils/tool-markup-defuse";
-import { bindHeldDispatchSlot, withTransportFetch } from "./utils/transport-fetch";
+import { type SendPolicy, UnownedTransportError } from "./utils/send-policy";
+import { bindHeldDispatchSlot, credentialFetch, fetchOwnedBy, withTransportFetch } from "./utils/transport-fetch";
 
 function isGoogleVertexAuthenticatedModel(model: Model<Api>): boolean {
 	return (
@@ -492,8 +493,10 @@ function dispatchAfterHold(held: Promise<void>, start: () => AssistantMessageEve
 
 function createVertexAuthenticatedFetch(options: StreamOptions | undefined): FetchImpl {
 	const baseFetch = options?.fetch ?? fetch;
+	// The token lookup carries no history: it skips the checks and wire observers of the inference request.
+	const tokenFetch = credentialFetch(baseFetch);
 	const vertexFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-		const token = await getVertexAccessToken({ signal: options?.signal, fetch: baseFetch });
+		const token = await getVertexAccessToken({ signal: options?.signal, fetch: tokenFetch });
 		const headers = new Headers(init?.headers);
 		headers.set("Authorization", `Bearer ${token}`);
 		const rewritten = resolveVertexRequest(input);
@@ -611,16 +614,17 @@ function streamUnguarded<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
 	options: OptionsForApi<TApi> | undefined,
+	policy?: SendPolicy,
 ): AssistantMessageEventStream {
 	if (model.resolveHeaders) {
 		return withResolvedModelHeaders(model, options?.signal, resolvedModel =>
-			streamUnguarded(resolvedModel, context, options),
+			streamUnguarded(resolvedModel, context, options, policy),
 		);
 	}
 	// Cursor's tool calls and results travel through exec handlers, outside the request: there
 	// is no wire copy to defuse or reply to restore.
-	if (model.api === "cursor-agent") return streamWire(model, context, options);
-	return withDefusedToolMarkup(model, context, wire => streamWire(model, wire, options));
+	if (model.api === "cursor-agent") return streamWire(model, context, options, policy);
+	return withDefusedToolMarkup(model, context, wire => streamWire(model, wire, options, policy));
 }
 
 /** {@link streamUnguarded} once the request is in its wire form: markup defused, headers resolved. */
@@ -628,10 +632,11 @@ function streamWire<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
 	options: OptionsForApi<TApi> | undefined,
+	policy?: SendPolicy,
 ): AssistantMessageEventStream {
 	if (!model.requiresGlyphTokenization) {
 		return withProviderInFlightLimit(model, context, options, limited =>
-			streamDispatch(model, context, options, limited),
+			streamDispatch(model, context, options, limited, policy),
 		);
 	}
 	const codec = applyGlyphCodec(context);
@@ -640,7 +645,7 @@ function streamWire<TApi extends Api>(
 		execHandlers === undefined ? options : { ...options, execHandlers: codec.wrapCursorExecHandlers(execHandlers) };
 	return codec.wrap(
 		withProviderInFlightLimit(model, codec.context, wireOptions, limited =>
-			streamDispatch(model, codec.context, wireOptions, limited),
+			streamDispatch(model, codec.context, wireOptions, limited, policy),
 		),
 	);
 }
@@ -652,23 +657,35 @@ function prepareProviderRequest(model: Model<Api>, options: StreamOptions): Prep
 	return definition?.prepareRequest?.(requestModel, options) ?? { model: requestModel, options };
 }
 
+/**
+ * Refuses, under a send policy, a route whose transport the dispatcher does not own: a provider hook or an extension's
+ * api (what it sends is out of view), or a provider's own transport. It is asked at each dispatch point, on the route
+ * the dispatcher actually took, after every await before it (auth resolution, resolved headers) and before the
+ * request's context is handed over.
+ */
+function refuseUnownedRoute(policy: SendPolicy | undefined, what: string): void {
+	if (policy) policy.refuse(new UnownedTransportError(what));
+}
+
 function streamDispatch<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
 	options: OptionsForApi<TApi> | undefined,
 	limited: boolean,
+	policy?: SendPolicy,
 ): AssistantMessageEventStream {
 	// A provider turned off in its auth rules is never called, even with a key passed in directly.
 	assertProviderEnabled(model.provider);
 	const requestOptions = withSupportedSamplingParams(
 		model,
-		withTransportFetch(model, (options || {}) as StreamOptions),
+		withTransportFetch(model, (options || {}) as StreamOptions, policy),
 	) as OptionsForApi<TApi>;
 	assertExplicitOpenAIResponsesPromptCacheSupport(model, requestOptions);
 
 	// A provider hook owns every request to the provider, ahead of api-level dispatch.
 	const hooks = getProviderHooks(model.provider);
 	if (hooks?.stream) {
+		refuseUnownedRoute(policy, `the provider hook of ${model.provider}`);
 		const { model: hookModel, options: prepared } = prepareProviderRequest(model, requestOptions as StreamOptions);
 		const { onSend, ...hookOptions } = prepared;
 		// What the hook does with the request is out of view, so handing it over is its send.
@@ -683,6 +700,7 @@ function streamDispatch<TApi extends Api>(
 	// Check custom API registry first (extension-provided APIs like "vertex-claude-api")
 	const customApiProvider = getCustomApi(model.api);
 	if (customApiProvider) {
+		refuseUnownedRoute(policy, `the extension api ${model.api}`);
 		return customApiProvider.stream(model, context, { ...requestOptions, waitForTerminalDrain: limited });
 	}
 
@@ -691,14 +709,20 @@ function streamDispatch<TApi extends Api>(
 		if (!apiKey) {
 			throw new AIError.MissingApiKeyError(model.provider);
 		}
-		return streamGitLabDuo(model, context, {
-			...(requestOptions as SimpleStreamOptions),
-			apiKey,
-			waitForTerminalDrain: limited,
-		});
+		return streamGitLabDuo(
+			model,
+			context,
+			{
+				...(requestOptions as SimpleStreamOptions),
+				apiKey,
+				waitForTerminalDrain: limited,
+			},
+			policy,
+		);
 	}
 
 	if (model.api === "gitlab-duo-agent") {
+		refuseUnownedRoute(policy, "the GitLab Duo workflow socket");
 		const apiKey = (requestOptions as StreamOptions | undefined)?.apiKey || getEnvApiKey(model.provider);
 		if (!apiKey) {
 			throw new AIError.MissingApiKeyError(model.provider);
@@ -739,6 +763,7 @@ function streamDispatch<TApi extends Api>(
 			providerModel as Model<"openai-responses">,
 			context,
 			providerOptions as OptionsForApi<"openai-responses">,
+			policy,
 		);
 	}
 	switch (api) {
@@ -763,6 +788,7 @@ function streamDispatch<TApi extends Api>(
 				providerModel as Model<"openai-responses">,
 				context,
 				providerOptions as OptionsForApi<"openai-responses">,
+				policy,
 			);
 
 		case "azure-openai-responses":
@@ -777,6 +803,7 @@ function streamDispatch<TApi extends Api>(
 				providerModel as Model<"openai-codex-responses">,
 				context,
 				providerOptions as OptionsForApi<"openai-codex-responses">,
+				policy,
 			);
 
 		case "google-generative-ai":
@@ -796,12 +823,14 @@ function streamDispatch<TApi extends Api>(
 			return streamKiro(providerModel as Model<"kiro-api">, context, providerOptions as KiroOptions);
 
 		case "cursor-agent":
+			refuseUnownedRoute(policy, "Cursor's own transport");
 			return streamCursor(providerModel as Model<"cursor-agent">, context, providerOptions as CursorOptions);
 
 		case "devin-agent":
 			return streamDevin(providerModel as Model<"devin-agent">, context, providerOptions as DevinOptions);
 
 		case "antigravity-acp":
+			refuseUnownedRoute(policy, "the Antigravity CLI");
 			return streamAntigravityCli(
 				providerModel as Model<"antigravity-acp">,
 				context,
@@ -975,17 +1004,46 @@ export function streamSimple<TApi extends Api>(
 	);
 }
 
-/** One {@link streamSimple} request, inside the loop guard that wraps it. */
+/**
+ * {@link streamSimple} for a guarded request: one that `policy` owns ({@link SendPolicy}), such as a remote compaction
+ * attempt's side request. The policy is its own argument, never a field of `options`, and it reaches each request
+ * function below as an argument too. Each send goes through an owned primitive that asks the policy as its last step:
+ * the request's fetch is built here with the policy, so a fetch in `options` that was not is refused (the caller's own
+ * transport, which the check cannot reach once it awaits). A provider that would choose its own socket sends over HTTP
+ * or the delta tunnel instead. A provider hook, an extension's api and a provider's own transport are refused at the
+ * dispatch point the request reaches, before its context is handed over. Every refusal is an
+ * {@link UnownedTransportError} or the policy's own {@link SendRefusedError}, which no retry or fallback catches.
+ */
+export function streamSimpleWithPolicy<TApi extends Api>(
+	policy: SendPolicy,
+	model: Model<TApi>,
+	context: Context,
+	options?: SimpleStreamOptions,
+): AssistantMessageEventStream {
+	if (options?.fetch && !fetchOwnedBy(options.fetch, policy)) {
+		policy.refuse(new UnownedTransportError("a caller-supplied fetch"));
+	}
+	model = withOpenAIVendorBaseUrl(model);
+	return (
+		heldModelCall(model, options) ??
+		withThinkingLoopGuard(model, context, withInferenceSessionId(options), (ctx, opts) =>
+			streamSimpleAttempt(model, ctx, opts, policy),
+		)
+	);
+}
+
+/** One {@link streamSimple} request, inside the loop guard that wraps it; `policy` is a guarded request's. */
 function streamSimpleAttempt<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
 	options: SimpleStreamOptions,
+	policy?: SendPolicy,
 ): AssistantMessageEventStream {
 	// Requests without an effort keep unknown thinking controls off the wire.
 	const effortRequested = options.reasoning !== undefined && !options.disableReasoning && !options.forceReasoningOff;
 	if (!effortRequested) model = withoutUnverifiedThinking(model);
 	if (!model.requiresGlyphTokenization) {
-		return streamSimpleRequest(model, context, options);
+		return streamSimpleRequest(model, context, options, policy);
 	}
 	const codec = applyGlyphCodec(context);
 	const execHandlers = options.cursorExecHandlers ?? options.execHandlers;
@@ -998,7 +1056,7 @@ function streamSimpleAttempt<TApi extends Api>(
 					execHandlers: wrappedExecHandlers,
 					cursorExecHandlers: wrappedExecHandlers,
 				};
-	return codec.wrap(streamSimpleRequest(model, codec.context, wireOptions));
+	return codec.wrap(streamSimpleRequest(model, codec.context, wireOptions, policy));
 }
 
 /**
@@ -1025,10 +1083,11 @@ function streamSimpleRequest<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
 	options?: SimpleStreamOptions,
+	policy?: SendPolicy,
 ): AssistantMessageEventStream {
 	let requestOptions = withSupportedSamplingParams(
 		model,
-		withTransportFetch(model, (options || {}) as SimpleStreamOptions),
+		withTransportFetch(model, (options || {}) as SimpleStreamOptions, policy),
 	);
 
 	// Every resolve carries the tier the request will ask for, so the credential is chosen for it.
@@ -1067,7 +1126,7 @@ function streamSimpleRequest<TApi extends Api>(
 					oauthIdentity: credential?.oauthIdentity,
 					...(withheldTier ? { serviceTier: undefined } : {}),
 				};
-				const inner = streamSimpleRequest(model, context, attemptOptions);
+				const inner = streamSimpleRequest(model, context, attemptOptions, policy);
 				for await (const event of inner) {
 					if (credentialId !== undefined) {
 						if ("partial" in event) event.partial.credentialId = credentialId;
@@ -1198,7 +1257,7 @@ function streamSimpleRequest<TApi extends Api>(
 
 	if (model.resolveHeaders) {
 		return withResolvedModelHeaders(model, requestOptions.signal, resolvedModel =>
-			streamSimpleRequest(resolvedModel, context, requestOptions),
+			streamSimpleRequest(resolvedModel, context, requestOptions, policy),
 		);
 	}
 
@@ -1214,24 +1273,35 @@ function streamSimpleRequest<TApi extends Api>(
 			if (model.api !== "openai-codex-responses") standardEffort(requestOptions.reasoning);
 		}
 	}
-	return withProbedThinking(model, context, requestOptions, streamSimpleDispatch);
+	if (!policy) return withProbedThinking(model, context, requestOptions, streamSimpleDispatch);
+	// A thinking probe of a guarded request is an ordinary request of its own: no history, no policy.
+	return withProbedThinking(
+		model,
+		context,
+		requestOptions,
+		(guardedModel, guardedContext, guardedOptions) =>
+			streamSimpleDispatch(guardedModel, guardedContext, guardedOptions, policy),
+		{ run: streamSimpleDispatch, fetch: credentialFetch(requestOptions.fetch) },
+	);
 }
 
 function streamSimpleDispatch<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
 	requestOptions: SimpleStreamOptions,
+	policy?: SendPolicy,
 ): AssistantMessageEventStream {
 	// Cursor's tool calls and results travel outside the request (see `streamUnguarded`).
-	if (model.api === "cursor-agent") return streamSimpleRoute(model, context, requestOptions);
+	if (model.api === "cursor-agent") return streamSimpleRoute(model, context, requestOptions, policy);
 	// Some routes below heal reasoning without passing through `streamUnguarded`.
-	return withDefusedToolMarkup(model, context, wire => streamSimpleRoute(model, wire, requestOptions));
+	return withDefusedToolMarkup(model, context, wire => streamSimpleRoute(model, wire, requestOptions, policy));
 }
 
 function streamSimpleRoute<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
 	requestOptions: SimpleStreamOptions,
+	policy?: SendPolicy,
 ): AssistantMessageEventStream {
 	// Pi-native transport short-circuits the per-provider dispatch entirely:
 	// the gateway resolves provider + credential server-side, so we don't
@@ -1272,6 +1342,7 @@ function streamSimpleRoute<TApi extends Api>(
 
 	// A hooked provider keeps its api's option mapping; stream() then hands the request to the hook.
 	if (getProviderHooks(model.provider)?.stream) {
+		refuseUnownedRoute(policy, `the provider hook of ${model.provider}`);
 		const providerModel = getProviderDefinition(model.provider)?.prepareModel?.(model) ?? model;
 		const apiKey = typeof requestOptions.apiKey === "string" ? requestOptions.apiKey : getEnvApiKey(model.provider);
 		return streamUnguarded(providerModel, context, mapOptionsForApi(providerModel, requestOptions, apiKey));
@@ -1280,6 +1351,7 @@ function streamSimpleRoute<TApi extends Api>(
 	// Check custom API registry (extension-provided APIs)
 	const customApiProvider = getCustomApi(model.api);
 	if (customApiProvider) {
+		refuseUnownedRoute(policy, `the extension api ${model.api}`);
 		return withProviderInFlightLimit(model, context, requestOptions, limited =>
 			customApiProvider.streamSimple(model, context, { ...requestOptions, waitForTerminalDrain: limited }),
 		);
@@ -1288,18 +1360,18 @@ function streamSimpleRoute<TApi extends Api>(
 	// Vertex AI uses Application Default Credentials, not API keys
 	if (model.api === "google-vertex") {
 		const providerOptions = mapOptionsForApi(model, requestOptions, undefined);
-		return streamUnguarded(model, context, providerOptions);
+		return streamUnguarded(model, context, providerOptions, policy);
 	} else if (model.api === "bedrock-converse-stream") {
 		// Bedrock doesn't have any API keys instead it sources credentials from standard AWS env variables or from given AWS profile.
 		const providerOptions = mapOptionsForApi(model, requestOptions, undefined);
-		return streamUnguarded(model, context, providerOptions);
+		return streamUnguarded(model, context, providerOptions, policy);
 	} else if (getProviderDefinition(model.provider)?.allowsMissingApiKey) {
 		const providerOptions = mapOptionsForApi(
 			model,
 			requestOptions,
 			typeof requestOptions.apiKey === "string" ? requestOptions.apiKey : getEnvApiKey(model.provider),
 		);
-		return streamUnguarded(model, context, providerOptions);
+		return streamUnguarded(model, context, providerOptions, policy);
 	}
 
 	// The resolver form is handled by the wrapper above; only a static string
@@ -1313,16 +1385,22 @@ function streamSimpleRoute<TApi extends Api>(
 	// GitLab Duo - wraps Anthropic/OpenAI behind GitLab AI Gateway direct access tokens
 	if (model.provider === "gitlab-duo") {
 		return withProviderInFlightLimit(model, context, requestOptions, limited =>
-			streamGitLabDuo(model, context, {
-				...requestOptions,
-				apiKey,
-				waitForTerminalDrain: limited,
-			}),
+			streamGitLabDuo(
+				model,
+				context,
+				{
+					...requestOptions,
+					apiKey,
+					waitForTerminalDrain: limited,
+				},
+				policy,
+			),
 		);
 	}
 
 	// GitLab Duo Workflow - IDE workflow protocol + WebSocket action bridge
 	if (model.api === "gitlab-duo-agent") {
+		refuseUnownedRoute(policy, "the GitLab Duo workflow socket");
 		// Does not route through withProviderInFlightLimit, so heal explicitly.
 		const held = requestOptions.beforeDispatch?.();
 		const start = () =>
@@ -1371,7 +1449,7 @@ function streamSimpleRoute<TApi extends Api>(
 	}
 	const providerModel = getProviderDefinition(model.provider)?.prepareModel?.(model) ?? model;
 	const providerOptions = mapOptionsForApi(providerModel, requestOptions, apiKey);
-	return streamUnguarded(providerModel, context, providerOptions);
+	return streamUnguarded(providerModel, context, providerOptions, policy);
 }
 
 export async function completeSimple<TApi extends Api>(
@@ -1761,6 +1839,7 @@ function mapOptionsForApi<TApi extends Api>(
 		headers: options?.headers,
 		initiatorOverride: options?.initiatorOverride,
 		maxRetryDelayMs: options?.maxRetryDelayMs,
+		providerRetryWait: options?.providerRetryWait,
 		retryRateLimits: options?.retryRateLimits,
 		metadata: options?.metadata,
 		taskBudget: options?.taskBudget,

@@ -1,5 +1,6 @@
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import type { FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
+import type { SendPolicy } from "@oh-my-pi/pi-ai/utils/send-policy";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 
 export interface BedrockCompactionRequest {
@@ -17,6 +18,11 @@ export interface BedrockCompactionRequest {
  * `bedrock-mantle` provider's hook fills in `{region}` and picks bearer or
  * SigV4 auth; without it compaction targets an unresolved host.
  *
+ * `policy`, a guarded compaction attempt's send policy, is the transport fetch's
+ * last step before each request goes out, so the body read, the credential lookup
+ * and the signing come before it. The signer's credential requests carry no
+ * history and ask only its pause check (`credentialFetch`).
+ *
  * Only Bedrock requests come through here; other providers' compaction
  * requests keep their own transport.
  */
@@ -25,8 +31,9 @@ export async function prepareBedrockCompactionRequest(
 	apiKey: string,
 	fetch: FetchImpl | undefined,
 	signal: AbortSignal | undefined,
+	policy?: SendPolicy,
 ): Promise<BedrockCompactionRequest> {
-	const baseFetch = transportFetch(model, fetch);
+	const baseFetch = transportFetch(model, fetch, undefined, undefined, undefined, undefined, policy);
 	const provider = getProviderDefinition(model.provider);
 	const providerModel = provider?.prepareModel?.(model) ?? model;
 	const prepared = provider?.prepareRequest?.(providerModel, { apiKey, fetch: baseFetch, signal }) ?? {

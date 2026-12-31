@@ -103,6 +103,7 @@ import {
 	SERVICE_TIER_UNAVAILABLE_FEATURE,
 	serviceTierFamily,
 	streamSimple,
+	streamSimpleWithPolicy,
 	validateToolCall,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -110,6 +111,7 @@ import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
 import { providerManagesServerContext } from "@oh-my-pi/pi-ai/provider-session-state";
 import { clearAnthropicFastModeFallback } from "@oh-my-pi/pi-ai/providers/anthropic-state";
 import { noteClaudeCacheActivity } from "@oh-my-pi/pi-ai/providers/anthropic-cache-keepalive";
+import { UnownedTransportError } from "@oh-my-pi/pi-ai/utils/send-policy";
 import { resetOpenAICodexHistoryAfterCompaction } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
 import { isAppendOnlyModel } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
@@ -758,6 +760,7 @@ import type { IdleCompactionTrigger } from "./compaction/labels";
 import {
 	COMPACTION_CHECK_NONE,
 	createCodexCompactionContext as createMaintenanceCodexCompactionContext,
+	type GuardedStreamFn,
 	SessionMaintenance,
 	type SessionMaintenanceHost,
 	type SessionShakeOptions,
@@ -2500,6 +2503,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#onSseEvent: SimpleStreamOptions["onSseEvent"] | undefined;
 	readonly #persistentThinking?: PersistentThinking;
 	#sideStreamFn: StreamFn;
+	/** {@link #sideStreamFn} under a send policy (`SessionMaintenanceHost.guardedSideStreamFn`). */
+	#guardedSideStreamFn: GuardedStreamFn;
 	/** Fresh tool slates for side turns that may read (`EphemeralTurnOptions.readTools`); shared with advisors. */
 	readonly #sideTools: AdvisorToolFactory | undefined;
 	readonly #sideTernTool: AgentSessionConfig["sideTernTool"];
@@ -4359,6 +4364,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}),
 			);
 		};
+		// A side stream a caller supplied cannot take a send policy: its transport is out of view.
+		const guardedSideStreamFn: GuardedStreamFn =
+			config.guardedSideStreamFn ??
+			(config.sideStreamFn
+				? policy => policy.refuse(new UnownedTransportError("a caller-supplied side stream"))
+				: streamSimpleWithPolicy);
+		this.#guardedSideStreamFn = (policy, model, context, options) => {
+			const lifetime = options?.signal ? AbortSignal.any([options.signal, disposed.signal]) : disposed.signal;
+			return runInModelCallScope(this.#modelCallScope, () =>
+				guardedSideStreamFn(policy, model, context, {
+					...options,
+					beforeDispatch: agentPauseGate.dispatchHold(lifetime, options?.beforeDispatch),
+				}),
+			);
+		};
 		this.#sideTools = config.sideTools;
 		this.#sideTernTool = config.sideTernTool;
 		this.#sideToolContext = config.sideGetToolContext;
@@ -5014,6 +5034,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			modelRegistry: this.#modelRegistry,
 			extensionRunner: this.#extensionRunner,
 			sideStreamFn: this.#sideStreamFn,
+			guardedSideStreamFn: this.#guardedSideStreamFn,
 			providerSessionState: this.#providerSessionState,
 			preferWebsockets: model => resolveWebsocketPreference(this.settings, model),
 			model: () => this.model,
@@ -5083,8 +5104,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			convertToLlmForSideRequest: (messages, reader, options) =>
 				this.#providerBoundary.convertToLlmForSideRequest(messages, reader, options),
 			imageDescriptionModel: reader => this.#providerBoundary.imageDescriptionModel(reader),
-			prepareImageDescriptions: (messages, model, signal) =>
-				this.#providerBoundary.prepareImageDescriptions(messages, model, signal),
+			prepareImageDescriptions: (messages, model, signal, guard) =>
+				this.#providerBoundary.prepareImageDescriptions(messages, model, signal, guard),
 			buildLiveProviderContext: async (summarized, retained, signal, model) => {
 				// compact() rebuilds the previous summary message; send the live
 				// agent's own one. Conversion caches key on message identity, so a

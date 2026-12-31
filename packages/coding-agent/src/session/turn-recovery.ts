@@ -3435,37 +3435,21 @@ export class TurnRecovery {
 		return candidates;
 	}
 
-	/** The last {@link routeReaders} list, and the inputs of the walk that built it. */
-	#keptRouteReaders: { key: string; catalog: readonly Model[]; models: readonly Model[] } | undefined;
-
 	/**
-	 * The models of {@link routeCandidates} for `requested`, kept between calls: compaction asks on every read of its
-	 * settings. The list is built again when an input of the walk changes: the requested model or its thinking level,
-	 * the settings (fallback chains, `retry.modelFallback`, offline mode, disabled providers), the catalog, the stored
-	 * logins, a spent quota, the pinned role, a disabled fallback, or the role the session's model was chosen as. The
-	 * session's dispatch policy ({@link TurnRecoveryHost.assertDispatchModel}) is asked only when the list is built.
+	 * The models of {@link routeCandidates} for `requested`, walked again at every call, as deployed 0f5a4af0 walked
+	 * them at every read; the remote-compaction check asks when it selects a compaction method. The list's inputs come
+	 * from many layers: the settings (fallback chains, role assignments, provider order, offline mode, disabled
+	 * providers), the role the session's model was chosen as, the pinned role, a spent quota, offline the serving
+	 * model's provider, the model usage order, the catalog and an endpoint's roster, the registry's own policy and
+	 * registrations, configured auth (runtime keys, alias environment keys, pauses), the live dispatch policy and the
+	 * process-wide selector rules. A list kept between calls and keyed on those inputs missed some of them in four
+	 * review rounds, and each miss can let a compaction through that a route of the list cannot read.
 	 */
 	routeReaders(requested: Model): readonly Model[] {
 		// With no chain to walk and no Fireworks Standard model to add, the requested model is the only route.
 		const fireworksFast = requested.provider === "fireworks" && isFireworksFastModelId(requested.id);
 		if (!fireworksFast && !this.#walksFallbackChains()) return [requested];
-		const { settings, modelRegistry: registry } = this.#host;
-		const catalog = registry.getAll("all");
-		const key = JSON.stringify([
-			formatModelStringWithRouting(requested),
-			this.#host.requestedThinkingLevel() ?? null,
-			settings.revision,
-			registry.authStorage.credentials.generation,
-			this.#spentQuotaProvider !== undefined,
-			this.#pinnedRole ?? null,
-			this.#host.modelFallbackDisabled?.() === true,
-			this.#ownRole() ?? null,
-		]);
-		const kept = this.#keptRouteReaders;
-		if (kept?.key === key && kept.catalog === catalog) return kept.models;
-		const models = this.routeCandidates(requested).map(candidate => candidate.model);
-		this.#keptRouteReaders = { key, catalog, models };
-		return models;
+		return this.routeCandidates(requested).map(candidate => candidate.model);
 	}
 
 	/** Whether {@link routeCandidates} walks the fallback chains: `retry.modelFallback` on, fallback not disabled, a chain set. */
