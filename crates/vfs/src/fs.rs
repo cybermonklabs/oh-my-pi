@@ -831,6 +831,18 @@ mod quiet {
 		ready == 1 && fd.revents & libc::POLLHUP != 0
 	}
 
+	/// Whether `end` is known to be no FIFO's end; false when `fstat` fails.
+	fn is_other_file(end: RawFd) -> bool {
+		let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+		// SAFETY: fstat fills `st` for our own open descriptor.
+		if unsafe { libc::fstat(end, st.as_mut_ptr()) } != 0 {
+			return false;
+		}
+		// SAFETY: fstat succeeded, so it filled `st`.
+		let st = unsafe { st.assume_init() };
+		st.st_mode & libc::S_IFMT != libc::S_IFIFO
+	}
+
 	/// Makes `end` blocking, as a blocking open leaves it; false when it
 	/// cannot.
 	fn made_blocking(end: RawFd) -> bool {
@@ -875,6 +887,16 @@ mod quiet {
 			drop(end);
 			return native_open(scope, path, options);
 		};
+		if is_other_file(fd) {
+			// Another file took the FIFO's name: a blocking open of it would
+			// not have waited either, so this open is the open, and nothing
+			// opens it again (a second `O_TRUNC` would truncate it again).
+			return if made_blocking(fd) {
+				Ok(end)
+			} else {
+				Err(io::Error::last_os_error())
+			};
+		}
 		let scratch = wake.write.as_raw_fd();
 		let mut gap = QUIET_FIRST;
 		match seen(fd, scratch) {
