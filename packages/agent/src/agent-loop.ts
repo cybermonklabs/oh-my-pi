@@ -66,6 +66,9 @@ import {
 	finishExecuteToolSpan,
 	finishInvokeAgentSpan,
 	fireOnRunEnd,
+	NEWEST_INPUT_ROLE_ATTR,
+	type NewestInputRole,
+	newestInputRole,
 	OmpGenAIAttr,
 	recordSkippedTool,
 	resolveTelemetry,
@@ -1937,6 +1940,8 @@ interface PreparedProviderCall {
 	context: Context;
 	promptToolWireTools: Context["tools"];
 	ownedDialect: Dialect | undefined;
+	/** Kind of the newest input message before conversion, for the chat span's `omp.input.newest_role`. */
+	newestRole?: NewestInputRole;
 	/** Steering source offered to the provider for this call. */
 	liveSteering?: LiveSteeringChannel;
 }
@@ -2060,7 +2065,7 @@ async function prepareProviderCall(
 		if (llmContext.tools) config.sentToolDefinitions.record(llmContext.tools);
 		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext);
 	}
-	return { model, context: llmContext, promptToolWireTools, ownedDialect };
+	return { model, context: llmContext, promptToolWireTools, ownedDialect, newestRole: newestInputRole(messages) };
 }
 
 /**
@@ -2158,6 +2163,7 @@ async function streamAssistantResponse(
 			messages: llmContext.messages,
 		},
 	});
+	if (chatSpan && providerCall.newestRole) chatSpan.setAttribute(NEWEST_INPUT_ROLE_ATTR, providerCall.newestRole);
 
 	// Wrap the user-supplied onResponse so we always observe response headers
 	// for telemetry (`ChatUsageEvent.headers`, gateway auto-detection) without

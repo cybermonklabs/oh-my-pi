@@ -1862,6 +1862,8 @@ export async function instrumentedCompleteSimple<TApi extends Api>(
 	});
 	if (chatSpan) {
 		if (oneshotKind) chatSpan.setAttribute(OmpGenAIAttr.OneshotKind, oneshotKind);
+		const newestRole = newestInputRole(ctx.messages);
+		if (newestRole) chatSpan.setAttribute(NEWEST_INPUT_ROLE_ATTR, newestRole);
 		if (span.attributes) chatSpan.setAttributes(span.attributes);
 	}
 
@@ -2246,5 +2248,35 @@ function safeJson(value: unknown): string {
 		return JSON.stringify(value);
 	} catch {
 		return String(value);
+	}
+}
+
+/** Span attribute on each chat span: the kind of the newest message of the call's input. It holds no content. */
+export const NEWEST_INPUT_ROLE_ATTR = "omp.input.newest_role";
+
+export type NewestInputRole = "tool_result" | "user" | "inbound" | "compaction" | "assistant" | "other";
+
+/**
+ * The kind of the last message of a chat call's input: a tool result, a person's message, a message
+ * another agent sent in (`attribution: "agent"`), a compaction summary, an assistant message, or
+ * any other message. Activity classifiers read it to tell a reply to a tool from a reply to a person
+ * without the message text.
+ */
+export function newestInputRole(
+	messages: readonly { readonly role: string; readonly attribution?: string }[],
+): NewestInputRole | undefined {
+	const last = messages.at(-1);
+	if (!last) return undefined;
+	switch (last.role) {
+		case "toolResult":
+			return "tool_result";
+		case "user":
+			return last.attribution === "agent" ? "inbound" : "user";
+		case "compactionSummary":
+			return "compaction";
+		case "assistant":
+			return "assistant";
+		default:
+			return "other";
 	}
 }

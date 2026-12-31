@@ -16,6 +16,8 @@ import {
 	detectGatewayFromHeaders,
 	GenAIAttr,
 	GenAIOperation,
+	instrumentedCompleteSimple,
+	NEWEST_INPUT_ROLE_ATTR,
 	OpenAIAttr,
 	OmpGenAIAttr,
 	recordHandoff,
@@ -32,6 +34,7 @@ import type {
 	StreamFn,
 } from "@oh-my-pi/pi-agent-core/types";
 import type { Message } from "@oh-my-pi/pi-ai";
+import type { Api, AssistantMessage, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream, type EventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { context, SpanStatusCode, trace } from "@opentelemetry/api";
@@ -1188,5 +1191,137 @@ describe("ChatUsageEvent.headers and omp.gen_ai.gateway.* span attributes", () =
 		expect(events[0]?.headers?.["cf-aig-cache-status"]).toBe("HIT");
 		expect(events[0]?.headers?.["cf-aig-cache-key"]).toBe("secret-key");
 		expect(events[0]?.headers?.["x-custom-secret"]).toBe("nope");
+	});
+});
+
+// `omp.input.newest_role` lets an activity classifier tell a reply to a tool result from a reply to
+// a person or to another agent without any message text. A wrong or missing value turns a session's
+// tool-driven work into waiting (or the reverse) in the classifier that reads it.
+describe("omp.input.newest_role on chat spans", () => {
+	const ROLE_ONLY_CONVERTER = (messages: AgentMessage[]): Message[] =>
+		messages.map(() => ({ role: "user", content: "x", timestamp: 0 }) as Message);
+
+	async function newestRoleAfter(appended: AgentMessage): Promise<unknown> {
+		const mock = createMockModel({ ...MOCK_IDENT, responses: [{ content: ["ok"], stopReason: "stop" }] });
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm: ROLE_ONLY_CONVERTER,
+			transformContext: async messages => [...messages, appended],
+			telemetry: {},
+		};
+		const ctx: AgentContext = { systemPrompt: [], messages: [], tools: [] };
+		await runAndDrain(agentLoop([createUserMessage("hi")], ctx, config, undefined, mock.stream));
+		const chat = findSpan(exporter.getFinishedSpans(), "chat mock-model");
+		expect(chat).toBeDefined();
+		return chat?.attributes[NEWEST_INPUT_ROLE_ATTR];
+	}
+
+	it("names a person's prompt user and another agent's message inbound", async () => {
+		const mock = createMockModel({ ...MOCK_IDENT, responses: [{ content: ["ok"] }, { content: ["ok"] }] });
+		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter, telemetry: {} };
+		await runAndDrain(
+			agentLoop(
+				[createUserMessage("hi")],
+				{ systemPrompt: [], messages: [], tools: [] },
+				config,
+				undefined,
+				mock.stream,
+			),
+		);
+		expect(findSpan(exporter.getFinishedSpans(), "chat mock-model")?.attributes[NEWEST_INPUT_ROLE_ATTR]).toBe("user");
+		exporter.reset();
+		const inbound = { ...createUserMessage("from a peer"), attribution: "agent" } as AgentMessage;
+		await runAndDrain(
+			agentLoop([inbound], { systemPrompt: [], messages: [], tools: [] }, config, undefined, mock.stream),
+		);
+		expect(findSpan(exporter.getFinishedSpans(), "chat mock-model")?.attributes[NEWEST_INPUT_ROLE_ATTR]).toBe(
+			"inbound",
+		);
+	});
+
+	it("names the call after a tool runs tool_result", async () => {
+		const mock = createMockModel({
+			...MOCK_IDENT,
+			responses: [
+				{ content: [{ type: "toolCall", id: "tc-1", name: "alpha", arguments: { value: "x" } }] },
+				{ content: ["done"] },
+			],
+		});
+		const alphaSchema = type({ value: type("string") });
+		const alphaTool: AgentTool<typeof alphaSchema> = {
+			name: "alpha",
+			label: "Alpha",
+			description: "echoes input",
+			parameters: alphaSchema,
+			execute: async () => ({ content: [{ type: "text", text: "alpha-result" }], details: {} }),
+		};
+		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter, telemetry: {} };
+		const ctx: AgentContext = { systemPrompt: [], messages: [], tools: [alphaTool] };
+		await runAndDrain(agentLoop([createUserMessage("hi")], ctx, config, undefined, mock.stream));
+		// The in-memory exporter receives each chat span when it ends, so the order is the calls' order.
+		const roles = spansByName(exporter.getFinishedSpans(), "chat mock-model").map(
+			span => span.attributes[NEWEST_INPUT_ROLE_ATTR],
+		);
+		expect(roles).toEqual(["user", "tool_result"]);
+	});
+
+	it("reads the newest message after transformContext, before conversion", async () => {
+		const summary = {
+			role: "compactionSummary",
+			summary: "s",
+			tokensBefore: 1,
+			timestamp: 0,
+		} as unknown as AgentMessage;
+		expect(await newestRoleAfter(summary)).toBe("compaction");
+		exporter.reset();
+		const assistant = { role: "assistant", content: [], timestamp: 0 } as unknown as AgentMessage;
+		expect(await newestRoleAfter(assistant)).toBe("assistant");
+		exporter.reset();
+		const custom = {
+			role: "custom",
+			customType: "note",
+			content: "n",
+			display: false,
+			timestamp: 0,
+		} as unknown as AgentMessage;
+		expect(await newestRoleAfter(custom)).toBe("other");
+	});
+
+	it("sets the role on oneshot chat spans from the request messages", async () => {
+		const model = {
+			id: "oneshot-model",
+			provider: "anthropic",
+			api: "anthropic-messages",
+			baseUrl: "https://example.invalid",
+		} as unknown as Model<Api>;
+		const telemetry = resolveTelemetry({}, "conv-oneshot");
+		const reply = {
+			role: "assistant",
+			content: [],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "oneshot-model",
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: 0,
+		} as unknown as AssistantMessage;
+		const ctx = {
+			systemPrompt: "s",
+			messages: [{ role: "toolResult", toolCallId: "t", toolName: "x", content: [], isError: false, timestamp: 0 }],
+		} as unknown as Context;
+		await instrumentedCompleteSimple(model, ctx, {} as SimpleStreamOptions, {
+			telemetry,
+			oneshotKind: "test_newest_role",
+			completeImpl: () => Promise.resolve(reply),
+		});
+		const chat = findSpan(exporter.getFinishedSpans(), "chat oneshot-model");
+		expect(chat?.attributes[OmpGenAIAttr.OneshotKind]).toBe("test_newest_role");
+		expect(chat?.attributes[NEWEST_INPUT_ROLE_ATTR]).toBe("tool_result");
 	});
 });

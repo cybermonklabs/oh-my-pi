@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Chat spans carry `omp.input.newest_role`, the kind of the newest input message (`tool_result`, `user`, `inbound`, `compaction`, `assistant` or `other`), with no message content
+
 ## [18.18.2] - 2026-11-08
 
 ### Added
