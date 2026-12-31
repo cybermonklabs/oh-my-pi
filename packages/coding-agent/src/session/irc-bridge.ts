@@ -251,12 +251,9 @@ export class IrcBridge {
 		return removed;
 	}
 
-	/** Takes matching records out of the wakes held for the idle delivery window. What they leave waits as asides, for
-	 *  the caller to resume: the turn can have been the removed record's. */
+	/** Takes matching records out of the wakes held for the idle delivery window. */
 	withdrawIdleWakes(matches: (record: AgentMessage) => boolean): AgentMessage[] {
-		const removed = takeQueuedGroups(this.#idleWakes, matches);
-		if (removed.length > 0) this.queueAside(this.drainIdleWakes());
-		return removed;
+		return takeQueuedGroups(this.#idleWakes, matches);
 	}
 
 	/** Delivers an IRC message into the recipient session without awaiting any wake turn. */

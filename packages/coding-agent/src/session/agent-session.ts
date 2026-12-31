@@ -2577,7 +2577,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** The conversation that is being left takes no more records; see {@link recordIdle}. */
 	#idleRecordsHeld = false;
 	#resetIdleRecords: HeldIdleRecord[] = [];
-	#resetIrcRecords: Array<ResetWindowEntry & { records: AgentMessage[]; judgeAgain?: boolean }> = [];
+	#resetIrcRecords: Array<ResetWindowEntry & { records: AgentMessage[] }> = [];
 	#resetHeldSends: HeldSend[] = [];
 	/** The prompts in preparation, and what each gives back if no run of its own starts. */
 	#resetPromptReturns: Array<ResetWindowEntry & { giveBack: (sameTranscript: boolean) => void }> = [];
@@ -3366,7 +3366,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#discardIrcRecords(records, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
 					return;
 				}
-				if (this.#holdResetIrc(records, unasked)) {
+				if (this.#holdResetIrc(records)) {
 					releaseOpeners?.();
 					return;
 				}
@@ -10545,13 +10545,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		record.paint?.();
 	}
 
-	/** `judgeAgain` when a withdrawal took the record that asked for the turn: the others get one only by themselves. */
-	#holdResetIrc(records: readonly AgentMessage[], judgeAgain = false): boolean {
+	#holdResetIrc(records: readonly AgentMessage[]): boolean {
 		if (this.#resetWindowDepth === 0) return false;
 		if (records.length > 0) {
 			// A pooled peer's wake waits on the pool owner, not on the transcript a transition replaces.
 			if (this.#workPoolYieldItems.length > 0) this.#irc.queueDeferredWake([...records]);
-			else this.#resetIrcRecords.push({ generation: this.#sessionGeneration, records: [...records], judgeAgain });
+			else this.#resetIrcRecords.push({ generation: this.#sessionGeneration, records: [...records] });
 		}
 		return true;
 	}
@@ -10749,14 +10748,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#endNextTurnTake(take);
 		}
 		const records: AgentMessage[] = [];
-		const judgedAgain: AgentMessage[] = [];
 		for (const wake of wakes) {
-			if (this.#generationNow(wake.generation) !== generation) {
-				this.#discardIrcRecords(wake.records, new Error(RECORDS_LEFT_WITH_SESSION));
-			} else (wake.judgeAgain ? judgedAgain : records).push(...wake.records);
+			if (this.#generationNow(wake.generation) === generation) records.push(...wake.records);
+			else this.#discardIrcRecords(wake.records, new Error(RECORDS_LEFT_WITH_SESSION));
 		}
-		if (records.length > 0 || judgedAgain.length > 0) {
-			const asides = judgedAgain;
+		if (records.length > 0) {
+			const asides: AgentMessage[] = [];
 			const deferredWakes: AgentMessage[] = [];
 			const idleWakes: AgentMessage[] = [];
 			if (this.#queueDrainPauseDepth > 0) asides.push(...records);
@@ -18099,9 +18096,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			discard.push(...records);
 		};
 		for (const held of this.#resetIrcRecords) {
-			const removed = takeQueuedGroups(held.records, matches);
-			if (removed.length > 0) held.judgeAgain = true;
-			withdrawAsides(removed);
+			withdrawAsides(takeQueuedGroups(held.records, matches));
 		}
 		withdrawAsides(this.#takeResetHeldMessages(matches));
 		for (const records of this.#parkedIrcWakes) {
@@ -18157,7 +18152,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (const setup of nextTurn.setups) setup.abort();
 		// A withdrawn input leaves no effect: release what it staged.
 		for (const entry of withdrawn) if (entry.message) this.#dropTaggedInputEffects([entry.message]);
-		// What the withdrawn record left may ask for no turn itself, so it is judged again.
+		// The withdrawn record can be the one that asked for the wake: the resume judges the others again.
 		if (wokenAsides.length > 0) this.#resumeStrandedIrcAsides();
 		return { withdrawn, taken: [...taken] };
 	}
