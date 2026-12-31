@@ -458,7 +458,7 @@ export declare class FdStream {
  */
 export declare class FileLock {
   /** Try to acquire `path` without blocking. */
-  static tryAcquire(path: string): FileLock
+  static tryAcquire(path: string, options?: FileLockOptions | undefined | null): FileLock
   /**
    * Whether any handle, in any process including this one, holds `path`.
    *
@@ -470,7 +470,11 @@ export declare class FileLock {
   static isHeld(path: string): boolean
   /** Whether this handle owns the requested lock. */
   get acquired(): boolean
-  /** Release this handle's ownership without affecting a successor. */
+  /**
+   * Release this handle's ownership without affecting a successor. A
+   * `removeOnRelease` lock whose file could not be removed is released
+   * still, and then throws an error that names the file and the errno.
+   */
   release(): void
 }
 
@@ -3321,6 +3325,21 @@ export interface FileChangePrivacy {
   workRoots: Array<string>
   /** Always private, including descendants. Overrides a work root. */
   privatePaths: Array<string>
+}
+
+/** How a [`FileLock`] taken by `tryAcquire()` ends. */
+export interface FileLockOptions {
+  /**
+   * Remove the lock file as the lock is let go, while it is still held, so a
+   * released lock leaves no file (Unix; a Windows lock has no file). A
+   * release that cannot remove the file lets go of the lock still, leaves
+   * the file, which reads as not held, and then throws an error naming the
+   * file and the errno. A lock that ends with its process leaves its file,
+   * and the next holder removes it. Use it only for a path that no older
+   * build locks: an older build can keep a lock on the removed file while
+   * the next holder locks the new file at that path.
+   */
+  removeOnRelease?: boolean
 }
 
 /** Resolved filesystem entry kind for glob filters and match metadata. */

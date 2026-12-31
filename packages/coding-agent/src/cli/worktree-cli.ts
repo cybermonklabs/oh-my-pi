@@ -27,7 +27,10 @@ export interface ListWorktreesOptions {
 export interface ClearWorktreesOptions {
 	/** Remove all managed entries, including live Git and ovnfs worktrees. */
 	all: boolean;
-	/** Print what would be removed without touching the filesystem. */
+	/**
+	 * Print what would be removed without touching the filesystem: each entry goes through the lease, owner and
+	 * uncommitted-change checks its removal makes, and one they would keep is listed as kept, with why.
+	 */
 	dryRun: boolean;
 	json: boolean;
 }
@@ -132,24 +135,65 @@ export async function listWorktrees(options: ListWorktreesOptions): Promise<void
 export async function clearWorktrees(options: ClearWorktreesOptions): Promise<{ removed: number; failed: number }> {
 	const entries = await managedWorktrees();
 	const targets = options.all ? entries : entries.filter(entry => entry.orphanReason !== undefined);
+	// Kept because this process cannot tell whether the process their marker names runs.
+	const unjudged = entries.filter(entry => entry.keptReason !== undefined && !targets.includes(entry));
+	const livenessUnknown = unjudged.map(entry => ({ path: entry.path, reason: entry.keptReason }));
+	const printUnjudged = () => {
+		for (const entry of unjudged) {
+			console.log(`${chalk.cyan("kept   ")}  ${entry.path}`);
+			console.log(`          ${chalk.dim(entry.keptReason)}`);
+		}
+	};
 
 	if (targets.length === 0) {
 		if (options.json) {
-			console.log(JSON.stringify({ removed: 0, kept: entries.length }));
+			console.log(
+				JSON.stringify({ removed: 0, kept: entries.length, ...(unjudged.length > 0 ? { livenessUnknown } : {}) }),
+			);
 		} else {
+			printUnjudged();
 			console.log(chalk.dim(options.all ? "No worktrees to remove." : "No orphaned worktrees to remove."));
 		}
 		return { removed: 0, failed: 0 };
 	}
 
 	if (options.dryRun) {
+		const wouldRemove: string[] = [];
+		const wouldKeep: { path: string; reason: string }[] = [];
+		for (const target of targets) {
+			// A check that cannot run keeps the entry, as it makes the removal fail.
+			const reason = await target
+				.refusalNow?.()
+				.catch((err: unknown) => `it cannot be checked: ${err instanceof Error ? err.message : String(err)}`);
+			if (reason === undefined) wouldRemove.push(target.path);
+			else wouldKeep.push({ path: target.path, reason });
+		}
 		if (options.json) {
-			console.log(JSON.stringify({ wouldRemove: targets.map(t => t.path) }, null, 2));
+			console.log(
+				JSON.stringify(
+					{
+						wouldRemove,
+						...(wouldKeep.length > 0 ? { wouldKeep } : {}),
+						...(unjudged.length > 0 ? { livenessUnknown } : {}),
+					},
+					null,
+					2,
+				),
+			);
 		} else {
-			for (const target of targets) {
-				console.log(`${chalk.yellow("would remove")}  ${target.path}`);
+			for (const target of wouldRemove) {
+				console.log(`${chalk.yellow("would remove")}  ${target}`);
 			}
-			console.log(chalk.dim(`\n${targets.length} dir${targets.length === 1 ? "" : "s"} would be removed.`));
+			for (const kept of wouldKeep) {
+				console.log(`${chalk.cyan("would keep  ")}  ${kept.path}`);
+				console.log(`          ${chalk.dim(kept.reason)}`);
+			}
+			printUnjudged();
+			console.log(
+				chalk.dim(
+					`\n${wouldRemove.length} dir${wouldRemove.length === 1 ? "" : "s"} would be removed${wouldKeep.length > 0 ? ` · ${wouldKeep.length} kept` : ""}.`,
+				),
+			);
 		}
 		return { removed: 0, failed: 0 };
 	}
@@ -168,7 +212,13 @@ export async function clearWorktrees(options: ClearWorktreesOptions): Promise<{ 
 	const failed = results.length - succeeded;
 
 	if (options.json) {
-		console.log(JSON.stringify({ removed: succeeded, failed, results }, null, 2));
+		console.log(
+			JSON.stringify(
+				{ removed: succeeded, failed, results, ...(unjudged.length > 0 ? { livenessUnknown } : {}) },
+				null,
+				2,
+			),
+		);
 		return { removed: succeeded, failed };
 	}
 
@@ -180,6 +230,7 @@ export async function clearWorktrees(options: ClearWorktreesOptions): Promise<{ 
 			if (result.error) console.log(`          ${chalk.dim(result.error)}`);
 		}
 	}
+	printUnjudged();
 	console.log(chalk.dim(`\n${succeeded} removed${failed > 0 ? ` · ${chalk.red(`${failed} failed`)}` : ""}`));
 	return { removed: succeeded, failed };
 }
@@ -200,5 +251,6 @@ function formatEntryDetail(entry: ManagedWorktree): string {
 		parts.push("unrecognized contents");
 	}
 	if (entry.orphanReason) parts.push(entry.orphanReason);
+	if (entry.keptReason) parts.push(entry.keptReason);
 	return parts.join(" — ");
 }

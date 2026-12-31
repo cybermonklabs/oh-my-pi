@@ -35,7 +35,7 @@ import { trackLateCleanup } from "../utils/late-cleanup";
 import { withRepoLock } from "../utils/repo-lock";
 import type { ExecutorOptions } from "./executor";
 import { runSubprocess } from "./executor";
-import { needsNativeTeardown, writeRetainedBackend } from "./isolation-ownership";
+import { needsNativeTeardown, releaseIsolationSlotHold, writeRetainedBackend } from "./isolation-ownership";
 import type { NestedRepoPatch, SingleResult } from "./task-details";
 import {
 	applyNestedPatches,
@@ -343,9 +343,9 @@ async function trackChanges(workspace: IsolationWorkspace, repoRoot: string): Pr
 /**
  * Move a retained isolation workspace out of its deterministic
  * (`repoRoot` + agent id) slot into a globally unique sibling, so a later
- * isolated run with the same id cannot wipe it: `ensureIsolation`
- * unconditionally removes the deterministic base dir before writing its
- * owner marker. The owner marker, `m` mount, and backend sidecar move along,
+ * isolated run with the same id reclaims nothing of it: `ensureIsolation`
+ * reclaims (removes) what a run that no longer holds the slot left in its
+ * deterministic base dir. The owner marker, `m` mount, and backend sidecar move along,
  * so `omp worktree clear` still classifies and reclaims the workspace with
  * native teardown. Backends needing it (mounts, Btrfs subvolumes) record the
  * sidecar BEFORE the move so it travels atomically — a crash between rename
@@ -380,6 +380,8 @@ export async function retainIsolationWorkspace(
 		}
 	}
 	const retainedBase = await vacateIsolationSlot(baseDir);
+	// This run works in the retained dir now, and no longer in the slot: a later run with this id takes the slot.
+	releaseIsolationSlotHold(baseDir);
 	return { dir: retainedBase ? path.join(retainedBase, path.basename(isolationDir)) : isolationDir, sidecarOk };
 }
 
