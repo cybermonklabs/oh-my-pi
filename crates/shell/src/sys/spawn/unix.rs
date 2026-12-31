@@ -2088,11 +2088,13 @@ thread_local! {
 	/// waits for.
 	pub(super) static KILL_AT_BUSY_WAIT: std::cell::Cell<libc::pid_t> =
 		const { std::cell::Cell::new(0) };
-	/// Whether the process that waits for a busy program stops itself
-	/// (`SIGSTOP`) at its first wait: the child of [`fork_redirs`] forked
-	/// from this thread inherits it, and a test reads the stopped child.
-	pub(super) static STOP_AT_BUSY_WAIT: std::cell::Cell<bool> =
-		const { std::cell::Cell::new(false) };
+	/// The process that asks the process waiting for a busy program to stop
+	/// itself (`SIGSTOP`) at its first wait, 0 for none: the child of
+	/// [`fork_redirs`] forked from this thread inherits it, and a test reads
+	/// the stopped child. The asking process never stops itself: where it
+	/// waits for the program in its place, it only clears this.
+	pub(super) static STOP_AT_BUSY_WAIT: std::cell::Cell<libc::pid_t> =
+		const { std::cell::Cell::new(0) };
 	/// How many exec tries of the child of [`fork_redirs`] forked from this
 	/// thread (which inherits the value) report the program busy without
 	/// trying ([`fake_busy`]): a busy program on any kernel, gVisor's too,
@@ -2128,7 +2130,7 @@ const fn fake_busy() -> bool {
 /// A spawn found its program busy and is about to wait: in tests, kill the
 /// process [`KILL_AT_BUSY_WAIT`] names, once, write this process's pid to
 /// [`BUSY_WAIT_REPORT`], and stop this process if [`STOP_AT_BUSY_WAIT`]
-/// says so, once. Async-signal-safe.
+/// names another, once. Async-signal-safe.
 #[cfg(test)]
 fn at_busy_wait() {
 	KILL_AT_BUSY_WAIT.with(|holder| {
@@ -2146,9 +2148,12 @@ fn at_busy_wait() {
 			libc::write(report, pid.as_ptr().cast(), pid.len());
 		}
 	}
-	if STOP_AT_BUSY_WAIT.with(|stop| stop.replace(false)) {
-		// SAFETY: a plain syscall on this process.
-		unsafe { libc::kill(libc::getpid(), libc::SIGSTOP) };
+	let asker = STOP_AT_BUSY_WAIT.replace(0);
+	// SAFETY: plain syscalls on this process.
+	unsafe {
+		if asker > 0 && asker != libc::getpid() {
+			libc::kill(libc::getpid(), libc::SIGSTOP);
+		}
 	}
 }
 

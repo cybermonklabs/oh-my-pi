@@ -2472,9 +2472,9 @@ fn a_deferred_child_waiting_for_a_busy_program_holds_no_host_descriptor() {
 	let s = NativeSpawner::default();
 	let a = vec![BString::from(program.as_os_str().as_encoded_bytes())];
 	super::FAKE_BUSY_EXECS.set(1);
-	super::STOP_AT_BUSY_WAIT.set(true);
+	super::STOP_AT_BUSY_WAIT.set(libc::pid_t::try_from(std::process::id()).unwrap());
 	let mut p = spawn_by(&s, "deferred", &a, &env, &err).expect("the deferred spawn");
-	super::STOP_AT_BUSY_WAIT.set(false);
+	super::STOP_AT_BUSY_WAIT.set(0);
 	super::FAKE_BUSY_EXECS.set(0);
 	let pid = i32::try_from(p.pid()).unwrap();
 	// The child's state letter (`/proc/PID/stat`, after its name in
@@ -2551,11 +2551,15 @@ async fn said_until(said: &flume::Receiver<String>, want: &str) -> String {
 
 /// `prog & pid=$!` with a busy program: `$!` is known, and the script goes
 /// on, before the program's tries end, as bash's forked child is `$!`
-/// before its exec; only `wait $pid` waits for the tries. The test lets the
-/// program go only once the command after `pid=$!` printed: a `$!` that
-/// waited for the tries would have been known only once they ran out, the
-/// program failing (126) while still held. `$!` names the program's own
-/// process (the one that waited for it), as the program prints `$$`.
+/// before its exec; only `wait $pid` waits for the tries. The process that
+/// waits for the program stops itself at its first wait
+/// (`STOP_AT_BUSY_WAIT`), so its tries cannot run out however long a loaded
+/// host takes to print the next command. The test reads it stopped there
+/// once the command after `pid=$!` printed, and only then lets the program
+/// go and the process on: a `$!` that waited for the tries would have been
+/// known only once they ran out, the program failing (126) while still
+/// held. `$!` names the program's own process (the one that waited for it),
+/// as the program prints `$$`.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_background_jobs_pid_is_known_while_its_program_is_busy() {
@@ -2567,23 +2571,59 @@ fn a_background_jobs_pid_is_known_while_its_program_is_busy() {
 		let program = dir.path().join(kind);
 		let own = dir.path().join(format!("{kind}.pid"));
 		write_program(&program, &format!("#!/bin/sh\necho $$ > {}\nexit 7\n", own.display()));
-		let holder = Holder::new(&program);
+		let mut holder = Some(Holder::new(&program));
 		let (chunks, said) = flume::unbounded();
 		let shell = crate::shell::Shell::new(None);
 		let rest = "pid=$!; echo next $pid; wait $pid; echo status $?";
-		let (ran, before) = one_thread().block_on(async {
+		super::STOP_AT_BUSY_WAIT.set(libc::pid_t::try_from(std::process::id()).unwrap());
+		let (ran, (before, waiting)) = one_thread().block_on(async {
 			let run = shell.run(
 				run_in(dir.path(), background_by(kind, kind, rest)),
 				Some(chunks),
 				crate::cancel::CancelToken::default(),
 			);
 			let other = async {
-				let before = said_until(&said, "next ").await;
-				drop(holder);
-				before
+				let mut before = said_until(&said, "next ").await;
+				while before
+					.split_once("next ")
+					.is_some_and(|(_, bang)| !bang.contains('\n'))
+				{
+					let Ok(chunk) = said.recv_async().await else {
+						break;
+					};
+					before.push_str(&chunk);
+				}
+				let bang = before
+					.lines()
+					.find_map(|line| line.strip_prefix("next "))
+					.and_then(|pid| pid.parse::<i32>().ok());
+				// The state letter of `$!` once the next command printed
+				// (`/proc/PID/stat`, after its name in parentheses): stopped
+				// (`T`) at its first wait, or what it came to instead.
+				let waiting = match bang {
+					Some(pid) => loop {
+						let stat =
+							std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+						match stat
+							.rsplit_once(") ")
+							.and_then(|(_, rest)| rest.chars().next())
+						{
+							Some('R' | 'S' | 'D') => tokio::task::yield_now().await,
+							other => break other,
+						}
+					},
+					None => None,
+				};
+				drop(holder.take());
+				if let Some(pid) = bang {
+					// SAFETY: a plain syscall on the run's own child.
+					unsafe { libc::kill(pid, libc::SIGCONT) };
+				}
+				(before, waiting)
 			};
 			tokio::join!(run, other)
 		});
+		super::STOP_AT_BUSY_WAIT.set(0);
 		let ran = ran.expect("the run");
 		let text = before + &said.drain().collect::<String>();
 		let bang = text
@@ -2591,6 +2631,12 @@ fn a_background_jobs_pid_is_known_while_its_program_is_busy() {
 			.find_map(|line| line.strip_prefix("next "))
 			.unwrap_or_default()
 			.to_owned();
+		assert_eq!(
+			waiting,
+			Some('T'),
+			"{kind}: $! ({bang:?}) was not the process stopped at its first wait for the program \
+			 when the next command printed: {text:?}"
+		);
 		assert!(
 			text.contains("status 7"),
 			"{kind}: the program ran once let go, after the next command: {text:?} {ran:?}"
