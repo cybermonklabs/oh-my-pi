@@ -4116,6 +4116,8 @@ interface LeaseClaim {
 	 */
 	state: "pending" | "held" | "lost";
 	foreign: boolean;
+	/** Whether its own claim statement refused it: this store never held the lease, so no write commits under it. */
+	refused: boolean;
 	/**
 	 * Whether this claim statement gave up on a lock another transaction held on the lease: its wait for the row's
 	 * lock reached the statement's bound, or the session's advisory lock was busy at each try until that bound ran out.
@@ -4501,6 +4503,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				refs: 0,
 				state: "pending",
 				foreign: false,
+				refused: false,
 				lockedOut: false,
 				attempt: undefined,
 				heldRound: 0,
@@ -4661,7 +4664,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const released = previous
 			.then(async () => {
 				// The claim's paths stay fenced while their queued writes settle, and so does every key the lease
-				// fences by its name alone (#fencesOf): a write queued there commits under this lease.
+				// fences by its name alone (#fencesOf): a write queued there commits under this lease. Under a refused
+				// claim none commits, and its acquire waits for this release, so such a write must not hold it.
 				const names = new Set([file, ...claim.paths.keys()]);
 				// A claim this store took again meanwhile keeps its writes, and the release stops waiting for them.
 				const revived = () => claim.refs > 0 || this.#leases.get(sessionId) !== claim;
@@ -4671,7 +4675,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					queued =>
 						!revived() &&
 						(names.has(queued) ||
-							(this.#leasedPaths.get(queued)?.sessionId ?? sessionLeaseId(queued)) === sessionId),
+							(!claim.refused &&
+								(this.#leasedPaths.get(queued)?.sessionId ?? sessionLeaseId(queued)) === sessionId)),
 					() => {
 						if (revived()) return;
 						this.#leases.delete(sessionId);
@@ -5061,11 +5066,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 */
 	#markLost(claim: LeaseClaim): void {
 		if (claim.state === "lost") return;
-		const refused = claim.state === "pending";
+		claim.refused = claim.state === "pending";
 		claim.state = "lost";
 		const details = { sessionId: claim.sessionId, leaseTable: this.#leaseTable };
 		if (claim.foreign) logger.warn("Session path holds another session; not claimed", details);
-		else if (refused) logger.debug("Session held by another process; not claimed", details);
+		else if (claim.refused) logger.debug("Session held by another process; not claimed", details);
 		else logger.warn("Session claim lost to another process", details);
 		for (const listener of claim.listeners) queueMicrotask(listener);
 	}
