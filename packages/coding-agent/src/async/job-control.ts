@@ -194,6 +194,8 @@ function describeAgents(agents: AgentActivitySnapshot[]): string[] {
 
 interface TrackedJobLike {
 	id: string;
+	/** See {@link AsyncJob.generation}. */
+	generation?: number;
 	/** See {@link AsyncJob.deliveryGroup}. */
 	deliveryGroup?: string;
 	/** See {@link AsyncJob.waveHeldUntil}. */
@@ -225,12 +227,14 @@ function readJobs(
 	session: ToolSession,
 	jobs: TrackedJobLike[],
 	live: boolean,
-): { snapshot: JobSnapshot; images: ImageContent[] }[] {
+): { snapshot: JobSnapshot; images: ImageContent[]; generation?: number }[] {
 	const now = Date.now();
 	return jobs.map(j => {
-		const current = session.asyncJobManager?.getJob(j.id);
+		const row = session.asyncJobManager?.getJob(j.id);
+		// The row only while it is still the job the caller chose: a later job, maybe another owner's, can take the id.
+		const current = row && (j.generation === undefined || row.generation === j.generation) ? row : undefined;
 		const latest = current ?? j;
-		const resultConsumed = session.asyncJobManager?.isJobResultConsumed(latest.id) === true;
+		const resultConsumed = session.asyncJobManager?.isJobResultConsumed(latest.id, latest.generation) === true;
 		let resolvedModel: string | undefined;
 		const exitCode = typeof latest.latestDetails?.exitCode === "number" ? latest.latestDetails.exitCode : undefined;
 		let resolvedModelIdentity: string | undefined;
@@ -311,7 +315,9 @@ function readJobs(
 			...(latest.type === "task" ? { agentUrlId: current?.agentId ?? latest.id } : {}),
 			...(latest.agentOutputPublished !== undefined ? { agentOutputPublished: latest.agentOutputPublished } : {}),
 		};
-		return { snapshot, images: (!resultConsumed && latest.latestDetails?.images) || [] };
+		const images = (!resultConsumed && latest.latestDetails?.images) || [];
+		// The job this read saw: a later job can take the id before the result is acknowledged.
+		return { snapshot, images, generation: latest.generation };
 	});
 }
 
@@ -503,16 +509,29 @@ export function buildJobResult(
 			savingOutput.add(job.id);
 		}
 	}
-	const alreadyConsumed = new Set(jobResults.filter(job => manager.isJobResultConsumed(job.id)).map(job => job.id));
+	// Each read names the job it saw: a later job under the id has marks of its own.
+	const readGenerations = new Map(reads.map(read => [read.snapshot.id, read.generation] as const));
+	const alreadyConsumed = new Set(
+		jobResults.filter(job => manager.isJobResultConsumed(job.id, readGenerations.get(job.id))).map(job => job.id),
+	);
 	const watchedByWait = new Set(
 		op === "wait"
 			? jobResults
-					.filter(job => !alreadyConsumed.has(job.id) && manager.isDeliverySuppressed(job.id))
+					.filter(
+						job =>
+							!alreadyConsumed.has(job.id) && manager.isDeliverySuppressed(job.id, readGenerations.get(job.id)),
+					)
 					.map(job => job.id)
 			: [],
 	);
 
-	manager.consumeJobResults(jobResults.filter(j => j.status !== "running").map(j => j.id));
+	const taken = reads.filter(read => read.snapshot.status !== "running");
+	manager.consumeJobResults(
+		taken.map(read => read.snapshot.id),
+		Object.fromEntries(
+			taken.flatMap(read => (read.generation === undefined ? [] : [[read.snapshot.id, read.generation] as const])),
+		),
+	);
 
 	// Read AFTER `consumeJobResults`: that call is what supersedes a queued push,
 	// so reading before it would always miss the jobs this snapshot handed over
@@ -559,7 +578,9 @@ export function buildJobResult(
 		if (j.errorText) {
 			lines.push(`Error: ${j.errorText}`);
 		}
-		const job = manager.getJob(j.id);
+		const row = manager.getJob(j.id);
+		const generation = readGenerations.get(j.id);
+		const job = row && (generation === undefined || row.generation === generation) ? row : undefined;
 		const terminal =
 			job && !alreadyConsumed.has(j.id) && unseenTerminalOutput(job, session.getAgentId?.() ?? "", manager);
 		if (terminal) lines.push(terminal);
@@ -702,10 +723,10 @@ export async function executeCancel(
 	const callStartedAt = options.startedAtMs ?? Date.now();
 	const settledAtEntry = options.settledAtEntry ?? settledJobIds(manager, ownerId);
 	// Watched until the report is built, so a job that ends meanwhile is reported here and not also pushed.
-	const watchedIds = visibleJobs(manager, ids, ownerId)
-		.filter(stillRunning)
-		.map(job => job.id);
-	manager.watchJobs(watchedIds);
+	const watched = visibleJobs(manager, ids, ownerId).filter(stillRunning);
+	const watchedIds = watched.map(job => job.id);
+	const watchedGenerations = Object.fromEntries(watched.map(job => [job.id, job.generation] as const));
+	manager.watchJobs(watchedIds, watchedGenerations);
 	try {
 		const cancelOutcomes: CancelOutcome[] = [];
 		const killedJobs = new Set<string>();
@@ -770,7 +791,7 @@ export async function executeCancel(
 			killedJobs,
 		});
 	} finally {
-		manager.unwatchJobs(watchedIds);
+		manager.unwatchJobs(watchedIds, watchedGenerations);
 	}
 }
 
