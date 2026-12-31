@@ -764,6 +764,25 @@ async function acquireTabImpl(
 				if (tabs.get(name) !== existing || existing.state !== "alive") {
 					return await acquireTabImpl(name, browser, { ...opts, deadlineStartMs: startedAt });
 				}
+				// Chrome may have closed the page while the tab sat idle. The worker reads what Chrome reported on the page
+				// before it answers, so a gone page is not reused: the tab is released and opened again. An open that
+				// drives the page asks only whether the worker has it, and reads the page after.
+				let lostPage: LostWorkerPage | undefined;
+				// What a reattach that the open's own calls made first reset; those calls' results are not shown.
+				const reattachNotes: string[] = [];
+				const onReattached = (text: string): void => {
+					reattachNotes.push(text);
+				};
+				if (existing.backend === "worker") {
+					const read = await readReusedWorkerTab(existing, opts, startedAt, {
+						pageOnly: opts.viewport !== undefined || opts.url !== undefined,
+					});
+					if (read.kind === "released") {
+						return await acquireTabImpl(name, browser, { ...opts, deadlineStartMs: startedAt });
+					}
+					if (read.kind === "closed") return await reopenClosedTab(name, browser, opts, startedAt, read.reason);
+					if (read.kind === "lost") lostPage = read;
+				}
 				// The creator may opt out later: an explicit `persist` on
 				// reuse by the owning session updates the tab (omitted
 				// leaves it). Reuse by any other session never changes it.
@@ -807,6 +826,7 @@ async function acquireTabImpl(
 										code: `await page.setViewport({ width: ${opts.viewport.width}, height: ${opts.viewport.height}, deviceScaleFactor: ${dsf === undefined ? "undefined" : String(dsf)}, isMobile: ${opts.viewport.isMobile === true}, hasTouch: ${opts.viewport.hasTouch === true} });`,
 										timeoutMs: opts.timeoutMs,
 										signal: opts.signal,
+										onReattached,
 									};
 								})()
 							: undefined;
@@ -814,7 +834,7 @@ async function acquireTabImpl(
 					if (reuseViewportCall) {
 						await runInTabWithSnapshot(name, reuseViewportCall, { cwd: getProjectDir() });
 					}
-					if (opts.url) return await navigateOpenedTab(name, opts.url, opts, startedAt);
+					if (opts.url) return await navigateOpenedTab(name, opts.url, opts, startedAt, undefined, onReattached);
 				};
 				let note: string | undefined;
 				try {
@@ -830,16 +850,32 @@ async function acquireTabImpl(
 					const navigationNote = await reuse();
 					if (navigationNote) note += `\n${navigationNote}`;
 				}
-				// The user may have navigated or switched tabs since: the result reports where the page is now.
+				// The user may have navigated or switched tabs since: the result reports where the page is now. A worker tab
+				// that ran nothing here was read just above.
 				if (existing.backend === "tern" || existing.backend === "webkit") {
 					existing.info = await existing.ternTab.readyInfo();
-				} else if (existing.backend === "worker") {
-					await refreshWorkerInfo(existing);
+				} else if (existing.backend === "worker" && (reuseViewportCall || opts.url)) {
+					// The same rules as the read before: the open's own calls may have outlived the page or its worker.
+					const read = await readReusedWorkerTab(existing, opts, startedAt);
+					if (read.kind === "closed") return await reopenClosedTab(name, browser, opts, startedAt, read.reason);
+					if (read.kind === "lost") lostPage = read;
 				}
 				if (existing.backend === "webkit" && opts.visible !== undefined) {
 					await setWebKitTabShown(existing, opts.visible);
 				}
-				return { tab: tabs.get(name)!, created: false, note };
+				// A tab released while it was read is not reported as reused: the open starts over.
+				if (tabs.get(name) !== existing || existing.state !== "alive") {
+					return await acquireTabImpl(name, browser, { ...opts, deadlineStartMs: startedAt });
+				}
+				// A loss the open's own calls reattached is reported by those calls' notes; one the current worker still has
+				// is reported for the next call.
+				const unresolved =
+					existing.backend === "worker" && lostPage?.worker === existing.worker
+						? lostWorkerPageNote(existing, lostPage)
+						: undefined;
+				const notes = [...reattachNotes, ...(unresolved ? [unresolved] : []), ...(note ? [note] : [])];
+				if (notes.length > 0) note = notes.join("\n");
+				return { tab: existing, created: false, note };
 			}
 		} else {
 			claimTabName(existing, opts, "replace");
@@ -990,6 +1026,97 @@ async function acquireTabImpl(
 	return { tab, created: true, note };
 }
 
+/**
+ * Whether worker tab `tab`, whose worker reported `lost`, lost a page that closed outside omp. A worker that lost its
+ * connection cannot always tell, so the supervisor's own target list decides then. The relay lists only the tabs its
+ * extension shows (see `workerTargetGone`), so a relay tab is never judged closed here.
+ */
+function pageClosedOutside(tab: WorkerTabSession, lost: { closed: boolean }): boolean {
+	return tab.kindTag !== "relay" && (lost.closed || workerTargetGone(tab));
+}
+
+/** A page that worker `worker` of a reused tab lost while Chrome still had it, for `reason`. */
+interface LostWorkerPage {
+	reason: string;
+	worker: WorkerHandle;
+}
+
+/**
+ * Read reused worker tab `tab` for an open, within what is left of the open's budget (at most
+ * {@link INFO_REFRESH_TIMEOUT_MS}) and its abort signal; see {@link refreshWorkerInfo}. A page the worker reports
+ * closed, or one the supervisor's target list no longer has when the worker reports it lost or does not answer, closed
+ * outside omp. A page the worker lost while Chrome still has it is reported, not reattached here: the open's own calls,
+ * and the next call after the open, reattach it through the run's own recovery, which runs one at a time with the
+ * tab's other calls. A relay tab's page is never judged closed (see `workerTargetGone`), and the relay's own reports
+ * answer for a page it lost.
+ */
+async function readReusedWorkerTab(
+	tab: WorkerTabSession,
+	opts: AcquireTabOptions,
+	startedAt: number,
+	{ pageOnly = false }: { pageOnly?: boolean } = {},
+): Promise<{ kind: "read" | "released" } | { kind: "closed"; reason: string } | ({ kind: "lost" } & LostWorkerPage)> {
+	const worker = tab.worker;
+	const remainingMs = opts.timeoutMs - (performance.now() - startedAt);
+	const read =
+		remainingMs > 0
+			? await refreshWorkerInfo(tab, {
+					pageOnly,
+					timeoutMs: Math.min(INFO_REFRESH_TIMEOUT_MS, remainingMs),
+					signal: opts.signal,
+				})
+			: undefined;
+	if (opts.signal?.aborted) throw new ToolAbortError();
+	if (tabs.get(tab.name) !== tab || tab.state !== "alive") return { kind: "released" };
+	const lost = read?.pageLost;
+	// A worker that did not answer cannot say; the supervisor's own target list decides then.
+	if (lost ? pageClosedOutside(tab, lost) : read?.answered === false && workerTargetGone(tab)) {
+		return { kind: "closed", reason: lost?.reason ?? "its worker did not answer" };
+	}
+	if (lost && tab.kindTag !== "relay") return { kind: "lost", reason: lost.reason, worker };
+	return { kind: "read" };
+}
+
+/**
+ * The note of an open whose tab's current worker lost its page (see {@link readReusedWorkerTab}): what the next call
+ * does, which is the run path's {@link recoverWorkerTab} for that worker.
+ */
+function lostWorkerPageNote(tab: WorkerTabSession, loss: LostWorkerPage): string {
+	const lost = `omp had lost its connection to this tab's page (${loss.reason}).`;
+	// An inline worker shares this process and cannot be replaced: recoverWorkerTab releases its tab.
+	if (loss.worker.mode === "inline") {
+		return `${lost} This tab runs on an inline worker, which omp cannot replace, so the next call fails and releases the tab; open it again with browser.open().`;
+	}
+	const next = tab.connectionScoped
+		? "tries to open the tab's page again"
+		: "tries to reattach to the same page, without reloading it,";
+	return `${lost} The next call ${next} on a new worker before it runs, and says what that resets; if that fails, the call fails and releases the tab.`;
+}
+
+/**
+ * Release tab `name`, whose page closed outside omp for `reason` before an open could reuse it, and open the tab again
+ * for that open, with a note that says so.
+ */
+async function reopenClosedTab(
+	name: string,
+	browser: BrowserHandle,
+	opts: AcquireTabOptions,
+	startedAt: number,
+	reason: string,
+): Promise<AcquireTabResult> {
+	const closedOutside = `Tab ${JSON.stringify(name)}'s page closed outside omp (${reason})`;
+	// Held across the release, so releasing the browser's last tab does not dispose the browser the tab opens in again.
+	holdBrowser(browser);
+	try {
+		await forceKillTab(name, closedOutside);
+		const reopened = await acquireTabImpl(name, browser, { ...opts, deadlineStartMs: startedAt });
+		const note = `${closedOutside}, so omp released the tab and opened it again; the old page's state is gone.`;
+		return { ...reopened, note: reopened.note ? `${note}\n${reopened.note}` : note };
+	} finally {
+		await releaseBrowser(browser, { kill: false });
+	}
+}
+
 /** What is left of an open's budget for its navigation, less the share that reports the navigation's own timeout. */
 function openNavigationMs(opts: AcquireTabOptions, startedAt: number): number {
 	const remainingMs = opts.timeoutMs - (performance.now() - startedAt);
@@ -1010,7 +1137,8 @@ function tabStaysOpenError(name: string, reason: string): ToolError {
  * created (`created`) is kept for that timeout, a successfully recovered relay
  * detach, or one Chrome refused over another extension's frame: other
  * navigation failures, or an open cancelled or past its deadline, close it
- * again so the failed open leaves nothing behind.
+ * again so the failed open leaves nothing behind. `onReattached` gets the
+ * note of a reattach the navigation made first ({@link RunTabOptions}).
  */
 async function navigateOpenedTab(
 	name: string,
@@ -1018,6 +1146,7 @@ async function navigateOpenedTab(
 	opts: AcquireTabOptions,
 	startedAt: number,
 	created?: WorkerTabSession,
+	onReattached?: (text: string) => void,
 ): Promise<string | undefined> {
 	const gotoMs = openNavigationMs(opts, startedAt);
 	try {
@@ -1029,6 +1158,7 @@ async function navigateOpenedTab(
 				timeoutMs: gotoMs + CELL_BUDGET_SLACK_MS,
 				replyBy: Date.now() + opts.timeoutMs - (performance.now() - startedAt),
 				signal: opts.signal,
+				onReattached,
 			},
 			{ cwd: getProjectDir() },
 		);
@@ -1494,6 +1624,11 @@ type RunTabOptions = {
 	waitsForDownload?: boolean;
 	settle?: boolean;
 	onNotice?: (text: string) => void;
+	/**
+	 * Called with the note of a reattach after omp lost the tab's page, made before this call ran, for a caller that
+	 * does not show the call's displays (an open's own calls).
+	 */
+	onReattached?: (text: string) => void;
 } & ({ code: string; callChain?: undefined } | { callChain: readonly TabCallStep[]; code?: undefined });
 
 /** A call registered in its tab's `pending`. */
@@ -1878,19 +2013,19 @@ async function dispatchRun(
 						`${error.message}. ${tab.connectionScoped ? `${recreatedPageNote(tab)} The next call works` : "omp reattached to the same page on a new worker without reloading it, so the next call works"}; ${error.when === "during" ? "check the page before repeating this one" : "repeat this call"}. ${WORKER_RESETS}.`,
 					);
 				}
-				// Nothing ran: run the call on the new worker, within what the reattach left of its budget.
+				// Nothing ran: run the call on the new worker, within what the reattach left of its budget. The note reads
+				// the re-created page before the call can move it.
+				const reattachedNote = tab.connectionScoped
+					? `omp had lost its connection to this tab's page since the last call. ${recreatedPageNote(tab)} It then ran this call. ${WORKER_RESETS}.`
+					: `omp had lost its connection to this tab's page since the last call; it reattached to the same page on a new worker, without reloading it, and then ran this call. ${WORKER_RESETS}.`;
 				tab.pending.delete(id);
 				const result = await runInTabWithSnapshot(
 					name,
 					{ ...opts, timeoutMs: remainingMs, readopted: true },
 					snapshot,
 				);
-				result.displays.unshift({
-					type: "text",
-					text: tab.connectionScoped
-						? `omp had lost its connection to this tab's page since the last call. ${recreatedPageNote(tab)} It then ran this call. ${WORKER_RESETS}.`
-						: `omp had lost its connection to this tab's page since the last call; it reattached to the same page on a new worker, without reloading it, and then ran this call. ${WORKER_RESETS}.`,
-				});
+				result.displays.unshift({ type: "text", text: reattachedNote });
+				opts.onReattached?.(reattachedNote);
 				return result;
 			}
 			const runTimedOut =
@@ -3350,23 +3485,33 @@ const INFO_REFRESH_TIMEOUT_MS = 2_000;
 
 /**
  * Bring `tab.info` to where the page is now: the page may have redirected or been navigated in the user's browser
- * since its worker last reported (at adoption). A worker that cannot say in time leaves the info as it was.
+ * since its worker last reported (at adoption). A worker that cannot say in time, or before `signal` aborts, leaves the
+ * info as it was. Resolves with whether the worker answered and what it reports when it lost its page; `undefined`
+ * when the tab or its worker changed meanwhile.
  */
-async function refreshWorkerInfo(tab: WorkerTabSession): Promise<void> {
-	if (tab.state !== "alive") return;
+async function refreshWorkerInfo(
+	tab: WorkerTabSession,
+	opts: { pageOnly?: boolean; timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<{ answered: boolean; pageLost?: { reason: string; closed: boolean } } | undefined> {
+	if (tab.state !== "alive") return undefined;
 	const id = Snowflake.next();
-	const { promise, resolve } = Promise.withResolvers<ReadyInfo | null>();
+	const { promise, resolve } = Promise.withResolvers<Extract<WorkerOutbound, { type: "info" }> | null>();
 	const worker = tab.worker;
 	const unsubscribe = worker.onMessage(msg => {
-		if (msg.type === "info" && msg.id === id) resolve(msg.info);
+		if (msg.type === "info" && msg.id === id) resolve(msg);
 	});
 	try {
-		safeSend(tab, { type: "info", id });
-		const info = await raceWithTimeout(promise, INFO_REFRESH_TIMEOUT_MS, "Timed out reading the tab's page").catch(
-			() => null,
-		);
+		safeSend(tab, { type: "info", id, pageOnly: opts.pageOnly });
+		const answer = raceWithTimeout(
+			promise,
+			opts.timeoutMs ?? INFO_REFRESH_TIMEOUT_MS,
+			"Timed out reading the tab's page",
+		).catch(() => null);
+		const reply = await (opts.signal ? untilAborted(opts.signal, () => answer).catch(() => null) : answer);
 		// A recycle meanwhile published a newer worker, whose ready info is current.
-		if (info && tab.worker === worker && tab.state === "alive") tab.info = info;
+		if (tab.worker !== worker || tab.state !== "alive") return undefined;
+		if (reply?.info) tab.info = reply.info;
+		return { answered: reply !== null, pageLost: reply?.pageLost };
 	} finally {
 		unsubscribe();
 	}
