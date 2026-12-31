@@ -10054,16 +10054,19 @@ def selftest_in(d):
         "      - run: bash ./run.sh", "        working-directory: packages/a", "  test_workspace:", "    steps:",
         "      - uses: ./.github/actions/setup", "      - run: |", "          bun run ci:test:ts:workspace",
         "          bun test scripts/test-preload.test.ts", "  test_ts_native:", "    steps:",
-        "      - run: bun install --cwd .omp/tools --frozen-lockfile", "      - run: bun run ci:test:ts:native",
-        "      - run: |", '          "$BINARY" --version', ""])
+        "      - run: bun install --cwd .omp/tools --frozen-lockfile", "      - run: bun run ci:test:ts:native", ""])
+    # A followed script that the gate (shell_gate) reads whole: set, an array, a quoted text over lines (to grep), a
+    # quoted here-document into cat, tests, arithmetic, a case and a pipeline into a loop, none of them a site (grep,
+    # cat and ls are TS_PLAIN_PROGRAMS, which run no program whatever their words).
     ci_sh = "\n".join([
-        "#!/bin/bash", "source tools/lib.sh", 'arr+=("$x")', "awk '", '{ print $1 }; "$x"', "' list.txt", "cat <<'EOF'",
-        '"$y" run', "EOF", '[[ -n "$K" && "$K" != x ]]', '((${#arr[@]} > 0)) || exit 1',
-        'while read -r f; do :; done < <(find "$D" -name x)', 'bash "$TOOLS/extra.sh"', ""])
+        "#!/bin/bash", "set -euo pipefail", "bash tools/lib.sh", 'arr+=("$x")', "grep '", '{ print $1 }; "$x"', "' list.txt",
+        "cat <<'EOF'", '"$y" run', "EOF", '[ -n "$K" ] && [ "$K" != x ]', 'n=$((${#arr[@]} + 1))',
+        'case "$n" in 0) exit 1 ;; *) : ;; esac', 'ls "$D" | while read -r f; do :; done', ""])
     gen_ts = ('import { helper } from "./helper";\nimport { product } from "../src/product";\n'
               'import data from "./gen.generated.json";\nexport const gen = [helper, product, data];\n')
-    # A followed root helper's process calls: a commented import and a local `spawn` are none, a ${...} that
-    # is no command word or script and an inline -e are no site, and the last line is one.
+    # A followed root helper's process calls: a commented import and a local `spawn` are none, and a ${...} that
+    # is no command word or script (given to ls, a plain program), an inline -e of literal code and a literal cwd
+    # are no site.
     ci_ts = "\n".join([
         'import { $ } from "bun";', 'import * as cp from "node:child_process";',
         'import { execFileSync as run } from "child_process";', 'const { spawnSync } = require("node:child_process");',
@@ -10071,17 +10074,22 @@ def selftest_in(d):
         'Bun.spawnSync(["bun", "packages/a/scripts/extra.ts"], { stdio: "inherit" });',
         "await Bun.$`bun packages/a/scripts/shelled.ts`;", 'run("bun", ["packages/a/scripts/execd.ts"]);',
         'cp.fork("packages/a/scripts/forked.ts", [ref]);', 'spawnSync("bash", ["packages/a/scripts/req.sh"]);',
-        'Bun.spawn({ cmd: ["bun", "packages/a/scripts/obj.ts"], cwd });', 'cp.execSync("bash packages/a/scripts/cmd.sh");',
-        'Bun.spawnSync(["bun", "packages/a/src/cli.ts"]);', "await $`git log ${ref}`.quiet();",
-        'Bun.spawnSync(["git", "status", ref, `--format=${f}`]);', 'Bun.spawnSync(["bun", "-e", code]);',
+        'Bun.spawn({ cmd: ["bun", "packages/a/scripts/obj.ts"], cwd: "." });', 'cp.execSync("bash packages/a/scripts/cmd.sh");',
+        'Bun.spawnSync(["bun", "packages/a/src/cli.ts"]);', "await $`ls ${ref}`.quiet();",
+        'Bun.spawnSync(["ls", "-l", ref, `--format=${f}`]);', 'Bun.spawnSync(["bun", "-e", "console.log(2)"]);',
         'Bun.spawnSync(["bun", "--preload", "./packages/a/scripts/preload.ts", "-e", "console.log(1)"]);',
-        'Bun.spawnSync(["grep", "-r", pattern, "."]);',
-        "await $`${tool} --version`;", ""])
+        'Bun.spawnSync(["grep", "-r", pattern, "."]);', ""])
+    # The reviewed sites, each in a file of its own that no row below changes but the ones that mean to: a
+    # workflow step's command word, a script's path and a Bun shell's command word, each given only when it runs.
+    binary_yml = 'jobs:\n  binary:\n    steps:\n      - run: |\n          "$BINARY" --version\n'
+    run_extra_sh = '#!/bin/bash\nbash "$TOOLS/extra.sh"\n'
+    version_ts = 'import { $ } from "bun";\nawait $`${tool} --version`;\n'
     extra_ts = 'import { lib } from "./extra-lib";\nexport const extra = lib;\n'
     run_ts = 'Bun.spawnSync(["bun", "./near.ts"]);\n'
     base_tree = {
         ".github/workflows/ci.yml": ci_yml,
         ".github/workflows/release.yml": "jobs:\n  release:\n    steps:\n      - run: bun scripts/release.ts\n",
+        ".github/workflows/binary.yml": binary_yml,
         ".github/workflows/sami-checks.yml": "jobs:\n  ours:\n    steps:\n      - run: bash tools/ours.sh\n",
         ".github/sami-checks/gate.sh": '"$tool" run\n',
         ".github/actions/setup/action.yml": ("runs:\n  using: composite\n  steps:\n    - run: bun install --frozen-lockfile\n"
@@ -10122,6 +10130,8 @@ def selftest_in(d):
         "scripts/release.ts": "console.log('release');\n",
         "scripts/ci.sh": ci_sh,
         "scripts/ci.ts": ci_ts,
+        "scripts/run-extra.sh": run_extra_sh,
+        "scripts/version.ts": version_ts,
         # One of the fork's own files under scripts/ (TS_OURS_FILES), written as a shell script (its shebang) that names
         # Cargo.lock: were it not the fork's, the pin would follow it and pin Cargo.lock too.
         "scripts/gvisor-fifo-rendezvous/probe.py": "#!/bin/sh\ncat Cargo.lock\n",
@@ -10172,9 +10182,9 @@ def selftest_in(d):
     def unread_part(r):
         return r["note"].split("; compared ")[0]
 
-    binary_line = ci_yml.splitlines().index('          "$BINARY" --version') + 1
-    extra_line = ci_sh.splitlines().index('bash "$TOOLS/extra.sh"') + 1
-    tool_line = ci_ts.splitlines().index("await $`${tool} --version`;") + 1
+    binary_line = binary_yml.splitlines().index('          "$BINARY" --version') + 1
+    extra_line = run_extra_sh.splitlines().index('bash "$TOOLS/extra.sh"') + 1
+    tool_line = version_ts.splitlines().index("await $`${tool} --version`;") + 1
     made(dtree)
     try:
         with contextlib.redirect_stdout(io.StringIO()):
@@ -10187,15 +10197,15 @@ def selftest_in(d):
           "pin stops, naming each",
           (stopped.split(" (")[0] if stopped else None, [(s["path"], s["line"], s["kind"], s["reaches"]) for s in first["sites"]]),
           ("::error::4 sites are not reviewed",
-           [(".github/workflows/ci.yml", binary_line, "a command word given only when it runs", None),
+           [(".github/workflows/binary.yml", binary_line, "a command word given only when it runs", None),
             ("packages/a/scripts/gen.ts", 3, "an import it cannot resolve", None),
-            ("scripts/ci.sh", extra_line, "bash of a path given only when it runs", None),
-            ("scripts/ci.ts", tool_line, "a command word given only when it runs", None)]))
+            ("scripts/run-extra.sh", extra_line, "bash of a path given only when it runs", None),
+            ("scripts/version.ts", tool_line, "a command word given only when it runs", None)]))
     # A person reads each site and writes what it reaches, as the real pin's reviews are written.
-    reviews = {".github/workflows/ci.yml": ([], "BINARY is the release binary the job downloaded"),
+    reviews = {".github/workflows/binary.yml": ([], "BINARY is the release binary the job downloaded"),
                "packages/a/scripts/gen.ts": ([], "gen.generated.json is generated at build time and not committed"),
-               "scripts/ci.sh": (["tools/extra.sh"], "TOOLS is tools/, which the job sets"),
-               "scripts/ci.ts": ([], "tool is git, which the job installs")}
+               "scripts/run-extra.sh": (["tools/extra.sh"], "TOOLS is tools/, which the job sets"),
+               "scripts/version.ts": ([], "tool is git, which the job installs")}
     for s in first["sites"]:
         s["reaches"], s["review"] = reviews[s["path"]]
     json.dump(first, open(pin, "w"))
@@ -10206,21 +10216,25 @@ def selftest_in(d):
     at = pin_lines.index('  "files": [')
     rows = [json.loads(line.rstrip(",")) for line in pin_lines[at + 1:-2]]
     site_rows = [json.loads(line.rstrip(",")) for line in pin_lines[4:at - 1]]
-    check("ts-drift-pin: its comment, its modes, its reviewed sites and one file a line, sorted by path, each naming what "
-          "of it is pinned; what our own files name and what a product file imports is not in it",
-          (pin_lines[:4] + pin_lines[at - 1:at + 1] + pin_lines[-2:], [(s["path"], s["reaches"]) for s in site_rows],
+    check("ts-drift-pin: its comment, its modes, its reviewed sites, each with the source its review binds to, and one "
+          "file a line, sorted by path, each naming what of it is pinned; what our own files name and what a product file "
+          "imports is not in it",
+          (pin_lines[:4] + pin_lines[at - 1:at + 1] + pin_lines[-2:], [(s["path"], s["reaches"], list(s)) for s in site_rows],
            {e["path"]: e["pinned"] for e in rows}, [e["path"] for e in rows], buf.getvalue()),
           (["{", f'  "comment": {json.dumps(TS_PIN_COMMENT)},', f'  "modes": {json.dumps(modes)},', '  "sites": [', "  ],",
             '  "files": [', "  ]", "}"],
-           [(".github/workflows/ci.yml", []), ("packages/a/scripts/gen.ts", []), ("scripts/ci.sh", ["tools/extra.sh"]),
-            ("scripts/ci.ts", [])],
+           [(p, reach, ["path", "line", "kind", "text", "sha256", "source", "reaches", "review"]) for p, reach in (
+               (".github/workflows/binary.yml", []), ("packages/a/scripts/gen.ts", []), ("scripts/run-extra.sh", ["tools/extra.sh"]),
+               ("scripts/version.ts", []))],
            {".github/actions/setup/action.yml": "whole file", ".github/sami-checks/gate.sh": "whole file",
-            ".github/workflows/ci.yml": "whole file", ".github/workflows/release.yml": "whole file",
-            ".github/workflows/sami-checks.yml": "whole file", ".omp/tools/package.json": "no scripts or workspaces",
+            ".github/workflows/binary.yml": "whole file", ".github/workflows/ci.yml": "whole file",
+            ".github/workflows/release.yml": "whole file", ".github/workflows/sami-checks.yml": "whole file",
+            ".omp/tools/package.json": "no scripts or workspaces",
             "package.json": "scripts, workspaces",
             "packages/a/bench/near.ts": "whole file, which packages/a/bench/run.ts runs",
             "packages/a/bench/run.ts": "whole file, which packages/a/package.json's scripts name",
-            "packages/a/bunfig.toml": "[test]", "packages/a/fixtures/app/package.json": "scripts", "packages/a/package.json": "scripts",
+            "packages/a/bunfig.toml": "[test]", "packages/a/fixtures/app/package.json": "scripts",
+            "packages/a/package.json": "exports, scripts",
             "packages/a/run.sh": "whole file, which .github/workflows/ci.yml names",
             "packages/a/scripts/cmd.sh": "whole file, which scripts/ci.ts runs",
             "packages/a/scripts/deep.ts": "whole file, which packages/a/scripts/helper.ts imports",
@@ -10241,14 +10255,14 @@ def selftest_in(d):
             TS_RUNNER: "whole file", "scripts/ci.sh": "whole file", "scripts/ci.ts": "whole file",
             "scripts/env-names.json": "whole file", "scripts/env.ts": "whole file",
             "scripts/gen-prompts.ts": "whole file", "scripts/gvisor-fifo-rendezvous/probe.py": "whole file",
-            "scripts/release.ts": "whole file",
+            "scripts/release.ts": "whole file", "scripts/run-extra.sh": "whole file", "scripts/version.ts": "whole file",
             "tools/act/action.yml": "whole file, which .github/workflows/ci.yml uses",
             "tools/act/index.js": "whole file, which tools/act/action.yml runs",
             "tools/act/lib.js": "whole file, which tools/act/index.js imports",
             "tools/ci-extra.sh": "whole file, which .github/workflows/ci.yml names",
-            "tools/extra.sh": f"whole file, which the reviewed site scripts/ci.sh:{extra_line} reaches",
+            "tools/extra.sh": f"whole file, which the reviewed site scripts/run-extra.sh:{extra_line} reaches",
             "tools/lib.sh": "whole file, which scripts/ci.sh names"},
-           sorted(e["path"] for e in rows), f"PIN {pin}: 43 files, 4 sites; modes {', '.join(modes)}\n"))
+           sorted(e["path"] for e in rows), f"PIN {pin}: 46 files, 4 sites; modes {', '.join(modes)}\n"))
     with contextlib.redirect_stdout(io.StringIO()):
         cmd_ts_drift_pin(dtree, [], pin)
     check("ts-drift-pin: with no mode given it keeps the pin's own and each review, and the same tree writes the same pin",
@@ -10270,8 +10284,8 @@ def selftest_in(d):
     check("ts-drift: the tree as pinned, its sites reviewed, with dry runs a row runs each suite of, reads PASS, naming what "
           "it compared, its runner run once for each pinned mode",
           (r["row"], r["unit"], r["status"], r["failures"], asked, [s for s in (
-              "each suite of the pinned modes is one a sami-checks row runs, and the 43 files and 4 reviewed sites of the CI "
-              "surface are as pinned; ",
+              "each suite of the pinned modes is one a sami-checks row runs, and the 46 files and 4 reviewed sites (0 of them "
+              "opaque texts) of the CI surface are as pinned; ",
               f"{TS_RUNNER} workspace (9: packages/omptype; ",
               f"{TS_RUNNER} native (5: packages/natives; packages/tui; packages/collab-web; packages/typescript-edit-benchmark; "
               ".omp/tests/tui.test.ts)",
@@ -10285,6 +10299,8 @@ def selftest_in(d):
                                           "scripts": dict(reversed(list(root_pj["scripts"].items())))})}),
             ("a bunfig.toml's section other than [test]",
              {"packages/a/bunfig.toml": a_bunfig.replace("exact = true", "exact = false")}),
+            ("a bunfig.toml's loader that reads a file as text",
+             {"packages/a/bunfig.toml": a_bunfig + '\n[loader]\n".txt" = "text"\n'}),
             ("a file that nothing followed names or imports", {"packages/a/src/other.ts": "export const other = 2;\n"}),
             ("a file that a product file a helper imports imports, the stated limit",
              {"packages/a/src/below.ts": "export const below = 2;\n"}),
@@ -10300,6 +10316,17 @@ def selftest_in(d):
     new_step = len(ci_yml.splitlines()) + 2
     planted_ts = 'Bun.spawnSync(["bun", "test", "./sc-planted-failing-test.test.ts"]);\n'
     planted_sh = "bun test ./sc-planted-failing-test.test.ts\n"
+    # A process.execve as scripts/bun-test.ts makes one: the running bun replaced by a program it knows only when it runs.
+    execve_call = "process.execve(process.execPath, argv, env);"
+    # One path, spelled in a JavaScript literal with escapes or without: the reader reads the value the code gives
+    # when it runs (ts_literal), so each spelling runs tools/user's.sh.
+    execve_spellings = (("with an escaped quote ('user\\'s')", "'tools/user\\'s.sh'"), ("with \\x27", '"tools/user\\x27s.sh"'),
+                        ("with \\u0027", '"tools/user\\u0027s.sh"'), ("with \\u{27}", '"tools/user\\u{27}s.sh"'),
+                        ("in a template, with an escaped quote", "`tools/user\\'s.sh`"),
+                        ("plainly (the reader's control)", "\"tools/user's.sh\""))
+    # A fork whose execPath a local binding of the name undefined gives, and one whose execPath another name gives.
+    fork_shadowed = '{ const undefined = "./tools/wrap.sh"; cp.fork("tools/m1.cjs", [], { execPath: undefined }); }'
+    fork_renamed = 'const w = "./tools/wrap.sh"; cp.fork("tools/m1.cjs", [], { execPath: w });'
 
     def changed_callee(callee):
         return f"{callee} (whole file, which scripts/ci.ts runs) differs from the pin"
@@ -10307,6 +10334,115 @@ def selftest_in(d):
     def new_ts_site(kind, line):
         return (f"scripts/ci.ts (whole file) differs from the pin; scripts/ci.ts:{len(ci_ts.splitlines()) + 1}: {kind} that no "
                 f"one has reviewed: {line}")
+
+    def opaque(path, construct, at, first, last):
+        """ts-drift's words for the opaque site of PATH's lines FIRST to LAST, whose first construct the gate does not
+        model is CONSTRUCT on the text's line AT."""
+        return (f"{path}:{first}: shell text the reader does not read whole: {construct} (its line {at}) that no one has "
+                f"reviewed: the shell text of lines {first}-{last}")
+
+    sh_lines, ts_lines, yml_lines = len(ci_sh.splitlines()), len(ci_ts.splitlines()), len(ci_yml.splitlines())
+
+    def sh_opaque(construct, at, added):
+        """The opaque site of scripts/ci.sh with ADDED lines after ci_sh, its construct on the added line AT."""
+        return f"scripts/ci.sh (whole file) differs from the pin; {opaque('scripts/ci.sh', construct, sh_lines + at, 1, sh_lines + added)}"
+
+    def new_sh_sites(*sites):
+        """ts-drift's words for scripts/ci.sh with one line after ci_sh for each of SITES ((its kind, its text)), each
+        a site that no one has reviewed."""
+        return "scripts/ci.sh (whole file) differs from the pin; " + "; ".join(
+            f"scripts/ci.sh:{sh_lines + i}: {kind} that no one has reviewed: {line}" for i, (kind, line) in enumerate(sites, 1))
+
+    def unknown(name):
+        """The kind of site of a command of NAME, a program ts_program_why does not know."""
+        return f"{name}, a program the reader does not know: it may run what its words give"
+
+    # Commands of programs that may run what their words give, for the rows below.
+    awk_line = "awk -v dir=tools 'BEGIN { exit system(\"bash \" dir \"/job.sh\") }'"
+    perl_line = "perl -e 'system(\"bash tools/job.sh\")'"
+    find_line = "find . -name job.sh -exec bash {} \\;"
+    runs_words = [("tar -I, which runs a program", "tar -I zstd -xf a.tar"),
+                  ("tar xIf, whose letters run a program", "tar xIf zstd a.tar"),
+                  ("tar --to-com, which runs a program", "tar --to-com=bash -xf a.tar"),
+                  ("git -c, which runs a program", "git -c alias.x='!bash tools/job.sh' x"),
+                  ("sed with a script the reader does not read whole: s/.*/bash tools\\/job.sh/e",
+                   "sed 's/.*/bash tools\\/job.sh/e' list.txt"),
+                  ("curl -K, which runs a program", "curl -K cfg https://example.invalid")]
+    given = "with a word given only when it runs, which may be an option that runs a program"
+    given_words = [(f"git {given}", 'git fetch "$REMOTE"'),
+                   ("git with a word given only when it runs where its subcommand stands", 'git "sub-$CMD" --all'),
+                   (f"tar {given}", 'tar -x "$OPTS" -f a.tar'),
+                   ("git with words xargs gives only when it runs, which may be an option that runs a program",
+                    "ls | xargs git log"),
+                   ("sed with a script given only when it runs", 'sed "s/$A/b/" list.txt')]
+
+    check_line = next(i + 1 for i, line in enumerate(pj(**root_pj).splitlines()) if line.strip().startswith('"check":'))
+    prep_line = next(i + 1 for i, line in enumerate(pj(**a_pj).splitlines()) if line.strip().startswith('"prep":'))
+    stale = "whose review read another form of its source (read it again, then set its source to <digest>)"
+    # What a row that writes scripts/ci.sh whole, with no `bash tools/lib.sh`, also reads.
+    ci_sh_gone = "tools/lib.sh, which the pin records, is no longer in the tree's CI surface"
+
+    def masked(text):
+        """TEXT with each digest written <digest>."""
+        return re.sub(r"\b[0-9a-f]{64}\b", "<digest>", text or "")
+
+    # The design check's witnesses: (name, the text after a bash shebang, the file bash runs, the construct the gate
+    # names, its line in the script). review.py's nine (round 4's six blockers) first, then other-probes.py's.
+    witnesses = [
+        ("CDPATH-assignment", "CDPATH=alt\ncd tools\nbash job.sh\n", "alt/tools/job.sh", "the variable CDPATH", 2),
+        ("background-cd", "cd support\ncd ../tools &\nwait\nbash job.sh\n", "support/job.sh", "a cd", 2),
+        ("pipeline-cd", "cd support\ncd ../tools | cat\nbash job.sh\n", "support/job.sh", "a cd", 2),
+        ("function-called", "enter() { cd tools; }\nenter\nbash job.sh\n", "tools/job.sh", "a function definition", 2),
+        ("physical-cd", "cd -P tools/link/..\nbash job.sh\n", "alt/job.sh", "a cd", 2),
+        ("quoted-backticks", 'seen="`cd tools; bash job.sh`"\nprintf "%s\\n" "$seen"\n', "tools/job.sh", "backticks", 2),
+        ("absolute-cd", 'cd "/opt/tools"\nbash job.sh\n', "tools/job.sh", "a cd", 2),
+        ("failed-cd", "cd support\ncd missing\nbash job.sh\n", "support/job.sh", "a cd", 2),
+        ("branch", "cd support\nif false; then cd ../tools; fi\nbash job.sh\n", "support/job.sh", "a cd", 2),
+        ("eval", "eval 'cd tools; bash job.sh'\n", "tools/job.sh", "eval", 2),
+        ("sourced cd", "source helpers/setup.sh\nbash job.sh\n", "tools/job.sh", "source", 2),
+        ("heredoc", "cat <<EOF\n$(cd tools; bash job.sh)\nEOF\n", "tools/job.sh", "a here-document that expands", 2),
+        ("parameter default", 'unset X\nv=${X:-$(cd tools; bash job.sh)}\nprintf "%s\\n" "$v"\n', "tools/job.sh", "a cd", 3),
+        ("search PATH", "PATH=tools:$PATH\njob.sh\n", "tools/job.sh", "the variable PATH", 2),
+        ("trap", "trap 'cd tools; bash job.sh' EXIT\n", "tools/job.sh", "trap", 2),
+        ("posix cd failure", "cd missing\nbash job.sh\n", "job.sh", "a cd", 2)]
+    # Data that bash evaluates as arithmetic or as a variable's name runs the commands a subscript in it holds:
+    # (name, the text after a bash shebang, which reads data/v.txt, that file's text, the construct the gate names,
+    # its line). Bash runs tools/job.sh in each, and the text names only the data file.
+    subscript_run = "a[$(bash tools/job.sh)]\n"
+    value_witnesses = [
+        ("arithmetic over a name", "x=$(cat data/v.txt)\n: $((x))\n", subscript_run,
+         "arithmetic over a variable, whose value bash evaluates as arithmetic", 3),
+        ("arithmetic over a command's output", ": $(( $(cat data/v.txt) ))\n", subscript_run,
+         "arithmetic over an expansion, whose value bash evaluates as arithmetic", 2),
+        ("indirect expansion", "n=$(cat data/v.txt)\n: \"${!n}\"\n", subscript_run,
+         "an indirect expansion ${!...}, which reads a value as a name", 3),
+        ("[[ -eq read as sh", "x=$(cat data/v.txt)\n[[ $x -eq 0 ]]\n", subscript_run,
+         "the -eq of [[ ... ]], which evaluates its operands as arithmetic or a name", 3),
+        (">& target", "x=$(cat data/v.txt)\n: >&\"$x\"\n", "$(bash tools/job.sh)\n",
+         "a >& whose target expands, which bash expands a second time when it is not a number", 3),
+        ("subscript assignment", "x=$(cat data/v.txt)\na[$x]=1\n", "b" + subscript_run[1:],
+         "an assignment to a subscript that is not a number, which bash evaluates as arithmetic", 3),
+        ("array element subscript", "x=$(cat data/v.txt)\na=([$x]=1)\n", "b" + subscript_run[1:],
+         "an array element whose subscript is not a number, which bash evaluates as arithmetic", 3),
+        ("integer variable assignment", "RANDOM=$(cat data/v.txt)\n", subscript_run,
+         "an assignment to RANDOM, whose value bash evaluates as arithmetic", 2),
+        ("let", "x=$(cat data/v.txt)\nlet y=x\n", subscript_run, "let, which evaluates its words as arithmetic", 3),
+        ("declare -i", "x=$(cat data/v.txt)\ndeclare -i y\ny=$x\n", subscript_run,
+         "declare -i, which makes a variable's value arithmetic or a name", 3),
+        ("declare -n", "x=$(cat data/v.txt)\ndeclare -n r=$x\n: \"$r\"\n", subscript_run,
+         "declare -n, which makes a variable's value arithmetic or a name", 3),
+        ("declare of a computed name", "x=$(cat data/v.txt)\ndeclare \"$x=1\"\n", subscript_run,
+         "declare \"$x=1\", whose name is not a plain variable's name", 3),
+        ("printf -v", "x=$(cat data/v.txt)\nprintf -v \"$x\" %s v\n", subscript_run,
+         "printf with $ for a variable's name, whose subscript bash evaluates as arithmetic", 3),
+        ("read", "x=$(cat data/v.txt)\nread -r \"$x\" <<< v\n", subscript_run,
+         "read with $ for a variable's name, whose subscript bash evaluates as arithmetic", 3),
+        ("test -v", "x=$(cat data/v.txt)\n[ -v \"$x\" ]\n", subscript_run,
+         "[ -v, which reads its operand as a variable's name", 3),
+        ("unquoted test word", "x=$(cat data/v.txt)\n[ $x ]\n", "-v a[$(bash<tools/job.sh)]\n",
+         "[ with $x not in double quotes, whose words may give -v and a name", 3),
+        ("computed test operator", "op=-v\nx=$(cat data/v.txt)\n[ \"$op\" \"$x\" ]\n", subscript_run,
+         "[ with \"$op\" before \"$x\", which may give -v and a name", 4)]
 
     for what, changes, said in (
             ("the reader's control: a helper a pinned entrypoint imports",
@@ -10318,17 +10454,18 @@ def selftest_in(d):
              "tools/ci-extra.sh (whole file, which .github/workflows/ci.yml names) differs from the pin"),
             ("a helper two imports deep", {"packages/a/scripts/deep.ts": "export const deep = 2;\n"},
              "packages/a/scripts/deep.ts (whole file, which packages/a/scripts/helper.ts imports) differs from the pin"),
-            ("a shell script that a followed script sources", {"tools/lib.sh": "bun test\n"},
+            ("a shell script that a followed script runs", {"tools/lib.sh": "bun test\n"},
              "tools/lib.sh (whole file, which scripts/ci.sh names) differs from the pin"),
             ("a product file that a helper imports", {"packages/a/src/product.ts": "export const product = 2;\n"},
              "packages/a/src/product.ts (whole file, which packages/a/scripts/gen.ts imports) differs from the pin"),
-            ("a file that a reviewed site reaches", {"tools/extra.sh": "bun test\n"},
-             f"tools/extra.sh (whole file, which the reviewed site scripts/ci.sh:{extra_line} reaches) differs from the pin"),
+            ("a file that a reviewed site reaches, which the site's review binds to", {"tools/extra.sh": "bun test\n"},
+             f"tools/extra.sh (whole file, which the reviewed site scripts/run-extra.sh:{extra_line} reaches) differs from the pin; "
+             f'scripts/run-extra.sh:{extra_line}: bash of a path given only when it runs {stale}: bash "$TOOLS/extra.sh"'),
             ("a reviewed site whose text changed",
-             {"scripts/ci.sh": ci_sh.replace('bash "$TOOLS/extra.sh"', 'bash "$TOOLS/other.sh"')},
-             "scripts/ci.sh (whole file) differs from the pin; tools/extra.sh, which the pin records, is no longer in the tree's "
-             f"CI surface; scripts/ci.sh:{extra_line}: bash of a path given only when it runs that no one has reviewed: "
-             'bash "$TOOLS/other.sh"'),
+             {"scripts/run-extra.sh": run_extra_sh.replace('bash "$TOOLS/extra.sh"', 'bash "$TOOLS/other.sh"')},
+             "scripts/run-extra.sh (whole file) differs from the pin; tools/extra.sh, which the pin records, is no longer in the "
+             f"tree's CI surface; scripts/run-extra.sh:{extra_line}: bash of a path given only when it runs that no one has "
+             'reviewed: bash "$TOOLS/other.sh"'),
             ("an import a followed helper cannot resolve",
              {"packages/a/scripts/helper.ts": ('import { deep } from "./deep";\nexport const helper = deep;\n'
                                                'import x from "./missing";\n')},
@@ -10356,9 +10493,10 @@ def selftest_in(d):
             ("a script that `npm run` reaches (lint, through check), and nothing else",
              {"package.json": pj(**{**root_pj, "scripts": {**root_scripts, "lint": "bun test ./x.test.ts"}})},
              "package.json (scripts, workspaces) differs from the pin"),
-            ("a script that runs another through a variable ($PM run lint)",
+            ("a script that runs another through a variable ($PM run lint), a site of the package script the gate reads",
              {"package.json": pj(**{**root_pj, "scripts": {**root_scripts, "check": "$PM run lint"}})},
-             "package.json (scripts, workspaces) differs from the pin"),
+             f"package.json (scripts, workspaces) differs from the pin; package.json:{check_line}: a command word given only "
+             'when it runs that no one has reviewed: "check": "$PM run lint"'),
             ("a script that no test, hook or workflow names",
              {"package.json": pj(**{**root_pj, "scripts": {**root_scripts, "build": "tsc -b --force"}})},
              "package.json (scripts, workspaces) differs from the pin"),
@@ -10383,10 +10521,10 @@ def selftest_in(d):
             ("an import of the runner it cannot resolve", {TS_RUNNER: base_tree[TS_RUNNER] + 'import { gone } from "./gone";\n'},
              f"{TS_RUNNER} (whole file) differs from the pin; {TS_RUNNER}:7: an import it cannot resolve that no one has reviewed: "
              'import { gone } from "./gone";'),
-            ("a new pwsh step that calls a computed path, in an upstream workflow",
+            ("a new pwsh step, a shell the gate does not read, in an upstream workflow: one opaque site for its run",
              {".github/workflows/ci.yml": ci_yml + "      - shell: pwsh\n        run: |\n          & $env:X --version\n"},
-             ".github/workflows/ci.yml (whole file) differs from the pin; .github/workflows/ci.yml:"
-             f"{new_step + 1}: a pwsh call of a path given only when it runs that no one has reviewed: & $env:X --version"),
+             ".github/workflows/ci.yml (whole file) differs from the pin; "
+             + opaque(".github/workflows/ci.yml", "the grammar of pwsh, which the gate does not read", 1, new_step + 1, new_step + 1)),
             ("a run of a computed path inside a quoted $(...) in a followed script", {"scripts/ci.sh": ci_sh + 'v="$(bash "$S")"\n'},
              "scripts/ci.sh (whole file) differs from the pin; scripts/ci.sh:"
              f'{len(ci_sh.splitlines()) + 1}: bash of a path given only when it runs that no one has reviewed: v="$(bash "$S")"'),
@@ -10420,20 +10558,1984 @@ def selftest_in(d):
              new_ts_site("a command word given only when it runs", "await Bun.$`${dir}/bin/tool --check`;")),
             ("a new execSync of a script built in a template", {"scripts/ci.ts": ci_ts + "cp.execSync(`bash ${script}`);\n"},
              new_ts_site("bash of a path given only when it runs", "cp.execSync(`bash ${script}`);")),
+            ("a new process.execve of a computed program", {"scripts/ci.ts": ci_ts + execve_call + "\n"},
+             new_ts_site("a command word given only when it runs", execve_call)),
+            ("a new execve imported from node:process under another name, whose script is given only when it runs (the "
+             "array's first element is its argv[0], no script)",
+             {"scripts/ci.ts": ci_ts + 'import { execve as ex } from "node:process"; ex("/bin/bash", ["bash", script]);\n'},
+             new_ts_site("bash of a path given only when it runs",
+                         'import { execve as ex } from "node:process"; ex("/bin/bash", ["bash", script]);')),
+            ("a new execve of a required process namespace, of a computed program",
+             {"scripts/ci.ts": ci_ts + 'const proc = require("node:process"); proc.execve(cmd, [cmd]);\n'},
+             new_ts_site("a command word given only when it runs", 'const proc = require("node:process"); proc.execve(cmd, [cmd]);')),
+            ("the script a process.execve's literal argv runs, past its argv[0]",
+             {"scripts/ci.ts": ci_ts + 'process.execve("/bin/bash", ["bash", "tools/execd.sh"]);\n', "tools/execd.sh": "echo execd\n"},
+             "scripts/ci.ts (whole file) differs from the pin; tools/execd.sh (whole file, which scripts/ci.ts runs) is new since "
+             "the pin"),
+            *((f"the script a process.execve's literal argv runs, its path spelled {how}: that file",
+               {"scripts/ci.ts": ci_ts + f'process.execve("/bin/bash", ["bash", {spelled}]);\n', "tools/user's.sh": "echo u\n"},
+               "scripts/ci.ts (whole file) differs from the pin; tools/user's.sh (whole file, which scripts/ci.ts runs) is new "
+               "since the pin") for how, spelled in execve_spellings),
+            ("a process.execve whose script's literal holds an escape whose value depends on how the code is read (\\1, a "
+             "legacy octal escape): a script given only when it runs",
+             {"scripts/ci.ts": ci_ts + 'process.execve("/bin/bash", ["bash", "tools/\\1.sh"]);\n'},
+             new_ts_site("bash of a path given only when it runs", 'process.execve("/bin/bash", ["bash", "tools/\\1.sh"]);')),
+            ("the reader's control: a process.execve only in a comment, in a string and in a test of whether it is there, which "
+             "names the file alone",
+             {"scripts/ci.ts": ci_ts + f'// {execve_call}\nconst s = "{execve_call}";\nif (process.execve) {{}}\n'},
+             "scripts/ci.ts (whole file) differs from the pin"),
+            # An argv the reader reads as words only when one array literal is the whole argument; an expression that
+            # starts with one is an argv it cannot read, as any other expression is.
+            ("a new process.execve whose argv is an expression that starts with an array literal (.concat)",
+             {"scripts/ci.ts": ci_ts + 'process.execve("/bin/bash", ["bash"].concat([script]));\n'},
+             new_ts_site("bash of a path given only when it runs", 'process.execve("/bin/bash", ["bash"].concat([script]));')),
+            ("a new Bun.spawnSync whose argv is an expression that starts with an array literal",
+             {"scripts/ci.ts": ci_ts + 'Bun.spawnSync(["bun"].concat([script]));\n'},
+             new_ts_site("a process call of a command given only when it runs", 'Bun.spawnSync(["bun"].concat([script]));')),
+            ("a new Bun.spawn whose {cmd} is an expression that starts with an array literal",
+             {"scripts/ci.ts": ci_ts + 'Bun.spawn({ cmd: ["bun"].concat([script]), cwd });\n'},
+             new_ts_site("a process call of a command given only when it runs", 'Bun.spawn({ cmd: ["bun"].concat([script]), cwd });')),
+            ("a new child_process spawn whose arguments are an expression that starts with an array literal",
+             {"scripts/ci.ts": ci_ts + 'cp.spawn("bash", ["-x"].concat([script]));\n'},
+             new_ts_site("bash of a path given only when it runs", 'cp.spawn("bash", ["-x"].concat([script]));')),
+            ("the reader's control: array literals that are the whole argument, with spaces before the next one or the "
+             "call's end, name the scripts they run",
+             {"scripts/ci.ts": ci_ts + 'Bun.spawn({ cmd: ["bun", "tools/cmd-whole.ts"] , stdout: "pipe" });\n'
+                                       'process.execve("/bin/bash", [ "bash", "tools/execve-whole.sh" ] );\n',
+              "tools/cmd-whole.ts": "export {};\n", "tools/execve-whole.sh": "echo whole\n"},
+             "scripts/ci.ts (whole file) differs from the pin; tools/cmd-whole.ts (whole file, which scripts/ci.ts runs) is new "
+             "since the pin; tools/execve-whole.sh (whole file, which scripts/ci.ts runs) is new since the pin"),
+            # The cmd of an object literal only when the object is the whole argument and the reader reads each of
+            # its properties; a second argument that starts with an object literal is the options only when that
+            # literal is all of it.
+            ("a new Bun.spawn whose argv is computed from an object literal that holds a cmd array",
+             {"scripts/ci.ts": ci_ts + 'Bun.spawn({ cmd: ["bun", "tools/wrong.ts"] }.cmd.slice(0, 1).concat([script]));\n',
+              "tools/wrong.ts": "export {};\n"},
+             new_ts_site("a process call of a command given only when it runs",
+                         'Bun.spawn({ cmd: ["bun", "tools/wrong.ts"] }.cmd.slice(0, 1).concat([script]));')),
+            ("a new Bun.spawn whose object spreads another before its cmd",
+             {"scripts/ci.ts": ci_ts + 'Bun.spawn({ ...opts, cmd: ["bun", "tools/wrong.ts"] });\n', "tools/wrong.ts": "export {};\n"},
+             new_ts_site("a process call of a command given only when it runs",
+                         'Bun.spawn({ ...opts, cmd: ["bun", "tools/wrong.ts"] });')),
+            ("a new child_process spawn whose arguments are computed from an object literal",
+             {"scripts/ci.ts": ci_ts + 'cp.spawn("bash", { a: ["tools/wrong.sh"] }.a);\n', "tools/wrong.sh": "echo wrong\n"},
+             new_ts_site("bash of a path given only when it runs", 'cp.spawn("bash", { a: ["tools/wrong.sh"] }.a);')),
+            ("the reader's control: a Bun.spawn object each of whose properties it reads, a method among them, names the "
+             "script its cmd runs",
+             {"scripts/ci.ts": ci_ts + 'Bun.spawn({ cmd: ["bun", "tools/cmd-method.ts"], onExit(p, c) { log(c); } });\n',
+              "tools/cmd-method.ts": "export {};\n"},
+             "scripts/ci.ts (whole file) differs from the pin; tools/cmd-method.ts (whole file, which scripts/ci.ts runs) is "
+             "new since the pin"),
+            # A runner's inline-code flag only before its first operand: after the script, it is the script's argument.
+            ("the script a spawn runs, given -c after it",
+             {"scripts/ci.ts": ci_ts + 'Bun.spawnSync(["bash", "tools/argv-probe.sh", "-c"]);\n',
+              "tools/argv-probe.sh": "echo probe\n"},
+             "scripts/ci.ts (whole file) differs from the pin; tools/argv-probe.sh (whole file, which scripts/ci.ts runs) is new "
+             "since the pin"),
+            ("a run of a computed path given -c after it, in a followed script", {"scripts/ci.sh": ci_sh + 'bash "$S" -c x\n'},
+             "scripts/ci.sh (whole file) differs from the pin; scripts/ci.sh:"
+             f'{len(ci_sh.splitlines()) + 1}: bash of a path given only when it runs that no one has reviewed: bash "$S" -c x'),
+            # A runner's options read by its table (TS_OPTIONS): one that takes a value takes it; one the reader does not
+            # read, code a runner is given on its standard input, and inline code given only when it runs are sites; and
+            # literal inline code is read, shell code as a script's text and JavaScript as a file's.
+            ("a new spawn and a followed script's line that give bash its code inline, known only when it runs",
+             {"scripts/ci.ts": ci_ts + 'Bun.spawnSync(["bash", "-c", script]);\n', "scripts/ci.sh": ci_sh + 'bash -c "$CODE"\n'},
+             "scripts/ci.sh (whole file) differs from the pin; scripts/ci.ts (whole file) differs from the pin; scripts/ci.sh:"
+             f'{len(ci_sh.splitlines()) + 1}: bash of inline code given only when it runs that no one has reviewed: bash -c "$CODE"; '
+             f"scripts/ci.ts:{len(ci_ts.splitlines()) + 1}: bash of inline code given only when it runs that no one has reviewed: "
+             'Bun.spawnSync(["bash", "-c", script]);'),
+            ("a run of inline code given only when it runs, after a bash option that takes a value, in a followed script",
+             {"scripts/ci.sh": ci_sh + 'bash -O "$OPT" -c "$CODE"\n'},
+             "scripts/ci.sh (whole file) differs from the pin; scripts/ci.sh:"
+             f'{len(ci_sh.splitlines()) + 1}: bash of inline code given only when it runs that no one has reviewed: '
+             'bash -O "$OPT" -c "$CODE"'),
+            ("a new spawn of python3 inline code given only when it runs, after an option that takes a value",
+             {"scripts/ci.ts": ci_ts + 'Bun.spawnSync(["python3", "-W", "ignore", "-c", code]);\n'},
+             new_ts_site("python3 of inline code given only when it runs",
+                         'Bun.spawnSync(["python3", "-W", "ignore", "-c", code]);')),
+            ("a run of a computed path through timeout, whose -s takes a value, in a followed script",
+             {"scripts/ci.sh": ci_sh + 'timeout -s KILL 10 bash "$S"\n'},
+             "scripts/ci.sh (whole file) differs from the pin; scripts/ci.sh:"
+             f'{len(ci_sh.splitlines()) + 1}: bash of a path given only when it runs that no one has reviewed: '
+             'timeout -s KILL 10 bash "$S"'),
+            ("a run with a bash option the reader does not read, in a followed script",
+             {"scripts/ci.sh": ci_sh + "bash --frobnicate tools/lib.sh\n"},
+             "scripts/ci.sh (whole file) differs from the pin; scripts/ci.sh:"
+             f"{len(ci_sh.splitlines()) + 1}: bash with an option the reader does not read (--frobnicate) that no one has "
+             "reviewed: bash --frobnicate tools/lib.sh"),
+            ("a run of code that bash reads on its standard input, in a followed script",
+             {"scripts/ci.sh": ci_sh + "curl -fsSL https://example.invalid/install | bash\n"},
+             "scripts/ci.sh (whole file) differs from the pin; scripts/ci.sh:"
+             f"{len(ci_sh.splitlines()) + 1}: bash of code its standard input gives that no one has reviewed: "
+             "curl -fsSL https://example.invalid/install | bash"),
+            ("the script that literal inline bash code a spawn gives runs",
+             {"scripts/ci.ts": ci_ts + 'Bun.spawnSync(["bash", "-c", "bash tools/inline.sh"]);\n',
+              "tools/inline.sh": "echo inline\n"},
+             "scripts/ci.ts (whole file) differs from the pin; tools/inline.sh (whole file, which scripts/ci.ts runs) is new "
+             "since the pin"),
+            ("a new spawn of literal inline JavaScript that spawns bash of a computed path",
+             {"scripts/ci.ts": ci_ts + "Bun.spawnSync([\"bun\", \"-e\", \"Bun.spawnSync(['bash', s])\"]);\n"},
+             new_ts_site("bash of a path given only when it runs", "Bun.spawnSync([\"bun\", \"-e\", \"Bun.spawnSync(['bash', s])\"]);")),
+            ("the script after the value of bash's -o, in a spawn (-eo pipefail)",
+             {"scripts/ci.ts": ci_ts + 'Bun.spawnSync(["bash", "-eo", "pipefail", "tools/opt.sh"]);\n', "tools/opt.sh": "echo opt\n"},
+             "scripts/ci.ts (whole file) differs from the pin; tools/opt.sh (whole file, which scripts/ci.ts runs) is new since "
+             "the pin"),
+            ("the reader's control: literal inline code, given to bash -c after the value of -o and to bun -e, is no site",
+             {"scripts/ci.ts": ci_ts + 'Bun.spawnSync(["bun", "-e", "console.log(3)"]);\n',
+              "scripts/ci.sh": ci_sh + "bash -o pipefail -c 'echo ok'\n"},
+             "scripts/ci.sh (whole file) differs from the pin; scripts/ci.ts (whole file) differs from the pin"),
+            # A method or a function that a name of TS_PROCESS_CALLS declares calls nothing.
+            ("an object's method that has the name of an imported execve",
+             {"scripts/ci.ts": ci_ts + 'import { execve } from "node:process"; const local = { execve(arg) { return arg; } };\n'},
+             "scripts/ci.ts (whole file) differs from the pin"),
+            ("a class's method, with a return type, that has the name of a required spawnSync",
+             {"scripts/ci.ts": ci_ts + "class K { spawnSync(cmd: string): string { return cmd; } }\n"},
+             "scripts/ci.ts (whole file) differs from the pin"),
+            ("the reader's control: a call of execve after a `{` and a call of spawnSync before a `:` in a conditional, "
+             "which a declaration test that read them as declarations would drop, are calls",
+             {"scripts/ci.ts": ci_ts + 'import { execve } from "node:process"; if (ok) { execve(cmd, [cmd]); }\n'
+                                       "const r = ok ? spawnSync(tool, []) : null;\n"},
+             new_ts_site("a command word given only when it runs",
+                         'import { execve } from "node:process"; if (ok) { execve(cmd, [cmd]); }')
+             + f"; scripts/ci.ts:{len(ci_ts.splitlines()) + 2}: a command word given only when it runs that no one has "
+               "reviewed: const r = ok ? spawnSync(tool, []) : null;"),
+            # A `{` on a later line than a call's parameters starts a block after the call: the call stays a call.
+            ("a new Bun.spawnSync of a computed script with a block on the next line",
+             {"scripts/ci.ts": ci_ts + 'Bun.spawnSync(["bun", script])\n{ void 0; }\n'},
+             new_ts_site("bun of a path given only when it runs", 'Bun.spawnSync(["bun", script])')),
+            ("a new call of an imported execve after a statement, with a block on the next line",
+             {"scripts/ci.ts": ci_ts + 'import { execve } from "node:process";\nexecve(cmd, [cmd])\n{ void 0; }\n'},
+             f"scripts/ci.ts (whole file) differs from the pin; scripts/ci.ts:{len(ci_ts.splitlines()) + 2}: a command word "
+             "given only when it runs that no one has reviewed: execve(cmd, [cmd])"),
+            ("the reader's control: a function declaration whose body starts on the next line calls nothing",
+             {"scripts/ci.ts": ci_ts + "function spawnSync(cmd: string)\n{ return cmd; }\n"},
+             "scripts/ci.ts (whole file) differs from the pin"),
+            # An optional call, and a global's as a property of globalThis.
+            ("a new optional call of process.execve", {"scripts/ci.ts": ci_ts + "process.execve?.(cmd, [cmd]);\n"},
+             new_ts_site("a command word given only when it runs", "process.execve?.(cmd, [cmd]);")),
+            ("a new Bun.spawn as a property of globalThis", {"scripts/ci.ts": ci_ts + "globalThis.Bun.spawn(command, { cwd });\n"},
+             new_ts_site("a process call of a command given only when it runs", "globalThis.Bun.spawn(command, { cwd });")),
+            ("the reader's control: process as another object's property, and an imported namespace as a property of "
+             "globalThis, are none of them",
+             {"scripts/ci.ts": ci_ts + "foo.process.execve(cmd, [cmd]);\nglobalThis.cp.fork(worker);\n"},
+             "scripts/ci.ts (whole file) differs from the pin"),
+            # A name that globalThis qualifies uses the global's own calls; a member of another value, with spaces or a
+            # comment around its dot, is none; and each use of a process call or module other than a call the reader
+            # reads (a destructuring it reads gives names) is a site, unless it is only tested.
+            ("a new execve of the global process through globalThis, where an import of node:child_process is named process",
+             {"scripts/ci.ts": ci_ts + 'import * as process from "node:child_process"; globalThis.process.execve(cmd, [cmd]);\n'},
+             new_ts_site("a command word given only when it runs",
+                         'import * as process from "node:child_process"; globalThis.process.execve(cmd, [cmd]);')),
+            ("a spawn of the global process through globalThis, which it has not, where an import of node:child_process is "
+             "named process: no process call, and no script named",
+             {"scripts/ci.ts": ci_ts + 'import * as process from "node:child_process"; '
+                                       'globalThis.process.spawn("bash", ["tools/wrong.sh"]);\n',
+              "tools/wrong.sh": "echo wrong\n"},
+             "scripts/ci.ts (whole file) differs from the pin"),
+            ("a Bun.spawn of globalThis that is a member of another value, with spaces and a comment around the dot: no "
+             "process call, and no script named",
+             {"scripts/ci.ts": ci_ts + 'foo. globalThis.Bun.spawn(["bash", "tools/wrong.sh"]);\n'
+                                       'foo /* c */ . Bun.spawn(["bash", "tools/wrong.sh"]);\n',
+              "tools/wrong.sh": "echo wrong\n"},
+             "scripts/ci.ts (whole file) differs from the pin"),
+            ("a new execve destructured from the global process",
+             {"scripts/ci.ts": ci_ts + "const { execve } = process; execve(cmd, [cmd]);\n"},
+             new_ts_site("a command word given only when it runs", "const { execve } = process; execve(cmd, [cmd]);")),
+            ("a new Bun.spawn taken as a value", {"scripts/ci.ts": ci_ts + "const sp = Bun.spawn; sp(command);\n"},
+             new_ts_site("a use of a process call it does not read", "const sp = Bun.spawn; sp(command);")),
+            ("a new execSync of a computed command, called on a require of node:child_process where it is required",
+             {"scripts/ci.ts": ci_ts + 'require("node:child_process").execSync(command);\n'},
+             new_ts_site("a process call of a command given only when it runs", 'require("node:child_process").execSync(command);')),
+            ("a new member of a require of node:child_process given only when it runs, called where it is required",
+             {"scripts/ci.ts": ci_ts + 'require("node:child_process")[name]("x");\n'},
+             new_ts_site("a use of a process call it does not read", 'require("node:child_process")[name]("x");')),
+            ("a new spawnSync of a computed script inside a spread",
+             {"scripts/ci.ts": ci_ts + 'const out = [...spawnSync("bash", [script]).output];\n'},
+             new_ts_site("bash of a path given only when it runs", 'const out = [...spawnSync("bash", [script]).output];')),
+            ("a new execve of process by a computed member with a literal key",
+             {"scripts/ci.ts": ci_ts + 'process["execve"](cmd, [cmd]);\n'},
+             new_ts_site("a command word given only when it runs", 'process["execve"](cmd, [cmd]);')),
+            ("the reader's control: tests of a process call, a type-only import from bun and a key with a process call's "
+             "name are no use of one",
+             {"scripts/ci.ts": ci_ts + 'import type { Subprocess } from "bun";\n'
+                                       'if (typeof Bun !== "undefined" && !!Bun.spawn) {}\nconst o = { spawnSync: 1 };\n'},
+             "scripts/ci.ts (whole file) differs from the pin"),
+            # The expression of a template's ${...} is code: a process call in it is read as any other.
+            ("a new Bun.spawnSync of a computed script inside a template's ${...}",
+             {"scripts/ci.ts": ci_ts + 'const out = `ran: ${Bun.spawnSync(["bash", script]).stdout}`;\n'},
+             new_ts_site("bash of a path given only when it runs",
+                         'const out = `ran: ${Bun.spawnSync(["bash", script]).stdout}`;')),
+            ("the script a Bun.spawnSync inside a template's ${...} runs, a string with a brace before it",
+             {"scripts/ci.ts": ci_ts + 'log(`${"}"} ${Bun.spawnSync(["bash", "tools/tmpl.sh"]).exitCode}`);\n',
+              "tools/tmpl.sh": "echo tmpl\n"},
+             "scripts/ci.ts (whole file) differs from the pin; tools/tmpl.sh (whole file, which scripts/ci.ts runs) is new "
+             "since the pin"),
+            ("the reader's control: a template's text that spells a process call, around a ${...} of data, is no call",
+             {"scripts/ci.ts": ci_ts + 'const s = `Bun.spawnSync(["bash", ${JSON.stringify(x)}])`;\n'},
+             "scripts/ci.ts (whole file) differs from the pin"),
+            # A call's working directory: a literal one is the directory its paths are below; one given only when it
+            # runs (a cwd that is no literal, options the reader does not read, a Bun shell's .cwd(dir), a shell's
+            # env -C "$D") makes a command that names a relative path a site, and the reader names none.
+            ("a new Bun.spawn of a script in a working directory given only when it runs",
+             {"scripts/ci.ts": ci_ts + 'Bun.spawn(["bash", "tools/cwd.sh"], { cwd: dir });\n', "tools/cwd.sh": "echo cwd\n"},
+             new_ts_site("bash in a working directory given only when it runs",
+                         'Bun.spawn(["bash", "tools/cwd.sh"], { cwd: dir });')),
+            ("a new Bun.spawn whose {cmd} object gives its working directory by a name",
+             {"scripts/ci.ts": ci_ts + 'Bun.spawn({ cmd: ["bash", "tools/cwd.sh"], cwd });\n', "tools/cwd.sh": "echo cwd\n"},
+             new_ts_site("bash in a working directory given only when it runs",
+                         'Bun.spawn({ cmd: ["bash", "tools/cwd.sh"], cwd });')),
+            ("a new Bun shell command whose working directory .cwd() gives only when it runs",
+             {"scripts/ci.ts": ci_ts + 'await Bun.$`bash tools/cwd.sh`.quiet().cwd(dir);\n', "tools/cwd.sh": "echo cwd\n"},
+             new_ts_site("bash in a working directory given only when it runs",
+                         "await Bun.$`bash tools/cwd.sh`.quiet().cwd(dir);")),
+            ("a new execFileSync of a relative program with options the reader does not read",
+             {"scripts/ci.ts": ci_ts + 'cp.execFileSync("./tools/cwd.sh", [], opts);\n', "tools/cwd.sh": "echo cwd\n"},
+             new_ts_site("cwd.sh in a working directory given only when it runs",
+                         'cp.execFileSync("./tools/cwd.sh", [], opts);')),
+            ("a run of a relative program in a directory env -C gives only when it runs, in a followed script",
+             {"scripts/ci.sh": ci_sh + 'env -C "$D" ./tools/cwd.sh\n', "tools/cwd.sh": "echo cwd\n"},
+             "scripts/ci.sh (whole file) differs from the pin; tools/cwd.sh (whole file, which scripts/ci.sh names) is new "
+             "since the pin; scripts/ci.sh:"
+             f'{len(ci_sh.splitlines()) + 1}: cwd.sh in a working directory given only when it runs that no one has '
+             'reviewed: env -C "$D" ./tools/cwd.sh'),
+            ("the reader's control: scripts below a literal working directory, and a program and a package that are no "
+             "paths in one given only when it runs, are named or no site",
+             {"scripts/ci.ts": ci_ts + 'Bun.spawn(["bash", "cwd-a.sh"], { cwd: "tools", stdout: "pipe" });\n'
+                                       'await Bun.$`bash cwd-b.sh`.cwd("tools");\n'
+                                       'cp.spawn("git", ["status"], { cwd: dir, stdio: "inherit" });\n'
+                                       'await Bun.$`bun x tsc -p tsconfig.json`.cwd(dir);\n',
+              "tools/cwd-a.sh": "echo a\n", "tools/cwd-b.sh": "echo b\n"},
+             "scripts/ci.ts (whole file) differs from the pin; tools/cwd-a.sh (whole file, which scripts/ci.ts runs) is new "
+             "since the pin; tools/cwd-b.sh (whole file, which scripts/ci.ts runs) is new since the pin"),
+            # Literal inline code in a language the reader does not read is a site; a Python module is the file
+            # Python runs for it, one opaque site of its whole text.
+            ("a new spawn of literal inline Python",
+             {"scripts/ci.ts": ci_ts + 'Bun.spawnSync(["python3", "-c", "import subprocess; subprocess.run([\'bash\', \'x.sh\'])"]);\n'},
+             new_ts_site("python3 of inline code the reader does not read",
+                         'Bun.spawnSync(["python3", "-c", "import subprocess; subprocess.run([\'bash\', \'x.sh\'])"]);')),
+            ("the file a Python module that a followed script runs is, one opaque site of its whole text",
+             {"scripts/ci.sh": ci_sh + "python3 -m tools.pymod\n", "tools/pymod.py": "print(1)\n"},
+             "scripts/ci.sh (whole file) differs from the pin; tools/pymod.py (whole file, which scripts/ci.sh names) is new "
+             "since the pin; tools/pymod.py:1: a file that python runs, whose text the reader does not read that no one has "
+             "reviewed: the text of lines 1-1"),
+            # A file that a command runs by its exact path, spaces and all, is pinned whole and read in the language it
+            # runs in (ts_run_reader): shell, for a shell runner or a file run by its path whose shebang names a shell
+            # or that has none (bash runs such a file as its own text); else one opaque site of its whole text.
+            ("scripts that a followed script, a helper and a workflow step run by exact paths with spaces, each pinned whole "
+             "as that one path",
+             {"scripts/ci.sh": ci_sh + 'bash "tools with spaces/job.sh"\n', "tools with spaces/job.sh": "echo sh\n",
+              "scripts/ci.ts": ci_ts + 'Bun.spawnSync(["bash", "tools with spaces/ts job.sh"]);\n',
+              "tools with spaces/ts job.sh": "echo ts\n",
+              ".github/workflows/ci.yml": ci_yml + '      - run: bash "tools with spaces/yml.sh"\n',
+              "tools with spaces/yml.sh": "echo yml\n"},
+             ".github/workflows/ci.yml (whole file) differs from the pin; scripts/ci.sh (whole file) differs from the pin; "
+             "scripts/ci.ts (whole file) differs from the pin; tools with spaces/job.sh (whole file, which scripts/ci.sh runs) "
+             "is new since the pin; tools with spaces/ts job.sh (whole file, which scripts/ci.ts runs) is new since the pin; "
+             "tools with spaces/yml.sh (whole file, which .github/workflows/ci.yml runs) is new since the pin"),
+            ("a file with no extension and no shebang that a followed script runs by bash, read as shell: its run of a "
+             "computed path is a site",
+             {"scripts/ci.sh": ci_sh + "bash scripts/phase\n", "scripts/phase": 'D=tools\nbash "$D"/job.sh\n'},
+             "scripts/ci.sh (whole file) differs from the pin; scripts/phase (whole file) is new since the pin; "
+             'scripts/phase:2: bash of a path given only when it runs that no one has reviewed: bash "$D"/job.sh'),
+            ("files that a followed script runs by their paths, read as shell: one with no shebang, and one whose env "
+             "shebang gives -S and an option",
+             {"scripts/ci.sh": ci_sh + "./tools/run\ntools/run-s --flag\n", "tools/run": 'bash "$X"\n',
+              "tools/run-s": '#!/usr/bin/env -S bash -e\nbash "$Y"\n'},
+             "scripts/ci.sh (whole file) differs from the pin; tools/run (whole file, which scripts/ci.sh names) is new since "
+             "the pin; tools/run-s (whole file, which scripts/ci.sh names) is new since the pin; tools/run:1: bash of a path "
+             'given only when it runs that no one has reviewed: bash "$X"; tools/run-s:2: bash of a path given only when it '
+             'runs that no one has reviewed: bash "$Y"'),
+            ("files that a followed script runs that the reader does not read: a Python script, a file whose env shebang "
+             "names python3, and a program file, one opaque site each of its whole text",
+             {"scripts/ci.sh": ci_sh + "python3 tools/x.py\n./tools/py-run\n./tools/prog\n", "tools/x.py": "import os\n",
+              "tools/py-run": "#!/usr/bin/env python3\nimport os\n", "tools/prog": "\x7fELF\x02\x01\x00\x00\n"},
+             "scripts/ci.sh (whole file) differs from the pin; tools/prog (whole file, which scripts/ci.sh names) is new since "
+             "the pin; tools/py-run (whole file, which scripts/ci.sh names) is new since the pin; tools/x.py (whole file, which "
+             "scripts/ci.sh names) is new since the pin; tools/prog:1: a program file, which the reader does not read that no "
+             "one has reviewed: the text of lines 1-1; tools/py-run:1: a file that python runs, whose text the reader does "
+             "not read that no one has reviewed: the text of lines 1-2; tools/x.py:1: a file that python runs, whose text "
+             "the reader does not read that no one has reviewed: the text of lines 1-1"),
+            # A command word with a slash is a file that runs, never a builtin a name of it spells; the reader's
+            # control: the builtin by its name alone runs nothing.
+            ("a file that a followed script runs by a relative path whose name is a builtin's, read as shell, never the "
+             "builtin: its run of a computed path is a site",
+             {"scripts/ci.sh": ci_sh + "./tools/command -v true\n", "tools/command": 'D=tools\nbash "$D/job.sh"\n'},
+             "scripts/ci.sh (whole file) differs from the pin; tools/command (whole file, which scripts/ci.sh names) is new "
+             'since the pin; tools/command:2: bash of a path given only when it runs that no one has reviewed: bash "$D/job.sh"'),
+            ("the reader's control: the builtin command -v by its name alone, in a followed script, runs nothing",
+             {"scripts/ci.sh": ci_sh + "command -v git\n"}, "scripts/ci.sh (whole file) differs from the pin"),
+            # Node runs a local node action's pre, main and post as JavaScript, whatever their names.
+            ("a local node action's main and post with no .js name, read as JavaScript: what they require pinned",
+             {"tools/act/action.yml": "runs:\n  using: node20\n  main: phase\n  post: after\n",
+              "tools/act/phase": 'const lib = require("./lib.js");\n', "tools/act/after": 'require("./post.cjs");\n',
+              "tools/act/post.cjs": "module.exports = 3;\n"},
+             "tools/act/action.yml (whole file, which .github/workflows/ci.yml uses) differs from the pin; tools/act/after "
+             "(whole file, which tools/act/action.yml runs) is new since the pin; tools/act/index.js, which the pin records, "
+             "is no longer in the tree's CI surface; tools/act/phase (whole file, which tools/act/action.yml runs) is new "
+             "since the pin; tools/act/post.cjs (whole file, which tools/act/after imports) is new since the pin"),
+            # A child_process call whose options give `shell` runs its words, joined, as that shell's text; the
+            # reader's control: options that give none, or no options, read as argv.
+            ("a spawnSync whose options give shell: true, in a followed helper: its words read as sh's text, the script a "
+             "command substitution in them runs pinned",
+             {"scripts/ci.ts": ci_ts + 'spawnSync("echo", ["$(bash tools/sub.sh)"], { shell: true });\n',
+              "tools/sub.sh": "echo sub\n"},
+             "scripts/ci.ts (whole file) differs from the pin; tools/sub.sh (whole file, which scripts/ci.ts runs) is new "
+             "since the pin"),
+            ("a spawn whose options give shell: true with a word given only when it runs, an execFileSync whose options the "
+             "reader does not read, and a spawnSync whose shell a relative path names, in a followed helper: a site each",
+             {"scripts/ci.ts": ci_ts + 'cp.spawn("bash", [script], { shell: true });\nrun("git", ["status"], opts);\n'
+                                       'spawnSync("echo", ["x"], { shell: "./tools/sh" });\n'},
+             "scripts/ci.ts (whole file) differs from the pin; "
+             f"scripts/ci.ts:{ts_lines + 1}: a process call of a command given only when it runs that no one has reviewed: "
+             'cp.spawn("bash", [script], { shell: true });; '
+             f"scripts/ci.ts:{ts_lines + 2}: a process call whose options the reader does not read, which may run its "
+             'command in a shell that no one has reviewed: run("git", ["status"], opts);; '
+             f"scripts/ci.ts:{ts_lines + 3}: a process call whose options the reader does not read, which may run its "
+             'command in a shell that no one has reviewed: spawnSync("echo", ["x"], { shell: "./tools/sh" });'),
+            ("a spawnSync and an execSync whose options give shell: undefined, a name a local binding may give any value, "
+             "in a followed helper: a site each",
+             {"scripts/ci.ts": ci_ts + 'spawnSync("echo", ["x"], { shell: undefined });\n'
+                                       'cp.execSync("true", { shell: undefined });\n'},
+             "scripts/ci.ts (whole file) differs from the pin; "
+             f"scripts/ci.ts:{ts_lines + 1}: a process call whose options the reader does not read, which may run its "
+             'command in a shell that no one has reviewed: spawnSync("echo", ["x"], { shell: undefined });; '
+             f"scripts/ci.ts:{ts_lines + 2}: a process call whose options the reader does not read, which may run its "
+             'command in a shell that no one has reviewed: cp.execSync("true", { shell: undefined });'),
+            ("the reader's control: a spawnSync whose options give shell: false, and an execFile given a callback, in a "
+             "followed helper, read as argv: the script named, no site",
+             {"scripts/ci.ts": ci_ts + 'spawnSync("bash", ["tools/argv.sh"], { shell: false, stdio: "inherit" });\n'
+                                       'cp.execFile("bash", ["tools/argv.sh"], () => {});\n',
+              "tools/argv.sh": "echo argv\n"},
+             "scripts/ci.ts (whole file) differs from the pin; tools/argv.sh (whole file, which scripts/ci.ts runs) is new "
+             "since the pin"),
+            # exec and execSync run their command line in the shell their options give, as the calls above do; fork
+            # runs its module with the program its options' execPath gives. The reader's control: no options, shell:
+            # true or /bin/sh read as sh, and a fork with no execPath runs its module with node.
+            ("an execSync whose options give a shell by a relative path, and an exec whose options give zsh, in a followed "
+             "helper: a site each",
+             {"scripts/ci.ts": ci_ts + 'cp.execSync("true", { shell: "./tools/sh" });\n'
+                                       'cp.exec("bash tools/exec.sh", { shell: "zsh" }, () => {});\n',
+              "tools/exec.sh": "echo exec\n"},
+             "scripts/ci.ts (whole file) differs from the pin; "
+             f"scripts/ci.ts:{ts_lines + 1}: a process call whose options the reader does not read, which may run its "
+             'command in a shell that no one has reviewed: cp.execSync("true", { shell: "./tools/sh" });; '
+             f"scripts/ci.ts:{ts_lines + 2}: shell text the reader does not read whole: the grammar of zsh, which the gate "
+             f"does not read (its line 1) that no one has reviewed: the shell text of lines {ts_lines + 2}-{ts_lines + 2}"),
+            ("the reader's control: an execSync with no options, and an exec and an execSync whose options give shell: "
+             "true and /bin/sh, in a followed helper, read as sh's text: the scripts they run named, no site",
+             {"scripts/ci.ts": ci_ts + 'cp.execSync("bash tools/e1.sh");\n'
+                                       'cp.exec("bash tools/e2.sh", { shell: true }, () => {});\n'
+                                       'cp.execSync("bash tools/e3.sh", { shell: "/bin/sh", stdio: "inherit" });\n',
+              "tools/e1.sh": "echo 1\n", "tools/e2.sh": "echo 2\n", "tools/e3.sh": "echo 3\n"},
+             "scripts/ci.ts (whole file) differs from the pin; tools/e1.sh (whole file, which scripts/ci.ts runs) is new "
+             "since the pin; tools/e2.sh (whole file, which scripts/ci.ts runs) is new since the pin; tools/e3.sh (whole "
+             "file, which scripts/ci.ts runs) is new since the pin"),
+            ("a fork whose options give execPath by a relative path, in a followed helper: that file runs the module, "
+             "pinned and read as its shebang gives, the module a word it is given, pinned whole as data; one whose "
+             "execPath is no literal: a site",
+             {"scripts/ci.ts": ci_ts + 'cp.fork("tools/mod.cjs", [], { execPath: "./tools/runner" });\n'
+                                       'cp.fork("tools/mod.cjs", { execPath: runner });\n',
+              "tools/mod.cjs": "module.exports = 1;\n", "tools/runner": '#!/bin/bash\nbash "$X"\n'},
+             "scripts/ci.ts (whole file) differs from the pin; tools/mod.cjs (whole file, which scripts/ci.ts reads) is "
+             "new since the pin; tools/runner (whole file, which scripts/ci.ts runs) is new "
+             f"since the pin; scripts/ci.ts:{ts_lines + 2}: a command word given only when it runs that no one has "
+             'reviewed: cp.fork("tools/mod.cjs", { execPath: runner });; tools/runner:2: bash of a path given only when it '
+             'runs that no one has reviewed: bash "$X"'),
+            # fork runs its module with node when its options give no execPath, or one no binding can change (null,
+            # ""); `undefined` is a name a local may bind (const undefined = "./tools/wrap.sh"), so an execPath it
+            # gives, as any name gives one, is a command word given only when it runs.
+            ("the reader's control: a fork with no options, and one whose execPath is null, in a followed helper, run "
+             "their modules with node: each module pinned, no site",
+             {"scripts/ci.ts": ci_ts + 'cp.fork("tools/m1.cjs");\n'
+                                       'cp.fork("tools/m2.cjs", [], { execPath: null, stdio: "inherit" });\n',
+              "tools/m1.cjs": "module.exports = 1;\n", "tools/m2.cjs": "module.exports = 2;\n"},
+             "scripts/ci.ts (whole file) differs from the pin; tools/m1.cjs (whole file, which scripts/ci.ts runs) is new "
+             "since the pin; tools/m2.cjs (whole file, which scripts/ci.ts runs) is new since the pin"),
+            ("a fork whose execPath is the name undefined, which a local binding gives a wrapper's path, and one whose "
+             "execPath is that path under another name, in a followed helper: a site each, the module pinned only as "
+             "data (a word given to a program the reader does not know), not read as code",
+             {"scripts/ci.ts": ci_ts + fork_shadowed + "\n" + fork_renamed + "\n",
+              "tools/m1.cjs": "module.exports = 1;\n", "tools/wrap.sh": '#!/bin/bash\nexec node "$@"\n'},
+             f"scripts/ci.ts (whole file) differs from the pin; tools/m1.cjs (whole file, which scripts/ci.ts reads) is "
+             f"new since the pin; scripts/ci.ts:{ts_lines + 1}: a command word given only "
+             f"when it runs that no one has reviewed: {fork_shadowed}; scripts/ci.ts:{ts_lines + 2}: a command word given "
+             f"only when it runs that no one has reviewed: {fork_renamed}"),
+            # A command of a program that may run what its words give is a site (ts_program_why): one the reader does
+            # not know, and a known one given a word that runs a program, or a word given only when it runs that may
+            # be one; the reader's control: plain programs, and known ones whose words run none.
+            ("programs the reader does not know, in a followed script: awk (whose system() runs a program), perl -e and "
+             "find -exec",
+             {"scripts/ci.sh": ci_sh + f"{awk_line}\n{perl_line}\n{find_line}\n"},
+             new_sh_sites((unknown("awk"), awk_line), (unknown("perl"), perl_line), (unknown("find"), find_line))),
+            ("known programs given a word that runs a program, in a followed script: tar -I, tar's old-style letters, a "
+             "prefix of tar's --to-command, git -c, sed's e flag and curl -K",
+             {"scripts/ci.sh": ci_sh + "".join(line + "\n" for _, line in runs_words)}, new_sh_sites(*runs_words)),
+            ("known programs given a word that runs gives, which may be an option that runs a program, in a followed "
+             "script: git's operand and subcommand, tar's option, xargs giving git words, and sed's script",
+             {"scripts/ci.sh": ci_sh + "".join(line + "\n" for _, line in given_words)}, new_sh_sites(*given_words)),
+            ("the reader's control: plain programs, and known programs whose words, literal or given when it runs, run "
+             "none, in a followed script: no site",
+             {"scripts/ci.sh": ci_sh + 'grep -r "$PATTERN" .\n' + "sed -e 's/a/b/g' -e '/^#/d' list.txt\n"
+                                       'tar -xzf "dist/$NAME.tgz" -C out\ntar --to-stdout -xf a.tar\ngit status --short\n'
+                                       'git log --oneline -- "$P"\ncurl -fsSL --output="out/$F" https://example.invalid\n'},
+             "scripts/ci.sh (whole file) differs from the pin"),
+            ("a new step and a new spawn of make, a program the reader does not know",
+             {".github/workflows/ci.yml": ci_yml + "      - run: make check\n",
+              "scripts/ci.ts": ci_ts + 'Bun.spawnSync(["make", "check"]);\n'},
+             ".github/workflows/ci.yml (whole file) differs from the pin; scripts/ci.ts (whole file) differs from the pin; "
+             f".github/workflows/ci.yml:{new_step - 1}: {unknown('make')} that no one has reviewed: - run: make check; "
+             f'scripts/ci.ts:{len(ci_ts.splitlines()) + 1}: {unknown("make")} that no one has reviewed: '
+             'Bun.spawnSync(["make", "check"]);'),
+            ("an export of TAR_OPTIONS, which tar reads as its options, in a followed script",
+             {"scripts/ci.sh": ci_sh + "export TAR_OPTIONS=--to-command=bash\n"},
+             sh_opaque("the variable TAR_OPTIONS", 1, 1)),
+            # Each name of the global object (TS_GLOBAL_OBJECTS) reaches the globals; a re-export of a process module
+            # is a use of one the reader does not read.
+            ("a new Bun.spawn of a computed script through self, and a new execve through window",
+             {"scripts/ci.ts": ci_ts + 'self.Bun.spawn(["bash", script]);\nwindow.process.execve(cmd, [cmd]);\n'},
+             new_ts_site("bash of a path given only when it runs", 'self.Bun.spawn(["bash", script]);')
+             + f"; scripts/ci.ts:{len(ci_ts.splitlines()) + 2}: a command word given only when it runs that no one has "
+               "reviewed: window.process.execve(cmd, [cmd]);"),
+            ("a new re-export of node:child_process",
+             {"scripts/ci.ts": ci_ts + 'export { spawn as start } from "node:child_process";\n'},
+             new_ts_site("a use of a process call it does not read", 'export { spawn as start } from "node:child_process";')),
+            # A shell command word that expands is a site; a command substitution is part of the word it stands in.
+            ("a run of a program that a variable's value starts, in a followed script",
+             {"scripts/ci.sh": ci_sh + '"${TOOLS}/run.sh" --flag\n'},
+             "scripts/ci.sh (whole file) differs from the pin; scripts/ci.sh:"
+             f'{len(ci_sh.splitlines()) + 1}: a command word given only when it runs that no one has reviewed: '
+             '"${TOOLS}/run.sh" --flag'),
+            ("the reader's control: an assignment whose value a command substitution starts runs no command of its rest",
+             {"scripts/ci.sh": ci_sh + 'dir=$(dirname "$0")/$link\n'},
+             "scripts/ci.sh (whole file) differs from the pin"),
+            ("a run of scripts a glob gives and of a program below the home directory, in a followed script",
+             {"scripts/ci.sh": ci_sh + "bash tools/*.sh\n~/bin/run --flag\n"},
+             "scripts/ci.sh (whole file) differs from the pin; scripts/ci.sh:"
+             f"{len(ci_sh.splitlines()) + 1}: bash of a path given only when it runs that no one has reviewed: bash tools/*.sh; "
+             f"scripts/ci.sh:{len(ci_sh.splitlines()) + 2}: a command word given only when it runs that no one has reviewed: "
+             "~/bin/run --flag"),
+            # A word that holds `[...]` is a glob, which expands; the test command `[` and its `]` are none.
+            ("a run of scripts a bracket glob gives, in a followed script",
+             {"scripts/ci.sh": ci_sh + "bash tools/t[0-9].sh\n"},
+             "scripts/ci.sh (whole file) differs from the pin; scripts/ci.sh:"
+             f"{len(ci_sh.splitlines()) + 1}: bash of a path given only when it runs that no one has reviewed: "
+             "bash tools/t[0-9].sh"),
+            ("the reader's control: the test command [ and its ] are no glob, in a followed script",
+             {"scripts/ci.sh": ci_sh + "[ -f tools/br.sh ] && bash tools/br.sh\n", "tools/br.sh": "echo br\n"},
+             "scripts/ci.sh (whole file) differs from the pin; tools/br.sh (whole file, which scripts/ci.sh names) is new "
+             "since the pin"),
+            # The gate models no cd, pushd or popd: shell text that holds one is one opaque site, the whole text, for a
+            # person to read and say what it reaches.
+            ("a cd to a literal directory before a run of a script in it, in a followed script: one opaque site",
+             {"scripts/ci.sh": ci_sh + "cd tools\nbash lit.sh\n", "tools/lit.sh": "echo lit\n"}, sh_opaque("a cd", 1, 2)),
+            ("a cd to a directory given only when it runs, in a followed script: one opaque site",
+             {"scripts/ci.sh": ci_sh + 'cd "$D"\nbash tools/comp.sh\n'}, sh_opaque("a cd", 1, 2)),
+            ("a pushd and a popd, in a followed script: one opaque site",
+             {"scripts/ci.sh": ci_sh + "pushd tools\nbash lit.sh\npopd\nbash tools/after.sh\n", "tools/lit.sh": "echo lit\n"},
+             sh_opaque("a pushd", 1, 4)),
+            ("a cd in a subshell and in a function body, in a followed script: one opaque site",
+             {"scripts/ci.sh": ci_sh + '(cd "$D" && bash tools/in.sh)\nf() {\n  cd "$D"\n  bash tools/fin.sh\n}\n'},
+             sh_opaque("a cd", 1, 5)),
+            ("a cd in a command substitution, in a followed script: one opaque site, and the literal path it names pinned",
+             {"scripts/ci.sh": ci_sh + 'here=$(cd "$(dirname "$0")" && pwd)\nbash tools/ctl.sh\n', "tools/ctl.sh": "echo ctl\n"},
+             sh_opaque("a cd", 1, 2).replace("; ", "; tools/ctl.sh (whole file, which scripts/ci.sh names) is new since the pin; ", 1)),
+            ("a cd with CDPATH set on its line, in a followed script: one opaque site, for the variable",
+             {"scripts/ci.sh": ci_sh + "(CDPATH=/x cd tools && bash c.sh)\n"}, sh_opaque("the variable CDPATH", 1, 1)),
+            ("a cd in a { ...; } group, in a followed script: one opaque site",
+             {"scripts/ci.sh": ci_sh + "{ cd tools; }\nbash grp.sh\n", "tools/grp.sh": "echo grp\n"}, sh_opaque("a cd", 1, 2)),
+            ("a cd in a Bun shell command: one opaque site for its text",
+             {"scripts/ci.ts": ci_ts + "await $`cd tools && bash lit.sh`;\n", "tools/lit.sh": "echo lit\n"},
+             "scripts/ci.ts (whole file) differs from the pin; " + opaque("scripts/ci.ts", "a cd", 1, ts_lines + 1, ts_lines + 1)),
+            ("a cd in the literal code a spawn gives bash: one opaque site for that code",
+             {"scripts/ci.ts": ci_ts + 'Bun.spawnSync(["bash", "-c", "cd tools; bash job.sh"]);\n', "tools/job.sh": "echo job\n"},
+             "scripts/ci.ts (whole file) differs from the pin; " + opaque("scripts/ci.ts", "a cd", 1, ts_lines + 1, ts_lines + 1)),
+            # A workflow step's working directory, which ts_steps joins, is a site when an expression gives it; a cd in
+            # its run makes the run one opaque site.
+            ("a new workflow step whose working directory an expression gives, and one whose run cds",
+             {".github/workflows/ci.yml": ci_yml + "      - run: bash ./w.sh\n        working-directory: ${{ matrix.dir }}\n"
+                                                    '      - run: |\n          cd "$X"\n          bash scripts/w.sh\n'},
+             ".github/workflows/ci.yml (whole file) differs from the pin; .github/workflows/ci.yml:"
+             f"{yml_lines + 1}: a working directory given only when it runs that no one has reviewed: - run: bash ./w.sh; "
+             + opaque(".github/workflows/ci.yml", "a cd", 1, yml_lines + 4, yml_lines + 5)),
+            # One missed-site fixture through each other intake route (a followed script's are the witnesses below): a
+            # composite action's step and a package's script, each one opaque site.
+            ("a cd in a composite action's run: one opaque site",
+             {".github/actions/setup/action.yml": base_tree[".github/actions/setup/action.yml"]
+              + "    - run: cd tools && bash job.sh\n      shell: bash\n", "tools/job.sh": "echo job\n"},
+             ".github/actions/setup/action.yml (whole file) differs from the pin; "
+             + opaque(".github/actions/setup/action.yml", "a cd", 1, 6, 6)),
+            ("a cd in a package's script: one opaque site",
+             {"packages/a/package.json": pj(**{**a_pj, "scripts": {**a_pj["scripts"], "prep": "cd tools && bash y.sh"}})},
+             "packages/a/package.json (exports, scripts) differs from the pin; packages/a/tools/y.sh, which the pin records, is no "
+             "longer in the tree's CI surface; "
+             + opaque("packages/a/package.json", "a cd", 1, prep_line, prep_line)),
+            # The design check's witnesses (review.py's nine, which bash runs as named, and other-probes.py's): each
+            # target outside .github/ and scripts/, so that pinning those whole hides no miss; each one opaque site but
+            # the [[ one, which the gate reads to its exact site.
+            *[(f"the witness {name}: bash runs {target}; one opaque site",
+               {"scripts/ci.sh": "#!/bin/bash\n" + body, target: "echo job\n", "helpers/setup.sh": "cd tools\n"},
+               "; ".join(sorted(["scripts/ci.sh (whole file) differs from the pin", ci_sh_gone]
+                                + [f"{p} (whole file, which scripts/ci.sh names) is new since the pin"
+                                   for p in ("helpers/setup.sh", target) if p in body.split()]))
+               + "; " + opaque("scripts/ci.sh", construct, at, 1, 1 + body.count("\n")))
+              for name, body, target, construct, at in witnesses],
+            # The value witnesses: the data file is pinned as a file the script names, tools/job.sh is not, and the
+            # text is one opaque site.
+            *[(f"the witness {name}: data/v.txt makes bash run tools/job.sh; one opaque site",
+               {"scripts/ci.sh": "#!/bin/bash\n" + body, "data/v.txt": data, "tools/job.sh": "echo job\n"},
+               "; ".join(sorted(["scripts/ci.sh (whole file) differs from the pin", ci_sh_gone,
+                                 "data/v.txt (whole file, which scripts/ci.sh names) is new since the pin"]))
+               + "; " + opaque("scripts/ci.sh", construct, at, 1, 1 + body.count("\n")))
+              for name, body, data, construct, at in value_witnesses],
+            ("the witness bracket-after-test: the quoted ]] in [[ ends no test, and the glob after it is a site",
+             {"scripts/ci.sh": '#!/bin/bash\nif [[ x != "]]" ]]; then bash tools/t[0-9].sh; fi\n', "tools/t7.sh": "echo t7\n"},
+             f"scripts/ci.sh (whole file) differs from the pin; {ci_sh_gone}; scripts/ci.sh:2: bash of a path given only when "
+             'it runs that no one has reviewed: if [[ x != "]]" ]]; then bash tools/t[0-9].sh; fi'),
+            ("the witness bracket-after-test in a workflow step, read as bash reads [[",
+             {".github/workflows/ci.yml": ci_yml + '      - run: if [[ x != "]]" ]]; then bash tools/t[0-9].sh; fi\n'},
+             f".github/workflows/ci.yml (whole file) differs from the pin; .github/workflows/ci.yml:{yml_lines + 1}: bash of a "
+             'path given only when it runs that no one has reviewed: - run: if [[ x != "]]" ]]; then bash tools/t[0-9].sh; fi'),
+            ("the witness [[ -v in a workflow step, read as bash reads [[: one opaque site",
+             {".github/workflows/ci.yml": ci_yml + "      - run: x=$(cat data/v.txt); [[ -v $x ]]\n",
+              "data/v.txt": subscript_run, "tools/job.sh": "echo job\n"},
+             ".github/workflows/ci.yml (whole file) differs from the pin; data/v.txt (whole file, which "
+             ".github/workflows/ci.yml names) is new since the pin; "
+             + opaque(".github/workflows/ci.yml", "the -v of [[ ... ]], which evaluates its operands as arithmetic or a name",
+                      1, yml_lines + 1, yml_lines + 1)),
+            # The precision controls: a fixed-root literal command and inert quoted text stay exact, not opaque.
+            ("the reader's control: a run of a literal path below the root, in a followed script, names it alone",
+             {"scripts/ci.sh": ci_sh + "bash tools/fixed.sh\n", "tools/fixed.sh": "echo fixed\n"},
+             "scripts/ci.sh (whole file) differs from the pin; tools/fixed.sh (whole file, which scripts/ci.sh names) is new "
+             "since the pin"),
+            ("the reader's control: quoted text that spells cd, eval, source and trap runs none of them, in a followed script",
+             {"scripts/ci.sh": ci_sh + "echo 'cd tools; bash job.sh'\nprintf '%s\\n' \"eval x; source y; trap z\"\n"},
+             "scripts/ci.sh (whole file) differs from the pin"),
+            ("the reader's control: numbers, plain names and quoted test operands evaluate no value, in a followed script",
+             {"scripts/ci.sh": ci_sh + 'n=$#\n[ "$#" -lt 2 ] || echo "${#n}"\nwhile IFS= read -r line; do echo "$line"; done'
+                                       ' < /dev/null\n[ -f "$n" ] && [ "$n" = x ] && echo "${n:1:2}" $(( ${#n} + 1 ))\n'},
+             "scripts/ci.sh (whole file) differs from the pin"),
             ("the reader's control: the module a followed helper's spawn preloads, its code given inline",
              {"packages/a/scripts/preload.ts": planted_ts}, changed_callee("packages/a/scripts/preload.ts")),
             ("a new spawn whose -r module is computed", {"scripts/ci.ts": ci_ts + 'Bun.spawnSync(["bun", "-r", pre, "x.ts"]);\n'},
              new_ts_site("bun preload of a path given only when it runs", 'Bun.spawnSync(["bun", "-r", pre, "x.ts"]);')),
             ("a new spawn whose --import= module is built in a template",
-             {"scripts/ci.ts": ci_ts + 'Bun.spawnSync(["bun", `--import=${pre}`, "-e", code]);\n'},
-             new_ts_site("bun preload of a path given only when it runs", 'Bun.spawnSync(["bun", `--import=${pre}`, "-e", code]);')),
+             {"scripts/ci.ts": ci_ts + 'Bun.spawnSync(["bun", `--import=${pre}`, "-e", "console.log(3)"]);\n'},
+             new_ts_site("bun preload of a path given only when it runs",
+                         'Bun.spawnSync(["bun", `--import=${pre}`, "-e", "console.log(3)"]);')),
+            # A command that reads a literal path in a working directory given only when it runs: a site when a file
+            # of the tree ends in that path, which the reader cannot pin; the reader's control: a literal directory.
+            ("a command that reads a literal path in a working directory given only when it runs (env -C of a command "
+             "substitution), in a followed script, a file of the tree ending in that path: a site",
+             {"scripts/ci.sh": ci_sh + "env -C \"$(printf %s demo)\" cat 'tools with spaces/dir.txt'\n",
+              "demo/tools with spaces/dir.txt": "tools\n"},
+             new_sh_sites(("cat in a working directory given only when it runs",
+                           "env -C \"$(printf %s demo)\" cat 'tools with spaces/dir.txt'"))),
+            ("the reader's control: that command with a literal working directory (env -C demo), in a followed script, "
+             "reads the file below it, pinned whole",
+             {"scripts/ci.sh": ci_sh + "env -C demo cat 'tools with spaces/dir.txt'\n", "demo/tools with spaces/dir.txt": "tools\n"},
+             "demo/tools with spaces/dir.txt (whole file, which scripts/ci.sh reads) is new since the pin; scripts/ci.sh "
+             "(whole file) differs from the pin"),
+            # An import of a process module, its specifier as the code gives it (an escape decoded), is a site.
+            ("an import of a process module whose specifier an escape spells, in a followed helper: a site",
+             {"scripts/ci.ts": ci_ts + 'const { execSync: ex } = require("node:child_pro\\x63ess");\nex("bash tools/job.sh");\n'},
+             new_ts_site("a use of a process call it does not read",
+                         'const { execSync: ex } = require("node:child_pro\\x63ess");')),
+            # A file a process call only removes (TS_NO_READ) is no read; the reader's control: one it reads.
+            ("a file that a followed helper's process call only removes (rm -f), whose bytes no program reads: not pinned",
+             {"scripts/ci.ts": ci_ts + 'Bun.spawnSync(["rm", "-f", "tools/lock.txt"]);\n', "tools/lock.txt": "lock\n"},
+             "scripts/ci.ts (whole file) differs from the pin"),
+            ("the reader's control: a file that a followed helper's process call reads (cat), pinned whole as data",
+             {"scripts/ci.ts": ci_ts + 'Bun.spawnSync(["cat", "tools/lock.txt"]);\n', "tools/lock.txt": "lock\n"},
+             "scripts/ci.ts (whole file) differs from the pin; tools/lock.txt (whole file, which scripts/ci.ts reads) is new "
+             "since the pin"),
+            # A template whose last ${...} ends in the name from closes with a quote that opens no literal (ts_imports).
+            ("a template whose last ${...} ends in the name from, in a followed helper, which is no import: no site",
+             {"scripts/ci.ts": ci_ts + "const m = (from: string) => `${from} is still here`;\n"},
+             "scripts/ci.ts (whole file) differs from the pin"),
             ("a run of a computed --require module in a followed script", {"scripts/ci.sh": ci_sh + "bun --require \"$PRE\" -e 'x'\n"},
              "scripts/ci.sh (whole file) differs from the pin; scripts/ci.sh:"
              f"{len(ci_sh.splitlines()) + 1}: bun preload of a path given only when it runs that no one has reviewed: "
              "bun --require \"$PRE\" -e 'x'")):
         r, _ = drift(made(dvar, changes))
+        check(f"ts-drift: {what} reads UNKNOWN naming it", (r["status"], r["failures"], masked(unread_part(r))),
+              ("UNKNOWN", [], f"not read: {said}"))
+    # The new process.execve site above, read by a person who writes its review and pins the tree again: the pin
+    # first writes that site, and only it, unreviewed and stops; what made that tree UNKNOWN was the site no one
+    # had reviewed, and the review alone makes it PASS; each site the pin then writes records its source.
+    execve_pin = os.path.join(d, "execve-pin.json")
+    shutil.copyfile(pin, execve_pin)
+    made(dvar, {"scripts/ci.ts": ci_ts + execve_call + "\n"})
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            cmd_ts_drift_pin(dvar, [], execve_pin)
+        execve_stop = None
+    except SystemExit as e:
+        execve_stop = str(e.code).split(" (")[0]
+    execve_pinned = json.load(open(execve_pin))
+    execve_new = [(s["path"], s["line"], s["kind"]) for s in execve_pinned["sites"] if s["reaches"] is None]
+    for s in execve_pinned["sites"]:
+        if s["reaches"] is None:
+            s["reaches"], s["review"] = [], "the running bun becomes the program argv names; no tree file"
+    json.dump(execve_pinned, open(execve_pin, "w"))
+    with contextlib.redirect_stdout(io.StringIO()):
+        cmd_ts_drift_pin(dvar, [], execve_pin)
+    r, _ = drift(dvar, pin_path=execve_pin)
+    check("ts-drift: the reader's control: that process.execve site, which the pin first writes unreviewed and stops on, "
+          "reviewed and pinned again, reads PASS",
+          (execve_stop, execve_new, r["status"], r["failures"],
+           sorted({len(s.get("source") or "") for s in json.load(open(execve_pin))["sites"]})),
+          ("::error::1 sites are not reviewed",
+           [("scripts/ci.ts", len(ci_ts.splitlines()) + 1, "a command word given only when it runs")], "PASS", [], [64]))
+
+    # A review binds to its source: the site's file (an opaque site's own text and context), the modules that file
+    # imports and the files the review says it reaches. A change to any of them leaves the review in the pin, not
+    # reviewed, UNKNOWN until a person reads the site again and sets its source to the one named, which a re-pin
+    # alone does not do; then PASS, the files they now say it reaches pinned.
+    def pin_stop(t, p):
+        """Pin T into P with P's own modes: the stop it gives, or None."""
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                cmd_ts_drift_pin(t, [], p)
+            return None
+        except SystemExit as e:
+            return str(e.code)
+
+    def read_again(t, p, reaches):
+        """A person pins tree T into P, reads each site P then holds as not reviewed, writes what it reaches
+        (REACHES: {(path, line): files}, else []) and sets its source to the one to confirm, then pins again: (that
+        pin's stop, {(path, line): the source they set})."""
+        pin_stop(t, p)
+        _, _, sites = ts_surface(t, read_pin(p)[0]["sites"])
+        confirm = {(s["path"], s["line"]): s["confirm"] for s in sites if not ts_reviewed(s)}
+        held = json.load(open(p))
+        for s in held["sites"]:
+            if (s["path"], s["line"]) in confirm:
+                s["reaches"], s["review"] = reaches.get((s["path"], s["line"]), []), "read again"
+                s["source"] = confirm[(s["path"], s["line"])]
+        json.dump(held, open(p, "w"))
+        return pin_stop(t, p), confirm
+
+    stale_pin = os.path.join(d, "stale-pin.json")
+    jobs = {"tools/job.sh": "echo tools\n", "alt/job.sh": "echo alt\n"}
+    bash_d = 'Bun.spawnSync(["bash", `${D}/job.sh`]);'
+    # A step whose env reads an earlier step's outputs (steps.<id>.outputs), or the outputs of a job it needs
+    # (needs.<id>.outputs, which that job's outputs give from its step's); the script it runs reads that env.
+    pick_yml = ('jobs:\n  binary:\n    steps:\n      - id: pick\n        run: echo "dir=%s" >> "$GITHUB_OUTPUT"\n'
+                "      - run: bash scripts/ci.sh\n        env:\n          D: ${{ steps.pick.outputs.dir }}\n")
+    needs_yml = ('jobs:\n  pick:\n    outputs:\n      dir: ${{ steps.p.outputs.dir }}\n    steps:\n      - id: p\n'
+                 '        run: echo "dir=%s" >> "$GITHUB_OUTPUT"\n  binary:\n    needs: pick\n    steps:\n'
+                 "      - run: bash scripts/ci.sh\n        env:\n          D: ${{ needs.pick.outputs.dir }}\n")
+    cd_d = '#!/bin/bash\ncd "$D"\nbash job.sh\n'
+    # That step reading the context's name in capitals (Actions reads context names without regard to case), and
+    # reading an earlier step's outcome, which that step's exit gives; an earlier step of its job that writes
+    # GITHUB_ENV, in its own run or in the composite action it uses, which gives each later step of the job its env.
+    upper_yml = pick_yml.replace("steps.pick", "STEPS.pick")
+    outcome_yml = ("jobs:\n  binary:\n    steps:\n      - id: pick\n        continue-on-error: true\n        run: exit %s\n"
+                   "      - run: bash scripts/ci.sh\n        env:\n"
+                   "          D: ${{ steps.pick.outcome == 'success' && 'tools' || 'alt' }}\n")
+    env_yml = 'jobs:\n  binary:\n    steps:\n      - run: echo "D=%s" >> "$GITHUB_ENV"\n      - run: bash scripts/ci.sh\n'
+    env_action = 'runs:\n  using: composite\n  steps:\n    - run: echo "D=%s" >> "$GITHUB_ENV"\n      shell: bash\n'
+    env_uses = "jobs:\n  binary:\n    steps:\n      - uses: ./.github/actions/setenv\n      - run: bash scripts/ci.sh\n"
+    # Inline node code that takes the directory of its command from a module it imports.
+    node_d = ("node -e 'const {spawnSync} = require(\"node:child_process\"); const {D} = require(\"./tools/select.cjs\"); "
+              "spawnSync(\"bash\", [D + \"/job.sh\"]);'")
+    writer = ("shell text the reader does not read whole: the variable GITHUB_ENV (its line 1) that no one has reviewed: "
+              "the shell text of lines {0}-{0}")
+    npm_scripts = {**root_scripts, "check": 'bash "$npm_package_name/job.sh"'}
+    npm_name = '"check": "bash \\"$npm_package_name/job.sh\\""'
+    # A step that reads a file into its output, which the env of the step that runs a reviewed script reads: the file
+    # it reads, by its exact words (with spaces too, or what a < redirection reads), is data the step reads, and gives
+    # that script, so the binding of its review holds that file.
+    read_yml = ('jobs:\n  binary:\n    steps:\n      - id: pick\n        run: echo "dir=$(%s)" >> "$GITHUB_OUTPUT"\n'
+                "      - run: bash scripts/ci.sh\n        env:\n          D: ${{ steps.pick.outputs.dir }}\n")
+    spaced = "tools with spaces/dir.txt"
+    # A followed helper that requires a directory, which loads the file its package.json's main names (ts_resolve),
+    # whose value gives the path of the helper's reviewed spawn; another helper requires each file main may name, so
+    # a change to main alone moves no file in or out of the pin.
+    load_line = 'require("node:child_process").spawnSync("bash", [D + "/job.sh"]);'
+    task = {"scripts/load.cjs": 'const { D } = require("../tools/task");\n' + load_line + "\n",
+            "scripts/pins.cjs": 'require("../tools/task/a.cjs");\nrequire("../tools/task/b.cjs");\n',
+            "tools/task/package.json": '{"main": "a.cjs"}\n', "tools/task/a.cjs": 'exports.D = "tools";\n',
+            "tools/task/b.cjs": 'exports.D = "alt";\n', "tools/task/index.js": 'exports.D = "tools";\n'}
+    task_site = ("scripts/load.cjs", 2, load_line)
+    loaded = f"scripts/load.cjs:2: bash of a path given only when it runs {stale}: {load_line}"
+    read_opaque = f"scripts/ci.sh:1: shell text the reader does not read whole: a cd (its line 2) {stale}: the shell text of lines 1-3"
+    # The hole hunt's data reads: a bash $'...' word, decoded; a word of [[ ]]; an assignment's value; a double-quoted
+    # name joined across a line with \ and a line end; a shell file that a step runs in its working-directory; a node
+    # script, or inline node code, whose execSync reads the file; a file that process.execve gives a script as its
+    # argument; a package script's own read. Each is data the step, file or script reads, which gives the reviewed
+    # site its values.
+    ansi = "$'tools\\x20with spaces/dir.txt'"
+    pick_file_yml = ("jobs:\n  binary:\n    steps:\n      - id: pick\n        run: %s\n%s"
+                     "      - run: bash scripts/ci.sh\n        env:\n          D: ${{ steps.pick.outputs.dir }}\n")
+    echo_read = f"echo \"dir=$(cat '{spaced}')\" >> \"$GITHUB_OUTPUT\"\n"
+    pick_cjs = ('const { execSync } = require("node:child_process");\n'
+                f"execSync(`echo \"dir=$(cat '{spaced}')\" >> \"$GITHUB_OUTPUT\"`);\n")
+    node_inline = ("node -e 'require(\"node:child_process\").execSync(`echo \"dir=$(cat \"" + spaced
+                   + "\")\" >> \"$GITHUB_OUTPUT\"`)'")
+    select_sh = 'D=$(cat "$1")\nbash "$D/job.sh"\n'
+    driver_cjs = "process.execve('/usr/bin/bash', ['bash', 'tools/select.sh', 'tools\\x20with spaces/dir.txt']);\n"
+    pick_scripts = {**root_scripts, "pick": f"bash \"$(cat '{spaced}')/job.sh\""}
+    pick_pj = pj(**{**root_pj, "scripts": pick_scripts})
+    pick_line = next(i + 1 for i, line in enumerate(pick_pj.splitlines()) if line.strip().startswith('"pick":'))
+    pick_text = f'"pick": {json.dumps(pick_scripts["pick"], ensure_ascii=False)}'
+    # A later step that reads the file of a reviewed site, by a name no word scan finds (ts_named): the gate's read
+    # (read_data) alone puts that step on the site's way up, as a step that names the file is.
+    reads_site_yml = ("jobs:\n  binary:\n    steps:\n      - run: bash 'tools with spaces/ci.sh'\n        env:\n"
+                      "          D: tools\n      - run: cat 'tools with spaces/ci.sh'\n        env:\n          X: %s\n")
+    # A package script that bun runs by its name (`bun run pick`, `bun pick`) runs as a file a step names would: the
+    # step, file or script that runs it gives it its values (its argv, env and cwd), and what the script reads or
+    # runs gives that step's outputs, as a file the step runs would (run_scripts).
+    bun_step = "jobs:\n  binary:\n    steps:\n      - run: %s\n"
+    bun_pick = pj(**{**root_pj, "scripts": {**root_scripts, "pick": "bash scripts/ci.sh"}})
+    bun_arg = '#!/bin/bash\nbash "$1/job.sh"\n'
+    bun_said = ("data/dir.txt (whole file, which .github/workflows/binary.yml names) differs from the pin; scripts/ci.sh:2: bash "
+                f'of a path given only when it runs {stale}: bash "$1/job.sh"')
+    bun_echo = pj(**{**root_pj, "scripts": {**root_scripts, "pick": echo_read.strip()}})
+    # The module a require loads as Node does: a sibling file Node does not try (tools/task.cjs) leaves the
+    # directory's package.json to choose; a main Node finds no file for falls back to the index; an escape in the
+    # specifier is decoded; a workspace package's exports give each condition's file, in their keys' order.
+    task_slash = {**task, "scripts/load.cjs": 'const { D } = require("../tools/task/");\n' + load_line + "\n"}
+    task_esc = {**task, "scripts/load.cjs": 'const { D } = require("../tools/tas\\x6b");\n' + load_line + "\n"}
+    ws_load = {"scripts/load.cjs": 'const { D } = require("task-fixture");\n' + load_line + "\n",
+               "packages/task/req.cjs": 'exports.D = "tools";\n'}
+    ws_cond = {**ws_load, "packages/task/imp.mjs": 'export const D = "alt";\n', "packages/task/package.json":
+               '{"name": "task-fixture", "exports": {"require": "./req.cjs", "import": "./imp.mjs"}}\n'}
+    ws_order = {**ws_load, "packages/task/def.cjs": 'exports.D = "alt";\n', "packages/task/package.json":
+                '{"name": "task-fixture", "exports": {"require": "./req.cjs", "default": "./def.cjs"}}\n'}
+    read_by = f"{spaced} (whole file, which .github/workflows/binary.yml reads) differs from the pin; {read_opaque}"
+    for what, before, after, (path, line, text), was, now, said in (
+            ("a change above an unchanged reviewed line of a followed script (D=tools to D=alt)",
+             {"scripts/run-extra.sh": '#!/bin/bash\nD=tools\nbash "$D/job.sh"\n'},
+             {"scripts/run-extra.sh": '#!/bin/bash\nD=alt\nbash "$D/job.sh"\n'},
+             ("scripts/run-extra.sh", 3, 'bash "$D/job.sh"'), ["tools/job.sh"], ["alt/job.sh"],
+             "scripts/run-extra.sh (whole file) differs from the pin; scripts/run-extra.sh:3: bash of a path given only when it "
+             f'runs {stale}: bash "$D/job.sh"'),
+            ("a change above an unchanged reviewed line of a followed helper (TypeScript)",
+             {"scripts/version.ts": 'const D = "tools";\n' + bash_d + "\n"},
+             {"scripts/version.ts": 'const D = "alt";\n' + bash_d + "\n"},
+             ("scripts/version.ts", 2, bash_d), ["tools/job.sh"], ["alt/job.sh"],
+             "scripts/version.ts (whole file) differs from the pin; scripts/version.ts:2: bash of a path given only when it "
+             f"runs {stale}: {bash_d}"),
+            ("a change to the module a followed helper imports the path of its reviewed site from",
+             {"scripts/version.ts": 'import { D } from "./where";\n' + bash_d + "\n", "scripts/where.ts": 'export const D = "tools";\n'},
+             {"scripts/where.ts": 'export const D = "alt";\n'},
+             ("scripts/version.ts", 2, bash_d), ["tools/job.sh"], ["alt/job.sh"],
+             "scripts/where.ts (whole file) differs from the pin; scripts/version.ts:2: bash of a path given only when it runs "
+             f"{stale}: {bash_d}"),
+            ("a change to another line of a reviewed multiline workflow run",
+             {".github/workflows/binary.yml": binary_yml.replace('"$BINARY" --version', 'D=tools\n          bash "$D/job.sh"')},
+             {".github/workflows/binary.yml": binary_yml.replace('"$BINARY" --version', 'D=alt\n          bash "$D/job.sh"')},
+             (".github/workflows/binary.yml", 6, 'bash "$D/job.sh"'), ["tools/job.sh"], ["alt/job.sh"],
+             ".github/workflows/binary.yml (whole file) differs from the pin; .github/workflows/binary.yml:6: bash of a path "
+             f'given only when it runs {stale}: bash "$D/job.sh"'),
+            ("a change to the working directory of a reviewed workflow step",
+             {".github/workflows/binary.yml": 'jobs:\n  binary:\n    steps:\n      - run: bash "$S"\n        working-directory: tools\n'},
+             {".github/workflows/binary.yml": 'jobs:\n  binary:\n    steps:\n      - run: bash "$S"\n        working-directory: alt\n'},
+             (".github/workflows/binary.yml", 4, '- run: bash "$S"'), ["tools/job.sh"], ["alt/job.sh"],
+             ".github/workflows/binary.yml (whole file) differs from the pin; .github/workflows/binary.yml:4: bash of a path "
+             f'given only when it runs {stale}: - run: bash "$S"'),
+            ("a change to the helper a reviewed opaque script sources",
+             {"scripts/ci.sh": '#!/bin/bash\nsource helpers/env.sh\nbash "$D/job.sh"\n', "helpers/env.sh": "D=tools\n"},
+             {"helpers/env.sh": "D=alt\n"},
+             ("scripts/ci.sh", 1, "the shell text of lines 1-3"), ["helpers/env.sh", "tools/job.sh"], ["helpers/env.sh", "alt/job.sh"],
+             "helpers/env.sh (whole file, which scripts/ci.sh names) differs from the pin; scripts/ci.sh:1: shell text the "
+             f"reader does not read whole: source (its line 2) {stale}: the shell text of lines 1-3"),
+            # What steers an opaque text from its file: a review binds to that file whole.
+            ("a change to the BASH_ENV that a reviewed opaque workflow run's job env sets",
+             {".github/workflows/binary.yml": 'jobs:\n  binary:\n    env:\n      BASH_ENV: tools/job.sh\n    steps:\n      - run: ":"\n'},
+             {".github/workflows/binary.yml": 'jobs:\n  binary:\n    env:\n      BASH_ENV: alt/job.sh\n    steps:\n      - run: ":"\n'},
+             (".github/workflows/binary.yml", 6, "the shell text of lines 6-6"), ["tools/job.sh"], ["alt/job.sh"],
+             ".github/workflows/binary.yml (whole file) differs from the pin; .github/workflows/binary.yml:6: shell text the "
+             f"reader does not read whole: the variable BASH_ENV that its step's env sets (its line 1) {stale}: the shell text "
+             "of lines 6-6"),
+            ("a change to the value a reviewed opaque Bun template gives its cd",
+             {"scripts/version.ts": 'import { $ } from "bun";\nconst D = "tools";\nawait $`cd ${D} && bash job.sh`;\n'},
+             {"scripts/version.ts": 'import { $ } from "bun";\nconst D = "alt";\nawait $`cd ${D} && bash job.sh`;\n'},
+             ("scripts/version.ts", 3, "the shell text of lines 3-3"), ["tools/job.sh"], ["alt/job.sh"],
+             "scripts/version.ts (whole file) differs from the pin; scripts/version.ts:3: shell text the reader does not read "
+             f"whole: a cd (its line 1) {stale}: the shell text of lines 3-3"),
+            ("a change to the BASH_ENV that a reviewed step's env sets for the action it uses",
+             {".github/workflows/binary.yml": ("jobs:\n  binary:\n    steps:\n      - uses: ./tools/act\n        env:\n"
+                                               "          BASH_ENV: tools/job.sh\n")},
+             {".github/workflows/binary.yml": ("jobs:\n  binary:\n    steps:\n      - uses: ./tools/act\n        env:\n"
+                                               "          BASH_ENV: alt/job.sh\n")},
+             (".github/workflows/binary.yml", 4, "the text of lines 4-4"), ["tools/job.sh"], ["alt/job.sh"],
+             ".github/workflows/binary.yml (whole file) differs from the pin; .github/workflows/binary.yml:4: a step the reader "
+             f"does not read whole: the variable BASH_ENV that its env sets for the action it uses {stale}: the text of lines "
+             "4-4"),
+            # What steers a site from the file or step that runs its file: a review binds to each such step's context
+            # and each such file, up to the workflows.
+            ("a change to the env of the workflow step that runs a reviewed opaque script",
+             {".github/workflows/binary.yml": "jobs:\n  binary:\n    steps:\n      - run: bash scripts/ci.sh\n        env:\n          D: tools\n",
+              "scripts/ci.sh": '#!/bin/bash\ncd "$D"\nbash job.sh\n'},
+             {".github/workflows/binary.yml": "jobs:\n  binary:\n    steps:\n      - run: bash scripts/ci.sh\n        env:\n          D: alt\n"},
+             ("scripts/ci.sh", 1, "the shell text of lines 1-3"), ["tools/job.sh"], ["alt/job.sh"],
+             ".github/workflows/binary.yml (whole file) differs from the pin; scripts/ci.sh:1: shell text the reader does not "
+             f"read whole: a cd (its line 2) {stale}: the shell text of lines 1-3"),
+            ("a change to the input that a step gives the composite action whose reviewed site runs it",
+             {".github/actions/setup/action.yml": 'runs:\n  using: composite\n  steps:\n    - run: bash "${{ inputs.script }}"\n      shell: bash\n',
+              ".github/workflows/binary.yml": "jobs:\n  binary:\n    steps:\n      - uses: ./.github/actions/setup\n        with:\n          script: tools/job.sh\n"},
+             {".github/workflows/binary.yml": "jobs:\n  binary:\n    steps:\n      - uses: ./.github/actions/setup\n        with:\n          script: alt/job.sh\n"},
+             (".github/actions/setup/action.yml", 4, '- run: bash "${{ inputs.script }}"'), ["tools/job.sh"], ["alt/job.sh"],
+             ".github/workflows/binary.yml (whole file) differs from the pin; .github/actions/setup/action.yml:4: bash of a path "
+             f'given only when it runs {stale}: - run: bash "${{{{ inputs.script }}}}"'),
+            ("a change to the argv that a workflow step gives the followed helper whose reviewed site runs it",
+             {"scripts/version.ts": 'Bun.spawnSync(["bash", `${process.argv[2]}/job.sh`]);\n',
+              ".github/workflows/binary.yml": "jobs:\n  binary:\n    steps:\n      - run: bun scripts/version.ts tools\n"},
+             {".github/workflows/binary.yml": "jobs:\n  binary:\n    steps:\n      - run: bun scripts/version.ts alt\n"},
+             ("scripts/version.ts", 1, 'Bun.spawnSync(["bash", `${process.argv[2]}/job.sh`]);'), ["tools/job.sh"], ["alt/job.sh"],
+             ".github/workflows/binary.yml (whole file) differs from the pin; scripts/version.ts:1: bash of a path given only "
+             f'when it runs {stale}: Bun.spawnSync(["bash", `${{process.argv[2]}}/job.sh`]);'),
+            # What steers a site through outputs: a review binds to each step and job output whose outputs a step
+            # that gives the site its values reads.
+            ("a change to the earlier step whose output the env of the step that runs a reviewed opaque script reads",
+             {".github/workflows/binary.yml": pick_yml % "tools", "scripts/ci.sh": cd_d},
+             {".github/workflows/binary.yml": pick_yml % "alt"},
+             ("scripts/ci.sh", 1, "the shell text of lines 1-3"), ["tools/job.sh"], ["alt/job.sh"],
+             ".github/workflows/binary.yml (whole file) differs from the pin; scripts/ci.sh:1: shell text the reader does not "
+             f"read whole: a cd (its line 2) {stale}: the shell text of lines 1-3"),
+            ("a change to the step of a needed job whose output that job's outputs give the env of the step that runs a "
+             "reviewed opaque script",
+             {".github/workflows/binary.yml": needs_yml % "tools", "scripts/ci.sh": cd_d},
+             {".github/workflows/binary.yml": needs_yml % "alt"},
+             ("scripts/ci.sh", 1, "the shell text of lines 1-3"), ["tools/job.sh"], ["alt/job.sh"],
+             ".github/workflows/binary.yml (whole file) differs from the pin; scripts/ci.sh:1: shell text the reader does not "
+             f"read whole: a cd (its line 2) {stale}: the shell text of lines 1-3"),
+            ("a change to the earlier step whose output the env of the step that runs a reviewed opaque script reads by a "
+             "context name in capitals",
+             {".github/workflows/binary.yml": upper_yml % "tools", "scripts/ci.sh": cd_d},
+             {".github/workflows/binary.yml": upper_yml % "alt"},
+             ("scripts/ci.sh", 1, "the shell text of lines 1-3"), ["tools/job.sh"], ["alt/job.sh"],
+             ".github/workflows/binary.yml (whole file) differs from the pin; scripts/ci.sh:1: shell text the reader does not "
+             f"read whole: a cd (its line 2) {stale}: the shell text of lines 1-3"),
+            ("a change to the earlier step whose outcome the env of the step that runs a reviewed opaque script reads",
+             {".github/workflows/binary.yml": outcome_yml % "0", "scripts/ci.sh": cd_d},
+             {".github/workflows/binary.yml": outcome_yml % "1"},
+             ("scripts/ci.sh", 1, "the shell text of lines 1-3"), ["tools/job.sh"], ["alt/job.sh"],
+             ".github/workflows/binary.yml (whole file) differs from the pin; scripts/ci.sh:1: shell text the reader does not "
+             f"read whole: a cd (its line 2) {stale}: the shell text of lines 1-3"),
+            # What steers a site from inline code: a review binds to each module that code imports.
+            ("a change to the module that inline node code of a followed script imports the path of its reviewed command from",
+             {"scripts/ci.sh": "#!/bin/bash\n" + node_d + "\n", "tools/select.cjs": 'exports.D = "tools";\n'},
+             {"tools/select.cjs": 'exports.D = "alt";\n'},
+             ("scripts/ci.sh", 2, node_d), ["tools/job.sh"], ["alt/job.sh"],
+             "tools/select.cjs (whole file, which scripts/ci.sh names) differs from the pin; scripts/ci.sh:2: bash of a path "
+             f"given only when it runs {stale}: {node_d}"),
+            ("a change to the module that inline node code of a workflow step imports the path of its reviewed command from",
+             {".github/workflows/binary.yml": "jobs:\n  binary:\n    steps:\n      - run: |\n          " + node_d + "\n",
+              "tools/select.cjs": 'exports.D = "tools";\n'},
+             {"tools/select.cjs": 'exports.D = "alt";\n'},
+             (".github/workflows/binary.yml", 5, node_d), ["tools/job.sh"], ["alt/job.sh"],
+             "tools/select.cjs (whole file, which .github/workflows/binary.yml names) differs from the pin; "
+             f".github/workflows/binary.yml:5: bash of a path given only when it runs {stale}: {node_d}"),
+            # A package.json binds whole: npm gives its scripts its name and version, and the rest of it, as values.
+            ("a change to the name of the package.json whose reviewed script runs a path built of that name",
+             {"package.json": pj(**{**root_pj, "name": "tools", "scripts": npm_scripts})},
+             {"package.json": pj(**{**root_pj, "name": "alt", "scripts": npm_scripts})},
+             ("package.json", check_line, npm_name), ["tools/job.sh"], ["alt/job.sh"],
+             f"package.json:{check_line}: bash of a path given only when it runs {stale}: {npm_name}"),
+            # A file a step reads as data, by its exact words, gives what reads that step's outputs its values.
+            ("a change to the file, named with spaces, that an earlier step reads with cat into the output that gives the "
+             "env of the step that runs a reviewed opaque script",
+             {".github/workflows/binary.yml": read_yml % f"cat '{spaced}'", spaced: "tools\n", "scripts/ci.sh": cd_d},
+             {spaced: "alt\n"}, ("scripts/ci.sh", 1, "the shell text of lines 1-3"), ["tools/job.sh"], ["alt/job.sh"],
+             f"{spaced} (whole file, which .github/workflows/binary.yml reads) differs from the pin; {read_opaque}"),
+            ("a change to the file, named with spaces, that an earlier step reads by a < redirection into the output that "
+             "gives the env of the step that runs a reviewed opaque script",
+             {".github/workflows/binary.yml": read_yml % f"< '{spaced}'", spaced: "tools\n", "scripts/ci.sh": cd_d},
+             {spaced: "alt\n"}, ("scripts/ci.sh", 1, "the shell text of lines 1-3"), ["tools/job.sh"], ["alt/job.sh"],
+             f"{spaced} (whole file, which .github/workflows/binary.yml reads) differs from the pin; {read_opaque}"),
+            ("the reader's control: a change to the file, named with no space, that an earlier step reads with cat into "
+             "the output that gives the env of the step that runs a reviewed opaque script",
+             {".github/workflows/binary.yml": read_yml % "cat tools/dir.txt", "tools/dir.txt": "tools\n", "scripts/ci.sh": cd_d},
+             {"tools/dir.txt": "alt\n"}, ("scripts/ci.sh", 1, "the shell text of lines 1-3"), ["tools/job.sh"], ["alt/job.sh"],
+             f"tools/dir.txt (whole file, which .github/workflows/binary.yml names) differs from the pin; {read_opaque}"),
+            # The wrapper that a reviewed fork runs its module with, its execPath the name undefined a local binds.
+            ("a change to the wrapper that a reviewed fork runs its module with, whose execPath is the name undefined, "
+             "which a local binding gives the wrapper's path",
+             {"scripts/ci.ts": ci_ts + fork_shadowed + "\n", "tools/wrap.sh": '#!/bin/bash\nexec node "$@"\n'},
+             {"tools/wrap.sh": "#!/bin/bash\nexec bash alt/job.sh\n"}, ("scripts/ci.ts", ts_lines + 1, fork_shadowed),
+             ["tools/wrap.sh"], ["tools/wrap.sh"],
+             f"tools/wrap.sh (whole file, which the reviewed site scripts/ci.ts:{ts_lines + 1} reaches) differs from the pin; "
+             f"scripts/ci.ts:{ts_lines + 1}: a command word given only when it runs {stale}: {fork_shadowed}"),
+            # The package.json whose main chose the module that gives a reviewed site its values (ts_resolve), and
+            # that module; a directory whose package.json gives no main loads its index.
+            ("a change to main alone, in the package.json of the directory a followed helper requires, whose module gives "
+             "the path of the helper's reviewed spawn (another helper requires each file main may name)",
+             task, {"tools/task/package.json": '{"main": "b.cjs"}\n'}, task_site, ["tools/job.sh"], ["alt/job.sh"],
+             f"tools/task/package.json (main) differs from the pin; {loaded}"),
+            ("a change to the module that the main of the package.json of the directory a followed helper requires "
+             "names, which gives the path of the helper's reviewed spawn",
+             task, {"tools/task/a.cjs": 'exports.D = "alt";\n'}, task_site, ["tools/job.sh"], ["alt/job.sh"],
+             f"tools/task/a.cjs (whole file, which scripts/load.cjs imports) differs from the pin; {loaded}"),
+            ("a change to the file, named with spaces in a bash $'...' word, that an earlier step reads with cat into the "
+             "output that gives the env of the step that runs a reviewed opaque script",
+             {".github/workflows/binary.yml": read_yml % f"cat {ansi}", spaced: "tools\n", "scripts/ci.sh": cd_d},
+             {spaced: "alt\n"}, ("scripts/ci.sh", 1, "the shell text of lines 1-3"), ["tools/job.sh"], ["alt/job.sh"],
+             read_by),
+            ("a change to the size of the file, named with spaces, whose [[ -s ]] test in an earlier step chooses the "
+             "output that gives the env of the step that runs a reviewed opaque script",
+             {".github/workflows/binary.yml": read_yml % f"[[ -s '{spaced}' ]] && echo tools || echo alt", spaced: "x\n",
+              "scripts/ci.sh": cd_d},
+             {spaced: ""}, ("scripts/ci.sh", 1, "the shell text of lines 1-3"), ["tools/job.sh"], ["alt/job.sh"], read_by),
+            ("a change to the file, named with spaces in an assignment's value, that an earlier step reads with cat of "
+             "that name into the output that gives the env of the step that runs a reviewed opaque script",
+             {".github/workflows/binary.yml": read_yml % f"F='{spaced}'; cat \"$F\"", spaced: "tools\n", "scripts/ci.sh": cd_d},
+             {spaced: "alt\n"}, ("scripts/ci.sh", 1, "the shell text of lines 1-3"), ["tools/job.sh"], ["alt/job.sh"],
+             read_by),
+            ("a change to the file, named with spaces in an array's element, that an earlier step reads with cat of that "
+             "element into the output that gives the env of the step that runs a reviewed opaque script",
+             {".github/workflows/binary.yml": pick_file_yml % (
+                 f"F=('{spaced}'); echo \"dir=$(cat \"${{F[0]}}\")\" >> \"$GITHUB_OUTPUT\"", ""), spaced: "tools\n",
+              "scripts/ci.sh": cd_d},
+             {spaced: "alt\n"}, ("scripts/ci.sh", 1, "the shell text of lines 1-3"), ["tools/job.sh"], ["alt/job.sh"],
+             read_by),
+            ("a change to the file, named with spaces in the value of an array's element that a subscript gives ([0]=), "
+             "that an earlier step reads with cat of that element into the output that gives the env of the step that "
+             "runs a reviewed opaque script",
+             {".github/workflows/binary.yml": pick_file_yml % (
+                 f"F=([0]='{spaced}'); echo \"dir=$(cat \"${{F[0]}}\")\" >> \"$GITHUB_OUTPUT\"", ""), spaced: "tools\n",
+              "scripts/ci.sh": cd_d},
+             {spaced: "alt\n"}, ("scripts/ci.sh", 1, "the shell text of lines 1-3"), ["tools/job.sh"], ["alt/job.sh"],
+             read_by),
+            ("a change to the file, its double-quoted name joined across a line with \\ and a line end, that a shell file "
+             "an earlier step runs reads into the output that gives the env of the step that runs a reviewed opaque script",
+             {".github/workflows/binary.yml": pick_file_yml % ("bash scripts/pick.sh", ""), "scripts/ci.sh": cd_d,
+              "scripts/pick.sh": 'echo "dir=$(cat "tools with \\\nspaces/dir.txt")" >> "$GITHUB_OUTPUT"\n', spaced: "tools\n"},
+             {spaced: "alt\n"}, ("scripts/ci.sh", 1, "the shell text of lines 1-3"), ["tools/job.sh"], ["alt/job.sh"],
+             f"{spaced} (whole file, which scripts/pick.sh reads) differs from the pin; {read_opaque}"),
+            ("a change to the file, named with spaces, below the working-directory of the earlier step whose shell file "
+             "reads it into the output that gives the env of the step that runs a reviewed opaque script",
+             {".github/workflows/binary.yml": pick_file_yml % ("bash ../scripts/pick.sh", "        working-directory: demo\n"),
+              "scripts/ci.sh": cd_d, "scripts/pick.sh": echo_read, f"demo/{spaced}": "tools\n"},
+             {f"demo/{spaced}": "alt\n"}, ("scripts/ci.sh", 1, "the shell text of lines 1-3"), ["tools/job.sh"],
+             ["alt/job.sh"], f"demo/{spaced} (whole file, which scripts/pick.sh reads) differs from the pin; {read_opaque}"),
+            ("a change to the file, named with spaces, that a node script an earlier step runs reads with execSync into "
+             "the output that gives the env of the step that runs a reviewed opaque script",
+             {".github/workflows/binary.yml": pick_file_yml % ("node scripts/pick.cjs", ""), "scripts/ci.sh": cd_d,
+              "scripts/pick.cjs": pick_cjs, spaced: "tools\n"},
+             {spaced: "alt\n"}, ("scripts/ci.sh", 1, "the shell text of lines 1-3"), ["tools/job.sh"], ["alt/job.sh"],
+             f"{spaced} (whole file, which scripts/pick.cjs reads) differs from the pin; {read_opaque}"),
+            ("a change to the file, named with spaces, that inline node code of an earlier step reads with execSync into "
+             "the output that gives the env of the step that runs a reviewed opaque script",
+             {".github/workflows/binary.yml": pick_file_yml % (node_inline, ""), "scripts/ci.sh": cd_d, spaced: "tools\n"},
+             {spaced: "alt\n"}, ("scripts/ci.sh", 1, "the shell text of lines 1-3"), ["tools/job.sh"], ["alt/job.sh"],
+             read_by),
+            ("a change to the file, named with spaces, that a followed helper's process.execve gives the shell script it "
+             "runs as its argument, whose reviewed site runs a path that file holds",
+             {".github/workflows/binary.yml": "jobs:\n  binary:\n    steps:\n      - run: node scripts/driver.cjs\n",
+              "scripts/driver.cjs": driver_cjs, "tools/select.sh": select_sh, spaced: "tools\n"},
+             {spaced: "alt\n"}, ("tools/select.sh", 2, 'bash "$D/job.sh"'), ["tools/job.sh"], ["alt/job.sh"],
+             f"{spaced} (whole file, which scripts/driver.cjs reads) differs from the pin; tools/select.sh:2: bash of a path "
+             f'given only when it runs {stale}: bash "$D/job.sh"'),
+            ("a change to the file, named with spaces, that a reviewed package script reads with cat into the path it runs",
+             {"package.json": pick_pj, spaced: "tools\n"}, {spaced: "alt\n"}, ("package.json", pick_line, pick_text),
+             ["tools/job.sh"], ["alt/job.sh"],
+             f"{spaced} (whole file, which package.json's scripts read) differs from the pin; package.json:{pick_line}: bash "
+             f"of a path given only when it runs {stale}: {pick_text}"),
+            ("a change to the module that the main of the package.json of the directory a followed helper requires names, "
+             "beside which lies a file of the directory's name with an extension Node does not try (tools/task.cjs)",
+             {**task, "tools/task.cjs": 'exports.D = "alt";\n'}, {"tools/task/a.cjs": 'exports.D = "alt";\n'}, task_site,
+             ["tools/job.sh"], ["alt/job.sh"],
+             f"tools/task/a.cjs (whole file, which scripts/load.cjs imports) differs from the pin; {loaded}"),
+            ("a change to the module that the main of the package.json of the directory a followed helper requires with a "
+             "trailing slash names, beside which lies a file of the directory's name (tools/task.cjs)",
+             {**task_slash, "tools/task.cjs": 'exports.D = "alt";\n'}, {"tools/task/a.cjs": 'exports.D = "alt";\n'}, task_site,
+             ["tools/job.sh"], ["alt/job.sh"],
+             f"tools/task/a.cjs (whole file, which scripts/load.cjs imports) differs from the pin; {loaded}"),
+            ("a change to the module that the main of the package.json of the directory a followed helper requires with a "
+             "trailing slash names, beside which lies a file Node finds by the directory's name without it (tools/task.js)",
+             {**task_slash, "tools/task.js": 'exports.D = "alt";\n'}, {"tools/task/a.cjs": 'exports.D = "alt";\n'}, task_site,
+             ["tools/job.sh"], ["alt/job.sh"],
+             f"tools/task/a.cjs (whole file, which scripts/load.cjs imports) differs from the pin; {loaded}"),
+            ("a change to the index of the directory a followed helper requires, whose package.json's main names no file "
+             "Node finds (./entry, beside entry.cjs, which Node does not try), so Node loads the index",
+             {**task, "tools/task/package.json": '{"main": "./entry"}\n', "tools/task/entry.cjs": 'exports.D = "alt";\n'},
+             {"tools/task/index.js": 'exports.D = "alt";\n'}, task_site, ["tools/job.sh"], ["alt/job.sh"],
+             f"tools/task/index.js (whole file, which scripts/load.cjs imports) differs from the pin; {loaded}"),
+            ("a change to main alone, in the package.json of the directory a followed helper requires by a specifier an "
+             "escape spells (../tools/tas\\x6b)",
+             task_esc, {"tools/task/package.json": '{"main": "b.cjs"}\n'}, task_site, ["tools/job.sh"], ["alt/job.sh"],
+             f"tools/task/package.json (main) differs from the pin; {loaded}"),
+            ("a change to the file the require condition of a workspace package's exports names, which a followed helper "
+             "requires (its import condition comes after)",
+             ws_cond, {"packages/task/req.cjs": 'exports.D = "alt";\n'}, task_site, ["tools/job.sh"], ["alt/job.sh"],
+             f"packages/task/req.cjs (whole file, which scripts/load.cjs imports) differs from the pin; {loaded}"),
+            ("a change to the order of the conditions of a workspace package's exports alone (default before require), "
+             "which a followed helper requires",
+             ws_order, {"packages/task/package.json":
+                        '{"name": "task-fixture", "exports": {"default": "./def.cjs", "require": "./req.cjs"}}\n'},
+             task_site, ["tools/job.sh"], ["alt/job.sh"], f"packages/task/package.json (exports) differs from the pin; {loaded}"),
+            ("a change to the script that a followed script runs in a command substitution, whose output gives the path "
+             "of the script's reviewed site",
+             {"scripts/ci.sh": '#!/bin/bash\nD=$(bash tools/get.sh)\nbash "$D/job.sh"\n', "tools/get.sh": "cat data/dir.txt\n",
+              "data/dir.txt": "tools\n"},
+             {"tools/get.sh": "echo alt\n"}, ("scripts/ci.sh", 3, 'bash "$D/job.sh"'), ["tools/job.sh"], ["alt/job.sh"],
+             "data/dir.txt, which the pin records, is no longer in the tree's CI surface; tools/get.sh (whole file, which "
+             f'scripts/ci.sh names) differs from the pin; scripts/ci.sh:3: bash of a path given only when it runs {stale}: '
+             'bash "$D/job.sh"'),
+            ("a change to the file that a script, which a followed script runs in a command substitution, reads, whose "
+             "output gives the path of the script's reviewed site",
+             {"scripts/ci.sh": '#!/bin/bash\nD=$(bash tools/get.sh)\nbash "$D/job.sh"\n', "tools/get.sh": "cat data/dir.txt\n",
+              "data/dir.txt": "tools\n"},
+             {"data/dir.txt": "alt\n"}, ("scripts/ci.sh", 3, 'bash "$D/job.sh"'), ["tools/job.sh"], ["alt/job.sh"],
+             "data/dir.txt (whole file, which tools/get.sh names) differs from the pin; scripts/ci.sh:3: bash of a path "
+             f'given only when it runs {stale}: bash "$D/job.sh"'),
+            ("a change to the file, named with spaces, that a script, which a followed script runs in a command "
+             "substitution, reads, whose output gives the path of the script's reviewed site",
+             {"scripts/ci.sh": '#!/bin/bash\nD=$(bash tools/get.sh)\nbash "$D/job.sh"\n', "tools/get.sh": f"cat '{spaced}'\n",
+              spaced: "tools\n"},
+             {spaced: "alt\n"}, ("scripts/ci.sh", 3, 'bash "$D/job.sh"'), ["tools/job.sh"], ["alt/job.sh"],
+             f"{spaced} (whole file, which tools/get.sh reads) differs from the pin; scripts/ci.sh:3: bash of a path "
+             f'given only when it runs {stale}: bash "$D/job.sh"'),
+            ("a change to the file that the step that runs a followed script reads and passes to it as its argument, "
+             "which gives the path of the script's reviewed site (no step reads that step's outputs)",
+             {".github/workflows/binary.yml": "jobs:\n  binary:\n    steps:\n      - run: D=$(cat data/dir.txt); bash "
+                                              'scripts/ci.sh "$D"\n',
+              "scripts/ci.sh": '#!/bin/bash\nbash "$1/job.sh"\n', "data/dir.txt": "tools\n"},
+             {"data/dir.txt": "alt\n"}, ("scripts/ci.sh", 2, 'bash "$1/job.sh"'), ["tools/job.sh"], ["alt/job.sh"],
+             "data/dir.txt (whole file, which .github/workflows/binary.yml names) differs from the pin; scripts/ci.sh:2: bash "
+             f'of a path given only when it runs {stale}: bash "$1/job.sh"'),
+            ("a change to the env of a later step that reads with cat, by a name with spaces, the file of a reviewed opaque "
+             "script an earlier step runs (a step that reads a site's file is on its way up, as one that names it)",
+             {".github/workflows/binary.yml": reads_site_yml % "one", "tools with spaces/ci.sh": cd_d},
+             {".github/workflows/binary.yml": reads_site_yml % "two"},
+             ("tools with spaces/ci.sh", 1, "the shell text of lines 1-3"), ["tools/job.sh"], ["alt/job.sh"],
+             ".github/workflows/binary.yml (whole file) differs from the pin; tools with spaces/ci.sh:1: shell text the "
+             f"reader does not read whole: a cd (its line 2) {stale}: the shell text of lines 1-3"),
+            ("a change to the file that a step reads and passes as its argument to the package script it runs by its name "
+             "with bun run, which runs a followed script whose reviewed site's path that argument gives",
+             {".github/workflows/binary.yml": bun_step % 'D=$(cat data/dir.txt); bun run pick "$D"', "package.json": bun_pick,
+              "scripts/ci.sh": bun_arg, "data/dir.txt": "tools\n"},
+             {"data/dir.txt": "alt\n"}, ("scripts/ci.sh", 2, 'bash "$1/job.sh"'), ["tools/job.sh"], ["alt/job.sh"], bun_said),
+            ("a change to that file, the step running by its bare name (bun go) a package script that runs, with bun run, "
+             "the script that runs that followed script",
+             {".github/workflows/binary.yml": bun_step % 'D=$(cat data/dir.txt); bun go "$D"', "scripts/ci.sh": bun_arg,
+              "package.json": pj(**{**root_pj, "scripts": {**root_scripts, "go": "bun run pick", "pick": "bash scripts/ci.sh"}}),
+              "data/dir.txt": "tools\n"},
+             {"data/dir.txt": "alt\n"}, ("scripts/ci.sh", 2, 'bash "$1/job.sh"'), ["tools/job.sh"], ["alt/job.sh"], bun_said),
+            ("a change to that file, below the step's working-directory, whose package.json (the nearest, which bun reads) "
+             "has the script the step runs by its name with bun run",
+             {".github/workflows/binary.yml": (bun_step % 'D=$(cat data/dir.txt); bun run pick "$D"')
+              + "        working-directory: pkg\n", "pkg/package.json": pj(name="pkg", scripts={"pick": "bash scripts/ci.sh"}),
+              "pkg/scripts/ci.sh": bun_arg, "pkg/data/dir.txt": "tools\n"},
+             {"pkg/data/dir.txt": "alt\n"}, ("pkg/scripts/ci.sh", 2, 'bash "$1/job.sh"'), ["tools/job.sh"], ["alt/job.sh"],
+             "pkg/data/dir.txt (whole file, which .github/workflows/binary.yml names) differs from the pin; pkg/scripts/ci.sh:2: "
+             f'bash of a path given only when it runs {stale}: bash "$1/job.sh"'),
+            ("a change to that file, the step running that script with bun run --filter, in each workspace package that "
+             "has it (a package's, which the root package.json lacks)",
+             {".github/workflows/binary.yml": bun_step % "D=$(cat data/dir.txt); bun run --filter '*' pick \"$D\"",
+              "packages/a/package.json": pj(**{**a_pj, "scripts": {**a_pj["scripts"], "pick": "bash scripts/ci.sh"}}),
+              "packages/a/scripts/ci.sh": bun_arg, "data/dir.txt": "tools\n"},
+             {"data/dir.txt": "alt\n"}, ("packages/a/scripts/ci.sh", 2, 'bash "$1/job.sh"'), ["tools/job.sh"], ["alt/job.sh"],
+             "data/dir.txt (whole file, which .github/workflows/binary.yml names) differs from the pin; "
+             f'packages/a/scripts/ci.sh:2: bash of a path given only when it runs {stale}: bash "$1/job.sh"'),
+            ("a change to the file an earlier step reads into the output that gives the env of the step that runs, by its name "
+             "with bun run, a package script whose pre script (which bun runs first) runs a reviewed opaque script",
+             {".github/workflows/binary.yml": "jobs:\n  binary:\n    steps:\n      - id: p\n        run: echo \"dir=$(cat "
+              "data/dir.txt)\" >> \"$GITHUB_OUTPUT\"\n      - run: bun run pick\n        env:\n          D: ${{ steps.p.outputs.dir }}\n",
+              "package.json": pj(**{**root_pj, "scripts": {**root_scripts, "prepick": "bash scripts/ci.sh", "pick": "echo pick"}}),
+              "scripts/ci.sh": cd_d, "data/dir.txt": "tools\n"},
+             {"data/dir.txt": "alt\n"}, ("scripts/ci.sh", 1, "the shell text of lines 1-3"), ["tools/job.sh"], ["alt/job.sh"],
+             f"data/dir.txt (whole file, which .github/workflows/binary.yml names) differs from the pin; {read_opaque}"),
+            ("a change to the file, named with spaces, that the package script an earlier step runs by its name with bun run "
+             "reads into the output that gives the env of the step that runs a reviewed opaque script",
+             {".github/workflows/binary.yml": pick_file_yml % ("bun run pick", ""), "package.json": bun_echo,
+              "scripts/ci.sh": cd_d, spaced: "tools\n"},
+             {spaced: "alt\n"}, ("scripts/ci.sh", 1, "the shell text of lines 1-3"), ["tools/job.sh"], ["alt/job.sh"],
+             f"{spaced} (whole file, which package.json's scripts read) differs from the pin; {read_opaque}"),
+            ("a change to the text of the package script an earlier step runs by its name with bun run, which writes the "
+             "output that gives the env of the step that runs a reviewed opaque script",
+             {".github/workflows/binary.yml": pick_file_yml % ("bun run pick", ""), "scripts/ci.sh": cd_d,
+              "package.json": pj(**{**root_pj, "scripts": {**root_scripts, "pick": 'echo "dir=tools" >> "$GITHUB_OUTPUT"'}})},
+             {"package.json": pj(**{**root_pj, "scripts": {**root_scripts, "pick": 'echo "dir=alt" >> "$GITHUB_OUTPUT"'}})},
+             ("scripts/ci.sh", 1, "the shell text of lines 1-3"), ["tools/job.sh"], ["alt/job.sh"],
+             f"package.json (scripts, workspaces) differs from the pin; {read_opaque}"),
+            ("a change to the file, named with spaces, that the package script inline node code of an earlier step runs by "
+             "its name (execSync of bun run) reads into the output that gives the env of the step that runs a reviewed "
+             "opaque script",
+             {".github/workflows/binary.yml": pick_file_yml % ("node -e 'require(\"node:child_process\").execSync(\"bun run "
+                                                               "pick\")'", ""), "package.json": bun_echo,
+              "scripts/ci.sh": cd_d, spaced: "tools\n"},
+             {spaced: "alt\n"}, ("scripts/ci.sh", 1, "the shell text of lines 1-3"), ["tools/job.sh"], ["alt/job.sh"],
+             f"{spaced} (whole file, which package.json's scripts read) differs from the pin; {read_opaque}"),
+            ("a change to the file that the package script a followed script runs by its name (bun run, in a command "
+             "substitution) reads, whose output gives the path of the script's reviewed site",
+             {"scripts/ci.sh": '#!/bin/bash\nD=$(bun run pick)\nbash "$D/job.sh"\n', "data/dir.txt": "tools\n",
+              "package.json": pj(**{**root_pj, "scripts": {**root_scripts, "pick": "cat data/dir.txt"}})},
+             {"data/dir.txt": "alt\n"}, ("scripts/ci.sh", 3, 'bash "$D/job.sh"'), ["tools/job.sh"], ["alt/job.sh"],
+             "data/dir.txt (whole file, which package.json's scripts name) differs from the pin; scripts/ci.sh:3: bash of a "
+             f'path given only when it runs {stale}: bash "$D/job.sh"'),
+            ("a change to the index of the directory a followed helper requires, whose package.json gives no main, which "
+             "gives the path of the helper's reviewed spawn",
+             {**task, "tools/task/package.json": '{"name": "task"}\n'}, {"tools/task/index.js": 'exports.D = "alt";\n'},
+             task_site, ["tools/job.sh"], ["alt/job.sh"],
+             f"tools/task/index.js (whole file, which scripts/load.cjs imports) differs from the pin; {loaded}")):
+        shutil.copyfile(pin, stale_pin)
+        t = made(dvar, {**jobs, **before})
+        read_again(t, stale_pin, {(path, line): was})
+        r0, _ = drift(t, pin_path=stale_pin)
+        made(dvar, {**jobs, **before, **after})
+        r1, _ = drift(t, pin_path=stale_pin)
+        stop = pin_stop(t, stale_pin)
+        kept = [(s["reaches"], s["review"]) for s in json.load(open(stale_pin))["sites"] if (s["path"], s["line"]) == (path, line)]
+        r2, _ = drift(t, pin_path=stale_pin)
+        again, confirm = read_again(t, stale_pin, {(path, line): now})
+        r3, _ = drift(t, pin_path=stale_pin)
+        made(dvar, {**jobs, **before, **after, now[-1]: "echo changed\n"})
+        r4, _ = drift(t, pin_path=stale_pin)
+        check(f"ts-drift: stale review: {what}: PASS as reviewed; then UNKNOWN naming the review, which a re-pin keeps, not "
+              "reviewed, naming the source to confirm; PASS once a person reads it again and sets that source; the file "
+              "they now say it reaches pinned",
+              (r0["status"], r1["status"], masked(unread_part(r1)), masked((stop or "").split("then pin again): ")[-1]),
+               confirm.get((path, line), "none") in (stop or ""), kept, r2["status"], again, r3["status"], r4["status"],
+               unread_part(r4).startswith(f"not read: {now[-1]} (whole file, which the reviewed site {path}:{line} reaches) "
+                                          "differs from the pin; ")),
+              ("PASS", "UNKNOWN", f"not read: {said}",
+               f"{path}:{line}: {text} (reviewed against another form of its source: read it again, then set its source to "
+               "<digest>)", True, [(was, "read again")], "UNKNOWN", None, "PASS", "UNKNOWN", True))
+    # The reader's control: a change to another job of the workflow whose step runs a reviewed script leaves that
+    # review as reviewed: the pin takes the change with no stop, and the tree reads PASS.
+    shutil.copyfile(pin, stale_pin)
+    runs_ci = {**jobs, ".github/workflows/binary.yml": "jobs:\n  binary:\n    steps:\n      - run: bash scripts/ci.sh\n        env:\n          D: tools\n",
+               "scripts/ci.sh": '#!/bin/bash\ncd "$D"\nbash job.sh\n'}
+    t = made(dvar, runs_ci)
+    held, _ = read_again(t, stale_pin, {("scripts/ci.sh", 1): ["tools/job.sh"]})
+    other_job = runs_ci[".github/workflows/binary.yml"] + "  other:\n    steps:\n      - run: echo other\n"
+    r0, _ = drift(made(dvar, {**runs_ci, ".github/workflows/binary.yml": other_job}), pin_path=stale_pin)
+    other_stop = pin_stop(t, stale_pin)
+    r1, _ = drift(t, pin_path=stale_pin)
+    check("ts-drift: the reader's control: a change to another job of the workflow whose step runs a reviewed script reads "
+          "UNKNOWN naming the workflow alone; the pin takes it with no stop, and the tree reads PASS",
+          (held, r0["status"], unread_part(r0), other_stop, r1["status"]),
+          (None, "UNKNOWN", "not read: .github/workflows/binary.yml (whole file) differs from the pin", None, "PASS"))
+    # The reader's control: a change to an earlier step of that job whose outputs no step reads leaves the review of
+    # the script a later step runs as reviewed.
+    shutil.copyfile(pin, stale_pin)
+    unread_yml = (pick_yml % "tools").replace("      - run: bash", "      - run: echo %s\n      - run: bash")
+    t = made(dvar, {**jobs, ".github/workflows/binary.yml": unread_yml % "one", "scripts/ci.sh": cd_d})
+    held, _ = read_again(t, stale_pin, {("scripts/ci.sh", 1): ["tools/job.sh"]})
+    r0, _ = drift(made(dvar, {**jobs, ".github/workflows/binary.yml": unread_yml % "two", "scripts/ci.sh": cd_d}), pin_path=stale_pin)
+    unread_stop = pin_stop(t, stale_pin)
+    r1, _ = drift(t, pin_path=stale_pin)
+    check("ts-drift: the reader's control: a change to an earlier step whose outputs no step reads, in the job whose later "
+          "step runs a reviewed script, reads UNKNOWN naming the workflow alone; the pin takes it with no stop, and the "
+          "tree reads PASS",
+          (held, r0["status"], unread_part(r0), unread_stop, r1["status"]),
+          (None, "UNKNOWN", "not read: .github/workflows/binary.yml (whole file) differs from the pin", None, "PASS"))
+    # An earlier step of its job that writes GITHUB_ENV, in its own run or in the composite action it uses, gives
+    # the step that runs a reviewed script its env: a change to that writer reads UNKNOWN naming the writer, a new
+    # site, and the review, which a re-pin keeps, not reviewed; PASS once a person reads both again.
+    for what, before, after, changed, at in (
+            ("in its own run", {".github/workflows/binary.yml": env_yml % "tools"},
+             {".github/workflows/binary.yml": env_yml % "alt"},
+             ".github/workflows/binary.yml (whole file) differs from the pin", ".github/workflows/binary.yml:4"),
+            ("in the composite action it uses",
+             {".github/actions/setenv/action.yml": env_action % "tools", ".github/workflows/binary.yml": env_uses},
+             {".github/actions/setenv/action.yml": env_action % "alt"},
+             ".github/actions/setenv/action.yml (whole file) differs from the pin", ".github/actions/setenv/action.yml:4")):
+        shutil.copyfile(pin, stale_pin)
+        t = made(dvar, {**jobs, **before, "scripts/ci.sh": cd_d})
+        held, _ = read_again(t, stale_pin, {("scripts/ci.sh", 1): ["tools/job.sh"]})
+        r0, _ = drift(t, pin_path=stale_pin)
+        made(dvar, {**jobs, **before, **after, "scripts/ci.sh": cd_d})
+        r1, _ = drift(t, pin_path=stale_pin)
+        env_stop = pin_stop(t, stale_pin)
+        again, _ = read_again(t, stale_pin, {("scripts/ci.sh", 1): ["alt/job.sh"]})
+        r2, _ = drift(t, pin_path=stale_pin)
+        check(f"ts-drift: stale review: a change to an earlier step of its job that writes GITHUB_ENV, {what}, before the "
+              "step that runs a reviewed opaque script: PASS as reviewed; then UNKNOWN naming the writer, a new site, and "
+              "the review, which a re-pin keeps, not reviewed; PASS once a person reads both again",
+              (held, r0["status"], r1["status"], masked(unread_part(r1)),
+               masked(env_stop).split("then pin again): ")[-1], again, r2["status"]),
+              (None, "PASS", "UNKNOWN",
+               f"not read: {changed}; {at}: {writer.format(4)}; scripts/ci.sh:1: shell text the reader does not read whole: "
+               f"a cd (its line 2) {stale}: the shell text of lines 1-3",
+               f"{at}: the shell text of lines 4-4; scripts/ci.sh:1: the shell text of lines 1-3 (reviewed against another "
+               "form of its source: read it again, then set its source to <digest>)", None, "PASS"))
+    # An earlier step of its job that runs, by its name, a package script that writes GITHUB_ENV (run_scripts) gives
+    # the step that runs a reviewed script its env, as a step whose own text writes it does: a change to that step's
+    # env reads UNKNOWN naming the workflow, the review of the writer's script and that of the reviewed script,
+    # which a re-pin keeps, not reviewed.
+    shutil.copyfile(pin, stale_pin)
+    setenv_yml = ("jobs:\n  binary:\n    steps:\n      - run: bun run setenv\n        env:\n          X: %s\n"
+                  "      - run: bash scripts/ci.sh\n")
+    setenv_pj = pj(**{**root_pj, "scripts": {**root_scripts, "setenv": 'echo "D=$X" >> "$GITHUB_ENV"'}})
+    setenv_line = next(i + 1 for i, line in enumerate(setenv_pj.splitlines()) if line.strip().startswith('"setenv":'))
+    t = made(dvar, {**jobs, ".github/workflows/binary.yml": setenv_yml % "tools", "package.json": setenv_pj, "scripts/ci.sh": cd_d})
+    held, _ = read_again(t, stale_pin, {("scripts/ci.sh", 1): ["tools/job.sh"]})
+    r0, _ = drift(t, pin_path=stale_pin)
+    made(dvar, {**jobs, ".github/workflows/binary.yml": setenv_yml % "alt", "package.json": setenv_pj, "scripts/ci.sh": cd_d})
+    r1, _ = drift(t, pin_path=stale_pin)
+    setenv_stop = pin_stop(t, stale_pin)
+    check("ts-drift: stale review: a change to the env of an earlier step of its job that runs, by its name with bun run, a "
+          "package script that writes GITHUB_ENV, before the step that runs a reviewed opaque script: PASS as reviewed; then "
+          "UNKNOWN naming the workflow and the reviews of both scripts, which a re-pin keeps, not reviewed",
+          (held, r0["status"], r1["status"], masked(unread_part(r1)), masked(setenv_stop).split("then pin again): ")[-1]),
+          (None, "PASS", "UNKNOWN",
+           "not read: .github/workflows/binary.yml (whole file) differs from the pin; "
+           f"package.json:{setenv_line}: shell text the reader does not read whole: the variable GITHUB_ENV (its line 1) "
+           f"{stale}: the shell text of lines {setenv_line}-{setenv_line}; scripts/ci.sh:1: shell text the reader does not "
+           f"read whole: a cd (its line 2) {stale}: the shell text of lines 1-3",
+           f"package.json:{setenv_line}: the shell text of lines {setenv_line}-{setenv_line} (reviewed against another form "
+           "of its source: read it again, then set its source to <digest>); scripts/ci.sh:1: the shell text of lines 1-3 "
+           "(reviewed against another form of its source: read it again, then set its source to <digest>)"))
+    # The reader's controls: a step that runs by its name another script of the package.json whose script runs a
+    # reviewed script, and one whose nearest package.json lacks the name it runs (bun then runs no script, and reads
+    # no other package.json), give that reviewed script nothing: an edit of the file the step reads reads UNKNOWN
+    # naming that file alone; the pin takes it with no stop, the review as it was. (A package script that npm, pnpm
+    # or yarn runs by its name is a stated limit; its row is with the other stated limits.)
+    for bun_what, bun_files, bun_data, bun_site, bun_by in (
+            ("runs by its name with bun run another script of the package.json whose script runs a reviewed script",
+             {".github/workflows/binary.yml": bun_step % 'D=$(cat data/dir.txt); bun run other "$D"', "scripts/ci.sh": bun_arg,
+              "package.json": pj(**{**root_pj, "scripts": {**root_scripts, "other": "echo other", "pick": "bash scripts/ci.sh"}})},
+             "data/dir.txt", ("scripts/ci.sh", 2), "which .github/workflows/binary.yml names"),
+            ("runs by its name with bun run, in its working-directory, a script its nearest package.json lacks and the root "
+             "package.json has",
+             {".github/workflows/binary.yml": (bun_step % 'D=$(cat data/dir.txt); bun run pick "$D"')
+              + "        working-directory: pkg\n", "package.json": bun_pick,
+              "pkg/package.json": pj(name="pkg", scripts={"other": "echo other"}), "scripts/ci.sh": bun_arg},
+             "pkg/data/dir.txt", ("scripts/ci.sh", 2), "which .github/workflows/binary.yml names")):
+        shutil.copyfile(pin, stale_pin)
+        t = made(dvar, {**jobs, **bun_files, bun_data: "tools\n"})
+        held, _ = read_again(t, stale_pin, {bun_site: ["tools/job.sh"]})
+        read_before = [s["source"] for s in json.load(open(stale_pin))["sites"] if (s["path"], s["line"]) == bun_site]
+        made(dvar, {**jobs, **bun_files, bun_data: "alt\n"})
+        r0, _ = drift(t, pin_path=stale_pin)
+        bun_stop = pin_stop(t, stale_pin)
+        r1, _ = drift(t, pin_path=stale_pin)
+        read_after = [s["source"] for s in json.load(open(stale_pin))["sites"] if (s["path"], s["line"]) == bun_site]
+        check(f"ts-drift: the reader's control: a step that {bun_what}: an edit of the file it reads reads UNKNOWN naming that "
+              "file alone; the pin takes it with no stop, the review as it was, and the tree reads PASS",
+              (held, r0["status"], unread_part(r0), bun_stop, r1["status"], len(read_before), read_after == read_before),
+              (None, "UNKNOWN", f"not read: {bun_data} (whole file, {bun_by}) differs from the pin", None, "PASS", 1, True))
+    # The reader's control: a step that writes GITHUB_ENV after the step that runs a reviewed script, and one in
+    # another job, leave that review as reviewed (the runner gives the env a step writes to the later steps of its
+    # job alone): UNKNOWN naming the workflow and the two writers, new sites; PASS once a person reads those.
+    shutil.copyfile(pin, stale_pin)
+    late_env = ('jobs:\n  binary:\n    steps:\n      - run: bash scripts/ci.sh\n      - run: echo "D=%s" >> "$GITHUB_ENV"\n'
+                '  other:\n    steps:\n      - run: echo "D=%s" >> "$GITHUB_ENV"\n      - run: echo done\n')
+    t = made(dvar, {**jobs, ".github/workflows/binary.yml": late_env % ("one", "one"), "scripts/ci.sh": cd_d})
+    held, _ = read_again(t, stale_pin, {("scripts/ci.sh", 1): ["tools/job.sh"]})
+    read_before = [s["source"] for s in json.load(open(stale_pin))["sites"] if s["path"] == "scripts/ci.sh"]
+    made(dvar, {**jobs, ".github/workflows/binary.yml": late_env % ("two", "two"), "scripts/ci.sh": cd_d})
+    r0, _ = drift(t, pin_path=stale_pin)
+    late_stop, _ = read_again(t, stale_pin, {})
+    r1, _ = drift(t, pin_path=stale_pin)
+    read_after = [s["source"] for s in json.load(open(stale_pin))["sites"] if s["path"] == "scripts/ci.sh"]
+    check("ts-drift: the reader's control: a step that writes GITHUB_ENV after the step that runs a reviewed script, and "
+          "one in another job, leave that review as reviewed: UNKNOWN naming the workflow and the two writers alone; PASS "
+          "once a person reads those, the script's review as it was",
+          (held, r0["status"], unread_part(r0), late_stop, r1["status"], len(read_before), read_after == read_before),
+          (None, "UNKNOWN", "not read: .github/workflows/binary.yml (whole file) differs from the pin; "
+           f".github/workflows/binary.yml:5: {writer.format(5)}; .github/workflows/binary.yml:8: {writer.format(8)}", None,
+           "PASS", 1, True))
+    # A step that writes the env or PATH file by the context that names it (github.env, github.path, in any case)
+    # is a writer, as one that names GITHUB_ENV is: a change to it reads UNKNOWN naming the workflow and the review
+    # of the script a later step runs, which a re-pin keeps, not reviewed. The reader's control: a step that writes
+    # to the file github.event_path names writes no env: the workflow alone, which the pin takes.
+    ctx_yml = 'jobs:\n  binary:\n    steps:\n      - run: echo "D=%s" >> "%s"\n      - run: bash scripts/ci.sh\n'
+    changed_yml = "not read: .github/workflows/binary.yml (whole file) differs from the pin"
+    for context, writes in (("${{ github.env }}", True), ("${{ GITHUB.Path }}", True), ("${{ github.event_path }}", False)):
+        shutil.copyfile(pin, stale_pin)
+        t = made(dvar, {**jobs, ".github/workflows/binary.yml": ctx_yml % ("tools", context), "scripts/ci.sh": cd_d})
+        held, _ = read_again(t, stale_pin, {("scripts/ci.sh", 1): ["tools/job.sh"]})
+        r0, _ = drift(t, pin_path=stale_pin)
+        made(dvar, {**jobs, ".github/workflows/binary.yml": ctx_yml % ("alt", context), "scripts/ci.sh": cd_d})
+        r1, _ = drift(t, pin_path=stale_pin)
+        ctx_stop = pin_stop(t, stale_pin)
+        r2, _ = drift(t, pin_path=stale_pin)
+        if writes:
+            check(f"ts-drift: stale review: a change to an earlier step of its job that writes by the context {context}, "
+                  "before the step that runs a reviewed opaque script: PASS as reviewed; then UNKNOWN naming the workflow "
+                  "and the review, which a re-pin keeps, not reviewed",
+                  (held, r0["status"], r1["status"], masked(unread_part(r1)), masked(ctx_stop).split("then pin again): ")[-1]),
+                  (None, "PASS", "UNKNOWN",
+                   f"{changed_yml}; scripts/ci.sh:1: shell text the reader does not read whole: a cd (its line 2) {stale}: "
+                   "the shell text of lines 1-3",
+                   "scripts/ci.sh:1: the shell text of lines 1-3 (reviewed against another form of its source: read it "
+                   "again, then set its source to <digest>)"))
+        else:
+            check(f"ts-drift: the reader's control: a change to an earlier step that writes to {context} reads UNKNOWN "
+                  "naming the workflow alone; the pin takes it with no stop, and the tree reads PASS",
+                  (held, r0["status"], r1["status"], unread_part(r1), ctx_stop, r2["status"]),
+                  (None, "PASS", "UNKNOWN", changed_yml, None, "PASS"))
+    # A file a text names counts whatever its name, a workflow's or an action's too: a step that runs a script which
+    # names the workflow (in a comment) is read as a writer, since that workflow's other job writes GITHUB_ENV. A
+    # change to that writer reads UNKNOWN naming the workflow, the writer, a new site, and the review of the script a
+    # later step runs; PASS once a person reads them again.
+    shutil.copyfile(pin, stale_pin)
+    named_env = ('jobs:\n  binary:\n    steps:\n      - run: bash scripts/sign.sh\n      - run: bash scripts/ci.sh\n'
+                 '  other:\n    steps:\n      - run: echo "D=%s" >> "$GITHUB_ENV"\n      - run: echo done\n')
+    sign_sh = "#!/bin/bash\n# The other job of .github/workflows/binary.yml runs after this one.\necho signed\n"
+    t = made(dvar, {**jobs, ".github/workflows/binary.yml": named_env % "one", "scripts/sign.sh": sign_sh,
+                    "scripts/ci.sh": cd_d})
+    held, _ = read_again(t, stale_pin, {("scripts/ci.sh", 1): ["tools/job.sh"]})
+    made(dvar, {**jobs, ".github/workflows/binary.yml": named_env % "two", "scripts/sign.sh": sign_sh, "scripts/ci.sh": cd_d})
+    r0, _ = drift(t, pin_path=stale_pin)
+    named_stop, _ = read_again(t, stale_pin, {("scripts/ci.sh", 1): ["tools/job.sh"]})
+    r1, _ = drift(t, pin_path=stale_pin)
+    check("ts-drift: stale review: a step that runs a script which names the workflow in a comment is read as a writer, "
+          "since the workflow's other job writes GITHUB_ENV: a change to that writer reads UNKNOWN naming the workflow, the "
+          "writer and the review of the script a later step runs; PASS once a person reads them again",
+          (held, r0["status"], masked(unread_part(r0)), named_stop, r1["status"]),
+          (None, "UNKNOWN", f"{changed_yml}; .github/workflows/binary.yml:8: {writer.format(8)}; scripts/ci.sh:1: shell text "
+           f"the reader does not read whole: a cd (its line 2) {stale}: the shell text of lines 1-3", None, "PASS"))
+    # A file a step runs by bash that writes GITHUB_ENV is a writer whatever its name, one named action.yml too: a
+    # change to it reads UNKNOWN naming it, its site and the review of the script a later step runs.
+    shutil.copyfile(pin, stale_pin)
+    yml_env = {**jobs, ".github/workflows/binary.yml": "jobs:\n  binary:\n    steps:\n      - run: bash tools/setenv/action.yml\n"
+                                                       "      - run: bash scripts/ci.sh\n", "scripts/ci.sh": cd_d}
+    yml_writer = 'echo "D=%s" >> "$GITHUB_ENV"\n'
+    t = made(dvar, {**yml_env, "tools/setenv/action.yml": yml_writer % "tools"})
+    held, _ = read_again(t, stale_pin, {("scripts/ci.sh", 1): ["tools/job.sh"]})
+    r0, _ = drift(t, pin_path=stale_pin)
+    made(dvar, {**yml_env, "tools/setenv/action.yml": yml_writer % "alt"})
+    r1, _ = drift(t, pin_path=stale_pin)
+    yml_stop = pin_stop(t, stale_pin)
+    check("ts-drift: stale review: a change to a file named action.yml that an earlier step of its job runs by bash, "
+          "which writes GITHUB_ENV, before the step that runs a reviewed opaque script: PASS as reviewed; then UNKNOWN "
+          "naming the file, its site and the review, which a re-pin keeps, not reviewed",
+          (held, r0["status"], r1["status"], masked(unread_part(r1)), masked(yml_stop).split("then pin again): ")[-1]),
+          (None, "PASS", "UNKNOWN",
+           "not read: tools/setenv/action.yml (whole file, which .github/workflows/binary.yml names) differs from the pin; "
+           f"scripts/ci.sh:1: shell text the reader does not read whole: a cd (its line 2) {stale}: the shell text of lines "
+           f"1-3; tools/setenv/action.yml:1: {writer.format(1)}",
+           "scripts/ci.sh:1: the shell text of lines 1-3 (reviewed against another form of its source: read it again, then "
+           "set its source to <digest>); tools/setenv/action.yml:1: the shell text of lines 1-1"))
+    # The reader's control: the file a step reads into an output that no step reads gives no review its values: a
+    # change to it reads UNKNOWN naming it alone, and the pin takes it with no stop.
+    shutil.copyfile(pin, stale_pin)
+    unread_read = {**jobs, "scripts/ci.sh": cd_d,
+                   ".github/workflows/binary.yml": (read_yml % f"cat '{spaced}'").replace("${{ steps.pick.outputs.dir }}", "tools")}
+    t = made(dvar, {**unread_read, spaced: "tools\n"})
+    held, _ = read_again(t, stale_pin, {("scripts/ci.sh", 1): ["tools/job.sh"]})
+    r0, _ = drift(made(dvar, {**unread_read, spaced: "alt\n"}), pin_path=stale_pin)
+    unread_stop = pin_stop(t, stale_pin)
+    r1, _ = drift(t, pin_path=stale_pin)
+    check("ts-drift: the reader's control: a change to the file, named with spaces, that an earlier step reads into an "
+          "output no step reads, reads UNKNOWN naming the file alone; the pin takes it with no stop, and the tree reads PASS",
+          (held, r0["status"], unread_part(r0), unread_stop, r1["status"]),
+          (None, "UNKNOWN", f"not read: {spaced} (whole file, which .github/workflows/binary.yml reads) differs from the pin",
+           None, "PASS"))
+    # A review's citation of a path whose `..` a link makes name two files (dispatch, a link to tools/side/leaf:
+    # dispatch/../dir.txt is dir.txt by its letters, tools/side/dir.txt where the kernel finds it) binds neither: the
+    # pin stops until the review cites the path the kernel finds; then a change to that file alone stales it.
+    dot_tree = {**jobs, "scripts/consume.sh": 'D=$(cat dispatch/../dir.txt)\nbash "$D/job.sh"\n',
+                "tools/side/dir.txt": "tools\n", "tools/side/leaf/README": "leaf\n", "dir.txt": "unrelated data\n"}
+    consume = ("scripts/consume.sh", 2)
+
+    def dotted(changes=None):
+        t = made(dvar, {**dot_tree, **(changes or {})})
+        os.symlink("tools/side/leaf", os.path.join(t, "dispatch"))
+        return t
+
+    def cited(t, review):
+        """A person reads the site CONSUME of tree T again, as reaching tools/job.sh, writes REVIEW and sets its
+        source to the one to confirm with that review: the pin's stop."""
+        read_again(t, stale_pin, {consume: ["tools/job.sh"]})
+        held = json.load(open(stale_pin))
+        for s in held["sites"]:
+            if (s["path"], s["line"]) == consume:
+                s["review"] = review
+        json.dump(held, open(stale_pin, "w"))
+        _, _, sites = ts_surface(t, read_pin(stale_pin)[0]["sites"])
+        confirm = {(s["path"], s["line"]): s["confirm"] for s in sites}
+        for s in held["sites"]:
+            if (s["path"], s["line"]) == consume:
+                s["source"] = confirm[consume]
+        json.dump(held, open(stale_pin, "w"))
+        return pin_stop(t, stale_pin)
+
+    shutil.copyfile(pin, stale_pin)
+    t = dotted()
+    two_ways = "dispatch/../dir.txt (which the kernel finds at tools/side/dir.txt)"
+    ambiguous = "Reads `dispatch/../dir.txt:1` to choose the directory."
+    miscite_stop = cited(t, ambiguous)
+    r0, _ = drift(t, pin_path=stale_pin)
+    check("ts-drift: a review that cites dispatch/../dir.txt, whose `..` a link makes name dir.txt by its letters and "
+          "tools/side/dir.txt where the kernel finds it, both files of the tree, in backquotes or not, cites neither: the "
+          "pin stops, asking for the path the kernel finds, and the tree reads UNKNOWN naming the review",
+          (ts_cited(t, ambiguous, consume[0]), ts_cited(t, "dispatch/../dir.txt:1 chooses the directory.", consume[0]),
+           masked(miscite_stop).split("then pin again): ")[-1], r0["status"], unread_part(r0)),
+          (([], [two_ways]), ([], [two_ways]),
+           f'scripts/consume.sh:2: bash "$D/job.sh" (its review cites {two_ways}, which it cannot read exactly as a file of '
+           "the tree: cite each file by its whole path from the tree's root, in backquotes when it holds a space)",
+           "UNKNOWN", f"not read: scripts/consume.sh:2: bash of a path given only when it runs whose review cites {two_ways}, "
+           "which it cannot read exactly as a file of the tree (cite each file by its whole path from the tree's root, in "
+           'backquotes when it holds a space): bash "$D/job.sh"'))
+    good_stop = cited(t, "Reads `tools/side/dir.txt:1` to choose the directory.")
+    r1, _ = drift(t, pin_path=stale_pin)
+    decoy = {"dir.txt": "unrelated data, changed\n"}
+    r2, _ = drift(dotted(decoy), pin_path=stale_pin)
+    decoy_stop = pin_stop(t, stale_pin)
+    r3, _ = drift(t, pin_path=stale_pin)
+    r4, _ = drift(dotted({**decoy, "tools/side/dir.txt": "alt\n"}), pin_path=stale_pin)
+    real_stop = pin_stop(t, stale_pin)
+    again, _ = read_again(t, stale_pin, {consume: ["alt/job.sh"]})
+    r5, _ = drift(t, pin_path=stale_pin)
+    check("ts-drift: that review, once it cites tools/side/dir.txt, the path the kernel finds, reads PASS; a change to "
+          "dir.txt alone reads UNKNOWN naming the file, and the pin takes it with no stop; a change to tools/side/dir.txt "
+          "reads UNKNOWN naming the review, which a re-pin keeps, not reviewed, until a person reads it again",
+          (good_stop, r1["status"], r2["status"], unread_part(r2), decoy_stop, r3["status"], r4["status"],
+           masked(unread_part(r4)), real_stop is not None, again, r5["status"]),
+          (None, "PASS", "UNKNOWN", "not read: dir.txt (whole file, which scripts/consume.sh names) differs from the pin",
+           None, "PASS", "UNKNOWN", "not read: tools/side/dir.txt (whole file, which scripts/consume.sh names) differs from "
+           f'the pin; scripts/consume.sh:2: bash of a path given only when it runs {stale}: bash "$D/job.sh"', True, None,
+           "PASS"))
+    # The file a process.execve runs, its path spelled with an escaped quote, is pinned: a change to it alone reads
+    # UNKNOWN naming it, and the pin, which no review of it holds, takes it with no stop.
+    shutil.copyfile(pin, stale_pin)
+    escaped = {"scripts/ci.ts": ci_ts + f'process.execve("/bin/bash", ["bash", {execve_spellings[0][1]}]);\n',
+               "tools/user's.sh": "echo u\n"}
+    t = made(dvar, escaped)
+    escaped_stop = pin_stop(t, stale_pin)
+    r0, _ = drift(t, pin_path=stale_pin)
+    t = made(dvar, {**escaped, "tools/user's.sh": "echo changed\n"})
+    r1, _ = drift(t, pin_path=stale_pin)
+    changed_stop = pin_stop(t, stale_pin)
+    r2, _ = drift(t, pin_path=stale_pin)
+    check("ts-drift: the file a process.execve runs, its path spelled with an escaped quote, pinned with no site, reads "
+          "PASS; a change to that file alone reads UNKNOWN naming it; the pin takes it with no stop, and the tree reads PASS",
+          (escaped_stop, r0["status"], r1["status"], unread_part(r1), changed_stop, r2["status"]),
+          (None, "PASS", "UNKNOWN", "not read: tools/user's.sh (whole file, which scripts/ci.ts runs) differs from the pin",
+           None, "PASS"))
+    # The package.json of a workspace package: the exports that choose the module an import of it loads are in the
+    # pin (TS_MODULE_FIELDS), so a change to them alone, which moves no file in or out of it, reads UNKNOWN naming it.
+    shutil.copyfile(pin, stale_pin)
+    picks = {"scripts/pick.ts": 'import { D } from "@x/a/pick";\nimport { D as E } from "@x/a/alt";\nexport const d = [D, E];\n',
+             "packages/a/src/pick.ts": 'export const D = "tools";\n', "packages/a/src/alt.ts": 'export const D = "alt";\n'}
+    t = made(dvar, picks)
+    picks_stop = pin_stop(t, stale_pin)
+    r0, _ = drift(t, pin_path=stale_pin)
+    moved = pj(**{**a_pj, "exports": {**a_pj["exports"], "./pick": "./src/alt.ts", "./alt": "./src/pick.ts"}})
+    t = made(dvar, {**picks, "packages/a/package.json": moved})
+    r1, _ = drift(t, pin_path=stale_pin)
+    changed_stop = pin_stop(t, stale_pin)
+    r2, _ = drift(t, pin_path=stale_pin)
+    check("ts-drift: a change to the exports alone of the package.json of a workspace package that a followed helper "
+          "imports, which swaps the files its two imports load, both held by the pin, reads UNKNOWN naming it; the pin takes it with "
+          "no stop, and the tree reads PASS",
+          (picks_stop, r0["status"], r1["status"], unread_part(r1), changed_stop, r2["status"]),
+          (None, "PASS", "UNKNOWN", "not read: packages/a/package.json (exports, scripts) differs from the pin", None, "PASS"))
+    # A package script's data reads bind by the script that reads them, not by its package.json: an edit to a file
+    # one script passes as an argument (run-a, data/a.txt) stales the review that script reaches alone, not that of
+    # the package.json's other script (run-b, its own site); nor does an edit to the file run-a alone runs stale
+    # run-b's review. The reader's controls: an edit to a file no script passes (data/c.txt, which a step reads)
+    # stales none, nor does an edit to the file a third script reads (run-c, data/b.txt), which no review's way up
+    # passes (VIA).
+    shutil.copyfile(pin, stale_pin)
+    per_scripts = {**root_scripts, "run-a": "bash tools/run-a.sh data/a.txt", "run-b": 'bash "$D/job.sh"',
+                   "run-c": "cat data/b.txt"}
+    per_pj = pj(**{**root_pj, "scripts": per_scripts})
+    per_tree = {**jobs, "package.json": per_pj, "tools/run-a.sh": '#!/bin/bash\nbash "$(cat "$1")/job.sh"\n',
+                "data/a.txt": "tools\n", "data/b.txt": "tools\n", "data/c.txt": "tools\n",
+                ".github/workflows/binary.yml": "jobs:\n  binary:\n    steps:\n      - run: cat data/c.txt\n"}
+    run_a = ("tools/run-a.sh", 2)
+    run_b = ("package.json", next(i + 1 for i, line in enumerate(per_pj.splitlines()) if line.strip().startswith('"run-b":')))
+    t = made(dvar, per_tree)
+    per_stop, _ = read_again(t, stale_pin, {run_a: ["tools/job.sh"], run_b: ["tools/job.sh"]})
+    r0, _ = drift(t, pin_path=stale_pin)
+
+    def staled(changes):
+        """After CHANGES to per_tree: the sites whose reviews the pin holds as not reviewed, ts-drift's status and
+        what it does not read."""
+        made(dvar, {**per_tree, **changes})
+        r, _ = drift(t, pin_path=stale_pin)
+        _, _, sites = ts_surface(t, read_pin(stale_pin)[0]["sites"])
+        return sorted((s["path"], s["line"]) for s in sites if not ts_reviewed(s)), r["status"], masked(unread_part(r))
+
+    run_a_stale = f'tools/run-a.sh:2: bash of a path given only when it runs {stale}: bash "$(cat "$1")/job.sh"'
+    check("ts-drift: an edit to the file that one package script passes to the script it runs stales the review that "
+          "script reaches, and not the review of the package.json's other script's own site; an edit to the script it runs "
+          "stales that review alone too; the reader's controls: an edit to a file no package script passes, which a step "
+          "reads, stales none, nor does an edit to the file the package.json's third script reads",
+          (per_stop, r0["status"], staled({"data/a.txt": "alt\n"}),
+           staled({"tools/run-a.sh": '#!/bin/bash\nbash "$(cat "$1")/job.sh"\n# run-a\n'}), staled({"data/c.txt": "alt\n"}),
+           staled({"data/b.txt": "alt\n"})),
+          (None, "PASS",
+           ([run_a], "UNKNOWN", "not read: data/a.txt (whole file, which package.json's scripts name) differs from the pin; "
+            + run_a_stale),
+           ([run_a], "UNKNOWN", "not read: tools/run-a.sh (whole file, which package.json's scripts name) differs from the "
+            "pin; " + run_a_stale),
+           ([], "UNKNOWN", "not read: data/c.txt (whole file, which .github/workflows/binary.yml names) differs from the pin"),
+           ([], "UNKNOWN", "not read: data/b.txt (whole file, which package.json's scripts name) differs from the pin")))
+    # A package.json that a step reads as data (grep), which chooses between two literal launches, is pinned whole,
+    # not by the fields that choose what runs; the reader's control: a package.json no step reads, by those fields.
+    shutil.copyfile(pin, stale_pin)
+    grep_tree = {**jobs, ".github/workflows/binary.yml": "jobs:\n  binary:\n    steps:\n      - run: grep -q tools "
+                 "'tools with spaces/package.json' && bash tools/job.sh || bash alt/job.sh\n",
+                 "tools with spaces/package.json": '{"dir": "tools"}\n', "ctl/package.json": '{"dir": "tools"}\n'}
+    t = made(dvar, grep_tree)
+    grep_stop = pin_stop(t, stale_pin)
+    r0, _ = drift(t, pin_path=stale_pin)
+    r1, _ = drift(made(dvar, {**grep_tree, "ctl/package.json": '{"dir": "alt"}\n'}), pin_path=stale_pin)
+    r2, _ = drift(made(dvar, {**grep_tree, "tools with spaces/package.json": '{"dir": "alt"}\n'}), pin_path=stale_pin)
+    check("ts-drift: a package.json that a step reads with grep, which chooses between two literal launches, is pinned "
+          "whole: a change to a field that chooses no module reads UNKNOWN naming it; the reader's control: that change to "
+          "a package.json no step reads reads PASS",
+          (grep_stop, r0["status"], r1["status"], r2["status"], unread_part(r2)),
+          (None, "PASS", "PASS", "UNKNOWN", "not read: tools with spaces/package.json (whole file, which "
+           ".github/workflows/binary.yml reads) differs from the pin"))
+    # A backquoted citation with a line whose whole text names a file of the root too (outer/dir.txt:1) hides no
+    # `..` that a link makes name two files in its text before the line, read from the site's directory
+    # (scripts/outer/link, a link to tools/side/leaf): it cites the file its whole text names, not the two, and the pin
+    # stops, asking for the path the kernel finds.
+    shutil.copyfile(pin, stale_pin)
+    t = made(dvar, {**jobs, "scripts/consume.sh": "D=$(cat 'scripts/outer/link/../dir.txt')\nbash \"$D/job.sh\"\n",
+                    "tools/side/dir.txt": "tools\n", "tools/side/leaf/README": "leaf\n",
+                    "scripts/outer/dir.txt": "unrelated data\n", "outer/dir.txt:1": "a decoy\n"})
+    os.symlink("../../tools/side/leaf", os.path.join(t, "scripts/outer/link"))
+    colon = "Reads `outer/link/../dir.txt:1` to choose the directory."
+    colon_moved = "outer/link/../dir.txt (which the kernel finds at tools/side/dir.txt)"
+    colon_stop = cited(t, colon)
+    check("ts-drift: a review whose backquoted citation with a line names a file of the root by its whole text "
+          "(outer/dir.txt:1), and before its line a path whose `..` a link makes name two files from the site's directory, "
+          "cites the first and neither of the two: the pin stops, asking for the path the kernel finds",
+          (ts_cited(t, colon, consume[0]), masked(colon_stop).split("then pin again): ")[-1]),
+          ((["outer/dir.txt:1"], [colon_moved]),
+           f'scripts/consume.sh:2: bash "$D/job.sh" (its review cites {colon_moved}, which it cannot read exactly as a file '
+           "of the tree: cite each file by its whole path from the tree's root, in backquotes when it holds a space)"))
+    # A require of a directory through a link (tools/alias, a link to task): Node reads the package.json the link
+    # leads to, pinned by the fields that choose a module, so a change to main alone reads UNKNOWN naming it.
+    shutil.copyfile(pin, stale_pin)
+    alias_tree = {"scripts/alias.cjs": 'console.log(require("../tools/alias"));\n',
+                  "scripts/pins.cjs": 'require("../tools/alias/a.cjs");\nrequire("../tools/alias/b.cjs");\n',
+                  "tools/task/a.cjs": 'module.exports = "A";\n', "tools/task/b.cjs": 'module.exports = "B";\n',
+                  "tools/task/package.json": '{"main": "./a.cjs"}\n'}
+
+    def aliased(changes=None):
+        t = made(dvar, {**alias_tree, **(changes or {})})
+        os.symlink("task", os.path.join(t, "tools/alias"))
+        return t
+
+    t = aliased()
+    alias_stop = pin_stop(t, stale_pin)
+    r0, _ = drift(t, pin_path=stale_pin)
+    t = aliased({"tools/task/package.json": '{"main": "./b.cjs"}\n'})
+    r1, _ = drift(t, pin_path=stale_pin)
+    alias_changed = pin_stop(t, stale_pin)
+    r2, _ = drift(t, pin_path=stale_pin)
+    check("ts-drift: a change to main alone in the package.json of a directory a followed helper requires through a link "
+          "(tools/alias, a link to task), which moves no file in or out of the pin, reads UNKNOWN naming it; the pin takes "
+          "it with no stop, and the tree reads PASS",
+          (alias_stop, r0["status"], r1["status"], unread_part(r1), alias_changed, r2["status"]),
+          (None, "PASS", "UNKNOWN", "not read: tools/task/package.json (main) differs from the pin", None, "PASS"))
+    # The stated limit (the open class, in the comment above TS_WHOLE_DIRS): a launch or steering reached only
+    # through a form ts-drift does not read is not seen. Each row below is a case of it, where the change redirects
+    # what a reviewed site runs (tools/job.sh to alt/job.sh) and ts-drift reads PASS by design, the review as it was:
+    # at once, or once the pin takes the workflow or the writer a person reads again (a person who writes two
+    # reviews at once pins twice). Each label names the line of the limit it shows.
+    own_lines = open(os.path.abspath(__file__), encoding="utf-8").read().splitlines()
+    open_class = own_lines.index("# Its one open class, in plain words: ts-drift is a drift alarm for honest changes, "
+                                 "not a defence against a")
+
+    def limit_at(words):
+        """The line of sc.py's stated open class that holds WORDS."""
+        return next(i + 1 for i in range(open_class, len(own_lines)) if words in own_lines[i])
+
+    needs_result = ("jobs:\n  probe:\n    steps:\n      - run: exit %s\n  binary:\n    needs: probe\n    if: always()\n"
+                    "    steps:\n      - run: bash scripts/ci.sh\n        env:\n"
+                    "          D: ${{ needs.probe.result == 'success' && 'tools' || 'alt' }}\n")
+    producer_if = ('jobs:\n  binary:\n    steps:\n      - id: gate\n        run: echo "enable=%s" >> "$GITHUB_OUTPUT"\n'
+                   "      - id: pick\n        if: steps.gate.outputs.enable == 'yes'\n"
+                   '        run: echo "dir=tools" >> "$GITHUB_OUTPUT"\n'
+                   "      - run: bash scripts/ci.sh\n        env:\n          D: ${{ steps.pick.outputs.dir || 'alt' }}\n")
+    reach_env = ('jobs:\n  binary:\n    steps:\n      - run: bash "$WRITER"\n        env:\n          WRITER: scripts/env.sh\n'
+                 "      - run: bash scripts/ci.sh\n")
+    hook = 'require("node:child_process").spawnSync("bash", ["%s/job.sh"]);\n'
+    leaves = {"tools/a/leaf/README": "a\n", "tools/b/leaf/README": "b\n", "tools/a/entry.sh": "bash tools/job.sh\n",
+              "tools/b/entry.sh": "bash alt/job.sh\n",
+              "scripts/ci.sh": "#!/bin/bash\nbash tools/a/entry.sh\nbash tools/b/entry.sh\nbash dispatch/../entry.sh\n"}
+    ci_site = ("scripts/ci.sh", 1)
+
+    def read_by(p, at):
+        """The source each review in the pin P of the site AT ((path, line)) says it read."""
+        return [s["source"] for s in json.load(open(p))["sites"] if (s["path"], s["line"]) == at]
+
+    # A product file that a followed helper imports is pinned whole and not followed: a module it re-exports, with
+    # export * or export { } from, is no part of the pin, so a process call it makes when it is imported is no site.
+    reexp_check = 'import { USER_AGENT } from "../packages/utils/src/index";\nconsole.log(USER_AGENT);\n'
+    reexp_log = "export function installBridge(): boolean {\n\treturn true;\n}\ninstallBridge();\n"
+    reexp_spawn = 'Bun.spawnSync(["curl", "-fsS", "https://example.com/x"]);\n'
+    reexp_mods = {"scripts/check.ts": reexp_check, "packages/utils/src/agent.ts": 'export const USER_AGENT = "omp";\n',
+                  "packages/utils/src/native-log.ts": reexp_log}
+    for words, what, before, after, reaches, consumer, said in (
+            ("shell text built at run time", "a script that a followed script writes from a file no literal path names, "
+             "then runs", {"scripts/ci.sh": "#!/bin/bash\ncat tools/*.cmd > gen.sh\nbash gen.sh\n",
+                           "tools/run.cmd": "bash tools/job.sh\n"}, {"tools/run.cmd": "bash alt/job.sh\n"}, {}, None, "PASS"),
+            ("an env or path file it does", "Bun's .env, which gives the directory of a reviewed spawn",
+             {".env": "D=tools\n", "scripts/envd.ts": 'Bun.spawnSync(["bash", "job.sh"], { cwd: process.env.D });\n'},
+             {".env": "D=alt\n"}, {("scripts/envd.ts", 1): ["tools/job.sh"]}, ("scripts/envd.ts", 1), "PASS"),
+            ("needs.<id>.result", "a needed job's result, which its exit gives, steering the reviewed script's env",
+             {".github/workflows/binary.yml": needs_result % 0, "scripts/ci.sh": cd_d},
+             {".github/workflows/binary.yml": needs_result % 1}, {ci_site: ["tools/job.sh"]}, ci_site, changed_yml),
+            ("producer's `if`", "a producer step's if, which reads an earlier step's output, skipping the producer of "
+             "the reviewed script's env", {".github/workflows/binary.yml": producer_if % "yes", "scripts/ci.sh": cd_d},
+             {".github/workflows/binary.yml": producer_if % "no"}, {ci_site: ["tools/job.sh"]}, ci_site, changed_yml),
+            ("an interpreter option it does not read", "fork's execArgv, which preloads a module that runs a script",
+             {"scripts/ci.ts": ci_ts + 'cp.fork("tools/mod.cjs", [], { execArgv: ["--require", "./tools/hook.cjs"] });\n',
+              "tools/mod.cjs": "module.exports = 1;\n", "tools/hook.cjs": hook % "tools"},
+             {"tools/hook.cjs": hook % "alt"}, {}, None, "PASS"),
+            ("a writer found through a reviewed reach", "a GITHUB_ENV writer that an earlier step runs by a reviewed "
+             "path given only when it runs", {".github/workflows/binary.yml": reach_env, "scripts/ci.sh": cd_d,
+                                              "scripts/env.sh": 'echo "D=tools" >> "$GITHUB_ENV"\n'},
+             {"scripts/env.sh": 'echo "D=alt" >> "$GITHUB_ENV"\n'},
+             {(".github/workflows/binary.yml", 4): ["scripts/env.sh"], ci_site: ["tools/job.sh"]}, ci_site,
+             "not read: scripts/env.sh (whole file) differs from the pin; .github/workflows/binary.yml:4: bash of a path "
+             f'given only when it runs {stale}: - run: bash "$WRITER"; scripts/env.sh:1: {writer.format(1)}'),
+            ("a file that a caller of a site's file runs", "a script whose output the caller of the reviewed script passes "
+             "to it as its argument", {"scripts/ci.sh": '#!/bin/bash\nbash tools/take.sh "$(bash tools/get.sh)"\n',
+                                       "tools/take.sh": 'bash "$1/job.sh"\n', "tools/get.sh": "echo tools\n"},
+             {"tools/get.sh": "echo alt\n"}, {("tools/take.sh", 1): ["tools/job.sh"]}, ("tools/take.sh", 1),
+             "not read: tools/get.sh (whole file, which scripts/ci.sh names) differs from the pin"),
+            ("npm, pnpm or yarn", "a package script that npm runs by its name, which reads a file into its output, giving "
+             "the env of the step that runs the reviewed script", {".github/workflows/binary.yml": pick_file_yml % (
+                 "npm run pick", ""), "package.json": bun_echo, "scripts/ci.sh": cd_d, spaced: "tools\n"},
+             {spaced: "alt\n"}, {ci_site: ["tools/job.sh"]}, ci_site,
+             f"not read: {spaced} (whole file, which package.json's scripts read) differs from the pin"),
+            ("a pinned product file re-exports", "a module that a product file a followed helper imports re-exports with "
+             "export *, given a process call that runs when it is imported",
+             {**reexp_mods, "packages/utils/src/index.ts": 'export * from "./agent";\nexport * from "./native-log";\n'},
+             {"packages/utils/src/native-log.ts": reexp_spawn + reexp_log}, {}, None, "PASS"),
+            ("a pinned product file re-exports", "a module that a product file a followed helper imports re-exports with "
+             "export { } from, given a process call that runs when it is imported",
+             {**reexp_mods, "packages/utils/src/index.ts":
+              'export { USER_AGENT } from "./agent";\nexport { installBridge } from "./native-log";\n'},
+             {"packages/utils/src/native-log.ts": reexp_spawn + reexp_log}, {}, None, "PASS"),
+            ("retargeted before a `..`", "a link before a `..` in a run's path, retargeted to another directory whose "
+             "file by that name the pin holds", leaves, None, {}, None, "PASS")):
+        shutil.copyfile(pin, stale_pin)
+        t = made(dvar, {**jobs, **before})
+        link = os.path.join(t, "dispatch")
+        if after is None:
+            os.symlink("tools/a/leaf", link)
+        read_again(t, stale_pin, reaches)
+        held, _ = read_again(t, stale_pin, reaches)
+        kept = read_by(stale_pin, consumer)
+        r0, _ = drift(t, pin_path=stale_pin)
+        if after is None:
+            os.remove(link)
+            os.symlink("tools/b/leaf", link)
+        else:
+            made(dvar, {**jobs, **before, **after})
+        r1, _ = drift(t, pin_path=stale_pin)
+        read_again(t, stale_pin, reaches)
+        again, _ = read_again(t, stale_pin, reaches)
+        r2, _ = drift(t, pin_path=stale_pin)
+        check(f"ts-drift: stated limit (sc.py:{limit_at(words)}): {what}: PASS as reviewed; the change that redirects what "
+              "it runs reads PASS, or UNKNOWN naming no review of the redirected site, and PASS once pinned again, that "
+              "review as it was",
+              (held, r0["status"], masked(unread_part(r1)) if r1["status"] == "UNKNOWN" else r1["status"], again,
+               r2["status"], len(kept) == (consumer is not None), read_by(stale_pin, consumer) == kept),
+              (None, "PASS", said, None, "PASS", True, True))
+    # A reviewed site gives each file it reaches its values, as a caller does: the review of a site in a file that
+    # a reviewed site reaches binds to the reaching site's file, so a change to that file reads UNKNOWN naming both
+    # reviews. A person who writes both reviews at once pins twice: the reach the first review records is part of
+    # what the second review's source binds to.
+    shutil.copyfile(pin, stale_pin)
+    caller_sh = '#!/bin/bash\nexport D=%s\nname=ci\nbash "scripts/$name.sh"\n'
+    chain = {**jobs, "scripts/caller.sh": caller_sh % "tools", "scripts/ci.sh": cd_d,
+             ".github/workflows/binary.yml": "jobs:\n  binary:\n    steps:\n      - run: bash scripts/caller.sh\n"}
+    t = made(dvar, chain)
+    both = {("scripts/caller.sh", 4): ["scripts/ci.sh"], ("scripts/ci.sh", 1): ["tools/job.sh"]}
+    first, _ = read_again(t, stale_pin, both)
+    second, _ = read_again(t, stale_pin, both)
+    r0, _ = drift(t, pin_path=stale_pin)
+    made(dvar, {**chain, "scripts/caller.sh": caller_sh % "alt"})
+    r1, _ = drift(t, pin_path=stale_pin)
+    chain_stop = pin_stop(t, stale_pin)
+    again, _ = read_again(t, stale_pin, {("scripts/caller.sh", 4): ["scripts/ci.sh"], ("scripts/ci.sh", 1): ["alt/job.sh"]})
+    r3, _ = drift(t, pin_path=stale_pin)
+    made(dvar, {**chain, "scripts/caller.sh": caller_sh % "alt", "alt/job.sh": "echo changed\n"})
+    r4, _ = drift(t, pin_path=stale_pin)
+    reached_cd = f"scripts/ci.sh:1: shell text the reader does not read whole: a cd (its line 2) {stale}: the shell text of lines 1-3"
+    check("ts-drift: stale review: a change to the file whose reviewed site reaches the file of another reviewed site reads "
+          "UNKNOWN naming both reviews, which a re-pin keeps, not reviewed; PASS once a person reads them again; written "
+          "at once, the second review stands on the second pin",
+          (masked(first).split("then pin again): ")[-1], second, r0["status"], r1["status"], masked(unread_part(r1)),
+           masked(chain_stop).split("then pin again): ")[-1], again, r3["status"], r4["status"], masked(unread_part(r4))),
+          ("scripts/ci.sh:1: the shell text of lines 1-3 (reviewed against another form of its source: read it again, then "
+           "set its source to <digest>)", None, "PASS", "UNKNOWN",
+           "not read: scripts/caller.sh (whole file) differs from the pin; scripts/caller.sh:4: bash of a path given only "
+           f'when it runs {stale}: bash "scripts/$name.sh"; {reached_cd}',
+           'scripts/caller.sh:4: bash "scripts/$name.sh" (reviewed against another form of its source: read it again, then '
+           "set its source to <digest>); scripts/ci.sh:1: the shell text of lines 1-3 (reviewed against another form of its "
+           "source: read it again, then set its source to <digest>)", None, "PASS", "UNKNOWN",
+           "not read: alt/job.sh (whole file, which the reviewed site scripts/ci.sh:1 reaches) differs from the pin; "
+           + reached_cd))
+    # An opaque site is its whole text with its path and context: a change to either is a new site, not reviewed,
+    # and what the old review reached is no longer pinned.
+    step_cd = "jobs:\n  binary:\n    steps:\n      - run: |\n          cd tools\n          bash job.sh\n        working-directory: {}\n"
+    for what, before, after, said in (
+            ("a change inside a reviewed opaque script",
+             {"scripts/ci.sh": "#!/bin/bash\ncd tools\nbash job.sh\n"}, {"scripts/ci.sh": "#!/bin/bash\ncd alt\nbash job.sh\n"},
+             "scripts/ci.sh (whole file) differs from the pin; tools/job.sh, which the pin records, is no longer in the tree's CI "
+             "surface; " + opaque("scripts/ci.sh", "a cd", 2, 1, 3)),
+            ("a change to the working directory of a reviewed opaque workflow run",
+             {".github/workflows/binary.yml": step_cd.format(".")}, {".github/workflows/binary.yml": step_cd.format("packages")},
+             ".github/workflows/binary.yml (whole file) differs from the pin; tools/job.sh, which the pin records, is no longer "
+             "in the tree's CI surface; " + opaque(".github/workflows/binary.yml", "a cd", 1, 5, 6))):
+        shutil.copyfile(pin, stale_pin)
+        t = made(dvar, {**jobs, **before})
+        held, _ = read_again(t, stale_pin, {key: ["tools/job.sh"] for key in (("scripts/ci.sh", 1), (".github/workflows/binary.yml", 5))})
+        r0, _ = drift(t, pin_path=stale_pin)
+        r1, _ = drift(made(dvar, {**jobs, **before, **after}), pin_path=stale_pin)
+        check(f"ts-drift: {what} is a new site, not reviewed, UNKNOWN naming it", (held, r0["status"], r1["status"], unread_part(r1)),
+              (None, "PASS", "UNKNOWN", f"not read: {said}"))
+    # A witness (CDPATH-assignment) pinned with the review a person writes, which names what bash runs: PASS; an edit
+    # to that file alone reads UNKNOWN naming it.
+    shutil.copyfile(pin, stale_pin)
+    name, body, target, construct, at = witnesses[0]
+    t = made(dvar, {"scripts/ci.sh": "#!/bin/bash\n" + body, target: "echo job\n"})
+    witness_stop = pin_stop(t, stale_pin)
+    held, _ = read_again(t, stale_pin, {("scripts/ci.sh", 1): [target]})
+    r0, _ = drift(t, pin_path=stale_pin)
+    r1, _ = drift(made(dvar, {"scripts/ci.sh": "#!/bin/bash\n" + body, target: "echo changed\n"}), pin_path=stale_pin)
+    check(f"ts-drift: the witness {name}, pinned with its review (it reaches {target}), reads PASS; an edit to {target} alone "
+          "reads UNKNOWN naming it",
+          (masked(witness_stop).split("then pin again): ")[-1], held, r0["status"], r1["status"], masked(unread_part(r1))),
+          (f"scripts/ci.sh:1: the shell text of lines 1-{1 + body.count(chr(10))}", None, "PASS", "UNKNOWN",
+           f"not read: {target} (whole file, which the reviewed site scripts/ci.sh:1 reaches) differs from the pin; scripts/ci.sh:1: "
+           f"shell text the reader does not read whole: {construct} (its line {at}) {stale}: the shell text of lines "
+           f"1-{1 + body.count(chr(10))}"))
+    # The files a review reaches: one deleted or renamed, or a symlink retargeted (to other content, or to the same bytes
+    # in another place, as a launcher that runs the files beside it), reads UNKNOWN naming it and the review that reaches
+    # it. The pin records content and where a link resolves, not mode: an executable bit alone is no change.
+    reach_gone = (f"not read: tools/extra.sh: whole file, which the reviewed site scripts/run-extra.sh:{extra_line} reaches, "
+                  f"which cannot be read (No such file or directory); scripts/run-extra.sh:{extra_line}: bash of a path given "
+                  f'only when it runs {stale}: bash "$TOOLS/extra.sh"')
+    for what, changes, said in (
+            ("deleted", {"tools/extra.sh": None}, reach_gone),
+            ("renamed", {"tools/extra.sh": None, "tools/extra-2.sh": base_tree["tools/extra.sh"]}, reach_gone)):
+        r, _ = drift(made(dvar, changes))
+        check(f"ts-drift: a file a review reaches, {what}, reads UNKNOWN naming it and the review",
+              (r["status"], masked(unread_part(r))), ("UNKNOWN", said))
+    for what, b_text in (("to other content", "echo b\n"),
+                         ("to the same bytes in another place, as a launcher that runs the files beside it", "echo a\n")):
+        shutil.copyfile(pin, stale_pin)
+        t = made(dvar, {"tools/extra.sh": None, "tools/real-a.sh": "echo a\n", "tools/real-b.sh": b_text})
+        os.symlink("real-a.sh", os.path.join(t, "tools/extra.sh"))
+        held, _ = read_again(t, stale_pin, {("scripts/run-extra.sh", extra_line): ["tools/extra.sh"]})
+        r0, _ = drift(t, pin_path=stale_pin)
+        os.remove(os.path.join(t, "tools/extra.sh"))
+        os.symlink("real-b.sh", os.path.join(t, "tools/extra.sh"))
+        r1, _ = drift(t, pin_path=stale_pin)
+        check(f"ts-drift: a file a review reaches, a symlink retargeted {what}, reads UNKNOWN naming it, where it now "
+              "resolves, and the review",
+              (held, r0["status"], r1["status"], masked(unread_part(r1))),
+              (None, "PASS", "UNKNOWN",
+               f"not read: tools/extra.sh (whole file, which the reviewed site scripts/run-extra.sh:{extra_line} reaches, which "
+               f"resolves to tools/real-b.sh) differs from the pin; scripts/run-extra.sh:{extra_line}: bash of a path given only "
+               f'when it runs {stale}: bash "$TOOLS/extra.sh"'))
+    # A path with a `..` names two files when a link stands before it: the one its letters name, which node runs
+    # (Node takes the `..` out first), and the one the kernel finds, which bash and bun run (each `..` after the links
+    # before it). With dispatch a link to tools/a/leaf, dispatch/../entry.sh is entry.sh for node and
+    # tools/a/entry.sh for bash: each is pinned. The reader's control: a path with no `..` keeps the name of its link,
+    # which the pin records with where it resolves.
+    for what, run_line, said in (
+            ("paths whose `..` follows a link, run by bash and by node in a followed script: the file its letters name "
+             "and the file the kernel finds, each pinned", "bash dispatch/../entry.sh\nnode dispatch/../x.js\n",
+             "entry.sh (whole file, which scripts/ci.sh names) is new since the pin; scripts/ci.sh (whole file) differs "
+             "from the pin; tools/a/entry.sh (whole file, which scripts/ci.sh names) is new since the pin; tools/a/x.js "
+             "(whole file, which scripts/ci.sh names) is new since the pin; x.js (whole file, which scripts/ci.sh names) "
+             "is new since the pin"),
+            ("the reader's control: a path through a link with no `..`, in a followed script, pinned by the link's name",
+             "bash dispatch/entry.sh\n",
+             "dispatch/entry.sh (whole file, which scripts/ci.sh names, which resolves to tools/a/leaf/entry.sh) is new since "
+             "the pin; scripts/ci.sh (whole file) differs from the pin")):
+        t = made(dvar, {"scripts/ci.sh": ci_sh + run_line, "entry.sh": "echo decoy\n", "tools/a/entry.sh": "echo a\n",
+                        "tools/a/leaf/entry.sh": "echo leaf\n", "x.js": "console.log(1);\n",
+                        "tools/a/x.js": "console.log(2);\n"})
+        os.symlink("tools/a/leaf", os.path.join(t, "dispatch"))
+        r, _ = drift(t)
         check(f"ts-drift: {what} reads UNKNOWN naming it", (r["status"], r["failures"], unread_part(r)),
               ("UNKNOWN", [], f"not read: {said}"))
+    # Shell text that runs a file of the tree through what the gate did not read in its words: a value bash reads again
+    # as an array's elements, a name its quotes spell, a here-document a program of the tree reads, a variable that loads
+    # code. Bash runs each target (round 6's witnesses); here each is one opaque site, then the edit-after-pin control:
+    # reviewed as reaching its target, PASS; an edit to that target alone, UNKNOWN naming it and the review.
+    compound_run = "([$(bash tools/job.sh)]=ok)\n"
+    array_read = "whose value bash may read again as an array's elements, whose subscripts it evaluates as arithmetic"
+    for name, body, extra, target, construct, at in (
+            ("declare -a of a value read from data", 'x=$(cat data/v.txt)\ndeclare -a "items=$x"\n',
+             {"data/v.txt": compound_run}, "tools/job.sh", f'declare -a "items=$x", {array_read}', 3),
+            ("readonly -a of a value read from data", 'x=$(cat data/v.txt)\nreadonly -a "items=$x"\n',
+             {"data/v.txt": compound_run}, "tools/job.sh", f'readonly -a "items=$x", {array_read}', 3),
+            ("declare of a value read from data, to a name an earlier command made an array",
+             'items=()\nx=$(cat data/v.txt)\ndeclare "items=$x"\n', {"data/v.txt": compound_run}, "tools/job.sh",
+             f'declare "items=$x", {array_read}', 4),
+            ("an export of a name its quotes spell", "export PA''TH=tools:/usr/bin:/bin\njob.sh\n", {}, "tools/job.sh",
+             "the variable PATH, which a word names once its quotes are taken out", 2),
+            ("a quoted here-document that ./tools/cat, a wrapper of bash, reads",
+             "./tools/cat <<'EOF'\nx=tools\nbash \"$x\"/job.sh\nEOF\n", {"tools/cat": "#!/bin/bash\nexec /bin/bash\n"},
+             "tools/job.sh", "a here-document that feeds ./tools/cat, a program its path names", 2),
+            ("NODE_OPTIONS read from data", 'NODE_OPTIONS="$(cat data/options)" node -e 0\n',
+             {"data/options": "--require=./tools/boot.cjs\n"}, "tools/boot.cjs", "the variable NODE_OPTIONS", 2)):
+        last = 1 + body.count("\n")
+        files = {"scripts/ci.sh": "#!/bin/bash\n" + body, target: "echo job\n", **extra}
+        r0, _ = drift(made(dvar, files))
+        shutil.copyfile(pin, stale_pin)
+        t = made(dvar, files)
+        held, _ = read_again(t, stale_pin, {("scripts/ci.sh", 1): [target]})
+        r1, _ = drift(t, pin_path=stale_pin)
+        r2, _ = drift(made(dvar, {**files, target: "echo changed\n"}), pin_path=stale_pin)
+        check(f"ts-drift: the witness {name}: it runs {target}; one opaque site; reviewed as reaching it, PASS; an edit to "
+              f"{target} alone reads UNKNOWN naming it and the review",
+              (r0["status"], unread_part(r0), held, r1["status"], r2["status"], masked(unread_part(r2))),
+              ("UNKNOWN", "not read: " + "; ".join(sorted(["scripts/ci.sh (whole file) differs from the pin", ci_sh_gone]
+                                                          + [f"{p} (whole file, which scripts/ci.sh names) is new since the pin"
+                                                             for p in extra]))
+               + "; " + opaque("scripts/ci.sh", construct, at, 1, last), None, "PASS", "UNKNOWN",
+               f"not read: {target} (whole file, which the reviewed site scripts/ci.sh:1 reaches) differs from the pin; "
+               f"scripts/ci.sh:1: shell text the reader does not read whole: {construct} (its line {at}) {stale}: the shell "
+               f"text of lines 1-{last}"))
+    # A step that uses an action with an env that sets a variable of SHELL_STATE_NAMES (the action's shell steps load
+    # it), and a package manager's config the reader does not read whole, are each one opaque site; of a bunfig.toml
+    # it reads, the pin records what changes what runs. The reader's controls: what loads no code stays exact.
+    npmrc_site = ("packages/a/.npmrc:1: a package manager's config the reader does not read whole: .npmrc, which may choose "
+                  "the shell scripts run in or a module they load")
+    bunfig_serve = a_bunfig + '\n[serve.static]\nplugins = ["./tools/plugin.ts"]\n'
+    for what, changes, said in (
+            ("a step that uses an action, with BASH_ENV in its env: one opaque site",
+             {".github/workflows/ci.yml": ci_yml + "      - uses: ./tools/act\n        env:\n          BASH_ENV: tools/job.sh\n"},
+             f".github/workflows/ci.yml (whole file) differs from the pin; .github/workflows/ci.yml:{yml_lines + 1}: a step the "
+             "reader does not read whole: the variable BASH_ENV that its env sets for the action it uses that no one has "
+             f"reviewed: the text of lines {yml_lines + 1}-{yml_lines + 1}"),
+            ("the reader's control: a step that uses an action, with no variable of SHELL_STATE_NAMES in its env",
+             {".github/workflows/ci.yml": ci_yml + "      - uses: ./tools/act\n        env:\n          NPM_CONFIG_LOGS_DIR: logs\n"},
+             ".github/workflows/ci.yml (whole file) differs from the pin"),
+            ("a package's .npmrc: one opaque site", {"packages/a/.npmrc": "script-shell=./tools/wrap.sh\n"},
+             f"packages/a/.npmrc (whole file) is new since the pin; {npmrc_site} that no one has reviewed: the text of lines 1-1"),
+            ("a bunfig.toml's key the reader does not read: one opaque site", {"packages/a/bunfig.toml": bunfig_serve},
+             "packages/a/bunfig.toml:1: a package manager's config the reader does not read whole: its key serve that no one "
+             f"has reviewed: the text of lines 1-{bunfig_serve.count(chr(10))}"),
+            ("a bunfig.toml's [run] shell", {"packages/a/bunfig.toml": a_bunfig + '\n[run]\nshell = "bun"\n'},
+             "packages/a/bunfig.toml ([run], [test]) differs from the pin"),
+            ("a module of the tree a bunfig.toml preloads",
+             {"packages/a/bunfig.toml": '[test]\npreload = ["./test/setup.ts"]\n', "packages/a/test/setup.ts": "export {};\n"},
+             "packages/a/bunfig.toml ([test]) differs from the pin; packages/a/test/setup.ts (whole file, which "
+             "packages/a/bunfig.toml preloads) is new since the pin"),
+            ("the reader's control: an export and a readonly of a value read from data, and a name its quotes spell that "
+             "loads no code",
+             {"scripts/ci.sh": ci_sh + "x=$(cat data/v.txt)\nexport FOO=\"$x\"\nreadonly y=\"$x\"\nexport F''OO=1\ndeclare z=plain\n",
+              "data/v.txt": compound_run},
+             "data/v.txt (whole file, which scripts/ci.sh names) is new since the pin; scripts/ci.sh (whole file) differs "
+             "from the pin")):
+        r, _ = drift(made(dvar, changes))
+        check(f"ts-drift: {what} reads UNKNOWN naming it", (r["status"], r["failures"], unread_part(r)),
+              ("UNKNOWN", [], f"not read: {said}"))
+    # The edit-after-pin controls of a config: the .npmrc reviewed as reaching its script shell, PASS; an edit to that
+    # shell alone, UNKNOWN naming it and the review; another script-shell, a new site. A preloaded module pinned, PASS;
+    # an edit to it alone, UNKNOWN naming it.
+    shutil.copyfile(pin, stale_pin)
+    npmrc = {"packages/a/.npmrc": "script-shell=./tools/wrap.sh\n", "packages/a/tools/wrap.sh": 'exec bash "$@"\n'}
+    t = made(dvar, npmrc)
+    held, _ = read_again(t, stale_pin, {("packages/a/.npmrc", 1): ["packages/a/tools/wrap.sh"]})
+    r0, _ = drift(t, pin_path=stale_pin)
+    r1, _ = drift(made(dvar, {**npmrc, "packages/a/tools/wrap.sh": 'exec bash -x "$@"\n'}), pin_path=stale_pin)
+    r2, _ = drift(made(dvar, {**npmrc, "packages/a/.npmrc": "script-shell=./tools/other.sh\n"}), pin_path=stale_pin)
+    check("ts-drift: a package's .npmrc reviewed as reaching its script shell reads PASS; an edit to that shell alone reads "
+          "UNKNOWN naming it and the review; another script-shell is a new site, not reviewed",
+          (held, r0["status"], r1["status"], masked(unread_part(r1)), r2["status"], unread_part(r2)),
+          (None, "PASS", "UNKNOWN",
+           "not read: packages/a/tools/wrap.sh (whole file, which the reviewed site packages/a/.npmrc:1 reaches) differs from "
+           f"the pin; {npmrc_site} {stale}: the text of lines 1-1", "UNKNOWN",
+           "not read: packages/a/.npmrc (whole file) differs from the pin; packages/a/tools/wrap.sh, which the pin records, is "
+           f"no longer in the tree's CI surface; {npmrc_site} that no one has reviewed: the text of lines 1-1"))
+    shutil.copyfile(pin, stale_pin)
+    preload = {"packages/a/bunfig.toml": '[test]\npreload = ["./test/setup.ts"]\n', "packages/a/test/setup.ts": "export {};\n"}
+    t = made(dvar, preload)
+    preload_stop = pin_stop(t, stale_pin)
+    r0, _ = drift(t, pin_path=stale_pin)
+    r1, _ = drift(made(dvar, {**preload, "packages/a/test/setup.ts": 'Bun.spawnSync(["bash", "tools/job.sh"]);\n'}),
+                  pin_path=stale_pin)
+    check("ts-drift: a module of the tree a bunfig.toml preloads, pinned, reads PASS; an edit to it alone reads UNKNOWN "
+          "naming it",
+          (preload_stop, r0["status"], r1["status"], unread_part(r1)),
+          (None, "PASS", "UNKNOWN",
+           "not read: packages/a/test/setup.ts (whole file, which packages/a/bunfig.toml preloads) differs from the pin"))
+    # A review binds to each file of the tree it cites (by its path from the root, or from its site's directory): an
+    # edit to that file alone reads UNKNOWN naming it and the review. A path it cites with a line that it cannot read
+    # exactly as a file leaves the site not reviewed: the pin stops and ts-drift reads UNKNOWN, each naming the path.
+    cite_at, tool_text = f"scripts/version.ts:{tool_line}", "await $`${tool} --version`;"
+
+    def miscited(word):
+        """The pin's stop and ts-drift's note for the site at CITE_AT whose review cites WORD with a line, which the
+        reader cannot read exactly as a file of the tree."""
+        why = (f"{word}, which it cannot read exactly as a file of the tree", "cite each file by its whole path from the "
+               "tree's root, in backquotes when it holds a space")
+        return (f"{cite_at}: {tool_text} (its review cites {why[0]}: {why[1]})",
+                f"not read: {cite_at}: a command word given only when it runs whose review cites {why[0]} ({why[1]}): "
+                f"{tool_text}")
+
+    for cite, names_a_file in (("tools/setup-git.sh:1", True), ("setup-git.sh:1", False)):
+        shutil.copyfile(pin, stale_pin)
+        t = made(dvar, {"tools/setup-git.sh": "apt-get install -y git\n"})
+        held = json.load(open(stale_pin))
+        for s in held["sites"]:
+            if s["path"] == "scripts/version.ts":
+                s["review"] = f"tool is git, which {cite} installs"
+        json.dump(held, open(stale_pin, "w"))
+        cite_stop = pin_stop(t, stale_pin)
+        pinned = {e["path"]: e["pinned"] for e in json.load(open(stale_pin))["files"]}.get("tools/setup-git.sh")
+        r0, _ = drift(t, pin_path=stale_pin)
+        r1, _ = drift(made(dvar, {"tools/setup-git.sh": "apt-get install -y git-lfs\n"}), pin_path=stale_pin)
+        if names_a_file:
+            check("ts-drift: a file a review cites is pinned and bound to it: PASS as pinned; an edit to that file alone "
+                  "reads UNKNOWN naming it and the review",
+                  (cite_stop, pinned, r0["status"], r1["status"], masked(unread_part(r1))),
+                  (None, f"whole file, which the review of {cite_at} cites", "PASS", "UNKNOWN",
+                   f"not read: tools/setup-git.sh (whole file, which the review of {cite_at} cites) differs from the pin; "
+                   f"{cite_at}: a command word given only when it runs {stale}: {tool_text}"))
+        else:
+            check("ts-drift-pin and ts-drift: a review that cites with a line a word that names no file of the tree leaves "
+                  "its site not reviewed: the pin stops and ts-drift reads UNKNOWN, each naming the word",
+                  (masked(cite_stop).split("then pin again): ")[-1], pinned, r0["status"], unread_part(r0)),
+                  (miscited("setup-git.sh")[0], None, "UNKNOWN", miscited("setup-git.sh")[1]))
+    # A citation binds its whole path: a backquoted one, spaces and all, binds that file, never a suffix of it that
+    # names another file (spaces/setup.sh); the same citation unquoted, where that suffix names a file too, is one
+    # the reader cannot read exactly: the pin stops and ts-drift reads UNKNOWN, each naming the whole path. The
+    # reader's control: a backquoted span that is a command, not a path, leaves each of its words to cite alone.
+    spaced = "tools with spaces/setup.sh"
+    for what, cite, cited in (("backquoted", f"`{spaced}:1`", spaced), ("unquoted", f"{spaced}:1", None),
+                              ("a command in backquotes, whose word cites it alone", "`bash tools/setup-git.sh`",
+                               "tools/setup-git.sh")):
+        shutil.copyfile(pin, stale_pin)
+        cite_files = {spaced: "apt-get install -y git\n", "spaces/setup.sh": "echo decoy\n",
+                      "tools/setup-git.sh": "apt-get install -y git\n"}
+        t = made(dvar, cite_files)
+        held = json.load(open(stale_pin))
+        for s in held["sites"]:
+            if s["path"] == "scripts/version.ts":
+                s["review"] = f"tool is git, which {cite} installs"
+        json.dump(held, open(stale_pin, "w"))
+        cite_stop = pin_stop(t, stale_pin)
+        pinned = {e["path"]: e["pinned"] for e in json.load(open(stale_pin))["files"]}
+        r0, _ = drift(t, pin_path=stale_pin)
+        r1, _ = drift(made(dvar, {**cite_files, cited or spaced: "apt-get install -y git-lfs\n"}), pin_path=stale_pin)
+        if cited:
+            check(f"ts-drift: a file a review cites by its whole path ({what}) is pinned and bound to it, and no other file "
+                  "a part of that path names: PASS as pinned; an edit to that file alone reads UNKNOWN naming it and the "
+                  "review",
+                  (cite_stop, pinned.get(cited), pinned.get("spaces/setup.sh"), r0["status"], r1["status"],
+                   masked(unread_part(r1))),
+                  (None, f"whole file, which the review of {cite_at} cites", None, "PASS", "UNKNOWN",
+                   f"not read: {cited} (whole file, which the review of {cite_at} cites) differs from the pin; "
+                   f"{cite_at}: a command word given only when it runs {stale}: {tool_text}"))
+        else:
+            check("ts-drift-pin and ts-drift: a review that cites with a line, unquoted, a path with a space whose last "
+                  "word names a file too leaves its site not reviewed: the pin stops and ts-drift reads UNKNOWN, each "
+                  "naming the whole path",
+                  (masked(cite_stop).split("then pin again): ")[-1], pinned.get("spaces/setup.sh"), r0["status"],
+                   unread_part(r0)),
+                  (miscited(spaced)[0], None, "UNKNOWN", miscited(spaced)[1]))
+    t = made(dvar)
+    os.chmod(os.path.join(t, "tools/extra.sh"), 0o755)
+    r, _ = drift(t)
+    check("ts-drift: a file a review reaches made executable, which the pin does not record (the stated limit), reads PASS",
+          (r["status"], r["failures"]), ("PASS", []))
     r, _ = drift(made(dvar, {"packages/a/fixtures/app/package.json": "{"}))
     check("ts-drift: a package.json it cannot read reads UNKNOWN naming it",
           (r["status"], unread_part(r).startswith("not read: packages/a/fixtures/app/package.json: cannot be read as JSON (")),
@@ -12714,18 +14816,93 @@ SHELL_EXPANDS = re.compile(r"[$`*?\[~]")
 # The CI surface TS_DRIFT_PIN records: what decides which tests run beside what a pinned mode of the
 # runner prints, and that no reader can follow whole, so that someone reads each change and pins it
 # again. Every file under TS_WHOLE_DIRS is pinned whole, each package.json by its `scripts` and
-# `workspaces`, and each bunfig.toml by its [test] section, so that a dependency bump is no change. From
+# `workspaces`, and each bunfig.toml by its [test] and [run] sections and its preload, so that a dependency
+# bump is no change; the modules a bunfig.toml preloads are pinned whole, and a package manager's config the
+# walk does not read whole (TS_PM_CONFIGS, a bunfig.toml key outside TS_BUNFIG_KEYS) is one opaque site. From
 # upstream's CI entry surface (its workflows and local actions, root scripts/, and the helpers a package
 # script names) the unit follows each local import, each path a step, an action or a shell script names,
 # and each path a followed TypeScript or JavaScript file's process call runs (its program, a runner's script
 # or a module it preloads), and pins what it reaches whole; a helper (TS_HELPER_DIRS) is followed in turn, a
-# product file is not. So a suite added through product code (code outside root scripts/ and packages'
-# scripts/ and bench/ that a CI helper or a product entrypoint imports) reads PASS until someone pins again;
-# upstream's runner dry run stays the precise check for suites. The site reader models shell and TypeScript
-# and is not a parser: it does not see what a wrapper function's callers pass it, a process call inside a
-# template's ${...}, one made through globalThis or a re-export, or a call's cwd: option. Where a followed
-# file runs or imports a path it builds only at run time, a person reads that site once: the pin lists it
-# with the files it reaches.
+# product file is not: a module a pinned product file re-exports (export * or export { } from) is not followed.
+# A file a command runs, by the exact path its word gives (spaces and all), each file that
+# path may name (ts_run_paths: as its letters name it, and as the kernel finds it, each `..` after the links before
+# it), is read in the language it runs in (ts_run_reader): as shell for a shell runner, or by its path when its
+# shebang names a shell or it has none; else, Python or another interpreter, or a program file, it is one opaque
+# site of its whole text. A command word with a slash is such a file, never a builtin (TS_SHELL_BUILTINS); a node
+# action's pre, main and post are read as JavaScript, whatever their names; a child_process call whose options give
+# `shell` runs its words, joined, as that shell's text, which the reader reads so. So a suite added through product
+# code (code outside root scripts/ and packages' scripts/ and bench/ that a CI helper or a product entrypoint
+# imports) reads PASS until someone pins again; upstream's runner dry run stays the precise check for suites. The
+# site reader models shell and TypeScript and is not a parser. Where it cannot be sure what a command runs, it
+# makes a site: a process call or a use of one that it does not read whole, an option of a runner it does not
+# know, code given on standard input or inline in a language it does not read, a command word or script that
+# expands, a working directory that a call's options or a wrapper give only when it runs, and a command of a
+# program that may run what its words give (awk, perl, find: each program outside TS_PLAIN_PROGRAMS, and those of
+# TS_PROGRAM_WORDS given a word that runs a program, or a word given only when it runs that may be one). Shell
+# text goes through one gate (shell_gate): it reads the whole text under a closed grammar, or makes the whole text
+# one opaque site, for a person to name what it runs (a cd, a function, sourced code, eval, a trap, a PATH: any
+# construct that changes which file a later command finds, the grammar leaves out). It does not follow what a
+# wrapper function's callers pass it (the call inside the wrapper is the site, whose review binds to the files that
+# import or run the wrapper's file), and it reads a local that shadows an imported process call's name as that
+# call. Where a followed file runs or imports a path it builds only at run time, a person
+# reads that site once: the pin lists it with the files it reaches and the digest of the source that person
+# read (the site's text and its whole file; when a value can steer the site, each file, reviewed site, package
+# script that bun runs by its name, and each workflow or action step's context that names, reads, runs, uses,
+# imports, preloads or reaches that file, theirs in turn, each step and job output whose outputs one of those steps
+# reads (its context names, outcome and result read without regard to case), and each earlier step of its job that
+# writes GITHUB_ENV or GITHUB_PATH, with what those read and run, and the modules each of those files, and the
+# inline code of each of those steps, imports, with the fields of each package.json that chose one
+# (TS_MODULE_FIELDS); the files the review says it reaches; each file of the tree the review cites, each file by
+# its whole bytes), and a review holds only while that source is as read. A file's digest holds what it resolves to
+# when it is a link or lies below one. A literal path reads as the value the shell or JavaScript gives it when it
+# runs (quotes and escapes taken out; an escape whose value is not sure reads as a value given only when it runs),
+# and a cited path whose `..` a link makes name two files cites neither.
+# Its one open class, in plain words: ts-drift is a drift alarm for honest changes, not a defence against a
+# launch someone hides. It reads these launch forms alone: shell text the gate reads whole (a step's run, a
+# shell file, a package script, inline shell); a command's literal words, with the options of each runner and
+# wrapper that TS_OPTIONS lists, and a file it runs by its path; a package script that bun runs by its name
+# (`bun run NAME`, `bun NAME`: NAME, with its pre and post scripts, of the nearest package.json at or above
+# where it runs, or of each package.json under --filter); child_process's spawn, spawnSync, execFile and
+# execFileSync, its exec and execSync, each with its shell option, and its fork, with its execPath; Bun.spawn,
+# Bun.spawnSync and Bun's $; process.execve; an import, a require and a bunfig preload; a local action's steps
+# and node scripts, and a reusable workflow a job calls; and, for what steers a reviewed site, a steps.<id> or
+# needs.<id> in a key that steers its step or job (declared step and job outputs are such feeds, so a job output
+# is read: sc.py:17313 and :17321), and GITHUB_ENV or GITHUB_PATH, or github.env or github.path, written by
+# an earlier step of its job (sc.py:17935). A launch or steering reached only through another form is
+# not seen, and reads PASS by design (a selftest row shows each): shell text built at run time, as a file a
+# command writes from one that no literal path names, which a later command runs (the pin holds what the tree
+# has, and a path that is not in the tree is runtime output: sc.py:17601); an env or path file it does
+# not read, as Bun's .env or one a remote action writes (what the runner gives); needs.<id>.result (a needed
+# job feeds by its outputs and the workflow it calls alone, and its outputs by the steps they name, not by each
+# step whose exit gives its result: sc.py:17293); a producer's `if`, a step's or a job's (what chooses
+# only whether it runs reads no feed: sc.py:17244); an interpreter option it does not read, as fork's
+# execArgv (it reads fork's execPath alone: sc.py:16983); a writer found through a reviewed reach
+# (writers are found before a review's reaches become edges: sc.py:17964 and :17995); and a link
+# retargeted before a `..` (the pin holds the file the kernel finds there and the links after the last `..`, not
+# those before it: sc.py:17360).
+# Its other limits: an opaque site's reaches are the reviewer's claim, which nothing checks; the pin bounds no
+# whole checkout and keeps no runtime manifest, so a literal path that is not in the tree reads as runtime
+# output; what the runner gives (its environment, PATH, CDPATH, BASH_ENV, its working directory, a user's or the
+# system's npm or bun config) is not read, nor what a caller outside the tree passes a reusable workflow or an
+# action; a review binds to a workflow that calls a reusable workflow, and to one that runs a node action, by its
+# whole file, and to a step that runs or uses its file by that step's context; a workflow's ${{ ... }} reads as
+# $EXPR; shell text sees a variable that makes a program load code only when SHELL_LAUNCH_NAMES names it (a
+# program's own, as CC, RUSTFLAGS or SHELL, is seen by the word scan, and only when its value is a literal
+# path), and a process call's env option is not read; Bun's shell, and a child_process call's `shell: true`,
+# read as sh (Node runs cmd.exe on Windows); the pin records content and where a link resolves, not an
+# executable bit; a product file's own imports, and the modules of an import the reader cannot resolve, are not
+# in a review's binding; a module a pinned product file re-exports (export * or export { } from) is not followed,
+# so a process call it makes when it is imported is no site (a selftest row shows each form);
+# a file a review names with no line, by a name that resolves neither from the root nor
+# from the site's directory, is not bound to it; a file that a caller of a site's file runs, whose output that
+# caller passes to the site's file (`bash x.sh "$(bash y.sh)"`), is not in that site's binding, which holds what
+# the site's own file runs; pnpm's config is not read; a file that Bazel, Nix or Cargo runs
+# inside a build (a build.rs, say) is no reach unless a review names it, which binds it to that review; and what
+# a tool of TS_PROGRAM_WORDS runs through its literal words (its config, the tree's build files, its options not
+# listed: a bazel target, a cargo build script, a git hook) is no site, since each tool's grammar is a reader of
+# its own: so a package script that npm, pnpm or yarn runs by its name (`npm run NAME`) gives the command that
+# runs it no edge to that script, nor that script to what the command feeds (a selftest row shows it; the
+# tree runs its package scripts with bun).
 TS_WHOLE_DIRS = (".github", "scripts")
 # The fork's own files, pinned whole and never followed, so that what they name (Cargo.lock, say) is no
 # part of the pin: its gate tooling under .github, and each file under scripts/ that the fork added (the
@@ -12740,11 +14917,35 @@ TS_OURS_FILES = frozenset((
 ))
 # The directories of CI's helpers: root scripts/, and a scripts/ or bench/ directory in a package.
 TS_HELPER_DIRS = ("scripts", "bench")
+# The package managers' configs the walk reads anywhere in the tree but node_modules and .git: each .npmrc,
+# .yarnrc and .yarnrc.yml (which may choose the shell scripts run in, a module they load or another config) is
+# one opaque site, its whole text, for a person to name what it makes run; a bunfig.toml is read by TS_BUNFIG_KEYS.
+TS_PM_CONFIGS = frozenset((".npmrc", ".yarnrc", ".yarnrc.yml"))
+# The keys of a bunfig.toml that load no code of the tree, by table ("" for the top level): bun's own settings,
+# how it installs dependencies (all of [install]), the loaders of TS_BUNFIG_LOADERS, which read a file as data, a
+# [run] shell of bun or system, and preload, whose modules the walk pins whole. Any other key, or a value of
+# another shape, makes the file one opaque site.
+TS_BUNFIG_KEYS = {
+    "": frozenset(("telemetry", "logLevel", "smol", "preload", "install", "loader", "test", "run")),
+    "test": frozenset(("preload", "root", "pathIgnorePatterns", "timeout", "smol", "coverage", "coverageThreshold",
+                       "coverageReporter", "coverageDir", "coverageSkipTestFiles", "coveragePathIgnorePatterns",
+                       "onlyFailures", "randomize", "seed", "rerunEach", "retry")),
+    "run": frozenset(("bun", "silent", "shell", "preload"))}
+TS_BUNFIG_LOADERS = frozenset(("text", "file", "json", "jsonc", "toml", "yaml", "base64", "dataurl"))
 TS_PIN_COMMENT = ("The CI surface that someone read at the commit that holds this file (sc.py ts-drift-pin): a change to "
-                  "any file listed here reads UNKNOWN in the ts-native row's drift unit until it is read and pinned again.")
+                  "any file listed here reads UNKNOWN in the ts-native row's drift unit until it is read and pinned again, "
+                  "and a site's review holds only while its source (its text and its file; the files, reviewed sites and "
+                  "workflow steps that read, run, use, import or reach that file, and theirs, with the files each of them "
+                  "reads as data; the steps and job outputs whose outputs those steps read, and what they read and run; "
+                  "the modules those files import, with the fields of each package.json that chose one, in their order; "
+                  "the files it reaches; the files its review cites; each file by its whole bytes) is the one it names: "
+                  "when ts-drift names another, read the site again and set its source to that one.")
 # A word that may be a path: the text between spaces, quotes, `=` and shell operators. It only chooses
 # files to pin, so it may take words that are no path.
 TS_SCRIPT_WORD = re.compile(r"""[^\s"'`;&|()<>=]+""")
+# Programs whose operands name paths they remove, make or touch, and never read: a file's bytes steer none of
+# them, so no operand of theirs is a read (read_command: `rm -f bun.lock` before `bun install`).
+TS_NO_READ = frozenset(("rm", "rmdir", "mkdir", "touch"))
 # Where an import's specifier starts, at a quote, in text whose comments and literals ts_blank blanked:
 # after `from`, `import`, `import(` or `require(` that is no property of that name.
 TS_IMPORT = re.compile(r"""(?<![.\w$])(?:from|import\s*\(|require\s*\(|import)\s*(?=["'`])""")
@@ -12752,31 +14953,211 @@ TS_IMPORT = re.compile(r"""(?<![.\w$])(?:from|import\s*\(|require\s*\(|import)\s
 # with a `T`).
 TS_DYNAMIC = re.compile(r"""(?<![.\w$])(?:import|require)\s*\(\s*(?![\s"'`)])""")
 TS_EXTENSIONS = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json")
-# The calls that start a process, by the module whose import or require gives them (Bun is also a
-# global), and what each is given: an argv array or {cmd: argv} (argv), a program and an argument array
-# (file), a module node runs and an argument array (module), a command line a shell reads (command), or
-# a template Bun's shell reads (template).
+# The endings Node's require tries after the exact path (LOAD_AS_FILE; an index takes the last three).
+TS_NODE_ENDS = ("", ".js", ".json", ".node")
+# The fields of a package.json that choose which file a load of its package or directory gets: a workspace
+# package's exports and main (ts_export), and a directory's main, module and browser (ts_resolve).
+TS_MODULE_FIELDS = ("browser", "exports", "main", "module")
+# The calls that start a process, by the module whose import or require gives them (Bun and process are
+# also globals), and what each is given: an argv array or {cmd: argv} (argv), a program and an argument
+# array (file), a module node runs and an argument array (module), a command line a shell reads (command),
+# a template Bun's shell reads (template), or a program and the whole argv it replaces this process with,
+# its argv[0] first, as execve(2) takes them (execve).
 TS_PROCESS_CALLS = {
     "bun": {"spawn": "argv", "spawnSync": "argv", "$": "template"},
     "child_process": {"spawn": "file", "spawnSync": "file", "execFile": "file", "execFileSync": "file", "fork": "module",
                       "exec": "command", "execSync": "command"},
+    "process": {"execve": "execve"},
 }
-TS_PROCESS_IMPORT = re.compile(r"""\bimport\s+([\w$\s{},*]+?)\s*from\s*(["'])(?:node:)?(child_process|bun)\2""")
+TS_PROCESS_IMPORT = re.compile(r"""\bimport\s+([\w$\s{},*]+?)\s*from\s*(["'])(?:node:)?(child_process|bun|process)\2""")
 TS_PROCESS_REQUIRE = re.compile(
-    r"""\b(?:const|let|var)\s+(\{[^}]*\}|[\w$]+)\s*=\s*require\s*\(\s*(["'])(?:node:)?(child_process|bun)\2\s*\)""")
+    r"""\b(?:const|let|var)\s+(\{[^}]*\}|[\w$]+)\s*=\s*require\s*\(\s*(["'])(?:node:)?(child_process|bun|process)\2\s*\)""")
+# The globals that give TS_PROCESS_CALLS without an import, also as properties of the global object (each of
+# TS_GLOBAL_OBJECTS), which an import of the same name does not hide.
+TS_PROCESS_GLOBALS = {"Bun": "bun", "process": "process"}
+TS_GLOBAL_OBJECTS = ("globalThis", "global", "self", "window")
+# The words that may stand between a class's or an object's previous member and a method's name, and
+# `function`: a name after one of them, or after `{`, `}`, `;`, `,` or `*`, stands where a declaration does.
+TS_DECLARATION_WORDS = frozenset(("function", "async", "static", "get", "set", "public", "private", "protected",
+                                  "readonly", "override", "abstract"))
+# The words before a name that declare a name and use no value: a name after one of them is no use of a process call.
+TS_BINDING_WORDS = frozenset(("function", "class", "const", "let", "var", "import", "interface", "type", "enum",
+                              "namespace", "module", "declare", "as"))
 # The words that may stand before a shell command and leave its words as they are.
-TS_SHELL_LEADERS = frozenset(("then", "do", "else", "elif", "if", "while", "until", "!", "{", "time", "exec", "nohup", "command"))
-# The programs that run the script their first argument names (`bun run` or `bun test`: the next one).
+TS_SHELL_LEADERS = frozenset(("then", "do", "else", "elif", "if", "while", "until", "!", "{"))
+# The programs that run the script their first operand names (`bun run` or `bun test`: the next one).
 TS_SHELL_RUNNERS = frozenset(("source", ".", "bash", "sh", "zsh", "dash", "bun", "bunx", "node", "deno", "npx", "tsx",
                               "python", "python3"))
-# The options that name a module a runner loads before its script (Bun's --preload and -r, and the aliases
-# --require and --import that Node takes too), as `--opt value` or `--opt=value`.
-TS_PRELOAD_FLAGS = frozenset(("--preload", "-r", "--require", "--import"))
-# A shell word that is a variable's value and nothing more: as a command word, a program the shell knows
-# only when it runs.
-TS_SHELL_VARIABLE = re.compile(r'"?\$(?:\w+|\{[^}]*\}|[@*#?$!])"?')
-# A PowerShell call of a program by a value (`& $x`, `. $x`), as a pwsh step runs a path it computes.
-TS_PWSH_CALL = re.compile(r"^[ \t]*[&.][ \t]+\S*\$", re.M)
+# The commands that run the command their words after their options give, and how many operands stand
+# before that command (timeout's duration).
+TS_SHELL_WRAPPERS = {"timeout": 1, "exec": 0, "time": 0, "command": 0, "nohup": 0, "env": 0, "nice": 0, "sudo": 0,
+                     "xargs": 0, "stdbuf": 0, "setsid": 0}
+# The shell's own words among those two tables, which no path names: a command word with a slash is a file that
+# runs (`./tools/command -v true` runs tools/command), never one of them.
+TS_SHELL_BUILTINS = frozenset(("exec", "command", "source", "."))
+# Every other command word names a program, which may run what its words give (awk's system(), perl -e, find
+# -exec): a command of one is a site (ts_program_why) unless the program is one of these two tables. The
+# programs that run no program and load no code whatever their words: the shell's own words, whose arithmetic,
+# variable names and cd shell_gate reads, and utilities that only read, write or report.
+TS_PLAIN_PROGRAMS = frozenset((
+    ":", "[", "[[", "]]", "{", "}", "!", "if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done", "case",
+    "esac", "in", "break", "continue", "exit", "return", "shift", "set", "unset", "export", "readonly", "declare",
+    "typeset", "local", "read", "printf", "echo", "test", "true", "false", "ulimit", "umask", "cd", "pushd", "popd",
+    "wait", "getopts", "type", "kill",
+    "base64", "basename", "cat", "chmod", "chown", "cmp", "codesign", "comm", "cp", "cut", "date", "df", "diff",
+    "dirname", "du", "egrep", "fgrep", "grep", "head", "hostname", "id", "llvm-objdump", "ln", "ls", "md5sum", "mkdir",
+    "mktemp", "mv", "nproc", "paste", "printenv", "ps", "pwd", "readlink", "realpath", "rm", "rmdir", "sd", "seq",
+    "sha1sum", "sha256sum", "sha512sum", "sleep", "spctl", "ss", "stat", "tail", "tee", "touch", "tr", "uname", "uniq",
+    "wasm-opt", "wc", "whoami"))
+
+
+def ts_words(words="", letters=(), tool=True):
+    """A TS_PROGRAM_WORDS entry: (the long options and subcommands among WORDS, between spaces; the short option
+    letters LETTERS (a run of letters for one option, as zip's TT); whether the program is a TOOL)."""
+    return frozenset(words.split()), tuple(letters), tool
+
+
+# The programs that run a program, or load code, through the words listed here: {program: ts_words'}. A
+# utility (tool False) does so through these alone, so a command of one is a site when a literal word is one
+# (a long option by any prefix, which GNU's parsers take for it; a letter in any cluster; tar's letters also in
+# its first word, without the `-`; sed's script when it is no plain substitution), or when a word before `--`
+# expands and may give a value that starts with `-` and holds no literal option name before a `=`. A tool (a
+# build or package tool, a container or VCS client) also runs what its config and the tree's build files say,
+# and through options not listed: a command of one is a site when a literal word is listed, when a word
+# before `--` expands and may give a value that starts with `-`, or when a word before its first literal
+# operand expands (its subcommand stands there); what its literal words run through options not listed, its
+# config and the tree's build files is a limit (above).
+TS_PROGRAM_WORDS = {
+    "tar": ts_words("--to-command --use-compress-program --info-script --new-volume-script --checkpoint-action "
+                    "--rsh-command --rmt-command", ("I", "F"), False),
+    "zip": ts_words("--unzip-command", ("TT",), False),
+    "sort": ts_words("--compress-program", (), False),
+    "rg": ts_words("--pre", (), False),
+    "install": ts_words("--strip-program", (), False),
+    "curl": ts_words("--engine --config", ("K",), False),
+    "sed": ts_words("--file", ("f",), False),
+    "bazel": ts_words("--bazelrc --run_under --workspace_status_command"),
+    "bazelisk": ts_words("--bazelrc --run_under --workspace_status_command"),
+    "cargo": ts_words("--config", ("Z",)),
+    "cargo-deny": ts_words(),
+    "docker": ts_words("--config run exec create start compose container"),
+    "podman": ts_words("--config run exec create start compose container"),
+    "gcloud": ts_words(),
+    "gh": ts_words("extension ext alias"),
+    "git": ts_words("--config-env --exec-path --exec --upload-pack --receive-pack --ext-diff --textconv submodule "
+                    "bisect rebase filter-branch difftool mergetool daemon", ("c", "u", "x")),
+    "nix": ts_words("--command --option run develop shell", ("c",)),
+    "npm": ts_words("--call --script-shell --node-options --userconfig --globalconfig exec x explore create init",
+                    ("c",)),
+    "pnpm": ts_words("--call --script-shell --node-options exec dlx create init", ("c",)),
+    "yarn": ts_words("exec dlx create init"),
+    "oxfmt": ts_words(),
+    "oxlint": ts_words(),
+    "rustup": ts_words("run"),
+    "tsc": ts_words(),
+    "vite": ts_words(),
+    "wrangler": ts_words(),
+}
+# sed's script, when it is plain: substitutions, deletions and prints, each with an optional address, whose
+# flags hold no e (it runs the pattern space) and no w (it writes a file).
+TS_SED_ADDRESS = r"(?:\d+|\$|/(?:[^/\\\n]|\\.)*/)"
+TS_SED_PLAIN = re.compile(r"(?:\s*(?:" + TS_SED_ADDRESS + r"(?:\s*,\s*" + TS_SED_ADDRESS + r")?\s*!?\s*)?"
+                          r"(?:s(?P<d>[^\\\n\s])(?:(?!(?P=d))[^\\\n]|\\.)*(?P=d)(?:(?!(?P=d))[^\\\n]|\\.)*(?P=d)[gpiImM0-9]*"
+                          r"|[dp])\s*(?:[;\n]|$))+")
+
+
+def ts_options(**kinds):
+    """{option: kind} from KINDS ({kind: its options, between spaces})."""
+    return {option: kind for kind, options in kinds.items() for option in options.split()}
+
+
+# How each runner (by the table TS_RUNNER_OPTIONS names) and each of TS_SHELL_WRAPPERS reads the options before
+# its first operand: {option: kind}. A kind is "switch"; "value" (the next word, or what follows `=`); "cwd" (a
+# value: the directory it runs in); "preload" (a value: a file it loads before its script); "inline" (a value:
+# its code); "module" (a value: the module it runs, as its script); "code" (a switch: its first operand is its
+# code); "stdin" (a switch: its code is its standard input); "norun" (a switch: it runs nothing); or "end" (the
+# last option). An option a table does not list, nor starts with one of TS_OPTION_PREFIXES, is one the reader
+# cannot read: the command is a site, as one whose operand it cannot find.
+TS_OPTIONS = {
+    "shell": ts_options(
+        switch="-a -b -e -f -h -k -m -n -p -t -u -v -x -B -C -E -H -P -T -i -l -r -D --debugger --dump-po-strings "
+               "--dump-strings --help --login --noediting --noprofile --norc --posix --pretty-print --protected "
+               "--restricted --verbose --version",
+        value="-o -O", preload="--rcfile --init-file", code="-c", stdin="-s", end="-- -"),
+    "bun": ts_options(
+        switch="-v --version -h --help --revision -b --bun --smol --watch --hot --no-clear-screen --silent --if-present "
+               "-i --no-install --prefer-offline --prefer-latest --inspect --inspect-wait --inspect-brk --no-macros "
+               "--expose-gc --only --todo --coverage --concurrent --randomize --pass-with-no-tests --dots --isolate -u "
+               "--update-snapshots --bail",
+        value="--env-file -c --config --tsconfig-override -d --define --conditions --main-fields -l --loader --port "
+              "--elide-lines --console-depth -F --filter --shell --timeout --rerun-each -t --test-name-pattern "
+              "--coverage-reporter --coverage-dir --max-concurrency --seed --reporter --reporter-outfile "
+              "--path-ignore-patterns",
+        cwd="--cwd", preload="-r --preload --require --import", inline="-e --eval -p --print", end="--"),
+    "bunx": ts_options(switch="-b --bun --silent --verbose --no-install", value="-p --package", end="--"),
+    "node": ts_options(
+        switch="-v --version -h --help -i --interactive --watch --test -c --check --enable-source-maps --expose-gc "
+               "--abort-on-uncaught-exception --preserve-symlinks --pending-deprecation --throw-deprecation "
+               "--frozen-intrinsics --no-cache",
+        value="--env-file --env-file-if-exists --input-type --title -C --conditions --stack-size --max-old-space-size "
+              "--watch-path --test-reporter --test-reporter-destination --test-name-pattern --disable-warning "
+              "--unhandled-rejections --dns-result-order --tsconfig",
+        preload="-r --require --import --loader --experimental-loader", inline="-e --eval -p --print -pe", end="--"),
+    "deno": ts_options(
+        switch="-A --allow-all -q --quiet --no-check --check -r --reload --no-lock --watch --unstable --no-prompt "
+               "--no-remote --no-npm --no-config --cached-only -h --help -V --version",
+        value="-c --config --import-map --lock --cert --location --seed --v8-flags --env-file --log-level",
+        preload="--preload", end="--"),
+    "npx": ts_options(switch="-y --yes --no -q --quiet --ignore-existing", value="-p --package", inline="-c --call",
+                      end="--"),
+    "python": ts_options(switch="-b -B -d -E -h -i -I -O -P -q -s -S -u -v -V -x -? --version --help",
+                         value="-W -X --check-hash-based-pycs", inline="-c", module="-m", end="--"),
+    "source": ts_options(end="--"),
+    "timeout": ts_options(switch="--preserve-status --foreground -v --verbose", value="-k --kill-after -s --signal",
+                          end="--"),
+    "exec": ts_options(switch="-c -l", value="-a", end="--"),
+    "time": ts_options(switch="-p", end="--"),
+    "command": ts_options(switch="-p", norun="-v -V", end="--"),
+    "nohup": ts_options(end="--"),
+    "env": ts_options(switch="-i - -0 --ignore-environment --null -v --debug", value="-u --unset", cwd="-C --chdir",
+                      end="--"),
+    "nice": ts_options(value="-n --adjustment", end="--"),
+    "sudo": ts_options(
+        switch="-E -H -n -S -k -b -P -A -B -i -s --login --shell --preserve-env --non-interactive --stdin --background "
+               "--set-home --askpass --reset-timestamp",
+        value="-u -g -p -C -h -R -T -U -r -t --user --group --prompt --close-from --host --chroot --command-timeout "
+              "--other-user --role --type",
+        cwd="-D --chdir", norun="-l -v -V -K -e --list --validate --version --remove-timestamp --edit --help", end="--"),
+    "xargs": ts_options(
+        switch="-0 -r -t -p -x -o --null --no-run-if-empty --verbose --interactive --exit --open-tty",
+        value="-a -d -E -I -L -n -P -s --arg-file --delimiter --max-args --max-procs --max-chars --process-slot-var",
+        end="--"),
+    "stdbuf": ts_options(value="-i -o -e --input --output --error", end="--"),
+    "setsid": ts_options(switch="-c -f -w --ctty --fork --wait", end="--"),
+}
+TS_RUNNER_OPTIONS = {"bash": "shell", "sh": "shell", "zsh": "shell", "dash": "shell", "bun": "bun", "bunx": "bunx",
+                     "node": "node", "tsx": "node", "deno": "deno", "npx": "npx", "python": "python", "python3": "python",
+                     "source": "source", ".": "source"}
+# The language each runner runs its script in, which the walk reads that file in (ts_run_reader); a file run by
+# its path runs as its shebang gives ("exec").
+TS_RUN_LANGUAGES = {"bash": "sh", "sh": "sh", "dash": "sh", "zsh": "zsh", "source": "sh", ".": "sh", "bun": "js",
+                    "node": "js", "tsx": "js", "deno": "js", "python": "python", "python3": "python"}
+# The tables whose single letters may stand together after one `-` (`-ec`, `-Bc`, `-oL`); a letter that takes a
+# value takes the rest of the word, or the next word.
+TS_CLUSTER_OPTIONS = frozenset(("shell", "python", "timeout", "exec", "command", "env", "nice", "sudo", "xargs",
+                                "stdbuf", "setsid"))
+# The families of switches a runner takes, by their start.
+TS_OPTION_PREFIXES = {"node": ("--experimental-", "--no-", "--trace-", "--inspect"),
+                      "deno": ("--allow-", "--deny-", "--unstable-", "--inspect"), "bun": ("--no-",)}
+# Bun's and Deno's commands that run no script of the tree (bun install runs the hooks package.json pins).
+TS_NO_SCRIPT_COMMANDS = {
+    "bun": frozenset(("install", "i", "add", "a", "remove", "rm", "update", "outdated", "link", "unlink", "pm", "init",
+                      "create", "c", "upgrade", "build", "publish", "patch", "patch-commit", "audit", "info", "why",
+                      "completions")),
+    "deno": frozenset(("fmt", "lint", "check", "compile", "info", "doc", "types", "upgrade", "vendor", "cache",
+                       "completions", "coverage", "init", "install", "uninstall", "add", "remove", "publish", "clean",
+                       "outdated", "lsp")),
+}
 
 
 def read_flags(args, kinds, what):
@@ -12971,6 +15352,17 @@ def sha256_json(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
 
 
+def ts_fields_digest(pj, keys):
+    """The sha256 of the fields KEYS of the package.json PJ: canonical JSON, save that the fields that choose a
+    module (TS_MODULE_FIELDS) keep the order of their keys, since Node and bun take an exports map's first
+    condition they match in the object's own order: a change of that order alone moves which file loads."""
+    held = {k: pj[k] for k in keys if k in pj and k not in TS_MODULE_FIELDS}
+    chosen = [[k, pj[k]] for k in TS_MODULE_FIELDS if k in keys and k in pj]
+    if chosen:
+        held[" order"] = json.dumps(chosen, ensure_ascii=False, separators=(",", ":"))
+    return sha256_json(held)
+
+
 def ts_workspaces(tree):
     """{name: directory} of the workspace packages that TREE's root package.json `workspaces` names."""
     root, _ = read_json(os.path.join(tree, "package.json"))
@@ -12986,68 +15378,112 @@ def ts_workspaces(tree):
     return out
 
 
-def ts_export_target(value):
-    """The path an `exports` value gives bun: the value itself, or under the first condition bun reads."""
+def ts_export_targets(value):
+    """Each path an `exports` value may give a runtime: the value itself, or each value under any condition, at
+    any depth, in a fallback array too, save `types`, which TypeScript alone reads. Node and bun each take the
+    first condition of the object's own order that they match (require or import, node, bun, default, and what a
+    flag adds), so which one loads is the runtime's choice: each is a file it may load."""
     if isinstance(value, dict):
-        for condition in ("bun", "import", "default", "require"):
-            if condition in value:
-                return ts_export_target(value[condition])
-        return None
-    return value if isinstance(value, str) else None
+        return [t for k, v in value.items() if k != "types" for t in ts_export_targets(v)]
+    if isinstance(value, list):
+        return [t for v in value for t in ts_export_targets(v)]
+    return [value] if isinstance(value, str) else []
 
 
 def ts_export(tree, d, sub):
-    """The path, relative to TREE, that the workspace package in D gives for SUB ("" for the package
-    itself): by its package.json `exports` (an exact key, else the pattern with the longest prefix, as
-    Node and bun choose), else its `main`, or SUB in D; (None, why) when its exports give none."""
+    """The paths, relative to TREE, that the workspace package in D may give for SUB ("" for the package
+    itself): by its package.json `exports` (an exact key, else the pattern with the longest prefix, as Node and
+    bun choose; each target, ts_export_targets), else its `main`, or SUB in D: ([path], None), or (None, why)
+    when its exports give none."""
     pj, why = read_json(os.path.join(tree, d, "package.json"))
     if not isinstance(pj, dict):
         return None, f"{d}/package.json cannot be read ({why or 'it is no object'})"
     key, exports = "./" + sub if sub else ".", pj.get("exports")
     if exports is None:
-        return os.path.normpath(os.path.join(d, sub or str(pj.get("main") or "index"))), None
+        return [os.path.normpath(os.path.join(d, sub or str(pj.get("main") or "index")))], None
     if not (isinstance(exports, dict) and all(k.startswith(".") for k in exports)):
         exports = {".": exports}
     if key in exports:
-        target = ts_export_target(exports[key])
+        targets = ts_export_targets(exports[key])
     else:
         patterns = [k for k in exports if k.count("*") == 1 and len(key) >= len(k) - 1
                     and key.startswith(k.split("*")[0]) and key.endswith(k.split("*")[1])]
-        target = None
+        targets = []
         if patterns:
             k = max(patterns, key=lambda k: (len(k.split("*")[0]), len(k)))
             prefix, suffix = k.split("*")
-            target = ts_export_target(exports[k])
-            target = target.replace("*", key[len(prefix):len(key) - len(suffix)]) if target else None
-    if target is None:
+            targets = [t.replace("*", key[len(prefix):len(key) - len(suffix)]) for t in ts_export_targets(exports[k])]
+    if not targets:
         return None, f"{d}/package.json exports no {key} it can read"
-    return os.path.normpath(os.path.join(d, target)), None
+    return list(dict.fromkeys(os.path.normpath(os.path.join(d, t)) for t in targets)), None
 
 
-def ts_resolve(tree, spec, importer, workspaces):
+def ts_resolve(tree, spec, importer, workspaces, kind=None, consulted=None):
     """The files of TREE that SPEC, imported by IMPORTER, may load, relative to TREE: ([path], None), each
-    file bun may choose; ([], None) for a module outside the tree (node:, bun:, or a package that is no
-    workspace package); (None, why) when it finds no file of the tree for it."""
+    file Node or bun may choose; ([], None) for a module outside the tree (node:, bun:, or a package that is no
+    workspace package); (None, why) when it finds no file of the tree for it. A path loads the file it names,
+    which bun finds by each of TS_EXTENSIONS and Node by its own (TS_NODE_ENDS); where either finds none (and
+    for a path that ends in `/`, which both read as a directory), that one loads the directory, so its files
+    are ones it may load too: a directory with a package.json loads what that package.json gives: for a require
+    (KIND "require") whose package.json gives main alone of the fields a loader reads (main, module, browser),
+    as LOAD_AS_DIRECTORY loads it (the file main names, else main's index, else the directory's index: bun by
+    its endings, Node by its own, so the directory's index too when Node finds nothing main names); for any
+    other load, or a package.json that gives module or browser too (whose loaders differ), each file one of
+    those fields names and the directory's index. A workspace package's path is each target its exports give
+    (ts_export). CONSULTED, when it is a list, gets each package.json whose fields chose the files (a workspace
+    package's too), for the pin to hold those fields and a review to bind to them."""
     if spec.startswith(("node:", "bun:")) or spec == "bun":
         return [], None
     if spec.startswith("/"):
         return None, f"{importer} imports {spec}, an absolute path"
     if spec.startswith(("./", "../")) or spec in (".", ".."):
-        base = os.path.normpath(os.path.join(os.path.dirname(importer), spec))
+        bases = [os.path.normpath(os.path.join(os.path.dirname(importer), spec))]
     else:
         n = 2 if spec.startswith("@") else 1
         name, sub = "/".join(spec.split("/")[:n]), "/".join(spec.split("/")[n:])
         if name not in workspaces:
             return [], None
-        base, why = ts_export(tree, workspaces[name], sub)
+        if consulted is not None:
+            consulted.append(os.path.join(workspaces[name], "package.json"))
+        bases, why = ts_export(tree, workspaces[name], sub)
         if why:
             return None, f"{importer} imports {spec}: {why}"
-    stems = [base] + ([base[:-3]] if base.endswith(".js") else [])
-    names = [base] + [s + e for s in stems for e in TS_EXTENSIONS] + [os.path.join(base, "index" + e) for e in TS_EXTENSIONS]
-    found = [p for p in dict.fromkeys(names) if not p.startswith("..") and os.path.isfile(os.path.join(tree, p))]
+
+    def files(names):
+        return [p for p in dict.fromkeys(names)
+                if not (os.path.isabs(p) or p.startswith("..")) and os.path.isfile(os.path.join(tree, p))]
+
+    def index(d, ends=TS_EXTENSIONS + (".node",)):
+        return [os.path.join(d, "index" + e) for e in ends]
+
+    found = []
+    for base in bases:
+        stems = [base] + ([base[:-3]] if base.endswith(".js") else [])
+        directory = spec.endswith("/") and spec.startswith(".")
+        named = [] if directory else files([base] + [s + e for s in stems for e in TS_EXTENSIONS])
+        node = [] if directory else files([base + e for e in TS_NODE_ENDS])
+        found += named + node
+        if named and node:
+            continue
+        manifest = os.path.join(base, "package.json")
+        if os.path.isfile(os.path.join(tree, manifest)):
+            if consulted is not None:
+                consulted.append(manifest)
+            pj, _ = read_json(os.path.join(tree, manifest))
+            pj = pj if isinstance(pj, dict) else {}
+            given = [os.path.normpath(os.path.join(base, pj[k])) for k in ("main", "module", "browser")
+                     if isinstance(pj.get(k), str) and pj[k]]
+            targets = files([m + e for m in given for e in ("",) + TS_EXTENSIONS] + [i for m in given for i in index(m)])
+            if kind == "require" and pj and not any(k in pj for k in ("module", "browser")):
+                by_node = files([m + e for m in given for e in TS_NODE_ENDS] + [i for m in given for i in index(m, TS_NODE_ENDS[1:])])
+                found += targets + (files(index(base)) if not (targets and by_node) else [])
+            else:
+                found += targets + files(index(base))
+        else:
+            found += files(index(base))
     if not found:
         return None, f"{importer} imports {spec}, which is no file of the tree"
-    return found, None
+    return list(dict.fromkeys(found)), None
 
 
 def ts_ours(path):
@@ -13067,18 +15503,38 @@ def ts_ci_file(path):
         or os.path.basename(path) in ("action.yml", "action.yaml")
 
 
+def ts_substitution_end(text, i):
+    """The index of the `}` that closes the ${ at I of a template in TypeScript or JavaScript TEXT (its expression
+    may hold strings, templates, comments and braces of its own), or of the text's last character when none does."""
+    depth, j, n = 1, i + 2, len(text)
+    while j < n:
+        if text[j] in "\"'`":
+            j = ts_quote_end(text, j)
+        elif text.startswith("/*", j):
+            j = text.find("*/", j + 2)
+            j = n if j < 0 else j + 1
+        elif text.startswith("//", j):
+            j = text.find("\n", j)
+            j = n if j < 0 else j
+        elif text[j] == "{":
+            depth += 1
+        elif text[j] == "}":
+            depth -= 1
+            if not depth:
+                return j
+        j += 1
+    return n - 1
+
+
 def ts_quote_end(text, i):
     """The index of the quote that closes the string or template literal whose quote is at I in TypeScript or
     JavaScript TEXT (a template's ${...} may hold quotes of its own), or of the line end where a string stops."""
-    c, j, depth, n = text[i], i + 1, 0, len(text)
-    while j < n and (text[j] != c or depth) and (c == "`" or text[j] != "\n"):
+    c, j, n = text[i], i + 1, len(text)
+    while j < n and text[j] != c and (c == "`" or text[j] != "\n"):
         if text[j] == "\\":
             j += 1
         elif c == "`" and text.startswith("${", j):
-            depth += 1
-            j += 1
-        elif c == "`" and text[j] == "}" and depth:
-            depth -= 1
+            j = ts_substitution_end(text, j)
         j += 1
     return min(j, n - 1)
 
@@ -13086,7 +15542,8 @@ def ts_quote_end(text, i):
 def ts_blank(text):
     """TypeScript or JavaScript TEXT at the same offsets with each comment, string, template and regular
     expression literal blanked (its newlines kept); a template that holds ${...} starts with `T` in place of
-    its first quote, so that what an import or a process call is given shows whether it was a literal."""
+    its first quote, so that what an import or a process call is given shows whether it was a literal, and the
+    expression of each ${...} stays code (itself so blanked): a call in it is a call."""
     out, i, n, prev = [], 0, len(text), ""
 
     def blank(s):
@@ -13103,7 +15560,23 @@ def ts_blank(text):
         if c in "\"'`":
             j = ts_quote_end(text, i)
             body = text[i:j + 1]
-            out.append(("T" if c == "`" and "${" in body else c) + blank(body[1:-1]) + body[-1:])
+            if c == "`" and "${" in body and j > i:
+                out.append("T")
+                k = i + 1
+                while k < j:
+                    if text[k] == "\\":
+                        out.append(blank(text[k:min(k + 2, j)]))
+                        k += 2
+                    elif text.startswith("${", k):
+                        e = min(ts_substitution_end(text, k), j)
+                        out.append("  " + ts_blank(text[k + 2:e]) + (" " if e < j else ""))
+                        k = e + 1 if e < j else j
+                    else:
+                        out.append(blank(text[k]))
+                        k += 1
+                out.append(text[j])
+            else:
+                out.append(c + blank(body[1:-1]) + body[-1:] if j > i else c)
             i, prev = j + 1, c
             continue
         if c == "/":
@@ -13129,211 +15602,1149 @@ def ts_blank(text):
     return "".join(out)
 
 
-def shell_commands(text):
-    """The simple commands of shell TEXT: [(the line it starts on, [(word, whether it expands)])]. A quote
-    may span lines; a comment, a here-document's body and a redirection's target are left out; `$(`, a
-    backtick, a process substitution, `(`, `)`, `;`, `&`, `|` and a line end end a command, and each
-    $(...) inside double quotes is read as commands too; `x=(...)`, `$((...))` and `[[ ... ]]` are one
-    word, and `((...))` is no command."""
-    out, cmd, word, expands, start, line, i, n, heredocs, target = [], [], "", False, 1, 1, 0, len(text), [], False
+# The bash builtins that change where later commands run, which file a command name finds or what code runs
+# (among bash 5.2's builtins, `compgen -b`): a command that runs one, by its name or through builtin, command or
+# time, makes its shell text opaque (shell_gate). bash's other builtins change none of these, save `set` by an
+# option SHELL_SET_OPTIONS leaves out and mapfile (readarray) by -C, which shell_gate also makes opaque.
+SHELL_STATE_COMMANDS = {
+    "cd": "a cd", "pushd": "a pushd", "popd": "a popd", "source": "source", ".": "source (.)", "eval": "eval",
+    "trap": "trap", "exec": "exec", "alias": "alias", "unalias": "unalias", "hash": "hash", "enable": "enable",
+    "shopt": "shopt", "fc": "fc", "compgen": "compgen"}
+# The reserved words that do so (among `compgen -k`): a function's definition, a coprocess, a select loop.
+SHELL_STATE_WORDS = {"function": "a function definition", "coproc": "coproc", "select": "select"}
+# The options `set` may take in shell text the gate reads: its single letters, and the names -o and +o take. It
+# leaves out -k and -o keyword (assignments among a command's words), -P and -o physical (cd), -o posix and
+# -o interactive-comments (whether `#` starts a comment).
+SHELL_SET_LETTERS = frozenset("abefhmnptuvxBCEHT")
+SHELL_SET_NAMES = frozenset((
+    "allexport", "braceexpand", "emacs", "errexit", "errtrace", "functrace", "hashall", "histexpand", "history",
+    "ignoreeof", "monitor", "noclobber", "noexec", "noglob", "nolog", "notify", "nounset", "onecmd", "pipefail",
+    "privileged", "verbose", "vi", "xtrace"))
+# The variables that change which file a command name or a cd finds (PATH, CDPATH, EXECIGNORE, BASH_CMDS), what
+# code a shell runs first or as it goes (BASH_ENV, ENV, SHELLOPTS, BASHOPTS, BASH_ALIASES, BASH_COMPAT, PS4) or,
+# in a workflow, what later steps find (GITHUB_PATH, GITHUB_ENV); and SHELL_LAUNCH_NAMES, the variables that make
+# a program the shell starts load or run other code (a preload, a library, a module path, a wrapper, git's ssh
+# or config, npm's script shell, the options or config of a utility of TS_PROGRAM_WORDS). Shell text that names
+# one anywhere, or in a word once the shell takes its
+# quotes out (PA''TH), is opaque, as is a workflow step whose env, its job's or its workflow's sets one.
+SHELL_LAUNCH_NAMES = (r"NODE_OPTIONS|NODE_PATH|NODE_REPL_EXTERNAL_MODULE|BUN_OPTIONS|LD_PRELOAD|LD_LIBRARY_PATH|LD_AUDIT|"
+                      r"DYLD_\w+|PYTHONPATH|PYTHONSTARTUP|PYTHONHOME|PYTHONUSERBASE|PERL5OPT|PERL5LIB|PERLLIB|PERL5DB|"
+                      r"RUBYOPT|RUBYLIB|GIT_SSH|GIT_SSH_COMMAND|GIT_EXEC_PATH|GIT_CONFIG\w*|GIT_DIR|GIT_WORK_TREE|"
+                      r"GIT_TEMPLATE_DIR|GIT_EDITOR|GIT_PAGER|GIT_ASKPASS|GIT_EXTERNAL_DIFF|GIT_PROXY_COMMAND|RUSTC_WRAPPER|"
+                      r"TAR_OPTIONS|ZIPOPT|RIPGREP_CONFIG_PATH|CURL_HOME|"
+                      r"RUSTC_WORKSPACE_WRAPPER|(?i:npm_config_(?:script[-_]shell|node[-_]options|shell|userconfig|globalconfig|"
+                      r"git|editor|browser|viewer|init[-_]module|prefix))")
+SHELL_STATE_NAMES = re.compile(r"(?<![\w])(?:PATH|CDPATH|EXECIGNORE|BASH_CMDS|BASH_ENV|ENV|SHELLOPTS|BASHOPTS|"
+                               r"BASH_ALIASES|BASH_COMPAT|PS4|GITHUB_PATH|GITHUB_ENV|" + SHELL_LAUNCH_NAMES + r")(?![\w])")
+# The variables bash gives the integer attribute (`declare -pi`): an assignment to one, by any route, evaluates
+# its value as arithmetic, so shell_gate takes none of them as a name a command assigns.
+SHELL_INTEGER_NAMES = frozenset(("BASHPID", "HISTCMD", "OPTIND", "RANDOM", "SRANDOM"))
+# The builtins that take a word as a variable's name, whose subscript bash evaluates as arithmetic: the letters of
+# their options that take a value, and the letters (None for an operand) whose value is such a name. getopts names
+# its variable by its second operand and for by its first word.
+SHELL_NAME_BUILTINS = {
+    "read": ("adinNptu", (None, "a")), "mapfile": ("dnOsucC", (None,)), "readarray": ("dnOsucC", (None,)),
+    "printf": ("v", ("v",)), "unset": ("", (None,)), "wait": ("p", ("p",)), "getopts": ("", (None,)),
+    "for": ("", (None,))}
+# The operators of [[ that evaluate an operand as arithmetic (-eq ... -ge) or as a variable's name (-v, -R).
+SHELL_TEST_ARITHMETIC = frozenset(("-eq", "-ne", "-lt", "-le", "-gt", "-ge", "-v", "-R"))
+# A word whose value is a number whatever the variables hold: digits, signs, quotes, $#, $?, $$, $! and ${#...}.
+SHELL_NUMBER = re.compile(r'(?:[-+0-9"]|\$[#?$!]|\$\{#[A-Za-z_]\w*(?:\[[@*]\])?\})+')
+# The commands a quoted here-document may feed: they copy it and run nothing of it.
+SHELL_HEREDOC_COMMANDS = frozenset(("cat", "tee"))
+# The characters that end a word that is not quoted.
+SHELL_ENDS = frozenset(" \t\n;&|()<>")
+SHELL_ASSIGNMENT = r"[A-Za-z_]\w*(\[[^]]*\])?\+?=.*"
+SHELL_REDIRECTION = re.compile(r"<<<|<<-|<<|&>>|&>|>>|>\||<>|<&|>&|<|>")
 
-    def end_word():
-        nonlocal word, expands, target
-        if word and target:
-            target = False
-        elif word:
-            cmd.append((start, word, expands))
-        word, expands = "", False
 
-    def end_command():
-        nonlocal cmd
-        end_word()
-        if cmd:
-            out.append((cmd[0][0], [(w, e) for _, w, e in cmd]))
-        cmd = []
+class ShellOpaque(Exception):
+    """Shell text that shell_gate does not place whole: args (the line of the first construct it does not model,
+    that construct)."""
 
-    def quoted_end(j):
-        """The index of the quote that closes the one at J (a double quote's own $(...), backticks and
-        backslashes hold quotes of their own), and the spans of the $(...) inside a double quote."""
-        if text[j] == "'":
-            k = text.find("'", j + 1)
-            return (n - 1 if k < 0 else k), []
-        k, subs = j + 1, []
-        while k < n and text[k] != '"':
-            if text[k] == "\\":
-                k += 2
-            elif text.startswith("$(", k):
-                e = bracket_end(k + 1, "(", ")")
-                subs += [] if text.startswith("$((", k) else [(k + 2, e)]
-                k = e + 1
-            elif text[k] == "`":
-                e = text.find("`", k + 1)
-                k = n if e < 0 else e + 1
-            else:
+
+def shell_builtin(words):
+    """The index of the word of WORDS ([(word, whether it expands)]) that the shell looks up as a command: past
+    TS_SHELL_LEADERS, assignments, and builtin, command and time with their options; or None."""
+    k = 0
+    while k < len(words):
+        word, expands = words[k]
+        if re.fullmatch(SHELL_ASSIGNMENT, word, re.S) or not expands and word in TS_SHELL_LEADERS:
+            k += 1
+        elif not expands and shell_value(word) in ("builtin", "command", "time"):
+            k += 1
+            while k < len(words) and not words[k][1] and re.fullmatch(r"-[A-Za-z]*-?", shell_value(words[k][0])):
                 k += 1
-        return min(k, n - 1), subs
-
-    def bracket_end(j, opener, closer):
-        depth = 0
-        while j < n:
-            if text[j] in "\"'":
-                j = quoted_end(j)[0]
-            elif text[j] == "\\":
-                j += 1
-            elif text[j] == opener:
-                depth += 1
-            elif text[j] == closer:
-                depth -= 1
-                if not depth:
-                    return j
-            j += 1
-        return n - 1
-
-    while i < n:
-        c = text[i]
-        if not word:
-            start = line
-        if c == "\\" and i + 1 < n:
-            line += text[i + 1] == "\n"
-            word += text[i:i + 2] if text[i + 1] != "\n" else ""
-            i += 2
-        elif c in "\"'":
-            j, subs = quoted_end(i)
-            for a, b in subs:
-                at = line + text.count("\n", i, a) - 1
-                out += [(at + sub_line, words) for sub_line, words in shell_commands(text[a:b])]
-            seg = text[i:j + 1]
-            word, expands = word + seg, expands or (c == '"' and re.search(r"[$`]", seg) is not None)
-            line, i = line + seg.count("\n"), j + 1
-        elif c == "$" and text.startswith("$((", i) or c == "$" and text.startswith("${", i):
-            j = bracket_end(i + 1, text[i + 1], ")" if text[i + 1] == "(" else "}")
-            word, expands, line, i = word + text[i:j + 1], True, line + text.count("\n", i, j + 1), j + 1
-        elif c == "$" and text.startswith("$(", i) or c == "`" or c in "<>" and text.startswith("(", i + 1):
-            end_command()
-            target, i = False, i + (1 if c == "`" else 2)
-        elif c == "$":
-            word, expands, i = word + c, True, i + 1
-        elif c == "#" and not word:
-            i = text.find("\n", i) % (n + 1) or n
-        elif c in " \t\r":
-            end_word()
-            i += 1
-        elif c == "\n":
-            end_command()
-            line, i = line + 1, i + 1
-            for delimiter, tabs in heredocs:
-                while i < n:
-                    j = text.find("\n", i) % (n + 1) or n
-                    body, i, line = text[i:j], j + 1, line + 1
-                    if (body.lstrip("\t") if tabs else body) == delimiter:
-                        break
-            heredocs = []
-        elif c == "[" and not word and re.match(r"\[\[\s", text[i:i + 3]):
-            j = text.find("]]", i + 2)
-            j = n - 2 if j < 0 else j
-            word, line, i = text[i:j + 2], line + text.count("\n", i, j + 2), j + 2
-        elif c == "(" and re.fullmatch(r"[A-Za-z_]\w*(\[[^]]*\])?\+?=", word):
-            j = bracket_end(i, "(", ")")
-            word, line, i = word + text[i:j + 1], line + text.count("\n", i, j + 1), j + 1
-        elif c == "(" and text.startswith("((", i) and not word:
-            j = bracket_end(i, "(", ")")
-            line, i = line + text.count("\n", i, j + 1), j + 1
-        elif c in ";&|()":
-            end_command()
-            i += 1
-        elif c in "<>":
-            if word.isdigit():
-                word = ""
-            end_word()
-            m = re.match(r"<<(-?)[ \t]*(['\"]?)([^\s'\";&|()<>]+)\2", text[i:i + 200])
-            if m and not text.startswith("<<<", i):
-                heredocs.append((m[3], m[1] == "-"))
-                i += m.end()
-            else:
-                m = re.match(r"[<>]+&?\d*-?|<<<", text[i:i + 8])
-                target = not re.fullmatch(r"[<>]+&\d*-?", m[0])
-                i += m.end()
         else:
-            word, i = word + c, i + 1
-    end_command()
+            return k
+    return None
+
+
+def shell_gate(text, bash=True, reads=None):
+    """The simple commands of shell TEXT, bash's when BASH, else sh's (dash's or Bun's shell's), [(the line it
+    starts on, [(word, whether it expands)])], when the closed grammar below places each of its characters; else
+    ShellOpaque, naming the first construct it does not. READS, when it is a list, gets the value of each literal
+    word a `<` or `<>` redirection reads, each literal word of a `[[ ]]` test and each literal element of an array
+    (a bash `$'...'` decoded), its quotes taken out: a file the text may read as data.
+
+    Text: commands, each ended by a line end, `;`, `&&`, `||`, `|` or `|&`; `\\` and a line end join lines; `#`
+    where a word starts starts a comment to the line end. A command: words, assignments and redirections in any
+    order, or a ( ... ) subshell of commands; in bash also a [[ ... ]] of words, `&&`, `||` and `!` on one line,
+    and (( ... )) arithmetic (in sh, `[[` is a word, and `((` and $'...' are opaque). Reserved words (if, then,
+    elif, else, fi, while, until, for, in, do, done, `{`, `}`, `!`, time, case, esac) are words, save that `case
+    WORD in` on one line starts a case: each clause an optional `(`, words separated by `|`, `)`, then commands
+    up to `;;` or esac. A word: characters other than blanks, line ends and `;&|()<>`; `\\x`; '...'; "..." of
+    characters, `\\x` and $ expansions; `name=(words)`; and the $ expansions $name, $0-$9, $@ $* $# $? $$ $! $-,
+    $'...', ${...} (a name, digits or a special, an optional subscript, then nothing, `:` and arithmetic, or one
+    operator and a word of characters, quotes and $ expansions), $(...) (commands, read as this text is, to its
+    `)`) and $((...)) (arithmetic: digits, blanks, line ends, operators, matched parentheses and brackets, and the
+    expansions whose value is a number whatever the variables hold: $# $? $$ $!, ${#...} and $((...))). A word
+    expands when it holds a $ expansion, a glob (`*`, `?`, `[...]`), a brace or a leading `~`. A redirection: an
+    optional fd number, an operator (< > >> >| <> <& >& &> &>> <<<) and a word, or `<<` or `<<-` and a quoted
+    delimiter, whose body (the lines after its line, to the delimiter) is skipped, for a command of
+    SHELL_HEREDOC_COMMANDS found by its bare name (a path, ./tools/cat, names a program that may run what it reads).
+
+    Bash evaluates a value as arithmetic in some places, and a subscript in that value runs the commands it holds
+    (x='a[$(cmd)]'; : $((x))): data, a file's content or a command's output, would run a command no site names.
+    So any place that evaluates a value as arithmetic or a word as a variable's name is opaque, in sh text too
+    (bash may run it): a variable's name or an expansion other than those above in arithmetic (a subscript, a
+    ${...:offset}, $((...)), ((...))); ${!name} save ${!name[@]}; the -eq -ne -lt -le -gt -ge -v -R of [[; let;
+    declare, typeset or local with -i or -n; an assignment to a subscript that is not digits, in a command's
+    assignments or an array's `[sub]=`; an assignment to a name of SHELL_INTEGER_NAMES that is not digits; a name
+    that is not plain (no subscript, none of SHELL_INTEGER_NAMES) for declare, typeset, local, readonly, export
+    or a builtin of SHELL_NAME_BUILTINS; test or [ with -v or -R, with an expansion outside double quotes (its
+    words may give -v and a name), or with an expansion before a word that expands or holds `[`; a <& or >&
+    whose target expands, other than to a number (bash expands a >& target a second time); and an assignment
+    that declare, typeset or local (readonly and export with -a or -A) is given whose value expands or starts
+    with `(`, which bash reads again as an array's elements once the name is an array (declare "a=$x").
+
+    Anything else is opaque: backticks, `&` alone, process substitution, a here-document that expands or feeds
+    another command, a function definition, `$"..."`, `$[...]`, `;&` and `;;&`, a `(` after a word, a `)` with no
+    `(`, a construct with no end, the `=~` of [[, a single quote in a ${...} inside "...", for ((, a reserved word
+    of SHELL_STATE_WORDS, a builtin of SHELL_STATE_COMMANDS, `set` with an option SHELL_SET_LETTERS and
+    SHELL_SET_NAMES leave out, mapfile -C, a command word that expands and holds no literal `/` (it may name a
+    builtin) in a text of more than one command, and a name of SHELL_STATE_NAMES anywhere in TEXT, comments and
+    quotes too, or in a word's value once its quotes are taken out (export PA''TH=...)."""
+    n, out = len(text), []
+
+    def stop(at, kind):
+        raise ShellOpaque(text.count("\n", 0, at) + 1, kind)
+
+    def skip(i, chars):
+        while i < n and text[i] in chars:
+            i += 1
+        return i
+
+    def single(i):
+        j = text.find("'", i + 1)
+        if j < 0:
+            stop(i, "a quote with no end")
+        return j + 1, text[i + 1:j]
+
+    def double(i):
+        """Index past the "..." at I, its value with "\\0" for each expansion, and whether it holds one."""
+        j, lit = i + 1, []
+        while j < n and text[j] != '"':
+            if text[j] == "\\":
+                c = text[j + 1:j + 2]
+                if c != "\n":
+                    lit.append(c if c in ('"', "\\", "$", "`") else "\\" + c)
+                j += 2
+            elif text[j] == "$":
+                j = dollar(j, True)
+                lit.append("\0")
+            elif text[j] == "`":
+                stop(j, "backticks")
+            else:
+                lit.append(text[j])
+                j += 1
+        if j >= n:
+            stop(i, "a quote with no end")
+        return j + 1, "".join(lit), "\0" in lit
+
+    def dollar(i, quoted):
+        """Index past the $ expansion at I (QUOTED: inside "..."); the commands of each $(...) it holds go to OUT."""
+        c = text[i + 1:i + 2]
+        if text.startswith("$((", i):
+            return arithmetic(i + 3, "))") + 2
+        if c == "(":
+            return commands(i + 2, ")") + 1
+        if c == "{":
+            return parameter(i + 2, quoted)
+        if c == "[" or c == '"' and not quoted or c == "'" and not quoted and not bash:
+            stop(i, f"${c}...")
+        if c == "'" and not quoted:
+            j = i + 2
+            while j < n and text[j] != "'":
+                j += 2 if text[j] == "\\" else 1
+            if j >= n:
+                stop(i, "a quote with no end")
+            return j + 1
+        m = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-]").match(text, i + 1)
+        return m.end() if m else i + 1
+
+    def parameter(i, quoted):
+        """Index past the ${...} whose name starts at I."""
+        m = re.compile(r"[#!]?(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?$!-])").match(text, i)
+        if not m:
+            stop(i - 2, "a ${...} the reader does not read")
+        j = m.end()
+        if m[0][:1] == "!" and len(m[0]) > 1 and not text.startswith(("[@]}", "[*]}"), j):
+            stop(i - 2, "an indirect expansion ${!...}, which reads a value as a name")
+        if text.startswith(("[@]", "[*]"), j):
+            j += 3
+        elif text.startswith("[", j):
+            j = arithmetic(j + 1, "]") + 1
+        if text.startswith("}", j):
+            return j + 1
+        op = re.compile(r":?[-=+?]|##?|%%?|//?|/#|/%|\^\^?|,,?|:").match(text, j)
+        if not op:
+            stop(j, "a ${...} the reader does not read")
+        if op[0] == ":":
+            return arithmetic(op.end(), "}") + 1
+        j = op.end()
+        while j < n and text[j] != "}":
+            c = text[j]
+            if c == "\\":
+                j += 2
+            elif c == "'":
+                if quoted:
+                    stop(j, "a single quote in a ${...} inside double quotes")
+                j = single(j)[0]
+            elif c == '"':
+                j = double(j)[0]
+            elif c == "$":
+                j = dollar(j, quoted)
+            elif c == "`":
+                stop(j, "backticks")
+            else:
+                j += 1
+        if j >= n:
+            stop(i - 2, "a ${...} with no end")
+        return j + 1
+
+    def arithmetic(i, closer):
+        """The index of the CLOSER that ends the arithmetic from I: numbers, operators, matched parentheses and
+        brackets, and the expansions whose value is a number whatever the variables hold ($#, $?, $$, $!, ${#...},
+        $((...))). A variable's name and any other expansion ($name, ${name}, $(...)) are opaque: bash evaluates
+        the value as arithmetic, and a subscript in it runs the commands it holds (a[$(cmd)])."""
+        depth, start = 0, i
+        while i < n:
+            if not depth and text.startswith(closer, i):
+                return i
+            c = text[i]
+            if c == "$":
+                if not (text.startswith(("$((", "${#"), i) or text[i + 1:i + 2] in ("#", "?", "$", "!")):
+                    stop(i, "arithmetic over an expansion, whose value bash evaluates as arithmetic")
+                i = dollar(i, False)
+                continue
+            if c.isascii() and c.isdigit():
+                i = re.compile(r"[0-9A-Za-z_#@]*").match(text, i + 1).end()
+                continue
+            if c.isascii() and c.isalpha() or c == "_":
+                stop(i, "arithmetic over a variable, whose value bash evaluates as arithmetic")
+            if c in "([":
+                depth += 1
+            elif c in ")]":
+                depth -= 1
+            elif text.startswith("\\\n", i):
+                i += 1
+            elif c not in " \t\n+-*/%<>=!&|^~?:,":
+                stop(i, "arithmetic the reader does not read")
+            if depth < 0:
+                stop(i, "arithmetic the reader does not read")
+            i += 1
+        stop(start, "arithmetic with no end")
+
+    def word(i):
+        """Index past the word at I, its text, its value with "\\0" for each expansion, and whether it expands."""
+        j, raw, lit, expands, bracket = i, [], [], False, False
+        while j < n and text[j] not in SHELL_ENDS:
+            c, k = text[j], j
+            if c == "\\":
+                j += 2
+                if text[k + 1:j] != "\n":
+                    raw.append(text[k:j])
+                    lit.append(text[k + 1:j])
+                continue
+            if c == "'":
+                j, value = single(j)
+                lit.append(value)
+            elif c == '"':
+                j, value, e = double(j)
+                lit.append(value)
+                expands = expands or e
+            elif c == "$" and text.startswith("$'", j) and bash:
+                # ANSI-C quotes: a literal, bash's escapes decoded (shell_ansi); one whose value is not sure is opaque.
+                j = j + 2
+                while j < n and text[j] != "'":
+                    j += 2 if text[j] == "\\" else 1
+                if j >= n:
+                    stop(k, "a quote with no end")
+                value = shell_ansi(text[k + 2:j])
+                if value is None:
+                    stop(k, "a $'...' with an escape whose value the reader does not know")
+                lit.append(value)
+                j += 1
+            elif c == "$":
+                j, expands = dollar(j, False), True
+                lit.append("\0")
+            elif c == "`":
+                stop(j, "backticks")
+            else:
+                expands = expands or c in "*?{}" or c == "~" and j == i or c == "]" and bracket
+                bracket = bracket or c == "["
+                lit.append(c)
+                j += 1
+            raw.append(text[k:j])
+        raw, value = "".join(raw), "".join(lit)
+        m = SHELL_STATE_NAMES.search(value)
+        if m:
+            stop(i, f"the variable {m[0]}, which a word names once its quotes are taken out")
+        return j, raw, value, expands and raw not in ("{", "}")
+
+    def commands(i, closer):
+        """Read the commands from I into OUT, to the CLOSER `)` of a subshell or a command substitution or, when
+        CLOSER is None, the text's end: the index of the closer."""
+        start, cmd, fed, heredocs, cases = i, [], [], [], []
+
+        def position():
+            return all(not e and w in TS_SHELL_LEADERS for w, _, e, _ in cmd)
+
+        def end():
+            nonlocal cmd, fed
+            if cmd:
+                finish(cmd, fed)
+            cmd, fed = [], []
+
+        def array(i):
+            """Index past the `)` of the array whose words start at I."""
+            while True:
+                i = skip(i, " \t\n" if not heredocs else " \t")
+                if text.startswith("#", i):
+                    i = text.find("\n", i) % (n + 1) or n
+                elif text.startswith(")", i):
+                    return i + 1
+                else:
+                    j, raw, lit, e = word(i)
+                    if j == i:
+                        stop(i, "an array the reader does not read")
+                    sub = re.match(r"\[([^]]*)\]\+?=", raw)
+                    if sub and not sub[1].isdigit():
+                        stop(i, "an array element whose subscript is not a number, which bash evaluates as arithmetic")
+                    if sub:
+                        # [N]=value: the subscript is no glob (bash expands none there); the value is a word of its own.
+                        _, _, lit, e = word(i + len(sub[0]))
+                    if not e and lit and reads is not None:
+                        reads.append(lit)
+                    i = j
+
+        def test(i):
+            """Index past the `]]` of the [[ whose words start at I."""
+            while True:
+                i = skip(i, " \t")
+                if text.startswith("\\\n", i):
+                    i += 2
+                elif i >= n or text[i] == "\n":
+                    stop(i, "a [[ with no ]] on its line")
+                elif text.startswith(("&&", "||"), i):
+                    i += 2
+                elif text[i] in SHELL_ENDS:
+                    stop(i, f"a {text[i]} in [[ ... ]]")
+                else:
+                    j, raw, lit, e = word(i)
+                    if raw == "]]":
+                        return j
+                    if raw == "=~":
+                        stop(i, "the =~ of [[ ... ]]")
+                    if lit in SHELL_TEST_ARITHMETIC:
+                        stop(i, f"the {lit} of [[ ... ]], which evaluates its operands as arithmetic or a name")
+                    if not e and reads is not None:
+                        reads.append(lit)
+                    i = j
+
+        def subject(i):
+            """Index past the `in` of the case whose subject starts at I."""
+            i = skip(i, " \t")
+            j = word(i)[0]
+            k = skip(j, " \t")
+            m, raw, _, _ = word(k)
+            if j == i or raw != "in":
+                stop(i, "a case the reader does not read")
+            return m
+
+        def pattern(i):
+            """Index past the patterns of a case's clause, from I, or past its esac."""
+            j, raw, _, _ = word(i)
+            if raw == "esac":
+                cases.pop()
+                return j
+            i = skip(i + 1, " \t") if text.startswith("(", i) else i
+            while True:
+                j = word(i)[0]
+                k = skip(j, " \t")
+                if j == i:
+                    stop(i, "a case pattern the reader does not read")
+                if text.startswith(")", k):
+                    cases[-1] = "body"
+                    return k + 1
+                if not text.startswith("|", k) or text.startswith("||", k):
+                    stop(k, "a case pattern the reader does not read")
+                i = skip(k + 1, " \t")
+
+        def redirection(i):
+            m = SHELL_REDIRECTION.match(text, i)
+            j = skip(m.end(), " \t")
+            k, raw, value, expands = word(j)
+            if k == j:
+                stop(i, "process substitution" if text.startswith(("<(", ">("), j) else "a redirection with no target")
+            if m[0] in (">&", "<&") and expands and not SHELL_NUMBER.fullmatch(raw):
+                stop(i, f"a {m[0]} whose target expands, which bash expands a second time when it is not a number")
+            if m[0] in ("<", "<>") and not expands and reads is not None:
+                reads.append(value)
+            if m[0] in ("<<", "<<-"):
+                if not re.search(r"['\"\\]", raw):
+                    stop(i, "a here-document that expands")
+                heredocs.append((value, m[0] == "<<-"))
+                fed.append(i)
+            return k
+
+        while True:
+            i = skip(i, " \t")
+            if text.startswith("\\\n", i):
+                i += 2
+                continue
+            if i >= n:
+                if closer:
+                    stop(start - 1, "a ( with no )")
+                end()
+                return n
+            c = text[i]
+            if c == "#":
+                i = text.find("\n", i) % (n + 1) or n
+            elif c == "\n":
+                end()
+                i += 1
+                for delimiter, tabs in heredocs:
+                    while i < n:
+                        j = text.find("\n", i) % (n + 1) or n
+                        body, i = text[i:j], j + 1
+                        if (body.lstrip("\t") if tabs else body) == delimiter:
+                            break
+                heredocs = []
+            elif cases and cases[-1] == "pattern":
+                i = pattern(i)
+            elif c == ";":
+                if text.startswith((";;&", ";&"), i):
+                    stop(i, "a ;& or ;;& in a case")
+                if text.startswith(";;", i) and not cases:
+                    stop(i, "a ;; with no case")
+                end()
+                if text.startswith(";;", i):
+                    cases[-1] = "pattern"
+                i += 2 if text.startswith(";;", i) else 1
+            elif text.startswith("&&", i) or c == "|":
+                end()
+                i += 2 if text.startswith(("&&", "||", "|&"), i) else 1
+            elif c == "&" and not text.startswith("&>", i):
+                stop(i, "a command run in the background (&)")
+            elif c in "<>" and text.startswith("(", i + 1):
+                stop(i, "process substitution")
+            elif c in "<>&":
+                i = redirection(i)
+            elif c == "(":
+                if not position():
+                    words = [w for w, _, e, _ in cmd if e or w not in TS_SHELL_LEADERS]
+                    stop(i, "a function definition" if len(words) == 1 and re.match(r"\([ \t]*\)", text[i:])
+                         else "a ( after a word")
+                if text.startswith("((", i) and not bash:
+                    stop(i, "(( in sh text, which runs subshells")
+                if text.startswith("((", i):
+                    i = arithmetic(i + 2, "))") + 2
+                else:
+                    i = commands(i + 1, ")") + 1
+            elif c == ")":
+                if closer != ")" or cases:
+                    stop(i, "a ) with no (")
+                if heredocs:
+                    stop(i, "a here-document whose line a ) ends")
+                end()
+                return i
+            else:
+                j, raw, lit, expands = word(i)
+                if raw.isdigit() and text[j:j + 1] in ("<", ">"):
+                    i = j
+                    continue
+                if re.fullmatch(r"[A-Za-z_]\w*(\[[^]]*\])?\+?=", raw) and text.startswith("(", j):
+                    j = array(j + 1)
+                    raw, lit, expands = text[i:j], "\0", True
+                if position() and not expands and raw == "[[" and bash:
+                    j = test(j)
+                    cmd += [("[[", "[[", False, i), ("]]", "]]", False, i)]
+                elif position() and not expands and raw == "case":
+                    j = subject(j)
+                    cases.append("pattern")
+                elif position() and not expands and raw == "esac" and cases:
+                    cases.pop()
+                elif position() and not expands and raw in SHELL_STATE_WORDS:
+                    stop(i, SHELL_STATE_WORDS[raw])
+                elif position() and not expands and raw == "for" and re.match(r"[ \t]*\(\(", text[j:]):
+                    stop(i, "for ((...))")
+                else:
+                    cmd.append((raw, lit, expands, i))
+                i = j
+
+    def operands(rest, letters):
+        """The operands of a builtin whose words after its name are REST, and the values of its options of
+        LETTERS (each takes a value, in its own word or the next): [(the option's letter or None, the value with
+        "\\0" for each expansion, the index of its word)]. Options end at `--` or the first operand."""
+        got, j, options = [], 0, True
+        while j < len(rest):
+            _, value, e, at = rest[j]
+            if options and not e and value == "--":
+                options = False
+            elif options and not e and re.fullmatch(r"-[A-Za-z]+", value):
+                for x, letter in enumerate(value[1:]):
+                    if letter in letters:
+                        if not value[x + 2:]:
+                            j += 1
+                        got.append((letter, value[x + 2:] or (rest[j][1] if j < len(rest) else ""), at))
+                        break
+            else:
+                options = False
+                got.append((None, value, at))
+            j += 1
+        return got
+
+    def plain(value):
+        """Whether VALUE, a word's value, is a variable's name that bash assigns or reads as it stands: no
+        subscript, which bash evaluates as arithmetic, and none of SHELL_INTEGER_NAMES."""
+        return re.fullmatch(r"[A-Za-z_]\w*", value) and value not in SHELL_INTEGER_NAMES
+
+    def finish(cmd, fed):
+        words = [(w, e) for w, _, e, _ in cmd]
+        k = shell_builtin(words)
+        for word, _, _, at in cmd[:k]:
+            m = re.fullmatch(r"([A-Za-z_]\w*)(?:\[([^]]*)\])?\+?=(.*)", word, re.S)
+            if m and m[2] is not None and not m[2].isdigit():
+                stop(at, "an assignment to a subscript that is not a number, which bash evaluates as arithmetic")
+            if m and m[1] in SHELL_INTEGER_NAMES and not m[3].isdigit():
+                stop(at, f"an assignment to {m[1]}, whose value bash evaluates as arithmetic")
+        if k is not None:
+            _, name, expands, at = cmd[k]
+            if expands and "/" not in name:
+                maybe.append(at)
+            if not expands and name in SHELL_STATE_COMMANDS:
+                stop(at, SHELL_STATE_COMMANDS[name])
+            rest = cmd[k + 1:]
+            if not expands and name == "set":
+                j = 0
+                while j < len(rest) and (rest[j][2] or rest[j][1][:1] in ("-", "+") and rest[j][1] not in ("-", "--")):
+                    word, value, e, at = rest[j]
+                    letters = value[1:]
+                    if e or any(x not in SHELL_SET_LETTERS | {"o"} for x in letters):
+                        stop(at, f"set {word}")
+                    if "o" in letters:
+                        j += 1
+                        if j < len(rest) and (rest[j][2] or rest[j][1] not in SHELL_SET_NAMES):
+                            stop(rest[j][3], f"set -o {rest[j][0]}")
+                    j += 1
+            if not expands and name in ("mapfile", "readarray"):
+                for word, value, e, at in rest:
+                    if e or value[:1] == "-" and "C" in value:
+                        stop(at, f"{name} {word}")
+            if not expands and name == "let":
+                stop(at, "let, which evaluates its words as arithmetic")
+            if not expands and name in ("declare", "typeset", "local", "readonly", "export"):
+                # declare, typeset and local read a value that starts with ( as an array's elements, also when it
+                # comes from an expansion, once an earlier command made the name an array (readonly and export do
+                # so with -a or -A): a subscript among them runs the commands it holds.
+                arrays, opts = name in ("declare", "typeset", "local"), []
+                for word, value, e, at in rest:
+                    if not e and re.fullmatch(r"[-+][A-Za-z]+", value):
+                        if name in ("declare", "typeset", "local") and set(value[1:]) & {"i", "n"}:
+                            stop(at, f"{name} {word}, which makes a variable's value arithmetic or a name")
+                        arrays = arrays or value[0] == "-" and bool(set(value[1:]) & {"a", "A"})
+                        opts.append(word)
+                    elif (e or value != "--") and not plain(re.split(r"\+?=", value, maxsplit=1)[0]):
+                        stop(at, f"{name} {word}, whose name is not a plain variable's name")
+                    elif arrays and "=" in value and ("\0" in value or re.match(r"[ \t\n]*\(", value.split("=", 1)[1])):
+                        stop(at, f"{' '.join([name, *opts, word])}, whose value bash may read again as an array's elements, "
+                                 "whose subscripts it evaluates as arithmetic")
+            if not expands and name in SHELL_NAME_BUILTINS:
+                letters, named = SHELL_NAME_BUILTINS[name]
+                got = operands(rest, letters)
+                if name == "getopts":
+                    got = got[1:2]
+                elif name == "for":
+                    got = [(None, rest[0][1], rest[0][3])] if rest else []
+                for letter, value, at in got:
+                    if letter in named and not plain(value):
+                        stop(at, f"{name} with {value.replace(chr(0), '$')} for a variable's name, whose subscript "
+                                 "bash evaluates as arithmetic")
+            if not expands and name == "[[":
+                # sh text that bash runs: the gate reads its [[ as words, and bash as a test.
+                for word, value, e, at in rest:
+                    if not e and value in SHELL_TEST_ARITHMETIC:
+                        stop(at, f"the {value} of [[ ... ]], which evaluates its operands as arithmetic or a name")
+            if not expands and name in ("test", "["):
+                args = rest[:-1] if name == "[" and rest and rest[-1][1] == "]" and not rest[-1][2] else rest
+                for x, (word, value, e, at) in enumerate(args):
+                    if not e and value in ("-v", "-R"):
+                        stop(at, f"{name} {value}, which reads its operand as a variable's name")
+                    if not e or SHELL_NUMBER.fullmatch(word):
+                        continue
+                    if not re.fullmatch(r'"[^"]*"', word):
+                        stop(at, f"{name} with {word} not in double quotes, whose words may give -v and a name")
+                    after = args[x + 1] if x + 1 < len(args) else None
+                    if after and (after[2] and not SHELL_NUMBER.fullmatch(after[0]) or "[" in after[1]):
+                        stop(at, f"{name} with {word} before {after[0]}, which may give -v and a name")
+        if fed:
+            run = shell_run(words)
+            if run is None or run["k"] is None or words[run["k"]][1] or run["runner"] not in SHELL_HEREDOC_COMMANDS:
+                stop(fed[0], "a here-document that feeds a command other than cat or tee")
+            if shell_value(words[run["k"]][0]) != run["runner"]:
+                # Only cat or tee found by its name: a path names a program of its own, which may run what it reads.
+                stop(fed[0], f"a here-document that feeds {shell_value(words[run['k']][0])}, a program its path names")
+        out.append((text.count("\n", 0, cmd[0][3]) + 1, words))
+
+    m = SHELL_STATE_NAMES.search(text)
+    if m:
+        stop(m.start(), f"the variable {m[0]}")
+    maybe = []
+    commands(0, None)
+    if maybe and len(out) > 1:
+        stop(maybe[0], "a command word that expands and holds no /, which may name a builtin, beside other commands")
     return out
 
 
-def shell_run(words):
-    """What a command of WORDS ([(word, whether it expands)]) runs: (the index of its command word, past the
-    leaders, assignments and timeout's own words before it; that word's basename; the index of the script
-    a runner (TS_SHELL_RUNNERS) is given, or None when it is no runner or is given its code inline; the
-    indexes of the words that name a module a runner preloads (TS_PRELOAD_FLAGS), its code inline or not),
-    or None when the command has no command word."""
-    k = 0
-    assignment = r"[A-Za-z_]\w*(\[[^]]*\])?\+?=.*"
-    while k < len(words) and (words[k][0] in TS_SHELL_LEADERS or re.fullmatch(assignment, words[k][0], re.S)):
-        k += 1
-        while words[k - 1][0] == "exec" and k < len(words) and words[k][0].startswith("-"):
-            k += 2 if words[k][0] == "-a" else 1
-    if k < len(words) and words[k][0] == "timeout":
-        k += 1
-        while k < len(words) and (words[k][0].startswith("-") or re.fullmatch(r"[\d.]+[smhd]?", words[k][0])):
-            k += 1
-    if k >= len(words):
-        return None
-    runner = os.path.basename(words[k][0].strip("\"'"))
-    preloads, taken = [], set()
-    for i in range(k + 1, len(words)) if runner in TS_SHELL_RUNNERS else ():
-        word = words[i][0].strip("\"'")
-        if word in TS_PRELOAD_FLAGS and i + 1 < len(words):
-            preloads.append(i + 1)
-            taken.add(i + 1)
-        elif "=" in word and word.split("=", 1)[0] in TS_PRELOAD_FLAGS:
-            preloads.append(i)
-    args = [i for i in range(k + 1, len(words)) if not words[i][0].startswith("-") and i not in taken]
-    if runner == "bun" and args and words[args[0]][0] in ("run", "test", "x", "exec"):
-        args = args[1:]
-    # `-c` and `-e` give a runner its code inline, in the followed file's own text.
-    inline = any(w in ("-c", "-e", "--eval", "-p", "--print") for w, _ in words[k + 1:])
-    return k, runner, args[0] if runner in TS_SHELL_RUNNERS and args and not inline else None, preloads
+SHELL_ANSI_ESCAPES = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r", "t": "\t",
+                      "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
 
 
-def ts_shell_sites(text):
-    """[(line, kind)] of each command of shell TEXT that runs a program or a script it knows only when it
-    runs: a command word that is a variable (TS_SHELL_VARIABLE), or a runner (TS_SHELL_RUNNERS) whose
-    script argument or preloaded module (TS_PRELOAD_FLAGS) expands."""
-    sites = []
-    for line, words in shell_commands(text):
-        run = shell_run(words)
-        if run is None:
+def shell_ansi(body):
+    """The value bash gives the text BODY of a $'...' word, each escape decoded (SHELL_ANSI_ESCAPES, \\nnn in
+    octal, \\xHH, \\uHHHH, \\UHHHHHHHH), or None when it holds one whose value the reader does not know: any other
+    backslash, a NUL (which ends the value), and a byte or character past ASCII (which the locale encodes)."""
+    out, i = [], 0
+    while i < len(body):
+        c, e = body[i], body[i + 1:i + 2]
+        if c != "\\":
+            out.append(c)
+            i += 1
             continue
-        k, runner, script, preloads = run
-        if TS_SHELL_VARIABLE.fullmatch(words[k][0]):
-            sites.append((line, "a command word given only when it runs"))
-        elif script is not None and words[script][1]:
-            sites.append((line, f"{runner} of a path given only when it runs"))
-        sites += [(line, f"{runner} preload of a path given only when it runs") for p in preloads if words[p][1]]
-    return sites
+        m = re.compile(r"([0-7]{1,3})|x([0-9A-Fa-f]{1,2})|u([0-9A-Fa-f]{1,4})|U([0-9A-Fa-f]{1,8})").match(body, i + 1)
+        if e in SHELL_ANSI_ESCAPES:
+            out.append(SHELL_ANSI_ESCAPES[e])
+            i += 2
+        elif m:
+            value = int(m[1], 8) if m[1] else int(m[2] or m[3] or m[4], 16)
+            if not 0 < value < 0x80:
+                return None
+            out.append(chr(value))
+            i = m.end()
+        else:
+            return None
+    return "".join(out)
 
 
-def ts_literal(text, a, b):
+def shell_value(word):
+    """The value of shell WORD with its quotes, backslashes and line continuations taken out, and each $'...'
+    decoded (shell_ansi), as the shell gives it when it expands nothing in it."""
+    out, i = [], 0
+    while i < len(word):
+        c = word[i]
+        if c == "'":
+            j = word.find("'", i + 1) % (len(word) + 1) or len(word)
+            out.append(word[i + 1:j])
+            i = j + 1
+        elif c == "$" and word[i + 1:i + 2] == "'":
+            j = i + 2
+            while j < len(word) and word[j] != "'":
+                j += 2 if word[j] == "\\" else 1
+            out.append(shell_ansi(word[i + 2:j]) or "")
+            i = j + 1
+        elif c == '"':
+            j = i + 1
+            while j < len(word) and word[j] != '"':
+                if word.startswith("\\\n", j):
+                    j += 2
+                    continue
+                step = 2 if word[j] == "\\" and word[j + 1:j + 2] in ('"', "\\", "$", "`") else 1
+                out.append(word[j + step - 1])
+                j += step
+            i = j + 1
+        elif word.startswith("\\\n", i):
+            i += 2
+        else:
+            step = 2 if c == "\\" and i + 1 < len(word) else 1
+            out.append(word[i + step - 1])
+            i += step
+    return "".join(out)
+
+
+def shell_options(words, i, table, value):
+    """The options of WORDS (shell_run's) from I, read by TS_OPTIONS[TABLE], each word's text VALUE(index): (the
+    index of the first word past them, [(kind, the option, the index of the word that holds its value, that
+    value)], and the option it cannot read, or None). A word that expands and does not start with `-` is an
+    operand: what it holds is known only when it runs."""
+    options, seen = TS_OPTIONS[table], []
+    takes = ("value", "cwd", "preload", "inline", "module")
+    while i < len(words):
+        word = value(i)
+        if word not in options and (len(word) < 2 or word[0] != "-" and not (table == "shell" and word[0] == "+")) \
+                or words[i][1] and not word.startswith("-"):
+            break
+        if word not in options and table in TS_CLUSTER_OPTIONS and not word.startswith("--"):
+            for j, letter in enumerate(word[1:]):
+                kind = options.get("-" + letter)
+                if kind is None:
+                    return i, seen, word
+                if kind in takes:
+                    if word[j + 2:]:
+                        seen.append((kind, "-" + letter, i, word[j + 2:]))
+                    elif i + 1 < len(words):
+                        i += 1
+                        seen.append((kind, "-" + letter, i, value(i)))
+                    else:
+                        return i, seen, word
+                    break
+                seen.append((kind, "-" + letter, i, None))
+            i += 1
+            if table == "python" and seen[-1][0] in ("inline", "module"):
+                break
+            continue
+        name, eq, rest = word.partition("=") if word not in options else (word, "", "")
+        kind = options.get(name) or ("switch" if name.startswith(TS_OPTION_PREFIXES.get(table, ("\0",))) else None)
+        if kind is None:
+            return i, seen, word
+        if kind == "end":
+            return i + 1, seen, None
+        if kind in takes:
+            if not eq and i + 1 >= len(words):
+                return i, seen, word
+            i += 0 if eq else 1
+            seen.append((kind, name, i, rest if eq else value(i)))
+        else:
+            seen.append((kind, name, i, None))
+        i += 1
+    return i, seen, None
+
+
+def ts_program_why(name, words, k, value, xargs=False):
+    """Why a command of WORDS (shell_run's, each word's text VALUE(index)) whose command word, at K, runs the
+    program NAME, no runner of TS_SHELL_RUNNERS, is a site, as TS_PROGRAM_WORDS says, or None; XARGS: xargs runs
+    it, and gives it more words, after these, only when it runs."""
+    if name in TS_PLAIN_PROGRAMS:
+        return None
+    if name not in TS_PROGRAM_WORDS:
+        return f"{name}, a program the reader does not know: it may run what its words give"
+    listed, letters, tool = TS_PROGRAM_WORDS[name]
+    longs = [w for w in listed if w.startswith("--")]
+    runs = f"{name} with a word given only when it runs, which may be an option that runs a program"
+    ended, operand, scripts, j = False, False, [], k + 1
+
+    def long_listed(word):
+        option = word.split("=", 1)[0]
+        return len(option) > 2 and any(w.startswith(option) for w in longs)
+
+    while j < len(words):
+        v, expands = value(j), words[j][1]
+        if not ended and not expands and v == "--":
+            ended = True
+        elif expands:
+            named = re.match(r"--?[A-Za-z][\w-]*=", v)
+            if not ended and (tool or not named) and (not v or v[0] in "-$`*?[{~\\"):
+                return runs
+            if not ended and named and long_listed(named[0][:-1]):
+                return f"{name} {named[0][:-1]}, which runs a program, with a value given only when it runs"
+            if tool and not operand:
+                return f"{name} with a word given only when it runs where its subcommand stands"
+            if name == "sed" and not operand and not scripts:
+                return "sed with a script given only when it runs"
+            if not (named and not ended):
+                operand = True
+        elif not ended and v.startswith("-") and v != "-":
+            if v.startswith("--") and long_listed(v) or not v.startswith("--") and any(s in v[1:] for s in letters):
+                return f"{name} {v.split('=', 1)[0]}, which runs a program"
+            if name == "sed" and (v.startswith("--") and len(v.split("=")[0]) > 2 and "--expression".startswith(v.split("=")[0])
+                                  or not v.startswith("--") and "e" in v[1:]):
+                attached = v.split("=", 1)[1] if v.startswith("--") and "=" in v else \
+                    v[v.index("e", 1) + 1:] if not v.startswith("--") else ""
+                if not attached and "=" not in v:
+                    j += 1
+                    if j >= len(words):
+                        break
+                    if words[j][1]:
+                        return "sed with a script given only when it runs"
+                    attached = value(j)
+                scripts.append(attached)
+        else:
+            if v in listed:
+                return f"{name} {v}, which runs a program"
+            if name == "tar" and j == k + 1 and not ended and any(s in v for s in letters):
+                return f"tar {v}, whose letters run a program"
+            if name == "sed" and not operand and not scripts:
+                scripts.append(v)
+            operand = True
+        j += 1
+    if name == "sed":
+        script = scripts and scripts[0]
+        if not scripts or not all(TS_SED_PLAIN.fullmatch(s) for s in scripts):
+            return f"sed with a script the reader does not read whole{': ' + script[:40] if script else ''}"
+    if xargs and not ended:
+        return f"{name} with words xargs gives only when it runs, which may be an option that runs a program"
+    return None
+
+
+def shell_run(words, quoted=True):
+    """How a command of WORDS ([(word, whether it expands)]) runs, its words as shell_gate gives them, with
+    their quotes (QUOTED), or as TypeScript's argv gives them: {"k": the index of its command word, past the
+    leaders, assignments and each command before it that runs it (TS_SHELL_WRAPPERS, with their own options),
+    or None; "runner": that word's basename; "script": the index of the word that names the script or module a
+    runner (TS_SHELL_RUNNERS) runs, or None; "preloads": [(the index of the word that names a module it loads
+    first, that name)]; "inline": (the index of the word that holds the code it is given inline, that code, its
+    language: shell, js or python), or None; "why": the kind of site the command is when the reader cannot read
+    it (an option it does not read, code on its standard input, a working directory or a script that xargs
+    gives only when it runs; a program that may run what its words give, ts_program_why), or None; "cwd": the
+    directory it runs in, when one is given and literal, False when one is given only when it runs, or None;
+    "scripts": for bun, when its script may be a package script's name, whose package.json: "nearest" or, under
+    --filter, "every"}, or None when it has no command word or runs nothing."""
+    def value(i):
+        return shell_value(words[i][0]) if quoted else words[i][0]
+
+    assignment = r"[A-Za-z_]\w*(\[[^]]*\])?\+?=.*"
+    k, cwd, cwd_known, replace, xargs = 0, None, True, None, False
+    while True:
+        while k < len(words) and (words[k][0] in TS_SHELL_LEADERS or re.fullmatch(assignment, words[k][0], re.S)):
+            k += 1
+        if k >= len(words):
+            return None
+        name = os.path.basename(value(k))
+        # A word with a slash names a file: one below the directory it runs in is a file of the tree that runs (the
+        # walk reads it, ts_run_reader), never a wrapper, a runner or a builtin; an absolute one names a program by
+        # its basename, never a builtin (TS_SHELL_BUILTINS).
+        file = not words[k][1] and "/" in value(k) and (not value(k).startswith("/") or name in TS_SHELL_BUILTINS)
+        if words[k][1] or file or name not in TS_SHELL_WRAPPERS:
+            break
+        end, seen, bad = shell_options(words, k + 1, name, value)
+        if bad:
+            return {"k": None, "runner": name, "script": None, "preloads": [], "inline": None, "cwd": None,
+                    "why": f"{name} with an option the reader does not read ({bad})"}
+        if any(kind == "norun" for kind, _, _, _ in seen):
+            return None
+        for kind, option, i, v in seen:
+            if kind == "cwd":
+                cwd_known = cwd_known and not words[i][1]
+                cwd = os.path.join(cwd or "", v) if cwd_known else False
+            elif name == "xargs" and option in ("-I", "--replace"):
+                replace = v
+        xargs = xargs or name == "xargs"
+        k = end + TS_SHELL_WRAPPERS[name]
+    run = {"k": k, "runner": name, "script": None, "preloads": [], "inline": None, "why": None, "cwd": cwd}
+    if file or name not in TS_SHELL_RUNNERS:
+        # A program by its name, or by an absolute path (a relative one is a file the walk reads, ts_run_reader).
+        if not words[k][1] and (value(k).startswith("/") or "/" not in value(k)):
+            run["why"] = ts_program_why(name, words, k, value, xargs)
+        return run
+    runner, table, flags, options_given = name, TS_RUNNER_OPTIONS[name], set(), set()
+    # Whether its operand names a package, which it finds as a program is found, not below its directory.
+    run["package"] = runner in ("bunx", "npx")
+
+    def options(i, table):
+        """The index of the operand after the options from I, read by TABLE, or None; what they give into RUN."""
+        nonlocal cwd_known
+        end, seen, bad = shell_options(words, i, table, value)
+        for kind, option, j, v in seen:
+            flags.add(kind)
+            options_given.add(option)
+            if kind == "preload":
+                run["preloads"].append((j, v))
+            elif kind == "cwd":
+                cwd_known = cwd_known and not words[j][1]
+                run["cwd"] = os.path.join(run["cwd"] or "", v) if cwd_known else False
+            elif kind == "inline":
+                run["inline"] = (j, v, "python" if table == "python" else "shell" if table == "npx" else "js")
+            elif kind == "module":
+                run["script"], run["module"] = j, True
+        if bad:
+            run["why"] = f"{runner} with an option the reader does not read ({bad})"
+        return end if end < len(words) else None
+
+    operand = options(k + 1, table)
+    word = first = value(operand) if operand is not None else None
+    if runner in ("bun", "deno", "tsx") and not run["why"] and run["inline"] is None and operand is not None \
+            and not words[operand][1]:
+        if (runner, word) in (("bun", "run"), ("bun", "test"), ("deno", "run"), ("deno", "test"), ("deno", "bench"),
+                              ("deno", "serve"), ("deno", "eval"), ("deno", "task"), ("tsx", "watch")):
+            operand = options(operand + 1, table)
+            if word == "eval":
+                run["inline"] = (operand, value(operand), "js") if operand is not None else None
+                operand = None
+        elif (runner, word) == ("bun", "x"):
+            operand = options(operand + 1, "bunx")
+            run["package"] = True
+        elif (runner, word) == ("bun", "exec"):
+            run["inline"] = (operand + 1, value(operand + 1), "shell") if operand + 1 < len(words) else None
+            operand = None
+        elif word in TS_NO_SCRIPT_COMMANDS.get(runner, ()):
+            operand = None
+        word = value(operand) if operand is not None else None
+    if run["why"] or run["inline"] is not None or run["script"] is not None:
+        pass
+    elif table == "shell" and "code" in flags:
+        run["inline"] = (operand, word, "shell") if operand is not None else None
+    elif xargs and operand is None:
+        run["why"] = f"{runner} of a path given only when it runs"
+    elif "stdin" in flags or operand is None and table in ("shell", "node", "python") \
+            or word == "-" and not words[operand][1] and table != "source":
+        run["why"] = f"{runner} of code its standard input gives"
+    else:
+        run["script"] = operand
+    if runner == "bun" and first != "test" and not run["package"] and not run["why"] and run["script"] is not None:
+        # bun runs the package script its operand names, with its pre and post scripts, when the nearest package.json
+        # at or above the directory it runs in has one (`bun run NAME`, `bun NAME`; not `bun test`), and under
+        # --filter or -F that of each workspace package the pattern matches: the walk reads which (ts_surface).
+        run["scripts"] = "every" if options_given & {"--filter", "-F"} else "nearest"
+    given = run["script"] if run["script"] is not None else run["inline"][0] if run["inline"] else None
+    if not run["why"] and not cwd_known and (given is not None or run["preloads"]):
+        run["why"] = f"{runner} in a working directory given only when it runs"
+    if not run["why"] and replace and given is not None and replace in value(given):
+        run["why"] = f"{runner} of a path given only when it runs"
+    return run
+
+
+def read_command(words, lines, quoted, found, cwd=None):
+    """Read a command of WORDS ([(word, whether it expands)], each word's line in LINES) as shell_run reads one
+    (QUOTED: its words are shell words), into FOUND ({"sites": [(line, kind)], "runs": [word], "imports":
+    [(line, specifier)], "opaque": [read_shell's]}): a site for the first part of it the reader knows only when it
+    runs or cannot read (its command word, when it expands; why shell_run gives; a runner's script; its inline
+    code) and each preloaded module it knows only when it runs; each literal word it runs (its command word, a
+    runner's script and preloaded modules, below its working directory), into FOUND["ran"] with how it runs it
+    and the directory it runs it in, below the caller's; a literal script of bun that may name a package script,
+    into FOUND["scripts"] with that directory and whose package.json (shell_run's "scripts"); each other literal
+    word after its command word, as shell words give it (QUOTED, its quotes taken out) or as argv does, and the
+    value of each literal NAME=value word (an assignment, or what export, declare or env is given: F='x y/dir.txt';
+    cat "$F"), below its working directory, into FOUND["reads"], a file it may read as data (`cat 'tools with
+    spaces/dir.txt'`), which it does not run; and the shell code and the JavaScript it is given inline as a
+    literal, read as such text is read (read_shell: bash's for bash, zsh's for zsh, else sh's). CWD: the directory
+    the caller runs it in (None when the caller gives none, False when it is given only when it runs), below which
+    its own is; in a directory given only when it runs a relative path is none the reader knows: a site, unless
+    the command is one already, and no path named; and the words it may read there go to FOUND["unplaced"], (their
+    line, the command's name, [word]), for the walk to make that site when one of them may name a file of the tree
+    (ts_surface)."""
+
+    def data(where, values, line, name):
+        if where is False:
+            if values:
+                found.setdefault("unplaced", []).append((line, name, values))
+        else:
+            found.setdefault("reads", []).extend(os.path.join(where or "", v) for v in values)
+
+    def assigned(i):
+        m = re.fullmatch(r"[A-Za-z_]\w*(?:\[[^]]*\])?\+?=(.*)", shell_value(words[i][0]) if quoted else words[i][0], re.S)
+        return [m[1]] if m and not words[i][1] else []
+
+    run = shell_run(words, quoted)
+    if run is None:
+        data(cwd, [v for i in range(len(words)) for v in assigned(i)], lines[0] if lines else 1, None)
+        return
+    if cwd is not None and run["cwd"] is not False:
+        run["cwd"] = False if cwd is False else os.path.join(cwd, run["cwd"] or "")
+    k, runner, script, inline = run["k"], run["runner"], run["script"], run["inline"]
+    before = len(found["sites"])
+    if k is not None and words[k][1]:
+        found["sites"].append((lines[k], "a command word given only when it runs"))
+    elif run["why"]:
+        found["sites"].append((lines[k if k is not None else 0], run["why"]))
+    elif script is not None and words[script][1]:
+        found["sites"].append((lines[script], f"{runner} of a path given only when it runs"))
+    elif inline is not None and words[inline[0]][1]:
+        found["sites"].append((lines[inline[0]], f"{runner} of inline code given only when it runs"))
+    found["sites"].extend((lines[i], f"{runner} preload of a path given only when it runs")
+                          for i, _ in run["preloads"] if words[i][1])
+    if k is None:
+        return
+
+    def value(i):
+        return shell_value(words[i][0]) if quoted else words[i][0]
+
+    def relative(i):
+        """Whether word I names a path below the directory the command runs in: a command word or a package only
+        as a path (`./x`)."""
+        if words[i][1] or value(i).startswith("/"):
+            return False
+        return "/" in value(i) if i == k else value(i).startswith(".") if i == script and run.get("package") else True
+
+    literal = inline is not None and not words[inline[0]][1]
+    dialect = {"bash": "bash", "zsh": "zsh"}.get(runner, "sh")
+    # The words it may read: its literal operands, save the script, the inline code and the preloads it runs, and
+    # none of a program that reads none (TS_NO_READ).
+    given = {script, inline[0] if inline else None} | {i for i, _ in run["preloads"]}
+    operands = [v for i in range(k + 1, len(words)) if not words[i][1] and i not in given
+                for v in [value(i)] + assigned(i)] if runner not in TS_NO_READ else []
+    data(cwd, [v for i in range(k) for v in assigned(i)], lines[k], runner)
+    if run["cwd"] is False:
+        paths = [i for i in [k, script] + [i for i, _ in run["preloads"]] if i is not None and relative(i)]
+        if len(found["sites"]) == before and (paths or literal and inline[2] != "shell"):
+            found["sites"].append((lines[k], f"{runner} in a working directory given only when it runs"))
+        elif len(found["sites"]) == before:
+            data(False, operands, lines[k], runner)
+        if not words[k][1] and "/" not in value(k):
+            found["runs"].append(words[k][0])
+        if literal and inline[2] == "shell":
+            read_shell(inline[1], lines[inline[0]], found, False, dialect)
+        return
+    data(run["cwd"], operands, lines[k], runner)
+    if not words[k][1]:
+        found["runs"].append(os.path.join(run["cwd"], value(k)) if run["cwd"] and "/" in value(k) else words[k][0])
+    named = [(script, value(script))] if script is not None else []
+    if named and run.get("module"):
+        named = [(script, value(script).replace(".", "/") + end) for end in (".py", "/__main__.py")]
+    found["runs"].extend(os.path.join(run["cwd"] or "", v) for i, v in named + run["preloads"] if not words[i][1])
+    # How each file it runs is run, for the walk to read it so (ts_surface): by its path (as its shebang gives, else
+    # as shell text, which bash and sh fall back to), as a runner's script (in the runner's language), and as a
+    # preload (JavaScript), each by the exact path its word gives; and the directory it runs in, below the caller's.
+    ran, where = found.setdefault("ran", []), run["cwd"] or ""
+    if not words[k][1] and "/" in value(k):
+        ran.append((os.path.join(where, value(k)), "exec", where))
+    if not run.get("package"):
+        ran.extend((os.path.join(where, v), TS_RUN_LANGUAGES.get(runner, "exec"), where) for i, v in named
+                   if not words[i][1])
+    ran.extend((os.path.join(where, v), "js", where) for i, v in run["preloads"] if not words[i][1])
+    # The package script bun runs by that name (the walk reads whose: ts_surface), and the directory it runs in.
+    if run.get("scripts") and not words[script][1]:
+        found.setdefault("scripts", []).append((value(script), where, run["scripts"]))
+    if literal:
+        i, code, language = inline
+        if language == "shell":
+            read_shell(code, lines[i], found, run["cwd"], dialect)
+        elif language == "js" and run["cwd"] is None:
+            ts_inline(code, lines[i], found)
+        elif len(found["sites"]) == before:
+            # Inline code the reader does not read (Python), or JavaScript that runs in a directory of its own
+            # (ts_inline reads it from the caller's): what it runs is no path the reader knows.
+            found["sites"].append((lines[i], f"{runner} of inline code the reader does not read"))
+
+
+def read_shell(text, first, found, cwd=None, dialect="sh"):
+    """Read shell TEXT, whose line 1 is line FIRST, into FOUND (read_command's) as DIALECT ("bash" or "sh"; any
+    other shell's text is opaque) reads it: when shell_gate places it whole, each of its commands as read_command
+    reads one, below CWD (None when no directory is given, False when one is given only when it runs), and each
+    file the words shell_gate gives as READS name (a literal redirection's target, a word of [[ ]], an array's
+    element), below CWD, into FOUND["reads"] (in a directory given only when it runs, FOUND["unplaced"], as
+    read_command gives it); else one opaque site for the whole text, which FOUND["opaque"] gets: (its first line,
+    its last line, its kind, TEXT, CWD)."""
+    reads = []
+    try:
+        if dialect not in ("bash", "sh"):
+            raise ShellOpaque(1, f"the grammar of {dialect}, which the gate does not read")
+        commands = shell_gate(text, dialect == "bash", reads)
+    except ShellOpaque as e:
+        line, construct = e.args
+        found["opaque"].append((first, first + text.rstrip("\n").count("\n"),
+                                f"shell text the reader does not read whole: {construct} (its line {line})", text, cwd))
+        return
+    if cwd is not False:
+        found.setdefault("reads", []).extend(os.path.join(cwd or "", p) for p in reads)
+    elif reads:
+        found.setdefault("unplaced", []).append((first, "shell text", reads))
+    for line, words in commands:
+        read_command(words, [first + line - 1] * len(words), True, found, cwd)
+
+
+def ts_shell_sites(text, dialect="sh"):
+    """Shell TEXT read as read_shell reads it: FOUND (read_command's), its lines TEXT's."""
+    found = {"sites": [], "runs": [], "imports": [], "opaque": []}
+    read_shell(text, 1, found, None, dialect)
+    return found
+
+
+TS_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v"}
+
+
+def ts_unescape(raw):
+    """The value of RAW, text between a literal's quotes, with each escape decoded as JavaScript decodes it (\\'
+    \\" \\\\ \\n \\t \\xHH \\uHHHH \\u{H...}, a line continuation, and any other character after a backslash as
+    itself), or None when it holds one whose value is not sure: a legacy octal escape (\\1, \\08) or \\8 and \\9,
+    which only code outside strict mode reads, and which a template refuses; \\x or \\u with bad digits; a lone
+    surrogate."""
+    out, i = [], 0
+    while i < len(raw):
+        c, e = raw[i], raw[i + 1:i + 2]
+        if c != "\\":
+            out.append(c)
+            i += 1
+        elif e in TS_ESCAPES:
+            out.append(TS_ESCAPES[e])
+            i += 2
+        elif e == "0" and not raw[i + 2:i + 3].isdigit():
+            out.append("\0")
+            i += 2
+        elif e.isdigit() or e == "":
+            return None
+        elif e in "xu":
+            m = re.match(r"x([0-9A-Fa-f]{2})|u([0-9A-Fa-f]{4})|u\{([0-9A-Fa-f]+)\}", raw[i + 1:])
+            if m is None or int(m[1] or m[2] or m[3], 16) > 0x10FFFF:
+                return None
+            out.append(chr(int(m[1] or m[2] or m[3], 16)))
+            i += 1 + m.end()
+        elif e == "\r":
+            i += 3 if raw[i + 2:i + 3] == "\n" else 2
+        elif e in "\n\u2028\u2029":
+            i += 2
+        else:
+            out.append(e)
+            i += 2
+    try:
+        return "".join(out).encode("utf-16-le", "surrogatepass").decode("utf-16-le")
+    except UnicodeDecodeError:
+        return None
+
+
+def ts_literal(text, a, b, cooked=True):
     """The value of TEXT[a:b] when it is one string or template literal of TypeScript or JavaScript, with each
-    ${...} of a template as the shell word $X, and whether it holds one: (value, whether), or None."""
+    ${...} of a template as the shell word $X, and whether it holds one: (value, whether), or None. COOKED: the
+    string the code gives when it runs, each escape decoded (ts_unescape: `'user\\'s'` and `"user's"` are one
+    value), and ("$X", True), a value given only when it runs, when an escape's value is not sure; else the
+    text as written, each escape kept, as a tag such as Bun's $ reads a template (its raw strings)."""
     if b - a < 2 or text[a] not in "\"'`" or ts_quote_end(text, a) != b - 1:
         return None
     body = text[a + 1:b - 1]
-    if text[a] != "`" or "${" not in body:
-        return body, False
-    out, i = [], 0
-    while i < len(body):
+    held = text[a] == "`" and "${" in body
+    parts, start, i = [], 0, 0
+    while held and i < len(body):
         if body.startswith("${", i):
-            depth, j = 1, i + 2
-            while j < len(body) and depth:
-                depth += {"{": 1, "}": -1}.get(body[j], 0)
-                j += 1
-            out.append("$X")
-            i = j
+            parts += [body[start:i], None]
+            i = start = ts_substitution_end(text, a + 1 + i) - a
         else:
-            step = 2 if body[i] == "\\" else 1
-            out.append(body[i:i + step])
-            i += step
-    return "".join(out), True
+            i += 2 if body[i] == "\\" else 1
+    parts.append(body[start:])
+    values = ["$X" if p is None else ts_unescape(p) if cooked else p for p in parts]
+    if None in values:
+        return "$X", True
+    return "".join(values), held
+
+
+def ts_specifier(text, bare, q):
+    """The specifier of the import or require whose literal opens at Q of TEXT (BARE: ts_blank(TEXT)), as the code
+    gives it when it runs (ts_literal, each escape decoded: require('./tas\\x6b') loads ./task), or None when the
+    reader does not know it: an escape whose value is not sure."""
+    end = bare.find(bare[q], q + 1)
+    got = ts_literal(text, q, end + 1) if end > q else None
+    return got[0] if got and not got[1] else None
+
+
+def ts_imports(bare):
+    """Each TS_IMPORT match of BARE (ts_blank text) whose quote opens a literal: the same quote follows, with only
+    blanks between, as ts_blank leaves each literal (both its quotes kept, its text blanked). A quote that closes a
+    template whose last ${...} ends in the name from (`${from} is still a changelog`) opens none: code follows it
+    up to the next such quote, or no such quote follows; no import is there."""
+    for m in TS_IMPORT.finditer(bare):
+        q = m.end()
+        end = bare.find(bare[q], q + 1)
+        if end > q and not bare[q + 1:end].strip():
+            yield m
 
 
 def ts_args(bare, at):
@@ -13352,60 +16763,186 @@ def ts_args(bare, at):
     return spans
 
 
+def ts_close(bare, at):
+    """The index of the bracket that closes the one at AT of BARE (ts_blank text), or None when none does."""
+    depth = 0
+    for j in range(at, len(bare)):
+        depth += 1 if bare[j] in "([{" else -1 if bare[j] in ")]}" else 0
+        if not depth:
+            return j
+    return None
+
+
+def ts_statement_end(bare, at):
+    """Whether the expression of BARE (ts_blank text) that ends at AT ends there: what follows it is `;`, `,`,
+    `)`, `}` or the text's end, or stands on a later line and cannot go on with it."""
+    j = at
+    while j < len(bare) and bare[j].isspace():
+        j += 1
+    return j >= len(bare) or bare[j] in ";,)}" or "\n" in bare[at:j] and bare[j] not in ".[(?`+-*/%&|^<>=!:"
+
+
 def ts_process_names(text, bare):
     """The names TypeScript or JavaScript TEXT (BARE: ts_blank(TEXT)) starts a process through: ({name: what it
-    is given (TS_PROCESS_CALLS)}, {namespace: its module}), from each import or require in its code of a
-    module TS_PROCESS_CALLS lists, and the global Bun."""
-    names, spaces = {}, {"Bun": "bun"}
+    is given (TS_PROCESS_CALLS)}, {namespace: its module}, [(start, end)] of each binding it read them from):
+    each import or require in its code of a module TS_PROCESS_CALLS lists, each name of which it reads; each
+    destructuring of one of those namespaces or of a global (`const { execve } = process`) that it reads whole;
+    and the globals Bun and process. A binding it does not read whole gives no names: ts_process_sites makes a
+    site of it."""
+    names, spaces, spans = {}, dict(TS_PROCESS_GLOBALS), []
     for rx, alias in ((TS_PROCESS_IMPORT, r"\s+as\s+"), (TS_PROCESS_REQUIRE, r"\s*:\s*")):
         for m in rx.finditer(text):
             if bare[m.start()] != text[m.start()]:
                 continue
-            calls = TS_PROCESS_CALLS[m[3]]
-            braces = re.search(r"\{([^}]*)\}", m[1])
-            for item in braces[1].split(",") if braces else []:
-                parts = re.split(alias, item.strip())
-                if parts[0] in calls:
-                    names[parts[-1]] = calls[parts[0]]
-            for name in re.findall(r"[\w$]+", re.sub(r"\{[^}]*\}|\*\s*as\b", "", m[1])):
-                spaces[name] = m[3]
-    return names, spaces
+            calls, clause = TS_PROCESS_CALLS[m[3]], re.sub(r"^type\s+", "", m[1].strip())
+            braces = re.search(r"\{([^}]*)\}", clause)
+            items = [re.split(alias, re.sub(r"^type\s+", "", item.strip()))
+                     for item in (braces[1].split(",") if braces else []) if item.strip()]
+            if any(len(parts) > 2 or not all(re.fullmatch(r"[\w$]+", p) for p in parts) for parts in items):
+                continue
+            names.update((parts[-1], calls[parts[0]]) for parts in items if parts[0] in calls)
+            spaces.update((name, m[3]) for name in re.findall(r"[\w$]+", re.sub(r"\{[^}]*\}|\*\s*as\b", "", clause)))
+            spans.append(m.span())
+    for m in re.finditer(r"(?<![\w$.])(?:const|let|var)\s+\{", bare):
+        close = ts_close(bare, m.end() - 1)
+        root = None if close is None else \
+            re.compile(r"\s*=\s*(?:(?:globalThis|global)\s*\??\.\s*([A-Za-z_$][\w$]*)|([A-Za-z_$][\w$]*))").match(bare, close + 1)
+        module = None if root is None else TS_PROCESS_GLOBALS.get(root[1]) if root[1] else spaces.get(root[2])
+        if module is None or not ts_statement_end(bare, root.end()):
+            continue
+        items = [re.fullmatch(r"\.\.\.\s*([\w$]+)|([\w$]+)\s*(?::\s*([\w$]+))?\s*(?:=(?![=>])[\s\S]*)?", bare[a:b])
+                 for a, b in ts_args(bare, m.end() - 1)]
+        if not all(items):
+            continue
+        for item in items:
+            if item[1]:
+                spaces[item[1]] = module
+            elif item[2] in TS_PROCESS_CALLS[module]:
+                names[item[3] or item[2]] = TS_PROCESS_CALLS[module][item[2]]
+        spans.append((m.start(), root.end()))
+    return names, spaces, spans
 
 
 def ts_process_sites(text, bare):
     """The process calls of TypeScript or JavaScript TEXT (BARE: ts_blank(TEXT)), each command read as
-    shell_run reads one: ([(line, kind)] of each call whose argv or command line is no literal, whose
-    command word holds what it knows only when it runs (an expression, a ${...}, a shell variable), or whose
-    runner's script or preloaded module does, [each literal word it runs]: a command word, a runner's script,
-    a preloaded module)."""
-    names, spaces = ts_process_names(text, bare)
-    calls = [(m.end(), what) for name, what in names.items()
-             for m in re.finditer(rf"(?<![.\w$]){re.escape(name)}\s*", bare)]
-    for name, module in spaces.items():
-        # A lone `$` first: before a template that holds ${...}, ts_blank's `T` follows it.
-        for m in re.finditer(rf"(?<![.\w$]){re.escape(name)}\s*\.\s*(\$|[A-Za-z_][\w$]*)\s*", bare):
-            if m[1] in TS_PROCESS_CALLS[module]:
-                calls.append((m.end(), TS_PROCESS_CALLS[module][m[1]]))
-    sites, runs = [], []
+    read_command reads one, into a FOUND it returns (read_command's): "sites", [(line, kind)] of each site: a call
+    whose argv or command line is no literal the reader reads whole, a part of a command it knows only when it
+    runs or cannot read, and each use of a process call or module that it does not read as a call (its value
+    taken, called through call or apply, a member given only when it runs, an import or require in a form it does
+    not read); "runs", [each literal word it runs]; "imports", [(line, specifier)] of each module the JavaScript it
+    is given inline imports; and "opaque", read_shell's, for a Bun shell template or a command line that the gate
+    does not read whole (each read as sh's: Bun's shell, and exec's and execSync's unless their options give
+    another shell)."""
+    names, spaces, spans = ts_process_names(text, bare)
+    found, calls = {"sites": [], "runs": [], "imports": [], "opaque": []}, []
+    # A template's first quote, which ts_blank gives as `T` when the template holds ${...}, as the quote it is.
+    bare = "".join("`" if c == "T" and text[i] == "`" else c for i, c in enumerate(bare))
 
     def line(at):
         return bare.count("\n", 0, at) + 1
 
-    def command(words, lines):
-        run = shell_run(words)
-        if run is None:
-            return
-        k, runner, script, preloads = run
-        if words[k][1]:
-            sites.append((lines[k], "a command word given only when it runs"))
-        elif script is not None and words[script][1]:
-            sites.append((lines[script], f"{runner} of a path given only when it runs"))
-        sites.extend((lines[p], f"{runner} preload of a path given only when it runs") for p in preloads if words[p][1])
-        runs.extend(words[i][0] for i in (k, script, *preloads) if i is not None and not words[i][1])
+    def unread(at):
+        found["sites"].append((line(at), "a use of a process call it does not read"))
 
-    def shell(body, at):
-        for sub_line, words in shell_commands(body):
-            command(words, [line(at) + sub_line - 1] * len(words))
+    def skip(j, step):
+        while 0 <= j < len(bare) and bare[j].isspace():
+            j += step
+        return j
+
+    def member(at):
+        """The member that BARE reads at AT, after a value: (its name, None when it is computed and no literal;
+        where it ends), or None when it reads none."""
+        m = re.compile(r"\s*\??\.\s*([A-Za-z_$][\w$]*)").match(bare, at)
+        if m:
+            return m[1], m.end()
+        m = re.compile(r"\s*(?:\?\.\s*)?\[").match(bare, at)
+        close = ts_close(bare, m.end() - 1) if m else None
+        if close is None:
+            return None if not m else (None, len(bare))
+        key = [ts_literal(text, a, b) for a, b in ts_args(bare, m.end() - 1)]
+        return (key[0][0] if len(key) == 1 and key[0] and not key[0][1] else None), close + 1
+
+    def declares(start, end):
+        """Whether the name at START declares a name or is a key, not a use: a member of another value (`x.name`,
+        `x?.name`, not a spread), after a word of TS_BINDING_WORDS, or a key, a parameter or a field (before
+        `:`, `?:` or `=`, after `{`, `,`, `;`, `}`, `(` or the text's start)."""
+        k = skip(start - 1, -1)
+        if k >= 0 and bare[k] == "." and bare[max(0, k - 2):k + 1] != "...":
+            return True
+        word = re.search(r"[\w$]+$", bare[max(0, k - 12):k + 1]) if k >= 0 else None
+        if word and word[0] in TS_BINDING_WORDS:
+            return True
+        j = skip(end, 1)
+        return re.match(r"\??:(?!:)|=(?![=>])", bare[j:j + 2]) is not None and (k < 0 or bare[k] in "{,;}(")
+
+    def tested(start, end):
+        """Whether the value of BARE[start:end] is only tested: after typeof or `!`, compared with `==`, `!=`,
+        `===` or `!==`, the left side of `&&`, a conditional's test, or the whole condition of an if or a while."""
+        k, j = skip(start - 1, -1), skip(end, 1)
+        before, after = bare[max(0, k - 6):k + 1], bare[j:j + 2]
+        return re.search(r"(?<![\w$])typeof$|!$|[!=]=$", before) is not None \
+            or re.match(r"[!=]=|&&|\?(?![.?])", after) is not None \
+            or bare[k:k + 1] == "(" and after[:1] == ")" and re.search(r"(?<![\w$])(?:if|while)\s*$", bare[max(0, k - 8):k]) is not None
+
+    def use(start, at, what, name):
+        """The use of a process call that starts at START, its name or member ending at AT: a call (`f(`, `f?.(`)
+        or, for a template's, a tagged template, or else, when it is not only tested, a site. NAME: whether it is
+        a name alone (no member), which may be a method's or a function's declaration."""
+        j = skip(at, 1)
+        if bare.startswith("?.", j):
+            j = skip(j + 2, 1)
+        if bare[j:j + 1] == "(" and what != "template" or what == "template" and text[j:j + 1] == "`":
+            calls.append((j, what, start, name))
+        elif not tested(start, at):
+            unread(start)
+
+    roots = [(r, "name", what) for r, what in names.items()] + [(r, "space", module) for r, module in spaces.items()] \
+        + [(r, "global", None) for r in TS_GLOBAL_OBJECTS]
+    # Each use of a name, a namespace or the global object; a namespace's `default` is the namespace.
+    for root, kind, of in roots:
+        for m in re.finditer(rf"(?<![\w$#]){re.escape(root)}(?![\w$])", bare):
+            start, end, module = m.start(), m.end(), of
+            if any(a <= start < b for a, b in spans) or declares(start, end):
+                continue
+            if kind == "name":
+                use(start, end, of, True)
+                continue
+            if kind == "global":
+                got = member(end)
+                if got is None or got[0] not in TS_PROCESS_GLOBALS:
+                    if got is None and not tested(start, end) or got is not None and got[0] is None:
+                        unread(start)
+                    continue
+                module, end = TS_PROCESS_GLOBALS[got[0]], got[1]
+            got = member(end)
+            while got is not None and got[0] == "default":
+                end, got = got[1], member(got[1])
+            if got is None:
+                if not tested(start, end):
+                    unread(start)
+            elif got[0] is None:
+                unread(start)
+            elif got[0] in TS_PROCESS_CALLS[module]:
+                use(start, got[1], TS_PROCESS_CALLS[module][got[0]], False)
+    # An import of a process module that the names above do not read, its specifier as the code gives it (an
+    # escape decoded, or not sure: require('child_pro\x63ess')), is a site; a require of one that calls a member
+    # of it where it requires it (`require("node:child_process").execSync(...)`) is that call, read as one.
+    for m in ts_imports(bare):
+        spec = ts_specifier(text, bare, m.end())
+        if (spec is None or re.fullmatch(r"(?:node:)?(?:child_process|bun|process)", spec)) \
+                and not any(a <= m.start() < b for a, b in spans):
+            paren = bare.find("(", m.start(), m.end())
+            close = ts_close(bare, paren) if spec is not None and bare.startswith("require", m.start()) \
+                and paren >= 0 and len(ts_args(bare, paren)) == 1 else None
+            got = member(close + 1) if close is not None else None
+            calls_of = TS_PROCESS_CALLS[spec.removeprefix("node:")] if got else {}
+            if got and got[0] in calls_of:
+                use(m.start(), got[1], calls_of[got[0]], False)
+            else:
+                unread(m.start())
+
+    def shell(body, at, cwd):
+        read_shell(body, line(at), found, cwd)
 
     def element(a, b):
         value = ts_literal(text, a, b)
@@ -13414,52 +16951,309 @@ def ts_process_sites(text, bare):
     def array(at):
         return [element(a, b) for a, b in ts_args(bare, at)]
 
-    for at, what in sorted(calls):
+    def whole(a, b, opener):
+        """Whether BARE[a:b], an item ts_args gives, is one literal that OPENER opens and nothing more: not
+        `[...].concat(x)`, `{...}.cmd`, `[...] as T` or any other expression that starts with one."""
+        return bare[a:a + 1] == opener and ts_close(bare, a) == b - 1
+
+    def props(at):
+        """[(key, the span of its value, or None)] of each property of the object literal at AT, when the reader
+        reads each (a name alone, with its value, or a method's; no spread, computed or quoted key, getter or
+        setter); or None."""
+        out = []
+        for a, b in ts_args(bare, at):
+            p = re.fullmatch(r"([A-Za-z_$][\w$]*)(?:\s*:\s*([\s\S]+)|\s*\([\s\S]*)?", bare[a:b])
+            if not p:
+                return None
+            out.append((p[1], (a + p.start(2), b) if p[2] else None))
+        return out
+
+    def cmd(at):
+        """The span of the value of the cmd property of the object literal at AT, when the reader reads each of
+        its properties (props) and one alone is cmd, with its value; or None."""
+        got = props(at)
+        if got is None or any(key == "cmd" and span is None for key, span in got):
+            return None
+        values = [span for key, span in got if key == "cmd"]
+        return values[0] if len(values) == 1 else None
+
+    def no_options(a, b):
+        """Whether BARE[a:b], an argument of a call, is an array literal or a function (a callback): no options."""
+        return whole(a, b, "[") or re.match(r"(?:async\s+)?(?:function\b|\([^()]*\)\s*(?::[^=]*)?=>|[A-Za-z_$][\w$]*\s*=>)",
+                                            bare[a:b]) is not None
+
+    def where(spans):
+        """The working directory that the arguments at SPANS, any of which may be a call's options, give its
+        command: None when none gives one, the literal path one gives, or False when one may give one the reader
+        does not read (an object whose properties it does not read, a cwd that is no literal, or a value that is
+        no array, object or function literal)."""
+        cwd = None
+        for a, b in spans:
+            if no_options(a, b):
+                continue
+            got = props(a) if whole(a, b, "{") else None
+            if got is None:
+                return False
+            for key, span in got:
+                if key == "cwd":
+                    value = ts_literal(text, *span) if span else None
+                    if not value or value[1]:
+                        return False
+                    cwd = value[0]
+        return cwd
+
+    def shelled(spans):
+        """The shell that the arguments at SPANS, any of which may be a child_process call's options, give it to
+        run its command in (Node joins the command and its arguments with spaces and runs that text with `<shell>
+        -c`): None when none gives one (no `shell`, or `shell: false`, null, 0 or "", values no binding can
+        change), "sh" for `shell: true` (/bin/sh), the basename of a literal program (a bare name, or an absolute
+        path), or False when one may give one the reader does not read (an object whose properties it does not
+        read, a shell that is no literal or is a relative path, a file of the tree, a name such as `undefined`,
+        which a local binding may give any value, or a value that is no array, object or function literal)."""
+        got = None
+        for a, b in spans:
+            if no_options(a, b):
+                continue
+            keys = props(a) if whole(a, b, "{") else None
+            if keys is None:
+                return False
+            for key, span in keys:
+                if key != "shell":
+                    continue
+                if span is None:
+                    return False
+                word, value = bare[span[0]:span[1]].strip(), ts_literal(text, *span)
+                if word in ("false", "null", "0"):
+                    got = None
+                elif word == "true":
+                    got = "sh"
+                elif value and not value[1] and (value[0].startswith("/") or "/" not in value[0]):
+                    got = os.path.basename(value[0]) or None
+                else:
+                    return False
+        return got
+
+    def exec_path(spans):
+        """The program that the arguments at SPANS, any of which may be fork's options, give it to run its module
+        with (Node runs `<execPath> <module> <args>`): None when none gives one (no `execPath`, or null or "",
+        values no binding can change), the literal word one gives, or False when one may give one the reader
+        does not read (an object whose properties it does not read, an execPath that is no literal, a name such
+        as `undefined`, which a local binding may give any value, or a value that is no array, object or function
+        literal): a command word given only when it runs."""
+        got = None
+        for a, b in spans:
+            if no_options(a, b):
+                continue
+            keys = props(a) if whole(a, b, "{") else None
+            if keys is None:
+                return False
+            for key, span in keys:
+                if key != "execPath":
+                    continue
+                if span is None:
+                    return False
+                word, value = bare[span[0]:span[1]].strip(), ts_literal(text, *span)
+                if word == "null" or value == ("", False):
+                    got = None
+                elif value and not value[1]:
+                    got = value[0]
+                else:
+                    return False
+        return got
+
+    def chained(at):
+        """The working directory that the methods called on a Bun shell template from AT give it (`.cwd(dir)`), as
+        where() gives one."""
+        cwd = None
+        while True:
+            got = member(at)
+            if got is None:
+                return cwd
+            name, at = got
+            if name is None:
+                return False
+            j = skip(at, 1)
+            if bare[j:j + 1] == "(":
+                close = ts_close(bare, j)
+                if close is None:
+                    return False
+                if name == "cwd":
+                    args = ts_args(bare, j)
+                    value = ts_literal(text, *args[0]) if len(args) == 1 else None
+                    if not value or value[1]:
+                        return False
+                    cwd = value[0]
+                at = close + 1
+
+    def declared(start, close):
+        """Whether the name at START, its parameters closed at CLOSE, declares a method or a function and calls
+        nothing: it stands where a declaration's name does (after `{`, `}`, `;`, `,`, `*`, the text's start or a
+        word of TS_DECLARATION_WORDS), and its body's `{`, or the `:` of its return type, follows the parameters
+        on their line. A `{` on a later line may start a block after a call (`f(x)` then `{ ... }`): a call."""
+        j = close + 1
+        while j < len(bare) and bare[j] in " \t":
+            j += 1
+        if bare[j:j + 1] not in ("{", ":"):
+            return False
+        k = skip(start - 1, -1)
+        word = re.search(r"[\w$]+$", bare[max(0, k - 15):k + 1]) if k >= 0 else None
+        return k < 0 or bare[k] in "{};,*" or (word is not None and word[0] in TS_DECLARATION_WORDS)
+
+    for at, what, start, name in sorted(calls):
         if what == "template":
-            value = ts_literal(text, at, ts_quote_end(text, at) + 1) if text[at:at + 1] == "`" else None
+            end = ts_quote_end(text, at)
+            value = ts_literal(text, at, end + 1, cooked=False)
             if value:
-                shell(value[0], at)
+                shell(value[0], at, chained(end + 1))
             continue
-        args = ts_args(bare, at) if bare[at:at + 1] == "(" else []
+        args = ts_args(bare, at)
         if not args:
             continue
+        close = ts_close(bare, at)
+        if name and close is not None and declared(start, close):
+            continue
         a, b = args[0]
-        words = None
+        words, cwd, sh = None, where(args[1:]) if what != "execve" else None, None
         if what == "argv":
-            cmd = re.search(r"(?<![\w$.])cmd\s*:\s*\[", bare[a:b]) if bare[a] == "{" else None
-            a = a + cmd.end() - 1 if cmd else a
-            words = array(a) if bare[a] == "[" else None
+            value = cmd(a) if whole(a, b, "{") else (a, b)
+            words = array(value[0]) if value and whole(*value, "[") else None
+            if whole(a, b, "{"):
+                cwd = where([(a, b)] + args[1:])
         elif what == "command":
-            value = ts_literal(text, a, b)
+            # exec and execSync run their command line with `<shell> -c`: /bin/sh, or the shell their options give
+            # (shelled), read as the file kind reads it below; a site when the reader does not read the options.
+            value, sh = ts_literal(text, a, b), shelled(args[1:])
             if value:
-                shell(value[0], a)
+                before = len(found["sites"])
+                read_shell(value[0], line(a), found, cwd, {None: "sh", False: "sh", "dash": "sh"}.get(sh, sh))
+                if sh is False and len(found["sites"]) == before:
+                    found["sites"].append((line(a), "a process call whose options the reader does not read, which may "
+                                                    "run its command in a shell"))
                 continue
+        elif what == "execve":
+            # The argument array is the program's whole argv: its first element is argv[0], no argument, unless it
+            # spreads more than one; an array given as no literal is arguments given only when it runs.
+            more = args[1] if len(args) > 1 else None
+            listed = more is not None and whole(*more, "[")
+            rest = [] if more is None else array(more[0]) if listed else [("$X", True, more[0])]
+            if listed and rest and not bare.startswith("...", rest[0][2]):
+                rest = rest[1:]
+            words = [element(a, b)] + rest
         else:
-            more = args[1][0] if len(args) > 1 else None
-            rest = [] if more is None or bare[more] == "{" else array(more) if bare[more] == "[" else [("$X", True, more)]
-            words = ([("node", False, a)] if what == "module" else []) + [element(a, b)] + rest
+            # A second argument that is an object literal is the options; one that is no literal of either kind is
+            # arguments given only when it runs.
+            more = args[1] if len(args) > 1 else None
+            rest = [] if more is None or whole(*more, "{") else array(more[0]) if whole(*more, "[") \
+                else [("$X", True, more[0])]
+            # fork runs its module with the program its options' execPath gives, else node; one the reader does not
+            # read is a command word given only when it runs.
+            program = exec_path(args[1:]) if what == "module" else None
+            words = ([("$X", True, a) if program is False else (program or "node", False, a)] if what == "module"
+                     else []) + [element(a, b)] + rest
+            # A child_process call whose options give `shell` runs its words, joined with spaces, as that shell's
+            # text: read as such when each word is a literal (any shell but sh, dash or bash, one opaque site); a
+            # site when a word is given only when it runs, or when the reader does not read the options and the
+            # call is no site of another kind.
+            sh = shelled(args[1:]) if what == "file" else None
+            if sh:
+                if any(e for _, e, _ in words):
+                    found["sites"].append((line(a), "a process call of a command given only when it runs"))
+                else:
+                    read_shell(" ".join(w for w, _, _ in words), line(a), found, cwd,
+                               {"dash": "sh", "bash": "bash"}.get(sh, sh))
+                continue
+        before = len(found["sites"])
         if words is None:
-            sites.append((line(a), "a process call of a command given only when it runs"))
+            found["sites"].append((line(a), "a process call of a command given only when it runs"))
         else:
-            command([(w, e) for w, e, _ in words], [line(x) for _, _, x in words])
-    return sites, runs
+            read_command([(w, e) for w, e, _ in words], [line(x) for _, _, x in words], False, found, cwd)
+        if sh is False and len(found["sites"]) == before:
+            found["sites"].append((line(a), "a process call whose options the reader does not read, which may run its "
+                                            "command in a shell"))
+    return found
+
+
+def ts_inline(code, line, found):
+    """Read the JavaScript CODE a runner is given inline, at LINE, into FOUND (read_command's): its process
+    calls (ts_process_sites), what they read, each import or require of a computed path, and each module it
+    imports (its specifier as the code gives it, ts_specifier), which ts_surface resolves."""
+    bare = ts_blank(code)
+    got = ts_process_sites(code, bare)
+    found["sites"].extend((line + at - 1, kind) for at, kind in got["sites"])
+    found["sites"].extend((line + bare.count("\n", 0, m.start()), "a dynamic import or require of a computed path")
+                          for m in TS_DYNAMIC.finditer(bare))
+    found["runs"].extend(got["runs"])
+    found.setdefault("ran", []).extend(got.get("ran", []))
+    found.setdefault("scripts", []).extend(got.get("scripts", []))
+    found.setdefault("reads", []).extend(got.get("reads", []))
+    found.setdefault("unplaced", []).extend((line + at - 1, name, words) for at, name, words in got.get("unplaced", []))
+    found["imports"].extend((line + at - 1, spec) for at, spec in got["imports"])
+    found["opaque"].extend((line + a - 1, line + b - 1, kind, text, cwd) for a, b, kind, text, cwd in got["opaque"])
+    for m in ts_imports(bare):
+        found["imports"].append((line + bare.count("\n", 0, m.end()), ts_specifier(code, bare, m.end())))
+
+
+def ts_interpreter(text):
+    """The basename of the program the shebang of TEXT names, past env, its options and its NAME=value words (env
+    itself when nothing is left, as when an option takes a value), or None when TEXT has no shebang."""
+    m = re.match(r"#![ \t]*(\S+)([^\n]*)", text)
+    if m is None:
+        return None
+    words = [m[1]] + m[2].split()
+    if os.path.basename(words[0]) == "env":
+        words = [w for w in words[1:] if not w.startswith("-") and "=" not in w] or words
+    return os.path.basename(words[0])
 
 
 def ts_is_shell(path, text):
     """Whether PATH, its text TEXT, is a shell script: by its name, or by a shebang that names a shell."""
-    return path.endswith((".sh", ".bash")) or re.match(r"#![^\n]*\b(ba|z|da)?sh\b", text) is not None
+    return path.endswith((".sh", ".bash")) or ts_interpreter(text) in ("bash", "sh", "zsh", "dash")
+
+
+def ts_shell_dialect(text):
+    """The grammar read_shell reads shell script TEXT by: "sh" when its shebang names bash, sh or dash, or it has
+    none, since a caller may run it with bash or with sh and sh's reading holds each command bash's does (a `[[`
+    is a word, so a `&&` in it ends a command; `((` and $'...' are opaque); else the name of the other shell its
+    shebang names (zsh, ksh), whose text is opaque."""
+    name = ts_interpreter(text) or "sh"
+    return "sh" if name in ("bash", "sh", "dash") else name
+
+
+def ts_run_reader(how, text):
+    """How the walk reads a file that a command runs as HOW (a language of TS_RUN_LANGUAGES, or "exec": by its
+    path), TEXT its start: "shell:" and the grammar read_shell reads it by, "js", or, for a language the reader
+    does not read, the kind of the one opaque site that is the whole file. A file run by its path runs as its
+    shebang names; with none, the kernel runs a program file (a NUL among its first bytes), and bash and sh read
+    any other as shell text when the kernel refuses it."""
+    if how == "exec":
+        name = ts_interpreter(text)
+        if name is None:
+            return "a program file, which the reader does not read" if "\0" in text[:512] else "shell:sh"
+        how = TS_RUN_LANGUAGES.get(name, "python" if re.fullmatch(r"python[\d.]*", name) else name)
+    if how in ("sh", "zsh", "ksh", "mksh", "fish", "csh", "tcsh", "yash"):
+        return "shell:" + how
+    if how == "js":
+        return "js"
+    return f"a file that {how} runs, whose text the reader does not read"
 
 
 def ts_named(tree, text, dirs):
-    """The files of TREE that a word of TEXT (TS_SCRIPT_WORD) names, relative to one of DIRS."""
+    """The files of TREE that a word of TEXT (TS_SCRIPT_WORD) names, relative to one of DIRS (ts_files)."""
+    return ts_files(tree, TS_SCRIPT_WORD.findall(text), dirs)
+
+
+def ts_files(tree, names, dirs, kernel=False):
+    """The files of TREE that each of NAMES, a path relative to one of DIRS, may name (ts_run_paths), spaces and
+    all: none that leaves the tree or lies in node_modules or .git. KERNEL: only the one the kernel finds, which
+    a program that opens the path as data reads (cat, fs.readFile)."""
     out = []
-    for word in dict.fromkeys(TS_SCRIPT_WORD.findall(text)):
+    for word in dict.fromkeys(names):
         for d in dirs:
-            p = os.path.normpath(os.path.join(d, word))
-            parts = p.split("/")
-            if not (os.path.isabs(p) or parts[0] == ".." or "node_modules" in parts or ".git" in parts) \
-                    and os.path.isfile(os.path.join(tree, p)):
-                out.append(p)
+            for p in ts_run_paths(tree, os.path.join(d, word))[-1 if kernel else 0:]:
+                parts = p.split("/")
+                if not (os.path.isabs(p) or parts[0] == ".." or "node_modules" in parts or ".git" in parts) \
+                        and os.path.isfile(os.path.join(tree, p)):
+                    out.append(p)
     return list(dict.fromkeys(out))
 
 
@@ -13474,44 +17268,275 @@ def ts_yaml(tree, path):
         return None, f"yq could not read it: {e}"
 
 
+def ts_expressions(value):
+    """The text inside each ${{ ... }} of VALUE (a value yq gives: its keys and values, nested)."""
+    if isinstance(value, dict):
+        return [t for k, v in value.items() for t in ts_expressions(k) + ts_expressions(v)]
+    if isinstance(value, list):
+        return [t for v in value for t in ts_expressions(v)]
+    return re.findall(r"\$\{\{(.*?)\}\}", value, re.S) if isinstance(value, str) else []
+
+
+def ts_refs(texts, context):
+    """The ids of CONTEXT (steps or needs) that the expressions TEXTS read, lowercased: Actions reads a context's
+    name and its ids without regard to case (`STEPS.Pick`): {id}, or None when one names CONTEXT other than by a
+    literal id (toJSON(steps), steps[format(...)]). Each read counts, an output's and the outcome, conclusion or
+    result of a step or a job alike: that word too is what the step ran gives (its exit status), and it may choose
+    a directory or a command as well as an output does."""
+    ids = set()
+    for text in texts:
+        for m in re.finditer(r"(?<![\w.-])" + context + r"(?![\w-])", text, re.I):
+            n = re.match(r"\s*(?:\.\s*([A-Za-z_][\w-]*)|\[\s*'([^']*)'\s*\])", text[m.end():])
+            if n is None:
+                return None
+            ids.add((n[1] or n[2]).lower())
+    return ids
+
+
+# The keys of a step and of a job that choose whether it runs, or name it, and steer nothing it runs.
+TS_STEP_UNSTEERED = frozenset(("if", "name", "id", "continue-on-error", "timeout-minutes"))
+TS_JOB_UNSTEERED = frozenset(("if", "name", "needs", "steps", "outputs", "continue-on-error", "timeout-minutes",
+                              "concurrency", "permissions"))
+
+
 def ts_steps(data):
-    """The steps of a workflow or an action (DATA, as yq gives it), in order: {run, shell, wd, uses}, a job
-    that calls a workflow as {uses}, and each script a node action runs (pre, main, post) as {script}.
-    Their shell and working directory are the step's, else its job's or its workflow's defaults, else
-    bash (pwsh on a Windows runner) and the root, as Actions gives them."""
+    """The steps of a workflow or an action (DATA, as yq gives it), in order: {run, shell, wd, uses, job, step,
+    env, context, feeds}, a job that calls a workflow as {uses, job, step "uses", feeds}, a job's outputs as {job,
+    step "outputs", context, feeds}, and each script a node action runs (pre, main, post) as {script}. Their shell
+    and working directory are the step's, else its job's or its workflow's defaults, else bash (pwsh on a Windows
+    runner) and the root, as Actions gives them; job is the key of its job ("" in an action), step its index among
+    the job's steps, env the names the workflow's, the job's and the step's env set, context what steers what the
+    step runs: the step itself, and its workflow's env, defaults and triggers (`on`, which holds a called workflow's
+    inputs) and its job's env, defaults, runner and matrix, or its action's inputs; and feeds [(job, step)], the
+    steps and job outputs of this file whose outputs it reads: each earlier step of its job that a steps.<id> of
+    its expressions names (each earlier one when an id is no literal or names none), and for a needs.<id> of its
+    own or its job's expressions, that needed job's outputs and the workflow it calls (each needed job's, when an
+    id is no literal); what chooses only whether it runs (TS_STEP_UNSTEERED, TS_JOB_UNSTEERED) reads none."""
     def run_defaults(body):
         run = (body.get("defaults") or {}).get("run") if isinstance(body.get("defaults"), dict) else None
         return run if isinstance(run, dict) else {}
 
-    def step(s, defaults, shell):
+    def names(body):
+        return [str(k) for k in body.get("env")] if isinstance(body.get("env"), dict) else []
+
+    def step(s, defaults, shell, job, k, env, context, feeds):
         return {"run": s.get("run"), "uses": s.get("uses"), "shell": str(s.get("shell") or defaults.get("shell") or shell),
-                "wd": str(s.get("working-directory") or defaults.get("working-directory") or ".")}
+                "wd": str(s.get("working-directory") or defaults.get("working-directory") or "."), "job": str(job),
+                "step": k, "env": env + names(s), "context": {**context, "step": s}, "feeds": feeds}
+
+    def earlier(steps, k, texts):
+        """The steps before K among STEPS [(index, step)] whose outputs TEXTS read by steps.<id>."""
+        ids, before = ts_refs(texts, "steps"), [(j, s) for j, s in steps if j < k]
+        if ids is None or any(not any(str(s.get("id", "")).lower() == i for _, s in before) for i in ids):
+            return [j for j, _ in before] if ids is None or ids else []
+        return [j for j, s in before if str(s.get("id", "")).lower() in ids]
 
     out = []
     if not isinstance(data, dict):
         return out
     jobs = data.get("jobs") if isinstance(data.get("jobs"), dict) else {}
-    for job in jobs.values():
+    workflow = {k: data.get(k) for k in ("env", "defaults", "on")}
+    listed = {str(key): [(k, s) for k, s in enumerate(job.get("steps") or []) if isinstance(s, dict)]
+              for key, job in jobs.items() if isinstance(job, dict)}
+
+    def steering(body, unsteered):
+        """The expressions of BODY (a step's or a job's) outside the keys UNSTEERED."""
+        return ts_expressions({x: v for x, v in body.items() if x not in unsteered})
+
+    def produced(key):
+        """What job KEY gives a job that reads its outputs: its outputs and the workflow it calls."""
+        job = jobs.get(key)
+        return [(str(key), x) for x in ("outputs", "uses") if isinstance(job, dict) and job.get(x)]
+
+    for key, job in jobs.items():
         if isinstance(job, dict):
-            out += [{"uses": job["uses"]}] if isinstance(job.get("uses"), str) else []
+            needs = job.get("needs") if isinstance(job.get("needs"), list) else [job["needs"]] if isinstance(job.get("needs"), str) else []
+            needs = [str(n) for n in needs]
+            level = steering(job, TS_JOB_UNSTEERED)
+
+            def needed(texts):
+                ids = ts_refs(texts + level, "needs")
+                return [f for n in needs if ids is None or n.lower() in ids or ids - {x.lower() for x in needs}
+                        for f in produced(n)]
+
+            if isinstance(job.get("uses"), str):
+                out.append({"uses": job["uses"], "job": str(key), "step": "uses", "feeds": needed([])})
+            if job.get("outputs"):
+                texts = ts_expressions(job["outputs"])
+                out.append({"job": str(key), "step": "outputs", "context": {"outputs": job["outputs"]},
+                            "feeds": [(str(key), j) for j in earlier(listed[str(key)], len(job.get("steps") or []), texts)]
+                            + needed(texts)})
             defaults = {**run_defaults(data), **run_defaults(job)}
             shell = "pwsh" if "windows" in str(job.get("runs-on", "")).lower() else "bash"
-            out += [step(s, defaults, shell) for s in job.get("steps") or [] if isinstance(s, dict)]
+            context = {"workflow": workflow, "job": {k: job.get(k) for k in ("env", "defaults", "runs-on", "strategy")}}
+            for k, s in listed[str(key)]:
+                texts = steering(s, TS_STEP_UNSTEERED)
+                feeds = [(str(key), j) for j in earlier(listed[str(key)], k, texts)] + needed(texts)
+                out.append(step(s, defaults, shell, key, k, names(data) + names(job), context, feeds))
     runs = data.get("runs") if isinstance(data.get("runs"), dict) else {}
-    out += [step(s, {}, "bash") for s in runs.get("steps") or [] if isinstance(s, dict)]
+    steps = [(k, s) for k, s in enumerate(runs.get("steps") or []) if isinstance(s, dict)]
+    out += [step(s, {}, "bash", "", k, [], {"inputs": data.get("inputs")},
+                 [("", j) for j in earlier(steps, k, steering(s, TS_STEP_UNSTEERED))]) for k, s in steps]
     out += [{"script": runs[k]} for k in ("pre", "main", "post") if isinstance(runs.get(k), str)]
     return out
+
+
+def ts_bunfig_unread(data):
+    """The first key of the bunfig.toml DATA (as tomllib reads it) outside TS_BUNFIG_KEYS, or whose value has
+    another shape (a preload that is no string or list of strings, a loader outside TS_BUNFIG_LOADERS, a [run]
+    shell other than bun or system), as a dotted name; or None."""
+    for table, keys in (("", data), ("test", data.get("test")), ("run", data.get("run"))):
+        if keys is None:
+            continue
+        if not isinstance(keys, dict):
+            return table
+        for k, v in keys.items():
+            name = f"{table}.{k}" if table else k
+            if k not in TS_BUNFIG_KEYS[table] \
+                    or k == "preload" and not (isinstance(v, str) or isinstance(v, list) and all(isinstance(x, str) for x in v)) \
+                    or not table and k in ("install", "loader") and not isinstance(v, dict) \
+                    or not table and k == "loader" and not all(isinstance(x, str) and x in TS_BUNFIG_LOADERS for x in v.values()) \
+                    or table == "run" and k == "shell" and v not in ("bun", "system"):
+                return name
+    return None
+
+
+def ts_bunfig_preloads(data):
+    """The modules the bunfig.toml DATA preloads: its own preload, its [test]'s and its [run]'s."""
+    out = []
+    for keys in (data, data.get("test"), data.get("run")):
+        value = keys.get("preload") if isinstance(keys, dict) else None
+        out += [value] if isinstance(value, str) else value if isinstance(value, list) else []
+    return out
+
+
+def ts_run_paths(tree, path):
+    """The files PATH (relative to TREE) may name when a command runs or reads it: as its letters name it (Node
+    and Deno resolve a script's path so, `..` taken out first) and as the kernel finds it (bash, bun, a file run
+    by its path: each `..` after the links before it, so with dispatch a link to tools/a/leaf,
+    `bash dispatch/../entry.sh` runs tools/a/entry.sh), each normalized, the one path when both agree. The links
+    after the last `..` stay as named, for the pin to record where they resolve. A path that leaves TREE comes
+    back starting with `..`."""
+    parts, lexical = path.split("/"), os.path.normpath(path)
+    if os.path.isabs(path) or ".." not in parts:
+        return [lexical]
+    last = len(parts) - 1 - parts[::-1].index("..")
+    head = os.path.realpath(os.path.join(tree, *parts[:last + 1]))
+    found = os.path.normpath(os.path.join(os.path.relpath(head, os.path.realpath(tree)), *parts[last + 1:]))
+    return list(dict.fromkeys([lexical, found]))
+
+
+def ts_cited(tree, review, path):
+    """The files of TREE that REVIEW, the review of a site on PATH, cites, and the citations with a line
+    (`name:12`) whose path it cannot read exactly: ([each file a citation names, from the root or from PATH's
+    directory], [path]). A backquoted span is read whole first: it cites the file its whole text names, spaces
+    and all, and, when it ends in a line (`tools with spaces/x.txt:1`), the file its text before the line names
+    too (a file `x.txt:1` beside x.txt hides neither, nor a `..` there that makes that text name two paths); a
+    path there that names no file is one it cannot read, and no word within the span cites alone. Each other
+    word cites the file it names; a word with a line is one it cannot read when it names no file, or when it
+    ends a longer name, across spaces, that names one (`tools with spaces/x.txt:1` unquoted, where
+    spaces/x.txt is a file too): a citation binds its whole path, never a suffix of it. A path whose `..` makes
+    it name two paths (ts_run_paths: as its letters name it, and as the kernel finds it past a link), one of
+    them a file of the tree, is one it cannot read, with or without a line: it cites neither, and asks for the
+    path the kernel finds (`dispatch/../dir.txt`, dispatch a link to tools/side/leaf: tools/side/dir.txt)."""
+    cited, unbound = [], []
+
+    def files(word):
+        """([each file of the tree WORD names, from the root or from PATH's directory], [WORD, with the path the
+        kernel finds, where its `..` makes it name two paths])."""
+        found, moved = [], []
+        for base in dict.fromkeys(("", os.path.dirname(path))):
+            paths = ts_run_paths(tree, os.path.join(base, word))
+            named = [p for p in paths if not (os.path.isabs(p) or p.split("/")[0] in ("..", ".")
+                                              or "node_modules" in p.split("/") or ".git" in p.split("/"))
+                     and os.path.isfile(os.path.join(tree, p))]
+            if len(paths) > 1 and named:
+                moved.append(f"{word} (which the kernel finds at {paths[-1]})")
+            else:
+                found += named
+        return list(dict.fromkeys(found)), moved
+
+    rest = review
+    for m in re.finditer(r"`([^`\n]+)`", review):
+        body, lined = m.group(1), re.fullmatch(r"(.+?):\d[\d\s,:-]*", m.group(1))
+        found, moved = files(body)
+        if lined:
+            # The text before the line, whether or not the whole span names a file too.
+            before, beside = files(lined[1])
+            found, moved = found + before, moved + beside
+            if not (found or moved) and re.search(r"/|\.\w+$", lined[1]):
+                moved = [lined[1]]
+        if not (found or moved):
+            continue
+        cited += found
+        unbound += moved
+        rest = rest[:m.start()] + " " * (m.end() - m.start()) + rest[m.end():]
+    for m in re.finditer(r"[\w.@+~/-]+", rest):
+        word, lined, longer, k = m.group(0).rstrip("."), re.match(r":\d", rest[m.end():]), None, m.start()
+        while lined and longer is None:
+            j = re.search(r"[\w.@+~/-]+[ \t]+\Z", rest[:k])
+            if j is None:
+                break
+            k = j.start()
+            if any(files(rest[k:m.start()] + word)):
+                longer = rest[k:m.start()] + word
+        found, moved = ([], []) if longer else files(word)
+        cited += found
+        unbound += moved
+        if longer or not (found or moved) and lined and re.search(r"/|\.\w+$", word):
+            unbound.append(longer or word)
+    return list(dict.fromkeys(cited)), list(dict.fromkeys(unbound))
 
 
 def ts_surface(tree, reviewed=()):
     """TREE's CI surface as TS_DRIFT_PIN records it, found by walks that leave node_modules and .git out:
     ({path: (what of it is pinned, its sha256, or None when it cannot be read)}, [why] for each workflow
-    or action it cannot read, [site]), relative to TREE. A site (path, line, kind, text, sha256 of the
-    text, and reaches and review from the REVIEWED pin entry with its path and text, reaches None when
-    there is none) is a place on the followed surface that runs or imports what it knows only when it
-    runs, or imports what it cannot find; the files a reviewed one reaches are pinned whole. The tree's
-    own copy of the pin is no part of it."""
-    entries, why, sites, todo, followed = {}, [], [], [], set()
+    or action it cannot read, [site]), relative to TREE. A site is a place on the followed surface that runs or
+    imports what it knows only when it runs, imports what it cannot find, runs a program that may run what its
+    words give (ts_program_why), reads a word that may name a file of the tree in a working directory given only
+    when it runs, or is text that the reader does not read whole (shell text the gate, shell_gate, does not; a
+    file run in a language the reader does not read, ts_run_reader; a package manager's config; a step that sets
+    a variable of SHELL_STATE_NAMES for the action it uses); the files a reviewed one reaches are pinned whole.
+    The tree's own copy of the pin is no part of it. A site: path, line, kind, text (its line; for an opaque
+    site, the whole text, and end, its last line), sha256 (of its text; of an opaque site, of its whole text with
+    its path and context, so that a change to either is a new site), and reaches, review and read (the source that
+    review read) from the REVIEWED pin entry with its path and sha256, reaches None when there is none; cites and
+    unbound, the files of the tree its review cites and the words it cites with a line that name none
+    (ts_cited); source, the digest a review of it binds to: its sha256 with the whole bytes of each file its
+    review depends on (and where a link resolves) and the context of each step (ts_steps') that gives it values:
+    when a value can steer what the site runs (which it cannot for an import it cannot resolve), its own file,
+    each file, reviewed site and workflow or action step that names, reads, runs, uses, imports, preloads or
+    reaches that file (each gives it argv, env, inputs or values), theirs in turn up to the workflows; each step
+    and job output whose outputs one of those steps reads (ts_steps' feeds), theirs in turn, and each file those
+    read, run, use, import or reach, below each file the walk reads as code; each file its own file, each file
+    and step above it and its own step read as data (read_data); and the modules each of those files imports,
+    with each package.json whose fields chose one (ts_resolve's consulted, in their keys' order), through the
+    helpers it follows; else its own file alone; and each file its reaches name and each file it cites. So a
+    change to any of them makes the review read another form of its source;
+    and confirm, that digest without its reaches and cites, which the entry of a site no one has reviewed records
+    (read), and which a person who reads a site again sets its source to, whatever reaches they then write. A
+    site is reviewed when it has reaches, read is source or confirm, and its review cites no word that names no
+    file; the pin then records source."""
+    entries, why, sites, todo, followed, imported = {}, [], [], [], set(), {}
+    # Who gives each file its argv, env, inputs or values: {path: {the file, or the workflow or action step (path,
+    # job, index), that names, runs, uses, imports or preloads it}}, the digest of each such step's context, and
+    # the other way: {that file or step: {each file it gives so}}; each step of a workflow or action, by its file;
+    # the workflows and actions each step (or job that calls a workflow) uses; the steps and outputs (ts_steps'
+    # feeds, and a step that writes GITHUB_ENV or GITHUB_PATH for each later step of its job) whose outputs each
+    # step, or each job that calls a workflow (by the caller's file), reads; how each file is run, by the readers it
+    # is run in (ts_run_reader), and the readers the walk has read it in; each step's own text, by its node.
+    callers, contexts, called, own, used, fed, runs_as, handled, bodies = {}, {}, {}, {}, {}, {}, {}, {}, {}
+    # The directories each file the walk reads as code runs in beyond the tree's root (a step's working-directory,
+    # a package script's package, the directory a caller runs it in, below its own: placed); what the walk read in
+    # each such file, for a directory found after it read the file; the files each file or step reads as data
+    # (read_data), a package script's by (its package.json, its name), since no shell value passes from one script
+    # to another; the package scripts that name, run, read, import or reach each file (VIA: {path: {(package.json,
+    # name)}}); the script the walk reads now; and the tree's files, once a word read in a working directory given
+    # only when it runs needs them.
+    cwds, texts, reads_of, via, scripting, everywhere = {}, {}, {}, {}, [None], []
+    # The package scripts that bun runs by their names (run_scripts): {(package.json, name): {each step, file or
+    # package script that runs it}}, and the other way, {that step, file or script: {(package.json, name)}}.
+    sruns, sran = {}, {}
     workspaces = ts_workspaces(tree)
 
     def walk(top):
@@ -13519,27 +17544,215 @@ def ts_surface(tree, reviewed=()):
             dirs[:] = sorted(x for x in dirs if x not in ("node_modules", ".git"))
             yield from (os.path.relpath(os.path.join(dp, f), tree) for f in sorted(files))
 
-    def whole(path, what, follow):
+    raws = {}
+
+    def raw(path):
+        """PATH's whole bytes as the pin holds a whole file: (their sha256, or with where it resolves to when it is
+        a link or lies below one; where that is, or None; why it cannot be read, or None)."""
+        if path not in raws:
+            full = os.path.join(tree, path)
+            try:
+                digest = hashlib.sha256(open(full, "rb").read()).hexdigest()
+            except OSError as e:
+                raws[path] = (None, None, e.strerror or e)
+            else:
+                # A link, or a file below one, is pinned with what it resolves to: a launcher that finds its own
+                # place runs the files beside that place, so a link moved to bytes like the old ones is a change.
+                to = os.path.relpath(os.path.realpath(full), os.path.realpath(tree))
+                raws[path] = (digest, None, None) if to == os.path.normpath(path) else \
+                    (sha256_json({"sha256": digest, "resolves to": to}), to, None)
+        return raws[path]
+
+    def whole(path, what, follow, by=None):
         if path == TS_DRIFT_PIN_PATH:
             return
+        if by is not None and by != path:
+            callers.setdefault(path, set()).add(by)
+            called.setdefault(by, set()).add(path)
+            if scripting[0] is not None and by == scripting[0][0]:
+                via.setdefault(path, set()).add(scripting[0])
         if path not in entries:
-            try:
-                entries[path] = (what, hashlib.sha256(open(os.path.join(tree, path), "rb").read()).hexdigest())
-            except OSError as e:
-                entries[path] = (f"{what}, which cannot be read ({e.strerror or e})", None)
+            digest, to, error = raw(path)
+            entries[path] = (f"{what}, which cannot be read ({error})", None) if error is not None else \
+                (what, digest) if to is None else (f"{what}, which resolves to {to}", digest)
         if follow and path not in followed and not ts_ours(path):
             followed.add(path)
             todo.append(path)
 
-    def site(path, lines, line, kind):
-        text = lines[line - 1].strip() if 0 < line <= len(lines) else ""
+    def site(path, lines, line, kind, text=None):
+        text = (lines[line - 1].strip() if 0 < line <= len(lines) else "") if text is None else text
         sites.append({"path": path, "line": line, "kind": kind, "text": text,
                       "sha256": hashlib.sha256(text.encode()).hexdigest()})
+
+    def somewhere(word):
+        """Whether WORD, a path relative to a directory the reader does not know, may name a file of the tree: one
+        whose path is it, or ends in it after a `/` (its `..` parts taken off its front)."""
+        if not everywhere:
+            everywhere.append(sorted(walk(".")))
+        w = os.path.normpath(word)
+        while w.startswith("../"):
+            w = w[3:]
+        if os.path.isabs(w) or w in (".", "..") or not w:
+            return False
+        return any(p == w or p.endswith("/" + w) for p in everywhere[0])
+
+    def take(path, lines, found, context, where=lambda line: line, text=None, whole_text=None):
+        """The sites of FOUND (read_command's) on PATH, each line placed by WHERE: each site, its text TEXT when
+        given, and each opaque one, with CONTEXT and its cwd (the opaque text that is the whole input is
+        WHOLE_TEXT when given: the text as it stands in PATH); and a site for each command that reads words in a
+        working directory given only when it runs (FOUND["unplaced"]), one of which may name a file of the tree
+        (somewhere), which the reader cannot pin, on a line that has no site yet."""
+        start = len(sites)
+        for line, kind in found["sites"]:
+            site(path, lines, where(line), kind, text)
+        for line, name, words in found.get("unplaced", []):
+            if where(line) not in {s["line"] for s in sites[start:]} and any(somewhere(w) for w in words):
+                site(path, lines, where(line), f"{name or 'an assignment'} in a working directory given only when it runs",
+                     text)
+        for first, last, kind, body, cwd in found["opaque"]:
+            body = whole_text if whole_text is not None and first == 1 and body is found.get("input") else body
+            digest = hashlib.sha256(json.dumps({"path": path, "context": {**context, "cwd": cwd}, "text": body},
+                                               sort_keys=True).encode()).hexdigest()
+            sites.append({"path": path, "line": where(first), "end": where(last), "kind": kind, "text": body,
+                          "sha256": digest})
+        # A step's site is given its values by that step: what its review reaches is given them by it too; a package
+        # script's site by that script (its package.json, its name: what that script reads, read_data).
+        for s in sites[start:]:
+            if context.get("route") == "step":
+                s["by"] = (path, context["job"], context["step"])
+            elif context.get("route") == "package script":
+                s["script"] = (path, context["script"])
+
+    def inline(path, lines, imports, dirs, by=None):
+        """Each module that the JavaScript PATH runs inline imports (IMPORTS: [(line, specifier)]), resolved from
+        each of DIRS (where it may run): pinned whole, or a site when none of them resolves it; BY (else PATH) gives
+        it its values, and imports it, as a file imports a module: the binding of a site there walks it, since what
+        the module gives the inline code may choose what the code runs."""
+        for line, spec in imports:
+            consulted = []
+            got = [ts_resolve(tree, spec, os.path.join(d, "-e"), workspaces, None, consulted)[0] if spec is not None
+                   else None for d in dirs]
+            if all(g is None for g in got):
+                site(path, lines, line, "an import it cannot resolve")
+            for p in dict.fromkeys(p for g in got for p in g or []):
+                if "node_modules" not in p.split("/"):
+                    imported.setdefault(by or path, set()).add(p)
+                    whole(p, f"whole file, which {path} imports", ts_helper(p), by or path)
+            consult(by or path, consulted)
+
+    def ran(found, dirs, what, by, places=None):
+        """Each file that FOUND (read_command's) runs, by the exact path its word gives (spaces and all), from each
+        of DIRS, each file that path may name (ts_run_paths): pinned whole as WHAT, BY giving it its values, and
+        read in the language it is run in (ts_run_reader), wherever it is, save JavaScript outside CI's helpers (a
+        product file, pinned whole). One found from a directory of PLACES (else of DIRS), where the caller runs,
+        runs in it, below the directory the command gives (placed). And each package script bun runs by its name
+        (run_scripts)."""
+        for p, how, where in found.get("ran", []):
+            for d in dirs:
+                for q in ts_run_paths(tree, os.path.join(d, p)):
+                    parts, full = q.split("/"), os.path.join(tree, q)
+                    if os.path.isabs(q) or parts[0] == ".." or "node_modules" in parts or ".git" in parts \
+                            or not os.path.isfile(full):
+                        continue
+                    try:
+                        head = open(full, encoding="utf-8", errors="replace").read(512)
+                    except OSError:
+                        head = ""
+                    reader = ts_run_reader(how, head)
+                    follow = reader != "js" or ts_helper(q)
+                    whole(q, what, follow, by)
+                    if follow and not ts_ours(q) and reader not in runs_as.setdefault(q, set()):
+                        runs_as[q].add(reader)
+                        if q not in todo:
+                            todo.append(q)
+                    if follow and not ts_ours(q) and (places is None or d in places):
+                        placed(q, os.path.normpath(os.path.join(d, where)))
+        run_scripts(found, dirs, by)
+
+    def placed(path, where):
+        """PATH, a file the walk reads as code, runs in the directory WHERE too (bash and node keep the directory
+        their caller runs them in): what it names, runs, reads and imports is found from there as well (resolve),
+        at once when the walk has read it already, else when it does."""
+        if where in (".", "") or where.startswith("..") or where in cwds.setdefault(path, set()):
+            return
+        cwds[path].add(where)
+        for named, how, found, lines in texts.get(path, []):
+            resolve(path, named, how, found, lines, [where], [where])
+
+    def resolve(path, named, how, found, lines, dirs, places):
+        """What FOUND, the walk's reading of PATH (its LINES), gives from each of DIRS, PATH giving each its values:
+        each file a word of NAMED names (ts_named, pinned as what PATH HOW, "names" or "runs"), each file it runs
+        (ran, in PLACES), each file it reads as data (read_data) and each module its inline code imports."""
+        for p in ts_named(tree, named, dirs):
+            whole(p, f"whole file, which {path} {how}", ts_helper(p), path)
+        ran(found, dirs, f"whole file, which {path} runs", path, places)
+        read_data(found, dirs, f"whole file, which {path} reads", path)
+        inline(path, lines, found["imports"], dirs)
+
+    def read_data(found, dirs, what, by):
+        """Each file that FOUND (read_command's) reads as data, by the exact path its word gives (FOUND["reads"],
+        spaces and all), from each of DIRS, each file that path may name (ts_run_paths): pinned whole as WHAT, not
+        read as code (a package.json too, not by the fields a package manager reads: what reads it as data may read
+        any of them). BY reads the one the kernel finds (READS_OF: `cat dispatch/../dir.txt` reads no dir.txt at
+        the root when dispatch is a link), by the script the walk reads now when BY is its package.json (SCRIPTING),
+        and gives what it holds to what BY feeds, as a step gives its outputs: the binding of a site that reads BY's
+        outputs holds the file, as does that of a site BY holds or gives its values (ts_surface's binding, below)."""
+        for p in ts_files(tree, found.get("reads", []), dirs):
+            if p in projected:
+                projected.discard(p)
+                del entries[p]
+            whole(p, what, False, by)
+        key = scripting[0] if scripting[0] is not None and by == scripting[0][0] else by
+        for p in ts_files(tree, found.get("reads", []), dirs, kernel=True):
+            if by != p:
+                reads_of.setdefault(key, set()).add(p)
+
+    def run_scripts(found, dirs, by):
+        """Each package script that bun runs by the name FOUND gives (read_command's FOUND["scripts"]), from each of
+        DIRS: the script of that name, with its pre and post scripts, which bun runs around it, of the nearest
+        package.json at or above the directory it runs in (bun reads no other: a name that one lacks runs no
+        script), or under --filter of each package.json that has one. BY runs each (SRUNS, SRAN), by the script the
+        walk reads now when BY is its package.json (SCRIPTING): what reaches the way up of a site below that script
+        reaches BY, and what BY feeds below it reaches that script's own (ts_surface's binding, below)."""
+        runner = scripting[0] if scripting[0] is not None and by == scripting[0][0] else by
+        for name, where, which in found.get("scripts", []):
+            for d in dirs:
+                base = os.path.normpath(os.path.join(d, where))
+                if os.path.isabs(base) or base.split("/")[0] == "..":
+                    continue
+                near, at = sorted(packages) if which == "every" else [], "" if base == "." else base
+                while which != "every":
+                    p = os.path.join(at, "package.json")
+                    if os.path.isfile(os.path.join(tree, p)) or not at:
+                        near = [p] if os.path.isfile(os.path.join(tree, p)) else []
+                        break
+                    at = os.path.dirname(at)
+                for p in near:
+                    scripts = packages.get(p, {}).get("scripts")
+                    if not isinstance(scripts, dict) or not isinstance(scripts.get(name), str):
+                        continue
+                    for n in (f"pre{name}", name, f"post{name}"):
+                        if isinstance(scripts.get(n), str) and (p, n) != runner:
+                            sruns.setdefault((p, n), set()).add(runner)
+                            sran.setdefault(runner, set()).add((p, n))
+
+    consults = {}
+
+    def consult(by, found):
+        """Each package.json of FOUND (ts_resolve's CONSULTED), by the path where it lies past any link, whose
+        fields chose a module that BY imports, into CONSULTS ({BY: {package.json}}): the pin holds those fields
+        (below), and the binding of a site that walks BY's imports holds them (TS_MODULE_FIELDS), not the rest of
+        the file, which chooses no module."""
+        for p in found:
+            real = os.path.relpath(os.path.realpath(os.path.join(tree, p)), os.path.realpath(tree))
+            p = real if real in packages else p
+            if "node_modules" not in p.split("/"):
+                consults.setdefault(by, set()).add(p)
 
     for top in TS_WHOLE_DIRS:
         for path in walk(top):
             whole(path, "whole file", top == "scripts" or ts_ci_file(path))
-    packages = {}
+    packages, configs = {}, []
     for path in walk("."):
         name = os.path.basename(path)
         if name == "package.json":
@@ -13548,23 +17761,72 @@ def ts_surface(tree, reviewed=()):
                 packages[path] = pj
             elif path not in entries:
                 entries[path] = (f"cannot be read as JSON ({w or 'it is no object'})", None)
-        elif name == "bunfig.toml" and path not in entries:
+        elif name == "bunfig.toml":
             import tomllib  # not at the top of the file: see newline_violations
             try:
-                section = tomllib.loads(open(os.path.join(tree, path), encoding="utf-8").read()).get("test")
+                data = tomllib.loads(open(os.path.join(tree, path), encoding="utf-8").read())
             except (OSError, ValueError) as e:
-                entries[path] = (f"cannot be read as TOML ({e})", None)
+                entries.setdefault(path, (f"cannot be read as TOML ({e})", None))
                 continue
-            entries[path] = ("[test]" if section is not None else "no [test] section", sha256_json(section))
+            # What changes what runs: [test], [run] (its shell, and bun for node) and the modules it preloads.
+            held = {k: data[k] for k in ("preload", "run", "test") if k in data}
+            entries.setdefault(path, (", ".join(f"[{k}]" if k != "preload" else k for k in held) or "no [test] section",
+                                      sha256_json(held.get("test") if set(held) <= {"test"} else held)))
+            configs.append((path, data))
+        elif name in TS_PM_CONFIGS:
+            whole(path, "whole file", False)
+            configs.append((path, None))
+    projected = set()
     for path, pj in packages.items():
         if path not in entries:
+            projected.add(path)
             fields = {k: pj[k] for k in ("scripts", "workspaces") if k in pj}
             entries[path] = (", ".join(sorted(fields)) or "no scripts or workspaces", sha256_json(fields))
+    # A package manager's config: a bunfig.toml that holds only keys of TS_BUNFIG_KEYS pins each module it
+    # preloads; any other bunfig.toml, and each config of TS_PM_CONFIGS, is one opaque site, its whole text, for a
+    # person to name what it makes run.
+    for path, data in configs:
+        try:
+            text = open(os.path.join(tree, path), encoding="utf-8", errors="replace").read()
+        except OSError:
+            continue
+        unread = ts_bunfig_unread(data) if data is not None else None
+        if data is not None and unread is None:
+            for spec in ts_bunfig_preloads(data):
+                consulted = []
+                for p in ts_resolve(tree, spec, path, workspaces, None, consulted)[0] or []:
+                    if "node_modules" not in p.split("/"):
+                        whole(p, f"whole file, which {path} preloads", ts_helper(p), path)
+                consult(path, consulted)
+            continue
+        construct = f"its key {unread}" if data is not None else \
+            f"{os.path.basename(path)}, which may choose the shell scripts run in or a module they load"
+        sites.append({"path": path, "line": 1, "end": max(1, len(text.splitlines())),
+                      "kind": f"a package manager's config the reader does not read whole: {construct}", "text": text,
+                      "sha256": hashlib.sha256(json.dumps({"path": path, "context": {"route": "config"}, "text": text},
+                                                          sort_keys=True).encode()).hexdigest()})
+    # Each script of a package.json is shell text (bun run runs it with bash, npm with sh): read through the gate
+    # in its package's directory, and each word of it that names a file pinned whole; what it names, runs, reads
+    # and imports is that script's (SCRIPTING, VIA), and what it reads is by that script alone (read_data).
     for path, pj in packages.items():
         scripts = pj.get("scripts")
-        for script in scripts.values() if isinstance(scripts, dict) else []:
-            for p in ts_named(tree, script, [os.path.dirname(path)]) if isinstance(script, str) else []:
-                whole(p, f"whole file, which {path}'s scripts name", ts_helper(p))
+        try:
+            lines = open(os.path.join(tree, path), encoding="utf-8", errors="replace").read().splitlines()
+        except OSError:
+            lines = []
+        for name, script in scripts.items() if isinstance(scripts, dict) else []:
+            if not isinstance(script, str):
+                continue
+            key, value = json.dumps(name, ensure_ascii=False), json.dumps(script, ensure_ascii=False)
+            line = next((k + 1 for k, l in enumerate(lines) if l.strip().startswith(key + ":") and value[1:41] in l), 1)
+            found, scripting[0] = ts_shell_sites(script), (path, name)
+            take(path, lines, found, {"route": "package script", "script": name}, lambda _: line, f"{key}: {value}")
+            for p in ts_named(tree, script + "\n" + "\n".join(found["runs"]), [os.path.dirname(path)]):
+                whole(p, f"whole file, which {path}'s scripts name", ts_helper(p), path)
+            ran(found, [os.path.dirname(path)], f"whole file, which {path}'s scripts run", path)
+            read_data(found, [os.path.dirname(path)], f"whole file, which {path}'s scripts read", path)
+            inline(path, lines, [(line, spec) for _, spec in found["imports"]], [os.path.dirname(path)])
+            scripting[0] = None
     while todo:
         path = todo.pop(0)
         try:
@@ -13572,35 +17834,70 @@ def ts_surface(tree, reviewed=()):
         except OSError:
             continue
         lines = text.splitlines()
-        if path.endswith(TS_EXTENSIONS[:-1]):
+        # Each reader it is read in: its own (by its name or its shebang) and each one a command runs it in; one at
+        # a time, the file back at the head of the queue for the next.
+        natural = "js" if path.endswith(TS_EXTENSIONS[:-1]) else "ci" if ts_ci_file(path) else \
+            "shell:" + ts_shell_dialect(text) if ts_is_shell(path, text) else None
+        readers = sorted(({natural} - {None} | runs_as.get(path, set())) - handled.setdefault(path, set()))
+        if not readers:
+            continue
+        reader = readers[0]
+        handled[path].add(reader)
+        if readers[1:]:
+            todo.insert(0, path)
+        if reader == "js":
             bare = ts_blank(text)
             for m in TS_DYNAMIC.finditer(bare):
                 site(path, lines, bare.count("\n", 0, m.start()) + 1, "a dynamic import or require of a computed path")
-            for m in TS_IMPORT.finditer(bare):
-                q = m.end()
-                end = bare.find(bare[q], q + 1)
-                found, _ = ts_resolve(tree, text[q + 1:end] if end > q else "", path, workspaces)
-                if found is None:
+            for m in ts_imports(bare):
+                q, spec, consulted = m.end(), ts_specifier(text, bare, m.end()), []
+                # A require loads as CommonJS does, a directory by its package.json's main (ts_resolve); a specifier
+                # the reader does not know (an escape whose value is not sure) is one it cannot resolve.
+                got, _ = ts_resolve(tree, spec, path, workspaces, "require" if m.group(0).startswith("require") else None,
+                                    consulted) if spec is not None else (None, None)
+                if got is None:
                     site(path, lines, bare.count("\n", 0, q) + 1, "an import it cannot resolve")
-                for p in found or []:
+                for p in got or []:
                     if "node_modules" not in p.split("/"):
-                        whole(p, f"whole file, which {path} imports", ts_helper(p))
-            found, runs = ts_process_sites(text, bare)
-            for line, kind in found:
-                site(path, lines, line, kind)
-            for p in ts_named(tree, "\n".join(runs), [".", os.path.dirname(path)]):
-                whole(p, f"whole file, which {path} runs", ts_helper(p))
-        elif ts_ci_file(path):
+                        imported.setdefault(path, set()).add(p)
+                        whole(p, f"whole file, which {path} imports", ts_helper(p), path)
+                consult(path, consulted)
+            found = ts_process_sites(text, bare)
+            take(path, lines, found, {"route": "process call"})
+            # What its process calls run and read, from the tree's root, its own directory and each it runs in.
+            texts.setdefault(path, []).append(("\n".join(found["runs"]), "runs", found, lines))
+            resolve(path, "\n".join(found["runs"]), "runs", found, lines,
+                    [".", os.path.dirname(path)] + sorted(cwds.get(path, ())), ["."] + sorted(cwds.get(path, ())))
+        elif reader == "ci":
             data, w = ts_yaml(tree, path)
             if w:
                 why.append(f"{path}: {w}")
                 continue
             at = 0
             for step in ts_steps(data):
+                # The step gives what it names, runs or uses its env, argv and inputs: a review of a site there binds
+                # to the step's context (a job that calls a workflow, and a node action's script, to the whole file).
+                by = (path, step["job"], step["step"]) if "context" in step else path
+                if "context" in step:
+                    contexts[by] = sha256_json(step["context"])
+                    bodies[by] = json.dumps(step["context"].get("step"), sort_keys=True, default=str)
+                # Each step of the file (for what a step that runs or uses it runs in turn), and whose outputs it
+                # reads (for a job that calls a workflow, by its caller's file, which its callee's sites reach).
+                node = (path, step["job"], step["step"]) if "step" in step else None
+                if node is not None:
+                    own.setdefault(path, []).append(node)
+                if step.get("feeds"):
+                    fed.setdefault(by, set()).update((path, job, k) for job, k in step["feeds"])
                 if isinstance(step.get("script"), str):
+                    # Node runs a node action's pre, main and post as JavaScript whatever their names (the runner's
+                    # node handler, NodeScriptActionHandler): read so, as a file a command runs is (ran).
                     p = os.path.normpath(os.path.join(os.path.dirname(path), step["script"]))
                     if os.path.isfile(os.path.join(tree, p)):
-                        whole(p, f"whole file, which {path} runs", True)
+                        whole(p, f"whole file, which {path} runs", True, path)
+                        if not ts_ours(p) and "js" not in runs_as.setdefault(p, set()):
+                            runs_as[p].add("js")
+                            if p not in todo:
+                                todo.append(p)
                     else:
                         why.append(f"{path} runs {step['script']}, which is no file of the tree")
                 uses = step.get("uses")
@@ -13609,41 +17906,268 @@ def ts_surface(tree, reviewed=()):
                     targets = [d] if ts_ci_file(d) else [os.path.join(d, f) for f in ("action.yml", "action.yaml")]
                     targets = [p for p in targets if os.path.isfile(os.path.join(tree, p))]
                     for p in targets:
-                        whole(p, f"whole file, which {path} uses", True)
+                        whole(p, f"whole file, which {path} uses", True, by)
                     if not targets:
                         why.append(f"{path} uses {uses}, which has no action.yml or workflow in the tree")
+                    # What the step (or the job that calls a workflow) uses: those files' own steps run for it.
+                    used.setdefault(by if node is None else node, set()).update(targets)
+                state = [k for k in step.get("env", []) if SHELL_STATE_NAMES.fullmatch(k)]
+                if isinstance(uses, str) and state and "job" in step:
+                    # The action a step uses runs with the env of its step, its job and its workflow: one that sets a
+                    # variable of SHELL_STATE_NAMES makes the step one opaque site, for a person to name what it runs.
+                    line = next((k + 1 for k in range(at, len(lines)) if re.search(r"\buses:\s*['\"]?" + re.escape(uses), lines[k])),
+                                at + 1)
+                    at = line
+                    take(path, lines, {"sites": [], "opaque": [(line, line, "a step the reader does not read whole: the variable "
+                                                                f"{state[0]} that its env sets for the action it uses", f"uses: {uses}",
+                                                                None)]}, {"route": "step", "job": step["job"], "step": step["step"]})
                 run = step.get("run")
                 if not isinstance(run, str):
                     continue
                 body = [i for i, l in enumerate(run.splitlines()) if l.strip()]
-                head = next((k for k in range(at, len(lines)) if body and run.splitlines()[body[0]].strip() in lines[k]), at)
+                # From the step's run: key, so that a first line that an earlier line holds (`run: ":"`) is not placed there.
+                key = next((k for k in range(at, len(lines)) if re.search(r"\brun\s*:", lines[k])), at)
+                head = next((k for k in range(key, len(lines)) if body and run.splitlines()[body[0]].strip() in lines[k]), at)
                 at = head + 1
-                run = re.sub(r"\$\{\{\s*github\.action_path\s*\}\}|\$\{?GITHUB_ACTION_PATH\}?", os.path.dirname(path), run)
-                shown = re.sub(r"\$\{\{[^}]*\}\}", "$EXPR", run)
-                found = ts_shell_sites(shown) if step["shell"].split()[0] in ("bash", "sh") else \
-                    [(shown.count("\n", 0, m.start()) + 1, "a pwsh call of a path given only when it runs")
-                     for m in TS_PWSH_CALL.finditer(shown)]
+                shown = re.sub(r"\$\{\{\s*github\.action_path\s*\}\}|\$\{?GITHUB_ACTION_PATH\}?", os.path.dirname(path), run)
+                shown = re.sub(r"\$\{\{[^}]*\}\}", "$EXPR", shown)
+                shell = step["shell"].split()[0] if step["shell"].split() else ""
+                state = [k for k in step["env"] if SHELL_STATE_NAMES.fullmatch(k)]
+                # A step's shell text: read through the gate when bash or sh runs it, else opaque, as it is when
+                # the step's env sets a variable of SHELL_STATE_NAMES.
+                construct = None if shell in ("bash", "sh") and not state else f"the variable {state[0]} that its step's env sets" \
+                    if state else f"the grammar of {shell or 'its shell'}, which the gate does not read"
+                found = {"sites": [], "runs": [], "imports": [], "opaque": []}
+                if construct:
+                    found["opaque"].append((1, 1 + shown.rstrip("\n").count("\n"),
+                                            f"shell text the reader does not read whole: {construct} (its line 1)", shown, None))
+                else:
+                    read_shell(shown, 1, found, None, shell)
+                found["input"] = shown
                 if "${{" in step["wd"]:
-                    found.append((body[0] + 1 if body else 1, "a working directory given only when it runs"))
-                for line, kind in found:
-                    site(path, lines, head + line - (body[0] if body else 0), kind)
-                for p in ts_named(tree, run, [step["wd"]]):
-                    whole(p, f"whole file, which {path} names", ts_helper(p))
-        elif ts_is_shell(path, text):
-            for line, kind in ts_shell_sites(text):
-                site(path, lines, line, kind)
-            for p in ts_named(tree, text, [".", os.path.dirname(path)]):
-                whole(p, f"whole file, which {path} names", ts_helper(p))
+                    found["sites"].append((body[0] + 1 if body else 1, "a working directory given only when it runs"))
+                take(path, lines, found, {"route": "step", "job": step["job"], "step": step["step"], "shell": step["shell"],
+                                          "working-directory": step["wd"]}, lambda line: head + line - (body[0] if body else 0),
+                     whole_text=run)
+                for p in ts_named(tree, shown + "\n" + "\n".join(found["runs"]), [step["wd"]]):
+                    whole(p, f"whole file, which {path} names", ts_helper(p), by)
+                inline(path, lines, [(head + line - (body[0] if body else 0), spec) for line, spec in found["imports"]],
+                       [step["wd"]], by)
+                ran(found, [step["wd"]], f"whole file, which {path} runs", by)
+                # The files its text reads as data: the step reads them, so what reads its outputs reads them too.
+                read_data(found, [step["wd"]], f"whole file, which {path} reads", by)
+        elif reader.startswith("shell:"):
+            found = {"sites": [], "runs": [], "imports": [], "opaque": [], "input": text}
+            read_shell(text, 1, found, None, reader[len("shell:"):])
+            take(path, lines, found, {"route": "shell file"})
+            # What it names, runs, reads and imports, from the tree's root, its own directory and each it runs in.
+            named = text + "\n" + "\n".join(found["runs"])
+            texts.setdefault(path, []).append((named, "names", found, lines))
+            resolve(path, named, "names", found, lines, [".", os.path.dirname(path)] + sorted(cwds.get(path, ())),
+                    ["."] + sorted(cwds.get(path, ())))
+        else:
+            # A file run in a language the reader does not read (Python; an interpreter its shebang names; a
+            # program file): one opaque site, its whole text, for a person to name what it runs.
+            sites.append({"path": path, "line": 1, "end": max(1, len(lines)), "kind": reader, "text": text,
+                          "sha256": hashlib.sha256(json.dumps({"path": path, "context": {"route": "file", "reader": reader},
+                                                              "text": text}, sort_keys=True).encode()).hexdigest()})
+    # A package.json whose fields chose a module the walk loads (consult): the pin holds those fields
+    # (TS_MODULE_FIELDS, in their keys' order: ts_fields_digest) beside its scripts and workspaces, so that a change
+    # that moves which file loads is one.
+    for path in sorted({p for found in consults.values() for p in found} & projected):
+        fields = [k for k in TS_MODULE_FIELDS + ("scripts", "workspaces") if k in packages[path]]
+        entries[path] = (", ".join(sorted(fields)) or "no scripts, workspaces or fields that choose a module",
+                         ts_fields_digest(packages[path], fields))
+
+    def chooses(p):
+        """The digest of the fields of the package.json P that choose a module (TS_MODULE_FIELDS, in their keys'
+        order); its whole bytes when it is no object."""
+        pj = packages.get(p)
+        return ts_fields_digest(pj, TS_MODULE_FIELDS) if isinstance(pj, dict) else raw(p)[0]
+
+    # A step that writes GITHUB_ENV or GITHUB_PATH gives each later step of its job, and the job's outputs, the env
+    # or the PATH it writes (ci.yml's OMP_NPM_NODE, which scripts/ci-release-publish.ts runs): those take it as a
+    # feed, so that a review reached through them binds to the writer, its context and what it runs. A writer is a
+    # step whose own text names either file, by that name or as the context that names the same file (github.env,
+    # github.path, in any case, inside ${{ }}), or that runs, uses, imports or names a file whose text does, down
+    # to the last, or that bun runs by its name (run_scripts) whose text does, or whose files do. A file counts
+    # whatever its name, a workflow's or an action's too: a step that runs a script naming ci.yml
+    # (scripts/ci-macos-sign.sh, in a comment) is read as a writer, since a step of ci.yml writes OMP_NPM_NODE. A
+    # remote action's writes are what the runner gives, not read.
+    env_files, named = re.compile(r"GITHUB_(?:ENV|PATH)\b|\$\{\{(?:(?!\}\}).)*?"
+                                  r"(?i:\bgithub\s*(?:\.\s*(?:env|path)\b|\[\s*'(?:env|path)'\s*\]))", re.S), {}
+
+    def names_env(p):
+        if p not in named:
+            try:
+                named[p] = env_files.search(open(os.path.join(tree, p), encoding="utf-8", errors="replace").read()) is not None
+            except OSError:
+                named[p] = False
+        return named[p]
+
+    def script_files():
+        """{(package.json, name): the files that package script names, runs, reads, imports or reaches} (VIA)."""
+        out = {}
+        for p, keys in via.items():
+            for key in keys:
+                out.setdefault(key, set()).add(p)
+        return out
+
+    sfiles = script_files()
+    for path, nodes in own.items():
+        for node in nodes:
+            if not isinstance(node[2], int):
+                continue
+            seen, stack, writes = {node}, [node], False
+            while stack and not writes:
+                n = stack.pop()
+                script = isinstance(n, tuple) and len(n) == 2
+                writes = env_files.search(packages[n[0]]["scripts"][n[1]] if script else bodies.get(n, "")) is not None \
+                    if isinstance(n, tuple) else names_env(n)
+                for x in [*called.get(n, ()), *used.get(n, ()), *imported.get(n, ()),
+                          *(f for p in used.get(n, ()) for f in own.get(p, [])), *sran.get(n, ()),
+                          *(sfiles.get(n, ()) if script else ())]:
+                    if x not in seen and (not isinstance(n, str) or n in followed):
+                        seen.add(x)
+                        stack.append(x)
+            for later in nodes if writes else []:
+                if later[1] == node[1] and (isinstance(later[2], int) and later[2] > node[2] or later[2] == "outputs"):
+                    fed.setdefault(later, set()).add(node)
     left = {}
     for e in reviewed:
         if isinstance(e.get("reaches"), list):
             left.setdefault((e["path"], e["sha256"]), []).append(e)
     for s in sorted(sites, key=lambda s: (s["path"], s["line"])):
-        match = left.get((s["path"], s["sha256"])) or [None]
-        e = match.pop(0)
-        s["reaches"], s["review"] = (e["reaches"], e.get("review", "")) if e else (None, "not reviewed")
+        e = (left.get((s["path"], s["sha256"])) or [None]).pop(0)
+        s["reaches"], s["review"], s["read"] = (e["reaches"], e.get("review", ""), e.get("source")) if e else \
+            (None, "not reviewed", None)
+        # The site gives what it reaches its values (its step's, for a step's site; its script's, for a package
+        # script's site), as a caller does.
         for p in s["reaches"] or []:
-            whole(p, f"whole file, which the reviewed site {s['path']}:{s['line']} reaches", False)
+            scripting[0] = s.get("script")
+            whole(p, f"whole file, which the reviewed site {s['path']}:{s['line']} reaches", False, s.get("by") or s["path"])
+            scripting[0] = None
+        s["cites"], s["unbound"] = ts_cited(tree, s["review"], s["path"]) if e else ([], [])
+        for p in s["cites"]:
+            whole(p, f"whole file, which the review of {s['path']}:{s['line']} cites", False)
+
+    # What the reviewed sites' package scripts reach is in VIA now too.
+    sfiles = script_files()
+
+    def bound(s, files, steps, chose=()):
+        held = {"site": s["sha256"], "files": {p: raw(p)[0] if p != TS_DRIFT_PIN_PATH else None for p in files}}
+        if steps:
+            held["steps"] = {f"{p} {job} {k}": contexts[(p, job, k)] for p, job, k in steps}
+        # A package.json that chose a module and is bound whole already holds those fields.
+        if set(chose) - set(files):
+            held["chose"] = {p: chooses(p) for p in set(chose) - set(files)}
+        return hashlib.sha256(json.dumps(held, sort_keys=True).encode()).hexdigest()
+
+    for s in sites:
+        # Each review binds to what steers its site when a value can (for an import it cannot resolve, none can):
+        # its site's whole file, which holds what steers an opaque text too (a step's env, its job's and its
+        # workflow's; the value a Bun template's ${...} gives); each file and each workflow or action step that
+        # names, runs, uses, imports or preloads that file, and theirs in turn, which give it its argv, env, inputs
+        # and values (a step by its context, ts_steps'), and each step, file and package script that bun runs a
+        # package script on that way by its name from (run_scripts); each step and job output whose outputs one of
+        # those steps, or the site's own step, reads (ts_steps' feeds), and each earlier step of its job that writes
+        # GITHUB_ENV or GITHUB_PATH, theirs in turn, and every file each of them runs, uses, imports, reads or
+        # reaches, and every package script each runs by its name (by its package.json, and its files), down to the
+        # last; each file the site's file, each file and step above it and its own step read as data (read_data:
+        # D=$(cat 'x y/dir.txt'); bash "$D/job.sh"), a package.json's only by the scripts the way up passes (VIA) or
+        # the site's own script, since no shell value passes from one script to another; and the modules each of
+        # those files, and each of those steps' inline code, imports, through the helpers it follows, with the fields
+        # of each package.json that chose one (consult). A file binds by its whole bytes (a package.json by its name
+        # and version too).
+        steered = s["kind"] != "an import it cannot resolve"
+        tops, steps = {s["path"]}, set()
+        # The package scripts the way up passes: by the scripts that gave each file on it (VIA), or each script of
+        # its package.json when none did (a file it reaches another way); and each step, file and package script
+        # that bun runs one of them by its name from (SRUNS), and theirs in turn.
+        scripts = {s["script"]} if s.get("script") else set()
+        up = [s["path"], *scripts] if steered else []
+        while up:
+            u = up.pop()
+            if isinstance(u, tuple):
+                for c in sruns.get(u, ()):
+                    if c in contexts and c not in steps:
+                        steps.add(c)
+                        up.append(c[0])
+                    elif isinstance(c, tuple) and c not in contexts and c not in scripts:
+                        scripts.add(c)
+                        up.append(c)
+                    elif isinstance(c, str) and c not in tops:
+                        tops.add(c)
+                        up.append(c)
+                continue
+            for c in callers.get(u, ()):
+                gave = {k for k in via.get(u, ()) if k[0] == c}
+                new = (gave or {k for k in reads_of if isinstance(k, tuple) and len(k) == 2 and k[0] == c}) - scripts
+                scripts |= new
+                up += sorted(new)
+                if c in contexts and c not in steps:
+                    steps.add(c)
+                    up.append(c[0])
+                elif c not in contexts and c not in tops:
+                    tops.add(c)
+                    up.append(c)
+        feeders, stack = set(), list(steps | tops | ({s["by"]} if s.get("by") else set())) if steered else []
+        while stack:
+            for f in fed.get(stack.pop(), ()):
+                if f not in feeders:
+                    feeders.add(f)
+                    stack.append(f)
+        steps |= {f for f in feeders if f in contexts}
+        # Below a file only when the walk reads it as code (a file a step names as data runs none of its own): below
+        # each feeder; and each file that the site's own file (a step's site: its step) runs as code, and below it,
+        # since what it gives may give the site its values (D=$(bash tools/get.sh); bash "$D/job.sh"), save what the
+        # site's own review reaches, which the site runs and which gives it nothing: of a package.json's, only each
+        # one the site's script runs (VIA), since no shell value passes from one script to another. Below each, each
+        # package script it runs by its name (the site's script's, for a package script's site), and its files.
+        # What a file below reads is below it too: each data read is an edge (read_data), which the walk takes.
+        down, stack, seen = set(), list(feeders), set(feeders)
+        for n in [s.get("by") or s["path"]] if steered else []:
+            for x in called.get(n, ()):
+                if isinstance(x, str) and x in followed and x not in seen and x not in tops \
+                        and x not in (s["reaches"] or []) and not (
+                        n == s["path"] and os.path.basename(n) == "package.json"
+                        and not {k for k in via.get(x, ()) if k[0] == n} & scripts):
+                    seen.add(x)
+                    down.add(x)
+                    stack.append(x)
+            for x in sran.get(s["script"] if n == s["path"] and s.get("script") else n, ()):
+                if x not in seen:
+                    seen.add(x)
+                    stack.append(x)
+        while stack:
+            n = stack.pop()
+            for x in [*called.get(n, ()), *used.get(n, ()), *(f for p in used.get(n, ()) for f in own.get(p, [])),
+                      *sran.get(n, ()), *(sfiles.get(n, ()) if isinstance(n, tuple) and len(n) == 2 else ())]:
+                if x not in seen:
+                    seen.add(x)
+                    down |= {x} if isinstance(x, str) else set()
+                    stack += [x] if not isinstance(x, str) or x in followed else []
+        below = {n for n in seen if isinstance(n, tuple) and len(n) == 2}
+        # The modules each of those files imports, and each that the inline code of the site's own step, or of a
+        # step above it, imports (inline, keyed by that step), and each package.json whose fields chose one.
+        files, chose = tops | down, set()
+        if steered:
+            files |= {p for n in tops | steps | scripts | below | ({s["by"]} if s.get("by") else set())
+                      for p in reads_of.get(n, ())}
+            # A package script above the site or below it binds by its package.json, which holds its text.
+            files |= {k[0] for k in scripts | below}
+        stack = list(tops | down | steps | ({s["by"]} if s.get("by") else set())) if steered else []
+        while stack:
+            n = stack.pop()
+            chose |= consults.get(n, set())
+            for p in imported.get(n, ()):
+                if p not in files:
+                    files.add(p)
+                    stack.append(p)
+        s["confirm"] = bound(s, files, steps, chose)
+        s["source"] = bound(s, files | set(s["reaches"] or []) | set(s["cites"]), steps, chose)
+        if s["reaches"] is None:
+            s["read"] = s["confirm"]
     return entries, why, sorted(sites, key=lambda s: (s["path"], s["line"]))
 
 
@@ -13668,10 +18192,12 @@ def read_pin(path):
 def cmd_ts_drift_pin(tree, modes, path=TS_DRIFT_PIN):
     """Writes the pin at PATH from TREE's CI surface (ts_surface) with MODES, the runner modes the
     workflows run as whoever pins reads them there (no reader can tell them whole), or PATH's own modes
-    when none are given; each site keeps the review PATH holds for its file and text. One entry a line,
-    sorted by path, so that a re-pin's diff names each change. Stops, writing nothing, when a file of the
-    surface cannot be read; stops after writing when a site is not reviewed, for a person to read it and
-    fill in what it reaches and why, then pin again."""
+    when none are given; each site keeps the review PATH holds for its path and sha256, and records the source
+    a review of it binds to (a reviewed site's source as it is; else the one its review read). One entry a
+    line, sorted by path, so that a re-pin's diff names each change. Stops, writing nothing, when a file of the
+    surface cannot be read; stops after writing when a site is not reviewed (no review, or one that read
+    another form of its source than the tree's), for a person to read it and fill in what it reaches and why,
+    or set its source to the one named, then pin again."""
     pin, why = read_pin(path)
     if not modes:
         if why:
@@ -13687,25 +18213,72 @@ def cmd_ts_drift_pin(tree, modes, path=TS_DRIFT_PIN):
         return [f'  "{name}": []{end}'] if not rows else \
             [f'  "{name}": ['] + [f"    {r}," for r in rows[:-1]] + [f"    {rows[-1]}", f"  ]{end}"]
 
-    site_rows = [json.dumps({k: s[k] for k in ("path", "line", "kind", "text", "sha256", "reaches", "review")}, ensure_ascii=False)
-                 for s in sites]
+    keys = ("path", "line", "end", "kind", "text", "sha256", "source", "reaches", "review")
+    site_rows = [json.dumps({k: s["source" if ts_reviewed(s) else "read"] if k == "source" else s[k] for k in keys if k in s},
+                            ensure_ascii=False) for s in sites]
     rows = [json.dumps({"path": p, "pinned": what, "sha256": sha}, ensure_ascii=False) for p, (what, sha) in sorted(entries.items())]
     lines = ["{", f'  "comment": {json.dumps(TS_PIN_COMMENT)},', f'  "modes": {json.dumps(list(modes))},']
     lines += block("sites", site_rows, False) + block("files", rows, True) + ["}"]
     open(path, "w", encoding="utf-8").write("\n".join(lines) + "\n")
     print(f"PIN {path}: {len(rows)} files, {len(sites)} sites; modes {', '.join(modes)}")
-    unreviewed = [f"{s['path']}:{s['line']}: {s['text']}" for s in sites if s["reaches"] is None]
+    unreviewed = [f"{s['path']}:{s['line']}: {ts_site_text(s)}" + ("" if s["reaches"] is None else
+                  f" (its review cites {', '.join(s['unbound'])}, which it cannot read exactly as a file of the tree: "
+                  "cite each file by its whole path from the tree's root, in backquotes when it holds a space)"
+                  if ts_miscited(s) else
+                  f" (reviewed against another form of its source: read it again, then set its source to {s['confirm']})")
+                  for s in sites if not ts_reviewed(s)]
     if unreviewed:
         sys.exit(f"::error::{len(unreviewed)} sites are not reviewed (fill in their reaches and review in {path}, then pin "
                  "again): " + "; ".join(unreviewed))
 
 
+def ts_reviewed(site):
+    """Whether SITE (ts_surface's) is reviewed: it has reaches, its review read its source as it is, or a person
+    set that to the one to confirm (as the pin writes it for a site no one has reviewed), and it reads each path
+    its review cites with a line exactly as a file of the tree (ts_cited)."""
+    return site["reaches"] is not None and site["read"] in (site["source"], site["confirm"]) and not site["unbound"]
+
+
+def ts_miscited(site):
+    """Whether SITE (ts_surface's) is not reviewed for a path its review cites with a line that it cannot read
+    exactly as a file of the tree (ts_cited) alone: its review read its source as it is."""
+    return site["reaches"] is not None and site["read"] in (site["source"], site["confirm"]) and bool(site["unbound"])
+
+
+def ts_site_text(site):
+    """SITE's text (ts_surface's) as ts-drift names it: an opaque site's by its lines."""
+    if "end" not in site:
+        return site["text"]
+    return f"the {'shell ' if site['kind'].startswith('shell text') else ''}text of lines {site['line']}-{site['end']}"
+
+
 def ts_drift(tree, runner=ts_runner_output, pin_path=TS_DRIFT_PIN):
     """The ts-native row's unit TS_DRIFT_UNIT. Each suite that a mode of upstream's runner the pin names
     runs (RUNNER: its dry run in TREE) and no row runs (ts_suite_gaps) is a failure. A file of TREE's CI
-    surface (ts_surface) that differs from the pin, is new, is gone or cannot be read, or a site no one
-    has reviewed, makes the unit UNKNOWN, named, as does a dry run it cannot read whole, a unit it cannot
-    model or a pin it cannot read, unless a suite fails it; PASS names each suite it compared."""
+    surface (ts_surface) that differs from the pin, is new, is gone or cannot be read, or a site that no one
+    has reviewed, whose review read another form of its source or cites with a line a word that names no file,
+    makes the unit UNKNOWN, named, as does a dry run it cannot read whole, a unit it cannot model or a pin it
+    cannot read, unless a suite fails it; PASS names each suite it compared. A review binds to its source
+    (ts_surface's): the site's text (an opaque site's whole text, with its path and context), its whole file,
+    the files and workflow steps that give that file argv, env, inputs or values, theirs in turn, the modules
+    those files import, each file the review says it reaches and each file it cites; after a change
+    to any of them the review stays in the pin for a person, who reads the site again and sets its source to the
+    one ts-drift names. A file that is a link, or lies below one, is pinned with what it resolves to.
+
+    Shell text reaches the site reader by these routes, each through the one gate (read_shell, shell_gate),
+    which reads the whole text or makes it one opaque site: a shell script the walk follows (a .sh or .bash
+    file, or one whose shebang names a shell); the run of a step of a followed workflow or local action (with
+    bash or sh; any other shell's, and one whose env, its job's or its workflow's sets a variable of
+    SHELL_STATE_NAMES, is opaque, as is a step that uses an action with such an env); a followed TypeScript or
+    JavaScript file's Bun shell templates, its exec and execSync command lines and the literal inline code its
+    process calls give a shell (bash -c, sh -c, bun exec, npx -c); the literal inline code shell text gives a
+    shell; and each script of each package.json of the tree. A package manager's config is read as ts_surface
+    reads it: the modules a bunfig.toml preloads are pinned, and any other config is one opaque site. The walk
+    leaves out the fork's own files (ts_ours), its gate tooling, which it pins whole and does not follow, so
+    that what they name is no part of the pin; and product files (outside root scripts/ and packages' scripts/
+    and bench/), which it pins whole where a helper imports or runs one but does not follow, so that a process
+    call in product code is no site, and a module a pinned product file re-exports (export * or export { } from)
+    is not followed: upstream's runner's dry run stays the check for the suites such code adds."""
     start = time.monotonic()
     unread, suites = [], []
     selectors, why = ts_unit_selectors(TS_SMALL + TS_NATIVE)
@@ -13727,8 +18300,13 @@ def ts_drift(tree, runner=ts_runner_output, pin_path=TS_DRIFT_PIN):
             unread.append(f"{path} ({what}) is new since the pin")
         elif sha != pinned[path]:
             unread.append(f"{path} ({what}) differs from the pin")
-    unread += [f"{s['path']}:{s['line']}: {s['kind']} that no one has reviewed: {s['text']}"
-               for s in sites if pin and s["reaches"] is None]
+    unread += [f"{s['path']}:{s['line']}: {s['kind']} that no one has reviewed: {ts_site_text(s)}" if s["reaches"] is None
+               else f"{s['path']}:{s['line']}: {s['kind']} whose review cites {', '.join(s['unbound'])}, which it cannot "
+                    "read exactly as a file of the tree (cite each file by its whole path from the tree's root, in "
+                    f"backquotes when it holds a space): {ts_site_text(s)}" if ts_miscited(s)
+               else f"{s['path']}:{s['line']}: {s['kind']} whose review read another form of its source (read it again, then "
+                    f"set its source to {s['confirm']}): {ts_site_text(s)}"
+               for s in sites if pin and not ts_reviewed(s)]
     for mode in pin["modes"] if pin else []:
         got, why = ts_runner_suites(*runner(tree, mode))
         if why:
@@ -13747,7 +18325,8 @@ def ts_drift(tree, runner=ts_runner_output, pin_path=TS_DRIFT_PIN):
                 for mode, s in groups.items()]
     note = "; ".join(([f"not read: {'; '.join(unread)}"] if unread else [])
                      + ([f"each suite of the pinned modes is one a sami-checks row runs, and the {len(entries)} files and "
-                         f"{len(sites)} reviewed sites of the CI surface are as pinned"] if status == "PASS" else [])
+                         f"{len(sites)} reviewed sites ({sum('end' in s for s in sites)} of them opaque texts) of the "
+                         "CI surface are as pinned"] if status == "PASS" else [])
                      + ["compared " + "; ".join(compared) if compared else "nothing compared"])
     return result("ts-native", TS_DRIFT_UNIT, "runner", status, 0, time.monotonic() - start, int(status == "PASS"), len(fails),
                   failures=fails, note=note)
