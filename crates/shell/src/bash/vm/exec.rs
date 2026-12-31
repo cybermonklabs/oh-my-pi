@@ -9088,13 +9088,18 @@ fn zsh_leave(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, target: usize) {
 	} else {
 		None
 	};
-	if matches!(
+	let ties = if matches!(
 		vp.frames.get(target),
 		Some(Frame { kind: FrameKind::Function { zsh: true, .. }, .. })
 	) {
-		restore_local_specials(k, vp, cx);
-	}
+		restore_local_specials(k, vp, cx)
+	} else {
+		Vec::new()
+	};
 	pop_frame(&mut k.root, cx.store, vp);
+	if !ties.is_empty() {
+		end_tie_locals(k, vp, cx, &ties);
+	}
 	match exit {
 		Some(builtins::trap::ScopeExit::Text { action, mode }) => {
 			push_trap(k, vp, cx, TrapKey::Exit, &action, mode);
@@ -9108,12 +9113,46 @@ fn zsh_leave(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, target: usize) {
 
 /// zsh `scanendscope` for a zsh function's scope, before it goes: the
 /// computed specials it made local get their values back
-/// ([`super::zsh::specials::restore_locals`]).
-fn restore_local_specials(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) {
+/// ([`super::zsh::specials::restore_locals`]). Returns the ties it made
+/// local ([`super::zsh::specials::tie_locals`]) for [`end_tie_locals`].
+fn restore_local_specials(
+	k: &mut Kernel,
+	vp: &mut Vproc,
+	cx: &mut Cx<'_>,
+) -> Vec<super::zsh::specials::Tie> {
+	let mut log = Vec::new();
+	let (ties, restored) = {
+		let mut ex = super::expand::Expander::new(k, cx, vp, &mut log, false, 0);
+		let ties = super::zsh::specials::tie_locals(&mut ex);
+		(ties, super::zsh::specials::restore_locals(&mut ex))
+	};
+	if let Err(super::expand::Stop::Store(err)) = restored {
+		k.fail(err);
+	}
+	match ties {
+		Ok(ties) => ties,
+		Err(err) => {
+			if let super::expand::Stop::Store(err) = err {
+				k.fail(err);
+			}
+			Vec::new()
+		},
+	}
+}
+
+/// zsh `scanendscope` after a zsh function's scope went: a tie's scalar it
+/// left unset comes back set and empty
+/// ([`super::zsh::specials::end_tie_locals`]).
+fn end_tie_locals(
+	k: &mut Kernel,
+	vp: &mut Vproc,
+	cx: &mut Cx<'_>,
+	ties: &[super::zsh::specials::Tie],
+) {
 	let mut log = Vec::new();
 	let res = {
 		let mut ex = super::expand::Expander::new(k, cx, vp, &mut log, false, 0);
-		super::zsh::specials::restore_locals(&mut ex)
+		super::zsh::specials::end_tie_locals(&mut ex, ties)
 	};
 	if let Err(super::expand::Stop::Store(err)) = res {
 		k.fail(err);

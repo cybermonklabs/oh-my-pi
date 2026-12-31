@@ -891,12 +891,10 @@ impl<'r, 'a, 'c> Gen<'r, 'a, 'c> {
 		Ok(None)
 	}
 
-	/// `$path` (metafied).
+	/// `$path` (metafied): the special's, past a local hiding it.
 	fn path(&mut self) -> G<Vec<BString>> {
 		Ok(self
-			.ex(|ex| params::getaparam(ex, b"path"))?
-			.ok()
-			.flatten()
+			.ex(crate::bash::vm::zsh::specials::search_dirs)?
 			.unwrap_or_default()
 			.into_iter()
 			.map(|p| BString::from(metafy(&p)))
