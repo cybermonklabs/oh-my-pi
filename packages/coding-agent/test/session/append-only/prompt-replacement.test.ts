@@ -5,8 +5,10 @@
  * change nothing.
  */
 import { expect, it } from "bun:test";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { cfgPersonality } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { textOf } from "../../helpers/anthropic-gateway";
 import { responsesTextAnswer } from "../../helpers/openai-gateway";
 import {
@@ -14,6 +16,7 @@ import {
 	changePersonality,
 	committedHeads,
 	defaultSettings,
+	expectAddedTool,
 	expectPrefix,
 	expectPromptChange,
 	FULL_REQUEST_TARGETS,
@@ -23,11 +26,14 @@ import {
 	leadingDeveloperTexts,
 	headOf,
 	logical,
+	lookupTool,
 	OPUS,
 	PRAGMATIC,
 	type RecordedRequest,
 	ROW_TIMEOUT_MS,
 	restartPrompt,
+	settleSettingsChange,
+	toolNames,
 	type WireRequest,
 	wireNotices,
 	withSwitchingSession,
@@ -35,7 +41,7 @@ import {
 
 const PASSAGE = "Trial passage: name the check before you run it.";
 const OTHER_PASSAGE = "Trial passage: name the owner before you ask.";
-const TOLD = "Told passage: read the log before you retry.";
+const TOLD = "<retry-rule>Read the log before you retry.</retry-rule>";
 
 /** The turn's prompt a hook builds: the base with `passage`, `passage` `alone`, or the base; `optIn` replaces with it. */
 interface TurnPrompt {
@@ -140,17 +146,22 @@ inventory(
 	"prompt-replacement in a running session",
 	() => {
 		let turn: TurnPrompt = { optIn: true };
+		const epochs: number[] = [];
 		return {
 			count: 4,
 			customPrefix: true,
 			options: { extensions: [promptHook(() => turn)] },
 			reply,
 			async drive({ session }) {
-				await session.prompt("Before the trial.");
+				const run = async (prompt: string) => {
+					await session.prompt(prompt);
+					epochs.push(session.sentFormEpochFor(session.model!));
+				};
+				await run("Before the trial.");
 				turn = { passage: PASSAGE, optIn: true };
-				await session.prompt("First turn of the trial.");
-				await session.prompt("Second turn of the trial.");
-				await session.prompt("Third turn of the trial.");
+				await run("First turn of the trial.");
+				await run("Second turn of the trial.");
+				await run("Third turn of the trial.");
 			},
 			assert(requests, { session }) {
 				const [before, first, second, third] = logical(requests);
@@ -160,6 +171,9 @@ inventory(
 				expectPrefix(second!, third!);
 				expect(JSON.stringify(third!.input)).toContain(reasoningOf(2));
 				expect(committedHeads(session)).toHaveLength(2);
+				// The fold is a sanctioned move of the prefix, and the only one.
+				expect(epochs[1]).toBeGreaterThan(epochs[0]!);
+				expect(epochs.slice(2)).toEqual([epochs[1]!, epochs[1]!]);
 			},
 		};
 	},
@@ -220,6 +234,90 @@ inventory(
 	APPEND_ONLY_TARGETS,
 );
 
+// The change was told and then set back before the replacement: the notice that the base holds again, prepared over the
+// same base, would tell the model a prompt without the replacement's text.
+inventory(
+	"prompt-replacement after a told prompt change was set back",
+	() => {
+		let turn: TurnPrompt | undefined;
+		return {
+			count: 4,
+			customPrefix: true,
+			options: { extensions: [promptHook(() => turn)] },
+			reply,
+			async drive(fixture) {
+				const { session, settings } = fixture;
+				await session.prompt("First turn.");
+				await changePersonality(fixture);
+				await session.prompt("Second turn.");
+				cfgPersonality.override(settings, "default");
+				await settleSettingsChange(session);
+				turn = { passage: PASSAGE, optIn: true };
+				await session.prompt("Third turn.");
+				await session.prompt("Fourth turn.");
+			},
+			assert(requests) {
+				const [first, second, third, fourth] = logical(requests);
+				expectPromptChange(first!, second!, PRAGMATIC);
+				expect(leadingDeveloperTexts(third!)).toEqual([...leadingDeveloperTexts(first!), PASSAGE]);
+				expectFold(requests[2]!, 2);
+				expectPrefix(third!, fourth!);
+				expect(wireNotices(third!, fourth!)).toEqual([]);
+			},
+		};
+	},
+	APPEND_ONLY_TARGETS,
+);
+
+// A tool and an effort the old chain carried in its input still hold after the fold, and a restart sends the same bytes.
+inventory(
+	"prompt-replacement after a carried tool and effort change",
+	() => {
+		let passage = PASSAGE;
+		const options = { extensions: [promptHook(() => ({ passage, optIn: true }))] };
+		return {
+			count: 4,
+			customPrefix: true,
+			options,
+			reply,
+			async drive({ session }) {
+				session.setThinkingLevel(ThinkingLevel.High);
+				await session.prompt("First turn.");
+				await session.refreshRpcHostTools([lookupTool()]);
+				session.setThinkingLevel(ThinkingLevel.Low);
+				await session.prompt("Second turn.");
+				passage = OTHER_PASSAGE;
+				await session.prompt("Third turn.");
+			},
+			restarts: [
+				{
+					options,
+					async drive({ session }) {
+						await session.refreshRpcHostTools([lookupTool()]);
+						await session.prompt("After a restart.");
+					},
+				},
+			],
+			assert(requests) {
+				const [first, second, third, fourth] = logical(requests);
+				const { name } = lookupTool();
+				expectAddedTool(first!, second!, name);
+				expect(requests[2]!.body.previous_response_id).toBeUndefined();
+				expect(JSON.stringify(third!.input)).not.toContain(reasoningOf(2));
+				const carried = (third!.input ?? []).flatMap(({ type, tools }) =>
+					type === "additional_tools" ? tools! : [],
+				);
+				const declared = [...toolNames(third!), ...toolNames({ ...third!, tools: carried })];
+				expect(declared.filter(declaredName => declaredName === name)).toHaveLength(1);
+				const update = third!.input?.findLast(({ type }) => type === "configuration_update");
+				expect(update?.reasoning ?? third!.reasoning).toMatchObject({ effort: "low" });
+				expectPrefix(third!, fourth!);
+			},
+		};
+	},
+	APPEND_ONLY_TARGETS,
+);
+
 // A notice told over the replaced prompt says nothing about the new one: the fold leaves it out, and a later change is
 // told over the new prompt alone.
 inventory(
@@ -247,7 +345,8 @@ inventory(
 				expect(textOf(third!.input)).not.toContain(TOLD);
 				expectPrefix(third!, fourth!);
 				expectPromptChange(third!, fourth!, "removed");
-				expect(textOf(fourth!.input)).not.toContain(TOLD);
+				const change = textOf(wireNotices(third!, fourth!));
+				expect(change, "the notice counts the old prompt's section as told").not.toContain("retry-rule");
 			},
 		};
 	},
@@ -325,6 +424,43 @@ inventory(
 	},
 	APPEND_ONLY_TARGETS,
 );
+
+// The provider refuses the request that sends the fold, and another model's head takes the fold's place before the next.
+for (const target of APPEND_ONLY_TARGETS) {
+	it(
+		`prompt-replacement whose first request was refused is recorded by the next one / ${target.name}`,
+		async () => {
+			let passage = PASSAGE;
+			await withSwitchingSession(
+				target,
+				{},
+				(request, turn, messages) =>
+					turn === 2
+						? Response.json({ error: { message: "refused" } }, { status: 400 })
+						: reply(request, turn, messages),
+				async ({ session, registry }, { requests, errors }) => {
+					await session.prompt("On GPT-6.2.");
+					passage = OTHER_PASSAGE;
+					await session.prompt("Refused.");
+					expect(committedHeads(session)).toHaveLength(1);
+					await session.setModel(findModel(registry, OPUS));
+					await session.prompt("On Opus.");
+					await session.setModel(findModel(registry, GPT62));
+					await session.prompt("Back on GPT-6.2.");
+					expect(errors).toEqual([]);
+					expect(requests.map(({ body }) => body.model)).toEqual([GPT62, GPT62, OPUS, GPT62]);
+					expect(leadingDeveloperTexts(requests[3]!.body).at(-1)).toBe(OTHER_PASSAGE);
+					expectFold(requests[3]!, 1);
+					const heads = committedHeads(session);
+					expect(heads).toHaveLength(2);
+					expect(headOf(heads[1]).systemPrompt.at(-1)).toBe(OTHER_PASSAGE);
+				},
+				{ extensions: [promptHook(() => ({ passage, optIn: true }))] },
+			);
+		},
+		ROW_TIMEOUT_MS,
+	);
+}
 
 // Another model's turns move neither the head nor the reasoning of the one that keeps its prefix.
 for (const target of FULL_REQUEST_TARGETS) {

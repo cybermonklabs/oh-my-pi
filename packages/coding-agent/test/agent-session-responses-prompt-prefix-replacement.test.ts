@@ -5,6 +5,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
@@ -187,7 +188,7 @@ it.each([
 			const sessionManager = SessionManager.create(dir.path(), dir.join("sessions"));
 			const session = await startSession(sessionManager);
 			let sessionFile: string | undefined;
-			let replacements = 0;
+			let replacements: SessionEntry[] = [];
 			try {
 				await session.prompt(CURRENT);
 				await session.waitForIdle();
@@ -204,7 +205,7 @@ it.each([
 				await session.waitForIdle();
 				replacements = sessionManager
 					.getBranch()
-					.filter(entry => entry.type === "custom" && entry.customType === "system-prompt-replaced").length;
+					.filter(entry => entry.type === "custom" && entry.customType === "system-prompt-replaced");
 				sessionFile = session.sessionFile;
 			} finally {
 				await session.dispose();
@@ -243,7 +244,10 @@ it.each([
 			expect(developerText(next)).toEqual([]);
 			expect(next.input.filter(item => item.role === "user").map(item => textOf(item).trim())).toEqual([NEXT]);
 			// One replacement is recorded; the unchanged override of the third run records nothing.
-			expect(replacements).toBe(replace ? 1 : 0);
+			expect(replacements).toHaveLength(replace ? 1 : 0);
+			expect(JSON.stringify(replacements), "an export carries the entry, so it holds no prompt").not.toContain(
+				SHARED,
+			);
 
 			if (!restart) return;
 			// A new process has no response chain: it replays everything, and reads the replacement from the branch.

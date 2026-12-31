@@ -971,10 +971,11 @@ function bringsPlan(entry: SessionEntry): boolean {
 }
 /**
  * Custom session entry written when an extension that opted in (`replaceSystemPromptPrefix`) replaced the leading
- * system prompt, with `systemPrompt`, the override. `at` is the timestamp of the newest assistant reply before the
+ * system prompt, with `promptHash`, the override's hash: an export or a share carries the entry, and the prompt holds
+ * workspace rules and context files. `at` is the timestamp of the newest assistant reply before the
  * replacement (absent when there was none): a prefix-bound Responses model replays no reasoning from that reply or
  * earlier ones, also after a resume. A later run that moves the prompt off that override without opting in writes one
- * with `systemPrompt: null`, keeping `at`.
+ * with `promptHash: null`, keeping `at`.
  */
 const SYSTEM_PROMPT_REPLACED_ENTRY_TYPE = "system-prompt-replaced";
 const POST_PROMPT_DRAIN_TIMEOUT_MS = 5_000;
@@ -2368,7 +2369,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		| {
 				branch: WeakRef<object>;
 				length: number;
-				replacement: { at: number | undefined; systemPrompt: string[] | undefined } | undefined;
+				replacement: { at: number | undefined; promptHash: string | null } | undefined;
 		  }
 		| undefined;
 	#autolearnCaptureAbortController: AbortController | undefined;
@@ -10247,21 +10248,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Records a committed `before_agent_start` override against the replacements on the branch. An opted-in override
 	 * (`replaceSystemPromptPrefix`) that replaced the leading system prompt means the replies so far were reasoned under
 	 * the old prompt: a prefix-bound Responses model replays none of their reasoning. The replacement is recorded on the
-	 * branch with the override, so a resume, a switch back and a `/tree` move read it. A run that moves the prompt off the
-	 * recorded override without opting in is recorded too, with `systemPrompt: null` and the cutoff kept, so an opted-in
+	 * branch with the override's hash, so a resume, a switch back and a `/tree` move read it. A run that moves the prompt
+	 * off the recorded override without opting in is recorded too, with `promptHash: null` and the cutoff kept, so an opted-in
 	 * return to it later reads as a replacement. `changed` is undefined when the previous run's override is not known
 	 * (after a resume or a transcript change): the newest record's override stands for it.
 	 */
 	#noteSystemPromptReplacement(override: string[] | undefined, optedIn: boolean, changed: boolean | undefined): void {
 		const recorded = this.#systemPromptReplacement();
-		const recordedOverride = recorded?.systemPrompt;
-		const sameAsRecorded =
-			override !== undefined && recordedOverride !== undefined && samePromptBlocks(recordedOverride, override);
-		if (!optedIn || override === undefined) {
-			if (recordedOverride === undefined || sameAsRecorded) return;
+		const promptHash = override && systemPromptHash(override);
+		const sameAsRecorded = promptHash !== undefined && recorded?.promptHash === promptHash;
+		if (!optedIn || promptHash === undefined) {
+			if (typeof recorded?.promptHash !== "string" || sameAsRecorded) return;
 			this.sessionManager.appendCustomEntry(SYSTEM_PROMPT_REPLACED_ENTRY_TYPE, {
 				...(recorded?.at === undefined ? {} : { at: recorded.at }),
-				systemPrompt: null,
+				promptHash: null,
 			});
 			return;
 		}
@@ -10273,31 +10273,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (recorded?.at === at && sameAsRecorded) return;
 		this.sessionManager.appendCustomEntry(SYSTEM_PROMPT_REPLACED_ENTRY_TYPE, {
 			...(at === undefined ? {} : { at }),
-			systemPrompt: override,
+			promptHash,
 		});
 	}
 
 	/**
-	 * The newest record {@link #noteSystemPromptReplacement} wrote on this branch since its last reset. `systemPrompt` is
-	 * undefined when that record says the prompt moved off an opted-in override.
+	 * The newest record {@link #noteSystemPromptReplacement} wrote on this branch since its last reset. `promptHash` is
+	 * null when that record says the prompt moved off an opted-in override.
 	 */
-	#systemPromptReplacement(): { at: number | undefined; systemPrompt: string[] | undefined } | undefined {
+	#systemPromptReplacement(): { at: number | undefined; promptHash: string | null } | undefined {
 		const branch = this.sessionManager.getBranchView();
 		const memo = this.#systemPromptReplacedMemo;
 		if (memo?.branch.deref() === branch && memo.length === branch.length) return memo.replacement;
-		let replacement: { at: number | undefined; systemPrompt: string[] | undefined } | undefined;
+		let replacement: { at: number | undefined; promptHash: string | null } | undefined;
 		for (let index = branch.length - 1; index >= 0; index--) {
 			const entry = branch[index]!;
 			if (entry.type === "reset_boundary") break;
 			if (entry.type !== "custom" || entry.customType !== SYSTEM_PROMPT_REPLACED_ENTRY_TYPE) continue;
-			const data = entry.data as { at?: unknown; systemPrompt?: unknown } | undefined;
-			const systemPrompt = data?.systemPrompt;
-			const opted = Array.isArray(systemPrompt) && systemPrompt.every(block => typeof block === "string");
-			if (!opted && systemPrompt !== null) continue;
-			replacement = {
-				at: typeof data?.at === "number" ? data.at : undefined,
-				systemPrompt: opted ? systemPrompt : undefined,
-			};
+			const { at, promptHash } = isRecord(entry.data) ? entry.data : {};
+			if (typeof promptHash !== "string" && promptHash !== null) continue;
+			replacement = { at: typeof at === "number" ? at : undefined, promptHash };
 			break;
 		}
 		this.#systemPromptReplacedMemo = { branch: new WeakRef(branch), length: branch.length, replacement };

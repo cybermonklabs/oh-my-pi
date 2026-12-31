@@ -231,6 +231,39 @@ describe("remote compaction carries the live context's prompt replacement time",
 		},
 	);
 
+	it.each([
+		{ label: "the replacing prompt's notices alone", replacedAt: REPLACED_AT, told: ["told at 2600"] },
+		{
+			label: "every prompt notice without a replacement",
+			replacedAt: undefined,
+			told: ["told at 1600", "told at 2600"],
+		},
+	])("compaction on a model that keeps its sent prompt carries $label", async ({ replacedAt, told }) => {
+		for (const protocol of ["v1", "v2"] as const) {
+			const model = responsesModel(protocol, true);
+			const { fetch, requests } = recordFetch();
+			const live = liveContext(model, replacedAt);
+			for (const timestamp of [1600, 2600]) {
+				const at = live.messages.findIndex(message => message.timestamp > timestamp);
+				const notice = {
+					role: "developer" as const,
+					content: `told at ${timestamp}`,
+					promptChange: true,
+					timestamp,
+				};
+				live.messages.splice(at, 0, notice);
+			}
+
+			await compact(preparation(protocol), model, "test-key", undefined, undefined, {
+				fetch,
+				buildProviderContext: async () => live,
+			});
+
+			const sent = JSON.stringify(requests[0]!.body);
+			expect(sent.match(/told at \d+/g), protocol).toEqual(told);
+		}
+	});
+
 	it("Codex V2 compaction passes the replacement time to the request body builder", async () => {
 		vi.spyOn(piUtils, "getInstallId").mockReturnValue("00000000-0000-4000-8000-000000000001");
 		const build = vi.spyOn(codexResponses, "buildTransformedCodexRequestBody");
