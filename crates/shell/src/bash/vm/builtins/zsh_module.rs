@@ -1692,6 +1692,19 @@ pub fn builtin_stub(
 	has_stub(store, vp, b'b', name)
 }
 
+/// The names of the builtin autoload stubs (`zmodload -ab`, and the boot
+/// table's): zsh's builtin table holds each as a builtin until its module
+/// loads, so `whence -m` and `enable`'s patterns see them.
+///
+/// # Errors
+/// A store failure.
+pub fn builtin_stub_names(
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+) -> Result<Vec<BString>, StoreError> {
+	read_tables(store, vp, |t| t.bins.iter().map(|a| a.name.clone()).collect())
+}
+
 /// Whether an autoload stub `c` (`b`, `p`) names `name`.
 fn has_stub(
 	store: &mut dyn StateStore,

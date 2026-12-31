@@ -2514,7 +2514,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 			match hashed {
 				// bash runs a hashed name without searching PATH.
 				Some((path, hits)) if !checkhash => {
-					let rec = Record::CmdHash { path: path.clone(), hits: hits.saturating_add(1) };
+					let rec = Record::CmdHash { path: path.clone(), hits: Record::cmd_hit(hits) };
 					let key = KeyBuf::CmdHash(name.clone());
 					state::store_record(&mut k.root, cx.store, vp, key, Some(rec));
 					// `hash` keeps bash's display path (`./e` for an empty
@@ -2582,7 +2582,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 				{
 					let hits = match state::record(cx.store, vp, Key::CmdHash(BStr::new(&name))) {
 						Ok(Some(Record::CmdHash { path: old, hits })) if *old == path => {
-							hits.saturating_add(1)
+							Record::cmd_hit(*hits)
 						},
 						_ => 1,
 					};
