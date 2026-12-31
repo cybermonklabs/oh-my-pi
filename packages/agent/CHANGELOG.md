@@ -4,6 +4,8 @@
 
 ### Added
 
+- Chat and judgment spans now carry `omp.gen_ai.provider.id` (the provider id before OTel normalization, such as `openai-codex`) and `omp.gen_ai.auth.kind` (`api_key`, `console_oauth`, `subscription_oauth` or `unknown`), so subscription, Console-login and API-key calls can be told apart
+- Chat and judgment spans now split cache writes into `gen_ai.usage.cache_creation.ephemeral_5m_input_tokens` and `gen_ai.usage.cache_creation.ephemeral_1h_input_tokens` when the provider reports cache lifetimes
 - `agentPauseGate.userPauseHold(owner?)` is a dispatch hold that only the user's pause parks: a host that holds the gate itself (`hold()`) lets the request go. `waitOutUserPause(signal?)` waits the same way before a request's own time limit starts, `userPauseHolds` tells whether it would, and `userPaused` whether the user's pause is on. `onChange` listeners also hear the user's pause change under a host's hold.
 - `CustomMessage` has an optional `tag`, a caller's correlation id that stays with the message ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).
 - `Agent.removePendingQueuedMessages()` and a filter on `Agent.withdrawUndeliveredQueuedMessages()` remove chosen queued messages; `Agent.steer()` and `Agent.followUp()` accept a group of messages ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).

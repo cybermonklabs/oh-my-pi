@@ -4,6 +4,7 @@
 
 ### Added
 
+- `ResolvedApiKey` names the kind of credential behind its bearer (`credentialType`: `oauth` or `api_key`) and, for an OAuth grant that another login minted, that login (`loginProvider`). `KeyCascade.getWithCredential` fills both.
 - `dispatchWhenOpen(hold, signal, send)` (`@oh-my-pi/pi-ai/utils/dispatch-hold`) sends in the step a `beforeDispatch` hook lets a request go, for a client that takes no such hook. `prewarmOpenAICodexResponses` takes a `beforeDispatch`, asked right before it opens a socket, and `prewarmModelConnection` a `skipIf`, asked right before it sends.
 - `UserMessage` has an optional `tag`, a caller's correlation id that stays with the message and is never sent to providers ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).
 - `LiveSteerClaim` has an optional `markSent()`, called once live steering was sent to the provider ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).

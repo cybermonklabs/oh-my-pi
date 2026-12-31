@@ -461,12 +461,20 @@ export class KeyCascade implements KeysApi {
 		provider: string,
 		apiKey: string | undefined,
 		options: AuthApiKeyOptions | undefined,
+		credentialType?: ResolvedApiKey["credentialType"],
 	): ResolvedApiKey | undefined {
 		if (apiKey === undefined) return undefined;
+		const kind = credentialType ? { credentialType } : {};
 		const tierScope = serviceTierBlockScope(options?.serviceTier, options?.modelId);
 		return tierScope !== undefined && this.#deps.blocks.isUnstoredKeyRefused(provider, tierScope)
-			? { apiKey, serviceTierUnavailable: true }
-			: { apiKey };
+			? { apiKey, ...kind, serviceTierUnavailable: true }
+			: { apiKey, ...kind };
+	}
+
+	/** An environment bearer is OAuth when it came from one of the provider's OAuth-token variables. */
+	#envCredentialType(provider: string, envKey: string): "oauth" | "api_key" {
+		const oauthTokenEnv = authPolicyFor(provider)?.oauthTokenEnv;
+		return oauthTokenEnv?.some(name => $env[name]?.trim() === envKey.trim()) ? "oauth" : "api_key";
 	}
 
 	/** Pin a chosen stored API key to the session and resolve its bearer. */
@@ -483,7 +491,12 @@ export class KeyCascade implements KeysApi {
 		const credentialId = this.#deps.pool.entries(provider)[selection.index]?.id;
 		const apiKey = await this.#deps.overrides.resolve(selection.credential.key);
 		if (apiKey === undefined) return undefined;
-		return { apiKey, credentialId, ...(serviceTierUnavailable ? { serviceTierUnavailable: true } : {}) };
+		return {
+			apiKey,
+			credentialId,
+			credentialType: "api_key",
+			...(serviceTierUnavailable ? { serviceTierUnavailable: true } : {}),
+		};
 	}
 
 	/**
@@ -519,7 +532,7 @@ export class KeyCascade implements KeysApi {
 			// As on the ordinary environment path: the request is not
 			// OAuth-authenticated, so the session's OAuth pin must not attribute it.
 			if (sessionId) this.#deps.affinity.forget(provider, sessionId);
-			return { apiKey: envKey };
+			return { apiKey: envKey, credentialType: this.#envCredentialType(provider, envKey) };
 		}
 
 		const storedKey = await this.#deps.selector.selectServiceTierApiKey(
@@ -614,6 +627,8 @@ export class KeyCascade implements KeysApi {
 			return {
 				apiKey: oauthResolved.apiKey,
 				credentialId,
+				credentialType: "oauth",
+				...(credential.loginProvider ? { loginProvider: credential.loginProvider } : {}),
 				...(credentialId !== undefined && credential.access ? { oauthAccess: credential.access } : {}),
 				...(credentialId !== undefined ? { oauthIdentity } : {}),
 				...(serviceTierUnavailable ? { serviceTierUnavailable: true } : {}),
@@ -646,7 +661,10 @@ export class KeyCascade implements KeysApi {
 		}
 
 		const envKey = getEnvApiKey(provider);
-		if (envKey) return this.#unstoredKey(provider, envKey, options);
+		if (envKey) {
+			const kind = envKey === AUTHENTICATED_SENTINEL ? undefined : this.#envCredentialType(provider, envKey);
+			return this.#unstoredKey(provider, envKey, options, kind);
+		}
 		const storedApiKey = await this.#selectStoredApiKey(
 			provider,
 			sessionId,
