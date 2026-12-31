@@ -21,6 +21,7 @@ import {
 import { listHostAudioDevices } from "../../live/devices";
 import { LIVE_VOICE_MODELS, liveModelPickerItems, type LiveVoiceModel } from "../../live/models";
 import { LIVE_MODEL } from "../../live/protocol";
+import { OPENAI_LIVE_MODEL } from "../../live/public-protocol";
 import { remoteAudioEndpoints } from "../../live/remote-audio";
 import {
 	type HostAudioDevices,
@@ -344,6 +345,7 @@ export class LiveCommandController {
 		const items = liveModelPickerItems(route, {
 			codex: hasCodexLogin(authStorage),
 			stencil: peekStencilAuth(authStorage).status !== "missing",
+			openai: current === OPENAI_LIVE_MODEL,
 		});
 		this.#showPicker("live-model", close =>
 			LiveModelPicker({
@@ -382,7 +384,7 @@ export class LiveCommandController {
 		if (this.#session !== session) return;
 		const { provider, label } = LIVE_VOICE_MODELS[model];
 		cfgLiveProvider.override(this.#ctx.settings, provider);
-		if (model !== LIVE_MODEL) cfgLiveModel.override(this.#ctx.settings, model);
+		if (model !== LIVE_MODEL && model !== OPENAI_LIVE_MODEL) cfgLiveModel.override(this.#ctx.settings, model);
 		this.#ctx.showStatus(`Session-only voice model: ${label}. Set live.provider and live.model to keep it.`);
 	}
 

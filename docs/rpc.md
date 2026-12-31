@@ -1682,8 +1682,8 @@ session runs per RPC server.
 
 ### Commands
 
-- `{ id?, type: "live_start", voice?: string, instructions?: string }` → `data: { voice: string }`
-- `{ id?, type: "live_connect", sdpOffer: string, voice?: string, instructions?: string }` → `data: { voice: string, sdpAnswer: string }`
+- `{ id?, type: "live_start", voice?: string, instructions?: string }` → `data: { voice?: string }`
+- `{ id?, type: "live_connect", sdpOffer: string, voice?: string, instructions?: string }` → `data: { voice?: string, sdpAnswer: string }`
 - `{ id?, type: "live_stop" }`
 - `{ id?, type: "live_mute", muted?: boolean }` → `data: { muted: boolean }`
 
@@ -1732,19 +1732,53 @@ Live frames are not session events: `set_event_filter` never drops them.
 Closing stdin, or `pi.shutdown()`, stops an active live session before the
 process exits.
 
+### OpenAI's API
+
+With `live.provider: openai` (or `OMP_LIVE_PROVIDER=openai`) every live session
+runs GPT-Live (`gpt-live-1.1`) on OpenAI's API, billed to the key of the `openai`
+provider: the key and `baseUrl` that omp uses for any OpenAI model, so a gateway in
+`models.yml` that serves GPT-Live gets the calls. Without a `baseUrl` they go to
+`https://api.openai.com/v1`. `live.endpoint`, `live.apiKey`, `live.model` and
+`live.voice` do not apply, and no voice is reported.
+
+1. `POST {base}/live/sessions` with `Authorization: Bearer <key>` and
+   `{ "session": { "model", "instructions", "delegation": { "type": "client" }, "input" }, "transport": { "type": "webrtc", "sdp" } }`,
+   where `input` holds the session's recent conversation when there is one;
+   answered by `201 { "session": { "id" }, "transport": { "sdp" } }`. No redirect
+   is followed.
+2. A WebSocket at `{base as ws(s)}/live/sessions/{id}/attach` with the same bearer
+   carries the call's events and omp's messages.
+
+The key goes nowhere else, and error and log lines show `[key]` where the
+server's text repeats it.
+
+OpenAI's delegation names no task, only its place on the call's timeline, and can
+come before the transcript of the words that led to it. omp hands it over once the
+user's transcript has passed that place, or no more words came for 1 second, or
+after 3 seconds. The request is the user's last turn before that place; what both
+speakers said since the previous request comes with it. A delegation without any
+words still becomes a turn, which asks the user to say it again.
+
+The agent's progress goes to the voice as silent context, its answer as speech.
+The answer of a run that no spoken request started or joined, such as one that
+another agent's message started, is not spoken. An `error` event ends the call only
+when it refuses an answer; every other one is logged. A call on this machine's
+audio ends after 15 quiet minutes unless `live.idleStopMinutes` is set.
+
 ### Custom live endpoint
 
 Live sessions run on the service `live.provider` picks: Codex with the session's
-ChatGPT (Codex) sign-in, or Stencil Cloud with the Stencil account, billed to the
+ChatGPT (Codex) sign-in, Stencil Cloud with the Stencil account, billed to the
 omp pass (`auto`, the default, uses Codex when signed in to OpenAI Codex, else
-Stencil Cloud). `live.model` picks the voice model on Stencil Cloud; with
+Stencil Cloud), or [OpenAI's API](#openais-api) with the `openai` provider's key.
+`live.model` picks the voice model on Stencil Cloud; with
 `xai/grok-voice-3.0` only `/live` and `live_start` on this machine's own
 microphone work, since that model has no WebRTC for a peer or a remote viewer
 to connect with. Set `live.endpoint` to a server's base URL (for example
 `http://127.0.0.1:8080/v1`) to run every live session (`/live`, `live_start`,
 `live_connect`, extension `startLive`) on that server instead; no Codex or Stencil
 sign-in is needed, and offline mode (`models.offline`) allows it. Empty uses
-`live.provider`. The server speaks the public
+`live.provider`; `live.provider: openai` ignores it. The server speaks the public
 OpenAI Realtime WebRTC API relative to the base:
 
 1. `POST {base}/realtime/calls` with the SDP offer as the body

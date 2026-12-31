@@ -9,7 +9,7 @@ omp has three voice features. They are independent: turn on the ones you want.
 
 | You want to | Use | What it needs |
 | --- | --- | --- |
-| Talk with omp hands-free | Live voice, `/live` | A ChatGPT sign-in, or your own realtime voice server |
+| Talk with omp hands-free | Live voice, `/live` | A ChatGPT sign-in, an OpenAI API key, or your own realtime voice server |
 | Speak a prompt instead of typing it | Dictation | `stt.enabled`, and a speech model that omp downloads once |
 | Hear omp's replies | Speech output | `speech.enabled`, and a small voice model that omp downloads once |
 
@@ -32,6 +32,14 @@ Say what you want, the same way you would type it. A realtime voice model listen
 | <Kbd>Ctrl</Kbd>+<Kbd>L</Kbd> | End the call |
 
 Live voice uses your ChatGPT account. Sign in with `/login openai-codex`. See [Providers](/docs/providers).
+
+### Pay with an OpenAI API key
+
+To bill calls to your OpenAI API key instead, set the service:
+
+<Command text="omp config set live.provider openai" />
+
+omp uses the key and base URL of the `openai` provider, so a gateway you set there gets the calls too. The voice is OpenAI's default one, and `live.voice` does not change it. A call ends after 15 minutes without speech or work.
 
 ### Change the voice model
 
@@ -177,7 +185,8 @@ The tool uses the `speech` role. By default that is the local voice, which write
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `live.voice` | unset | Voice of live calls. Defaults to your ChatGPT account's voice on Codex. |
-| `live.endpoint` | unset | Your own realtime voice server. Unset uses ChatGPT. |
+| `live.provider` | `auto` | Service of live calls: `codex` (ChatGPT), `stencil`, or `openai` (your API key). |
+| `live.endpoint` | unset | Your own realtime voice server. Unset uses `live.provider`. |
 | `live.apiKey` | unset | Key sent to `live.endpoint`. |
 | `stt.enabled` | `false` | Turns dictation on. |
 | `stt.submitTrigger` | `never` | When dictation sends the prompt. |
