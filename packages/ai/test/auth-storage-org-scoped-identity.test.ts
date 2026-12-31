@@ -91,6 +91,26 @@ describe("anthropic org-scoped credential identity", () => {
 		},
 	);
 
+	it("keeps an Anthropic Console grant of another omp beside the same org's subscription grant, and uses only the latter", async () => {
+		const consoleGrant = (suffix: string) => ({
+			...orgCredential(suffix, TEAM_ORG),
+			workspaceId: "wrkspc_console",
+			loginProvider: "anthropic-console",
+		});
+		const keys = [`${EMAIL_KEY}|org:${TEAM_ORG}`, `${EMAIL_KEY}|org:${TEAM_ORG}|workspace:wrkspc_console`];
+		await save("team", TEAM_ORG);
+		await fixture.store.upsertAuthCredential("anthropic", consoleGrant("console"));
+		await save("team-renewed", TEAM_ORG);
+		await fixture.store.upsertAuthCredential("anthropic", consoleGrant("console-renewed"));
+		expectIdentities(...keys);
+
+		await fixture.auth.reload();
+		expect(fixture.auth.credentials.list("anthropic").map(({ credential }) => credential)).toEqual([
+			expect.objectContaining({ access: "access-team-renewed" }),
+		]);
+		expectIdentities(...keys);
+	});
+
 	it("claims an org-only row with recovered identity but never claims in reverse", async () => {
 		await save("anonymous", TEAM_ORG, "org");
 		expectIdentities(`org:${TEAM_ORG}`);

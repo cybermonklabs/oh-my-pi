@@ -1,5 +1,5 @@
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
-import { providerPauseReason, providerPauseRevision } from "../registry/oauth";
+import { providerPauseReason, providerPauseRevision, refreshesStoredLogin } from "../registry/oauth";
 import { logger } from "@oh-my-pi/pi-utils";
 import { credentialDataMatches, resolveCredentialIdentityKey, serializeCredential } from "./sqlite-credential-store";
 import type { BlockStoreHealth } from "./blocks";
@@ -122,6 +122,8 @@ export class CredentialPool implements CredentialsApi {
 	 * but a process that runs without subscribers for a long time shouldn't grow this unboundedly).
 	 */
 	#pendingDisabledEvents: CredentialDisabledEvent[] = [];
+	/** Row ids of the logins left unused ({@link #leavesUnused}), each logged once. */
+	readonly #unusedLogins = new Set<number>();
 	#generation = 1;
 	#generationListeners: Set<(generation: number) => void> = new Set();
 	#closed = false;
@@ -398,9 +400,12 @@ export class CredentialPool implements CredentialsApi {
 		for (const [provider, stored] of this.#loaded) this.#cache(provider, stored);
 	}
 
-	/** Caches `stored` for `provider` unless it is paused, bumping the generation on change. */
+	/** Caches the logins of `stored` this omp can use for `provider`, none while it is paused, bumping the generation on change. */
 	#cache(provider: string, stored: StoredCredential[], localMutation = true): void {
-		const credentials = providerPauseReason(provider) === undefined ? stored : [];
+		const credentials =
+			providerPauseReason(provider) === undefined
+				? stored.filter(entry => !this.#leavesUnused(provider, entry))
+				: [];
 		const current = this.#data.get(provider) ?? [];
 		if (storedCredentialArraysEqual(current, credentials)) return;
 		const trackedBearerFingerprints = this.#oauthBearerFingerprints.get(provider);
@@ -439,6 +444,23 @@ export class CredentialPool implements CredentialsApi {
 			if (history.includes(fingerprint)) return credentialId;
 		}
 		return undefined;
+	}
+
+	/**
+	 * A stored login that only another omp can refresh: a refresh through this one's client would fail and disable it,
+	 * so it stays in the store unused, for that omp. A broker refreshes the logins it serves itself.
+	 */
+	#leavesUnused(provider: string, { id, credential }: StoredCredential): boolean {
+		if (credential.type !== "oauth" || credential.refresh === REMOTE_REFRESH_SENTINEL) return false;
+		if (refreshesStoredLogin(provider, credential)) return false;
+		if (!this.#unusedLogins.has(id)) {
+			this.#unusedLogins.add(id);
+			logger.warn("A stored login of another omp stays unused: this omp cannot refresh it", {
+				provider,
+				loginProvider: credential.loginProvider,
+			});
+		}
+		return true;
 	}
 
 	#resolveOAuthDedupeIdentityKey(provider: string, credential: OAuthCredential): string | null {

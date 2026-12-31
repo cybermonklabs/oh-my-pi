@@ -293,3 +293,13 @@ export function getOAuthProviders(): OAuthProviderInfo[] {
 export function getOAuthCredentialProvider(providerId: string): string {
 	return getOAuthProviders().find(provider => provider.id === providerId)?.storeCredentialsAs ?? providerId;
 }
+
+/**
+ * Whether this omp can refresh the grant stored under `provider`. A grant refreshes through the login of the provider
+ * it is stored under, which serves the login aliases this omp knows; one that another omp's login minted
+ * (`loginProvider`, such as an Anthropic Console sign-in kept under `anthropic`) does not.
+ */
+export function refreshesStoredLogin(provider: string, credential: Pick<OAuthCredentials, "loginProvider">): boolean {
+	const { loginProvider } = credential;
+	return !loginProvider || loginProvider === provider || getOAuthCredentialProvider(loginProvider) === provider;
+}
