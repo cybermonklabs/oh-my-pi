@@ -202,6 +202,20 @@ describe("print mode working indicator", () => {
 		expect(stdio.out()).toBe("final answer\n");
 	});
 
+	// The sign-out row above is this row's control: the same routing, for a source the base already names.
+	it("writes a notice that a completed background result missed the transcript to stderr in text mode", async () => {
+		const delayed = createDelayedSession("final answer");
+		const leftOut =
+			"Background job job-1 finished while this session was closing; its result could not be added to the transcript.";
+		await runDelayed(delayed, { mode: "text" }, () => {
+			// AgentSession's RESULT_LEFT_OUT_NOTICE_SOURCE, written out: a test file that imports a name its commit lacks
+			// loads at no commit before it.
+			delayed.emit({ type: "notice", level: "warning", message: leftOut, source: "background-results" });
+		});
+		expect(stdio.err()).toBe(`Working...\nWarning: ${leftOut}\n`);
+		expect(stdio.out()).toBe("final answer\n");
+	});
+
 	it("flushes late JSON advisor events after catch-up before disposing", async () => {
 		let subscriber: ((event: AgentSessionEvent) => void) | undefined;
 		const fixture = createCatchupSession(assistantText("advisor-aware answer"), () =>

@@ -18,6 +18,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
+import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
@@ -139,6 +140,24 @@ function expectAnnouncedMention(calls: readonly { context: Context }[], text: st
 	expect(noticeIndexes).toEqual([messageIndex - 1]);
 	expect(texts[messageIndex - 1]).toContain("`m1`");
 	expect(texts.join("\n")).not.toContain("^openai/gpt-test");
+}
+
+/** The content of every custom entry `manager` writes to its transcript from now on, one JSON text per entry. */
+function customEntryTexts(manager: SessionManager): () => string[] {
+	const texts: string[] = [];
+	const append = manager.appendCustomMessageEntry.bind(manager);
+	spyOn(manager, "appendCustomMessageEntry").mockImplementation(
+		(...args: Parameters<SessionManager["appendCustomMessageEntry"]>) => {
+			texts.push(JSON.stringify(args[1]));
+			return append(...args);
+		},
+	);
+	return () => [...texts];
+}
+
+/** The entries among `texts` that hold the job result's text. */
+function resultEntries(texts: string[]): string[] {
+	return texts.filter(text => text.includes("BUILD_RESULT_TEXT"));
 }
 
 describe("AgentSession aside delivery", () => {
@@ -747,13 +766,16 @@ describe("AgentSession aside delivery", () => {
 
 	/**
 	 * Another run takes the agent while the turn of a job's result is prepared, so that run takes the result as an
-	 * aside. `firstResponse` answers the other run's first request.
+	 * aside. `firstResponse` answers the other run's first request. The session writes to `sessionManager`, in memory
+	 * unless a caller gives a store on disk. Returns the outcome of the delivery's receipt so far, the message of the
+	 * error it was discarded with, and the custom entries the session wrote to its transcript.
 	 */
 	async function deliverJobResultDuringAnotherRun(
 		firstResponse: MockHandler,
 		duringPreparation?: (current: AgentSession) => void,
+		sessionManager: SessionManager = SessionManager.inMemory(tempDir.path()),
 	) {
-		const sessionManager = SessionManager.inMemory(tempDir.path());
+		const written = customEntryTexts(sessionManager);
 		const runtime = new ExtensionRuntime();
 		const extension = await loadExtensionFromFactory(
 			pi => {
@@ -794,16 +816,18 @@ describe("AgentSession aside delivery", () => {
 		const receipt = enqueue.mock.results[0]?.value as Promise<void> | undefined;
 		if (!receipt) throw new Error("Expected the job result's delivery");
 		let outcome: "delivered" | "discarded" | undefined;
+		let discardReason: string | undefined;
 		const settled = receipt.then(
 			() => {
 				outcome = "delivered";
 			},
-			() => {
+			(error: unknown) => {
 				outcome = "discarded";
+				discardReason = error instanceof Error ? error.message : String(error);
 			},
 		);
 		for (let turn = 0; turn < 50; turn++) await setImmediate();
-		return { current, mock, settled, outcome: () => outcome };
+		return { current, mock, settled, written, outcome: () => outcome, discardReason: () => discardReason };
 	}
 
 	it("keeps a job result's receipt pending while its aside waits for the running turn, and discards it when newSession clears the aside first", async () => {
@@ -837,10 +861,10 @@ describe("AgentSession aside delivery", () => {
 		expect(JSON.stringify(mock.calls[1]?.context.messages)).toContain("BUILD_RESULT_TEXT");
 	});
 
-	it("discards a job result's receipt when the session is disposed during the preparation of the result's turn while another run takes the agent", async () => {
+	it("keeps a job result in the transcript, settling its receipt, when the session is disposed during the preparation of the result's turn while another run takes the agent", async () => {
 		const release = Promise.withResolvers<void>();
 		let disposed: Promise<void> | undefined;
-		const { settled, outcome } = await deliverJobResultDuringAnotherRun(
+		const { settled, outcome, written } = await deliverJobResultDuringAnotherRun(
 			// The other run streams until released, through the dispose's abort too.
 			async () => {
 				await release.promise;
@@ -851,12 +875,392 @@ describe("AgentSession aside delivery", () => {
 			},
 		);
 		if (!disposed) throw new Error("Expected the dispose to start during the preparation");
-		expect(outcome()).toBe("discarded");
+		// No turn of a disposed session takes the result, so the dispose writes it to the transcript without a turn,
+		// which settles its receipt, rather than leaving the flush to discard it or hand it to the other run.
+		const atDispose = { outcome: outcome(), kept: resultEntries(written()).length };
 
 		release.resolve();
 		await disposed;
 		await settled;
+		for (let turn = 0; turn < 50; turn++) await setImmediate();
+		// Written once: neither the other run nor the end of the preparation writes it again.
+		const seen = { atDispose, outcome: outcome(), kept: resultEntries(written()).length };
+		console.log(`[preparation dispose] ${JSON.stringify(seen)}`);
+		expect(seen).toEqual({ atDispose: { outcome: "delivered", kept: 1 }, outcome: "delivered", kept: 1 });
 	}, 15_000);
+
+	/**
+	 * A job result's IRC wake waits out a session switch that does not commit. The result waits as an aside for another
+	 * run, an abort strands it, and the stranded aside wakes a turn of its own. That wake holds in
+	 * `whenWorkPoolYieldSettled` (a pooled turn's yield transition in flight, here held by the test) while a switch
+	 * aborts it, bumps the session generation and waits in `setSessionFile`, which then refuses it. Released then, the
+	 * wake's preparation ends cancelled and it waits in its generation check for the switch, whose rollback puts the
+	 * generation back. `alone`: nothing else happens. `dispose`: the session is disposed while the switch waits.
+	 */
+	async function waitOutUncommittedSwitch(mode: "alone" | "dispose") {
+		const disposeDuringWait = mode === "dispose";
+		const sessionDir = path.join(tempDir.path(), "sessions");
+		const targetFile = await createTargetSessionFile(sessionDir);
+
+		const delivered = await deliverJobResultDuringAnotherRun(
+			{ content: ["working"], delayMs: 60_000 },
+			undefined,
+			SessionManager.create(tempDir.path(), sessionDir),
+		);
+		const { current } = delivered;
+		// The result waits as an aside for the other run.
+		expect(delivered.outcome()).toBeUndefined();
+		const named: string[] = [];
+		current.subscribe(event => {
+			if (event.type === "notice" && event.message.includes("job-1")) named.push(event.message);
+		});
+
+		const wakeWaiting = Promise.withResolvers<void>();
+		const releaseWake = Promise.withResolvers<void>();
+		const settled = current.whenWorkPoolYieldSettled.bind(current);
+		spyOn(current, "whenWorkPoolYieldSettled").mockImplementation(async () => {
+			wakeWaiting.resolve();
+			await releaseWake.promise;
+			return settled();
+		});
+		const switchHeld = Promise.withResolvers<void>();
+		const releaseSwitch = Promise.withResolvers<void>();
+		const setSessionFileSpy = spyOn(SessionManager.prototype, "setSessionFile").mockImplementation(async () => {
+			switchHeld.resolve();
+			await releaseSwitch.promise;
+			throw new Error("forced switch failure");
+		});
+		let switched: Promise<unknown> | undefined;
+		try {
+			// The abort ends the other run before it takes the aside; the stranded result wakes a turn of its own.
+			await current.abort();
+			await wakeWaiting.promise;
+			switched = current.switchSession(targetFile).then(
+				() => "switched",
+				(error: unknown) => (error instanceof Error ? error.name : String(error)),
+			);
+			// The switch has aborted the wake's setup and bumped the generation; it waits before it can roll back.
+			await switchHeld.promise;
+			releaseWake.resolve();
+			for (let turn = 0; turn < 50; turn++) await setImmediate();
+			// The wake waits for the switch: nothing has settled the result yet.
+			const waitedForSwitch = delivered.outcome() === undefined;
+			const disposal = disposeDuringWait ? current.dispose() : undefined;
+			releaseSwitch.resolve();
+			const switchOutcome = await switched;
+			await disposal;
+			await delivered.settled;
+			if (!disposeDuringWait) await current.waitForIdle();
+			for (let turn = 0; turn < 50; turn++) await setImmediate();
+			return {
+				waitedForSwitch,
+				switchOutcome,
+				outcome: delivered.outcome(),
+				discardReason: delivered.discardReason(),
+				kept: resultEntries(delivered.written()).length,
+				named: named.length,
+				modelSaw: delivered.mock.calls.some(call =>
+					JSON.stringify(call.context.messages).includes("BUILD_RESULT_TEXT"),
+				),
+			};
+		} finally {
+			releaseWake.resolve();
+			releaseSwitch.resolve();
+			await switched;
+			setSessionFileSpy.mockRestore();
+		}
+	}
+
+	it("control: a job result whose wake waited out a switch that rolled back by itself still reaches a turn", async () => {
+		const seen = await waitOutUncommittedSwitch("alone");
+		console.log(`[switch-window control] ${JSON.stringify(seen)}`);
+		expect({
+			waitedForSwitch: seen.waitedForSwitch,
+			rolledBack: seen.switchOutcome !== "switched",
+			outcome: seen.outcome,
+			modelSaw: seen.modelSaw,
+		}).toEqual({ waitedForSwitch: true, rolledBack: true, outcome: "delivered", modelSaw: true });
+	}, 15_000);
+
+	it("names a job result when the session is disposed while its wake waits out a switch that does not commit", async () => {
+		const seen = await waitOutUncommittedSwitch("dispose");
+		console.log(`[switch-window dispose] ${JSON.stringify(seen)}`);
+		// The dispose saw the switch's generation, not the wake's, so it kept nothing of the wake's then. The switch
+		// paused the agent subscription, which a disposed session never resumes, so after the rollback no transcript
+		// takes the result: the user is told which job's result it could not keep.
+		expect({
+			waitedForSwitch: seen.waitedForSwitch,
+			rolledBack: seen.switchOutcome !== "switched",
+			kept: seen.kept,
+			named: seen.named,
+			outcome: seen.outcome,
+			modelSaw: seen.modelSaw,
+		}).toEqual({ waitedForSwitch: true, rolledBack: true, kept: 0, named: 1, outcome: "discarded", modelSaw: false });
+	}, 15_000);
+
+	/**
+	 * A job result's idle turn whose wake turn observer runs `observe` (the observer an IRC host sets, here the test's)
+	 * when its preparation has ended. Returns the outcome of the result's receipt, the result entries the session wrote
+	 * and the notices that named the job.
+	 */
+	async function deliverJobResultToObserver(observe: (current: AgentSession) => Promise<void> | undefined) {
+		const manager = new AsyncJobManager({});
+		const sessionManager = SessionManager.inMemory(tempDir.path());
+		const written = customEntryTexts(sessionManager);
+		const { session: current } = createSession({
+			responses: [{ content: ["done"] }],
+			config: { sessionManager, agentId: "Main", asyncJobManager: manager },
+		});
+		const named: string[] = [];
+		current.subscribe(event => {
+			if (event.type === "notice" && event.message.includes("job-1")) named.push(event.message);
+		});
+		const enqueue = spyOn(current.yieldQueue, "enqueueWithReceipt");
+		// Boxed: resolving with the dispose's promise itself would adopt it.
+		const observed = Promise.withResolvers<{ disposal: Promise<void> | undefined }>();
+		current.setIrcWakeTurnObserver(() => {
+			observed.resolve({ disposal: observe(current) });
+			return undefined;
+		});
+		try {
+			manager.register("bash", "build", async () => "BUILD_RESULT_TEXT", { id: "job-1", ownerId: "Main" });
+			const { disposal } = await observed.promise;
+			const receipt = enqueue.mock.results[0]?.value as Promise<void> | undefined;
+			if (!receipt) throw new Error("Expected the job result's delivery");
+			const outcome = await receipt.then(
+				() => "delivered",
+				(error: unknown) => `discarded: ${error instanceof Error ? error.message : String(error)}`,
+			);
+			await disposal;
+			if (!disposal) await current.waitForIdle();
+			for (let turn = 0; turn < 50; turn++) await setImmediate();
+			return {
+				disposedByObserver: disposal !== undefined,
+				outcome,
+				kept: resultEntries(written()).length,
+				named: named.length,
+			};
+		} finally {
+			await current.dispose();
+			await manager.dispose();
+		}
+	}
+
+	it("control: a job result whose wake turn observer lets the turn start is written once", async () => {
+		const seen = await deliverJobResultToObserver(() => undefined);
+		console.log(`[observer control] ${JSON.stringify(seen)}`);
+		expect(seen).toEqual({ disposedByObserver: false, outcome: "delivered", kept: 1, named: 0 });
+	}, 15_000);
+
+	it("keeps a job result in the transcript, settling its receipt, when the wake turn observer disposes the session", async () => {
+		// The observer runs after the preparation, when the turn is still unclaimed: the dispose keeps the result the
+		// wake still holds, as it does for one whose preparation it interrupts, and the wake starts no turn.
+		const seen = await deliverJobResultToObserver(current => current.dispose());
+		console.log(`[observer dispose] ${JSON.stringify(seen)}`);
+		expect(seen).toEqual({ disposedByObserver: true, outcome: "delivered", kept: 1, named: 0 });
+	}, 15_000);
+
+	/**
+	 * The same for an IRC wake: the result waits as an aside for another run, an abort strands it, and the stranded
+	 * aside wakes a turn of its own, whose observer runs `observe` once the preparation has ended. Returns whether the
+	 * IRC wake ran (its pooled-yield wait, `whenWorkPoolYieldSettled`, is called by that wake alone), the outcome of
+	 * the result's receipt, the result entries the session wrote and the notices that named the job.
+	 */
+	async function wakeStrandedJobResultToObserver(observe: (current: AgentSession) => Promise<void> | undefined) {
+		const delivered = await deliverJobResultDuringAnotherRun({ content: ["working"], delayMs: 60_000 });
+		const { current } = delivered;
+		expect(delivered.outcome()).toBeUndefined();
+		const named: string[] = [];
+		current.subscribe(event => {
+			if (event.type === "notice" && event.message.includes("job-1")) named.push(event.message);
+		});
+		let viaIrcWake = false;
+		const settled = current.whenWorkPoolYieldSettled.bind(current);
+		spyOn(current, "whenWorkPoolYieldSettled").mockImplementation(() => {
+			viaIrcWake = true;
+			return settled();
+		});
+		// Boxed: resolving with the dispose's promise itself would adopt it.
+		const observed = Promise.withResolvers<{ disposal: Promise<void> | undefined }>();
+		current.setIrcWakeTurnObserver(() => {
+			observed.resolve({ disposal: observe(current) });
+			return undefined;
+		});
+		// The abort ends the other run before it takes the aside; the stranded result wakes a turn of its own.
+		await current.abort();
+		const { disposal } = await observed.promise;
+		await delivered.settled;
+		await disposal;
+		if (!disposal) await current.waitForIdle();
+		for (let turn = 0; turn < 50; turn++) await setImmediate();
+		return {
+			viaIrcWake,
+			disposedByObserver: disposal !== undefined,
+			outcome: delivered.outcome(),
+			kept: resultEntries(delivered.written()).length,
+			named: named.length,
+		};
+	}
+
+	it("control: a job result whose IRC wake turn observer lets the turn start is written once", async () => {
+		const seen = await wakeStrandedJobResultToObserver(() => undefined);
+		console.log(`[irc observer control] ${JSON.stringify(seen)}`);
+		expect(seen).toEqual({ viaIrcWake: true, disposedByObserver: false, outcome: "delivered", kept: 1, named: 0 });
+	}, 15_000);
+
+	it("keeps a job result in the transcript, settling its receipt, when the IRC wake turn observer disposes the session", async () => {
+		const seen = await wakeStrandedJobResultToObserver(current => current.dispose());
+		console.log(`[irc observer dispose] ${JSON.stringify(seen)}`);
+		expect(seen).toEqual({ viaIrcWake: true, disposedByObserver: true, outcome: "delivered", kept: 1, named: 0 });
+	}, 15_000);
+
+	it("keeps a job result once, settling its receipt, when the session is disposed while the result's IRC wake waits to prepare its turn", async () => {
+		// The stranded result's IRC wake waits for a pooled-yield transition (`whenWorkPoolYieldSettled`, called by that
+		// wake alone) and then for its turn's preparation; the session is disposed in that wait. The dispose keeps the
+		// result the wake holds, and the wake, which then finds the session disposed, does not write it again.
+		const delivered = await deliverJobResultDuringAnotherRun({ content: ["working"], delayMs: 60_000 });
+		const { current } = delivered;
+		expect(delivered.outcome()).toBeUndefined();
+		const named: string[] = [];
+		current.subscribe(event => {
+			if (event.type === "notice" && event.message.includes("job-1")) named.push(event.message);
+		});
+		const reached = Promise.withResolvers<void>();
+		let disposal: Promise<void> | undefined;
+		const yieldSettled = current.whenWorkPoolYieldSettled.bind(current);
+		spyOn(current, "whenWorkPoolYieldSettled").mockImplementation(() => {
+			queueMicrotask(() => {
+				disposal ??= current.dispose();
+				reached.resolve();
+			});
+			return yieldSettled();
+		});
+		// The abort ends the other run before it takes the aside; the stranded result wakes a turn of its own.
+		await current.abort();
+		const disposedInWait = await Promise.race([reached.promise.then(() => true), Bun.sleep(5_000).then(() => false)]);
+		await disposal;
+		for (let turn = 0; turn < 50; turn++) await setImmediate();
+		const seen = {
+			disposedInWait,
+			outcome: delivered.outcome(),
+			kept: resultEntries(delivered.written()).length,
+			named: named.length,
+		};
+		console.log(`[irc preparation dispose] ${JSON.stringify(seen)}`);
+		expect(seen).toEqual({ disposedInWait: true, outcome: "delivered", kept: 1, named: 0 });
+	}, 15_000);
+
+	/**
+	 * The stranded job result's IRC wake (as above) meets a compaction that is replacing the context and waits behind
+	 * it (`SessionMaintenance.waitForContextReplacement`, held here from the abort on). `where` picks the wait that the
+	 * hold catches: the wake's own (`"wake"`, a wait in `#startIrcWake`), or the idle delivery window's before the
+	 * wake starts (`"window"`), while the records are still in the IRC queue. With `dispose` the session is disposed
+	 * during the held wait, and the compaction ends after that. Returns whether the hold caught a wait, whether the
+	 * wake began its turn's preparation before the compaction ended (`whenWorkPoolYieldSettled`, which only an IRC
+	 * wake calls), whether the dispose ended within 5 s (well within its wait for format steps, RESULT_DELAY_BOUND_MS,
+	 * 10 s), the outcome of the result's receipt as the dispose returned and at the end, the result entries the
+	 * session wrote and the notices that named the job.
+	 */
+	async function holdStrandedJobResultBehindCompaction(dispose: boolean, where: "wake" | "window" = "wake") {
+		const delivered = await deliverJobResultDuringAnotherRun({ content: ["working"], delayMs: 60_000 });
+		const { current } = delivered;
+		expect(delivered.outcome()).toBeUndefined();
+		const named: string[] = [];
+		current.subscribe(event => {
+			if (event.type === "notice" && event.message.includes("job-1")) named.push(event.message);
+		});
+		let wakePrepared = false;
+		const yieldSettled = current.whenWorkPoolYieldSettled.bind(current);
+		spyOn(current, "whenWorkPoolYieldSettled").mockImplementation(() => {
+			wakePrepared = true;
+			return yieldSettled();
+		});
+		const parkedWait = Promise.withResolvers<void>();
+		const compaction = Promise.withResolvers<void>();
+		let held = false;
+		const hold = spyOn(SessionMaintenance.prototype, "waitForContextReplacement").mockImplementation(() => {
+			if (held || new Error().stack?.includes("startIrcWake") !== (where === "wake")) return undefined;
+			held = true;
+			parkedWait.resolve();
+			return compaction.promise;
+		});
+		try {
+			// The abort ends the other run before it takes the aside; the stranded result waits for its wake.
+			await current.abort();
+			const parked = await Promise.race([parkedWait.promise.then(() => true), Bun.sleep(5_000).then(() => false)]);
+			for (let turn = 0; turn < 50; turn++) await setImmediate();
+			const preparedWhileParked = wakePrepared;
+			const disposeStarted = performance.now();
+			const disposal = dispose && parked ? current.dispose() : undefined;
+			for (let turn = 0; turn < 50; turn++) await setImmediate();
+			compaction.resolve();
+			await disposal;
+			const disposeFast = disposal !== undefined && performance.now() - disposeStarted < 5_000;
+			const outcomeAtDispose = disposal ? delivered.outcome() : undefined;
+			if (!disposal && parked) {
+				await delivered.settled;
+				await current.waitForIdle();
+			}
+			for (let turn = 0; turn < 50; turn++) await setImmediate();
+			return {
+				parked,
+				preparedWhileParked,
+				disposed: disposal !== undefined,
+				disposeFast,
+				outcomeAtDispose,
+				outcome: delivered.outcome(),
+				kept: resultEntries(delivered.written()).length,
+				named: named.length,
+			};
+		} finally {
+			compaction.resolve();
+			hold.mockRestore();
+		}
+	}
+
+	it("control: a job result whose IRC wake parked behind a compaction is written once when the compaction ends", async () => {
+		const seen = await holdStrandedJobResultBehindCompaction(false);
+		console.log(`[parked wake control] ${JSON.stringify(seen)}`);
+		expect(seen).toEqual({
+			parked: true,
+			preparedWhileParked: false,
+			disposed: false,
+			disposeFast: false,
+			outcome: "delivered",
+			kept: 1,
+			named: 0,
+		});
+	}, 40_000);
+
+	it("keeps a job result in the transcript, settling its receipt, when the session is disposed while the result's IRC wake waits out a compaction", async () => {
+		const seen = await holdStrandedJobResultBehindCompaction(true);
+		console.log(`[parked wake dispose] ${JSON.stringify(seen)}`);
+		expect(seen).toEqual({
+			parked: true,
+			preparedWhileParked: false,
+			disposed: true,
+			disposeFast: true,
+			outcomeAtDispose: "delivered",
+			outcome: "delivered",
+			kept: 1,
+			named: 0,
+		});
+	}, 40_000);
+
+	it("control: a dispose does not wait for a job result that the IRC queue holds for the idle delivery window", async () => {
+		// The dispose writes the queued record (`IrcBridge.flushPending`); its receipt waits for a turn, which the
+		// dispose's wait for format steps does not wait for.
+		const held = await holdStrandedJobResultBehindCompaction(true, "window");
+		const seen = {
+			parked: held.parked,
+			disposed: held.disposed,
+			disposeFast: held.disposeFast,
+			kept: held.kept,
+			named: held.named,
+		};
+		console.log(`[queued wake dispose] ${JSON.stringify(seen)}`);
+		expect(seen).toEqual({ parked: true, disposed: true, disposeFast: true, kept: 1, named: 0 });
+	}, 40_000);
 
 	it("does not wake a stranded aside into an agent disconnected by an in-flight newSession()", async () => {
 		// newSession() disconnects the agent before bumping the generation; an aside resolving in that
