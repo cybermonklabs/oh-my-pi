@@ -2681,11 +2681,12 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 						&& hashall(k, cx, vp)
 					{
 						// bash hashes the find as spelled ([`probe::bash_entries`]).
-						let (entry, chkdot) = search
+						let (_spelled, chkdot) = search
 							.entries
 							.get(search.idx)
 							.cloned()
 							.unwrap_or_else(|| (path.clone(), false));
+						let entry = path.clone();
 						let mark = if chkdot { Record::CMD_CHKDOT } else { 0 };
 						let hits = match state::record(cx.store, vp, Key::CmdHash(BStr::new(&name))) {
 							Ok(Some(Record::CmdHash { path: old, hits })) if *old == entry => {
