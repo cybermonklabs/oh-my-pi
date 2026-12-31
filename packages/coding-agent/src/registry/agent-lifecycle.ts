@@ -573,7 +573,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				// Nor may a park dispose a session in the middle of a turn. A turn can start without ensureLive (a person
 				// typing into the focused agent prompts its session directly), so nothing cancels this park; for a session
 				// homed on another thread, its run state reaches this thread only after the run starts there.
-				if (session.turnInFlight || ref.status !== "idle") {
+				if (ref.status !== "idle") {
 					if (ref.status === "idle") this.#keepIdle(id, owner);
 					return;
 				}
