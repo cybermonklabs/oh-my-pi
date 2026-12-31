@@ -157,10 +157,23 @@ for (const stage of ["candidate read", "per-row transaction"] as const) {
 			expect(outcome).toEqual({ deleted: undefined });
 			const rows = await db.sql(`SELECT session_id FROM ${db.leaseTable}`);
 			expect(rows.map(row => String(row.session_id)).sort()).toEqual([marker, stale]);
-			// The marker committed before either failure: a later sweep still observes the hourly exclusion.
-			expect(await sweeper.sweepExpiredLeases()).toBeUndefined();
+			// The marker committed before either failure: another store still observes the hourly exclusion.
+			const other = await db.open({
+				lease: STILL,
+				load: false,
+				wrap: client =>
+					recordingClient(client, [], {
+						recording: () => false,
+						answer: sql => (sql === "SELECT VERSION() AS version" ? [{ version: "10.5.99-MariaDB" }] : undefined),
+					}),
+			});
+			expect(await other.sweepExpiredLeases()).toBeUndefined();
+			const kept = await db.sql(`SELECT session_id FROM ${db.leaseTable}`);
+			expect(kept.map(row => String(row.session_id)).sort()).toEqual([marker, stale]);
+			// This store meets its own fresh marker and runs the per-row stage again: the stale row goes.
+			expect(await sweeper.sweepExpiredLeases()).toEqual([stale]);
 			const remaining = await db.sql(`SELECT session_id FROM ${db.leaseTable}`);
-			expect(remaining.map(row => String(row.session_id)).sort()).toEqual([marker, stale]);
+			expect(remaining.map(row => String(row.session_id)).sort()).toEqual([marker]);
 		},
 	);
 }

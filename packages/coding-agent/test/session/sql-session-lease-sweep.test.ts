@@ -251,6 +251,76 @@ describe("the sweep of expired lease rows", () => {
 			);
 		}
 
+		it.skipIf(!url || adapter !== "mysql" || !rowByRowAvailable)(
+			`runs the per-row stage again at its own fresh marker after the marker transaction's reply is lost, on ${adapter} (row by row)`,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const live = session(6);
+				const writer = await db.open({ claims: false });
+				await writer.writeText(live.file, transcript(live.id, "live"));
+				await writer.drain();
+				const holder = await db.open({ lease: STILL });
+				const release = await holder.acquireSessionClaim?.(live.id, live.file);
+				expect(release).toBeTruthy();
+				try {
+					await leaseRow(db, "stale-2d-a", 2 * DAY_MS);
+					await leaseRow(db, "stale-2d-b", 2 * DAY_MS + 5000);
+					// The marker transaction commits and its reply is lost: the store gets an error after the
+					// server committed the marker, and its per-row stage never runs.
+					const lost = new Error("the marker transaction's COMMIT reply was lost");
+					let markerWritten = false;
+					let armed = true;
+					const sweeper = await db.open({
+						lease: STILL,
+						load: false,
+						wrap: client => {
+							const wrapped = recordingClient(
+								client,
+								statement => {
+									if (/^(INSERT INTO|UPDATE) /.test(statement.sql) && statement.values.includes(MARKER))
+										markerWritten = true;
+								},
+								{ answer: asForm("row by row") },
+							);
+							return {
+								...wrapped,
+								transaction: async callback => {
+									const result = await wrapped.transaction(callback);
+									if (armed && markerWritten) {
+										armed = false;
+										throw lost;
+									}
+									return result;
+								},
+							};
+						},
+					});
+					const first = await sweeper.sweepExpiredLeases().then(
+						deleted => ({ deleted }),
+						(error: unknown) => ({ rejected: error === lost }),
+					);
+					expect(first).toEqual({ rejected: true });
+					const all = [MARKER, live.id, "stale-2d-a", "stale-2d-b"].sort();
+					expect(await leaseIds(db)).toEqual(all);
+					// Another store meets the fresh marker within the hour: it sweeps nothing.
+					const other = await db.open({
+						lease: STILL,
+						load: false,
+						wrap: client => recordingClient(client, [], { answer: asForm("row by row") }),
+					});
+					expect(await other.sweepExpiredLeases()).toBeUndefined();
+					expect(await leaseIds(db)).toEqual(all);
+					// This store meets its own fresh marker: it runs the per-row stage again and answers that
+					// pass's deletions; the live holder keeps its row and its claim.
+					expect((await sweeper.sweepExpiredLeases())?.sort()).toEqual(["stale-2d-a", "stale-2d-b"]);
+					expect(await leaseIds(db)).toEqual([MARKER, live.id].sort());
+					expect(holder.sessionClaimLost?.(live.id)).toBe(false);
+				} finally {
+					release?.();
+				}
+			},
+		);
+
 		it.skipIf(!url)(
 			`a store's heartbeat attempts no sweep within an hour of opening, counting its attempts, on ${adapter}`,
 			async () => {
