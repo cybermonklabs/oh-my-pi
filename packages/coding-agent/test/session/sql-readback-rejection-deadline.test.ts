@@ -104,9 +104,10 @@ for (const late of [false, true]) {
 			if (!committed || !readRefused) {
 				throw new Error(`UNKNOWN: COMMIT observed=${committed}, verification refusal observed=${readRefused}`);
 			}
-			// The batch fails as indeterminate either way: its repair is refused, or past the deadline never sent.
-			const indeterminate = result instanceof SessionPersistenceIndeterminateError;
-			expect({ repairSent: repairWrites > 0, indeterminate }).toEqual({ repairSent: !late, indeterminate: true });
+			// The batch fails as indeterminate either way: its repair is refused, or past the deadline never sent; the
+			// failure says which (repairAttempted).
+			const reportedRepair = result instanceof SessionPersistenceIndeterminateError ? result.repairAttempted : null;
+			expect({ repairSent: repairWrites > 0, reportedRepair }).toEqual({ repairSent: !late, reportedRepair: !late });
 		} finally {
 			read.mockRestore();
 			write.mockRestore();
