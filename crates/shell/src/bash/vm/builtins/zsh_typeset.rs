@@ -655,7 +655,16 @@ fn typeset_single(
 	let mut usepm: u8 = u8::from(
 		pm.is_some() && (pmf & PM_UNSET == 0 || (ts.posix && pmf & (PM_READONLY | PM_EXPORTED) != 0)),
 	);
-	if usepm == 0 && pm.is_some() && pmf & PM_SPECIAL != 0 {
+	// zsh keeps an unset special and sets it again with its flags (`usepm =
+	// 2`). The global `PATH` that `typeset -h` hid reads as an ordinary
+	// parameter here, but zsh 5.9 keeps it the same way through an unset
+	// ([`params::kept_unset`]): `export PATH=$C` keeps its `-h`, so a later
+	// `local PATH` in a function keeps the command hash table.
+	if usepm == 0
+		&& pm
+			.as_ref()
+			.is_some_and(|p| pmf & PM_SPECIAL != 0 || params::kept_unset(p))
+	{
 		usepm = 2;
 	}
 	let mut newspecial = false;
@@ -857,10 +866,18 @@ fn typeset_single(
 		let print = ts.ops.isset(b'p');
 		let pe = ts.pe;
 		let r = px(ctx, |ex| {
-			params::set_flags(ex, pname, PmFlags::from_bits(flags), width, base)?;
+			params::set_flags_given(
+				ex,
+				pname,
+				PmFlags::from_bits(flags),
+				width,
+				base,
+				PmFlags::from_bits(on),
+			)?;
 			assign(ex, pname, &asg.value, array_param)?;
 			if readonly_on != 0 {
-				params::set_flags(ex, pname, PmFlags::from_bits(flags | readonly_on), width, base)?;
+				let f = PmFlags::from_bits(flags | readonly_on);
+				params::set_flags_given(ex, pname, f, width, base, PmFlags::from_bits(on))?;
 			}
 			let mut out = Vec::new();
 			if print && let Some(p) = params::getparam(ex, pname)? {
@@ -987,6 +1004,29 @@ fn typeset_single(
 		Special::TiedArray(t) if newspecial => Some(t.scalar()),
 		_ => None,
 	});
+	// zsh 5.9 empties the command hash table at `local PATH` and `local
+	// path`: a new special starts empty through its setter. `local -h PATH`
+	// makes a plain parameter and keeps the table. After a global `unset
+	// PATH` (or `unset path`) zsh keeps the special, unset, at level 0, so
+	// `local PATH` in a function is a new special too; here no parameter of
+	// the name is left (`pm` is none). A global `PATH` that `typeset -h` hid
+	// (kept through an unset: [`params::keep_hidden_path`]) reads as an
+	// ordinary parameter here; as in zsh's `newspecial` test, `local PATH`
+	// over it stays ordinary and `local +h PATH` is the special. A new
+	// `PATHEXT` on a Windows engine changes which file a bare name runs
+	// ([`super::resets_hash`]).
+	let special_path = locallevel.is_some()
+		&& on & PM_LOCAL != 0
+		&& on & PM_HIDE == 0
+		&& pname == b"PATH"
+		&& pm
+			.as_ref()
+			.is_none_or(|p| p.scope.is_none() && p.flags.bits() & PM_HIDE != 0 && off & PM_HIDE != 0);
+	let empties_hash = if newspecial || special_path {
+		matches!(pname, b"PATH" | b"path")
+	} else {
+		pname == b"PATHEXT" && super::resets_hash(ctx.k.engine.config().platform, pname)
+	};
 	let r = px(ctx, |ex| {
 		if let Some(partner) = tied_local {
 			let partner = partner.as_bytes();
@@ -1009,6 +1049,9 @@ fn typeset_single(
 				params::refuse_private(ex, pname)?;
 			}
 			create_in(ex, pname, PmFlags::from_bits(flags), (width, base), scope);
+		}
+		if empties_hash {
+			super::flush_hash(&mut ex.k.root, ex.cx.store, ex.vp)?;
 		}
 		assign(ex, pname, &value, array_param)?;
 		if readonly_on != 0 {

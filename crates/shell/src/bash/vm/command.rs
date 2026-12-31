@@ -1431,8 +1431,11 @@ fn expand(
 			state::scope_set(&mut k.root, cx.store, vp, top, &name, Some(var));
 			builtins::emit_assignment_at(k, cx, vp, &name, Level::Dynamic, node);
 		}
-		// bash's `sv_path` runs for a temporary `PATH` too.
+		// bash's `sv_path` runs for a temporary `PATH` too. zsh empties the
+		// table for a builtin or a function only, once the command is
+		// found ([`lookup`]).
 		if !assign_only
+			&& vp.mode.dialect() != crate::bash::ids::Dialect::Zsh
 			&& builtins::resets_hash(k.engine.config().platform, &name)
 			&& let Err(err) = builtins::flush_hash(&mut k.root, cx.store, vp)
 		{
@@ -2408,6 +2411,23 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 		s.target = Some(target);
 		s.via_command = matches!(via, Via::Command | Via::CommandP);
 		s.prefix = prefix;
+		// zsh assigns a temporary `PATH` (`path`; `PATHEXT` on a Windows
+		// engine) through its setter, which empties the command hash table,
+		// only for a builtin or a function, after the redirections: zsh 5.9
+		// keeps a `hash` pin through `PATH=$C p` of an external and drops
+		// it at `PATH=$C :`. The end of a function's scope empties it again
+		// ([`exec::drop_scratch`]).
+		let platform = k.engine.config().platform;
+		let flushes = zsh
+			&& matches!(s.target, Some(Target::Intrinsic(_) | Target::Function(_)))
+			&& s
+				.assigns
+				.iter()
+				.any(|(n, _)| n.as_slice() == b"path" || builtins::resets_hash(platform, n));
+		if flushes && let Err(err) = builtins::flush_hash(&mut k.root, cx.store, vp) {
+			k.fail(err);
+			return Some(Flow::Discard(1));
+		}
 	}
 	if let Some(target) = &st(vp).target
 		&& target.is_path_search()

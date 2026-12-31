@@ -1771,10 +1771,28 @@ fn store_param(ex: &mut Expander<'_, '_>, pm: &Param) -> X<()> {
 	store_param_assignment(ex, pm, false)
 }
 
+/// What a store of a [`Param`] tells zsh's setter of the value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Store {
+	/// A value was assigned or converted: the setter runs.
+	Value,
+	/// Only the flags changed (`export PATH`, `typeset -h PATH`): no value
+	/// goes through the setter.
+	FlagsOnly,
+}
+
 // Arithmetic opts in at the value setter, not after synchronization: a
 // committed value remains an assignment even when a later tie/prompt hook
 // fails.
 fn store_param_assignment(ex: &mut Expander<'_, '_>, pm: &Param, trace: bool) -> X<()> {
+	store_param_as(ex, pm, trace, Store::Value)
+}
+
+/// [`store_param_assignment`]; with [`Store::FlagsOnly`] the search hook
+/// ([`search_var_changed`]) does not run: zsh 5.9 keeps a `hash` pin at
+/// `export PATH`, `typeset -x`, `+x`, `-h` or `-hx PATH` and `readonly
+/// PATH`, which set no value.
+fn store_param_as(ex: &mut Expander<'_, '_>, pm: &Param, trace: bool, store: Store) -> X<()> {
 	if let Some(sp) = pm.special
 		&& !sp.is_plain()
 	{
@@ -1883,8 +1901,21 @@ fn store_param_assignment(ex: &mut Expander<'_, '_>, pm: &Param, trace: bool) ->
 	{
 		super::nameddir::scalar_assigned(ex, &pm.name, s)?;
 	}
-	// zsh `arrfixenv`: a new `PATH` empties the command hash table.
-	if pm.name == "PATH" {
+	if store == Store::FlagsOnly {
+		return Ok(());
+	}
+	search_var_changed(ex, pm.name.as_bytes())
+}
+
+/// zsh `arrfixenv`: a new `PATH` empties the command hash table. On a
+/// Windows engine a new `PATHEXT` changes which file a bare name runs, so
+/// it empties it too ([`builtins::resets_hash`]). The general store
+/// ([`store_param_assignment`]), the store in place of a plain scalar
+/// ([`store_direct`]) and an unset ([`unset_pm`]) call this.
+///
+/// [`builtins::resets_hash`]: crate::bash::vm::builtins::resets_hash
+fn search_var_changed(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<()> {
+	if crate::bash::vm::builtins::resets_hash(ex.k.engine.config().platform, name) {
 		crate::bash::vm::builtins::flush_hash(&mut ex.k.root, ex.cx.store, ex.vp)?;
 	}
 	Ok(())
@@ -2104,6 +2135,9 @@ fn unset_pm(ex: &mut Expander<'_, '_>, pm: &Param) -> X<()> {
 		state::unset_var(&mut ex.k.root, ex.cx.store, ex.vp, &other, state::UnsetKeeps::AllScoped);
 	}
 	drop_shadowing_privates(ex, pm)?;
+	if keep_hidden_path(ex, &pm.name)? {
+		return search_var_changed(ex, &pm.name);
+	}
 	// zsh `unsetparam_pm`: a special parameter is never removed; it stays,
 	// unset, with its flags (`export`, its type), so a later assignment
 	// exports it again.
@@ -2125,7 +2159,7 @@ fn unset_pm(ex: &mut Expander<'_, '_>, pm: &Param) -> X<()> {
 			Level::Dynamic,
 			state::VarEdit::Replace(var),
 		)?;
-		return Ok(());
+		return search_var_changed(ex, &pm.name);
 	}
 	state::unset_var(&mut ex.k.root, ex.cx.store, ex.vp, &pm.name, state::UnsetKeeps::AllScoped);
 	// zsh's `strsetfn(pm, NULL)` empties the variable the other prompt
@@ -2135,7 +2169,60 @@ fn unset_pm(ex: &mut Expander<'_, '_>, pm: &Param) -> X<()> {
 		share_prompt(ex, &pm.name, &BString::default())?;
 	}
 	// zsh `unsetparam_pm` clears `PM_DECLARED` (like ksh, not bash).
-	drop_attrs(ex, &pm.name, Attrs::ZSH_DEFAULTED)
+	drop_attrs(ex, &pm.name, Attrs::ZSH_DEFAULTED)?;
+	// An unset changes the search as an assignment does: on a Windows
+	// engine `unset PATHEXT` empties the command hash table.
+	search_var_changed(ex, &pm.name)
+}
+
+/// zsh `unsetparam_pm` keeps the special `PATH` at level 0, unset, with
+/// its flags: one `typeset -h` hid stays hidden through `unset PATH` (and
+/// `unset path`) and a later assignment ([`kept_unset`]), so a later
+/// `local PATH` in a function is an ordinary parameter and keeps the
+/// command hash table (zsh 5.9). Here the visible
+/// `PATH` that carries [`Attrs::ZSH_HIDE`] stays, unset
+/// ([`Attrs::INVISIBLE`]), as a local one does in any case
+/// ([`state::UnsetKeeps::AllScoped`]); `false` for any other binding, which
+/// the caller removes.
+///
+/// # Errors
+/// [`Stop::Store`] when the store fails.
+pub fn keep_hidden_path(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<bool> {
+	if name != b"PATH" {
+		return Ok(false);
+	}
+	let Some(var) = state::lookup_declared(&ex.k.root, ex.cx.store, ex.vp, name)?
+		.filter(|v| v.attrs.contains(Attrs::ZSH_HIDE))
+		.cloned()
+	else {
+		return Ok(false);
+	};
+	let var = Var {
+		attrs: var
+			.attrs
+			.with(Attrs::INVISIBLE)
+			.without(Attrs::ZSH_DEFAULTED),
+		value: VarValue::Str(BString::default()),
+	};
+	state::edit_var(
+		&mut ex.k.root,
+		ex.cx.store,
+		ex.vp,
+		name,
+		Level::Dynamic,
+		state::VarEdit::Replace(var),
+	)?;
+	Ok(true)
+}
+
+/// A parameter `unset` kept (zsh `unsetparam_pm`), which an assignment
+/// sets again with its flags, `export` included: a stored special, and
+/// the global `PATH` that `typeset -h` hid ([`keep_hidden_path`]). An
+/// unset local hiding `PATH` loses its `-h` with a new value (zsh 5.9's
+/// `${(t)PATH}` is then `scalar-local`).
+pub(crate) fn kept_unset(pm: &Param) -> bool {
+	matches!(pm.special, Some(Special::Plain(i)) if i != u8::MAX)
+		|| (pm.name.as_slice() == b"PATH" && pm.scope.is_none() && pm.flags.contains(PmFlags::HIDE))
 }
 
 /// Drop `attrs` from the visible variable `name` when it has them.
@@ -2799,7 +2886,7 @@ fn store_direct(ex: &mut Expander<'_, '_>, name: &[u8], ty: PmFlags, value: &[u8
 	if ty == PmFlags::SCALAR {
 		super::nameddir::scalar_assigned(ex, name, value)?;
 	}
-	Ok(())
+	search_var_changed(ex, name)
 }
 
 /// zsh `assignaparam` of `name+=(val)` (metafied elements) when `name` is
@@ -2932,9 +3019,9 @@ pub(super) fn assignsparam_meta(
 						pm.flags = pm.flags.without(PmFlags::UNSET);
 						revived = Some(Value::of(pm));
 					},
-					// A stored special `unset` kept (`unsetparam_pm`): set
-					// again with its flags, `export` included.
-					Some(mut pm) if matches!(pm.special, Some(Special::Plain(i)) if i != u8::MAX) => {
+					// A parameter `unset` kept: set again with its flags,
+					// `export` included.
+					Some(mut pm) if kept_unset(&pm) => {
 						pm.flags = pm.flags.without(PmFlags::UNSET);
 						revived = Some(Value::of(pm));
 					},
@@ -3410,13 +3497,13 @@ pub fn setnparam(
 	if was_unset {
 		v = None;
 	}
-	// A stored special `unset` kept (`unsetparam_pm`) is set again with
-	// its flags, `export` included.
+	// A parameter `unset` kept ([`kept_unset`]) is set again with its
+	// flags, `export` included.
 	if v.is_none()
 		&& !sub
 		&& let Some(mut pm) = getparam(ex, name)?
 		&& pm.flags.contains(PmFlags::UNSET)
-		&& matches!(pm.special, Some(Special::Plain(i)) if i != u8::MAX)
+		&& kept_unset(&pm)
 	{
 		pm.flags = pm.flags.without(PmFlags::UNSET);
 		v = Some(Value::of(pm));
@@ -3768,6 +3855,25 @@ pub fn set_flags(
 	width: u16,
 	base: u8,
 ) -> X<()> {
+	set_flags_given(ex, name, flags, width, base, flags)
+}
+
+/// [`set_flags`] where `given` holds the flags the command itself gave
+/// (zsh `typeset_single`'s `on`): zsh applies `-U` through the value's
+/// setter only when the command gives it, so `typeset -x path` over a
+/// unique `path` keeps a `hash` pin and a repeated `typeset -U path`
+/// drops it (zsh 5.9).
+///
+/// # Errors
+/// A math error converting the value, a store failure.
+pub fn set_flags_given(
+	ex: &mut Expander<'_, '_>,
+	name: &[u8],
+	flags: PmFlags,
+	width: u16,
+	base: u8,
+	given: PmFlags,
+) -> X<()> {
 	let Some(mut pm) = getparam(ex, name)? else {
 		createparam(ex, name, flags, width, base, Level::Dynamic);
 		return Ok(());
@@ -3799,7 +3905,8 @@ pub fn set_flags(
 				};
 				state::store_var(&mut ex.k.root, ex.cx.store, ex.vp, scalar, Some(var), Level::Dynamic);
 			}
-			if unique {
+			// The setter runs only when the command gives `-U`.
+			if unique && given.contains(PmFlags::UNIQUE) {
 				store_param(ex, &pm)?;
 			}
 			return Ok(());
@@ -3811,7 +3918,7 @@ pub fn set_flags(
 		}
 		return Ok(());
 	}
-	match new_type {
+	let store = match new_type {
 		PmFlags::INTEGER if !pm.flags.contains(PmFlags::UNSET) => {
 			let n = if text.is_empty() {
 				0
@@ -3819,6 +3926,7 @@ pub fn set_flags(
 				arith::mathevali(ex, &metafy(&text))?
 			};
 			pm.value = PValue::Scalar(int_text(ex, &pm, n)?);
+			Store::Value
 		},
 		PmFlags::EFLOAT | PmFlags::FFLOAT if !pm.flags.contains(PmFlags::UNSET) => {
 			let d = if text.is_empty() {
@@ -3827,6 +3935,7 @@ pub fn set_flags(
 				arith::matheval(ex, &metafy(&text))?.to_float()
 			};
 			pm.value = PValue::Scalar(float_store(d));
+			Store::Value
 		},
 		PmFlags::ARRAY if old_type != PmFlags::ARRAY => {
 			pm.value = PValue::Array(if text.is_empty() {
@@ -3834,12 +3943,23 @@ pub fn set_flags(
 			} else {
 				vec![text]
 			});
+			Store::Value
 		},
-		PmFlags::HASHED if old_type != PmFlags::HASHED => pm.value = PValue::Hash(Vec::new()),
-		PmFlags::SCALAR if old_type != PmFlags::SCALAR => pm.value = PValue::Scalar(text),
-		_ => {},
-	}
-	store_param(ex, &pm)
+		PmFlags::HASHED if old_type != PmFlags::HASHED => {
+			pm.value = PValue::Hash(Vec::new());
+			Store::Value
+		},
+		PmFlags::SCALAR if old_type != PmFlags::SCALAR => {
+			pm.value = PValue::Scalar(text);
+			Store::Value
+		},
+		// `typeset -U` keeps the unique words through the setter
+		// (`uniqarray`, then `arrfixenv`): zsh 5.9 empties the command
+		// hash table at `typeset -U PATH`. Any other flag sets no value.
+		_ if given.contains(PmFlags::UNIQUE) => Store::Value,
+		_ => Store::FlagsOnly,
+	};
+	store_param_as(ex, &pm, false, store)
 }
 
 /// `typeset -T SCALAR array [sep]` (zsh `typeset_single`'s tie handling):

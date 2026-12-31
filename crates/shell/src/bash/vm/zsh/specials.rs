@@ -1970,13 +1970,26 @@ pub fn unset(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8]) -> X<()> {
 			Ok(())
 		},
 		Special::TiedArray(t) => {
-			state::unset_var(
-				&mut ex.k.root,
-				ex.cx.store,
-				ex.vp,
-				t.scalar().as_bytes(),
-				state::UnsetKeeps::AllScoped,
-			);
+			let scalar = t.scalar().as_bytes();
+			let was_set = state::lookup(&ex.k.root, ex.cx.store, ex.vp, scalar)?.is_some();
+			// A global `PATH` that `typeset -h` hid stays, unset and hidden
+			// ([`super::params::keep_hidden_path`]).
+			if !super::params::keep_hidden_path(ex, scalar)? {
+				state::unset_var(
+					&mut ex.k.root,
+					ex.cx.store,
+					ex.vp,
+					scalar,
+					state::UnsetKeeps::AllScoped,
+				);
+			}
+			// zsh `arrfixenv`: `unset path` unsets `PATH` with it and
+			// empties the command hash table, as an assignment does. Over
+			// an unset `PATH` it changes nothing: zsh 5.9 keeps a pin made
+			// after `unset PATH` through a later `unset path`.
+			if was_set && t.scalar() == "PATH" {
+				crate::bash::vm::builtins::flush_hash(&mut ex.k.root, ex.cx.store, ex.vp)?;
+			}
 			Ok(())
 		},
 		Special::Mapfile => crate::bash::vm::builtins::zsh_mod_mapfile::unset_whole(ex),
