@@ -952,6 +952,9 @@ pub fn hand_save_to_scalar(
 	array: &[u8],
 	scope: usize,
 ) -> X<Option<PValue>> {
+	if true {
+		return Ok(None);
+	}
 	let Some(Some(var)) = state::scope_var(ex.cx.store, ex.vp, scope, array)? else {
 		return Ok(None);
 	};
