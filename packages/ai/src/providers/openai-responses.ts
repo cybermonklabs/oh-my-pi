@@ -37,6 +37,8 @@ import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { CapturedHttpErrorResponse, RawHttpRequestDump } from "../utils/http-inspector";
 import {
+	armPreResponseTimeout,
+	armRequestTimer,
 	getOpenAIStreamFirstEventTimeoutMs,
 	getOpenAIStreamIdleTimeoutMs,
 	iterateWithIdleTimeout,
@@ -304,7 +306,8 @@ interface OpenAIResponsesPolledResult {
  * mismatched id, or a failed/cancelled run ends the poll immediately. The
  * whole recovery is bounded by one wall-clock deadline: each request's timeout
  * is clamped to the time left, and no sleep may cross the deadline, so a
- * stalled host cannot hold an already-failed turn past it. Returns the
+ * stalled host cannot hold an already-failed turn past it. The time a dispatch
+ * hold keeps a poll back is added to it. Returns the
  * terminal object, or undefined on give-up/abort.
  *
  * @internal Exported for tests.
@@ -318,7 +321,14 @@ export async function pollOpenAIResponsesResultForCompletion(args: {
 	/** Sleep between polls; defaults to a real wait honoring `signal`. */
 	wait?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }): Promise<Record<string, unknown> | undefined> {
-	const deadline = Date.now() + OPENAI_RESPONSES_RESUME_DEADLINE_MS;
+	let deadline = Date.now() + OPENAI_RESPONSES_RESUME_DEADLINE_MS;
+	const extendDeadline = (wait: Promise<void>): void => {
+		const heldAt = Date.now();
+		const extend = (): void => {
+			deadline += Date.now() - heldAt;
+		};
+		wait.then(extend, extend);
+	};
 	for (let attempt = 0; attempt < OPENAI_RESPONSES_RESUME_MAX_POLLS; attempt++) {
 		if (args.signal?.aborted) return undefined;
 		if (attempt > 0) {
@@ -332,15 +342,17 @@ export async function pollOpenAIResponsesResultForCompletion(args: {
 		}
 		const remainingMs = deadline - Date.now();
 		if (remainingMs <= 0) return undefined;
-		const attemptTimeout = AbortSignal.timeout(
+		const attempted = armPreResponseTimeout(
+			args.signal,
 			Math.min(OPENAI_RESPONSES_RESUME_POLL_ATTEMPT_TIMEOUT_MS, remainingMs),
+			extendDeadline,
 		);
 		let status: number | undefined;
 		let body: OpenAIResponsesPolledResult | undefined;
 		try {
 			const response = await args.fetchImpl(args.url, {
 				headers: args.headers,
-				signal: args.signal ? AbortSignal.any([args.signal, attemptTimeout]) : attemptTimeout,
+				signal: attempted.signal,
 			});
 			status = response.status;
 			if (status === 200) {
@@ -351,6 +363,8 @@ export async function pollOpenAIResponsesResultForCompletion(args: {
 			}
 		} catch {
 			body = undefined;
+		} finally {
+			attempted.clear();
 		}
 		if (status === 200) {
 			if (body?.id !== args.responseId) return undefined;
@@ -1050,11 +1064,10 @@ const streamOpenAIResponsesOnce = (
 				activeRequestParams = requestParams;
 				sentInput = requestParams.input;
 				lastSubmittedRequestWasFullReplay = requestParams.previous_response_id === undefined;
-				let requestTimeout: NodeJS.Timeout | undefined;
+				let disarmRequestTimer: (() => void) | undefined;
 				if (!useWebSocket && requestTimeoutMs !== undefined) {
-					requestTimeout = setTimeout(
-						() => abortTracker.abortLocally(firstEventTimeoutAbortError),
-						requestTimeoutMs,
+					disarmRequestTimer = armRequestTimer(requestSignal, requestTimeoutMs, () =>
+						abortTracker.abortLocally(firstEventTimeoutAbortError),
 					);
 				}
 				try {
@@ -1116,11 +1129,11 @@ const streamOpenAIResponsesOnce = (
 					});
 					// Disarm the first-event watchdog as soon as headers arrive — a slow
 					// onResponse callback must not abort an already-connected stream.
-					clearTimeout(requestTimeout);
+					disarmRequestTimer?.();
 					await notifyProviderResponse(options, response, model, requestId);
 					return events;
 				} finally {
-					clearTimeout(requestTimeout);
+					disarmRequestTimer?.();
 				}
 			};
 			let webSocketFirstEventDeadline: number | undefined;
