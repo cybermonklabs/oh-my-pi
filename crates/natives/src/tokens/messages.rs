@@ -11,9 +11,9 @@
 //! into a recycled buffer.
 //!
 //! Fragments are counted independently and summed, as `countTokens(string[])`
-//! sums them: a fragment boundary never merges tokens. Long fragments' counts
-//! are cached by content hash ([`CountCache`]), so the messages the caller's
-//! per-message memo cannot hold do not re-tokenize on every pass.
+//! sums them: a fragment boundary never merges tokens. When the caller cannot
+//! memoize a message, long fragments' counts are cached by content hash
+//! ([`CountCache`]) so they do not re-tokenize on every pass.
 //!
 //! Replay policy is the caller's: pi-ai decides what of an assistant turn a
 //! reader receives, and `Tokenizer` passes that verdict as a [`ReplayPlan`].
@@ -146,10 +146,14 @@ struct CountCache {
 	recent:       HashMap<u64, CachedCount>,
 	retired:      HashMap<u64, CachedCount>,
 	recent_units: usize,
+	bypass:       bool,
 }
 
 impl CountCache {
 	fn count(&mut self, encoding: utok::Encoding, units: &[u16]) -> u32 {
+		if self.bypass {
+			return encoding.count(units);
+		}
 		// SAFETY: any `u16` slice reads as `size_of_val` initialized bytes, and
 		// `u8` has no alignment requirement.
 		let bytes = unsafe { slice::from_raw_parts(units.as_ptr().cast::<u8>(), size_of_val(units)) };
@@ -177,6 +181,18 @@ impl CountCache {
 			self.recent_units -= replaced.units.len();
 		}
 		tokens
+	}
+}
+
+/// Restores the cache policy if a JS getter or hook counts a nested message.
+struct CachePolicy<'a> {
+	cache:           &'a RefCell<CountCache>,
+	previous_bypass: bool,
+}
+
+impl Drop for CachePolicy<'_> {
+	fn drop(&mut self) {
+		self.cache.borrow_mut().bypass = self.previous_bypass;
 	}
 }
 
@@ -247,6 +263,14 @@ impl MessageCounter {
 		u64::from(self.counts.borrow_mut().count(encoding, units))
 	}
 
+	/// Bytes of UTF-16 text retained in this counter's fragment cache.
+	#[napi(getter)]
+	pub fn cached_text_bytes(&self) -> u32 {
+		let counts = self.counts.borrow();
+		let retired_units: usize = counts.retired.values().map(|entry| entry.units.len()).sum();
+		((counts.recent_units + retired_units) * size_of::<u16>()) as u32
+	}
+
 	/// Tokens a request carrying `message` is charged for it.
 	///
 	/// - `user`, `developer`, `custom`, `hookMessage`, `toolResult`: string
@@ -262,10 +286,23 @@ impl MessageCounter {
 	/// - `fileMention` (`@file`): each file's path, content and image.
 	/// - any other role, or content of the wrong shape: 0.
 	///
+	/// Set `cacheText` to false when the caller memoizes the message's estimate.
+	/// It defaults to true for callers that count the message again.
+	///
 	/// Errors: a missing `plan` on an assistant message, or a throwing getter
 	/// or hook.
-	#[napi(ts_args_type = "message: { readonly role: string }, plan?: ReplayPlan | undefined | null")]
-	pub fn count(&self, env: &Env, message: Unknown<'_>, plan: Option<ReplayPlan>) -> Result<f64> {
+	#[napi(ts_args_type = "message: { readonly role: string }, plan?: ReplayPlan | undefined | \
+	                       null, cacheText?: boolean")]
+	pub fn count(
+		&self,
+		env: &Env,
+		message: Unknown<'_>,
+		plan: Option<ReplayPlan>,
+		cache_text: Option<bool>,
+	) -> Result<f64> {
+		let previous_bypass =
+			mem::replace(&mut self.counts.borrow_mut().bypass, cache_text == Some(false));
+		let _cache_policy = CachePolicy { cache: &self.counts, previous_bypass };
 		let js = Js::new(env)?;
 		let message = message.raw();
 		let mut tally = Tally { js: &js, counter: self, tokens: 0, extra: 0.0 };

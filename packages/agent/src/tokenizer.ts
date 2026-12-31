@@ -516,7 +516,7 @@ export class Tokenizer {
 		// Eviction counts the transcript at full price, then compaction walks it
 		// again at the floor. Share one measurement wherever those prices agree.
 		const payload = reasoningPayload(message);
-		const result = this.#measureMessage(message, floored, false, payload);
+		const result = this.#measureMessage(message, floored, false, payload, false);
 		if (floored || payload === "none") entry.floored = result;
 		if (!floored || payload === "none") entry.default = result;
 		return result;
@@ -620,13 +620,16 @@ export class Tokenizer {
 		excludeEncryptedReasoning: boolean,
 		latestTurn: boolean,
 		payload = reasoningPayload(message),
+		cacheText = true,
 	): number {
 		if (message.role === "toolResult" && message.collapsedAt !== undefined) return 0;
 		// A row kept out of context (a `!!` run, an excluded custom message) is in no
 		// request, so it costs nothing however large it is; the native counter's own
 		// execution guard covers `!!`/`$$` only.
 		if (isExcludedFromContext(message)) return 0;
-		if (message.role !== "assistant") return this.#counter.count(message) + this.#clipTokens(message);
+		if (message.role !== "assistant") {
+			return this.#counter.count(message, undefined, cacheText) + this.#clipTokens(message);
+		}
 		const replayed = this.#replayedReasoningTokens(message);
 		const plan = this.#replayPlan(message, excludeEncryptedReasoning, latestTurn, replayed);
 		// Unreported reasoning prices its signature; clear thinking text so the summary is not counted twice.
@@ -641,8 +644,8 @@ export class Tokenizer {
 						),
 					}
 				: message;
-		if (payload !== "opaque") return this.#counter.count(target, plan);
-		return this.#countAssistantWithOpaqueReplay(target, plan, excludeEncryptedReasoning, latestTurn);
+		if (payload !== "opaque") return this.#counter.count(target, plan, cacheText);
+		return this.#countAssistantWithOpaqueReplay(target, plan, excludeEncryptedReasoning, latestTurn, cacheText);
 	}
 
 	/** Count the replayed summary once and strip opaque bytes before handing the turn to MessageCounter. */
@@ -651,6 +654,7 @@ export class Tokenizer {
 		plan: natives.ReplayPlan,
 		excludeEncryptedReasoning: boolean,
 		latestTurn: boolean,
+		cacheText: boolean,
 	): number {
 		const invalidStop = message.stopReason === "aborted" || message.stopReason === "error";
 		const keepsLatestSignatures = latestTurn && message.api === "anthropic-messages";
@@ -700,7 +704,7 @@ export class Tokenizer {
 			adjustedContent.push(block);
 		}
 		const adjusted: AssistantMessage = { ...message, content: adjustedContent };
-		return extraTokens + this.#counter.count(adjusted, plan);
+		return extraTokens + this.#counter.count(adjusted, plan, cacheText);
 	}
 
 	/**
