@@ -15,7 +15,7 @@ use super::{Control, Ctx, Need, Outcome, R};
 use crate::bash::{
 	diag::Diag,
 	ids::IntrinsicId,
-	pattern::zsh::{PatFlags, Pattern, tokenize},
+	pattern::zsh::{PatFlags, Pattern, remnulargs, tokenize},
 	syntax::zsh::{tok, tok::tail},
 	vm::{
 		expand::{Expander, Stop, X},
@@ -363,6 +363,29 @@ impl ZPat {
 	/// zsh `pattry` of raw bytes `s`.
 	pub fn matches(&self, s: &[u8]) -> bool {
 		self.pat.matches(&tok::metafy(s), &self.env.env())
+	}
+
+	/// Compile builtin argument `text` (raw bytes) as a zsh pattern, as
+	/// [`pattern_arg`] does, but with no message: no program when it does
+	/// not compile (zsh's `patcompile` returning NULL to a caller that
+	/// prints nothing, as `zmodload -F -m` does). Also returns the
+	/// argument as zsh leaves it, metafied: tokenized, then without its
+	/// quote tokens (`patcompile` runs `remnulargs` on it in place before
+	/// it compiles, so also when it fails). zsh compares that text as a
+	/// plain name.
+	pub fn compile_quiet(
+		ctx: &mut Ctx<'_, '_>,
+		text: &[u8],
+	) -> Result<(Vec<u8>, Option<Self>), Need> {
+		let mut t = tok::metafy(text);
+		tokenize(&mut t);
+		remnulargs(&mut t);
+		let r = zx(ctx, |ex| {
+			let pat = zpattern::compile(ex, &t, PatFlags::NONE)?;
+			let env = zpattern::char_env(ex)?;
+			Ok(Self { pat, env })
+		})?;
+		Ok((t, r.ok()))
 	}
 }
 

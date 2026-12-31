@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
 	Ctx, Need, R, done,
-	zsh_args::{Ops, ZPat, pattern_arg, zx},
+	zsh_args::{Ops, ZPat, zx},
 	zsh_print::charset,
 	zsh_quote::{Charset, niceformat, quotedzputs},
 };
@@ -32,6 +32,7 @@ use crate::bash::{
 	diag::Diag,
 	ids::IntrinsicId,
 	store::{Key, KeyBuf, MiscKey, Record, StateStore, StoreError},
+	syntax::zsh::tok,
 	vm::{
 		Cx, Kernel,
 		expand::{Expander, X},
@@ -312,15 +313,19 @@ const INFIX: u8 = 8;
 const CHECKAUTO: u8 = 16;
 
 /// A feature to enable (`+x`/`x`) or disable (`-x`), a pattern with
-/// `zmodload -m` (zsh `struct feature_enables`).
+/// `zmodload -m` (zsh `struct feature_enables`). `s` is metafied, as zsh
+/// holds it; with `-m` the text after the sign is what `patcompile` left
+/// of it (tokenized, without quote tokens), and zsh compares that text
+/// with a name when the pattern did not compile.
 struct Fe {
 	s:   BString,
 	pat: Option<ZPat>,
 }
 
 impl Fe {
-	fn plain(s: impl Into<BString>) -> Self {
-		Self { s: s.into(), pat: None }
+	/// The feature named by raw bytes `s`.
+	fn plain(s: &[u8]) -> Self {
+		Self { s: tok::metafy(s).into(), pat: None }
 	}
 
 	/// The feature text without its sign.
@@ -331,12 +336,31 @@ impl Fe {
 		}
 	}
 
-	fn matches(&self, feature: &str) -> bool {
+	/// [`Self::bare`] as zsh prints it (`nicezputs` untokenizes).
+	fn printable(&self) -> BString {
+		printable(self.bare())
+	}
+
+	/// The whole argument, sign included, as zsh prints it.
+	fn printable_arg(&self) -> BString {
+		printable(&self.s)
+	}
+
+	/// zsh `pattry` of the program, else `strcmp` of the text, against
+	/// the raw `name`.
+	fn matches(&self, name: &[u8]) -> bool {
 		match &self.pat {
-			Some(p) => p.matches(feature.as_bytes()),
-			None => self.bare() == feature.as_bytes(),
+			Some(p) => p.matches(name),
+			None => self.bare() == tok::metafy(name).as_slice(),
 		}
 	}
+}
+
+/// Metafied, tokenized `s` as zsh prints it (`nicezputs` untokenizes).
+fn printable(s: &[u8]) -> BString {
+	let mut t = s.to_vec();
+	tok::untokenize(&mut t);
+	tok::unmetafy(&t).into()
 }
 
 /// zsh `hasher`.
@@ -857,13 +881,14 @@ impl Tables {
 					0,
 					IGNORE | REMOVE,
 				);
-				if let Some(list) = enables.as_deref_mut() {
-					let before = list.len();
-					let al_str = al.to_str_lossy();
-					list.retain(|fe| !fe.matches(&al_str));
-					if list.len() != before {
-						ret = 1;
-					}
+				// zsh drops only the first enable that names it: its loop
+				// ends after one removal, and a later one gets its own
+				// `has no such feature`.
+				if let Some(list) = enables.as_deref_mut()
+					&& let Some(k) = list.iter().position(|fe| fe.matches(&al))
+				{
+					list.remove(k);
+					ret = 1;
 				}
 			}
 		}
@@ -875,7 +900,7 @@ impl Tables {
 				let on = fe.s.first() != Some(&b'-');
 				let mut found = false;
 				for (fi, f) in d.features().enumerate() {
-					if fe.matches(f) {
+					if fe.matches(f.as_bytes()) {
 						want[fi] = on;
 						found = true;
 						if fe.pat.is_none() {
@@ -893,7 +918,7 @@ impl Tables {
 						msgs.push(Msg::Warn(format!(
 							"module `{}' {what}: `{}'",
 							self.mods[i].name,
-							fe.bare().as_bstr()
+							fe.printable()
 						)));
 					}
 					return 1;
@@ -1069,7 +1094,7 @@ impl Tables {
 		match feature {
 			None => self.require_module(msgs, module, None, false),
 			Some(f) => {
-				let mut fe = vec![Fe::plain(feature_name(prefix, f))];
+				let mut fe = vec![Fe::plain(&feature_name(prefix, f))];
 				self.require_module(msgs, module, Some(&mut fe), false)
 			},
 		}
@@ -2620,34 +2645,25 @@ fn zmodload_features(
 		msgs.push(Msg::Nam(nam, "-F requires a module name".into()));
 		return Ok(1);
 	};
-	let pats: Option<Vec<ZPat>> = if o(b'm') {
-		let mut v = Vec::with_capacity(args.len());
-		for a in args {
-			let a = match a.first() {
-				Some(b'+' | b'-') => &a[1..],
-				_ => a.as_slice(),
-			};
-			let Some(p) = pattern_arg(ctx, a)? else {
-				return Ok(1);
-			};
-			v.push(p);
+	// zsh compiles each `-m` pattern with no message: one that does not
+	// compile leaves a NULL program, and the argument is then compared as
+	// a plain name (`setfeatureenables`: `has no such feature`). Either
+	// way the argument after its sign is left tokenized and without quote
+	// tokens, and a plain comparison or a message uses that text.
+	let mut fes: Vec<Fe> = Vec::with_capacity(args.len());
+	for a in args {
+		if !o(b'm') {
+			fes.push(Fe::plain(a));
+			continue;
 		}
-		Some(v)
-	} else {
-		None
-	};
-	let fmatch = |iarg: usize, f: &str| -> bool {
-		let arg = &args[iarg];
-		if let Some(p) = &pats {
-			p[iarg].matches(f.as_bytes())
-		} else {
-			let a = match arg.first() {
-				Some(b'+' | b'-') => &arg[1..],
-				_ => arg.as_slice(),
-			};
-			a == f.as_bytes()
-		}
-	};
+		let n = usize::from(matches!(a.first(), Some(b'+' | b'-')));
+		let (kept, pat) = ZPat::compile_quiet(ctx, &a[n..])?;
+		let mut s = BString::from(&a[..n]);
+		s.extend_from_slice(&kept);
+		fes.push(Fe { s, pat });
+	}
+	let pat = |iarg: usize| fes[iarg].pat.as_ref();
+	let fmatch = |iarg: usize, f: &str| fes[iarg].matches(f.as_bytes());
 	if o(b'l') || o(b'L') || o(b'e') {
 		let param = ops.arg(b'P').map(BString::from);
 		let found = t.find(modname, true).map(|(i, _)| i);
@@ -2657,13 +2673,11 @@ fn zmodload_features(
 			};
 			let autos = t.mods[i].autoloads.clone().unwrap_or_default();
 			if o(b'e') {
-				for a in args {
-					let (sense, f) = match a.first() {
-						Some(b'+') => (true, &a[1..]),
-						Some(b'-') => (false, &a[1..]),
-						_ => (true, a.as_slice()),
-					};
-					if autos.iter().any(|x| x == f) != sense {
+				// zsh `linknodebystring`: each name against the argument's
+				// text as a plain string, also under `-m` (never a pattern).
+				for fe in &fes {
+					let sense = fe.s.first() != Some(&b'-');
+					if autos.iter().any(|x| tok::metafy(x) == fe.bare()) != sense {
 						return Ok(1);
 					}
 				}
@@ -2717,21 +2731,21 @@ fn zmodload_features(
 						return Ok(1);
 					}
 					found = true;
-					if pats.is_none() {
+					if pat(iarg).is_none() {
 						break;
 					}
 				}
 			}
 			if !found {
 				if !o(b'e') {
-					let what = if pats.is_some() {
+					let what = if pat(iarg).is_some() {
 						"has no feature matching"
 					} else {
 						"has no such feature"
 					};
 					msgs.push(Msg::Nam(
 						nam,
-						format!("module `{}' {what}: `{}'", modname.as_bstr(), a.as_bstr()),
+						format!("module `{}' {what}: `{}'", modname.as_bstr(), fes[iarg].printable_arg()),
 					));
 				}
 				return Ok(1);
@@ -2741,11 +2755,13 @@ fn zmodload_features(
 			return Ok(0);
 		}
 		// When listing, zsh compares a plain feature argument with its
-		// sign still on (`strcmp(*fp, *argp)`): `+b:x` selects nothing.
+		// sign still on (`strcmp(*fp, *argp)`): `+b:x` selects nothing. A
+		// `-m` pattern that did not compile is such a plain argument here
+		// (zsh 5.9 calls `pattry` on its NULL program and crashes).
 		let printed = |f: &str| {
 			args.is_empty()
-				|| (0..args.len()).any(|iarg| match &pats {
-					Some(p) => p[iarg].matches(f.as_bytes()),
+				|| (0..args.len()).any(|iarg| match pat(iarg) {
+					Some(p) => p.matches(f.as_bytes()),
 					None => args[iarg].as_slice() == f.as_bytes(),
 				})
 		};
@@ -2805,15 +2821,7 @@ fn zmodload_features(
 		}
 		return Ok(t.autofeatures(msgs, Some(&nam), Some(modname), args, 0, IGNORE));
 	}
-	let mut fe: Vec<Fe> = match pats {
-		Some(ps) => args
-			.iter()
-			.zip(ps)
-			.map(|(a, p)| Fe { s: a.clone(), pat: Some(p) })
-			.collect(),
-		None => args.iter().map(|a| Fe::plain(a.clone())).collect(),
-	};
-	Ok(t.require_module(msgs, modname, Some(&mut fe), o(b's')))
+	Ok(t.require_module(msgs, modname, Some(&mut fes), o(b's')))
 }
 
 /// `zmodload -P NAME`: assign `list` to the array `NAME` (zsh
