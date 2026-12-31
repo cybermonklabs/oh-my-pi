@@ -5301,8 +5301,6 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				claimSending(send);
 				const left = Math.max(1, Math.ceil(deadline - performance.now()));
 				await transaction.unsafe(`SET LOCAL lock_timeout = ${left}`);
-				// Nor once the setting's answer came after the wait.
-				claimSending(send);
 				const sentAt = performance.now();
 				return { sentAt, wrote: (await run(transaction, write, values)).length > 0 };
 			}).catch((err: unknown) => {
