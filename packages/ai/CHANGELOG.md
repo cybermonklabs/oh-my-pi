@@ -18,6 +18,7 @@
 
 ### Fixed
 
+- A rate limit that Anthropic reports inside its stream goes back to the caller after one request. Before, the adapter sent the whole request again up to ten times within a minute, against the same limit, when no other model could take the turn.
 - `X-Claude-Code-Session-Id` names the parent conversation for a side request that reads its prompt cache, as the other routing headers do. A gateway that pins a conversation to one Anthropic organization by this header sent the side request to another one, which wrote the whole conversation to its own cache.
 - A request over the `google-generative-ai` API names a discovered model as its endpoint listed it (`google/<model>` at some gateways). Before, it sent the shortened id, and the gateway did not know the model.
 - A stored login that only another omp can refresh, such as an Anthropic Console sign-in kept under `anthropic`, stays in the store unused. Before, the first start deleted it or the subscription login of the same organization as a duplicate.

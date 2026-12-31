@@ -848,6 +848,12 @@ const ANTHROPIC_STREAM_ERROR_STATUS: Readonly<Record<string, number>> = {
 };
 
 /**
+ * A rate limit reported inside the stream. The caller waits it out: each repeat here would be one more whole
+ * request against the same limit.
+ */
+class AnthropicStreamRateLimitError extends AIError.ProviderHttpError {}
+
+/**
  * Turn an in-stream `error` frame into a structured error. Inside an open
  * envelope (`midMessage`) a retryable non-429 error reads as an envelope truncation.
  */
@@ -875,7 +881,9 @@ function createAnthropicSseStreamError(data: string, midMessage: boolean): Error
 	const rejection =
 		httpStatus === undefined
 			? new AIError.ProviderResponseError(text, { provider: "anthropic", kind: "output" })
-			: new AIError.ProviderHttpError(text, httpStatus, { code: errorType });
+			: httpStatus === 429
+				? new AnthropicStreamRateLimitError(text, httpStatus, { code: errorType })
+				: new AIError.ProviderHttpError(text, httpStatus, { code: errorType });
 	if (!midMessage || httpStatus === 429 || !AIError.isProviderRetryableError(rejection)) return rejection;
 	const fields = [errorType ? `type=${errorType}` : undefined, errorCode ? `code=${errorCode}` : undefined]
 		.filter(field => field !== undefined)
@@ -3374,6 +3382,7 @@ const streamAnthropicOnce = (
 						(isTransientEnvelopeFailure && !streamedReplayUnsafeContent) ||
 						(!isLocalIdleTimeout &&
 							!isSchemaMismatch &&
+							!(streamFailure instanceof AnthropicStreamRateLimitError) &&
 							beforeContent &&
 							AIError.isProviderRetryableError(streamFailure));
 					// A caller that can send the request to another model gets a rate
