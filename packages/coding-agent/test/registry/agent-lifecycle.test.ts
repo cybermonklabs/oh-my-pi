@@ -48,6 +48,41 @@ function gatedSessionStub() {
 	return { ...stub, disposing, finish };
 }
 
+/**
+ * A session stub whose IRC wake state the test sets. `state.mirrored` is what {@link AgentSession.ircWakesPending}
+ * reads on this thread, `state.home` what the session's home thread answers now
+ * ({@link AgentSession.ircWakesPendingNow}); `homedOn` other than `main` makes it the handle of a session homed on
+ * another thread.
+ */
+function wakeStateStub(homedOn = "main") {
+	const stub = makeSessionStub();
+	const listeners = new Set<() => void>();
+	const state = { mirrored: false, home: false, asked: 0 };
+	Object.defineProperties(stub.session, {
+		instanceKey: { value: `${homedOn}:1` },
+		ircWakesPending: { get: () => state.mirrored },
+	});
+	Object.assign(stub.session, {
+		ircWakesPendingNow: async () => {
+			state.asked++;
+			return state.home;
+		},
+		subscribeWakeState: (listener: () => void) => {
+			listeners.add(listener);
+			return () => {
+				listeners.delete(listener);
+			};
+		},
+	});
+	/** Changes the wake state at home and on this thread at once, and tells the observers, as the session does. */
+	const set = (pending: boolean) => {
+		state.mirrored = pending;
+		state.home = pending;
+		for (const listener of [...listeners]) listener();
+	};
+	return { ...stub, state, set };
+}
+
 /** Settle the async park chain (timer callback → park() → dispose → setStatus). */
 async function flushAsync(): Promise<void> {
 	for (let i = 0; i < 5; i++) await Promise.resolve();
@@ -275,9 +310,9 @@ describe("AgentLifecycleManager", () => {
 			const busy = adoptIdle("Cap-Busy", 1);
 			registry.setStatus("Cap-Busy", "running");
 			adoptIdle("Cap-Old", 1);
-			const owed = makeSessionStub().session;
-			Object.assign(owed, { ircWakesPending: true });
-			adoptIdle("Cap-Owed", 1, owed);
+			const owed = wakeStateStub();
+			owed.set(true);
+			adoptIdle("Cap-Owed", 1, owed.session);
 			await flushAsync();
 			expect(registry.get("Cap-Busy")).toMatchObject({ status: "running", session: busy });
 			expect(["Cap-Old", "Cap-Owed"].every(isLive)).toBe(true);
@@ -286,6 +321,22 @@ describe("AgentLifecycleManager", () => {
 			await flushAsync();
 			expect(registry.get("Cap-Old")?.status).toBe("parked");
 			expect(["Cap-Busy", "Cap-Owed"].every(isLive)).toBe(true);
+		});
+
+		it("parks the extra idle agent once an owed IRC wake ends without a turn", async () => {
+			adoptIdle("Wake-Old", 1);
+			const owed = wakeStateStub();
+			owed.set(true);
+			adoptIdle("Wake-Owed", 1, owed.session);
+			await flushAsync();
+			// A session owing an IRC turn neither counts nor parks: one idle agent, at the cap.
+			expect(["Wake-Old", "Wake-Owed"].every(isLive)).toBe(true);
+
+			// The wake ends without running a turn (it failed before dispatch): no status changes, only the wake state.
+			owed.set(false);
+			await flushAsync();
+			expect(registry.get("Wake-Old")).toMatchObject({ status: "parked", session: null });
+			expect(isLive("Wake-Owed")).toBe(true);
 		});
 
 		it("a cap <= 0 never parks", async () => {
@@ -1011,6 +1062,28 @@ describe("AgentLifecycleManager", () => {
 		vi.advanceTimersByTime(TTL);
 		await flushAsync();
 		expect(registry.get("Park-Rearm")?.status).toBe("parked");
+		expect(stub.disposeCalls()).toBe(1);
+	});
+
+	it("keeps a session homed on another thread whose home owes an IRC wake its mirror does not show yet", async () => {
+		vi.useFakeTimers();
+		const stub = wakeStateStub("worker-1");
+		// The home has started a wake; its publish of the new state has not reached this thread.
+		stub.state.home = true;
+		registerIdleSub("Stale-Mirror", stub.session);
+		lifecycle.adopt("Stale-Mirror", { idleTtlMs: TTL });
+
+		vi.advanceTimersByTime(TTL);
+		await flushAsync();
+		expect(registry.get("Stale-Mirror")).toMatchObject({ status: "idle", session: stub.session });
+		expect(stub.disposeCalls()).toBe(0);
+		expect(stub.state.asked).toBe(1);
+
+		// The wake ends at home: the re-armed timer parks the agent.
+		stub.set(false);
+		vi.advanceTimersByTime(TTL);
+		await flushAsync();
+		expect(registry.get("Stale-Mirror")).toMatchObject({ status: "parked", session: null });
 		expect(stub.disposeCalls()).toBe(1);
 	});
 

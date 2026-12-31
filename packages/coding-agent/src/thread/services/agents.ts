@@ -326,6 +326,9 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 			bridge.forward(listener, forward => session.subscribe(event => forward(toWireData(event)))),
 		subscribeRunState: (bridge, session, listener) =>
 			bridge.forward(listener, forward => session.subscribeRunState(forward)),
+		subscribeWakeState: (bridge, session, listener) =>
+			bridge.forward(listener, forward => session.subscribeWakeState(forward)),
+		ircWakesPendingNow: (_bridge, session) => session.ircWakesPendingNow(),
 		prompt: (_bridge, session, text, options) => session.prompt(text, options),
 		steer: (_bridge, session, text, images, options) => session.steer(text, images, options),
 		abort: (_bridge, session, options) => session.abort(options),
