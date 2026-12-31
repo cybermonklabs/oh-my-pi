@@ -835,8 +835,8 @@ class CodexStreamRuntime {
 	closedToolCallKeys = new Set<string>();
 	/**
 	 * Set when routing cannot tell which call a tool call's item belongs to: its ids name two open calls, or
-	 * name no call at the output index of a call that owns an id. Then no call of the turn runs: it ends at
-	 * `length`.
+	 * name no call while its output index, or its order, leads to a call that owns an id. Then no call of the
+	 * turn runs: it ends at `length`.
 	 */
 	keysDisagree = false;
 	callIds = new ResponsesCallIds();
@@ -2712,10 +2712,11 @@ class CodexStreamProcessor {
 		// routes `output_item.done` to the block that received `output_item.added`.
 		// A tool call's item binds to the call its id or call id names, whatever its
 		// output index says. Ids that name only a closed call, two open calls, or no
-		// call at the output index of a call that owns an id bind to none: no other
-		// call takes the item, no second call starts, and native history keeps no
-		// second item with the call's ids. In the last two cases routing cannot tell
-		// which call the item belongs to, so no call of the turn runs.
+		// call, while its output index (or, without one, the latest open item) leads
+		// to a call that owns an id, bind to none: no other call takes the item, no
+		// second call starts, and native history keeps no second item with the call's
+		// ids. In the last two cases routing cannot tell which call the item belongs
+		// to, so no call of the turn runs.
 		const itemId = "id" in item && typeof item.id === "string" ? item.id : "";
 		const callId = "call_id" in item && typeof item.call_id === "string" ? item.call_id : "";
 		const isToolCall = responsesToolCallKind(item.type) !== undefined;
@@ -2738,7 +2739,10 @@ class CodexStreamProcessor {
 				typeof rawEvent.output_index === "number" && Number.isFinite(rawEvent.output_index)
 					? Math.trunc(rawEvent.output_index)
 					: undefined;
-			const holder = outputIndex === undefined ? undefined : runtime.openItemsByOutputIndex.get(outputIndex);
+			const holder =
+				outputIndex === undefined
+					? runtime.openItemForEvent(rawEvent)
+					: runtime.openItemsByOutputIndex.get(outputIndex);
 			if (
 				"call_id" in item &&
 				(itemId || callId) &&
@@ -2746,8 +2750,9 @@ class CodexStreamProcessor {
 				runtime.ownsAnId(holder)
 			) {
 				runtime.keysDisagree = true;
+				const place = outputIndex === undefined ? "without an output index, after" : "at the output index of";
 				logger.warn(
-					"[codex] a tool call item's ids name no call, at the output index of a call that owns an id; no tool call of the turn runs, and the turn ends at length",
+					`[codex] a tool call item's ids name no call, ${place} a call that owns an id; no tool call of the turn runs, and the turn ends at length`,
 					{ itemId, callId, outputIndex },
 				);
 				return;
