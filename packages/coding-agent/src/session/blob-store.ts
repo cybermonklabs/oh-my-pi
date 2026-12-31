@@ -15,6 +15,187 @@ import type { LazyFrameData } from "@oh-my-pi/snapcompact";
 export { BLOB_HASH_RE, BLOB_PREFIX, isBlobRef };
 
 /**
+ * A blob reference in text: {@link BLOB_PREFIX} and the 64 hex digits after it, wherever it stands and in any
+ * letter case. A load resolves only the lowercase spelling ({@link parseBlobRef}); reading the others too keeps
+ * every blob some reader kept before this rule was shared, since `omp gc --blobs` read them. The match takes only
+ * the prefix and reads the digits ahead, so the scan goes on right after the prefix: a reference whose last digit
+ * is the `b` that starts the next one does not hide that next one. That is the only way two references overlap,
+ * since a prefix starts with `b` and then `l`, which is no hex digit.
+ */
+const BLOB_REF_IN_TEXT = new RegExp(`${BLOB_PREFIX}(?=([0-9a-f]{64}))`, "gi");
+
+/** What each JSON string escape of one character after the backslash stands for. */
+const JSON_SHORT_ESCAPES: Record<string, string> = {
+	'"': '"',
+	"\\": "\\",
+	"/": "/",
+	b: "\b",
+	f: "\f",
+	n: "\n",
+	r: "\r",
+	t: "\t",
+};
+
+const HEX_DIGITS_4 = /^[0-9a-fA-F]{4}$/;
+const HEX_DIGITS_UP_TO_3 = /^[0-9a-fA-F]{0,3}$/;
+
+/**
+ * JSON text with its string escapes decoded (`\u0062` reads as `b`, `\\` as one backslash), as `JSON.parse`
+ * decodes the strings a load reads, in text that arrives in pieces. Outside a string JSON has no backslash, so
+ * the escapes are decoded wherever they stand. An escape a piece cuts waits for the next one; at the end of the
+ * text it is never decoded, and a reference cannot end in it, since it starts with a backslash. A backslash that
+ * starts no escape JSON allows is kept as it stands.
+ */
+class JsonEscapeDecoder {
+	/** The escape the text so far ends inside: a backslash, and `u` with up to three hex digits after it. */
+	#cut: string;
+
+	/** A decoder that goes on after text that ended inside the escape `cut` (none by default). */
+	constructor(cut = "") {
+		this.#cut = cut;
+	}
+
+	/** The escape the text so far ends inside, which the next piece completes. */
+	get cut(): string {
+		return this.#cut;
+	}
+
+	/** The decoded text of `piece`, after the text before it. */
+	decode(piece: string): string {
+		const text = this.#cut + piece;
+		this.#cut = "";
+		let at = text.indexOf("\\");
+		if (at < 0) return text;
+		let decoded = "";
+		let from = 0;
+		for (; at >= 0; at = text.indexOf("\\", from)) {
+			decoded += text.slice(from, at);
+			const kind = text[at + 1];
+			if (kind === undefined) {
+				this.#cut = text.slice(at);
+				return decoded;
+			}
+			if (kind === "u") {
+				const digits = text.slice(at + 2, at + 6);
+				if (HEX_DIGITS_4.test(digits)) {
+					decoded += String.fromCharCode(Number.parseInt(digits, 16));
+					from = at + 6;
+					continue;
+				}
+				if (at + 6 > text.length && HEX_DIGITS_UP_TO_3.test(digits)) {
+					this.#cut = text.slice(at);
+					return decoded;
+				}
+			}
+			decoded += JSON_SHORT_ESCAPES[kind] ?? `\\${kind}`;
+			from = at + 2;
+		}
+		return decoded + text.slice(from);
+	}
+}
+
+/** The hash, in lowercase, of every reference {@link BLOB_REF_IN_TEXT} finds in `text` as it stands. */
+function addRefsAsWritten(text: string, into: Set<string>): void {
+	for (const match of text.matchAll(BLOB_REF_IN_TEXT)) into.add(match[1]!.toLowerCase());
+}
+
+/**
+ * Add to `into` the hash, in lowercase, of every blob reference `text` names ({@link BLOB_REF_IN_TEXT}),
+ * overlapping ones included: each the text holds as it stands, and each it holds once its JSON string escapes are
+ * decoded ({@link JsonEscapeDecoder}), as a load reads it (`\u0062lob:sha256:…` names a blob). Every reader that
+ * decides which blobs a transcript names takes this rule: the reference rows a SQL store writes, `omp gc --blobs`
+ * (its reading sweep and `--backfill-refs`) and `omp session pack`. A load resolves a subset of these: an image
+ * value that is exactly a lowercase reference.
+ */
+export function addBlobRefHashes(text: string, into: Set<string>): void {
+	addRefsAsWritten(text, into);
+	// Only a `\u` escape can decode to a character of a reference; each other escape decodes to one that is not.
+	if (text.includes("\\u")) addRefsAsWritten(new JsonEscapeDecoder().decode(text), into);
+}
+
+/** The hashes of the blob references `text` names, as {@link addBlobRefHashes} finds them. */
+export function blobRefHashes(text: string): Set<string> {
+	const hashes = new Set<string>();
+	addBlobRefHashes(text, hashes);
+	return hashes;
+}
+
+/**
+ * Characters at the end of a text seen so far that a reference ending in a later piece can start in: one fewer
+ * than a reference spans ({@link BLOB_PREFIX} and 64 hex digits). One that ends in the text so far is found in it.
+ */
+const BLOB_REF_OPEN_CHARS = BLOB_PREFIX.length + 64 - 1;
+
+/** The references {@link addRefsAsWritten} finds in a text that arrives in pieces, one a piece edge cuts too. */
+class RefsAsWrittenScanner {
+	/** The last {@link BLOB_REF_OPEN_CHARS} characters of the text so far. */
+	#tail: string;
+
+	constructor(
+		readonly into: Set<string>,
+		tail = "",
+	) {
+		this.#tail = tail;
+	}
+
+	/** The last characters of the text so far, where a reference that ends in a later piece can start. */
+	get tail(): string {
+		return this.#tail;
+	}
+
+	add(piece: string): void {
+		// A reference that starts in the tail and ends in `piece` ends within its first BLOB_REF_OPEN_CHARS characters.
+		addRefsAsWritten(this.#tail + piece.slice(0, BLOB_REF_OPEN_CHARS), this.into);
+		addRefsAsWritten(piece, this.into);
+		this.#tail = (piece.length >= BLOB_REF_OPEN_CHARS ? piece : this.#tail + piece).slice(-BLOB_REF_OPEN_CHARS);
+	}
+}
+
+/**
+ * Where a {@link BlobRefScanner} stopped: the end of the text so far as it stands and decoded, and the escape it
+ * ends inside, which is all a reference that ends in a later piece needs from it.
+ */
+export interface BlobRefCarry {
+	readonly asWritten: string;
+	readonly decoded: string;
+	readonly cut: string;
+}
+
+/**
+ * The blob references a text that arrives in pieces names, the ones {@link addBlobRefHashes} finds in the
+ * whole text: also one that straddles two or more pieces, found where the end of the text so far meets the
+ * next piece, in the text as it stands and in its decoded text, where a piece edge can cut an escape too.
+ */
+export class BlobRefScanner {
+	/** The hashes found so far. */
+	readonly hashes: Set<string>;
+	readonly #asWritten: RefsAsWrittenScanner;
+	readonly #decoded: RefsAsWrittenScanner;
+	readonly #decoder: JsonEscapeDecoder;
+
+	/**
+	 * A scanner that adds the hashes it finds to `into`. With `carry` ({@link BlobRefCarry}, another scanner's
+	 * {@link carry}), it goes on where that one stopped, and finds only the references that end in what it adds.
+	 */
+	constructor(into: Set<string> = new Set(), carry?: BlobRefCarry) {
+		this.hashes = into;
+		this.#asWritten = new RefsAsWrittenScanner(into, carry?.asWritten);
+		this.#decoded = new RefsAsWrittenScanner(into, carry?.decoded);
+		this.#decoder = new JsonEscapeDecoder(carry?.cut);
+	}
+
+	add(piece: string): void {
+		this.#asWritten.add(piece);
+		this.#decoded.add(this.#decoder.decode(piece));
+	}
+
+	/** Where this scanner stopped, for a scanner that goes on with the text that follows. */
+	carry(): BlobRefCarry {
+		return { asWritten: this.#asWritten.tail, decoded: this.#decoded.tail, cut: this.#decoder.cut };
+	}
+}
+
+/**
  * A reused blob older than this gets its mtime refreshed (metadata only, never
  * its bytes) so `omp gc`'s write-grace window still covers a blob whose new
  * reference has not reached a session file yet. Younger blobs are left alone.

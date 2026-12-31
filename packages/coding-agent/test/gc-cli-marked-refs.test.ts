@@ -324,6 +324,189 @@ describe("omp gc --blobs with the references marked complete", () => {
 			);
 		}
 
+		// The first reference's last hex digit is the `b` that starts the second one: the transcript names both blobs.
+		// Control: the same two references apart (`plain`), which every rule finds.
+		for (const marked of [true, false]) {
+			for (const shape of ["chained", "plain"] as const) {
+				test.skipIf(!url)(
+					`${marked ? "a marked" : "an unmarked"} sweep keeps both blobs of a ${shape === "chained" ? "chained pair of references" : "pair of references apart"}, in a session an older build wrote and in one Oh My Pi wrote, on ${adapter}`,
+					async () => {
+						await using db = await openLeaseDb(adapter, url ?? "");
+						const store = await gcStore(db, []);
+						const headOf = (name: string): string => {
+							let seed = 0;
+							while (!hashFor(`${name} ${seed}`).endsWith("b")) seed++;
+							return `${name} ${seed}`;
+						};
+						const labels = {
+							olderHead: headOf("older-head"),
+							olderNext: "older-next",
+							ompHead: headOf("omp-head"),
+							ompNext: "omp-next",
+						};
+						const pairText = (head: string, next: string): string =>
+							shape === "chained"
+								? `see blob:sha256:${hashFor(head).slice(0, 63)}blob:sha256:${hashFor(next)} end`
+								: `see blob:sha256:${hashFor(head)} and blob:sha256:${hashFor(next)} end`;
+						// An older build's session: its row, and no reference of its blobs.
+						await tableBlob(db, labels.olderHead);
+						await tableBlob(db, labels.olderNext);
+						await directSession(
+							db,
+							sessionFile("older"),
+							transcript("older", pairText(labels.olderHead, labels.olderNext)),
+						);
+						if (marked) {
+							// The backfill writes the older session's references from its transcript. It sweeps too, so the
+							// blobs below, which no session names yet, come after it.
+							const backfill = await runGcCommand({
+								flags: { agentDir: root, blobs: true, backfillRefs: true, apply: true },
+							});
+							expect(backfill.blobs?.backfill?.marked).toBe(true);
+						}
+						for (const label of [labels.ompHead, labels.ompNext]) {
+							store.blobTier.store(hashFor(label), Buffer.from(label), "image/png");
+						}
+						await store.drain();
+						const local = {
+							olderHead: await localBlob(labels.olderHead),
+							olderNext: await localBlob(labels.olderNext),
+							ompHead: await localBlob(labels.ompHead),
+							ompNext: await localBlob(labels.ompNext),
+						};
+						await tableBlob(db, "orphan");
+						const orphan = await localBlob("orphan");
+						// Oh My Pi's session, written after the mark where there is one: only its writer references its blobs.
+						await store.writeText(
+							sessionFile("omp"),
+							transcript("omp", pairText(labels.ompHead, labels.ompNext)),
+						);
+						await store.drain();
+
+						const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+
+						expect(result.blobs?.errors).toEqual([]);
+						expect(result.blobs?.fromReferences).toBe(marked ? true : undefined);
+						const pair = (head: string, next: string): string[] => [hashFor(head), hashFor(next)].sort();
+						expect({
+							older: (await referencedBy(db, sessionFile("older"))).sort(),
+							omp: (await referencedBy(db, sessionFile("omp"))).sort(),
+						}).toEqual({
+							older: marked ? pair(labels.olderHead, labels.olderNext) : [],
+							omp: pair(labels.ompHead, labels.ompNext),
+						});
+						expect({
+							olderHead: await present(local.olderHead),
+							olderNext: await present(local.olderNext),
+							ompHead: await present(local.ompHead),
+							ompNext: await present(local.ompNext),
+							orphan: await present(orphan),
+						}).toEqual({ olderHead: true, olderNext: true, ompHead: true, ompNext: true, orphan: false });
+						expect(await tableHashes(db)).toEqual(
+							[...pair(labels.olderHead, labels.olderNext), ...pair(labels.ompHead, labels.ompNext)].sort(),
+						);
+					},
+				);
+			}
+		}
+
+		// The mark the build before this rule wrote, `#omp-refs-complete-2`, came from a scan that missed both references
+		// of a chained pair: its table can lack them. A sweep reads every transcript until a backfill under this rule marks
+		// the table again.
+		test.skipIf(!url)(
+			`a sweep does not trust a mark an older build wrote, which misses the second of a chained pair, on ${adapter}`,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				await gcStore(db, []);
+				let seed = 0;
+				while (!hashFor(`old-mark-head ${seed}`).endsWith("b")) seed++;
+				const labels = { head: `old-mark-head ${seed}`, next: "old-mark-next" };
+				for (const label of [labels.head, labels.next, "orphan"]) await tableBlob(db, label);
+				const local = {
+					head: await localBlob(labels.head),
+					next: await localBlob(labels.next),
+					orphan: await localBlob("orphan"),
+				};
+				const file = sessionFile("older");
+				const chain = `blob:sha256:${hashFor(labels.head).slice(0, 63)}blob:sha256:${hashFor(labels.next)}`;
+				await directSession(db, file, transcript("older", `see ${chain} end`));
+				// As the older build's writer left the table: the head's reference alone, and its backfill's mark.
+				const oldMark = ["#omp-refs-complete-2", "0".repeat(64)];
+				await db.sql(`INSERT INTO ${db.table}_refs (path, sha256) VALUES (@1, @2)`, [file, hashFor(labels.head)]);
+				await db.sql(`INSERT INTO ${db.table}_refs (path, sha256) VALUES (@1, @2)`, oldMark);
+				const pair = [hashFor(labels.head), hashFor(labels.next)].sort();
+				const state = async () => ({
+					head: await present(local.head),
+					next: await present(local.next),
+					orphan: await present(local.orphan),
+					table: await tableHashes(db),
+				});
+
+				const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+
+				expect(result.blobs?.errors).toEqual([]);
+				expect(result.blobs?.fromReferences).toBeUndefined();
+				expect(await state()).toEqual({ head: true, next: true, orphan: false, table: pair });
+
+				// Control: a backfill under this rule writes the second's reference and a mark that a sweep takes.
+				const backfill = await runGcCommand({
+					flags: { agentDir: root, blobs: true, backfillRefs: true, apply: true },
+				});
+				expect(backfill.blobs?.backfill).toEqual({ sessions: 1, marked: true });
+				expect((await referencedBy(db, file)).sort()).toEqual(pair);
+				const marked = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+				expect(marked.blobs).toMatchObject({ fromReferences: true, errors: [] });
+				expect(await state()).toEqual({ head: true, next: true, orphan: false, table: pair });
+			},
+		);
+
+		// A load reads a reference after JSON decoding (`\u0062lob:sha256:…`), and a literal backslash before `u0062`
+		// (`\\u0062` in the JSON) names no blob. The backfill, its reading sweep and the marked sweep read the same.
+		test.skipIf(!url)(
+			`the backfill and both sweeps keep a blob a JSON escape spells, and none a literal backslash seems to name, on ${adapter}`,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				await gcStore(db, []);
+				for (const label of ["escaped", "literal", "orphan"]) await tableBlob(db, label);
+				const local = {
+					escaped: await localBlob("escaped"),
+					literal: await localBlob("literal"),
+					orphan: await localBlob("orphan"),
+				};
+				const file = sessionFile("older");
+				const text = transcript("older", "see @escaped@, not @literal@")
+					.replace("@escaped@", `\\u0062lob:sha256:${hashFor("escaped")}`)
+					.replace("@literal@", `\\\\u0062lob:sha256:${hashFor("literal")}`);
+				// The premise: a load reads the escaped reference, and a literal backslash before the other.
+				expect(JSON.parse(text.split("\n")[1] ?? "").message.content).toBe(
+					`see blob:sha256:${hashFor("escaped")}, not \\u0062lob:sha256:${hashFor("literal")}`,
+				);
+				expect(text).not.toContain(`blob:sha256:${hashFor("escaped")}`);
+				await directSession(db, file, text);
+				const state = async () => ({
+					escaped: await present(local.escaped),
+					literal: await present(local.literal),
+					orphan: await present(local.orphan),
+					table: await tableHashes(db),
+				});
+
+				const kept = { escaped: true, literal: false, orphan: false, table: [hashFor("escaped")] };
+
+				const backfill = await runGcCommand({
+					flags: { agentDir: root, blobs: true, backfillRefs: true, apply: true },
+				});
+
+				expect(backfill.blobs?.errors).toEqual([]);
+				expect(backfill.blobs?.backfill).toEqual({ sessions: 1, marked: true });
+				expect(await referencedBy(db, file)).toEqual([hashFor("escaped")]);
+				expect(await state()).toEqual(kept);
+				// The marked sweep takes the escaped blob from its reference.
+				const marked = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+				expect(marked.blobs).toMatchObject({ fromReferences: true, errors: [] });
+				expect(await state()).toEqual(kept);
+			},
+		);
+
 		test.skipIf(!url || adapter === "sqlite")(
 			`writes the references of a session another process holds, so the marked gc keeps its blob, on ${adapter}`,
 			async () => {
