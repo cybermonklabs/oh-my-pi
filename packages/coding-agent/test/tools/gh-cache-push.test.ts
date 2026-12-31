@@ -95,8 +95,10 @@ afterEach(async () => {
 describe("bash git push cache invalidation", () => {
 	it("drops the pushed repo's PR view rows for every credential, and the diff follows the head", async () => {
 		const text = vi.spyOn(github, "text").mockResolvedValue("diff --git a/old.ts b/old.ts\n");
-		const revision = { baseRefOid: "base-sha", headRefOid: "head-sha" };
-		vi.spyOn(github, "json").mockImplementation(async () => ({ ...revision }) as never);
+		const revision = { baseRefName: "main", baseRefOid: "base-sha", headRefOid: "head-sha" };
+		vi.spyOn(github, "json").mockImplementation(async (_cwd, args) =>
+			args[0] === "api" ? ({ object: { sha: "main-tip" } } as never) : ({ ...revision } as never),
+		);
 		await getOrFetchPrDiff({ cwd, repo: REPO, number: 7, cacheAuthKey: DIFF_AUTH });
 		seed(REPO, "other-credential");
 		putCached({ repo: REPO, kind: "issue", number: 7, includeComments: false, payload: {}, rendered: "issue" });

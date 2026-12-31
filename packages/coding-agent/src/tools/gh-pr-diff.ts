@@ -434,24 +434,73 @@ export async function fetchPrDiffFresh(
 }
 
 interface GhPrRevision {
+	baseRefName?: string;
 	baseRefOid?: string;
 	headRefOid?: string;
 }
 
+interface GhGitRef {
+	object?: { sha?: string };
+}
+
+/** Stands for the tip of a base branch that no longer exists, and so no longer moves. */
+const BASE_BRANCH_GONE = "-";
+
+/**
+ * The live tip of a pull request's base branch. GitHub's `baseRefOid` is the base as of the last
+ * push to the head, so a push to the base branch leaves it, though it can move the merge base and
+ * with it the diff (a stacked pull request's parent landing, say).
+ */
+async function fetchBaseBranchTip(
+	cwd: string,
+	repo: string,
+	branch: string,
+	signal: AbortSignal | undefined,
+): Promise<string | undefined> {
+	const ref = parseRepoRef(repo);
+	const path = branch.split("/").map(encodeURIComponent).join("/");
+	try {
+		const tip = await github.json<GhGitRef>(
+			cwd,
+			["api", ...ghApiHostArgs(ref), "--method", "GET", `/repos/${ref.slug}/git/ref/heads/${path}`],
+			signal,
+			{ repoProvided: true },
+		);
+		const sha = tip.object?.sha;
+		return typeof sha === "string" && sha ? sha : undefined;
+	} catch (err) {
+		if (/\bHTTP 404\b/.test(err instanceof Error ? err.message : String(err))) return BASE_BRANCH_GONE;
+		throw err;
+	}
+}
+
+/**
+ * Key of the diff GitHub serves now: the pull request's base and head commits, and the live tip of
+ * its base branch.
+ */
 async function fetchPrRevision(
 	cwd: string,
 	repo: string,
 	number: number,
 	signal: AbortSignal | undefined,
 ): Promise<string | undefined> {
-	const args = ["pr", "view", String(number), "--json", "baseRefOid,headRefOid"];
+	const args = ["pr", "view", String(number), "--json", "baseRefName,baseRefOid,headRefOid"];
 	appendRepoFlag(args, repo, String(number));
 	const revision = await github.json<GhPrRevision>(cwd, args, signal, { repoProvided: true });
-	const { baseRefOid, headRefOid } = revision;
-	if (typeof baseRefOid !== "string" || !baseRefOid || typeof headRefOid !== "string" || !headRefOid) {
+	const { baseRefName, baseRefOid, headRefOid } = revision;
+	if (
+		typeof baseRefOid !== "string" ||
+		!baseRefOid ||
+		typeof headRefOid !== "string" ||
+		!headRefOid ||
+		typeof baseRefName !== "string" ||
+		!baseRefName
+	) {
 		return undefined;
 	}
-	return `${baseRefOid}:${headRefOid}`;
+	const baseTip = await fetchBaseBranchTip(cwd, repo, baseRefName, signal);
+	if (baseTip === undefined) return undefined;
+	return `${baseRefOid}:${headRefOid}:${baseTip}`;
 }
 
 /**

@@ -366,9 +366,16 @@ describe("getOrFetchPrDiff after a push", () => {
 		await removeWithRetries(cacheDir);
 	});
 
-	/** Pull request 90 of owner/repo, too large for `gh pr diff`; each read names the gh calls it made. */
+	/**
+	 * Pull request 90 of owner/repo, too large for `gh pr diff`; each read names the gh calls it made. Its base
+	 * branch's name needs escaping in an API path; `baseTip` is that branch's live tip, or an error reading it.
+	 */
 	function largePullRequest() {
-		const pr = { head: "1".repeat(40), marker: "first" };
+		const pr = {
+			head: "1".repeat(40),
+			baseTip: "b".repeat(40) as string | Error,
+			marker: "first",
+		};
 		const calls: string[] = [];
 		vi.spyOn(github, "text").mockImplementation(async (_cwd, args) => {
 			if (args.slice(0, 3).join(" ") !== "pr diff 90") throw new Error(`unexpected gh call: ${args.join(" ")}`);
@@ -380,9 +387,15 @@ describe("getOrFetchPrDiff after a push", () => {
 		vi.spyOn(github, "json").mockImplementation(async (_cwd, args) => {
 			if (args.slice(0, 3).join(" ") === "pr view 90") {
 				calls.push("revision");
-				return { baseRefOid: "a".repeat(40), headRefOid: pr.head } as never;
+				// GitHub's base commit is a snapshot from the last push to the head: a push to the base leaves it.
+				return { baseRefName: "stack/part#1", baseRefOid: "a".repeat(40), headRefOid: pr.head } as never;
 			}
 			const endpoint = args.find(arg => arg.startsWith("/repos/"));
+			if (endpoint === "/repos/owner/repo/git/ref/heads/stack/part%231") {
+				calls.push("base tip");
+				if (pr.baseTip instanceof Error) throw pr.baseTip;
+				return { ref: "refs/heads/stack/part#1", object: { sha: pr.baseTip, type: "commit" } } as never;
+			}
 			if (endpoint === "/repos/owner/repo/pulls/90") {
 				calls.push("pull");
 				return { changed_files: 1 } as never;
@@ -414,7 +427,9 @@ describe("getOrFetchPrDiff after a push", () => {
 		return { pr, read };
 	}
 
-	const fullRead = ["revision", "pr diff", "pull", "files", "revision"];
+	const probe = ["revision", "base tip"];
+	const diffFetch = ["pr diff", "pull", "files"];
+	const fullRead = [...probe, ...diffFetch, ...probe];
 
 	it("rereads a large diff whose revision did not move without fetching it again", async () => {
 		const { pr, read } = largePullRequest();
@@ -422,13 +437,39 @@ describe("getOrFetchPrDiff after a push", () => {
 
 		// A `git push` to the repository drops its live PR rows.
 		invalidatePullRequestsForRepo("owner/repo");
-		expect(await read()).toEqual({ calls: ["revision"], files: ["src/first.ts"] });
+		expect(await read()).toEqual({ calls: probe, files: ["src/first.ts"] });
 
 		// Control: once the head moves, the diff is fetched again.
 		invalidatePullRequestsForRepo("owner/repo");
 		pr.head = "2".repeat(40);
 		pr.marker = "head-moved";
 		expect(await read()).toEqual({ calls: fullRead, files: ["src/head-moved.ts"] });
+	});
+
+	it("fetches the diff again after a push that moved only the base branch", async () => {
+		const { pr, read } = largePullRequest();
+		await read();
+
+		// The stacked parent's commits land on the base branch: the merge base moves and the diff shrinks,
+		// while the pull request's base and head commits stay as they were.
+		invalidatePullRequestsForRepo("owner/repo");
+		pr.baseTip = "c".repeat(40);
+		pr.marker = "base-moved";
+		expect(await read()).toEqual({ calls: fullRead, files: ["src/base-moved.ts"] });
+	});
+
+	it("keeps the diff of a pull request whose base branch was deleted", async () => {
+		const { pr, read } = largePullRequest();
+		pr.baseTip = new Error("gh: Not Found (HTTP 404)");
+		expect(await read()).toEqual({ calls: fullRead, files: ["src/first.ts"] });
+		expect(await read()).toEqual({ calls: probe, files: ["src/first.ts"] });
+	});
+
+	it("reads the diff live and keeps no copy when the base branch's tip cannot be read", async () => {
+		const { pr, read } = largePullRequest();
+		pr.baseTip = new Error("gh: Resource not accessible by integration (HTTP 403)");
+		expect(await read()).toEqual({ calls: [...probe, ...diffFetch], files: ["src/first.ts"] });
+		expect(await read()).toEqual({ calls: [...probe, ...diffFetch], files: ["src/first.ts"] });
 	});
 });
 
