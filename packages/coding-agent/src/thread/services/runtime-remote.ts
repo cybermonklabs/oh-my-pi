@@ -58,6 +58,7 @@ export type ArtifactManagerProtocol = {
 /** Protocol of kind {@link AGENT_STORAGE_KIND}. */
 export type AgentStorageProtocol = {
 	getCache: RpcMethod<[key: string], string | null>;
+	getCacheAsync: RpcMethod<[key: string], string | null>;
 	setCache: RpcMethod<[key: string, value: string, expiresAtSec: number], void>;
 	listAuthCredentials: RpcMethod<[provider: string | undefined, includeDisabled: boolean], StoredAuthCredential[]>;
 	recordModelUsage: RpcMethod<[modelKey: string], void>;
@@ -278,6 +279,7 @@ export class RemoteArtifactManager
 export class RemoteAgentStorage
 	extends remoteClass<AgentStorageProtocol>()({
 		getCache: "callSync",
+		getCacheAsync: "call",
 		setCache: "notify",
 		recordModelPerf: "call",
 		getModelPerf: "callSync",

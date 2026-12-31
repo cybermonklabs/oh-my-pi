@@ -9,6 +9,7 @@ import { Settings } from "../../src/config/settings";
 import { runEvalWait } from "../../src/eval/handle-bridge";
 import type { JsStatusEvent } from "../../src/eval/js/shared/types";
 import { TextTap } from "../../src/job-widgets/text-tap";
+import type { AgentStorageApi } from "../../src/session/agent-storage";
 import type { ArtifactManagerApi } from "../../src/session/artifacts";
 import { CostCapError, type CostGateApi } from "../../src/session/cost-gate";
 import type { SubagentMainApi, SubagentWorkerApi, WorkerThreadLink } from "../../src/thread/protocol";
@@ -104,6 +105,9 @@ function registerBody(jobs: AsyncJobManagerApi, ownerId: string, withInputs: boo
 	bodies.set(id, entry);
 	return id;
 }
+
+/** The worker's agent storage, taken once (`cache-warm`), so a timed read makes no other call to main. */
+let warmStorage: AgentStorageApi | undefined;
 
 const probe: RuntimeProbe = async (op, ...args) => {
 	switch (op) {
@@ -261,6 +265,35 @@ const probe: RuntimeProbe = async (op, ...args) => {
 			storage.setCache("fixture:key", "fixture-value", Math.floor(Date.now() / 1000) + 3_600);
 			storage.recordModelUsage("fixture/model");
 			return { isNull: false, cache: storage.getCache("fixture:key"), usage: storage.getModelUsageOrder()[0] };
+		}
+		case "cache-warm": {
+			const target = args[0];
+			if (!(target instanceof Settings)) throw new Error("expected settings");
+			warmStorage = target.getStorage() ?? undefined;
+			return warmStorage !== undefined;
+		}
+		case "cache-gap": {
+			// The longest the worker's own event loop went without a turn while a read of agent.db was out: main is
+			// held when it starts, so a read that waits for main on this thread shows that hold as a gap.
+			const storage = warmStorage;
+			if (!storage) throw new Error("cache-warm first");
+			let last = performance.now();
+			let maxGap = 0;
+			const timer = setInterval(() => {
+				const now = performance.now();
+				maxGap = Math.max(maxGap, now - last);
+				last = now;
+			}, 10);
+			try {
+				// Main's hold begins after it sent this probe.
+				await Bun.sleep(100);
+				const key = "fixture:key";
+				const value = args[0] === "sync" ? storage.getCache(key) : await storage.getCacheAsync(key);
+				await Bun.sleep(30);
+				return { value, maxGapMs: Math.round(maxGap) };
+			} finally {
+				clearInterval(timer);
+			}
 		}
 		default:
 			throw new Error(`unknown probe ${op}`);

@@ -110,6 +110,7 @@ const serveArtifactManager: RpcServe<ArtifactManager, ArtifactManagerProtocol> =
 
 const serveAgentStorage: RpcServe<AgentStorage, AgentStorageProtocol> = {
 	getCache: (storage, key) => storage.getCache(key),
+	getCacheAsync: (storage, key) => storage.getCache(key),
 	setCache: (storage, key, value, expiresAtSec) => storage.setCache(key, value, expiresAtSec),
 	listAuthCredentials: (storage, provider, includeDisabled) => storage.listAuthCredentials(provider, includeDisabled),
 	recordModelUsage: (storage, modelKey) => storage.recordModelUsage(modelKey),

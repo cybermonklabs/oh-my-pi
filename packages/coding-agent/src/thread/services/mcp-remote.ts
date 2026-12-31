@@ -62,6 +62,8 @@ export type McpManagerProtocol = {
 		MCPResourceReadResult | undefined
 	>;
 	serverInstructions: RpcMethod<[], Map<string, string>>;
+	/** Subscribe to `serverInstructions` changes; the returned unsubscribe is synchronous for the worker. */
+	onServerInstructionsChanged: RpcMethod<[listener: () => void], () => void>;
 	reconcileBrowserFilter: RpcMethod<[enabled: boolean], void>;
 	mountServer: RpcMethod<
 		[name: string, config: MCPServerConfig | undefined, options: MCPMountOptions | undefined],
@@ -86,7 +88,6 @@ export class RemoteMCPManager
 		ensureServerResources: "call",
 		waitForPendingConnections: "call",
 		readServerResource: "call",
-		getServerInstructions: ["callSync", "serverInstructions"],
 		reconcileBrowserFilter: "call",
 		mountServer: "call",
 		unmountServer: "call",
@@ -103,9 +104,42 @@ export class RemoteMCPManager
 		{ version: number; tools: CustomTool<TSchema, MCPToolDetails>[] }
 	>();
 
+	/**
+	 * Main's server instructions as this worker last read them. A session reads them at every step of a turn, where a
+	 * blocking read would wait for main's event loop. So only the first read blocks (a session makes it when it builds
+	 * its system prompt); it also subscribes to main's changes, and each change starts a read that does not block. A
+	 * step that runs before that read lands sees the instructions as they were.
+	 */
+	#instructions: Map<string, string> | undefined;
+	#instructionsWatched = false;
+	/** Changes main reported; the read of an earlier change does not replace a later one's. */
+	#instructionsChanges = 0;
+
 	constructor(remote: RemoteObject<McpManagerProtocol>) {
 		super(remote);
 		this.#remote = remote;
+	}
+
+	getServerInstructions(): Map<string, string> {
+		if (!this.#instructionsWatched) {
+			this.#remote.callSync("onServerInstructionsChanged", () => this.#readChangedInstructions());
+			this.#instructionsWatched = true;
+		}
+		this.#instructions ??= this.#remote.callSync("serverInstructions");
+		return new Map(this.#instructions);
+	}
+
+	#readChangedInstructions(): void {
+		const change = ++this.#instructionsChanges;
+		this.#remote.call("serverInstructions").then(
+			instructions => {
+				if (change === this.#instructionsChanges) this.#instructions = instructions;
+			},
+			() => {
+				// Not read (the link is closing): the next read asks main again.
+				if (change === this.#instructionsChanges) this.#instructions = undefined;
+			},
+		);
 	}
 
 	/** `scope`'s current tools; the views cross only when main's tool views changed since this scope's last call. */

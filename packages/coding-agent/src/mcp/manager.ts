@@ -514,6 +514,7 @@ export class MCPManager implements MCPManagerApi {
 	#connectionStatusListeners = new Set<(event: McpConnectionStatusEvent) => void>();
 	#catalogChangeListeners = new Set<(event: McpCatalogChangeEvent) => void>();
 	#toolsChangedListeners = new Set<() => void>();
+	#serverInstructionsListeners = new Set<() => void>();
 	/**
 	 * Notifications received before any listener attached, to be drained on
 	 * the first {@link addNotificationListener} call. Bounded by
@@ -654,6 +655,31 @@ export class MCPManager implements MCPManagerApi {
 				listener(event);
 			} catch (error) {
 				logger.debug("MCP catalog change listener threw", { error });
+			}
+		}
+	}
+
+	/**
+	 * Register a listener fired whenever a connection is added to or removed from
+	 * the manager: the only changes that can change {@link getServerInstructions}.
+	 * A subagent worker keeps its copy of the instructions current by it, so it
+	 * reads them inside a turn without a blocking call to main.
+	 *
+	 * Returns an unsubscribe function. Listener failures are isolated.
+	 */
+	addServerInstructionsListener(listener: () => void): () => void {
+		this.#serverInstructionsListeners.add(listener);
+		return () => {
+			this.#serverInstructionsListeners.delete(listener);
+		};
+	}
+
+	#emitServerInstructionsChanged(): void {
+		for (const listener of this.#serverInstructionsListeners) {
+			try {
+				listener();
+			} catch (error) {
+				logger.debug("MCP server instructions listener threw", { error });
 			}
 		}
 	}
@@ -1193,6 +1219,7 @@ export class MCPManager implements MCPManagerApi {
 
 					this.#pendingConnections.delete(name);
 					this.#connections.set(name, connection);
+					this.#emitServerInstructionsChanged();
 					this.#serverConfigs.set(name, config);
 
 					this.#wireLink(name, connection);
@@ -1997,6 +2024,7 @@ export class MCPManager implements MCPManagerApi {
 		if (this.#connections.get(name) === connection) {
 			this.#connections.delete(name);
 			this.#ready.delete(name);
+			this.#emitServerInstructionsChanged();
 		}
 	}
 
@@ -2442,6 +2470,7 @@ export class MCPManager implements MCPManagerApi {
 		}
 
 		this.#connections.set(name, connection);
+		this.#emitServerInstructionsChanged();
 		this.#wireLink(name, connection);
 		try {
 			const serverTools = await listTools(connection, { signal: scope.signal });

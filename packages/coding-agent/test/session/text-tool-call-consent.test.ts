@@ -4,6 +4,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentStorageApi } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import type { SlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
 import { TextToolCallConsent, textToolCallsAllowed } from "@oh-my-pi/pi-coding-agent/session/text-tool-call-consent";
@@ -61,6 +62,81 @@ describe("TextToolCallConsent", () => {
 		expect(textToolCallsAllowed(later.settings, other)).toBe(false);
 		expect(await later.gate.ask(call, other)).toBe(false);
 		expect(later.select).not.toHaveBeenCalled();
+	});
+
+	it("refuses a model an earlier process saw make a native call, and asks about one with nothing stored", async () => {
+		using dir = TempDir.createSync("@pi-text-call-native-");
+		const load = () => Settings.loadIsolated({ agentDir: dir.path(), cwd: dir.path() });
+		const first = consent(ENABLE, await load());
+		first.gate.noteNativeCall(model);
+		await first.settings.flush();
+
+		const later = consent(ENABLE, await load());
+		expect(await later.gate.ask(call, model)).toBe(false);
+		expect(later.select).not.toHaveBeenCalled();
+		// The control: nothing is stored for `other`, so it is asked.
+		expect(await later.gate.ask(call, other)).toBe(true);
+		expect(later.select).toHaveBeenCalledTimes(1);
+	});
+
+	/**
+	 * agent.db as a subagent worker reaches it: an async read stays open until the row answers it, and a blocking read
+	 * is counted (on a worker a blocking read waits for main's event loop, which a turn must not do).
+	 */
+	function heldStorage() {
+		const blocking: string[] = [];
+		const reads: { key: string; answer: PromiseWithResolvers<string | null> }[] = [];
+		const setCache = vi.fn((_key: string, _value: string, _expiresAtSec: number) => {});
+		const storage = {
+			getCache: (key: string): string | null => {
+				blocking.push(key);
+				return null;
+			},
+			getCacheAsync: (key: string): Promise<string | null> => {
+				const answer = Promise.withResolvers<string | null>();
+				reads.push({ key, answer });
+				return answer.promise;
+			},
+			setCache,
+		} as unknown as AgentStorageApi;
+		return { blocking, reads, setCache, settings: Settings.isolated({}, { storage }) };
+	}
+
+	it.each([
+		["1", false, 0],
+		[null, true, 1],
+	])("decides only once the read of an earlier native call (%p) lands", async (stored, allowed, asked) => {
+		const { blocking, reads, settings } = heldStorage();
+		const { select, gate } = consent(ENABLE, settings);
+		let decided = false;
+		const answer = gate.ask(call, model).finally(() => {
+			decided = true;
+		});
+		// Let every step the decision could take without the read run.
+		for (let turn = 0; turn < 10; turn++) await Promise.resolve();
+		expect({ reads: reads.map(read => read.key), blocking, decided, asked: select.mock.calls.length }).toEqual({
+			reads: ["native-tool-calls:host/leaky"],
+			blocking: [],
+			decided: false,
+			asked: 0,
+		});
+		reads[0]!.answer.resolve(stored);
+		expect(await answer).toBe(allowed);
+		expect(select).toHaveBeenCalledTimes(asked);
+	});
+
+	it("stores a native call without reading agent.db, and then refuses that model without asking", async () => {
+		const { blocking, reads, setCache, settings } = heldStorage();
+		const { select, gate } = consent(ENABLE, settings);
+		gate.noteNativeCall(model);
+		gate.noteNativeCall(model);
+		expect(setCache.mock.calls.map(([key, value]) => [key, value])).toEqual([["native-tool-calls:host/leaky", "1"]]);
+		expect(await gate.ask(call, model)).toBe(false);
+		expect({ reads: reads.length, blocking, asked: select.mock.calls.length }).toEqual({
+			reads: 0,
+			blocking: [],
+			asked: 0,
+		});
 	});
 
 	it("ignores what a cloned repository's settings allow, and still asks", async () => {
