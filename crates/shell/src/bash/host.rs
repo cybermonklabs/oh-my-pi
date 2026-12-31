@@ -148,6 +148,13 @@ pub trait Host {
 	/// `None` restores the default disposition. Its current disposition
 	/// stays as it is. Hosts without OS signals keep the default: nothing.
 	fn forget_ignored(&mut self, _signal: Signal) {}
+	/// Forward the OS signals caught since the last forward to the shell's
+	/// [`ControlHandle::signal`](crate::bash::ControlHandle::signal) now. A
+	/// host forwards them between steps; the line editor asks for it within
+	/// a step too, before it reads a key (an `INT` caught first ends the
+	/// line before the keys typed after it are read). Hosts without OS
+	/// signals keep the default: nothing.
+	fn forward_signals(&mut self) {}
 	/// The filesystem (hookable: VFS, devices, `/dev/fd`, `/dev/tcp`).
 	fn fs(&mut self) -> &mut dyn Fs;
 	/// The shell's own standard stream `fd`; `None` leaves it closed.

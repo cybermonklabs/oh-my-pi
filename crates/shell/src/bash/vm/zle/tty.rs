@@ -111,6 +111,22 @@ impl Tty {
 		})
 	}
 
+	/// The editing terminal on `file`, as job control's, in no mode of the
+	/// editor's yet: the line editor's tests give it a pty.
+	#[cfg(test)]
+	pub(super) const fn on(file: FdRef) -> Self {
+		Self {
+			file,
+			home: Home::Shell,
+			out: Vec::new(),
+			eofchar: None,
+			raw: false,
+			fetch: false,
+			size: (80, 24),
+			caps: None,
+		}
+	}
+
 	/// zsh `zsetterm`: the shell's normal modes, sanitized (canonical
 	/// input and echo on, `FLUSHO` off), become the saved modes; ZLE's
 	/// modes are those without canonical input and echo, the quit,
