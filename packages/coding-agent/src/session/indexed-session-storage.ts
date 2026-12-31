@@ -10,6 +10,7 @@ import {
 	byteWindow,
 	childDirNames,
 	childKeyName,
+	currentStoreResend,
 	joinSessionLines,
 	SessionLeaseLostError,
 	sessionLeaseId,
@@ -272,9 +273,12 @@ export interface SessionStorageBackend {
 	 * `path` before the append, which a backend that guards appends (SQL
 	 * storage that claims sessions) checks the shared backend's size against,
 	 * rejecting with `SessionWriteConflictError` when another writer changed
-	 * the file since; others ignore it.
+	 * the file since; others ignore it. A backend that leaves out lines an
+	 * append whose answer was lost already stored resolves with the bytes of
+	 * those that end at or before `expectedSize`: the index counted them
+	 * twice, and takes them back. Others resolve with nothing (zero).
 	 */
-	append(path: string, line: string, mtimeMs: number, expectedSize?: number): Promise<void>;
+	append(path: string, line: string, mtimeMs: number, expectedSize?: number): Promise<void | number>;
 	/**
 	 * Append `lines`, in order, as one write that stores all of them or none.
 	 * `expectedSize` is the size this store's index held for `path` before the
@@ -284,9 +288,10 @@ export interface SessionStorageBackend {
 	 * back before COMMIT): the storage then appends them again, one
 	 * {@link append} each, each line taking its own outcome. Any other error
 	 * fails every line, and none is appended again. Optional: without it the
-	 * storage appends a path's queued lines one {@link append} each.
+	 * storage appends a path's queued lines one {@link append} each. Resolves
+	 * as {@link append} does.
 	 */
-	appendBatch?(path: string, lines: readonly string[], mtimeMs: number, expectedSize?: number): Promise<void>;
+	appendBatch?(path: string, lines: readonly string[], mtimeMs: number, expectedSize?: number): Promise<void | number>;
 	/**
 	 * Set the session's title metadata and time; its stored bytes and size stay as they are. Rejects with
 	 * `ENOENT`, writing nothing, when the store holds no session at `path`.
@@ -385,6 +390,11 @@ interface EnqueueOptions {
 	 * skips the task, just before the operation rejects with that failure.
 	 */
 	onAbort?: (error: unknown) => void;
+	/**
+	 * The send of a refused session the operation belongs to, read as it fails ({@link currentStoreResend}); by
+	 * default, the send whose scope queued it, if any.
+	 */
+	resendOf?: () => object | undefined;
 }
 
 /** Places taken by an asynchronous write before its first await on each path it changes. */
@@ -399,6 +409,10 @@ interface IndexAppend {
 	previous: IndexEntry | undefined;
 	/** Set when the queued op removes the path (unlink, delete, rename source). */
 	removal?: true;
+	/** Set when the op's entry keeps the size of the entry before it, grown or not (an append, a title update). */
+	relative?: true;
+	/** A rename source's frame: the destination and its frame, whose entry is this path's entry moved. */
+	movedTo?: { readonly path: string; readonly frame: IndexAppend };
 }
 
 /**
@@ -417,6 +431,8 @@ interface QueuedLine {
 	readonly frame: IndexAppend;
 	readonly getError: (() => Error | undefined) | undefined;
 	readonly settled: PromiseWithResolvers<void>;
+	/** The send of a refused session whose scope queued the line ({@link currentStoreResend}), if any. */
+	readonly resend: object | undefined;
 }
 
 /**
@@ -1046,9 +1062,26 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * The first drain-tracked failure since the last write that landed on the store, and the paths whose
 	 * drains it was reported to. Until another write lands it may be the store refusing every write, so
 	 * the drain of every path reports it, once per path. Once a write lands the store accepts writes,
-	 * and the failure counts only against its own paths (see {@link #drainErrors}).
+	 * and the failure counts only against its own paths (see {@link #drainErrors}). A failure of an op of a
+	 * refused session's send whose every path a landed write already showed failing on its own
+	 * ({@link #resendFailures}) is never this failure: a session sent again after another session's write
+	 * landed, and refused again, fails on its own. Any other op's failure can be.
 	 */
 	#unconfirmedFailure: { error: Error; reportedTo: Set<string> } | undefined;
+	/** Paths whose last drain-tracked op failed, with no op on them landed since. */
+	readonly #failingPaths = new Set<string>();
+	/**
+	 * Of {@link #failingPaths}, those that were failing when a write to another path landed: the store took
+	 * that write, so what these paths meet is their own, until an op on them lands.
+	 */
+	readonly #ownFailures = new Set<string>();
+	/**
+	 * For each send of a refused session ({@link currentStoreResend}), {@link #ownFailures} as this store first saw
+	 * an operation of it: the paths failing on their own once the write that started the send landed. A failure of
+	 * an operation of that send, every line or path of it queued in its scope, on those paths alone is that
+	 * session's, not the store's.
+	 */
+	readonly #resendFailures = new WeakMap<object, ReadonlySet<string>>();
 	/** Set by {@link openOnFirstUse} until the first use has opened the storage. */
 	#deferredOpen: (() => Promise<void>) | undefined;
 	/** The deferred open in flight, shared by every use that waits for it. */
@@ -1230,6 +1263,8 @@ export class IndexedSessionStorage implements SessionStorage {
 		if (this.#pathBusy(path) || this.#inRefreshWindow(path) || this.#backend.claimsPath?.(path)) return;
 		this.#releasedPaths.delete(path);
 		this.#loadedPaths.delete(path);
+		this.#failingPaths.delete(path);
+		this.#ownFailures.delete(path);
 		// A directory, key prefix or whole load still answers for the path: its entry stays with that load.
 		if (!this.#pathLoaded(path)) this.#index.delete(path);
 	}
@@ -1638,7 +1673,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			if (!previous) throw enoent(path);
 			const mtimeMs = this.#allocMtimeMs();
 			this.#index.set(path, { ...previous, mtimeMs });
-			this.#pushFrame(path, { mtimeMs, previous });
+			this.#pushFrame(path, { mtimeMs, previous, relative: true });
 			const pending = this.#enqueuePath(path, () => this.#backend.updateSessionTitle(path, title, mtimeMs), {
 				trackDrain: false,
 			});
@@ -2336,8 +2371,14 @@ export class IndexedSessionStorage implements SessionStorage {
 			if (noReplace && dstPrevious) throw eexist(dst);
 			this.#index.delete(src);
 			this.#index.set(dst, { ...entry });
-			this.#pushFrame(src, { mtimeMs: entry.mtimeMs, previous: entry, removal: true });
-			this.#pushFrame(dst, { mtimeMs: entry.mtimeMs, previous: dstPrevious });
+			const dstFrame: IndexAppend = { mtimeMs: entry.mtimeMs, previous: dstPrevious };
+			this.#pushFrame(src, {
+				mtimeMs: entry.mtimeMs,
+				previous: entry,
+				removal: true,
+				movedTo: { path: dst, frame: dstFrame },
+			});
+			this.#pushFrame(dst, dstFrame);
 			try {
 				await this.#enqueuePaths([src, dst], () => this.#backend.move(src, dst, entry.mtimeMs, noReplace), {
 					trackDrain: false,
@@ -2510,7 +2551,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		const previous = this.#index.get(path);
 		const size = (previous?.size ?? 0) + byteLength(line);
 		this.#setIndex(path, size, mtimeMs, previous);
-		return { mtimeMs, previous };
+		return { mtimeMs, previous, relative: true };
 	}
 
 	/**
@@ -2524,7 +2565,14 @@ export class IndexedSessionStorage implements SessionStorage {
 		const { mtimeMs } = append;
 		const bytes = byteLength(line);
 		this.#pushFrame(path, append);
-		const queued: QueuedLine = { line, bytes, frame: append, getError, settled: Promise.withResolvers() };
+		const queued: QueuedLine = {
+			line,
+			bytes,
+			frame: append,
+			getError,
+			settled: Promise.withResolvers(),
+			resend: this.#resendToken(),
+		};
 		const gathering = this.#gathering.get(path);
 		if (gathering) gathering.push(queued);
 		else this.#queueBatch(path, [queued]);
@@ -2567,7 +2615,16 @@ export class IndexedSessionStorage implements SessionStorage {
 					throw err;
 				}
 			},
-			{ trackDrain: true, abortOnPredecessorFailure: true, onAbort: fail },
+			{
+				trackDrain: true,
+				abortOnPredecessorFailure: true,
+				onAbort: fail,
+				// The batch as it stands when it fails: a line queued outside the send that joined it makes it no send's.
+				resendOf: () => {
+					const resend = lines[0]?.resend;
+					return lines.every(queued => queued.resend === resend) ? resend : undefined;
+				},
+			},
 		);
 		this.#gathering.set(path, lines);
 	}
@@ -2582,17 +2639,19 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * bytes leave the store's queued appends then, so a later write of the
 	 * batch that stalls keeps only the lines they still count. A batch that
 	 * fails otherwise fails every line: whether it stored them is unknown, so
-	 * none is appended again.
+	 * none is appended again. Bytes a write resolves with, which the store held
+	 * already and the index counted again, leave the index ({@link #uncount}).
 	 */
 	async #appendLines(path: string, lines: readonly QueuedLine[]): Promise<void> {
 		if (this.#backend.appendBatch && lines.length > 1 && appendsChain(lines)) {
 			try {
-				await this.#backend.appendBatch(
+				const counted = await this.#backend.appendBatch(
 					path,
 					lines.map(queued => queued.line),
 					lines[lines.length - 1].frame.mtimeMs,
 					lines[0].frame.previous?.size ?? 0,
 				);
+				if (counted) this.#uncount(path, lines[0].frame, counted);
 				for (const queued of lines) queued.settled.resolve();
 				return;
 			} catch (err) {
@@ -2602,10 +2661,63 @@ export class IndexedSessionStorage implements SessionStorage {
 		for (const queued of lines) {
 			const error = queued.getError?.();
 			if (error) throw error;
-			await this.#backend.append(path, queued.line, queued.frame.mtimeMs, queued.frame.previous?.size ?? 0);
+			const counted = await this.#backend.append(
+				path,
+				queued.line,
+				queued.frame.mtimeMs,
+				queued.frame.previous?.size ?? 0,
+			);
+			if (counted) this.#uncount(path, queued.frame, counted);
 			queued.line = "";
 			queued.settled.resolve();
 		}
+	}
+
+	/**
+	 * Take `bytes` out of what the index counted on `path` after `frame`'s write, which found them stored already: the
+	 * entry each frame queued after it restores on failure, through the frames whose entry keeps the size of the one
+	 * before it, then the path's entry. A frame that sets the size outright (a full write, a truncation, a removal)
+	 * has its restored entry lowered, and the index past it stays; a rename's source frame hands on to the
+	 * destination: the frames queued there after the rename's, then its entry, the same way.
+	 */
+	#uncount(path: string, frame: IndexAppend, bytes: number): void {
+		const lower = (entry: IndexEntry | undefined): IndexEntry | undefined =>
+			entry && { ...entry, size: Math.max(0, entry.size - bytes) };
+		let at = path;
+		let after: IndexAppend = frame;
+		for (;;) {
+			const frames = this.#pendingFrames.get(at) ?? [];
+			const start = frames.indexOf(after);
+			let next: { path: string; frame: IndexAppend } | undefined;
+			let stopped = false;
+			for (const later of start < 0 ? [] : frames.slice(start + 1)) {
+				later.previous = lower(later.previous);
+				if (later.relative) continue;
+				if (later.movedTo) next = later.movedTo;
+				stopped = true;
+				break;
+			}
+			if (next) {
+				at = next.path;
+				after = next.frame;
+				continue;
+			}
+			if (!stopped) {
+				const entry = this.#index.get(at);
+				if (entry) this.#index.set(at, lower(entry) ?? entry);
+			}
+			return;
+		}
+	}
+
+	/**
+	 * The send of a refused session whose scope this runs in ({@link currentStoreResend}), if any; the first time
+	 * this store sees it, it notes the paths failing on their own then ({@link #resendFailures}).
+	 */
+	#resendToken(): object | undefined {
+		const resend = currentStoreResend();
+		if (resend && !this.#resendFailures.has(resend)) this.#resendFailures.set(resend, new Set(this.#ownFailures));
+		return resend;
 	}
 
 	#restoreIndex(path: string, entry: IndexEntry | undefined): void {
@@ -2736,6 +2848,8 @@ export class IndexedSessionStorage implements SessionStorage {
 	 */
 	#enqueuePaths(paths: readonly string[], task: () => Promise<void | false>, options: EnqueueOptions): Promise<void> {
 		const unique = uniquePaths(paths);
+		const queuedBy = this.#resendToken();
+		const resendOf = options.resendOf ?? (() => queuedBy);
 		// A line queued after this operation must not join a batch ahead of it.
 		for (const path of unique) this.#gathering.delete(path);
 		// Predecessor choice (rJDg): a positional publish with no backend CAS
@@ -2763,8 +2877,14 @@ export class IndexedSessionStorage implements SessionStorage {
 			)
 			.then(wrote => {
 				// A write landed: the store accepts writes, so an earlier failure
-				// was not the whole store's.
-				if (wrote !== false) this.#unconfirmedFailure = undefined;
+				// was not the whole store's, and a path still failing fails on its own.
+				if (wrote === false) return;
+				this.#unconfirmedFailure = undefined;
+				for (const path of unique) {
+					this.#failingPaths.delete(path);
+					this.#ownFailures.delete(path);
+				}
+				for (const path of this.#failingPaths) this.#ownFailures.add(path);
 			});
 		const tracked = operation.catch(err => {
 			const error = toError(err);
@@ -2772,7 +2892,13 @@ export class IndexedSessionStorage implements SessionStorage {
 			// republishes those entries elsewhere: no durable write is missing.
 			if (options.trackDrain && !(error instanceof SessionLeaseLostError)) {
 				for (const path of unique) if (!this.#drainErrors.has(path)) this.#drainErrors.set(path, error);
-				this.#unconfirmedFailure ??= { error, reportedTo: new Set() };
+				// A refused session's send refused again on paths that failed on their own before it is that session's.
+				const resend = resendOf();
+				const own = resend && this.#resendFailures.get(resend);
+				if (!own || !unique.every(path => own.has(path))) {
+					this.#unconfirmedFailure ??= { error, reportedTo: new Set() };
+				}
+				for (const path of unique) this.#failingPaths.add(path);
 			}
 			throw error;
 		});
