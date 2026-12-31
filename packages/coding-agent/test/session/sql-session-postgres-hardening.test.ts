@@ -193,6 +193,8 @@ function recordingPostgres(sent: Sent[], server: FakeServer = {}): SqlSessionSto
 		if (sql.startsWith("SELECT holder FROM") && sql.includes(" AND holder <> ")) return [];
 		if (sql.startsWith("SELECT holder FROM")) return [{ holder: "fake" }];
 		if (sql.includes("SET heartbeat_at = ")) return [{ session_id: ID }];
+		// The heartbeat's read beside its update: the claimed session's row is still this store's.
+		if (sql.startsWith("SELECT session_id FROM")) return [{ session_id: ID }];
 		if (sql.endsWith("RETURNING path")) return [{ path: "renamed" }];
 		// The index load: each session's path, time and size.
 		if (sql.startsWith("SELECT path, mtime_ms, byte_len")) {
@@ -668,7 +670,8 @@ function unlockedOnTheWire(record: WireRecord, openings: ReadonlySet<string>): s
 		const text = sql.trim();
 		if (begins(text)) {
 			if (open.get(connection)) problems.push(`connection ${connection} (${protocol}), an opening in a transaction`);
-			open.set(connection, true);
+			// A one-shot (the lease heartbeat) carries its whole transaction, `COMMIT` included, in this one query.
+			open.set(connection, !/; COMMIT$/i.test(text));
 		} else if (!open.get(connection)) {
 			problems.push(`connection ${connection} (${protocol}), outside a transaction: ${text}`);
 		} else if (/^(COMMIT|ROLLBACK)$/i.test(text)) {

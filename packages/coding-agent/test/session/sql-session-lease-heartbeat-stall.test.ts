@@ -22,22 +22,33 @@ function sessionFile(db: LeaseDb): string {
 	return path.join(db.dir.path(), "sessions", "-project-", `2026-11-17T00-00-00-000Z_${ID}.jsonl`);
 }
 
-/** Once armed, the next heartbeat's update sleeps on the server after it has locked the row, in the same statement. */
+/**
+ * Once armed, the next heartbeat's update sleeps on the server after it has locked the row, in the same statement. On
+ * PostgreSQL the update sits inside the one query that carries the whole beat, so the sleep goes after its own
+ * `RETURNING session_id`, before the statements that follow it in that query.
+ */
 function stallOneHeartbeat(db: LeaseDb) {
-	const heartbeat = new RegExp(`^UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at = .* RETURNING session_id$`);
+	const heartbeat = new RegExp(`UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at = .*? RETURNING session_id`);
 	let armed = false;
 	const watch = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 		unsafe(query, values) {
 			if (!armed || !heartbeat.test(query)) return connection.unsafe(query, values);
 			armed = false;
-			return connection.unsafe(`${query}, pg_catalog.pg_sleep(${STALL_MS / 1000})`, values);
+			return connection.unsafe(
+				query.replace(heartbeat, update => `${update}, pg_catalog.pg_sleep(${STALL_MS / 1000})`),
+				values,
+			);
 		},
 	});
+	// The backend asleep while it holds a lock on this lease table. Not by its query text: pg_stat_activity keeps
+	// only the first `track_activity_query_size` bytes (1 kB by default), and the beat's one query names the table
+	// after its opening, past that.
 	const stalled = async (): Promise<boolean> =>
 		(
 			await db.sql(
-				"SELECT pid FROM pg_catalog.pg_stat_activity WHERE wait_event = 'PgSleep' AND strpos(query, @1) > 0",
-				[db.leaseTable],
+				"SELECT a.pid FROM pg_catalog.pg_stat_activity a JOIN pg_catalog.pg_locks l ON l.pid = a.pid " +
+					"WHERE a.wait_event = 'PgSleep' AND l.relation = pg_catalog.to_regclass(@1)",
+				[`public.${db.leaseTable}`],
 			)
 		).length > 0;
 	return {
