@@ -1093,8 +1093,13 @@ impl crate::bash::Host for PiHost {
 		// Use one baseline when a pipeline mixes syscalls and daemon-reported
 		// writes. The ovnfs CLI can auto-start a daemon that would inherit
 		// seccomp for its lifetime; its worktree mutations come through the touch
-		// channel instead.
-		let changes = if crate::sys::has_seccomp_tracking() && !touch::starts_ovnfs(&spec) {
+		// channel instead. A launch whose environment turns syscall tracking off
+		// (the variable and the touch hook both set) keeps set-user-ID privileges
+		// in its tree; the touch hook reports its changes.
+		let changes = if crate::sys::has_seccomp_tracking()
+			&& !touch::starts_ovnfs(&spec)
+			&& !touch::seccomp_disabled(spec.env)
+		{
 			match &log {
 				Some(log) => Some(SpawnChanges::Shared(log.collector())),
 				None => self

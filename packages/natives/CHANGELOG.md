@@ -75,6 +75,9 @@
 - Fixed a background command whose redirection open waits (`cmd < fifo &` in the bash shell) holding the shell's other pipes, and descriptors its own redirections close, until the open finished; a bad redirection after that open no longer leaves the FIFO's reader waiting forever.
 - The Linux GNU native addon no longer requires `libm.so.6` for the `exp2f` and `log2f` calls in its audio and image dependencies, so the release build no longer rejects it.
 - Fixed `spawnRaw()` and `spawnBreakaway()` children (the omp daemon, its supervised units and its workers) keeping open every descriptor their starter held without close-on-exec, such as the lock `flock(1)` hands its command, for as long as they ran.
+### Added
+
+- The shell installs no seccomp file-change filter, and so sets no `no_new_privs`, on a launch whose environment turns `PI_DISABLE_SECCOMP_TRACKING` on (set and not `""`, `0` or `false`) and carries the touch hook (`PI_TOUCH_HOOK`); without the hook the filter stays, so the launch's writes stay recorded.
 
 ## [19.9.0] - 2026-12-29
 

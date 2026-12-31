@@ -40,11 +40,12 @@
 //! The filter is inherited across `fork` and `execve` and cannot be removed,
 //! and installing it takes `PR_SET_NO_NEW_PRIVS`: set-user-ID programs in
 //! the tree run without their privileges (the spawner does not track a
-//! spawn of one, [`is_setuid_or_setgid`]). Untracked: calls through another
-//! ABI (32-bit code on `x86_64`), writes through descriptors opened before
-//! the spawn, processes the host may not read (Yama: an orphan reparented
-//! away from the host), and trees under a listener already (nested
-//! tracking: the install fails and the program runs untracked).
+//! spawn of one, [`is_setuid_or_setgid`], nor a launch whose environment turns
+//! `PI_DISABLE_SECCOMP_TRACKING` on beside the touch hook). Untracked: calls
+//! through another ABI (32-bit code on `x86_64`), writes through descriptors
+//! opened before the spawn, processes the host may not read (Yama: an orphan
+//! reparented away from the host), and trees under a listener already
+//! (nested tracking: the install fails and the program runs untracked).
 //!
 //! **Timed waits** (tests, `test-support`): `timed_waits` builds a second
 //! filter from the same builder, child step and supervisor loop, for a test

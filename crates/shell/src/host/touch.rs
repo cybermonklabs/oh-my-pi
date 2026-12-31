@@ -153,6 +153,22 @@ pub(super) fn starts_ovnfs(spec: &SpawnSpec<'_>) -> bool {
 		})
 }
 
+/// The variable that turns Linux syscall tracking off for a launch.
+const NO_SECCOMP: &[u8] = b"PI_DISABLE_SECCOMP_TRACKING";
+
+/// Whether the launch's environment turns syscall tracking off: [`NO_SECCOMP`]
+/// on and the run's [`HOOK`] set. The coding agent sets both for
+/// `bash.seccompTracking: false`. Installing the filter sets
+/// `PR_SET_NO_NEW_PRIVS`, so a set-user-ID program anywhere in the tree (a
+/// `sudo` that Python or make starts) runs without its privileges. Without
+/// the filter only the [`HOOK`] reports what the launched programs change, so
+/// a launch without the hook (an inline `PI_DISABLE_SECCOMP_TRACKING=1` under
+/// the default setting) keeps the filter: its writes are never lost silently.
+pub(super) fn seccomp_disabled(env: &EnvView) -> bool {
+	crate::git::flag_on(env.get(NO_SECCOMP).and_then(|value| value.to_str().ok()))
+		&& env.get(HOOK).is_some_and(|hook| !hook.is_empty())
+}
+
 /// The last external under a route to drop reports what its writers changed.
 pub(super) struct TouchLog {
 	id:     Arc<str>,
@@ -287,6 +303,24 @@ mod tests {
 		let command = env(&[("PI_TOUCH_SOCK", "daemon-endpoint")]);
 		let fs = omp_vfs::Fs::native().with_change_sink(Arc::new(Heard::default()));
 		assert!(TouchLog::start(&command, fs, &active).is_none());
+	}
+
+	#[test]
+	fn the_environment_turns_syscall_tracking_off() {
+		assert!(!seccomp_disabled(&env(&[])));
+		for off in ["1", "true", "yes"] {
+			let hooked = [("PI_DISABLE_SECCOMP_TRACKING", off), ("PI_TOUCH_HOOK", "hook")];
+			assert!(seccomp_disabled(&env(&hooked)), "{off}");
+			// Without the hook nothing would report the launch's writes.
+			let unhooked = [("PI_DISABLE_SECCOMP_TRACKING", off)];
+			assert!(!seccomp_disabled(&env(&unhooked)), "{off} unhooked");
+			let blank = [("PI_DISABLE_SECCOMP_TRACKING", off), ("PI_TOUCH_HOOK", "")];
+			assert!(!seccomp_disabled(&env(&blank)), "{off} blank hook");
+		}
+		for on in ["", "0", "false", "FALSE"] {
+			let hooked = [("PI_DISABLE_SECCOMP_TRACKING", on), ("PI_TOUCH_HOOK", "hook")];
+			assert!(!seccomp_disabled(&env(&hooked)), "{on:?}");
+		}
 	}
 
 	/// Records every change it hears of.
