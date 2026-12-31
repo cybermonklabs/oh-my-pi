@@ -60,6 +60,7 @@
 
 ### Fixed
 
+- On PostgreSQL session storage, a read (such as an `exists` of a path the store has not loaded, as an `agent://` lookup makes) no longer waits for every transcript write queued before it in the client's pool of two connections: it waits for the transactions that hold a connection and the reads queued before it, not for the whole write queue (minutes on a busy pod). The lease's claim, heartbeat and release, and the writes that create a session, take the same lane. A transcript write still gets a connection after at most four of these in a row, and the store opens no more connections than the pool holds; a client that does not report its pool size (`options.max`) keeps the pool's own order. When the server cannot be reached, a reservation that fails while none holds a connection fails the waiting ones at once, as the pool does.
 - A plugin's `omp.skills` (or `pi.skills`) folders in its `package.json` are read again, inside the plugin's own folder only, and a skill folder one level down (`skills/<group>/<skill>/SKILL.md`) is found again.
 - `pi.sendMessage` returns a promise again that settles with the delivery and rejects when the send fails, so an extension can tell a message that did not arrive.
 - A message that an extension sends as `aside`, or that waited for a session change, is no longer stored twice when its turn is stopped while another run still ends.
