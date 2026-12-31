@@ -237,7 +237,8 @@ export interface BashResult extends OutputSummary {
 	errexit?: boolean;
 	/**
 	 * The shell stopped delivering output before the command's output ended (the output
-	 * consumer stalled or failed), so `output` lacks its tail; `exitCode` is still the command's own.
+	 * consumer stalled or failed, or a writer the command left behind still held the output
+	 * when the command ended), so `output` lacks its tail; `exitCode` is still the command's own.
 	 */
 	outputIncomplete?: boolean;
 	/** Terminal graphics extracted from raw stdout before sanitization or truncation. */

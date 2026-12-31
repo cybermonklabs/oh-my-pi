@@ -972,14 +972,12 @@ pub struct ShellRunResult {
 	/// with it off.
 	pub errexit:           bool,
 	/// Output may be missing: a reader failed with an I/O error, a sink
-	/// disconnected, a reader was cancelled before EOF without draining,
-	/// a reader exceeded its shutdown deadline, a forward stalled past the
-	/// per-chunk deadline, or the callback failed. The exit status is still
-	/// the command's own.
-	///
-	/// With `runStreams`, also set when a stream was cut off before its end:
-	/// by a read error, a cancel or timeout, or because a background job still
-	/// held it open when the command exited.
+	/// disconnected, a reader exceeded its shutdown deadline, a forward
+	/// stalled past the per-chunk deadline, the callback failed, or the
+	/// output was cut off before its end: by a cancel or timeout, or because
+	/// a writer the command left behind (a background job) still held it open
+	/// when the command exited. The exit status is still the command's own.
+	/// This holds for `run` and for each stream of `runStreams`.
 	pub output_incomplete: bool,
 	/// With `observeJobs`: tracked units still live at the run's end. Empty
 	/// otherwise.

@@ -273,6 +273,29 @@ describe("run_experiment", () => {
 		expect(runs[0]).toMatchObject({ parsedPrimary: 42, status: null });
 	});
 
+	// A background job of the harness still holds its output when the harness exits, so the shell stops delivering it
+	// after its quiet wait. The result says so; the metric is still parsed from what arrived.
+	it("reports a harness's incomplete output without parsing the notice", async () => {
+		const control = tools(await repo("main", "echo METRIC m=7"));
+		await control.init({ name: "x", primary_metric: "m" });
+		const done = await control.run({ timeout_seconds: 10 });
+		expect((done.details as RunDetails).outputIncomplete).toBeUndefined();
+		expect(text(done.content)).not.toContain("[output incomplete:");
+
+		const t = tools(await repo("main", "echo METRIC m=7; sleep 5 &"));
+		await t.init({ name: "x", primary_metric: "m" });
+		const result = await t.run({ timeout_seconds: 10 });
+		const details = result.details as RunDetails;
+		expect(details).toMatchObject({
+			outputIncomplete: true,
+			parsedPrimary: 7,
+			parsedMetrics: { m: 7 },
+			passed: true,
+		});
+		expect(text(result.content)).toContain("[output incomplete:");
+		expect(details.tailOutput).not.toContain("output incomplete");
+	});
+
 	it("abandons a prior pending run instead of blocking", async () => {
 		const t = tools(await repo("main", "echo METRIC m=1"));
 		await t.init({ name: "x", primary_metric: "m" });

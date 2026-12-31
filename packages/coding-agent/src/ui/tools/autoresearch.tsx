@@ -237,6 +237,8 @@ export interface RunDetails {
 	readonly metricUnit?: string;
 	readonly truncation?: unknown;
 	readonly fullOutputPath?: string;
+	/** The shell stopped delivering the run's output before the run ended. */
+	readonly outputIncomplete?: boolean;
 }
 
 export const runExperimentPresenter: ToolPresenter<RunExperimentArgs, RunDetails> = {
@@ -275,6 +277,7 @@ export const runExperimentPresenter: ToolPresenter<RunExperimentArgs, RunDetails
 		if (details.durationSeconds !== undefined) facts.push(`${details.durationSeconds.toFixed(1)}s`);
 		if (status === "PASS" && details.parsedPrimary !== undefined && details.parsedPrimary !== null)
 			facts.push(`${details.metricName ?? "metric"}=${metricText(details.parsedPrimary, details.metricUnit, true)}`);
+		if (details.outputIncomplete) facts.push("output incomplete");
 		const output = details.tailOutput ?? "";
 		const fullOutputPath = details.truncation && details.fullOutputPath ? details.fullOutputPath : undefined;
 		return {
