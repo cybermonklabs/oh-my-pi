@@ -1029,7 +1029,8 @@ export interface ExtensionLiveSession {
 
 export interface WithdrawnQueuedInput {
 	readonly tag: string;
-	readonly queue: "steering" | "followUp" | "aside";
+	/** `nextTurn` holds only `sendMessage` cards: those sent for the next turn and those an ACP session defers. */
+	readonly queue: "steering" | "followUp" | "aside" | "nextTurn";
 	readonly state: "admitting" | "queued" | "held" | "dequeued" | "drained";
 	/** Absent when the input was still being admitted. */
 	readonly message?: AgentMessage;
@@ -1098,6 +1099,8 @@ export interface ExtensionContext {
 	hasPendingMessages(): boolean;
 	/** Remove tagged inputs still waiting. With `forInterrupt`, call `abort()` in the same synchronous turn. */
 	withdrawQueued?: (tags: readonly string[], options?: { readonly forInterrupt?: boolean }) => WithdrawQueuedResult;
+	/** `true` where `withdrawQueued` also takes a `pi.sendMessage` card by its `tag`, `undefined` elsewhere. */
+	readonly withdrawsQueuedCards?: true;
 	/** Gracefully shutdown and exit. */
 	shutdown(): void;
 	/**
@@ -2661,6 +2664,9 @@ export interface ExtensionAPI {
 	 * turn ends. Rejects when the send fails. The host reports a failed send too, so a caller need not await. A send
 	 * from a `session_start` or `resources_discover` handler is held until those handlers return: it resolves once
 	 * accepted, and only the host reports how it ends.
+	 *
+	 * `message.tag` is recorded on the message and its session entry, and lets `ctx.withdrawQueued` take the
+	 * message back while it waits. A message with `excludeFromContext` keeps its tag but cannot be withdrawn.
 	 */
 	sendMessage<T = unknown>(
 		message: CustomMessagePayload<T>,

@@ -1,10 +1,23 @@
+import {
+	type CustomMessagePayload,
+	normalizeCustomMessagePayload,
+	withdrawalTagOf,
+} from "../../session/transcript/messages";
+
+/** A tagged `sendMessage` card that a hold keeps from its session. */
+interface HeldCard {
+	readonly tag: string;
+	readonly deliverAs: "steer" | "followUp" | "nextTurn" | "aside";
+}
+
 /**
  * Extension-originated `sendMessage`/`sendUserMessage` calls start an async
  * session send. The action wiring in runtime-init.ts (`initializeExtensions`,
  * which print mode, RPC mode and task subagents use), acp-agent.ts and
  * extension-ui-controller.ts dispatches through
- * {@link ExtensionSendQueue.dispatch}, so startup and a reload can hold sends
- * until discovery has given the session its skills. Only
+ * {@link ExtensionSendQueue.dispatch} or
+ * {@link ExtensionSendQueue.dispatchMessage}, so startup and a reload can hold
+ * sends until discovery has given the session its skills. Only
  * `initializeExtensions` also tracks them, so a caller that prompts as soon as
  * startup returns can settle them via {@link ExtensionSendQueue.drain}.
  */
@@ -14,6 +27,7 @@ export class ExtensionSendQueue {
 	#holdDepth = 0;
 	#hold: PromiseWithResolvers<void> | undefined;
 	#holdFailed = false;
+	readonly #heldCards = new Set<HeldCard>();
 
 	/**
 	 * Runs `task` with every {@link dispatch} deferred until it settles.
@@ -62,6 +76,34 @@ export class ExtensionSendQueue {
 	dispatch<T>(send: () => Promise<T>): Promise<T> {
 		const hold = this.#hold;
 		return hold ? hold.promise.then(send) : send();
+	}
+
+	/**
+	 * {@link dispatch} for a `sendMessage` card: while a hold keeps a tagged one, {@link withdraw} takes it back. The
+	 * send of a card taken back resolves `undefined` once the hold ends, and rejects like any held send when the
+	 * startup or reload failed.
+	 */
+	async dispatchMessage<T>(
+		message: CustomMessagePayload,
+		deliverAs: HeldCard["deliverAs"] | undefined,
+		send: () => Promise<T>,
+	): Promise<T | undefined> {
+		const tag = this.holding ? withdrawalTagOf(normalizeCustomMessagePayload(message)) : undefined;
+		if (tag === undefined) return this.dispatch(send);
+		const card: HeldCard = { tag, deliverAs: deliverAs ?? "steer" };
+		this.#heldCards.add(card);
+		try {
+			return await this.dispatch(async () => (this.#heldCards.delete(card) ? send() : undefined));
+		} finally {
+			this.#heldCards.delete(card);
+		}
+	}
+
+	/** Takes back the held cards with one of `tags`; none of them is sent. */
+	withdraw(tags: ReadonlySet<string>): HeldCard[] {
+		const withdrawn = [...this.#heldCards].filter(card => tags.has(card.tag));
+		for (const card of withdrawn) this.#heldCards.delete(card);
+		return withdrawn;
 	}
 
 	/** Tracks a send (already error-handled by the caller) so {@link drain} can settle it. */
