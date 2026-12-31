@@ -5083,6 +5083,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						({ message }) => message,
 					),
 				);
+				this.#models.releaseAutoThinkingLevel();
 			},
 			shakeAnchorSnapshot: (assistant, tokensRemoved) => this.#stats.shakeAnchorSnapshot(assistant, tokensRemoved),
 			getContextBreakdown: options => this.getContextBreakdown(options),
@@ -11831,6 +11832,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#dropPendingTaggedInputStages();
 		this.agent.reset();
 		this.#maintenance.clearConversationCaches();
+		this.#models.releaseAutoThinkingLevel();
 		this.#prunedTerminalFailure = undefined;
 		// Input that no request carried goes with the conversation it was in: the model never reads it now.
 		this.#inputUnsent = false;
@@ -15758,35 +15760,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			messages.push(...prepared.messages);
 			const { catalog: baseCatalogDelivered, routes: baseRoutesDelivered } = prepared.toolCommandDelivery;
 
-			// Auto thinking: classify this real user turn and set the effective level
-			// before the model request. A user-invoked `/skill:<name>` arrives as a
-			// user-attributed skill custom message whose expanded body is the task
-			// prompt, so it counts as a user turn. Synthetic/tool-continuation turns
-			// (developer roles), agent-originated or autoloaded skill injections, and
-			// non-auto sessions are skipped. Never blocks the turn — failures fall
-			// back to a concrete level inside the helper.
 			const isUserTurn = message.role === "user" || (message.role === "custom" && isUserInvokedSkillPrompt(message));
-			// A rewrite of what the user typed is not classified, but the original's keywords still set its effort.
-			const effortText = isUserTurn ? expandedText : options?.keywordSource;
-			// `chillax` settles the turn's effort itself, so classification is skipped.
-			const relaxed = effortText !== undefined && this.#models.applyChillax(effortText);
-			if (
-				this.isAutoThinking &&
-				effortText !== undefined &&
-				!relaxed &&
-				(isUserTurn || (this.#magicKeywordEnabled("ultrathink") && containsMagicKeyword(effortText, "ultrathink")))
-			) {
-				await this.#models.applyAutoThinkingLevel(
-					effortText,
-					generation,
-					options?.solutionSpace,
-					setupAbort.signal,
-				);
-				if (this.#promptGeneration !== generation || setupAbort.signal.aborted) {
-					return false;
-				}
-			}
-
 			// Only the tool command mount notice can carry substantial inline docs (up to
 			// TOOL_COMMAND_DOCS_TOTAL_BUDGET), so preview it in a copy and let context
 			// maintenance see the request's true size without consuming a delta a
@@ -15809,6 +15783,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			);
 			if (this.#promptGeneration !== generation || setupAbort.signal.aborted) {
 				return false;
+			}
+			// Auto thinking: classify this real user turn and set the effective level
+			// before the model request. A user-invoked `/skill:<name>` arrives as a
+			// user-attributed skill custom message whose expanded body is the task
+			// prompt, so it counts as a user turn. Synthetic/tool-continuation turns
+			// (developer roles), agent-originated or autoloaded skill injections, and
+			// non-auto sessions are skipped. Never blocks the turn — failures fall
+			// back to a concrete level inside the helper. After the pre-prompt compaction:
+			// its request reads the cache at the level the conversation was sent with, and
+			// the level it releases is classified for this turn, not the next one.
+			// A rewrite of what the user typed is not classified, but the original's keywords still set its effort.
+			const effortText = isUserTurn ? expandedText : options?.keywordSource;
+			// `chillax` settles the turn's effort itself, so classification is skipped.
+			const relaxed = effortText !== undefined && this.#models.applyChillax(effortText);
+			let classifiedLevel: Effort | undefined;
+			if (
+				this.isAutoThinking &&
+				effortText !== undefined &&
+				!relaxed &&
+				(isUserTurn || (this.#magicKeywordEnabled("ultrathink") && containsMagicKeyword(effortText, "ultrathink")))
+			) {
+				classifiedLevel = await this.#models.applyAutoThinkingLevel(
+					effortText,
+					generation,
+					options?.solutionSpace,
+					setupAbort.signal,
+				);
+				if (this.#promptGeneration !== generation || setupAbort.signal.aborted) {
+					return false;
+				}
 			}
 			// A failed image description due for a retry is retried now, so a description it recovers
 			// reaches this request as a notice instead of trailing it.
@@ -15972,6 +15976,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							if (planReferenceMessage && this.#carriesPendingPlan(planReferenceMessage)) {
 								this.#planReferenceSent = true;
 							}
+							if (classifiedLevel !== undefined) this.#models.commitAutoThinkingLevel(classifiedLevel);
 							this.#assignmentWaitOwner = undefined;
 							if (nextTurnTake) this.#nextTurnTakes.delete(nextTurnTake);
 							if (options?.queuedTake) this.#nextTurnTakes.delete(options.queuedTake);
@@ -22840,9 +22845,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousModel = this.model;
 		const previousRequestedModel = this.requestedModel;
 		const previousServingCandidate = this.#servingCandidate;
-		const previousThinkingLevel = this.thinkingLevel;
-		const previousAutoThinking = this.isAutoThinking;
-		const previousAutoResolvedLevel = this.autoResolvedThinkingLevel();
+		const previousThinking = this.#models.captureThinkingSnapshot();
 		const previousServiceTierByFamily = this.serviceTierByFamily;
 		const previousModelPreset = this.settings.sessionModelPreset;
 		const previousTools = [...this.agent.state.tools];
@@ -23310,7 +23313,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#requestedModel = previousRequestedModel;
 			this.#servingCandidate = previousServingCandidate;
 			this.#installModel(previousModel);
-			this.#models.restoreThinkingSnapshot(previousThinkingLevel, previousAutoThinking, previousAutoResolvedLevel);
+			this.#models.restoreThinkingSnapshot(previousThinking);
 			this.#models.restoreServiceTiers(previousServiceTierByFamily);
 			await undoModelSettings?.();
 			if (this.settings.sessionModelPreset !== previousModelPreset) {
