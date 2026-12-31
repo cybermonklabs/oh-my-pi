@@ -757,6 +757,139 @@ function asyncCallState(
 	return failed ? "failed" : "completed";
 }
 
+/** A spawn as {@link TaskBatchDetails} reads it: its call index, its agent id and whether it runs inline. */
+interface BatchSpawn {
+	readonly index: number;
+	readonly agentId: string;
+	readonly blocking: boolean;
+}
+
+/**
+ * What a task call's background jobs report: its progress rows, the merged results of its inline spawns, its started
+ * job ids and each spawned agent's latest later-turn report. Each job row of the call keeps this object, through its
+ * progress reports and its widget, until the row is evicted; the tool keeps it through each spawned agent's
+ * later-turn sink while the registry knows the agent; and each inline run keeps it through its progress sink for as
+ * long as the run lives, which a kept-alive agent's session can make the session's lifetime. So it holds data only
+ * and reaches no run. The call's own scope lists every spawn with its run: a row or a sink that closed over that scope
+ * kept the whole finished batch alive, its subagents' tool output included, for as long as any one of them was held.
+ */
+class TaskBatchDetails {
+	/** One progress record per spawn, in call order; a background job updates its own record in place. */
+	readonly progress: AgentProgress[];
+	/** The started background jobs, in start order. */
+	readonly jobIds: string[] = [];
+	readonly results: SingleResult[] = [];
+	usage: Usage | undefined;
+	outputPaths: string[] | undefined;
+	projectAgentsDir: string | null = null;
+	primaryJobId: string;
+	readonly #spawns: readonly BatchSpawn[];
+	/** Each spawned agent's latest later-turn report; its progress is the live monitor's, copied per read. */
+	readonly #wakeRuns = new Map<string, WakeJobUpdate>();
+	readonly #startedAt: number;
+
+	constructor(spawns: readonly (BatchSpawn & { progress: AgentProgress })[], primaryJobId: string, startedAt: number) {
+		this.progress = spawns.map(spawn => spawn.progress);
+		this.#spawns = spawns.map(({ index, agentId, blocking }) => ({ index, agentId, blocking }));
+		this.primaryJobId = primaryJobId;
+		this.#startedAt = startedAt;
+	}
+
+	/** The call's details now, reported for `jobId` (the first started job by default). */
+	read(jobId = this.primaryJobId): TaskToolDetails {
+		const progress = this.progress.map((row, index) => {
+			const wake = this.#wakeRuns.get(this.#spawns[index].agentId);
+			return wake ? { ...wake.progress, status: wake.state } : { ...row };
+		});
+		return {
+			projectAgentsDir: this.projectAgentsDir,
+			results: [...this.results],
+			totalDurationMs: Date.now() - this.#startedAt,
+			usage: this.usage,
+			outputPaths: this.outputPaths,
+			progress,
+			async: {
+				state: asyncCallState(this.#spawns, progress),
+				jobId,
+				...(this.jobIds.length > 1 ? { jobIds: [...this.jobIds] } : {}),
+				type: "task",
+			},
+		};
+	}
+
+	/**
+	 * A sink for `agentId`'s later-turn jobs: it keeps the agent's latest report and sends the call's details to
+	 * `onUpdate`. Made here, it closes over this object and `onUpdate` alone, not over the call.
+	 */
+	wakeSink(
+		agentId: string,
+		onUpdate: AgentToolUpdateCallback<TaskToolDetails> | undefined,
+	): (update: WakeJobUpdate) => void {
+		return update => {
+			this.#wakeRuns.set(agentId, update);
+			onUpdate?.({ content: [{ type: "text", text: update.text }], details: this.read(update.jobId) });
+		};
+	}
+
+	/**
+	 * A progress sink for the inline spawns: it replaces the record of the spawn at call index `index` and sends the
+	 * call's details to `onUpdate`. Made here, it closes over this object, `label` and `onUpdate` alone, not over the
+	 * call.
+	 */
+	inlineProgress(
+		label: string,
+		onUpdate: AgentToolUpdateCallback<TaskToolDetails>,
+	): (index: number, progress: AgentProgress) => void {
+		return (index, progress) => {
+			const position = this.#spawns.findIndex(spawn => spawn.index === index);
+			if (position >= 0) this.progress[position] = { ...progress, index };
+			onUpdate({ content: [{ type: "text", text: `Running ${label} inline...` }], details: this.read() });
+		};
+	}
+}
+
+/**
+ * The progress sink an inline run of a task call keeps: it passes the run's own progress record to `onItemProgress`
+ * under `index`. A run keeps its sink after it settles, and a kept-alive agent's session can keep the run, so the sink
+ * is made here and not in `#runSyncSpawns`, whose scope lists every inline spawn of the call with its run.
+ */
+function inlineRunSink(
+	index: number,
+	onItemProgress: (index: number, progress: AgentProgress) => void,
+): AgentToolUpdateCallback<TaskToolDetails> {
+	return update => {
+		const progress = update.details?.progress?.[0];
+		if (progress) onItemProgress(index, progress);
+	};
+}
+
+/**
+ * The progress reporter of a task call whose spawns all run inline: it keeps each spawn's latest progress record and
+ * sends them all to `onUpdate`. Each inline run keeps it through its sink, so it is made here and not in
+ * `#executeSyncFanout`, whose scope lists every spawn of the call with its run.
+ */
+function syncFanoutProgress(
+	count: number,
+	startTime: number,
+	onUpdate: AgentToolUpdateCallback<TaskToolDetails>,
+): (index: number, progress: AgentProgress) => void {
+	const latestProgress = new Map<number, AgentProgress>();
+	return (index, progress) => {
+		latestProgress.set(index, { ...progress, index });
+		onUpdate({
+			content: [{ type: "text", text: `Running ${count} agents...` }],
+			details: {
+				projectAgentsDir: null,
+				results: [],
+				totalDurationMs: Date.now() - startTime,
+				progress: Array.from(latestProgress.entries())
+					.sort((a, b) => a[0] - b[0])
+					.map(([, latest]) => latest),
+			},
+		});
+	};
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Tool Class
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1369,36 +1502,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		// if any spawn failed. A later turn of a spawned agent replaces that
 		// spawn's row with its own job's progress and outcome. Blocking spawns
 		// run inline below and land in `results` before the call returns, so
-		// post-return job updates never drop them.
-		let primaryJobId = asyncSpawns[0].agentId;
-		/** Each spawned agent's latest later-turn report; its progress is the live monitor's, copied per build. */
-		const wakeRuns = new Map<string, WakeJobUpdate>();
-		const syncResults: SingleResult[] = [];
-		// oxlint-disable-next-line prefer-const -- read by buildAsyncDetails before assignment
-		let syncUsage: Usage | undefined;
-		// oxlint-disable-next-line prefer-const -- read by buildAsyncDetails before assignment
-		let syncOutputPaths: string[] | undefined;
-		let syncProjectAgentsDir: string | null = null;
-		const buildAsyncDetails = (jobId = primaryJobId): TaskToolDetails => {
-			const progress = spawns.map(spawn => {
-				const wake = wakeRuns.get(spawn.agentId);
-				return wake ? { ...wake.progress, status: wake.state } : { ...spawn.progress };
-			});
-			return {
-				projectAgentsDir: syncProjectAgentsDir,
-				results: [...syncResults],
-				totalDurationMs: Date.now() - callStartedAt,
-				usage: syncUsage,
-				outputPaths: syncOutputPaths,
-				progress,
-				async: {
-					state: asyncCallState(spawns, progress),
-					jobId,
-					...(started.length > 1 ? { jobIds: started.map(entry => entry.jobId) } : {}),
-					type: "task",
-				},
-			};
-		};
+		// post-return job updates never drop them. The jobs and the later-turn
+		// sinks outlive this call, so they get `batch` and never a closure of
+		// this scope: this scope holds every spawn's run.
+		const batch = new TaskBatchDetails(spawns, asyncSpawns[0].agentId, callStartedAt);
 
 		const started: Array<{ agentId: string; jobId: string; run: SpawnRun }> = [];
 		const failedSchedules: string[] = [];
@@ -1430,17 +1537,15 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					run,
 					progress: spawn.progress,
 					ircEnabled,
-					buildDetails: buildAsyncDetails,
+					batch,
 					onUpdate,
 					deliveryGroup,
 				});
 				if (deliveryGroup) waveCount += 1;
-				if (started.length === 0) primaryJobId = jobId;
+				if (started.length === 0) batch.primaryJobId = jobId;
 				started.push({ agentId: spawn.agentId, jobId, run });
-				this.#setWakeJobSink(manager, jobId, spawn.agentId, update => {
-					wakeRuns.set(spawn.agentId, update);
-					onUpdate?.({ content: [{ type: "text", text: update.text }], details: buildAsyncDetails(update.jobId) });
-				});
+				batch.jobIds.push(jobId);
+				this.#setWakeJobSink(manager, jobId, spawn.agentId, batch.wakeSink(spawn.agentId, onUpdate));
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
 				// The run already executes or waits for a slot; without its job nothing would own it.
@@ -1503,7 +1608,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				const { agentId } = started[0];
 				onUpdate?.({
 					content: [{ type: "text", text: `Spawned agent \`${agentId}\`...` }],
-					details: buildAsyncDetails(),
+					details: batch.read(),
 				});
 				return appendAdvisory(
 					{
@@ -1513,14 +1618,14 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 								text: renderSpawnFeedback(false),
 							},
 						],
-						details: buildAsyncDetails(),
+						details: batch.read(),
 					},
 					advisory,
 				);
 			}
 			onUpdate?.({
 				content: [{ type: "text", text: `Spawned ${started.length} agents...` }],
-				details: buildAsyncDetails(),
+				details: batch.read(),
 			});
 			return appendAdvisory(
 				{
@@ -1530,7 +1635,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 							text: renderSpawnFeedback(false),
 						},
 					],
-					details: buildAsyncDetails(),
+					details: batch.read(),
 				},
 				advisory,
 			);
@@ -1547,7 +1652,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					text: `Running ${syncLabel} inline; ${started.length} background agent${started.length === 1 ? "" : "s"} spawned...`,
 				},
 			],
-			details: buildAsyncDetails(),
+			details: batch.read(),
 		});
 		const payloads = await this.#runSyncSpawns({
 			toolCallId,
@@ -1560,39 +1665,34 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				preAllocatedId: spawn.agentId,
 				run: spawn.run,
 			})),
-			onItemProgress: onUpdate
-				? (index, progress) => {
-						const spawn = spawns.find(candidate => candidate.index === index);
-						if (spawn) spawn.progress = { ...progress, index };
-						onUpdate({
-							content: [{ type: "text", text: `Running ${syncLabel} inline...` }],
-							details: buildAsyncDetails(),
-						});
-					}
-				: undefined,
+			// An inline run keeps this sink, and a kept-alive agent's session keeps its run: made by
+			// `batch`, the sink reaches no run of the call.
+			onItemProgress: onUpdate ? batch.inlineProgress(syncLabel, onUpdate) : undefined,
 		});
 		const merged = mergeSyncPayloads(
 			syncSpawns.map(spawn => ({ item: spawn.item, index: spawn.index })),
 			payloads,
 		);
-		syncResults.push(...merged.results);
-		syncUsage = merged.usage;
-		syncOutputPaths = merged.outputPaths;
-		syncProjectAgentsDir = merged.projectAgentsDir;
+		batch.results.push(...merged.results);
+		batch.usage = merged.usage;
+		batch.outputPaths = merged.outputPaths;
+		batch.projectAgentsDir = merged.projectAgentsDir;
 		// Settle the inline spawns' progress rows from their merged results so
 		// post-return job updates carry final statuses, not the last snapshot.
+		// The inline sink replaces a spawn's record in `batch`, so settle that one.
 		for (let position = 0; position < syncSpawns.length; position++) {
 			const spawn = syncSpawns[position];
+			const progress = batch.progress[spawns.indexOf(spawn)];
 			const result = merged.results.find(r => r.id === spawn.agentId);
 			if (result) {
-				spawn.progress.status = result.aborted
+				progress.status = result.aborted
 					? "aborted"
 					: result.exitCode === 0 && !result.error
 						? "completed"
 						: "failed";
-				spawn.progress.durationMs = result.durationMs;
+				progress.durationMs = result.durationMs;
 			} else {
-				spawn.progress.status = payloads[position] ? "failed" : "aborted";
+				progress.status = payloads[position] ? "failed" : "aborted";
 			}
 		}
 
@@ -1604,7 +1704,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			{
 				content: [{ type: "text", text: text.length > 0 ? text : "No results." }],
 				...(merged.isError ? { isError: true } : {}),
-				details: buildAsyncDetails(),
+				details: batch.read(),
 			},
 			advisory,
 		);
@@ -1640,8 +1740,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 
 	/**
 	 * Register one background job that runs a single spawn to completion and
-	 * delivers its yield text. The job body mirrors the sync path; `buildDetails`
-	 * supplies the (possibly batch-shared) progress snapshot, whose `progress`
+	 * delivers its yield text. The job body mirrors the sync path; `batch`
+	 * gives the (possibly batch-shared) progress snapshot, whose `progress`
 	 * statuses decide the call's aggregate state.
 	 */
 	#registerSpawnJob(options: {
@@ -1653,12 +1753,13 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		run: SpawnRun;
 		progress: AgentProgress;
 		ircEnabled: boolean;
-		buildDetails: () => TaskToolDetails;
+		/** The call's shared details. The job row keeps it, so it is data only: never a closure over the call. */
+		batch: TaskBatchDetails;
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>;
 		/** See {@link AsyncJob.deliveryGroup}. */
 		deliveryGroup?: string;
 	}): string {
-		const { manager, toolCallId, spawnParams, agentId, run, progress, ircEnabled, buildDetails, onUpdate } = options;
+		const { manager, toolCallId, spawnParams, agentId, run, progress, ircEnabled, batch, onUpdate } = options;
 		const buildFollowUpHint = async (aborted: boolean): Promise<string> => {
 			// Isolated runs are parked without a reviver once the run ends
 			// (`finalizeSubagentLifecycle`), so "message it" would point the
@@ -1730,7 +1831,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					}
 					const updateText =
 						update.content.find(part => part.type === "text")?.text ?? `Running background task ${agentId}...`;
-					await reportProgress(updateText, buildDetails() as unknown as Record<string, unknown>);
+					await reportProgress(updateText, batch.read() as unknown as Record<string, unknown>);
 				};
 				run.attach({
 					signal: runSignal,
@@ -1752,7 +1853,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				if (run.waitingForSlot) {
 					await reportProgress(
 						`Queued for a subagent slot (task.maxConcurrency ${cfgTaskMaxConcurrency.get(this.session.settings)}, all held); ${agentId} starts when one frees.`,
-						buildDetails() as unknown as Record<string, unknown>,
+						batch.read() as unknown as Record<string, unknown>,
 					);
 				}
 				// An acquire-time abort and a post-acquire abort take the same
@@ -1768,7 +1869,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					// Publish the aborted card before throwing: nothing else settles a run that never started.
 					await reportProgress(
 						`Aborted background task ${agentId} before execution`,
-						buildDetails() as unknown as Record<string, unknown>,
+						batch.read() as unknown as Record<string, unknown>,
 					);
 					throw new Error("Aborted before execution");
 				}
@@ -1777,7 +1878,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					progress.status = "running";
 					await reportProgress(
 						`Running background task ${agentId}...`,
-						buildDetails() as unknown as Record<string, unknown>,
+						batch.read() as unknown as Record<string, unknown>,
 					);
 					const result = await run.result;
 					const finalText = result.content.find(part => part.type === "text")?.text ?? "(no output)";
@@ -1823,7 +1924,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					const statusText = resultFailed
 						? `Background task ${agentId} failed.`
 						: `Background task ${agentId} complete.`;
-					await reportProgress(statusText, buildDetails() as unknown as Record<string, unknown>);
+					await reportProgress(statusText, batch.read() as unknown as Record<string, unknown>);
 					const deliveryText = `${finalText}${await buildFollowUpHint(singleResult?.aborted === true)}`;
 					const structured = singleResult?.structuredOutput;
 					if (resultFailed) {
@@ -1838,7 +1939,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					progress.status = "failed";
 					progress.durationMs = Math.max(0, Date.now() - startedAt);
 					const statusText = `Background task ${agentId} failed.`;
-					await reportProgress(statusText, buildDetails() as unknown as Record<string, unknown>);
+					await reportProgress(statusText, batch.read() as unknown as Record<string, unknown>);
 					const message = error instanceof Error ? error.message : String(error);
 					const hint = AgentRegistry.global().get(agentId) ? await buildFollowUpHint(false) : "";
 					throw new TaskJobError(`${message}${hint}`);
@@ -1858,7 +1959,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					intent: this.session.getToolCallIntent?.(toolCallId),
 				}),
 				onProgress: text => {
-					onUpdate?.({ content: [{ type: "text", text }], details: buildDetails() });
+					onUpdate?.({ content: [{ type: "text", text }], details: batch.read() });
 				},
 			},
 		);
@@ -1906,33 +2007,15 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		}
 
 		const startTime = Date.now();
-		const latestProgress = new Map<number, AgentProgress>();
-		const emitCombined = () => {
-			onUpdate?.({
-				content: [{ type: "text", text: `Running ${spawns.length} agents...` }],
-				details: {
-					projectAgentsDir: null,
-					results: [],
-					totalDurationMs: Date.now() - startTime,
-					progress: Array.from(latestProgress.entries())
-						.sort((a, b) => a[0] - b[0])
-						.map(([, progress]) => progress),
-				},
-			});
-		};
-
 		const payloads = await this.#runSyncSpawns({
 			toolCallId,
 			params,
 			defaultAgent,
 			signal,
 			spawns,
-			onItemProgress: onUpdate
-				? (index, progress) => {
-						latestProgress.set(index, { ...progress, index });
-						emitCombined();
-					}
-				: undefined,
+			// Each inline run keeps this reporter, and a kept-alive agent's session keeps its run: made
+			// outside this scope, the reporter reaches no run of the call.
+			onItemProgress: onUpdate ? syncFanoutProgress(spawns.length, startTime, onUpdate) : undefined,
 		});
 
 		const merged = mergeSyncPayloads(spawns, payloads);
@@ -1981,12 +2064,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					});
 				run.attach({
 					signal: workerSignal,
-					onUpdate: onItemProgress
-						? update => {
-								const progress = update.details?.progress?.[0];
-								if (progress) onItemProgress(spawn.index, progress);
-							}
-						: undefined,
+					onUpdate: onItemProgress ? inlineRunSink(spawn.index, onItemProgress) : undefined,
 				});
 				try {
 					await run.started;
