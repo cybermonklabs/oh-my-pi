@@ -265,7 +265,9 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 					.done();
 			}
 
-			const hashContexts = new Map<string, { tag: string; path: string }>();
+			// A match's first row starts at the match and its last row ends there, and the tag comes from a later read
+			// than the search's: a row counts as seen only when it is the tagged text's whole line (`checkText`).
+			const hashContexts = new Map<string, { tag: string; path: string; checkText: true }>();
 			if (resolveFileDisplayMode(this.session).hashLines) {
 				// Immutable schemes and web pages get no host file; mutable URLs (`local://`) bind to their backing file.
 				const webPages = new Set(pageNames.values());
@@ -283,7 +285,7 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 					// Whole-file content tag: any anchor validates while the file is
 					// unchanged; over-cap / unreadable files get no tag (plain output).
 					const tag = recordUnseenSnapshot(store, snapshotPath);
-					if (tag) hashContexts.set(fileList[index], { tag, path: snapshotPath });
+					if (tag) hashContexts.set(fileList[index], { tag, path: snapshotPath, checkText: true });
 				}
 			}
 			const renderMatchesForFile = (relativePath: string): FileMatchSection => {
