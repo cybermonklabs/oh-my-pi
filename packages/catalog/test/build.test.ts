@@ -38,6 +38,9 @@ function spec<TApi extends Api>(api: TApi, overrides: Partial<ModelSpec<TApi>> =
 
 const chatSpec = (overrides: Partial<ModelSpec<"openai-completions">> = {}) => spec("openai-completions", overrides);
 const respSpec = (overrides: Partial<ModelSpec<"openai-responses">> = {}) => spec("openai-responses", overrides);
+/** A models.yml `compat` block that sets the resolved obfuscation opt-out, a key the authored `compat` type omits. */
+const obfuscationOptOut = (value: boolean) =>
+	({ supportsObfuscationOptOut: value }) as unknown as ModelSpec<"openai-responses">["compat"];
 
 const hosts = {
 	openai: { provider: "openai", baseUrl: "https://api.openai.com/v1" },
@@ -535,6 +538,25 @@ describe("resolved compat detection", () => {
 			respSpec({ ...hosts.openrouter, id: "anthropic/claude-sonnet-4" }),
 			{ supportsObfuscationOptOut: false, wireModelIdMode: "openrouter" },
 		],
+		// `stream_options.include_obfuscation` goes only to OpenAI's own Responses endpoint. A gateway declared under the
+		// `openai` provider may translate the call to chat completions, keep `stream_options` and drop `stream`; the
+		// upstream then answers 400.
+		[respSpec({ provider: "openai", baseUrl: GATEWAY }), { supportsObfuscationOptOut: false }],
+		[respSpec({ provider: "openai", baseUrl: "http://127.0.0.1:4000/v1" }), { supportsObfuscationOptOut: false }],
+		[
+			respSpec({ provider: "openai", baseUrl: "https://api.openai.com.evil/v1" }),
+			{ supportsObfuscationOptOut: false },
+		],
+		[respSpec({ baseUrl: "https://proxy.example/api.openai.com/v1" }), { supportsObfuscationOptOut: false }],
+		// The provider's own endpoint still opts out: an empty baseUrl means api.openai.com.
+		[respSpec({ provider: "openai", baseUrl: "" }), { supportsObfuscationOptOut: true }],
+		// A models.yml `compat` value still wins on either side. The axis is a resolved wire quirk, so a config block
+		// sets it through `applyCompatOverrides` without the authored `compat` type naming it.
+		[
+			respSpec({ provider: "openai", baseUrl: GATEWAY, compat: obfuscationOptOut(true) }),
+			{ supportsObfuscationOptOut: true },
+		],
+		[respSpec({ ...hosts.openai, compat: obfuscationOptOut(false) }), { supportsObfuscationOptOut: false }],
 		[
 			chatSpec({ provider: "ollama", baseUrl: "http://127.0.0.1:11434/v1" }),
 			{ emptyLengthFinishIsContextError: true, ...clamp },

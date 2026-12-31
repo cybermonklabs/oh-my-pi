@@ -8,6 +8,7 @@
 ### Fixed
 
 - Fixed LiteLLM discovery sending OpenAI-backed models that the Responses API refuses to the Responses API, and routing an alias by its name instead of by the OpenAI model its deployment serves.
+- Fixed Responses requests to an `openai` provider model at an address other than `api.openai.com` sending `stream_options.include_obfuscation`. A gateway that translates the call to chat completions keeps `stream_options`, drops `stream`, and the upstream answers 400.
 
 ## [19.9.0] - 2026-12-29
 
