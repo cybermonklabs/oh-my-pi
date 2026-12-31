@@ -619,6 +619,13 @@ interface FullCatalog extends Array<Model<Api>> {
 	[kAvailability]?: { known: readonly string[]; providers: Map<string, boolean> };
 }
 
+/** Whether `models` still holds exactly `members`, in order: nobody mutated a shared {@link ModelRegistry.getAvailable} array. */
+function sameModels(models: readonly Model<Api>[], members: readonly Model<Api>[]): boolean {
+	if (models.length !== members.length) return false;
+	for (let i = 0; i < models.length; i++) if (models[i] !== members[i]) return false;
+	return true;
+}
+
 /**
  * Model registry - loads and manages models, resolves API keys via AuthStorage.
  */
@@ -664,6 +671,21 @@ export class ModelRegistry {
 	};
 	#providerLookupSnapshots: Map<string, Model<Api>[]> = new Map();
 	#fullKindSnapshots = new WeakMap<Model<Api>[], Partial<Record<ModelKind, Model<Api>[]>>>();
+	/**
+	 * {@link getAvailable}'s last array per kind for the full snapshot's available rows (`revision`, the
+	 * {@link availableCatalogRevision} they were filtered at), with a private copy of their members so a caller that
+	 * mutates the shared array cannot poison it. Keyed on the catalog array itself, not on that public revision,
+	 * which a reader may keep (the judgment gate does): a replaced catalog takes these arrays with it.
+	 */
+	#availableSnapshots = new WeakMap<
+		readonly Model<Api>[],
+		{
+			revision: object;
+			byKind: Partial<Record<ModelKind | "all", { models: Model<Api>[]; members: readonly Model<Api>[] }>>;
+		}
+	>();
+	/** Advances on every static load and runtime registration change ({@link compositionEpoch}). */
+	#compositionEpoch = 0;
 	#customProviderApiKeys: Map<string, string> = new Map();
 	// Every command-backed (`!cmd`) config value a provider carries — apiKey plus
 	// provider/model-override header values — keyed by provider. The 401 auth
@@ -773,6 +795,13 @@ export class ModelRegistry {
 	// definitions, so without re-applying the projection every static reload
 	// would silently revert the provider to its unprojected catalog.
 	#runtimeModelModifiers: Map<string, ModifyModelsHook> = new Map();
+	/**
+	 * The OAuth credential each of {@link #runtimeModelModifiers} last ran with ({@link #applyRuntimeModelModifiers}).
+	 * {@link getAvailable} composes the full catalog once, so it checks these against the live credentials: a login,
+	 * logout or rotation nobody told the registry of (an SDK host calling `authStorage.oauth.login()`) recomposes, as
+	 * the lazy composition it replaced reran the modifiers on every call.
+	 */
+	#modifierCredentials = new Map<string, unknown>();
 	#lastModelModifierWarnings: Map<string, string> = new Map();
 	/** Extension web searches by provider ({@link ProviderConfigInput.webSearch}). */
 	#runtimeWebSearches = new Map<string, NonNullable<ProviderConfigInput["webSearch"]>>();
@@ -1159,15 +1188,19 @@ export class ModelRegistry {
 	#applyMirrorChange(change: ModelRegistryMirrorChange): void {
 		switch (change.kind) {
 			case "register":
+				this.#compositionEpoch++;
 				this.#registerProvider(change.name, change.config, change.sourceId);
 				return;
 			case "unregister":
+				this.#compositionEpoch++;
 				this.#unregisterProvider(change.name);
 				return;
 			case "clearSources":
+				this.#compositionEpoch++;
 				this.#clearSourceRegistrations(change.sourceIds);
 				return;
 			case "syncSources":
+				this.#compositionEpoch++;
 				this.#syncExtensionSources(change.activeSourceIds);
 				return;
 			case "reload":
@@ -1198,6 +1231,7 @@ export class ModelRegistry {
 	 */
 	#runtimeChange(change: ModelRegistryMirrorChangeInput, apply: () => void): void {
 		const outermost = this.#mirrorChangeDepth === 0;
+		this.#compositionEpoch++;
 		this.#mirrorChangeDepth++;
 		try {
 			apply();
@@ -2114,6 +2148,7 @@ export class ModelRegistry {
 	}
 
 	#loadModels() {
+		this.#compositionEpoch++;
 		this.#resetStaticComposition();
 		// Load custom config first (to know which providers to override).
 		const {
@@ -2255,6 +2290,21 @@ export class ModelRegistry {
 	}
 
 	/**
+	 * Whether a modifier's live OAuth credential is another than the one it last ran with ({@link #modifierCredentials}).
+	 * A credential object the store rebuilt with the same contents counts as the same one.
+	 */
+	#modifierCredentialChanged(): boolean {
+		for (const providerName of this.#runtimeModelModifiers.keys()) {
+			const live = this.authStorage.credentials.getOAuth(providerName);
+			const seen = this.#modifierCredentials.get(providerName);
+			if (live === seen) continue;
+			if (live === undefined || seen === undefined || JSON.stringify(live) !== JSON.stringify(seen)) return true;
+			this.#modifierCredentials.set(providerName, live);
+		}
+		return false;
+	}
+
+	/**
 	 * Re-apply the credential-aware projections registered by extension providers.
 	 *
 	 * Runtime overlays hold the pre-projection definitions, so the registry keeps
@@ -2273,8 +2323,10 @@ export class ModelRegistry {
 	#applyRuntimeModelModifiers(models: Model<Api>[]): Model<Api>[] {
 		if (this.#runtimeModelModifiers.size === 0) return models;
 		let projected = models;
+		this.#modifierCredentials = new Map();
 		for (const [providerName, modifyModels] of this.#runtimeModelModifiers) {
 			const credential = this.authStorage.credentials.getOAuth(providerName);
+			this.#modifierCredentials.set(providerName, credential);
 			if (!credential) continue;
 			try {
 				// Clone mutable catalog data, retaining resolver functions as opaque
@@ -5644,13 +5696,53 @@ export class ModelRegistry {
 	}
 
 	/**
+	 * Advances on every static load and every runtime registration change (a provider registered, unregistered or
+	 * dropped with its extension source), a discovery-only provider with no model included. A caller caching what it
+	 * derived from the catalog's providers keys on it together with {@link getAvailable}'s array: {@link hasProvider}
+	 * answers for a discovery-only provider that adds no available model.
+	 */
+	get compositionEpoch(): number {
+		return this.#compositionEpoch;
+	}
+
+	/**
 	 * Get available models of one catalog kind.
 	 * This is a fast auth check that doesn't refresh OAuth tokens. The default
 	 * is chat-only; pass `"all"` to include authenticated and keyless runners.
+	 *
+	 * The first call composes the full catalog, as {@link getAll} does, unless it is composed already: a lazy
+	 * composition answers the same models in the same order, but builds them again on every call, and sessions call
+	 * this on every model resolution. The exception is a registry with whole-catalog modifiers (an extension's
+	 * `oauth.modifyModels`) that is not composed yet: its lazy composition reruns the modifiers with the live
+	 * credentials on every call. Once composed, a modifier's OAuth credential that changed since the modifiers ran (a
+	 * login nobody refreshed the registry for) recomposes the catalog first. From then on the same array
+	 * comes back until the full snapshot's available rows change ({@link availableCatalogRevision}: the catalog
+	 * array, the known providers, and each one's credentials, keyless markers and `disabledProviders`). Model
+	 * resolution caches its indexes on this array, so a stable array is what keeps a resolve from refiltering the
+	 * catalog and rebuilding those indexes. Treat the result as read-only: a mutated array is detected and
+	 * recomputed, but other holders of it see the change.
 	 */
 	getAvailable(kind: ModelKind | "all" = "chat"): Model<Api>[] {
-		if (this.#mirrorFullSnapshotPending) this.#ensureFullSnapshot();
-		return this.getAvailableForProviders(new Set(this.#knownStaticProviders()), kind);
+		if (!this.#hasFullSnapshot && !this.#mirrorFullSnapshotPending && this.#runtimeModelModifiers.size > 0) {
+			return this.getAvailableForProviders(new Set(this.#knownStaticProviders()), kind);
+		}
+		if (this.#hasFullSnapshot && this.#runtimeModelModifiers.size > 0 && this.#modifierCredentialChanged()) {
+			this.#dropComposedCatalog();
+			this.#recordMirrorChange({ kind: "invalidateProjections" });
+		}
+		this.#ensureFullSnapshot();
+		const revision = this.availableCatalogRevision;
+		if (revision === undefined) return this.getAvailableForProviders(new Set(this.#knownStaticProviders()), kind);
+		let entry = this.#availableSnapshots.get(this.#models);
+		const cached = entry?.revision === revision ? entry.byKind[kind] : undefined;
+		if (cached && sameModels(cached.models, cached.members)) return cached.models;
+		const models = this.getAvailableForProviders(new Set(this.#knownStaticProviders()), kind);
+		if (entry?.revision !== revision) {
+			entry = { revision, byKind: {} };
+			this.#availableSnapshots.set(this.#models, entry);
+		}
+		entry.byKind[kind] = { models, members: models.slice() };
+		return models;
 	}
 
 	/**
