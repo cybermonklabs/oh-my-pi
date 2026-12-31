@@ -156,6 +156,24 @@ function customMessageSignature(message: CustomMessage | HookMessage): string {
 	return `${role}:${customType}:${timestamp}`;
 }
 
+/**
+ * A hash of what a custom message's stored copy and its event both hold: its text, and of an image only its MIME
+ * type. A stored copy can hold an image's data as a blob reference that its blob store has not restored.
+ */
+function sharedContentHash(content: unknown): string {
+	if (!Array.isArray(content)) return String(Bun.hash(typeof content === "string" ? content : ""));
+	const parts = content.map(part => {
+		if (!isRecord(part)) return null;
+		return part.type === "text" ? part.text : [part.type, part.mimeType];
+	});
+	return String(Bun.hash(JSON.stringify(parts)));
+}
+
+/** What a replay notes of a custom message it drew: its signature and the hash of its content. */
+function replayedMessageKey(message: CustomMessage | HookMessage, signature = customMessageSignature(message)): string {
+	return `${signature}#${sharedContentHash(message.content)}`;
+}
+
 const IRC_MESSAGE_VISIBLE_TTL_MS = 10_000;
 /**
  * Concurrent IRC cards allowed in the transcript's live region. Cards land
@@ -2036,7 +2054,7 @@ export class EventController {
 				return;
 			}
 			const signature = customMessageSignature(event.message);
-			if (this.#renderedCustomMessages.has(signature)) {
+			if (this.#drawnAlready(event.message, signature)) {
 				return;
 			}
 			this.#renderedCustomMessages.add(signature);
@@ -2170,15 +2188,26 @@ export class EventController {
 		}
 	}
 
-	/** Notes a message that a replay drew from the session, whose own event can still wait behind that replay. */
+	/**
+	 * Notes a message that a replay drew from the session, whose own event can still wait behind that replay. The
+	 * note holds its content's hash, so it stops only that event, not a later message of the same type and time.
+	 */
 	noteReplayedMessage(message: CustomMessage | HookMessage): void {
-		this.#renderedCustomMessages.add(customMessageSignature(message));
+		this.#renderedCustomMessages.add(replayedMessageKey(message));
+	}
+
+	/** Whether the view drew `message` already: live under `signature`, or in a replay. */
+	#drawnAlready(message: CustomMessage | HookMessage, signature: string): boolean {
+		return (
+			this.#renderedCustomMessages.has(signature) ||
+			this.#renderedCustomMessages.has(replayedMessageKey(message, signature))
+		);
 	}
 
 	async #handleIrcMessage(event: Extract<AgentSessionEvent, { type: "irc_message" }>): Promise<void> {
 		if (!event.message.display) return;
 		const signature = customMessageSignature(event.message);
-		if (this.#renderedCustomMessages.has(signature)) return;
+		if (this.#drawnAlready(event.message, signature)) return;
 		this.#renderedCustomMessages.add(signature);
 		this.#resetReadGroup();
 		this.#closeOpenWait();
