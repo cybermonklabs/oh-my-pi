@@ -799,6 +799,14 @@ function releaseIsolatedStartLock(lock: FileLockHandle, commonDir: string): void
 class WorktreeRegistrationLost extends Error {}
 
 /**
+ * The error of the native rcopy start's own registration check (`check_registration`, crates/iso/src/rcopy.rs): its
+ * `git worktree add` exited 0, but the registration went, or names another tree. That check runs right after the add,
+ * under the native registration lock, and again once the tree is checked out, so it fails the start before
+ * {@link checkWorktreeRegistration} reads the tree.
+ */
+const NATIVE_REGISTRATION_LOST = /^WorktreeRegistrationLost: /;
+
+/**
  * Whether rcopy's `git worktree add` died on a registration that another git command was writing or deleting. The
  * add's own stderr (rcopy reports it as `git worktree add (exit <code>): <stderr>`) has a line of git's own that says
  * so: it failed to read the `commondir`, `gitdir` or `HEAD` of a registration
@@ -925,7 +933,8 @@ async function startIsolation(
 					err instanceof WorktreeRegistrationLost ||
 					(!started &&
 						candidate === IsoBackendKind.Rcopy &&
-						(await isRegistrationRace(message, repoRoot, sourceCommonDir)));
+						(NATIVE_REGISTRATION_LOST.test(message) ||
+							(await isRegistrationRace(message, repoRoot, sourceCommonDir))));
 				if (candidate !== IsoBackendKind.Rcopy || !lost || attempt > 1) throw err;
 				logger.warn("isolation: an rcopy start lost its worktree registration; it starts once more", {
 					mergedDir,

@@ -124,7 +124,13 @@ fatal: could not open '$2/worktrees/generated.txt': No such file or directory" ;
 			esac
 		done
 	fi
-	if [ "$code" = 0 ] && [ "$fault" = nogit ]; then rm -f "$6/.git"; fi
+	if [ "$code" = 0 ] && [ "$fault" = nogit ]; then
+		# The tree is the argument before the commit: worktree add --detach [--no-checkout] <tree> HEAD.
+		tree=""
+		last=""
+		for arg in "$@"; do tree=$last; last=$arg; done
+		rm -f "$tree/.git"
+	fi
 	rmdir "$state/inflight"
 	: > "$state/added-$n"
 	wait_any "$state/hold-after-$n"
@@ -304,7 +310,7 @@ const writeFaults = (probe: ProbeRepo, ...faults: string[]) =>
 	Promise.all(faults.map((fault, index) => fs.writeFile(path.join(probe.state, `fault-${index + 1}`), `${fault}\n`)));
 
 describe.skipIf(process.platform === "win32")("isolated starts of one repository", () => {
-	it("control: two bare rcopy starts at once overlap, and one dies as git's add does", async () => {
+	it("control: two bare `git worktree add` runs at once overlap, and one dies as git's add does", async () => {
 		const probe = await makeRepo();
 		const { results } = (await runProbe(probe, "bare-pair")) as { results: string[] };
 		expect(results.filter(entry => entry === "ok")).toHaveLength(1);
@@ -407,7 +413,7 @@ describe.skipIf(process.platform === "win32")("isolated starts of one repository
 		expect(outcome.result).toContain("/repo/worktrees/generated.txt': No such file or directory");
 	}, 60_000);
 
-	it("control: a bare rcopy start returns with its registration gone when git's add lost it", async () => {
+	it("control: a bare `git worktree add` returns with its registration gone when the stand-in loses it", async () => {
 		const probe = await makeRepo();
 		await writeFaults(probe, "lose");
 		expect(await runProbe(probe, "bare")).toEqual({ result: "ok", registered: false });
@@ -424,18 +430,28 @@ describe.skipIf(process.platform === "win32")("isolated starts of one repository
 		await writeFaults(probe, "lose", "lose");
 		const outcome = (await runProbe(probe, "fault")) as Record<string, unknown>;
 		expect(outcome).toMatchObject({ adds: 2, lockFileLeft: false });
+		// M2's native check (crates/iso/src/rcopy.rs, check_registration) finds the loss first, under the lock.
 		expect(outcome.result).toMatch(
-			/^failed: .*lost its worktree registration: the registration \S*worktrees\/m is gone/,
+			/^failed: WorktreeRegistrationLost: .* names \S*worktrees\/m, which is not a git directory/,
 		);
 	}, 60_000);
 
-	it("fail, rather than open a tree with no git, when git's add returned without the tree's .git", async () => {
+	it("start once more when git's add returned without the tree's .git", async () => {
 		const probe = await makeRepo();
 		await writeFaults(probe, "nogit");
+		// The native check removed the registration that still named the tree (crates/iso/src/rcopy.rs,
+		// check_registration_or_release); git would refuse to add that path again ("missing but already registered").
+		expect(await runProbe(probe, "fault")).toEqual({ result: "ok", adds: 2, lockFileLeft: false });
+	}, 60_000);
+
+	it("fail, rather than open a tree with no git, when both adds returned without the tree's .git", async () => {
+		const probe = await makeRepo();
+		await writeFaults(probe, "nogit", "nogit");
 		const outcome = (await runProbe(probe, "fault")) as Record<string, unknown>;
 		expect(outcome).toMatchObject({ adds: 2, lockFileLeft: false });
-		expect(outcome.result).toMatch(/^failed: /);
-		expect(outcome.result).not.toContain("which is not a checkout");
+		expect(outcome.result).toMatch(/^failed: WorktreeRegistrationLost: .*, which still named the tree$/);
+		const left = await fs.readdir(path.join(probe.repo, ".git", "worktrees")).catch(() => []);
+		expect(left).toEqual([]);
 	}, 60_000);
 
 	it("accept links that git wrote relative to the real dirs behind a symlinked worktree base", async () => {
