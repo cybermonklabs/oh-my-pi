@@ -21,10 +21,9 @@
 - A request that OpenAI refuses with `cyber_policy` is sent once. It judges the content, so it is classified as blocked content instead of an account policy: no other login, transport or provider retry sends it again, and the auth gateway reports it as HTTP 400. New: `AIError.isCyberPolicyRefusal`, and `RefusalWalk` (`@oh-my-pi/pi-ai/refusal-walk`) for a caller that tries several models.
 - A tool result whose call is gone is left out of the request when its tool never ran. Before, each one went out as a `<stale-tool-result>` note that said only that. The output of a tool that ran keeps its note.
 - Added `AssistantMessage.continued`, set on a stored failed turn that an automatic retry kept and continued from.
-### Fixed
-
 - Returning to an Anthropic model after a long stretch on another model can reuse the earlier cached prompt when its contents are unchanged.
 - Returning to an Anthropic model can now reuse the earlier cached prompt when the provider reports several eligible thinking-block drops.
+- A session that returns to a Claude model after more than about ten turns on another model reads its cached conversation again when its API key, a JWT, was renewed for the same identity in between.
 
 ## [19.9.0] - 2026-12-29
 
