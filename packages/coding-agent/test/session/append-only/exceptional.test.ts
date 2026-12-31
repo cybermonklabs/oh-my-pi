@@ -2,17 +2,22 @@
  * Exceptional requests on a prefix-bound GPT-6.2 session: a request whose tools carry a credential, a forced named
  * tool on a host that takes only string `tool_choice` values, a request rejected in its stream, and requests a
  * `before_provider_request` hook rewrites. An exceptional request records no head and changes no earlier input item;
- * the ordinary request after it continues the kept prefix, and each request sends the kept system items once.
+ * the ordinary request after it continues the kept prefix, and each request sends the kept system items once. A head
+ * that only an exceptional request sent is recorded by the first accepted request, also after a switch to another
+ * model and back, so a restart keeps the prefix.
  */
-import { expect } from "bun:test";
+import { expect, it } from "bun:test";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { textOf } from "../../helpers/anthropic-gateway";
 import { type ResponsesInputItem, responsesToolCallAnswer } from "../../helpers/openai-gateway";
+import { pinSnapshotHost } from "../../helpers/snapshot-host";
 import {
 	APPEND_ONLY_TARGETS,
+	captureRequests,
 	changePersonality,
 	committedHeads,
 	credentialHook,
@@ -20,8 +25,13 @@ import {
 	expectInputSequence,
 	expectPrefix,
 	expectPromptChange,
+	expectRestartNotice,
 	expectSequence,
+	FIRST_APPEND,
 	FULL_REQUEST_TARGETS,
+	findModel,
+	GPT61,
+	GPT62,
 	headOf,
 	headToolNames,
 	inventory,
@@ -29,12 +39,16 @@ import {
 	logical,
 	MCP_CREDENTIAL,
 	MCP_SERVER,
+	NEXT_APPEND,
 	PRAGMATIC,
+	ROW_TIMEOUT_MS,
 	type Row,
 	stringOnlyToolChoice,
 	tail,
 	toolNames,
 	type WireRequest,
+	withSession,
+	writeModels,
 } from "./harness";
 
 /** A `before_provider_request` hook adds a credential-bearing MCP declaration to the requests `exceptional` marks. */
@@ -252,6 +266,21 @@ inventory(
 	APPEND_ONLY_TARGETS,
 );
 
+/** A 200 whose first stream event rejects the request. */
+function streamRejection(): Response {
+	const rejection = {
+		type: "error",
+		code: "invalid_request_error",
+		message: "Invalid value for 'text.format'.",
+		param: "text.format",
+		sequence_number: 0,
+	};
+	return new Response(`data: ${JSON.stringify(rejection)}\n\n`, {
+		status: 200,
+		headers: { "content-type": "text/event-stream" },
+	});
+}
+
 inventory(
 	"a 200 whose first event rejects the request records nothing",
 	() => {
@@ -260,18 +289,7 @@ inventory(
 			count: 3,
 			customPrefix: true,
 			reply(_request, turn) {
-				if (turn !== 1) return undefined;
-				const rejection = {
-					type: "error",
-					code: "invalid_request_error",
-					message: "Invalid value for 'text.format'.",
-					param: "text.format",
-					sequence_number: 0,
-				};
-				return new Response(`data: ${JSON.stringify(rejection)}\n\n`, {
-					status: 200,
-					headers: { "content-type": "text/event-stream" },
-				});
+				return turn === 1 ? streamRejection() : undefined;
 			},
 			async drive({ session }) {
 				await session.prompt("Request rejected in its stream.");
@@ -611,6 +629,78 @@ for (const kind of ["credential", "forced named tool"] as const) {
 				};
 			},
 			FULL_REQUEST_TARGETS,
+		);
+	}
+}
+
+// A GPT-6.2 head that only a rejected or credential-bearing first request sent, replaced by another model's head on a
+// switch away: after the switch back, the first accepted request records it, so a restart with changed rules keeps the
+// prefix and appends the change. The accepted first request is the control. The GPT-6.1 request is not checked here,
+// so the row takes no control snapshot.
+for (const first of ["accepted", "rejected", "credential"] as const) {
+	for (const target of APPEND_ONLY_TARGETS) {
+		it(
+			`${first === "accepted" ? "an" : "a"} ${first} first request, a switch away and back, then a restart keeps the head / ${target.name}`,
+			async () => {
+				using dir = TempDir.createSync("@pi-append-only-");
+				await writeModels(dir, target);
+				const capture = captureRequests((_request, turn) =>
+					first === "rejected" && turn === 1 ? streamRejection() : undefined,
+				);
+				const restoreHost = pinSnapshotHost();
+				let exceptional = first === "credential";
+				let sessionFile: string | undefined;
+				let recordsBeforeRestart: SessionEntry[] = [];
+				try {
+					await withSession(
+						dir,
+						target,
+						{ appendSystemPrompt: FIRST_APPEND, extensions: [credentialHook(() => exceptional)] },
+						async ({ session, registry }) => {
+							await session.prompt("First request on GPT-6.2.");
+							exceptional = false;
+							await session.setModel(findModel(registry, GPT61));
+							await session.prompt("Continue on a model that keeps no prefix.");
+							await session.setModel(findModel(registry, target.model));
+							await session.prompt("Return to GPT-6.2.");
+							recordsBeforeRestart = committedHeads(session);
+							await session.sessionManager.flush();
+							sessionFile = session.sessionManager.getSessionFile();
+						},
+						() => undefined,
+					);
+					if (!sessionFile) throw new Error("Expected a persisted session to restart");
+					const manager = await SessionManager.open(sessionFile, dir.join("sessions"));
+					await withSession(
+						dir,
+						target,
+						{ appendSystemPrompt: NEXT_APPEND, sessionManager: manager },
+						async ({ session }) => {
+							await session.prompt("After restarting with changed rules.");
+							await manager.flush();
+						},
+						() => undefined,
+					);
+					expect(capture.errors, "requests outside the scripted routes or missing chain anchors").toEqual([]);
+					expect(
+						capture.requests.map(request => request.body.model),
+						"model stints",
+					).toEqual([GPT62, GPT61, GPT62, GPT62]);
+					expect(recordsBeforeRestart, "the accepted GPT-6.2 request records its head once").toHaveLength(1);
+					const [, returned, restarted] = logical(
+						capture.requests.filter(request => request.body.model === GPT62),
+					);
+					expect(headToolNames(recordsBeforeRestart[0]), "the recorded head's tools").toEqual(
+						toolNames(returned!),
+					);
+					expectPrefix(returned!, restarted!);
+					expectRestartNotice(returned!, restarted!, "Rules", "Run the renderer tests.");
+				} finally {
+					capture.restore();
+					restoreHost();
+				}
+			},
+			ROW_TIMEOUT_MS,
 		);
 	}
 }
