@@ -2,8 +2,9 @@
  * The store of cold entries' records (see `cold-entries.ts`): a temporary
  * file the account owns alone, or zstd-compressed blocks in memory, with the
  * records read back parsed and frozen through a small cache, and the pacing of
- * full collections that record reads and a load's writes share.
+ * collections that record reads and a load's writes share.
  */
+import * as jsc from "bun:jsc";
 import * as fs from "node:fs";
 import { logger } from "@oh-my-pi/pi-utils";
 import { getPrivateTempDir } from "@oh-my-pi/pi-utils/dirs";
@@ -63,7 +64,7 @@ function refuseNearlyFull(dir: string, bytes: number): void {
 	}
 }
 /**
- * Record bytes read back, or written by a load, between two full collections.
+ * Record bytes read back, or written by a load, between two paced collections.
  * One synchronous loop over many cold entries (an extension reading every
  * message's content at a session start) would otherwise pile up the parse
  * garbage of every record it reads before the engine collects any of it, and
@@ -73,15 +74,71 @@ function refuseNearlyFull(dir: string, bytes: number): void {
  * about two; 32 and 64 MiB peaked higher.
  */
 const COLLECT_AFTER_RECORD_BYTES = 16 * 1024 * 1024;
+/**
+ * A full collection waits until the records read since the last one reach the heap in use after it, divided by this,
+ * and at least {@link COLLECT_AFTER_RECORD_BYTES}; the paced collections between are eden collections. A full
+ * collection marks the whole live heap: with 1.3 GiB live it took about 330 ms, an eden one 8-16 ms. At one full
+ * collection per 16 MiB, a pass that read 3.9 GB of records in a session holding about 3 GiB spent more than half of a
+ * 127 s block in them. Measured on the 344 MiB transcript above: eden collections alone peaked at about 830 MiB, this
+ * pacing at about 610 MiB, as full ones did; with 1.3 GiB live besides, the load and loop took about 4 s this way
+ * against 18 s with a full collection every 16 MiB.
+ */
+const FULL_COLLECTION_HEAP_DIVISOR = 4;
 /** Record bytes counted since the last collection the pacing ran, across stores. */
 let recordBytesSinceCollection = 0;
+/** Record bytes counted since the last full collection the pacing ran. */
+let recordBytesSinceFullCollection = 0;
+/** Record bytes after which the pacing runs its next full collection ({@link FULL_COLLECTION_HEAP_DIVISOR}). */
+let fullCollectionAfterBytes = COLLECT_AFTER_RECORD_BYTES;
+/**
+ * A full collection the pacing runs that takes this long or longer is logged, with the functions that read the
+ * records: a whole-session open, a display of all history and a whole rewrite each blocked 26-31 s at a 12 GB heap
+ * under the former pacing, and only the callers tell which one a live process ran.
+ */
+const SLOW_FULL_COLLECTION_MS = 1_000;
+/** Stack frames of the callers a slow collection's log line names. */
+const SLOW_COLLECTION_CALLER_FRAMES = 8;
 
-/** Count `bytes` of records; past {@link COLLECT_AFTER_RECORD_BYTES}, run a full collection and count again. */
+/**
+ * Count `bytes` of records; past {@link COLLECT_AFTER_RECORD_BYTES}, collect and count again: a full collection once
+ * the bytes since the last full one reach {@link fullCollectionAfterBytes}, else an eden collection, which takes the
+ * young garbage a record read leaves at a cost that follows that garbage rather than the live heap. The eden
+ * collection is asked for by name: `Bun.gc(false)` lets the engine choose the scope, and it may choose a full one.
+ * A full collection of {@link SLOW_FULL_COLLECTION_MS} or longer logs one info line.
+ */
 export function paceCollection(bytes: number): void {
 	recordBytesSinceCollection += bytes;
+	recordBytesSinceFullCollection += bytes;
 	if (recordBytesSinceCollection < COLLECT_AFTER_RECORD_BYTES) return;
 	recordBytesSinceCollection = 0;
+	if (recordBytesSinceFullCollection < fullCollectionAfterBytes) {
+		jsc.edenGC();
+		return;
+	}
+	const readSinceFull = recordBytesSinceFullCollection;
+	recordBytesSinceFullCollection = 0;
+	const heapUsedBefore = process.memoryUsage().heapUsed;
+	const started = performance.now();
 	Bun.gc(true);
+	const tookMs = performance.now() - started;
+	const heapUsedAfter = process.memoryUsage().heapUsed;
+	fullCollectionAfterBytes = Math.max(COLLECT_AFTER_RECORD_BYTES, heapUsedAfter / FULL_COLLECTION_HEAP_DIVISOR);
+	if (tookMs < SLOW_FULL_COLLECTION_MS) return;
+	// A diagnostic only: a stack formatter that throws (a replaced `Error.prepareStackTrace`) must not fail the read.
+	try {
+		// Built here, after the collection, and only for a slow one. Frame 0 is the message, frame 1 this function.
+		const frames = String(new Error().stack ?? "")
+			.split("\n")
+			.slice(2, 2 + SLOW_COLLECTION_CALLER_FRAMES);
+		logger.info("Cold record pacing ran a slow full collection", {
+			tookMs: Math.round(tookMs),
+			heapUsedBefore,
+			heapUsedAfter,
+			recordBytesSinceFullCollection: readSinceFull,
+			// Function names only: a frame's location and arguments are left out.
+			callers: frames.map(frame => /^\s*at (?:async )?(\S+) \(/.exec(frame)?.[1] ?? "<anonymous>"),
+		});
+	} catch {}
 }
 
 /** Where one entry's record lives, read from the entry's hidden slots. */
