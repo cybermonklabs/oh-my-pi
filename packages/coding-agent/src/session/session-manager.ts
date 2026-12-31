@@ -328,7 +328,7 @@ import {
 	toEntryPatchData,
 	withoutEntryPatches,
 } from "./entry-patches";
-import { applyToolResultPrunes } from "./tool-result-prunes";
+import { applyToolResultPrunes, toolResultPruneTargets } from "./tool-result-prunes";
 import { withGcLock } from "./gc-lock";
 
 const JSONL_SUFFIX_LENGTH = ".jsonl".length;
@@ -1780,6 +1780,8 @@ interface TranscriptLoadOptions {
 	preloaded?: SessionLoadResult;
 	/** Read the transcript afresh by its key, bringing the store's view of the path up to date from that read. */
 	refresh?: boolean;
+	/** Hash the stored bytes read ({@link SessionFileVisit.sourceDigest}). */
+	digest?: boolean;
 }
 
 interface DiskQueueOptions {
@@ -1875,6 +1877,16 @@ function durableFrontier(generation: number, count: number, size: number): Durab
 		issuedSize: size,
 		confirmedAhead: new Map(),
 	};
+}
+
+/**
+ * The ids of the entries `entry` patches in place, as a load applies it: the targets of an `entry_patch` record and
+ * of a `tool_result_prune` record; none for another entry, and none for a malformed record, which a load skips.
+ */
+function patchedEntryIds(entry: FileEntry): string[] {
+	if (isEntryPatchRecord(entry))
+		return isEntryPatchData(entry.data) ? entry.data.patches.map(patch => patch.entryId) : [];
+	return toolResultPruneTargets(entry);
 }
 
 /** Entries another writer added to the session file, and where they sit in it (see `#foreignEntryScan`). */
@@ -2206,6 +2218,30 @@ export interface SessionArchiveRestoreNotice {
 }
 
 export type SessionStorageNotice = SessionPersistenceNotice | SessionArchiveRestoreNotice;
+
+/**
+ * What {@link SessionManager.close} rejects with when the check a claim owes a read adopted with no claim held ran
+ * once the session was sealed ({@link SessionManager.seal}) and found that another writer had replaced the journal:
+ * a sealed session moves to no sibling, so it writes nothing more anywhere, and never on a journal that no longer
+ * holds what it wrote there. Its entries stay in the manager's memory (kept after the close with `keepEntries`) and
+ * are not saved.
+ */
+export class SessionJournalReplacedError extends Error {
+	constructor(
+		readonly sessionId: string,
+		/** The journal another writer replaced. */
+		readonly sessionFile: string,
+		/** How many entries the session holds in memory. */
+		readonly entries: number,
+		/** How many of them it had never handed to storage: the turns the refusal kept from that journal. */
+		readonly unsaved: number,
+	) {
+		super(
+			`Session ${sessionId} wrote nothing more to ${sessionFile}: another writer replaced that journal while the session closed. Its ${entries} entries, ${unsaved} of them never written, stay in memory and are not saved.`,
+		);
+		this.name = "SessionJournalReplacedError";
+	}
+}
 
 /**
  * What {@link SessionManager.flush}, {@link SessionManager.flushSync} and {@link SessionManager.close} reject with
@@ -2787,6 +2823,21 @@ export class SessionManager {
 	 * expects, so nothing else keeps a write out of that session: one now goes to a sibling.
 	 */
 	#replacedJournal: string | undefined;
+	/**
+	 * The check a claim owes a read this manager adopted while it held no claim on the session (SQL storage, which
+	 * answers claims): another writer could replace the journal between that read and the claim, and a write that
+	 * states only the stored size would then land in that writer's journal. The first write that holds the claim
+	 * reads the session again before it lands ({@link #waitsForClaimRecheck}), as do the explicit claims
+	 * ({@link #reloadIfWrittenElsewhere}). `size` and `digest` are those of the stored bytes the read parsed
+	 * ({@link SessionLoadResult.sourceDigest}). Undefined once the check ran, and for a read adopted under a claim.
+	 */
+	#claimRecheck: { file: string; sessionId: string; size: number | null; digest: string | undefined } | undefined;
+	/**
+	 * The journal whose claim's check, run once the session was sealed, found another writer replaced it
+	 * ({@link #onJournalReplaced}): a sealed session moves to no sibling, so it writes nothing more there, the
+	 * terminal write of {@link close} included, and that close rejects ({@link SessionJournalReplacedError}).
+	 */
+	#sealedJournalReplaced: string | undefined;
 	/** The files this manager moved off, so a conflict a write to one reports retries at the sibling it went on in. */
 	readonly #movedOffFrom = new Set<string>();
 	/** Write conflicts a recovery took over: the store's drain reports them again, and they are no failure. */
@@ -3598,11 +3649,23 @@ export class SessionManager {
 	 * After an acquire: read the session again when its stored size is not
 	 * the size this manager last loaded or wrote, so its next write lands on
 	 * what another holder wrote before it let go, never at a stale offset.
+	 * The size alone proves nothing of a read adopted with no claim held
+	 * ({@link #claimRecheck}): another writer can replace the session with one
+	 * of its size meanwhile. That read is checked first, and a journal another
+	 * writer replaced is left for a sibling ({@link #onJournalReplaced}).
 	 */
 	async #reloadIfWrittenElsewhere(): Promise<void> {
 		const sessionFile = this.#sessionFile;
 		const storage = this.#storage;
 		if (!sessionFile) return;
+		// A check a write's claim started is joined; else this claim, which the store answered, runs it. A storage load
+		// the session waited for runs no check: the next pass starts one.
+		for (let pass = 0; pass < 2 && this.#owesClaimRecheck(sessionFile); pass++) {
+			if (!this.#scopeLoad) this.#startClaimRecheck(sessionFile, true);
+			await this.#scopeSettled();
+			if (this.#claimRecheckFailed(sessionFile)) throw this.#failedScopeLoad!.error;
+		}
+		if (this.#sessionFile !== sessionFile) return;
 		let stored: number | null;
 		try {
 			if (storage.readStoredSize) stored = await storage.readStoredSize(sessionFile);
@@ -3615,6 +3678,187 @@ export class SessionManager {
 		}
 		if (stored === this.#expectedDiskSize || this.#sessionFile !== sessionFile) return;
 		await this.#setSessionFile(sessionFile, { keepClaim: true });
+	}
+
+	/** Whether the read adopted at `file`, as the session it is now, still owes its claim's check ({@link #claimRecheck}). */
+	#owesClaimRecheck(file: string): boolean {
+		const owed = this.#claimRecheck;
+		return owed !== undefined && owed.file === file && owed.sessionId === this.#sessionId;
+	}
+
+	/**
+	 * Whether the check `file` owes failed ({@link #failedScopeLoad}): what the store holds there is not known, so
+	 * nothing is written there until a check lands. The next write runs it again.
+	 */
+	#claimRecheckFailed(file: string): boolean {
+		return this.#owesClaimRecheck(file) && this.#failedScopeLoad?.file === file;
+	}
+
+	/**
+	 * Whether a write to `file` waits for the check its claim owes the read adopted there ({@link #claimRecheck}): a
+	 * {@link #scopeLoad} runs, or the write's claim, taken here as the write takes it, holds the session and starts
+	 * the check as one. The entries recorded meanwhile wait in memory, and the check's end writes them on what the
+	 * store holds, or in the sibling the session moved to. A write whose claim another holder has waits for nothing:
+	 * it moves off as before; nor does one during a move, which claimed the session itself.
+	 */
+	#waitsForClaimRecheck(file: string): boolean {
+		if (!this.#owesClaimRecheck(file) || this.#sessionFileRelocating) return false;
+		if (this.#scopeLoad) return true;
+		if (this.#sessionOwnedElsewhere()) return false;
+		const claim = this.#sessionClaim;
+		if (claim?.sessionId !== this.#sessionId || !claim.release) return false;
+		this.#startClaimRecheck(file, false);
+		return true;
+	}
+
+	/**
+	 * Start the check the claim on `file` owes the read adopted there, as {@link #scopeLoad}: once the store answered
+	 * the claim (`answered`, or {@link #claimAnswered}), read the session again ({@link #storeHoldsRead}). A journal
+	 * that no longer holds what this manager read or wrote there was replaced ({@link #onJournalReplaced}); else the
+	 * read owes nothing more. A check that fails is reported as a failed write is, and is still owed.
+	 */
+	#startClaimRecheck(file: string, answered: boolean): void {
+		const sessionId = this.#sessionId;
+		this.#startScopeLoad(file, async () => {
+			if (!answered && !(await this.#claimAnswered(sessionId, file))) return undefined;
+			const owed = this.#claimRecheck;
+			if (!owed || owed.file !== file || owed.sessionId !== sessionId) return undefined;
+			if (this.#sessionId !== sessionId || this.#sessionFile !== file) return undefined;
+			const holds = await this.#storeHoldsRead(file, owed);
+			if (this.#claimRecheck === owed) this.#claimRecheck = undefined;
+			if (!holds) return () => this.#onJournalReplaced(file, sessionId);
+			// What waited for the check was written before any seal: it lands as it would have landed without the check,
+			// on what the store holds, also where the session was sealed meanwhile. Once sealed, the store's size is read
+			// again first: its index can still hold the size before another holder appended, and what waited, appended at
+			// that size, is refused, which leaves the close indeterminate. Where another holder appended, a sealed close
+			// reads the journal back first ({@link #unreadFile}), as the recovery of that write's conflict would have.
+			if (this.#released) await this.#settleStoredSize(file);
+			return () => {
+				if (!this.#released || this.#sessionId !== sessionId || this.#sessionFile !== file) return;
+				if (this.#hasUnsavedEntries()) this.#appendToCurrentSessionFile();
+				if (this.#hasUnsavedEntries()) this.#unreadFile = file;
+			};
+		});
+	}
+
+	/**
+	 * Whether the store answered the claim this manager holds on `sessionId` at `sessionFile` as held. SQL storage
+	 * runs the statement of a claim a write took (`claimSession`) in the background: `acquireSessionClaim` with no
+	 * writer slot shares that claim and answers once the database has, and the share goes at once. A refused claim is
+	 * lost, which the store reports through `onLost`, and the session moves off ({@link #onSessionClaimLost}).
+	 */
+	async #claimAnswered(sessionId: string, sessionFile: string): Promise<boolean> {
+		if (!this.#storage.acquireSessionClaim) return true;
+		const share = await this.#storage.acquireSessionClaim(sessionId, sessionFile, {
+			onLost: () => this.#onSessionClaimLost(sessionId),
+		});
+		share?.();
+		return share !== null && this.#sessionId === sessionId && this.#sessionFile === sessionFile;
+	}
+
+	/**
+	 * The entries this manager holds that the store holds at `sessionFile` as this manager wrote or read them: those
+	 * the durable frontier counts as confirmed, or, where the last load read more, those that load read.
+	 */
+	#storeHeldEntries(sessionFile: string): SessionEntry[] {
+		const generation = this.#entriesGeneration;
+		const durable = this.#durable;
+		const read = this.#storedEntries;
+		const confirmed = durable?.generation === generation ? durable.confirmed : 0;
+		const loaded = read?.generation === generation && read.file === sessionFile ? read.count : 0;
+		return this.#entries.slice(0, Math.max(confirmed, loaded));
+	}
+
+	/**
+	 * Whether the store still holds at `sessionFile` what this manager read there (`owed`), in one streamed read: its
+	 * first `owed.size` stored bytes are the ones the read parsed (`owed.digest`), or it is session `owed.sessionId`'s
+	 * journal and holds each entry this manager holds there ({@link #storeHeldEntries}) at the same place in the tree
+	 * with the same line, whatever else it holds. An entry a load changes in place (a record that patches others, or
+	 * an entry such a record or a prune record names) is compared by its place alone. Each stored record is built as a
+	 * load builds it (migrated, its usage completed, its replay metadata sanitized) before it is compared. A missing
+	 * journal holds nothing; a read that fails rejects.
+	 */
+	async #storeHoldsRead(
+		sessionFile: string,
+		owed: { sessionId: string; size: number | null; digest: string | undefined },
+	): Promise<boolean> {
+		const expected = new Map(this.#storeHeldEntries(sessionFile).map(entry => [entry.id, entry]));
+		return retryRacedRead(async () => {
+			const want = owed.digest !== undefined && owed.size !== null ? { size: owed.size, digest: owed.digest } : null;
+			const prefix = want ? new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM) : undefined;
+			let hashed = 0;
+			let own: boolean | undefined;
+			let migration: SessionEntryMigration | undefined;
+			let placeChanged = false;
+			const stored = new Map<string, boolean>();
+			const patched = new Set(this.#entries.flatMap(patchedEntryIds));
+			try {
+				await visitEntriesFromFileStream(
+					sessionFile,
+					raw => {
+						if (own === undefined) {
+							own = raw.type === "session" && raw.id === owed.sessionId;
+							if (own) {
+								migration = new SessionEntryMigration(raw as SessionHeader, false);
+								migration.migrate(raw);
+							}
+							return own;
+						}
+						migration?.migrate(raw);
+						const entry = raw as SessionEntry;
+						for (const id of patchedEntryIds(entry)) patched.add(id);
+						const mine = expected.get(entry.id);
+						if (!mine) return true;
+						if (mine.type !== entry.type || mine.parentId !== entry.parentId) {
+							placeChanged = true;
+							return false;
+						}
+						if (entry.type === "message" && entry.message.role === "assistant") {
+							normalizeAssistantMessage(entry.message);
+							SessionManager.#sanitizeLoadedEntry(entry);
+						}
+						stored.set(entry.id, this.#lineFor(mine) === `${persistedEntryText(entry, this.#blobs)}\n`);
+						return true;
+					},
+					{
+						storage: this.#storage,
+						throwIfMissing: true,
+						onStoredChunk: chunk => {
+							if (!want || !prefix || hashed >= want.size) return;
+							const take = Math.min(chunk.byteLength, want.size - hashed);
+							prefix.update(take === chunk.byteLength ? chunk : chunk.subarray(0, take));
+							hashed += take;
+						},
+					},
+				);
+			} catch (error) {
+				if (isEnoent(error)) return false;
+				throw error;
+			}
+			// The bytes this manager read, unchanged: whatever follows them, another holder appended.
+			if (want && prefix && hashed === want.size && prefix.digest("hex") === want.digest) return true;
+			if (own !== true || placeChanged || stored.size !== expected.size) return false;
+			for (const [id, same] of stored) {
+				if (!same && !isEntryPatchRecord(expected.get(id)!) && !patched.has(id)) return false;
+			}
+			return true;
+		});
+	}
+
+	/**
+	 * The journal at `sessionFile`, session `sessionId`'s when the claim's check began, was replaced: leave it untouched
+	 * for a sibling (`replaced`) that gets the whole transcript, the entries that waited for the check included, and
+	 * the notice tells the user. A sealed session moves to no sibling: it writes nothing more there
+	 * ({@link #sealedJournalReplaced}), and its close says so. Nothing when the session moved meanwhile.
+	 */
+	#onJournalReplaced(sessionFile: string, sessionId: string): void {
+		if (this.#sessionId !== sessionId || this.#sessionFile !== sessionFile) return;
+		if (this.#released) {
+			this.#sealedJournalReplaced = sessionFile;
+			return;
+		}
+		const why = "another writer replaced it before this session held its claim";
+		if (this.#moveOffSessionFile("replaced", { why })) this.#rewriteSynchronously();
 	}
 
 	/**
@@ -5442,8 +5686,9 @@ export class SessionManager {
 				if (!sibling) return;
 				targetPath = sibling;
 			}
-			// A key-indexed store that has not loaded the target's directory: the entries wait for its load.
-			if (this.#waitsForScope(targetPath)) {
+			// A key-indexed store that has not loaded the target's directory: the entries wait for its load. So do they
+			// for the check a claim owes a read adopted with no claim held (#claimRecheck).
+			if (this.#waitsForScope(targetPath) || this.#waitsForClaimRecheck(targetPath)) {
 				this.#fileIsCurrent = false;
 				this.#rewriteRequired = true;
 				return;
@@ -5569,6 +5814,13 @@ export class SessionManager {
 		if (this.#released) return;
 		// A publish now would state the size the recovery is reading again.
 		if (!queuedRecovery && this.#queuedConflictRecovery) await this.#queuedConflictRecovery;
+		// A publish states the stored size, which proves nothing of a read adopted with no claim held: the check the claim
+		// owes that read runs first (#claimRecheck), and a journal it finds replaced leaves this rewrite the sibling.
+		if (this.#sessionFile && this.#waitsForClaimRecheck(this.#sessionFile)) {
+			await this.#scopeSettled();
+			if (this.#released || !this.#sessionFile) return;
+		}
+		if (this.#sessionFile && this.#claimRecheckFailed(this.#sessionFile)) throw this.#failedScopeLoad!.error;
 		if (this.#appendsOnly()) {
 			const sessionFile = this.#sessionFile;
 			const refusal = new SessionWriteConflictError(sessionFile, this.#expectedDiskSize, null);
@@ -5889,8 +6141,12 @@ export class SessionManager {
 			if (this.#authoritativeRepair || !this.#moveUnderWay) this.#atomicRewriteDirty = true;
 			return;
 		}
-		// The size check and the writer read the store's view of the file: wait for its directory to load.
-		if (this.#sessionFile && this.#waitsForScope(this.#sessionFile)) {
+		// The size check and the writer read the store's view of the file: wait for its directory to load. A size alone
+		// proves nothing of a read adopted with no claim held: wait for the check its claim owes it too.
+		if (
+			this.#sessionFile &&
+			(this.#waitsForScope(this.#sessionFile) || this.#waitsForClaimRecheck(this.#sessionFile))
+		) {
 			this.#fileIsCurrent = false;
 			return;
 		}
@@ -7497,6 +7753,8 @@ export class SessionManager {
 					preloaded,
 					contentSnapshotBytes: restored?.lineage?.snapshot.bytes,
 					refresh: refreshWithRead,
+					// The check a write's claim owes this read compares the store with it (#claimRecheck).
+					digest: this.#storage.acquireSessionClaim !== undefined,
 				});
 				if (recovery.kind !== "none" && (loaded.invalidHeader || !loaded.header)) {
 					loaded.coldStore?.close();
@@ -7767,6 +8025,21 @@ export class SessionManager {
 				}
 			}
 		}
+		// A read adopted while no claim on its session was held owes the claim, once held, its check (#claimRecheck). One
+		// adopted under a claim another process holds was never this manager's to write, and owes none: it follows the
+		// parent or moves off as above.
+		this.#claimRecheck = undefined;
+		const adoptedUnder = this.#sessionClaim;
+		const heldHere = adoptedUnder?.sessionId === this.#sessionId && adoptedUnder.release !== undefined;
+		const heldElsewhere = claimed?.adopted === true && !claimed.release;
+		if (this.#storage.acquireSessionClaim && this.#persist && !heldHere && !heldElsewhere) {
+			this.#claimRecheck = {
+				file: resolvedSessionFile,
+				sessionId: this.#sessionId,
+				size: sourceSize ?? null,
+				digest: loaded.sourceDigest,
+			};
+		}
 		// The agent loop that owns this manager now writes this journal: claim it
 		// here rather than at its first append, so a roster scan cannot offer the
 		// adopted transcript as revivable in between. A changed header leaves the
@@ -7915,6 +8188,7 @@ export class SessionManager {
 			throwIfMissing: options.throwIfMissing,
 			contentSnapshotBytes: options.contentSnapshotBytes,
 			refresh: options.refresh,
+			digest: options.digest,
 		});
 	}
 
@@ -7923,7 +8197,7 @@ export class SessionManager {
 		const count = new UnindexedCount();
 		await this.#visitTranscript(
 			filePath,
-			{ ...options, contentSnapshotBytes: undefined },
+			{ ...options, contentSnapshotBytes: undefined, digest: undefined },
 			entry => !count.add(entry),
 		);
 		return count.unindexed;
@@ -8549,17 +8823,29 @@ export class SessionManager {
 	}
 
 	/**
-	 * Start the load of `file` by its key as {@link #scopeLoad}. When it lands, the entries that waited are written
-	 * as an append would write them, or, after a {@link seal}, left to {@link close} ({@link #closeOwesPublish}); a
-	 * failed load is reported as a failed write is, and kept as {@link #failedScopeLoad}.
+	 * Start the load of `file` by its key as {@link #scopeLoad}, or `work` in its place (the check a claim owes a read,
+	 * {@link #startClaimRecheck}), which can hand back what to do once it landed, before anything that waited is
+	 * written. When it lands, the entries that waited are written as an append would write them, or, after a
+	 * {@link seal}, left to {@link close} ({@link #closeOwesPublish}); a failed load is reported as a failed write is,
+	 * and kept as {@link #failedScopeLoad}.
 	 */
-	#startScopeLoad(file: string): void {
-		const load: Promise<void> = (async () => {
-			await this.#storage.load?.({ paths: [file] });
-		})().then(
-			() => {
+	#startScopeLoad(file: string, work?: () => Promise<(() => void) | undefined>): void {
+		const run =
+			work ??
+			(async () => {
+				await this.#storage.load?.({ paths: [file] });
+				return undefined;
+			});
+		const load: Promise<void> = run().then(
+			landed => {
 				if (this.#scopeLoad === load) this.#scopeLoad = undefined;
 				if (this.#failedScopeLoad?.file === file) this.#failedScopeLoad = undefined;
+				// A journal left for a sibling takes there what waited.
+				try {
+					landed?.();
+				} catch (error) {
+					this.#noteDiskFailure(error);
+				}
 				if (this.#hasUnsavedEntries() || this.#owesLeaseFenceRewrite()) {
 					if (this.#released) this.#closeOwesPublish = true;
 					else this.#appendToCurrentSessionFile();
@@ -9484,6 +9770,10 @@ export class SessionManager {
 		if (this.#exclusiveStop) return;
 		if ((this.#released && !afterSeal) || this.#entriesReleased || this.#atomicEntryBatch) return;
 		if (this.#pendingDropOfSessionFile()) return;
+		// Nor on a journal another writer replaced, found once sealed: that close rejects instead. Nor on one whose
+		// claim's check failed: what the store holds there is not known.
+		const file = this.#sessionFile;
+		if (file !== undefined && (this.#sealedJournalReplaced === file || this.#claimRecheckFailed(file))) return;
 		if (this.#sessionFileRelocating || this.#atomicRewriteFenceEpoch === this.#diskEpoch) return;
 		// A queued write's conflict recovery publishes the whole transcript (see #recoverQueuedConflict).
 		if (this.#queuedConflictRecovery) return;
@@ -9858,6 +10148,7 @@ export class SessionManager {
 				if (
 					(this.#waitsForStore() || (error instanceof SessionWriteConflictError && this.#keepsStored())) &&
 					this.#sessionFile &&
+					this.#sealedJournalReplaced !== this.#sessionFile &&
 					!this.#entriesReleased &&
 					!this.#exclusiveStop &&
 					this.#shouldHaveSessionFile()
@@ -10376,6 +10667,10 @@ export class SessionManager {
 			// parent's lease is another holder's, and the transcript neither moves off nor stops (see
 			// #noteDiskFailure).
 			this.#parentLeaseRefusedFile !== this.#sessionFile &&
+			// Nor one whose claim's check found the journal replaced once sealed, or failed: the journal no longer holds
+			// what this session wrote, or what it holds is not known.
+			this.#sealedJournalReplaced !== this.#sessionFile &&
+			!this.#claimRecheckFailed(this.#sessionFile) &&
 			!refused() &&
 			(this.#hasUnsavedEntries() || this.#sealSupersededRewrite || this.#closeOwesPublish)
 		) {
@@ -10399,6 +10694,15 @@ export class SessionManager {
 		}
 		await this.#pendingArtifactCopy?.done;
 		await this.#rejectIfStopLeftEntriesUnsaved();
+		// A sealed session whose claim's check found its journal replaced wrote nothing more there: its close never
+		// resolves as if the store held its entries.
+		const replaced = this.#sealedJournalReplaced;
+		if (replaced !== undefined && replaced === this.#sessionFile) {
+			const durable = this.#durable;
+			const handed = durable?.generation === this.#entriesGeneration ? durable.issued : 0;
+			const entries = this.#entries.length;
+			throw new SessionJournalReplacedError(this.#sessionId, replaced, entries, entries - handed);
+		}
 		// Missing content from a seal-superseded rewrite is not settled by its
 		// entries' appends. Released entries cannot prove a failure harmless either.
 		if (
@@ -13334,7 +13638,9 @@ export class SessionManager {
 		} else {
 			probed = await probeSessionFile(key, storage, {
 				throwIfMissing: options?.throwIfMissing,
-				digest: options?.throwIfMissing,
+				// A storage that answers claims hashes the read it hands on: the check a write's claim owes that read
+				// compares it with the store (#claimRecheck).
+				digest: options?.throwIfMissing || storage.acquireSessionClaim !== undefined,
 			});
 		}
 		const probedCwd = probed.header?.cwd;
