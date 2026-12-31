@@ -2758,7 +2758,6 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 					if let Some(entry) = search
 						.as_ref()
 						.and_then(|s| s.hashed.clone())
-						.filter(|_| !zsh)
 					{
 						if bash_hash_fallback(k, cx, vp, &mut sc, &name, &entry) {
 							continue;
