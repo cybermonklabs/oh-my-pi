@@ -1,5 +1,6 @@
 import { performance } from "node:perf_hooks";
 import { type LoopPhaseAttribution, logger, resetLoopPhaseWindow, takeLoopPhaseAttribution } from "@oh-my-pi/pi-utils";
+import { type LoopBlockedFrames, mainThreadBlockedFrames } from "./loop-blocked-frames";
 import {
 	type PauseVerdict,
 	type PauseWitnessFactory,
@@ -26,6 +27,8 @@ export interface LoopWatchdogOptions {
 	schedule?: (cb: () => void, ms: number) => LoopWatchdogTimer;
 	/** Optional heartbeat evidence. An injected clock requires an explicit compatible factory. */
 	pauseWitness?: PauseWitnessFactory | null;
+	/** A probe consumer for an injected clock. Production uses the main-thread recorder. */
+	frameRecorder?: Pick<LoopBlockedFrames, "observe" | "reset">;
 }
 
 interface LoopWatchdogTimer {
@@ -105,6 +108,7 @@ export class LoopWatchdog {
 	readonly #cpuNow: () => number;
 	readonly #schedule: (cb: () => void, ms: number) => LoopWatchdogTimer;
 	readonly #witnessFactory: PauseWitnessFactory | null;
+	readonly #frameRecorder: Pick<LoopBlockedFrames, "observe" | "reset"> | undefined;
 	#run: WatchdogRun | undefined;
 
 	constructor(options: LoopWatchdogOptions = {}) {
@@ -131,6 +135,7 @@ export class LoopWatchdog {
 			});
 		this.#witnessFactory =
 			options.pauseWitness !== undefined ? options.pauseWitness : options.now ? null : productionPauseWitness;
+		this.#frameRecorder = options.frameRecorder ?? (options.now ? undefined : mainThreadBlockedFrames);
 	}
 
 	start(): void {
@@ -187,7 +192,10 @@ export class LoopWatchdog {
 		const fields = this.#captureTerminal(run, observed, ownsPhase);
 		cancelTimer(run.timer);
 		releaseLease(run);
-		if (ownsPhase) LoopWatchdog.#promotePhase();
+		if (ownsPhase) {
+			LoopWatchdog.#promotePhase();
+			if (!phaseOwner || phaseOwner.#frameRecorder !== this.#frameRecorder) this.#frameRecorder?.reset();
+		}
 		if (fields) logger.warn("ui.loop-blocked", fields);
 	}
 
@@ -228,7 +236,10 @@ export class LoopWatchdog {
 		const admitted = this.#admits(deadline, observed);
 		if (admitted) run.stallEndedAt = observed;
 		const phase = this.#takePhase(run, deadline, observed, phaseOwner === this);
-		if (phaseOwner === this) this.#armPhase(run);
+		if (phaseOwner === this) {
+			this.#frameRecorder?.observe(deadline, observed, nextDeadline, this.#thresholdMs);
+			this.#armPhase(run);
+		}
 		if (!admitted) {
 			if (observed - run.cpuAt >= CPU_WINDOW_MS) {
 				run.cpuBaseline = this.#readCpu();
