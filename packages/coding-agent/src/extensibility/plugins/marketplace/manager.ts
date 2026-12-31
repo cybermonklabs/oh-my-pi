@@ -11,7 +11,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { isEnoent, isRecord, logger, pathIsWithin } from "@oh-my-pi/pi-utils";
+import { isDeveloperPluginStateInTestRunner, isEnoent, isRecord, logger, pathIsWithin } from "@oh-my-pi/pi-utils";
 import { expandTilde } from "../../../tools/path-utils";
 import { publishPluginDirectoryLink } from "../directory-link";
 import { normalizePluginRuntimeConfig, writePluginRuntimeConfig } from "../runtime-config";
@@ -363,9 +363,13 @@ export class MarketplaceManager {
 			await promoteCloneToCache(clonePath, this.#opts.marketplacesCacheDir, catalog.name);
 		}
 
-		// Overwrite the cached catalog and migrate legacy home-relative registry entries.
+		// Overwrite the cached catalog and migrate legacy home-relative registry entries. The path is
+		// the one the registry stores, which a `bun test` process leaves alone where it leads into the
+		// developer's plugin state (see isDeveloperPluginStateInTestRunner).
 		const catalogPath = path.resolve(expandTilde(existing.catalogPath));
-		await Bun.write(catalogPath, `${JSON.stringify(catalog, null, 2)}\n`);
+		if (!isDeveloperPluginStateInTestRunner(catalogPath)) {
+			await Bun.write(catalogPath, `${JSON.stringify(catalog, null, 2)}\n`);
+		}
 
 		const updatedEntry: MarketplaceRegistryEntry = {
 			...existing,
@@ -1427,6 +1431,8 @@ export class MarketplaceManager {
 			const cacheRoot = await directoryIdentity(this.#opts.pluginsCacheDir);
 			if (cacheRoot !== undefined) {
 				for (const candidate of candidates) {
+					// This process's own user registry does not list the developer's installs, so no check here sees their use.
+					if (isDeveloperPluginStateInTestRunner(candidate)) continue;
 					const stat = await lstatIfExists(candidate);
 					if (!stat?.isDirectory() || referenced.has(`${stat.dev}:${stat.ino}`)) continue;
 					if ((await directoryIdentity(path.dirname(candidate))) === cacheRoot) removable.push(candidate);
