@@ -17347,6 +17347,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.#keepUnstartedMessage(message, sessionGeneration, turnRequested, inputAdmission);
 				return false;
 			}
+			// A run that started during the preparation has the agent. The message goes to it, and has a turn of its own if
+			// that run ends before taking it. No await may separate this check from the dispatch.
+			if (this.agent.state.isStreaming) {
+				inputAdmission?.finish();
+				if (turnRequested) this.#turnRequestingAsides.add(message);
+				this.#irc.queueAside([message]);
+				return false;
+			}
 			// Like a user prompt on a kept-alive subagent, this turn has no task executor
 			// watching it: observe it so a consumed parent steer reaches the parent (#21768).
 			// A pooled turn owns the worker's yield contract.
@@ -17370,11 +17378,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} catch (error) {
 			if (inputAdmission?.withdrawn) return false;
 			turnError = error;
-			// A run that started during the preparation has the agent: the message goes to it, as one sent to it does.
-			const busy = error instanceof AgentBusyError;
-			if (busy) claimed = false;
 			if (!claimed) await this.#keepUnstartedMessage(message, sessionGeneration, turnRequested, inputAdmission);
-			if (busy) return false;
 			throw error;
 		} finally {
 			releaseOpener?.();
