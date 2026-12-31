@@ -58,6 +58,27 @@ describe("evaluateLoopCondition", () => {
 		expect((await run("if [ ; then", false)).kind).toBe("error");
 	});
 
+	// A background job still holds the output when the condition ends, so the
+	// shell stops delivering it after its quiet wait: the output is incomplete.
+	// These conditions leave a job, so they run in shells of their own.
+	it("keeps a broken condition's own diagnostic when its output is incomplete", async () => {
+		const failing = "printf 'predicate failed\\n' >&2; exit 2";
+		const complete = await run(failing, false, { sessionId: "incomplete-control" });
+		expect(complete).toMatchObject({ kind: "error" });
+		if (complete.kind !== "error") throw new Error("expected an error verdict");
+		expect(complete.message).toContain("failed (exit 2): predicate failed");
+		const incomplete = await run(`sleep 5 & ${failing}`, false, { sessionId: "incomplete-error" });
+		expect(incomplete).toMatchObject({ kind: "error" });
+		if (incomplete.kind !== "error") throw new Error("expected an error verdict");
+		expect(incomplete.message).toContain("failed (exit 2, output incomplete): predicate failed");
+	});
+
+	it("answers by exit status when a successful condition's output is incomplete", async () => {
+		expect(await run("sleep 5 & echo ok", false, { sessionId: "incomplete-success" })).toEqual({
+			kind: "continue",
+		});
+	});
+
 	// Deliberate real delay: the deadline is enforced by the native shell around
 	// a real child process, so fake timers cannot drive it. Kept short.
 	it("stops the loop when the condition outruns its deadline", async () => {

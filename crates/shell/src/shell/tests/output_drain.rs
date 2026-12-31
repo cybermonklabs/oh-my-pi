@@ -39,24 +39,48 @@ fn pipe_capacity(file: &fs::File) -> usize {
 	}
 }
 
-/// The streaming reader keeps what the pipe held when it was cancelled.
+/// The streaming reader keeps what the pipe held when it was cancelled, and
+/// reports it incomplete: the still-open writer may write more.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cancelled_streaming_reader_keeps_what_the_pipe_holds() {
 	let (reader, _writer, cancel) = written_and_cancelled();
 	let (tx, rx) = flume::unbounded::<String>();
 	let (activity, _seen) = flume::bounded::<()>(1);
-	read_output(reader, Some(tx), cancel, activity).await;
+	let incomplete = read_output(reader, Some(tx), cancel, activity).await;
 	assert_eq!(rx.drain().collect::<String>(), WRITTEN);
+	assert!(incomplete, "a read cut off before the end of file reads as complete");
 }
 
 /// The buffered reader keeps what the pipe held when it was cancelled, in its
-/// capture and in what it streamed.
+/// capture and in what it streamed, and reports it incomplete.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cancelled_buffered_reader_keeps_what_the_pipe_holds() {
 	let (reader, _writer, cancel) = written_and_cancelled();
 	let (tx, rx) = flume::unbounded::<String>();
 	let (activity, _seen) = flume::bounded::<()>(1);
 	let output = read_output_buffered(reader, Some(tx), cancel, activity, 1 << 20).await;
+	assert_eq!((output.text.as_str(), output.input_bytes), (WRITTEN, WRITTEN.len()));
+	assert_eq!(rx.drain().collect::<String>(), WRITTEN);
+	assert!(output.incomplete, "a read cut off before the end of file reads as complete");
+}
+
+/// The text readers, cancelled once the writer has closed the pipe, keep
+/// what it held and end complete: the cancel cut nothing off.
+#[tokio::test(flavor = "current_thread")]
+async fn a_cancelled_text_reader_is_complete_at_end_of_file() {
+	let (reader, writer, cancel) = written_and_cancelled();
+	drop(writer);
+	let (tx, rx) = flume::unbounded::<String>();
+	let (activity, _seen) = flume::bounded::<()>(1);
+	assert!(!read_output(reader, Some(tx), cancel, activity).await);
+	assert_eq!(rx.drain().collect::<String>(), WRITTEN);
+
+	let (reader, writer, cancel) = written_and_cancelled();
+	drop(writer);
+	let (tx, rx) = flume::unbounded::<String>();
+	let (activity, _seen) = flume::bounded::<()>(1);
+	let output = read_output_buffered(reader, Some(tx), cancel, activity, 1 << 20).await;
+	assert!(!output.incomplete);
 	assert_eq!((output.text.as_str(), output.input_bytes), (WRITTEN, WRITTEN.len()));
 	assert_eq!(rx.drain().collect::<String>(), WRITTEN);
 }
