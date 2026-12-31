@@ -21,7 +21,9 @@ omp-natives	crates/natives/src/desktop/linux/wayland/mod.rs	clippy::doc_markdown
 omp-natives	crates/natives/src/desktop/linux/wayland/mod.rs	clippy::semicolon_if_nothing_returned	1	consider adding a `;` to the last statement for consistent formatting
 omp-natives	crates/natives/src/desktop/linux/wayland/mod.rs	clippy::undocumented_unsafe_blocks	2	unsafe block missing a safety comment
 omp-natives	crates/natives/src/desktop/linux/wayland/portal.rs	clippy::doc_markdown	2	item in documentation is missing backticks
+omp-natives	crates/natives/src/file_lock/unix.rs	clippy::items_after_test_module	1	items after a test module
 omp-natives	crates/natives/src/pty.rs	clippy::ignore_without_reason	1	`#[ignore]` without reason
+omp-natives	crates/natives/src/shell/change_privacy.rs	dead_code	1	function `is_credential_file_name` is never used
 omp-shell	crates/shell/src/bash/vm/builtins/history/words.rs	clippy::literal_string_with_formatting_args	2	this looks like a formatting argument but it is not part of a formatting macro
 omp-shell	crates/shell/src/bash/vm/zle/comp/complist/menu.rs	clippy::field_reassign_with_default	1	field assignment outside of initializer for an instance created with Default::default()
 omp-shell	crates/shell/src/bash/vm/zle/comp/compmatch/tests.rs	clippy::cloned_ref_to_slice_refs	2	unnecessary use of `clone` to create a slice from a reference
