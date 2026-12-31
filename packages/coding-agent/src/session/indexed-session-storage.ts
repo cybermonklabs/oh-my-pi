@@ -2860,10 +2860,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		write: (base: JournalWriteBase | undefined) => Promise<T>,
 		wrote: (result: T) => boolean = () => true,
 	): Promise<T> {
-		let pin = this.#pinOf(path, owner);
-		if (pin?.unknown && owner !== undefined && callerBase?.expectedTag === undefined) {
-			pin = await this.#settleUnknown(path, owner, pin);
-		}
+		const pin = this.#pinOf(path, owner);
 		const base: JournalWriteBase | undefined =
 			pin && callerBase?.expectedTag === undefined
 				? { ...callerBase, expectedSize: pin.size, expectedTag: pin.tag, pinned: true }
@@ -2874,7 +2871,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		} catch (err) {
 			if (err instanceof SessionWriteConflictError && base?.pinned) err.pinned = true;
 			if (pin && owner !== undefined && !isKnownRefusal(err)) {
-				this.#settlePin(path, owner, pin, unknownOutcome(pin));
+				this.#settlePin(path, owner, pin, { ...pin, tag: NO_JOURNAL_TAG });
 			}
 			throw err;
 		}
