@@ -142,6 +142,7 @@ import {
 	type RetryFallbackCause,
 } from "./retry-fallback-reason";
 import { demotedReasoningRefusals } from "./provider-refusal";
+import { settleRequestCapture } from "./provider-request-capture";
 import { CLASSIFIER_REFUSAL_SAME_MODEL_RETRIES } from "./refusal-retries";
 import type { CappedRoute, ModelRouter, RouteAnswer, RouteCandidate, RouteFailure, RouteRequest } from "./model-router";
 import {
@@ -1686,6 +1687,8 @@ export class TurnRecovery {
 	async #persistTerminalEmptyErrorTurn(message: AssistantMessage): Promise<void> {
 		await this.#host.waitForSessionMessagePersistence(message);
 		if (!isEmptyErrorTurn(message)) return;
+		if (this.#host.sessionMessageAlreadyPersisted(message)) return;
+		await settleRequestCapture(message);
 		if (this.#host.sessionMessageAlreadyPersisted(message)) return;
 		this.#host.appendSessionMessage(message);
 	}

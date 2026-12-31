@@ -9,6 +9,7 @@
 
 ### Added
 
+- Set `session.captureProviderRequests: true` to keep screened HTTP and Responses WebSocket request bytes for replay, with a capture status on the assistant turn. An interrupt keeps every reply that ended before it in the journal, also while a capture settles.
 - `session.storage: sql` (or `OMP_SESSION_STORAGE=sql`) keeps sessions in PostgreSQL, MySQL/MariaDB or SQLite instead of JSONL files, with resume, `--continue`, the picker, `/resume`, forks, exports and subagent transcripts. `session.sql.dsnFile` (or `OMP_SESSION_SQL_DSN_FILE`) names the file that holds the connection URL; a database that cannot be opened refuses the start and never falls back to files. `OMP_SESSION_SQL_CREATE_TABLE=0` opens the store without making tables. Features that read session files on disk (`omp stats`, `/stats`, `/trace`, `archive` transcript scans, `omp gc --compress`, `--strip` and `--archive`, `/join`) refuse with the reason.
 - A SQL store claims each session it writes in its database, so a second live process moves to a session of its own instead of writing the same transcript. A clean exit gives the claim back; a killed process's claim expires after 30 s.
 - `OMP_SESSION_EXCLUSIVE=1` keeps the session id a launcher passed: a session another process still holds after 35 s, a lost claim or a file another writer changed ends the process with exit status 1 instead of moving the session to a new id.

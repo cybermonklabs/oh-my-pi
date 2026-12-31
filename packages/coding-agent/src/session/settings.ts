@@ -1972,3 +1972,20 @@ export const cfgSessionMaxCost = register({
 	default: undefined,
 	validate: validateCostThreshold("session.maxCost"),
 });
+
+/**
+ * Keep a screened copy of each main-turn provider request for replay. Read only from the user profile or an operator
+ * overlay: a project cannot turn it on.
+ */
+export const cfgCaptureProviderRequests = register({
+	id: "session.captureProviderRequests",
+	type: "boolean",
+	default: false,
+});
+
+/** `gs://<bucket>/<prefix>/` for {@link cfgCaptureProviderRequests}; read only from the user profile or an operator overlay. */
+export const cfgProviderCaptureDestination = register({
+	id: "session.providerCaptureDestination",
+	type: "string",
+	default: undefined,
+});
