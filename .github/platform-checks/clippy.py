@@ -450,7 +450,10 @@ def judge(platform, d, crates, head, attempt=None):
             for x in g["crates"]:
                 c = entries.get(x["crate"])
                 if isinstance(c, dict):
-                    x["exit"], x["seconds"] = str(c.get("exit", "-")), c.get("seconds", 0)
+                    # Only the plain values lint() writes: anything else would reach clippy.json.
+                    ex, sec = c.get("exit", "-"), c.get("seconds", 0)
+                    x["exit"] = str(ex) if isinstance(ex, (int, str)) and not isinstance(ex, bool) else "-"
+                    x["seconds"] = sec if isinstance(sec, int) and not isinstance(sec, bool) else 0
             for c in crates:
                 e = entries.get(c)
                 if e is not None and not (isinstance(e, dict) and isinstance(e.get("log"), str) and isinstance(e.get("dir", "-"), str)):
@@ -950,6 +953,21 @@ def selftest():
             check(f"no list and {what}: the report writes its files, the crate's lines lost to a comment", got, (["# pi-shell"], True))
         with open(log, "w", encoding="utf-8") as f:
             f.write(whole + cast)
+        deep = "[" * 992 + "0" + "]" * 992
+        try:
+            text = json.dumps(dict(rec, known="absent", crates={"pi-shell": dict(rec["crates"]["pi-shell"], seconds="DEEP", exit="DEEPX")}))
+            with open(os.path.join(pdir, "record.json"), "w", encoding="utf-8") as f:
+                f.write(text.replace('"DEEPX"', '{"x": ' + deep + "}").replace('"DEEP"', deep))
+            md, ok = report(os.path.join(d, "builds"), os.path.join(d, "out-deep"),
+                            {"PC_CLIPPY": "pi-shell", "PC_PLATFORMS": "windows", "PC_HEAD": head, "GITHUB_RUN_ATTEMPT": "1"})
+            with open(os.path.join(d, "out-deep", "clippy.json"), encoding="utf-8") as f:
+                row = json.load(f)["platforms"]["windows"]["crates"][0]
+            with open(os.path.join(d, "out-deep", "clippy-lines-windows.txt"), encoding="utf-8") as f:
+                got = (row["exit"], row["seconds"], f.read().startswith("# pi-shell: not linted whole (exit "))
+        except Exception as e:  # noqa: BLE001 (a control: any exception is the miss)
+            got = ("raised", repr(e)[:200])
+        check("no list and an exit and seconds that are no plain values: '-' and 0, both files written (the crate not linted whole)",
+              got, ("-", 0, True))
         platform(dict(rec, known="absent"))
         md, ok = report(os.path.join(d, "builds"), os.path.join(d, "out-nolist"),
                         {"PC_CLIPPY": "pi-shell", "PC_PLATFORMS": "windows", "PC_HEAD": head, "GITHUB_RUN_ATTEMPT": "1"})
