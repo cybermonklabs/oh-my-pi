@@ -796,10 +796,10 @@ describe("K24: matches that overlap", () => {
 			masked: "see [REDACTED:env:EDGE_TOKEN] end",
 		},
 		{
-			name: "(f) a short value that starts where a longer value's start occurs, though the longer value does not",
+			name: "(f) a short value that starts where a longer value's start occurs: 41 characters of the longer value are a cut of it",
 			env: { A_TOKEN: SHORT, B_TOKEN: LONG },
 			text: `see ${SHORT}-and-a-longer-tail-of-the-XXXX end`,
-			masked: "see [REDACTED:env:A_TOKEN]-and-a-longer-tail-of-the-XXXX end",
+			masked: "see [REDACTED:env:B_TOKEN]XXXX end",
 		},
 		{
 			name: "(g) a value that occurs twice, the second starting inside the first",
@@ -819,6 +819,20 @@ describe("K24: matches that overlap", () => {
 			expect([name, once]).toEqual([name, masked]);
 			expect([name, mask.maskText(once)]).toEqual([name, once]);
 		}
+	});
+
+	it("K24: masks a short value that starts where a longer value's start occurs, though the longer value, masked only whole, does not", () => {
+		const matcher = storeMatcher.buildSessionStoreMatcher(
+			new Map([
+				[SHORT, "[REDACTED:env:A_TOKEN]"],
+				[LONG, "[REDACTED:file:B_FILE]"],
+			]),
+			[],
+			new Set(),
+		);
+		expect(matcher.mask(`see ${SHORT}-and-a-longer-tail-of-the-XXXX end`)).toBe(
+			"see [REDACTED:env:A_TOKEN]-and-a-longer-tail-of-the-XXXX end",
+		);
 	});
 });
 
@@ -1094,5 +1108,240 @@ describe("K31: a masker build that throws", () => {
 		// The next call builds again and masks the old value and the new one.
 		expect(masker.snapshot(cwd).maskText(`${first} ${second}`)).toBe("[REDACTED:env:A_TOKEN] [REDACTED:env:B_TOKEN]");
 		expect(failures()).toEqual([firstFailure, refreshFailure]);
+	});
+});
+
+describe("a cut of a held value", () => {
+	/** Made up for this test: 64 characters, no real token. */
+	const CUT_VALUE = "Qm7xVt2RkL9pWz4NcB8hYd3FjS6gTa1EuK5oMi0rXn2vPq7wLb9eZc4yHs8uDf3G";
+
+	/** How many of the windows of 24 characters of `value` `text` holds: a count, so a failure prints no part of it. */
+	function heldWindows(text: string, value = CUT_VALUE): number {
+		let count = 0;
+		for (let at = 0; at + 24 <= value.length; at++) {
+			if (text.includes(value.slice(at, at + 24))) count++;
+		}
+		return count;
+	}
+
+	it.each([
+		{ part: "its first 60 characters", cut: CUT_VALUE.slice(0, 60), masked: true },
+		{ part: "its last 30 characters", cut: CUT_VALUE.slice(34), masked: true },
+		{ part: "24 characters from its middle", cut: CUT_VALUE.slice(20, 44), masked: true },
+		{ part: "23 characters from its middle", cut: CUT_VALUE.slice(20, 43), masked: false },
+		{ part: "the whole value", cut: CUT_VALUE, masked: true },
+	])("a part that holds $part is masked: $masked", ({ cut, masked }) => {
+		expect(CUT_VALUE).toHaveLength(64);
+		const mask = maskerFor({ SERVICE_API_KEY: CUT_VALUE }).snapshot(cwd);
+		const text = `output: ${cut}… [truncated]`;
+		const expected = masked ? `output: ${ENV_MARKER}… [truncated]` : text;
+		expect(mask.maskText(text)).toBe(expected);
+		expect(mask.maskText(expected)).toBe(expected);
+	});
+
+	it("stores a tool result that holds the value's first 60 characters with the value's marker in their place", async () => {
+		const { manager, errors } = await sessionMaskedBy(maskerFor({ SERVICE_API_KEY: CUT_VALUE }));
+		manager.appendMessage({
+			role: "toolResult",
+			toolCallId: "call",
+			toolName: "bash",
+			content: [{ type: "text", text: `Authorization: Bearer ${CUT_VALUE.slice(0, 60)}…` }],
+			isError: false,
+			timestamp: NOW,
+		});
+		await manager.flush();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Expected a session file");
+		const stored = await Bun.file(file).text();
+		await manager.close();
+		expect({
+			windows: heldWindows(stored),
+			marked: stored.includes(`Authorization: Bearer ${ENV_MARKER}…`),
+			errors: errors.length,
+		}).toEqual({ windows: 0, marked: true, errors: 0 });
+	});
+
+	it("returns a large part that holds no held text as it is", () => {
+		const mask = maskerFor({ SERVICE_API_KEY: CUT_VALUE }).snapshot(cwd);
+		const text = jsonLines(1_000_000, "lantern");
+		expect(mask.maskText(text) === text).toBe(true);
+	});
+
+	it("masks a 60-character cut of a credential file's bearer and leaves the file's URL and JSON text raw", async () => {
+		const url = "https://fixture-broker.example";
+		const file = await writeFile("credential.json", JSON.stringify({ url, token: CUT_VALUE }));
+		await fs.promises.chmod(file, 0o600);
+		const mask = maskerFor({ OMP_AUTH_BROKER_TOKEN_FILE: file }).snapshot(cwd);
+		const head = `{"url":"${url}"`;
+		const text = `${head} ${url} Authorization: Bearer ${CUT_VALUE.slice(0, 60)}…`;
+		expect(mask.maskText(text)).toBe(
+			`${head} ${url} Authorization: Bearer [REDACTED:file:OMP_AUTH_BROKER_TOKEN_FILE]…`,
+		);
+	});
+
+	it("masks a 60-character cut of a _FILE value that is one token", async () => {
+		const tokenFile = await writeFile("github-token.txt", `${CUT_VALUE}\n`);
+		const mask = maskerFor({ GITHUB_TOKEN_FILE: tokenFile }).snapshot(cwd);
+		expect(mask.maskText(`token ${CUT_VALUE.slice(0, 60)}…`)).toBe("token [REDACTED:file:GITHUB_TOKEN_FILE]…");
+	});
+
+	it("leaves raw a cut of a _FILE value of several lines, and masks it whole", async () => {
+		const line = "endpoint https://fixture-service.example/v1";
+		const content = `${line}\n${CUT_VALUE}`;
+		const file = await writeFile("service.conf", content);
+		const mask = maskerFor({ SERVICE_CONF_FILE: file }).snapshot(cwd);
+		const text = `${line} ${CUT_VALUE.slice(0, 60)} ${content}`;
+		expect(mask.maskText(text)).toBe(`${line} ${CUT_VALUE.slice(0, 60)} [REDACTED:file:SERVICE_CONF_FILE]`);
+	});
+
+	it("leaves raw a part of an environment value that is a path, the armour line of a key of several lines, and a URL or a path in a JSON document", async () => {
+		const socket = await writeFile("agent.sock.held", "");
+		const slashToken = `/${[...CUT_VALUE].reverse().join("")}`;
+		const pem = `-----BEGIN OPENSSH PRIVATE KEY-----\n${CUT_VALUE}\n-----END OPENSSH PRIVATE KEY-----`;
+		const account = JSON.stringify({
+			type: "service_account",
+			auth_uri: "https://accounts.fixture.example/o/auth",
+			key_dir: path.join(root, "agent"),
+		});
+		const env = {
+			SSH_AUTH_SOCK: socket,
+			GPG_AGENT_AUTH_SOCK: path.join(root, "relay.sock.gone"),
+			SERVICE_TOKEN_FILE: path.join(root, "gone", "missing-token-file.txt"),
+			DEPLOY_PRIVATE_KEY: pem,
+			SERVICE_ACCOUNT_KEY: account,
+			SIGNING_TOKEN: slashToken,
+		};
+		const mask = maskerFor(env).snapshot(cwd);
+		const parts = [
+			path.join(root, "agent.sock.other"),
+			path.join(root, "relay.sock.gate"),
+			path.join(root, "gone", "missing-token-other"),
+			"-----BEGIN OPENSSH PRIVATE KEY----- of another key",
+			'{"type":"service_account","auth_uri":"https://accounts.fixture.example/o/auth?x=1"',
+			path.join(root, "agents-elsewhere"),
+		];
+		expect({
+			parts: parts.map(part => mask.maskText(part)),
+			whole: mask.maskText(`${socket} ${pem}`),
+			slashCut: mask.maskText(`t ${slashToken.slice(0, 60)}`),
+		}).toEqual({
+			parts,
+			whole: "[REDACTED:env:SSH_AUTH_SOCK] [REDACTED:env:DEPLOY_PRIVATE_KEY]",
+			slashCut: "t [REDACTED:env:SIGNING_TOKEN]",
+		});
+	});
+
+	it("masks a cut of a body line of a held key of several lines and of a leaf of a held JSON document", async () => {
+		const lines = [
+			"kk2fcughVg3Oa8FxITd46HmDyFsTUdEXktjYIS8gqvIZN6yp6NoODVCRsF0kYgF0",
+			"s4VbN/TXL3lPfhTMEkSBkE5PSZsq8cbIp9iwNc/QMaE8Ur1uS6HouBtUvjv7185X",
+			"Lvt1uXEYZlBKt0KuIdunnRwyxZLtuwhPLPkTwIyO5OUscTOgw1YXUso9Zk8y46og",
+			"co4Veu4yCUuw+IHRylmt7MD9w5p5r85tpLUydGWFXpay3WdT7WYcFefd6cBTl17c",
+			"nj9oHPx8lJjgmPUxHH3HaaEOwbtX4HhdYkhTslh20YdhqLjVua4eTkHKtjQbSnq+",
+		];
+		const keyId = "71b4b03499065b5a921fca499bf24ac7c3ea0cde";
+		const pem = (body: string[]): string =>
+			["-----BEGIN OPENSSH PRIVATE KEY-----", ...body, "-----END OPENSSH PRIVATE KEY-----"].join("\n");
+		const account = JSON.stringify({ type: "service_account", private_key_id: keyId, private_key: pem([lines[4]]) });
+		const ymlKey = pem([lines[2], lines[3]]).split("\n");
+		await Bun.write(
+			projectYml,
+			["- type: plain", "  content: |", ...ymlKey.map(line => `    ${line}`), "  friendlyName: deploy key"].join(
+				"\n",
+			),
+		);
+		const mask = maskerFor({ DEPLOY_PRIVATE_KEY: pem([lines[0], lines[1]]), SERVICE_ACCOUNT_KEY: account }).snapshot(
+			cwd,
+		);
+		const parts = [
+			lines[1].slice(20, 44),
+			lines[1].slice(20, 43),
+			lines[3].slice(40),
+			keyId.slice(8, 32),
+			lines[4].slice(0, 30),
+		];
+		expect(parts.map(part => mask.maskText(`a ${part} b`))).toEqual([
+			"a [REDACTED:env:DEPLOY_PRIVATE_KEY] b",
+			`a ${lines[1].slice(20, 43)} b`,
+			"a [REDACTED:secrets.yml:DEPLOYKEY] b",
+			"a [REDACTED:env:SERVICE_ACCOUNT_KEY] b",
+			"a [REDACTED:env:SERVICE_ACCOUNT_KEY] b",
+		]);
+	});
+
+	it("leaves raw a part of an identifier that a held JSON document holds under a key that names no secret, such as a service account's e-mail, and masks a cut of a string under a key that names one", async () => {
+		const clientSecret = "cs_fixture_4kQm7xVt2RkL9pWz4NcB8hYd3FjS";
+		const appsDomain = ["apps", "googleusercontent", "com"].join(".");
+		const ymlKeyId = "9c1e5a77b0d243f68e2a4b19c7d05f3e8a6b2c41";
+		const account = JSON.stringify({
+			type: "service_account",
+			private_key_id: "71b4b03499065b5a921fca499bf24ac7c3ea0cde",
+			client_email: "deployer@acme-prod-417.iam.gserviceaccount.com",
+		});
+		const client = JSON.stringify({
+			installed: {
+				client_id: `fixture-client-0001-k3j4h5g6.${appsDomain}`,
+				client_secret: clientSecret,
+				redirect_uris: ["http://localhost"],
+			},
+		});
+		const fromEnv = maskerFor({ SERVICE_ACCOUNT_KEY: account, GOOGLE_CLIENT_SECRET_JSON: client }).snapshot(cwd);
+		const ymlAccount = JSON.stringify({
+			type: "service_account",
+			private_key_id: ymlKeyId,
+			client_email: "ci-runner@acme-ci-2201.iam.gserviceaccount.com",
+		});
+		await Bun.write(
+			projectYml,
+			["- type: plain", `  content: '${ymlAccount}'`, "  friendlyName: gcp key"].join("\n"),
+		);
+		const fromYml = maskerFor({}).snapshot(cwd);
+		const email = "member: serviceAccount:builder@other-team-9.iam.gserviceaccount.com";
+		const clientId = `other app: fixture-client-0002-zzzzyyyy.${appsDomain}`;
+		expect({
+			env: [email, clientId, `a ${clientSecret.slice(0, 30)} b`].map(text => fromEnv.maskText(text)),
+			yml: [email, `a ${ymlKeyId.slice(4, 34)} b`].map(text => fromYml.maskText(text)),
+		}).toEqual({
+			env: [email, clientId, "a [REDACTED:env:GOOGLE_CLIENT_SECRET_JSON] b"],
+			yml: [email, "a [REDACTED:secrets.yml:GCPKEY] b"],
+		});
+	});
+
+	it("masks a cut of a string under a camelCase or kebab-case key that names a secret, and of a string in an array at the top of a held JSON document", () => {
+		const keyData = "Zm9yLXRlc3Qtb25seS1ub3QtYS1yZWFsLWtleS0xMjM0NTY3ODkwYWJjZGVm";
+		const apiKey = "ak_live_7Hq2Lw9Xc4Vb8Nm3Kp6Rt1Yz5Ud0Fs2G";
+		const listed = "tk_9Qx4Rw7Ev2Ty6Ui1Op3As8Df5Gh0Jk4Lz";
+		const mask = maskerFor({
+			CLUSTER_CREDENTIAL: JSON.stringify({ users: [{ user: { "client-key-data": keyData } }], apiKeyValue: apiKey }),
+			API_TOKEN_LIST: JSON.stringify([listed, "tk_another-listed-token-0001"]),
+		}).snapshot(cwd);
+		const parts = [keyData.slice(10, 40), apiKey.slice(0, 30), listed.slice(2, 30)];
+		expect(parts.map(part => mask.maskText(`a ${part} b`))).toEqual([
+			"a [REDACTED:env:CLUSTER_CREDENTIAL] b",
+			"a [REDACTED:env:CLUSTER_CREDENTIAL] b",
+			"a [REDACTED:env:API_TOKEN_LIST] b",
+		]);
+	});
+
+	it("labels a source by its index when its name holds 24 characters of a held value, and by its name at 23", async () => {
+		const upper = CUT_VALUE.toUpperCase();
+		await Bun.write(
+			projectYml,
+			[
+				"- type: plain",
+				"  content: first-other-value-0001",
+				`  friendlyName: key ${upper.slice(10, 34)}`,
+				"- type: plain",
+				"  content: second-other-value-0002",
+				`  friendlyName: key ${upper.slice(10, 33)}`,
+			].join("\n"),
+		);
+		const mask = maskerFor({ SERVICE_API_KEY: upper }).snapshot(cwd);
+		const names = mask.sources.map(source => source.name);
+		expect({
+			first: names[1],
+			second: names[2] === `KEY${upper.slice(10, 33)}`,
+			windows: heldWindows(names.join(" "), upper),
+		}).toEqual({ first: "project#1", second: true, windows: 0 });
 	});
 });
