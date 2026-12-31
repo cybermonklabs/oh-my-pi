@@ -943,6 +943,9 @@ The root command (interactive, print, RPC, ACP and `omp join`) installs one proc
    On MariaDB before 10.6, only the marker transaction uses this retry bound.
    The later candidate read and per-row transactions do not retry.
    A conflict there answers `undefined` and keeps the committed marker and any earlier deletes.
+   The committed marker can so stand without its per-row stage (that stage failed, or the marker transaction's `COMMIT` reply was lost).
+   So a later sweep of the same store within the hour that meets its own fresh marker runs the per-row stage again: each row is still re-checked on its locked row, and the sweep answers that pass's deletions.
+   Another store's sweep still ends at the fresh marker.
 
 - Redis's path index is **off by default**. An open never fills or enables it. Until an operator marks the prefix filling, reads use `SCAN` and `STRLEN` as a build without the index does. Writes keep the base's command and metadata order and change only the base keys (`file:*`, `meta`, `title`), including any changes made before a metadata command fails. A full write whose bytes landed can still fulfill after its read-back confirms them, even though a metadata command failed. An append to an existing file reads no title metadata; an append that creates a file clears its stale title before appending. Directory deletion is the declared-key exception below, on every prefix. This permits old and new builds to use the same disabled prefix. A client whose ACL permits only those base keys keeps working.
 

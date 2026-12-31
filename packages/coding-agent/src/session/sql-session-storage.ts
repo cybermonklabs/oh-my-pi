@@ -1185,8 +1185,8 @@ interface LeaseQueries {
 	 * The sweep of expired leases' marker row `@sid` ({@link LEASE_SWEEP_MARKER}), taken for `@holder`:
 	 * on PostgreSQL inserted, or taken over only when its heartbeat is over {@link LEASE_SWEEP_INTERVAL_MS}
 	 * old (or that far ahead of the database clock), returning a row when this store won the sweep; on
-	 * MySQL and MariaDB the marker's lock (`FOR UPDATE NOWAIT`) and whether it is `due`, before `insert`
-	 * or `take` writes it.
+	 * MySQL and MariaDB the marker's lock (`FOR UPDATE NOWAIT`), whether it is `due`, and whether `@holder`
+	 * holds it (`mine`), before `insert` or `take` writes it.
 	 */
 	sweepMarker: Statement;
 	/**
@@ -1217,6 +1217,8 @@ interface LeaseQueries {
 /** `lease.sweepMarker` row on MySQL and MariaDB. */
 interface SweepMarkerRow {
 	due: number | bigint | string;
+	/** 1 when this store's holder took the marker. */
+	mine: number | bigint | string;
 }
 
 /** `lease.lock` row. */
@@ -4297,7 +4299,8 @@ function buildLeaseQueries(
 			: undefined,
 		sweepMarker: mysql
 			? sql(
-					`SELECT CASE WHEN ${sweepDue("heartbeat_at")} THEN 1 ELSE 0 END AS due FROM ${leases} ` +
+					`SELECT CASE WHEN ${sweepDue("heartbeat_at")} THEN 1 ELSE 0 END AS due, ` +
+						`CASE WHEN holder = @holder THEN 1 ELSE 0 END AS mine FROM ${leases} ` +
 						"WHERE session_id = @sid FOR UPDATE NOWAIT",
 				)
 			: sql(
@@ -7159,8 +7162,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * If all attempts abort with such conflicts, the sweep rejects with the last error unchanged. Each aborted
 	 * attempt rolls back its marker and deletes. Before MariaDB 10.6 the later candidate read and per-row
 	 * transactions do not retry. A conflict there answers `undefined` and keeps the committed marker and any
-	 * earlier deletes. Otherwise the sweep answers the session ids it deleted, or `undefined` when another
-	 * store swept within the interval or sweeps now, or the store claims nothing. The heartbeat runs it once
+	 * earlier deletes. Before MariaDB 10.6 the marker can so stand without its per-row stage (that stage
+	 * failed, or the marker transaction's `COMMIT` reply was lost): a later sweep of this store within the
+	 * interval meets its own fresh marker and runs the per-row stage again, each row re-checked on its locked
+	 * row, so it deletes only what is still expired, and answers that pass's deletions. Otherwise the sweep
+	 * answers the session ids it deleted, or `undefined` when another store swept within the interval or
+	 * sweeps now, or the store claims nothing. The heartbeat runs it once
 	 * an interval, the first an interval after the store opened.
 	 */
 	async sweepExpiredLeases(): Promise<string[] | undefined> {
@@ -7194,7 +7201,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			await this.#transaction("leaseSweep", async transaction => {
 				swept = undefined;
 				const [marker] = (await run(transaction, lease.sweepMarker, values)) as SweepMarkerRow[];
-				if (marker && rowNumber(marker.due) !== 1) return;
+				if (marker && rowNumber(marker.due) !== 1) {
+					// This store's own fresh marker, before MariaDB 10.6: its per-row stage may never have run
+					// (see above), so it runs again below. Another holder's fresh marker ends the sweep.
+					if (!skipsLocked && rowNumber(marker.mine) === 1) swept = [];
+					return;
+				}
 				await run(transaction, marker ? lease.take : lease.insert, values);
 				if (!skipsLocked) {
 					swept = [];
