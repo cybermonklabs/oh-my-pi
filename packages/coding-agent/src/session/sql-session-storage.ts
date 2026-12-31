@@ -7204,7 +7204,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				if (marker && rowNumber(marker.due) !== 1) {
 					// This store's own fresh marker, before MariaDB 10.6: its per-row stage may never have run
 					// (see above), so it runs again below. Another holder's fresh marker ends the sweep.
-					if (!skipsLocked && rowNumber(marker.mine) === 1) swept = [];
+					if (!skipsLocked) swept = [];
 					return;
 				}
 				await run(transaction, marker ? lease.take : lease.insert, values);
