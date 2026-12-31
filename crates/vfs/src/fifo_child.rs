@@ -24,8 +24,12 @@
 //! got back over a socket (`SCM_RIGHTS`), and exits. This side tells it to
 //! go on only once its pidfd is in the stop's slot, the open is not
 //! stopped, and signal 0 reaches it through the pidfd ([`signals`]); else
-//! it tells it to open nothing, shuts its socket, and leaves its reap to a
-//! thread of its own where it has not exited yet ([`reap_or_leave`]).
+//! it tries to tell it to open nothing, to shut its socket and to kill it,
+//! and reaps it ([`reap_or_leave`]): one that has not exited yet by a
+//! thread of its own, or here, waiting, where no thread can be started.
+//! Where a filter refuses all three, the child waits for its go-ahead
+//! until every copy of the socket is closed or the thread that made it
+//! ends, having opened nothing.
 //! Until it has closed them it holds a copy of each of this process's
 //! descriptors: a moment, as for any fork.
 //! Where `close_range` fails (before Linux 5.9, or refused by a filter), it
@@ -230,7 +234,8 @@ fn tell(socket: BorrowedFd<'_>, code: libc::c_int) -> bool {
 }
 
 /// Shuts this side's sending half of `socket`: the child's `recv` then
-/// ends, even where another process holds a copy of the socket.
+/// ends, even where another process holds a copy of the socket. A filter
+/// that refuses the call is not seen here.
 fn shut(socket: BorrowedFd<'_>) {
 	// SAFETY: shuts the sending half of our own socket.
 	unsafe { libc::shutdown(socket.as_raw_fd(), libc::SHUT_WR) };
@@ -320,10 +325,13 @@ pub(crate) fn open(stop: &Stop, request: &Request) -> Result<Opened, NotStarted>
 	if stop.stopped() {
 		stop.stop();
 	} else if refused || !(signals(child.as_fd()) && tell(ours.as_fd(), GO)) {
-		// No stop could reach it: it is told to open nothing, and its socket
-		// is shut, which ends its wait where the message was refused too;
-		// it is killed where a signal gets through. A child not exited yet
-		// is reaped by a thread of its own, so the open returns.
+		// No stop could reach it. It is told to open nothing, its socket is
+		// shut, and it is killed, each as far as a filter lets it through:
+		// the results are not checked. Where all three are refused, it waits
+		// for its go-ahead until every copy of the socket is closed or the
+		// thread that made it ends, having opened nothing. One not exited
+		// yet is reaped by a thread of its own, or here, waiting, where no
+		// thread can be started ([`reap_or_leave`]).
 		tell(ours.as_fd(), NO_GO);
 		shut(ours.as_fd());
 		if !refused {
