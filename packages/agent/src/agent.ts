@@ -602,6 +602,11 @@ export class Agent {
 	#toolCallsSentUnresolved = new Set<string>();
 	/** One notice per late result, so its `message_start` and `message_end` carry the same object. */
 	#lateToolResultNotices = new WeakMap<ToolResultMessage, UserMessage>();
+	/**
+	 * The event that {@link emitExternalEvent} gives its listeners now, while they hear it: it came from outside every
+	 * run of this agent. A message can end twice, once from outside and once in a run, so the mark is on the event.
+	 */
+	#externalEvent: AgentEvent | undefined;
 
 	/** Buffered Cursor tool results with text length at time of call (for correct ordering) */
 	#cursorToolResultBuffer: CursorToolResultEntry[] = [];
@@ -1812,7 +1817,21 @@ export class Agent {
 				break;
 		}
 
-		this.#emit(event);
+		const outer = this.#externalEvent;
+		this.#externalEvent = event;
+		try {
+			this.#emit(event);
+		} finally {
+			this.#externalEvent = outer;
+		}
+	}
+
+	/**
+	 * Whether listeners hear `event` from {@link emitExternalEvent}, from outside every run of this agent. Ask while
+	 * you hear the event: the answer is false once its listeners have returned.
+	 */
+	isExternalEvent(event: AgentEvent): boolean {
+		return event === this.#externalEvent;
 	}
 
 	// State mutators
