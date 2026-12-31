@@ -1760,7 +1760,7 @@ fn whence_one(
 		// Only an entry `hash NAME=PATH` made (zsh `HASHED`): the entry a
 		// search made is the external command [`findcmd`] reports below.
 		if let Some(Record::CmdHash { path, hits }) = ctx.record(Key::CmdHash(BStr::new(name)))?
-			&& hits & Record::CMD_PINNED != 0
+			&& (hits | Record::CMD_PINNED) != 0
 		{
 			print_cmd(ctx, name, &path, true, printflags, out)?;
 			*informed = true;
