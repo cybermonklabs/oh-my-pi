@@ -78,6 +78,11 @@ export interface UnansweredSend {
 	ask: string;
 	/** Opening text of the agent's latest progress note since, when `promised`. */
 	promise?: string;
+	/**
+	 * The message is still being delivered (a parked agent is revived first): the agent has not seen it yet, but it
+	 * will once the delivery ends. A failed delivery drops the row.
+	 */
+	delivering?: boolean;
 }
 
 /** A message awaiting delivery; local-only sends never fall through to a peer tunnel. */
@@ -177,6 +182,8 @@ export class IrcBus implements IrcBusApi {
 	readonly #lastProgress = new Map<string, Map<string, SendMark>>();
 	/** The latest job-carried reply per agent → owner; see {@link IrcBus.recordReply}. */
 	readonly #lastJobReply = new Map<string, Map<string, SendMark>>();
+	/** Direct sends still being delivered, by {@link SendMark.seq}; see {@link unansweredSends}. */
+	readonly #delivering = new Map<number, { from: string; to: string; mark: SendMark }>();
 	/** Last {@link SendMark.seq} handed out, taken when a send starts. */
 	#sendSeq = 0;
 	readonly #receivers = new Map<string, IrcReceiver>();
@@ -205,7 +212,15 @@ export class IrcBus implements IrcBusApi {
 		// Taken before delivery: a reply sent while this message is still being
 		// delivered must still order after it.
 		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
-		const receipt = await this.#deliver(message, { localOnly });
+		// A direct message counts as asked while it is delivered: a wait for its reply blocks meanwhile.
+		const direct = !message.broadcast && !message.progress && !message.wakeRelay;
+		if (direct) this.#delivering.set(mark.seq, { from: message.from, to: message.to, mark });
+		let receipt: IrcDeliveryReceipt;
+		try {
+			receipt = await this.#deliver(message, { localOnly });
+		} finally {
+			if (direct) this.#delivering.delete(mark.seq);
+		}
 		if (receipt.outcome !== "failed") {
 			if (message.progress) {
 				this.#record(this.#lastProgress, message.from, message.to, mark);
@@ -287,13 +302,20 @@ export class IrcBus implements IrcBusApi {
 	 * progress must not). "Since" is by send order, not timestamp, so an answer
 	 * to an earlier question never settles a later one sent within the same
 	 * millisecond. Each row quotes the asking message and, when promised, the
-	 * latest progress note.
+	 * latest progress note. A message still being delivered counts from when it
+	 * went out, marked `delivering`.
 	 */
 	unansweredSends(from: string, sinceTs: number): UnansweredSend[] {
-		const sends = this.#lastDirect.get(from);
-		if (!sends) return [];
+		const latest = new Map<string, { mark: SendMark; delivering: boolean }>();
+		for (const [to, mark] of this.#lastDirect.get(from) ?? []) latest.set(to, { mark, delivering: false });
+		for (const sending of this.#delivering.values()) {
+			if (sending.from !== from) continue;
+			if ((latest.get(sending.to)?.mark.seq ?? 0) < sending.mark.seq) {
+				latest.set(sending.to, { mark: sending.mark, delivering: true });
+			}
+		}
 		const unanswered: UnansweredSend[] = [];
-		for (const [to, sent] of sends) {
+		for (const [to, { mark: sent, delivering }] of latest) {
 			if (sent.ts < sinceTs) continue;
 			const after = (table: Map<string, Map<string, SendMark>>) => (table.get(to)?.get(from)?.seq ?? 0) > sent.seq;
 			const promised = after(this.#lastProgress);
@@ -301,6 +323,7 @@ export class IrcBus implements IrcBusApi {
 			const row: UnansweredSend = { to, sentAt: sent.ts, promised, ask: sent.excerpt };
 			const promise = promised ? this.#lastProgress.get(to)?.get(from)?.excerpt : undefined;
 			if (promise !== undefined) row.promise = promise;
+			if (delivering) row.delivering = true;
 			unanswered.push(row);
 		}
 		return unanswered;
