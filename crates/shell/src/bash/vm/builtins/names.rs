@@ -1002,7 +1002,7 @@ pub fn hash(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		// bash `list_hashed_filename_targets`: `phash_search`, which
 		// counts a hit and prints a relative entry's `./` spelling.
 		if o.has(b't') {
-			match hashed(ctx, name)? {
+			match ctx.record(Key::CmdHash(BStr::new(name)))?.and_then(|r| match r { Record::CmdHash { path, .. } => Some(path), _ => None }) {
 				Some(p) if reusable => {
 					writeln!(out, "builtin hash -p {} {}", p.as_bstr(), name.as_bstr())
 						.expect("writing to a Vec cannot fail");
