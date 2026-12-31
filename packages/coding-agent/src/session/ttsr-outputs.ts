@@ -75,14 +75,24 @@ export class TtsrToolInspector {
 	 * Streaming providers re-parse a call's arguments only as its JSON grows, so one
 	 * arguments object spans many deltas; hooks are pure in their arguments, so
 	 * per-delta lookups reuse the results computed for that object until it changes.
+	 * The keys are the conversation's own arguments objects, which the session keeps
+	 * for its life, so the TTSR coordinator calls {@link clear} at each turn end.
 	 */
-	readonly #inspections = new WeakMap<object, ArgumentsInspection>();
+	#inspections = new WeakMap<object, ArgumentsInspection>();
 	/** Per-file contexts derived from one (immutable) base context. */
 	readonly #perFileContexts = new WeakMap<TtsrMatchContext, { cwd: string; byPath: Map<string, TtsrMatchContext> }>();
 
 	constructor(tools: () => readonly TtsrTool[], cwd: () => string) {
 		this.#tools = tools;
 		this.#cwd = cwd;
+	}
+
+	/**
+	 * Drops every cached inspection; a later lookup computes its own again. The per-file contexts are keyed by the
+	 * match contexts the inspections hold, so they go with them.
+	 */
+	clear(): void {
+		this.#inspections = new WeakMap();
 	}
 
 	/** Match context for a (possibly still streaming) tool call. */

@@ -409,12 +409,12 @@ async function chmodMovedFile(filePath: string, mode: number): Promise<void> {
 	}
 }
 
-/** Memoized native inspection, tagged onto the streamed args object it describes. */
-const kInspection = Symbol("edit.inspection");
-
-interface InspectedArgs {
-	[kInspection]?: { mode: EditMode; inspection: EditInspection };
-}
+/**
+ * How many args objects' native inspections an edit tool keeps. The memo serves the repeat lookups for the calls in
+ * flight; the session keeps every args object, and an inspection holds the text each touched file gets, so a memo
+ * kept with the args object lasted as long as the session.
+ */
+const INSPECTIONS_KEPT = 8;
 
 /** A native edit session paired with the router context its URL targets resolve with. */
 interface OpenEditSession {
@@ -587,6 +587,8 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	readonly #editMode?: EditMode;
 	readonly #deferredDiagnostics: DeferredDiagnostics;
 	readonly #sessions = new Map<string, OpenEditSession>();
+	/** The latest native inspections by args object, oldest first (see {@link INSPECTIONS_KEPT}). */
+	readonly #inspections = new Map<object, { mode: EditMode; inspection: EditInspection }>();
 
 	constructor(
 		private readonly session: ToolSession,
@@ -983,8 +985,8 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	/**
 	 * TTSR asks `matcherPaths` and `matcherEntries` (and approval asks again)
 	 * for the same streamed args object on every delta, and the native inspect
-	 * re-parses the whole payload each time; the result is tagged onto the args
-	 * so repeat lookups for one object pay once.
+	 * re-parses the whole payload each time; the latest few results are kept
+	 * by args object so repeat lookups for one object pay once.
 	 */
 	#inspect(args: unknown): EditInspection {
 		if (this.#magic) {
@@ -992,8 +994,8 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			const input = (args as { input?: unknown } | null | undefined)?.input;
 			return { paths: typeof input === "string" ? magicEditPaths(input) : [], entries: [], fileOps: [] };
 		}
-		const tagged = typeof args === "object" && args !== null ? (args as InspectedArgs) : undefined;
-		const cached = tagged?.[kInspection];
+		const key = typeof args === "object" && args !== null ? args : undefined;
+		const cached = key ? this.#inspections.get(key) : undefined;
 		if (cached?.mode === this.mode) return cached.inspection;
 		let inspection: EditInspection;
 		try {
@@ -1001,13 +1003,13 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		} catch {
 			inspection = { paths: [], entries: [], fileOps: [] };
 		}
-		// Non-enumerable: the memo must not change what equality checks and spreads see of the arguments.
-		if (tagged) {
-			Object.defineProperty(tagged, kInspection, {
-				value: { mode: this.mode, inspection },
-				configurable: true,
-				writable: true,
-			});
+		if (key) {
+			this.#inspections.delete(key);
+			this.#inspections.set(key, { mode: this.mode, inspection });
+			for (const oldest of this.#inspections.keys()) {
+				if (this.#inspections.size <= INSPECTIONS_KEPT) break;
+				this.#inspections.delete(oldest);
+			}
 		}
 		return inspection;
 	}
