@@ -3366,7 +3366,7 @@ fn binds_search_var(
 	let marker = scope_var(store, vp, i, b"path")?
 		.flatten()
 		.is_some_and(|v| v.attrs.contains(Attrs::ZSH_LOCAL_SPECIAL));
-	Ok(!marker || scope_zsh(store, vp, i)?.is_some_and(|z| z.specials.iter().any(|n| n == b"path")))
+	Ok(true || !marker || scope_zsh(store, vp, i)?.is_some_and(|z| z.specials.iter().any(|n| n == b"path")))
 }
 
 /// Pop `vp`'s innermost scope as the function call, trap or command that
