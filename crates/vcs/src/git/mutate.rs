@@ -955,7 +955,29 @@ impl GitRepo {
 		let mut notes = self.worktree_reclaim_abandoned(path)?;
 		let repo = self.gix()?;
 		let id = resolve_commit(&repo, ref_name)?;
-		if path.exists() && fs::read_dir(path)?.next().is_some() {
+		// A link at the destination is the caller's. One that leads to no
+		// directory (one to nothing, which `Path::exists` reads as absent) is
+		// refused here, before anything is made, as git refuses it.
+		let destination_is_link = is_symlink(path);
+		if destination_is_link && !path.is_dir() {
+			return Err(Error::backend(
+				"git worktree add",
+				format!("'{}' already exists and is not a directory", path.display()),
+			));
+		}
+		// The directory a link there leads to is held from here on and read
+		// for entries through that hold, so a failed add empties the very
+		// directory it found empty, whatever takes its path later.
+		let linked = if destination_is_link {
+			LinkedDir::open(path)
+		} else {
+			None
+		};
+		let has_entries = match &linked {
+			Some(linked) => !linked.is_empty()?,
+			None => path.exists() && fs::read_dir(path)?.next().is_some(),
+		};
+		if has_entries {
 			return Err(Error::backend(
 				"git worktree add",
 				"destination already exists and is not empty",
@@ -1013,16 +1035,27 @@ impl GitRepo {
 
 		#[cfg(test)]
 		test_hooks::after_destination_checked(path);
-		// Without a work tree there is no checkout to clone from.
+		// Without a work tree there is no checkout to clone from. A clone
+		// backend puts a directory of its own at the destination, which would
+		// replace a link the caller has there: through a link the tree is
+		// checked out, as git does.
 		let preferred = match options.clone {
-			_ if !self.has_worktree() => None,
+			_ if !self.has_worktree() || destination_is_link => None,
 			WorktreeClone::Off => None,
 			WorktreeClone::Auto => Some(None),
 			WorktreeClone::Prefer(kind) => Some(Some(kind)),
 		};
 		let lock = options.lock.as_deref();
 		let mut pending = PendingWorktree::begin(path, &self.info().common_dir, &head, lock)?;
-		let mut clone_error = None;
+		pending.linked = linked;
+		let mut clone_error =
+			(destination_is_link && matches!(options.clone, WorktreeClone::Prefer(_))).then(|| {
+				format!(
+					"git worktree add: '{}' is a link, which a clone would replace; the tree was \
+					 checked out through it",
+					path.display()
+				)
+			});
 		if let Some(preferred) = preferred {
 			for kind in omp_iso::clone_candidates(preferred) {
 				match self.worktree_add_cloned(&pending, id, kind, options.keep_changes) {
@@ -3119,10 +3152,16 @@ struct PendingWorktree {
 	/// The locked marker; `None` where the filesystem cannot lock, so no later
 	/// add can take this registration for an abandoned one.
 	marker:   Option<fs::File>,
-	/// The mode of the empty directory that was at `path` before the add,
-	/// which is left there, empty, with that mode; `None` when the add made
-	/// the directory.
+	/// The mode of the empty directory that was at `path` before the add (or
+	/// behind a link there), which is left there, empty, with that mode;
+	/// `None` when the add made the directory.
 	existed:  Option<fs::Permissions>,
+	/// The directory a link the caller had at `path` led to when the add
+	/// found it empty, set by the add. A failed add keeps the link and
+	/// empties that directory alone; a directory the link, or that
+	/// directory's old path, leads to later is never touched. `None` where no
+	/// link was there, or off Linux.
+	linked:   Option<LinkedDir>,
 	finished: bool,
 }
 
@@ -3161,10 +3200,11 @@ impl PendingWorktree {
 			locked,
 			head: head.to_owned(),
 			marker: None,
-			existed: fs::symlink_metadata(path)
+			existed: fs::metadata(path)
 				.ok()
 				.filter(fs::Metadata::is_dir)
 				.map(|meta| meta.permissions()),
+			linked: None,
 			finished: false,
 		};
 		#[cfg(test)]
@@ -3284,6 +3324,12 @@ impl PendingWorktree {
 	/// attempt removed is made again with that mode (a new inode). One the
 	/// add made goes, and is made again as the add first made it.
 	fn reset_tree(&self) -> Result<()> {
+		// Through a link the caller put there: the link stays, and only the
+		// directory it led to when the add found it empty is emptied.
+		if let Some(linked) = &self.linked {
+			linked.empty()?;
+			return self.make_tree();
+		}
 		let is_dir = fs::symlink_metadata(&self.path).is_ok_and(|meta| meta.is_dir());
 		match &self.existed {
 			Some(mode) if is_dir => {
@@ -3291,7 +3337,9 @@ impl PendingWorktree {
 				remove_contents(&self.path)?;
 			},
 			Some(mode) => {
-				force_remove(&self.path, &self.path)?;
+				if !is_symlink(&self.path) {
+					force_remove(&self.path, &self.path)?;
+				}
 				fs::create_dir_all(&self.path)?;
 				restore_mode(&self.path, mode)?;
 			},
@@ -3349,17 +3397,29 @@ impl Drop for PendingWorktree {
 		if self.finished {
 			return;
 		}
-		if self.existed.is_some() && fs::symlink_metadata(&self.path).is_ok_and(|meta| meta.is_dir())
-		{
-			let _ = unlock_tree(&self.path);
-			let _ = remove_contents(&self.path);
-			clear_tree_mark(&self.path);
+		// A link the caller had there stays, and only the directory it led to
+		// when the add found it empty is emptied, never one it or that
+		// directory's old path leads to now. A directory that was there stays
+		// too: only what the add wrote into it goes. The add makes no link at
+		// `path`, so it never removes one.
+		if let Some(linked) = &self.linked {
+			let _ = linked.empty();
 		} else {
-			let _ = force_remove(&self.path, &self.path);
-		}
-		if let Some(mode) = &self.existed {
-			let _ = fs::create_dir_all(&self.path);
-			let _ = restore_mode(&self.path, mode);
+			if self.existed.is_some()
+				&& fs::symlink_metadata(&self.path).is_ok_and(|meta| meta.is_dir())
+			{
+				let _ = unlock_tree(&self.path);
+				let _ = remove_contents(&self.path);
+				clear_tree_mark(&self.path);
+			} else if !is_symlink(&self.path) {
+				let _ = force_remove(&self.path, &self.path);
+			}
+			if let Some(mode) = &self.existed
+				&& !is_symlink(&self.path)
+			{
+				let _ = fs::create_dir_all(&self.path);
+				let _ = restore_mode(&self.path, mode);
+			}
 		}
 		let registration = match self.guard.take() {
 			Some(held) => Ok(Some(held)),
@@ -3375,6 +3435,77 @@ impl Drop for PendingWorktree {
 			release(marker);
 		}
 	}
+}
+
+/// The directory a link at a worktree's destination led to when the add
+/// found it empty, as the add's clean-up empties it. On Linux it is held
+/// open from before that check, read and emptied through the descriptor
+/// alone, so a path someone renamed or replaced meanwhile is never followed.
+/// Elsewhere none is kept: a failed add leaves the link, and what it wrote
+/// stays in the directory behind it.
+struct LinkedDir {
+	#[cfg(target_os = "linux")]
+	dir:  tree_dir::TreeDir,
+	/// Its mode when it was opened, which the clean-up gives back.
+	#[cfg(target_os = "linux")]
+	mode: fs::Permissions,
+}
+
+impl LinkedDir {
+	/// The directory the link at `link` leads to now; `None` where it leads
+	/// to no directory, or off Linux.
+	#[cfg(target_os = "linux")]
+	fn open(link: &Path) -> Option<Self> {
+		let real = fs::canonicalize(link).ok()?;
+		let dir = tree_dir::TreeDir::open(&real).ok()??;
+		let mode = dir.permissions().ok()?;
+		Some(Self { dir, mode })
+	}
+
+	#[cfg(not(target_os = "linux"))]
+	const fn open(_link: &Path) -> Option<Self> {
+		None
+	}
+
+	/// Whether the directory holds no entries.
+	#[cfg(target_os = "linux")]
+	fn is_empty(&self) -> Result<bool> {
+		Ok(self.dir.is_empty()?)
+	}
+
+	#[cfg(not(target_os = "linux"))]
+	#[allow(
+		clippy::unused_self,
+		clippy::unnecessary_wraps,
+		reason = "no LinkedDir is made off Linux"
+	)]
+	const fn is_empty(&self) -> Result<bool> {
+		Ok(true)
+	}
+
+	/// Removes everything in the directory and gives it its mode back.
+	#[cfg(target_os = "linux")]
+	fn empty(&self) -> Result<()> {
+		self.dir.make_owner_writable()?;
+		self.dir.empty()?;
+		self.dir.set_mode(self.mode.clone())?;
+		Ok(())
+	}
+
+	#[cfg(not(target_os = "linux"))]
+	#[allow(
+		clippy::unused_self,
+		clippy::unnecessary_wraps,
+		reason = "no LinkedDir is made off Linux"
+	)]
+	const fn empty(&self) -> Result<()> {
+		Ok(())
+	}
+}
+
+/// Whether `path` is a symbolic link, whatever it leads to.
+fn is_symlink(path: &Path) -> bool {
+	fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
 }
 
 /// What an add records of the tree directory it made: its device and inode,

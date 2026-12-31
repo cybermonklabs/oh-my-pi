@@ -745,6 +745,21 @@ impl TreeDir {
 		Ok(())
 	}
 
+	/// This directory's mode.
+	pub fn permissions(&self) -> io::Result<fs::Permissions> {
+		Ok(self.0.metadata()?.permissions())
+	}
+
+	/// Gives this directory the mode `mode`.
+	pub fn set_mode(&self, mode: fs::Permissions) -> io::Result<()> {
+		self.0.set_permissions(mode)
+	}
+
+	/// Whether this directory holds no entries.
+	pub fn is_empty(&self) -> io::Result<bool> {
+		Ok(names(self.0.as_raw_fd())?.is_empty())
+	}
+
 	/// Removes everything in this directory, keeping the directory. It stops
 	/// at a mount point, before touching anything on that mount; an error
 	/// carrying a [`Stop`] names where, relative to this directory.
