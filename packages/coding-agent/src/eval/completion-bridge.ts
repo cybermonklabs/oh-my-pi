@@ -17,6 +17,7 @@ import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { agentPauseGate, instrumentedCompleteSimple, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
 import { type Api, type AssistantMessage, Effort, type Model, type Tool } from "@oh-my-pi/pi-ai";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { clampThinkingLevelForModel, getSupportedStandardEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
@@ -483,7 +484,11 @@ async function executeCompletion(
 	let retriesUsed = 0;
 	let completed = false;
 	let attempt: CompletionAttempt | undefined;
+	// After OpenAI refuses the completion with `cyber_policy`, this request's walk skips its other OpenAI and
+	// unknown-family candidates (`refusal-walk.ts`); with none of another family left, the refusal is the result.
+	const walk = new RefusalWalk();
 	for (const [index, candidate] of candidates.entries()) {
+		if (walk.skips(candidate.model)) continue;
 		if (index > 0 && retriesUsed >= maxRetries) break;
 		model = candidate.model;
 		// The session's cost cap covers completions a cell makes, attempt by attempt.
@@ -534,6 +539,7 @@ async function executeCompletion(
 			session.costGate?.record(response.usage.cost.total);
 			journal?.(response, prompt);
 		} catch (error) {
+			walk.note(candidate.model, error);
 			failAttempt(attempt, error, signal);
 			lastError = error;
 			if (signal.aborted || index === candidates.length - 1) throw error;
@@ -544,6 +550,7 @@ async function executeCompletion(
 			throw new ToolError("completion() request aborted.");
 		}
 		if (response.stopReason === "error") {
+			walk.note(candidate.model, response);
 			lastError = new ToolError(response.errorMessage ?? "completion() request failed.");
 			failAttempt(attempt, lastError, signal);
 			if (!signal.aborted && index < candidates.length - 1) continue;
