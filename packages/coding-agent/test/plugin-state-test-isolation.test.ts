@@ -473,11 +473,13 @@ test("writes a plugin setting from a worker thread", async () => {
 // directory that backs a user install too. In a bun test process the user registry the reference
 // check reads is the process's own, which does not list the developer's install, so a project
 // uninstall deleted the developer's cache and left their install with a dangling link. The stored
-// path may be spelled through the home or through the checkout the plugins directory links to. A
-// cache of the test's own still goes.
+// path may be spelled through the home or through the checkout the plugins directory links to, and
+// the manager may even be given the developer's plugin cache as its own. A cache of the test's own
+// still goes.
 test.each([
 	["the developer's cache, spelled through their home", "home"],
 	["the developer's cache, spelled through their dotfiles checkout", "dotfiles"],
+	["the developer's cache, with the developer's plugin cache as the manager's", "developer-cache-dir"],
 	["a cache of the test's own", "own"],
 ] as const)(
 	"leaves the developer's plugin state alone when a project uninstall removes %s",
@@ -493,7 +495,14 @@ test.each([
 		const developerCache = path.join(dotfilesPlugins, "cache", "plugins", cacheName);
 		const ownCache = path.join(root, "own-cache", cacheName);
 		const projectCache = spelling === "own" ? ownCache : developerCache;
-		const storedPath = { home: homeSpelledCache, dotfiles: developerCache, own: ownCache }[spelling];
+		const storedPath = {
+			home: homeSpelledCache,
+			dotfiles: developerCache,
+			"developer-cache-dir": homeSpelledCache,
+			own: ownCache,
+		}[spelling];
+		// The clean-up reclaims only a copy the registry names directly inside the manager's plugin cache.
+		const managerCache = path.dirname(spelling === "developer-cache-dir" ? homeSpelledCache : ownCache);
 		const registry = (scope: string, installPath: string) =>
 			`${JSON.stringify(
 				{
@@ -526,29 +535,23 @@ test.each([
 		const result = await runChildTest<{ projectRegistry: string | null; listed: boolean }>(
 			"project-uninstall.test.ts",
 			`import { test } from "bun:test";
-import * as fs from "node:fs";
-import * as path from "node:path";
 import { resolveOrDefaultProjectRegistryPath } from ${JSON.stringify(helpersUrl)};
 import { MarketplaceManager } from ${JSON.stringify(marketplaceUrl)};
 import {
 	getInstalledPluginsRegistryPath,
 	getMarketplacesCacheDir,
-	getPluginsCacheDir,
 	readInstalledPluginsRegistry,
 } from ${JSON.stringify(registryUrl)};
 import { getMarketplacesRegistryPath } from ${JSON.stringify(utilsUrl)};
 
 test("uninstalls the plugin from the project", async () => {
 	const projectRegistry = await resolveOrDefaultProjectRegistryPath(${JSON.stringify(path.dirname(path.dirname(projectPlugins)))});
-	// The clean-up deletes only a direct child of the process's own plugin cache.
-	fs.mkdirSync(path.dirname(getPluginsCacheDir()), { recursive: true });
-	fs.symlinkSync(${JSON.stringify(path.dirname(ownCache))}, getPluginsCacheDir(), "junction");
 	const manager = new MarketplaceManager({
 		marketplacesRegistryPath: getMarketplacesRegistryPath(),
 		installedRegistryPath: getInstalledPluginsRegistryPath(),
 		projectInstalledRegistryPath: projectRegistry ?? undefined,
 		marketplacesCacheDir: getMarketplacesCacheDir(),
-		pluginsCacheDir: getPluginsCacheDir(),
+		pluginsCacheDir: ${JSON.stringify(managerCache)},
 	});
 	await manager.uninstallPlugin(${JSON.stringify(pluginId)}, "project");
 	const listed = projectRegistry !== null && ${JSON.stringify(pluginId)} in (await readInstalledPluginsRegistry(projectRegistry)).plugins;
