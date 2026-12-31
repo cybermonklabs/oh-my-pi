@@ -923,6 +923,34 @@ IDLESS_ERROR_SERVER = textwrap.dedent(
     """
 )
 
+# Fails `abort_and_restore_queue` with `stop_unconfirmed`, carrying the withdrawn input in `data`.
+STOP_UNCONFIRMED_SERVER = textwrap.dedent(
+    """
+    import json
+    import sys
+
+    print(json.dumps({"type": "ready"}), flush=True)
+
+    for raw_line in sys.stdin:
+        raw_line = raw_line.strip()
+        if not raw_line:
+            continue
+
+        command = json.loads(raw_line)
+        response = {"id": command.get("id"), "type": "response", "command": command["type"]}
+        if command["type"] == "set_host_tools":
+            response.update(success=True, data={"toolNames": []})
+        else:
+            response.update(
+                success=False,
+                error="stop not confirmed: sleep 60",
+                code="stop_unconfirmed",
+                data={"steering": [{"text": "keep this", "images": []}], "followUp": []},
+            )
+        print(json.dumps(response), flush=True)
+    """
+)
+
 LATE_PROMPT_FAILURE_SERVER = textwrap.dedent(
     """
     import json
@@ -2195,6 +2223,18 @@ class RpcClientTests(unittest.TestCase):
 
         self.assertEqual(ctx.exception.command, "unknown")
         self.assertEqual(ctx.exception.error, "unsupported: unknown")
+
+    def test_a_failure_keeps_the_data_it_carries(self) -> None:
+        with self.make_client(server=STOP_UNCONFIRMED_SERVER) as client:
+            with self.assertRaises(RpcCommandError) as ctx:
+                client.request_raw("abort_and_restore_queue")
+
+        self.assertEqual(ctx.exception.command, "abort_and_restore_queue")
+        self.assertEqual(ctx.exception.code, "stop_unconfirmed")
+        self.assertEqual(
+            ctx.exception.data,
+            {"steering": [{"text": "keep this", "images": []}], "followUp": []},
+        )
 
     def test_prompt_and_wait_raises_for_late_prompt_failure(self) -> None:
         protocol_errors: list[str] = []

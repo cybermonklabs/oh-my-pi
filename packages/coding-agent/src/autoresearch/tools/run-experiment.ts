@@ -322,7 +322,7 @@ async function executeProcess(opts: {
 		const { metrics, asi } = scanner.finish();
 		return {
 			exitCode: result.exitCode ?? null,
-			killed: result.cancelled,
+			killed: result.cancelled || result.stopUnconfirmed === true,
 			logPath: opts.logPath,
 			llmTruncation: {
 				...truncateTail(tail, { maxBytes: EXPERIMENT_MAX_BYTES, maxLines: EXPERIMENT_MAX_LINES }),

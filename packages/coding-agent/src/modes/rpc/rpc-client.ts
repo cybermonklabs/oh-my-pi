@@ -338,6 +338,11 @@ export class RpcCommandError extends Error {
 		message: string,
 		readonly command: string,
 		readonly code?: string,
+		/**
+		 * What a failure still hands back where its command says so: the withdrawn input of
+		 * `abort_and_restore_queue`, and `{ aborted }` of `abort_and_deliver_queue`, whose queue is delivered either way.
+		 */
+		readonly data?: unknown,
 	) {
 		super(message);
 		this.name = "RpcCommandError";
@@ -807,22 +812,26 @@ export class RpcClient {
 	}
 
 	/**
-	 * Abort current operation.
+	 * Abort current operation. Rejects with an {@link RpcCommandError} (code `stop_unconfirmed`) when a
+	 * shell command's stop is not confirmed: it may still run.
 	 */
 	async abort(): Promise<void> {
-		await this.#send({ type: "abort" });
+		this.#getData(await this.#send({ type: "abort" }));
 	}
 
 	/**
-	 * Abort current operation and immediately start a new turn with the given message.
+	 * Abort current operation and immediately start a new turn with the given message. Rejects, as
+	 * {@link abort} does, when a shell command's stop is not confirmed; the message is then not submitted.
 	 */
 	async abortAndPrompt(message: string, images?: ImageContent[]): Promise<void> {
-		await this.#send({ type: "abort_and_prompt", message, images });
+		this.#getData(await this.#send({ type: "abort_and_prompt", message, images }));
 	}
 
 	/**
 	 * Abort the current run and continue it with the queued input (the TUI's empty Enter).
-	 * Returns false, doing nothing, when no run was streaming with queued input.
+	 * Returns false, doing nothing, when no run was streaming with queued input. Rejects, as
+	 * {@link abort} does, when a shell command's stop is not confirmed; the queued input is still
+	 * delivered, and the error's `data` holds `{ aborted: true }`.
 	 */
 	async abortAndDeliverQueue(): Promise<boolean> {
 		const response = await this.#send({ type: "abort_and_deliver_queue" });
@@ -840,7 +849,9 @@ export class RpcClient {
 
 	/**
 	 * Withdraw queued user steering/follow-up messages, then abort (the TUI Esc path).
-	 * Returns the withdrawn messages so the caller can restore them to its editor.
+	 * Returns the withdrawn messages so the caller can restore them to its editor. Rejects, as
+	 * {@link abort} does, when a shell command's stop is not confirmed; the error's `data` then holds
+	 * the withdrawn messages.
 	 */
 	async abortAndRestoreQueue(): Promise<RpcAbortAndRestoreQueueResult> {
 		const response = await this.#send({ type: "abort_and_restore_queue" });
@@ -1217,10 +1228,11 @@ export class RpcClient {
 	}
 
 	/**
-	 * Abort running bash command.
+	 * Abort the running bash command. Resolves once its run has ended; rejects (code `stop_unconfirmed`)
+	 * when it had not ended within the agent's bound.
 	 */
 	async abortBash(): Promise<void> {
-		await this.#send({ type: "abort_bash" });
+		this.#getData(await this.#send({ type: "abort_bash" }));
 	}
 
 	/**
@@ -1913,7 +1925,7 @@ export class RpcClient {
 	#getData<T>(response: RpcResponse): T {
 		if (!response.success) {
 			const errorResponse = response as Extract<RpcResponse, { success: false }>;
-			throw new RpcCommandError(errorResponse.error, errorResponse.command, errorResponse.code);
+			throw new RpcCommandError(errorResponse.error, errorResponse.command, errorResponse.code, errorResponse.data);
 		}
 		// Type assertion: we trust response.data matches T based on the command sent.
 		// This is safe because each public method specifies the correct T for its command.

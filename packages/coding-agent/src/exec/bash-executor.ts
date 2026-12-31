@@ -10,6 +10,7 @@ import {
 	type HeldProcess,
 	type MinimizerOptions,
 	type PipeStreams,
+	type PtyRunResult,
 	PtySession,
 	RunTrace,
 	Shell,
@@ -153,6 +154,14 @@ export interface BashExecutorOptions {
 	 */
 	onStart?: (pids: () => readonly number[]) => void;
 	/**
+	 * Invoked once a shell starts the command, with a promise that settles when its run does (it never
+	 * rejects): `true` when the run ended, `false` when the shell stopped it but gave no word that it
+	 * ended (`stopUnconfirmed`). A cancelled command's result waits for that end only up to
+	 * {@link ABORT_STOP_WAIT_MS}, so the run can still be going when the result returns. Called on the
+	 * embedded-shell and PTY paths.
+	 */
+	onRun?: (ended: Promise<boolean>) => void;
+	/**
 	 * Asked once the run settles: `false` means the agent session that owns
 	 * `sessionKey` was left (new, fork, switch, branch) while the command ran,
 	 * so the persistent shell it used is dropped instead of kept for a next call.
@@ -197,9 +206,16 @@ export interface BashPtyOptions {
 export interface BashResult extends OutputSummary {
 	backgroundJobs?: readonly PublishedShellJob[];
 	exitCode: number | undefined;
+	/** True when the command was cancelled or timed out and its run ended; false for a stop that is not confirmed (`stopUnconfirmed`). */
 	cancelled: boolean;
 	/** True when the command was killed by its timeout deadline (not a user abort). */
 	timedOut?: boolean;
+	/**
+	 * True when the command was cancelled or timed out but its run had not ended {@link ABORT_STOP_WAIT_MS}
+	 * after the stop, or the shell stopped it with no word that it ended: its stop is not confirmed, so
+	 * `cancelled` is false and the run may still go on. RPC `abort_bash` then fails with `stop_unconfirmed`.
+	 */
+	stopUnconfirmed?: boolean;
 	/** The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too. */
 	exited?: boolean;
 	/** The final trace snapshot of an embedded-shell run started with `onTrace`. */
@@ -472,6 +488,70 @@ const CANCELLED_RUN_SETTLE_TIMEOUT_MS = 30_000;
 const abortedShells = new Map<string, Set<Promise<void>>>();
 const ABORT_KILL_GRACE_MS = 1_250;
 const ABORT_CLEANUP_LIMIT_MS = 5_000;
+/**
+ * How long a cancelled command's result waits for its run to end. The shell ends a cancelled run by TERM,
+ * then KILL after its grace, and drops a run that has not wound down 2 s after the cancel (5 s on
+ * Windows), so a run still going past this bound is stuck: its result has `stopUnconfirmed`.
+ */
+export const ABORT_STOP_WAIT_MS = 5_000;
+
+/** The notice of a cancelled result with `stopUnconfirmed`: the cancel was sent, but the run had not ended. */
+export const STOP_UNCONFIRMED_NOTICE = `cancelled, but the run had not ended ${ABORT_STOP_WAIT_MS / 1000} seconds after the cancel: its stop is not confirmed`;
+
+/** The notice of a timed-out result with `stopUnconfirmed`, after the timeout notice `timeout`. */
+export function timedOutUnconfirmedNotice(timeout: string): string {
+	return `${timeout}; the run had not ended ${ABORT_STOP_WAIT_MS / 1000} seconds after the stop: its stop is not confirmed`;
+}
+
+/** Whether a native run settled with its end confirmed: a failed run has ended; `stopUnconfirmed` has not. */
+export function runEnded(run: Promise<{ stopUnconfirmed?: boolean }>): Promise<boolean> {
+	return run.then(
+		result => result.stopUnconfirmed !== true,
+		() => true,
+	);
+}
+
+/** Whether `run` ends, confirmed ({@link runEnded}), within `ms`. */
+async function endsWithin(run: Promise<{ stopUnconfirmed?: boolean }>, ms: number): Promise<boolean> {
+	const { promise: elapsed, resolve } = Promise.withResolvers<boolean>();
+	const timer = setTimeout(() => resolve(false), ms);
+	try {
+		return await Promise.race([runEnded(run), elapsed]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/**
+ * The PTY run's result, or the stop that `run` had not answered {@link ABORT_STOP_WAIT_MS} after it: the
+ * cancel (`signal`) or the timeout (`timeoutMs`, which the PTY session enforces itself). Without a stop it
+ * waits for the run as long as it goes.
+ */
+export async function ptyRunWithinStop(
+	run: Promise<PtyRunResult>,
+	signal: AbortSignal | undefined,
+	timeoutMs: number | undefined,
+): Promise<{ kind: "result"; result: PtyRunResult } | { kind: "abort" | "timeout" }> {
+	const stopped = Promise.withResolvers<"abort" | "timeout">();
+	const onAbort = () => stopped.resolve("abort");
+	if (signal?.aborted) onAbort();
+	else signal?.addEventListener("abort", onAbort, { once: true });
+	const deadline = timeoutMs ? setTimeout(() => stopped.resolve("timeout"), timeoutMs) : undefined;
+	const gaveUp = Promise.withResolvers<{ kind: "abort" | "timeout" }>();
+	let giveUp: NodeJS.Timeout | undefined;
+	let settled = false;
+	void stopped.promise.then(kind => {
+		if (!settled) giveUp = setTimeout(() => gaveUp.resolve({ kind }), ABORT_STOP_WAIT_MS);
+	});
+	try {
+		return await Promise.race([run.then(result => ({ kind: "result" as const, result })), gaveUp.promise]);
+	} finally {
+		settled = true;
+		signal?.removeEventListener("abort", onAbort);
+		clearTimeout(deadline);
+		clearTimeout(giveUp);
+	}
+}
 
 function trackAbortedShell(
 	agentSessionKey: string | undefined,
@@ -840,6 +920,7 @@ async function executeUserShellPty(run: {
 	sink: OutputSink;
 	graphics: TerminalGraphicsDecoder;
 	dump: (notice?: string) => Promise<OutputSummary & { images?: ImageContent[] }>;
+	onRun: ((ended: Promise<boolean>) => void) | undefined;
 }): Promise<BashResult> {
 	const session = new PtySession();
 	const newlines = new StreamNewlineNormalizer();
@@ -848,7 +929,7 @@ async function executeUserShellPty(run: {
 	// ConPTY answers its own session-start cursor handshake (crates/natives/src/pty.rs),
 	// so that one query stays unanswered on Windows.
 	const responder = new TerminalQueryResponder({ hostCursorHandshake: process.platform === "win32" });
-	const result = await session.startArgv(
+	const runPromise = session.startArgv(
 		{
 			application: run.shell,
 			args: [...ensureInteractiveShellArgs(run.shell, run.args), run.command],
@@ -886,6 +967,26 @@ async function executeUserShellPty(run: {
 			});
 		},
 	);
+	// The PTY session waits out the kill grace and the exit wait itself, so its answer is the run's end
+	// unless it says it gave up on the child.
+	run.onRun?.(runEnded(runPromise));
+	// Its control loop can still be stuck before it takes the cancel (a write to a child that reads nothing
+	// blocks it), so the result waits for the run only up to ABORT_STOP_WAIT_MS after the stop.
+	const settled = await ptyRunWithinStop(runPromise, run.signal, run.timeoutMs);
+	const result = settled.kind === "result" ? settled.result : undefined;
+	if (result === undefined || result.stopUnconfirmed) {
+		// Signalled, but the child's end was never seen: neither a stopped command nor a finished one.
+		const timedOut = result === undefined ? settled.kind === "timeout" : result.timedOut;
+		return {
+			exitCode: undefined,
+			cancelled: false,
+			stopUnconfirmed: true,
+			...(timedOut ? { timedOut: true } : {}),
+			...(await run.dump(
+				timedOut ? timedOutUnconfirmedNotice(formatTimeoutNotice(run.timeoutMs)) : STOP_UNCONFIRMED_NOTICE,
+			)),
+		};
+	}
 	if (result.timedOut) {
 		return {
 			exitCode: undefined,
@@ -1038,6 +1139,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				sink,
 				graphics,
 				dump,
+				onRun: options?.onRun,
 			});
 		} finally {
 			await sink.dispose();
@@ -1243,6 +1345,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			},
 		);
 		options?.onStart?.(() => executionShell.pids());
+		options?.onRun?.(runEnded(runPromise));
 
 		const winner = await Promise.race<
 			{ kind: "result"; result: ShellRunResult } | { kind: "timeout" } | { kind: "abort" }
@@ -1282,9 +1385,19 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				notice = formatTimeoutNotice(deadlineTimeoutMs);
 				if (nativeOwnsTimeout) notice += "; shell unresponsive, output may be incomplete";
 			}
+			// A stopped command's result is read as "it stopped" (`abort_bash`, Esc, a turn's abort, the
+			// deadline), so it waits for the run to end: a `read` of an always-ready fd once went on for
+			// hours after its result.
+			const stopUnconfirmed = !(await endsWithin(runPromise, ABORT_STOP_WAIT_MS));
+			if (stopUnconfirmed) {
+				notice = winner.kind === "abort" ? STOP_UNCONFIRMED_NOTICE : timedOutUnconfirmedNotice(notice);
+			}
 			return {
 				exitCode: undefined,
-				cancelled: true,
+				// A stop that is not confirmed is not a stopped command: a client reads the state from
+				// `stopUnconfirmed`, not from the text.
+				cancelled: !stopUnconfirmed,
+				...(stopUnconfirmed ? { stopUnconfirmed: true } : {}),
 				...(winner.kind === "timeout" ? { timedOut: true } : {}),
 				...settleTrace(),
 				...(await dump(notice)),
@@ -1298,6 +1411,23 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		if (controller && launch && admission && winner.result.jobs.length > 0) {
 			if (winner.result.cancelled || winner.result.timedOut) controller.discard(executionShell, winner.result.jobs);
 			else published = controller.publish(executionShell, winner.result.jobs, launch, admission);
+		}
+		// The shell stopped the run but gave no word that it ended: neither a stopped command nor a finished one.
+		if (winner.result.stopUnconfirmed) {
+			const timedOut = winner.result.timedOut;
+			return {
+				exitCode: undefined,
+				cancelled: false,
+				stopUnconfirmed: true,
+				...(timedOut ? { timedOut: true } : {}),
+				...settleTrace(),
+				...(await settleFork()),
+				...(await dump(
+					timedOut
+						? timedOutUnconfirmedNotice(formatTimeoutNotice(options?.timeout || undefined))
+						: STOP_UNCONFIRMED_NOTICE,
+				)),
+			};
 		}
 		// Handle timeout
 		if (winner.result.timedOut) {

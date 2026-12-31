@@ -3330,6 +3330,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			},
 			getContextMessages: () => convertToLlm(session?.messages ?? [], session?.model, secrets.obfuscator),
 			noteEvalPreludeCall: name => session?.noteEvalPreludeCall(name),
+			noteUnconfirmedBashStop: (command, ended) => session?.noteUnconfirmedBashStop(command, ended),
 			setWorkPoolYieldItems: items => session.setWorkPoolYieldItems(items),
 			getCheckpointState: () => session.getCheckpointState(),
 			setCheckpointState: state => session.setCheckpointState(state ?? undefined),

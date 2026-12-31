@@ -92,7 +92,7 @@ messages, err := client.GetMessages(ctx)
 ```
 
 `Start` runs a process; `NewClient(ctx, stdout, stdin, options...)` connects over any reader and
-writer. Failed commands return `*omprpc.CommandError` (`Command`, `Message`, `Code`). `Frames()`
+writer. Failed commands return `*omprpc.CommandError` (`Command`, `Message`, `Code`, and `Data`, the data a failure carries: the withdrawn input of a `stop_unconfirmed` `abort_and_restore_queue`). `Frames()`
 delivers every frame the client does not consume (host tool and host URI requests are answered
 internally) and must be drained; it closes when the
 connection ends, and `Err()` then says why (`ErrClosed`, plus `ErrProtocol` for a transport violation).

@@ -217,6 +217,24 @@ func TestPromptAndWaitLateFailure(t *testing.T) {
 	}
 }
 
+// A failure keeps the data it carries: `abort_and_restore_queue` failing with
+// `stop_unconfirmed` still carries the withdrawn input.
+func TestCommandErrorKeepsItsData(t *testing.T) {
+	c, s := startFake(t, readyV1, nil)
+	withdrawn := `{"steering":[{"text":"keep this","images":[]}],"followUp":[]}`
+	outcome := make(chan error, 1)
+	go func() {
+		_, err := c.Call(context.Background(), "abort_and_restore_queue", struct{}{}, 5*time.Second)
+		outcome <- err
+	}()
+	command := s.recv()
+	s.send(fmt.Sprintf(`{"type":"response","id":%q,"command":%q,"success":false,"error":"stop not confirmed: sleep 60","code":"stop_unconfirmed","data":%s}`, command.str("id"), command.str("type"), withdrawn))
+	var failure *CommandError
+	if err := <-outcome; !errors.As(err, &failure) || failure.Code != "stop_unconfirmed" || string(failure.Data) != withdrawn {
+		t.Fatalf("err = %#v", err)
+	}
+}
+
 func TestPromptAndWaitCompletesCompactedAgentEnd(t *testing.T) {
 	user := `{"role":"user","content":"hi","timestamp":1}`
 	assistant2 := strings.Replace(assistantHello, `"timestamp":2`, `"timestamp":3`, 1)

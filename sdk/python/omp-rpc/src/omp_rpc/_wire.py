@@ -382,6 +382,8 @@ class BashExecutionMessage(TypedDict):
     truncated: bool
     timestamp: float
     exitCode: NotRequired[int]
+    stopUnconfirmed: NotRequired[bool]
+    """The command was cancelled, but its run had not ended 5 seconds after the cancel, or the shell stopped it with no word that it ended: its stop is not confirmed and the run may still go on (`cancelled` is false; `abort`, `abort_and_prompt`, `abort_and_restore_queue`, `abort_and_deliver_queue` and `abort_bash` fail with `stop_unconfirmed` until its end is confirmed)."""
     images: NotRequired[list[ImageContent]]
     meta: NotRequired[JsonObject]
     excludeFromContext: NotRequired[bool]
@@ -825,6 +827,7 @@ class PublishedShellJob:
 class BashResult:
     output: str
     cancelled: bool
+    """False for a stop that is not confirmed: see `stopUnconfirmed`."""
     truncated: bool
     total_lines: int
     total_bytes: int
@@ -834,6 +837,8 @@ class BashResult:
     """Jobs the command left running, independent of its own exit code."""
     exit_code: int | None = None
     timed_out: bool | None = None
+    stop_unconfirmed: bool | None = None
+    """The command was cancelled, but its run had not ended 5 seconds after the cancel, or the shell stopped it with no word that it ended: its stop is not confirmed and the run may still go on (`cancelled` is false; `abort`, `abort_and_prompt`, `abort_and_restore_queue`, `abort_and_deliver_queue` and `abort_bash` fail with `stop_unconfirmed` until its end is confirmed)."""
     output_incomplete: bool | None = None
     """The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own."""
     artifact_id: str | None = None
@@ -2531,6 +2536,7 @@ def parse_bash_result(value: object, path: str = "BashResult") -> BashResult:
         background_jobs=optional(payload, "backgroundJobs", array(parse_published_shell_job), path),
         exit_code=optional(payload, "exitCode", decode_int, path),
         timed_out=optional(payload, "timedOut", decode_bool, path),
+        stop_unconfirmed=optional(payload, "stopUnconfirmed", decode_bool, path),
         output_incomplete=optional(payload, "outputIncomplete", decode_bool, path),
         artifact_id=optional(payload, "artifactId", decode_str, path),
         artifact_elided_bytes=optional(payload, "artifactElidedBytes", decode_int, path),
@@ -4027,17 +4033,17 @@ class WireClient:
         return parse_promote_queued_message_result(self._command("promote_queued_message", params), "promote_queued_message")
 
     def abort(self) -> None:
-        """Abort the current run."""
+        """Abort the current run and any running shell command. Answers once the run is stopped; fails with code `stop_unconfirmed`, naming each shell command whose stop is not confirmed, when one had not ended 5 seconds after the cancel or ended with no word from the shell (it may still run). A command stays unconfirmed until its end is confirmed, and one the shell gave no word for until the session restarts: a later abort fails the same way."""
         params: dict[str, object] = {}
         self._command("abort", params)
 
     def abort_and_restore_queue(self) -> AbortAndRestoreQueueResult:
-        """Withdraw queued user input, then abort the current run; returns the withdrawn input."""
+        """Withdraw queued user input, then abort the current run; returns the withdrawn input. Fails with code `stop_unconfirmed`, as `abort` does; the failure still carries the withdrawn input in `data`."""
         params: dict[str, object] = {}
         return parse_abort_and_restore_queue_result(self._command("abort_and_restore_queue", params), "abort_and_restore_queue")
 
     def abort_and_deliver_queue(self) -> AbortAndDeliverQueueResult:
-        """Abort the current run and continue it with the queued user input (the TUI's empty Enter); `aborted` is false when no run was streaming with queued input."""
+        """Abort the current run and continue it with the queued user input (the TUI's empty Enter); `aborted` is false when no run was streaming with queued input. When it aborted, fails with code `stop_unconfirmed`, as `abort` does; the queued input is still delivered, and the failure carries `aborted` in `data`."""
         params: dict[str, object] = {}
         return parse_abort_and_deliver_queue_result(self._command("abort_and_deliver_queue", params), "abort_and_deliver_queue")
 
@@ -4311,7 +4317,7 @@ class WireClient:
         return parse_bash_result(self._command("bash", params), "bash")
 
     def abort_bash(self) -> None:
-        """Abort the running shell command."""
+        """Abort the running shell command. Answers once its run has ended; fails with code `stop_unconfirmed`, naming the command, when it had not ended 5 seconds after the cancel or ended with no word from the shell (it may still run). A command stays unconfirmed until its end is confirmed, and one the shell gave no word for until the session restarts: a retry fails the same way."""
         params: dict[str, object] = {}
         self._command("abort_bash", params)
 

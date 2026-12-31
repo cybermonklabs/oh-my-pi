@@ -64,8 +64,11 @@ pub enum Error {
 	Io(io::Error),
 	/// Encoding a frame or decoding a response failed.
 	Json(serde_json::Error),
-	/// The server answered `success: false`.
-	Command { command: String, error: String, code: Option<String> },
+	/// The server answered `success: false`. `data` is the failure's data where
+	/// the command carries one (a `stop_unconfirmed` failure of
+	/// `abort_and_restore_queue`: the withdrawn input; of
+	/// `abort_and_deliver_queue`: `aborted`).
+	Command { command: String, error: String, code: Option<String>, data: Option<Value> },
 	/// No response within the deadline.
 	Timeout { command: String },
 	/// The server's stdout closed, or the client was closed.
@@ -83,10 +86,10 @@ impl fmt::Display for Error {
 		match self {
 			Self::Io(error) => write!(f, "io: {error}"),
 			Self::Json(error) => write!(f, "json: {error}"),
-			Self::Command { command, error, code: Some(code) } => {
+			Self::Command { command, error, code: Some(code), .. } => {
 				write!(f, "{command} failed ({code}): {error}")
 			},
-			Self::Command { command, error, code: None } => write!(f, "{command} failed: {error}"),
+			Self::Command { command, error, code: None, .. } => write!(f, "{command} failed: {error}"),
 			Self::Timeout { command } => write!(f, "{command} timed out"),
 			Self::Closed => f.write_str("server closed"),
 			Self::Protocol(message) => write!(f, "protocol error: {message}"),
@@ -700,6 +703,7 @@ fn command_error(response: RpcResponse) -> Error {
 		command: response.command,
 		error:   response.error.unwrap_or_default(),
 		code:    response.code,
+		data:    response.data,
 	}
 }
 
@@ -1032,7 +1036,7 @@ impl Client {
 	pub fn get_messages(&self) -> Result<Vec<AgentMessage>, Error> {
 		if self.protocol_version == 2 {
 			match self.get_message_pages() {
-				Err(Error::Command { command, error, code })
+				Err(Error::Command { command, error, code, .. })
 					if command == GetMessagesPageCommand::NAME
 						&& (matches!(code.as_deref(), Some("session_busy" | "stale_cursor"))
 							|| error == PAGE_BUSY_ERROR

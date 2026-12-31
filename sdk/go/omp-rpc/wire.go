@@ -816,12 +816,14 @@ func (v ToolResultMessage) MarshalJSON() ([]byte, error) {
 }
 
 type BashExecutionMessage struct {
-	Command            string                     `json:"command"`
-	Output             string                     `json:"output"`
-	Cancelled          bool                       `json:"cancelled"`
-	Truncated          bool                       `json:"truncated"`
-	Timestamp          float64                    `json:"timestamp"`
-	ExitCode           *int64                     `json:"exitCode,omitempty"`
+	Command   string  `json:"command"`
+	Output    string  `json:"output"`
+	Cancelled bool    `json:"cancelled"`
+	Truncated bool    `json:"truncated"`
+	Timestamp float64 `json:"timestamp"`
+	ExitCode  *int64  `json:"exitCode,omitempty"`
+	// The command was cancelled, but its run had not ended 5 seconds after the cancel, or the shell stopped it with no word that it ended: its stop is not confirmed and the run may still go on (`cancelled` is false; `abort`, `abort_and_prompt`, `abort_and_restore_queue`, `abort_and_deliver_queue` and `abort_bash` fail with `stop_unconfirmed` until its end is confirmed).
+	StopUnconfirmed    *bool                      `json:"stopUnconfirmed,omitempty"`
 	Images             []ImageContent             `json:"images,omitempty"`
 	Meta               map[string]json.RawMessage `json:"meta,omitempty"`
 	ExcludeFromContext *bool                      `json:"excludeFromContext,omitempty"`
@@ -844,6 +846,7 @@ func (v *BashExecutionMessage) decodeFrom(raw map[string]json.RawMessage) error 
 	d.required("truncated", &out.Truncated)
 	d.required("timestamp", &out.Timestamp)
 	d.optional("exitCode", &out.ExitCode)
+	d.optional("stopUnconfirmed", &out.StopUnconfirmed)
 	d.optional("images", &out.Images)
 	d.optional("meta", &out.Meta)
 	d.optional("excludeFromContext", &out.ExcludeFromContext)
@@ -3033,17 +3036,20 @@ func (v *PublishedShellJob) decodeFrom(raw map[string]json.RawMessage) error {
 }
 
 type BashResult struct {
-	Output      string `json:"output"`
-	Cancelled   bool   `json:"cancelled"`
-	Truncated   bool   `json:"truncated"`
-	TotalLines  int64  `json:"totalLines"`
-	TotalBytes  int64  `json:"totalBytes"`
-	OutputLines int64  `json:"outputLines"`
-	OutputBytes int64  `json:"outputBytes"`
+	Output string `json:"output"`
+	// False for a stop that is not confirmed: see `stopUnconfirmed`.
+	Cancelled   bool  `json:"cancelled"`
+	Truncated   bool  `json:"truncated"`
+	TotalLines  int64 `json:"totalLines"`
+	TotalBytes  int64 `json:"totalBytes"`
+	OutputLines int64 `json:"outputLines"`
+	OutputBytes int64 `json:"outputBytes"`
 	// Jobs the command left running, independent of its own exit code.
 	BackgroundJobs []PublishedShellJob `json:"backgroundJobs,omitempty"`
 	ExitCode       *int64              `json:"exitCode,omitempty"`
 	TimedOut       *bool               `json:"timedOut,omitempty"`
+	// The command was cancelled, but its run had not ended 5 seconds after the cancel, or the shell stopped it with no word that it ended: its stop is not confirmed and the run may still go on (`cancelled` is false; `abort`, `abort_and_prompt`, `abort_and_restore_queue`, `abort_and_deliver_queue` and `abort_bash` fail with `stop_unconfirmed` until its end is confirmed).
+	StopUnconfirmed *bool `json:"stopUnconfirmed,omitempty"`
 	// The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own.
 	OutputIncomplete    *bool   `json:"outputIncomplete,omitempty"`
 	ArtifactID          *string `json:"artifactId,omitempty"`
@@ -3093,6 +3099,7 @@ func (v *BashResult) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("backgroundJobs", &out.BackgroundJobs)
 	d.optional("exitCode", &out.ExitCode)
 	d.optional("timedOut", &out.TimedOut)
+	d.optional("stopUnconfirmed", &out.StopUnconfirmed)
 	d.optional("outputIncomplete", &out.OutputIncomplete)
 	d.optional("artifactId", &out.ArtifactID)
 	d.optional("artifactElidedBytes", &out.ArtifactElidedBytes)
@@ -7645,7 +7652,7 @@ type RpcResponse struct {
 	Success bool   `json:"success"`
 	// The command's `id`; absent for failures the server could not correlate.
 	ID *string `json:"id,omitempty"`
-	// Command result on success; its shape is the command's `result`.
+	// Command result on success; its shape is the command's `result`. A failure carries it only where the command says so (`abort_and_restore_queue`: the withdrawn input).
 	Data json.RawMessage `json:"data,omitempty"`
 	// Failure message when `success` is false.
 	Error *string `json:"error,omitempty"`
@@ -8912,7 +8919,7 @@ func (c Commands) PromoteQueuedMessage(ctx context.Context, p PromoteQueuedMessa
 	return out, err
 }
 
-// Abort sends "abort": Abort the current run.
+// Abort sends "abort": Abort the current run and any running shell command. Answers once the run is stopped; fails with code `stop_unconfirmed`, naming each shell command whose stop is not confirmed, when one had not ended 5 seconds after the cancel or ended with no word from the shell (it may still run). A command stays unconfirmed until its end is confirmed, and one the shell gave no word for until the session restarts: a later abort fails the same way.
 func (c Commands) Abort(ctx context.Context) error {
 	return c.call(ctx, "abort", nil, 0, nil)
 }
@@ -8924,20 +8931,20 @@ type AbortAndPromptCommand struct {
 	Images []ImageContent `json:"images,omitempty"`
 }
 
-// AbortAndPrompt sends "abort_and_prompt": Abort the current run and submit a prompt; completed by its `prompt_result`.
+// AbortAndPrompt sends "abort_and_prompt": Abort the current run and submit a prompt; completed by its `prompt_result`. Fails with code `stop_unconfirmed`, as `abort` does, and then submits nothing (no `prompt_result` follows).
 // Its work completes later with a prompt_result frame carrying the request id (see WithRequestID).
 func (c Commands) AbortAndPrompt(ctx context.Context, p AbortAndPromptCommand) error {
 	return c.call(ctx, "abort_and_prompt", p, 0, nil)
 }
 
-// AbortAndRestoreQueue sends "abort_and_restore_queue": Withdraw queued user input, then abort the current run; returns the withdrawn input.
+// AbortAndRestoreQueue sends "abort_and_restore_queue": Withdraw queued user input, then abort the current run; returns the withdrawn input. Fails with code `stop_unconfirmed`, as `abort` does; the failure still carries the withdrawn input in `data`.
 func (c Commands) AbortAndRestoreQueue(ctx context.Context) (AbortAndRestoreQueueResult, error) {
 	var out AbortAndRestoreQueueResult
 	err := c.call(ctx, "abort_and_restore_queue", nil, 0, &out)
 	return out, err
 }
 
-// AbortAndDeliverQueue sends "abort_and_deliver_queue": Abort the current run and continue it with the queued user input (the TUI's empty Enter); `aborted` is false when no run was streaming with queued input.
+// AbortAndDeliverQueue sends "abort_and_deliver_queue": Abort the current run and continue it with the queued user input (the TUI's empty Enter); `aborted` is false when no run was streaming with queued input. When it aborted, fails with code `stop_unconfirmed`, as `abort` does; the queued input is still delivered, and the failure carries `aborted` in `data`.
 func (c Commands) AbortAndDeliverQueue(ctx context.Context) (AbortAndDeliverQueueResult, error) {
 	var out AbortAndDeliverQueueResult
 	err := c.call(ctx, "abort_and_deliver_queue", nil, 0, &out)
@@ -9395,7 +9402,7 @@ func (c Commands) Bash(ctx context.Context, p BashCommand) (BashResult, error) {
 	return out, err
 }
 
-// AbortBash sends "abort_bash": Abort the running shell command.
+// AbortBash sends "abort_bash": Abort the running shell command. Answers once its run has ended; fails with code `stop_unconfirmed`, naming the command, when it had not ended 5 seconds after the cancel or ended with no word from the shell (it may still run). A command stays unconfirmed until its end is confirmed, and one the shell gave no word for until the session restarts: a retry fails the same way.
 func (c Commands) AbortBash(ctx context.Context) error {
 	return c.call(ctx, "abort_bash", nil, 0, nil)
 }
