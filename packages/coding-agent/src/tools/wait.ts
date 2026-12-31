@@ -688,13 +688,15 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		const streak = idle && Date.now() - idle.endedAt < WAIT_LADDER_RESET_MS ? idle : undefined;
 		// Watching a whole wave keeps its release from pushing a member while this wait reports it.
 		const watchedIds = waited.map(job => job.id);
+		// The jobs this wait read: a later job can take an id before the watch reaches the manager.
+		const watchedGenerations = Object.fromEntries(waited.map(job => [job.id, job.generation] as const));
 		const reader = this.session.getAgentId?.() ?? undefined;
 		const watchedJobs = () =>
 			waited.flatMap(watched => {
 				const current = manager?.getJob(watched.id);
 				return current && current.generation === watched.generation && current.ownerId === reader ? [current] : [];
 			});
-		manager?.watchJobs(watchedIds);
+		manager?.watchJobs(watchedIds, watchedGenerations);
 		const replyWait = messaging !== undefined && waited.length === 0 && !serviceRunning;
 		const span = this.#idleSpan(replyWait, streak, waited);
 		const serviceAbort = new AbortController();
@@ -858,7 +860,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				}
 			}
 		} catch (error) {
-			manager?.unwatchJobs(watchedIds);
+			manager?.unwatchJobs(watchedIds, watchedGenerations);
 			throw error;
 		} finally {
 			clearTimeout(timer);
@@ -964,7 +966,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			};
 		} finally {
 			elapsedTails?.session.release();
-			manager?.unwatchJobs(watchedIds);
+			manager?.unwatchJobs(watchedIds, watchedGenerations);
 		}
 	}
 

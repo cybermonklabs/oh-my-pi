@@ -231,11 +231,11 @@ export type AsyncJobManagerProtocol = {
 	setForegroundWindowSpent: RpcMethod<[jobId: string, generation: number, spent: boolean | undefined], void>;
 	getDeliveryState: RpcMethod<[filter: AsyncJobFilter | undefined, holdingOnly?: boolean], AsyncJobDeliveryState>;
 	hasPendingDeliveries: RpcMethod<[filter: AsyncJobFilter | undefined], boolean>;
-	watchJobs: RpcMethod<[jobIds: string[]], number>;
-	unwatchJobs: RpcMethod<[jobIds: string[]], number>;
-	acknowledgeDeliveries: RpcMethod<[jobIds: string[]], number>;
-	consumeJobResults: RpcMethod<[jobIds: string[]], number>;
-	isJobResultConsumed: RpcMethod<[jobId: string], boolean>;
+	watchJobs: RpcMethod<[jobIds: string[], generations?: Record<string, number>], number>;
+	unwatchJobs: RpcMethod<[jobIds: string[], generations?: Record<string, number>], number>;
+	acknowledgeDeliveries: RpcMethod<[jobIds: string[], generations?: Record<string, number>], number>;
+	consumeJobResults: RpcMethod<[jobIds: string[], generations?: Record<string, number>], number>;
+	isJobResultConsumed: RpcMethod<[jobId: string, generation?: number], boolean>;
 	cancelAll: RpcMethod<[filter: AsyncJobFilter | undefined, reason: unknown], void>;
 	transferJobs: RpcMethod<[fromOwnerId: string, ownerId: string], HandedOffJob[]>;
 	evictCompletedJobs: RpcMethod<[filter: AsyncJobFilter | undefined], number>;
@@ -253,7 +253,7 @@ export type AsyncJobManagerProtocol = {
 	>;
 	cancelAndReapOwnerJobs: RpcMethod<[ownerId: string, deadlineAt: number], AsyncJobReapResult>;
 	drainDeliveries: RpcMethod<[options: { timeoutMs?: number; filter?: AsyncJobFilter } | undefined], boolean>;
-	isDeliverySuppressed: RpcMethod<[jobId: string], boolean>;
+	isDeliverySuppressed: RpcMethod<[jobId: string, generation?: number], boolean>;
 	isDeliveryPending: RpcMethod<[jobId: string], boolean>;
 	isDeliverySuperseded: RpcMethod<[jobId: string], boolean>;
 	/** Resolves once the job's run promise settled (immediately for unknown ids). */
