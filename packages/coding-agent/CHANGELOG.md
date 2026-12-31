@@ -292,6 +292,9 @@
 ### Fixed
 
 - Cache warming now refreshes a prompt cache that lives 100 seconds or less when its refresh timer fires a few seconds late, and no longer sends and pays for a refresh that waited for a provider slot until too little of the cache's lifetime was left.
+### Fixed
+
+- An open tab keeps the project's shared Chromium running after the connection omp used to open it drops, also when another tab opens and closes afterward. Before, that other tab's close gave back the last hold on Chromium, which then stopped under the open tab.
 
 ## [19.9.0] - 2026-12-29
 
