@@ -1,6 +1,6 @@
 /**
- * A gateway answers a request it cannot serve now with a 429 that states its wait (`retry-after`) and carries
- * `x-should-retry: false`: no replay before that wait. A turn whose model has no fallback waits it out and is
+ * A gateway answers a request it cannot serve now with a 429 that carries `x-should-retry: false` and mostly states
+ * its wait (`retry-after`): no replay before that wait. A turn whose model has no fallback waits it out and is
  * served; a turn with a chain goes on to the next model at once. A limit can also cut a reply that has begun: its
  * visible text stays, and the answer goes on from there.
  */
@@ -252,10 +252,21 @@ describe.each(APIS)("a gateway's rate limit with x-should-retry: false on %s", a
 	});
 
 	it.each([
-		["a server error", () => refusal(503, 4)],
-		["a limit that states no wait", () => refusal(429)],
-	])("sends no replay of %s", async (_name, refused) => {
-		const turn = await runTurn(api, refused);
+		["states no wait", undefined],
+		["states a wait of 0 s", 0],
+		["states a time that has passed", -5],
+	])("waits the usual window of a limit that %s", async (_name, seconds) => {
+		const turn = await runTurn(api, n => (n === 1 ? refusal(429, seconds) : undefined));
+		expect(turn).toMatchObject({
+			requests: [PRIMARY, PRIMARY],
+			announced: [30_000],
+			waitedSeconds: 30,
+			text: `served by ${PRIMARY}`,
+		});
+	});
+
+	it("sends no replay of a server error", async () => {
+		const turn = await runTurn(api, () => refusal(503, 4));
 		expect(turn).toMatchObject({ requests: [PRIMARY], announced: [], waitedSeconds: 0, stopReason: "error" });
 	});
 });
