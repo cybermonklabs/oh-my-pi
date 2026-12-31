@@ -85,6 +85,8 @@ export class PeerAgentSession implements AgentSessionHandle {
 	#unsubscribe: (() => void) | undefined;
 	#unsubscribeRunState: (() => void) | undefined;
 	#unsubscribeWakeState: (() => void) | undefined;
+	/** Prompts and steers asked through this handle that have not returned (see {@link turnInFlight}). */
+	#turnCalls = 0;
 
 	/** Use {@link peerAgentSession}; direct construction breaks identity. */
 	constructor(key: string, home: ThreadId) {
@@ -128,6 +130,10 @@ export class PeerAgentSession implements AgentSessionHandle {
 
 	get ircWakesPending(): boolean {
 		return this.#field("ircWakesPending");
+	}
+
+	get turnInFlight(): boolean {
+		return this.#turnCalls > 0 || this.#field("turnInFlight") || this.isStreaming;
 	}
 
 	ircWakesPendingNow(): Promise<boolean> {
@@ -247,11 +253,24 @@ export class PeerAgentSession implements AgentSessionHandle {
 	}
 
 	prompt(text: string, options?: PromptOptions): Promise<boolean> {
-		return mainBridge().remote.call("prompt", this, text, options);
+		return this.#turnCall(mainBridge().remote.call("prompt", this, text, options));
 	}
 
 	steer(text: string, images?: ImageContent[], options?: SteerOptions): Promise<void> {
-		return mainBridge().remote.call("steer", this, text, images, options);
+		return this.#turnCall(mainBridge().remote.call("steer", this, text, images, options));
+	}
+
+	/**
+	 * Count `call`, which asks for a turn, until it returns: a park must not dispose the session meanwhile. Wake-state
+	 * listeners are told when the last one returns, as {@link turnInFlight} can turn false then.
+	 */
+	async #turnCall<T>(call: Promise<T>): Promise<T> {
+		this.#turnCalls++;
+		try {
+			return await call;
+		} finally {
+			if (--this.#turnCalls === 0) this.#dispatchWakeState();
+		}
 	}
 
 	abort(options?: SessionAbortOptions): Promise<void> {
