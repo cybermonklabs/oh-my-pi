@@ -123,6 +123,30 @@ describe("a key configured for a gateway at start", () => {
 		expect(leaks(sent)).toEqual([]);
 	}, 60_000);
 
+	it("skips a provider entry whose models have no provider address, key and all", async () => {
+		const { sent } = await startWith(
+			[
+				"providers:",
+				"  google:",
+				"    apiKey: FAKE-KEY-google",
+				"    models:",
+				"      - id: gemini-4-neon",
+				"        api: openai-completions",
+				`        baseUrl: https://${GATEWAY_HOST}/v1`,
+				"  openai:",
+				`    baseUrl: https://${GATEWAY_HOST}/openai/v1`,
+				"    apiKey: FAKE-KEY-openai",
+				"",
+			].join("\n"),
+		);
+		// The rest of the file still loads.
+		expect(sent.filter(request => request.carried.includes("FAKE-KEY-openai")).length).toBeGreaterThan(0);
+		expect(sent.filter(request => request.carried.includes("FAKE-KEY-google")).map(request => request.url)).toEqual(
+			[],
+		);
+		expect(leaks(sent)).toEqual([]);
+	}, 60_000);
+
 	it("keeps each model a scoped bedrock-mantle gateway lists at the gateway, on every wire", async () => {
 		// A models list scopes the provider's address to its own wire; the gateway lists models on all three.
 		const roster = ["anthropic.claude-opus-4-8", "qwen.qwen3-coder-480b", "openai.gpt-5.5"];
