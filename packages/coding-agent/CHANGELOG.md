@@ -336,6 +336,9 @@
 ### Fixed
 
 - After OpenAI refuses an image or speech prompt with `cyber_policy`, the request no longer sends it to another OpenAI or unknown-family model: `media.image.gen`, `media.image.edit` and `media.speech.speak` pass over those and go on to a model of another family, or end with the refusal.
+### Fixed
+
+- A session tool that browser code calls (`tool.<name>(…)`) no longer runs on after its tab is killed or its tab worker is replaced, as after a run timed out: the call is aborted.
 
 ## [19.9.0] - 2026-12-29
 
