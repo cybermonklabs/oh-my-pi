@@ -370,6 +370,18 @@ impl ZPat {
 /// `tokenize` + `patcompile(…, PAT_STATIC, …)`). `Ok(None)` after
 /// queuing `bad pattern: TEXT` under the builtin's name.
 pub fn pattern_arg(ctx: &mut Ctx<'_, '_>, text: &[u8]) -> Result<Option<ZPat>, Need> {
+	pattern_arg_with(ctx, text, "bad pattern: ")
+}
+
+/// [`pattern_arg`] for the builtins of zsh's `builtin.c` (`alias`,
+/// `enable`, `functions`, `hash`, `typeset`, `unhash`, `unset`, `whence`
+/// and their kin), whose message is `bad pattern : TEXT`.
+pub fn builtin_pattern_arg(ctx: &mut Ctx<'_, '_>, text: &[u8]) -> Result<Option<ZPat>, Need> {
+	pattern_arg_with(ctx, text, "bad pattern : ")
+}
+
+/// [`pattern_arg`] with the message `what` before the text.
+fn pattern_arg_with(ctx: &mut Ctx<'_, '_>, text: &[u8], what: &str) -> Result<Option<ZPat>, Need> {
 	let mut t = tok::metafy(text);
 	tokenize(&mut t);
 	let r = zx(ctx, |ex| {
@@ -380,7 +392,7 @@ pub fn pattern_arg(ctx: &mut Ctx<'_, '_>, text: &[u8]) -> Result<Option<ZPat>, N
 	if let Ok(p) = r {
 		Ok(Some(p))
 	} else {
-		ctx.usage(format!("bad pattern: {}", bstr::BStr::new(text)));
+		ctx.usage(format!("{what}{}", bstr::BStr::new(text)));
 		Ok(None)
 	}
 }

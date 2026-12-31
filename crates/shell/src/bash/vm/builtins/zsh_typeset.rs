@@ -12,7 +12,7 @@ use bstr::{BString, ByteSlice};
 
 use super::{
 	Control, Ctx, Need, Outcome, R, done,
-	zsh_args::{Func, Ops, isset, pattern_arg, zerr, zx},
+	zsh_args::{Func, Ops, builtin_pattern_arg, isset, zerr, zx},
 	zsh_names,
 	zsh_print::charset,
 	zsh_quote::{Charset, quotedzputs},
@@ -1327,7 +1327,7 @@ pub fn typeset(
 			}
 		}
 		for asg in &asgs {
-			let Some(pat) = pattern_arg(ctx, &asg.name)? else {
+			let Some(pat) = builtin_pattern_arg(ctx, &asg.name)? else {
 				returnval = 1;
 				continue;
 			};
