@@ -79,7 +79,7 @@ function wakeStateStub(homedOn = "main") {
 	Object.assign(stub.session, {
 		holdForPark: async () => {
 			state.asked++;
-			return { wakesPending: state.home, turnInFlight: false, held: !state.home };
+			return { wakesPending: state.home, turnInFlight: false, workPending: false, held: !state.home };
 		},
 		releaseParkHold: async () => {
 			state.releases++;
@@ -125,7 +125,12 @@ function workerHomedSession(key: string) {
 			const handler = handlers[method];
 			if (handler) return handler();
 			if (method === "holdForPark") {
-				return answer.promise.then(pending => ({ wakesPending: pending, turnInFlight: false, held: !pending }));
+				return answer.promise.then(pending => ({
+					wakesPending: pending,
+					turnInFlight: false,
+					workPending: false,
+					held: !pending,
+				}));
 			}
 			if (method === "releaseParkHold") return undefined;
 			if (method === "prompt") return turn.promise;
@@ -422,7 +427,12 @@ describe("AgentLifecycleManager", () => {
 			Object.assign(kept.session, {
 				holdForPark: () => {
 					kept.state.asked++;
-					return answer.promise.then(pending => ({ wakesPending: pending, turnInFlight: false, held: !pending }));
+					return answer.promise.then(pending => ({
+						wakesPending: pending,
+						turnInFlight: false,
+						workPending: false,
+						held: !pending,
+					}));
 				},
 			});
 			adoptIdle("Kept-Old", 1, kept.session);
@@ -1303,6 +1313,28 @@ describe("AgentLifecycleManager", () => {
 		await settleLink();
 		expect(registry.get("Retried")).toMatchObject({ status: "idle", session: remote.session });
 		expect(remote.calls).toEqual(["holdForPark", "retry", "releaseParkHold"]);
+	});
+
+	it("gives the home back the turns it may hold when the park's ask fails and the park keeps the session", async () => {
+		vi.useFakeTimers();
+		const remote = workerHomedSession("Answer-Lost");
+		// The home takes its hold, then cannot post its answer: the ask fails.
+		const answerLost = Promise.withResolvers<never>();
+		remote.handlers.holdForPark = () => answerLost.promise;
+		registerIdleSub("Answer-Lost", remote.session);
+		lifecycle.adopt("Answer-Lost", { idleTtlMs: TTL });
+		vi.advanceTimersByTime(TTL);
+		await settleLink();
+		expect(remote.calls).toEqual(["holdForPark"]);
+
+		// A message to the agent cancels the park while the ask is on its way.
+		const live = lifecycle.ensureLive("Answer-Lost");
+		answerLost.reject(new Error("the answer could not be posted"));
+		expect(await live).toBe(remote.session);
+		await settleLink();
+		expect(registry.get("Answer-Lost")).toMatchObject({ status: "idle", session: remote.session });
+		// Otherwise the home would hold the kept session's turns for good.
+		expect(remote.calls).toEqual(["holdForPark", "releaseParkHold"]);
 	});
 
 	it("parks a session homed on another thread when nothing starts a turn while its park waits for the home", async () => {

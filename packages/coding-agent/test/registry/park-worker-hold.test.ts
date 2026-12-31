@@ -7,7 +7,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -92,7 +92,11 @@ describe("a park of a session homed on another thread", () => {
 	 * An idle session with a transcript file, whose every model request waits a minute before its reply, unless a
 	 * dispose aborts it.
 	 */
-	async function createHome(owner: { agentId?: string; asyncJobManager?: AsyncJobManager } = {}): Promise<Home> {
+	async function createHome(
+		owner: { agentId?: string; asyncJobManager?: AsyncJobManager } = {},
+		/** The transcript of a parked agent, which the new session reopens as a revive does. */
+		revives?: string,
+	): Promise<Home> {
 		const turnStarted = Promise.withResolvers<void>();
 		const mock = createMockModel({
 			provider: "openai",
@@ -114,11 +118,15 @@ describe("a park of a session homed on another thread", () => {
 			"retry.enabled": false,
 		});
 		settings.setModelRole("default", `${mock.model.provider}/${mock.model.id}`);
-		const sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
-		// The subagent's finished run: a transcript gets its file only once it holds a reply.
-		sessionManager.appendMessage({ role: "user", content: "earlier work", timestamp: 1 });
-		sessionManager.appendMessage(makeAssistantMessage());
-		await sessionManager.flush();
+		const sessionManager = revives
+			? await SessionManager.open(revives, tempDir.path())
+			: SessionManager.create(tempDir.path(), tempDir.path());
+		if (!revives) {
+			// The subagent's finished run: a transcript gets its file only once it holds a reply.
+			sessionManager.appendMessage({ role: "user", content: "earlier work", timestamp: 1 });
+			sessionManager.appendMessage(makeAssistantMessage());
+			await sessionManager.flush();
+		}
 		const sessionFile = sessionManager.getSessionFile();
 		if (!sessionFile) throw new Error("the session has no transcript file");
 		const session = new AgentSession({
@@ -202,7 +210,7 @@ describe("a park of a session homed on another thread", () => {
 		return { parking, disposeSent: disposeSent.promise, deliverDispose: disposeArrives.resolve };
 	}
 
-	it("starts no turn for a background result that arrives after its quiet answer, and leaves the result to redeliver", async () => {
+	it("starts no turn for a background result that arrives after its quiet answer, and keeps the result in the transcript", async () => {
 		const { session, mock, turnStarted, sessionFile } = await createHome();
 		const { parking, disposeSent, deliverDispose } = parkUntilDisposeSent("P", session);
 		await disposeSent;
@@ -216,14 +224,13 @@ describe("a park of a session homed on another thread", () => {
 		await parking;
 
 		expect(AgentRegistry.global().get("P")?.status).toBe("parked");
-		// Refused, so its producer delivers it again (to the revived session); a taken receipt would mark it consumed,
-		// and a result already in the transcript would reach the revived session twice.
+		// The dispose writes the held result into the transcript without a turn, and its receipt settles as delivered.
 		expect({ started, requests: mock.calls.length, receipt: await receipt, ...(await stored(sessionFile)) }).toEqual({
 			started: false,
 			requests: 0,
-			receipt: expect.stringMatching(/^refused/),
+			receipt: "taken",
 			aborted: 0,
-			custom: [],
+			custom: ["test-result"],
 		});
 	});
 
@@ -252,42 +259,133 @@ describe("a park of a session homed on another thread", () => {
 		});
 	});
 
-	it("leaves a background result its park's dispose refused in the job row, as a result that ends after the park", async () => {
+	it("starts no turn for a prompt its own code sends after its quiet answer, and drops the prompt", async () => {
+		const { session, mock, turnStarted, sessionFile } = await createHome();
+		const { parking, disposeSent, deliverDispose } = parkUntilDisposeSent("P", session);
+		await disposeSent;
+
+		// An extension on the session's home prompts it (`pi.sendUserMessage`).
+		const sending = session.sendUserMessage("EXTENSION PROMPT").then(
+			() => "sent",
+			(error: unknown) => (error instanceof PromptDroppedError ? "dropped" : `failed: ${String(error)}`),
+		);
+		const started = await startsWithinWatch(turnStarted);
+		deliverDispose();
+		await parking;
+
+		// Dropped as a prompt made during a dispose is: its sender hears it, and nothing waits on the dispose.
+		expect({ started, requests: mock.calls.length, sending: await sending, ...(await stored(sessionFile)) }).toEqual({
+			started: false,
+			requests: 0,
+			sending: "dropped",
+			aborted: 0,
+			custom: [],
+		});
+	});
+
+	it("does not take a follow-up its own code sends after its quiet answer, which the dispose would lose", async () => {
+		const { session, mock, turnStarted, sessionFile } = await createHome();
+		const { parking, disposeSent, deliverDispose } = parkUntilDisposeSent("P", session);
+		await disposeSent;
+
+		// An extension on the session's home queues a follow-up (`pi.sendUserMessage(text, { deliverAs: "followUp" })`).
+		const sending = session.sendUserMessage("EXTENSION FOLLOW-UP", { deliverAs: "followUp" }).then(
+			() => "sent",
+			(error: unknown) => (error instanceof PromptDroppedError ? "dropped" : `failed: ${String(error)}`),
+		);
+		const started = await startsWithinWatch(turnStarted);
+		deliverDispose();
+		await parking;
+
+		// A queued follow-up would wait for a drain the dispose skips, and the dispose clears the queue: the sender
+		// hears the drop instead of an acknowledgement for input that is gone.
+		expect({ started, requests: mock.calls.length, sending: await sending, ...(await stored(sessionFile)) }).toEqual({
+			started: false,
+			requests: 0,
+			sending: "dropped",
+			aborted: 0,
+			custom: [],
+		});
+	});
+
+	it("keeps a background result its park held in the transcript the revived session loads, with no turn, and settles it delivered", async () => {
 		const jobs = new AsyncJobManager({ retentionMs: 60_000 });
 		const home = await createHome({ agentId: "P", asyncJobManager: jobs });
-		const resultQueued = Promise.withResolvers<void>();
+		// Settles once the result is queued, with what becomes of its receipt (wrapped: a promise would adopt it).
+		const resultQueued = Promise.withResolvers<{ outcome: Promise<string> }>();
 		const enqueue = home.session.yieldQueue.enqueueWithReceipt.bind(home.session.yieldQueue);
 		vi.spyOn(home.session.yieldQueue, "enqueueWithReceipt").mockImplementation((kind, entry) => {
 			const receipt = enqueue(kind, entry);
-			if (kind === "async-result") resultQueued.resolve();
+			if (kind === "async-result") {
+				resultQueued.resolve({
+					outcome: receipt.then(
+						() => "taken",
+						(error: unknown) => `refused: ${error instanceof Error ? error.message : String(error)}`,
+					),
+				});
+			}
 			return receipt;
 		});
 		const { parking, disposeSent, deliverDispose } = parkUntilDisposeSent("P", home.session);
 		await disposeSent;
 
-		// A job of the agent ends after the quiet answer: the session holds its result until the dispose refuses it.
+		// A job of the agent ends after the quiet answer: the session holds its result until the dispose.
 		jobs.register("bash", "held job", async () => "HELD RESULT", { id: "held-job", ownerId: "P" });
-		await resultQueued.promise;
+		const held = await resultQueued.promise;
 		deliverDispose();
 		await parking;
-		// Another ends after the park, when the agent has no session.
-		jobs.register("bash", "late job", async () => "LATE RESULT", { id: "late-job", ownerId: "P" });
-		await jobs.waitForOwnerJobs("P");
-		// The refused delivery is tried again and, like the late one, finds no session of its owner.
-		expect(await jobs.drainDeliveries({ timeoutMs: 5_000, filter: { ownerId: "P" } })).toBe(true);
 
-		// The agent revives: its new session takes the owner's deliveries from now on, and gets neither result.
-		const revived = await createHome({ agentId: "P", asyncJobManager: jobs });
+		// The agent revives from its transcript.
+		const revived = await createHome({ agentId: "P", asyncJobManager: jobs }, home.sessionFile);
+		const loaded = revived.session.sessionManager.buildSessionContext().messages;
+		const evicted = jobs.getEvictedJob("held-job");
 		expect({
+			receipt: await held.outcome,
+			loaded: loaded.some(
+				message => message.role === "custom" && JSON.stringify(message.content).includes("HELD RESULT"),
+			),
+			stored: await stored(home.sessionFile),
 			revivedTurn: await startsWithinWatch(revived.turnStarted),
 			requests: home.mock.calls.length + revived.mock.calls.length,
-			rows: [jobs.getJob("held-job")?.resultText, jobs.getJob("late-job")?.resultText],
-			consumed: [jobs.isJobResultConsumed("held-job"), jobs.isJobResultConsumed("late-job")],
+			// The dispose clears the agent's finished jobs; the record says the result reached it.
+			evicted: { delivered: evicted?.delivered, reason: evicted?.reason },
 		}).toEqual({
+			receipt: "taken",
+			loaded: true,
+			stored: { aborted: 0, custom: ["async-result"] },
 			revivedTurn: false,
 			requests: 0,
-			rows: ["HELD RESULT", "LATE RESULT"],
-			consumed: [false, false],
+			evicted: { delivered: true, reason: "cleared" },
+		});
+	});
+
+	it("keeps in its job row a background result that ends after the park, as before", async () => {
+		const jobs = new AsyncJobManager({ retentionMs: 60_000 });
+		const home = await createHome({ agentId: "P", asyncJobManager: jobs });
+		const { parking, disposeSent, deliverDispose } = parkUntilDisposeSent("P", home.session);
+		await disposeSent;
+		deliverDispose();
+		await parking;
+
+		// A job of the agent ends after the park, when the agent has no session: no one takes its result.
+		jobs.register("bash", "late job", async () => "LATE RESULT", { id: "late-job", ownerId: "P" });
+		await jobs.waitForOwnerJobs("P");
+		expect(await jobs.drainDeliveries({ timeoutMs: 5_000, filter: { ownerId: "P" } })).toBe(true);
+
+		// The agent revives: its transcript does not hold the result, and no turn starts for it.
+		const revived = await createHome({ agentId: "P", asyncJobManager: jobs }, home.sessionFile);
+		expect({
+			row: jobs.getJob("late-job")?.resultText,
+			consumed: jobs.isJobResultConsumed("late-job"),
+			stored: await stored(home.sessionFile),
+			revivedTurn: await startsWithinWatch(revived.turnStarted),
+			requests: home.mock.calls.length + revived.mock.calls.length,
+		}).toEqual({
+			row: "LATE RESULT",
+			consumed: false,
+			stored: { aborted: 0, custom: [] },
+			revivedTurn: false,
+			requests: 0,
 		});
 	});
 
@@ -318,5 +416,34 @@ describe("a park of a session homed on another thread", () => {
 		expect(await startsWithinWatch(turnStarted)).toBe(true);
 		expect(await receipt).toBe("taken");
 		expect(mock.calls).toHaveLength(1);
+	});
+
+	it("keeps a session whose background result came before its park, and runs the result's turn", async () => {
+		const { session, mock, turnStarted } = await createHome();
+		// The result comes first: its idle delivery waits out the delivery window (and, with compaction on, a
+		// compaction under way), and then starts its turn by itself.
+		const receipt = session.yieldQueue.enqueueWithReceipt("test-result", "JOB RESULT").then(
+			() => "taken",
+			() => "refused",
+		);
+		const disposeSent = Promise.withResolvers<void>();
+		const disposeArrives = Promise.withResolvers<void>();
+		roundTrips.push(disposeArrives.resolve);
+		const handle = homedOnWorker(session, { onDispose: disposeSent.resolve, disposeArrives: disposeArrives.promise });
+		AgentRegistry.global().register({ id: "P", displayName: "task", kind: "sub", session: handle, status: "idle" });
+		// A long idle limit: this park is the only one, also once it keeps the session.
+		AgentLifecycleManager.global().adopt("P", { idleTtlMs: 60_000 });
+		const parking = AgentLifecycleManager.global().park("P");
+
+		const started = await Promise.race([turnStarted.then(() => true), disposeSent.promise.then(() => false)]);
+		disposeArrives.resolve();
+		await parking;
+
+		expect({
+			started,
+			kept: AgentRegistry.global().get("P")?.session === handle,
+			receipt: await receipt,
+			requests: mock.calls.length,
+		}).toEqual({ started: true, kept: true, receipt: "taken", requests: 1 });
 	});
 });
