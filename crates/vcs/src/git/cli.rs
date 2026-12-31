@@ -871,6 +871,9 @@ pub async fn clone(
 	}
 
 	let absolute = std::path::absolute(target_dir)?;
+	// The target as git reads it, read before anything is made, so a target
+	// git cannot be given leaves the filesystem as it was.
+	let target = super::git_path("git clone", &absolute)?;
 	let parent = absolute
 		.parent()
 		.map_or_else(|| absolute.clone(), Path::to_owned);
@@ -890,7 +893,7 @@ pub async fn clone(
 		args.push("--single-branch".to_owned());
 	}
 	args.push(url.to_owned());
-	args.push(absolute.to_string_lossy().into_owned());
+	args.push(target.to_string_lossy().into_owned());
 
 	let run_options = RunOptions {
 		timeout: Some(options.timeout.unwrap_or(NETWORK_TIMEOUT)),

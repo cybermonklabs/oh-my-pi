@@ -1,7 +1,6 @@
 //! In-process local Git mutations.
 
 use std::{
-	borrow::Cow,
 	collections::{BTreeMap, BTreeSet, HashSet},
 	ffi::{OsStr, OsString},
 	fs,
@@ -961,6 +960,18 @@ impl GitRepo {
 				"destination already exists and is not empty",
 			));
 		}
+		// The spellings git is given for the tree, its `.git` and the
+		// registration's directory, read before anything is made, so a
+		// worktree git could not open leaves the filesystem as it was.
+		let common = &self.info().common_dir;
+		super::git_path("git worktree add", path)?;
+		super::git_path("git worktree add", &path.join(".git"))?;
+		super::git_path(
+			"git worktree add",
+			&common
+				.join("worktrees")
+				.join(worktree_admin_name(common, path)),
+		)?;
 		if options.keep_changes {
 			if !self.has_worktree() {
 				return Err(Error::backend(
@@ -2822,13 +2833,14 @@ fn behind_link(root: &Path, relative: &Path) -> std::io::Result<bool> {
 	Ok(false)
 }
 
-fn git_metadata_path(path: &Path) -> Cow<'_, str> {
-	let display = path.to_string_lossy();
-	if cfg!(windows) {
-		Cow::Owned(display.replace('\\', "/"))
-	} else {
-		display
-	}
+/// The text a worktree's `.git` pointer and its registration's `gitdir` give
+/// git for `path`: [`super::git_path`]'s spelling. A verbatim path is written
+/// in the plain spelling that names the same directory, and one with none is
+/// refused, never written as a pointer git cannot follow.
+fn git_metadata_path(path: &Path) -> Result<String> {
+	Ok(super::git_path("git worktree add", path)?
+		.to_string_lossy()
+		.into_owned())
 }
 
 /// `err` followed by its causes: gix's checkout errors name the operation but
@@ -2937,6 +2949,9 @@ const LOCK_WHILE_ADDING: &str = "initializing\n";
 struct PendingWorktree {
 	path:     PathBuf,
 	admin:    PathBuf,
+	/// What the tree's `.git` gives git for `admin`: its spelling, read before
+	/// the registration was taken.
+	pointer:  String,
 	/// What `locked` holds while the add runs.
 	locked:   String,
 	/// What the registration's `HEAD` holds, without its final newline.
@@ -2960,10 +2975,17 @@ impl PendingWorktree {
 	fn begin(path: &Path, common: &Path, head: &str, lock: Option<&str>) -> Result<Self> {
 		let root = common.join("worktrees");
 		fs::create_dir_all(&root)?;
-		let admin = loop {
+		let gitdir = git_metadata_path(&path.join(".git"))?;
+		let (admin, pointer) = loop {
 			let admin = root.join(worktree_admin_name(common, path));
+			// Each name is read for a spelling git opens before it is taken, on
+			// every retry: an add that took the name worktree_add checked moves
+			// this one on to `<name>1`, which can be a device (`COM1`). A name
+			// git cannot open is refused with nothing registered, and the
+			// tree's `.git` holds the spelling read.
+			let pointer = git_metadata_path(&admin)?;
 			match fs::create_dir(&admin) {
-				Ok(()) => break admin,
+				Ok(()) => break (admin, pointer),
 				Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {},
 				Err(err) => return Err(err.into()),
 			}
@@ -2976,6 +2998,7 @@ impl PendingWorktree {
 		let mut pending = Self {
 			path: path.to_path_buf(),
 			admin,
+			pointer,
 			locked,
 			head: head.to_owned(),
 			marker: None,
@@ -2989,10 +3012,7 @@ impl PendingWorktree {
 		// never takes the registration while it is being written.
 		fs::write(pending.admin.join("locked"), &pending.locked)?;
 		pending.marker = lock_marker(&pending.admin, &pending.record(None))?;
-		fs::write(
-			pending.admin.join("gitdir"),
-			format!("{}\n", git_metadata_path(&path.join(".git"))),
-		)?;
+		fs::write(pending.admin.join("gitdir"), format!("{gitdir}\n"))?;
 		fs::write(pending.admin.join("commondir"), "../..\n")?;
 		fs::write(pending.admin.join("HEAD"), format!("{head}\n"))?;
 		pending.make_tree()?;
@@ -3028,7 +3048,7 @@ impl PendingWorktree {
 	/// Writes the tree's `.git`, which names the registration.
 	fn link(&self) -> Result<()> {
 		fs::create_dir_all(&self.path)?;
-		fs::write(self.path.join(".git"), format!("gitdir: {}\n", git_metadata_path(&self.admin)))?;
+		fs::write(self.path.join(".git"), format!("gitdir: {}\n", self.pointer))?;
 		Ok(())
 	}
 
@@ -6804,15 +6824,15 @@ mod tests {
 		let admin = registered_admin(&linked.join(".git")).unwrap().unwrap();
 		assert_eq!(
 			fs::read_to_string(linked.join(".git")).unwrap(),
-			format!("gitdir: {}\n", git_metadata_path(&admin))
+			format!("gitdir: {}\n", git_metadata_path(&admin).unwrap())
 		);
 		assert_eq!(
 			fs::read_to_string(admin.join("gitdir")).unwrap(),
-			format!("{}\n", git_metadata_path(&linked.join(".git")))
+			format!("{}\n", git_metadata_path(&linked.join(".git")).unwrap())
 		);
 
 		let listed = git(temp.path(), &["worktree", "list", "--porcelain"]);
-		let expected = format!("worktree {}", git_metadata_path(&linked));
+		let expected = format!("worktree {}", git_metadata_path(&linked).unwrap());
 		assert!(listed.lines().any(|line| line == expected), "{listed}");
 		git(temp.path(), &["worktree", "repair", linked.to_str().unwrap()]);
 	}
@@ -7492,7 +7512,7 @@ mod tests {
 			.unwrap();
 		assert!(
 			git(temp.path(), &["worktree", "list", "--porcelain"])
-				.contains(git_metadata_path(&linked).as_ref())
+				.contains(&git_metadata_path(&linked).unwrap())
 		);
 		assert!(repo.worktree_remove(&linked, true).unwrap());
 
@@ -7515,7 +7535,7 @@ mod tests {
 		assert_eq!(git(temp.path(), &["rev-parse", "HEAD"]), source_head);
 		assert!(
 			!git(temp.path(), &["worktree", "list", "--porcelain"])
-				.contains(git_metadata_path(&linked).as_ref())
+				.contains(&git_metadata_path(&linked).unwrap())
 		);
 		assert!(repo.worktree_prune().is_ok());
 		let _ = fs::remove_dir_all(linked);
