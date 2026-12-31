@@ -1528,7 +1528,11 @@ fn the_descriptor_of_a_pooled_open_is_its_own() {
 }
 
 /// `sort`'s spill files: a pooled file removed through the view closes at
-/// once, so its space is freed while the command still runs.
+/// once, so its space is freed while the command still runs. The count goes
+/// by device and inode ([`descriptors_on`]), and a file's inode number goes
+/// to the next file made once the file is freed: a second name, made before
+/// the removal, keeps the file, so no other test's new file takes its number
+/// while the count runs.
 #[cfg(unix)]
 #[test]
 fn a_pooled_file_removed_through_the_view_closes_at_once() {
@@ -1543,33 +1547,60 @@ fn a_pooled_file_removed_through_the_view_closes_at_once() {
 	(&spill).write_all(b"chunk").unwrap();
 	spill.close().unwrap();
 	let meta = std::fs::metadata(&path).unwrap();
-	// The process's descriptors open on the file.
-	let descriptors = || {
-		let fds: Vec<i32> = std::fs::read_dir("/dev/fd")
-			.unwrap()
-			.flatten()
-			.filter_map(|entry| entry.file_name().to_str()?.parse().ok())
-			.collect();
-		fds.into_iter()
-			.filter(|&fd| {
-				let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-				// SAFETY: `stat` is valid for writes of one `struct stat`; a
-				// descriptor closed since the listing just fails.
-				if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
-					return false;
-				}
-				// SAFETY: a successful `fstat` filled the whole struct.
-				let stat = unsafe { stat.assume_init() };
-				#[allow(clippy::unnecessary_cast, reason = "`dev_t` is `i32` on macOS")]
-				let dev = stat.st_dev as u64;
-				(dev, stat.st_ino) == (meta.dev(), meta.ino())
-			})
-			.count()
-	};
-	assert_eq!(descriptors(), 1, "the pool holds the closed file");
+	let id = (meta.dev(), meta.ino());
+	std::fs::hard_link(&path, dir.0.join("kept")).unwrap();
+	assert_eq!(descriptors_on(id), 1, "the pool holds the closed file");
 
 	fs.remove_file(&path).unwrap();
-	assert_eq!(descriptors(), 0);
+	assert_eq!(descriptors_on(id), 0);
+}
+
+/// The descriptors of this process open on the file whose (device, inode) is
+/// `id`: a listing of `/dev/fd`, and an `fstat` of each descriptor in it.
+/// That `fstat` holds a reference to the descriptor's file while it runs, so
+/// an end of a FIFO another test closes meanwhile is released only once the
+/// `fstat` returns, and a write to that FIFO just after the close can still
+/// find a reader: the scan holds [`SPAWNS`] for writing. It takes it only
+/// when no one holds it, and never waits in the lock's queue: a writer that
+/// waits there holds back every later reader, and a FIFO helper's look for
+/// its drop's end (`fifo::tests`, a reader) held back a second is left by
+/// that drop. Where the lock is held with no break for a minute, it panics
+/// with UNKNOWN and the time it waited: nothing was counted.
+#[cfg(unix)]
+fn descriptors_on(id: (u64, u64)) -> usize {
+	const BOUND: Duration = Duration::from_secs(60);
+	let asked = std::time::Instant::now();
+	let _scanning = loop {
+		if let Some(held) = SPAWNS.try_write() {
+			break held;
+		}
+		let waited = asked.elapsed();
+		assert!(
+			waited < BOUND,
+			"UNKNOWN: SPAWNS was held with no break for {waited:?}; no descriptor was counted"
+		);
+		std::thread::sleep(Duration::from_millis(1));
+	};
+	let fds: Vec<i32> = std::fs::read_dir("/dev/fd")
+		.unwrap()
+		.flatten()
+		.filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+		.collect();
+	fds.into_iter()
+		.filter(|&fd| {
+			let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+			// SAFETY: `stat` is valid for writes of one `struct stat`; a
+			// descriptor closed since the listing just fails.
+			if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
+				return false;
+			}
+			// SAFETY: a successful `fstat` filled the whole struct.
+			let stat = unsafe { stat.assume_init() };
+			#[allow(clippy::unnecessary_cast, reason = "`dev_t` is `i32` on macOS")]
+			let dev = stat.st_dev as u64;
+			(dev, stat.st_ino) == id
+		})
+		.count()
 }
 
 #[test]
@@ -2151,18 +2182,21 @@ fn change_collector_reports_each_flush_once() {
 
 /// Held for writing while a test of this binary spawns a process
 /// (`dir_handle::alone`) or forks one (the FIFO release's fork test, a FIFO
-/// open's child: [`child_spawn_guard`]), and for reading while a test looks for
-/// ends of its FIFOs, or holds an end whose copy would change what such a look
-/// or a wait of the test sees: the new process holds a copy of every descriptor
-/// of this one from its fork until its `exec` has closed them (every descriptor
-/// here is close-on-exec), or until it exits when it runs no `exec`, ends this
-/// process has closed since included, so a look meanwhile could see an end this
-/// process no longer holds. `Command::spawn` can return before that close (a
-/// vfork-ed parent goes on once the child's `exec` has replaced its memory), so
-/// the spawner holds this until the child's first output, which the new program
-/// writes; a forked child that runs no `exec` is waited for while this is held.
-/// A test that holds it for writing looks at its own FIFO without taking it
-/// again.
+/// open's child: [`child_spawn_guard`]), or scans this process's descriptors
+/// ([`descriptors_on`]), and for reading while a test looks for ends of its
+/// FIFOs, or holds an end whose copy would change what such a look or a wait
+/// of the test sees: the new process holds a copy of every descriptor of this
+/// one from its fork until its `exec` has closed them (every descriptor here
+/// is close-on-exec), or until it exits when it runs no `exec`, ends this
+/// process has closed since included, so a look meanwhile could see an end
+/// this process no longer holds; and a scan's `fstat` of a descriptor holds a
+/// reference to its file while it runs, so an end closed meanwhile is
+/// released only once that `fstat` returns. `Command::spawn` can return
+/// before the child's close (a vfork-ed parent goes on once the child's
+/// `exec` has replaced its memory), so the spawner holds this until the
+/// child's first output, which the new program writes; a forked child that
+/// runs no `exec` is waited for while this is held. A test that holds it for
+/// writing looks at its own FIFO without taking it again.
 #[cfg(unix)]
 pub(crate) static SPAWNS: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
 
@@ -2888,7 +2922,7 @@ fn open_native_at_pools_and_reopens_by_retained_parent_authority() {
 fn open_native_at_fifo_waits_observes_cancel_and_runs_before_fifo() {
 	use std::{
 		ffi::CString,
-		os::{fd::OwnedFd, unix::fs::OpenOptionsExt},
+		os::fd::OwnedFd,
 		sync::atomic::{AtomicUsize, Ordering},
 	};
 
@@ -2939,22 +2973,20 @@ fn open_native_at_fifo_waits_observes_cancel_and_runs_before_fifo() {
 	assert!(is_cancelled(&err), "{err}");
 	assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
 	assert_eq!(hooks.load(Ordering::Relaxed), 2);
-	let late_writer = std::fs::OpenOptions::new()
-		.write(true)
-		.custom_flags(libc::O_NONBLOCK)
-		.open(&fifo)
-		.unwrap_err();
-	assert_eq!(late_writer.raw_os_error(), Some(libc::ENXIO), "a reader was left open");
+	// Under [`SPAWNS`] ([`fifo_has_reader`]): another test's spawn that
+	// copied the first open's reader holds it until its `exec`.
+	assert!(!fifo_has_reader(&fifo), "a reader was left open");
 	assert_eq!(Arc::strong_count(&parent_fd), 1);
 }
 
 /// Ordinary and nonblocking opens do not retire a traversal's cursors. A
 /// failing FIFO hook is returned before any helper can take a connection.
+/// The check for a reader holds [`SPAWNS`] ([`fifo_has_reader`]): another
+/// test's spawn that copied the nonblocking reader while it was open, or a
+/// scan whose `fstat` held it at its close, has let go of it by then.
 #[cfg(unix)]
 #[tokio::test]
 async fn fifo_path_hook_only_precedes_a_cancellable_wait() {
-	use std::os::unix::fs::OpenOptionsExt as _;
-
 	let dir = TempDir::new("fifo-path-hook");
 	let path = dir.0.join("file");
 	let fifo = dir.0.join("fifo");
@@ -2989,15 +3021,7 @@ async fn fifo_path_hook_only_precedes_a_cancellable_wait() {
 		.unwrap_err();
 	assert_eq!(error.raw_os_error(), Some(libc::EIO));
 	assert_eq!(hooks.load(Ordering::Relaxed), 1);
-	let late_writer = std::fs::OpenOptions::new()
-		.write(true)
-		.custom_flags(libc::O_NONBLOCK)
-		.open(&fifo);
-	assert_eq!(
-		late_writer.unwrap_err().raw_os_error(),
-		Some(libc::ENXIO),
-		"the failed hook started no reader"
-	);
+	assert!(!fifo_has_reader(&fifo), "the failed hook started no reader");
 }
 /// A read-only FIFO open through a cancellable view goes through
 /// `FifoOpen::start_reading`: under gVisor bytes another reader left, with
