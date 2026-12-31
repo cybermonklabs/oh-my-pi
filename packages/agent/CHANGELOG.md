@@ -14,6 +14,7 @@
 - Added `BeforeToolCallResult.deadlineMs` and `ToolCallContext.holdDeadline` for per-call execution deadlines that pause during approval. Expired calls abort, return one error, discard late output and context, and let the loop continue even when the tool ignores its signal. Hosts dispatching outside the loop can use the exported `ToolCallDeadline`.
 - `AgentContinueOptions.onNoTurn` hears that `Agent.continue()` ended without starting a turn: a `queuedOnly` drain found nothing to deliver (a dequeue hook can take the queue back as the drain starts), an `accept` wake found no batch it accepts, or an abort came first.
 - `Agent.setSystemPromptReplacedAt(reader)` gives the time of a deliberate system prompt replacement to every model call, as `AgentContext.systemPromptReplacedAt` and `Context.systemPromptReplacedAt`. Side requests and remote compaction carry it too.
+- `retireRemoteCompaction(preserveData, model)` marks a stored OpenAI compaction as one that `model` reads no more, and `canReplayRemoteCompaction` and `remotePreserveReusable` honour the mark: the context is built on the history behind it, as for a model of another provider.
 
 ### Fixed
 

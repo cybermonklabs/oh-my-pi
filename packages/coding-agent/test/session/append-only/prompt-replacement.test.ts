@@ -4,12 +4,12 @@
  * request that sends the fold carries the visible conversation without the old chain's reasoning. The same bytes
  * change nothing.
  */
-import { expect, it } from "bun:test";
+import { expect, it, vi } from "bun:test";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { cfgPersonality } from "@oh-my-pi/pi-coding-agent/session/settings";
-import { textOf } from "../../helpers/anthropic-gateway";
+import { heldOpen, textOf } from "../../helpers/anthropic-gateway";
 import { responsesTextAnswer } from "../../helpers/openai-gateway";
 import {
 	APPEND_ONLY_TARGETS,
@@ -390,6 +390,208 @@ inventory(
 	},
 	APPEND_ONLY_TARGETS,
 );
+
+/** Remote compaction by the V1 endpoint, whose scripted answer is one opaque item, `fixture-compaction`. */
+const REMOTE_COMPACTION = {
+	...defaultSettings,
+	"compaction.keepRecentTokens": 1,
+	"compaction.methodOrder": ["remote"],
+	"compaction.remoteStreamingV2Enabled": false,
+};
+
+// The opaque item holds what the model reasoned under the old prompt, so the model reads the history behind it instead,
+// in the replacing process and after a restart, until a compaction under the new prompt.
+inventory(
+	"prompt-replacement after a remote compaction",
+	() => {
+		let passage = PASSAGE;
+		const options = () => ({
+			extensions: [promptHook(() => ({ passage, optIn: true }))],
+			settings: Settings.isolated(REMOTE_COMPACTION),
+		});
+		return {
+			customPrefix: true,
+			options: options(),
+			reply,
+			async drive({ session }) {
+				await session.prompt("First turn.");
+				await session.prompt("Second turn.");
+				await session.compact();
+				await session.prompt("Under the compaction.");
+				passage = OTHER_PASSAGE;
+				await session.prompt("Replacing.");
+			},
+			restarts: [
+				{
+					options: async () => options(),
+					async drive({ session }) {
+						await session.prompt("After a restart.");
+						await session.compact();
+						await session.prompt("Under the next compaction.");
+					},
+				},
+			],
+			assert(requests) {
+				const opaque = (request: WireRequest) => JSON.stringify(request.input).includes("fixture-compaction");
+				const [first, , compacted, replacing, restarted, last] = logical(requests);
+				expect(opaque(compacted!), "the control turn read the opaque item").toBe(true);
+				expect(leadingDeveloperTexts(replacing!)).toEqual([
+					...leadingDeveloperTexts(first!).slice(0, -1),
+					OTHER_PASSAGE,
+				]);
+				expect(opaque(replacing!), "the opaque item went out under the new prompt").toBe(false);
+				for (const turn of ["First turn.", "seen 1", "Second turn.", "seen 2", "Under the compaction.", "seen 4"]) {
+					expect(textOf(replacing!.input), "the history behind the opaque item").toContain(turn);
+				}
+				expect(JSON.stringify(replacing!.input)).not.toContain("opaque-fixture-");
+				expectPrefix(replacing!, restarted!);
+				const next = requests.findLast(request => request.compact)!;
+				expect(opaque(next.body), "the next compaction was built on the opaque item").toBe(false);
+				expect(textOf(next.body.input)).toContain("First turn.");
+				expect(opaque(last!), "the compaction under the new prompt is read again").toBe(true);
+			},
+		};
+	},
+	APPEND_ONLY_TARGETS,
+);
+
+// The history behind the opaque item is over the window: a summary of it goes ahead of the replacing request, not the
+// opaque compaction that a speculation made ready under the old prompt.
+inventory(
+	"prompt-replacement after a remote compaction whose history no longer fits",
+	() => {
+		let passage = PASSAGE;
+		const long = (name: string) => `${name} ${"alpha beta gamma delta ".repeat(8_000)}`;
+		return {
+			customPrefix: true,
+			modelsYml: models => models.replaceAll("contextWindow: 922000", "contextWindow: 120000"),
+			options: {
+				extensions: [promptHook(() => ({ passage, optIn: true }))],
+				settings: Settings.isolated({ ...REMOTE_COMPACTION, "compaction.enabled": true }),
+			},
+			reply,
+			async drive({ session }) {
+				await session.prompt(long("First turn."));
+				await session.prompt(long("Second turn."));
+				await session.compact();
+				await session.prompt(long("Under the compaction."));
+				await session.prompt(long("Still under the compaction."));
+				passage = OTHER_PASSAGE;
+				await session.prompt("Replacing.");
+			},
+			assert(requests, { session }) {
+				const [control, replacing] = ["Still under the compaction.", "Replacing."].map(
+					prompt => requests.find(({ body }) => textOf(body.input?.at(-1)).includes(prompt))!.logical,
+				);
+				expect(JSON.stringify(control!.input), "the control turn").toContain("fixture-compaction");
+				expect(leadingDeveloperTexts(replacing!).at(-1)).toBe(OTHER_PASSAGE);
+				const input = JSON.stringify(replacing!.input);
+				expect(input).not.toContain("fixture-compaction");
+				expect(input.length, "the whole history went out").toBeLessThan(400_000);
+				expect(session.sessionManager.getLatestCompaction()?.method).toBe("soft");
+			},
+		};
+	},
+	APPEND_ONLY_TARGETS,
+);
+
+// Input that joins a running turn replaces the prompt too. Over an opaque compaction it is told the change instead: the
+// running loop cannot get the history behind the item back, and the next run does.
+for (const native of [false, true]) {
+	inventory(
+		`prompt-replacement by input that joins a run${native ? " over a remote compaction" : ""}`,
+		() => {
+			let passage = PASSAGE;
+			const held = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			return {
+				customPrefix: true,
+				options: {
+					extensions: [promptHook(() => ({ passage, optIn: true }))],
+					settings: Settings.isolated(REMOTE_COMPACTION),
+				},
+				async reply(request, turn, messages) {
+					const response = (await reply(request, turn, messages))!;
+					if (!textOf(request.input?.at(-1)).includes("Long turn.")) return response;
+					held.resolve();
+					return heldOpen(response, release.promise);
+				},
+				async drive({ session }) {
+					await session.prompt("First turn.");
+					if (native) await session.compact();
+					const run = session.prompt("Long turn.");
+					await held.promise;
+					passage = OTHER_PASSAGE;
+					await session.followUp("Joining the run.");
+					release.resolve();
+					await run;
+					await session.waitForIdle();
+					await session.prompt("Next run.");
+				},
+				assert(requests, { session }) {
+					const [running, joined, next] = requests.slice(-3) as [
+						RecordedRequest,
+						RecordedRequest,
+						RecordedRequest,
+					];
+					const turns = requests.filter(({ compact }) => !compact).length;
+					expect(leadingDeveloperTexts(running.logical).at(-1)).toBe(PASSAGE);
+					expect(leadingDeveloperTexts(next.logical).at(-1)).toBe(OTHER_PASSAGE);
+					expect(JSON.stringify(next.logical.input)).not.toContain("fixture-compaction");
+					expect(committedHeads(session)).toHaveLength(2 + Number(native));
+					if (native) {
+						expect(leadingDeveloperTexts(joined.logical).at(-1)).toBe(PASSAGE);
+						const told = wireNotices(running.logical, joined.logical);
+						expect(told).toHaveLength(1);
+						expect(textOf(told)).toContain(OTHER_PASSAGE);
+						expect(next.body.previous_response_id).toBeUndefined();
+						expect(JSON.stringify(next.body.input)).not.toContain("opaque-fixture-");
+						expect(laterDeveloperItems(next.body)).toEqual([]);
+						expect(textOf(next.body.input)).toContain("First turn.");
+					} else {
+						expectFold(joined, turns - 2);
+						expectPrefix(joined.logical, next.logical);
+					}
+				},
+			};
+		},
+		APPEND_ONLY_TARGETS,
+	);
+}
+
+// A clock set back between two machines stamps a notice no later than the messages the replacement left behind.
+for (const target of FULL_REQUEST_TARGETS) {
+	it(
+		`prompt-replacement tells a later change also after the clock went back / ${target.name}`,
+		async () => {
+			let turn: TurnPrompt | undefined = { optIn: true };
+			await withSwitchingSession(
+				target,
+				{},
+				reply,
+				async ({ session }, { requests }) => {
+					await session.prompt("First turn.");
+					turn = { passage: PASSAGE, optIn: true };
+					await session.prompt("Replacing.");
+					const realNow = Date.now.bind(Date);
+					const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() - 60 * 60_000);
+					try {
+						turn = undefined;
+						await session.prompt("After the clock went back.");
+						await session.prompt("One more turn.");
+					} finally {
+						clock.mockRestore();
+					}
+					const [, second, third, fourth] = requests.map(({ body }) => body);
+					expectPromptChange(second!, third!, "removed");
+					expect(wireNotices(third!, fourth!)).toEqual([]);
+				},
+				{ extensions: [promptHook(() => turn)] },
+			);
+		},
+		ROW_TIMEOUT_MS,
+	);
+}
 
 // A resumed head holds its secrets masked, and the hook's text holds the live value: that difference replaces nothing.
 inventory(

@@ -260,7 +260,10 @@ describe("remote compaction carries the live context's prompt replacement time",
 			});
 
 			const sent = JSON.stringify(requests[0]!.body);
-			expect(sent.match(/told at \d+/g), protocol).toEqual(told);
+			expect(
+				Array.from(sent.matchAll(/told at \d+/g), ([text]) => text),
+				protocol,
+			).toEqual([...told]);
 		}
 	});
 

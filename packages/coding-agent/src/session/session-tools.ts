@@ -1379,15 +1379,16 @@ export class SessionTools {
 	 * Folds the head of a model that reads its input append-only for `prompt`, with which a `before_agent_start` hook
 	 * asked to replace the leading prompt: the exception from the rule that a sent prompt is kept. Folds nothing where
 	 * the head has sent nothing yet, or sent this prompt. The fold takes a held change of the base with it, over which
-	 * the hooks then have to build their prompt again.
+	 * the hooks then have to build their prompt again. Resolves to whether it folded.
 	 */
-	foldReplacedPrompt(prompt: readonly string[]): Promise<void> {
+	foldReplacedPrompt(prompt: readonly string[]): Promise<boolean> {
 		return this.runToolRegistryMutation(async () => {
 			const model = this.#host.model();
 			const head = this.#currentHead();
-			if (!model || !isAppendOnlyModel(model) || !head?.sent || head.modelKey !== wireModelKey(model)) return;
+			if (!model || !isAppendOnlyModel(model) || !head?.sent || head.modelKey !== wireModelKey(model)) return false;
 			// A record from before heads recorded what they sent says only what the head was built from.
-			if (this.#sameStoredPrompt(this.#sentPrompts.get(head.modelKey)?.prompt ?? head.systemPrompt, prompt)) return;
+			const sent = this.#sentPrompts.get(head.modelKey)?.prompt ?? head.systemPrompt;
+			if (this.#sameStoredPrompt(sent, prompt)) return false;
 			const { messages } = this.#host.agent.state;
 			const replacedAt = messages.reduce((last, { timestamp }) => Math.max(last, timestamp), head.replacedAt ?? 0);
 			// As unsent, the head is free to fold, and the fold's first full request records its own leading run.
@@ -1396,6 +1397,7 @@ export class SessionTools {
 			this.#promptChangeNotice = undefined;
 			this.#takenPromptChangeNotice = undefined;
 			await this.proposeHeadRefresh();
+			return true;
 		});
 	}
 
@@ -3632,8 +3634,13 @@ export class SessionTools {
 		if (!prepared || prepared.modelKey !== head?.modelKey || prepared.headHash !== head.promptHash) return undefined;
 		// Held drift the next model call folds is told by that fold.
 		if (this.#headDrift && this.#headFoldAllowed(false)) return undefined;
-		if (prepared.notice) this.#takenPromptChangeNotice = { notice: prepared.notice, onItsWay };
-		return prepared.notice;
+		const { notice } = prepared;
+		if (notice) {
+			// The clock can have gone back since the fold; the requests leave out a notice from before it.
+			if (head.replacedAt !== undefined) notice.timestamp = Math.max(notice.timestamp, head.replacedAt + 1);
+			this.#takenPromptChangeNotice = { notice, onItsWay };
+		}
+		return notice;
 	}
 
 	/**

@@ -89,6 +89,7 @@ import {
 	degradeUnresolvedBlobHistoryItems,
 	getPreservedOpenAiRemoteCompactionData,
 	isOpenAiRemoteCompactionApi,
+	OPENAI_REMOTE_COMPACTION_PRESERVE_KEY,
 	requestOpenAiRemoteCompaction,
 	requestRemoteCompaction,
 	shouldUseOpenAiRemoteCompaction,
@@ -1581,14 +1582,37 @@ export interface CompactionPreparation {
 /**
  * Whether the active model's normal encoder can consume stored native history.
  * Creating future compactions is a separate policy: disabling it does not disable
- * Responses-family replay. Local summaries have no provider restriction.
+ * Responses-family replay. Local summaries have no provider restriction. A history
+ * {@link retireRemoteCompaction} retired for the model is not read either.
  */
 export function canReplayRemoteCompaction(
 	preserveData: Record<string, unknown> | undefined,
 	activeModel: Model,
 ): boolean {
 	const remote = getCompactionV2PreserveData(preserveData) ?? getPreservedOpenAiRemoteCompactionData(preserveData);
-	return !remote || (remote.provider === activeModel.provider && isOpenAiRemoteCompactionApi(activeModel.api));
+	return (
+		!remote ||
+		(remote.provider === activeModel.provider &&
+			isOpenAiRemoteCompactionApi(activeModel.api) &&
+			!retiredReaders(preserveData).includes(activeModel.id))
+	);
+}
+
+/** Ids of the provider's models that read a stored native history no more. */
+function retiredReaders(preserveData: Record<string, unknown> | undefined): unknown[] {
+	const remote = preserveData?.[OPENAI_REMOTE_COMPACTION_PRESERVE_KEY];
+	return isRecord(remote) && Array.isArray(remote.retiredFor) ? remote.retiredFor : [];
+}
+
+/**
+ * `preserveData` with its native history retired for `model`, whose system prompt was replaced since: the opaque item
+ * holds what the model reasoned under the old one. The model then reads the history behind the compaction, as a model
+ * of another provider does. The mark is on the native history, so a later compaction does not inherit it.
+ */
+export function retireRemoteCompaction(preserveData: Record<string, unknown>, model: Model): Record<string, unknown> {
+	const remote = preserveData[OPENAI_REMOTE_COMPACTION_PRESERVE_KEY];
+	const retiredFor = [...retiredReaders(preserveData), model.id];
+	return { ...preserveData, [OPENAI_REMOTE_COMPACTION_PRESERVE_KEY]: { ...(remote as object), retiredFor } };
 }
 
 /**
@@ -1620,11 +1644,9 @@ export function remotePreserveReusable(
 	settings: CompactionSettings,
 ): boolean {
 	const remote = getCompactionV2PreserveData(preserveData) ?? getPreservedOpenAiRemoteCompactionData(preserveData);
-	if (!remote) return true;
 	return (
-		remote.provider === activeModel.provider &&
-		isOpenAiRemoteCompactionApi(activeModel.api) &&
-		shouldUseProviderNativeCompaction(activeModel, settings)
+		!remote ||
+		(canReplayRemoteCompaction(preserveData, activeModel) && shouldUseProviderNativeCompaction(activeModel, settings))
 	);
 }
 
