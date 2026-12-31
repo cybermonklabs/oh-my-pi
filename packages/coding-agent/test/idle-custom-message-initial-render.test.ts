@@ -87,13 +87,11 @@ function createInteractiveTranscript(history: Message[] = []) {
 	ctx.renderInitialMessages = helpers.renderInitialMessages.bind(helpers);
 	const controller = new EventController(ctx);
 	ctx.eventController = controller;
-	const unfollow = created.subscribe(event => controller.handleEvent(event));
+	created.subscribe(event => controller.dispatchSessionEvent(event));
 	ctx.present(() => jsx("text", { spans: [{ t: "WELCOME_BANNER" }] }));
 	return {
 		ctx,
 		created,
-		/** Stops the view from drawing the session's events, as while it shows another agent. */
-		unfollow,
 		[Symbol.asyncDispose]: () => created.dispose(),
 		sendIdleDisplay: (body: string) =>
 			created.sendCustomMessage(
@@ -141,6 +139,7 @@ type SendOptions = Parameters<ExtensionActions["sendMessage"]>[1];
 async function extensionTranscript(history: Message[]) {
 	const h = createInteractiveTranscript(history);
 	const { ctx, created } = h;
+	const controller = ctx.eventController;
 	let actions: ExtensionActions | undefined;
 	const fakeRunner = {
 		initialize: (a: ExtensionActions) => {
@@ -172,10 +171,15 @@ async function extensionTranscript(history: Message[]) {
 		...h,
 		rebuild,
 		/** Sends `content` from the extension; resolves once the controller has shown it. */
-		send: async (content: string, options: SendOptions, display = true): Promise<void> => {
-			actions!.sendMessage({ customType: "example.notice", content, display, attribution: "agent" }, options);
+		send: async (content: string, options: SendOptions, display = true, tag?: string): Promise<void> => {
+			actions!.sendMessage({ customType: "example.notice", content, display, attribution: "agent", tag }, options);
 			// The controller registered its paint continuation before this await.
 			await send.mock.results.at(-1)?.value;
+		},
+		/** Resolves once the turns that the sends started ended and the view drew every queued event. */
+		settled: async (): Promise<void> => {
+			await created.waitForIdle();
+			await controller.runSerialized(async () => {});
 		},
 		/** The first line of the drawn transcript that holds each text. */
 		linesOf: (...texts: string[]): number[] => {
@@ -208,6 +212,7 @@ it.each([true, false])("keeps existing transcript blocks when an extension sends
 	expect(before.some(block => ctx.transcriptEntry(block)?.kind === "tool")).toBe(true);
 
 	await h.send(IDLE_NOTICE, { deliverAs: "nextTurn", triggerTurn: false }, display);
+	await h.settled();
 
 	const after = ctx.shell.transcript.blocks();
 	expect(h.rebuild).not.toHaveBeenCalled();
@@ -244,45 +249,86 @@ describe("an extension's message that the session announces", () => {
 		expect(lines).toEqual(lines.toSorted((a, b) => a - b));
 	});
 
-	it.each([
-		["starts no turn", false],
-		["starts a turn", true],
-	])("is drawn by a rebuild when the view missed its event and it %s", async (_case, triggerTurn) => {
+	it("is drawn once, with no rebuild, when the turn it starts replaces the history", async () => {
 		await using h = await extensionTranscript(finishedTurn());
-		h.unfollow();
+		const { created } = h;
+		const before = created.messages;
+		created.subscribe(event => {
+			// As a prune after the turn does.
+			if (event.type !== "agent_end") return;
+			created.replaceMessagesFromSessionContext(created.buildDisplaySessionContext().messages);
+		});
 
-		await h.send(IDLE_NOTICE, { triggerTurn });
+		await h.send(IDLE_NOTICE, { triggerTurn: true });
 
-		expect(h.rebuild).toHaveBeenCalledTimes(1);
+		expect(created.messages).not.toBe(before);
+		expect(h.rebuild).not.toHaveBeenCalled();
 		expect(h.copiesOf(IDLE_NOTICE)).toBe(1);
-		const [reply, notice] = h.linesOf("FINAL_REPLY", IDLE_NOTICE);
-		expect(reply).toBeLessThan(notice!);
+		expect(h.copiesOf(CARD_REPLY)).toBe(1);
 	});
 
-	it("leaves a silent send beside it on screen too", async () => {
+	it.each([
+		["start no turn", 28, { deliverAs: "steer", triggerTurn: false }],
+		["wait for the next turn", 28, { deliverAs: "nextTurn", triggerTurn: false }],
+		["ask for a turn, which the first of them starts", 50, { deliverAs: "aside", triggerTurn: true }],
+	] as const)(
+		"is drawn once, in order and with no rebuild, among others of one tick that %s",
+		async (_case, count, options) => {
+			await using h = await extensionTranscript(finishedTurn());
+			const texts = Array.from({ length: count }, (_, i) => `NOTICE_${i}_END`);
+			const now = vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
+			try {
+				await Promise.all(texts.map(text => h.send(text, options)));
+			} finally {
+				now.mockRestore();
+			}
+			await h.settled();
+
+			expect(h.rebuild).not.toHaveBeenCalled();
+			for (const text of texts) expect(h.copiesOf(text)).toBe(1);
+			const lines = h.linesOf("FINAL_REPLY", ...texts);
+			expect(lines).toEqual(lines.toSorted((a, b) => a - b));
+		},
+	);
+
+	it.each([
+		["silent", { deliverAs: "nextTurn", triggerTurn: false }],
+		["announced", { triggerTurn: false }],
+	] as const)("is drawn once after a withdrawn send when it is %s", async (_case, options) => {
 		await using h = await extensionTranscript(finishedTurn());
 
-		await Promise.all([
-			h.send("SILENT_NOTICE", { deliverAs: "nextTurn", triggerTurn: false }),
-			h.send("ANNOUNCED_NOTICE", { triggerTurn: false }),
-		]);
+		const withdrawn = h.send("WITHDRAWN_NOTICE", { deliverAs: "nextTurn", triggerTurn: false }, true, "taken-back");
+		const kept = h.send("KEPT_NOTICE", options);
+		h.created.withdrawQueued(["taken-back"]);
+		await Promise.all([withdrawn, kept]);
+		await h.settled();
 
-		expect(h.copiesOf("SILENT_NOTICE")).toBe(1);
-		expect(h.copiesOf("ANNOUNCED_NOTICE")).toBe(1);
+		expect(h.copiesOf("WITHDRAWN_NOTICE")).toBe(0);
+		expect(h.copiesOf("KEPT_NOTICE")).toBe(1);
 	});
 
-	it("leaves a silent send of the same millisecond on screen too", async () => {
+	it.each([
+		["after the newest one stored, however far that is ahead of the clock", 60_000],
+		["of its own when the newest one stored has a damaged time", Number.NaN],
+	])("gets a time %s", async (_case, ahead) => {
 		await using h = await extensionTranscript(finishedTurn());
-		const now = vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
-		try {
-			await h.send("ANNOUNCED_NOTICE", { triggerTurn: false });
-			await h.send("SILENT_NOTICE", { deliverAs: "nextTurn", triggerTurn: false });
-		} finally {
-			now.mockRestore();
-		}
+		const stored = Date.now() + ahead;
+		h.created.agent.appendMessage({
+			role: "custom",
+			customType: "example.notice",
+			content: "STORED_BY_AN_EARLIER_PROCESS",
+			display: true,
+			timestamp: stored,
+		});
 
-		expect(h.copiesOf("ANNOUNCED_NOTICE")).toBe(1);
-		expect(h.copiesOf("SILENT_NOTICE")).toBe(1);
+		await h.send(IDLE_NOTICE, { triggerTurn: false });
+		await h.settled();
+
+		expect(h.copiesOf(IDLE_NOTICE)).toBe(1);
+		const sent = h.created.messages.at(-1)!;
+		expect(sent).toMatchObject({ content: IDLE_NOTICE });
+		if (Number.isFinite(stored)) expect(sent.timestamp).toBe(stored + 1);
+		else expect(Number.isFinite(sent.timestamp)).toBe(true);
 	});
 
 	it.each([0, 1, 2, 3, 4, 5])(
