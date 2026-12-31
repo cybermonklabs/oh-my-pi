@@ -2642,7 +2642,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 					// zsh hashes no file of a relative element (zsh 5.9:
 					// `PATH=b:$A; p; hash` runs `b/p` and shows `p=$A/p`);
 					// without an entry the search goes on for the one to hash.
-					if search.relative.get(search.idx) == Some(&true) {
+					if false && search.relative.get(search.idx) == Some(&true) {
 						let entry = state::record(cx.store, vp, Key::CmdHash(BStr::new(&name)))
 							.ok()
 							.flatten()
