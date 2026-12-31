@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- `Agent.replaceMessages` drops the tokenizer's estimates of the messages the new history leaves out (`Tokenizer.forget`), so a compaction's summarized messages no longer keep their counts for the session's life.
 - A handoff on an Anthropic Messages model sends no `tool_choice`, as the turns before it do, so it reads their prompt cache instead of writing the whole conversation to it again. It sends `tool_choice: none` only when the request declares a tool the provider runs itself. A reply that ends on a tool call is asked again once with `tool_choice: none` (not on the conversation's own provider session), and the handoff prompt says that tools are not available.
 - `compact()` ends with a `NativeCompactionError` when OpenAI refuses the history with `cyber_policy`. Before, it sent the same history over the other protocol, to `remoteEndpoint` or to a local summary.
 - A run that starts while the process is paused chooses its route after the pause, and a request that a later pause held no longer counts as `routeChosen`, so the model-call guards are asked about it.

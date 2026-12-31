@@ -64,6 +64,7 @@ import type { SettingsGatedToolDelta, SkillVisibilitySnapshot, SystemPromptRebui
 import type { ModelInstruction } from "./model-instructions";
 import type { AdvisorToolFactory } from "./session-advisors";
 import type { CostGateApi } from "./cost-gate";
+import type { DateCwdReminderInjector } from "./date-cwd-reminder";
 import type { SessionManager } from "./session-manager";
 
 /** Maximum time the interactive shutdown path waits for memory-backend writes (Mnemopi consolidation, Hindsight's last retain). */
@@ -346,6 +347,11 @@ export interface AgentSessionConfig {
 	 * it when the context changes; side-channel requests never arm it.
 	 */
 	cacheWarmer?: CacheWarmer;
+	/**
+	 * The date/cwd reminder injector the main loop's provider-context transform applies. A compaction tells it
+	 * which turns the history still holds, so it keeps nothing for the turns the compaction cut.
+	 */
+	dateCwdReminder?: DateCwdReminderInjector;
 	/** Returns the current enabled eval prelude definitions. */
 	getEvalPreludes?: () => readonly EvalPreludeDefinition[];
 	/** Tool bridge context used by user-initiated Python cells to project enabled eval preludes. */

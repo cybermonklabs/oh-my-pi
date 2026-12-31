@@ -538,7 +538,7 @@ import {
 import { computeSessionContextBreakdownWithSavings } from "./context-usage-runtime";
 import { COST_GATE_NOTICE_SOURCE, type CostCapRefusal, CostGate, type CostGateApi } from "./cost-gate";
 import { recordCredentialPin, seedCredentialPins } from "./credential-pin";
-import { isDateCwdReminderControl } from "./date-cwd-reminder";
+import { type DateCwdReminderInjector, isDateCwdReminderControl } from "./date-cwd-reminder";
 import type { SentImages } from "./sent-images";
 import { EvalRunner, type EvalRunnerHost, type PythonExecuteOptions } from "./eval-runner";
 import {
@@ -582,6 +582,7 @@ import {
 	CHECKPOINT_ACTIVE_REMINDER_TYPE,
 	type CustomMessage,
 	type CustomMessagePayload,
+	convertMessagesForContextView,
 	convertToLlm,
 	dedupeEphemeralReply,
 	demoteInterruptedThinking,
@@ -609,6 +610,7 @@ import {
 	type PythonExecutionMessage,
 	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
 	REWIND_REPORT_MESSAGE_TYPE,
+	replaceLiveMessages,
 	SILENT_ABORT_MARKER,
 	SKILL_PROMPT_MESSAGE_TYPE,
 	sanitizeAssistantForReparentedHistory,
@@ -1888,7 +1890,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#reloadGate: Promise<void> | undefined;
 	/** Marks work the reload itself runs, with its {@link #reloadGate}. */
 	readonly #reloadScope = new AsyncLocalStorage<Promise<void>>();
-	#settledAgentEnd: AgentEndEvent | undefined;
+	/** Run ends already settled, by their `agent_end`: a weak set, so a settled end keeps none of its messages. */
+	readonly #settledAgentEnds = new WeakSet<AgentEndEvent>();
 	/** A run is open: from its first `agent_start` until its `agent_end` (see {@link isRunActive}). */
 	#runActive = false;
 	/** The open run's latest loop end; undefined while that loop is live or still routing. */
@@ -2616,6 +2619,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#inheritedKeyShape: string | undefined;
 	readonly #cacheWarmer: CacheWarmer | undefined;
+	readonly #dateCwdReminder: DateCwdReminderInjector | undefined;
 	/** Transcript the warmer was last armed for: its confirmed entry describes no other transcript. */
 	#promptCacheArmSessionId: string | undefined;
 	/** Each armed main-loop request's dispatch hook, keyed by the context it was armed with. */
@@ -4011,6 +4015,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#extensionRunner = config.extensionRunner;
 		this.#extensionRunner?.bindPendingWork?.(() => this.pendingWork());
 		this.#cacheWarmer = config.cacheWarmer;
+		this.#dateCwdReminder = config.dateCwdReminder;
 		if (config.cacheWarmer) {
 			const warmer = config.cacheWarmer;
 			warmer.onWarmed = (message, extensionOverride, refresh) =>
@@ -4991,6 +4996,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.forceHeadFold().catch(error => {
 					logger.warn("Head fold after compaction failed", { error: String(error) });
 				});
+			},
+			releaseBeforeCut: () => {
+				// The armed refresh holds the last request and the messages it sent, some of them now before the cut;
+				// the next request arms it again.
+				this.#cacheWarmer?.cancel();
+				const messages = this.agent.state.messages;
+				// A run left open after its loop ended (paused while a child or job can still wake it) keeps the
+				// session messages of that end for the extension `agent_end` it sends when it ends: from now on they
+				// read from the cut on, as a compaction in the end's own maintenance leaves them.
+				const end = this.#loopEnd;
+				if (end && end.activeMessages !== messages) replaceLiveMessages(end.activeMessages, messages);
+				// The turns a later request may send, as the provider context names them: an interrupted-thinking note
+				// reaches only a model that reads it, a reminder may be placed on one, and the model may change before
+				// that request, so every turn some model is sent keeps its state.
+				this.#dateCwdReminder?.retainTurns(
+					convertMessagesForContextView(messages, this.agent.state.model, { anyReader: true }).map(
+						({ message }) => message,
+					),
+				);
 			},
 			shakeAnchorSnapshot: (assistant, tokensRemoved) => this.#stats.shakeAnchorSnapshot(assistant, tokensRemoved),
 			getContextBreakdown: options => this.getContextBreakdown(options),
@@ -6967,7 +6991,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const message = toError(error).message;
 			logger.error("agent_end maintenance failed", { error: message });
 			this.emitNotice("warning", `Post-turn maintenance failed: ${message}`, "agent-end");
-			if (this.#settledAgentEnd !== event) this.#endLoop(event, [...this.agent.state.messages], loopEpoch);
+			if (!this.#settledAgentEnds.has(event)) this.#endLoop(event, [...this.agent.state.messages], loopEpoch);
 		} finally {
 			this.#inFlightAgentEndMaintenance.delete(promise);
 			resolve();
@@ -9211,7 +9235,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * on, whichever way its maintenance went: it stopped before a request it would have sent.
 	 */
 	#endLoop(event: AgentEndEvent, activeMessages: AgentMessage[], loopEpoch: number, options?: LoopEndOptions): void {
-		this.#settledAgentEnd = event;
+		this.#settledAgentEnds.add(event);
 		// Maintenance awaits before routing, and a wake, steer or scheduled continuation can
 		// start the next loop meanwhile. Its `agent_start` already told subscribers the run
 		// goes on, so this end folds into the run instead of being announced after it;
