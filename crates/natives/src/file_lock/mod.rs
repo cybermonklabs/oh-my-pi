@@ -7,7 +7,7 @@
 
 use std::{io, path::Path};
 
-use napi::JsString;
+use napi::{JsString, bindgen_prelude::BigInt};
 use napi_derive::napi;
 
 use crate::js;
@@ -37,6 +37,19 @@ fn memory_lock_name(path: &str) -> String {
 	format!("omp-file-lock-{high:016x}{low:016x}")
 }
 
+/// The error a failed claim of `path` reports to JavaScript.
+fn acquire_error(path: &str, error: &io::Error) -> napi::Error {
+	napi::Error::from_reason(format!("Failed to acquire native file lock for {path}: {error}"))
+}
+
+/// The device and inode of the file a lock is on ([`FileLock::locked_file`]),
+/// as `fs.statSync(path, { bigint: true })` reports them.
+#[napi(object, object_from_js = false)]
+pub struct FileLockIdentity {
+	pub dev: BigInt,
+	pub ino: BigInt,
+}
+
 /// Process-owned cross-platform advisory lock.
 ///
 /// `tryAcquire()` is non-blocking; its returned handle reports whether it won
@@ -54,10 +67,19 @@ impl FileLock {
 	/// This is crate-only so native subsystems share the same kernel-backed
 	/// ownership primitive without exposing another JavaScript API.
 	pub(crate) fn try_acquire_path(path: &Path) -> io::Result<Self> {
+		Self::claim_path(path, platform::try_acquire)
+	}
+
+	/// Claim `path` through the platform's `claim`, which creates the path or
+	/// not.
+	fn claim_path(
+		path: &Path,
+		claim: fn(&str) -> io::Result<Option<platform::PlatformFileLock>>,
+	) -> io::Result<Self> {
 		let path = path.to_str().ok_or_else(|| {
 			io::Error::new(io::ErrorKind::InvalidInput, "lock path is not valid UTF-8")
 		})?;
-		let inner = platform::try_acquire(path)?;
+		let inner = claim(path)?;
 		#[cfg(target_os = "linux")]
 		let inner = if inner.is_some() && legacy_abstract::is_bound(path)? {
 			None
@@ -78,12 +100,21 @@ impl FileLock {
 	#[napi(factory)]
 	pub fn try_acquire(path: JsString) -> napi::Result<Self> {
 		let path = js::utf8(path)?;
-		Self::try_acquire_path(Path::new(&*path)).map_err(|error| {
-			napi::Error::from_reason(format!(
-				"Failed to acquire native file lock for {}: {error}",
-				&*path
-			))
-		})
+		Self::try_acquire_path(Path::new(&*path)).map_err(|error| acquire_error(&path, &error))
+	}
+
+	/// Try to acquire `path` without blocking, only when `path` exists. Unlike
+	/// `tryAcquire()`, it never creates `path`: a missing path fails, and
+	/// nothing is left behind. On Unix the lock is taken on the file it opened,
+	/// so it can lock a file in a directory where no new file can be created,
+	/// and a missing path fails with "No such file or directory". On Windows
+	/// the lock is the named mutex of `tryAcquire()`: the call checks first
+	/// that `path` exists, and holds no file, which can go after that check.
+	#[napi(factory)]
+	pub fn try_acquire_existing(path: JsString) -> napi::Result<Self> {
+		let path = js::utf8(path)?;
+		Self::claim_path(Path::new(&*path), platform::try_acquire_existing)
+			.map_err(|error| acquire_error(&path, &error))
 	}
 
 	/// Whether any handle, in any process including this one, holds `path`.
@@ -113,6 +144,23 @@ impl FileLock {
 	/// Whether this native handle owns the requested lock.
 	pub(crate) const fn is_acquired(&self) -> bool {
 		self.inner.is_some()
+	}
+
+	/// The device and inode of the file this handle's lock is on, read from
+	/// the descriptor that holds the lock (`fstat(2)`). A path looked up
+	/// before or after the claim can name another file than the one the claim
+	/// opened; this cannot. `null` when the handle holds no lock, and on
+	/// Windows, where the lock is a named mutex and covers no file.
+	#[napi]
+	pub fn locked_file(&self) -> napi::Result<Option<FileLockIdentity>> {
+		let Some(inner) = self.inner.as_ref() else {
+			return Ok(None);
+		};
+		let identity = inner.identity().map_err(|error| {
+			napi::Error::from_reason(format!("Failed to read the locked file: {error}"))
+		})?;
+		Ok(identity
+			.map(|(dev, ino)| FileLockIdentity { dev: BigInt::from(dev), ino: BigInt::from(ino) }))
 	}
 
 	/// Release this handle's ownership without affecting a successor.
@@ -149,7 +197,7 @@ impl Drop for FileLock {
 mod tests {
 	use std::time::{SystemTime, UNIX_EPOCH};
 
-	use super::platform::{is_held, try_acquire};
+	use super::platform::{is_held, try_acquire, try_acquire_existing};
 
 	fn unique_lock_path(label: &str) -> String {
 		let nonce = SystemTime::now()
@@ -175,6 +223,58 @@ mod tests {
 			.expect("reacquire")
 			.expect("probe left the lease free");
 		successor.release().expect("release successor");
+		let _ = std::fs::remove_file(path);
+	}
+
+	#[test]
+	fn an_existing_only_claim_creates_nothing() {
+		let path = unique_lock_path("existing-only");
+		let path = path.as_str();
+		let Err(missing) = try_acquire_existing(path) else {
+			panic!("a missing path is refused");
+		};
+		assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+		assert!(!std::path::Path::new(path).exists());
+
+		std::fs::write(path, b"journal").expect("write the file");
+		let mut lease = try_acquire_existing(path)
+			.expect("acquire")
+			.expect("free lease");
+		assert!(try_acquire(path).expect("contend").is_none());
+		lease.release().expect("release");
+		assert_eq!(std::fs::read(path).expect("read the file"), b"journal");
+		let _ = std::fs::remove_file(path);
+	}
+
+	#[test]
+	fn a_claim_reports_the_file_its_lock_is_on() {
+		let path = unique_lock_path("locked-file");
+		let path = path.as_str();
+		std::fs::write(path, b"journal").expect("write the file");
+		let mut lease = try_acquire_existing(path)
+			.expect("acquire")
+			.expect("free lease");
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::MetadataExt;
+
+			let locked = std::fs::metadata(path).expect("look at the file");
+			let locked = Some((locked.dev(), locked.ino()));
+			assert_eq!(lease.identity().expect("identity"), locked);
+			// Another file takes the name: the lock is still on the file the
+			// claim opened, and so is the identity.
+			let moved = format!("{path}.moved");
+			std::fs::rename(path, &moved).expect("move the locked file away");
+			std::fs::write(path, b"other").expect("write another file");
+			let other = std::fs::metadata(path).expect("look at the other file");
+			assert_ne!(Some((other.dev(), other.ino())), locked);
+			assert_eq!(lease.identity().expect("identity"), locked);
+			let _ = std::fs::remove_file(&moved);
+		}
+		#[cfg(windows)]
+		assert_eq!(lease.identity().expect("identity"), None);
+		lease.release().expect("release");
+		assert_eq!(lease.identity().expect("identity after release"), None);
 		let _ = std::fs::remove_file(path);
 	}
 

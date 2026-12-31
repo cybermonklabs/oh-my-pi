@@ -60,6 +60,14 @@ pub fn try_acquire(path: &str) -> io::Result<Option<PlatformFileLock>> {
 	Ok(Some(PlatformFileLock { handle: Some(handle) }))
 }
 
+/// [`try_acquire`] only for a path that exists. The lease is a named kernel
+/// object, not the file, so the path is checked first: a missing path fails
+/// with `NotFound`.
+pub fn try_acquire_existing(path: &str) -> io::Result<Option<PlatformFileLock>> {
+	std::fs::metadata(path)?;
+	try_acquire(path)
+}
+
 /// The object-manager directory that `Global\` names live in.
 const BASE_NAMED_OBJECTS: &str = r"\BaseNamedObjects";
 /// `DIRECTORY_QUERY` access (wdm.h), defined here to avoid the large
@@ -192,6 +200,16 @@ impl PlatformFileLock {
 	pub fn release(&mut self) -> io::Result<()> {
 		drop(self.handle.take());
 		Ok(())
+	}
+
+	/// A named mutex covers no file.
+	#[allow(
+		clippy::unnecessary_wraps,
+		clippy::unused_self,
+		reason = "uniform cross-platform interface"
+	)]
+	pub const fn identity(&self) -> io::Result<Option<(u64, u64)>> {
+		Ok(None)
 	}
 }
 

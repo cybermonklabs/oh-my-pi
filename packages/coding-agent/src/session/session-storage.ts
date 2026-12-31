@@ -1192,8 +1192,12 @@ export interface SessionStorage {
 	/**
 	 * Serialize a synchronous mutation with the backend's writers. File storage
 	 * coordinates across processes when a daemon is running, otherwise only locally.
+	 * With `inPlace`, the mutation changes the journal only in place (it appends);
+	 * where the journal's directory refuses a lock file, the lock can then be on
+	 * the journal itself, and a write inside the mutation that renames or removes
+	 * the journal takes a lock of its own.
 	 */
-	withSessionFileLockSync?<T>(sessionPath: string, operation: () => T): T;
+	withSessionFileLockSync?<T>(sessionPath: string, operation: () => T, options?: { inPlace?: boolean }): T;
 	/**
 	 * Claim this process's ownership of the session `sessionId` it writes to
 	 * `sessionPath`, until the returned release callback runs. Returns `null`
@@ -1452,6 +1456,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		profile: string,
 		options?: SessionWriterOptions,
 		lease?: LeaseHandle,
+		journal?: LockedJournal,
 	) {
 		this.#fpath = fpath;
 		this.#publishPath = publishPath;
@@ -1463,11 +1468,24 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		const flags = options?.flags ?? "a";
 		const dirStat = fs.statSync(path.dirname(fpath), { bigint: true });
 		this.#dirIdentity = { ino: dirStat.ino, dev: dirStat.dev, birthtimeNs: dirStat.birthtimeNs };
-		// Open file once, keep fd for lifetime
-		this.#fd = fs.openSync(
-			fpath,
-			SESSION_WRITE_FLAGS | (flags === "w" ? fs.constants.O_TRUNC : fs.constants.O_APPEND),
-		);
+		// Open file once, keep fd for lifetime. Under a lock on the journal itself the open creates no file, and keeps
+		// only the file that lock covers.
+		const create = journal === undefined ? SESSION_WRITE_FLAGS : SESSION_WRITE_FLAGS & ~fs.constants.O_CREAT;
+		this.#fd = fs.openSync(fpath, create | (flags === "w" ? fs.constants.O_TRUNC : fs.constants.O_APPEND));
+		if (journal) {
+			try {
+				const opened = fs.fstatSync(this.#fd, { bigint: true });
+				if (!isLockedJournal(opened, journal)) throw journalReplacedError(publishPath);
+			} catch (err) {
+				// No write uses this descriptor: close it, and keep the error that refused it.
+				try {
+					fs.closeSync(this.#fd);
+				} catch {
+					// The refusal is the error that matters here.
+				}
+				throw err;
+			}
+		}
 		// Register for cleanup if abandoned without close()
 		writerRegistry.register(this, { fd: this.#fd, lease }, this);
 	}
@@ -1537,7 +1555,16 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	 * Returns the size of the descriptor the next write appends to (the append
 	 * rollback point).
 	 */
-	#reopenIfReplaced(): number {
+	#reopenIfReplaced(journal?: LockedJournal): number {
+		if (journal) {
+			// A lock on the journal itself covers only that file: write there while the path still names it, and open
+			// no other file.
+			const named = fs.lstatSync(this.#publishPath, { bigint: true, throwIfNoEntry: false });
+			if (!isLockedJournal(this.#heldFile(), journal) || !isLockedJournal(named, journal)) {
+				throw journalReplacedError(this.#publishPath);
+			}
+			return fs.fstatSync(this.#fd).size;
+		}
 		const namesHeld = this.#pathNamesHeld();
 		if (namesHeld === undefined && this.#directoryKept()) throw new SessionFileMissingError(this.#fpath);
 		if (namesHeld !== false) return fs.fstatSync(this.#fd).size;
@@ -1634,15 +1661,15 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		// post-checkpoint event. flush/flushSync remain no-op drains (no fsync).
 		// The publish lock serializes the append against a concurrent rewrite's
 		// check-then-rename, which would otherwise erase the appended turn.
-		const write = (): void => this.#writeNow(line, this.#reopenIfReplaced());
+		const write = (journal?: LockedJournal): void => this.#writeNow(line, this.#reopenIfReplaced(journal));
 		try {
 			if (this.#lease) {
 				// The managed writer holds the publish lease with its descriptor: no
 				// per-line IPC, open or release. A lost daemon connection fails closed.
 				this.#lease.assertHeld();
-				withPublishLock(this.#publishPath, write, { keepFile: true });
+				withPublishLock(this.#publishPath, write, { keepFile: true, inPlace: true });
 			} else {
-				withPublishLease(this.#profile, this.#publishPath, write, { keepFile: true });
+				withPublishLease(this.#profile, this.#publishPath, write, { keepFile: true, inPlace: true });
 			}
 		} catch (err) {
 			// Not a storage failure: the caller republishes the whole journal, so the writer stays usable.
@@ -2211,10 +2238,42 @@ const PUBLISH_LOCK_WAIT_MS = 500;
 const PUBLISH_LOCK_POLL_MS = 2;
 
 /**
+ * Whether a write may lock the journal itself where its directory refuses the lock file ({@link tryJournalLock}): where
+ * the lock is a lock on the file, which a writer on the lock file can probe. Windows locks a named mutex, which no
+ * directory refuses. Android has no probe (`FileLock.isHeld` is unsupported there), so a writer on the lock file could
+ * not see a writer on the journal; there the write fails with the directory's own error.
+ */
+const JOURNAL_LOCK_PLATFORM = process.platform !== "win32" && process.platform !== "android";
+
+/** The file a lock on a journal itself ({@link tryJournalLock}) covers: that lock covers no other file at its name. */
+export interface LockedJournal {
+	dev: bigint;
+	ino: bigint;
+}
+
+/** The locks {@link tryJournalLock} took on a journal itself. Their holder removes no lock file as it lets go. */
+const journalLocks = new WeakMap<FileLockHandle, LockedJournal>();
+
+/**
+ * Whether `file` (a stat of a path or a descriptor) is `journal`, the file a write's lock on a journal covers. A write
+ * under such a lock writes only into that file, and creates none: another file that took the journal's name since the
+ * lock was taken (a writer on the lock file renamed it in) is that writer's, and its lock file keeps this write out.
+ */
+function isLockedJournal(file: { dev: bigint; ino: bigint } | undefined, journal: LockedJournal): boolean {
+	return file !== undefined && file.dev === journal.dev && file.ino === journal.ino;
+}
+
+/** {@link SessionLockError} for a write whose journal another file replaced under its lock on the journal. */
+function journalReplacedError(target: string): SessionLockError {
+	return new SessionLockError(target, "another file took the journal's name while this write held its lock");
+}
+
+/**
  * The lock file of the writes of the journal `target`. It lies beside the journal, so every process that reaches the
  * journal meets this lock, by whatever path it came and whatever its home or state directory is. Older builds lock the
  * same name, but one that opened the file just before this build removed it is not kept out. On Windows the path only
- * names a mutex, and no file exists.
+ * names a mutex, and no file exists. Where the directory refuses this file, the journal itself carries the lock
+ * ({@link tryJournalLock}).
  */
 function publishLockFile(target: string): string {
 	return path.join(fs.realpathSync(path.dirname(target)), `.${path.basename(target)}.lock.os`);
@@ -2224,48 +2283,154 @@ function publishLockFile(target: string): string {
 function lockFileIdentity(lockFile: string): string | undefined {
 	if (process.platform === "win32") return lockFile;
 	const stat = fs.lstatSync(lockFile, { bigint: true, throwIfNoEntry: false });
-	return stat && `${stat.dev}:${stat.ino}:${stat.ctimeNs}`;
+	return stat && statIdentity(stat);
+}
+
+function statIdentity(stat: fs.BigIntStats): string {
+	return `${stat.dev}:${stat.ino}:${stat.ctimeNs}`;
 }
 
 /**
  * Take the lock once, without waiting; `undefined` while another holder, this process included, has it. A holder can
  * remove the file before it lets go ({@link releasePublishLock}), and a lock on a removed file keeps nobody out. So a
- * lock counts only when `lockFile` names the same file before and after it was taken.
+ * lock counts only when `lockFile` names the same file before and after it was taken. It also counts only while no
+ * writer holds the journal itself ({@link journalLockHeld}). With `inPlace` ({@link PublishLockOptions.inPlace}), a
+ * directory that refuses the lock file gets the lock on the journal itself.
  */
-function tryPublishLock(target: string, lockFile: string): FileLockHandle | undefined {
+function tryPublishLock(target: string, lockFile: string, inPlace: boolean): FileLockHandle | undefined {
 	let named = lockFileIdentity(lockFile);
 	if (named === undefined) {
-		// The native error has no code. A full disk or a denied directory gives one here, which tells the session that
-		// the store refuses writes, not that another writer is in the way.
-		fs.closeSync(fs.openSync(lockFile, "a", 0o600));
+		try {
+			// The native error has no code. A full disk or a denied directory gives one here, which tells the session
+			// that the store refuses writes, not that another writer is in the way.
+			fs.closeSync(fs.openSync(lockFile, "a", 0o600));
+		} catch (err) {
+			const journal = inPlace ? lockableJournal(target, lockFile, err) : undefined;
+			if (journal === undefined) throw err;
+			return tryJournalLock(target, lockFile, journal);
+		}
 		named = lockFileIdentity(lockFile);
 	}
 	let lock: NativeFileLock;
 	try {
 		lock = NativeFileLock.tryAcquire(lockFile);
 	} catch (err) {
+		// The lock file went with its holder since the look above, or another took its name: the next attempt meets the
+		// directory as it is now.
+		if (lockFileIdentity(lockFile) !== named) return undefined;
 		throw new SessionLockError(target, toError(err).message);
 	}
-	if (lock.acquired && named !== undefined && named === lockFileIdentity(lockFile)) return lock;
-	lock.release();
-	return undefined;
+	return keptLock(lock, () => named !== undefined && named === lockFileIdentity(lockFile) && !journalLockHeld(target));
 }
 
-function acquirePublishLock(target: string, lockFile: string): FileLockHandle {
-	const deadline = performance.now() + PUBLISH_LOCK_WAIT_MS;
+/**
+ * `lock` when it was acquired and `valid()` then holds. Otherwise, also when `valid` throws, `lock` is let go before
+ * this returns or throws: a lock that no caller holds would keep every writer out until it is collected.
+ */
+function keptLock(lock: NativeFileLock, valid: () => boolean): NativeFileLock | undefined {
+	let kept = false;
+	try {
+		kept = lock.acquired && valid();
+	} finally {
+		if (!kept) lock.release();
+	}
+	return kept ? lock : undefined;
+}
+
+/**
+ * A look at the journal `target` when the creation of its lock file `lockFile` failed with `err` only because
+ * the directory refuses this process a new entry, the lock file is still absent, and the journal is a regular file
+ * this process may write: then {@link tryPublishLock} locks the journal itself. Otherwise `undefined`.
+ */
+function lockableJournal(target: string, lockFile: string, err: unknown): fs.BigIntStats | undefined {
+	if (!JOURNAL_LOCK_PLATFORM) return undefined;
+	if (!hasFsCode(err, "EACCES") && !hasFsCode(err, "EPERM") && !hasFsCode(err, "EROFS")) return undefined;
+	try {
+		// A lock file that exists now is another writer's: a lock on the journal would not keep that writer out.
+		if (lockFileIdentity(lockFile) !== undefined) return undefined;
+		const journal = fs.lstatSync(target, { bigint: true });
+		if (!journal.isFile()) return undefined;
+		fs.accessSync(target, fs.constants.W_OK);
+		return journal;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Lock the journal `target` itself, once, without waiting, where its directory refuses the lock file `lockFile`; every
+ * writer that meets that directory does the same, so they keep each other out. The open never creates the journal: a
+ * journal deleted since {@link lockableJournal} looked gets no lock and no empty file in its place, and the next
+ * attempt meets the directory as it is now. The lock counts only while it is on `journal` itself, as the descriptor
+ * that holds it tells (`FileLock.lockedFile`): a path looked up before or after the claim can name another file than
+ * the one the claim opened, as when a directory on the way names another directory for just that moment. It also
+ * counts only while `lockFile` is still absent (a lock file that appeared is another writer's, which the next attempt
+ * locks), and while `target` still names `journal`: a writer on the lock file can rename another file in, and remove
+ * its lock file, between this open and this lock. The writes under the lock check the same again
+ * ({@link isLockedJournal}).
+ */
+function tryJournalLock(target: string, lockFile: string, journal: fs.BigIntStats): FileLockHandle | undefined {
+	let lock: NativeFileLock;
+	try {
+		lock = NativeFileLock.tryAcquireExisting(target);
+	} catch (err) {
+		// The native error has no code: open the journal as the lock does, never creating it.
+		try {
+			fs.closeSync(fs.openSync(target, fs.constants.O_RDWR));
+		} catch (openErr) {
+			if (isEnoent(openErr)) return undefined;
+			throw openErr;
+		}
+		throw new SessionLockError(target, toError(err).message);
+	}
+	const named = statIdentity(journal);
+	const kept = keptLock(
+		lock,
+		() =>
+			isLockedJournal(lock.lockedFile() ?? undefined, journal) &&
+			lockFileIdentity(lockFile) === undefined &&
+			lockFileIdentity(target) === named,
+	);
+	// The identity the writes under the lock check: the locked descriptor's, which the check above found to be `journal`.
+	if (kept) journalLocks.set(kept, { dev: journal.dev, ino: journal.ino });
+	return kept;
+}
+
+/**
+ * Whether a writer holds, or may hold, the lock on the journal `target` itself ({@link tryJournalLock}). A probe that
+ * fails (on a journal this process may not read, say) counts as held: the write then waits, and fails closed after the
+ * bounded wait, rather than run beside a writer it could not see. A missing journal is free, and so is a path that
+ * names no regular file: only a regular file gets that lock, and the probe's open for reading would wait for a writer
+ * of a FIFO.
+ */
+function journalLockHeld(target: string): boolean {
+	if (!JOURNAL_LOCK_PLATFORM) return false;
+	try {
+		if (!fs.lstatSync(target, { throwIfNoEntry: false })?.isFile()) return false;
+		return NativeFileLock.isHeld(target);
+	} catch {
+		return true;
+	}
+}
+
+function acquirePublishLock(target: string, lockFile: string, inPlace: boolean, waitMs: number): FileLockHandle {
+	const deadline = performance.now() + waitMs;
 	for (;;) {
 		const last = performance.now() >= deadline;
-		const lock = tryPublishLock(target, lockFile);
+		const lock = tryPublishLock(target, lockFile, inPlace);
 		if (lock) return lock;
 		if (last) throw new SessionLockError(target, "another writer holds the publish lock");
 		Bun.sleepSync(PUBLISH_LOCK_POLL_MS);
 	}
 }
 
-/** Remove the lock file, which only the lock's holder may do, and let go of the lock. */
+/**
+ * Remove the lock file, which only the lock's holder may do, and let go of the lock. A lock on the journal itself
+ * removes no file: a lock file there is another writer's.
+ */
 function releasePublishLock(lock: FileLockHandle, lockFile: string): void {
 	try {
-		if (process.platform !== "win32") fs.unlinkSync(lockFile);
+		if (process.platform !== "win32" && !journalLocks.has(lock)) fs.unlinkSync(lockFile);
 	} catch (err) {
 		// A file left behind serves the next write as a new one does.
 		if (!isEnoent(err)) logger.debug("Session lock file not removed", { lockFile, error: toError(err).message });
@@ -2279,7 +2444,7 @@ function removePublishLockFile(target: string): void {
 	try {
 		const lockFile = publishLockFile(target);
 		if (lockFileIdentity(lockFile) === undefined) return;
-		const lock = tryPublishLock(target, lockFile);
+		const lock = tryPublishLock(target, lockFile, false);
 		if (lock) releasePublishLock(lock, lockFile);
 	} catch (err) {
 		if (!isEnoent(err)) logger.debug("Session lock file not removed", { target, error: toError(err).message });
@@ -2291,10 +2456,29 @@ interface PublishLockOptions {
 	keepFile?: boolean;
 	/** Let the writes that `write` makes of the same journal run under this lock. */
 	lend?: boolean;
+	/**
+	 * The write changes the journal only in place: it writes into the journal's file, and renames or removes nothing.
+	 * Where the directory refuses the lock file, such a write may lock the journal itself ({@link tryJournalLock}),
+	 * since its journal is the file it locked from start to end. A write inside it borrows that lock only when it too
+	 * changes the journal in place ({@link borrowLentPublishLock}).
+	 */
+	inPlace?: boolean;
 }
 
-/** The lock files whose lock this realm holds for the writes inside it ({@link PublishLockOptions.lend}). */
-const lentPublishLocks = new Set<string>();
+/** The locks this realm holds for the writes inside them, by lock file ({@link PublishLockOptions.lend}). */
+const lentPublishLocks = new Map<string, FileLockHandle>();
+
+/**
+ * Take the lock a write around this one lent for `lockFile` off the list: a second writer inside it is refused. A lock
+ * on the journal itself goes only to a write that changes the journal in place; a write that renames or removes the
+ * journal takes a lock of its own, as it would with no lock lent.
+ */
+function borrowLentPublishLock(lockFile: string, inPlace: boolean): FileLockHandle | undefined {
+	const lent = lentPublishLocks.get(lockFile);
+	if (lent === undefined || (!inPlace && journalLocks.has(lent))) return undefined;
+	lentPublishLocks.delete(lockFile);
+	return lent;
+}
 
 /**
  * Run one write of the journal `target`, from its look at the file to its last byte or its rename, under an OS lock.
@@ -2302,30 +2486,45 @@ const lentPublishLocks = new Set<string>();
  * have none, and a turn another process stored between the look and the rename would go with the replaced file.
  * Without the lock nothing is written: {@link SessionLockError}, or the file system's error for the lock file.
  */
-function withPublishLock<T>(target: string, write: () => T, options: PublishLockOptions = {}): T {
+function withPublishLock<T>(
+	target: string,
+	write: (journal?: LockedJournal) => T,
+	options: PublishLockOptions = {},
+): T {
 	let lockFile: string;
-	let lock: FileLockHandle | undefined;
+	let lock: FileLockHandle;
+	let borrowed = false;
 	try {
 		lockFile = publishLockFile(target);
-		// The write that borrows a lent lock takes it off the list: a second writer inside it is refused.
-		if (!lentPublishLocks.delete(lockFile)) lock = acquirePublishLock(target, lockFile);
+		const lent = borrowLentPublishLock(lockFile, options.inPlace === true);
+		borrowed = lent !== undefined;
+		// A lock lent around this write that it may not borrow (a lock on the journal, for a rewrite) stays held until
+		// this write returns: waiting for it cannot help, so this write makes one attempt.
+		const waitMs = !borrowed && lentPublishLocks.has(lockFile) ? 0 : PUBLISH_LOCK_WAIT_MS;
+		lock = lent ?? acquirePublishLock(target, lockFile, options.inPlace === true, waitMs);
 	} catch (err) {
 		// The directory is gone, and the journal with it: no other writer can meet this write, which finds that out itself.
 		if (isEnoent(err)) return write();
 		throw err;
 	}
-	if (options.lend) lentPublishLocks.add(lockFile);
+	if (options.lend) lentPublishLocks.set(lockFile, lock);
 	try {
-		return write();
+		return write(journalLocks.get(lock));
 	} finally {
 		if (options.lend) lentPublishLocks.delete(lockFile);
-		if (!lock) lentPublishLocks.add(lockFile);
+		// A borrowed lock goes back to the write that lent it.
+		if (borrowed) lentPublishLocks.set(lockFile, lock);
 		else if (options.keepFile) lock.release();
 		else releasePublishLock(lock, lockFile);
 	}
 }
 
-function withPublishLease<T>(profile: string, target: string, write: () => T, options?: PublishLockOptions): T {
+function withPublishLease<T>(
+	profile: string,
+	target: string,
+	write: (journal?: LockedJournal) => T,
+	options?: PublishLockOptions,
+): T {
 	const lease = acquirePublishLease(profile, target);
 	try {
 		return withPublishLock(target, write, options);
@@ -2569,7 +2768,7 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
-	#withPublishLock<T>(fpath: string, operation: () => T, options?: PublishLockOptions): T {
+	#withPublishLock<T>(fpath: string, operation: (journal?: LockedJournal) => T, options?: PublishLockOptions): T {
 		return withPublishLease(this.profile ?? getSessionsDir(), path.resolve(fpath), operation, options);
 	}
 
@@ -2646,20 +2845,27 @@ export class FileSessionStorage implements SessionStorage {
 
 	async updateSessionTitle(fpath: string, update: SessionTitleUpdate): Promise<void> {
 		const target = sessionPublishTarget(fpath);
-		this.#withPublishLock(target, () => {
-			const fd = fs.openSync(target, "r+");
-			try {
-				const buf = Buffer.from(serializeTitleSlot(update), "utf-8");
-				let offset = 0;
-				while (offset < buf.length) {
-					const written = fs.writeSync(fd, buf, offset, buf.length - offset, offset);
-					if (written === 0) throw new Error("Short write");
-					offset += written;
+		this.#withPublishLock(
+			target,
+			journal => {
+				const fd = fs.openSync(target, "r+");
+				try {
+					if (journal && !isLockedJournal(fs.fstatSync(fd, { bigint: true }), journal)) {
+						throw journalReplacedError(target);
+					}
+					const buf = Buffer.from(serializeTitleSlot(update), "utf-8");
+					let offset = 0;
+					while (offset < buf.length) {
+						const written = fs.writeSync(fd, buf, offset, buf.length - offset, offset);
+						if (written === 0) throw new Error("Short write");
+						offset += written;
+					}
+				} finally {
+					fs.closeSync(fd);
 				}
-			} finally {
-				fs.closeSync(fd);
-			}
-		});
+			},
+			{ inPlace: true },
+		);
 	}
 
 	statSync(path: string): SessionStorageStat {
@@ -3006,10 +3212,13 @@ export class FileSessionStorage implements SessionStorage {
 		const lease = acquirePublishLease(profile, target, options?.managed);
 		try {
 			this.ensureDirSync(path.dirname(fpath));
+			const writerLease = options?.managed ? lease : undefined;
 			const writer = withPublishLock(
 				target,
-				() => new FileSessionStorageWriter(fpath, target, profile, options, options?.managed ? lease : undefined),
-				{ keepFile: true },
+				journal => new FileSessionStorageWriter(fpath, target, profile, options, writerLease, journal),
+				// A writer that truncates ("w") rewrites the journal: its open empties whatever file has the name then,
+				// which a lock on the journal it found does not cover.
+				{ keepFile: true, inPlace: options?.flags !== "w" },
 			);
 			if (!options?.managed) lease.release();
 			return writer;
@@ -3021,8 +3230,11 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	/** Serialize close-time draft collection against the first durable append, which `operation` can be. */
-	withSessionFileLockSync<T>(sessionPath: string, operation: () => T): T {
-		return this.#withPublishLock(sessionPublishTarget(sessionPath), operation, { lend: true });
+	withSessionFileLockSync<T>(sessionPath: string, operation: () => T, options?: { inPlace?: boolean }): T {
+		return this.#withPublishLock(sessionPublishTarget(sessionPath), operation, {
+			lend: true,
+			inPlace: options?.inPlace === true,
+		});
 	}
 
 	/**

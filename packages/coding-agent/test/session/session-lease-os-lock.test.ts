@@ -612,7 +612,9 @@ describe("the lock of each write of a journal", () => {
 			try {
 				let refusal: unknown;
 				try {
-					new FileSessionStorage().openWriter(file);
+					// A writer that empties the journal as it opens needs the lock file. A writer that appends in place
+					// locks the journal itself there instead (publish-lock-os-gate.test.ts).
+					new FileSessionStorage().openWriter(file, { flags: "w" });
 				} catch (error) {
 					refusal = error;
 				}

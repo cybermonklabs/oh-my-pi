@@ -5842,7 +5842,9 @@ export class SessionManager {
 			this.#entries.every(candidate => candidate === entry || isDraftOnlyMetadataEntry(candidate))
 		) {
 			try {
-				this.#storage.withSessionFileLockSync(this.#sessionFile, () => this.#appendToCurrentSessionFile());
+				this.#storage.withSessionFileLockSync(this.#sessionFile, () => this.#appendToCurrentSessionFile(), {
+					inPlace: true,
+				});
 			} catch (err) {
 				this.#noteDiskFailure(err);
 			}

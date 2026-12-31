@@ -3,7 +3,7 @@ use std::fs::TryLockError;
 use std::{
 	fs::{File, OpenOptions},
 	io,
-	os::unix::fs::OpenOptionsExt,
+	os::unix::fs::{MetadataExt, OpenOptionsExt},
 };
 
 /// Unix lock held by a persistent sidecar's open file description.
@@ -12,13 +12,17 @@ pub struct PlatformFileLock {
 }
 
 pub fn try_acquire(path: &str) -> io::Result<Option<PlatformFileLock>> {
-	let file = OpenOptions::new()
-		.read(true)
-		.write(true)
-		.create(true)
-		.truncate(false)
-		.mode(0o600)
-		.open(path)?;
+	claim(OpenOptions::new().create(true).mode(0o600), path)
+}
+
+/// [`try_acquire`] without creating `path`: a missing path fails with
+/// `NotFound`, and the lock is taken on the file that exists.
+pub fn try_acquire_existing(path: &str) -> io::Result<Option<PlatformFileLock>> {
+	claim(&mut OpenOptions::new(), path)
+}
+
+fn claim(options: &mut OpenOptions, path: &str) -> io::Result<Option<PlatformFileLock>> {
+	let file = options.read(true).write(true).truncate(false).open(path)?;
 	Ok(lock_exclusive(&file)?.then(|| PlatformFileLock { file: Some(file) }))
 }
 
@@ -102,6 +106,16 @@ impl PlatformFileLock {
 			let _ = unlock(&file);
 		}
 		Ok(())
+	}
+
+	/// The device and inode of the locked file, read from the descriptor that
+	/// holds the lock; `None` once released.
+	pub fn identity(&self) -> io::Result<Option<(u64, u64)>> {
+		let Some(file) = self.file.as_ref() else {
+			return Ok(None);
+		};
+		let metadata = file.metadata()?;
+		Ok(Some((metadata.dev(), metadata.ino())))
 	}
 }
 
