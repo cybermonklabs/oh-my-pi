@@ -36,6 +36,7 @@
 - `validateToolArguments` keeps the fields a closed schema does not name at every depth for a tool with `lenientArgValidation`, a flag that `Tool` now has. Before, it deleted the ones below the root and told nobody, so a subagent's report lost them.
 - A Responses or Codex turn that `max_output_tokens` ended runs no tool call when an item of one ended `incomplete`, or when a function call's `arguments.done` was blank and no whole arguments had streamed: it ends at `length`. Before, a call with half its input, or with none, ran.
 - Such a turn also runs no call that only the response's final `output` lists `incomplete` or `in_progress`, or whose item states no status after a blank `arguments.done`. The auth gateway's `/v1/responses` route sends a cut call with the status `incomplete`, and at `length` every call when none is known as the cut one. Before, it sent each as `completed`, and a second omp behind the gateway ran it.
+- Such a turn also runs no call when its ids do not tell which call an event or item belongs to: two calls share an id or an output index, an event or item names the keys of two calls, or an event names none while the turn has two or more calls. Before, a call could run with another call's arguments.
 
 ### Changed
 

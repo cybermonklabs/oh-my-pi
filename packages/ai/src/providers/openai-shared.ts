@@ -162,6 +162,7 @@ import {
 	resolveOpenCodeGoCacheAffinity,
 	setHeaderIfAbsent,
 } from "./inference-headers";
+import { ResponsesCallIds } from "./responses-call-ids";
 import { applyStencilSpeedHeader, recordStencilServedTier } from "./stencil-speed";
 import { isMalformedToolCallName, isValidToolCallId, transformMessages } from "./transform-messages";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
@@ -4207,6 +4208,7 @@ export async function processResponsesStream<TApi extends Api>(
 	// Calls with a blank arguments done that neither whole streamed JSON nor a `completed` item backs: nothing
 	// proves that they finished.
 	const unprovenCalls = new Set<ToolCall>();
+	const callIds = new ResponsesCallIds();
 	let lastOpenItem: StreamingItem | null = null;
 	const openItemsInOrder: StreamingItem[] = [];
 
@@ -4494,6 +4496,7 @@ export async function processResponsesStream<TApi extends Api>(
 	): void => {
 		pushContentBlock(block);
 		registerOpenItem(outputIndex, itemId, entry, alternateItemKey, prefixedAlternateItemKey);
+		callIds.item(entry, itemId, alternateItemKey, outputIndex);
 		stream.push({ type: "toolcall_start", contentIndex: contentIndexOf(block), partial: output });
 	};
 	/**
@@ -4674,11 +4677,13 @@ export async function processResponsesStream<TApi extends Api>(
 			}
 		} else if (event.type === "response.function_call_arguments.delta") {
 			const entry = lookupOpenFunctionCallItem(event);
+			callIds.event(entry, event.item_id, event.output_index);
 			if (entry?.item.type === "function_call" && entry.block.type === "toolCall") {
 				accumulateToolCallArgumentsDelta(entry.block, event.delta, stream, output, contentIndexOf(entry.block));
 			}
 		} else if (event.type === "response.function_call_arguments.done") {
 			const entry = lookupOpenFunctionCallItem(event);
+			callIds.event(entry, event.item_id, event.output_index);
 			const args = optionalResponsesText(event.arguments, "function call arguments");
 			if (entry?.item.type === "function_call" && entry.block.type === "toolCall" && args !== undefined) {
 				// A `.done` that names no item, while two or more calls are open, may belong to another call:
@@ -4693,6 +4698,7 @@ export async function processResponsesStream<TApi extends Api>(
 			}
 		} else if (event.type === "response.custom_tool_call_input.delta") {
 			const entry = lookupOpenToolCallAlias(event, "custom_tool_call");
+			callIds.event(entry, event.item_id, event.output_index);
 			if (entry?.item.type === "custom_tool_call" && entry.block.type === "toolCall") {
 				accumulateCustomToolCallInputDelta(
 					entry.block,
@@ -4705,6 +4711,7 @@ export async function processResponsesStream<TApi extends Api>(
 			}
 		} else if (event.type === "response.custom_tool_call_input.done") {
 			const entry = lookupOpenToolCallAlias(event, "custom_tool_call");
+			callIds.event(entry, event.item_id, event.output_index);
 			const input = optionalResponsesText(event.input, "custom tool input");
 			if (entry?.item.type === "custom_tool_call" && entry.block.type === "toolCall" && input !== undefined) {
 				finalizeCustomToolCallInputDone(entry.block, input, options?.tools);
@@ -4726,6 +4733,7 @@ export async function processResponsesStream<TApi extends Api>(
 				item.type === "video_metadata_call" ||
 				item.type === "video_read_call";
 			const entry = isToolCall ? lookupToolCallItem([item.id, item.call_id], itemKey) : lookupOpenItem(itemKey);
+			if (isToolCall) callIds.item(entry ?? item, item.id, item.call_id, event.output_index);
 			// Its ids name a closed call, two open calls, or no call at the output index of a call that owns an
 			// id: no call takes the item, and native history keeps no second item with a call's ids.
 			if (entry === null) continue;
@@ -4911,7 +4919,8 @@ export async function processResponsesStream<TApi extends Api>(
 			const shouldPromoteIncompleteToolUse =
 				response?.status === "incomplete" &&
 				response.incomplete_details?.reason === "max_output_tokens" &&
-				settleCutResponsesToolCalls(output, response.output, unprovenCalls);
+				settleCutResponsesToolCalls(output, response.output, unprovenCalls) &&
+				!callIds.mixed(response.output);
 			finalizePendingResponsesToolCalls(output);
 			if (response?.id) {
 				output.responseId = response.id;

@@ -174,6 +174,7 @@ import {
 	parseAssistantMessagePhase,
 	recordResponsesInputTransformations,
 	promoteResponsesToolUseStopReason,
+	responsesToolCallKind,
 	type ResponsesCacheWriteTtlDetails,
 	type ResponsesVideoCallIds,
 	settleCutResponsesToolCalls,
@@ -190,6 +191,7 @@ import {
 	videoReadCallStreamingBlock,
 	videoReadToolArgs,
 } from "./openai-shared";
+import { ResponsesCallIds } from "./responses-call-ids";
 import {
 	isResponsesWebSocketProgressEvent,
 	ResponsesWebSocketConnection,
@@ -837,6 +839,7 @@ class CodexStreamRuntime {
 	 * `length`.
 	 */
 	keysDisagree = false;
+	callIds = new ResponsesCallIds();
 	/**
 	 * Most recently added open item for events that omit both `item_id` and
 	 * `output_index`. Always tracks the latest `output_item.added`, including
@@ -889,6 +892,7 @@ class CodexStreamRuntime {
 		this.pendingSummaryDeltas.clear();
 		this.closedToolCallKeys.clear();
 		this.keysDisagree = false;
+		this.callIds = new ResponsesCallIds();
 		this.cutoffSummaries = createSequentialCutoffSummaryState();
 	}
 
@@ -1053,6 +1057,7 @@ class CodexStreamRuntime {
 		// Route to the entry the event keys to; a delta whose item already closed
 		// is dropped instead of leaking into a sibling tool call (#2619).
 		const entry = this.openItemForEvent(rawEvent);
+		this.callIds.event(entry, rawEvent.item_id, rawEvent.output_index);
 		if (!entry) return undefined;
 		if (entry.item.type !== itemType || entry.block?.type !== "toolCall") return undefined;
 		if (itemType === "function_call") {
@@ -1065,6 +1070,7 @@ class CodexStreamRuntime {
 
 	handleToolCallArgumentsDone(rawEvent: Record<string, unknown>): void {
 		const entry = this.openItemForEvent(rawEvent);
+		this.callIds.event(entry, rawEvent.item_id, rawEvent.output_index);
 		if (entry?.item.type !== "function_call" || entry.block?.type !== "toolCall") return;
 		const args = (rawEvent as { arguments?: string }).arguments;
 		if (typeof args === "string") finalizeToolCallArgumentsDone(entry.block, args);
@@ -1072,6 +1078,7 @@ class CodexStreamRuntime {
 
 	handleCustomToolCallInputDone(rawEvent: Record<string, unknown>, tools: readonly Tool[] | undefined): void {
 		const entry = this.openItemForEvent(rawEvent);
+		this.callIds.event(entry, rawEvent.item_id, rawEvent.output_index);
 		if (entry?.item.type !== "custom_tool_call" || entry.block?.type !== "toolCall") return;
 		const input = (rawEvent as { input?: string }).input;
 		if (typeof input === "string") finalizeCustomToolCallInputDone(entry.block, input, tools);
@@ -2425,6 +2432,9 @@ class CodexStreamProcessor {
 			this.runtime.currentEntry = entry;
 			if (itemId) this.runtime.openItems.set(itemId, entry);
 			if (outputIndex !== undefined) this.runtime.openItemsByOutputIndex.set(outputIndex, entry);
+			if (responsesToolCallKind(item.type)) {
+				this.runtime.callIds.item(entry, itemId, "call_id" in item && item.call_id, rawEvent.output_index);
+			}
 			if (!this.runtime.currentBlock) return firstTokenTime;
 			stream.push({
 				type: getOutputBlockStartEventType(this.runtime.currentBlock),
@@ -2708,6 +2718,7 @@ class CodexStreamProcessor {
 		// which call the item belongs to, so no call of the turn runs.
 		const itemId = "id" in item && typeof item.id === "string" ? item.id : "";
 		const callId = "call_id" in item && typeof item.call_id === "string" ? item.call_id : "";
+		const isToolCall = responsesToolCallKind(item.type) !== undefined;
 		const byId = itemId ? runtime.openItems.get(itemId) : undefined;
 		const byCallId = callId ? runtime.openToolCallByCallId(callId) : undefined;
 		if (byId && byCallId && byId !== byCallId) {
@@ -2719,7 +2730,10 @@ class CodexStreamProcessor {
 			return;
 		}
 		if (!byId && !byCallId) {
-			if (runtime.closedToolCallKeys.has(itemId) || runtime.closedToolCallKeys.has(callId)) return;
+			if (runtime.closedToolCallKeys.has(itemId) || runtime.closedToolCallKeys.has(callId)) {
+				if (isToolCall) runtime.callIds.item(item, itemId, callId, rawEvent.output_index);
+				return;
+			}
 			const outputIndex =
 				typeof rawEvent.output_index === "number" && Number.isFinite(rawEvent.output_index)
 					? Math.trunc(rawEvent.output_index)
@@ -2740,6 +2754,7 @@ class CodexStreamProcessor {
 			}
 		}
 		const entry = byId ?? byCallId ?? runtime.openItemForEvent(rawEvent);
+		if (isToolCall) runtime.callIds.item(entry ?? item, itemId, callId, rawEvent.output_index);
 		const nativeOutputItem = item as unknown as Record<string, unknown>;
 		if (entry) entry.nativeOutputItem = nativeOutputItem;
 		else runtime.nativeOutputItems.push(nativeOutputItem);
@@ -2983,10 +2998,12 @@ class CodexStreamProcessor {
 			}
 		}
 
+		const listing = response && "output" in response ? response.output : undefined;
 		const shouldPromoteIncompleteToolUse =
 			status === "incomplete" &&
 			incompleteReason === "max_output_tokens" &&
-			settleCutResponsesToolCalls(output, response && "output" in response ? response.output : undefined);
+			settleCutResponsesToolCalls(output, listing) &&
+			!runtime.callIds.mixed(listing);
 		finalizePendingResponsesToolCalls(output);
 
 		calculateCost(model, output.usage, output.timestamp);

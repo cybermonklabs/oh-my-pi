@@ -161,6 +161,16 @@ describe("a Responses turn that the output limit cut", () => {
 			"a function call whose item states no status after a blank arguments.done",
 			[added(readCall), argsDone(""), itemDone({ ...readCall, arguments: readArgs }), cutByOutputLimit()],
 		],
+		[
+			"two calls that share an item id, the second with the first's arguments",
+			[
+				added(readCall),
+				argsDelta(readArgs),
+				added({ ...readCall, call_id: "call_2" }, 1),
+				argsDone(readArgs),
+				cutByOutputLimit(),
+			],
+		],
 	];
 	it.each(cut)("does not run %s", async (_name, turn) => {
 		expect(await runTurn(turn)).toEqual({ executed: [], stopReason: "length" });
