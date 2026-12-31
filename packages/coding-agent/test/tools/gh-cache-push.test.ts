@@ -22,6 +22,8 @@ import { toolSession } from "../helpers/ucodingagen7";
 
 const REPO = "owner/example";
 const FORK = "contributor/example";
+/** A credential of its own, so the diff row is stored wherever the test runs, with or without gh signed in. */
+const DIFF_AUTH = "diff-auth";
 let cwd: string;
 let originalDb: string | undefined;
 let manager: AsyncJobManager;
@@ -91,13 +93,13 @@ afterEach(async () => {
 });
 
 describe("bash git push cache invalidation", () => {
-	it("drops the pushed repo's PR rows for every credential so the next diff read fetches the new head", async () => {
+	it("drops the pushed repo's PR view rows for every credential, and the diff follows the head", async () => {
 		const text = vi.spyOn(github, "text").mockResolvedValue("diff --git a/old.ts b/old.ts\n");
-		vi.spyOn(github, "json").mockResolvedValue({
-			baseRefOid: "base-sha",
-			headRefOid: "head-sha",
-		} as never);
-		await getOrFetchPrDiff({ cwd, repo: REPO, number: 7 });
+		const revision = { baseRefName: "main", baseRefOid: "base-sha", headRefOid: "head-sha" };
+		vi.spyOn(github, "json").mockImplementation(async (_cwd, args) =>
+			args[0] === "api" ? ({ object: { sha: "main-tip" } } as never) : ({ ...revision } as never),
+		);
+		await getOrFetchPrDiff({ cwd, repo: REPO, number: 7, cacheAuthKey: DIFF_AUTH });
 		seed(REPO, "other-credential");
 		putCached({ repo: REPO, kind: "issue", number: 7, includeComments: false, payload: {}, rendered: "issue" });
 		text.mockResolvedValue("diff --git a/added.ts b/added.ts\n");
@@ -108,7 +110,13 @@ describe("bash git push cache invalidation", () => {
 		expect(getCached(REPO, "pr", 7, false, "other-credential")).toBeNull();
 		expect(getCached(REPO, "issue", 7, false)?.rendered).toBe("issue");
 		expect(cached(FORK)).toBe("head A");
-		const current = await getOrFetchPrDiff({ cwd, repo: REPO, number: 7 });
+		// The pull request's head has not moved yet: its diff row answers, and gh fetches nothing.
+		const same = await getOrFetchPrDiff({ cwd, repo: REPO, number: 7, cacheAuthKey: DIFF_AUTH });
+		expect(same.payload.files.map(file => file.path)).toEqual(["old.ts"]);
+		expect(text).toHaveBeenCalledTimes(1);
+		// Once the pushed commit is the head, the next read fetches the new diff.
+		revision.headRefOid = "new-head-sha";
+		const current = await getOrFetchPrDiff({ cwd, repo: REPO, number: 7, cacheAuthKey: DIFF_AUTH });
 		expect(current.payload.files.map(file => file.path)).toEqual(["added.ts"]);
 	});
 

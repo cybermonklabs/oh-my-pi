@@ -11,6 +11,7 @@ import { getOrFetchIssue, getOrFetchPr } from "@oh-my-pi/pi-coding-agent/tools/g
 import { Database } from "bun:sqlite";
 import {
 	type CacheLookupOptions,
+	type FreshResult,
 	type PutCachedInput,
 	getCached,
 	getCachedGeneration,
@@ -25,7 +26,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/github-cache";
 import { ToolAbortError, throwIfAborted } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { removeWithRetries, untilAborted } from "@oh-my-pi/pi-utils";
 
 const TEST_REPO = "owner/example";
 const TEST_AUTH_KEY = "test-auth";
@@ -448,6 +449,170 @@ describe("getOrFetchView (TTL semantics)", () => {
 			rendered: "head B",
 			revision: "base-b/head-b",
 		});
+	});
+});
+
+/**
+ * A `fetchFresh` for concurrent lookups: it counts its calls and answers only when the test opens
+ * its gate. Like the real fetchers, it rejects with `ToolAbortError` when the signal it was given
+ * aborts first.
+ */
+function gatedFetch(answer: (call: number) => FreshResult<unknown>) {
+	const gate = Promise.withResolvers<void>();
+	let calls = 0;
+	const fetchFresh = vi.fn(async (signal?: AbortSignal): Promise<FreshResult<unknown>> => {
+		const call = ++calls;
+		try {
+			await untilAborted(signal, gate.promise);
+		} catch (err) {
+			throwIfAborted(signal);
+			throw err;
+		}
+		return answer(call);
+	});
+	return { fetchFresh, open: () => gate.resolve() };
+}
+
+/**
+ * Every call reaches the gate, or the lookup it joins, through microtasks only (the fake probes resolve at
+ * once and the cache reads are synchronous), so one macrotask turn lets each of them get there.
+ */
+const drainMicrotasks = () => new Promise<void>(resolve => setImmediate(resolve));
+
+const diffResult = (rendered: string) => ({ rendered, sourceUrl: undefined, payload: { unified: "", files: [] } });
+
+describe("getOrFetchView (concurrent lookups)", () => {
+	it("runs one fetch and one revision check for 20 concurrent reads of one PR diff", async () => {
+		const fetchRevision = vi.fn(async () => "base-a:head-a");
+		const { fetchFresh, open } = gatedFetch(() => diffResult("shared diff"));
+		const calls = Array.from({ length: 20 }, () => view(diffKey(61), { fetchRevision, fetchFresh }));
+		await drainMicrotasks();
+		open();
+		const results = await Promise.all(calls);
+
+		// One probe before the fetch and one after it, which brackets the revision.
+		expect({ fetches: fetchFresh.mock.calls.length, probes: fetchRevision.mock.calls.length }).toEqual({
+			fetches: 1,
+			probes: 2,
+		});
+		expect(results.map(result => result.rendered)).toEqual(Array.from({ length: 20 }, () => "shared diff"));
+		expect(getCached(TEST_REPO, "pr-diff", 61, false)).toMatchObject({ rendered: "shared diff" });
+	});
+
+	it("an aborted read ends alone while the shared fetch goes on", async () => {
+		const { fetchFresh, open } = gatedFetch(() => diffResult("shared diff"));
+		const controllers = Array.from({ length: 20 }, () => new AbortController());
+		const calls = controllers.map(controller =>
+			view(diffKey(62), { fetchRevision: async () => "base-a:head-a", fetchFresh, signal: controller.signal }),
+		);
+		await drainMicrotasks();
+		// Read 0 started the fetch; its abort must not reach the fetch the others wait for.
+		controllers[0]!.abort();
+		open();
+		const [aborted, ...rest] = await Promise.allSettled(calls);
+
+		expect(fetchFresh).toHaveBeenCalledTimes(1);
+		expect(fetchFresh.mock.calls[0]?.[0]?.aborted).toBe(false);
+		expect(aborted?.status === "rejected" && aborted.reason).toBeInstanceOf(ToolAbortError);
+		expect(rest.map(outcome => outcome.status === "fulfilled" && outcome.value.rendered)).toEqual(
+			Array.from({ length: 19 }, () => "shared diff"),
+		);
+	});
+
+	it("an already aborted read probes and fetches nothing", async () => {
+		const fetchRevision = vi.fn(async () => "base-a:head-a");
+		const fetchFresh = fetcher("live-diff");
+		await expect(
+			view(diffKey(112), { fetchRevision, fetchFresh, signal: AbortSignal.abort() }),
+		).rejects.toBeInstanceOf(ToolAbortError);
+		expect(fetchRevision).not.toHaveBeenCalled();
+		expect(fetchFresh).not.toHaveBeenCalled();
+	});
+
+	it("when every reader aborts, the fetch aborts and stores nothing, and the next read fetches again", async () => {
+		const gate = Promise.withResolvers<FreshResult<unknown>>();
+		// This fetcher ignores its signal and answers when the gate opens.
+		const fetchFresh = vi.fn((_signal?: AbortSignal) => gate.promise);
+		const fetchRevision = async () => "base-a:head-a";
+		const controllers = [new AbortController(), new AbortController()];
+		const calls = controllers.map(controller =>
+			view(diffKey(111), { fetchRevision, fetchFresh, signal: controller.signal }),
+		);
+		await drainMicrotasks();
+		for (const controller of controllers) controller.abort();
+		for (const outcome of await Promise.allSettled(calls)) {
+			expect(outcome.status === "rejected" && outcome.reason).toBeInstanceOf(ToolAbortError);
+		}
+		expect(fetchFresh).toHaveBeenCalledTimes(1);
+		expect(fetchFresh.mock.calls[0]?.[0]?.aborted).toBe(true);
+
+		gate.resolve(diffResult("late diff"));
+		await drainMicrotasks();
+		expect(getCached(TEST_REPO, "pr-diff", 111, false)).toBeNull();
+
+		const next = await view(diffKey(111), { fetchRevision, fetchFresh: fetcher("next diff") });
+		expect(next).toMatchObject({ status: "miss", rendered: "next diff" });
+	});
+
+	it("a failed shared fetch fails every reader, and the next read fetches again", async () => {
+		const offline = new Error("gh offline");
+		const { fetchFresh, open } = gatedFetch(call => {
+			if (call === 1) throw offline;
+			return diffResult("diff after retry");
+		});
+		const options = { fetchRevision: async () => "base-a:head-a", fetchFresh };
+		const calls = Array.from({ length: 20 }, () => view(diffKey(63), options));
+		await drainMicrotasks();
+		open();
+		for (const outcome of await Promise.allSettled(calls)) {
+			expect(outcome).toEqual({ status: "rejected", reason: offline });
+		}
+		expect(fetchFresh).toHaveBeenCalledTimes(1);
+
+		expect(await view(diffKey(63), options)).toMatchObject({ status: "miss", rendered: "diff after retry" });
+		expect(fetchFresh).toHaveBeenCalledTimes(2);
+	});
+
+	it("concurrent reads of one PR diff under two credentials run one fetch each", async () => {
+		const byKey = [
+			{ authKey: TEST_AUTH_KEY, source: gatedFetch(() => diffResult("diff for key a")) },
+			{ authKey: "test-auth-b", source: gatedFetch(() => diffResult("diff for key b")) },
+		];
+		const calls = Array.from({ length: 20 }, (_, i) => {
+			const { authKey, source } = byKey[i % 2]!;
+			return view(diffKey(64), {
+				authKey,
+				fetchRevision: async () => "base-a:head-a",
+				fetchFresh: source.fetchFresh,
+			});
+		});
+		await drainMicrotasks();
+		for (const { source } of byKey) source.open();
+		const results = await Promise.all(calls);
+
+		for (const { source } of byKey) expect(source.fetchFresh).toHaveBeenCalledTimes(1);
+		expect(results.map(result => result.rendered)).toEqual(
+			Array.from({ length: 20 }, (_, i) => (i % 2 === 0 ? "diff for key a" : "diff for key b")),
+		);
+	});
+
+	it("concurrent refreshes of a stored open PR view run one fetch", async () => {
+		const key: Key = { repo: TEST_REPO, kind: "pr", number: 65, includeComments: true };
+		put(key, { payload: { number: 65, state: "OPEN" }, rendered: "open pr before", fetchedAt: Date.now() - 60_000 });
+		const { fetchFresh, open } = gatedFetch(() => ({
+			rendered: "open pr after",
+			sourceUrl: undefined,
+			payload: { number: 65, state: "OPEN" },
+		}));
+		const calls = Array.from({ length: 20 }, () => view(key, { fetchFresh }));
+		await drainMicrotasks();
+		open();
+		const results = await Promise.all(calls);
+
+		expect(fetchFresh).toHaveBeenCalledTimes(1);
+		expect(results.map(result => `${result.status} ${result.rendered}`)).toEqual(
+			Array.from({ length: 20 }, () => "refreshed open pr after"),
+		);
 	});
 });
 

@@ -388,10 +388,17 @@ describe("pr://.../diff family", () => {
 		{ name: "src/two.ts", adds: 2, dels: 0, mode: "added" },
 	]);
 
-	let currentRevision = { baseRefOid: "base-a", headRefOid: "head-a" };
+	// One answer serves both reads of the revision probe: the pull request's commits and its base branch's tip.
+	const revisionOf = () => ({
+		baseRefName: "main",
+		baseRefOid: "base-a",
+		headRefOid: "head-a",
+		object: { sha: "tip-a" },
+	});
+	let currentRevision = revisionOf();
 
 	beforeEach(() => {
-		currentRevision = { baseRefOid: "base-a", headRefOid: "head-a" };
+		currentRevision = revisionOf();
 		vi.spyOn(github, "json").mockImplementation(async () => ({ ...currentRevision }) as never);
 	});
 
