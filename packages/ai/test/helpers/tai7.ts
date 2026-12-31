@@ -15,6 +15,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/mock";
 import type { Api, AssistantMessage, AssistantMessageEvent, Model, Usage } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { LOCAL_ANTHROPIC_MODEL, LOCAL_CODEX_MODEL, startLocalCachingGateway } from "./caching-upstream";
 import { AUTH_GATEWAY_E2E_URL, checkAuthGatewayE2EAvailable } from "./index";
 
 // ── Gateway harness ─────────────────────────────────────────────────────────
@@ -270,6 +271,11 @@ export interface CachingE2ECase {
 	wire: "messages" | "responses";
 	model: string;
 	/**
+	 * The service behind `model`. The local leg serves the same wire with the
+	 * local gateway's model of that service ({@link startLocalCachingGateway}).
+	 */
+	backend: "anthropic" | "codex";
+	/**
 	 * Anthropic upstream with explicit `cache_control`: turn 1 must report a
 	 * cache write and turn 2 must read at least that much. Otherwise turn 1 must
 	 * clear the 1024-token floor and turn 2 must read past it.
@@ -281,95 +287,112 @@ export interface CachingE2ECase {
 }
 
 /**
- * Sends a two-turn conversation with a long, per-run-unique prefix through a
- * live gateway and asserts turn 1 runs cold and turn 2 reads the cache. Skips
- * unless `checkAuthGatewayE2EAvailable` finds a gateway.
+ * Sends a two-turn conversation with a long, per-run-unique prefix through the
+ * gateway at `baseUrl` and asserts turn 1 runs cold and turn 2 reads the cache.
+ */
+async function expectPrefixCached(spec: CachingE2ECase, baseUrl: string, token: string, model: string): Promise<void> {
+	// A prepended nonce starts prefix-tree caches cold on every run.
+	const nonce = `${Date.now().toString(36)}-${crypto.randomUUID()}`;
+	const prefix = `[run-nonce: ${nonce}]\n\n${CACHE_PREFIX}`;
+	const call = async (messages: Array<{ role: "user" | "assistant"; content: string }>): Promise<CachingTurn> => {
+		const body =
+			spec.wire === "messages"
+				? {
+						model,
+						max_tokens: 4,
+						system: [{ type: "text", text: prefix, cache_control: { type: "ephemeral" } }],
+						messages,
+					}
+				: {
+						model,
+						max_output_tokens: 64,
+						instructions: prefix,
+						input: messages,
+						...(spec.promptCacheKey && { prompt_cache_key: `omp-e2e-${nonce}` }),
+					};
+		const res = await fetch(`${baseUrl}/v1/${spec.wire}`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Authorization: `Bearer ${token}`,
+				"anthropic-version": "2023-06-01",
+			},
+			body: JSON.stringify(body),
+		});
+		const text = await res.text();
+		const parsed = JSON.parse(text) as {
+			error?: { type?: string; message: string };
+			content?: Array<{ type: string; text?: string }>;
+			output?: Array<{ type: string; content?: Array<{ type: string; text?: string }> }>;
+			usage: {
+				input_tokens: number;
+				cache_read_input_tokens?: number;
+				cache_creation_input_tokens?: number;
+				input_tokens_details?: { cached_tokens?: number };
+			};
+		};
+		if (parsed.error) throw new Error(`gateway error (${res.status}): ${parsed.error.message}`);
+		const blocks =
+			spec.wire === "messages"
+				? (parsed.content ?? [])
+				: (parsed.output ?? []).filter(item => item.type === "message").flatMap(item => item.content ?? []);
+		return {
+			text: blocks.find(block => block.type === "text" || block.type === "output_text")?.text ?? "",
+			input: parsed.usage.input_tokens,
+			read: parsed.usage.cache_read_input_tokens ?? parsed.usage.input_tokens_details?.cached_tokens ?? 0,
+			written: parsed.usage.cache_creation_input_tokens ?? 0,
+		};
+	};
+
+	const opening = [{ role: "user" as const, content: "Respond with the single word: alpha" }];
+	const turn1 = await call(opening);
+	expect(turn1.text.length).toBeGreaterThan(0);
+	expect(turn1.read).toBe(0);
+	if (spec.expectsWrite) expect(turn1.written).toBeGreaterThan(0);
+	else expect(turn1.input).toBeGreaterThan(1024);
+
+	const turn2 = await call([
+		...opening,
+		{ role: "assistant", content: turn1.text },
+		{ role: "user", content: "Respond with the single word: beta" },
+	]);
+	expect(turn2.text.length).toBeGreaterThan(0);
+	if (spec.expectsWrite) expect(turn2.read).toBeGreaterThanOrEqual(turn1.written);
+	else expect(turn2.read).toBeGreaterThan(1024);
+}
+
+/**
+ * Two legs of one two-turn caching case ({@link expectPrefixCached}). The local
+ * leg always runs: the real gateway in process, in front of a fake upstream
+ * that keeps a prompt cache by the service's rules (`./caching-upstream.ts`).
+ * The live leg sends the case through a live gateway, and skips unless
+ * `checkAuthGatewayE2EAvailable` finds one.
  */
 export async function describeCachingE2E(spec: CachingE2ECase): Promise<void> {
-	const gateway = await checkAuthGatewayE2EAvailable();
-	describe.skipIf(!gateway.ok)(`auth-gateway e2e: ${spec.title}`, () => {
-		if (!gateway.ok) {
-			console.warn(`[skip] ${spec.title}: ${gateway.reason}`);
-			return;
-		}
-		const token = gateway.token;
+	const timeout = spec.timeoutMs ?? 90_000;
+	describe(`auth-gateway (local gateway, fake upstream): ${spec.title}`, () => {
 		it(
 			"caches the prefix on turn 1 and reads it on turn 2",
 			async () => {
-				// A prepended nonce starts prefix-tree caches cold on every run.
-				const nonce = `${Date.now().toString(36)}-${crypto.randomUUID()}`;
-				const prefix = `[run-nonce: ${nonce}]\n\n${CACHE_PREFIX}`;
-				const call = async (
-					messages: Array<{ role: "user" | "assistant"; content: string }>,
-				): Promise<CachingTurn> => {
-					const body =
-						spec.wire === "messages"
-							? {
-									model: spec.model,
-									max_tokens: 4,
-									system: [{ type: "text", text: prefix, cache_control: { type: "ephemeral" } }],
-									messages,
-								}
-							: {
-									model: spec.model,
-									max_output_tokens: 64,
-									instructions: prefix,
-									input: messages,
-									...(spec.promptCacheKey && { prompt_cache_key: `omp-e2e-${nonce}` }),
-								};
-					const res = await fetch(`${AUTH_GATEWAY_E2E_URL}/v1/${spec.wire}`, {
-						method: "POST",
-						headers: {
-							"Content-Type": "application/json",
-							Authorization: `Bearer ${token}`,
-							"anthropic-version": "2023-06-01",
-						},
-						body: JSON.stringify(body),
-					});
-					const text = await res.text();
-					const parsed = JSON.parse(text) as {
-						error?: { type?: string; message: string };
-						content?: Array<{ type: string; text?: string }>;
-						output?: Array<{ type: string; content?: Array<{ type: string; text?: string }> }>;
-						usage: {
-							input_tokens: number;
-							cache_read_input_tokens?: number;
-							cache_creation_input_tokens?: number;
-							input_tokens_details?: { cached_tokens?: number };
-						};
-					};
-					if (parsed.error) throw new Error(`gateway error (${res.status}): ${parsed.error.message}`);
-					const blocks =
-						spec.wire === "messages"
-							? (parsed.content ?? [])
-							: (parsed.output ?? [])
-									.filter(item => item.type === "message")
-									.flatMap(item => item.content ?? []);
-					return {
-						text: blocks.find(block => block.type === "text" || block.type === "output_text")?.text ?? "",
-						input: parsed.usage.input_tokens,
-						read: parsed.usage.cache_read_input_tokens ?? parsed.usage.input_tokens_details?.cached_tokens ?? 0,
-						written: parsed.usage.cache_creation_input_tokens ?? 0,
-					};
-				};
-
-				const opening = [{ role: "user" as const, content: "Respond with the single word: alpha" }];
-				const turn1 = await call(opening);
-				expect(turn1.text.length).toBeGreaterThan(0);
-				expect(turn1.read).toBe(0);
-				if (spec.expectsWrite) expect(turn1.written).toBeGreaterThan(0);
-				else expect(turn1.input).toBeGreaterThan(1024);
-
-				const turn2 = await call([
-					...opening,
-					{ role: "assistant", content: turn1.text },
-					{ role: "user", content: "Respond with the single word: beta" },
-				]);
-				expect(turn2.text.length).toBeGreaterThan(0);
-				if (spec.expectsWrite) expect(turn2.read).toBeGreaterThanOrEqual(turn1.written);
-				else expect(turn2.read).toBeGreaterThan(1024);
+				await using local = await startLocalCachingGateway();
+				const model = spec.backend === "anthropic" ? LOCAL_ANTHROPIC_MODEL : LOCAL_CODEX_MODEL;
+				await expectPrefixCached(spec, local.url, local.token, model);
 			},
-			spec.timeoutMs ?? 90_000,
+			timeout,
+		);
+	});
+	const gateway = await checkAuthGatewayE2EAvailable();
+	// A found gateway always has its token (see `checkAuthGatewayE2EAvailable`).
+	const token = gateway.ok ? gateway.token : undefined;
+	describe.skipIf(token === undefined)(`auth-gateway e2e: ${spec.title}`, () => {
+		if (token === undefined) {
+			console.warn(`[skip] ${spec.title}: ${gateway.reason}`);
+			return;
+		}
+		it(
+			"caches the prefix on turn 1 and reads it on turn 2",
+			() => expectPrefixCached(spec, AUTH_GATEWAY_E2E_URL, token, spec.model),
+			timeout,
 		);
 	});
 }
