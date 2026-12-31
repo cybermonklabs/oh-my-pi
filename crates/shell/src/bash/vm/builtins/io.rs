@@ -299,6 +299,15 @@ fn plain_len(data: &[u8], raw: bool, delim: Option<u8>, cs: Charset) -> usize {
 		.unwrap_or(data.len())
 }
 
+/// Whether no byte of a multibyte character of `cs` is an ASCII byte, so a
+/// backslash or newline byte is always that character.
+fn ascii_whole(cs: Charset) -> bool {
+	match cs {
+		Charset::Utf8 | Charset::Bytes | Charset::Latin1 => true,
+		Charset::Encoding(enc) => enc.is_single_byte(),
+	}
+}
+
 /// bash's `read` loop over successive chunks of input: backslash
 /// handling, NUL skipping, the delimiter, and the characters `-n` counts.
 /// A multibyte character is read whole (bash's `read_mbchar`), so its
@@ -575,7 +584,12 @@ fn read_line(
 			nchars: want,
 			part,
 			timeout_ns,
-			squeeze_nul: true,
+			// The one byte that ends an open multibyte character is taken as
+			// it is, a NUL or `\` too: it ends the character, and is then
+			// dropped or escapes. Not counting it toward `want` would read
+			// past it.
+			squeeze_nul: st.mb.is_empty(),
+			escapes: (!raw && st.mb.is_empty() && ascii_whole(cs)).then_some(b'\n'),
 			span_parts: true,
 		};
 		let answer = match ctx.probe(probe) {
@@ -872,14 +886,18 @@ fn terminal_size(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc, name: &[u8], default: 
 		.unwrap_or(default)
 }
 
+/// Empty `select` replies one step takes before it gives the turn back.
+const SELECT_REPLIES_PER_STEP: u32 = 16;
+
 /// The next `select` choice: print the menu (first time, or after an
 /// empty reply) and `$PS3`, read a line into `REPLY`. `Ok(None)` at end of
-/// input; `Err` parks the loop op.
+/// input, and on a reply past the input limit, which is reported and ends
+/// the loop with status 1; `Err` parks the loop op.
 pub fn select_next(
 	k: &mut Kernel,
 	vp: &mut Vproc,
 	cx: &mut Cx<'_>,
-	_line: u32,
+	line: u32,
 ) -> Result<Option<(BString, BString)>, Flow> {
 	let Some(rec) = vp.frames.last().and_then(|f| f.loops.last()) else {
 		return Ok(None);
@@ -898,20 +916,21 @@ pub fn select_next(
 		.last_mut()
 		.and_then(|f| f.scratch.take())
 		.unwrap_or_default();
-	let mut part = 0;
+	let mut empty = 0;
 	let result = loop {
 		let p = Probe::Input {
-			fd: 0,
-			delim: Some(b'\n'),
-			lines: 1,
-			nchars: None,
-			part,
-			timeout_ns: None,
+			fd:          0,
+			delim:       Some(b'\n'),
+			lines:       1,
+			nchars:      None,
+			part:        0,
+			timeout_ns:  None,
 			squeeze_nul: false,
-			span_parts: false,
+			escapes:     None,
+			span_parts:  false,
 		};
-		// zsh pages the menu: each page moves `more` on, so a replayed
-		// part computes it again.
+		// zsh pages the menu: each page moves `more` on, so a part run again
+		// after a wait computes it again from the loop's `more`.
 		let zsh_menu = if zsh && print_menu {
 			let columns = terminal_size(k, cx, vp, b"COLUMNS", 80);
 			let lines = terminal_size(k, cx, vp, b"LINES", 24);
@@ -922,6 +941,8 @@ pub fn select_next(
 			None
 		};
 		let answer = if let Some(r) = probe::cached(&sc, &p) {
+			#[cfg(test)]
+			probe::tally::REPLAYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 			r.clone()
 		} else {
 			if sc.probing() != Some(&p) {
@@ -944,8 +965,16 @@ pub fn select_next(
 				},
 			}
 		};
-		let ProbeResult::Input { data, eof, .. } = answer else {
-			break None;
+		let (data, eof) = match answer {
+			ProbeResult::Input { data, eof, .. } => (data, eof),
+			ProbeResult::Bytes(Err(msg)) => {
+				k.diag(cx, vp, line, Diag::Usage { msg: msg.to_string().into() });
+				if let Some(rec) = vp.frames.last_mut().and_then(|f| f.loops.last_mut()) {
+					rec.status = 1;
+				}
+				break None;
+			},
+			_ => break None,
 		};
 		if eof && data.is_empty() {
 			if zsh {
@@ -975,8 +1004,27 @@ pub fn select_next(
 			Level::Dynamic,
 		);
 		if reply.is_empty() {
+			// The menu is shown again and the reply asked again. The loop
+			// keeps where the menu is (`first`, `more`) and its scratch starts
+			// over, so endless empty replies (`yes '' | select …`) keep no
+			// answer and none is replayed; every so many it gives the turn
+			// back, as input that is always there never makes it wait.
+			if let Some(rec) = vp.frames.last_mut().and_then(|f| f.loops.last_mut())
+				&& let LoopKind::Select { first, more: m, .. } = &mut rec.kind
+			{
+				*first = true;
+				*m = more;
+			}
+			sc.recycle();
 			print_menu = true;
-			part += 1;
+			empty += 1;
+			if empty == SELECT_REPLIES_PER_STEP {
+				if let Some(f) = vp.frames.last_mut() {
+					f.scratch = Some(sc);
+				}
+				k.waker.wake_by_ref();
+				return Err(Flow::Block(crate::bash::event::WaitKey::Read { fd: 0 }));
+			}
 			continue;
 		}
 		let choice = if zsh {

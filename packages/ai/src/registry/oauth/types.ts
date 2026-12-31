@@ -26,6 +26,16 @@ export type OAuthCredentials = {
 	/** Human-readable organization name for display (may embed the email). */
 	orgName?: string;
 	/**
+	 * Workspace inside {@link orgId} the token is scoped to. An Anthropic Console login records it; it keeps that
+	 * grant apart from a subscription grant of the same organization.
+	 */
+	workspaceId?: string;
+	/**
+	 * The login that minted this grant, when it is stored under another provider (`store-as`). The grant refreshes
+	 * through this login's client and token endpoint.
+	 */
+	loginProvider?: string;
+	/**
 	 * Account residency region (e.g. `"eu"`), when the provider is
 	 * region-partitioned. Captured at login; refreshed identity may update it
 	 * when the account migrates, while failed lookups preserve the stored value.

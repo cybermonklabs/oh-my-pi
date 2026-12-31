@@ -535,6 +535,16 @@ describe("live session offline mode", () => {
 		expect(usageEntries).toEqual([expect.objectContaining({ provider: "stencil", usage: { seconds: 23 } })]);
 	});
 
+	test("auto never runs on the openai provider's key, also for an openai session", async () => {
+		const auto = controllerFor(Settings.isolated({ "models.offline": true }), "openai");
+		await expect(auto.controller.start()).rejects.toThrow("requires live.endpoint, or the session provider");
+		expect(auto.endpoints).toEqual([]);
+		const chosen = controllerFor(Settings.isolated({ "models.offline": true, "live.provider": "openai" }), "openai");
+		await chosen.controller.start();
+		expect(chosen.providers).toEqual(["openai"]);
+		await chosen.controller.stop();
+	});
+
 	test("refuses a forced provider other than the session's", async () => {
 		const { controller, endpoints } = controllerFor(
 			Settings.isolated({ "models.offline": true, "live.provider": "codex" }),

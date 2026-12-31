@@ -28,6 +28,7 @@ import {
 	type LiveClientMessage,
 	type LiveServerEvent,
 } from "./protocol";
+import { OPENAI_LIVE_MODEL } from "./public-protocol";
 import { OUTPUT_RELEASE_MS, OutputActivity } from "./output-activity";
 import { listHostAudioDevices } from "./devices";
 import { type RemoteAudioEndpoints, remoteAudioEndpoints } from "./remote-audio";
@@ -39,6 +40,7 @@ import {
 	cfgLiveProvider,
 	liveAudioProcessing,
 	liveHostDeviceChoice,
+	liveIdleStopMinutes,
 } from "./settings";
 import {
 	type LiveCall,
@@ -61,6 +63,12 @@ import type { LivePhase } from "../modes/view-model/apps/live-visualizer";
 /** Voice turns handed to the coding agent with each delegation: the newest ones within both caps. */
 const DELEGATION_CONTEXT_MAX_TURNS = 12;
 const DELEGATION_CONTEXT_MAX_CHARS = 2000;
+/**
+ * The same on OpenAI's API, whose requests hold only the user's last turn: what the user said before it, in however
+ * many turns the voice's "mm-hm" split it, has to reach the agent whole.
+ */
+const OPENAI_CONTEXT_MAX_TURNS = 200;
+const OPENAI_CONTEXT_MAX_CHARS = 16_000;
 /** Spoken as is on a custom endpoint. */
 const DROPPED_REQUEST_REPLY =
 	"That request was not carried out, because the session was being replaced. Please say it again.";
@@ -289,6 +297,8 @@ export class LiveSessionController {
 	#candidate: { delegationId: string; text: string; key: string } | undefined;
 	/** {@link answerKey}s of assistant messages already delivered as final answers. */
 	readonly #deliveredAnswers = new Set<string>();
+	/** Whether the agent's open run answered a delegation. */
+	#spokenRun = false;
 	/** Finished voice turns since the previous delegation. */
 	#voiceTurns: LiveTurn[] = [];
 	/** Latest delegation whose own spoken turn had not finished when it was created. */
@@ -392,7 +402,8 @@ export class LiveSessionController {
 		}
 
 		try {
-			this.#endpoint = await resolveLiveEndpoint(this.#session.settings);
+			const { settings } = this.#session;
+			if (cfgLiveProvider.get(settings) !== "openai") this.#endpoint = await resolveLiveEndpoint(settings);
 			if (!this.#endpoint) this.#voiceModel = await this.#resolveVoiceModel();
 			if (this.#socketAudio && (this.#sdpOffer !== undefined || this.#requestedRoute?.kind === "remote")) {
 				throw new Error(HOST_AUDIO_ONLY);
@@ -517,6 +528,8 @@ export class LiveSessionController {
 			this.#reconnecting = true;
 			this.#refreshAudioPhase();
 			const retired = this.#pendingDelegations.splice(0).map(entry => entry.id);
+			// Their answers are still owed: spoken as updates once the new media stands.
+			if (retired.length > 0) this.#spokenRun = true;
 			this.#answering = undefined;
 			this.#candidate = undefined;
 			logger.info("Live call switching", {
@@ -624,7 +637,13 @@ export class LiveSessionController {
 		};
 		const transport: LiveCall = this.#socketAudio
 			? new VoiceTransport(options)
-			: new LiveTransport({ ...options, endpoint: this.#endpoint, provider: this.#provider, sdpOffer });
+			: new LiveTransport({
+					...options,
+					endpoint: this.#endpoint,
+					provider: this.#provider,
+					registry: this.#session.modelRegistry,
+					sdpOffer,
+				});
 		this.#transport = transport;
 		this.#mediaIndex += 1;
 		this.#route = route;
@@ -1004,7 +1023,14 @@ export class LiveSessionController {
 		} else {
 			this.#awaitingRequestTurn = { delegationId, request: normalized };
 		}
-		return newestTurns(turns, DELEGATION_CONTEXT_MAX_TURNS, DELEGATION_CONTEXT_MAX_CHARS);
+		const { maxTurns, maxChars } = this.#contextLimits;
+		return newestTurns(turns, maxTurns, maxChars);
+	}
+
+	get #contextLimits(): { maxTurns: number; maxChars: number } {
+		return this.#provider === "openai"
+			? { maxTurns: OPENAI_CONTEXT_MAX_TURNS, maxChars: OPENAI_CONTEXT_MAX_CHARS }
+			: { maxTurns: DELEGATION_CONTEXT_MAX_TURNS, maxChars: DELEGATION_CONTEXT_MAX_CHARS };
 	}
 
 	/** Keeps and persists one finished voice turn. */
@@ -1020,7 +1046,7 @@ export class LiveSessionController {
 		if (!delegationId) {
 			this.#voiceTurns.push({ role, text });
 			// One spare turn: a trailing request turn is dropped before the cap applies.
-			const excess = this.#voiceTurns.length - (DELEGATION_CONTEXT_MAX_TURNS + 1);
+			const excess = this.#voiceTurns.length - (this.#contextLimits.maxTurns + 1);
 			if (excess > 0) this.#voiceTurns.splice(0, excess);
 		}
 		logger.debug("Live transcript", { role, text, delegationId });
@@ -1034,14 +1060,16 @@ export class LiveSessionController {
 	async #resolveProvider(): Promise<LiveProvider> {
 		const choice = cfgLiveProvider.get(this.#session.settings);
 		if (choice === "auto" && cfgOffline.get(this.#session.settings)) {
-			return liveProviderOf(this.#session.model?.provider) ?? "codex";
+			return liveProviderOf(this.#session.model?.provider) === "stencil" ? "stencil" : "codex";
 		}
 		return await resolveLiveProvider(choice, this.#session.modelRegistry.authStorage);
 	}
 
-	/** The voice model the settings pick: Codex's own, or `live.model` on Stencil Cloud. */
+	/** The voice model the settings pick: `live.model` on Stencil Cloud, elsewhere the service's own. */
 	async #resolveVoiceModel(): Promise<LiveVoiceModel> {
-		return (await this.#resolveProvider()) === "codex" ? LIVE_MODEL : cfgLiveModel.get(this.#session.settings);
+		const provider = await this.#resolveProvider();
+		if (provider === "stencil") return cfgLiveModel.get(this.#session.settings);
+		return provider === "openai" ? OPENAI_LIVE_MODEL : LIVE_MODEL;
 	}
 
 	/** The model the call is recorded under; a custom endpoint's as Codex's. */
@@ -1073,7 +1101,7 @@ export class LiveSessionController {
 	#assertProviderAllowed(model = this.#voiceModel): void {
 		if (!this.#providerAllowed(model)) {
 			throw new Error(
-				"Live audio in offline mode requires live.endpoint, or the session provider of the live service: openai-codex for Codex, stencil for Stencil Cloud.",
+				"Live audio in offline mode requires live.endpoint, or the session provider of the live service: openai-codex for Codex, stencil for Stencil Cloud, openai for OpenAI's API.",
 			);
 		}
 	}
@@ -1112,6 +1140,7 @@ export class LiveSessionController {
 			this.#activeTools.clear();
 			this.#pushLiveState();
 			this.#deliverAtEnd(event.messages);
+			if (event.type === "agent_end") this.#spokenRun = false;
 			this.#noteActivity();
 		}
 	}
@@ -1126,6 +1155,7 @@ export class LiveSessionController {
 			this.#deliverFinal(candidate.delegationId, candidate.text, candidate.key, "early");
 		}
 		this.#answering = newest;
+		if (newest !== undefined) this.#spokenRun = true;
 	}
 
 	#finishAnswer(message: AssistantMessage): void {
@@ -1136,8 +1166,10 @@ export class LiveSessionController {
 		if (!text) return;
 		const key = answerKey(message, text);
 		if (!pending) {
-			// Nothing pending claims it: background work reporting back, or a prompt typed during the call.
-			if (message.stopReason !== "toolUse") this.#deliverUpdate(text, key);
+			// Nothing pending claims it: background work reporting back, or a prompt typed during the call. OpenAI's
+			// API runs in sessions that other agents write to: there the voice says only what a spoken request led to.
+			const spoken = message.stopReason !== "toolUse" && (this.#provider !== "openai" || this.#spokenRun);
+			if (spoken) this.#deliverUpdate(text, key);
 			return;
 		}
 		if (pending.whileBusy) {
@@ -1232,7 +1264,8 @@ export class LiveSessionController {
 			this.#startTranscriptTurn(role);
 			next = text;
 		} else if (wasFinal) {
-			if (text === current || current.endsWith(text)) return;
+			// Codex can repeat a line it has finished; OpenAI's API sends each once, so there a second "yes" is a new line.
+			if (this.#provider !== "openai" && (text === current || current.endsWith(text))) return;
 			this.#startTranscriptTurn(role);
 			next = text;
 		} else if (text.startsWith(current)) {
@@ -1252,7 +1285,7 @@ export class LiveSessionController {
 		if (!current) {
 			this.#startTranscriptTurn(role);
 		} else if (wasFinal) {
-			if (text === current) return;
+			if (this.#provider !== "openai" && text === current) return;
 			this.#startTranscriptTurn(role);
 		}
 		const next = !wasFinal && current.startsWith(text) && current.length > text.length ? current : text;
@@ -1313,7 +1346,7 @@ export class LiveSessionController {
 		// A callback during startup may already have stopped the call, leaving nothing to unsubscribe this.
 		if (this.#stopped || this.#sdpOffer !== undefined) return;
 		const settings = this.#session.settings;
-		this.#idleMinutes = cfgLiveIdleStopMinutes.get(settings);
+		this.#idleMinutes = liveIdleStopMinutes(settings, this.#provider);
 		this.#unlistenIdleStop = cfgLiveIdleStopMinutes.listen(settings, minutes =>
 			this.#guardEvent(() => {
 				this.#idleMinutes = minutes;

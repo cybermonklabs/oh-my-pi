@@ -9,7 +9,10 @@ import type { SessionStopEvent, SessionStopEventResult } from "@oh-my-pi/pi-codi
 import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession, AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { CompactionMethod } from "@oh-my-pi/pi-coding-agent/session/compaction/types";
-import { cfgCompactionMethodOrder } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import {
+	cfgCompactionMethodOrder,
+	cfgCompactionRemoteEndpoint,
+} from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
@@ -364,6 +367,19 @@ describe("automatic compaction method chain", () => {
 		// The first turn's shakes, then the new order before the next request.
 		expect(state.methods.slice(0, 6)).toEqual(["shake", "shake", "shake", "shake", "shake", "smolscan"]);
 		expect(state.passesBefore[5]).toBe(5);
+	});
+
+	it("walks the chain a manual pass resolved when the method order gets shorter while its first method runs", async () => {
+		const state = await start(["remote", "handoff", "shake"], [], largeLastTurn, false);
+		cfgCompactionRemoteEndpoint.override(state.session.settings, "http://127.0.0.1:1/compact");
+		const compact = vi.spyOn(compactionModule, "compact").mockImplementationOnce(async () => {
+			cfgCompactionMethodOrder.override(state.session.settings, ["remote", "soft"]);
+			throw new Error("the first method failed");
+		});
+		compact.mockImplementation(async preparation => compactionResult(preparation));
+
+		expect((await state.session.compact()).summary).toBeTruthy();
+		expect(compact).toHaveBeenCalledTimes(2);
 	});
 
 	it("does not hold a failure against a model that replaced the one the pass measured", async () => {

@@ -13,6 +13,7 @@ import { EpisodicGraph } from "./episodic-graph";
 import { embedQuery, type Vector } from "./embeddings";
 import {
 	isPiAiModel,
+	type MnemopiDispatchOptions,
 	type MnemopiEmbeddingRuntimeOptions,
 	type MnemopiLlmCompletion,
 	type MnemopiLlmRuntimeOptions,
@@ -21,7 +22,7 @@ import {
 	withMnemopiRuntimeOptions,
 } from "./runtime-options";
 
-export interface MnemopiOptions {
+export interface MnemopiOptions extends MnemopiDispatchOptions {
 	readonly db?: Database;
 	readonly dbPath?: string;
 	readonly db_path?: string;
@@ -292,10 +293,11 @@ function resolveRuntimeOptions(options: MnemopiOptions): ResolvedMnemopiRuntimeO
 	}
 
 	const debug = options.debug ? true : undefined;
-	if (embeddings === undefined && llm === undefined && debug === undefined) {
+	const { beforeDispatch, dispatchHeld } = options;
+	if (embeddings === undefined && llm === undefined && debug === undefined && beforeDispatch === undefined) {
 		return undefined;
 	}
-	return { embeddings, llm, debug };
+	return { embeddings, llm, debug, beforeDispatch, dispatchHeld };
 }
 
 let defaultInstance: Mnemopi | null = null;

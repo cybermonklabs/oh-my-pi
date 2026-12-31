@@ -289,6 +289,82 @@ describe("image requests by catalog model", () => {
 		expect(requests).toHaveLength(1);
 	});
 
+	// After OpenAI refuses the prompt with `cyber_policy`, the image request's own walk passes over the next OpenAI image
+	// route and answers on xAI (`refusal-walk.ts`). Control: an ordinary 503 walks both OpenAI routes.
+	it.each([
+		[
+			"a cyber_policy refusal",
+			400,
+			{ error: { code: "cyber_policy", message: "flagged for cybersecurity risk" } },
+			false,
+		],
+		["an ordinary 503 (control)", 503, { error: { message: "upstream unavailable" } }, true],
+	] as const)("after %s the image walk reaches xAI", async (_label, status, body, triesSecondOpenAi) => {
+		const openai = catalogModel("openai", "gpt-image-1", "openai-images");
+		const openaiMini = catalogModel("openai", "gpt-image-1-mini", "openai-images");
+		const grok = catalogModel("xai", "grok-2-image", "openai-images");
+		expect(openai.identity.class).toBe("openai");
+		expect(openaiMini.identity.class).toBe("openai");
+		expect(grok.identity.class).not.toBe("openai");
+		const settings = Settings.isolated({
+			modelRoles: { image: "openai/gpt-image-1" },
+			"retry.fallbackChains": { image: ["openai/gpt-image-1-mini", "xai/grok-2-image"] },
+		});
+		const sent: string[] = [];
+		const fetch: FetchImpl = async (input, init) => {
+			sent.push(String(JSON.parse(String(init?.body)).model));
+			return String(input).startsWith("https://xai.example") ? imageResponse() : Response.json(body, { status });
+		};
+		const result = await generate(createContext({ models: [openai, openaiMini, grok], settings, fetch }));
+		expect(result.details?.model).toBe("grok-2-image");
+		// The requests that went out, by model: after the refusal, none to the other OpenAI image route.
+		expect(sent).toEqual(
+			triesSecondOpenAi ? ["gpt-image-1", "gpt-image-1-mini", "grok-2-image"] : ["gpt-image-1", "grok-2-image"],
+		);
+	});
+
+	// The hosted Responses path (an OpenAI image model behind a chat carrier) carries the refusal's code too, also when
+	// its message does not name it: the walk passes over the next OpenAI image route and answers on xAI.
+	it("after a cyber_policy refusal on the hosted path the image walk reaches xAI", async () => {
+		const openai = catalogModel("openai", "gpt-image-1", "openai-responses");
+		const openaiMini = catalogModel("openai", "gpt-image-1-mini", "openai-responses");
+		const grok = catalogModel("xai", "grok-2-image", "openai-images");
+		const carrier = catalogModel("openai", "gpt-5.5", "openai-responses", "chat");
+		const settings = Settings.isolated({
+			modelRoles: { image: "openai/gpt-image-1" },
+			"retry.fallbackChains": { image: ["openai/gpt-image-1-mini", "xai/grok-2-image"] },
+		});
+		const sent: string[] = [];
+		const fetch: FetchImpl = async (input, init) => {
+			const body = JSON.parse(String(init?.body)) as { model?: string; tools?: Array<{ model?: string }> };
+			sent.push(body.tools?.[0]?.model ?? body.model ?? String(input));
+			return String(input).startsWith("https://xai.example")
+				? imageResponse()
+				: Response.json({ error: { code: "cyber_policy", message: "Request rejected." } }, { status: 400 });
+		};
+		const ctx = createContext({ models: [openai, openaiMini, grok, carrier], settings, fetch, activeModel: carrier });
+		expect((await generate(ctx)).details?.model).toBe("grok-2-image");
+		expect(sent).toEqual(["gpt-image-1", "grok-2-image"]);
+	});
+
+	// A request with no route of another family left ends on the refusal, with one OpenAI send.
+	it("ends on a cyber_policy refusal when only OpenAI image routes are left", async () => {
+		const openai = catalogModel("openai", "gpt-image-1", "openai-images");
+		const openaiMini = catalogModel("openai", "gpt-image-1-mini", "openai-images");
+		const { run, requests } = imageClient(
+			{ models: [openai, openaiMini], settings: imageRole(openai, openaiMini) },
+			() =>
+				Response.json(
+					{ error: { code: "cyber_policy", message: "flagged for cybersecurity risk" } },
+					{ status: 400 },
+				),
+		);
+		const error = await run().catch((cause: unknown) => cause);
+		if (!(error instanceof AggregateError)) throw new Error("Expected an exhausted image chain");
+		expect(error.message).toContain("flagged for cybersecurity risk");
+		expect(requests.map(req => req.body.model)).toEqual(["gpt-image-1"]);
+	});
+
 	it("falls back from missing OpenAI edits to generations, forwarding the selected model and references", async () => {
 		const { run, requests } = imageClient({ models: [first], settings: imageRole(first) }, index =>
 			index === 0 ? new Response("missing edits", { status: 404 }) : imageResponse(),

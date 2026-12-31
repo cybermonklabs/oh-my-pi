@@ -465,6 +465,20 @@ describe("subagent runs routed into pooled workers", () => {
 		const woken = mirrorOf(AgentRegistry.global().get("Parked")?.session);
 		expect(woken).not.toBe(revived);
 		expect(pool.forThread(woken.home)?.alive).toBe(true);
+		// The worker owes the message a turn: asked, it says so, and main's copy agrees once the answer arrives.
+		expect(await woken.ircWakesPendingNow()).toBe(true);
+		expect(woken.ircWakesPending).toBe(true);
+		// Main hears when the wake ends, from the worker's next publish.
+		const wakesEnded = Promise.withResolvers<void>();
+		const stopWatching = woken.subscribeWakeState(() => {
+			if (!woken.ircWakesPending) wakesEnded.resolve();
+		});
+		try {
+			await wakesEnded.promise;
+		} finally {
+			stopWatching();
+		}
+		expect(await woken.ircWakesPendingNow()).toBe(false);
 		// Let the wake turn settle before teardown.
 		await waitFor(() => !woken.isStreaming && !woken.ircWakesPending);
 	});

@@ -6,11 +6,12 @@ import { register, type ScopeLike } from "../config/registry";
 import { LIVE_VOICE_MODELS } from "./models";
 import { STENCIL_LIVE_MODEL } from "./public-protocol";
 import type { HostDeviceChoice } from "./routes";
+import type { LiveProvider } from "./transport";
 import { STENCIL_VOICE_MODEL } from "./voice-protocol";
 import { LIVE_VOICE_OPTIONS } from "./voices";
 
-/** Values of `live.provider`: which service runs live calls when `live.endpoint` is unset. */
-export const LIVE_PROVIDER_CHOICES = ["auto", "codex", "stencil"] as const;
+/** Values of `live.provider`: which service runs live calls; `live.endpoint` overrides all but `openai`. */
+export const LIVE_PROVIDER_CHOICES = ["auto", "codex", "stencil", "openai"] as const;
 export type LiveProviderChoice = (typeof LIVE_PROVIDER_CHOICES)[number];
 
 export const cfgLiveProvider = register({
@@ -18,11 +19,12 @@ export const cfgLiveProvider = register({
 	type: "enum",
 	values: LIVE_PROVIDER_CHOICES,
 	default: "auto",
+	env: "OMP_LIVE_PROVIDER",
 	ui: {
 		tab: "providers",
 		group: "Services",
 		label: "Live Provider",
-		description: "Service that runs live voice calls; live.endpoint overrides it",
+		description: "Service that runs live voice calls; live.endpoint overrides it, except on OpenAI API",
 		options: [
 			{
 				value: "auto",
@@ -34,6 +36,11 @@ export const cfgLiveProvider = register({
 				value: "stencil",
 				label: "Stencil Cloud",
 				description: "GPT-Live through Stencil Cloud, billed to your omp pass",
+			},
+			{
+				value: "openai",
+				label: "OpenAI API",
+				description: "GPT-Live on the openai provider's base URL and key, billed to that key",
 			},
 		],
 	},
@@ -51,7 +58,7 @@ export const cfgLiveModel = register({
 		tab: "providers",
 		group: "Services",
 		label: "Live Model",
-		description: "Voice model of live calls on Stencil Cloud; Codex and a custom live endpoint use their own",
+		description: "Voice model of live calls on Stencil Cloud; every other service and endpoint uses its own",
 		options: [
 			{
 				value: STENCIL_LIVE_MODEL,
@@ -220,7 +227,7 @@ export const cfgLiveIdleStopMinutes = register({
 		group: "Services",
 		label: "Live Idle Stop",
 		description:
-			"End a live call whose audio runs on this machine or a Tern viewer after this many minutes without speech or agent work (a muted call still bills by the minute); 0 keeps calls open until you end them",
+			"End a live call whose audio runs on this machine or a Tern viewer after this many minutes without speech or agent work (a muted call still bills by the minute); 0 keeps calls open until you end them. A call on OpenAI API ends after 15 minutes until this is set",
 		options: [
 			{ value: "0", label: "Never" },
 			{ value: "2", label: "2 minutes" },
@@ -232,6 +239,15 @@ export const cfgLiveIdleStopMinutes = register({
 		],
 	},
 });
+
+/** Quiet minutes that end a call on OpenAI's API while `live.idleStopMinutes` is not set. */
+const OPENAI_IDLE_STOP_MINUTES = 15;
+
+/** Quiet minutes that end a call on `provider` (undefined: a custom endpoint); 0 keeps it open. */
+export function liveIdleStopMinutes(scope: ScopeLike, provider: LiveProvider | undefined): number {
+	if (provider === "openai" && !cfgLiveIdleStopMinutes.isConfigured(scope)) return OPENAI_IDLE_STOP_MINUTES;
+	return cfgLiveIdleStopMinutes.get(scope);
+}
 
 /** The host devices the live settings name; unset fields are the system defaults. */
 export function liveHostDeviceChoice(scope: ScopeLike): HostDeviceChoice {
@@ -255,7 +271,11 @@ export function liveAudioProcessing(scope: ScopeLike): LiveAudioProcessing {
 	};
 }
 
-/** The voice a live session asks for: an explicit choice, else the `live.voice` setting; unset uses the account's voice. */
+/**
+ * The voice a live session asks for: an explicit choice, else the `live.voice` setting; unset uses the account's
+ * voice. None on OpenAI's API, which has other voices and uses its own.
+ */
 export function resolveLiveVoice(scope: ScopeLike, voice?: string): string | undefined {
+	if (cfgLiveProvider.get(scope) === "openai") return undefined;
 	return voice?.trim() || cfgLiveVoice.get(scope).trim() || undefined;
 }

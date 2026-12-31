@@ -1,4 +1,4 @@
-import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { agentPauseGate, type ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Api, ApiKey, AuthStorage, Model } from "@oh-my-pi/pi-ai";
 import { completeSimple } from "@oh-my-pi/pi-ai";
 import { toError } from "@oh-my-pi/pi-utils";
@@ -119,6 +119,7 @@ export class OmpCommitInference implements CommitInference {
 		const journal = journalCompletion(this.#usageLedger, { purpose: `commit:${request.operation}` });
 		let lastError: Error | undefined;
 		for (let attempt = 1; attempt <= Math.max(1, this.#config.maxRetries); attempt += 1) {
+			await agentPauseGate.waitOutUserPause(this.#signal);
 			this.#signal?.throwIfAborted();
 			let responseText = "";
 			try {
@@ -137,6 +138,7 @@ export class OmpCommitInference implements CommitInference {
 						maxTokens: 16_384,
 						reasoning,
 						signal,
+						beforeDispatch: agentPauseGate.userPauseHold(signal),
 						oneOff: true,
 					},
 				);

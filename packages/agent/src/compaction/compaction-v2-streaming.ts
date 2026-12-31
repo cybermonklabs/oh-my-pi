@@ -27,6 +27,7 @@ import {
 	parseAzureDeploymentNameMap,
 	resolveOpenAIRequestSetup,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
 import { openOpenAIResponsesCompactionEventStream } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { ResponsesWebSocketTransportError } from "@oh-my-pi/pi-ai/providers/responses-websocket-connection";
 import {
@@ -36,6 +37,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/openai-wire-prefix";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
+import { resolveOpenAIVendorBaseUrl, vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
 import { applyCodexRequestHeaders, CODEX_BASE_URL, OPENAI_HEADER_VALUES } from "@oh-my-pi/pi-catalog/wire/codex";
@@ -124,7 +126,7 @@ export function getCompactionV2Endpoint(model: Model): string | undefined {
 	if (api === "openai-codex-responses" || model.provider === "openai-codex") {
 		return resolveOpenAiCodexResponsesEndpoint(model.baseUrl);
 	}
-	return resolveOpenAiResponsesEndpoint(model.baseUrl, model.provider);
+	return resolveOpenAiResponsesEndpoint(resolveOpenAIVendorBaseUrl(model.provider, model.baseUrl));
 }
 
 /** Check whether a model can use streaming V2 compaction. */
@@ -195,9 +197,8 @@ function shouldUseOpenAIResponsesWebSocketTransport(model: Model): model is Mode
 	);
 }
 
-function resolveOpenAiResponsesEndpoint(baseUrl: string | undefined, provider?: string): string {
-	const envBase = provider === "openai" ? $env.OPENAI_BASE_URL?.trim() : undefined;
-	const rawBase = baseUrl && baseUrl.length > 0 ? baseUrl : envBase || "https://api.openai.com/v1";
+function resolveOpenAiResponsesEndpoint(baseUrl: string | undefined): string {
+	const rawBase = baseUrl && baseUrl.length > 0 ? baseUrl : "https://api.openai.com/v1";
 	const normalizedBase = rawBase.replace(/\/+$/, "");
 	if (normalizedBase.endsWith("/responses")) return normalizedBase;
 	return `${normalizedBase}/responses`;
@@ -350,8 +351,9 @@ export async function requestCompactionV2Streaming(
 		isolateCompactionTransport?: boolean;
 	},
 ): Promise<CompactionV2Response> {
+	model = withOpenAIVendorBaseUrl(model);
+	let fetchImpl: FetchImpl = vendorRequestFetch(options?.fetch, isRedirectedOpenAIModel(model), globalThis.fetch);
 	model = await withResolvedHeaders(model, signal);
-	let fetchImpl: FetchImpl = options?.fetch ?? globalThis.fetch;
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
 		({
 			model,
@@ -595,7 +597,7 @@ function buildCompactionV2Transport(
 			!hasExplicitEndpointOverride &&
 			setup.baseUrl
 		) {
-			resolvedEndpoint = resolveOpenAiResponsesEndpoint(setup.baseUrl, model.provider);
+			resolvedEndpoint = resolveOpenAiResponsesEndpoint(setup.baseUrl);
 		}
 	}
 	if (api === "openai-codex-responses" || model.provider === "openai-codex") {

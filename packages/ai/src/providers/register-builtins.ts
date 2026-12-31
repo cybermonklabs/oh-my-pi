@@ -13,6 +13,7 @@ import {
 	getStreamFirstEventTimeoutMs,
 	getStreamIdleTimeoutMs,
 	iterateWithIdleTimeout,
+	onRequestHeld,
 } from "../utils/idle-iterator";
 import type * as BedrockProvider from "./amazon-bedrock";
 import type * as CursorProvider from "./cursor";
@@ -134,7 +135,7 @@ function forwardStream<TApi extends Api>(
 			// Providers with a server-driven local tool bridge (e.g. the Cursor
 			// exec channel) mark their stream busy while a local tool runs; the
 			// watchdog must not read that silence as a provider stall (#4593).
-			const localWorkSource = source instanceof EventStreamImpl ? source : undefined;
+			if (source instanceof EventStreamImpl) target.forwardLocalWorkFrom(source);
 			const watchedSource = iterateWithIdleTimeout(source, {
 				idleTimeoutMs,
 				firstItemTimeoutMs,
@@ -150,7 +151,7 @@ function forwardStream<TApi extends Api>(
 				// `idleTimeoutMs` while we're still legitimately waiting on the model's
 				// first response (slow first-token from reasoning models, cold proxies, etc.).
 				isProgressItem: event => (event as AssistantMessageEvent).type !== "start",
-				localWork: localWorkSource,
+				localWork: target,
 			});
 
 			for await (const event of watchedSource) {
@@ -234,6 +235,8 @@ function createLazyProviderStream<TModule, TApi extends Api>(
 			.then(mod => {
 				const abortTracker = createAbortSourceTracker(streamOptions.signal);
 				const providerOptions: OptionsForApi<TApi> = { ...streamOptions, signal: abortTracker.requestSignal };
+				// The shared watchdog bounds the provider's silence: a request kept back at a dispatch hold is our own wait.
+				onRequestHeld(abortTracker.requestSignal, wait => void outer.trackLocalWork(wait).catch(() => {}));
 				const inner = pick(mod)(model, context, providerOptions);
 				forwardStream(outer, inner, model, streamOptions, abortTracker, limits);
 			})

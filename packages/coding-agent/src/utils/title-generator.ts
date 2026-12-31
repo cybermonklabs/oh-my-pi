@@ -16,6 +16,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-retry";
 import { MarkupHealingScanner } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { SPINNER_FRAMES } from "../modes/view-model/theme/symbols";
 import { $env, isTerminalHeadless, isWsl, logger, prompt } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -322,6 +323,10 @@ export async function generateSessionTitle(
 	// fails (download missing, runtime crash, abort, or no output), leave the
 	// session untitled rather than advancing into a paid fallback candidate.
 	try {
+		if (agentPauseGate.userPauseHolds) {
+			await agentPauseGate.waitOutUserPause(signal);
+			signal?.throwIfAborted();
+		}
 		const started = performance.now();
 		let localTitle: string | null;
 		if (signal) {
@@ -392,6 +397,9 @@ async function generateTitleOnlineWithModels(
 	// markers work uniformly everywhere.
 	const systemPrompt = titleSystemPrompt ? [titleSystemPrompt, TITLE_MARKER_INSTRUCTION] : [TITLE_SYSTEM_PROMPT];
 	const userMessage = formatTitleUserMessage(firstMessage);
+	// After OpenAI refuses the title request with `cyber_policy`, this request's walk skips its other OpenAI and
+	// unknown-family models (`refusal-walk.ts`).
+	const walk = new RefusalWalk();
 
 	// Walk the models in order. A model with a usable later model fast-fails its
 	// rate limit and the walk moves on; the last usable model keeps its provider
@@ -425,6 +433,8 @@ async function generateTitleOnlineWithModels(
 	// earlier attempt's look-ahead may have changed since.
 	const laterModelUsable = async (from: number): Promise<boolean> => {
 		for (let index = from; index < models.length; index++) {
+			// A model the walk will skip serves no fallback.
+			if (walk.skips(models[index])) continue;
 			if (await resolveKey(models[index])) return true;
 		}
 		return false;
@@ -447,6 +457,13 @@ async function generateTitleOnlineWithModels(
 				reason: "aborted",
 			});
 			return null;
+		}
+		if (walk.skips(model)) {
+			logger.debug("title-generator: skipped after a cyber_policy refusal", {
+				...modelContext,
+				reason: "refused-content",
+			});
+			continue;
 		}
 
 		try {
@@ -532,6 +549,7 @@ async function generateTitleOnlineWithModels(
 			}
 
 			if (response.stopReason === "error") {
+				walk.note(model, response);
 				logger.warn("title-generator: response error", {
 					...modelContext,
 					reason: "provider-response-error",
@@ -575,6 +593,7 @@ async function generateTitleOnlineWithModels(
 				});
 				return null;
 			}
+			walk.note(model, err);
 			logger.warn("title-generator: error", {
 				...modelContext,
 				reason: "exception",

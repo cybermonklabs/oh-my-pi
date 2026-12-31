@@ -234,13 +234,19 @@ export interface Row {
 	count?: number;
 }
 
+/**
+ * Registers `name` once per target. A row given `releaseTwo`, the reason this release does not meet it, runs as
+ * `it.failing`: it stays green while it fails, and turns the run red once it passes, so the mark comes off with the fix.
+ */
 export function inventory(
 	name: string,
 	scenario: (target: Target, dir: TempDir) => Row,
 	targets: readonly Target[] = TARGETS,
+	releaseTwo?: `release 2: ${string}`,
 ): void {
+	const register = releaseTwo === undefined ? it : it.failing;
 	for (const target of targets) {
-		it(
+		register(
 			`${name} / ${target.name}`,
 			async () => {
 				using dir = TempDir.createSync("@pi-append-only-");
@@ -940,6 +946,7 @@ export async function withSwitchingSession(
 	settings: Record<string, unknown>,
 	reply: Reply | undefined,
 	steps: (fixture: SessionFixture, capture: CapturedRequests) => Promise<void>,
+	options: CreateAgentSessionOptions = {},
 ): Promise<void> {
 	using dir = TempDir.createSync("@pi-append-only-");
 	await writeModels(dir, target);
@@ -949,7 +956,7 @@ export async function withSwitchingSession(
 		await withSession(
 			dir,
 			target,
-			{ settings: Settings.isolated({ ...defaultSettings, ...settings }) },
+			{ ...options, settings: Settings.isolated({ ...defaultSettings, ...settings }) },
 			fixture => steps(fixture, capture),
 			() => undefined,
 		);

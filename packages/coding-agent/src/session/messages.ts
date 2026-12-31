@@ -56,6 +56,7 @@ export {
 	resolveAbortLabel,
 	isCustomMessageContent,
 	normalizeCustomMessagePayload,
+	withdrawalTagOf,
 	type BashExecutionMessage,
 	type PythonExecutionMessage,
 	type CustomMessage,
@@ -1624,6 +1625,8 @@ export interface ContextViewMessage {
 	/** The message this one was converted from: a turn put back after `sourceIndex`, else the message there. */
 	sourceMessage: AgentMessage;
 	convertedIndex: number;
+	/** With `anyReader`: a turn only that option keeps, one `model` is not sent (an interrupted-thinking quote). */
+	readerOnly?: true;
 }
 
 /**
@@ -1639,17 +1642,38 @@ export interface ContextViewMessage {
  * reporting them from `convertToLlm` would add a per-message callback and
  * disable its cache shortcuts, a cost every request would pay even when
  * `/context` is never opened.
+ *
+ * `anyReader` keeps every turn some model is sent, the interrupted-thinking
+ * quotes `model` would not read included (marked `readerOnly`): for state
+ * about turns that must hold across a model switch.
  */
-export function convertMessagesForContextView(messages: AgentMessage[], model?: Model): ContextViewMessage[] {
+export function convertMessagesForContextView(
+	messages: AgentMessage[],
+	model?: Model,
+	options?: { anyReader?: boolean },
+): ContextViewMessage[] {
 	const modelMessages = wrapSteeringForModel(messages);
-	const includeInterruptedThinking = model !== undefined && readerIncludesThinking(model);
+	const modelReads = model !== undefined && readerIncludesThinking(model);
+	const includeInterruptedThinking = options?.anyReader === true || modelReads;
 	const takesVideo = model !== undefined && takesVideoReferences(model);
 	const result: ContextViewMessage[] = [];
 	const voice: VoiceScope = { open: false };
 	const add = (fragment: readonly Message[], sourceIndex: number, sourceMessage: AgentMessage) => {
+		const readerOnly =
+			!modelReads &&
+			sourceMessage.role === "custom" &&
+			sourceMessage.customType === INTERRUPTED_THINKING_MESSAGE_TYPE;
 		for (const message of fragment) {
 			const replay = toProviderReplayMessage(message);
-			if (replay) result.push({ message: replay, sourceIndex, sourceMessage, convertedIndex: result.length });
+			if (!replay) continue;
+			const converted: ContextViewMessage = {
+				message: replay,
+				sourceIndex,
+				sourceMessage,
+				convertedIndex: result.length,
+			};
+			if (readerOnly) converted.readerOnly = true;
+			result.push(converted);
 		}
 	};
 	for (let sourceIndex = 0; sourceIndex < modelMessages.length; sourceIndex++) {

@@ -27,8 +27,8 @@ export interface InferenceHeaderOptions {
 	/**
 	 * Session the request routes under for prompt-cache affinity
 	 * (`resolveCacheAffinitySessionId`). Routing headers (`session-id`,
-	 * `x-session-id`, `x-opencode-session`) carry it; identity headers keep
-	 * {@link sessionId}. Unset routes by {@link sessionId}.
+	 * `x-session-id`, `x-opencode-session`, `X-Claude-Code-Session-Id`) carry it;
+	 * identity headers keep {@link sessionId}. Unset routes by {@link sessionId}.
 	 */
 	affinitySessionId?: string;
 	/**
@@ -155,7 +155,9 @@ export function applyInferenceHeaders(headers: Record<string, string>, options: 
 		// gateways and proxies route on; a caller-set value wins.
 		let hostHeader = isOpenCode || declaresSessionHeader(options.compat);
 		if (options.protocol === "anthropic") {
-			setHeader(headers, "X-Claude-Code-Session-Id", sessionId);
+			// Gateways pin a conversation to one Anthropic organization by this header, and each
+			// organization has its own prompt cache: a side request reads its parent's only there.
+			setHeader(headers, "X-Claude-Code-Session-Id", routingSessionId);
 			// Official Anthropic keeps Claude Code's exact header set.
 			hostHeader ||= backend === "anthropic";
 		} else if (options.protocol === "openai" && backend === "openai") {

@@ -41,4 +41,11 @@ describe("bare custom_message recovery", () => {
 			attribution: "agent",
 		});
 	});
+
+	it("keeps a string tag of an object payload, and no other tag", () => {
+		const card = { customType: "bridge-card", content: "card" };
+		expect(normalizeCustomMessagePayload({ ...card, tag: "card-1" }).tag).toBe("card-1");
+		expect(normalizeCustomMessagePayload({ ...card, tag: 7 })).not.toHaveProperty("tag");
+		expect(normalizeCustomMessagePayload("some warning")).not.toHaveProperty("tag");
+	});
 });

@@ -38,6 +38,9 @@ function spec<TApi extends Api>(api: TApi, overrides: Partial<ModelSpec<TApi>> =
 
 const chatSpec = (overrides: Partial<ModelSpec<"openai-completions">> = {}) => spec("openai-completions", overrides);
 const respSpec = (overrides: Partial<ModelSpec<"openai-responses">> = {}) => spec("openai-responses", overrides);
+/** A models.yml `compat` block that sets the resolved obfuscation opt-out, a key the authored `compat` type omits. */
+const obfuscationOptOut = (value: boolean) =>
+	({ supportsObfuscationOptOut: value }) as unknown as ModelSpec<"openai-responses">["compat"];
 
 const hosts = {
 	openai: { provider: "openai", baseUrl: "https://api.openai.com/v1" },
@@ -535,6 +538,28 @@ describe("resolved compat detection", () => {
 			respSpec({ ...hosts.openrouter, id: "anthropic/claude-sonnet-4" }),
 			{ supportsObfuscationOptOut: false, wireModelIdMode: "openrouter" },
 		],
+		// `stream_options.include_obfuscation` goes only to OpenAI's own Responses endpoint. A gateway declared under the
+		// `openai` provider may translate the call to chat completions, keep `stream_options` and drop `stream`; the
+		// upstream then answers 400.
+		[respSpec({ provider: "openai", baseUrl: GATEWAY }), { supportsObfuscationOptOut: false }],
+		[respSpec({ provider: "openai", baseUrl: "http://127.0.0.1:4000/v1" }), { supportsObfuscationOptOut: false }],
+		[
+			respSpec({ provider: "openai", baseUrl: "https://api.openai.com.evil/v1" }),
+			{ supportsObfuscationOptOut: false },
+		],
+		// Any other provider gets no opt-out from the address: not from a path that contains `api.openai.com`, and not
+		// from the host itself.
+		[respSpec({ baseUrl: "https://proxy.example/api.openai.com/v1" }), { supportsObfuscationOptOut: false }],
+		[respSpec({ baseUrl: "https://api.openai.com/v1" }), { supportsObfuscationOptOut: false }],
+		// The provider's own endpoint still opts out: an empty baseUrl means api.openai.com.
+		[respSpec({ provider: "openai", baseUrl: "" }), { supportsObfuscationOptOut: true }],
+		// A models.yml `compat` value still wins on either side. The axis is a resolved wire quirk, so a config block
+		// sets it through `applyCompatOverrides` without the authored `compat` type naming it.
+		[
+			respSpec({ provider: "openai", baseUrl: GATEWAY, compat: obfuscationOptOut(true) }),
+			{ supportsObfuscationOptOut: true },
+		],
+		[respSpec({ ...hosts.openai, compat: obfuscationOptOut(false) }), { supportsObfuscationOptOut: false }],
 		[
 			chatSpec({ provider: "ollama", baseUrl: "http://127.0.0.1:11434/v1" }),
 			{ emptyLengthFinishIsContextError: true, ...clamp },
@@ -849,6 +874,30 @@ describe("model cache materialized round trip", () => {
 		expect(model?.compatConfig).toEqual(sparse);
 	});
 
+	cacheTest("rediscovers proxy rows that builder 2 materialized with the obfuscation opt-out", async cacheDbPath => {
+		// Builder 2 set `supportsObfuscationOptOut` on every `openai`-provider row, a proxy's too. Trusting
+		// such a row would keep sending `stream_options` to the proxy, so it must be rediscovered.
+		const proxied = respSpec({ provider: "openai", id: "gpt-proxied", baseUrl: GATEWAY });
+		const source = discovery([proxied]);
+		const options = authoritative(cacheDbPath, source);
+		await resolveProviderModels(options, "online");
+		const [persisted] = persistedModels<Model<"openai-responses">>(cacheDbPath);
+		expectFields(persisted, { provider: "openai", baseUrl: GATEWAY });
+		expect(persisted!.compat.supportsObfuscationOptOut).toBe(false);
+
+		persisted!.compat.supportsObfuscationOptOut = true;
+		const current = String(cacheColumn(cacheDbPath, "materialization_policy"));
+		const builder2 = current.replace(/:builder-\d+:/, ":builder-2:");
+		expect(builder2).toContain(":builder-2:");
+		const update = "UPDATE model_cache SET models = ?, materialization_policy = ?";
+		withDb(cacheDbPath, db => db.run(update, [JSON.stringify([persisted]), builder2]));
+		const offline = await resolveProviderModels<"openai-responses">(options, "offline");
+		expect(byId(offline.models, proxied.id)).toBeUndefined();
+		const online = await resolveProviderModels<"openai-responses">(options, "online");
+		expect(byId(online.models, proxied.id)?.compat.supportsObfuscationOptOut).toBe(false);
+		expect(source.fetches).toBe(2);
+	});
+
 	cacheTest("keeps bundled runner models when authoritative chat discovery collides or empties", async cacheDbPath => {
 		const image: ModelSpec = { ...chatSpec({ id: "collision", provider: PROVIDER }), ...imageRunner };
 		const speech: ModelSpec = { ...image, id: "tts-only", kind: "tts", api: "openai-speech" };
@@ -882,6 +931,32 @@ describe("model cache materialized round trip", () => {
 		const options = deepinfraModelManagerOptions({ fetch: async () => Response.json({ data: [{ id, metadata }] }) });
 		const resolved = await resolveProviderModels({ ...options, cacheDbPath }, "online");
 		expect(byId(resolved.models, id)).toMatchObject(imageRunner);
+	});
+
+	cacheTest("keeps a cached bare runner wire id when its bundled row changes target", async cacheDbPath => {
+		const id = "black-forest-labs/FLUX-2-pro";
+		const options = {
+			...deepinfraModelManagerOptions({
+				fetch: async () => Response.json({ data: [{ id, metadata: { tags: ["chat"] } }] }),
+			}),
+			cacheDbPath,
+		};
+		const listed = byId((await resolveProviderModels(options, "online")).models, id);
+		expect(listed?.requestModelId ?? listed?.id).toBe(id);
+
+		const runner = getBundledModel("deepinfra", id)!;
+		const offline = await resolveProviderModels(
+			{
+				...options,
+				staticModels: [
+					{ ...toModelSpec(runner), name: "Updated runner", requestModelId: "bundled-unlisted-new-target" },
+				],
+			},
+			"offline",
+		);
+		const row = byId(offline.models, id);
+		expect(row).toMatchObject({ name: "Updated runner", kind: "image" });
+		expect(row?.requestModelId ?? row?.id).toBe(id);
 	});
 
 	cacheTest("preserves static long-context pricing through dynamic refresh and cache restore", async cacheDbPath => {

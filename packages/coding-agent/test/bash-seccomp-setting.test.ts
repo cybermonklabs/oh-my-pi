@@ -127,11 +127,11 @@ describe.skipIf(!linux)("bash.seccompTracking", () => {
 		},
 	);
 
-	it.skipIf(inheritedFlag || !hasSeccompTracking())("unset: upstream's seccomp tracking stays on", async () => {
+	it.skipIf(inheritedFlag || !hasSeccompTracking())("unset: the default installs no filter", async () => {
 		await init();
 		const text = await run(tracked(), "/bin/sh -c 'grep NoNewPrivs /proc/self/status'");
 
-		expect(noNewPrivs(text)).toEqual(["1"]);
+		expect(noNewPrivs(text)).toEqual(["0"]);
 	});
 
 	it.skipIf(inheritedFlag || !hasSeccompTracking())("true: seccomp tracking stays on", async () => {
@@ -141,18 +141,38 @@ describe.skipIf(!linux)("bash.seccompTracking", () => {
 		expect(noNewPrivs(text)).toEqual(["1"]);
 	});
 
+	// `sudo -n` refuses under no_new_privs before it looks at a password or a rule.
+	const sudoFromPython = `python3 -c 'import subprocess; r = subprocess.run(["sudo", "-n", "true"], capture_output=True, text=True); print("sudo-stderr:", r.stderr.strip())'`;
+
 	it.skipIf(inheritedFlag || !setuidSudo || python === null)(
 		"off: a set-user-ID program started from Python keeps its privileges",
 		async () => {
 			await init("bash:\n  seccompTracking: false\n");
-			// `sudo -n` refuses under no_new_privs before it looks at a password or a rule.
-			const text = await run(
-				tracked(),
-				`python3 -c 'import subprocess; r = subprocess.run(["sudo", "-n", "true"], capture_output=True, text=True); print("sudo-stderr:", r.stderr.strip())'`,
-			);
+			const text = await run(tracked(), sudoFromPython);
 
 			expect(text).toContain("sudo-stderr:");
 			expect(text).not.toContain("no new privileges");
+		},
+	);
+
+	it.skipIf(inheritedFlag || !setuidSudo || python === null)(
+		"default: a set-user-ID program started from Python keeps its privileges",
+		async () => {
+			await init();
+			const text = await run(tracked(), sudoFromPython);
+
+			expect(text).toContain("sudo-stderr:");
+			expect(text).not.toContain("no new privileges");
+		},
+	);
+
+	it.skipIf(inheritedFlag || !setuidSudo || python === null || !hasSeccompTracking())(
+		"true: a set-user-ID program started from Python loses its privileges",
+		async () => {
+			await init("bash:\n  seccompTracking: true\n");
+			const text = await run(tracked(), sudoFromPython);
+
+			expect(text).toContain("no new privileges");
 		},
 	);
 
@@ -173,9 +193,9 @@ describe.skipIf(!linux)("bash.seccompTracking", () => {
 	});
 
 	it.skipIf(inheritedFlag || !python)(
-		"unset, PI_DISABLE_SECCOMP_TRACKING inherited on: no filter, and the preload hook reports",
+		"true, PI_DISABLE_SECCOMP_TRACKING inherited on: no filter, and the preload hook reports",
 		async () => {
-			await init();
+			await init("bash:\n  seccompTracking: true\n");
 			process.env.PI_DISABLE_SECCOMP_TRACKING = "1";
 			__resetShellConfigCacheForTests();
 			try {
@@ -198,9 +218,9 @@ describe.skipIf(!linux)("bash.seccompTracking", () => {
 	);
 
 	it.skipIf(inheritedFlag || !python || !hasSeccompTracking())(
-		"unset, PI_DISABLE_SECCOMP_TRACKING set inline: the filter stays, and the write is reported",
+		"true, PI_DISABLE_SECCOMP_TRACKING set inline: the filter stays, and the write is reported",
 		async () => {
-			await init();
+			await init("bash:\n  seccompTracking: true\n");
 			const target = path.join(workspace, "inline-out.txt");
 			const reported = Promise.withResolvers<void>();
 			// omp did not stage the preload hook for this run, so only the filter can report the write.

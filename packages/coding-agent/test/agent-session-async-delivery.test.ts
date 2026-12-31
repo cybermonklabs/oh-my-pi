@@ -33,7 +33,7 @@ import {
 	buildTanResultMessages,
 } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { type CustomMessage, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { type CustomMessage, convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { isSessionSettled } from "@oh-my-pi/pi-coding-agent/session/session-settle";
 import { formatTaskResultSummary, INLINE_OUTPUT_CHARS } from "@oh-my-pi/pi-coding-agent/task/result-summary";
@@ -294,6 +294,56 @@ describe("AgentSession owner-routed async delivery", () => {
 		expect(session.wakeSources).toBeUndefined();
 		expect(manager.isJobResultConsumed("sub-job")).toBe(true);
 		expect(contextText(mock)).toContain("QUEUED RESULT");
+	});
+
+	// The result comes while the session is idle, another run takes the agent while the result's turn is prepared, and
+	// a stop ends that run before it reads the result. An open receipt would keep every later run paused on the job.
+	it("settles a result that a stopped run left to the transcript, so later runs end", async () => {
+		const ownerId = "stopped-run-owner";
+		const preparing = Promise.withResolvers<void>();
+		const prepare = Promise.withResolvers<void>();
+		const asked = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<void>();
+		let held = true;
+		let stopped = false;
+		const mock = createMockModel({
+			handler: async () => {
+				if (stopped) return { content: ["Done"] };
+				asked.resolve();
+				await answer.promise;
+				return { content: ["Never read"] };
+			},
+		});
+		const { manager } = await startSession({
+			agentId: ownerId,
+			mock,
+			extension: api => {
+				api.on("before_agent_start", async () => {
+					if (!held) return;
+					held = false;
+					preparing.resolve();
+					await prepare.promise;
+				});
+			},
+		});
+		manager.register("bash", "late job", async () => "LATE RESULT", { id: "late-job", ownerId });
+		await preparing.promise;
+		const other = session.agent.prompt({ role: "user", content: "Other run", timestamp: Date.now() });
+		await asked.promise;
+		prepare.resolve();
+		await Bun.sleep(0);
+		await session.abort({ reason: USER_INTERRUPT_LABEL });
+		stopped = true;
+		answer.resolve();
+		await other;
+		await session.waitForIdle();
+		expect(sessionEntriesContain("LATE RESULT")).toBe(true);
+		expect(manager.getDeliveryState({ ownerId }, true).pendingJobIds).toEqual([]);
+
+		await session.prompt("Go on");
+		await session.waitForRunEnd();
+		expect(session.wakeSources).toBeUndefined();
+		expect(contextText(mock, mock.calls.length - 1).split("LATE RESULT")).toHaveLength(2);
 	});
 
 	// Each member is formatted from its job row, so the rows must outlive the release even with no retention.

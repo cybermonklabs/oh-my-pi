@@ -536,7 +536,11 @@ for (const kind of ["tool-result", "text", "arguments", "reasoning-summary", "pr
 						(block): block is string => typeof block === "string" && block.trim().length > 0,
 					);
 					expect(blocks.join("\n"), "masked section in the stored prompt").toContain(MASK_MARKER);
-					const expected = blocks.map(content => ({ role: "developer", content }));
+					// The official host's block is a part with a cache marker, which the stored text does not hold.
+					const expected = blocks.map((text, index) => {
+						const sent = live?.input?.[index]?.content;
+						return { role: "developer", content: Array.isArray(sent) ? [{ ...sent[0], text }] : text };
+					});
 					expectPrefix({ ...live!, input: expected }, first!);
 				} else {
 					const messages = stored.flatMap(entry => (entry.type === "message" ? [entry.message] : []));

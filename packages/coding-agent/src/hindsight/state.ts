@@ -17,6 +17,7 @@ import {
 	type HindsightMessage,
 	prepareRetentionTranscript,
 	recallIncludeOptions,
+	recallTailDecides,
 	sliceLastTurnsByUserBoundary,
 	truncateRecallQuery,
 	withRecallReferences,
@@ -27,7 +28,7 @@ import {
 	resolveSeedsForScope,
 	tryLoadMentalModelsBlock,
 } from "./mental-models";
-import { countUserTurns, extractMessages, retentionStart } from "./transcript";
+import { countUserTurns, extractLastTurns, extractMessages, retentionStart } from "./transcript";
 import { HindsightOperationTracker } from "./operations";
 import {
 	type DrainResult,
@@ -1001,26 +1002,21 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				...this.#stageRecall(generation, persisted.text, false),
 			};
 		}
-		if (this.#skipRecallAfterFailure()) {
-			// Delivery without recall still freezes this transcript's prompt, just like a failed recall.
-			return { context: undefined, ...this.#stageRecall(generation, "", false) };
-		}
+		if (this.#skipRecallAfterFailure()) return undefined;
 
-		const history = extractMessages(this.session.sessionManager.getEntries());
-		const queryMessages = [...history, { role: "user" as const, content: latestPrompt }];
-		const query = composeRecallQuery(latestPrompt, queryMessages, this.config.recallContextTurns);
-		const truncated = truncateRecallQuery(
-			query,
-			latestPrompt,
-			this.config.recallMaxQueryChars,
-			HINDSIGHT_RECALL_MAX_QUERY_TOKENS,
+		const { recallContextTurns: turns, recallMaxQueryChars: maxChars } = this.config;
+		const prompt = { role: "user" as const, content: latestPrompt };
+		// The prompt is the query's last turn, so the transcript gives the turns before it, read from the end
+		// only as far as the truncated query keeps.
+		const history = extractLastTurns(this.session.sessionManager.getEntries(), turns - 1, tail =>
+			recallTailDecides(latestPrompt, [...tail, prompt], turns, maxChars),
 		);
+		const query = composeRecallQuery(latestPrompt, [...history, prompt], turns);
+		const truncated = truncateRecallQuery(query, latestPrompt, maxChars, HINDSIGHT_RECALL_MAX_QUERY_TOKENS);
 		const { context, ok } = await this.recallForContext(truncated, signal);
-		// A cancelled turn sends nothing, so the next prompt is still the first turn.
-		if (signal?.aborted) return undefined;
-		if (this.#recallGeneration !== generation) return undefined;
-		// Delivery after a failed recall freezes the cached system prompt; preparation alone does not (#21424).
-		if (!ok) return { context: undefined, ...this.#stageRecall(generation, "", false) };
+		// A cancelled turn sends nothing, so the next prompt is still the first turn. A failed recall adopts nothing
+		// either: the session sends a later one after the newest content where a new block would break a cached prompt.
+		if (!ok || signal?.aborted || this.#recallGeneration !== generation) return undefined;
 
 		return {
 			context: context ?? undefined,

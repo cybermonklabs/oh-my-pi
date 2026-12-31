@@ -315,6 +315,18 @@ export function splitPathAndSelPreferringLiteralSync(rawPath: string, cwd: strin
 	return strict;
 }
 
+/**
+ * Refuse `xd://<tool>`, where release 18 took the calls of plugin tools: a conversation resumed from there still shows
+ * those calls, and a model repeats their form.
+ */
+export function assertNotDevicePath(target: string): void {
+	const tool = /^xd:\/\/([\w-]*)/i.exec(target.trim())?.[1];
+	if (tool === undefined) return;
+	throw new ToolError(
+		`There are no xd:// devices: such a tool is a command of the bash tool. Run \`${tool || "<tool-name>"} --help\` in bash.`,
+	);
+}
+
 function assertNotInternalUrl(expanded: string, original: string): void {
 	if (!InternalUrlRouter.instance().canHandle(expanded)) return;
 	throw new Error(

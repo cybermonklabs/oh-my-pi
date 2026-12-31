@@ -1,13 +1,13 @@
 {% if mixed %}
-Spawned {{count}} background agent{{ "s" if not singular }}.{{scheduleFailureSummary}}
+Spawned {{count}} background agent{{ "s" if not singular }}.{{queuedSummary}}{{scheduleFailureSummary}}
 {% else %}
 {% if singleCall %}
-Spawned agent `{{agentId}}` (job `{{jobId}}`).
+Spawned agent `{{agentId}}` (job `{{jobId}}`){% if queued %}, queued: {{slotWait}}{% endif %}.
 {% else %}
-Spawned {{count}} background agent{{ "s" if not singular }} using {{agentLabel}}.{{scheduleFailureSummary}}
+Spawned {{count}} background agent{{ "s" if not singular }} using {{agentLabel}}.{{queuedSummary}}{{scheduleFailureSummary}}
 {% endif %}
 {% endif %}
-{% if showListing %}{% for started_agent in started %}- `{{ started_agent.agentId }}` (job `{{ started_agent.jobId }}`)
+{% if showListing %}{% for started_agent in started %}- `{{ started_agent.agentId }}` (job `{{ started_agent.jobId }}`){% if started_agent.queued %}, queued for a subagent slot{% endif %}
 {% endfor %}{% endif %}
 {% if waveCount %}
 {{waveCount}} of them share one wave (`wake: "all"`): results that land close together deliver as one batch.

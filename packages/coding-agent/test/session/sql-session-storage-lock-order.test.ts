@@ -251,7 +251,7 @@ describe("SqlSessionStorage lock order", () => {
 							await storage.drain();
 						},
 					],
-					["sweep", () => storage.blobTier.sweep(new Set(), Date.now() + 60_000, true)],
+					["sweep", () => storage.blobTier.sweep(new Set(), -60_000, true)],
 				];
 				const table: string[] = [];
 				const broken: string[] = [];

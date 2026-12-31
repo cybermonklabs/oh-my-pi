@@ -220,7 +220,13 @@ exports[`extension-prompt (a) / claude-opus-5-5 1`] = `
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "type": "boolean",
+          },
           "command": {
+            "type": "string",
+          },
+          "cwd": {
             "type": "string",
           },
           "name": {
@@ -351,9 +357,6 @@ exports[`extension-prompt (a) / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -426,9 +429,6 @@ exports[`extension-prompt (a) / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -454,8 +454,28 @@ exports[`extension-prompt (a) / gpt-6.1-sol 1`] = `
       "parameters": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
           "command": {
             "type": "string",
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
           },
           "name": {
             "anyOf": [
@@ -563,7 +583,9 @@ exports[`extension-prompt (a) / gpt-6.1-sol 1`] = `
         "required": [
           "command",
           "timeout",
+          "cwd",
           "pty",
+          "async",
           "notify",
           "name",
           "ready",
@@ -813,7 +835,13 @@ exports[`extension-prompt (b) / claude-opus-5-5 1`] = `
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "type": "boolean",
+          },
           "command": {
+            "type": "string",
+          },
+          "cwd": {
             "type": "string",
           },
           "name": {
@@ -944,9 +972,6 @@ exports[`extension-prompt (b) / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -1019,9 +1044,6 @@ exports[`extension-prompt (b) / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -1047,8 +1069,28 @@ exports[`extension-prompt (b) / gpt-6.1-sol 1`] = `
       "parameters": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
           "command": {
             "type": "string",
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
           },
           "name": {
             "anyOf": [
@@ -1156,7 +1198,9 @@ exports[`extension-prompt (b) / gpt-6.1-sol 1`] = `
         "required": [
           "command",
           "timeout",
+          "cwd",
           "pty",
+          "async",
           "notify",
           "name",
           "ready",
@@ -1543,7 +1587,13 @@ exports[`extension-prompt (b2) / claude-opus-5-5 1`] = `
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "type": "boolean",
+          },
           "command": {
+            "type": "string",
+          },
+          "cwd": {
             "type": "string",
           },
           "name": {
@@ -1674,9 +1724,6 @@ exports[`extension-prompt (b2) / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -1749,9 +1796,6 @@ exports[`extension-prompt (b2) / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -1845,9 +1889,6 @@ exports[`extension-prompt (b2) / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -1873,8 +1914,28 @@ exports[`extension-prompt (b2) / gpt-6.1-sol 1`] = `
       "parameters": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
           "command": {
             "type": "string",
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
           },
           "name": {
             "anyOf": [
@@ -1982,7 +2043,9 @@ exports[`extension-prompt (b2) / gpt-6.1-sol 1`] = `
         "required": [
           "command",
           "timeout",
+          "cwd",
           "pty",
+          "async",
           "notify",
           "name",
           "ready",
@@ -2228,7 +2291,13 @@ exports[`extension-prompt (c) / claude-opus-5-5 1`] = `
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "type": "boolean",
+          },
           "command": {
+            "type": "string",
+          },
+          "cwd": {
             "type": "string",
           },
           "name": {
@@ -2359,9 +2428,6 @@ exports[`extension-prompt (c) / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -2434,9 +2500,6 @@ exports[`extension-prompt (c) / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -2462,8 +2525,28 @@ exports[`extension-prompt (c) / gpt-6.1-sol 1`] = `
       "parameters": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
           "command": {
             "type": "string",
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
           },
           "name": {
             "anyOf": [
@@ -2571,7 +2654,9 @@ exports[`extension-prompt (c) / gpt-6.1-sol 1`] = `
         "required": [
           "command",
           "timeout",
+          "cwd",
           "pty",
+          "async",
           "notify",
           "name",
           "ready",
@@ -2821,7 +2906,13 @@ exports[`extension-prompt (d) / claude-opus-5-5 1`] = `
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "type": "boolean",
+          },
           "command": {
+            "type": "string",
+          },
+          "cwd": {
             "type": "string",
           },
           "name": {
@@ -2952,9 +3043,6 @@ exports[`extension-prompt (d) / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -3027,9 +3115,6 @@ exports[`extension-prompt (d) / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -3055,8 +3140,28 @@ exports[`extension-prompt (d) / gpt-6.1-sol 1`] = `
       "parameters": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
           "command": {
             "type": "string",
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
           },
           "name": {
             "anyOf": [
@@ -3164,7 +3269,9 @@ exports[`extension-prompt (d) / gpt-6.1-sol 1`] = `
         "required": [
           "command",
           "timeout",
+          "cwd",
           "pty",
+          "async",
           "notify",
           "name",
           "ready",
@@ -3559,7 +3666,13 @@ exports[`fx2-lapse-release / claude-opus-5-5 1`] = `
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "type": "boolean",
+          },
           "command": {
+            "type": "string",
+          },
+          "cwd": {
             "type": "string",
           },
           "name": {
@@ -3690,9 +3803,6 @@ exports[`fx2-lapse-release / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -3775,9 +3885,6 @@ exports[`fx2-lapse-release / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -3881,9 +3988,6 @@ exports[`fx2-lapse-release / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -3909,8 +4013,28 @@ exports[`fx2-lapse-release / gpt-6.1-sol 1`] = `
       "parameters": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
           "command": {
             "type": "string",
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
           },
           "name": {
             "anyOf": [
@@ -4018,7 +4142,9 @@ exports[`fx2-lapse-release / gpt-6.1-sol 1`] = `
         "required": [
           "command",
           "timeout",
+          "cwd",
           "pty",
+          "async",
           "notify",
           "name",
           "ready",
@@ -4413,7 +4539,13 @@ exports[`fx2-released-notices / claude-opus-5-5 1`] = `
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "type": "boolean",
+          },
           "command": {
+            "type": "string",
+          },
+          "cwd": {
             "type": "string",
           },
           "name": {
@@ -4544,9 +4676,6 @@ exports[`fx2-released-notices / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -4629,9 +4758,6 @@ exports[`fx2-released-notices / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -4735,9 +4861,6 @@ exports[`fx2-released-notices / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -4763,8 +4886,28 @@ exports[`fx2-released-notices / gpt-6.1-sol 1`] = `
       "parameters": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
           "command": {
             "type": "string",
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
           },
           "name": {
             "anyOf": [
@@ -4872,7 +5015,9 @@ exports[`fx2-released-notices / gpt-6.1-sol 1`] = `
         "required": [
           "command",
           "timeout",
+          "cwd",
           "pty",
+          "async",
           "notify",
           "name",
           "ready",
@@ -5124,7 +5269,13 @@ exports[`fx2-one-message / claude-opus-5-5 1`] = `
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "type": "boolean",
+          },
           "command": {
+            "type": "string",
+          },
+          "cwd": {
             "type": "string",
           },
           "name": {
@@ -5255,9 +5406,6 @@ exports[`fx2-one-message / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -5340,9 +5488,6 @@ exports[`fx2-one-message / gpt-6.1-sol 1`] = `
         },
         "store": false,
         "stream": true,
-        "stream_options": {
-          "include_obfuscation": false,
-        },
         "tools": [
           {
             "definition": "read",
@@ -5368,8 +5513,28 @@ exports[`fx2-one-message / gpt-6.1-sol 1`] = `
       "parameters": {
         "additionalProperties": false,
         "properties": {
+          "async": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
           "command": {
             "type": "string",
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
           },
           "name": {
             "anyOf": [
@@ -5477,7 +5642,9 @@ exports[`fx2-one-message / gpt-6.1-sol 1`] = `
         "required": [
           "command",
           "timeout",
+          "cwd",
           "pty",
+          "async",
           "notify",
           "name",
           "ready",

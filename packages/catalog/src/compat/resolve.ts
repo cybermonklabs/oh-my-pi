@@ -59,6 +59,7 @@ import { endpointTypes, providerEntry } from "./providers";
 import { compareRevision, parseRevision, type Revision } from "./revision";
 import { classifyModel, stripThinkingVariantSuffix } from "./taxonomy";
 import type { ModelIdentity, ResolvedAxes, ResolveTarget } from "./types";
+import { isOpenAIVendorUrl } from "./vendor-base-url";
 
 /** Result of resolving one model spec through the compat engine. */
 export interface ResolvedModelPolicy<TApi extends Api = Api> {
@@ -291,11 +292,7 @@ export function resolveReasoningDisableMode(
 function isOfficialOpenAIEndpoint(provider: string, baseUrl: string): boolean {
 	if (provider !== "openai") return false;
 	if (!baseUrl) return true;
-	try {
-		return new URL(baseUrl).hostname === "api.openai.com";
-	} catch {
-		return false;
-	}
+	return isOpenAIVendorUrl(baseUrl);
 }
 
 /** Endpoint facts shared by a provider's catalog rows; model identity stays row-specific. */
@@ -820,7 +817,10 @@ function resolveOpenAIResponsesPolicy(
 		clampOutputToModelMax:
 			PROXY_OPENAI_COMPAT_PROVIDERS[backendProvider] !== true &&
 			(LOCAL_OPENAI_COMPAT_PROVIDERS[backendProvider] === true || endpoint.loopback),
-		supportsObfuscationOptOut: isOpenAIUrl || provider === "openai",
+		// Only OpenAI's own Responses endpoint accepts `stream_options.include_obfuscation`. A proxy declared
+		// under the `openai` provider may translate the call to chat completions, keep `stream_options` and
+		// drop `stream`, and the upstream then rejects the request.
+		supportsObfuscationOptOut: isOfficialOpenAIEndpoint(provider, baseUrl),
 		storeResponses: false,
 		connectionBoundNativeHistory: false,
 		// The Codex backend is official at the URL its requests default to when `baseUrl` is unset, and at paths
@@ -1272,7 +1272,12 @@ function resolveThinkingPolicy<TApi extends Api>(
 		const filled = fillExplicitThinking(spec, facts, compat, explicitThinking, rule);
 		return resolvePersistentThinking(spec, rule, markThinkingDialect(spec, axes, filled));
 	}
-	if (compat !== undefined && "trustExplicitThinkingOnly" in compat && compat.trustExplicitThinkingOnly === true) {
+	// Discovery's no-listed-effort verdict (`effortsUnlisted`) and a configured or catalog
+	// `trustExplicitThinkingOnly` both leave a row without explicit thinking with no dial.
+	if (
+		spec.effortsUnlisted === true ||
+		(compat !== undefined && "trustExplicitThinkingOnly" in compat && compat.trustExplicitThinkingOnly === true)
+	) {
 		return undefined;
 	}
 	if (rule.efforts?.length === 0) return undefined;

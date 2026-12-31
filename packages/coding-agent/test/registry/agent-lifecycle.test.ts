@@ -17,6 +17,13 @@ import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/p
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { collectSubSessions } from "@oh-my-pi/pi-coding-agent/session/sub-sessions";
+import {
+	emptyMirrorState,
+	RemoteAgentSession,
+	SessionHostClient,
+} from "@oh-my-pi/pi-coding-agent/thread/remote-agent-session";
+import type { RemoteObject } from "@oh-my-pi/pi-coding-agent/thread/rpc";
+import type { SessionHostProtocol } from "@oh-my-pi/pi-coding-agent/thread/session-mirror";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 
@@ -46,6 +53,103 @@ function gatedSessionStub() {
 		return finish.promise;
 	});
 	return { ...stub, disposing, finish };
+}
+
+/**
+ * A session stub whose IRC wake state and turn state the test sets. `state.mirrored` is what
+ * {@link AgentSession.ircWakesPending} reads on this thread, `state.home` what the session's home thread answers now
+ * ({@link AgentSession.ircWakesPendingNow}), `state.turn` what {@link AgentSession.turnInFlight} reads (counted in
+ * `state.turnReads`); `homedOn` other than `main` makes it the handle of a session homed on another thread.
+ */
+function wakeStateStub(homedOn = "main") {
+	const stub = makeSessionStub();
+	const listeners = new Set<() => void>();
+	const state = { mirrored: false, home: false, asked: 0, turn: false, turnReads: 0 };
+	Object.defineProperties(stub.session, {
+		instanceKey: { value: `${homedOn}:1` },
+		ircWakesPending: { get: () => state.mirrored },
+		turnInFlight: {
+			get: () => {
+				state.turnReads++;
+				return state.turn;
+			},
+		},
+	});
+	Object.assign(stub.session, {
+		ircWakesPendingNow: async () => {
+			state.asked++;
+			return state.home;
+		},
+		subscribeWakeState: (listener: () => void) => {
+			listeners.add(listener);
+			return () => {
+				listeners.delete(listener);
+			};
+		},
+	});
+	const notify = () => {
+		for (const listener of [...listeners]) listener();
+	};
+	/** Changes the wake state at home and on this thread at once, and tells the observers, as the session does. */
+	const set = (pending: boolean) => {
+		state.mirrored = pending;
+		state.home = pending;
+		notify();
+	};
+	/** Starts or ends a turn in flight with no status change (a prompt's setup), and tells the observers. */
+	const setTurn = (inFlight: boolean) => {
+		state.turn = inFlight;
+		notify();
+	};
+	return { ...stub, state, set, setTurn };
+}
+
+/**
+ * A real handle of a session homed on worker `w1`, over a fake link to it. The home answers `ircWakesPendingNow` with
+ * `answer`, a prompt with `turn`, and a method in `handlers` with what its handler returns; `calls` lists the methods
+ * called on it. `handle` is the handle itself, for patches the home publishes.
+ */
+function workerHomedSession(key: string) {
+	const answer = Promise.withResolvers<boolean>();
+	const turn = Promise.withResolvers<boolean>();
+	const calls: string[] = [];
+	const handlers: Record<string, () => unknown> = {};
+	const host: RemoteObject<SessionHostProtocol> = {
+		id: 1,
+		call: (async (method: string) => {
+			calls.push(method);
+			const handler = handlers[method];
+			if (handler) return handler();
+			if (method === "ircWakesPendingNow") return answer.promise;
+			if (method === "prompt") return turn.promise;
+			if (method === "dispose") return undefined;
+			throw new Error(`unexpected remote call ${method}`);
+		}) as RemoteObject<SessionHostProtocol>["call"],
+		callSync: () => {
+			throw new Error("unexpected sync call");
+		},
+		notify: () => {},
+	};
+	const { sessionStats, effectiveExtensionRoots, hasPendingWake, ...state } = emptyMirrorState();
+	const handle = new RemoteAgentSession({
+		key: `w1:${key}`,
+		home: "w1",
+		agentId: key,
+		host: new SessionHostClient(host),
+		state: {
+			...state,
+			ownSessionStats: sessionStats,
+			extensionRoots: effectiveExtensionRoots,
+			pendingWake: hasPendingWake,
+		},
+		messages: [],
+	});
+	return { session: handle as unknown as AgentSession, handle, answer, turn, calls, handlers };
+}
+
+/** Settle a chain of awaits across the fake link (call → host client → handle → park). */
+async function settleLink(): Promise<void> {
+	for (let i = 0; i < 40; i++) await Promise.resolve();
 }
 
 /** Settle the async park chain (timer callback → park() → dispose → setStatus). */
@@ -275,9 +379,9 @@ describe("AgentLifecycleManager", () => {
 			const busy = adoptIdle("Cap-Busy", 1);
 			registry.setStatus("Cap-Busy", "running");
 			adoptIdle("Cap-Old", 1);
-			const owed = makeSessionStub().session;
-			Object.assign(owed, { ircWakesPending: true });
-			adoptIdle("Cap-Owed", 1, owed);
+			const owed = wakeStateStub();
+			owed.set(true);
+			adoptIdle("Cap-Owed", 1, owed.session);
 			await flushAsync();
 			expect(registry.get("Cap-Busy")).toMatchObject({ status: "running", session: busy });
 			expect(["Cap-Old", "Cap-Owed"].every(isLive)).toBe(true);
@@ -286,6 +390,96 @@ describe("AgentLifecycleManager", () => {
 			await flushAsync();
 			expect(registry.get("Cap-Old")?.status).toBe("parked");
 			expect(["Cap-Busy", "Cap-Owed"].every(isLive)).toBe(true);
+		});
+
+		it("parks the extra idle agent once an owed IRC wake ends without a turn", async () => {
+			adoptIdle("Wake-Old", 1);
+			const owed = wakeStateStub();
+			owed.set(true);
+			adoptIdle("Wake-Owed", 1, owed.session);
+			await flushAsync();
+			// A session owing an IRC turn neither counts nor parks: one idle agent, at the cap.
+			expect(["Wake-Old", "Wake-Owed"].every(isLive)).toBe(true);
+
+			// The wake ends without running a turn (it failed before dispatch): no status changes, only the wake state.
+			owed.set(false);
+			await flushAsync();
+			expect(registry.get("Wake-Old")).toMatchObject({ status: "parked", session: null });
+			expect(isLive("Wake-Owed")).toBe(true);
+		});
+
+		it("parks the other idle agent when a message keeps the agent the cap was parking and its wake ends without a turn", async () => {
+			// Homed on another thread: the cap's park asks the home for its wakes, and waits for the answer.
+			const kept = wakeStateStub("worker-1");
+			const answer = Promise.withResolvers<boolean>();
+			Object.assign(kept.session, {
+				ircWakesPendingNow: () => {
+					kept.state.asked++;
+					return answer.promise;
+				},
+			});
+			adoptIdle("Kept-Old", 1, kept.session);
+			adoptIdle("Kept-New", 1);
+			await flushAsync();
+			expect(kept.state.asked).toBe(1);
+
+			// A message arrives meanwhile: delivery asks for the live session, which cancels the park.
+			const live = lifecycle.ensureLive("Kept-Old");
+			answer.resolve(false);
+			expect(await live).toBe(kept.session);
+			// The message's wake ends without running a turn (it failed before dispatch): no status changes.
+			kept.set(true);
+			kept.set(false);
+			await flushAsync();
+			expect(isLive("Kept-Old")).toBe(true);
+			expect(registry.get("Kept-New")).toMatchObject({ status: "parked", session: null });
+		});
+
+		it("parks the other idle agent when a person's prompt keeps the agent the cap was parking and the prompt fails before its turn", async () => {
+			// Homed on another thread: the cap's park asks the home for its wakes, and waits for the answer.
+			const remote = workerHomedSession("Prompted-Old");
+			adoptIdle("Prompted-Old", 1, remote.session);
+			adoptIdle("Prompted-New", 1);
+			await settleLink();
+			expect(remote.calls).toEqual(["ircWakesPendingNow"]);
+
+			// A person types into the focused agent meanwhile: the prompt goes to its session directly.
+			const prompting = remote.session.prompt("go on");
+			remote.answer.resolve(false);
+			await settleLink();
+			// The prompt fails before its turn starts (a preflight refusal): no status changes.
+			remote.turn.reject(new Error("refused before the turn"));
+			await expect(prompting).rejects.toThrow("refused before the turn");
+			await settleLink();
+			expect(isLive("Prompted-Old")).toBe(true);
+			expect(registry.get("Prompted-New")).toMatchObject({ status: "parked", session: null });
+			expect(remote.calls).not.toContain("dispose");
+		});
+
+		it("neither counts nor parks agents whose turns are in flight, and parks them once their prompts fail before their turns", async () => {
+			const first = wakeStateStub();
+			const second = wakeStateStub();
+			adoptIdle("Turn-A", 2, first.session);
+			adoptIdle("Turn-B", 2, second.session);
+			await flushAsync();
+			// Both begin a prompt, whose setup takes a while; then an adoption lowers the cap to 1.
+			first.setTurn(true);
+			second.setTurn(true);
+			adoptIdle("Turn-C", 1);
+			await settleLink();
+			const liveWhileInFlight = ["Turn-A", "Turn-B", "Turn-C"].filter(isLive);
+			const turnReads = first.state.turnReads + second.state.turnReads;
+			// Both prompts fail before their turns start: no status changes, only the turn state. (This also ends a
+			// chain of parks that each give way to a turn, so the expectations below fail instead of hanging.)
+			first.setTurn(false);
+			second.setTurn(false);
+			await flushAsync();
+			expect(liveWhileInFlight).toEqual(["Turn-A", "Turn-B", "Turn-C"]);
+			// One read each, by the cap: no park asks again and again.
+			expect(turnReads).toBe(2);
+			expect(registry.get("Turn-A")).toMatchObject({ status: "parked", session: null });
+			expect(registry.get("Turn-B")).toMatchObject({ status: "parked", session: null });
+			expect(isLive("Turn-C")).toBe(true);
 		});
 
 		it("a cap <= 0 never parks", async () => {
@@ -469,6 +663,78 @@ describe("AgentLifecycleManager", () => {
 		await flushAsync();
 		expect(stub.disposeCalls()).toBe(1);
 		expect(registry.get("6-Sub")).toBeUndefined();
+	});
+
+	it("reads a release of an agent as in flight from its start until the last overlapping release of the id has called its hook and ended", async () => {
+		// If this regresses, an isolated run's end reads no release in flight while one still has to call the run's
+		// release hook (or reads it as over before it is): the end removes the worktree whose changes that hook was to
+		// capture.
+		const hookGate = Promise.withResolvers<void>();
+		let hookCalls = 0;
+		const stub = makeSessionStub();
+		const ref = registerIdleSub("Overlap-Sub", stub.session);
+		lifecycle.adopt(
+			"Overlap-Sub",
+			{
+				idleTtlMs: 0,
+				onRelease: () => {
+					hookCalls++;
+					return hookGate.promise;
+				},
+			},
+			ref,
+		);
+		expect(lifecycle.isReleasing("Overlap-Sub")).toBe(false);
+
+		// The first release takes the adoption and, once it has disposed the session, waits in the hook.
+		const closing = lifecycle.release("Overlap-Sub");
+		expect(lifecycle.has("Overlap-Sub")).toBe(false);
+		expect(lifecycle.isReleasing("Overlap-Sub")).toBe(true);
+		// The kill's release finds no adoption left and calls no hook.
+		const killing = lifecycle.release("Overlap-Sub", ref, { tombstone: true });
+		let waited = false;
+		const waiting = lifecycle.whenReleased("Overlap-Sub").then(() => {
+			waited = true;
+		});
+		expect(await killing).toBe(true);
+		await flushAsync();
+
+		expect(hookCalls).toBe(1);
+		expect(lifecycle.isReleasing("Overlap-Sub")).toBe(true);
+		expect(waited).toBe(false);
+		hookGate.resolve();
+		expect(await closing).toBe(true);
+		await waiting;
+		expect(lifecycle.isReleasing("Overlap-Sub")).toBe(false);
+		await lifecycle.whenReleased("Overlap-Sub");
+	});
+
+	it("reads an agent's release as in flight after the released session's dispose unregistered the agent", async () => {
+		// If this regresses, a release whose session's dispose unregisters the agent (a subagent session's own dispose
+		// does) reads as over while it still waits in the release hook: an isolated run's end in that window finds no
+		// release in flight, takes the cleanup over and removes the worktree whose changes the hook was to capture.
+		const hookGate = Promise.withResolvers<void>();
+		const stub = makeSessionStub(async () => {
+			registry.unregister("Unregistered-Sub");
+		});
+		const ref = registerIdleSub("Unregistered-Sub", stub.session, null);
+		lifecycle.adopt("Unregistered-Sub", { idleTtlMs: 0, onRelease: () => hookGate.promise }, ref);
+
+		const releasing = lifecycle.release("Unregistered-Sub");
+		let waited = false;
+		const waiting = lifecycle.whenReleased("Unregistered-Sub").then(() => {
+			waited = true;
+		});
+		await flushAsync();
+
+		expect(stub.disposeCalls()).toBe(1);
+		expect(registry.get("Unregistered-Sub")).toBeUndefined();
+		expect(lifecycle.isReleasing("Unregistered-Sub")).toBe(true);
+		expect(waited).toBe(false);
+		hookGate.resolve();
+		expect(await releasing).toBe(true);
+		await waiting;
+		expect(lifecycle.isReleasing("Unregistered-Sub")).toBe(false);
 	});
 
 	it("keeps owned resources through parking and releases them with the agent", async () => {
@@ -1012,6 +1278,106 @@ describe("AgentLifecycleManager", () => {
 		await flushAsync();
 		expect(registry.get("Park-Rearm")?.status).toBe("parked");
 		expect(stub.disposeCalls()).toBe(1);
+	});
+
+	it("keeps a session homed on another thread whose home owes an IRC wake its mirror does not show yet", async () => {
+		vi.useFakeTimers();
+		const stub = wakeStateStub("worker-1");
+		// The home has started a wake; its publish of the new state has not reached this thread.
+		stub.state.home = true;
+		registerIdleSub("Stale-Mirror", stub.session);
+		lifecycle.adopt("Stale-Mirror", { idleTtlMs: TTL });
+
+		vi.advanceTimersByTime(TTL);
+		await flushAsync();
+		expect(registry.get("Stale-Mirror")).toMatchObject({ status: "idle", session: stub.session });
+		expect(stub.disposeCalls()).toBe(0);
+		expect(stub.state.asked).toBe(1);
+
+		// The wake ends at home: the re-armed timer parks the agent.
+		stub.set(false);
+		vi.advanceTimersByTime(TTL);
+		await flushAsync();
+		expect(registry.get("Stale-Mirror")).toMatchObject({ status: "parked", session: null });
+		expect(stub.disposeCalls()).toBe(1);
+	});
+
+	it("keeps a session homed on another thread whose turn a person starts while its park waits for the home", async () => {
+		vi.useFakeTimers();
+		const remote = workerHomedSession("Typed-Into");
+		registerIdleSub("Typed-Into", remote.session);
+		lifecycle.adopt("Typed-Into", { idleTtlMs: TTL });
+		vi.advanceTimersByTime(TTL);
+		await settleLink();
+		expect(remote.calls).toEqual(["ircWakesPendingNow"]);
+
+		// A person types into the focused agent: the prompt goes to its session directly, not through ensureLive.
+		const prompting = remote.session.prompt("go on");
+		// The home answered before it took the prompt: no wake owed, and no run yet.
+		remote.answer.resolve(false);
+		await settleLink();
+		expect(registry.get("Typed-Into")).toMatchObject({ status: "idle", session: remote.session });
+		expect(remote.calls).toEqual(["ircWakesPendingNow", "prompt"]);
+
+		// The home runs the turn, and its run state reaches this thread.
+		registry.setStatus("Typed-Into", "running");
+		remote.turn.resolve(true);
+		expect(await prompting).toBe(true);
+		registry.setStatus("Typed-Into", "idle");
+		await settleLink();
+		expect(registry.get("Typed-Into")).toMatchObject({ status: "idle", session: remote.session });
+		expect(remote.calls).not.toContain("dispose");
+	});
+
+	it("keeps a session homed on another thread whose home starts a run while its park waits for the home", async () => {
+		vi.useFakeTimers();
+		const remote = workerHomedSession("Home-Runs");
+		registerIdleSub("Home-Runs", remote.session);
+		lifecycle.adopt("Home-Runs", { idleTtlMs: TTL });
+		vi.advanceTimersByTime(TTL);
+		await settleLink();
+
+		// The home starts a run by itself (a scheduled continuation) before it answers.
+		registry.setStatus("Home-Runs", "running");
+		remote.answer.resolve(false);
+		await settleLink();
+		expect(registry.get("Home-Runs")).toMatchObject({ status: "running", session: remote.session });
+		expect(remote.calls).toEqual(["ircWakesPendingNow"]);
+	});
+
+	it("keeps a session homed on another thread whose retry its home scheduled while its park waits for the home", async () => {
+		vi.useFakeTimers();
+		const remote = workerHomedSession("Retried");
+		// The home answers a retry once it has scheduled the continuation, and publishes its turn state first.
+		remote.handlers.retry = () => {
+			remote.handle.applyPatch({ turnInFlight: true });
+			return true;
+		};
+		registerIdleSub("Retried", remote.session);
+		lifecycle.adopt("Retried", { idleTtlMs: TTL });
+		vi.advanceTimersByTime(TTL);
+		await settleLink();
+
+		// A person presses retry on the focused agent; its call returns before the continuation runs.
+		expect(await remote.session.retry()).toBe(true);
+		remote.answer.resolve(false);
+		await settleLink();
+		expect(registry.get("Retried")).toMatchObject({ status: "idle", session: remote.session });
+		expect(remote.calls).toEqual(["ircWakesPendingNow", "retry"]);
+	});
+
+	it("parks a session homed on another thread when nothing starts a turn while its park waits for the home", async () => {
+		vi.useFakeTimers();
+		const remote = workerHomedSession("Untouched");
+		registerIdleSub("Untouched", remote.session);
+		lifecycle.adopt("Untouched", { idleTtlMs: TTL });
+		vi.advanceTimersByTime(TTL);
+		await settleLink();
+
+		remote.answer.resolve(false);
+		await settleLink();
+		expect(registry.get("Untouched")).toMatchObject({ status: "parked", session: null });
+		expect(remote.calls).toEqual(["ircWakesPendingNow", "dispose"]);
 	});
 
 	it("tombstone release keeps a killed ref as terminal `aborted` so a persisted-subagent rescan cannot resurrect it", async () => {

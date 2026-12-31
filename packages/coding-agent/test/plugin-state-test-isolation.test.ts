@@ -526,6 +526,8 @@ test.each([
 		const result = await runChildTest<{ projectRegistry: string | null; listed: boolean }>(
 			"project-uninstall.test.ts",
 			`import { test } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { resolveOrDefaultProjectRegistryPath } from ${JSON.stringify(helpersUrl)};
 import { MarketplaceManager } from ${JSON.stringify(marketplaceUrl)};
 import {
@@ -538,6 +540,9 @@ import { getMarketplacesRegistryPath } from ${JSON.stringify(utilsUrl)};
 
 test("uninstalls the plugin from the project", async () => {
 	const projectRegistry = await resolveOrDefaultProjectRegistryPath(${JSON.stringify(path.dirname(path.dirname(projectPlugins)))});
+	// The clean-up deletes only a direct child of the process's own plugin cache.
+	fs.mkdirSync(path.dirname(getPluginsCacheDir()), { recursive: true });
+	fs.symlinkSync(${JSON.stringify(path.dirname(ownCache))}, getPluginsCacheDir(), "junction");
 	const manager = new MarketplaceManager({
 		marketplacesRegistryPath: getMarketplacesRegistryPath(),
 		installedRegistryPath: getInstalledPluginsRegistryPath(),

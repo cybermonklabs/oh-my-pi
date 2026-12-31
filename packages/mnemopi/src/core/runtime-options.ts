@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { Api, ApiKey, Model } from "@oh-my-pi/pi-ai";
+import type { Api, ApiKey, Model, StreamOptions } from "@oh-my-pi/pi-ai";
 
 export type MnemopiLlmCompletionTask = {
 	kind: "memory-extraction";
@@ -13,6 +13,8 @@ export interface MnemopiLlmCompleteOptions {
 	provider?: string | null;
 	model?: string | null;
 	task?: MnemopiLlmCompletionTask;
+	/** The instance's {@link MnemopiDispatchOptions.beforeDispatch}, for a completion that sends its own request. */
+	beforeDispatch?: StreamOptions["beforeDispatch"];
 }
 
 export type MnemopiLlmCompletion = (
@@ -31,6 +33,20 @@ export type EmbeddingOutput = AsyncIterable<number[][]>;
 export interface MnemopiEmbeddingProvider {
 	embed(texts: readonly string[]): EmbeddingOutput | Promise<EmbeddingOutput>;
 	available?(): boolean | Promise<boolean>;
+}
+
+/** A host's hold on the remote requests of an instance. */
+export interface MnemopiDispatchOptions {
+	/**
+	 * Awaited before every remote request the instance makes, retries included: a returned promise holds the request,
+	 * whose own time limit starts after the wait, and a rejection fails it like any other failed remote call.
+	 */
+	readonly beforeDispatch?: StreamOptions["beforeDispatch"];
+	/**
+	 * Whether {@link beforeDispatch} would hold a request now, asked in the same step as the send. For a host whose
+	 * hook can only answer later, because it runs on another thread: the hook is then asked only to wait.
+	 */
+	readonly dispatchHeld?: () => boolean;
 }
 
 /** A remote embedding request that produced no vectors; the embedding call returns null. */
@@ -123,7 +139,7 @@ export interface ResolvedMnemopiLlmRuntimeOptions {
 	consolidationPrompt?: string;
 }
 
-export interface ResolvedMnemopiRuntimeOptions {
+export interface ResolvedMnemopiRuntimeOptions extends MnemopiDispatchOptions {
 	embeddings?: ResolvedMnemopiEmbeddingRuntimeOptions;
 	llm?: ResolvedMnemopiLlmRuntimeOptions;
 	debug?: boolean;
@@ -145,6 +161,13 @@ export function getMnemopiRuntimeOptions(): ResolvedMnemopiRuntimeOptions | unde
 /** Whether the active runtime scope requested verbose diagnostics (`mnemopi.debug`). */
 export function mnemopiDebugEnabled(): boolean {
 	return runtimeOptionsStorage.getStore()?.debug === true;
+}
+
+/** The active runtime scope's hold on a request the instance itself sends; undefined without one. */
+export function activeDispatchHold(): StreamOptions["beforeDispatch"] {
+	const { beforeDispatch, dispatchHeld } = runtimeOptionsStorage.getStore() ?? {};
+	if (!beforeDispatch || !dispatchHeld) return beforeDispatch;
+	return () => (dispatchHeld() ? beforeDispatch() : undefined);
 }
 
 export function resolveEmbeddingProvider(

@@ -8,6 +8,7 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import { type Api, type AssistantMessage, type AuthStorage, type Model, tokenUsage } from "@oh-my-pi/pi-ai";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import type { FileTouchingTool } from "../../tools/earlier-calls";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
@@ -417,7 +418,11 @@ async function executeSearch(
 	const scopeMisses: { provider: SearchProvider; error: SearchProviderError }[] = [];
 	// The tool result holds the text; this is the only place a search's tokens reach session totals.
 	const journal = journalCompletion(options.usageLedger, { purpose: "web-search", usageOnly: true });
+	// After an OpenAI-grounded search refuses the query with `cyber_policy`, this request's walk skips its other
+	// OpenAI and unknown-family candidates (`refusal-walk.ts`); search engines are kept.
+	const walk = new RefusalWalk();
 	for (const candidate of expanded) {
+		if (walk.skips(candidate.model)) continue;
 		if (offline && !offlineEligible(candidate.model, options.sessionModel)) continue;
 		let provider: SearchProvider | undefined;
 		const candidateMeta = { id: candidate.model.id, label: candidate.model.name };
@@ -588,6 +593,7 @@ async function executeSearch(
 			// failure and the loop falls through to the next provider (or to the
 			// summary error), masking the cancellation.
 			throwIfAborted(signal);
+			walk.note(candidate.model, error);
 			failedResponseProvider = provider?.id ?? "none";
 			failures.push({ provider: provider ?? candidateMeta, error });
 			if (error instanceof SearchProviderError && error.status === 429) {

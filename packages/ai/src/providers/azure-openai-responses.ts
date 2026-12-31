@@ -17,6 +17,7 @@ import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
 import {
+	armRequestTimer,
 	getOpenAIStreamFirstEventTimeoutMs,
 	getOpenAIStreamIdleTimeoutMs,
 	iterateWithIdleTimeout,
@@ -114,9 +115,20 @@ const streamAzureOpenAIResponsesOnce = (
 			const { url, headers, baseUrl } = buildAzureResponsesRequest(model, apiKey, options);
 			const requestModel = modelForAzureEndpoint(model, baseUrl);
 			let params = buildAzureResponsesParams(requestModel, context, options, deploymentName);
+			const builtPreviousResponseId = params.previous_response_id;
 			const replacementPayload = await options?.onPayload?.(params, requestModel);
 			if (replacementPayload !== undefined) {
 				params = replacementPayload as typeof params;
+			}
+			// After an extension deliberately replaced the leading prompt of a prefix-bound model, the request goes out on
+			// the chain its build chose, as on OpenAI Responses: a hook that attaches another response would send that
+			// response's reasoning and policy again under the new prompt.
+			if (
+				model.thinking?.prefixBinding === true &&
+				context.systemPromptReplacedAt !== undefined &&
+				params.previous_response_id !== builtPreviousResponseId
+			) {
+				throw new Error("A replaced Responses system prompt cannot reuse a previous response ID");
 			}
 			const idleTimeoutMs = options?.streamIdleTimeoutMs ?? getOpenAIStreamIdleTimeoutMs();
 			const firstEventTimeoutMs =
@@ -139,11 +151,10 @@ const streamAzureOpenAIResponsesOnce = (
 			const attemptedReasoningEffortFallbacks = new Set<string>();
 			let openaiStream: AsyncIterable<ResponseStreamEvent>;
 			while (true) {
-				let requestTimeout: NodeJS.Timeout | undefined;
+				let disarmRequestTimer: (() => void) | undefined;
 				if (requestTimeoutMs !== undefined) {
-					requestTimeout = setTimeout(
-						() => abortTracker.abortLocally(firstEventTimeoutAbortError),
-						requestTimeoutMs,
+					disarmRequestTimer = armRequestTimer(requestSignal, requestTimeoutMs, () =>
+						abortTracker.abortLocally(firstEventTimeoutAbortError),
 					);
 				}
 				try {
@@ -176,7 +187,7 @@ const streamAzureOpenAIResponsesOnce = (
 					applyOpenAIReasoningEffortFallback(params, reasoningEffortFallback);
 					rawRequestDump.body = params;
 				} finally {
-					if (requestTimeout !== undefined) clearTimeout(requestTimeout);
+					disarmRequestTimer?.();
 				}
 			}
 			stream.push({ type: "start", partial: output });

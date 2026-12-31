@@ -156,6 +156,24 @@ function customMessageSignature(message: CustomMessage | HookMessage): string {
 	return `${role}:${customType}:${timestamp}`;
 }
 
+/**
+ * A hash of what a custom message's stored copy and its event both hold: its text, and of an image only its MIME
+ * type. A stored copy can hold an image's data as a blob reference that its blob store has not restored.
+ */
+function sharedContentHash(content: unknown): string {
+	if (!Array.isArray(content)) return String(Bun.hash(typeof content === "string" ? content : ""));
+	const parts = content.map(part => {
+		if (!isRecord(part)) return null;
+		return part.type === "text" ? part.text : [part.type, part.mimeType];
+	});
+	return String(Bun.hash(JSON.stringify(parts)));
+}
+
+/** What a replay notes of a custom message it drew: its signature and the hash of its content. */
+function replayedMessageKey(message: CustomMessage | HookMessage, signature = customMessageSignature(message)): string {
+	return `${signature}#${sharedContentHash(message.content)}`;
+}
+
 const IRC_MESSAGE_VISIBLE_TTL_MS = 10_000;
 /**
  * Concurrent IRC cards allowed in the transcript's live region. Cards land
@@ -373,8 +391,6 @@ export class EventController {
 	// reads collapses into one group even across completion boundaries.
 	#lastVisibleBlockCount = 0;
 	#renderedCustomMessages = new Set<string>();
-	/** The custom messages drawn from their own event, by object: two messages can share a signature. */
-	#paintedCustomMessages = new WeakSet<object>();
 	// Start order belongs to the call, not to its provisional ID.
 	#runningToolIntents = new Map<string, { label: string; order: number }>();
 	#nextToolIntentOrder = 0;
@@ -1819,7 +1835,6 @@ export class EventController {
 		this.#resetReadGroup();
 		this.#lastVisibleBlockCount = 0;
 		this.#renderedCustomMessages.clear();
-		this.#paintedCustomMessages = new WeakSet();
 		this.#resetToolIntents();
 		this.#clearTurnToolCalls();
 		this.#backgroundCallIds.clear();
@@ -2034,16 +2049,15 @@ export class EventController {
 				// started reads it from session entries, and one in progress sees the entry count
 				// change and restarts. Painting live too would duplicate it, since
 				// renderInitialMessages({ preserveExistingChat: true }) re-appends existing chat
-				// children. Mirrors ExtensionUiController.#applyCustomMessageDisplay's gate.
+				// children.
 				// Streaming is excluded so live-turn rendering is unchanged.
 				return;
 			}
 			const signature = customMessageSignature(event.message);
-			if (this.#renderedCustomMessages.has(signature)) {
+			if (this.#drawnAlready(event.message, signature)) {
 				return;
 			}
 			this.#renderedCustomMessages.add(signature);
-			this.#paintedCustomMessages.add(event.message);
 			this.#resetReadGroup();
 			// A directly-invoked `/skill:` or writable-collab custom prompt starts the turn's clock.
 			this.#turnUsage.observe(event.message);
@@ -2174,17 +2188,27 @@ export class EventController {
 		}
 	}
 
-	/** Whether the transcript already shows `message`, drawn from its own `message_start` or IRC event. */
-	hasPaintedCustomMessage(message: object): boolean {
-		return this.#paintedCustomMessages.has(message);
+	/**
+	 * Notes a message that a replay drew from the session, whose own event can still wait behind that replay. The
+	 * note holds its content's hash, so it stops only that event, not a later message of the same type and time.
+	 */
+	noteReplayedMessage(message: CustomMessage | HookMessage): void {
+		this.#renderedCustomMessages.add(replayedMessageKey(message));
+	}
+
+	/** Whether the view drew `message` already: live under `signature`, or in a replay. */
+	#drawnAlready(message: CustomMessage | HookMessage, signature: string): boolean {
+		return (
+			this.#renderedCustomMessages.has(signature) ||
+			this.#renderedCustomMessages.has(replayedMessageKey(message, signature))
+		);
 	}
 
 	async #handleIrcMessage(event: Extract<AgentSessionEvent, { type: "irc_message" }>): Promise<void> {
 		if (!event.message.display) return;
 		const signature = customMessageSignature(event.message);
-		if (this.#renderedCustomMessages.has(signature)) return;
+		if (this.#drawnAlready(event.message, signature)) return;
 		this.#renderedCustomMessages.add(signature);
-		this.#paintedCustomMessages.add(event.message);
 		this.#resetReadGroup();
 		this.#closeOpenWait();
 		const [block] = this.ctx.addMessageToChat(event.message);

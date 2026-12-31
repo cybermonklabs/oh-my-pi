@@ -101,11 +101,17 @@ describe("--untrusted-project", () => {
 			child.stdin.flush();
 			let buffered = "";
 			const decoder = new TextDecoder();
-			for await (const chunk of child.stdout) {
-				buffered += decoder.decode(chunk, { stream: true });
+			const output = child.stdout.getReader();
+			while (!state) {
+				const { done, value } = await output.read();
+				if (done) break;
+				buffered += decoder.decode(value, { stream: true });
 				state = buffered.split("\n").find(line => line.includes('"id":"state"') && line.endsWith("}"));
-				if (state) break;
 			}
+			// Read on: omp exits once its reader is gone, and the MCP servers start only after this answer.
+			void (async () => {
+				while (!(await output.read()).done);
+			})();
 			if (state) await untilFired(fired, awaited);
 		} finally {
 			child.stdin.end();
