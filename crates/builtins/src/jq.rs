@@ -2291,6 +2291,9 @@ fn run_tests(host: &mut Host, library_path: &[PathBuf], args: &[OsString]) -> i3
 			}
 			let file = match read::load_file(&fs, &host.resolve(Path::new(arg))) {
 				Ok(file) => file,
+				// jq's `fopen` of a directory succeeds on Unix and its first
+				// read fails, which reads as the end of the file: no tests
+				Err(e) if e.kind() == io::ErrorKind::IsADirectory => Vec::new(),
 				Err(e) => {
 					session.report(format!("fopen: {}\n", strerror(&e)).as_bytes());
 					return 1;
@@ -3464,6 +3467,23 @@ Test #7: '.' at line number 27
 
 		let (code, out, err) = jq(&["--run-tests", "nope.test"]);
 		assert_eq!((code, out.as_str(), err.as_str()), (1, "", "fopen: No such file or directory\n"));
+
+		// a directory opens and reads as an empty test file, as in jq 1.8.2
+		std::fs::create_dir(dir.path().join("dir")).expect("mkdir");
+		let none = "0 of 0 tests passed (0 malformed, 0 skipped)\n";
+		let ok = "Test #1: '.' at line number 1\n1 of 1 tests passed (0 malformed, 0 skipped)\n";
+		let epilogue = super::TESTSUITE_EPILOGUE;
+		for (args, expected) in [
+			(&["--run-tests", "dir"][..], format!("{none}{epilogue}")),
+			(&["--run-tests", "dir", "ok.test"][..], format!("{none}{ok}{epilogue}")),
+			(&["--run-tests", "ok.test", "dir"][..], format!("{ok}{none}{epilogue}")),
+		] {
+			let (code, out, err) = jq(args);
+			assert_eq!((code, out.as_str(), err.as_str()), (0, expected.as_str(), ""), "{args:?}");
+		}
+		let (code, out, err) = jq(&["--run-tests", "--skip", "1", "dir"]);
+		let expected = format!("{none}WARN: skipped past the end of file, exiting with status 2\n");
+		assert_eq!((code, out.as_str(), err.as_str()), (2, expected.as_str(), ""));
 	}
 
 	/// Deep filter recursion runs on a deliberately small native stack, because
