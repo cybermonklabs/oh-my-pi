@@ -1011,6 +1011,8 @@ impl GitRepo {
 			format!("ref: {full}")
 		};
 
+		#[cfg(test)]
+		test_hooks::after_destination_checked(path);
 		// Without a work tree there is no checkout to clone from.
 		let preferred = match options.clone {
 			_ if !self.has_worktree() => None,
@@ -3756,6 +3758,7 @@ mod test_hooks {
 	type ErrnoHook = Box<dyn FnMut(&Path) -> Option<i32>>;
 
 	thread_local! {
+		static AFTER_DESTINATION_CHECKED: RefCell<Option<Hook>> = const { RefCell::new(None) };
 		static BEFORE_MARKER_RELEASE: RefCell<Option<Hook>> = const { RefCell::new(None) };
 		static BEFORE_TREE_REMOVAL: RefCell<Option<Hook>> = const { RefCell::new(None) };
 		static AFTER_REGISTRATION_MOVED: RefCell<Option<Hook>> = const { RefCell::new(None) };
@@ -3880,6 +3883,7 @@ mod test_hooks {
 	}
 
 	pub fn clear() {
+		AFTER_DESTINATION_CHECKED.with(|slot| *slot.borrow_mut() = None);
 		BEFORE_MARKER_RELEASE.with(|slot| *slot.borrow_mut() = None);
 		BEFORE_TREE_REMOVAL.with(|slot| *slot.borrow_mut() = None);
 		AFTER_REGISTRATION_MOVED.with(|slot| *slot.borrow_mut() = None);
@@ -3896,6 +3900,21 @@ mod test_hooks {
 		BEFORE_MARKER_RELEASE.with(|slot| {
 			if let Some(hook) = slot.borrow_mut().as_mut() {
 				hook(admin);
+			}
+		});
+	}
+
+	/// Runs `hook` with the destination's path after an add on this thread
+	/// found it empty and before it registers the worktree, until [`clear`].
+	#[cfg(target_os = "linux")]
+	pub fn set_after_destination_checked(hook: impl FnMut(&Path) + 'static) {
+		AFTER_DESTINATION_CHECKED.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+	}
+
+	pub fn after_destination_checked(path: &Path) {
+		AFTER_DESTINATION_CHECKED.with(|slot| {
+			if let Some(hook) = slot.borrow_mut().as_mut() {
+				hook(path);
 			}
 		});
 	}
@@ -5408,6 +5427,65 @@ mod tests {
 				.is_symlink()
 		);
 		assert!(is_empty_dir(&moved), "the add's own tree, moved away, was not emptied: {result:?}");
+	}
+
+	/// A failed add through a link empties only the directory the link led to
+	/// when the add read the destination as empty. Here, just after that read,
+	/// the directory is renamed away and another directory of the caller's,
+	/// holding a file, takes its path; then the checkout fails. That other
+	/// directory keeps its file, and the link stays. The controls: the swap
+	/// ran, and the add failed.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_failed_add_never_empties_a_directory_swapped_in_after_the_destination_was_read() {
+		use std::os::unix::fs::{MetadataExt, symlink};
+		let (temp, repo) = fixture();
+		fs::write(temp.path().join(".gitattributes"), "a filter=fail\n").unwrap();
+		git(temp.path(), &["add", ".gitattributes"]);
+		git(temp.path(), &["commit", "-qm", "Fail the checkout of a"]);
+		git(temp.path(), &["config", "filter.fail.smudge", "exit 9"]);
+		git(temp.path(), &["config", "filter.fail.required", "true"]);
+		let dirs = tempfile::tempdir().unwrap();
+		let initial = dirs.path().join("initial-empty");
+		let moved = dirs.path().join("initial-moved");
+		let other = dirs.path().join("other");
+		let link = dirs.path().join("link");
+		fs::create_dir(&initial).unwrap();
+		fs::create_dir(&other).unwrap();
+		fs::write(other.join("keep.txt"), "the caller's file\n").unwrap();
+		let other_inode = fs::metadata(&other).unwrap().ino();
+		symlink(&initial, &link).unwrap();
+		let swapped = std::rc::Rc::new(std::cell::Cell::new(false));
+		let record = std::rc::Rc::clone(&swapped);
+		let (old_path, away, populated) = (initial.clone(), moved, other);
+		test_hooks::set_after_destination_checked(move |_| {
+			fs::rename(&old_path, &away).unwrap();
+			fs::rename(&populated, &old_path).unwrap();
+			record.set(true);
+		});
+		let result = repo.worktree_add(&link, "HEAD", WorktreeAddOptions {
+			detach:       true,
+			clone:        WorktreeClone::Off,
+			keep_changes: false,
+			lock:         None,
+		});
+		test_hooks::clear();
+		assert!(swapped.get(), "control: the swap did not run");
+		assert!(result.is_err(), "control: the add through a failing filter succeeded");
+		assert_eq!(
+			fs::symlink_metadata(&initial).map(|meta| meta.ino()).ok(),
+			Some(other_inode),
+			"control: the other directory is not at the old path"
+		);
+		assert_eq!(
+			fs::read_to_string(initial.join("keep.txt")).ok().as_deref(),
+			Some("the caller's file\n"),
+			"the failed add emptied the directory swapped in after it read the destination"
+		);
+		assert!(
+			fs::symlink_metadata(&link).is_ok_and(|meta| meta.file_type().is_symlink()),
+			"the failed add removed the link that was there"
+		);
 	}
 
 	/// A failed add's `Drop` removes the registration before it lets go of
