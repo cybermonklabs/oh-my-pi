@@ -35,6 +35,11 @@ export interface IrcMessage {
 	 * so the recipient's `wait` keeps waiting for the actual reply.
 	 */
 	progress?: boolean;
+	/**
+	 * Delivered again by the bus after a model cooldown: the recipient took it during the cooldown, and the run that
+	 * took it ended before any request, so no turn answered it (see `IrcBusApi.holdUntil`).
+	 */
+	resent?: boolean;
 }
 
 /** Delivery outcome for one peer recipient. */
