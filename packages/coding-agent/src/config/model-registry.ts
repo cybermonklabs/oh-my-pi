@@ -299,6 +299,13 @@ const ENDPOINT_ROSTER_PROVIDER_IDS: Readonly<Record<string, true>> = Object.free
 );
 
 /**
+ * Providers that host other vendors' models under ids their manager maps, while their bundled rows
+ * name only some of those vendors: at a gateway, a listed id of a vendor no bundled row names is
+ * still one of theirs (`anthropic.claude-…` and `qwen.…` at Bedrock Mantle, whose rows are all GPTs).
+ */
+const MULTI_VENDOR_HOST_PROVIDER_IDS: Readonly<Record<string, true>> = { "bedrock-mantle": true };
+
+/**
  * How long a redirected endpoint's model list stands: its cache lifetime, and
  * the period at which a running registry asks the endpoint again.
  */
@@ -5123,6 +5130,7 @@ export class ModelRegistry {
 		const scopesCache = ownsCacheScope && !isProviderCatalogEndpointUrl(descriptor.providerId, providerBaseUrl);
 		const filtersFamilies =
 			ownsCacheScope &&
+			MULTI_VENDOR_HOST_PROVIDER_IDS[descriptor.providerId] !== true &&
 			descriptor.listsEndpointModels !== false &&
 			isVendorEndpoint(descriptor.providerId, providerBaseUrl) === false;
 		if (scopesCache || filtersFamilies) {
