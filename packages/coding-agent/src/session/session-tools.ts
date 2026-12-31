@@ -2719,7 +2719,8 @@ export class SessionTools {
 		const liveTools = this.#host.agent.state.tools;
 		const live = liveTools.map(tool => tool.name);
 		const liveSet = new Set(live);
-		const added = live.filter(name => !declared.has(name));
+		// An append-only model gets an added tool with the request itself (see {@link reconcileHead}).
+		const added = isAppendOnlyModel(this.#host.model()) ? [] : live.filter(name => !declared.has(name));
 		// Calls are checked against the live schema while the model still sees the declared one.
 		const changed = liveTools
 			.filter(tool => {
