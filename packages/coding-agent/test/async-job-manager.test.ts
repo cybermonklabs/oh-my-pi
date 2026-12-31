@@ -6,6 +6,7 @@ import {
 	AsyncJobManager,
 	type AsyncJobManagerOptions,
 } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { RetainedArtifactsSlot } from "@oh-my-pi/pi-coding-agent/async/retained-artifacts";
 import { buildAsyncResultBatchMessage } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
 import { YieldQueue, yieldQueueStaleMessage } from "@oh-my-pi/pi-coding-agent/session/yield-queue";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -56,12 +57,14 @@ async function settle(manager: AsyncJobManager): Promise<void> {
 	await manager.drainDeliveries({ timeoutMs: 2_000 });
 }
 
-/** Installs a retained-artifacts cleanup on the job and returns the ids it ran for. */
+/** Binds a retained-artifacts slot holding one cleanup to the job and returns the ids it ran for. */
 function trackCleanup(manager: AsyncJobManager, jobId: string): string[] {
 	const calls: string[] = [];
-	manager.getJob(jobId)!.retainedArtifactsCleanup = async () => {
+	const slot = new RetainedArtifactsSlot();
+	slot.deposit(async () => {
 		calls.push(jobId);
-	};
+	});
+	manager.getJob(jobId)!.retainedArtifacts = slot;
 	return calls;
 }
 
