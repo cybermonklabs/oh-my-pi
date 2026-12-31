@@ -4137,16 +4137,19 @@ export declare function listAudioDevices(): AudioDevices
  * Live processes (never the caller) whose environment sets `name` to a
  * value starting with `prefix`, each with that value.
  *
- * Reads the environment each process was exec'd with: only
- * the caller's user's processes are readable, others are skipped. macOS
- * also withholds the environment of Apple platform binaries (`/bin/sh`,
- * `/bin/sleep`, …) even from the same user, so those never match there.
- * Empty on platforms without a readable process environment (Windows).
+ * Reads the environment each process was exec'd with: only the caller's
+ * user's processes are readable (every process for root), others are
+ * skipped. macOS also withholds the environment of Apple platform binaries
+ * (`/bin/sh`, `/bin/sleep`, …) even from the same user, so those never match
+ * there. Empty on platforms without a readable process environment
+ * (Windows).
  *
- * The scan reads files of every process on the host, and on Linux a read can
- * wait on the kernel for a long time (on a host with thousands of workqueue
- * threads, for one). Prefer [`list_processes_with_env_prefix_async`] unless
- * the caller cannot wait: this one blocks the JS thread.
+ * On Linux the scan opens no file of a process whose environment it cannot
+ * read (another user's, or for root a kernel thread), and reads the rest of
+ * a record only for a match; it still walks every entry of `/proc`, tens of
+ * milliseconds on a host with thousands of kernel threads. macOS reads the
+ * whole process table. Prefer [`list_processes_with_env_prefix_async`]
+ * unless the caller cannot wait: this one blocks the JS thread.
  */
 export declare function listProcessesWithEnvPrefix(name: string, prefix: string): Array<TaggedProcess>
 
@@ -5022,17 +5025,20 @@ export interface PredictedWord {
 }
 
 /**
- * The record of each of `pids` that is alive (zombies and unknown pids
- * skipped), from one process-table scan. Empty on Windows.
+ * The record of each of `pids` that is alive, whichever user it runs as.
  *
- * Prefer [`process_info_async`] unless the caller cannot wait: the scan blocks
- * the JS thread.
+ * Zombies, unknown pids and threads that lead no thread group are skipped.
+ * Linux reads only those pids; macOS reads the whole process table. Empty
+ * on Windows.
+ *
+ * Prefer [`process_info_async`] unless the caller cannot wait: the reads
+ * block the JS thread.
  */
 export declare function processInfo(pids: Array<number>): Array<TaggedProcess>
 
 /**
- * Same result as [`process_info`], but the scan runs on the native blocking
- * pool, so it never stalls the JavaScript event loop.
+ * Same result as [`process_info`], but the reads run on the native blocking
+ * pool, so they never stall the JavaScript event loop.
  */
 export declare function processInfoAsync(pids: Array<number>): Promise<Array<TaggedProcess>>
 
