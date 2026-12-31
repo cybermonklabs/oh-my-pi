@@ -9582,10 +9582,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		logger.debug("Extension rewrote the request prefix", { event, extensions });
 	}
 
-	/** Compares a turn's `before_agent_start` override with the previous turn's. */
+	/**
+	 * Compares a turn's `before_agent_start` override with the previous turn's. A model that reads its input
+	 * append-only keeps the prompt it was sent and is told the change (`SessionTools.setTurnSystemPromptOverride`):
+	 * its prefix does not move.
+	 */
 	#noteTurnSystemPromptOverride(override: string[] | undefined): void {
 		const previous = this.#lastTurnSystemPromptOverride;
 		this.#lastTurnSystemPromptOverride = override;
+		if (isAppendOnlyModel(this.model)) return;
 		const same =
 			override === undefined
 				? previous === undefined
