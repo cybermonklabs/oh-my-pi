@@ -1226,6 +1226,40 @@ describe("a cut of a held value", () => {
 		});
 	});
 
+	it("masks a cut of a body line of a held key of several lines and of a leaf of a held JSON document", async () => {
+		const lines = [
+			"kk2fcughVg3Oa8FxITd46HmDyFsTUdEXktjYIS8gqvIZN6yp6NoODVCRsF0kYgF0",
+			"s4VbN/TXL3lPfhTMEkSBkE5PSZsq8cbIp9iwNc/QMaE8Ur1uS6HouBtUvjv7185X",
+			"Lvt1uXEYZlBKt0KuIdunnRwyxZLtuwhPLPkTwIyO5OUscTOgw1YXUso9Zk8y46og",
+			"co4Veu4yCUuw+IHRylmt7MD9w5p5r85tpLUydGWFXpay3WdT7WYcFefd6cBTl17c",
+			"nj9oHPx8lJjgmPUxHH3HaaEOwbtX4HhdYkhTslh20YdhqLjVua4eTkHKtjQbSnq+",
+		];
+		const keyId = "71b4b03499065b5a921fca499bf24ac7c3ea0cde";
+		const pem = (body: string[]): string =>
+			["-----BEGIN OPENSSH PRIVATE KEY-----", ...body, "-----END OPENSSH PRIVATE KEY-----"].join("\n");
+		const account = JSON.stringify({ type: "service_account", private_key_id: keyId, private_key: pem([lines[4]]) });
+		const ymlKey = pem([lines[2], lines[3]]).split("\n");
+		await Bun.write(
+			projectYml,
+			["- type: plain", "  content: |", ...ymlKey.map(line => `    ${line}`), "  friendlyName: deploy key"].join("\n"),
+		);
+		const mask = maskerFor({ DEPLOY_PRIVATE_KEY: pem([lines[0], lines[1]]), SERVICE_ACCOUNT_KEY: account }).snapshot(cwd);
+		const parts = [
+			lines[1].slice(20, 44),
+			lines[1].slice(20, 43),
+			lines[3].slice(40),
+			keyId.slice(8, 32),
+			lines[4].slice(0, 30),
+		];
+		expect(parts.map(part => mask.maskText(`a ${part} b`))).toEqual([
+			"a [REDACTED:env:DEPLOY_PRIVATE_KEY] b",
+			`a ${lines[1].slice(20, 43)} b`,
+			"a [REDACTED:secrets.yml:DEPLOYKEY] b",
+			"a [REDACTED:env:SERVICE_ACCOUNT_KEY] b",
+			"a [REDACTED:env:SERVICE_ACCOUNT_KEY] b",
+		]);
+	});
+
 	it("labels a source by its index when its name holds 24 characters of a held value, and by its name at 23", async () => {
 		const upper = CUT_VALUE.toUpperCase();
 		await Bun.write(
