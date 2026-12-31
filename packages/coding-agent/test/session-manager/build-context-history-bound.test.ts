@@ -662,11 +662,11 @@ describe("buildSessionContext transcriptHistoryMessages on a session agents' car
 	});
 
 	it.each([
-		{ name: "its job", jobIds: ["job-0"], first: "bg-card" },
-		{ name: "another job only", jobIds: ["job-1"], first: "s8-card" },
+		{ name: "its job", jobIds: ["job-0"], first: "bg-card", clipped: undefined },
+		{ name: "another job only", jobIds: ["job-1"], first: "s8-card", clipped: true },
 	])(
 		"reaches back to the card that opened the turn of a task call whose job still runs ($name)",
-		({ jobIds, first }) => {
+		({ jobIds, first, clipped }) => {
 			const path = new PathBuilder();
 			path.turn("human");
 			card(path, "bg");
@@ -682,8 +682,34 @@ describe("buildSessionContext transcriptHistoryMessages on a session agents' car
 
 			expectSuffix(build(path.entries, {}), bounded);
 			expect(texts(bounded)[0]).toBe(first);
+			// The card that opened bg's turn follows a finished reply; s8 follows a tool result of a run.
+			expect(bounded.clipped).toBe(clipped);
 		},
 	);
+
+	it("marks the transcript clipped only when it opens at a card inside a run", () => {
+		const midRun = new PathBuilder();
+		midRun.turn("human");
+		longRun(midRun, 10);
+		const kept = midRun.turn("kept");
+		midRun.compaction(kept);
+		const afterReply = new PathBuilder();
+		afterReply.turn("human");
+		card(afterReply, "a");
+		reply(afterReply, "a");
+		card(afterReply, "b");
+		reply(afterReply, "b");
+		afterReply.compaction(afterReply.turn("kept"));
+
+		const inside = build(midRun.entries, { transcriptHistoryMessages: 2 });
+		const atPrompt = build(midRun.entries, { transcriptHistoryMessages: 20 });
+		const afterRun = build(afterReply.entries, { transcriptHistoryMessages: 1 });
+
+		expect([texts(inside)[0], inside.clipped]).toEqual(["s8-card", true]);
+		expect([texts(atPrompt)[0], atPrompt.clipped]).toEqual(["human-prompt", undefined]);
+		expect([texts(afterRun)[0], afterRun.clipped]).toEqual(["b-card", undefined]);
+		expect(build(midRun.entries, {}).clipped).toBeUndefined();
+	});
 
 	it("reads no payload of a card it walks past to find where to open", () => {
 		const path = new PathBuilder();
