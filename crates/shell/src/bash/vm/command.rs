@@ -2606,6 +2606,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 						// (`dir/` and the name give `dir//name`).
 						let mut relative = Vec::new();
 						if zsh {
+							cands.extend(candidates(&path, &name, &vp.cwd, platform, &extensions));
 							let first = cands.is_empty();
 							for c in
 								probe::zsh_candidates(&path, &name, &vp.cwd, platform, &extensions, None)
