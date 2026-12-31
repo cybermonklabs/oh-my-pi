@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `MnemopiOptions.beforeDispatch` holds every remote completion and embedding request of an instance, retries included: a returned promise holds the request before its own time limit starts, and a rejection drops it. A custom completion receives it. `dispatchHeld` tells synchronously whether a request must wait, for a host whose hook runs on another thread.
+
 ### Changed
 
 - When `OMP_CONFIG_ROOT` is set, mnemopi keeps its data under `<OMP_CONFIG_ROOT>/mnemopi/data` and never copies in the legacy `~/.hermes` triples database; `MNEMOPI_DATA_DIR` still wins

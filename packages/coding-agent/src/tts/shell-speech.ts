@@ -12,6 +12,7 @@
  * minute) scales the speaking rate; a voice the model does not have and the
  * options with no equivalent are ignored.
  */
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import type { FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import { MediaJobUnsettledError, MissingApiKeyError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { isSpeechApi, speechModelSupportsFormat, synthesizeSpeech } from "@oh-my-pi/pi-ai/speech";
@@ -28,6 +29,7 @@ import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 import type { ToolSession } from "../tools";
 import { resolveSpeechCandidates, XAI_BUILTIN_VOICES } from "../tools/media-speech";
+import { pauseHeldFetch } from "../tools/pause-held-fetch";
 import { isTtsModelCached } from "./downloader";
 import {
 	DEFAULT_TTS_VOICE,
@@ -249,6 +251,7 @@ export class ShellSpeechHost {
 				? Math.min(CLOUD_SPEED_MAX, Math.max(CLOUD_SPEED_MIN, request.rate / SAY_DEFAULT_RATE))
 				: undefined;
 		const sessionId = this.#session.getSessionId?.();
+		await agentPauseGate.waitOutUserPause(signal);
 		const result = await this.#services.synthesizeCloud(
 			model,
 			{
@@ -259,7 +262,7 @@ export class ShellSpeechHost {
 			},
 			{
 				apiKey: registry.resolver(model, sessionId),
-				fetch: this.#session.fetch,
+				fetch: pauseHeldFetch(this.#session.fetch ?? fetch, model),
 				signal,
 				sessionId,
 			},

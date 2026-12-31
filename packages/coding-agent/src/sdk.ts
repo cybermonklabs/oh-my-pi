@@ -40,7 +40,6 @@ import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import { isJudgmentApi } from "@oh-my-pi/pi-ai/judgment";
 import { getProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { anthropicHostRunsTool } from "@oh-my-pi/pi-ai/providers/anthropic";
-import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-prewarm";
 import { isOpenAICodexWebSocketPreferred } from "@oh-my-pi/pi-ai/providers/openai-codex-transport";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
@@ -271,6 +270,7 @@ import {
 	discoverSessionAuthStorage as discoverAuthStorage,
 } from "./session/auth-broker-config";
 import type { AuthStorage } from "./session/auth-storage";
+import { codexPrewarmHold, prewarmUnlessPaused } from "./session/connection-prewarm";
 import { CostCapError, type CostGateApi, guardStreamFn } from "./session/cost-gate";
 import {
 	CREDENTIAL_DISABLED_NOTICE_SOURCE,
@@ -2893,7 +2893,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			resolveConfiguredThinkingLevel(resolvedModel, thinkingLevel),
 		);
 		if (!options.deferInteractiveStartupWork) {
-			void prewarmModelConnection(resolvedModel);
+			prewarmUnlessPaused(resolvedModel);
 			prefetchCredentialUsage(resolvedModel, providerSessionId);
 		}
 	}
@@ -3921,7 +3921,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						// model: any value derived from the earlier fallback model's
 						// `thinking.defaultLevel` must not become sticky.
 						adoptThinkingForModel(restoredModel);
-						void prewarmModelConnection(restoredModel);
+						prewarmUnlessPaused(restoredModel);
 						return true;
 					}
 				}
@@ -4294,7 +4294,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				} else if (refusedCopy) {
 					modelFallbackMessage = `Fallback: ${refusedCopy.pattern} -> ${target}\n${refusedCopy.reason}`;
 				}
-				void prewarmModelConnection(selectedModel);
+				prewarmUnlessPaused(selectedModel);
 				break;
 			}
 			if (!model) {
@@ -4319,7 +4319,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					model = parentFallback.model;
 					if (parentFallback.explicitThinkingLevel) restoredSessionThinkingLevel = parentFallback.thinkingLevel;
 					adoptThinkingForModel(parentFallback.model);
-					void prewarmModelConnection(parentFallback.model);
+					prewarmUnlessPaused(parentFallback.model);
 					modelFallbackMessage += `. Using parent model ${parentFallback.model.provider}/${parentFallback.model.id}`;
 				}
 			}
@@ -4359,7 +4359,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// `pickInitialThinkingLevel` closes over `defaultRoleSpec`,
 				// so the role's explicit selector (e.g. `:max`) now applies.
 				adoptThinkingForModel(resolvedDefaultModel);
-				void prewarmModelConnection(resolvedDefaultModel);
+				prewarmUnlessPaused(resolvedDefaultModel);
 				return true;
 			};
 
@@ -4433,7 +4433,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						restoredSessionThinkingLevel = retryFallback.originalThinkingLevel;
 					}
 					adoptThinkingForModel(resolved.model);
-					void prewarmModelConnection(resolved.model);
+					prewarmUnlessPaused(resolved.model);
 					return true;
 				}
 				return false;
@@ -7489,6 +7489,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							providerSessionState: session.providerSessionState,
 							captureResponseHeaders: extensionRunner.hasHandlers("after_provider_response"),
 							serviceTier,
+							beforeDispatch: codexPrewarmHold,
 						});
 					} catch (error) {
 						const errorMessage = error instanceof Error ? error.message : String(error);

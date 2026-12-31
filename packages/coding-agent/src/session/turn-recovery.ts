@@ -3,6 +3,7 @@ import {
 	AgentBusyError,
 	type AgentContinueOptions,
 	type AgentMessage,
+	agentPauseGate,
 	type AgentRouteStop,
 	isExcludedFromContext,
 	isSyntheticToolResultMessage,
@@ -2461,6 +2462,8 @@ export class TurnRecovery {
 			: yieldAskController.signal;
 
 		try {
+			await agentPauseGate.waitOutUserPause(askSignal);
+			if (isSuperseded()) return "superseded";
 			const judgeBudgetMs = Math.min(this.#unexpectedStopJudgeTimeoutMs, YIELD_TO_ASK_JUDGE_TIMEOUT_MS);
 			const judgeController = new AbortController();
 			const judgeTimeout = setTimeout(() => judgeController.abort(), judgeBudgetMs);
@@ -2484,6 +2487,8 @@ export class TurnRecovery {
 			if (isSuperseded()) return "superseded";
 			if (!verdict?.shouldExtract) return "pass";
 
+			await agentPauseGate.waitOutUserPause(askSignal);
+			if (isSuperseded()) return "superseded";
 			const extractBudgetMs = Math.min(this.#unexpectedStopJudgeTimeoutMs, YIELD_TO_ASK_EXTRACT_TIMEOUT_MS);
 			const extractController = new AbortController();
 			const extractTimeout = setTimeout(() => extractController.abort(), extractBudgetMs);
