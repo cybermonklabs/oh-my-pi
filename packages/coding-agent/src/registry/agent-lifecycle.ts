@@ -493,6 +493,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * agent `parked`. No-op unless the id is adopted and live. A session that
 	 * still owes turns to IRC messages is kept, since parking would drop them:
 	 * the TTL timer is re-armed, and the idle cap runs again once its wakes end.
+	 * A session with a turn in flight, or no longer idle, is kept too.
 	 *
 	 * The session is detached (and status flipped to `parked`) *before*
 	 * `session.dispose()` so concurrent {@link ensureLive}/peer sends never
@@ -567,6 +568,16 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				if (wakesPending || session.ircWakesPending) {
 					if (ref.status === "idle") this.#armTimer(id, owner);
 					this.#watchWakes(id, owner, session);
+					return;
+				}
+				// Nor may a park dispose a session in the middle of a turn. A turn can start without ensureLive (a person
+				// typing into the focused agent prompts its session directly), so nothing cancels this park; for a session
+				// homed on another thread, its run state reaches this thread only after the run starts there.
+				if (session.turnInFlight || ref.status !== "idle") {
+					// The idle cap skips an agent while its park is in flight: end this park before the cap runs again,
+					// so that it counts the kept agent. A turn that fails before it starts changes no status.
+					if (this.#parks.get(id) === park) this.#parks.delete(id);
+					if (ref.status === "idle") this.#keepIdle(id, owner);
 					return;
 				}
 
@@ -683,15 +694,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			const current = this.#parks.get(id);
 			if (current !== park && current?.ref === ref) return this.ensureLive(id);
 			if (kept && ref.session) {
-				// Park cleared the idle timer; re-arm so TTL park still works. As after a revive, the session becomes the
-				// most recently idle and the idle cap, which skipped it while it parked, runs again. Nothing else would
-				// run it: keeping the session changes no status, and a wake its caller starts can end without a turn.
+				// Nothing else would run the idle cap again: keeping the session changes no status, and a wake its caller
+				// starts can end without a turn.
 				const adopted = this.#adopted.get(id);
-				if (adopted?.ref === ref && ref.status === "idle") {
-					adopted.idleSince = ++this.#idleClock;
-					this.#armTimer(id, adopted);
-					this.#enforceIdleCap();
-				}
+				if (adopted?.ref === ref && ref.status === "idle") this.#keepIdle(id, adopted);
 				return ref.session;
 			}
 		}
@@ -1062,6 +1068,17 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		return session;
 	}
 
+	/**
+	 * Keep an idle agent whose park was cancelled or gave way to a turn. A park clears the idle timer, so it is armed
+	 * again. As after a revive, the agent becomes the most recently idle, and the idle cap, which skipped it while it
+	 * parked, runs again.
+	 */
+	#keepIdle(id: string, adopted: AdoptedAgent): void {
+		adopted.idleSince = ++this.#idleClock;
+		this.#armTimer(id, adopted);
+		this.#enforceIdleCap();
+	}
+
 	#armTimer(id: string, adopted: AdoptedAgent): void {
 		if (adopted.idleTtlMs <= 0) return;
 		clearTimeout(adopted.timer);
@@ -1123,7 +1140,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * agents remain idle with a live session. Agents already parking or still
 	 * owing IRC turns (parking would drop them) neither count nor get parked;
 	 * one owing turns is observed, and the cap runs again once its wakes end;
-	 * it also runs again when ensureLive keeps an agent whose park it cancelled.
+	 * it also runs again when an agent whose park was cancelled or gave way to a turn is kept.
 	 */
 	#enforceIdleCap(): void {
 		const cap = this.#maxIdleAgents;

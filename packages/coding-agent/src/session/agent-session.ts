@@ -22037,6 +22037,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return Promise.resolve(this.ircWakesPending);
 	}
 
+	/**
+	 * {@link AgentSessionHandle.turnInFlight}: from a submission's admission or run setup until its run settles, and
+	 * while a continuation is scheduled (a retry returns once it has scheduled one).
+	 */
+	get turnInFlight(): boolean {
+		return (
+			this.hasRunInProgress ||
+			this.hasAdmittedSubmission ||
+			this.#pendingAgentContinueCount > 0 ||
+			this.#clientPromptInFlightCount > 0 ||
+			this.#promptInFlightCount > 0
+		);
+	}
+
 	/** Emits an IRC relay observation for UI rendering without persisting it. */
 	emitIrcRelayObservation(record: CustomMessage): void {
 		this.#irc.emitRelayObservation(record);
