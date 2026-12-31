@@ -905,6 +905,9 @@ function writeReply(result: unknown): [status: number, size: number] {
  * key); every read takes the title metadata in the script that reads the bytes.
  */
 export class RedisSessionStorage extends IndexedSessionStorage {
+	/** Every process that uses the prefix reaches its sessions, and no write takes a lease. */
+	readonly sharedWithoutLease = true;
+
 	/**
 	 * Open the store and return the ready-to-use storage, with no key loaded:
 	 * refresh or load the directory a session manager writes in before passing

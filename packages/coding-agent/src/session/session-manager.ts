@@ -291,6 +291,7 @@ import {
 	sessionJournalLiveness,
 	SessionLeaseFenceTimeoutError,
 	SessionLeaseLostError,
+	SessionStoreUnleasedError,
 	SessionReadConflictError,
 	SessionFileMissingError,
 	sessionFileIdentity,
@@ -2557,6 +2558,12 @@ export class SessionManager {
 	#recapJournalPath: string | undefined;
 
 	#sessionId = "";
+	/**
+	 * The sessions this manager's agent loop may write on a store that takes no ownership lease
+	 * ({@link SessionStorage.sharedWithoutLease}): the ones it started (a new session, a fork, a branch, a sibling it
+	 * moved to) and the ones a caller opted in to resume (`allowUnleasedResume`). Any other stored session is refused.
+	 */
+	#leaselessWritable = new Set<string>();
 	#archiveLineage: ArchiveRestoreLineage | undefined;
 	/**
 	 * Every session this manager went on from, by session id: the file it last left that session at,
@@ -3456,7 +3463,13 @@ export class SessionManager {
 	#claimSession(options?: { handover?: boolean }): boolean {
 		const sessionId = this.#sessionId;
 		const sessionFile = this.#sessionFile;
-		if (!this.#persist || !sessionFile || !this.#storage.claimSession) return true;
+		if (!this.#persist || !sessionFile) return true;
+		if (!this.#storage.claimSession) {
+			// Nothing keeps another process off a stored session on a store that takes no lease: this manager's agent
+			// loop writes only a session it started or one its caller opted in to resume.
+			if (this.#writerOwned && this.#refusesLeaseless(sessionId)) throw new SessionStoreUnleasedError(sessionId);
+			return true;
+		}
 		const current = this.#sessionClaim;
 		if (current?.sessionId === sessionId && current.release) return true;
 		SessionManager.#releaseClaimRef(current);
@@ -3544,6 +3557,21 @@ export class SessionManager {
 		return this.#liveHandedClone(sessionId, sessionFile) !== undefined;
 	}
 
+	/** Whether this manager's agent loop may not write `sessionId`: a stored session on a store that takes no lease. */
+	#refusesLeaseless(sessionId: string): boolean {
+		return this.#persist && this.#storage.sharedWithoutLease === true && !this.#leaselessWritable.has(sessionId);
+	}
+
+	/**
+	 * Refuse, before anything writes it, the session an agent loop is about to start on when {@link claimForWriting}
+	 * would refuse it ({@link SessionStoreUnleasedError}), unless `allowUnleasedResume`. `createAgentSession` asks
+	 * before its startup writes, which a manager no agent loop owns makes without a claim.
+	 */
+	refuseUnleasedResume(allowUnleasedResume: boolean | undefined): void {
+		if (allowUnleasedResume || !this.#sessionFile || !this.#refusesLeaseless(this.#sessionId)) return;
+		throw new SessionStoreUnleasedError(this.#sessionId);
+	}
+
 	/**
 	 * Take this process's writer claim on the session now, instead of at the
 	 * first append, and keep taking it for every session this manager switches
@@ -3563,17 +3591,38 @@ export class SessionManager {
 	 * belongs to one agent loop, so a second caller taking it over while the
 	 * first is still starting is not a state this reverses.
 	 */
-	claimForWriting(): () => void {
+	claimForWriting(options?: {
+		/**
+		 * The caller keeps every other process off this session: its agent loop may resume it on a store that takes
+		 * no ownership lease. Without it such a resume is refused ({@link SessionStoreUnleasedError}). The undo
+		 * withdraws the opt-in with the claim.
+		 */
+		allowUnleasedResume?: boolean;
+	}): () => void {
+		const consentedId = this.#sessionId;
+		const consents = options?.allowUnleasedResume === true && !this.#leaselessWritable.has(consentedId);
+		if (consents) this.#leaselessWritable.add(consentedId);
+		const withdraw = () => {
+			if (consents) this.#leaselessWritable.delete(consentedId);
+		};
 		const alreadyOwned = this.#writerOwned;
 		const claimBefore = this.#sessionClaim;
 		this.#writerOwned = true;
-		this.#claimSession();
+		try {
+			this.#claimSession();
+		} catch (error) {
+			// A refused claim starts no agent loop: the manager stays as it was, without the opt-in.
+			this.#writerOwned = alreadyOwned;
+			withdraw();
+			throw error;
+		}
 		const claimed = this.#sessionClaim;
-		if (alreadyOwned) return () => {};
+		if (alreadyOwned) return withdraw;
 		let undone = false;
 		return () => {
 			if (undone) return;
 			undone = true;
+			withdraw();
 			if (!this.#writerOwned || this.#sessionClaim !== claimed) return;
 			this.#writerOwned = false;
 			if (claimed === claimBefore) return;
@@ -4846,6 +4895,7 @@ export class SessionManager {
 		const timestamp = nowIso();
 		this.#movedOffSessionIds.push(previousSessionId);
 		this.#sessionId = mintSessionId();
+		this.#leaselessWritable.add(this.#sessionId);
 		this.#archiveLineage = undefined;
 		this.#setArchiveRestoreNotice(undefined);
 		this.#taskSiblingCandidate = undefined;
@@ -6414,6 +6464,7 @@ export class SessionManager {
 			this.#rememberSessionStorageDir(this.#sessionDir);
 		}
 		this.#sessionId = options?.sessionId ?? mintSessionId();
+		this.#leaselessWritable.add(this.#sessionId);
 		this.#movedOffSessionIds = [];
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionName = undefined;
@@ -6977,6 +7028,8 @@ export class SessionManager {
 		);
 		clone.#storeMasking = this.#storeMasking;
 		clone.#suppressBreadcrumb = true;
+		// The clone writes what this manager may write, and nothing more.
+		clone.#leaselessWritable = new Set(this.#leaselessWritable);
 		clone.restoreState(this.captureState());
 		clone.#handedId = persist ? this.#sessionId : undefined;
 		// A change the host still owes stays the host's.
@@ -7353,6 +7406,8 @@ export class SessionManager {
 		options?: {
 			claim?: { waitMs?: number; onWait?: (holder: SessionClaimHolder) => void };
 			onLeave?: () => void;
+			/** As {@link claimForWriting}'s option, for the session this switch opens. */
+			allowUnleasedResume?: boolean;
 		},
 	): Promise<void> {
 		using _writer = this.#moveWriter.enter();
@@ -7364,7 +7419,7 @@ export class SessionManager {
 			from: previousSessionFile,
 			onLeave: options?.onLeave,
 		};
-		await this.#setSessionFileClaiming(sessionFile, options?.claim, switched);
+		await this.#setSessionFileClaiming(sessionFile, options?.claim, switched, options?.allowUnleasedResume);
 		const left = switched.left;
 		if (left) this.#leftFiles.add(left.file);
 		if (left && this.#sessionId !== left.id) this.#recordLeftSession(left.id, left.file);
@@ -7377,6 +7432,18 @@ export class SessionManager {
 			leftPaths.add(previousSessionFile);
 		for (const file of leftPaths) await this.#storage.drain(file).catch(() => undefined);
 		this.#notifySessionFileChanged(previousSessionFile);
+	}
+
+	/**
+	 * On a store that takes no ownership lease ({@link SessionStorage.sharedWithoutLease}), for session `sessionId`,
+	 * which a load read and is about to adopt: record the caller's opt-in for it, on any manager, or else refuse it
+	 * ({@link SessionStoreUnleasedError}) when this manager's agent loop may not write it.
+	 */
+	#admitLeaseless(sessionId: string | undefined, allow: boolean): void {
+		if (sessionId === undefined || !this.#persist || this.#storage.sharedWithoutLease !== true) return;
+		if (this.#leaselessWritable.has(sessionId)) return;
+		if (allow) this.#leaselessWritable.add(sessionId);
+		else if (this.#writerOwned) throw new SessionStoreUnleasedError(sessionId);
 	}
 
 	/** Settles once the background artifact copy into this session file (a branch or move-off) is done. */
@@ -7409,10 +7476,11 @@ export class SessionManager {
 		sessionFile: string,
 		claim: { waitMs?: number; onWait?: (holder: SessionClaimHolder) => void } | undefined,
 		switched: { from: string | undefined; left?: { id: string; file: string }; onLeave?: () => void },
+		allowUnleasedResume?: boolean,
 	): Promise<void> {
 		const storage = this.#storage;
 		if (!claim || !storage.acquireSessionClaim || !this.#persist) {
-			return this.#setSessionFile(sessionFile, { switched });
+			return this.#setSessionFile(sessionFile, { switched, allowUnleasedResume });
 		}
 		// The claim is taken on the key the switch loads, so it never lands on another session's absolute key.
 		const key = await SessionManager.#sessionKey(sessionFile, storage);
@@ -7421,7 +7489,7 @@ export class SessionManager {
 		// append's session or this one moves to a sibling.
 		await SessionManager.#pendingAppends.get(path.resolve(key));
 		const sessionId = await readSessionHeaderId(key, storage);
-		if (!sessionId) return this.#setSessionFile(key, { switched });
+		if (!sessionId) return this.#setSessionFile(key, { switched, allowUnleasedResume });
 		// A reload of the session this manager holds keeps its own claim through the load: a write in between (a work
 		// pool's record; a reload cancels no jobs) takes that claim, not the switch's handover slot, which is the only
 		// one left once the manager gives its own back and which a write's claim cannot share. The adoption then lets
@@ -7458,7 +7526,7 @@ export class SessionManager {
 		// there, under an id of its own).
 		const claimed = { sessionId, release, holder, lockedOut, adopted: false };
 		try {
-			await this.#setSessionFile(key, { claimed, switched, keepClaim: rereads });
+			await this.#setSessionFile(key, { claimed, switched, keepClaim: rereads, allowUnleasedResume });
 		} finally {
 			if (!claimed.adopted) release?.();
 		}
@@ -7664,6 +7732,8 @@ export class SessionManager {
 			 * or in a sibling ({@link #leaveReplacedJournal}).
 			 */
 			reread?: { sessionId: string; count: number };
+			/** As {@link claimForWriting}'s option, for the session this load reads ({@link #admitLeaseless}). */
+			allowUnleasedResume?: boolean;
 		},
 	): Promise<void> {
 		if (!options?.appendsAwaited) await SessionManager.#pendingAppends.get(path.resolve(sessionFile));
@@ -7769,6 +7839,9 @@ export class SessionManager {
 						`Cannot resume session "${resolvedSessionFile}": the session header is missing or malformed. The file was not modified.`,
 					);
 				}
+				// By the header this read returned, before anything is adopted: an earlier probe can predate another
+				// process's write of the target.
+				if (!staysLive) this.#admitLeaseless(loaded.header?.id, options?.allowUnleasedResume === true);
 				// Every await of the load runs before the new file is set, so the file, the id and the entries change
 				// in one step: a write in between would claim the session left's id at the new file's path. The load
 				// itself migrates the entries, applies their prune and patch records, and gives the blobs they name
@@ -8993,6 +9066,7 @@ export class SessionManager {
 
 		const timestamp = nowIso();
 		this.#sessionId = mintSessionId();
+		this.#leaselessWritable.add(this.#sessionId);
 		this.#movedOffSessionIds = [];
 		this.#archiveLineage = undefined;
 		this.#setArchiveRestoreNotice(undefined);
@@ -13245,6 +13319,7 @@ export class SessionManager {
 		}
 		this.#recordLeftSession(this.#sessionId, sourceSessionFile);
 		this.#sessionId = newSessionId;
+		this.#leaselessWritable.add(newSessionId);
 		this.#movedOffSessionIds = [];
 		this.#archiveLineage = undefined;
 		this.#setArchiveRestoreNotice(undefined);

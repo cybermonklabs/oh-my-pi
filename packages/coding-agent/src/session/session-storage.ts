@@ -440,6 +440,26 @@ export class SessionLockError extends Error {
 }
 
 /**
+ * A resume of session `sessionId` refused: its store is shared by other processes and takes no ownership lease
+ * ({@link SessionStorage.sharedWithoutLease}, a Redis store), so another omp process could write the same session and
+ * both would append to its one journal. Nothing was written. An SDK caller that keeps every other process off the
+ * session opts in with `allowUnleasedResume` (`createAgentSession`, `AgentSession.switchSession`,
+ * `SessionManager.claimForWriting` or `SessionManager.setSessionFile`).
+ */
+export class SessionStoreUnleasedError extends Error {
+	readonly sessionId: string;
+
+	constructor(sessionId: string) {
+		super(
+			`Session ${sessionId} cannot be resumed: its session store takes no ownership lease, so another omp process ` +
+				`could write the same session. To open it anyway, set allowUnleasedResume to true in the SDK call.`,
+		);
+		this.name = "SessionStoreUnleasedError";
+		this.sessionId = sessionId;
+	}
+}
+
+/**
  * A content write to `path` was refused because this process does not hold
  * the lease on session `sessionId`: another process holds it, or took it
  * over. The write changed nothing. `SessionManager` keeps the refused entries
@@ -1210,6 +1230,12 @@ export interface SessionStorage {
 	 * coordinates across processes when a daemon is running, otherwise only locally.
 	 */
 	withSessionFileLockSync?<T>(sessionPath: string, operation: () => T): T;
+	/**
+	 * Set by a store that other processes reach and that takes no ownership lease (it has neither
+	 * {@link claimSession} nor {@link acquireSessionClaim}): Redis. An agent loop does not resume a stored session
+	 * on it unless its caller opts in ({@link SessionStoreUnleasedError}).
+	 */
+	readonly sharedWithoutLease?: boolean;
 	/**
 	 * Claim this process's ownership of the session `sessionId` it writes to
 	 * `sessionPath`, until the returned release callback runs. Returns `null`

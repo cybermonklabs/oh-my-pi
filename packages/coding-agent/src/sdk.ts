@@ -1233,6 +1233,12 @@ export interface CreateAgentSessionOptions {
 
 	/** Session manager. Default: session stored under the configured agentDir sessions root */
 	sessionManager?: SessionManager;
+	/**
+	 * The caller keeps every other process off `sessionManager`'s session: resume it even on a store that takes no
+	 * ownership lease (Redis). Without it such a resume is refused with `SessionStoreUnleasedError` before anything
+	 * writes it. A new session, and a store that takes a lease, need none.
+	 */
+	allowUnleasedResume?: boolean;
 
 	/** Override local:// protocol options for subagent local:// sharing. Default: uses the session's own artifacts dir and session ID. */
 	localProtocolOptions?: LocalProtocolOptions;
@@ -2630,6 +2636,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// A key-indexed store answers synchronous calls only for paths it loaded: load the session file by its key, for a
 	// manager a caller passed in as much as one made here, before anything writes.
 	await sessionManager.loadSessionScope();
+	// A stored session on a store that takes no ownership lease is refused before the startup writes below, which a
+	// manager no agent loop owns yet makes without a claim; the agent loop's claim records the opt-in.
+	sessionManager.refuseUnleasedResume(options.allowUnleasedResume);
 	// Bound before the first write below: every write masks by this session's setting, with the secrets.yml of the
 	// agent dir the provider obfuscator reads.
 	sessionManager.setStoreMasking({ enabled: () => cfgSecretsMaskSessionStore.get(settings), agentDir });
@@ -5557,7 +5566,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// anything can see this agent, so no roster scan offers it as revivable and no revive reopens it. A startup
 		// that fails has no loop, and gives the claim back: left standing, it would divert the next resume of this
 		// journal to a sibling file for the life of the process.
-		startupCleanup.defer(sessionManager.claimForWriting());
+		startupCleanup.defer(sessionManager.claimForWriting({ allowUnleasedResume: options.allowUnleasedResume }));
 
 		// Pre-register in the global agent registry BEFORE building the system prompt,
 		// so that subagents launched in the same parallel batch can see each other in
