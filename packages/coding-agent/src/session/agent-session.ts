@@ -8754,15 +8754,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				options.onSkip?.("stale-generation");
 				return;
 			}
-			if (this.#parkHold) {
-				// A park asked whether the session is quiet and was told it is: the turn waits for the park to end. A
-				// park that disposes the session ends the hold in `beginDispose`, and the task ends without its turn.
-				await this.#awaitParkHold(signal);
-				if (signal.aborted || this.#isDisposed) {
-					options?.onSkip?.("aborted");
-					return;
-				}
-			}
 			await task(signal);
 		})();
 		this.#trackPostPromptTask(scheduled);
