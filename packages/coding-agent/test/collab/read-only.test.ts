@@ -5,11 +5,21 @@
  * requests. One host over the in-memory relay is shared by every case.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
 import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { getAgentTombstonePath } from "@oh-my-pi/pi-coding-agent/registry/agent-tombstone";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { defer, hostContext, joinRawGuest, joinWelcomed, RELAY_URL, runDeferred } from "../helpers/tcodingagen21";
+import {
+	defer,
+	hostContext,
+	joinRawGuest,
+	joinWelcomed,
+	RELAY_URL,
+	runDeferred,
+	until,
+} from "../helpers/tcodingagen21";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 
 const prompts: { from?: string }[] = [];
@@ -90,6 +100,11 @@ describe("collab read-only links", () => {
 
 	it("keeps a remotely killed subagent tombstoned", async () => {
 		const guest = await joinWelcomed(host.link, { name: "writer-kill" });
+		// The kill writes its tombstone beside the transcript. A transcript path in the shared temp directory
+		// would leave that file there for every other process, and a tombstone another process left at that
+		// path would stand in for this kill's: the transcript is in a directory of this case's own.
+		await using dir = await TempDir.create("pi-collab-killed-sub-");
+		const sessionFile = dir.join("Remote-Killed-Sub.jsonl");
 		const id = "Remote-Killed-Sub";
 		const registry = AgentRegistry.global();
 		let aborts = 0;
@@ -104,7 +119,7 @@ describe("collab read-only links", () => {
 			displayName: "remote kill",
 			kind: "sub",
 			session,
-			sessionFile: "/tmp/Remote-Killed-Sub.jsonl",
+			sessionFile,
 			history: { rootSessionId: host.sessionId },
 			status: "running",
 		});
@@ -118,6 +133,8 @@ describe("collab read-only links", () => {
 		);
 		guest.send({ t: "agent-cmd", cmd: "kill", agentId: id });
 		await killed.promise;
+		// The status changes before the kill writes its tombstone; the directory goes only after that write.
+		await until(() => fs.existsSync(getAgentTombstonePath(sessionFile)), "the kill wrote no tombstone");
 		expect(aborts).toBe(1);
 		expect(registry.get(id)).toMatchObject({ status: "aborted", session: null });
 	});

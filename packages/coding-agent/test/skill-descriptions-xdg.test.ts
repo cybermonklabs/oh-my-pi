@@ -1,11 +1,11 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as agentCore from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { __resetProfileSnapshotForTests, getAgentDir, Snowflake, setAgentDir } from "@oh-my-pi/pi-utils";
+import { __resetProfileSnapshotForTests, getAgentDir, Snowflake, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../src/config/auxiliary-model-policy";
 import { ModelRegistry } from "../src/config/model-registry";
 import { resolveRoleChain, resolveRoleSelection } from "../src/config/model-resolver";
@@ -39,7 +39,7 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 			originalAgentDir = getAgentDir();
 			originalEnv = {};
 			for (const key of ENV_KEYS) originalEnv[key] = process.env[key];
-			tempRoot = path.join(os.tmpdir(), "omp-skill-descriptions-xdg", Snowflake.next());
+			tempRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-skill-descriptions-xdg-"));
 			// The legacy database lives under the default agent dir, which resolves from
 			// `os.homedir()`; a temp home keeps the suite off the real (possibly read-only) HOME.
 			const home = path.join(tempRoot, "home");
@@ -448,12 +448,19 @@ function registerModel(registry: ModelRegistry, provider: string, id: string) {
 	});
 }
 
+// A registry keeps its cache database beside its models file (`models.db`), so the models files are in a
+// directory of this file's own: in the shared temp directory, every process would share that database.
+const modelsDir = TempDir.createSync("omp-skill-models-");
+afterAll(() => {
+	modelsDir.removeSync();
+});
+
 function modelFixture(authStorages: AuthStorage[], modelRoles: Record<string, string>) {
 	const authStorage = createInMemoryAuthStorage();
 	authStorages.push(authStorage);
 	authStorage.keys.setRuntime("anthropic", "test-key");
 	const settings = Settings.isolated({ modelRoles });
-	const registry = new ModelRegistry(authStorage, path.join(os.tmpdir(), `omp-skill-models-${Snowflake.next()}.yml`), {
+	const registry = new ModelRegistry(authStorage, modelsDir.join(`omp-skill-models-${Snowflake.next()}.yml`), {
 		settings,
 	});
 	return { registry, settings };

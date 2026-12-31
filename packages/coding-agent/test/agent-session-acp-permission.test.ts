@@ -1513,7 +1513,9 @@ it("ordinary edit calls still bypass ACP permission after rejecting edit moves f
 
 it("apply_patch custom-wire delete requests ACP permission through agent dispatch", async () => {
 	const bridge = makeBridge();
-	const input = `*** Begin Patch\n*** Delete File: ${GONE}\n*** End Patch`;
+	// A real edit tool runs the granted delete, so the target is in this file's own temporary directory.
+	const gonePath = tempDir.join("gone.ts");
+	const input = `*** Begin Patch\n*** Delete File: ${gonePath}\n*** End Patch`;
 	await createSession([new EditTool(makeToolSession(bridge)) as AgentTool], {
 		bridge,
 		responses: [toolCallResponse("call-custom-apply-patch", "apply_patch", { input }), { content: ["done"] }],
@@ -1522,7 +1524,7 @@ it("apply_patch custom-wire delete requests ACP permission through agent dispatc
 	await session!.prompt("delete with custom apply_patch");
 
 	expect(bridge.requests.map(({ toolCallId, title, locations }) => ({ toolCallId, title, locations }))).toEqual([
-		{ toolCallId: "call-custom-apply-patch", ...del(GONE) },
+		{ toolCallId: "call-custom-apply-patch", ...del(gonePath) },
 	]);
 });
 

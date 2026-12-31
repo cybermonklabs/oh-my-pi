@@ -16,6 +16,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { ASYNC_NOTIFY_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { createSessionDefaults } from "../helpers/session-defaults";
 import { until } from "../helpers/tcodingagen21";
 
@@ -161,12 +162,15 @@ describe("IRC", () => {
 		it("send revives a killed recipient from its transcript", async () => {
 			const sub = makeFakeSession();
 			sub.setOutcome("woken");
+			// The revive removes `<sessionFile>.tombstone` and reads the transcript's header: both are in a
+			// directory of the case's own.
+			using tmp = TempDir.createSync("omp-irc-revive-");
 			registry.register({
 				id: "0-Killed",
 				displayName: "task",
 				kind: "sub",
 				session: null,
-				sessionFile: "/tmp/0-Killed.jsonl",
+				sessionFile: tmp.join("0-Killed.jsonl"),
 				status: "aborted",
 			});
 			AgentLifecycleManager.global().setPersistedSubagentReviverFactory(
@@ -258,12 +262,14 @@ describe("IRC", () => {
 			});
 			live.session.dispose = disposeLive;
 			const revive = vi.fn(async () => revived.session);
+			// After the park detaches, the revive reads the transcript's header: a directory of the case's own.
+			using tmp = TempDir.createSync("omp-irc-park-");
 			registry.register({
 				id,
 				displayName: "task",
 				kind: "sub",
 				session: live.session,
-				sessionFile: `/tmp/${id}.jsonl`,
+				sessionFile: tmp.join(`${id}.jsonl`),
 				status: "idle",
 			});
 			const lifecycle = AgentLifecycleManager.global();

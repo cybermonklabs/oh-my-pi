@@ -31,10 +31,9 @@ describe("XDG-aware runtime paths", () => {
 		originalAgentDir = getAgentDir();
 		originalProfile = process.env.OMP_PROFILE ?? process.env.PI_PROFILE;
 		restoreEnv = saveEnv("OMP_PROFILE", "PI_PROFILE", "PI_CONFIG_DIR", "PI_CODING_AGENT_DIR", ...XDG_KEYS);
-		tempRoot = path.join(os.tmpdir(), "pi-utils-dirs-xdg", Snowflake.next());
+		tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "pi-utils-dirs-xdg-"));
 		configDir = `.omp-dirs-xdg-${Snowflake.next()}`;
 		defaultAgentDir = path.join(os.homedir(), configDir, "agent");
-		await fs.mkdir(tempRoot, { recursive: true });
 		process.env.PI_CONFIG_DIR = configDir;
 		for (const key of ["PI_CODING_AGENT_DIR", ...XDG_KEYS]) delete process.env[key];
 		__resetProfileSnapshotForTests();

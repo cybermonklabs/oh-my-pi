@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it, spyOn } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
@@ -27,12 +27,22 @@ type FakeModel = { provider: string; api?: string; id: string; contextWindow?: n
 const CONSUMED = { consumed: true } as const;
 const FAILED = { consumed: true, failed: true } as const;
 
+// Commands read `<cwd>/.omp/mcp.json` and start the servers it names, so the project cwd is in a directory
+// of this file's own: at a fixed name in the shared /tmp, another process could put a config there.
+// The project directory itself is never created.
+const scratch = TempDir.createSync("omp-acp-builtins-");
+const PROJECT_CWD = scratch.join("project");
+
+afterAll(() => {
+	scratch.removeSync();
+});
+
 function createRuntime() {
 	const settings = Settings.isolated();
 	const output: string[] = [];
 	const fakeSessionManager = {
 		_sessionFile: undefined as string | undefined,
-		_cwd: "/tmp/project",
+		_cwd: PROJECT_CWD,
 		_customEntries: [] as Array<{ customType: string; data: unknown }>,
 		_movedTo: undefined as string | undefined,
 		_sessionName: undefined as string | undefined,
@@ -133,7 +143,7 @@ function createRuntime() {
 			session: session as unknown as AgentSession,
 			sessionManager: fakeSessionManager as unknown as SessionManager,
 			settings,
-			cwd: "/tmp/project",
+			cwd: PROJECT_CWD,
 			output: (text: string) => {
 				output.push(text);
 			},
@@ -205,7 +215,7 @@ const outputCases: Array<{
 	},
 	{
 		cmd: "/session info",
-		out: ["Session: fake-session-id\nTitle: Release notes\nCWD: /tmp/project"],
+		out: [`Session: fake-session-id\nTitle: Release notes\nCWD: ${PROJECT_CWD}`],
 		setup: t => (t.session.sessionName = "Release notes"),
 	},
 	{ cmd: "/jobs", out: ["background jobs"] },
@@ -936,7 +946,7 @@ describe("/move", () => {
 				expect.objectContaining({
 					customType: "session-move",
 					display: true,
-					details: { fromCwd: "/tmp/project", cwd: targetDir },
+					details: { fromCwd: PROJECT_CWD, cwd: targetDir },
 				}),
 			]);
 			expect(session._sentMessages[0]?.content).toContain(targetDir);

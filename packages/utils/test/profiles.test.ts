@@ -54,9 +54,8 @@ describe("profile directories", () => {
 		hadAgentOverride = process.env.PI_CODING_AGENT_DIR !== undefined;
 		restoreRoots = saveEnv("PI_CONFIG_DIR", ...xdgKeys);
 		restoreProfileEnv = saveEnv("OMP_PROFILE", "PI_PROFILE");
-		tempRoot = path.join(os.tmpdir(), "pi-utils-profiles", Snowflake.next());
+		tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "pi-utils-profiles-"));
 		configDir = `.omp-profile-test-${Snowflake.next()}`;
-		await fs.mkdir(tempRoot, { recursive: true });
 		process.env.PI_CONFIG_DIR = configDir;
 		for (const key of [...xdgKeys, "PI_CODING_AGENT_DIR"]) delete process.env[key];
 		// Other suites can mutate the pre-profile snapshot via setAgentDir.
