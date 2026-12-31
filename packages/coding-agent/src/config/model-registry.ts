@@ -5121,12 +5121,10 @@ export class ModelRegistry {
 			ownCacheProviderId === undefined &&
 			isGeneratedProvider(descriptor.providerId);
 		const scopesCache = ownsCacheScope && !isProviderCatalogEndpointUrl(descriptor.providerId, providerBaseUrl);
-		const endpointUrl = providerBaseUrl !== undefined ? URL.parse(providerBaseUrl) : null;
 		const filtersFamilies =
 			ownsCacheScope &&
 			descriptor.listsEndpointModels !== false &&
-			endpointUrl !== null &&
-			isVendorEndpoint(descriptor.providerId, endpointUrl) === false;
+			isVendorEndpoint(descriptor.providerId, providerBaseUrl) === false;
 		if (scopesCache || filtersFamilies) {
 			managerOptions = {
 				...managerOptions,
