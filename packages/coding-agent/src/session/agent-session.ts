@@ -7818,7 +7818,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// bookkeeping — leaving maintenance looking at the previous (e.g.
 		// toolUse) assistant message and skipping settle-only work.
 		if (event.type === "message_end" && event.message.role === "assistant") {
-			this.#lastAssistantMessage = event.message;
+			// A reply from outside the agent's runs is not the run's: the run's end reads the run's own last turn,
+			// and writes it when it failed with nothing streamed. The run may end the same message again later.
+			if (!this.agent.isExternalEvent(event)) this.#lastAssistantMessage = event.message;
 			this.#maintenance.noteAssistantTurn(event.message);
 			for (const block of event.message.content) {
 				if (block.type === "toolCall") this.#runToolCallIds.add(block.id);
