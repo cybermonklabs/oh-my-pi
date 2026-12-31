@@ -3,15 +3,20 @@ import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { Api, AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
+import * as gateway from "@oh-my-pi/pi-ai/auth-gateway";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { runAuthGatewayStdio } from "@oh-my-pi/pi-coding-agent/cli/auth-gateway-stdio";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { formatModelStringWithRouting } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { releaseCompletionHandles, runEvalCompletion } from "@oh-my-pi/pi-coding-agent/eval/completion-bridge";
 import { runEvalStatus, runEvalWait } from "@oh-my-pi/pi-coding-agent/eval/handle-bridge";
 import { ChainJudge } from "@oh-my-pi/pi-coding-agent/judgment";
 import { getMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
+import * as rpcInput from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-input";
+import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -25,16 +30,16 @@ import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/provider
 import type { SearchResponse } from "@oh-my-pi/pi-coding-agent/web/search/types";
 import { SearchProviderError } from "@oh-my-pi/pi-coding-agent/web/search/types";
 import { resetMemoryForTests } from "@oh-my-pi/pi-mnemopi";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 /**
  * A text that OpenAI refused with `cyber_policy` goes to no second OpenAI model in the side requests that walk a
- * model list of their own: judgments, `completion()` in eval, web search, titles, commit messages and memory
- * completions. Each walks past the other OpenAI models (`refusal-walk.ts`) and still asks a model of another family;
- * with none left, the refusal is the result. A refusal that arrives inside a stream keeps its code, so the walk does
- * not depend on its sentence. Control: an ordinary failure still walks to the next OpenAI model. Synthetic refusals,
- * fake keys, stubbed model calls and fetches only.
+ * model list of their own: judgments, `completion()` in eval, web search, titles, commit messages, memory
+ * completions and the `auth-gateway stdio` selector. Each walks past the other OpenAI models (`refusal-walk.ts`) and
+ * still asks a model of another family; with none left, the refusal is the result. A refusal that arrives inside a
+ * stream keeps its code, so the walk does not depend on its sentence. Control: an ordinary failure still walks to the
+ * next OpenAI model. Synthetic refusals, fake keys, stubbed model calls and fetches only.
  */
 
 function bundled(provider: string, id: string): Model<Api> {
@@ -423,6 +428,122 @@ describe("memory completions", () => {
 		const complete = await memoryCompletion([OPENAI, CODEX]);
 		expect(await complete("Remember Sam's employer.")).toBe("Sam works at Globex.");
 		expect(asked).toEqual([ref(OPENAI), ref(CODEX)]);
+	});
+});
+
+describe("auth-gateway stdio", () => {
+	type Answer = "refuse" | "fail" | "reject" | "answer";
+
+	/**
+	 * What the gateway's routes answer: OpenAI's refusal as the 400 it names `cyber_policy` in, an upstream failure,
+	 * a 400 that is the request's own fault, and a reply.
+	 */
+	function gatewayAnswer(answer: Answer, model: Model<Api>): Response {
+		const error = (status: number, message: string, type: string) =>
+			Response.json({ error: { message, type } }, { status });
+		switch (answer) {
+			case "refuse":
+				return error(
+					400,
+					"Error Code cyber_policy: Your request was declined. (code=cyber_policy)",
+					"invalid_request_error",
+				);
+			case "fail":
+				return error(502, "upstream unavailable", "upstream_error");
+			case "reject":
+				return error(400, "Invalid request: unsupported parameter", "invalid_request_error");
+			case "answer":
+				return Response.json({
+					id: "chatcmpl-1",
+					object: "chat.completion",
+					model: ref(model),
+					choices: [{ index: 0, message: { role: "assistant", content: "Reviewed." }, finish_reason: "stop" }],
+				});
+		}
+	}
+
+	/**
+	 * Runs `omp auth-gateway stdio` on `chain` (the first model, falling back to the rest) with the gateway's routes
+	 * stubbed by `answerOf`, and sends one chat request naming the first model. Returns the answer and the
+	 * `provider/id` of every model the routes were asked for, in order.
+	 */
+	async function stdioChat(chain: Model<Api>[], answerOf: (model: Model<Api>) => Answer) {
+		const asked: string[] = [];
+		const settings = Settings.isolated({
+			"retry.modelFallback": true,
+			"retry.fallbackChains": { [ref(chain[0]!)]: chain.slice(1).map(ref) },
+		});
+		const storage = createInMemoryAuthStorage();
+		for (const model of chain) storage.keys.setRuntime(model.provider, "test-key");
+		const chatModels = (kind?: string) => (kind === undefined || kind === "chat" ? [...chain] : []);
+		vi.spyOn(rpcInput, "claimRpcInput").mockReturnValue(new ReadableStream());
+		vi.spyOn(Settings, "init").mockResolvedValue(settings);
+		vi.spyOn(sdk, "discoverAuthStorage").mockResolvedValue(storage);
+		vi.spyOn(sdk, "loadCliExtensionProviders").mockResolvedValue(undefined as never);
+		vi.spyOn(ModelRegistry.prototype, "refresh").mockResolvedValue(undefined as never);
+		vi.spyOn(ModelRegistry.prototype, "getAvailable").mockImplementation(chatModels as never);
+		vi.spyOn(ModelRegistry.prototype, "getAll").mockImplementation(chatModels as never);
+		vi.spyOn(gateway, "createAuthGatewayRouter").mockReturnValue({
+			route: async (req: Request) => {
+				const { model: key } = (await req.json()) as { model: string };
+				const model = chain.find(candidate => formatModelStringWithRouting(candidate) === key);
+				if (!model) throw new Error(`Unexpected model ${key}`);
+				asked.push(ref(model));
+				return gatewayAnswer(answerOf(model), model);
+			},
+			close: () => {},
+		} as never);
+		let route: ((req: Request) => Promise<Response>) | undefined;
+		vi.spyOn(gateway, "serveAuthGatewayStdio").mockImplementation(async options => {
+			route = options.route;
+		});
+		vi.spyOn(postmortem, "quit").mockResolvedValue(undefined as never);
+		await runAuthGatewayStdio();
+		if (!route) throw new Error("Expected the stdio routes");
+		const response = await route(
+			new Request("http://stdio.invalid/v1/chat/completions", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ model: ref(chain[0]!), messages: [{ role: "user", content: "Review this." }] }),
+			}),
+		);
+		return { asked, status: response.status, text: await response.text() };
+	}
+
+	/** Both OpenAI models refuse; Claude answers `claude`. */
+	const refusedThen = (claude: Answer) => (model: Model<Api>) =>
+		model.provider === CLAUDE.provider ? claude : "refuse";
+
+	it("walks past the second OpenAI model to Claude after a cyber_policy refusal", async () => {
+		const result = await stdioChat([OPENAI, CODEX, CLAUDE], refusedThen("answer"));
+		expect(result.status).toBe(200);
+		expect(result.asked).toEqual([ref(OPENAI), ref(CLAUDE)]);
+	});
+
+	it("answers with the refusal when only OpenAI models are left", async () => {
+		const result = await stdioChat([OPENAI, CODEX], refusedThen("answer"));
+		expect(result.status).toBe(400);
+		expect(result.text).toContain("cyber_policy");
+		expect(result.asked).toEqual([ref(OPENAI)]);
+	});
+
+	it("answers with the refusal, not a later failure a client would send again, when Claude fails too", async () => {
+		const result = await stdioChat([OPENAI, CODEX, CLAUDE], refusedThen("fail"));
+		expect(result.status).toBe(400);
+		expect(result.text).toContain("cyber_policy");
+		expect(result.asked).toEqual([ref(OPENAI), ref(CLAUDE)]);
+	});
+
+	it("control: an ordinary failure still walks to the next OpenAI model", async () => {
+		const result = await stdioChat([OPENAI, CODEX], model => (ref(model) === ref(OPENAI) ? "fail" : "answer"));
+		expect(result.status).toBe(200);
+		expect(result.asked).toEqual([ref(OPENAI), ref(CODEX)]);
+	});
+
+	it("control: a 400 that is the request's own fault is still the answer", async () => {
+		const result = await stdioChat([OPENAI, CLAUDE], model => (ref(model) === ref(OPENAI) ? "reject" : "answer"));
+		expect(result.status).toBe(400);
+		expect(result.asked).toEqual([ref(OPENAI)]);
 	});
 });
 

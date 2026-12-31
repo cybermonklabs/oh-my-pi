@@ -13,6 +13,7 @@
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { createAuthGatewayRouter, serveAuthGatewayStdio } from "@oh-my-pi/pi-ai/auth-gateway";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { getProjectDir, isRecord, logger, postmortem, VERSION } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../config/model-registry";
 import { formatModelStringWithRouting, normalizeModelPatternList, resolveCliModel } from "../config/model-resolver";
@@ -123,11 +124,17 @@ export async function runAuthGatewayStdio(): Promise<void> {
 		const selector = body.model;
 		const kind = ROUTE_KINDS[new URL(req.url).pathname] ?? "chat";
 		const candidates = selectorCandidates(selector, settings, registry, kind);
+		// After OpenAI refuses the request with `cyber_policy`, this request's walk skips its other OpenAI and
+		// unknown-family candidates (`refusal-walk.ts`). With no model of another family left to answer, the refusal is
+		// the result: a client that sends a later 5xx again would send the refused text to OpenAI again.
+		const walk = new RefusalWalk();
+		let refusal: Response | undefined;
 		let response = Response.json(
 			{ error: { message: `No available model matches "${selector}"`, type: "invalid_request_error" } },
 			{ status: 404 },
 		);
 		for (const model of candidates) {
+			if (walk.skips(model)) continue;
 			const key = formatModelStringWithRouting(model);
 			routed.set(key, model);
 			const attempt = new Request(req.url, {
@@ -136,11 +143,19 @@ export async function runAuthGatewayStdio(): Promise<void> {
 				body: JSON.stringify({ ...body, model: key }),
 			});
 			response = await router.route(attempt, STDIO_PEER);
-			// 400 is the request's own fault and 499 its caller's: another model would fare no better.
-			if (response.status <= 400 || response.status === 499) return response;
+			if (response.status < 400 || response.status === 499) return response;
+			// The gateway answers OpenAI's refusal as a 400 that names `cyber_policy`; a model of another family may
+			// still answer it. Any other 400 is the request's own fault, and 499 its caller's: another model would fare
+			// no better.
+			const failure = await response
+				.clone()
+				.text()
+				.catch(() => "");
+			if (walk.note(model, failure)) refusal = response;
+			else if (response.status === 400) return response;
 			logger.warn("auth-gateway stdio attempt failed", { selector, model: key, status: response.status });
 		}
-		return response;
+		return refusal ?? response;
 	};
 
 	// Flushable, unlike `process.stdout`: quitting before a pipe drains truncates responses.
