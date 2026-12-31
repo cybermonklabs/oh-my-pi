@@ -2683,7 +2683,7 @@ pub fn close_prefix_scope(
 	vp: &mut Vproc,
 	target: Option<&Target>,
 ) {
-	if vp.mode.dialect() != Dialect::Zsh || matches!(target, Some(Target::Function(_))) {
+	if vp.mode.dialect() != Dialect::Zsh || target.is_some() {
 		state::close_scope(root, store, vp);
 	} else {
 		state::drop_scope(root, store, vp);
