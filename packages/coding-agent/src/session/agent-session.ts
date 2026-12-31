@@ -2197,6 +2197,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#ircWakeHolds = 0;
 	/** IRC wakes waiting out a context replacement (see {@link #startIrcWake}). */
 	#ircWakesAwaitingCompaction = 0;
+	/**
+	 * IRC wake turns started and not yet ended (see {@link #startIrcWake}): until a turn runs, its records are in
+	 * no queue.
+	 */
+	#ircWakesInFlight = 0;
 	/** Signal of the task that closes the open idle delivery window (see {@link #openIdleDeliveryWindow}). */
 	#idleDeliveryWindow: AbortSignal | undefined;
 	/** The yield queue's pending idle flush, run as the window closes unless an IRC wake takes its deliveries. */
@@ -3340,6 +3345,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const sessionGeneration = this.#sessionGeneration;
 		const releaseOpeners = this.#trackRunOpeners(records);
 		const inFlightEpoch = this.#beginInFlight();
+		// Owed to the records until the wake ends: the lifecycle must not park the session before the turn has run.
+		this.#ircWakesInFlight++;
+		this.#notifyWakeState();
 		// The records are in no queue until the turn starts or the wake gives up on it: an abort in between must not
 		// read the session as quiet and end the run that waits for them.
 		const dispatch = Promise.withResolvers<void>();
@@ -3500,6 +3508,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					}
 				}
 				// Release the in-flight bracket BEFORE settling owned async work.
+				this.#ircWakesInFlight--;
+				this.#notifyWakeState();
 				this.#endInFlight(inFlightEpoch);
 				await this.#finishTurnObservation(observation, turnError);
 			});
@@ -21759,9 +21769,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Observe changes of {@link ircWakesPending} and {@link hasPendingWake} that no session
 	 * event carries: an IRC wake hold taken or released, an idle compaction's waiting wakes
 	 * settling, an owned job settling, its delivery ending or being acknowledged, a child
-	 * agent's status or any block changing. A worker-homed session's publisher republishes
-	 * on them, so main's lifecycle parks it once it may and agents waiting on it read a
-	 * current {@link hasPendingWake}.
+	 * agent's status or any block changing. Main's lifecycle observes them to park the
+	 * session once its wakes end (a worker-homed session's publisher republishes on them
+	 * for main's mirror), and agents waiting on it read a current {@link hasPendingWake}.
 	 */
 	subscribeWakeState(listener: () => void): () => void {
 		this.#wakeStateListeners.add(listener);
@@ -21812,12 +21822,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Whether IRC messages still wait here for a turn: under a {@link holdIrcWakes}
-	 * hold, behind a running idle compaction, or queued (e.g. behind a pooled yield
-	 * contract or the idle delivery window). The lifecycle must not park this session
-	 * yet, since parking would drop them.
+	 * hold, behind a running idle compaction, queued (e.g. behind a pooled yield
+	 * contract or the idle delivery window), or taken by a wake turn that has not
+	 * ended. The lifecycle must not park this session yet, since parking would drop them.
 	 */
 	get ircWakesPending(): boolean {
-		return this.#ircWakeHolds > 0 || this.#ircWakesAwaitingCompaction > 0 || this.#irc.hasPending();
+		return (
+			this.#ircWakeHolds > 0 ||
+			this.#ircWakesAwaitingCompaction > 0 ||
+			this.#ircWakesInFlight > 0 ||
+			this.#irc.hasPending()
+		);
+	}
+
+	/** {@link ircWakesPending}, answered for a handle on another thread that asks this session's home. */
+	ircWakesPendingNow(): Promise<boolean> {
+		return Promise.resolve(this.ircWakesPending);
 	}
 
 	/** Emits an IRC relay observation for UI rendering without persisting it. */
