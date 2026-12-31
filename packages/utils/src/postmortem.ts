@@ -127,9 +127,15 @@ function nativeHardExit(fn: HardExitFn | undefined): HardExitFn | undefined {
  *
  * Buffered log records are written first: `reallyExit` skips the `exit` event
  * the logger otherwise flushes on, which would drop the last batch on every
- * signal and fatal exit.
+ * signal and fatal exit. The exit reports ({@link registerExitReport}) run
+ * before that flush, for the same reason.
  */
 export function exitProcess(code: number, options?: { emitExitEvent: boolean }): never {
+	for (const report of [...exitReports]) {
+		try {
+			report();
+		} catch {}
+	}
 	logger.flush();
 	const reallyExit = nativeHardExit(typeof process.reallyExit === "function" ? process.reallyExit : undefined);
 	const exit = nativeHardExit(process.exit as HardExitFn);
@@ -145,6 +151,20 @@ export function exitProcess(code: number, options?: { emitExitEvent: boolean }):
 		process.kill(process.pid, "SIGKILL");
 	} catch {}
 	throw new Error(`exitProcess(${code}) failed to terminate the process`);
+}
+
+const exitReports = new Set<() => void>();
+
+/**
+ * Run `report` synchronously when the process exits through {@link exitProcess}: the signal and fatal exits, which
+ * skip the `exit` event, also at their cleanup deadline. A report says what a teardown that is still running leaves
+ * undone; it writes with `fs.writeSync`, since nothing asynchronous runs after it. The call it returns removes it.
+ */
+export function registerExitReport(report: () => void): () => void {
+	exitReports.add(report);
+	return () => {
+		exitReports.delete(report);
+	};
 }
 let cleanupPromise: Promise<void> | undefined;
 let stdioDisconnectRegistrations = 0;

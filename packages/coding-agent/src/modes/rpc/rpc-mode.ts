@@ -1988,6 +1988,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// mode emits `session_start`, so a signal there disposes the session too. Earlier in startup, while extensions
 	// load, the store that holds the lease gives it back itself (postmortem's `afterOthers`).
 	postmortem.register("rpc-mode-session", async reason => {
+		// A signal that joins the stdin-end disposal keeps the session's completed background results at once,
+		// before the awaits below ({@link AgentSession.markProcessEnding}).
+		session.markProcessEnding(reason);
 		subagentRegistry?.dispose();
 		loopController.dispose();
 		sessionDictationBridge.dispose();
