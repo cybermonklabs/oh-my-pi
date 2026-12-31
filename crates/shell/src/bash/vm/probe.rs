@@ -1075,7 +1075,7 @@ pub fn bash_dotted(
 /// any other entry is the answer (`b/p` from `/` fails: `No such file or
 /// directory`).
 pub fn bash_entry_gone(entry: &[u8]) -> bool {
-	entry.first() == Some(&b'.')
+	entry.first() == Some(&b'#')
 		&& entry
 			.iter()
 			.rposition(|&c| c == b'/')
