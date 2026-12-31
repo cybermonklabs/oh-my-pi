@@ -205,16 +205,31 @@ function recordingPostgres(sent: Sent[], server: FakeServer = {}): SqlSessionSto
 		}
 		if (sql.startsWith("SELECT path FROM")) return [{ path: "exists" }];
 		if (sql.startsWith("SELECT byte_len FROM")) return [{ byte_len: server.sizes?.[String(values?.[0])] ?? 0 }];
-		// The session row of a whole read, of a head and tail read, and of a window read, each with its title columns.
+		// The session row of a whole read, of a head and tail read, and of a window read, each with its title columns:
+		// an empty session, whose row holds none of any window, as its size and its counts say.
 		const untitled = { title: null, title_source: null, title_updated_at: null };
+		// Each row also says the path it is stored under: the one text value the read binds.
+		const path = (values ?? []).find(value => typeof value === "string");
 		if (/^SELECT 0 AS kind, 0 AS start_offset, content\b/.test(sql)) {
-			return [{ kind: 0, start_offset: 0, content: "", ...untitled }];
+			return [{ kind: 0, start_offset: 0, content: "", byte_len: 0, ...untitled, path }];
 		}
 		if (sql.startsWith("SELECT 0 AS kind, 0 AS start_offset, CASE")) {
-			return [{ kind: 0, start_offset: 0, head: new Uint8Array(), tail: new Uint8Array(), ...untitled }];
+			return [
+				{
+					kind: 0,
+					start_offset: 0,
+					head: new Uint8Array(),
+					tail: new Uint8Array(),
+					head_want: 0,
+					tail_want: 0,
+					byte_len: 0,
+					...untitled,
+					path,
+				},
+			];
 		}
 		if (sql.startsWith("SELECT 0 AS kind, 0 AS start_offset, byte_len")) {
-			return [{ kind: 0, start_offset: 0, byte_len: 0, bytes: new Uint8Array(), ...untitled }];
+			return [{ kind: 0, start_offset: 0, byte_len: 0, bytes: new Uint8Array(), want: 0, ...untitled, path }];
 		}
 		// An append: values path, the expected size (null for no check), mtime, then the bytes' length. The row grows
 		// from the size the check expected, or else from the size the table holds.
