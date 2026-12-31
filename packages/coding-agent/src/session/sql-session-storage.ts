@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -30,6 +31,7 @@ import {
 	type SessionClaimOptions,
 	SessionLeaseFenceTimeoutError,
 	SessionLeaseLostError,
+	SessionLeaseUnavailableError,
 	SessionReadConflictError,
 	type SessionStorage,
 	SessionWriteConflictError,
@@ -3647,6 +3649,14 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 				free();
 				return null;
 			}
+			// A writer under a SQLite lock that could not be taken: refused, as acquire refuses it, since nothing keeps
+			// another process off the session, unless the database file has no row at the key. The file is read, not
+			// this store's index, which misses a session another process stored after the index was loaded.
+			if (options?.writer && claim.lock?.unleased !== undefined && backend.storesPathSync(file)) {
+				backend.release(claim, file, options.onLost, settle);
+				free();
+				throw new SessionLeaseUnavailableError(sessionId, claim.lock.unleased);
+			}
 			return withWriterSlot(free, releaser(claim, file, options?.onLost));
 		};
 		this.acquireSessionClaim = async (sessionId, file, options) => {
@@ -4139,6 +4149,8 @@ interface SqliteLock {
 	readonly key: string;
 	readonly lease: FileLockHandle;
 	holders: number;
+	/** Why the OS lock could not be taken, when it could not: the lock then counts as held and guards nothing. */
+	readonly unleased?: unknown;
 }
 
 /** SQLite claims' OS locks by database file and session id, shared by every store of this process. */
@@ -4541,7 +4553,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * claim, and one whose statement fails for another reason (the database is
 	 * unreachable), refuses no session, as a file claim that cannot be probed
 	 * refuses none: it stays unanswered, the first write under it runs the
-	 * statement again, and no write goes out before that succeeds.
+	 * statement again, and no write goes out before that succeeds. A writer's
+	 * claim of a session `file` already holds (a resume) is the exception: when
+	 * its statement fails for a reason other than this store's own row being
+	 * locked, or its SQLite lock could not be taken, nothing shows that no other
+	 * process writes the session, so it throws {@link SessionLeaseUnavailableError}
+	 * and holds nothing.
 	 */
 	async acquire(
 		sessionId: string,
@@ -4570,10 +4587,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				await Bun.sleep(Math.min(SQLITE_CLAIM_RETRY_MS, left));
 				continue;
 			}
+			if (options.writer && claim.lock?.unleased !== undefined && (await this.#holdsSession(file, sessionId))) {
+				return await this.#refuseUnleased(claim, file, sessionId, options, settle, claim.lock.unleased);
+			}
 			try {
 				if (await this.#ensureClaimed(claim)) return claim;
 			} catch (err) {
 				logger.debug("SqlSessionStorage could not claim a session", { sessionId, error: toError(err).message });
+				if (options.writer && !(err instanceof OwnLeaseLocked) && (await this.#holdsSession(file, sessionId))) {
+					return await this.#refuseUnleased(claim, file, sessionId, options, settle, err);
+				}
 				return claim;
 			}
 			// Refused: drop this registration; a later claim starts a statement of its own.
@@ -4607,6 +4630,35 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 			await Bun.sleep(Math.min(LEASE_WAIT_POLL_MS, remaining));
 		}
+	}
+
+	/**
+	 * Whether `file` holds session `sessionId` in the store: no only for a missing or empty row, or a whole header of
+	 * another session in its first bytes. A header longer than those bytes, and a read that fails other than as a
+	 * missing row, count as yes.
+	 */
+	async #holdsSession(file: string, sessionId: string): Promise<boolean> {
+		try {
+			const [head = ""] = await this.readSlices(file, SESSION_HEADER_PREFIX_BYTES, 0);
+			const id = sessionHeaderIdInPrefix(head);
+			return id === undefined ? head.length > 0 : id === sessionId;
+		} catch (err) {
+			return !isEnoent(err);
+		}
+	}
+
+	/** Give back `claim`, taken to resume session `sessionId` whose ownership lease `cause` kept, and refuse the resume. */
+	async #refuseUnleased(
+		claim: LeaseClaim,
+		file: string,
+		sessionId: string,
+		options: SessionAcquireOptions,
+		settle: ClaimSettle,
+		cause: unknown,
+	): Promise<never> {
+		this.release(claim, file, options.onLost, settle);
+		await this.#releases.get(claim.sessionId);
+		throw new SessionLeaseUnavailableError(sessionId, cause);
 	}
 
 	/**
@@ -4857,21 +4909,41 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 	}
 
+	/**
+	 * SQLite: whether the database file has a row at `file`, read now on a read-only connection of its own, so a row
+	 * another process committed counts however old this store's index is. No only when the read finds no row or no
+	 * table; a store with no database file, and a read that fails otherwise (a busy database), count as yes.
+	 */
+	storesPathSync(file: string): boolean {
+		if (this.#sqliteFile === undefined) return true;
+		let db: Database | undefined;
+		try {
+			db = new Database(this.#sqliteFile, { readonly: true });
+			return db.query(`SELECT 1 AS found FROM ${this.#table} WHERE path = ? LIMIT 1`).get(file) !== null;
+		} catch (err) {
+			return !/no such table/i.test(toError(err).message);
+		} finally {
+			db?.close();
+		}
+	}
+
 	/** Take the SQLite OS lock of `sessionId`, or share this process's; `null` while another process holds it. */
 	#takeSqliteLock(sessionId: string): SqliteLock | null {
 		const key = `${sqliteFileIdentity(this.#sqliteFile ?? "", false)}\n${sessionId}`;
 		let lock = sqliteLocks.get(key);
 		if (!lock) {
 			let lease: FileLockHandle | null;
+			let unleased: unknown;
 			try {
 				lease = tryAcquireSessionLock(key);
 			} catch (err) {
-				// As a file claim that cannot be probed: counts as held, guards nothing.
+				// As a file claim that cannot be probed: counts as held, guards nothing (a resume refuses it; see acquire).
 				logger.debug("SqlSessionStorage could not take a session lock", { sessionId, error: toError(err).message });
 				lease = { release: () => {} };
+				unleased = err;
 			}
 			if (!lease) return null;
-			lock = { key, lease, holders: 0 };
+			lock = { key, lease, holders: 0, unleased };
 			sqliteLocks.set(key, lock);
 		}
 		lock.holders++;

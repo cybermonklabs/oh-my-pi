@@ -459,6 +459,23 @@ export class SessionLeaseLostError extends Error {
 	}
 }
 
+/**
+ * A resume of a stored session whose ownership lease cannot be taken: the lock call failed for a reason other than
+ * another holder (the owners directory is not a private directory this user owns, the database did not answer the
+ * claim statement). Without the lease nothing keeps a second process off the session's journal, so the resume is
+ * refused before anything writes it. The message names the reason. Nothing was written.
+ */
+export class SessionLeaseUnavailableError extends Error {
+	readonly sessionId: string;
+
+	constructor(sessionId: string, cause: unknown) {
+		const reason = toError(cause).message.replace(/\.+$/, "");
+		super(`Session ${sessionId} cannot be resumed: its ownership lease cannot be taken: ${reason}.`, { cause });
+		this.name = "SessionLeaseUnavailableError";
+		this.sessionId = sessionId;
+	}
+}
+
 /** The {@link SessionLeaseFenceTimeoutError} code, which {@link isSessionStoreOutage} counts as an outage. */
 const SESSION_LEASE_FENCE_TIMEOUT_CODE = "ERR_SESSION_LEASE_FENCE_TIMEOUT";
 
@@ -3048,8 +3065,11 @@ export class FileSessionStorage implements SessionStorage {
 	 * daemon, together with a daemon ownership claim, shared between the
 	 * managers of this session in this realm, for project moves and for
 	 * writers of other builds.
-	 * An OS lock that cannot be taken for another reason counts as owned, so it
-	 * never moves a session off its file. Throws while the daemon refuses: a
+	 * An OS lock that cannot be taken for another reason counts as owned, so
+	 * it never moves a session off its file, except that a draft's claim
+	 * (`draftCwd`, nothing stored yet) throws the lock's error and a writer
+	 * claim of a session stored at `sessionPath` (a resume) throws
+	 * {@link SessionLeaseUnavailableError}. Throws while the daemon refuses: a
 	 * project move fences new claims, or an offline claim could not enroll.
 	 *
 	 * A writer claim is refused while this process already has a writer on the
@@ -3083,6 +3103,8 @@ export class FileSessionStorage implements SessionStorage {
 				logger.debug("Session ownership lease unavailable", { sessionId, error: toError(err).message });
 				// Nothing on disk tells two starts under one id apart yet: without the lock, both would write a journal.
 				if (onDisk === undefined && options?.draftCwd !== undefined) throw err;
+				// A stored session: without the lock, every process that resumes it appends to its one journal.
+				if (onDisk !== undefined && writer) throw new SessionLeaseUnavailableError(sessionId, err);
 			}
 		}
 		let owner: LeaseHandle | null = null;
