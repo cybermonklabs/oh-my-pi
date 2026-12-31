@@ -664,6 +664,11 @@ export interface SessionMaintenanceHost {
 	goalModeState(): GoalModeState | undefined;
 	planReferencePath(): string;
 	nonMessageTokenSource(): NonMessageTokenSource;
+	/**
+	 * Whether the branch keeps a prefix a model that reads its input append-only already sent, so no
+	 * stored tool result may be blanked until a compaction ends that epoch.
+	 */
+	retainsAppendOnlyPrefix?(): boolean;
 	hasExperimentalContextRolloverTools(): boolean;
 	takeExperimentalContextRolloverRequest(context: AgentTurnEndContext | undefined): boolean;
 	queueExperimentalContextNotesReminder(prompt: string): void;
@@ -1224,6 +1229,7 @@ export class SessionMaintenance {
 			branchEntries,
 			this.#tokenizer,
 			this.#withPlanProtection({
+				retainsPrefix: this.#host.retainsAppendOnlyPrefix?.() === true,
 				supersedeKey: supersedeReads ? readToolSupersedeKey : undefined,
 				supersedeComplete: isCompleteReadResult,
 				pruneUseless: dropUseless,
