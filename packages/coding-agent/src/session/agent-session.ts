@@ -5040,10 +5040,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				batch => this.#receiveJobNotify(batch),
 			);
 			const dispatch = {
+				// Each check reads the marks of the entry's own job: once retention evicted its row while the entry was
+				// parked, a later job may hold the id, and that job's marks say nothing of this result.
 				isStale: (entry: AsyncResultEntry) =>
 					entry.epoch !== this.#asyncDeliveryEpoch ||
-					manager.isDeliverySuppressed(entry.jobId) ||
-					manager.isJobResultConsumed(entry.jobId) ||
+					manager.isDeliverySuppressed(entry.jobId, entry.job?.generation) ||
+					manager.isJobResultConsumed(entry.jobId, entry.job?.generation) ||
 					this.#staleJobDelivery(manager, entry.job),
 				build: (entries: AsyncResultEntry[]) => buildAsyncResultBatchMessage(entries, manager),
 			};
@@ -6601,7 +6603,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#staleJobDelivery(manager: AsyncJobManagerApi, job?: AsyncJob): boolean {
 		if (!job) return false;
 		const current = manager.getJob(job.id);
-		if (current && (current.generation !== job.generation || current.ownerId !== this.#agentId)) return true;
+		// Only `job`'s own row can move it to another owner: a later job that took the id is another result.
+		if (current && current.generation === job.generation && current.ownerId !== this.#agentId) return true;
 		return (
 			job.holdsRun === false &&
 			this.#dropsPassiveResults &&
@@ -6622,7 +6625,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		job?: AsyncJob,
 	): Promise<void> {
 		if (this.#staleJobDelivery(manager, job)) throw new Error(CLOSED_ASYNC_DELIVERY);
-		if (manager.isDeliverySuppressed(jobId)) throw new Error(yieldQueueStaleMessage("async-result"));
+		if (manager.isDeliverySuppressed(jobId, job?.generation)) throw new Error(yieldQueueStaleMessage("async-result"));
 		const tanRequest = job?.request;
 		if (job && tanRequest !== undefined) {
 			// A disposing session takes no `/tan` result: the clone's own transcript keeps it.
@@ -6668,7 +6671,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await delivery;
 		} catch (error) {
 			if (this.#staleJobDelivery(manager, job)) throw new Error(CLOSED_ASYNC_DELIVERY);
-			if (manager.isDeliverySuppressed(jobId)) throw new Error(yieldQueueStaleMessage("async-result"));
+			if (manager.isDeliverySuppressed(jobId, job?.generation))
+				throw new Error(yieldQueueStaleMessage("async-result"));
 			throw error;
 		}
 	}
@@ -6697,7 +6701,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			? (this.#asyncDeliveryEpochAtDispose ?? this.#asyncDeliveryEpoch)
 			: this.#asyncDeliveryEpoch;
 		if (epoch !== liveEpoch || this.#staleJobDelivery(manager, job)) throw new Error(CLOSED_ASYNC_DELIVERY);
-		if (checkSuppressed && manager.isDeliverySuppressed(jobId))
+		if (checkSuppressed && manager.isDeliverySuppressed(jobId, job?.generation))
 			throw new Error(yieldQueueStaleMessage("async-result"));
 		return this.#asyncResultEntryOf(jobId, formatted, job, epoch);
 	}
@@ -6978,7 +6982,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#owedAtDispose(inFlight: AsyncDeliveryInFlight): boolean {
 		const { manager, jobId, job } = inFlight;
 		try {
-			if (manager.isDeliverySuppressed(jobId) || this.#staleJobDelivery(manager, job)) return false;
+			if (manager.isDeliverySuppressed(jobId, job?.generation) || this.#staleJobDelivery(manager, job)) return false;
 		} catch (error) {
 			// A manager read failed (a worker's RPC can time out): keep the result rather than drop it.
 			logger.warn("Could not read a background job's delivery state during dispose", {
@@ -7220,7 +7224,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		// A dispose that began since the member's delivery reached the sink is met below: the wave is kept, not dropped.
 		// A wait may have started watching this member since the sink's first check: leave it owed, not delivered.
-		if (manager.isDeliverySuppressed(job.id)) throw new Error(yieldQueueStaleMessage("async-result"));
+		if (manager.isDeliverySuppressed(job.id, job.generation)) throw new Error(yieldQueueStaleMessage("async-result"));
 		// Job rows list in registration order; this member reads as the row its delivery carries.
 		const members = manager
 			.getAllJobs({ ownerId: job.ownerId })
@@ -7279,7 +7283,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A member a `wait` watches without having consumed it defers the whole wave; each member's delivery retries,
 			// or comes back when the watch ends, and the next batch collects them together.
 			const deferred = members.some(
-				member => manager.isDeliverySuppressed(member.id) && !manager.isJobResultConsumed(member.id),
+				member =>
+					manager.isDeliverySuppressed(member.id, member.generation) &&
+					!manager.isJobResultConsumed(member.id, member.generation),
 			);
 			for (; next < entries.length; next++) {
 				const settled = entries[next]!;
@@ -7304,7 +7310,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					continue;
 				}
 				// Consumed meanwhile (a `wait` took it): superseded, as when the check ran inside the format step.
-				if (manager.isDeliverySuppressed(entry.jobId)) {
+				if (manager.isDeliverySuppressed(entry.jobId, entry.job?.generation)) {
 					reject(new Error(yieldQueueStaleMessage("async-result")));
 					continue;
 				}
