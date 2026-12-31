@@ -112,12 +112,12 @@ use crate::file::POLL_SLICE;
 /// A read-only open started with [`FifoOpen::start_reading`] (or
 /// [`FifoOpen::start_pinned_reading`]) on Linux, off gVisor, of a pinned FIFO
 /// this process may not write (`faccessat` refuses `W_OK` with `EACCES`),
-/// without `O_CREAT`, is a quiet read ([`quiet`]): the drop cannot open its
-/// peer there, so its helper does not wait in `open(2)`. It opens the pinned
-/// FIFO for reading without waiting, the way the drop reaches it, with the
-/// caller's other flags (`flags`), so the kernel refuses that open what it
-/// refuses the caller's (the write permission `O_TRUNC` asks, `O_NOATIME`'s
-/// owner); a refused open goes on to the caller's `open`, below. It waits
+/// without `O_CREAT` or `O_TRUNC`, is a quiet read ([`quiet`]): the drop cannot
+/// open its peer there, so its helper does not wait in `open(2)`. It opens the
+/// pinned FIFO for reading without waiting, the way the drop reaches it, with
+/// the caller's other flags (`flags`), so the kernel refuses that open what it
+/// refuses the caller's (`O_NOATIME` asks to own the FIFO); a refused open goes
+/// on to the caller's `open`, below. It waits
 /// for a writer on that end itself, polling it with a wake-up pipe and
 /// asking `tee(2)` of one byte whether a writer is there. The wait is over
 /// when a blocking open would have returned: a writer is there, bytes came,
@@ -125,13 +125,15 @@ use crate::file::POLL_SLICE;
 /// the open's result through `adopt`, as the look's does. A writer that
 /// opens and writes nothing is seen about [`quiet::QUIET_LAST`] after it
 /// opened, later where the helper waits to run. The drop wakes the helper,
-/// which closes its end and ends, and waits for that, for at most
-/// [`LEAVE_AFTER`]; a helper held off its thread longer keeps its end, a
-/// reader, until it runs. Where the wait cannot tell whether a writer is
+/// which closes its end and ends, and waits for that however long the
+/// helper takes to run. Where the wait cannot tell whether a writer is
 /// there (bytes another reader left, with no sign of a writer; `tee(2)`
 /// refused; the pinned FIFO not reached), the helper runs the caller's
 /// `open` as any other, holding its end until that open returns, so bytes
-/// in the FIFO stay there, and is left as below.
+/// in the FIFO stay there; a drop meanwhile closes that end, and leaves the
+/// helper as below. An open with `O_TRUNC` is not a quiet read: the kernel
+/// refuses it at once on such a FIFO, and a quiet open of a file put in the
+/// FIFO's place would truncate it before the caller's open did.
 ///
 /// What is left: a FIFO this process may not open for both reading and
 /// writing keeps its helper until its other end opens, but for a quiet read;
@@ -983,6 +985,7 @@ impl<T: TruncateRegular + Send + 'static> FifoOpen<T> {
 		#[cfg(target_os = "linux")]
 		if !gvisor
 			&& !creates
+			&& flags & libc::O_TRUNC == 0
 			&& quiet::wanted(&node)
 			&& let Ok(wake) = quiet::Wake::new()
 		{
@@ -1619,8 +1622,9 @@ impl<T> Drop for FifoOpen<T> {
 	/// writer's open wakes the helper, so a look does not take the open.
 	///
 	/// A quiet read's helper ([`quiet`]) is woken instead, and waited for
-	/// while it ends within [`LEAVE_AFTER`]; one that went on to the caller's
-	/// `open` is released as above.
+	/// until it ends, as a helper the peer released is; one that went on to
+	/// the caller's `open` is released as above, once the end it held for
+	/// that open is closed.
 	///
 	/// A helper it leaves opens nothing if it has not passed its last check.
 	/// One in `open(2)` of the pinned FIFO is completed by the peer, where
@@ -1998,16 +2002,20 @@ impl Drop for Peer {
 
 impl<T> FifoOpen<T> {
 	/// Ends a quiet read's wait ([`quiet`]): wakes its helper, which closes
-	/// its end of the FIFO and ends, and joins it. False when the helper went
-	/// on to the caller's `open` ([`quiet::Wake::plain`]), which the drop then
-	/// releases as any other. A helper that has not ended within
-	/// [`LEAVE_AFTER`] (a loaded node) is left: it is in no `open(2)`, and
-	/// closes its end when it runs.
+	/// its end of the FIFO and ends, and joins it, however long the helper
+	/// takes to run: until it has, its end is a reader that would take the
+	/// next writer's bytes. False when the helper went on to the caller's
+	/// `open` ([`quiet::Wake::plain`]): the end it held for that open is
+	/// closed here, and the drop then releases the helper as any other.
 	#[cfg(target_os = "linux")]
 	fn end_quiet(&mut self, wake: &quiet::Wake) -> bool {
 		wake.stop();
-		let deadline = Instant::now() + LEAVE_AFTER;
 		let mut s = self.shared.slot.lock();
+		// A test's hold on the helper ends once the drop joins it.
+		#[cfg(test)]
+		{
+			s.joining = true;
+		}
 		loop {
 			if s.exited {
 				drop(s);
@@ -2017,19 +2025,12 @@ impl<T> FifoOpen<T> {
 				return true;
 			}
 			if wake.plain() {
+				drop(s);
+				wake.close_held();
 				return false;
 			}
-			let now = Instant::now();
-			if now >= deadline {
-				drop(s);
-				self.leave();
-				return true;
-			}
 			// The helper's way to `open` is not notified: looked at each slice.
-			self
-				.shared
-				.done
-				.wait_for(&mut s, quiet::QUIET_LAST.min(deadline - now));
+			self.shared.done.wait_for(&mut s, quiet::QUIET_LAST);
 		}
 	}
 
@@ -2234,12 +2235,21 @@ mod quiet {
 		write:   OwnedFd,
 		stopped: AtomicBool,
 		plain:   AtomicBool,
+		/// The end the helper holds while it runs the caller's `open`
+		/// ([`Read::Plain`]), which the drop closes ([`Self::close_held`]).
+		held:    parking_lot::Mutex<Option<fs::File>>,
 	}
 
 	impl Wake {
 		pub(super) fn new() -> io::Result<Self> {
 			let (read, write) = pipe()?;
-			Ok(Self { read, write, stopped: AtomicBool::new(false), plain: AtomicBool::new(false) })
+			Ok(Self {
+				read,
+				write,
+				stopped: AtomicBool::new(false),
+				plain: AtomicBool::new(false),
+				held: parking_lot::Mutex::new(None),
+			})
 		}
 
 		/// Ends the helper's quiet wait: it closes its end of the FIFO and
@@ -2258,6 +2268,12 @@ mod quiet {
 		/// Whether the helper went on to a plain `open(2)`.
 		pub(super) fn plain(&self) -> bool {
 			self.plain.load(Ordering::SeqCst)
+		}
+
+		/// Closes the end the helper held for the caller's `open`, if it
+		/// still holds one.
+		pub(super) fn close_held(&self) {
+			drop(self.held.lock().take());
 		}
 
 		/// Marks the helper's way to a plain `open(2)`: false when the open
@@ -2327,12 +2343,18 @@ mod quiet {
 			.map_or(Read::Plain(None), |node| read(&node, wake, flags));
 		match waited {
 			Read::Ready(end) => adopt(end),
-			Read::Plain(held) if wake.go_plain() => {
-				let opened = open(path, pinned);
-				drop(held);
+			Read::Plain(held) => {
+				// Held before the drop can see the way to `open`, so that a
+				// drop that sees it finds the end to close.
+				*wake.held.lock() = held;
+				let opened = wake
+					.go_plain()
+					.then(|| open(path, pinned))
+					.unwrap_or_else(|| Err(io::Error::other("the FIFO open was dropped")));
+				wake.close_held();
 				opened
 			},
-			Read::Stopped | Read::Plain(_) => Err(io::Error::other("the FIFO open was dropped")),
+			Read::Stopped => Err(io::Error::other("the FIFO open was dropped")),
 		}
 	}
 
@@ -2341,8 +2363,8 @@ mod quiet {
 	/// `open(2)`, which [`Wake::stop`] ends. That open has the caller's
 	/// `flags` (but `O_NOFOLLOW`, which would refuse `/proc/self/fd/N`; the
 	/// name is opened as the caller's open follows it), so it is refused what
-	/// the caller's is refused: the write permission `O_TRUNC` asks, which
-	/// this process lacks here. The wait is over once a writer is there
+	/// the caller's is refused (`O_NOATIME`'s owner; an open with `O_TRUNC`
+	/// is no quiet read). The wait is over once a writer is there
 	/// (`tee(2)` fails with `EAGAIN`), bytes came, or a writer came and went
 	/// (`POLLHUP`): when a blocking open would have returned. A writer that
 	/// opens and writes nothing is seen by `tee(2)` only, between two polls,
