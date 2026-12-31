@@ -2513,7 +2513,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 			// turn (zsh 5.9: `PATH=$B:$A; p; rm $B/p; p` runs `$A/p`), and the
 			// table keeps the entry: a run that had one hashes nothing.
 			let zsh_entry = match &hashed {
-				Some((entry, hits)) if zsh && !checkhash && !name.contains(&b'/') => {
+				Some((entry, hits)) if false && zsh && !checkhash && !name.contains(&b'/') => {
 					let every = |e: Option<&[u8]>| {
 						probe::zsh_candidates(&path, &name, &vp.cwd, platform, &extensions, e)
 					};
