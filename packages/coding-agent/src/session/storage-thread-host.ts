@@ -13,8 +13,8 @@
  *   sync wait reads it), and ends the process non-zero through postmortem. A missed deadline alone is latency: that
  *   call fails to its own caller (`../thread/rpc`) and every other client goes on.
  * - Exit coordinator (R-exit): one awaited postmortem callback after the others (the modes' teardowns): it ends the
- *   subagent workers, then asks the thread to drain and to release every held claim within a bound, logs what it
- *   could not confirm, and ends the thread.
+ *   subagent workers, then asks the thread to write their spooled entries, to drain and to release every held claim,
+ *   each within a bound, logs what it could not confirm, and ends the thread.
  */
 import { logger, postmortem } from "@oh-my-pi/pi-utils";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
@@ -220,11 +220,17 @@ export class StorageThreadHost {
 			logger.warn("session storage thread: ending the subagent workers at exit failed", { err });
 		}
 		try {
-			const { drained, released } = await this.main.drainAndRelease(STORAGE_EXIT_BOUND_MS);
+			const { drained, released, spool } = await this.main.drainAndRelease(STORAGE_EXIT_BOUND_MS);
 			if (!drained)
 				logger.warn("session storage thread: the store's queued writes did not drain at exit within the bound");
 			if (!released)
 				logger.warn("session storage thread: the store's release of held claims was not confirmed at exit");
+			// Each ended worker's spooled entries: what its takeover wrote, and what the store still refused at exit.
+			if (spool.held > 0 || spool.lost > 0 || spool.diverged > 0) {
+				logger.error("session storage thread: entries of ended subagent workers were not written at exit", {
+					spool,
+				});
+			}
 		} catch (err) {
 			logger.warn("session storage thread: drain and release at exit failed", { err });
 		}

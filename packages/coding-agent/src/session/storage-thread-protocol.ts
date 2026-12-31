@@ -13,6 +13,7 @@
 import type { RpcMethod } from "../thread/rpc";
 import type { SessionStorage } from "./session-storage";
 import type { ThreadErrorCopy } from "./storage-thread-errors";
+import type { SpoolEntry, SpoolOutcome } from "./storage-thread-spool";
 
 /** What the storage thread needs to open the one store: `resolveSessionStorage`'s inputs (`./session-storage-config`). */
 export interface StorageThreadOpenOptions {
@@ -89,11 +90,13 @@ export interface StorageGuardWord {
 }
 
 /**
- * What the exit coordinator's remote step did: whether the store drained and released its claims within the bound.
+ * What the exit coordinator's remote step did: whether the store drained and released its claims within the bound,
+ * and how the adoption of each closed client's spooled entries ended (`heldPaths`: the paths still refused at exit).
  */
 export interface StorageExitOutcome {
 	readonly drained: boolean;
 	readonly released: boolean;
+	readonly spool: Readonly<Record<SpoolOutcome, number>> & { readonly heldPaths: readonly string[] };
 }
 
 /** What the storage thread serves to each client. */
@@ -102,16 +105,34 @@ export type StorageServerApi = {
 	op: RpcMethod<[method: string, args: unknown[]], unknown>;
 	/** `waitForAppendAdmission`'s synchronous half: whether a wait is pending now. */
 	admissionPending: RpcMethod<[], boolean>;
-	/** Main's exit coordinator (R-exit): drain the store and release every claim it holds, within `boundMs` each. */
+	/**
+	 * Main's exit coordinator (R-exit): adopt every other client's spooled entries, drain the store and release every
+	 * claim it holds, within `boundMs` each.
+	 */
 	drainAndRelease: RpcMethod<[boundMs: number], StorageExitOutcome>;
+	/** A worker client's entries, before they count as made (`./storage-thread-spool`). */
+	spoolAccept: RpcMethod<
+		[path: string, entries: readonly SpoolEntry[], prefix: string | undefined, materialize: boolean],
+		void
+	>;
+	/** `SessionCoordination.put`: set (or with `undefined` delete) `key` of `table` for this client. */
+	coordPut: RpcMethod<[table: string, key: string, value: unknown], void>;
+	/** `SessionCoordination.get`. */
+	coordGet: RpcMethod<[table: string, key: string], unknown>;
+	/** `SessionCoordination.whenClear`. */
+	coordWhenClear: RpcMethod<[table: string, key: string], void>;
+	/** Deliver `topic` with `payload` to every other client (as `coordEvent`). */
+	coordPublish: RpcMethod<[topic: string, payload: unknown], void>;
 	/** Liveness probe; served synchronously, so a thread that serves any frame answers it. */
 	ping: RpcMethod<[nonce: number], number>;
 	/** The store's blob tier, as an exported object ({@link STORAGE_BLOB_TIER_KIND}), or `undefined`. */
 	blobTier: RpcMethod<[], unknown>;
 };
 
-/** What clients serve; callbacks cross as remote functions, so nothing more is needed yet. */
-export type StorageClientApi = Record<never, never>;
+/** What clients serve: the coordination events other clients publish; callbacks cross as remote functions. */
+export type StorageClientApi = {
+	coordEvent: RpcMethod<[topic: string, payload: unknown], void>;
+};
 
 /** The blob tier's optional members, which the client mirrors as the opened store has them. */
 export const BLOB_TIER_OPTIONAL_METHODS = [
