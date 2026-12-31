@@ -79,7 +79,7 @@ function wakeStateStub(homedOn = "main") {
 	Object.assign(stub.session, {
 		holdForPark: async () => {
 			state.asked++;
-			return { wakesPending: state.home, turnInFlight: false, workPending: false, held: !state.home };
+			return { wakesPending: state.home, turnInFlight: false, held: !state.home };
 		},
 		releaseParkHold: async () => {
 			state.releases++;
@@ -128,7 +128,6 @@ function workerHomedSession(key: string) {
 				return answer.promise.then(pending => ({
 					wakesPending: pending,
 					turnInFlight: false,
-					workPending: false,
 					held: !pending,
 				}));
 			}
@@ -430,7 +429,6 @@ describe("AgentLifecycleManager", () => {
 					return answer.promise.then(pending => ({
 						wakesPending: pending,
 						turnInFlight: false,
-						workPending: false,
 						held: !pending,
 					}));
 				},

@@ -5,6 +5,9 @@ import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock"
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -12,6 +15,7 @@ import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { makeAssistantMessage } from "../session-manager/helpers";
 
@@ -28,6 +32,11 @@ interface Home {
 	turnStarted: Promise<void>;
 	/** The session's transcript file, which a revived session reads. */
 	sessionFile: string;
+}
+
+/** Distinct words, so the tokenizer cannot collapse them. */
+function words(count: number): string {
+	return Array.from({ length: count }, (_, i) => `w${i * 7919}`).join(" ");
 }
 
 /** Whether a turn started within {@link WATCH_MS}. */
@@ -96,6 +105,11 @@ describe("a park of a session homed on another thread", () => {
 		owner: { agentId?: string; asyncJobManager?: AsyncJobManager } = {},
 		/** The transcript of a parked agent, which the new session reopens as a revive does. */
 		revives?: string,
+		/**
+		 * An extension on the session's home, for a compaction: the transcript then holds three long turns, which a
+		 * manual compaction that keeps the last few tokens cuts.
+		 */
+		extension?: ExtensionFactory,
 	): Promise<Home> {
 		const turnStarted = Promise.withResolvers<void>();
 		const mock = createMockModel({
@@ -113,7 +127,11 @@ describe("a park of a session homed on another thread", () => {
 			streamFn: mock.stream,
 		});
 		const settings = Settings.isolated({
-			"compaction.enabled": false,
+			"compaction.enabled": extension !== undefined,
+			"compaction.keepRecentTokens": 50,
+			"compaction.thresholdTokens": 300_000,
+			"compaction.idleEnabled": false,
+			"compaction.autoContinue": false,
 			"todo.enabled": false,
 			"retry.enabled": false,
 		});
@@ -123,18 +141,30 @@ describe("a park of a session homed on another thread", () => {
 			: SessionManager.create(tempDir.path(), tempDir.path());
 		if (!revives) {
 			// The subagent's finished run: a transcript gets its file only once it holds a reply.
-			sessionManager.appendMessage({ role: "user", content: "earlier work", timestamp: 1 });
-			sessionManager.appendMessage(makeAssistantMessage());
+			for (let turn = 1; turn <= (extension ? 3 : 1); turn++) {
+				const text = extension ? `turn ${turn} ${words(400)}` : "earlier work";
+				sessionManager.appendMessage({ role: "user", content: text, timestamp: turn * 10 });
+				const reply = makeAssistantMessage();
+				sessionManager.appendMessage(extension ? { ...reply, content: [{ type: "text", text }] } : reply);
+			}
 			await sessionManager.flush();
 		}
 		const sessionFile = sessionManager.getSessionFile();
 		if (!sessionFile) throw new Error("the session has no transcript file");
+		const modelRegistry = new ModelRegistry(authStorage);
+		let extensionRunner: ExtensionRunner | undefined;
+		if (extension) {
+			const runtime = new ExtensionRuntime();
+			const loaded = await loadExtensionFromFactory(extension, tempDir.path(), new EventBus(), runtime, "test-hook");
+			extensionRunner = new ExtensionRunner([loaded], runtime, tempDir.path(), sessionManager, modelRegistry);
+		}
 		const session = new AgentSession({
 			agent,
 			sessionManager,
 			settings,
-			modelRegistry: new ModelRegistry(authStorage),
+			modelRegistry,
 			toolRegistry: new Map(),
+			...(extensionRunner ? { extensionRunner } : {}),
 			...owner,
 		});
 		homes.push(session);
@@ -163,6 +193,8 @@ describe("a park of a session homed on another thread", () => {
 			disposeArrives?: Promise<void>;
 			answerArrives?: Promise<void>;
 			onHeld?: () => void;
+			/** Runs each time main asks the home whether the session is quiet; the home does not answer when it returns false. */
+			onAsk?: () => boolean;
 		},
 	): AgentSessionHandle {
 		return new Proxy(session, {
@@ -177,6 +209,7 @@ describe("a park of a session homed on another thread", () => {
 				}
 				if (property === "holdForPark") {
 					return async () => {
+						if (hooks.onAsk?.() === false) return new Promise<never>(() => {});
 						const hold = await target.holdForPark();
 						hooks.onHeld?.();
 						await hooks.answerArrives;
@@ -445,5 +478,144 @@ describe("a park of a session homed on another thread", () => {
 			receipt: await receipt,
 			requests: mock.calls.length,
 		}).toEqual({ started: true, kept: true, receipt: "taken", requests: 1 });
+	});
+
+	it("keeps a session on main's thread whose background result came before its park, and runs the result's turn", async () => {
+		const { session, mock, turnStarted } = await createHome();
+		// The result's idle delivery waits out the delivery window, and then starts its turn by itself.
+		const receipt = session.yieldQueue.enqueueWithReceipt("test-result", "JOB RESULT").then(
+			() => "taken",
+			() => "refused",
+		);
+		AgentRegistry.global().register({ id: "P", displayName: "task", kind: "sub", session, status: "idle" });
+		AgentLifecycleManager.global().adopt("P", { idleTtlMs: 60_000 });
+		await AgentLifecycleManager.global().park("P");
+		const kept = AgentRegistry.global().get("P")?.session === session;
+
+		expect({
+			kept,
+			started: await startsWithinWatch(turnStarted),
+			receipt: await receipt,
+			requests: mock.calls.length,
+		}).toEqual({ kept: true, started: true, receipt: "taken", requests: 1 });
+	});
+
+	it("keeps a background result its park held in the transcript when a compaction has the session's listener at the dispose", async () => {
+		const hookEntered = Promise.withResolvers<void>();
+		const hookGate = Promise.withResolvers<void>();
+		roundTrips.push(hookGate.resolve);
+		const { session, mock, turnStarted, sessionFile } = await createHome({}, undefined, pi => {
+			pi.on("session_before_compact", async () => {
+				hookEntered.resolve();
+				await hookGate.promise;
+				return { cancel: true };
+			});
+		});
+		// A manual compaction takes the agent's listener at its start and waits in its hook.
+		const compacting = session.compact().then(
+			() => "compacted",
+			(error: unknown) => (error instanceof Error ? error.constructor.name : String(error)),
+		);
+		await hookEntered.promise;
+		const { parking, disposeSent, deliverDispose } = parkUntilDisposeSent("P", session);
+		await disposeSent;
+
+		const receipt = session.yieldQueue.enqueueWithReceipt("test-result", "JOB RESULT").then(
+			() => "taken",
+			(error: unknown) => `refused: ${error instanceof Error ? error.message : String(error)}`,
+		);
+		const started = await startsWithinWatch(turnStarted);
+		deliverDispose();
+		hookGate.resolve();
+		await parking;
+
+		// The dispose writes the held result while the compaction still has the listener: straight into the file.
+		expect({
+			status: AgentRegistry.global().get("P")?.status,
+			started,
+			requests: mock.calls.length,
+			receipt: await receipt,
+			compaction: await compacting,
+			...(await stored(sessionFile)),
+		}).toEqual({
+			status: "parked",
+			started: false,
+			requests: 0,
+			receipt: "taken",
+			compaction: "CompactionCancelledError",
+			aborted: 0,
+			custom: ["test-result"],
+		});
+	});
+
+	it("asks the home of each idle agent over the cap once its scheduled work settles, not while it waits", async () => {
+		const asks: string[] = [];
+		const ids = ["Old", "New"] as const;
+		const agents: Record<string, { session: AgentSession; handle: AgentSessionHandle; stale: boolean }> = {};
+		for (const id of ids) {
+			const { session } = await createHome();
+			// A home asked many times stops answering: a cap that keeps asking ends its loop and fails the row.
+			const onAsk = () => asks.push(id) < 20;
+			const home = { session, handle: homedOnWorker(session, { onAsk }), stale: false };
+			// A result whose delivery ends without a turn once it is stale.
+			session.yieldQueue.register<string>("stale-result", {
+				isStale: () => home.stale,
+				build: entries => ({
+					role: "custom",
+					customType: "stale-result",
+					content: entries.join("\n"),
+					display: false,
+					attribution: "agent",
+					timestamp: Date.now(),
+				}),
+			});
+			agents[id] = home;
+		}
+		/** Settles once `id`'s home has no turn in flight any more, as the home tells its observers. */
+		const settles = (id: string): Promise<void> => {
+			const { session } = agents[id]!;
+			const settled = Promise.withResolvers<void>();
+			const stop = session.subscribeWakeState(() => {
+				if (!session.turnInFlight) settled.resolve();
+			});
+			return settled.promise.finally(stop);
+		};
+		// Each home schedules the delivery of a result: it waits out the idle delivery window, the second one later.
+		const oldSettles = settles("Old");
+		agents.Old!.session.yieldQueue.enqueueWithReceipt("stale-result", "OLD RESULT").catch(() => {});
+		await Bun.sleep(400);
+		const newSettles = settles("New");
+		agents.New!.session.yieldQueue.enqueueWithReceipt("stale-result", "NEW RESULT").catch(() => {});
+		for (const id of ids) {
+			agents[id]!.stale = true;
+			AgentRegistry.global().register({
+				id,
+				displayName: "task",
+				kind: "sub",
+				session: agents[id]!.handle,
+				status: "idle",
+			});
+			// Two idle agents over a cap of one; a long idle limit, so only the cap parks.
+			AgentLifecycleManager.global().adopt(id, { idleTtlMs: 60_000, maxIdleAgents: 1 });
+		}
+		await Bun.sleep(100);
+		const whileBothWait = [...asks];
+		await oldSettles;
+		await Bun.sleep(100);
+		const afterOldSettled = [...asks];
+		await newSettles;
+		// The cap parks the agent idle longest, once.
+		for (let waited = 0; waited < 3_000 && AgentRegistry.global().get("Old")?.status !== "parked"; waited += 20) {
+			await Bun.sleep(20);
+		}
+		await Bun.sleep(100);
+
+		expect({
+			whileBothWait,
+			afterOldSettled,
+			asks,
+			old: AgentRegistry.global().get("Old")?.status,
+			new: AgentRegistry.global().get("New")?.status,
+		}).toEqual({ whileBothWait: [], afterOldSettled: [], asks: ["Old"], old: "parked", new: "idle" });
 	});
 });
