@@ -19,6 +19,7 @@ mod passive;
 mod patch;
 mod read;
 use std::{
+	ffi::OsString,
 	path::{Path, PathBuf},
 	sync::OnceLock,
 };
@@ -167,13 +168,233 @@ pub(crate) fn pin_index_mtime(repo: &GitRepo) {
 		.set_modified(pinned)
 		.expect("pin index mtime");
 }
+
+/// `path` with every symbolic link resolved, in a spelling the git binary
+/// opens where there is one that names the same file.
+///
+/// [`std::fs::canonicalize`] on Windows answers in the verbatim `\\?\C:\…`
+/// (or `\\?\UNC\server\share\…`) form, which Git for Windows cannot open
+/// ("could not create work tree dir '\\?\C:\…': Invalid argument"). A
+/// resolved path is the root discovery answers, and the paths a worktree add
+/// writes for git to open later are made from it, so the verbatim prefix of a
+/// disk or UNC path is removed again here, but only where the plain spelling
+/// names the same file ([`plain_spelling_git_can_open`]). Every other prefix,
+/// and every other platform, keeps `canonicalize`'s own answer.
+pub(crate) fn real_path(path: &Path) -> std::io::Result<PathBuf> {
+	#[cfg(windows)]
+	{
+		std::fs::canonicalize(path).map(|real| plain_spelling_git_can_open(&real).unwrap_or(real))
+	}
+	#[cfg(not(windows))]
+	{
+		std::fs::canonicalize(path)
+	}
+}
+
+/// `path`'s plain spelling where that spelling names the same file, and
+/// `None` where it names another file or Win32 cannot carry it.
+///
+/// Windows opens a verbatim `\\?\…` path exactly as written and a plain one
+/// through Win32 normalization, which drops a trailing dot or space from a
+/// component and sends a reserved device name to the device: the directory
+/// `\\?\C:\x\checkout.` is opened by `C:\x\checkout.` as its sibling
+/// `checkout`. The plain spelling is answered only when no component is read
+/// as another name ([`win32_rewrites_a_component`]), when it is within
+/// [`PLAIN_LIMIT`], and when both spellings reach one file. That last proof
+/// is read on the deepest ancestor that is there, because a clone target and
+/// a worktree destination are named before they exist; the names below that
+/// ancestor are the ones the lexical rule has already read.
+#[cfg(windows)]
+fn plain_spelling_git_can_open(path: &Path) -> Option<PathBuf> {
+	use std::os::windows::ffi::OsStrExt;
+
+	let plain = without_verbatim_prefix(path)?;
+	if plain.as_os_str().encode_wide().count() > PLAIN_LIMIT || win32_rewrites_a_component(path) {
+		return None;
+	}
+	let (mut verbatim_so_far, mut plain_so_far) = (path.to_path_buf(), plain.clone());
+	loop {
+		if let Ok(verbatim_names) = std::fs::canonicalize(&verbatim_so_far) {
+			return std::fs::canonicalize(&plain_so_far)
+				.is_ok_and(|plain_names| plain_names == verbatim_names)
+				.then_some(plain);
+		}
+		if !(verbatim_so_far.pop() && plain_so_far.pop()) {
+			return None;
+		}
+	}
+}
+
+/// Longest path, in UTF-16 units, that a Win32 call opens without the
+/// verbatim prefix: `MAX_PATH` is 260 and counts the terminating null, so
+/// 259 units are carried and 260 are not. This bounds a path given to git to
+/// open: a clone target or a worktree registration line.
+#[cfg(windows)]
+const PLAIN_LIMIT: usize = 259;
+
+/// Whether a component of `real` keeps its plain spelling from git: Win32
+/// normalization reads it as another name, or git cannot open it.
+///
+/// - A component that holds a `/`: a verbatim path keeps it in the name, which
+///   no directory can have, and Win32 reads it as a separator, so the plain
+///   spelling of `\\?\C:\x\./clone` is `C:\x\clone` and that of
+///   `\\?\C:\x\sub/../y` is `C:\x\y`.
+/// - A component that ends in a dot or a space: Win32 drops it from the last
+///   component and a single dot from one above it, and Git for Windows refuses
+///   such a component (`is_valid_win32_path`). `.` and `..` end in a dot.
+/// - A reserved device name, read up to the first dot or colon less its
+///   trailing ASCII spaces ([`device_stem`]): CON, PRN, AUX, NUL, CONIN$,
+///   CONOUT$, COM1 to COM9 and LPT0 to LPT9 in every component, since Git for
+///   Windows cannot open a path through a directory of that name (it reads any
+///   digit after LPT and 1 to 9 after COM, `is_valid_win32_path`); and, in the
+///   last component alone, COM¹, COM², COM³, LPT¹, LPT² and LPT³, which Windows
+///   10 reads as the devices COM1 to LPT3 (Naming Files, Paths, and
+///   Namespaces). Windows 11 reads most of them as ordinary names; the rule
+///   holds for every supported version, so a clone or a worktree never goes to
+///   a device on Windows 10.
+/// - A component that is not Unicode text: git reads a path as UTF-8.
+#[cfg(windows)]
+fn win32_rewrites_a_component(real: &Path) -> bool {
+	const DEVICES: [&str; 25] = [
+		"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM1", "COM2", "COM3", "COM4", "COM5",
+		"COM6", "COM7", "COM8", "COM9", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6",
+		"LPT7", "LPT8", "LPT9",
+	];
+	const LAST_COMPONENT_DEVICES: [&str; 6] = ["COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³"];
+	let mut parts = real.components().skip(1).peekable();
+	while let Some(part) = parts.next() {
+		let Some(name) = part.as_os_str().to_str() else {
+			return true;
+		};
+		if name.contains('/') || name.ends_with('.') || name.ends_with(' ') {
+			return true;
+		}
+		let stem = device_stem(name);
+		let reserved = |names: &[&str]| names.iter().any(|device| stem.eq_ignore_ascii_case(device));
+		if reserved(&DEVICES) || (parts.peek().is_none() && reserved(&LAST_COMPONENT_DEVICES)) {
+			return true;
+		}
+	}
+	false
+}
+
+/// The part of the component `name` that Win32 reads a device name from: up
+/// to the first dot or colon, less the trailing ASCII spaces.
+#[cfg(windows)]
+fn device_stem(name: &str) -> &str {
+	name
+		.split(['.', ':'])
+		.next()
+		.unwrap_or_default()
+		.trim_end_matches(' ')
+}
+
+/// `real` without its verbatim prefix (a disk or UNC path only), or `None`
+/// where there is no such spelling to try.
+#[cfg(windows)]
+fn without_verbatim_prefix(real: &Path) -> Option<PathBuf> {
+	use std::path::{Component, Prefix};
+
+	let Some(Component::Prefix(prefix)) = real.components().next() else {
+		return None;
+	};
+	let head = match prefix.kind() {
+		Prefix::VerbatimDisk(letter) => OsString::from(format!("{}:\\", char::from(letter))),
+		Prefix::VerbatimUNC(server, share) => {
+			let mut plain = OsString::from(r"\\");
+			plain.push(server);
+			plain.push("\\");
+			plain.push(share);
+			plain
+		},
+		_ => return None,
+	};
+	let mut plain = PathBuf::from(head);
+	plain.extend(
+		real
+			.components()
+			.skip(1)
+			.filter(|part| !matches!(part, Component::RootDir)),
+	);
+	Some(plain)
+}
+
+/// `path` as the git binary reads it: an argument of its own (a clone
+/// target), or a line git opens later (a worktree's `gitdir:` pointer or
+/// registration).
+///
+/// On Windows a verbatim `\\?\…` path, which git cannot open, is written in
+/// the plain spelling that names the same file
+/// ([`plain_spelling_git_can_open`]), the rule [`real_path`] follows, held
+/// here too because a clone target and a worktree destination reach git as
+/// text of their own, without passing through discovery. A verbatim path
+/// with no such spelling, a device name at its end among them, is refused by
+/// name rather than written as one that opens another file or a device.
+/// Separators are the forward slashes git writes itself. Elsewhere the path
+/// is given as it is.
+#[cfg_attr(
+	not(windows),
+	allow(
+		clippy::unnecessary_wraps,
+		reason = "the Result carries the Windows refusal; one signature serves every platform"
+	)
+)]
+#[cfg_attr(
+	windows,
+	allow(
+		clippy::unnecessary_debug_formatting,
+		reason = "Debug writes an unpaired surrogate as an escape; Display would write U+FFFD, \
+		          which names another path"
+	)
+)]
+pub(crate) fn git_path(operation: &'static str, path: &Path) -> Result<OsString> {
+	#[cfg(windows)]
+	{
+		let Some(text) = path.to_str() else {
+			return Err(Error::backend(
+				operation,
+				format!(
+					"{path:?} is not Unicode text, and git reads a path as UTF-8, so this path cannot \
+					 be given to git"
+				),
+			));
+		};
+		if !(text.starts_with(r"\\?\") || text.starts_with(r"\\.\")) {
+			return Ok(OsString::from(text.replace('\\', "/")));
+		}
+		plain_spelling_git_can_open(path)
+			.and_then(|plain| {
+				plain
+					.to_str()
+					.map(|plain| OsString::from(plain.replace('\\', "/")))
+			})
+			.ok_or_else(|| {
+				Error::backend(
+					operation,
+					format!(
+						"{text} has no spelling git can open: a plain one would name another file or a \
+						 device, or is past the length Win32 carries, so this path cannot be given to \
+						 git"
+					),
+				)
+			})
+	}
+	#[cfg(not(windows))]
+	{
+		let _ = operation;
+		Ok(path.as_os_str().to_owned())
+	}
+}
+
 /// Discover repository metadata for `dir` without opening gitoxide.
 ///
 /// The walk goes up `dir`'s real path, as git does: a shell reports the
 /// directory it reached through a symbolic link (`$PWD`), whose parents as
 /// spelled may lie outside the checkout the link leads into, or in another
 /// one. The repository found comes back as spelled only when the spelled
-/// walk reaches the same checkout root.
+/// walk reaches the same checkout root. The real path, and the root found up
+/// it, are answered in a spelling the git binary opens where one names the
+/// same file ([`real_path`]).
 pub fn discover_info(dir: &Path) -> Result<Option<GitRepoInfo>> {
 	discover_info_with(dir, false)
 }
@@ -181,19 +402,52 @@ pub fn discover_info(dir: &Path) -> Result<Option<GitRepoInfo>> {
 /// [`discover_info`], also stopping at a git directory when `git_dirs` is set.
 fn discover_info_with(dir: &Path, git_dirs: bool) -> Result<Option<GitRepoInfo>> {
 	let spelled = std::path::absolute(dir)?;
-	let real = match std::fs::canonicalize(&spelled) {
+	let real = match real_path(&spelled) {
 		Ok(real) if real != spelled => real,
-		_ => return walk_up(spelled, git_dirs),
+		// A verbatim start past the plain limit is its own real path, and the
+		// walk up it answers the root in that spelling.
+		_ => return Ok(walk_up(spelled, git_dirs)?.map(|found| openable(found, git_dirs))),
 	};
 	let Some(found) = walk_up(real, git_dirs)? else {
 		return Ok(None);
 	};
+	let found = openable(found, git_dirs);
 	if let Ok(Some(as_spelled)) = walk_up(spelled, git_dirs)
-		&& std::fs::canonicalize(&as_spelled.repo_root).is_ok_and(|root| root == found.repo_root)
+		&& real_path(&as_spelled.repo_root).is_ok_and(|root| root == found.repo_root)
 	{
-		return Ok(Some(as_spelled));
+		return Ok(Some(openable(as_spelled, git_dirs)));
 	}
 	Ok(Some(found))
+}
+
+/// `found`, from the walk up a real path, in the spelling the git binary
+/// opens.
+///
+/// [`real_path`] keeps `canonicalize`'s verbatim answer for a start past
+/// [`PLAIN_LIMIT`], and the walk up from it answers the checkout root in that
+/// spelling, also where the root, nearer the drive, has a plain one. On
+/// Windows the walk is made again from the root's plain spelling
+/// ([`plain_spelling_git_can_open`]) and answered where it reaches that same
+/// root. A root with no plain spelling, and every root elsewhere, is
+/// answered as found.
+#[cfg_attr(
+	not(windows),
+	allow(
+		clippy::missing_const_for_fn,
+		reason = "the Windows walk is not const; one signature serves every platform"
+	)
+)]
+fn openable(found: GitRepoInfo, git_dirs: bool) -> GitRepoInfo {
+	#[cfg(windows)]
+	if let Some(plain) = plain_spelling_git_can_open(&found.repo_root)
+		&& let Ok(Some(info)) = walk_up(plain.clone(), git_dirs)
+		&& info.repo_root == plain
+	{
+		return info;
+	}
+	#[cfg(not(windows))]
+	let _ = git_dirs;
+	found
 }
 
 /// The repository holding `current` (an absolute path), up its parents as
@@ -409,6 +663,100 @@ mod tests {
 			.output()
 			.unwrap();
 		assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+	}
+
+	/// A clone target and a worktree destination reach git as text of their
+	/// own. An ordinary verbatim path has a plain spelling that opens the
+	/// same directory and is written in it, with forward slashes; a path that
+	/// is already plain is written as it is.
+	#[cfg(windows)]
+	#[test]
+	fn git_path_writes_an_ordinary_verbatim_path_in_its_plain_spelling() {
+		let temp = tempfile::tempdir().unwrap();
+		let verbatim = fs::canonicalize(temp.path()).unwrap();
+		assert!(verbatim.to_string_lossy().starts_with(r"\\?\"), "{}", verbatim.display());
+		for leaf in ["there", "missing", "COM\u{b9}-backup", "COM0"] {
+			if leaf == "there" {
+				fs::create_dir(verbatim.join(leaf)).unwrap();
+			}
+			let text = git_path("git clone", &verbatim.join(leaf)).unwrap();
+			let text = text.to_str().unwrap();
+			assert!(!text.contains('?') && !text.contains('\\'), "{leaf}: {text}");
+			assert!(text.ends_with(&format!("/{leaf}")), "{leaf}: {text}");
+			assert_eq!(
+				fs::canonicalize(text).unwrap_or_default(),
+				fs::canonicalize(verbatim.join(leaf)).unwrap_or_default(),
+				"{leaf}: the plain spelling names another file"
+			);
+		}
+		let plain = temp.path().join("plain");
+		let text = git_path("git clone", &plain).unwrap();
+		assert_eq!(text.to_str().unwrap(), plain.to_str().unwrap().replace('\\', "/"));
+	}
+
+	/// A verbatim path whose plain spelling Win32 reads as another name, or
+	/// git as a device, is refused by name, wherever the name sits, and
+	/// nothing is made: a device at the end (`COM¹`, `lpt²`, `NUL`, `LPT0`,
+	/// each with or without an extension, a trailing dot or a space, or a
+	/// colon), a device or a trailing dot or space in any component, and a
+	/// component holding a `/`, which a verbatim path keeps in the name and
+	/// Win32 reads as a separator. The control in the same directory is
+	/// written for git.
+	#[cfg(windows)]
+	#[test]
+	fn git_path_refuses_a_verbatim_path_whose_plain_spelling_names_another_file() {
+		let temp = tempfile::tempdir().unwrap();
+		let verbatim = fs::canonicalize(temp.path()).unwrap();
+		git_path("git clone", &verbatim.join("ordinary")).expect("control: an ordinary name");
+		let mut written = Vec::new();
+		for name in [
+			"COM\u{b9}",
+			"com\u{b2}",
+			"LPT\u{b3}",
+			"lpt\u{b2}.txt",
+			"COM\u{b9}.",
+			"LPT\u{b9} ",
+			"COM\u{b3} .txt",
+			"NUL",
+			"nul.txt",
+			"NUL:",
+			"COM1",
+			"LPT0",
+			"lpt0.txt",
+			"CONIN$",
+			"dotted.",
+			"spaced ",
+		] {
+			for operation in ["git clone", "git worktree add"] {
+				match git_path(operation, &verbatim.join(name)) {
+					Ok(text) => written.push(format!("{operation} {name}: {}", text.to_string_lossy())),
+					Err(err) => assert!(
+						err.to_string().contains("cannot be given to git"),
+						"{name}: the refusal must name the reason: {err}"
+					),
+				}
+			}
+			assert!(!verbatim.join(name).exists(), "{name} was made on the way");
+		}
+		let mut deeper = vec![
+			verbatim.join("dotted.").join("leaf"),
+			verbatim.join("NUL").join("leaf"),
+			verbatim.join("LPT0").join("leaf"),
+		];
+		// `join` would resolve the `/`, `.` and `..` of a component it adds
+		// to a verbatim path, so these are written as a caller writes them.
+		for component in ["./leaf", "sub/../leaf", "sub/leaf"] {
+			let mut path = verbatim.as_os_str().to_owned();
+			path.push(r"\");
+			path.push(component);
+			deeper.push(PathBuf::from(path));
+		}
+		for path in deeper {
+			if let Ok(text) = git_path("git clone", &path) {
+				written.push(format!("{}: {}", path.display(), text.to_string_lossy()));
+			}
+		}
+		assert!(written.is_empty(), "paths whose plain spelling names another file: {written:#?}");
 	}
 
 	#[test]
