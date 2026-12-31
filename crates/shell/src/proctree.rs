@@ -4565,7 +4565,7 @@ mod tests {
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn the_group_scan_counts_a_non_utf8_named_member() {
-		let named = spawn_non_utf8_named(true, NonUtf8Term::Default);
+		let named = spawn_non_utf8_named(true, NonUtf8Term::Default, &[]);
 		let _named = ChildGuard(named);
 		assert_eq!(
 			platform::group_has_live_member(named),
@@ -5913,10 +5913,11 @@ mod tests {
 
 	/// Forks a process that, in a process group of its own when `own_group`,
 	/// blocks or ignores TERM as `term` says, names itself [`NON_UTF8_NAME`]
-	/// and pauses for good. Returns once it has its name. Only raw system calls
-	/// run after the fork: the test process has other threads.
+	/// and pauses for good. It first closes `unheld`, descriptors of the
+	/// caller's that it must not hold. Returns once it has its name. Only raw
+	/// system calls run after the fork: the test process has other threads.
 	#[cfg(target_os = "linux")]
-	fn spawn_non_utf8_named(own_group: bool, term: NonUtf8Term) -> i32 {
+	fn spawn_non_utf8_named(own_group: bool, term: NonUtf8Term, unheld: &[i32]) -> i32 {
 		use std::ptr;
 
 		let mut ready = [0; 2];
@@ -5929,6 +5930,9 @@ mod tests {
 		if pid == 0 {
 			// SAFETY: as above; every pointer names a live local of this frame.
 			unsafe {
+				for &fd in unheld {
+					libc::close(fd);
+				}
 				if own_group {
 					libc::setpgid(0, 0);
 				}
@@ -6013,7 +6017,7 @@ mod tests {
 	async fn terminate_in_group_mode_ends_with_a_non_utf8_named_process_running() {
 		use std::{os::unix::process::CommandExt, process::Command};
 
-		let named = spawn_non_utf8_named(false, NonUtf8Term::Default);
+		let named = spawn_non_utf8_named(false, NonUtf8Term::Default, &[]);
 		let _named = ChildGuard(named);
 		let mut root = Command::new("sleep")
 			.arg("1000")
@@ -6035,22 +6039,94 @@ mod tests {
 		assert!(took < Duration::from_millis(2000), "the group wait ran to its bound: {took:?}");
 	}
 
+	/// The pid another process writes to the pipe whose read end is `from`,
+	/// read within 10 s; why there is none otherwise: the pipe closed first,
+	/// or 10 s passed (a descriptor of the pipe's write end that another
+	/// test's fork took keeps it open), so a report that never comes fails
+	/// the test and does not hang it.
+	#[cfg(target_os = "linux")]
+	fn read_pid_within_10s(from: &std::os::fd::OwnedFd) -> Result<i32, String> {
+		use std::os::fd::AsRawFd;
+
+		let deadline = std::time::Instant::now() + Duration::from_secs(10);
+		let mut pid = [0u8; size_of::<i32>()];
+		let mut got = 0;
+		while got < pid.len() {
+			let left = deadline.saturating_duration_since(std::time::Instant::now());
+			if left.is_zero() {
+				return Err(format!("none within 10 s ({got} of {} bytes)", pid.len()));
+			}
+			let mut ready =
+				libc::pollfd { fd: from.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+			let wait = libc::c_int::try_from(left.as_millis())
+				.unwrap_or(libc::c_int::MAX)
+				.max(1);
+			// SAFETY: one initialized pollfd that outlives the call.
+			let polled = unsafe { libc::poll(&raw mut ready, 1, wait) };
+			if polled < 0 {
+				let error = std::io::Error::last_os_error();
+				if error.raw_os_error() != Some(libc::EINTR) {
+					return Err(format!("poll: {error}"));
+				}
+				continue;
+			}
+			if polled == 0 {
+				continue;
+			}
+			// SAFETY: the rest of `pid` has room for the bytes read; the pipe is
+			// readable, or hung up, so the read returns at once.
+			let read = unsafe {
+				libc::read(from.as_raw_fd(), pid[got..].as_mut_ptr().cast(), pid.len() - got)
+			};
+			match usize::try_from(read) {
+				Ok(0) => return Err(format!("the pipe closed ({got} of {} bytes)", pid.len())),
+				Ok(read) => got += read,
+				Err(_) => {
+					let error = std::io::Error::last_os_error();
+					if error.raw_os_error() != Some(libc::EINTR) {
+						return Err(format!("read: {error}"));
+					}
+				},
+			}
+		}
+		Ok(i32::from_ne_bytes(pid))
+	}
+
 	/// The walk reads, and ends, a child whose name is not UTF-8. This one
 	/// ignores TERM and outlives its parent's TERM, so only a walk that pinned
 	/// it kills it.
 	#[cfg(target_os = "linux")]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn terminate_kills_a_non_utf8_named_child() {
-		// SAFETY: the child calls only raw system calls (setpgid, the helper's
-		// fork and its calls, pause) and is killed or ends of a signal.
+		// The root writes its child's pid here once the child named itself
+		// ([`spawn_non_utf8_named`] returns then). Not read from
+		// `/proc/ROOT/task/ROOT/children`: a kernel built without
+		// `CONFIG_PROC_CHILDREN` (some microVM guests) has no such file. Each
+		// process closes the ends it does not use: this one the write end, the
+		// root the read end, the root's child the write end it took from the
+		// root.
+		let mut report = [0; 2];
+		// SAFETY: the array has room for the two descriptors pipe2 writes.
+		assert_eq!(unsafe { libc::pipe2(report.as_mut_ptr(), libc::O_CLOEXEC) }, 0, "report pipe");
+		// SAFETY: the child calls only raw system calls (close, setpgid, the
+		// helper's fork and its calls, write, pause) and is killed, ends of a
+		// signal, or exits.
 		let root = unsafe { libc::fork() };
 		assert!(root >= 0, "fork the root");
 		if root == 0 {
-			// SAFETY: as above.
+			// SAFETY: as above; `child` and `report` are live locals of this
+			// frame.
 			unsafe {
+				libc::close(report[0]);
 				libc::setpgid(0, 0);
 				libc::signal(libc::SIGTERM, libc::SIG_DFL);
-				let _ = spawn_non_utf8_named(false, NonUtf8Term::Ignored);
+				let child = spawn_non_utf8_named(false, NonUtf8Term::Ignored, &report[1..]);
+				let sent = libc::write(report[1], (&raw const child).cast(), size_of::<i32>());
+				if usize::try_from(sent).ok() != Some(size_of::<i32>()) {
+					// No whole report: the test reads none and fails.
+					libc::_exit(1);
+				}
+				libc::close(report[1]);
 				loop {
 					libc::pause();
 				}
@@ -6059,24 +6135,17 @@ mod tests {
 		// SAFETY: setpgid takes scalars; the root is this process's child.
 		unsafe { libc::setpgid(root, root) };
 		let _guard = GroupGuard(root);
-		let mut child = 0;
-		wait_until("the root's child named itself", || {
-			let Ok(children) = std::fs::read(format!("/proc/{root}/task/{root}/children")) else {
-				return false;
-			};
-			let Some(pid) = String::from_utf8_lossy(&children)
-				.split_whitespace()
-				.find_map(|pid| pid.parse::<i32>().ok())
-			else {
-				return false;
-			};
-			let named = std::fs::read(format!("/proc/{pid}/comm"))
-				.is_ok_and(|name| name.strip_suffix(b"\n") == Some(&NON_UTF8_NAME[..2]));
-			if named {
-				child = pid;
-			}
-			named
-		});
+		// SAFETY: both ends are this process's own descriptors: the read end is
+		// owned from here, the write end closed once.
+		let reader = unsafe {
+			libc::close(report[1]);
+			<std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(report[0])
+		};
+		let child = read_pid_within_10s(&reader)
+			.unwrap_or_else(|why| panic!("the root reported no child that named itself: {why}"));
+		drop(reader);
+		let name = std::fs::read(format!("/proc/{child}/comm")).expect("the child's name");
+		assert_eq!(name.strip_suffix(b"\n"), Some(&NON_UTF8_NAME[..2]), "the child's name");
 		let process = Process::from_pid(root).expect("pin the root");
 
 		let exited = process
@@ -6099,7 +6168,7 @@ mod tests {
 	#[cfg(target_os = "linux")]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn the_walk_reads_the_threads_of_a_non_utf8_named_process() {
-		let named = spawn_non_utf8_named(true, NonUtf8Term::Blocked);
+		let named = spawn_non_utf8_named(true, NonUtf8Term::Blocked, &[]);
 		let _named = ChildGuard(named);
 		let process = Process::from_pid(named).expect("pin the process whose name is not UTF-8");
 		wait_until("the process sleeps in pause", || thread_state(named) == Some('S'));

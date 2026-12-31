@@ -686,7 +686,7 @@ unsafe fn launch(child: &Child<'_>, stack: &Stack) -> Launched {
 	// for it).
 	#[cfg(test)]
 	if RAN_WAITS_FOR_A_CHILD.load(Ordering::Relaxed) {
-		tests_wait_for_a_child(pid);
+		SAW_A_CHILD.store(tests_wait_for_a_child(pid), Ordering::Relaxed);
 	}
 	let target = if child.group == Some(0) { -pid } else { pid };
 	// SAFETY: a signal to our unreaped child, or the group it leads.
@@ -711,16 +711,36 @@ unsafe fn launch(child: &Child<'_>, stack: &Stack) -> Launched {
 pub(super) static RAN_WAITS_FOR_A_CHILD: std::sync::atomic::AtomicBool =
 	std::sync::atomic::AtomicBool::new(false);
 
-/// Tests: wait, up to ten seconds, until process `pid` has a child
-/// (`/proc/<pid>/task/<pid>/children`), so a test can end a job whose
-/// program forked.
+/// Tests: whether the last [`tests_wait_for_a_child`] that a launcher or
+/// the spawner's `watch` ran saw the child it waited for. Process-wide, as
+/// a launcher runs on a thread of its own, so only a test run in a process
+/// of its own reads it: a test that depends on that child clears it before
+/// its spawn and, after its cleanup, fails where it is not set.
 #[cfg(test)]
-pub(super) fn tests_wait_for_a_child(pid: c_int) {
-	let children = format!("/proc/{pid}/task/{pid}/children");
+pub(super) static SAW_A_CHILD: std::sync::atomic::AtomicBool =
+	std::sync::atomic::AtomicBool::new(false);
+
+/// Tests: wait, up to ten seconds, until process `pid` has a child, so a
+/// test can end a job whose program forked; whether it saw one (`false`
+/// where `pid` is gone or ten seconds passed first). A child is a process
+/// `/proc` lists ([`omp_builtins::proc_sys::pids`]) whose `/proc/<p>/stat`
+/// names `pid` as its parent, read as bytes
+/// ([`omp_builtins::proc_sys::parent_pid`]: the fields after the last `)`),
+/// so a child whose name is not UTF-8 counts too. Not
+/// `/proc/<pid>/task/<pid>/children`: a kernel built without
+/// `CONFIG_PROC_CHILDREN` (some microVM guests) has no such file.
+#[cfg(test)]
+pub(super) fn tests_wait_for_a_child(pid: c_int) -> bool {
+	use omp_builtins::proc_sys::{parent_pid, pids};
+
 	let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-	while std::fs::read_to_string(&children).is_ok_and(|kids| kids.trim().is_empty())
-		&& std::time::Instant::now() < until
-	{
+	loop {
+		if pids().any(|p| parent_pid(p) == Some(pid)) {
+			return true;
+		}
+		if parent_pid(pid).is_none() || std::time::Instant::now() >= until {
+			return false;
+		}
 		thread::sleep(std::time::Duration::from_millis(5));
 	}
 }

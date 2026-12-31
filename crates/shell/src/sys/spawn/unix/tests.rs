@@ -5309,6 +5309,7 @@ fn a_job_undone_for_want_of_a_waiter_gives_the_terminal_back() {
 	let env = EnvView::default();
 	let terminal = Some(OsHandle(tty as u64));
 	let s = spawner(Sessions::Share, Duration::from_millis(100));
+	super::vfork::SAW_A_CHILD.store(false, std::sync::atomic::Ordering::Relaxed);
 	super::FAIL_WATCH.set(true);
 	let spawned = s.spawn(spec(&a, &env, PgroupSpec::Job { join: None, terminal }));
 	super::FAIL_WATCH.set(false);
@@ -5317,6 +5318,11 @@ fn a_job_undone_for_want_of_a_waiter_gives_the_terminal_back() {
 	// The killed `sleep`, this process's zombie now.
 	// SAFETY: plain syscall; reaps this process's own children.
 	while unsafe { libc::waitpid(-1, std::ptr::null_mut(), 0) } > 0 {}
+	assert!(
+		super::vfork::SAW_A_CHILD.swap(false, std::sync::atomic::Ordering::Relaxed),
+		"the job's shell forked no `sleep` before its failed watch undid it: the group had no other \
+		 process, and the terminal's give-back was not put to the test"
+	);
 	assert_eq!(
 		(spawned, after),
 		(Err(Some(libc::EAGAIN)), ours),
@@ -6105,6 +6111,7 @@ mod refused_calls {
 		assert_eq!(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) }, 0);
 		let (_master, slave, ours) = super::controlling_pty();
 		let tty = std::os::fd::AsRawFd::as_raw_fd(&slave);
+		vfork::SAW_A_CHILD.store(false, Ordering::Relaxed);
 		vfork::RAN_WAITS_FOR_A_CHILD.store(true, Ordering::Relaxed);
 		let spawned = job_under(tty, "sleep 30; :", None, true, |_| refuse_unblock(false));
 		vfork::RAN_WAITS_FOR_A_CHILD.store(false, Ordering::Relaxed);
@@ -6115,6 +6122,11 @@ mod refused_calls {
 		}
 		// SAFETY: plain syscall; reaps this process's own children.
 		while unsafe { libc::waitpid(-1, ptr::null_mut(), 0) } > 0 {}
+		assert!(
+			vfork::SAW_A_CHILD.swap(false, Ordering::Relaxed),
+			"the program's shell forked no `sleep` before its launcher ended it: the group had no \
+			 other process, and the launcher's kill of the whole group was not put to the test"
+		);
 		assert_eq!(
 			(failed, after),
 			(true, ours),
@@ -6149,6 +6161,7 @@ mod refused_calls {
 			|| {
 				let terminal = Some(super::OsHandle(tty as u64));
 				let sp = super::spec(&a, &env, super::PgroupSpec::Job { join: None, terminal });
+				vfork::SAW_A_CHILD.store(false, Ordering::Relaxed);
 				super::super::FAIL_WATCH.set(true);
 				let failed = s.spawn(sp).is_err();
 				super::super::FAIL_WATCH.set(false);
@@ -6162,6 +6175,11 @@ mod refused_calls {
 		}
 		// SAFETY: plain syscall; reaps this process's own children.
 		while unsafe { libc::waitpid(-1, ptr::null_mut(), 0) } > 0 {}
+		assert!(
+			vfork::SAW_A_CHILD.swap(false, Ordering::Relaxed),
+			"the job's shell forked no `sleep 30 &` before its failed watch undid it: the group had \
+			 no other process to keep the terminal"
+		);
 		assert!(failed, "the spawn did not fail");
 		assert_ne!(after, ours, "the terminal went back from the job's running process");
 	}

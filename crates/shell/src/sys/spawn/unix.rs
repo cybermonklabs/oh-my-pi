@@ -150,7 +150,8 @@ static IDLE: Mutex<Vec<Arc<Mailbox>>> = Mutex::new(Vec::new());
 thread_local! {
 	/// Tests: [`watch`] on this thread fails with `EAGAIN`, as where no
 	/// waiter thread can start, once the process it was to wait for has a
-	/// child of its own ([`vfork::tests_wait_for_a_child`]).
+	/// child of its own ([`vfork::tests_wait_for_a_child`]; whether it had
+	/// one goes to [`vfork::SAW_A_CHILD`]).
 	pub(super) static FAIL_WATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -160,7 +161,8 @@ thread_local! {
 fn watch(pid: i32, tracker: Arc<Tracker>, shared: Arc<Shared>) -> io::Result<()> {
 	#[cfg(all(test, target_os = "linux"))]
 	if FAIL_WATCH.get() {
-		vfork::tests_wait_for_a_child(pid);
+		let saw = vfork::tests_wait_for_a_child(pid);
+		vfork::SAW_A_CHILD.store(saw, std::sync::atomic::Ordering::Relaxed);
 		return Err(io::Error::from_raw_os_error(libc::EAGAIN));
 	}
 	let parked = IDLE.lock().pop();
