@@ -12,6 +12,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { BLOB_PREFIX } from "@oh-my-pi/pi-ai/utils/blob-ref";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import { SessionFocusController } from "@oh-my-pi/pi-coding-agent/modes/controllers/session-focus-controller";
@@ -1263,6 +1264,36 @@ describe("live Cursor focus recovery without another delta", () => {
 		for (const needle of ["FIRST_NOTE", "SECOND_NOTE", "FIRST_PROMPT", "SECOND_PROMPT"]) {
 			expect(count(ctx, needle)).toBe(1);
 		}
+	});
+
+	it("draws a card once whose late event follows a replay that showed it, and a second card of its type and time once", async () => {
+		const { ctx, main } = await roundTrip(makeSession([note("REPLAYED_NOTE", 30)], false));
+		// Both events come after the replay: the replayed card's own, then another card's with the same type and time.
+		for (const message of [note("REPLAYED_NOTE", 30), note("OTHER_NOTE", 30)]) {
+			await main.emit({ type: "message_start", message });
+			await main.emit({ type: "message_end", message });
+		}
+		expect(count(ctx, "REPLAYED_NOTE")).toBe(1);
+		expect(count(ctx, "OTHER_NOTE")).toBe(1);
+	});
+
+	it("draws a card with an image once when its stored copy holds the image as a blob reference", async () => {
+		const card = (data: string) =>
+			({
+				role: "custom",
+				customType: "ext-note",
+				content: [text("IMAGE_NOTE"), { type: "image", mimeType: "image/png", data }],
+				display: true,
+				timestamp: 40,
+			}) as unknown as AgentMessage;
+		// A stored image whose blob the store has not restored stays a reference (resolveBlobRefsInEntriesSync).
+		const { ctx, main } = await roundTrip(makeSession([card(`${BLOB_PREFIX}${"a".repeat(64)}`)], false));
+		const event = card(
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+		);
+		await main.emit({ type: "message_start", message: event });
+		await main.emit({ type: "message_end", message: event });
+		expect(count(ctx, "IMAGE_NOTE")).toBe(1);
 	});
 });
 
