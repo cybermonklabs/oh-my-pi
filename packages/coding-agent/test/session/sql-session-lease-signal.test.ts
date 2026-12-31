@@ -182,8 +182,13 @@ async function logLines(home: string, pattern: RegExp): Promise<string[]> {
 
 for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 	describe.skipIf(!url)(`omp --mode rpc under OMP_SESSION_EXCLUSIVE=1, stopped by a signal (${adapter})`, () => {
-		/** A stored session {@link ID}, a home whose default model is a loopback that fails any request, and the DSN file. */
-		const setUp = (dir: TempDir, dsn: string) => cliSession(dir, dsn, ID);
+		/**
+		 * A stored session {@link ID}, a home whose default model is a loopback that fails any request, and the DSN file.
+		 * The home keeps the CLI off the agent mesh: the mesh starts the per-user daemon as the session starts, a row
+		 * stops the CLI a moment later, and the daemon outlives the file: it exits 3 s after a start no client reached,
+		 * or 18 s after a connected CLI ends.
+		 */
+		const setUp = (dir: TempDir, dsn: string) => cliSession(dir, dsn, ID, { agentMesh: false });
 
 		/** The placeholder for {@link ID} in this server's statements. */
 		const SID = adapter === "postgres" ? "$1" : "?";
