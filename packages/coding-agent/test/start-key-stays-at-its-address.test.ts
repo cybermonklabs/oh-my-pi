@@ -23,7 +23,7 @@ interface Sent {
 function recorder(): { fetch: FetchImpl; sent: Sent[] } {
 	const sent: Sent[] = [];
 	const fetch: FetchImpl = async (input, init) => {
-		const request = new Request(input, init);
+		const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
 		const body = await request.text().catch(() => "");
 		const headers = [...request.headers.entries()].map(([name, value]) => `${name}=${value}`).join(" ");
 		sent.push({
@@ -130,7 +130,7 @@ describe("Exa MCP", () => {
 		const sent: { url: string; key: string | null }[] = [];
 		vi.spyOn(globalThis, "fetch").mockImplementation(
 			asGlobalFetch(async (input, init) => {
-				const request = new Request(input, init);
+				const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
 				const body: unknown = await request.json();
 				const id = body && typeof body === "object" && "id" in body ? body.id : undefined;
 				sent.push({ url: request.url, key: request.headers.get("x-api-key") });
