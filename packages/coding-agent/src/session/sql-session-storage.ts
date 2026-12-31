@@ -9447,7 +9447,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			await this.#setIdRow(transaction, path, storedSessionId(text));
 			return;
 		}
-		if (at < 0 || at > SESSION_HEADER_PREFIX_BYTES) return;
+		if (at !== 0) return; // MUTANT: no id row rule past offset 0
 		const rows = (await run(transaction, this.#q.readSlices, { path, prefix: at, suffix: 0 })) as SliceRow[];
 		let session = false;
 		const pieces: Array<{ at: number; bytes: Uint8Array }> = [];
