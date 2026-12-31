@@ -23,6 +23,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/registry";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import type {
@@ -62,6 +63,8 @@ interface Harness {
 	startJob(result: string | Promise<string>): void;
 	/** Starts a background shell command of this agent, in the session's directory. */
 	startShell(command: string, timeout: number): Promise<void>;
+	/** Runs a shell command of this agent that leaves a job running, and resolves to the job's end. */
+	leaveRunning(command: string, timeout?: number): Promise<{ ended: Promise<void> }>;
 	/** The turn reports among {@link sent}. */
 	reports(): Sent[];
 	/** `start` / `end` per turn report, in wire order. */
@@ -126,8 +129,21 @@ async function openSession(options: {
 		"turns-test-extension",
 	);
 	const pi = await loaded.promise;
-	const createSession = async (): Promise<AgentSession> => {
+	const tools: ToolSession = {
+		cwd: temp.path(),
+		hasUI: false,
+		getSessionFile: () => null,
+		getSessionId: () => sessionManager.getSessionId(),
+		getSessionSpawns: () => "*",
+		getAgentId: () => OWNER,
+		asyncJobManager: jobs,
+		settings,
+	};
+	let toolSession = tools;
+	const createSession: ConstructorParameters<typeof AcpAgent>[1] = async (_cwd, factoryOptions) => {
+		toolSession = { ...tools, hostTakesAgentTurns: factoryOptions?.agentTurns };
 		created = new AgentSession({
+			evalToolSession: toolSession,
 			agent: new Agent({
 				getApiKey: () => "test-key",
 				initialState: {
@@ -221,18 +237,14 @@ async function openSession(options: {
 			jobs.register("bash", "job", async () => await result, { ownerId: OWNER });
 		},
 		startShell: async (command, timeout) => {
-			const bash = new BashTool({
-				cwd: temp.path(),
-				hasUI: false,
-				getSessionFile: () => null,
-				getSessionId: () => sessionId,
-				getSessionSpawns: () => "*",
-				getAgentId: () => OWNER,
-				asyncJobManager: jobs,
-				settings,
-			});
-			const started = await bash.execute("shell", { command, async: true, timeout });
+			const started = await new BashTool(toolSession).execute("shell", { command, async: true, timeout });
 			expect(started.details?.async?.jobId).toBeDefined();
+		},
+		leaveRunning: async (command, timeout) => {
+			const left = await new BashTool(toolSession).execute("shell", { command, timeout });
+			const job = jobs.getJob(left.details?.backgroundJobs?.[0]?.id ?? "");
+			if (!job) throw new Error(`"${command}" left no job running`);
+			return { ended: withTimeout(job.promise, WAIT_MS, `The job of "${command}" never ended`) };
 		},
 		reports,
 		reportKinds,
@@ -567,6 +579,39 @@ describe("ACP turns the agent starts", () => {
 		expect(harness.text()).toBe("started itsaw the job");
 	});
 
+	it.each([undefined, 0, 60])(
+		"runs the turn that the end of a command left running with `&` starts, only for a client that asked (timeout %p)",
+		async timeout => {
+			const answers = async (omp?: Record<string, unknown>) => {
+				const first = heldResponse("left it running");
+				const harness = await openSession({ omp, responses: [first.handler, { content: [", saw the job"] }] });
+				const prompt = harness.prompt("start a job");
+				await first.started();
+				// Longer than the success that stays in `proc://` (QUIET_SUCCESS_MS).
+				const job = await harness.leaveRunning("(sleep 1.2; printf 'JOB%s' DONE) &", timeout);
+				first.release();
+				expect((await prompt).stopReason).toBe("end_turn");
+				expect(harness.reports()).toEqual([]);
+				await job.ended;
+				return harness;
+			};
+
+			// Without the capability no turn follows the prompt, so nothing can carry the result.
+			const quiet = await answers();
+			await quiet.settled();
+			expect(quiet.mock.calls).toHaveLength(1);
+
+			const harness = await answers(AGENT_TURNS);
+			await harness.turnEnds(1);
+			await harness.settled();
+			expect(harness.reportKinds()).toEqual(["start", "end"]);
+			expect(harness.reports()[0].params).toMatchObject({ cause: "agent" });
+			expect(harness.text()).toBe("left it running, saw the job");
+			expect(harness.mock.calls).toHaveLength(2);
+			expect(JSON.stringify(harness.mock.calls[1]?.context.messages).split("JOBDONE")).toHaveLength(2);
+		},
+	);
+
 	it("answers a prompt that paused for its job and reports the job's run as its own turn when the job ends as the prompt closes", async () => {
 		// Folded into the prompt, the job's run would hold the answer back and go unreported.
 		const job = Promise.withResolvers<string>();
@@ -602,6 +647,71 @@ describe("ACP turns the agent starts", () => {
 		);
 		expect(harness.sent.indexOf(start)).toBeLessThan(jobAnswer);
 		expect(jobAnswer).toBeLessThan(harness.sent.indexOf(end));
+	});
+
+	it("answers a prompt that pauses for a job while it settles, before the turn that takes the job's result is over", async () => {
+		// The prompt's first run is over; a plugin's message starts another one in it, which pauses for a job. The job
+		// ends just then, and the next message's turn takes its result over after a short first step: waited for, that
+		// turn would hold back the answer and every update of its own.
+		const job = Promise.withResolvers<string>();
+		const more = heldResponse("more");
+		const next = heldResponse(" saw both");
+		const settling = Promise.withResolvers<void>();
+		const paused = Promise.withResolvers<void>();
+		const holding = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let hold = true;
+		const harness = await openSession({
+			omp: AGENT_TURNS,
+			responses: [
+				{ content: ["done"] },
+				more.handler,
+				{ content: ["looking,", { type: "toolCall", name: "missing", arguments: {} }] },
+				next.handler,
+			],
+			gate: async entry => {
+				if (!hold || entry.update?.sessionUpdate !== "usage_update") return;
+				hold = false;
+				holding.resolve();
+				await release.promise;
+			},
+		});
+		const { session } = harness;
+		const answer = harness.prompt("go");
+		await withTimeout(holding.promise, WAIT_MS, "The prompt never sent its usage");
+		harness.card("MORE");
+		await more.started();
+		harness.startJob(job.promise);
+		const waitForIdle = session.waitForIdle.bind(session);
+		const idle = spyOn(session, "waitForIdle").mockImplementationOnce(async () => {
+			settling.resolve();
+			await waitForIdle();
+			await paused.promise;
+			// The settling prompt has waited out the run that paused: all this comes before it looks again.
+			job.resolve("JOBDONE");
+			while (!session.yieldQueue.has("async-result")) await Bun.sleep(1);
+			harness.card("NEXT");
+		});
+		cleanups.push(
+			session.subscribe(event => {
+				if (event.type === "agent_pause" && event.awaiting) paused.resolve();
+			}),
+			() => idle.mockRestore(),
+		);
+		release.resolve();
+		await withTimeout(settling.promise, WAIT_MS, "The prompt never waited for the session");
+		more.release();
+		expect((await answer).stopReason).toBe("end_turn");
+		await next.started();
+		await harness.turnStarts(1);
+		expect(harness.reportKinds()).toEqual(["start"]);
+		next.release();
+		await harness.turnEnds(1);
+
+		expect(JSON.stringify(harness.mock.calls[3]?.context.messages)).toContain("JOBDONE");
+		expect(harness.reportKinds()).toEqual(["start", "end"]);
+		expect(harness.reports()[0].params).toMatchObject({ cause: "agent", detail: "card" });
+		expect(harness.text()).toBe("donemorelooking, saw both");
 	});
 
 	it("reports a job's run that still streams when the prompt that paused for the job closes as an agent turn", async () => {
@@ -738,6 +848,24 @@ describe("ACP turns the agent starts", () => {
 			data: { provider: "anthropic", model: "claude-sonnet-4-5", httpStatus: 503 },
 		});
 	});
+
+	it("puts the stop of a turn that no model may serve into its end and into a prompt's answer while a background job runs", async () => {
+		// The running job turns the stopped run's end into a pause. Reported as a plain end, the client would wait
+		// for the job, and never learn that no model read the message.
+		const job = Promise.withResolvers<string>();
+		const harness = await openSession({ omp: AGENT_TURNS });
+		harness.startJob(job.promise);
+		const route = "anthropic/claude-sonnet-4-5";
+		const retryAtMs = Date.now() + 60 * 60_000;
+		harness.session.modelRegistry.suppressSelector(route, retryAtMs, { cause: "usage limit" });
+		const stop = { code: -32603, data: { code: "model_cooldown", retryable: true, route, retryAtMs } };
+
+		harness.card("CARD");
+		await harness.turnEnds(1);
+		expect(harness.reports()[1].params).toMatchObject({ stopReason: "end_turn", moreWorkOwed: true, error: stop });
+		await expect(harness.prompt("go")).rejects.toMatchObject(stop);
+		expect(harness.mock.calls).toHaveLength(0);
+	});
 });
 
 describe("ACP agent turns that end early", () => {
@@ -806,6 +934,49 @@ describe("ACP agent turns that end early", () => {
 		);
 		expect(harness.sent.indexOf(start)).toBeLessThan(steered);
 		expect(steered).toBeLessThan(harness.sent.indexOf(end));
+	});
+
+	it("reports a run that starts while a cancelled prompt still waits for its last update to be delivered", async () => {
+		// The cancelled prompt keeps the turn's place until then. Dropped, the run would answer unseen.
+		const first = heldResponse("never sent");
+		const second = heldResponse("second answer");
+		const holding = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let hold = true;
+		const harness = await openSession({
+			omp: AGENT_TURNS,
+			responses: [
+				{ content: ["first words", { type: "toolCall", name: "missing", arguments: {} }] },
+				first.handler,
+				second.handler,
+			],
+			gate: async entry => {
+				if (!hold || entry.update?.sessionUpdate !== "agent_message_chunk") return;
+				hold = false;
+				holding.resolve();
+				await release.promise;
+			},
+		});
+		harness.agent.setCancelCleanupTimeoutForTesting(WAIT_MS * 2);
+		const answer = harness.prompt("go");
+		await withTimeout(holding.promise, WAIT_MS, "The prompt never sent its first update");
+		await first.started();
+		await harness.agent.cancel({ sessionId: harness.sessionId });
+		first.release();
+		harness.card("CARD");
+		await second.started();
+		// The run belongs to no turn the client knows yet.
+		expect(harness.reports()).toEqual([]);
+		release.resolve();
+		expect((await answer).stopReason).toBe("cancelled");
+		second.release();
+		await harness.turnEnds(1);
+
+		expect(harness.reportKinds()).toEqual(["start", "end"]);
+		const [start, end] = harness.reports();
+		expect(start.params).toMatchObject({ cause: "agent", detail: "card" });
+		expect(end.params).toMatchObject({ turnId: start.params.turnId, stopReason: "end_turn" });
+		expect(harness.text()).toBe("first wordssecond answer");
 	});
 
 	it("ends an agent turn whose session a plugin replaced", async () => {

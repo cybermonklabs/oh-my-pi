@@ -559,7 +559,7 @@ interface AgentHarness {
 	abortController: AbortController;
 	sessions: FakeAgentSession[];
 	setToolUIContextSpies: SetToolUIContextSpy[];
-	sessionFactoryOptions: Array<{ interactivePrompts?: boolean } | undefined>;
+	sessionFactoryOptions: Array<{ interactivePrompts?: boolean; agentTurns?: boolean } | undefined>;
 	cwdA: string;
 	cwdB: string;
 	findSession(sessionId: string): FakeAgentSession | undefined;
@@ -3852,7 +3852,7 @@ describe("ACP agent", () => {
 		async ({ clientCapabilities, interactivePrompts }) => {
 			const { harness, sessionId } = await openSession({ clientCapabilities });
 			await promptText(harness, sessionId, "ping");
-			expect(harness.sessionFactoryOptions).toEqual([{ interactivePrompts }]);
+			expect(harness.sessionFactoryOptions).toEqual([{ interactivePrompts, agentTurns: false }]);
 			const [spy] = harness.setToolUIContextSpies;
 			if (interactivePrompts) {
 				expect(spy).toHaveBeenCalledTimes(1);

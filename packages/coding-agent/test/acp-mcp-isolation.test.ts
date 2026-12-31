@@ -55,6 +55,13 @@ it("ignores host MCP even when base options opt in (#1234)", async () => {
 	expect(createSession.mock.calls[0]?.[0].enableMCP).toBe(false);
 });
 
+it.each([true, false, undefined])("tells the session whether its client takes agent turns (%s)", async agentTurns => {
+	using dir = TempDir.createSync("pi-acp-agent-turns-");
+	const createSession = recordCreation();
+	await factory(dir, { createSession })(dir.path(), { agentTurns });
+	expect(createSession.mock.calls[0]?.[0].hostTakesAgentTurns).toBe(agentTurns === true);
+});
+
 it("rejects missing tools and disposes the completed session", async () => {
 	using dir = TempDir.createSync("pi-acp-tool-allowlist-");
 	const dispose = mock(async () => {});

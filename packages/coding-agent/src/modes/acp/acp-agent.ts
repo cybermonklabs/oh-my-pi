@@ -576,7 +576,7 @@ type AcpSessionHandle = {
 
 type CreateAcpSession = (
 	cwd: string,
-	options?: { interactivePrompts?: boolean },
+	options?: { interactivePrompts?: boolean; agentTurns?: boolean },
 ) => Promise<AgentSession | AcpSessionHandle>;
 
 function normalizeCreatedAcpSession(created: AgentSession | AcpSessionHandle): {
@@ -2360,6 +2360,7 @@ export class AcpAgent implements Agent {
 		const { session, setToolUIContext } = normalizeCreatedAcpSession(
 			await this.#openSession(path.resolve(cwd), {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
+				agentTurns: this.#agentTurns,
 			}),
 		);
 		try {
@@ -2426,6 +2427,7 @@ export class AcpAgent implements Agent {
 		const { session, setToolUIContext } = normalizeCreatedAcpSession(
 			await this.#openSession(path.resolve(params.cwd), {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
+				agentTurns: this.#agentTurns,
 			}),
 		);
 		try {
@@ -2454,6 +2456,7 @@ export class AcpAgent implements Agent {
 		const { session, setToolUIContext } = normalizeCreatedAcpSession(
 			await this.#openSession(path.resolve(cwd), {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
+				agentTurns: this.#agentTurns,
 			}),
 		);
 		try {
