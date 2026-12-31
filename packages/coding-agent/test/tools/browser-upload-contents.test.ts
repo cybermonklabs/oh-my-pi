@@ -240,6 +240,27 @@ async function stagingFolders(): Promise<Set<string>> {
 	return new Set((await fs.readdir(os.tmpdir())).filter(name => name.startsWith("omp-uploads-")));
 }
 
+/**
+ * Runs `fn` with a temp directory of its own, which `fn` reads as `os.tmpdir()`: POSIX reads TMPDIR, Windows TEMP or
+ * TMP, so all three point at it. If `os.tmpdir()` still names another directory, `fn` does not run.
+ */
+async function withOwnTempDir(prefix: string, fn: () => Promise<void>): Promise<void> {
+	const names = ["TMPDIR", "TEMP", "TMP"] as const;
+	const saved = names.map(name => [name, process.env[name]] as const);
+	const tmp = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+	for (const name of names) process.env[name] = tmp;
+	try {
+		expect(path.resolve(os.tmpdir())).toBe(path.resolve(tmp));
+		await fn();
+	} finally {
+		for (const [name, value] of saved) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+		await fs.rm(tmp, { recursive: true, force: true });
+	}
+}
+
 describe.skipIf(!CHROMIUM_AVAILABLE)("browser uploadFile into a browser omp did not launch", () => {
 	describe.each(["paths", "contents"] as const)("on the %s route", route => {
 		test("hands over each file as the user's own pick would, readable after the original is gone", async () => {
@@ -418,8 +439,13 @@ return "done";`,
 		} finally {
 			await tab.close();
 		}
-		// omp closed the page it launched, the last reader of the copies.
-		expect([...(await stagingFolders())].filter(folder => !before.has(folder))).toEqual([]);
+		// omp closed the page it launched, the last reader of the copies. Only this process's folders count:
+		// every staging folder it makes carries its pid, and other processes share the temp directory.
+		expect(
+			[...(await stagingFolders())].filter(
+				folder => !before.has(folder) && folder.startsWith(`omp-uploads-${process.pid}-`),
+			),
+		).toEqual([]);
 	}, 60_000);
 });
 
@@ -433,19 +459,18 @@ test("sweeps a staging folder a day after its last upload unless an open tab or 
 		orphaned: [`omp-uploads-99999999-sweep-orphaned`, dayAgo],
 		otherOmp: [`omp-uploads-${process.ppid}-sweep-other`, dayAgo],
 	} as const;
-	for (const [name, modified] of Object.values(folders)) {
-		const folder = path.join(os.tmpdir(), name);
-		await fs.mkdir(folder, { recursive: true });
-		await fs.utimes(folder, modified, modified);
-	}
-	try {
+	// The sweep reads the whole temp directory, and the orphaned name is the same in every copy of this case:
+	// the temp directory is this case's own, so no other process's folders enter it or leave it.
+	await withOwnTempDir("omp-upload-sweep-tmp-", async () => {
+		for (const [name, modified] of Object.values(folders)) {
+			const folder = path.join(os.tmpdir(), name);
+			await fs.mkdir(folder, { recursive: true });
+			await fs.utimes(folder, modified, modified);
+		}
 		await sweepUploadStaging(new Set([path.join(os.tmpdir(), folders.open[0])]), now);
 		const left = await stagingFolders();
 		expect(Object.values(folders).map(([name]) => left.has(name))).toEqual([true, false, false, true]);
-	} finally {
-		for (const [name] of Object.values(folders))
-			await fs.rm(path.join(os.tmpdir(), name), { recursive: true, force: true });
-	}
+	});
 });
 
 test("reports the type a browser's own pick would for the contents route", async () => {
@@ -546,9 +571,11 @@ test("stages a symlinked file's contents, once while the file is unchanged", asy
 test("marks the staging folder used when an upload reuses a copy, so the sweep keeps it", async () => {
 	const file = path.join(tempDir, "reused.txt");
 	await Bun.write(file, "reused");
-	const directory = path.join(os.tmpdir(), `omp-uploads-${process.pid}-reuse-${crypto.randomUUID().slice(0, 8)}`);
-	const staging = new UploadStaging(directory);
-	try {
+	// The sweep reads the whole temp directory and deletes the stale folders of processes that are gone: the temp
+	// directory is this case's own, so the sweep neither reads nor deletes another process's folders.
+	await withOwnTempDir("omp-upload-reuse-tmp-", async () => {
+		const directory = path.join(os.tmpdir(), `omp-uploads-${process.pid}-reuse`);
+		const staging = new UploadStaging(directory);
 		await staging.stage([await openUploadSource(file)]);
 		const dayAgo = new Date(Date.now() - 25 * 60 * 60 * 1000);
 		await fs.utimes(directory, dayAgo, dayAgo);
@@ -556,9 +583,7 @@ test("marks the staging folder used when an upload reuses a copy, so the sweep k
 		// The tab was released after that upload; its page may still read the copy.
 		await sweepUploadStaging(new Set());
 		expect((await stagingFolders()).has(path.basename(directory))).toBe(true);
-	} finally {
-		await fs.rm(directory, { recursive: true, force: true });
-	}
+	});
 });
 
 test("stages a folder holding a link back to itself, leaving the loop out", async () => {

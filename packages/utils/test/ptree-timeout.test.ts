@@ -40,10 +40,10 @@ async function runningAfter(pid: number, ms: number): Promise<boolean> {
 	return status === ProcessStatus.Running;
 }
 
-async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
+async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-utils-ptree-timeout-"));
 	try {
-		await fn(dir);
+		return await fn(dir);
 	} finally {
 		await fs.rm(dir, { recursive: true, force: true });
 	}
@@ -61,21 +61,27 @@ async function cleaningOrphan(fn: (report: (pid: number | undefined) => void) =>
 	}
 }
 
-/** Runs the subreaper supervisor script (optionally under a prefix such as `unshare`) and returns its result. */
+/**
+ * Runs the subreaper supervisor script (optionally under a prefix such as `unshare`) and returns its result.
+ * `bun -e` loads `bunfig.toml` (and its preloads) and `.env` from its cwd, so the cwd is a directory of the
+ * call's own: in the shared /tmp, another process's files there would run in the child.
+ */
 async function runSupervisor(prefix: string[], script: string, command: string[]) {
-	const child = Bun.spawn([...prefix, process.execPath, "-e", script], {
-		cwd: "/tmp",
-		env: { ...Bun.env, BUN_BE_BUN: "1", OMP_PTREE_SUBREAPER_COMMAND: JSON.stringify(command) },
-		stdin: "ignore",
-		stdout: "pipe",
-		stderr: "pipe",
+	return withTempDir(async cwd => {
+		const child = Bun.spawn([...prefix, process.execPath, "-e", script], {
+			cwd,
+			env: { ...Bun.env, BUN_BE_BUN: "1", OMP_PTREE_SUBREAPER_COMMAND: JSON.stringify(command) },
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [exitCode, stdout, stderr] = await Promise.all([
+			child.exited,
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+		]);
+		return { exitCode, stdout, stderr };
 	});
-	const [exitCode, stdout, stderr] = await Promise.all([
-		child.exited,
-		new Response(child.stdout).text(),
-		new Response(child.stderr).text(),
-	]);
-	return { exitCode, stdout, stderr };
 }
 
 describe("ptree timeout", () => {

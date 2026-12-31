@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -9,10 +9,17 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { enforcePlanModeWrite, resolvePlanPath } from "@oh-my-pi/pi-coding-agent/tools/plan-mode-guard";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { removeWithRetries, TempDir } from "@oh-my-pi/pi-utils";
 
-const ARTIFACTS_DIR = path.join(os.tmpdir(), "agent-artifacts");
-const REPO_ROOT = path.join(os.tmpdir(), "repo");
+// The guard realpaths and lstats these roots and their ancestors, so they are in a directory of this file's
+// own: at a fixed name in the shared temp directory, another process's entry there decides the result.
+const scratch = TempDir.createSync("omp-plan-guard-local-");
+const ARTIFACTS_DIR = scratch.join("agent-artifacts");
+const REPO_ROOT = scratch.join("repo");
+
+afterAll(() => {
+	scratch.removeSync();
+});
 
 interface SessionOverrides {
 	artifactsDir?: string | null;
@@ -64,10 +71,24 @@ describe("resolvePlanPath", () => {
 	});
 
 	it("falls back to os tmp root when artifacts dir is unavailable", async () => {
-		const session = makeSession({ artifactsDir: null, sessionId: "session-42" });
-		expect(await resolvePlanPath(session, "local://memo.txt")).toBe(
-			path.join(os.tmpdir(), "omp-local", "session-42", "memo.txt"),
-		);
+		// The fallback root comes from the temp directory: point it at one of this case's own. POSIX reads TMPDIR,
+		// Windows TEMP or TMP, so all three point at it, and the expected path names it, not the shared temp root.
+		const names = ["TMPDIR", "TEMP", "TMP"] as const;
+		const saved = names.map(name => [name, process.env[name]] as const);
+		using tmp = TempDir.createSync("omp-plan-guard-tmp-");
+		for (const name of names) process.env[name] = tmp.path();
+		try {
+			expect(path.resolve(os.tmpdir())).toBe(path.resolve(tmp.path()));
+			const session = makeSession({ artifactsDir: null, sessionId: "session-42" });
+			expect(await resolvePlanPath(session, "local://memo.txt")).toBe(
+				path.join(tmp.path(), "omp-local", "session-42", "memo.txt"),
+			);
+		} finally {
+			for (const [name, value] of saved) {
+				if (value === undefined) delete process.env[name];
+				else process.env[name] = value;
+			}
+		}
 	});
 });
 

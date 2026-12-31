@@ -5,6 +5,7 @@ import {
 	formatMCPConnectionStatusMessage,
 	isMcpConnectionStatusEvent,
 } from "@oh-my-pi/pi-coding-agent/mcp/startup-events";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 describe("MCP startup status", () => {
 	const format = formatMCPConnectionStatusMessage;
@@ -52,7 +53,10 @@ describe("MCP startup status", () => {
 	});
 
 	it("shortens config sources when the home directory contains spaces", () => {
-		const homeDir = "/tmp/OMP User";
+		// A home with a space in its name, in a directory of the case's own: the child bun keeps its install
+		// cache there.
+		using tempDir = TempDir.createSync("omp-mcp-home-");
+		const homeDir = tempDir.join("OMP User");
 		const moduleUrl = new URL("../src/mcp/startup-events.ts", import.meta.url).href;
 		const script = `
 			import os from "node:os";

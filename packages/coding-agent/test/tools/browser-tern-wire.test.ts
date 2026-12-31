@@ -6,6 +6,7 @@ import {
 	TernFrameReader,
 	TernSocketClient,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/wire";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { type FakeDaemon, frame, jsonPayload, startFakeDaemon } from "./tern-fake-daemon";
 
 let daemon: FakeDaemon | undefined;
@@ -95,7 +96,9 @@ describe("TernSocketClient", () => {
 	});
 
 	it("fails to connect to a missing socket with an unavailable error", async () => {
-		client = new TernSocketClient({ socketPath: "/tmp/omp-tern-missing-daemon.sock" });
+		// A path in a directory of the case's own: no daemon another process started can listen there.
+		using tempDir = TempDir.createSync("omp-tern-missing-");
+		client = new TernSocketClient({ socketPath: tempDir.join("daemon.sock") });
 		const failure = await client.connect().catch((error: unknown) => error);
 		expect(isTernUnavailable(failure)).toBe(true);
 		expect((failure as TernError).kind).toBe("connect");

@@ -12,8 +12,6 @@ import { editDescriptionCompact } from "../src/edit/index";
 const WARMUP = 10;
 const SAMPLES = 41;
 const REQUEST_REPETITIONS = 100;
-const root = path.join(os.tmpdir(), "omp-bench-muse-hashline");
-const target = path.join(root, "fixture.ts");
 const fixture =
 	Array.from(
 		{ length: 1_200 },
@@ -84,6 +82,11 @@ const context: Context = {
 	tools,
 };
 
+// The scratch directory is made after the catalog checks above, and the `finally` at the end removes it. It is the
+// bench's own: at a fixed name in the shared temp directory, that removal would delete another process's files.
+const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-bench-muse-hashline-"));
+const target = path.join(root, "fixture.ts");
+
 const policy: EditPolicy = {
 	cwd: root,
 	mode: "hashline",
@@ -134,8 +137,6 @@ async function applyHashlineEdit(): Promise<void> {
 	if (!edited.includes(`${replacement}\n`)) throw new Error("hashline edit did not apply the expected replacement");
 }
 
-await fs.rm(root, { recursive: true, force: true });
-await fs.mkdir(root, { recursive: true });
 try {
 	for (let index = 0; index < WARMUP; index++) {
 		buildRequest();
