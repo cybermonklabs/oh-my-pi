@@ -4995,7 +4995,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Every model a run of this session may be served by: remote compaction runs only when each reads it.
 			routeReaders: () => {
 				const requested = this.requestedModel ?? this.model;
-				return requested ? this.#recovery.routeCandidates(requested).map(candidate => candidate.model) : [];
+				return requested ? this.#recovery.routeReaders(requested) : [];
 			},
 			heldFallback: pending => this.#recovery.heldFallback(pending),
 			isStreaming: () => this.isStreaming,

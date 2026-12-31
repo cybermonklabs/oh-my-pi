@@ -3409,13 +3409,7 @@ export class TurnRecovery {
 				add({ model: standard, spelling: formatModelStringWithRouting(standard), role: FIREWORKS_FAST_ROLE });
 			}
 		}
-		if (
-			!cfgRetryModelFallback.get(settings) ||
-			this.#host.modelFallbackDisabled?.() ||
-			Object.keys(this.#getRetryFallbackChains()).length === 0
-		) {
-			return candidates;
-		}
+		if (!this.#walksFallbackChains()) return candidates;
 		const usable = (model: Model | undefined): model is Model =>
 			model !== undefined && !disabled.has(model.provider) && registry.hasConfiguredAuth(model);
 		const walked: Array<{ selector: string; model: Model }> = [{ selector: requestedSelector, model: requested }];
@@ -3439,6 +3433,48 @@ export class TurnRecovery {
 			}
 		}
 		return candidates;
+	}
+
+	/** The last {@link routeReaders} list, and the inputs of the walk that built it. */
+	#keptRouteReaders: { key: string; catalog: readonly Model[]; models: readonly Model[] } | undefined;
+
+	/**
+	 * The models of {@link routeCandidates} for `requested`, kept between calls: compaction asks on every read of its
+	 * settings. The list is built again when an input of the walk changes: the requested model or its thinking level,
+	 * the settings (fallback chains, `retry.modelFallback`, offline mode, disabled providers), the catalog, the stored
+	 * logins, a spent quota, the pinned role, a disabled fallback, or the role the session's model was chosen as. The
+	 * session's dispatch policy ({@link TurnRecoveryHost.assertDispatchModel}) is asked only when the list is built.
+	 */
+	routeReaders(requested: Model): readonly Model[] {
+		// With no chain to walk and no Fireworks Standard model to add, the requested model is the only route.
+		const fireworksFast = requested.provider === "fireworks" && isFireworksFastModelId(requested.id);
+		if (!fireworksFast && !this.#walksFallbackChains()) return [requested];
+		const { settings, modelRegistry: registry } = this.#host;
+		const catalog = registry.getAll("all");
+		const key = JSON.stringify([
+			formatModelStringWithRouting(requested),
+			this.#host.requestedThinkingLevel() ?? null,
+			settings.revision,
+			registry.authStorage.credentials.generation,
+			this.#spentQuotaProvider !== undefined,
+			this.#pinnedRole ?? null,
+			this.#host.modelFallbackDisabled?.() === true,
+			this.#ownRole() ?? null,
+		]);
+		const kept = this.#keptRouteReaders;
+		if (kept?.key === key && kept.catalog === catalog) return kept.models;
+		const models = this.routeCandidates(requested).map(candidate => candidate.model);
+		this.#keptRouteReaders = { key, catalog, models };
+		return models;
+	}
+
+	/** Whether {@link routeCandidates} walks the fallback chains: `retry.modelFallback` on, fallback not disabled, a chain set. */
+	#walksFallbackChains(): boolean {
+		return (
+			cfgRetryModelFallback.get(this.#host.settings) &&
+			!this.#host.modelFallbackDisabled?.() &&
+			Object.keys(this.#getRetryFallbackChains()).length > 0
+		);
 	}
 
 	/** Whether the session's dispatch policy ({@link TurnRecoveryHost.assertDispatchModel}) lets a request go to `model`. */
