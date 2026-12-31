@@ -11728,8 +11728,8 @@ mod tests {
 			}
 			let (mut host, _capture) = crate::host::Host::for_test("sed", "", dir.path());
 			host.cancel_for_test();
-			let argv = ["sed"].iter().chain(args).chain(&names);
-			let parsed = <Sed as clap::Parser>::try_parse_from(argv).unwrap();
+			let argv = ["sed"].iter().chain(args).chain(&names).map(OsString::from);
+			let parsed = <Sed as clap::Parser>::try_parse_from(normalize_args(argv.collect())).unwrap();
 			crate::host::run_caught::<Sed>(parsed, &mut host);
 			for name in names {
 				let kept = std::fs::read_to_string(dir.path().join(name)).unwrap();
