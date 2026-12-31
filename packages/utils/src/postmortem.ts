@@ -127,19 +127,22 @@ function nativeHardExit(fn: HardExitFn | undefined): HardExitFn | undefined {
  *
  * Buffered log records are written first: `reallyExit` skips the `exit` event
  * the logger otherwise flushes on, which would drop the last batch on every
- * signal and fatal exit.
+ * signal and fatal exit. That flush is the process's last
+ * ({@link logger.flushForExit}), so the native addon's queued records are
+ * written with it and later ones go to stderr; when it says output was lost
+ * (stderr did not take the lines), a `code` of 0 exits 1.
  */
 export function exitProcess(code: number, options?: { emitExitEvent: boolean }): never {
-	logger.flush();
+	const exitCode = logger.flushForExit() && code === 0 ? 1 : code;
 	const reallyExit = nativeHardExit(typeof process.reallyExit === "function" ? process.reallyExit : undefined);
 	const exit = nativeHardExit(process.exit as HardExitFn);
 	if (reallyExit) process.reallyExit = reallyExit as typeof process.reallyExit;
 	if (exit) process.exit = exit as typeof process.exit;
 	try {
-		(options?.emitExitEvent ? exit : reallyExit)?.call(process, code);
+		(options?.emitExitEvent ? exit : reallyExit)?.call(process, exitCode);
 	} catch {}
 	try {
-		(options?.emitExitEvent ? reallyExit : exit)?.call(process, code);
+		(options?.emitExitEvent ? reallyExit : exit)?.call(process, exitCode);
 	} catch {}
 	try {
 		process.kill(process.pid, "SIGKILL");

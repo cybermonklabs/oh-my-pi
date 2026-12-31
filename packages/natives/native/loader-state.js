@@ -1061,6 +1061,34 @@ function configureGrammarDir(bindings, nativesDir) {
 	if (typeof setGrammarDir === "function") setGrammarDir(path.join(nativesDir, "grammars"));
 }
 
+/** Whether {@link installNativeLogExitFallback} registered its listener in this thread. */
+let nativeLogExitFallbackInstalled = false;
+
+/**
+ * On `exit`, have the addon write the native log records still queued to
+ * stderr when no logger took them. The addon queues every Rust `log` and
+ * `tracing` record for a logger to take (pi-utils' `native-log.ts`); a process,
+ * or a worker thread, that loads the addon without one would lose them. With
+ * a logger registered the addon does nothing here: the logger's own exit flush
+ * takes the queue. On the main thread the addon then gives stderr its bounded
+ * time and says which lines stderr never took whole: output was lost, so an
+ * exit that would report success exits 1 instead. Latched, because the lazy
+ * entrypoints call `loadNative()` on every use. Older addons predating the
+ * export have no queue.
+ */
+function installNativeLogExitFallback(bindings) {
+	const atExit = bindings.__ompNativeLogAtExit;
+	if (nativeLogExitFallbackInstalled || typeof atExit !== "function") return;
+	nativeLogExitFallbackInstalled = true;
+	process.on("exit", () => {
+		try {
+			const lost = atExit(workerThreads.isMainThread);
+			if (workerThreads.isMainThread && lost?.lines > 0 && !process.exitCode) process.exitCode = 1;
+		} catch {
+			// The addon writes to stderr itself; nothing is left to report to.
+		}
+	});
+}
 
 /**
  * Paths a compiled binary loads its addon from, in order: this build's
@@ -1309,6 +1337,7 @@ export function loadNative() {
 		validateLoadedBindings(ctx, bindings, candidate);
 		installNativeTokioRuntime(bindings);
 		configureGrammarDir(bindings, ctx.nativesDir);
+		installNativeLogExitFallback(bindings);
 		if (loadedAddon?.path !== candidate) loadedAddon = describeLoadedAddon(bindings, candidate, ctx);
 		reportStaleWorkspaceAddon(ctx, loadedAddon);
 		// Only the launched binary prunes: after a rebuild, a worker of a
