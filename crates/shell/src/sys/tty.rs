@@ -330,6 +330,16 @@ mod unix {
 		unsafe { libc::isatty(fd) == 1 }
 	}
 
+	/// The bytes terminal `fd` holds unread (`FIONREAD`): what a test typed
+	/// and the line editor has not read yet.
+	#[cfg(test)]
+	pub fn queued(fd: RawFd) -> io::Result<usize> {
+		let mut n: libc::c_int = 0;
+		// SAFETY: FIONREAD writes one `c_int` into the valid pointer.
+		check(unsafe { libc::ioctl(fd, libc::FIONREAD, &raw mut n) })?;
+		Ok(usize::try_from(n).unwrap_or(0))
+	}
+
 	/// The window size of terminal `fd` (`TIOCGWINSZ`).
 	pub fn window_size(fd: RawFd) -> io::Result<TtyInfo> {
 		let mut ws = libc::winsize { ws_row: 0, ws_col: 0, ws_xpixel: 0, ws_ypixel: 0 };
