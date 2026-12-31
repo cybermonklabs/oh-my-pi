@@ -40,6 +40,7 @@
 - A Responses or Codex turn that `max_output_tokens` ended runs no tool call when an item of one ended `incomplete`, or when a function call's `arguments.done` was blank and no whole arguments had streamed: it ends at `length`. Before, a call with half its input, or with none, ran.
 - Such a turn also runs no call that only the response's final `output` lists `incomplete` or `in_progress`, or whose item states no status after a blank `arguments.done`. The auth gateway's `/v1/responses` route sends a cut call with the status `incomplete`, and at `length` every call when none is known as the cut one. Before, it sent each as `completed`, and a second omp behind the gateway ran it.
 - Such a turn also runs no call when its ids do not tell which call an event or item belongs to: two calls share an id or an output index, an event or item names the keys of two calls, or an event names none while the turn has two or more calls. Before, a call could run with another call's arguments.
+- A Codex tool call no longer runs with the arguments of an item that names another call and has no output index: the item reaches no call, and the turn ends at `length`.
 
 ### Changed
 

@@ -968,6 +968,28 @@ describe("openai-codex streaming", () => {
 			expect(result.stopReason).toBe("length");
 		});
 
+		it("binds an item whose ids name no call, without an output index, to no call", async () => {
+			const item = functionCall({ id: "fc_a", call_id: "call_a", name: "read_file" });
+			const { result } = await runCodexSseEvents([
+				itemAdded(item),
+				argsDelta("fc_a", a),
+				itemDone(functionCall({ id: "fc_stranger", call_id: "call_stranger", name: "read_file", arguments: b })),
+				completed(),
+			]);
+			expect(calls(result)).toEqual([{ id: "call_a", arguments: { path: "a.txt" } }]);
+			expect(result.stopReason).toBe("length");
+		});
+
+		it("control: an item whose ids name no call binds without an output index to a call that owns no id", async () => {
+			const { result } = await runCodexSseEvents([
+				itemAdded(functionCall({ call_id: "", name: "read_file" })),
+				itemDone(functionCall({ id: "fc_late", call_id: "call_late", name: "read_file", arguments: a })),
+				completed(),
+			]);
+			expect(calls(result).map(call => call.arguments)).toEqual([{ path: "a.txt" }]);
+			expect(result.stopReason).toBe("toolUse");
+		});
+
 		it("control: an item whose ids name no call binds by output index to a call that owns no id", async () => {
 			const { result } = await runCodexSseEvents([
 				itemAdded(functionCall({ call_id: "", name: "read_file" }), 0),
