@@ -237,8 +237,11 @@ describe("transcriptsToRead", () => {
 			expect(restorable).toContain("torn-padded-200000");
 			expect(restorable).toContain("branch-switch-200000");
 			expect(restorable).not.toContain("finished-200000");
+			// Restore judges a subagent that may go on by every subagent above it, finished ones too.
 			expect(toRead.has("grand")).toBe(true);
-			for (const key of ["finished-200000", "reset-last-200000", "patch-after-exit-200000", "done", "done/Other"]) {
+			expect(toRead.has("done")).toBe(true);
+			expect(toRead.has("done/Mid")).toBe(true);
+			for (const key of ["finished-200000", "reset-last-200000", "patch-after-exit-200000", "done/Other"]) {
 				expect(toRead.has(key), key).toBe(false);
 			}
 			// A planted whole load is seen.

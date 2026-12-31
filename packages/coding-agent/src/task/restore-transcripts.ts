@@ -107,7 +107,10 @@ async function finishedTail(file: string, storage: SessionStorage, windowBytes =
  * whether it goes on. A killed transcript never goes on: only one whose header the bounded prefix cannot validate is
  * read whole, so that the whole load reports it. Reads no transcript whole, and holds one tail at a time.
  */
-export async function transcriptsToRead(files: readonly SubSessionFile[], storage: SessionStorage): Promise<Set<string>> {
+export async function transcriptsToRead(
+	files: readonly SubSessionFile[],
+	storage: SessionStorage,
+): Promise<Set<string>> {
 	const byKey = new Map(files.map(file => [file.key, file]));
 	const toRead = new Set<string>();
 	for (const file of files) {
