@@ -18,7 +18,7 @@ import {
 	telemetrySessionId,
 } from "@oh-my-pi/pi-agent-core";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
-import type { Api, AssistantMessageEvent, Model, ServiceTierByFamily, ToolCall, Usage } from "@oh-my-pi/pi-ai";
+import type { Api, AssistantMessageEvent, Model, ServiceTierByFamily, ToolCall, TSchema, Usage } from "@oh-my-pi/pi-ai";
 import { SERVICE_TIER_FAMILIES } from "@oh-my-pi/pi-ai/types";
 import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isShellTrace, type ShellTrace, type TspTapeCommand } from "@oh-my-pi/pi-wire";
@@ -46,6 +46,7 @@ import { formatModelSelectorValue } from "../config/model-selector";
 import { previewLine, shortenToolArgumentPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { diffStats, type EditMode, getEditInputPaths } from "../tools/details/edit";
+import type { MCPToolDetails } from "../tools/details/mcp";
 import { sameCommands, traceCommands } from "../tools/shell-commands";
 import {
 	formatModelStringWithRouting,
@@ -1256,8 +1257,12 @@ function getUsageTokens(usage: unknown): number {
  * including timeout=0; a second Task deadline would silently cap longer calls.
  * The proxy only races caller cancellation around source execution.
  */
-export function createMCPProxyTools(mcpManager: MCPManagerApi, scope: MCPToolScope): CustomTool[] {
-	return mcpManager.getTools(scope).map(tool => {
+export function createMCPProxyTools(
+	mcpManager: MCPManagerApi,
+	scope: MCPToolScope,
+	tools: readonly CustomTool<TSchema, MCPToolDetails>[] = mcpManager.getTools(scope),
+): CustomTool[] {
+	return tools.map(tool => {
 		const serverName = tool.mcpServerName ?? "";
 		const mcpToolName = tool.mcpToolName ?? "";
 		return {
@@ -1274,9 +1279,15 @@ export function createMCPProxyTools(mcpManager: MCPManagerApi, scope: MCPToolSco
 				}
 				// Re-resolve by raw MCP metadata so a reconnect that replaced the
 				// source instance is picked up; the display name alone is not enough.
-				const source = mcpManager
-					.getTools(scope)
-					.find(t => t.mcpServerName === serverName && t.mcpToolName === mcpToolName);
+				// Inside a turn: on a subagent worker neither this read nor the
+				// tracking below holds the thread while main's event loop is busy,
+				// so the caller may abort while either is out: checked after each.
+				const source = (await mcpManager.getToolsAsync(scope)).find(
+					t => t.mcpServerName === serverName && t.mcpToolName === mcpToolName,
+				);
+				if (signal?.aborted) {
+					throw new ToolAbortError();
+				}
 				if (!source?.execute) {
 					return {
 						content: [{ type: "text" as const, text: `MCP error: tool ${mcpToolName} no longer available` }],
@@ -1289,8 +1300,11 @@ export function createMCPProxyTools(mcpManager: MCPManagerApi, scope: MCPToolSco
 				// The proxy's caller still sees the original provider ID; MCP tools use
 				// this internal value only to find their observer's scope.
 				const invocationId = `${toolCallId}:${crypto.randomUUID()}`;
-				const release = mcpManager.trackToolCall(scope, invocationId);
+				const release = await mcpManager.trackToolCallAsync(scope, invocationId);
 				try {
+					if (signal?.aborted) {
+						throw new ToolAbortError();
+					}
 					return await untilAborted(signal, source.execute(invocationId, params, onUpdate, ctx, signal));
 				} catch (error) {
 					if (error instanceof ToolAbortError) {
@@ -1406,10 +1420,13 @@ export function followMCPTools(
 	let session: MCPToolFollowerSession | undefined;
 	let pending = false;
 	let scheduled = false;
-	const refresh = (target: MCPToolFollowerSession): Promise<void> => {
+	// A change can reach the worker during a turn of its session, so the tools are read without holding the thread.
+	const refresh = async (target: MCPToolFollowerSession): Promise<void> => {
 		pending = false;
-		const proxies = createMCPProxyTools(mcpManager, scope);
-		return target.refreshMCPTools(
+		const proxies = createMCPProxyTools(mcpManager, scope, await mcpManager.getToolsAsync(scope));
+		// Disposed (or replaced by its revive) while main answered: the view is closed, so nothing to refresh.
+		if (session !== target) return;
+		await target.refreshMCPTools(
 			reservedNames?.size ? proxies.filter(tool => !reservedNames.has(tool.name)) : proxies,
 		);
 	};

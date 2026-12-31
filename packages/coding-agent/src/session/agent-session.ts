@@ -4514,6 +4514,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			rebuildSystemPrompt: config.rebuildSystemPrompt,
 			modelInstructions: config.modelInstructions,
 			getMcpServerInstructions: config.getMcpServerInstructions,
+			refreshMcpServerInstructions: config.refreshMcpServerInstructions,
 			bindsMcpToEval: config.bindsMcpToEval,
 			mcpNamespaceThreshold: config.mcpNamespaceThreshold,
 			evalBoundToolNames: config.evalBoundToolNames,

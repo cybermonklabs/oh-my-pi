@@ -6,7 +6,7 @@ import type { CustomTool, CustomToolContext } from "../../src/extensibility/cust
 import { bindPreparedExtensions } from "../../src/extensibility/extensions/loader";
 import type { PreparedExtension } from "../../src/extensibility/extensions/types";
 import { type LocalProtocolOptions, resolveLocalRoot } from "../../src/internal-urls/local-protocol";
-import { MCPManager } from "../../src/mcp/manager";
+import { MCPManager, type MCPManagerApi } from "../../src/mcp/manager";
 import { AgentSession } from "../../src/session/agent-session";
 import { SessionManager } from "../../src/session/session-manager";
 import { createMCPProxyTools, type ExecutorOptions } from "../../src/task/executor";
@@ -53,6 +53,30 @@ export interface IntegrationsProbe {
 	openAgentSession(agentId: string, registry: ModelRegistry): Promise<{ key: string; scope: string }>;
 	/** Subscribe to the remote manager's tool changes; the returned promise settles on the first one. */
 	watchTools(): Promise<{ changed: Promise<void> }>;
+	/**
+	 * Read from this worker's `MCPManager` as a session does inside a turn, timed: the server instructions (read at
+	 * every step) or the connected servers (a blocking call to main). The first call takes the manager; later ones
+	 * reuse it, so they make no other call to main.
+	 */
+	mcpTimedRead(what: "instructions" | "servers"): Promise<{ value: string[]; ms: number }>;
+	/**
+	 * A step boundary's work on the instructions, timed: start a refresh without waiting for it (as `SessionTools`
+	 * does), then read the copy. {@link mcpInstructionsSettled} waits for that refresh.
+	 */
+	mcpInstructionsStep(): Promise<{ value: string[]; ms: number }>;
+	/** Wait for the refresh the last {@link mcpInstructionsStep} started; the copy after it. */
+	mcpInstructionsSettled(): Promise<{ changed: boolean; value: string[] }>;
+	/** Open view `scope` and build its proxy of `toolName` with main free, for {@link mcpPreparedCall}. */
+	mcpPrepareCall(scope: string, toolName: string): Promise<void>;
+	/**
+	 * Call the prepared proxy, as a turn does, and watch this thread meanwhile: `blockingWaits` counts its parks on
+	 * `Atomics.wait`, where every blocking call to main waits for main's reply, and `maxGapMs` is the longest gap
+	 * between ticks of a 5 ms timer (a blocking call holds the thread, and every session on it, while main is busy).
+	 * With `blockingRead` (the control) the window also holds one blocking read of main's connected servers.
+	 */
+	mcpPreparedCall(
+		blockingRead: boolean,
+	): Promise<{ outcome: ToolCallOutcome; maxGapMs: number; blockingWaits: number }>;
 	/** Execute a main-defined custom tool with a worker-side context; optionally abort on its first update. */
 	customCall(
 		tool: CustomTool,
@@ -129,6 +153,16 @@ const agentSessions: AgentSession[] = [];
 
 function buildProbe(): IntegrationsProbe {
 	let unwatch: (() => void) | undefined;
+	let timedManager: MCPManagerApi | undefined;
+	let stepRefresh: Promise<boolean> | undefined;
+	let prepared: CustomTool | undefined;
+	const timed = (): MCPManagerApi => {
+		timedManager ??= MCPManager.instance();
+		if (!timedManager) throw new Error("no MCP manager in worker");
+		return timedManager;
+	};
+	const instructionLines = (manager: MCPManagerApi) =>
+		[...manager.getServerInstructions()].map(([name, text]) => `${name}: ${text}`);
 	return {
 		mcpGlobal: async () => {
 			const manager = MCPManager.instance();
@@ -163,9 +197,9 @@ function buildProbe(): IntegrationsProbe {
 			manager.openToolScope(scope);
 			const tool = createMCPProxyTools(manager, scope).find(candidate => candidate.mcpToolName === toolName);
 			if (!tool) throw new Error(`no proxy for ${toolName}`);
-			const trackToolCall = manager.trackToolCall;
-			manager.trackToolCall = (callScope, callId) => {
-				const release = trackToolCall.call(manager, callScope, callId);
+			const trackToolCallAsync = manager.trackToolCallAsync;
+			manager.trackToolCallAsync = async (callScope, callId) => {
+				const release = await trackToolCallAsync.call(manager, callScope, callId);
 				Atomics.add(barrier, 0, 1);
 				Atomics.notify(barrier, 0);
 				while (true) {
@@ -178,7 +212,7 @@ function buildProbe(): IntegrationsProbe {
 			try {
 				return await runTool(tool, {} as CustomToolContext, {}, undefined, toolCallId);
 			} finally {
-				manager.trackToolCall = trackToolCall;
+				manager.trackToolCallAsync = trackToolCallAsync;
 			}
 		},
 		mcpCallInView: async (scope, server, toolName) => {
@@ -217,6 +251,57 @@ function buildProbe(): IntegrationsProbe {
 			const { promise, resolve } = Promise.withResolvers<void>();
 			unwatch = MCPManager.instance()?.addToolsChangedListener(() => resolve());
 			return { changed: promise };
+		},
+		mcpTimedRead: async what => {
+			const manager = timed();
+			const start = performance.now();
+			const value = what === "instructions" ? instructionLines(manager) : manager.getConnectedServers();
+			return { value, ms: performance.now() - start };
+		},
+		mcpInstructionsStep: async () => {
+			const manager = timed();
+			const start = performance.now();
+			stepRefresh = manager.refreshServerInstructions();
+			const value = instructionLines(manager);
+			return { value, ms: performance.now() - start };
+		},
+		mcpInstructionsSettled: async () => {
+			if (!stepRefresh) throw new Error("no refresh started");
+			const changed = await stepRefresh;
+			return { changed, value: instructionLines(timed()) };
+		},
+		mcpPrepareCall: async (scope, toolName) => {
+			const manager = timed();
+			manager.openToolScope(scope);
+			prepared = createMCPProxyTools(manager, scope).find(candidate => candidate.mcpToolName === toolName);
+			if (!prepared) throw new Error(`no proxy for ${toolName}`);
+		},
+		mcpPreparedCall: async blockingRead => {
+			if (!prepared) throw new Error("no prepared call");
+			let last = performance.now();
+			let maxGapMs = 0;
+			let blockingWaits = 0;
+			const ticker = setInterval(() => {
+				const now = performance.now();
+				maxGapMs = Math.max(maxGapMs, now - last);
+				last = now;
+			}, 5);
+			const wait = Atomics.wait;
+			Atomics.wait = new Proxy(wait, {
+				apply(target, thisArg, args) {
+					blockingWaits++;
+					return Reflect.apply(target, thisArg, args);
+				},
+			});
+			try {
+				if (blockingRead) timed().getConnectedServers();
+				const outcome = await runTool(prepared, {} as CustomToolContext, {}, undefined);
+				maxGapMs = Math.max(maxGapMs, performance.now() - last);
+				return { outcome, maxGapMs, blockingWaits };
+			} finally {
+				Atomics.wait = wait;
+				clearInterval(ticker);
+			}
 		},
 		customCall: async (tool, registry, args, abortOnUpdate) => {
 			let abortsSeen = 0;
