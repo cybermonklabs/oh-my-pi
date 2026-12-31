@@ -317,7 +317,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tabs Chrome detaches omp from", () =
 		chromium = await puppeteer.launch({
 			executablePath,
 			headless: true,
-			args: ["--no-first-run", ...RENDERER_PRIORITY_ARGS],
+			// Chrome cannot start its sandbox on the test workers. The other real-Chromium tests
+			// and omp's own headless launch (buildHeadlessLaunchArgs) also pass --no-sandbox.
+			args: ["--no-sandbox", "--no-first-run", ...RENDERER_PRIORITY_ARGS],
 		});
 		site = Bun.serve({
 			hostname: "127.0.0.1",
