@@ -46,6 +46,8 @@ interface Receipt {
 	readonly to: string;
 	readonly outcome: "delivered" | "woken" | "revived" | "queued" | "failed" | (string & {});
 	readonly error?: string;
+	/** Set on a broadcast leg whose recipient stopped running before it arrived: not sent, and not a failure. */
+	readonly stopReason?: string;
 }
 
 export interface WriteDetails {
@@ -166,18 +168,25 @@ const RECEIPT_TONE: Record<string, TspTone> = {
 	revived: "warning",
 };
 
+/** A receipt's badge: a broadcast leg whose recipient stopped running reads "not sent", not its `failed` outcome. */
+function receiptBadge(receipt: Receipt): { s: TspTone; t: string } {
+	if (receipt.stopReason !== undefined) return { s: "muted", t: "not sent" };
+	return { s: RECEIPT_TONE[receipt.outcome] ?? "success", t: receipt.outcome };
+}
+
 function messageView(target: string, body: string, result: ToolResult<WriteDetails> | undefined): ToolView {
 	const details = result?.details?.message;
 	const recipient = cleanText(details?.toLabel || details?.to || target || "…");
 	const receipts = details?.receipts ?? [];
 	const delivered = receipts.filter(receipt => receipt.outcome !== "failed").length;
-	const failed = receipts.length - delivered;
+	const stopped = receipts.filter(receipt => receipt.stopReason !== undefined).length;
+	const failed = receipts.length - delivered - stopped;
 	const meta: TspSpan[] = [];
 	if (recipient === "all") meta.push({ s: "muted", t: "broadcast" });
-	const tone = (outcome: string): TspTone => RECEIPT_TONE[outcome] ?? "success";
-	if (receipts.length === 1) meta.push({ s: tone(receipts[0]!.outcome), t: receipts[0]!.outcome });
+	if (receipts.length === 1) meta.push(receiptBadge(receipts[0]!));
 	else if (receipts.length > 1) {
 		if (delivered) meta.push({ s: "success", t: `${delivered} delivered` });
+		if (stopped) meta.push({ s: "muted", t: `${stopped} not sent` });
 		if (failed) meta.push({ s: "error", t: `${failed} failed` });
 	}
 	const error = result?.isError === true || (failed > 0 && delivered === 0);
@@ -201,6 +210,15 @@ function messageView(target: string, body: string, result: ToolResult<WriteDetai
 			term,
 		};
 	}
+	// A broadcast that also left peers out names them on its result's "Not sent to …" lines; with receipts on the card
+	// the result text is not shown, so those lines are.
+	const skipped =
+		recipient === "all" && result !== undefined && receipts.length > 0
+			? resultText(result)
+					.split("\n")
+					.filter(line => line.startsWith("Not sent to "))
+					.join("\n")
+			: "";
 	return {
 		label,
 		tone: error ? "error" : undefined,
@@ -209,19 +227,24 @@ function messageView(target: string, body: string, result: ToolResult<WriteDetai
 			result !== undefined && receipts.length === 0 ? (
 				<NoteText message={resultText(result) || "No live peers to broadcast to."} />
 			) : undefined,
-			receipts.length > 1 || failed > 0 ? (
+			receipts.length > 1 || failed > 0 || stopped > 0 ? (
 				<list role="omp.tool.irc.receipts">
-					{receipts.map(receipt => (
-						<item
-							key={receipt.to}
-							label={[{ s: "toolOutput", t: cleanText(receipt.to) }]}
-							value={[{ s: tone(receipt.outcome), t: receipt.outcome }]}
-							detail={receipt.error ? [{ s: "error", t: cleanText(receipt.error) }] : undefined}
-							tone={tone(receipt.outcome)}
-						/>
-					))}
+					{receipts.map(receipt => {
+						const badge = receiptBadge(receipt);
+						const detailTone = receipt.stopReason !== undefined ? "muted" : "error";
+						return (
+							<item
+								key={receipt.to}
+								label={[{ s: "toolOutput", t: cleanText(receipt.to) }]}
+								value={[badge]}
+								detail={receipt.error ? [{ s: detailTone, t: cleanText(receipt.error) }] : undefined}
+								tone={badge.s}
+							/>
+						);
+					})}
 				</list>
 			) : undefined,
+			skipped ? <NoteText message={skipped} /> : undefined,
 		],
 		term,
 	};
