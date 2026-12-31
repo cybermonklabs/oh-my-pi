@@ -59,6 +59,7 @@ import { endpointTypes, providerEntry } from "./providers";
 import { compareRevision, parseRevision, type Revision } from "./revision";
 import { classifyModel, stripThinkingVariantSuffix } from "./taxonomy";
 import type { ModelIdentity, ResolvedAxes, ResolveTarget } from "./types";
+import { isOpenAIVendorUrl } from "./vendor-base-url";
 
 /** Result of resolving one model spec through the compat engine. */
 export interface ResolvedModelPolicy<TApi extends Api = Api> {
@@ -291,11 +292,7 @@ export function resolveReasoningDisableMode(
 function isOfficialOpenAIEndpoint(provider: string, baseUrl: string): boolean {
 	if (provider !== "openai") return false;
 	if (!baseUrl) return true;
-	try {
-		return new URL(baseUrl).hostname === "api.openai.com";
-	} catch {
-		return false;
-	}
+	return isOpenAIVendorUrl(baseUrl);
 }
 
 /** Endpoint facts shared by a provider's catalog rows; model identity stays row-specific. */

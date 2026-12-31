@@ -15,6 +15,7 @@
 ### Fixed
 
 - A per-call message that repeats the bytes the previous main request sent at the same position goes out as history. Before, a fixed note that a `context` hook adds to every request took one of the two rolling cache breakpoints from the Anthropic request, right after a compaction.
+- Remote compaction of a built-in `openai` model goes to the address in `OPENAI_BASE_URL` when it is set; before, it sent the key and the history to OpenAI.
 - `Agent.replaceMessages` drops the tokenizer's estimates of the messages the new history leaves out (`Tokenizer.forget`), so a compaction's summarized messages no longer keep their counts for the session's life.
 - A handoff on an Anthropic Messages model sends no `tool_choice`, as the turns before it do, so it reads their prompt cache instead of writing the whole conversation to it again. It sends `tool_choice: none` only when the request declares a tool the provider runs itself. A reply that ends on a tool call is asked again once with `tool_choice: none` (not on the conversation's own provider session), and the handoff prompt says that tools are not available.
 - `compact()` ends with a `NativeCompactionError` when OpenAI refuses the history with `cyber_policy`. Before, it sent the same history over the other protocol, to `remoteEndpoint` or to a local summary.

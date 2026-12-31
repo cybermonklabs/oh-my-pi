@@ -9,6 +9,7 @@
 - Added `createIndexesIfUnlocked`, which makes the named indexes a store lacks in one `writeIfUnlocked` transaction, finding each by its name, so a store that holds them all takes no lock
 - Added `writeIfUnlocked`, which runs a write transaction only if it can take the write lock at once and does nothing while another connection holds a lock or when the store cannot be written, for work a later open can do instead, such as making an index that only speeds reads
 - Added `setDefaultProcessName()` so a generic name never overwrites a name set with `setProcessName()` ([#24958](https://github.com/can1357/oh-my-pi/pull/24958) by [@sjawhar](https://github.com/sjawhar)).
+- Added `readPemValue`, which reads an inline or on-disk PEM value for every TLS setting, and `wrapFetchForClientCertificate`, which presents a client certificate on each call; a `NODE_EXTRA_CA_CERTS` path that does not exist now throws `PemPathError` in place of `ExtraCaError`.
 
 ### Fixed
 

@@ -42,7 +42,10 @@ import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings"
 import { resolveDialect } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { logger, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { withOfficialVendorEndpoints } from "./helpers/anthropic-endpoint";
 import { saveEnv } from "./helpers/t-coding-agen-41";
+
+withOfficialVendorEndpoints();
 
 /** With either half of these set, Vertex rows are addressable and the catalog skips its URL check. */
 const VERTEX_ENV = [

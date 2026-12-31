@@ -13,6 +13,7 @@ import {
 	type Model,
 } from "@oh-my-pi/pi-ai";
 import { MediaJobUnsettledError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { defaultRequestFetch } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
 import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
 import { isEnoent, logger, parseImageMetadata, ptree, truncate, untilAborted } from "@oh-my-pi/pi-utils";
@@ -457,7 +458,7 @@ export function generateImageMedia(
 				const started = performance.now();
 				const result = await generateImage(withRegistryHeaders(model, registry), request, {
 					apiKey: registry.resolver(carrier ?? model, sessionId),
-					fetch: pauseHeldFetch(ctx.fetch ?? fetch, model),
+					fetch: pauseHeldFetch(ctx.fetch ?? defaultRequestFetch(carrier ?? model), model),
 					signal: requestSignal,
 					carrier: carrier && withRegistryHeaders(carrier, registry),
 					sessionId,

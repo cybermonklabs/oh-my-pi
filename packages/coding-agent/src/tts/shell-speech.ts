@@ -15,6 +15,7 @@
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import type { FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import { MediaJobUnsettledError, MissingApiKeyError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { defaultRequestFetch } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
 import { isSpeechApi, speechModelSupportsFormat, synthesizeSpeech } from "@oh-my-pi/pi-ai/speech";
 import {
 	type ShellSpeech,
@@ -262,7 +263,7 @@ export class ShellSpeechHost {
 			},
 			{
 				apiKey: registry.resolver(model, sessionId),
-				fetch: pauseHeldFetch(this.#session.fetch ?? fetch, model),
+				fetch: pauseHeldFetch(this.#session.fetch ?? defaultRequestFetch(model), model),
 				signal,
 				sessionId,
 			},

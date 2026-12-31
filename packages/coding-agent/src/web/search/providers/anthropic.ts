@@ -38,6 +38,12 @@ import {
 	resolveAnthropicApiVersion,
 } from "@oh-my-pi/pi-catalog/compat/anthropic";
 import { fallbackCreditTargets } from "@oh-my-pi/pi-catalog/compat/fallback-credit";
+import {
+	isAnthropicVendorRedirect,
+	resolveAnthropicVendorBaseUrl,
+	vendorRequestFetch,
+	withAnthropicVendorTls,
+} from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { parseGitHubCopilotApiKey } from "@oh-my-pi/pi-catalog/wire/github-copilot";
 import { $env } from "@oh-my-pi/pi-utils";
 // The model decides whether to search and answers from its weights when a query
@@ -186,7 +192,9 @@ function resolveSearchEndpoint(
 		};
 	}
 
-	const auth = buildAnthropicAuthConfig(key, model.baseUrl, { isOAuth: model.isOAuth });
+	// Search goes where chat goes: `ANTHROPIC_BASE_URL`, or Foundry's address with its client certificate.
+	const baseUrl = resolveAnthropicVendorBaseUrl(model.provider, model.baseUrl);
+	const auth = buildAnthropicAuthConfig(key, baseUrl, { isOAuth: model.isOAuth });
 	// Only Anthropic's own endpoint runs the fallback chain, and only models with
 	// a refusal classifier have targets to fall back to (Haiku 5.5 has none).
 	const serverSideFallback = isOfficialAnthropicApiUrl(auth.baseUrl) && fallbackCreditTargets(model).length > 0;
@@ -458,6 +466,12 @@ export async function searchAnthropic(params: SearchParams): Promise<SearchRespo
 	const accountId = params.authStorage.oauth.identity(params.model.provider, params.sessionId)?.accountId;
 	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
 	const plan = planQuery(params.query, parsed);
+	const { provider, baseUrl } = params.model;
+	const fetchImpl = withAnthropicVendorTls(
+		vendorRequestFetch(params.fetch, isAnthropicVendorRedirect(provider, baseUrl)),
+		provider,
+		resolveAnthropicVendorBaseUrl(provider, baseUrl),
+	);
 	const response = await withAuth(
 		keyOrResolver,
 		async key => {
@@ -468,7 +482,7 @@ export async function searchAnthropic(params: SearchParams): Promise<SearchRespo
 				configuredHeaders,
 				plan.query,
 				params.sessionId,
-				params.fetch ?? fetch,
+				fetchImpl,
 			);
 			// Mirror the main Messages path: OAuth requests need a Claude-Code-shaped
 			// metadata.user_id (`{session_id, account_uuid?, device_id}`) so the

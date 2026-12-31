@@ -1,5 +1,6 @@
 import { toClinePassWireModelId } from "@oh-my-pi/pi-catalog/cline-pass-model-id";
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
+import { openAIBaseUrlFromEnv } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { toFirepassWireModelId, toFireworksWireModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
 import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -420,7 +421,7 @@ export function resolveOpenAIRequestSetup(
 	if (model.provider === "stencil") applyStencilSpeedHeader(headers, model, options.serviceTier);
 
 	if (options.defaultBaseUrl !== undefined) {
-		baseUrl = baseUrl ?? ($env.OPENAI_BASE_URL?.trim() || options.defaultBaseUrl);
+		baseUrl = baseUrl ?? (openAIBaseUrlFromEnv() || options.defaultBaseUrl);
 	}
 	// Attribute xAI traffic as omp unless a User-Agent is already set.
 	if (model.provider === "xai" || model.provider === "xai-oauth") {

@@ -1,6 +1,7 @@
 import { getBundledModels, isGeneratedProvider } from "../models";
 import type { Model } from "../types";
 import { resolveCatalogPolicy } from "./catalog-policy";
+import { resolveOpenAIVendorBaseUrl } from "./vendor-base-url";
 
 const bundledHosts = new Map<string, string | null>();
 
@@ -25,13 +26,14 @@ function bundledHost(provider: string): string | null {
  * Whether {@link url} is HTTPS to {@link model}'s provider's own endpoint: the
  * host of its bundled base URL or one of its `endpoint-hosts`. A custom model
  * or provider override that keeps a catalog provider id but points `baseUrl`
- * at a gateway, proxy, or local server is not.
+ * at a gateway, proxy, or local server is not. Nor is OpenAI's own address
+ * for an `openai` model while `OPENAI_BASE_URL` sends its requests elsewhere.
  */
 export function isCatalogEndpointUrl(model: Model, url: string | undefined): boolean {
 	if (!url) return false;
 	let parsed: URL;
 	try {
-		parsed = new URL(url);
+		parsed = new URL(resolveOpenAIVendorBaseUrl(model.provider, url));
 	} catch {
 		return false;
 	}

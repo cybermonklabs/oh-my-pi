@@ -35,6 +35,7 @@ import type { OpenAIResponsesOptions } from "@oh-my-pi/pi-ai/providers/openai-re
 import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import { defuseToolMarkup } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
 import { calculateOpenAIUsageAccounting } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
 import { isAnthropicMessagesModel, isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { normalizeSystemPrompts, stripOpenAIResponsesOutputOnlyStatusesForReplay } from "@oh-my-pi/pi-ai/utils";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
@@ -2014,12 +2015,13 @@ function formatRemoteCompactionSummary(inputTokens: number): string {
  */
 export async function compact(
 	preparation: CompactionPreparation,
-	model: Model,
+	requestedModel: Model,
 	apiKey: ApiKey,
 	customInstructions?: string,
 	signal?: AbortSignal,
 	options?: SummaryOptions,
 ): Promise<CompactionResult> {
+	const model = withOpenAIVendorBaseUrl(requestedModel);
 	const {
 		firstKeptEntryId,
 		messagesToSummarize,

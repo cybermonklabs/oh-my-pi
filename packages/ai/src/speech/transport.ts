@@ -1,9 +1,11 @@
+import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { Api, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { STENCIL_PROVIDER } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { USER_AGENT } from "@oh-my-pi/pi-utils";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
 import { mediaReplyFailure, mediaRequestError, mediaRequestHeaders } from "../utils/media-request";
 import { SPEECH_FORMAT_MIME_TYPES, type SpeechFormat, type SpeechOptions, type SpeechResult } from "./types";
 
@@ -69,11 +71,12 @@ export async function postSpeechRequest(
 	/** Audio and reported usage from a 2xx body, for a wire that answers JSON instead of raw audio. */
 	decodeJsonBody?: (text: string, headers: Headers) => { audio: Uint8Array; usage: Usage },
 ): Promise<SpeechResult> {
+	model = withOpenAIVendorBaseUrl(model);
 	const timeoutSignal = AbortSignal.timeout(
 		model.provider === STENCIL_PROVIDER ? STENCIL_SPEECH_TIMEOUT_MS : SPEECH_TIMEOUT_MS,
 	);
 	const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
-	const fetchImpl = options.fetch ?? fetch;
+	const fetchImpl = vendorRequestFetch(options.fetch, isRedirectedOpenAIModel(model));
 	const label = `${model.provider}/${model.id}`;
 	const decoded = await withAuth(
 		options.apiKey,

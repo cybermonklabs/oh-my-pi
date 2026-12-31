@@ -14,6 +14,7 @@
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import type { Api, ApiKeyResolver, Model } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { defaultRequestFetch } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
 import { synthesizeSpeech } from "@oh-my-pi/pi-ai/speech";
 import { logger } from "@oh-my-pi/pi-utils";
 import { pauseHeldFetch } from "../tools/pause-held-fetch";
@@ -90,7 +91,7 @@ export function createCloudSpeechStream(options: CloudSpeechStreamOptions): TtsS
 			{ text, format: "wav" },
 			{
 				apiKey: options.resolveApiKey(model),
-				fetch: pauseHeldFetch(fetch, model),
+				fetch: pauseHeldFetch(defaultRequestFetch(model), model),
 				signal,
 				sessionId: options.sessionId,
 			},

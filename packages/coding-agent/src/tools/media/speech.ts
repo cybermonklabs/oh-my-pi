@@ -8,6 +8,7 @@ import * as path from "node:path";
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { MediaJobUnsettledError, MissingApiKeyError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { defaultRequestFetch } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
 import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import {
 	DEFAULT_XAI_VOICE_ID,
@@ -2543,7 +2544,7 @@ async function speakCloudModel(model: Model, run: SpeakRun): Promise<MediaAction
 		},
 		{
 			apiKey: run.ctx.modelRegistry.resolver(model, sessionId),
-			fetch: pauseHeldFetch(run.ctx.fetch ?? fetch, model),
+			fetch: pauseHeldFetch(run.ctx.fetch ?? defaultRequestFetch(model), model),
 			signal: run.signal,
 			sessionId,
 		},
@@ -2837,7 +2838,7 @@ async function transcribeCloudModel(
 		},
 		{
 			apiKey: ctx.modelRegistry.resolver(model, ctx.sessionManager.getSessionId()),
-			fetch: pauseHeldFetch(ctx.fetch ?? fetch, model),
+			fetch: pauseHeldFetch(ctx.fetch ?? defaultRequestFetch(model), model),
 			signal,
 		},
 	);

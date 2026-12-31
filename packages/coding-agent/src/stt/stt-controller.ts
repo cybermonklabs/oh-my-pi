@@ -1,5 +1,6 @@
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import type { ApiKeyResolver } from "@oh-my-pi/pi-ai";
+import { defaultRequestFetch } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
 import { isTranscriptionApi, transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import { openMicrophone } from "../utils/microphone";
@@ -431,7 +432,7 @@ export class STTController {
 					},
 					{
 						apiKey: registry.resolver(model, this.#getSessionId?.()),
-						fetch: pauseHeldFetch(fetch, model),
+						fetch: pauseHeldFetch(defaultRequestFetch(model), model),
 						signal: abort.signal,
 					},
 				);
