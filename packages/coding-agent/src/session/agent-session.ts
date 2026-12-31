@@ -969,6 +969,14 @@ function bringsPlan(entry: SessionEntry): boolean {
 	if (message.role === "toolResult") return proposeDispatchDetails(message.toolName, message) !== undefined;
 	return message.role === "developer";
 }
+/**
+ * Custom session entry written when an extension that opted in (`replaceSystemPromptPrefix`) replaced the leading
+ * system prompt, with `systemPrompt`, the override. `at` is the timestamp of the newest assistant reply before the
+ * replacement (absent when there was none): a prefix-bound Responses model replays no reasoning from that reply or
+ * earlier ones, also after a resume. A later run that moves the prompt off that override without opting in writes one
+ * with `systemPrompt: null`, keeping `at`.
+ */
+const SYSTEM_PROMPT_REPLACED_ENTRY_TYPE = "system-prompt-replaced";
 const POST_PROMPT_DRAIN_TIMEOUT_MS = 5_000;
 /**
  * How long an idle session collects background deliveries (job results, notices, IRC messages)
@@ -2354,6 +2362,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		| undefined;
 	/** The previous turn's `before_agent_start` system-prompt override, if it had one. */
 	#lastTurnSystemPromptOverride: string[] | undefined;
+	/** False until a run of this transcript commits in this process: {@link #lastTurnSystemPromptOverride} is not known. */
+	#lastTurnSystemPromptOverrideKnown = false;
+	#systemPromptReplacedMemo:
+		| {
+				branch: WeakRef<object>;
+				length: number;
+				replacement: { at: number | undefined; systemPrompt: string[] | undefined } | undefined;
+		  }
+		| undefined;
 	#autolearnCaptureAbortController: AbortController | undefined;
 	#autolearnCaptureTask: Promise<void> | undefined;
 	#isDisposed = false;
@@ -4718,6 +4735,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 		});
 		this.agent.setOnBeforeYield(() => this.#ttsr.settleJudgments());
+		this.agent.setSystemPromptReplacedAt(() => this.#systemPromptReplacement()?.at);
 		this.agent.setOnModelCallSystemPrompt(prompt => {
 			// Captured, not sent: the call may still be transformed, gated or cancelled.
 			this.#tools.noteHeadInFlight();
@@ -10057,6 +10075,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#inFlightFold = undefined;
 		this.#acceptingHead = undefined;
 		this.#lastTurnSystemPromptOverride = undefined;
+		this.#lastTurnSystemPromptOverrideKnown = false;
 		// A compaction of the transcript left behind folds nothing in this one.
 		this.#compactionHeadSeq = Number.NEGATIVE_INFINITY;
 		this.#tools.restartHeads(this.#persistedHeadFor(this.model));
@@ -10202,19 +10221,83 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Compares a turn's `before_agent_start` override with the previous turn's. A model that reads its input
+	 * Compares a turn's `before_agent_start` override with the previous turn's: true when it changed, undefined when the
+	 * previous turn's is not known (the transcript's first run in this process). A model that reads its input
 	 * append-only keeps the prompt it was sent and is told the change (`SessionTools.setTurnSystemPromptOverride`):
 	 * its prefix does not move.
 	 */
-	#noteTurnSystemPromptOverride(override: string[] | undefined): void {
+	#noteTurnSystemPromptOverride(override: string[] | undefined): boolean | undefined {
 		const previous = this.#lastTurnSystemPromptOverride;
+		const known = this.#lastTurnSystemPromptOverrideKnown;
 		this.#lastTurnSystemPromptOverride = override;
-		if (isAppendOnlyModel(this.model)) return;
+		this.#lastTurnSystemPromptOverrideKnown = true;
 		const same =
 			override === undefined
 				? previous === undefined
 				: previous !== undefined && samePromptBlocks(previous, override);
-		if (!same) this.noteExtensionPrefixRewrite("before_agent_start");
+		if (!same && !isAppendOnlyModel(this.model)) this.noteExtensionPrefixRewrite("before_agent_start");
+		return known ? !same : undefined;
+	}
+
+	/**
+	 * Records a committed `before_agent_start` override against the replacements on the branch. An opted-in override
+	 * (`replaceSystemPromptPrefix`) that replaced the leading system prompt means the replies so far were reasoned under
+	 * the old prompt: a prefix-bound Responses model replays none of their reasoning. The replacement is recorded on the
+	 * branch with the override, so a resume, a switch back and a `/tree` move read it. A run that moves the prompt off the
+	 * recorded override without opting in is recorded too, with `systemPrompt: null` and the cutoff kept, so an opted-in
+	 * return to it later reads as a replacement. `changed` is undefined when the previous run's override is not known
+	 * (after a resume or a transcript change): the newest record's override stands for it.
+	 */
+	#noteSystemPromptReplacement(override: string[] | undefined, optedIn: boolean, changed: boolean | undefined): void {
+		const recorded = this.#systemPromptReplacement();
+		const recordedOverride = recorded?.systemPrompt;
+		const sameAsRecorded =
+			override !== undefined && recordedOverride !== undefined && samePromptBlocks(recordedOverride, override);
+		if (!optedIn || override === undefined) {
+			if (recordedOverride === undefined || sameAsRecorded) return;
+			this.sessionManager.appendCustomEntry(SYSTEM_PROMPT_REPLACED_ENTRY_TYPE, {
+				...(recorded?.at === undefined ? {} : { at: recorded.at }),
+				systemPrompt: null,
+			});
+			return;
+		}
+		if (!(changed ?? !sameAsRecorded)) return;
+		let at = recorded?.at;
+		for (const message of this.agent.state.messages) {
+			if (message.role === "assistant" && (at === undefined || message.timestamp > at)) at = message.timestamp;
+		}
+		if (recorded?.at === at && sameAsRecorded) return;
+		this.sessionManager.appendCustomEntry(SYSTEM_PROMPT_REPLACED_ENTRY_TYPE, {
+			...(at === undefined ? {} : { at }),
+			systemPrompt: override,
+		});
+	}
+
+	/**
+	 * The newest record {@link #noteSystemPromptReplacement} wrote on this branch since its last reset. `systemPrompt` is
+	 * undefined when that record says the prompt moved off an opted-in override.
+	 */
+	#systemPromptReplacement(): { at: number | undefined; systemPrompt: string[] | undefined } | undefined {
+		const branch = this.sessionManager.getBranchView();
+		const memo = this.#systemPromptReplacedMemo;
+		if (memo?.branch.deref() === branch && memo.length === branch.length) return memo.replacement;
+		let replacement: { at: number | undefined; systemPrompt: string[] | undefined } | undefined;
+		for (let index = branch.length - 1; index >= 0; index--) {
+			const entry = branch[index]!;
+			if (entry.type === "reset_boundary") break;
+			if (entry.type !== "custom" || entry.customType !== SYSTEM_PROMPT_REPLACED_ENTRY_TYPE) continue;
+			const data = entry.data as { at?: unknown; systemPrompt?: unknown } | undefined;
+			const systemPrompt = data?.systemPrompt;
+			const opted = Array.isArray(systemPrompt) && systemPrompt.every(block => typeof block === "string");
+			if (!opted && systemPrompt !== null) continue;
+			replacement = {
+				at: typeof data?.at === "number" ? data.at : undefined,
+				systemPrompt: opted ? systemPrompt : undefined,
+			};
+			break;
+		}
+		this.#systemPromptReplacedMemo = { branch: new WeakRef(branch), length: branch.length, replacement };
+		return replacement;
 	}
 
 	/** Recheck access after a context rebuild rather than replaying a stale tool or branch hint. */
@@ -15533,7 +15616,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// No await may separate ownership validation from publishing memory and policy.
 					if (!isCurrent() || !overrideIsCurrent()) return undefined;
 					if (basePreparation.commit?.() === false) return undefined;
-					this.#noteTurnSystemPromptOverride(result?.systemPrompt);
+					const overrideChanged = this.#noteTurnSystemPromptOverride(result?.systemPrompt);
+					this.#noteSystemPromptReplacement(
+						result?.systemPrompt,
+						result?.replaceSystemPromptPrefix === true,
+						overrideChanged,
+					);
 					if (result?.systemPrompt !== undefined) {
 						this.#tools.setTurnSystemPromptOverride(result.systemPrompt, basePreparation.systemPrompt);
 					} else {

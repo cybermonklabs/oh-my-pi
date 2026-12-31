@@ -2501,6 +2501,7 @@ async function prepareProviderCall(
 		tools: wire ? [...wire.tools] : normalizeTools(context.tools, toolOptions),
 	};
 	if (wire?.superseded) llmContext.supersededTools = [...wire.superseded];
+	if (context.systemPromptReplacedAt !== undefined) llmContext.systemPromptReplacedAt = context.systemPromptReplacedAt;
 	// Before the transform too, so a request-size clamp in it measures the withdrawn definitions the provider
 	// re-declares; recomputed below against what the transform returns. Standby tools are normalized like
 	// `tools`, so a standby tool's definition matches the one it is sent with once active.

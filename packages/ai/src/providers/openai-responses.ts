@@ -948,13 +948,21 @@ const streamOpenAIResponsesOnce = (
 					}
 				}
 			};
+			// After an extension deliberately replaced the leading prompt of a prefix-bound model, the request goes out on
+			// the chain its build chose: a hook that attaches another response would send that response's reasoning and
+			// policy again under the new prompt.
+			const keepsBuiltChain = model.thinking?.prefixBinding === true && context.systemPromptReplacedAt !== undefined;
 			const applyPayloadReplacement = async (
 				requestParams: OpenAIResponsesSamplingParams,
 				built: { params: OpenAIResponsesSamplingParams; trailingScaffoldingItems: number },
 			) => {
+				const builtPreviousResponseId = requestParams.previous_response_id;
 				const replacementPayload = await options?.onPayload?.(requestParams, model);
 				let payload =
 					replacementPayload !== undefined ? (replacementPayload as OpenAIResponsesSamplingParams) : requestParams;
+				if (keepsBuiltChain && payload.previous_response_id !== builtPreviousResponseId) {
+					throw new Error("A replaced Responses system prompt cannot reuse a previous response ID");
+				}
 				// The remembered effort fallback goes first, so it cannot replace the effort a credential request moves
 				// into `reasoning` below: the plan already mapped that effort through the conversation's fallbacks.
 				applyReasoningEffortFallbackForRequest(payload);
