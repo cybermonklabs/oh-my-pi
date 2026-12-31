@@ -950,6 +950,8 @@ export class ModelRegistry {
 		DiscoveryProviderConfig,
 		Map<ModelRefreshStrategy | "forced-online", Promise<ConfiguredModelDiscoveryResult>>
 	> = new Map();
+	/** Online discovery of a built-in model manager, shared by concurrent passes. */
+	#builtInDiscoveryInFlight = new Map<string, Promise<BuiltInDiscoveryResult>>();
 	#policyReapply?: Promise<void>;
 	// Window tiers of models whose extended window is larger: per row as the
 	// hardcoded policies produced it (custom overlays replacing that row never
@@ -4988,19 +4990,42 @@ export class ModelRegistry {
 			sources.map(async ({ providerId, options }) => {
 				const managerOptions = await options;
 				if (!managerOptions) return undefined;
-				const discovery = await this.#discoverWithModelManager(
-					managerOptions,
-					strategy,
-					generations.get(providerId) ?? 0,
-					undefined,
-					undefined,
-				);
-				// Several managers of one provider form one composite, which only lands whole.
-				if (managerCounts.get(providerId) === 1) partial.addBuiltIn(providerId, discovery);
+				// Several managers of one provider form one composite, which only lands whole
+				// and fetches on its own; a sole manager shares a concurrent pass's fetch.
+				const sole = managerCounts.get(providerId) === 1;
+				const generation = generations.get(providerId) ?? 0;
+				const discovery = sole
+					? await this.#discoverWithModelManagerCoalesced(managerOptions, strategy, generation)
+					: await this.#discoverWithModelManager(managerOptions, strategy, generation, undefined, undefined);
+				if (sole) partial.addBuiltIn(providerId, discovery);
 				return discovery;
 			}),
 		);
 		return discoveries.filter(discovery => discovery !== undefined);
+	}
+
+	/**
+	 * Share a built-in manager's online discovery between concurrent full and
+	 * provider-scoped refreshes (a session-model restore) that use the same
+	 * strategy and cache row, as {@link #discoverProviderModelsCoalesced} does
+	 * for configured providers. A pass that read another endpoint generation
+	 * of the provider (its endpoint or key moved) does not share the fetch.
+	 */
+	#discoverWithModelManagerCoalesced(
+		options: ModelManagerOptions<Api>,
+		strategy: ModelRefreshStrategy,
+		generation: number,
+	): Promise<BuiltInDiscoveryResult> {
+		const key = `${strategy}\0${options.providerId}\0${options.cacheProviderId ?? ""}\0${generation}`;
+		const inFlight = this.#builtInDiscoveryInFlight.get(key);
+		if (inFlight) return inFlight;
+		const discovery = this.#discoverWithModelManager(options, strategy, generation, undefined, undefined).finally(
+			() => {
+				if (this.#builtInDiscoveryInFlight.get(key) === discovery) this.#builtInDiscoveryInFlight.delete(key);
+			},
+		);
+		this.#builtInDiscoveryInFlight.set(key, discovery);
+		return discovery;
 	}
 
 	/** Reads every manager's cached rows, reusing the launch's hits where nothing changed since. */
@@ -6758,6 +6783,25 @@ export class ModelRegistry {
 			if (provider.toLowerCase() === normalized) return provider;
 		}
 		return undefined;
+	}
+
+	/**
+	 * Canonical id of a provider whose built-in model manager (a provider
+	 * descriptor, a special manager, or a pi-native gateway's roster) a
+	 * provider-scoped {@link refreshDiscoverableProviders} pass can fetch: one
+	 * that configured or extension discovery does not replace, and that has
+	 * usable auth, without which no restore can use what discovery lists.
+	 */
+	getBuiltInDiscoveryProviderId(requestedId: string): string | undefined {
+		const lowered = requestedId.toLowerCase();
+		const provider =
+			BUILT_IN_MODEL_MANAGER_PROVIDER_IDS[lowered] === true
+				? lowered
+				: this.#piNativeGateway(requestedId)
+					? requestedId
+					: undefined;
+		if (provider === undefined || this.getDiscoveryProviderId(provider) !== undefined) return undefined;
+		return this.#createProviderAvailabilityCheck()(provider) ? provider : undefined;
 	}
 
 	/**
