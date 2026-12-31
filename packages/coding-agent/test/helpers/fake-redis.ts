@@ -61,6 +61,14 @@ function byteWindow(bytes: Buffer, start: number, end: number): Buffer {
  * their character, as `OMP_READ_FROM`'s `back_to_start` counts them over a GETRANGE; 0 when byte `at` begins one, or
  * when no such byte is found.
  */
+/** The U+FFFD characters `bytes` hold as UTF-8 (EF BF BD), as `REPLACEMENTS` counts them in a script. */
+function replacementsIn(bytes: Buffer): number {
+	const replacement = Buffer.from([0xef, 0xbf, 0xbd]);
+	let count = 0;
+	for (let at = bytes.indexOf(replacement); at !== -1; at = bytes.indexOf(replacement, at + 3)) count++;
+	return count;
+}
+
 function backToStart(bytes: Buffer, at: number): number {
 	const probe = byteWindow(bytes, Math.max(0, at - 3), at);
 	let back = 0;
@@ -331,7 +339,8 @@ export function createFakeRedis(): FakeRedis {
 		"-- OMP_READ_FULL": ([fileKey, titleKey, metaKey], [path]) => {
 			const text = strings.get(fileKey);
 			if (text === undefined) return null;
-			return [text, fieldOf(titleKey, path), fieldOf(metaKey, path)];
+			const bytes = Buffer.from(text, "utf-8");
+			return [text, fieldOf(titleKey, path), fieldOf(metaKey, path), bytes.length, replacementsIn(bytes)];
 		},
 		"-- OMP_SCOPE_ROWS": ([metaKey, pathsKey, sizesKey, markKey], [prefix, dirCount, ...rest]) => {
 			const read = done(markKey);
@@ -384,16 +393,17 @@ export function createFakeRedis(): FakeRedis {
 					stop = from + window.length;
 				}
 			}
-			let text = "";
+			let raw = bytes.subarray(0, 0);
 			let before = 0;
 			if (from < stop) {
 				before = backToStart(bytes, from);
 				const rest = byteWindow(bytes, stop, stop + 2);
 				let after = 0;
 				while (after < rest.length && rest[after] >= 0x80 && rest[after] < 0xc0) after++;
-				text = byteWindow(bytes, from - before, stop + after - 1).toString("utf-8");
+				raw = byteWindow(bytes, from - before, stop + after - 1);
 			}
-			return [size, text, title, before, Math.max(0, stop - from)];
+			const text = raw.toString("utf-8");
+			return [size, text, title, before, Math.max(0, stop - from), raw.length, replacementsIn(raw)];
 		},
 		"-- OMP_MOVE": (keys, [src, dst, mtimeMs, noReplace]) => {
 			const [srcKey, dstKey, metaKey, titleKey, pathsKey, sizesKey] = keys;

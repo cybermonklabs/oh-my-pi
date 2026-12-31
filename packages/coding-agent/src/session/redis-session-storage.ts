@@ -10,7 +10,7 @@ import {
 	type SessionStorageStoredWindow,
 	type SessionStorageWindowRead,
 } from "./indexed-session-storage";
-import { SessionWriteConflictError } from "./session-storage";
+import { SessionStoredBytesNotUtf8Error, SessionWriteConflictError } from "./session-storage";
 import { eexist, enoent } from "./session-storage-errors";
 import type { SessionTitleUpdate } from "./session-title-slot";
 
@@ -323,22 +323,41 @@ redis.call("HSET", KEYS[1], ARGV[1], ARGV[2])
 redis.call("HSET", KEYS[2], ARGV[1], ARGV[3])
 return {1, INDEXED and 1 or 0}`;
 
+// The U+FFFD characters `text` holds as UTF-8 (the bytes EF BF BD), counted by
+// plain finds: one scan of the bytes, and no copy of them. A client compares
+// the count with the one in the text it decoded (`checkStoredText`), as it
+// compares the byte length: stored bytes that are not UTF-8 decode to U+FFFD
+// characters the bytes do not hold, and a U+FFFD the bytes hold to exactly one.
+// It runs no Redis command.
+const REPLACEMENTS = `local REPLACEMENT = string.char(239, 191, 189)
+local function replacements(text)
+	local count = 0
+	local at = string.find(text, REPLACEMENT, 1, true)
+	while at do
+		count = count + 1
+		at = string.find(text, REPLACEMENT, at + 3, true)
+	end
+	return count
+end`;
+
 // One script, so the value, its title metadata and its mtime come from one
 // read: no client's write lands between them. KEYS[2] is the title hash, KEYS[3]
 // the meta hash, and ARGV[1] the session's path in both. Returns {the value, its
-// title metadata or nil, its mtime or nil}; nil when the key is missing. The
+// title metadata or nil, its mtime or nil, its byte length, the U+FFFD
+// characters it holds (see `REPLACEMENTS`)}; nil when the key is missing. The
 // value's byte length and that mtime are the path's row as a scoped read gives
 // it (SCOPE_ROWS_SCRIPT), so a read that refreshes the path needs no other read.
 // It uses exactly the base's GET/HGET commands and declared keys, with their
 // errors unchanged.
 const READ_FULL_SCRIPT = `-- OMP_READ_FULL
+${REPLACEMENTS}
 local text = redis.call("GET", KEYS[1])
 if not text then
 	return false
 end
 local title = redis.call("HGET", KEYS[2], ARGV[1])
 local mtime = redis.call("HGET", KEYS[3], ARGV[1])
-return {text, title, mtime}`;
+return {text, title, mtime, #text, replacements(text)}`;
 
 // One script, so both windows and the title metadata come from one read.
 // KEYS[2] is the title hash and ARGV[1] the session's path in it; ARGV[2] is
@@ -381,8 +400,10 @@ return {head, tail, redis.call("HGET", KEYS[2], ARGV[1])}`;
 // continuation bytes that end the character its last byte is in (at most
 // three each way, and none where the bytes are not UTF-8). Returns {size,
 // those bytes, the title metadata or nil, the bytes they start before the
-// window, the window's byte length}; nil when the key is missing.
+// window, the window's byte length, the byte length of those bytes, the U+FFFD
+// characters they hold (see `REPLACEMENTS`)}; nil when the key is missing.
 const READ_FROM_SCRIPT = `-- OMP_READ_FROM
+${REPLACEMENTS}
 -- The continuation bytes (10xxxxxx), at most three, that run back from byte at to the byte that begins their
 -- character; 0 when byte at begins one, or when no such byte is found.
 local function back_to_start(at)
@@ -460,7 +481,7 @@ if first < stop then
 	end
 	text = redis.call("GETRANGE", KEYS[1], first - before, stop + after - 1)
 end
-return {size, text, title, before, length}`;
+return {size, text, title, before, length, #text, replacements(text)}`;
 
 // One script, so the key, its mtime, its title and its path index move
 // together: no client's write to either path can land between them. KEYS are
@@ -904,6 +925,19 @@ function writeReply(result: unknown): [status: number, size: number] {
  * the paths it loaded (a scoped `refresh` or `load`, or a `refresh()` of every
  * key); every read takes the title metadata in the script that reads the bytes.
  */
+/**
+ * Fail with {@link SessionStoredBytesNotUtf8Error} unless `text`, as this client decoded a reply's bytes of `path`,
+ * and whose UTF-8 encoding is `bytes` long, is those bytes: `length` bytes that hold `replacements` U+FFFD
+ * characters, as the server counted them (`REPLACEMENTS`). The client decodes stored bytes that are not UTF-8 to
+ * U+FFFD characters, so where the bytes hold any, the text holds more U+FFFD characters than the bytes did, or
+ * another byte length. A U+FFFD the session holds passes.
+ */
+function checkStoredText(path: string, text: string, bytes: number, length: unknown, replacements: unknown): void {
+	let count = 0;
+	for (let at = text.indexOf("\uFFFD"); at !== -1; at = text.indexOf("\uFFFD", at + 1)) count++;
+	if (bytes !== Number(length) || count !== Number(replacements)) throw new SessionStoredBytesNotUtf8Error(path);
+}
+
 export class RedisSessionStorage extends IndexedSessionStorage {
 	/**
 	 * Open the store and return the ready-to-use storage, with no key loaded:
@@ -1215,6 +1249,10 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		);
 	}
 
+	/**
+	 * {@link READ_FULL_SCRIPT}: the session's text, with its title and mtime. A reply of bytes that are not UTF-8 fails
+	 * with {@link SessionStoredBytesNotUtf8Error} ({@link checkStoredText}).
+	 */
 	async readFull(path: string): Promise<SessionStorageFullRead | null> {
 		const reply = await this.#evalRead(
 			READ_FULL_SCRIPT,
@@ -1223,8 +1261,10 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 			true,
 		);
 		if (!Array.isArray(reply)) return null;
+		const text = String(reply[0]);
+		checkStoredText(path, text, Buffer.byteLength(text, "utf8"), reply[3], reply[4]);
 		return {
-			text: String(reply[0]),
+			text,
 			title: decodeTitleMeta(reply[1]),
 			mtimeMs: storedMtime(reply[2], Date.now()),
 		};
@@ -1282,7 +1322,9 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	 * back to the window's own bytes: for a session with title metadata the
 	 * window `titled` names; for one without, the bytes GETRANGE gives from
 	 * `offset` (`READ_FROM_SCRIPT`), as Redis storage's reads from an offset
-	 * always have: a negative offset counts from the end.
+	 * always have: a negative offset counts from the end. A window whose stored
+	 * bytes are not UTF-8 fails with {@link SessionStoredBytesNotUtf8Error}
+	 * ({@link checkStoredText}).
 	 */
 	async readFrom(
 		path: string,
@@ -1304,7 +1346,10 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		);
 		if (!Array.isArray(result)) return null;
 		const before = Number(result[3]);
-		const bytes = Buffer.from(String(result[1]), "utf-8").subarray(before, before + Number(result[4]));
+		const text = String(result[1]);
+		const decoded = Buffer.from(text, "utf-8");
+		checkStoredText(path, text, decoded.byteLength, result[5], result[6]);
+		const bytes = decoded.subarray(before, before + Number(result[4]));
 		return { bytes, size: Number(result[0]), title: decodeTitleMeta(result[2]) };
 	}
 
