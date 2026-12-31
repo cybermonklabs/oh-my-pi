@@ -101,6 +101,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 							modelRoles: { default: "loopback/default-model" },
 							retry: { enabled: false },
 							autoResume: true,
+							// Off the agent mesh: it starts the per-user daemon as the session starts, and that daemon
+							// outlives a quit by 3 to 18 s, past the file's end.
+							task: { crossInstance: false },
 						}),
 					);
 					const dsnFile = dir.join("dsn");
