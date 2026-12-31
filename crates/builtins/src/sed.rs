@@ -11099,12 +11099,26 @@ mod tests {
 	fn builtin_executes_e_commands() {
 		// GNU `e command` prints the output as-is before the cycle's output;
 		// bare `e` runs the pattern space and replaces it, minus one newline.
-		for (script, stdin, expected) in [
-			("1e echo run", "x\n", "run\nx\n"),
-			("e printf nonl", "x\n", "nonlx\n"),
-			("e", "echo hi\n", "hi\n"),
-		] {
-			let (code, capture) = crate::host::run_util::<Sed>(&[script], stdin, "/");
+		// On Windows the command runs in cmd.exe: its `echo` ends the line with
+		// CRLF, which `e command` keeps and bare `e` drops whole, and it has no
+		// `printf`, so `type` writes a file that lacks a final newline.
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("nonl"), "nonl").unwrap();
+		let cases = if cfg!(windows) {
+			[
+				("1e echo run", "x\n", "run\r\nx\n"),
+				("e type nonl", "x\n", "nonlx\n"),
+				("e", "echo hi\n", "hi\n"),
+			]
+		} else {
+			[
+				("1e echo run", "x\n", "run\nx\n"),
+				("e printf nonl", "x\n", "nonlx\n"),
+				("e", "echo hi\n", "hi\n"),
+			]
+		};
+		for (script, stdin, expected) in cases {
+			let (code, capture) = crate::host::run_util::<Sed>(&[script], stdin, dir.path());
 			assert_eq!((code, capture.out().as_str()), (0, expected), "{script}: {}", capture.err());
 		}
 
