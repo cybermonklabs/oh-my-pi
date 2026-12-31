@@ -1378,18 +1378,27 @@ export class SessionTools {
 	/**
 	 * Folds the head of a model that reads its input append-only for `prompt`, with which a `before_agent_start` hook
 	 * asked to replace the leading prompt: the exception from the rule that a sent prompt is kept. Folds nothing where
-	 * the head has sent nothing yet, or sent this prompt. The fold takes a held change of the base with it, over which
+	 * the head sent this prompt, or has sent nothing yet. The fold takes a held change of the base with it, over which
 	 * the hooks then have to build their prompt again. Resolves to whether it folded.
 	 */
 	foldReplacedPrompt(prompt: readonly string[]): Promise<boolean> {
 		return this.runToolRegistryMutation(async () => {
 			const model = this.#host.model();
 			const head = this.#currentHead();
-			if (!model || !isAppendOnlyModel(model) || !head?.sent || head.modelKey !== wireModelKey(model)) return false;
-			// A record from before heads recorded what they sent says only what the head was built from.
-			const sent = this.#sentPrompts.get(head.modelKey)?.prompt ?? head.systemPrompt;
-			if (this.#sameStoredPrompt(sent, prompt)) return false;
+			if (!model || !isAppendOnlyModel(model) || head?.modelKey !== wireModelKey(model)) return false;
 			const { messages } = this.#host.agent.state;
+			const recorded = this.#sentPrompts.get(head.modelKey);
+			if (head.sent) {
+				// A record from before heads recorded what they sent says only what the head was built from.
+				if (this.#sameStoredPrompt(recorded?.prompt ?? head.systemPrompt, prompt)) return false;
+			} else {
+				// Replies of this model with no head on record are an earlier release's: what they were sent with is unknown.
+				const replied = messages.some(
+					message =>
+						message.role === "assistant" && message.provider === model.provider && message.model === model.id,
+				);
+				if (!replied || recorded || head.replacedAt !== undefined) return false;
+			}
 			const replacedAt = messages.reduce((last, { timestamp }) => Math.max(last, timestamp), head.replacedAt ?? 0);
 			// As unsent, the head is free to fold, and the fold's first full request records its own leading run.
 			this.#heads.set(head.modelKey, { ...head, sent: false, sentSystemPrompt: undefined, replacedAt });

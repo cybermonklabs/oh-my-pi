@@ -664,6 +664,55 @@ for (const target of APPEND_ONLY_TARGETS) {
 	);
 }
 
+// The release before heads were recorded wrote its prompts under a type of its own, `system-prompt`. Nothing then says
+// what the replies so far were sent with, so an opted-in prompt counts as another one.
+inventory(
+	"prompt-replacement in a session that recorded no head",
+	() => {
+		let turn: TurnPrompt | undefined;
+		const options = { extensions: [promptHook(() => turn)] };
+		return {
+			count: 4,
+			customPrefix: true,
+			options,
+			reply,
+			async drive({ session }) {
+				await session.prompt("First turn.");
+				turn = { passage: TOLD, optIn: false };
+				await session.prompt("Second turn.");
+			},
+			restarts: [
+				{
+					async before(file) {
+						const jsonl = await Bun.file(file).text();
+						expect(jsonl).toContain(`"customType":"committed-head"`);
+						await Bun.write(
+							file,
+							jsonl.replaceAll(`"customType":"committed-head"`, `"customType":"system-prompt"`),
+						);
+					},
+					options,
+					async drive({ session }) {
+						turn = { optIn: true };
+						await session.prompt("After the upgrade.");
+					},
+				},
+				restartPrompt("After a restart.", options),
+			],
+			assert(requests, { session }) {
+				const [, second, third, fourth] = logical(requests);
+				expect(textOf(second!.input), "the control turn was told the passage").toContain(TOLD);
+				expectFold(requests[2]!, 2);
+				expect(textOf(third!.input)).not.toContain(TOLD);
+				expectPrefix(third!, fourth!);
+				expect(JSON.stringify(fourth!.input)).toContain(reasoningOf(3));
+				expect(committedHeads(session)).toHaveLength(1);
+			},
+		};
+	},
+	APPEND_ONLY_TARGETS,
+);
+
 // Another model's turns move neither the head nor the reasoning of the one that keeps its prefix.
 for (const target of FULL_REQUEST_TARGETS) {
 	it(
