@@ -5569,7 +5569,7 @@ def selftest_in(d):
     run5 = f"Diff in {ftree}/sdk/w/src/lib.rs:5:\n-fn x() {{ }}\n+fn x() {{}}\n"
     r = fr(roots + run5 + internal, 1, base=roots + checked("sdk/w/src/lib.rs") + run5 + internal, bex="1")
     check("rustfmt: a diff run and a placed error on one line, both at the base", (r["status"], len(r["upstream_places"])), ("KNOWN", 2))
-    # An error[internal]'s line is a line of rustfmt's output (CiReview at b792893c: one source line the
+    # An error[internal]'s line is a line of rustfmt's output (a review at b792893c: one source line the
     # fork adds, which rustfmt writes as four, moves tail.rs's four errors by four). The fork added a
     # line at its line 3, which rustfmt writes as four: the base's error at its output line 10 is the
     # tree's at output line 14, source line 11, the base's 10: upstream's own. One inside the run is
@@ -6758,7 +6758,7 @@ def selftest_in(d):
     # A flaky entry (its reason starts `flaky: `): its failure reads KNOWN only when the test passed in
     # a retry of its whole unit in the same job (the unit's command again: the same binary or filter,
     # threads and user), and NEW when no retry ran, every retry failed, or it passed only in a retry
-    # that did not run the whole unit (CiReview at 55a3d02c and at ee06226f: a race that fails at 4
+    # that did not run the whole unit (a review at 55a3d02c and at ee06226f: a race that fails at 4
     # threads and passes alone read KNOWN). It is not listed for removal when its test passed, and is
     # when its test is no longer in its unit.
     def rt(outcome, ran=2, of=2, shape="the binary again, --test-threads=4", scope="whole-unit"):
@@ -7897,7 +7897,7 @@ def selftest_in(d):
     rc, out = summary()
     check("a self-skip with one line no entry starts", ("`omp-builtins` (runner): UNKNOWN" in out, rc), (True, 2))
     # Every skip line counts: twenty lines an entry names and a twenty-first it does not is UNKNOWN
-    # (CiReview at 15d6f1a9: only the first 20 lines were kept, so the 21st was never matched).
+    # (a review at 15d6f1a9: only the first 20 lines were kept, so the 21st was never matched).
     json.dump(bx("runner", ["c"], [f"c -p a b: skipped, it needs root ({i})" for i in range(20)] + ["c -p a b: skipped, no FIFO"]),
               open(os.path.join(res, "b-runner.json"), "w"))
     rc, out = summary()
@@ -8577,7 +8577,7 @@ def selftest_in(d):
         "| omp-builtins, nextest default profile | **FAIL** |" in out, rc), (True, True, 1))
     # The last attempt of a flaky case is its own output: one that printed a skip marker checked
     # nothing, so it is `skip` (passed_attempt, as for record_retry) and the listed test reads NEW
-    # (CiReview at 075957a9: it read KNOWN).
+    # (a review at 075957a9: it read KNOWN).
     flaky_skip = flaky_mod_4.replace("</testcase>", "<system-out>skipped: no zsh here\n</system-out></testcase>")
     r = nextest(cwd + flaky_skip, 0)
     check("nextest: a flaky test whose passing attempt printed a skip line", [t["outcome"] for t in r["retries"][fm4]],
@@ -8626,7 +8626,7 @@ def selftest_in(d):
           ("`gone`: no longer in its row (listed for: no WebMCP)" in out, "`t`: passed (listed for: no WebMCP)" in out, rc),
           (True, True, 1))
     # `*` only on the rows whose units are shards: on the set rows a test's name is unique only in
-    # its binary (CiReview at 55a3d02c).
+    # its binary (a review at 55a3d02c).
     open(known_file, "w").write("set-runner\trunner\t*\tk\tthe host's zsh\n")
     try:
         read_known(known_file)

@@ -192,7 +192,7 @@ def selftest(root):
         defaults={"run": {"working-directory": "tree"}}))
     planted("the platform plan's notice of its legs without the Inputs step's if:", lambda w: next(
         s for s in w["platform-checks.yml"]["jobs"]["plan"]["steps"] if s.get("name") == "The legs the report reads").pop("if"))
-    planted("sami's plan notice of its jobs under an if: the Plan step does not have", lambda w: next(
+    planted("the sami-checks plan's notice of its jobs under an if: the Plan step does not have", lambda w: next(
         s for s in w["sami-checks.yml"]["jobs"]["plan"]["steps"] if s.get("name") == "The jobs the plan scheduled").update(
         {"if": "inputs.rows != ''"}))
     planted("the plan's step that runs this check, deleted", lambda w: w["sami-checks.yml"]["jobs"]["plan"].update(
