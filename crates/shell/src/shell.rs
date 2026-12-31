@@ -2702,7 +2702,11 @@ async fn read_output(
 		#[cfg(unix)]
 		let n = match next_read(&reader, &mut buf, &cancel_token, &mut drain).await {
 			Ok(Some(n @ 1..)) => n,
-			Ok(Some(_)) => break,
+			// MUTANT: the end of file counts as incomplete.
+			Ok(Some(_)) => {
+				incomplete = true;
+				break;
+			},
 			// Stopped short of the end of file: the pipe was still open, so its
 			// writer may write more than was read.
 			Ok(None) => {
@@ -2724,7 +2728,11 @@ async fn read_output(
 				incomplete |= emit_chunk(decoder.flush_line(), on_chunk.as_ref()).await;
 				continue;
 			},
-			PipeRead::End => break,
+			// MUTANT: the end of file counts as incomplete.
+			PipeRead::End => {
+				incomplete = true;
+				break;
+			},
 			// As on Unix: stopped short of the end of file.
 			PipeRead::Stopped => {
 				incomplete = true;
@@ -2787,7 +2795,11 @@ async fn read_output_buffered(
 		#[cfg(unix)]
 		let n = match next_read(&reader, &mut buf, &cancel_token, &mut drain).await {
 			Ok(Some(n @ 1..)) => n,
-			Ok(Some(_)) => break,
+			// MUTANT: the end of file counts as incomplete.
+			Ok(Some(_)) => {
+				incomplete = true;
+				break;
+			},
 			// Stopped short of the end of file, as in `read_output`.
 			Ok(None) => {
 				incomplete = true;
@@ -2812,7 +2824,11 @@ async fn read_output_buffered(
 				incomplete |= emit_chunk(text, on_chunk.as_ref()).await;
 				continue;
 			},
-			PipeRead::End => break,
+			// MUTANT: the end of file counts as incomplete.
+			PipeRead::End => {
+				incomplete = true;
+				break;
+			},
 			PipeRead::Stopped => {
 				incomplete = true;
 				break;
