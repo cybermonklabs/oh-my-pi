@@ -254,8 +254,10 @@ fn git_path(call: &ToolCall) -> Option<BString> {
 enum PathRules {
 	/// `:`-separated; a file with an execute bit.
 	Unix,
-	/// `;`-separated; `git` spelled with a `PATHEXT` suffix (`git.exe`), the
-	/// name Windows can launch.
+	/// `;`-separated; `git` as the shell's search finds it with the command's
+	/// `PATHEXT` ([`Pathext::search`]: a missing `git` as `git.exe` first, as
+	/// Git for Windows' bash does, then the `PATHEXT` spellings), never a
+	/// bare `git` file (issue #18722: the tool launches a spelled name).
 	Windows(Pathext),
 }
 
@@ -270,7 +272,7 @@ fn find_git(path: &[u8], cwd: &Path, rules: &PathRules) -> Option<PathBuf> {
 		let git = cwd.join(dir.to_path_lossy()).join("git");
 		match rules {
 			PathRules::Unix => executable(&git).then_some(git),
-			PathRules::Windows(pathext) => pathext.resolve(git),
+			PathRules::Windows(pathext) => pathext.search(&git, |file| file != git.as_path()),
 		}
 	})
 }
