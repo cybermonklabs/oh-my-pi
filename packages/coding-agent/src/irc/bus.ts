@@ -6,10 +6,12 @@
  * AgentRegistry — parked and killed agents are revived through the
  * AgentLifecycleManager, idle agents are woken with a real turn, and busy
  * agents receive the message as a non-interrupting aside at the next step
- * boundary (see AgentSession.deliverIrcMessage).
+ * boundary (see AgentSession.deliverIrcMessage). A broadcast leg starts no
+ * agent: the bus refuses one whose recipient stopped running (see
+ * {@link broadcastStoppedRefusal}).
  */
 
-import { type IrcDeliveryReceipt, type IrcMessage } from "./irc-types";
+import { type BroadcastStopReason, type IrcDeliveryReceipt, type IrcMessage } from "./irc-types";
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent-lifecycle";
 import {
@@ -114,6 +116,27 @@ function replacedRecipientError(agentId: string): string {
 	return `the agent "${agentId}" it was for ended, and another agent took that name before the cooldown ended`;
 }
 
+/** Each {@link BroadcastStopReason} with the words its refusal gives it. */
+const BROADCAST_STOP_CAUSES: Readonly<Record<BroadcastStopReason, string>> = {
+	parked: "it parked",
+	stopped: "it was stopped",
+	removed: "its record was removed",
+};
+
+/**
+ * The receipt of a broadcast leg whose recipient stopped running after the broadcast chose it, for `reason`: nothing
+ * was delivered, nothing is kept for it, and the agent is not revived, since a broadcast starts no agent. Its
+ * `stopReason` tells the sender this peer was left out, which is no failure of the send.
+ */
+function broadcastStoppedRefusal(to: string, reason: BroadcastStopReason): IrcDeliveryReceipt {
+	return {
+		to,
+		outcome: "failed",
+		error: `${to} stopped running before the broadcast reached it (${BROADCAST_STOP_CAUSES[reason]}), and a broadcast starts no agent; nothing was delivered.`,
+		stopReason: reason,
+	};
+}
+
 /** A direct message still waiting for its answer; see {@link IrcBusApi.unansweredSends}. */
 export interface UnansweredSend {
 	/** The agent asked. */
@@ -129,7 +152,14 @@ export interface UnansweredSend {
 }
 
 /** A message awaiting delivery; local-only sends never fall through to a peer tunnel. */
-export type IrcSend = Omit<IrcMessage, "id" | "ts"> & { localOnly?: boolean };
+export type IrcSend = Omit<IrcMessage, "id" | "ts"> & {
+	localOnly?: boolean;
+	/**
+	 * On a broadcast leg: the registry generation of the recipient the broadcast chose. Another agent registered
+	 * under the id since then is not that recipient, and the leg is refused as removed.
+	 */
+	recipientGeneration?: number;
+};
 
 /** Public surface of the process-global IRC bus, implemented locally on main and by a proxy in workers. */
 export interface IrcBusApi {
@@ -160,8 +190,10 @@ export interface IrcBusApi {
 	/**
 	 * Take back `messages`, which a run of `agentId` took and could not answer: the run ended on a model cooldown
 	 * before it sent any request. Once `untilMs` passes (the cooldown's end), the bus delivers each again, in the
-	 * order they were sent, as a send delivers: a parked recipient revives. A message it cannot deliver then, or
-	 * that another agent registered under `agentId` meanwhile would get, is reported to its sender instead.
+	 * order they were sent, as a send delivers: a parked recipient revives. A broadcast leg starts no agent: it
+	 * goes to an idle recipient with no turn, and one that parked or stopped meanwhile does not get it. A message it
+	 * cannot deliver then, or that another agent registered under `agentId` meanwhile would get, is reported to its
+	 * sender instead.
 	 */
 	holdUntil(agentId: string, untilMs: number, messages: readonly IrcMessage[]): void;
 	/**
@@ -260,12 +292,12 @@ export class IrcBus implements IrcBusApi {
 	 * `wait`/`inbox` and inflate unread counts. Only a failed live hand-off
 	 * is buffered for the recipient to drain later.
 	 */
-	async send({ localOnly, ...msg }: IrcSend): Promise<IrcDeliveryReceipt> {
+	async send({ localOnly, recipientGeneration, ...msg }: IrcSend): Promise<IrcDeliveryReceipt> {
 		const message: IrcMessage = { ...msg, id: this.#nextId(), ts: Date.now() };
 		// Taken before delivery: a reply sent while this message is still being
 		// delivered must still order after it.
 		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
-		const receipt = await this.#deliver(message, { localOnly });
+		const receipt = await this.#deliver(message, { localOnly, recipientGeneration });
 		if (receipt.outcome !== "failed") {
 			if (message.progress) {
 				this.#record(this.#lastProgress, message.from, message.to, mark);
@@ -391,8 +423,9 @@ export class IrcBus implements IrcBusApi {
 
 	/**
 	 * Delivers again what `agentId` handed back, in the order it was sent, through the path a send takes (no new send
-	 * marks: the sends were recorded when they went out). A run the same cooldown stops again hands the messages back
-	 * again. A message whose recipient another agent replaced meanwhile goes to no one: its sender is told.
+	 * marks: the sends were recorded when they went out), so a broadcast leg keeps the broadcast's rule. A run the
+	 * same cooldown stops again hands the messages back again. A message whose recipient another agent replaced
+	 * meanwhile, or a broadcast leg whose recipient no longer runs, goes to no one: its sender is told.
 	 */
 	async #deliverHeld(agentId: string): Promise<void> {
 		const held = this.#held.get(agentId);
@@ -433,13 +466,16 @@ export class IrcBus implements IrcBusApi {
 			`was held for it until the cooldown ended. Delivering it again then failed${error ? `: ${error}` : ""}. ` +
 			`\`${message.to}\` has not answered it. The message began: "${excerptOf(message.body)}"`;
 		try {
-			// A relay: an answer to the sender's message, which never draws an automatic reply.
+			// A relay: an answer to the sender's message, which never draws an automatic reply. The notice about a
+			// broadcast leg is flagged as a broadcast too: like the broadcast it reports, it asks nothing, so it goes into
+			// the sender's conversation and starts no turn there.
 			const receipt = await this.send({
 				from: message.to,
 				to: message.from,
 				body,
 				replyTo: message.id,
 				wakeRelay: true,
+				...(message.broadcast === true ? { broadcast: true } : {}),
 			});
 			if (receipt.outcome === "failed") {
 				logger.warn("IrcBus: could not tell a sender that its held message was not delivered", {
@@ -510,13 +546,43 @@ export class IrcBus implements IrcBusApi {
 	}
 
 	/**
+	 * Why `to` no longer runs for a broadcast leg: it has no record, or another agent took its id since the broadcast
+	 * chose it (`generation`, when given, differs: `removed`), it was killed (`aborted`: `stopped`), or it parked or
+	 * began to park under the lifecycle that manages this bus's registry (`parked`; a park publishes that it began at
+	 * once and detaches the session only after a yield). Undefined while it may still take the leg.
+	 */
+	#broadcastStop(to: string, generation: number | undefined): BroadcastStopReason | undefined {
+		const ref = this.#registry.get(to);
+		if (!ref || (generation !== undefined && ref.generation !== generation)) return "removed";
+		if (ref.status === "aborted") return "stopped";
+		if (ref.status === "parked") return "parked";
+		const lifecycle = this.#lifecycle();
+		return lifecycle.manages(this.#registry) && lifecycle.isParking(to) ? "parked" : undefined;
+	}
+
+	/**
+	 * The stop refusal of a broadcast leg whose recipient no longer runs ({@link #broadcastStop}). Undefined for a leg
+	 * that goes on, and for any message that is not a broadcast.
+	 */
+	#broadcastStopRefusal(message: IrcMessage, generation: number | undefined): IrcDeliveryReceipt | undefined {
+		if (message.broadcast !== true) return undefined;
+		const reason = this.#broadcastStop(message.to, generation);
+		return reason === undefined ? undefined : broadcastStoppedRefusal(message.to, reason);
+	}
+
+	/**
 	 * `accepts` limits the recipient to one agent: once any revival has settled, and before the hand-off, a registered
 	 * ref it refuses gets nothing, and the receipt fails.
 	 */
 	async #deliver(
 		message: IrcMessage,
-		options: { localOnly?: boolean; accepts?: (ref: AgentRef) => boolean },
+		options: { localOnly?: boolean; accepts?: (ref: AgentRef) => boolean; recipientGeneration?: number },
 	): Promise<IrcDeliveryReceipt> {
+		// A broadcast reaches only the agents that ran a turn when it was sent, and it starts none: a leg whose
+		// recipient parked, began to park, was killed or was removed since then is refused here, before the lookup
+		// below answers an unknown agent and before the lifecycle gate revives the recipient.
+		const stopped = this.#broadcastStopRefusal(message, options.recipientGeneration);
+		if (stopped) return stopped;
 		const ref = this.#registry.get(message.to);
 		const mesh = ref || options.localOnly ? undefined : agentMesh();
 		const peer = mesh && parsePeerAddress(message.to);
@@ -591,6 +657,10 @@ export class IrcBus implements IrcBusApi {
 		if (current && options.accepts && !options.accepts(current)) {
 			return { to: message.to, outcome: "failed", error: replacedRecipientError(message.to) };
 		}
+		// A broadcast leg checks its recipient again after the gate's await: an Agent Hub kill, a park or another
+		// agent registered under the id may have come meanwhile. No await comes between here and the hand-off below.
+		const stoppedSinceGate = this.#broadcastStopRefusal(message, options.recipientGeneration);
+		if (stoppedSinceGate) return stoppedSinceGate;
 
 		// A pending bus wait from the recipient consumes the message directly
 		// and never hits the inbox; the `wait` tool hands it to its own session,
@@ -609,9 +679,26 @@ export class IrcBus implements IrcBusApi {
 
 		try {
 			const delivery = await session.deliverIrcMessage(message);
+			// The session refused a broadcast leg: its agent stopped running while the leg waited for admission.
+			if (delivery === "stopped") {
+				return broadcastStoppedRefusal(
+					message.to,
+					this.#broadcastStop(message.to, options.recipientGeneration) ?? "stopped",
+				);
+			}
+			// The session admitted the leg, but its agent may have stopped while the answer came back (a worker's
+			// session answers over RPC, and a kill can land between its own check and its admission): that agent does
+			// not run with the leg, which goes no further than its disposed session or its transcript.
+			const stoppedAfterHandOff = this.#broadcastStopRefusal(message, options.recipientGeneration);
+			if (stoppedAfterHandOff) return stoppedAfterHandOff;
 			this.#relayToMainUi(message);
 			return { to: message.to, outcome: revived ? "revived" : delivery };
 		} catch (error) {
+			// A broadcast leg the session rejected once its agent stopped running (an Agent Hub kill closed the
+			// worker's link, or disposed the session during admission) is that stop: the leg is refused, and
+			// nothing is kept for an agent that a broadcast does not start.
+			const stoppedAtHandOff = this.#broadcastStopRefusal(message, options.recipientGeneration);
+			if (stoppedAtHandOff) return stoppedAtHandOff;
 			// Live hand-off failed (e.g. recipient disposed mid-shutdown): buffer
 			// the message so a later `wait`/`inbox` from the recipient can still
 			// pick it up. The receipt stays "failed" — the recipient has not
