@@ -237,6 +237,51 @@ pub struct NumstatEntry {
 	pub skipped: bool,
 }
 
+/// Why a jj snapshot left a path out of the working-copy commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+	/// The name is not UTF-8, which a jj repository path cannot hold.
+	NotUtf8,
+	/// A new file larger than the snapshot's limit for new files.
+	TooLarge {
+		/// The file's size in bytes.
+		size:  u64,
+		/// The limit it is over, in bytes.
+		limit: u64,
+	},
+	/// A new file that jj's `snapshot.auto-track` does not match.
+	NotAutoTracked,
+}
+
+/// A path a jj snapshot left out of the working-copy commit: jj does not
+/// track it, as git does not track an untracked file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedPath {
+	/// Workspace-relative path, `/`-separated; a byte that is not UTF-8 reads
+	/// U+FFFD, and a directory left out whole ends in `/`.
+	pub path:   String,
+	/// Why the snapshot left it out.
+	pub reason: SkipReason,
+}
+
+/// A result read after a snapshot of the working copy, with the paths that
+/// snapshot left out. A git repository takes no snapshot and leaves nothing
+/// out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshotted<T> {
+	/// The result itself.
+	pub value:   T,
+	/// The paths the snapshot left out, sorted.
+	pub skipped: Vec<SkippedPath>,
+}
+
+impl<T> Snapshotted<T> {
+	/// A result that no snapshot left anything out of.
+	pub const fn complete(value: T) -> Self {
+		Self { value, skipped: Vec::new() }
+	}
+}
+
 /// One same-path change between blobs already stored in the object database.
 /// A missing id and mode denotes an absent side (creation or deletion).
 #[derive(Debug, Clone)]

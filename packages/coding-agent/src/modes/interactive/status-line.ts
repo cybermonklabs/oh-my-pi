@@ -123,6 +123,8 @@ interface VcsSnapshot {
 	readonly cwd: string;
 	readonly branch: string | null;
 	readonly status: { staged: number; unstaged: number; untracked: number } | null;
+	/** The working-tree counts could not be read (`status` is null): the footer must not show the tree as clean. */
+	readonly statusUnread?: true;
 	readonly pr: { number: number; url: string } | null;
 	readonly worktree?: { projectName: string; worktreeName: string };
 	readonly activeRepoRoot?: string;
@@ -871,7 +873,16 @@ export class SessionStatusLine implements StatusLineModel {
 		}
 		if (!snapshot || snapshot.cwd !== cwd) return {};
 		return {
-			...(wantsGit ? { git: { branch: snapshot.branch, status: snapshot.status, pr: snapshot.pr } } : {}),
+			...(wantsGit
+				? {
+						git: {
+							branch: snapshot.branch,
+							status: snapshot.status,
+							pr: snapshot.pr,
+							...(snapshot.statusUnread ? { statusUnread: true } : {}),
+						},
+					}
+				: {}),
 			...(snapshot.worktree ? { worktree: snapshot.worktree } : {}),
 			...(snapshot.activeRepoRoot ? { activeRepoRoot: snapshot.activeRepoRoot } : {}),
 		};
@@ -922,7 +933,13 @@ export class SessionStatusLine implements StatusLineModel {
 				// A colocated jj repository shows its own label; pull requests follow the git branch beneath it.
 				const operational = git ?? vcs.repo(gitCwd)?.asGit();
 				const prBranch = git ? branch : operational ? headBranch(operational.headSync()) : null;
-				const status = (await repository.statusSummary().catch(() => null)) ?? null;
+				// A read that fails (a jj snapshot setting jj cannot read, say) is marked, not shown as a clean tree.
+				let statusUnread = false;
+				const status =
+					(await repository.statusSummary().catch(() => {
+						statusUnread = true;
+						return null;
+					})) ?? null;
 				const worktree = linkedWorktreeNames(git?.linkedWorktree());
 				// The default branch has no pull request of its own: no lookup for it.
 				const pr =
@@ -933,6 +950,7 @@ export class SessionStatusLine implements StatusLineModel {
 					cwd,
 					branch,
 					status: status && { staged: status.staged, unstaged: status.unstaged, untracked: status.untracked },
+					...(statusUnread ? { statusUnread: true as const } : {}),
 					pr,
 					...(worktree ? { worktree } : {}),
 					...(active ? { activeRepoRoot: active.relativeRepoRoot } : {}),

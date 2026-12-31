@@ -5,6 +5,12 @@ Mode: custom instructions.
 
 Repository: `{{repository}}` — not the session cwd; the reviewer MUST run version-control commands there and resolve `read` paths against it.
 {% endif %}
+{% if skippedNote %}
+
+## Not In The Diff
+
+{{skippedNote}}
+{% endif %}
 
 ## Distribution
 

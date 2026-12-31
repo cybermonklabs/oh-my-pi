@@ -1493,10 +1493,10 @@ export declare class VcsJjWorkspace {
   workingCopyLabel(signal?: unknown | undefined | null): Promise<string | undefined | null>
   /** Status counts. */
   statusSummary(signal?: unknown | undefined | null): Promise<VcsStatusSummary>
-  /** Render working-copy patch. */
-  diffText(files: Array<string>, snapshot: boolean, signal?: unknown | undefined | null): Promise<string>
-  /** List changed paths. */
-  changedFiles(files: Array<string>, snapshot: boolean, signal?: unknown | undefined | null): Promise<Array<string>>
+  /** Render working-copy patch, with the paths a snapshot left out of it. */
+  diffText(files: Array<string>, snapshot: boolean, signal?: unknown | undefined | null): Promise<VcsDiffText>
+  /** List changed paths, with the paths a snapshot left out of them. */
+  changedFiles(files: Array<string>, snapshot: boolean, signal?: unknown | undefined | null): Promise<VcsChangedFiles>
 }
 
 /** Backend-agnostic repository handle for portable VCS reads. */
@@ -1525,14 +1525,20 @@ export declare class VcsRepo {
   statusSummary(signal?: unknown | undefined | null): Promise<VcsStatusSummary>
   /** Porcelain status. */
   statusPorcelain(options: VcsStatusOptions, signal?: unknown | undefined | null): Promise<string>
-  /** Render a patch. */
-  diffText(options: VcsDiffOptions, signal?: unknown | undefined | null): Promise<string>
-  /** Changed paths. */
-  changedFiles(options: VcsDiffOptions, signal?: unknown | undefined | null): Promise<Array<string>>
-  /** Per-file line counts. */
-  numstat(options: VcsDiffOptions, signal?: unknown | undefined | null): Promise<Array<VcsNumstatEntry>>
-  /** Every working-copy change since the last commit. */
-  uncommittedDiff(files: Array<string>, signal?: unknown | undefined | null): Promise<string>
+  /** Render a patch, with the paths a Jujutsu snapshot left out of it. */
+  diffText(options: VcsDiffOptions, signal?: unknown | undefined | null): Promise<VcsDiffText>
+  /** Changed paths, with the paths a Jujutsu snapshot left out of them. */
+  changedFiles(options: VcsDiffOptions, signal?: unknown | undefined | null): Promise<VcsChangedFiles>
+  /**
+   * Per-file line counts, with the paths a Jujutsu snapshot left out of
+   * them.
+   */
+  numstat(options: VcsDiffOptions, signal?: unknown | undefined | null): Promise<VcsNumstat>
+  /**
+   * Every working-copy change since the last commit, with the paths a
+   * Jujutsu snapshot left out of it.
+   */
+  uncommittedDiff(files: Array<string>, signal?: unknown | undefined | null): Promise<VcsDiffText>
   /** Recent subjects. */
   logSubjects(count: number, signal?: unknown | undefined | null): Promise<Array<string>>
   /** Recent one-line commits. */
@@ -6615,6 +6621,12 @@ export interface VcsBlobChange {
   newMode?: string
 }
 
+/** Changed paths, with the paths a Jujutsu snapshot left out of them. */
+export interface VcsChangedFiles {
+  paths: Array<string>
+  skipped: Array<VcsSkippedPath>
+}
+
 /** Clean options. */
 export interface VcsCleanOptions {
   ignoredOnly?: boolean
@@ -6707,6 +6719,12 @@ export interface VcsDiffOptions {
    * renderer only).
    */
   skipLargeFiles?: boolean
+}
+
+/** A patch, with the paths a Jujutsu snapshot left out of it. */
+export interface VcsDiffText {
+  text: string
+  skipped: Array<VcsSkippedPath>
 }
 
 /** Discover the repository owning a directory. */
@@ -6804,6 +6822,12 @@ export interface VcsLogOptions {
   limit?: number
 }
 
+/** Per-file line counts, with the paths a Jujutsu snapshot left out of them. */
+export interface VcsNumstat {
+  entries: Array<VcsNumstatEntry>
+  skipped: Array<VcsSkippedPath>
+}
+
 /** Per-file line counts. */
 export interface VcsNumstatEntry {
   path: string
@@ -6845,6 +6869,24 @@ export interface VcsRestoreOptions {
 export interface VcsShowResult {
   data: Buffer
   truncated: boolean
+}
+
+/**
+ * A path a Jujutsu snapshot left out of the working-copy commit: jj does not
+ * track it, as Git does not track an untracked file.
+ */
+export interface VcsSkippedPath {
+  /**
+   * Workspace-relative path; a byte that is not UTF-8 reads U+FFFD, and a
+   * directory left out whole ends in `/`.
+   */
+  path: string
+  /** `"notUtf8"`, `"tooLarge"` or `"notAutoTracked"`. */
+  reason: string
+  /** For `"tooLarge"`: the file's size in bytes. */
+  size?: number
+  /** For `"tooLarge"`: the limit it is over, in bytes. */
+  limit?: number
 }
 
 /** Status query options. */

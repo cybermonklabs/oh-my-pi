@@ -127,6 +127,7 @@ export function buildReviewPrompt(target: ResolvedReviewTarget, additionalInstru
 	return prompt.render(reviewRequestTemplate, {
 		mode: target.mode,
 		repository: target.repository,
+		skippedNote: target.skippedNote,
 		files,
 		excluded: target.snapshot.excluded,
 		totalAdded: target.snapshot.totalAdded,
