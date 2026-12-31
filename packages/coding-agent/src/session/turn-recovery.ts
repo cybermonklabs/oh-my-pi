@@ -456,6 +456,12 @@ function isSchemaEnforcementFailure({ stopDetails }: AssistantMessage): boolean 
 const FALLBACK_RETURN_CACHE_MARGIN_MS = 5 * 60 * 1000;
 
 /**
+ * The end of the reason the router gives when the hold of `retry.fallbackReturn: compaction` passes over the
+ * requested model. The move the router then records is the hold's own, not a cause of it.
+ */
+const FALLBACK_HOLD_WAIT_REASON = " waits for the next compaction (retry.fallbackReturn: compaction)";
+
+/**
  * The `scheduleAgentContinue` sources of a run that continues a failed or broken call: a retry, `/retry`, a stall,
  * an empty, unexpected or length stop, a malformed function call, and a context overflow resent after a shake, a
  * compaction or a context promotion. Such a run is routed as without the hold of `retry.fallbackReturn`, so the
@@ -3415,8 +3421,13 @@ export class TurnRecovery {
 	 * ({@link holdsFallback}); with none recorded there, another session's cooldown of `requested` moved this one,
 	 * and that holds too, unless the router's newest move to a fallback there names another trigger than a failed or
 	 * cooling request (the usage check before a turn, a missing credential, the effort cap) or `requested` refused the
-	 * content: those hold nothing. The router's own records of its moves and returns ({@link isRouterModelChange}) are
-	 * no choice: they end nothing and are read past. A compaction `requested` cannot read (an OpenAI native one) would
+	 * content: those hold nothing. With no cooldown and no move of the router recorded there, nothing moved the
+	 * session: the other model's replies came from where it was before it chose `requested` (a prewalk's planner in a
+	 * session `/new` opened, which records no model), and hold nothing, also after a failed request of `requested` that
+	 * left it where it was (a thinking loop, a rate limit kept on its model). The move the router records when the hold
+	 * passes over `requested` ({@link FALLBACK_HOLD_WAIT_REASON}) is the hold's own, and counts as no move. The
+	 * router's own records of its moves and returns ({@link isRouterModelChange}) are no choice: they end nothing and
+	 * are read past. A compaction `requested` cannot read (an OpenAI native one) would
 	 * hand it the messages before it, so it ends nothing, and the read goes on past it (the whole branch, not the
 	 * cut: such a compaction is the serving model's cut) with no early return after it: the next automatic compaction
 	 * writes none while `requested` reads the session's routes. An automatic switch (a prewalk or a context promotion)
@@ -3483,6 +3494,12 @@ export class TurnRecovery {
 						entry.resolvedModelIsFallback === true &&
 						(moveAt === undefined || (moveAt.index === index + 1 && moveAt.model === entry.model))
 					) {
+						// The hold's own move, with the entries the effort cap added to it, is no cause of a hold.
+						if (entry.fallback?.reason?.endsWith(FALLBACK_HOLD_WAIT_REASON)) {
+							moveTrigger = undefined;
+							moveAt = undefined;
+							continue;
+						}
 						moveTrigger = entry.fallback?.trigger ?? null;
 						moveAt = { index, model: entry.model };
 					}
@@ -3554,6 +3571,8 @@ export class TurnRecovery {
 			if (failed && AIError.isCyberPolicyRefusal(failed)) return undefined;
 			// Another session's cooldown moved this one: only a move after a failed or cooling request holds.
 			if (moveTrigger && moveTrigger !== "request-error") return undefined;
+			// Nothing moved this session: the replies are those of the model it was on before it chose `requested`.
+			if (moveTrigger === undefined) return undefined;
 		}
 		const maxTokens = cfgRetryFallbackReturnMaxTokens.get(settings);
 		if (pending === "unknown" || maxTokens <= 0 || answer === undefined || unreadable || rewritten) return staying;
@@ -3723,7 +3742,7 @@ export class TurnRecovery {
 							const admitted = admitsUsage ? await admitsUsage(candidate, signal) : true;
 							if (admitted !== true || !staying.has(candidate)) return admitted;
 							return {
-								reserve: `${formatModelStringWithRouting(candidate.model)} waits for the next compaction (retry.fallbackReturn: compaction)`,
+								reserve: `${formatModelStringWithRouting(candidate.model)}${FALLBACK_HOLD_WAIT_REASON}`,
 							};
 						}
 					: undefined,
