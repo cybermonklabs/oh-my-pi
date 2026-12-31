@@ -39,6 +39,11 @@
 # clippy.py judge macos, platform-checks c58054df, over its pc-build-macos-head-a1/clippy folder).
 # Each of the six crates was linted whole (exit 0, no unit left unlinted); omp-vcs and omp-xfs had
 # no finding.
+# Then the lines of two findings fixed by e758f039 (the omp-natives clippy fix) were
+# dropped: file_lock/unix.rs clippy::items_after_test_module and shell/change_privacy.rs dead_code.
+# On release 5 (26df7a11) the three lines of crates/natives/src/held_files/mod.rs were added:
+# release 5's held-files code has these findings where macOS builds it (platform-checks run
+# 53261605415 on 45bbecf6, its clippy-lines-macos.txt).
 omp-shell	crates/shell/src/bash/engine.rs	clippy::missing_const_for_fn	1	this could be a `const fn`
 omp-shell	crates/shell/src/bash/mod.rs	unused_imports	1	unused import: `crate::bash::vm::input_tally`
 omp-shell	crates/shell/src/sys/mod.rs	clippy::trivially_copy_pass_by_ref	1	this argument (4 byte) is passed by reference, but would be more efficient if passed by value (limit: 8 byte)
@@ -56,7 +61,8 @@ omp-natives	crates/natives/src/desktop/macos/applications.rs	clippy::single_opti
 omp-natives	crates/natives/src/desktop/macos/date.rs	clippy::suboptimal_flops	1	multiply and add expressions may be calculated more efficiently and accurately
 omp-natives	crates/natives/src/desktop/macos/release_guard.rs	clippy::semicolon_if_nothing_returned	1	consider adding a `;` to the last statement for consistent formatting
 omp-natives	crates/natives/src/desktop/macos/skylight.rs	clippy::unchecked_time_subtraction	1	unchecked subtraction of a `Duration`
-omp-natives	crates/natives/src/file_lock/unix.rs	clippy::items_after_test_module	1	items after a test module
 omp-natives	crates/natives/src/fs_publication.rs	clippy::missing_const_for_fn	1	this could be a `const fn`
+omp-natives	crates/natives/src/held_files/mod.rs	clippy::missing_const_for_fn	5	this could be a `const fn`
+omp-natives	crates/natives/src/held_files/mod.rs	clippy::unnecessary_wraps	2	this function's return value is unnecessary
+omp-natives	crates/natives/src/held_files/mod.rs	dead_code	1	function `check_sqlite_mutation` is never used
 omp-natives	crates/natives/src/shell/change_privacy.rs	clippy::unused_self	1	unused `self` argument
-omp-natives	crates/natives/src/shell/change_privacy.rs	dead_code	1	function `is_credential_file_name` is never used
