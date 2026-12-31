@@ -4553,7 +4553,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 		// Observe-only work does not hold a run. In external hosts it can only ride a live step.
 		this.yieldQueue.register<AsyncNotifyEntry>("passive-job-notify", {
-			skipIdleFlush: this.backgroundLifecycle === "externalHost",
+			skipIdleFlush: this.#dropsPassiveResults,
 			isStale: staleNotify,
 			build: buildAsyncNotifyBatchMessage,
 		});
@@ -4587,7 +4587,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.setAsideMessageProvider(boundary => {
 			// A passive result not yet presented when the final answer is ready belongs
 			// to explicit wait/proc inspection, not another model call at the stop boundary.
-			if (boundary === "stop" && this.backgroundLifecycle === "externalHost" && !this.#wakeSources()) {
+			if (boundary === "stop" && this.#dropsPassiveResults && !this.#wakeSources()) {
 				this.#closePassiveDeliveries();
 			}
 			// A subagent whose messages get turns of their own (its run holds them,
@@ -4849,7 +4849,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.yieldQueue.register("async-result", dispatch);
 			this.yieldQueue.register("passive-job-result", {
 				...dispatch,
-				skipIdleFlush: this.backgroundLifecycle === "externalHost",
+				skipIdleFlush: this.#dropsPassiveResults,
 			});
 		}
 		// Wake sources that change without a session event: a job settling (cancelled ones
@@ -5561,6 +5561,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Host policy inherited by forks and restored tasks. A bare/read-only session is external. */
 	get backgroundLifecycle(): NonNullable<ToolSession["backgroundLifecycle"]> {
 		return this.#evalToolSession?.backgroundLifecycle ?? "externalHost";
+	}
+
+	/**
+	 * An external host runs no turn after a run ends, so an observe-only job's result dies with the run.
+	 * One that takes the turns the agent starts keeps it to start one, as an interactive host does.
+	 */
+	get #dropsPassiveResults(): boolean {
+		return this.backgroundLifecycle === "externalHost" && this.#evalToolSession?.hostTakesAgentTurns !== true;
 	}
 
 	get timedPromotion(): boolean {
@@ -6390,7 +6398,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (current && (current.generation !== job.generation || current.ownerId !== this.#agentId)) return true;
 		return (
 			job.holdsRun === false &&
-			this.backgroundLifecycle === "externalHost" &&
+			this.#dropsPassiveResults &&
 			(!this.#runActive || job.generation <= this.#passiveCutoff)
 		);
 	}
@@ -9599,7 +9607,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Close the open run; without a following `agent_end`, a transition or dispose abandons it. */
 	#closeRun(): void {
 		this.#runActive = false;
-		if (this.backgroundLifecycle === "externalHost") this.#closePassiveDeliveries();
+		if (this.#dropsPassiveResults) this.#closePassiveDeliveries();
 		this.#loopEnd = undefined;
 		this.#emitRunState("idle");
 		const ended = this.#runEnded;
