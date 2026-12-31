@@ -36,7 +36,9 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { shouldDropTruncatedThinkingOnlyAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
+import { cascadeRulesRevision } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
+import { collapsedVariantAliasRevision } from "@oh-my-pi/pi-catalog/compat/collapse";
 import { fallbackCreditTargets } from "@oh-my-pi/pi-catalog/compat/fallback-credit";
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { canCacheTurnEndSideTurn } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
@@ -817,6 +819,13 @@ function passedOverCause(passedOver: string): RetryFallbackCause {
 		reason: passedOver,
 	};
 }
+
+/**
+ * A host check {@link TurnRecovery.routeCandidates}'s chain walk made, with its answer: a configured-auth check
+ * (`hasConfiguredAuth`, which counts credential aliases the available-model array does not) or a dispatch-policy
+ * check (`assertDispatchModel`, a session function that may read state of its own).
+ */
+type RouteWalkCheck = readonly ["auth" | "dispatch", Model, boolean];
 
 /** Owns terminal-stop recovery, automatic retries, and fallback routing. */
 export class TurnRecovery {
@@ -3377,9 +3386,10 @@ export class TurnRecovery {
 	 * `retry.modelFallback` says; the models of `requested`'s fallback chain that resolve and have configured auth,
 	 * and after them the models of each named model's own chain, so a chain is reachable from the end of another.
 	 * A route appears once (routes compare as strings, `@upstream` included). While the session serves on a fallback
-	 * of `requested`, that candidate is a return (`returning`).
+	 * of `requested`, that candidate is a return (`returning`). With `checks`, each configured-auth and dispatch-policy
+	 * check the walk makes is added to it with its answer ({@link routeReaders} asks them again at each read).
 	 */
-	routeCandidates(requested: Model): RouteCandidate[] {
+	routeCandidates(requested: Model, checks?: RouteWalkCheck[]): RouteCandidate[] {
 		const { settings, modelRegistry: registry } = this.#host;
 		const requestedRoute = formatModelStringWithRouting(requested);
 		const requestedSelector = formatRetryFallbackSelector(requested, this.#host.requestedThinkingLevel());
@@ -3394,7 +3404,9 @@ export class TurnRecovery {
 			const { model } = candidate;
 			const route = formatModelStringWithRouting(model);
 			if (routes.has(route) || (offline && model.provider !== requested.provider)) return false;
-			if (!this.#dispatchAllows(model)) return false;
+			const allowed = this.#dispatchAllows(model);
+			checks?.push(["dispatch", model, allowed]);
+			if (!allowed) return false;
 			routes.add(route);
 			candidates.push(candidate);
 			return true;
@@ -3410,8 +3422,12 @@ export class TurnRecovery {
 			}
 		}
 		if (!this.#walksFallbackChains()) return candidates;
-		const usable = (model: Model | undefined): model is Model =>
-			model !== undefined && !disabled.has(model.provider) && registry.hasConfiguredAuth(model);
+		const usable = (model: Model | undefined): model is Model => {
+			if (model === undefined || disabled.has(model.provider)) return false;
+			const configured = registry.hasConfiguredAuth(model);
+			checks?.push(["auth", model, configured]);
+			return configured;
+		};
 		const walked: Array<{ selector: string; model: Model }> = [{ selector: requestedSelector, model: requested }];
 		for (let index = 0; index < walked.length; index++) {
 			const { selector, model: from } = walked[index]!;
@@ -3435,15 +3451,30 @@ export class TurnRecovery {
 		return candidates;
 	}
 
-	/** The last {@link routeReaders} list, and the inputs of the walk that built it. */
-	#keptRouteReaders: { key: string; catalog: readonly Model[]; models: readonly Model[] } | undefined;
+	/** The last {@link routeReaders} list, the inputs of the walk that built it, and each host check it made. */
+	#keptRouteReaders:
+		| {
+				key: string;
+				catalog: readonly Model[];
+				available: object | undefined;
+				models: readonly Model[];
+				checks: readonly RouteWalkCheck[];
+		  }
+		| undefined;
 
 	/**
 	 * The models of {@link routeCandidates} for `requested`, kept between calls: compaction asks on every read of its
-	 * settings. The list is built again when an input of the walk changes: the requested model or its thinking level,
-	 * the settings (fallback chains, `retry.modelFallback`, offline mode, disabled providers), the catalog, the stored
-	 * logins, a spent quota, the pinned role, a disabled fallback, or the role the session's model was chosen as. The
-	 * session's dispatch policy ({@link TurnRecoveryHost.assertDispatchModel}) is asked only when the list is built.
+	 * settings. The list is built again when an input of the walk changes: the requested model (by identity: a model at
+	 * the same route can have another API, which the remote check reads) or its thinking level, the settings (fallback
+	 * chains, `retry.modelFallback`, offline mode, disabled providers), offline the serving model's provider (whose
+	 * entries alone the walk keeps), the catalog and which of its providers are available (a runtime API key can make an
+	 * entry resolve that resolved to nothing), the stored logins, the model usage order a bare model id of a role or an
+	 * entry resolves by, the process-wide selector rules and collapsed-variant aliases an entry resolves through (by
+	 * their revisions), a spent quota, the pinned role, a disabled fallback, the role the session's model was chosen as,
+	 * or the answer of a host check the walk made. The checks are asked again at each call, one lookup each and no walk:
+	 * a configured-auth answer changes with no stored login for a runtime API key (`--api-key`, bound to the shared auth
+	 * storage at an ACP `session/new`), an alias environment key or a pause of a provider with no stored credential, and
+	 * a dispatch policy may read live state.
 	 */
 	routeReaders(requested: Model): readonly Model[] {
 		// With no chain to walk and no Fireworks Standard model to add, the requested model is the only route.
@@ -3451,21 +3482,45 @@ export class TurnRecovery {
 		if (!fireworksFast && !this.#walksFallbackChains()) return [requested];
 		const { settings, modelRegistry: registry } = this.#host;
 		const catalog = registry.getAll("all");
+		// After getAll: the registry knows its providers' availability once the catalog is composed.
+		const available = registry.availableCatalogRevision;
 		const key = JSON.stringify([
 			formatModelStringWithRouting(requested),
 			this.#host.requestedThinkingLevel() ?? null,
 			settings.revision,
 			registry.authStorage.credentials.generation,
+			settings.getStorage()?.getModelUsageOrder().join("\n") ?? null,
+			cascadeRulesRevision(),
+			collapsedVariantAliasRevision(),
 			this.#spentQuotaProvider !== undefined,
 			this.#pinnedRole ?? null,
 			this.#host.modelFallbackDisabled?.() === true,
 			this.#ownRole() ?? null,
+			cfgOffline.get(settings) ? (this.#host.model()?.provider ?? null) : null,
 		]);
 		const kept = this.#keptRouteReaders;
-		if (kept?.key === key && kept.catalog === catalog) return kept.models;
-		const models = this.routeCandidates(requested).map(candidate => candidate.model);
-		this.#keptRouteReaders = { key, catalog, models };
+		if (
+			kept?.models[0] === requested &&
+			kept.key === key &&
+			kept.catalog === catalog &&
+			kept.available === available &&
+			this.#sameChecks(kept.checks)
+		) {
+			return kept.models;
+		}
+		const checks: RouteWalkCheck[] = [];
+		const models = this.routeCandidates(requested, checks).map(candidate => candidate.model);
+		this.#keptRouteReaders = { key, catalog, available, models, checks };
 		return models;
+	}
+
+	/** Whether each host check of a cached walk still answers the same ({@link RouteWalkCheck}). */
+	#sameChecks(checks: readonly RouteWalkCheck[]): boolean {
+		const registry = this.#host.modelRegistry;
+		return checks.every(
+			([kind, model, answer]) =>
+				(kind === "auth" ? registry.hasConfiguredAuth(model) : this.#dispatchAllows(model)) === answer,
+		);
 	}
 
 	/** Whether {@link routeCandidates} walks the fallback chains: `retry.modelFallback` on, fallback not disabled, a chain set. */
