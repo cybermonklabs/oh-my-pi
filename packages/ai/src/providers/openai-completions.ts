@@ -71,6 +71,7 @@ import {
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
 import {
+	armRequestTimer,
 	getOpenAIStreamFirstEventTimeoutMs,
 	getOpenAIStreamIdleTimeoutMs,
 	iterateWithIdleTimeout,
@@ -1143,11 +1144,10 @@ const streamOpenAICompletionsOnce = (
 					headers: requestHeaders,
 					body: params,
 				};
-				let requestTimeout: NodeJS.Timeout | undefined;
+				let disarmRequestTimer: (() => void) | undefined;
 				if (requestTimeoutMs !== undefined) {
-					requestTimeout = setTimeout(
-						() => abortTracker.abortLocally(firstEventTimeoutAbortError),
-						requestTimeoutMs,
+					disarmRequestTimer = armRequestTimer(requestSignal, requestTimeoutMs, () =>
+						abortTracker.abortLocally(firstEventTimeoutAbortError),
 					);
 				}
 				try {
@@ -1184,13 +1184,13 @@ const streamOpenAICompletionsOnce = (
 					responseHeaders = response.headers;
 					// Disarm the first-event watchdog as soon as headers arrive — a slow
 					// onResponse callback must not abort an already-connected stream.
-					clearTimeout(requestTimeout);
+					disarmRequestTimer?.();
 					await notifyProviderResponse(options, response, model, requestId);
 					return events;
 				} finally {
 					// Headers arrived (or the request failed); from here the
 					// first-event deadline is enforced by `iterateWithIdleTimeout`.
-					clearTimeout(requestTimeout);
+					disarmRequestTimer?.();
 				}
 			};
 			// Wraps every send, so the reasoning-effort and strict-tools fallbacks below recover too.

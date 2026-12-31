@@ -17,6 +17,7 @@ import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
 import {
+	armRequestTimer,
 	getOpenAIStreamFirstEventTimeoutMs,
 	getOpenAIStreamIdleTimeoutMs,
 	iterateWithIdleTimeout,
@@ -139,11 +140,10 @@ const streamAzureOpenAIResponsesOnce = (
 			const attemptedReasoningEffortFallbacks = new Set<string>();
 			let openaiStream: AsyncIterable<ResponseStreamEvent>;
 			while (true) {
-				let requestTimeout: NodeJS.Timeout | undefined;
+				let disarmRequestTimer: (() => void) | undefined;
 				if (requestTimeoutMs !== undefined) {
-					requestTimeout = setTimeout(
-						() => abortTracker.abortLocally(firstEventTimeoutAbortError),
-						requestTimeoutMs,
+					disarmRequestTimer = armRequestTimer(requestSignal, requestTimeoutMs, () =>
+						abortTracker.abortLocally(firstEventTimeoutAbortError),
 					);
 				}
 				try {
@@ -176,7 +176,7 @@ const streamAzureOpenAIResponsesOnce = (
 					applyOpenAIReasoningEffortFallback(params, reasoningEffortFallback);
 					rawRequestDump.body = params;
 				} finally {
-					if (requestTimeout !== undefined) clearTimeout(requestTimeout);
+					disarmRequestTimer?.();
 				}
 			}
 			stream.push({ type: "start", partial: output });

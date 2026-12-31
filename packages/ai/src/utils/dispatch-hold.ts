@@ -27,3 +27,21 @@ export async function dispatchWhenOpen<T>(
 	signal?.throwIfAborted();
 	return send();
 }
+
+/**
+ * Runs `prepare` until `hold` lets a request go right after it, and returns what the last run made. For something a
+ * request carries that goes stale, an attestation or a token: a wait at the hold makes it anew.
+ */
+export async function preparedWhenOpen<T>(
+	hold: (() => void | Promise<void>) | undefined,
+	signal: AbortSignal | null | undefined,
+	prepare: () => Promise<T>,
+): Promise<T> {
+	for (let asks = 1; ; asks++) {
+		const prepared = await prepare();
+		signal?.throwIfAborted();
+		const held = asks < MAX_HOLD_ASKS ? hold?.() : undefined;
+		if (!held || Bun.peek.status(held) === "fulfilled") return prepared;
+		await raceWithSignal(held, signal ?? undefined);
+	}
+}

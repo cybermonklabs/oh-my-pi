@@ -1,5 +1,6 @@
 import type { IncomingMessage } from "node:http";
 import type { RawSseEvent } from "../types";
+import { dispatchWhenOpen } from "../utils/dispatch-hold";
 import { createRequestDebugSession, isRequestDebugEnabled, type RequestDebugResponseLog } from "../utils/request-debug";
 import { notifyRawSseEvent } from "../utils/sse-debug";
 import {
@@ -55,6 +56,8 @@ export type ResponsesWebSocketExchange =
 			send: Record<string, unknown>;
 			more?: readonly Record<string, unknown>[];
 			onWire?: (url: string, headers: Record<string, string>, payload: string | Uint8Array) => void;
+			/** The request's `beforeDispatch`, asked again in the step `send` goes out. */
+			hold?: () => void | Promise<void>;
 	  }
 	| { receive: true };
 
@@ -163,6 +166,8 @@ export class ResponsesWebSocketConnection {
 	#closedError?: ResponsesWebSocketTransportError;
 	#activeRequest = false;
 	#streamObserver?: (event: RawSseEvent) => void;
+	/** Observer reports of frames that arrived while {@link sendControl} hands one to the socket. */
+	#reportsAfterSend: (() => void)[] | undefined;
 	#heartbeatInterval?: NodeJS.Timeout;
 	#removePongListener?: () => void;
 	#handshakeHeaders?: Headers;
@@ -420,11 +425,11 @@ export class ResponsesWebSocketConnection {
 			const payload = typeof data === "string" ? data : "";
 			const raw = [`: ws ← (parse-error: ${reason})`];
 			if (payload) raw.push(`data: ${payload}`);
-			notifyRawSseEvent(this.#streamObserver, { event: "parse_error", data: payload, raw });
+			this.#reportInbound(observer => notifyRawSseEvent(observer, { event: "parse_error", data: payload, raw }));
 			this.#push(new ResponsesWebSocketTransportError("protocol", "stream", String(error), { cause: error }));
 			return;
 		}
-		notifyFrame(this.#streamObserver, parsed, text, "←");
+		this.#reportInbound(observer => notifyFrame(observer, parsed, text, "←"));
 		const control = this.#options.controlFrames?.consume(parsed);
 		if (control instanceof Error) {
 			if (this.#activeRequest) this.#push(control);
@@ -478,19 +483,21 @@ export class ResponsesWebSocketConnection {
 					? await debugSession.openResponseLog("WebSocket 101 Switching Protocols", this.#handshakeHeaders)
 					: undefined;
 				const onWire = exchange.onWire;
-				this.sendControl(
-					exchange.send,
-					onWire
-						? payload => {
-								try {
-									onWire(this.#options.url, this.#options.headers, payload);
-								} catch {
-									// An observer must neither refuse the request nor log a raw request.
+				await dispatchWhenOpen(exchange.hold, signal, () => {
+					this.sendControl(
+						exchange.send,
+						onWire
+							? payload => {
+									try {
+										onWire(this.#options.url, this.#options.headers, payload);
+									} catch {
+										// An observer must neither refuse the request nor log a raw request.
+									}
 								}
-							}
-						: undefined,
-				);
-				if (exchange.more) for (const frame of exchange.more) this.sendControl(frame);
+							: undefined,
+					);
+					if (exchange.more) for (const frame of exchange.more) this.sendControl(frame);
+				});
 				onSent?.();
 			}
 			let sawFirstEvent = false;
@@ -577,31 +584,46 @@ export class ResponsesWebSocketConnection {
 		}
 	}
 
-	/** Hand `frame` to the socket; `onSent` is called synchronously with the sent message once the socket has taken it. */
+	/**
+	 * Hand `frame` to the socket; `onSent` is called synchronously with the sent message once the socket has taken it,
+	 * and then the raw-stream observer. It runs caller code, so it hears of no frame that a refused send kept back.
+	 */
 	sendControl(frame: Record<string, unknown>, onSent?: (payload: string | Uint8Array) => void): void {
-		let payload: string | Uint8Array;
-		if (this.#options.codec) payload = this.#options.codec.encode(frame);
-		else {
-			payload = JSON.stringify(frame);
-			notifyFrame(this.#streamObserver, frame, payload, "→");
-		}
+		const codec = this.#options.codec;
+		const payload = codec ? codec.encode(frame) : JSON.stringify(frame);
 		const socket = this.#socket;
 		if (!socket || socket.readyState !== WebSocket.OPEN || this.#closedError) {
 			throw new ResponsesWebSocketTransportError("unavailable", "stream", "websocket connection is unavailable", {
 				cause: this.#closedError?.cause,
 			});
 		}
+		const arrived: (() => void)[] = [];
+		this.#reportsAfterSend = arrived;
 		try {
-			socket.send(payload);
-		} catch (error) {
-			throw new ResponsesWebSocketTransportError(
-				"send",
-				"stream",
-				`websocket send failed: ${error instanceof Error ? error.message : String(error)}`,
-				{ cause: error },
-			);
+			try {
+				socket.send(payload);
+			} catch (error) {
+				throw new ResponsesWebSocketTransportError(
+					"send",
+					"stream",
+					`websocket send failed: ${error instanceof Error ? error.message : String(error)}`,
+					{ cause: error },
+				);
+			}
+			onSent?.(payload);
+			if (typeof payload === "string") notifyFrame(this.#streamObserver, frame, payload, "→");
+		} finally {
+			this.#reportsAfterSend = undefined;
+			for (const report of arrived) report();
 		}
-		onSent?.(payload);
+	}
+
+	/** Tells the raw-stream observer of an inbound frame; one that arrives within a send is told after the sent frame. */
+	#reportInbound(notify: (observer: (event: RawSseEvent) => void) => void): void {
+		const observer = this.#streamObserver;
+		if (!observer) return;
+		if (this.#reportsAfterSend) this.#reportsAfterSend.push(() => notify(observer));
+		else notify(observer);
 	}
 
 	#retire(error: ResponsesWebSocketTransportError, reason: string): void {

@@ -67,9 +67,10 @@ import { clearStreamingPartialJson, kStreamingLastParseLen, kStreamingPartialJso
 import { hasVisibleAssistantContent } from "../utils/empty-completion-retry";
 import { rawSseEvent } from "../utils/sse-debug";
 import { AssistantMessageEventStream } from "../utils/event-stream";
-import { dispatchWhenOpen } from "../utils/dispatch-hold";
+import { dispatchWhenOpen, preparedWhenOpen } from "../utils/dispatch-hold";
 import { escapeHarmonyControlTokens, isHarmonyDialectModel } from "../utils/harmony-leak";
 import { ToolInputLoopDetector } from "../utils/tool-input-loop";
+import { awaitDispatchHold } from "../utils/transport-fetch";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
 import {
 	armPreResponseTimeout,
@@ -1944,6 +1945,8 @@ async function openCodexWebSocketTransport(
 	transport: CodexTransport;
 }> {
 	const onSseEvent = codexRawEventObserver(options, model);
+	const hold = options?.beforeDispatch;
+	await awaitDispatchHold(model, hold, requestSetup.requestSignal);
 	let canAppendBeforeRequest = websocketState.canAppend === true;
 	let chainedBody = buildCodexChainedRequestBody(requestContext.transformedBody, websocketState);
 	const websocketHeaders = createCodexHeaders(
@@ -1957,9 +1960,15 @@ async function openCodexWebSocketTransport(
 		requestContext.turnState,
 		requestContext.responsesLite,
 		requestContext.requestMetadata,
-		await getCodexAttestationHeader(requestContext.accountId),
+		undefined,
 		requestContext.transformedBody,
 	);
+	const connectionOptions: CodexWebSocketOpenOptions = {
+		signal: requestSetup.requestSignal,
+		captureResponseHeaders: options?.onResponse !== undefined,
+		beforeDispatch: hold,
+		accountId: requestContext.accountId,
+	};
 	// One socket carries one request at a time. While another request on this
 	// session streams over it, reusing, replacing, or closing it would cut that
 	// request off, so this one goes over SSE instead.
@@ -1978,7 +1987,7 @@ async function openCodexWebSocketTransport(
 		toWebSocketUrl(requestContext.url),
 		websocketHeaders,
 		model.provider,
-		{ signal: requestSetup.requestSignal, captureResponseHeaders: options?.onResponse !== undefined },
+		connectionOptions,
 	);
 	let releaseReservation = websocketConnection.reserveForRequest();
 	try {
@@ -2045,7 +2054,7 @@ async function openCodexWebSocketTransport(
 					toWebSocketUrl(requestContext.url),
 					websocketHeaders,
 					model.provider,
-					{ signal: requestSetup.requestSignal, captureResponseHeaders: options?.onResponse !== undefined },
+					connectionOptions,
 				);
 				releaseReservation = websocketConnection.reserveForRequest();
 			}
@@ -2117,6 +2126,7 @@ async function openCodexWebSocketTransport(
 				onWire: onWireRequest
 					? (url, wireHeaders, payload) => onWireRequest("websocket", model, url, wireHeaders, payload)
 					: undefined,
+				hold,
 			},
 			timeouts,
 			requestSetup.requestSignal,
@@ -2205,6 +2215,7 @@ async function openCodexSseTransport(
 					? response => notifyProviderResponse(options, response, model, response.headers.get("x-request-id"))
 					: undefined,
 				retry => notifyProviderRetry(options, model, retry),
+				options?.beforeDispatch,
 			),
 		);
 	};
@@ -2640,8 +2651,11 @@ class CodexStreamProcessor {
 			return;
 		}
 		this.#steerConnection = connection;
-		this.#steerPump = new CodexSteerPump(source, connection, messages =>
-			toSteerInputItems(convertMessages(this.model, { messages: [...messages] })),
+		this.#steerPump = new CodexSteerPump(
+			source,
+			connection,
+			messages => toSteerInputItems(convertMessages(this.model, { messages: [...messages] })),
+			this.options?.beforeDispatch,
 		);
 		this.#steerPump.start(responseId);
 	}
@@ -3700,7 +3714,6 @@ export async function prewarmOpenAICodexResponses(
 	const codexClientVersion = getCodexClientVersion();
 	const requestIdentity = createCodexCompatibilityIdentity(metadataSession);
 	requestIdentity.affinitySessionId = normalizeOpenAIPromptCacheKey(resolveCacheAffinitySessionId(options));
-	const attestation = await getCodexAttestationHeader(accountId);
 	const routedRequest: Pick<RequestBody, "model" | "service_tier"> = {
 		model: model.requestModelId ?? model.id,
 	};
@@ -3719,7 +3732,7 @@ export async function prewarmOpenAICodexResponses(
 		turnState,
 		responsesLite,
 		requestIdentity,
-		attestation,
+		undefined,
 		routedRequest,
 	);
 	const existing = state.connection;
@@ -3753,6 +3766,7 @@ export async function prewarmOpenAICodexResponses(
 				signal: options?.signal,
 				captureResponseHeaders: options?.captureResponseHeaders,
 				beforeDispatch: options?.beforeDispatch,
+				accountId,
 			},
 		);
 	} catch (error) {
@@ -4156,6 +4170,8 @@ type CodexWebSocketExchange =
 			send: Record<string, unknown>;
 			/** Sees the request frame's exact message once the socket took it. */
 			onWire?: (url: string, headers: Record<string, string>, payload: string | Uint8Array) => void;
+			/** The request's `beforeDispatch`, asked again in the step the frame goes out. */
+			hold?: StreamOptions["beforeDispatch"];
 	  }
 	/** Read the successor the server creates from accepted steering; nothing is sent. */
 	| { attachSteerIds: readonly string[] };
@@ -4432,17 +4448,22 @@ function translateCodexWebSocketError(error: unknown): unknown {
 	return new CodexWebSocketTransportError(message, { cause: error.cause ?? error });
 }
 
+interface CodexWebSocketOpenOptions {
+	signal?: AbortSignal;
+	captureResponseHeaders?: boolean;
+	/** Asked right before a socket opens. */
+	beforeDispatch?: StreamOptions["beforeDispatch"];
+	/** The account a socket's attestation is minted for. */
+	accountId: string | undefined;
+}
+
 async function getOrCreateCodexWebSocketConnection(
 	state: CodexWebSocketSessionState,
 	turnState: CodexTurnStateCell,
 	url: string,
 	headers: Headers,
 	provider: string,
-	options: {
-		signal?: AbortSignal;
-		captureResponseHeaders?: boolean;
-		beforeDispatch?: StreamOptions["beforeDispatch"];
-	},
+	options: CodexWebSocketOpenOptions,
 ): Promise<CodexWebSocketConnection> {
 	const proxy = getProxyForUrl(provider, new URL(url));
 	const headerRecord = headersToRecord(headers);
@@ -4489,6 +4510,10 @@ async function getOrCreateCodexWebSocketConnection(
 		}
 	}
 	const found = state.connection;
+	const attestation = await preparedWhenOpen(options.beforeDispatch, options.signal, () =>
+		getCodexAttestationHeader(options.accountId),
+	);
+	if (attestation) headerRecord[OPENAI_HEADERS.ATTESTATION] = attestation;
 	const opened = await dispatchWhenOpen(options.beforeDispatch, options.signal, async () => {
 		// Another caller moved the session on while this one waited: look at what it left.
 		if (state.connection !== found) return undefined;
@@ -4528,6 +4553,7 @@ async function openCodexSseEventStream(
 	fetchOverride?: FetchImpl,
 	onResponse?: (response: Response) => Promise<void>,
 	onRetry?: (retry: FetchRetry) => void,
+	hold?: StreamOptions["beforeDispatch"],
 ): Promise<AsyncGenerator<Record<string, unknown>>> {
 	const headers = createCodexHeaders(
 		requestHeaders,
@@ -4540,7 +4566,7 @@ async function openCodexSseEventStream(
 		turnState,
 		responsesLite,
 		requestMetadata,
-		await getCodexAttestationHeader(accountId),
+		await preparedWhenOpen(hold, signal, () => getCodexAttestationHeader(accountId)),
 		body,
 	);
 	// `wrapCodexSseStream` arms the iterator-level idle watchdog only after this

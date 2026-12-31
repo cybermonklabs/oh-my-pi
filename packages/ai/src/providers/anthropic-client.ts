@@ -27,6 +27,7 @@ import { AnthropicApiError, AnthropicConnectionError, AnthropicConnectionTimeout
 export { AnthropicApiError, AnthropicConnectionError, AnthropicConnectionTimeoutError };
 
 import type { FetchImpl } from "../types";
+import { armRequestTimer, reportRequestHeld } from "../utils/idle-iterator";
 import { getShouldRetryFromHeaders } from "../utils/retry-after";
 import type { MessageCreateParams } from "./anthropic-wire";
 
@@ -318,10 +319,15 @@ export class AnthropicHttpClient {
 	): Promise<Response> {
 		const controller = new AbortController();
 		let timedOut = false;
-		const timer = setTimeout(() => {
-			timedOut = true;
-			controller.abort();
-		}, timeoutMs);
+		const disarm = armRequestTimer(
+			controller.signal,
+			timeoutMs,
+			() => {
+				timedOut = true;
+				controller.abort();
+			},
+			wait => reportRequestHeld(callerSignal, wait),
+		);
 		const onAbort = () => controller.abort();
 		callerSignal?.addEventListener("abort", onAbort, { once: true });
 		try {
@@ -336,7 +342,7 @@ export class AnthropicHttpClient {
 			if (timedOut && !callerSignal?.aborted) throw new AIError.AnthropicConnectionTimeoutError();
 			throw error;
 		} finally {
-			clearTimeout(timer);
+			disarm();
 			callerSignal?.removeEventListener("abort", onAbort);
 		}
 	}

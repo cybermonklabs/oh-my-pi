@@ -108,10 +108,12 @@ import {
 	type RawHttpRequestDump,
 } from "../utils/http-inspector";
 import {
+	armRequestTimer,
 	getStreamFirstEventTimeoutMs,
 	getStreamIdleTimeoutMs,
 	iterateWithIdleTimeout,
 	iterateWithTerminalGrace,
+	reportRequestHeld,
 } from "../utils/idle-iterator";
 import {
 	ANTHROPIC_SLOW_USAGE_LIMIT,
@@ -2377,11 +2379,14 @@ const streamAnthropicOnce = (
 				let armedKeepalive: { sessionId: string; requestId: string } | undefined;
 
 				try {
-					let requestTimeout: NodeJS.Timeout | undefined;
+					let disarmRequestTimer: (() => void) | undefined;
 					if (requestTimeoutMs !== undefined) {
-						requestTimeout = setTimeout(
-							() => activeAbortTracker.abortLocally(firstEventTimeoutAbortError),
+						disarmRequestTimer = armRequestTimer(
+							activeAbortTracker.requestSignal,
 							requestTimeoutMs,
+							() => activeAbortTracker.abortLocally(firstEventTimeoutAbortError),
+							// Bedrock's compaction runs this under the shared stream watchdog.
+							wait => reportRequestHeld(options?.signal, wait),
 						);
 					}
 					let streamResponse: AnthropicStreamResponse;
@@ -2395,7 +2400,7 @@ const streamAnthropicOnce = (
 						}
 						throw error;
 					} finally {
-						clearTimeout(requestTimeout);
+						disarmRequestTimer?.();
 					}
 					const { response, requestId } = streamResponse;
 					capture = streamResponse.capture;
