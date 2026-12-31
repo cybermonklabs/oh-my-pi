@@ -2783,8 +2783,12 @@ impl Destination {
 		}
 		#[cfg(not(unix))]
 		{
+			// A Windows pipe's metadata reads as a regular file's (`is_file`):
+			// the handle's type decides first, or output to a pipe is held
+			// back in blocks.
 			Self {
-				regular_file: matches!(file, OpenFile::File(f) if f.metadata().is_ok_and(|m| m.is_file())),
+				regular_file: !is_pipe_file(file)
+					&& matches!(file, OpenFile::File(f) if f.metadata().is_ok_and(|m| m.is_file())),
 			}
 		}
 	}
