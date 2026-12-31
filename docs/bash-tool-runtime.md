@@ -218,7 +218,7 @@ A waiting interpreter serves a command for the same interpreter binary, options 
 - CPython before 3.10 and other implementations (PyPy), and a `python` that is a script (pyenv and asdf shims) or a program that starts another interpreter (mise shims);
 - interactive sessions (`-i`, `PYTHONINSPECT`, a terminal on stdin with no program), `-v`, `-x`, `-X importtime`, long options;
 - a program directory holding a module named like a preloaded one (`json.py`), and an import directory changed since the interpreter started (a `pip install`);
-- `ulimit` limits, and Linux while file-change tracking is on;
+- `ulimit` limits, and Linux while seccomp file-change tracking is on;
 - `PI_DISABLE_WARM_PYTHON=1` in the command's environment.
 
 At most two interpreters wait at a time; one unused for 10 minutes exits.
@@ -255,7 +255,9 @@ The per-command child environment is then built by `buildNonInteractiveEnv()` (`
 - locale pinned to `LANG=C.UTF-8`/`LC_ALL=C.UTF-8` (byte-order collation, `C` numbers and messages, UTF-8 text) over any inherited locale, unless the caller or direnv env sets `LANG` or an `LC_*` variable; macOS ships no `C.UTF-8`, so there `LANG` and every `LC_*` category are `C` except `LC_CTYPE=en_US.UTF-8`, under an empty `LC_ALL`; user `!` commands keep the inherited locale, with the UTF-8 default applied on Windows only when none is set,
 - on Windows, Python UTF-8 stdio defaults (`PYTHONIOENCODING`, `PYTHONUTF8`) are added when neither is inherited or passed.
 
-Without seccomp file tracking (macOS, Windows), the shell adds the hook that reports what a launched Python, Node or Bun changes to `PYTHONPATH`, `NODE_OPTIONS` and `BUN_OPTIONS` of each program it starts, on top of the program's own values. The shell's variables never show it, and `unset PI_TOUCH_HOOK` launches the rest of the command without it.
+Without seccomp file tracking (macOS, Windows, or Linux with `bash.seccompTracking: false`), the shell adds the hook that reports what a launched Python, Node or Bun changes to `PYTHONPATH`, `NODE_OPTIONS` and `BUN_OPTIONS` of each program it starts, on top of the program's own values. The shell's variables never show it, and `unset PI_TOUCH_HOOK` launches the rest of the command without it.
+
+Seccomp file tracking installs a filter on each program the shell launches, and the filter sets `no_new_privs` for that program and every process it starts: a set-user-ID program in that tree (a `sudo` that Python, `make` or `mise` starts) runs without its privileges. With `bash.seccompTracking: false`, or `PI_DISABLE_SECCOMP_TRACKING` on in omp's own environment, each command's environment gets `PI_DISABLE_SECCOMP_TRACKING=1` and the preload hook, and the shell installs no filter on a launch that carries both. An inline or exported `PI_DISABLE_SECCOMP_TRACKING=1` under the default setting, or a launch after `unset PI_TOUCH_HOOK`, keeps the filter, so its writes stay recorded. The cost of turning the filter off: only the shell's own builtins and redirections and the Python, Node and Bun it launches report their writes; writes by every other program (git, compilers, formatters, `make` recipes, Go and other static binaries, C code inside Python) are no longer recorded in the run's changes or the change journal, and commit drafts never preselect them.
 
 ## Streaming and cancellation
 

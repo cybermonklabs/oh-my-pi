@@ -14,7 +14,10 @@ export interface Exited {
 	exitCode: number | null;
 }
 
-/** Runs `cmd` to exit and collects its output. */
+/**
+ * Runs `cmd` to exit and collects its output. A call that fails kills the child and waits for its exit before it
+ * rethrows, so it leaves no process running.
+ */
 export async function spawnText(cmd: string[], { killAfterMs, ...options }: SpawnTextOptions = {}): Promise<Exited> {
 	const child = Bun.spawn(cmd, { ...options, stdout: "pipe", stderr: "pipe" });
 	const timer = killAfterMs ? setTimeout(() => child.kill("SIGKILL"), killAfterMs) : undefined;
@@ -25,6 +28,10 @@ export async function spawnText(cmd: string[], { killAfterMs, ...options }: Spaw
 			child.exited,
 		]);
 		return { stdout, stderr, exitCode };
+	} catch (error) {
+		child.kill("SIGKILL");
+		await child.exited;
+		throw error;
 	} finally {
 		clearTimeout(timer);
 	}

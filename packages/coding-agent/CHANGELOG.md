@@ -311,6 +311,7 @@
 
 - The `bash` tool takes its `cwd` argument again: the command runs in that directory instead of the session directory. A relative `cwd` resolves against the session directory and `/` names the workspace root; a missing directory or a file is an error, and nothing runs. An internal URL directory such as `skill://name` runs through the embedded shell. A leading `cd <path> && …` still selects the directory when `cwd` is omitted. Approval judges a call with `cwd` as `cd <cwd> && <command>`: no `bash.patterns` allow rule approves it outright, and the prompt shows the directory.
 - A GPT-6.2 session, which keeps the `task` and `eval` descriptions it was sent until a compaction, is now told in a hidden note on the next turn when an agent is added, removed or given a new description (agents hub, plugin reload) or when the approved per-call models change; before, it was never told and kept the old lists until a compaction
+- `bash.seccompTracking` (default `true`): set it to `false` to keep the Linux seccomp file-change filter off the programs bash launches. The filter sets `no_new_privs`, so `sudo` and other set-user-ID programs that Python, `make` or `mise` start run without their privileges; with the setting off they keep them, and preload hooks report what Python, Node and Bun write, as on macOS. The cost: with the setting off, writes by other programs (git, compilers, formatters, Go and other static binaries) are not recorded in the bash result's changes or the change journal, so commit drafts do not preselect them.
 
 ## [19.9.0] - 2026-12-29
 

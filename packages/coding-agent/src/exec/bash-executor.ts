@@ -57,6 +57,7 @@ import { touchHookDir } from "../eval/touch-hook/stage";
 import {
 	cfgBashDirenv,
 	cfgBashDirenvLoadTimeoutMs,
+	cfgBashSeccompTracking,
 	cfgShellMinimizer,
 	cfgShellPath,
 	type ShellMinimizerSettings,
@@ -244,6 +245,12 @@ const SAFE_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /** A `scheme://` working directory: it exists only in the embedded shell's injected filesystem. */
 const URL_CWD_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
+
+/**
+ * Keeps Linux syscall tracking, and the `no_new_privs` its filter sets, off a launch when set and not
+ * `""`, `0` or `false` (any case). The shell honours it on a launch that also carries the preload hook.
+ */
+const NO_SECCOMP_ENV = "PI_DISABLE_SECCOMP_TRACKING";
 
 /** First `onTrace` poll of an embedded run, and the floor of its cadence. */
 const TRACE_POLL_MS = 80;
@@ -1047,7 +1054,17 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	// Daemon-backed commands like ovnfs report over the touch channel even on Linux: the writes
 	// happen outside the invoking process tree. Only interpreter preloads are redundant with seccomp.
 	const touchTracked = Boolean(options?.filesystem?.onFileChange);
-	const seccompTracking = touchTracked && hasSeccompTracking();
+	// The seccomp filter sets `no_new_privs`, so a set-user-ID program it covers (a `sudo` that Python or
+	// make starts) runs without its privileges. `bash.seccompTracking: false`, or the variable inherited
+	// on, keeps it off every launch; the interpreter preloads report what Python, Node and Bun write.
+	const inheritedOff = commandEnv[NO_SECCOMP_ENV] ?? shellEnv[NO_SECCOMP_ENV];
+	const seccompOff =
+		!cfgBashSeccompTracking.get(settings) ||
+		(inheritedOff !== undefined &&
+			inheritedOff !== "" &&
+			inheritedOff !== "0" &&
+			inheritedOff.toLowerCase() !== "false");
+	const seccompTracking = touchTracked && !seccompOff && hasSeccompTracking();
 	const preloadHooks = touchTracked && !seccompTracking;
 	const shellOptions = {
 		sessionEnv,
@@ -1184,7 +1201,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				...(await dump("cancelled")),
 			};
 		}
-		const runEnv = touchRoute
+		const trackedEnv = touchRoute
 			? {
 					...commandEnv,
 					// The shell adds the hook to each launch; its variables hold only the user's values.
@@ -1195,6 +1212,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 					...(seccompTracking && options?.ovnfs ? { PI_TOUCH_OVNFS: options.ovnfs } : {}),
 				}
 			: commandEnv;
+		const runEnv = seccompOff ? { ...trackedEnv, [NO_SECCOMP_ENV]: "1" } : trackedEnv;
 		if (controller && launch) {
 			admission = controller.admit(executionShell, launch);
 		}

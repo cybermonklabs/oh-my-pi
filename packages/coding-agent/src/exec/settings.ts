@@ -251,6 +251,19 @@ export const cfgBashDirenvLoadTimeoutMs = register({
 	},
 });
 
+export const cfgBashSeccompTracking = register({
+	id: "bash.seccompTracking",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "shell",
+		group: "Bash",
+		label: "Seccomp File Tracking",
+		description:
+			"On Linux, record what the programs bash launches write with a seccomp filter. The filter sets no_new_privs, so sudo and other set-user-ID programs that Python, make or mise start lose their privileges; off reports only Python, Node and Bun writes, through preload hooks, and records no writes by other programs (git, compilers, Go and static binaries)",
+	},
+});
+
 // Shell output minimizer
 export const cfgShellMinimizerEnabled = register({
 	id: "shellMinimizer.enabled",

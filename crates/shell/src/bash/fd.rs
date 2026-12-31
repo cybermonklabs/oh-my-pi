@@ -14,10 +14,37 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::bash::{
-	fs::{File, FileKind},
+	fs::{File, FileKind, Mark},
 	host::{OsHandle, StdFd},
-	mem::MemFile,
+	mem::{Hosts, MemFile},
 };
+
+#[cfg(test)]
+thread_local! {
+	/// Tests: run before a read of the object itself, with every host asked and
+	/// its lock held.
+	pub(crate) static BEFORE_DIRECT_READ: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+		const { std::cell::RefCell::new(None) };
+}
+
+/// The rest of a read through a host's read-ahead, ending at the engine
+/// object.
+pub type ReadOn<'a> = dyn FnMut(&mut Context<'_>, &mut [u8]) -> Poll<io::Result<usize>> + 'a;
+
+/// Read through `hosts` in turn, each holding its lock through the next read.
+fn read_through(
+	hosts: &[Arc<dyn ReadAhead>],
+	cx: &mut Context<'_>,
+	buf: &mut [u8],
+	object: &mut ReadOn<'_>,
+) -> Poll<io::Result<usize>> {
+	match hosts.split_first() {
+		None => object(cx, buf),
+		Some((host, rest)) => {
+			host.poll_read(cx, buf, &mut |cx, buf| read_through(rest, cx, buf, object))
+		},
+	}
+}
 
 /// Shared handle to one engine fd object.
 ///
@@ -73,9 +100,15 @@ impl FdFlags {
 /// the object's next bytes may lie in there, unread.
 pub trait ReadAhead: Send + Sync {
 	/// The shell's own read of the object: what the host took out and no
-	/// external has read yet, then what the object still holds
-	/// ([`FdRef::poll_held`]).
-	fn poll_read(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>>;
+	/// external has read yet, then `rest`: what the object still holds, or
+	/// what another host of the same pipe took out. The host calls `rest` with
+	/// its own state locked, so nobody moves the object's bytes past the read.
+	fn poll_read(
+		&self,
+		cx: &mut Context<'_>,
+		buf: &mut [u8],
+		rest: &mut ReadOn<'_>,
+	) -> Poll<io::Result<usize>>;
 
 	/// The shell's own seek of the object ([`FdRef::seek_held`]), from where
 	/// its next read would start. The externals read on from the new offset.
@@ -91,7 +124,8 @@ enum FdState {
 	/// Allocated only for an observed final-capture handle. Neither the
 	/// ordinary fd object nor its thin public handle carries an inline tag.
 	Tagged(Box<TaggedOutput>),
-	/// An object while a host reads it ahead of the shell.
+	/// An object while a host reads it ahead of the shell. A memory pipe
+	/// keeps its hosts itself: its fd objects share it ([`MemFile::PipeRead`]).
 	Ahead(Box<Ahead>),
 	/// An engine memory object (pipe end, document, capture): it keeps its
 	/// type so externalize can image it and restore rebuild it.
@@ -160,6 +194,15 @@ impl FdState {
 		}
 	}
 
+	/// The hosts that read the object ahead of the shell.
+	fn hosts(&self) -> Hosts {
+		match self {
+			Self::Ahead(a) => std::iter::once(Arc::clone(&a.host)).collect(),
+			Self::Mem(MemFile::PipeRead(r)) => r.hosts(),
+			_ => Hosts::new(),
+		}
+	}
+
 	fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
 		match self.file() {
 			Some(f) => f.poll_read(cx, buf),
@@ -191,6 +234,13 @@ impl FdRef {
 			origin: FdOrigin::Mem,
 			flags:  AtomicU8::new(0),
 		}))
+	}
+
+	/// Tests: the read and write fds of a new engine pipe.
+	#[cfg(test)]
+	pub(crate) fn engine_pipe() -> (Self, Self) {
+		let (r, w) = crate::bash::mem::pipe();
+		(Self::mem(r), Self::mem(w))
 	}
 
 	/// Identity of the fd object (shared by every slot holding this handle).
@@ -278,20 +328,24 @@ impl FdRef {
 	/// Whether a host reads this object ahead of the shell
 	/// ([`Self::read_ahead`]).
 	pub fn is_read_ahead(&self) -> bool {
-		matches!(&*self.0.state.lock(), FdState::Ahead(_))
+		!self.0.state.lock().hosts().is_empty()
 	}
 
 	/// Let `host` read this object ahead of the shell, for externals that
 	/// share it: until [`Self::end_read_ahead`], [`Self::poll_read`] and
 	/// [`Self::seek`] ask `host`, which uses the object itself through
 	/// [`Self::poll_held`] and [`Self::seek_held`]. A read-ahead already in
-	/// place ends first.
+	/// place ends first, except for a memory pipe's read end, which has one for
+	/// each of its fd objects.
 	pub fn read_ahead(&self, host: Arc<dyn ReadAhead>) {
 		loop {
 			let old = {
 				let mut state = self.0.state.lock();
 				if let FdState::Ahead(a) = &*state {
 					Arc::clone(&a.host)
+				} else if let FdState::Mem(MemFile::PipeRead(r)) = &*state {
+					r.read_ahead(host);
+					return;
 				} else {
 					let object = std::mem::replace(&mut *state, FdState::Closed);
 					*state = FdState::Ahead(Box::new(Ahead { object, host }));
@@ -302,28 +356,31 @@ impl FdRef {
 		}
 	}
 
-	/// The host stops reading this object ahead. `unread`, what it took and
-	/// no external read, goes back in front of the object's unread data in
-	/// one step with that, so the next reader (another external, a builtin)
-	/// sees it as with one kernel pipe. A memory pipe's read end pushes the
-	/// bytes ahead of what it buffers (beyond its capacity if need be) and
-	/// wakes its waiters; another seekable object seeks back by their length.
+	/// `host` (its address, [`Arc::as_ptr`]) stops reading this object ahead.
+	/// `unread`, what it took and no external read, goes back in front of the
+	/// object's unread data in one step with that, so the next reader (another
+	/// external, a builtin) sees it as with one kernel pipe. A memory pipe's
+	/// read end pushes the bytes ahead of what it buffers (beyond its capacity
+	/// if need be) and wakes its waiters; another seekable object seeks back by
+	/// their length.
 	///
 	/// # Errors
 	///
 	/// `Unsupported` (or the object's seek error) for any other object, and
 	/// `EBADF` for a closed or lost one: the bytes are lost.
-	pub fn end_read_ahead(&self, unread: &[u8]) -> io::Result<()> {
+	pub fn end_read_ahead(&self, host: *const (), unread: &[u8]) -> io::Result<()> {
 		let mut state = self.0.state.lock();
-		if let FdState::Ahead(a) = &mut *state {
+		if let FdState::Mem(MemFile::PipeRead(r)) = &*state {
+			r.end_ahead(host, unread);
+			return Ok(());
+		}
+		if let FdState::Ahead(a) = &mut *state
+			&& std::ptr::eq(Arc::as_ptr(&a.host).cast(), host)
+		{
 			let object = std::mem::replace(&mut a.object, FdState::Closed);
 			*state = object;
 		}
 		if unread.is_empty() {
-			return Ok(());
-		}
-		if let FdState::Mem(MemFile::PipeRead(r)) = &*state {
-			r.unread(unread);
 			return Ok(());
 		}
 		let back =
@@ -351,13 +408,75 @@ impl FdRef {
 	}
 
 	/// Read into `buf`; `Ok(0)` at end of file (also for closed or lost fds).
+	///
+	/// Reads of an object that hosts read ahead ([`Self::read_ahead`]) come
+	/// through each host first, then from the object. Each host's lock stays
+	/// held through the read, so nobody moves the object's bytes past it. Where
+	/// several hosts of one pipe hold bytes, the first is read first even if
+	/// another holds older bytes.
 	pub fn poll_read(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
-		let host = match &mut *self.0.state.lock() {
-			FdState::Ahead(a) => Arc::clone(&a.host),
-			object => return object.poll_read(cx, buf),
+		self.poll_read_as(cx, buf, false)
+	}
+
+	/// [`Self::poll_read`] for the line editor's key reads
+	/// ([`File::poll_read_key`]).
+	pub fn poll_read_key(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+		self.poll_read_as(cx, buf, true)
+	}
+
+	/// [`Self::poll_read`], or [`Self::poll_read_key`] when `key`.
+	fn poll_read_as(
+		&self,
+		cx: &mut Context<'_>,
+		buf: &mut [u8],
+		key: bool,
+	) -> Poll<io::Result<usize>> {
+		loop {
+			// Unlocked: a host locks its own state before this object.
+			let hosts = self.0.state.lock().hosts();
+			let mut stale = false;
+			let read = read_through(&hosts, cx, buf, &mut |cx, buf| {
+				#[cfg(test)]
+				BEFORE_DIRECT_READ.with_borrow_mut(|hook| {
+					if let Some(hook) = hook.as_mut() {
+						hook();
+					}
+				});
+				self
+					.poll_read_past(&hosts, cx, buf, key)
+					.unwrap_or_else(|| {
+						stale = true;
+						Poll::Pending
+					})
+			});
+			if !stale {
+				return read;
+			}
+		}
+	}
+
+	/// Read the object itself, once `hosts` were asked; `None` when they are
+	/// not the object's hosts any more, as another one may hold its next bytes.
+	fn poll_read_past(
+		&self,
+		hosts: &[Arc<dyn ReadAhead>],
+		cx: &mut Context<'_>,
+		buf: &mut [u8],
+		key: bool,
+	) -> Option<Poll<io::Result<usize>>> {
+		let mut state = self.0.state.lock();
+		if let FdState::Mem(MemFile::PipeRead(r)) = &*state {
+			return r.poll_read_past(hosts, cx, buf);
+		}
+		let same = match &*state {
+			FdState::Ahead(a) => hosts.iter().any(|h| Arc::ptr_eq(h, &a.host)),
+			_ => hosts.is_empty(),
 		};
-		// Unlocked: the host locks its own state before this object.
-		host.poll_read(cx, buf)
+		same.then(|| match state.file() {
+			Some(f) if key => f.poll_read_key(cx, buf),
+			Some(f) => f.poll_read(cx, buf),
+			None => Poll::Ready(Ok(0)),
+		})
 	}
 
 	/// [`Self::poll_read`] of what the object itself holds, past what a host
@@ -371,6 +490,33 @@ impl FdRef {
 	pub fn poll_write(&self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
 		match self.0.state.lock().file() {
 			Some(f) => f.poll_write(cx, buf),
+			None => Poll::Ready(Err(bad_fd())),
+		}
+	}
+
+	/// Write a prefix of `buf`, with its chunk's [`Mark`]
+	/// ([`File::poll_write_marked`]).
+	pub fn poll_write_marked(
+		&self,
+		cx: &mut Context<'_>,
+		buf: &[u8],
+	) -> Poll<io::Result<(usize, Option<Mark>)>> {
+		match self.0.state.lock().file() {
+			Some(f) => f.poll_write_marked(cx, buf),
+			None => Poll::Ready(Err(bad_fd())),
+		}
+	}
+
+	/// [`Self::poll_write_marked`] with a known execution identity
+	/// ([`File::poll_write_marked_tagged`]).
+	pub fn poll_write_marked_tagged(
+		&self,
+		cx: &mut Context<'_>,
+		buf: &[u8],
+		tag: crate::bash::ids::CmdTag,
+	) -> Poll<io::Result<(usize, Option<Mark>)>> {
+		match self.0.state.lock().file() {
+			Some(f) => f.poll_write_marked_tagged(cx, buf, Some(tag)),
 			None => Poll::Ready(Err(bad_fd())),
 		}
 	}
@@ -470,9 +616,33 @@ impl FdRef {
 		}
 	}
 
+	/// Wait until the writes the file took are out ([`File::poll_settle`]).
+	pub fn poll_settle(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+		match self.0.state.lock().file() {
+			Some(f) => f.poll_settle(cx),
+			None => Poll::Ready(Ok(())),
+		}
+	}
+
+	/// Wait until this writer's chunks are out, with their first error
+	/// ([`File::poll_settle_marked`]).
+	pub fn poll_settle_marked(&self, cx: &mut Context<'_>, marks: &[Mark]) -> Poll<io::Result<()>> {
+		match self.0.state.lock().file() {
+			Some(f) => f.poll_settle_marked(cx, marks),
+			None => Poll::Ready(Ok(())),
+		}
+	}
+
 	/// Kind of the underlying object; `None` when closed or lost.
 	pub fn kind(&self) -> Option<FileKind> {
 		self.0.state.lock().file_ref().map(File::kind)
+	}
+
+	/// [`File::read_ready`] of the object. A closed or lost fd reads as
+	/// ready, as its reads end at once. The hosts that read it ahead
+	/// ([`Self::poll_read`]) are not asked.
+	pub(crate) fn read_ready(&self) -> bool {
+		self.0.state.lock().file().is_none_or(File::read_ready)
 	}
 
 	/// `fstat(2)` of the underlying object ([`File::stat`]); `None` when
@@ -525,6 +695,46 @@ impl FdRef {
 	}
 }
 
+/// One pollable fd write that is done only once the chunk it handed off is
+/// out ([`File::poll_settle_marked`]), so its result is that chunk's. The
+/// call holds the descriptor it wrote to, so a later fd-table change cannot
+/// send its settle elsewhere. Dropping the call drops its result, not the
+/// write it handed off.
+#[derive(Default)]
+pub struct WriteCall {
+	/// The descriptor, byte count and mark of a write whose settle is
+	/// pending.
+	taken: Option<(FdRef, usize, Option<Mark>)>,
+}
+
+impl WriteCall {
+	/// Write a prefix of `bytes` to `file` and settle it: the count written,
+	/// or the write's or its chunk's error. After `Pending` from the settle,
+	/// the next poll only finishes that write (`file` and `bytes` are not
+	/// used again until it has).
+	pub(crate) fn poll(
+		&mut self,
+		cx: &mut Context<'_>,
+		file: &FdRef,
+		bytes: &[u8],
+	) -> Poll<io::Result<usize>> {
+		if let Some((held, n, mark)) = &self.taken {
+			let result = std::task::ready!(held.poll_settle_marked(cx, mark.as_slice()));
+			let n = *n;
+			self.taken = None;
+			return Poll::Ready(result.map(|()| n));
+		}
+		let (n, mark) = std::task::ready!(file.poll_write_marked(cx, bytes))?;
+		match file.poll_settle_marked(cx, mark.as_slice()) {
+			Poll::Ready(result) => Poll::Ready(result.map(|()| n)),
+			Poll::Pending => {
+				self.taken = Some((file.clone(), n, mark));
+				Poll::Pending
+			},
+		}
+	}
+}
+
 /// Trace-only forwarding descriptor. Its base is always an unwrapped
 /// visible capture, so retagging cannot build a chain of wrappers.
 struct TaggedOutput {
@@ -554,6 +764,33 @@ impl File for TaggedOutput {
 
 	fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
 		self.base.poll_flush(cx)
+	}
+
+	fn poll_write_marked(
+		&mut self,
+		cx: &mut Context<'_>,
+		bytes: &[u8],
+	) -> Poll<io::Result<(usize, Option<Mark>)>> {
+		self.base.poll_write_marked_tagged(cx, bytes, self.tag)
+	}
+
+	fn poll_write_marked_tagged(
+		&mut self,
+		cx: &mut Context<'_>,
+		bytes: &[u8],
+		tag: Option<crate::bash::ids::CmdTag>,
+	) -> Poll<io::Result<(usize, Option<Mark>)>> {
+		self
+			.base
+			.poll_write_marked_tagged(cx, bytes, tag.unwrap_or(self.tag))
+	}
+
+	fn poll_settle(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+		self.base.poll_settle(cx)
+	}
+
+	fn poll_settle_marked(&mut self, cx: &mut Context<'_>, marks: &[Mark]) -> Poll<io::Result<()>> {
+		self.base.poll_settle_marked(cx, marks)
 	}
 
 	fn seek(&mut self, pos: crate::bash::fs::SeekFrom) -> io::Result<u64> {
@@ -589,13 +826,18 @@ impl File for TaggedOutput {
 }
 
 /// A non-owning [`FdRef`] ([`FdRef::downgrade`]).
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct FdWeak(std::sync::Weak<FdObj>);
 
 impl FdWeak {
 	/// Whether any fd table (or other holder) still has the object.
 	pub fn is_alive(&self) -> bool {
 		self.0.strong_count() > 0
+	}
+
+	/// The handle, `None` once every holder has let go of the object.
+	pub(crate) fn upgrade(&self) -> Option<FdRef> {
+		self.0.upgrade().map(FdRef)
 	}
 
 	/// Whether it is a handle to the same object as `r`.

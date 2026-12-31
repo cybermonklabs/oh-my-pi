@@ -204,11 +204,15 @@ impl CheckoutConfig {
 				.split_once('\n')
 				.map_or((entry, None), |(key, value)| (key, Some(value)));
 			if key == "core.fsmonitor" {
-				// Anything but the switch for git's own daemon. Releases before
-				// 2.36 run even the other boolean words as commands. The value may
-				// be relative (`.git/hooks/…`), so a hook from the user's config is
+				// Anything but the switch for git's own daemon and an empty value,
+				// which every release takes as unset: the `-c core.fsmonitor=`
+				// this listing itself runs under shows up here (scope `command`)
+				// and names no program. Releases before 2.36 run
+				// even the other boolean words as commands. The value may be
+				// relative (`.git/hooks/…`), so a hook from the user's config is
 				// the repository's program too.
-				config.fsmonitor_hook |= value.is_some_and(|value| !value.eq_ignore_ascii_case("true"));
+				config.fsmonitor_hook |=
+					value.is_some_and(|value| !value.is_empty() && !value.eq_ignore_ascii_case("true"));
 			} else if key == "core.worktree" {
 				config.worktree = value.map(str::to_owned);
 			} else if key.starts_with("lfs.") {
@@ -621,5 +625,32 @@ mod tests {
 		for hook in ["core.fsmonitor\n.git/hooks/query-watchman", "core.fsmonitor\nyes"] {
 			assert_eq!(overrides(&[("global", hook)]), ["core.fsmonitor="]);
 		}
+	}
+
+	/// The guard lists the config through the read runner, which pins
+	/// `core.fsmonitor=` itself. An empty value is unset in every release, so
+	/// a checkout with no fsmonitor hook gets no fsmonitor override: its status
+	/// keeps git's own monitor, and its stat-cache refresh, which writes the
+	/// index, keeps the index's fsmonitor extension.
+	#[test]
+	fn an_empty_fsmonitor_value_names_no_hook() {
+		assert!(overrides(&[("command", "core.fsmonitor\n")]).is_empty());
+		assert!(overrides(&[("local", "core.fsmonitor\n")]).is_empty());
+		let dir = tempfile::tempdir().expect("tempdir");
+		commit_file(dir.path());
+		let repo = GitRepo::discover(dir.path())
+			.expect("discover")
+			.expect("repository");
+		let guard = repo
+			.status_guard(std::time::Instant::now() + std::time::Duration::from_secs(60))
+			.expect("guard");
+		assert!(
+			!guard
+				.overrides
+				.iter()
+				.any(|value| value == cli::FSMONITOR_OFF),
+			"a checkout without an fsmonitor hook got {:?}",
+			guard.overrides,
+		);
 	}
 }

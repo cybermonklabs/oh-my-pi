@@ -286,10 +286,7 @@ impl MemFs {
 			},
 			Some(Node::File { data, .. }) => Arc::clone(data),
 			None if flags.contains(OpenFlags::CREATE) => {
-				let parent = path
-					.rfind_byte(b'/')
-					.map_or(&b"/"[..], |i| if i == 0 { &b"/"[..] } else { &path[..i] });
-				if !matches!(nodes.get(parent), Some(Node::Dir { .. })) {
+				if !matches!(nodes.get(parent(path)), Some(Node::Dir { .. })) {
 					return Err(io::ErrorKind::NotFound.into());
 				}
 				let data = Arc::new(Mutex::new(Vec::new()));
@@ -356,12 +353,14 @@ fn has_children(nodes: &BTreeMap<BString, Node>, dir: &[u8]) -> bool {
 		.is_some_and(|(k, _)| k.starts_with(prefix.as_slice()))
 }
 
-/// The directory holding `path` (`/` for a top-level name).
+/// The directory holding `path` (`/` for a top-level name); empty, naming
+/// nothing, for a path that is not absolute (the empty path).
 fn parent(path: &[u8]) -> &[u8] {
 	let path = trim(path);
 	match path.rfind_byte(b'/') {
-		Some(0) | None => b"/",
+		Some(0) => b"/",
 		Some(i) => &path[..i],
+		None => b"",
 	}
 }
 
@@ -753,6 +752,8 @@ impl Fs for MemFs {
 				let mut nodes = self.nodes.lock();
 				if nodes.contains_key(trim(to)) {
 					Err(io::ErrorKind::AlreadyExists.into())
+				} else if !matches!(nodes.get(parent(to)), Some(Node::Dir { .. })) {
+					Err(io::ErrorKind::NotFound.into())
 				} else {
 					// Files share their data, as hard links do.
 					nodes.insert(BString::from(trim(to)), node);
@@ -927,6 +928,30 @@ mod tests {
 		assert_eq!(fs.pending_count(), 4);
 	}
 
+	/// An answer drawn as pending is `Pending` at its first poll however late
+	/// that poll comes, so a test that builds on the wait (a redirection
+	/// left to the spawned process, `testkit::suites::bang_pid`) sees it on
+	/// a loaded machine too.
+	#[test]
+	fn a_pending_answer_is_pending_at_its_first_poll() {
+		let fs = MemFs::with_latency(7, 1.0, 0);
+		let FsPoll::Pending(mut p) = fs.answer(Ok(7)) else {
+			panic!("p_pending 1.0 answers Pending");
+		};
+		// Far past the 0 ms delay, as a busy machine may poll.
+		thread::sleep(Duration::from_millis(50));
+		let waker = Waker::from(Arc::new(Unpark(thread::current())));
+		let mut cx = Context::from_waker(&waker);
+		assert!(p.poll(&mut cx).is_pending(), "the first poll of a pending answer");
+		loop {
+			if let Poll::Ready(r) = p.poll(&mut cx) {
+				assert_eq!(r.unwrap(), 7);
+				break;
+			}
+			thread::park_timeout(Duration::from_millis(20));
+		}
+	}
+
 	#[test]
 	fn an_answer_is_pending_on_its_first_poll_though_its_timer_fired() {
 		struct Count(AtomicU64);
@@ -937,19 +962,24 @@ mod tests {
 			}
 		}
 
-		let mut p = Delayed::start(Ok(()), 0);
-		// The timer thread is gone: it marked the answer ready, with no waker
-		// to take.
-		while Arc::strong_count(&p.waker) > 1 {
-			thread::yield_now();
+		for answer in [Ok(()), Err(io::ErrorKind::NotFound)] {
+			let mut p = Delayed::start(answer.map_err(io::Error::from), 0);
+			// The timer thread is gone: it marked the answer ready, with no waker
+			// to take.
+			while Arc::strong_count(&p.waker) > 1 {
+				thread::yield_now();
+			}
+			std::sync::atomic::fence(Ordering::Acquire);
+			let wakes = Arc::new(Count(AtomicU64::new(0)));
+			let waker = Waker::from(Arc::clone(&wakes));
+			let mut cx = Context::from_waker(&waker);
+			assert!(p.poll(&mut cx).is_pending(), "{answer:?}");
+			assert_eq!(wakes.0.load(Ordering::Relaxed), 1, "the poller is told to come back");
+			let Poll::Ready(got) = p.poll(&mut cx) else {
+				panic!("{answer:?} is not there at the second poll");
+			};
+			assert_eq!(got.map_err(|error| error.kind()), answer);
 		}
-		std::sync::atomic::fence(Ordering::Acquire);
-		let wakes = Arc::new(Count(AtomicU64::new(0)));
-		let waker = Waker::from(Arc::clone(&wakes));
-		let mut cx = Context::from_waker(&waker);
-		assert!(p.poll(&mut cx).is_pending());
-		assert_eq!(wakes.0.load(Ordering::Relaxed), 1, "the poller is told to come back");
-		assert!(matches!(p.poll(&mut cx), Poll::Ready(Ok(()))));
 	}
 
 	#[test]
@@ -1002,5 +1032,23 @@ mod tests {
 		let _ = f.poll_write(&mut cx, b"de");
 		assert_eq!(fs.read("/tmp/x").unwrap(), b"abcde");
 		assert!(resolve(fs.open(b"/missing/x".as_bstr(), w, 0o644)).is_err());
+	}
+
+	/// An empty path names no file ([`Fs`]): nothing creates a node for it.
+	#[test]
+	fn an_empty_path_names_no_file() {
+		let mut fs = MemFs::new();
+		fs.add_file("/a", b"", 0o644);
+		let empty = b"".as_bstr();
+		let notfound = |r: io::Result<()>| r.unwrap_err().kind() == io::ErrorKind::NotFound;
+		let w = OpenFlags::WRITE.with(OpenFlags::CREATE);
+		assert!(notfound(resolve(fs.open(empty, w, 0o644)).map(drop)));
+		assert!(notfound(resolve(fs.mkdir(empty, 0o755))));
+		assert!(notfound(resolve(fs.symlink(b"/a".as_bstr(), empty))));
+		assert!(notfound(resolve(fs.link(b"/a".as_bstr(), empty))));
+		assert!(notfound(resolve(fs.rename(b"/a".as_bstr(), empty))));
+		assert!(notfound(resolve(fs.stat(empty, true)).map(drop)));
+		assert!(!fs.nodes.lock().contains_key(b"".as_slice()));
+		assert!(fs.read("/a").is_some());
 	}
 }
