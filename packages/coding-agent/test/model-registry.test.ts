@@ -1041,6 +1041,44 @@ describe("ModelRegistry", () => {
 		);
 	});
 
+	test.each([
+		["empty", ""],
+		["blank", " \t "],
+	])("a models.yml baseUrl that is %s is unset", async (_kind, unset) => {
+		const listed: string[] = [];
+		const fetch: FetchImpl = async input => {
+			const url = String(input);
+			if (url.endsWith("/models")) listed.push(url);
+			return Response.json({ data: [{ id: "gpt-5" }] });
+		};
+		const credentials = { ["api" + "Key"]: "TEST_KEY" };
+		const proxyRoot = "https://proxy.example/v1";
+		const registry = create(
+			{
+				openai: { baseUrl: unset, ...credentials },
+				proxy: {
+					baseUrl: proxyRoot,
+					...credentials,
+					api: "openai-completions",
+					models: [{ id: "proxied", baseUrl: unset }],
+				},
+			},
+			{ fetch },
+		);
+		await registry.refreshProvider("openai", "online");
+		expect({
+			error: registry.getError()?.message,
+			listed,
+			vendor: registry.find("openai", "gpt-5")?.baseUrl,
+			model: registry.find("proxy", "proxied")?.baseUrl,
+		}).toEqual({
+			error: undefined,
+			listed: ["https://api.openai.com/v1/models"],
+			vendor: "https://api.openai.com/v1",
+			model: proxyRoot,
+		});
+	});
+
 	describe("thinking metadata", () => {
 		test.each([false, true])(
 			"loads learned capabilities from the registry's scoped database (override=%s)",
