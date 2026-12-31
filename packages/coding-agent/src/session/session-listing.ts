@@ -50,6 +50,7 @@ import {
 	readStoredSlices,
 	SESSION_HEADER_PREFIX_BYTES,
 	SessionReadConflictError,
+	SessionStoredBytesNotUtf8Error,
 	retryRacedRead,
 	type SessionStorage,
 	type SessionStorageStat,
@@ -824,7 +825,10 @@ async function scanSessionFile(
 				lineScan,
 			});
 		});
-	} catch {
+	} catch (error) {
+		// A lookup that opens what it finds never passes over a copy it cannot read as stored: a resume would open an
+		// older copy instead, and the turns of this one would be missing from it.
+		if (fresh && error instanceof SessionStoredBytesNotUtf8Error) throw error;
 		return undefined;
 	}
 }
@@ -1040,6 +1044,7 @@ async function scanSessionFileOnce(
 		return info;
 	} catch (error) {
 		if (error instanceof SessionReadConflictError) throw error;
+		if (options.fresh && error instanceof SessionStoredBytesNotUtf8Error) throw error;
 		return undefined;
 	}
 }
@@ -1168,7 +1173,9 @@ async function* sessionGroups(
  * The first {@link SESSION_LIST_PREFIX_BYTES} of each readable file, as stored,
  * with a leading U+FEFF kept and no title projection: in batches where the storage
  * supports {@link SessionStorage.readStoredHeads}, else through {@link readStoredSlices}
- * for each file. A failed batch falls back to individual physical reads.
+ * for each file. A failed batch falls back to individual physical reads. A file
+ * whose stored bytes are not UTF-8 rejects the read: the continuation lookup that
+ * reads these heads never passes over a copy it cannot read.
  */
 async function readSessionHeads(files: readonly string[], storage: SessionStorage): Promise<Map<string, string>> {
 	if (storage.readStoredHeads) {
@@ -1184,7 +1191,8 @@ async function readSessionHeads(files: readonly string[], storage: SessionStorag
 		async file => {
 			try {
 				return (await readStoredSlices(storage, file, SESSION_LIST_PREFIX_BYTES, 0))[0];
-			} catch {
+			} catch (error) {
+				if (error instanceof SessionStoredBytesNotUtf8Error) throw error;
 				return undefined;
 			}
 		},
@@ -2026,7 +2034,9 @@ async function lastActivity(session: SessionInfo, storage: SessionStorage): Prom
 		let suffix: string;
 		try {
 			[, suffix] = await storage.readTextSlices(session.path, 0, window);
-		} catch {
+		} catch (error) {
+			// A copy whose stored bytes are not UTF-8 is refused, not ranked oldest: the resume would open another.
+			if (error instanceof SessionStoredBytesNotUtf8Error) throw error;
 			return { time: Number.NEGATIVE_INFINITY, id: undefined };
 		}
 		const lines = suffix.split("\n");
@@ -2078,7 +2088,9 @@ async function holdsEntry(file: string, id: string, storage: SessionStorage): Pr
 				storage,
 			);
 		});
-	} catch {
+	} catch (error) {
+		// A copy whose stored bytes are not UTF-8 is refused, not passed over: the resume would open another.
+		if (error instanceof SessionStoredBytesNotUtf8Error) throw error;
 		return false;
 	}
 	return found;
