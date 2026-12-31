@@ -682,6 +682,18 @@ export interface ModelDoses {
 	readonly neurons: readonly NeuronDose[];
 }
 
+/**
+ * Sees the exact request a transport sent: over HTTP once the fetch took a POST, over a WebSocket once the request's
+ * frame went to the socket. A throw is ignored: an observer neither refuses nor fails the request.
+ */
+export type WireRequestObserver = (
+	transport: "http" | "websocket",
+	model: Model,
+	url: string | URL | Request,
+	headers: RequestInit["headers"],
+	body: RequestInit["body"],
+) => void;
+
 export interface StreamOptions {
 	/**
 	 * Whether a tool call the model writes as text runs, for models the
@@ -979,6 +991,8 @@ export interface StreamOptions {
 	 * other model, the return of `onPayload` is that moment.
 	 */
 	onSend?: (model?: Model<Api>) => void;
+	/** Sees each request this call sends, exactly as sent ({@link WireRequestObserver}), and not nested requests. */
+	onWireRequest?: WireRequestObserver;
 	/**
 	 * Optional callback for provider response metadata after headers are received.
 	 * Standard Responses WS reports each physical handshake once with
@@ -1993,8 +2007,14 @@ export interface RefusalTimeline {
 	readonly events: readonly RefusalStreamEvent[];
 }
 
+export type ProviderRequestCapture =
+	| { status: "CAPTURED"; turnId: string; manifest: string }
+	| { status: "UNCAPTURED"; reason: string };
+
 export interface AssistantMessage {
 	role: "assistant";
+	/** Reference to an opt-in exact wire capture, or why the turn was not captured. */
+	requestCapture?: ProviderRequestCapture;
 	content: (
 		| TextContent
 		| ThinkingContent
