@@ -289,6 +289,8 @@ interface SessionToolsOptions {
 	/** `model-instructions/*.md` text the prompt carries while `model` is active. */
 	modelInstructions?: (model: Model) => readonly ModelInstruction[];
 	getMcpServerInstructions?: () => Map<string, string> | undefined;
+	/** Whether a lazy MCP server waits for its first use; its instructions then still hold. */
+	isMcpServerDormant?: (server: string) => boolean;
 	/**
 	 * Whether enabled MCP tools present as eval namespaces (`mcp.evalNamespaces`)
 	 * while `eval` is top-level; read at every apply.
@@ -901,6 +903,7 @@ export class SessionTools {
 	#rebuildSystemPrompt: SessionToolsOptions["rebuildSystemPrompt"];
 	readonly #modelInstructions: SessionToolsOptions["modelInstructions"];
 	#getMcpServerInstructions: SessionToolsOptions["getMcpServerInstructions"];
+	#isMcpServerDormant: SessionToolsOptions["isMcpServerDormant"];
 	/**
 	 * Session-lifetime factory shared by every custom-tool wrapper. Defining it
 	 * outside the refresh frame prevents wrappers from retaining rollback maps
@@ -985,6 +988,7 @@ export class SessionTools {
 		this.#rebuildSystemPrompt = options.rebuildSystemPrompt;
 		this.#modelInstructions = options.modelInstructions;
 		this.#getMcpServerInstructions = options.getMcpServerInstructions;
+		this.#isMcpServerDormant = options.isMcpServerDormant;
 		this.#bindsMcpToEval = options.bindsMcpToEval;
 		this.#mcpNamespaceThreshold = options.mcpNamespaceThreshold;
 		this.#toolCommands = options.toolCommands;
@@ -2901,7 +2905,7 @@ export class SessionTools {
 		const announced = [...live]
 			.filter(([server, instructions]) => known.get(server) !== instructions)
 			.map(([server, instructions]) => ({ server, instructions }));
-		const removed = [...known.keys()].filter(server => !live.has(server));
+		const removed = [...known.keys()].filter(server => !live.has(server) && !this.#isMcpServerDormant?.(server));
 		if (announced.length === 0 && removed.length === 0) return undefined;
 		return {
 			role: "custom",

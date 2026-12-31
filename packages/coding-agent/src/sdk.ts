@@ -210,6 +210,7 @@ import {
 	type MCPLoadResult,
 	MCPManager,
 	type MCPManagerApi,
+	MCPToolCache,
 	type MCPToolScope,
 	type MCPToolsLoadResult,
 	reconnectMCPServers,
@@ -3586,7 +3587,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		};
 		if (ownsMCPDiscovery && isMainThread()) {
 			if (deferMCPDiscoveryForUI) {
-				const deferredMCPManager = new MCPManager(cwd, undefined, mcpIdleStopMs);
+				const cacheStorage = settings.getStorage();
+				const deferredMCPManager = new MCPManager(
+					cwd,
+					undefined,
+					mcpIdleStopMs,
+					undefined,
+					cacheStorage ? new MCPToolCache(cacheStorage) : undefined,
+				);
 				ownedMcpManager = deferredMCPManager;
 				mcpManager = deferredMCPManager;
 				deferredMCPManager.setAuthStorage(authStorage);
@@ -6675,6 +6683,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 				return out;
 			},
+			isMcpServerDormant: name => mcpManager?.describeServer(name)?.dormant === true,
 			setMcpServerInstructionsSource: source => {
 				hostMcpServerInstructions = source;
 			},

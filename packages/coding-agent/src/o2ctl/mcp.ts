@@ -63,9 +63,14 @@ function countTools(count: number): string {
 	return count === 1 ? "1 tool" : `${count} tools`;
 }
 
+/** A lazy server is no server that is down: its tools can be called as they are. */
+function statusOf(summary: MCPServerSummary): string {
+	return summary.dormant ? "starts on first use" : summary.status;
+}
+
 /** `<name> (<transport>, <status>): <N> tools`. */
 function summaryLine(summary: MCPServerSummary): string {
-	return `${summary.name} (${summary.transport}, ${summary.status}): ${countTools(summary.tools.length)}`;
+	return `${summary.name} (${summary.transport}, ${statusOf(summary)}): ${countTools(summary.tools.length)}`;
 }
 
 /**
@@ -315,22 +320,25 @@ function statusText(detail: MCPServerDetail): string {
 		`name: ${detail.name}`,
 		`origin: ${detail.origin}`,
 		`transport: ${detail.transport}`,
-		`status: ${detail.status}`,
+		`status: ${statusOf(detail)}`,
 	];
 	if (detail.runtime) lines.push(`runtime: ${describeRuntime(detail.runtime)}`);
-	lines.push(
-		`tools: ${detail.tools.length === 0 ? "none" : detail.tools.join(", ")}`,
-		`resources: ${detail.resources}`,
-		`resource templates: ${detail.resourceTemplates}`,
-		`prompts: ${detail.prompts}`,
-		`instructions: ${detail.instructions ? "yes" : "no"}`,
-	);
+	lines.push(`tools: ${detail.tools.length === 0 ? "none" : detail.tools.join(", ")}`);
+	// What a server that never started offers beside its tools is not known yet.
+	if (!detail.dormant) {
+		lines.push(
+			`resources: ${detail.resources}`,
+			`resource templates: ${detail.resourceTemplates}`,
+			`prompts: ${detail.prompts}`,
+			`instructions: ${detail.instructions ? "yes" : "no"}`,
+		);
+	}
 	if (detail.error) lines.push(`error: ${detail.error}`);
 	return `${lines.join("\n")}\n`;
 }
 
 function listRow(summary: MCPServerSummary): string {
-	const row = `${summary.name}  ${summary.origin}  ${summary.transport}  ${summary.status}  ${countTools(summary.tools.length)}`;
+	const row = `${summary.name}  ${summary.origin}  ${summary.transport}  ${statusOf(summary)}  ${countTools(summary.tools.length)}`;
 	return summary.error ? `${row}  error: ${summary.error}` : row;
 }
 

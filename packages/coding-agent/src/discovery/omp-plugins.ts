@@ -38,6 +38,7 @@ import {
 	expandEnvVarsDeep,
 	loadFilesFromDir,
 	mergeLoadResults,
+	parseMcpBooleanField,
 	parseMcpPlatforms,
 	parseRequestIdFormat,
 	scanSkillsFromDir,
@@ -323,7 +324,8 @@ async function loadTools(ctx: LoadContext): Promise<LoadResult<CustomTool>> {
 const MCP_FILENAMES = [".mcp.json", "mcp.json"] as const;
 
 interface RawMcpServer {
-	enabled?: boolean;
+	enabled?: unknown;
+	lazy?: unknown;
 	timeout?: number;
 	requestIdFormat?: unknown;
 	instructions?: unknown;
@@ -400,9 +402,22 @@ async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> 
 					`[omp-plugins] MCP server "${serverName}" in ${mcpPath}: invalid platforms ${JSON.stringify(cfg.platforms)}, ignoring`,
 				);
 			}
+			const enabled = parseMcpBooleanField(cfg.enabled);
+			if (enabled === undefined && cfg.enabled != null) {
+				logger.warn(
+					`[omp-plugins] MCP server "${serverName}" in ${mcpPath}: invalid enabled ${JSON.stringify(cfg.enabled)}, ignoring`,
+				);
+			}
+			const lazy = parseMcpBooleanField(cfg.lazy);
+			if (lazy === undefined && cfg.lazy != null) {
+				logger.warn(
+					`[omp-plugins] MCP server "${serverName}" in ${mcpPath}: invalid lazy ${JSON.stringify(cfg.lazy)}, ignoring`,
+				);
+			}
 			items.push({
 				name: serverName,
-				...(cfg.enabled !== undefined && { enabled: cfg.enabled }),
+				...(enabled !== undefined && { enabled }),
+				...(lazy !== undefined && { lazy }),
 				...(cfg.timeout !== undefined && { timeout: cfg.timeout }),
 				...(requestIdFormat !== undefined && { requestIdFormat }),
 				...(instructions !== undefined && { instructions }),
