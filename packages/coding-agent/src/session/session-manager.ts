@@ -3021,8 +3021,9 @@ export class SessionManager {
 		// session (see #onSessionClaimLost); a subagent transcript follows its parent. Once a main session is sealed
 		// (a dispose's close), nothing moves or stops it any more, so the entries a write of its file carried are lost:
 		// that refusal is the failure close() reports. A stopped session reports through its stop. A subagent
-		// transcript (its path under its parent's stem) never takes that path, sealed or not: its claim is its parent's
-		// lease, which it neither moves off nor stops.
+		// transcript (its path under its parent's stem) takes that path only once sealed with no follow running: its
+		// claim is its parent's lease, which it neither moves off nor stops, and after the seal no follow starts, so
+		// close() publishes nothing more for its file (#parentLeaseRefusedFile) and reports the refusal instead.
 		if (errorLike instanceof SessionLeaseLostError) {
 			const file = this.#sessionFile;
 			// A publish queued for a file this manager has since left can be refused after the switch: that refusal
@@ -3031,7 +3032,7 @@ export class SessionManager {
 			const root = file ? sessionLeaseRoot(file) : undefined;
 			const subagent = !!file && !!root && path.resolve(file).startsWith(`${root.stem}${path.sep}`);
 			if (subagent && ofCurrentFile) this.#parentLeaseRefusedFile = file;
-			if (this.#followParentMove() || subagent || !this.#released || this.#exclusiveStop || !ofCurrentFile) {
+			if (this.#followParentMove() || !this.#released || this.#exclusiveStop || !ofCurrentFile) {
 				return errorLike;
 			}
 		}
@@ -9269,20 +9270,53 @@ export class SessionManager {
 
 	/**
 	 * Force the session onto disk even with no assistant message yet (ACP
-	 * session/new must create a discoverable file immediately).
+	 * session/new must create a discoverable file immediately). A subagent
+	 * transcript on a store that claims it under its parent's lease resolves
+	 * only once its entries are durable where it or its follow of the parent
+	 * (see {@link #followParentMove}) wrote them, and rejects with the failure
+	 * when they did not land.
 	 */
 	async ensureOnDisk(): Promise<void> {
 		using _writer = this.#moveWriter.enter();
-		if (!this.#persist || !this.#sessionFile) return;
+		const sessionFile = this.#sessionFile;
+		if (!this.#persist || !sessionFile) return;
 		this.#forceFileCreation = true;
-		if (!this.#hasUnsavedEntries()) return;
-		try {
-			if (!this.#lockWait?.sends) return await this.#rewriteAtomically();
-		} catch (error) {
-			if (!this.#lockWait?.sends) throw error;
+		// The parent's lease governs a subagent transcript's writes. Once it is lost the rewrite writes nothing while
+		// the transcript follows its parent, a loss the rewrite's own write meets starts a follow and settles
+		// unlatched, and the store refuses an entry already handed to the writer as late as its commit. Wait for those
+		// writes and every follow they start as flush does, which rejects when an entry did not land.
+		const root = this.#storage.acquireSessionClaim ? sessionLeaseRoot(sessionFile) : undefined;
+		const underLease = root !== undefined && path.resolve(sessionFile).startsWith(`${root.stem}${path.sep}`);
+		// A rewrite failure while a follow its lease loss started runs stands only if the follow does not land them.
+		let rewriteFailure: { error: unknown } | undefined;
+		if (this.#hasUnsavedEntries()) {
+			let written = false;
+			try {
+				if (!this.#lockWait?.sends) {
+					await this.#rewriteAtomically();
+					written = true;
+				}
+			} catch (error) {
+				if (this.#parentMoveFollow) rewriteFailure = { error };
+				else if (!this.#lockWait?.sends) throw error;
+			}
+			if (!written) {
+				await this.#lockWait?.sends;
+				// Under the lease, the flush below decides: a follow pending when the wait ended can still land them.
+				if (this.#hasUnsavedEntries() && this.#diskFailure && !underLease && !this.#parentMoveFollow) {
+					throw this.#diskFailure;
+				}
+			}
 		}
-		await this.#lockWait?.sends;
-		if (this.#hasUnsavedEntries() && this.#diskFailure) throw this.#diskFailure;
+		if (this.#parentMoveFollow || underLease || rewriteFailure) {
+			await this.flush();
+			// flush accepts entries handed to the store; here they must be stored. A refusal after the seal, when no
+			// follow could start (see #noteDiskFailure), leaves them handed and stored nowhere.
+			if (!this.#holdsEveryEntry()) {
+				if (rewriteFailure) throw rewriteFailure.error;
+				if (this.#diskFailure) throw this.#diskFailure;
+			}
+		}
 	}
 
 	/** Persist this session's transcript as a newly identified OMP session. */
@@ -9528,8 +9562,9 @@ export class SessionManager {
 		if (this.#exclusiveStop) return this.#rejectIfStopLeftEntriesUnsaved();
 		let waited = false;
 		// A refused write found while draining may move the session to a sibling, or
-		// start a parent follow (see #followParentMove); its publish there is flushed too.
-		for (let pass = 0; pass < 4; pass++) {
+		// start a parent follow (see #followParentMove); its publish there is flushed too,
+		// and so is the publish of every follow a refusal in that publish starts.
+		for (let pass = 0; ; pass++) {
 			const file: string | undefined = this.#sessionFile;
 			const sends = this.#lockWait?.sends;
 			if (sends) {
