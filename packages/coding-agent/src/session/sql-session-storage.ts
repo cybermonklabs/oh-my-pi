@@ -21,6 +21,7 @@ import {
 import {
 	type JournalRevision,
 	type JournalTag,
+	type JournalTitle,
 	type JournalWriteBase,
 	newWriteId,
 	sameRevision,
@@ -401,9 +402,11 @@ interface DialectQueries {
 	 * which says the same decision once more, computed on its own: true where
 	 * the statement applied the id row rule or the bytes needed none, false
 	 * where it left the rule to the store. A client that drops or flips one of
-	 * the three answers leaves them disagreeing, and the store refuses.
+	 * the three answers leaves them disagreeing, and the store refuses. With
+	 * `reports`, it also returns `left_tag`, the grown row's `xmin` as text:
+	 * the revision the append left, beside `byte_len`.
 	 */
-	pgAppend: ((rung: number, idRows: boolean, tagged?: boolean) => Statement) | undefined;
+	pgAppend: ((rung: number, idRows: boolean, tagged?: boolean, reports?: boolean) => Statement) | undefined;
 	/** The session's `byte_len`, row-locked for the rest of the transaction where the dialect can. */
 	lockSize: Statement;
 	/**
@@ -1109,6 +1112,8 @@ interface PgAppend {
 	readonly expectedSize: number | undefined;
 	/** The tag the row must hold beside `expectedSize`, compared under the size CTE's lock. */
 	readonly expectedTag?: JournalTag;
+	/** The statement returns the revision it left (`left_tag` beside `byte_len`): a base asks for it. */
+	readonly reports?: boolean;
 	/** The blobs the bytes name. */
 	readonly named: ReadonlySet<string>;
 	readonly allowGone: boolean;
@@ -1123,6 +1128,8 @@ interface PgAppendRow {
 	locked: string[] | null;
 	/** Tagged statements: the locked row's `xmin` before the append. */
 	tag?: string | null;
+	/** Statements that report: the grown row's `xmin` as text, after the append. */
+	left_tag?: string | null;
 	/**
 	 * With `idRows`, for bytes that land past 0 within the header window: true when the statement's snapshot did
 	 * not hold the session row it locked, so it applied no id row rule to them; null for bytes outside the window.
@@ -2856,11 +2863,12 @@ function buildQueries(
 			mysql: `CHAR_LENGTH(${column}) - CHAR_LENGTH(REPLACE(${column}, CHAR(10 USING utf8mb4), ''))`,
 			sqlite: `length(${column}) - length(replace(${column}, char(10), ''))`,
 		})[adapter];
-	// PostgreSQL's append statement for a rung of PG_APPEND_RUNGS, with or without the id row rule, and tagged or not
-	// (see DialectQueries.pgAppend). Each text is built once: the client prepares a text once per connection.
+	// PostgreSQL's append statement for a rung of PG_APPEND_RUNGS, with or without the id row rule, tagged or not,
+	// and reporting the revision it left or not (see DialectQueries.pgAppend). Each text is built once: the client
+	// prepares a text once per connection.
 	const pgAppends = new Map<string, Statement>();
-	const pgAppend = (rung: number, idRows: boolean, tagged = false): Statement => {
-		const key = `${rung}:${idRows}${tagged ? ":tagged" : ""}`;
+	const pgAppend = (rung: number, idRows: boolean, tagged = false, reports = false): Statement => {
+		const key = `${rung}:${idRows}${tagged ? ":tagged" : ""}${reports ? ":reports" : ""}`;
 		const built = pgAppends.get(key);
 		if (built) return built;
 		const len = bigint("@len");
@@ -2925,7 +2933,8 @@ function buildQueries(
 				`grown AS (INSERT INTO ${table} (path, content, mtime_ms, byte_len) ` +
 				`SELECT CAST(@path AS text), '', ${bigint("@mtime")}, ${len} ` +
 				gate +
-				`${growOnConflict} RETURNING byte_len${idRows ? ", xmin AS row_xid" : ""}), ` +
+				`${growOnConflict} RETURNING byte_len${idRows ? ", xmin AS row_xid" : ""}` +
+				`${reports ? ", CAST(xmin AS text) AS left_tag" : ""}), ` +
 				// A slot past the parts holds NULL.
 				`v (o, c) AS (VALUES ${slots.join(", ")}), ` +
 				`appended AS (INSERT INTO ${parts} (path, start_offset, content) ` +
@@ -2940,6 +2949,7 @@ function buildQueries(
 				"SELECT (SELECT byte_len FROM size) AS size, (SELECT byte_len FROM grown) AS byte_len, " +
 				"(SELECT array_agg(sha256) FROM locked) AS locked" +
 				(tagged ? ", (SELECT tag FROM size) AS tag" : "") +
+				(reports ? ", (SELECT left_tag FROM grown) AS left_tag" : "") +
 				(idRows
 					? `, ${pgStale} AS stale, ${pgUndecided} AS undecided, ` +
 						`NOT (coalesce(${pgStale}, false) OR coalesce(${pgUndecided}, false)) AS decided`
@@ -4169,6 +4179,15 @@ function rowTitle(row: TitleColumns): SessionStorageReadTitle {
 	if (!row.title_updated_at) return undefined;
 	const source = row.title_source === "auto" || row.title_source === "user" ? row.title_source : undefined;
 	return { title: row.title ?? undefined, source, updatedAt: row.title_updated_at };
+}
+/**
+ * The title metadata a write that sets `title` leaves in the row's title columns, as {@link rowTitle} reads it back:
+ * none for a write without a title time.
+ */
+function rowTitleOf(title: SessionTitleUpdate | undefined): JournalTitle {
+	if (!title?.updatedAt) return { title: undefined };
+	const source = title.source === "auto" || title.source === "user" ? title.source : undefined;
+	return { title: { title: title.title ?? undefined, source, updatedAt: title.updatedAt } };
 }
 function isDuplicateColumnError(error: unknown): boolean {
 	const message = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
@@ -7674,6 +7693,21 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
+	 * Tell a base that asks for it ({@link JournalWriteBase.onLeaves}) the revision a write leaves at `path`: read
+	 * with {@link #lockRevision} in the write's own transaction, after its statements and before its commit, so it is
+	 * the row this write commits (its own `write_id`, or on PostgreSQL its own transaction's `xmin`). Any other base:
+	 * no statement more.
+	 */
+	async #tellLeft(
+		transaction: SqlSessionStorageTransaction,
+		path: string,
+		base: JournalWriteBase | undefined,
+		title?: JournalTitle,
+	): Promise<void> {
+		if (base?.onLeaves) base.onLeaves(path, await this.#lockRevision(transaction, path), title);
+	}
+
+	/**
 	 * Compare `path`'s row, locked, with a write's base: its size with `expectedSize` (a `null` base expects no row)
 	 * and, when given, its tag with `expectedTag`. A row that differs refuses the write with
 	 * {@link SessionWriteConflictError}, carrying the locked row's revision.
@@ -8812,6 +8846,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					await this.#setIdRow(transaction, path, sid);
 					// The content is replaced whole, and so are its references: dropped only after the blob rows' locks.
 					await this.#addRefs(transaction, path, named, allowGone, true);
+					await this.#tellLeft(transaction, path, base, rowTitleOf(title));
 				},
 				expectedSize === null ? "interactive" : undefined,
 			),
@@ -8926,6 +8961,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// them whose write's repairs are spent ends that land's pass.
 			await this.blobs.land(named.hashes);
 			const sid = this.#ids ? storedSessionId(head) : undefined;
+			// As in writeFull: the revision the swap left, for a base that asks for it.
 			await this.#withBlobRefs(named.hashes, allowGone =>
 				fenced(async transaction => {
 					this.#wrote(path);
@@ -8964,6 +9000,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					// As in writeFull, the content is replaced whole, and so are its references: dropped only after
 					// the blob rows' locks.
 					await this.#addRefs(transaction, path, named.hashes, allowGone, true);
+					await this.#tellLeft(transaction, path, base, rowTitleOf(title));
 				}),
 			);
 		} catch (err) {
@@ -9181,7 +9218,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				await this.#checkRevision(transaction, path, base.expectedSize, base.expectedTag);
 			}
 			const result = await run(transaction, this.#q.updateTitle, values);
-			if (this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1) return;
+			if (this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1) {
+				await this.#tellLeft(transaction, path, base, rowTitleOf(title));
+				return;
+			}
 			// Zero means either unchanged or absent. At READ COMMITTED a peer may insert a replacement
 			// after an absent-row update: only all four exact values establish success, not existence.
 			// Locking fences do not fix the snapshot, so this first consistent read follows the update.
@@ -9194,6 +9234,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					row.title_updated_at === values.title_updated_at &&
 					rowTime(row.mtime_ms, "titleRow.mtime_ms") === mtimeMs
 				) {
+					// Only this write's own attempt that committed before this one (its answer lost) leaves these
+					// values, its `write_id` with them; it told the revision it left before its commit.
 					return;
 				}
 			}
@@ -9224,22 +9266,26 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		await this.blobs.land(named);
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
+		// The revision the append leaves, for a base that asks for it: on PostgreSQL from the append statement itself
+		// (no round trip more), elsewhere read after it in its transaction.
 		await this.#withBlobRefs(named, allowGone =>
 			this.#appendTransaction("append", fences, async transaction => {
 				if (this.#adapter === "postgres") {
 					// A line appended alone is one part of its own length.
 					const parts = values.len > 0 ? [{ offset: 0, content: line }] : [];
-					await this.#pgAppendRows(transaction, {
+					const left = await this.#pgAppendRows(transaction, {
 						path,
 						parts,
 						len: values.len,
 						mtimeMs,
 						expectedSize,
 						expectedTag,
+						reports: base?.onLeaves !== undefined,
 						named,
 						allowGone,
 						head: () => line,
 					});
+					if (left !== undefined) base?.onLeaves?.(path, left);
 					return;
 				}
 				this.#wrote(path);
@@ -9254,6 +9300,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					await this.#idRowOfAppend(transaction, path, landed, line);
 				}
 				await this.#addRefs(transaction, path, named, allowGone);
+				await this.#tellLeft(transaction, path, base);
 			}),
 		);
 	}
@@ -9282,7 +9329,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * {@link BlobsGoneError} for a blob of this store's that a delete took,
 	 * unless `allowGone`, as {@link #addRefs} does.
 	 */
-	async #pgAppendRows(transaction: SqlSessionStorageTransaction, append: PgAppend): Promise<void> {
+	async #pgAppendRows(
+		transaction: SqlSessionStorageTransaction,
+		append: PgAppend,
+	): Promise<JournalRevision | undefined> {
 		const { path, parts, len, expectedSize, named } = append;
 		const build = this.#q.pgAppend;
 		if (!build) throw new Error("SqlSessionStorage: a PostgreSQL append statement on another engine");
@@ -9319,7 +9369,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			values[`o${n}`] = part?.offset ?? null;
 			values[`c${n}`] = part?.content ?? null;
 		}
-		const [row] = (await run(transaction, build(rung, this.#ids, tagged), values)) as PgAppendRow[];
+		const reports = append.reports === true;
+		const [row] = (await run(transaction, build(rung, this.#ids, tagged, reports), values)) as PgAppendRow[];
 		if (!row) throw new Error(`SqlSessionStorage: the append statement of ${path} returned no row`);
 		if (row.byte_len === null) {
 			const size = row.size === null ? null : rowCount(row.size, "pgAppend.size");
@@ -9347,6 +9398,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		if (ruleLeft) await this.#idRowOfAppend(transaction, path, landed, append.head());
 		this.#refsGone(path, named, new Set(row.locked ?? []), append.allowGone);
+		// The row the statement grew, as it returned it: its new size and its `xmin`, this transaction's. A client that
+		// drops the tag gives no revision, and the caller's next write is then refused.
+		if (!reports || typeof row.left_tag !== "string") return undefined;
+		return { size: rowCount(row.byte_len, "pgAppend.byte_len"), tag: this.#tagOf(row.left_tag) };
 	}
 
 	/**
@@ -10037,17 +10092,20 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					statementFailure = undefined;
 					try {
 						if (pgParts) {
-							await this.#pgAppendRows(transaction, {
+							// The revision the batch leaves, for a base that asks for it (as in append).
+							const left = await this.#pgAppendRows(transaction, {
 								path,
 								parts: pgParts,
 								len,
 								mtimeMs,
 								expectedSize,
 								expectedTag,
+								reports: base?.onLeaves !== undefined,
 								named,
 								allowGone,
 								head: () => appendedHead(lines),
 							});
+							if (left !== undefined) base?.onLeaves?.(path, left);
 							return;
 						}
 						this.#wrote(path);
@@ -10102,6 +10160,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 							await this.#idRowOfAppend(transaction, path, size - len, head);
 						}
 						await this.#addRefs(transaction, path, named, allowGone);
+						// The row as the batch leaves it: the size read under its lock after it grew, and this batch's id.
+						base?.onLeaves?.(path, { size, tag: writeIdTag(writeId) });
 					} catch (err) {
 						statementFailure = { error: err };
 						throw err;
@@ -10214,6 +10274,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// Then the blobs only the deleted sessions named: their rows are locked before their references go. The
 			// references read are those of the paths whose rows this delete took, and no other path's.
 			await this.#deleteOrphans(transaction, await this.#takeRefs(transaction, [...owned, ...lockedUnder]));
+			// The first path, when this delete took its row: what a base that asks for it hears as gone.
+			if (based !== undefined && owned.includes(based)) base?.onLeaves?.(based, "absent");
 		});
 	}
 
@@ -10439,6 +10501,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				await this.#insertRefs(transaction, dst, [sha256]);
 			}
 			await this.#deleteOrphans(transaction, replaced);
+			// The revisions a base that asks for them hears: `src` has no row, and `dst` the one this move leaves.
+			if (base?.onLeaves) {
+				base.onLeaves(src, "absent");
+				await this.#tellLeft(transaction, dst, base);
+			}
 		});
 	}
 
