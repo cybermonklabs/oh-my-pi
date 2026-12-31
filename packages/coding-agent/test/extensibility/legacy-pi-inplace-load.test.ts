@@ -465,6 +465,432 @@ describe("legacy-pi in-place module loading (issue #1674)", () => {
 		expect((await loadLegacy(dir)).inputPrice).toBe(0.15);
 	});
 
+	// Each reload evaluates the graph again; the rows below check that the evaluation reads the data as it is now.
+	// Bun reads a data file a package `imports` alias selects itself; the load imports it under its reload tag, as it
+	// does a relative one. The relative path is the control.
+	it.each([
+		["relative path", "./selected.json"],
+		["literal alias", "#literal"],
+		["conditional alias", "#conditional"],
+	])(
+		"evaluates the graph again when only a JSON file it imports through a %s changed, and reads it afresh",
+		async (_mode, specifier) => {
+			const dir = await writePackage({
+				"package.json": pkgJson("json-import-reload-ext", {
+					type: "module",
+					imports: {
+						"#literal": "./selected.json",
+						"#conditional": { import: "./selected.json", require: "./unused.json" },
+					},
+				}),
+				"selected.json": JSON.stringify({ value: "first" }),
+				"unused.json": JSON.stringify({ value: "unused" }),
+				"index.js": `import data from "${specifier}"; export const value = data.value;`,
+			});
+			expect(await loadLegacy(dir, "index.js")).toMatchObject({ value: "first" });
+			await Bun.write(path.join(dir, "unused.json"), JSON.stringify({ value: "irrelevant edit" }));
+			expect(await loadLegacy(dir, "index.js")).toMatchObject({ value: "first" });
+			await Bun.write(path.join(dir, "selected.json"), JSON.stringify({ value: "second" }));
+			expect(await loadLegacy(dir, "index.js")).toMatchObject({ value: "second" });
+		},
+	);
+
+	// A direct dependency's own source imports keep query-free paths, but a data file it imports, through its own alias
+	// or another package, imports nothing and so takes the load's tag.
+	it.each([
+		["its own alias", "#settings", "data-reader"],
+		["another package", "data-store/settings.json", "data-store"],
+	])(
+		"reads afresh a JSON file a dependency imports through %s when only that file changed",
+		async (_mode, specifier, owner) => {
+			const dir = await writePackage({
+				"package.json": pkgJson("dependency-json-ext", { type: "module" }),
+				...dep(
+					"data-reader",
+					{ type: "module", exports: "./index.js", imports: { "#settings": "./settings.json" } },
+					{
+						"settings.json": JSON.stringify({ value: "first" }),
+						"index.js": `import data from "${specifier}"; export const value = data.value;`,
+					},
+				),
+				...dep("data-store", {}, { "settings.json": JSON.stringify({ value: "first" }) }),
+				"index.js": 'export { value } from "data-reader";',
+			});
+			expect(await loadLegacy(dir, "index.js")).toMatchObject({ value: "first" });
+			await Bun.write(path.join(dir, "node_modules", owner, "settings.json"), JSON.stringify({ value: "second" }));
+			expect(await loadLegacy(dir, "index.js")).toMatchObject({ value: "second" });
+		},
+	);
+
+	// A `require()` caches a data file by its path, not under the reload tag: the graph evaluated again must read it
+	// afresh. A row for each format Bun's `require()` loads as data.
+	it.each([
+		["json", '{"value":"first"}'],
+		["jsonc", '{"value":"first"} // settings'],
+		["json5", "{value: 'first',}"],
+		["toml", 'value = "first"\n'],
+		["yaml", "value: first\n"],
+		["yml", "value: first\n"],
+		["txt", "first"],
+		["text", "first"],
+		["md", "first"],
+		["xml", "<value>first</value>"],
+	])(
+		"evaluates the graph again when only a .%s file it requires changed, and reads it afresh",
+		async (extension, original) => {
+			const dir = await writePackage({
+				"package.json": pkgJson(`${extension}-require-reload-ext`, { type: "module" }),
+				[`settings.${extension}`]: original,
+				"index.js": `const settings = require("./settings.${extension}"); export const value = JSON.stringify(settings);`,
+			});
+			expect((await loadLegacy<{ value: string }>(dir, "index.js")).value).toContain("first");
+			await Bun.write(path.join(dir, `settings.${extension}`), original.replace("first", "second"));
+			const { value } = await loadLegacy<{ value: string }>(dir, "index.js");
+			expect({ readsTheEdit: value.includes("second") && !value.includes("first") }).toEqual({ readsTheEdit: true });
+		},
+	);
+
+	it("evaluates the graph again when only a file a CommonJS module requires through a computed path changed", async () => {
+		const dir = await writePackage({
+			"package.json": pkgJson("computed-require-reload-ext"),
+			"prompt.txt": "first",
+			"index.cjs": src(
+				'const path = require("path");',
+				'const name = ["prompt", "txt"].join(".");',
+				"exports.value = JSON.stringify(require(path.join(__dirname, name)));",
+			),
+		});
+		expect((await loadLegacy<{ value: string }>(dir, "index.cjs")).value).toContain("first");
+		await Bun.write(path.join(dir, "prompt.txt"), "second");
+		const { value } = await loadLegacy<{ value: string }>(dir, "index.cjs");
+		expect({ readsTheEdit: value.includes("second") && !value.includes("first") }).toEqual({ readsTheEdit: true });
+	});
+
+	it("evaluates the graph again when only a JSON file a CommonJS module requires from a bare dependency changed", async () => {
+		const dir = await writePackage({
+			"package.json": pkgJson("cjs-bare-json-ext"),
+			...dep("json-conf", {}, { "settings.json": JSON.stringify({ value: "first" }) }),
+			"index.cjs": 'exports.value = require("json-conf/settings.json").value;',
+		});
+		expect(await loadLegacy(dir, "index.cjs")).toMatchObject({ value: "first" });
+		await Bun.write(path.join(dir, "node_modules/json-conf/settings.json"), JSON.stringify({ value: "second" }));
+		expect(await loadLegacy(dir, "index.cjs")).toMatchObject({ value: "second" });
+	});
+
+	// A package whose `import` and `require` conditions select different JSON files: a load reads the one its caller's
+	// condition selects as it is now, and an edit to the other one does not change what it reads.
+	it.each(["require", "import"])(
+		"reads afresh the JSON file the %s condition selects, and not the other one",
+		async condition => {
+			const other = condition === "require" ? "import" : "require";
+			const dir = await writePackage({
+				"package.json": pkgJson(`conditional-json-${condition}-ext`, { type: "module" }),
+				...dep(
+					"conditional-json-dep",
+					{ exports: { import: "./import.json", require: "./require.json" } },
+					{
+						"import.json": JSON.stringify({ value: "first import" }),
+						"require.json": JSON.stringify({ value: "first require" }),
+					},
+				),
+				"index.js":
+					condition === "require"
+						? 'const data = require("conditional-json-dep"); export const value = data.value;'
+						: 'import data from "conditional-json-dep"; export const value = data.value;',
+			});
+			const dependency = path.join(dir, "node_modules/conditional-json-dep");
+			expect(await loadLegacy(dir, "index.js")).toMatchObject({ value: `first ${condition}` });
+			await Bun.write(path.join(dependency, `${condition}.json`), JSON.stringify({ value: `second ${condition}` }));
+			expect(await loadLegacy(dir, "index.js")).toMatchObject({ value: `second ${condition}` });
+			await Bun.write(path.join(dependency, `${other}.json`), JSON.stringify({ value: `second ${other}` }));
+			expect(await loadLegacy(dir, "index.js")).toMatchObject({ value: `second ${condition}` });
+		},
+	);
+
+	// The same for a package `imports` alias whose conditions select different JSON files, read by a `require()`:
+	// Bun resolves an alias to a data file itself, with the `require` condition.
+	it("reads afresh the JSON file a required alias selects, and not the one its import condition selects", async () => {
+		const dir = await writePackage({
+			"package.json": pkgJson("conditional-alias-json-ext", {
+				type: "module",
+				imports: { "#settings": { import: "./import.json", require: "./require.json" } },
+			}),
+			"import.json": JSON.stringify({ value: "first import" }),
+			"require.json": JSON.stringify({ value: "first require" }),
+			"index.js": 'const settings = require("#settings"); export const value = settings.value;',
+		});
+		expect(await loadLegacy(dir, "index.js")).toMatchObject({ value: "first require" });
+		await Bun.write(path.join(dir, "require.json"), JSON.stringify({ value: "second require" }));
+		expect(await loadLegacy(dir, "index.js")).toMatchObject({ value: "second require" });
+		await Bun.write(path.join(dir, "import.json"), JSON.stringify({ value: "second import" }));
+		expect(await loadLegacy(dir, "index.js")).toMatchObject({ value: "second require" });
+	});
+
+	// A computed `import()` or `require()` loads what the walk cannot see: each load imports the file under its own
+	// reload tag, or requires it afresh.
+	it.each([
+		[
+			"an ES module's import()",
+			"index.js",
+			'const target = "./" + "data.json"; export const value = (await import(target)).default.value;',
+		],
+		[
+			"an ES module's require()",
+			"index.js",
+			'const target = "./" + "data.json"; export const value = require(target).value;',
+		],
+		[
+			"a CommonJS module's import()",
+			"index.cjs",
+			src(
+				'const path = require("path");',
+				'exports.value = import(path.join(__dirname, ["data", "json"].join("."))).then(data => data.default.value);',
+			),
+		],
+	])(
+		"evaluates the graph again when a JSON file it loads through %s of a computed path changed, and reads it afresh",
+		async (_mode, entryName, source) => {
+			const dir = await writePackage({
+				"package.json": pkgJson("computed-load-ext", { type: "module" }),
+				"data.json": '{"value":"first"}',
+				[entryName]: source,
+			});
+			expect(await (await loadLegacy<{ value: unknown }>(dir, entryName)).value).toBe("first");
+			await Bun.write(path.join(dir, "data.json"), '{"value":"second"}');
+			expect(await (await loadLegacy<{ value: unknown }>(dir, entryName)).value).toBe("second");
+		},
+	);
+
+	// A computed specifier that names a data file through a package `imports` alias or a bare package path is read
+	// afresh too.
+	it.each([
+		["a package imports alias", 'const p = ["#", "x"].join("");', "d.json"],
+		["a bare package path", 'const p = "pkg/" + "d.json";', "node_modules/pkg/d.json"],
+	])(
+		"evaluates the graph again when a JSON file it imports through %s of a computed specifier changed, and reads it afresh",
+		async (_mode, line, file) => {
+			const dir = await writePackage({
+				"package.json": pkgJson("computed-package-import-ext", { type: "module", imports: { "#x": "./d.json" } }),
+				"d.json": JSON.stringify({ value: "first" }),
+				...dep("pkg", {}, { "d.json": JSON.stringify({ value: "first" }) }),
+				"index.js": `${line} export const value = (await import(p)).default.value;`,
+			});
+			expect(await loadLegacy(dir, "index.js")).toMatchObject({ value: "first" });
+			await Bun.write(path.join(dir, file), JSON.stringify({ value: "second" }));
+			expect(await loadLegacy(dir, "index.js")).toMatchObject({ value: "second" });
+		},
+	);
+
+	// The load helper is reached through `globalThis`: a module's own binding of its name changes nothing.
+	it("reads afresh a JSON file a computed import() loads in a module that binds the load helper's name", async () => {
+		const dir = await writePackage({
+			"package.json": pkgJson("helper-name-ext", { type: "module" }),
+			"d.json": JSON.stringify({ value: "first" }),
+			"index.js": src(
+				"const __ompLegacyPiDynamicImport = 0;",
+				'const p = "./" + "d.json";',
+				"export const value = (await import(p)).default.value;",
+			),
+		});
+		expect(await loadLegacy(dir, "index.js")).toMatchObject({ value: "first" });
+		await Bun.write(path.join(dir, "d.json"), JSON.stringify({ value: "second" }));
+		expect(await loadLegacy(dir, "index.js")).toMatchObject({ value: "second" });
+	});
+
+	it("keeps the query a computed import() gives its specifier", async () => {
+		const dir = await writePackage({
+			"package.json": pkgJson("computed-query-ext", { type: "module" }),
+			"q.mjs": "export default { url: import.meta.url };",
+			"index.js": 'const p = "./" + "q.mjs?variant=a"; export const url = (await import(p)).default.url;',
+		});
+		const { url: loadedUrl } = await loadLegacy<{ url: string }>(dir, "index.js");
+		expect(loadedUrl.slice(loadedUrl.lastIndexOf("/") + 1)).toBe("q.mjs?variant=a");
+	});
+
+	// Reading data afresh on reload must not evict what a tool requires after the load settled, nor a CommonJS package
+	// another extension holds: a module keeps its state, and a data file stays one object.
+	it("keeps one instance of a module a tool requires through a computed path after the load settled", async () => {
+		const dir = await writePackage({
+			"package.json": pkgJson("lazy-computed-store-ext"),
+			"store.cjs": "exports.n = 0;",
+			"index.cjs": src(
+				'const path = require("path");',
+				'exports.bump = () => { const s = require(path.join(__dirname, ["store", "cjs"].join("."))); s.n += 1; return s.n; };',
+			),
+		});
+		const { bump } = await loadLegacy<{ bump(): number }>(dir, "index.cjs");
+		expect([bump(), bump(), bump()]).toEqual([1, 2, 3]);
+	});
+
+	it("gives one object for a JSON file a tool requires after the load settled", async () => {
+		const dir = await writePackage({
+			"package.json": pkgJson("lazy-json-ext"),
+			"data.json": JSON.stringify({ value: "first" }),
+			"index.cjs": 'exports.same = () => require("./data.json") === require("./data.json");',
+		});
+		const { same } = await loadLegacy<{ same(): boolean }>(dir, "index.cjs");
+		expect([same(), same()]).toEqual([true, true]);
+	});
+
+	it("keeps the instance of a CommonJS package another extension holds when a second extension loads", async () => {
+		const dir = await writePackage({
+			"package.json": pkgJson("shared-package-ext", { type: "module" }),
+			...mainDep("shared-state", "exports.list = [];"),
+			"b.js": 'const s = require("shared-state"); s.list.push("b"); export const list = () => s.list;',
+			"a.js": 'const s = require("shared-state"); s.list.push("a"); export const list = () => s.list;',
+		});
+		const b = await loadLegacy<{ list(): string[] }>(dir, "b.js");
+		const a = await loadLegacy<{ list(): string[] }>(dir, "a.js");
+		expect({ sameInstance: a.list() === b.list(), a: [...a.list()], b: [...b.list()] }).toEqual({
+			sameInstance: true,
+			a: ["b", "a"],
+			b: ["b", "a"],
+		});
+	});
+
+	// A reload reads data under its own tag and changes nothing that another load holds: a tool from an earlier load
+	// keeps its object, a function from a plain load keeps what that load read, and a module (code) keeps its instance.
+	it("keeps the JSON object a loaded extension's tool holds when another extension first requires the edited file", async () => {
+		const dir = await writePackage({
+			"package.json": pkgJson("cross-extension-json-ext", { type: "module" }),
+			"d.json": JSON.stringify({ value: "first" }),
+			"a.cjs": 'exports.get = () => require("./d.json");',
+			"b.js": 'export const data = require("./d.json");',
+		});
+		const a = await loadLegacy<{ get(): { value: string } }>(dir, "a.cjs");
+		const held = a.get();
+		await Bun.write(path.join(dir, "d.json"), JSON.stringify({ value: "second" }));
+		const b = await loadLegacy<{ data: { value: string } }>(dir, "b.js");
+		expect({ held: held.value, again: a.get().value, same: held === a.get(), b: b.data.value }).toEqual({
+			held: "first",
+			again: "first",
+			same: true,
+			b: "second",
+		});
+	});
+
+	it("keeps what a function from a plain load imports through a computed path when a reload reads the edited file", async () => {
+		const { loadLegacyPiModule } = await import("@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat");
+		const dir = await writePackage({
+			"package.json": pkgJson("plain-computed-import-ext", { type: "module" }),
+			"d.json": JSON.stringify({ value: "first" }),
+			"index.js": 'export async function get() { const p = "./" + "d.json"; return (await import(p)).default; }',
+		});
+		type Getter = { get(): Promise<{ value: string }> };
+		const plain = (await loadLegacyPiModule(path.join(dir, "index.js"), { reload: false })) as Getter;
+		const held = await plain.get();
+		await Bun.write(path.join(dir, "d.json"), JSON.stringify({ value: "second" }));
+		const fresh = (await loadLegacyPiModule(path.join(dir, "index.js"), { reload: true })) as Getter;
+		const freshValue = (await fresh.get()).value;
+		const again = await plain.get();
+		expect({ fresh: freshValue, plain: again.value, same: again === held }).toEqual({
+			fresh: "second",
+			plain: "first",
+			same: true,
+		});
+	});
+
+	it("keeps the instance of a module without an extension that an ES module requires", async () => {
+		const dir = await writePackage({
+			"package.json": pkgJson("extensionless-module-ext", { type: "module" }),
+			state: "export const singleton = {};",
+			"index.js": 'export const singleton = require("./state").singleton;',
+		});
+		const held = (await import(await fs.realpath(path.join(dir, "state")))) as { singleton: object };
+		const { singleton } = await loadLegacy<{ singleton: object }>(dir, "index.js");
+		expect(singleton === held.singleton).toBe(true);
+	});
+
+	it("keeps the instance of a module that a computed import() names by URL", async () => {
+		const { loadLegacyPiModule } = await import("@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat");
+		const dir = await writePackage({
+			"package.json": pkgJson("computed-url-module-ext", { type: "module" }),
+			"host.mjs": "export const singleton = {};",
+			"source.js": src(
+				'const f = new URL("./host.mjs", import.meta.url);',
+				"export const result = (await import(f)).singleton;",
+			),
+		});
+		const held = (await import(await fs.realpath(path.join(dir, "host.mjs")))) as { singleton: object };
+		const plain = (await loadLegacyPiModule(path.join(dir, "source.js"), { reload: false })) as { result: object };
+		const fresh = await loadLegacy<{ result: object }>(dir, "source.js");
+		expect({ plain: plain.result === held.singleton, fresh: fresh.result === held.singleton }).toEqual({
+			plain: true,
+			fresh: true,
+		});
+	});
+
+	// Bun keeps the target of each symbolic link it followed for the life of the process: a load resolves a moved link
+	// to the file it names now, for an import of data, an import of a module, a require of data (relative, absolute or
+	// through an alias) or of a module, and an alias to data.
+	it.each([
+		[
+			"a JSON file an ES module imports",
+			"index.js",
+			".json",
+			{ "index.js": 'import data from "./current.json"; export const value = data.value;' },
+		],
+		["a module an ES module imports", "index.js", ".js", { "index.js": 'export { value } from "./current.js";' }],
+		[
+			"a JSON file a CommonJS module requires",
+			"index.cjs",
+			".json",
+			{ "index.cjs": 'exports.value = require("./current.json").value;' },
+		],
+		[
+			"a module a CommonJS module requires",
+			"index.cjs",
+			".cjs",
+			{ "index.cjs": 'exports.value = require("./current.cjs").value;' },
+		],
+		[
+			"a JSON file an alias names",
+			"index.js",
+			".json",
+			{ "index.js": 'import data from "#current"; export const value = data.value;' },
+		],
+		[
+			"a JSON file an ES module requires",
+			"index.js",
+			".json",
+			{ "index.js": 'export const value = require("./current.json").value;' },
+		],
+		[
+			"a JSON file a CommonJS module requires by its absolute path",
+			"index.cjs",
+			".json",
+			{ "index.cjs": 'exports.value = require(__dirname + "/current.json").value;' },
+		],
+		[
+			"a JSON file a CommonJS module requires through an alias",
+			"index.cjs",
+			".json",
+			{ "index.cjs": 'exports.value = require("#current").value;' },
+		],
+	])(
+		"evaluates the graph again when the symbolic link to %s moved, and loads its new target",
+		async (_mode, entryName, extension, files) => {
+			const target = (value: string) =>
+				extension === ".json"
+					? JSON.stringify({ value })
+					: extension === ".js"
+						? `export const value = "${value}";`
+						: `exports.value = "${value}";`;
+			const dir = await writePackage({
+				"package.json": pkgJson("moved-link-ext", { type: "module", imports: { "#current": "./current.json" } }),
+				[`first${extension}`]: target("first"),
+				[`second${extension}`]: target("second"),
+				...files,
+			});
+			const link = path.join(dir, `current${extension}`);
+			await fs.symlink(`first${extension}`, link);
+			expect(await loadLegacy(dir, entryName)).toMatchObject({ value: "first" });
+			await fs.unlink(link);
+			await fs.symlink(`second${extension}`, link);
+			expect(await loadLegacy(dir, entryName)).toMatchObject({ value: "second" });
+		},
+	);
+
 	it("exposes legacy root tool factories used by pi-lean-ctx", async () => {
 		const dir = await writePackage({
 			"index.ts": src(
