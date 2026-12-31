@@ -1828,6 +1828,7 @@ export class SessionMaintenance {
 		methodOffset = 0,
 		retryController?: AbortController,
 		onCommitted?: () => void,
+		chain?: CompactionMethod[],
 	): Promise<CompactionResult> {
 		const ownsCompactionController = retryController === undefined;
 		const compactMode = options?.mode ? findCompactMode(options.mode) : undefined;
@@ -1986,12 +1987,14 @@ export class SessionMaintenance {
 			const order = resolveCompactionMethodOrder(modeOrder ?? compactionSettings.methodOrder).filter(
 				method => method !== "remote" || !readerModel || canReplayRemoteCompactionFrom(activeModel, readerModel),
 			);
+			// A nested pass walks the chain that the first one resolved, which `methodOffset` indexes: the setting can
+			// change while a method runs.
 			// A manual pass always compacts: soft summarization runs on any model, so it ends a configured
 			// order that omits it. `/compact <mode>` keeps its pinned chain.
-			methods = modeOrder || order.includes("soft") ? order : [...order, "soft"];
+			methods = chain ?? (modeOrder || order.includes("soft") ? order : [...order, "soft"]);
 			// One handoff request instead of a summary of history the reader cannot hold, even outside `methodOrder`.
 			const handoffForReader = !compactMode && !!readerModel && this.overrunsNativeCompaction(readerModel);
-			if (handoffForReader) methods = ["handoff", ...methods.filter(method => method !== "handoff")];
+			if (handoffForReader && !chain) methods = ["handoff", ...methods.filter(method => method !== "handoff")];
 			const explicitSnapcompact = compactMode?.name === "snapcompact";
 			const explicitSpotlight = compactMode?.name === "spotlight";
 			if (explicitSpotlight) forgetSpotlightDenial(this.#host.settings, this.#host.modelRegistry.authStorage);
@@ -2070,6 +2073,7 @@ export class SessionMaintenance {
 								fallbackMethodIndex,
 								compactionAbortController,
 								markCommitted,
+								methods,
 							),
 						);
 					}
@@ -2173,6 +2177,7 @@ export class SessionMaintenance {
 						fallbackMethodIndex,
 						compactionAbortController,
 						markCommitted,
+						methods,
 					),
 				);
 			}
@@ -2488,6 +2493,7 @@ export class SessionMaintenance {
 							fallbackMethodIndex,
 							compactionAbortController,
 							markCommitted,
+							methods,
 						),
 					);
 				} catch (fallbackError) {
