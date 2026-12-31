@@ -66,6 +66,11 @@ export interface StorageCapabilities {
 	readonly methods: readonly string[];
 	readonly defersSyncPublish: boolean;
 	readonly idLookupFallback: SessionStorage["idLookupFallback"];
+	/**
+	 * {@link SessionStorage.comparesTags}: the store reads revisions and keeps pins, so a client offers them too. Absent
+	 * reads as `false`.
+	 */
+	readonly comparesTags?: boolean;
 	readonly blobTier: boolean;
 	readonly blobTierMethods: readonly string[];
 }
@@ -87,6 +92,26 @@ export interface StorageClientClosed {
  */
 export interface StorageGuardWord {
 	readonly word: Int32Array;
+}
+
+/**
+ * A pin owner on the wire ({@link SessionWriteOwner.pinOwner}, the `owner` of {@link SessionStorage.pinRevision}): the
+ * client's number for the object, which never crosses the port itself (a `SessionManager` is no structured data). The
+ * storage thread maps each client's number back to one object of its own, so the store keys that owner's pins by one
+ * identity, as it keys a direct caller's.
+ */
+export interface StorageOwnerToken {
+	readonly ownerToken: number;
+}
+
+/** Whether `value` is a {@link StorageOwnerToken}. */
+export function isStorageOwnerToken(value: unknown): value is StorageOwnerToken {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		Object.keys(value).length === 1 &&
+		typeof (value as { ownerToken?: unknown }).ownerToken === "number"
+	);
 }
 
 /**
@@ -198,6 +223,10 @@ export const STORAGE_SYNC_METHODS: ReadonlySet<string> = new Set([
 	"isLoaded",
 	"holdPath",
 	"releasePath",
+	// Their owner crosses as a {@link StorageOwnerToken}.
+	"pinRevision",
+	"unpinRevision",
+	"holdsPin",
 	"listPrefixSync",
 	"listUnderSync",
 	"listAllSync",
@@ -237,6 +266,7 @@ export const STORAGE_ASYNC_METHODS: ReadonlySet<string> = new Set([
 	"sessionClaimHolder",
 	"releaseHeldClaims",
 	"drain",
+	"readStoredRevision",
 ]);
 
 /** Members the client implements itself or through a dedicated wire shape (see `RemoteSessionStorage`). */
@@ -256,6 +286,9 @@ export const STORAGE_SPECIAL_METHODS: ReadonlySet<string> = new Set([
 	// The store keys its answer by the error object, which never reaches a client: the thread sends the answer with
 	// the error ({@link carryRefusalPath}), and the client reads it back ({@link carriedRefusalPath}).
 	"refusalPath",
+	// It names a refusal the store made: only a copy reaches a client, so the refusal crosses as the number the thread
+	// sent with it ({@link carriedRefusalId}).
+	"dropRecoveredRefusal",
 ]);
 
 /**
@@ -313,4 +346,34 @@ export function carriedRefusalPath(error: unknown): string | undefined {
 	if (!(error instanceof Error)) return undefined;
 	const path: unknown = Reflect.get(error, REFUSAL_PATH_FIELD);
 	return typeof path === "string" ? path : undefined;
+}
+
+/** The hidden field that carries the thread's number for a pinned refusal across the port. */
+const REFUSAL_ID_FIELD = "sessionRefusalId";
+
+/**
+ * On the storage thread: give `error`, a pinned refusal ({@link SessionWriteConflictError.pinned}) on its way to a
+ * client, the number `id` in a hidden field that crosses the port with it, so the client's copy names the refusal
+ * the store recorded ({@link SessionStorage.dropRecoveredRefusal}). Answers whether the field is set: a frozen error
+ * takes none.
+ */
+export function carryRefusalId(error: Error, id: number): boolean {
+	try {
+		Object.defineProperty(error, REFUSAL_ID_FIELD, {
+			value: id,
+			enumerable: false,
+			configurable: true,
+			writable: true,
+		});
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/** The thread's number for the pinned refusal `error` is a copy of, as it crossed; `undefined` for any other error. */
+export function carriedRefusalId(error: unknown): number | undefined {
+	if (!(error instanceof Error)) return undefined;
+	const id: unknown = Reflect.get(error, REFUSAL_ID_FIELD);
+	return typeof id === "number" ? id : undefined;
 }

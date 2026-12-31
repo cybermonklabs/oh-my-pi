@@ -20,7 +20,10 @@
  * - a writer, a claim's release, a directory snapshot and the blob tier are proxies of objects the storage thread
  *   keeps; the blob tier's `store` is a notification on the same port, so it is admitted before any later transcript
  *   write that names its blob;
- * - a callback in an option (a claim's `onLost`, a write's `onPublished`) is called back asynchronously.
+ * - a callback in an option (a claim's `onLost`, a write's `onPublished`) is called back asynchronously;
+ * - a pin owner (`pinOwner`, the `owner` of `pinRevision`) crosses as this client's number for it, one per object,
+ *   which the storage thread maps back to one object of its own; a pinned refusal crosses with the thread's number
+ *   for it, which `dropRecoveredRefusal` sends back.
  *
  * The client mirrors the opened store's optional members exactly: the storage thread reports them at open.
  */
@@ -29,6 +32,7 @@ import { ConcatSink } from "@oh-my-pi/pi-utils";
 import { type RemoteObject, type RpcFrame, RpcLink } from "../thread/rpc";
 import type { SessionBlobSweep, SessionBlobTier } from "./blob-store";
 import type { SessionStorageChunk, SessionStorageFullRead, SessionStorageIndexEntry } from "./indexed-session-storage";
+import type { JournalRevision, JournalTag } from "./journal-revision";
 import {
 	deliverSessionCoordination,
 	type SessionAcquireOptions,
@@ -40,6 +44,9 @@ import {
 	type SessionStorageScope,
 	type SessionStorageStat,
 	type SessionStorageWriteOptions,
+	type SessionDeleteBase,
+	type SessionWriteConflictError,
+	type SessionWriteOwner,
 	type SessionStorageWriter,
 	type TranscriptDirectorySnapshot,
 	type TranscriptIndexSnapshot,
@@ -48,6 +55,7 @@ import {
 import type { SessionTitleUpdate } from "./session-title-slot";
 import {
 	BLOB_TIER_OPTIONAL_METHODS,
+	carriedRefusalId,
 	carriedRefusalPath,
 	STORAGE_BLOB_TIER_KIND,
 	STORAGE_ITERATOR_KIND,
@@ -62,6 +70,7 @@ import {
 	type StorageExitOutcome,
 	type StorageIteratorProtocol,
 	type StorageServerApi,
+	type StorageOwnerToken,
 	type StorageSnapshotProtocol,
 	type StorageWriterProtocol,
 } from "./storage-thread-protocol";
@@ -264,6 +273,7 @@ function holdPorts(ends: StorageClientEnds, hold: boolean): void {
 export class RemoteSessionStorage implements SessionStorage {
 	readonly defersSyncPublish: boolean;
 	readonly idLookupFallback?: "list" | "none";
+	readonly comparesTags?: boolean;
 	readonly blobTier?: SessionBlobTier;
 	/** Which thread this client serves, e.g. `main` or `w2`. */
 	readonly client: string;
@@ -284,6 +294,9 @@ export class RemoteSessionStorage implements SessionStorage {
 	readonly #link: ClientLink;
 	readonly #guards = new Set<GuardEntry>();
 	#guardCheckQueued = false;
+	/** This client's number for each pin owner it sent ({@link StorageOwnerToken}). */
+	readonly #ownerTokens = new WeakMap<object, number>();
+	#nextOwnerToken = 1;
 
 	constructor(ends: StorageClientEnds, capabilities: StorageCapabilities, options: RemoteSessionStorageOptions) {
 		this.client = ends.client;
@@ -338,6 +351,7 @@ export class RemoteSessionStorage implements SessionStorage {
 		);
 		this.defersSyncPublish = capabilities.defersSyncPublish;
 		if (capabilities.idLookupFallback !== undefined) this.idLookupFallback = capabilities.idLookupFallback;
+		if (capabilities.comparesTags) this.comparesTags = true;
 		// Mirror the opened store's optional members: an absent one reads `undefined` here, as on the store.
 		const present = new Set(capabilities.methods);
 		for (const name of STORAGE_MIRRORED_METHODS) {
@@ -404,16 +418,39 @@ export class RemoteSessionStorage implements SessionStorage {
 		});
 	}
 
+	/** `owner` on the wire: this client's number for it, the same for every call that names it. */
+	#owner(owner: object): StorageOwnerToken {
+		let token = this.#ownerTokens.get(owner);
+		if (token === undefined) {
+			token = this.#nextOwnerToken++;
+			this.#ownerTokens.set(owner, token);
+		}
+		return { ownerToken: token };
+	}
+
+	/** `args` as they cross: an options argument's `pinOwner` ({@link SessionWriteOwner}) goes as its number. */
+	#toWire(args: unknown[]): unknown[] {
+		let mapped: unknown[] | undefined;
+		for (let i = 0; i < args.length; i++) {
+			const arg = args[i];
+			if (typeof arg !== "object" || arg === null || Array.isArray(arg)) continue;
+			const pinOwner: unknown = Reflect.get(arg, "pinOwner");
+			if (typeof pinOwner !== "object" || pinOwner === null) continue;
+			(mapped ??= args.slice())[i] = { ...arg, pinOwner: this.#owner(pinOwner) };
+		}
+		return mapped ?? args;
+	}
+
 	#sync<T>(method: string, ...args: unknown[]): T {
 		this.beforeCall();
-		const result = this.#link.callSync("op", method, args) as T;
+		const result = this.#link.callSync("op", method, this.#toWire(args)) as T;
 		this.afterSyncCall();
 		return result;
 	}
 
 	#async<T>(method: string, ...args: unknown[]): Promise<T> {
 		this.beforeCall();
-		return this.#link.call("op", method, args) as Promise<T>;
+		return this.#link.call("op", method, this.#toWire(args)) as Promise<T>;
 	}
 
 	async #guarded(
@@ -471,8 +508,10 @@ export class RemoteSessionStorage implements SessionStorage {
 	writeLinesSync?(path: string, lines: Iterable<SessionLine>, options?: SessionStorageWriteOptions): void {
 		this.#sync("writeLinesSync", path, lineArray(lines), options);
 	}
-	updateSessionTitle(path: string, update: SessionTitleUpdate): Promise<void> {
-		return this.#async("updateSessionTitle", path, update);
+	updateSessionTitle(path: string, update: SessionTitleUpdate, options?: SessionWriteOwner): Promise<void> {
+		return options === undefined
+			? this.#async("updateSessionTitle", path, update)
+			: this.#async("updateSessionTitle", path, update, options);
 	}
 	statSync(path: string): SessionStorageStat {
 		return this.#sync("statSync", path);
@@ -606,18 +645,22 @@ export class RemoteSessionStorage implements SessionStorage {
 	writeLinesAtomic?(path: string, lines: Iterable<SessionLine>, options?: WriteTextAtomicOptions): Promise<void> {
 		return this.#guarded("writeLinesAtomic", path, lineArray(lines), options);
 	}
-	rename(path: string, nextPath: string): Promise<void> {
-		return this.#async("rename", path, nextPath);
+	rename(path: string, nextPath: string, options?: SessionWriteOwner): Promise<void> {
+		return options === undefined
+			? this.#async("rename", path, nextPath)
+			: this.#async("rename", path, nextPath, options);
 	}
-	renameNoReplace?(path: string, nextPath: string): Promise<void> {
-		return this.#async("renameNoReplace", path, nextPath);
+	renameNoReplace?(path: string, nextPath: string, options?: SessionWriteOwner): Promise<void> {
+		return options === undefined
+			? this.#async("renameNoReplace", path, nextPath)
+			: this.#async("renameNoReplace", path, nextPath, options);
 	}
 	unlink(path: string): Promise<void> {
 		return this.#async("unlink", path);
 	}
 	deleteSessionWithArtifacts(
 		sessionPath: string,
-		options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string },
+		options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string } & SessionDeleteBase,
 	): Promise<void> {
 		return this.#async("deleteSessionWithArtifacts", sessionPath, options);
 	}
@@ -668,7 +711,13 @@ export class RemoteSessionStorage implements SessionStorage {
 	}
 	openWriter(
 		path: string,
-		options?: { flags?: "a" | "w"; onError?: (err: Error) => void; managed?: boolean; expectedIdentity?: string },
+		options?: {
+			flags?: "a" | "w";
+			onError?: (err: Error) => void;
+			managed?: boolean;
+			expectedIdentity?: string;
+			pinOwner?: object;
+		},
 	): SessionStorageWriter {
 		return this.#sync("openWriter", path, options);
 	}
@@ -683,6 +732,27 @@ export class RemoteSessionStorage implements SessionStorage {
 	 */
 	refusalPath?(error: unknown, _drained?: string): string | undefined {
 		return carriedRefusalPath(error);
+	}
+	readStoredRevision?(path: string): Promise<JournalRevision> {
+		return this.#async("readStoredRevision", path);
+	}
+	pinRevision?(path: string, revision: { size: number; tag: JournalTag }, owner: object): void {
+		this.#sync("pinRevision", path, { size: revision.size, tag: revision.tag }, this.#owner(owner));
+	}
+	unpinRevision?(path: string, owner: object): void {
+		this.#sync("unpinRevision", path, this.#owner(owner));
+	}
+	holdsPin?(path: string, owner: object): boolean {
+		return this.#sync("holdsPin", path, this.#owner(owner));
+	}
+	/**
+	 * The store forgets the refusal `refusal` is a copy of: it carries the storage thread's number for it
+	 * ({@link carriedRefusalId}). A copy without one (an error the thread never sent as a pinned refusal) names no
+	 * refusal the store holds, so nothing is forgotten, as on the store itself.
+	 */
+	dropRecoveredRefusal?(refusal: SessionWriteConflictError): void {
+		const id = carriedRefusalId(refusal);
+		if (id !== undefined) this.#sync("dropRecoveredRefusal", id);
 	}
 	/**
 	 * The store's session scan. `files` is a callback, which the storage thread must not call back synchronously, so

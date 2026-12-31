@@ -40,7 +40,10 @@ import { SqlSessionStorage } from "./sql-session-storage";
 import { describeThreadError } from "./storage-thread-errors";
 import {
 	BLOB_TIER_OPTIONAL_METHODS,
+	carriedRefusalId,
+	carryRefusalId,
 	carryRefusalPath,
+	isStorageOwnerToken,
 	STORAGE_ASYNC_METHODS,
 	STORAGE_BLOB_TIER_KIND,
 	STORAGE_ITERATOR_KIND,
@@ -121,6 +124,8 @@ interface Peer {
 	readonly writerPaths: WeakMap<SessionStorageWriter, string>;
 	/** Set when this client's close began: a claim it acquires after that is given back at once. */
 	closed: boolean;
+	/** The object this thread passes the store for each of this client's pin owners, by the client's number. */
+	readonly owners: Map<number, WeakRef<object>>;
 }
 
 let death: Int32Array | undefined;
@@ -133,6 +138,83 @@ const snapshots = new WeakSet<object>();
 const coordination = new Map<string, { value: unknown; client: string }>();
 /** Waiters of `coordWhenClear`, by `table\0key`. */
 const coordinationWaiters = new Map<string, Set<() => void>>();
+
+/**
+ * Drops a client's owner number once the store holds nothing of its object: no pin and no open writer keys anything
+ * by it then, so a later call with that number gets a new object and nothing can tell the two apart.
+ */
+const ownerCleanup = new FinalizationRegistry<{
+	owners: Map<number, WeakRef<object>>;
+	token: number;
+	ref: WeakRef<object>;
+}>(({ owners, token, ref }) => {
+	if (owners.get(token) === ref) owners.delete(token);
+});
+
+/** The object that stands for `peer`'s pin owner `token` on this thread: one object per number while it lives. */
+function ownerOf(peer: Peer, token: number): object {
+	const known = peer.owners.get(token)?.deref();
+	if (known) return known;
+	const owner = Object.freeze({ client: peer.client, ownerToken: token });
+	const ref = new WeakRef<object>(owner);
+	peer.owners.set(token, ref);
+	ownerCleanup.register(owner, { owners: peer.owners, token, ref });
+	return owner;
+}
+
+/**
+ * `args` as the store takes them from `peer`: each pin owner the client sent as its number
+ * ({@link StorageOwnerToken}), an argument or the `pinOwner` of an options argument, is the object that stands for it.
+ */
+function ownersFromWire(peer: Peer, args: unknown[]): unknown[] {
+	let mapped: unknown[] | undefined;
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i];
+		let next = arg;
+		if (isStorageOwnerToken(arg)) next = ownerOf(peer, arg.ownerToken);
+		else if (typeof arg === "object" && arg !== null && !Array.isArray(arg)) {
+			const pinOwner: unknown = Reflect.get(arg, "pinOwner");
+			if (isStorageOwnerToken(pinOwner)) next = { ...arg, pinOwner: ownerOf(peer, pinOwner.ownerToken) };
+		}
+		if (next !== arg) (mapped ??= args.slice())[i] = next;
+	}
+	return mapped ?? args;
+}
+
+/** Each pinned refusal sent to a client, by the number its copy carries ({@link markPinnedRefusal}). */
+const sentRefusals = new Map<number, WeakRef<SessionWriteConflictError>>();
+const refusalCleanup = new FinalizationRegistry<number>(id => sentRefusals.delete(id));
+let nextRefusalId = 1;
+
+/**
+ * `error`, on its way to a client: a pinned refusal ({@link SessionWriteConflictError.pinned}) carries this thread's
+ * number for it, so the client's copy can name the refusal the store recorded
+ * ({@link SessionStorage.dropRecoveredRefusal}). Any other error crosses as it is.
+ */
+function markPinnedRefusal<T>(error: T): T {
+	if (!(error instanceof SessionWriteConflictError) || !error.pinned || carriedRefusalId(error) !== undefined) {
+		return error;
+	}
+	const id = nextRefusalId++;
+	if (!carryRefusalId(error, id)) return error;
+	sentRefusals.set(id, new WeakRef(error));
+	refusalCleanup.register(error, id);
+	return error;
+}
+
+/** `run`'s result for a client: a pinned refusal it throws or rejects with is marked ({@link markPinnedRefusal}). */
+function marked<T>(run: () => T): T {
+	let result: T;
+	try {
+		result = run();
+	} catch (error) {
+		throw markPinnedRefusal(error);
+	}
+	if (!(result instanceof Promise)) return markPinnedRefusal(result);
+	return result.catch((error: unknown) => {
+		throw markPinnedRefusal(error);
+	}) as T;
+}
 
 /** Drop `slot` from the shared coordination and wake whoever waits for it to clear. */
 function clearCoordination(slot: string): void {
@@ -221,7 +303,9 @@ function tellWriterError(peer: Peer, path: string, onError: WriterOnError): (err
 	};
 	return error => {
 		try {
-			void Promise.resolve(onError(error)).catch((delivery: unknown) => undelivered(delivery, error));
+			void Promise.resolve(onError(markPinnedRefusal(error))).catch((delivery: unknown) =>
+				undelivered(delivery, error),
+			);
 		} catch (delivery) {
 			undelivered(delivery, error);
 		}
@@ -229,12 +313,22 @@ function tellWriterError(peer: Peer, path: string, onError: WriterOnError): (err
 }
 
 /** Run `method` of the store for `peer` with `args`, adapting the members whose values cannot cross as they are. */
-function dispatch(peer: Peer, method: string, args: unknown[]): unknown {
+function dispatch(peer: Peer, method: string, wireArgs: unknown[]): unknown {
+	const args = ownersFromWire(peer, wireArgs);
 	const s = store;
 	if (!s) throw new Error("session storage thread: the store is not open");
 	const fn = Reflect.get(s, method);
 	if (typeof fn !== "function") throw new Error(`session storage thread: the store has no ${method}`);
 	switch (method) {
+		case "dropRecoveredRefusal": {
+			// The client sends the number its copy of the refusal carried; the store forgets the refusal it recorded.
+			// A number this thread never sent, or one whose refusal is gone, names no record: as on a direct store, a
+			// refusal the store does not hold is forgotten by nothing.
+			const [id] = args as [number | undefined];
+			const refusal = id === undefined ? undefined : sentRefusals.get(id)?.deref();
+			if (refusal) fn.call(s, refusal);
+			return undefined;
+		}
 		case "holdPath": {
 			const [path] = args as [string];
 			fn.call(s, path);
@@ -467,16 +561,18 @@ function addPeer(ends: StorageServerEnds): void {
 		iterators: new Set(),
 		spool: new ClientSpool(),
 		writerPaths: new WeakMap(),
+		owners: new Map(),
 		closed: false,
 	};
 	link.exportClass<SessionStorageWriter, StorageWriterProtocol>(
 		STORAGE_WRITER_KIND,
 		(v): v is SessionStorageWriter => typeof v === "object" && v !== null && writers.has(v),
 		{
-			appendSync: (w, line) => w.appendSync?.(line),
-			append: (w, line) => w.append(line),
+			// A pinned refusal crosses with this thread's number for it (see {@link markPinnedRefusal}).
+			appendSync: (w, line) => marked(() => w.appendSync?.(line)),
+			append: (w, line) => marked(() => w.append(line)),
 			flush: w => {
-				const flushed = w.flush();
+				const flushed = marked(() => w.flush());
 				// A confirmed flush past the spool's size bound reads the path back and drops what it shows.
 				const path = peer.writerPaths.get(w);
 				const s = store;
@@ -485,12 +581,12 @@ function addPeer(ends: StorageServerEnds): void {
 				}
 				return flushed;
 			},
-			flushSync: w => w.flushSync?.(),
+			flushSync: w => marked(() => w.flushSync?.()),
 			isOpen: w => w.isOpen(),
 			removedWithDirectory: w => w.removedWithDirectory?.() ?? false,
 			close: async w => {
 				try {
-					await w.close();
+					await marked(() => w.close());
 				} finally {
 					peer.writers.delete(w);
 					// The manager closed the writer: read the path back, and drop what the store shows.
@@ -499,7 +595,7 @@ function addPeer(ends: StorageServerEnds): void {
 					if (path !== undefined && s && peer.spool.has(path)) void peer.spool.prune(s, path, 0);
 				}
 			},
-			getError: w => w.getError(),
+			getError: w => markPinnedRefusal(w.getError()),
 		},
 	);
 	link.exportClass<TranscriptDirectorySnapshot, StorageSnapshotProtocol>(
@@ -553,7 +649,8 @@ function addPeer(ends: StorageServerEnds): void {
 		const drained = method === "drain" && typeof args[0] === "string" ? args[0] : undefined;
 		const carry = (error: unknown): never => {
 			const s = store;
-			throw s ? carryRefusalPath(s, error, drained) : error;
+			const sent = markPinnedRefusal(error);
+			throw s ? carryRefusalPath(s, sent, drained) : sent;
 		};
 		const run = (): unknown => {
 			// A same-path call (a revive of the session) waits for the adoption of a dead client's spooled entries.
@@ -849,6 +946,7 @@ function capabilities(s: SessionStorage): StorageCapabilities {
 		methods,
 		defersSyncPublish: s.defersSyncPublish === true,
 		idLookupFallback: s.idLookupFallback,
+		comparesTags: s.comparesTags === true,
 		blobTier: tier !== undefined,
 		blobTierMethods,
 	};
