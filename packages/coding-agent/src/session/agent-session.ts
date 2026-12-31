@@ -31,6 +31,7 @@ import {
 	type AgentContinueOptions,
 	type AgentMessage,
 	type AgentRouteChoice,
+	type AgentRouteStop,
 	type AgentState,
 	type AgentTool,
 	type AgentToolCall,
@@ -21431,7 +21432,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#noticeRouteWait(answer.cooling, signal);
 				return { wait: Math.max(0, answer.cooling.untilMs - Date.now()) };
 			}
-			if (answer.kind === "blocked") return { blocked: this.#router.stopFor(answer.cooling) };
+			if (answer.kind === "blocked") return this.#blockRun(this.#router.stopFor(answer.cooling));
 			const candidate =
 				answer.kind === "model"
 					? answer.candidate
@@ -21440,12 +21441,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						: undefined;
 			if (!candidate) {
 				const route = formatModelStringWithRouting(requested);
-				return {
-					blocked: noRouteStop(
+				return this.#blockRun(
+					noRouteStop(
 						requested,
 						`No model this turn can use may serve it: ${route} and the models of its chain are over the session's effort cap or passed over by the turn, and none is cooling, so the turn ends without a request.`,
 					),
-				};
+				);
 			}
 			if (await this.#serve(candidate, answer.kind === "model" || answer.kind === "none" ? answer : undefined)) {
 				await this.#tools.reconcileHead();
@@ -21477,6 +21478,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			until: new Date(cooling.untilMs).toISOString(),
 			waitMs: Math.max(0, cooling.untilMs - Date.now()),
 		});
+	}
+
+	/**
+	 * The route hook's answer that ends the run with `stop` before any request: the run ends on an error turn with the
+	 * stop's reason, its `agent_end` carries the stop, and the `model-router` error notice says why. Interactive mode
+	 * shows the notice's text whole; the error turn's banner can show a label in its place (a usage limit's).
+	 */
+	#blockRun(stop: AgentRouteStop): AgentRouteChoice {
+		this.emitNotice("error", stop.reason, "model-router");
+		return { blocked: stop };
 	}
 
 	/**
