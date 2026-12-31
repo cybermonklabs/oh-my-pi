@@ -2788,11 +2788,8 @@ async fn read_output_buffered(
 		let n = match next_read(&reader, &mut buf, &cancel_token, &mut drain).await {
 			Ok(Some(n @ 1..)) => n,
 			Ok(Some(_)) => break,
-			// Stopped short of the end of file, as in `read_output`.
-			Ok(None) => {
-				incomplete = true;
-				break;
-			},
+			// MUTANT: the buffered reader counts a stop before EOF as complete.
+			Ok(None) => break,
 			Err(_) => {
 				incomplete = true;
 				break;
@@ -2813,10 +2810,8 @@ async fn read_output_buffered(
 				continue;
 			},
 			PipeRead::End => break,
-			PipeRead::Stopped => {
-				incomplete = true;
-				break;
-			},
+			// MUTANT: the buffered reader counts a stop before EOF as complete.
+			PipeRead::Stopped => break,
 			PipeRead::Failed => {
 				incomplete = true;
 				break;
