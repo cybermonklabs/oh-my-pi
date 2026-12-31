@@ -262,12 +262,13 @@ async function removeLiveCheckout(entry: DiskEntry): Promise<void> {
 }
 
 /**
- * Whether a run holds the lease of the slot `dir` (`takeIsolationSlot`), seen without taking it. A probe that cannot
- * tell reads as not held; the removal then takes the lease itself, and is refused if a run holds it.
+ * Whether a run holds the lease of the slot `dir` (`takeIsolationSlot`), seen without taking it, with the option the
+ * lease is taken with. A probe that cannot tell reads as not held; the removal then takes the lease itself, and is
+ * refused if a run holds it.
  */
 function slotLeaseHeld(dir: string): boolean {
 	try {
-		return isFileLockHeld(dir);
+		return isFileLockHeld(dir, { removeOnRelease: true });
 	} catch {
 		return false;
 	}

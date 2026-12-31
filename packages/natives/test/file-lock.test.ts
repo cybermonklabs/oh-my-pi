@@ -70,6 +70,26 @@ test("FileLock taken with removeOnRelease removes its lock file as it is release
 	}
 });
 
+test("FileLock.isHeld with removeOnRelease sees a lease taken with it, as the probe without options does", () => {
+	const lockPath = path.join(tempDir("pi-native-lock-"), "resource.lock");
+	const free = FileLock.isHeld(lockPath, { removeOnRelease: true });
+	const owner = FileLock.tryAcquire(lockPath, { removeOnRelease: true });
+	const acquired = owner.acquired;
+	const held = {
+		withTheOption: FileLock.isHeld(lockPath, { removeOnRelease: true }),
+		withoutOptions: FileLock.isHeld(lockPath),
+	};
+	owner.release();
+	const released = FileLock.isHeld(lockPath, { removeOnRelease: true });
+
+	expect({ free, acquired, held, released }).toEqual({
+		free: false,
+		acquired: true,
+		held: { withTheOption: true, withoutOptions: true },
+		released: false,
+	});
+});
+
 // If this regresses, a release whose lock file the filesystem refuses to remove says nothing, and the file stays
 // with no error naming it; or the release keeps the lock, so the path stays held.
 test.skipIf(process.platform === "win32")(

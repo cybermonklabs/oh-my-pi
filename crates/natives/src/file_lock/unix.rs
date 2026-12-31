@@ -11,14 +11,21 @@ pub struct PlatformFileLock {
 	file: Option<File>,
 }
 
-/// Lock the file at `path`, made when missing.
+/// Lock the file at `path`, made when missing, for a path whose lock file no
+/// holder removes.
+pub fn try_acquire(path: &str) -> io::Result<Option<PlatformFileLock>> {
+	let file = open_lock_file(path)?;
+	Ok(lock_exclusive(&file)?.then(|| PlatformFileLock { file: Some(file) }))
+}
+
+/// As [`try_acquire`], for a path whose holders remove its lock file.
 ///
-/// A holder may remove its lock file as it lets go
+/// A holder removes its lock file as it lets go
 /// ([`PlatformFileLock::remove_file`]), so a process that opened the file just
 /// before can lock it just after, on a file no path names any more. An attempt
 /// therefore keeps its lock only while `path` still names the file it locked,
 /// and otherwise opens `path` again.
-pub fn try_acquire(path: &str) -> io::Result<Option<PlatformFileLock>> {
+pub fn try_acquire_removable(path: &str) -> io::Result<Option<PlatformFileLock>> {
 	lock_opened(path, open_lock_file(path)?)
 }
 
@@ -70,6 +77,12 @@ pub fn is_held(_path: &str) -> io::Result<bool> {
 	Err(io::ErrorKind::Unsupported.into())
 }
 
+/// As [`is_held`]: a lease of [`try_acquire_removable`] locks the file its
+/// path names, as every lease does.
+pub fn is_held_removable(path: &str) -> io::Result<bool> {
+	is_held(path)
+}
+
 #[cfg(not(target_os = "android"))]
 fn whole_file_lock(
 	file: &File,
@@ -107,7 +120,8 @@ impl PlatformFileLock {
 	/// Remove the lock file at `path` while this handle still holds its lock,
 	/// when `path` still names the file this handle locked. An attempt that
 	/// opened the file before the removal and locks it after finds the path
-	/// gone or naming a new file, and does not keep that lock ([`try_acquire`]).
+	/// gone or naming a new file, and does not keep that lock
+	/// ([`try_acquire_removable`]).
 	/// A file that cannot be removed stays, as every lock file did before, and
 	/// the error names the path and the errno; the release that follows lets
 	/// go of the lock either way, so the file that stays reads as not held.
@@ -147,6 +161,9 @@ fn unlink(path: &str) -> io::Result<()> {
 thread_local! {
 	/// The errno the next [`unlink`] on this thread fails with, once.
 	pub(super) static UNLINK_FAULT: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+	/// How many times [`is_linked_at`] ran on this thread: only a lease taken
+	/// to be removed checks the path it locked.
+	pub(super) static LINK_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The symbolic name of the errno `error` carries, for the errors `stat(2)`
@@ -214,6 +231,8 @@ fn lock_opened(path: &str, mut file: File) -> io::Result<Option<PlatformFileLock
 /// Whether `path` names the file `file` has open: the same device and inode.
 /// A missing path names no file.
 fn is_linked_at(file: &File, path: &str) -> io::Result<bool> {
+	#[cfg(test)]
+	LINK_CHECKS.set(LINK_CHECKS.get() + 1);
 	let held = file.metadata()?;
 	match std::fs::metadata(path) {
 		Ok(linked) => Ok(linked.dev() == held.dev() && linked.ino() == held.ino()),
@@ -230,7 +249,7 @@ mod tests {
 		time::{SystemTime, UNIX_EPOCH},
 	};
 
-	use super::{lock_opened, open_lock_file, try_acquire};
+	use super::{lock_opened, open_lock_file, try_acquire, try_acquire_removable};
 
 	fn unique_lock_path(label: &str) -> String {
 		let nonce = SystemTime::now()
@@ -251,11 +270,13 @@ mod tests {
 	#[test]
 	fn a_lock_on_a_removed_lock_file_is_not_a_hold() {
 		let path = unique_lock_path("removed-race");
-		let mut first = try_acquire(&path).expect("acquire").expect("free lock");
+		let mut first = try_acquire_removable(&path)
+			.expect("acquire")
+			.expect("free lock");
 		let opened_before_the_removal = open_lock_file(&path).expect("open while held");
 		first.remove_file(&path).expect("remove the first's file");
 		first.release().expect("release the first");
-		let mut third = try_acquire(&path)
+		let mut third = try_acquire_removable(&path)
 			.expect("acquire after the removal")
 			.expect("the path is free once the first let go");
 
@@ -272,7 +293,9 @@ mod tests {
 	#[test]
 	fn a_lock_on_a_removed_lock_file_opens_the_path_again() {
 		let path = unique_lock_path("removed-reopen");
-		let mut first = try_acquire(&path).expect("acquire").expect("free lock");
+		let mut first = try_acquire_removable(&path)
+			.expect("acquire")
+			.expect("free lock");
 		let opened_before_the_removal = open_lock_file(&path).expect("open while held");
 		first.remove_file(&path).expect("remove the first's file");
 		first.release().expect("release the first");

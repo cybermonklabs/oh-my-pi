@@ -1,14 +1,16 @@
 //! Cross-process advisory locks backed by platform ownership primitives.
 //!
 //! Windows uses named mutexes, so it leaves no filesystem artifact; a lock
-//! takes the name of its path's canonical form folded to one case, so every
-//! spelling of one file names one lock, and the name of the path as given,
-//! the one older builds take. Unix platforms lock a lock file: Linux takes an
-//! open-file-description record lock, other Unix platforms `flock(2)`. A lock
-//! taken with `removeOnRelease` removes its lock file while it still holds
-//! it, as it is let go, and every Unix attempt keeps a lock only on the file
-//! its path still names. Linux also treats a path as held while an older
-//! build still binds its abstract-socket name.
+//! takes the name of its path as given. Unix platforms lock a lock file: Linux
+//! takes an open-file-description record lock, other Unix platforms
+//! `flock(2)`. Linux also treats a path as held while an older build still
+//! binds its abstract-socket name.
+//!
+//! A lock taken with `removeOnRelease` differs in three ways. It removes its
+//! lock file while it still holds it, as it is let go. On Unix it keeps a lock
+//! only on the file its path still names. On Windows it also takes the name of
+//! the path's canonical form folded to one case, so every spelling of one file
+//! names one lock.
 
 use std::{io, path::Path};
 
@@ -88,7 +90,8 @@ pub struct FileLock {
 	removes: Option<String>,
 }
 
-/// How a [`FileLock`] taken by `tryAcquire()` ends.
+/// How a [`FileLock`] taken by `tryAcquire()` ends, and which lease
+/// `isHeld()` looks for. Without options a lock is the one older builds take.
 #[napi(object)]
 pub struct FileLockOptions {
 	/// Remove the lock file as the lock is let go, while it is still held, so a
@@ -99,6 +102,13 @@ pub struct FileLockOptions {
 	/// and the next holder removes it. Use it only for a path that no older
 	/// build locks: an older build can keep a lock on the removed file while
 	/// the next holder locks the new file at that path.
+	///
+	/// Such a lock differs in two more ways. On Unix an attempt keeps its lock
+	/// only while the path still names the file it locked, and otherwise opens
+	/// the path again. On Windows it also takes the name of the path's
+	/// canonical form folded to one case, so every spelling of one file names
+	/// one lock. Every holder and every `isHeld()` probe of such a path passes
+	/// this option.
 	pub remove_on_release: Option<bool>,
 }
 
@@ -118,7 +128,11 @@ impl FileLock {
 		let path = path.to_str().ok_or_else(|| {
 			io::Error::new(io::ErrorKind::InvalidInput, "lock path is not valid UTF-8")
 		})?;
-		let inner = platform::try_acquire(path)?;
+		let inner = if remove_on_release {
+			platform::try_acquire_removable(path)?
+		} else {
+			platform::try_acquire(path)?
+		};
 		#[cfg(target_os = "linux")]
 		let inner = if inner.is_some() && legacy_abstract::is_bound(path)? {
 			None
@@ -130,7 +144,17 @@ impl FileLock {
 	}
 
 	pub(crate) fn is_held_path(path: &str) -> io::Result<bool> {
-		let held = platform::is_held(path)?;
+		Self::probe(path, false)
+	}
+
+	/// Whether `path` is held; with `removable`, by the names and files a lease
+	/// taken with `removeOnRelease` holds.
+	fn probe(path: &str, removable: bool) -> io::Result<bool> {
+		let held = if removable {
+			platform::is_held_removable(path)?
+		} else {
+			platform::is_held(path)?
+		};
 		#[cfg(target_os = "linux")]
 		let held = held || legacy_abstract::is_bound(path)?;
 		Ok(held)
@@ -154,11 +178,19 @@ impl FileLock {
 	/// Observes without taking the lock: an `F_OFD_GETLK` query plus a
 	/// `connect(2)` probe of the older abstract-socket name on Linux, an
 	/// `F_GETLK` query on other Unix platforms, a `\BaseNamedObjects` directory
-	/// listing on Windows. A concurrent `tryAcquire()` never meets it.
+	/// listing on Windows. A concurrent `tryAcquire()` never meets it. Pass the
+	/// options the lease was taken with: with `removeOnRelease`, a Windows probe
+	/// also looks for the folded name such a lease takes.
 	#[napi]
-	pub fn is_held(path: JsString) -> napi::Result<bool> {
+	pub fn is_held(path: JsString, options: Option<FileLockOptions>) -> napi::Result<bool> {
 		let path = js::utf8(path)?;
-		Self::is_held_path(&path).map_err(|error| {
+		let removable = options.and_then(|options| options.remove_on_release) == Some(true);
+		let held = if removable {
+			Self::probe(&path, true)
+		} else {
+			Self::is_held_path(&path)
+		};
+		held.map_err(|error| {
 			napi::Error::from_reason(format!(
 				"Failed to probe native file lock for {}: {error}",
 				&*path
@@ -318,6 +350,43 @@ mod tests {
 		kept.release_native().expect("release again");
 		assert_eq!(Path::new(&path).exists(), cfg!(unix), "a lock without the option keeps its file");
 		let _ = std::fs::remove_file(&path);
+	}
+
+	/// If this regresses, a lock taken without `removeOnRelease` is no longer
+	/// the lock older builds take: it checks that its path still names the file
+	/// it locked, and opens the path again when it does not. `perf/wal.ts`
+	/// takes such a lock and removes its file after each release; the next lock
+	/// makes the file again, with no check, as before.
+	#[cfg(unix)]
+	#[test]
+	fn a_default_lock_whose_file_is_removed_after_its_release_checks_no_path() {
+		use std::path::Path;
+
+		use super::{FileLock, platform::LINK_CHECKS};
+
+		let path = unique_lock_path("removed-after-release");
+		LINK_CHECKS.set(0);
+		let mut first = FileLock::try_acquire_path(Path::new(&path)).expect("acquire");
+		assert!(first.is_acquired());
+		let rival = FileLock::try_acquire_path(Path::new(&path)).expect("rival attempt");
+		assert!(!rival.is_acquired());
+		first.release_native().expect("release");
+		assert!(Path::new(&path).exists(), "a lock without the option removed its file");
+		std::fs::remove_file(&path).expect("remove the file, as perf/wal.ts does");
+
+		let mut second = FileLock::try_acquire_path(Path::new(&path)).expect("acquire again");
+
+		assert!(second.is_acquired(), "the path is free once its file is gone");
+		assert!(FileLock::is_held_path(&path).expect("probe the second"));
+		second.release_native().expect("release the second");
+		assert!(!FileLock::is_held_path(&path).expect("probe after the release"));
+		assert_eq!(LINK_CHECKS.get(), 0, "a lock without removeOnRelease checked the path it locked");
+		// Control: a lock taken with the option checks it.
+		let mut removable =
+			FileLock::acquire(Path::new(&path), true).expect("acquire with the option");
+		assert!(removable.is_acquired());
+		removable.release_native().expect("release with the option");
+		assert!(LINK_CHECKS.get() > 0, "the counter missed the check of a removeOnRelease lock");
 	}
 
 	/// If this regresses, a release whose lock file the filesystem refuses to
