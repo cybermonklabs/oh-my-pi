@@ -488,9 +488,11 @@ export declare class FileLock {
    * Observes without taking the lock: an `F_OFD_GETLK` query plus a
    * `connect(2)` probe of the older abstract-socket name on Linux, an
    * `F_GETLK` query on other Unix platforms, a `\BaseNamedObjects` directory
-   * listing on Windows. A concurrent `tryAcquire()` never meets it.
+   * listing on Windows. A concurrent `tryAcquire()` never meets it. Pass the
+   * options the lease was taken with: with `removeOnRelease`, a Windows probe
+   * also looks for the folded name such a lease takes.
    */
-  static isHeld(path: string): boolean
+  static isHeld(path: string, options?: FileLockOptions | undefined | null): boolean
   /** Whether this handle owns the requested lock. */
   get acquired(): boolean
   /**
@@ -3402,7 +3404,10 @@ export interface FileChangePrivacy {
   privatePaths: Array<string>
 }
 
-/** How a [`FileLock`] taken by `tryAcquire()` ends. */
+/**
+ * How a [`FileLock`] taken by `tryAcquire()` ends, and which lease
+ * `isHeld()` looks for. Without options a lock is the one older builds take.
+ */
 export interface FileLockOptions {
   /**
    * Remove the lock file as the lock is let go, while it is still held, so a
@@ -3413,6 +3418,13 @@ export interface FileLockOptions {
    * and the next holder removes it. Use it only for a path that no older
    * build locks: an older build can keep a lock on the removed file while
    * the next holder locks the new file at that path.
+   *
+   * Such a lock differs in two more ways. On Unix an attempt keeps its lock
+   * only while the path still names the file it locked, and otherwise opens
+   * the path again. On Windows it also takes the name of the path's
+   * canonical form folded to one case, so every spelling of one file names
+   * one lock. Every holder and every `isHeld()` probe of such a path passes
+   * this option.
    */
   removeOnRelease?: boolean
 }
