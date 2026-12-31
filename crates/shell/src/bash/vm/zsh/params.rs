@@ -4008,7 +4008,7 @@ pub fn set_flags_given(
 			// The setter runs only when the command gives `-U`, on an array
 			// that is set (zsh 5.9 keeps `path` unset, and `PATH`, after
 			// `typeset -U path` over an unset `path`).
-			if unique && given.contains(PmFlags::UNIQUE) && !pm.flags.contains(PmFlags::UNSET) {
+			if unique && given.contains(PmFlags::UNIQUE) {
 				store_param(ex, &pm)?;
 			}
 			return Ok(());
