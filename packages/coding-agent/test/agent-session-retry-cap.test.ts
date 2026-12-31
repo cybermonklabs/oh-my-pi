@@ -21,6 +21,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { createCodexProviderStreamError } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import * as aiStream from "@oh-my-pi/pi-ai/stream";
+import { claudeUsageProvider } from "@oh-my-pi/pi-ai/usage/claude";
 import { openaiCodexUsageProvider } from "@oh-my-pi/pi-ai/usage/openai-codex";
 import { opencodeGoUsageProvider } from "@oh-my-pi/pi-ai/usage/opencode-go";
 import { kCursorExecResolved, kStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
@@ -1134,6 +1135,10 @@ describe("AgentSession retry delay cap", () => {
 	it("waits for the earliest sibling unblock instead of failing the delay cap", async () => {
 		// Regression: with every sibling momentarily blocked, a usage-limit 429 with a multi-hour retry-after
 		// adopted the full provider wait and tripped the fail-fast cap, though a sibling was usable seconds later.
+		// The sibling's unblock comes from its stored block, not from a live usage endpoint.
+		vi.spyOn(claudeUsageProvider, "fetchUsage").mockResolvedValue(null);
+		// Keep the sibling blocked until the session actually waits for it.
+		const waitSpy = mockSchedulerWaitWithClock({ freeze: true });
 		authStorage.keys.removeRuntime("anthropic");
 		await authStorage.credentials.set("anthropic", apiKeys(["anthropic-key-1", "anthropic-key-2"]));
 		// Another session holds one credential and parks it for 2s; the test session lands on the sibling.
@@ -1141,13 +1146,15 @@ describe("AgentSession retry delay cap", () => {
 		const blocked = await authStorage.limits.markReached("anthropic", "other-session", { retryAfterMs: 2_000 });
 		expect(blocked.switched).toBe(true);
 
-		const { session, requested, events, waits } = await run({
+		const { session, requested, events } = await run({
 			pool: true,
 			replies: [
 				{ throw: `${RATE_LIMIT_ERROR} retry-after-ms=11180000` },
 				{ content: ["recovered after sibling unblock"] },
 			],
 			settings: { "retry.baseDelayMs": 5, "retry.maxDelayMs": 5_000, "retry.maxRetries": 1 },
+			// The frozen clock above is already in place, before the sibling's block was stored.
+			clock: false,
 		});
 
 		expect(requested).toHaveLength(2);
@@ -1157,7 +1164,7 @@ describe("AgentSession retry delay cap", () => {
 		expect(start.delayMs).toBeGreaterThanOrEqual(1_000);
 		expect(start.delayMs).toBeLessThanOrEqual(3_000);
 		expect(events("auto_retry_end")).toEqual([expect.objectContaining({ success: true, attempt: 1 })]);
-		expect(Math.max(0, ...waits())).toBeLessThanOrEqual(5_000);
+		expect(Math.max(0, ...waitSpy.mock.calls.map(([ms]) => ms))).toBeLessThanOrEqual(5_000);
 		expect(lastAssistant(session)).toMatchObject({
 			stopReason: "stop",
 			content: [{ type: "text", text: "recovered after sibling unblock" }],
