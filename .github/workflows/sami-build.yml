@@ -265,7 +265,9 @@ jobs:
     # not an ancestor of this one and nothing else notices when a composition
     # drops or reverts what the previous release carried (v18.16.0 lost two
     # commits of v18.13.3 that way). Fails unless every previous-release commit
-    # is carried or named in .github/sami/carried-drops.txt.
+    # is carried or named in .github/sami/carried-drops.txt. It also fails on
+    # release notes that GitHub would refuse as a release body (over 125000
+    # characters) or that are not valid UTF-8, before any tag exists.
     # A run on sami (a push or a dispatch) builds nothing: publish takes the
     # candidate run's archives and notes.
     if: ${{ github.ref != 'refs/heads/sami' }}
@@ -290,7 +292,12 @@ jobs:
           fetch-tags: true
       - name: Fetch upstream trunk
         run: git fetch --no-tags https://github.com/can1357/oh-my-pi.git main:refs/remotes/upstream/main
+      # shell: bash runs the block with -e and pipefail whatever a defaults
+      # key says, so a failed check stops the job before the upload. Harness
+      # cases W93 to W100 (.github/sami/tests/run.sh) keep this step, the
+      # upload right after it and attest's needs: carry as they are.
       - name: Check carriage against the newest v*-sami.* tag
+        shell: bash
         run: |
           bash .github/sami/carry-check.sh --new HEAD --upstream upstream/main --notes "$RUNNER_TEMP/carry-notes.md"
           cat "$RUNNER_TEMP/carry-notes.md" >>"$GITHUB_STEP_SUMMARY"
@@ -668,7 +675,7 @@ jobs:
     # release_binary uploaded. Each file has its own attest step, so a missing
     # file fails this job and the candidate run is red before sami moves: a
     # release cannot drop the modern addon without this job failing. Harness
-    # cases W39 to W67, W70 to W72 and W89 to W91
+    # cases W39 to W67, W70 to W72, W89 to W91 and W99 (attest needs carry)
     # (.github/sami/tests/run.sh) keep it so. It runs only on a push to
     # release-candidate, so the public transparency log gets no trial entries.
     # This if: does not keep a dispatch run's files out of a release: GitHub
@@ -838,7 +845,10 @@ jobs:
     # the release step gets that file as body_path and no body text.
     # The release step sets no target_commitish: for a tag that does not
     # exist the release API would create it at the default branch, so the
-    # tag step creates it at the built commit first.
+    # tag step creates it at the built commit first (harness cases W73 to
+    # W88 and W92, .github/sami/tests/run.sh, keep both steps and their
+    # order). The carry job fails on notes over GitHub's 125000-character
+    # limit for a release body, before any tag exists (W93 to W100).
     # After the job publishes, compare the SHA256 of the release body with
     # that of the attested file, hashed as step 4 says. If the job stops
     # before the release exists, or the hashes differ, use the approved
@@ -860,6 +870,27 @@ jobs:
     #    Then record the final body's SHA256 and the attested file's SHA256;
     #    they must match. Body hashes cover the exact UTF-8 text returned by
     #    the releases API, decoded without JSON quoting or an added newline.
+    # 5. The tag step runs before the release step, so a re-run passes over a
+    #    tag that already names the commit and recovers from a release step
+    #    that failed once. If GitHub refuses the release for these attested
+    #    files every time, step 3 too (the files cannot change, so only a new
+    #    candidate can fix them), the pushed tag has no published release:
+    #      git ls-remote --tags origin "refs/tags/$tag"    # names the commit
+    #      gh api "repos/cybermonklabs/oh-my-pi/releases/tags/$tag"
+    #                         # "Not Found (HTTP 404)": no published release
+    #    The release step makes a draft before it uploads and publishes, and
+    #    gh release view finds drafts too, so look for a draft left behind:
+    #      gh release view "$tag" --repo cybermonklabs/oh-my-pi --json isDraft
+    #                         # "release not found", or isDraft true
+    #    If the API returns a release (HTTP 200) or isDraft is false, a
+    #    release is published: stop, and delete nothing. Do not do this step
+    #    while a publish run of this commit is queued or running.
+    #    The next candidate's carry check and notes check would take that tag
+    #    as the previous release. After approval, and before the next
+    #    candidate goes to release-candidate, delete the draft (if any), then
+    #    the tag:
+    #      gh release delete "$tag" --repo cybermonklabs/oh-my-pi --yes
+    #      git push origin ":refs/tags/$tag"
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/sami' }}
     runs-on: ubuntu-22.04
     environment: sami-release-tag
