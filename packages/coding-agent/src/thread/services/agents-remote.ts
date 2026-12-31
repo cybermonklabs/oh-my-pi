@@ -129,6 +129,8 @@ export class RemoteAgentLifecycle
 		has: "callSync",
 		reclaimDeadCorpse: "call",
 		isParking: "callSync",
+		isReleasing: "callSync",
+		whenReleased: "call",
 		park: "call",
 		ensureLive: "call",
 		release: "call",
