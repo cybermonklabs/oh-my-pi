@@ -58,6 +58,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { claudeCacheKeepaliveHeldUntil } from "@oh-my-pi/pi-ai/providers/anthropic-cache-keepalive";
 import { bedrockSendsForcedToolChoice } from "@oh-my-pi/pi-ai/providers/bedrock-tool-choice";
+import { type SendPolicy, SendRefusedError } from "@oh-my-pi/pi-ai/utils/send-policy";
 import { allowsForcedToolChoice } from "@oh-my-pi/pi-ai/utils/tool-choice";
 import { type PromptCacheRefresh, promptCacheRefresh } from "@oh-my-pi/pi-catalog/compat/prompt-cache-refresh";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
@@ -523,6 +524,17 @@ export interface CacheWarmerDeps {
 		context: Context,
 		options: SimpleStreamOptions | undefined,
 	) => CacheWarmStream | Promise<CacheWarmStream>;
+	/**
+	 * {@link stream} under a send policy: the same chain, whose owned send primitives (each HTTP attempt, a socket's
+	 * open and each frame, the delta tunnel's) ask the policy as their last step. A refresh of a request whose
+	 * transport the dispatcher owns goes through it, so its late-send check runs on the transport the refresh uses.
+	 */
+	guardedStream?: (
+		policy: SendPolicy,
+		model: Model<Api>,
+		context: Context,
+		options: SimpleStreamOptions | undefined,
+	) => CacheWarmStream | Promise<CacheWarmStream>;
 	/** Prompt size (input + cacheRead + cacheWrite) of the most recent real provider response. */
 	getPromptTokens: () => number;
 	/** Current warming mode, read live so setting changes apply without re-arming. */
@@ -734,9 +746,9 @@ export class CacheWarmer {
 			return dispatched;
 		}
 		// The warmer checks the entry's expiry again as the refresh goes out: in `onPayload`, once the provider slot is
-		// acquired, and in its transport fetch before every HTTP attempt. An auth gateway (`transport: "pi-native"`)
-		// builds and sends the request on its own host, and an extension's provider stream or custom API need call
-		// neither.
+		// acquired, and at each send primitive of the transport the refresh takes ({@link #request}). An auth gateway
+		// (`transport: "pi-native"`) builds and sends the request on its own host, and an extension's provider stream or
+		// custom API need call neither.
 		const sendChecked =
 			request.model.transport !== "pi-native" &&
 			!getProviderHooks(request.model.provider)?.stream &&
@@ -876,6 +888,34 @@ export class CacheWarmer {
 			this.#stop(EXPIRY_MARGIN_REASON);
 			run.controller.signal.throwIfAborted();
 		};
+	}
+
+	/**
+	 * The send policy of a refresh of a send-checked run ({@link ActiveRun.sendChecked}): each owned send primitive
+	 * runs `refuseLateSend` as its last step, so a refresh that reached its entry's expiry floor after its payload and
+	 * dispatch checks (awaiting a credential, a socket's open, a queued frame) is refused at the send and sends nothing.
+	 * Its refusal is recorded, so no retry, poll or transport fallback sends in its place. A credential lookup carries
+	 * no history and is not checked.
+	 */
+	#lateSendPolicy(refuseLateSend: () => void): SendPolicy {
+		let refusal: SendRefusedError | undefined;
+		const policy: SendPolicy = {
+			admit: () => {
+				if (refusal) throw refusal;
+				try {
+					refuseLateSend();
+				} catch {
+					policy.refuse(new SendRefusedError(`cache refresh not sent: ${EXPIRY_MARGIN_REASON}`));
+				}
+			},
+			admitCredential: () => {},
+			refuse: error => {
+				refusal ??= error;
+				throw refusal;
+			},
+			refusal: () => refusal,
+		};
+		return policy;
 	}
 
 	/** Latest decision time at which a bridge compaction still reads the entry before it expires. */
@@ -1142,18 +1182,23 @@ export class CacheWarmer {
 	async #request(run: ActiveRun, options: SimpleStreamOptions): Promise<AssistantMessage | undefined> {
 		const onPayload = run.options.onPayload;
 		const refuseLateSend = this.#refuseLateSend(run);
+		// A send-checked refresh goes through the guarded stream, so the check runs at each send primitive of the
+		// transport it takes: an owned HTTP attempt, a socket's open and each frame, the delta tunnel's open and frames.
+		// The provider builds that transport from the options the session's stream completes, so a refresh takes the
+		// delta tunnel the session's settings choose for a request that leaves `deltaTunnel` unset, as the request it
+		// refreshes did. A fetch the request brought is out of a policy's reach: that refresh keeps the plain stream,
+		// whose transport fetch runs the check before every HTTP attempt it makes through it.
+		const guardedStream = run.sendChecked && !options.fetch ? this.#deps.guardedStream : undefined;
+		const policy = guardedStream && this.#lateSendPolicy(refuseLateSend);
 		let stream: CacheWarmStream;
 		try {
-			stream = await this.#deps.stream(run.model, run.context, {
+			const refreshOptions: SimpleStreamOptions = {
 				...options,
 				// The router chose the route for the run's request, not for a later refresh.
 				routeChosen: false,
 				signal: run.controller.signal,
 				// Once the provider slot is acquired, and in the transport fetch before every HTTP attempt: a refresh that
-				// waited past its entry's expiry floor is refused there and never sent. The provider builds that transport
-				// fetch from the options the session's stream completes, so a refresh takes the delta tunnel the session's
-				// settings choose for a request that leaves `deltaTunnel` unset, as the request it refreshes did. A
-				// caller's fetch that is already built gets the check added to its own transport, after its dump.
+				// waited past its entry's expiry floor is refused there and never sent.
 				beforeDispatch: () => {
 					const held = options.beforeDispatch?.();
 					if (held) return held.then(refuseLateSend);
@@ -1168,7 +1213,10 @@ export class CacheWarmer {
 					run.refreshSentAt = Date.now();
 					return onPayload?.(payload, model, signal);
 				},
-			});
+			};
+			stream = await (policy && guardedStream
+				? guardedStream(policy, run.model, run.context, refreshOptions)
+				: this.#deps.stream(run.model, run.context, refreshOptions));
 		} catch {
 			return undefined;
 		}

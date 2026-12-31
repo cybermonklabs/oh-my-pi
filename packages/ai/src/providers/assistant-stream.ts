@@ -7,6 +7,7 @@ import { ProviderResponseError, type ProviderResponseErrorKind } from "../error/
 import type { FinalizeResult } from "../error/finalize";
 import { markHeldModelCall } from "../error/flags";
 import type { Api, AssistantMessage, StopReason } from "../types";
+import { refusedSendMessages } from "../utils/empty-completion-retry";
 import type { AssistantMessageEventStream } from "../utils/event-stream";
 
 /** Initial empty `AssistantMessage` that streaming providers accumulate into. */
@@ -48,6 +49,7 @@ export function applyFinalizeResult(output: AssistantMessage, result: FinalizeRe
 	output.errorMessage = result.message;
 	if (result.modelScoped) output.errorModelScoped = true;
 	if (result.held) markHeldModelCall(output);
+	if (result.refused) refusedSendMessages.add(output);
 }
 
 /**
