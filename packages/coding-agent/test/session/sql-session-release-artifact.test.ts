@@ -2,7 +2,8 @@
  * The last release of a session's SQL claim while a write the claim's lease fences is still queued on a key the claim
  * does not name: a subagent transcript under the session's artifacts directory, which the write fences with the
  * session's lease by the key alone. The release waits for that write, so the write commits under the lease, and the
- * session's close (its drain) waits with the release. Runs against PostgreSQL and MySQL when
+ * session's close (its drain) waits with the release. A claim that another store's lease refused fences no such write,
+ * so its release, and the acquire that waits for it, do not wait for one. Runs against PostgreSQL and MySQL when
  * `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database.
  */
 import { describe, expect, it } from "bun:test";
@@ -28,6 +29,53 @@ const BLOB_INSERT = /^INSERT INTO \S*_blobs \([^)]*\) VALUES/;
 
 function sessionFile(db: LeaseDb, id: string): string {
 	return path.join(db.dir.path(), "sessions", "-project-", `2026-11-17T00-00-00-000Z_${id}.jsonl`);
+}
+
+/** How long a refused acquire waits for the lease, and what its statements may take past that on a loaded server. */
+const WAIT_MS = 400;
+const SLACK_MS = 5_000;
+
+/**
+ * A store that is refused the parent's lease, which another store holds, while the write of a subagent transcript of
+ * its own under that session is held at its image's insert. `answer` is what the acquire returned within its wait.
+ */
+async function refusedAcquire(db: LeaseDb) {
+	const parent = sessionFile(db, PARENT);
+	const artifact = path.join(parent.slice(0, -".jsonl".length), "Worker.jsonl");
+	const holder = await db.open({ lease: STILL });
+	const releaseHolder = await holder.acquireSessionClaim?.(PARENT, parent);
+	if (!releaseHolder) throw new Error("the holder could not take its claim");
+	let gate: GatedClient | undefined;
+	const store = await db.open({
+		lease: STILL,
+		wrap: client => {
+			gate = gatedClient(client, BLOB_INSERT, "before");
+			return gate.client;
+		},
+	});
+	if (!gate) throw new Error("the store's client was not gated");
+	const image = Buffer.from("the refused store's image");
+	const hash = new Bun.SHA256().update(image).digest("hex");
+	gate.close();
+	store.blobTier.store(hash, image, "image/png");
+	const writing = store.writeText(artifact, transcript(WORKER, `see blob:sha256:${hash}`)).then(
+		() => "committed",
+		(err: unknown) => (err instanceof Error ? err.name : String(err)),
+	);
+	await gate.paused();
+	const acquire = async (waitMs: number) => {
+		let answer: (() => void) | null | "none in time" = "none in time";
+		void store.acquireSessionClaim?.(PARENT, parent, { waitMs }).then(claim => {
+			answer = claim;
+		});
+		await until(() => answer !== "none in time", waitMs + SLACK_MS).catch(() => undefined);
+		return answer as (() => void) | null | "none in time";
+	};
+	const letGo = async () => {
+		releaseHolder();
+		await holder.drain(parent);
+	};
+	return { store, gate, parent, artifact, writing, acquire, letGo, answer: await acquire(WAIT_MS) };
 }
 
 for (const { adapter, url } of ROW_LEASE_BACKENDS) {
@@ -180,6 +228,33 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			await expect(parentWrite).resolves.toBeUndefined();
 			await close;
 			revived();
+			await store.drain(parent);
+		});
+	});
+
+	describe.skipIf(!url)(`a refused acquire while the store has a write queued under that lease (${adapter})`, () => {
+		it("returns within its wait, and the write is refused while the other store holds the lease", async () => {
+			// If this regresses, a refused acquire waits for a write of its own store that can take minutes, and the
+			// session that asked neither opens nor moves off meanwhile.
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const { gate, artifact, writing, answer } = await refusedAcquire(db);
+			gate.open();
+			expect({ answer, write: await writing }).toEqual({ answer: null, write: "SessionLeaseLostError" });
+			expect(await db.row(artifact)).toBeUndefined();
+		});
+
+		it("leaves no claim behind, so the store takes the lease once it is free, and the write commits under it", async () => {
+			// If this regresses, the refused claim stays until that write ends and refuses the store's next acquire,
+			// though nobody holds the session any more.
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const { store, gate, parent, artifact, writing, acquire, letGo } = await refusedAcquire(db);
+			await letGo();
+			const claim = await acquire(WAIT_MS);
+			gate.open();
+			expect({ claim: typeof claim, write: await writing }).toEqual({ claim: "function", write: "committed" });
+			expect((await db.row(artifact))?.content).toContain("see blob:");
+			expect((await db.leases(PARENT)).length).toBe(1);
+			if (typeof claim === "function") claim();
 			await store.drain(parent);
 		});
 	});
