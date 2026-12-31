@@ -1,6 +1,4 @@
-import * as fs from "node:fs";
-import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
-import { logger, postmortem, ptree } from "@oh-my-pi/pi-utils";
+import { type BoundedRunResult, logger, runBounded } from "@oh-my-pi/pi-utils";
 
 /**
  * Wall-clock bound of one linter run when its caller grants no longer budget ({@link LinterCliLimits.budgetMs}), so
@@ -12,13 +10,16 @@ import { logger, postmortem, ptree } from "@oh-my-pi/pi-utils";
 export const LINTER_CLI_TIMEOUT_MS = 25_000;
 
 /**
- * Bound on the resident memory of one linter run's whole process tree (Linux). The largest legitimate run measured,
- * one file in a large monorepo, peaked at 2.5 GiB; Biome runs that ran away reached 39 to 103 GiB.
+ * Bound on the resident memory of one linter run's whole process tree (Linux, macOS). The largest legitimate run
+ * measured, one file in a large monorepo, peaked at 2.5 GiB; Biome runs that ran away reached 39 to 103 GiB.
  */
 export const LINTER_CLI_MAX_RSS_BYTES = 4 * 1024 ** 3;
 
-/** How often the memory cap reads the tree's resident memory; Biome was measured growing up to about 0.4 GiB/s. */
-const RSS_POLL_MS = 250;
+/** Bytes of a linter run's stdout that omp keeps; a run that writes more is stopped. */
+export const LINTER_CLI_MAX_STDOUT_BYTES = 16 * 1024 ** 2;
+
+/** Bytes of a linter run's stderr that omp keeps; a run that writes more is stopped. */
+const LINTER_CLI_MAX_STDERR_BYTES = 1024 ** 2;
 
 /** Bounds of one linter run. */
 export interface LinterCliLimits {
@@ -26,115 +27,157 @@ export interface LinterCliLimits {
 	timeoutMs?: number;
 	/** How long the caller waits for the run, in ms: the run's wall-clock bound is never shorter. */
 	budgetMs?: number;
-	/** Bound in bytes on the resident memory of the run's process tree (Linux); defaults to {@link LINTER_CLI_MAX_RSS_BYTES}. */
+	/**
+	 * Bound in bytes on the resident memory of the run's process tree; defaults to {@link LINTER_CLI_MAX_RSS_BYTES}.
+	 */
 	maxRssBytes?: number;
+	/** Bound in bytes on the stdout kept; defaults to {@link LINTER_CLI_MAX_STDOUT_BYTES}. */
+	maxOutputBytes?: number;
 }
 
-/** The wall-clock bound and memory cap a run with `limits` ends at, whatever its caller's signal does. */
-export function linterRunBounds(limits: LinterCliLimits): { timeoutMs: number; maxRssBytes: number } {
+/** The bounds a run with {@link LinterCliLimits} ends at, whatever its caller's signal does. */
+export interface LinterRunBounds {
+	timeoutMs: number;
+	maxRssBytes: number;
+	maxOutputBytes: number;
+}
+
+/** The wall-clock bound, memory cap and output cap a run with `limits` ends at, whatever its caller's signal does. */
+export function linterRunBounds(limits: LinterCliLimits): LinterRunBounds {
 	return {
 		timeoutMs: Math.max(limits.timeoutMs ?? LINTER_CLI_TIMEOUT_MS, limits.budgetMs ?? 0),
 		maxRssBytes: limits.maxRssBytes ?? LINTER_CLI_MAX_RSS_BYTES,
+		maxOutputBytes: limits.maxOutputBytes ?? LINTER_CLI_MAX_STDOUT_BYTES,
 	};
 }
 
-/** Resident memory of `pid` in bytes, from `/proc/<pid>/status`; 0 when it has ended or cannot be read. */
-function residentBytes(pid: number): number {
+export interface LinterCliResult {
+	stdout: string;
+	stderr: string;
+	exitCode: number;
+	/** The bound that ended the run. The output of a run ended this way is incomplete and is dropped. */
+	exceeded?: "timeout" | "memory" | "output";
+	/**
+	 * Why the run's end was not seen: its supervisor could not start or failed, it was stopped from outside, or the
+	 * CLI was killed by a signal. Its output may be incomplete and is dropped.
+	 */
+	unverified?: string;
+}
+
+/**
+ * The failure of a `linter` run that a bound ended: the linter reported nothing, so the file is unverified, and a
+ * client throws this instead of returning no diagnostics, which every caller reads as a clean file.
+ */
+export function linterBoundError(linter: string, exceeded: "timeout" | "memory" | "output"): Error {
+	const bound = { timeout: "time limit", memory: "memory cap", output: "output cap" }[exceeded];
+	return new Error(`${linter} ended at its ${bound}; the file is unverified`);
+}
+
+/**
+ * The failure of a `linter` run whose end was not seen ({@link LinterCliResult.unverified}): as with
+ * {@link linterBoundError}, a client throws it instead of returning no diagnostics.
+ */
+export function linterUnverifiedError(linter: string, why: string): Error {
+	return new Error(`${linter} did not finish (${why}); the file is unverified`);
+}
+
+/**
+ * Start `command` bounded by `limits` through `runBounded` (`@oh-my-pi/pi-utils`). Resolves with `runBounded`'s
+ * result, or with the error its supervisor could not start with: `runBounded` rejects, or throws, only then.
+ */
+async function startLinterRun(
+	command: string,
+	args: string[],
+	cwd: string,
+	signal: AbortSignal | undefined,
+	limits: LinterCliLimits,
+): Promise<BoundedRunResult | Error> {
+	const bounds = linterRunBounds(limits);
 	try {
-		const match = /^VmRSS:\s+(\d+) kB$/m.exec(fs.readFileSync(`/proc/${pid}/status`, "utf8"));
-		return match ? Number(match[1]) * 1024 : 0;
-	} catch {
-		return 0;
+		return await runBounded([command, ...args], {
+			cwd,
+			signal,
+			timeoutMs: bounds.timeoutMs,
+			maxTreeRssBytes: bounds.maxRssBytes,
+			maxStdoutBytes: bounds.maxOutputBytes,
+			maxStderrBytes: LINTER_CLI_MAX_STDERR_BYTES,
+		});
+	} catch (err) {
+		return err instanceof Error ? err : new Error(String(err));
 	}
 }
 
 /**
- * Every {@link RSS_POLL_MS}, sum the resident memory of the process tree under `rootPid` and call `onExceeded` once
- * when the sum passes `maxBytes`. A process stays counted from the first poll that sees it until it ends, so a
- * descendant whose parent died (and which the kernel moved out of the tree) still counts. A process whose native
- * handle cannot be read drops out of the watch; the run's timeout still bounds it. Linux only: it reads `/proc`.
- * Returns the function that stops the watch.
+ * What a linter run reports to its caller. A supervisor that could not start or that failed is checked first, since
+ * the other fields of a failed one may be partial.
  */
-export function watchTreeMemory(rootPid: number, maxBytes: number, onExceeded: () => void): () => void {
-	let root: Process | null = null;
-	try {
-		root = Process.fromPid(rootPid);
-	} catch {}
-	if (!root) return () => {};
-	const watched = new Map<number, Process>([[root.pid, root]]);
-	const timer = setInterval(() => {
-		let total = 0;
-		// A Map visits the entries added while it is iterated, so one pass walks the whole tree.
-		for (const [pid, proc] of watched) {
-			try {
-				if (proc.status() !== ProcessStatus.Running) {
-					watched.delete(pid);
-					continue;
-				}
-				for (const child of proc.children()) if (!watched.has(child.pid)) watched.set(child.pid, child);
-			} catch {
-				watched.delete(pid);
-				continue;
-			}
-			total += residentBytes(pid);
-		}
-		if (total <= maxBytes) return;
-		clearInterval(timer);
-		onExceeded();
-	}, RSS_POLL_MS);
-	return () => clearInterval(timer);
+function linterCliResult(command: string, run: BoundedRunResult | Error): LinterCliResult {
+	if (run instanceof Error) {
+		// The linter never ran.
+		const why = `the supervisor could not start: ${run.message}`;
+		return { stdout: "", stderr: String(run), exitCode: -1, unverified: why };
+	}
+	const { stdout, stderr, exit, stopped, spawnError, supervisor } = run;
+	const failed = (why: string) => ({ stdout: "", stderr: `${stderr}\n${command}: ${why}`.trim(), exitCode: -1 });
+	// A supervisor that failed, a stop from outside the run (omp's exit, a signal to its supervisor), or a CLI killed
+	// by a signal: the run's end was not seen, so the file is unverified.
+	const unverified = (why: string) => ({ ...failed(why), unverified: why });
+	if (supervisor !== "ok") return unverified(supervisor.failed);
+	if (stopped === "deadline") return { stdout: "", stderr, exitCode: -1, exceeded: "timeout" };
+	if (stopped === "memory" || stopped === "output") return { stdout: "", stderr, exitCode: -1, exceeded: stopped };
+	if (spawnError) return failed(spawnError);
+	if (stopped) return unverified(`stopped (${stopped})`);
+	if (!exit || "signal" in exit) return unverified(exit ? `killed by ${exit.signal}` : "no exit status");
+	return { stdout, stderr, exitCode: exit.code };
 }
 
 /**
- * Kill the process group `run` leads when this process exits, which a hangup of this process's terminal does not
- * reach. Returns the function that cancels the kill.
+ * Run a linter CLI; a spawn failure (a missing binary) surfaces as `exitCode: -1` with the error in stderr.
+ *
+ * The run goes through `runBounded` (`@oh-my-pi/pi-utils`): npm's `biome` is a Node wrapper whose native binary would
+ * outlive a kill of the wrapper alone, and a CLI can exit and leave a process it started running. On Linux every
+ * process the CLI starts stays under the run's supervisor, which ends them all when the run ends, whatever their
+ * process group or session; on macOS the run ends the CLI's process group, and a process that left it runs on. On
+ * Windows a stop ends the process tree found under the CLI, and the run has no memory cap.
+ *
+ * An abort of `signal` ends the run and rejects once its processes are gone. The run's own wall-clock bound (the
+ * longer of `limits.timeoutMs` and the caller's `limits.budgetMs`), its memory cap and its output cap end it whatever
+ * the caller's signal does, and resolve with `exceeded` set and no output. A run whose end was not seen resolves with
+ * `unverified` set and no output.
  */
-export function killGroupOnExit(run: ptree.ChildProcess): () => void {
-	// Synchronous, as a handler of the `exit` event must be.
-	return postmortem.register(
-		`linter-cli:${run.pid}`,
-		() => {
-			if (process.platform === "win32") return run.kill();
-			try {
-				process.kill(-run.pid, "SIGKILL");
-			} catch {}
-		},
-		{ exitOnly: true },
-	);
+export async function runLinterCli(
+	command: string,
+	args: string[],
+	cwd: string,
+	signal?: AbortSignal,
+	limits: LinterCliLimits = {},
+): Promise<LinterCliResult> {
+	const run = await startLinterRun(command, args, cwd, signal, limits);
+	signal?.throwIfAborted();
+	return linterCliResult(command, run);
 }
 
-/**
- * End what a POSIX run without a subreaper can leave behind once its CLI exited: a process the CLI started that
- * outlived it (its output sent elsewhere, a daemon), in the run's process group. The group's id is not reused while a
- * member lives, so the signal reaches only that group; once the group is empty, the id reaches another group only if
- * a process took it and made itself a group leader between the leader's reap and this signal.
- */
-export function endRunLeftovers(run: ptree.ChildProcess): void {
-	try {
-		process.kill(-run.pid, "SIGKILL");
-	} catch {}
-}
-
-/** How long a caller waits for a stopped run's tree to exit before it stops waiting. */
+/** How long a caller waits for a stopped run's processes to end before it stops waiting. */
 export const BIOME_CLEANUP_DEADLINE_MS = 4_500;
 
 export const BIOME_EXIT_UNOBSERVABLE = "Biome diagnostics incomplete: native process tree exit could not be observed";
 
 /**
- * Where a native run's tree stands: `running` while its caller waits on it, `pending` once the caller stopped waiting
- * before the tree's exit was confirmed, `unobservable` when that exit cannot be confirmed.
+ * Where a native run stands: `running` while its caller waits on it, `pending` once the caller stopped waiting
+ * before the run's end was confirmed, `unobservable` when that end cannot be confirmed.
  */
 export type BiomeRunState = "running" | "pending" | "unobservable";
 
-/** A native Biome run, from the spawn of its process tree until that tree's exit is confirmed. */
+/** A native Biome run, from its start until its supervisor reports that every process of the run has ended. */
 export class BiomeNativeRun {
 	#state: BiomeRunState = "running";
-	/** Resolves once the tree's exit is confirmed, and never when it cannot be. */
+	/** Resolves once the run's end is confirmed, and never when it cannot be. */
 	readonly exited: Promise<void>;
 
 	constructor(
-		readonly pid: number,
-		/** The tree's confirmed exit, or the finding that it cannot be observed. */
+		/** The CLI and its arguments. */
+		readonly argv: readonly string[],
+		/** The run's confirmed end, or the finding that it cannot be observed. */
 		readonly outcome: Promise<"exited" | "unobservable">,
 	) {
 		this.exited = outcome.then(result => (result === "exited" ? undefined : new Promise<never>(() => {})));
@@ -147,7 +190,7 @@ export class BiomeNativeRun {
 		return this.#state;
 	}
 
-	/** The caller stopped waiting while the tree's exit is unconfirmed. */
+	/** The caller stopped waiting while the run's end is unconfirmed. */
 	abandon(): void {
 		if (this.#state === "running") this.#mark("pending");
 	}
@@ -155,15 +198,15 @@ export class BiomeNativeRun {
 	#mark(state: BiomeRunState): void {
 		this.#state = state;
 		logger.warn("Biome native process tree exit unconfirmed; its run stays owned until it exits", {
-			pid: this.pid,
+			argv: this.argv,
 			state,
 		});
 	}
 }
 
 /**
- * Owns native runs from the spawn of their trees until each tree's exit is confirmed. A run whose exit is not
- * confirmed stays owned, with its exit kill, memory watch and leftover kill, until it exits or this process ends.
+ * Owns native runs from their start until each run's end is confirmed. A run whose end is not confirmed stays owned
+ * until it ends or this process ends; its supervisor keeps its bounds and its stop on this process's exit meanwhile.
  */
 export class BiomeRunOwner {
 	readonly #runs = new Set<BiomeNativeRun>();
@@ -173,14 +216,14 @@ export class BiomeRunOwner {
 		void run.exited.then(() => this.#runs.delete(run));
 	}
 
-	/** Owned runs whose trees' exit is not confirmed. */
+	/** Owned runs whose end is not confirmed. */
 	get runs(): BiomeNativeRun[] {
 		return [...this.#runs];
 	}
 
 	/**
 	 * Start one {@link BIOME_CLEANUP_DEADLINE_MS} deadline, call `stop` to end the owner's work, then wait for the
-	 * completion `stop` returns and for the confirmed exit of every owned tree, all within that deadline. Runs still
+	 * completion `stop` returns and for the confirmed end of every owned run, all within that deadline. Runs still
 	 * unconfirmed when it passes stay owned, and are logged.
 	 */
 	async close(stop: () => Promise<unknown>): Promise<void> {
@@ -196,12 +239,12 @@ export class BiomeRunOwner {
 		}
 		if (this.#runs.size === 0) return;
 		logger.warn("Biome client disposed while native process trees it owns have not exited", {
-			runs: this.runs.map(run => ({ pid: run.pid, state: run.state })),
+			runs: this.runs.map(run => ({ argv: run.argv, state: run.state })),
 		});
 	}
 }
 
-/** A run whose caller stopped waiting before its tree's exit was confirmed; the run's owner keeps it until then. */
+/** A run whose caller stopped waiting before its end was confirmed; the run's owner keeps it until then. */
 export class BiomeCleanupError extends Error {
 	constructor(readonly run: BiomeNativeRun) {
 		super(
@@ -212,15 +255,13 @@ export class BiomeCleanupError extends Error {
 	}
 }
 
-/** A Biome run's report; `exceeded` names the bound that ended the run, whose output is then dropped. */
-export interface BiomeRunResult extends ptree.ExecResult {
-	exceeded?: "timeout" | "memory";
-}
-
 /**
- * Run the CLI and join native descendants, not merely the package-manager wrapper. The run ends at the bounds of
- * `limits` ({@link linterRunBounds}) whatever `signal` does, and resolves with `exceeded` set and no output. `owner`
- * owns the run from the spawn of its tree until that tree's exit is confirmed.
+ * Run the Biome CLI as {@link runLinterCli} does, and resolve with its report. `owner` owns the run from its start
+ * until the run's supervisor reports that every process of the run has ended; a supervisor that failed, or that did
+ * not finish its stop by `runBounded`'s own backstop, leaves that end unobservable. The caller's abort and the run's
+ * wall-clock bound each start a {@link BIOME_CLEANUP_DEADLINE_MS} deadline (a memory or output stop, which the
+ * supervisor makes on its own, falls under the wall-clock bound's); a run whose end is not confirmed by then, or
+ * cannot be, rejects with {@link BiomeCleanupError}, and its owner keeps it.
  */
 export async function runBiome(
 	args: string[],
@@ -229,104 +270,39 @@ export async function runBiome(
 	signal: AbortSignal | undefined,
 	limits: LinterCliLimits,
 	owner: BiomeRunOwner,
-): Promise<BiomeRunResult> {
+): Promise<LinterCliResult> {
 	signal?.throwIfAborted();
-	const { timeoutMs, maxRssBytes } = linterRunBounds(limits);
-	// Aborted only by `stop`, after it has pinned the tree: ptree's abort handling also cuts off its output readers.
-	const cutoff = new AbortController();
-	using child = ptree.spawn([command, ...args], { cwd, detached: true, subreaper: true, signal: cutoff.signal });
-	const cancelExitKill = killGroupOnExit(child);
-	let initialRoot: Process | null = null;
-	try {
-		initialRoot = Process.fromPid(child.pid);
-	} catch {
-		// Re-check at the stop if tree exit needs explicit observation.
-	}
-	const observed: Process[] = [];
-	let observationFailed = false;
-	let stoppedBy: "abort" | "timeout" | "memory" | undefined;
-	let overdueTimer: NodeJS.Timeout | undefined;
-	const { promise: overdue, resolve: markOverdue } = Promise.withResolvers<"overdue">();
-	// The caller's abort, the run's timeout and its memory cap all stop the run here, so each pins the tree before
-	// signalling and gives the caller the same cleanup deadline; the tree's exit is then confirmed only once every
-	// pinned process is seen gone, not when the stop procedure completes or the subreaper dies.
-	const stop = (cause: "abort" | "timeout" | "memory", reason: ptree.Exception) => {
-		if (stoppedBy) return;
-		stoppedBy = cause;
-		// Pin identities before signalling a wrapper that can exit immediately.
-		// Linux's subreaper also retains descendants that detach during cleanup.
-		try {
-			const root = initialRoot ?? Process.fromPid(child.pid);
-			if (root) {
-				const seen = new Set<number>();
-				const push = (handle: Process) => {
-					if (seen.has(handle.pid)) return;
-					seen.add(handle.pid);
-					observed.push(handle);
-				};
-				push(root);
-				for (let i = 0; i < observed.length; i++) {
-					for (const descendant of observed[i]!.children()) push(descendant);
-				}
-			} else if (child.exitCode === null) {
-				observationFailed = true;
-			}
-		} catch {
-			observationFailed = true;
-		}
-		// Reuse ptree escalation and adopted-child sweeps, without a polite grace.
-		child.kill(reason, -1);
-		// The exit report must not wait for EOF on a pipe that a process outside the tree may hold; the pinned
-		// processes, not the pipes, confirm the exit.
-		cutoff.abort(reason);
-		overdueTimer = setTimeout(() => markOverdue("overdue"), BIOME_CLEANUP_DEADLINE_MS);
-	};
-	const stopWatch =
-		process.platform === "linux"
-			? watchTreeMemory(child.pid, maxRssBytes, () =>
-					stop("memory", new ptree.AbortError(new Error(`exceeded ${maxRssBytes} bytes of memory`), "")),
-				)
-			: undefined;
-	const timeout = setTimeout(() => stop("timeout", new ptree.TimeoutError(timeoutMs, "")), timeoutMs);
-	const abort = () => stop("abort", new ptree.AbortError(signal?.reason, ""));
-	const result = child.wait({ allowNonZero: true, allowAbort: true });
-	const outcome = (async (): Promise<"exited" | "unobservable"> => {
-		try {
-			await result;
-			const exits = await Promise.all(observed.map(handle => handle.waitForExit()));
-			return observationFailed || exits.some(done => !done) ? "unobservable" : "exited";
-		} catch {
-			return "unobservable";
-		}
-	})();
-	const run = new BiomeNativeRun(child.pid, outcome);
-	owner.add(run);
-	// The exit kill, the memory watch and the leftover kill guard the tree until its exit is confirmed, not until the
-	// caller stops waiting.
-	void run.exited.then(() => {
-		cancelExitKill();
-		stopWatch?.();
-		if (process.platform !== "linux" && process.platform !== "win32") endRunLeftovers(child);
+	const argv = [command, ...args];
+	const started = startLinterRun(command, args, cwd, signal, limits);
+	// A supervisor that could not start ran nothing; one that reported has seen every process of the run end.
+	const outcome = started.then(run => {
+		if (run instanceof Error || run.supervisor === "ok") return "exited" as const;
+		logger.warn("Biome run's supervisor failed, so the end of its processes cannot be observed", {
+			argv,
+			why: run.supervisor.failed,
+		});
+		return "unobservable" as const;
 	});
-	signal?.addEventListener("abort", abort, { once: true });
+	const run = new BiomeNativeRun(argv, outcome);
+	owner.add(run);
+	const { promise: overdue, resolve: markOverdue } = Promise.withResolvers<"overdue">();
+	let overdueTimer: NodeJS.Timeout | undefined;
+	const startCleanupDeadline = () => {
+		overdueTimer ??= setTimeout(() => markOverdue("overdue"), BIOME_CLEANUP_DEADLINE_MS);
+	};
+	const boundTimer = setTimeout(startCleanupDeadline, linterRunBounds(limits).timeoutMs);
+	signal?.addEventListener("abort", startCleanupDeadline, { once: true });
 	try {
 		if ((await Promise.race([outcome, overdue])) !== "exited") {
 			run.abandon();
 			throw new BiomeCleanupError(run);
 		}
-		const report = await result;
-		if (signal?.aborted) throw signal.reason;
-		// A run a bound ended reports nothing usable, even when its leader exited 0 before the bound.
-		const ended = { ...report, stdout: "", ok: false, exitCode: -1 };
-		if (stoppedBy === "memory") return { ...ended, exceeded: "memory" };
-		if (stoppedBy === "timeout" || report.exitError instanceof ptree.TimeoutError) {
-			return { ...ended, exceeded: "timeout" };
-		}
-		if (report.exitError?.aborted) throw report.exitError;
-		return report;
+		const report = await started;
+		signal?.throwIfAborted();
+		return linterCliResult(command, report);
 	} finally {
-		signal?.removeEventListener("abort", abort);
-		clearTimeout(timeout);
+		signal?.removeEventListener("abort", startCleanupDeadline);
+		clearTimeout(boundTimer);
 		clearTimeout(overdueTimer);
 	}
 }

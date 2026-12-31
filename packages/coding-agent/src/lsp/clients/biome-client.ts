@@ -1,17 +1,16 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isRecord, logger, ptree } from "@oh-my-pi/pi-utils";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { Diagnostic, DiagnosticSeverity, LinterClient, ServerConfig } from "../types";
 import {
 	BiomeCleanupError,
 	BiomeRunOwner,
 	type BiomeRunState,
-	endRunLeftovers,
-	killGroupOnExit,
 	type LinterCliLimits,
+	linterBoundError,
 	linterRunBounds,
+	linterUnverifiedError,
 	runBiome,
-	watchTreeMemory,
 } from "./biome-process";
 import { disposeBiomeScans, nextBiomeRequest, scheduleBiomeScan } from "./biome-scheduler";
 
@@ -44,89 +43,6 @@ let lintRoute: BiomeLintRoute | undefined;
  */
 export function setBiomeLintRoute(route: BiomeLintRoute): void {
 	lintRoute = route;
-}
-
-export interface LinterCliResult {
-	stdout: string;
-	stderr: string;
-	exitCode: number;
-	/** The bound that ended the run. The output of a run ended this way is incomplete and is dropped. */
-	exceeded?: "timeout" | "memory";
-}
-
-/**
- * The failure of a `linter` run that a bound ended: the linter reported nothing, so the file is unverified, and a
- * client throws this instead of returning no diagnostics, which every caller reads as a clean file.
- */
-export function linterBoundError(linter: string, exceeded: "timeout" | "memory"): Error {
-	const bound = exceeded === "memory" ? "memory cap" : "time limit";
-	return new Error(`${linter} ended at its ${bound}; the file is unverified`);
-}
-
-/**
- * Run a linter CLI; a spawn failure surfaces as `exitCode: -1` with the error in stderr.
- *
- * npm's `biome` is a Node wrapper whose native binary would outlive a kill of the wrapper alone, and a CLI can exit
- * and leave a process it started behind.
- * - On Linux the CLI runs under a child subreaper (ptree's `subreaper`), which leads its own process group. A process
- *   the CLI orphans becomes the subreaper's child, so the memory watch and every kill still reach it, and the run
- *   ends only once every process it started has ended: one left behind runs into the timeout or the memory cap.
- * - On other POSIX systems the CLI leads its own process group, and the end of every run kills what it left
- *   ({@link endRunLeftovers}).
- * - On Windows, which has no process groups, an abort, a bound or this process's exit requests termination of the
- *   tree under the run's first process. The exit does not wait for that termination, and a process the CLI leaves
- *   behind after it exited may survive.
- *
- * An abort of `signal` ends the run and rejects. The run's own wall-clock bound (the longer of `limits.timeoutMs`
- * and the caller's `limits.budgetMs`) and memory cap end it whatever the caller's signal does, and resolve with
- * `exceeded` set and no output. On POSIX the exit of this process kills the run's process group, which is not this
- * process's, so a hangup of this process's terminal does not reach it; a process that left that group survives.
- */
-export async function runLinterCli(
-	command: string,
-	args: string[],
-	cwd: string,
-	signal?: AbortSignal,
-	limits: LinterCliLimits = {},
-): Promise<LinterCliResult> {
-	const { timeoutMs, maxRssBytes } = linterRunBounds(limits);
-	const supervised = process.platform === "linux";
-	let child: ptree.ChildProcess;
-	try {
-		child = ptree.spawn([command, ...args], {
-			cwd,
-			signal,
-			timeout: timeoutMs,
-			detached: true,
-			subreaper: supervised,
-		});
-	} catch (err) {
-		if (signal?.aborted) throw err;
-		return { stdout: "", stderr: String(err), exitCode: -1 };
-	}
-	using running = child;
-	const cancelExitKill = killGroupOnExit(running);
-	let overMemory = false;
-	const stopWatch =
-		process.platform === "linux"
-			? watchTreeMemory(running.pid, maxRssBytes, () => {
-					overMemory = true;
-					running.kill(new ptree.AbortError(new Error(`exceeded ${maxRssBytes} bytes of memory`), ""), -1);
-				})
-			: undefined;
-	try {
-		const result = await running.wait({ allowNonZero: true, allowAbort: true });
-		signal?.throwIfAborted();
-		if (overMemory) return { stdout: "", stderr: result.stderr, exitCode: -1, exceeded: "memory" };
-		if (result.exitError instanceof ptree.TimeoutError) {
-			return { stdout: "", stderr: result.stderr, exitCode: -1, exceeded: "timeout" };
-		}
-		return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode ?? -1 };
-	} finally {
-		cancelExitKill();
-		stopWatch?.();
-		if (!supervised && process.platform !== "win32") endRunLeftovers(running);
-	}
 }
 
 // A bound that ends a run is logged once per bound and project directory, not on every writethrough.
@@ -231,7 +147,7 @@ export class BiomeClient implements LinterClient {
 				this.#limits,
 				this.#runs,
 			);
-			if (result.ok && !result.exceeded) return await Bun.file(filePath).text();
+			if (result.exitCode === 0 && !result.exceeded && !result.unverified) return await Bun.file(filePath).text();
 		} catch (error) {
 			// An abort, the caller's or this client's disposal, ends the run and rejects here once its process tree has
 			// ended or its cleanup deadline has passed, and writes nothing: the caller that aborted may have stopped
@@ -272,7 +188,7 @@ export class BiomeClient implements LinterClient {
 			target,
 			state,
 			// Requests share a native attempt only at equal bounds, so no caller inherits another's shorter limit.
-			JSON.stringify([this.#identity, bounds.timeoutMs, bounds.maxRssBytes]),
+			JSON.stringify([this.#identity, bounds.timeoutMs, bounds.maxRssBytes, bounds.maxOutputBytes]),
 			async scanSignal => {
 				if ((await snapshotState(target)) !== state) {
 					throw reportError("cancelled: target was superseded before analysis");
@@ -292,6 +208,7 @@ export class BiomeClient implements LinterClient {
 					warnBiomeOnce(`${result.exceeded}:${this.cwd}`, error.message, { cwd: this.cwd, file: target });
 					throw error;
 				}
+				if (result.unverified) throw linterUnverifiedError("Biome lint", result.unverified);
 				if (result.exitCode !== 0 && result.exitCode !== 1) {
 					throw reportError(`command exited with code ${result.exitCode}`, result.stderr);
 				}
@@ -384,8 +301,8 @@ export class BiomeClient implements LinterClient {
 		});
 	}
 
-	/** Native runs whose trees' exit is not confirmed, with where each stands. */
-	nativeRuns(): { pid: number; state: BiomeRunState }[] {
-		return this.#runs.runs.map(run => ({ pid: run.pid, state: run.state }));
+	/** Native runs whose end is not confirmed: each one's CLI and arguments, and where it stands. */
+	nativeRuns(): { argv: readonly string[]; state: BiomeRunState }[] {
+		return this.#runs.runs.map(run => ({ argv: run.argv, state: run.state }));
 	}
 }

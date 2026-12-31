@@ -16,6 +16,8 @@ import * as lspConfig from "@oh-my-pi/pi-coding-agent/lsp/config";
 import { configCache, getServersForFile, type LspConfig, loadConfig } from "@oh-my-pi/pi-coding-agent/lsp/config";
 import { waitForDiagnostics } from "@oh-my-pi/pi-coding-agent/lsp/diagnostics";
 import { BiomeClient } from "@oh-my-pi/pi-coding-agent/lsp/clients/biome-client";
+import type { LinterCliLimits } from "@oh-my-pi/pi-coding-agent/lsp/clients/biome-process";
+import { SwiftLintClient } from "@oh-my-pi/pi-coding-agent/lsp/clients/swiftlint-client";
 import {
 	applyTextEditsToString,
 	applyWorkspaceEdit,
@@ -367,12 +369,40 @@ function completedProcess(stdout = "", stderr = "", exitCode = 0): Subprocess {
 	} as Subprocess;
 }
 
+/**
+ * A spawn call as the test reads it. A bounded run (runBounded) spawns its supervisor, which carries the command's
+ * argv in `OMP_BOUNDED_RUN_ARG_<n>` and its cwd in the spec; the call is recorded as that command in that cwd.
+ */
+function spawnedCall(cmd: string[], options?: BunSpawnOptions): BunSpawnCall {
+	const env = options?.env;
+	const spec = env?.OMP_BOUNDED_RUN_SPEC;
+	if (!env || !spec) return { cmd, options };
+	const argv: string[] = [];
+	for (let arg = env.OMP_BOUNDED_RUN_ARG_0, i = 0; arg !== undefined; arg = env[`OMP_BOUNDED_RUN_ARG_${++i}`]) {
+		argv.push(arg);
+	}
+	const parsed: unknown = JSON.parse(spec);
+	const cwd = parsed && typeof parsed === "object" && "cwd" in parsed ? String(parsed.cwd) : undefined;
+	return { cmd: argv, options: { ...options, cwd } };
+}
+
 function recordBunSpawn(calls: BunSpawnCall[], outputForCommand: (cmd: string[]) => BunSpawnOutput = () => ({})): void {
 	vi.spyOn(Bun, "spawn").mockImplementation(((cmd: string[], options?: BunSpawnOptions) => {
-		const recordedCmd = [...cmd];
-		calls.push({ cmd: recordedCmd, options });
-		const output = outputForCommand(recordedCmd);
-		return completedProcess(output.stdout, output.stderr, output.exitCode);
+		const call = spawnedCall([...cmd], options);
+		calls.push(call);
+		const output = outputForCommand(call.cmd);
+		if (call.options === options) return completedProcess(output.stdout, output.stderr, output.exitCode);
+		// A supervisor that ran the command to its exit and reports it over IPC, then exits cleanly.
+		const supervisor = Object.assign(completedProcess(output.stdout, output.stderr), {
+			exitCode: 0,
+			signalCode: null,
+			send: () => true,
+			disconnect: () => {},
+			unref: () => {},
+		});
+		const ipc = options?.ipc as ((message: unknown, subprocess: Subprocess) => void) | undefined;
+		queueMicrotask(() => ipc?.({ t: "done", exit: { code: output.exitCode ?? 0 }, mode: "subreaper" }, supervisor));
+		return supervisor;
 	}) as typeof Bun.spawn);
 }
 
@@ -1961,24 +1991,49 @@ describe("lsp regressions", () => {
 		return writeFakeExecutable(cwd, name, source.replace("REPORT", report));
 	}
 
-	it.skipIf(process.platform !== "linux")(
-		"reports a Biome lint its memory cap ends as a failed server, not as a clean file",
-		async () => {
+	// The time limit is not among these: a client never ends a run before the lsp call's own timeout (`budgetMs`), so
+	// through the tool that bound is the call's timeout.
+	const boundCases = [
+		[
+			"memory cap",
+			`const held = [];\nsetInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024, 1)); }, 20);\n`,
+			{ maxRssBytes: 128 * 1024 * 1024 },
+		],
+		[
+			"output cap",
+			`process.stdout.write(Buffer.alloc(4 * 1024 * 1024, 120));\nsetInterval(() => {}, 60_000);\n`,
+			{ maxOutputBytes: 1024 * 1024 },
+		],
+	] as const satisfies readonly (readonly [string, string, LinterCliLimits])[];
+	const linters = [
+		[
+			"Biome",
+			"biome",
+			(config: ServerConfig, root: string, limits: LinterCliLimits) => new BiomeClient(config, root, limits),
+		],
+		[
+			"SwiftLint",
+			"swiftlint",
+			(config: ServerConfig, root: string, limits: LinterCliLimits) => new SwiftLintClient(config, root, limits),
+		],
+	] as const;
+
+	const linterBoundCases = linters.flatMap(([label, name, createClient]) =>
+		boundCases.map(([bound, source, limits]) => [label, bound, name, createClient, source, limits] as const),
+	);
+
+	it.skipIf(process.platform !== "linux").each(linterBoundCases)(
+		"reports a %s lint its %s ends as a failed server, not as a clean file",
+		async (_label, bound, name, createClient, source, limits) => {
 			await initTheme();
 			const target = path.join(cwd, "target.ts");
 			await Bun.write(target, "export const target = 1;\n");
-			const command = biomeStandIn(
-				"biome-allocate",
-				`const held = [];
-setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024, 1)); }, 20);
-`,
-			);
 			useServers({
-				biome: {
+				[name]: {
 					...FAKE_TS,
-					command: "biome",
-					resolvedCommand: command,
-					createClient: (config, root) => new BiomeClient(config, root, { maxRssBytes: 128 * 1024 * 1024 }),
+					command: name,
+					resolvedCommand: biomeStandIn(`${name}-bounded`, source),
+					createClient: (config, root) => createClient(config, root, { timeoutMs: 600_000, ...limits }),
 				},
 			});
 
@@ -1986,7 +2041,8 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 
 			expect(result.details?.success).toBe(false);
 			expect(textResult(result)).toContain("all language servers failed");
-			expect(textResult(result)).toContain("diagnostics incomplete: biome: Biome lint ended at its memory cap");
+			expect(textResult(result)).toContain(`diagnostics incomplete: ${name}: `);
+			expect(textResult(result)).toContain(`ended at its ${bound}; the file is unverified`);
 		},
 		30_000,
 	);
@@ -2097,19 +2153,21 @@ setInterval(() => {}, 1_000);
 	});
 
 	it.each([
-		{ root: "a go.work-only root", use: ["./service"], builds: ["./service/..."] },
+		{ root: "a go.work-only root", use: ["./service"], builds: ["service/..."] },
 		{
 			root: "go.work beside go.mod",
 			use: [".", "./service", "./tools/helper"],
-			builds: ["./...", "./service/...", "./tools/helper/..."],
+			builds: ["...", "service/...", "tools/helper/..."],
 		},
 	])("builds every go.work use module for workspace diagnostics in $root", async ({ use, builds }) => {
 		const calls: BunSpawnCall[] = [];
-		recordBunSpawn(calls, cmd =>
-			cmd.join(" ") === "go work edit -json"
-				? { stdout: JSON.stringify({ Use: use.map(DiskPath => ({ DiskPath })) }) }
-				: {},
-		);
+		recordBunSpawn(calls, cmd => {
+			const command = cmd.join(" ");
+			if (command === "go work edit -json") {
+				return { stdout: JSON.stringify({ Use: use.map(DiskPath => ({ DiskPath })) }) };
+			}
+			return command === "go env GOWORK" ? { stdout: `${path.join(cwd, "go.work")}\n` } : {};
+		});
 		for (const dir of use) await Bun.write(path.join(cwd, dir, "go.mod"), "module example.com/m\n\ngo 1.22\n");
 		await Bun.write(path.join(cwd, "go.work"), `go 1.22\n\nuse (\n${use.map(dir => `\t${dir}\n`).join("")})\n`);
 
@@ -2117,7 +2175,7 @@ setInterval(() => {}, 1_000);
 
 		const buildCalls = calls.filter(call => call.cmd[0] === "go" && call.cmd[1] === "build");
 		expect(buildCalls).toHaveLength(1);
-		expect(buildCalls[0].cmd.slice(2).sort()).toEqual([...builds]);
+		expect(buildCalls[0].cmd.slice(2).sort()).toEqual(builds.map(pattern => path.join(cwd, pattern)).sort());
 		expect(buildCalls[0].options?.cwd).toBe(cwd);
 		expect(output).toContain("Workspace diagnostics (");
 		expect(output).toContain("go build");

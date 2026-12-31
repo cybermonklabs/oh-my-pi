@@ -4,6 +4,7 @@ export type * from "./bun/types";
 export type { WhichOptions } from "./which";
 export * from "./binary";
 export * from "./bounded-json";
+export { type BoundedRunOptions, type BoundedRunResult, type BoundedRunStop, runBounded } from "./bounded-run";
 export * from "./bytes";
 export * from "./cgroup";
 export * from "./color";

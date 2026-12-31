@@ -3,11 +3,19 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { clearLinterClientCache, runLinterRequest } from "../src/lsp/clients";
-import { BiomeClient, runLinterCli } from "../src/lsp/clients/biome-client";
-import type { LinterCliLimits } from "../src/lsp/clients/biome-process";
+import { BiomeClient } from "../src/lsp/clients/biome-client";
+import {
+	BIOME_EXIT_UNOBSERVABLE,
+	BiomeRunOwner,
+	type LinterCliLimits,
+	runBiome,
+	runLinterCli,
+} from "../src/lsp/clients/biome-process";
 import { SwiftLintClient } from "../src/lsp/clients/swiftlint-client";
 import type { Diagnostic, ServerConfig } from "../src/lsp/types";
+import { CTRL_C_DURING_SHUTDOWN } from "./helpers/exit-paths";
 import { writeFakeExecutable } from "./helpers/fake-executable";
+import { MARK_ENV, markedPids, markRuns, type RunMarks, survivorsAfter } from "./helpers/run-marks";
 
 const repoRoot = path.resolve(import.meta.dir, "../../..");
 
@@ -27,75 +35,35 @@ function resolveRepoBiome(): string | null {
 }
 
 const repoBiome = resolveRepoBiome();
+const linux = process.platform === "linux";
+/** The system C compiler, which builds {@link writeZombieLeaderCli}'s process; null where there is none. */
+const cc = linux ? Bun.which("cc") : null;
+const ccSkip = cc ? "" : " (skipped: no C compiler)";
+const MiB = 1024 * 1024;
+
 let tmp: TempDir;
 let dir: string;
-/** Pid files of stand-in processes; whatever a test leaves running is killed after it. */
-let pidFiles: string[];
+/** The mark this test's runs inherit ({@link markRuns}); everything still carrying it is killed after the test. */
+let marked: RunMarks;
 
 beforeEach(() => {
 	tmp = TempDir.createSync("omp-biome-client-test-");
 	dir = fs.realpathSync(tmp.path());
-	pidFiles = [];
+	marked = markRuns();
 });
-afterEach(() => {
+afterEach(async () => {
 	mock.restore();
-	for (const file of pidFiles) {
-		const pid = readPid(file);
-		if (pid !== undefined && isRunning(pid)) process.kill(pid, "SIGKILL");
-	}
-	tmp.remove();
+	marked.release();
+	await tmp.remove();
 });
 
 const client = (command: string, limits?: LinterCliLimits) =>
 	new BiomeClient({ command: "biome", fileTypes: [".ts"], rootMarkers: [], resolvedCommand: command }, dir, limits);
 
-const MiB = 1024 * 1024;
-
-function readPid(file: string): number | undefined {
-	try {
-		const pid = Number.parseInt(fs.readFileSync(file, "utf8"), 10);
-		return pid > 0 ? pid : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
-/** Whether `pid` is a live process: it exists and, on Linux, is not a zombie waiting for its reaper. */
-function isRunning(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-	} catch {
-		return false;
-	}
-	if (process.platform !== "linux") return true;
-	try {
-		const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-		return stat[stat.lastIndexOf(")") + 2] !== "Z";
-	} catch {
-		return false;
-	}
-}
-
-// These helpers watch real stand-in processes that the code under test spawns and kills. Their lifetimes run on the
-// OS clock, so fake timers cannot drive them; each wait polls for its condition and only bounds how long it waits.
-async function waitUntil(condition: () => boolean, ms: number): Promise<boolean> {
-	const deadline = Date.now() + ms;
-	while (!condition()) {
-		if (Date.now() >= deadline) return false;
-		await Bun.sleep(25);
-	}
-	return true;
-}
-
-async function waitForPid(file: string, ms = 15_000): Promise<number> {
-	await waitUntil(() => readPid(file) !== undefined, ms);
-	const pid = readPid(file);
-	if (pid === undefined) throw new Error(`no pid in ${file} after ${ms}ms`);
-	return pid;
-}
-
 type Outcome<T> = { status: "fulfilled"; value: T } | { status: "rejected"; reason: unknown } | { status: "pending" };
 
+// The stand-ins are real processes on the OS clock, so fake timers cannot drive them: each wait polls for its
+// condition and only bounds how long it waits.
 /** How `promise` stands `ms` after this call: settled, or still pending. */
 function settleWithin<T>(promise: Promise<T>, ms: number): Promise<Outcome<T>> {
 	return Promise.race([
@@ -105,6 +73,14 @@ function settleWithin<T>(promise: Promise<T>, ms: number): Promise<Outcome<T>> {
 		),
 		Bun.sleep(ms).then((): Outcome<T> => ({ status: "pending" })),
 	]);
+}
+
+async function waitForFile(file: string, ms = 15_000): Promise<void> {
+	const deadline = Date.now() + ms;
+	while (!fs.existsSync(file)) {
+		if (Date.now() >= deadline) throw new Error(`${file} did not appear within ${ms} ms`);
+		await Bun.sleep(5);
+	}
 }
 
 /** Child source: print one complete Biome report naming the linted file (the last argument). */
@@ -117,60 +93,67 @@ const PRINT_REPORT = `process.stdout.write(JSON.stringify({ diagnostics: [{
 `;
 /** Child source: never exit. */
 const HANG = "setInterval(() => {}, 60_000);\n";
-/** Child source: grow resident memory by 8 MiB every 20 ms up to 768 MiB, then idle. */
+/** Child source: ignore SIGTERM. */
+const IGNORE_TERM = `process.on("SIGTERM", () => {});\n`;
+/** Child source: grow resident memory by 8 MiB every 20 ms up to 512 MiB, then idle. */
 const ALLOCATE = `const held = [];
 const grow = setInterval(() => {
-	if (held.length >= 96) return clearInterval(grow);
+	if (held.length >= 64) return clearInterval(grow);
 	held.push(Buffer.alloc(8 * 1024 * 1024, 1));
 }, 20);
+setInterval(() => {}, 60_000);
+`;
+/** Child source: write 64 MiB to stdout. */
+const FLOOD = `const chunk = Buffer.alloc(1024 * 1024, 120);
+let left = 64;
+const write = () => {
+	while (left > 0) {
+		left--;
+		if (!process.stdout.write(chunk)) return process.stdout.once("drain", write);
+	}
+};
+write();
 setInterval(() => {}, 60_000);
 `;
 
 /**
  * A stand-in for npm's `biome` wrapper (`@biomejs/biome/bin/biome`): it starts `childSource` as a child with
- * inherited stdio and waits for it, as the wrapper's `spawnSync` runs the native binary. With `orphan`, the wrapper
- * exits once the child has started instead, and the kernel moves the child out of its tree. Each process writes its
- * pid to `<name>.wrapper.pid` / `<name>.child.pid`.
+ * inherited stdio and waits for it, as the wrapper's `spawnSync` runs the native binary. With `orphan`, a middle
+ * process starts the child and exits once it runs, so the kernel moves the child out of the wrapper's tree, and the
+ * wrapper then runs on. With `ownSession`, the child runs in a session and process group of its own, as under
+ * `setsid` or GNU `timeout`. The child makes `<name>.ready` once it runs.
  */
-function writeWrappedBiome(name: string, childSource: string, { orphan = false } = {}) {
+function writeWrappedBiome(name: string, childSource: string, { orphan = false, ownSession = false } = {}) {
 	const childScript = path.join(dir, `${name}.child.js`);
-	const childPidFile = path.join(dir, `${name}.child.pid`);
-	const wrapperPidFile = path.join(dir, `${name}.wrapper.pid`);
-	pidFiles.push(childPidFile, wrapperPidFile);
-	fs.writeFileSync(
-		childScript,
-		`require("node:fs").writeFileSync(${JSON.stringify(childPidFile)}, String(process.pid));\n${childSource}`,
-	);
+	const ready = path.join(dir, `${name}.ready`);
+	fs.writeFileSync(childScript, `${childSource}\nrequire("node:fs").writeFileSync(${JSON.stringify(ready)}, "");\n`);
 	const argv = `[${JSON.stringify(childScript)}, ...process.argv.slice(2)]`;
-	const start = orphan
-		? `require("node:child_process").spawn(process.execPath, ${argv}, { stdio: "inherit" }).unref();\n`
+	const spawn = `require("node:child_process").spawn(process.execPath, ${argv}, { stdio: "inherit", detached: ${ownSession} })`;
+	if (orphan) {
+		const middle = path.join(dir, `${name}.middle.js`);
+		fs.writeFileSync(
+			middle,
+			`${spawn}.unref();
+const until = Date.now() + 10_000;
+while (!require("node:fs").existsSync(${JSON.stringify(ready)}) && Date.now() < until) Bun.sleepSync(5);
+`,
+		);
+		const start = `require("node:child_process").spawnSync(process.execPath, [${JSON.stringify(middle)}, ...process.argv.slice(2)], { stdio: "inherit" });
+${HANG}`;
+		return { command: writeFakeExecutable(dir, name, start), ready };
+	}
+	const start = ownSession
+		? `${spawn}.on("exit", code => { process.exitCode = code ?? 1; });\n`
 		: `const result = require("node:child_process").spawnSync(process.execPath, ${argv}, { stdio: "inherit" });
 process.exitCode = result.status ?? 1;
 `;
-	const command = writeFakeExecutable(
-		dir,
-		name,
-		`require("node:fs").writeFileSync(${JSON.stringify(wrapperPidFile)}, String(process.pid));\n${start}`,
-	);
-	return { command, childPidFile, wrapperPidFile };
+	return { command: writeFakeExecutable(dir, name, start), ready };
 }
 
 async function writeTarget(name = "example.ts"): Promise<string> {
 	const target = path.join(dir, name);
 	await Bun.write(target, "export const value = 1;\n");
 	return target;
-}
-
-/** A stand-in CLI that writes its pid to `<name>.pid` and then runs `source`. */
-function writeRecordedFake(name: string, source: string): { command: string; pidFile: string } {
-	const pidFile = path.join(dir, `${name}.pid`);
-	pidFiles.push(pidFile);
-	const command = writeFakeExecutable(
-		dir,
-		name,
-		`require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));\n${source}`,
-	);
-	return { command, pidFile };
 }
 
 describe("BiomeClient format", () => {
@@ -618,233 +601,532 @@ console.log(JSON.stringify({
 	});
 });
 
-describe.skipIf(process.platform === "win32")("BiomeClient bounds on the Biome process tree", () => {
-	test("an aborted lint ends every process Biome started, the wrapper's child included", async () => {
-		const { command, childPidFile, wrapperPidFile } = writeWrappedBiome("biome-wrapped-hang", HANG);
+// Each run here has a 600 s deadline unless the test is about the deadline, so only the mechanism under test can end
+// it inside the test's window. A stop grants 1 s before its SIGKILL, and a window that waits for a stop leaves several
+// seconds over that for a loaded host (3 s was seen exceeded once). These tests read liveness from `/proc`
+// (`helpers/run-marks.ts`), so they run on Linux; the macOS sequence is the group mode that
+// `packages/utils/test/bounded-run.test.ts` runs on Linux.
+const LONG = { timeoutMs: 600_000 } satisfies LinterCliLimits;
+
+describe.skipIf(!linux)("BiomeClient bounds on the Biome process tree", () => {
+	// B1. Planted fault: the runner ends only the supervisor's direct child (the wrapper).
+	test("an aborted lint ends the wrapper and the Biome binary under it, and rejects", async () => {
+		const { command, ready } = writeWrappedBiome("biome-wrapped-hang", HANG);
 		const controller = new AbortController();
-		const linting = client(command).lint(await writeTarget(), controller.signal);
-		const child = await waitForPid(childPidFile);
-		const wrapper = await waitForPid(wrapperPidFile);
+		const linting = client(command, LONG).lint(await writeTarget(), controller.signal);
+		await waitForFile(ready);
+		expect(markedPids(marked.mark).length).toBeGreaterThanOrEqual(3);
 
 		controller.abort(new Error("the caller ended"));
-		const outcome = await settleWithin(linting, 10_000);
+		const outcome = await settleWithin(linting, 8_000);
 
-		expect(await waitUntil(() => !isRunning(child) && !isRunning(wrapper), 5_000)).toBe(true);
 		expect(outcome.status).toBe("rejected");
-	}, 40_000);
+		expect(markedPids(marked.mark)).toEqual([]);
+	}, 30_000);
 
-	test("an aborted lint ends a process Biome started whose parent already exited", async () => {
-		const { command, childPidFile, wrapperPidFile } = writeWrappedBiome("biome-orphaning-hang", HANG, {
-			orphan: true,
-		});
+	// B10. The process writes the time its SIGTERM arrived by the wall clock, which this test reads too; the stop
+	// grants it the 1 s grace, then the SIGKILL ends it, and the lint settles right after that.
+	// Planted fault: a 4.5 s grace, which the 8 s window alone lets pass.
+	test("an aborted lint ends a SIGTERM-ignoring process whose parent already exited", async () => {
+		const term = path.join(dir, "biome-orphaning-hang.term");
+		const recordTerm = `process.on("SIGTERM", () => {
+	require("node:fs").writeFileSync(${JSON.stringify(term)}, String(Date.now()));
+});
+`;
+		const { command, ready } = writeWrappedBiome("biome-orphaning-hang", recordTerm + HANG, { orphan: true });
 		const controller = new AbortController();
-		const linting = client(command).lint(await writeTarget(), controller.signal);
-		const child = await waitForPid(childPidFile);
-		const wrapper = await waitForPid(wrapperPidFile);
-		expect(await waitUntil(() => !isRunning(wrapper), 10_000)).toBe(true);
+		const linting = client(command, LONG).lint(await writeTarget(), controller.signal);
+		await waitForFile(ready);
 
 		controller.abort(new Error("the caller ended"));
-		const outcome = await settleWithin(linting, 10_000);
+		const outcome = await settleWithin(linting, 8_000);
+		const settled = Date.now();
 
-		expect(await waitUntil(() => !isRunning(child), 5_000)).toBe(true);
 		expect(outcome.status).toBe("rejected");
-	}, 40_000);
+		expect(markedPids(marked.mark)).toEqual([]);
+		const afterTerm = settled - Number(fs.readFileSync(term, "utf8"));
+		expect(afterTerm).toBeGreaterThanOrEqual(900);
+		expect(afterTerm).toBeLessThan(2_000);
+	}, 30_000);
 
-	test("the runner's timeout ends a lint whose caller never aborts, and the lint fails", async () => {
-		const { command, childPidFile, wrapperPidFile } = writeWrappedBiome("biome-wrapped-timeout", PRINT_REPORT + HANG);
-		const linting = client(command, { timeoutMs: 4_000 }).lint(await writeTarget());
-		const child = await waitForPid(childPidFile);
-		const wrapper = await waitForPid(wrapperPidFile);
+	test("a run whose CLI exits while a process it started lives on ends with the CLI's result and leaves nothing", async () => {
+		const exited = path.join(dir, "straggler.exited");
+		const command = writeFakeExecutable(
+			dir,
+			"biome-straggler",
+			`require("node:child_process").spawn("sleep", ["600"], { stdio: "ignore", detached: true }).unref();
+process.stdout.write("done");
+require("node:fs").writeFileSync(${JSON.stringify(exited)}, "");
+`,
+		);
+		const run = runLinterCli(command, [], dir, undefined, LONG);
+		await waitForFile(exited);
+		const outcome = await settleWithin(run, 8_000);
 
-		const outcome = await settleWithin(linting, 15_000);
+		expect(outcome).toEqual({ status: "fulfilled", value: { stdout: "done", stderr: "", exitCode: 0 } });
+		expect(markedPids(marked.mark)).toEqual([]);
+	}, 30_000);
 
-		expect(await waitUntil(() => !isRunning(child) && !isRunning(wrapper), 5_000)).toBe(true);
+	// B2. Planted fault: the client returns [] on `exceeded`.
+	test("the time limit ends a lint whose caller never aborts, and the lint fails", async () => {
+		const { command } = writeWrappedBiome("biome-wrapped-timeout", PRINT_REPORT + HANG);
+		const outcome = await settleWithin(client(command, { timeoutMs: 1_000 }).lint(await writeTarget()), 8_000);
+
 		expect(outcome).toMatchObject({
 			status: "rejected",
-			reason: expect.objectContaining({ message: expect.stringContaining("time limit") }),
+			reason: expect.objectContaining({ message: "Biome lint ended at its time limit; the file is unverified" }),
 		});
-	}, 40_000);
+		expect(markedPids(marked.mark)).toEqual([]);
+	}, 30_000);
 
+	test("the time limit ends a format whose Biome never exits, keeping the content", async () => {
+		const { command } = writeWrappedBiome("biome-wrapped-format", HANG);
+		const content = "export const value = 1;\n";
+		const formatting = client(command, { timeoutMs: 1_000 }).format(path.join(dir, "example.ts"), content);
+
+		const outcome = await settleWithin(formatting, 8_000);
+
+		expect(outcome).toEqual({ status: "fulfilled", value: content });
+		expect(markedPids(marked.mark)).toEqual([]);
+	}, 30_000);
+
+	// Planted fault: format returns the supplied content without writing it back. The stand-in writes part of its
+	// output before it makes its ready file; the 3 s time limit leaves its start time to spare.
+	test("a format the time limit ends after Biome began writing leaves the supplied content on disk", async () => {
+		const target = path.join(dir, "example.ts");
+		const partial = "export const val";
+		const { command, ready } = writeWrappedBiome(
+			"biome-partial-format",
+			`require("node:fs").writeFileSync(process.argv.at(-1), ${JSON.stringify(partial)});\n${HANG}`,
+		);
+		const content = "export const value = 1;\n";
+		const formatting = client(command, { timeoutMs: 3_000 }).format(target, content);
+		await waitForFile(ready);
+		expect(fs.readFileSync(target, "utf8")).toBe(partial);
+
+		const outcome = await settleWithin(formatting, 10_000);
+
+		expect(outcome).toEqual({ status: "fulfilled", value: content });
+		expect(fs.readFileSync(target, "utf8")).toBe(content);
+		expect(markedPids(marked.mark)).toEqual([]);
+	}, 30_000);
+
+	// Planted fault: format does not give its signal to the run, which then lasts to its 600 s bound.
+	test("an aborted format ends Biome's tree and rejects without writing the file again", async () => {
+		const target = path.join(dir, "example.ts");
+		const partial = "export const val";
+		const { command, ready } = writeWrappedBiome(
+			"biome-aborted-format",
+			`require("node:fs").writeFileSync(process.argv.at(-1), ${JSON.stringify(partial)});\n${HANG}`,
+		);
+		const controller = new AbortController();
+		const formatting = client(command, LONG).format(target, "export const value = 1;\n", controller.signal);
+		await waitForFile(ready);
+		expect(fs.readFileSync(target, "utf8")).toBe(partial);
+
+		controller.abort(new Error("the write's budget elapsed"));
+		const outcome = await settleWithin(formatting, 8_000);
+
+		expect(outcome.status).toBe("rejected");
+		expect(markedPids(marked.mark)).toEqual([]);
+		// The caller that aborted owns the file now: a write-back here could land after that caller moved on.
+		expect(fs.readFileSync(target, "utf8")).toBe(partial);
+	}, 30_000);
+
+	test("the output cap ends a lint whose Biome writes more than it, and the lint fails", async () => {
+		const { command } = writeWrappedBiome("biome-wrapped-flood", FLOOD);
+		const outcome = await settleWithin(
+			client(command, { ...LONG, maxOutputBytes: MiB }).lint(await writeTarget()),
+			8_000,
+		);
+
+		expect(outcome).toMatchObject({
+			status: "rejected",
+			reason: expect.objectContaining({ message: "Biome lint ended at its output cap; the file is unverified" }),
+		});
+		expect(markedPids(marked.mark)).toEqual([]);
+	}, 30_000);
+
+	test("the memory cap ends a Biome tree that outgrows it, and the lint fails with one warning", async () => {
+		const warn = spyOn(logger, "warn").mockImplementation(() => {});
+		const { command } = writeWrappedBiome("biome-wrapped-allocate", PRINT_REPORT + ALLOCATE);
+		const linting = client(command, { ...LONG, maxRssBytes: 128 * MiB }).lint(await writeTarget());
+
+		const outcome = await settleWithin(linting, 10_000);
+
+		expect(outcome).toMatchObject({
+			status: "rejected",
+			reason: expect.objectContaining({ message: "Biome lint ended at its memory cap; the file is unverified" }),
+		});
+		expect(markedPids(marked.mark)).toEqual([]);
+		const biomeWarnings = warn.mock.calls.map(([message]) => String(message)).filter(m => m.startsWith("Biome"));
+		expect(biomeWarnings).toEqual([expect.stringContaining("memory cap")]);
+	}, 30_000);
+
+	test("a process orphaned into a session of its own still counts toward the memory cap", async () => {
+		const { command } = writeWrappedBiome("biome-orphaned-allocate", ALLOCATE, { orphan: true, ownSession: true });
+		const result = await runLinterCli(command, [], dir, undefined, { ...LONG, maxRssBytes: 128 * MiB });
+
+		expect(result.exceeded).toBe("memory");
+		expect(markedPids(marked.mark)).toEqual([]);
+	}, 30_000);
+
+	test.skipIf(!cc)(
+		`a process whose main thread exited still counts toward the memory cap${ccSkip}`,
+		async () => {
+			const command = writeZombieLeaderCli("biome-zombie-leader", 320);
+			const result = await runLinterCli(command, [], dir, undefined, { ...LONG, maxRssBytes: 256 * MiB });
+
+			expect(result.exceeded).toBe("memory");
+			expect(markedPids(marked.mark)).toEqual([]);
+		},
+		30_000,
+	);
+
+	// B3. Planted fault: the runner ignores `budgetMs`.
 	test("a lint whose caller grants a longer budget than the runner's own runs to that budget", async () => {
-		const { command } = writeRecordedFake("biome-slow", `setTimeout(() => {\n${PRINT_REPORT}}, 2_500);\n`);
+		const command = writeFakeExecutable(dir, "biome-slow", `setTimeout(() => {\n${PRINT_REPORT}}, 2_500);\n`);
 		const linting = client(command, { timeoutMs: 1_000 }).lint(await writeTarget(), undefined, 8_000);
 
 		const outcome = await settleWithin(linting, 15_000);
 
 		expect(outcome).toMatchObject({ status: "fulfilled", value: [{ message: "stand-in diagnostic" }] });
-	}, 40_000);
+	}, 30_000);
 
-	test("a run whose CLI exits while a process it started lives on leaves no process behind", async () => {
-		const childScript = path.join(dir, "straggler.child.js");
-		const childPidFile = path.join(dir, "straggler.child.pid");
-		pidFiles.push(childPidFile);
-		fs.writeFileSync(childScript, HANG);
-		// The CLI records its child's pid itself: a kill can come before the child runs any code of its own.
-		const { command } = writeRecordedFake(
-			"biome-straggler",
-			`const child = require("node:child_process").spawn(process.execPath, [${JSON.stringify(childScript)}], { stdio: "ignore" });
-require("node:fs").writeFileSync(${JSON.stringify(childPidFile)}, String(child.pid));
-child.unref();
-`,
-		);
-
-		const outcome = await settleWithin(runLinterCli(command, [], dir, undefined, { timeoutMs: 3_000 }), 15_000);
-		const child = await waitForPid(childPidFile, 0);
-
-		expect(outcome.status).toBe("fulfilled");
-		expect(await waitUntil(() => !isRunning(child), 1_000)).toBe(true);
-	}, 40_000);
-
-	test("the runner's timeout ends a format whose Biome never exits, keeping the content", async () => {
-		const { command, childPidFile, wrapperPidFile } = writeWrappedBiome("biome-wrapped-format", HANG);
-		const content = "export const value = 1;\n";
-		const formatting = client(command, { timeoutMs: 4_000 }).format(path.join(dir, "example.ts"), content);
-		const child = await waitForPid(childPidFile);
-		const wrapper = await waitForPid(wrapperPidFile);
-
-		const outcome = await settleWithin(formatting, 15_000);
-
-		expect(await waitUntil(() => !isRunning(child) && !isRunning(wrapper), 5_000)).toBe(true);
-		expect(outcome).toEqual({ status: "fulfilled", value: content });
-	}, 40_000);
-
-	test("a format the runner's timeout ends after Biome began writing leaves the supplied content on disk", async () => {
-		const target = path.join(dir, "example.ts");
-		const { command, childPidFile, wrapperPidFile } = writeWrappedBiome(
-			"biome-partial-format",
-			`require("node:fs").writeFileSync(process.argv.at(-1), "export const val");\n${HANG}`,
-		);
-		const content = "export const value = 1;\n";
-		const formatting = client(command, { timeoutMs: 4_000 }).format(target, content);
-		const child = await waitForPid(childPidFile);
-		const wrapper = await waitForPid(wrapperPidFile);
-
-		const outcome = await settleWithin(formatting, 15_000);
-
-		expect(await waitUntil(() => !isRunning(child) && !isRunning(wrapper), 5_000)).toBe(true);
-		expect(outcome).toEqual({ status: "fulfilled", value: content });
-		expect(fs.readFileSync(target, "utf8")).toBe(content);
-	}, 40_000);
-
-	test("an aborted format ends Biome's tree and rejects without writing the file again", async () => {
-		const target = path.join(dir, "example.ts");
-		const partial = "export const val";
-		const { command, childPidFile, wrapperPidFile } = writeWrappedBiome(
-			"biome-aborted-format",
-			`require("node:fs").writeFileSync(process.argv.at(-1), ${JSON.stringify(partial)});\n${HANG}`,
-		);
-		const controller = new AbortController();
-		const formatting = client(command).format(target, "export const value = 1;\n", controller.signal);
-		const child = await waitForPid(childPidFile);
-		const wrapper = await waitForPid(wrapperPidFile);
-		expect(await waitUntil(() => fs.readFileSync(target, "utf8") === partial, 5_000)).toBe(true);
-
-		controller.abort();
-		const outcome = await settleWithin(formatting, 15_000);
-
-		expect(outcome.status).toBe("rejected");
-		expect(await waitUntil(() => !isRunning(child) && !isRunning(wrapper), 5_000)).toBe(true);
-		// The caller that aborted owns the file now: a write-back here could land after that caller moved on.
-		expect(fs.readFileSync(target, "utf8")).toBe(partial);
-	}, 40_000);
-
-	test("the exit of the process that runs the lint ends Biome's tree", async () => {
-		const { command, childPidFile, wrapperPidFile } = writeWrappedBiome("biome-wrapped-exit", HANG);
-		const host = path.join(dir, "exit-mid-lint.ts");
-		fs.writeFileSync(
-			host,
-			`import * as fs from "node:fs";
-import { BiomeClient } from ${JSON.stringify(path.resolve(import.meta.dir, "../src/lsp/clients/biome-client"))};
-const [command, target, cwd, childPidFile] = process.argv.slice(2);
-void new BiomeClient({ command: "biome", fileTypes: [".ts"], rootMarkers: [], resolvedCommand: command }, cwd).lint(target);
-while (!/^[0-9]+$/.test(fs.existsSync(childPidFile) ? fs.readFileSync(childPidFile, "utf8") : "")) await Bun.sleep(25);
-process.exit(0);
-`,
-		);
-		const run = Bun.spawn([process.execPath, host, command, await writeTarget(), dir, childPidFile], {
-			stdout: "ignore",
-			stderr: "pipe",
-		});
-		const exit = await settleWithin(run.exited, 20_000);
-		if (exit.status === "pending") run.kill("SIGKILL");
-		const stderr = await new Response(run.stderr).text();
-		const child = await waitForPid(childPidFile, 0);
-		const wrapper = await waitForPid(wrapperPidFile, 0);
-
-		expect(exit, stderr).toEqual({ status: "fulfilled", value: 0 });
-		expect(await waitUntil(() => !isRunning(child) && !isRunning(wrapper), 5_000)).toBe(true);
-	}, 40_000);
-
-	test.skipIf(process.platform !== "linux")(
-		"a Biome tree that outgrows the memory cap is ended, and the lint fails with one warning",
-		async () => {
-			const warn = spyOn(logger, "warn").mockImplementation(() => {});
-			const { command, childPidFile, wrapperPidFile } = writeWrappedBiome(
-				"biome-wrapped-allocate",
-				PRINT_REPORT + ALLOCATE,
-			);
-			const linting = client(command, { maxRssBytes: 256 * MiB }).lint(await writeTarget());
-			const child = await waitForPid(childPidFile);
-			const wrapper = await waitForPid(wrapperPidFile);
-
-			const outcome = await settleWithin(linting, 20_000);
-
-			expect(await waitUntil(() => !isRunning(child) && !isRunning(wrapper), 5_000)).toBe(true);
-			expect(outcome).toMatchObject({
-				status: "rejected",
-				reason: expect.objectContaining({ message: expect.stringContaining("memory cap") }),
+	// B4. Planted fault: the supervisor ignores the host's death. Nothing else can end the run within 3 s: its deadline
+	// is 600 s and the binary never exits.
+	test.each([
+		["process.exit", 0],
+		["a Ctrl-C during shutdown", 130],
+	] as const)(
+		"%s of the process that runs the lint ends a SIGTERM-ignoring Biome binary in a session of its own",
+		async (exit, code) => {
+			const { command, ready } = writeWrappedBiome("biome-exit-own-session", IGNORE_TERM + HANG, {
+				ownSession: true,
 			});
-			const biomeWarnings = warn.mock.calls.map(([message]) => String(message)).filter(m => m.startsWith("Biome"));
-			expect(biomeWarnings).toEqual([expect.stringContaining("memory cap")]);
+			const host = await lintFromHost(
+				command,
+				ready,
+				exit === "process.exit" ? "process.exit(0);" : CTRL_C_DURING_SHUTDOWN,
+			);
+
+			expect(host.exitCode, host.stderr).toBe(code);
+			expect(await survivorsAfter(marked.mark, 3_000)).toEqual([]);
 		},
-		40_000,
+		60_000,
 	);
 
-	test.skipIf(process.platform !== "linux")(
-		"a process the CLI orphans before the memory watch first looks still counts toward the cap",
-		async () => {
-			const childScript = path.join(dir, "orphan.child.js");
-			const childPidFile = path.join(dir, "orphan.child.pid");
-			pidFiles.push(childPidFile);
-			fs.writeFileSync(
-				childScript,
-				"const held = Buffer.alloc(140 * 1024 * 1024, 1);\nsetInterval(() => held[0]++, 60_000);\n",
-			);
-			// A shell backgrounds the child, records its pid and exits at once: the child is orphaned within a
-			// millisecond or so.
-			const command = path.join(dir, "biome-orphaning.sh");
-			fs.writeFileSync(
-				command,
-				`#!/bin/sh\n'${process.execPath}' '${childScript}' &\necho $! > '${childPidFile}'\nexit 0\n`,
-			);
-			fs.chmodSync(command, 0o755);
+	// B5 (round-9 finding 2). Planted fault: the hard stop kills a listed set once and returns, without the loop that
+	// ends at ECHILD. The worker left the run's group and holds a child of its own before the host dies, so a single
+	// listing of the supervisor's children cannot hold that child whatever the timing: it moves to the supervisor only
+	// once the worker is dead.
+	test("a worker that left the run's group, and what it starts with setsid() once the host is gone, are all ended", async () => {
+		const ready = path.join(dir, "late-setsid.ready");
+		const worker = path.join(dir, "late-setsid.sh");
+		fs.writeFileSync(
+			worker,
+			`#!/bin/sh
+trap '' TERM
+setsid sh -c 'trap "" TERM; exec sleep 600' &
+: > "${ready}"
+while kill -0 "$HOST_PID" 2>/dev/null; do sleep 0.01; done
+setsid sh -c 'trap "" TERM; sleep 600 & exec sleep 600' &
+exec sleep 600
+`,
+		);
+		fs.chmodSync(worker, 0o755);
+		const command = writeFakeExecutable(
+			dir,
+			"biome-late-setsid",
+			`require("node:child_process").spawn("setsid", [${JSON.stringify(worker)}], { stdio: "ignore" });\n${IGNORE_TERM}${HANG}`,
+		);
+		const host = await lintFromHost(command, ready, "process.exit(0);");
 
-			const result = await runLinterCli(command, [], dir, undefined, { maxRssBytes: 128 * MiB, timeoutMs: 10_000 });
-			const child = await waitForPid(childPidFile, 0);
+		expect(host.exitCode, host.stderr).toBe(0);
+		expect(await survivorsAfter(marked.mark, 3_000)).toEqual([]);
+	}, 60_000);
+});
 
-			expect(result.exceeded).toBe("memory");
-			expect(await waitUntil(() => !isRunning(child), 1_000)).toBe(true);
+/**
+ * Lint with `command` from a host process that runs `exit` (statements) once `ready` exists, with a run deadline of
+ * 600 s. The host passes its pid to the run as `HOST_PID`. Returns how the host exited.
+ */
+async function lintFromHost(
+	command: string,
+	ready: string,
+	exit: string,
+): Promise<{ exitCode: number | null; stderr: string }> {
+	const host = path.join(dir, "lint-host.ts");
+	fs.writeFileSync(
+		host,
+		`import * as fs from "node:fs";
+import { BiomeClient } from ${JSON.stringify(path.resolve(import.meta.dir, "../src/lsp/clients/biome-client"))};
+const [command, target, cwd, ready] = process.argv.slice(2);
+Bun.env.HOST_PID = String(process.pid);
+const client = new BiomeClient({ command: "biome", fileTypes: [".ts"], rootMarkers: [], resolvedCommand: command }, cwd, { timeoutMs: 600_000 });
+void client.lint(target).catch(() => {});
+while (!fs.existsSync(ready)) await Bun.sleep(5);
+${exit}
+`,
+	);
+	const run = Bun.spawn([process.execPath, host, command, await writeTarget(), dir, ready], {
+		env: { ...Bun.env, [MARK_ENV]: marked.mark },
+		stdout: "ignore",
+		stderr: "pipe",
+	});
+	const stderr = new Response(run.stderr).text();
+	const exited = await settleWithin(run.exited, 30_000);
+	if (exited.status === "pending") run.kill("SIGKILL");
+	return { exitCode: run.exitCode, stderr: await stderr };
+}
+
+/**
+ * A CLI whose main thread exits at once while its other thread, once the process's own stat reads as a zombie, takes
+ * `mib` MiB of resident memory and holds it: the process's own status then has no VmRSS line. Built with {@link cc}.
+ */
+function writeZombieLeaderCli(name: string, mib: number): string {
+	const source = path.join(dir, `${name}.c`);
+	const binary = path.join(dir, name);
+	fs.writeFileSync(
+		source,
+		`#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static size_t bytes;
+static volatile char *held;
+
+static int leader_exited(void) {
+	char stat[512];
+	FILE *file = fopen("/proc/self/stat", "r");
+	if (!file) return 0;
+	size_t length = fread(stat, 1, sizeof stat - 1, file);
+	fclose(file);
+	stat[length] = 0;
+	char *end = strrchr(stat, ')');
+	return end && end[1] == ' ' && end[2] == 'Z';
+}
+
+static void *hold(void *unused) {
+	(void)unused;
+	while (!leader_exited()) usleep(10000);
+	held = malloc(bytes);
+	if (!held) return NULL;
+	for (size_t offset = 0; offset < bytes; offset += 4096) held[offset] = 1;
+	for (;;) pause();
+	return NULL;
+}
+
+int main(int argc, char **argv) {
+	if (argc < 2) return 2;
+	bytes = strtoull(argv[1], NULL, 10) << 20;
+	pthread_t thread;
+	if (pthread_create(&thread, NULL, hold, NULL) != 0) return 2;
+	pthread_exit(NULL);
+}
+`,
+	);
+	const build = Bun.spawnSync([cc ?? "cc", "-O1", "-pthread", "-o", binary, source], { stderr: "pipe" });
+	if (build.exitCode !== 0) throw new Error(`cc failed: ${build.stderr.toString()}`);
+	const command = path.join(dir, `${name}.sh`);
+	fs.writeFileSync(command, `#!/bin/sh\nexec '${binary}' ${mib}\n`);
+	fs.chmodSync(command, 0o755);
+	return command;
+}
+
+describe.skipIf(!linux)("SwiftLintClient bounds", () => {
+	const swiftlint = (command: string, limits: LinterCliLimits) =>
+		new SwiftLintClient(
+			{ command: "swiftlint", fileTypes: [".swift"], rootMarkers: [], resolvedCommand: command },
+			dir,
+			limits,
+		);
+
+	// B2. Planted fault: the client returns [] on `exceeded`.
+	test.each([
+		["time limit", HANG, { timeoutMs: 1_000 }],
+		["output cap", FLOOD, { ...LONG, maxOutputBytes: MiB }],
+		["memory cap", ALLOCATE, { ...LONG, maxRssBytes: 128 * MiB }],
+	] as const)(
+		"a SwiftLint run its %s ends fails instead of reporting the file clean",
+		async (bound, source, limits) => {
+			const command = writeFakeExecutable(dir, "swiftlint-stand-in", source);
+			const outcome = await settleWithin(
+				swiftlint(command, limits).lint(await writeTarget("example.swift")),
+				10_000,
+			);
+
+			expect(outcome).toMatchObject({
+				status: "rejected",
+				reason: expect.objectContaining({ message: `SwiftLint ended at its ${bound}; the file is unverified` }),
+			});
+			expect(markedPids(marked.mark)).toEqual([]);
 		},
-		40_000,
+		30_000,
 	);
 });
 
-describe.skipIf(process.platform === "win32")("SwiftLintClient bounds", () => {
-	test("a SwiftLint run the runner's timeout ends fails instead of reporting the file clean", async () => {
-		const { command } = writeRecordedFake("swiftlint-hang", HANG);
-		const linting = new SwiftLintClient(
-			{ command: "swiftlint", fileTypes: [".swift"], rootMarkers: [], resolvedCommand: command },
-			dir,
-			{ timeoutMs: 1_000 },
-		).lint(await writeTarget("example.swift"));
+type BunSpawnOptions = Bun.SpawnOptions.SpawnOptions<
+	Bun.SpawnOptions.Writable,
+	Bun.SpawnOptions.Readable,
+	Bun.SpawnOptions.Readable
+>;
 
-		const outcome = await settleWithin(linting, 15_000);
+/**
+ * Swap the script of each run's supervisor (the spawn whose environment carries the run's spec) for one that exits 70
+ * at once, as a supervisor whose own script failed does; the linter never starts. `swapped()` counts the swaps.
+ */
+function failSupervisors(): { swapped: () => number; restore: () => void } {
+	const realSpawn = Bun.spawn;
+	let swapped = 0;
+	const spawn = spyOn(Bun, "spawn").mockImplementation(((cmd: string[], options?: BunSpawnOptions) => {
+		if (options?.env?.OMP_BOUNDED_RUN_SPEC === undefined) return realSpawn(cmd, options);
+		swapped++;
+		const script = cmd.indexOf("-e") + 1;
+		return realSpawn(
+			cmd.map((arg, index) => (index === script ? "process.exit(70)" : arg)),
+			options,
+		);
+	}) as typeof Bun.spawn);
+	return { swapped: () => swapped, restore: () => spawn.mockRestore() };
+}
 
-		expect(outcome).toMatchObject({
-			status: "rejected",
-			reason: expect.objectContaining({ message: expect.stringContaining("time limit") }),
-		});
-	}, 40_000);
+describe.skipIf(!linux)("linter runs whose supervisor fails", () => {
+	// B7. Planted fault: a failed supervisor read as a failed CLI run, so the lint reports the file clean.
+	test("a SwiftLint run whose supervisor fails rejects as unverified", async () => {
+		const supervisors = failSupervisors();
+		try {
+			const command = writeFakeExecutable(dir, "linter-never-run", PRINT_REPORT);
+			const linting = new SwiftLintClient(
+				{ command: "swiftlint", fileTypes: [".swift"], rootMarkers: [], resolvedCommand: command },
+				dir,
+				LONG,
+			).lint(await writeTarget("example.swift"));
+			const outcome = await settleWithin(linting, 10_000);
+
+			expect(outcome).toMatchObject({
+				status: "rejected",
+				reason: expect.objectContaining({
+					message: "SwiftLint did not finish (the supervisor's script failed); the file is unverified",
+				}),
+			});
+			// Control: the run started one supervisor, and its script was the one swapped.
+			expect(supervisors.swapped()).toBe(1);
+		} finally {
+			supervisors.restore();
+		}
+	});
+
+	// A failed supervisor has not seen the run's processes end, so a Biome run's owner keeps it as unobservable, and
+	// the scheduler then starts no further Biome scan in this process: hence `runBiome` with an owner of its own here,
+	// not a lint. Planted fault: a failed supervisor read as the run's confirmed end, so the owner lets the run go.
+	test("a Biome run whose supervisor fails rejects, and its owner keeps it as unobservable", async () => {
+		const supervisors = failSupervisors();
+		try {
+			const command = writeFakeExecutable(dir, "linter-never-run", PRINT_REPORT);
+			const owner = new BiomeRunOwner();
+			const running = runBiome(["lint", await writeTarget()], dir, command, undefined, LONG, owner);
+			const outcome = await settleWithin(running, 10_000);
+
+			expect(outcome).toMatchObject({
+				status: "rejected",
+				reason: expect.objectContaining({ message: BIOME_EXIT_UNOBSERVABLE }),
+			});
+			expect(owner.runs.map(run => run.state)).toEqual(["unobservable"]);
+			// Control: the run started one supervisor, and its script was the one swapped.
+			expect(supervisors.swapped()).toBe(1);
+		} finally {
+			supervisors.restore();
+		}
+	});
+});
+
+// The supervisor's environment carries each of the linter's variables as `OMP_BOUNDED_RUN_ENV_<n>=NAME=value`, so a
+// variable whose `NAME=value` is 131,060 bytes fits the linter's own exec (Linux takes at most 131,071 bytes and a NUL
+// per string) but not the supervisor's.
+describe.skipIf(!linux)("linter runs whose supervisor cannot start", () => {
+	const HUGE_ENV = "OMP_BIOME_TEST_HUGE";
+
+	// B8. Planted fault: a supervisor that cannot start read as a failed CLI run, so the lint reports the file clean.
+	test.each(["Biome lint", "SwiftLint"] as const)(
+		"a %s run whose supervisor cannot start rejects as unverified",
+		async linter => {
+			const command = writeFakeExecutable(dir, "linter-never-run", PRINT_REPORT);
+			Bun.env[HUGE_ENV] = "x".repeat(131_060 - HUGE_ENV.length - 1);
+			try {
+				// Control: the linter alone starts with this environment.
+				const direct = Bun.spawn([command, "probe"], { cwd: dir, env: Bun.env, stdout: "pipe", stderr: "ignore" });
+				expect(await direct.exited).toBe(0);
+				const linting =
+					linter === "SwiftLint"
+						? new SwiftLintClient(
+								{ command: "swiftlint", fileTypes: [".swift"], rootMarkers: [], resolvedCommand: command },
+								dir,
+								LONG,
+							).lint(await writeTarget("example.swift"))
+						: client(command, LONG).lint(await writeTarget());
+				const outcome = await settleWithin(linting, 10_000);
+
+				expect(outcome).toMatchObject({
+					status: "rejected",
+					reason: expect.objectContaining({
+						message: expect.stringMatching(
+							new RegExp(
+								`^${linter} did not finish \\(the supervisor could not start: .*(E2BIG|argument list too long).*\\); the file is unverified$`,
+								"i",
+							),
+						),
+					}),
+				});
+			} finally {
+				delete Bun.env[HUGE_ENV];
+			}
+		},
+	);
+
+	// Control of the decision that a missing SwiftLint keeps the result it had before, no diagnostics and no throw,
+	// while a missing Biome reports its diagnostics incomplete, naming the spawn error.
+	// B9. On the Windows path (process.platform reads win32, so runBounded runs the linter itself) the same holds.
+	// Planted fault: the Windows path throws the spawn error, so the lint rejects as if its supervisor could not start.
+	test.each([
+		["Biome lint", "linux"],
+		["SwiftLint", "linux"],
+		["Biome lint", "win32"],
+		["SwiftLint", "win32"],
+	] as const)(
+		"a %s run whose linter cannot be found does not reject as unverified (%s path)",
+		async (linter, platform) => {
+			const command = path.join(dir, "no-such-linter");
+			const target = await writeTarget(linter === "SwiftLint" ? "example.swift" : undefined);
+			const realPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+			Object.defineProperty(process, "platform", { value: platform, configurable: true });
+			try {
+				const linting =
+					linter === "SwiftLint"
+						? new SwiftLintClient(
+								{ command: "swiftlint", fileTypes: [".swift"], rootMarkers: [], resolvedCommand: command },
+								dir,
+								LONG,
+							).lint(target)
+						: client(command, LONG).lint(target);
+				const outcome = await settleWithin(linting, 10_000);
+
+				if (linter === "SwiftLint") expect(outcome).toEqual({ status: "fulfilled", value: [] });
+				else {
+					expect(outcome).toMatchObject({
+						status: "rejected",
+						reason: expect.objectContaining({
+							message: `Biome diagnostics incomplete: command exited with code -1 (${command}: ENOENT)`,
+						}),
+					});
+				}
+			} finally {
+				if (realPlatform) Object.defineProperty(process, "platform", realPlatform);
+			}
+		},
+	);
 });
 
 describe("BiomeClient project marker", () => {
