@@ -1123,6 +1123,543 @@ mod tests {
 		counts
 	}
 
+	/// Why the row's workspace holds a path a snapshot leaves out of `@`.
+	#[derive(Clone, Copy)]
+	enum Skip {
+		/// `x\xfd`, a name that is not UTF-8 (Linux: macOS refuses such a
+		/// name, and Windows names are UTF-16).
+		#[cfg(target_os = "linux")]
+		NotUtf8,
+		/// `big.bin`, a new file one byte over the 1 MiB limit.
+		TooLarge,
+	}
+
+	impl Skip {
+		/// The path as the caller must get it back.
+		const fn shown(self) -> &'static str {
+			match self {
+				#[cfg(target_os = "linux")]
+				Self::NotUtf8 => "x\u{FFFD}",
+				Self::TooLarge => "big.bin",
+			}
+		}
+	}
+
+	/// A jj workspace, made without the jj CLI, whose working copy holds
+	/// `alpha.txt` and, with `skip`, the path it names; after one snapshot,
+	/// which takes `alpha.txt` into `@` and leaves that path out.
+	fn skipping_workspace(skip: Option<Skip>) -> (tempfile::TempDir, crate::Repo) {
+		let temp = tempfile::tempdir().unwrap();
+		init_internal_jj(temp.path());
+		fs::write(temp.path().join("alpha.txt"), "one\n").unwrap();
+		match skip {
+			None => {},
+			#[cfg(target_os = "linux")]
+			Some(Skip::NotUtf8) => {
+				use std::os::unix::ffi::OsStrExt;
+				fs::write(temp.path().join(std::ffi::OsStr::from_bytes(b"x\xfd")), "new\n").unwrap();
+			},
+			Some(Skip::TooLarge) => {
+				fs::write(temp.path().join("big.bin"), vec![b'a'; 1024 * 1024 + 1]).unwrap();
+			},
+		}
+		let repo = crate::detect(temp.path()).unwrap().unwrap();
+		assert_eq!(repo.kind(), crate::VcsKind::Jj);
+		let patch = repo.uncommitted_diff(&[]).unwrap();
+		assert!(
+			patch.contains("diff --git a/alpha.txt b/alpha.txt"),
+			"the snapshot took no change: {patch}"
+		);
+		(temp, repo)
+	}
+
+	/// Status shows the left-out path as untracked, as `git status` shows an
+	/// untracked file, after the change the snapshot took. The control: the
+	/// same workspace without that path.
+	fn status_shows_the_skipped_path(skip: Skip) {
+		let (_c, control) = skipping_workspace(None);
+		assert_eq!(
+			control.status_porcelain(&StatusOptions::default()).unwrap(),
+			"A  alpha.txt\n",
+			"control"
+		);
+		let (_t, repo) = skipping_workspace(Some(skip));
+		assert_eq!(
+			repo.status_porcelain(&StatusOptions::default()).unwrap(),
+			format!("A  alpha.txt\n?? {}\n", skip.shown())
+		);
+	}
+
+	/// The status counts take the left-out path as untracked, beside the
+	/// file the snapshot added.
+	fn status_summary_counts_the_skipped_path(skip: Skip) {
+		let (_c, control) = skipping_workspace(None);
+		assert_eq!(
+			control.status_summary().unwrap(),
+			StatusSummary { untracked: 1, ..StatusSummary::default() },
+			"control"
+		);
+		let (_t, repo) = skipping_workspace(Some(skip));
+		assert_eq!(repo.status_summary().unwrap(), StatusSummary {
+			untracked: 2,
+			..StatusSummary::default()
+		});
+	}
+
+	/// The untracked list is the left-out path: jj snapshots every other
+	/// path into `@`.
+	fn untracked_list_is_the_skipped_path(skip: Skip) {
+		let (_c, control) = skipping_workspace(None);
+		assert_eq!(control.ls_files(true, true).unwrap(), Vec::<String>::new(), "control");
+		let (_t, repo) = skipping_workspace(Some(skip));
+		assert_eq!(repo.ls_files(true, true).unwrap(), vec![skip.shown().to_owned()]);
+	}
+
+	/// The workspace at `root`, loaded as the readers load it, with a runtime
+	/// to drive jj-lib on.
+	fn load_workspace(root: &Path) -> (Workspace, tokio::runtime::Runtime) {
+		let settings = user_settings().unwrap();
+		let workspace = DefaultWorkspaceLoaderFactory
+			.create(root)
+			.and_then(|loader| {
+				loader.load(&settings, &default_backend_factories(), &default_working_copy_factories())
+			})
+			.unwrap();
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.unwrap();
+		(workspace, runtime)
+	}
+
+	/// The id of `@` as recorded at the operation head.
+	fn recorded_wc_commit(root: &Path) -> CommitId {
+		let (workspace, runtime) = load_workspace(root);
+		runtime.block_on(async {
+			let repo = workspace.repo_loader().load_at_head(None).await.unwrap();
+			repo
+				.view()
+				.get_wc_commit_id(workspace.workspace_name())
+				.unwrap()
+				.clone()
+		})
+	}
+
+	/// Give `@` the tree of `earlier` in an operation the working copy is not
+	/// updated to, as `jj restore --into` run from another workspace does:
+	/// the working copy is then stale.
+	fn make_working_copy_stale(root: &Path, earlier: &CommitId) {
+		let (workspace, runtime) = load_workspace(root);
+		runtime.block_on(async {
+			let repo = workspace.repo_loader().load_at_head(None).await.unwrap();
+			let name = workspace.workspace_name().to_owned();
+			let wc_id = repo.view().get_wc_commit_id(&name).unwrap().clone();
+			let wc = repo.store().get_commit_async(&wc_id).await.unwrap();
+			let tree = repo.store().get_commit_async(earlier).await.unwrap().tree();
+			let mut transaction = repo.start_transaction();
+			let rewritten = transaction
+				.repo_mut()
+				.rewrite_commit(&wc)
+				.set_tree(tree)
+				.write()
+				.await
+				.unwrap();
+			transaction
+				.repo_mut()
+				.set_wc_commit(name, rewritten.id().clone())
+				.unwrap();
+			transaction.repo_mut().rebase_descendants().await.unwrap();
+			transaction
+				.commit("make the working copy stale")
+				.await
+				.unwrap();
+		});
+	}
+
+	/// A stale working copy (`@` changed by an operation the working copy
+	/// was not updated to) cannot be snapshotted. Status, the status counts
+	/// and the untracked list still read the recorded `@`. The control: a
+	/// diff, which takes a snapshot, refuses the stale working copy.
+	#[test]
+	fn status_reads_a_stale_working_copy_from_the_recorded_commit() {
+		let (temp, repo) = skipping_workspace(Some(Skip::TooLarge));
+		let earlier = recorded_wc_commit(temp.path());
+		fs::write(temp.path().join("beta.txt"), "two\n").unwrap();
+		repo.uncommitted_diff(&[]).unwrap();
+		make_working_copy_stale(temp.path(), &earlier);
+		let refused = repo
+			.uncommitted_diff(&[])
+			.map(|_| ())
+			.unwrap_err()
+			.to_string();
+		assert!(refused.contains("stale"), "control: the working copy is not stale: {refused}");
+		assert_eq!(repo.status_porcelain(&StatusOptions::default()).unwrap(), "A  alpha.txt\n");
+		assert_eq!(repo.status_summary().unwrap(), StatusSummary {
+			untracked: 1,
+			..StatusSummary::default()
+		});
+		assert_eq!(repo.ls_files(true, true).unwrap(), Vec::<String>::new());
+	}
+
+	/// Record a snapshot of the working copy at `root` in `@` as jj's own
+	/// snapshot does with `max_new_file_size` and `auto_track` (what the jj CLI
+	/// reads from `snapshot.max-new-file-size` and `snapshot.auto-track`),
+	/// without the jj CLI, which a test host may lack.
+	fn record_like_jj(
+		root: &Path,
+		max_new_file_size: u64,
+		auto_track: &dyn jj_lib::matchers::Matcher,
+	) {
+		let (mut workspace, runtime) = load_workspace(root);
+		runtime.block_on(async {
+			let repo = workspace.repo_loader().load_at_head(None).await.unwrap();
+			let name = workspace.workspace_name().to_owned();
+			let wc_id = repo.view().get_wc_commit_id(&name).unwrap().clone();
+			let wc = repo.store().get_commit_async(&wc_id).await.unwrap();
+			let mut locked = workspace.start_working_copy_mutation().await.unwrap();
+			let nothing = NothingMatcher;
+			let options = SnapshotOptions {
+				base_ignores: GitIgnoreFile::empty(),
+				progress: None,
+				start_tracking_matcher: auto_track,
+				force_tracking_matcher: &nothing,
+				max_new_file_size,
+			};
+			let (tree, _) = locked.locked_wc().snapshot(&options).await.unwrap();
+			let mut transaction = repo.start_transaction();
+			let rewritten = transaction
+				.repo_mut()
+				.rewrite_commit(&wc)
+				.set_tree(tree)
+				.write()
+				.await
+				.unwrap();
+			transaction
+				.repo_mut()
+				.set_wc_commit(name, rewritten.id().clone())
+				.unwrap();
+			transaction.repo_mut().rebase_descendants().await.unwrap();
+			let repo = transaction.commit("snapshot working copy").await.unwrap();
+			locked.finish(repo.op_id().clone()).await.unwrap();
+		});
+	}
+
+	/// The environment variable that names what a settings row's inner test
+	/// checks; the inner test does nothing without it.
+	const SETTING_ROW: &str = "OMP_VCS_JJ_SETTING_ROW";
+
+	/// Run the ignored test `name` in a new process of this test binary, with
+	/// `JJ_CONFIG` naming a file that holds `config` and [`SETTING_ROW`] set to
+	/// `row`: the setting reaches the readers without a change to this
+	/// process's environment, which other tests read at the same time. The
+	/// control: the inner test ran, once, and printed its mark.
+	fn run_with_jj_config(name: &str, config: &str, row: &str) {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("config.toml");
+		fs::write(&path, config).unwrap();
+		let output = Command::new(std::env::current_exe().unwrap())
+			.args([name, "--exact", "--ignored", "--nocapture", "--test-threads=1"])
+			.env("JJ_CONFIG", &path)
+			.env(SETTING_ROW, row)
+			.output()
+			.unwrap();
+		let stdout = String::from_utf8_lossy(&output.stdout);
+		let stderr = String::from_utf8_lossy(&output.stderr);
+		assert!(output.status.success(), "{name} failed:\n{stdout}\n{stderr}");
+		assert!(
+			stdout.contains("1 passed") && stdout.contains(&format!("setting row ran: {row}")),
+			"control: {name} did not run:\n{stdout}\n{stderr}"
+		);
+	}
+
+	/// A jj snapshot under `snapshot.max-new-file-size = "1KiB"` leaves a new
+	/// 4 KiB file out of `@`. Status names it, as it names a file over the
+	/// default 1 MiB. The control: the recorded `@` holds `alpha.txt` and not
+	/// that file.
+	#[test]
+	fn status_names_a_new_file_over_the_size_setting() {
+		run_with_jj_config(
+			"jj::ops::tests::size_setting_row",
+			"[snapshot]\nmax-new-file-size = \"1KiB\"\n",
+			"size",
+		);
+	}
+
+	#[test]
+	#[ignore = "run by status_names_a_new_file_over_the_size_setting, with JJ_CONFIG set"]
+	fn size_setting_row() {
+		let Some(row) = std::env::var_os(SETTING_ROW) else {
+			return;
+		};
+		let temp = tempfile::tempdir().unwrap();
+		init_internal_jj(temp.path());
+		fs::write(temp.path().join("alpha.txt"), "one\n").unwrap();
+		fs::write(temp.path().join("mid.bin"), vec![b'a'; 4096]).unwrap();
+		record_like_jj(temp.path(), 1024, &jj_lib::matchers::EverythingMatcher);
+		let workspace = JjWorkspace::require(temp.path()).unwrap();
+		assert_eq!(workspace.ls_files(false).unwrap(), vec!["alpha.txt"], "control: the recorded @");
+		assert_eq!(
+			workspace
+				.status_porcelain(&StatusOptions::default())
+				.unwrap(),
+			"A  alpha.txt\n?? mid.bin\n"
+		);
+		println!("setting row ran: {}", row.to_string_lossy());
+	}
+
+	/// A jj snapshot under `snapshot.auto-track = "none()"` takes no new file
+	/// into `@`. Status names the new file as untracked, as `jj status` does.
+	/// The control: the recorded `@` holds nothing.
+	#[test]
+	fn status_names_a_new_file_auto_track_leaves_out() {
+		run_with_jj_config(
+			"jj::ops::tests::auto_track_setting_row",
+			"[snapshot]\nauto-track = \"none()\"\n",
+			"auto-track",
+		);
+	}
+
+	#[test]
+	#[ignore = "run by status_names_a_new_file_auto_track_leaves_out, with JJ_CONFIG set"]
+	fn auto_track_setting_row() {
+		let Some(row) = std::env::var_os(SETTING_ROW) else {
+			return;
+		};
+		let temp = tempfile::tempdir().unwrap();
+		init_internal_jj(temp.path());
+		fs::write(temp.path().join("alpha.txt"), "one\n").unwrap();
+		record_like_jj(temp.path(), 1024 * 1024, &NothingMatcher);
+		let workspace = JjWorkspace::require(temp.path()).unwrap();
+		assert_eq!(
+			workspace.ls_files(false).unwrap(),
+			Vec::<String>::new(),
+			"control: the recorded @"
+		);
+		assert_eq!(
+			workspace
+				.status_porcelain(&StatusOptions::default())
+				.unwrap(),
+			"?? alpha.txt\n"
+		);
+		println!("setting row ran: {}", row.to_string_lossy());
+	}
+
+	/// A value jj cannot read in either setting is refused, as the jj CLI
+	/// refuses it, with an error that names the setting: a default in its
+	/// place would leave a path out of the status again. The control: the
+	/// same workspace reads with a valid value.
+	#[test]
+	fn status_refuses_a_malformed_snapshot_setting() {
+		run_with_jj_config(
+			"jj::ops::tests::malformed_setting_row",
+			"[snapshot]\nmax-new-file-size = \"lots\"\n",
+			"snapshot.max-new-file-size",
+		);
+		run_with_jj_config(
+			"jj::ops::tests::malformed_setting_row",
+			"[snapshot]\nauto-track = \"all(\"\n",
+			"snapshot.auto-track",
+		);
+		run_with_jj_config(
+			"jj::ops::tests::malformed_setting_row",
+			"fileset-aliases = 3\n",
+			"fileset-aliases",
+		);
+	}
+
+	#[test]
+	#[ignore = "run by status_refuses_a_malformed_snapshot_setting, with JJ_CONFIG set"]
+	fn malformed_setting_row() {
+		let Some(row) = std::env::var_os(SETTING_ROW) else {
+			return;
+		};
+		let setting = row.to_string_lossy().into_owned();
+		let temp = tempfile::tempdir().unwrap();
+		init_internal_jj(temp.path());
+		fs::write(temp.path().join("alpha.txt"), "one\n").unwrap();
+		record_like_jj(temp.path(), 1024 * 1024, &jj_lib::matchers::EverythingMatcher);
+		let workspace = JjWorkspace::require(temp.path()).unwrap();
+		assert_eq!(
+			workspace.ls_files(false).unwrap(),
+			vec!["alpha.txt"],
+			"control: the workspace reads"
+		);
+		let refused = workspace
+			.status_porcelain(&StatusOptions::default())
+			.map_err(|err| err.to_string());
+		assert!(
+			refused.as_ref().is_err_and(|err| err.contains(&setting)),
+			"a status read under a malformed {setting} gave {refused:?}"
+		);
+		println!("setting row ran: {setting}");
+	}
+
+	/// Under `snapshot.max-new-file-size = 0`, which the jj CLI reads as no
+	/// limit, a diff read takes every new file into `@`, one over the default
+	/// 1 MiB too, as `jj diff` does. The control: `@` held nothing before the
+	/// read.
+	#[test]
+	fn a_diff_read_under_a_size_setting_of_zero_records_every_new_file() {
+		run_with_jj_config(
+			"jj::ops::tests::zero_size_setting_row",
+			"[snapshot]\nmax-new-file-size = 0\n",
+			"zero size",
+		);
+	}
+
+	#[test]
+	#[ignore = "run by a_diff_read_under_a_size_setting_of_zero_records_every_new_file, with \
+	            JJ_CONFIG set"]
+	fn zero_size_setting_row() {
+		let Some(row) = std::env::var_os(SETTING_ROW) else {
+			return;
+		};
+		let temp = tempfile::tempdir().unwrap();
+		init_internal_jj(temp.path());
+		fs::write(temp.path().join("alpha.txt"), "one\n").unwrap();
+		fs::write(temp.path().join("big.bin"), vec![b'a'; 1024 * 1024 + 1]).unwrap();
+		let workspace = JjWorkspace::require(temp.path()).unwrap();
+		assert_eq!(
+			workspace.ls_files(false).unwrap(),
+			Vec::<String>::new(),
+			"control: @ before the read"
+		);
+		let _ = workspace.diff_text(&[], true).unwrap();
+		assert_eq!(workspace.ls_files(false).unwrap(), vec!["alpha.txt", "big.bin"]);
+		println!("setting row ran: {}", row.to_string_lossy());
+	}
+
+	/// An auto-track that names an alias from the user's `fileset-aliases` is
+	/// read with that alias, as the jj CLI reads it: a new file the alias
+	/// leaves out of `@` is named as untracked. The control: the recorded `@`
+	/// holds the file the alias takes.
+	#[test]
+	fn status_reads_an_auto_track_that_uses_a_fileset_alias() {
+		run_with_jj_config(
+			"jj::ops::tests::alias_setting_row",
+			"[fileset-aliases]\n\"mine()\" = \"alpha.txt\"\n\n[snapshot]\nauto-track = \"mine()\"\n",
+			"alias",
+		);
+	}
+
+	#[test]
+	#[ignore = "run by status_reads_an_auto_track_that_uses_a_fileset_alias, with JJ_CONFIG set"]
+	fn alias_setting_row() {
+		let Some(row) = std::env::var_os(SETTING_ROW) else {
+			return;
+		};
+		let temp = tempfile::tempdir().unwrap();
+		init_internal_jj(temp.path());
+		fs::write(temp.path().join("alpha.txt"), "one\n").unwrap();
+		fs::write(temp.path().join("data.bin"), "two\n").unwrap();
+		let mine = [jj_lib::repo_path::RepoPath::from_internal_string("alpha.txt").unwrap()];
+		record_like_jj(temp.path(), 1024 * 1024, &jj_lib::matchers::FilesMatcher::new(mine));
+		let workspace = JjWorkspace::require(temp.path()).unwrap();
+		assert_eq!(workspace.ls_files(false).unwrap(), vec!["alpha.txt"], "control: the recorded @");
+		assert_eq!(
+			workspace
+				.status_porcelain(&StatusOptions::default())
+				.unwrap(),
+			"A  alpha.txt\n?? data.bin\n"
+		);
+		println!("setting row ran: {}", row.to_string_lossy());
+	}
+
+	/// Status, the status counts and the untracked list read the working copy
+	/// without writing to the repository: `@` and the operation log stay as
+	/// they were, so a read rewrites no commit and tracks no file. The
+	/// control: a diff, which takes a snapshot, writes an operation for the
+	/// same change.
+	#[test]
+	fn status_reads_leave_the_operation_log_as_it_was() {
+		let (temp, repo) = skipping_workspace(Some(Skip::TooLarge));
+		fs::write(temp.path().join("beta.txt"), "two\n").unwrap();
+		let heads = || {
+			fs::read_dir(temp.path().join(".jj/repo/op_heads/heads"))
+				.unwrap()
+				.map(|entry| entry.unwrap().file_name())
+				.collect::<BTreeSet<_>>()
+		};
+		let before = heads();
+		repo.status_porcelain(&StatusOptions::default()).unwrap();
+		repo.status_summary().unwrap();
+		repo.ls_files(true, true).unwrap();
+		assert_eq!(heads(), before, "a status read wrote an operation");
+		repo.uncommitted_diff(&[]).unwrap();
+		assert_ne!(heads(), before, "control: a diff's snapshot wrote no operation");
+	}
+
+	/// One row per call for a name that is not UTF-8.
+	#[cfg(target_os = "linux")]
+	mod not_utf8 {
+		use super::Skip;
+
+		#[test]
+		fn status() {
+			super::status_shows_the_skipped_path(Skip::NotUtf8);
+		}
+
+		#[test]
+		fn status_summary() {
+			super::status_summary_counts_the_skipped_path(Skip::NotUtf8);
+		}
+
+		#[test]
+		fn ls_files_others() {
+			super::untracked_list_is_the_skipped_path(Skip::NotUtf8);
+		}
+
+		/// A status scoped to a path inside a directory the snapshot left out
+		/// shows that directory, as a status scoped to a path inside an
+		/// untracked directory does in git. The control: a status scoped to
+		/// alpha.txt shows alpha.txt alone.
+		#[test]
+		fn status_scoped_inside_a_skipped_directory() {
+			use std::os::unix::ffi::OsStrExt;
+
+			use crate::StatusOptions;
+			let (temp, repo) = super::skipping_workspace(None);
+			let dir = temp.path().join(std::ffi::OsStr::from_bytes(b"x\xfd"));
+			std::fs::create_dir(&dir).unwrap();
+			std::fs::write(dir.join("child.txt"), "new\n").unwrap();
+			let scoped = |path: &str| StatusOptions {
+				pathspecs: vec![path.to_owned()],
+				..StatusOptions::default()
+			};
+			assert_eq!(
+				repo.status_porcelain(&scoped("alpha.txt")).unwrap(),
+				"A  alpha.txt\n",
+				"control"
+			);
+			assert_eq!(
+				repo
+					.status_porcelain(&scoped("x\u{FFFD}/child.txt"))
+					.unwrap(),
+				"?? x\u{FFFD}/\n"
+			);
+		}
+	}
+
+	/// One row per call for a new file over the size limit.
+	mod too_large {
+		use super::Skip;
+
+		#[test]
+		fn status() {
+			super::status_shows_the_skipped_path(Skip::TooLarge);
+		}
+
+		#[test]
+		fn status_summary() {
+			super::status_summary_counts_the_skipped_path(Skip::TooLarge);
+		}
+
+		#[test]
+		fn ls_files_others() {
+			super::untracked_list_is_the_skipped_path(Skip::TooLarge);
+		}
+	}
+
 	#[test]
 	fn portable_jj_reads_work_without_the_jj_cli() {
 		let temp = tempfile::tempdir().unwrap();

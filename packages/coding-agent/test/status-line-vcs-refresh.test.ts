@@ -62,6 +62,19 @@ describe("status line VCS refresh", () => {
 		expect(text).toContain("+2");
 	});
 
+	it("marks the working-tree counts unread, not clean, when the status read fails", async () => {
+		// A jj status read refuses a snapshot setting jj cannot read; the footer must not show a clean tree.
+		const statusSummary = vi
+			.fn<() => Promise<GitStatus | null>>()
+			.mockRejectedValue(new Error("jj snapshot: snapshot.max-new-file-size cannot be read"));
+		const { line } = gitLine("/repo/unread", "unread-branch", statusSummary);
+		const text = await paint(line);
+		// Control: the read ran and the branch shows.
+		expect(statusSummary).toHaveBeenCalledTimes(1);
+		expect(text).toContain("unread-branch");
+		expect(text).toContain("status?");
+	});
+
 	it("reads nothing while the terminal shows the checkout itself", async () => {
 		const statusSummary = statuses({ staged: 1, unstaged: 0, untracked: 0 });
 		const { line } = gitLine("/repo/homed", "homed-branch", statusSummary);
