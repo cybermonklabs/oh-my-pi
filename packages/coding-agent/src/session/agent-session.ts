@@ -8722,7 +8722,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			.catch(() => {})
 			.finally(() => {
 				this.#postPromptTasks.delete(task);
-				this.#noteTurnState();
 				if (this.#postPromptTasks.size === 0) {
 					this.#resolvePostPromptTasks();
 					// A skipped or failed continuation never starts its loop: the run may be over.
