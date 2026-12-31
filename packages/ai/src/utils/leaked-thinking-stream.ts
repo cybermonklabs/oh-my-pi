@@ -37,7 +37,6 @@
 import type { InbandScanEvent } from "../dialect/types";
 import { isAnthropicServerToolHistoryBlock } from "../providers/anthropic-wire";
 import type {
-	AnthropicServerToolContent,
 	AssistantMessage,
 	ImageContent,
 	StopReason,
@@ -439,7 +438,7 @@ class LeakedThinkingProjector {
 		for (const call of this.#scanner.refused(madeCall)) {
 			this.#emitHealedToolCall(call.name, call.arguments, this.#healedSource);
 		}
-		return this.#mergeServerToolHistory(message);
+		return this.#mergeEventlessBlocks(message);
 	}
 
 	#apply(events: readonly InbandScanEvent[], signature: string | undefined, srcIndex: number): void {
@@ -546,7 +545,12 @@ class LeakedThinkingProjector {
 		if (block) this.#sourceAnchors.set(block, srcIndex);
 	}
 
-	#mergeServerToolHistory(message: AssistantMessage): AssistantMessage["content"] {
+	/**
+	 * Puts back the blocks a provider streams no event for, each at its source position: a server-side
+	 * `fallback` mark, `redactedThinking`, and complete server-tool call and result pairs. Anthropic
+	 * refuses a request whose latest assistant turn lost one.
+	 */
+	#mergeEventlessBlocks(message: AssistantMessage): AssistantMessage["content"] {
 		const pendingCalls = new Map<string, number>();
 		const pairedIndexes = new Set<number>();
 		for (let srcIndex = 0; srcIndex < message.content.length; srcIndex++) {
@@ -568,18 +572,20 @@ class LeakedThinkingProjector {
 			sourceIndex: this.#sourceAnchors.get(block) ?? message.content.length + order,
 			order,
 		}));
-		for (const srcIndex of pairedIndexes) {
+		for (let srcIndex = 0; srcIndex < message.content.length; srcIndex++) {
 			const content = message.content[srcIndex];
-			if (content?.type !== "anthropicServerTool") continue;
-			const cloned: AnthropicServerToolContent = {
-				type: "anthropicServerTool",
-				block: structuredClone(content.block),
-			};
-			anchored.push({ block: cloned, sourceIndex: srcIndex, order: srcIndex });
+			if (
+				content?.type === "fallback" ||
+				content?.type === "redactedThinking" ||
+				(content?.type === "anthropicServerTool" && pairedIndexes.has(srcIndex))
+			) {
+				anchored.push({ block: structuredClone(content), sourceIndex: srcIndex, order: srcIndex });
+			}
 		}
 		anchored.sort((left, right) => left.sourceIndex - right.sourceIndex || left.order - right.order);
 		return anchored.map(({ block }) => block);
 	}
+
 	#closeText(): void {
 		if (!this.#text) return;
 		const block = this.#partial.content[this.#text.index] as TextContent;

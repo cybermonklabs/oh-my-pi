@@ -32,6 +32,7 @@
 - A request that OpenAI refuses with `cyber_policy` is sent once. It judges the content, so it is classified as blocked content instead of an account policy: no other login, transport or provider retry sends it again, and the auth gateway reports it as HTTP 400. New: `AIError.isCyberPolicyRefusal`, and `RefusalWalk` (`@oh-my-pi/pi-ai/refusal-walk`) for a caller that tries several models.
 - A tool result whose call is gone is left out of the request when its tool never ran. Before, each one went out as a `<stale-tool-result>` note that said only that. The output of a tool that ran keeps its note.
 - Added `AssistantMessage.continued`, set on a stored failed turn that an automatic retry kept and continued from.
+- A Claude reply that comes through a gateway, Bedrock or Vertex keeps its redacted reasoning and the mark of a server-side fallback. Before, the stored turn lost them, and Anthropic refused the next request because its latest assistant message had changed.
 
 ## [19.9.0] - 2026-12-29
 
