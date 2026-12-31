@@ -1913,7 +1913,6 @@ fn store_param_as(ex: &mut Expander<'_, '_>, pm: &Param, trace: bool, store: Sto
 		&& state::lookup_declared(&ex.k.root, ex.cx.store, ex.vp, &pm.name)?
 			.is_none_or(|v| v.attrs.contains(Attrs::INVISIBLE))
 	{
-		specials::mark_array_unset(ex, t, false)?;
 	}
 	let level = level_for(pm);
 	state::store_var(
