@@ -209,6 +209,7 @@ export const heldFileKind = (...args) => callWasmExport("heldFileKind", args);
 export const highlightCode = (...args) => callWasmExport("highlightCode", args);
 export const installSqliteLockShim = (...args) => callWasmExport("installSqliteLockShim", args);
 export const ipcEndpoint = (...args) => callWasmExport("ipcEndpoint", args);
+export const ipcRemoveBindLock = (...args) => callWasmExport("ipcRemoveBindLock", args);
 export const isCredentialFileName = (...args) => callWasmExport("isCredentialFileName", args);
 export const isoBackend = (...args) => callWasmExport("isoBackend", args);
 export const isoDiff = (...args) => callWasmExport("isoDiff", args);

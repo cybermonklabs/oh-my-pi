@@ -128,6 +128,7 @@ export const heldFileKind = nativeBindings.heldFileKind ?? missingNativeExport("
 export const highlightCode = nativeBindings.highlightCode ?? missingNativeExport("highlightCode");
 export const installSqliteLockShim = nativeBindings.installSqliteLockShim ?? missingNativeExport("installSqliteLockShim");
 export const ipcEndpoint = nativeBindings.ipcEndpoint ?? missingNativeExport("ipcEndpoint");
+export const ipcRemoveBindLock = nativeBindings.ipcRemoveBindLock ?? missingNativeExport("ipcRemoveBindLock");
 export const isCredentialFileName = nativeBindings.isCredentialFileName ?? missingNativeExport("isCredentialFileName");
 export const isoBackend = nativeBindings.isoBackend ?? missingNativeExport("isoBackend");
 export const isoDiff = nativeBindings.isoDiff ?? missingNativeExport("isoDiff");

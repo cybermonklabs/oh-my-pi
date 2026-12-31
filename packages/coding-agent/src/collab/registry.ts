@@ -27,7 +27,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { IpcConnection, IpcServer, ipcEndpoint } from "@oh-my-pi/pi-natives";
+import { IpcConnection, IpcServer, ipcEndpoint, ipcRemoveBindLock } from "@oh-my-pi/pi-natives";
 import { getBaseConfigRoot, isEnoent, isFsError } from "@oh-my-pi/pi-utils";
 
 /** Discovery metadata / IPC protocol version. Mixed omp versions fail safely. */
@@ -376,12 +376,13 @@ async function ensurePrivateDir(dir: string): Promise<void> {
 }
 
 /**
- * Unix files an endpoint leaves on disk: the socket and the native listener's
- * `<socket>.bind.lock`. Endpoint names are unique per publication, so no other
- * binder can contend for that lock and unlinking it is race-free.
+ * Unix files an endpoint leaves on disk: the socket. The native listener removes
+ * its `<socket>.bind.lock` itself once its bind settles; a lock file that an
+ * older build's listener left is removed only when the entry is pruned, by
+ * {@link ipcRemoveBindLock}.
  */
 function endpointFiles(endpoint: string): string[] {
-	return process.platform === "win32" ? [] : [endpoint, `${endpoint}.bind.lock`];
+	return process.platform === "win32" ? [] : [endpoint];
 }
 
 /** Best-effort synchronous unlink; a survivor is pruned by the next list. */
@@ -482,7 +483,7 @@ export async function publishCollabHost(
 			// Sever any lingering clients so no request is answered after withdrawal.
 			for (const connection of liveConnections) connection.destroy();
 			removeFilesSync([metaPath]);
-			// Stops accepting and unlinks the socket file; the bind lock is ours to remove.
+			// Stops accepting and unlinks the socket file; the listener removed its bind lock when its bind settled.
 			await server.close();
 			removeFilesSync(endpointFiles(endpoint));
 		},
@@ -569,21 +570,36 @@ function pidAlive(pid: number): boolean {
  * a room that rotated meanwhile lives under different names and is untouched.
  */
 async function pruneEntry(dir: string, name: string, meta: DiscoveryMetadata | null): Promise<void> {
-	try {
-		await fs.promises.rm(path.join(dir, name), { force: true });
-		// Only unlink sockets this registry could have created: beside the
-		// metadata, or at the exact relocated endpoint this entry's publication
-		// derives (under the shared `/tmp/omp-<euid>/`, never another socket there).
-		const ownsEndpoint =
-			meta !== null &&
-			process.platform !== "win32" &&
-			(meta.endpoint.startsWith(dir + path.sep) || meta.endpoint === ipcEndpoint(dir, path.basename(name, ".json")));
-		if (ownsEndpoint) {
-			for (const file of endpointFiles(meta.endpoint)) await fs.promises.rm(file, { force: true });
+	// Only unlink sockets this registry could have created: beside the
+	// metadata, or at the exact relocated endpoint this entry's publication
+	// derives (under the shared `/tmp/omp-<euid>/`, never another socket there).
+	const ownsEndpoint =
+		meta !== null &&
+		process.platform !== "win32" &&
+		(meta.endpoint.startsWith(dir + path.sep) || meta.endpoint === ipcEndpoint(dir, path.basename(name, ".json")));
+	if (ownsEndpoint) {
+		// First the `<socket>.bind.lock` a listener of an older build kept after its bind, which nothing else
+		// removes: endpoint names are not reused. The native code checks the socket's directory as a bind does (it
+		// refuses a relocation directory that is a symbolic link or another user's), then removes the file with the
+		// steps a bind takes (lock it, check that the path still names it, unlink it while it holds the lock). It
+		// never waits for the lock, so one entry cannot stall the listing.
+		let endpointChecked = true;
+		try {
+			await ipcRemoveBindLock(meta.endpoint);
+		} catch (err) {
+			// A live process holds the lock (a bind of this endpoint in progress), or the lock file came to be another
+			// file while the removal held it. Leave the whole entry; a later listing tries again.
+			if (isFsError(err) && err.code === "EBUSY") return;
+			// The directory failed the check, or the lock file is a symbolic link or stays: touch nothing there.
+			// The metadata is this registry's own and still goes.
+			endpointChecked = false;
 		}
-	} catch {
-		// Best-effort cleanup only (a missing file means someone else already pruned it).
+		if (endpointChecked) {
+			for (const file of endpointFiles(meta.endpoint)) await fs.promises.rm(file, { force: true }).catch(() => {});
+		}
 	}
+	// Best-effort cleanup only (a missing file means someone else already pruned it).
+	await fs.promises.rm(path.join(dir, name), { force: true }).catch(() => {});
 }
 
 interface LiveEntry {
