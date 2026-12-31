@@ -198,6 +198,29 @@ impl GitRepo {
 	}
 }
 
+/// The git binary in git's own exec directory (`git --exec-path`), for a
+/// test that compares a commit message with what `git commit` writes. The
+/// `git` found on `PATH` can be a wrapper that changes that message, for
+/// example one that adds a trailer to every commit it makes. Where the exec
+/// directory holds no git binary, this is `git` from `PATH`.
+#[cfg(test)]
+pub(crate) fn real_git() -> &'static Path {
+	static GIT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+	GIT.get_or_init(|| {
+		std::process::Command::new("git")
+			.arg("--exec-path")
+			.output()
+			.ok()
+			.filter(|out| out.status.success())
+			.and_then(|out| String::from_utf8(out.stdout).ok())
+			.map(|dir| {
+				PathBuf::from(dir.trim_end()).join(format!("git{}", std::env::consts::EXE_SUFFIX))
+			})
+			.filter(|git| git.is_file())
+			.unwrap_or_else(|| PathBuf::from("git"))
+	})
+}
+
 /// Pin the worktree index mtime to reproduce same-tick snapshot races in tests.
 #[cfg(test)]
 pub(crate) fn pin_index_mtime(repo: &GitRepo) {
