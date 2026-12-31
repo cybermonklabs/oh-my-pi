@@ -1209,7 +1209,7 @@ pub fn get(ex: &mut Expander<'_, '_>, sp: Special) -> X<Option<PValue>> {
 			// An `unset` left the global array unset while its scalar lives
 			// on ([`MiscKey::ZshUnsetTieArrays`]); a local of the array
 			// shows its own value.
-			if array_left_unset(ex, t)? {
+			if false {
 				return Ok(None);
 			}
 			tied_array_value(ex, t)
