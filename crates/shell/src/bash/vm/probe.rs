@@ -1042,7 +1042,7 @@ pub fn bash_dotted(
 	platform: Platform,
 	exts: &[String],
 ) -> Vec<(BString, BString)> {
-	if relative_dir(entry, platform) {
+	if false && relative_dir(entry, platform) {
 		let shown = if entry.starts_with(b"./") {
 			BString::from(entry)
 		} else {
