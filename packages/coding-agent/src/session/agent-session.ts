@@ -5040,6 +5040,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			obfuscateTextForProvider: text => this.#obfuscateTextForProvider(text),
 			obfuscatePreparationForProvider: preparation => this.#obfuscatePreparationForProvider(preparation),
 			getPromptCacheKeyForModel: model => this.getPromptCacheKeyForModel(model),
+			retainsAppendOnlyPrefix: () => this.#retainsAppendOnlyPrefix(),
 			forkCacheAffinitySessionId: model => this.forkCacheAffinitySessionId(model),
 			conversationTextVerbosity: model => this.conversationTextVerbosity(model),
 			conversationReasoningPolicy: model => this.conversationReasoningPolicy(model),
@@ -9992,6 +9993,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		this.#persistedHeadMemo = { branch: new WeakRef(branch), length: branch.length, key, head };
 		return head;
+	}
+
+	/**
+	 * Whether this branch keeps a prefix that a model reading its input append-only ({@link isAppendOnlyModel})
+	 * already sent. Such a prefix holds every stored tool result as it went out, so blanking one would change
+	 * input the model has seen. True while such a model is live, and after a switch away from it while one of
+	 * its replies or committed heads is on the branch since the latest compaction or reset.
+	 */
+	#retainsAppendOnlyPrefix(): boolean {
+		if (isAppendOnlyModel(this.model)) return true;
+		const branch = this.sessionManager.getBranchView();
+		for (let index = branch.length - 1; index >= 0; index--) {
+			const entry = branch[index]!;
+			if (entry.type === "reset_boundary" || entry.type === "compaction") break;
+			let provider: string | undefined;
+			let modelId: string | undefined;
+			if (entry.type === "message" && entry.message.role === "assistant") {
+				({ provider, model: modelId } = entry.message);
+			} else if (entry.type === "custom" && entry.customType === COMMITTED_HEAD_CUSTOM_TYPE) {
+				[provider, modelId] = persistedHeadOf(entry.data)?.modelKey.split("\u0000") ?? [];
+			}
+			if (provider && modelId && isAppendOnlyModel(this.#modelRegistry.find(provider, modelId))) return true;
+		}
+		return false;
 	}
 
 	/** A fold drops an inherited cache key when it changed bytes, and is persisted ahead of the next model call. */
