@@ -50,7 +50,12 @@ import {
 	REWIND_REPORT_MESSAGE_TYPE,
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 } from "./messages";
-import { type ColdLiveVoiceScope, coldLiveVoiceScopeMark, coldRolloverRequestMark } from "./cold-message";
+import {
+	type ColdLiveVoiceScope,
+	coldLiveVoiceScopeMark,
+	coldRolloverRequestMark,
+	customMessageOpensUserTurn,
+} from "./cold-message";
 import { CONTEXT_NOTES_ENTRY_TYPE, getContextNotes, renderContextNotes } from "./context-notes";
 import { projectShakeBranch, SHAKE_DELTA_TYPE } from "./shake-delta";
 import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE, isIdleCompactionMarkerInfo } from "./compaction/labels";
@@ -272,10 +277,12 @@ export interface BuildSessionContextOptions {
 	/**
 	 * In a full transcript (`collapseCompactedHistory` unset), emit at most about this many stored
 	 * messages from before the collapsed transcript's start (the latest compaction's kept region,
-	 * or the entry after a later `/clear`), from the first entry of a turn ({@link isTurnStartEntry},
-	 * not an agent's custom message). The collapsed transcript's own messages are always emitted.
-	 * Unset or 0 emits the whole path. The live TUI sets it: drawing every stored message of a long
-	 * session blocks the event loop for as long as building and painting them takes.
+	 * or the entry after a later `/clear`), from a person's turn start ({@link isTurnStartEntry},
+	 * not an agent's custom message), or, when none comes within twice this many, from an agent's
+	 * custom message that stands between no call and its result. The collapsed transcript's own
+	 * messages are always emitted. Unset or 0 emits the whole path. The live TUI sets it: drawing
+	 * every stored message of a long session blocks the event loop for as long as building and
+	 * painting them takes.
 	 */
 	transcriptHistoryMessages?: number;
 	/**
@@ -690,27 +697,53 @@ function collapsedTranscriptStart(
 }
 
 /**
- * Whether a bounded full transcript may start at `entry`: a turn start ({@link isTurnStartEntry})
- * other than an agent's custom message, so the window never opens partway through a reply.
+ * Whether a bounded full transcript may start at `entry` while it still waits for a person's request: a turn start
+ * ({@link isTurnStartEntry}) other than an agent's custom message. A cold custom message answers from its mark
+ * ({@link customMessageOpensUserTurn}), so no record is read.
  */
 function opensBoundedTranscript(entry: SessionEntry): boolean {
-	return isTurnStartEntry(entry) && (entry.type !== "custom_message" || isUserRequestEntry(entry));
+	return isTurnStartEntry(entry) && (entry.type !== "custom_message" || customMessageOpensUserTurn(entry) === true);
+}
+
+/**
+ * The role of `entry` when it is an assistant reply or a tool result, the messages a custom message in the model's
+ * context is looked past to: it stands between a call and its result when the first of them after it is a result.
+ */
+function replyOrResultRole(entry: SessionEntry): "assistant" | "toolResult" | undefined {
+	if (entry.type !== "message") return undefined;
+	const { role } = entry.message;
+	return role === "assistant" || role === "toolResult" ? role : undefined;
 }
 
 /**
  * Where a full transcript bounded by {@link BuildSessionContextOptions.transcriptHistoryMessages}
- * starts: the newest entry that opens a turn ({@link opensBoundedTranscript}) and leaves at least
- * `limit` stored messages before `anchor`, or 0 when the path holds no more than that before it.
- * The walk reads only fields a stowed entry keeps in memory (its type, a message's role and
- * attribution).
+ * starts: the newest entry that leaves at least `limit` stored messages before `anchor` and opens a
+ * person's turn ({@link opensBoundedTranscript}); from twice `limit` on, also the newest custom message in
+ * the model's context that does not stand between a call and its result (an agent that works for days
+ * takes no person's request and ends no run). 0 when the path holds no such entry before `anchor`. The
+ * walk reads only fields a stowed entry keeps in memory (its type, a message's role, a custom message's
+ * mark and `excludeFromContext`).
  */
 function boundedTranscriptStart(path: readonly SessionEntry[], anchor: number, limit: number | undefined): number {
 	if (limit === undefined || !(limit > 0)) return 0;
+	// Whether the first reply or tool result after the walk's position is a tool result.
+	let resultNext = false;
+	for (let index = anchor; index < path.length; index++) {
+		const role = replyOrResultRole(path[index]);
+		if (role === undefined) continue;
+		resultNext = role === "toolResult";
+		break;
+	}
 	let messages = 0;
 	for (let index = anchor - 1; index >= 0; index--) {
 		const entry = path[index];
 		if (entry.type === "message" || entry.type === "custom_message") messages++;
 		if (messages >= limit && opensBoundedTranscript(entry)) return index;
+		if (messages >= 2 * limit && entry.type === "custom_message" && isTurnStartEntry(entry) && !resultNext) {
+			return index;
+		}
+		const role = replyOrResultRole(entry);
+		if (role !== undefined) resultNext = role === "toolResult";
 	}
 	return 0;
 }
@@ -718,9 +751,11 @@ function boundedTranscriptStart(path: readonly SessionEntry[], anchor: number, l
 /**
  * Where a bounded transcript starting at `from` starts instead so that it draws every `task` call
  * whose background job still runs ({@link BuildSessionContextOptions.transcriptRunningJobs}): the
- * start of the turn holding the earliest such call before `from`, else `from`. Only a `task` card
- * follows its job on every surface, and a stowed `task` result keeps its details in memory, so the
- * walk reads no record back. Nothing is walked while no job runs.
+ * start of the turn holding the earliest such call before `from`, else `from`. A turn starts where
+ * {@link boundedTranscriptStart} may open, at a person's request or at an agent's custom message that
+ * stands between no call and its result. Only a `task` card follows its job on every surface, and a
+ * stowed `task` result keeps its details in memory, so the walk reads no record back. Nothing is
+ * walked while no job runs.
  */
 function runningJobTurnStart(
 	path: readonly SessionEntry[],
@@ -729,12 +764,21 @@ function runningJobTurnStart(
 ): number {
 	if (from === 0 || !running || (running.jobIds.size === 0 && running.callIds.size === 0)) return from;
 	let turnStart = 0;
+	// The newest custom message in the model's context since the last reply or tool result: a turn start once the
+	// next of those comes and is a reply.
+	let card: number | undefined;
 	for (let index = 0; index < from; index++) {
 		const entry = path[index];
 		if (opensBoundedTranscript(entry)) {
 			turnStart = index;
+			card = undefined;
 			continue;
 		}
+		if (entry.type === "custom_message" && isTurnStartEntry(entry)) card = index;
+		const role = replyOrResultRole(entry);
+		if (role === undefined) continue;
+		if (role === "assistant" && card !== undefined) turnStart = card;
+		card = undefined;
 		if (entry.type !== "message") continue;
 		const message = entry.message;
 		if (message.role !== "toolResult" || message.toolName !== "task") continue;
@@ -1226,7 +1270,7 @@ export function buildBranchContext(
 					// does not include that kept content.
 					for (let i = retainedStart; i < compactionIdx; i++) {
 						const entry = path[i];
-						if (isTurnStartEntry(entry) && (entry.type !== "custom_message" || isUserRequestEntry(entry))) {
+						if (opensBoundedTranscript(entry)) {
 							displayStartIdx = i;
 							break;
 						}

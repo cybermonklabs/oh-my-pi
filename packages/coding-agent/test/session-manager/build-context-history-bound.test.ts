@@ -1,9 +1,10 @@
 /**
  * Contract: `transcriptHistoryMessages` bounds a full display transcript to the newest stored
  * history before the collapsed transcript's start. The bounded transcript is a suffix of the full
- * one (messages and cache-miss markers alike), opens on a turn start other than an agent's message,
- * reaches back to the turn of a `task` call whose background job still runs, and always holds the
- * whole collapsed transcript.
+ * one (messages and cache-miss markers alike), opens on a person's turn start, or from twice the
+ * limit on also on an agent's custom message that stands between no call and its result, reaches
+ * back to the turn of a `task` call whose background job still runs, and always holds the whole
+ * collapsed transcript.
  */
 import { describe, expect, it } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
@@ -492,5 +493,221 @@ describe("buildSessionContext transcriptHistoryMessages at rewinds, idle markers
 			"kept-reply",
 			"summary:compacted",
 		]);
+	});
+});
+
+describe("buildSessionContext transcriptHistoryMessages on a session agents' cards drive", () => {
+	const assistant = (content: AssistantMessage["content"], stopReason: AssistantMessage["stopReason"]) =>
+		({
+			role: "assistant",
+			content,
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "model-a",
+			usage,
+			stopReason,
+			timestamp: 1,
+		}) satisfies AssistantMessage;
+
+	/** An agent's card a run took as its input; `excluded` keeps it out of the model's context. */
+	const card = (path: PathBuilder, label: string, excluded = false) =>
+		path.add((id, parentId) => ({
+			type: "custom_message",
+			id,
+			parentId,
+			timestamp: T,
+			customType: "envoy-message",
+			content: `${label}-card`,
+			display: true,
+			attribution: "agent",
+			startedTurn: true,
+			...(excluded && { excludeFromContext: true }),
+		}));
+
+	/** A reply that calls the tools `ids`, each named `name`. */
+	const call = (path: PathBuilder, ids: string[], name = "read") =>
+		path.add((id, parentId) => ({
+			type: "message",
+			id,
+			parentId,
+			timestamp: T,
+			message: assistant(
+				ids.map(callId => ({ type: "toolCall" as const, id: callId, name, arguments: {} })),
+				"toolUse",
+			),
+		}));
+
+	/** The result of tool call `toolCallId`; `details` defaults to a finished call's. */
+	const result = (path: PathBuilder, toolCallId: string, toolName = "read", details: unknown = {}) =>
+		path.add((id, parentId) => ({
+			type: "message",
+			id,
+			parentId,
+			timestamp: T,
+			message: {
+				role: "toolResult",
+				toolCallId,
+				toolName,
+				content: [{ type: "text", text: `${toolCallId}-result` }],
+				details,
+				isError: false,
+				timestamp: 1,
+			},
+		}));
+
+	const reply = (path: PathBuilder, label: string) =>
+		path.add((id, parentId) => ({
+			type: "message",
+			id,
+			parentId,
+			timestamp: T,
+			message: assistant([{ type: "text", text: `${label}-reply` }], "stop"),
+		}));
+
+	/**
+	 * One run that never ends with a final reply, as an agent that works for days does: each step is a card that
+	 * arrived after a tool result, a call and its result.
+	 */
+	function longRun(path: PathBuilder, steps: number): void {
+		for (let index = 0; index < steps; index++) {
+			card(path, `s${index}`);
+			call(path, [`c${index}`]);
+			result(path, `c${index}`);
+		}
+	}
+
+	function expectSuffix(full: SessionContext, bounded: SessionContext): void {
+		const skipped = full.messages.length - bounded.messages.length;
+		expect(skipped).toBeGreaterThan(0);
+		expect(bounded.messages).toEqual(full.messages.slice(skipped));
+	}
+
+	it("opens at a card near twice the limit when no person's prompt comes up, also inside a run", () => {
+		const path = new PathBuilder();
+		path.turn("human");
+		longRun(path, 10);
+		const kept = path.turn("kept");
+		path.compaction(kept);
+
+		const bounded = build(path.entries, { transcriptHistoryMessages: 2 });
+
+		expectSuffix(build(path.entries, {}), bounded);
+		// s9 lies 3 messages back, inside twice the limit; s8 lies 6 back.
+		expect(texts(bounded).slice(0, 4)).toEqual(["s8-card", "toolCall", "toolResult", "s9-card"]);
+	});
+
+	it("takes a person's prompt between the limit and twice the limit over a nearer card", () => {
+		const path = new PathBuilder();
+		path.turn("oldest");
+		longRun(path, 2);
+		path.turn("human");
+		card(path, "late");
+		reply(path, "late");
+		const kept = path.turn("kept");
+		path.compaction(kept);
+
+		const bounded = build(path.entries, { transcriptHistoryMessages: 3 });
+
+		expectSuffix(build(path.entries, {}), bounded);
+		expect(texts(bounded).slice(0, 4)).toEqual(["human-prompt", "human-reply", "late-card", "late-reply"]);
+	});
+
+	it.each([
+		{ name: "", developer: false },
+		{ name: " and a developer message", developer: true },
+	])("opens at no card between the first and the second result of a call with two tools$name", ({ developer }) => {
+		const path = new PathBuilder();
+		path.turn("human");
+		card(path, "open");
+		call(path, ["a1", "a2"]);
+		result(path, "a1");
+		card(path, "first");
+		card(path, "second");
+		if (developer) {
+			path.add((id, parentId) => ({
+				type: "message",
+				id,
+				parentId,
+				timestamp: T,
+				message: { role: "developer", content: "reminder", timestamp: 1 },
+			}));
+		}
+		result(path, "a2");
+		reply(path, "done");
+		const kept = path.turn("kept");
+		path.compaction(kept);
+
+		const bounded = build(path.entries, { transcriptHistoryMessages: 1 });
+
+		expectSuffix(build(path.entries, {}), bounded);
+		expect(texts(bounded)[0]).toBe("open-card");
+	});
+
+	it("passes over a card between a call and its result, and a card out of the model's context", () => {
+		const path = new PathBuilder();
+		path.turn("human");
+		card(path, "open");
+		call(path, ["b1"]);
+		card(path, "between");
+		result(path, "b1");
+		card(path, "hidden", true);
+		reply(path, "done");
+		const kept = path.turn("kept");
+		path.compaction(kept);
+
+		const bounded = build(path.entries, { transcriptHistoryMessages: 1 });
+
+		expectSuffix(build(path.entries, {}), bounded);
+		expect(texts(bounded)[0]).toBe("open-card");
+	});
+
+	it.each([
+		{ name: "its job", jobIds: ["job-0"], first: "bg-card" },
+		{ name: "another job only", jobIds: ["job-1"], first: "s8-card" },
+	])(
+		"reaches back to the card that opened the turn of a task call whose job still runs ($name)",
+		({ jobIds, first }) => {
+			const path = new PathBuilder();
+			path.turn("human");
+			card(path, "bg");
+			call(path, ["call-0"], "task");
+			result(path, "call-0", "task", { async: { state: "running", jobId: "job-0" } });
+			longRun(path, 10);
+			const kept = path.turn("kept");
+			path.compaction(kept);
+			path.turn("after");
+			const running = { jobIds: new Set(jobIds), callIds: new Set<string>() };
+
+			const bounded = build(path.entries, { transcriptHistoryMessages: 2, transcriptRunningJobs: running });
+
+			expectSuffix(build(path.entries, {}), bounded);
+			expect(texts(bounded)[0]).toBe(first);
+		},
+	);
+
+	it("reads no payload of a card it walks past to find where to open", () => {
+		const path = new PathBuilder();
+		path.turn("human");
+		longRun(path, 10);
+		const kept = path.turn("kept");
+		path.compaction(kept);
+		const start = path.entries.findIndex(entry => entry.type === "custom_message" && entry.content === "s8-card");
+		for (const entry of path.entries.slice(0, start)) {
+			if (entry.type !== "custom_message") continue;
+			for (const key of ["content", "details"]) {
+				Object.defineProperty(entry, key, {
+					get: () => {
+						throw new Error(`read cold ${key}`);
+					},
+				});
+			}
+		}
+		// A job that runs nowhere on the path makes the walk for its turn pass the whole path before the window too.
+		const running = { jobIds: new Set(["job-elsewhere"]), callIds: new Set<string>() };
+
+		expect(() => build(path.entries, {})).toThrow("read cold content");
+		expect(texts(build(path.entries, { transcriptHistoryMessages: 2, transcriptRunningJobs: running }))[0]).toBe(
+			"s8-card",
+		);
 	});
 });
