@@ -41,7 +41,9 @@ function answer(preparation: CompactionPreparation, model: Model): CompactionRes
 		return {
 			...base,
 			summary: "native summary",
-			preserveData: { anthropicCompaction: { provider: model.provider, content: "native summary", exactTail: true } },
+			preserveData: {
+				anthropicCompaction: { provider: model.provider, content: "native summary", exactTail: true },
+			},
 		};
 	}
 	return {
@@ -230,7 +232,11 @@ describe("remote compaction and the models a session may move to", () => {
 					method: "remote",
 					tokensAfter: 13_000,
 					preserveData: answer(
-						{ firstKeptEntryId: keep, tokensBefore: 390_000, settings: { remoteEnabled: true } } as CompactionPreparation,
+						{
+							firstKeptEntryId: keep,
+							tokensBefore: 390_000,
+							settings: { remoteEnabled: true },
+						} as CompactionPreparation,
 						openai,
 					).preserveData,
 				},
@@ -245,7 +251,13 @@ describe("remote compaction and the models a session may move to", () => {
 		}
 
 		it("(2) resumed on Claude: the next request is under the window, after a soft compaction Claude reads", async () => {
-			const h = rig({ start: small, order: ORDER, autoCompact: true, seed: openaiCompactedHistory, available: [small] });
+			const h = rig({
+				start: small,
+				order: ORDER,
+				autoCompact: true,
+				seed: openaiCompactedHistory,
+				available: [small],
+			});
 			// The state: Claude reads the whole raw history, which is over its window.
 			const before = JSON.stringify(convertToLlm(h.live.agent.state.messages));
 			expect(count(before, MARK)).toBe(SEEDED);
@@ -263,8 +275,28 @@ describe("remote compaction and the models a session may move to", () => {
 			expect(h.summaries).toEqual([{ remote: false, provider: "anthropic" }]);
 		});
 
+		it("(2) control: an empty order stays empty, so no summary runs while Auto-Compact shows as off", async () => {
+			const h = rig({
+				start: small,
+				order: [],
+				autoCompact: true,
+				seed: openaiCompactedHistory,
+				available: [small],
+			});
+			expect(h.live.autoCompactionEnabled).toBe(false);
+			await h.live.prompt("next question");
+			expect(h.summaries).toEqual([]);
+			expect(h.compactions().map(entry => entry.method)).toEqual(["remote"]);
+		});
+
 		it("(2) control: on OpenAI, which reads the compaction, no summary runs and no raw history goes out", async () => {
-			const h = rig({ start: openai, order: ORDER, autoCompact: true, seed: openaiCompactedHistory, available: [openai] });
+			const h = rig({
+				start: openai,
+				order: ORDER,
+				autoCompact: true,
+				seed: openaiCompactedHistory,
+				available: [openai],
+			});
 			await h.live.prompt("next question");
 			const [first] = h.turns;
 			expect(first?.provider).toBe("openai");
