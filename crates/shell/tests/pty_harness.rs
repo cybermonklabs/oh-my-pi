@@ -115,6 +115,97 @@ fn obash_as_zsh_and_zsh_leave_the_same_screen() -> io::Result<()> {
 	Ok(())
 }
 
+/// A differential test with no real zsh to compare with has not passed:
+/// the oracle's check reports it (`UNCOMPARED:`) and fails it, so a
+/// machine without the real zsh shows such a test failed. With
+/// `PI_TEST_ALLOW_UNCOMPARED=1` the test goes on after the report; with the
+/// real zsh nothing is reported and the test compares. A zsh that is not 5.9
+/// fails a test that needs 5.9's own output the same way. Each case is a
+/// child run of this binary's [`asks_the_oracle`] or [`asks_for_zsh_5_9`]
+/// under its own `PI_TEST_REAL_ZSH`.
+#[test]
+fn a_test_with_no_real_zsh_fails_and_one_with_it_compares() {
+	if !have_real_zsh() {
+		return;
+	}
+	let dir = tempfile::tempdir().expect("a directory with no zsh in it");
+	let missing = dir.path().join("zsh");
+	let child = |test: &str, zsh: &std::path::Path, allow: bool| {
+		let mut cmd = std::process::Command::new(std::env::current_exe().expect("this test binary"));
+		cmd.args(["--exact", test, "--nocapture"])
+			.env("PI_TEST_REAL_ZSH", zsh)
+			.env_remove("PI_TEST_ALLOW_UNCOMPARED");
+		if allow {
+			cmd.env("PI_TEST_ALLOW_UNCOMPARED", "1");
+		}
+		let out = cmd.output().expect("run this test binary");
+		(out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+	};
+	let report = format!("UNCOMPARED: asks_the_oracle: {} does not exist", missing.display());
+	let (passed, err) = child("asks_the_oracle", &missing, false);
+	assert!(!passed && err.contains(&report), "no zsh: the report, then a failure:\n{err}");
+	let (passed, err) = child("asks_the_oracle", &missing, true);
+	assert!(
+		passed && err.contains(&report),
+		"PI_TEST_ALLOW_UNCOMPARED=1: the report, then a pass:\n{err}"
+	);
+	let (passed, err) = child("asks_the_oracle", &zsh_oracle::path(), false);
+	assert!(
+		passed && !err.contains("UNCOMPARED"),
+		"the real zsh: no report, and a comparison:\n{err}"
+	);
+	// A zsh that is not 5.9 (the control: the real zsh 5.9 passes).
+	let old = dir.path().join("zsh-5.8");
+	std::fs::write(&old, "#!/bin/sh\necho 'zsh 5.8 (x86_64-pc-linux-gnu)'\n")
+		.expect("a zsh 5.8 stand-in");
+	{
+		use std::os::unix::fs::PermissionsExt as _;
+		std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755))
+			.expect("an executable stand-in");
+	}
+	let report = format!("UNCOMPARED: asks_for_zsh_5_9: {} is not zsh 5.9", old.display());
+	let (passed, err) = child("asks_for_zsh_5_9", &old, false);
+	assert!(!passed && err.contains(&report), "zsh 5.8: the report, then a failure:\n{err}");
+	let (passed, err) = child("asks_for_zsh_5_9", &old, true);
+	assert!(
+		passed && err.contains(&report),
+		"zsh 5.8, PI_TEST_ALLOW_UNCOMPARED=1: the report, then a pass:\n{err}"
+	);
+	let (passed, err) = child("asks_for_zsh_5_9", &zsh_oracle::path(), false);
+	assert!(passed && !err.contains("UNCOMPARED"), "zsh 5.9: no report:\n{err}");
+}
+
+/// A test that needs zsh 5.9's own output asks for it; the child of
+/// [`a_test_with_no_real_zsh_fails_and_one_with_it_compares`].
+#[test]
+fn asks_for_zsh_5_9() {
+	let _ = zsh_oracle::is_zsh_5_9();
+}
+
+/// A differential test that asks the oracle, then compares obash with the
+/// real zsh on one `-c` command; the child of
+/// [`a_test_with_no_real_zsh_fails_and_one_with_it_compares`].
+#[test]
+fn asks_the_oracle() -> io::Result<()> {
+	if !have_real_zsh() {
+		return Ok(());
+	}
+	let script = "print -r -- $((6*7))";
+	let run = |pty: &mut Pty| -> io::Result<()> {
+		pty.read_until("42", TIMEOUT)?;
+		assert_eq!(pty.wait(TIMEOUT)?.code(), Some(0));
+		Ok(())
+	};
+	let (obash, zsh) = differential(
+		Spawn::zsh().args(["-f", "-c", script]),
+		Spawn::real_zsh().args(["-f", "-c", script]),
+		run,
+	)?;
+	assert_eq!(obash, zsh);
+	assert_eq!(zsh, "42");
+	Ok(())
+}
+
 /// A resize reaches the terminal both shells' children read.
 #[test]
 fn a_resize_is_seen_by_both() -> io::Result<()> {

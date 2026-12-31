@@ -142,8 +142,9 @@ pub fn obash() -> &'static str {
 	executable::obash_path()
 }
 
-/// Whether the real zsh exists here; differential tests compare nothing
-/// without it, and say so ([`crate::zsh_oracle::exists`]).
+/// Whether the real zsh exists here. Without it a differential test says
+/// so and fails, unless `PI_TEST_ALLOW_UNCOMPARED=1` lets it go on with
+/// obash alone ([`crate::zsh_oracle::exists`]).
 #[must_use]
 pub fn have_real_zsh() -> bool {
 	crate::zsh_oracle::exists()
