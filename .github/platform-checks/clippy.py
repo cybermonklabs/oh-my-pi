@@ -45,7 +45,9 @@ build. The control is a pass of its own so that it cannot change what the first 
 pc.py report calls report() for the section of its summary, pc-report/clippy.json (sami-checks
 reads it; it names the run and the attempt that wrote it, so a reader can refuse one an older
 attempt left) and pc-report/clippy-lines-<platform>.txt: every finding of the run as list lines,
-the input to regenerate a list.
+the input to regenerate a list. With no list in the tree, or one that does not parse, the lines
+are the findings against an empty list (the input for a first list), and each crate's row keeps
+its exit and seconds, though every crate reads UNKNOWN.
 """
 
 import json
@@ -438,7 +440,20 @@ def judge(platform, d, crates, head, attempt=None):
     listed = KNOWN_IN_TREE.format(platform)
     known, why = read_known(os.path.join(d, "known.txt")) if rec.get("known") == "present" else (None, "no list")
     if known is None:
-        return whole(f"{listed} in the tree: {why}, so no finding can be judged against it")
+        # Nothing is judged, but the crates were linted: each crate's row keeps its exit and seconds,
+        # and the lines are the run's findings against an empty list, the input for a first list (or
+        # a new one in place of a list that does not parse).
+        g = whole(f"{listed} in the tree: {why}, so no finding can be judged against it")
+        if rec.get("metadata_exit") == 0:
+            metadata = os.path.join(d, "metadata.json")
+            for x in g["crates"]:
+                c = rec.get("crates", {}).get(x["crate"])
+                if c:
+                    x["exit"], x["seconds"] = str(c.get("exit", "-")), c.get("seconds", 0)
+            for c in crates:
+                g["lines"] += list_lines(c, rec.get("crates", {}).get(c), d, {}, metadata)
+            g["note"] += f"; pc-report/clippy-lines-{platform}.txt gives the run's findings as list lines, against an empty list"
+        return g
     if rec.get("metadata_exit") != 0:
         return whole(f"cargo metadata failed (exit {rec.get('metadata_exit')}), so no crate was linted")
     metadata = os.path.join(d, "metadata.json")
@@ -880,6 +895,25 @@ def selftest():
         g = platform(dict(rec, known="absent"))
         check("no list in the tree: UNKNOWN, the list named", (g["verdict"], g["note"].startswith(".github/platform-checks/clippy-known-windows.txt")),
               ("UNKNOWN", True))
+        cast_line = "pi-shell\tcrates/pi-shell/src/sys/spawn/windows/mod.rs\tfunction_casts_as_integer\t1\tdirect cast of function item into an integer"
+        check("no list in the tree: each finding still a list line (against an empty list), each crate's exit and seconds kept",
+              (cast_line in g["lines"], g["lines"] == list_lines("pi-shell", rec["crates"]["pi-shell"], pdir, {}, os.path.join(pdir, "metadata.json")),
+               [(x["verdict"], x["exit"], x["seconds"]) for x in g["crates"]], "clippy-lines-windows.txt gives" in g["note"]),
+              (True, True, [("UNKNOWN", "0", 9)], True))
+        g = platform(dict(rec, known="absent"), crates=("pi-shell", "pi-vcs"))
+        check("no list, and a crate of the input the record lacks: a comment names it, no line for it",
+              ([x["seconds"] for x in g["crates"]], g["lines"][-1:] == [l for l in g["lines"] if l.startswith("# pi-vcs: not linted whole (it was not linted)")]
+               and bool(g["lines"])), ([9, 0], True))
+        g = platform(dict(rec, known="absent", metadata_exit=101))
+        check("no list and cargo metadata failed: UNKNOWN, no lines", (g["verdict"], g["lines"]), ("UNKNOWN", []))
+        platform(dict(rec, known="absent"))
+        md, ok = report(os.path.join(d, "builds"), os.path.join(d, "out-nolist"),
+                        {"PC_CLIPPY": "pi-shell", "PC_PLATFORMS": "windows", "PC_HEAD": head, "GITHUB_RUN_ATTEMPT": "1"})
+        with open(os.path.join(d, "out-nolist", "clippy-lines-windows.txt"), encoding="utf-8") as f:
+            nolist_lines = f.read().splitlines()
+        check("the report with no list: the run fails, its lines file holds the findings, and the table shows the seconds",
+              (ok, cast_line in nolist_lines, any(l.startswith("| windows | pi-shell | UNKNOWN |") and l.endswith("| 9 |") for l in md)),
+              (False, True, True))
         check("cargo metadata failed", platform(dict(rec, metadata_exit=101))["verdict"], "UNKNOWN")
         os.remove(os.path.join(pdir, "record.json"))
         check("no record", judge("windows", pdir, ["pi-shell"], head)["verdict"], "UNKNOWN")
