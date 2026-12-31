@@ -1067,7 +1067,7 @@ fn leave_functions(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, jump: Jump) 
 							| super::callstack::CallKind::Source { .. }
 					)
 			});
-			while state::drop_scope(&mut k.root, cx.store, vp) {}
+			while state::close_scope(&mut k.root, cx.store, vp) {}
 		},
 		Jump::Exit | Jump::Direct | Jump::Errexit => {},
 	}
@@ -2560,7 +2560,7 @@ pub fn pop_frame(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) {
 			| FrameKind::NoFork
 			| FrameKind::Script { what: ScriptKind::Trap { .. }, .. }
 	) {
-		state::drop_scope(root, store, vp);
+		state::close_scope(root, store, vp);
 	}
 	if let Some(saved) = zsh_optind
 		&& let Err(err) = super::builtins::zsh_vars::optind_leave(root, store, vp, saved)
@@ -2653,8 +2653,8 @@ pub fn drop_scratch(
 	vp: &mut Vproc,
 	mut sc: Box<Scratch>,
 ) {
-	if sc.exec.as_ref().is_some_and(|e| e.scoped) {
-		state::drop_scope(root, store, vp);
+	if let Some(e) = sc.exec.as_ref().filter(|e| e.scoped) {
+		close_prefix_scope(root, store, vp, e.target.as_ref());
 	}
 	if let Some(io) = sc.io.as_mut() {
 		for s in io.saved.drain(..).rev() {
@@ -2667,6 +2667,26 @@ pub fn drop_scratch(
 	if vp.spare.len() < SPARE_SCRATCH {
 		sc.recycle();
 		vp.spare.push(sc);
+	}
+}
+
+/// Pop the temporary scope of a command's prefix assignments, run as
+/// `target`. bash empties the command hash table when the scope bound a
+/// search variable ([`state::close_scope`]): bash 5.2.37 answers `$A/p`
+/// after `PATH=$C hash -p $B/p p`. zsh 5.9 does so after a function only
+/// (`PATH=$C g`, its scope restoring `PATH` through the setter); a
+/// builtin's temporary `PATH` emptied the table once, at the assignment
+/// ([`command`]'s lookup), and a `hash` pin made under it stays.
+pub fn close_prefix_scope(
+	root: &mut Root,
+	store: &mut dyn StateStore,
+	vp: &mut Vproc,
+	target: Option<&Target>,
+) {
+	if vp.mode.dialect() != Dialect::Zsh || matches!(target, Some(Target::Function(_))) {
+		state::close_scope(root, store, vp);
+	} else {
+		state::drop_scope(root, store, vp);
 	}
 }
 

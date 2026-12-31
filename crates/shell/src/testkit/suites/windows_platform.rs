@@ -301,3 +301,513 @@ fn binary_and_shebang_inspection_bounds_header_reads_without_truncating_scripts(
 		assert_eq!((st, out.as_str(), err.as_str()), (0, "full-script-ran\n", ""));
 	}
 }
+
+/// zsh 5.9 empties the command hash table when `private` refuses a name
+/// that chooses the file a bare command runs (`can't change scope of
+/// existing param`): after `hash p=$B/p`, `f() { private PATH=$C; }; f; p`
+/// runs `$A/p`, and so does `private path`, the array tied to `PATH`. Over
+/// a local `path` of the function (`local path=($C); hash p=$B/p; private
+/// path`) zsh runs `$C/p` inside and `$A/p` after the return. The engine
+/// kept the pin for `path` and for the local. The control: a `private` of
+/// another name keeps it. One assertion holds every row, so the control is
+/// read even where another row fails.
+#[test]
+fn a_refused_private_path_empties_the_hash_table() {
+	for platform in [Platform::Linux, Platform::Windows] {
+		let decl = |d: &str| {
+			format!(
+				"zmodload zsh/param/private; PATH=/a; hash p=/b/p; f() {{ private {d}; }}; f; hash"
+			)
+		};
+		let local = "zmodload zsh/param/private; PATH=/a; f() { local path=(/c); hash p=/b/p; \
+		             private path; hash; }; f";
+		let seen: Vec<String> = [decl("FOO=1"), decl("PATH=/c"), decl("path"), local.to_owned()]
+			.iter()
+			.map(|src| run_on(ModeId::Zsh, platform, src))
+			.collect();
+		assert_eq!(
+			seen,
+			vec!["p=/b/p\n", "", "", ""],
+			"control `private FOO`, then `private PATH`, `private path`, and `private path` over a \
+			 local, on {platform:?}"
+		);
+	}
+}
+
+/// bash 5.2.37 empties the command hash table at `local PATH` and
+/// `declare PATH` without a value (`stupidly_hack_special_variables` runs
+/// for every name `declare` handles): after `hash -p $B/p p`, `f() { local
+/// PATH; p; }` finds no `p`, and `declare -x PATH` drops the pin too. The
+/// engine ran the pin. The controls: `export PATH` and `readonly PATH`,
+/// which bash 5.2.37 lets keep the pin, and a local of another name.
+#[test]
+fn a_bash_declaration_of_path_without_a_value_empties_the_hash_table() {
+	for platform in [Platform::Linux, Platform::Windows] {
+		let decl =
+			|d: &str| format!("PATH=/a; hash -p /b/p p; f() {{ {d}; hash -t p; echo \"[$?]\"; }}; f");
+		let seen: Vec<String> = [
+			"export PATH",
+			"readonly PATH",
+			"local FOO",
+			"local PATH",
+			"declare PATH",
+			"declare -x PATH",
+		]
+		.iter()
+		.map(|d| run_on(ModeId::Bash, platform, &decl(d)))
+		.collect();
+		assert_eq!(
+			seen,
+			vec!["/b/p\n[0]\n", "/b/p\n[0]\n", "/b/p\n[0]\n", "[1]\n", "[1]\n", "[1]\n"],
+			"controls `export PATH`, `readonly PATH` and `local FOO`, then `local PATH`, `declare \
+			 PATH` and `declare -x PATH`, on {platform:?}"
+		);
+	}
+}
+
+/// On a Windows engine an assignment to `PATHEXT` empties the command hash
+/// table, as one to `PATH` does (bash's `sv_path`, zsh's `arrfixenv`): a
+/// name hashed while `PATHEXT` was one list may name no file under the
+/// next. bash empties it for a new variable and for one it already has
+/// (edited in place), and for `unset PATHEXT`; an assignment to an existing
+/// `PATH` empties it on every platform. The controls: an unrelated
+/// assignment keeps the entry, and on a Linux engine `PATHEXT` is an
+/// ordinary name.
+#[test]
+fn a_pathext_change_empties_the_hash_table_on_windows() {
+	let bash = "hash -p /x/a.exe a; FOO=1; hash -t a; echo \"[$?]\"; PATHEXT=.COM; hash -t a; echo \
+	            \"[$?]\"; hash -p /x/a.exe a; PATHEXT=.EXE; hash -t a; echo \"[$?]\"; hash -p \
+	            /x/a.exe a; unset PATHEXT; hash -t a; echo \"[$?]\"; PATH=/p; hash -p /x/a.exe a; \
+	            PATH=/q; hash -t a; echo \"[$?]\"";
+	let zsh = "hash a=/x/a.exe; FOO=1; hash; print '[1]'; PATHEXT=.COM; hash; print '[2]'; hash \
+	           a=/x/a.exe; PATHEXT=.EXE; hash; print '[3]'";
+	// Each run's whole output: a listing or `hash -t` line belongs to the
+	// mark that follows it, so a listing after the wrong change cannot
+	// satisfy another one's assertion.
+	for (platform, bash_out, zsh_out) in [
+		(Platform::Windows, "/x/a.exe\n[0]\n[1]\n[1]\n[1]\n[1]\n", "a=/x/a.exe\n[1]\n[2]\n[3]\n"),
+		(
+			Platform::Linux,
+			"/x/a.exe\n[0]\n/x/a.exe\n[0]\n/x/a.exe\n[0]\n/x/a.exe\n[0]\n[1]\n",
+			"a=/x/a.exe\n[1]\na=/x/a.exe\n[2]\na=/x/a.exe\n[3]\n",
+		),
+	] {
+		assert_eq!(run_on(ModeId::Bash, platform, bash), bash_out, "bash on {platform:?}");
+		assert_eq!(run_on(ModeId::Zsh, platform, zsh), zsh_out, "zsh on {platform:?}");
+	}
+}
+
+/// A scope that restores `PATH` empties the command hash table, as an
+/// assignment to `PATH` does (bash's `sv_path`, zsh's `arrfixenv`): a name
+/// hashed while a function's own `PATH` was in force may name a file the
+/// caller never reaches. Measured on bash 5.2.37 and zsh 5.9 with two
+/// directories holding the same name: `PATH=$B; p; f() { local PATH=$A;
+/// p; }; f; p` prints `b a b`, and a `hash -r` after the return changes
+/// nothing. zsh ties `path` to `PATH`, so a local `path` empties it too;
+/// in bash `path` is an ordinary name. On a Windows engine a local
+/// `PATHEXT` empties the table as well. The controls: a local of another
+/// name keeps the entry, on a Linux engine `PATHEXT` and `path` are
+/// ordinary names, and a zsh local that hides the special `path` (`local
+/// -h path`, with or without a value) keeps it, as in zsh 5.9: it is a
+/// plain array no command search reads.
+#[test]
+fn a_scope_that_restores_path_empties_the_hash_table() {
+	let bash = |decl: &str| {
+		format!(
+			"hash -p /x/a.exe a; f() {{ local {decl}; hash -p /x/b.exe a; }}; f; hash -t a; echo \
+			 \"[$?]\""
+		)
+	};
+	let zsh =
+		|decl: &str| format!("hash a=/x/a.exe; f() {{ local {decl}; hash a=/x/b.exe; }}; f; hash");
+	// Each run: whether `hash -t` failed (bash), and how often the entry
+	// made inside the function is listed after the return.
+	let bash_seen = |out: String| (out.contains("[1]"), out.matches("/x/b.exe").count());
+	let zsh_seen = |out: String| out.matches("/x/b.exe").count();
+	for platform in [Platform::Linux, Platform::Windows] {
+		let windows = platform == Platform::Windows;
+		let kept = usize::from(!windows);
+		assert_eq!(
+			bash_seen(run_on(ModeId::Bash, platform, &bash("FOO=1"))),
+			(false, 1),
+			"control: bash local FOO on {platform:?}"
+		);
+		assert_eq!(
+			bash_seen(run_on(ModeId::Bash, platform, &bash("path=/q"))),
+			(false, 1),
+			"control: bash local path on {platform:?}"
+		);
+		assert_eq!(
+			zsh_seen(run_on(ModeId::Zsh, platform, &zsh("FOO=1"))),
+			1,
+			"control: zsh local FOO on {platform:?}"
+		);
+		for decl in ["-h path", "-h path=(/q)"] {
+			assert_eq!(
+				zsh_seen(run_on(ModeId::Zsh, platform, &zsh(decl))),
+				1,
+				"control: zsh local {decl} on {platform:?}"
+			);
+		}
+		assert_eq!(
+			bash_seen(run_on(ModeId::Bash, platform, &bash("PATH=/q"))),
+			(true, 0),
+			"bash local PATH on {platform:?}"
+		);
+		assert_eq!(
+			bash_seen(run_on(ModeId::Bash, platform, &bash("PATHEXT=.COM"))),
+			(windows, kept),
+			"bash local PATHEXT on {platform:?}"
+		);
+		assert_eq!(
+			zsh_seen(run_on(ModeId::Zsh, platform, &zsh("PATH=/q"))),
+			0,
+			"zsh local PATH on {platform:?}"
+		);
+		assert_eq!(
+			zsh_seen(run_on(ModeId::Zsh, platform, &zsh("path=(/q)"))),
+			0,
+			"zsh local path on {platform:?}"
+		);
+		assert_eq!(
+			zsh_seen(run_on(ModeId::Zsh, platform, &zsh("PATHEXT=.COM"))),
+			kept,
+			"zsh local PATHEXT on {platform:?}"
+		);
+	}
+}
+
+/// `unset PATH` empties the command hash table in both dialects, as an
+/// assignment does: bash 5.2.37 and zsh 5.9 both answer 127 for a name
+/// `hash` pinned before the unset. zsh unsets `path` with `PATH`, so
+/// either name empties it; on a Windows engine `unset PATHEXT` does too.
+/// The dialects part for a name that holds no value: bash empties the
+/// table for `unset PATH` whether or not `PATH` was set
+/// (`stupidly_hack_special_variables`, measured on bash 5.2.37), and
+/// zsh 5.9 keeps it. The controls: an unrelated name keeps the entry, and
+/// on a Linux engine `PATHEXT` is an ordinary name.
+#[test]
+fn unsetting_a_search_variable_empties_the_hash_table() {
+	let bash = |setup: &str, name: &str| {
+		format!("{setup}; hash -p /x/a.exe a; unset {name}; hash -t a; echo \"[$?]\"")
+	};
+	let zsh = |setup: &str, name: &str| format!("{setup}; hash a=/x/a.exe; unset {name}; hash");
+	let bash_seen = |out: String| (out.contains("[1]"), out.matches("/x/a.exe").count());
+	let zsh_seen = |out: String| out.matches("/x/a.exe").count();
+	for platform in [Platform::Linux, Platform::Windows] {
+		let windows = platform == Platform::Windows;
+		let kept = usize::from(!windows);
+		assert_eq!(
+			bash_seen(run_on(ModeId::Bash, platform, &bash("FOO=1", "FOO"))),
+			(false, 1),
+			"control: bash unset FOO on {platform:?}"
+		);
+		assert_eq!(
+			zsh_seen(run_on(ModeId::Zsh, platform, &zsh("FOO=1", "FOO"))),
+			1,
+			"control: zsh unset FOO on {platform:?}"
+		);
+		assert_eq!(
+			zsh_seen(run_on(ModeId::Zsh, platform, &zsh("unset PATH", "PATH"))),
+			1,
+			"zsh unset an already unset PATH on {platform:?}"
+		);
+		assert_eq!(
+			bash_seen(run_on(ModeId::Bash, platform, &bash("PATH=/p", "PATH"))),
+			(true, 0),
+			"bash unset PATH on {platform:?}"
+		);
+		assert_eq!(
+			bash_seen(run_on(ModeId::Bash, platform, &bash("unset PATH", "PATH"))),
+			(true, 0),
+			"bash unset an already unset PATH on {platform:?}"
+		);
+		assert_eq!(
+			bash_seen(run_on(ModeId::Bash, platform, &bash("PATHEXT=.COM", "PATHEXT"))),
+			(windows, kept),
+			"bash unset PATHEXT on {platform:?}"
+		);
+		assert_eq!(
+			zsh_seen(run_on(ModeId::Zsh, platform, &zsh("PATH=/p", "PATH"))),
+			0,
+			"zsh unset PATH on {platform:?}"
+		);
+		assert_eq!(
+			zsh_seen(run_on(ModeId::Zsh, platform, &zsh("path=(/p)", "path"))),
+			0,
+			"zsh unset path on {platform:?}"
+		);
+		assert_eq!(
+			zsh_seen(run_on(ModeId::Zsh, platform, &zsh("PATHEXT=.COM", "PATHEXT"))),
+			kept,
+			"zsh unset PATHEXT on {platform:?}"
+		);
+	}
+}
+
+/// zsh 5.9 keeps a `hash` pin when a declaration changes only the
+/// attributes of `PATH`: `export PATH`, `typeset -x`, `+x`, `-h` or `-hx
+/// PATH`, `readonly PATH` and a function's `typeset -gh PATH` set no value,
+/// so zsh's setter (`arrfixenv`) does not run, and `p` still runs the
+/// pinned `$B/p`. A `typeset -x` or `-r path` over an already unique
+/// `path` keeps it too: zsh runs the setter for the `-U` the command
+/// itself gives, not for the flag the parameter already holds. The engine
+/// emptied the table at each and ran `$A/p`. On a Windows engine `typeset
+/// -x PATHEXT` over a unique `PATHEXT` keeps it the same way (zsh has no
+/// `PATHEXT`; the rule is the one zsh 5.9 applies to `PATH`). The
+/// controls: `typeset -g PATH` keeps the pin; `export PATH=$A` sets a
+/// value, and `typeset -U path` (a repeated one too) sets the unique words
+/// through the setter, so those empty the table, as `typeset -U PATHEXT`
+/// does on a Windows engine.
+#[test]
+fn an_attribute_only_change_of_path_keeps_a_zsh_hash_pin() {
+	for platform in [Platform::Linux, Platform::Windows] {
+		let pathext = usize::from(platform != Platform::Windows);
+		let pins = |decl: &str| {
+			let src = format!("PATH=/a; hash p=/b/p; {decl}; hash");
+			run_on(ModeId::Zsh, platform, &src)
+				.matches("p=/b/p")
+				.count()
+		};
+		for (decl, kept) in [
+			("typeset -g PATH", 1),
+			("export PATH=/a", 0),
+			("typeset -U path", 0),
+			("typeset -U path; hash p=/b/p; typeset -U path", 0),
+			("PATHEXT=.EXE; hash p=/b/p; typeset -U PATHEXT", pathext),
+		] {
+			assert_eq!(pins(decl), kept, "control: zsh {decl} on {platform:?}");
+		}
+		for decl in [
+			"export PATH",
+			"typeset -x PATH",
+			"typeset +x PATH",
+			"typeset -h PATH",
+			"typeset -hx PATH",
+			"readonly PATH",
+			"f() { typeset -gh PATH; }; f",
+			"typeset -U path; hash p=/b/p; typeset -x path",
+			"typeset -U path; hash p=/b/p; typeset -r path",
+			"typeset -U PATH; hash p=/b/p; typeset -x PATH",
+			"PATHEXT=.EXE; typeset -U PATHEXT; hash p=/b/p; typeset -x PATHEXT",
+		] {
+			assert_eq!(pins(decl), 1, "zsh {decl} on {platform:?}");
+		}
+	}
+}
+
+/// zsh 5.9 empties the command hash table at `local PATH` and `local path`
+/// without a value: the new special starts empty through its setter, so
+/// `hash` inside the function lists no pin and `p` finds nothing. It does
+/// so after a global `unset PATH` or `unset path` too, where `local PATH`
+/// and `typeset PATH` in a function make a new special over the unset one.
+/// On a Windows engine a new local `PATHEXT` empties it too. A global
+/// `PATH` that `typeset -h` hid stays hidden through `unset PATH` or `unset
+/// path` (and a later assignment), so there `local PATH` and `typeset
+/// PATH` make a plain parameter and keep the pin, and `local +h PATH` is
+/// the special; `local +h PATH` over the set hidden `PATH` is too, and
+/// `local path` is a new special either way. The engine kept the pin until
+/// the function returned. The controls: `local FOO`, `typeset -g PATH` and
+/// `local -h PATH` (a plain parameter that hides the special) keep the
+/// pin, with `PATH` set and after `unset PATH`, as do `local PATH` at the
+/// top level after `unset PATH` (no new level), `local PATH` or `typeset
+/// PATH` after the unset of a hidden `PATH`, and `local +h PATH` over a
+/// caller's `local -h PATH` (an ordinary parameter), as in zsh 5.9, and
+/// on a Linux engine `PATHEXT` is an ordinary name. One assertion holds
+/// every case, so the controls are read even where another case fails.
+#[test]
+fn a_new_zsh_local_path_empties_the_hash_table() {
+	let in_f =
+		|unset: &str, decl: &str| format!("PATH=/a; {unset}hash p=/b/p; f() {{ {decl}; hash; }}; f");
+	for platform in [Platform::Linux, Platform::Windows] {
+		let pathext = if platform == Platform::Windows {
+			""
+		} else {
+			"p=/b/p\n"
+		};
+		let pin = "p=/b/p\n";
+		let cases = [
+			(in_f("", "local FOO"), pin),
+			(in_f("", "typeset -g PATH"), pin),
+			(in_f("", "local -h PATH"), pin),
+			(in_f("unset PATH; ", "local FOO"), pin),
+			(in_f("unset path; ", "local FOO"), pin),
+			(in_f("unset PATH; ", "local -h PATH"), pin),
+			(in_f("unset PATH; ", "typeset -g PATH"), pin),
+			("PATH=/a; unset PATH; hash p=/b/p; local PATH; hash".to_owned(), pin),
+			(in_f("typeset -h PATH; unset PATH; ", "local PATH"), pin),
+			(in_f("typeset -h PATH=/q; unset PATH; ", "local PATH"), pin),
+			(in_f("typeset -h PATH; unset path; ", "local PATH"), pin),
+			(in_f("typeset -h PATH; unset PATH; PATH=/c; ", "local PATH"), pin),
+			(in_f("typeset -h PATH; unset PATH; (( PATH = 3 )); ", "local PATH"), pin),
+			(in_f("typeset -h PATH; unset PATH; export PATH=/c; ", "local PATH"), pin),
+			(in_f("typeset -h PATH; g() { unset PATH; }; g; ", "local PATH"), pin),
+			(in_f("typeset -h PATH; unset PATH; ", "typeset PATH"), pin),
+			(
+				"PATH=/a; hash p=/b/p; g() { local +h PATH; hash; }; f() { local -h PATH; g; }; f"
+					.to_owned(),
+				pin,
+			),
+			(in_f("", "local PATH"), ""),
+			(in_f("", "local path"), ""),
+			(in_f("", "local PATHEXT"), pathext),
+			(in_f("unset PATH; ", "local PATH"), ""),
+			(in_f("unset path; ", "local PATH"), ""),
+			(in_f("unset PATH; ", "typeset PATH"), ""),
+			(in_f("unset PATH; ", "local path"), ""),
+			(in_f("typeset -h PATH; unset PATH; ", "local +h PATH"), ""),
+			(in_f("typeset -h PATH; ", "local +h PATH"), ""),
+			(in_f("typeset -h PATH; unset PATH; ", "local path"), ""),
+		];
+		let seen: Vec<(&str, String)> = cases
+			.iter()
+			.map(|(src, _)| (src.as_str(), run_on(ModeId::Zsh, platform, src)))
+			.collect();
+		let want: Vec<(&str, String)> = cases
+			.iter()
+			.map(|(src, out)| (src.as_str(), (*out).to_owned()))
+			.collect();
+		assert_eq!(
+			seen, want,
+			"controls `local FOO`, `typeset -g PATH`, `local -h PATH`, a top-level `local PATH` and \
+			 `local PATH` after the unset of a hidden `PATH`, then `local PATH`, `local path`, \
+			 `local PATHEXT` and `local +h PATH`, with `PATH` set and after an unset, on {platform:?}"
+		);
+	}
+}
+
+/// zsh 5.9 assigns a temporary `PATH` through its setter, which empties
+/// the command hash table, only for a builtin or a function, and only once
+/// the command's redirections succeed; the end of a builtin's temporary
+/// scope does not empty it again. So `PATH=$C hash p=$B/p; p` runs the new
+/// pin, and `PATH=$C p` of an external, a `PATH=$C : < missing` whose
+/// redirection fails and `PATH=$C command :` (an external to zsh) keep the
+/// caller's pin. The engine emptied the table at every temporary `PATH`
+/// and again at the end of each. bash 5.2.37 empties it for every
+/// temporary `PATH`, at its end too. The controls: `PATH=$C :` and
+/// `PATH=$C g` of a function empty it, and so does the end of a function
+/// that made a pin; on a Windows engine `PATHEXT=.COM :` does too, and on a
+/// Linux engine `PATHEXT` is an ordinary name.
+#[test]
+fn a_temporary_zsh_path_empties_the_hash_table_for_a_builtin_or_function_only() {
+	for platform in [Platform::Linux, Platform::Windows] {
+		let pathext = if platform == Platform::Windows {
+			""
+		} else {
+			"p=/b/p\n"
+		};
+		let zsh = [
+			"PATH=/a; hash p=/b/p; PATH=/c :; hash",
+			"PATH=/a; hash p=/b/p; g() { :; }; PATH=/c g; hash",
+			"PATH=/a; g() { hash p=/b/p; }; PATH=/c g; hash",
+			"PATH=/a; hash p=/b/p; PATHEXT=.COM :; hash",
+			"PATH=/a; PATH=/c hash p=/b/p; hash",
+			"PATH=/a; hash p=/b/p; PATH=/c p; hash",
+			"PATH=/a; hash p=/b/p; PATH=/c : < /nonexistent/x; hash",
+			"PATH=/a; hash p=/b/p; PATH=/c command :; hash",
+		];
+		let bash = [
+			"PATH=/a; hash -p /b/p p; PATH=/c p; hash -t p; echo \"[$?]\"",
+			"PATH=/a; PATH=/c hash -p /b/p p; hash -t p; echo \"[$?]\"",
+		];
+		let seen: Vec<String> = zsh
+			.iter()
+			.map(|src| run_on(ModeId::Zsh, platform, src))
+			.chain(bash.iter().map(|src| run_on(ModeId::Bash, platform, src)))
+			.collect();
+		assert_eq!(
+			seen,
+			vec![
+				"", "", "", pathext, "p=/b/p\n", "p=/b/p\n", "p=/b/p\n", "p=/b/p\n", "[1]\n", "[1]\n"
+			],
+			"zsh controls `PATH=/c :`, `PATH=/c g`, a pin made in `g` and `PATHEXT=.COM :`, then \
+			 `PATH=/c hash`, an external, a failed redirection and `command :`; then bash for an \
+			 external and `hash`, on {platform:?}"
+		);
+	}
+}
+
+/// zsh 5.9 empties the command hash table at `unset path` only when `PATH`
+/// holds a value: after `unset path` or `unset PATH`, a pin made with `hash
+/// p=$B/p` survives a second `unset path` (or `unset PATH`), and `p` runs
+/// it. The engine emptied the table at every `unset path`. The control:
+/// `unset path` of a set `PATH` empties it.
+#[test]
+fn a_second_zsh_unset_of_path_keeps_the_hash_pin() {
+	for platform in [Platform::Linux, Platform::Windows] {
+		let seen: Vec<String> = [
+			"PATH=/a; hash p=/b/p; unset path; hash",
+			"PATH=/a; unset path; hash p=/b/p; unset PATH; hash",
+			"PATH=/a; unset path; hash p=/b/p; unset path; hash",
+			"PATH=/a; unset PATH; hash p=/b/p; unset path; hash",
+		]
+		.iter()
+		.map(|src| run_on(ModeId::Zsh, platform, src))
+		.collect();
+		assert_eq!(
+			seen,
+			vec!["", "p=/b/p\n", "p=/b/p\n", "p=/b/p\n"],
+			"control `unset path` of a set `PATH`, then a second unset by each name, on {platform:?}"
+		);
+	}
+}
+
+/// bash 5.2.37 runs its hook for the word `declare` or `local` is given,
+/// not for the variable a name reference leads to: after `declare -n
+/// ref=PATH` and `hash -p $B/p p`, `declare ref`, `declare -x ref` and a
+/// function's `local ref` keep the pin. The engine emptied the table. The
+/// control: `declare PATH` empties it.
+#[test]
+fn a_bash_declaration_through_a_reference_to_path_keeps_the_hash_pin() {
+	for platform in [Platform::Linux, Platform::Windows] {
+		let seen: Vec<String> = [
+			"declare PATH; hash -t p; echo \"[$?]\"",
+			"declare ref; hash -t p; echo \"[$?]\"",
+			"declare -x ref; hash -t p; echo \"[$?]\"",
+			"f() { local ref; hash -t p; echo \"[$?]\"; }; f",
+		]
+		.iter()
+		.map(|rest| {
+			let src = format!("PATH=/a; declare -n ref=PATH; hash -p /b/p p; {rest}");
+			run_on(ModeId::Bash, platform, &src)
+		})
+		.collect();
+		assert_eq!(
+			seen,
+			vec!["[1]\n", "/b/p\n[0]\n", "/b/p\n[0]\n", "/b/p\n[0]\n"],
+			"control `declare PATH`, then `declare ref`, `declare -x ref` and `local ref`, on \
+			 {platform:?}"
+		);
+	}
+}
+
+/// bash 5.2.37 runs its hook at `unset PATH` of a name that holds no
+/// value, unless the `unset` removes a function of that name instead:
+/// after `PATH() { :; }`, `unset PATH` keeps a `hash -p` pin and `unset -v
+/// PATH` drops it. `unset 'PATH[0]'` unsets a scalar `PATH` and drops the
+/// pin, while `unset 'PATH[1]'` is an error that keeps it. The engine
+/// emptied the table before it removed the function, and kept the pin at
+/// `PATH[0]`. The controls: `unset PATH` with no function and `unset -v
+/// PATH` drop the pin, and `unset -f PATH` and `unset 'PATH[1]'` keep it.
+#[test]
+fn a_bash_unset_empties_the_hash_table_only_when_it_unsets_path() {
+	for platform in [Platform::Linux, Platform::Windows] {
+		let seen: Vec<String> = [
+			"unset PATH; hash -p /b/p p; unset PATH",
+			"unset PATH; PATH() { :; }; hash -p /b/p p; unset -v PATH",
+			"PATH=/a; PATH() { :; }; hash -p /b/p p; unset -f PATH",
+			"PATH=/a; hash -p /b/p p; unset 'PATH[1]'",
+			"unset PATH; PATH() { :; }; hash -p /b/p p; unset PATH",
+			"PATH=/a; hash -p /b/p p; unset 'PATH[0]'",
+		]
+		.iter()
+		.map(|src| run_on(ModeId::Bash, platform, &format!("{src}; hash -t p; echo \"[$?]\"")))
+		.collect();
+		assert_eq!(
+			seen,
+			vec!["[1]\n", "[1]\n", "/b/p\n[0]\n", "/b/p\n[0]\n", "/b/p\n[0]\n", "[1]\n"],
+			"controls `unset PATH`, `unset -v PATH`, `unset -f PATH` and `unset 'PATH[1]'`, then \
+			 `unset PATH` that removes the function and `unset 'PATH[0]'`, on {platform:?}"
+		);
+	}
+}

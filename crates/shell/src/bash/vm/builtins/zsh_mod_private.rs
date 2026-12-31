@@ -170,6 +170,14 @@ fn declare(ctx: &mut Ctx<'_, '_>, ops: &mut Ops, args: &[BString], base: usize) 
 		if matches!(plan, Plan::Refuse) {
 			ctx.usage(format!("can't change scope of existing param: {}", BStr::new(pname)));
 			failed = true;
+			// zsh 5.9 empties the command hash table when `private`
+			// refuses `PATH` or its tied array `path`, with a value or
+			// without, and over a local of the function too: `hash
+			// p=$B/p; f() { private PATH=$C; }; f; p` runs `$A/p`, not the
+			// pin.
+			if matches!(pname.as_slice(), b"PATH" | b"path") {
+				super::flush_hash(&mut ctx.k.root, ctx.cx.store, ctx.vp)?;
+			}
 		}
 	}
 	Ok(Outcome { status: outcome.status | i32::from(failed), control: Control::None })
