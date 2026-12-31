@@ -97,7 +97,7 @@ describe("bash git push cache invalidation", () => {
 		const text = vi.spyOn(github, "text").mockResolvedValue("diff --git a/old.ts b/old.ts\n");
 		const revision = { baseRefName: "main", baseRefOid: "base-sha", headRefOid: "head-sha" };
 		vi.spyOn(github, "json").mockImplementation(async (_cwd, args) =>
-			args[0] === "api" ? ({ object: { sha: "main-tip" } } as never) : ({ ...revision } as never),
+			args[0] === "api" ? ({ merge_base_commit: { sha: "merge-base" } } as never) : ({ ...revision } as never),
 		);
 		await getOrFetchPrDiff({ cwd, repo: REPO, number: 7, cacheAuthKey: DIFF_AUTH });
 		seed(REPO, "other-credential");

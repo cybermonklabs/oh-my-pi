@@ -368,15 +368,16 @@ describe("getOrFetchPrDiff after a push", () => {
 
 	/**
 	 * Pull request 90 of owner/repo, too large for `gh pr diff`; each read names the gh calls it made. Its base
-	 * branch's name needs escaping in an API path; `baseTip` is that branch's live tip, or an error reading it.
+	 * branch's name needs escaping in an API path; `mergeBase` is its live merge base, or an error reading it.
 	 */
 	function largePullRequest() {
 		const pr = {
 			head: "1".repeat(40),
-			baseTip: "b".repeat(40) as string | Error,
+			mergeBase: "b".repeat(40) as string | Error,
 			marker: "first",
 		};
 		const calls: string[] = [];
+		let baseCommits = 0;
 		vi.spyOn(github, "text").mockImplementation(async (_cwd, args) => {
 			if (args.slice(0, 3).join(" ") !== "pr diff 90") throw new Error(`unexpected gh call: ${args.join(" ")}`);
 			calls.push("pr diff");
@@ -391,10 +392,17 @@ describe("getOrFetchPrDiff after a push", () => {
 				return { baseRefName: "stack/part#1", baseRefOid: "a".repeat(40), headRefOid: pr.head } as never;
 			}
 			const endpoint = args.find(arg => arg.startsWith("/repos/"));
-			if (endpoint === "/repos/owner/repo/git/ref/heads/stack/part%231") {
-				calls.push("base tip");
-				if (pr.baseTip instanceof Error) throw pr.baseTip;
-				return { ref: "refs/heads/stack/part#1", object: { sha: pr.baseTip, type: "commit" } } as never;
+			if (endpoint === `/repos/owner/repo/compare/stack/part%231...${pr.head}`) {
+				calls.push("merge base");
+				if (pr.mergeBase instanceof Error) throw pr.mergeBase;
+				// The base branch gains a commit before each look at it.
+				baseCommits += 1;
+				return {
+					behind_by: baseCommits,
+					merge_base_commit: { sha: pr.mergeBase },
+					commits: [],
+					files: [],
+				} as never;
 			}
 			if (endpoint === "/repos/owner/repo/pulls/90") {
 				calls.push("pull");
@@ -427,11 +435,11 @@ describe("getOrFetchPrDiff after a push", () => {
 		return { pr, read };
 	}
 
-	const probe = ["revision", "base tip"];
+	const probe = ["revision", "merge base"];
 	const diffFetch = ["pr diff", "pull", "files"];
 	const fullRead = [...probe, ...diffFetch, ...probe];
 
-	it("rereads a large diff whose revision did not move without fetching it again", async () => {
+	it("rereads a large diff without fetching it again while only the base branch moves", async () => {
 		const { pr, read } = largePullRequest();
 		expect(await read()).toEqual({ calls: fullRead, files: ["src/first.ts"] });
 
@@ -446,28 +454,28 @@ describe("getOrFetchPrDiff after a push", () => {
 		expect(await read()).toEqual({ calls: fullRead, files: ["src/head-moved.ts"] });
 	});
 
-	it("fetches the diff again after a push that moved only the base branch", async () => {
+	it("fetches the diff again after a push to the base branch that moved the merge base", async () => {
 		const { pr, read } = largePullRequest();
 		await read();
 
 		// The stacked parent's commits land on the base branch: the merge base moves and the diff shrinks,
 		// while the pull request's base and head commits stay as they were.
 		invalidatePullRequestsForRepo("owner/repo");
-		pr.baseTip = "c".repeat(40);
+		pr.mergeBase = "c".repeat(40);
 		pr.marker = "base-moved";
 		expect(await read()).toEqual({ calls: fullRead, files: ["src/base-moved.ts"] });
 	});
 
 	it("keeps the diff of a pull request whose base branch was deleted", async () => {
 		const { pr, read } = largePullRequest();
-		pr.baseTip = new Error("gh: Not Found (HTTP 404)");
+		pr.mergeBase = new Error("gh: Not Found (HTTP 404)");
 		expect(await read()).toEqual({ calls: fullRead, files: ["src/first.ts"] });
 		expect(await read()).toEqual({ calls: probe, files: ["src/first.ts"] });
 	});
 
-	it("reads the diff live and keeps no copy when the base branch's tip cannot be read", async () => {
+	it("reads the diff live and keeps no copy when the merge base cannot be read", async () => {
 		const { pr, read } = largePullRequest();
-		pr.baseTip = new Error("gh: Resource not accessible by integration (HTTP 403)");
+		pr.mergeBase = new Error("gh: Resource not accessible by integration (HTTP 403)");
 		expect(await read()).toEqual({ calls: [...probe, ...diffFetch], files: ["src/first.ts"] });
 		expect(await read()).toEqual({ calls: [...probe, ...diffFetch], files: ["src/first.ts"] });
 	});

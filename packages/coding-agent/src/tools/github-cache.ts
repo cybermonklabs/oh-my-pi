@@ -607,10 +607,10 @@ export function invalidateAllForRepo(repo?: string): void {
 
 /**
  * Drop live PR and MR view rows after a push, leaving issues and retained snapshots alone. Diff rows
- * stay: one answers only while its live revision probe matches it (GitHub: the pull request's base and
- * head commits and its base branch's tip; GitLab: the refs of the diff version GitLab serves), so a push
- * that moves what the diff is computed from fetches it again, and a push to another branch leaves a
- * large diff's single fetch alone.
+ * stay: one answers only while its live revision probe matches it (GitHub: the pull request's head
+ * commit and its live merge base; GitLab: the refs of the diff version GitLab serves), so a push that
+ * moves what the diff is computed from fetches it again, and any other push leaves a large diff's
+ * single fetch alone.
  */
 export function invalidatePullRequestsForRepo(repo: string): void {
 	invalidateRows("invalidatePullRequestsForRepo", db => {

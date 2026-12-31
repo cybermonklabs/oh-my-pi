@@ -439,45 +439,52 @@ interface GhPrRevision {
 	headRefOid?: string;
 }
 
-interface GhGitRef {
-	object?: { sha?: string };
+interface GhCompare {
+	merge_base_commit?: { sha?: string };
 }
 
-/** Stands for the tip of a base branch that no longer exists, and so no longer moves. */
-const BASE_BRANCH_GONE = "-";
-
 /**
- * The live tip of a pull request's base branch. GitHub's `baseRefOid` is the base as of the last
- * push to the head, so a push to the base branch leaves it, though it can move the merge base and
- * with it the diff (a stacked pull request's parent landing, say).
+ * The live merge base of a pull request's head and its base branch, which its diff is computed from.
+ * GitHub's `baseRefOid` is the base as of the last push to the head, so a push to the base branch
+ * leaves it, though it can move the merge base (a stacked pull request's parent landing, say). The
+ * base branch's tip is no key either: it moves with every push to that branch, and most leave the
+ * diff as it was. The second page of one commit holds no file and no patch. `baseRefOid` stands in
+ * for a base branch that no longer exists, and so no longer moves.
  */
-async function fetchBaseBranchTip(
+async function fetchMergeBase(
 	cwd: string,
 	repo: string,
-	branch: string,
+	pull: { baseRefName: string; baseRefOid: string; headRefOid: string },
 	signal: AbortSignal | undefined,
 ): Promise<string | undefined> {
 	const ref = parseRepoRef(repo);
-	const path = branch.split("/").map(encodeURIComponent).join("/");
+	const branch = pull.baseRefName.split("/").map(encodeURIComponent).join("/");
 	try {
-		const tip = await github.json<GhGitRef>(
+		const compared = await github.json<GhCompare>(
 			cwd,
-			["api", ...ghApiHostArgs(ref), "--method", "GET", `/repos/${ref.slug}/git/ref/heads/${path}`],
+			[
+				"api",
+				...ghApiHostArgs(ref),
+				"--method",
+				"GET",
+				`/repos/${ref.slug}/compare/${branch}...${pull.headRefOid}`,
+				"-F",
+				"per_page=1",
+				"-F",
+				"page=2",
+			],
 			signal,
 			{ repoProvided: true },
 		);
-		const sha = tip.object?.sha;
+		const sha = compared.merge_base_commit?.sha;
 		return typeof sha === "string" && sha ? sha : undefined;
 	} catch (err) {
-		if (/\bHTTP 404\b/.test(err instanceof Error ? err.message : String(err))) return BASE_BRANCH_GONE;
+		if (/\bHTTP 404\b/.test(err instanceof Error ? err.message : String(err))) return pull.baseRefOid;
 		throw err;
 	}
 }
 
-/**
- * Key of the diff GitHub serves now: the pull request's base and head commits, and the live tip of
- * its base branch.
- */
+/** Key of the diff GitHub serves now: the pull request's head commit and its live merge base. */
 async function fetchPrRevision(
 	cwd: string,
 	repo: string,
@@ -498,9 +505,8 @@ async function fetchPrRevision(
 	) {
 		return undefined;
 	}
-	const baseTip = await fetchBaseBranchTip(cwd, repo, baseRefName, signal);
-	if (baseTip === undefined) return undefined;
-	return `${baseRefOid}:${headRefOid}:${baseTip}`;
+	const mergeBase = await fetchMergeBase(cwd, repo, { baseRefName, baseRefOid, headRefOid }, signal);
+	return mergeBase === undefined ? undefined : `${mergeBase}:${headRefOid}`;
 }
 
 /**
