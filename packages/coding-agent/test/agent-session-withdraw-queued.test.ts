@@ -3518,8 +3518,10 @@ describe("AgentSession tagged queue withdrawal", () => {
 					await setup.reached;
 					other = session.agent.prompt("another task");
 					await otherStreaming.promise;
-					claims = watchClaims();
 					setup.release();
+					// The session sees the other run before it asks the agent, and the card waits for that run.
+					await sending;
+					refused.resolve(withdraw(session, [TAG]));
 				} else {
 					await streaming.promise;
 					const parked = nextIdleWait(session);
@@ -3537,7 +3539,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 					finish.resolve();
 				}
 				const result = await withTimeout(refused.promise, 10_000, "the agent did not refuse the card's run");
-				claims.mockRestore();
+				claims?.mockRestore();
 				finishOther.resolve();
 				await Promise.all([running, sending, other]);
 				await settle(session);
