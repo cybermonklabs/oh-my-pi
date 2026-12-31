@@ -9720,7 +9720,6 @@ export class SessionManager {
 	 * kept.
 	 */
 	#reportBatchFailure(error: Error, batch: AtomicEntryBatch): void {
-		if (batch.reportedLive) return;
 		this.#notifyPersistenceErrorObservers(error, batch);
 	}
 
