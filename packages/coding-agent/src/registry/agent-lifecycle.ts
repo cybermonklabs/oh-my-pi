@@ -493,7 +493,9 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * agent `parked`. No-op unless the id is adopted and live. A session that
 	 * still owes turns to IRC messages is kept, since parking would drop them:
 	 * the TTL timer is re-armed, and the idle cap runs again once its wakes end.
-	 * A session with a turn in flight, or no longer idle, is kept too.
+	 * A session with a turn in flight, or no longer idle, is kept too. A session homed on another thread is asked
+	 * there ({@link AgentSessionHandle.holdForPark}): a quiet home holds the turns the session would start by itself
+	 * until the park disposes it, or releases the hold when it keeps it.
 	 *
 	 * The session is detached (and status flipped to `parked`) *before*
 	 * `session.dispose()` so concurrent {@link ensureLive}/peer sends never
@@ -533,6 +535,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		};
 
 		park.promise = (async () => {
+			// Set once the session's home may hold its self-started turns for this park: from the ask until the home
+			// answers that it holds none. A park that keeps the session releases the hold, also when the ask failed
+			// after the home took it; a park that disposes the session ends it with the dispose.
+			let mayHold = false;
 			try {
 				// Yield so a same-tick ensureLive/hub-send can cancel before we
 				// commit to dispose. Deterministic with Promise microtasks; no timers.
@@ -546,14 +552,22 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				if (owner?.ref !== ref) return;
 
 				// The timer and the idle cap read this thread's copy of the wake state before they park. A session
-				// homed on another thread mirrors what its home last published, which can lag a wake the home has
-				// started: ask the home before anything is detached.
+				// homed on another thread mirrors what its home last published, which can lag a wake or turn the home
+				// has started: ask the home before anything is detached. A quiet home also holds every turn the session
+				// would start by itself, so none starts between its answer and the dispose.
 				let wakesPending: boolean;
+				let homeTurnInFlight = false;
 				if (isLocalAgentSession(session)) {
 					wakesPending = session.ircWakesPending;
 				} else {
+					mayHold = true;
 					try {
-						wakesPending = await session.ircWakesPendingNow();
+						const hold = await session.holdForPark();
+						mayHold = hold.held;
+						wakesPending = hold.wakesPending;
+						// It counts work the home scheduled (an idle delivery waiting for a compaction), which starts its
+						// turn by itself.
+						homeTurnInFlight = hold.turnInFlight;
 					} catch (error) {
 						logger.warn("AgentLifecycleManager.park: the session's home did not answer for its IRC wakes", {
 							id,
@@ -573,7 +587,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				// Nor may a park dispose a session in the middle of a turn. A turn can start without ensureLive (a person
 				// typing into the focused agent prompts its session directly), so nothing cancels this park; for a session
 				// homed on another thread, its run state reaches this thread only after the run starts there.
-				if (session.turnInFlight || ref.status !== "idle") {
+				if (homeTurnInFlight || session.turnInFlight || ref.status !== "idle") {
 					// The idle cap skips an agent while its park is in flight: end this park before the cap runs again.
 					// The cap then neither counts nor parks the agent while its turn is in flight, and runs again when
 					// the turn ends, also when it ends before it starts (a refused prompt changes no status).
@@ -608,6 +622,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 					logger.warn("AgentLifecycleManager.park: session dispose failed", { id, error: String(error) });
 				}
 			} finally {
+				// A park that keeps the session gives its home back the turns it held; a dispose ends them instead.
+				if (mayHold && !park.detached) this.#releaseParkHold(id, session);
 				// Only clear if we are still the in-flight entry (a later park would
 				// have replaced us only after we resolved).
 				if (this.#parks.get(id) === park) this.#parks.delete(id);
@@ -616,6 +632,16 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 
 		this.#parks.set(id, park);
 		return park.promise;
+	}
+
+	/** Give `session`'s home back the turns a park held ({@link AgentSessionHandle.releaseParkHold}). */
+	#releaseParkHold(id: string, session: AgentSessionHandle): void {
+		session.releaseParkHold().catch(error => {
+			logger.warn("AgentLifecycleManager.park: the session's home did not take back its held turns", {
+				id,
+				error: String(error),
+			});
+		});
 	}
 
 	/** Fence this exact ref until the retiring thread can no longer own its transcript. */
