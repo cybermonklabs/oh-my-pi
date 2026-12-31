@@ -56,18 +56,24 @@ function gatedSessionStub() {
 }
 
 /**
- * A session stub whose IRC wake state the test sets. `state.mirrored` is what {@link AgentSession.ircWakesPending}
- * reads on this thread, `state.home` what the session's home thread answers now
- * ({@link AgentSession.ircWakesPendingNow}); `homedOn` other than `main` makes it the handle of a session homed on
- * another thread.
+ * A session stub whose IRC wake state and turn state the test sets. `state.mirrored` is what
+ * {@link AgentSession.ircWakesPending} reads on this thread, `state.home` what the session's home thread answers now
+ * ({@link AgentSession.ircWakesPendingNow}), `state.turn` what {@link AgentSession.turnInFlight} reads (counted in
+ * `state.turnReads`); `homedOn` other than `main` makes it the handle of a session homed on another thread.
  */
 function wakeStateStub(homedOn = "main") {
 	const stub = makeSessionStub();
 	const listeners = new Set<() => void>();
-	const state = { mirrored: false, home: false, asked: 0 };
+	const state = { mirrored: false, home: false, asked: 0, turn: false, turnReads: 0 };
 	Object.defineProperties(stub.session, {
 		instanceKey: { value: `${homedOn}:1` },
 		ircWakesPending: { get: () => state.mirrored },
+		turnInFlight: {
+			get: () => {
+				state.turnReads++;
+				return state.turn;
+			},
+		},
 	});
 	Object.assign(stub.session, {
 		ircWakesPendingNow: async () => {
@@ -81,13 +87,21 @@ function wakeStateStub(homedOn = "main") {
 			};
 		},
 	});
+	const notify = () => {
+		for (const listener of [...listeners]) listener();
+	};
 	/** Changes the wake state at home and on this thread at once, and tells the observers, as the session does. */
 	const set = (pending: boolean) => {
 		state.mirrored = pending;
 		state.home = pending;
-		for (const listener of [...listeners]) listener();
+		notify();
 	};
-	return { ...stub, state, set };
+	/** Starts or ends a turn in flight with no status change (a prompt's setup), and tells the observers. */
+	const setTurn = (inFlight: boolean) => {
+		state.turn = inFlight;
+		notify();
+	};
+	return { ...stub, state, set, setTurn };
 }
 
 /**
@@ -440,6 +454,32 @@ describe("AgentLifecycleManager", () => {
 			expect(isLive("Prompted-Old")).toBe(true);
 			expect(registry.get("Prompted-New")).toMatchObject({ status: "parked", session: null });
 			expect(remote.calls).not.toContain("dispose");
+		});
+
+		it("neither counts nor parks agents whose turns are in flight, and parks them once their prompts fail before their turns", async () => {
+			const first = wakeStateStub();
+			const second = wakeStateStub();
+			adoptIdle("Turn-A", 2, first.session);
+			adoptIdle("Turn-B", 2, second.session);
+			await flushAsync();
+			// Both begin a prompt, whose setup takes a while; then an adoption lowers the cap to 1.
+			first.setTurn(true);
+			second.setTurn(true);
+			adoptIdle("Turn-C", 1);
+			await settleLink();
+			const liveWhileInFlight = ["Turn-A", "Turn-B", "Turn-C"].filter(isLive);
+			const turnReads = first.state.turnReads + second.state.turnReads;
+			// Both prompts fail before their turns start: no status changes, only the turn state. (This also ends a
+			// chain of parks that each give way to a turn, so the expectations below fail instead of hanging.)
+			first.setTurn(false);
+			second.setTurn(false);
+			await flushAsync();
+			expect(liveWhileInFlight).toEqual(["Turn-A", "Turn-B", "Turn-C"]);
+			// One read each, by the cap: no park asks again and again.
+			expect(turnReads).toBe(2);
+			expect(registry.get("Turn-A")).toMatchObject({ status: "parked", session: null });
+			expect(registry.get("Turn-B")).toMatchObject({ status: "parked", session: null });
+			expect(isLive("Turn-C")).toBe(true);
 		});
 
 		it("a cap <= 0 never parks", async () => {
