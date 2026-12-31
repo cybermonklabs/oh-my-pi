@@ -4989,7 +4989,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#handoff.generateDocument(customInstructions, options),
 			removeAssistantMessageFromActiveContext: message =>
 				this.#recovery.removeAssistantMessageFromActiveContext(message),
-			dropPersistedAssistantTurn: message => this.#recovery.dropPersistedAssistantTurn(message),
+			dropPersistedAssistantTurn: (message, place, reminder) =>
+				this.#recovery.dropPersistedAssistantTurn(message, place, reminder),
 			dropPersistedAssistantTurnDurably: message => this.#recovery.dropPersistedAssistantTurnDurably(message),
 			retainTerminalFailure: message => {
 				this.#prunedTerminalFailure = message;
@@ -7773,6 +7774,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			event.type === "message_end"
 				? this.#queueMessageEndPersistence(event.message, eventPromptGeneration)
 				: undefined;
+		// Where the stored branch ends once this run's own messages are stored (the end's place, `EndPlace`): read in a
+		// reaction on the persistence tail registered now, before any await, so it runs after every write queued so far
+		// (the run's input and its replies, still being written as its end begins) and before any write queued later.
+		const endPlace =
+			event.type === "agent_end"
+				? this.#messageEndPersistenceTail.then(() => this.#recovery.storedBranchEnd())
+				: undefined;
+		// An end whose recovery never reads the place leaves no unhandled rejection behind; a reader still gets it.
+		endPlace?.catch(() => {});
 
 		if (event.type !== "agent_end") {
 			try {
@@ -8142,7 +8152,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// tool_result and corrupts message history. The handler also
 			// schedules its own retry, so a real empty stop never needs the
 			// active-goal threshold pre-empt below.
-			const emptyOutputRecovery = await this.#recovery.handleEmptyAssistantStop(msg);
+			const emptyOutputRecovery = await this.#recovery.handleEmptyAssistantStop(msg, endPlace);
 			if (emptyOutputRecovery === "continue") {
 				maintenanceRoute("empty-stop-handled");
 				endLoop({ continuing: true });
@@ -8175,7 +8185,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					}
 				}
 				maintenanceRoute("active-goal-pre-empt-checkCompaction");
-				const compactionTask = this.#maintenance.checkCompaction(msg);
+				const compactionTask = this.#maintenance.checkCompaction(msg, true, true, undefined, endPlace);
 				this.#trackPostPromptTask(compactionTask);
 				compactionResult = await compactionTask;
 				checkedCompaction = true;
@@ -8322,7 +8332,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			if (!checkedCompaction) {
 				maintenanceRoute("bottom-checkCompaction");
-				const compactionTask = this.#maintenance.checkCompaction(msg);
+				const compactionTask = this.#maintenance.checkCompaction(msg, true, true, undefined, endPlace);
 				this.#trackPostPromptTask(compactionTask);
 				compactionResult = await compactionTask;
 			}
@@ -15380,7 +15390,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				!options?.skipCompactionCheck &&
 				(lastAssistant.stopReason === "error" || lastAssistant.stopReason === "length")
 			) {
-				await this.#maintenance.checkCompaction(lastAssistant, false, false, setupAbort.signal);
+				// The recovery's place (`EndPlace`) is where the branch ends as it begins: a reminder stored after the
+				// turn it drops goes there, not after input stored while the recovery waits.
+				const place = Promise.resolve(this.#recovery.storedBranchEnd());
+				await this.#maintenance.checkCompaction(lastAssistant, false, false, setupAbort.signal, place);
 			}
 
 			await this.#prewalk.armPlanYoloIfNeeded();

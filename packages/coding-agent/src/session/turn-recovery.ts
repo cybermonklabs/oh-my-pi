@@ -435,6 +435,25 @@ export interface RecoveryCompactionResult {
 	historyRewritten?: boolean;
 }
 
+/**
+ * Where the rows of a run's end go: the entry id of the stored branch's last message once the run's own messages are
+ * stored ({@link TurnRecovery.storedBranchEnd}), read as the end began, on the session's persistence tail
+ * (`AgentSession`'s `agent_end`), or, for a prompt's recovery of an older failed turn, as that recovery begins. A row
+ * the end stores after dropping its failed turn, a retry's reminder, is stored only while the branch still ended there:
+ * a newer turn's input stored past it would read the row as its instruction.
+ */
+export type EndPlace = Promise<string | undefined>;
+
+/**
+ * Whether a stored row moves an end's place ({@link EndPlace}): a message a request carries, tool results aside. A row
+ * kept out of context does not: a display-only custom message, or a `!!` shell or `$$` Python result (rows a fork's
+ * flush can store while the run ends). The reopened session sends the same requests with it or without it.
+ */
+function movesEndPlace(entry: SessionEntry): boolean {
+	if (entry.type === "custom_message") return entry.excludeFromContext !== true;
+	return entry.type === "message" && entry.message.role !== "toolResult" && !isExcludedFromContext(entry.message);
+}
+
 type RequestBodyReadTimeoutRecovery = "not-applicable" | "handled-retry" | "handled-terminal";
 
 /**
@@ -1389,9 +1408,12 @@ export class TurnRecovery {
 		return this.#persistTerminalEmptyErrorTurn(message);
 	}
 
-	/** Handles empty terminal assistant turns and schedules bounded recovery. */
-	handleEmptyAssistantStop(message: AssistantMessage): Promise<"continue" | "terminal" | undefined> {
-		return this.#handleEmptyAssistantStop(message);
+	/**
+	 * Handles empty terminal assistant turns and schedules bounded recovery. `place` is the end's own ({@link EndPlace}):
+	 * the retry's reminder is stored there, past the dropped turn, or not at all.
+	 */
+	handleEmptyAssistantStop(message: AssistantMessage, place?: EndPlace): Promise<"continue" | "terminal" | undefined> {
+		return this.#handleEmptyAssistantStop(message, place);
 	}
 
 	/** Classifies suspicious terminal stops and schedules bounded recovery. */
@@ -1543,21 +1565,46 @@ export class TurnRecovery {
 		return true;
 	}
 
-	/** Removes a persisted failed assistant turn after its persistence slot settles ({@link discardAssistantTurn}). */
-	async dropPersistedAssistantTurn(message: AssistantMessage): Promise<void> {
+	/** The entry id of the stored branch's last message a request carries ({@link movesEndPlace}): an end's place. */
+	storedBranchEnd(): string | undefined {
+		return this.#host.sessionManager.getBranchView().findLast(movesEndPlace)?.id;
+	}
+
+	/**
+	 * Removes a persisted failed assistant turn after its persistence slot settles ({@link discardAssistantTurn}).
+	 * `reminder`, the hidden message the caller's retry sends after the dropped turn (the length-stop retry's), is stored
+	 * in the same step, after the drop, and only when the stored branch still ended at `place`, the caller's end's own
+	 * ({@link EndPlace}), as the drop began: a newer turn's input stored during the end's waits gets no reminder after it.
+	 */
+	async dropPersistedAssistantTurn(message: AssistantMessage, place?: EndPlace, reminder?: Message): Promise<void> {
 		await this.#host.waitForSessionMessagePersistence(message);
+		const end = place === undefined ? undefined : await place;
+		const atPlace = place === undefined || this.storedBranchEnd() === end;
 		this.discardAssistantTurn(message);
+		if (reminder && atPlace) this.#host.sessionManager.appendMessage(reminder);
 	}
 
 	/**
 	 * {@link dropPersistedAssistantTurn}, with the move past the turn persisted at once: a branch marker
 	 * (`discardEntryDurably`) moves the leaf on disk, so the turn cannot resurface on reload or after a process kill
-	 * when this path appends no successor, and the rows kept after the turn follow the marker.
+	 * when this path appends no successor, and the rows kept after the turn follow the marker. `reminder` is stored after
+	 * the drop on the same terms, once the drop is on disk, and only while the branch still ends where the drop left it:
+	 * a newer turn's input stored during that write gets no reminder after it either.
 	 */
-	async dropPersistedAssistantTurnDurably(message: AssistantMessage): Promise<void> {
+	async dropPersistedAssistantTurnDurably(
+		message: AssistantMessage,
+		place?: EndPlace,
+		reminder?: Message,
+	): Promise<void> {
 		await this.#host.waitForSessionMessagePersistence(message);
+		const end = place === undefined ? undefined : await place;
+		const atPlace = place === undefined || this.storedBranchEnd() === end;
 		const dropped = this.#takeOutAssistantTurn(message);
-		if (dropped) await this.#host.sessionManager.discardEntryDurably(dropped.entryId, dropped.kept);
+		// The marker and the copies are written in this step; only the write to disk is awaited.
+		const written = dropped && this.#host.sessionManager.discardEntryDurably(dropped.entryId, dropped.kept);
+		const left = this.storedBranchEnd();
+		await written;
+		if (reminder && atPlace && this.storedBranchEnd() === left) this.#host.sessionManager.appendMessage(reminder);
 	}
 
 	/** Runs recovery compaction and restores the failed turn when no rewrite occurs. */
@@ -2025,7 +2072,10 @@ export class TurnRecovery {
 		);
 	}
 
-	async #handleEmptyAssistantStop(assistantMessage: AssistantMessage): Promise<"continue" | "terminal" | undefined> {
+	async #handleEmptyAssistantStop(
+		assistantMessage: AssistantMessage,
+		place: EndPlace | undefined,
+	): Promise<"continue" | "terminal" | undefined> {
 		const providerEmptyOutput = this.#isRecoverableProviderEmptyOutput(assistantMessage);
 		if (!isEmptyAssistantStop(assistantMessage) && !providerEmptyOutput) {
 			this.#emptyStopRetryCount = 0;
@@ -2090,21 +2140,21 @@ export class TurnRecovery {
 			await this.dropPersistedAssistantTurnDurably(assistantMessage);
 			return "terminal";
 		}
-		// The reparented leaf must be durably persisted before the retry continues:
-		// the loader rebuilds the active branch from the last physical entry, so an
-		// in-memory-only reparent lets the empty stop resurface on reload or after
-		// a mid-retry process kill.
-		await this.dropPersistedAssistantTurnDurably(assistantMessage);
 		// The reminder goes to the session too, as the hidden message it is, as the length-stop retry's does
-		// (`SessionMaintenance.checkCompaction`): a reopened session sends it where the live requests did.
+		// (`SessionMaintenance.checkCompaction`): a reopened session sends it where the live requests did. The drop
+		// stores it past the dropped turn at the end's place, or not at all once a newer turn's input is stored past it.
 		const reminder: Message = {
 			role: "developer",
 			content: [{ type: "text", text: this.#emptyStopRetryReminder() }],
 			attribution: "agent",
 			timestamp: Date.now(),
 		};
+		// The reparented leaf must be durably persisted before the retry continues:
+		// the loader rebuilds the active branch from the last physical entry, so an
+		// in-memory-only reparent lets the empty stop resurface on reload or after
+		// a mid-retry process kill.
+		await this.dropPersistedAssistantTurnDurably(assistantMessage, place, reminder);
 		this.#host.agent.appendMessage(reminder);
-		this.#host.sessionManager.appendMessage(reminder);
 		logger.info("Empty-stop retry scheduled", {
 			attempt: this.#emptyStopRetryCount,
 			maxAttempts: EMPTY_STOP_MAX_RETRIES,
