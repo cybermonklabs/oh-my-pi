@@ -296,9 +296,18 @@ export interface SessionStorageBackend {
 	 * `path` before the append, which a backend that guards appends (SQL
 	 * storage that claims sessions) checks the shared backend's size against,
 	 * rejecting with `SessionWriteConflictError` when another writer changed
-	 * the file since; others ignore it.
+	 * the file since; others ignore it. A backend that leaves out lines an
+	 * append whose answer was lost already stored resolves with the bytes of
+	 * those that end at or before `expectedSize`: the index counted them
+	 * twice, and takes them back. Others resolve with nothing (zero).
 	 */
-	append(path: string, line: string, mtimeMs: number, expectedSize?: number, base?: JournalWriteBase): Promise<void>;
+	append(
+		path: string,
+		line: string,
+		mtimeMs: number,
+		expectedSize?: number,
+		base?: JournalWriteBase,
+	): Promise<void | number>;
 	/**
 	 * Append `lines`, in order, as one write that stores all of them or none.
 	 * `expectedSize` is the size this store's index held for `path` before the
@@ -308,7 +317,8 @@ export interface SessionStorageBackend {
 	 * back before COMMIT): the storage then appends them again, one
 	 * {@link append} each, each line taking its own outcome. Any other error
 	 * fails every line, and none is appended again. Optional: without it the
-	 * storage appends a path's queued lines one {@link append} each.
+	 * storage appends a path's queued lines one {@link append} each. Resolves
+	 * as {@link append} does.
 	 */
 	appendBatch?(
 		path: string,
@@ -316,7 +326,7 @@ export interface SessionStorageBackend {
 		mtimeMs: number,
 		expectedSize?: number,
 		base?: JournalWriteBase,
-	): Promise<void>;
+	): Promise<void | number>;
 	/**
 	 * Set the session's title metadata and time; its stored bytes and size stay as they are. Rejects with
 	 * `ENOENT`, writing nothing, when the store holds no session at `path`.
@@ -429,6 +439,10 @@ interface IndexAppend {
 	previous: IndexEntry | undefined;
 	/** Set when the queued op removes the path (unlink, delete, rename source). */
 	removal?: true;
+	/** Set when the op's entry keeps the size of the entry before it, grown or not (an append, a title update). */
+	relative?: true;
+	/** A rename source's frame: the destination and its frame, whose entry is this path's entry moved. */
+	movedTo?: { readonly path: string; readonly frame: IndexAppend };
 }
 
 /**
@@ -1884,7 +1898,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			if (!previous) throw enoent(path);
 			const mtimeMs = this.#allocMtimeMs();
 			this.#index.set(path, { ...previous, mtimeMs });
-			this.#pushFrame(path, { mtimeMs, previous });
+			this.#pushFrame(path, { mtimeMs, previous, relative: true });
 			const pending = this.#enqueuePath(
 				path,
 				() =>
@@ -2615,8 +2629,14 @@ export class IndexedSessionStorage implements SessionStorage {
 			if (noReplace && dstPrevious) throw eexist(dst);
 			this.#index.delete(src);
 			this.#index.set(dst, { ...entry });
-			this.#pushFrame(src, { mtimeMs: entry.mtimeMs, previous: entry, removal: true });
-			this.#pushFrame(dst, { mtimeMs: entry.mtimeMs, previous: dstPrevious });
+			const dstFrame: IndexAppend = { mtimeMs: entry.mtimeMs, previous: dstPrevious };
+			this.#pushFrame(src, {
+				mtimeMs: entry.mtimeMs,
+				previous: entry,
+				removal: true,
+				movedTo: { path: dst, frame: dstFrame },
+			});
+			this.#pushFrame(dst, dstFrame);
 			try {
 				await this.#enqueuePaths(
 					[src, dst],
@@ -2808,7 +2828,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		const previous = this.#index.get(path);
 		const size = (previous?.size ?? 0) + byteLength(line);
 		this.#setIndex(path, size, mtimeMs, previous);
-		return { mtimeMs, previous };
+		return { mtimeMs, previous, relative: true };
 	}
 
 	/**
@@ -2886,12 +2906,13 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * bytes leave the store's queued appends then, so a later write of the
 	 * batch that stalls keeps only the lines they still count. A batch that
 	 * fails otherwise fails every line: whether it stored them is unknown, so
-	 * none is appended again.
+	 * none is appended again. Bytes a write resolves with, which the store held
+	 * already and the index counted again, leave the index ({@link #uncount}).
 	 */
 	async #appendLines(path: string, lines: readonly QueuedLine[]): Promise<void> {
 		if (this.#backend.appendBatch && lines.length > 1 && appendsChain(lines)) {
 			try {
-				await this.#withBase(path, undefined, lines[0].pinOwner, base =>
+				const counted = await this.#withBase(path, undefined, lines[0].pinOwner, base =>
 					this.#backend.appendBatch!(
 						path,
 						lines.map(queued => queued.line),
@@ -2900,6 +2921,7 @@ export class IndexedSessionStorage implements SessionStorage {
 						base,
 					),
 				);
+				if (counted) this.#uncount(path, lines[0].frame, counted);
 				for (const queued of lines) queued.settled.resolve();
 				return;
 			} catch (err) {
@@ -2909,9 +2931,10 @@ export class IndexedSessionStorage implements SessionStorage {
 		for (const queued of lines) {
 			const error = queued.getError?.();
 			if (error) throw error;
-			await this.#withBase(path, undefined, queued.pinOwner, base =>
+			const counted = await this.#withBase(path, undefined, queued.pinOwner, base =>
 				this.#backend.append(path, queued.line, queued.frame.mtimeMs, queued.frame.previous?.size ?? 0, base),
 			);
+			if (counted) this.#uncount(path, queued.frame, counted);
 			queued.line = "";
 			queued.settled.resolve();
 		}
@@ -2985,6 +3008,43 @@ export class IndexedSessionStorage implements SessionStorage {
 		const untouched = pin.unknown !== undefined && sameRevision(pin.unknown, found);
 		this.#settlePin(path, owner, pin, untouched ? pin.unknown : { size: pin.size, tag: NO_JOURNAL_TAG });
 		return this.#pinOf(path, owner);
+	}
+
+	/**
+	 * Take `bytes` out of what the index counted on `path` after `frame`'s write, which found them stored already: the
+	 * entry each frame queued after it restores on failure, through the frames whose entry keeps the size of the one
+	 * before it, then the path's entry. A frame that sets the size outright (a full write, a truncation, a removal)
+	 * has its restored entry lowered, and the index past it stays; a rename's source frame hands on to the
+	 * destination: the frames queued there after the rename's, then its entry, the same way.
+	 */
+	#uncount(path: string, frame: IndexAppend, bytes: number): void {
+		const lower = (entry: IndexEntry | undefined): IndexEntry | undefined =>
+			entry && { ...entry, size: Math.max(0, entry.size - bytes) };
+		let at = path;
+		let after: IndexAppend = frame;
+		for (;;) {
+			const frames = this.#pendingFrames.get(at) ?? [];
+			const start = frames.indexOf(after);
+			let next: { path: string; frame: IndexAppend } | undefined;
+			let stopped = false;
+			for (const later of start < 0 ? [] : frames.slice(start + 1)) {
+				later.previous = lower(later.previous);
+				if (later.relative) continue;
+				if (later.movedTo) next = later.movedTo;
+				stopped = true;
+				break;
+			}
+			if (next) {
+				at = next.path;
+				after = next.frame;
+				continue;
+			}
+			if (!stopped) {
+				const entry = this.#index.get(at);
+				if (entry) this.#index.set(at, lower(entry) ?? entry);
+			}
+			return;
+		}
 	}
 
 	#restoreIndex(path: string, entry: IndexEntry | undefined): void {

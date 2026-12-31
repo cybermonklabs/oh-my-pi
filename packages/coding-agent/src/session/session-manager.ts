@@ -10475,8 +10475,9 @@ export class SessionManager {
 	 * writer's and is never replaced: the hold ends with a warning. A stored
 	 * file that cannot be read keeps the hold without a write. A copy appends
 	 * what the file lacks instead, whatever the host changed there
-	 * ({@link #appendHeld}). Never rejects: a refusal is latched and keeps the
-	 * hold.
+	 * ({@link #appendHeld}). Never rejects: a refusal of the store, an outage
+	 * or a permission refusal alike, is latched and keeps the hold; any other
+	 * failure ends it.
 	 */
 	async #sendHeld(): Promise<void> {
 		const sessionFile = this.#sessionFile;
@@ -10528,7 +10529,11 @@ export class SessionManager {
 			this.#heldSent(body);
 		} catch (error) {
 			this.#noteDiskFailure(error);
-			if (!isSessionStoreOutage(error)) this.#dropHeld(sessionFile, toError(error).message);
+			// A refusal of the store keeps the hold: an outage ends when the store comes back, and a permission
+			// refusal (a read-only transaction, 25006 or 1792, that one pooled connection keeps while the others take
+			// writes) ends when the send meets a connection that takes writes. A closed session has no next write of
+			// its own, so the hold stays in the store queue and the next landed write sends it again.
+			if (!isSessionStoreWriteRefusal(error)) this.#dropHeld(sessionFile, toError(error).message);
 		} finally {
 			release?.();
 		}

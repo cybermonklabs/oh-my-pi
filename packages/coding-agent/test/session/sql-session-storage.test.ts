@@ -159,8 +159,9 @@ function capturingClient(
 				if (transaction !== null && sql === READ_ONLY_READ && server.setting && server.resetVal) {
 					return [{ setting: server.setting, reset_val: server.resetVal }];
 				}
-				if (sql === "SELECT @@max_allowed_packet AS max_packet") {
-					return [{ max_packet: server.maxPacket ?? 64 * 1024 * 1024 }];
+				if (sql.startsWith("SELECT @@GLOBAL.max_allowed_packet")) {
+					const packet = server.maxPacket ?? 64 * 1024 * 1024;
+					return [{ max_packet: packet, session_packet: packet }];
 				}
 				// MySQL's start-up checks the blob, reference and id tables' keys, and the id table's columns and index:
 				// as docs/session.md gives them.

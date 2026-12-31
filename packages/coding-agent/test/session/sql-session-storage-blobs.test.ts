@@ -2988,7 +2988,8 @@ describe("session blobs in the SQL session storage", () => {
 		const inserted: unknown[] = [];
 		const storage = await SqlSessionStorage.create({
 			client: mysqlStub(sql => {
-				if (sql.startsWith("SELECT @@max_allowed_packet")) return [{ max_packet: 2 * MIB }];
+				if (sql.startsWith("SELECT @@GLOBAL.max_allowed_packet"))
+					return [{ max_packet: 2 * MIB, session_packet: 2 * MIB }];
 				return undefined;
 			}, inserted),
 			claims: false,
