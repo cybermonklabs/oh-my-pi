@@ -42,6 +42,8 @@ import {
 	SessionReadConflictError,
 	type SessionStorage,
 	SessionWriteConflictError,
+	SessionWriteOutcomeUnknownError,
+	setReadBackDeadline,
 	sessionHeaderIdInPrefix,
 	sessionIdRowKey,
 	sessionLeaseId,
@@ -425,6 +427,18 @@ interface DialectQueries {
 	 * holds; SQLite's {@link growRow} returns it beside the size, in the same statement.
 	 */
 	storedEnd: Statement;
+	/**
+	 * A statement on the session row that returns only once a transaction that wrote the row ended (see
+	 * `#settleLostWrite`), in each form the dialect has. PostgreSQL's is an insert of the row that does nothing when
+	 * the row is there, which `#settleLostWrite` runs in a savepoint it rolls back: its unique check waits, as the
+	 * transaction's `lock_timeout` says, for a transaction that inserted the row or changed it and has not ended. A
+	 * share-locking read could not wait for the first: no read sees a row another transaction has not committed.
+	 * MySQL and MariaDB lock a row another transaction inserted as they lock one it changed, so there it is a
+	 * share-locking read: MySQL 8's (`FOR SHARE NOWAIT`) and MariaDB's (`LOCK IN SHARE MODE NOWAIT`) refuse at once,
+	 * for the store to retry within its bound; `waiting`, for a MySQL-family server with neither, waits as the
+	 * server's `innodb_lock_wait_timeout` says. SQLite has none.
+	 */
+	settleRow: Partial<Record<"postgres" | MysqlLockForm | "waiting", Statement>>;
 	/** Insert or replace the session row of a full write. */
 	upsertRow: Statement;
 	/** Insert the session row of a full write only when `path` has none. */
@@ -1520,6 +1534,18 @@ function isLockTimeoutError(error: unknown): boolean {
 }
 
 /**
+ * Bun's client lost the connection a statement ran on (`ERR_POSTGRES_CONNECTION_CLOSED`,
+ * `ERR_MYSQL_CONNECTION_CLOSED`): a write that failed so may have sent its `COMMIT`, which the server can still be
+ * running (see `#settleLostWrite`). Limit: PgBouncer's `08P01` "server conn crashed?" (see `PGBOUNCER_REFUSALS`),
+ * a server connection the pooler lost mid-statement, is not one: a write that fails so is read back at once, with no
+ * wait and no deadline, as before.
+ */
+function isConnectionLoss(error: unknown): boolean {
+	const code = pgErrorCode(error);
+	return code === "ERR_POSTGRES_CONNECTION_CLOSED" || code === "ERR_MYSQL_CONNECTION_CLOSED";
+}
+
+/**
  * Run `attempt`, one whole transaction that takes a lease lock with a MySQL
  * or MariaDB `NOWAIT` read, again from its start while a lock wait is
  * refused, until `boundMs` passed; the last refusal is thrown then. A
@@ -1952,6 +1978,7 @@ type PgOperation =
 	| "append"
 	| "appendBatch"
 	| "updateSessionTitle"
+	| "settle"
 	| "remove"
 	| "move"
 	| "findPathsById"
@@ -3083,6 +3110,21 @@ function buildQueries(
 				`ORDER BY start_offset DESC LIMIT 1), (SELECT ${utf8Length} FROM ${table} WHERE path = @path), 0) ` +
 				"AS stored_end",
 		),
+		settleRow:
+			adapter === "sqlite"
+				? {}
+				: mysql
+					? {
+							mysql: sql(`SELECT 1 AS settled FROM ${table} WHERE path = @path FOR SHARE NOWAIT`),
+							mariadb: sql(`SELECT 1 AS settled FROM ${table} WHERE path = @path LOCK IN SHARE MODE NOWAIT`),
+							waiting: sql(`SELECT 1 AS settled FROM ${table} WHERE path = @path LOCK IN SHARE MODE`),
+						}
+					: {
+							postgres: sql(
+								`INSERT INTO ${table} (path, content, mtime_ms, byte_len) VALUES (@path, '', 0, 0) ` +
+									"ON CONFLICT (path) DO NOTHING",
+							),
+						},
 		upsertRow: sql(
 			`INSERT INTO ${table} (${rowColumns}) VALUES (${rowValues}) ` +
 				(mysql
@@ -5112,7 +5154,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	readonly #leaseWaitBounds = new Map<string, number>();
 	/** How this MySQL-family server bounds a lease row's lock wait (see {@link MysqlLockForm}); set at start-up. */
 	#mysqlLocks: MysqlLockForm | undefined;
-	/** The version a MySQL-family server reported at start-up, as a refusal names it. */
+	/**
+	 * The version a MySQL-family server reported at start-up, read by every store: a refusal names it, and a lost
+	 * write's wait (see `#settleLostWrite`) picks its lock form by it.
+	 */
 	#mysqlVersion = "";
 	/**
 	 * PostgreSQL: whether the id table has an index on `path COLLATE "C"`
@@ -5250,12 +5295,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					);
 				}
 			}
+			if (this.#adapter === "mysql") {
+				// Read once, while the pool is free, by a store that claims sessions or not: a lost write's wait
+				// (#settleLostWrite) takes it from here, so a connection the pool gives that wait past its deadline
+				// sends no version query.
+				const [row] = (await this.#client.unsafe("SELECT VERSION() AS version")) as Array<{ version: string }>;
+				this.#mysqlVersion = String(row?.version ?? "");
+			}
 			if (this.#adapter === "mysql" && this.#gate === "row") {
 				// A claim's every lock wait must end within its bound, without session
 				// state a pooled connection would carry to another client.
-				const [row] = (await this.#client.unsafe("SELECT VERSION() AS version")) as Array<{ version: string }>;
-				const version = String(row?.version ?? "");
-				this.#mysqlVersion = version;
+				const version = this.#mysqlVersion;
 				this.#mysqlLocks = mysqlLockForm(version);
 				if (!this.#mysqlLocks) {
 					throw new Error(
@@ -6800,6 +6850,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 *   the error thrown. When the `ROLLBACK` fails, the store closes the
 	 *   connection and throws the first error.
 	 * - A refused `reserve()` is thrown as it is.
+	 * - `reservedCheck`, when given, runs with the connection once the pool
+	 *   gave it to an attempt, before anything is sent on it: what it throws
+	 *   releases the connection and is thrown, and nothing runs again.
 	 * `onAttempt` runs at the start of every attempt, before its first statement: a caller whose state records
 	 * how far an attempt got clears it there, since a run-again can fail before `work` runs and must not
 	 * be read as the attempt that ended before it.
@@ -6812,6 +6865,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		work: (transaction: SqlSessionStorageTransaction, answers: readonly SqlSessionStorageResult[]) => Promise<T>,
 		after?: readonly string[],
 		onAttempt?: () => void,
+		reservedCheck?: (connection: SqlSessionStorageReservedConnection) => void,
 	): Promise<T> {
 		const opening = mode === "read" ? this.#openings.read : this.#openings.write;
 		let endedOnce = false;
@@ -6820,6 +6874,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			const reserving = this.#client.reserve?.();
 			if (!reserving) throw new Error(PG_NO_RESERVE);
 			const reserved = await reserving;
+			// The caller's check of a connection the pool gave, before anything is sent on it (see `reservedCheck`).
+			if (reservedCheck) {
+				try {
+					reservedCheck(reserved);
+				} catch (err) {
+					await reserved.release();
+					throw err;
+				}
+			}
 			// What a failure leaves of this attempt's transaction.
 			let state: PgTransactionState = "unopened";
 			let result: T;
@@ -8698,17 +8761,23 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 							new Bun.SHA256().update(bytes.subarray(range.start, range.start + range.bytes)).digest("hex"),
 						),
 					);
-		await this.#withBlobRefs(named, allowGone =>
-			this.#fencedTransaction("writeFull", fences, async transaction => {
-				this.#wrote(path);
-				await this.#replaceRow(transaction, path, mtimeMs, title, bytes.byteLength, expectedSize);
-				// A created session also drops parts orphaned under its path.
-				await this.#replaceParts(transaction, path, bytes, kept);
-				await this.#setIdRow(transaction, path, sid);
-				// The content is replaced whole, and so are its references: dropped only after the blob rows' locks.
-				await this.#addRefs(transaction, path, named, allowGone, true);
-			}),
-		);
+		try {
+			await this.#withBlobRefs(named, allowGone =>
+				this.#fencedTransaction("writeFull", fences, async transaction => {
+					this.#wrote(path);
+					await this.#replaceRow(transaction, path, mtimeMs, title, bytes.byteLength, expectedSize);
+					// A created session also drops parts orphaned under its path.
+					await this.#replaceParts(transaction, path, bytes, kept);
+					await this.#setIdRow(transaction, path, sid);
+					// The content is replaced whole, and so are its references: dropped only after the blob rows' locks.
+					await this.#addRefs(transaction, path, named, allowGone, true);
+				}),
+			);
+		} catch (err) {
+			// Before the caller reads the path back: the lost transaction's COMMIT may still be running.
+			if (isConnectionLoss(err)) await this.#settleLostWrite(path, err);
+			throw err;
+		}
 	}
 
 	/**
@@ -8858,6 +8927,22 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			);
 		} catch (err) {
 			const removeStaged = (transaction: SqlSessionStorageTransaction) => this.#deleteParts(transaction, staging);
+			// Before the caller reads the path back, and before this write's staging set goes: the swap's COMMIT may
+			// still be running. A write whose outcome stays unknown leaves the set to the path's next full write.
+			if (isConnectionLoss(err)) {
+				const deadline = await this.#settleLostWrite(path, err);
+				// The caller's read-back now runs within the deadline the wait gave it (see withinReadBackDeadline) and
+				// decides the write's outcome. The set's removal takes a connection of the same small pool, so it waits
+				// until that deadline, when the read-back is over, and runs on its own then. One that fails, or that
+				// never runs (the process ends first), leaves the set to the path's next full write, which removes it
+				// once it is stale.
+				const cleanup = setTimeout(
+					() => void fenced(removeStaged).catch(() => undefined),
+					Math.max(0, deadline - performance.now()),
+				);
+				cleanup.unref?.();
+				throw err;
+			}
 			try {
 				if (!(err instanceof SessionLeaseFenceTimeoutError)) await fenced(removeStaged);
 				// Another check would wait for the same lock. No other write names this staging path.
@@ -8918,6 +9003,117 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const rows = (await run(transaction, this.#q.lockSize, { path })) as SizeRow[];
 		const row = rows[0];
 		return row ? this.#measured(path, row.byte_len, "lockSize.byte_len") : null;
+	}
+
+	/**
+	 * After `err`, the failure of a write of `path` whose connection ended ({@link isConnectionLoss}), maybe with
+	 * its `COMMIT` sent: wait until the database ended that write's transaction, so that no read of `path` from
+	 * then on sees the state from before a `COMMIT` the server is still running, and the caller's read-back (an
+	 * indexed store's failed publish, `SessionManager`'s) sees what the write left. Every full write of a path
+	 * inserts or changes the path's session row before it commits (`#replaceRow`), and holds that row until its
+	 * transaction ends; so a statement that waits for such a transaction ({@link DialectQueries.settleRow}), in a
+	 * transaction of its own, returns only once the lost transaction committed or rolled back. One deadline, taken
+	 * when the wait starts, {@link LEASE_CLAIM_LOCK_BOUND_MS} away as a claim's wait for a write in flight is, bounds
+	 * all of it: the wait for a connection of the store's pool (the pool can be full), the server statement (on
+	 * PostgreSQL the insert's `lock_timeout`, set to the time left; on an older MySQL-family server, which has no
+	 * `NOWAIT`, the read's own wait), and the retries of MySQL 8's and MariaDB's `NOWAIT` read. At the deadline the
+	 * store stops waiting, whatever it waits for then. The work itself is not cancelled: a statement the server still
+	 * runs goes on (an older MySQL-family server's locking read keeps its connection until it ends and its `ROLLBACK`
+	 * ran), and a read-back its caller started may still get a connection and read after that caller stopped waiting.
+	 * Only this wait checks the clock when the pool gives it a connection: one given after the deadline sends nothing
+	 * (a MySQL client without `reserve()` still sends its driver's `START TRANSACTION` and `ROLLBACK`). Returns the
+	 * deadline once the row was free, for the caller to throw `err`, and gives the caller's read-back the same deadline
+	 * ({@link setReadBackDeadline}). A row still held at the deadline, a wait still in progress then (a connection
+	 * not yet given included), or a wait that failed, leaves the write's outcome unknown:
+	 * {@link SessionWriteOutcomeUnknownError}, with `err` as its cause, is thrown. The session's first write inserts
+	 * its row, which no read sees before that write commits: PostgreSQL's wait is an insert for that reason. SQLite
+	 * needs no wait: a failed `COMMIT` is followed by the store's `ROLLBACK` on the one connection, before any read
+	 * (see `#transaction`), and the deadline returned is now.
+	 */
+	async #settleLostWrite(path: string, err: unknown): Promise<number> {
+		const { postgres, waiting, ...nowait } = this.#q.settleRow;
+		if (!postgres && !waiting) return performance.now();
+		const deadline = performance.now() + LEASE_CLAIM_LOCK_BOUND_MS;
+		const left = (): number => Math.max(1, Math.ceil(deadline - performance.now()));
+		// A connection the pool gave once the deadline passed: the wait stopped then, so it sends nothing more.
+		const lateConnection = (): void => {
+			if (performance.now() >= deadline) {
+				throw new Error("SqlSessionStorage: a lost write's wait got its connection past its deadline");
+			}
+		};
+		const settle = async (): Promise<void> => {
+			if (postgres) {
+				await this.#postgres(
+					"settle",
+					"write",
+					async transaction => {
+						await transaction.unsafe(`SET LOCAL lock_timeout = ${left()}`);
+						// The insert writes nothing that stays: it is rolled back once its unique check has waited.
+						await transaction.unsafe("SAVEPOINT omp_settle");
+						await run(transaction, postgres, { path });
+						await transaction.unsafe("ROLLBACK TO SAVEPOINT omp_settle");
+					},
+					undefined,
+					undefined,
+					// Checked once the pool gave the connection, before the transaction's opening is sent.
+					lateConnection,
+				);
+				return;
+			}
+			if (!waiting) return;
+			// The server's version was read at start-up (see init), so the wait sends no version query.
+			const form = mysqlLockForm(this.#mysqlVersion);
+			const refusing = form ? nowait[form] : undefined;
+			const reserve = this.#client.reserve?.bind(this.#client);
+			if (reserve) {
+				// One connection of the pool for the whole wait, checked before each statement on it: a connection the
+				// pool gives past the deadline sends nothing, not even a transaction's opening. The explicit
+				// transaction stays: a locking read with autocommit on may not lock.
+				const connection = await reserve();
+				let broken = false;
+				try {
+					lateConnection();
+					const read = async (statement: Statement): Promise<void> => {
+						lateConnection();
+						await connection.unsafe("START TRANSACTION");
+						try {
+							await run(connection, statement, { path });
+						} finally {
+							await connection.unsafe("ROLLBACK").catch(() => {
+								broken = true;
+							});
+						}
+					};
+					if (refusing) await retryLockRefusals(left(), () => read(refusing));
+					else await read(waiting);
+				} finally {
+					if (broken) await connection.close().catch(() => undefined);
+					else await connection.release();
+				}
+				return;
+			}
+			// A client without reserve() opens each transaction itself: the check runs first thing inside it.
+			const read = (statement: Statement): Promise<void> =>
+				this.#client.transaction(async transaction => {
+					lateConnection();
+					await run(transaction, statement, { path });
+				});
+			if (refusing) await retryLockRefusals(left(), () => read(refusing));
+			else await read(waiting);
+		};
+		let settled = false;
+		try {
+			settled = (await withinBound(settle(), left())) === "done";
+		} catch (settleError) {
+			logger.warn("SqlSessionStorage could not see a lost write's transaction end", {
+				path,
+				error: toError(settleError).message,
+			});
+		}
+		if (!settled) throw new SessionWriteOutcomeUnknownError(path, err);
+		// The caller's read-back of the write ends by the same deadline (see withinReadBackDeadline).
+		setReadBackDeadline(err, deadline);
+		return deadline;
 	}
 
 	/**
