@@ -5494,14 +5494,17 @@ function createCopilotLongContextVariant(
 	return variant;
 }
 
-/** One selectable Copilot `/models` row, capped to its default price tier; its long-context sibling goes to `variants`. */
+/**
+ * One selectable Copilot `/models` row, capped to its default price tier; its long-context sibling
+ * goes to `variants` under the id the endpoint listed.
+ */
 function mapCopilotModel(
 	entry: OpenAICompatibleModelRecord,
 	defaults: ModelSpec<Api>,
 	reference: ModelSpec<Api> | undefined,
 	providerReference: ModelSpec<Api> | undefined,
 	requestBaseUrl: string,
-	variants: ModelSpec<Api>[],
+	variants: Map<string, ModelSpec<Api>>,
 ): ModelSpec<Api> {
 	const limits = nestedRecord(entry, "capabilities", "limits");
 	const supports = nestedRecord(entry, "capabilities", "supports");
@@ -5642,7 +5645,7 @@ function mapCopilotModel(
 	}
 	if (variant) {
 		if (defaultCost && promo) variant.cost = applyCopilotPromo(variant.cost, promo);
-		variants.push(variant);
+		variants.set(String(entry.id), variant);
 		base.contextPromotionTarget = `github-copilot/${variant.id}`;
 	}
 	return base;
@@ -5679,7 +5682,7 @@ export function githubCopilotModelManagerOptions(config?: ProviderConfig): Model
 							discoverGitHubCopilotApiEndpoint(apiKey, fetchImpl, signal),
 						)) ?? baseUrl)
 					: baseUrl;
-				const longContextVariants: ModelSpec<Api>[] = [];
+				const longContextVariants = new Map<string, ModelSpec<Api>>();
 				const models = await fetchOpenAICompatibleModels<Api>({
 					api: "openai-completions",
 					provider: "github-copilot",
@@ -5708,13 +5711,12 @@ export function githubCopilotModelManagerOptions(config?: ProviderConfig): Model
 				if (models === null) return null;
 				// A real upstream id always wins over a synthesized variant with the same id.
 				const takenIds = new Set(models.map(model => model.id));
-				for (const variant of longContextVariants) {
-					if (!takenIds.has(variant.id)) {
-						takenIds.add(variant.id);
-						models.push(variant);
-					}
-				}
-				return models.sort((left, right) => left.id.localeCompare(right.id));
+				const siblings = models.flatMap(model => {
+					const listedId = isListedUnderOwnPrefix(model) ? (model.requestModelId ?? model.id) : model.id;
+					const variant = longContextVariants.get(listedId);
+					return variant && !takenIds.has(variant.id) ? [{ ...variant, requestModelId: listedId }] : [];
+				});
+				return [...models, ...siblings].sort((left, right) => left.id.localeCompare(right.id));
 			},
 		}),
 	};

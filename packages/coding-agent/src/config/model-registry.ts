@@ -42,11 +42,7 @@ import {
 	setRuntimeProviderRule,
 } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { setFallbackProviderImageBudget } from "@oh-my-pi/snapcompact";
-import {
-	isCatalogEndpointUrl,
-	isProviderCatalogEndpointUrl,
-	providerOwnsModelId,
-} from "@oh-my-pi/pi-catalog/compat/catalog-endpoint";
+import { isProviderCatalogEndpointUrl, providerOwnsModelId } from "@oh-my-pi/pi-catalog/compat/catalog-endpoint";
 import {
 	collapseBuiltVariants,
 	collapsedVariantAliasRevision,
@@ -60,6 +56,7 @@ import {
 	resolveMaxContextWindow,
 } from "@oh-my-pi/pi-catalog/compat/context-window";
 import { vendorSeedIds } from "@oh-my-pi/pi-catalog/discovery/own-prefix";
+import { isVendorEndpoint } from "@oh-my-pi/pi-catalog/discovery/vendor-endpoint";
 import { hasVertexUrlTemplate, vertexUrlTemplateValues } from "@oh-my-pi/pi-catalog/hosts";
 import { classifyModel } from "@oh-my-pi/pi-catalog/identity";
 import { getBundledModelReferenceIndex } from "@oh-my-pi/pi-catalog/identity/bundled";
@@ -302,57 +299,6 @@ const ENDPOINT_ROSTER_PROVIDER_IDS: Readonly<Record<string, true>> = Object.free
 );
 
 /**
- * `scheme//host:port` of `url`. `localhost` and the loopback addresses name one
- * host, the machine itself, so a local server reached as `localhost` is the
- * server its default `127.0.0.1` address names.
- */
-function endpointKey(url: URL): string {
-	const host = url.hostname.replace(/^\[|\]$/g, "");
-	const loopback = host === "localhost" || host === "::1" || host === "0.0.0.0" || /^127(\.\d{1,3}){3}$/.test(host);
-	return `${url.protocol}//${loopback ? "localhost" : host}:${url.port}`;
-}
-
-const vendorEndpointsByProvider = new Map<string, ReadonlySet<string>>();
-
-/**
- * {@link endpointKey}s of a provider's own endpoints: its default discovery
- * address and its bundled rows' addresses. The only templated addresses
- * (Vertex's `{location}-aiplatform`, Bedrock Mantle's `{region}`) belong to
- * providers {@link ENDPOINT_ROSTER_PROVIDER_IDS} leaves out, so none is compared.
- */
-function vendorEndpoints(providerId: string): ReadonlySet<string> {
-	const known = vendorEndpointsByProvider.get(providerId);
-	if (known) return known;
-	const endpoints = new Set<string>();
-	for (const address of [
-		getDefaultModelDiscoveryBaseUrl(providerId),
-		...getBundledModelSlice(providerId).map(row => row.baseUrl),
-	]) {
-		const url = address ? URL.parse(address) : null;
-		if (url) endpoints.add(endpointKey(url));
-	}
-	vendorEndpointsByProvider.set(providerId, endpoints);
-	return endpoints;
-}
-
-/**
- * Whether `url` reaches one of `providerId`'s own endpoints: a
- * {@link vendorEndpoints} entry, or a host its catalog entry names as its own
- * (`endpoint-hosts`, as {@link isCatalogEndpointUrl} reads it: Moonshot's China
- * host) on HTTPS's own port, since the catalog names hosts, not ports. Another
- * machine on a LAN, a regional host the catalog does not name, another port on
- * a vendor's host, or a gateway is not. Undefined when the provider names no
- * endpoint of its own.
- */
-function isVendorEndpoint(providerId: string, url: URL): boolean | undefined {
-	const endpoints = vendorEndpoints(providerId);
-	if (endpoints.size === 0) return undefined;
-	if (endpoints.has(endpointKey(url))) return true;
-	const [row] = getBundledModelSlice(providerId);
-	return row !== undefined && url.port === "" && isCatalogEndpointUrl(row, url.href);
-}
-
-/**
  * How long a redirected endpoint's model list stands: its cache lifetime, and
  * the period at which a running registry asks the endpoint again.
  */
@@ -385,8 +331,8 @@ function mergeConfiguredHeaders(
  * A hop that stays on the request's origin keeps every header; from the first hop to another origin
  * onward the request carries none of its own headers, so neither a configured header (a configured
  * `User-Agent` included) nor a credential (`authorization`, `x-api-key`, `x-goog-api-key`, a cookie)
- * follows it, even if a later hop returns; fetch adds its own defaults. fetch itself strips only
- * `authorization` there.
+ * follows it, even if a later hop returns; fetch adds its own defaults. A client certificate (`tls`)
+ * stays behind with them. fetch itself strips only `authorization` there.
  */
 function withCredentialBoundary(fetchImpl: FetchImpl): FetchImpl {
 	const bounded = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
@@ -394,7 +340,7 @@ function withCredentialBoundary(fetchImpl: FetchImpl): FetchImpl {
 		const origin = URL.parse(target)?.origin;
 		const headers = new Headers(input instanceof Request ? input.headers : undefined);
 		for (const [name, value] of new Headers(init?.headers)) headers.set(name, value);
-		let options: RequestInit = { ...init, headers, redirect: "manual" };
+		let options: BunFetchRequestInit = { ...init, headers, redirect: "manual" };
 		let left = false;
 		for (let hop = 0; hop <= 20; hop++) {
 			const response = await fetchImpl(target, options);
@@ -411,7 +357,7 @@ function withCredentialBoundary(fetchImpl: FetchImpl): FetchImpl {
 			}
 			if (!left && next.origin !== origin) {
 				left = true;
-				options = { ...options, headers: new Headers() };
+				options = { ...options, headers: new Headers(), tls: undefined };
 			}
 			target = next.toString();
 		}
@@ -3083,9 +3029,7 @@ export class ModelRegistry {
 		// A pi-native gateway and a `discovery:` entry have their own roster rules.
 		if (!baseUrl || (runtime?.transport ?? config?.transport) === "pi-native") return false;
 		if (this.#discoverableProviders.some(discovery => discovery.provider === providerId)) return false;
-		const url = URL.parse(baseUrl);
-		if (url === null) return false;
-		return isVendorEndpoint(providerId, url) === false;
+		return isVendorEndpoint(providerId, baseUrl) === false;
 	}
 
 	/**

@@ -1,9 +1,9 @@
-import { isProviderCatalogEndpointUrl } from "../compat/catalog-endpoint";
 import { seedModels } from "../compat/providers";
 import { getBundledModel, getBundledModels, isGeneratedProvider } from "../models";
 import { toModelSpec } from "../provider-models/bundled-references";
 import { getDefaultModelDiscoveryBaseUrl } from "../provider-models/cache-provider-id";
 import type { Api, ModelSpec, ThinkingConfig } from "../types";
+import { isVendorEndpoint } from "./vendor-endpoint";
 
 type EffortRouting = NonNullable<ThinkingConfig["effortRouting"]>;
 
@@ -37,11 +37,9 @@ const listedSeedProviders: Record<string, true> = {
 	"opencode-go": true,
 };
 
-/** Whether `baseUrl` is an endpoint redirected away from the provider's own: its bundled rows' or its default list's. */
+/** Whether `baseUrl` is an endpoint redirected away from the provider's own. */
 function isRedirected(provider: string, baseUrl: string | undefined): baseUrl is string {
-	if (baseUrl === undefined || isProviderCatalogEndpointUrl(provider, baseUrl)) return false;
-	const listed = getDefaultModelDiscoveryBaseUrl(provider);
-	return listed === undefined || URL.parse(listed)?.origin !== URL.parse(baseUrl)?.origin;
+	return baseUrl !== undefined && isVendorEndpoint(provider, baseUrl) !== true;
 }
 
 function seedIds(provider: string, keep: (seed: ModelSpec<Api>) => boolean): ReadonlySet<string> {
@@ -151,11 +149,9 @@ export function listingName(value: unknown): string | undefined {
 
 /**
  * The rows a provider's discovery reads, one listing at a time. Every fetcher
- * maps its listings through {@link ListingRoster.add}. At an endpoint that is not
- * the provider's own, a listing under the provider's prefix reaches the mapper
- * under its bare id, as the bare listing does, and a model listed both ways keeps
- * its bare listing in either order. {@link ListingRoster.rows} then sends each row
- * only under ids the endpoint listed.
+ * maps its listings through {@link ListingRoster.add}, so a listing under the
+ * provider's own prefix reaches the mapper under its bare id, as the bare listing
+ * does, and a model listed both ways keeps its bare listing in either order.
  */
 export class ListingRoster<TApi extends Api> {
 	readonly #rows = new Map<string, ModelSpec<TApi>>();
@@ -186,7 +182,7 @@ export class ListingRoster<TApi extends Api> {
 	 * called when neither the listing nor the catalog names it: the id as the endpoint listed it.
 	 */
 	add(listedId: string, map: (id: string, unnamed: string) => ModelSpec<TApi> | null | undefined): void {
-		const id = this.#redirected ? bareListingId(this.provider, listedId) : listedId;
+		const id = bareListingId(this.provider, listedId);
 		const prefixed = id !== listedId;
 		if (!prefixed || !this.#listed.has(id)) this.#listed.set(id, listedId);
 		const bundled = isGeneratedProvider(this.provider) && getBundledModel(this.provider, id) !== undefined;
@@ -204,15 +200,16 @@ export class ListingRoster<TApi extends Api> {
 	}
 
 	/**
-	 * The rows kept. At an endpoint redirected away from the provider's own, each is sent only under
-	 * ids that endpoint listed. A row listed under the provider's prefix is sent under that id. Every
-	 * other wire id a row carries, its routed effort variants and an authored alias's target
-	 * (`gpt-5.6-sol-pro` sends `gpt-5.6-sol`), goes out as the endpoint lists it: bare when it is
-	 * listed bare, under the prefix when it is listed only that way. An effort routed to an id the
-	 * endpoint does not list is not offered, since nothing listed serves it; a row left with no effort
-	 * does not reason. A route for `off` to an unlisted id is dropped, so thinking off is sent under
-	 * the row's own wire id. An alias whose target the endpoint does not list is not offered, except
-	 * on a roster endpoint, which serves the alias's id itself: there it is sent as it was listed.
+	 * The rows kept. At the provider's own endpoint a row listed bare stays as mapped. Every other
+	 * row is sent only under ids the endpoint listed. A row listed under the provider's prefix is
+	 * sent under that id. Every other wire id a row carries, its routed effort variants and an
+	 * authored alias's target (`gpt-5.6-sol-pro` sends `gpt-5.6-sol`), goes out as the endpoint
+	 * lists it: bare when it is listed bare, under the prefix when it is listed only that way. An
+	 * effort routed to an id the endpoint does not list is not offered, since nothing listed serves
+	 * it; a row left with no effort does not reason. A route for `off` to an unlisted id is dropped,
+	 * so thinking off is sent under the row's own wire id. An alias whose target the endpoint does
+	 * not list is not offered, except on a roster endpoint, which serves the alias's id itself: there
+	 * it is sent as it was listed.
 	 */
 	rows(): ModelSpec<TApi>[] {
 		const rows: ModelSpec<TApi>[] = [];
@@ -246,7 +243,7 @@ export class ListingRoster<TApi extends Api> {
 	}
 
 	#sentAsListed(row: ModelSpec<TApi>): ModelSpec<TApi> | undefined {
-		if (!this.#redirected) return row;
+		if (!this.#redirected && !this.#prefixed.has(row.id)) return row;
 		// The bundled row supplies what the mapper left out and the model manager would
 		// otherwise merge in unchecked: an alias's target and the effort routes.
 		const bundled = isGeneratedProvider(this.provider) ? getBundledModel<TApi>(this.provider, row.id) : undefined;

@@ -328,6 +328,39 @@ describe("ModelRegistry runtime discovery", () => {
 				await registry.refreshProvider("anthropic", "online");
 				expect(offered(registry, "anthropic")).toEqual(["claude-sonnet-4-5"]);
 			});
+
+			test("another port on the vendor's host is sent an alias it lists alone under the listed id", async () => {
+				writeRawModelsJson({});
+				const baseUrl = "https://api.openai.com:8443/v1";
+				const sent: Record<string, unknown> = {};
+				for (const listed of ["gpt-5.6-sol-pro", "openai/gpt-5.6-sol-pro"]) {
+					rewriteModelsJson({ openai: { baseUrl, ...credentials } });
+					const registry = newRegistry(listing({ [baseUrl]: [listed] }));
+					await registry.refreshProvider("openai", "online");
+					const row = registry.find("openai", "gpt-5.6-sol-pro");
+					sent[listed] = [offered(registry, "openai"), row?.requestModelId ?? row?.id];
+				}
+				expect(sent).toEqual({
+					"gpt-5.6-sol-pro": [["gpt-5.6-sol-pro"], "gpt-5.6-sol-pro"],
+					"openai/gpt-5.6-sol-pro": [["gpt-5.6-sol-pro"], "openai/gpt-5.6-sol-pro"],
+				});
+			});
+
+			test("a model the vendor lists under the provider's prefix is its catalog row, sent as listed", async () => {
+				writeRawModelsJson({ anthropic: credentials });
+				const registry = newRegistry(
+					listing({ "https://api.anthropic.com": ["anthropic/claude-sonnet-4-5", "claude-haiku-4-5"] }),
+				);
+				await registry.refreshProvider("anthropic", "online");
+				expect(offered(registry, "anthropic").filter(id => id.includes("/"))).toEqual([]);
+				const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
+				expect(registry.find("anthropic", "claude-sonnet-4-5")).toMatchObject({
+					requestModelId: "anthropic/claude-sonnet-4-5",
+					contextWindow: bundled.contextWindow,
+					maxTokens: bundled.maxTokens,
+				});
+				expect(registry.find("anthropic", "claude-haiku-4-5")?.requestModelId).toBeUndefined();
+			});
 		});
 
 		test("a model declared under the provider stays offered though its endpoint did not list it", async () => {

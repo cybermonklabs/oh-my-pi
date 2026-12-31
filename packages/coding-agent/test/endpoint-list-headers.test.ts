@@ -10,6 +10,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { setCommandConfigValuesEnabled } from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { Snowflake } from "@oh-my-pi/pi-utils";
+import { withEnv } from "../../ai/test/helpers";
 
 const ADDRESS_A = "https://list-a.example/v1";
 const ADDRESS_B = "https://list-b.example/v1";
@@ -334,6 +335,7 @@ interface Hop {
 	googKey: string | null;
 	tenant: string | null;
 	userAgent: string | null;
+	certificate: boolean;
 }
 
 /**
@@ -355,6 +357,7 @@ function followingFetch(route: (url: URL) => Response) {
 				googKey: headers.get("x-goog-api-key"),
 				tenant: headers.get("x-tenant"),
 				userAgent: headers.get("user-agent"),
+				certificate: (init as BunFetchRequestInit | undefined)?.tls?.key !== undefined,
 			});
 			const response = route(url);
 			const location = response.status >= 300 && response.status < 400 ? response.headers.get("location") : null;
@@ -435,6 +438,27 @@ test("B2b-redirect-vendor-entry: a models.yml vendor entry's list redirected to 
 		expect(hop.tenant).toBeNull();
 		expect(hop.authorization).toBeNull();
 	}
+});
+
+test("B2b-redirect-certificate: Foundry's client certificate stays on its own origin at a redirected provider", async () => {
+	const pem = (kind: string) => ["-----BEGIN ", kind, "-----\ntest\n-----END ", kind, "-----"].join("");
+	const environment = {
+		CLAUDE_CODE_USE_FOUNDRY: "1",
+		FOUNDRY_BASE_URL: FROM,
+		CLAUDE_CODE_CLIENT_CERT: pem("CERTIFICATE"),
+		CLAUDE_CODE_CLIENT_KEY: pem("PRIVATE KEY"),
+	};
+	await withEnv(environment, async () => {
+		const wire = followingFetch(
+			redirectingRoute(() => ({ data: [{ id: "claude-review-boundary" }], has_more: false })),
+		);
+		const gateway = { baseUrl: "https://boundary-gateway.example", [KEY_FIELD]: KEY_A };
+		const models = registry(writeModels({ anthropic: gateway }), wire.fetch);
+		await models.refreshProvider("anthropic", "online");
+		const presented = (origin: string) =>
+			wire.hops.filter(hop => `https://${hop.host}` === origin).map(hop => hop.certificate);
+		expect({ first: presented(FROM), second: presented(TO) }).toEqual({ first: [true], second: [false] });
+	});
 });
 
 test("B2b-redirect-user-agent: a vendor entry's configured User-Agent stays on its own origin", async () => {
