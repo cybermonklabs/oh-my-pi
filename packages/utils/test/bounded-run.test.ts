@@ -23,6 +23,7 @@ import { Process } from "@oh-my-pi/pi-natives";
 import {
 	type BoundedRunOptions,
 	type BoundedRunResult,
+	type BoundedRunStop,
 	createSupervisorScript,
 	runBounded,
 	runWithoutSupervisor,
@@ -1783,6 +1784,196 @@ process.stdout.write(JSON.stringify(result));
 	}, 30_000);
 });
 
+// A34. A caller bounds its own wait from a stop's start: the host hears of the stop as it begins, before the run ends.
+describe.skipIf(!linux)("A34: the host hears of a stop as it begins", () => {
+	/** An `onStop` that records each cause; `heard` settles at the first. */
+	function heardStops() {
+		const causes: BoundedRunStop[] = [];
+		const heard = Promise.withResolvers<void>();
+		const onStop = (cause: BoundedRunStop) => {
+			causes.push(cause);
+			heard.resolve();
+		};
+		return { causes, heard: heard.promise, onStop };
+	}
+
+	// The supervisor holds its report until the test makes a file, as one that is late to finish its stop would.
+	// Planted fault: the supervisor's notice of its stop removed, so the host hears of the memory stop only from the
+	// report.
+	test("a memory stop is heard of while the supervisor's report is held", async () => {
+		const { env, file, mark } = fixture("a34-memory");
+		const gate = file("report");
+		const stops = heardStops();
+		const run = runBounded(
+			[script("orphan-alloc.sh"), "512"],
+			options(env, { holdReport: gate }, { maxTreeRssBytes: 128 * MiB, onStop: stops.onStop }),
+		);
+		try {
+			expect((await settleWithin(stops.heard, 10_000)).status).toBe("fulfilled");
+			expect(stops.causes).toEqual(["memory"]);
+			expect((await settleWithin(run, 300)).status).toBe("pending");
+		} finally {
+			fs.writeFileSync(gate, "");
+		}
+		const outcome = await settleWithin(run, 3_000);
+		expect(outcome).toMatchObject({ status: "fulfilled", value: { stopped: "memory", supervisor: "ok" } });
+		expect(stops.causes).toEqual(["memory"]);
+		expect(markedPids(mark)).toEqual([]);
+	}, 30_000);
+
+	// The supervisor ignores the host's stop requests, so it neither acts on nor answers the host's output stop; its
+	// 3 s deadline ends the run.
+	// Planted fault: the host does not report the output stop its own collector makes, so it hears of a stop only at
+	// the deadline.
+	test("an output stop is heard of from the host's own collector, before the supervisor acts on it", async () => {
+		const { env, mark } = fixture("a34-output");
+		const stops = heardStops();
+		const run = runBounded(
+			["sh", "-c", "exec cat /dev/zero"],
+			options(env, { ignoreHostStop: true }, { timeoutMs: 3_000, graceMs: 100, onStop: stops.onStop }),
+		);
+		expect((await settleWithin(stops.heard, 2_000)).status).toBe("fulfilled");
+		expect(stops.causes).toEqual(["output"]);
+		const outcome = await settleWithin(run, 5_000);
+		expect(outcome).toMatchObject({ status: "fulfilled", value: { stopped: "deadline", stdoutTruncated: true } });
+		expect(stops.causes).toEqual(["output"]);
+		expect(markedPids(mark)).toEqual([]);
+	}, 30_000);
+
+	// The command ignores SIGTERM, so the run lasts through the 5 s grace after its 500 ms deadline.
+	// Planted fault: the supervisor sends its notice only for a hard stop, so the host hears of the deadline only when
+	// the grace ends.
+	test("a deadline stop is heard of as its grace begins", async () => {
+		const { env, file, mark } = fixture("a34-deadline");
+		const stops = heardStops();
+		const run = runBounded(
+			[script("ignores-term.sh"), file("ready")],
+			options(env, {}, { timeoutMs: 500, graceMs: 5_000, onStop: stops.onStop }),
+		);
+		expect((await settleWithin(stops.heard, 3_000)).status).toBe("fulfilled");
+		expect(stops.causes).toEqual(["deadline"]);
+		expect((await settleWithin(run, 100)).status).toBe("pending");
+		const outcome = await settleWithin(run, 8_000);
+		expect(outcome).toMatchObject({ status: "fulfilled", value: { stopped: "deadline", supervisor: "ok" } });
+		expect(stops.causes).toEqual(["deadline"]);
+		expect(markedPids(mark)).toEqual([]);
+	}, 30_000);
+
+	// The path of systems without a supervisor (Windows), run on Linux: the host makes every stop itself.
+	// Planted fault: its stop does not report the cause.
+	test("a run without a supervisor reports its first stop once", async () => {
+		const { env, mark } = fixture("a34-unsupervised");
+		const stops = heardStops();
+		const controller = new AbortController();
+		const running = runWithoutSupervisor(
+			["sh", "-c", "exec cat /dev/zero"],
+			options(env, {}, { signal: controller.signal, onStop: stops.onStop }),
+		);
+		expect((await settleWithin(stops.heard, 2_000)).status).toBe("fulfilled");
+		controller.abort(new Error("a later stop"));
+		const outcome = await settleWithin(running, 5_000);
+		expect(outcome).toMatchObject({ status: "fulfilled", value: { stopped: "output", stdoutTruncated: true } });
+		expect(stops.causes).toEqual(["output"]);
+		expect(await survivorsAfter(mark, 2_000)).toEqual([]);
+	}, 30_000);
+});
+
+// A35. The test stops the supervisor with SIGSTOP once its command runs, so the host's backstop (the 1 s deadline, the
+// 100 ms grace and 10 s) passes; the supervisor then runs again, or does not. Real timers: the backstop and the
+// supervisor are on the OS clock.
+describe.skipIf(!linux)("A35: a supervisor that the host stopped waiting for", () => {
+	const runOptions = { timeoutMs: 1_000, graceMs: 100 } as const;
+
+	/**
+	 * Stop the supervisor whose pid holds-output.sh wrote to `pidFile`, a child of `parent`; `resume` continues it while
+	 * the pid still names that process.
+	 */
+	async function stopSupervisor(pidFile: string, parent: number) {
+		await waitForFile(pidFile);
+		const deadline = Date.now() + 5_000;
+		while (!readOrNull(pidFile)?.trim() && Date.now() < deadline) await Bun.sleep(5);
+		const pid = Number(readOrNull(pidFile));
+		const start = statFields(String(pid))?.[19];
+		// Control: the pid names the supervisor that `parent` started.
+		expect(statFields(String(pid))?.[1]).toBe(String(parent));
+		process.kill(pid, "SIGSTOP");
+		while (statFields(String(pid))?.[0] !== "T" && Date.now() < deadline) await Bun.sleep(5);
+		expect(statFields(String(pid))?.[0]).toBe("T");
+		return {
+			pid,
+			resume() {
+				if (start !== undefined && statFields(String(pid))?.[19] === start) process.kill(pid, "SIGCONT");
+			},
+		};
+	}
+
+	// Planted fault: the host disconnects at its backstop, so the supervisor that runs again ends the run without
+	// reporting it.
+	test("confirms the run's end when it runs again after the backstop", async () => {
+		const { env, file, mark } = fixture("a35-late");
+		const pidFile = file("supervisor");
+		const run = runBounded([script("holds-output.sh"), pidFile], options(env, {}, runOptions));
+		const supervisor = await stopSupervisor(pidFile, process.pid);
+		try {
+			const outcome = await settleWithin(run, 13_000);
+			expect(outcome).toMatchObject({
+				status: "fulfilled",
+				value: { supervisor: { failed: "the supervisor did not finish its stop" } },
+			});
+			const late = outcome.status === "fulfilled" ? outcome.value.lateSupervisor : undefined;
+			expect(late).toBeInstanceOf(Promise);
+			expect((await settleWithin(late!, 200)).status).toBe("pending");
+			supervisor.resume();
+			expect(await settleWithin(late!, 5_000)).toEqual({ status: "fulfilled", value: "ok" });
+			expect(markedPids(mark)).toEqual([]);
+		} finally {
+			supervisor.resume();
+		}
+	}, 30_000);
+
+	// No confirmation comes while the supervisor stays stopped: the host still returns at its backstop and then exits
+	// on its own, though its channel to the supervisor stays open. Resumed after that, the supervisor finds its host
+	// gone and ends the run.
+	// Planted fault: the host keeps its handle on the supervisor referenced at the backstop, so it cannot exit.
+	test("lets its host exit while it stays stopped, and ends the run once it runs again", async () => {
+		const { env, file, mark } = fixture("a35-never");
+		const pidFile = file("supervisor");
+		const host = file("host.ts");
+		const hostOptions = {
+			...runOptions,
+			cwd: dir,
+			maxTreeRssBytes: 1024 * MiB,
+			maxStdoutBytes: MiB,
+			maxStderrBytes: MiB,
+		};
+		fs.writeFileSync(
+			host,
+			`import { runBounded } from ${JSON.stringify(SOURCE)};
+const result = await runBounded(${JSON.stringify([script("holds-output.sh"), pidFile])}, ${JSON.stringify(hostOptions)});
+process.stdout.write(JSON.stringify({ supervisor: result.supervisor, late: result.lateSupervisor instanceof Promise }));
+`,
+		);
+		const proc = Bun.spawn([process.execPath, host], { env, stdout: "pipe", stderr: "pipe" });
+		const output = new Response(proc.stdout).text();
+		const stderr = new Response(proc.stderr).text();
+		const supervisor = await stopSupervisor(pidFile, proc.pid);
+		try {
+			const exited = await settleWithin(proc.exited, 13_000);
+			if (exited.status === "pending") proc.kill("SIGKILL");
+			expect(exited, await stderr).toEqual({ status: "fulfilled", value: 0 });
+			expect(JSON.parse(await output)).toEqual({
+				supervisor: { failed: "the supervisor did not finish its stop" },
+				late: true,
+			});
+			// Control: the supervisor is still there, stopped.
+			expect(statFields(String(supervisor.pid))?.[0]).toBe("T");
+		} finally {
+			supervisor.resume();
+		}
+		expect(await survivorsAfter(mark, 3_000)).toEqual([]);
+	}, 30_000);
+});
+
 /** One call of the stand-in handle: its method, whether the root had exited then, and the pids its walk killed. */
 interface StandInCall {
 	method: "terminate" | "killTree";
@@ -2013,7 +2204,7 @@ describe("the supervisor's memory samplers", () => {
 			"setTimeout",
 			"listing",
 			"connected",
-			`let scanDir = listing, state = "hard", finishing = false, scriptError;
+			`let scanDir = listing, state = "hard", finishing = false, scriptError, hooks = {};
 let deadlineTimer, ticker, exitStatus = null, stopCause = "cancel", spawnError, peak = 0, memorySampled = true;
 let mode = "subreaper", swept = 1;
 ${body.join("\n")}
