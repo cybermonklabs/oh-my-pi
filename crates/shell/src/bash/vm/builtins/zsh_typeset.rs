@@ -29,7 +29,7 @@ use crate::bash::{
 		zsh::{
 			math::{self, FloatKind, Number},
 			params::{self, PValue, Param, PmFlags},
-			specials::Special,
+			specials::{self, Special},
 		},
 	},
 	zshopt::ZshOpt,
@@ -995,26 +995,36 @@ fn typeset_single(
 	if ts.unset && !value_given(&value) {
 		flags |= PM_DEFAULTED;
 	}
-	let readonly_on = on & PM_READONLY;
-	let array_param = pm_type(flags) & (PM_ARRAY | PM_HASHED) != 0;
-	// A local tied special (`local path`): zsh keeps it special at the new
-	// level, starting empty; here the scalar it is computed from (`PATH`)
-	// becomes local, keeping its export.
-	let tied_local = pm.as_ref().and_then(|p| p.special).and_then(|s| match s {
-		Special::TiedArray(t) if newspecial => Some(t.scalar()),
-		_ => None,
-	});
-	// zsh 5.9 empties the command hash table at `local PATH` and `local
-	// path`: a new special starts empty through its setter. `local -h PATH`
-	// makes a plain parameter and keeps the table. After a global `unset
-	// PATH` (or `unset path`) zsh keeps the special, unset, at level 0, so
-	// `local PATH` in a function is a new special too; here no parameter of
-	// the name is left (`pm` is none). A global `PATH` that `typeset -h` hid
-	// (kept through an unset: [`params::keep_hidden_path`]) reads as an
-	// ordinary parameter here; as in zsh's `newspecial` test, `local PATH`
-	// over it stays ordinary and `local +h PATH` is the special. A new
-	// `PATHEXT` on a Windows engine changes which file a bare name runs
-	// ([`super::resets_hash`]).
+	// zsh makes a local that is no new special (`newspecial`) a fresh,
+	// ordinary parameter, also of a special's name: under `local -h`, or
+	// where the visible parameter of the name is no special (a function's
+	// ordinary local) or carries `-h` (`typeset -h PATH` at the top level,
+	// or `local PATH; typeset -h PATH` in a caller). zsh 5.9 runs the
+	// caller's `$A/p` and keeps a `hash` pin for `g() { local PATH=$C; p;
+	// }; f() { local -h PATH=/q; g; }`. The local carries the ordinary
+	// mark, which the command search reads past
+	// ([`state::lookup_special`]); `-h` is only its flag, which `typeset
+	// ±h` changes without making either kind the other. On a Windows
+	// engine `PATHEXT`, which the search reads as it reads `PATH` but zsh
+	// has no special for, follows the same rule: a local of it is
+	// ordinary under `-h` or over a visible one that is ordinary or
+	// carries `-h` (zsh `newspecial` with the special flag taken as set).
+	let pathext =
+		pname == b"PATHEXT" && ctx.k.engine.config().platform == crate::bash::ids::Platform::Windows;
+	let pathext_ordinary = pathext
+		&& (on & PM_HIDE != 0
+			|| pm.as_ref().is_some_and(|p| {
+				p.scope != locallevel
+					&& off & PM_HIDE == 0
+					&& p.flags.intersects(PmFlags::ORDINARY.with(PmFlags::HIDE))
+			}));
+	// After a global `unset PATH` (or `unset path`) zsh keeps the special,
+	// unset, at level 0, so `local PATH` in a function is a new special
+	// too, not an ordinary local; here no parameter of the name is left
+	// (`pm` is none). A global `PATH` that `typeset -h` hid (kept through
+	// an unset: [`params::keep_hidden_path`]) is no new special for `local
+	// PATH` (zsh `newspecial` reads its `-h`), and is one for `local +h
+	// PATH`.
 	let special_path = locallevel.is_some()
 		&& on & PM_LOCAL != 0
 		&& on & PM_HIDE == 0
@@ -1022,33 +1032,52 @@ fn typeset_single(
 		&& pm
 			.as_ref()
 			.is_none_or(|p| p.scope.is_none() && p.flags.bits() & PM_HIDE != 0 && off & PM_HIDE != 0);
+	if on & PM_LOCAL != 0
+		&& !newspecial
+		&& !special_path
+		&& (specials::lookup(pname).is_some() || pathext_ordinary)
+	{
+		flags |= PmFlags::ORDINARY.bits();
+	}
+	let readonly_on = on & PM_READONLY;
+	let array_param = pm_type(flags) & (PM_ARRAY | PM_HASHED) != 0;
+	// One side of a special tie made local (zsh `newspecial`): `local path`
+	// makes the array itself local, `local PATH` the scalar.
+	let tie_local = pm.as_ref().and_then(|p| p.special).filter(|_| newspecial);
+	// zsh 5.9 empties the command hash table at `local PATH` and `local
+	// path`: a new special starts empty through its setter, also over a
+	// global unset one (`special_path`). An ordinary local (`local -h PATH`)
+	// keeps the table, since the search reads past it. On a Windows engine
+	// a new `PATHEXT` the search reads empties it too
+	// ([`super::resets_hash`]).
 	let empties_hash = if newspecial || special_path {
 		matches!(pname, b"PATH" | b"path")
 	} else {
-		pname == b"PATHEXT" && super::resets_hash(ctx.k.engine.config().platform, pname)
+		pathext && !pathext_ordinary
 	};
 	let r = px(ctx, |ex| {
-		if let Some(partner) = tied_local {
-			let partner = partner.as_bytes();
-			let cur = params::getparam(ex, partner)?;
-			// Already local here (`typeset MANPATH` then `typeset -T
-			// MANPATH manpath`): the special keeps its value.
-			if cur
-				.as_ref()
-				.is_none_or(|p| !matches!(scope, Where::Scope(s) if s == p.scope))
-			{
-				// `local -U path`: its uniqueness lives on the scalar's record
-				// ([`params::set_flags`]), local with it.
-				let kept = cur.map_or(0, |p| p.flags.bits() & PM_EXPORTED) | (flags & PM_UNIQUE);
-				create_in(ex, partner, PmFlags::from_bits(kept), (0, 0), scope);
-			}
-		} else {
-			// zsh `createparam` without `PM_LOCAL` over a private
-			// parameter (zsh/param/private) fails.
-			if matches!(scope, Where::Dynamic) {
-				params::refuse_private(ex, pname)?;
-			}
-			create_in(ex, pname, PmFlags::from_bits(flags), (width, base), scope);
+		match (tie_local, scope) {
+			(Some(sp @ Special::TiedArray(t)), Where::Scope(Some(i))) => {
+				let cur = params::getparam(ex, t.scalar().as_bytes())?;
+				let same_level = cur.is_some_and(|c| c.scope == Some(i) && !c.is_temp());
+				specials::make_local_array(ex, sp, pname, i, same_level, flags & PM_UNIQUE != 0)?;
+			},
+			(Some(Special::TiedScalar(t)), Where::Scope(Some(i))) => {
+				let array = t.array().as_bytes();
+				let kept = specials::hand_save_to_scalar(ex, array, i)?;
+				create_in(ex, pname, PmFlags::from_bits(flags), (width, base), scope);
+				if let (Some(v), AsgVal::None, Some(sp)) = (kept, &value, specials::lookup(array)) {
+					specials::set(ex, sp, array, v)?;
+				}
+			},
+			_ => {
+				// zsh `createparam` without `PM_LOCAL` over a private
+				// parameter (zsh/param/private) fails.
+				if matches!(scope, Where::Dynamic) {
+					params::refuse_private(ex, pname)?;
+				}
+				create_in(ex, pname, PmFlags::from_bits(flags), (width, base), scope);
+			},
 		}
 		if empties_hash {
 			super::flush_hash(&mut ex.k.root, ex.cx.store, ex.vp)?;
