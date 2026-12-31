@@ -5706,7 +5706,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				if (!open.transaction && !gaveUp()) {
 					// A failure here leaves `restored` false: the connection is closed, and the work's own answer stands.
 					await run(connection, bounds.set, {
-						runLimit: before.run_limit,
+						runLimit: 0,
 						lockWait: before.lock_wait,
 						rowWait: before.row_wait,
 					}).then(
