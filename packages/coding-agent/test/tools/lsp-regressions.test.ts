@@ -3113,6 +3113,54 @@ setInterval(() => {}, 1_000);
 			expect(text).toBe("Applied rename:\n  Applied 1 edit(s) to n.ts");
 		});
 
+		it("a second server hears of a rename's change while the first has stopped reading", async () => {
+			const { target, edit } = await writeFiles();
+			const first = await renameServer(target, edit);
+			// A second server on the same root has n.ts open too.
+			const second = fakeServer();
+			await lspClient.ensureFileOpen(await startClient({ args: ["second"] }), target);
+			const uri = fileToUri(target);
+			const stalled = stallAfter(first, target, renamed);
+			const clock = fakeTimeouts();
+			const call = outcome(renameOld(target, 30));
+			try {
+				await stalled;
+				// The second server's refresh waits neither for the first server nor for the deadline.
+				await second.waitFor(
+					message =>
+						message.method === "textDocument/didChange" &&
+						documentUri(message.params) === uri &&
+						JSON.stringify(message.params).includes(JSON.stringify(renamed)),
+					5_000,
+				);
+				// The refresh ends with didSave. Let that write drain before the bounds elapse: a bound
+				// that elapses mid-write cuts the write, which a real 2 s bound does not do to a server
+				// that reads at once.
+				await second.waitFor(
+					message => message.method === "textDocument/didSave" && documentUri(message.params) === uri,
+					5_000,
+				);
+				await new Promise(resolve => setTimeout(resolve, 0));
+				clock.expire();
+				// The first server reads again for the watched-files notice that follows.
+				vi.spyOn(first.proc.stdin, "flush").mockImplementation(() => Promise.resolve(0));
+			} finally {
+				// The bound of the first server's refresh elapses; the notice after it runs on the real clock.
+				clock.elapse();
+				clock.restore();
+			}
+			const text = await call;
+
+			expect(text).toBe("Applied rename:\n  Applied 1 edit(s) to n.ts");
+			const notice = await second.waitFor(
+				message =>
+					message.method === "workspace/didChangeWatchedFiles" &&
+					JSON.stringify(message.params).includes(JSON.stringify(uri)),
+				5_000,
+			);
+			expect(notice.params).toEqual({ changes: [{ uri, type: FileChangeType.Changed }] });
+		});
+
 		it("a server's move of a folder journals the files in it, never through a link", async () => {
 			const dir = path.join(cwd, "d");
 			fs.mkdirSync(path.join(dir, "sub"), { recursive: true });
