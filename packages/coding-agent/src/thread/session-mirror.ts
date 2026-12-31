@@ -248,6 +248,8 @@ export interface SessionMirrorState {
 	isStreaming: boolean;
 	runStartedAt: number | undefined;
 	ircWakesPending: boolean;
+	/** The home's own {@link AgentSessionHandle.turnInFlight}, published before every answer and reply. */
+	turnInFlight: boolean;
 	hasPendingWake: boolean;
 	/** Senders with a message still queued for a turn of its own (backs `hasQueuedIrcFrom`). */
 	ircQueuedFrom: string[];
@@ -558,6 +560,7 @@ export const SESSION_STATE_READERS: {
 	isStreaming: session => session.isStreaming,
 	runStartedAt: session => session.runStartedAt,
 	ircWakesPending: session => session.ircWakesPending,
+	turnInFlight: session => session.turnInFlight,
 	hasPendingWake: session => session.hasPendingWake,
 	isPaused: session => session.agent.isPaused,
 	streamMessage: session => toWireData(session.agent.state.streamMessage),
