@@ -791,7 +791,8 @@ impl GitRepo {
 	}
 }
 
-/// Clone `url` into `target_dir`, removing the partial clone on any failure.
+/// Clone `url` into `target_dir`. On a failure it removes only what it made:
+/// a target that was there before the call is the caller's and stays.
 ///
 /// Shallow (`--depth 1 --single-branch`) unless a specific SHA is pinned:
 /// a shallow clone only fetches the tip, so checking out a non-tip commit
@@ -819,7 +820,26 @@ pub async fn clone(
 	let parent = absolute
 		.parent()
 		.map_or_else(|| absolute.clone(), Path::to_owned);
+	// git is given the target as text. A name that is not Unicode text would
+	// reach git as another name: git would clone there, and the clean-up below
+	// would then work on the caller's path.
+	if absolute.to_str().is_none() {
+		return Err(Error::backend(
+			"git clone",
+			format!("target {} is not Unicode text, so git cannot be given it", absolute.display()),
+		));
+	}
 	tokio::fs::create_dir_all(&parent).await?;
+	// The target is made here, so the call knows which directory is its own:
+	// git clones into an empty directory that is there as into one it makes
+	// itself. Anything that was already at the path (a directory, empty or
+	// not, a file or a link) is the caller's.
+	let made = match tokio::fs::create_dir(&absolute).await {
+		Ok(()) => true,
+		Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => false,
+		Err(err) => return Err(err.into()),
+	};
+	let was_empty = !made && is_empty_dir(&absolute);
 
 	let shallow = options.sha.is_none();
 	let mut args = vec!["clone".to_owned()];
@@ -834,6 +854,8 @@ pub async fn clone(
 	} else if shallow {
 		args.push("--single-branch".to_owned());
 	}
+	// A url that starts with `-` is the source, not an option.
+	args.push("--".to_owned());
 	args.push(url.to_owned());
 	args.push(absolute.to_string_lossy().into_owned());
 
@@ -844,18 +866,60 @@ pub async fn clone(
 	};
 	let outcome = run_checked(&parent, &args, &run_options).await;
 	if let Err(err) = outcome {
-		let _ = tokio::fs::remove_dir_all(&absolute).await;
+		// git refused a target that held anything, and whatever is in a
+		// target that was there may be another writer's by now: only a
+		// target this call made goes. A failing hook or a kill can leave the
+		// clone's files in an empty directory that was there.
+		if made {
+			let _ = tokio::fs::remove_dir_all(&absolute).await;
+		}
 		return Err(err);
 	}
 
 	if let Some(sha) = &options.sha
 		&& let Err(err) = checkout_pinned(&absolute, sha, cancel).await
 	{
-		let _ = tokio::fs::remove_dir_all(&absolute).await;
+		discard_clone(&absolute, made, was_empty).await;
 		return Err(Error::backend(
 			"git clone",
 			format!("failed to checkout SHA {sha} in cloned repository {url}: {err}"),
 		));
+	}
+	Ok(())
+}
+
+/// Remove what a clone whose pinned checkout failed left at `target`: all of
+/// it where the call made the directory, and what it holds where an empty
+/// directory (not a link) was there, which git checked was empty before it
+/// cloned into it. Any other target is the caller's and stays as it is.
+async fn discard_clone(target: &Path, made: bool, was_empty: bool) {
+	let _ = if made {
+		tokio::fs::remove_dir_all(target).await
+	} else if was_empty {
+		remove_contents(target).await
+	} else {
+		Ok(())
+	};
+}
+
+/// Whether `dir` is a directory that holds nothing, read without following a
+/// link at its last component (a trailing separator is dropped first, so it
+/// cannot make the read follow one).
+fn is_empty_dir(dir: &Path) -> bool {
+	let dir: std::path::PathBuf = dir.components().collect();
+	std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir())
+		&& std::fs::read_dir(&dir).is_ok_and(|mut entries| entries.next().is_none())
+}
+
+/// Remove everything in the directory `dir`, keeping the directory.
+async fn remove_contents(dir: &Path) -> std::io::Result<()> {
+	let mut entries = tokio::fs::read_dir(dir).await?;
+	while let Some(entry) = entries.next_entry().await? {
+		if entry.file_type().await?.is_dir() {
+			tokio::fs::remove_dir_all(entry.path()).await?;
+		} else {
+			tokio::fs::remove_file(entry.path()).await?;
+		}
 	}
 	Ok(())
 }
