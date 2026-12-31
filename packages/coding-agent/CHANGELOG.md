@@ -68,6 +68,7 @@
 
 ### Fixed
 
+- A subagent revived from its transcript has its session's Hindsight or Mnemopi memory again, so `recall`, `retain` and `reflect` work in it
 - A turn whose model has no fallback waits out a gateway's 429 that states its wait and carries `x-should-retry: false`, instead of ending after one request
 - `async.maxJobs` at `0` or less means no limit on running background jobs, and a value above 100 counts as written. v19.9.0 reads `0` as one job at a time and everything above 100 as 100.
 - `lazy: true` on an MCP server works again. The server no longer starts with the session: the session offers the tools it had when it last connected, also those release 18.18.6 stored, and the first call to one of them starts it and waits for it. A failed start fails that call, and the next call tries again. `/mcp list`, `/extensions` and `o2ctl mcp` say that such a server starts on first use. `/mcp reconnect <name>`, `/mcp test <name>` or `o2ctl mcp reconnect <name>` loads the tools of one that never connected. `enabled` and `lazy` also accept the strings `"true"`, `"false"`, `"1"` and `"0"` in a project's `.mcp.json` and in extension packages.
