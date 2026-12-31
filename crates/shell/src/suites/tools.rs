@@ -62,10 +62,9 @@ fn fire_timeouts(gate: &Path) {
 }
 
 struct Ran {
-	status:  i32,
-	stdout:  String,
-	stderr:  String,
-	elapsed: Duration,
+	status: i32,
+	stdout: String,
+	stderr: String,
 }
 
 fn read_back(mut file: std::fs::File) -> String {
@@ -82,17 +81,11 @@ async fn run_with(s: &mut Session, command: &str, cancel: CancellationToken) -> 
 		stdout: Some(out.try_clone().unwrap()),
 		stderr: Some(err.try_clone().unwrap()),
 	};
-	let started = Instant::now();
 	let outcome = s
 		.run_with(RunOptions::new(command), stdio, cancel)
 		.await
 		.unwrap();
-	Ran {
-		status:  outcome.status,
-		stdout:  read_back(out),
-		stderr:  read_back(err),
-		elapsed: started.elapsed(),
-	}
+	Ran { status: outcome.status, stdout: read_back(out), stderr: read_back(err) }
 }
 
 async fn run(s: &mut Session, command: &str) -> Ran {
@@ -226,24 +219,59 @@ async fn kill_after_ends_a_command_that_ignores_the_signal() {
 	ends(sleep_pid).await;
 }
 
+/// Brings on the deadline of the `timeout` whose command is the shell `pid`:
+/// its test gate when this process's tool runs that shell, or `SIGALRM`,
+/// which GNU's `timeout` takes as its deadline, when the program on `PATH`
+/// does (the sole command of a background job is that program where there
+/// is one: [`crate::extras::prefers_background_program`]).
+fn fire_deadline_of(pid: i32, gate: &Path) {
+	let parent = proc::info(pid).expect("the command's shell").ppid;
+	if u32::try_from(parent) == Ok(std::process::id()) {
+		fire_timeouts(gate);
+	} else {
+		// SAFETY: kill takes scalars; `parent` is the `timeout` program.
+		unsafe { libc::kill(parent, libc::SIGALRM) };
+	}
+}
+
 /// After the signal, `timeout` waits for a command whose handler takes its
 /// time, as GNU's does: no `KILL` without `-k`, in the foreground or not.
+/// The deadline comes once the command's trap is set (the shell writes its
+/// pid after the `trap`), not after a duration: a loaded host can take
+/// longer than that to start `/bin/sh`, whose TERM then came before its
+/// trap and ended it at once.
 #[tokio::test(flavor = "multi_thread")]
 async fn timeout_waits_for_the_signal_handler() {
-	let mut s = session();
 	let dir = tempfile::tempdir().unwrap();
 	for (i, suffix) in ["", " & wait"].into_iter().enumerate() {
-		let file = dir.path().join(format!("done{i}"));
+		let gate = dir.path().join(format!("gate{i}"));
+		let (trapped, file) =
+			(dir.path().join(format!("trapped{i}")), dir.path().join(format!("done{i}")));
+		let mut s = session_gating_timeouts(&gate);
 		let command = format!(
-			"timeout 0.2 /bin/sh -c 'trap \"sleep 1.5; echo done > {}; exit 0\" TERM; sleep {} & \
-			 wait'{suffix}",
+			"timeout 100 /bin/sh -c 'trap \"sleep 1.5; echo done > {}; exit 0\" TERM; echo $$ > {}; \
+			 sleep {} & wait'{suffix}",
 			file.display(),
+			trapped.display(),
 			crate::testkit::child::LIFETIME.as_secs()
 		);
-		let r = run(&mut s, &command).await;
+		let ((r, returned), fired) = tokio::join!(
+			async {
+				let r = run(&mut s, &command).await;
+				(r, Instant::now())
+			},
+			async {
+				fire_deadline_of(pid_in(&trapped).await, &gate);
+				Instant::now()
+			}
+		);
 		let status = if suffix.is_empty() { 124 } else { 0 };
 		assert_eq!(r.status, status, "{command}: {}", r.stderr);
-		assert!(r.elapsed >= Duration::from_millis(1600), "{command}: took {:?}", r.elapsed);
+		let waited = returned.saturating_duration_since(fired);
+		assert!(
+			waited >= Duration::from_millis(1500),
+			"{command}: returned {waited:?} after the deadline"
+		);
 		assert_eq!(std::fs::read_to_string(&file).unwrap_or_default(), "done\n", "{command}");
 	}
 }
