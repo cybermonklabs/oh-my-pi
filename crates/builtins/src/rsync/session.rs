@@ -556,7 +556,11 @@ pub(crate) fn run(host: &mut Host, argv: Vec<OsString>) -> i32 {
 			}
 		}
 	};
-	if io.cancel.load(Ordering::Relaxed) { RERR_SIGNAL } else { code }
+	// A cancel that landed after the exit was logged is upstream's signal
+	// inside exit_cleanup, which keeps the first nonzero code (cleanup.c,
+	// "Preserve first error exit info when recursing"): only a zero status
+	// becomes the signal's.
+	if io.cancel.load(Ordering::Relaxed) && code == 0 { RERR_SIGNAL } else { code }
 }
 
 /// The charset the shell's locale lets printed messages carry (upstream
@@ -648,6 +652,11 @@ struct Failure {
 	role: Role,
 	/// The peer ended the run (MSG_ERROR_EXIT): no trailer of our own.
 	from_peer: bool,
+	/// The host's cancel was already set when this failure was recorded: it
+	/// is the cancel's own failure (upstream's signal came first). Otherwise
+	/// the run was inside exit_cleanup for this failure when a later cancel
+	/// came, which keeps its code and messages (cleanup.c).
+	after_cancel: bool,
 }
 
 /// State one side's threads and its `on_msg` hook share.
@@ -686,10 +695,11 @@ impl Shared {
 		let code = err.code;
 		let mut first = lock(&self.first);
 		if first.is_none() {
-			if !self.host_cancel.load(Ordering::Relaxed) {
+			let after_cancel = self.host_cancel.load(Ordering::Relaxed);
+			if !after_cancel {
 				report(&self.logger.with_role(role), &err);
 			}
-			*first = Some(Failure { err, role, from_peer: false });
+			*first = Some(Failure { err, role, from_peer: false, after_cancel });
 		}
 		drop(first);
 		self.abort.store(true, Ordering::Relaxed);
@@ -809,7 +819,8 @@ impl Shared {
 				.as_ref()
 				.is_none_or(|f| !f.from_peer && matches!(f.err.code, RERR_STREAMIO | RERR_SOCKETIO));
 			if superseded {
-				*first = Some(Failure { err: RsyncError::bare(val), role: self.logger.role(), from_peer: true });
+				let after_cancel = self.host_cancel.load(Ordering::Relaxed);
+				*first = Some(Failure { err: RsyncError::bare(val), role: self.logger.role(), from_peer: true, after_cancel });
 			}
 		}
 		self.abort.store(true, Ordering::Relaxed);
@@ -1619,6 +1630,28 @@ fn setup_failed(logger: &Logger, err: &RsyncError, streams: Streams, mut peer: P
 	code
 }
 
+#[cfg(test)]
+thread_local! {
+	/// Runs once on the client's thread after its transfer has ended, before
+	/// it reads its first failure and the cancel: tests place a cancel there
+	/// that lands after the receiver's error exit.
+	pub(crate) static AFTER_TRANSFER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+		const { std::cell::RefCell::new(None) };
+	/// Runs once on the client's thread after the client has its peer's
+	/// status: tests place a cancel there that lands after the copy.
+	pub(crate) static AFTER_PEER_STATUS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+		const { std::cell::RefCell::new(None) };
+	/// Runs once on the client's thread after its --stats summary (whether
+	/// or not it printed one), before it logs its exit: tests place a
+	/// cancel there that lands after the summary.
+	pub(crate) static AFTER_SUMMARY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+		const { std::cell::RefCell::new(None) };
+	/// Runs once on the client's thread right after it logs its exit: tests
+	/// place a cancel there that lands after the exit is logged.
+	pub(crate) static AFTER_EXIT_LOGGED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+		const { std::cell::RefCell::new(None) };
+}
+
 impl ClientRun<'_> {
 	/// upstream `client_run` + the client's exit_cleanup.
 	fn run(self, mut streams: Streams, mut peer: PeerKind) -> i32 {
@@ -1778,6 +1811,7 @@ impl ClientRun<'_> {
 					err: RsyncError::bare(status),
 					role: outcome.role,
 					from_peer: true,
+					after_cancel: self.io.host_cancel.load(Ordering::Relaxed),
 				});
 			}
 		}
@@ -1786,20 +1820,50 @@ impl ClientRun<'_> {
 		if let Some(err) = logger.take_fatal() {
 			shared.fail(err, outcome.role);
 		}
+		#[cfg(test)]
+		if let Some(hook) = AFTER_TRANSFER.take() {
+			hook();
+		}
 		let failure = lock(&shared.first).take();
-		let cancelled = self.io.host_cancel.load(Ordering::Relaxed);
+		// The host's cancel is upstream's signal, unless the client recorded a
+		// failure before it came: that run was inside exit_cleanup for its
+		// first code (the receiver's MSG_ERROR_EXIT, io.c), and the signal's
+		// exit_cleanup(RERR_SIGNAL) changes neither the code nor the messages
+		// (cleanup.c keeps the first code and repeats no step).
+		let cancelled = failure
+			.as_ref()
+			.map_or_else(|| self.io.host_cancel.load(Ordering::Relaxed), |f| f.after_cancel);
 		let failed = failure.is_some() || cancelled;
 		// The peer's status (wait_process_with_flush / cleanup_child_pid).
 		let status = peer.status(failed);
+		#[cfg(test)]
+		if let Some(hook) = AFTER_PEER_STATUS.take() {
+			hook();
+		}
+		// A cancel that lands while the client waits for its peer or once it
+		// has the peer's status is upstream's signal before output_summary
+		// (main.c, after the wait): sig_int's exit_cleanup(RERR_SIGNAL)
+		// prints no summary and logs the signal trailer.
+		let cancelled = cancelled || (failure.is_none() && self.io.host_cancel.load(Ordering::Relaxed));
 		let mut stats = lock(&outcome.ctx.stats).clone();
 		if let Some(totals) = outcome.totals {
 			stats.total_read = totals.0;
 			stats.total_written = totals.1;
 		}
-		if !failed && outcome.summary {
+		if !failed && !cancelled && outcome.summary {
 			let elapsed = outcome.end.map(|end| end.saturating_duration_since(start));
 			logger.with_role(outcome.role).output_summary(&stats, neg.proto.version, elapsed, opts.dry_run, opts.write_batch < 0);
 		}
+		#[cfg(test)]
+		if let Some(hook) = AFTER_SUMMARY.take() {
+			hook();
+		}
+		// One that lands during or after the summary, before exit_cleanup
+		// logs the exit, still logs the trailer (the summary stays printed).
+		// One that lands after the exit is logged changes only a zero status
+		// (`run`'s last check), because exit_cleanup does not repeat the
+		// logging step it already took and keeps the first code.
+		let cancelled = cancelled || (failure.is_none() && self.io.host_cancel.load(Ordering::Relaxed));
 		// The log-file exit line (log_exit) reports the live counters, which
 		// include the goodbye exchanged after handle_stats took its snapshot.
 		let stats = live_totals(stats, &outcome.ctx.counters);
@@ -1825,6 +1889,10 @@ impl ClientRun<'_> {
 				}
 			}
 		};
+		#[cfg(test)]
+		if let Some(hook) = AFTER_EXIT_LOGGED.take() {
+			hook();
+		}
 		if !cancelled {
 			let tail = Tail {
 				writer,

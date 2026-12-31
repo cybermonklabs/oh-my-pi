@@ -790,6 +790,179 @@ fn cancel_local_copy_reports_like_upstream() {
 	assert!(after_cancel < Duration::from_secs(30), "the run ended {after_cancel:?} after the cancel");
 }
 
+/// The signal trailer of a cancelled local copy's client.
+const TRAILER: &str =
+	"rsync error: received SIGINT, SIGTERM, or SIGHUP (code 20) at rsync.c(874) [sender=3.5.1]\n";
+
+/// The client hooks a local copy passes, in order.
+const HOOKS: [&str; 4] = ["transfer ended", "peer status", "summary", "exit logged"];
+
+/// A directory whose `src` [`make_tree`] made.
+fn tree() -> tempfile::TempDir {
+	let dir = tempfile::tempdir().unwrap();
+	make_tree(&dir.path().join("src"));
+	dir
+}
+
+/// `rsync -a <args> src/ <dest>` in `dir`, cancelled at the test-only hook
+/// `at` (one of [`HOOKS`]; `None`: not cancelled). Returns the status,
+/// stdout and stderr after checking that the client reached every hook.
+fn copy_cancelled_at(dir: &Path, args: &[&str], dest: &str, at: Option<&'static str>) -> (i32, String, String) {
+	use clap::Parser as _;
+	let (mut host, cap) = crate::host::Host::for_test_owning("rsync", Vec::new(), dir);
+	let reached = Arc::new(std::sync::Mutex::new(Vec::new()));
+	for hook in HOOKS {
+		let (cancel, reached) = (host.cancel_flag_for_test(), Arc::clone(&reached));
+		let action: Box<dyn FnOnce()> = Box::new(move || {
+			reached.lock().unwrap().push(hook);
+			if at == Some(hook) {
+				cancel.store(true, Ordering::Relaxed);
+			}
+		});
+		match hook {
+			"transfer ended" => super::AFTER_TRANSFER.set(Some(action)),
+			"peer status" => super::AFTER_PEER_STATUS.set(Some(action)),
+			"summary" => super::AFTER_SUMMARY.set(Some(action)),
+			_ => super::AFTER_EXIT_LOGGED.set(Some(action)),
+		}
+	}
+	let argv: Vec<&str> = ["rsync", "--", "-a"]
+		.into_iter()
+		.chain(args.iter().copied())
+		.chain(["src/", dest])
+		.collect();
+	let parsed = Rsync::try_parse_from(argv).unwrap();
+	let code = crate::host::run_caught::<Rsync>(parsed, &mut host);
+	// A hook the run never reached must not fire in a later test.
+	let _ = super::AFTER_TRANSFER.take();
+	let _ = super::AFTER_PEER_STATUS.take();
+	let _ = super::AFTER_SUMMARY.take();
+	let _ = super::AFTER_EXIT_LOGGED.take();
+	let (out, err) = (cap.out(), cap.err());
+	assert_eq!(*reached.lock().unwrap(), HOOKS, "code {code}, stderr {err:?}");
+	(code, out, err)
+}
+
+/// A cancel that lands after the copy, once the client has its local child's
+/// status but before it logs its exit: upstream's `sig_int` runs
+/// `exit_cleanup(RERR_SIGNAL)`, which logs the signal trailer and exits 20.
+/// Captured from rsync 3.5.1 (`rsync -a src/ dst/`, SIGTERM sent to the client
+/// by an `LD_PRELOAD` wrapper of `waitpid()` right after the call that found
+/// its child gone), three runs: exactly this line, exit 20, the copy complete.
+#[test]
+fn cancel_after_the_copy_reports_like_upstream() {
+	let dir = tree();
+	let (code, out, err) = copy_cancelled_at(dir.path(), &[], "dst/", Some("peer status"));
+	assert_eq!((code, out.as_str(), err.as_str()), (RERR_SIGNAL, "", TRAILER));
+	assert_same_tree(&dir.path().join("src"), &dir.path().join("dst"));
+}
+
+/// The same with the cancel before the client reads its outcome, on a copy
+/// with no failure to keep: the signal's trailer and exit 20. The client
+/// stops its local half then (upstream's kill_all(SIGUSR1)); a half that has
+/// not ended yet reports that stop after the trailer.
+#[test]
+fn a_cancel_after_the_transfer_reports_like_upstream() {
+	let dir = tree();
+	let (code, out, err) = copy_cancelled_at(dir.path(), &[], "dst/", Some("transfer ended"));
+	let stopped = "rsync error: received SIGUSR1 (code 19) at main.c(1687) [generator=3.5.1]\n";
+	assert!(
+		(code, out.as_str()) == (RERR_SIGNAL, "") && (err == TRAILER || err == format!("{TRAILER}{stopped}")),
+		"code {code}, stdout {out:?}, stderr {err:?}"
+	);
+}
+
+/// With `--stats`, a cancel that lands once the client has its child's
+/// status prints no summary: rsync 3.5.1 calls `output_summary` after its
+/// wait for the child (main.c, `client_run`), and the signal's
+/// `exit_cleanup` never returns there. The control: the run uncancelled
+/// prints it.
+#[test]
+fn a_late_cancel_prints_no_summary() {
+	let dir = tree();
+	let (code, out, _) = copy_cancelled_at(dir.path(), &["--stats"], "plain/", None);
+	assert!(code == 0 && out.contains("Number of files"), "control: code {code}, stdout {out:?}");
+	let (code, out, err) = copy_cancelled_at(dir.path(), &["--stats"], "dst/", Some("peer status"));
+	assert_eq!((code, out.as_str(), err.as_str()), (RERR_SIGNAL, "", TRAILER));
+}
+
+/// With `--stats`, a cancel that lands after the summary is printed but
+/// before the client logs its exit: rsync 3.5.1 has printed it (main.c,
+/// after the wait) and is not inside exit_cleanup yet, so the signal's
+/// exit_cleanup logs the trailer. The summary stays; exit 20.
+#[test]
+fn a_cancel_after_the_summary_keeps_it_and_logs_the_trailer() {
+	let dir = tree();
+	let (code, out, err) = copy_cancelled_at(dir.path(), &["--stats"], "dst/", Some("summary"));
+	assert!(
+		(code, err.as_str()) == (RERR_SIGNAL, TRAILER) && out.contains("Number of files"),
+		"code {code}, stdout {out:?}, stderr {err:?}"
+	);
+}
+
+/// The copy whose receiver fails (the destination's parent is missing, so
+/// its mkdir fails), uncancelled and then cancelled at `at`, in one
+/// directory: the status and stderr lines (sorted: the halves print
+/// concurrently) of each.
+fn failed_copies(at: &'static str) -> ((i32, Vec<String>), (i32, Vec<String>)) {
+	let dir = tree();
+	let run = |at| {
+		let (code, _, err) = copy_cancelled_at(dir.path(), &[], "missing/deep/dst/", at);
+		let mut lines: Vec<String> = err.lines().map(str::to_owned).collect();
+		lines.sort_unstable();
+		(code, lines)
+	};
+	(run(None), run(Some(at)))
+}
+
+/// The failed copy: exit 11 with the receiver's messages and no signal
+/// trailer, as rsync 3.5.1 gives. The rows below cancel this run.
+#[test]
+fn a_failed_copy_exits_11_without_a_signal_trailer() {
+	let dir = tree();
+	let (code, _, err) = copy_cancelled_at(dir.path(), &[], "missing/deep/dst/", None);
+	assert_eq!(code, 11, "stderr {err:?}");
+	assert!(err.contains("mkdir") && !err.contains("received SIGINT"), "stderr {err:?}");
+}
+
+/// The failed copy cancelled once the client has its peer's status. rsync
+/// 3.5.1 is inside `exit_cleanup` for the receiver's error by then (its
+/// `MSG_ERROR_EXIT`), and the signal's `exit_cleanup(RERR_SIGNAL)` repeats no
+/// step: with SIGTERM sent to the client inside that cleanup (an `LD_PRELOAD`
+/// probe), it printed only the receiver's messages, three runs of three.
+/// The cancelled run prints the uncancelled run's lines, no more.
+#[test]
+fn a_failed_copy_cancelled_after_the_peer_status_logs_no_signal_trailer() {
+	let (plain, cancelled) = failed_copies("peer status");
+	assert_eq!(cancelled.1, plain.1, "codes {} and {}", plain.0, cancelled.0);
+}
+
+/// The same run keeps exit 11: `exit_cleanup` keeps the first nonzero code.
+#[test]
+fn a_failed_copy_cancelled_after_the_peer_status_keeps_exit_11() {
+	let (plain, cancelled) = failed_copies("peer status");
+	assert_eq!((plain.0, cancelled.0), (11, 11), "stderr {:?}", cancelled.1);
+}
+
+/// The failed copy cancelled after the receiver's error exit reached the
+/// client but before the client reads its outcome: upstream's client
+/// entered `exit_cleanup` when it read that `MSG_ERROR_EXIT`, so the signal
+/// changes neither the lines nor the code.
+#[test]
+fn a_failed_copy_cancelled_after_its_error_exit_keeps_its_lines_and_exit_11() {
+	let (plain, cancelled) = failed_copies("transfer ended");
+	assert_eq!((cancelled.0, &cancelled.1), (11, &plain.1), "uncancelled code {}", plain.0);
+}
+
+/// A copy that succeeded, cancelled after the client logged its exit:
+/// `exit_cleanup` does not log again, and only the zero status becomes 20.
+#[test]
+fn a_cancel_after_the_exit_is_logged_changes_only_the_status() {
+	let dir = tree();
+	let (code, out, err) = copy_cancelled_at(dir.path(), &[], "dst/", Some("exit logged"));
+	assert_eq!((code, out.as_str(), err.as_str()), (RERR_SIGNAL, "", ""));
+}
+
 /// A cancelled run ends with upstream's signal exit (code 20).
 #[test]
 fn cancelled_run_exits_20() {
