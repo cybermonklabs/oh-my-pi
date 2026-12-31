@@ -1170,7 +1170,7 @@ describe("SqlSessionStorage (SQLite concurrency)", () => {
 	}
 
 	it("lets clients of one file in one process take turns without waiting out the busy timeout", async () => {
-		const turns = await takeTurns(false);
+		const turns = await takeTurns(true);
 		expect(turns).toEqual({ busyTimeout: 5000, busyWaits: 0, failures: [], replaced: 20, appended: 20 });
 	});
 
