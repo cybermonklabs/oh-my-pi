@@ -573,7 +573,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				// Nor may a park dispose a session in the middle of a turn. A turn can start without ensureLive (a person
 				// typing into the focused agent prompts its session directly), so nothing cancels this park; for a session
 				// homed on another thread, its run state reaches this thread only after the run starts there.
-				if (session.turnInFlight || ref.status !== "idle") {
+				if (ref.status !== "idle") {
 					// The idle cap skips an agent while its park is in flight: end this park before the cap runs again.
 					// The cap then neither counts nor parks the agent while its turn is in flight, and runs again when
 					// the turn ends, also when it ends before it starts (a refused prompt changes no status).
