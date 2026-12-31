@@ -384,9 +384,14 @@ export class IrcBridge {
 		void this.#host.emitSessionEvent({ type: "irc_message", message: record });
 	}
 
-	/** Persists queued IRC records that missed their step-boundary injection, idle wakes included. */
-	flushPending(): void {
+	/**
+	 * Persists queued IRC records that missed their step-boundary injection, idle wakes included. `keep` takes, in
+	 * order, each record it answers true for: a disposing session's completed background results, which it writes
+	 * itself so their receipts settle.
+	 */
+	flushPending(keep?: (record: AgentMessage) => boolean): void {
 		for (const record of [...this.drainPending(), ...this.drainIdleWakes()]) {
+			if (keep?.(record)) continue;
 			this.#host.agent.emitExternalEvent({ type: "message_start", message: record });
 			this.#host.agent.emitExternalEvent({ type: "message_end", message: record });
 			commitRecordReceipts([record]);
