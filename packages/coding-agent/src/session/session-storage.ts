@@ -852,6 +852,24 @@ export function transcriptStorageKey(storage: SessionStorage): object {
 
 export interface SessionStorage {
 	/**
+	 * A subagent worker's client of the session storage thread (`./remote-session-storage`): hand entries a manager
+	 * made on `path` to the thread, which owns them until its own read of the store shows them; returns once the
+	 * thread accepted them. `prefix` is the title slot and header for a file the store does not hold yet;
+	 * `materialize` says whether the manager would write the file. Absent on every other store.
+	 */
+	readonly spoolAccept?: (
+		path: string,
+		entries: readonly { readonly id: string; readonly parentId: string | null; readonly line: string }[],
+		prefix: string | undefined,
+		materialize: boolean,
+	) => void;
+	/**
+	 * What the session managers of one process share although they run on several threads (main and each subagent
+	 * worker), offered by a store those threads all reach (a client of the session storage thread). Absent on a store
+	 * only one thread uses.
+	 */
+	readonly coordination?: SessionCoordination;
+	/**
 	 * Where the blobs a session references and cannot draw again are kept
 	 * beside the local blob store, so a session resumed on another machine
 	 * gets them back; unset when the storage keeps none (file storage).
@@ -3311,6 +3329,35 @@ export function defaultSessionStorage(): SessionStorage {
 /** Install the process-wide default storage. Call before any session is opened. */
 export function setDefaultSessionStorage(storage: SessionStorage): void {
 	defaultStorage = storage;
+}
+
+/**
+ * What the session managers of one process share although they run on several threads (main and each subagent
+ * worker); see {@link SessionStorage.coordination}.
+ */
+export interface SessionCoordination {
+	/** Set `key` of `table` to `value` for this thread (`undefined` deletes it), in order with its other calls. */
+	put(table: string, key: string, value: unknown): void;
+	/** The value any thread set for `key` of `table`. */
+	get(table: string, key: string): Promise<unknown>;
+	/** Resolves once no thread holds `key` of `table` (it deleted it, or its thread ended). */
+	whenClear(table: string, key: string): Promise<void>;
+	/** Deliver `topic` with `payload` to every other thread's coordination sink. */
+	publish(topic: string, payload: unknown): void;
+}
+
+/** Receives what other threads publish through `storage`'s {@link SessionCoordination}. */
+export type SessionCoordinationSink = (topic: string, payload: unknown, storage: SessionStorage) => void;
+let coordinationSink: SessionCoordinationSink | undefined;
+
+/** Where a store delivers the coordination events other threads publish (the session manager installs it). */
+export function setSessionCoordinationSink(sink: SessionCoordinationSink): void {
+	coordinationSink = sink;
+}
+
+/** Deliver an event another thread published through `storage` (called by the store's client). */
+export function deliverSessionCoordination(topic: string, payload: unknown, storage: SessionStorage): void {
+	coordinationSink?.(topic, payload, storage);
 }
 
 /**

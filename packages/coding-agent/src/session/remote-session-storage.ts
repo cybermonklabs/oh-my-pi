@@ -28,19 +28,21 @@ import { ConcatSink } from "@oh-my-pi/pi-utils";
 import { type RemoteObject, type RpcFrame, RpcLink } from "../thread/rpc";
 import type { SessionBlobSweep, SessionBlobTier } from "./blob-store";
 import type { SessionStorageChunk, SessionStorageFullRead, SessionStorageIndexEntry } from "./indexed-session-storage";
-import type {
-	SessionAcquireOptions,
-	SessionClaimHolder,
-	SessionClaimOptions,
-	SessionLine,
-	SessionStorage,
-	SessionStorageScope,
-	SessionStorageStat,
-	SessionStorageWriteOptions,
-	SessionStorageWriter,
-	TranscriptDirectorySnapshot,
-	TranscriptIndexSnapshot,
-	WriteTextAtomicOptions,
+import {
+	deliverSessionCoordination,
+	type SessionAcquireOptions,
+	type SessionClaimHolder,
+	type SessionClaimOptions,
+	type SessionCoordination,
+	type SessionLine,
+	type SessionStorage,
+	type SessionStorageScope,
+	type SessionStorageStat,
+	type SessionStorageWriteOptions,
+	type SessionStorageWriter,
+	type TranscriptDirectorySnapshot,
+	type TranscriptIndexSnapshot,
+	type WriteTextAtomicOptions,
 } from "./session-storage";
 import type { SessionTitleUpdate } from "./session-title-slot";
 import {
@@ -61,6 +63,7 @@ import {
 	type StorageSnapshotProtocol,
 	type StorageWriterProtocol,
 } from "./storage-thread-protocol";
+import type { SpoolEntry } from "./storage-thread-spool";
 
 type ClientLink = RpcLink<StorageClientApi, StorageServerApi>;
 
@@ -240,6 +243,11 @@ export interface RemoteSessionStorageOptions {
 	 * answer. A worker client never sets it: its loop is its thread's life.
 	 */
 	readonly unreferenced?: boolean;
+	/**
+	 * A subagent worker's client: every entry its managers make is handed to the storage thread's spool before it
+	 * counts as made ({@link RemoteSessionStorage.spoolAccept}), so the worker's death loses none of them.
+	 */
+	readonly spool?: boolean;
 }
 
 /** Hold this thread's event loop open through a client's ports, or let it go (see {@link RemoteSessionStorageOptions}). */
@@ -257,6 +265,19 @@ export class RemoteSessionStorage implements SessionStorage {
 	readonly blobTier?: SessionBlobTier;
 	/** Which thread this client serves, e.g. `main` or `w2`. */
 	readonly client: string;
+	/** Shared with the managers of main and the other workers through the storage thread. */
+	readonly coordination: SessionCoordination;
+	/**
+	 * Hand entries a manager made on `path` to the storage thread's spool (`./storage-thread-spool`); the call waits
+	 * for the thread's acceptance, so an entry counts as made only once the thread owns it. Present only on a
+	 * subagent worker's client: main's death is the process's.
+	 */
+	readonly spoolAccept?: (
+		path: string,
+		entries: readonly SpoolEntry[],
+		prefix: string | undefined,
+		materialize: boolean,
+	) => void;
 	readonly #link: ClientLink;
 	readonly #guards = new Set<GuardEntry>();
 	#guardCheckQueued = false;
@@ -288,6 +309,14 @@ export class RemoteSessionStorage implements SessionStorage {
 			},
 		);
 		if (options.unreferenced) holdPorts(ends, false);
+		// What the managers of other threads publish reaches this thread's managers.
+		this.#link.onNotify("coordEvent", (topic, payload) => deliverSessionCoordination(topic, payload, this));
+		this.coordination = {
+			put: (table, key, value) => this.#link.notify("coordPut", table, key, value),
+			get: (table, key) => this.#link.call("coordGet", table, key),
+			whenClear: (table, key) => this.#link.call("coordWhenClear", table, key),
+			publish: (topic, payload) => this.#link.notify("coordPublish", topic, payload),
+		};
 		this.#link.importClass<SessionStorageWriter, StorageWriterProtocol>(
 			STORAGE_WRITER_KIND,
 			remote => new RemoteWriter(remote, this),
@@ -313,6 +342,11 @@ export class RemoteSessionStorage implements SessionStorage {
 		}
 		for (const name of STORAGE_UNSERVED_METHODS) Object.defineProperty(this, name, { value: undefined });
 		if (capabilities.blobTier) this.blobTier = this.#link.callSync("blobTier") as SessionBlobTier;
+		if (options.spool) {
+			this.spoolAccept = (path, entries, prefix, materialize) => {
+				this.#link.callSync("spoolAccept", path, entries, prefix, materialize);
+			};
+		}
 	}
 
 	/** Whether the link is closed (the storage thread or this client went away). */
@@ -330,7 +364,7 @@ export class RemoteSessionStorage implements SessionStorage {
 		return this.#link.call("ping", nonce);
 	}
 
-	/** Main's exit coordinator: drain the store and release its claims, within `boundMs` each. */
+	/** Main's exit coordinator: adopt closed clients' spooled entries, drain the store and release its claims. */
 	drainAndRelease(boundMs: number): Promise<StorageExitOutcome> {
 		return this.#link.call("drainAndRelease", boundMs);
 	}
