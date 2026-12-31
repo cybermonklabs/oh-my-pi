@@ -4685,7 +4685,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 		// Past the before-model-call gate, cancellation and transform: the captured head goes out.
 		this.agent.setOnModelCallDispatch(() => {
-			this.#persistFoldedHead();
+			// An append-only model's fold is written as its payload goes out, with the leading run it sent.
+			const model = this.model;
+			if (!model || !isAppendOnlyModel(model) || this.#inFlightFold?.modelKey !== wireModelKey(model)) {
+				this.#persistFoldedHead();
+			}
 			this.#tools.markHeadSent();
 		});
 		this.#secrets =
@@ -5058,6 +5062,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			rebaseAfterCompaction: () => {
 				this.#stats.rebaseAfterCompaction();
 				this.#persistedMessageKeys.releaseKeys();
+				// A prompt-change notice the compaction dropped is told again.
+				this.#tools.forgetTakenPromptChangeNotice();
 				// The history the head's cache covered is gone: fold held drift into the head now. The fold's
 				// own forced event is the compaction that lets an append-only model's head fold.
 				this.#compactionHeadSeq = this.#forcedHeadSeq + 1;
@@ -10107,10 +10113,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		logger.debug("Extension rewrote the request prefix", { event, extensions });
 	}
 
-	/** Compares a turn's `before_agent_start` override with the previous turn's. */
+	/**
+	 * Compares a turn's `before_agent_start` override with the previous turn's. A model that reads its input
+	 * append-only keeps the prompt it was sent and is told the change (`SessionTools.setTurnSystemPromptOverride`):
+	 * its prefix does not move.
+	 */
 	#noteTurnSystemPromptOverride(override: string[] | undefined): void {
 		const previous = this.#lastTurnSystemPromptOverride;
 		this.#lastTurnSystemPromptOverride = override;
+		if (isAppendOnlyModel(this.model)) return;
 		const same =
 			override === undefined
 				? previous === undefined
@@ -10181,9 +10192,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Writes the fold the dispatched request captured to the branch as that request goes out. A fold
-	 * made while it was in flight stays unpersisted until a request sends it.
+	 * made while it was in flight stays unpersisted until a request sends it. `sent` is the leading run an
+	 * append-only model's request sent for the fold's prompt, and `override` the per-turn override it sent
+	 * in place of that prompt ({@link SessionTools.keepSentSystemPrompt}).
 	 */
-	#persistFoldedHead(): void {
+	#persistFoldedHead(sent?: readonly string[], override?: readonly string[]): void {
 		const fold = this.#inFlightFold;
 		if (!fold) return;
 		this.#inFlightFold = undefined;
@@ -10191,7 +10204,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const data: PersistedHeadData = {
 			version: VERSION,
 			modelKey: fold.modelKey,
-			systemPrompt: [...fold.systemPrompt],
+			systemPrompt: [...(sent ?? fold.systemPrompt)],
+			...(sent ? { built: [...fold.systemPrompt], ...(override ? { override: [...override] } : {}) } : {}),
 			wire: fold.wire,
 			parameterHashes: fold.parameterHashes,
 			promptToolNames: fold.promptToolNames,
@@ -22074,6 +22088,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const isMain = options.cursorRole !== "fork" && (parent === undefined || parent === prepared.sessionId);
 		const role = isMain ? "main" : "fork";
 		prepared.cursorRole = role;
+		if (isMain && isAppendOnlyModel(model)) {
+			prepared.onPayload = this.#keepSentSystemPrompt(model, prepared.onPayload);
+		}
 		if (isGuardedWireApi(model.api)) {
 			prepared.onPayload = this.#wrapPrefixEpochGuard(model, prepared.onPayload, role);
 		}
@@ -22084,6 +22101,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				? persistent.transform(context, model, prepared, this.#runStartedAt)
 				: persistent.replaySideTurn(context, context.messages.findIndex(isSideRequestStart), model, parent),
 			options: prepared,
+		};
+	}
+
+	/**
+	 * On a model that reads its input append-only, a main request sends, after the payload hook, the leading run
+	 * its head was first sent with ({@link SessionTools.keepSentSystemPrompt}); the request that sends a fold
+	 * writes it with the run it sent.
+	 */
+	#keepSentSystemPrompt(
+		model: Model,
+		upstreamOnPayload: SimpleStreamOptions["onPayload"],
+	): NonNullable<SimpleStreamOptions["onPayload"]> {
+		// Captured now: a cache-warming request reuses this hook after a later request captured another fold.
+		const captured = this.#inFlightFold?.modelKey === wireModelKey(model) ? this.#inFlightFold : undefined;
+		return async (payload, requestModel, signal) => {
+			const replacement = upstreamOnPayload ? await upstreamOnPayload(payload, requestModel, signal) : undefined;
+			const fold = captured && this.#inFlightFold === captured ? captured : undefined;
+			const kept = this.#tools.keepSentSystemPrompt(requestModel ?? model, payload, replacement ?? payload, fold);
+			if (fold) this.#persistFoldedHead(kept.sent, kept.override);
+			return kept.payload ?? replacement;
 		};
 	}
 
