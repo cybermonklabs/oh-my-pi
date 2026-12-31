@@ -3224,12 +3224,7 @@ fn binds_search_var(
 pub fn close_scope(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) -> bool {
 	if let Some(top) = scope_count(root, vp).checked_sub(1) {
 		match binds_search_var(root, store, vp, top) {
-			Ok(true) => {
-				if let Err(err) = super::builtins::flush_hash(root, store, vp) {
-					root.fail(err);
-				}
-			},
-			Ok(false) => {},
+			Ok(true | false) => {},
 			Err(err) => root.fail(err),
 		}
 	}
