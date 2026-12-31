@@ -435,6 +435,104 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(await registry.refreshIfStale()).toBe(false);
 	});
 
+	describe("a models config that stops loading", () => {
+		const ANTHROPIC_PROXY = "http://127.0.0.1:9993";
+		const config = (modelId: string, apiKey: string) => ({
+			gateway: {
+				baseUrl: GW,
+				api: "openai-completions",
+				apiKey,
+				models: [{ id: modelId, reasoning: false, input: ["text"] }],
+			},
+			anthropic: { baseUrl: ANTHROPIC_PROXY },
+		});
+
+		/** Replace models config with a half-saved edit that does not parse, with a newer mtime. */
+		function breakModelsJson() {
+			const previousMtime = fs.existsSync(modelsJsonPath) ? fs.statSync(modelsJsonPath).mtimeMs : Date.now();
+			fs.writeFileSync(modelsJsonPath, '{"providers": {"gateway": {"baseUrl": ');
+			const changedTime = new Date(previousMtime + 1_000);
+			fs.utimesSync(modelsJsonPath, changedTime, changedTime);
+		}
+
+		function anthropicBaseUrl(registry: ModelRegistry) {
+			return registry.getAll().find(model => model.provider === "anthropic")?.baseUrl;
+		}
+
+		test("keeps the providers, keys, addresses and overrides of the last one that loaded", async () => {
+			writeRawModelsJson(config("first-model", "first-key"));
+			const registry = newRegistry();
+			expect(registry.find("gateway", "first-model")?.baseUrl).toBe(GW);
+			expect(anthropicBaseUrl(registry)).toBe(ANTHROPIC_PROXY);
+
+			breakModelsJson();
+			expect(await registry.refreshIfStale()).toBe(true);
+
+			expect(registry.getError()?.message).toContain("Failed to load config file models");
+			expect(registry.find("gateway", "first-model")?.baseUrl).toBe(GW);
+			expect(await registry.getApiKeyForProvider("gateway")).toBe("first-key");
+			expect(anthropicBaseUrl(registry)).toBe(ANTHROPIC_PROXY);
+		});
+
+		test("a file that loads again replaces the one kept, removals included", async () => {
+			writeRawModelsJson(config("first-model", "first-key"));
+			const registry = newRegistry();
+			breakModelsJson();
+			expect(await registry.refreshIfStale()).toBe(true);
+
+			rewriteModelsJson({ gateway: config("second-model", "second-key").gateway });
+			expect(await registry.refreshIfStale()).toBe(true);
+
+			expect(registry.getError()).toBeUndefined();
+			expect(registry.find("gateway", "second-model")).toBeDefined();
+			expect(registry.find("gateway", "first-model")).toBeUndefined();
+			expect(await registry.getApiKeyForProvider("gateway")).toBe("second-key");
+			expect(anthropicBaseUrl(registry)).not.toBe(ANTHROPIC_PROXY);
+
+			// The next broken edit keeps the file that loaded last, not the first one.
+			breakModelsJson();
+			expect(await registry.refreshIfStale()).toBe(true);
+			expect(registry.find("gateway", "second-model")).toBeDefined();
+			expect(registry.find("gateway", "first-model")).toBeUndefined();
+			expect(await registry.getApiKeyForProvider("gateway")).toBe("second-key");
+		});
+
+		test("a registry made while the file is broken starts with no providers from it", async () => {
+			writeRawModelsJson(config("first-model", "first-key"));
+			expect(newRegistry().find("gateway", "first-model")).toBeDefined();
+			breakModelsJson();
+
+			// Its own credential store: the registry above put its config key in the shared one.
+			const freshAuthStorage = await AuthStorage.create(":memory:");
+			try {
+				const fresh = new ModelRegistry(freshAuthStorage, modelsJsonPath);
+				expect(fresh.getError()?.message).toContain("Failed to load config file models");
+				expect(fresh.find("gateway", "first-model")).toBeUndefined();
+				expect(await fresh.getApiKeyForProvider("gateway")).toBeUndefined();
+				expect(anthropicBaseUrl(fresh)).not.toBe(ANTHROPIC_PROXY);
+			} finally {
+				freshAuthStorage.close();
+			}
+		});
+
+		test("a deleted file drops its providers, and a broken file after it does not bring them back", async () => {
+			writeRawModelsJson(config("first-model", "first-key"));
+			const registry = newRegistry();
+
+			fs.rmSync(modelsJsonPath);
+			expect(await registry.refreshIfStale()).toBe(true);
+			expect(registry.getError()).toBeUndefined();
+			expect(registry.find("gateway", "first-model")).toBeUndefined();
+			expect(await registry.getApiKeyForProvider("gateway")).toBeUndefined();
+
+			breakModelsJson();
+			expect(await registry.refreshIfStale()).toBe(true);
+			expect(registry.getError()?.message).toContain("Failed to load config file models");
+			expect(registry.find("gateway", "first-model")).toBeUndefined();
+			expect(await registry.getApiKeyForProvider("gateway")).toBeUndefined();
+		});
+	});
+
 	test("a provider's models land while a slower provider is still answering", async () => {
 		const slowHost = "http://127.0.0.1:9991";
 		writeRawModelsJson({
