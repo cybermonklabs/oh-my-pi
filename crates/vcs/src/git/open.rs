@@ -696,7 +696,8 @@ mod tests {
 		global: Option<&str>,
 	) -> (Vec<Option<String>>, BTreeSet<PathBuf>) {
 		let temp = tempfile::tempdir().expect("tempdir");
-		let root = fs::canonicalize(temp.path()).expect("canonical tempdir");
+		let real = fs::canonicalize(temp.path()).expect("canonical tempdir");
+		let root = plain_spelling(&real);
 		let system = root.join("system-gitconfig");
 		fs::write(
 			&system,
@@ -742,9 +743,31 @@ mod tests {
 			.sections()
 			.filter(|section| section.meta().source.kind() != gix::config::source::Kind::Override)
 			.filter_map(|section| section.meta().path.clone())
-			.map(|path| path.strip_prefix(&root).map(PathBuf::from).unwrap_or(path))
+			.map(|path| {
+				path
+					.strip_prefix(&root)
+					.or_else(|_| path.strip_prefix(&real))
+					.map(PathBuf::from)
+					.unwrap_or(path)
+			})
 			.collect();
 		(values, files)
+	}
+
+	/// `real` in a spelling the git binary opens. `fs::canonicalize` answers
+	/// in the verbatim `\\?\C:\…` form on Windows, which Git for Windows
+	/// refuses ("cannot mkdir \\?\C:\…: Invalid argument"); a temporary
+	/// directory's plain spelling names the same directory (no device name,
+	/// no trailing dot or space, within `MAX_PATH`). Elsewhere `real` as it
+	/// is.
+	fn plain_spelling(real: &std::path::Path) -> PathBuf {
+		#[cfg(windows)]
+		if let Some(plain) = real.to_str().and_then(|text| text.strip_prefix(r"\\?\"))
+			&& !plain.starts_with(r"UNC\")
+		{
+			return PathBuf::from(plain);
+		}
+		real.to_path_buf()
 	}
 
 	fn files(names: &[&str]) -> BTreeSet<PathBuf> {
