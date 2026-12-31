@@ -11,6 +11,7 @@
  */
 
 import * as path from "node:path";
+import { messageEstimateVersion } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { editInspect } from "@oh-my-pi/pi-natives";
 import { isRecord, logger, splitPathAndSel } from "@oh-my-pi/pi-utils";
@@ -63,8 +64,8 @@ export function extractMessages(entries: readonly SessionEntry[], start = 0): Hi
 
 /**
  * Count user turns exactly as `extractMessages(entries, start).filter(m => m.role === "user").length`,
- * without extracting assistant text or allocating the message list. Not memoized: messages may be
- * rewritten in place (e.g. image stripping), so each call re-inspects current content.
+ * without extracting assistant text or allocating the message list. Each user message's text is
+ * read once per rewrite; later counts reuse its verdict ({@link isUserTurn}).
  */
 export function countUserTurns(entries: readonly SessionEntry[], start = 0): number {
 	let count = 0;
@@ -72,10 +73,23 @@ export function countUserTurns(entries: readonly SessionEntry[], start = 0): num
 	return count;
 }
 
+/**
+ * Whether each user message counts as a turn, with the message's estimate version when it was judged:
+ * every in-place rewrite of a message (image stripping, an elided block) bumps that version, so only a
+ * rewritten message is read again. A message whose body lies in the cold store would otherwise be read
+ * back on every count.
+ */
+const userTurnVerdicts = new WeakMap<object, { version: number; counts: boolean }>();
+
 /** Whether `entry` is a user message that counts as a user turn: its text holds a letter or a digit. */
 export function isUserTurn(entry: SessionEntry): boolean {
 	if (entry.type !== "message" || entry.message.role !== "user") return false;
-	return hasSubstantiveContent(extractUserText(entry.message));
+	const version = messageEstimateVersion(entry.message);
+	const known = userTurnVerdicts.get(entry.message);
+	if (known?.version === version) return known.counts;
+	const counts = hasSubstantiveContent(extractUserText(entry.message));
+	userTurnVerdicts.set(entry.message, { version, counts });
+	return counts;
 }
 
 function extractUserText(msg: { content: unknown }): string {
