@@ -570,6 +570,17 @@ type SessionBeforeEventResult =
 	| SessionBeforeTreeResult
 	| SessionBeforeShutdownResult;
 
+/**
+ * `answer` as its caller reads it once the runner has read its `cancel` (`cancel`): that field is the value read,
+ * so no getter of it runs again; every other field is read from `answer` itself, as before.
+ */
+function withCancelRead(answer: SessionBeforeEventResult, cancel: unknown): SessionBeforeEventResult {
+	if (typeof answer !== "object" || answer === null) return answer;
+	return new Proxy(answer, {
+		get: (target, prop) => (prop === "cancel" ? cancel : Reflect.get(target, prop, target)),
+	});
+}
+
 type RunnerEmitResult<TEvent extends RunnerEmitEvent> = TEvent extends { type: "session_before_switch" }
 	? SessionBeforeSwitchResult | undefined
 	: TEvent extends { type: "session_before_branch" }
@@ -2695,6 +2706,11 @@ export class ExtensionRunner {
 			RELEASING_SIGNAL_EVENTS[event.type] && "signal" in event && event.signal instanceof AbortSignal
 				? event.signal
 				: undefined;
+		// A tree navigation's or a compaction's abort (Escape during the branch summary, an abort of the compaction)
+		// ends the broadcast: after it the runner calls no handler and reads no field of a result a handler returned
+		// (its getters are extension code). The caller checks the same abort and reports the cancellation.
+		const eventAbort =
+			event.type === "session_before_tree" || event.type === "session_before_compact" ? event.signal : undefined;
 		const turns = this.#reserveDeliveryTurns(extensions, event.type, timeoutMs);
 		try {
 			for (const ext of extensions) {
@@ -2711,6 +2727,7 @@ export class ExtensionRunner {
 				ctx ??= this.createContext();
 
 				for (const handler of handlers) {
+					if (eventAbort?.aborted) return undefined as RunnerEmitResult<TEvent>;
 					// `signal` was read before any handler ran: one that deletes or replaces `event.signal`
 					// cannot stop later handlers from releasing on the original.
 					const handlerResult = await this.#runHandlerWithTimeout(
@@ -2722,10 +2739,30 @@ export class ExtensionRunner {
 						undefined,
 						signal,
 					);
+					if (eventAbort?.aborted) return undefined as RunnerEmitResult<TEvent>;
 
 					if (this.#isSessionBeforeEvent(event) && handlerResult) {
 						result = handlerResult as SessionBeforeEventResult;
-						if (result.cancel) {
+						if (eventAbort) {
+							// `cancel` is extension code (a getter can land the abort, or throw after it): it is read
+							// once, here, the abort checked after the read; the caller gets the value read.
+							const answer = result;
+							let cancel: unknown;
+							try {
+								cancel = answer.cancel;
+							} catch (error) {
+								if (!eventAbort.aborted) throw error;
+								logger.warn("An extension's answer failed after the event's abort; it is not read", {
+									event: event.type,
+									extensionPath: ext.path,
+									error: error instanceof Error ? error.message : String(error),
+								});
+								return undefined as RunnerEmitResult<TEvent>;
+							}
+							if (eventAbort.aborted) return undefined as RunnerEmitResult<TEvent>;
+							result = withCancelRead(answer, cancel);
+							if (cancel) return result as RunnerEmitResult<TEvent>;
+						} else if (result.cancel) {
 							return result as RunnerEmitResult<TEvent>;
 						}
 					}

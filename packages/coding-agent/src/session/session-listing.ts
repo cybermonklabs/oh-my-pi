@@ -783,6 +783,8 @@ interface SessionScanOptions {
 	withStatus: boolean;
 	fresh?: boolean;
 	lineScan?: boolean;
+	/** Hears a file whose read failed with anything but ENOENT; the scan skips it (see {@link SessionListingOptions}). */
+	onUnreadableFile?: (file: string, error: unknown) => void;
 }
 
 /**
@@ -811,7 +813,7 @@ interface SessionScanOptions {
 async function scanSessionFile(
 	file: string,
 	storage: SessionStorage,
-	{ withStatus, fresh = false, lineScan = true }: SessionScanOptions,
+	{ withStatus, fresh = false, lineScan = true, onUnreadableFile }: SessionScanOptions,
 	knownStat?: SessionStorageStat,
 ): Promise<SessionInfo | undefined> {
 	let passes = 0;
@@ -822,9 +824,12 @@ async function scanSessionFile(
 				lastPass: passes > RACED_READ_RETRIES,
 				fresh,
 				lineScan,
+				onUnreadableFile,
 			});
 		});
-	} catch {
+	} catch (error) {
+		// What the pass threw before its read (the store's load of the file) left the file unread, not absent.
+		if (!isEnoent(error) && !(error instanceof SessionReadConflictError)) onUnreadableFile?.(file, error);
 		return undefined;
 	}
 }
@@ -848,15 +853,21 @@ async function scanSessionFileOnce(
 	storage: SessionStorage,
 	withStatus: boolean,
 	knownStat: SessionStorageStat | undefined,
-	options: { lastPass: boolean; fresh: boolean; lineScan: boolean },
+	options: {
+		lastPass: boolean;
+		fresh: boolean;
+		lineScan: boolean;
+		onUnreadableFile: SessionScanOptions["onUnreadableFile"];
+	},
 ): Promise<SessionInfo | undefined> {
 	let stat: SessionStorageStat;
 	// A key-indexed store answers the synchronous stat only for a path it loaded.
 	if (!knownStat) await storage.load?.({ paths: [file] });
 	try {
 		stat = knownStat ?? storage.statSync(file);
-	} catch {
-		// Missing/unstatable file: no stat identity to cache under.
+	} catch (error) {
+		// Missing/unstatable file: no stat identity to cache under. One that is not gone is unread, not absent.
+		if (!isEnoent(error)) options.onUnreadableFile?.(file, error);
 		return undefined;
 	}
 	const cache = getSessionScanCache(storage);
@@ -1031,6 +1042,7 @@ async function scanSessionFileOnce(
 		return info;
 	} catch (error) {
 		if (error instanceof SessionReadConflictError) throw error;
+		if (!isEnoent(error)) options.onUnreadableFile?.(file, error);
 		return undefined;
 	}
 }
@@ -1275,16 +1287,42 @@ async function listLoadedSessionDirFiles(
 	return [sessionDir, ...siblingDirs].flatMap(dir => storage.listFilesSync(dir, "*.jsonl"));
 }
 
+/** How {@link listSessions} and {@link listAllSessions} answer for a store they cannot list. */
+export interface SessionListingOptions {
+	/**
+	 * Throw what the listing failed with (a directory read, or a shared store's refresh or list). Without it the
+	 * listing has no sessions, which a caller that looks one session up cannot tell from a session never stored.
+	 */
+	throwOnError?: boolean;
+	/**
+	 * Hears each project directory {@link listAllSessions} skipped because it could not read it (the listing goes on
+	 * without it, so one unreadable directory hides no other): a caller that looks one session up and does not find
+	 * it can tell a session never stored from one the listing could not see.
+	 */
+	onUnreadableDir?: (dir: string, error: unknown) => void;
+	/**
+	 * Hears each session file the listing skipped because reading it failed (not one gone): the same caller can tell
+	 * a session never stored from one whose file it could not read.
+	 */
+	onUnreadableFile?: (file: string, error: unknown) => void;
+}
+
 async function scanSessionDir(
 	sessionDir: string,
 	storage: SessionStorage,
 	withStatus: boolean,
 	fresh = false,
+	options: SessionListingOptions = {},
 ): Promise<SessionInfo[]> {
 	try {
 		const files = await listSessionDirFiles(sessionDir, storage);
-		return await collectSessionsFromFiles(files, storage, { withStatus, fresh });
-	} catch {
+		return await collectSessionsFromFiles(files, storage, {
+			withStatus,
+			fresh,
+			onUnreadableFile: options.onUnreadableFile,
+		});
+	} catch (error) {
+		if (options.throwOnError) throw error;
 		return [];
 	}
 }
@@ -1307,8 +1345,14 @@ async function scanSessionDirReadOnly(
  * List the terminal's sessions in a resolved session directory (newest first),
  * reading each file's lifecycle {@link SessionStatus}; {@link isForeignSession}s are skipped.
  */
-export async function listSessions(sessionDir: string, storage: SessionStorage): Promise<SessionInfo[]> {
-	return (await scanSessionDir(sessionDir, storage, true)).filter(session => !isForeignSession(session));
+export async function listSessions(
+	sessionDir: string,
+	storage: SessionStorage,
+	options: SessionListingOptions = {},
+): Promise<SessionInfo[]> {
+	return (await scanSessionDir(sessionDir, storage, true, false, options)).filter(
+		session => !isForeignSession(session),
+	);
 }
 
 /**
@@ -1323,10 +1367,14 @@ export function listSessionsReadOnly(sessionDir: string, storage: SessionStorage
  * shared store (`session.storage: sql`) holds: one read of the store's paths, sizes and times, no
  * content. File storage lists bucket by bucket and keeps one name per physical file.
  */
-async function projectSessionFiles(storage: SessionStorage, sessionsRoot: string): Promise<string[]> {
+async function projectSessionFiles(
+	storage: SessionStorage,
+	sessionsRoot: string,
+	onUnreadableDir?: (dir: string, error: unknown) => void,
+): Promise<string[]> {
 	await storage.refresh?.();
 	return storage instanceof FileSessionStorage
-		? await dedupeRealPaths(await scanBucketFiles(sessionsRoot, "*.jsonl"))
+		? await dedupeRealPaths(await scanBucketFiles(sessionsRoot, "*.jsonl", onUnreadableDir))
 		: storedBucketFiles(storage, sessionsRoot, "*.jsonl");
 }
 
@@ -1334,21 +1382,30 @@ async function projectSessionFiles(storage: SessionStorage, sessionsRoot: string
 export async function listAllSessions(
 	storage: SessionStorage = defaultSessionStorage(),
 	sessionsRoot: string = getSessionsDir(),
+	options: SessionListingOptions = {},
 ): Promise<SessionInfo[]> {
-	return (await scanAllSessions(storage, sessionsRoot, false)).filter(session => !isForeignSession(session));
+	return (await scanAllSessions(storage, sessionsRoot, false, options)).filter(session => !isForeignSession(session));
 }
 
 /**
  * Every session across all project directories (newest first), {@link isForeignSession}s included; `fresh`
  * reads stored headers and caches nothing (see {@link scanSessionFileOnce}).
  */
-async function scanAllSessions(storage: SessionStorage, sessionsRoot: string, fresh: boolean): Promise<SessionInfo[]> {
+async function scanAllSessions(
+	storage: SessionStorage,
+	sessionsRoot: string,
+	fresh: boolean,
+	options: SessionListingOptions = {},
+): Promise<SessionInfo[]> {
 	try {
-		return await collectSessionsFromFiles(await projectSessionFiles(storage, sessionsRoot), storage, {
+		const files = await projectSessionFiles(storage, sessionsRoot, options.onUnreadableDir);
+		return await collectSessionsFromFiles(files, storage, {
 			withStatus: true,
 			fresh,
+			onUnreadableFile: options.onUnreadableFile,
 		});
-	} catch {
+	} catch (error) {
+		if (options.throwOnError) throw error;
 		return [];
 	}
 }
@@ -3302,8 +3359,9 @@ async function dedupeRealPaths(files: readonly string[]): Promise<string[]> {
  * bucket does follow symlinks, which is what #15878 asks for: a transcript
  * staged in as a symlink is a transcript.
  *
- * Unavailable buckets are skipped individually. Unexpected enumeration errors
- * propagate so callers can distinguish a failed scan from an empty result.
+ * Unavailable buckets are skipped individually; `onUnreadableDir` hears each one skipped because it could not be read
+ * (not one gone). Unexpected enumeration errors propagate so callers can distinguish a failed scan from an empty
+ * result.
  *
  * A directory with a sibling `<name>.jsonl` is an artifact dir, not a bucket:
  * under a custom sessions root each transcript pairs with `<ts>_<id>/` beside
@@ -3311,7 +3369,11 @@ async function dedupeRealPaths(files: readonly string[]): Promise<string[]> {
  * `__advisor.jsonl`) are not resumable sessions. The default store has no such
  * file/directory pairs, so its buckets never hit this skip.
  */
-async function scanBucketFiles(root: string, pattern: string): Promise<string[]> {
+async function scanBucketFiles(
+	root: string,
+	pattern: string,
+	onUnreadableDir?: (dir: string, error: unknown) => void,
+): Promise<string[]> {
 	let entries: fs.Dirent[];
 	try {
 		entries = await fs.promises.readdir(root, { withFileTypes: true });
@@ -3333,7 +3395,10 @@ async function scanBucketFiles(root: string, pattern: string): Promise<string[]>
 			try {
 				return await Array.fromAsync(glob.scan({ cwd: dir, followSymlinks: true }), name => path.join(dir, name));
 			} catch (err) {
-				if (isEnoent(err) || isEacces(err) || hasFsCode(err, "EPERM") || isEnotdir(err)) return [];
+				if (isEnoent(err) || isEacces(err) || hasFsCode(err, "EPERM") || isEnotdir(err)) {
+					if (isEacces(err) || hasFsCode(err, "EPERM")) onUnreadableDir?.(dir, err);
+					return [];
+				}
 				throw err;
 			}
 		}),
@@ -4021,6 +4086,7 @@ async function sessionHoldingId(
 	groups: ReadonlyArray<readonly string[]>,
 	storage: SessionStorage,
 	accept?: (session: SessionInfo) => boolean,
+	onUnreadableFile?: (file: string, error: unknown) => void,
 ): Promise<SessionInfo | undefined> {
 	for (const files of groups) {
 		if (files.length === 0) continue;
@@ -4029,6 +4095,7 @@ async function sessionHoldingId(
 			withStatus: false,
 			fresh: true,
 			lineScan: false,
+			onUnreadableFile,
 		});
 		const match = findResumeMatch(accept ? sessions.filter(accept) : sessions, sessionArg, true);
 		if (match) return match;
@@ -4078,6 +4145,7 @@ async function resolveWholeSessionId(
 	options: ResolveResumableSessionOptions,
 	tableRead?: SessionIdRead,
 	accept?: (session: SessionInfo) => boolean,
+	onUnreadableFile?: (file: string, error: unknown) => void,
 ): Promise<ResolvedSessionMatch | undefined> {
 	const id = sessionIdTableKey(sessionArg);
 	const namedForId = (file: string): boolean => {
@@ -4147,6 +4215,7 @@ async function resolveWholeSessionId(
 		],
 		storage,
 		accept,
+		onUnreadableFile,
 	);
 	if (local) return { session: local, scope: "local" };
 	if (!globalToo) return undefined;
@@ -4171,6 +4240,7 @@ async function resolveWholeSessionId(
 		[others.filter(namedForId), others.filter(file => !namedForId(file))],
 		storage,
 		accept,
+		onUnreadableFile,
 	);
 	return global ? { session: global, scope: "global" } : undefined;
 }
@@ -4179,6 +4249,8 @@ async function resolveWholeSessionId(
 export interface SessionByIdLookupResult {
 	session: SessionInfo | undefined;
 	allowListingFallback: boolean;
+	/** With no session: the first error a candidate file's read failed with (not one gone), which may hold it. */
+	unreadable?: unknown;
 }
 
 /**
@@ -4201,10 +4273,20 @@ export async function findSessionByIdTable(
 			inProjectDirs([file], getSessionsDir()).length > 0);
 	const accept = (candidate: SessionInfo): boolean =>
 		candidate.id === sessionId && !isForeignSession(candidate) && listed(candidate.path);
-	const session = (await resolveWholeSessionId(sessionId, localDir, true, storage, {}, tableRead, accept))?.session;
+	// A table that names the session's file whose read failed is no answer that the session is not stored.
+	let unreadable: unknown;
+	const onUnreadableFile = (_file: string, error: unknown): void => {
+		unreadable ??= error;
+	};
+	const session = (
+		await resolveWholeSessionId(sessionId, localDir, true, storage, {}, tableRead, accept, onUnreadableFile)
+	)?.session;
 	result.allowListingFallback =
 		storage.idLookupFallback !== "none" || tableRead.read !== true || tableRead.files === undefined;
-	if (!session) return result;
+	if (!session) {
+		if (unreadable !== undefined) result.unreadable = unreadable;
+		return result;
+	}
 	let files = tableRead.files;
 	if (files) {
 		const named = (await storage.findPathsNamedFor?.(sessionId)) ?? [];
