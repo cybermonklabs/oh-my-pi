@@ -89,6 +89,8 @@ export interface IrcBusApi {
 	send(msg: IrcSend): Promise<IrcDeliveryReceipt>;
 	/** Whether `from` successfully sent `to` anything, progress included, at or after `sinceTs`. */
 	sentSince(from: string, to: string, sinceTs: number): boolean;
+	/** {@link sentSince} as a promise: a worker's proxy sends it without holding the worker. */
+	sentSinceAsync(from: string, to: string, sinceTs: number): Promise<boolean>;
 	/** Agents `from` messaged directly at or after `sinceTs` that have not answered since. */
 	unansweredSends(from: string, sinceTs: number): UnansweredSend[];
 	/** When `from` last sent `to` a message that ends a wait of `to`'s (not broadcast, not progress); undefined if never. */
@@ -275,6 +277,11 @@ export class IrcBus implements IrcBusApi {
 	 */
 	sentSince(from: string, to: string, sinceTs: number): boolean {
 		return [this.#lastSent, this.#lastProgress].some(table => (table.get(from)?.get(to)?.ts ?? -1) >= sinceTs);
+	}
+
+	/** {@link sentSince}; a worker's proxy sends it in `call` mode. */
+	async sentSinceAsync(from: string, to: string, sinceTs: number): Promise<boolean> {
+		return this.sentSince(from, to, sinceTs);
 	}
 
 	/**

@@ -149,6 +149,11 @@ export interface AgentSessionHandle {
 	 * job, live service or running subagent of its own that is not waiting on it).
 	 */
 	readonly hasPendingWake: boolean;
+	/**
+	 * {@link hasPendingWake}, read without blocking: on a subagent worker the parts that live on main (or on the
+	 * session's home thread) are awaited instead of parking the worker on main.
+	 */
+	hasPendingWakeAsync(): Promise<boolean>;
 	/** Full message list, including custom message types. */
 	readonly messages: AgentMessage[];
 	/** Current transcript path, or undefined when sessions are disabled. */
@@ -171,6 +176,11 @@ export interface AgentSessionHandle {
 	subscribe(listener: AgentSessionEventListener): () => void;
 	/** Subscribe to authoritative running/idle transitions; returns the unsubscribe function. */
 	subscribeRunState(listener: (state: "running" | "idle") => void): () => void;
+	/**
+	 * {@link subscribeRunState}, set up without blocking: a handle for a session homed on another thread opens its
+	 * forwarding subscription on main by an awaited call. Transitions reach `listener` once this settles.
+	 */
+	subscribeRunStateAsync(listener: (state: "running" | "idle") => void): Promise<() => void>;
 	/** Token, request, tool, and cost totals of the session. */
 	getSessionStats(): SessionStats;
 	/** Advisor overview of the session. */
@@ -179,6 +189,11 @@ export interface AgentSessionHandle {
 	getSessionAgents(): AgentDefinition[];
 	/** Whether a message from `from` still waits for a turn of its own. */
 	hasQueuedIrcFrom(from: string): boolean;
+	/**
+	 * Whether the agent can answer `from` without being messaged again: {@link isStreaming} or
+	 * {@link hasQueuedIrcFrom}. Read without blocking: a handle for a session homed on another thread awaits main.
+	 */
+	canAnswerAsync(from: string): Promise<boolean>;
 	/** Whether a queued IRC message, injected as a user turn at the next step boundary, ends a `wait`. */
 	hasIrcInterrupts(): boolean;
 	/** Emit a display-only IRC relay observation on this session's UI. */
