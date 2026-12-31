@@ -237,3 +237,236 @@ it("releases at once an artifact it retains after it settled, and gives the owne
 	expect(released).toBe(1);
 	expect(handedOver).toBe(0);
 });
+
+/** Resolves once `signal` aborts: a run body that works until its owner stops it. */
+function untilAborted(signal: AbortSignal): Promise<void> {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	signal.addEventListener(
+		"abort",
+		() => {
+			resolve();
+		},
+		{ once: true },
+	);
+	return promise;
+}
+
+/** Runs `body` and returns the rejections nobody handled while it ran, after the microtasks it left settle. */
+async function unhandledRejections(body: () => Promise<void>): Promise<unknown[]> {
+	const unhandled: unknown[] = [];
+	const onUnhandled = (reason: unknown) => {
+		unhandled.push(reason);
+	};
+	process.on("unhandledRejection", onUnhandled);
+	try {
+		await body();
+		await Bun.sleep(10);
+	} finally {
+		process.off("unhandledRejection", onUnhandled);
+	}
+	return unhandled;
+}
+
+it("binds its owner's abort and hands over its artifacts before a replayed report that throws", async () => {
+	const running = Promise.withResolvers<SpawnRunBody>();
+	let released = 0;
+	const run = new SpawnRun(
+		permit,
+		async body => {
+			body.onUpdate(progress);
+			body.onArtifactsRetained(async () => {
+				released += 1;
+			});
+			running.resolve(body);
+			await untilAborted(body.signal);
+			return done;
+		},
+		{ detached: true },
+	);
+	const body = await running.promise;
+	const owner = new AbortController();
+	const handedOver: Array<() => Promise<void>> = [];
+	expect(() => {
+		run.attach({
+			signal: owner.signal,
+			onUpdate: () => {
+				throw new Error("the replay failed");
+			},
+			onArtifactsRetained: cleanup => {
+				handedOver.push(cleanup);
+			},
+		});
+	}).toThrow("the replay failed");
+	// The owner holds the directory and the run's abort although its replay failed.
+	expect(handedOver).toHaveLength(1);
+	expect(released).toBe(0);
+	owner.abort(new Error("the owner stopped"));
+	expect(body.signal.aborted).toBe(true);
+	expect(await run.result).toBe(done);
+	await handedOver[0]!();
+	expect(released).toBe(1);
+});
+
+it("observes a replayed report whose owner sink rejects, and still binds that owner", async () => {
+	let replays = 0;
+	const unhandled = await unhandledRejections(async () => {
+		const running = Promise.withResolvers<SpawnRunBody>();
+		const run = new SpawnRun(
+			permit,
+			async body => {
+				body.onUpdate(progress);
+				running.resolve(body);
+				await untilAborted(body.signal);
+				return done;
+			},
+			{ detached: true },
+		);
+		await running.promise;
+		const owner = new AbortController();
+		run.attach({
+			signal: owner.signal,
+			onUpdate: () => {
+				replays++;
+				return Promise.reject(new Error("the replay was refused"));
+			},
+		});
+		owner.abort();
+		expect(await run.result).toBe(done);
+	});
+
+	expect(replays).toBe(1);
+	expect(unhandled).toEqual([]);
+});
+
+it("stops a discarded run and removes its artifacts once, though the removal and the retirement fail", async () => {
+	let cleanups = 0;
+	let retires = 0;
+	let aborted: boolean | undefined;
+	const unhandled = await unhandledRejections(async () => {
+		const running = Promise.withResolvers<SpawnRunBody>();
+		const run = new SpawnRun(
+			permit,
+			async body => {
+				body.onArtifactsRetained(() => {
+					cleanups++;
+					throw new Error("the removal failed");
+				});
+				running.resolve(body);
+				await untilAborted(body.signal);
+				return done;
+			},
+			{ agentId: "Gone", detached: true },
+			async () => {
+				retires++;
+				throw new Error("the retirement failed");
+			},
+		);
+		const body = await running.promise;
+		expect(() => {
+			run.discard("the call failed");
+		}).not.toThrow();
+		aborted = body.signal.aborted;
+		await run.result;
+		run.discard("the call failed again");
+	});
+
+	expect(aborted).toBe(true);
+	expect(cleanups).toBe(1);
+	expect(retires).toBe(1);
+	expect(unhandled).toEqual([]);
+});
+
+it("stops a discarded run and removes its artifacts though its identity cannot be read at all", async () => {
+	let cleanups = 0;
+	let reads = 0;
+	let aborted: boolean | undefined;
+	const identity = {
+		get agentId(): string {
+			reads++;
+			throw new Error("identity unreadable");
+		},
+		detached: true,
+	};
+	const unhandled = await unhandledRejections(async () => {
+		const running = Promise.withResolvers<SpawnRunBody>();
+		const run = new SpawnRun(
+			permit,
+			async body => {
+				body.onArtifactsRetained(async () => {
+					cleanups++;
+				});
+				running.resolve(body);
+				await untilAborted(body.signal);
+				return done;
+			},
+			identity,
+		);
+		const body = await running.promise;
+		expect(() => {
+			run.discard("the call failed");
+		}).not.toThrow();
+		aborted = body.signal.aborted;
+		await run.result;
+	});
+
+	expect(reads).toBeGreaterThan(0);
+	expect(aborted).toBe(true);
+	expect(cleanups).toBe(1);
+	expect(unhandled).toEqual([]);
+});
+
+it.each([
+	["before its body", false],
+	["after its body began", true],
+] as const)("says whether its body began when it is discarded %s", async (_, entered) => {
+	const slot = Promise.withResolvers<void>();
+	const running = Promise.withResolvers<void>();
+	let calls = 0;
+	const run = new SpawnRun(
+		{ acquire: () => slot.promise, release: () => {} },
+		async body => {
+			calls++;
+			running.resolve();
+			await untilAborted(body.signal);
+			return done;
+		},
+		{ agentId: "Phase", detached: true },
+	);
+	expect(run.bodyStarted).toBe(false);
+	if (entered) {
+		slot.resolve();
+		await running.promise;
+	}
+	run.discard("the call failed");
+	slot.resolve();
+	await run.result.catch(() => undefined);
+
+	expect(run.aborted).toBe(true);
+	expect(run.bodyStarted).toBe(entered);
+	expect(calls).toBe(entered ? 1 : 0);
+});
+
+it.each([
+	["returns", undefined],
+	["throws", "the work failed"],
+] as const)("keeps the outcome of a run whose body %s when releasing its permit throws", async (_, failure) => {
+	let releases = 0;
+	const failingPermit = {
+		acquire: async () => {},
+		release: () => {
+			releases++;
+			throw new Error("the permit release failed");
+		},
+	};
+	const run = new SpawnRun(
+		failingPermit,
+		async () => {
+			if (failure) throw new Error(failure);
+			return done;
+		},
+		{ detached: false },
+	);
+	if (failure) await expect(run.result).rejects.toThrow(failure);
+	else expect(await run.result).toBe(done);
+	expect(releases).toBe(1);
+});
