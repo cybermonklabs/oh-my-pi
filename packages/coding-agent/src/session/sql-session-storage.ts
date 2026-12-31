@@ -5233,9 +5233,6 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 							retryLockRefusals(boundMs, deadline =>
 								this.#mysqlClaimTransaction(deadline, send, async transaction => {
 									held = false;
-									// Nothing goes out once the wait is over: its transaction's start (on MySQL, START
-									// TRANSACTION on the claim's own connection) may answer late.
-									claimSending(send);
 									const [row] = (await this.#lockingRead(transaction, "lock", values)) as LeaseLockRow[];
 									if (row && row.holder !== this.#holder && rowNumber(row.stale) !== 1) return;
 									// An acquire's claim writes no lease row once its wait is over (the lock read answered late).
