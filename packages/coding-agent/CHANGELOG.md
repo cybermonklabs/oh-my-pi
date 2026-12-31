@@ -356,6 +356,9 @@
 - `grep` shows 3 lines of context after each match by default (`grep.contextAfter`), so an agent reads less after a search.
 - Print mode (`omp -p`, `--mode json`) ends after its last prompt by default (`async.printWake` is off), so scripts that call it end when they expect; `--wait-async` waits for background work for one run.
 - A subagent thinks at its own configured level by default, also above its parent's (`task.capEffortAtParent` is off), so an effort chosen for a subagent on purpose applies.
+### Fixed
+
+- An open tab keeps the project's shared Chromium running after the connection omp used to open it drops, also when another tab opens and closes afterward. Before, that other tab's close gave back the last hold on Chromium, which then stopped under the open tab.
 
 ## [19.9.0] - 2026-12-29
 
