@@ -87,6 +87,7 @@ function sessionWithJobs(
 			retrying = options.retryBackoff === "prompt";
 		},
 		getLastAssistantMessage: () => last,
+		state: { messages: [] },
 		dispose: async () => {
 			disposed = true;
 			retryCancelled.resolve();

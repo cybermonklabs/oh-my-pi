@@ -18,6 +18,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { AnthropicMessages } from "@oh-my-pi/pi-ai/providers/anthropic-client";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import type { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -247,6 +248,9 @@ export interface KeptTurnSessionOptions {
 	streamFn?: StreamFn;
 	/** The summary a `/compact` takes from an extension hook instead of a model call. */
 	compactionSummary?: string;
+	/** A background job manager whose results the session (as agent `agentId`) is woken by. */
+	asyncJobManager?: AsyncJobManager;
+	agentId?: string;
 }
 
 interface KeptTurnRun {
@@ -383,6 +387,7 @@ export function useKeptTurnSessions(): KeptTurnSessions {
 					options.compactionSummary === undefined
 						? undefined
 						: await compactionSummaryRunner(options.compactionSummary, sessionManager, registry),
+				...(options.asyncJobManager ? { asyncJobManager: options.asyncJobManager, agentId: options.agentId } : {}),
 			});
 			sessions.push(session);
 

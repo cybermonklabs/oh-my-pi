@@ -6,7 +6,7 @@
  * - `omp --mode json "prompt"` - JSON event stream
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import { $flag, isRecord, logger, postmortem, sanitizeText, stringifyJsonLine } from "@oh-my-pi/pi-utils";
 import { headlessSlashCommandHost } from "../extensibility/extensions/send-user-input-handler";
@@ -27,6 +27,8 @@ import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "../session/credential-disable
 import { SessionExclusiveStopError } from "../session/session-manager";
 import { OUTPUT_SCHEMA_NO_RESULT_EXIT_CODE } from "../cli/output-schema";
 import { isSilentAbort, USER_INTERRUPT_LABEL } from "../session/messages";
+import { keepsFailedTurn } from "../session/session-context";
+import { KEPT_TURN_NOTICE_SOURCE } from "../session/turn-recovery";
 import { flushTelemetryExport } from "../telemetry-export";
 import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/parse";
 import type { SlashCommandRuntime } from "../slash-commands/types";
@@ -115,6 +117,32 @@ function untilDeadline(deadline: number | undefined): { reached: Promise<true>; 
 /** Sanitize untrusted text (server names, errors) into one stderr-safe line. */
 function singleLine(text: string): string {
 	return sanitizeText(text).replace(/[\r\n\t]+/g, " ");
+}
+
+/**
+ * The failed turns the conversation keeps in the steps that led to `answer`, in order. A retry that kept a failed turn
+ * (its tool calls never ran, so their synthetic results replay safely) marks it `continued`, and a malformed call's
+ * continuation stores a reminder after it: the model takes its text as said, and `answer` holds only the rest. Text mode
+ * held that text back while it streamed, so it prints it before `answer`. A kept turn whose mark the store refused
+ * stays unmarked and is not printed: a reloaded session leaves it out, and the warning that names the lost mark quotes
+ * its text. The walk goes past steps that called tools (whatever their stop reason, with or without text, which text
+ * mode does not print), and stops at the input that started the run and at any earlier reply that called no tool: that
+ * reply answered on its own (a job's result woke the session for another turn since, say), so a turn kept before it is
+ * not what `answer` went on from. Empty when `messages` does not hold `answer`.
+ */
+function keptFailedTurns(messages: readonly AgentMessage[], answer: AssistantMessage): AssistantMessage[] {
+	const kept: AssistantMessage[] = [];
+	for (let index = messages.lastIndexOf(answer) - 1; index >= 0; index--) {
+		const message = messages[index]!;
+		if (message.role === "user") break;
+		if (message.role !== "assistant") continue;
+		if (message.stopReason === "error" || message.stopReason === "aborted") {
+			if (keepsFailedTurn(messages, index)) kept.unshift(message);
+			continue;
+		}
+		if (!message.content.some(block => block.type === "toolCall")) break;
+	}
+	return kept;
 }
 
 /** Drop the provider-opaque replay payload (e.g. encrypted reasoning items) before printing. */
@@ -429,6 +457,8 @@ async function runPrintModeCore(
 
 	// Discriminates a store failure from any other dispose rejection below.
 	let persistenceFailure: Error | undefined;
+	/** The store refused the mark of a failed turn a retry kept: a reload leaves that turn out, so the run exits 1. */
+	let keptTurnMarkLost = false;
 	session.sessionManager.onPersistenceError(error => {
 		persistenceFailure = error;
 		writeStderrLine(formatPersistenceFailure(error.message));
@@ -510,6 +540,11 @@ async function runPrintModeCore(
 	// Always subscribe to enable session persistence via _handleAgentEvent
 	session.subscribe(event => {
 		if (schemaRun) trackYield(event);
+		// A kept turn's lost mark is a store failure: stderr names it in both modes, as it names the store's own.
+		if (event.type === "notice" && event.source === KEPT_TURN_NOTICE_SOURCE) {
+			keptTurnMarkLost = true;
+			writeStderrLine(`Warning: ${singleLine(event.message)}`);
+		}
 		// In JSON mode, output all events
 		if (mode === "json") {
 			stdout.writeLine(`${stringifyJsonLine(printableEvent(event))}\n`);
@@ -898,14 +933,17 @@ async function runPrintModeCore(
 				process.stderr.write(`${sanitizeText(assistantMsg.errorMessage)}\n`);
 			}
 
-			// Output text content; narration the provider returned as thinking is part of the reply.
+			// Output text content; narration the provider returned as thinking is part of the reply. So is the text of a
+			// failed turn the run kept and went on from, held back while it streamed: it comes first.
 			// An --output-schema run prints only its result.
 			if (!schemaRun) {
-				for (const content of presentNarrationAsAnswer(assistantMsg).content) {
-					if (content.type === "text") {
-						stdout.writeLine(`${sanitizeText(content.text)}\n`);
-					} else if (printThoughts && content.type === "thinking" && content.thinking.trim().length > 0) {
-						stdout.writeLine(`${sanitizeText(content.thinking)}\n`);
+				for (const message of [...keptFailedTurns(session.state.messages, assistantMsg), assistantMsg]) {
+					for (const content of presentNarrationAsAnswer(message).content) {
+						if (content.type === "text") {
+							stdout.writeLine(`${sanitizeText(content.text)}\n`);
+						} else if (printThoughts && content.type === "thinking" && content.thinking.trim().length > 0) {
+							stdout.writeLine(`${sanitizeText(content.thinking)}\n`);
+						}
 					}
 				}
 			}
@@ -980,6 +1018,7 @@ async function runPrintModeCore(
 	if (
 		terminalFailure ||
 		durabilityFailure ||
+		keptTurnMarkLost ||
 		strictMCPFailure ||
 		builtinFailed ||
 		asyncWaitExpired ||

@@ -630,6 +630,19 @@ function pastTurnResults(messages: readonly AgentMessage[], from: number, step: 
 }
 
 /**
+ * Whether the failed turn at `index` stays in the context: one marked `continued` (a retry went on from it), or one its
+ * continue reminder follows (a cut stream's or a malformed call's continuation). Print mode prints the text of such a
+ * turn before the answer that went on from it.
+ */
+export function keepsFailedTurn(messages: readonly AgentMessage[], index: number): boolean {
+	const message = messages[index];
+	return (
+		message?.role === "assistant" &&
+		(message.continued === true || isContinueReminder(messages[pastTurnResults(messages, index + 1, 1)]))
+	);
+}
+
+/**
  * A stored reply as model context gets it. One that failed, was stopped or was cut off goes out as a copy that knows
  * its entry, so Retry, a bare resume and a drop find the entry by id even where the context holds other text than the
  * session file (unmasked secrets).
@@ -1362,8 +1375,7 @@ export function buildBranchContext(
 			if (
 				message.role !== "assistant" ||
 				(message.stopReason !== "aborted" && message.stopReason !== "error") ||
-				message.continued === true ||
-				isContinueReminder(messages[pastTurnResults(messages, i + 1, 1)]) ||
+				keepsFailedTurn(messages, i) ||
 				(next?.role === "custom" && next.customType === INTERRUPTED_THINKING_MESSAGE_TYPE)
 			) {
 				const turns = getLeftOutTurns(message);

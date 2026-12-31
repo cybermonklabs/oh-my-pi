@@ -34,6 +34,7 @@ import {
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { shouldDropTruncatedThinkingOnlyAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
+import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { fallbackCreditTargets } from "@oh-my-pi/pi-catalog/compat/fallback-credit";
@@ -478,6 +479,19 @@ export const FAILED_CALL_CONTINUE_SOURCES: ReadonlySet<string> = new Set([
 	"promoted-model-overflow",
 	"context-promotion-incomplete",
 ]);
+
+/** `source` of the warning that the store refused the `continued` mark of a failed turn a retry kept. */
+export const KEPT_TURN_NOTICE_SOURCE = "kept-turn";
+
+/** The text `turn` said, as text mode shows it (narration the provider returned as thinking included), on one line. */
+function turnText(turn: AssistantMessage): string | undefined {
+	const said = presentNarrationAsAnswer(turn)
+		.content.flatMap(block => (block.type === "text" ? [block.text] : []))
+		.join(" ")
+		.replace(/\s+/g, " ")
+		.trim();
+	return said.length > 0 ? said : undefined;
+}
 
 /**
  * Anthropic's error type for an HTTP 429 rate limit, in its own body (`{"type":"rate_limit_error",...}`), escaped in a
@@ -5737,23 +5751,48 @@ export class TurnRecovery {
 		this.#host.persistAppendedMessage(message);
 	}
 
-	/** Marks `turn`, which an automatic retry continues from, in the live context and where it is stored. */
+	/**
+	 * Marks `turn`, which an automatic retry continues from, where it is stored, then in the live context. A mark the
+	 * store refuses, or does not hold once the patch settles (the whole write that carries an oversized line's patch
+	 * failed), leaves the live turn unmarked, as a reload finds it, and a warning names the turn with its text: `omp -p`
+	 * prints only the kept turns a reload keeps. The stored entry can hold the live turn itself, whose field the patch
+	 * then set before its write failed: the field is cleared again.
+	 */
 	async #recordKeptTurn(turn: AssistantMessage): Promise<void> {
 		const { messages } = this.#host.agent.state;
 		const conversation = expandLeftOutTurns(messages);
 		const live = conversation[this.#assistantIndex(conversation, turn)];
 		if (live?.role === "assistant") {
-			live.continued = true;
 			const placed = withFailedTurnInPlace(messages, live);
 			if (placed !== messages) this.#host.agent.replaceMessages(placed);
 		}
-		const entry = this.#assistantBranchEntry(this.#host.sessionManager.getBranchView(), turn);
+		const { sessionManager } = this.#host;
+		const entry = this.#assistantBranchEntry(sessionManager.getBranchView(), turn);
 		if (entry?.type !== "message" || entry.message.role !== "assistant") return;
+		let lost: string | undefined;
 		try {
-			await this.#host.sessionManager.patchEntries([{ entryId: entry.id, message: { continued: true } }]);
+			await sessionManager.patchEntries([{ entryId: entry.id, message: { continued: true } }]);
+			if (sessionManager.lacksPatchOf(entry.id)) {
+				lost = sessionManager.getPersistenceFailure()?.message ?? "the write that carries it did not land";
+			}
 		} catch (error) {
-			logger.warn("Storing the mark of a kept turn failed", { entryId: entry.id, error: String(error) });
+			lost = error instanceof Error ? error.message : String(error);
 		}
+		if (lost === undefined) {
+			if (live?.role === "assistant") live.continued = true;
+			return;
+		}
+		if (live?.role === "assistant") delete live.continued;
+		delete turn.continued;
+		logger.warn("Storing the mark of a kept turn failed", { entryId: entry.id, error: lost });
+		const said = turnText(turn);
+		this.#host.emitNotice?.(
+			"warning",
+			`The retry continues from the failed turn (${turn.errorMessage || "no error text"})` +
+				(said === undefined ? "" : ` with the text "${said}"`) +
+				`, but the session could not save that it does (${lost}). A reloaded session leaves the turn out.`,
+			KEPT_TURN_NOTICE_SOURCE,
+		);
 	}
 
 	/**

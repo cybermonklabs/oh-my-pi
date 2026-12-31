@@ -75,6 +75,7 @@ function session(manager: SessionManager, overrides: Partial<AgentSession> = {})
 		settings: Settings.isolated(),
 		sessionManager: manager,
 		getLastAssistantMessage: () => assistant,
+		state: { messages: [] },
 		disableStopTimeTodoReminders: () => {},
 		waitForRunEnd: async () => {},
 		prepareForHeadlessAdvisorDrain: () => {},
