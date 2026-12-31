@@ -236,3 +236,35 @@ zpty -d x",
 		"",
 	);
 }
+
+/// A write to the pty that fails makes `zpty -w` fail with status 1 and no
+/// message, as zsh 5.9 does once the command has ended: `ptywritestr`
+/// returns `fin + 1` when nothing was written, and `ptywrite` returns 1
+/// (zpty.c:730-739, 765-766). The failed write left status 0, so the caller
+/// waited for the reply to a line the command never got.
+///
+/// The test fails the write on the pty's own fd: closed, then reopened on
+/// /dev/full (`ENOSPC`). zsh refuses to close that fd ("used by shell, not
+/// closed"); obash lets a script close it, and every failed write to the pty
+/// takes the same path. A write to a live `cat` in the same run still comes
+/// back, so the test cannot pass by failing every write.
+#[test]
+fn zsh_mod_zpty_failed_write_fails() {
+	check(
+		"zmodload zsh/zpty
+zpty a cat
+zpty -w a hello; print small=$?
+zpty -r a line; print -r -- reply=${line%%$'\\r'*}
+zpty -d a
+zpty b true
+fd=$REPLY
+sleep 0.2
+exec {fd}>&-
+zpty -w b lost; print closed=$?
+exec {full}>/dev/full
+(( full == fd )) || print -r -- not reused: $full $fd
+zpty -w b lost; print full=$?",
+		"small=0\nreply=hello\nclosed=1\nfull=1\n",
+		"",
+	);
+}
