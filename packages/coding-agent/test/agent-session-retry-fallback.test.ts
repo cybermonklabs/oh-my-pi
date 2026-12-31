@@ -1392,14 +1392,18 @@ describe("AgentSession retry fallback", () => {
 
 	it("honors a live fail-closed policy after reserve spending was approved", async () => {
 		const usageHealth = stubAnthropicUsage(h.registry, reserveUsage);
-		const { session, settings } = h.fallback({ chains: [MINI], settings: RESERVE_CONFIRM });
+		const { session, settings, events } = h.fallback({ chains: [MINI], settings: RESERVE_CONFIRM });
 		const confirmFallback = vi.fn(async () => false);
 		session.setUsageFallbackConfirmer(confirmFallback);
 
 		await turn(session, "Stay on the primary");
 		cfgRetryUsageReservePolicy.override(settings, "fail-closed");
 
-		await expect(session.prompt("Do not spend reserve")).rejects.toThrow("reserve policy is fail-closed");
+		// The run's route hook ends the run with the usage check's refusal (0f5a4af0's row of this name).
+		await turn(session, "Do not spend reserve");
+		const stop = events("agent_end").at(-1)?.stop;
+		expect(stop).toMatchObject({ code: "no_route", retryable: false, route: SONNET });
+		expect(stop?.reason).toContain("reserve policy is fail-closed");
 		expect(confirmFallback).toHaveBeenCalledTimes(1);
 		expect(usageHealth).toHaveBeenCalledTimes(3);
 	});
@@ -1567,9 +1571,14 @@ describe("AgentSession retry fallback", () => {
 
 	it("enforces fail-closed usage health when model fallback is disabled", async () => {
 		vi.spyOn(h.authStorage.health, "model").mockResolvedValue(usageHealthReport(true));
-		const { session } = h.fallback({ settings: { ...FAIL_CLOSED, "retry.modelFallback": false } });
+		const { session, events, requested } = h.fallback({ settings: { ...FAIL_CLOSED, "retry.modelFallback": false } });
 
-		await expect(session.prompt("Do not spend reserve")).rejects.toThrow("reserve policy is fail-closed");
+		// The run's route hook ends the run with the usage check's refusal (0f5a4af0's row of this name).
+		await turn(session, "Do not spend reserve");
+		const stop = events("agent_end").at(-1)?.stop;
+		expect(stop).toMatchObject({ code: "no_route", retryable: false, route: SONNET });
+		expect(stop?.reason).toContain("reserve policy is fail-closed");
+		expect(requested).toEqual([]);
 	});
 
 	it.each(["a refusal", "an Esc"] as const)(
@@ -1684,10 +1693,13 @@ describe("AgentSession retry fallback", () => {
 				return undefined;
 			}),
 		} as unknown as ExtensionRunner;
-		const { session, requested } = h.fallback({ settings: FAIL_CLOSED, session: { extensionRunner } });
+		const { session, requested, events } = h.fallback({ settings: FAIL_CLOSED, session: { extensionRunner } });
 		created.resolve(session);
 
-		await expect(session.prompt("Change models during setup")).rejects.toThrow("Usage preflight blocked");
+		// The run's route hook ends the run with the check's `no_route` stop (0f5a4af0: "checks fail-closed usage
+		// health on the model prompt setup switches to").
+		await turn(session, "Change models during setup");
+		expect(events("agent_end").at(-1)?.stop).toMatchObject({ code: "no_route", retryable: false });
 
 		expect(health).toHaveBeenCalledTimes(1);
 		expect(checks).toEqual([setupTarget.id]);
@@ -1703,13 +1715,19 @@ describe("AgentSession retry fallback", () => {
 			healthStarted.resolve();
 			await releaseHealth.promise;
 		});
-		const { session, requested } = h.fallback({ settings: FAIL_CLOSED });
+		const { session, requested, events } = h.fallback({ settings: FAIL_CLOSED });
 
 		const prompting = session.prompt("Change models during preflight");
 		await healthStarted.promise;
 		await session.setModelTemporary(selected, undefined, { ephemeral: true });
 		releaseHealth.resolve();
-		await expect(prompting).rejects.toThrow(`reserve reached for ${sel(selected)}`);
+		// The run's route hook ends the run with the check's `no_route` stop, naming the model the check restarted on
+		// (0f5a4af0 agent-session-retry-fallback.test.ts:3835-3901).
+		await prompting;
+		await session.waitForIdle();
+		const stop = events("agent_end").at(-1)?.stop;
+		expect(stop).toMatchObject({ code: "no_route", retryable: false });
+		expect(stop?.reason).toContain(`reserve reached for ${sel(selected)}`);
 
 		expect(health).toHaveBeenCalledTimes(2);
 		expect(checks).toEqual(["claude-sonnet-4-5", selected.id]);

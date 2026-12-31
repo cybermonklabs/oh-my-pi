@@ -820,6 +820,8 @@ import {
 	type TextOutputSink,
 	TurnRecovery,
 	type TurnRecoveryHost,
+	UsageRefusalError,
+	UsageRefusedRunError,
 } from "./turn-recovery";
 import { type IdleDelivery, YieldQueue, yieldQueueStaleMessage } from "./yield-queue";
 
@@ -1346,6 +1348,11 @@ type ScheduledAgentContinueOptions = AgentContinueOptions & {
 	onNoTurn?: () => void;
 	/** Messages the continued turn answers, handed to the turn observer (see `#startTurnObservation`). */
 	turnRecords?: AgentMessage[];
+	/**
+	 * A resume's continuation: the usage check's refusal before it is the run's, as a prompt's is (see
+	 * `#runUsageAwarePreflight`).
+	 */
+	refusalEndsRun?: boolean;
 };
 
 type ScheduledAgentContinueRequest = {
@@ -1416,6 +1423,8 @@ type TaggedInputEffects = {
 
 type PromptDispatchOutcome = {
 	sessionClaimed: boolean;
+	/** The `no_route` stop of the usage check's refusal that ended the turn a custom message started. */
+	usageRefusal?: AgentRouteStop;
 	/** Set while the dispatch prepares a run of its own; see {@link AgentSession.hasRunInProgress}. */
 	setupGeneration?: number;
 	setupAdmission?: QueuedInputAdmission;
@@ -2457,6 +2466,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#moveJobsHeld = false;
 	#usagePreflightReadyForNextModelCall = false;
 	#usagePreflightReadyModel: Model | undefined;
+	/**
+	 * The `no_route` stop of the usage check that refused a caller's turn ({@link #runUsageAwarePreflight}): the turn's
+	 * run starts, and its route hook ends it with this stop before any request ({@link #chooseRunRoute}).
+	 */
+	#usageRefusal: AgentRouteStop | undefined;
+	/**
+	 * The stop the route hook ended the run in flight with for a refused turn ({@link #usageRefusal}), until that run's
+	 * `agent_end`, also one a transition cuts. That run sends no request: the input it takes from the queues to record
+	 * needs no usage check and no judge.
+	 */
+	#refusedRunStop: AgentRouteStop | undefined;
+	/** Where the route hook writes the refusal stop it ends a run with, for the triggered turn that started the run. */
+	#runRefusalWatch: { stop?: AgentRouteStop } | undefined;
 	readonly #router: ModelRouter;
 	/** The scope of this session's model calls: its cooldown guard judges them, and no other session's does. */
 	readonly #modelCallScope: object = {};
@@ -4263,6 +4285,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#detachUsageBeforeQueueDequeue = this.agent.addBeforeQueuedMessageDequeueHook(async signal => {
 			if (
 				!cfgRetryUsageAwareFallback.get(this.settings) ||
+				// A refused turn's run takes queued input only to record it with its stop: it sends no request.
+				this.#refusedRunStop !== undefined ||
 				(this.#usagePreflightReadyForNextModelCall && this.#usagePreflightReadyModel === this.model)
 			) {
 				return;
@@ -7047,6 +7071,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** The session's subscription to the agent. While a transition cuts a run, it keeps the run's input for later. */
 	#hearAgentEvent = (event: AgentEvent): void => {
+		// Taken as the run emits it, also for a run a transition cuts: a refused run's queue drain is over.
+		if (event.type === "agent_end") this.#refusedRunStop = undefined;
 		if (!this.#cutRun) void this.#handleAgentEvent(event);
 		else if (event.type === "agent_start") this.#noteRunStart();
 		else if (event.type === "message_start" || event.type === "message_end") {
@@ -8904,6 +8930,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const preflight = await this.#runQueuedUsageAwarePreflight(
 					signal,
 					queuedOnly ? () => this.agent.hasQueuedMessages() : undefined,
+					request.options.refusalEndsRun === true,
 				);
 				if (preflight === "no-queued-input") return { status: "skipped", reason: "should-continue-false" };
 				if (!preflight) return { status: "skipped", reason: "session-unavailable" };
@@ -9114,6 +9141,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							this.#activeAgentContinue = undefined;
 						}
 						this.#usagePreflightReadyForNextModelCall = false;
+						// A resume's refusal that its run did not take (the continuation started none) refuses no later run.
+						if (options.refusalEndsRun) this.#usageRefusal = undefined;
 						this.#endInFlight(inFlightEpoch);
 						void this.#finishTurnObservation(
 							observation,
@@ -12284,11 +12313,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * The usage check before a queued drain's dispatch. With `hasInput`, it ends as `no-queued-input` once `hasInput`
 	 * reports no queued input left: a host that takes the drain's only input back while the check holds ends the drain
-	 * with no run, and the check marks nothing.
+	 * with no run, and the check marks nothing. With `refusalEndsRun` (a resume's continuation), a refusal is the run's
+	 * ({@link #runUsageAwarePreflight}).
 	 */
 	async #runQueuedUsageAwarePreflight(
 		signal?: AbortSignal,
 		hasInput?: () => boolean,
+		refusalEndsRun = false,
 	): Promise<boolean | "no-queued-input"> {
 		const generation = this.#promptGeneration;
 		let queue: { signal: AbortSignal; detach: () => void } | undefined;
@@ -12303,13 +12334,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (hasInput?.() === false) return "no-queued-input";
 			const allowed = await this.#runUsageAwarePreflight(
 				queue ? (signal ? AbortSignal.any([signal, queue.signal]) : queue.signal) : signal,
+				refusalEndsRun,
 			);
 			// An interrupted preflight is not a usage denial. Its queue is still
 			// owned by the next turn, so it must not block the post-abort drain.
 			if (signal?.aborted || this.#promptGeneration !== generation) return false;
 			if (queue?.signal.aborted) return "no-queued-input";
-			this.#usagePreflightReadyForNextModelCall = allowed;
-			this.#usagePreflightReadyModel = allowed ? this.model : undefined;
+			// A refused turn's run is admitted only so that its route hook ends it: no model call may skip the check.
+			const ready = allowed && this.#usageRefusal === undefined;
+			this.#usagePreflightReadyForNextModelCall = ready;
+			this.#usagePreflightReadyModel = ready ? this.model : undefined;
 			this.#queuedMessageDrainBlocked = !allowed && this.agent.hasQueuedMessages();
 			return allowed;
 		} catch (error) {
@@ -12325,14 +12359,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	async #runUsageAwarePreflightForNextModelCall(signal?: AbortSignal): Promise<boolean> {
-		const allowed = await this.#runUsageAwarePreflight(signal);
-		this.#usagePreflightReadyForNextModelCall = allowed;
-		this.#usagePreflightReadyModel = allowed ? this.model : undefined;
+	async #runUsageAwarePreflightForNextModelCall(signal?: AbortSignal, refusalEndsRun = false): Promise<boolean> {
+		const allowed = await this.#runUsageAwarePreflight(signal, refusalEndsRun);
+		// A refused turn's run is admitted only so that its route hook ends it: no model call may skip the check.
+		const ready = allowed && this.#usageRefusal === undefined;
+		this.#usagePreflightReadyForNextModelCall = ready;
+		this.#usagePreflightReadyModel = ready ? this.model : undefined;
 		return allowed;
 	}
 
-	async #runUsageAwarePreflight(signal?: AbortSignal): Promise<boolean> {
+	/**
+	 * The usage check before a model call. True when the turn may go on: its route is healthy, or the check moved the
+	 * turn to a fallback. With `refusalEndsRun` (a caller's turn: a prompt, a message sent to start a turn or a
+	 * user-authored one, a resume), a refusal under the `fail-closed` reserve policy is that turn's run's: the check
+	 * stores its `no_route` stop ({@link #usageRefusal}) and answers true, the run starts and records its input, and its
+	 * route hook ends it with the stop before any request, so the caller reads the result of a run no route may serve.
+	 * Without it (a check inside a run, or before an automatic continuation, whose hidden input no run may record), the
+	 * refusal throws.
+	 */
+	async #runUsageAwarePreflight(signal?: AbortSignal, refusalEndsRun = false): Promise<boolean> {
 		if (signal?.aborted) return false;
 		const generation = this.#promptGeneration;
 
@@ -12355,7 +12400,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				} catch (error) {
 					if (controller.signal.aborted || this.#promptGeneration !== generation) return false;
 					if (this.model !== model && !modelsAreEqual(this.model, model)) continue;
-					throw error;
+					if (!refusalEndsRun || !(error instanceof UsageRefusalError)) throw error;
+					this.#usageRefusal = error.stop;
+					return true;
 				}
 			}
 		} finally {
@@ -14448,7 +14495,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#noteUserTurn();
 		this.#todo.resetCycle();
 		this.#resetPromptMaintenanceState();
-		this.#scheduleAgentContinue({ source: "manual-continue", turnRecords: [prompt] });
+		// A resume is the operator's turn: a refusal of the usage check ends its run, as a prompt's does.
+		this.#scheduleAgentContinue({ source: "manual-continue", turnRecords: [prompt], refusalEndsRun: true });
 	}
 
 	/**
@@ -15038,6 +15086,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onPromptAdmitted: onPromptReachedAdmitted,
 				followUpBatch: followUps,
 				clientOwned: true,
+				refusalEndsRun: true,
 				images: normalizedImages,
 				prependMessages:
 					preludeMessages.length > 0 || keywordNotices.length > 0 || attachmentSourceNotices.length > 0
@@ -15328,6 +15377,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const dispatchResult = await this.#promptWithMessage(preparedMessage, textContent, {
 			...options,
 			followUpBatch: followUps,
+			refusalEndsRun: true,
 			prependMessages: keywordNotices.length > 0 ? keywordNotices : undefined,
 		});
 		outcome.sessionClaimed = dispatchResult === true;
@@ -15385,9 +15435,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const promptText = text.join("\n\n");
 		const preparationImages = images.length > 0 ? images : undefined;
-		// Steering amends the running task; only a follow-up starts a new one worth routing.
+		// Steering amends the running task; only a follow-up starts a new one worth routing. A refused run records the
+		// follow-up with its stop: no judge reads it.
 		const preparation =
-			queue === "followUp" && userMessages.some(message => this.#isUserTask(message))
+			queue === "followUp" &&
+			this.#refusedRunStop === undefined &&
+			userMessages.some(message => this.#isUserTask(message))
 				? this.#prepareQueuedUserTask(first, promptText, preparationImages, signal)
 				: this.#prepareAgentStart(first, promptText, preparationImages, this.#promptGeneration, signal, "queued");
 		return this.#withDeliveryNotices(messages, this.#commitOnDelivery(preparation, messages, promptText));
@@ -15792,7 +15845,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Prepares a run, then asks for its usage admission: a `before_agent_start` handler may switch the model, and the
 	 * check judges the one the run will go to. Undefined when the run was cancelled or not admitted, or when another run
 	 * took the agent from a wake. `onSystemPrompt` gets the call that takes the run's system prompt off the agent again,
-	 * for a run that then does not start.
+	 * for a run that then does not start. With `refusalEndsRun` (a caller's turn), a refusal admits the run, whose route
+	 * hook ends it ({@link #runUsageAwarePreflight}).
 	 */
 	async #prepareAdmittedStart(
 		message: AgentMessage,
@@ -15802,12 +15856,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		signal: AbortSignal,
 		onSystemPrompt: (undo: () => void) => void,
 		reason: "prompt" | "wake" = "prompt",
+		refusalEndsRun = false,
 	): Promise<PreparedRunStart | undefined> {
 		const prepare = () => this.#prepareAgentStart(message, prompt, images, generation, signal, "direct", reason);
 		// A run that took the agent meanwhile keeps the system prompt it goes out with: the wake's message goes to it.
 		const overtaken = () => reason === "wake" && this.agent.state.isStreaming;
 		let preparation = await prepare();
-		if (!(await this.#admitRun(signal)) || overtaken()) return undefined;
+		if (!(await this.#admitRun(signal, refusalEndsRun)) || overtaken()) return undefined;
 		const commit = () => this.#tools.commitTurnSystemPrompt(() => preparation.commit(), onSystemPrompt);
 		let messages = commit();
 		if (!messages && !signal.aborted && this.#promptGeneration === generation) {
@@ -15826,10 +15881,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return { messages, toolCommandDelivery: preparation.toolCommandDelivery, rollback: preparation.rollback };
 	}
 
-	/** The usage check of a run about to start. */
-	async #admitRun(signal: AbortSignal): Promise<boolean> {
+	/** The usage check of a run about to start ({@link #runUsageAwarePreflight} for `refusalEndsRun`). */
+	async #admitRun(signal: AbortSignal, refusalEndsRun: boolean): Promise<boolean> {
 		const admitted = await logger.time("prompt:usagePreflight", () =>
-			this.#runUsageAwarePreflightForNextModelCall(signal),
+			this.#runUsageAwarePreflightForNextModelCall(signal, refusalEndsRun),
 		);
 		return admitted && !signal.aborted;
 	}
@@ -15856,6 +15911,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			followUpBatch?: PromptFollowUps;
 			/** The client prompt's own run (`#prompt`): its claim admits parked steers. */
 			clientOwned?: boolean;
+			/** A caller's prompt: the usage check's refusal ends this prompt's run ({@link #runUsageAwarePreflight}). */
+			refusalEndsRun?: boolean;
 			/** A hidden drain's take shares this run's claim but is released by the drain's own finally. */
 			queuedTake?: NextTurnTake;
 		},
@@ -16090,14 +16147,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 
 			const prepared = await logger.time("prompt:prepareAgentStart", () =>
-				this.#prepareAdmittedStart(message, expandedText, options?.images, generation, setupAbort.signal, undo =>
-					taken.push(undo),
+				this.#prepareAdmittedStart(
+					message,
+					expandedText,
+					options?.images,
+					generation,
+					setupAbort.signal,
+					undo => taken.push(undo),
+					"prompt",
+					options?.refusalEndsRun === true,
 				),
 			);
 			if (!prepared) return false;
 			giveBackPreparation = prepared.rollback;
 			messages.push(...prepared.messages);
 			const { catalog: baseCatalogDelivered, routes: baseRoutesDelivered } = prepared.toolCommandDelivery;
+			// A turn the usage check refused ends before any request ({@link #usageRefusal}): its setup sends none either.
+			const usageRefused = this.#usageRefusal !== undefined;
 
 			const isUserTurn = message.role === "user" || (message.role === "custom" && isUserInvokedSkillPrompt(message));
 			// Only the tool command mount notice can carry substantial inline docs (up to
@@ -16113,13 +16179,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (maintenanceMessages !== messages && previewToolCommandMountNotice?.notice) {
 				maintenanceMessages.splice(toolCommandMountNoticeIndex, 0, previewToolCommandMountNotice.notice);
 			}
-			await logger.time("prompt:prePromptCompaction", () =>
-				this.#maintenance.runPrePromptCompactionIfNeeded(maintenanceMessages, {
-					followupQuery: isUserTurn ? expandedText : undefined,
-					isUserTurn: isUserTurn && (message.role !== "user" || message.attribution !== "agent"),
-					signal: setupAbort.signal,
-				}),
-			);
+			if (!usageRefused) {
+				await logger.time("prompt:prePromptCompaction", () =>
+					this.#maintenance.runPrePromptCompactionIfNeeded(maintenanceMessages, {
+						followupQuery: isUserTurn ? expandedText : undefined,
+						isUserTurn: isUserTurn && (message.role !== "user" || message.attribution !== "agent"),
+						signal: setupAbort.signal,
+					}),
+				);
+			}
 			if (this.#promptGeneration !== generation || setupAbort.signal.aborted) {
 				return false;
 			}
@@ -16138,6 +16206,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const relaxed = effortText !== undefined && this.#models.applyChillax(effortText);
 			let classifiedLevel: Effort | undefined;
 			if (
+				!usageRefused &&
 				this.isAutoThinking &&
 				effortText !== undefined &&
 				!relaxed &&
@@ -16157,7 +16226,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// reaches this request as a notice instead of trailing it.
 			const imageDescriptions = this.#imageDescriptions;
 			const requestModel = this.model;
-			if (imageDescriptions?.describesFor(requestModel)) {
+			if (!usageRefused && imageDescriptions?.describesFor(requestModel)) {
 				await imageDescriptions.prepare([...this.messages, ...messages], requestModel, setupAbort.signal);
 			}
 			if (this.#promptGeneration !== generation || setupAbort.signal.aborted) {
@@ -16370,6 +16439,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// above, and what is left belongs to the run that has the agent.
 			if (claimed) this.#tools.clearTurnSystemPromptOverride();
 			this.#usagePreflightReadyForNextModelCall = false;
+			// A refusal this prompt's run did not take (the prompt ended before its run started) refuses no later run.
+			this.#usageRefusal = undefined;
 			// Client ownership is released by #prompt's bracket, which settles
 			// after this frame returns; its wake re-checks parked steers
 			// against zero.
@@ -17650,6 +17721,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			turnRequested?: boolean;
 			onDropped?: () => void;
 			inputAdmission?: QueuedInputAdmission;
+			/** A send that asked for a turn: the usage check's refusal ends its run ({@link #runUsageAwarePreflight}). */
+			refusalEndsRun?: boolean;
+			/** Called with the refusal stop that ended the run this message started. */
+			onRefused?: (stop: AgentRouteStop) => void;
 		},
 	): Promise<boolean> {
 		const sessionGeneration = this.#sessionGeneration;
@@ -17668,6 +17743,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let turnError: unknown;
 		let observation: TurnObservation | undefined;
 		let prepared: AgentMessage[] | undefined;
+		let refusalWatch: { stop?: AgentRouteStop } | undefined;
 		// What the wake's preparation took; given back unless its messages reach the transcript.
 		let giveBackPreparation: (() => void) | undefined;
 		try {
@@ -17678,9 +17754,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#resetPromptMaintenanceState();
 			}
 			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
-			const wake = await this.#prepareTriggeredTurn(message, setupAbort.signal, undo => {
-				returnSystemPrompt = undo;
-			});
+			const wake = await this.#prepareTriggeredTurn(
+				message,
+				setupAbort.signal,
+				undo => {
+					returnSystemPrompt = undo;
+				},
+				options?.refusalEndsRun === true,
+			);
 			prepared = wake?.messages;
 			if (wake) giveBackPreparation = this.#holdUntilSent(wake.messages, wake.rollback);
 			if (inputAdmission?.withdrawn) return false;
@@ -17711,13 +17792,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			inputAdmission?.finish();
 			releaseOpener = this.#trackRunOpeners([message]);
 			claimed = true;
+			// `agent.prompt` claims the agent with no await before it: the route hook that writes here is this run's.
+			refusalWatch = {};
+			this.#runRefusalWatch = refusalWatch;
 			const run = this.agent.prompt(prepared.length > 1 ? prepared : message);
 			// No dispatch-live wake here: an agent-initiated turn has no
 			// client promptTurn, so steers parked on a dispatching CLIENT
 			// prompt must keep parking through it — waking on this claim
 			// would admit them into a run whose output the client drops.
 			await run;
+			const refusedWith = refusalWatch.stop;
+			if (this.#runRefusalWatch === refusalWatch) this.#runRefusalWatch = undefined;
 			await this.#waitForPostPromptRecovery();
+			if (refusedWith) options?.onRefused?.(refusedWith);
 			return true;
 		} catch (error) {
 			if (inputAdmission?.withdrawn) return false;
@@ -17725,6 +17812,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!claimed) await this.#keepUnstartedMessage(message, sessionGeneration, turnRequested, inputAdmission);
 			throw error;
 		} finally {
+			if (refusalWatch && this.#runRefusalWatch === refusalWatch) this.#runRefusalWatch = undefined;
 			releaseOpener?.();
 			giveBackPreparation?.();
 			if (!claimed) returnSystemPrompt?.();
@@ -17734,6 +17822,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// above, and what is left belongs to the run that has the agent.
 			if (claimed) this.#tools.clearTurnSystemPromptOverride();
 			this.#usagePreflightReadyForNextModelCall = false;
+			this.#usageRefusal = undefined;
 			this.#recovery.setAcceptTerminalEmptyStop(false);
 			this.#endInFlight(inFlightEpoch);
 			// Release the in-flight bracket BEFORE settling owned async work,
@@ -17767,12 +17856,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Prepares the turn that `message` starts and passes its usage check ({@link #admitRun}). A user-authored message
 	 * starts user work, so its preparation is that of a prompt; any other is prepared as a wake. Returns the messages
-	 * to send with the preparation's give-back, or undefined when preparation was cancelled.
+	 * to send with the preparation's give-back, or undefined when preparation was cancelled. With `refusalEndsRun` (a
+	 * send that asked for a turn), the check's refusal ends the turn's run, as it does for a user-authored message.
 	 */
 	async #prepareTriggeredTurn(
 		message: CustomMessage,
 		signal: AbortSignal,
 		onSystemPrompt: (undo: () => void) => void,
+		refusalEndsRun: boolean,
 	): Promise<{ messages: AgentMessage[]; rollback: () => void } | undefined> {
 		const userAuthored = isUserAuthoredQueuedMessage(message);
 		const images =
@@ -17787,6 +17878,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			signal,
 			onSystemPrompt,
 			userAuthored ? "prompt" : "wake",
+			// A caller's turn (a send that asked for one, or a user-authored message): a refusal ends its run. A wake's
+			// refusal starts none.
+			refusalEndsRun || userAuthored,
 		);
 		if (!prepared) return undefined;
 		const notice = this.#tools.takePromptChangeNotice();
@@ -18007,12 +18101,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// live agent turn this message was queued into, counts as a claim.
 		const release = this.#maintenance.claimPendingResume();
 		const outcome: PromptDispatchOutcome = { sessionClaimed: false };
-		if (!release) return this.#dispatchCustomMessage(message, options, outcome, admission, inputAdmission);
-		try {
-			return await this.#dispatchCustomMessage(message, options, outcome, admission, inputAdmission);
-		} finally {
-			release(outcome.sessionClaimed);
+		let started: boolean;
+		if (!release) started = await this.#dispatchCustomMessage(message, options, outcome, admission, inputAdmission);
+		else {
+			try {
+				started = await this.#dispatchCustomMessage(message, options, outcome, admission, inputAdmission);
+			} finally {
+				release(outcome.sessionClaimed);
+			}
 		}
+		// The turn this send started ended on the usage check's refusal: the send rejects with its stop.
+		if (outcome.usageRefusal) throw new UsageRefusedRunError(outcome.usageRefusal);
+		return started;
 	}
 
 	/**
@@ -18165,6 +18265,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
 					onDropped: options.onDropped,
 					inputAdmission,
+					refusalEndsRun: true,
+					onRefused: stop => {
+						outcome.usageRefusal = stop;
+					},
 				});
 				return outcome.sessionClaimed;
 			}
@@ -18227,6 +18331,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				turnRequested,
 				onDropped: options.onDropped,
 				inputAdmission,
+				// An aside that starts a turn only because the session is idle is a wake: a refusal starts no run.
+				refusalEndsRun: turnRequested,
+				onRefused: stop => {
+					outcome.usageRefusal = stop;
+				},
 			});
 			return outcome.sessionClaimed;
 		}
@@ -18239,6 +18348,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, {
 				onDropped: options.onDropped,
 				inputAdmission,
+				refusalEndsRun: true,
+				onRefused: stop => {
+					outcome.usageRefusal = stop;
+				},
 			});
 			return outcome.sessionClaimed;
 		}
@@ -21644,12 +21757,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * The agent's route hook: which route serves the run about to start. The requested model as the only route is
 	 * answered at once, so such a run takes no asynchronous step for it. `pending` is the run's input no entry records
-	 * yet, which the early return of a session held on its fallback counts (`retry.fallbackReturn`).
+	 * yet, which the early return of a session held on its fallback counts (`retry.fallbackReturn`). A run the usage
+	 * check before it refused ({@link #usageRefusal}) ends with that check's `no_route` stop, before the router is
+	 * asked.
 	 */
 	#chooseRunRoute(
 		signal: AbortSignal,
 		pending?: readonly AgentMessage[],
 	): AgentRouteChoice | Promise<AgentRouteChoice> {
+		const usageRefusal = this.#usageRefusal;
+		if (usageRefusal) {
+			this.#usageRefusal = undefined;
+			this.#refusedRunStop = usageRefusal;
+			if (this.#runRefusalWatch) this.#runRefusalWatch.stop = usageRefusal;
+			return this.#blockRun(usageRefusal);
+		}
 		this.#adoptHostModel();
 		const serving = this.model;
 		const requested = this.#requestedModel;
