@@ -8805,7 +8805,9 @@ export class SessionManager {
 	 * Move a session transcript through the storage that holds it. A file
 	 * backend cannot rename across devices, so it falls back to a copy; a
 	 * `"move"` records that in the relocation, so appends that land while the
-	 * copy runs reach the destination too. On a storage with a refusing rename
+	 * copy runs reach the destination too. The copy takes this manager's own
+	 * rewrite of the journal meanwhile, and leaves a journal another file
+	 * replaced where it is (`MoveSourceChangedError`). On a storage with a refusing rename
 	 * neither a `"move"` nor a `"rollback"` replaces: a destination (or, for a
 	 * rollback, an old path) another client wrote since fails with `EEXIST`
 	 * and changes neither path. The relocation's phase is `"renaming"` while
@@ -8824,7 +8826,9 @@ export class SessionManager {
 				if (!(this.#storage instanceof FileSessionStorage) || !isFsError(error) || error.code !== "EXDEV")
 					throw error;
 				if (mode === "move" && relocating) relocating.copying = true;
-				await moveFileAcrossDevices(from, to);
+				await moveFileAcrossDevices(from, to, {
+					isOwnReplacement: identity => identity === this.#expectedIdentity,
+				});
 			}
 			landed = true;
 			this.#expectFile(this.#expectedDiskSize, sessionFileIdentity(this.#storage, to));
