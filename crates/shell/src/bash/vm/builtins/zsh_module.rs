@@ -2812,6 +2812,7 @@ fn zmodload_features(
 		Some(ps) => args
 			.iter()
 			.zip(ps)
+			.filter(|(_, pat)| pat.is_some())
 			.map(|(a, pat)| Fe { s: a.clone(), pat })
 			.collect(),
 		None => args.iter().map(|a| Fe::plain(a.clone())).collect(),
