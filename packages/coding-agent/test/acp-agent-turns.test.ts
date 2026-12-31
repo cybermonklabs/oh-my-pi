@@ -309,12 +309,13 @@ describe("ACP agentTurns capability", () => {
 	it("grants agentTurns to a client that asks, and answers _meta.omp only to a client that sent it", async () => {
 		// A client gates its own turn handling on the answer: an unknown or non-boolean flag echoed back
 		// would promise something the agent does not do.
+		const always = { steering: { supported: true }, "dev.theorem.legion/messageId": true };
 		const asked = await initialize({ _meta: { omp: { agentTurns: true, unknownFlag: true } } });
-		expect(asked._meta).toEqual({ steering: { supported: true }, omp: { agentTurns: true } });
+		expect(asked._meta).toEqual({ ...always, omp: { agentTurns: true } });
 		const malformed = await initialize({ _meta: { omp: { agentTurns: "yes" } } });
-		expect(malformed._meta).toEqual({ steering: { supported: true }, omp: { agentTurns: false } });
+		expect(malformed._meta).toEqual({ ...always, omp: { agentTurns: false } });
 		const silent = await initialize({});
-		expect(silent._meta).toEqual({ steering: { supported: true } });
+		expect(silent._meta).toEqual(always);
 	});
 });
 
