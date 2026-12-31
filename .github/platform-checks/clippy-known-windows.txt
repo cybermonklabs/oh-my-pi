@@ -1,0 +1,84 @@
+# The platform checks' Windows clippy list: the findings the release already has in the code that
+# Windows builds. When platform-checks is dispatched with the clippy input, the Windows head build
+# job lints each crate that input names and keeps the logs (.github/platform-checks/clippy.py on the
+# platform-checks branch), and the report job judges each crate against this file (clippy.py
+# judge_crate). A crate reads UNKNOWN first when what clippy linted cannot be read whole (the clippy
+# step did not reach it, no log, no units of it in the cargo metadata, an exit other than 0 or 101,
+# exit 101 with no finding of its own, a log line that is not a whole cargo message, a compiler
+# message the reader cannot place), even beside findings beyond this file; otherwise FAIL when a
+# finding goes beyond this file (a key it lacks, or more places than its count); otherwise UNKNOWN
+# when a unit was not linted or the control was not caught; otherwise KNOWN when it has findings,
+# each within this file, and PASS when it has none. A line with fewer places in the log is reported
+# as stale, with the line that replaces it (or "delete its line"), never as a failure, and not at
+# all when a unit was not linted or a log line was not read. With no file here, every crate reads
+# UNKNOWN and nothing is judged.
+#
+# One line a finding kind, the shape of .github/sami-checks/clippy-baseline.txt (the Linux row's
+# list): crate<TAB>file<TAB>code<TAB>count<TAB>message. The code is the diagnostic's code.code from
+# `cargo clippy --message-format=json` (a clippy or rustc lint); the message is the diagnostic's
+# message as given, with no line or column; the count is the number of distinct places (file, line,
+# column of each diagnostic's first primary span) with that code and message. A compile error is
+# never a line here. A crate with no line has no known finding.
+#
+# To regenerate it from a release: dispatch platform-checks (--ref platform-checks) on the release
+# commit with platforms=windows, crates=omp-vcs (the test input; its default, pi-shell, is no
+# package of this tree) and clippy=omp-shell,omp-vcs,omp-vfs,omp-xfs,omp-builtins,omp-natives (the
+# Linux row's six crates), and download that run's pc-report artifact. Its clippy-lines-windows.txt
+# holds a line for each finding the reader read and placed in each crate linted whole (a log line
+# not read is named in a comment, and its findings are missing). For a crate not linted whole it
+# holds a comment that says why and, with a valid list in the tree, this file's lines for it,
+# unchanged. With no valid list in the tree, the lines are against an empty list (platform-checks
+# f900a697 and later; before it, the file was empty). The file is empty when the run left no usable
+# clippy record (none, or one of another commit, platform or attempt) or cargo metadata failed: then
+# keep this file as it is and run again. Drop the lines of findings being fixed, keep this header,
+# and commit.
+#
+# From platform-checks run 52956290170 on 18449016: this list's first version (2af91919, on
+# 0aa790cc) merged with 9d592483 (the tip of INFRA-3570/v19-shell-windows-test-build-sami), rustc
+# and clippy nightly-2026-12-14 (a27f10be2). The lines are that run's clippy-lines-windows.txt. Each
+# of the six crates was linted whole; omp-vcs, omp-vfs and omp-xfs had no finding. The omp-shell
+# lines need INFRA-3570/v19-shell-windows-test-build-sami at 9d592483, whose commit c784d7fc makes
+# the omp-shell lib tests compile on Windows: without it the omp-shell lib test unit does not
+# compile on Windows (E0425 at src/shell/tests/output_drain.rs:110 and
+# src/shell/tests/session.rs:187, run 52949845992), so omp-shell is not linted whole and reads FAIL.
+# The omp-builtins and omp-natives lines equal those of run 52949845992 on bf87b830, whose crates/
+# and Cargo files equal 0aa790cc's.
+omp-shell	crates/shell/src/bash/engine.rs	clippy::missing_const_for_fn	1	this could be a `const fn`
+omp-shell	crates/shell/src/bash/fd.rs	dead_code	1	associated function `engine_pipe` is never used
+omp-shell	crates/shell/src/bash/mod.rs	unused_imports	1	unused import: `crate::bash::fd::BEFORE_DIRECT_READ`
+omp-shell	crates/shell/src/bash/mod.rs	unused_imports	1	unused import: `crate::bash::vm::input_tally`
+omp-shell	crates/shell/src/process/mod.rs	clippy::missing_const_for_fn	1	this could be a `const fn`
+omp-shell	crates/shell/src/shell.rs	clippy::ignored_unit_patterns	1	matching over `()` is more explicit
+omp-shell	crates/shell/src/sys/fs.rs	clippy::unnecessary_wraps	1	this function's return value is unnecessary
+omp-shell	crates/shell/src/tools/extra.rs	dead_code	1	function `watch` is never used
+omp-shell	crates/shell/src/tools/extra.rs	dead_code	1	methods `word` and `ends` are never used
+omp-shell	crates/shell/src/tools/extra.rs	dead_code	1	static `NEXT` is never used
+omp-shell	crates/shell/src/tools/extra.rs	dead_code	1	struct `Watch` is never constructed
+omp-shell	crates/shell/src/tools/mod.rs	unused_imports	1	unused import: `extra::finished_watch`
+omp-shell	crates/shell/tests/file_substitution.rs	dead_code	1	constant `MISSING` is never used
+omp-shell	crates/shell/tests/file_substitution.rs	dead_code	1	function `check` is never used
+omp-shell	crates/shell/tests/file_substitution.rs	dead_code	1	function `run` is never used
+omp-shell	crates/shell/tests/file_substitution.rs	dead_code	1	type alias `Row` is never used
+omp-shell	crates/shell/tests/obash.rs	unused_imports	1	unused import: `command`
+omp-builtins	crates/builtins/src/cp.rs	dead_code	1	function `say_absent` is never used
+omp-builtins	crates/builtins/src/locale.rs	unused_imports	1	unused import: `ctype_is_utf8_in`
+omp-builtins	crates/builtins/src/rg.rs	unused_imports	1	unused imports: `Host`, `openfile::OpenFile`, and `run_caught_async`
+omp-builtins	crates/builtins/src/root_guard.rs	dead_code	1	constant `FLAGS` is never used
+omp-builtins	crates/builtins/src/root_guard.rs	dead_code	1	function `refused` is never used
+omp-builtins	crates/builtins/src/rsync/generator.rs	dead_code	1	function `receiver_starting_late` is never used
+omp-natives	crates/natives/src/desktop/win32/window.rs	clippy::unnecessary_to_owned	2	unnecessary use of `.to_string()`
+omp-natives	crates/natives/src/fs_publication.rs	clippy::missing_const_for_fn	1	this could be a `const fn`
+omp-natives	crates/natives/src/oauth_callback/context.rs	dead_code	1	constant `COMMAND_OUTPUT_LIMIT` is never used
+omp-natives	crates/natives/src/oauth_callback/context.rs	dead_code	1	constant `COMMAND_POLL_INITIAL` is never used
+omp-natives	crates/natives/src/oauth_callback/context.rs	dead_code	1	constant `COMMAND_POLL_MAX` is never used
+omp-natives	crates/natives/src/oauth_callback/context.rs	dead_code	1	field `runner` is never read
+omp-natives	crates/natives/src/oauth_callback/context.rs	dead_code	1	function `file_len` is never used
+omp-natives	crates/natives/src/oauth_callback/context.rs	dead_code	1	function `private_output_file` is never used
+omp-natives	crates/natives/src/oauth_callback/context.rs	dead_code	1	function `read_bounded` is never used
+omp-natives	crates/natives/src/oauth_callback/context.rs	dead_code	1	function `remove_command_outputs` is never used
+omp-natives	crates/natives/src/oauth_callback/context.rs	dead_code	1	function `terminate_child_tree` is never used
+omp-natives	crates/natives/src/oauth_callback/context.rs	dead_code	1	method `run` is never used
+omp-natives	crates/natives/src/oauth_callback/publication.rs	clippy::unnecessary_wraps	1	this function's return value is unnecessary
+omp-natives	crates/natives/src/shell/change_privacy.rs	clippy::unused_self	1	unused `self` argument
+omp-natives	crates/natives/src/shell/change_privacy.rs	dead_code	1	function `is_credential_file_name` is never used
+omp-natives	crates/natives/src/shell/changes.rs	unused_imports	1	unused import: `change_path`
