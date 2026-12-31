@@ -18,6 +18,7 @@
 
 ### Fixed
 
+- A tool call whose arguments nest more than 1,000 arrays and objects inside each other is refused like invalid JSON, and the model is told. Such a call stayed in the history, and past about 10,000 levels every later request of its session failed with `Maximum call stack size exceeded`, after a restart too.
 - A request that `beforeDispatch` held is asked about again (`addModelCallGuard`) before it is sent, also when it is a provider's own repeat over HTTP or its route was chosen (`StreamOptions.routeChosen`). A refused repeat ends the call with a reply marked `heldByModelCallGuard`.
 - A request's `beforeDispatch` hook may return a promise, which holds the request until it settles; a rejection refuses it. It runs before each HTTP attempt, a provider's own retries included, and a held request gives up its provider concurrency slot while it waits. Judgments pass it to every attempt.
 - A request that a `beforeDispatch` hook holds keeps its limits on the wait for a response: they stop during the hold, so a retry held past them goes out instead of failing with a timeout. Codex asks the hook before each WebSocket connect, `response.create` and steering input, and gets its attestation after the wait; Cursor asks it before each run.
