@@ -95,8 +95,11 @@ export function isSubagentWorkerLog(value: unknown): value is SubagentWorkerLog 
 	);
 }
 
-/** Main thread: write a worker's log record to main's transports and sinks, tagged with `thread`. */
-export function receiveWorkerLog(thread: ThreadId, message: SubagentWorkerLog): void {
+/**
+ * Main thread: write a worker's log record to main's transports and sinks, tagged with `thread` (a subagent worker's
+ * id, or `"storage"` for the session storage thread).
+ */
+export function receiveWorkerLog(thread: ThreadId | "storage", message: SubagentWorkerLog): void {
 	const { event } = message;
 	logger.emitForeign({ ...event, context: { ...event.context, thread } });
 }
