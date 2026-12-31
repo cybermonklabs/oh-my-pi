@@ -558,7 +558,7 @@ export const cfgTaskMaxRecursionDepth = register({
 	id: "task.maxRecursionDepth",
 	protocolDefault: ["rpc", "acp"],
 	type: "number",
-	default: 1,
+	default: 2,
 	ui: {
 		tab: "tasks",
 		group: "Subagents",
@@ -743,7 +743,7 @@ export const cfgTaskMaxEffort = register({
 export const cfgTaskCapEffortAtParent = register({
 	id: "task.capEffortAtParent",
 	type: "boolean",
-	default: true,
+	default: false,
 	ui: {
 		tab: "tasks",
 		group: "Subagents",

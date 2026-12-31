@@ -341,6 +341,15 @@
 ### Fixed
 
 - A session tool that browser code calls (`tool.<name>(…)`) no longer runs on after its tab is killed or its tab worker is replaced, as after a run timed out: the call is aborted.
+- Composer predictions (`composer.predictions`) are off by default: each one is one more billed request over the whole conversation after every completed turn.
+- Automatic compaction tries `remote`, `snapcompact`, `handoff`, `shake`, then `soft` by default (`compaction.methodOrder`): `snapcompact` costs no request and a handoff is a paid one, so the free method runs first.
+- Subagents can start one more generation of subagents by default (`task.maxRecursionDepth` is `2`), so an agent that delegates keeps working.
+- Eval-defined tools (`eval.tools.enabled`) are on by default, so tools that a cell defines for subagents keep working.
+- `grep` shows 1 line of context before each match by default (`grep.contextBefore`), so an agent reads less after a search.
+- `grep` shows 3 lines of context after each match by default (`grep.contextAfter`), so an agent reads less after a search.
+- Print mode (`omp -p`, `--mode json`) ends after its last prompt by default (`async.printWake` is off), so scripts that call it end when they expect; `--wait-async` waits for background work for one run.
+- omp spends no saved Codex reset only because it is about to expire (`codexResets.expirySalvage` is off): such a reset lapses, also in its last 5 minutes.
+- A subagent thinks at its own configured level by default, also above its parent's (`task.capEffortAtParent` is off), so an effort chosen for a subagent on purpose applies.
 
 ## [19.9.0] - 2026-12-29
 
