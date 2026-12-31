@@ -2457,7 +2457,15 @@ impl AsyncUtility for Rg {
 	};
 	match &matcher {
 		Engine::Rust(matcher) => execute_search(host, &cli, matcher, &operands, &opts, &mut out).await,
-		Engine::Pcre(matcher) => execute_search(host, &cli, matcher, &operands, &opts, &mut out).await,
+		Engine::Pcre(matcher) => {
+			let cancel = host.cancel_flag();
+			let stop = HaltOnDrop::new();
+			let halted = stop.flag();
+			let matcher = matcher.with_stop(move || {
+				cancel.load(Ordering::Relaxed) || halted.load(Ordering::Relaxed)
+			});
+			execute_search(host, &cli, &matcher, &operands, &opts, &mut out).await
+		},
 	}
 }
 }

@@ -21,16 +21,38 @@ use std::{
 use grep_matcher::{Captures, Match, Matcher};
 use parking_lot::Mutex;
 use pcre2_sys::{
-	PCRE2_CASELESS, PCRE2_CONFIG_VERSION, PCRE2_DOTALL, PCRE2_ERROR_NOMATCH, PCRE2_EXTRA_ASCII_BSD,
-	PCRE2_INFO_CAPTURECOUNT, PCRE2_INFO_NAMECOUNT, PCRE2_INFO_NAMEENTRYSIZE, PCRE2_INFO_NAMETABLE,
-	PCRE2_JIT_COMPLETE, PCRE2_MATCH_INVALID_UTF, PCRE2_MULTILINE, PCRE2_NEWLINE_ANYCRLF, PCRE2_UCP,
-	PCRE2_UNSET, PCRE2_UTF, pcre2_code_8, pcre2_code_free_8, pcre2_compile_8,
-	pcre2_compile_context_8, pcre2_compile_context_create_8, pcre2_compile_context_free_8,
-	pcre2_config_8, pcre2_get_error_message_8, pcre2_get_ovector_count_8,
-	pcre2_get_ovector_pointer_8, pcre2_jit_compile_8, pcre2_match_8, pcre2_match_data_8,
-	pcre2_match_data_create_from_pattern_8, pcre2_match_data_free_8, pcre2_pattern_info_8,
-	pcre2_set_compile_extra_options_8, pcre2_set_newline_8,
+	PCRE2_AUTO_CALLOUT, PCRE2_CASELESS, PCRE2_CONFIG_VERSION, PCRE2_DOTALL, PCRE2_ERROR_CALLOUT,
+	PCRE2_ERROR_NOMATCH, PCRE2_EXTRA_ASCII_BSD, PCRE2_INFO_CAPTURECOUNT, PCRE2_INFO_NAMECOUNT,
+	PCRE2_INFO_NAMEENTRYSIZE, PCRE2_INFO_NAMETABLE, PCRE2_JIT_COMPLETE, PCRE2_MATCH_INVALID_UTF,
+	PCRE2_MULTILINE, PCRE2_NEWLINE_ANYCRLF, PCRE2_UCP, PCRE2_UNSET, PCRE2_USE_OFFSET_LIMIT,
+	PCRE2_UTF, pcre2_code_8, pcre2_code_free_8, pcre2_compile_8, pcre2_compile_context_8,
+	pcre2_compile_context_create_8, pcre2_compile_context_free_8, pcre2_config_8,
+	pcre2_get_error_message_8, pcre2_get_ovector_count_8, pcre2_get_ovector_pointer_8,
+	pcre2_jit_compile_8, pcre2_match_8, pcre2_match_context_8, pcre2_match_context_create_8,
+	pcre2_match_context_free_8, pcre2_match_data_8, pcre2_match_data_create_from_pattern_8,
+	pcre2_match_data_free_8, pcre2_pattern_info_8, pcre2_set_compile_extra_options_8,
+	pcre2_set_newline_8, pcre2_set_offset_limit_8,
 };
+
+// pcre2-sys binds the match context but omits this setter. The callback's
+// first argument is an opaque pcre2_callout_block_8 pointer.
+unsafe extern "C" {
+	fn pcre2_set_callout_8(
+		context: *mut pcre2_match_context_8,
+		callback: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>,
+		data: *mut c_void,
+	) -> i32;
+}
+
+const SEARCH_WINDOW: usize = 8 * 1024;
+type Stop = dyn Fn() -> bool + Send + Sync;
+
+unsafe extern "C" fn check_stop(_: *mut c_void, data: *mut c_void) -> i32 {
+	// SAFETY: MatchContext::find supplies a pointer to a live reference for
+	// the duration of the synchronous PCRE2 call.
+	let stop = unsafe { *data.cast::<&Stop>() };
+	if stop() { PCRE2_ERROR_CALLOUT } else { 0 }
+}
 
 /// A PCRE2 error.
 ///
@@ -208,10 +230,12 @@ static LINKED_HAS_ASCII_BSD: LazyLock<bool> = LazyLock::new(|| {
 /// A compiled PCRE2 code object.
 struct Code {
 	/// The raw compiled pattern.
-	code: *mut pcre2_code_8,
+	code:     *mut pcre2_code_8,
 	/// The context that compiled it, kept alive so any tables it owns stay
 	/// valid for the lifetime of `code`.
-	_ctx: CompileContext,
+	_ctx:     CompileContext,
+	windowed: bool,
+	utf:      bool,
 }
 
 // SAFETY: a compiled PCRE2 code object is immutable once built and PCRE2
@@ -233,6 +257,16 @@ impl Code {
 	/// Compiles `pattern` with `options` and `ctx`, or reports a compile
 	/// error.
 	fn new(pattern: &str, options: u32, ctx: CompileContext) -> Result<Self, Error> {
+		// Start-offset changes affect \G. Backtracking verbs can make later
+		// starts unreachable, which restarting a search would undo.
+		let windowed = !pattern.contains(r"\G") && !pattern.contains("(*");
+		let utf = options & PCRE2_UTF != 0;
+		let options = options
+			| if windowed {
+				PCRE2_USE_OFFSET_LIMIT
+			} else {
+				PCRE2_AUTO_CALLOUT
+			};
 		let (mut error_code, mut error_offset) = (0, 0);
 		// SAFETY: `pattern` is a valid UTF-8 string, `ctx` is a valid compile
 		// context, and both out-pointers point to live locals.
@@ -249,7 +283,7 @@ impl Code {
 		if code.is_null() {
 			Err(Error::compile(error_code, error_offset))
 		} else {
-			Ok(Self { code, _ctx: ctx })
+			Ok(Self { code, _ctx: ctx, windowed, utf })
 		}
 	}
 
@@ -414,6 +448,73 @@ impl CompileContext {
 	}
 }
 
+struct MatchContext(*mut pcre2_match_context_8);
+
+impl MatchContext {
+	fn new() -> Self {
+		// SAFETY: A null general context uses PCRE2's default allocator.
+		let context = unsafe { pcre2_match_context_create_8(ptr::null_mut()) };
+		assert!(!context.is_null(), "failed to allocate match context");
+		Self(context)
+	}
+
+	fn find(
+		&mut self,
+		code: &Code,
+		data: *mut pcre2_match_data_8,
+		subject: &[u8],
+		mut start: usize,
+		stop: &Stop,
+	) -> i32 {
+		if stop() {
+			return PCRE2_ERROR_CALLOUT;
+		}
+		if !code.windowed {
+			// SAFETY: Both context and match data are exclusively borrowed.
+			// `stop` stays live until PCRE2 returns, then the callback is cleared.
+			return unsafe {
+				pcre2_set_callout_8(self.0, Some(check_stop), ptr::from_ref(&stop).cast_mut().cast());
+				let rc =
+					pcre2_match_8(code.code, subject.as_ptr(), subject.len(), start, 0, data, self.0);
+				pcre2_set_callout_8(self.0, None, ptr::null_mut());
+				rc
+			};
+		}
+		loop {
+			let mut next = start.saturating_add(SEARCH_WINDOW);
+			if code.utf {
+				while subject.get(next).is_some_and(|byte| byte & 0xc0 == 0x80) {
+					next += 1;
+				}
+			}
+			// Keep CRLF together so PCRE2 decides whether to try the LF.
+			if subject.get(next - 1..=next) == Some(b"\r\n") {
+				next += 1;
+			}
+			// SAFETY: The context and match data are exclusively held and the
+			// full subject stays live. Only the last permitted start changes.
+			let rc = unsafe {
+				pcre2_set_offset_limit_8(self.0, (next - 1).min(subject.len()));
+				pcre2_match_8(code.code, subject.as_ptr(), subject.len(), start, 0, data, self.0)
+			};
+			if rc != PCRE2_ERROR_NOMATCH || next > subject.len() {
+				return rc;
+			}
+			if stop() {
+				return PCRE2_ERROR_CALLOUT;
+			}
+			start = next;
+		}
+	}
+}
+
+impl Drop for MatchContext {
+	fn drop(&mut self) {
+		// SAFETY: The context was created by PCRE2 and is owned by this block.
+		unsafe { pcre2_match_context_free_8(self.0) };
+	}
+}
+
 /// A PCRE2 match-data block: the scratch space one search needs.
 struct MatchData {
 	/// The raw match-data block.
@@ -422,6 +523,7 @@ struct MatchData {
 	ovector_ptr:   *const usize,
 	/// The number of offset pairs in `ovector_ptr`.
 	ovector_count: u32,
+	context:       Option<MatchContext>,
 }
 
 // SAFETY: a match-data block can be moved between threads. It must not be
@@ -452,11 +554,17 @@ impl MatchData {
 		assert!(!ovector_ptr.is_null(), "got NULL ovector pointer");
 		// SAFETY: `data` is a valid match-data block.
 		let ovector_count = unsafe { pcre2_get_ovector_count_8(data) };
-		Self { data, ovector_ptr, ovector_count }
+		Self { data, ovector_ptr, ovector_count, context: None }
 	}
 
 	/// Runs a match of `code` on `subject` starting at `start`.
-	fn find(&mut self, code: &Code, subject: &[u8], start: usize) -> Result<Option<Match>, Error> {
+	fn find(
+		&mut self,
+		code: &Code,
+		subject: &[u8],
+		start: usize,
+		stop: Option<&Stop>,
+	) -> Result<Option<Match>, Error> {
 		assert!(
 			start <= subject.len(),
 			"start ({start}) must be <= subject.len() ({})",
@@ -466,17 +574,31 @@ impl MatchData {
 		// PCRE2 dereferences the subject pointer even for a zero-length
 		// subject in some versions, so hand it a non-empty, valid pointer.
 		static SINGLETON: &[u8] = &[0];
-		let len = subject.len();
-		let ptr = if subject.is_empty() {
-			SINGLETON.as_ptr()
+		let subject = if subject.is_empty() {
+			&SINGLETON[..0]
 		} else {
-			subject.as_ptr()
+			subject
 		};
-
-		// SAFETY: `code` is valid, `ptr`/`len` describe a readable buffer,
-		// `self.data` is valid, and a null match context asks PCRE2 to use
-		// its defaults. No dangerous options are passed.
-		let rc = unsafe { pcre2_match_8(code.code, ptr, len, start, 0, self.data, ptr::null_mut()) };
+		let rc = if let Some(stop) = stop {
+			self
+				.context
+				.get_or_insert_with(MatchContext::new)
+				.find(code, self.data, subject, start, stop)
+		} else {
+			// SAFETY: `code` is valid, the subject is readable, and `self.data`
+			// is valid. A null match context uses PCRE2's defaults.
+			unsafe {
+				pcre2_match_8(
+					code.code,
+					subject.as_ptr(),
+					subject.len(),
+					start,
+					0,
+					self.data,
+					ptr::null_mut(),
+				)
+			}
+		};
 		if rc == PCRE2_ERROR_NOMATCH {
 			return Ok(None);
 		}
@@ -556,6 +678,15 @@ pub struct RegexMatcher {
 	capture_count: usize,
 	/// Match-data blocks for concurrent searches.
 	pool:          MatchDataPool,
+	stop:          Option<Arc<Stop>>,
+}
+
+impl RegexMatcher {
+	/// Gives one search a stop predicate, including while PCRE2 is matching.
+	#[must_use]
+	pub fn with_stop(&self, stop: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+		Self { stop: Some(Arc::new(stop)), ..self.clone() }
+	}
 }
 
 impl Clone for RegexMatcher {
@@ -564,6 +695,7 @@ impl Clone for RegexMatcher {
 			capture_names: self.capture_names.clone(),
 			capture_count: self.capture_count,
 			pool:          self.pool.shallow_clone(),
+			stop:          self.stop.clone(),
 		}
 	}
 }
@@ -582,7 +714,7 @@ impl Matcher for RegexMatcher {
 
 	fn find_at(&self, haystack: &[u8], at: usize) -> Result<Option<Match>, Error> {
 		let mut md = self.pool.get();
-		let result = md.find(&self.pool.code, haystack, at);
+		let result = md.find(&self.pool.code, haystack, at, self.stop.as_deref());
 		self.pool.put(md);
 		result
 	}
@@ -605,7 +737,10 @@ impl Matcher for RegexMatcher {
 		at: usize,
 		caps: &mut RegexCaptures,
 	) -> Result<bool, Error> {
-		Ok(caps.data.find(&self.pool.code, haystack, at)?.is_some())
+		Ok(caps
+			.data
+			.find(&self.pool.code, haystack, at, self.stop.as_deref())?
+			.is_some())
 	}
 }
 
@@ -734,7 +869,12 @@ impl RegexMatcherBuilder {
 				names.insert(name.clone(), i);
 			}
 		}
-		Ok(RegexMatcher { capture_names: names, capture_count, pool: MatchDataPool::new(code) })
+		Ok(RegexMatcher {
+			capture_names: names,
+			capture_count,
+			pool: MatchDataPool::new(code),
+			stop: None,
+		})
 	}
 
 	/// Enables case-insensitive matching.
@@ -852,6 +992,66 @@ mod tests {
 		assert_eq!((word.start(), word.end()), (0, 3));
 		let digits = caps.get(2).unwrap();
 		assert_eq!((digits.start(), digits.end()), (4, 6));
+	}
+
+	#[test]
+	fn window_preserves_utf8_and_full_subject_context() {
+		let subject = format!("{}éx\r\n", ".".repeat(SEARCH_WINDOW - 1));
+		for jit in [false, true] {
+			let matcher = RegexMatcherBuilder::new()
+				.ucp(true)
+				.multi_line(true)
+				.jit_if_available(jit)
+				.build(r"(?<=é)(?<letter>x)(?=\r?$)")
+				.unwrap()
+				.with_stop(|| false);
+			let mut captures = matcher.new_captures().unwrap();
+			assert!(
+				matcher
+					.captures_at(subject.as_bytes(), 0, &mut captures)
+					.unwrap()
+			);
+			assert_eq!(captures.get(1), Some(Match::new(SEARCH_WINDOW + 1, SEARCH_WINDOW + 2)));
+		}
+	}
+
+	#[test]
+	fn window_preserves_crlf_start_positions() {
+		let subject = format!("{}\r\nx", ".".repeat(SEARCH_WINDOW - 1));
+		let mut builder = RegexMatcherBuilder::new();
+		builder.crlf(true).ucp(true);
+		for (pattern, expected) in [
+			(r"\s(?<=\s\s)[a-z]", None),
+			(r"\n(?<=\s\s)[a-z]", Some(Match::new(SEARCH_WINDOW, SEARCH_WINDOW + 2))),
+		] {
+			let matcher = builder.build(pattern).unwrap();
+			assert_eq!(matcher.find_at(subject.as_bytes(), 0).unwrap(), expected);
+			assert_eq!(
+				matcher
+					.with_stop(|| false)
+					.find_at(subject.as_bytes(), 0)
+					.unwrap(),
+				expected,
+			);
+		}
+	}
+
+	#[test]
+	fn callouts_keep_start_sensitive_regex_semantics() {
+		let subject = format!("ab{}hitcdhit", ".".repeat(SEARCH_WINDOW));
+		let skip = RegexMatcherBuilder::new()
+			.build(r"ab.*cd(*SKIP)(*FAIL)|hit")
+			.unwrap()
+			.with_stop(|| false);
+		assert_eq!(
+			skip.find_at(subject.as_bytes(), 0).unwrap(),
+			Some(Match::new(subject.len() - 3, subject.len())),
+		);
+		let anchored = RegexMatcherBuilder::new()
+			.build(r"\Ghit")
+			.unwrap()
+			.with_stop(|| false);
+		assert_eq!(anchored.find_at(subject.as_bytes(), 0).unwrap(), None);
 	}
 
 	#[test]

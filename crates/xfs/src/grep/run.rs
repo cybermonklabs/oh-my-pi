@@ -648,6 +648,13 @@ pub async fn grep(fs: &Fs, root: &Path, mut opts: GrepOptions) -> Result<GrepRes
 	let sink = opts.sink.take();
 	let halt = Arc::new(AtomicBool::new(false));
 	let _halt = HaltOnDrop(halt.clone());
+	if let Engine::Pcre(matcher) = &*opts.engine {
+		let halt = Arc::clone(&halt);
+		let scoped = walk::Stop::scoped();
+		opts.engine = Arc::new(Engine::Pcre(matcher.with_stop(move || {
+			halt.load(Ordering::Relaxed) || scoped.as_ref().is_some_and(walk::Stop::stopped)
+		})));
+	}
 	let shared = Arc::new(Shared {
 		engine: opts.engine.clone(),
 		multiline: opts.multiline,
