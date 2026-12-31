@@ -4677,9 +4677,27 @@ pub fn call_record(
 }
 
 /// Input parts one step of a builtin answers before it gives the turn
-/// back, so a read whose parts never wait (`read -n 1 x < /dev/zero`)
-/// still reaches the engine's safepoint.
+/// back, so a read whose parts never wait still reaches the engine's
+/// safepoint: zsh `read -d é` of endless `\é` lines, whose two-byte
+/// delimiter the probe does not take escaped, ends a part at each.
 const INPUT_PARTS_PER_STEP: u32 = 16;
+
+/// Count the answered probe `p` of a builtin's step: after
+/// [`INPUT_PARTS_PER_STEP`] input parts the builtin wakes itself and gives
+/// the turn back.
+fn part_answered(k: &Kernel, p: &Probe, parts: &mut u32) -> Option<Flow> {
+	let Probe::Input { fd, .. } = *p else {
+		return None;
+	};
+	*parts += 1;
+	if *parts < INPUT_PARTS_PER_STEP {
+		return None;
+	}
+	k.waker.wake_by_ref();
+	#[cfg(test)]
+	super::probe::tally::PART_TURNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+	Some(Flow::Block(WaitKey::Read { fd }))
+}
 
 /// Run a builtin, answering its probes; queue its output.
 fn run_builtin(
@@ -4741,6 +4759,20 @@ fn run_builtin(
 			vp.frames.last_mut().expect("frame").scratch = Some(sc);
 			return Some(flow);
 		}
+		// A probe that gave the turn back with input still coming goes on
+		// first: running the builtin again would only ask for it again, after
+		// replaying every answer it has (the parts of a `read` so far).
+		if let Some(p) = sc.turn_given() {
+			let r = probe::perform_mut(k, cx, vp, &mut sc, &p);
+			vp.frames.last_mut().expect("frame").scratch = Some(sc);
+			if let Err(key) = r {
+				return Some(Flow::Block(key));
+			}
+			if let Some(flow) = part_answered(k, &p, &mut parts) {
+				return Some(flow);
+			}
+			continue;
+		}
 		let log = std::mem::take(&mut sc.logs[Slot::Builtin as usize]);
 		let (res, log) = {
 			let e = sc.exec.as_ref().expect("exec");
@@ -4771,12 +4803,8 @@ fn run_builtin(
 				if let Err(key) = r {
 					return Some(Flow::Block(key));
 				}
-				if let Probe::Input { fd, .. } = p {
-					parts += 1;
-					if parts == INPUT_PARTS_PER_STEP {
-						k.waker.wake_by_ref();
-						return Some(Flow::Block(WaitKey::Read { fd }));
-					}
+				if let Some(flow) = part_answered(k, &p, &mut parts) {
+					return Some(flow);
 				}
 			},
 			Err(Need::Store(err)) => {
