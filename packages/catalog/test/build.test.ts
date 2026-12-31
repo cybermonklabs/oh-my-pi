@@ -547,7 +547,10 @@ describe("resolved compat detection", () => {
 			respSpec({ provider: "openai", baseUrl: "https://api.openai.com.evil/v1" }),
 			{ supportsObfuscationOptOut: false },
 		],
+		// Any other provider gets no opt-out from the address: not from a path that contains `api.openai.com`, and not
+		// from the host itself.
 		[respSpec({ baseUrl: "https://proxy.example/api.openai.com/v1" }), { supportsObfuscationOptOut: false }],
+		[respSpec({ baseUrl: "https://api.openai.com/v1" }), { supportsObfuscationOptOut: false }],
 		// The provider's own endpoint still opts out: an empty baseUrl means api.openai.com.
 		[respSpec({ provider: "openai", baseUrl: "" }), { supportsObfuscationOptOut: true }],
 		// A models.yml `compat` value still wins on either side. The axis is a resolved wire quirk, so a config block
