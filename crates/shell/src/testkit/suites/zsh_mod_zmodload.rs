@@ -2,7 +2,7 @@
 //! autoloading on first use, feature enables and `$modules`. Expected
 //! output comes from `/bin/zsh -f -c` 5.9.
 
-use super::zsh;
+use super::{zsh, zsh_mem};
 
 #[test]
 fn zmodload_lists_loaded_modules() {
@@ -358,4 +358,658 @@ fn unset_module_parameters() {
 		),
 		("1\n0\n".into(), String::new(), 0)
 	);
+}
+
+#[test]
+fn zmodload_m_takes_a_pattern_that_does_not_compile_as_a_plain_name() {
+	// zsh 5.9 compiles each `-m` pattern with no message: one that does
+	// not compile is compared as a plain name. The first two cases are
+	// controls with patterns that compile.
+	let not_loaded = "zsh:zmodload:1: module `zsh/datetime' is not yet loaded\n";
+	let cases: [(&str, &str, String, i32); 10] = [
+		(
+			"zmodload -F -m zsh/datetime 'b-*'; print st=$?",
+			"st=1\n",
+			"zsh:1: module `zsh/datetime' has no feature matching: `b-*'\n".into(),
+			0,
+		),
+		("zmodload -F -m -l zsh/datetime 'b:*'; print st=$?", "st=1\n", not_loaded.into(), 0),
+		("zmodload -F -m -l zsh/datetime '('; print st=$?", "st=1\n", not_loaded.into(), 0),
+		("zmodload -F -m -L zsh/datetime '('; print st=$?", "st=1\n", not_loaded.into(), 0),
+		("zmodload -F -m -e zsh/datetime '('; print st=$?", "st=1\n", String::new(), 0),
+		(
+			"zmodload -F -m -lP arr zsh/datetime '('; print st=$? ${#arr}",
+			"st=1 0\n",
+			not_loaded.into(),
+			0,
+		),
+		(
+			"zmodload -F -m zsh/datetime '('; print st=$?; zmodload -F -L zsh/datetime",
+			"st=1\n",
+			format!("zsh:1: module `zsh/datetime' has no such feature: `('\n{not_loaded}"),
+			1,
+		),
+		(
+			"zmodload -F -m zsh/datetime '+b:strf('; print st=$?; zmodload -F -m zsh/datetime \
+			 '-p:E['; print st=$?",
+			"st=1\nst=1\n",
+			"zsh:1: module `zsh/datetime' has no such feature: `b:strf('\nzsh:1: module \
+			 `zsh/datetime' has no such feature: `p:E['\n"
+				.into(),
+			0,
+		),
+		(
+			"zmodload -F -m zsh/datetime '-p:*' '('; print st=$?; zmodload -F -L zsh/datetime",
+			"st=1\n",
+			format!("zsh:1: module `zsh/datetime' has no such feature: `('\n{not_loaded}"),
+			1,
+		),
+		(
+			"zmodload -F -m -a zsh/datetime '('; print st=$?; zmodload -F -m -la zsh/datetime '('; \
+			 print st=$?",
+			"st=1\nst=1\n",
+			"zsh:zmodload:1: -m cannot be used with -a\n".into(),
+			0,
+		),
+	];
+	for (src, out, err, st) in cases {
+		assert_eq!(zsh(src), (out.into(), err, st), "{src}");
+	}
+}
+
+#[test]
+fn zmodload_fmae_compares_the_text_a_pattern_leaves() {
+	// zsh 5.9 tokenizes each `-m` argument after its sign in place, and
+	// `patcompile` drops its quote tokens in place, also when it fails.
+	// `-a -e` then compares that text with each autoloaded name as a
+	// plain string (`linknodebystring`), never as a pattern. The last two
+	// cases are controls.
+	let cases: [(&str, &str); 9] = [
+		(
+			"zmodload -Fa zsh/datetime 'b:probe('; zmodload -Fmae zsh/datetime 'b:probe('; print \
+			 st=$?",
+			"st=1\n",
+		),
+		(
+			"zmodload -Fa zsh/datetime 'b:probe('; zmodload -Fmae zsh/datetime '+b:probe('; print \
+			 st=$?; zmodload -Fmae zsh/datetime '-b:probe('; print st=$?",
+			"st=1\nst=0\n",
+		),
+		(
+			r"zmodload -Fa zsh/datetime 'b:probe('; zmodload -Fmae zsh/datetime 'b:probe\('; print st=$?",
+			"st=0\n",
+		),
+		(
+			r"zmodload -Fa zsh/datetime 'b:probe\('; zmodload -Fmae zsh/datetime 'b:probe\('; print st=$?",
+			"st=1\n",
+		),
+		(
+			"zmodload -Fa zsh/datetime 'b:a=b'; zmodload -Fmae zsh/datetime 'b:a=b'; print st=$?; \
+			 zmodload -Fae zsh/datetime 'b:a=b'; print st=$?",
+			"st=1\nst=0\n",
+		),
+		(
+			"zmodload -Fa zsh/datetime 'b:pro*'; zmodload -Fmae zsh/datetime 'b:pro*'; print st=$?; \
+			 zmodload -Fae zsh/datetime 'b:pro*'; print st=$?",
+			"st=1\nst=0\n",
+		),
+		(
+			r"zmodload -Fa zsh/datetime 'b:x\y'; zmodload -Fmae zsh/datetime 'b:x\y'; print st=$?; zmodload -Fmae zsh/datetime 'b:x\\y'; print st=$?",
+			"st=0\nst=0\n",
+		),
+		(
+			"zmodload -Fa zsh/datetime 'b:probe('; zmodload -Fae zsh/datetime 'b:probe('; print st=$?",
+			"st=0\n",
+		),
+		(
+			"zmodload -Fa zsh/datetime b:probe; zmodload -Fmae zsh/datetime b:probe; print st=$?; \
+			 zmodload -Fmae zsh/datetime 'b:pro*'; print st=$?",
+			"st=0\nst=1\n",
+		),
+	];
+	for (src, out) in cases {
+		assert_eq!(zsh(src), (out.into(), String::new(), 0), "{src}");
+	}
+}
+
+#[test]
+fn zmodload_fm_compares_and_prints_the_text_a_pattern_leaves() {
+	// An enable keeps the text `patcompile` left (tokenized, no quote
+	// tokens). A cancelled autoload drops only an enable whose program
+	// matches its name or whose text is its name, so a pattern that did
+	// not compile stays and gets its own message. Messages print that text
+	// untokenized. The last three cases are controls.
+	let cancelled = |f: &str| {
+		format!("zsh:1: module `zsh/datetime' has no such feature: `{f}': autoload cancelled\n")
+	};
+	let no_such = |f: &str| format!("zsh:1: module `zsh/datetime' has no such feature: `{f}'\n");
+	let cases: [(&str, &str, String); 7] = [
+		(
+			"zmodload -Fa zsh/datetime 'b:probe('; zmodload -Fm zsh/datetime 'b:probe('; print \
+			 st=$?; zmodload -e zsh/datetime; print loaded=$?",
+			"st=1\nloaded=1\n",
+			cancelled("b:probe(") + &no_such("b:probe("),
+		),
+		(
+			"zmodload -Fa zsh/datetime 'b:probe(' b:other; zmodload -Fm zsh/datetime 'b:probe(' \
+			 b:other; print st=$?",
+			"st=1\n",
+			cancelled("b:other") + &cancelled("b:probe(") + &no_such("b:probe("),
+		),
+		(
+			r"zmodload -Fm zsh/datetime 'b:probe\('; print st=$?",
+			"st=1\n",
+			"zsh:1: module `zsh/datetime' has no feature matching: `b:probe('\n".into(),
+		),
+		(
+			r"zmodload zsh/datetime; zmodload -Fml zsh/datetime '-b:x\*'; print st=$?",
+			"st=1\n",
+			"zsh:zmodload:1: module `zsh/datetime' has no feature matching: `-b:x*'\n".into(),
+		),
+		(
+			r"zmodload -Fa zsh/datetime 'b:probe('; zmodload -Fm zsh/datetime 'b:probe\('; print st=$?; zmodload -e zsh/datetime; print loaded=$?",
+			"st=1\nloaded=1\n",
+			cancelled("b:probe("),
+		),
+		(r"zmodload -F zsh/datetime 'b:probe\('; print st=$?", "st=1\n", no_such(r"b:probe\(")),
+		(
+			r"zmodload -Fa zsh/datetime 'b:x\y'; zmodload -Fm zsh/datetime 'b:x\\y'; print st=$?",
+			"st=1\n",
+			cancelled(r"b:x\y"),
+		),
+	];
+	for (src, out, err) in cases {
+		assert_eq!(zsh(src), (out.into(), err, 0), "{src}");
+	}
+}
+
+#[test]
+fn zmodload_f_cancelled_autoload_drops_only_the_first_enable_naming_it() {
+	// zsh 5.9 (`setfeatureenables`) removes the first enable that names a
+	// cancelled autoload and stops looking: a later enable that names it
+	// is not found and gets its own message. The last case is a control.
+	let cancelled =
+		"zsh:1: module `zsh/datetime' has no such feature: `b:probe': autoload cancelled\n";
+	let cases: [(&str, &str, String); 4] = [
+		(
+			"zmodload -Fa zsh/datetime b:probe; zmodload -Fm zsh/datetime 'b:pro*' b:probe; print \
+			 st=$?",
+			"st=1\n",
+			format!("{cancelled}zsh:1: module `zsh/datetime' has no feature matching: `b:probe'\n"),
+		),
+		(
+			"zmodload -Fa zsh/datetime b:probe; zmodload -F zsh/datetime b:probe b:probe; print st=$?",
+			"st=1\n",
+			format!("{cancelled}zsh:1: module `zsh/datetime' has no such feature: `b:probe'\n"),
+		),
+		(
+			"zmodload -Fa zsh/datetime b:probe; zmodload -Fm zsh/datetime b:probe 'b:pro*'; print \
+			 st=$?",
+			"st=1\n",
+			format!("{cancelled}zsh:1: module `zsh/datetime' has no feature matching: `b:pro*'\n"),
+		),
+		(
+			"zmodload -Fa zsh/datetime b:probe; zmodload -F zsh/datetime b:probe; print st=$?; \
+			 zmodload -e zsh/datetime; print loaded=$?",
+			"st=1\nloaded=1\n",
+			cancelled.into(),
+		),
+	];
+	for (src, out, err) in cases {
+		assert_eq!(zsh(src), (out.into(), err, 0), "{src}");
+	}
+}
+
+#[test]
+fn zmodload_fe_reads_the_sign_a_pattern_leaves() {
+	// zsh 5.9 tokenizes each `-m` argument in place, and `patcompile`
+	// drops its quote tokens in place: `-e` (also with `-l`) then reads
+	// the sign from that text, so `\-` counts as a sign while the pattern
+	// keeps it as a character. The last three cases are controls.
+	let cases: [(&str, &str); 6] = [
+		(
+			r"zmodload zsh/datetime; zmodload -Fme zsh/datetime '\-x|b:strftime'; print st=$?",
+			"st=1\n",
+		),
+		(
+			r"zmodload zsh/datetime; zmodload -Fme zsh/datetime '\+x|b:strftime'; print st=$?",
+			"st=0\n",
+		),
+		(
+			r"zmodload zsh/datetime; zmodload -Fmle zsh/datetime '\-x|b:strftime'; print st=$?; zmodload -Fmle zsh/datetime '\+x|b:strftime'; print st=$?",
+			"st=1\nst=0\n",
+		),
+		("zmodload zsh/datetime; zmodload -Fme zsh/datetime '-x|b:strftime'; print st=$?", "st=1\n"),
+		(
+			r"zmodload zsh/datetime; zmodload -Fe zsh/datetime '\-b:strftime'; print st=$?; zmodload -Fe zsh/datetime '\+b:strftime'; print st=$?",
+			"st=1\nst=1\n",
+		),
+		(
+			r"zmodload zsh/datetime; zmodload -Fme zsh/datetime '\-p:EPOCH*'; print st=$?; zmodload -Fme zsh/datetime '\+p:EPOCH*'; print st=$?",
+			"st=1\nst=1\n",
+		),
+	];
+	for (src, out) in cases {
+		assert_eq!(zsh(src), (out.into(), String::new(), 0), "{src}");
+	}
+}
+
+#[test]
+fn zmodload_messages_show_unprintable_characters_as_zsh_does() {
+	// zsh 5.9 prints each name in a message with `nicezputs`: a control
+	// character as `\t` or `^A`, a byte that is no character of the locale
+	// as `\M-`, and a character of the locale as it is, whatever
+	// `MULTIBYTE` says. The last case is a control.
+	let cases: [(&str, &str, &str); 18] = [
+		(
+			r"zmodload -Fm zsh/datetime $'b:x\t('; print st=$?",
+			"st=1\n",
+			"zsh:1: module `zsh/datetime' has no such feature: `b:x\\t('\n",
+		),
+		(
+			r"zmodload zsh/datetime; zmodload -Fml zsh/datetime $'b:x\t*'; print st=$?",
+			"st=1\n",
+			"zsh:zmodload:1: module `zsh/datetime' has no feature matching: `b:x\\t*'\n",
+		),
+		(
+			r"zmodload zsh/datetime; zmodload -Fl zsh/datetime $'b:x\ty'; print st=$?",
+			"st=1\n",
+			"zsh:zmodload:1: module `zsh/datetime' has no such feature: `b:x\\ty'\n",
+		),
+		(
+			r"zmodload -Fl $'zsh/x\ty' b:x; print st=$?",
+			"st=1\n",
+			"zsh:zmodload:1: module `zsh/x\\ty' is not yet loaded\n",
+		),
+		(
+			r"zmodload -u $'zsh/x\ty'; print st=$?",
+			"st=1\n",
+			"zsh:zmodload:1: no such module zsh/x\\ty\n",
+		),
+		(
+			r"zmodload -aF zsh/datetime $'b:x\ty'; zmodload -F zsh/datetime; print st=$?",
+			"st=0\n",
+			"zsh:1: module `zsh/datetime' has no such feature: `b:x\\ty': autoload cancelled\n",
+		),
+		(
+			r"zmodload -Fm zsh/datetime $'b:x\x01('; print st=$?",
+			"st=1\n",
+			"zsh:1: module `zsh/datetime' has no such feature: `b:x^A('\n",
+		),
+		(
+			r"zmodload -F zsh/datetime $'\\-b:x\ty'; print st=$?",
+			"st=1\n",
+			"zsh:1: module `zsh/datetime' has no such feature: `\\-b:x\\ty'\n",
+		),
+		(
+			r"zmodload -aF zsh/datetime $'x\ty'; print st=$?",
+			"st=1\n",
+			"zsh:zmodload:1: bad format for autoloadable feature: `x\\ty'\n",
+		),
+		(
+			r"zmodload -ab zsh/datetime $'x/\ty'; print st=$?",
+			"st=1\n",
+			"zsh:zmodload:1: x/\\ty: `/' is illegal in a builtin\n",
+		),
+		(
+			r"zmodload -ab zsh/datetime strftime; zmodload -ab zsh/datetime strftime; zmodload -ub $'no\tx'; print st=$?",
+			"st=1\n",
+			"zsh:zmodload:1: no\\tx: no such builtin\n",
+		),
+		(
+			r"zmodload -R $'x\ty'; print st=$?",
+			"st=1\n",
+			"zsh:zmodload:1: invalid module name `x\\ty'\n",
+		),
+		(
+			r"zmodload -R $'x\x01\x7f'; print st=$?",
+			"st=1\n",
+			"zsh:zmodload:1: invalid module name `x^A^?'\n",
+		),
+		(
+			r"LC_ALL=C.UTF-8; zmodload -u $'zsh/x\xc3\xa9\x01'; print st=$?",
+			"st=1\n",
+			"zsh:zmodload:1: no such module zsh/x\u{e9}^A\n",
+		),
+		(
+			r"LC_ALL=C.UTF-8; unsetopt multibyte; zmodload -u $'zsh/x\xc3\xa9\x01'; print st=$?",
+			"st=1\n",
+			"zsh:zmodload:1: no such module zsh/x\u{e9}^A\n",
+		),
+		(
+			r"LC_ALL=C; zmodload -u $'zsh/x\xc3\xa9\x01'; print st=$?",
+			"st=1\n",
+			"zsh:zmodload:1: no such module zsh/x\\M-C\\M-)^A\n",
+		),
+		(
+			r"LC_ALL=C; setopt printeightbit; zmodload -u $'zsh/x\x01'; print st=$?",
+			"st=1\n",
+			"zsh:zmodload:1: no such module zsh/x^A\n",
+		),
+		(r"zmodload -u zsh/x; print st=$?", "st=1\n", "zsh:zmodload:1: no such module zsh/x\n"),
+	];
+	for (src, out, err) in cases {
+		assert_eq!(zsh(src), (out.into(), err.into(), 0), "{src}");
+	}
+	// A `zerr`: the rest of the command line is abandoned, and zsh prints
+	// no message after it (the autoloads' "failed to define" ones).
+	let invalid = "zsh:1: invalid module name `zsh/x\\ty'\n";
+	for (src, err) in [
+		(r"zmodload $'zsh/x\ty'; print st=$?", invalid),
+		(
+			r"LC_ALL=C; zmodload $'zsh/x\xc3\xa9'; print st=$?",
+			"zsh:1: invalid module name `zsh/x\\M-C\\M-)'\n",
+		),
+		(r"zmodload -ab $'zsh/x\ty' foo; foo; print st=$?", invalid),
+		(r"zmodload -af $'zsh/x\ty' f; print $(( f() )); print st=$?", invalid),
+		(r"zmodload -ap $'zsh/x\ty' zqp; print $zqp; print st=$?", invalid),
+	] {
+		assert_eq!(zsh(src), (String::new(), err.into(), 1), "{src}");
+	}
+}
+
+#[test]
+fn an_autoload_whose_module_fails_to_load_acts_as_in_zsh() {
+	// zsh 5.9: a failed load leaves the autoload stub. A builtin's stub
+	// then goes (`execbuiltin`): status 1, no message, and the command
+	// line goes on. A parameter's stub is the parameter (`loadparamnode`):
+	// a scalar holding the module's name, the load tried again at each
+	// use. A condition's stub goes (`getconddef`): `unknown condition`,
+	// status 2. After a `zerr` of the load the command line is abandoned:
+	// the builtin's stub stays, and a condition's status is still 2. The
+	// math function and the two `unknown condition` cases are controls.
+	let why = if cfg!(target_os = "macos") {
+		"dlopen(/usr/lib/zsh/5.9/zsh/x.so, 0x0009): tried: '/usr/lib/zsh/5.9/zsh/x.so' (no such \
+		 file), '/System/Volumes/Preboot/Cryptexes/OS/usr/lib/zsh/5.9/zsh/x.so' (no such file), \
+		 '/usr/lib/zsh/5.9/zsh/x.so' (no such file, not in dyld cache)"
+	} else {
+		"/usr/lib/zsh/5.9/zsh/x.so: cannot open shared object file: No such file or directory"
+	};
+	let d = format!("zsh:1: failed to load module `zsh/x': {why}\n");
+	let bad = |at: &str| format!("{at}:1: invalid module name `zsh/x\\ty'\n");
+	let cases: [(&str, &str, String, i32); 18] = [
+		(
+			"zmodload -ab zsh/x foo; foo; print st=$?; whence -w foo",
+			"st=1\nfoo: none\n",
+			d.clone(),
+			1,
+		),
+		(
+			"zmodload -ab zsh/x foo; foo a; print st=$?; foo b; print st=$?",
+			"st=1\nst=127\n",
+			format!("{d}zsh:1: command not found: foo\n"),
+			0,
+		),
+		(
+			"zmodload -ab zsh/x foo; whence -w foo; foo; whence -w foo; print st=$?",
+			"foo: builtin\nfoo: none\nst=1\n",
+			d.clone(),
+			0,
+		),
+		(
+			"zmodload -ab zsh/x foo; builtin foo; print st=$?; builtin foo; print st=$?",
+			"st=1\nst=1\n",
+			format!("{d}zsh:1: no such builtin: foo\n"),
+			0,
+		),
+		("zmodload -ab zsh/x foo; (foo; print in=$?); print st=$?", "in=1\nst=0\n", d.clone(), 0),
+		("zmodload -ab zsh/x foo; foo && print yes || print no", "no\n", d.clone(), 0),
+		(
+			r"zmodload -ab $'zsh/x\ty' foo; eval foo; print st=$?; whence -w foo",
+			"st=1\nfoo: builtin\n",
+			bad("(eval)"),
+			0,
+		),
+		(
+			r"zmodload -ab $'zsh/x\ty' foo; eval foo; print st=$?; eval foo; print st=$?",
+			"st=1\nst=1\n",
+			bad("(eval)").repeat(2),
+			0,
+		),
+		(
+			"zmodload -ap zsh/x zqp; print x$zqp; print ${(t)zqp}; print x$zqp; print st=$?",
+			"xzsh/x\nscalar\nxzsh/x\nst=0\n",
+			d.repeat(3),
+			0,
+		),
+		("zmodload -ap zsh/x zqp; print ${+zqp} ${#zqp}", "1 5\n", d.repeat(2), 0),
+		(
+			"zmodload -ap zsh/x zqp; print -r -- ${zqp:-unset} ${(P)${:-zqp}}",
+			"zsh/x zsh/x\n",
+			d.repeat(2),
+			0,
+		),
+		(
+			r"zmodload -ap $'zsh/x\ty' zqp; eval 'print x$zqp'; print st=$?; eval 'print y$zqp'; print st=$?",
+			"st=1\nst=1\n",
+			bad("(eval)").repeat(2),
+			0,
+		),
+		(r"zmodload -ac $'zsh/x\ty' zq; [[ -zq x ]]; print st=$?", "", bad("zsh"), 2),
+		(r"zmodload -ac $'zsh/x\ty' zq; test -zq x; print st=$?", "", bad("zsh"), 2),
+		(r"zmodload -ac $'zsh/x\ty' zq; eval '[[ -zq x ]]'; print st=$?", "st=2\n", bad("(eval)"), 0),
+		(
+			"zmodload -ac zsh/x zq; [[ -zq x ]]; print st=$?",
+			"",
+			format!("{d}zsh:1: unknown condition: -zq\n"),
+			2,
+		),
+		(
+			"zmodload -ac zsh/x zq; test -zq x; print st=$?",
+			"st=2\n",
+			format!("{d}zsh:test:1: unknown condition: -zq\n"),
+			0,
+		),
+		(
+			"zmodload -af zsh/x zf; print $(( zf() )); print st=$?",
+			"",
+			format!("{d}zsh:1: autoloading module zsh/x failed to define math function: zf\n"),
+			1,
+		),
+	];
+	for (src, out, err, st) in cases {
+		assert_eq!(zsh(src), (out.to_owned(), err, st), "{src}");
+	}
+}
+
+#[test]
+fn a_builtin_whose_module_fails_to_load_runs_after_its_redirections_as_in_zsh() {
+	// zsh 5.9 `execbuiltin`: the load of the stub's module comes after the
+	// redirections, so `> /tmp/out` makes the file, and the builtin's status is
+	// 1. `exec` of it ends the shell with that status; `command` runs no
+	// builtin. After a `zerr` of the load, and after a cancelled autoload,
+	// the command line ends. The last case is a control: a builtin with no
+	// stub.
+	let dlopen = |m: &str| {
+		let path = format!("/usr/lib/zsh/5.9/{m}.so");
+		let why = if cfg!(target_os = "macos") {
+			format!(
+				"dlopen({path}, 0x0009): tried: '{path}' (no such file), \
+				 '/System/Volumes/Preboot/Cryptexes/OS{path}' (no such file), '{path}' (no such file, \
+				 not in dyld cache)"
+			)
+		} else {
+			format!("{path}: cannot open shared object file: No such file or directory")
+		};
+		format!("zsh:1: failed to load module `{m}': {why}\n")
+	};
+	let made = "exists=$([[ -f /tmp/out ]] && print yes || print no)";
+	let cases: [(String, &str, String, i32); 8] = [
+		(
+			format!("zmodload -ab zsh/does_not_exist zz; builtin zz > /tmp/out; print st=$? {made}"),
+			"st=1 exists=yes\n",
+			dlopen("zsh/does_not_exist"),
+			0,
+		),
+		(
+			format!("zmodload -ab zsh/nosuch foo; foo > /tmp/out; print st=$? {made}"),
+			"st=1 exists=yes\n",
+			dlopen("zsh/nosuch"),
+			0,
+		),
+		(
+			format!("zmodload -ab zsh/nosuch foo; (foo > /tmp/out); print st=$? {made}"),
+			"st=1 exists=yes\n",
+			dlopen("zsh/nosuch"),
+			0,
+		),
+		(
+			"zmodload -ab zsh/nosuch foo; command foo; print st=$?".into(),
+			"st=127\n",
+			"zsh:1: command not found: foo\n".into(),
+			0,
+		),
+		("zmodload -ab zsh/nosuch foo; exec foo; print st=$?".into(), "", dlopen("zsh/nosuch"), 1),
+		(
+			format!(r"zmodload -ab $'zsh/x\ty' foo; builtin foo > /tmp/out; print st=$? {made}"),
+			"",
+			"zsh:1: invalid module name `zsh/x\\ty'\n".into(),
+			1,
+		),
+		(
+			format!(
+				"zmodload -ab zsh/datetime nosuchb; builtin nosuchb > /tmp/out; print st=$? {made}"
+			),
+			"",
+			"zsh:1: module `zsh/datetime' has no such feature: `b:nosuchb': autoload \
+			 cancelled\nzsh:1: autoloading module zsh/datetime failed to define builtin: nosuchb\n"
+				.into(),
+			1,
+		),
+		(
+			format!("builtin true > /tmp/out; print st=$? {made}"),
+			"st=0 exists=yes\n",
+			String::new(),
+			0,
+		),
+	];
+	for (src, out, err, st) in cases {
+		assert_eq!(zsh_mem(&src), (out.to_owned(), err, st), "{src}");
+	}
+}
+
+#[test]
+fn disable_and_enable_take_a_builtin_autoload_stub_as_zsh_does() {
+	// zsh 5.9: an autoload stub is a `builtintab` node, so `disable`
+	// flags it (`whence -w` says `none`, `builtin` has no such builtin,
+	// and the path search runs) and `enable` clears the flag; the flag is
+	// on the node, so a stub made again is enabled. The shell refused the
+	// name ("no such hash table element"). The first case is a control: an
+	// enabled stub.
+	let why = if cfg!(target_os = "macos") {
+		"dlopen(/usr/lib/zsh/5.9/zsh/nosuch.so, 0x0009): tried: '/usr/lib/zsh/5.9/zsh/nosuch.so' (no \
+		 such file), '/System/Volumes/Preboot/Cryptexes/OS/usr/lib/zsh/5.9/zsh/nosuch.so' (no such \
+		 file), '/usr/lib/zsh/5.9/zsh/nosuch.so' (no such file, not in dyld cache)"
+	} else {
+		"/usr/lib/zsh/5.9/zsh/nosuch.so: cannot open shared object file: No such file or directory"
+	};
+	let d = format!("zsh:1: failed to load module `zsh/nosuch': {why}\n");
+	let none = "zsh:1: no such builtin: foo\n";
+	let cases: [(&str, &str, String, i32); 9] = [
+		("builtin foo; print st=$?", "st=1\n", d.clone(), 0),
+		(
+			"disable foo; builtin foo; print st=$?; enable foo; builtin foo; print st=$?",
+			"st=1\nst=1\n",
+			format!("{none}{d}"),
+			0,
+		),
+		("disable foo; foo; print st=$?", "st=127\n", "zsh:1: command not found: foo\n".into(), 0),
+		(
+			"disable foo; enable foo; foo; print st=$?; whence -w foo",
+			"st=1\nfoo: none\n",
+			d.clone(),
+			1,
+		),
+		(
+			"disable foo; whence -w foo; enable foo; whence -w foo",
+			"foo: none\nfoo: builtin\n",
+			String::new(),
+			0,
+		),
+		(
+			"disable foo; enable foo; builtin foo; print st=$?; builtin foo; print st=$?",
+			"st=1\nst=1\n",
+			format!("{d}{none}"),
+			0,
+		),
+		("disable foo; disable; enable foo; disable; print end", "foo\nend\n", String::new(), 0),
+		(
+			"disable foo; zmodload -ub foo; zmodload -ab zsh/nosuch foo; whence -w foo; disable",
+			"foo: builtin\n",
+			String::new(),
+			0,
+		),
+		(
+			"disable foo; zmodload -ab zsh/nosuch foo; print st=$?; whence -w foo; disable; foo; \
+			 print st=$?",
+			"st=0\nfoo: builtin\nst=1\n",
+			d.clone(),
+			0,
+		),
+	];
+	for (rest, out, err, st) in cases {
+		let src = format!("zmodload -ab zsh/nosuch foo; {rest}");
+		assert_eq!(zsh(&src), (out.to_owned(), err, st), "{src}");
+	}
+}
+
+#[test]
+fn zmodload_takes_non_ascii_module_names_as_zsh_identifiers() {
+	// zsh 5.9 `modname_ok` (`itype_end(IIDENT)`): a non-ASCII letter or
+	// digit is part of a module name only in a multibyte shell without
+	// `POSIX_IDENTIFIERS`; a no-break space never is. Loading through an
+	// alias checks the name the alias ends at. The `-A` listings decode
+	// by the locale alone, whatever `MULTIBYTE` says. The first case is a
+	// control.
+	let invalid = |n: &str| format!("zsh:zmodload:1: invalid module name `{n}'\n");
+	let cases: [(&str, &str, String); 9] = [
+		(
+			r"LC_ALL=C.UTF-8; zmodload -A $'x\xc3\xa9=zsh/datetime'; zmodload -A; zmodload -LA; print st=$?",
+			"x\u{e9} -> zsh/datetime\nzmodload -A x\u{e9}=zsh/datetime\nst=0\n",
+			String::new(),
+		),
+		(
+			r"LC_ALL=C.UTF-8; unsetopt multibyte; zmodload -A $'x\xc3\xa9=zsh/datetime'; zmodload -A; zmodload -LA; print st=$?",
+			"st=0\n",
+			invalid("x\u{e9}"),
+		),
+		(
+			r"LC_ALL=C; zmodload -A $'x\xc3\xa9=zsh/datetime'; zmodload -A; zmodload -LA; print st=$?",
+			"st=0\n",
+			invalid("x\\M-C\\M-)"),
+		),
+		(
+			r"LC_ALL=C.UTF-8; setopt posixidentifiers; zmodload -A $'x\xc3\xa9=zsh/datetime'; zmodload -LA; print st=$?",
+			"st=0\n",
+			invalid("x\u{e9}"),
+		),
+		(
+			r"LC_ALL=C.UTF-8; zmodload -A $'x\xc2\xa0=zsh/datetime'; zmodload -LA; print st=$?",
+			"st=0\n",
+			invalid("x\u{a0}"),
+		),
+		(
+			r"LC_ALL=C.UTF-8; zmodload -A $'x\xc3\xa9=zsh/datetime'; zmodload $'x\xc3\xa9'; print st=$?; zmodload -e zsh/datetime; print dt=$?",
+			"st=0\ndt=0\n",
+			String::new(),
+		),
+		(
+			r"LC_ALL=C.UTF-8; zmodload -A $'x\xc3\xa9=zsh/datetime'; unsetopt multibyte; zmodload $'x\xc3\xa9'; print st=$?",
+			"st=0\n",
+			String::new(),
+		),
+		(
+			r"LC_ALL=C.UTF-8; zmodload -A $'x\xc3\xa9=zsh/datetime'; unsetopt multibyte; zmodload -A; zmodload -LA; print st=$?",
+			"x\u{e9} -> zsh/datetime\nzmodload -A x\u{e9}=zsh/datetime\nst=0\n",
+			String::new(),
+		),
+		(
+			r"LC_ALL=C.UTF-8; zmodload -A $'x\xc3\xa9=zsh/datetime'; LC_ALL=C; zmodload -A; zmodload -LA; print st=$?",
+			"x\\M-C\\M-) -> zsh/datetime\nzmodload -A $'x\\M-C\\M-)'=zsh/datetime\nst=0\n",
+			String::new(),
+		),
+	];
+	for (src, out, err) in cases {
+		assert_eq!(zsh(src), (out.into(), err, 0), "{src}");
+	}
 }

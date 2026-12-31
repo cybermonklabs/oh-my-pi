@@ -86,6 +86,17 @@ pub fn charset(ctx: &mut Ctx<'_, '_>) -> Result<Charset, super::Need> {
 	Ok(Charset { utf8, print_eight: isset(ctx, ZshOpt::Printeightbit)?, bang, bang_special })
 }
 
+/// [`charset`] for an expansion.
+///
+/// # Errors
+/// [`Stop::Store`] when an option cannot be read.
+pub fn charset_ex(ex: &mut Expander<'_, '_>) -> X<Charset> {
+	let utf8 = params::opt(ex, ZshOpt::Multibyte)?
+		&& crate::bash::vm::locale::is_utf8(ex.k, ex.cx.store, ex.vp);
+	let (bang, bang_special) = params::bang_quoting(&mut ex.k.root, ex.cx.store, ex.vp);
+	Ok(Charset { utf8, print_eight: params::opt(ex, ZshOpt::Printeightbit)?, bang, bang_special })
+}
+
 /// Number of characters of `s` (bytes outside UTF-8; an invalid byte
 /// counts as one).
 fn char_count(s: &[u8], utf8: bool) -> usize {

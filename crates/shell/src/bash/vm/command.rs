@@ -309,6 +309,18 @@ pub fn exec(
 				s.stage = Stage::Finish;
 			},
 			Stage::Redirect => {
+				// zsh looks `builtin NAME` up before it opens anything
+				// ([`zsh_builtin_miss`]).
+				if cmd.redirs.is_some()
+					&& unit.mode.dialect() == crate::bash::ids::Dialect::Zsh
+					&& let Some(name) = zsh_builtin_miss(k, cx, vp)
+				{
+					k.diag(cx, vp, line, zsh_no_such_builtin(name));
+					let s = st(vp);
+					s.status = 1;
+					s.stage = Stage::Finish;
+					continue;
+				}
 				// A take-in builtin (`jobs`, `fg`, `bg`, `disown`) resolves its
 				// job states ([`take_in_before_redirect`]) before its
 				// redirections are applied: a snapshot while it waits for the
@@ -1769,6 +1781,47 @@ fn zsh_precommands(vp: &mut Vproc) {
 	}
 }
 
+/// zsh `execcmd_exec` (exec.c): `builtin NAME`, after any `-`, `noglob`
+/// or `nocorrect`, with no enabled builtin NAME warns and returns before
+/// the command's redirections are opened. The NAME, or None for any other
+/// command (and for an option word after `builtin`, which [`lookup`]
+/// takes).
+fn zsh_builtin_miss(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> Option<BString> {
+	let argv = &st(vp).argv;
+	let mut at = 0;
+	while argv.len() > at + 1 && matches!(argv[at].as_slice(), b"-" | b"noglob" | b"nocorrect") {
+		at += 1;
+	}
+	if argv.get(at)?.as_slice() != b"builtin" {
+		return None;
+	}
+	let name = argv.get(at + 1)?.clone();
+	if name.first() == Some(&b'-')
+		|| !matches!(state::record(cx.store, vp, Key::Func(BStr::new(b"builtin"))), Ok(None))
+	{
+		return None;
+	}
+	let mode = exec::mode_of(vp);
+	let plain = ResolveCtx { has_slash: false, via: Via::Plain };
+	if !matches!(
+		resolve(k, cx, vp, b"builtin", mode, plain),
+		Ok(Resolved::Intrinsic(IntrinsicId::Builtin))
+	) {
+		return None;
+	}
+	let rctx = ResolveCtx { has_slash: names_path(k, &name), via: Via::Builtin };
+	match resolve(k, cx, vp, &name, mode, rctx) {
+		Ok(Resolved::Intrinsic(_)) | Err(_) => None,
+		Ok(_) => Some(name),
+	}
+}
+
+/// zsh's warning for `builtin NAME` with no builtin NAME (`zwarn`: no
+/// command name), a disabled builtin included.
+fn zsh_no_such_builtin(name: BString) -> Diag {
+	Diag::Usage { msg: format!("no such builtin: {name}").into() }
+}
+
 /// zsh `execcmd`'s `AUTO_RESUME`: a command of one word that starts the
 /// text of a job runs `fg WORD`.
 fn zsh_autoresume(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
@@ -2362,7 +2415,12 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 				_ if via == Via::Builtin && !matches!(resolved, Resolved::Intrinsic(_)) => {
 					let name = argv[0].clone();
 					let line = line_of(vp, op.node);
-					k.diag(cx, vp, line, Diag::NotABuiltin { name }.by("builtin"));
+					let diag = if zsh {
+						zsh_no_such_builtin(name)
+					} else {
+						Diag::NotABuiltin { name }.by("builtin")
+					};
+					k.diag(cx, vp, line, diag);
 					let s = st(vp);
 					s.status = 1;
 					s.stage = Stage::Finish;
