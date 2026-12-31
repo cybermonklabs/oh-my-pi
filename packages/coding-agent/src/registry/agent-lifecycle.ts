@@ -221,6 +221,10 @@ export interface AgentLifecycleApi {
 	manages(registry: AgentRegistryApi): boolean;
 	/** True while a park is disposing this agent's session. */
 	isParking(id: string, expected?: AgentRefExpectation): boolean;
+	/** True while a {@link release} of any ref of `id` is in flight. */
+	isReleasing(id: string): boolean;
+	/** Settles once no release of `id` is left in flight; at once when none is. */
+	whenReleased(id: string): Promise<void>;
 	/** Dispose the live session of an adopted agent and mark it `parked`. */
 	park(id: string): Promise<void>;
 	/** Return the live session, reviving it if parked or killed. */
@@ -301,6 +305,11 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	readonly #reopens = new Map<string, ReopeningAgent>();
 	/** Releases can overlap; keep the exact ref fenced until the last one finishes. */
 	readonly #releasing = new WeakMap<AgentRef, ReleaseFence>();
+	/**
+	 * Releases in flight per agent id, any ref, with the waiters of {@link whenReleased}: the release of an agent whose
+	 * session's dispose unregisters it is still in flight, its hook still to run.
+	 */
+	readonly #releasesById = new Map<string, { count: number; ended?: PromiseWithResolvers<void> }>();
 	#unsubscribe: (() => void) | undefined;
 	#persistedReviverFactory: PersistedSubagentReviverFactory | undefined;
 	/** Refs the persisted factory permanently refused; later wakes fail fast with the recorded reason. */
@@ -486,6 +495,24 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		return Boolean(
 			park && !park.cancelled && (expected === undefined || park.ref === expected || park.ref.session === expected),
 		);
+	}
+
+	/**
+	 * True while a {@link release} of the agent `id` is in flight: from the step in which it drops the agent's
+	 * adoption, if there is one, until it has called that adoption's release hook and ended. A release that took no
+	 * adoption calls no hook. Matched by id, not by the registered ref, which the released session's dispose may
+	 * unregister while the release goes on.
+	 */
+	isReleasing(id: string): boolean {
+		return this.#releasesById.has(id);
+	}
+
+	/** Settles once no release of the agent `id` is left in flight ({@link isReleasing}); at once when none is. */
+	whenReleased(id: string): Promise<void> {
+		const releases = this.#releasesById.get(id);
+		if (!releases) return Promise.resolve();
+		releases.ended ??= Promise.withResolvers<void>();
+		return releases.ended.promise;
 	}
 
 	/**
@@ -889,12 +916,20 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			this.#releasing.set(ref, fence);
 		}
 		fence[kind]++;
+		// In the same step as the adoption is dropped below: a run's end that finds no adoption reads the release.
+		const releases = this.#releasesById.get(id) ?? { count: 0 };
+		releases.count++;
+		this.#releasesById.set(id, releases);
 		try {
 			await this.#releaseRef(id, ref, adopted, options);
 			return true;
 		} finally {
 			fence[kind]--;
 			if (fence.kills + fence.removals === 0) this.#releasing.delete(ref);
+			if (--releases.count === 0) {
+				this.#releasesById.delete(id);
+				releases.ended?.resolve();
+			}
 		}
 	}
 
