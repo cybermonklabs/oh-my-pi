@@ -165,6 +165,7 @@ import {
 	MODEL_COOLDOWN_ENTRY_TYPE,
 	type ModelCooldownEntryData,
 	type ModelRouter,
+	noRouteStop,
 	type RouteAnswer,
 	type RouteCandidate,
 	type RouteFailure,
@@ -559,6 +560,23 @@ export interface RouteRequestOptions {
 	/** The usage test to put in place of the one of a route choice. */
 	admitsUsage?: RouteRequest<RouteCandidate>["admits"];
 }
+
+/**
+ * The usage check's refusal under the `fail-closed` reserve policy: no route may take the turn, as `stop` (`no_route`,
+ * naming the requested model) says. Before a caller's turn the session ends that turn's run with the stop; elsewhere
+ * the refusal is the error of the call it stopped.
+ */
+export class UsageRefusalError extends Error {
+	constructor(readonly stop: AgentRouteStop) {
+		super(stop.reason);
+	}
+}
+
+/**
+ * A usage refusal that ended a caller's turn as its run: the run started, recorded the turn's input, and ended with
+ * `stop`. A send that rejects with it was stored; a plain {@link UsageRefusalError} stored nothing for certain.
+ */
+export class UsageRefusedRunError extends UsageRefusalError {}
 
 /** Capabilities borrowed from the owning AgentSession. */
 export interface TurnRecoveryHost {
@@ -4199,8 +4217,12 @@ export class TurnRecovery {
 		const reservePolicy = cfgRetryUsageReservePolicy.get(this.#host.settings);
 		if (reservePolicy === "fail-closed") {
 			const condition = health.state === "reserve" ? "reserve reached" : "usage depleted";
-			throw new Error(
-				`${USAGE_PREFLIGHT_BLOCKED_PREFIX} ${condition} for ${currentSelector}; reserve policy is fail-closed.`,
+			// The stop names the requested model, as the route hook's own `no_route` stop does.
+			throw new UsageRefusalError(
+				noRouteStop(
+					this.#host.requestedModel() ?? currentModel,
+					`${USAGE_PREFLIGHT_BLOCKED_PREFIX} ${condition} for ${currentSelector}; reserve policy is fail-closed.`,
+				),
 			);
 		}
 		if (

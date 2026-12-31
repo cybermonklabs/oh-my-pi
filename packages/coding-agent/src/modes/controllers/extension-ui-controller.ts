@@ -49,7 +49,7 @@ import { getSessionSlashCommands } from "../../extensibility/extensions/get-comm
 import { extensionLinkClicksAvailable } from "../../extensibility/extensions/link-clicks";
 import type { ExtensionHostUIContext } from "../../extensibility/extensions/runner";
 import type { ExtensionUiHost } from "../../extensibility/extensions/render-types";
-import { dispatchSessionMessage } from "../../extensibility/extensions/send-message-handler";
+import { dispatchSessionMessage, sendExtensionMessage } from "../../extensibility/extensions/send-message-handler";
 import { sendSessionUserInput } from "../../extensibility/extensions/send-user-input-handler";
 import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
 import { cfgToolsApprovalKeys } from "../../tools/settings";
@@ -1948,7 +1948,7 @@ export class ExtensionUiController {
 		const held = sends?.holding === true;
 		// The view draws the message from its event: now, or when the turn it waits for takes it.
 		const task = dispatchSessionMessage(session, sends, normalized, options, async sessionOptions => {
-			await this.ctx.session.sendCustomMessage(normalized, sessionOptions);
+			await sendExtensionMessage(this.ctx.session, normalized, sessionOptions);
 		});
 		task.catch((err: unknown) => {
 			this.ctx.showError(`Extension sendMessage failed: ${errorMessage(err)}`);

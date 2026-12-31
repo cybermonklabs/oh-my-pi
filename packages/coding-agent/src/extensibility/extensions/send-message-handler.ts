@@ -4,8 +4,27 @@
  */
 import type { AgentSession } from "../../session/agent-session";
 import { type CustomMessagePayload, normalizeCustomMessagePayload, withdrawalTagOf } from "../../session/messages";
+import { UsageRefusedRunError } from "../../session/turn-recovery";
 import type { ExtensionSendQueue } from "./send-queue";
 import type { SendMessageHandler } from "./types";
+
+/**
+ * Hands an extension's message to `session`. The send says whether the session holds the message, not whether a
+ * model answered it: a turn whose run the usage refusal ended recorded the message, so that refusal resolves the send
+ * (`true`: its run started), and the run's `agent_end` carries the stop. A refusal before any run rejects as before.
+ */
+export async function sendExtensionMessage(
+	session: AgentSession,
+	message: Parameters<AgentSession["sendCustomMessage"]>[0],
+	options: Parameters<AgentSession["sendCustomMessage"]>[1],
+): Promise<boolean> {
+	try {
+		return await session.sendCustomMessage(message, options);
+	} catch (error) {
+		if (error instanceof UsageRefusedRunError) return true;
+		throw error;
+	}
+}
 
 /**
  * Runs `send`, which hands an extension's message to `session` with the options it is given, through `sends`.
