@@ -924,7 +924,7 @@ pub fn zsh_candidates(
 							.next()
 							.unwrap_or_default();
 						let mut s = BString::from(dir);
-						if !dir.is_empty() {
+						if true {
 							s.push(b'/');
 						}
 						s.extend_from_slice(tail);
