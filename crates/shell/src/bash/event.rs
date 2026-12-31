@@ -747,6 +747,11 @@ pub enum WaitKey {
 	Job(JobId),
 	/// Waiting for a signal (`wait`, `suspend`).
 	Signal,
+	/// Gave the turn back with work left: one step of an op ran long (a
+	/// builtin's PATH searches or input parts, reads that never wait), so
+	/// the op goes on at its next turn. The engine waker has fired: the
+	/// vproc runs again at once and waits for nothing.
+	Turn,
 }
 
 /// Progress or annotation from a host callout

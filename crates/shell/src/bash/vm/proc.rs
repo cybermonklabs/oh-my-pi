@@ -2894,6 +2894,11 @@ pub struct ScratchIo {
 	/// PATH search of the probe in flight (boxed: the size guard below,
 	/// and few ops search).
 	pub search:    Option<Box<PathSearch>>,
+	/// Candidates of the PATH search the last probe made (0 for any other
+	/// probe), counted by [`probe::finish`](super::probe::finish) as it
+	/// drops [`Self::search`]: what that search costs its builtin's step
+	/// (`command::run_builtin`).
+	pub searched:  u32,
 	/// Bytes read so far by an `Input`/`Read` probe.
 	pub input:     Vec<u8>,
 	/// The pathname-expansion walk of the `Glob` probe in flight.
@@ -2951,6 +2956,7 @@ impl ScratchIo {
 			probes,
 			probing,
 			search,
+			searched,
 			input,
 			walk,
 			zsh,
@@ -2964,6 +2970,7 @@ impl ScratchIo {
 		probes.clear();
 		*probing = None;
 		*search = None;
+		*searched = 0;
 		input.clear();
 		*walk = None;
 		if let Some(z) = zsh {
