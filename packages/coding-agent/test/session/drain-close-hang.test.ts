@@ -15,10 +15,12 @@
  * Every session here is opened on a filename that carries neither an id nor a timestamp, the shape that hides a left
  * path from a lease matcher: a probe written on the default name can pass because the name alone groups the files.
  *
- * WHY THESE CELLS ARE `it.failing`. Both holds are open on every drain shipped so far, including this base, so the
- * cells fail here and `.failing` is the statement of that: the suite stays green while the hold stands, and the day a
- * close takes a deadline the cell turns red with "marked as failing but it passed", which is the signal to drop the
- * marker. Do not delete a cell that turns red that way; take `.failing` off it.
+ * WHY SOME CELLS ARE `it.failing`. A hold that stands fails its cell, and `.failing` is the statement of that: the
+ * suite stays green while the hold stands, and the day the hold ends the cell turns red with "marked as failing but it
+ * passed", which is the signal to drop the marker. Do not delete a cell that turns red that way; take `.failing` off
+ * it. H1 stands on every drain shipped so far. H2 on the map-backed store ends, because a close waits only for its own
+ * sessions' writes and a flush only for the writes queued when it began, so that cell has no marker. The SQL H2 cells
+ * keep theirs until a run against a database shows that they end.
  *
  * `.failing` reads ANY failure as the expected one, so each cell counts its assertions (see {@link expectResolved}):
  * a close or flush that rejects, and a setup that never reaches the verdict, turn the cell red, marked or not. Only a
@@ -162,43 +164,39 @@ describe("a close and a flush against a write that never settles (map-backed sto
 		30_000,
 	);
 
-	it.failing(
-		"H2: a flush and a close end although an unrelated session's write never settles",
-		async () => {
-			expect.assertions(2);
-			expectResolved(
-				await measured(async () => {
-					const backend = new HeldBackend(HELD);
-					const storage = new IndexedSessionStorage(backend);
-					await storage.initialize();
-					const sessions = path.join(dir, "sessions", "-project-");
-					const otherFile = path.join(sessions, "other.jsonl");
-					const mineFile = path.join(sessions, "current.jsonl");
-					await storage.writeText(otherFile, transcript(OTHER_ID, OTHER, dir));
-					await storage.writeText(mineFile, transcript(MINE_ID, MINE, dir));
-					const other = await SessionManager.open(otherFile, undefined, storage, {
-						initialCwd: dir,
-						suppressBreadcrumb: true,
-					});
-					const mine = await SessionManager.open(mineFile, undefined, storage, {
-						initialCwd: dir,
-						suppressBreadcrumb: true,
-					});
-					other.appendMessage(createAssistantMessage(`${OTHER} ${HELD}`));
-					await backend.issued.promise;
-					mine.appendMessage(createAssistantMessage(MINE));
-					const flushing = mine.flush();
-					const flushed = await within(flushing, DEADLINE_MS);
-					const closing = mine.close();
-					const closed = await within(closing, DEADLINE_MS);
-					backend.release();
-					await Promise.allSettled([flushing, closing, other.close()]);
-					return { flushed, closed };
-				}),
-			);
-		},
-		30_000,
-	);
+	it("H2: a flush and a close end although an unrelated session's write never settles", async () => {
+		expect.assertions(2);
+		expectResolved(
+			await measured(async () => {
+				const backend = new HeldBackend(HELD);
+				const storage = new IndexedSessionStorage(backend);
+				await storage.initialize();
+				const sessions = path.join(dir, "sessions", "-project-");
+				const otherFile = path.join(sessions, "other.jsonl");
+				const mineFile = path.join(sessions, "current.jsonl");
+				await storage.writeText(otherFile, transcript(OTHER_ID, OTHER, dir));
+				await storage.writeText(mineFile, transcript(MINE_ID, MINE, dir));
+				const other = await SessionManager.open(otherFile, undefined, storage, {
+					initialCwd: dir,
+					suppressBreadcrumb: true,
+				});
+				const mine = await SessionManager.open(mineFile, undefined, storage, {
+					initialCwd: dir,
+					suppressBreadcrumb: true,
+				});
+				other.appendMessage(createAssistantMessage(`${OTHER} ${HELD}`));
+				await backend.issued.promise;
+				mine.appendMessage(createAssistantMessage(MINE));
+				const flushing = mine.flush();
+				const flushed = await within(flushing, DEADLINE_MS);
+				const closing = mine.close();
+				const closed = await within(closing, DEADLINE_MS);
+				backend.release();
+				await Promise.allSettled([flushing, closing, other.close()]);
+				return { flushed, closed };
+			}),
+		);
+	}, 30_000);
 });
 
 for (const { adapter, url } of ROW_LEASE_BACKENDS) {
