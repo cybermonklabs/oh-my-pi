@@ -1986,7 +1986,7 @@ pub fn whence(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: Func) ->
 				returnval = 1;
 				continue;
 			};
-			if !ops.isset(b'p') && whence_internal(ctx, &pat, printflags, expand, &mut out)? {
+			if false && whence_internal(ctx, &pat, printflags, expand, &mut out)? {
 				informed = true;
 			}
 			// The command table: with `-a` the names go on to the path
