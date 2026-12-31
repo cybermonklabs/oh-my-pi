@@ -358,20 +358,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				["the older build's turn", "the subagent's turn"],
 				["mine", "the subagent's turn"],
 			],
-			[
-				"the store went away before it answered the subagent's own write",
-				async (_db: LeaseDb, link: Link, subagent: SessionManager) => {
-					link.losesNextAnswer = true;
-					subagent.appendMessage(userTurn("stored without an answer"));
-					await settled(subagent.flush());
-					link.away = false;
-				},
-				["stored without an answer", "the subagent's turn"],
-				["mine", "stored without an answer", "the subagent's turn"],
-			],
 		] as const) {
-			// SQLite answers in this process: its store finds its own write there and meets no conflict.
-			if (stored[0] === "stored without an answer" && adapter !== "postgres") continue;
 			it(`moves a subagent's transcript to a sibling at its close under OMP_SESSION_EXCLUSIVE=1 with the store away, when ${cause}, and its session goes on`, async () => {
 				const exits = exclusiveExits();
 				await using db = await openLeaseDb(adapter, url ?? "");
@@ -418,6 +405,59 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				await session.close();
 			}, 30_000);
 		}
+
+		// A write whose answer the store lost leaves no conflict: the store kept a receipt of it and finds its own write
+		// there under the row lock (see SqlSessionStorageBackend.#receipts), so the next write sends only what the file
+		// lacks, no read-back runs, and nothing moves. SQLite answers in this process and loses no answer.
+		if (adapter === "postgres")
+			it("stores each entry of a subagent once under OMP_SESSION_EXCLUSIVE=1 when the store went away before it answered the subagent's own write, and moves nothing", async () => {
+				const exits = exclusiveExits();
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const link = new Link();
+				const storage = await db.open({ lease: STILL, wrap: link.wrap });
+				const file = path.join(db.dir.path(), "sessions", "-project-", `2026-11-17T00-00-00-000Z_${ID}.jsonl`);
+				await storage.writeText(file, transcript(ID, "before"));
+				const session = await SessionManager.open(file, path.dirname(file), storage, { suppressBreadcrumb: true });
+				await session.claimOpenedSession({});
+				const child = path.join(file.slice(0, -".jsonl".length), "Worker.jsonl");
+				await storage.writeText(child, transcript(WORKER, "the subagent's turn"));
+				const subagent = await SessionManager.open(child, undefined, storage, { suppressBreadcrumb: true });
+				await subagent.flush();
+				link.losesNextAnswer = true;
+				subagent.appendMessage(userTurn("stored without an answer"));
+				await settled(subagent.flush());
+				link.away = false;
+				// A read-back would take the store away, as in the rows above: none runs.
+				onNextReadBack(storage, child, "after", () => {
+					link.away = true;
+				});
+				subagent.appendMessage(userTurn("mine"));
+				const flushed = await settled(subagent.flush());
+				subagent.seal();
+				const closed = await settled(subagent.close());
+				link.away = false;
+				session.appendMessage(userTurn("the session goes on"));
+				await session.flush();
+				await storage.drain();
+				expect({
+					flushed,
+					closed,
+					exits: exits(),
+					file: subagent.getSessionFile(),
+					turns: await storedTurns(db, child),
+					id: session.getSessionId(),
+					session: await storedTurns(db, file),
+				}).toEqual({
+					flushed: "stored",
+					closed: "stored",
+					exits: 0,
+					file: child,
+					turns: ["mine", "stored without an answer", "the subagent's turn"],
+					id: ID,
+					session: ["before", "the session goes on"],
+				});
+				await session.close();
+			}, 30_000);
 
 		it("goes on under OMP_SESSION_EXCLUSIVE=1 however often the read fails, and stores each entry once after it", async () => {
 			const exits = exclusiveExits();

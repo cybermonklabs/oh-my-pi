@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
@@ -596,14 +597,23 @@ export interface SessionAcquireOptions extends Pick<SessionClaimOptions, "writer
  * permission refusal (a directory or database the process may not write, a read-only mount) ends only
  * when someone changes the permission, which no write of another session shows: the session starts, and
  * only its own writes try again.
+ *
+ * A read-only SQL server follows one rule on MySQL and PostgreSQL alike. A read-only state that one
+ * connection can keep while the store's other connections write (a read-only transaction: MySQL's 1792,
+ * PostgreSQL's 25006) is a permission refusal: another session's landed write does not show that the
+ * connection can write now, so it sends nothing again. A server that is read-only as a whole (MySQL's
+ * `read_only`, `super_read_only` and `innodb_read_only`: 1290 and 1836) is an outage: the first write that
+ * lands after it ends sends the refused sessions again.
  */
 type StoreRefusal = "outage" | "permission";
 
 /**
  * Error codes of a store that refuses writes, by kind: a file system that is full (`ENOSPC`, `EDQUOT`),
- * or that is read-only or denies the write; Bun's SQL client with a PostgreSQL connection refused,
- * closed or not answered; a SQLite database that is full, or read-only; and a lease check that timed out
- * with ownership unconfirmed ({@link SessionLeaseFenceTimeoutError}).
+ * or that is read-only or denies the write; Bun's SQL client with a PostgreSQL or MySQL connection
+ * refused, closed or not answered; a SQLite database that is full, or read-only; and a lease check that
+ * timed out with ownership unconfirmed ({@link SessionLeaseFenceTimeoutError}). A busy SQLite database
+ * (`SQLITE_BUSY`) is none: another connection holds the write lock, which is contention between writers,
+ * not a store that is down.
  */
 const STORE_REFUSED_CODES: Record<string, StoreRefusal> = {
 	ENOSPC: "outage",
@@ -614,20 +624,47 @@ const STORE_REFUSED_CODES: Record<string, StoreRefusal> = {
 	ERR_POSTGRES_CONNECTION_REFUSED: "outage",
 	ERR_POSTGRES_CONNECTION_CLOSED: "outage",
 	ERR_POSTGRES_CONNECTION_TIMEOUT: "outage",
+	ERR_MYSQL_CONNECTION_REFUSED: "outage",
+	ERR_MYSQL_CONNECTION_CLOSED: "outage",
+	ERR_MYSQL_CONNECTION_TIMEOUT: "outage",
 	SQLITE_FULL: "outage",
 	SQLITE_READONLY: "permission",
 	[SESSION_LEASE_FENCE_TIMEOUT_CODE]: "outage",
 };
 
 /**
+ * MySQL server errors, by number, of a server that refuses every write for now (see {@link refusalOf}), as
+ * PostgreSQL's SQLSTATEs below are, each as MySQL's error reference names it: a server shutting down (1053,
+ * `ER_SERVER_SHUTDOWN`) and a connection the server ended for inactivity past `wait_timeout` (4031,
+ * `ER_CLIENT_INTERACTION_TIMEOUT`, MySQL 8.0.24 and later); too many connections (1040, `ER_CON_COUNT_ERROR`; 1203,
+ * `ER_TOO_MANY_USER_CONNECTIONS`); a read-only server (1290, `ER_OPTION_PREVENTS_STATEMENT`, which `read_only` and
+ * `super_read_only` give for the statements the store sends: every other option that gives it governs statements
+ * the store does not send, as `secure_file_priv` governs `LOAD DATA`; 1836, `ER_READ_ONLY_MODE`, which
+ * `innodb_read_only` gives); and a full disk or tablespace (1021, `ER_DISK_FULL`, MySQL 5.7 and MariaDB; 1114,
+ * `ER_RECORD_FILE_FULL`), as `ENOSPC` is for a file store. Each holds for every connection of the server, so while it
+ * lasts no other session's write lands to start a resend, and the first one that lands after it ends does. Bun's
+ * client gives each as `ERR_MYSQL_SERVER_ERROR` with the number as `errno`. MySQL 5.7 and MariaDB end the
+ * connection without a message at a shutdown and an idle timeout, and the client gives
+ * `ERR_MYSQL_CONNECTION_CLOSED`.
+ */
+const STORE_REFUSED_MYSQL_ERRNOS: ReadonlySet<number> = new Set([1053, 4031, 1040, 1203, 1290, 1836, 1021, 1114]);
+
+/**
+ * MySQL server errors, by number, of a refusal that only a change of a setting ends, which no other session's
+ * landed write shows (a permission refusal, see {@link StoreRefusal}): a read-only transaction (1792,
+ * `ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION`). A connection takes `transaction_read_only` from the server's global
+ * value when it opens and keeps it, so one connection can refuse every write while the others land theirs: a
+ * resend on each landed write would run and be refused again for as long as that connection lives.
+ */
+const STORE_PERMISSION_MYSQL_ERRNOS: ReadonlySet<number> = new Set([1792]);
+
+/**
  * PostgreSQL SQLSTATEs of a server that refuses writes for now (see {@link pgSqlStateRefusal}): a
- * read-only transaction (25006, a pooled backend left read-only), a transaction ended for idleness
- * (25P03), a full disk (53100), too many connections (53300), and a server that ends or refuses
- * connections (57P01-57P03). PgBouncer forwards a server's login error to its clients with the
- * server's SQLSTATE, except 57P03, for which they wait.
+ * transaction ended for idleness (25P03), a full disk (53100), too many connections (53300), and a server
+ * that ends or refuses connections (57P01-57P03). PgBouncer forwards a server's login error to its clients
+ * with the server's SQLSTATE, except 57P03, for which they wait.
  */
 const STORE_REFUSED_SQLSTATES: Record<string, true> = {
-	"25006": true,
 	"25P03": true,
 	"53100": true,
 	"53300": true,
@@ -635,6 +672,17 @@ const STORE_REFUSED_SQLSTATES: Record<string, true> = {
 	"57P02": true,
 	"57P03": true,
 };
+/**
+ * PostgreSQL SQLSTATEs of a permission refusal (see {@link StoreRefusal}): a read-only transaction (25006,
+ * `read_only_sql_transaction`). Every write of the SQL store opens with `BEGIN ... READ WRITE`, which a
+ * read-only default does not override. On a hot standby that opening fails with 0A000 ("cannot set
+ * transaction read-write mode during recovery"), not 25006, and once the standby is promoted the same
+ * connection's next write lands: a failover never reaches the store as 25006. So 25006 comes from a
+ * backend that keeps a read-only state no transaction sets back (`cloudsql_session_read_only = locked`),
+ * which the store closes, but which a pooler can hand to the store again on its next connection while the
+ * pooler's other backends take the other sessions' writes.
+ */
+const STORE_PERMISSION_SQLSTATES: Record<string, true> = { "25006": true };
 /**
  * PgBouncer sends every error of its own as SQLSTATE 08P01 (protocol violation), which PostgreSQL
  * sends for a malformed message. These texts mean it cannot reach the server, has no room for the
@@ -729,10 +777,27 @@ function sqlStoreErrorIn(error: unknown, depth: number): boolean {
 /**
  * Whether `error` is a refusal that ends when the store comes back (a full disk, a store that is down,
  * busy or read-only for now), so a later write that lands on the same store is the time to try again.
- * A permission refusal (`EACCES`, `EPERM`, `EROFS`, `SQLITE_READONLY`) is a refusal but not an outage.
+ * A permission refusal (`EACCES`, `EPERM`, `EROFS`, `SQLITE_READONLY`, a read-only transaction: PostgreSQL's
+ * 25006, MySQL's 1792) is a refusal but not an outage.
  */
 export function isSessionStoreOutage(error: unknown): boolean {
 	return refusalOf(error, 0) === "outage";
+}
+
+/**
+ * The send of a session the store refused that runs now, as the session's own token (see `SessionManager`'s store
+ * queue): a storage that tells a session's refusal from the store's reads it ({@link currentStoreResend}).
+ */
+const storeResendScope = new AsyncLocalStorage<object>();
+
+/** Run `send`, one send of a session the store refused, in that send's scope, `token` its own object. */
+export function runStoreResend<T>(token: object, send: () => Promise<T>): Promise<T> {
+	return storeResendScope.run(token, send);
+}
+
+/** The token of the send of a refused session whose work this is ({@link runStoreResend}), if any. */
+export function currentStoreResend(): object | undefined {
+	return storeResendScope.getStore();
 }
 
 /** The kind of refusal `error` is, `depth` wrappers in; deeper than four is none. */
@@ -747,15 +812,25 @@ function refusalOf(error: unknown, depth: number): StoreRefusal | undefined {
 	const { code } = error as { code?: unknown };
 	if (typeof code !== "string") return refusalOf(error.cause, depth + 1);
 	if (Object.hasOwn(STORE_REFUSED_CODES, code)) return STORE_REFUSED_CODES[code];
-	return code === "ERR_POSTGRES_SERVER_ERROR" && pgSqlStateRefusal(error) ? "outage" : undefined;
+	if (code === "ERR_POSTGRES_SERVER_ERROR") return pgSqlStateRefusal(error);
+	return code === "ERR_MYSQL_SERVER_ERROR" ? mysqlErrnoRefusal(error) : undefined;
 }
 
-/** Whether a PostgreSQL server error, as Bun's client gives it, is a refusal (its SQLSTATE is `errno`). */
-function pgSqlStateRefusal(error: Error): boolean {
+/** The kind of refusal a PostgreSQL server error is, as Bun's client gives it (its SQLSTATE is `errno`), if it is one. */
+function pgSqlStateRefusal(error: Error): StoreRefusal | undefined {
 	const { errno } = error as { errno?: unknown };
-	if (typeof errno !== "string") return false;
-	if (errno === "08P01") return isPgBouncerRefusal(error.message);
-	return Object.hasOwn(STORE_REFUSED_SQLSTATES, errno);
+	if (typeof errno !== "string") return undefined;
+	if (errno === "08P01") return isPgBouncerRefusal(error.message) ? "outage" : undefined;
+	if (Object.hasOwn(STORE_REFUSED_SQLSTATES, errno)) return "outage";
+	return Object.hasOwn(STORE_PERMISSION_SQLSTATES, errno) ? "permission" : undefined;
+}
+
+/** The kind of refusal a MySQL server error is, as Bun's client gives it (its number is `errno`), if it is one. */
+function mysqlErrnoRefusal(error: Error): StoreRefusal | undefined {
+	const { errno } = error as { errno?: unknown };
+	if (typeof errno !== "number") return undefined;
+	if (STORE_REFUSED_MYSQL_ERRNOS.has(errno)) return "outage";
+	return STORE_PERMISSION_MYSQL_ERRNOS.has(errno) ? "permission" : undefined;
 }
 
 /**
@@ -1314,7 +1389,8 @@ export interface SessionStorage {
 	 * path while no write has landed on the store since it (it may be the
 	 * store refusing every write); with `path` omitted, the first to any path.
 	 * Once a later write lands, another session's failed write is never
-	 * reported to `path`'s drain.
+	 * reported to `path`'s drain, nor is that session's write failing again
+	 * (its send after the landed write, refused again): its failure is its own.
 	 */
 	drain(path?: string): Promise<void>;
 	/**

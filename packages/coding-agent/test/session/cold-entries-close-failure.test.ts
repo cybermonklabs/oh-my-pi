@@ -71,7 +71,7 @@ function coolOlderEntries(manager: SessionManager): void {
 }
 
 /**
- * A session on a SQL store with older entries cold, whose close the store refused (read-only), so the
+ * A session on a SQL store with older entries cold, whose close the store refused (its disk full), so the
  * close rejects and the transcript is held for a later send.
  */
 async function heldWithColdEntries(
@@ -87,7 +87,7 @@ async function heldWithColdEntries(
 	coolOlderEntries(manager);
 	await storage.drain();
 	const coldEntries = manager.coldStoreStats().coldEntries;
-	client.refusal = "read-only";
+	client.refusal = "disk-full";
 	manager.appendMessage(assistant("refused answer"));
 	await storage.drain().catch(() => undefined);
 	if (seal) manager.seal(seal);

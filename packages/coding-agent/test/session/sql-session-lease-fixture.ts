@@ -700,11 +700,17 @@ function startupParameters(bytes: Uint8Array): Record<string, string> {
 
 /**
  * A TCP proxy in front of a database, so a store's connection can be frozen
- * (nothing passes either way) or its responses delayed while requests pass,
- * and what PostgreSQL clients send through it recorded.
+ * (nothing passes either way), its responses delayed while requests pass, or
+ * the database taken away and given back ({@link TcpProxy.cut}), and what
+ * PostgreSQL clients send through it recorded.
  */
 export class TcpProxy {
-	readonly #server: TCPSocketListener<ProxyPair>;
+	#server: TCPSocketListener<ProxyPair>;
+	/** The port the proxy listens on, kept through a {@link cut}. */
+	readonly #port: number;
+	/** False from {@link cut} to {@link restore}, and after {@link stop}: nothing listens on {@link #port}. */
+	#listening = true;
+	readonly #upstream: Upstream;
 	readonly #pairs = new Set<ProxyPair>();
 	#frozen = false;
 	#delayMs = 0;
@@ -713,9 +719,16 @@ export class TcpProxy {
 	readonly #upstreamPorts: number[] = [];
 
 	private constructor(upstream: Upstream) {
-		this.#server = Bun.listen<ProxyPair>({
+		this.#upstream = upstream;
+		this.#server = this.#listen(0);
+		this.#port = this.#server.port;
+	}
+
+	#listen(port: number): TCPSocketListener<ProxyPair> {
+		const upstream = this.#upstream;
+		return Bun.listen<ProxyPair>({
 			hostname: "127.0.0.1",
-			port: 0,
+			port,
 			socket: {
 				open: client => {
 					const pair: ProxyPair = {
@@ -803,7 +816,7 @@ export class TcpProxy {
 		const parsed = new URL(url);
 		parsed.searchParams.delete("host");
 		parsed.hostname = "127.0.0.1";
-		parsed.port = String(this.#server.port);
+		parsed.port = String(this.#port);
 		return parsed.toString();
 	}
 
@@ -843,13 +856,38 @@ export class TcpProxy {
 		for (const pair of this.#pairs) this.#releaseDelayed(pair);
 	}
 
+	/**
+	 * Take the database away, as a server that goes down does: every connection through this proxy ends, the bytes a
+	 * frozen one queued never reach the database, and nothing listens on the proxy's port, so a new connection is
+	 * refused, until {@link restore}.
+	 */
+	cut(): void {
+		this.#endPairs();
+		if (this.#listening) this.#server.stop(true);
+		this.#listening = false;
+		this.#frozen = false;
+	}
+
+	/** Listen again on the port {@link cut} closed: connections through the proxy reach the database again. */
+	restore(): void {
+		if (this.#listening) return;
+		this.#server = this.#listen(this.#port);
+		this.#listening = true;
+	}
+
 	stop(): void {
+		this.#endPairs();
+		if (this.#listening) this.#server.stop(true);
+		this.#listening = false;
+	}
+
+	#endPairs(): void {
 		for (const pair of this.#pairs) {
 			clearTimeout(pair.timer);
 			pair.toClient.socket?.end();
 			pair.toUpstream.socket?.end();
 		}
-		this.#server.stop(true);
+		this.#pairs.clear();
 	}
 
 	#fromUpstream(pair: ProxyPair, data: Uint8Array): void {

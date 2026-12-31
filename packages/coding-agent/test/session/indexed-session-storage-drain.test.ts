@@ -4,7 +4,11 @@
  * store since it: the store may be refusing every write (session-manager-close-drain-latch.test.ts holds a
  * session to that). Once a later write lands the store accepts writes, and the failure is reported only to
  * its own path's drain: a subagent's failed append on a store its parent shares does not fail the parent's
- * flush or close. A drain with no path reports the first failure of any path. Also which queued writes a drain of one
+ * flush or close. A path that a landed write showed failing, and whose write fails again in the send of that session
+ * that SessionManager's store queue starts after another session's write landed (`runStoreResend`), fails on its own:
+ * no other path's drain hears it. A write of that path outside that send, alone or in one batch with the send's line,
+ * may be the store refusing every write again, and the other paths' drains hear it. A drain with no path reports the
+ * first failure of any path. Also which queued writes a drain of one
  * path and a session manager's close wait for. Last, what `SessionManager.flushSyncThenConfirm()` promises a host that
  * must know its entries are stored before it goes on.
  */
@@ -18,6 +22,7 @@ import {
 	type SessionStorageIndexEntry,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { runStoreResend } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { nextTurn, until } from "../helpers/refusing-session-stores";
 
@@ -183,6 +188,51 @@ describe("IndexedSessionStorage.drain", () => {
 		await expect(storage.drain(a)).rejects.toThrow(`the store refused a write to ${a}`);
 		await expect(storage.drain(a)).resolves.toBeUndefined();
 	});
+
+	for (const second of [
+		"sent again in the store queue's send",
+		"written outside that send",
+		"sent again in one batch with a line written outside that send",
+	] as const) {
+		it(`a path's write that fails again after another path's write landed (${second}) is reported to ${second === "sent again in the store queue's send" ? "no other path's drain" : "the other path's drain too"}`, async () => {
+			const { backend, storage, a, b } = await storeWithRefusedAppend();
+			await storage.writeTextAtomic(b, "b, later\n");
+			// The refused session is sent again after b's write landed (SessionManager's store queue), and refused again.
+			backend.failing = a;
+			const writer = storage.openWriter(a);
+			if (second === "written outside that send") {
+				writer.appendSync?.("refused again\n");
+			} else {
+				const send = runStoreResend({}, async () => {
+					writer.appendSync?.("refused again\n");
+				});
+				// Queued before the send's batch starts, so it joins that batch.
+				if (second !== "sent again in the store queue's send") writer.appendSync?.("a live line\n");
+				await send;
+			}
+			await writer.flush().catch(() => undefined);
+			backend.failing = undefined;
+			expect(backend.refused).toBe(2);
+
+			if (second !== "sent again in the store queue's send") {
+				await expect(storage.drain(b)).rejects.toThrow(`the store refused a write to ${a}`);
+				return;
+			}
+			await expect(storage.drain(b)).resolves.toBeUndefined();
+			await expect(storage.drain(a)).rejects.toThrow(`the store refused a write to ${a}`);
+
+			// The control: a failure on a path no landed write showed failing may still be the store refusing every
+			// write, so the drain of every other path hears it.
+			const c = "/sessions/c.jsonl";
+			backend.failing = c;
+			// A queued publish, which a drain tracks; let it fail without any drain, which could take its failure.
+			storage.writeTextSync(c, "c\n");
+			await until(() => backend.refused === 3, "c's refused publish");
+			await nextTurn();
+			backend.failing = undefined;
+			await expect(storage.drain(b)).rejects.toThrow(`the store refused a write to ${c}`);
+		});
+	}
 
 	it("kept as before: a drain with no path reports the first failure of any path, once", async () => {
 		const { storage, a, b } = await storeWithRefusedAppend();

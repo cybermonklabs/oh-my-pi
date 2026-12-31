@@ -279,6 +279,7 @@ import {
 	readStoredSlices,
 	relocateArtifactsDirectory,
 	retryRacedRead,
+	runStoreResend,
 	SESSION_DRAFT_NAME,
 	SESSION_HEADER_PREFIX_BYTES,
 	sessionHeaderIdInPrefix,
@@ -10033,7 +10034,9 @@ export class SessionManager {
 	/**
 	 * One send of this session, started after the caller returns; a send already running is joined. A copy that the
 	 * joined send left held is sent once more, for all who joined it: the last writes of the host that waits here can
-	 * have crossed that send, and none can cross the next, which starts after them.
+	 * have crossed that send, and none can cross the next, which starts after them. The send runs in a scope of its
+	 * own ({@link runStoreResend}): a refusal of a write it queues, on paths already failing on their own when the
+	 * write that started it landed, is this session's, not the store's. A write the host queues meanwhile is not in it.
 	 */
 	#sendOnce(): Promise<void> {
 		if (this.#storeSend)
@@ -10041,10 +10044,12 @@ export class SessionManager {
 				this.#heldBasis && this.#keepsStored() ? (this.#storeSend ?? this.#sendOnce()) : undefined,
 			);
 		const send = Promise.resolve()
-			.then(async () => {
-				using _writer = this.#moveWriter.enter();
-				await (this.#heldBasis ? this.#sendHeld() : this.#resendRefusedEntries());
-			})
+			.then(() =>
+				runStoreResend({}, async () => {
+					using _writer = this.#moveWriter.enter();
+					await (this.#heldBasis ? this.#sendHeld() : this.#resendRefusedEntries());
+				}),
+			)
 			.catch(error => {
 				this.#noteDiskFailure(error);
 			})
@@ -10188,8 +10193,9 @@ export class SessionManager {
 	 * writer's and is never replaced: the hold ends with a warning. A stored
 	 * file that cannot be read keeps the hold without a write. A copy appends
 	 * what the file lacks instead, whatever the host changed there
-	 * ({@link #appendHeld}). Never rejects: a refusal is latched and keeps the
-	 * hold.
+	 * ({@link #appendHeld}). Never rejects: a refusal of the store, an outage
+	 * or a permission refusal alike, is latched and keeps the hold; any other
+	 * failure ends it.
 	 */
 	async #sendHeld(): Promise<void> {
 		const sessionFile = this.#sessionFile;
@@ -10241,7 +10247,11 @@ export class SessionManager {
 			this.#heldSent(body);
 		} catch (error) {
 			this.#noteDiskFailure(error);
-			if (!isSessionStoreOutage(error)) this.#dropHeld(sessionFile, toError(error).message);
+			// A refusal of the store keeps the hold: an outage ends when the store comes back, and a permission
+			// refusal (a read-only transaction, 25006 or 1792, that one pooled connection keeps while the others take
+			// writes) ends when the send meets a connection that takes writes. A closed session has no next write of
+			// its own, so the hold stays in the store queue and the next landed write sends it again.
+			if (!isSessionStoreWriteRefusal(error)) this.#dropHeld(sessionFile, toError(error).message);
 		} finally {
 			release?.();
 		}
