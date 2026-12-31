@@ -250,6 +250,23 @@ export function truncateRecallQuery(query: string, latestQuery: string, maxChars
 }
 
 /**
+ * Whether `tail`, the newest messages of a recall query's turns, gives the same query truncated to `maxChars` as all
+ * of the turns do (`truncateRecallQuery(composeRecallQuery(latestQuery, messages, recallContextTurns), latestQuery,
+ * maxChars, maxTokens)`), so older messages need not be read. It does when the query is the latest prompt alone, and
+ * when the query of `tail` is already longer than `maxChars`: truncation keeps the newest context lines that fit, so it
+ * drops the oldest line of `tail`, and every line of an older message with it.
+ */
+export function recallTailDecides(
+	latestQuery: string,
+	tail: HindsightMessage[],
+	recallContextTurns: number,
+	maxChars: number,
+): boolean {
+	if (recallContextTurns <= 1) return true;
+	return maxChars > 0 && composeRecallQuery(latestQuery, tail, recallContextTurns).length > maxChars;
+}
+
+/**
  * Always preserves the latest user message. Drops oldest context lines first
  * and degrades gracefully when even the latest message exceeds the limit.
  */
