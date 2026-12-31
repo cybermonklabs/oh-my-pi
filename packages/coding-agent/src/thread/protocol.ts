@@ -11,6 +11,7 @@ import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 import type { AgentRef } from "../registry/agent-registry";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
+import type { StorageCapabilities, StorageClientEnds } from "../session/storage-thread-protocol";
 import type { FollowUpTurnOptions, SubagentRunRequest } from "../task/executor";
 import type { PersistedReviveSpec } from "../task/persisted-revive";
 import type { ThreadId } from "./identity";
@@ -24,6 +25,14 @@ export interface SubagentWorkerInit {
 	readonly replyPort: MessagePort;
 	/** Backing store of the sync reply counter. */
 	readonly counter: SharedArrayBuffer;
+	/**
+	 * This worker's own link to the session storage thread, when main's store lives there
+	 * (`../session/storage-thread-host`): the worker installs a client of it as its default store at boot, so its
+	 * subagents' storage traffic never passes through main.
+	 */
+	readonly storage?: StorageClientEnds;
+	/** The opened store's optional members and flags, which the worker's client mirrors. */
+	readonly storageCapabilities?: StorageCapabilities;
 }
 
 /** Raw message a worker posts once its link is listening. */
