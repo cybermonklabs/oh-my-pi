@@ -2537,7 +2537,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 					relative: Vec::new(),
 					run: None,
 					entries: Vec::new(),
-					hashed: Some(entry),
+					hashed: { let _ = entry; None },
 				}));
 			} else {
 				// bash `phash_search`: an entry of a relative element, or one
