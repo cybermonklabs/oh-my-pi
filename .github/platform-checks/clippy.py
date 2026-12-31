@@ -459,9 +459,11 @@ def judge(platform, d, crates, head, attempt=None):
                 # The lines are an aid only (every crate reads UNKNOWN here), so a record or metadata
                 # the reader cannot take costs the crate its lines, never the report its files.
                 try:
-                    g["lines"] += list_lines(c, e, d, {}, metadata)
+                    rows = list_lines(c, e, d, {}, metadata)
+                    "".join(rows).encode("utf-8")  # a lone surrogate from a JSON escape fails the write below
+                    g["lines"] += rows
                 except Exception as x:  # noqa: BLE001
-                    g["lines"].append(f"# {c}: its findings could not be read as list lines: {x!r}"[:400])
+                    g["lines"].append(f"# {c}: its findings could not be read as list lines: {x!r}"[:400].encode("utf-8", "replace").decode("utf-8"))
             g["note"] += f"; pc-report/clippy-lines-{platform}.txt gives the run's findings as list lines, against an empty list"
         return g
     if rec.get("metadata_exit") != 0:
@@ -927,20 +929,27 @@ def selftest():
             except Exception as e:  # noqa: BLE001 (a control: any exception is the miss)
                 got = ("raised", repr(e))
             check(f"no list and {what}: UNKNOWN, a comment and no line, nothing raised", got, ("UNKNOWN", [want]))
-        # A whole cargo message whose spans are no list: the reader raises on it. With no list in
-        # the tree, that costs the crate its lines, not the report its files.
+        # A whole cargo message whose spans are no list (the reader raises on it), and one whose
+        # message is a lone surrogate (the lines file's UTF-8 write would raise on it). With no list
+        # in the tree, either costs the crate its lines, not the report its files.
         log = os.path.join(pdir, "clippy-pi-shell.log")
-        with open(log, "w", encoding="utf-8") as f:
-            f.write(whole + cast + '{"reason":"compiler-message","message":{"code":{"code":"x"},"level":"warning","spans":5}}\n')
-        try:
-            g = platform(dict(rec, known="absent"))
-            got = (g["verdict"], [l.split(":")[0] for l in g["lines"]], "could not be read as list lines" in "".join(g["lines"]))
-        except Exception as e:  # noqa: BLE001 (a control: any exception is the miss)
-            got = ("raised", repr(e))
+        for what, bad in (("a log record the reader raises on",
+                           '{"reason":"compiler-message","message":{"code":{"code":"x"},"level":"warning","spans":5}}\n'),
+                          ("a finding whose message is no UTF-8", msg(win, 41, "clippy::x", "bad \ud800"))):
+            with open(log, "w", encoding="utf-8") as f:
+                f.write(whole + cast + bad)
+            try:
+                platform(dict(rec, known="absent"))
+                md, ok = report(os.path.join(d, "builds"), os.path.join(d, "out-bad"),
+                                {"PC_CLIPPY": "pi-shell", "PC_PLATFORMS": "windows", "PC_HEAD": head, "GITHUB_RUN_ATTEMPT": "1"})
+                with open(os.path.join(d, "out-bad", "clippy-lines-windows.txt"), encoding="utf-8") as f:
+                    rows = f.read().splitlines()
+                got = ([l.split(":")[0] for l in rows], "could not be read as list lines" in "".join(rows))
+            except Exception as e:  # noqa: BLE001 (a control: any exception is the miss)
+                got = ("raised", repr(e))
+            check(f"no list and {what}: the report writes its files, the crate's lines lost to a comment", got, (["# pi-shell"], True))
         with open(log, "w", encoding="utf-8") as f:
             f.write(whole + cast)
-        check("no list and a log record the reader raises on: UNKNOWN, the crate's lines lost, nothing raised", got,
-              ("UNKNOWN", ["# pi-shell"], True))
         platform(dict(rec, known="absent"))
         md, ok = report(os.path.join(d, "builds"), os.path.join(d, "out-nolist"),
                         {"PC_CLIPPY": "pi-shell", "PC_PLATFORMS": "windows", "PC_HEAD": head, "GITHUB_RUN_ATTEMPT": "1"})
