@@ -908,6 +908,26 @@ function watchRepairs(): () => unknown[] {
 	return () => warn.mock.calls.filter(([message]) => message === REPAIR_WARNING).map(([, context]) => context);
 }
 
+const BLOB_WRITE_FAILED = "Storing a session blob in the session database failed; the next write naming it tries again";
+
+/** {@link watchRepairs}, and also how many blob writes (of `hash`, when given) have failed so far. */
+function watchBlobWrites(): { repairs: () => unknown[]; failures: (hash?: string) => number } {
+	const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+	return {
+		repairs: () => warn.mock.calls.filter(([message]) => message === REPAIR_WARNING).map(([, context]) => context),
+		failures: hash =>
+			warn.mock.calls.filter(
+				([message, context]) =>
+					message === BLOB_WRITE_FAILED && (hash === undefined || field(context, "hash") === hash),
+			).length,
+	};
+}
+
+/** `value[key]` when `value` is an object that has it. */
+function field(value: unknown, key: string): unknown {
+	return typeof value === "object" && value !== null && key in value ? Reflect.get(value, key) : undefined;
+}
+
 /** Whether an argument of `calls` (a string, an error's message, or a value of an object) holds `text`. */
 function mentions(calls: unknown[][], text: string): boolean {
 	const holds = (value: unknown): boolean => {
@@ -1175,18 +1195,18 @@ describe("the transaction runner's state table", () => {
 		expect(error).toMatchObject({ errno: "42501", message: serverMessage("42501", tried.at(-1)?.number ?? 0) });
 	});
 
-	it("12, for a blob land: on repairless connections alone, each land reserves and closes REPAIRLESS_RETRIES + 1 connections, no more; a store() and the reference after it are two lands, and the reference rejects with an Error whose cause is the last attempt's error; the image stays queued, and lands once the connections are clean", async () => {
+	it("12, for a blob land: on repairless connections alone, a blob's write reserves and closes REPAIRLESS_RETRIES + 1 connections, no more; the reference after a store() waits for the write the store started and makes none of its own, and rejects with an Error whose cause is the last attempt's error; the image stays queued, and lands once the connections are clean", async () => {
 		const repairs = watchRepairs();
 		const { fake, storage, from } = await openOnFake();
 		const attempts = REPAIRLESS_RETRIES + 1;
 		// From now on every opening is refused, as on connections left with `cloudsql_session_read_only = locked`.
 		fake.server.refuse.push({ match: /^BEGIN /, sqlstate: "25006" });
-		// The land `store()` starts, then the land the reference waits for.
+		// The land `store()` starts and the land the reference waits for share one write of the image.
 		storage.blobTier.store(IMAGE_HASH, IMAGE, "image/png");
 		const error = await rejection(storage.blobTier.reference(FILE, [IMAGE_HASH]));
 		const tried = fake.connections.slice(from);
 		const closes = tried.reduce((sum, connection) => sum + connection.closes, 0);
-		expect({ reserved: tried.length, closes }).toEqual({ reserved: 2 * attempts, closes: 2 * attempts });
+		expect({ reserved: tried.length, closes }).toEqual({ reserved: attempts, closes: attempts });
 		expect(tried.map(ends)).toEqual(tried.map(() => ({ releases: 0, closes: 1 })));
 		expect(tried.map(sqls)).toEqual(tried.map(() => [WRITE_OPENING]));
 		expect(repairs()).toEqual(
@@ -1194,7 +1214,7 @@ describe("the transaction runner's state table", () => {
 				operation: "blob.insert",
 				sqlstate: "25006",
 				message: serverMessage("25006", connection.number),
-				attempt: (index % attempts) + 1,
+				attempt: index + 1,
 			})),
 		);
 		expect(error).toBeInstanceOf(Error);
@@ -1205,24 +1225,27 @@ describe("the transaction runner's state table", () => {
 		// Clean connections again: a drain lands the image, so it was still queued.
 		fake.server.refuse.length = 0;
 		await storage.drain();
-		expect(fake.connections.slice(from + 2 * attempts).map(ends)).toEqual([{ releases: 1, closes: 0 }]);
+		expect(fake.connections.slice(from + attempts).map(ends)).toEqual([{ releases: 1, closes: 0 }]);
 		expect([...fake.server.blobs.keys()]).toEqual([IMAGE_HASH]);
-		expect(repairs()).toHaveLength(2 * attempts);
+		expect(repairs()).toHaveLength(attempts);
 	});
 
-	it("12, for a write naming two new images: each land stops at its first blob write whose repairs are spent, so the append meets three lands and closes at most 3 × (REPAIRLESS_RETRIES + 1) connections, a drain one land more; both images stay queued, and land once the connections are clean", async () => {
-		const repairs = watchRepairs();
+	it("12, for a write naming two new images: each land stops starting writes at its first blob write whose repairs are spent, so the append meets three blob writes and closes at most 3 × (REPAIRLESS_RETRIES + 1) connections, a drain one land more; both images stay queued, and land once the connections are clean", async () => {
+		const { repairs, failures } = watchBlobWrites();
 		const { fake, storage, from } = await openOnFake();
 		const attempts = REPAIRLESS_RETRIES + 1;
 		const tried = () => fake.connections.slice(from);
 		const closes = () => tried().reduce((sum, connection) => sum + connection.closes, 0);
 		fake.server.refuse.push({ match: /^BEGIN /, sqlstate: "25006" });
-		// Each store() starts a land, and the append a third; every pass tries the image first, since it was queued first.
+		// Each store() starts a write of its image, one after the other.
 		storage.blobTier.store(IMAGE_HASH, IMAGE, "image/png");
 		storage.blobTier.store(ICON_HASH, ICON, "image/png");
+		// Both have failed before the append, so its land joins no write in flight.
+		await until(() => failures() === 2, 5_000, { what: "both stored images' writes failed" });
+		expect(closes()).toBe(2 * attempts);
 		const writer = storage.openWriter(FILE);
-		// The line names the icon first, which no pass tries: the append rejects for a named blob, with the image's
-		// last error as its cause.
+		// The line names the icon first, so the append's land tries the icon and not the image: the append rejects for
+		// the icon, with the icon's last error as its cause.
 		const line = `{"type":"message","images":["blob:sha256:${ICON_HASH}","blob:sha256:${IMAGE_HASH}"]}\n`;
 		const error = await rejection(writer.append(line));
 		expect({ reserved: tried().length, closes: closes() }).toEqual({ reserved: 3 * attempts, closes: 3 * attempts });
@@ -1236,6 +1259,7 @@ describe("the transaction runner's state table", () => {
 			})),
 		);
 		expect(error).toBeInstanceOf(Error);
+		expect((error as Error).message).toContain(ICON_HASH);
 		expect((error as Error).cause).toMatchObject({
 			errno: "25006",
 			message: serverMessage("25006", tried().at(-1)?.number ?? 0),
@@ -1260,8 +1284,8 @@ describe("the transaction runner's state table", () => {
 		expect(repairs()).toHaveLength(4 * attempts);
 	});
 
-	it("12, for a session open that writes two images back: the open meets three lands (one per image it queues, and its reference's), so it closes 3 × (REPAIRLESS_RETRIES + 1) connections, each with a warning, and still opens with this machine's images", async () => {
-		const repairs = watchRepairs();
+	it("12, for a session open that writes two images back: the open meets at most three blob writes (one per image it queues, and its reference's own when the image's write has already ended), so it closes at most 3 × (REPAIRLESS_RETRIES + 1) connections, each with a warning, and still opens with this machine's images", async () => {
+		const { repairs, failures } = watchBlobWrites();
 		const { fake, storage, from } = await openOnFake();
 		const attempts = REPAIRLESS_RETRIES + 1;
 		using dir = TempDir.createSync("@sql-session-open-blobs-");
@@ -1289,19 +1313,27 @@ describe("the transaction runner's state table", () => {
 		// The read of the blobs' sizes answers; from the first land on, every write's opening is refused.
 		fake.server.refuse.push({ match: /^BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE\b/, sqlstate: "25006" });
 		await resolveBlobRefsInEntries([entry], blobs, FILE);
+		// The icon's write, which its store() started behind the image's, the open does not wait for.
+		await until(() => failures(ICON_HASH) === 1, 5_000, { what: "the icon's write failed" });
 		const [sizes, ...lands] = fake.connections.slice(from);
 		expect(sqls(sizes)).toEqual([READ_OPENING, expect.stringMatching(SELECT_SIZES), "COMMIT"]);
 		expect(ends(sizes)).toEqual({ releases: 1, closes: 0 });
+		// The reference waits for the image's write when it is still in flight, and writes the image itself when it ended.
+		const imageWrites = failures(IMAGE_HASH);
+		expect([1, 2]).toContain(imageWrites);
 		const closes = lands.reduce((sum, connection) => sum + connection.closes, 0);
-		expect({ reserved: lands.length, closes }).toEqual({ reserved: 3 * attempts, closes: 3 * attempts });
+		expect({ reserved: lands.length, closes }).toEqual({
+			reserved: (imageWrites + 1) * attempts,
+			closes: (imageWrites + 1) * attempts,
+		});
+		expect(lands.length).toBeLessThanOrEqual(3 * attempts);
 		expect(lands.map(ends)).toEqual(lands.map(() => ({ releases: 0, closes: 1 })));
+		// The reference's write of the image and the icon's can share the wire, so their attempts interleave.
 		expect(repairs()).toEqual(
-			lands.map((connection, index) => ({
-				operation: "blob.insert",
-				sqlstate: "25006",
-				message: serverMessage("25006", connection.number),
-				attempt: (index % attempts) + 1,
-			})),
+			lands.map(() => expect.objectContaining({ operation: "blob.insert", sqlstate: "25006" })),
+		);
+		expect(new Set(repairs().map(repair => field(repair, "message")))).toEqual(
+			new Set(lands.map(connection => serverMessage("25006", connection.number))),
 		);
 		// The open did not throw, and resolved both references from this machine's bytes.
 		expect(images.map(image => Buffer.from(image.data, "base64"))).toEqual([IMAGE, ICON]);
