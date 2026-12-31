@@ -1666,7 +1666,7 @@ fn whence_internal(
 	let mut any = false;
 	let disabled = words(ctx, MiscKey::ZshDisabledAliases)?;
 	for a in aliases(ctx, false)? {
-		if pat.matches(&a.name) && !disabled.contains(&a.name) {
+		if pat.matches(&a.name) {
 			print_alias(ctx, &a, printflags, out)?;
 			any = true;
 		}
