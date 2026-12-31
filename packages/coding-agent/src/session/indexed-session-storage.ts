@@ -28,7 +28,7 @@ import {
 	withinReadBackDeadline,
 } from "./session-storage";
 import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
-import { eexist, enoent, SessionIndexScopeError } from "./session-storage-errors";
+import { eexist, enoent, markFailedWrite, SessionIndexScopeError } from "./session-storage-errors";
 import {
 	overlayTitleSlotContent,
 	overlayTitleSlotPrefix,
@@ -2565,6 +2565,8 @@ export class IndexedSessionStorage implements SessionStorage {
 		const fail = (err: unknown): void => {
 			if (this.#gathering.get(path) === lines) this.#gathering.delete(path);
 			const error = toError(err);
+			// Before the lines' writers hear: their notice names the write's path (see the drain's mark below).
+			markFailedWrite(error, [path]);
 			for (const queued of lines) queued.settled.reject(error);
 		};
 		this.#enqueuePath(
@@ -2784,6 +2786,8 @@ export class IndexedSessionStorage implements SessionStorage {
 			if (options.trackDrain && !(error instanceof SessionLeaseLostError)) {
 				for (const path of unique) if (!this.#drainErrors.has(path)) this.#drainErrors.set(path, error);
 				this.#unconfirmedFailure ??= { error, reportedTo: new Set() };
+				// A drain may be the only report of this failure, and names no path: the error names the write's own.
+				markFailedWrite(error, unique);
 			}
 			throw error;
 		});
