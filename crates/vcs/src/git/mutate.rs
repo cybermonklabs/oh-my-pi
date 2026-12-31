@@ -985,6 +985,18 @@ impl GitRepo {
 				"destination already exists and is not empty",
 			));
 		}
+		// The spellings git is given for the tree, its `.git` and the
+		// registration's directory, read before anything is made, so a
+		// worktree git could not open leaves the filesystem as it was.
+		let common = &self.info().common_dir;
+		super::git_path("git worktree add", path)?;
+		super::git_path("git worktree add", &path.join(".git"))?;
+		super::git_path(
+			"git worktree add",
+			&common
+				.join("worktrees")
+				.join(worktree_admin_name(common, path)),
+		)?;
 		if options.keep_changes {
 			if !self.has_worktree() {
 				return Err(Error::backend(
@@ -2430,8 +2442,8 @@ fn precompose_unicode_enabled(repo: &gix::Repository) -> bool {
 		.unwrap_or(false)
 }
 
-fn precomposed(path: &str) -> std::borrow::Cow<'_, str> {
-	gix_utils::str::precompose(std::borrow::Cow::Borrowed(path))
+fn precomposed(path: &str) -> Cow<'_, str> {
+	gix_utils::str::precompose(Cow::Borrowed(path))
 }
 
 #[cfg(unix)]
@@ -3114,13 +3126,41 @@ fn behind_link(root: &Path, relative: &Path) -> std::io::Result<bool> {
 	Ok(false)
 }
 
-fn git_metadata_path(path: &Path) -> Cow<'_, str> {
-	let display = path.to_string_lossy();
-	if cfg!(windows) {
-		Cow::Owned(display.replace('\\', "/"))
-	} else {
-		display
+/// The text a worktree's `.git` pointer and its registration's `gitdir` give
+/// git for `path`: [`super::git_path`]'s spelling. A verbatim path is written
+/// in the plain spelling that names the same directory, and one with none is
+/// refused, never written as a pointer git cannot follow.
+fn git_metadata_path(path: &Path) -> Result<String> {
+	Ok(super::git_path("git worktree add", path)?
+		.to_string_lossy()
+		.into_owned())
+}
+
+/// What the tree's `.git` gives git for the registration `admin`
+/// ([`git_metadata_path`]), refused where git cannot open the registration
+/// by its name. On Windows a name that Win32 or Git for Windows reads as a
+/// device or as another name (`COM1`, the next free name after `COM`) is
+/// refused in a plain spelling too: [`super::git_path`] reads names only in
+/// a verbatim path, and the registration's rename
+/// (`omp_iso::worktree_registration::rename_no_replace`) takes the name
+/// through the verbatim spelling of its parent, which sends no name to a
+/// device, so it would make that directory and `.git` would name a device.
+fn registration_pointer(admin: &Path) -> Result<String> {
+	#[cfg(windows)]
+	if admin
+		.file_name()
+		.is_none_or(|name| super::win32_rewrites_name(name, true))
+	{
+		return Err(Error::backend(
+			"git worktree add",
+			format!(
+				"{} names a worktree registration git cannot open: Win32 or Git for Windows reads its \
+				 name as a device or as another name",
+				admin.display()
+			),
+		));
 	}
+	git_metadata_path(admin)
 }
 
 /// `err` followed by its causes: gix's checkout errors name the operation but
@@ -3242,6 +3282,13 @@ struct PendingWorktree {
 	/// Whether [`Self::begin`] ran without the registration lock, where the
 	/// filesystem answered `ENOLCK` ([`lock_registrations`]).
 	unlocked: bool,
+	/// What the registration's `gitdir` gives git for the tree's `.git`: its
+	/// spelling, read before anything was made.
+	gitdir:   String,
+	/// What the tree's `.git` gives git for `admin`: its spelling, read before
+	/// the registration took its name in `worktrees/`
+	/// ([`publish_registration`]); empty until then.
+	pointer:  String,
 	/// What `locked` holds while the add runs.
 	locked:   String,
 	/// What the registration's `HEAD` holds, without its final newline.
@@ -3283,6 +3330,9 @@ impl PendingWorktree {
 	/// and its `locked`. Where the filesystem has no locks at all
 	/// ([`lock_registrations`]), the add runs without the lock, as git's.
 	fn begin(path: &Path, common: &Path, head: &str, lock: Option<&str>) -> Result<Self> {
+		// The spelling git is given for the tree's `.git`, read before anything
+		// is made, so a tree git could not open leaves nothing registered.
+		let gitdir = git_metadata_path(&path.join(".git"))?;
 		let registration = lock_registrations(common)?;
 		sweep_staged_registrations(common);
 		let admin = common.join(staged_registration_name());
@@ -3294,6 +3344,8 @@ impl PendingWorktree {
 			common: common.to_path_buf(),
 			unlocked: registration.is_none(),
 			guard: registration,
+			gitdir,
+			pointer: String::new(),
 			locked,
 			head: head.to_owned(),
 			marker: None,
@@ -3322,20 +3374,20 @@ impl PendingWorktree {
 		#[cfg(not(unix))]
 		fs::write(pending.admin.join(ADD_IN_PROGRESS), pending.record(None))?;
 		match publish_registration(common, path, &pending.admin) {
-			Ok(admin) => pending.admin = admin,
+			Ok(published) => (pending.admin, pending.pointer) = published,
 			// No rename here replaces nothing: made in place, as git makes it.
-			Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+			Err(Error::Io(err)) if err.kind() == io::ErrorKind::Unsupported => {
 				if let Some(marker) = pending.marker.take() {
 					release(marker);
 				}
 				fs::remove_dir_all(&pending.admin)?;
-				pending.admin = make_registration_in_place(common, path)?;
+				(pending.admin, pending.pointer) = make_registration_in_place(common, path)?;
 				// `locked` and the marker first, as before the rename.
 				fs::write(pending.admin.join("locked"), &pending.locked)?;
 				pending.marker = lock_marker(&pending.admin, &pending.record(None))?;
 				pending.write_registration()?;
 			},
-			Err(err) => return Err(err.into()),
+			Err(err) => return Err(err),
 		}
 		if pending.marker.is_none() {
 			pending.marker = lock_marker(&pending.admin, &pending.record(None))?;
@@ -3368,13 +3420,11 @@ impl PendingWorktree {
 	}
 
 	/// Writes the registration's files into [`Self::admin`]: `locked` first,
-	/// as git's own add writes it, then `gitdir`, `commondir` and `HEAD`.
+	/// as git's own add writes it, then `gitdir` (in the spelling
+	/// [`Self::begin`] read), `commondir` and `HEAD`.
 	fn write_registration(&self) -> Result<()> {
 		fs::write(self.admin.join("locked"), &self.locked)?;
-		fs::write(
-			self.admin.join("gitdir"),
-			format!("{}\n", git_metadata_path(&self.path.join(".git"))),
-		)?;
+		fs::write(self.admin.join("gitdir"), format!("{}\n", self.gitdir))?;
 		fs::write(self.admin.join("commondir"), "../..\n")?;
 		fs::write(self.admin.join("HEAD"), format!("{}\n", self.head))?;
 		Ok(())
@@ -3409,7 +3459,7 @@ impl PendingWorktree {
 	/// Writes the tree's `.git`, which names the registration.
 	fn link(&self) -> Result<()> {
 		fs::create_dir_all(&self.path)?;
-		fs::write(self.path.join(".git"), format!("gitdir: {}\n", git_metadata_path(&self.admin)))?;
+		fs::write(self.path.join(".git"), format!("gitdir: {}\n", self.pointer))?;
 		Ok(())
 	}
 
@@ -3972,26 +4022,31 @@ fn staging_has_ended(_pid: u32, meta: &fs::Metadata) -> bool {
 
 /// Moves the registration written whole at `staged` into `worktrees/` of
 /// `common`, under a free name for the tree `path`, and returns where it
-/// went. The rename replaces nothing
-/// (`omp_iso::worktree_registration::rename_no_replace`): a name another
-/// registrar took since it was chosen fails it with `AlreadyExists`, and the
-/// next name is tried. A stock `git worktree prune` that leaves
-/// `worktrees/` empty removes the directory (git's
-/// `delete_worktrees_dir_if_empty`), so it is made again. Fails with
-/// `Unsupported`, having moved nothing, where no rename replaces nothing.
-fn publish_registration(common: &Path, path: &Path, staged: &Path) -> io::Result<PathBuf> {
+/// went and what the tree's `.git` gives git for it. The rename replaces
+/// nothing (`omp_iso::worktree_registration::rename_no_replace`): a name
+/// another registrar took since it was chosen fails it with
+/// `AlreadyExists`, and the next name is tried. Each name is read for a
+/// spelling git opens ([`registration_pointer`]) before it is taken, on
+/// every try: the next free name can be a device (`COM1` after `COM`), and
+/// a name git cannot open fails the move with nothing moved. A stock
+/// `git worktree prune` that leaves `worktrees/` empty removes the
+/// directory (git's `delete_worktrees_dir_if_empty`), so it is made again.
+/// Fails with `Unsupported`, having moved nothing, where no rename replaces
+/// nothing.
+fn publish_registration(common: &Path, path: &Path, staged: &Path) -> Result<(PathBuf, String)> {
 	let root = common.join("worktrees");
 	let mut remade = 0;
 	loop {
 		make_worktrees_dir(&root)?;
 		let admin = root.join(worktree_admin_name(common, path));
+		let pointer = registration_pointer(&admin)?;
 		match omp_iso::worktree_registration::rename_no_replace(staged, &admin) {
-			Ok(()) => return Ok(admin),
+			Ok(()) => return Ok((admin, pointer)),
 			Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {},
 			Err(err) if err.kind() == io::ErrorKind::NotFound && staged.is_dir() && remade < 8 => {
 				remade += 1;
 			},
-			Err(err) => return Err(err),
+			Err(err) => return Err(err.into()),
 		}
 	}
 }
@@ -4017,23 +4072,26 @@ fn make_worktrees_dir(root: &Path) -> io::Result<()> {
 
 /// Makes a registration directory for the tree `path` in `worktrees/` of
 /// `common` with `mkdir`, which takes no name another registrar holds, and
-/// returns it: the fallback of [`PendingWorktree::begin`] where no rename
-/// replaces nothing (a filesystem that refuses the flag, as NFS and CIFS
-/// do, or a system with no such rename). The limit, there only: a stock
-/// `git worktree prune` between this `mkdir` and the `locked` written next
-/// removes the registration, as it can during git's own add, and the add
-/// then fails with `NotFound`.
-fn make_registration_in_place(common: &Path, path: &Path) -> io::Result<PathBuf> {
+/// returns it and what the tree's `.git` gives git for it, each name read
+/// before it is taken as in [`publish_registration`]: the fallback of
+/// [`PendingWorktree::begin`] where no rename replaces nothing (a
+/// filesystem that refuses the flag, as NFS and CIFS do, or a system with
+/// no such rename). The limit, there only: a stock `git worktree prune`
+/// between this `mkdir` and the `locked` written next removes the
+/// registration, as it can during git's own add, and the add then fails
+/// with `NotFound`.
+fn make_registration_in_place(common: &Path, path: &Path) -> Result<(PathBuf, String)> {
 	let root = common.join("worktrees");
 	let mut remade = 0;
 	loop {
 		make_worktrees_dir(&root)?;
 		let admin = root.join(worktree_admin_name(common, path));
+		let pointer = registration_pointer(&admin)?;
 		match fs::create_dir(&admin) {
-			Ok(()) => return Ok(admin),
+			Ok(()) => return Ok((admin, pointer)),
 			Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {},
 			Err(err) if err.kind() == io::ErrorKind::NotFound && remade < 8 => remade += 1,
-			Err(err) => return Err(err),
+			Err(err) => return Err(err.into()),
 		}
 	}
 }
@@ -8501,17 +8559,107 @@ die "slow git: no git on $ENV{OMP_VCS_SLOW_GIT_PATH}\n";
 		let admin = registered_admin(&linked.join(".git")).unwrap().unwrap();
 		assert_eq!(
 			fs::read_to_string(linked.join(".git")).unwrap(),
-			format!("gitdir: {}\n", git_metadata_path(&admin))
+			format!("gitdir: {}\n", git_metadata_path(&admin).unwrap())
 		);
 		assert_eq!(
 			fs::read_to_string(admin.join("gitdir")).unwrap(),
-			format!("{}\n", git_metadata_path(&linked.join(".git")))
+			format!("{}\n", git_metadata_path(&linked.join(".git")).unwrap())
 		);
 
 		let listed = git(temp.path(), &["worktree", "list", "--porcelain"]);
-		let expected = format!("worktree {}", git_metadata_path(&linked));
+		let expected = format!("worktree {}", git_metadata_path(&linked).unwrap());
 		assert!(listed.lines().any(|line| line == expected), "{listed}");
 		git(temp.path(), &["worktree", "repair", linked.to_str().unwrap()]);
+	}
+
+	/// The registration name is taken when the registration is made, so a
+	/// name another add took after `worktree_add`'s check moves this one on to
+	/// `<name>1`. For `COM` that is the device COM1, which the plain spelling
+	/// of a verbatim common directory cannot name. The registration must be
+	/// refused before it is made, with no `.git` pointer written for git to
+	/// follow, not written in the verbatim spelling git cannot open. The
+	/// control: the free name `COM` is registered and git opens the tree.
+	#[cfg(windows)]
+	#[test]
+	fn a_registration_whose_next_free_name_git_cannot_open_is_refused() {
+		let (temp, _repo) = fixture();
+		let common = fs::canonicalize(temp.path().join(".git")).unwrap();
+		assert!(
+			common.to_string_lossy().starts_with(r"\\?\"),
+			"the common directory must be spelled verbatim: {}",
+			common.display()
+		);
+		let head = git(temp.path(), &["rev-parse", "HEAD"]);
+		let trees = tempfile::tempdir().unwrap();
+		let first = trees.path().join("one").join("COM");
+		let control =
+			PendingWorktree::begin(&first, &common, &head, None).expect("control: the free name COM");
+		assert!(control.admin.ends_with("COM"), "control: registered as {}", control.admin.display());
+		control.link().expect("control: the tree's pointer");
+
+		let second = trees.path().join("two").join("COM");
+		let registered = PendingWorktree::begin(&second, &common, &head, None).and_then(|pending| {
+			pending.link()?;
+			Ok(fs::read_to_string(second.join(".git"))?)
+		});
+		let device = common.join("worktrees").join("COM1");
+		assert!(
+			registered.is_err() && !second.join(".git").exists() && !device.exists(),
+			"a registration named for the device COM1: {registered:?}; registered: {}",
+			device.exists()
+		);
+		assert_eq!(
+			git(&first, &["rev-parse", "HEAD"]),
+			head,
+			"control: git opens the tree registered as COM"
+		);
+	}
+
+	/// As above, with the common directory in its plain spelling, as
+	/// discovery answers it for an ordinary checkout. `git_path` reads device
+	/// names only in a verbatim path, and the registration's rename takes the
+	/// name through the verbatim spelling of `worktrees/`, where `COM1` is an
+	/// ordinary directory that the plain `.git` pointer could not reach. The
+	/// registration must be refused before it is made. The directory is
+	/// looked for in the verbatim spelling, since the plain one names the
+	/// device. The control: the free name `COM` is registered and git opens
+	/// the tree.
+	#[cfg(windows)]
+	#[test]
+	fn a_next_free_name_git_cannot_open_is_refused_under_a_plain_common_dir() {
+		let (temp, _repo) = fixture();
+		let common = temp.path().join(".git");
+		assert!(
+			!common.to_string_lossy().starts_with(r"\\"),
+			"the common directory must be spelled plain: {}",
+			common.display()
+		);
+		let head = git(temp.path(), &["rev-parse", "HEAD"]);
+		let trees = tempfile::tempdir().unwrap();
+		let first = trees.path().join("one").join("COM");
+		let control =
+			PendingWorktree::begin(&first, &common, &head, None).expect("control: the free name COM");
+		assert!(control.admin.ends_with("COM"), "control: registered as {}", control.admin.display());
+		control.link().expect("control: the tree's pointer");
+
+		let second = trees.path().join("two").join("COM");
+		let registered = PendingWorktree::begin(&second, &common, &head, None).and_then(|pending| {
+			pending.link()?;
+			Ok(fs::read_to_string(second.join(".git"))?)
+		});
+		let device = fs::canonicalize(common.join("worktrees"))
+			.unwrap()
+			.join("COM1");
+		assert!(
+			registered.is_err() && !second.join(".git").exists() && !device.exists(),
+			"a registration named for the device COM1: {registered:?}; registered: {}",
+			device.exists()
+		);
+		assert_eq!(
+			git(&first, &["rev-parse", "HEAD"]),
+			head,
+			"control: git opens the tree registered as COM"
+		);
 	}
 
 	/// `worktree_prune` drops only an entry whose checkout is known to be
@@ -9147,7 +9295,7 @@ die "slow git: no git on $ENV{OMP_VCS_SLOW_GIT_PATH}\n";
 			.unwrap();
 		assert!(
 			git(temp.path(), &["worktree", "list", "--porcelain"])
-				.contains(git_metadata_path(&linked).as_ref())
+				.contains(&git_metadata_path(&linked).unwrap())
 		);
 		assert!(repo.worktree_remove(&linked, true).unwrap());
 
@@ -9169,7 +9317,7 @@ die "slow git: no git on $ENV{OMP_VCS_SLOW_GIT_PATH}\n";
 		assert_eq!(git(temp.path(), &["rev-parse", "HEAD"]), source_head);
 		assert!(
 			!git(temp.path(), &["worktree", "list", "--porcelain"])
-				.contains(git_metadata_path(&linked).as_ref())
+				.contains(&git_metadata_path(&linked).unwrap())
 		);
 		assert!(repo.worktree_prune().is_ok());
 		let _ = fs::remove_dir_all(linked);
