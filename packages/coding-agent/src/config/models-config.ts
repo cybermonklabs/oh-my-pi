@@ -379,11 +379,13 @@ function validationError(check: () => void): string | undefined {
  * Drop each entry of a parsed models config that fails validation, in place,
  * and return one message per dropped entry. An entry is the smallest part an
  * error belongs to: one declared model, one model override, a provider's
- * declared models together when it gives them no address or key, and the
- * provider itself only when its own fields are invalid. A provider whose own
- * fields are valid keeps its `baseUrl`, key and headers, scoped as the entries
- * that remain scope them, and no other provider is touched, so an error never
- * moves a provider off the address its valid fields set.
+ * declared models together when it gives them a provider address but no key,
+ * and the provider itself when its own fields are invalid or it declares
+ * models with no provider address (its key and headers were for them). A
+ * provider whose own fields are valid keeps its `baseUrl`, key and headers,
+ * scoped as the entries that remain scope them, and no other provider is
+ * touched, so an error never moves a provider off the address its valid
+ * fields set.
  */
 export function dropInvalidModelsConfigEntries(config: ModelsConfig): string[] {
 	const dropped: string[] = [];
@@ -402,6 +404,13 @@ export function dropInvalidModelsConfigEntries(config: ModelsConfig): string[] {
 			const routeError = validationError(() =>
 				validateDeclaredModelsRoute(providerName, providerValidationConfig(providerConfig), "models-config"),
 			);
+			if (routeError && !providerConfig.baseUrl) {
+				// The entry's key and headers were for its declared models' addresses: kept
+				// without them, they would go to the provider's own address.
+				dropped.push(`${routeError} The provider entry was skipped.`);
+				delete providers[providerName];
+				continue;
+			}
 			if (routeError) {
 				dropped.push(`${routeError} Its declared models were skipped.`);
 				providerConfig.models = [];

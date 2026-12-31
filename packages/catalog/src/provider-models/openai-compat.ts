@@ -33,6 +33,7 @@ import {
 } from "../discovery/openai-compatible";
 import { Effort, STANDARD_EFFORTS, type StandardEffort } from "../effort";
 import { FIREWORKS_FAST_SUFFIX, toFireworksPublicModelId } from "../fireworks-model-id";
+import { bedrockMantleGatewayBaseUrl } from "../hosts";
 import { getBundledModelReferenceIndex } from "../identity/bundled";
 import { bareModelId } from "../identity/id";
 import { SNAPSHOT_SUFFIX_PATTERN } from "../identity/metrics";
@@ -3461,12 +3462,17 @@ const BEDROCK_MANTLE_MODEL_BY_ID = new Map(
  * model's Bedrock Runtime row; wire policy (thinking, caching) re-derives for
  * the Mantle route. Ids Bedrock Runtime does not list stay unpriced, not free.
  */
-function mapBedrockMantleModel(entry: OpenAICompatibleModelRecord, defaults: ModelSpec<Api>): ModelSpec<Api> | null {
+function mapBedrockMantleModel(
+	entry: OpenAICompatibleModelRecord,
+	defaults: ModelSpec<Api>,
+	gatewayBaseUrl: string | undefined,
+): ModelSpec<Api> | null {
 	// The roster also lists models the account cannot invoke (`status: "unavailable"`).
 	if (entry.status !== undefined && entry.status !== "available") return null;
 	const api = routedApi("bedrock-mantle", defaults.id, BEDROCK_MANTLE_APIS);
 	if (!api) return null;
-	const routed: ModelSpec<Api> = { ...defaults, api, baseUrl: BEDROCK_MANTLE_BASE_URLS[api] };
+	// A gateway serves every model it lists at its own address, whatever the wire.
+	const routed: ModelSpec<Api> = { ...defaults, api, baseUrl: gatewayBaseUrl ?? BEDROCK_MANTLE_BASE_URLS[api] };
 	const seed = BEDROCK_MANTLE_MODEL_BY_ID.get(defaults.id);
 	if (seed) return mapWithBundledReference(entry, routed, seed);
 	const runtime = bedrockRuntimeReference(defaults.id);
@@ -3487,6 +3493,7 @@ export function bedrockMantleModelManagerOptions(config: ModelManagerConfig = {}
 		/\/openai\/v1\/?$/,
 		"/v1",
 	);
+	const gatewayBaseUrl = bedrockMantleGatewayBaseUrl(config.baseUrl);
 	return {
 		providerId: "bedrock-mantle",
 		staticModels: seedModels<"openai-responses">("bedrock-mantle"),
@@ -3499,7 +3506,7 @@ export function bedrockMantleModelManagerOptions(config: ModelManagerConfig = {}
 					provider: "bedrock-mantle",
 					baseUrl: discoveryBaseUrl,
 					fetch: config.fetch,
-					mapModel: mapBedrockMantleModel,
+					mapModel: (entry, defaults) => mapBedrockMantleModel(entry, defaults, gatewayBaseUrl),
 				}),
 		}),
 	};
