@@ -2,6 +2,7 @@
  * CPU profiling and aggregate memory statistics for debug reports.
  */
 
+import { tryStartCpuSampling } from "@oh-my-pi/pi-utils/cpu-sampling";
 import { type HeapStats, heapStats } from "bun:jsc";
 
 export interface CpuProfile {
@@ -124,24 +125,17 @@ export async function startCpuProfile(): Promise<ProfilerSession> {
 		v8.setFlagsFromString("--allow-natives-syntax");
 	} catch {}
 
-	const { Session } = await import("node:inspector/promises");
-	const session = new Session();
-	session.connect();
-
-	await session.post("Profiler.enable");
 	// Default CDP interval is 1ms, which mis-attributes await-resumption samples
 	// to the line after `await` (one sparse sample inherits the entire wait). 100µs
 	// scatters samples enough to keep CPU vs. async-wait attribution honest.
-	await session.post("Profiler.setSamplingInterval", { interval: 100 });
-	await session.post("Profiler.start");
+	const session = await tryStartCpuSampling(100);
+	if (!session) throw new Error("CPU profiling is already running");
 
 	return {
 		async stop(): Promise<CpuProfile> {
-			const result = await session.post("Profiler.stop");
-			await session.post("Profiler.disable");
-			session.disconnect();
+			const { profile } = await session.stop();
 
-			const data = JSON.stringify(result.profile, null, 2);
+			const data = JSON.stringify(profile, null, 2);
 			const markdown = formatProfileAsMarkdown(data);
 
 			return { data, markdown };
