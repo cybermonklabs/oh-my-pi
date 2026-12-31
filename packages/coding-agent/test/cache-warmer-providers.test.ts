@@ -5,13 +5,14 @@ import type {
 	Context,
 	FetchImpl,
 	Model,
+	ProviderSessionState,
 	SimpleStreamOptions,
 	Usage,
 } from "@oh-my-pi/pi-ai/types";
 import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import * as awsCredentials from "@oh-my-pi/pi-ai/providers/aws-credentials";
-import { __providerInFlightForTesting, streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { __providerInFlightForTesting, streamSimple, streamSimpleWithPolicy } from "@oh-my-pi/pi-ai/stream";
 import * as requestDebug from "@oh-my-pi/pi-ai/utils/request-debug";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { withEnv } from "../../ai/test/helpers";
@@ -21,6 +22,7 @@ import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { Api, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import * as piUtils from "@oh-my-pi/pi-utils";
 import {
 	CacheWarmer,
 	type CacheWarmerDeps,
@@ -155,10 +157,20 @@ function makeConverseModel(): Model<"bedrock-converse-stream"> {
 
 const warmers = new Set<CacheWarmer>();
 
-function startWarmer(model: Model, stream: CacheWarmerDeps["stream"], options: SimpleStreamOptions) {
+function startWarmer(
+	model: Model,
+	stream: CacheWarmerDeps["stream"],
+	options: SimpleStreamOptions,
+	guardedStream?: CacheWarmerDeps["guardedStream"],
+) {
 	const refreshEnded = Promise.withResolvers<CacheWarmingRefreshEnd>();
 	const warmed: AssistantMessage[] = [];
-	const warmer = new CacheWarmer({ stream, getPromptTokens: () => PROMPT_TOKENS, getMode: () => "streaming" });
+	const warmer = new CacheWarmer({
+		stream,
+		guardedStream,
+		getPromptTokens: () => PROMPT_TOKENS,
+		getMode: () => "streaming",
+	});
 	warmers.add(warmer);
 	warmer.onWarmed = message => warmed.push(message);
 	warmer.onRefreshEnd = refreshEnded.resolve;
@@ -590,6 +602,128 @@ describe("cache warmer expiry check at the send", () => {
 		expect(urls).toEqual([]);
 		expect(h.warmer.status).toMatchObject({ state: "inactive", reason: LATE_REASON });
 	});
+
+	/** A Codex socket in miniature: `onConstruct` runs as the transport constructs it; it answers each create. */
+	class CodexSocket {
+		static readonly CONNECTING = 0;
+		static readonly OPEN = 1;
+		static readonly CLOSING = 2;
+		static readonly CLOSED = 3;
+		static onConstruct: (() => void) | undefined;
+		static frames: string[] = [];
+		readyState = CodexSocket.CONNECTING;
+		binaryType = "nodebuffer";
+		onopen: ((event: Event) => void) | null = null;
+		onmessage: ((event: MessageEvent) => void) | null = null;
+		onerror: ((event: Event) => void) | null = null;
+		onclose: ((event: CloseEvent) => void) | null = null;
+
+		constructor() {
+			CodexSocket.onConstruct?.();
+			queueMicrotask(() => {
+				this.readyState = CodexSocket.OPEN;
+				this.onopen?.(new Event("open"));
+			});
+		}
+
+		send(data: string): void {
+			const frame = JSON.parse(data) as { type?: string };
+			CodexSocket.frames.push(String(frame.type));
+			if (frame.type !== "response.create") return;
+			const usage = {
+				input_tokens: 5,
+				output_tokens: 1,
+				total_tokens: 6,
+				input_tokens_details: { cached_tokens: 0 },
+			};
+			const replies = [
+				{ type: "response.created", response: { id: "resp_warm" } },
+				{ type: "response.completed", response: { id: "resp_warm", status: "completed", usage } },
+			];
+			queueMicrotask(() => {
+				for (const reply of replies) this.onmessage?.({ data: JSON.stringify(reply) } as MessageEvent);
+			});
+		}
+
+		close(): void {
+			this.readyState = CodexSocket.CLOSED;
+		}
+	}
+
+	/** A ChatGPT access token whose claims name an account, as Codex requires. */
+	const codexToken = () => {
+		const claims = { "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } };
+		return `aaa.${Buffer.from(JSON.stringify(claims)).toBase64()}.bbb`;
+	};
+	const CODEX_PROVIDER = "guarded-warm-codex";
+
+	// An extension's Codex provider whose rules name a replay refresh: a send-checked refresh takes the warmer's guarded
+	// stream, so it keeps the provider's socket, and the socket's open and frame ask the late-send check.
+	test.each([
+		{ late: false, creates: 1 },
+		{ late: true, creates: 0 },
+	])(
+		"a Codex refresh whose entry passes its floor as the socket opens: late $late, $creates response.create on the socket",
+		async ({ late, creates }) => {
+			setRuntimeProviderRule(CODEX_PROVIDER, { "prompt-cache-refresh": "replay" });
+			vi.spyOn(piUtils, "getInstallId").mockReturnValue("00000000-0000-4000-8000-000000000001");
+			const originalWebSocket = globalThis.WebSocket;
+			globalThis.WebSocket = CodexSocket as unknown as typeof WebSocket;
+			const fetches: string[] = [];
+			vi.spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request) => {
+				fetches.push(input instanceof Request ? input.url : String(input));
+				return new Response("{}", { status: 400 });
+			}) as unknown as typeof fetch);
+			const sessions = new Map<string, ProviderSessionState>();
+			const streams = { plain: 0, guarded: 0 };
+			try {
+				const model = makeModel<"openai-codex-responses">({
+					id: "gpt-6-sol",
+					api: "openai-codex-responses",
+					provider: CODEX_PROVIDER,
+					baseUrl: "https://chatgpt.com/backend-api",
+					reasoning: true,
+					preferWebsockets: true,
+				});
+				const touchedAt = Date.now();
+				CodexSocket.frames = [];
+				// Past the five-second floor of the 10.001-second entry once the socket is constructed: the open's check
+				// let it go.
+				CodexSocket.onConstruct = late
+					? () => {
+							vi.spyOn(Date, "now").mockReturnValue(touchedAt + 5_002);
+						}
+					: undefined;
+				const h = startWarmer(
+					model,
+					(m, context, options) => {
+						streams.plain++;
+						return streamSimple(m, context, options);
+					},
+					{ apiKey: codexToken(), sessionId: "guarded-warm", providerSessionState: sessions },
+					(policy, m, context, options) => {
+						streams.guarded++;
+						return streamSimpleWithPolicy(policy, m, context, options);
+					},
+				);
+				await advanceWarmTimer();
+				await h.refreshEnded;
+				const sent = CodexSocket.frames.filter(type => type === "response.create").length;
+				expect({ sent, fetches, streams }).toEqual({
+					sent: creates,
+					fetches: [],
+					streams: { plain: 0, guarded: 1 },
+				});
+				if (late) expect(h.warmer.status).toMatchObject({ state: "inactive", reason: LATE_REASON });
+				else expect(h.warmed).toHaveLength(1);
+			} finally {
+				CodexSocket.onConstruct = undefined;
+				for (const state of sessions.values()) state.close?.();
+				globalThis.WebSocket = originalWebSocket;
+				setRuntimeProviderRule(CODEX_PROVIDER, undefined);
+			}
+		},
+	);
 
 	const UNCHECKED_PROVIDER = "r38-unchecked-route";
 	const UNCHECKED_SOURCE = "test://r38-unchecked-route";

@@ -528,13 +528,20 @@ function dispatchLearned<TApi extends Api>(
  * ladder or host dialect; an off request on an unverified chat-completions dialect learns
  * which encoding actually stops reasoning. `forceReasoningOff` (external scratchpads,
  * internal summaries) never probes: it applies only what earlier requests learned.
+ *
+ * `probe` runs the probe requests of a guarded request (one under a send policy): a probe carries a fixed prompt and
+ * no history, so it is an ordinary request of its own, with its own transport choice, sent through `probe.fetch` (the
+ * guarded fetch's pause-only credential view) and dispatched by `probe.run`, which carries no policy.
  */
 export function withProbedThinking<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
 	options: SimpleStreamOptions,
 	run: RunRequest<TApi>,
+	probe?: { run: RunRequest<TApi>; fetch: FetchImpl | undefined },
 ): AssistantMessageEventStream {
+	const probeOptions = probe ? { ...options, fetch: probe.fetch } : options;
+	const probeRun = probe?.run ?? run;
 	const thinking = model.thinking;
 	if (!thinking || model.transport === "pi-native") return run(model, context, options);
 	const dbPath = options.thinkingCapabilityDbPath;
@@ -548,7 +555,7 @@ export function withProbedThinking<TApi extends Api>(
 			return run(cached ? applyThinkingCapability(model, cached) : model, context, options);
 		}
 		return dispatchLearned(
-			async () => applyThinkingCapability(model, await learnDisable(model, options, run)),
+			async () => applyThinkingCapability(model, await learnDisable(model, probeOptions, probeRun)),
 			context,
 			options,
 			run,
@@ -564,7 +571,7 @@ export function withProbedThinking<TApi extends Api>(
 	// Use a format this run accepted, or the first unrejected one; fall back to
 	// the primary hypothesis only if even the plain check was refused.
 	return dispatchLearned(
-		async () => applyThinkingCapability(model, await learnEnable(model, options, run)),
+		async () => applyThinkingCapability(model, await learnEnable(model, probeOptions, probeRun)),
 		context,
 		options,
 		run,

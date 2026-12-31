@@ -90,6 +90,14 @@ export interface StreamRetryOptions {
  */
 export const transportExhaustedMessages = new WeakSet<AssistantMessage>();
 
+/**
+ * Error messages of requests a fetch refused (`FetchRefusedError`, a send
+ * policy's refusal included): nothing was sent, and a replay would be refused
+ * too, so no layer sends one, whatever the message text says. Marked wherever
+ * a provider finalizes the error (`applyFinalizeResult`).
+ */
+export const refusedSendMessages = new WeakSet<AssistantMessage>();
+
 /** Controls which replay-safe provider results may issue a fresh request. */
 export interface ReplaySafeStreamRetryPolicy {
 	/** Retry benign terminal stops that contain no visible output. */
@@ -186,6 +194,7 @@ export function withReplaySafeStreamRetry<M extends Model<Api>, O extends Stream
 				failedMessage.errorMessage !== undefined &&
 				providerErrorRetries < (policy.maxProviderErrorRetries ?? 0) &&
 				!transportExhaustedMessages.has(failedMessage) &&
+				!refusedSendMessages.has(failedMessage) &&
 				!(options?.retryRateLimits === false && failedMessage.errorStatus === 429) &&
 				AIError.isProviderRetryableError(
 					new FinalizedProviderStreamError(

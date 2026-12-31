@@ -59,10 +59,13 @@ export interface TunnelFetchTarget {
 	 */
 	lane?: string;
 	/**
-	 * Runs as the last step before a request's frames go on the socket, after any wait for the connection, its
-	 * `HELLO` and the encoding. Throwing refuses that attempt with nothing sent.
+	 * Runs as the last step before the session opens a socket for a request and before each of the request's frames
+	 * goes on the socket, after any wait for the previous turn, the connection, its `HELLO` and the encoding.
+	 * Throwing refuses that attempt with nothing sent.
 	 */
 	beforeSend?: () => void;
+	/** The request's `beforeDispatch`: asked again before the session opens a socket and before the frames. */
+	hold?: () => void | Promise<void>;
 }
 
 /**
@@ -147,6 +150,7 @@ export function tunnelFetch(
 		const response = await sessions.fetch(scope, {
 			path: url.pathname.slice(mount.length) + url.search,
 			headers: turnHeaders,
+			hold: target.hold,
 			// The session keeps these bytes as its anchor and zeroes them later, so they must be its own.
 			body: typeof rawBody === "string" ? TEXT_ENCODER.encode(rawBody) : rawBody.slice(),
 			signal: init.signal ?? undefined,

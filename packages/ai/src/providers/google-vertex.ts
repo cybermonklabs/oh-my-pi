@@ -3,6 +3,7 @@ import { $env } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import type { Context, Model, StreamFunction } from "../types";
 import type { AssistantMessageEventStream } from "../utils/event-stream";
+import { credentialFetch } from "../utils/transport-fetch";
 import { getVertexAccessToken } from "./google-auth";
 import {
 	buildGoogleGenerateContentParams,
@@ -98,7 +99,11 @@ export const streamGoogleVertex: StreamFunction<"google-vertex"> = (
 
 			const project = resolveProject(options);
 			const location = resolveLocation(options);
-			const accessToken = await getVertexAccessToken({ signal: options?.signal, fetch: options?.fetch });
+			// The token lookup carries no history: it skips the checks and wire observers of the inference request.
+			const accessToken = await getVertexAccessToken({
+				signal: options?.signal,
+				fetch: credentialFetch(options?.fetch),
+			});
 			const host = resolveVertexEndpointHost(location);
 			const url = `https://${host}/${API_VERSION}/projects/${project}/locations/${location}/publishers/google/models/${model.id}:streamGenerateContent?alt=sse`;
 			return {

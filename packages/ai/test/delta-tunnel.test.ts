@@ -17,12 +17,16 @@ import {
 	tunnelRequestFrames,
 } from "@oh-my-pi/pi-ai/providers/delta-tunnel-frame";
 import { DeltaTunnelSession, DeltaTunnelSessions } from "@oh-my-pi/pi-ai/providers/delta-tunnel-session";
-import { ResponsesWebSocketTransportError } from "@oh-my-pi/pi-ai/providers/responses-websocket-connection";
+import {
+	observeSocketOpensForTesting,
+	ResponsesWebSocketTransportError,
+} from "@oh-my-pi/pi-ai/providers/responses-websocket-connection";
 import { complete, completeSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Api, Context, FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { tunnelFetch } from "@oh-my-pi/pi-ai/utils/tunnel-fetch";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { FetchRefusedError } from "@oh-my-pi/pi-utils";
 import { createInitialAssistantMessage } from "../src/providers/assistant-stream";
 import { GW_TOKEN, startGateway } from "./helpers/tai7";
 import { textEvents } from "./helpers/tai10-anthropic";
@@ -902,6 +906,8 @@ function startScripted(
 		onClose?: (ws: ScriptSocket, code: number) => void;
 		/** Serves the tunnel under this path prefix, as a proxy in front that strips it before the server. */
 		mount?: string;
+		/** Sees each binary frame the client sends, requests included. */
+		onFrame?: (frame: ReturnType<typeof decodeTunnelFrame>) => void;
 	} = {},
 ): Scripted {
 	const hello: TunnelHello = {
@@ -929,6 +935,7 @@ function startScripted(
 			message: (ws, message) => {
 				if (typeof message === "string") return;
 				const frame = decodeTunnelFrame(message);
+				options.onFrame?.(frame);
 				if (frame.type !== "req") return;
 				scripted.requests.push({ seq: frame.seq, header: frame.header });
 				onRequest(ws, frame.seq, frame.header, scripted.requests.length - 1);
@@ -1307,7 +1314,7 @@ describe("delta tunnel client", () => {
 	});
 
 	itTunnel(
-		"runs a request's send check after the HELLO; a refusal that aborts sends nothing and keeps the socket",
+		"runs a request's send check before the socket opens and before its frames after the HELLO; a refusal sends nothing and keeps any socket",
 		async () => {
 			let helloSent = false;
 			const server = startScripted((ws, seq) => answer(ws, seq, "ok"), {
@@ -1343,34 +1350,472 @@ describe("delta tunnel client", () => {
 			};
 			const seen: boolean[] = [];
 			// As a cache refresh refuses a late send: it aborts its request, then throws the reason.
-			const controller = new AbortController();
-			const refusal = new Error("late");
-			const refused = sessions.fetch(scope, {
-				path: "/v1/messages",
-				headers: {},
-				body: ENCODER.encode("{}"),
-				signal: controller.signal,
-				beforeSend: () => {
-					seen.push(helloSent);
-					controller.abort(refusal);
-					controller.signal.throwIfAborted();
-				},
-			});
-			await expect(refused).rejects.toBe(refusal);
-			const response = await sessions.fetch(scope, {
-				path: "/v1/messages",
-				headers: {},
-				body: ENCODER.encode("{}"),
-				beforeSend: () => seen.push(helloSent),
-			});
+			const refuseAt = (step: number) => {
+				const controller = new AbortController();
+				const refusal = new Error("late");
+				let asks = 0;
+				return {
+					refusal,
+					signal: controller.signal,
+					beforeSend: () => {
+						seen.push(helloSent);
+						if (++asks < step) return;
+						controller.abort(refusal);
+						controller.signal.throwIfAborted();
+					},
+				};
+			};
+			const send = (probe?: { signal: AbortSignal; beforeSend: () => void }) =>
+				sessions.fetch(scope, {
+					path: "/v1/messages",
+					headers: {},
+					body: ENCODER.encode("{}"),
+					signal: probe?.signal,
+					beforeSend: probe?.beforeSend ?? (() => seen.push(helloSent)),
+				});
+			// Refused before the socket opens: no upgrade.
+			const atOpen = refuseAt(1);
+			await expect(send(atOpen)).rejects.toBe(atOpen.refusal);
+			const upgradesAfterOpenRefusal = server.upgrades;
+			// Refused at its frame, after the HELLO: the open socket stays for the next request.
+			const atFrame = refuseAt(2);
+			await expect(send(atFrame)).rejects.toBe(atFrame.refusal);
+			const response = await send();
 			expect(await new Response(response?.body).text()).toBe("ok");
-			expect({ seen, upgrades: server.upgrades, requests: server.requests.length }).toEqual({
-				seen: [true, true],
+			const counts = { upgradesAfterOpenRefusal, seen, upgrades: server.upgrades, requests: server.requests.length };
+			expect(counts).toEqual({
+				upgradesAfterOpenRefusal: 0,
+				// The refused open; the next request's open, then its refused frame; the frame alone on the kept socket.
+				seen: [false, false, true, true],
 				upgrades: 1,
 				requests: 1,
 			});
 		},
 	);
+
+	/**
+	 * A send check and the primitives it must come right before: a socket's construction, each request frame's `send`
+	 * and the HTTP fallback's fetch. Each check that lets a request go mints one token, which lapses at the next
+	 * microtask; each primitive spends one, or counts as unchecked.
+	 */
+	function tunnelSentinel(refuse: () => boolean) {
+		const counts = { checks: 0, refused: 0, opens: 0, frames: 0, http: 0, unchecked: 0 };
+		let tokens = 0;
+		const spend = (kind: "opens" | "frames" | "http") => {
+			counts[kind]++;
+			if (tokens > 0) tokens--;
+			else counts.unchecked++;
+		};
+		observeSocketOpensForTesting(socket => {
+			spend("opens");
+			const target = socket as unknown as { send: (data: unknown) => unknown };
+			const send = target.send.bind(socket);
+			target.send = data => {
+				// A request's frames carry it; the client's other frames are not its sends.
+				const type = data instanceof Uint8Array ? decodeTunnelFrame(data).type : undefined;
+				if (type === "req" || type === "req_more") spend("frames");
+				return send(data);
+			};
+		});
+		cleanups.push(() => observeSocketOpensForTesting(undefined));
+		const check = (): void => {
+			counts.checks++;
+			if (refuse()) {
+				counts.refused++;
+				throw new FetchRefusedError("refused by the test's send check");
+			}
+			tokens++;
+			queueMicrotask(() => {
+				tokens = 0;
+			});
+		};
+		// The HTTP fallback, as transportFetch builds it: the check, then the fetch.
+		const direct: FetchImpl = (input, init) => {
+			check();
+			spend("http");
+			return fetch(input, init);
+		};
+		return { counts, check, direct, spend };
+	}
+
+	function checkedTunnel(url: string, sentinel: ReturnType<typeof tunnelSentinel>, hold?: () => void | Promise<void>) {
+		const sessions = new DeltaTunnelSessions();
+		cleanups.push(() => sessions.close());
+		return tunnelFetch(sentinel.direct, { url: `${url}/v1/tunnel`, beforeSend: sentinel.check, hold }, sessions);
+	}
+
+	itTunnel("checks each socket open and each frame, a full resend and a GOAWAY's new socket included", async () => {
+		const pong = Promise.withResolvers<void>();
+		const server = startScripted(
+			(ws, seq, _header, index) => {
+				if (index === 1) return refuse(ws, seq, "base_unknown");
+				answer(ws, seq, `ok ${index}`);
+				if (index !== 2) return;
+				ws.send(encodeTunnelFrame({ type: "goaway", lane: 0, seq: 0, reason: "drain" }));
+				// The client's pong comes after it read the GOAWAY.
+				ws.ping();
+			},
+			{ onPong: () => pong.resolve() },
+		);
+		const sentinel = tunnelSentinel(() => false);
+		const fetchImpl = checkedTunnel(server.url, sentinel);
+		expect(await (await post(fetchImpl, server.url, bodyOf(1))).text()).toBe("ok 0");
+		// A delta the server cannot apply, then its full resend on the same socket.
+		expect(await (await post(fetchImpl, server.url, bodyOf(2))).text()).toBe("ok 2");
+		// The GOAWAY is read before the next request: it goes on a new socket.
+		await pong.promise;
+		expect(await (await post(fetchImpl, server.url, bodyOf(3))).text()).toBe("ok 3");
+		expect({
+			...sentinel.counts,
+			upgrades: server.upgrades,
+			requests: server.requests.map(request => request.header.base !== 0),
+			httpCalls: server.httpCalls,
+		}).toEqual({
+			checks: 6,
+			refused: 0,
+			opens: 2,
+			frames: 4,
+			http: 0,
+			unchecked: 0,
+			upgrades: 2,
+			requests: [false, true, false, false],
+			httpCalls: 0,
+		});
+	});
+
+	itTunnel("a refused frame sends nothing over HTTP and keeps the socket; a refused open opens none", async () => {
+		const server = startScripted((ws, seq) => answer(ws, seq, "ok"));
+		let refuseAt: "open" | "frame" | undefined = "open";
+		// The check before any socket was constructed is the open's; a later one is a frame's.
+		const sentinel = tunnelSentinel(() => refuseAt === (sentinel.counts.opens === 0 ? "open" : "frame"));
+		const fetchImpl = checkedTunnel(server.url, sentinel);
+		await expect(post(fetchImpl, server.url, bodyOf(1))).rejects.toBeInstanceOf(FetchRefusedError);
+		const upgradesAfterOpenRefusal = server.upgrades;
+		refuseAt = "frame";
+		await expect(post(fetchImpl, server.url, bodyOf(2))).rejects.toBeInstanceOf(FetchRefusedError);
+		refuseAt = undefined;
+		expect(await (await post(fetchImpl, server.url, bodyOf(3))).text()).toBe("ok");
+		expect({
+			...sentinel.counts,
+			upgradesAfterOpenRefusal,
+			upgrades: server.upgrades,
+			requests: server.requests.length,
+			httpCalls: server.httpCalls,
+		}).toEqual({
+			// The refused open; the open, then the refused frame; the frame on the kept socket.
+			checks: 4,
+			refused: 2,
+			opens: 1,
+			frames: 1,
+			http: 0,
+			unchecked: 0,
+			upgradesAfterOpenRefusal: 0,
+			upgrades: 1,
+			requests: 1,
+			httpCalls: 0,
+		});
+	});
+
+	itTunnel("checks after the hold releases at the frames: a refusal while held sends nothing", async () => {
+		const server = startScripted((ws, seq) => answer(ws, seq, "ok"));
+		let refuse = false;
+		const sentinel = tunnelSentinel(() => refuse);
+		const held = Promise.withResolvers<void>();
+		const reached = Promise.withResolvers<void>();
+		let asks = 0;
+		// Asked as the socket opens, then as the frames go out: the second ask holds the request.
+		const fetchImpl = checkedTunnel(server.url, sentinel, () => {
+			if (++asks !== 2) return undefined;
+			reached.resolve();
+			return held.promise;
+		});
+		const refused = post(fetchImpl, server.url, bodyOf(1));
+		await reached.promise;
+		refuse = true;
+		held.resolve();
+		await expect(refused).rejects.toBeInstanceOf(FetchRefusedError);
+		expect({ ...sentinel.counts, requests: server.requests.length, httpCalls: server.httpCalls }).toEqual({
+			checks: 2,
+			refused: 1,
+			opens: 1,
+			frames: 0,
+			http: 0,
+			unchecked: 0,
+			requests: 0,
+			httpCalls: 0,
+		});
+	});
+
+	itTunnel("sends over checked HTTP when the tunnel cannot open, and a refusal there sends nothing", async () => {
+		const server = startScripted((ws, seq) => answer(ws, seq, "ok"), { upgradeStatus: 404 });
+		let refuse = false;
+		const sentinel = tunnelSentinel(() => refuse);
+		const fetchImpl = checkedTunnel(server.url, sentinel);
+		expect(await (await post(fetchImpl, server.url, bodyOf(1))).text()).toBe("http");
+		refuse = true;
+		await expect(post(fetchImpl, server.url, bodyOf(2))).rejects.toBeInstanceOf(FetchRefusedError);
+		expect({ http: sentinel.counts.http, unchecked: sentinel.counts.unchecked, calls: server.httpCalls }).toEqual({
+			http: 1,
+			unchecked: 0,
+			calls: 1,
+		});
+	});
+
+	// The fallback re-enters the dispatch hold before its check: a pause that came while the tunnel failed to open
+	// parks the HTTP request, and it goes out once the hold lets it go. transportFetch builds that fallback.
+	itTunnel(
+		"the HTTP fallback of a tunnel that cannot open waits at the hold again: no POST while parked, one after",
+		async () => {
+			const server = startScripted((ws, seq) => answer(ws, seq, "ok"), { upgradeStatus: 404 });
+			const sentinel = tunnelSentinel(() => false);
+			const held = Promise.withResolvers<void>();
+			const parked = Promise.withResolvers<void>();
+			let asks = 0;
+			// Asked as the request starts, as the tunnel opens its socket, then as the fallback goes out over HTTP: the
+			// third ask parks the request.
+			const hold = () => {
+				if (++asks !== 3) return undefined;
+				parked.resolve();
+				return held.promise;
+			};
+			// The HTTP primitive: it spends the token of the check made in its step.
+			const http: FetchImpl = (input, init) => {
+				sentinel.spend("http");
+				return fetch(input, init);
+			};
+			const fetchImpl = transportFetch(stencil(server), http, sentinel.check, { sessionId: "fallback-hold" }, hold);
+			const sent = post(fetchImpl, server.url, bodyOf(1));
+			const first = await Promise.race([parked.promise.then(() => "parked"), sent.then(() => "sent")]);
+			const whileParked = { http: sentinel.counts.http, calls: server.httpCalls };
+			held.resolve();
+			expect(await (await sent).text()).toBe("http");
+			expect({ first, whileParked, asks, ...sentinel.counts, calls: server.httpCalls }).toEqual({
+				first: "parked",
+				whileParked: { http: 0, calls: 0 },
+				asks: 3,
+				// The transport's, the open's, and the fallback's after the hold let it go.
+				checks: 3,
+				refused: 0,
+				opens: 1,
+				frames: 0,
+				http: 1,
+				unchecked: 0,
+				calls: 1,
+			});
+		},
+	);
+
+	/**
+	 * A request that waits behind the one in flight on the session's one lane: the server holds its answer to the first
+	 * until `release`, and records whether each later request came after it. `check` false builds the tunnel with no
+	 * send check.
+	 */
+	async function queuedBehindInFlight(check: boolean) {
+		const gate = Promise.withResolvers<void>();
+		const received = Promise.withResolvers<void>();
+		let released = false;
+		const cameAfterRelease: boolean[] = [];
+		const server = startScripted((ws, seq, _header, index) => {
+			if (index > 0) {
+				cameAfterRelease.push(released);
+				return answer(ws, seq, `ok ${index}`);
+			}
+			received.resolve();
+			void gate.promise.then(() => {
+				released = true;
+				answer(ws, seq, "ok 0");
+			});
+		});
+		const sentinel = tunnelSentinel(() => false);
+		const sessions = new DeltaTunnelSessions();
+		cleanups.push(() => sessions.close());
+		const fetchImpl = check
+			? checkedTunnel(server.url, sentinel)
+			: tunnelFetch(fetch, { url: `${server.url}/v1/tunnel` }, sessions);
+		const first = post(fetchImpl, server.url, bodyOf(1));
+		await received.promise;
+		// The same turn again: it waits for the socket instead of leaving the tunnel.
+		const queued = post(fetchImpl, server.url, bodyOf(1));
+		gate.resolve();
+		const texts = [await (await first).text(), await (await queued).text()];
+		return { texts, cameAfterRelease, counts: sentinel.counts, upgrades: server.upgrades };
+	}
+
+	// The check mints a token that lapses at the next microtask: a check made as the request was queued would leave
+	// its frame unchecked.
+	itTunnel("a request queued behind the one in flight is checked in the step its frame goes out", async () => {
+		const run = await queuedBehindInFlight(true);
+		expect(run).toEqual({
+			texts: ["ok 0", "ok 1"],
+			cameAfterRelease: [true],
+			counts: { checks: 3, refused: 0, opens: 1, frames: 2, http: 0, unchecked: 0 },
+			upgrades: 1,
+		});
+	});
+
+	itTunnel(
+		"negative control: with no check, the sentinel counts the queued request's frame as unchecked",
+		async () => {
+			const run = await queuedBehindInFlight(false);
+			expect(run).toEqual({
+				texts: ["ok 0", "ok 1"],
+				cameAfterRelease: [true],
+				counts: { checks: 0, refused: 0, opens: 1, frames: 2, http: 0, unchecked: 3 },
+				upgrades: 1,
+			});
+		},
+	);
+
+	// A cancel frame carries no request or history: the check does not cover it, so a refusal does not keep it back.
+	itTunnel("control: an aborted request's cancel frame goes out without a check, once the check refuses", async () => {
+		const cancelled = Promise.withResolvers<void>();
+		const cancels: number[] = [];
+		const server = startScripted(
+			(ws, seq) => {
+				// The head only: the body is in flight until the request is aborted. Before its head, an abort closes
+				// the socket instead of sending a cancel frame.
+				ws.send(encodeTunnelFrame({ type: "res_head", lane: 0, seq, status: 200, h: {} }));
+			},
+			{
+				onFrame: frame => {
+					if (frame.type !== "cancel") return;
+					cancels.push(frame.seq);
+					cancelled.resolve();
+				},
+			},
+		);
+		let refuse = false;
+		const sentinel = tunnelSentinel(() => refuse);
+		const fetchImpl = checkedTunnel(server.url, sentinel);
+		const abort = new AbortController();
+		const response = await post(fetchImpl, server.url, bodyOf(1), { signal: abort.signal });
+		refuse = true;
+		abort.abort(new Error("stop"));
+		await expect(response.text()).rejects.toThrow("stop");
+		await cancelled.promise;
+		expect({ cancels: cancels.length, ...sentinel.counts }).toEqual({
+			cancels: 1,
+			checks: 2,
+			refused: 0,
+			opens: 1,
+			frames: 1,
+			http: 0,
+			unchecked: 0,
+		});
+	});
+
+	itTunnel("control: the tunnel sentinel counts an open and a frame with no check as unchecked", async () => {
+		const server = startScripted((ws, seq) => answer(ws, seq, "ok"));
+		const sentinel = tunnelSentinel(() => false);
+		const sessions = new DeltaTunnelSessions();
+		cleanups.push(() => sessions.close());
+		const fetchImpl = tunnelFetch(fetch, { url: `${server.url}/v1/tunnel` }, sessions);
+		expect(await (await post(fetchImpl, server.url, bodyOf(1))).text()).toBe("ok");
+		expect(sentinel.counts).toEqual({ checks: 0, refused: 0, opens: 1, frames: 1, http: 0, unchecked: 2 });
+	});
+
+	/** An OpenAI-compatible model whose delta tunnel is `server`'s. */
+	const stencil = (server: Scripted) =>
+		buildModel({
+			id: "vendor/chat-test",
+			name: "vendor/chat-test",
+			provider: "stencil",
+			api: "openai-completions",
+			baseUrl: `${server.url}/v1`,
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 1024,
+		});
+
+	itTunnel("transportFetch gives its checks to the tunnel: the open and each frame are checked", async () => {
+		const server = startScripted((ws, seq) => answer(ws, seq, "ok"));
+		let refuseFrames = true;
+		// Once a socket is open, the next check is a frame's.
+		const sentinel = tunnelSentinel(() => refuseFrames && sentinel.counts.opens > 0);
+		const fetchImpl = transportFetch(stencil(server), undefined, sentinel.check, { sessionId: "checked-transport" });
+		await expect(post(fetchImpl, server.url, bodyOf(1))).rejects.toBeInstanceOf(FetchRefusedError);
+		refuseFrames = false;
+		expect(await (await post(fetchImpl, server.url, bodyOf(2))).text()).toBe("ok");
+		expect({
+			...sentinel.counts,
+			upgrades: server.upgrades,
+			requests: server.requests.length,
+			httpCalls: server.httpCalls,
+		}).toEqual({
+			// Checks: the transport's, the open's, the refused frame's; then the transport's and the kept socket's frame.
+			checks: 5,
+			refused: 1,
+			opens: 1,
+			frames: 1,
+			http: 0,
+			unchecked: 0,
+			upgrades: 1,
+			requests: 1,
+			httpCalls: 0,
+		});
+	});
+
+	// The transport's hold lets the request go, and the tunnel's, right before it opens the socket, refuses it: the
+	// refusal ends the request, as a connect failure does not. A reader check keeps its first refusal, so the hold asks
+	// it once and nothing asks it again.
+	for (const kind of ["hold", "reader"] as const) {
+		itTunnel(`a ${kind} refusal at the tunnel's dispatch hold is rethrown: no upgrade and no HTTP`, async () => {
+			const server = startScripted((ws, seq) => answer(ws, seq, "ok"));
+			const refusal = new FetchRefusedError(`refused by the ${kind}`);
+			let checks = 0;
+			let latched: FetchRefusedError | undefined;
+			const check = () => {
+				checks++;
+				if (latched) throw latched;
+			};
+			let asks = 0;
+			const hold = () => {
+				if (++asks !== 2) return;
+				if (kind === "hold") return Promise.reject(refusal);
+				latched = refusal;
+				try {
+					check();
+				} catch (error) {
+					return Promise.reject(error);
+				}
+			};
+			const fetchImpl = transportFetch(stencil(server), undefined, check, { sessionId: `${kind}-refusal` }, hold);
+			await expect(post(fetchImpl, server.url, bodyOf(1))).rejects.toBe(refusal);
+			// The transport's check; and, for a reader refusal, the one the hold asked.
+			expect({ checks, asks, upgrades: server.upgrades, httpCalls: server.httpCalls }).toEqual({
+				checks: kind === "hold" ? 1 : 2,
+				asks: 2,
+				upgrades: 0,
+				httpCalls: 0,
+			});
+		});
+	}
+
+	itTunnel("a refusal after a request's first frame closes its socket: the next request opens another", async () => {
+		const server = startScripted((ws, seq) => answer(ws, seq, "ok"), { hello: { max_frame: 4_096 } });
+		let refuseMore = true;
+		// The check before a request's second frame, once its first is on the socket.
+		const sentinel = tunnelSentinel(() => refuseMore && sentinel.counts.frames === 1);
+		const fetchImpl = checkedTunnel(server.url, sentinel);
+		// Incompressible, so the request takes several frames.
+		const large = JSON.stringify({ text: opaque(16_000) });
+		await expect(post(fetchImpl, server.url, large)).rejects.toBeInstanceOf(FetchRefusedError);
+		refuseMore = false;
+		expect(await (await post(fetchImpl, server.url, "{}")).text()).toBe("ok");
+		expect({ ...sentinel.counts, upgrades: server.upgrades, httpCalls: server.httpCalls }).toEqual({
+			// The open's, the first frame's and the refused second frame's checks; the new socket's open and frame.
+			checks: 5,
+			refused: 1,
+			opens: 2,
+			frames: 2,
+			http: 0,
+			unchecked: 0,
+			upgrades: 2,
+			httpCalls: 0,
+		});
+	});
 
 	// The client closes an idle socket at min(5 min, idle_ms - 5 s) after a turn: 300 ms here. The close
 	// is a real socket event after the client's real idle timer, so the test waits for it with a bound.
@@ -1400,12 +1845,15 @@ describe("delta tunnel client", () => {
 			} else {
 				const controller = new AbortController();
 				const refusal = new Error("late");
+				let asks = 0;
 				const refused = sessions.fetch(scope, {
 					path: "/v1/messages",
 					headers: {},
 					body: ENCODER.encode("{}"),
 					signal: controller.signal,
+					// Refused at its frame, once the socket is open.
 					beforeSend: () => {
+						if (++asks < 2) return;
 						controller.abort(refusal);
 						controller.signal.throwIfAborted();
 					},

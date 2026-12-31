@@ -58,6 +58,11 @@ export type ResponsesWebSocketExchange =
 			onWire?: (url: string, headers: Record<string, string>, payload: string | Uint8Array) => void;
 			/** The request's `beforeDispatch`, asked again in the step `send` goes out. */
 			hold?: () => void | Promise<void>;
+			/**
+			 * Asked in the step each frame (`send`, then each of `more`) goes on the socket, after `hold`: a throw
+			 * refuses that frame and the ones after it.
+			 */
+			check?: () => void;
 	  }
 	| { receive: true };
 
@@ -103,11 +108,18 @@ interface UpgradeInspectableWebSocket extends Bun.WebSocket {
 	once(event: "upgrade", listener: (response: IncomingMessage) => void): this;
 	once(event: "unexpected-response", listener: (request: unknown, response: IncomingMessage) => void): this;
 }
-
 const InspectableSocket = require("ws") as new (
 	url: string,
 	options: Bun.WebSocketOptions,
 ) => UpgradeInspectableWebSocket;
+
+/** Told of each socket {@link ResponsesWebSocketConnection.connect} constructs, in the step it is constructed. */
+let socketOpenObserver: ((socket: Bun.WebSocket, url: string) => void) | undefined;
+
+/** Test hook: `observe` is told of each socket a connection constructs, in the step it is constructed. */
+export function observeSocketOpensForTesting(observe?: (socket: Bun.WebSocket, url: string) => void): void {
+	socketOpenObserver = observe;
+}
 
 export function isResponsesWebSocketProgressEvent(event: unknown): boolean {
 	if (isOpenAIResponsesProgressEvent(event)) return true;
@@ -218,7 +230,12 @@ export class ResponsesWebSocketConnection {
 		);
 	}
 
-	async connect(signal?: AbortSignal): Promise<void> {
+	/**
+	 * Opens the socket, or joins the open or opening one. `check` is asked in the step a new socket is constructed,
+	 * and not when the connection is open or opening: joining sends nothing. A throw refuses the socket with nothing
+	 * sent, and leaves the connection as it was.
+	 */
+	async connect(signal?: AbortSignal, check?: () => void): Promise<void> {
 		if (signal?.aborted) {
 			throw new ResponsesWebSocketTransportError("aborted", "connect", "request was aborted", {
 				cause: signal.reason,
@@ -230,6 +247,7 @@ export class ResponsesWebSocketConnection {
 			await this.#joinConnect(this.#connectPromise, signal);
 			return;
 		}
+		check?.();
 		const { promise, resolve, reject } = Promise.withResolvers<void>();
 		this.#connectPromise = promise;
 		this.#rejectConnect = reject;
@@ -301,6 +319,7 @@ export class ResponsesWebSocketConnection {
 					socketOptions,
 				);
 			}
+			socketOpenObserver?.(socket, this.#options.url);
 			socket.binaryType = "nodebuffer";
 			this.#socket = socket;
 			socket.onopen = event => {
@@ -495,8 +514,9 @@ export class ResponsesWebSocketConnection {
 									}
 								}
 							: undefined,
+						exchange.check,
 					);
-					if (exchange.more) for (const frame of exchange.more) this.sendControl(frame);
+					for (const frame of exchange.more ?? []) this.sendControl(frame, undefined, exchange.check);
 				});
 				onSent?.();
 			}
@@ -587,8 +607,14 @@ export class ResponsesWebSocketConnection {
 	/**
 	 * Hand `frame` to the socket; `onSent` is called synchronously with the sent message once the socket has taken it,
 	 * and then the raw-stream observer. It runs caller code, so it hears of no frame that a refused send kept back.
+	 * `check` is the frame's send check, asked after the frame is encoded and the socket is found open, right before
+	 * `socket.send`: a throw refuses the frame with nothing sent.
 	 */
-	sendControl(frame: Record<string, unknown>, onSent?: (payload: string | Uint8Array) => void): void {
+	sendControl(
+		frame: Record<string, unknown>,
+		onSent?: (payload: string | Uint8Array) => void,
+		check?: () => void,
+	): void {
 		const codec = this.#options.codec;
 		const payload = codec ? codec.encode(frame) : JSON.stringify(frame);
 		const socket = this.#socket;
@@ -597,6 +623,7 @@ export class ResponsesWebSocketConnection {
 				cause: this.#closedError?.cause,
 			});
 		}
+		check?.();
 		const arrived: (() => void)[] = [];
 		this.#reportsAfterSend = arrived;
 		try {
