@@ -88,6 +88,7 @@ fn credential(name: &[u8]) -> bool {
 }
 
 /// Shared credential basename policy for host change tracking and jfind.
+#[cfg_attr(test, allow(dead_code, reason = "reached only from JavaScript, through napi"))]
 #[napi]
 pub fn is_credential_file_name(name: String) -> bool {
 	credential(name.as_bytes())
