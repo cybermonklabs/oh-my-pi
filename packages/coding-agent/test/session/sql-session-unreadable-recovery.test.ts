@@ -407,13 +407,12 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}
 
 		// A write whose answer the store lost: the store kept a receipt of it and finds its own write there under the row
-		// lock (see SqlSessionStorageBackend.#receipts), so the next write would send only what the file lacks. But the
-		// subagent still holds its pin of the read it adopted (SessionStorage.pinRevision), whose outcome the lost answer
-		// left unknown: the next write reads the row, finds it changed and is refused as a pinned refusal, before any
-		// read-back, so the transcript moves to a sibling then, each entry once. SQLite answers in this process and loses
-		// no answer.
+		// lock (see SqlSessionStorageBackend.#receipts), so the next write sends only what the file lacks. The lost write
+		// told the revision it leaves before its commit (JournalPin.landed), and the subagent's next write sends that
+		// write's text again first: it takes that revision as its base, so the transcript stays in its file, each entry
+		// once, and no read-back runs. SQLite answers in this process and loses no answer.
 		if (adapter === "postgres")
-			it("keeps each entry of a subagent once under OMP_SESSION_EXCLUSIVE=1 when the store went away before it answered the subagent's own write that its pin guarded, moving its transcript to a sibling", async () => {
+			it("keeps each entry of a subagent once under OMP_SESSION_EXCLUSIVE=1 when the store went away before it answered the subagent's own write that its pin guarded, in its own file", async () => {
 				const exits = exclusiveExits();
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const link = new Link();
@@ -430,7 +429,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				subagent.appendMessage(userTurn("stored without an answer"));
 				await settled(subagent.flush());
 				link.away = false;
-				// A read-back would take the store away, as in the rows above: the pinned refusal moves the file first.
+				// A read-back would take the store away, as in the rows above; the resend of the lost write needs none.
 				onNextReadBack(storage, child, "after", () => {
 					link.away = true;
 				});
@@ -456,8 +455,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					flushed: "stored",
 					closed: "stored",
 					exits: 0,
-					left: ["stored without an answer", "the subagent's turn"],
-					beside: true,
+					left: ["mine", "stored without an answer", "the subagent's turn"],
+					beside: false,
 					moved: ["mine", "stored without an answer", "the subagent's turn"],
 					id: ID,
 					session: ["before", "the session goes on"],
