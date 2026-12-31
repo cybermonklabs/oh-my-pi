@@ -991,10 +991,13 @@ fn fifo_opens_through_a_cancellable_view_wait_for_a_writer_and_observe_the_token
 		token.cancel();
 	});
 	// No other test's process spawn or fork is under way while the open waits
-	// ([`SPAWNS`]): a child's copy of the writer above would end it. The time
+	// ([`SPAWNS`]): a child's copy of the writer above would end it, as would
+	// a drop's copy of the descriptor table made while the writer was open,
+	// which is closed first (`fifo_seam::wait_for_table_copies`). The time
 	// the open takes is counted from then, not from before a wait for the
 	// lock.
 	let no_spawn = SPAWNS.read();
+	crate::fs::fifo_seam::wait_for_table_copies();
 	let started = std::time::Instant::now();
 	let err = mark.run(|| scoped.open(&fifo)).unwrap_err();
 	drop(no_spawn);
@@ -1306,9 +1309,12 @@ fn fifo_write_opens_through_a_cancellable_view_wait_for_a_reader_and_observe_the
 			token.cancel();
 		});
 		// No other test's process spawn or fork is under way while the open
-		// waits ([`SPAWNS`]): a child's copy of the reader above would end it.
+		// waits ([`SPAWNS`]): a child's copy of the reader above would end it,
+		// as would a drop's copy of the descriptor table made while the reader
+		// was open, which is closed first (`fifo_seam::wait_for_table_copies`).
 		// The time the open takes is counted from then.
 		let no_spawn = SPAWNS.read();
+		crate::fs::fifo_seam::wait_for_table_copies();
 		let started = std::time::Instant::now();
 		let err = mark.run(|| scoped.open_with(&fifo, &redirect)).unwrap_err();
 		drop(no_spawn);
@@ -2199,17 +2205,22 @@ fn change_collector_reports_each_flush_once() {
 /// second later on a loaded node, while a FIFO helper whose look waits that
 /// long for this is left by its drop (`fifo::LEAVE_AFTER`). A forked child
 /// that runs no `exec` is waited for while this is held. A test that holds
-/// it for writing looks at its own FIFO without taking it again.
+/// it for writing looks at its own FIFO without taking it again. A drop's
+/// copy of the descriptor table, which holds each open file the same way
+/// until it is closed, is waited for apart
+/// (`fifo_seam::wait_for_table_copies`).
 #[cfg(unix)]
 pub(crate) static SPAWNS: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
 
 /// Whether the FIFO at `path` has a reader: a write-only open that does not
 /// wait fails with ENXIO when it has none. No process spawn is under way
-/// meanwhile ([`SPAWNS`]).
+/// meanwhile ([`SPAWNS`]), and no drop's copy of the descriptor table is
+/// being made (`fifo_seam::wait_for_table_copies`).
 #[cfg(unix)]
 fn fifo_has_reader(path: &Path) -> bool {
 	use std::os::unix::fs::OpenOptionsExt;
 	let _no_spawn = SPAWNS.read();
+	crate::fs::fifo_seam::wait_for_table_copies();
 	match std::fs::OpenOptions::new()
 		.write(true)
 		.custom_flags(libc::O_NONBLOCK)
@@ -2223,11 +2234,13 @@ fn fifo_has_reader(path: &Path) -> bool {
 
 /// Whether the FIFO at `path` has a writer: a reader that does not wait reads
 /// end of file when it has none, and would block when it has one. No process
-/// spawn is under way meanwhile, as for [`fifo_has_reader`].
+/// spawn, and no drop's copy of the descriptor table, is under way meanwhile,
+/// as for [`fifo_has_reader`].
 #[cfg(unix)]
 fn fifo_has_writer(path: &Path) -> bool {
 	use std::os::unix::fs::OpenOptionsExt;
 	let _no_spawn = SPAWNS.read();
+	crate::fs::fifo_seam::wait_for_table_copies();
 	let mut reader = std::fs::OpenOptions::new()
 		.read(true)
 		.custom_flags(libc::O_NONBLOCK)
@@ -3032,7 +3045,9 @@ fn fifo_read_opens_through_a_cancellable_view_are_looked_at_only_on_gvisor() {
 	{
 		// No other test's process spawn or fork is under way while the writer
 		// is open ([`SPAWNS`]): a child that holds a copy of it would end the
-		// open on Linux too.
+		// open on Linux too, as would a drop's copy of the descriptor table
+		// made meanwhile, which is closed before the open
+		// (`fifo_seam::wait_for_table_copies`).
 		let _no_spawn = SPAWNS.read();
 		let mut writer = std::fs::OpenOptions::new()
 			.write(true)
@@ -3040,6 +3055,8 @@ fn fifo_read_opens_through_a_cancellable_view_are_looked_at_only_on_gvisor() {
 			.open(&fifo)
 			.unwrap();
 		writer.write_all(b"ab").unwrap();
+		drop(writer);
+		crate::fs::fifo_seam::wait_for_table_copies();
 	}
 	let token = CancellationToken::new();
 	let scoped = BlockingFs::native().with_cancellation(token.clone());
