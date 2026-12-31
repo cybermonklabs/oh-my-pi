@@ -846,9 +846,15 @@ fn getparam_in(ex: &mut Expander<'_, '_>, name: &[u8], defer: Defer) -> X<Option
 	// A module's parameter exists while its module provides it (and
 	// autoloads the module when it is an autoload stub).
 	let mut pstate = zsh_module::ParamState::default();
+	// The module of an autoload stub failed to load: the stub stays.
+	let mut stub = None;
 	if sp.is_some_and(|s| s.module().is_some()) {
 		match zsh_module::param_state(ex, name)? {
-			Some(s) => pstate = s,
+			Some(zsh_module::ModParam::Present(s)) => pstate = s,
+			Some(zsh_module::ModParam::Stub(module)) => {
+				sp = None;
+				stub = Some(module);
+			},
 			None => sp = None,
 		}
 	}
@@ -880,9 +886,24 @@ fn getparam_in(ex: &mut Expander<'_, '_>, name: &[u8], defer: Defer) -> X<Option
 	};
 	// An autoload stub of a parameter no module of the engine defines
 	// (`zmodload -ap`): loading its module fails to define it.
-	if sp.is_none() && attrs.is_none() && zsh_module::param_stub(ex.cx.store, ex.vp, name)? {
-		zsh_module::param_present(ex, name)?;
-		return Ok(None);
+	if sp.is_none()
+		&& attrs.is_none()
+		&& stub.is_none()
+		&& zsh_module::param_stub(ex.cx.store, ex.vp, name)?
+	{
+		match zsh_module::param_state(ex, name)? {
+			Some(zsh_module::ModParam::Stub(module)) => stub = Some(module),
+			_ => return Ok(None),
+		}
+	}
+	// zsh `loadparamnode` gives the stub a failed load leaves: a scalar
+	// holding its module's name.
+	if let Some(module) = stub
+		&& attrs.is_none()
+	{
+		let mut p = Param::new(name, PmFlags::SCALAR);
+		p.value = PValue::Scalar(module);
+		return Ok(Some(p));
 	}
 	if let Some(sp) = sp
 		&& !sp.is_plain()
