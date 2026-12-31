@@ -328,6 +328,8 @@ describe("implicit host retention", () => {
 		vi.useFakeTimers();
 		const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
 		const streamSpy = vi.spyOn(builtins, "streamAntigravityCli");
+		// This case counts timers by their length, and the stream watchdogs default to that of the host's idle timer.
+		const base = { apiKey: "test-token", streamFirstEventTimeoutMs: 0, streamIdleTimeoutMs: 0 };
 		const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 		const waitForDispose = async (disposeSpy: { mock: { results: { value: unknown }[] } }) => {
 			for (let i = 0; i < 1000; i++) {
@@ -340,7 +342,7 @@ describe("implicit host retention", () => {
 			throw new Error("Expected AgyHost.dispose() to be called");
 		};
 
-		const ordinaryCall = completeSimple(model, { messages: [user("hello")] }, { apiKey: "test-token" });
+		const ordinaryCall = completeSimple(model, { messages: [user("hello")] }, base);
 		const ordinaryFake = await ordinaryState.started.next();
 		const ordinaryPrompt = await ordinaryFake.prompts.next();
 		const ordinaryStore = conversationStorePath(ordinaryState.dir, ordinaryFake.currentId);
@@ -357,11 +359,7 @@ describe("implicit host retention", () => {
 
 		root = oneOffMintedState.dir;
 		const mintedDispose = vi.spyOn(oneOffMintedState.host, "dispose");
-		const mintedCall = completeSimple(
-			model,
-			{ messages: [user("summarize")] },
-			{ apiKey: "test-token", oneOff: true },
-		);
+		const mintedCall = completeSimple(model, { messages: [user("summarize")] }, { ...base, oneOff: true });
 		const mintedFake = await oneOffMintedState.started.next();
 		const mintedPrompt = await mintedFake.prompts.next();
 		const mintedStore = conversationStorePath(oneOffMintedState.dir, mintedFake.currentId);
@@ -387,7 +385,7 @@ describe("implicit host retention", () => {
 		const explicitCall = completeSimple(
 			model,
 			{ messages: [user("title")] },
-			{ apiKey: "test-token", sessionId: ordinaryOptions!.sessionId, oneOff: true },
+			{ ...base, sessionId: ordinaryOptions!.sessionId, oneOff: true },
 		);
 		const explicitFake = await oneOffExplicitState.started.next();
 		const explicitPrompt = await explicitFake.prompts.next();
