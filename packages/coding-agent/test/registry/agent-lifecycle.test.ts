@@ -92,16 +92,20 @@ function wakeStateStub(homedOn = "main") {
 
 /**
  * A real handle of a session homed on worker `w1`, over a fake link to it. The home answers `ircWakesPendingNow` with
- * `answer` and a prompt with `turn`; `calls` lists the methods called on it.
+ * `answer`, a prompt with `turn`, and a method in `handlers` with what its handler returns; `calls` lists the methods
+ * called on it. `handle` is the handle itself, for patches the home publishes.
  */
 function workerHomedSession(key: string) {
 	const answer = Promise.withResolvers<boolean>();
 	const turn = Promise.withResolvers<boolean>();
 	const calls: string[] = [];
+	const handlers: Record<string, () => unknown> = {};
 	const host: RemoteObject<SessionHostProtocol> = {
 		id: 1,
 		call: (async (method: string) => {
 			calls.push(method);
+			const handler = handlers[method];
+			if (handler) return handler();
 			if (method === "ircWakesPendingNow") return answer.promise;
 			if (method === "prompt") return turn.promise;
 			if (method === "dispose") return undefined;
@@ -113,7 +117,7 @@ function workerHomedSession(key: string) {
 		notify: () => {},
 	};
 	const { sessionStats, effectiveExtensionRoots, hasPendingWake, ...state } = emptyMirrorState();
-	const remote = new RemoteAgentSession({
+	const handle = new RemoteAgentSession({
 		key: `w1:${key}`,
 		home: "w1",
 		agentId: key,
@@ -126,7 +130,7 @@ function workerHomedSession(key: string) {
 		},
 		messages: [],
 	});
-	return { session: remote as unknown as AgentSession, answer, turn, calls };
+	return { session: handle as unknown as AgentSession, handle, answer, turn, calls, handlers };
 }
 
 /** Settle a chain of awaits across the fake link (call → host client → handle → park). */
@@ -415,6 +419,27 @@ describe("AgentLifecycleManager", () => {
 			await flushAsync();
 			expect(isLive("Kept-Old")).toBe(true);
 			expect(registry.get("Kept-New")).toMatchObject({ status: "parked", session: null });
+		});
+
+		it("parks the other idle agent when a person's prompt keeps the agent the cap was parking and the prompt fails before its turn", async () => {
+			// Homed on another thread: the cap's park asks the home for its wakes, and waits for the answer.
+			const remote = workerHomedSession("Prompted-Old");
+			adoptIdle("Prompted-Old", 1, remote.session);
+			adoptIdle("Prompted-New", 1);
+			await settleLink();
+			expect(remote.calls).toEqual(["ircWakesPendingNow"]);
+
+			// A person types into the focused agent meanwhile: the prompt goes to its session directly.
+			const prompting = remote.session.prompt("go on");
+			remote.answer.resolve(false);
+			await settleLink();
+			// The prompt fails before its turn starts (a preflight refusal): no status changes.
+			remote.turn.reject(new Error("refused before the turn"));
+			await expect(prompting).rejects.toThrow("refused before the turn");
+			await settleLink();
+			expect(isLive("Prompted-Old")).toBe(true);
+			expect(registry.get("Prompted-New")).toMatchObject({ status: "parked", session: null });
+			expect(remote.calls).not.toContain("dispose");
 		});
 
 		it("a cap <= 0 never parks", async () => {
@@ -1206,6 +1231,27 @@ describe("AgentLifecycleManager", () => {
 		await settleLink();
 		expect(registry.get("Home-Runs")).toMatchObject({ status: "running", session: remote.session });
 		expect(remote.calls).toEqual(["ircWakesPendingNow"]);
+	});
+
+	it("keeps a session homed on another thread whose retry its home scheduled while its park waits for the home", async () => {
+		vi.useFakeTimers();
+		const remote = workerHomedSession("Retried");
+		// The home answers a retry once it has scheduled the continuation, and publishes its turn state first.
+		remote.handlers.retry = () => {
+			remote.handle.applyPatch({ turnInFlight: true });
+			return true;
+		};
+		registerIdleSub("Retried", remote.session);
+		lifecycle.adopt("Retried", { idleTtlMs: TTL });
+		vi.advanceTimersByTime(TTL);
+		await settleLink();
+
+		// A person presses retry on the focused agent; its call returns before the continuation runs.
+		expect(await remote.session.retry()).toBe(true);
+		remote.answer.resolve(false);
+		await settleLink();
+		expect(registry.get("Retried")).toMatchObject({ status: "idle", session: remote.session });
+		expect(remote.calls).toEqual(["ircWakesPendingNow", "retry"]);
 	});
 
 	it("parks a session homed on another thread when nothing starts a turn while its park waits for the home", async () => {
