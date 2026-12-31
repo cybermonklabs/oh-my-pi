@@ -269,8 +269,8 @@ function sm1Recovered(claims: boolean, size: "same" | "other", first: FirstWrite
 
 const SM3_ARMS = {
 	a: "no other write, the cleanup removes the row",
-	b: "a second store appends before the cleanup's read, the row and the turn stay",
-	c: "a second store appends between the cleanup's read and its delete, the row and the turn stay",
+	b: "a second store appends after the id check, before the cleanup, the row and the turn stay",
+	c: "a second store appends right before the cleanup's delete, the row and the turn stay",
 } as const;
 
 const SM3_EXPECTED = {
@@ -278,7 +278,7 @@ const SM3_EXPECTED = {
 	b: {
 		status: "owned-elsewhere",
 		created: true,
-		peer: "before the cleanup's read",
+		peer: "after the id check",
 		row: "kept with the turn",
 		other: "kept",
 	},
@@ -604,7 +604,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 	});
 
 	// SM3: claims off. createWithSessionId withdraws when another session names its id; its cleanup removes the row only
-	// while the row holds what the creation wrote. Another launch writes a session naming the id right after the
+	// while the row is the revision the creation's insert left. Another launch writes a session naming the id right after the
 	// creation's write, and the created path comes from that write, so the row is read whether or not the cleanup deletes.
 	describe.skipIf(!url)(`SM3 creation cleanup (${adapter})`, () => {
 		for (const arm of ["a", "b", "c"] as const) {
@@ -647,27 +647,14 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 								if (created !== undefined && !checked) {
 									checked = true;
 									events.push("id check");
+									// Arm b's barrier: the look found the other launch, and the cleanup comes next.
+									if (arm === "b") await append("after the id check");
 								}
 								return rows;
 							},
 						});
 					}
-					// Arm b's barrier: the cleanup's read of the created row (the base makes none).
-					const realRead = store.readText.bind(store) as unknown as (
-						file: string,
-						view?: "stored",
-					) => Promise<unknown>;
-					Object.defineProperty(store, "readText", {
-						configurable: true,
-						value: async (file: string, view?: "stored") => {
-							if (checked && file === created && view === "stored") {
-								events.push("cleanup read");
-								if (arm === "b" && peer === "none") await append("before the cleanup's read");
-							}
-							return realRead(file, view);
-						},
-					});
-					// Arm c's barrier, and arm b's on a build with no read: the cleanup's delete of the created row.
+					// Arm c's barrier: the cleanup's delete of the created row.
 					const realDelete = store.deleteSessionWithArtifacts.bind(store);
 					Object.defineProperty(store, "deleteSessionWithArtifacts", {
 						configurable: true,
