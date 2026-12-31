@@ -182,11 +182,9 @@ fn pool_words(pool: &mut Vec<BString>, words: &mut Vec<BString>) {
 }
 
 /// A command name the engine runs as a path rather than looking up: it has
-/// a `/`, or, on Windows, a `\`.
+/// a `/`, or, on Windows, a `\` or a drive ([`probe::names_a_path`]).
 fn names_path(k: &Kernel, name: &[u8]) -> bool {
-	name.contains(&b'/')
-		|| (k.engine.config().platform == crate::bash::ids::Platform::Windows
-			&& name.contains(&b'\\'))
+	probe::names_a_path(name, k.engine.config().platform)
 }
 
 /// The arguments of `argv` that are job specs naming a job of `vp` that runs
@@ -2488,7 +2486,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 						.map(|(p, _)| absolute(&vp.cwd, &p))
 						.into_iter()
 						.chain(
-							(vp.mode.dialect() == crate::bash::ids::Dialect::Zsh && name.contains(&b'/'))
+							(vp.mode.dialect() == crate::bash::ids::Dialect::Zsh && names_path(k, &name))
 								.then(|| absolute(&vp.cwd, &name)),
 						)
 						.collect();
@@ -2524,7 +2522,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 				// (with a slash).
 				if !preferred
 					&& !temp_path
-					&& (!zsh || (!refused && !name.contains(&b'/')))
+					&& (!zsh || (!refused && !names_path(k, &name)))
 					&& state::option(&mut k.root, cx.store, vp, crate::bash::store::OptId::Hashall)
 						.unwrap_or(true)
 				{
@@ -2710,7 +2708,7 @@ fn stage_runs_in_shell(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> bool 
 		let Some(name) = st(vp).argv.get(at).cloned() else {
 			return false;
 		};
-		if name.contains(&b'/') {
+		if names_path(k, &name) {
 			return false;
 		}
 		if via == Via::Plain
@@ -3520,13 +3518,15 @@ fn zsh_restricted_external(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line
 	if !state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Restricted).unwrap_or(false) {
 		return false;
 	}
+	// A name by a path (on Windows a `\` or a drive too) is refused.
+	let platform = k.engine.config().platform;
 	let s = st(vp);
 	let what = s
 		.assigns
 		.iter()
 		.map(|(n, _)| n)
 		.find(|n| super::zsh::params::is_restricted(n))
-		.or_else(|| Some(&s.argv[0]).filter(|a| a.contains(&b'/')))
+		.or_else(|| Some(&s.argv[0]).filter(|a| probe::names_a_path(a, platform)))
 		.cloned();
 	let Some(what) = what else {
 		return false;

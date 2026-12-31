@@ -65,7 +65,7 @@ use super::{Child, ToolConfig, Turn, signal_os};
 use crate::{
 	bash::{
 		CallOutcome, ExecRefusal, IntrinsicId, Lineage, ModeId, Platform, RunId, RunStdio, Script,
-		ShellApi, SigTarget, Signal, ToolCall, VprocSel,
+		ShellApi, SigTarget, Signal, ToolCall, VprocSel, names_a_path,
 	},
 	extras::Done,
 	sys::StdFile,
@@ -755,7 +755,7 @@ impl Lookup {
 		if has_separator(name) {
 			// A path runs as written, as the shell runs it: no `PATHEXT`
 			// spelling.
-			return match executable(cwd.join(name), cwd, &[]) {
+			return match executable(at_cwd(cwd, name), cwd, &[]) {
 				Some(Candidate::Runs(path)) => Ok(path),
 				Some(Candidate::Denied) => Err(io::ErrorKind::PermissionDenied.into()),
 				None => Err(io::ErrorKind::NotFound.into()),
@@ -769,7 +769,9 @@ impl Lookup {
 		};
 		let mut denied = false;
 		for dir in std::env::split_paths(self.path_for(changes)) {
-			match executable(cwd.join(dir).join(name), cwd, &extensions) {
+			// A drive-relative entry (`C:bin`) is at the shell's directory,
+			// as the shell's own search reads it.
+			match executable(at_cwd(cwd, dir.as_os_str()).join(name), cwd, &extensions) {
 				Some(Candidate::Runs(path)) => return Ok(path),
 				Some(Candidate::Denied) => denied = true,
 				None => {},
@@ -852,9 +854,33 @@ pub(super) enum Builtin {
 	Added,
 }
 
+/// Whether `name` names a path, so no `PATH` search finds it: as for any
+/// command name ([`names_a_path`]).
 fn has_separator(name: &OsStr) -> bool {
-	let bytes = name.as_encoded_bytes();
-	bytes.contains(&b'/') || (cfg!(windows) && bytes.contains(&b'\\'))
+	names_a_path(name.as_encoded_bytes(), Platform::current())
+}
+
+/// `name` at `cwd`, the shell's working directory, as the shell reads it
+/// ([`absolute_on`](crate::bash::absolute_on)): on Windows a drive-relative
+/// name (`C:file`) is that drive's current directory, `cwd` on the drive
+/// `cwd` is on (a verbatim `\\?\C:\…` one too), else the drive's root, where
+/// [`Path::join`] would leave it to the process's own. The join is the
+/// host's, so a verbatim `cwd` keeps its `\` separators.
+pub(super) fn at_cwd(cwd: &Path, name: &OsStr) -> PathBuf {
+	#[cfg(windows)]
+	if let Some((drive, rest)) = crate::bash::drive_relative(name.as_encoded_bytes()) {
+		// SAFETY: `rest` follows the ASCII `X:` that starts `name`, an
+		// `OsStr`, so it is a valid encoded tail of it.
+		let rest = Path::new(unsafe { OsStr::from_encoded_bytes_unchecked(rest) });
+		let on_cwd = crate::bash::windows_drive(cwd.as_os_str().as_encoded_bytes())
+			.is_some_and(|d| d.eq_ignore_ascii_case(&drive));
+		return if on_cwd {
+			cwd.join(rest)
+		} else {
+			PathBuf::from(format!("{}:\\", char::from(drive))).join(rest)
+		};
+	}
+	cwd.join(name)
 }
 
 /// A file found for a command name.
@@ -1283,5 +1309,21 @@ mod tests {
 			std::fs::write(dir.join("notes.txt"), b"plain\n").expect("notes.txt");
 			assert!(matches!(executable(dir.join("notes.txt"), dir, &[]), Some(Candidate::Denied)));
 		}
+	}
+
+	/// A drive-relative name (`C:bin`) is at the working directory on its
+	/// drive, a verbatim `\\?\C:\…` one too, else at the drive's root; any
+	/// other name joins as before (the controls).
+	#[cfg(windows)]
+	#[test]
+	fn a_drive_relative_name_is_at_the_working_directory_on_its_drive() {
+		let at = |cwd: &str, name: &str| at_cwd(Path::new(cwd), OsStr::new(name));
+		assert_eq!(at(r"C:\session", "C:bin"), PathBuf::from(r"C:\session\bin"));
+		assert_eq!(at(r"c:\session", "C:bin"), PathBuf::from(r"c:\session\bin"));
+		assert_eq!(at(r"\\?\C:\session", "C:bin"), PathBuf::from(r"\\?\C:\session\bin"));
+		assert_eq!(at(r"C:\session", "D:bin"), PathBuf::from(r"D:\bin"));
+		assert_eq!(at(r"\\server\share", "C:bin"), PathBuf::from(r"C:\bin"));
+		assert_eq!(at(r"C:\session", "bin"), PathBuf::from(r"C:\session\bin"));
+		assert_eq!(at(r"C:\session", r"D:\bin"), PathBuf::from(r"D:\bin"));
 	}
 }
