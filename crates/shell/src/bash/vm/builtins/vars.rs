@@ -3780,7 +3780,6 @@ pub fn unset(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		if var.is_none()
 			&& index.is_none()
 			&& !o.has(b'n')
-			&& (o.has(b'v') || ctx.function(name)?.is_none())
 		{
 			flush_for_bash_search_var(ctx, name)?;
 		}
