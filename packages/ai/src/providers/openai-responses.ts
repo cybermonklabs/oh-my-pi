@@ -1063,6 +1063,7 @@ const streamOpenAIResponsesOnce = (
 							throw new Error("OpenAI responses WebSocket requests do not support background: true");
 						}
 						const lease = webSocketLease!;
+						const onWireRequest = options?.onWireRequest;
 						return lease.session.events(requestParams, {
 							signal: requestSignal,
 							chain: isOpenAIResponsesWebSocketChainEnabled(options, model) && !lease.chainDisabled,
@@ -1073,6 +1074,9 @@ const streamOpenAIResponsesOnce = (
 								sentInput = input;
 							},
 							onSent: () => options?.onSend?.(model),
+							onWire: onWireRequest
+								? (url, wireHeaders, payload) => onWireRequest("websocket", model, url, wireHeaders, payload)
+								: undefined,
 						});
 					}
 					const headersWithTimeout = withStainlessTimeout(headers, requestTimeoutMs);

@@ -2101,8 +2101,14 @@ async function openCodexWebSocketTransport(
 			});
 		const notification = websocketConnection.notifyHandshake(options?.onResponse, model);
 		if (notification) await notification;
+		const onWireRequest = options?.onWireRequest;
 		const eventStream = websocketConnection.streamRequest(
-			{ send: withCodexRoutingFieldsFirst(websocketRequest) },
+			{
+				send: withCodexRoutingFieldsFirst(websocketRequest),
+				onWire: onWireRequest
+					? (url, wireHeaders, payload) => onWireRequest("websocket", model, url, wireHeaders, payload)
+					: undefined,
+			},
 			timeouts,
 			requestSetup.requestSignal,
 			onSseEvent,
@@ -4121,7 +4127,11 @@ interface CodexWebSocketRequestTimeouts {
 
 /** What {@link CodexWebSocketConnection.streamRequest} puts on the wire before reading a response. */
 type CodexWebSocketExchange =
-	| { send: Record<string, unknown> }
+	| {
+			send: Record<string, unknown>;
+			/** Sees the request frame's exact message once the socket took it. */
+			onWire?: (url: string, headers: Record<string, string>, payload: string | Uint8Array) => void;
+	  }
 	/** Read the successor the server creates from accepted steering; nothing is sent. */
 	| { attachSteerIds: readonly string[] };
 

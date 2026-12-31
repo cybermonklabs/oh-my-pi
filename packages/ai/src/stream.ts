@@ -1776,6 +1776,7 @@ function mapOptionsForApi<TApi extends Api>(
 		routeChosen: options?.routeChosen,
 		onPayload: options?.onPayload,
 		onSend: options?.onSend,
+		onWireRequest: options?.onWireRequest,
 		onResponse: options?.onResponse,
 		onSseEvent: options?.onSseEvent,
 		onProviderRetry: options?.onProviderRetry,
