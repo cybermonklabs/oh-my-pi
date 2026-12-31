@@ -85,14 +85,17 @@ impl OsPipe {
 		self.0.poll_flush(cx)
 	}
 
-	/// Bytes waiting to be read: in the pipe, plus (Windows) those a
-	/// finished read holds for the next [`OsPipe::poll_read`].
+	/// Ready with the bytes a read takes without waiting for more to be
+	/// written: those in the pipe, plus (Windows) those of a finished read
+	/// held for the next [`OsPipe::poll_read`] and those of the read in
+	/// flight, which it ends to count them. A Windows named pipe that has
+	/// not chosen its instance yet counts none.
 	#[cfg_attr(
 		unix,
-		allow(clippy::needless_pass_by_ref_mut, reason = "Windows collects a finished read")
+		allow(clippy::needless_pass_by_ref_mut, reason = "Windows ends its read in flight")
 	)]
-	pub fn available(&mut self) -> io::Result<usize> {
-		self.0.available()
+	pub fn poll_available(&mut self, cx: &Context<'_>) -> Poll<io::Result<usize>> {
+		self.0.poll_available(cx)
 	}
 
 	/// Our end of a `named_pipe` the child reads, before there is data
@@ -371,8 +374,8 @@ mod imp {
 			Poll::Ready(Ok(()))
 		}
 
-		pub fn available(&self) -> io::Result<usize> {
-			waiting(&self.file)
+		pub fn poll_available(&self, _cx: &Context<'_>) -> Poll<io::Result<usize>> {
+			Poll::Ready(waiting(&self.file))
 		}
 	}
 
@@ -842,9 +845,9 @@ mod imp {
 	use parking_lot::Mutex;
 	use windows_sys::Win32::{
 		Foundation::{
-			ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_CONNECTED,
-			ERROR_PIPE_NOT_CONNECTED, FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE,
-			INVALID_HANDLE_VALUE, STATUS_PENDING,
+			ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_OPERATION_ABORTED,
+			ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, FILETIME, GENERIC_READ, GENERIC_WRITE,
+			HANDLE, INVALID_HANDLE_VALUE, STATUS_PENDING,
 		},
 		Storage::FileSystem::{
 			CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES,
@@ -1051,10 +1054,13 @@ mod imp {
 			}
 		}
 
-		pub fn available(&mut self) -> io::Result<usize> {
+		pub fn poll_available(&mut self, cx: &Context<'_>) -> Poll<io::Result<usize>> {
 			match self {
-				Self::End(e) => e.available(),
-				Self::Bridge(b) => b.chosen.as_mut().map_or(Ok(0), WinEnd::available),
+				Self::End(e) => e.poll_available(cx),
+				Self::Bridge(b) => b
+					.chosen
+					.as_mut()
+					.map_or(Poll::Ready(Ok(0)), |e| e.poll_available(cx)),
 			}
 		}
 
@@ -1629,6 +1635,9 @@ mod imp {
 					self.eof = true;
 					Ok(())
 				},
+				// A read we ended ([`Self::poll_available`]) before the pipe
+				// handed it anything: not the end of the stream either.
+				Err(e) if is_os(&e, ERROR_OPERATION_ABORTED) => Ok(()),
 				Err(e) => Err(e),
 			}
 		}
@@ -1745,17 +1754,20 @@ mod imp {
 			self.poll_settle(cx)
 		}
 
-		pub fn available(&mut self) -> io::Result<usize> {
+		/// [`OsPipe::poll_available`]. A read in flight is ended first
+		/// (`CancelIoEx`) and taken with the bytes it read before its end:
+		/// the pipe hands a chunk to the read in flight as it is written, and
+		/// the read's status shows it only once its completion comes (a
+		/// completion port updates it as it hands the completion out), so no
+		/// peek sees that chunk before.
+		pub fn poll_available(&mut self, cx: &Context<'_>) -> Poll<io::Result<usize>> {
 			if self.inflight == Inflight::Reading {
-				let done = self.op.state.lock().done.take();
-				if let Some((code, moved)) = done {
-					self.inflight = Inflight::Idle;
-					let r = if code == 0 {
-						Ok(moved)
-					} else {
-						Err(io::Error::from_raw_os_error(code as i32))
-					};
-					self.took(r)?;
+				// SAFETY: the operation in flight on our open handle; once it
+				// finished, the cancel finds nothing to end.
+				unsafe { CancelIoEx(self.raw(), self.op.ov.get()) };
+				let r = std::task::ready!(self.poll_op(cx));
+				if let Err(e) = self.took(r) {
+					return Poll::Ready(Err(e));
 				}
 			}
 			let mut waiting = 0u32;
@@ -1774,11 +1786,11 @@ mod imp {
 			if ok == 0 {
 				let e = io::Error::last_os_error();
 				if !hung_up(&e) {
-					return Err(e);
+					return Poll::Ready(Err(e));
 				}
 				waiting = 0;
 			}
-			Ok(self.end - self.start + waiting as usize)
+			Poll::Ready(Ok(self.end - self.start + waiting as usize))
 		}
 
 		/// Whether a write is in flight, by the status the kernel keeps: the
