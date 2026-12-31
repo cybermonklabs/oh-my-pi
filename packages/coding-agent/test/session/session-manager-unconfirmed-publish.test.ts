@@ -18,8 +18,10 @@ import { readTerminalBreadcrumbEntry } from "@oh-my-pi/pi-coding-agent/session/s
 import {
 	defaultSessionStorage,
 	FileSessionStorage,
+	isSessionStoreOutage,
 	type SessionStorage,
 	SessionWriteConflictError,
+	SessionWriteOutcomeUnknownError,
 	setDefaultSessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
@@ -546,7 +548,12 @@ function editAsSpoolFails(manager: SessionManager): void {
 	}) as typeof fs.write);
 }
 
-/** A new session saved before its first reply: the save landed, its answer was lost, and the server is away. */
+/**
+ * A new session saved before its first reply: the save landed, its answer was lost, and the server is away. On
+ * PostgreSQL and MySQL the store cannot see the save's transaction end with the server away, so the save's outcome is
+ * unknown: the lost answer is its cause, and it is the refusal that answer was (see isSessionStoreOutage). SQLite has
+ * no such wait (a failed COMMIT is followed by the store's own ROLLBACK), so the lost answer is the failure itself.
+ */
 async function saveWithoutAnswer(
 	store: LossyStore,
 	{ beforeSave, asItLands }: { [when in "beforeSave" | "asItLands"]?: (manager: SessionManager) => void } = {},
@@ -555,7 +562,17 @@ async function saveWithoutAnswer(
 	manager.appendMessage(userMessage("the first turn"));
 	beforeSave?.(manager);
 	store.loseNextAnswer({ goesAway: true, asItLands: () => asItLands?.(manager) });
-	expect(await rejectionOf(manager.ensureOnDisk())).toMatchObject({ message: "Connection closed" });
+	const failure = await rejectionOf(manager.ensureOnDisk());
+	if (store.db.adapter === "sqlite") {
+		expect(failure).toMatchObject({ message: "Connection closed" });
+		return manager;
+	}
+	expect(failure).toBeInstanceOf(SessionWriteOutcomeUnknownError);
+	const { cause } = failure as Error;
+	expect({ cause, outage: isSessionStoreOutage(failure) }).toMatchObject({
+		cause: { message: "Connection closed" },
+		outage: isSessionStoreOutage(cause),
+	});
 	return manager;
 }
 

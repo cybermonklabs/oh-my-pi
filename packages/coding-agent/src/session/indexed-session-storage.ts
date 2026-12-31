@@ -15,6 +15,7 @@ import {
 	sessionLeaseId,
 	sessionLeaseRoot,
 	SessionWriteConflictError,
+	SessionWriteOutcomeUnknownError,
 	sessionTextLines,
 	type SessionLine,
 	type SessionStorage,
@@ -24,6 +25,7 @@ import {
 	type SessionStorageWriteOptions,
 	type TranscriptIndexSnapshot,
 	type WriteTextAtomicOptions,
+	withinReadBackDeadline,
 } from "./session-storage";
 import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
 import { eexist, enoent, SessionIndexScopeError } from "./session-storage-errors";
@@ -2319,13 +2321,22 @@ export class IndexedSessionStorage implements SessionStorage {
 				this.#dropFrame(path, mtimeMs);
 			} catch (err) {
 				const error = toError(err);
-				try {
-					if (await ready.isStored()) {
-						this.#dropFrame(path, mtimeMs);
-						return;
+				// A write whose outcome the store could not settle is not read back: the read could see the state from
+				// before a COMMIT that still lands (see SessionWriteOutcomeUnknownError).
+				if (!(error instanceof SessionWriteOutcomeUnknownError)) {
+					try {
+						// Within the store's deadline for the read-back, past which the outcome is unknown.
+						if (await withinReadBackDeadline(path, err, () => ready.isStored())) {
+							this.#dropFrame(path, mtimeMs);
+							return;
+						}
+					} catch (readError) {
+						if (readError instanceof SessionWriteOutcomeUnknownError) {
+							this.#failFrame(path, mtimeMs);
+							throw readError;
+						}
+						// Preserve the original write failure; verification was unavailable.
 					}
-				} catch {
-					// Preserve the original write failure; verification was unavailable.
 				}
 				this.#failFrame(path, mtimeMs);
 				throw error;
