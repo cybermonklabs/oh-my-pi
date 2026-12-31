@@ -528,7 +528,8 @@ const DEFAULT_PATH: &[u8] = b"/bin:/usr/bin:/usr/ucb:/usr/local/bin";
 /// `$PATH` search for `name` (zsh `findcmd`); `defpath`: search zsh's
 /// default path instead (`command -p`).
 fn findcmd(ctx: &mut Ctx<'_, '_>, name: &[u8], defpath: bool) -> Result<Option<BString>, Need> {
-	if name.contains(&b'/') {
+	// A path (on Windows a `\` or a drive too) is checked as it stands.
+	if crate::bash::vm::probe::names_a_path(name, ctx.k.engine.config().platform) {
 		let path = crate::bash::vm::probe::absolute(&ctx.vp.cwd, name);
 		return Ok((ctx.probe(Probe::Access { path, mode: 4 })? == ProbeResult::Ok(true))
 			.then(|| name.into()));

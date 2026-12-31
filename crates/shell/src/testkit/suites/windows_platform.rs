@@ -87,6 +87,70 @@ fn an_imported_username_is_no_lossy_crossing() {
 	assert_eq!(err, "");
 }
 
+/// A drive-relative name (`C:probe.exe`) names a path, the working directory
+/// on drive C, for every lookup, as running it does: bash's `command -v`,
+/// `type` and `hash`, zsh's `whence`, and zsh under `PATH_DIRS`, which
+/// tries a name that names a path (a `\` one too) as it stands before the
+/// `PATH` directories. `PATH` holds no such file. (On a Windows host:
+/// a name is made absolute for the host it runs on.)
+#[cfg(windows)]
+#[test]
+fn a_drive_relative_name_is_a_path_for_every_lookup() {
+	use std::sync::{Arc, Mutex};
+
+	use crate::bash::SpawnSpec;
+
+	let run = |mode: ModeId, src: &str| {
+		let spawned: Arc<Mutex<Vec<BString>>> = Arc::default();
+		let seen = Arc::clone(&spawned);
+		let fs = crate::testkit::MemFs::new();
+		fs.add_file("C:/w/probe.exe", b"", 0o755);
+		fs.add_file("C:/w/sub\\probe.exe", b"", 0o755);
+		let host = FakeHost::new()
+			.with_fs(fs)
+			.with_spawner(Box::new(move |spec: SpawnSpec<'_>| {
+				seen
+					.lock()
+					.expect("spawn log")
+					.push(BString::from(spec.path.to_vec()));
+				Err(std::io::Error::other("spawned"))
+			}));
+		let argv0 = if mode == ModeId::Zsh { "zsh" } else { "bash" };
+		let init = ShellInit {
+			mode,
+			argv0: argv0.into(),
+			env: vec![
+				(BString::from("PATH"), BString::from("C:/empty")),
+				(BString::from("PATHEXT"), BString::from(".EXE")),
+			],
+			cwd: BString::from("C:/w"),
+			..ShellInit::default()
+		};
+		let cfg = EngineConfig { platform: Platform::Windows, ..EngineConfig::default() };
+		let mut rig = Rig::with_config(host, init, cfg);
+		rig.run(Script::command(src.as_bytes().to_vec()), Fault::None);
+		let out = String::from_utf8_lossy(&rig.host.stdout.bytes()).into_owned();
+		let spawned = spawned.lock().expect("spawn log").clone();
+		(out, spawned)
+	};
+	let (out, _) = run(
+		ModeId::Bash,
+		"v=$(command -v C:probe.exe); a=$?; v=$(type C:probe.exe); b=$?; hash C:probe.exe; c=$?; \
+		 echo $a $b $c",
+	);
+	assert_eq!(out, "0 0 0\n", "bash: `command -v`, `type`, `hash`");
+	let (out, spawned) = run(
+		ModeId::Zsh,
+		"v=$(whence C:probe.exe); print -r -- $?; setopt PATH_DIRS; C:probe.exe; 'sub\\probe.exe'",
+	);
+	assert_eq!(out, "0\n", "zsh: `whence`");
+	assert_eq!(
+		spawned,
+		[BString::from("C:/w/probe.exe"), BString::from("C:/w/sub\\probe.exe")],
+		"zsh under PATH_DIRS"
+	);
+}
+
 /// Run `src` in `mode` on a `platform` engine; stdout.
 fn run_on(mode: ModeId, platform: Platform, src: &str) -> String {
 	let argv0 = if mode == ModeId::Zsh { "zsh" } else { "bash" };
