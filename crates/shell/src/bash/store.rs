@@ -1448,7 +1448,8 @@ impl Attrs {
 	pub const ZSH_FLOAT_E: Self = Self(1 << 13);
 	/// zsh `-F`: float, fixed output.
 	pub const ZSH_FLOAT_F: Self = Self(1 << 14);
-	/// zsh `-h`: hide a special's specialness in a local.
+	/// zsh `-h` (`PM_HIDE`): a local made over a special so marked is an
+	/// ordinary parameter ([`Self::ZSH_ORDINARY`]).
 	pub const ZSH_HIDE: Self = Self(1 << 20);
 	/// zsh `-H`: hide the value in listings.
 	pub const ZSH_HIDEVAL: Self = Self(1 << 21);
@@ -1464,6 +1465,13 @@ impl Attrs {
 	pub const ZSH_LOCAL_SPECIAL: Self = Self(1 << 50);
 	/// Every zsh-only attribute (bash writes do not apply them).
 	pub const ZSH_ONLY: Self = Self(0x3f_e000);
+	/// zsh on a variable a scope binds: a local of a special's name that is
+	/// an ordinary parameter, not the special (zsh `typeset_single` without
+	/// `newspecial`: `local -h PATH`, or `local PATH` where the visible
+	/// `PATH` carries [`Self::ZSH_HIDE`]). The special's own uses (a command
+	/// search) read past it. Shares its bit with the function-only
+	/// [`Self::ZSH_ZSHSTORED`].
+	pub const ZSH_ORDINARY: Self = Self(1 << 49);
 	/// zsh/param/private on a variable: a private parameter (`private`,
 	/// `local -P`), visible only in the function scope binding it, not in
 	/// the functions that function calls. Shares its bit with the
