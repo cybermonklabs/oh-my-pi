@@ -367,7 +367,7 @@ mod tests {
 					.iter()
 					.zip(want)
 					.position(|(a, b)| a != b)
-					.unwrap_or(got.len().min(want.len()));
+					.unwrap_or_else(|| got.len().min(want.len()));
 				panic!(
 					"{name}: dump differs from zsh's at byte {at} (word {}): got {} bytes, want {}",
 					at / 4,

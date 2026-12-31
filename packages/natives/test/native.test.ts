@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -26,6 +27,8 @@ import {
 	PtySession,
 	parseKey,
 	pdfToMarkdown,
+	ReadSkip,
+	readFileBeneath,
 	type RenderHtmlOptions,
 	renderHtml,
 	summarizeCode,
@@ -35,6 +38,7 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "../native/index.js";
+import { nativeAddonStatus } from "../native/loader-state.js";
 import { evalScript, spawnText, useTempDirs } from "./helpers/tnatives1";
 
 const addonUrl = new URL("../native/index.js", import.meta.url).href;
@@ -260,6 +264,47 @@ describe("MessageCounter", () => {
 		const longer = { role: "user", content: `${output}tail` };
 		expect(instance.count(longer)).toBe(countTokens(longer.content, Encoding.O200kBase));
 	});
+
+	// The counter references its hooks weakly; its own object keeps them, frozen, under one read-only symbol key.
+	// Needs this PR's rust; PR CI loads main's newest or the published natives build.
+	it.skipIf(process.env.GITHUB_EVENT_NAME === "pull_request")(
+		"keeps its hooks through collection, under one hidden read-only key",
+		() => {
+			const { instance, exotic, toolCall } = counter();
+			expect(Object.keys(instance)).toEqual([]);
+			expect(JSON.stringify(instance)).toBe("{}");
+			const keys = Reflect.ownKeys(instance);
+			expect(keys).toHaveLength(1);
+			expect(typeof keys[0]).toBe("symbol");
+			const property = Object.getOwnPropertyDescriptor(instance, keys[0]);
+			expect(property).toMatchObject({ writable: false, enumerable: false, configurable: false });
+			expect(Object.isFrozen(property?.value)).toBe(true);
+			Bun.gc(true);
+			const value = { when: new Date(0) };
+			expect(toolCall(value)).toBe(countTokens(["edit", stringify(value)], Encoding.O200kBase));
+			expect(exotic).toEqual([value]);
+		},
+	);
+
+	// JS can put elements on `Array.prototype` at the hooks' indices. Neither a setter there while the counter is
+	// built nor a value there later may take the place of a hook it was given. In a child process: an indexed accessor
+	// on `Array.prototype` leaves that realm's arrays slow for good. Needs this PR's rust, as above.
+	it.skipIf(process.env.GITHUB_EVENT_NAME === "pull_request")(
+		"keeps the hooks it was given as its own elements, whatever Array.prototype holds at their indices",
+		async () => {
+			const addon = nativeAddonStatus()?.path;
+			if (!addon) throw new Error("the addon did not load");
+			const probe = path.join(import.meta.dir, "fixtures", "counter-hooks-probe.ts");
+			const { stdout, stderr, exitCode } = await spawnText([process.execPath, probe, addon], {
+				killAfterMs: 25_000,
+			});
+			if (exitCode !== 0) throw new Error(`probe exited with ${exitCode}\nstdout:\n${stdout}\nstderr:\n${stderr}`);
+			const { tokens, expected, ...hooks } = JSON.parse(stdout);
+			expect(tokens).toBe(expected);
+			expect(hooks).toEqual({ jsonHook: [true], replacement: 0, elements: ["0", "1", "2", "3", "4"] });
+		},
+		30_000,
+	);
 });
 
 describe("omp-natives", () => {
@@ -439,12 +484,8 @@ try {
 			});
 		}, 10_000);
 
-		it("delivers a completed result after the JS thread resumes past its deadline", async () => {
-			const pending = grep({ pattern: "TODO", path: testDir, timeoutMs: 1_000 });
-			blockJs(1_200);
-			await expect(pending).resolves.toMatchObject({ totalMatches: 1 });
-		});
-
+		// That a result finished before its deadline is delivered after it, with no clock to race:
+		// settle_walk_delivers_a_finished_walk_past_its_deadline in crates/natives/src/task.rs.
 		it("discards a completed result when an AbortSignal fires before settlement", async () => {
 			const controller = new AbortController();
 			const pending = grep({ pattern: "TODO", path: testDir, timeoutMs: 5_000, signal: controller.signal });
@@ -611,6 +652,48 @@ try {
 		expect(wrapTextWithAnsi("\tfoo", 4, 4)).toEqual(["\t", "foo"]);
 	});
 
+	describe("readFileBeneath", () => {
+		it("reads a glob match below the walked root and follows only the links the listing showed", async () => {
+			if (process.platform === "win32") return;
+			const base = tempDir("natives-read-beneath-");
+			const root = path.join(base, "root");
+			await fs.mkdir(path.join(root, "sub"), { recursive: true });
+			await fs.mkdir(path.join(base, "outside"), { recursive: true });
+			await fs.writeFile(path.join(root, "AGENTS.md"), "rules\n");
+			await fs.writeFile(path.join(root, "sub", "plain.txt"), "plain\n");
+			await fs.writeFile(path.join(root, "blob.bin"), new Uint8Array([0x61, 0x00, 0x62]));
+			await fs.writeFile(path.join(base, "outside", "plain.txt"), "outside\n");
+			await fs.symlink("AGENTS.md", path.join(root, "CLAUDE.md"));
+
+			const { matches } = await glob({ pattern: "**/*", path: root, fileType: FileType.File, hidden: true });
+			const byPath = new Map(matches.map(match => [match.path, match]));
+			expect(byPath.get("CLAUDE.md")?.symlink).toBe(true);
+			expect(byPath.get("AGENTS.md")?.symlink).toBeUndefined();
+
+			const read = async (match: GlobMatch, options: { maxBytes?: number; binaryProbeBytes?: number } = {}) =>
+				readFileBeneath({ root, path: match.path, followSymlink: match.symlink, ...options });
+			const utf8 = new TextDecoder();
+			expect(utf8.decode((await read(byPath.get("CLAUDE.md")!)).content)).toBe("rules\n");
+			expect(utf8.decode((await read(byPath.get("sub/plain.txt")!)).content)).toBe("plain\n");
+			expect(await read(byPath.get("AGENTS.md")!, { maxBytes: 3 })).toEqual({ size: 6, skip: ReadSkip.Large });
+			expect(await read(byPath.get("blob.bin")!, { binaryProbeBytes: 8 })).toEqual({
+				size: 3,
+				skip: ReadSkip.Binary,
+			});
+
+			// Swapped after the listing: the file for a link, and its directory for one.
+			await fs.rm(path.join(root, "AGENTS.md"));
+			await fs.symlink(path.join(base, "outside", "plain.txt"), path.join(root, "AGENTS.md"));
+			await fs.rename(path.join(root, "sub"), path.join(root, "sub.moved"));
+			await fs.symlink(path.join(base, "outside"), path.join(root, "sub"));
+			await expect(read(byPath.get("AGENTS.md")!)).rejects.toThrow(/symbolic links|os error 40/);
+			await expect(read(byPath.get("sub/plain.txt")!)).rejects.toThrow(/symbolic links|Not a directory/);
+			await expect(read({ ...byPath.get("sub/plain.txt")!, symlink: true })).rejects.toThrow(
+				/symbolic links|Not a directory/,
+			);
+		});
+	});
+
 	describe("pty", () => {
 		const options = (args: string[]) => ({
 			application: process.execPath,
@@ -701,6 +784,114 @@ try {
 			session.kill();
 			expect((await run).cancelled).toBeTrue();
 		});
+
+		// Failure mode: a program that cannot exec (a `#!` script whose interpreter is missing) is reported as a
+		// run that exited 1. The forked child that was to exec it, with no way left to report the failed exec,
+		// aborts: as a copy of this process it runs this process's crash handler, whose report ("Bun has crashed")
+		// lands in the terminal, and dumps this process's memory where core dumps are on, the run lasting as long
+		// as the dump. Needs this PR's rust; PR CI loads the published natives leaf.
+		it.skipIf(process.platform === "win32" || process.env.GITHUB_EVENT_NAME === "pull_request")(
+			"fails the spawn of a program that cannot exec with the error of its exec",
+			async () => {
+				const program = path.join(testDir, "pty-missing-interpreter");
+				await fs.writeFile(program, "#!/nonexistent/interpreter\n", { mode: 0o700 });
+				let terminal = "";
+				const outcome = await new PtySession()
+					.startArgv({ application: program, args: [], cwd: testDir, timeoutMs: 10_000 }, (error, chunk) => {
+						if (!error) terminal += chunk;
+					})
+					.then(
+						result => `ran: ${JSON.stringify(result)}`,
+						(error: Error) => error.message,
+					);
+				expect(outcome).toStartWith(`Failed to spawn PTY command: ${program}: `);
+				expect(outcome).toEndWith("(os error 2)");
+				expect(terminal).toBe("");
+			},
+		);
+
+		// Failure mode: the program inherits a descriptor this process holds without close-on-exec (one a launcher
+		// left open to it), so a pipe or socket stays open for as long as the program runs. Needs this PR's rust;
+		// PR CI loads the published natives leaf.
+		it.skipIf(process.platform !== "linux" || process.env.GITHUB_EVENT_NAME === "pull_request")(
+			"starts the program with none of this process's descriptors above stdio",
+			async () => {
+				const script = path.join(testDir, "pty-inherited-descriptor.mjs");
+				await fs.writeFile(
+					script,
+					`import { PtySession } from ${JSON.stringify(addonUrl)};\n` +
+						`const check = "if [ -e /proc/self/fd/3 ]; then echo inherited; else echo closed; fi";\n` +
+						`let terminal = "";\n` +
+						`const result = await new PtySession().startArgv(\n` +
+						`\t{ application: "/bin/sh", args: ["-c", check], timeoutMs: 10_000 },\n` +
+						`\t(error, chunk) => { if (!error) terminal += chunk; },\n` +
+						`);\n` +
+						`process.stdout.write(JSON.stringify({ exitCode: result.exitCode, terminal: terminal.trim() }));\n`,
+				);
+				// The script's process holds it as descriptor 3, without close-on-exec.
+				const held = await fs.open(path.join(testDir, "file1.ts"), "r");
+				try {
+					const child = spawn(process.execPath, [script], { stdio: ["ignore", "pipe", "ignore", held.fd] });
+					const { stdout } = child;
+					if (!stdout) throw new Error("spawn gave the script no stdout pipe");
+					let out = "";
+					stdout.on("data", chunk => {
+						out += chunk;
+					});
+					const closed = Promise.withResolvers<number | null>();
+					child.on("close", code => closed.resolve(code));
+					const exitCode = await closed.promise;
+					expect({ exitCode, out }).toEqual({
+						exitCode: 0,
+						out: JSON.stringify({ exitCode: 0, terminal: "closed" }),
+					});
+				} finally {
+					await held.close();
+				}
+			},
+		);
+
+		// Failure mode: the program is looked up otherwise than its exec looks it up: a name without a slash is not
+		// found under its own environment's `PATH`, or a relative name with a slash (`bin/check`) is looked up
+		// elsewhere than in the spawn directory; a program that is missing, a directory or not executable fails
+		// with an error that does not name it. Needs this PR's rust; PR CI loads the published natives leaf.
+		it.skipIf(process.platform === "win32" || process.env.GITHUB_EVENT_NAME === "pull_request")(
+			"finds and refuses a program as its exec does",
+			async () => {
+				const root = path.join(testDir, "pty-path-root");
+				const bin = path.join(root, "bin");
+				await fs.mkdir(bin, { recursive: true });
+				await fs.writeFile(path.join(bin, "check"), '#!/bin/sh\necho "checked $1"\n', { mode: 0o755 });
+				await fs.writeFile(path.join(bin, "plain"), "not executable\n", { mode: 0o644 });
+				const outcome = (application: string, args: string[] = []) => {
+					let terminal = "";
+					return new PtySession()
+						.startArgv(
+							{ application, args, cwd: testDir, env: { PATH: bin }, timeoutMs: 10_000 },
+							(error, chunk) => {
+								if (!error) terminal += chunk;
+							},
+						)
+						.then(
+							result => `ran: ${result.exitCode} ${terminal.trim()}`,
+							(error: Error) => error.message,
+						);
+				};
+				const refused = "Failed to spawn PTY command:";
+				expect(await outcome("check", ["it"])).toBe("ran: 0 checked it");
+				expect(await outcome("./pty-path-root/bin/check", ["it"])).toBe("ran: 0 checked it");
+				expect(await outcome("bin/check", ["it"])).toBe(
+					`${refused} bin/check: No such file or directory (os error 2)`,
+				);
+				const missing = path.join(root, "missing");
+				expect(await outcome(missing)).toBe(`${refused} ${missing}: No such file or directory (os error 2)`);
+				expect(await outcome(bin)).toBe(`${refused} ${bin}: Permission denied (os error 13)`);
+				expect(await outcome("./pty-path-root/bin/plain")).toBe(
+					`${refused} ./pty-path-root/bin/plain: Permission denied (os error 13)`,
+				);
+				expect(await outcome("nowhere")).toBe(`${refused} nowhere: No such file or directory (os error 2)`);
+			},
+		);
 
 		// Needs this PR's rust; PR CI loads the published natives leaf.
 		it.skipIf(process.env.GITHUB_EVENT_NAME === "pull_request" || process.platform === "win32")(

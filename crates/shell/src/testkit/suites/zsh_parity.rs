@@ -232,6 +232,26 @@ fn misc_local_of_a_computed_special_is_the_special_restored_at_return() {
 	);
 }
 
+/// A zsh fork copies the `$RANDOM` generator (`rand()`'s state) and the
+/// `$SECONDS` clock (`shtimer`): a child draws on from the shell's sequence
+/// without moving it, and neither side's `SECONDS=` reaches the other (the
+/// background job runs after the shell's `SECONDS=1000`). Goldens from
+/// zsh 5.9.
+#[test]
+fn misc_forks_copy_random_and_seconds() {
+	let (out, err, st) = zsh(
+		"RANDOM=7; c=$( print $RANDOM ); p=$RANDOM; [[ $c == $p ]] && print continues; RANDOM=7; \
+		 a=$RANDOM; RANDOM=7; ( : $RANDOM $RANDOM ) & wait; b=$RANDOM; [[ $a == $b ]] && print \
+		 kept; SECONDS=100; ( SECONDS=5000 ) & wait; (( SECONDS < 5000 )) && print parent; ( (( \
+		 SECONDS < 1000 )) && print child ) & SECONDS=1000; wait; print $SECONDS; x=$( SECONDS=7; \
+		 print $SECONDS ); print $x",
+	);
+	assert_eq!(
+		(out.as_str(), err.as_str(), st),
+		("continues\nkept\nparent\nchild\n1000\n7\n", "", 0)
+	);
+}
+
 #[test]
 fn misc_started_as_sh_has_no_zsh_only_specials_and_no_ties() {
 	let host = FakeHost::new();
@@ -603,6 +623,10 @@ fn trace_debug_trap_without_debug_before_cmd_runs_after_each_list() {
 }
 
 #[test]
+#[expect(
+	clippy::literal_string_with_formatting_args,
+	reason = "A zsh brace group is intentional fixture syntax, not Rust formatting."
+)]
 fn trace_functions_assignment_functions_source_and_functrace() {
 	let (out, err, st) = zsh(
 		"functions+=(a \"echo foo\"); a; functions+=(a \"echo bar\"); a; functions[b]=\"print -r \
@@ -613,6 +637,10 @@ fn trace_functions_assignment_functions_source_and_functrace() {
 }
 
 #[test]
+#[expect(
+	clippy::literal_string_with_formatting_args,
+	reason = "A zsh brace group is intentional fixture syntax, not Rust formatting."
+)]
 fn trace_ps4_command_stack_and_braceless_bodies_keep_the_callers_line() {
 	let (out, err, st) = zsh(
 		"PS4=\"%_> \"; set -x; if true; then true; else false; fi; while false; do :; done; { : } \
@@ -826,12 +854,12 @@ fn expandmb_sorting_follows_lc_collate() {
 	// The expected order is the C library's for en_US.UTF-8: case apart from
 	// byte order everywhere, and glibc's and macOS's put `oracle_ob.py`
 	// before `oracle.py` where the Universal C Runtime (Windows) puts `.`
-	// before `_` (its `_strcoll_l` and `_strxfrm_l` agree). Whether the host
-	// has the locale is asked of the C library apart from obash: `newlocale`
-	// on a POSIX C library (no program on PATH needed), and every supported
-	// Windows' C runtime has it. Where the host has it, obash must find its
-	// collator; only where the C library has no such locale does the test
-	// say so.
+	// before `_` (its `_strcoll_l` and `_strxfrm_l` agree, platform checks
+	// run 49818971819). Whether the host has the locale is asked of the C
+	// library apart from obash: `newlocale` on a POSIX C library (no program
+	// on PATH needed), and every supported Windows' C runtime has it (the
+	// same run). Where the host has it, obash must find its collator; only
+	// where the C library has no such locale does the test say so.
 	#[cfg(unix)]
 	// SAFETY: a valid C string and no base locale; a locale object made is
 	// freed at once.
