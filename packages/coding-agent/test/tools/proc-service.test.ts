@@ -11,6 +11,7 @@ import { SessionManager } from "../../src/session/session-manager";
 import * as daemonClient from "../../src/daemon/client";
 import type { DaemonClient, DaemonOp, UnitRef } from "../../src/daemon/protocol";
 import { adoptService } from "../../src/launch/services";
+import { runServicesCommand } from "../../src/o2ctl/services";
 import { cfgLaunchOwnerNotifications } from "../../src/tools/settings";
 import { BashTool } from "../../src/tools/bash";
 import { WriteTool } from "../../src/tools/write";
@@ -518,6 +519,48 @@ describe("proc:// background jobs", () => {
 		}
 	});
 
+	it.each([
+		{ state: "stopping" as const, said: "Still stopping web" },
+		{ state: "exited" as const, said: "Stopped web" },
+	])("reports a service kill that leaves it $state as `$said`", async ({ state, said }) => {
+		const daemon = serviceUnit("web", { state: "ready", pids: [4242] });
+		// The daemon answers once its wait ends; a process that outlived that wait leaves the unit `stopping`.
+		const client = stubClient(async operation => {
+			if (operation.op === "list") return { units: [daemon] };
+			if (operation.op === "stop") return { unit: { ...daemon, state } };
+			throw new Error(`Unexpected daemon op ${operation.op}`);
+		});
+		const spy = vi.spyOn(daemonClient, "daemonClient").mockResolvedValue(client);
+		try {
+			const killed = await new ProcProtocolHandler().write(parseProc("web/kill"), "", { session: toolSession() });
+			const text = killed.content[0]?.type === "text" ? killed.content[0].text : "";
+			expect(text.startsWith(`${said} [service]`)).toBe(true);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	it.each([
+		{ state: "stopping" as const, exitCode: 1 },
+		{ state: "exited" as const, exitCode: 0 },
+	])("exits $exitCode from `o2ctl services stop` when the service is $state after it", async ({ state, exitCode }) => {
+		const daemon = serviceUnit("web", { state: "ready", pids: [4242] });
+		const client = stubClient(async operation => {
+			if (operation.op === "stop") return { unit: { ...daemon, state } };
+			throw new Error(`Unexpected daemon op ${operation.op}`);
+		});
+		const spy = vi.spyOn(daemonClient, "daemonClient").mockResolvedValue(client);
+		try {
+			const result = await runServicesCommand(toolSession(), ["stop", "web"], {} as never, undefined);
+			expect({ exitCode: result.exitCode, stdout: result.stdout.startsWith(`web [service] — ${state}`) }).toEqual({
+				exitCode,
+				stdout: true,
+			});
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
 	it("never offers strict-mode providers a nullable content", () => {
 		const write = new WriteTool(toolSession(undefined, undefined, { launch: false }));
 		const strict = adaptSchemaForStrict(toolWireSchema(write), true);
@@ -732,6 +775,33 @@ describe("bash services via proc://", () => {
 			spy.mockRestore();
 		}
 	});
+
+	it.each([undefined, { log: "READY" }])(
+		"starts a service that also asks for `async`, saying it is ignored",
+		async ready => {
+			const unit = serviceUnit("brief", { state: "ready", readyAt: Date.now() });
+			const client = stubClient(async operation => {
+				if (operation.op === "open") return { unit, lease: "lease-1", created: true };
+				if (operation.op === "wait") return { unit, matched: true, match: "READY" };
+				if (operation.op === "logs") return { text: "READY\n", terminalOutput: "", cursor: 6, unit };
+				throw new Error(`Unexpected daemon op ${operation.op}`);
+			});
+			const spy = vi.spyOn(daemonClient, "daemonClient").mockResolvedValue(client);
+			try {
+				const result = await new BashTool(toolSession()).execute("brief", {
+					name: "brief",
+					command: "./serve",
+					ready,
+					async: true,
+				});
+				expect(result.details?.service?.name).toBe("brief");
+				expect(result.details?.async).toBeUndefined();
+				expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("[async ignored") });
+			} finally {
+				spy.mockRestore();
+			}
+		},
+	);
 
 	it("keeps the settled service result when a steer arrives during log retrieval", async () => {
 		const now = Date.now();

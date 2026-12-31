@@ -319,7 +319,12 @@ export interface AsyncJobProcess {
 export type AsyncJobDeliverySink = (jobId: string, text: string, job?: AsyncJob) => void | Promise<void>;
 
 export interface AsyncJobManagerOptions {
-	backgroundLifecycle?: "interactive" | "externalHost";
+	/**
+	 * How shell children end when an owner's jobs are reaped or the manager is disposed:
+	 * `"interactive"` cancels them; otherwise their rows retire and the processes keep running.
+	 * A function is read at each close.
+	 */
+	backgroundLifecycle?: "interactive" | "externalHost" | (() => "interactive" | "externalHost");
 	/**
 	 * Delivery sink for UNOWNED completions (jobs registered without an
 	 * `ownerId`). Owned deliveries route exclusively through
@@ -329,7 +334,10 @@ export interface AsyncJobManagerOptions {
 	 * would leak one agent's result into another session.
 	 */
 	onJobComplete?: AsyncJobDeliverySink;
-	/** Running-job cap; a function is re-read on every capacity check so a live setting resizes the cap. */
+	/**
+	 * Running-job cap; `0` or less means no limit. A function is re-read on every capacity check so a live setting
+	 * resizes the cap.
+	 */
 	maxRunningJobs?: number | (() => number);
 	retentionMs?: number;
 	/**
@@ -480,6 +488,12 @@ export interface AsyncJobRunContext {
 /** A job body: the work {@link AsyncJobManagerApi.register} runs and tracks. */
 export type AsyncJobRun = (ctx: AsyncJobRunContext) => Promise<string | AsyncJobRunResult>;
 
+/** Options of {@link AsyncJobManagerApi.backgroundJob}; the manager that owns the row checks its condition. */
+export interface AsyncJobBackgroundOptions extends Pick<AsyncJob, "foregroundWindowSpent"> {
+	/** Refuse promotion once the job has settled, was cancelled, or is already visible. */
+	onlyIfRunningInForeground?: boolean;
+}
+
 /**
  * The job surface sessions, tools and subagents use on their root's manager.
  * {@link AsyncJobManager} implements it on the root's thread; a subagent worker
@@ -541,8 +555,8 @@ export interface AsyncJobManagerApi {
 	getRecentJobs(limit?: number, filter?: AsyncJobFilter): AsyncJob[];
 	/** Every background job row. */
 	getAllJobs(filter?: AsyncJobFilter): AsyncJob[];
-	/** Promote a foreground-backed job to a background job; false for unknown ids. */
-	backgroundJob(jobId: string, options?: Pick<AsyncJob, "foregroundWindowSpent">): boolean;
+	/** Promote a foreground-backed job to a background job; false for unknown ids or a condition its row fails. */
+	backgroundJob(jobId: string, options?: AsyncJobBackgroundOptions): boolean;
 	/** Drop a foreground-backed job whose result the foreground call already returned. */
 	releaseForegroundJob(jobId: string): void;
 	/**
@@ -639,7 +653,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #projectHolds = new Map<string | undefined, number>();
 	readonly #artifactCleanups = new Set<AsyncJob>();
 	#nextGeneration = 1;
-	readonly #interactive: boolean;
+	readonly #interactive: () => boolean;
 	readonly #retire = new Map<string, NonNullable<AsyncJobRegisterOptions["onRetire"]>>();
 	readonly #notifySinks = new Map<string, (batch: JobNotify) => void>();
 	readonly #deliveries: AsyncJobDelivery[] = [];
@@ -750,7 +764,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 	constructor(options: AsyncJobManagerOptions) {
 		this.#onJobComplete = options.onJobComplete;
-		this.#interactive = options.backgroundLifecycle === "interactive";
+		const lifecycle = options.backgroundLifecycle;
+		this.#interactive =
+			typeof lifecycle === "function" ? () => lifecycle() === "interactive" : () => lifecycle === "interactive";
 		this.#maxRunningJobsOption = options.maxRunningJobs;
 		this.#retentionMs = Math.max(0, Math.floor(options.retentionMs ?? DEFAULT_RETENTION_MS));
 		this.#retainedArtifactsCleanupGraceMs = Math.max(
@@ -768,11 +784,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#waveHoldMs = options.waveHoldMs ?? defaultWaveHoldMs;
 	}
 
-	/** Effective running-job cap (at least 1), resolved at check time. */
+	/** Effective running-job cap, resolved at check time: at least 1, or `Infinity` when the configured cap is 0 or less. */
 	get #maxRunningJobs(): number {
 		const option = this.#maxRunningJobsOption;
-		const value = typeof option === "function" ? option() : option;
-		return Math.max(1, Math.floor(value ?? DEFAULT_MAX_RUNNING_JOBS));
+		const value = (typeof option === "function" ? option() : option) ?? DEFAULT_MAX_RUNNING_JOBS;
+		return value > 0 ? Math.max(1, Math.floor(value)) : Number.POSITIVE_INFINITY;
 	}
 
 	/** True when the running-job count has reached the configured cap. */
@@ -1081,11 +1097,14 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	/**
 	 * Promote a foreground-backed job to a real background job: it becomes
 	 * visible to listings and its completion is delivered (re-enqueued when it
-	 * already settled during the foreground wait). Returns false for unknown ids.
+	 * already settled during the foreground wait). Returns false for unknown ids,
+	 * and for a row that fails `options`: a caller decided from what it saw of the
+	 * row before, and main may have cancelled it since (a worker asks over a bridge).
 	 */
-	backgroundJob(jobId: string, options?: Pick<AsyncJob, "foregroundWindowSpent">): boolean {
+	backgroundJob(jobId: string, options?: AsyncJobBackgroundOptions): boolean {
 		const job = this.#jobs.get(jobId);
 		if (!job) return false;
+		if (options?.onlyIfRunningInForeground && (job.status !== "running" || !job.foreground)) return false;
 		if (!job.foreground) return true;
 		if (options?.foregroundWindowSpent) job.foregroundWindowSpent = true;
 		job.foreground = undefined;
@@ -1391,7 +1410,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * user-visible Task wait without losing ownership of the live work.
 	 */
 	async cancelAndReapOwnerJobs(ownerId: string, deadlineAt: number): Promise<AsyncJobReapResult> {
-		this.#closeJobs({ ownerId }, this.#interactive);
+		this.#closeJobs({ ownerId }, this.#interactive());
 		const timeoutMs = Math.max(0, deadlineAt - Date.now());
 		const settled = await this.waitForOwnerJobs(ownerId, { timeoutMs });
 		if (settled) {
@@ -1472,7 +1491,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	async dispose(options?: { timeoutMs?: number }): Promise<boolean> {
 		this.#disposed = true;
 		this.#clearEvictionTimers();
-		this.#closeJobs(undefined, this.#interactive, ASYNC_JOB_MANAGER_SHUTDOWN_REASON);
+		this.#closeJobs(undefined, this.#interactive(), ASYNC_JOB_MANAGER_SHUTDOWN_REASON);
 		const timeoutMs = Math.max(options?.timeoutMs ?? 3_000, 0);
 		const deadline = Date.now() + timeoutMs;
 		const jobsSettled = await this.#waitForAllUntil(deadline);

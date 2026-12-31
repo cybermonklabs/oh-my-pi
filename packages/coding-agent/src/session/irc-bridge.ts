@@ -1,12 +1,20 @@
-import type { Agent, AgentMessage } from "@oh-my-pi/pi-agent-core";
+import {
+	type Agent,
+	type AgentMessage,
+	ASIDE_MESSAGE_COMMIT,
+	ASIDE_MESSAGE_DISCARD,
+	type CommittableAsideMessage,
+} from "@oh-my-pi/pi-agent-core";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import { type IrcMessage } from "../irc/irc-types";
 import parentIrcSteerTemplate from "../prompts/steering/parent-irc.md" with { type: "text" };
 import ircIncomingTemplate from "../prompts/system/irc-incoming.md" with { type: "text" };
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "./agent-session-events";
+import type { IdleRecord } from "./agent-session-types";
 import { escapeHarnessTags } from "./harness-tags";
 import type { CustomMessage } from "./messages";
+import { takeQueuedGroups } from "./queued-messages";
 import type { SessionManager } from "./session-manager";
 
 /** Capabilities the IRC bridge borrows from its owning session. */
@@ -18,14 +26,25 @@ export interface IrcBridgeHost {
 	planModeEnabled(): boolean;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	wakeForIrc(records: AgentMessage[]): void;
+	recordIdle(record: IdleRecord): void;
 }
 
 /** Every queued IRC record, by queue: what a session transition clears and a rollback restores. */
-interface PendingIrc {
+export interface IrcPendingSnapshot {
 	interrupts: AgentMessage[];
 	asides: AgentMessage[];
 	deferredWakes: AgentMessage[];
 	idleWakes: AgentMessage[];
+}
+
+/** Settle, as delivered, the receipt each record carries: call it once the records are in the transcript. */
+export function commitRecordReceipts(records: readonly AgentMessage[]): void {
+	for (const record of records) (record as CommittableAsideMessage)[ASIDE_MESSAGE_COMMIT]?.();
+}
+
+/** Discard each record's delivery receipt when the record will never reach the transcript. */
+export function discardRecordReceipts(records: readonly AgentMessage[], error: Error): void {
+	for (const record of records) (record as CommittableAsideMessage)[ASIDE_MESSAGE_DISCARD]?.(error);
 }
 
 /** Owns incoming IRC queues and the session's non-interrupting aside queue. */
@@ -87,6 +106,11 @@ export class IrcBridge {
 	 */
 	hasWakeable(): boolean {
 		return this.#interrupts.length > 0 || this.#asides.length > 0 || this.#idleWakes.length > 0;
+	}
+
+	/** Whether a record that {@link hasWakeable} counts passes `predicate`. */
+	someWakeable(predicate: (record: AgentMessage) => boolean): boolean {
+		return this.#interrupts.some(predicate) || this.#asides.some(predicate) || this.#idleWakes.some(predicate);
 	}
 
 	/** Whether any undelivered IRC record remains queued. */
@@ -156,7 +180,7 @@ export class IrcBridge {
 	 *  contract clear could wake the new transcript with a peer message belonging to the
 	 *  previous session; idle wakes likewise. Pass the snapshot to `restorePending` to undo
 	 *  the clear if the transition is rolled back. */
-	clearPending(): PendingIrc {
+	clearPending(): IrcPendingSnapshot {
 		const snapshot = {
 			interrupts: this.#interrupts,
 			asides: this.#asides,
@@ -170,12 +194,23 @@ export class IrcBridge {
 		return snapshot;
 	}
 
+	/** Snapshots and discards what {@link clearPending} does, for an in-place context reset
+	 *  (`/clear`), except a peer's deferred wake: it waits on a wake hold or on a turn of its
+	 *  own, not on the cleared transcript, so it stays queued. */
+	clearPendingForContextReset(): IrcPendingSnapshot {
+		const snapshot = this.clearPending();
+		const isPeer = (record: AgentMessage) => this.isPeerMessage(record);
+		this.#deferredWakes = snapshot.deferredWakes.filter(isPeer);
+		snapshot.deferredWakes = snapshot.deferredWakes.filter(record => !isPeer(record));
+		return snapshot;
+	}
+
 	/** Restores a snapshot taken by `clearPending`, for a rolled-back session transition. Merges
 	 *  ahead of whatever queued in the meantime (e.g. an in-flight IRC auto-reply appending while
 	 *  the rolled-back switch's async load/hooks were still running) instead of overwriting it, so
 	 *  those newly arrived records aren't silently discarded — snapshot records precede them since
 	 *  they arrived first. */
-	restorePending(snapshot: PendingIrc): void {
+	restorePending(snapshot: IrcPendingSnapshot): void {
 		this.#interrupts = [...snapshot.interrupts, ...this.#interrupts];
 		this.#asides = [...snapshot.asides, ...this.#asides];
 		this.#deferredWakes = [...snapshot.deferredWakes, ...this.#deferredWakes];
@@ -212,6 +247,19 @@ export class IrcBridge {
 		const records = this.#idleWakes;
 		this.#idleWakes = [];
 		return records;
+	}
+
+	/** Takes matching records, with their companions, out of the queues a tagged input can wait in, except
+	 *  {@link withdrawIdleWakes}'s. */
+	withdrawAsides(matches: (record: AgentMessage) => boolean): AgentMessage[] {
+		const removed = takeQueuedGroups(this.#asides, matches);
+		removed.push(...takeQueuedGroups(this.#deferredWakes, matches));
+		return removed;
+	}
+
+	/** Takes matching records out of the wakes held for the idle delivery window. */
+	withdrawIdleWakes(matches: (record: AgentMessage) => boolean): AgentMessage[] {
+		return takeQueuedGroups(this.#idleWakes, matches);
 	}
 
 	/** Delivers an IRC message into the recipient session without awaiting any wake turn. */
@@ -321,14 +369,10 @@ export class IrcBridge {
 			return "injected";
 		}
 		if (this.#host.planModeEnabled()) {
-			this.#host.agent.appendMessage(record);
-			this.#host.sessionManager.appendCustomMessageEntry(
-				record.customType,
-				record.content,
-				record.display,
-				record.details,
-				record.attribution ?? "agent",
-			);
+			this.#host.recordIdle({
+				make: () => this.#host.agent.appendMessage(record),
+				save: () => this.#host.sessionManager.appendCustomMessage(record),
+			});
 			return "injected";
 		}
 		this.#host.wakeForIrc([record]);
@@ -345,6 +389,7 @@ export class IrcBridge {
 		for (const record of [...this.drainPending(), ...this.drainIdleWakes()]) {
 			this.#host.agent.emitExternalEvent({ type: "message_start", message: record });
 			this.#host.agent.emitExternalEvent({ type: "message_end", message: record });
+			commitRecordReceipts([record]);
 		}
 	}
 }

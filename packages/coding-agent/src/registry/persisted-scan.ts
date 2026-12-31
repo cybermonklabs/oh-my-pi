@@ -2,16 +2,23 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { ConcatSink, tryParseJson } from "@oh-my-pi/pi-utils";
+import { type EntryPatchContent, entryPatchesOf, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 import { ADVISOR_TRANSCRIPT_FILENAME, isAdvisorTranscriptName } from "../advisor/transcript-names";
 import { resolveExplicitModelRole } from "../config/model-resolver";
+import { awaitSessionArtifactsCopied } from "../session/artifact-copies";
 import { type AiuTotals, addCallAiu, callAiu } from "../session/aiu-billing";
+import { assistantTurnContent } from "../session/entry-patches";
 import { assistantTurnProducedOutput, usageContextTokens } from "../session/messages";
 import { modelRoleOf } from "../session/session-entries";
 import { sessionIdFromContent } from "../session/session-header-id";
 import { loadEntriesFromFile, readSessionHeaderId, visitEntriesFromFileStream } from "../session/session-loader";
 import {
+	artifactsTreeScope,
+	artifactsTreeStems,
+	childKeyName,
 	customSessionStorage,
-	directChildKeyName,
+	retryRacedRead,
+	SessionReadConflictError,
 	type SessionStorage,
 	type SessionStorageStat,
 } from "../session/session-storage";
@@ -25,10 +32,13 @@ import {
 	type AgentMetricsSummary,
 	type AgentRef,
 	type AgentRegistryApi,
+	bareAgentId,
+	collectAgentFamily,
 	MAIN_AGENT_ID,
+	qualifyPersistedAgentId,
 } from "./agent-registry";
 import { EXTENSION_AGENT_ENTRY, type PersistedScanOptions, sessionFileBelongsToRoot } from "./persisted-agents";
-import { getAgentTombstonePath } from "./agent-tombstone";
+import { getAgentTombstonePath, localMarkerOfStoredAgent } from "./agent-tombstone";
 
 /** Maximum prefix entries inspected for task metadata. */
 const MAX_METADATA_LINES = 64;
@@ -169,6 +179,7 @@ interface AssistantMetrics {
 	cost: number;
 	contextTokens?: number;
 	resolvedModel?: string;
+	stopReason: unknown;
 	/**
 	 * True when this turn produced output, making its model the run's. Uses the
 	 * same predicate as the live session, so replaying a transcript reaches the
@@ -180,20 +191,29 @@ interface AssistantMetrics {
 function assistantMetrics(message: Record<string, unknown>): AssistantMetrics {
 	const usage = recordOf(message.usage) ?? {};
 	const cost = recordOf(usage.cost);
-	const content = Array.isArray(message.content) ? message.content : [];
 	const provider = typeof message.provider === "string" ? message.provider : undefined;
 	const model = typeof message.model === "string" ? message.model : undefined;
-	return {
+	const metrics: AssistantMetrics = {
 		tokens: usageTokens(usage),
-		tools: content.filter(part => recordOf(part)?.type === "toolCall").length,
+		tools: 0,
 		cost: finiteNumber(cost?.total),
 		contextTokens: usageContextTokens(usage) || undefined,
 		resolvedModel: provider && model ? `${provider}/${model}` : undefined,
-		served: assistantTurnProducedOutput({
-			stopReason: message.stopReason,
-			content,
-		} as Pick<AssistantMessage, "stopReason" | "content">),
+		stopReason: message.stopReason,
+		served: false,
 	};
+	setAssistantContent(metrics, message.content);
+	return metrics;
+}
+
+/** Recount a turn from its original content or a record's replacement content. */
+function setAssistantContent(metrics: AssistantMetrics, content: unknown): void {
+	const blocks = Array.isArray(content) ? content : [];
+	metrics.tools = blocks.filter(part => recordOf(part)?.type === "toolCall").length;
+	metrics.served = assistantTurnProducedOutput({
+		stopReason: metrics.stopReason,
+		content: blocks,
+	} as Pick<AssistantMessage, "stopReason" | "content">);
 }
 
 /**
@@ -204,9 +224,11 @@ function assistantMetrics(message: Record<string, unknown>): AssistantMetrics {
  * readdir can vanish before its metadata is read). So a coded non-ENOENT
  * error means the read itself failed and must propagate — dropping the
  * roster latch so the next call retries — instead of masquerading as an
- * incomplete transcript.
+ * incomplete transcript. So does a stored transcript that another process
+ * rewrote between two chunks of the read: what was read mixes two bodies.
  */
 function isFilesystemError(error: unknown): boolean {
+	if (error instanceof SessionReadConflictError) return true;
 	const code = (error as NodeJS.ErrnoException | null)?.code;
 	return typeof code === "string" && code !== "ENOENT";
 }
@@ -219,12 +241,15 @@ async function readPersistedAgentHistory(
 	const parents = new Map<string, string | undefined>();
 	const assistantById = new Map<string, AssistantMetrics>();
 	const modelChangeById = new Map<string, { model: string; role?: string; resolvedModelIsFallback: boolean }>();
+	const contentBeforeTurn = new Map<string, EntryPatchContent>();
 	// Raw-record copy of `sessionEntryLeafId`/`resolveSessionLeafId` (session-entries.ts); keep them in sync.
 	let leafId: string | undefined;
 	let selfSelectedLeafId: string | undefined;
 	let leafTimestamp: number | undefined;
 	let directCost = 0;
 	const directAiu: AiuTotals = { nano: 0, unknownCalls: 0 };
+	/** The calls counted so far: a copy (`SessionManager.appendEntryCopies`) counts once with its original. */
+	const usageOrigins = new Set<string>();
 	// Direct cost and credits mirror lifetime SessionManager usage; legacy metrics below stay leaf-scoped.
 	try {
 		await visitPersistedRecords(
@@ -249,7 +274,10 @@ async function readPersistedAgentHistory(
 				}
 				const parsedTimestamp = timestampOf(record.timestamp);
 				if (parsedTimestamp !== undefined) leafTimestamp = parsedTimestamp;
+				const usageOrigin = typeof record.copyOf === "string" ? record.copyOf : id;
 				if (record.type === "model_usage") {
+					if (usageOrigins.has(usageOrigin)) return;
+					usageOrigins.add(usageOrigin);
 					const usage = recordOf(record.usage);
 					const cost = recordOf(usage?.cost);
 					directCost += finiteNumber(cost?.total);
@@ -264,11 +292,28 @@ async function readPersistedAgentHistory(
 					});
 					return;
 				}
+				if (isEntryPatchRecord(record)) {
+					for (const patch of entryPatchesOf(record) ?? []) {
+						const content = assistantTurnContent(patch);
+						if (content === undefined) continue;
+						const assistant = assistantById.get(patch.entryId);
+						if (assistant) setAssistantContent(assistant, content);
+						else if (!parents.has(patch.entryId)) contentBeforeTurn.set(patch.entryId, content);
+					}
+					return;
+				}
 				if (record.type !== "message") return;
 				const message = recordOf(record.message);
 				if (message?.role === "assistant") {
 					const assistant = assistantMetrics(message);
+					const patched = contentBeforeTurn.get(id);
+					if (patched !== undefined) {
+						contentBeforeTurn.delete(id);
+						setAssistantContent(assistant, patched);
+					}
 					assistantById.set(id, assistant);
+					if (usageOrigins.has(usageOrigin)) return;
+					usageOrigins.add(usageOrigin);
 					directCost += assistant.cost;
 					addCallAiu(directAiu, callAiu(message));
 				}
@@ -382,6 +427,27 @@ function nestedPatchFilesFor(dir: string, transcriptName: string, entries: reado
 }
 
 /**
+ * Whether what lies beside a subagent's transcript in `storage` (its output, its patches) is a local file: for a
+ * transcript that is a local file (no custom store), and for one a key-indexed store (SQL, Redis) holds, since such a
+ * store holds transcripts alone and the task runner writes the rest beside the transcript's key on disk. Any other
+ * store keeps its own, and a local file at the path of one of its transcripts belongs to another transcript.
+ */
+function hasLocalSidecars(storage: SessionStorage | undefined): boolean {
+	return storage === undefined || storage.isLoaded !== undefined;
+}
+
+/** The entries of the local directory `dir`, for the files beside a transcript a store holds; none where it is absent. */
+async function localDirEntries(dir: string): Promise<readonly fs.Dirent[]> {
+	try {
+		return await fs.promises.readdir(dir, { withFileTypes: true });
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") return [];
+		throw error;
+	}
+}
+
+/**
  * Read only the small session prefix needed by the Hub. A subagent's first
  * `session_init` is written before its conversation, so this never walks a
  * multi-megabyte historical transcript just to populate one roster row.
@@ -398,8 +464,10 @@ async function readPersistedAgentMetadata(
 	// by readdir can vanish before its metadata is read); the fault is captured
 	// and rethrown only after the stream has settled, so the roster latch drops
 	// and the next call retries.
-	const stat: Promise<{ file?: SessionStorageStat & { birthtimeMs?: number }; error?: unknown }> = Promise.resolve()
-		.then(() => (storage ? storage.statSync(sessionFile) : fs.promises.stat(sessionFile)))
+	const stat: Promise<{ file?: SessionStorageStat; error?: unknown }> = Promise.resolve()
+		.then((): SessionStorageStat | Promise<SessionStorageStat> =>
+			storage ? storage.statSync(sessionFile) : fs.promises.stat(sessionFile),
+		)
 		.then(
 			file => ({ file }),
 			error => (isFilesystemError(error) ? { error } : { file: undefined }),
@@ -407,9 +475,9 @@ async function readPersistedAgentMetadata(
 	const artifactBase = sessionFile.slice(0, -".jsonl".length);
 	const outputPath = `${artifactBase}.md`;
 	const patchPath = `${artifactBase}.patch`;
-	const artifactFiles = storage
-		? [false, false]
-		: Promise.all([Bun.file(outputPath).exists(), Bun.file(patchPath).exists()]);
+	const artifactFiles = hasLocalSidecars(storage)
+		? Promise.all([Bun.file(outputPath).exists(), Bun.file(patchPath).exists()])
+		: [false, false];
 	let createdAt: number | undefined;
 	let activity: string | undefined;
 	let history: AgentHistorySummary = {};
@@ -699,24 +767,44 @@ export async function scanPersistedSubagents(
 	// The main transcript can be large: index it at most once per scan, and only for a transcript the registry does not hold yet.
 	let vibeOwnedIds: Promise<ReadonlySet<string>> | undefined;
 	const vibeOwned = () =>
-		(vibeOwnedIds ??= storage
-			? readStoredVibeChildIds(sessionFile, shouldContinue, storage)
-			: readPersistedVibeChildIds(sessionFile, shouldContinue));
+		(vibeOwnedIds ??= options.vibeChildIds
+			? Promise.resolve(options.vibeChildIds())
+			: storage
+				? retryRacedRead(() => readStoredVibeChildIds(sessionFile, shouldContinue, storage))
+				: readPersistedVibeChildIds(sessionFile, shouldContinue));
 	const root = sessionFile.slice(0, -6);
+	// A fork, or a session that moved to a sibling file, copies its children here in the background: a part of them
+	// listed now would settle as the whole roster.
+	if (!(await awaitSessionArtifactsCopied(sessionFile, shouldContinue))) return;
+	// A key-indexed store lists only the keys it has read, and an earlier process may have written this tree, under any
+	// of the spellings `artifactsTreeStems` gives. A store may have `load` and no `refresh`.
+	if (storage) {
+		const scope = artifactsTreeScope(...artifactsTreeStems(root));
+		await storage.refresh?.({ ...scope, paths: [sessionFile] });
+		await storage.load?.(scope);
+	}
 	// The main session a restored agent's record names (`history.rootSessionId`): the one whose tree this restores.
-	let rootSessionId: Promise<string | undefined> | undefined;
-	const readRootSessionId = () => (rootSessionId ??= readPersistedHeaderId(sessionFile, storage));
+	let rootSessionId: Promise<string | undefined> | undefined =
+		options.rootSessionId === undefined ? undefined : Promise.resolve(options.rootSessionId);
+	// A subagent's own transcript names that subagent's session in its header, which is no main session's.
+	const scanner = options.rootParentId === undefined ? undefined : registry.get(options.rootParentId);
+	const readRootSessionId = () =>
+		(rootSessionId ??=
+			options.rootParentId !== undefined && scanner?.kind !== "main"
+				? Promise.resolve(scanner?.history?.rootSessionId)
+				: readPersistedHeaderId(sessionFile, storage));
 	const transcripts: PersistedTranscript[] = [];
 	await registerPersistedSubagentsFromDir(
 		registry,
 		root,
-		undefined,
+		options.rootParentId,
 		vibeOwned,
 		readRootSessionId,
 		transcripts,
 		shouldContinue,
 		sessionFile,
 		storage,
+		options.rootParentId !== undefined,
 		options.owned,
 		options.onCopiedRef,
 	);
@@ -732,15 +820,67 @@ export async function scanPersistedSubagents(
 			if (!ref || ref.sessionFile !== transcript.sessionFile || agentTranscriptStorage(ref) !== storage) continue;
 			const stamp = await transcriptStamp(transcript.sessionFile, storage);
 			if (stamp !== undefined && historyStamps.get(ref) === stamp) continue;
-			const history = await readPersistedAgentHistory(transcript, shouldContinue, storage);
+			const history = await retryRacedRead(() =>
+				readPersistedAgentHistory(transcript, shouldContinue, storage),
+			).catch(error => {
+				// Another process keeps rewriting it: unstamped, it is read again by the next scan, and the rest hydrate.
+				if (error instanceof SessionReadConflictError) return undefined;
+				throw error;
+			});
 			if (!shouldContinue()) return;
-			if (registry.get(transcript.id) !== ref) continue;
+			if (!history || registry.get(transcript.id) !== ref) continue;
 			if (registry.setHistory(transcript.id, history, transcript.sessionFile) && stamp !== undefined) {
 				historyStamps.set(ref, stamp);
 			}
 		}
 	});
 	await Promise.all(workers);
+}
+
+/** Keep a transcript's existing scoped key, or choose a free key without replacing another generation. */
+function scopedPersistedAgentId(
+	registry: AgentRegistryApi,
+	ownerId: string,
+	fsId: string,
+	sessionFile: string,
+): string {
+	// Reuse identity even if an earlier generation's bare or qualified slot was released.
+	for (const ref of registry.list()) {
+		if (ref.parentId === ownerId && ref.sessionFile === sessionFile && bareAgentId(ref.id, ownerId) === fsId) {
+			return ref.id;
+		}
+	}
+	const bare = registry.get(fsId);
+	if (
+		!bare ||
+		(collectAgentFamily(registry, ownerId).has(fsId) &&
+			(bare.sessionFile === null || bare.sessionFile === sessionFile))
+	) {
+		return fsId;
+	}
+	for (let ordinal = 1; ; ordinal++) {
+		const id = qualifyPersistedAgentId(ownerId, fsId, ordinal);
+		if (!registry.get(id)) return id;
+	}
+}
+
+/**
+ * The id an unscoped scan registers a transcript under: its bare name, unless a scoped scan already gave the transcript
+ * a qualified id. A second ref for one transcript would let two wakes open it twice.
+ */
+function rosterPersistedAgentId(
+	registry: AgentRegistryApi,
+	ownerId: string,
+	fsId: string,
+	sessionFile: string,
+): string {
+	if (registry.get(fsId)?.sessionFile === sessionFile) return fsId;
+	for (let ordinal = 1; ; ordinal++) {
+		const id = qualifyPersistedAgentId(ownerId, fsId, ordinal);
+		const ref = registry.get(id);
+		if (!ref) return fsId;
+		if (ref.sessionFile === sessionFile) return id;
+	}
 }
 
 async function registerPersistedSubagentsFromDir(
@@ -753,6 +893,8 @@ async function registerPersistedSubagentsFromDir(
 	shouldContinue: () => boolean,
 	rootSessionFile: string,
 	storage: SessionStorage | undefined,
+	// Unscoped roster refreshes retain their existing cross-root supersession behavior.
+	scoped: boolean,
 	owned?: Map<string, string>,
 	onCopiedRef?: (ref: AgentRef) => void,
 ): Promise<void> {
@@ -772,7 +914,17 @@ async function registerPersistedSubagentsFromDir(
 	for (const entry of entries) {
 		if (typeof entry !== "string" && entry.isDirectory()) childDirectories.add(entry.name);
 	}
+	// The files beside the transcripts: a store lists transcripts alone, so a key-indexed one's are read from disk.
+	let localEntries: Promise<readonly fs.Dirent[]> | undefined;
+	const sidecarEntries = async (): Promise<readonly fs.Dirent[]> => {
+		if (!storage) return entries as readonly fs.Dirent[];
+		if (!hasLocalSidecars(storage)) return [];
+		localEntries ??= localDirEntries(dir);
+		return await localEntries;
+	};
 	const resolvedDir = storage ? path.resolve(dir) : dir;
+	const ownerId = parentId ?? MAIN_AGENT_ID;
+	const agentIdFor = scoped ? scopedPersistedAgentId : rosterPersistedAgentId;
 	let entriesSinceYield = 0;
 	for (const entry of entries) {
 		if (!shouldContinue()) return;
@@ -782,7 +934,7 @@ async function registerPersistedSubagentsFromDir(
 		}
 		if (!shouldContinue()) return;
 		const name =
-			typeof entry === "string" ? directChildKeyName(resolvedDir, entry) : entry.isFile() ? entry.name : undefined;
+			typeof entry === "string" ? childKeyName(resolvedDir, entry, 1) : entry.isFile() ? entry.name : undefined;
 		if (!name || !isSubSessionTranscriptName(name, { includeAdvisors: true })) continue;
 		const sessionFile = typeof entry === "string" ? entry : path.join(dir, name);
 		// The advisor transcript is observability-only: register it as a non-peer
@@ -801,7 +953,7 @@ async function registerPersistedSubagentsFromDir(
 			if (existing && existing.kind !== "advisor") continue;
 			if (!existing || existing.sessionFile !== sessionFile || agentTranscriptStorage(existing) !== storage) {
 				const [metadata, rootId] = await Promise.all([
-					readPersistedAgentMetadata(sessionFile, [], storage),
+					retryRacedRead(() => readPersistedAgentMetadata(sessionFile, [], storage)),
 					rootSessionId(),
 				]);
 				if (!shouldContinue()) return;
@@ -839,14 +991,18 @@ async function registerPersistedSubagentsFromDir(
 			}
 			continue;
 		}
-		const id = name.slice(0, -6);
+		const fsId = name.slice(0, -6);
+		let id = agentIdFor(registry, ownerId, fsId, sessionFile);
 		const existing = registry.get(id);
 		const sameStorage = !!existing && agentTranscriptStorage(existing) === storage;
-		if ((!sameStorage || existing?.sessionFile !== sessionFile) && (await vibeOwned()).has(id)) continue;
+		if ((!sameStorage || existing?.sessionFile !== sessionFile) && (await vibeOwned()).has(fsId)) continue;
 		let tombstoned = false;
 		try {
-			if (storage) tombstoned = await storage.exists(getAgentTombstonePath(sessionFile));
-			else {
+			if (storage) {
+				tombstoned =
+					(await storage.exists(getAgentTombstonePath(sessionFile))) ||
+					localMarkerOfStoredAgent(sessionFile) !== undefined;
+			} else {
 				await fs.promises.access(getAgentTombstonePath(sessionFile));
 				tombstoned = true;
 			}
@@ -904,17 +1060,16 @@ async function registerPersistedSubagentsFromDir(
 		} else {
 			const expected = existing ?? null;
 			const [metadata, rootId] = await Promise.all([
-				readPersistedAgentMetadata(
-					sessionFile,
-					storage ? [] : nestedPatchFilesFor(dir, name, entries as readonly fs.Dirent[]),
-					storage,
+				retryRacedRead(async () =>
+					readPersistedAgentMetadata(sessionFile, nestedPatchFilesFor(dir, name, await sidecarEntries()), storage),
 				),
 				rootSessionId(),
 			]);
 			if (!shouldContinue()) return;
-			// Metadata reads yield. A spawn may claim the id while this scan is
-			// inspecting the file; never replace that live generation with a
-			// transcript-derived parked ref.
+			// Metadata reads yield. A spawn may claim the id, or another scan register
+			// this transcript, while this scan is inspecting the file; never replace
+			// that generation with a transcript-derived parked ref.
+			id = agentIdFor(registry, ownerId, fsId, sessionFile);
 			const current = registry.get(id);
 			const stillUnclaimed = expected === null && !current;
 			const stillReplaceable =
@@ -925,9 +1080,9 @@ async function registerPersistedSubagentsFromDir(
 			if ((stillUnclaimed || stillReplaceable) && !(metadata.incomplete && !tombstoned)) {
 				const input = {
 					id,
-					displayName: id,
+					displayName: fsId,
 					kind: "sub" as const,
-					parentId: parentId ?? MAIN_AGENT_ID,
+					parentId: ownerId,
 					session: null,
 					sessionFile,
 					sessionStorage: storage,
@@ -953,7 +1108,7 @@ async function registerPersistedSubagentsFromDir(
 		}
 		// A transcript stem is not proof of a child directory: "." and ".."
 		// revisit ancestors, and symlinks can point back into the same tree.
-		if (storage ? id && id !== "." && id !== ".." : childDirectories.has(id)) {
+		if (storage ? fsId && fsId !== "." && fsId !== ".." : childDirectories.has(fsId)) {
 			await registerPersistedSubagentsFromDir(
 				registry,
 				sessionFile.slice(0, -6),
@@ -964,6 +1119,7 @@ async function registerPersistedSubagentsFromDir(
 				shouldContinue,
 				rootSessionFile,
 				storage,
+				scoped,
 				owned,
 				onCopiedRef,
 			);

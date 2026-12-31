@@ -537,7 +537,8 @@ export async function getOrFetchIssue(options: IssueViewLookupOptions): Promise<
 		}
 	}
 
-	const doFetch = () => fetchIssueViewFresh(options.cwd, repo, identifier, includeComments, options.signal);
+	const doFetch = (signal = options.signal) =>
+		fetchIssueViewFresh(options.cwd, repo, identifier, includeComments, signal);
 
 	if (!repo || cacheNumber === undefined) {
 		const fresh = await doFetch();
@@ -551,6 +552,7 @@ export async function getOrFetchIssue(options: IssueViewLookupOptions): Promise<
 		includeComments,
 		settings: options.settings,
 		authKey,
+		signal: options.signal,
 		fetchFresh: doFetch,
 	});
 	return {
@@ -570,7 +572,6 @@ export async function getOrFetchIssue(options: IssueViewLookupOptions): Promise<
 export async function getOrFetchPr(options: PrViewLookupOptions): Promise<ViewLookupResult<GhPrViewData>> {
 	const includeComments = options.includeComments ?? true;
 	const authKey = options.cacheAuthKey === undefined ? (resolveGithubCacheAuthKey() ?? null) : options.cacheAuthKey;
-	const doFetch = () => fetchPrViewFresh(options.cwd, options.repo, options.number, includeComments, options.signal);
 	const lookup = await getOrFetchView<GhPrViewData>({
 		repo: options.repo,
 		kind: "pr",
@@ -578,7 +579,8 @@ export async function getOrFetchPr(options: PrViewLookupOptions): Promise<ViewLo
 		includeComments,
 		settings: options.settings,
 		authKey,
-		fetchFresh: doFetch,
+		signal: options.signal,
+		fetchFresh: signal => fetchPrViewFresh(options.cwd, options.repo, options.number, includeComments, signal),
 	});
 	return {
 		rendered: lookup.rendered,

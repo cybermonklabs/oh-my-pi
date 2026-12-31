@@ -16,6 +16,7 @@ use futures::future::BoxFuture;
 use super::*;
 pub use crate::{
 	host::{CommandRunner, CommandStatus, EnvChange, Invocation, ShellCommand, SourceSnapshot},
+	locale::{ctype_is_utf8_in, gnu_quote, gnu_quote_bytes, gnu_quote_shell, gnu_quote_shell_bytes},
 	openfile::Fd,
 	speech::{SpeechAudio, SpeechHost, SpeechOutcome, SpeechRequest, SpeechVoice},
 };
@@ -173,68 +174,49 @@ struct Extra {
 	lacks: LacksFn,
 }
 
-fn utility<U: Utility>(invocation: Invocation) -> BoxFuture<'static, i32> {
-	Box::pin(run_utility::<U>(invocation))
-}
-
-fn async_utility<U: AsyncUtility>(invocation: Invocation) -> BoxFuture<'static, i32> {
-	Box::pin(run_async_utility::<U>(invocation))
-}
-
-fn process<P: Process>(invocation: Invocation) -> BoxFuture<'static, i32> {
-	Box::pin(run_process::<P>(invocation))
-}
-
-/// clap's verdict on `argv`: an option the parser does not know.
-fn unknown_argument<T: clap::Parser>(argv: &[std::ffi::OsString]) -> bool {
-	matches!(T::try_parse_from(argv), Err(err) if err.kind() == clap::error::ErrorKind::UnknownArgument)
-}
-
-fn utility_lacks<U: Utility>(argv: Vec<OsString>) -> bool {
-	utility_lacks_with::<U>(argv, |_| false)
-}
-
-fn utility_lacks_with<U: Utility>(argv: Vec<OsString>, unsupported: impl FnOnce(&U) -> bool) -> bool {
-	U::DEFERS_TO_PATH
-		&& U::rewrite_argv(argv).is_ok_and(|argv| {
-			match U::try_parse_from(argv) {
-				Ok(parsed) => unsupported(&parsed),
-				Err(err) => err.kind() == clap::error::ErrorKind::UnknownArgument,
-			}
-		})
-}
-
-fn async_utility_lacks<U: AsyncUtility>(argv: Vec<OsString>) -> bool {
-	U::rewrite_argv(argv)
-		.is_ok_and(|argv| unknown_argument::<U>(&argv))
-}
-
-fn process_lacks<P: Process>(argv: Vec<OsString>) -> bool {
-	match P::try_parse_from(P::rewrite_argv(argv)) {
-		Ok(parsed) => parsed.lacks_option(),
+/// clap's verdict on `argv` for the parser `T` of an extra: an option it does
+/// not know, or, once `argv` parses, what `unsupported` finds in it. Every
+/// kind of row asks this, so it is compiled whichever kinds the enabled
+/// features name; each kind's own adapters are written in its arm of
+/// `extra_row!`.
+fn parser_lacks<T: clap::Parser>(argv: Vec<OsString>, unsupported: impl FnOnce(&T) -> bool) -> bool {
+	match T::try_parse_from(argv) {
+		Ok(parsed) => unsupported(&parsed),
 		Err(err) => err.kind() == clap::error::ErrorKind::UnknownArgument,
 	}
 }
 
+/// One row of the table. A kind's adapters live in its arm, so a build has
+/// only those of the kinds its features compile.
 macro_rules! extra_row {
 	(utility, $name:literal, $ty:path) => {
 		Extra {
 			name: $name,
 			kind:  ExtraKind::Utility { runs_commands: <$ty as Utility>::RUNS_COMMANDS },
-			run:   utility::<$ty>,
-			lacks: utility_lacks::<$ty>,
+			run:   |invocation| Box::pin(run_utility::<$ty>(invocation)),
+			lacks: |argv| {
+				<$ty as Utility>::DEFERS_TO_PATH
+					&& <$ty as Utility>::rewrite_argv(argv).is_ok_and(|argv| parser_lacks::<$ty>(argv, |_| false))
+			},
 		}
 	};
 	(async_utility, $name:literal, $ty:path) => {
 		Extra {
 			name: $name,
 			kind:  ExtraKind::Utility { runs_commands: <$ty as AsyncUtility>::RUNS_COMMANDS },
-			run:   async_utility::<$ty>,
-			lacks: async_utility_lacks::<$ty>,
+			run:   |invocation| Box::pin(run_async_utility::<$ty>(invocation)),
+			lacks: |argv| {
+				<$ty as AsyncUtility>::rewrite_argv(argv).is_ok_and(|argv| parser_lacks::<$ty>(argv, |_| false))
+			},
 		}
 	};
 	(process, $name:literal, $ty:path) => {
-		Extra { name: $name, kind: ExtraKind::Process, run: process::<$ty>, lacks: process_lacks::<$ty> }
+		Extra {
+			name: $name,
+			kind:  ExtraKind::Process,
+			run:   |invocation| Box::pin(run_process::<$ty>(invocation)),
+			lacks: |argv| parser_lacks::<$ty>(<$ty as Process>::rewrite_argv(argv), <$ty as Process>::lacks_option),
+		}
 	};
 }
 
@@ -276,7 +258,9 @@ pub fn kind(name: &str) -> Option<ExtraKind> {
 pub fn lacks_option(name: &str, argv: Vec<OsString>) -> bool {
 	#[cfg(all(feature = "util.chmod", target_os = "macos"))]
 	if name == chmod::Chmod::NAME {
-		return utility_lacks_with(argv, chmod::Chmod::has_acl_mode);
+		return <chmod::Chmod as Utility>::DEFERS_TO_PATH
+			&& <chmod::Chmod as Utility>::rewrite_argv(argv)
+				.is_ok_and(|argv| parser_lacks::<chmod::Chmod>(argv, chmod::Chmod::has_acl_mode));
 	}
 	find(name).is_some_and(|extra| (extra.lacks)(argv))
 }
@@ -291,10 +275,11 @@ pub async fn run(invocation: Invocation) -> i32 {
 	if let Some(extra) = find(&invocation.name) {
 		return (extra.run)(invocation).await;
 	}
-	let Invocation { name, stdio: [_, _, stderr], .. } = invocation;
+	let Invocation { name, stdio: [_, _, stderr], cancel, .. } = invocation;
 	crate::host::report_async(
 		crate::openfile::OpenFile::from_fd(stderr),
 		format!("{name}: not a pi extra\n"),
+		cancel,
 	)
 	.await;
 	127
@@ -302,15 +287,21 @@ pub async fn run(invocation: Invocation) -> i32 {
 
 #[cfg(test)]
 mod tests {
+	#[cfg(any(feature = "util.cat", feature = "util.sleep"))]
+	use std::time::Duration;
 	use std::{
 		ffi::OsString,
 		io::{PipeReader, PipeWriter, Read as _, Write as _},
-		time::Duration,
 	};
 
+	#[cfg(any(feature = "util.cat", feature = "util.sleep"))]
 	use tokio_util::sync::CancellationToken;
 
-	use super::{ExtraKind, Fd, Invocation, extras, kind, lacks_option, run};
+	#[cfg(any(feature = "util.cat", feature = "util.ps", feature = "util.xargs"))]
+	use super::ExtraKind;
+	use super::{Fd, Invocation, extras, kind, run};
+	#[cfg(any(all(feature = "util.cat", feature = "util.ps"), feature = "util.basename"))]
+	use super::lacks_option;
 
 	/// An invocation of `argv` with pipes on fds 0, 1, and 2 and no shell.
 	/// Returns it with the write end of stdin and the read ends of stdout
@@ -343,6 +334,7 @@ mod tests {
 		(code, read_all(stdout), read_all(stderr))
 	}
 
+	#[cfg(any(all(feature = "util.cat", feature = "util.ps"), feature = "util.basename"))]
 	fn argv(args: &[&str]) -> Vec<OsString> {
 		args.iter().map(OsString::from).collect()
 	}
@@ -393,22 +385,67 @@ mod tests {
 		assert!(err.starts_with("cat: /definitely/not/here:"), "stderr: {err:?}");
 	}
 
+	/// The scheduler state of thread `tid` of this process (`S` while it
+	/// sleeps in a blocking call), from `/proc/self/task/<tid>/stat`.
+	#[cfg(all(feature = "util.cat", target_os = "linux"))]
+	fn thread_state(tid: i32) -> Option<char> {
+		let stat = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")).ok()?;
+		// The state follows the command name in parentheses, which may itself
+		// hold spaces and parentheses.
+		stat.rsplit_once(')')?.1.trim_start().chars().next()
+	}
+
 	#[cfg(feature = "util.cat")]
-	#[tokio::test]
-	async fn cancelling_a_blocked_read_returns_130() {
-		let (mut invocation, stdin, _stdout, _stderr) = piped(&["cat"]);
-		let cancel = CancellationToken::new();
-		invocation.cancel = Some(cancel.clone());
-		let running = tokio::spawn(run(invocation));
-		tokio::time::sleep(Duration::from_millis(100)).await;
-		assert!(!running.is_finished(), "cat must block on its open stdin pipe");
-		cancel.cancel();
-		let code = tokio::time::timeout(Duration::from_secs(10), running)
-			.await
-			.expect("cancelled cat should end promptly")
-			.expect("cat task");
-		assert_eq!(code, 130);
-		drop(stdin);
+	#[test]
+	fn cancelling_a_blocked_read_returns_130() {
+		let mut builder = tokio::runtime::Builder::new_current_thread();
+		builder.enable_all();
+		// cat runs on the runtime's blocking pool, whose threads report their
+		// thread ids as they start.
+		#[cfg(target_os = "linux")]
+		let mut pool_threads = {
+			let (started, pool_threads) = tokio::sync::mpsc::unbounded_channel();
+			builder.on_thread_start(move || {
+				let _ = started.send(nix::unistd::gettid().as_raw());
+			});
+			pool_threads
+		};
+		builder.build().expect("test runtime").block_on(async {
+			let (mut invocation, stdin, _stdout, _stderr) = piped(&["cat"]);
+			let cancel = CancellationToken::new();
+			invocation.cancel = Some(cancel.clone());
+			let running = tokio::spawn(run(invocation));
+			// Cancel only once cat's thread sleeps in its read of the empty
+			// stdin pipe: a cancel that comes before the read stops cat there
+			// and proves nothing about a blocked read.
+			#[cfg(target_os = "linux")]
+			{
+				let tid = tokio::time::timeout(Duration::from_secs(10), pool_threads.recv())
+					.await
+					.ok()
+					.flatten()
+					.expect("cat's blocking-pool thread never started");
+				let mut backoff = crate::host::Backoff::new();
+				tokio::time::timeout(Duration::from_secs(10), async {
+					while thread_state(tid) != Some('S') {
+						tokio::time::sleep(backoff.pause()).await;
+					}
+				})
+				.await
+				.expect("cat's thread never blocked in its stdin read");
+			}
+			// Without `/proc`, give cat time to reach the read.
+			#[cfg(not(target_os = "linux"))]
+			tokio::time::sleep(Duration::from_millis(100)).await;
+			assert!(!running.is_finished(), "cat must block on its open stdin pipe");
+			cancel.cancel();
+			let code = tokio::time::timeout(Duration::from_secs(10), running)
+				.await
+				.expect("cancelled cat should end promptly")
+				.expect("cat task");
+			assert_eq!(code, 130);
+			drop(stdin);
+		});
 	}
 
 	#[cfg(feature = "util.sleep")]
@@ -426,13 +463,14 @@ mod tests {
 		let (mut invocation, _stdin, _stdout, _stderr) = piped(&["sleep", "100"]);
 		let cancel = CancellationToken::new();
 		invocation.cancel = Some(cancel.clone());
-		let running = tokio::spawn(run(invocation));
-		tokio::time::sleep(Duration::from_millis(50)).await;
+		let mut running = std::pin::pin!(run(invocation));
+		// Pending: sleep is past its start-up cancellation check and waits on
+		// its timer, which the cancel must cut short.
+		assert!(futures::poll!(running.as_mut()).is_pending(), "sleep 100 must wait");
 		cancel.cancel();
 		let code = tokio::time::timeout(Duration::from_secs(10), running)
 			.await
-			.expect("cancelled sleep should end promptly")
-			.expect("sleep task");
+			.expect("cancelled sleep should end promptly");
 		assert_eq!(code, 130);
 	}
 

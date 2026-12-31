@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { EventController } from "../src/modes/controllers/event-controller";
 import { StatusHud } from "../src/ui/dock";
 import { renderRows } from "./helpers/mode-terminal";
@@ -27,6 +28,8 @@ describe("InteractiveMode live working label", () => {
 			jobGate = Promise.withResolvers<string>();
 			return {
 				settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+				// Only a job that the session's agent owns can wake its run.
+				agentId: MAIN_AGENT_ID,
 				asyncJobManager: jobs,
 			};
 		},
@@ -44,7 +47,7 @@ describe("InteractiveMode live working label", () => {
 
 	/** Run a prompt that starts a background job and finish its submission; the run then waits on the job. */
 	async function runOnJob(showPause: boolean): Promise<string> {
-		const jobId = jobs.register("bash", "sleep 150", async () => await jobGate.promise);
+		const jobId = jobs.register("bash", "sleep 150", async () => await jobGate.promise, { ownerId: MAIN_AGENT_ID });
 		const input = h.mode.startPendingSubmission({ text: "start the long job" });
 		await h.session.prompt(input.text);
 		await h.session.waitForIdle();

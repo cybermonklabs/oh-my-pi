@@ -462,15 +462,17 @@ impl Recipe {
 		];
 		lift(&mut fds)?;
 		let program = Program {
-			path:    &self.path,
-			argv:    &self.argv,
-			env:     &self.env,
-			cwd:     &self.cwd,
-			umask:   shared.state.umask().unwrap_or(0o022),
-			ign:     SigSet::EMPTY,
+			path: &self.path,
+			argv: &self.argv,
+			env: &self.env,
+			cwd: &self.cwd,
+			umask: shared.state.umask().unwrap_or(0o022),
+			ign: SigSet::EMPTY,
 			rlimits: &[],
-			tty:     None,
-			closed:  &[],
+			tty: None,
+			closed: &[],
+			#[cfg(target_os = "linux")]
+			image: None,
 		};
 		let (pid, _) = launch(&shared.state, &program, &fds, Place::Session, None)?;
 		Ok(Spare {

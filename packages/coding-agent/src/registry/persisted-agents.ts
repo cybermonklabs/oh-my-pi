@@ -1,11 +1,13 @@
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
-import { customSessionStorage, type SessionStorage } from "../session/session-storage";
+import { artifactsTreeStems, customSessionStorage, type SessionStorage } from "../session/session-storage";
 import { type AgentRef, type AgentRegistryApi, agentTranscriptStorage, MAIN_AGENT_ID } from "./agent-registry";
 
 export interface PersistedScanOptions {
 	shouldContinue?: () => boolean;
 	hydrateHistory?: boolean;
+	/** Attribute direct children to this session id and qualify collisions instead of replacing another family's refs. */
+	rootParentId?: string;
 	storage?: SessionStorage;
 	/**
 	 * When supplied, every (id → sessionFile) pair this scan restores or
@@ -16,6 +18,16 @@ export interface PersistedScanOptions {
 	owned?: Map<string, string>;
 	/** Observe refs already registered from a different root whose transcript is also present in this root. */
 	onCopiedRef?: (ref: AgentRef) => void;
+	/**
+	 * The session id the scanned file will hold, for a session whose file is not stored yet (one that a SQL store
+	 * moved as it opened writes nothing before its first write). Otherwise the scan reads it from the file.
+	 */
+	rootSessionId?: string;
+	/**
+	 * The Vibe children that the same session's entries claim. The scan calls it when it first needs them, not when
+	 * it starts, so a child spawned meanwhile is claimed too.
+	 */
+	vibeChildIds?: () => ReadonlySet<string>;
 }
 
 /**
@@ -63,6 +75,8 @@ interface PersistedRosterLatch {
 	 * tree — no reverse global map.
 	 */
 	owned: Map<string, string>;
+	/** The spellings of the root's artifacts directory that the scan read ({@link artifactsTreeStems}). */
+	stems: readonly string[];
 }
 
 interface RegistryWithPersistedRosterLatches extends AgentRegistryApi {
@@ -95,14 +109,14 @@ async function resolveRootSessionFile(
 	hint?: string | null,
 	storage?: SessionStorage,
 ): Promise<string | undefined> {
-	const main = registry.get(MAIN_AGENT_ID);
-	const mainFile = main && agentTranscriptStorage(main) === storage ? main.sessionFile : undefined;
-	const candidate =
-		typeof hint === "string" && hint.endsWith(".jsonl")
-			? hint
-			: typeof mainFile === "string" && mainFile.endsWith(".jsonl")
-				? mainFile
-				: undefined;
+	// The main session is asked for only without a usable hint: on a subagent worker the lookup crosses to
+	// the main thread.
+	let candidate = typeof hint === "string" && hint.endsWith(".jsonl") ? hint : undefined;
+	if (candidate === undefined) {
+		const main = registry.get(MAIN_AGENT_ID);
+		const mainFile = main && agentTranscriptStorage(main) === storage ? main.sessionFile : undefined;
+		if (typeof mainFile === "string" && mainFile.endsWith(".jsonl")) candidate = mainFile;
+	}
 	if (candidate === undefined) return undefined;
 	let current: string = storage ? candidate : path.resolve(candidate);
 	// The climb is unbounded: a subagent can nest arbitrarily deep (there is no
@@ -113,6 +127,26 @@ async function resolveRootSessionFile(
 		if (parentFile === current || !(await (storage?.exists(parentFile) ?? Bun.file(parentFile).exists())))
 			return current;
 		current = parentFile;
+	}
+}
+
+/**
+ * The root transcript of the session tree `hint` (else the main session) lives in, found by climbing parent
+ * transcripts. It restores nothing, so its cost does not grow with the transcripts in the tree. A fault
+ * degrades to `undefined`, which leaves the caller with in-memory peers.
+ */
+export async function resolveRosterRoot(
+	registry: AgentRegistryApi,
+	hint?: string | null,
+	storage?: SessionStorage,
+): Promise<string | undefined> {
+	try {
+		return await resolveRootSessionFile(registry, hint, customSessionStorage(storage));
+	} catch (error) {
+		logger.warn("Persisted agent roster root resolution failed; using in-memory peers", {
+			error: rosterScanError(error),
+		});
+		return undefined;
 	}
 }
 
@@ -202,10 +236,12 @@ export function isCurrentSessionRosterRef(
  * through the tail and restores its own transcripts instead of leaving the
  * other root's refs in this roster. The latch
  * cache is bounded by forgetting settled roots oldest-first, so a switch back
- * to an old root re-scans only once its latch was pruned. IO failure degrades
- * roster counts, never task startup, and remains retryable.
+ * to an old root re-scans only once its latch was pruned. A failed scan degrades
+ * roster counts and remains retryable. Throws when the store cannot tell the
+ * caller's root: without it a lookup cannot tell the caller's agents from
+ * another session's.
  */
-export async function ensurePersistedRoster(
+export async function requirePersistedRoster(
 	registry: AgentRegistryApi,
 	sessionFileHint?: string | null,
 	storage?: SessionStorage,
@@ -215,10 +251,7 @@ export async function ensurePersistedRoster(
 	try {
 		root = await resolveRootSessionFile(registry, sessionFileHint, storage);
 	} catch (error) {
-		logger.warn("Persisted agent roster root resolution failed; using in-memory peers", {
-			error: rosterScanError(error),
-		});
-		return undefined;
+		throw new Error(`Cannot read which session the caller belongs to: ${rosterScanError(error)}`, { cause: error });
 	}
 	if (!root) return undefined;
 
@@ -231,7 +264,11 @@ export async function ensurePersistedRoster(
 	} else {
 		latches = taggedRegistry[kPersistedRosterLatches] ??= new Map();
 	}
-	const existing = latches.get(root);
+	const stem = root.slice(0, -".jsonl".length);
+	// A store that keeps keys as given can hold a session's children under several spellings of one directory, so the
+	// callers of one resolved root share a scan only when it read the spelling of their own key.
+	const latchKey = storage ? path.resolve(root) : root;
+	const existing = latches.get(latchKey);
 	if (existing) {
 		await existing.pending;
 		if (existing.settled) {
@@ -242,11 +279,11 @@ export async function ensurePersistedRoster(
 			// pointing at the other root's transcripts. On any missing or
 			// re-targeted ref, drop the latch and refresh this root through the
 			// same serialized scan tail so its own transcripts win again.
-			if (latchOwnershipValid(registry, existing.owned, storage)) return root;
-			if (latches.get(root) === existing) latches.delete(root);
+			if (existing.stems.includes(stem) && latchOwnershipValid(registry, existing.owned, storage)) return root;
+			if (latches.get(latchKey) === existing) latches.delete(latchKey);
 			// A concurrent superseded waiter may already have inserted the fresh
 			// latch; join it instead of scanning twice.
-			const replacement = latches.get(root);
+			const replacement = latches.get(latchKey);
 			if (replacement) {
 				await replacement.pending;
 				return root;
@@ -270,7 +307,12 @@ export async function ensurePersistedRoster(
 	// calls never reach here: they joined the latch above). The tail always
 	// stores a settled wrapper, so a failed scan settles it and the next root
 	// still proceeds.
-	const latch: PersistedRosterLatch = { pending: undefined!, settled: false, owned: new Map() };
+	const latch: PersistedRosterLatch = {
+		pending: undefined!,
+		settled: false,
+		owned: new Map(),
+		stems: storage ? artifactsTreeStems(stem) : [stem],
+	};
 	const tail = taggedRegistry[kPersistedRosterScanTail] ?? Promise.resolve();
 	const scan = tail.then(() =>
 		registerPersistedSubagents(registry, root, { hydrateHistory: false, owned: latch.owned, storage }),
@@ -281,15 +323,15 @@ export async function ensurePersistedRoster(
 	);
 	latch.pending = scan.then(
 		() => {
-			const current = latches.get(root);
+			const current = latches.get(latchKey);
 			if (current) current.settled = true;
 		},
 		error => {
 			// A failed scan drops its latch so the next call retries; the failure
 			// itself degrades to in-memory peers, never task startup.
-			const current = latches.get(root);
+			const current = latches.get(latchKey);
 			if (current && current.pending === latch.pending) {
-				latches.delete(root);
+				latches.delete(latchKey);
 			} else if (current) {
 				current.settled = true;
 			}
@@ -299,12 +341,35 @@ export async function ensurePersistedRoster(
 			});
 		},
 	);
-	latches.set(root, latch);
+	latches.set(latchKey, latch);
 	await latch.pending;
 	return root;
 }
 
-/** Register persisted subagent and advisor transcripts as parked registry refs. */
+/** {@link requirePersistedRoster} for a task start or a peer message, which goes on with in-memory peers when it fails. */
+export async function ensurePersistedRoster(
+	registry: AgentRegistryApi,
+	sessionFileHint?: string | null,
+	storage?: SessionStorage,
+): Promise<string | undefined> {
+	try {
+		return await requirePersistedRoster(registry, sessionFileHint, storage);
+	} catch (error) {
+		logger.warn("Persisted agent roster root resolution failed; using in-memory peers", {
+			error: rosterScanError(error),
+		});
+		return undefined;
+	}
+}
+
+/**
+ * Register persisted subagent and advisor transcripts as parked registry refs.
+ *
+ * `rootParentId` attributes the direct children of `sessionFile`'s own directory to that id instead of the
+ * {@link MAIN_AGENT_ID} default; deeper ones already inherit their direct parent's id. Each agent a scan restores
+ * records the main session whose tree it joins (`history.rootSessionId`): the one `sessionFile`'s header names, or,
+ * when `rootParentId` names a subagent, the one that agent's record names (none if the registry does not hold it).
+ */
 export async function registerPersistedSubagents(
 	registry: AgentRegistryApi,
 	sessionFile: string | null | undefined,

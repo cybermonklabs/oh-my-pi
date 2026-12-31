@@ -3,6 +3,9 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import * as bundledCatalog from "@oh-my-pi/pi-catalog/models";
 import { anthropicModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
+import { withOfficialVendorEndpoints } from "../../ai/test/helpers";
+
+withOfficialVendorEndpoints();
 
 afterEach(() => {
 	vi.restoreAllMocks();

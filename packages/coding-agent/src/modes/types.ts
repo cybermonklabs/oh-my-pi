@@ -49,6 +49,7 @@ import type { ForeignSessionSource } from "../session/foreign-session-store";
 import type { HistoryStorage } from "../session/history-storage";
 import type { SessionContext } from "../session/session-context";
 import type { SessionContinuation } from "../session/session-listing";
+import type { RefreshSkillsOptions } from "../session/session-tools";
 import type { SessionManager } from "../session/session-manager";
 import type { CacheInvalidation } from "../session/transcript/cache-invalidation-marker";
 import type { BashExecutionMessage, PythonExecutionMessage } from "../session/transcript/messages";
@@ -304,6 +305,8 @@ export interface ExecRunPresentation {
 	 * from now on (before, a provisional one built from the run).
 	 */
 	record(message: BashExecutionMessage | PythonExecutionMessage): void;
+	/** The run started; `isCurrent` says whether the conversation it started in is still the current one. */
+	admitted?(isCurrent: () => boolean): void;
 }
 
 /** Options of {@link InteractiveModeContext.presentAssistant}. */
@@ -658,11 +661,10 @@ export interface InteractiveModeContext {
 	 * `true` once `renderInitialMessages` has rendered the session transcript
 	 * into `shell.transcript` at least once.
 	 *
-	 * Extension chat-rebuilds (`ExtensionUiController.#applyCustomMessageDisplay`)
-	 * are gated on this: rebuilding before the initial render would plant a
-	 * session-derived component into the chat that `renderInitialMessages` then
-	 * both re-renders from session entries AND re-appends via
-	 * `preserveExistingChat`, duplicating the message (issue #1955).
+	 * An idle session's custom message is drawn from its event only once this is
+	 * `true`: drawn before, `renderInitialMessages` would both render it from its
+	 * session entry AND re-append it via `preserveExistingChat`, duplicating the
+	 * message (issue #1955).
 	 */
 	initialChatRendered: boolean;
 	isBashMode: boolean;
@@ -1106,8 +1108,8 @@ export interface InteractiveModeContext {
 	): Promise<CompactionOutcome>;
 	openInBrowser(urlOrPath: string): void;
 	refreshSlashCommandState(cwd?: string): Promise<void>;
-	/** Reload session skills and derived `/skill:<name>` commands. */
-	refreshSkillState(): Promise<void>;
+	/** Reload session skills and derived `/skill:<name>` commands; `rediscover` re-emits `resources_discover`. */
+	refreshSkillState(options?: RefreshSkillsOptions): Promise<void>;
 	applyCwdChange(newCwd: string, options: CwdChangeOptions): Promise<boolean>;
 
 	// Selector handling

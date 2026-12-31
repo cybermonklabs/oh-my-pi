@@ -2014,6 +2014,8 @@ export function runGitLabDuoWorkflowSocket(
 	};
 	if (replayMessages && replayMessages.length > 0) {
 		ws.onopen = null;
+		// The workflow already answers what an earlier turn sent: nothing more goes out for this one.
+		options.onSend?.();
 		void (async () => {
 			if (active) active.paused = true;
 			const pending: unknown[] = [...replayMessages];
@@ -2060,6 +2062,7 @@ export function runGitLabDuoWorkflowSocket(
 		for (const response of responses) {
 			ws.send(JSON.stringify(response));
 		}
+		options.onSend?.();
 	} else {
 		ws.onopen = () => {
 			traceGitLabDuoWorkflow("websocket.open", {
@@ -2072,6 +2075,8 @@ export function runGitLabDuoWorkflowSocket(
 				preapprovedTools: startPayload.preapproved_tools.length,
 			});
 			ws.send(JSON.stringify({ startRequest: startPayload }));
+			// Until now the workflow was only set up: the conversation goes out with this request.
+			options.onSend?.();
 		};
 	}
 	resetIdleTimer();

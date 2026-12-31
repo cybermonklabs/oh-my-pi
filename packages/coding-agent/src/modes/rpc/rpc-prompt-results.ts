@@ -13,7 +13,7 @@
  * queue reports at the first yield after its own message left the queue, and
  * `aborted` once a host queue edit takes that message back.
  */
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage, AgentRouteStop } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { stripRawHttpRequestDiagnostics } from "@oh-my-pi/pi-ai/utils/http-inspector";
@@ -21,6 +21,7 @@ import { toError } from "@oh-my-pi/pi-utils";
 import { type AgentSessionEvent, PromptDroppedError } from "../../session/agent-session";
 import type { CostCapRefusal } from "../../session/cost-gate";
 import { isSessionSettled, type SessionSettleState } from "../../session/session-settle";
+import { rpcBusyCode } from "./rpc-busy-code";
 import type { RpcScheduledTurnProbe } from "./rpc-session-settle";
 import type { RpcPromptError, RpcPromptResultFrame, RpcPromptStatus } from "./rpc-types";
 
@@ -35,10 +36,15 @@ interface RunOutcome {
 }
 
 interface OpenPrompt {
-	/** `agent_start` count at acceptance; a later start begins a run this prompt may own. */
+	/**
+	 * `agent_start` count at acceptance, taken again just before each claim of the prompt's own run
+	 * ({@link RpcPromptResults.claiming}); a later start begins a run this prompt may own.
+	 */
 	startsAtBegin: number;
-	/** Outcome of the first run started after acceptance, once the agent yielded it. */
+	/** Outcome of the first run started after `startsAtBegin`, once the agent yielded it. */
 	ownOutcome?: RunOutcome;
+	/** The session admitted the prompt ({@link RpcPromptResults.admitted}); a drop before that never invoked the agent. */
+	admitted: boolean;
 	/** The prompt's own message on the steer or follow-up queue: the last message `onPromptQueued` reported. */
 	queuedMessage?: AgentMessage;
 	/** Runs when a host queue edit takes {@link queuedMessage} back. */
@@ -65,9 +71,11 @@ interface OpenPrompt {
  * a child agent (see {@link RpcSessionSettleWatcher}), which `sessionSettled`
  * on the frame reports.
  *
- * A prompt dispatched as a fresh turn owns the first run that starts after it
- * was accepted, so a late `agent_end` from an earlier run never settles it, and
- * it reports that run's yield even while a steer or follow-up stays queued. A
+ * A prompt dispatched as a fresh turn owns the first run that starts after its
+ * last claim of the agent (after its acceptance, when its dispatch reports no
+ * claim), so neither a late `agent_end` from an earlier run nor a run the agent
+ * started while the prompt waited or set up its turn settles it, and it
+ * reports that run's yield even while a steer or follow-up stays queued. A
  * prompt queued into a live run (steer/follow-up) resolves while that run
  * streams and reports at the first yield after its own message left the queue;
  * other queued input does not delay it, and a host queue edit that takes its
@@ -80,6 +88,7 @@ export class RpcPromptResults {
 	readonly #output: (frame: RpcPromptResultFrame) => void;
 	readonly #scheduledTurn: RpcScheduledTurnProbe | undefined;
 	readonly #costCapRefusal: (() => CostCapRefusal | undefined) | undefined;
+	readonly #isStoppedAttempt: ((message: AssistantMessage) => boolean) | undefined;
 	readonly #isQueued: ((message: AgentMessage) => boolean) | undefined;
 	readonly #sessionSettled: (() => boolean) | undefined;
 	readonly #settledWithoutRun: (() => void) | undefined;
@@ -89,6 +98,8 @@ export class RpcPromptResults {
 	 * @param session read for queue state and, at report time, the `sessionSettled` predicate.
 	 * @param scheduledTurn reports a host-scheduled turn not yet admitted (not settled).
 	 * @param hooks.costCapRefusal the session's latest cost-gate refusal; a new one before a prompt's run ends makes its outcome `cost_cap`.
+	 * @param hooks.isStoppedAttempt whether the last reply of a run is a failed attempt that a stop ended during its
+	 *   wait for a retry; its prompt is aborted.
 	 * @param hooks.isQueued whether `message` is still on the steer or follow-up queue; without it, a queued
 	 *   prompt's own message is not tracked (see {@link queued}).
 	 * @param hooks.sessionSettled reports whether the session is settled when a `prompt_result` is written,
@@ -103,6 +114,7 @@ export class RpcPromptResults {
 		scheduledTurn?: RpcScheduledTurnProbe,
 		hooks?: {
 			costCapRefusal?: () => CostCapRefusal | undefined;
+			isStoppedAttempt?: (message: AssistantMessage) => boolean;
 			isQueued?: (message: AgentMessage) => boolean;
 			sessionSettled?: () => boolean;
 			settledWithoutRun?: () => void;
@@ -112,6 +124,7 @@ export class RpcPromptResults {
 		this.#output = output;
 		this.#scheduledTurn = scheduledTurn;
 		this.#costCapRefusal = hooks?.costCapRefusal;
+		this.#isStoppedAttempt = hooks?.isStoppedAttempt;
 		this.#isQueued = hooks?.isQueued;
 		this.#sessionSettled = hooks?.sessionSettled;
 		this.#settledWithoutRun = hooks?.settledWithoutRun;
@@ -123,6 +136,7 @@ export class RpcPromptResults {
 		this.#open.set(ticket, {
 			startsAtBegin: this.#agentStarts,
 			refusalAtBegin: this.#costCapRefusal?.(),
+			admitted: false,
 			waiting: false,
 			ownRunStarted: false,
 		});
@@ -132,6 +146,24 @@ export class RpcPromptResults {
 	/** Drop a ticket whose command was rejected before it was accepted (no `prompt_result` is owed). */
 	discard(ticket: RpcPromptTicket): void {
 		this.#open.delete(ticket);
+	}
+
+	/** The session admitted the prompt (`PromptOptions.onPromptAdmitted`): a drop from now on invoked the agent. */
+	admitted(ticket: RpcPromptTicket): void {
+		const open = this.#open.get(ticket);
+		if (open) open.admitted = true;
+	}
+
+	/**
+	 * The prompt is about to claim the agent for its own run (`PromptOptions.onRunClaim`). A claim lets no other run
+	 * start first, so its own run is the first to start after the last call: a run the agent started while the prompt
+	 * waited for admission or set up its turn is not its outcome, even one that already yielded.
+	 */
+	claiming(ticket: RpcPromptTicket): void {
+		const open = this.#open.get(ticket);
+		if (!open) return;
+		open.startsAtBegin = this.#agentStarts;
+		open.ownOutcome = undefined;
 	}
 
 	/**
@@ -167,7 +199,7 @@ export class RpcPromptResults {
 			open.waiting = true;
 			open.ownRunStarted = this.#agentStarts > open.startsAtBegin;
 		} else {
-			// Idle with no run since acceptance: the cost gate refused the work, or an
+			// Idle with no run started since acceptance or its claim: the cost gate refused the work, or an
 			// abort won the race before it reached the agent. A prompt that reports its
 			// own drop goes through `dropped()` instead.
 			this.#report(ticket, true, this.#costCapOutcome(open.refusalAtBegin) ?? { status: "aborted" });
@@ -176,13 +208,14 @@ export class RpcPromptResults {
 	}
 
 	/**
-	 * The prompt was dropped before it reached the agent: `aborted`, or `cost_cap`
-	 * when the cost gate refused its own dispatch. No run carries it, so a run
-	 * that starts or yields later is not its outcome.
+	 * The prompt was dropped before a run carried it: `aborted`, or `cost_cap` when
+	 * the cost gate refused its own dispatch. A run that starts or yields later is
+	 * not its outcome. It invoked the agent only if the session had admitted it.
 	 */
 	dropped(ticket: RpcPromptTicket, refusal?: CostCapRefusal): void {
-		if (!this.#open.has(ticket)) return;
-		this.#report(ticket, true, refusal === undefined ? { status: "aborted" } : costCapOutcome(refusal));
+		const open = this.#open.get(ticket);
+		if (!open) return;
+		this.#report(ticket, open.admitted, refusal === undefined ? { status: "aborted" } : costCapOutcome(refusal));
 		this.#settledWithoutRun?.();
 	}
 
@@ -192,9 +225,11 @@ export class RpcPromptResults {
 		this.#settledWithoutRun?.();
 	}
 
-	/** The prompt failed before reaching the agent. */
-	fail(ticket: RpcPromptTicket, message: string): void {
-		this.#report(ticket, false, { status: "error", error: { message, retryable: false } });
+	/** The prompt failed before reaching the agent; `code` classifies the failure when one applies. */
+	fail(ticket: RpcPromptTicket, message: string, code?: RpcPromptError["code"]): void {
+		const error: RpcPromptError = { message, retryable: false };
+		if (code) error.code = code;
+		this.#report(ticket, false, { status: "error", error });
 		this.#settledWithoutRun?.();
 	}
 
@@ -245,7 +280,9 @@ export class RpcPromptResults {
 		if (this.#open.size === 0) return;
 		if (event.type !== "agent_end" && (event.type !== "agent_pause" || !event.yielded)) return;
 		// A request the cost gate refused during this run is its outcome, whatever message ended it.
-		const outcome = this.#costCapOutcome(this.#refusalAtRunStart) ?? runOutcome(event.messages);
+		const outcome =
+			this.#costCapOutcome(this.#refusalAtRunStart) ??
+			runOutcome(event.messages, event.stop, this.#isStoppedAttempt);
 		// A joined prompt with no message of its own on a queue waits until no steer/follow-up stays queued.
 		const queueDrained = this.#session.queuedMessageCount === 0;
 		for (const [ticket, open] of this.#open) {
@@ -301,11 +338,27 @@ function costCapOutcome(refusal: CostCapRefusal): RunOutcome {
 	return { status: "error", error: { message: refusal.message, retryable: false, code: "cost_cap" } };
 }
 
-/** Outcome of a run, read from its final assistant message. */
-function runOutcome(messages: readonly AgentMessage[]): RunOutcome {
+/** The error of a prompt whose run its route hook ended before any request. ACP mode answers with it too. */
+export function routeStopError(stop: AgentRouteStop): RpcPromptError {
+	const { reason, retryable, code, route, retryAtMs } = stop;
+	return { message: reason, retryable, code, route, ...(retryAtMs !== undefined ? { retryAtMs } : {}) };
+}
+
+/**
+ * Outcome of a run: the stop its route hook ended it with, else what its final assistant message says. A run stopped
+ * during its wait for a retry still ends with the failed attempt (`isStoppedAttempt`): it is aborted, so no host sends
+ * the prompt again.
+ */
+function runOutcome(
+	messages: readonly AgentMessage[],
+	stop: AgentRouteStop | undefined,
+	isStoppedAttempt: ((message: AssistantMessage) => boolean) | undefined,
+): RunOutcome {
+	if (stop) return { status: "error", error: routeStopError(stop) };
 	for (let index = messages.length - 1; index >= 0; index--) {
 		const message = messages[index];
 		if (message.role !== "assistant") continue;
+		if (isStoppedAttempt?.(message)) return { status: "aborted" };
 		if (message.stopReason === "error") return { status: "error", error: promptError(message) };
 		if (message.stopReason === "aborted") return { status: "aborted" };
 		return { status: "completed" };
@@ -323,6 +376,7 @@ function promptError(message: AssistantMessage): RpcPromptError {
 		errorClassificationMessage: message.errorClassificationMessage,
 		errorStatus: message.errorStatus,
 		errorRequiresCompaction: message.errorRequiresCompaction,
+		heldByModelCallGuard: message.heldByModelCallGuard,
 	});
 	const error: RpcPromptError = {
 		message: message.errorMessage ? stripRawHttpRequestDiagnostics(message.errorMessage) : "Provider request failed",
@@ -330,6 +384,11 @@ function promptError(message: AssistantMessage): RpcPromptError {
 		model: message.model,
 		retryable: AIError.is(errorId, AIError.Flag.Transient),
 	};
+	// A gateway can relay the refusal as a transient 5xx, and a resubmission sends the refused content again.
+	if (AIError.isCyberPolicyRefusal(message)) {
+		error.retryable = false;
+		error.code = "cyber_policy";
+	}
 	if (message.errorStatus !== undefined) error.httpStatus = message.errorStatus;
 	return error;
 }
@@ -430,7 +489,7 @@ export function reportPromptResult(input: {
 			if (cause instanceof PromptDroppedError) return input.results.dropped(input.ticket, cause.refusal);
 			const error = toError(cause);
 			input.onError(error);
-			input.results.fail(input.ticket, error.message);
+			input.results.fail(input.ticket, error.message, rpcBusyCode(error));
 		});
 }
 
@@ -438,20 +497,30 @@ export function reportPromptResult(input: {
  * Start a prompt under extension-message tracking and report its `prompt_result`.
  *
  * `startPrompt` receives an admission callback to forward as
- * `PromptOptions.onPromptAdmitted`. The returned promise resolves once the
- * prompt is admitted, or once it settles without ever being admitted; it never
- * rejects, since drops and failures already report their `prompt_result`.
+ * `PromptOptions.onPromptAdmitted` and a claim callback to forward as
+ * `PromptOptions.onRunClaim`, which binds the result to the prompt's own run.
+ * The returned promise resolves once the prompt is admitted, or once it
+ * settles without ever being admitted; it never rejects, since drops and
+ * failures already report their `prompt_result`.
  * Await it to acknowledge the command only after admission.
  */
 export function watchAndReportPromptResult(input: {
 	ticket: RpcPromptTicket;
-	startPrompt: (onPromptAdmitted: () => void) => Promise<boolean>;
+	startPrompt: (onPromptAdmitted: () => void, onRunClaim: () => void) => Promise<boolean>;
 	results: RpcPromptResults;
 	onError: (error: Error) => void;
 	extensionUserMessageTracker: RpcExtensionUserMessageTracker;
 }): Promise<void> {
 	const admitted = Promise.withResolvers<void>();
-	const trackedPrompt = input.extensionUserMessageTracker.watchPrompt(() => input.startPrompt(admitted.resolve));
+	const trackedPrompt = input.extensionUserMessageTracker.watchPrompt(() =>
+		input.startPrompt(
+			() => {
+				input.results.admitted(input.ticket);
+				admitted.resolve();
+			},
+			() => input.results.claiming(input.ticket),
+		),
+	);
 	reportPromptResult({
 		ticket: input.ticket,
 		prompt: trackedPrompt.prompt,

@@ -538,7 +538,7 @@ Loading models.yml checks a `modelOverrides` `kind` only against an api the file
 - `type`: an engine or gateway id from the [Endpoint type](#endpoint-type-type) table.
 - `discovery.type`: `ollama`, `llama.cpp`, `lm-studio`, `openai-models-list`, `proxy`, `litellm`, `openrouter`, or `apple-foundation-models`. Apple's transport is registered implicitly on supported Macs; `apple-foundation-models` is not an allowed `api` value in this YAML schema.
 - `discovery.injectV1`: optional boolean, default `true`, for `openai-models-list`. Set `false` to fetch the model list from `{baseUrl}/models` without injecting `/v1` — for gateways that root their OpenAI-compatible surface at a versioned path (e.g. `https://api.opper.ai/v3/compat`) where the forced `/v1/models` returns a different, smaller model list. Query strings in `baseUrl` are ignored, matching the default mode.
-- `discovery.advertisedReasoning`: optional boolean, default `true`, for `openai-models-list`, `lm-studio`, and `proxy`. Discovery reads what a `/v1/models` row states about its own reasoning surface (`supported_reasoning_levels` / `default_reasoning_level`, or the OpenRouter-style `reasoning: { supported_efforts, default_effort, mandatory }` object, plus a boolean `reasoning`, top-level or under `metadata`; a row sending both ladder shapes keeps the flat ladder and its default) and lets it outrank the bundled-reference guess, so a gateway that dispatches with its own catalog offers exactly the tiers its route accepts. A row that lists `none` gets `reasoningDisableMode: none-effort`, so a thinking-off request sends the off-switch instead of being clamped to the lowest tier. An advertised ladder also pins `defaultLevel` inside itself, so catalog policy cannot inject a tier the row omits. A row reporting `reasoning: false` overrides a reasoning-enabled reference for that id. Set the flag to `false` when an endpoint advertises levels its route rejects: discovery then builds each model's thinking surface from the bundled reference alone. A row that says nothing about reasoning is unaffected either way. Explicit `modelOverrides.<id>.thinking` and `compat.supportsReasoningEffort` still win over both. `litellm` does not accept the flag: its authoritative reasoning metadata comes from `/model_group/info`, so the setting would only apply to its `/v1/models` fallback.
+- `discovery.advertisedReasoning`: optional boolean, default `true`, for `openai-models-list`, `lm-studio`, and `proxy`. Discovery reads what a `/v1/models` row states about its own reasoning surface (`supported_reasoning_levels` / `default_reasoning_level`, or the OpenRouter-style `reasoning: { supported_efforts, default_effort, mandatory }` object, plus a boolean `reasoning`, top-level or under `metadata`; a row sending both ladder shapes keeps the flat ladder and its default) and lets it outrank the bundled-reference guess, so a gateway that dispatches with its own catalog offers exactly the tiers its route accepts. On a model not served over the Anthropic Messages API, a Gemini API (`google-generative-ai`, `google-vertex`) or Bedrock Converse (`bedrock-converse-stream`), a row that lists `none` gets `reasoningDisableMode: none-effort` and, unless it states `reasoning_required: true`, no effort lock, so a thinking-off request sends the off-switch instead of being clamped to the lowest tier; a model served over those APIs keeps the catalog's thinking mode and ignores a listed `none`. An advertised ladder also pins `defaultLevel` inside itself, so catalog policy cannot inject a tier the row omits. A row reporting `reasoning: false` overrides a reasoning-enabled reference for that id. Set the flag to `false` when an endpoint advertises levels its route rejects: discovery then builds each model's thinking surface from the bundled reference alone. A row that says nothing about reasoning is unaffected either way. Explicit `modelOverrides.<id>.thinking` and `compat.supportsReasoningEffort` still win over both. `litellm` does not accept the flag: its authoritative reasoning metadata comes from `/model_group/info`, so the setting would only apply to its `/v1/models` fallback.
 - `transport`: `pi-native` only. When set, every model under that provider is sent to an `omp auth-gateway` compatible `baseUrl` via `POST /v1/pi/stream`; `apiKey` is the gateway bearer. The provider's model list is the gateway's: omp reads it from `GET /v1/pi/models`, so models the gateway discovered at runtime are selectable and models it cannot route disappear. A gateway without that route leaves the provider on the bundled list. Session turns ride the gateway's [delta tunnel](#delta-tunnel) (`GET /v1/tunnel`) unless `providers.deltaTunnel` is off.
 - `imageInputDecoder`: `stb` only. Set this on a custom model or `modelOverrides` entry when the serving backend uses an STB-compatible image decoder that cannot accept WebP; OMP converts attached and historical WebP images before provider dispatch.
 - `imageCountBudget`: positive integer. Set this on a custom model or `modelOverrides` entry to state how many images one request to its host may carry. It replaces the catalog budget, which is `fallbackImageCountBudget` (default 5) for a provider no catalog rule names. A gateway in front of a vendor with a higher limit needs it: once a session holds more images than the budget, OMP drops the oldest ones, which changes the cached prompt prefix.
@@ -598,7 +598,8 @@ its own [setup](./models.md#claude-on-bedrocks-anthropic-messages-api-anthropic)
 
 ### Model value checks
 
-- `id` is required and non-empty; optional `name`, model `baseUrl`, `contextPromotionTarget`, and `compactionModel` must also be non-empty
+- `id` is required and non-empty; optional `name`, `contextPromotionTarget`, and `compactionModel` must also be non-empty
+- surrounding whitespace of a provider's or a model's `baseUrl` is dropped; one that is then empty counts as left out
 - custom `models` entries require positive `contextWindow` and `maxTokens` when provided; the current auxiliary positivity check does not cover `modelOverrides`
 - on both custom models and overrides, `maxContextWindow` must be a positive safe integer no smaller than `contextWindow` when both are set
 
@@ -622,7 +623,7 @@ providers:
          X-Team-Key: "!bw get password omp-team-key"
 ```
 
-Successful command outputs are cached for the process lifetime, and concurrent requests share an in-flight execution. Failures back off for 30 seconds. Refresh callers that request `refreshCommandCredentials` (including the model hub's explicit refresh) and 401 credential recovery invalidate the relevant cached API keys and headers; an ordinary catalog refresh does not. Runtime API-key overrides, including `--api-key`, take precedence over configured credentials.
+Successful command outputs are cached for the process lifetime, and concurrent requests share an in-flight execution. Failures back off for 30 seconds. When a turn's `apiKey` command produces nothing for a provider that requires a key, the turn goes on on the first model of its [fallback chain](./non-compaction-retry-policy.md) that has a key. Without one, auto-retry waits for the end of that backoff and runs the command again, up to 3 times in a row (fewer if `retry.maxRetries` is lower); with `retry.maxDelayMs` below that wait the turn ends without a retry. Other requests, such as title or commit-message generation, fail at once with a missing key. Refresh callers that request `refreshCommandCredentials` (including the model hub's explicit refresh) and 401 credential recovery invalidate the relevant cached API keys and headers; an ordinary catalog refresh does not. A 401 whose refreshed key command then fails ends the turn with the 401. Runtime API-key overrides, including `--api-key`, take precedence over configured credentials.
 
 ## Merge and override order
 
@@ -639,6 +640,117 @@ ModelRegistry composition order:
 
 Background discovery repeats the merge with custom definitions and model overrides applied after
 the discovered rows, so explicit user configuration remains effective.
+
+### A built-in provider at another endpoint
+
+A built-in provider whose `baseUrl` points somewhere other than its vendor (a gateway, proxy or
+mirror) takes that endpoint's model list as its roster, except for the providers named after
+this list:
+
+- When the endpoint's model list answers, its ids are what the provider offers, of every kind
+  (chat, embedding, image, speech, judge): the endpoint's list is the authority for every kind it
+  serves. A catalog model the endpoint did not list is not offered: `omp models` does not list it,
+  and no role, picker or fallback selects it. An id the catalog does not know is offered, unless
+  it is in another vendor's model family (below) or, for OpenAI, its name is not one OpenAI's chat
+  filter admits (an unbundled alias such as `team-chat`); when its row names one output
+  (`embeddings` or `image`, in `output`, `output_modalities` or `architecture.output_modalities`)
+  and the provider runs that kind, it is offered as that kind.
+  Models declared under the provider's `models` are always offered. omp offers only models it can
+  run: a listed Gemini id the catalog lacks is offered when its native row lists
+  `generateContent`; a non-chat Gemini model (a Decisions judge, an `embedContent` embedding)
+  needs a catalog row or a runner before it is offered.
+- An unlisted catalog model still resolves by its exact selector, so a person can still name it
+  and a saved session still resumes on it; the endpoint answers the request.
+- When the provider's `api` scopes the `baseUrl` to one API, only models of that API go to the
+  endpoint, and the roster covers only them. A catalog model of another API, such as the Decisions
+  judge under `api: openai-completions`, keeps its vendor root and stays offered whether the
+  endpoint lists it or not. Anthropic's listed rows take the `baseUrl` whatever the scope, as
+  before.
+- For a listed model, each field below that the endpoint gives wins over the catalog, and a field
+  it omits keeps the catalog's value:
+
+   | Field          | Read from                                                                                                                                                                                |
+   | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+   | Context window | `context_length`, else `max_input_tokens` (Gemini: `inputTokenLimit`)                                                                                                                    |
+   | Maximum output | `max_completion_tokens`, else `top_provider.max_completion_tokens`, else `max_tokens` (Gemini: `outputTokenLimit`)                                                                       |
+   | Input types    | `architecture.input_modalities`, else `input_modalities`                                                                                                                                 |
+   | Reasoning      | a `reasoning: false` on the row (under `metadata` when the row puts `reasoning` there, else top level), else `supports_reasoning`, else whether `supported_parameters` lists `reasoning` |
+   | Effort levels  | the row's effort ladder, unless the model does not reason (below)                                                                                                                        |
+
+   The wire protocol stays the provider's own. A model the provider serves over the Anthropic
+   Messages API, a Gemini API or Bedrock Converse keeps the catalog's thinking mode and ignores a
+   listed `none`; it takes the rest of the endpoint's ladder.
+
+   The effort ladder is `supported_reasoning_levels` (strings or `{ effort }` records) with
+   `default_reasoning_level`, else the `reasoning` object's `supported_efforts` with `default_effort`
+   and `mandatory`. The object is read whole: `metadata.reasoning` when that is an object, else the
+   top-level `reasoning`. Every other field is read under `metadata` when the row puts it there,
+   else at the top level. Either ladder also takes `reasoning_effort_map` (requested to served
+   aliases) and `reasoning_required`, the effort lock, which outranks `mandatory: true`. With
+   neither `reasoning_required` nor `mandatory: true`, a model served over any other API that lists
+   `none` sends it as the thinking-off value and is unlocked, whatever lock the catalog keeps; any
+   other model keeps the catalog's lock. A default must be on the ladder; else the catalog's
+   default is used if it is on the ladder, else the lowest tier.
+
+   The table applies to every built-in provider that takes its roster from such an endpoint. A
+   provider whose list names a field its own way reads that name too, ahead of the table's:
+   vLLM's `max_model_len`; NanoGPT's `max_output_tokens`; Vercel AI Gateway's `context_window`,
+   `max_tokens` and `tags` (a row without the `reasoning` or `vision` tag does not reason or take
+   images); ZenMux's `capabilities.reasoning`; OpenRouter's `architecture.modality`; Wafer's `wafer`
+   envelope; Fireworks' `contextLength` and `supportsImageInput`; and the context length and
+   capabilities that the `/api/show` of Ollama and Ollama Cloud reports. A listed model offered as
+   any kind other than chat does not reason.
+
+- The roster is cached per endpoint, configured key and list headers, so it never answers for the vendor or
+  for another endpoint. A first start with no cache and no answer offers the catalog. Once the
+  endpoint has answered with a nonempty list, a failed refresh, or a restart while its list is
+  down, keeps offering the last list it gave. An empty list is used until the next refresh and
+  is not kept, so a transient empty answer recovers at once. Until the endpoint lists a model
+  again, a failed refresh or a restart offers the catalog, so a role that names its model still
+  starts; an entry under a name of its own has no catalog and offers nothing.
+- The stored list is named by the configured key reference and list headers. Without a configured
+  key reference, logins with the same endpoint and header configuration share it, and so does a
+  runtime key (`--api-key`). If a `!` header command fails, omp does not fetch an untagged list.
+- A running session asks the endpoint again 30 minutes after each online refresh, and updates the
+  active model in place when its description changed. The cached list is fresh for 30 minutes.
+- Changing the provider's `baseUrl`, configured key or list headers drops the old list and cancels
+  its discovery. The catalog is offered until the new endpoint answers.
+
+A provider is at another endpoint when the origin of its `baseUrl` (scheme, host and port) is
+not that of its vendor's default discovery address, bundled models or `endpoint-hosts`. Nothing
+changes at the vendor's own endpoint, nor for:
+
+- a provider whose catalog entry or discovery already makes discovery authoritative (for example
+  `typesafe`);
+- `github-copilot`, whose list already decides its models (its catalog entry makes discovery
+  authoritative) and whose cached models belong to its credential;
+- `amazon-bedrock`, `cloudflare-workers-ai`, `firepass`, `google-vertex`, `liquid`, `local`, `nace`
+  and `web`, which read no model list and offer their catalog wherever they point;
+- a provider an extension registers with its own `fetchDynamicModels`.
+
+Google's native model list is asked of the configured `baseUrl` too. No model list request
+carries its key in its URL: Google's takes it in the `x-goog-api-key` header.
+
+A models.yml entry under a name of your own that sets `api` to `anthropic-messages`,
+`openai-responses`, `openai-completions` or `google-generative-ai` and a `baseUrl`, but declares
+neither `models` nor `discovery`, behaves like the built-in provider of that protocol pointed at
+that address. It lists from that protocol's own model list API (Anthropic's
+`GET {baseUrl}/v1/models` with its key headers, OpenAI's `GET {baseUrl}/models`, Gemini's native
+`GET {baseUrl}/models`), offers the models listed there, takes the endpoint's description of
+each one by the table above, and fills the rest from the catalog for an id it knows. Its list is
+fresh for 30 minutes, and a running session asks the endpoint again 30 minutes after each online
+refresh and updates the active model in place, as for a built-in provider at another endpoint:
+
+```yaml
+providers:
+   claude-team:
+      api: anthropic-messages
+      baseUrl: https://gateway.example/teams/claude
+      apiKey: CLAUDE_TEAM_GATEWAY_KEY
+```
+
+An extension that registers the entry at another address, or supplies its models, stops this list.
+Entries that declare `models` or `discovery` keep their own rules.
 
 ### Provider-model cache and static fingerprint
 
@@ -661,6 +773,37 @@ The bundled catalog remains the startup and offline baseline. Startup loads conf
 Remote rows can supply current limits, pricing, modalities, and capability flags for newly added IDs, but they cannot introduce code, arbitrary headers, or an unregistered provider. Providers whose descriptors declare endpoint discovery authoritative use that result for their available chat roster. The shared catalog is not authoritative: it does not remove bundled models when a remote row disappears.
 
 Fresh cached snapshots avoid a network request. If refresh fails, OMP keeps the last usable cached snapshot and marks it stale; without a cache, it falls back to the bundled catalog. Provider discovery state records `source` (`bundled`, `models.dev`, `provider`, or `cache`) and `fetchedAt` so callers can distinguish current remote data from an offline fallback.
+
+When a built-in provider uses a `baseUrl` outside its own catalog endpoints, discovery calls that
+configured endpoint and stores the result under an endpoint-scoped cache key. Its dynamic rows are
+limited to model families the built-in provider owns: an Anthropic entry cannot add a Gemini or GPT
+row, for example. When that list is the provider's roster ([A built-in provider at another
+endpoint](#a-built-in-provider-at-another-endpoint)), a listed id in no known family (an embedding
+model, a new id) is kept as well. Configure a custom provider with `discovery.type: proxy` or
+`openai-models-list` when an aggregate proxy roster is intentional.
+
+Each discovered model is sent only under ids its endpoint lists. A model listed under the provider's
+own prefix (`openai/gpt-6.3-astra`) appears once, under its bare id, and is sent under the listed id;
+a model listed both ways is sent under the bare one. A name the listing gives replaces the catalog's
+name, except a name that is empty, blank or only the model's id. A model outside the catalog that is
+listed only under the prefix, with no name, is named by its listed id. An effort variant or an
+alias's target goes out as the endpoint lists it; an effort whose variant the endpoint does not list
+is not offered, and an alias whose target it does not list is not offered. When that list is the
+provider's roster ([A built-in provider at another
+endpoint](#a-built-in-provider-at-another-endpoint)), an alias it lists without its target is the
+endpoint's own model: it is offered and sent under the id it was listed by (`gpt-5.6-sol-pro`).
+A proxy can serve an authored seed such as the Decisions judge by listing its request target
+(`gpt-6-luna` or `openai/gpt-6-luna`), without listing the local selector `gpt-6-luna-decisions`.
+If the URL override applies only to a particular API, only seeds using that API need a proxy
+listing. A judge that still calls the vendor keeps its vendor URL and target, regardless of
+the proxy's listing. A provider-wide `pi-native` override still redirects all APIs. When the scope
+changes, a seed still sent to the same endpoint keeps its cached row, and a seed moved to the
+vendor uses its bundled row.
+
+If discovery removes all routed efforts, the base model offers no reasoning by default. A
+`modelOverrides` entry can still enable reasoning or set `thinking` for that model. Use this
+when the listed base model itself accepts reasoning requests. A configured
+`compat.trustExplicitThinkingOnly` still applies: enabling `reasoning` alone does not add effort levels.
 
 ## Provider and model identity
 
@@ -831,13 +974,13 @@ Its internal API is `apple-foundation-models`; no HTTP endpoint is used.
 When `litellm` is active (for example through `LITELLM_API_KEY` or stored auth), runtime discovery uses the LiteLLM proxy:
 
 - provider: `litellm`
-- api: `openai-decisions` (kind `judge`) for model groups with `mode: decisions`; `openai-responses` for OpenAI-backed models; `openai-completions` for other models
+- api: `openai-decisions` (kind `judge`) for model groups with `mode: decisions`; `openai-responses` for OpenAI-backed models, except `openai-completions` for models the OpenAI Responses heuristic excludes; `openai-completions` for other models
 - base URL: explicit provider `baseUrl` / `models.yml` config, otherwise `LITELLM_BASE_URL`, otherwise `http://localhost:4000/v1`
 - auth mode: `LITELLM_API_KEY` or stored LiteLLM auth when the proxy requires a key
 
 Runtime discovery probes LiteLLM management metadata in order: `GET /model_group/info`, `GET /v2/model/info`, `GET /model/info`, and `GET /v1/model/info`. The configured key must be authorized to read at least one of these routes; on deployments that restrict management endpoints, grant the route through LiteLLM's `allowed_routes` access controls or use a master/admin key for discovery.
 
-If every metadata route is unavailable, discovery falls back to the OpenAI-compatible `GET /models` list. A forbidden or failed metadata request is logged once with its endpoint and status; `404` is treated as an absent route. Both paths exclude models explicitly marked with known task-specific LiteLLM modes: `audio_speech`, `audio_transcription`, `batch`, `embedding`, `guardrail`, `image_edit`, `image_generation`, `moderation`, `ocr`, `rerank`, `search`, `vector_store`, and `video_generation`. Missing, null, and unrecognized modes remain selectable so router aliases continue to work. Rich metadata maps per-model context, capability, and upstream-provider fields. OpenAI-backed models use LiteLLM's Responses route so reasoning summaries remain available; mixed-provider groups stay on Chat Completions. Bare fallback ids use the known OpenAI model families for routing and bundled reference metadata when available. Fallback pricing remains unknown (represented by zero); configured generic discovery uses a 128,000-token context default when neither the endpoint nor a bundled reference supplies a limit. Rich management metadata can supply provider-specific prices. Later probes fill or override reported metadata for models in the first usable roster rather than unioning every endpoint's roster.
+If every metadata route is unavailable, discovery falls back to the OpenAI-compatible `GET /models` list. A forbidden or failed metadata request is logged once with its endpoint and status; `404` is treated as an absent route. Both paths exclude models explicitly marked with known task-specific LiteLLM modes: `audio_speech`, `audio_transcription`, `batch`, `embedding`, `guardrail`, `image_edit`, `image_generation`, `moderation`, `ocr`, `rerank`, `search`, `vector_store`, and `video_generation`. Missing, null, and unrecognized modes remain selectable so router aliases continue to work. Rich metadata maps per-model context, capability, and upstream-provider fields. OpenAI-backed models use LiteLLM's Responses route so reasoning summaries remain available, except models the OpenAI Responses heuristic excludes, which the Responses API refuses; mixed-provider groups stay on Chat Completions. Bare fallback ids use the known OpenAI model families for routing and bundled reference metadata when available. Fallback pricing remains unknown (represented by zero); configured generic discovery uses a 128,000-token context default when neither the endpoint nor a bundled reference supplies a limit. Rich management metadata can supply provider-specific prices. Later probes fill or override reported metadata for models in the first usable roster rather than unioning every endpoint's roster.
 
 ### Bifrost provider discovery
 
@@ -976,6 +1119,9 @@ Extensions can register providers at runtime (`pi.registerProvider(...)`), inclu
 - custom OAuth provider registration
 - `fetchDynamicModels` for a credential-aware live roster (a successful roster is cached for two hours; a failed or partial one is retried after five minutes)
 - custom usage reporting and OAuth `modifyModels` projections reapplied after catalog rebuilds
+
+An extension's discovered roster is cached separately for each extension source, endpoint and configured key.
+Replacing the fetcher prevents an earlier fetch from overwriting the replacement's cache.
 
 ## Auth and API key resolution order
 
@@ -1639,7 +1785,8 @@ directory's `models.yml` takes precedence over `models.yaml`.
 
 ## Failure mode
 
-If `models.yml` / `models.yaml` fails schema or validation checks:
+If `models.yml` / `models.yaml` fails to parse or fails schema or validation checks:
 
-- registry keeps operating with built-in models
+- at startup, the registry keeps operating with built-in models
+- on a reload in a running session (for example after a half-saved edit), the registry keeps the last config that loaded, including its providers, overrides and API keys, until the file loads again; deleting the file still drops it
 - error is exposed via `ModelRegistry.getError()` and surfaced in UI/notifications

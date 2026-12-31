@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test
 import * as fs from "node:fs";
 import * as os from "node:os";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
+import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -73,7 +75,11 @@ describe("auto-learn skill notice", () => {
 		setAgentDir(originalAgentDir);
 	});
 
-	const startSession = (sessionManager = SessionManager.inMemory(cwd), toolNames?: string[]) =>
+	const startSession = (
+		sessionManager = SessionManager.inMemory(cwd),
+		toolNames?: string[],
+		extensions?: ExtensionFactory[],
+	) =>
 		kit.start({
 			cwd,
 			agentDir: getAgentDir(),
@@ -82,6 +88,7 @@ describe("auto-learn skill notice", () => {
 			model: getBundledModel("venice", "deepseek-v4-1-flash"),
 			skills: undefined,
 			...(toolNames ? { toolNames } : {}),
+			...(extensions ? { extensions } : {}),
 		});
 
 	async function writeSkill(session: AgentSession, action = "create", description = "Poll Apple store pickup") {
@@ -173,5 +180,62 @@ describe("auto-learn skill notice", () => {
 		// and the earlier notice is replayed, not repeated.
 		expect(systemPrompt(third)).toBe(systemPrompt(first));
 		expect(noticeCount(third)).toBe(1);
+	});
+
+	describe("with an extension that answers resources_discover", () => {
+		const LISTED = "release-notes";
+		const mentions = (body: string, name: string) =>
+			wireMessages(body).filter(message => message.role !== "system" && JSON.stringify(message).includes(name))
+				.length;
+		const contribute = (name: string) =>
+			Bun.write(
+				kit.dir.join("extension-skills", name, "SKILL.md"),
+				`---\nname: ${name}\ndescription: From an extension.\n---\n\nBody.\n`,
+			);
+		const start = async (manager: SessionManager) => {
+			const folder = kit.dir.join("extension-skills");
+			const session = await startSession(manager, undefined, [
+				pi => {
+					pi.on("resources_discover", () => ({ skillPaths: [folder] }));
+				},
+			]);
+			await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
+			return session;
+		};
+		const resume = async (manager: SessionManager) => start(await SessionManager.open(manager.getSessionFile()!));
+
+		it("lists its skills in the prompt and does not announce them after a resume", async () => {
+			await contribute(LISTED);
+			const sessionManager = SessionManager.create(cwd, kit.dir.join("sessions"));
+			const session = await start(sessionManager);
+			await session.sendUserMessage("first");
+			await session.dispose();
+			await (await resume(sessionManager)).sendUserMessage("second");
+
+			const [first, second] = turns() as [string, string];
+			expect(systemPrompt(first)).toContain(LISTED);
+			// The cache is still warm, so the resume keeps the persisted head, which lists the skill already.
+			expect(systemPrompt(second)).toBe(systemPrompt(first));
+			expect(mentions(second, LISTED)).toBe(0);
+		});
+
+		it("announces a skill its folder gained once, also over a resume, and keeps the prompt", async () => {
+			await contribute(LISTED);
+			const sessionManager = SessionManager.create(cwd, kit.dir.join("sessions"));
+			const session = await start(sessionManager);
+			await session.sendUserMessage("first");
+			await contribute(SKILL);
+			await session.refreshSkills({ rediscover: true });
+			await session.sendUserMessage("second");
+			await session.dispose();
+			await (await resume(sessionManager)).sendUserMessage("third");
+
+			const [first, second, third] = turns() as [string, string, string];
+			expect(systemPrompt(first)).not.toContain(SKILL);
+			expect(systemPrompt(second)).toBe(systemPrompt(first));
+			expect(systemPrompt(third)).toBe(systemPrompt(first));
+			expect(mentions(second, SKILL)).toBeGreaterThan(0);
+			expect(mentions(third, SKILL)).toBe(mentions(second, SKILL));
+		});
 	});
 });

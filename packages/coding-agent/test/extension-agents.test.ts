@@ -32,6 +32,7 @@ import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage
 import { loadSessionMessagesReadOnly } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { MemorySessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { AgentOutputManager } from "@oh-my-pi/pi-coding-agent/task/output-manager";
 import {
 	type SubagentLifecyclePayload,
 	type SubagentProgressPayload,
@@ -136,7 +137,11 @@ describe("ExtensionContext.startAgent", () => {
 		fs.rmSync(tempDir, { recursive: true, force: true });
 	});
 
-	async function start(settings = Settings.isolated(), storage?: SessionStorage): Promise<void> {
+	async function start(
+		settings = Settings.isolated(),
+		storage?: SessionStorage,
+		sessionManager = SessionManager.create(tempDir, path.join(tempDir, "sessions"), storage),
+	): Promise<void> {
 		const authStorage = createInMemoryAuthStorage();
 		authStorages.push(authStorage);
 		let seen: ExtensionContext | undefined;
@@ -146,7 +151,7 @@ describe("ExtensionContext.startAgent", () => {
 			authStorage,
 			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models.yml")),
 			settings,
-			sessionManager: SessionManager.create(tempDir, path.join(tempDir, "sessions"), storage),
+			sessionManager,
 			eventBus,
 			disableExtensionDiscovery: true,
 			extensions: [
@@ -232,10 +237,86 @@ describe("ExtensionContext.startAgent", () => {
 		expect(ref).toMatchObject({ kind: "sub", parentId: "Main", session: null, status: "running" });
 		expect(fs.existsSync(ref.sessionFile!)).toBe(true);
 		expect(path.dirname(ref.sessionFile!)).toBe(session!.sessionManager.getSessionFile()!.slice(0, -6));
+		expect(ref.history?.rootSessionId).toBe(session!.sessionManager.getSessionId());
 		expect(session!.asyncJobManager!.getJob(jobId)).toMatchObject({ type: "task", agentId: id, ownerId: "Main" });
 		expect(lifecycleStatuses(id)).toEqual(["started"]);
 		agent.open("done");
 	});
+
+	// The settings here are the session's own, as an SDK host passes them: the process has none to fall back to.
+	it("masks a held secret in the transcript and the answer file as the owner's session does, not in the result", async () => {
+		const secret = `held-value-${crypto.randomUUID()}`;
+		process.env.EXTENSION_AGENT_TEST_SECRET = secret;
+		try {
+			await start(Settings.isolated({ "secrets.maskSessionStore": true }));
+			const settled = deliveries(1);
+			const { id } = await ctx.startAgent!({ name: "Holder", task: `Use ${secret}` }, async run => {
+				run.append(assistant(`Read ${secret}`));
+				return `The value is ${secret}`;
+			});
+			const [result] = await settled;
+			await untilStatus(id, "parked");
+
+			const ref = AgentRegistry.global().get(id)!;
+			const transcript = await Bun.file(ref.sessionFile!).text();
+			const answer = await Bun.file(ref.history!.outputPath!).text();
+			expect(transcript).toContain("Read ");
+			expect(answer).toStartWith("The value is ");
+			expect({ transcript: transcript.includes(secret), answer: answer.includes(secret) }).toEqual({
+				transcript: false,
+				answer: false,
+			});
+			expect(JSON.stringify(result)).toContain(secret);
+		} finally {
+			delete process.env.EXTENSION_AGENT_TEST_SECRET;
+		}
+	});
+
+	it.each(["its id", "its transcript"])(
+		"stays with the session that started it when a /new comes while it waits for %s",
+		async wait => {
+			await start();
+			const owner = session!.sessionManager;
+			owner.appendMessage({ role: "user", content: "First session", timestamp: Date.now() });
+			await owner.ensureOnDisk();
+			const started = { root: owner.getSessionId(), folder: owner.getSessionFile()!.slice(0, -6) };
+			const reached = Promise.withResolvers<void>();
+			const gate = Promise.withResolvers<void>();
+			const { allocate } = AgentOutputManager.prototype;
+			const { ensureOnDisk } = SessionManager.prototype;
+			const hold = async (): Promise<void> => {
+				reached.resolve();
+				await gate.promise;
+			};
+			if (wait === "its id") {
+				vi.spyOn(AgentOutputManager.prototype, "allocate").mockImplementation(async function (
+					this: AgentOutputManager,
+					name,
+				) {
+					await hold();
+					return await allocate.call(this, name);
+				});
+			} else {
+				vi.spyOn(SessionManager.prototype, "ensureOnDisk").mockImplementation(async function (
+					this: SessionManager,
+				) {
+					if (this !== owner) await hold();
+					return await ensureOnDisk.call(this);
+				});
+			}
+			const agent = gated();
+			const starting = ctx.startAgent!({ name: "Worker", task: "For the first session" }, agent.run);
+			await reached.promise;
+			expect(await session!.newSession()).toBe(true);
+			gate.resolve();
+			const { id } = await starting;
+
+			const ref = AgentRegistry.global().get(id)!;
+			expect(owner.getSessionId()).not.toBe(started.root);
+			expect({ root: ref.history?.rootSessionId, folder: path.dirname(ref.sessionFile!) }).toEqual(started);
+			agent.open("done");
+		},
+	);
 
 	it("keeps the transcript in the owner's custom storage, where the owner's history reads it", async () => {
 		const storage = new MemorySessionStorage();
@@ -254,6 +335,25 @@ describe("ExtensionContext.startAgent", () => {
 		const context = { sessionFile: session!.sessionFile, sessionStorage: storage };
 		const history = await InternalUrlRouter.instance().resolve(`history://${id}`, context);
 		expect(history.content).toContain("Found the race.");
+		agent.open("done");
+	});
+
+	it("keeps the transcript under the owner's key when a store holds that key spelled relative", async () => {
+		const storage = new MemorySessionStorage();
+		// A leading `./` is what `path.join` drops, which files the child in another key's tree.
+		const stem = `./${path.relative(process.cwd(), tempDir)}/sessions/2026-12-30T00-00-00-000Z_01a2a555-9126-7000-8000-000000000003`;
+		const header = { type: "session", version: 3, id: "01a2a555-9126-7000-8000-000000000003", cwd: tempDir };
+		await storage.writeText(
+			`${stem}.jsonl`,
+			`${JSON.stringify({ ...header, timestamp: new Date().toISOString() })}\n`,
+		);
+		await start(Settings.isolated(), storage, await SessionManager.open(`${stem}.jsonl`, undefined, storage));
+		expect(session!.sessionManager.getSessionFile()).toBe(`${stem}.jsonl`);
+		const agent = gated();
+		const { id } = await ctx.startAgent!({ name: "Relative", task: "Fix the flaky test" }, agent.run);
+
+		expect(AgentRegistry.global().get(id)!.sessionFile).toBe(`${stem}/Relative.jsonl`);
+		expect(await storage.readText(`${stem}/Relative.jsonl`)).toContain("Fix the flaky test");
 		agent.open("done");
 	});
 

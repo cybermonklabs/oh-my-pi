@@ -10,7 +10,7 @@ import type {
 import { GuestClient } from "../src/lib/client";
 import { COLLAB_PROTO } from "../src/lib/link";
 import { CollabSocket } from "../src/lib/socket";
-import { assistant, guestClient, message, TIMESTAMP, userEntry } from "./helpers/Ucollabweb1";
+import { assistant, contentOf, contentRecord, guestClient, message, TIMESTAMP, userEntry } from "./helpers/Ucollabweb1";
 
 type Event = Extract<HostFrame, { t: "event" }>["event"];
 const STATE: SessionState = { isStreaming: false, queuedMessageCount: 0, cwd: "/work", participants: [] };
@@ -353,4 +353,26 @@ it("includes prompt images in the wire frame and omits an empty list", () => {
 		{ t: "prompt", text: "what is this?", images: [image] },
 		{ t: "prompt", text: "plain" },
 	]);
+});
+
+it("applies an entry_patch frame without showing the record, replacing only the patched row's identity", () => {
+	const { snap, apply } = guest(true, [userEntry("e1", "heavy tool output")]);
+	apply({ t: "entry", entry: userEntry("e2", "[elided]") });
+	const before = snap().entries;
+	apply({ t: "entry", entry: contentRecord("p1", "e1", "[elided]") });
+	const entries = snap().entries;
+	expect(entries.map(entry => entry.id)).toEqual(["e1", "e2"]);
+	expect(entries.map(contentOf)).toEqual(["[elided]", "[elided]"]);
+	expect(entries[0]).not.toBe(before[0]);
+	expect(entries[1]).toBe(before[1]);
+});
+
+it("applies a record received during a snapshot to that snapshot's entries", () => {
+	const { snap, welcome, chunk, apply } = guest(false);
+	welcome(2);
+	chunk([userEntry("e1", "heavy tool output")], false);
+	apply({ t: "entry", entry: contentRecord("p1", "e1", "[elided]") });
+	chunk([userEntry("e2", "[elided]")]);
+	expect(snap().entries.map(entry => entry.id)).toEqual(["e1", "e2"]);
+	expect(snap().entries.map(contentOf)).toEqual(["[elided]", "[elided]"]);
 });

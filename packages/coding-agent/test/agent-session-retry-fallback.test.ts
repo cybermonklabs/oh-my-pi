@@ -19,6 +19,7 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { setPatchedFields } from "@oh-my-pi/pi-coding-agent/session/entry-patches";
 import { USER_INTERRUPT_LABEL, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgRetryUsageReservePolicy } from "@oh-my-pi/pi-coding-agent/session/settings";
@@ -66,7 +67,11 @@ import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/
 import { type MockResponse, createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { parseModelPattern, formatModelStringWithRouting } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import {
+	parseModelPattern,
+	formatModelStringWithRouting,
+	resolveCliModel,
+} from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import {
 	type ServingModel,
 	validateRetryFallbackChains,
@@ -627,10 +632,10 @@ interface SagaWriteFailure {
 	responses: MockResponse[];
 	settings: Record<string, unknown>;
 	chains?: Record<string, string[]>;
-	// "rewrite": the transcript rewrite annotating retried attempts. "error-turn": the append of an
-	// empty error turn. "error-turn-after-first-retry": that append, failing only once the saga
+	// "record": the appended entry_patch record annotating retried attempts. "error-turn": the append
+	// of an empty error turn. "error-turn-after-first-retry": that append, failing only once the saga
 	// announced its first retry, so the attempt before it still records.
-	failingWrite: "rewrite" | "error-turn" | "error-turn-after-first-retry";
+	failingWrite: "record" | "error-turn" | "error-turn-after-first-retry" | "error-turn-after-third-retry";
 	end: { success: boolean; attempt: number; finalError?: unknown };
 }
 
@@ -641,14 +646,14 @@ const SAGA_WRITE_FAILURES: SagaWriteFailure[] = [
 		name: "closes a saga that exhausted its retry budget",
 		responses: [{ throw: OVERLOADED_503 }, { throw: OVERLOADED_503 }],
 		settings: NO_FALLBACK_RETRY,
-		failingWrite: "rewrite",
+		failingWrite: "record",
 		end: { success: false, attempt: 1, finalError: OVERLOADED_503 },
 	},
 	{
 		name: "closes a saga whose retry succeeded",
 		responses: [{ throw: OVERLOADED_503 }, { content: ["Recovered after one retry."] }],
 		settings: NO_FALLBACK_RETRY,
-		failingWrite: "rewrite",
+		failingWrite: "record",
 		end: { success: true, attempt: 1 },
 	},
 	{
@@ -660,10 +665,20 @@ const SAGA_WRITE_FAILURES: SagaWriteFailure[] = [
 				stopDetails: { type: "refusal", category: "cyber", explanation: "Classifier declined." },
 				errorMessage: REFUSAL,
 			},
+			{
+				stopReason: "error",
+				stopDetails: { type: "refusal", category: "cyber", explanation: "Classifier declined." },
+				errorMessage: REFUSAL,
+			},
+			{
+				stopReason: "error",
+				stopDetails: { type: "refusal", category: "cyber", explanation: "Classifier declined." },
+				errorMessage: REFUSAL,
+			},
 		],
-		settings: { "retry.maxRetries": 2 },
-		failingWrite: "error-turn-after-first-retry",
-		end: { success: false, attempt: 1, finalError: REFUSAL },
+		settings: { "retry.maxRetries": 4 },
+		failingWrite: "error-turn-after-third-retry",
+		end: { success: false, attempt: 3, finalError: REFUSAL },
 	},
 	{
 		name: "closes a saga whose hard error found no fallback to switch to",
@@ -849,6 +864,234 @@ describe("AgentSession retry fallback", () => {
 		await turn(session, "Work after the primary logs back in");
 		expect(requested).toEqual([GPT4O, SONNET]);
 		expect(session.model?.provider).toBe("anthropic");
+	});
+
+	describe.each([
+		{
+			refusal: "an account pool none of whose accounts can serve",
+			message: "is restricted to its OAuth account pool",
+			refuse: (session: AgentSession) => {
+				h.authStorage.sessions.restrict("anthropic", session.sessionId, ["email:spent@example.test|org:spent"]);
+			},
+		},
+		{
+			refusal: "a login whose refresh fails",
+			message: "OAuth token refresh failed for provider anthropic: ETIMEDOUT",
+			refuse: () => {
+				const getApiKey = h.registry.getApiKey.bind(h.registry);
+				vi.spyOn(h.registry, "getApiKey").mockImplementation((model, ...rest) =>
+					model.provider === "anthropic"
+						? Promise.reject(new AIError.OAuthRefreshUnavailableError("anthropic", new Error("ETIMEDOUT")))
+						: getApiKey(model, ...rest),
+				);
+			},
+		},
+	])("a prompt whose key check meets $refusal", ({ message, refuse }) => {
+		function refused(setup: FallbackSetup) {
+			const run = h.fallback(setup);
+			refuse(run.session);
+			const dropped: string[] = [];
+			run.session.setPromptDropped(prompt => dropped.push(prompt.text));
+			return { ...run, dropped };
+		}
+
+		it("is served by the fallback chain", async () => {
+			const { session, requested, dropped } = refused({ chains: [MINI] });
+			await turn(session, "Go on without that login");
+			expect(requested).toEqual([MINI]);
+			expect(dropped).toEqual([]);
+		});
+
+		it("comes back to the person with the reason when no other model can serve", async () => {
+			const { session, requested, dropped } = refused({});
+			await expect(session.prompt("A long typed text")).rejects.toThrow(message);
+			expect(dropped).toEqual(["A long typed text"]);
+			expect(requested).toEqual([]);
+			expect(session.messages).toEqual([]);
+		});
+	});
+
+	describe("the chain of a session's role", () => {
+		const KEYLESS = "xai/grok-4.7";
+		/** The models one prompt asks when the session was started on `model` as `role`, and that model fails. */
+		async function asked(role: string, roles: Record<string, string>, model = SONNET): Promise<string[]> {
+			const sessionManager = SessionManager.inMemory();
+			sessionManager.appendModelChange(model, role);
+			const { session, requested } = h.fallback({
+				model,
+				roles,
+				chains: { review: [MINI], smol: [MINI], default: [GPT4O] },
+				session: { sessionManager },
+				respond: { [model]: { throw: OVERLOADED_503 } },
+			});
+			await turn(session, "Go on");
+			return requested;
+		}
+
+		it.each<{ spelling: string; roles: Record<string, string> }>([
+			{ spelling: "its full name", roles: { review: SONNET } },
+			{ spelling: "the alias of another role", roles: { default: SONNET, review: "@default" } },
+			{ spelling: "a bare name", roles: { review: "claude-sonnet-4-5" } },
+			{ spelling: "a list", roles: { review: `missing-provider/missing-model,${SONNET}` } },
+		])("follows a model written as $spelling", async ({ roles }) => {
+			expect(await asked("review", roles)).toEqual([SONNET, MINI]);
+		});
+
+		it("follows an alias for a model without a key", async () => {
+			expect(await asked("review", { default: KEYLESS, review: "@default" }, KEYLESS)).toEqual([MINI]);
+		});
+
+		it("follows the model an unset role stands for", async () => {
+			const settings = retrySettings({}, { default: SONNET });
+			const { model } = resolveCliModel({ cliModel: "@smol", modelRegistry: h.registry, settings });
+			expect(await asked("smol", { default: SONNET }, sel(model!))).toEqual([sel(model!), MINI]);
+		});
+
+		it("is not taken by a session of another role, nor for a model the role does not name", async () => {
+			const roles = { default: SONNET, review: "@default" };
+			expect(await asked("default", roles)).toEqual([SONNET, GPT4O]);
+			h.registry.clearSuppressedSelectors();
+			expect(await asked("review", { default: HAIKU, review: "@default" })).toEqual([SONNET, HAIKU]);
+		});
+	});
+
+	describe("retry.fallbackNotice", () => {
+		/** A fallback run that keeps each request's messages as sent; the default conversion drops hidden messages. */
+		function noticeRun(setup: FallbackSetup & { respond: Responder }) {
+			const sent: string[] = [];
+			const run = h.fallback({
+				...setup,
+				settings: { "retry.fallbackNotice": true, ...setup.settings },
+				agent: { ...setup.agent, convertToLlm },
+				respond: (model, call) => {
+					sent.push(JSON.stringify(call.context.messages));
+					return setup.respond(model, call);
+				},
+			});
+			return { ...run, sent };
+		}
+		/** The `Fallback:` notices one sent request carries. */
+		const notices = (request: string): string[] => request.match(/Fallback: [^"\\]*/g) ?? [];
+		const ok = (model: Model) => ({ content: [`ok:${sel(model)}`] });
+		const primaryFails: Responder = model => (sel(model) === SONNET ? { throw: OVERLOADED_503 } : ok(model));
+		/** Both models of the chain refuse, so the move is made and no turn is served on the fallback. */
+		const ALL_REFUSE = { "retry.maxRetries": 1, "retry.maxDelayMs": 1000 };
+
+		it("tells the model that it serves and why, once it has served a turn", async () => {
+			const { session, sent } = noticeRun({ chains: [MINI], respond: primaryFails });
+			await turn(session, "First turn: the primary refuses");
+			expect(sent.map(request => notices(request).length)).toEqual([0, 0]);
+
+			await turn(session, "Second turn: which model are you?");
+			expect(sent).toHaveLength(3);
+			expect(notices(sent[2]!)).toEqual([`Fallback: ${SONNET} → ${MINI}`]);
+			expect(sent[2]).toContain(OVERLOADED_503);
+		});
+
+		it("names no model that refused on the way", async () => {
+			const { session, sent } = noticeRun({
+				chains: [MINI, GPT4O],
+				respond: model => (sel(model) === GPT4O ? ok(model) : { throw: OVERLOADED_503 }),
+			});
+			await turn(session, "First turn: two models refuse");
+			await turn(session, "Second turn: which model are you?");
+			expect(sent.map(notices)).toEqual([[], [], [], [`Fallback: ${SONNET} → ${GPT4O}`]]);
+			expect(sent[3]).not.toContain(MINI);
+		});
+
+		it("tells the first model when it is back", async () => {
+			let primaryCredential = false;
+			const getApiKey = h.registry.getApiKey.bind(h.registry);
+			vi.spyOn(h.registry, "getApiKey").mockImplementation((model, ...rest) =>
+				model.provider === "anthropic" && !primaryCredential
+					? Promise.resolve(undefined)
+					: getApiKey(model, ...rest),
+			);
+			const { session, sent } = noticeRun({ chains: { "anthropic/*": [GPT4O] }, respond: ok });
+			await turn(session, "Work while the primary is logged out");
+			primaryCredential = true;
+			await turn(session, "Work after the primary logs back in");
+			await turn(session, "Third turn: which model are you?");
+
+			const away = `Fallback: ${SONNET} → ${GPT4O}`;
+			expect(sent.map(notices)).toEqual([[], [away], [away, `Fallback: ${GPT4O} → ${SONNET}`]]);
+			expect(sent[2]).toContain("The primary model is available again.");
+		});
+
+		it.each([
+			"the next request of the same run",
+			"a follow-up queued during the run",
+			"a turn that a hidden message asked for",
+		])("reaches %s, and starts no turn of its own", async way => {
+			const toolSchema = type({ value: type("string") });
+			const probe: AgentTool<typeof toolSchema> = {
+				name: "probe",
+				label: "Probe",
+				description: "Return its argument",
+				parameters: toolSchema,
+				execute: async (_id, { value }) => ({ content: [{ type: "text", text: value }] }),
+			};
+			let served = 0;
+			const { session, sent } = noticeRun({
+				chains: [MINI],
+				agent: { state: { tools: [probe] } },
+				respond: model => {
+					if (sel(model) === SONNET) return { throw: OVERLOADED_503 };
+					if (++served > 1) return ok(model);
+					if (way.includes("same run")) {
+						return {
+							content: [{ type: "toolCall", id: "tool-1", name: "probe", arguments: { value: "x" } }],
+						};
+					}
+					const queued = { content: "And then?", timestamp: Date.now() };
+					if (way.includes("follow-up")) session.agent.followUp({ role: "user", ...queued });
+					else session.queueDeferredMessage({ role: "custom", customType: "note", display: false, ...queued });
+					return ok(model);
+				},
+			});
+			await turn(session, "One run: the primary refuses, then work continues");
+			expect(sent.map(notices)).toEqual([[], [], [`Fallback: ${SONNET} → ${MINI}`]]);
+			if (!way.includes("same run")) expect(sent[2]).toContain("And then?");
+		});
+
+		it.each([
+			{
+				name: "once the model is switched by hand",
+				next: (session: FallbackRun["session"]) => session.setModel(bundled(FLASH)),
+			},
+			{
+				name: "in a new session",
+				next: async (session: FallbackRun["session"]) => {
+					await session.newSession();
+					h.registry.clearSuppressedSelectors();
+				},
+			},
+		])("says nothing of a move that no turn was served on $name", async ({ next }) => {
+			let refuse = true;
+			const { session, sent } = noticeRun({
+				chains: [MINI],
+				settings: ALL_REFUSE,
+				respond: model => (refuse ? { throw: OVERLOADED_503 } : ok(model)),
+			});
+			await turn(session, "First turn: every model of the chain refuses");
+			refuse = false;
+			await next(session);
+			await turn(session, "Second turn");
+			await turn(session, "Third turn: which model are you?");
+			expect(sent.length).toBeGreaterThan(3);
+			expect(sent.flatMap(notices)).toEqual([]);
+		});
+
+		it("is off by default", async () => {
+			const { session, sent } = noticeRun({
+				chains: [MINI],
+				settings: { "retry.fallbackNotice": undefined },
+				respond: primaryFails,
+			});
+			await turn(session, "First turn: the primary refuses");
+			await turn(session, "Second turn: which model are you?");
+			expect(sent.map(notices)).toEqual([[], [], []]);
+		});
 	});
 
 	it("re-syncs the edit-mode system prompt after a retry-fallback model swap (#11983)", async () => {
@@ -1329,6 +1572,34 @@ describe("AgentSession retry fallback", () => {
 		await expect(session.prompt("Do not spend reserve")).rejects.toThrow("reserve policy is fail-closed");
 	});
 
+	it.each(["a refusal", "an Esc"] as const)(
+		"keeps a message that asked for a turn when %s ends its usage check",
+		async stop => {
+			const checking = Promise.withResolvers<void>();
+			const checked = Promise.withResolvers<void>();
+			spyReserveForModel(h, bundled(SONNET).id, async () => {
+				checking.resolve();
+				await checked.promise;
+			});
+			const { session, requested } = h.fallback({ settings: FAIL_CLOSED });
+			const sent = session
+				.sendCustomMessage(
+					{ customType: "test-wake", content: "The build finished.", display: true, attribution: "agent" },
+					{ triggerTurn: true },
+				)
+				.catch(() => false);
+			await checking.promise;
+			if (stop === "an Esc") await session.abort();
+			checked.resolve();
+			await sent;
+
+			const kept = session.sessionManager
+				.getEntries()
+				.filter(entry => entry.type === "custom_message" && entry.customType === "test-wake");
+			expect({ requested, kept: kept.length }).toEqual({ requested: [], kept: 1 });
+		},
+	);
+
 	it("does not degrade Fireworks Fast or retry a chain after queued fail-closed preflight", async () => {
 		const fast = "fireworks/kimi-k3-fast";
 		let useReserve = false;
@@ -1400,7 +1671,7 @@ describe("AgentSession retry fallback", () => {
 		expect(requested).toEqual([SONNET]);
 	});
 
-	it("rechecks fail-closed usage health when prompt setup changes the model", async () => {
+	it("checks fail-closed usage health on the model prompt setup left", async () => {
 		const setupTarget = bundled("anthropic/claude-sonnet-4-6");
 		const { health, checks } = spyReserveForModel(h, setupTarget.id);
 		const created = Promise.withResolvers<AgentSession>();
@@ -1416,10 +1687,10 @@ describe("AgentSession retry fallback", () => {
 		const { session, requested } = h.fallback({ settings: FAIL_CLOSED, session: { extensionRunner } });
 		created.resolve(session);
 
-		await session.prompt("Change models during setup");
+		await expect(session.prompt("Change models during setup")).rejects.toThrow("Usage preflight blocked");
 
-		expect(health).toHaveBeenCalledTimes(2);
-		expect(checks).toEqual(["claude-sonnet-4-5", setupTarget.id]);
+		expect(health).toHaveBeenCalledTimes(1);
+		expect(checks).toEqual([setupTarget.id]);
 		expect(requested).toEqual([]);
 	});
 
@@ -1835,27 +2106,52 @@ describe("AgentSession retry fallback", () => {
 			roles: { advisor: SONNET },
 			respond: { [SONNET]: [{ throw: "service unavailable: 503 overloaded" }] },
 		});
+		// The fallback credential is resolved twice: first by the pre-request
+		// look-ahead (the retryRateLimits decision), then by recovery when the
+		// primary's turn fails. The late lookup this test is named for is
+		// recovery's, so let the look-ahead resolve at once and block only the
+		// second lookup. getApiKey honors its abort signal in production, so a
+		// session transition aborts that in-flight recovery lookup; this mock
+		// models the abort instead of ignoring it.
+		let fallbackLookups = 0;
 		const credentialStarted = Promise.withResolvers<void>();
-		const releaseCredential = Promise.withResolvers<void>();
-		const credentialReturned = Promise.withResolvers<void>();
 		let credentialSignal: AbortSignal | undefined;
+		let credentialAborted = false;
 		vi.spyOn(h.registry, "getApiKey").mockImplementation(async (model, _sessionId, options) => {
 			if (sel(model) === GPT4O) {
-				credentialSignal = options?.signal;
-				credentialStarted.resolve();
-				await releaseCredential.promise;
-				credentialReturned.resolve();
+				fallbackLookups += 1;
+				if (fallbackLookups >= 2) {
+					credentialSignal = options?.signal;
+					credentialStarted.resolve();
+					const { promise: untilAbort, reject } = Promise.withResolvers<void>();
+					const signal = options?.signal;
+					const onAbort = () => {
+						credentialAborted = true;
+						reject(new DOMException("Aborted", "AbortError"));
+					};
+					if (signal?.aborted) onAbort();
+					else signal?.addEventListener("abort", onAbort, { once: true });
+					await untilAbort;
+				}
 			}
 			return `${model.provider}-test-key`;
 		});
 
-		await session.prompt("Trigger advisor fallback");
+		// The advisor's pre-request lookup can keep the prompt in its catch-up
+		// phase. Start the transition while the lookup is blocked, rather than
+		// waiting for the prompt that the transition itself must unblock.
+		const prompt = session.prompt("Trigger advisor fallback");
 		await credentialStarted.promise;
 		await session.newSession();
-		releaseCredential.resolve();
-		await credentialReturned.promise;
+		await prompt;
 		await Bun.sleep(0);
 
+		// The contract: the credential lookup in flight at the session transition
+		// is aborted, and the aborted fallback is never applied — the advisor is
+		// back on its configured primary. Remove the abort propagation and this
+		// fails: `credentialAborted`/`credentialSignal.aborted` stay false and the
+		// advisor lands on the fallback.
+		expect(credentialAborted).toBe(true);
 		expect(credentialSignal?.aborted).toBe(true);
 		expect(sel(session.getAdvisorAgent()!.requireModel())).toBe(SONNET);
 	});
@@ -1934,24 +2230,113 @@ describe("AgentSession retry fallback", () => {
 		expect(events("retry_fallback_applied")).toEqual([applied(model, to, role, "")]);
 	});
 
-	it("falls back to the chain when credential rotation exhausts the retry budget", async () => {
-		// Rotation always claims a sibling is available while every request keeps failing.
-		vi.spyOn(h.registry.authStorage.limits, "markReached").mockResolvedValue({ switched: true });
-		const { session, requested, events } = h.fallback({
-			chains: { [SONNET]: [MINI] },
-			roles: {},
-			settings: { "retry.maxRetries": 2 },
-			respond: { [SONNET]: { throw: USAGE_LIMIT } },
-		});
+	// Rotation always claims a sibling credential is available; `servedBy`
+	// names the stored credential row that served the n-th failed request.
+	it.each([
+		{
+			// Rotation spends the whole budget, then the exhausted attempt consults
+			// the chain instead of giving up, and the fallback model gets a fresh
+			// retry budget (attempt resets to 1).
+			switches: "every switch reaches a new account",
+			servedBy: (request: number) => request,
+			primaryRequests: 3,
+			expectedAttempts: [1, 2, 1],
+		},
+		{
+			// As when selection refuses the sibling the rotation check called free:
+			// the repeat goes to the chain instead of spending the rest of the
+			// budget on that account.
+			switches: "the switch lands on the capped account again",
+			servedBy: () => 1,
+			primaryRequests: 2,
+			expectedAttempts: [1, 2],
+		},
+	])(
+		"spends the retry budget only on credential switches that reach a new account: $switches",
+		async ({ servedBy, primaryRequests: expectedPrimaryRequests, expectedAttempts }) => {
+			vi.spyOn(h.registry.authStorage.limits, "markReached").mockResolvedValue({ switched: true });
+			const { session, requested, events } = h.fallback({
+				chains: { [SONNET]: [MINI] },
+				roles: {},
+				settings: { "retry.maxRetries": 2 },
+				respond: (model, { attempt }) =>
+					sel(model) === SONNET
+						? errorStream(model, { errorMessage: USAGE_LIMIT, credentialId: servedBy(attempt + 1) })
+						: { content: [`ok:${sel(model)}`] },
+			});
 
-		await turn(session);
+			await turn(session, "Exhaust rotation, then fail over");
 
-		expect(requested).toEqual([SONNET, SONNET, SONNET, MINI]);
-		expect(sel(session.model!)).toBe(MINI);
-		// The fallback model gets a fresh retry budget.
-		expect(events("auto_retry_start").map(event => event.attempt)).toEqual([1, 2, 1]);
-		expect(events("auto_retry_end")).toMatchObject([{ success: true }]);
-	});
+			expect(requested).toEqual([...Array<string>(expectedPrimaryRequests).fill(SONNET), MINI]);
+			expect(sel(session.model!)).toBe(MINI);
+			expect(events("auto_retry_start").map(event => event.attempt)).toEqual([...expectedAttempts]);
+			expect(events("auto_retry_end")).toMatchObject([{ success: true }]);
+		},
+	);
+
+	// A retry turn that ends aborted leaves the saga's attempt counter running,
+	// so the next turn's first failure would otherwise count as a repeat of the
+	// aborted saga's account and skip a genuine switch. After a user abort
+	// followed by an agent-initiated turn only the `abortRetry()` clear runs;
+	// after an aborted settle the user never cancelled, only the
+	// `resetForNewPrompt()` clear runs.
+	it.each([
+		{
+			ending: "the user aborts the retried request, then prompts again",
+			retriedResponse: { content: ["never finishes"], delayMs: 60_000 } satisfies MockResponse,
+			userAborts: true,
+			nextTurn: (next: AgentSession): Promise<unknown> => next.prompt("Hit the limit again"),
+		},
+		{
+			ending: "the user aborts the retried request, then an agent-initiated turn runs",
+			retriedResponse: { content: ["never finishes"], delayMs: 60_000 } satisfies MockResponse,
+			userAborts: true,
+			nextTurn: (next: AgentSession): Promise<unknown> =>
+				next.sendCustomMessage(
+					{ customType: "background-result", content: "background result", display: false },
+					{ triggerTurn: true },
+				),
+		},
+		{
+			ending: "the retried request settles aborted with partial content, then the user prompts again",
+			retriedResponse: { content: ["partial"], stopReason: "aborted" } satisfies MockResponse,
+			userAborts: false,
+			nextTurn: (next: AgentSession): Promise<unknown> => next.prompt("Hit the limit again"),
+		},
+	])(
+		"trusts a credential switch in the next turn after $ending",
+		async ({ retriedResponse, userAborts, nextTurn }) => {
+			vi.spyOn(h.registry.authStorage.limits, "markReached").mockResolvedValue({ switched: true });
+			const retryStreamStarted = Promise.withResolvers<void>();
+			const { session, requested } = h.fallback({
+				chains: { [SONNET]: [MINI] },
+				roles: {},
+				respond: (model, { attempt }) => {
+					if (sel(model) !== SONNET || attempt === 3) return { content: [`ok:${sel(model)}`] };
+					if (attempt === 1) {
+						retryStreamStarted.resolve();
+						return retriedResponse;
+					}
+					return errorStream(model, { errorMessage: USAGE_LIMIT, credentialId: 1 });
+				},
+			});
+
+			const firstPrompt = session.prompt("Hit the limit, then end the retry aborted");
+			if (userAborts) {
+				await retryStreamStarted.promise;
+				await session.abort();
+			}
+			await firstPrompt;
+			await session.waitForIdle();
+			await nextTurn(session);
+			await session.waitForIdle();
+
+			// The next turn's failure on row 1 starts a new saga: its claimed switch
+			// is trusted and the retry stays on the primary.
+			expect(requested).toEqual([SONNET, SONNET, SONNET, SONNET]);
+			expect(sel(session.model!)).toBe(SONNET);
+		},
+	);
 
 	// The mock reduces a thrown error to its message text, so the 402 lives in the message.
 	it.each(["HTTP 402 Payment is required", "HTTP 402"])(
@@ -2197,14 +2582,14 @@ describe("AgentSession retry fallback", () => {
 				stopDetails: { type: "refusal", category: "cyber", explanation: "Classifier declined." },
 				errorMessage: "Refusal (cyber): Classifier declined this turn.",
 			},
-			attempts: 1,
+			attempts: 3,
 		},
 		{
 			name: "an account-policy denial and no sibling credential to rotate to",
 			failure: {
 				stopReason: "error",
 				errorMessage:
-					"This content was flagged for possible cybersecurity risk. Join Trusted Access for Cyber. (code=cyber_policy)",
+					'403 {"type":"error","error":{"type":"permission_error","message":"OAuth authentication is currently not allowed for this organization."}}',
 			},
 			attempts: 1,
 		},
@@ -2301,7 +2686,7 @@ describe("AgentSession retry fallback", () => {
 		});
 	});
 
-	it("falls back on structured classifier refusals and pins the fallback", async () => {
+	it("falls back on structured classifier refusals, and returns once the refusal's cooldown ends", async () => {
 		const { session, requested, events } = h.fallback({
 			chains: [MINI],
 			settings: { "retry.maxRetries": 1, "retry.fallbackRevertPolicy": "cooldown-expiry" },
@@ -2316,7 +2701,7 @@ describe("AgentSession retry fallback", () => {
 
 		await turn(session, "Recover from classifier refusal");
 
-		expect(requested).toEqual([SONNET, MINI]);
+		expect(requested).toEqual([SONNET, SONNET, MINI]);
 		expect(events("retry_fallback_applied")).toEqual([
 			applied(SONNET, MINI, "default", "Classifier declined this turn."),
 		]);
@@ -2326,8 +2711,8 @@ describe("AgentSession retry fallback", () => {
 		expect(sel(session.model!)).toBe(MINI);
 
 		now += 10 * 60 * 1000;
-		await turn(session, "Next turn stays pinned on fallback");
-		expect(requested).toEqual([SONNET, MINI, MINI]);
+		await turn(session, "Next turn returns to the primary");
+		expect(requested).toEqual([SONNET, SONNET, MINI, SONNET, SONNET, MINI]);
 	});
 
 	describe("reasoning_extraction refusal of other models' reasoning", () => {
@@ -2339,7 +2724,7 @@ describe("AgentSession retry fallback", () => {
 			demotedReasoningBlocks,
 		});
 
-		it("recovers a repeatedly refused thinking-only turn with one lower-effort call, preserving results and restoring effort", async () => {
+		it("asks again for a repeatedly refused thinking-only turn at the same effort, preserving results", async () => {
 			const model = bundled("anthropic/claude-opus-5-5");
 			const schema = type({});
 			const executed: string[] = [];
@@ -2373,13 +2758,7 @@ describe("AgentSession retry fallback", () => {
 				return send(target, context, opts);
 			};
 			await turn(run.session, "Measure the state");
-			expect(efforts).toEqual([
-				Effort.Medium,
-				Effort.Medium,
-				Effort.Medium,
-				model.thinking!.efforts[0],
-				Effort.Medium,
-			]);
+			expect(efforts).toEqual(Array<Effort>(5).fill(Effort.Medium));
 			expect(executed).toEqual(["m0", "m3"]);
 			expect(run.contexts[3].messages.find(m => m.role === "toolResult")).toMatchObject({
 				toolCallId: "m0",
@@ -2388,25 +2767,19 @@ describe("AgentSession retry fallback", () => {
 			expect(lastAssistant(run.session).content).toEqual([{ type: "text", text: "Finished" }]);
 		});
 
-		it.each([
-			{ effort: Effort.Medium, attempts: 3 },
-			{ effort: Effort.Low, attempts: 2 },
-		])(
-			"stops a repeated refusal at $effort without looping or retrying an equivalent wire effort",
-			async ({ effort, attempts }) => {
-				const run = h.fallback({
-					model: "anthropic/claude-opus-5-5",
-					chains: [],
-					settings: { "retry.maxRetries": 5 },
-					session: { thinkingLevel: effort },
-					agent: { state: { thinkingLevel: effort } },
-					respond: () => reasoningRefusal(undefined),
-				});
-				await turn(run.session);
-				expect(run.requested).toHaveLength(attempts);
-				expect(run.events("auto_retry_end").at(-1)?.success).toBe(false);
-			},
-		);
+		it.each([Effort.Medium, Effort.Low])("stops a repeated refusal at %s after two resends", async effort => {
+			const run = h.fallback({
+				model: "anthropic/claude-opus-5-5",
+				chains: [],
+				settings: { "retry.maxRetries": 5 },
+				session: { thinkingLevel: effort },
+				agent: { state: { thinkingLevel: effort } },
+				respond: () => reasoningRefusal(undefined),
+			});
+			await turn(run.session);
+			expect(run.requested).toHaveLength(3);
+			expect(run.events("auto_retry_end").at(-1)?.success).toBe(false);
+		});
 
 		it.each([
 			{
@@ -2446,6 +2819,92 @@ describe("AgentSession retry fallback", () => {
 
 			expect(omits).toEqual([...requests]);
 			expect(lastAssistant(run.session).content).toEqual([{ type: "text", text: answer }]);
+		});
+
+		it.each([
+			{
+				maxRetries: 1,
+				requests: [`${SONNET} omit=false`, `${SONNET} omit=true`, `${MINI} omit=false`],
+			},
+			{
+				maxRetries: 4,
+				requests: [
+					`${SONNET} omit=false`,
+					`${SONNET} omit=true`,
+					`${SONNET} omit=true`,
+					`${SONNET} omit=true`,
+					`${MINI} omit=false`,
+				],
+			},
+		])(
+			"repairs demoted reasoning before spending the shared unchanged-resend allowance (maxRetries=$maxRetries)",
+			async ({ maxRetries, requests }) => {
+				const omits: string[] = [];
+				const run: FallbackRun = h.fallback({
+					chains: [MINI],
+					settings: { "retry.maxRetries": maxRetries },
+					respond: (model, { attempt }) => {
+						omits.push(`${sel(model)} omit=${run.session.omitsDemotedReasoning(model)}`);
+						if (sel(model) === MINI) return { content: ["GPT answer"] };
+						return reasoningRefusal(attempt === 0 ? 2 : 0);
+					},
+				});
+
+				await turn(run.session, "Recover from repeated reasoning extraction refusals");
+
+				expect(omits).toEqual([...requests]);
+				expect(run.events("auto_retry_start").map(event => event.delayMs)).toEqual(
+					Array<number>(requests.length - 1).fill(0),
+				);
+				expect(run.events("retry_fallback_applied")).toEqual([
+					applied(SONNET, MINI, "default", "Refusal (reasoning_extraction)"),
+				]);
+				expect(lastAssistant(run.session).content).toEqual([{ type: "text", text: "GPT answer" }]);
+			},
+		);
+
+		it.each([
+			{ name: "demoted-reasoning repair", demotedReasoningBlocks: 2 },
+			{ name: "mid-stream resample", demotedReasoningBlocks: 0 },
+		])("does not let a $name bypass an account-policy denial", async ({ demotedReasoningBlocks }) => {
+			const denial = "OAuth authentication is currently not allowed for this organization.";
+			const rotate = vi.spyOn(h.authStorage.limits, "rotate").mockResolvedValue({ switched: false });
+			const refusal = { ...reasoningRefusal(demotedReasoningBlocks), errorMessage: denial };
+			const { session, requested, events } = h.fallback({
+				settings: { "retry.maxRetries": 4, "retry.modelFallback": false },
+				respond: { [SONNET]: refusal },
+			});
+
+			await turn(session, "Stop on a policy denial that also carries refusal metadata");
+
+			expect(rotate).toHaveBeenCalledTimes(1);
+			expect(requested).toEqual([SONNET]);
+			expect(events("auto_retry_start")).toEqual([]);
+			expect(events("retry_fallback_applied")).toEqual([]);
+			expect(session.getLastAssistantMessage()).toMatchObject({
+				stopReason: "error",
+				errorMessage: expect.stringContaining(denial),
+				stopDetails: refusal.stopDetails,
+			});
+		});
+
+		it("walks the chain on an account-policy denial that also carries refusal metadata", async () => {
+			vi.spyOn(h.authStorage.limits, "rotate").mockResolvedValue({ switched: false });
+			const { session, requested } = h.fallback({
+				chains: [MINI],
+				respond: {
+					[SONNET]: {
+						...reasoningRefusal(0),
+						errorMessage: "OAuth authentication is currently not allowed for this organization.",
+					},
+					[MINI]: { content: ["GPT answer"] },
+				},
+			});
+
+			await turn(session, "Prompt");
+
+			expect(requested).toEqual([SONNET, MINI]);
+			expect(lastAssistant(session).content).toEqual([{ type: "text", text: "GPT answer" }]);
 		});
 
 		it("recovers a gateway Claude id the catalog does not recognize, and only for that model (#21172)", async () => {
@@ -2636,13 +3095,15 @@ describe("AgentSession retry fallback", () => {
 				}),
 				{ content: ["Recovered on Opus with credit"] },
 			];
+			// Its one same-model resend is refused before the credit moves to the fallback.
+			script.splice(2, 0, script[1]);
 			let redemption: AnthropicFallbackCreditHandle | undefined;
 			const run: FallbackRun = h.fallback({
 				model: primary,
 				chains: [...(nonTargetFirst ? ["anthropic/claude-opus-5-5"] : []), fallback],
 				settings: { "retry.maxRetries": 1, "retry.fallbackRevertPolicy": "cooldown-expiry" },
 				respond: (model, { context }) => {
-					if (run.requested.length === 3) redemption = run.session.consumeActiveFallbackCreditRedemption(model);
+					if (run.requested.length === 4) redemption = run.session.consumeActiveFallbackCreditRedemption(model);
 					anthropicMock.push(script[run.requested.length - 1]);
 					return anthropicMock.stream(model, context);
 				},
@@ -2659,7 +3120,7 @@ describe("AgentSession retry fallback", () => {
 			restampLastAssistant(run.agent, bundled(primary));
 			await turn(run.session, "Recover from classifier refusal with signed thinking");
 
-			expect(run.requested).toEqual([primary, primary, fallback]);
+			expect(run.requested).toEqual([primary, primary, primary, fallback]);
 			expect(run.events("retry_fallback_applied").map(event => event.to)).toEqual([fallback]);
 			expect(sel(run.session.model!)).toBe(fallback);
 			expect(redemption).toEqual(
@@ -2669,6 +3130,52 @@ describe("AgentSession retry fallback", () => {
 			expect(run.session.consumeActiveFallbackCreditRedemption()).toBeUndefined();
 		},
 	);
+
+	describe("a refusal with fallback credit", () => {
+		const FABLE = "anthropic/claude-fable-5";
+		const TARGET = "anthropic/claude-opus-4-8";
+		/** A Claude model the credit cannot be redeemed on. */
+		const OTHER = "anthropic/claude-opus-5-5";
+
+		it.each([
+			{ target: "can serve", chain: [OTHER, TARGET], server: TARGET },
+			{ target: "cools", chain: [TARGET, OTHER], server: OTHER },
+			{ target: "is not in the chain", chain: [OTHER], server: OTHER },
+		])("moves to $server when its target $target", async ({ target, chain, server }) => {
+			const mock = createMockModel({ provider: "anthropic", id: bundled(FABLE).id });
+			const refusal = cyberRefusal("Declined.", {
+				fallbackCreditHandle: {
+					token: "fct_test",
+					prefillClaim: true,
+					params: { model: bundled(FABLE).id, messages: [], max_tokens: 1024, stream: true },
+					betas: [],
+					expiresAt: Date.now() + 60_000,
+				},
+			});
+			const script: MockResponse[] = [
+				{ content: [{ type: "thinking", thinking: "Signed.", thinkingSignature: "signature" }, "Seeded turn"] },
+				refusal,
+				refusal,
+				refusal,
+				{ content: ["Recovered"] },
+			];
+			const { session, agent, requested } = h.fallback({
+				model: FABLE,
+				chains: chain,
+				settings: { "retry.maxRetries": 3 },
+				respond: (model, { context }) => {
+					mock.push(script[requested.length - 1]!);
+					return mock.stream(model, context);
+				},
+			});
+			await turn(session, "Seed signed thinking");
+			restampLastAssistant(agent, bundled(FABLE));
+			if (target === "cools") h.registry.suppressSelector(TARGET, Date.now() + 3_600_000, { cause: "overloaded" });
+			await turn(session, "Recover from the refusal");
+			expect(requested).toEqual([FABLE, FABLE, FABLE, FABLE, server]);
+			expect(lastAssistant(session).stopReason).toBe("stop");
+		});
+	});
 
 	it("prunes a classifier refusal from later prompts while reporting it as the settled outcome until the next run", async () => {
 		const declined = "Classifier declined this turn.";
@@ -2716,6 +3223,30 @@ describe("AgentSession retry fallback", () => {
 		]);
 	});
 
+	it("keeps the pruned refusal visible to getLastAssistantMessage until the next run", async () => {
+		const refusal = cyberRefusal("Declined.", {
+			content: [{ type: "thinking", thinking: "Classifier evaluation before refusal." }],
+		});
+		const { session } = h.fallback({
+			settings: { "retry.maxRetries": 3, "retry.modelFallback": false },
+			respond: { [SONNET]: [refusal, refusal, refusal, { content: ["recovered"] }] },
+		});
+
+		await turn(session, "Trigger classifier refusal");
+
+		expect(session.agent.state.messages.at(-1)?.role).toBe("user");
+		const settled = session.getLastAssistantMessage();
+		expect(settled?.stopReason).toBe("error");
+		expect(settled?.errorMessage).toBe("Refusal (cyber): Declined.");
+		expect(settled?.stopDetails).toEqual({ type: "refusal", category: "cyber", explanation: "Declined." });
+
+		await turn(session, "Next prompt supersedes the pruned refusal");
+
+		const recovered = session.getLastAssistantMessage();
+		expect(recovered?.stopReason).toBe("stop");
+		expect(recovered?.content).toEqual([{ type: "text", text: "recovered" }]);
+	});
+
 	it("keeps walking the chain on a refusal after the retry budget is spent, each model once", async () => {
 		const declined = "Classifier declined this fallback turn.";
 		const { session, requested, events } = h.fallback({
@@ -2756,21 +3287,24 @@ describe("AgentSession retry fallback", () => {
 				settings: { "retry.maxRetries": 0 },
 				session: { thinkingLevel },
 				respond: {
-					[SONNET]: [cyberRefusal(), { content: ["answered request 4"] }, cyberRefusal()],
-					[MINI]: [cyberRefusal(), cyberRefusal(), { content: ["answered request 6"] }],
+					[SONNET]: [cyberRefusal(), cyberRefusal(), cyberRefusal()],
+					[MINI]: [cyberRefusal(), { content: ["answered request 4"] }, { content: ["answered request 6"] }],
 				},
 			});
+			const advance = frozenClock();
 
 			await turn(session, "Both chains point at each other");
 			expect(requested).toEqual([SONNET, MINI]);
 
 			// A turn that ended on the walk's last refusal must not carry its record into the next
 			// prompt: the other model, which would now answer, has to be asked rather than skipped.
+			advance(10 * 60_000);
 			await turn(session, "Ask again");
-			expect(requested.slice(2)).toEqual([MINI, SONNET]);
+			expect(requested.slice(2)).toEqual([SONNET, MINI]);
 			expect(lastAssistant(session).content).toEqual([{ type: "text", text: "answered request 4" }]);
 
 			// The same holds for an extension-started turn, which skips prompt()'s per-prompt reset.
+			advance(10 * 60_000);
 			await session.sendCustomMessage(
 				{ customType: "test-nudge", content: "Carry on", display: false },
 				{ triggerTurn: true },
@@ -2802,6 +3336,7 @@ describe("AgentSession retry fallback", () => {
 						],
 					},
 					cyberRefusal(),
+					cyberRefusal(),
 				],
 				[opus5]: { content: ["Answered on the next chain entry"] },
 			},
@@ -2811,7 +3346,7 @@ describe("AgentSession retry fallback", () => {
 		restampLastAssistant(agent, bundled(opus55));
 		await turn(session, "Declined by the fallback's classifier");
 
-		expect(requested).toEqual([codex, opus55, opus55, opus5]);
+		expect(requested).toEqual([codex, opus55, opus55, opus55, opus5]);
 		expect(events("retry_fallback_applied").map(event => `${event.from} -> ${event.to}`)).toEqual([
 			`${codex} -> ${opus55}`,
 			`${opus55} -> ${opus5}`,
@@ -2823,47 +3358,51 @@ describe("AgentSession retry fallback", () => {
 	});
 
 	it("starts a fresh refusal walk on the next turn after an abort cut the previous one short", async () => {
-		// An extension-started turn skips prompt()'s reset, so abort must clear the fallback's refusal walk.
+		// An extension-started turn skips prompt()'s reset, so abort must clear the refusal walk and the count of resends.
 		const fallbackRequestStarted = Promise.withResolvers<void>();
 		const run: FallbackRun = h.fallback({
 			chains: { [SONNET]: [MINI], [MINI]: [SONNET] },
 			settings: { "retry.maxRetries": 3 },
 			respond: () => {
 				const request = run.requested.length;
-				if (request === 2) {
+				if (request === 4) {
 					fallbackRequestStarted.resolve();
 					return { content: ["never delivered"], delayMs: 60_000 };
 				}
-				return request === 4 ? { content: ["answered after the abort"] } : cyberRefusal();
+				return request === 8 ? { content: ["answered after the abort"] } : cyberRefusal();
 			},
 		});
 
+		const advance = frozenClock();
 		const firstPrompt = run.session.prompt("Refused, then aborted on the fallback");
 		await fallbackRequestStarted.promise;
 		await run.session.abort();
 		await firstPrompt;
-		expect(run.requested).toEqual([SONNET, MINI]);
+		expect(run.requested).toEqual([SONNET, SONNET, SONNET, MINI]);
 
+		advance(10 * 60_000);
 		await run.session.sendCustomMessage(
 			{ customType: "test-nudge", content: "Carry on", display: false },
 			{ triggerTurn: true },
 		);
 		await run.session.waitForIdle();
 
-		expect(run.requested.slice(2)).toEqual([MINI, SONNET]);
+		expect(run.requested.slice(4)).toEqual([SONNET, SONNET, SONNET, MINI]);
 		expect(lastAssistant(run.session).content).toEqual([{ type: "text", text: "answered after the abort" }]);
 	});
 
 	it("emits auto_retry_end when a mid-saga classifier refusal has no fallback to switch to", async () => {
 		// Regression: the classifier-refusal branch returned without `auto_retry_end` when no fallback
-		// was available, latching open a saga an earlier attempt had announced. With maxRetries 2 and
-		// no chain, the second attempt's refusal hits that branch below the maxRetries-exceeded path.
+		// was available, latching open a saga an earlier attempt had announced. With maxRetries 4,
+		// the fourth attempt's refusal has spent its two resends but is below the budget-exceeded path.
 		const finalError = "Refusal (cyber): Classifier declined.";
 		const { session, requested, events } = h.fallback({
-			settings: { "retry.maxRetries": 2 },
+			settings: { "retry.maxRetries": 4 },
 			respond: {
 				[SONNET]: [
 					{ throw: "overloaded_error: provider returned error 503" },
+					cyberRefusal("Classifier declined."),
+					cyberRefusal("Classifier declined."),
 					cyberRefusal("Classifier declined."),
 				],
 			},
@@ -2871,9 +3410,9 @@ describe("AgentSession retry fallback", () => {
 
 		await turn(session, "Retry once, then hit a classifier refusal with no fallback");
 
-		expect(requested).toEqual([SONNET, SONNET]);
-		expect(events("auto_retry_start")).toMatchObject([{ attempt: 1 }]);
-		expect(events("auto_retry_end")).toEqual([{ type: "auto_retry_end", success: false, attempt: 1, finalError }]);
+		expect(requested).toEqual([SONNET, SONNET, SONNET, SONNET]);
+		expect(events("auto_retry_start").map(event => event.attempt)).toEqual([1, 2, 3]);
+		expect(events("auto_retry_end")).toEqual([{ type: "auto_retry_end", success: false, attempt: 3, finalError }]);
 	});
 
 	interface SameModelRetryCase {
@@ -3094,7 +3633,7 @@ describe("AgentSession retry fallback", () => {
 	});
 
 	it("suppresses cooled selectors and lazily reverts to the role primary after cooldown expiry without overwriting user thinking", async () => {
-		const { session, requested } = h.fallback({
+		const { session, agent, requested } = h.fallback({
 			chains: [MINI],
 			roles: { default: `${SONNET}:high` },
 			settings: COOLDOWN_REVERT,
@@ -3106,7 +3645,8 @@ describe("AgentSession retry fallback", () => {
 		await turn(session, "First prompt triggers bare-selector fallback");
 		expect(requested).toEqual([SONNET, MINI]);
 		expect(sel(session.model!)).toBe(MINI);
-		expect(session.thinkingLevel).toBeUndefined();
+		expect(session.thinkingLevel).toBe(Effort.High);
+		expect(agent.state.thinkingLevel).toBeUndefined();
 
 		session.setThinkingLevel(Effort.Low);
 		await turn(session, "Immediate second prompt should stay on fallback");
@@ -3116,9 +3656,13 @@ describe("AgentSession retry fallback", () => {
 		await turn(session, "Third prompt restores the model but keeps the user thinking change");
 		expect(requested).toEqual([SONNET, MINI, MINI, SONNET]);
 		expect(sel(session.model!)).toBe(SONNET);
-		expect(session.thinkingLevel).toBeUndefined();
+		expect([session.thinkingLevel, agent.state.thinkingLevel]).toEqual([Effort.Low, Effort.Low]);
 		// The restored primary answered, so attribution moves back with it.
-		expect(session.servingModel).toEqual(servedBy(SONNET, false));
+		expect(session.servingModel).toEqual({
+			...servedBy(SONNET, false),
+			selector: `${SONNET}:low`,
+			thinkingLevel: Effort.Low,
+		});
 	});
 
 	it("keeps credit with the fallback when a restored primary fails without serving", async () => {
@@ -3186,9 +3730,33 @@ describe("AgentSession retry fallback", () => {
 	});
 
 	it.each([
-		{ name: "returns to the primary at the first turn after its cooldown ends", failure: RATE_LIMITED, back: true },
-		{ name: "keeps a pinned fallback", failure: cyberRefusal("Classifier declined this turn."), back: false },
-	])("in one tool loop on a fallback, with no new prompt, $name", async ({ failure, back }) => {
+		{ name: "goes to the only fallback that can serve, too small for the context, with", compacts: true },
+		{ name: "stops rather than send a fallback a context too large for it, without", compacts: false },
+	])("a new turn on a cooling model $name automatic compaction", async ({ compacts }) => {
+		const windowed = await useWindowedRegistry(h);
+		const { session, requested, events } = h.fallback({
+			model: windowed(SONNET),
+			chains: [MINI],
+			settings: { ...COMPACTING, "compaction.enabled": compacts, "contextPromotion.enabled": false },
+			respond: { [SONNET]: [{ content: [BIG_TEXT] }] },
+		});
+		await turn(session, "Grow the context past the fallback's window");
+		h.registry.suppressSelector(SONNET, Date.now() + 3_600_000, { cause: "error: overloaded" });
+
+		await turn(session, "Continue");
+
+		expect(requested.slice(1)).toEqual(compacts ? [MINI] : []);
+		expect(events("agent_end").at(-1)?.stop?.code).toBe(compacts ? undefined : "model_cooldown");
+	});
+
+	it.each([
+		{
+			name: "returns to the primary at the first turn after its cooldown ends",
+			failures: [RATE_LIMITED],
+			back: true,
+		},
+		{ name: "keeps a pinned fallback", failures: [cyberRefusal(), cyberRefusal()], back: false },
+	])("in one tool loop on a fallback, with no new prompt, $name", async ({ failures, back }) => {
 		const advance = frozenClock();
 		const { tool, moves } = clockTool(advance);
 		const { session, requested, contexts, events } = h.fallback({
@@ -3197,12 +3765,12 @@ describe("AgentSession retry fallback", () => {
 			agent: { state: { tools: [tool] } },
 			session: { toolRegistry: registryOf([tool]) },
 			// The primary cools for 200ms: the first wait ends inside the cooldown, the second past it.
-			respond: { [SONNET]: [failure], [MINI]: [{ content: [waitCall(100)] }, { content: [waitCall(140)] }] },
+			respond: { [SONNET]: failures, [MINI]: [{ content: [waitCall(100)] }, { content: [waitCall(140)] }] },
 		});
 
 		await turn(session, "Work through the tool loop");
 
-		expect(requested).toEqual([SONNET, MINI, MINI, back ? SONNET : MINI]);
+		expect(requested).toEqual([...failures.map(() => SONNET), MINI, MINI, back ? SONNET : MINI]);
 		expect(moves).toEqual([100, 140]);
 		// The returned request carries both of the fallback's tool results.
 		expect(contexts.at(-1)!.messages.filter(message => message.role === "toolResult")).toHaveLength(2);
@@ -3381,7 +3949,7 @@ describe("AgentSession retry fallback", () => {
 		it("keeps a model chosen with /model while the lookup runs", async () => {
 			const run = await pendingTurnEndRestore();
 			await run.session.setModel(bundled(GPT4O));
-			expect(sel(run.session.model!)).toBe(GPT4O);
+			expect(sel(run.session.requestedModel!)).toBe(GPT4O);
 
 			run.release.resolve();
 			await run.prompting;
@@ -3599,35 +4167,36 @@ describe("AgentSession retry fallback", () => {
 		]);
 	});
 
+	// The session's own level is the requested model's; the effort a chain entry names is its route's alone.
 	it.each<{
 		name: string;
 		primary: ConfiguredThinkingLevel;
 		suffix: string;
-		expected: ConfiguredThinkingLevel;
+		served: Effort;
 		ceiling?: Effort;
 	}>([
 		{
-			name: "switches fixed effort to auto for an explicit :auto fallback",
-			primary: Effort.High,
+			name: "runs an explicit :auto fallback at its auto level and keeps the session's fixed effort",
+			primary: Effort.Low,
 			suffix: ":auto",
-			expected: "auto",
+			served: Effort.High,
 		},
-		{ name: "preserves auto thinking for a bare fallback", primary: "auto", suffix: "", expected: "auto" },
+		{ name: "preserves auto thinking for a bare fallback", primary: "auto", suffix: "", served: Effort.High },
 		{
-			name: "applies an explicit concrete fallback effort instead of auto",
+			name: "runs an explicit concrete fallback effort and keeps the session's auto thinking",
 			primary: "auto",
 			suffix: ":low",
-			expected: Effort.Low,
+			served: Effort.Low,
 		},
 		{
 			name: "clamps a fallback selector's explicit thinking level to the session effort ceiling",
 			primary: Effort.Low,
 			suffix: ":high",
-			expected: Effort.Low,
+			served: Effort.Low,
 			ceiling: Effort.Low,
 		},
-	])("$name", async ({ primary, suffix, expected, ceiling }) => {
-		const { session, requested } = h.fallback({
+	])("$name", async ({ primary, suffix, served, ceiling }) => {
+		const { session, agent, requested } = h.fallback({
 			chains: [`${CODEX}${suffix}`],
 			roles: { default: `${SONNET}:${primary}` },
 			session: { thinkingLevel: primary, thinkingLevelCeiling: ceiling },
@@ -3637,9 +4206,9 @@ describe("AgentSession retry fallback", () => {
 		await turn(session, "Recover with the configured fallback thinking");
 
 		expect(requested).toEqual([SONNET, CODEX]);
-		expect(session.isAutoThinking).toBe(expected === "auto");
-		expect(session.configuredThinkingLevel()).toBe(expected);
-		if (ceiling) expect(session.thinkingLevel).toBe(ceiling);
+		expect(session.isAutoThinking).toBe(primary === "auto");
+		expect(session.configuredThinkingLevel()).toBe(primary);
+		expect(agent.state.thinkingLevel).toBe(served);
 	});
 
 	it("skips usage fallbacks whose effort floor exceeds the session ceiling", async () => {
@@ -3951,6 +4520,161 @@ describe("AgentSession retry fallback", () => {
 		expect(session.model?.input).toEqual(["text", "image"]);
 	});
 
+	describe("a redirected endpoint's periodic refresh", () => {
+		const PERIOD = 30 * 60 * 1000;
+		const GATEWAY = "https://gateway.example/v1";
+		/** A registry on `providers` whose endpoint at `root` answers its list with `rows()`. */
+		const registryAt = async (
+			dir: TempDir,
+			root: string,
+			providers: Record<string, unknown>,
+			rows: () => Array<Record<string, unknown>>,
+		) => {
+			const configPath = path.join(dir.path(), "models.json");
+			await Bun.write(configPath, JSON.stringify({ providers }));
+			const fetch: FetchImpl = async input =>
+				String(input).startsWith(root) ? Response.json({ data: rows() }) : new Response("", { status: 404 });
+			return new ModelRegistry(h.authStorage, configPath, { fetch });
+		};
+		// Built from parts so the repository's secret scan does not read the fixture as a credential.
+		const key = { ["api" + "Key"]: "gateway-key" };
+		/** A session on `model` that rebinds after discovery, as the CLI builds it. */
+		const startSession = (registry: ModelRegistry, model: Model<Api> | undefined) => {
+			if (!model) throw new Error("Expected the endpoint's model in the registry");
+			const agent = new Agent({
+				getApiKey: candidate => `${candidate.provider}-test-key`,
+				initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+				streamFn: () => {
+					throw new Error("Not exercised");
+				},
+			});
+			return h.session({
+				agent,
+				settings: Settings.isolated({ "compaction.enabled": false }),
+				modelRegistry: registry,
+				rebindModelAfterDiscovery: true,
+			});
+		};
+
+		it("updates the active model when the running catalog's periodic refresh re-describes it", async () => {
+			using dir = TempDir.createSync("@omp-endpoint-roster-");
+			let contextLength = 150_000;
+			vi.useFakeTimers();
+			try {
+				const registry = await registryAt(dir, GATEWAY, { anthropic: { baseUrl: GATEWAY, ...key } }, () => [
+					{ id: "claude-sonnet-4-5", max_input_tokens: contextLength },
+				]);
+				await registry.refreshProvider("anthropic", "online");
+				const active = startSession(registry, registry.find("anthropic", "claude-sonnet-4-5"));
+				expect(active.model?.contextWindow).toBe(150_000);
+
+				// Every refresh, not only the first one the session waits for at startup.
+				for (const next of [120_000, 100_000]) {
+					contextLength = next;
+					vi.advanceTimersByTime(PERIOD);
+					await nextSessionEvent(active, "model_changed");
+					expect(active.model?.contextWindow).toBe(next);
+				}
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("follows a vendor-protocol entry's periodic refresh: a new model is listed and the active model's window changes", async () => {
+			using dir = TempDir.createSync("@omp-endpoint-roster-");
+			const root = "https://gateway.example/teams/claude";
+			let rows: Array<Record<string, unknown>> = [{ id: "claude-sonnet-4-5", max_input_tokens: 150_000 }];
+			vi.useFakeTimers();
+			try {
+				const registry = await registryAt(
+					dir,
+					`${root}/v1/models`,
+					{ "claude-team": { api: "anthropic-messages", baseUrl: root, ...key } },
+					() => rows,
+				);
+				await registry.refreshProvider("claude-team", "online");
+				const offered = () =>
+					registry
+						.getAvailable()
+						.filter(model => model.provider === "claude-team")
+						.map(model => model.id)
+						.sort();
+				expect(offered()).toEqual(["claude-sonnet-4-5"]);
+				const active = startSession(registry, registry.find("claude-team", "claude-sonnet-4-5"));
+				expect(active.model?.contextWindow).toBe(150_000);
+
+				rows = [{ id: "claude-sonnet-4-5", max_input_tokens: 120_000 }, { id: "claude-opus-4-5" }];
+				vi.advanceTimersByTime(PERIOD);
+				await nextSessionEvent(active, "model_changed");
+				expect(active.model?.contextWindow).toBe(120_000);
+				expect(offered()).toEqual(["claude-opus-4-5", "claude-sonnet-4-5"]);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("updates the active model when a refresh changes only its default effort or effort lock", async () => {
+			using dir = TempDir.createSync("@omp-endpoint-roster-");
+			let reasoning: Record<string, unknown> = { supported_efforts: ["low", "high"], default_effort: "low" };
+			vi.useFakeTimers();
+			try {
+				const registry = await registryAt(dir, GATEWAY, { anthropic: { baseUrl: GATEWAY, ...key } }, () => [
+					{ id: "claude-sonnet-4-5", supported_parameters: ["reasoning"], reasoning },
+				]);
+				await registry.refreshProvider("anthropic", "online");
+				const active = startSession(registry, registry.find("anthropic", "claude-sonnet-4-5"));
+				expect(active.model?.thinking?.defaultLevel).toBe(Effort.Low);
+
+				reasoning = { supported_efforts: ["low", "high"], default_effort: "high", mandatory: true };
+				vi.advanceTimersByTime(PERIOD);
+				await nextSessionEvent(active, "model_changed");
+				expect(active.model?.thinking).toMatchObject({ defaultLevel: Effort.High, requiresEffort: true });
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("updates the active model when a refresh changes only its maximum output", async () => {
+			using dir = TempDir.createSync("@omp-endpoint-roster-");
+			let maxTokens = 32_000;
+			vi.useFakeTimers();
+			try {
+				const registry = await registryAt(dir, GATEWAY, { anthropic: { baseUrl: GATEWAY, ...key } }, () => [
+					{ id: "claude-sonnet-4-5", max_input_tokens: 150_000, max_tokens: maxTokens },
+				]);
+				await registry.refreshProvider("anthropic", "online");
+				const active = startSession(registry, registry.find("anthropic", "claude-sonnet-4-5"));
+				const before = active.model;
+				expect(before?.maxTokens).toBe(32_000);
+
+				maxTokens = 16_000;
+				vi.advanceTimersByTime(PERIOD);
+				await nextSessionEvent(active, "model_changed");
+				expect(active.model?.maxTokens).toBe(16_000);
+				for (const field of ["id", "baseUrl", "api", "contextWindow", "reasoning", "input", "cost"] as const) {
+					expect(active.model?.[field]).toEqual(before?.[field]);
+				}
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("leaves a running session at the vendor's own address alone when a later list lands", async () => {
+			using dir = TempDir.createSync("@omp-endpoint-roster-");
+			const registry = await registryAt(dir, "https://api.anthropic.com", { anthropic: key }, () => [
+				{ id: "claude-sonnet-4-5" },
+			]);
+			await registry.refreshProvider("anthropic", "online");
+			const active = startSession(registry, registry.find("anthropic", "claude-sonnet-4-5"));
+			const before = active.model;
+			const row = registry.find("anthropic", "claude-sonnet-4-5");
+			if (!row) throw new Error("Expected the catalog's model");
+			vi.spyOn(registry, "find").mockReturnValue({ ...row, maxTokens: 1_000 });
+			await registry.refreshProvider("anthropic", "online");
+			for (let turn = 0; turn < 5; turn++) await Promise.resolve();
+			expect(active.model).toBe(before);
+		});
+	});
 	it("keeps an upstream pin when the post-discovery rebind refreshes the window", async () => {
 		const routedModel = (contextWindow: number, upstream?: string) =>
 			catalogModel({
@@ -3992,14 +4716,14 @@ describe("AgentSession retry fallback", () => {
 		expect(events("config_warnings_changed")).toHaveLength(1);
 	});
 
-	it("normalizes suppression by base selector and clears it on model refresh", async () => {
+	it("normalizes suppression by base selector, and a model refresh ends none", async () => {
 		h.registry.suppressSelector("openai/gpt-4o:max", Date.now() + 60_000);
 		for (const selector of ["openai/gpt-4o", "openai/gpt-4o:low", "openai/gpt-4o:xhigh", "openai/gpt-4o:max"]) {
 			expect(h.registry.isSelectorSuppressed(selector)).toBe(true);
 		}
 
 		await h.registry.refresh("offline");
-		expect(h.registry.isSelectorSuppressed("openai/gpt-4o")).toBe(false);
+		expect(h.registry.isSelectorSuppressed("openai/gpt-4o")).toBe(true);
 	});
 
 	it("auto-retries Gemini MALFORMED_FUNCTION_CALL after an unexecuted tool call", async () => {
@@ -4126,12 +4850,14 @@ describe("AgentSession retry fallback", () => {
 	});
 
 	describe("when a retry saga's session write throws", () => {
-		// Once SessionManager has recorded a disk failure, rewriteEntries rejects on every call, and a
-		// saga rewrites the attempts it annotates on its way out ("rewrite" rows). appendMessage records
-		// its own write failures instead of throwing, so the "error-turn" rows inject a throw there to
-		// cover every other exit. The saga must close anyway and publish its auto_retry_end. Left open,
-		// prompt() hangs as in #5382, `isStreaming` stays true, and every later message (an extension's
-		// wake-up) is queued as a steer that never drains.
+		// A saga annotates the attempts it retried on its way out (the give-up after an exhausted budget
+		// and the close of a successful retry) by appending one entry_patch record
+		// (`SessionManager.patchEntries`) after setting the markers on the live entries. Appends record their
+		// own write failures instead of throwing, so the "record" rows inject a throw at that append, and the
+		// "error-turn" rows inject one at the append of an empty error turn, to cover every exit. The saga
+		// must close anyway and publish its auto_retry_end. Left open, prompt() hangs as in #5382,
+		// `isStreaming` stays true, and every later message (an extension's wake-up) is queued as a steer
+		// that never drains.
 		const delivery = "DELIVERY-1 from an extension";
 
 		it.each(SAGA_WRITE_FAILURES)("$name", async scenario => {
@@ -4149,15 +4875,27 @@ describe("AgentSession retry fallback", () => {
 			});
 
 			let failedWrites = 0;
-			if (scenario.failingWrite === "rewrite") {
-				vi.spyOn(sessionManager, "rewriteEntries").mockImplementation(async () => {
+			if (scenario.failingWrite === "record") {
+				// The saga's record write sets the markers on the live entries, then appends the record: the throw
+				// comes at that append, so the markers are set and no record lands.
+				vi.spyOn(sessionManager, "patchEntries").mockImplementation(async patches => {
+					for (const patch of patches) {
+						const target = sessionManager.getEntry(patch.entryId);
+						if (!target) throw new Error(`Expected session entry ${patch.entryId}`);
+						setPatchedFields(target, patch);
+					}
+					sessionManager.notifyBodyMutated();
 					failedWrites++;
-					throw new Error("EACCES: permission denied, open 'session.jsonl.tmp'");
+					throw new Error("EACCES: permission denied, open 'session.jsonl'");
 				});
 			} else {
 				let armed = scenario.failingWrite === "error-turn";
 				session.subscribe(event => {
-					if (event.type === "auto_retry_start") armed = true;
+					if (
+						event.type === "auto_retry_start" &&
+						event.attempt >= (scenario.failingWrite === "error-turn-after-third-retry" ? 3 : 1)
+					)
+						armed = true;
 				});
 				const appendMessage = sessionManager.appendMessage.bind(sessionManager);
 				vi.spyOn(sessionManager, "appendMessage").mockImplementation(message => {

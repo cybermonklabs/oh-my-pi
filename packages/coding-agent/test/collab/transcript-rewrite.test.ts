@@ -17,7 +17,7 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import type { Model } from "@oh-my-pi/pi-ai";
+import type { Model, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
 import { TRANSCRIPT_READ_CAP } from "@oh-my-pi/pi-coding-agent/collab/host";
@@ -72,9 +72,10 @@ afterAll(async () => {
 	await homeDir.remove().catch(() => {});
 });
 
-/** Start a host and join it from a real guest; returns the guest. */
-async function joinedGuest(): Promise<CollabGuestLink> {
+/** Start a host whose session owns the agent `agentId` and join it from a real guest; returns the guest. */
+async function joinedGuest(agentId: string): Promise<CollabGuestLink> {
 	const host = await startHost(hostContext({ sessionManager: SessionManager.inMemory() }));
+	AgentRegistry.global().setHistory(agentId, { rootSessionId: host.sessionId });
 	const dir = TempDir.createSync("pi-collab-transcript-rewrite-guest-");
 	const manager = SessionManager.create(dir.path(), dir.path());
 	const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } });
@@ -176,7 +177,7 @@ async function viewersAcross(
 	const registry = AgentRegistry.global();
 	const ref = registry.register({ id, displayName: id, kind: "sub", session: null, sessionFile });
 	defer(() => registry.unregister(id, ref));
-	const guest = await joinedGuest();
+	const guest = await joinedGuest(id);
 	let reads = 0;
 	const open = viewerOf(
 		{
@@ -217,7 +218,7 @@ describe("collab guest transcript viewer", () => {
 		const ref = registry.register({ id, displayName: id, kind: "sub", session: null, sessionFile });
 		defer(() => registry.unregister(id, ref));
 
-		const guest = await joinedGuest();
+		const guest = await joinedGuest(id);
 		const viewer = viewerOf(guest.hubRemote, id);
 		await until(() => shown(viewer).length === 3, "the first turn never reached the viewer");
 		const cursor = fs.statSync(sessionFile).size;
@@ -231,7 +232,7 @@ describe("collab guest transcript viewer", () => {
 		if (output?.type !== "message" || output.message.role !== "toolResult") {
 			throw new Error("Expected a tool result entry");
 		}
-		output.message.content = [{ type: "text", text: "[Output truncated - 1000 tokens]" }];
+		(output.message as ToolResultMessage).content = [{ type: "text", text: "[Output truncated - 1000 tokens]" }];
 		output.message.prunedAt = Date.now();
 		await manager.rewriteEntries();
 		expect(fs.statSync(sessionFile).size).toBeGreaterThan(cursor);
@@ -253,7 +254,7 @@ describe("collab guest transcript viewer", () => {
 			if (request?.type !== "message" || request.message.role !== "user") {
 				throw new Error("Expected a user entry");
 			}
-			request.message.content = "other request";
+			(request.message as UserMessage).content = "other request";
 			await manager.rewriteEntries();
 			expect(fs.statSync(sessionFile).size).toBe(size);
 		});
@@ -316,7 +317,7 @@ describe("collab guest activity index", () => {
 		const registry = AgentRegistry.global();
 		const ref = registry.register({ id, displayName: id, kind: "sub", session: null, sessionFile });
 		defer(() => registry.unregister(id, ref));
-		const guest = await joinedGuest();
+		const guest = await joinedGuest(id);
 		const reads: number[] = [];
 		const activity = new AgentActivityIndex({
 			remote: {
@@ -356,6 +357,7 @@ async function servedTranscript(text: string): Promise<{ guest: RawGuest; agentI
 	const ref = registry.register({ id: agentId, displayName: agentId, kind: "sub", session: null, sessionFile });
 	defer(() => registry.unregister(agentId, ref));
 	const host = await startHost(hostContext());
+	registry.setHistory(agentId, { rootSessionId: host.sessionId });
 	return { guest: await joinWelcomed(host.link), agentId, sessionFile };
 }
 

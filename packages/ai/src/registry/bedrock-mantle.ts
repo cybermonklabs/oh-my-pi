@@ -1,3 +1,4 @@
+import { bedrockMantleGatewayBaseUrl } from "@oh-my-pi/pi-catalog/hosts";
 import {
 	type BedrockMantleOptions,
 	createBedrockMantleAuthenticatedFetch,
@@ -21,7 +22,9 @@ export const bedrockMantleTransport: ProviderTransport = {
 		const region = resolveAwsRegion();
 		return {
 			authenticated: true,
-			baseUrl: `https://bedrock-mantle.${encodeURIComponent(region)}.api.aws/openai/v1`,
+			baseUrl:
+				bedrockMantleGatewayBaseUrl(config.baseUrl) ??
+				`https://bedrock-mantle.${encodeURIComponent(region)}.api.aws/openai/v1`,
 			fetch: createBedrockMantleAuthenticatedFetch({
 				fetch: config.fetch,
 				providerOptions: { bearerToken, region },

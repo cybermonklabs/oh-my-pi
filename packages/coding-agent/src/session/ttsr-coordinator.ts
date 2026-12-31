@@ -30,6 +30,8 @@ import ttsrToolReminderTemplate from "../prompts/system/ttsr-tool-reminder.md" w
 import ttsrWarningTemplate from "../prompts/system/ttsr-warning.md" with { type: "text" };
 import type { AgentSessionEvent } from "./agent-session-events";
 import { escapeHarnessTags } from "./harness-tags";
+import { expandLeftOutTurns, withFailedTurnInPlace } from "./left-out-turns";
+import type { CustomMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
 import { TtsrToolInspector } from "./ttsr-outputs";
 
@@ -73,6 +75,8 @@ interface TtsrContinueOptions {
 	shouldContinue?: () => boolean;
 	onSkip?: (reason: TtsrContinueSkipReason) => void;
 	onError?: () => void;
+	/** The continued run ended, with or without a reply. */
+	onEnd?: () => void;
 }
 
 /** Capabilities the TTSR coordinator borrows from its owning session. */
@@ -93,6 +97,12 @@ export interface TtsrCoordinatorHost {
 	deliverRuleWarning(content: string, ruleNames: string[]): Promise<void>;
 	/** Changes when the session is replaced; verdicts from an older generation are dropped. */
 	sessionGeneration(): number;
+	/** Stores a message appended to the agent's context without a `message_end`, in emission order. */
+	persistAppendedMessage(message: CustomMessage): void;
+	/** Resolves once every message that ended so far is stored, or its write failed. */
+	messagesStored(): Promise<void>;
+	/** Records that a stored turn leaves the live context, so a rebuild leaves it out too. */
+	recordDroppedTurn(message: AssistantMessage): void;
 }
 
 /** Coordinates TTSR stream matching, interruption, injection, and resume gates. */
@@ -427,6 +437,14 @@ export class TtsrCoordinator {
 		this.#resumePromise = undefined;
 	}
 
+	/**
+	 * Opens the resume gate when a continuation's run ends: a run stopped before its request has no reply whose end
+	 * opens it. An interrupt made since `retryToken` holds the gate for its own retry.
+	 */
+	#endContinuation(retryToken: number): void {
+		if (this.#retryToken === retryToken) this.resolveResume();
+	}
+
 	#ensureResumePromise(): void {
 		if (this.#resumePromise) return;
 		const { promise, resolve } = Promise.withResolvers<void>();
@@ -554,12 +572,12 @@ export class TtsrCoordinator {
 		this.#perToolInjections.set(toolCallId, bucket);
 	}
 
-	#markInjected(ruleNames: string[], deliveryTurn?: number): void {
+	#markInjected(ruleNames: string[]): void {
 		const uniqueRuleNames = Array.from(
 			new Set(ruleNames.map(ruleName => ruleName.trim()).filter(ruleName => ruleName.length > 0)),
 		);
 		if (uniqueRuleNames.length === 0) return;
-		this.#manager?.markInjectedByNames(uniqueRuleNames, deliveryTurn);
+		this.#manager?.markInjectedByNames(uniqueRuleNames);
 		this.#host.sessionManager.appendTtsrInjection(uniqueRuleNames);
 	}
 
@@ -581,6 +599,21 @@ export class TtsrCoordinator {
 			for (const match of matches) seen.add(match.name);
 		}
 		this.#host.emitSessionEvent({ type: "ttsr_triggered", rules: matches }).catch(() => {});
+	}
+
+	/**
+	 * Puts the interrupted turn back in its place when the message before it carries it: a tool result pruned as the turn
+	 * failed rebuilds the live context, and the turn must be dropped or continued from all the same.
+	 */
+	#putInterruptedTurnInPlace(targetTimestamp: number | undefined): void {
+		const { messages } = this.#host.agent.state;
+		const target = expandLeftOutTurns(messages).findLast(
+			message =>
+				message.role === "assistant" && (targetTimestamp === undefined || message.timestamp === targetTimestamp),
+		);
+		if (target?.role !== "assistant") return;
+		const placed = withFailedTurnInPlace(messages, target);
+		if (placed !== messages) this.#host.agent.replaceMessages(placed);
 	}
 
 	#findAssistantIndex(targetTimestamp: number | undefined): number {
@@ -629,6 +662,7 @@ export class TtsrCoordinator {
 			throw error;
 		}
 		this.#ensureResumePromise();
+		const retryToken = this.#retryToken;
 		const releaseReservation = () => {
 			this.#releaseDeferredReservation(deliveryId, ruleNames);
 			this.resolveResume();
@@ -654,6 +688,7 @@ export class TtsrCoordinator {
 				return true;
 			},
 			onError: releaseReservation,
+			onEnd: () => this.#endContinuation(retryToken),
 		});
 	}
 
@@ -831,10 +866,14 @@ export class TtsrCoordinator {
 				// tool execution and appends its aborted assistant later. Appending first would leave that
 				// assistant as the tail and the continuation would have nothing to resume from.
 				await this.#host.agent.waitForIdle();
+				// Discard mode records what it drops, by the entries of the stored turns.
+				const discard = this.#manager?.getSettings().contextMode === "discard";
+				if (discard) await this.#host.messagesStored();
 				if (this.#retryToken !== retryToken) {
 					this.resolveResume();
 					return;
 				}
+				this.#putInterruptedTurnInPlace(targetTimestamp);
 				const targetAssistantIndex = this.#findAssistantIndex(targetTimestamp);
 				if (
 					signal.aborted ||
@@ -847,7 +886,7 @@ export class TtsrCoordinator {
 				}
 				this.#abortPending = false;
 				this.#dropLoopToolBuckets();
-				if (this.#manager?.getSettings().contextMode === "discard") {
+				if (discard) {
 					// Drop only the interrupted turn: the assistant, its tool results (an orphaned result is a
 					// provider 400), the hook context the loop appends right after them, and the empty aborted
 					// assistant the unwinding run may append. Messages admitted meanwhile (queued follow-ups,
@@ -859,31 +898,36 @@ export class TtsrCoordinator {
 					if (target.role === "assistant") {
 						for (const block of target.content) if (block.type === "toolCall") toolCallIds.add(block.id);
 					}
+					const isDropped = (message: AgentMessage, index: number): message is AssistantMessage =>
+						message.role === "assistant" &&
+						(index === targetAssistantIndex ||
+							(index > targetAssistantIndex &&
+								message.stopReason === "aborted" &&
+								message.content.length === 0));
+					// Recorded first: a crash before the live context changes must not bring the discarded text back.
+					for (const [index, message] of messages.entries()) {
+						if (isDropped(message, index)) this.#host.recordDroppedTurn(message);
+					}
 					let followsDroppedResult = false;
 					this.#host.agent.replaceMessages(
 						messages.filter((message, index) => {
-							if (index === targetAssistantIndex) return false;
+							if (isDropped(message, index)) return false;
 							if (message.role === "toolResult") {
-								followsDroppedResult = toolCallIds.has(message.toolCallId);
+								// An earlier turn may have used the same call id.
+								followsDroppedResult = index > targetAssistantIndex && toolCallIds.has(message.toolCallId);
 								return !followsDroppedResult;
 							}
 							const hookContext =
 								followsDroppedResult && message.role === "developer" && message.attribution === "agent";
 							followsDroppedResult = false;
-							if (hookContext) return false;
-							return !(
-								index > targetAssistantIndex &&
-								message.role === "assistant" &&
-								message.stopReason === "aborted" &&
-								message.content.length === 0
-							);
+							return !hookContext;
 						}),
 					);
 				}
 				const injection = this.#getInjectionContent(ttsrInterruptTemplate);
 				if (injection) {
 					const details = { rules: injection.rules.map(rule => rule.name), matched: injection.matched };
-					this.#host.agent.appendMessage({
+					const injected: CustomMessage = {
 						role: "custom",
 						customType: "ttsr-injection",
 						content: injection.content,
@@ -891,21 +935,19 @@ export class TtsrCoordinator {
 						details,
 						attribution: "agent",
 						timestamp: Date.now(),
-					});
-					this.#host.sessionManager.appendCustomMessageEntry(
-						"ttsr-injection",
-						injection.content,
-						false,
-						details,
-						"agent",
-					);
-					this.#markInjected(details.rules, retryTurn);
+					};
+					this.#host.agent.appendMessage(injected);
+					// Storing it records the injected rules (`markInjectedFromDetails`); marked here too, with the retry
+					// as the turn the reminder lands in.
+					this.#host.persistAppendedMessage(injected);
+					this.#manager?.markInjectedByNames(details.rules, retryTurn);
 				}
 				this.#host.scheduleAgentContinue({
 					source: "ttsr-interrupt",
 					generation,
 					onSkip: () => this.resolveResume(),
 					onError: () => this.resolveResume(),
+					onEnd: () => this.#endContinuation(retryToken),
 				});
 			},
 			{

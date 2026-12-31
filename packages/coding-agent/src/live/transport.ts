@@ -4,12 +4,31 @@ import { CODEX_BASE_URL, getCodexAccountId, OPENAI_HEADERS } from "@oh-my-pi/pi-
 import { getCodexClientVersion } from "@oh-my-pi/pi-catalog/wire/codex-version";
 import { STENCIL_PROVIDER, stencilCloudUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { LiveWebRtcPeer } from "@oh-my-pi/pi-natives";
-import { $env, CLIENT_IDENTITY, isRecord, logger, toError, USER_AGENT } from "@oh-my-pi/pi-utils";
+import {
+	$env,
+	CLIENT_IDENTITY,
+	isRecord,
+	logger,
+	sleepLong,
+	toError,
+	untilAborted,
+	USER_AGENT,
+} from "@oh-my-pi/pi-utils";
+import { readBoundedBody } from "@oh-my-pi/pi-utils/bounded-json";
 import { STENCIL_CLIENT_HEADER, STENCIL_SESSION_HEADER } from "@oh-my-pi/pi-wire";
 import type { ScopeLike } from "../config/registry";
 import { resolveConfigValue } from "../config/resolve-config-value";
 import { StencilCredential } from "../stencil/credential";
 import { generateCodexAttestation } from "./attestation";
+import {
+	OPENAI_LIVE_LABEL,
+	OPENAI_PROVIDER,
+	OpenAILiveAdapter,
+	type OpenAILiveRegistry,
+	type OpenAILiveRoute,
+	redactApiKey,
+	resolveOpenAILiveRoute,
+} from "./openai-live";
 import {
 	buildLiveSessionPayload,
 	buildLiveSessionUpdate,
@@ -22,7 +41,9 @@ import {
 } from "./protocol";
 import {
 	buildStencilSessionStart,
+	OPENAI_LIVE_MODEL,
 	PublicLiveAdapter,
+	parseRecord,
 	parseStencilStartReply,
 	STENCIL_LIVE_LABEL,
 	STENCIL_TURN_QUIET_MS,
@@ -36,6 +57,8 @@ const SIGNALING_URL = `${CODEX_BASE_URL}/codex/realtime/calls?intent=quicksilver
 /** The account's live voices, as the Codex voice picker lists them. */
 const VOICES_URL = `${CODEX_BASE_URL}/settings/voices?voice_mode=wingman`;
 const MAX_ERROR_BODY_LENGTH = 2_048;
+/** The most of an answer from OpenAI's API that is read: an SDP answer has a few KB. */
+const MAX_SESSION_ANSWER_BYTES = 256 * 1024;
 const SIDEBAND_CONNECT_ATTEMPTS = 5;
 const SIDEBAND_CONNECT_TIMEOUT_MS = 15_000;
 const SIDEBAND_USAGE_TIMEOUT_MS = 1_000;
@@ -46,8 +69,8 @@ const LIVE_PROVIDER = "openai-codex";
 const STENCIL_LIVE_PATH = "/v1/live/sessions";
 /** Cloud signals OpenAI before it answers `session.start`, so its answer takes longer than a bare socket. */
 const STENCIL_START_TIMEOUT_MS = 30_000;
-/** Cloud relays OpenAI's `session.closed`: one hop more than Codex's sideband. */
-const STENCIL_USAGE_TIMEOUT_MS = 2_000;
+/** OpenAI's public sessions end with a snapshot, which Cloud relays: longer than Codex's sideband takes. */
+const PUBLIC_USAGE_TIMEOUT_MS = 2_000;
 /** How Bun's WebSocket reports an upgrade answered with another status. */
 export const UPGRADE_STATUS_PATTERN = /Expected 101 status code: (\d{3})/;
 const LIVE_ORIGINATOR = "Codex Desktop";
@@ -59,15 +82,20 @@ const MAX_ENDPOINT_REDIRECTS = 5;
 type Lifecycle = "idle" | "connecting" | "connected" | "closing" | "closed";
 
 /** The service that runs live calls when `live.endpoint` is unset (`live.provider` resolved). */
-export type LiveProvider = "codex" | "stencil";
+export type LiveProvider = "codex" | "stencil" | "openai";
 
 /** The session model provider each live provider bills through, for offline mode. */
-const LIVE_MODEL_PROVIDERS: Record<LiveProvider, string> = { codex: LIVE_PROVIDER, stencil: STENCIL_PROVIDER };
+const LIVE_MODEL_PROVIDERS: Record<LiveProvider, string> = {
+	codex: LIVE_PROVIDER,
+	stencil: STENCIL_PROVIDER,
+	openai: OPENAI_PROVIDER,
+};
 
-/** The live provider of a session model provider (`openai-codex` → Codex, `stencil` → Stencil Cloud). */
+/** The live provider of a session model provider (`openai-codex` → Codex, `stencil` → Stencil Cloud, `openai` → OpenAI's API). */
 export function liveProviderOf(modelProvider: string | undefined): LiveProvider | undefined {
 	if (modelProvider === LIVE_MODEL_PROVIDERS.codex) return "codex";
 	if (modelProvider === LIVE_MODEL_PROVIDERS.stencil) return "stencil";
+	if (modelProvider === LIVE_MODEL_PROVIDERS.openai) return "openai";
 	return undefined;
 }
 
@@ -78,7 +106,7 @@ export function hasCodexLogin(authStorage: AuthStorage): boolean {
 
 /**
  * The live provider `choice` names: `auto` is Codex with an OpenAI Codex login, else Stencil Cloud with a
- * Stencil credential; with neither it fails, naming both.
+ * Stencil credential; with neither it fails, naming both. It never picks OpenAI's API, which bills a key.
  */
 export async function resolveLiveProvider(choice: LiveProviderChoice, authStorage: AuthStorage): Promise<LiveProvider> {
 	if (choice !== "auto") return choice;
@@ -197,14 +225,18 @@ export interface LiveTransportOptions {
 	endpoint?: LiveEndpoint;
 	/**
 	 * Service of a call without {@link endpoint}: Codex (the default) on the session's ChatGPT (Codex) login,
-	 * or Stencil Cloud on the Stencil credential, billed to the omp pass.
+	 * Stencil Cloud on the Stencil credential, billed to the omp pass, or OpenAI's API on the key that
+	 * {@link registry} finds.
 	 */
 	provider?: LiveProvider;
+	/** Finds the key and base URL of a call on OpenAI's API; other calls do not read it. */
+	registry?: OpenAILiveRegistry;
 	sessionId: string;
 	instructions: string;
 	/**
 	 * Voice id or display name; unset uses the account's selected voice. Codex checks the account's
-	 * voice list and additional realtime voices. Stencil Cloud and custom endpoints get it as is.
+	 * voice list and additional realtime voices. Stencil Cloud and custom endpoints get it as is; OpenAI's
+	 * API gets none.
 	 */
 	voice?: string;
 	/** Earlier conversation the session starts with. */
@@ -271,6 +303,17 @@ export function liveEndpointSidebandUrl(baseUrl: string, callId: string): string
 	url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
 	url.searchParams.set("call_id", callId);
 	return url.toString();
+}
+
+/** The session URL on the `openai` provider's base: `{base}/live/sessions`. */
+export function openAILiveSessionsUrl(baseUrl: string): string {
+	return liveEndpointUrl(baseUrl, "live/sessions").toString();
+}
+
+/** The sideband URL of a session on OpenAI's API: `{base as ws(s)}/live/sessions/{id}/attach`. */
+export function openAILiveAttachUrl(baseUrl: string, sessionId: string): string {
+	const path = `live/sessions/${encodeURIComponent(sessionId)}/attach`;
+	return webSocketUrl(liveEndpointUrl(baseUrl, path).toString()).toString();
 }
 
 /** Extracts the call ID a custom endpoint names as the last path segment of its Location header. */
@@ -349,8 +392,8 @@ function abortReason(signal: AbortSignal | undefined): Error {
 }
 
 /**
- * WebRTC transport for a live session on Codex or a custom endpoint (Frameless Bidi), or on Stencil Cloud
- * (OpenAI's public dialect, adapted), with a native or caller-owned media peer.
+ * WebRTC transport for a live session on Codex or a custom endpoint (Frameless Bidi), or on Stencil Cloud or
+ * OpenAI's API (OpenAI's public dialect, adapted), with a native or caller-owned media peer.
  */
 export class LiveTransport implements LiveCall {
 	readonly #options: LiveTransportOptions;
@@ -358,8 +401,12 @@ export class LiveTransport implements LiveCall {
 	readonly #label: string;
 	/** What the label's errors call the control socket. */
 	readonly #channel: string;
-	/** Stencil Cloud's public-dialect events and messages; unset on Codex and a custom endpoint. */
+	/** The public dialect's events and messages, on Stencil Cloud and OpenAI's API; unset on Codex and a custom endpoint. */
 	readonly #adapter: PublicLiveAdapter | undefined;
+	/** {@link #adapter} of a call on OpenAI's API. */
+	readonly #openai: OpenAILiveAdapter | undefined;
+	/** The key of a call on OpenAI's API, once resolved, to keep it out of errors and logs. */
+	#apiKey: string | undefined;
 	#peer: LiveWebRtcPeer | undefined;
 	#sdpAnswer: string | undefined;
 	readonly #realtimeSessionId = crypto.randomUUID();
@@ -378,16 +425,22 @@ export class LiveTransport implements LiveCall {
 	#unexpectedFailureReported = false;
 	/** Server events received while connecting, flushed once the transport is connected. */
 	#pendingEvents: LiveServerEvent[] = [];
-	/** Ends the open turns on Stencil Cloud once both transcripts go quiet. */
+	/** Ends the public dialect's open turns once both transcripts go quiet. */
 	#turnQuiet: Timer | undefined;
+	/** Hands over the oldest delegation that waits for its words on OpenAI's API. */
+	#handOver: Timer | undefined;
 	readonly #abortListener: () => void;
 
 	constructor(options: LiveTransportOptions) {
 		this.#options = options;
-		const stencil = !options.endpoint && options.provider === "stencil";
-		this.#label = options.endpoint ? "Live endpoint" : stencil ? STENCIL_LIVE_LABEL : "Codex live";
-		this.#channel = stencil ? "connection" : "sideband";
-		this.#adapter = stencil ? new PublicLiveAdapter() : undefined;
+		const provider = options.endpoint ? undefined : (options.provider ?? "codex");
+		this.#label =
+			provider === undefined
+				? "Live endpoint"
+				: { codex: "Codex live", stencil: STENCIL_LIVE_LABEL, openai: OPENAI_LIVE_LABEL }[provider];
+		this.#channel = provider === "stencil" ? "connection" : "sideband";
+		this.#openai = provider === "openai" ? new OpenAILiveAdapter(text => this.#redact(text)) : undefined;
+		this.#adapter = provider === "stencil" ? new PublicLiveAdapter() : this.#openai;
 		this.#abortListener = () => {
 			this.#finishUsageWait?.();
 			void this.close();
@@ -418,15 +471,20 @@ export class LiveTransport implements LiveCall {
 			return Promise.reject(new Error("Live transport is closed"));
 		if (this.#options.signal?.aborted) return Promise.reject(abortReason(this.#options.signal));
 		this.#state = "connecting";
-		const operation = this.#connect().catch(async error => {
+		const operation = this.#connect().catch(async (error: unknown) => {
 			await this.close();
-			throw error;
+			const { message } = toError(error);
+			const redacted = this.#redact(message);
+			throw redacted === message ? error : new Error(redacted);
 		});
 		this.#connectPromise = operation;
 		return operation;
 	}
 
 	async #connect(): Promise<void> {
+		// Before the peer opens the microphone: a call without a key ends here.
+		const route = this.#openai ? await this.#resolveOpenAI() : undefined;
+		if (this.#state !== "connecting") throw abortReason(this.#options.signal);
 		let offer = this.#options.sdpOffer;
 		let peer: LiveWebRtcPeer | undefined;
 		if (offer === undefined) {
@@ -436,7 +494,9 @@ export class LiveTransport implements LiveCall {
 		}
 		if (this.#state !== "connecting") throw abortReason(this.#options.signal);
 		// Stencil Cloud's socket signals the call and then carries its events; the others signal over HTTP.
-		const signaling = this.#adapter ? undefined : await this.#signal(offer);
+		let signaling: LiveSignalingResult | undefined;
+		if (route) signaling = await this.#signalOpenAI(offer, route);
+		else if (!this.#adapter) signaling = await this.#signal(offer);
 		const answer = signaling ? signaling.answer : await this.#startStencil(offer);
 		if (peer) {
 			await peer.acceptAnswer(answer);
@@ -668,6 +728,72 @@ export class LiveTransport implements LiveCall {
 		}
 	}
 
+	async #resolveOpenAI(): Promise<OpenAILiveRoute> {
+		const { registry, sessionId, signal } = this.#options;
+		if (!registry) throw new Error("A call on OpenAI's API needs the model registry that holds its key");
+		const route = await untilAborted(signal, resolveOpenAILiveRoute(registry, sessionId));
+		this.#apiKey = route.apiKey;
+		return route;
+	}
+
+	#redact(text: string): string {
+		return this.#apiKey === undefined ? text : redactApiKey(text, this.#apiKey);
+	}
+
+	/**
+	 * Creates a session on OpenAI's API: its settings and the SDP offer in one request, answered with the
+	 * session id and the SDP answer. No redirect is followed, so the key never leaves the provider's origin.
+	 */
+	async #signalOpenAI(offer: string, { baseUrl, apiKey }: OpenAILiveRoute): Promise<LiveSignalingResult> {
+		const { instructions, initialItems, signal } = this.#options;
+		const url = new URL(openAILiveSessionsUrl(baseUrl));
+		const credentials = { Authorization: `Bearer ${apiKey}` };
+		const response = await fetch(url, {
+			method: "POST",
+			headers: { ...credentials, Accept: "application/json", "Content-Type": "application/json" },
+			body: JSON.stringify({
+				session: {
+					model: OPENAI_LIVE_MODEL,
+					instructions,
+					delegation: { type: "client" },
+					...(initialItems?.length ? { input: initialItems } : {}),
+				},
+				transport: { type: "webrtc", sdp: offer },
+			}),
+			redirect: "manual",
+			proxy: getProxyForUrl(OPENAI_PROVIDER, url),
+			signal,
+		});
+		const received = await readBoundedBody(response, MAX_SESSION_ANSWER_BYTES, { signal });
+		const body = new TextDecoder().decode(received?.bytes);
+		if (!response.ok) {
+			const location = response.headers.get("location");
+			const reply = location ? `redirected to ${location}; no redirect is followed` : body;
+			// Without the key before it is cut, or the cut could leave a part of one.
+			const detail = boundedErrorBody(this.#redact(reply), response.statusText);
+			throw new LiveSignalingError(response.status, `${this.#label} session failed (${response.status}): ${detail}`);
+		}
+		if (received?.truncated) {
+			const reason = `${this.#label} session answer is over ${MAX_SESSION_ANSWER_BYTES} bytes`;
+			throw new LiveSignalingError(response.status, reason);
+		}
+		const { session, transport } = parseRecord(body) ?? {};
+		const id = isRecord(session) ? session.id : undefined;
+		// Of all ids only `.` and `..` survive the percent-encoding as another path.
+		if (typeof id !== "string" || !id || id === "." || id === "..") {
+			throw new LiveSignalingError(response.status, `${this.#label} returned no valid session id`);
+		}
+		const answer = isRecord(transport) && typeof transport.sdp === "string" ? transport.sdp : "";
+		if (!answer.trim()) throw new LiveSignalingError(response.status, `${this.#label} returned no SDP answer`);
+		logger.debug("Live signaling succeeded", { callId: this.#redact(id), server: url.origin });
+		const sideband = {
+			url: openAILiveAttachUrl(baseUrl, id),
+			headers: credentials,
+			proxyScope: OPENAI_PROVIDER,
+		};
+		return { answer, sideband };
+	}
+
 	async #connectSideband(sideband: LiveSideband): Promise<void> {
 		let failure = new Error(`${this.#label} ${this.#channel} connection failed`);
 		for (let attempt = 0; attempt < SIDEBAND_CONNECT_ATTEMPTS; attempt++) {
@@ -678,7 +804,7 @@ export class LiveTransport implements LiveCall {
 			} catch (cause) {
 				failure = toError(cause);
 				if (this.#options.signal?.aborted) throw abortReason(this.#options.signal);
-				if (attempt + 1 < SIDEBAND_CONNECT_ATTEMPTS) await Bun.sleep(200 * 2 ** attempt);
+				if (attempt + 1 < SIDEBAND_CONNECT_ATTEMPTS) await sleepLong(200 * 2 ** attempt, this.#options.signal);
 			}
 		}
 		throw failure;
@@ -723,7 +849,8 @@ export class LiveTransport implements LiveCall {
 			resolve(answer);
 		};
 		socket.onopen = () => {
-			if (settled) {
+			// A socket that opens while the call closes has nobody left to close it.
+			if (settled || this.#state !== "connecting") {
 				socket.close(1000, "stale");
 				return;
 			}
@@ -805,19 +932,24 @@ export class LiveTransport implements LiveCall {
 	#handleSidebandEvent(payload: string): void {
 		if (this.#state === "closed") return;
 		if (this.#adapter) {
-			for (const event of this.#adapter.receive(payload)) {
-				if (event.type === "input_transcript.added" || event.type === "output_transcript.added") {
-					this.#armTurnQuiet();
-				}
-				this.#dispatchEvent(event);
-			}
+			this.#receivePublic(this.#adapter, payload);
 			return;
 		}
 		const event = parseLiveServerEvent(payload);
 		if (event) this.#dispatchEvent(event);
 	}
 
-	/** (Re)starts the quiet timer that ends the open turns on Stencil Cloud. */
+	#receivePublic(adapter: PublicLiveAdapter, payload: string): void {
+		for (const event of adapter.receive(payload)) {
+			if (event.type === "input_transcript.added" || event.type === "output_transcript.added") {
+				this.#armTurnQuiet();
+			}
+			this.#dispatchEvent(event);
+		}
+		this.#armHandOver();
+	}
+
+	/** (Re)starts the quiet timer that ends the public dialect's open turns. */
 	#armTurnQuiet(): void {
 		clearTimeout(this.#turnQuiet);
 		this.#turnQuiet = setTimeout(() => {
@@ -828,10 +960,32 @@ export class LiveTransport implements LiveCall {
 		this.#turnQuiet.unref?.();
 	}
 
+	/** (Re)starts the timer of the oldest delegation that waits for its words on OpenAI's API. */
+	#armHandOver(): void {
+		clearTimeout(this.#handOver);
+		this.#handOver = undefined;
+		const openai = this.#openai;
+		const dueAt = openai?.dueAt;
+		if (!openai || dueAt === undefined || this.#state === "closed") return;
+		this.#handOver = setTimeout(
+			() => {
+				for (const event of openai.handOverDue()) this.#dispatchEvent(event);
+				this.#armHandOver();
+			},
+			Math.max(0, dueAt - performance.now()),
+		);
+		this.#handOver.unref?.();
+	}
+
 	#handleServerEvent(payload: string): void {
 		if (this.#state === "closed") return;
+		// OpenAI sends every event on both channels: until the sideband attaches, only the data channel has them.
+		if (this.#openai && this.#sideband?.readyState !== WebSocket.OPEN) {
+			this.#receivePublic(this.#openai, payload);
+			return;
+		}
 		const event = parseLiveServerEvent(payload);
-		// Stencil Cloud's socket relays every event: the data channel adds only a final report that beats it.
+		// The public dialect's socket relays every event: the data channel adds only a final report that beats it.
 		if (this.#adapter) {
 			if (event?.type === "session.closed") this.#dispatchEvent(event);
 			return;
@@ -854,7 +1008,8 @@ export class LiveTransport implements LiveCall {
 			return;
 		}
 		if (this.#state === "closing") {
-			if (event.type === "error") this.#finishUsageWait?.();
+			// On OpenAI's API an error refuses an answer that the close overtook; the final usage still comes.
+			if (event.type === "error" && !this.#openai) this.#finishUsageWait?.();
 			return;
 		}
 		if (this.#state === "connecting" && event.type !== "error") {
@@ -895,7 +1050,7 @@ export class LiveTransport implements LiveCall {
 		}
 		this.#unexpectedFailureReported = true;
 		try {
-			this.#options.callbacks.onEvent({ type: "error", message });
+			this.#options.callbacks.onEvent({ type: "error", message: this.#redact(message) });
 		} catch {}
 	}
 
@@ -908,7 +1063,8 @@ export class LiveTransport implements LiveCall {
 				throw new Error(`${this.#label} ${this.#channel} is not connected`);
 			}
 			// Stencil Cloud's dialect lacks some of omp's messages: those throw, failing the send.
-			sideband.send(JSON.stringify(this.#adapter ? toPublicLiveMessage(message) : message));
+			const wire = this.#openai?.encode(message) ?? (this.#adapter ? toPublicLiveMessage(message) : message);
+			sideband.send(JSON.stringify(wire));
 		});
 		this.#sendTail = operation.catch(() => {});
 		return operation;
@@ -937,7 +1093,7 @@ export class LiveTransport implements LiveCall {
 			this.#options.endpoint && !this.#usage
 				? SIDEBAND_UNADVERTISED_USAGE_TIMEOUT_MS
 				: this.#adapter
-					? STENCIL_USAGE_TIMEOUT_MS
+					? PUBLIC_USAGE_TIMEOUT_MS
 					: SIDEBAND_USAGE_TIMEOUT_MS,
 		);
 		try {
@@ -960,6 +1116,8 @@ export class LiveTransport implements LiveCall {
 		} finally {
 			clearTimeout(this.#turnQuiet);
 			this.#turnQuiet = undefined;
+			clearTimeout(this.#handOver);
+			this.#handOver = undefined;
 			this.#options.signal?.removeEventListener("abort", this.#abortListener);
 			this.#pendingEvents.length = 0;
 			this.#sideband = undefined;

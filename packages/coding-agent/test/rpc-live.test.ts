@@ -34,10 +34,14 @@ class FakeLiveSession implements RpcLiveSession {
 	}
 }
 
-function harness(levelsIntervalMs = 40) {
+function harness(
+	levelsIntervalMs = 40,
+	settings: Record<string, unknown> = { "live.voice": "sol" },
+	startRefusal?: () => string | undefined,
+) {
 	const frames: RpcLiveFrame[] = [];
 	const sessions: FakeLiveSession[] = [];
-	const agentSession = { settings: Settings.isolated({ "live.voice": "sol" }) } as unknown as AgentSession;
+	const agentSession = { settings: Settings.isolated(settings) } as unknown as AgentSession;
 	const bridge = new RpcLiveBridge(
 		agentSession,
 		frame => frames.push(frame),
@@ -47,6 +51,7 @@ function harness(levelsIntervalMs = 40) {
 			return fake;
 		},
 		levelsIntervalMs,
+		startRefusal,
 	);
 	return { bridge, frames, sessions };
 }
@@ -131,6 +136,64 @@ describe("RpcLiveBridge", () => {
 		expect(() => idle.bridge.setMuted()).toThrow("No live session is active");
 		await idle.bridge.stop();
 		expect(idle.frames).toEqual([]);
+	});
+
+	test("a start the host refuses opens no session, and the next one can", async () => {
+		let refusal: string | undefined = "End dictation before starting live voice";
+		const { bridge, sessions } = harness(40, undefined, () => refusal);
+		await expect(bridge.start()).rejects.toThrow("End dictation before starting live voice");
+		await expect(bridge.open()).rejects.toThrow("End dictation before starting live voice");
+		expect(sessions).toEqual([]);
+		expect(bridge.status()).toEqual({ state: "off" });
+		refusal = undefined;
+		const starting = bridge.start();
+		sessions[0]!.started.resolve();
+		await starting;
+		expect(sessions).toHaveLength(1);
+	});
+
+	test("status follows a call from its start to its end, with the service it runs on", async () => {
+		const { bridge, sessions } = harness();
+		expect(bridge.status()).toEqual({ state: "off" });
+		const opening = bridge.open();
+		expect(bridge.status()).toMatchObject({ state: "starting", voice: "sol", muted: false });
+		sessions[0]!.options.callbacks.onVoiceModel?.("openai/gpt-live-1.1");
+		sessions[0]!.started.resolve();
+		expect(await opening).toEqual({
+			state: "open",
+			provider: "stencil",
+			voice: "sol",
+			since: expect.any(Date),
+			muted: false,
+		});
+		bridge.setMuted(true);
+		expect(bridge.status()).toMatchObject({ state: "open", muted: true });
+		await bridge.stop();
+		expect(bridge.status()).toEqual({ state: "off" });
+	});
+
+	test("a stop ends an opening call as off, any other failure as its error", async () => {
+		const { bridge, sessions } = harness();
+		const stopped = bridge.open();
+		const stopping = bridge.stop();
+		sessions[0]!.started.reject(new Error("The operation was aborted."));
+		await stopping;
+		expect(await stopped).toEqual({ state: "off" });
+		const failed = bridge.open();
+		sessions[1]!.started.reject(new Error("no auth"));
+		await expect(failed).rejects.toThrow("no auth");
+	});
+
+	test("on OpenAI's API no voice is asked for or reported", async () => {
+		const { bridge, sessions } = harness(undefined, { "live.voice": "sol", "live.provider": "openai" });
+		const starting = bridge.start({ voice: "cove", sdpOffer: "v=0 offer" });
+		const live = sessions[0]!;
+		expect(live.options.voice).toBeUndefined();
+		live.sdpAnswer = "v=0 answer";
+		live.options.callbacks.onVoiceModel?.("gpt-live-1.1");
+		live.started.resolve();
+		expect(await starting).toEqual({ sdpAnswer: "v=0 answer" });
+		expect(bridge.status()).toMatchObject({ state: "open", provider: "openai", voice: undefined });
 	});
 
 	afterEach(() => {
@@ -250,5 +313,137 @@ describe("live commands over RPC", () => {
 			await stderr;
 			await removeWithRetries(dir);
 		}
+	}, 60_000);
+});
+
+/** Runs `fixtures/live-rpc-agent.ts` with `env` for `drive`, which sends frames and reads what comes back. */
+async function withLiveAgent(
+	env: Record<string, string>,
+	drive: (agent: {
+		seen: Record<string, unknown>[];
+		send(fields: object): Promise<string>;
+		/** The first frame, already seen or still to come, that `matches`. */
+		frame(matches: (frame: Record<string, unknown>) => boolean, from?: number): Promise<Record<string, unknown>>;
+	}) => Promise<void>,
+): Promise<void> {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-live-typed-"));
+	const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures", "live-rpc-agent.ts")], {
+		cwd: dir,
+		env: { ...process.env, PI_CODING_AGENT_DIR: dir, PI_NO_TITLE: "1", ...env },
+		stdin: "pipe",
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const stderr = new Response(child.stderr).text();
+	const lines = readLines(child.stdout, AbortSignal.timeout(50_000));
+	const decoder = new TextDecoder();
+	const seen: Record<string, unknown>[] = [];
+	let id = 0;
+	const frame = async (matches: (frame: Record<string, unknown>) => boolean, from = 0) => {
+		for (let index = from; ; index++) {
+			if (index >= seen.length) {
+				const line = await lines.next();
+				if (line.done) throw new Error(`RPC agent ended: ${await stderr}`);
+				seen.push(JSON.parse(decoder.decode(line.value)));
+			}
+			if (matches(seen[index]!)) return seen[index]!;
+		}
+	};
+	const send = async (fields: object): Promise<string> => {
+		const requestId = String(++id);
+		child.stdin.write(`${JSON.stringify({ ...fields, id: requestId })}\n`);
+		await child.stdin.flush();
+		return requestId;
+	};
+	try {
+		await frame(({ type }) => type === "ready");
+		await drive({ seen, send, frame });
+	} finally {
+		child.kill();
+		await child.exited;
+		await stderr;
+		await removeWithRetries(dir);
+	}
+}
+
+const SINCE = String.raw`since \d{4}-\d\d-\d\dT\S+Z`;
+
+describe("/live typed into an RPC session", () => {
+	/** Each line typed into a running turn, and its one-line answer. */
+	const dialogue: [string, RegExp][] = [
+		["/live status", /^No live call is open\.$/],
+		["/live on", /^Live call open: codex\.$/],
+		["/live on", new RegExp(`^A live call is already open \\(${SINCE}\\)\\.$`)],
+		["/live", new RegExp(`^Live call open ${SINCE}: codex, microphone on\\.$`)],
+		["/live off", /^Live call ended\.$/],
+		["/live off", /^No live call is open\.$/],
+		["/live louder", /^Usage: \/live \[on\|off\|status\]$/],
+	];
+	const refusedDuringDictation = "Live call did not start: End dictation before starting live voice";
+
+	test("as a prompt, runs at once during a turn and answers in one line", async () => {
+		await withLiveAgent({ OMP_LIVE_TURN_MS: "45000" }, async ({ seen, send, frame }) => {
+			await send({ type: "prompt", message: "work for a while" });
+			await frame(({ type }) => type === "agent_start");
+			const typed = async (message: string): Promise<string> => {
+				const from = seen.length;
+				const id = await send({ type: "prompt", message, streamingBehavior: "steer" });
+				expect(await frame(reply => reply.type === "response" && reply.id === id, from)).toMatchObject({
+					success: true,
+					data: { agentInvoked: false },
+				});
+				return String((await frame(({ type }) => type === "command_output", from)).text);
+			};
+			for (const [line, answer] of dialogue) expect(await typed(line)).toMatch(answer);
+			expect(seen).toContainEqual({ type: "live_phase", phase: "listening" });
+			expect(seen).toContainEqual({ type: "live_end" });
+			await send({ type: "dictation_start", captureId: "c1" });
+			expect(await typed("/live on")).toBe(refusedDuringDictation);
+			expect(seen.some(({ type }) => type === "agent_end")).toBe(false);
+		});
+	}, 60_000);
+
+	test("relayed by an extension's sendUserInput, answers the extension the same", async () => {
+		await withLiveAgent({ OMP_LIVE_TURN_MS: "45000" }, async ({ seen, send, frame }) => {
+			await send({ type: "prompt", message: "work for a while" });
+			await frame(({ type }) => type === "agent_start");
+			const relayed = async (line: string): Promise<{ handled: string; output: string }> => {
+				const from = seen.length;
+				await send({ type: "prompt", message: `/bridge ${line}`, streamingBehavior: "steer" });
+				const { message } = await frame(({ method }) => method === "notify", from);
+				return JSON.parse(String(message));
+			};
+			for (const [line, answer] of dialogue) {
+				expect(await relayed(line)).toEqual({ handled: "command", output: expect.stringMatching(answer) });
+			}
+			await send({ type: "dictation_start", captureId: "c1" });
+			expect(await relayed("/live on")).toEqual({ handled: "command", output: refusedDuringDictation });
+			expect(seen.some(({ type }) => type === "agent_end")).toBe(false);
+		});
+	}, 60_000);
+
+	test("a call that still connects leaves the input queue free; /live off and abort end it", async () => {
+		await withLiveAgent({ OMP_LIVE_CONNECT_UNTIL_STOP: "1" }, async ({ seen, send, frame }) => {
+			const stopped = "Live call did not start: The live call was stopped while it connected";
+			const says = (text: string | RegExp, from: number) =>
+				frame(({ type, text: said }) => {
+					if (type !== "command_output") return false;
+					return typeof text === "string" ? said === text : text.test(String(said));
+				}, from);
+			await send({ type: "prompt", message: "/live on" });
+			await send({ type: "prompt", message: "/live status" });
+			await says(new RegExp(`^Live call starting ${SINCE}: codex, microphone on\\.$`), 0);
+			await send({ type: "prompt", message: "/live off" });
+			await says("Live call ended.", 0);
+			await says(stopped, 0);
+
+			const from = seen.length;
+			await send({ type: "prompt", message: "/live on" });
+			await frame(({ type }) => type === "live_phase", from);
+			await send({ type: "abort" });
+			await says(stopped, from);
+			await send({ type: "prompt", message: "/live status" });
+			await says("No live call is open.", from);
+		});
 	}, 60_000);
 });

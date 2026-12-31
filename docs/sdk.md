@@ -23,6 +23,7 @@ The package root, `@oh-my-pi/pi-coding-agent`, is the complete embedding surface
 Import these core embedding APIs from the package root:
 
 - `createAgentSession`
+- `initializeExtensions` (a direct SDK session needs it for `session_start` and `resources_discover`, see [Extension lifecycle events](#extension-lifecycle-events-session_start--resources_discover))
 - `SessionManager`
 - `Settings`
 - `AuthStorage`
@@ -32,7 +33,7 @@ Import these core embedding APIs from the package root:
 - Discovery helpers (`discoverExtensions`, `discoverSkills`, `discoverContextFiles`, `discoverPromptTemplates`, `discoverSlashCommands`, `discoverCustomTSCommands`, `discoverMCPServers`)
 - Tool factory surface (`createTools`, `BUILTIN_TOOLS`, tool classes)
 
-The narrower `@oh-my-pi/pi-coding-agent/sdk` subpath exports `createAgentSession`, its option/result types, `Settings`, `AgentRegistry`, discovery and system-prompt helpers, workspace-tree helpers, selected extension/MCP/tool types, and selected tool classes/factories. It does **not** export `SessionManager`, `AuthStorage`, or `ModelRegistry`; import those three from the package root as the examples below do.
+The narrower `@oh-my-pi/pi-coding-agent/sdk` subpath exports `createAgentSession`, its option/result types, `initializeExtensions`, `Settings`, `AgentRegistry`, discovery and system-prompt helpers, workspace-tree helpers, selected extension/MCP/tool types, and selected tool classes/factories. It does **not** export `SessionManager`, `AuthStorage`, or `ModelRegistry`; import those three from the package root as the examples below do.
 
 The injected `api.pi` in extensions, hooks, custom commands, and custom tools resolves the host SDK on first access. Registering callbacks or loading bundled commands does not eagerly load the full SDK and interactive composer.
 
@@ -275,7 +276,7 @@ Related APIs:
 - `sendUserMessage(content, { deliverAs?, attribution? })`
 - `steer(text, images?, { attribution? })`
 - `followUp(text, images?, { synthetic?, attribution? })`
-- `sendCustomMessage({ customType, content, ... }, { deliverAs?, triggerTurn? })`
+- `sendCustomMessage({ customType, content, tag?, ... }, { deliverAs?, triggerTurn? })`
 - `abort()`
 
 `deliverAs: "aside"` (both APIs) delivers at the next agent step boundary without interrupting the current tool batch, instead of steering (which skips remaining tools) or waiting for the run to finish. The one exception is a running interruptible `wait` or `vibe_wait`, which an aside ends so the message is not delayed behind it. When the session is idle both start a turn instead (in plan mode the custom message is folded into context without a turn).
@@ -357,6 +358,27 @@ const { session } = await createAgentSession({
 - `extensionRoots`: a live owner-root provider for child discovery and revival.
   Its explicit roots, discovery mode, and configured roots take precedence over
   the child's local extension-loading inputs.
+
+### Extension lifecycle events (`session_start` / `resources_discover`)
+
+`createAgentSession()` loads extensions but sends them neither `session_start` nor `resources_discover`: every built-in mode (print, RPC, ACP, interactive, task) sends them itself after construction. A direct SDK embedder that prompts right after `createAgentSession()` never sends them, so their handlers do not run and the skill folders extensions contribute never reach the session.
+
+Call `initializeExtensions(session, options)` once, after `createAgentSession()` and before the first `session.prompt()`:
+
+```ts
+import { createAgentSession, initializeExtensions } from "@oh-my-pi/pi-coding-agent";
+
+const { session } = await createAgentSession();
+
+await initializeExtensions(session, {
+	reportSendError: (action, error) => console.error(action, error),
+	reportRuntimeError: error => console.error(error),
+});
+
+await session.prompt("Summarize this repository in 3 bullets.");
+```
+
+It wires the extension runner's actions, sends `session_start`, then `resources_discover` (reason `"startup"`), and adds the skills of the returned `skillPaths` to the session. It waits for the turns these handlers start, unless `drainSends` is `false`. Without an extension runner it does nothing. A second call would send `session_start` again.
 
 ### Runtime tool set changes
 

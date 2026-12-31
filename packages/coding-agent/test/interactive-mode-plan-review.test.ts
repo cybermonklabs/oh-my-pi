@@ -26,7 +26,7 @@ import type { HookSelectorSlider } from "@oh-my-pi/pi-coding-agent/modes/view-mo
 import type { PlanReviewAnnotationState } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/plan-review-overlay";
 import { planSaveFileName } from "@oh-my-pi/pi-coding-agent/plan-mode/plan-autosave";
 import { cfgPlanAutosave, cfgPlanAutosaveDir } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -509,7 +509,7 @@ describe("InteractiveMode plan review rendering", () => {
 			expect(warnings.some(message => message.includes("host terminal"))).toBe(true);
 			pressKey(mode.shell, "enter");
 			await settled;
-			expect(prompt).toHaveBeenCalledWith(expect.stringContaining(plan), { synthetic: true });
+			expect(prompt).toHaveBeenCalledWith(expect.stringContaining(plan), { synthetic: true, throwOnDrop: true });
 		});
 
 		it("replaces a review after an edit and rejects approvals of the earlier text", async () => {
@@ -1254,7 +1254,7 @@ describe("InteractiveMode plan review rendering", () => {
 		expect(await Bun.file(oldArtifactPath).text()).toBe("pre-approval handoff");
 		// The executor receives the final approved text, including in-overlay edits.
 		const call = prompt.mock.calls.find(isPlanApprovedCall);
-		expect(call?.[1]).toEqual({ synthetic: true });
+		expect(call?.[1]).toEqual({ synthetic: true, throwOnDrop: true });
 		expect(call?.[0]).toContain("final approved body");
 		expect(call?.[0]).not.toContain("original body");
 	});
@@ -1371,7 +1371,7 @@ describe("InteractiveMode plan review rendering", () => {
 
 			expect(clear).toHaveBeenCalledTimes(clears);
 			expect(await Bun.file(localPath(PLAN)).text()).toBe("# Plan\n\nKeep context.");
-			expect(prompt).toHaveBeenCalledWith(expect.any(String), { synthetic: true });
+			expect(prompt).toHaveBeenCalledWith(expect.any(String), { synthetic: true, throwOnDrop: true });
 			expect(markAbort).toHaveBeenCalledTimes(1);
 			expect(session.isPlanInternalAbortPending).toBe(false);
 		},
@@ -1576,6 +1576,25 @@ describe("InteractiveMode plan review rendering", () => {
 			expect(session.isPlanInternalAbortPending).toBe(false);
 		},
 	);
+
+	it("says that the plan does not run when the session refuses its execution prompt", async () => {
+		await enterPlanMode({ default: SONNET, plan: OPUS });
+		contextUsage(undefined);
+		pick("keep");
+		vi.spyOn(session, "prompt").mockImplementation(async (_text: string, options?: { throwOnDrop?: boolean }) => {
+			if (options?.throwOnDrop) throw new PromptDroppedError();
+			return true;
+		});
+		const warning = vi.spyOn(mode, "showWarning");
+		const error = vi.spyOn(mode, "showError");
+
+		await approve();
+
+		expect(warning.mock.calls.map(([message]) => message)).toContain(
+			"Plan approved, but its execution prompt was not sent. Submit a turn to continue.",
+		);
+		expect(error).not.toHaveBeenCalled();
+	});
 
 	it("executes on the pre-plan model when approve-and-compact finds nothing to compact", async () => {
 		await enterPlanMode({ default: SONNET, plan: OPUS });

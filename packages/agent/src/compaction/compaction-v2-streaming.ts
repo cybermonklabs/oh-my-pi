@@ -9,6 +9,7 @@
 
 import type { Api, CodexCompactionContext, FetchImpl, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { assertModelCallAllowed } from "@oh-my-pi/pi-ai/model-call-guard";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
 import {
 	applyCodexResponsesLiteShape,
@@ -26,6 +27,7 @@ import {
 	parseAzureDeploymentNameMap,
 	resolveOpenAIRequestSetup,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
 import { openOpenAIResponsesCompactionEventStream } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { ResponsesWebSocketTransportError } from "@oh-my-pi/pi-ai/providers/responses-websocket-connection";
 import {
@@ -35,6 +37,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/openai-wire-prefix";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
+import { resolveOpenAIVendorBaseUrl, vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
 import { applyCodexRequestHeaders, CODEX_BASE_URL, OPENAI_HEADER_VALUES } from "@oh-my-pi/pi-catalog/wire/codex";
@@ -123,7 +126,7 @@ export function getCompactionV2Endpoint(model: Model): string | undefined {
 	if (api === "openai-codex-responses" || model.provider === "openai-codex") {
 		return resolveOpenAiCodexResponsesEndpoint(model.baseUrl);
 	}
-	return resolveOpenAiResponsesEndpoint(model.baseUrl, model.provider);
+	return resolveOpenAiResponsesEndpoint(resolveOpenAIVendorBaseUrl(model.provider, model.baseUrl));
 }
 
 /** Check whether a model can use streaming V2 compaction. */
@@ -194,9 +197,8 @@ function shouldUseOpenAIResponsesWebSocketTransport(model: Model): model is Mode
 	);
 }
 
-function resolveOpenAiResponsesEndpoint(baseUrl: string | undefined, provider?: string): string {
-	const envBase = provider === "openai" ? $env.OPENAI_BASE_URL?.trim() : undefined;
-	const rawBase = baseUrl && baseUrl.length > 0 ? baseUrl : envBase || "https://api.openai.com/v1";
+function resolveOpenAiResponsesEndpoint(baseUrl: string | undefined): string {
+	const rawBase = baseUrl && baseUrl.length > 0 ? baseUrl : "https://api.openai.com/v1";
 	const normalizedBase = rawBase.replace(/\/+$/, "");
 	if (normalizedBase.endsWith("/responses")) return normalizedBase;
 	return `${normalizedBase}/responses`;
@@ -338,6 +340,8 @@ export async function requestCompactionV2Streaming(
 	signal?: AbortSignal,
 	options?: {
 		fetch?: FetchImpl;
+		/** Awaited before each attempt, on either transport; see `SummaryOptions.beforeDispatch`. */
+		beforeDispatch?: () => void | Promise<void>;
 		timeoutMs?: number;
 		retryWait?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
 		providerSessionState?: Map<string, ProviderSessionState>;
@@ -347,8 +351,9 @@ export async function requestCompactionV2Streaming(
 		isolateCompactionTransport?: boolean;
 	},
 ): Promise<CompactionV2Response> {
+	model = withOpenAIVendorBaseUrl(model);
+	let fetchImpl: FetchImpl = vendorRequestFetch(options?.fetch, isRedirectedOpenAIModel(model), globalThis.fetch);
 	model = await withResolvedHeaders(model, signal);
-	let fetchImpl: FetchImpl = options?.fetch ?? globalThis.fetch;
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
 		({
 			model,
@@ -382,6 +387,7 @@ export async function requestCompactionV2Streaming(
 	let lastError: Error | undefined;
 
 	for (let attempt = 0; attempt <= V2_COMPACTION_MAX_RETRIES; attempt++) {
+		await options?.beforeDispatch?.();
 		const timeoutSignal = ptree.combineSignals(signal, options?.timeoutMs ?? V2_COMPACTION_TIMEOUT_MS);
 		try {
 			return await attemptCompactionV2Streaming(endpoint, apiKey, model, request, fetchImpl, timeoutSignal, {
@@ -435,6 +441,7 @@ async function attemptCompactionV2Streaming(
 		timeoutMs: number | undefined;
 	},
 ): Promise<CompactionV2Response> {
+	assertModelCallAllowed(model);
 	// Faithful to Codex: extend the frozen prefix node with the compaction trigger
 	// leaf. `store` remains false — compaction must never persist a server-side
 	// response object, and the frozen prefix root is never mutated in place.
@@ -590,7 +597,7 @@ function buildCompactionV2Transport(
 			!hasExplicitEndpointOverride &&
 			setup.baseUrl
 		) {
-			resolvedEndpoint = resolveOpenAiResponsesEndpoint(setup.baseUrl, model.provider);
+			resolvedEndpoint = resolveOpenAiResponsesEndpoint(setup.baseUrl);
 		}
 	}
 	if (api === "openai-codex-responses" || model.provider === "openai-codex") {
@@ -804,10 +811,14 @@ function formatCompactionV2Failure(event: Record<string, unknown>, type: string)
 	// Responses `error` events carry code/message at the top level.
 	const message = stringField(error ?? event, "message");
 	const code = error ? (stringField(error, "code") ?? stringField(error, "type")) : stringField(event, "code");
-	return `V2 compaction stream ${type}${code ? ` (${code})` : ""}${message ? `: ${message}` : ""}`;
+	// In the position every reader of a refusal takes a code from.
+	const refusal = code === "cyber_policy" ? " (code=cyber_policy)" : "";
+	return `V2 compaction stream ${type}${code ? ` (${code})` : ""}${message ? `: ${message}` : ""}${refusal}`;
 }
 
 function isRetryableCompactionError(error: Error): boolean {
+	if (AIError.isCyberPolicyRefusal(error)) return false;
+	if (AIError.isHeldModelCall(error)) return false;
 	// Post-send WebSocket failures must not silently replay over HTTP.
 	if (error instanceof ResponsesWebSocketTransportError || error.name === "CodexWebSocketTransportError") {
 		return false;

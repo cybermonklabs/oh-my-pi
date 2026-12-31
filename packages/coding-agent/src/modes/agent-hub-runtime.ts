@@ -1,4 +1,3 @@
-import * as fs from "node:fs";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { AgentHubRemote } from "./view-model/overlays/agent-hub";
 import { type AgentCostSnapshot, type AgentTreeSpend, aggregateCost } from "./view-model/overlays/agent-hub-projection";
@@ -12,8 +11,15 @@ import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent
 import { type AgentRef, AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { isSessionTreeRef, registerPersistedSubagents } from "../registry/persisted-agents";
 import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
+import { applyEntryPatchesInWindow, isEntryPatchRecord } from "../session/entry-patches";
 import type { UsageStatistics } from "../session/session-entries";
 import { normalizeAssistantMessage, parseSessionEntries } from "../session/session-loader";
+import {
+	defaultSessionStorage,
+	readSessionLinesFrom,
+	readSessionTextFrom,
+	type SessionStorage,
+} from "../session/session-storage";
 import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE, isIdleCompactionMarkerInfo } from "../session/compaction/labels";
 import { SHAKE_DELTA_TYPE } from "../session/compaction/types";
 import { createCompactionMarker } from "../session/transcript/idle-compaction-marker";
@@ -21,49 +27,74 @@ import { customMessageEntryMessage } from "../session/transcript/transcript-entr
 import { jobResultOf } from "../session/transcript/tool-execution";
 import type { AgentHubProps } from "../ui/overlays/pickers/agent-hub";
 
-/** Filesystem and parser used by local and host-backed transcript viewers. */
-export const agentTranscriptSource: AgentTranscriptSource = {
-	fs,
-	parseEntries: text => {
-		const entries: AgentTranscriptEntry[] = [];
-		for (const entry of parseSessionEntries(text)) {
-			if (entry.type === "message") {
-				if (entry.message.role === "assistant") normalizeAssistantMessage(entry.message);
-				entries.push(entry);
-			} else if (
-				entry.type === "compaction" ||
-				entry.type === "model_change" ||
-				(entry.type === "custom" && jobResultOf(entry))
-			) {
-				entries.push(entry);
-			} else if (
-				entry.type === "custom_message" &&
-				entry.display !== false &&
-				(entry.customType === "handoff" || entry.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE)
-			) {
-				const message = customMessageEntryMessage(entry);
-				if (message) {
-					const { id, parentId, timestamp } = entry;
-					entries.push({ type: "message", id, parentId, timestamp, message });
-				}
-			} else if (
-				entry.type === "custom" &&
-				entry.customType === SHAKE_DELTA_TYPE &&
-				isRecord(entry.data) &&
-				isIdleCompactionMarkerInfo(entry.data.marker)
-			) {
-				entries.push({
-					type: "message",
-					id: entry.id,
-					parentId: entry.parentId,
-					timestamp: entry.timestamp,
-					message: createCompactionMarker(entry.data.marker, entry.timestamp),
-				});
+/**
+ * Transcript reads and parser used by local and host-backed transcript viewers.
+ * Reads go through `storage()`, the session storage holding the transcripts:
+ * under `session.storage: sql` a transcript is a row with no file behind it.
+ */
+function transcriptSource(storage: () => SessionStorage): AgentTranscriptSource {
+	return {
+		stat: file => {
+			const current = storage();
+			// The viewer polls, and a stat that throws reads as no transcript yet: a key-indexed store that has not
+			// loaded `file` reads it by its key now, so the next poll's stat answers.
+			if (current.isLoaded?.(file) === false) void current.load?.({ paths: [file] }).catch(() => undefined);
+			return current.statSync(file);
+		},
+		// A read the viewer does not cap is a window of complete lines, so a long transcript is never read whole.
+		readFrom: async (file, offset, maxBytes) =>
+			(maxBytes === undefined
+				? await readSessionLinesFrom(storage(), file, offset)
+				: await readSessionTextFrom(storage(), file, offset, maxBytes)
+			).text,
+		parseEntries: parseTranscriptEntries,
+	};
+}
+
+function parseTranscriptEntries(text: string): AgentTranscriptEntry[] {
+	const parsed = parseSessionEntries(text);
+	applyEntryPatchesInWindow(parsed);
+	const entries: AgentTranscriptEntry[] = [];
+	for (const entry of parsed) {
+		if (entry.type === "message") {
+			if (entry.message.role === "assistant") normalizeAssistantMessage(entry.message);
+			entries.push(entry);
+		} else if (
+			entry.type === "compaction" ||
+			entry.type === "model_change" ||
+			(entry.type === "custom" && (isEntryPatchRecord(entry) || jobResultOf(entry)))
+		) {
+			entries.push(entry);
+		} else if (
+			entry.type === "custom_message" &&
+			entry.display !== false &&
+			(entry.customType === "handoff" || entry.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE)
+		) {
+			const message = customMessageEntryMessage(entry);
+			if (message) {
+				const { id, parentId, timestamp } = entry;
+				entries.push({ type: "message", id, parentId, timestamp, message });
 			}
+		} else if (
+			entry.type === "custom" &&
+			entry.customType === SHAKE_DELTA_TYPE &&
+			isRecord(entry.data) &&
+			isIdleCompactionMarkerInfo(entry.data.marker)
+		) {
+			entries.push({
+				type: "message",
+				id: entry.id,
+				parentId: entry.parentId,
+				timestamp: entry.timestamp,
+				message: createCompactionMarker(entry.data.marker, entry.timestamp),
+			});
 		}
-		return entries;
-	},
-};
+	}
+	return entries;
+}
+
+/** {@link transcriptSource} over the default session storage, for viewers without a session at hand. */
+export const agentTranscriptSource: AgentTranscriptSource = transcriptSource(defaultSessionStorage);
 
 /** Host services the Agent Hub reads (registry, lifecycle, IRC, activity), plus the transcript source its viewer reads. */
 export function createAgentHubRuntime(
@@ -77,12 +108,15 @@ export function createAgentHubRuntime(
 		sessionFile?: string | null;
 		/** Id of the session whose tree the hub lists; refs whose record names it are in scope. */
 		sessionId?: string | null;
+		/** Storage the session's subagent tree lives in (its session manager's); default: the default session storage. */
+		storage?: SessionStorage;
 	} = {},
 ): Pick<
 	AgentHubProps<AgentRef>,
 	"registry" | "inSession" | "lifecycle" | "irc" | "activity" | "manageActivityLive" | "loadPersisted" | "getRoleInfo"
 > & { transcript: AgentTranscriptSource } {
 	const registry = options.registry ?? AgentRegistry.global();
+	const { storage } = options;
 	const rootSessionFile = options.sessionFile?.endsWith(".jsonl") ? options.sessionFile : undefined;
 	const rootSessionId = options.sessionId ?? undefined;
 	// Keyed by id and source transcript, not ref identity: reviving a killed copy
@@ -104,12 +138,13 @@ export function createAgentHubRuntime(
 				: undefined,
 		lifecycle: () => options.lifecycle ?? AgentLifecycleManager.global(),
 		irc: options.irc ?? IrcBus.global(),
-		activity: options.activity ?? new AgentActivityIndex({ remote: options.remote }),
+		activity: options.activity ?? new AgentActivityIndex({ remote: options.remote, storage }),
 		manageActivityLive: !options.activity,
-		transcript: agentTranscriptSource,
+		transcript: storage ? transcriptSource(() => storage) : agentTranscriptSource,
 		loadPersisted: shouldContinue =>
 			registerPersistedSubagents(registry, options.sessionFile, {
 				shouldContinue,
+				storage,
 				onCopiedRef: ref => copied.add(copyKey(ref)),
 			}),
 		getRoleInfo: options.settings ? role => getRoleInfo(role, options.settings!) : undefined,

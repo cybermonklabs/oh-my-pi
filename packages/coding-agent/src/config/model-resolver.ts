@@ -657,7 +657,7 @@ export interface ModelMatchPreferences {
 
 export type ModelLookupRegistry = Pick<ModelRegistry, "getAvailable">;
 type CliModelRegistry = Pick<ModelRegistry, "getAll" | "getAvailable"> &
-	Partial<Pick<ModelRegistry, "hasProvider" | "getProviderModels">>;
+	Partial<Pick<ModelRegistry, "hasProvider" | "getProviderModels" | "hasConfiguredAuth">>;
 
 /** `provider/id` → last position in the snapshot, used only to break a preference tie. */
 function getModelOrderIndex(availableModels: readonly Model<Api>[]): Map<string, number> {
@@ -852,6 +852,27 @@ function isProviderLockedCrossMatch(pattern: string, matchedModel: Model<Api>): 
 	// not evaporate on either variance (catalog provider keys are lowercase;
 	// model ids may not be).
 	return getBundledModelSlice(provider).some(m => revisionSpellingKey(m.id) === modelId);
+}
+
+/**
+ * Why `model` cannot stand for `selector`, or undefined when it can. An aggregator lists `openai/<id>` as its own
+ * flat id, so an id that a provider with credentials lacks would start on a copy no credential reaches, and the
+ * session's fallback would answer for a model that never ran. A copy of a provider with credentials is a match, and
+ * so is the id of a provider without a bundled catalog, which the user declared.
+ */
+export function describeUnusableForeignCopy(
+	selector: string,
+	model: Model<Api>,
+	registry: Partial<Pick<ModelRegistry, "hasConfiguredAuth">>,
+): string | undefined {
+	const slashIdx = selector.indexOf("/");
+	if (slashIdx <= 0) return undefined;
+	const named = selector.slice(0, slashIdx).trim();
+	if (model.provider.toLowerCase() === named.toLowerCase()) return undefined;
+	if (!getBundledModelSlice(model.provider.toLowerCase()).length) return undefined;
+	const hasAuth = (provider: string) => registry.hasConfiguredAuth?.({ ...model, provider });
+	if (hasAuth(model.provider) !== false || !(hasAuth(named) || hasAuth(named.toLowerCase()))) return undefined;
+	return `${named} does not list "${selector}", and ${model.provider}'s copy has no credentials`;
 }
 
 /**
@@ -1560,6 +1581,8 @@ export interface AgentModelSelection {
 	patterns: string[];
 	/** Role alias the patterns came from (`@task` -> `task`), when the source named one. */
 	role: string | undefined;
+	/** No request, override or agent definition named the model: the patterns are the parent session's. */
+	inherited?: true;
 }
 
 /**
@@ -1570,6 +1593,7 @@ export interface AgentModelSelection {
  */
 export function resolveAgentModelSelection(options: AgentModelPatternResolutionOptions): AgentModelSelection {
 	const { source, patterns } = resolveEffectiveAgentModelSelection(options);
+	if (source === undefined) return { patterns, role: undefined, inherited: true };
 	return { patterns, role: resolveExplicitModelRole(source, options.settings) };
 }
 
@@ -1996,6 +2020,12 @@ export function resolveRoutedModelSelector(
 	};
 }
 
+/** A saved session model selector, resolved: the model and the effort its suffix names. */
+export interface RestoredSessionModel {
+	model: Model<Api>;
+	thinkingLevel?: ConfiguredThinkingLevel;
+}
+
 /**
  * Resolve a saved session model selector (`provider/id`, optionally with an
  * upstream route and thinking suffix) to a registered chat-transport model
@@ -2005,18 +2035,20 @@ export function resolveRoutedModelSelector(
  *
  * Uses the side-effect-free `hasConfiguredAuth` probe: it refreshes no OAuth
  * tokens and runs no `!command` keys, which would stall a restore on the network.
+ * `keyless` lets a model without credentials through, for a session a fallback serves.
  */
 export function resolveSessionModelSelector(
 	modelRegistry: ModelRegistry,
 	selector: string,
-): { model: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel } | undefined {
+	options?: { keyless?: boolean },
+): RestoredSessionModel | undefined {
 	const resolved = resolveRoutedModelSelector(modelRegistry, selector);
 	if (!resolved) return undefined;
 	// A runner kind such as web/exa (`search`, api `web-search`) has no chat transport:
 	// mapOptionsForApi throws on its api at the session's next turn.
 	const kind = modelKind(resolved.model);
 	if (kind !== "chat" && kind !== "tiny") return undefined;
-	return modelRegistry.hasConfiguredAuth(resolved.model) ? resolved : undefined;
+	return options?.keyless || modelRegistry.hasConfiguredAuth(resolved.model) ? resolved : undefined;
 }
 
 /**
@@ -2066,6 +2098,9 @@ export function sessionModelDiscoveryProviders(
  * If neither the subagent nor the parent has working auth, returns the
  * primary resolution unchanged so the existing error path still surfaces
  * a meaningful failure downstream.
+ *
+ * `listOnly` (a subagent held to its named models) checks each entry's key though no parent is given: the first one
+ * that works wins, and where none does, the primary comes back with `unauthenticatedModels`, for the caller to refuse.
  */
 export async function resolveModelOverrideWithAuthFallback(
 	modelPatterns: string[],
@@ -2073,12 +2108,14 @@ export async function resolveModelOverrideWithAuthFallback(
 	modelRegistry: ModelLookupRegistry & Pick<ModelRegistry, "getApiKey">,
 	settings?: Settings,
 	sessionId?: string,
-	options?: { exactOnly?: boolean; allowedProvider?: string | null },
+	options?: { exactOnly?: boolean; allowedProvider?: string | null; listOnly?: boolean },
 ): Promise<{
 	model?: Model<Api>;
 	thinkingLevel?: ConfiguredThinkingLevel;
 	explicitThinkingLevel: boolean;
 	authFallbackUsed: boolean;
+	/** Every entry of the list, none of which has a working key (`listOnly`). */
+	unauthenticatedModels?: string[];
 	warning?: string;
 }> {
 	const disabledProviders = disabledProviderIds(settings);
@@ -2098,7 +2135,7 @@ export async function resolveModelOverrideWithAuthFallback(
 		const fallback = resolveModelOverride([parentActiveModelPattern], lookupRegistry, settings);
 		if (fallback.model) return { ...fallback, authFallbackUsed: true };
 	}
-	if (!primary.model || !parentActiveModelPattern) {
+	if (!primary.model || !(parentActiveModelPattern || options?.listOnly)) {
 		return { ...primary, authFallbackUsed: false };
 	}
 
@@ -2108,6 +2145,7 @@ export async function resolveModelOverrideWithAuthFallback(
 	}
 	// The ordered override list is the caller's own fallback chain: an
 	// authenticated later entry beats the parent's model.
+	const unauthenticatedModels = [formatModelStringWithRouting(primary.model)];
 	for (const pattern of resolveConfiguredModelPatterns(modelPatterns, settings)) {
 		const candidate = resolveModelOverride([pattern], lookupRegistry, settings);
 		if (!candidate.model || modelsAreEqual(candidate.model, primary.model)) continue;
@@ -2115,8 +2153,11 @@ export async function resolveModelOverrideWithAuthFallback(
 		if (candidateKey === kNoAuth || isAuthenticated(candidateKey)) {
 			return { ...candidate, authFallbackUsed: false };
 		}
+		const selector = formatModelStringWithRouting(candidate.model);
+		if (!unauthenticatedModels.includes(selector)) unauthenticatedModels.push(selector);
 	}
 
+	if (!parentActiveModelPattern) return { ...primary, authFallbackUsed: false, unauthenticatedModels };
 	const fallback = resolveModelOverride([parentActiveModelPattern], lookupRegistry, settings);
 	if (!fallback.model) {
 		return { ...primary, authFallbackUsed: false };
@@ -2846,7 +2887,12 @@ function resolveCliModelInScope(
 						settings,
 						matchPreferences: preferences,
 					});
-			if (resolved.model) {
+			const matchedPattern = configuredPatterns[resolved.matchedPatternIndex ?? 0];
+			const refusal =
+				resolved.model && matchedPattern
+					? describeUnusableForeignCopy(matchedPattern, resolved.model, modelRegistry)
+					: undefined;
+			if (resolved.model && !refusal) {
 				return {
 					model: resolved.model,
 					selector: formatModelStringWithRouting(resolved.model),
@@ -2866,7 +2912,7 @@ function resolveCliModelInScope(
 					selector: undefined,
 					thinkingLevel: undefined,
 					warning: resolved.warning,
-					error: `Model "${trimmedModel}" not found. Run "omp models" to see available models.`,
+					error: `Model "${trimmedModel}" not found${refusal ? `: ${refusal}` : ""}. Run "omp models" to see available models.`,
 				};
 			}
 		}

@@ -4,6 +4,7 @@
  * Spawns the agent in RPC mode and provides a typed API for all operations.
  */
 
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import { isPromise } from "node:util/types";
 import type { AgentEvent, AgentMessage, AgentToolResult, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
@@ -773,16 +774,18 @@ export class RpcClient {
 
 	/**
 	 * Queue a steering message to interrupt the agent mid-run.
+	 * Rejects when the session did not take the message.
 	 */
 	async steer(message: string, images?: ImageContent[]): Promise<void> {
-		await this.#send({ type: "steer", message, images });
+		this.#getData(await this.#send({ type: "steer", message, images }));
 	}
 
 	/**
 	 * Queue a follow-up message to be processed after the agent finishes.
+	 * Rejects when the session did not take the message.
 	 */
 	async followUp(message: string, images?: ImageContent[]): Promise<void> {
-		await this.#send({ type: "follow_up", message, images });
+		this.#getData(await this.#send({ type: "follow_up", message, images }));
 	}
 
 	/**
@@ -1463,10 +1466,7 @@ export class RpcClient {
 		const listener =
 			onOpenUrl || onManualCodeInput
 				? (req: RpcExtensionUIRequest) => {
-						if (req.method === "open_url") {
-							onOpenUrl?.(req.url, req.instructions, req.launchUrl);
-							return;
-						}
+						if (req.method === "open_url") return onOpenUrl?.(req.url, req.instructions, req.launchUrl);
 						// Provider login rejects secret prompts on the server, so any `secret: true`
 						// input frame is an unrelated concurrent extension dialog and must not be
 						// intercepted as unmasked OAuth code input.
@@ -1674,9 +1674,7 @@ export class RpcClient {
 		}
 
 		if (isRpcExtensionUiRequest(data)) {
-			for (const listener of this.#extensionUiListeners) {
-				listener(data);
-			}
+			notifyObservers(this.#extensionUiListeners, listener => listener(data), "RPC extension UI observer failed");
 			return;
 		}
 
@@ -1686,87 +1684,99 @@ export class RpcClient {
 		}
 
 		if (isRpcSubagentLifecycleFrame(data)) {
-			for (const listener of this.#subagentLifecycleListeners) {
-				listener(data.payload);
-			}
+			notifyObservers(
+				this.#subagentLifecycleListeners,
+				listener => listener(data.payload),
+				"RPC subagent lifecycle observer failed",
+			);
 			return;
 		}
 
 		if (isRpcSubagentProgressFrame(data)) {
-			for (const listener of this.#subagentProgressListeners) {
-				listener(data.payload);
-			}
+			notifyObservers(
+				this.#subagentProgressListeners,
+				listener => listener(data.payload),
+				"RPC subagent progress observer failed",
+			);
 			return;
 		}
 
 		if (isRpcSubagentEventFrame(data)) {
-			for (const listener of this.#subagentEventListeners) {
-				listener(data.payload);
-			}
+			notifyObservers(
+				this.#subagentEventListeners,
+				listener => listener(data.payload),
+				"RPC subagent event observer failed",
+			);
 			return;
 		}
 
 		if (isRpcLiveFrame(data)) {
-			for (const listener of this.#liveListeners) {
-				listener(data);
-			}
+			notifyObservers(this.#liveListeners, listener => listener(data), "RPC live observer failed");
 			return;
 		}
 
 		if (isRpcDictationFrame(data)) {
-			for (const listener of this.#dictationListeners) {
-				listener(data);
-			}
+			notifyObservers(this.#dictationListeners, listener => listener(data), "RPC dictation observer failed");
 			return;
 		}
 
 		if (isRpcSessionSettledFrame(data)) {
-			for (const listener of this.#sessionSettledListeners) {
-				listener();
-			}
+			notifyObservers(this.#sessionSettledListeners, listener => listener(), "RPC session_settled observer failed");
 			return;
 		}
 
 		if (isRpcPromptResultFrame(data)) {
 			if (data.id !== undefined) this.#promptResultWaiters.get(data.id)?.(data);
-			for (const listener of this.#promptResultListeners) {
-				listener(data);
-			}
+			notifyObservers(this.#promptResultListeners, listener => listener(data), "RPC prompt result observer failed");
 			return;
 		}
 
 		if (isRpcAvailableCommandsUpdateFrame(data)) {
-			for (const listener of this.#availableCommandsUpdateListeners) {
-				listener(data.commands);
-			}
+			notifyObservers(
+				this.#availableCommandsUpdateListeners,
+				listener => listener(data.commands),
+				"RPC available commands observer failed",
+			);
 			return;
 		}
 
 		if (isRpcBtwDeltaFrame(data)) {
-			for (const listener of this.#btwDeltaListeners) listener(data);
+			notifyObservers(
+				this.#btwDeltaListeners,
+				listener => listener(data),
+				"RPC side exchange delta observer failed",
+			);
 			return;
 		}
 
 		if (isRpcBtwRecordFrame(data)) {
-			for (const listener of this.#btwRecordListeners) listener(data.record, data.inject);
+			notifyObservers(
+				this.#btwRecordListeners,
+				listener => listener(data.record, data.inject),
+				"RPC side exchange record observer failed",
+			);
 			return;
 		}
 
 		if (isRpcLoopUpdatedFrame(data)) {
-			for (const listener of this.#loopUpdatedListeners) listener(data.loop);
+			notifyObservers(
+				this.#loopUpdatedListeners,
+				listener => listener(data.loop),
+				"RPC loop update observer failed",
+			);
 			return;
 		}
 
 		if (!isAgentSessionEvent(data)) return;
 
-		for (const listener of this.#sessionEventListeners) {
-			listener(data);
+		if (this.#sessionEventListeners.length > 0) {
+			notifyObservers(this.#sessionEventListeners, listener => listener(data), "RPC session event observer failed");
 		}
 
 		if (!isAgentEvent(data)) return;
 
-		for (const listener of this.#eventListeners) {
-			listener(data);
+		if (this.#eventListeners.length > 0) {
+			notifyObservers(this.#eventListeners, listener => listener(data), "RPC agent event observer failed");
 		}
 	}
 

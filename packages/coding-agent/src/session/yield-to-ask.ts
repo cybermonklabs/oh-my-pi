@@ -6,7 +6,12 @@
  * then extracts a succinct structured `ask` form with `@smol` and renders it
  * deterministically to valid `ask` HTML.
  */
-import type { AgentMessage, AgentTelemetryConfig, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import {
+	type AgentMessage,
+	agentPauseGate,
+	type AgentTelemetryConfig,
+	type ThinkingLevel,
+} from "@oh-my-pi/pi-agent-core";
 import {
 	type Api,
 	type AssistantMessage,
@@ -526,6 +531,7 @@ export async function extractYieldAskForm(
 							maxTokens: EXTRACT_MAX_TOKENS,
 							reasoning: toReasoningEffort(candidate.thinkingLevel),
 							signal: deps.signal,
+							beforeDispatch: agentPauseGate.userPauseHold(deps.signal),
 							oneOff: true,
 						},
 					);

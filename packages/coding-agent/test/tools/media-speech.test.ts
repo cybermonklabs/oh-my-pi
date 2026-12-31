@@ -513,6 +513,75 @@ describe("configured gateway speech models", () => {
 	});
 });
 
+// After OpenAI refuses the text with `cyber_policy`, this speech request's walk passes over its next OpenAI speech model
+// and speaks on xAI (`refusal-walk.ts`); the next speech request starts with nothing passed over.
+describe("speech walk after an OpenAI cyber_policy refusal", () => {
+	const gatewayUrl = "http://127.0.0.1:9/v1";
+	const refusal = {
+		error: { code: "cyber_policy", message: "This content was flagged for possible cybersecurity risk." },
+	};
+
+	/** A gateway serving OpenAI's speech models over the OpenAI speech API, then xAI. */
+	async function speechWalk(): Promise<{ settings: Settings; models: ModelRegistry }> {
+		const modelsPath = path.join(tempDir, "models.yml");
+		fs.writeFileSync(
+			modelsPath,
+			JSON.stringify({
+				providers: {
+					speechgw: {
+						baseUrl: gatewayUrl,
+						api: "openai-completions",
+						auth: "none",
+						models: [
+							{ id: "gpt-4o-mini-tts", api: "openai-speech", kind: "tts" },
+							{ id: "tts-1", api: "openai-speech", kind: "tts" },
+						],
+					},
+				},
+			}),
+		);
+		await authStorage.credentials.set("xai", [{ type: "api_key", key: "xai-test-key" }]);
+		const settings = pinned("speechgw/gpt-4o-mini-tts", ["speechgw/tts-1", `${xai.provider}/${xai.id}`]);
+		const models = registry(settings, modelsPath);
+		// `gpt-4o-mini-tts` is OpenAI's by its id; `tts-1` the catalog cannot place, and a speech model of no known
+		// family is passed over too.
+		expect(models.find("speechgw", "gpt-4o-mini-tts")?.identity.class).toBe("openai");
+		expect(models.find("speechgw", "tts-1")?.identity.class).toBe("unknown");
+		return { settings, models };
+	}
+
+	test.each([
+		["a cyber_policy refusal", 400, refusal, ["gpt-4o-mini-tts"]],
+		["an ordinary 503 (control)", 503, { error: { message: "upstream unavailable" } }, ["gpt-4o-mini-tts", "tts-1"]],
+	] as const)("after %s the speech walk reaches xAI", async (_label, status, body, openAiModels) => {
+		const { settings, models } = await speechWalk();
+		const result = await speak(
+			settings,
+			{ text: "Read this aloud", language: "en", output_path: "voice.mp3" },
+			(_body, url) => (url.startsWith(gatewayUrl) ? Response.json(body, { status }) : AUDIO_OK()),
+			models,
+		);
+		expect(result.error).toBeUndefined();
+		expect(result.model).toBe("xai/grok-tts");
+		expect(result.urls.filter(url => url.startsWith(gatewayUrl))).toHaveLength(openAiModels.length);
+		expect(result.bodies.map(sent => sent.model).filter(model => model !== undefined)).toEqual([...openAiModels]);
+	});
+
+	test("the next speech request reaches its OpenAI model again", async () => {
+		const { settings, models } = await speechWalk();
+		const respond = (_body: Record<string, unknown>, url: string) =>
+			url.startsWith(gatewayUrl) ? Response.json(refusal, { status: 400 }) : AUDIO_OK();
+		const params = { text: "Read this aloud", language: "en", output_path: "voice.mp3" };
+		const firstRequest = await speak(settings, params, respond, models);
+		const nextRequest = await speak(settings, params, respond, models);
+		// Each request tried its first OpenAI model once and was refused: nothing of the first walk was kept.
+		for (const result of [firstRequest, nextRequest]) {
+			expect(result.model).toBe("xai/grok-tts");
+			expect(result.urls.filter(url => url.startsWith(gatewayUrl))).toHaveLength(1);
+		}
+	});
+});
+
 describe("transcription routing", () => {
 	test("offline transcription stays on the session provider and rejects other providers", async () => {
 		await authStorage.credentials.set("xai-oauth", [{ type: "api_key", key: "xai-test-key" }]);

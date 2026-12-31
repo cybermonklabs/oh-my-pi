@@ -24,7 +24,8 @@ import {
 } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import * as planHandoff from "@oh-my-pi/pi-coding-agent/plan-mode/plan-handoff";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 
@@ -42,7 +43,7 @@ import {
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { liveAfterGc } from "../helpers/gc";
 
 import { cfgRetryModelFallback } from "@oh-my-pi/pi-coding-agent/session/settings";
@@ -713,7 +714,12 @@ describe("structured subagent artifacts and results", () => {
 					sessionFile: transcript,
 					status: "parked",
 				});
-				AgentLifecycleManager.global().adopt(options.id, { idleTtlMs: 0, onRelease: options.onRelease }, ref);
+				// As `finalizeSubagentLifecycle` does: the lifecycle says it holds the release hook as it adopts.
+				AgentLifecycleManager.global().adopt(
+					options.id,
+					{ idleTtlMs: 0, onRelease: options.onRelease, onAdopted: options.onReleaseAdopted },
+					ref,
+				);
 				return { ...result(), id: options.id };
 			});
 			const retained: Array<() => Promise<void>> = [];
@@ -731,6 +737,453 @@ describe("structured subagent artifacts and results", () => {
 			await AgentLifecycleManager.global().dispose();
 			AgentRegistry.resetGlobalForTests();
 		}
+	});
+
+	it("removes the lease of a launch refused because another run's agent holds its id", async () => {
+		// The executor refuses a launch whose id a live or parked agent already owns (`AgentIdOwnedError`) and never
+		// reaches the lifecycle, so nothing takes over this run's hold on its own lease. The agent of that id is
+		// another run's: reading it as this run's adoption left this lease behind for the life of the process.
+		AgentRegistry.resetGlobalForTests();
+		AgentLifecycleManager.resetGlobalForTests();
+		let artifactsDir: string | undefined;
+		try {
+			mockDiscovery();
+			const owner = AgentRegistry.global().register({
+				id: "Dup",
+				displayName: "Dup",
+				kind: "sub",
+				session: null,
+				sessionFile: "/tmp/Dup.jsonl",
+				status: "parked",
+			});
+			AgentLifecycleManager.global().adopt("Dup", { idleTtlMs: 0 }, owner);
+			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+				// The refusal: no transcript, no registration, and no adoption of this run's release hook.
+				artifactsDir = options.artifactsDir;
+				const error = 'Agent "Dup" is already owned by another session generation.';
+				return { ...result(), id: options.id, exitCode: 1, output: "", stderr: error, error };
+			});
+
+			const settled = await runStructuredSubagent(request({ identity: { id: "Dup" } }));
+
+			expect(settled.result.exitCode).toBe(1);
+			if (!artifactsDir) throw new Error("Expected the refused run to have leased a directory");
+			await expect(fs.stat(artifactsDir)).rejects.toThrow();
+			expect(artifactsDirsFromRegistry()).not.toContain(artifactsDir);
+			// The other run's agent is untouched.
+			expect(AgentLifecycleManager.global().has("Dup")).toBe(true);
+		} finally {
+			await AgentLifecycleManager.global().dispose();
+			AgentRegistry.resetGlobalForTests();
+			if (artifactsDir) await fs.rm(artifactsDir, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps a detached run's lease with the agent the executor's lifecycle step adopted, until its release", async () => {
+		// The run's end leaves the agent's hold on the lease to the lifecycle only once `finalizeSubagentLifecycle`
+		// says the lifecycle took the release hook. This row runs that step itself, so it fails if the step adopts
+		// the agent without saying so (the eviction would remove the lease under the parked agent) or says so
+		// without adopting it (nothing would ever remove the lease).
+		AgentRegistry.resetGlobalForTests();
+		AgentLifecycleManager.resetGlobalForTests();
+		let artifactsDir: string | undefined;
+		try {
+			mockDiscovery();
+			const session = {
+				prepareForHeadlessAdvisorDrain: () => {},
+				waitForAdvisorCatchup: async () => true,
+				dispose: async () => {},
+			} as unknown as AgentSession;
+			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+				artifactsDir = options.artifactsDir;
+				AgentRegistry.global().register({
+					id: options.id,
+					displayName: options.id,
+					kind: "sub",
+					session,
+					sessionFile: path.join(options.artifactsDir ?? "", `${options.id}.jsonl`),
+					status: "running",
+				});
+				await executorModule.finalizeSubagentLifecycle({
+					id: options.id,
+					session,
+					aborted: false,
+					keepAlive: true,
+					isolated: false,
+					agentIdleTtlMs: 60_000,
+					maxIdleAgents: 0,
+					reviveSession: async () => session,
+					onRelease: options.onRelease,
+					onReleaseAdopted: options.onReleaseAdopted,
+				});
+				return { ...result(), id: options.id };
+			});
+
+			let evict: (() => Promise<void>) | undefined;
+			const settled = await runStructuredSubagent(
+				request({
+					detached: true,
+					onArtifactsRetained: cleanup => {
+						evict = cleanup;
+					},
+				}),
+			);
+			if (!evict) throw new Error("Expected the detached run to hand its owner the lease's removal");
+			expect(AgentLifecycleManager.global().has(settled.result.id)).toBe(true);
+
+			// The job row is evicted: the adopted agent still holds the lease.
+			await evict();
+			await expect(fs.stat(settled.artifactsDir)).resolves.toBeDefined();
+			expect(artifactsDirsFromRegistry()).toContain(settled.artifactsDir);
+
+			// The agent is the last holder: its release removes the lease.
+			expect(await AgentLifecycleManager.global().release(settled.result.id)).toBe(true);
+			await expect(fs.stat(settled.artifactsDir)).rejects.toThrow();
+			expect(artifactsDirsFromRegistry()).not.toContain(settled.artifactsDir);
+		} finally {
+			await AgentLifecycleManager.global().dispose();
+			AgentRegistry.resetGlobalForTests();
+			if (artifactsDir) await fs.rm(artifactsDir, { recursive: true, force: true });
+		}
+	});
+
+	it("removes a detached run's lease when the registry drops its parked agent after the result let go", async () => {
+		// An SDK host that disposes a child itself unregisters its ref without a lifecycle release
+		// (`unregisterUnlessParked` in `sdk.ts`). The adoption goes with the ref, so its release hook is the
+		// only thing left that can let go of the agent's hold: if nothing runs it, the lease outlives both holds.
+		AgentRegistry.resetGlobalForTests();
+		AgentLifecycleManager.resetGlobalForTests();
+		let artifactsDir: string | undefined;
+		let parked: AgentRef | undefined;
+		// The release the hook started, so the row awaits the removal itself instead of a guessed delay.
+		let released: Promise<void> | undefined;
+		try {
+			mockDiscovery();
+			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+				const dir = options.artifactsDir ?? "";
+				artifactsDir = dir;
+				await Bun.write(path.join(dir, `${options.id}.md`), "the parked child's report");
+				parked = AgentRegistry.global().register({
+					id: options.id,
+					displayName: options.id,
+					kind: "sub",
+					session: null,
+					sessionFile: path.join(dir, `${options.id}.jsonl`),
+					status: "parked",
+				});
+				const onRelease = options.onRelease;
+				AgentLifecycleManager.global().adopt(
+					options.id,
+					{
+						idleTtlMs: 0,
+						onRelease: onRelease
+							? () => {
+									released = onRelease();
+									return released;
+								}
+							: undefined,
+						// As `finalizeSubagentLifecycle` does: the lifecycle says it holds the hook as it adopts.
+						onAdopted: options.onReleaseAdopted,
+					},
+					parked,
+				);
+				return { ...result(), id: options.id };
+			});
+
+			let evict: (() => Promise<void>) | undefined;
+			const settled = await runStructuredSubagent(
+				request({
+					detached: true,
+					onArtifactsRetained: cleanup => {
+						evict = cleanup;
+					},
+				}),
+			);
+			if (!evict || !parked) throw new Error("Expected a detached run with an adopted, parked agent");
+
+			await evict();
+			// The parked agent still holds the lease.
+			await expect(fs.stat(settled.artifactsDir)).resolves.toBeDefined();
+			expect(artifactsDirsFromRegistry()).toContain(settled.artifactsDir);
+
+			expect(AgentRegistry.global().unregister(settled.result.id, parked)).toBe(true);
+			expect(AgentLifecycleManager.global().has(settled.result.id)).toBe(false);
+			if (!released) throw new Error("Expected the registry's removal of the agent to run its release hook");
+			await released;
+			await expect(fs.stat(settled.artifactsDir)).rejects.toThrow();
+			expect(artifactsDirsFromRegistry()).not.toContain(settled.artifactsDir);
+		} finally {
+			await AgentLifecycleManager.global().dispose();
+			AgentRegistry.resetGlobalForTests();
+			if (artifactsDir) await fs.rm(artifactsDir, { recursive: true, force: true });
+		}
+	});
+
+	it("removes the lease of a run whose adoption the lifecycle refused after another agent took its id", async () => {
+		// Between the run's idle mark and its adoption, the run's agent was removed and another agent of the same id
+		// was adopted. The lifecycle refuses this run's adoption and keeps nothing of it, so the run's end must let go
+		// of the agent's hold itself, although an agent of that id is adopted.
+		AgentRegistry.resetGlobalForTests();
+		AgentLifecycleManager.resetGlobalForTests();
+		const registry = AgentRegistry.global();
+		const lifecycle = AgentLifecycleManager.global();
+		const session = {
+			prepareForHeadlessAdvisorDrain: () => {},
+			waitForAdvisorCatchup: async () => true,
+			dispose: async () => {},
+		} as unknown as AgentSession;
+		let artifactsDir: string | undefined;
+		let own: AgentRef | undefined;
+		let replacement: AgentRef | undefined;
+		const stop = registry.onChange(event => {
+			if (event.type !== "status_changed" || event.ref !== own || event.ref.status !== "idle") return;
+			expect(registry.unregister(event.ref.id, event.ref)).toBe(true);
+			replacement = registry.register({
+				id: event.ref.id,
+				displayName: "other",
+				kind: "sub",
+				session,
+				status: "idle",
+			});
+			lifecycle.adopt(event.ref.id, { idleTtlMs: 0 }, replacement);
+		});
+		try {
+			mockDiscovery();
+			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+				artifactsDir = options.artifactsDir;
+				own = registry.register({
+					id: options.id,
+					displayName: options.id,
+					kind: "sub",
+					session,
+					status: "running",
+				});
+				await executorModule.finalizeSubagentLifecycle({
+					id: options.id,
+					session,
+					aborted: false,
+					keepAlive: true,
+					isolated: false,
+					agentIdleTtlMs: 0,
+					maxIdleAgents: 0,
+					reviveSession: async () => session,
+					onRelease: options.onRelease,
+					onReleaseAdopted: options.onReleaseAdopted,
+				});
+				return { ...result(), id: options.id };
+			});
+
+			const settled = await runStructuredSubagent(request({ keepAlive: true }));
+
+			if (!artifactsDir || !replacement) throw new Error("Expected a leased run whose agent another one replaced");
+			expect(lifecycle.has(settled.result.id, replacement)).toBe(true);
+			await expect(fs.stat(artifactsDir)).rejects.toThrow();
+			expect(artifactsDirsFromRegistry()).not.toContain(artifactsDir);
+		} finally {
+			stop();
+			await lifecycle.dispose();
+			AgentRegistry.resetGlobalForTests();
+			if (artifactsDir) await fs.rm(artifactsDir, { recursive: true, force: true });
+		}
+	});
+
+	it.each(["a release", "a park a host then unregistered"] as const)(
+		"keeps a detached run's transcript through eviction while %s of its agent that began before the run ended still disposes it",
+		async how => {
+			// The lifecycle took the agent's hold with its adoption. Letting go of its agent began before the run
+			// returned, so the lifecycle no longer has the agent, yet the session's dispose still writes the transcript
+			// and the hook runs after it. The run's end must leave the hold to that hook.
+			AgentRegistry.resetGlobalForTests();
+			AgentLifecycleManager.resetGlobalForTests();
+			const registry = AgentRegistry.global();
+			const lifecycle = AgentLifecycleManager.global();
+			const disposing = Promise.withResolvers<void>();
+			const finishDispose = Promise.withResolvers<void>();
+			let transcript = "";
+			const session = {
+				dispose: async () => {
+					disposing.resolve();
+					await finishDispose.promise;
+					// The dispose's last entry lands in the transcript.
+					await fs.appendFile(transcript, "{}\n");
+				},
+			} as unknown as AgentSession;
+			let artifactsDir: string | undefined;
+			let ending: Promise<unknown> | undefined;
+			let hook: Promise<void> | undefined;
+			try {
+				mockDiscovery();
+				vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+					artifactsDir = options.artifactsDir ?? "";
+					transcript = path.join(artifactsDir, `${options.id}.jsonl`);
+					await Bun.write(transcript, "");
+					const ref = registry.register({
+						id: options.id,
+						displayName: options.id,
+						kind: "sub",
+						session,
+						sessionFile: transcript,
+						status: "idle",
+					});
+					const onRelease = options.onRelease;
+					lifecycle.adopt(
+						options.id,
+						{
+							idleTtlMs: 0,
+							onRelease: onRelease
+								? () => {
+										hook = onRelease();
+										return hook;
+									}
+								: undefined,
+							onAdopted: options.onReleaseAdopted,
+						},
+						ref,
+					);
+					if (how === "a release") {
+						ending = lifecycle.release(options.id, ref);
+						await disposing.promise;
+					} else {
+						ending = lifecycle.park(options.id);
+						await disposing.promise;
+						expect(registry.unregister(options.id, ref)).toBe(true);
+					}
+					expect(lifecycle.has(options.id)).toBe(false);
+					return { ...result(), id: options.id };
+				});
+				let evict: (() => Promise<void>) | undefined;
+				const settled = await runStructuredSubagent(
+					request({
+						detached: true,
+						onArtifactsRetained: cleanup => {
+							evict = cleanup;
+						},
+					}),
+				);
+				if (!evict) throw new Error("Expected the detached run to hand its owner the lease's removal");
+
+				await evict();
+				await expect(fs.stat(transcript)).resolves.toBeDefined();
+
+				finishDispose.resolve();
+				await ending;
+				await hook;
+				await expect(fs.stat(settled.artifactsDir)).rejects.toThrow();
+				expect(artifactsDirsFromRegistry()).not.toContain(settled.artifactsDir);
+			} finally {
+				finishDispose.resolve();
+				await lifecycle.dispose();
+				AgentRegistry.resetGlobalForTests();
+				if (artifactsDir) await fs.rm(artifactsDir, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("removes a run's lease once its deferred cleanup fails because its worker is gone", async () => {
+		// The run's session dispose outlived its cleanup deadline, and the link to the worker running it closed before it
+		// settled. Nothing writes the lease any more, so the result's release behind that cleanup must still run.
+		const deferred = Promise.withResolvers<void>();
+		let artifactsDir = "";
+		mockDiscovery();
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			artifactsDir = options.artifactsDir ?? "";
+			options.onCleanupDeferred?.(deferred.promise);
+			// What `finalizeSubagentLifecycle` does for a run it does not keep.
+			options.onReleaseAdopted?.();
+			await options.onRelease?.();
+			return { ...result(), id: options.id };
+		});
+		const realRm = fs.rm;
+		const removed = Promise.withResolvers<"removed">();
+		vi.spyOn(fs, "rm").mockImplementation(async (target, options) => {
+			await realRm(target, options);
+			if (target === artifactsDir) removed.resolve("removed");
+		});
+		const failed = Promise.withResolvers<"left behind">();
+		const unregisterSink = logger.registerLogSink(event => {
+			if (event.message === "Deferred cleanup failed" && event.context?.artifactsDir === artifactsDir) {
+				failed.resolve("left behind");
+			}
+		});
+		try {
+			await runStructuredSubagent(request());
+			await expect(fs.stat(artifactsDir)).resolves.toBeDefined();
+
+			deferred.reject(new Error("worker link closed"));
+			expect(await Promise.race([removed.promise, failed.promise])).toBe("removed");
+			expect(artifactsDirsFromRegistry()).not.toContain(artifactsDir);
+		} finally {
+			unregisterSink();
+			if (artifactsDir) await realRm(artifactsDir, { recursive: true, force: true });
+		}
+	});
+
+	it("lets go of a detached run's retained artifacts only once the cleanup the run deferred is done", async () => {
+		// If this regresses, the job that holds a detached run's retained artifacts removes them as it is evicted,
+		// while the run's deferred cleanup (the release of its isolated agent, which captures into them) still writes.
+		const deferred = Promise.withResolvers<void>();
+		mockDiscovery();
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			options.onCleanupDeferred?.(deferred.promise);
+			// What `finalizeSubagentLifecycle` does for a run it does not keep.
+			options.onReleaseAdopted?.();
+			await options.onRelease?.();
+			return { ...result(), id: options.id };
+		});
+		const retained: Array<() => Promise<void>> = [];
+		const settled = await settle({ detached: true, onArtifactsRetained: cleanup => retained.push(cleanup) });
+		expect(retained).toHaveLength(1);
+		let deferredDone = false;
+		const removals: string[] = [];
+		const realRm = fs.rm;
+		vi.spyOn(fs, "rm").mockImplementation(async (target, options) => {
+			if (target === settled.artifactsDir)
+				removals.push(deferredDone ? "after the deferred cleanup" : "while the deferred cleanup runs");
+			await realRm(target, options);
+		});
+
+		// The job holding the artifacts is evicted; the run's deferred cleanup then ends.
+		const evicting = retained[0]!();
+		deferredDone = true;
+		deferred.resolve();
+		await evicting;
+
+		expect({
+			removals,
+			removed: await fs.stat(settled.artifactsDir).then(
+				() => false,
+				() => true,
+			),
+		}).toEqual({ removals: ["after the deferred cleanup"], removed: true });
+	});
+
+	it.each([
+		["throws", true],
+		["rejects", false],
+	] as const)("still releases a one-shot run's resources when saying the hook is spent %s", async (_how, sync) => {
+		// Saying so is a call into the run's thread, which can fail with it. The release must run all the same.
+		const session = {
+			prepareForHeadlessAdvisorDrain: () => {},
+			waitForAdvisorCatchup: async () => true,
+			dispose: async () => {},
+		} as unknown as AgentSession;
+		const onRelease = vi.fn(async () => {});
+		await executorModule.finalizeSubagentLifecycle({
+			id: "Ack-Fails-Sub",
+			session,
+			aborted: false,
+			keepAlive: false,
+			isolated: false,
+			agentIdleTtlMs: 0,
+			maxIdleAgents: 0,
+			reviveSession: null,
+			onRelease,
+			onReleaseAdopted: () => {
+				if (sync) throw new Error("thread gone");
+				return Promise.reject(new Error("thread gone")) as unknown as undefined;
+			},
+		});
+		expect(onRelease).toHaveBeenCalledTimes(1);
 	});
 
 	it("reports a run that failed before yielding as unavailable, not schema-invalid", async () => {
@@ -846,6 +1299,18 @@ describe("structured subagent artifacts and results", () => {
 		expect(settled.mergeSummary).toMatch(summary);
 		expect(artifactsDirsFromRegistry()).toContain(settled.artifactsDir);
 		await expect(fs.stat(artifactsDir() ?? "")).resolves.toBeDefined();
+	});
+});
+
+describe("a spawn that inherits its model", () => {
+	it("asks for the model its parent asks for, not for the fallback serving the parent", async () => {
+		mockDiscovery();
+		const parent = Object.assign(session(), {
+			getActiveModelString: () => "mock/fallback",
+			getRequestedModelString: () => "mock/requested",
+		});
+		const policy = await resolveEffectiveSubagentPolicy(request({ session: parent }));
+		expect(policy.modelOverride).toEqual(["mock/requested"]);
 	});
 });
 

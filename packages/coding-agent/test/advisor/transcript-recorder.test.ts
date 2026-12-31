@@ -3,7 +3,7 @@
  * subagent-style JSONL (`<session>/__advisor.jsonl`) so the advisor model's usage
  * is attributed in stats and its transcript shows in the Agent Hub.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -14,7 +14,14 @@ import {
 	advisorTranscriptFilename,
 	loadAdvisorTranscriptCosts,
 } from "@oh-my-pi/pi-coding-agent/advisor/transcript-recorder";
+import * as storeMask from "@oh-my-pi/pi-coding-agent/secrets/session-store-mask";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { SQL } from "bun";
+
+/** Listed only in the secrets.yml of the owning session's agent dir. */
+const AGENT_DIR_VALUE = "kx7-synthetic-agent-dir-3958";
 
 interface AdvisorEntry {
 	type?: string;
@@ -225,4 +232,44 @@ describe("AdvisorTranscriptRecorder", () => {
 		await fs.writeFile(transcript, `${lines.join("\n")}\n`);
 		expect((await loadAdvisorTranscriptCosts(sessionFile)).get("")).toBe(0.25);
 	});
+
+	it.each(["file", "sql"] as const)(
+		"masks the transcript in the owning session's %s storage by its manager's store masking binding",
+		async kind => {
+			const agentDir = path.join(dir, "agent");
+			await Bun.write(path.join(agentDir, "secrets.yml"), `- type: plain\n  content: "${AGENT_DIR_VALUE}"\n`);
+			// The process masker reads the agent dir it is asked for, never this machine's environment.
+			const build = spyOn(storeMask, "processSessionStoreMasker").mockImplementation(
+				requested => new storeMask.SessionStoreMasker({ env: () => ({}), agentDir: requested }),
+			);
+			const client = kind === "sql" ? new SQL("sqlite::memory:") : undefined;
+			try {
+				// SQL is passed explicitly, not installed as the process default storage.
+				const storage = client ? await SqlSessionStorage.create({ client }) : undefined;
+				const host = SessionManager.inMemory(dir);
+				host.setStoreMasking({ enabled: () => true, agentDir });
+				const masked = new AdvisorTranscriptRecorder(
+					() => sessionFile,
+					() => dir,
+					undefined,
+					undefined,
+					storage,
+				);
+				masked.setStoreMasking(host.storeMasking);
+				masked.record(assistantMessage(`deploy with ${AGENT_DIR_VALUE}`, 1));
+				await masked.close();
+				await storage?.drain();
+
+				const stored = storage ? await storage.readText(transcript) : await Bun.file(transcript).text();
+				expect({
+					value: stored.includes(AGENT_DIR_VALUE),
+					marker: stored.includes("[REDACTED:secrets.yml:"),
+					onDisk: await Bun.file(transcript).exists(),
+				}).toEqual({ value: false, marker: true, onDisk: kind === "file" });
+			} finally {
+				build.mockRestore();
+				await client?.end();
+			}
+		},
+	);
 });

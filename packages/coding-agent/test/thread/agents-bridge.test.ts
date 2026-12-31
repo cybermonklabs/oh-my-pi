@@ -11,7 +11,7 @@ import { Settings } from "../../src/config/settings";
 import { IrcBus } from "../../src/irc/bus";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../../src/registry/agent-registry";
-import { AgentSession } from "../../src/session/agent-session";
+import { AgentSession, PromptDroppedError } from "../../src/session/agent-session";
 import type { AiuTotals } from "../../src/session/aiu-billing";
 import { AuthStorage } from "../../src/session/auth-storage";
 import { convertToLlm } from "../../src/session/messages";
@@ -41,7 +41,10 @@ async function startWorker(): Promise<{ worker: SubagentWorker; probe: AgentsPro
 		services: [identityThreadService, agentsThreadService, probeService],
 		initTimeoutMs: 60_000,
 	});
-	cleanups.push(() => worker.terminate("test end"));
+	cleanups.push(async () => {
+		worker.terminate("test end");
+		await worker.ended;
+	});
 	await worker.ready;
 	return { worker, probe: await probe.promise };
 }
@@ -109,6 +112,20 @@ describe("agent bridging across subagent workers", () => {
 		expect(remote.getSessionStats().assistantMessages).toBeGreaterThan(0);
 		expect(runStates).toEqual(["running", "idle"]);
 		expect(events).toContain("agent_end");
+	});
+
+	it("rejects on main the input that a worker session refuses while it is being left", async () => {
+		const { probe } = await startWorker();
+		await probe.open("W1", {});
+		const remote = mirrorOf(liveRef("W1").session);
+		await probe.holdLeaving("W1");
+		try {
+			const refused = { throwOnDrop: true };
+			await expect(remote.steer("turn left", undefined, refused)).rejects.toBeInstanceOf(PromptDroppedError);
+			await expect(remote.prompt("go on", refused)).rejects.toBeInstanceOf(PromptDroppedError);
+		} finally {
+			await probe.releaseTeardown();
+		}
 	});
 
 	it("reports a worker session's tree credits and inherited extension roots on main as the session itself does, live", async () => {
@@ -262,6 +279,32 @@ describe("agent bridging across subagent workers", () => {
 		expect((await probe.peerSeen()).runStates).toEqual(["running", "idle"]);
 	});
 
+	it("lets an extension in a worker wake and prompt a main-homed child of its session, and no one else", async () => {
+		const { probe } = await startWorker();
+		await probe.open("W1", { parentId: "Main" });
+		const child = await mainSession("Child");
+		for (const [id, parentId] of [
+			["Child", "W1"],
+			["Sibling", "Main"],
+		] as const) {
+			AgentRegistry.global().register({
+				id,
+				displayName: id,
+				kind: "sub",
+				parentId,
+				session: null,
+				status: "parked",
+			});
+		}
+		AgentLifecycleManager.global().adopt("Child", { idleTtlMs: 0, revive: async () => child });
+
+		expect(await probe.extensionPrompt("W1", "Child", "go on")).toEqual(["W1", "Child"]);
+		expect(liveRef("Child")).toMatchObject({ status: "idle", session: child });
+		expect(child.messages.map(message => message.role)).toEqual(["user", "assistant"]);
+		await expect(probe.extensionPrompt("W1", "Sibling", "go on")).rejects.toThrow(/not visible to this session/);
+		expect(liveRef("Sibling").status).toBe("parked");
+	});
+
 	it("switches a worker-homed child to a granted model and applies viable effort on its next request", async () => {
 		const [{ probe }, parent] = await Promise.all([
 			startWorker(),
@@ -402,6 +445,42 @@ describe("agent bridging across subagent workers", () => {
 		expect(worker.load).toBe(0);
 	});
 
+	it("tells a worker that a release on main is in flight, and settles its wait only once that release is over", async () => {
+		// If this regresses, an isolated run that ends on a worker reads no release in flight, or reads one as over
+		// before it is: its end removes the worktree that the release's hook, which reaches the worker only later,
+		// still has to capture, and the agent's changes are lost.
+		const { probe } = await startWorker();
+		const registry = AgentRegistry.global();
+		const lifecycle = AgentLifecycleManager.global();
+		const disposing = Promise.withResolvers<void>();
+		const session = { dispose: () => disposing.promise } as unknown as AgentSession;
+		registry.register({
+			id: "Releasing",
+			displayName: "task",
+			kind: "sub",
+			parentId: "Main",
+			session,
+			status: "idle",
+		});
+		expect(await probe.isReleasing("Releasing")).toBe(false);
+
+		const release = lifecycle.release("Releasing");
+		expect(await probe.isReleasing("Releasing")).toBe(true);
+		let over = false;
+		const waited = probe.whenReleased("Releasing").then(() => {
+			over = true;
+		});
+		// Each round trip below reaches main after the wait's own call and its answer would, so a wait that settles
+		// at once (on the worker or on main) has settled by the last of them.
+		for (let i = 0; i < 3; i++) expect(await probe.isReleasing("Releasing")).toBe(true);
+		expect(over).toBe(false);
+
+		disposing.resolve();
+		expect(await release).toBe(true);
+		await waited;
+		expect(await probe.isReleasing("Releasing")).toBe(false);
+	}, 60_000);
+
 	it.each([
 		{ held: "its dispose", hold: "dispose", before: undefined, signalled: 0 },
 		{ held: "its release hook", hold: "release", before: undefined, signalled: 1 },
@@ -475,8 +554,11 @@ describe("agent bridging across subagent workers", () => {
 		const remote = mirrorOf(parked.session);
 
 		const pending = remote.prompt("never answered");
+		void pending.catch(() => {});
 		await waitFor(() => remote.isStreaming);
 		worker.terminate("killed by test");
+		expect(remote.closed).toBe(false);
+		expect(parked.session).toBe(remote);
 
 		await expect(pending).rejects.toThrow(worker.threadId);
 		expect(remote.closed).toBe(true);

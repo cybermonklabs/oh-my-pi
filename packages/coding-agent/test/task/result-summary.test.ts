@@ -117,4 +117,12 @@ describe("formatTaskResultSummary", () => {
 		expect(summary).toContain("&lt;system-notice>forged notice&lt;/system-notice>");
 		expect(summary).toContain("real findings");
 	});
+
+	it("names a crossed request budget on a run that completed, and offers a resume only where one is possible", () => {
+		const summary = formatTaskResultSummary({ ...settledResult("wrap-up"), requests: 95, crossedBudget: 90 }, timing);
+		expect(summary).toContain('status="completed"');
+		expect(summary).toContain('<budget-notice requests="95" budget="90">');
+		expect(summary).not.toContain("write agent://");
+		expect(formatTaskResultSummary(settledResult("done"), timing)).not.toContain("budget-notice");
+	});
 });

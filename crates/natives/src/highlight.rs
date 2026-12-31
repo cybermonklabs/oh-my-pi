@@ -931,7 +931,7 @@ mod tests {
 
 	#[test]
 	fn highlights_nix_vendored_syntax() {
-		assert!(get_supported_languages().contains(&"Nix".to_string()));
+		assert!(get_supported_languages().iter().any(|i| i == "Nix"));
 		assert!(supports_language_impl("nix"));
 
 		let out = highlight_code_impl(
@@ -947,7 +947,7 @@ mod tests {
 
 	#[test]
 	fn highlights_mermaid_vendored_syntax() {
-		assert!(get_supported_languages().contains(&"Mermaid".to_string()));
+		assert!(get_supported_languages().iter().any(|i| i == "Mermaid"));
 		assert!(supports_language_impl("mermaid"));
 		assert!(supports_language_impl("mmd"));
 
@@ -964,7 +964,7 @@ mod tests {
 
 	#[test]
 	fn highlights_zig_vendored_syntax() {
-		assert!(get_supported_languages().contains(&"Zig".to_string()));
+		assert!(get_supported_languages().iter().any(|i| i == "Zig"));
 		assert!(supports_language_impl("zig"));
 		assert!(supports_language_impl("zon"));
 
@@ -1006,7 +1006,7 @@ mod tests {
 	/// the rest of the file as a string (issue seen in the git TUI diff pane).
 	#[test]
 	fn typescript_template_literal_does_not_leak_string_state() {
-		assert!(get_supported_languages().contains(&"TypeScript".to_string()));
+		assert!(get_supported_languages().iter().any(|i| i == "TypeScript"));
 		assert!(supports_language_impl("ts"));
 		assert!(supports_language_impl("tsx"));
 
@@ -1025,7 +1025,7 @@ mod tests {
 	/// rendered without any highlighting in the write/edit previews.
 	#[test]
 	fn highlights_astro_vendored_syntax() {
-		assert!(get_supported_languages().contains(&"Astro".to_string()));
+		assert!(get_supported_languages().iter().any(|i| i == "Astro"));
 		assert!(supports_language_impl("astro"));
 
 		let code = "---\nimport { Menu } from '@lucide/astro';\nconst locale = \

@@ -11,7 +11,12 @@ import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
 import { kStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { legacyTextToRichText } from "@oh-my-pi/pi-coding-agent/atoms/legacy";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ExtensionActions, ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import {
+	type ExtensionActions,
+	type ExtensionRunner,
+	ExtensionSendQueue,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import type { ToolActivityMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
@@ -664,6 +669,8 @@ describe("UiHelpers.renderInitialMessages — extension sendMessage(display:true
 			},
 			onError: () => {},
 			emit: async () => undefined,
+			sends: new ExtensionSendQueue(),
+			setToolApprovalPreviewWaiter: () => () => {},
 			getMessageRenderer: () => undefined,
 			getAssistantThinkingRenderers: () => undefined,
 			getAssistantTextRenderers: () => [],
@@ -687,15 +694,24 @@ describe("UiHelpers.renderInitialMessages — extension sendMessage(display:true
 			session: {
 				messages,
 				extensionRunner: fakeRunner as unknown as ExtensionRunner,
+				discoverStartupSkillPaths: async () => {},
 				buildTranscriptSessionContext: () => sessionManager.buildSessionContext(),
 				sendCustomMessage: async payload => {
 					const msg = normalizeCustomMessagePayload(payload);
+					const message = {
+						role: "custom" as const,
+						...msg,
+						attribution: "agent" as const,
+						timestamp: Date.now(),
+					};
 					sessionManager.appendCustomMessageEntry(msg.customType, msg.content, msg.display, undefined, "agent");
-					messages.push({ role: "custom", ...msg, attribution: "agent", timestamp: Date.now() });
+					messages.push(message);
+					await ctx.eventController.dispatchSessionEvent({ type: "message_start", message });
 					return true;
 				},
 			},
 		});
+		ctx.eventController = new EventController(ctx);
 		const helpers = new UiHelpers(ctx);
 		ctx.renderSessionContext = (context, options) => helpers.renderSessionContext(context, options);
 		ctx.renderSessionContextIncrementally = (context, options, renderChunk) =>
@@ -723,7 +739,7 @@ describe("UiHelpers.renderInitialMessages — extension sendMessage(display:true
 		};
 	}
 
-	/** Lets the `.then(applyCustomMessageDisplay)` chain queued by `actions.sendMessage` run. */
+	/** Lets the send that `actions.sendMessage` started append its message and announce it. */
 	async function drainMicrotasks(): Promise<void> {
 		for (let i = 0; i < 10; i++) await Promise.resolve();
 	}

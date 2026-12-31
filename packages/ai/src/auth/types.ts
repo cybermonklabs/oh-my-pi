@@ -465,6 +465,14 @@ export interface UsageLimitMarkResult {
 /** Combined model availability state across stored accounts. */
 export type ModelUsageHealthState = "healthy" | "reserve" | "depleted" | "unknown";
 
+/**
+ * Why {@link HealthApi.model} reads one account `depleted`:
+ * - `"usage"`: an exhausted current usage window in the report, or a usage-limit block.
+ * - `"account-policy"`: an account-policy, org-policy or `model-policy:<model>` block, and no usage block.
+ * - `"auth"`: a rejected login (a 401) or a failed OAuth refresh, and neither of the two above.
+ */
+export type ModelUsageDepletionCause = "usage" | "account-policy" | "auth";
+
 /** Usage health of one stored credential for a model. */
 export interface ModelUsageAccountHealth {
 	credentialId: number;
@@ -474,6 +482,8 @@ export interface ModelUsageAccountHealth {
 	state: ModelUsageHealthState;
 	remainingFraction?: number;
 	resetsAt?: number;
+	/** Set on every `depleted` account and on no other. */
+	depletedBy?: ModelUsageDepletionCause;
 }
 
 /** Aggregate model usage health and account detail. */

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import * as ai from "@oh-my-pi/pi-ai";
 import type { Context, Message, OneshotRetryInfo, OneshotRetryOptions } from "@oh-my-pi/pi-ai";
+import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { CompactionMethod } from "@oh-my-pi/pi-coding-agent/session/compaction";
 import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
@@ -10,9 +11,10 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { completeSimpleSideStream } from "./helpers/complete-simple-side-stream";
 import { createTestRegistry, createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
+import { hideUncoveredGlyph, UNCOVERED_GLYPH } from "./helpers/uncovered-glyph";
 import { assistantMsg, userMsg } from "./utilities";
 
-const UNRENDERABLE = "\u{378}".repeat(100);
+const UNRENDERABLE = UNCOVERED_GLYPH.repeat(100);
 const QWEN = "alibaba/qwen3-coder-480b-a35b-instruct";
 const AIML_CLAUDE = "claude-sonnet-4-5-20250929";
 
@@ -169,6 +171,7 @@ describe("AgentSession auto-snapcompact local-blocker fallback", () => {
 		["snapcompact after a failed OpenAI server compaction", "openai", "gpt-5", null, "snapcompact", 1, "reject"],
 		["soft when glyphs make snapcompact unsafe", "aimlapi", AIML_CLAUDE, undefined, "context-full", 1, "glyphs"],
 	] as const)("uses %s", async (_name, provider, id, methodOrder, action, calls, variant) => {
+		if (variant === "glyphs") hideUncoveredGlyph();
 		const seed: Message[] | undefined =
 			variant === "glyphs" ? [{ role: "user", content: UNRENDERABLE, timestamp: Date.now() }] : undefined;
 		const harness = createHarness({ provider, id, methodOrder, seed });
@@ -220,6 +223,25 @@ describe("AgentSession auto-snapcompact local-blocker fallback", () => {
 			const waitedMs = wait.mock.calls.reduce((total, [delayMs]) => total + delayMs, 0);
 			expect(Math.abs(waitedMs - waited)).toBeLessThan(1_000);
 		}
+	});
+
+	it("waits as long as the Retry-After header of OpenAI's compaction endpoint says", async () => {
+		const harness = createHarness({ provider: "openai", id: "gpt-5", methodOrder: ["remote"] });
+		const wait = mockSchedulerWaitWithClock();
+		harness.compact.mockRejectedValueOnce(
+			new compactionModule.NativeCompactionError(
+				new ProviderHttpError("Remote compaction failed (429 Too Many Requests)", 429, {
+					headers: new Headers({ "retry-after": "45" }),
+				}),
+			),
+		);
+		harness.triggerThreshold();
+
+		expect((await harness.ended()).errorMessage).toBeUndefined();
+		await harness.session.waitForIdle();
+		expect(harness.compact).toHaveBeenCalledTimes(2);
+		const waitedMs = wait.mock.calls.reduce((total, [delayMs]) => total + delayMs, 0);
+		expect(Math.abs(waitedMs - 45_000)).toBeLessThan(1_000);
 	});
 
 	it("resumes a compaction waiting out a usage limit when a new account is signed in", async () => {
@@ -300,6 +322,7 @@ describe("AgentSession auto-snapcompact local-blocker fallback", () => {
 	});
 
 	it("uses soft compaction for a default manual pass when no face covers the transcript", async () => {
+		hideUncoveredGlyph();
 		const seed: Message[] = [
 			{ role: "user", content: UNRENDERABLE, timestamp: 1 },
 			{ role: "user", content: "Keep this turn.", timestamp: 2 },

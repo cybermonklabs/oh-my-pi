@@ -58,7 +58,7 @@ import {
 	type ServerConfig,
 	type WorkspaceEdit,
 } from "./types";
-import { detectLanguageId, mergeDiagnosticLists, readTextFromDisk } from "./utils";
+import { detectLanguageId, LspOutcomeError, mergeDiagnosticLists, readTextFromDisk } from "./utils";
 import { EquivalentUriMap, fileToUri, uriToFile } from "./uri";
 import { WATCHED_FILES_METHOD, WatchedFilesForwarder } from "./watched-files";
 
@@ -1170,36 +1170,51 @@ async function handleConfigurationRequest(client: LspClient, message: LspJsonRpc
 /** A `workspace/executeCommand` request awaiting its response. */
 interface RunningCommand {
 	recordFileChange: RecordFileChange | undefined;
+	/** The applied lines of the edits its server sent back while it ran, added as each change lands. */
+	applied: string[];
+	/** Those edits' writes, each settled once its files are written or it failed. */
+	landing: Set<Promise<void>>;
 }
 
 const runningCommands = new WeakMap<LspClient, Set<RunningCommand>>();
 
 /**
  * Run a server command for an agent. The server makes the command's edits by sending
- * `workspace/applyEdit` back before it responds; they are journaled through `recordFileChange`.
+ * `workspace/applyEdit` back before it responds; they are journaled through `recordFileChange`,
+ * and their applied lines are added to `applied` as each change lands. The call settles as the
+ * request does, but only once the edits that started meanwhile have written their files, so
+ * `applied` is whole also when the request rejects (an abort, a timeout, a lost connection).
  */
 export async function executeCommand(
 	client: LspClient,
 	params: unknown,
-	options: { signal?: AbortSignal; recordFileChange?: RecordFileChange } = {},
+	options: { signal?: AbortSignal; recordFileChange?: RecordFileChange; applied?: string[] } = {},
 ): Promise<unknown> {
 	let running = runningCommands.get(client);
 	if (!running) {
 		running = new Set();
 		runningCommands.set(client, running);
 	}
-	const command: RunningCommand = { recordFileChange: options.recordFileChange };
+	const command: RunningCommand = {
+		recordFileChange: options.recordFileChange,
+		applied: options.applied ?? [],
+		landing: new Set(),
+	};
 	running.add(command);
 	try {
 		return await sendRequest(client, "workspace/executeCommand", params, options.signal);
 	} finally {
 		running.delete(command);
+		await Promise.all(command.landing);
 	}
 }
 
 /**
  * Handle workspace/applyEdit requests from the server. The request does not name the command it
- * belongs to, so its edits are journaled only while a single command runs on the client.
+ * belongs to, so its edits are journaled only while a single command runs on the client. Every
+ * running command gets its applied lines, though: an agent must hear of a file that changed while
+ * its command ran, even when the change may be another command's. A command waits for the writes
+ * (see {@link executeCommand}), not for the open documents and watchers brought up to date after.
  */
 async function handleApplyEditRequest(client: LspClient, message: LspJsonRpcRequest): Promise<void> {
 	const params = message.params as { edit?: WorkspaceEdit };
@@ -1213,13 +1228,32 @@ async function handleApplyEditRequest(client: LspClient, message: LspJsonRpcRequ
 		return;
 	}
 
+	const commands = [...(runningCommands.get(client) ?? [])];
+	const written = Promise.withResolvers<void>();
+	for (const command of commands) command.landing.add(written.promise);
+	let changes = 0;
 	try {
-		const [command, ...others] = runningCommands.get(client) ?? [];
-		const recordFileChange = others.length === 0 ? command?.recordFileChange : undefined;
-		await applyWorkspaceEditWithLsp(params.edit, client.cwd, { recordFileChange });
+		const recordFileChange = commands.length === 1 ? commands[0].recordFileChange : undefined;
+		await applyWorkspaceEditWithLsp(params.edit, client.cwd, {
+			recordFileChange,
+			onApplied: line => {
+				changes++;
+				for (const command of commands) command.applied.push(line);
+			},
+			onWritten: failure => {
+				// An edit that failed partway still changed files: after them, the commands name the failure.
+				if (failure !== undefined && changes > 0) {
+					const reason = failure instanceof Error ? failure.message : String(failure);
+					for (const command of commands) command.applied.push(`The rest of the server's edit failed: ${reason}`);
+				}
+				written.resolve();
+			},
+		});
 		await sendResponse(client, message.id, { applied: true }, "workspace/applyEdit");
 	} catch (err) {
 		await sendResponse(client, message.id, { applied: false, failureReason: String(err) }, "workspace/applyEdit");
+	} finally {
+		written.resolve();
 	}
 }
 
@@ -1260,37 +1294,59 @@ function uriIsWithin(uri: string, root: string): boolean {
 	return uri === root || uri.startsWith(root.endsWith("/") ? root : `${root}/`);
 }
 
-/** Reconcile open overlays and file watchers with the ops a workspace edit actually performed. */
-async function reconcileExecutedChanges(
-	executed: ExecutedWorkspaceChange[],
-	cwd: string,
-	signal?: AbortSignal,
-): Promise<void> {
+/**
+ * Reconcile open overlays and file watchers with the ops a workspace edit actually performed.
+ * The ops have already changed the files, so no caller's abort stops this: its steps (a
+ * `didClose` for a deleted document, a refresh of an open one) share one bound of
+ * {@link WATCHED_FILES_NOTIFY_TIMEOUT_MS}, as the notice after them has its own, and a server
+ * that stops reading is torn down by the write the bound cuts short. A step that fails is
+ * logged, and the other files' and servers' steps still run. Nothing here rejects.
+ */
+async function reconcileExecutedChanges(executed: ExecutedWorkspaceChange[], cwd: string): Promise<void> {
 	if (executed.length === 0) return;
 	const { finalUris, deletedRoots, watchedFiles } = workspaceEditChanges(executed);
 	const workspace = path.resolve(cwd);
 	const activeClients = Array.from(clients.values()).filter(
 		client => client.status === "ready" && path.resolve(client.cwd) === workspace,
 	);
+	const bound = AbortSignal.timeout(WATCHED_FILES_NOTIFY_TIMEOUT_MS);
+	const step = async (client: LspClient, uri: string, run: () => Promise<void>) => {
+		try {
+			await run();
+		} catch (err) {
+			logger.warn("LSP overlay reconciliation after a workspace edit failed", {
+				client: client.name,
+				uri,
+				error: err instanceof Error ? err.message : String(err),
+			});
+		}
+	};
 
-	for (const activeClient of activeClients) {
-		for (const uri of Array.from(activeClient.openFiles.keys())) {
-			let deleted = false;
-			for (const root of deletedRoots) {
-				if (uriIsWithin(uri, root)) {
-					deleted = true;
-					break;
+	await Promise.all(
+		activeClients.map(async activeClient => {
+			for (const uri of Array.from(activeClient.openFiles.keys())) {
+				let deleted = false;
+				for (const root of deletedRoots) {
+					if (uriIsWithin(uri, root)) {
+						deleted = true;
+						break;
+					}
 				}
+				if (!deleted) continue;
+				await step(activeClient, uri, () => closeDocument(activeClient, uri, bound));
 			}
-			if (!deleted) continue;
-			await closeDocument(activeClient, uri, signal);
-		}
-		for (const uri of finalUris) {
-			if (!activeClient.openFiles.has(uri)) continue;
-			await refreshFile(activeClient, uriToFile(uri), signal);
-		}
-	}
-	await notifyWorkspaceWatchedFiles(cwd, watchedFiles, signal);
+			for (const uri of finalUris) {
+				if (!activeClient.openFiles.has(uri)) continue;
+				await step(activeClient, uri, () => refreshFile(activeClient, uriToFile(uri), bound));
+			}
+		}),
+	);
+	await notifyWorkspaceWatchedFiles(cwd, watchedFiles).catch((err: unknown) => {
+		logger.warn("LSP watched-files notice after a workspace edit failed", {
+			cwd,
+			error: err instanceof Error ? err.message : String(err),
+		});
+	});
 }
 
 /**
@@ -1301,33 +1357,46 @@ async function reconcileExecutedChanges(
  * when the edit fails partway the already-executed prefix is still reconciled before the
  * error propagates so mutated files never keep stale overlays.
  * Pass the session's `recordFileChange` to journal the changes as the calling agent's.
+ *
+ * The edit takes no signal: once it runs, the call reports what it changed, and the servers
+ * are told of it (see {@link reconcileExecutedChanges}). `onApplied` gets each change's line of
+ * the result as the change lands; `onWritten` is called once the edit's writes are over, before
+ * the reconcile, with the error that stopped them, if any. An edit that fails after it changed
+ * files rejects with an {@link LspOutcomeError} that names those changes (they stay).
  */
 export async function applyWorkspaceEditWithLsp(
 	edit: WorkspaceEdit,
 	cwd: string,
-	options: { signal?: AbortSignal; recordFileChange?: RecordFileChange } = {},
+	options: {
+		recordFileChange?: RecordFileChange;
+		onApplied?: (line: string) => void;
+		onWritten?: (failure?: unknown) => void;
+	} = {},
 ): Promise<string[]> {
-	const { signal, recordFileChange } = options;
+	const { recordFileChange, onApplied, onWritten } = options;
 	const executed: ExecutedWorkspaceChange[] = [];
+	const appliedSoFar: string[] = [];
 	let applied: string[];
 	try {
 		({ applied } = await applyWorkspaceEdit(edit, cwd, {
-			onExecuted: change => executed.push(change),
+			onExecuted: (change, line) => {
+				executed.push(change);
+				appliedSoFar.push(line);
+				onApplied?.(line);
+			},
 			recordFileChange,
 		}));
 	} catch (err) {
-		// Best-effort: overlays for the mutated prefix must not stay stale, but
-		// reconciliation problems must not mask the original apply failure.
-		try {
-			await reconcileExecutedChanges(executed, cwd, signal);
-		} catch (reconcileErr) {
-			logger.warn("LSP overlay reconciliation after failed workspace edit failed", {
-				error: reconcileErr instanceof Error ? reconcileErr.message : String(reconcileErr),
-			});
-		}
-		throw err;
+		onWritten?.(err);
+		await reconcileExecutedChanges(executed, cwd);
+		if (appliedSoFar.length === 0) throw err;
+		throw new LspOutcomeError(
+			`Before it failed, the workspace edit made these changes, which stay: ${appliedSoFar.join("; ")}.`,
+			err,
+		);
 	}
-	await reconcileExecutedChanges(executed, cwd, signal);
+	onWritten?.();
+	await reconcileExecutedChanges(executed, cwd);
 	return applied;
 }
 
@@ -2573,16 +2642,14 @@ const WATCHED_FILES_NOTIFY_TIMEOUT_MS = 2_000;
  * This also covers sibling files that are not open text documents, such as generated
  * CSS modules or type files that another edited document imports immediately.
  *
- * The underlying stdin write drain is self-bounded by
- * {@link WATCHED_FILES_NOTIFY_TIMEOUT_MS}; only an abort of the caller's
- * `signal` rejects.
+ * Every caller announces a change it has already made, so the caller's abort
+ * does not stop the notice: a server left out keeps a stale view of the file for
+ * its next diagnostics. The notice is bounded only by its own
+ * {@link WATCHED_FILES_NOTIFY_TIMEOUT_MS}, so a call aborted after its change
+ * can wait up to that long for it. A failed delivery to a server is a debug
+ * log.
  */
-export async function notifyWorkspaceWatchedFiles(
-	cwd: string,
-	changes: readonly WatchedFileChange[],
-	signal?: AbortSignal,
-): Promise<void> {
-	throwIfAborted(signal);
+export async function notifyWorkspaceWatchedFiles(cwd: string, changes: readonly WatchedFileChange[]): Promise<void> {
 	if (changes.length === 0) return;
 
 	const workspace = path.resolve(cwd);
@@ -2593,8 +2660,7 @@ export async function notifyWorkspaceWatchedFiles(
 
 	// Name a file in another checkout the way its documents are opened.
 	const documentPaths = await Promise.all(changes.map(change => workspaceDocumentPath(cwd, change.filePath)));
-	const timeoutSignal = AbortSignal.timeout(WATCHED_FILES_NOTIFY_TIMEOUT_MS);
-	const sendSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+	const sendSignal = AbortSignal.timeout(WATCHED_FILES_NOTIFY_TIMEOUT_MS);
 	const results = await Promise.allSettled(
 		activeClients.map(async client => {
 			const served = await Promise.all(documentPaths.map(filePath => clientServesPath(client, filePath)));
@@ -2629,7 +2695,6 @@ export async function notifyWorkspaceWatchedFiles(
 			await refreshOpenFiles(client, sendSignal);
 		}),
 	);
-	throwIfAborted(signal);
 	for (const result of results) {
 		if (result.status === "rejected") {
 			logger.debug("LSP watched-files notification failed", { cwd, error: String(result.reason) });

@@ -205,6 +205,8 @@ interface PendingRun {
 	readonly provisional?: BashExecutionMessage | PythonExecutionMessage;
 	/** Immutable record that materialized the run's rows, if history restored it. */
 	readonly restoredFrom?: BashExecutionMessage | PythonExecutionMessage;
+	/** Whether the conversation that admitted the run is still the current one. */
+	isCurrentConversation?: () => boolean;
 }
 
 /** See the module docs. */
@@ -1178,7 +1180,24 @@ export class TranscriptPresenter {
 		} else {
 			block = this.#mountRun(pending);
 		}
-		return { block, record: recorded => message.set(recorded) };
+		return {
+			block,
+			record: recorded => message.set(recorded),
+			admitted: isCurrent => {
+				pending.isCurrentConversation = isCurrent;
+			},
+		};
+	}
+
+	/** The runs a reset keeps on screen: unfinished ones of the conversation that follows. A recorded run is replayed. */
+	liveExecRuns(): Set<TranscriptBlock> {
+		const live = new Set<TranscriptBlock>();
+		for (const block of this.#host.shell.transcript.blocks()) {
+			const pending = (block as EntryTagged)[kExecRun];
+			if (!pending || pending.run.status() !== "running" || pending.message.peek() !== pending.provisional) continue;
+			if (pending.isCurrentConversation?.() !== false) live.add(block);
+		}
+		return live;
 	}
 
 	/** Move the runs deferred while the agent streamed into the transcript. */

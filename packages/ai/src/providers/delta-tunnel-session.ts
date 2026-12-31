@@ -68,6 +68,11 @@ export interface DeltaTunnelRequest {
 	/** Owned by the session once the server accepted it: kept as the anchor and zeroed when that is dropped. */
 	body: Uint8Array;
 	signal?: AbortSignal;
+	/**
+	 * Runs as the last step before each attempt's frames go on the socket: after any wait for the connection, its
+	 * `HELLO` and the encoding. Throwing refuses the attempt with nothing sent, and keeps the socket.
+	 */
+	beforeSend?: () => void;
 }
 
 export interface DeltaTunnelResponse {
@@ -316,7 +321,6 @@ export class DeltaTunnelSession {
 			const maxFrame = limits.max_frame > 0 ? limits.max_frame : TUNNEL_DEFAULT_MAX_FRAME;
 			let anchor = options.anchors && limits.anchors ? this.#anchor : undefined;
 			for (;;) {
-				const seq = ++this.#seq;
 				const { base, keep, payload } = await this.#encode(request.body, anchor).catch(error => {
 					// An abort closes the session, which is what rejected the encode.
 					signal?.throwIfAborted();
@@ -328,6 +332,14 @@ export class DeltaTunnelSession {
 				if (payload.length > limits.max_body + TUNNEL_PAYLOAD_SLACK) {
 					throw new DeltaTunnelUnsentError("too_large", "request payload exceeds the tunnel limit");
 				}
+				if (request.beforeSend) {
+					// A check that refuses by aborting the request: nothing is on the wire, so the socket need not close.
+					signal?.removeEventListener("abort", onAbort);
+					request.beforeSend();
+					signal?.throwIfAborted();
+					signal?.addEventListener("abort", onAbort, { once: true });
+				}
+				const seq = ++this.#seq;
 				const frames = tunnelRequestFrames(
 					seq,
 					{
@@ -743,6 +755,8 @@ export class DeltaTunnelSessions {
 				// Something on the path refuses messages this session's requests need: don't fail every turn on it.
 				const code = closeCodeOf(error);
 				if (code === 1009 || code === TunnelCloseCode.TooLarge) owned.httpOnly = true;
+				// A send check that refused by aborting keeps the socket: it idles out like one after a turn.
+				if (leased.session.reusable) leased.session.onIdle?.();
 				throw error;
 			}
 			if (error.reason === "socket") {

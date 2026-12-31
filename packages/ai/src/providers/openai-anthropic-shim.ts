@@ -95,6 +95,7 @@ export function streamOpenAIAnthropicShim(
 					stopSequences: options?.stopSequences,
 					maxTokens: options?.maxTokens ?? model.maxTokens ?? undefined,
 					signal: options?.signal,
+					retryRateLimits: options?.retryRateLimits,
 					headers: mergedHeaders,
 					cacheRetention: config.forwardCacheOptions ? options?.cacheRetention : undefined,
 					metadata: config.forwardCacheOptions ? options?.metadata : undefined,
@@ -111,6 +112,7 @@ export function streamOpenAIAnthropicShim(
 					thinkingBudgetTokens: thinkingBudget,
 					reasoning: config.anthropicThinkingMode ? reasoningEffort : undefined,
 					toolChoice: mapAnthropicToolChoice(options?.toolChoice),
+					toolFreeTurn: options?.toolFreeTurn,
 					serviceTier: options?.serviceTier,
 					waitForTerminalDrain: options?.waitForTerminalDrain,
 				});
@@ -145,6 +147,7 @@ export function streamOpenAIAnthropicShim(
 					maxHttpAttempts: options?.maxHttpAttempts,
 					maxRetryDelayMs: options?.maxRetryDelayMs,
 					signal: options?.signal,
+					retryRateLimits: options?.retryRateLimits,
 					headers: mergedHeaders,
 					cacheRetention: config.forwardCacheOptions ? options?.cacheRetention : undefined,
 					metadata: config.forwardCacheOptions ? options?.metadata : undefined,

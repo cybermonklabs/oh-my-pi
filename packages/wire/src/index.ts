@@ -120,6 +120,7 @@ export interface SessionHeader {
 
 export interface EntryBase {
 	id: string;
+	/** Nearest ancestor the host sends in replication frames; transcript reads retain the file's own links. */
 	parentId: string | null;
 	timestamp: string;
 }
@@ -137,7 +138,10 @@ export interface CustomMessageEntry extends EntryBase {
 	display: boolean;
 }
 
-/** Bookkeeping in raw subagent transcripts; not broadcast as live collab entries. */
+/**
+ * Bookkeeping, never rendered as a row. Collab sends two kinds: the context notebook, and live only an
+ * `entry_patch` record, which sets fields on entries a guest already holds. Raw subagent transcripts hold others.
+ */
 export interface CustomEntry extends EntryBase {
 	type: "custom";
 	customType: string;
@@ -148,6 +152,7 @@ export interface CompactionEntry extends EntryBase {
 	type: "compaction";
 	summary: string;
 	shortSummary?: string;
+	/** In replication frames, the first kept entry the host actually sends. */
 	firstKeptEntryId: string;
 	tokensBefore: number;
 	tokensAfter?: number;
@@ -173,6 +178,11 @@ export interface ThinkingLevelChangeEntry extends EntryBase {
 	thinkingLevel?: string | null;
 }
 
+/** A /clear boundary; context starts after the newest one, without a visible row. */
+export interface ResetBoundaryEntry extends EntryBase {
+	type: "reset_boundary";
+}
+
 export type SessionEntry =
 	| MessageEntry
 	| CustomMessageEntry
@@ -180,7 +190,8 @@ export type SessionEntry =
 	| CompactionEntry
 	| BranchSummaryEntry
 	| ModelChangeEntry
-	| ThinkingLevelChangeEntry;
+	| ThinkingLevelChangeEntry
+	| ResetBoundaryEntry;
 
 /** customType of collab guest prompts injected on the host. */
 export const COLLAB_PROMPT_MESSAGE_TYPE = "collab-prompt";

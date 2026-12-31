@@ -495,11 +495,21 @@ export const HQ_EDGE_FRAMES = 3;
  *  undercounting a high-res archive at the raised {@link MAX_FRAMES_DEFAULT}. */
 export const FRAME_TOKEN_ESTIMATE = 5024;
 
-/** Conservative upper bound for one persisted frame's base64 payload. The
- *  measured high-res Anthropic `8x13`/`11on16` PNG frames sit around 159 KB;
- *  170 KB leaves margin for denser glyph pages without permitting multi-MB
- *  standing request bodies at large context windows. */
-export const FRAME_DATA_BYTES_ESTIMATE = 170_000;
+/** Conservative upper bound for one persisted frame's base64 payload at
+ *  {@link FRAME_DATA_BYTES_EDGE}, about 10% over the heaviest page measured.
+ *  Pages are drawn with a TrueType face whose glyph edges are grey, not with a
+ *  1-bit pixel font, so they weigh up to about 1.9 times what pixel-font pages
+ *  did (157 KB). Measured on 1932px `11on16-bw` pages, the high-res Anthropic
+ *  shape, of dense code, prose, JSON and coding-session transcript text: the
+ *  heaviest page was 295,484 bytes with the bundled DejaVu Sans Mono subset and
+ *  290,492 with Liberation Mono. `8on16-bw` pages of the densest text weigh as
+ *  much, and at 1568px every area-priced variant stayed under its scaled charge. */
+export const FRAME_DATA_BYTES_ESTIMATE = 325_000;
+
+/** {@link FRAME_DATA_BYTES_ESTIMATE} for `8on22-bw`, whose extra leading leaves
+ *  more pixel rows blank: about 10% over its heaviest page measured, 202,624
+ *  bytes of coding-session transcript text at 1932px (140,572 at 1568px). */
+const FRAME_DATA_BYTES_ESTIMATE_8ON22 = 225_000;
 
 /** Frame edge {@link FRAME_DATA_BYTES_ESTIMATE} was measured at. */
 const FRAME_DATA_BYTES_EDGE = 1932;
@@ -508,8 +518,14 @@ const FRAME_DATA_BYTES_EDGE = 1932;
  *  an unmeasured backend can accept the HTTP body and still fail mid-stream
  *  with opaque 5xx errors. Keep this independent from visual-token budgeting:
  *  a 1M-token model can afford 70 images on paper, but not the resulting
- *  ~11 MB JSON payload on every turn. */
-export const DEFAULT_FRAME_DATA_BYTES_BUDGET = 3_000_000;
+ *  JSON payload on every turn (11.6 MB of pixel-font pages in #3792). The cap holds 17 frames at
+ *  {@link FRAME_DATA_BYTES_ESTIMATE}, as 3 MB held 17 at the 170 KB estimate
+ *  of pixel-font pages: the frame count and its token price stay, only each
+ *  frame got heavier. One gateway was measured at this size: Claude Opus 5.6
+ *  read 17 of the heaviest pages (5.03 MB) whole, also with 4 more images
+ *  (10.8 MB), and Fable 5.2 read 20 pages of source code (5.23 MB) whole.
+ *  Every other address without its own rule gets this cap unmeasured. */
+export const DEFAULT_FRAME_DATA_BYTES_BUDGET = 5_700_000;
 
 /** Base64 image bytes the archive frames riding every request to `model` may
  *  carry: half the deployment's inline-image byte budget, else
@@ -521,17 +537,21 @@ export function frameDataBytesBudget(model: Model | undefined): number {
 	return inlineBudget === undefined ? DEFAULT_FRAME_DATA_BYTES_BUDGET : Math.floor(inlineBudget / 2);
 }
 
-/** Default edge variants whose frames shrink with pixel area. Inkier variants
- *  keep the full {@link FRAME_DATA_BYTES_ESTIMATE} at any frame size. */
-const AREA_PRICED_VARIANTS: readonly ShapeGeometry[] = [SHAPE_VARIANTS["8on22-bw"], SHAPE_VARIANTS["11on16-bw"]];
+/** Default edge variants whose frames shrink with pixel area, with their charge at
+ *  {@link FRAME_DATA_BYTES_EDGE}. Inkier variants keep the full
+ *  {@link FRAME_DATA_BYTES_ESTIMATE} at any frame size. */
+const AREA_PRICED_VARIANTS: readonly { geometry: ShapeGeometry; edgeBytes: number }[] = [
+	{ geometry: SHAPE_VARIANTS["8on22-bw"], edgeBytes: FRAME_DATA_BYTES_ESTIMATE_8ON22 },
+	{ geometry: SHAPE_VARIANTS["11on16-bw"], edgeBytes: FRAME_DATA_BYTES_ESTIMATE },
+];
 
 /** Frame-count cap a `budget` of base64 bytes implies for frames rendered by
- *  `shape`. {@link AREA_PRICED_VARIANTS} below {@link FRAME_DATA_BYTES_EDGE} are charged
- *  {@link FRAME_DATA_BYTES_ESTIMATE} scaled by pixel area; every other shape
- *  pays the full estimate. */
+ *  `shape`. {@link AREA_PRICED_VARIANTS} up to {@link FRAME_DATA_BYTES_EDGE} are charged
+ *  their own edge charge scaled by pixel area; larger frames and every other shape
+ *  pay the full {@link FRAME_DATA_BYTES_ESTIMATE}. */
 export function maxFramesForDataBudget(shape: ShapeGeometry, budget: number): number {
-	const areaPriced = AREA_PRICED_VARIANTS.some(
-		variant =>
+	const priced = AREA_PRICED_VARIANTS.find(
+		({ geometry: variant }) =>
 			variant.cellWidth === shape.cellWidth &&
 			variant.cellHeight === shape.cellHeight &&
 			variant.wideCells === shape.wideCells &&
@@ -540,8 +560,10 @@ export function maxFramesForDataBudget(shape: ShapeGeometry, budget: number): nu
 			variant.columns === shape.columns &&
 			variant.lineRepeat === shape.lineRepeat,
 	);
-	const areaRatio = areaPriced ? (shape.frameSize / FRAME_DATA_BYTES_EDGE) ** 2 : 1;
-	const frameBytes = Math.min(FRAME_DATA_BYTES_ESTIMATE, Math.ceil(FRAME_DATA_BYTES_ESTIMATE * areaRatio));
+	const frameBytes =
+		priced && shape.frameSize <= FRAME_DATA_BYTES_EDGE
+			? Math.ceil(priced.edgeBytes * (shape.frameSize / FRAME_DATA_BYTES_EDGE) ** 2)
+			: FRAME_DATA_BYTES_ESTIMATE;
 	return Math.max(1, Math.floor(budget / frameBytes));
 }
 
@@ -2169,6 +2191,230 @@ export function capFrameDataBytes(blocks: UserContentBlock[], maxFrameDataBytes:
 	}
 	flushOmitted();
 	return capped;
+}
+
+// ============================================================================
+// Redrawing stored frames
+// ============================================================================
+
+/** Frame edges declared by the shape table. A catalog rule, a configured
+ *  `frameSize` or a host's image edge can pick any other candidate edge. */
+const KNOWN_FRAME_SIZES: ReadonlySet<number> = new Set([
+	...Object.values(SHAPE_VARIANTS).map(variant => variant.frameSize),
+	FRAME_SIZE,
+]);
+
+const VARIANT_GEOMETRIES: readonly ShapeGeometry[] = Object.values(SHAPE_VARIANTS);
+
+/** `base` at frame edge `size`, as a shape {@link render} draws. */
+function shapeAt(base: ShapeGeometry, size: number): Shape {
+	return { ...base, frameSize: size, frameTokenEstimate: FRAME_TOKEN_ESTIMATE };
+}
+
+/** The shape table's geometries that fit `frame`'s recorded ink, line repeat,
+ *  layout and dimming. The installed-font renderer has no per-shape font. */
+function frameGeometries(frame: Frame): ShapeGeometry[] {
+	const legacy = SHAPE_VARIANTS["5x8-sent"];
+	const ink = frame.variant ?? legacy.variant;
+	const lineRepeat = frame.lineRepeat ?? legacy.lineRepeat;
+	return VARIANT_GEOMETRIES.filter(
+		base =>
+			base.variant === ink &&
+			base.lineRepeat === lineRepeat &&
+			(base.columns ?? 1) === (frame.columns ?? 1) &&
+			(base.stopwordDim ?? false) === (frame.stopwordDim ?? false),
+	);
+}
+
+/** Frame edges at which `base` lays out `frame`'s recorded columns and rows. */
+function frameSizes(frame: Frame, base: ShapeGeometry): number[] {
+	// A doc frame's columns are `(gridCols - DOC_GUTTER) / 2` rounded down, so two grid widths give one count.
+	const gridCols = base.columns === 2 ? 2 * frame.cols + DOC_GUTTER : frame.cols;
+	const gridColsSpan = base.columns === 2 ? 2 : 1;
+	const rowPitch = base.cellHeight * base.lineRepeat;
+	const low = Math.max(gridCols * base.cellWidth, frame.rows * rowPitch);
+	const high = Math.min((gridCols + gridColsSpan) * base.cellWidth, (frame.rows + 1) * rowPitch);
+	const sizes: number[] = [];
+	for (let size = low; size < high; size++) {
+		const laid = geometry(shapeAt(base, size));
+		if (laid.cols === frame.cols && laid.rows === frame.rows) sizes.push(size);
+	}
+	return sizes;
+}
+
+/** Frame edges that lay out every frame of `frames` at its recorded columns
+ *  and rows, the edges snapcompact picks by itself first. */
+function archiveFrameSizes(frames: readonly Frame[]): number[] {
+	let common: number[] | undefined;
+	for (const frame of frames) {
+		const sizes = new Set(frameGeometries(frame).flatMap(base => frameSizes(frame, base)));
+		common = (common ?? [...sizes]).filter(size => sizes.has(size));
+		if (common.length === 0) return [];
+	}
+	return (common ?? []).sort((a, b) => Number(KNOWN_FRAME_SIZES.has(b)) - Number(KNOWN_FRAME_SIZES.has(a)) || a - b);
+}
+
+/** Every shape that draws `frame` at frame edge `size` with its recorded columns
+ *  and rows. Two cells can give one grid at a small edge (an `8x13` cell and an
+ *  `8on16` cell both give 8 by 4 at 64 px), so each is a candidate. */
+function frameShapes(frame: Frame, size: number): Shape[] {
+	return frameGeometries(frame)
+		.map(base => shapeAt(base, size))
+		.filter(shape => {
+			const laid = geometry(shape);
+			return laid.cols === frame.cols && laid.rows === frame.rows;
+		});
+}
+
+function isInkToggle(ch: string | undefined): boolean {
+	return ch === DIM_ON || ch === DIM_OFF;
+}
+
+/**
+ * The imaged middle of a grid archive cut into one slice per frame: the
+ * frame's recorded count of printed characters, then the zero-width ink
+ * toggles up to the next printed one (pagination leaves them on the earlier
+ * page). `undefined` unless the counts consume the middle exactly.
+ */
+function gridSlices(middle: string, frames: readonly Frame[]): string[] | undefined {
+	const chars = [...middle];
+	const slices: string[] = [];
+	let start = 0;
+	for (const frame of frames) {
+		let end = start;
+		let printed = 0;
+		while (end < chars.length && printed < frame.chars) {
+			if (!isInkToggle(chars[end])) printed++;
+			end++;
+		}
+		if (printed < frame.chars) return undefined;
+		while (end < chars.length && isInkToggle(chars[end])) end++;
+		slices.push(chars.slice(start, end).join(""));
+		start = end;
+	}
+	return start === chars.length ? slices : undefined;
+}
+
+/**
+ * The imaged middle of a two-column archive cut into its pages, each wrapped
+ * alone. {@link compact} keeps a doc archive's pages as their words, one space
+ * between lines and one between pages, and may have dropped pages between the
+ * first and the newest, so wrapping the whole middle again would pull the next
+ * kept page's first words onto a page's short last line. Every page but the
+ * newest holds `2 * rows` lines, so its run in the middle is its printed
+ * characters plus the one space each line break became; the newest page is
+ * the rest. `undefined` unless every page wraps back to its recorded lines.
+ */
+function docSlices(middle: string, frames: readonly Frame[]): string[] | undefined {
+	const docShape: ShapeGeometry = SHAPE_VARIANTS["doc-8on16-bw"];
+	const wideCells = usesWideCells(docShape);
+	const chars = [...middle];
+	const pages: string[] = [];
+	let start = 0;
+	for (const [index, frame] of frames.entries()) {
+		const newest = index === frames.length - 1;
+		const lines = 2 * frame.rows;
+		let end = chars.length;
+		if (!newest) {
+			const visible = frame.chars + lines - 1;
+			let seen = 0;
+			end = start;
+			while (end < chars.length && seen < visible) {
+				if (!isInkToggle(chars[end])) seen++;
+				end++;
+			}
+			while (end < chars.length && isInkToggle(chars[end])) end++;
+			if (seen < visible || chars[end] !== " ") return undefined;
+		}
+		const wrapped = wrap(chars.slice(start, end).join(""), frame.cols, wideCells);
+		if (!newest && wrapped.length !== lines) return undefined;
+		pages.push(wrapped.join("\n"));
+		start = end + 1;
+	}
+	return pages;
+}
+
+/**
+ * Every frame's page as {@link compact} handed it to {@link render}, cut back
+ * out of the archive's kept source, oldest first. Each page opens with the ink
+ * state the previous one left, as {@link compact} drew it. `undefined` when the
+ * source does not split into the recorded frames.
+ */
+function framePages(archive: Archive): string[] | undefined {
+	const { text, frames } = archive;
+	const head = archive.textHead ?? "";
+	const tail = archive.textTail ?? "";
+	if (!text || text.length < head.length + tail.length || !text.startsWith(head) || !text.endsWith(tail)) {
+		return undefined;
+	}
+	const middle = text.slice(head.length, text.length - tail.length);
+	const doc = frames.filter(frame => frame.columns === 2).length;
+	if (doc !== 0 && doc !== frames.length) return undefined;
+	const slices = doc === 0 ? gridSlices(middle, frames) : docSlices(middle, frames);
+	if (!slices || slices.length !== frames.length) return undefined;
+	let dimOpen = head.lastIndexOf(DIM_ON) > head.lastIndexOf(DIM_OFF);
+	return slices.map((slice, index) => {
+		const page = dimOpen ? DIM_ON + slice : slice;
+		dimOpen = page.lastIndexOf(DIM_ON) > page.lastIndexOf(DIM_OFF);
+		return archive.frames[index]?.stopwordDim ? dimStopwords(page) : page;
+	});
+}
+
+/** Missing frames tried at every candidate edge before the archive is taken not to draw again. */
+const REDRAW_SETTLE_ATTEMPTS = 3;
+
+/**
+ * Draw the frames at `indexes` again from the archive's kept source text
+ * ({@link Archive.text}), for frames whose stored PNG is gone. Each page is cut
+ * back out of the text in frame order and drawn with its frame's recorded
+ * ink, line repeat and layout, using one installed face for the whole archive,
+ * at a frame edge that lays out every frame's recorded columns and rows.
+ * `matches` says whether a drawn PNG (base64) is stored frame `index`; only
+ * those are returned. One archive draws all its frames at one edge: the first
+ * missing frame that matches at some edge settles it, after up to
+ * {@link REDRAW_SETTLE_ATTEMPTS} frames that match at none, and the others are
+ * drawn at that edge alone.
+ */
+export async function redrawFrames(
+	archive: Archive,
+	indexes: readonly number[],
+	matches: (index: number, data: string) => boolean,
+): Promise<Map<number, string>> {
+	const redrawn = new Map<number, string>();
+	const pages = indexes.length > 0 && archive.text ? framePages(archive) : undefined;
+	if (!pages) return redrawn;
+	// Compact selects one face for the imaged middle, not one per page.
+	const fit = await fitForFrames(pages.join(""));
+	if (!fit) return redrawn;
+	const draw = async (index: number, size: number): Promise<boolean> => {
+		const frame = archive.frames[index];
+		const page = pages[index];
+		if (!frame || page === undefined) return false;
+		const text = applyFit(page, fit);
+		for (const shape of frameShapes(frame, size)) {
+			const { data } = await renderWithFont(text, shape, size, fit.fontId);
+			if (!matches(index, data)) continue;
+			redrawn.set(index, data);
+			return true;
+		}
+		return false;
+	};
+	const sizes = archiveFrameSizes(archive.frames);
+	const tried = new Set<number>();
+	let edge: number | undefined;
+	for (const index of indexes.slice(0, REDRAW_SETTLE_ATTEMPTS)) {
+		tried.add(index);
+		for (const size of sizes) {
+			if (!(await draw(index, size))) continue;
+			edge = size;
+			break;
+		}
+		if (edge !== undefined) break;
+	}
+	if (edge === undefined) return redrawn;
+	const settled = edge;
+	await Promise.all(indexes.filter(index => !tried.has(index)).map(index => draw(index, settled)));
+	return redrawn;
 }
 
 // ============================================================================

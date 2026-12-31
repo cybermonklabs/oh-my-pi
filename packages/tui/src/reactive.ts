@@ -59,8 +59,11 @@ const CHECK = 1;
 const DIRTY = 2;
 type State = typeof CLEAN | typeof CHECK | typeof DIRTY;
 
-/** Upper bound on effect reruns in one flush; exceeding it means an effect writes what it reads. */
-const MAX_FLUSH_RUNS = 100_000;
+/**
+ * Upper bound on the waves of one flush, each the effects that the wave before it made stale; exceeding it means an
+ * effect writes what it reads. The effects of one wave have no bound: a long transcript has more than any fits.
+ */
+const MAX_FLUSH_WAVES = 100_000;
 
 const kAccessor = Symbol("jsx.accessor");
 
@@ -209,9 +212,14 @@ function flush(): void {
 	let errors: unknown[] | undefined;
 	try {
 		// Writes during a run append behind the rest of the current wave.
+		let waves = 1;
+		let waveEnd = pendingEffects.length;
 		for (let i = 0; i < pendingEffects.length; i++) {
-			if (i === MAX_FLUSH_RUNS) {
-				throw new Error("reactive flush did not settle: an effect keeps writing a signal it reads");
+			if (i === waveEnd) {
+				if (waves++ === MAX_FLUSH_WAVES) {
+					throw new Error("reactive flush did not settle: an effect keeps writing a signal it reads");
+				}
+				waveEnd = pendingEffects.length;
 			}
 			const effect = pendingEffects[i]!;
 			if (effect.disposed) continue;

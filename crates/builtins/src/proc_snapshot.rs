@@ -175,7 +175,7 @@ fn procargs2_strings(buffer: &[u8]) -> Option<(usize, impl Iterator<Item = &[u8]
 #[cfg(target_os = "linux")]
 pub mod sys {
 	use std::{
-		fs,
+		fs, io,
 		os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
 		str::{FromStr, SplitWhitespace},
 	};
@@ -189,15 +189,59 @@ pub mod sys {
 			.filter_map(|entry| entry.file_name().to_str()?.parse().ok())
 	}
 
-	/// Opens a pidfd on whichever process holds `pid` now; callers pin identity
-	/// by re-checking [`start_time`] after the open.
-	pub fn open_pidfd(pid: i32) -> Option<OwnedFd> {
+	/// What [`pidfd_open`] gave.
+	#[derive(Debug)]
+	pub enum Pidfd {
+		/// A pidfd of whichever process holds the pid now; callers pin
+		/// identity by re-checking [`start_time`] after the open.
+		Open(OwnedFd),
+		/// No process has the pid: `ESRCH`, or before Linux 6.16 an `EINVAL`
+		/// for a pid no task has ([`pidfd_open`]).
+		Gone,
+		/// This system gives no pidfd: `ENOSYS` (kernels before 5.3) or
+		/// `EPERM` (a seccomp or LSM filter).
+		Unavailable,
+	}
+
+	/// `pidfd_open(pid, 0)`: a pidfd of whichever process holds `pid` now, or
+	/// what kept it from one ([`Pidfd::Gone`], [`Pidfd::Unavailable`]).
+	///
+	/// A process that exited and was reaped is gone, however the kernel says
+	/// it: `ESRCH` when nothing uses the pid any more. Before Linux 6.16 the
+	/// kernel says `EINVAL` when the pid still names a process group or a
+	/// session whose leader was reaped while members remain
+	/// (`pidfd_prepare` in kernel/fork.c: no task leads a thread group with
+	/// the pid); a session sweep meets it when the leader it read running is
+	/// reaped before the signal goes out. The same `EINVAL` also comes for
+	/// the pid of a thread that leads no process, so it is gone only when no
+	/// task has the pid: `kill(pid, 0)` fails with `ESRCH`. Linux 6.16 says
+	/// `ESRCH` for the reaped leader and `ENOENT` for the thread.
+	///
+	/// # Errors
+	///
+	/// Any other `pidfd_open` failure: the thread's `EINVAL` or `ENOENT`
+	/// among them.
+	pub fn pidfd_open(pid: i32) -> io::Result<Pidfd> {
 		// SAFETY: pidfd_open takes scalar arguments and returns a new owned fd.
 		let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-		(fd >= 0).then(|| {
+		if fd >= 0 {
 			// SAFETY: a successful pidfd_open returned a uniquely owned descriptor.
-			unsafe { OwnedFd::from_raw_fd(fd as i32) }
-		})
+			return Ok(Pidfd::Open(unsafe { OwnedFd::from_raw_fd(fd as i32) }));
+		}
+		let error = io::Error::last_os_error();
+		match error.raw_os_error() {
+			Some(libc::ESRCH) => Ok(Pidfd::Gone),
+			Some(libc::EINVAL) if pid > 0 && no_task(pid) => Ok(Pidfd::Gone),
+			Some(libc::ENOSYS | libc::EPERM) => Ok(Pidfd::Unavailable),
+			_ => Err(error),
+		}
+	}
+
+	/// Whether no task has the pid `pid`: `kill(pid, 0)` fails with `ESRCH`.
+	fn no_task(pid: i32) -> bool {
+		// SAFETY: signal 0 sends nothing; it only checks the pid.
+		let refused = unsafe { libc::kill(pid, 0) } != 0;
+		refused && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 	}
 
 	/// Sends `signal` through `pidfd`, which can never reach a recycled pid.
@@ -222,8 +266,19 @@ pub mod sys {
 		Some(stat[stat.rfind(')')? + 1..].split_whitespace())
 	}
 
+	/// `path` read whole, with bytes that are no UTF-8 replaced: a process
+	/// name (`comm`, cut by the kernel at 15 bytes) may be anything, and
+	/// must not hide the fields after it.
+	pub(crate) fn read_lossy(path: impl AsRef<std::path::Path>) -> Option<String> {
+		let bytes = fs::read(path).ok()?;
+		Some(String::from_utf8(bytes).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
+	}
+
+	/// Field `index` after the command name. The stat is read as bytes: a
+	/// process's name may hold any bytes (the kernel cuts it at 15 bytes,
+	/// inside a character too), and must not hide the fields after it.
 	fn stat_field<T: FromStr>(pid: i32, index: usize) -> Option<T> {
-		stat_fields(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)?
+		stat_fields(&read_lossy(format!("/proc/{pid}/stat"))?)?
 			.nth(index)?
 			.parse()
 			.ok()
@@ -421,10 +476,11 @@ mod proc_snapshot {
 			self.stat.state
 		}
 
-		/// Whether this is an exited process its parent has not reaped yet, read
-		/// from the snapshot alone.
+		/// Whether the snapshot shows this process as exited, with no fresh read
+		/// of `/proc`: not yet reaped by its parent (`Z`), or being released
+		/// (`X`, dead). See `has_exited`.
 		pub const fn is_zombie(&self) -> bool {
-			self.stat.state == 'Z'
+			has_exited(&self.stat)
 		}
 
 		pub const fn start_time(&self) -> u64 {
@@ -445,11 +501,13 @@ mod proc_snapshot {
 			self.stat.comm.clone()
 		}
 
+		/// Whether the process still runs. A leader that reads `Z` with
+		/// `num_threads` above one exited before another thread of its
+		/// process. Linux and gVisor count the exited leader and every thread
+		/// not yet released, including threads exiting or held by a tracer.
 		pub fn status(&self) -> ProcessStatus {
 			match read_stat(self.pid) {
-				Some(stat) if stat.start_time == self.stat.start_time && stat.state != 'Z' => {
-					ProcessStatus::Running
-				},
+				Some(stat) if still_runs(&stat, self.stat.start_time) => ProcessStatus::Running,
 				_ => ProcessStatus::Exited,
 			}
 		}
@@ -459,7 +517,7 @@ mod proc_snapshot {
 			if signal == 0 {
 				return alive();
 			}
-			let Some(pidfd) = sys::open_pidfd(self.pid) else {
+			let Ok(sys::Pidfd::Open(pidfd)) = sys::pidfd_open(self.pid) else {
 				return false;
 			};
 			if !alive() {
@@ -518,7 +576,7 @@ mod proc_snapshot {
 		};
 		entries
 			.flatten()
-			.filter_map(|entry| parse_stat(&fs::read_to_string(entry.path().join("stat")).ok()?))
+			.filter_map(|entry| parse_stat(&sys::read_lossy(entry.path().join("stat"))?))
 			.map(|stat| {
 				let seconds = |value: u64| ticks.map(|ticks| Duration::from_secs_f64(value as f64 / ticks));
 				// A thread started within the current clock tick has no elapsed time
@@ -546,7 +604,7 @@ mod proc_snapshot {
 	}
 
 	fn read_stat(pid: i32) -> Option<Stat> {
-		parse_stat(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+		parse_stat(&sys::read_lossy(format!("/proc/{pid}/stat"))?)
 	}
 
 	fn parse_stat(content: &str) -> Option<Stat> {
@@ -575,8 +633,23 @@ mod proc_snapshot {
 		})
 	}
 
+	/// Whether `stat`, a fresh read of a process, is still the process that
+	/// started at `start_time` and has not exited (`has_exited`).
+	fn still_runs(stat: &Stat, start_time: u64) -> bool {
+		stat.start_time == start_time && !has_exited(stat)
+	}
+
+	/// Whether the whole process has exited. `Z` with more than one thread
+	/// is an exited leader of a process that still runs. `X` is dead
+	/// regardless of the thread count (`task_state_array` in fs/proc/array.c;
+	/// `wait_task_zombie` and `exit_notify` in kernel/exit.c). gVisor uses
+	/// `X (dead)` for its dead tasks too (pkg/sentry/kernel/task_sched.go).
+	const fn has_exited(stat: &Stat) -> bool {
+		stat.state == 'X' || (stat.state == 'Z' && stat.threads <= 1)
+	}
+
 	fn status_ids(pid: i32, prefix: &str) -> Option<(u32, u32)> {
-		let content = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+		let content = sys::read_lossy(&format!("/proc/{pid}/status"))?;
 		let mut ids = content
 			.lines()
 			.find(|line| line.starts_with(prefix))?
@@ -606,6 +679,48 @@ mod proc_snapshot {
 		u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
 			.ok()
 			.filter(|v| *v > 0)
+	}
+
+	#[cfg(test)]
+	mod tests {
+		use super::{ProcInfo, parse_stat, still_runs};
+
+		fn stat_line(state: &str) -> String {
+			format!("4242 (sleep) {state} 1 4242 4242 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 987654 0 0\n")
+		}
+
+		/// A process read between its parent's wait and its release shows `X`
+		/// (dead). It has exited, as a zombie has: `status` reports it `Exited`,
+		/// not `Running`, and a snapshot reports it a zombie, so `pkill`'s guard
+		/// does not count it among the processes to signal.
+		#[test]
+		fn a_dead_process_has_exited() {
+			let snapshot = |stat| ProcInfo { pid: 4242, stat, args: Vec::new(), uid: None, gid: None };
+			for state in ["X", "Z"] {
+				let stat = parse_stat(&stat_line(state)).expect("parses");
+				assert!(!still_runs(&stat, 987_654), "state {state} reads as running");
+				assert!(snapshot(stat).is_zombie(), "a snapshot reads state {state} as not exited");
+			}
+			let running = parse_stat(&stat_line("R")).expect("parses");
+			assert!(still_runs(&running, 987_654), "the control: a running process");
+			assert!(!still_runs(&running, 987_655), "the control: another process at the pid");
+			assert!(!snapshot(running).is_zombie(), "the control: a running process in a snapshot");
+		}
+
+		/// A leader that reads `Z` with another thread of its process left
+		/// still runs; `X` (dead) has exited whatever the thread count.
+		#[test]
+		fn a_zombie_leader_with_another_thread_still_runs() {
+			let runs = |state: &str, threads: u32| {
+				let line = format!(
+					"4242 (sleep) {state} 1 4242 4242 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 {threads} 0 987654 0 0\n"
+				);
+				still_runs(&parse_stat(&line).expect("parses"), 987_654)
+			};
+			assert!(runs("Z", 2), "the leader exited, a thread runs");
+			assert!(!runs("Z", 1), "only the exited leader is left");
+			assert!(!runs("X", 2), "X (dead) has exited");
+		}
 	}
 }
 
@@ -720,15 +835,66 @@ pub mod sys {
 	/// only fields at the `KP_*` offsets are read. sysctl requires room for
 	/// the full record.
 	#[repr(C, align(8))]
-	struct KinfoProc([u8; 648]);
+	pub struct KinfoProc([u8; 648]);
 	/// Offset of `kp_proc.p_un.__p_starttime` (a `timeval`).
 	const KP_STARTTIME: usize = 0;
+	/// Offset of `kp_proc.p_stat` (a `char`).
+	const KP_STAT: usize = 36;
 	/// Offset of `kp_proc.p_sigignore` (a `sigset_t`).
 	const KP_SIGIGNORE: usize = 232;
+	/// Offset of `kp_proc.p_comm` (`MAXCOMLEN + 1` bytes).
+	const KP_COMM: usize = 243;
+	/// Offset of `kp_eproc.e_ppid` (a `pid_t`).
+	const KP_PPID: usize = 560;
+	/// Offset of `kp_eproc.e_pgid` (a `pid_t`).
+	const KP_PGID: usize = 564;
+
+	impl KinfoProc {
+		fn word(&self, offset: usize) -> [u8; 4] {
+			let mut word = [0; 4];
+			word.copy_from_slice(&self.0[offset..offset + 4]);
+			word
+		}
+
+		pub fn ppid(&self) -> i32 {
+			i32::from_ne_bytes(self.word(KP_PPID))
+		}
+
+		pub fn pgid(&self) -> i32 {
+			i32::from_ne_bytes(self.word(KP_PGID))
+		}
+
+		/// The scheduling state, numbered as `pbi_status` is.
+		pub fn status(&self) -> u32 {
+			u32::from(self.0[KP_STAT])
+		}
+
+		/// The command name, cut by the kernel to 16 bytes.
+		pub fn comm(&self) -> &[u8] {
+			let comm = &self.0[KP_COMM..KP_COMM + libc::MAXCOMLEN + 1];
+			comm.split(|&byte| byte == 0).next().unwrap_or(comm)
+		}
+
+		/// The start time in seconds and microseconds: the kernel's own value,
+		/// which `pbi_start_tvsec` and `pbi_start_tvusec` give too.
+		pub fn start_time(&self) -> Option<(u64, u64)> {
+			// SAFETY: the record holds a timeval at this offset; the read does not
+			// rely on the byte array's alignment.
+			let start = unsafe {
+				ptr::read_unaligned(self.0[KP_STARTTIME..].as_ptr().cast::<libc::timeval>())
+			};
+			Some((u64::try_from(start.tv_sec).ok()?, u64::try_from(start.tv_usec).ok()?))
+		}
+
+		fn ignores(&self, signal: libc::c_int) -> bool {
+			u32::from_ne_bytes(self.word(KP_SIGIGNORE)) & (1 << (signal - 1)) != 0
+		}
+	}
 
 	/// `pid`'s `kinfo_proc` from `sysctl(KERN_PROC_PID)`, readable for any
-	/// user's process.
-	fn kinfo_proc(pid: i32) -> Option<KinfoProc> {
+	/// user's process. One call fills all of it, so its fields are of one
+	/// process even when the pid is being reused.
+	pub fn kinfo_proc(pid: i32) -> Option<KinfoProc> {
 		let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
 		let mut info = KinfoProc([0; 648]);
 		let mut size = size_of::<KinfoProc>();
@@ -749,21 +915,13 @@ pub mod sys {
 	/// BSD `ps` reads this record to get start times even when libproc denies
 	/// full BSD info for another user's process.
 	pub(super) fn bsd_start_time(pid: i32) -> Option<(u64, u64)> {
-		let info = kinfo_proc(pid)?;
-		// SAFETY: the record holds a timeval at this offset; the read does not
-		// rely on the byte array's alignment.
-		let start = unsafe {
-			ptr::read_unaligned(info.0[KP_STARTTIME..].as_ptr().cast::<libc::timeval>())
-		};
-		Some((u64::try_from(start.tv_sec).ok()?, u64::try_from(start.tv_usec).ok()?))
+		kinfo_proc(pid)?.start_time()
 	}
 
 	/// Whether `pid` ignores `SIGHUP` (`kp_proc.p_sigignore`), as `nohup`
-	/// leaves it; `None` when the process is gone.
+	/// leaves it; `None` when its record cannot be read, as once it is gone.
 	pub fn ignores_hangup(pid: i32) -> Option<bool> {
-		let info = kinfo_proc(pid)?;
-		let mask: [u8; 4] = info.0[KP_SIGIGNORE..KP_SIGIGNORE + 4].try_into().ok()?;
-		Some(u32::from_ne_bytes(mask) & (1 << (libc::SIGHUP - 1)) != 0)
+		Some(kinfo_proc(pid)?.ignores(libc::SIGHUP))
 	}
 
 	/// The regular file descriptor `fd` of `pid` is open on, by path
@@ -2133,12 +2291,25 @@ pub use proc_snapshot::{ProcInfo, threads_by_pid};
 ///
 /// Listing is unaffected: `pgrep` still reports ancestors and `ps` still shows
 /// them. Only signalling consults this.
+///
+/// The walk fails closed: a recorded parent missing from the snapshot that
+/// the caller can still signal (`kill(pid, 0)` succeeds) was not read, not
+/// gone, so the chain above it is unknown and every signal is refused
+/// ([`Self::unread`]). One that exited, or another user's, ends the walk: no
+/// signal of ours reaches it. Without `/proc` (on Linux, this process's own
+/// entry is `ENOENT`: none is mounted, or a sandbox hides it) there is no
+/// chain to walk: only this process is protected, as in a shell without the
+/// guard; the guard needs a mounted `/proc`.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub struct HostProcesses {
 	/// This process and its ancestors, nearest first.
-	pub pids:  smallvec::SmallVec<[i32; 16]>,
+	pub pids:   smallvec::SmallVec<[i32; 16]>,
 	/// The process groups those processes belong to.
-	pub pgids: smallvec::SmallVec<[i32; 16]>,
+	pub pgids:  smallvec::SmallVec<[i32; 16]>,
+	/// An ancestor the snapshot did not read though the caller can signal it,
+	/// above which the chain is unknown, with why its read failed
+	/// (`strerror`).
+	pub unread: Option<(i32, String)>,
 }
 
 /// One process as the chain walk sees it.
@@ -2159,7 +2330,7 @@ struct ChainNode {
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 impl HostProcesses {
 	/// Whether signalling `target` would reach this process or one of its
-	/// ancestors.
+	/// ancestors, or might, since an ancestor was not read ([`Self::unread`]).
 	///
 	/// `target` follows `kill(2)`: a positive value is a pid, `0` is the caller's
 	/// own process group, `-1` is every process the caller may signal, and any
@@ -2170,6 +2341,13 @@ impl HostProcesses {
 	/// process table once, not once per operand.
 	#[must_use]
 	pub fn blocks(&self, target: i32) -> bool {
+		self.unread.is_some() || self.protects(target)
+	}
+
+	/// Whether `target` (as [`Self::blocks`] takes it) is this process, one of
+	/// the ancestors read, or one of their process groups.
+	#[must_use]
+	pub fn protects(&self, target: i32) -> bool {
 		if target == -1 || target == 0 {
 			return true;
 		}
@@ -2184,9 +2362,9 @@ impl HostProcesses {
 	/// table to select its targets; this spares it a second).
 	pub(crate) fn resolve_in(all: &[ProcInfo]) -> Self {
 		let Ok(self_pid) = i32::try_from(std::process::id()) else {
-			return Self { pids: smallvec::SmallVec::new(), pgids: smallvec::SmallVec::new() };
+			return Self { pids: smallvec::SmallVec::new(), pgids: smallvec::SmallVec::new(), unread: None };
 		};
-		Self::walk(self_pid, |pid| {
+		let lookup = |pid| {
 			all
 				.iter()
 				.find(|process| process.pid() == pid)
@@ -2195,10 +2373,15 @@ impl HostProcesses {
 					pgid:  process.group_id(),
 					start: process.start_time(),
 				})
-		})
+		};
+		Self::walk(self_pid, lookup, signalable, read_error)
 	}
 
-	/// Walks from `self_pid` up through `lookup`, collecting the chain.
+	/// Walks from `self_pid` up through `lookup`, collecting the chain;
+	/// `signalable` says whether a pid missing from `lookup` is one the caller
+	/// can still signal (then it was not read, and the walk fails closed),
+	/// and `read_error` why reading it fails (`NotFound` for `self_pid`: no
+	/// `/proc`, nothing to walk).
 	///
 	/// A recorded parent pid is followed only when the process holding it is both
 	/// **present** and **no younger than its child**. Presence alone is not enough:
@@ -2208,13 +2391,33 @@ impl HostProcesses {
 	/// its child, so a later start time identifies the impostor. Equal start times
 	/// are accepted, since a `fork` within one clock tick is indistinguishable at
 	/// this resolution.
-	fn walk(self_pid: i32, lookup: impl Fn(i32) -> Option<ChainNode>) -> Self {
+	fn walk(
+		self_pid: i32,
+		lookup: impl Fn(i32) -> Option<ChainNode>,
+		signalable: impl Fn(i32) -> bool,
+		read_error: impl Fn(i32) -> Option<std::io::Error>,
+	) -> Self {
 		let mut pids = smallvec::SmallVec::new();
 		let mut pgids = smallvec::SmallVec::new();
+		let mut unread = None;
+		let why = |error: Option<std::io::Error>| {
+			error.map_or_else(|| "it could not be read".to_owned(), |error| crate::host::strip_errno(&error))
+		};
 
-		// We always protect ourselves, whether or not the snapshot lists us.
+		// We always protect ourselves, whether or not the snapshot lists us;
+		// unlisted, our parent is unknown.
 		pids.push(self_pid);
 		let mut node = lookup(self_pid);
+		if node.is_none() {
+			match read_error(self_pid) {
+				// No `/proc`: nothing above this process can be read.
+				Some(error) if error.kind() == std::io::ErrorKind::NotFound => {
+					return Self { pids, pgids, unread: None };
+				},
+				error if signalable(self_pid) => unread = Some((self_pid, why(error))),
+				_ => {},
+			}
+		}
 		while let Some(current) = node {
 			if let Some(pgid) = current.pgid
 				&& !pgids.contains(&pgid)
@@ -2230,6 +2433,11 @@ impl HostProcesses {
 				break;
 			}
 			let Some(found) = lookup(parent) else {
+				// A live parent we may signal was not read: the chain above
+				// it is unknown.
+				if signalable(parent) {
+					unread = Some((parent, why(read_error(parent))));
+				}
 				break;
 			};
 			if found.start > current.start {
@@ -2238,8 +2446,37 @@ impl HostProcesses {
 			pids.push(parent);
 			node = Some(found);
 		}
-		Self { pids, pgids }
+		Self { pids, pgids, unread }
 	}
+}
+
+/// Why the process `pid` cannot be read: on Linux the error of reading its
+/// `/proc/<pid>/stat` now; `None` when the read succeeds now (it raced) or
+/// elsewhere.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn read_error(pid: i32) -> Option<std::io::Error> {
+	#[cfg(target_os = "linux")]
+	return std::fs::read(format!("/proc/{pid}/stat")).err();
+	#[cfg(not(target_os = "linux"))]
+	{
+		let _ = pid;
+		None
+	}
+}
+
+/// Whether the caller can signal `pid` (`kill(pid, 0)` succeeds): it exists,
+/// and is ours (or the caller may signal anyone's).
+#[cfg(unix)]
+fn signalable(pid: i32) -> bool {
+	// SAFETY: signal 0 sends nothing; it only checks the pid.
+	unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// Windows' table lists every process the caller may open: one missing from
+/// it is gone.
+#[cfg(windows)]
+const fn signalable(_pid: i32) -> bool {
+	false
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", target_os = "windows")))]
@@ -2422,6 +2659,258 @@ mod tests {
 		}
 	}
 
+	/// The walk of the shell's ancestors reads a process whose name is no
+	/// UTF-8 as any other: run as a child test process named `p\377q`, the
+	/// walk from it reads its own entry and goes on to its parent, so
+	/// nothing is refused for an ancestor it could not read.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn an_ancestor_whose_name_is_no_utf8_is_walked() {
+		use std::os::unix::ffi::OsStrExt as _;
+
+		let dir = tempfile::tempdir().unwrap();
+		let link = dir.path().join(std::ffi::OsStr::from_bytes(b"p\xffq"));
+		std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &link).unwrap();
+		// The kernel names the process after the path it runs (`p\377q`);
+		// libtest wants a UTF-8 `argv[0]`.
+		let ran = std::os::unix::process::CommandExt::arg0(&mut std::process::Command::new(&link), "walk")
+			.args(["--ignored", "--exact", "proc_snapshot::tests::walk_from_a_process_named_p_377q"])
+			.env("PI_WALK_NAMED", "1")
+			.output()
+			.unwrap();
+		let said = String::from_utf8_lossy(&ran.stdout);
+		assert!(ran.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&ran.stderr));
+	}
+
+	/// Run by [`an_ancestor_whose_name_is_no_utf8_is_walked`] as a process
+	/// named `p\377q`.
+	#[cfg(target_os = "linux")]
+	#[test]
+	#[ignore = "run as a child process by an_ancestor_whose_name_is_no_utf8_is_walked"]
+	fn walk_from_a_process_named_p_377q() {
+		if std::env::var_os("PI_WALK_NAMED").is_none() {
+			return;
+		}
+		let me = i32::try_from(std::process::id()).unwrap();
+		assert_eq!(std::fs::read(format!("/proc/{me}/comm")).unwrap(), b"p\xffq\n");
+		let host = HostProcesses::resolve_in(&ProcInfo::all());
+		assert!(host.unread.is_none(), "an unread ancestor in {:?}", host.pids);
+		assert!(host.pids.len() > 1 && host.pids[0] == me, "the walk stopped at {:?}", host.pids);
+	}
+
+	/// Without `/proc` (our own entry is missing and its read `ENOENT`) there
+	/// is no chain to walk: only we are protected, and a signal elsewhere
+	/// goes through, as in a shell without the guard.
+	#[test]
+	fn without_proc_only_we_are_protected() {
+		let host = HostProcesses::walk(100, tree(&[]), |_| true, failing(2));
+		assert_eq!((host.pids.as_slice(), host.unread.is_none()), (&[100][..], true));
+		assert!(host.blocks(100) && !host.blocks(4242) && !host.blocks(-4242));
+	}
+
+	/// With `/proc` mounted (our own entry read), a parent whose read fails
+	/// with `ENOENT` while a signal still reaches it was not read: a race
+	/// with its exit or the reuse of its pid. Every signal is refused, and the
+	/// refusal names the pid and the error; so too for `EMFILE`, `ENOMEM` and
+	/// `EIO`.
+	#[cfg(unix)]
+	#[test]
+	fn an_unread_parent_names_its_error() {
+		for (errno, said) in [
+			(2, "No such file or directory"),
+			(24, "Too many open files"),
+			(12, "Cannot allocate memory"),
+			(5, "Input/output error"),
+		] {
+			let host = HostProcesses::walk(100, tree(&[(100, Some(42), Some(7), 50)]), |_| true, failing(errno));
+			assert_eq!(host.unread, Some((42, said.to_owned())), "errno {errno}");
+			assert!(host.blocks(4242), "errno {errno}: a signal went through above the unread parent");
+		}
+	}
+
+	/// No read fails: what `lookup` lacks raced, and reads now.
+	fn no_error(_pid: i32) -> Option<std::io::Error> {
+		None
+	}
+
+	/// Every read fails with `errno`.
+	fn failing(errno: i32) -> impl Fn(i32) -> Option<std::io::Error> {
+		move |_| Some(std::io::Error::from_raw_os_error(errno))
+	}
+
+	/// A process whose name is no UTF-8 (the kernel cuts `comm` at 15 bytes,
+	/// mid-character, or a program is named so) is read like any other: its
+	/// `stat` and `status` fields are not lost with its name, so a walk of
+	/// the shell's ancestors does not take it for one it cannot read.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_process_whose_name_is_no_utf8_is_read() {
+		use std::os::unix::ffi::OsStrExt as _;
+
+		let dir = tempfile::tempdir().unwrap();
+		let link = dir.path().join(std::ffi::OsStr::from_bytes(b"p\xffq"));
+		std::os::unix::fs::symlink(crate::host::on_path("sleep"), &link).unwrap();
+		let mut child = std::process::Command::new(&link).arg("600").spawn().unwrap();
+		let pid = i32::try_from(child.id()).unwrap();
+		// Until the exec named it.
+		while std::fs::read(format!("/proc/{pid}/comm")).ok().as_deref() != Some(b"p\xffq\n") {
+			std::thread::sleep(std::time::Duration::from_millis(10));
+		}
+		let found = ProcInfo::all().into_iter().find(|process| process.pid() == pid);
+		let start = super::sys::start_time(pid);
+		let _ = child.kill();
+		let _ = child.wait();
+		let found = found.expect("the process named p\\377q is in the snapshot");
+		assert_eq!((found.ppid(), start.is_some()), (Some(i32::try_from(std::process::id()).unwrap()), true));
+	}
+
+	/// `pidfd_open` of a group leader's pid once its parent reaped it, while
+	/// a member of its group runs on, is `Gone`: the pid still names the
+	/// group, but no process. Linux before 6.16 answers `EINVAL` there, 6.16
+	/// on `ESRCH`.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_reaped_group_leaders_pid_is_gone_while_its_group_lives_on() {
+		use std::{io::BufRead as _, os::unix::process::CommandExt as _};
+
+		let script = format!("{} 600 & echo $!; wait", crate::host::on_path("sleep"));
+		let mut leader = std::process::Command::new("/bin/sh")
+			.args(["-c", &script])
+			.process_group(0)
+			.stdout(std::process::Stdio::piped())
+			.spawn()
+			.unwrap();
+		let pid = i32::try_from(leader.id()).unwrap();
+		let mut line = String::new();
+		std::io::BufReader::new(leader.stdout.take().unwrap())
+			.read_line(&mut line)
+			.unwrap();
+		let member: i32 = line.trim().parse().unwrap();
+		let _ = leader.kill();
+		let _ = leader.wait();
+		// SAFETY: plain syscalls without pointer arguments. The member runs
+		// (`sleep 600`) until the kill, so its pid names it.
+		let group = unsafe { libc::getpgid(member) };
+		let opened = super::sys::pidfd_open(pid);
+		// SAFETY: as above.
+		unsafe { libc::kill(member, libc::SIGKILL) };
+		assert_eq!(group, pid, "the member is in the reaped leader's group");
+		assert!(
+			matches!(opened, Ok(super::sys::Pidfd::Gone)),
+			"pidfd_open of the reaped leader: {opened:?}"
+		);
+	}
+
+	/// The control of the rule above: `pidfd_open` of the id of a thread that
+	/// leads no process stays an error. A task has that pid, so no reaped
+	/// process does; Linux before 6.16 answers `EINVAL` there too, 6.16 on
+	/// `ENOENT`.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_pid_that_names_a_thread_but_no_process_stays_an_error() {
+		let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+		let (end_tx, end_rx) = std::sync::mpsc::channel::<()>();
+		let thread = std::thread::spawn(move || {
+			// SAFETY: gettid takes no arguments.
+			tid_tx.send(unsafe { libc::gettid() }).unwrap();
+			let _ = end_rx.recv();
+		});
+		let tid = tid_rx.recv().unwrap();
+		let opened = super::sys::pidfd_open(tid);
+		drop(end_tx);
+		thread.join().unwrap();
+		assert_ne!(tid, i32::try_from(std::process::id()).unwrap(), "the thread leads the process");
+		let errno = opened.as_ref().err().and_then(std::io::Error::raw_os_error);
+		assert!(
+			matches!(errno, Some(libc::EINVAL | libc::ENOENT)),
+			"pidfd_open of a thread: {opened:?}"
+		);
+	}
+
+	/// The threads of a process whose name is no UTF-8 are listed (`ps -M`):
+	/// each thread's `stat` carries its name, and it must not hide the
+	/// thread. Run as a child test process named `p\377q` with three more
+	/// threads, all named so, the listing has a row for each entry of its
+	/// `/proc/<pid>/task`.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn the_threads_of_a_process_whose_name_is_no_utf8_are_listed() {
+		use std::os::unix::{ffi::OsStrExt as _, process::CommandExt as _};
+
+		let dir = tempfile::tempdir().unwrap();
+		let ready = dir.path().join("ready");
+		let link = dir.path().join(std::ffi::OsStr::from_bytes(b"p\xffq"));
+		std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &link).unwrap();
+		// The kernel names the process after the path it runs (`p\377q`);
+		// libtest wants a UTF-8 `argv[0]`.
+		let mut child = Reap(
+			std::process::Command::new(&link)
+				.arg0("threads")
+				.args(["--ignored", "--exact", "proc_snapshot::tests::threads_of_a_process_named_p_377q"])
+				.env("PI_THREADS_NAMED", &ready)
+				.stdout(std::process::Stdio::null())
+				.stderr(std::process::Stdio::null())
+				.spawn()
+				.unwrap(),
+		);
+		let pid = i32::try_from(child.0.id()).unwrap();
+		let tasks = || std::fs::read_dir(format!("/proc/{pid}/task")).map_or(0, Iterator::count);
+		let all_named = || {
+			std::fs::read_dir(format!("/proc/{pid}/task")).is_ok_and(|entries| {
+				entries
+					.flatten()
+					.all(|task| std::fs::read(task.path().join("comm")).ok().as_deref() == Some(b"p\xffq\n"))
+			})
+		};
+		// Until the child has started its three threads (it makes `ready`
+		// once the third `spawn` has returned, so every thread it will have is
+		// in `/proc/<pid>/task`) and every thread is named `p\377q`. The child
+		// has five: libtest's main thread and the thread it runs the test on,
+		// and the three; a count to wait for would be libtest's to change.
+		// The bound only keeps a broken helper from hanging the suite.
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+		while !ready.exists() || !all_named() {
+			assert!(
+				std::time::Instant::now() < deadline,
+				"the process named p\\377q did not start its three threads, all named so, in 30 s"
+			);
+			std::thread::sleep(std::time::Duration::from_millis(10));
+		}
+		let before = tasks();
+		let listed = ProcInfo::all()
+			.into_iter()
+			.find(|process| process.pid() == pid)
+			.and_then(|process| super::threads_by_pid(std::slice::from_ref(&process)).remove(&pid))
+			.map(|threads| threads.len());
+		let after = tasks();
+		let _ = child.0.kill();
+		let _ = child.0.wait();
+		assert_eq!(before, after, "the threads of the process named p\\377q changed while they were listed");
+		assert_eq!(listed, Some(before), "the threads listed of the process named p\\377q");
+	}
+
+	/// Run by [`the_threads_of_a_process_whose_name_is_no_utf8_are_listed`]
+	/// as a process named `p\377q`: names its own thread so (libtest named
+	/// it after the test), then starts three more threads, which take that
+	/// name. Once all three have started, it makes the file `PI_THREADS_NAMED`
+	/// names, then sleeps until the test kills the process.
+	#[cfg(target_os = "linux")]
+	#[test]
+	#[ignore = "run as a child process by the_threads_of_a_process_whose_name_is_no_utf8_are_listed"]
+	fn threads_of_a_process_named_p_377q() {
+		let Some(ready) = std::env::var_os("PI_THREADS_NAMED") else {
+			return;
+		};
+		// SAFETY: PR_SET_NAME reads the NUL-terminated name passed; it names
+		// the calling thread only.
+		unsafe { libc::prctl(libc::PR_SET_NAME, c"p\xffq".as_ptr()) };
+		for _ in 0..3 {
+			std::thread::spawn(|| std::thread::sleep(std::time::Duration::from_secs(600)));
+		}
+		std::fs::write(ready, b"").unwrap();
+		std::thread::sleep(std::time::Duration::from_secs(600));
+	}
+
 	/// The case presence alone cannot catch: our recorded parent exited and its pid
 	/// was reused, so the number *is* in the table — held by a process that started
 	/// after us. Following it would hand our immunity to an unrelated process, and
@@ -2433,6 +2922,8 @@ mod tests {
 		let host = HostProcesses::walk(
 			100,
 			tree(&[(100, Some(42), Some(7), 50), (42, Some(1), Some(9), 90)]),
+			gone,
+			no_error,
 		);
 		assert_eq!(host.pids.as_slice(), [100], "a younger impostor must not join the chain");
 		assert!(!host.pgids.contains(&9), "the impostor's group must not be protected either");
@@ -2445,6 +2936,8 @@ mod tests {
 		let host = HostProcesses::walk(
 			100,
 			tree(&[(100, Some(42), Some(7), 50), (42, Some(1), Some(9), 10), (1, None, Some(1), 0)]),
+			gone,
+			no_error,
 		);
 		assert_eq!(host.pids.as_slice(), [100, 42, 1], "the real chain must be walked to the root");
 		assert!(host.pgids.contains(&9), "an ancestor's group must be protected");
@@ -2458,16 +2951,43 @@ mod tests {
 		let host = HostProcesses::walk(
 			100,
 			tree(&[(100, Some(42), Some(7), 50), (42, None, Some(7), 50)]),
+			gone,
+			no_error,
 		);
 		assert_eq!(host.pids.as_slice(), [100, 42], "same-tick parent must still be an ancestor");
 	}
 
-	/// A parent absent from the table has exited and its number may already be
-	/// reused; the walk stops rather than protecting it.
+	/// A parent absent from the table that no signal of ours reaches has
+	/// exited (or is another user's) and its number may already be reused;
+	/// the walk stops rather than protecting it, and signals elsewhere go on.
 	#[test]
 	fn a_departed_parent_stops_the_walk() {
-		let host = HostProcesses::walk(100, tree(&[(100, Some(42), Some(7), 50)]));
+		let host = HostProcesses::walk(100, tree(&[(100, Some(42), Some(7), 50)]), gone, no_error);
 		assert_eq!(host.pids.as_slice(), [100], "an unobserved parent must not join the chain");
+		assert_eq!(host.unread, None);
+		assert!(!host.blocks(42) && !host.blocks(4242), "the chain ends at us");
+	}
+
+	/// A parent absent from the table that we can still signal was not read
+	/// (no descriptor left, say), not gone: the chain above it is unknown, so
+	/// every signal is refused, while the chain read still says which pids
+	/// are ours. So too when our own entry was not read.
+	#[test]
+	fn an_unread_parent_we_can_signal_refuses_every_signal() {
+		let host = HostProcesses::walk(100, tree(&[(100, Some(42), Some(7), 50)]), |pid| pid == 42, failing(24));
+		let unread = host.unread.as_ref().map(|(pid, _)| *pid);
+		assert_eq!((host.pids.as_slice(), unread), (&[100][..], Some(42)));
+		assert!(host.blocks(4242) && host.blocks(-4242), "a signal went through above an unread ancestor");
+		assert!(host.protects(100) && !host.protects(4242));
+		let host = HostProcesses::walk(100, tree(&[]), |_| true, failing(24));
+		let unread = host.unread.as_ref().map(|(pid, _)| *pid);
+		assert_eq!((host.pids.as_slice(), unread), (&[100][..], Some(100)));
+		assert!(host.blocks(4242), "a signal went through with our own entry unread");
+	}
+
+	/// No pid is signalable: every missing one is gone.
+	fn gone(_pid: i32) -> bool {
+		false
 	}
 
 	/// A cycle in the recorded parent links must not spin forever.
@@ -2476,6 +2996,8 @@ mod tests {
 		let host = HostProcesses::walk(
 			100,
 			tree(&[(100, Some(42), Some(7), 50), (42, Some(100), Some(7), 10)]),
+			gone,
+			no_error,
 		);
 		assert_eq!(host.pids.as_slice(), [100, 42], "the cycle must close the walk");
 	}
@@ -2569,7 +3091,9 @@ mod tests {
 
 	/// Regression guard for the pid-recycling hazard: the chain comes from the
 	/// snapshot handed in, so a parent absent from it — exited, and its number free
-	/// for reuse — is never carried forward.
+	/// for reuse — is never carried forward. Our real parent is alive and ours
+	/// to signal, though: missing from the snapshot, it was not read, so the
+	/// chain fails closed (on Unix, where `kill(pid, 0)` can tell).
 	#[test]
 	fn a_departed_parent_leaves_no_stale_pid() {
 		let self_pid = i32::try_from(std::process::id()).expect("pid fits in i32");
@@ -2590,6 +3114,12 @@ mod tests {
 				!host.pids.contains(&parent),
 				"pid {parent} was carried forward despite being absent from the snapshot"
 			);
+			#[cfg(unix)]
+			{
+				let unread = host.unread.as_ref().map(|(pid, _)| *pid);
+				assert_eq!(unread, Some(parent), "our live parent was taken for gone");
+				assert!(host.blocks(i32::MAX), "a signal went through above the unread parent");
+			}
 		}
 	}
 

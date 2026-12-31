@@ -108,11 +108,15 @@ describe("side-turn-cache gating", () => {
 		const probeModel = async (model: Model): Promise<number> => {
 			let calls = 0;
 			const controller = new AbortController();
+			// A warm cache that holds the whole prompt, so only the side-turn-cache rule decides.
+			const cachedReply = createAssistantMessage("Working.");
+			cachedReply.usage = { ...cachedReply.usage, cacheRead: 100_000, totalTokens: 100_000 };
 			const session = {
 				isStreaming: true,
 				model,
-				agent: { state: { streamMessage: undefined } },
-				messages: [],
+				agent: { state: { streamMessage: undefined }, tokenizer: { countMessage: () => 10 } },
+				messages: [cachedReply],
+				promptCacheExpiresAt: () => Number.POSITIVE_INFINITY,
 				sessionManager: SessionManager.inMemory(),
 				runEphemeralTurn: async () => {
 					calls++;

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { gzipSync } from "node:zlib";
 import { type } from "@oh-my-pi/omptype";
 import { AgentBusyError, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
@@ -14,10 +15,15 @@ import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { type ResolvedModelRoleValue, resolveModelRoleValue } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
-import type { ExtensionAskDialogResult, ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type {
+	ExtensionActions,
+	ExtensionAskDialogResult,
+	ExtensionUIContext,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { cfgExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import { ExtensionRuntime, loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { ExtensionSendQueue } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-queue";
 import { buildSkillPromptMessage } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
@@ -26,6 +32,7 @@ import * as statsDashboard from "@oh-my-pi/pi-coding-agent/slash-commands/helper
 import {
 	ACP_BOOTSTRAP_RACE_GUARD_MS,
 	AcpAgent,
+	type AcpAgentOptions,
 	createAcpExtensionUiContext,
 } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import { createAcpConnection } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-mode";
@@ -39,7 +46,7 @@ import type {
 	AgentSessionEvent,
 	UsageFallbackConfirmation,
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AgentSession as LiveAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession as LiveAgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
 	type CustomMessage,
 	type HookMessage,
@@ -47,6 +54,7 @@ import {
 	USER_INTERRUPT_LABEL,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
+import { archivedSessionPathForLive, archiveRestoreCommand } from "@oh-my-pi/pi-coding-agent/session/session-archive";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
@@ -185,7 +193,16 @@ class FakeAgentSession {
 	followUpCalls: QueuedText[] = [];
 	joinActiveTurnCalls: Array<QueuedText & { queue: "steering" | "followUp" }> = [];
 	customMessages: Array<{ customType: string; content: CustomMessage["content"]; details?: unknown }> = [];
-	customMessageOptions: Array<{ streamingBehavior?: "steer" | "followUp"; queueChipText?: string } | undefined> = [];
+	customMessageOptions: Array<
+		| {
+				streamingBehavior?: "steer" | "followUp";
+				queueChipText?: string;
+				origin?: string;
+				throwOnDrop?: boolean;
+		  }
+		| undefined
+	> = [];
+	promptOptions: Array<{ origin?: string } | undefined> = [];
 	skillsSettings = { enableSkillCommands: true };
 	skills: Array<{ name: string; description: string; filePath: string; baseDir: string; source: string }> = [];
 	buildUserSkillPrompt = buildSkillPromptMessage;
@@ -206,9 +223,9 @@ class FakeAgentSession {
 	readonly #sessionChangeCallbacks = new Set<() => void>();
 	#subagentHydration: Promise<void> | undefined;
 
-	constructor(cwd: string, models: Model[] = TEST_MODELS) {
+	constructor(cwd: string, models: Model[] = TEST_MODELS, sessionManager = SessionManager.create(cwd)) {
 		this.#models = models;
-		this.sessionManager = SessionManager.create(cwd);
+		this.sessionManager = sessionManager;
 		this.sessionId = this.sessionManager.getSessionId();
 		this.agent = { sessionId: this.sessionId, waitForIdle: () => this.waitForIdle() };
 		this.model = models[0];
@@ -243,10 +260,14 @@ class FakeAgentSession {
 	}
 
 	/** Streams `events`, persists `message`, then ends the run with it. */
-	finishTurn(message: object = makeAssistantMessage("pong"), events: object[] = [textDelta(message, "pong")]): void {
+	finishTurn(
+		message: object = makeAssistantMessage("pong"),
+		events: object[] = [textDelta(message, "pong")],
+		end: object = {},
+	): void {
 		this.emit(...events);
 		this.sessionManager.appendMessage(message as StoredMessage);
-		this.emit({ type: "agent_end", messages: [message] });
+		this.emit({ type: "agent_end", messages: [message], ...end });
 	}
 
 	subscribe(listener: (event: AgentSessionEvent) => void): () => void {
@@ -254,8 +275,9 @@ class FakeAgentSession {
 		return () => this.#listeners.delete(listener);
 	}
 
-	async prompt(text: string): Promise<boolean> {
+	async prompt(text: string, options?: { origin?: string; throwOnDrop?: boolean }): Promise<boolean> {
 		this.promptCalls.push(text);
+		this.promptOptions.push(options);
 		this.isStreaming = true;
 		this.sessionManager.appendMessage(userMessage(text));
 		this.finishTurn();
@@ -265,7 +287,12 @@ class FakeAgentSession {
 
 	async promptCustomMessage(
 		message: { customType: string; content: CustomMessage["content"]; details?: unknown },
-		options?: { streamingBehavior?: "steer" | "followUp"; queueChipText?: string },
+		options?: {
+			streamingBehavior?: "steer" | "followUp";
+			queueChipText?: string;
+			origin?: string;
+			throwOnDrop?: boolean;
+		},
 	): Promise<void> {
 		this.customMessages.push(message);
 		this.customMessageOptions.push(options);
@@ -432,6 +459,7 @@ class FakeAgentSession {
 	setMcpServerInstructionsSource(_source: unknown): void {}
 	setHostMcpManager(_manager: unknown): void {}
 	async refreshSkillsAndCommands(): Promise<void> {}
+	async discoverStartupSkillPaths(): Promise<void> {}
 	readonly effectiveExtensionRoots = undefined;
 	reloadSources = LiveAgentSession.prototype.reloadSources;
 	async reloadAll(reload: () => Promise<unknown>) {
@@ -513,6 +541,12 @@ interface HarnessOptions {
 	authStorage?: AuthStorage;
 	/** Models each created session only lists after its background model refresh. */
 	undiscoveredModels?: Model[];
+	/** Passed to the `AcpAgent` (its `persistSessions` is false under `--no-session`). */
+	agentOptions?: AcpAgentOptions;
+	/** The factory's sessions keep no file, as main.ts's ACP factory makes them under `--no-session`. */
+	inMemorySessions?: boolean;
+	/** Runs on each session the agent's factory creates, before the agent configures it. */
+	decorateSession?: (session: FakeAgentSession) => void;
 }
 
 interface AgentHarness {
@@ -623,7 +657,11 @@ async function createHarness(options: HarnessOptions = {}): Promise<AgentHarness
 	const initialSession = new FakeAgentSession(cwdA);
 	sessions.push(initialSession);
 	const factory = async (cwd: string, factoryOptions?: { interactivePrompts?: boolean }) => {
-		const session = new FakeAgentSession(cwd);
+		const session = new FakeAgentSession(
+			cwd,
+			undefined,
+			options.inMemorySessions ? SessionManager.inMemory(cwd) : undefined,
+		);
 		if (options.undiscoveredModels) session.undiscoveredModels = [...options.undiscoveredModels];
 		if (options.authStorage) session.authStorage = options.authStorage;
 		if (options.extensionRunners) {
@@ -635,6 +673,7 @@ async function createHarness(options: HarnessOptions = {}): Promise<AgentHarness
 				{} as ModelRegistry,
 			);
 		}
+		options.decorateSession?.(session);
 		const setToolUIContext = vi.fn();
 		sessions.push(session);
 		setToolUIContextSpies.push(setToolUIContext);
@@ -642,7 +681,7 @@ async function createHarness(options: HarnessOptions = {}): Promise<AgentHarness
 		return { session: session as unknown as AgentSession, setToolUIContext };
 	};
 
-	const agent = new AcpAgent(connection, factory, initialSession as unknown as AgentSession);
+	const agent = new AcpAgent(connection, factory, initialSession as unknown as AgentSession, options.agentOptions);
 	const clientCapabilities =
 		options.clientCapabilities ?? (options.elicitationHandler ? { elicitation: { form: {} } } : undefined);
 	if (clientCapabilities) {
@@ -758,6 +797,86 @@ async function openPlanSession(options: HarnessOptions = {}, configure?: (harnes
 
 const modeIds = (harness: AgentHarness, from = 0) =>
 	updatesOf(harness, "current_mode_update", undefined, from).map(update => update.currentModeId);
+
+describe("ACP agent without session persistence (--no-session)", () => {
+	/** The refusal's code and message, or "(it succeeded)". */
+	async function refusal(promise: Promise<unknown>): Promise<string> {
+		try {
+			await promise;
+			return "(it succeeded)";
+		} catch (err) {
+			const code = typeof err === "object" && err !== null && "code" in err ? err.code : undefined;
+			return `${String(code)} ${err instanceof Error ? err.message : String(err)}`;
+		}
+	}
+
+	it("refuses session/list, session/load, session/resume, session/fork and omp's listing methods with -32601, naming --no-session, and still serves session/new", async () => {
+		const harness = await createHarness({ agentOptions: { persistSessions: false }, inMemorySessions: true });
+		const stored = await storeSession(harness, [userMessage("hello"), makeAssistantMessage("reply", "reasoning")]);
+		const before = harness.sessions.length;
+		const request = { sessionId: stored.sessionId, cwd: harness.cwdA, mcpServers: [] };
+
+		const messages = {
+			"session/list": await refusal(harness.agent.listSessions({ cwd: harness.cwdA })),
+			"session/load": await refusal(harness.agent.loadSession(request)),
+			"session/resume": await refusal(harness.agent.resumeSession(request)),
+			"session/fork": await refusal(harness.agent.unstable_forkSession(request)),
+			"_omp/sessions/listAll": await refusal(harness.agent.extMethod("_omp/sessions/listAll", {})),
+			"_omp/projects/list": await refusal(harness.agent.extMethod("_omp/projects/list", {})),
+			"_omp/chats/byCwd": await refusal(harness.agent.extMethod("_omp/chats/byCwd", { cwd: harness.cwdA })),
+		};
+
+		const refused = (method: string) =>
+			`-32601 ${method} requires session persistence; omp was started with --no-session`;
+		expect(messages).toEqual({
+			"session/list": refused("session/list"),
+			"session/load": refused("session/load"),
+			"session/resume": refused("session/resume"),
+			"session/fork": refused("session/fork"),
+			"_omp/sessions/listAll": refused("_omp/sessions/listAll"),
+			"_omp/projects/list": refused("_omp/projects/list"),
+			"_omp/chats/byCwd": refused("_omp/chats/byCwd"),
+		});
+		// The refusals made no session.
+		expect(harness.sessions.length).toBe(before);
+		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+		expect(harness.findSession(created.sessionId)?.sessionManager.getSessionFile()).toBeUndefined();
+		// A session of this run is refused too, not only a stored one.
+		const live = { sessionId: created.sessionId, cwd: harness.cwdA, mcpServers: [] };
+		expect({
+			"session/load": await refusal(harness.agent.loadSession(live)),
+			"session/resume": await refusal(harness.agent.resumeSession(live)),
+		}).toEqual({ "session/load": refused("session/load"), "session/resume": refused("session/resume") });
+		await harness.agent.dispose();
+	});
+
+	it("advertises session/list, load, resume and fork only when sessions persist", async () => {
+		const without = await createHarness({ agentOptions: { persistSessions: false }, inMemorySessions: true });
+		const off = await without.agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
+		expect(off.agentCapabilities?.loadSession).toBe(false);
+		expect(off.agentCapabilities?.sessionCapabilities).toEqual({ close: {} });
+		await without.agent.dispose();
+
+		// Control: a run that keeps its sessions advertises all four.
+		const withPersistence = await createHarness();
+		const on = await withPersistence.agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
+		expect(on.agentCapabilities?.loadSession).toBe(true);
+		expect(on.agentCapabilities?.sessionCapabilities).toEqual({ list: {}, fork: {}, resume: {}, close: {} });
+		await withPersistence.agent.dispose();
+	});
+
+	it("control: without --no-session, session/load of a stored session gives back its entries and its id", async () => {
+		const harness = await createHarness();
+		const stored = await storeSession(harness, [userMessage("hello"), makeAssistantMessage("reply", "reasoning")]);
+
+		await harness.agent.loadSession({ sessionId: stored.sessionId, cwd: harness.cwdA, mcpServers: [] });
+
+		const loaded = harness.sessions.at(-1);
+		expect(loaded?.sessionId).toBe(stored.sessionId);
+		expect(loaded?.sessionManager.getEntries().filter(entry => entry.type === "message")).toHaveLength(2);
+		await harness.agent.dispose();
+	});
+});
 
 describe("ACP agent", () => {
 	it("reports only delivered tool starts during their owning turn", async () => {
@@ -1719,6 +1838,46 @@ describe("ACP agent", () => {
 		]);
 	});
 
+	it("shows one deferred archive-recovery notice for a readable loaded session and keeps its sources", async () => {
+		const harness = await createHarness();
+		const stored = await storeSession(harness, [userMessage("hello"), makeAssistantMessage("reply", "reasoning")]);
+		const file = stored.sessionManager.getSessionFile()!;
+		await stored.sessionManager.close();
+		const archive = archivedSessionPathForLive(file);
+		if (!archive) throw new Error("Expected an owned stored session for the archive regression");
+		await Bun.write(archive, gzipSync(await fs.promises.readFile(file)));
+		await fs.promises.unlink(file);
+		const source = path.join(archive.slice(0, -".jsonl.gz".length), "blocked.txt");
+		const destination = path.join(file.slice(0, -".jsonl".length), "blocked.txt");
+		await Bun.write(source, "ACP-ARCHIVED-ARTIFACT\n");
+		await fs.promises.mkdir(destination, { recursive: true });
+		const partial = await SessionManager.open(archive, undefined, undefined, {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		await partial.close();
+		const archiveBytes = await fs.promises.readFile(archive);
+		const command = archiveRestoreCommand(archive);
+		vi.useFakeTimers();
+		await loadSession(harness, stored.sessionId);
+		expect(chunkTexts(harness, stored.sessionId).some(text => text.includes(command))).toBe(false);
+		await advanceBootstrapGuard();
+		const warnings = () => chunkTexts(harness, stored.sessionId).filter(text => text.includes(command));
+		expect(warnings()).toHaveLength(1);
+		expect(warnings()[0]).toContain(source);
+		expectAcpNotifications(harness.updates);
+		const loaded = harness.sessions.at(-1)!;
+		await loaded.sessionManager.setSessionFile(file);
+		expect(warnings()).toHaveLength(1);
+		expect(await fs.promises.readFile(archive)).toEqual(archiveBytes);
+		expect(await Bun.file(source).text()).toBe("ACP-ARCHIVED-ARTIFACT\n");
+		await fs.promises.rmdir(destination);
+		await loaded.sessionManager.setSessionFile(file);
+		expect(await Bun.file(destination).text()).toBe("ACP-ARCHIVED-ARTIFACT\n");
+		expect(await Bun.file(archive).exists()).toBe(false);
+		expect(warnings()).toHaveLength(1);
+	});
+
 	it("replays messageIds and returns turn usage for prompts", async () => {
 		const harness = await createHarness();
 		const stored = await storeSession(harness, [userMessage("hello"), makeAssistantMessage("reply", "reasoning")]);
@@ -1869,11 +2028,23 @@ describe("ACP agent", () => {
 		},
 		{ name: "streamed", errorMessage: "upstream stream failed", errorStatus: 500, streamed: true },
 		{ name: "missing text", streamed: false },
+		{
+			name: "held call whose reason reads like a refusal",
+			errorMessage: "The route is cooling; no request goes to it (content refused).",
+			streamed: false,
+			heldByModelCallGuard: true as const,
+		},
 	])(
 		"reports the terminal provider failure without duplicating error text ($name)",
-		async ({ errorMessage, errorStatus, streamed }) => {
+		async ({ errorMessage, errorStatus, streamed, heldByModelCallGuard }) => {
 			const { harness, sessionId, session } = await openSession();
-			const message = { ...makeAssistantMessage(""), stopReason: "error", errorMessage, errorStatus };
+			const message = {
+				...makeAssistantMessage(""),
+				stopReason: "error",
+				errorMessage,
+				errorStatus,
+				heldByModelCallGuard,
+			};
 			const events = streamed ? [messageUpdate(message, { type: "error", error: message })] : [];
 			scriptPrompt(session, () => session.finishTurn(message, events));
 
@@ -1886,6 +2057,23 @@ describe("ACP agent", () => {
 			expect(chunkTexts(harness, sessionId)).toEqual(errorMessage === undefined ? [] : [errorMessage]);
 		},
 	);
+
+	it("answers a prompt no model could serve with the stop's code and the time to try again", async () => {
+		const { harness, sessionId, session } = await openSession();
+		const stop = {
+			code: "model_cooldown" as const,
+			reason: "Every model this turn can use is cooling.",
+			retryable: true,
+			route: "anthropic/claude-sonnet-4-5",
+			retryAtMs: 1_900_000_000_000,
+		};
+		const message = { ...makeAssistantMessage(""), stopReason: "error", errorMessage: stop.reason };
+		scriptPrompt(session, () => session.finishTurn(message, [], { stop }));
+		await expect(promptText(harness, sessionId, "Say hello")).rejects.toMatchObject({
+			code: -32603,
+			data: { code: "model_cooldown", retryable: true, route: stop.route, retryAtMs: stop.retryAtMs },
+		});
+	});
 
 	describe("provider outcomes over the ACP transport", () => {
 		afterEach(disposeTestSessions);
@@ -2253,7 +2441,38 @@ describe("ACP agent", () => {
 		expect(content).toContain("# Sample\nDo work.");
 		expect(content).toContain(`[Skill directory: ${skillDir}]`);
 		expect(content).toContain("User: extra context");
-		expect(session.customMessageOptions[0]).toEqual({ streamingBehavior: "steer" });
+		// The client's command is input from outside the session.
+		expect(session.customMessageOptions[0]).toEqual({
+			streamingBehavior: "steer",
+			origin: "outside",
+			throwOnDrop: true,
+		});
+	});
+
+	it("fails a skill command's session/prompt request when the session drops its message", async () => {
+		const { harness, sessionId, session } = await openSession();
+		await addSkill(harness, session, "sample", "# Sample\nDo work.\n");
+		// Under `throwOnDrop` a dropped message rejects; without it, the call resolves and no `agent_end` follows.
+		session.promptCustomMessage = async (message, options) => {
+			session.customMessages.push(message);
+			session.customMessageOptions.push(options);
+			if (options?.throwOnDrop) throw new PromptDroppedError();
+		};
+
+		// A request still waiting for the turn never settles: the test then fails on its timeout.
+		await expect(
+			harness.agent.prompt({
+				sessionId,
+				prompt: [{ type: "text", text: "/skill:sample extra context" }],
+			}),
+		).rejects.toThrow("Prompt dropped before provider dispatch.");
+	}, 30_000);
+
+	it("marks a client prompt as input from outside the session", async () => {
+		const { harness, sessionId, session } = await openSession();
+		await promptText(harness, sessionId, "hello from the client");
+		expect(session.promptCalls).toEqual(["hello from the client"]);
+		expect(session.promptOptions[0]).toMatchObject({ origin: "outside" });
 	});
 
 	it("keeps prompt image blocks on a skill command's custom message", async () => {
@@ -2270,6 +2489,140 @@ describe("ACP agent", () => {
 		if (!Array.isArray(content)) throw new Error("expected skill message content to carry the image block");
 		expect(content[0]?.type === "text" && content[0].text).toContain("User: notes.ts. What color is the image?");
 		expect(content.slice(1)).toEqual([image]);
+	});
+
+	it("runs a built-in an extension sends through sendUserInput with the hooks ACP gives typed input", async () => {
+		let actions: ExtensionActions | undefined;
+		const bootstrapped = Promise.withResolvers<void>();
+		const harness = await createHarness({
+			sessionUpdateHook: notification => {
+				if (notification.update.sessionUpdate === "session_info_update") bootstrapped.resolve();
+			},
+			decorateSession: session => {
+				Object.assign(session, {
+					titleGenerationSignal: new AbortController().signal,
+					// `/rename` asks the session for the title; a typed one passes through uncarded.
+					renameTitle: async (title?: string) => title || null,
+					extensionRunner: {
+						initialize: (extensionActions: ExtensionActions) => {
+							actions = extensionActions;
+						},
+						emit: async () => undefined,
+						sends: new ExtensionSendQueue(),
+						hasHandlers: () => false,
+						getRegisteredCommands: () => [],
+					},
+				});
+			},
+		});
+		vi.useFakeTimers();
+		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+		if (!actions?.sendUserInput) throw new Error("expected ACP to wire the extension sendUserInput action");
+		// Once the bootstrap updates have gone out the client has the session id; input sent
+		// before that is the next test's case.
+		await advanceBootstrapGuard();
+		await bootstrapped.promise;
+		vi.useRealTimers();
+
+		const result = await actions.sendUserInput("/rename Bridge title");
+
+		expect(result).toEqual({ handled: "command", output: "Session renamed to Bridge title." });
+		const updates = harness.updates.filter(n => n.sessionId === created.sessionId).map(n => n.update);
+		expect(updates).toContainEqual(
+			expect.objectContaining({ sessionUpdate: "session_info_update", title: "Bridge title" }),
+		);
+		expect(updates).toContainEqual(
+			expect.objectContaining({
+				sessionUpdate: "agent_message_chunk",
+				content: { type: "text", text: "Session renamed to Bridge title." },
+			}),
+		);
+
+		harness.abortController.abort();
+	});
+
+	it("gives /mcp an extension sends through sendUserInput the session's live MCP manager, as typed input gets it", async () => {
+		// A client-declared server lives only in the session's MCP manager, in no config file. Typed
+		// `/mcp reauth broken` resolves it there (and answers with the stdio guidance); without the
+		// manager the same text sent by an extension would answer "not found".
+		let actions: ExtensionActions | undefined;
+		const harness = await createHarness({
+			decorateSession: session => {
+				Object.assign(session, {
+					extensionRunner: {
+						initialize: (extensionActions: ExtensionActions) => {
+							actions = extensionActions;
+						},
+						emit: async () => undefined,
+						sends: new ExtensionSendQueue(),
+						hasHandlers: () => false,
+						getRegisteredCommands: () => [],
+					},
+				});
+			},
+		});
+		await harness.agent.newSession({
+			cwd: harness.cwdA,
+			mcpServers: [{ name: "broken", command: "/nonexistent/omp-fixture-binary", args: [], env: [] }],
+		});
+		if (!actions?.sendUserInput) throw new Error("expected ACP to wire the extension sendUserInput action");
+
+		const result = await actions.sendUserInput("/mcp reauth broken");
+
+		expect(result).toMatchObject({
+			handled: "command",
+			output: expect.stringContaining("stdio servers manage their own credentials"),
+		});
+
+		harness.abortController.abort();
+	}, 15_000);
+
+	it("reports nothing to the client for a built-in a session_start handler sends before the session/new response", async () => {
+		// A client drops notifications for a session id it has not received yet, which is why
+		// `#scheduleBootstrapUpdates` defers the first ones. `session_start` runs inside
+		// `newSession`, so input an extension sends from it must not report around that guard.
+		let actions: ExtensionActions | undefined;
+		let startResult: unknown;
+		let responded = false;
+		const bootstrapTitle = Promise.withResolvers<string | null | undefined>();
+		const harness = await createHarness({
+			sessionUpdateHook: notification => {
+				if (responded && notification.update.sessionUpdate === "session_info_update") {
+					bootstrapTitle.resolve(notification.update.title);
+				}
+			},
+			decorateSession: session => {
+				Object.assign(session, {
+					titleGenerationSignal: new AbortController().signal,
+					// `/rename` asks the session for the title; a typed one passes through uncarded.
+					renameTitle: async (title?: string) => title || null,
+					extensionRunner: {
+						initialize: (extensionActions: ExtensionActions) => {
+							actions = extensionActions;
+						},
+						emit: async (event: { type: string }) => {
+							if (event.type === "session_start") {
+								startResult = await actions?.sendUserInput?.("/rename Early title");
+							}
+						},
+						sends: new ExtensionSendQueue(),
+						hasHandlers: () => false,
+						getRegisteredCommands: () => [],
+					},
+				});
+			},
+		});
+		vi.useFakeTimers();
+		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+		responded = true;
+
+		expect(startResult).toEqual({ handled: "command", output: "Session renamed to Early title." });
+		expect(harness.updates.filter(n => n.sessionId === created.sessionId)).toEqual([]);
+		// The rename still reaches the client, in the first updates after the guard.
+		await advanceBootstrapGuard();
+		expect(await bootstrapTitle.promise).toBe("Early title");
+
+		harness.abortController.abort();
 	});
 
 	it("auto-cancels an in-progress turn and queues a new prompt when called mid-flight", async () => {
@@ -3441,6 +3794,17 @@ describe("ACP agent", () => {
 		expect(session.forcedToolChoice).toBe("read");
 		expect(session.promptCalls).toEqual(["inspect package.json"]);
 	});
+
+	it("fails the request when the session drops the prompt that a force command leaves", async () => {
+		const { harness, sessionId, session } = await openSession();
+		session.prompt = async (_text, options) => {
+			if (options?.throwOnDrop) throw new PromptDroppedError();
+			return true;
+		};
+		await expect(promptText(harness, sessionId, "/force read inspect package.json")).rejects.toThrow(
+			"Prompt dropped before provider dispatch.",
+		);
+	}, 30_000);
 
 	it("settles the prompt turn when a force residual prompt resolves locally (#9206)", async () => {
 		const { harness, sessionId, session } = await openSession();

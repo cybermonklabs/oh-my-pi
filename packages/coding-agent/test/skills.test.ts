@@ -95,6 +95,7 @@ afterAll(async () => {
 describe("skill discovery", () => {
 	const expectedFixtureSkillOrder = [
 		"bad--name",
+		"child-skill",
 		"different-name",
 		"Invalid_Name",
 		"this-is-a-very-long-skill-name-that-exceeds-the-sixty-four-character-limit-set-by-the-standard",
@@ -147,6 +148,65 @@ describe("skill discovery", () => {
 		const all = names((await loadCustom([fixturesDir])).skills);
 		const filtered = names((await loadCustom([fixturesDir], options)).skills);
 		expect(filtered).toEqual(expected ?? all.filter(name => name !== drops));
+	});
+
+	describe("extensionDirectories (resources_discover)", () => {
+		it("loads them labelled as extension skills, less the ignored ones", async () => {
+			await using temp = await TempDir.create("omp-ext-skills-");
+			await writeSkills(temp.path(), {
+				"flat-ext-skill": "description: Kept.",
+				"ignored-ext-skill": "description: Filtered out.",
+			});
+			const { skills } = await loadSkills({
+				...DISABLE_ALL_BUILTIN_SKILLS,
+				extensionDirectories: [temp.path()],
+				ignoredSkills: ["ignored-ext-skill"],
+			});
+			expect(skills.map(({ name, source, _source }) => [name, source, _source?.providerName])).toEqual([
+				["flat-ext-skill", "extension:user", "Extension"],
+			]);
+		});
+
+		it("keeps the bare name for a customDirectories skill when an extension's has the same", async () => {
+			await using temp = await TempDir.create("omp-ext-collision-");
+			const custom = temp.join("custom");
+			const extension = temp.join("extension");
+			await writeSkills(custom, { "shared-name": "description: From custom directory." });
+			await writeSkills(extension, { "shared-name": "description: From extension directory." });
+			const { skills, warnings } = await loadCustom([custom], { extensionDirectories: [extension] });
+			const shared = skills.filter(skill => skill.name === "shared-name");
+			expect(shared.map(({ filePath, source }) => [filePath, source])).toEqual([
+				[skillFile(custom, "shared-name"), "custom:user"],
+			]);
+			expect(collisions(warnings)).toHaveLength(1);
+		});
+
+		it("loads a folder named by both once", async () => {
+			await using temp = await TempDir.create("omp-ext-overlap-");
+			await writeSkills(temp.path(), { "overlap-skill": "description: Reached via two routes." });
+			const { skills, warnings } = await loadCustom([temp.path()], { extensionDirectories: [temp.path()] });
+			expect(skills.map(({ name, source }) => [name, source])).toEqual([["overlap-skill", "custom:user"]]);
+			expect(collisions(warnings)).toEqual([]);
+		});
+
+		it("keeps a custom directory's precedence when a default provider loaded its files first", async () => {
+			await using temp = await TempDir.create("omp-ext-alias-");
+			const project = temp.join("project");
+			await fs.mkdir(path.join(project, ".git"), { recursive: true });
+			const projectSkills = path.join(project, ".claude", "skills");
+			const extension = temp.join("extension");
+			await writeSkills(projectSkills, { "shared-name": "description: Configured by the user." });
+			await writeSkills(extension, { "shared-name": "description: From an extension." });
+			const { skills } = await loadCustom([projectSkills], {
+				enableClaudeProject: true,
+				cwd: project,
+				extensionDirectories: [extension],
+			});
+			const shared = skills.filter(skill => skill.name === "shared-name");
+			expect(shared.map(({ description, source }) => [description, source])).toEqual([
+				["Configured by the user.", "custom:user"],
+			]);
+		});
 	});
 
 	it("skips enabled:false skills and hides disable-model-invocation skills (Agent Skills spec)", async () => {

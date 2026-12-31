@@ -24,7 +24,6 @@ import {
 /** A frame's semantic data, or null while native work is pending. */
 export type ShellFrame = ShellVizPresentation | null | undefined;
 
-const kFrame = Symbol("shellViz.frame");
 interface CachedFrame {
 	readonly key: string;
 	readonly revision: number | undefined;
@@ -33,7 +32,12 @@ interface CachedFrame {
 	readonly frame?: ShellVizPresentation;
 	readonly read: Accessor<ShellFrame>;
 }
-type FrameOwner = (ShellTrace | RunTrace) & { [kFrame]?: CachedFrame };
+/**
+ * The frame last drawn for a run or a stored trace. Beside the trace, never on
+ * it: a stored entry that was put away comes back deep-frozen
+ * (`session/cold-entries.ts`), and a write to it throws in the paint.
+ */
+const frames = new WeakMap<ShellTrace | RunTrace, CachedFrame>();
 
 /**
  * Whether `next` differs from `prev` solely by appended/coalesced journal `Output` records
@@ -136,11 +140,11 @@ export function presentShellTrace(
 	polled: boolean,
 	live: RunTrace | undefined = attachedShellVisualization(trace),
 ): ShellFrame {
-	const owner: FrameOwner = live ?? trace;
+	const owner = live ?? trace;
 	const revision = live?.version();
 	const options = shellPresentationOptions(preferences, trace, true);
 	const key = JSON.stringify(options);
-	const cached = owner[kFrame];
+	const cached = frames.get(owner);
 	if (cached?.key === key && cached.revision === revision) return cached.read();
 
 	// In live view (`omitOutput: true`, no replay cursor), a snapshot whose only changes since
@@ -158,7 +162,7 @@ export function presentShellTrace(
 		isOutputOnlyTraceDelta(cached.trace, trace)
 	) {
 		const frame = withLiveTimeline(cached.frame, trace);
-		owner[kFrame] = { key, revision, trace, frame, read: () => frame };
+		frames.set(owner, { key, revision, trace, frame, read: () => frame });
 		return frame;
 	}
 
@@ -200,7 +204,6 @@ export function presentShellTrace(
 		next = { key, revision, read: frame };
 	}
 
-	if (cached) owner[kFrame] = next;
-	else Object.defineProperty(owner, kFrame, { value: next, writable: true });
+	frames.set(owner, next);
 	return next.read();
 }

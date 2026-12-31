@@ -33,7 +33,7 @@ Extensions can combine all of the following in one module:
 - slash commands (`pi.registerCommand(...)`)
 - keyboard shortcuts and flags
 - custom message rendering
-- session/message injection APIs (`sendMessage`, `sendUserMessage`, `appendEntry`)
+- session/message injection APIs (`sendMessage`, `sendUserMessage`, `sendUserInput`, `appendEntry`)
 
 Import host values from the package root, `@oh-my-pi/pi-coding-agent`, and UI from `@oh-my-pi/pi-tui` (nodes, JSX, signals). Both resolve to the host's own copy inside the omp binary. Deeper coding-agent paths also resolve, but they name internal files: when a file moves, a static import of it stops the whole extension from loading. `@oh-my-pi/pi-tui` is gone; an extension importing it does not load (see [Migrating from pi-tui](#migrating-from-pi-tui)). Besides the extension types and the theme service (`getThemeByName`, `onThemeChange`, …), the root exports these helpers:
 
@@ -128,7 +128,11 @@ Core methods:
 - `registerMessageRenderer`, `registerAssistantThinkingRenderer`, `registerAssistantTextRenderer`, `registerTranscriptPresenter`, `registerLinkScheme`
 - `registerComposerShape`
 - `setLabel`, `getFlag`
-- `sendMessage`, `sendUserMessage`, `appendEntry`, `exec`
+- `sendMessage`, `sendUserMessage`, `sendUserInput`, `appendEntry`, `exec`
+- `agents.list()`, `agents.get(id)`, `agents.ensureLive(id, { parentSessionFile? })`, `agents.prompt(id, text, { deliverAs? })` — this session's own agent and the subagents below it, never those of another session in the same process. They throw while the factory runs. An agent is reported as `{ id, status, kind, sessionFile? }`; `id` is its name, or `<parent id>/<name>` when another agent already holds the name, and both forms are accepted. After `/new` or a session switch, a name means the agent of the current transcript before one of an earlier transcript.
+  - `ensureLive` revives a parked agent, or a killed one (`aborted`), which nothing revives unasked. With `parentSessionFile` set to the session's current transcript (`ctx.sessionManager.getSessionFile()`), it also finds saved subagents this process has not met, such as those from before a restart; any other path is not scanned.
+  - `prompt` revives the agent if needed and sends `text` as a user message: `steer` (default) enters a running turn, `followUp` waits for its end. An idle agent's `prompt` resolves when the turn it started ends.
+  - Both reject, with the reason, when the agent is not visible to this session or cannot be revived, and `prompt` when the text did not reach the agent. An ACP session cannot revive a subagent saved by an earlier process.
 - `getActiveTools`, `getAllTools`, `setActiveTools` — tool selection belongs to `pi`, not to handler contexts (`ctx` has no tool-selection methods). They throw while the factory runs and work from `session_start` on: every session, subagents included, activates its initial tools before `session_start`, so `pi.getActiveTools()` there returns the starting set and `await pi.setActiveTools(...)` there shapes what the model sees from the first turn (e.g. hide tools when `ctx.agent.kind === "sub"`).
 - `getCommands`
 - `getSessionName`, `setSessionName`
@@ -423,11 +427,32 @@ export default function (pi: ExtensionAPI) {
 - `deliverAs: "aside"` — injected at the next agent step boundary without interrupting the current tool batch, except that it ends a running interruptible `wait` (the wait returns "Wait interrupted by message." and its job keeps running); when idle it normally starts a turn regardless of `triggerTurn`. Plan mode or user-interrupt auto-resume suppression folds it into context instead
 - `triggerTurn: true` — starts a turn when idle (also honored with `deliverAs: "nextTurn"`: idle prompts immediately; while streaming the queued message schedules an internal continuation)
 
-When idle without `triggerTurn`, ordinary `sendMessage` delivery appends the
-message without starting a turn. A `display: true` message is rendered
-immediately; `"nextTurn"` delivery does not emit that immediate display event.
+When idle without `triggerTurn`, `sendMessage` appends the message without
+starting a turn, with `deliverAs: "nextTurn"` too. The session announces a
+`display: true` message with `message_start` and `message_end`, and a view draws
+it from these events.
 ACP clients can defer agent-initiated turns, in which case requests that would
 start one are retained as hidden next-turn messages.
+
+`pi.sendMessage` returns a promise that resolves once the message is delivered
+(queued, appended or folded, and for a turn it starts, once that turn ends) and
+rejects when the send fails. The host reports a failed send too, so a caller that
+does not await it leaves no unhandled rejection. A send made from a
+`session_start` or `resources_discover` handler is held until those handlers
+return, so a handler can await it: it resolves once accepted, and only the host
+reports how it ends.
+
+No turn starts while `/new`, `/clear`, a session switch or a reload replaces the
+conversation. A message that starts no turn is saved at once in the session that
+is being left. A message that asks for a turn (`triggerTurn`, or `"aside"` while
+idle) counts in `ctx.hasPendingMessages()` until the change ends. It then gets
+its turn if its session goes on: after a reload, a refused `/new` or an undone
+switch. If `/new`, `/clear` or a switch left that session, the message is dropped
+with a warning in the log and is saved in neither session, so an extension that
+must not lose it checks the session for it. `pi.sendUserMessage` rejects with
+`PromptDroppedError` meanwhile. What a `session_switch` handler sends belongs to
+the session that was opened and is delivered once the switch ends; the call does
+not wait for that.
 
 `pi.sendUserMessage(content, { deliverAs })` submits text/images without slash-command
 or prompt-template expansion. Omit `deliverAs` to start a prompt when idle;
@@ -440,11 +465,50 @@ and starts a turn when idle. The message is recorded with `attribution: "user"` 
 `attribution: "agent"`; use `"agent"` for text the extension generated or relayed
 from another agent.
 
+`pi.sendUserInput(text, { deliverAs, tag, origin })` runs text as if the user typed it, the way RPC mode runs a `prompt` command, and resolves with how it was handled:
+
+- Extension `input` handlers run first, as for typed input (see "External input interception"), with `source: "extension"`; one that consumes the text, or leaves no text and no images, sends nothing → `{ handled: "command" }`, and text or images it substitutes are what the steps below dispatch.
+- `/skill:<name>` is submitted as the user's skill prompt → `{ handled: "skill" }`.
+- A built-in slash command with a headless handler (the set RPC and ACP run, e.g. `/jobs`, `/compact`, `/retry`) runs → `{ handled: "command", output?, agentInvoked? }`, where `output` is what it printed and `agentInvoked` is `true` when it started a turn without submitting a message, as `/retry` does; one that returns prompt text submits it → `{ handled: "prompt" }`. It reports through the host's own output and notification hooks, so what it prints also shows where typed output does (the TUI status line or report panel, an RPC `command_output` frame, an ACP message), and a rename or model change reaches an RPC or ACP client. In ACP, one sent before the client has been told about the session (from `session_start`, which runs before the `session/new` response) reports nothing to the client: the response and the first session updates carry the title, commands and config, and the output comes back only in the result. It finishes before the call resolves, including a provider-backed one such as `/compact` that RPC runs in the background for a typed `prompt`. A built-in only the interactive terminal runs (e.g. `/new`, `/resume`, `/quit`) sends nothing → `{ handled: "terminal-only" }`.
+- Otherwise the text goes through the prompt flow: extension and custom commands run locally → `{ handled: "command" }`; plain text, templates, file slash commands and slash text that names no command (such as `/nosuch` or a path like `/var/log/app.log`) submit a user message, as typing them does → `{ handled: "prompt" }`.
+- A host that does not wire the action answers `{ handled: "unavailable" }`, and so does the interactive TUI while the session is joined to a collab session as a guest, where extension-initiated turns are host-only; nothing is sent or run.
+
+`deliverAs` picks how a submitted message queues while the agent is streaming (default steer, like Enter); an idle session starts a turn either way. `tag` is recorded on the message the input submits (the user message, or the skill prompt message) and so appears on its `message_start`/`message_end` events and in the session file, letting a bridge match the message to the input it forwarded. `origin: "outside"` says that the text comes from outside the session: from a person, or from a client that relays one. Leave it out for text the extension made itself. It is passed to the session with the input, as the CLI, print, RPC and ACP modes pass their clients' input, and changes nothing about how the input runs; nothing stores it, so a caller cannot read it back. `listUserInputBuiltinCommands()` (exported from `extensibility/extensions/send-user-input-handler`) lists the built-ins with a `terminalOnly` flag, for completion. SDK embedders that build their own `ExtensionActions` can wire the optional `sendUserInput` action with `sendSessionUserInput(session, text, options, host)` from the same module, where `host` is the `SlashCommandHost` (`slash-commands/types`) their own built-in dispatch uses; without one, a built-in's output only returns to the extension.
+
+A prompt that an abort drops before admission still answers `{ handled: "prompt" }` (or `{ handled: "skill" }`), as typed input that loses its turn does; the session hands the text back to its drop handler as usual.
+
+The input belongs to the session it was sent to. When `/new` or a switch to another session replaces that session while the input waits (an `input` handler still holds it, its skill file is still being read, or it waits for a plugin reload or a project move), the call rejects with `The session changed while processing extension input.`: no later `input` handler sees the input, and it runs in neither session. This holds also when the session it was sent to is opened again before the input goes on, or when a switch that started rolls back. Input that arrives while the session is being replaced, reloaded or closed rejects the same way.
+
+Print mode's `--max-time` also covers extension startup. When it passes before startup and the sends made during it end, the run fails, and a `pi.sendUserInput` call made during startup that has not run yet rejects instead of running, even when a handler kept the process busy past the deadline.
+
+Tagged input waiting in the queue is never handed back as editable text, since the editor and RPC clients carry only text and the tag would be lost. It still shows as a queue chip, but Alt+Up steps over it and RPC `remove_queued_message` does not match it, so it stays queued and is delivered with its tag. When the person interrupts (Esc, or RPC `abort_and_restore_queue`), the abort records it in the transcript without starting a turn, tag included, so the bridge can still match it.
+
+`ctx.withdrawQueued(tags, { forInterrupt })` takes tagged input back before the model gets it: what `pi.sendUserInput` sent, and `pi.sendMessage` cards. It finds input that waits in the steering or follow-up queue or as an aside, that a session switch or an IRC wake holds, that waits for a plugin reload, and that a busy session is still preparing for a queue. The hidden notices queued with an input leave with it. The answer is synchronous:
+
+- `withdrawn` lists each removed input: its `tag`, its `queue` (`steering`, `followUp`, `aside` or `nextTurn`), the `state` it was in, its `message` (absent while it was still being prepared) and its `companions`. It will not reach the transcript, and no turn starts for it.
+- `taken` lists the tags a run already holds: input that opened the run, and input the run took from a queue and has not recorded yet. Input the transcript already has is in neither list, like a tag that names nothing.
+
+With `forInterrupt: true`, input a run took from a queue but has not recorded is withdrawn too. Use it only when you call `ctx.abort()` in the same synchronous turn, since the running request may already carry that input. Input that opened the run, and live steering already sent to the provider, stay `taken`. A `pi.sendUserInput` call whose input is withdrawn while it is being prepared resolves with `{ handled: "withdrawn" }`. The member is absent when the host does not wire it.
+
+A tagged `pi.sendMessage` card can be withdrawn at every point before a run has it. Its `state` is `admitting` from the send until it enters a queue, joins the transcript or its own run starts: while startup or a plugin reload holds it, while its pictures or its turn are prepared, and while it waits for a compaction. So a card sent to an idle session can be withdrawn too, until its run starts. A card that asked for a turn waits in the `aside` queue while `/new`, `/clear`, a session switch or a reload replaces the conversation, and when one of these or `/compact` ended the setup of its turn. The `nextTurn` queue holds cards sent with `deliverAs: "nextTurn"` and cards that an ACP session keeps for its client's next turn. A withdrawal ends the setup of the turn that only this card asked for. Other cards that waited for the same turn stay queued: they get a turn if one of them asked for it and no abort follows, and wait for the next prompt otherwise. A withdrawal does not undo what already ran for the card, such as a `before_agent_start` handler or a picture description.
+
+While another prompt is being prepared, two waiting cards are out of reach. A card that this prompt took from the `nextTurn` queue is `taken`, and when the prompt ends before its run starts (on Esc, for example), the card returns to the queue and goes with the next prompt. An aside that the prompt added to the transcript is in neither list, although no request holds it yet.
+
+A tagged input has its effects only when it reaches the transcript, or, when it opens a run itself, when that run starts. A withdrawn input, or one whose run never starts, leaves none. Then its turn budget (such as `+500k`) begins, it counts as the person's turn (it ends an interrupt's hold on automatic resumes and answers a refused plan), the model aliases it mentions (a skill's arguments included) are published, and the eval preludes it mentions are switched on. While it waits, its aliases are reserved under their names and announced with it. A reserved name is the next one free when the input arrives and does not change, so it can differ from the name the alias would get alone: an input that reserved `m2` while an earlier one held `m1` keeps `m2` when the earlier one is withdrawn. A budget from an earlier input that reaches the transcript later does not replace one that a later input already began. A tagged follow-up sent after an interrupt can still start a turn, and takes the older follow-ups the interrupt held with it. `chillax` is an exception: it applies when a queued input is taken for delivery, before it reaches the transcript, so it stays in effect when `forInterrupt` withdraws that input.
+
 Payloads passed to `pi.sendMessage` are normalized before delivery
 (`normalizeCustomMessagePayload` in `packages/coding-agent/src/session/transcript/messages.ts`,
 re-exported by `session/messages.ts`): non-object payloads are coerced to string
 content under the default custom type, missing `customType`/`attribution` fields
 are defaulted, and invalid content collapses to an empty string.
+
+Set `tag` on the payload to match the message later. It is recorded on the
+message, so it appears on its `message_start`/`message_end` events and on its
+`custom_message` entry, and `ctx.withdrawQueued([tag])` takes the message back
+while it waits. Older versions of omp drop the field: check
+`ctx.withdrawsQueuedCards` before you rely on it. A message with
+`excludeFromContext` keeps its tag but is never withdrawn, since it never
+reaches the model.
 
 Set `excludeFromContext: true` on the payload for a row that is drawn and saved
 but never sent to the model, like a `!!` bash run: per-turn stats or status
@@ -474,8 +538,10 @@ Handlers and tool `execute` receive `ctx` with:
 - `getContextBreakdown()` resolves to the session's context-usage breakdown, the same one the status line and the ACP `/context` report read: `categories` (a fixed-order array of `{ id, label, tokens }`, with ids `systemPrompt`, `systemTools`, `systemContext`, `instructionFiles`, `skills` and `messages`, whose `tokens` sum to `usedTokens`), `usedTokens`, `freeTokens`, `autoCompactBufferTokens`, `contextWindow`, `thresholdTokens` and `snapcompact` (estimated wire savings, set only while a `snapcompact.*` setting is enabled and the estimate succeeds), or `undefined` when the host has no session. The interactive `/context` viewer derives a finer split from the same data, so treat these six categories as the coarse split, not what that viewer displays. Each call re-estimates those savings over the system prompt and message list on a worker thread, so await it on a timer rather than per frame when snapcompact is on
 - `getAsyncJobSnapshot()` returns the current session's read-only async-job snapshot, or `null` when no session owns the context; a running task job carries `completionPercent` (0–100), the subagent's latest self-estimate from `task.completionProbe`, once it reports one
 - `cancelAsyncJob(id)` cancels a running async job (e.g. a background `task` worker) this session owns, like `/jobs kill <id>`; returns `false` when the session owns no running job by that id. To stop them all, loop over `getAsyncJobSnapshot()?.running`
+- `pendingWork()` reports whether the session has an active turn or continuation or a job result still waiting to be delivered (`turnRunning`), how many background jobs are running (`backgroundJobs`), and the earliest `ctx.setTimeout` or `ctx.setInterval` deadline as an ISO 8601 timestamp (or `null`). The top-level session, which owns the async job manager, counts every agent's running jobs and pending job results, its subagents' included; a subagent's session counts only its own. It does not inspect raw JavaScript timers.
 - `compact(instructionsOrOptions?)`: accepts summary focus text or `CompactOptions`, including one-off `mode: "soft" | "remote" | "snapcompact"`, `onComplete`, `onError`, and `suppressContinuation`
-- `isIdle()`, `hasPendingMessages()`, `abort()`
+- `isIdle()`, `hasPendingMessages()`, `withdrawQueued()`, `abort()`
+- `withdrawsQueuedCards`: `true` where `withdrawQueued` also takes a `pi.sendMessage` card by its `tag`, and `undefined` elsewhere, also in older versions that have `withdrawQueued`
 - `shutdown()`
 - `resolvePlanReview(reviewId, choice, input?)`: answer the open interactive plan review; returns `false` when the review or choice is unavailable (with `input.role`, availability is judged on that tier, so `keep` can be accepted for a larger-context tier the slider is not on), `refine` requires non-empty `input.feedback`, and on approvals (`execute`, `compact`, `keep`) `input.role` may name a tier from the event's `tiers` to pick the execution model (an unknown role, or a `role` on any other choice, returns `false`)
 - `getPendingPlanReview()`: the open interactive plan review still awaiting an answer, in the `plan_review_requested` shape with `options` re-measured for the tier currently selected in the slider, or `undefined`; use it to answer a review that opened before the extension loaded or reconnected
@@ -594,7 +660,7 @@ const { id } = await ctx.startAgent!(
 
 ### Live voice on your own peer (`ctx.startLive`)
 
-Start a `/live` session whose audio runs on a WebRTC peer the extension owns, for example a browser on a phone, instead of the host's microphone and speakers. omp keeps everything else: signaling (Codex with the session's OpenAI Codex sign-in or Stencil Cloud with the Stencil account, per `live.provider`, or the [custom live endpoint](./rpc.md#custom-live-endpoint) when `live.endpoint` is set), the bundled live prompt, delegations into this session as ordinary turns, and transcripts. The TUI shows its live visualizer, and `/live` or the stop key ends the call.
+Start a `/live` session whose audio runs on a WebRTC peer the extension owns, for example a browser on a phone, instead of the host's microphone and speakers. omp keeps everything else: signaling (Codex with the session's OpenAI Codex sign-in, Stencil Cloud with the Stencil account, or [OpenAI's API](./rpc.md#openais-api) with the `openai` provider's key, per `live.provider`, or the [custom live endpoint](./rpc.md#custom-live-endpoint) when `live.endpoint` is set), the bundled live prompt, delegations into this session as ordinary turns, and transcripts. The TUI shows its live visualizer, and `/live` or the stop key ends the call.
 
 ```ts
 if (!ctx.startLive) throw new Error("This host does not run live sessions");
@@ -639,12 +705,14 @@ If you use raw `setInterval`/`setTimeout` or detached promises instead, you own 
 
 ### Model selection (`ctx.models`)
 
-`ctx.models` is a read-only facade for picking and comparing models the same way core does:
+`ctx.models` picks and compares models the same way core does. Its one write, `recordFailure`, switches nothing:
 
 - `list()` — authenticated models available this session.
-- `current()` — the live session model (read lazily, so it reflects `/model` switches).
+- `current()` — the model serving the session (read lazily, so it reflects `/model` switches): the one it asked for, or a [fallback](./non-compaction-retry-policy.md#the-model-that-serves-a-run) of it.
 - `resolve(spec)` — a model string (`provider/id`, bare id) or role alias (`@slow`, a configured role) → `Model`, honoring the same settings-backed aliases and match preferences as `--model`. Returns `undefined` when nothing matches.
 - `family(model)` — an opaque lineage token for "same family?" checks (Claude point releases share a token; Claude and GPT differ). Compare it; don't persist it (the vocabulary tracks new releases).
+- `recordFailure(model, { reason, untilMs? })` — records a failure Oh My Pi did not classify itself, for example a content filter that ended a reply after it sent text. The model cools until `untilMs`, else for as long as `reason` reads as (5 minutes when it names no known limit); a longer [cooldown](./non-compaction-retry-policy.md#cooldowns) it already has stands. The session's next run then goes to the next model of its chain, and back once the cooldown ends. Returns the cooldown's end (epoch ms).
+- `cooldownUntil(model)` — when the cooldown that keeps requests off `model` ends, or `undefined` while none runs. A direct `completeSimple` to the model meanwhile [sends nothing](./non-compaction-retry-policy.md#cooldowns) and answers with an error reply.
 
 ```ts
 // Pick a model from a different family than the current one (e.g. a cross-family reviewer).
@@ -746,7 +814,7 @@ Cancellation stops the host from waiting but cannot stop extension code or undo 
   the messages produced by that loop. Earlier messages can appear again in later notifications;
   compaction or branch changes can change which messages remain in that context. Track processed
   message IDs when an action should happen once per message, rather than treating this array as a delta.
-- `session_stop` — main-session stop hook, awaited before settle. Advisory `{ continue: true, additionalContext }` requests are capped at 8 continuations. Explicit `{ decision: "block", reason }` refusals take precedence over advisory requests, do not consume that allowance, and remain blocking until the hook allows completion or the operator interrupts. A refusal without a reason receives a diagnostic continuation rather than permission to finish. This event never fires for task/subagent sessions and defers until agent-owned background jobs are fully idle (`#hasPendingAsyncWake` in `session/agent-session.ts`).
+- `session_stop` — main-session stop hook, awaited before settle. Advisory `{ continue: true, additionalContext }` requests are capped at 8 continuations. Explicit `{ decision: "block", reason }` refusals take precedence over advisory requests, do not consume that allowance, and remain blocking until the hook allows completion or the operator interrupts. A refusal without a reason receives a diagnostic continuation rather than permission to finish. It also runs when no automatic compaction method could compact a context over its limit (the provider refused the summary, for example); a continuation then sends the full context again. Where the host must stop, because a compaction ran and freed too little or because the run ended with no reply (`last_assistant_message` is then absent), every handler runs once, but neither `continue` nor `block` starts another turn. This event never fires for task/subagent sessions and defers until agent-owned background jobs are fully idle (`#wakeSources` in `session/agent-session.ts`).
 - `cache_warming_decision` — fired before each prompt-cache warming decision with the warmer's economics: `method` (`"prewarm"` for a `max_tokens: 0` pre-warm, `"replay"` for a replay capped at 16 output tokens on Responses and one on Messages or Converse; absent when the request cannot be refreshed), `warmCost` (a cache read of the prompt, plus the expected billed output for a replay), `missCost` (re-writing the prompt instead of reading it), `compactCost` (bridging the wait with compaction; absent when compaction is not an option), `spentCost` (refresh spend since the last real request), `continuationProbability`, and `action` (`"warm"`, `"compact"`, or `"stop"`). Return `{ action }` to override; the last handler returning an action wins, handler failures or answers slower than 2 seconds leave the warmer's decision standing, and so does an override the warmer cannot carry out (`"warm"` without a `method`, `"compact"` without `compactCost` or later than a minute before the entry expires). A `"stop"` override ends warming until the next real request. The main agent loop warms in any mode and task subagents up to `streaming`; one-shot sessions never fire this. The refresh itself goes through the same provider path as the real request, so `before_provider_request` and `after_provider_response` fire for it too; a replacement payload must stay byte-identical to the real one for the refresh to hit the cache.
 - `turn_start` / `turn_end`
 - `assistant_message` — awaited once per finalized assistant message before agent context, persistence, `message_end`, or tool dispatch. Return `{ content }` to replace text for history, persistence, `message_end` consumers, and the next provider request; handlers chain. Text already delivered through streaming updates (`message_update`, ACP/RPC chunks) is not retracted, so clients that render from the stream may keep showing the original text. Text blocks must retain their count, order, and positions; only their text may change. All non-text blocks and other block metadata must remain unchanged. Unchanged text retains its original `textSignature` (even if the handler drops or changes it); edited text loses its signature so provider replay state is never reused for different text. Invalid replacements and handler errors are reported and skipped. If aborted while a handler is pending, completed rewrites so far are retained and remaining handlers are skipped.
@@ -760,11 +828,19 @@ pi.on("assistant_message", event => ({
 }));
 ```
 
-`before_agent_start` prepares policy for an ordinary prompt and for each steering or follow-up batch containing user work when that batch is actually dequeued (`reason: "prompt"`). It is not an enqueue notification: a live batch can fire it without another `agent_start`. Queue peeks, provider retries, tool-only iterations, and synthetic-only queued continuations do not fire it. Explicit synthetic prompts retain their ordinary prompt lifecycle. Reviving a parked subagent (for a wake, a message, or just to focus it) fires it once after `session_start` with `reason: "revive"`, an empty `prompt`, and its result discarded, so an extension can register again what it registered at the subagent's first prompt; handlers doing per-prompt work (recall, classification, logging) should return early for `reason: "revive"`, since the revive waits on them. Wake turns are agent-initiated and do not fire it, while a later ordinary prompt runs it as usual.
+`before_agent_start` prepares policy for an ordinary prompt and for each steering or follow-up batch containing user work when that batch is actually dequeued (`reason: "prompt"`). It is not an enqueue notification: a live batch can fire it without another `agent_start`. Queue peeks, provider retries inside the turn, tool-only iterations, and agent messages that join a prepared run do not fire it. Explicit synthetic prompts retain their ordinary prompt lifecycle. Reviving a parked subagent (for a wake, a message, or just to focus it) fires it once after `session_start` with `reason: "revive"`, an empty `prompt`, and its result discarded, so an extension can register again what it registered at the subagent's first prompt; handlers doing per-prompt work (recall, classification, logging) should return early for `reason: "revive"`, since the revive waits on them.
+
+A run that no prompt starts prepares with `reason: "wake"` and an empty `prompt`: a custom message from an extension or agent that triggers a turn, a peer's message, a background result, agent messages alone that start a run, and a continuation after its prepared turn ended, such as a manual Retry or Resume. Only the returned system prompt applies; a returned `message` is ignored, and no memory is recalled for it. Return the same system prompt for a wake as for a prompt, or the provider's prompt cache is missed at each change between them. A wake's system prompt does not apply when its turn does not start: after an abort, a session change, or when another run takes the agent during the preparation, which then takes the message under its own system prompt.
 
 For queued batches, `prompt` contains the already-transformed text of every selected user message, joined with two newlines between messages; text blocks within a message are concatenated. `images` contains their already-normalized images in delivery order. Hidden agent-attributed companions are excluded from these event inputs but remain in the delivered batch. Input hooks, commands, templates, and original attachment preprocessing are not rerun.
 
-Handlers chain from the current base system prompt. Their final override governs the next provider request and its continuations until another prompt or user-containing batch prepares policy. Overrides remain complete replacements, including strings or arrays unrelated to the base; the host never infers or rebases text patches. Returned custom messages are appended once after the original batch; originals retain their order, identity, attribution, and metadata. Host application of results is cancelled if the turn is aborted or the session or queue ownership changes while handlers are pending.
+Handlers chain from the current base system prompt. Their final override governs the next provider request and its continuations until another prompt, user-containing batch or wake prepares policy. Overrides remain complete replacements, including strings or arrays unrelated to the base; the host never infers or rebases text patches. Returned custom messages are appended once after the original batch; originals retain their order, identity, attribution, and metadata. Host application of results is cancelled if the turn is aborted or the session or queue ownership changes while handlers are pending. An abort also ends the host's wait for a handler that is still pending.
+
+A handler may set `replaceSystemPromptPrefix: true` with its `systemPrompt` to replace the leading policy on a prefix-bound model (one that binds its reasoning to the prompt prefix) of the OpenAI Responses, Azure OpenAI Responses or OpenAI Codex APIs. When the final override differs from the previous run's and the last handler that set `systemPrompt` opted in, the session records the replacement on the branch. Later requests to such a model replay no reasoning from the replies before it, also after a resume, and so do side requests such as remote compaction, `/btw` and handoff. Those requests keep the previous response ID they were built with: a `before_provider_request` hook that adds one, swaps it for another or removes it makes the request fail. An unchanged override records nothing. A run whose final override did not opt in records no new replacement, but the newest one stays in effect: the replies before it still replay no reasoning. Returning no `systemPrompt` cannot opt in, so to opt in to a return to the base prompt, a handler returns `event.systemPrompt` with the flag.
+
+An OpenAI Responses model that takes the system prompt as `developer` items (the GPT-6.2 class) otherwise keeps the prompt its session first sent until a compaction, also after a restart, and is told a change in a notice. The opt-in is the exception. When the final override differs from the prompt the model was last sent, the next request goes out in full with the override as its leading items: it carries the visible conversation, but no reasoning, no response ID and no prompt notice from before. An override equal to the prompt the model was sent changes nothing. While a changed base prompt waits, `event.systemPrompt` is the prompt the session sends, not the waiting one; a replacement takes the waiting change with it, and the handlers then run again over the new base.
+
+An opaque OpenAI compaction made under the old prompt is read no more by that model: the session marks it (`retiredFor` in the entry's `openaiRemoteCompaction`) and sends the history behind it, summarized first where it does not fit. Input that joins a run whose context starts with such a compaction is told the change, and the next run replaces the prompt.
 
 If a returned override's source base changes during preparation (for example, a handler awaits `pi.setActiveTools()`), the host discards that attempt's returned custom messages and staged memory, then repeats policy preparation from the winning base. At most three attempts run per delivery; repeated base changes raise an error without delivering the original input. Queued originals remain queued, and settling the failed turn does not retry them automatically. A new prompt or queued delivery can reopen draining, including synthetic follow-ups and custom messages from extensions or advisors; the pause is not restricted to a user-only retry. Ordinary text is returned through the dropped-prompt callback. Unchanged base content does not trigger a retry, even if a refresh replaces the array. Preparations without an override still use the winning base without rerunning handlers or recall. Ownership is checked again synchronously before publishing results; a late change declines the delivery without committing memory or context.
 
@@ -783,6 +859,7 @@ prompt-template expansion, and queue insertion:
 | --------------------------------------------------------------------------- | --------------- |
 | Main-session Enter or Ctrl+Enter                                            | `"interactive"` |
 | `prompt`, `steer`, `follow_up`, or `abort_and_prompt` in RPC or RPC UI mode | `"rpc"`         |
+| An extension's `pi.sendUserInput(text)`, in any mode                        | `"extension"`   |
 
 Handlers run in extension/registration order. Returned `text` and `images`
 replacements feed subsequent handlers; omitted fields preserve the current value,
@@ -793,7 +870,9 @@ handler through `sendUserMessage` or `sendMessage` is not discarded.
 
 This is an ingress event, not a user-role message event. Queue delivery and replay
 do not emit it again. Programmatic `sendUserMessage`/`sendMessage` calls and
-synthetic continuations do not automatically emit `input`. Main-session Enter's
+synthetic continuations do not automatically emit `input`; `sendUserInput` does, so
+a handler that forwards input through it sees that call again with
+`source: "extension"`. Main-session Enter's
 `.`/`c` continuation shortcuts retain their synthetic path. Focused-subagent
 input retains its chat-only routing and does not invoke main-session input hooks.
 Print and ACP input are outside this interception contract.
@@ -808,7 +887,7 @@ and `/new`. Commands retain their explicit prefill and session-transition action
 
 ### Tool lifecycle
 
-- `tool_call` (pre-exec, may block, revise the tool's execution `input`, or return passive `additionalContext`; for model-issued calls it fires at arg-prep time in the agent loop, so a revision is revalidated and seen by the batch's effect ordering, execution events, the persisted assistant message, and the approval gate alike; passive context from non-blocking handlers is delivered after the batch's tool results in assistant call order, before the next provider request)
+- `tool_call` (pre-exec, may block, revise the tool's execution `input`, return passive `additionalContext`, or set an execution `deadlineMs`; for model-issued calls it fires at arg-prep time in the agent loop, so a revision is revalidated and seen by the batch's effect ordering, execution events, the persisted assistant message, and the approval gate alike; passive context from non-blocking handlers is delivered after the batch's tool results in assistant call order, before the next provider request)
 - `tool_result` (post-exec, may patch content/details/isError or return passive `additionalContext`; result context is delivered outside the tool output even when `event.isError` is true, so a failure-specific handler can guide the next model step)
 - `tool_call_final` (veto only, after input rewrites and host approval, before dispatch). A handler may return `{ block: true, reason }` but cannot revise the call or grant permission. Each handler receives its own copy of the effective `input` with named secrets masked, the call IDs, `toolName` and `masked` (whether `input` shows placeholders for named secrets the tool receives). For the approval mode, call `ctx.getApprovalMode()`. Calls denied earlier never reach this event. Registering it disables speculative task launch. Check `pi.supportsFinalToolCall` before relying on this event on older hosts.
   - Like `tool_call`, the check covers calls OMP dispatches through a registered tool. Actions OMP performs itself, such as Cursor's native file delete, do not reach it. If an extension replaces a built-in tool and delegates to the original through `ctx.invokeTool`, OMP does not run `tool_call_final` again on the arguments the replacement passes to the built-in.
@@ -892,8 +971,21 @@ The runtime handles the JSON-RPC transport and its own list/update refresh first
 
 ### `resources_discover`
 
-`resources_discover` exists in extension types and `ExtensionRunner`.
-Current runtime note: `ExtensionRunner.emitResourcesDiscover(...)` is implemented, but there are no `AgentSession` callsites invoking it in the current codebase.
+Lets an extension contribute skill folders. It is sent once after `session_start`, in every session and subagent, and again after `/reload`, `/move` or any other working-directory change, a plugin enabled or disabled in the settings, and a change of the configured extension sources or of the skill and command discovery settings. A switch to another session in the same directory does not send it: the session keeps the skills it has. An extension that the TUI loads after its composer gets its own startup event once it is loaded.
+
+Payload: `{ cwd: string; reason: "startup" | "reload" }`. A handler may return `{ skillPaths?: string[]; promptPaths?: string[]; themePaths?: string[] }`. Only `skillPaths` has a consumer; `promptPaths` and `themePaths` are collected and not acted on. Other skill rescans (`manage_skill`, `/skills install`, `/skills update`) reuse the folders of the last event. A handler that throws, runs into the handler timeout or returns a field that is no list of strings is reported as an extension error, and the other handlers' folders stay.
+
+```ts
+pi.on("resources_discover", () => {
+	return { skillPaths: [path.join(myExtensionDir, "skills")] };
+});
+```
+
+Each folder is scanned like an entry of `skills.customDirectories`, after those: `ignoredSkills`, `includeSkills` and `disabledExtensions` apply, a file already loaded is not loaded twice, and of two skills with one name the user's custom directory keeps the bare name (see [Collision and duplicate handling](./skills.md#collision-and-duplicate-handling)).
+
+A subagent inherits its parent's skills and merges what its own extensions contribute; a skill name the parent hid stays hidden. A task agent's `skills` allowlist and an SDK caller's fixed `skills` list stay as they are, though the event is still sent.
+
+What a `session_start` or `resources_discover` handler sends with `sendMessage` or `sendUserMessage` waits until the returned folders have joined the session's skills, so a turn it starts sees them. In the TUI, what it sends at startup also waits until the session is on screen and takes input. Do not await `sendUserMessage` in these handlers: it settles only after they have returned. Print mode, subagents and the SDK's `initializeExtensions` wait for such a turn to end; the TUI, RPC, ACP and a reload do not.
 
 ## Tool authoring details
 
@@ -952,6 +1044,28 @@ Registered tools can add context during execution through
 returns an error. Within one call, the tool's own context (including tools run as commands inside a nested `bash` call) comes before `tool_call` handler context.
 Calls Cursor executes on its exec channel deliver context after their buffered results, on the next
 provider request.
+
+### Bounding a tool call's execution time
+
+A `tool_call` handler can return `deadlineMs` to end a call that runs too long:
+
+```ts
+pi.on("tool_call", async () => ({ deadlineMs: 15 * 60_000 }));
+```
+
+`deadlineMs` is a positive, finite number of milliseconds; other values are ignored. When several
+handlers set it, the smallest applies. Without one, the tool has no execution deadline.
+
+The clock starts when the tool executes, not while it waits to start, and pauses while the approval
+gate waits for a person. At the deadline OMP aborts the call's signal and stops waiting even if the
+tool ignores it. The call ends with one error result naming the deadline; later results, updates
+and passive context from the tool are discarded. Earlier passive context stays. A model-issued
+call then proceeds to the next model request. For a dispatch outside the loop, such as a mounted
+tool command inside `bash` or a Cursor exec-channel call, the wrapper enforces the deadline and the
+enclosing call receives the error.
+
+Aborting is a request: a tool that ignores it can keep running and producing side effects. A
+JavaScript timer cannot interrupt synchronous code that blocks the event loop.
 
 ### Delegating to a native built-in (`ctx.invokeTool`)
 
@@ -1399,6 +1513,8 @@ For durable extension state:
 1. Persist with `pi.appendEntry("com.example.my-extension.state", data)`. The `customType` namespace is global: use a package- or reverse-domain-qualified value and avoid the core-reserved values in the [`custom` session-entry reference](./session.md#custom).
 2. Rebuild state from `ctx.sessionManager.getBranch()` on `session_start`, `session_branch`, `session_tree`.
 3. Keep tool result `details` structured when state should be visible/reconstructible from tool result history.
+
+Entries before the latest compaction, and entries off the current branch (which `getEntries()` returns too), keep their large values (message content, tool `details`, summaries) out of memory and read them on access. So rebuilding from types, roles, ids, timestamps, `stopReason`, `toolCallId` and your extension's own `custom` data reads nothing back, while a large value of an older entry is read back when you touch it ([cold store](./session.md#older-entry-bodies-the-cold-store)). Never change an entry object you read: values read from an older entry are frozen (a write into them throws), and a change made in place is not persisted.
 
 Example reconstruction pattern:
 

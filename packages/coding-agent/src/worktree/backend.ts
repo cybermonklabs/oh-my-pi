@@ -46,6 +46,17 @@ export interface ManagedWorktree {
 	parentRepo?: string;
 	branch?: string;
 	orphanReason?: string;
+	/**
+	 * Why `omp worktree clear` keeps a task-isolation sandbox it cannot judge: its marker names a process in another
+	 * PID namespace, or names none (an older build's), so this process cannot read whether that process runs.
+	 */
+	keptReason?: string;
+	/**
+	 * Why {@link remove} would keep the entry now, checked without taking or removing anything, for `omp worktree clear
+	 * --dry-run`: the lease, owner and uncommitted-change checks `remove` makes. `undefined` when it would remove the
+	 * entry. A backend whose `remove` makes no such check leaves it out.
+	 */
+	refusalNow?(): Promise<string | undefined>;
 	/** Teardown uses the owning backend, never the current creation preference. */
 	remove(): Promise<void>;
 }

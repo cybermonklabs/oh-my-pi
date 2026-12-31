@@ -16,6 +16,7 @@
 import { isRecord, logger, postmortem, readSseEvents, readSseJson, sleepLong } from "@oh-my-pi/pi-utils";
 import {
 	createMCPJsonRpcError,
+	isMCPPreDispatchFetchError,
 	type MCPFailureStage,
 	MCPTransportError,
 	mcpTraceIdFromHeaders,
@@ -27,7 +28,7 @@ import { MCP_PROTOCOL_VERSION, MCPMeta } from "../protocol";
 import { RequestIdAllocator } from "../request-id";
 import type { JsonRpcError, JsonRpcMessage, MCPRequestOptions, MCPTransport } from "../types";
 import type { McpRemoteSpec } from "./contract";
-import { type MCPFetchInit, mcpFetch, withoutHeader } from "./header-policy";
+import { learnedMCPEndpoint, type MCPFetchInit, mcpFetch, withoutHeader, withRedirectNote } from "./header-policy";
 import { answerServerRequest, jsonRpcErrorOf } from "./stdio-upstream";
 
 /** Which Streamable HTTP binding an {@link HttpUpstream} speaks. */
@@ -38,6 +39,8 @@ const DEFAULT_SSE_RETRY_MS = 3_000;
 const MAX_IDLE_SSE_RECONNECTS = 3;
 const MIN_LISTENER_RETRY_MS = 25;
 const MAX_LISTENER_RETRY_MS = 30_000;
+/** Longest pause between attempts to reopen the listener of a server that cannot be reached. */
+const MAX_LISTENER_OUTAGE_RETRY_MS = 300_000;
 /** Bound on the best-effort session DELETE when the spec sets none, so `close()` cannot hang on a dead origin. */
 const SESSION_DELETE_TIMEOUT_MS = 5_000;
 
@@ -92,6 +95,7 @@ function notConnected(): MCPTransportError {
 		failure: "closed",
 		message: "Transport not connected",
 		retryable: true,
+		requestSent: false,
 	});
 }
 
@@ -110,6 +114,8 @@ export class HttpUpstream implements MCPTransport {
 	readonly #mode: HttpUpstreamMode;
 	#connected = false;
 	#sessionId: string | null = null;
+	/** The endpoint a redirect moved the requests to, which tool calls reach without following one. */
+	#endpointUrl: string | undefined;
 	#sseConnection: AbortController | null = null;
 	readonly #requestIds = new RequestIdAllocator();
 	readonly #progressCallbacks = new Map<string | number, NonNullable<MCPRequestOptions["onProgress"]>>();
@@ -152,7 +158,7 @@ export class HttpUpstream implements MCPTransport {
 		const withVersion =
 			this.#protocolVersion === null ? generated : { "MCP-Protocol-Version": this.#protocolVersion, ...generated };
 		const request = mcpFetch(
-			this.#spec.url,
+			this.#endpointUrl ?? this.#spec.url,
 			init,
 			{ generated: withVersion, configured },
 			this.#spec.headerPolicy === "origin-locked",
@@ -339,14 +345,16 @@ export class HttpUpstream implements MCPTransport {
 
 	/**
 	 * Resume the established GET stream with its cursor when present, or open
-	 * a fresh listener when the server never assigned one. Successive
-	 * reconnects without messages consume the retry budget.
+	 * a fresh listener when the server never assigned one. Streams that end
+	 * soon and without messages consume the retry budget. An outage does not:
+	 * only a reopened listener shows an idle session that its server came back.
 	 */
 	async #runSSEListener(initialBody: ReadableStream<Uint8Array>, signal: AbortSignal): Promise<void> {
 		const resume: SSEResumeState = { lastEventId: null, retryMs: DEFAULT_SSE_RETRY_MS };
 		let body: ReadableStream<Uint8Array> | null = initialBody;
 		let idleReconnects = 0;
 		while (this.#connected && !signal.aborted) {
+			const openedAt = Date.now();
 			try {
 				for await (const event of readSseEvents(body, signal)) {
 					// An event with an id or data shows the stream is live, a polling server's priming
@@ -367,15 +375,19 @@ export class HttpUpstream implements MCPTransport {
 					error: error instanceof Error ? error.message : String(error),
 				});
 			}
+			// Not a server that keeps closing the stream, but an idle timeout on the way to it.
+			if (Date.now() - openedAt >= MAX_LISTENER_RETRY_MS) idleReconnects = 0;
 			body = null;
+			let outages = 0;
 			while (this.#connected && !signal.aborted && idleReconnects < MAX_IDLE_SSE_RECONNECTS) {
-				idleReconnects++;
 				try {
-					body = await this.#reopenSSEListener(resume, signal);
+					body = await this.#reopenSSEListener(resume, outages, signal);
 					if (body === null) return; // The endpoint no longer offers a GET listener.
+					idleReconnects++;
 					break;
 				} catch (error) {
 					if (signal.aborted) return;
+					outages++;
 					logger.debug("HTTP SSE listener reconnect failed", {
 						url: this.#spec.url,
 						error: error instanceof Error ? error.message : String(error),
@@ -388,9 +400,14 @@ export class HttpUpstream implements MCPTransport {
 		await body?.cancel().catch(() => {});
 	}
 
-	async #reopenSSEListener(resume: SSEResumeState, signal: AbortSignal): Promise<ReadableStream<Uint8Array> | null> {
+	/** Each of the `outages` attempts that just failed doubles the pause before this one. */
+	async #reopenSSEListener(
+		resume: SSEResumeState,
+		outages: number,
+		signal: AbortSignal,
+	): Promise<ReadableStream<Uint8Array> | null> {
 		const retryMs = Math.max(MIN_LISTENER_RETRY_MS, Math.min(MAX_LISTENER_RETRY_MS, resume.retryMs));
-		await sleepLong(retryMs, signal);
+		await sleepLong(Math.min(retryMs * 2 ** outages, MAX_LISTENER_OUTAGE_RETRY_MS), signal);
 		// A spec timeout of 0 leaves the reopen unbounded, as it does the first GET.
 		const connectMs = sseConnectTimeoutMs(this.#spec.timeoutMs);
 		const expiry = new AbortController();
@@ -398,7 +415,8 @@ export class HttpUpstream implements MCPTransport {
 		try {
 			const generated: Record<string, string> = { Accept: "text/event-stream" };
 			if (resume.lastEventId !== null) generated["Last-Event-ID"] = resume.lastEventId;
-			if (this.#sessionId) generated["Mcp-Session-Id"] = this.#sessionId;
+			const session = this.#sessionId;
+			if (session) generated["Mcp-Session-Id"] = session;
 			const response = await this.#fetch(
 				{ method: "GET", signal: AbortSignal.any([signal, expiry.signal]) },
 				generated,
@@ -408,6 +426,8 @@ export class HttpUpstream implements MCPTransport {
 			}
 			await response.body?.cancel();
 			if (response.status >= 500) throw resumeError(`HTTP ${response.status} reopening MCP SSE listener`);
+			// A request still running would be aborted, and learns by itself whether its session is gone.
+			if (session && response.status === 404 && this.#activeRequests.size === 0) this.#retireSession(session);
 			return null;
 		} finally {
 			clearTimeout(timeout);
@@ -504,9 +524,13 @@ export class HttpUpstream implements MCPTransport {
 		let accepted = false;
 		let traceId: string | undefined;
 
+		const toolCall = method === "tools/call";
 		try {
 			if (options?.onProgress) this.#progressCallbacks.set(id, options.onProgress);
-			const response = await this.#fetch({ method: "POST", body, signal }, generated);
+			const response = await this.#fetch(
+				{ method: "POST", body, signal, redirect: toolCall ? "manual" : undefined },
+				generated,
+			);
 			stage = "receive";
 			traceId = mcpTraceIdFromHeaders(response.headers);
 
@@ -521,6 +545,8 @@ export class HttpUpstream implements MCPTransport {
 				throw await this.#statusError(response, traceId);
 			}
 			accepted = true;
+			if (!toolCall)
+				this.#endpointUrl = await learnedMCPEndpoint(this.#endpointUrl ?? this.#spec.url, response, method);
 
 			const contentType = response.headers.get("Content-Type") ?? "";
 			if (contentType.includes("text/event-stream")) {
@@ -543,9 +569,10 @@ export class HttpUpstream implements MCPTransport {
 		} catch (error) {
 			if (signal.aborted) throw abortError(signal);
 			if (error instanceof Error && error.name === "AbortError") throw error;
-			const normalized = normalizeMCPTransportError(error, { transport: "http", stage, traceId });
+			const requestSent = !toolCall || stage !== "send" || !isMCPPreDispatchFetchError(error);
+			const normalized = normalizeMCPTransportError(error, { transport: "http", stage, traceId, requestSent });
 			// A reset or EOF can follow the server reading the POST; only a
-			// connection-establishment failure or a refusing status proves it was not processed.
+			// connection-establishment failure proves it was not processed.
 			const lost = normalized.failure === "reset" || normalized.failure === "eof";
 			throw accepted || lost ? nonRetryableMCPTransportError(normalized) : normalized;
 		} finally {
@@ -568,7 +595,8 @@ export class HttpUpstream implements MCPTransport {
 	/**
 	 * The error for a non-2xx POST response. The message keeps the
 	 * `HTTP <status>: <body> [WWW-Authenticate: …; Mcp-Auth-Server: …]` form
-	 * OAuth discovery parses.
+	 * OAuth discovery parses. A redirect that ends here, as every redirect of
+	 * a tool call does, names its target ({@link withRedirectNote}).
 	 *
 	 * A modern server reports protocol errors (header mismatch, unsupported
 	 * version, unknown method) as a JSON-RPC error body under a 4xx status:
@@ -591,7 +619,7 @@ export class HttpUpstream implements MCPTransport {
 			transport: "http",
 			stage: "receive",
 			failure: "http_status",
-			message: `HTTP ${status}: ${text}${suffix}`,
+			message: `HTTP ${status}: ${withRedirectNote(text, response, this.#endpointUrl ?? this.#spec.url)}${suffix}`,
 			retryable: status === 404 || status === 502 || status === 503,
 			code: status,
 			traceId,
@@ -924,6 +952,7 @@ export class HttpUpstream implements MCPTransport {
 			}
 			this.#sessionId = null;
 		}
+		this.#endpointUrl = undefined;
 
 		const onClose = this.onClose;
 		this.onClose = undefined;

@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, normalizePathForComparison } from "@oh-my-pi/pi-utils";
 import { MAIN_AGENT_RULE_NAME, SUB_AGENT_RULE_NAME } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { validateAgentAccountPools } from "../config/account-pools";
@@ -22,8 +22,16 @@ import type { AsyncJobManagerApi } from "../async";
 import type { PreparedExtension } from "../extensibility/extensions/types";
 import { cfgDisabledExtensions, cfgSkills } from "../extensibility/settings";
 import { inheritableSkills, loadSkills, type Skill } from "../extensibility/skills";
+import type { HindsightSessionStateApi } from "../hindsight/state";
+import type { MnemopiSessionStateApi } from "../mnemopi/state";
 import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
-import { type AgentRef, AgentRegistry, agentTranscriptStorage, MAIN_AGENT_ID } from "../registry/agent-registry";
+import {
+	type AgentRef,
+	AgentRegistry,
+	agentTranscriptStorage,
+	bareAgentId,
+	MAIN_AGENT_ID,
+} from "../registry/agent-registry";
 import { createAgentSession } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
@@ -36,7 +44,7 @@ import { rpcSync } from "../thread/rpc";
 import { subagentWorkerPool } from "../thread/subagent-worker";
 import type { PersistedSessionInit } from "../session/session-entries";
 import { extractSessionInit, hasConversationalHistory, SessionManager } from "../session/session-manager";
-import { customSessionStorage, type SessionStorage } from "../session/session-storage";
+import { customSessionStorage, defaultSessionStorage, type SessionStorage } from "../session/session-storage";
 import type { EventBus } from "../utils/event-bus";
 import {
 	agentSpotlightSettings,
@@ -106,6 +114,8 @@ export interface PersistedReviveSpec {
 	readonly timedPromotion?: boolean;
 	/** The live top-level session revived agents join (cwd, extension roots, parent grants). */
 	readonly root: AgentSessionHandle;
+	/** The project {@link root} recorded while it runs elsewhere by its opener's choice ({@link SessionManager.keptCwd}). */
+	readonly rootLeftCwd: string | undefined;
 	/** Registry id of {@link root}. */
 	readonly rootAgentId: string;
 	/**
@@ -131,6 +141,9 @@ export interface PersistedReviveSpec {
 	readonly enableLsp: boolean;
 	readonly eventBus: EventBus | undefined;
 	readonly subagentEventBus: EventBus | undefined;
+	/** {@link root}'s memory, which each agent of its tree aliases, as a fresh spawn does; a worker reaches it on main. */
+	readonly hindsight: HindsightSessionStateApi | undefined;
+	readonly mnemopi: MnemopiSessionStateApi | undefined;
 }
 
 /**
@@ -165,6 +178,8 @@ export function persistedAgentDefinition(displayName: string, init: PersistedSes
 	};
 }
 
+const RETIRED_CONSULT_REVIVAL_REASON = "historical-session consultation was removed";
+
 /**
  * Build the factory the {@link AgentLifecycleManager} uses to cold-revive a
  * `parked` subagent ref restored from disk (Agent Hub scan, collab mirror, or a
@@ -188,10 +203,13 @@ export function createPersistedSubagentReviverFactory(
 	return async ref => {
 		const sessionFile = ref.sessionFile;
 		if (!sessionFile) return undefined;
-		const sessionStorage = ctx.session.sessionFile ? ctx.session.sessionManager.getStorage() : undefined;
+		const sessionStorage = ctx.session.sessionFile
+			? ctx.session.sessionManager.getStorage()
+			: defaultSessionStorage();
 		// Revive only through the backend holding the transcript; the same path in another one is a different file.
 		if (agentTranscriptStorage(ref) !== customSessionStorage(sessionStorage)) return undefined;
 		const peek = await SessionManager.peekSessionInit(sessionFile, sessionStorage);
+		if (peek?.retiredConsult) return { refused: RETIRED_CONSULT_REVIVAL_REASON };
 		// No persisted contract (pre-session_init file) or the recorded workspace
 		// is gone (isolated/merged worktree, moved dir): leave it transcript-only
 		// (history://) rather than resurrect a wrong or broken session.
@@ -230,6 +248,7 @@ export function createPersistedSubagentReviverFactory(
 				sessionStorage,
 				taskDepth,
 				root,
+				rootLeftCwd: root.sessionManager.keptCwd ? root.sessionManager.getRecordedCwd() : undefined,
 				backgroundLifecycle: root.backgroundLifecycle,
 				timedPromotion: root.timedPromotion,
 				rootAgentId: ctx.session.getAgentId?.() ?? MAIN_AGENT_ID,
@@ -246,6 +265,8 @@ export function createPersistedSubagentReviverFactory(
 				enableLsp: ctx.enableLsp,
 				eventBus: ctx.eventBus,
 				subagentEventBus: ctx.subagentEventBus,
+				hindsight: root.getHindsightSessionState?.(),
+				mnemopi: root.getMnemopiSessionState?.(),
 			};
 			// Worker mode: a revival is placed like a fresh spawn (main thread or a worker).
 			const pool = subagentWorkerPool(ctx.settings);
@@ -304,6 +325,10 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		suppressBreadcrumb: true,
 		throwIfMissing: true,
 	});
+	if (reopened.getHeader()?.seanceSource !== undefined) {
+		await reopened.close();
+		throw new Error(`Cannot revive subagent "${ref.id}": ${RETIRED_CONSULT_REVIVAL_REASON}.`);
+	}
 	const entries = reopened.getEntries();
 	const init = extractSessionInit(entries);
 	if (!init) {
@@ -317,6 +342,13 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		throw new Error(
 			`Cannot revive subagent "${ref.id}": session file "${sessionFile}" has no message history (truncated to header/session_init). The agent was not revived.`,
 		);
+	}
+	// A child that shared the project its root left runs where the root runs, or its tools change the old project.
+	if (
+		spec.rootLeftCwd !== undefined &&
+		normalizePathForComparison(reopened.getCwd()) === normalizePathForComparison(spec.rootLeftCwd)
+	) {
+		reopened.setCwdWithoutRelocation(spec.root.sessionManager.getCwd());
 	}
 	const resolveParentSession = () =>
 		ref.parentId === spec.rootAgentId ? spec.root : registry.get(ref.parentId ?? "")?.session;
@@ -445,8 +477,11 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(spec.settings));
 	const oauthAccountPools =
 		init.agent && Object.hasOwn(agentAccountPools, init.agent) ? agentAccountPools[init.agent] : undefined;
-	const spawnModelPattern =
-		init.modelRole && init.modelRole !== "default"
+	// A named model held to its own list at spawn stays held: only the models of that list stand behind it.
+	const heldChain = init.retryFallback?.exclusive ? init.retryFallback.chain : undefined;
+	const spawnModelPattern = heldChain
+		? [...(init.resolvedModel ? [init.resolvedModel] : []), ...heldChain]
+		: init.modelRole && init.modelRole !== "default"
 			? [formatModelRoleAlias(init.modelRole), ...(init.resolvedModel ? [init.resolvedModel] : [])]
 			: init.resolvedModel;
 	// A session-local switch since spawn (a prewalk handoff) is the model the agent
@@ -490,6 +525,10 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	let session: AgentSession;
 	try {
 		const cwd = spec.root.sessionManager.getCwd();
+		// The child keeps its own project's cwd but builds on the root's live inputs, which serve `cwd`: where the
+		// two differ, its mask also loads the root project's secrets, so the values of neither project go out.
+		const secretsProjectDirs =
+			normalizePathForComparison(reopened.getCwd()) === normalizePathForComparison(cwd) ? undefined : [cwd];
 		// A list its spawn narrowed comes back as that fixed list; without one, the session rediscovers every skill.
 		const skills =
 			init.skills &&
@@ -500,6 +539,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			}));
 		({ session } = await createAgentSession({
 			cwd,
+			secretsProjectDirs,
 			costGate: spec.costGate,
 			authStorage: spec.authStorage,
 			// Revived agents join the root session tree, so their observability
@@ -508,19 +548,21 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			modelRegistry: spec.modelRegistry,
 			...(perCallModel ? { model: perCallModel, thinkingLevel: init.perCallThinkingLevel ?? undefined } : {}),
 			...(persistedModelPattern ? { modelPattern: persistedModelPattern } : {}),
-			modelPatternParentFallback: init.perCallModel ? undefined : init.resolvedModel,
+			modelPatternParentFallback: init.perCallModel || heldChain ? undefined : init.resolvedModel,
 			settings: subagentSettings,
 			sessionManager: reopened,
 			agentId: ref.id,
 			agentDisplayName: ref.displayName,
 			// `agents` rule scoping keys on the durable definition name (see `persistedAgentName`).
 			agentName: persistedAgentName(ref.displayName, init),
-			parentTaskPrefix: ref.id,
+			parentTaskPrefix: bareAgentId(ref.id, ref.parentId),
 			asyncJobManager: spec.asyncJobManager,
 			backgroundLifecycle: spec.backgroundLifecycle,
 			timedPromotion: spec.timedPromotion,
 			parentAgentId: ref.parentId,
 			rootSessionId: spec.rootSessionId,
+			parentHindsightSessionState: spec.hindsight,
+			parentMnemopiSessionState: spec.mnemopi,
 			oauthAccountPools,
 			...(thinkingLevelCeiling !== undefined ? { thinkingLevelCeiling } : {}),
 			// A per-call model is held to the operator's current grants, not the transcript's, and never switches models.
@@ -533,6 +575,9 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 							assertModelFitsTaskEffortCeiling(model, taskEffortCeiling(spec.settings));
 						},
 					}
+				: {}),
+			...(heldChain
+				? { exclusiveRetryFallbackRole: subagentRetryFallbackRole(ref.id), disableServerSideFallback: true }
 				: {}),
 			expectedAgentRef: expectedRef,
 			taskDepth,
@@ -600,6 +645,13 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			await session.dispose();
 			throw error;
 		}
+	}
+	if (heldChain && !session.model) {
+		mcpFollower?.dispose();
+		await session.dispose();
+		throw new Error(
+			`Cannot revive subagent "${ref.id}": its named model ${init.resolvedModel ?? init.retryFallback?.primary} and every later model of its list are unavailable, and its spawn held it to that list (task.namedModelFallback: false).`,
+		);
 	}
 	// The ceiling cannot clamp a model with no effort at or below it, so a marked revive onto one fails,
 	// as its spawn does, instead of sending its first request above task.maxEffort / task.maxEffortByModel.

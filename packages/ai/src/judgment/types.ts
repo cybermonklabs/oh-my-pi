@@ -152,6 +152,8 @@ export interface JudgmentGatewayRoute {
 
 export interface JudgeOptions {
 	signal?: AbortSignal;
+	/** Asked before each provider attempt, as `StreamOptions.beforeDispatch` is: a returned promise holds it. */
+	beforeDispatch?: () => void | Promise<void>;
 }
 
 /** Answers typed questions about a state. Implementations are stateless and safe to share. */

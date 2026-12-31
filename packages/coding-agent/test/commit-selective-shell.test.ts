@@ -53,7 +53,8 @@ async function runJournaled(script: string, cwd: string, journal: ChangeJournal,
 describe.skipIf(process.platform === "win32")("selective commit of shell changes", () => {
 	beforeEach(async () => {
 		resetSettingsForTest();
-		await Settings.init({ inMemory: true, cwd: os.tmpdir() });
+		// Upstream's seccomp tracking: the rows below read what it records of a program's own writes.
+		await Settings.init({ inMemory: true, cwd: os.tmpdir(), overrides: { "bash.seccompTracking": true } });
 	});
 
 	afterEach(async () => {

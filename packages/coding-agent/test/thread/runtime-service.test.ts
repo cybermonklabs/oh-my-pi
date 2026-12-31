@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, AsyncJobManager } from "../../src/async/job-manager";
 import { Settings } from "../../src/config/settings";
 import { AgentStorage } from "../../src/session/agent-storage";
-import { ArtifactManager } from "../../src/session/artifacts";
+import { ArtifactManager, spillIdSource } from "../../src/session/artifacts";
 import { CostGate } from "../../src/session/cost-gate";
 import { cfgSessionMaxCost } from "../../src/session/settings";
 import type { ThreadService, WorkerPeer } from "../../src/thread/services";
@@ -248,6 +248,29 @@ describe("runtime thread services: async jobs", () => {
 		expect(job.process?.pids()).toEqual([]);
 	});
 
+	it("drops a mirrored source once the worker's job no longer offers it", async () => {
+		const manager = newManager();
+		const probe = await startWorker();
+		const id = await jobId(probe, manager, "Worker", true);
+		const job = manager.getJob(id);
+		const inputs = job?.widgetInputs;
+		if (!job || !inputs) throw new Error("worker job has no mirrored widget inputs");
+		await probe("append", id, "child output\n");
+		inputs.sources();
+		await probe("noop");
+		expect(inputs.sources().map(source => source.id)).toEqual(["out"]);
+
+		// The worker's job stops offering the source, as a task job does once the root evicts a child job;
+		// main must drop its copy of the text so the widget lets go of it too.
+		await probe("dropSources", id);
+		inputs.sources();
+		await probe("noop");
+		expect(inputs.sources()).toEqual([]);
+
+		await probe("finish", id, "done");
+		await job.promise;
+	});
+
 	it("dead-letters a dead worker's owned deliveries instead of calling its closed sink", async () => {
 		const manager = newManager();
 		const probe = await startWorker();
@@ -326,13 +349,22 @@ describe("runtime thread services: cost gate, event bus, artifacts, storage", ()
 
 	it("allocates artifact ids on main so two workers never collide", async () => {
 		const sessionDir = path.join(tmp, "session");
-		const artifacts = new ArtifactManager(path.join(sessionDir, "local"), sessionDir);
+		// A stopped clock in main: its ids are consecutive, so main's next id tells that it gave all 80.
+		const artifacts = new ArtifactManager(
+			path.join(sessionDir, "local"),
+			sessionDir,
+			undefined,
+			spillIdSource(
+				() => 1_000,
+				() => 0,
+			),
+		);
 		const [first, second] = await Promise.all([startWorker(), startWorker()]);
 		const [a, b] = await Promise.all([first("allocate", artifacts, 40), second("allocate", artifacts, 40)]);
 		if (!Array.isArray(a) || !Array.isArray(b)) throw new Error("allocate returned no ids");
 		const all = new Set<unknown>([...a, ...b]);
 		expect(all.size).toBe(80);
-		expect((await artifacts.allocatePath()).id).toBe("80");
+		expect((await artifacts.allocatePath()).id).toBe("1000080");
 
 		const saved = await first("save", artifacts, "worker content");
 		expect(saved).toMatchObject({ dir: artifacts.dir, sessionDir });

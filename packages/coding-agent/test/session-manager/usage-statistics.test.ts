@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import type { Usage } from "@oh-my-pi/pi-catalog/types";
 import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
-import { resolveSessionLeafId } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { CURRENT_SESSION_VERSION, resolveSessionLeafId } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMsg, userMsg } from "../utilities";
@@ -39,6 +39,156 @@ const appendAssistant = (session: SessionManager, u: Usage) =>
 	session.appendMessage({ ...assistantMsg("hi"), usage: u });
 
 describe("SessionManager usage statistics", () => {
+	it("counts copied assistant, task-result and model usage once, including after a reopen", async () => {
+		using dir = TempDir.createSync("@pi-all-copied-usage-");
+		const session = SessionManager.create(dir.path(), dir.path());
+		try {
+			const parent = session.appendMessage({ role: "user", content: "Task", timestamp: 0 });
+			const usage = { ...modelUsage.usage, premiumRequests: 2, aiu: { nano: 100 } };
+			session.appendMessage({
+				role: "assistant",
+				content: [{ type: "toolCall", id: "task_1", name: "task", arguments: {} }],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-haiku-4-5",
+				usage,
+				stopReason: "toolUse",
+				timestamp: 1,
+			});
+			session.appendMessage({
+				role: "toolResult",
+				toolCallId: "task_1",
+				toolName: "task",
+				content: [],
+				details: { usage },
+				isError: false,
+				timestamp: 2,
+			});
+			session.appendModelUsage(
+				{ ...modelUsage, usage },
+				{ sessionId: session.getSessionId(), parentId: session.getLeafId() },
+			);
+			const before = session.getUsageStatistics();
+			const originalRows = session.getBranch().slice(1);
+			session.branch(parent);
+			session.appendEntryCopies(originalRows);
+			const firstCopies = session.getBranch().slice(1);
+			session.branch(parent);
+			session.appendEntryCopies(firstCopies);
+			await session.ensureOnDisk();
+			await session.flush();
+			const file = session.getSessionFile();
+			if (!file) throw new Error("Expected the session file");
+			const reopened = await SessionManager.open(file);
+			try {
+				expect(session.getUsageStatistics()).toEqual(before);
+				expect(reopened.getUsageStatistics()).toEqual(before);
+				expect(before).toMatchObject({
+					input: 33,
+					output: 6,
+					cacheRead: 9,
+					totalTokens: 48,
+					premiumRequests: 6,
+					aiuNano: 200,
+				});
+				expect(before.subagentCost).toBeCloseTo(usage.cost.total);
+				expect(
+					reopened
+						.getBranch()
+						.slice(1)
+						.map(entry => entry.copyOf),
+				).toEqual(originalRows.map(entry => entry.id));
+			} finally {
+				await reopened.close();
+			}
+		} finally {
+			await session.close();
+		}
+	});
+
+	// If this regresses, the status line and a fork's starting spend keep the usage an entry had before the change.
+	it.each<[string, (session: SessionManager) => void | Promise<void>]>([
+		["notifyBodyMutated", session => session.notifyBodyMutated()],
+		["rewriteEntries", session => session.rewriteEntries()],
+	])("counts again after a change in place that %s announces, naming no entry", async (_announcement, announce) => {
+		const session = SessionManager.inMemory();
+		const reply = session.getEntry(appendAssistant(session, usage({ output: 5 })));
+		if (reply?.type !== "message" || reply.message.role !== "assistant") throw new Error("Expected the reply");
+		expect(session.getUsageStatistics().output).toBe(5);
+
+		reply.message.usage = usage({ output: 50 });
+		await announce(session);
+		expect(session.getUsageStatistics().output).toBe(50);
+	});
+
+	// If this regresses, the status line keeps the cache rate of a reply whose usage a later record corrected.
+	it.each<[string, (session: SessionManager, id: string, next: Usage) => void | Promise<void>]>([
+		[
+			"updateEntryBody",
+			(session, id, next) =>
+				session.updateEntryBody(id, entry => {
+					if (entry.type === "message" && entry.message.role === "assistant") entry.message.usage = next;
+				}),
+		],
+		[
+			"rewriteEntries",
+			(session, id, next) => {
+				const entry = session.getEntry(id);
+				if (entry?.type !== "message" || entry.message.role !== "assistant") throw new Error("Expected the reply");
+				entry.message.usage = next;
+				return session.rewriteEntries();
+			},
+		],
+	])("counts the cache counters again after a change in place through %s", async (_announcement, change) => {
+		for (const readFirst of ["totals", "counters"]) {
+			const session = SessionManager.inMemory();
+			appendAssistant(session, usage({ input: 1, cacheRead: 2, cacheWrite: 4 }));
+			const id = appendAssistant(session, usage({ input: 10, cacheRead: 20, cacheWrite: 40 }));
+			expect(session.getAssistantCacheStatistics()).toEqual({ input: 11, cacheRead: 22, cacheWrite: 44 });
+
+			await change(session, id, usage({ input: 100, cacheRead: 200, cacheWrite: 400 }));
+			// Both answers follow the edit, whichever is asked for first.
+			if (readFirst === "totals") expect(session.getUsageStatistics().input).toBe(101);
+			expect(session.getAssistantCacheStatistics()).toEqual({ input: 101, cacheRead: 202, cacheWrite: 404 });
+			expect(session.getUsageStatistics().input).toBe(101);
+		}
+	});
+
+	// If this regresses, an edit of one entry changes what other entries count, until the session is opened again.
+	it("counts the first of two rows that share an id after another entry is edited, as a reload does", async () => {
+		using dir = TempDir.createSync("@pi-usage-shared-id-");
+		const timestamp = "2026-12-01T00:00:00.000Z";
+		const row = (id: string, parentId: string | null, output: number) => ({
+			type: "message",
+			id,
+			parentId,
+			timestamp,
+			message: { ...assistantMsg(`reply of ${output}`), usage: usage({ output }) },
+		});
+		const lines = [
+			{ type: "session", version: CURRENT_SESSION_VERSION, id: "shared-id", timestamp, cwd: dir.path() },
+			row("aaaaaaaa", null, 2),
+			row("aaaaaaaa", null, 8),
+			row("bbbbbbbb", "aaaaaaaa", 1),
+		];
+		const file = dir.join("session.jsonl");
+		await Bun.write(file, lines.map(line => `${JSON.stringify(line)}\n`).join(""));
+		const open = () => SessionManager.open(file, dir.path(), undefined, { suppressBreadcrumb: true });
+
+		const session = await open();
+		expect(session.getUsageStatistics().output).toBe(3);
+		session.updateEntryBody("bbbbbbbb", entry => {
+			if (entry.type === "message" && entry.message.role === "assistant") entry.message.usage = usage({ output: 3 });
+		});
+		expect(session.getUsageStatistics().output).toBe(5);
+		await session.rewriteEntries();
+		await session.close();
+
+		const reopened = await open();
+		expect(reopened.getUsageStatistics().output).toBe(5);
+		await reopened.close();
+	});
+
 	it("records usage as the leaf of its current owner, off-branch when late; forks land on late usage", () => {
 		const session = SessionManager.inMemory();
 		const owner = session.appendMessage(userMsg("owner"));

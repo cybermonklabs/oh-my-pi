@@ -9,7 +9,9 @@ import {
 	getConfigDirName,
 	getPluginsDir,
 	getProjectDir,
+	getResolvedPluginsDir,
 	isEnoent,
+	isolateTestProjectRegistryPath,
 	isProjectTrusted,
 	logger,
 	normalizePathForComparison,
@@ -36,7 +38,7 @@ import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import { normalizeToolNames } from "../tools/builtin-names";
 
-import { realpathIfExists, resolveContainedPath } from "./contained-path";
+import { type ContainedPathResolution, realpathIfExists, resolveContainedPath } from "./contained-path";
 import { buildPluginDirRoot } from "./plugin-dir-roots";
 
 /**
@@ -86,6 +88,13 @@ export function parseBoolean(value: unknown): boolean | undefined {
 		if (normalized === "false") return false;
 	}
 	return undefined;
+}
+
+/** Parse a boolean field of an MCP server, which hand-written or environment-expanded JSON also spells as a string. */
+export function parseMcpBooleanField(value: unknown): boolean | undefined {
+	if (value === "1") return true;
+	if (value === "0") return false;
+	return parseBoolean(value);
 }
 
 /**
@@ -430,6 +439,25 @@ export interface ScanSkillsFromDirOptions {
 	 * (Claude Code's own plugin cache layout).
 	 */
 	pluginName?: string;
+	/**
+	 * Filesystem-resolved root every discovered `SKILL.md` must stay within
+	 * (Agent Plugins §4.1 containment). A candidate whose resolved path
+	 * escapes this root is skipped with a warning instead of loaded — a
+	 * symlinked child inside a declared directory must not pull in external
+	 * skills. Unset: no containment; the symlinked curated-pool convention
+	 * (native/opencode skill dirs) depends on following links outside the
+	 * scanned directory.
+	 */
+	containWithin?: string;
+	/**
+	 * With {@link includeSelf}, a directory whose own `SKILL.md` loaded is
+	 * treated as a LEAF: nested fixtures (`examples/demo/SKILL.md`) are not
+	 * scanned as separate skills. Manifest entries pointing directly at one
+	 * skill directory set this; conventional collection roots (a plugin's
+	 * `skills/` fallback) leave it unset so a root `SKILL.md` still loads
+	 * alongside the child skills.
+	 */
+	selfIsBoundary?: boolean;
 }
 
 // Stable ordering used for skill lists in prompts: name (case-insensitive), then name, then path.
@@ -448,7 +476,22 @@ export async function scanSkillsFromDir(
 ): Promise<LoadResult<Skill>> {
 	const items: Skill[] = [];
 	const warnings: string[] = [];
-	const { dir, level, providerId, requireDescription = false } = options;
+	const { level, providerId, requireDescription = false, containWithin } = options;
+	// Resolve first, then contain: a plugin reached through a symlinked install path is lexically outside its
+	// canonical root and would be rejected whole. A `skills/` dir that links out of the package is not even listed.
+	let dir = options.dir;
+	if (containWithin !== undefined) {
+		const realDir = await realpathIfExists(options.dir);
+		if (realDir === null) {
+			return { items, warnings };
+		}
+		const resolvedRoot = await resolveContainedPath(containWithin, realDir);
+		if (resolvedRoot.status !== "ok") {
+			warnings.push(`Skipping skills directory outside the plugin root: ${options.dir}`);
+			return { items, warnings };
+		}
+		dir = resolvedRoot.realPath;
+	}
 
 	let entries: fs.Dirent[];
 	try {
@@ -485,6 +528,12 @@ export async function scanSkillsFromDir(
 				content: body,
 				frontmatter: frontmatter as SkillFrontmatter,
 				level,
+				// §4.1: `skill://` asset access enforces canonical containment
+				// only when `containRoot` is present (skill-protocol.ts,
+				// bash-skill-urls.ts) — a scan that proved containment must
+				// stamp the root, or an in-package SKILL.md could still reach
+				// assets through an out-of-package symlink.
+				...(containWithin !== undefined && { containRoot: containWithin }),
 				_source: createSourceMeta(providerId, skillPath, level, options.origin, options.pluginName),
 			});
 		} catch {
@@ -492,22 +541,84 @@ export async function scanSkillsFromDir(
 		}
 	};
 
-	const work: Promise<void>[] = [];
+	// Containment gate (Agent Plugins §4.1): a candidate reached through a
+	// symlink inside a declared directory may resolve outside the plugin
+	// root; prove containment before any probe follows that link or the read
+	// consumes external content. Without containment this is
+	// an async existence check.
+	const skillFileStatus = async (skillPath: string): Promise<ContainedPathResolution["status"]> => {
+		if (containWithin === undefined) return (await Bun.file(skillPath).exists()) ? "ok" : "missing";
+		return (await resolveContainedPath(containWithin, skillPath)).status;
+	};
+	// Loads a proven candidate; returns false only when no candidate exists.
+	const loadIfPresent = async (skillPath: string): Promise<boolean> => {
+		const status = await skillFileStatus(skillPath);
+		if (status === "missing") return false;
+		if (status === "outside") {
+			warnings.push(`Skipping skill outside the plugin root: ${skillPath}`);
+			return true;
+		}
+		await loadSkill(skillPath);
+		return true;
+	};
+	const candidateEntries = entries.filter(
+		entry => !entry.name.startsWith(".") && (entry.isDirectory() || entry.isSymbolicLink()),
+	);
+
+	// A manifest-declared directory that is itself a collection — its own
+	// SKILL.md alongside one-level-deep child skill directories, not a single
+	// leaf — must still surface those children: only a
+	// direct child with its own contained `SKILL.md` disqualifies
+	// `selfIsBoundary` from stopping the scan; a two-level-deep fixture
+	// (`examples/demo/SKILL.md`) or a child symlinked out of the plugin root
+	// does not, matching what the loop below itself would load.
+	const hasChildSkillDir =
+		options.selfIsBoundary === true &&
+		(
+			await Promise.all(candidateEntries.map(entry => skillFileStatus(path.join(dir, entry.name, "SKILL.md"))))
+		).includes("ok");
 	if (options.includeSelf) {
-		const selfSkillPath = path.join(dir, "SKILL.md");
-		if (fs.existsSync(selfSkillPath)) {
-			work.push(loadSkill(selfSkillPath));
+		const selfPresent = await loadIfPresent(path.join(dir, "SKILL.md"));
+		if (selfPresent && options.selfIsBoundary && !hasChildSkillDir) {
+			// A directly declared skill directory is a leaf, not a collection:
+			// its own SKILL.md defines the single skill, and nested fixtures
+			// (`examples/demo/SKILL.md`) must not surface as separate skills.
+			items.sort((a, b) => compareSkillOrder(a.name, a.path, b.name, b.path));
+			return { items, warnings };
 		}
 	}
-	for (const entry of entries) {
-		if (entry.name.startsWith(".")) continue;
-		if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
-		const skillPath = path.join(dir, entry.name, "SKILL.md");
-		if (fs.existsSync(skillPath)) {
-			work.push(loadSkill(skillPath));
-		}
-	}
-	await Promise.all(work);
+	await Promise.all(
+		candidateEntries.map(async entry => {
+			if (await loadIfPresent(path.join(dir, entry.name, "SKILL.md"))) return;
+			// Namespace directory: curated pools nest one level (<dir>/<ns>/<skill>/SKILL.md),
+			// e.g. skills/core-ops/deel/SKILL.md via the symlinked pools in ~/.claude/skills
+			// and ~/.config/opencode/skills. A dir without its own SKILL.md is scanned exactly
+			// one level deeper; deeper nesting stays invisible.
+			const namespaceDir = path.join(dir, entry.name);
+			if (containWithin !== undefined) {
+				// The readdir below FOLLOWS a symlinked namespace dir, so containment
+				// must be proven before enumeration — not only per candidate file —
+				// or a link to a large or sensitive external tree gets traversed.
+				const resolved = await resolveContainedPath(containWithin, namespaceDir);
+				if (resolved.status === "outside") {
+					warnings.push(`Skipping skill namespace outside the plugin root: ${namespaceDir}`);
+					return;
+				}
+				if (resolved.status === "missing") return;
+			}
+			let children: fs.Dirent[];
+			try {
+				children = await fs.promises.readdir(namespaceDir, { withFileTypes: true });
+			} catch {
+				return;
+			}
+			await Promise.all(
+				children
+					.filter(child => !child.name.startsWith(".") && (child.isDirectory() || child.isSymbolicLink()))
+					.map(child => loadIfPresent(path.join(namespaceDir, child.name, "SKILL.md"))),
+			);
+		}),
+	);
 
 	// Deterministic ordering: async file reads complete nondeterministically, so sort after loading.
 	items.sort((a, b) => compareSkillOrder(a.name, a.path, b.name, b.path));
@@ -1078,13 +1189,23 @@ export function getProjectDiscoveryCeilings(): ReadonlySet<string> {
 	return ceilings;
 }
 
-/** The current user's config roots are never project anchors. */
+/**
+ * The current user's config roots are never project anchors. It removes duplicate candidate strings before resolving:
+ * outside tests the plugins directory and the one before the test redirect are the same path, and
+ * without XDG their parent is the base config root too. Every directory project discovery walks
+ * asks this.
+ */
 export function isUserConfigRoot(root: string): boolean {
 	const configDir = normalizePathForComparison(path.join(root, SOURCE_PATHS.native.projectDir));
-	return (
-		configDir === normalizePathForComparison(getBaseConfigRoot()) ||
-		configDir === normalizePathForComparison(path.dirname(getPluginsDir()))
-	);
+	const userRoots = new Set([
+		getBaseConfigRoot(),
+		path.dirname(getPluginsDir()),
+		path.dirname(getResolvedPluginsDir()),
+	]);
+	for (const userRoot of userRoots) {
+		if (configDir === normalizePathForComparison(userRoot)) return true;
+	}
+	return false;
 }
 
 /**
@@ -1116,10 +1237,13 @@ export async function isForeignUserConfigRoot(root: string, configDirName: strin
  *
  * This is the single source of truth for "active project root" used by install,
  * uninstall, list, upgrade, discovery, and doctor. Deterministic for a given `cwd`.
+ * A `bun test` process gets a registry of its own in place of one that leads into
+ * the developer's plugin state (see isolateTestProjectRegistryPath).
  */
 export async function resolveActiveProjectRegistryPath(cwd: string): Promise<string | null> {
 	if (!isProjectTrusted()) return null;
-	return resolveProjectRegistryPath(cwd, getProjectDiscoveryCeilings());
+	const registryPath = await resolveProjectRegistryPath(cwd, getProjectDiscoveryCeilings());
+	return registryPath === null ? null : isolateTestProjectRegistryPath(registryPath);
 }
 
 async function resolveProjectRegistryPath(cwd: string, ceilings: ReadonlySet<string>): Promise<string | null> {
@@ -1217,11 +1341,13 @@ async function hasProjectInstallState(configDir: string): Promise<boolean> {
  *
  * Returns undefined when cwd is a discovery ceiling or user config root, so the
  * fallback never creates a shared temporary registry or aliases the user registry.
+ * A `bun test` process gets a registry of its own in place of one that leads into
+ * the developer's plugin state (see isolateTestProjectRegistryPath).
  */
 export async function resolveOrDefaultProjectRegistryPath(cwd: string): Promise<string | undefined> {
 	const ceilings = getProjectDiscoveryCeilings();
 	const resolved = await resolveProjectRegistryPath(cwd, ceilings);
-	if (resolved) return resolved;
+	if (resolved) return isolateTestProjectRegistryPath(resolved);
 	const configDirName = SOURCE_PATHS.native.projectDir;
 	// A cwd containing .omp/ at or below a git root already resolved above.
 	if (
@@ -1230,7 +1356,7 @@ export async function resolveOrDefaultProjectRegistryPath(cwd: string): Promise<
 		(await isForeignUserConfigRoot(cwd, configDirName))
 	)
 		return undefined;
-	return projectRegistryIn(await projectConfigDir(cwd));
+	return isolateTestProjectRegistryPath(projectRegistryIn(await projectConfigDir(cwd)));
 }
 
 type PluginRootsResult = { roots: ClaudePluginRoot[]; warnings: string[] };

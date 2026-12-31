@@ -12,6 +12,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import type { EffectiveExtensionRoots } from "../../src/capability/types";
+import { createExtensionAgentActions } from "../../src/extensibility/extensions/agents-handler";
 import { IrcBus } from "../../src/irc/bus";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../../src/registry/agent-registry";
@@ -80,6 +81,8 @@ export interface AgentsProbe {
 	peerSubscribe(id: string): Promise<void>;
 	/** Prompt the session of `id` through its peer handle (main routes it to the home thread). */
 	peerPrompt(id: string, text: string): Promise<{ accepted: boolean }>;
+	/** Wake `id` and prompt it through the `pi.agents` actions of the local session `owner`; the ids that session sees. */
+	extensionPrompt(owner: string, id: string, text: string): Promise<string[]>;
 	/** Event types and run states the peer subscriptions received. */
 	peerSeen(): Promise<{ events: string[]; runStates: string[] }>;
 	/**
@@ -95,10 +98,16 @@ export interface AgentsProbe {
 	disposed(key: string): Promise<boolean>;
 	/** Hold the dispose of the local session of `id` before it closes its session file, after `closed` went out. */
 	holdDispose(id: string): Promise<void>;
+	/** Start `/new` on the local session of `id`; resolves while that is held, until {@link releaseTeardown}. */
+	holdLeaving(id: string): Promise<void>;
 	/** Let held disposes and release hooks finish. */
 	releaseTeardown(): Promise<void>;
 	/** Whether the worker's lifecycle proxy manages the worker's registry proxy. */
 	manages(): Promise<boolean>;
+	/** Whether, through this worker's lifecycle proxy, a release of `id` is in flight. */
+	isReleasing(id: string): Promise<boolean>;
+	/** Wait, through this worker's lifecycle proxy, until no release of `id` is in flight. */
+	whenReleased(id: string): Promise<void>;
 	/** Attach a bus receiver for `id` here that records message bodies, refusing `"refuse"`. */
 	receive(id: string): Promise<void>;
 	/** Bodies the receiver of `id` took. */
@@ -217,6 +226,19 @@ const probe: AgentsProbe = {
 		}
 		return session.instanceKey;
 	},
+	holdLeaving: async id => {
+		const session = local(id);
+		const { sessionManager } = session;
+		const save = sessionManager.saveBeforeNewSession.bind(sessionManager);
+		const reached = Promise.withResolvers<void>();
+		sessionManager.saveBeforeNewSession = async () => {
+			reached.resolve();
+			await teardownGate.promise;
+			return save();
+		};
+		void session.newSession();
+		await reached.promise;
+	},
 	localSpend: async id => ({
 		aiu: local(id).getSessionStats().aiu,
 		extensionRoots: local(id).effectiveExtensionRoots,
@@ -288,6 +310,12 @@ const probe: AgentsProbe = {
 		if (!session) throw new Error(`no session for ${id}`);
 		return { accepted: await session.prompt(text) };
 	},
+	extensionPrompt: async (owner, id, text) => {
+		const agents = createExtensionAgentActions(local(owner));
+		await agents.agentsEnsureLive(id);
+		await agents.agentsPrompt(id, text);
+		return agents.agentsList().map(ref => ref.id);
+	},
 	peerSeen: async () => ({ events: [...peerSeen.events], runStates: [...peerSeen.runStates] }),
 	adopt: async (id, options) => {
 		const registry = AgentRegistry.global();
@@ -323,6 +351,8 @@ const probe: AgentsProbe = {
 		return session.isDisposed;
 	},
 	manages: async () => AgentLifecycleManager.global().manages(AgentRegistry.global()),
+	isReleasing: async id => AgentLifecycleManager.global().isReleasing(id),
+	whenReleased: async id => AgentLifecycleManager.global().whenReleased(id),
 };
 
 function isProbeGlobals(value: unknown): value is AgentsProbeGlobals {
@@ -357,6 +387,7 @@ function isFrame(value: unknown): value is RpcFrame {
 let frameHandler: ((frame: RpcFrame) => void) | undefined;
 
 port.on("message", (message: unknown) => {
+	if (message === "subagent-worker-retire") process.exit(0);
 	if (!frameHandler) {
 		if (!isInit(message)) return;
 		threadName = message.threadId;

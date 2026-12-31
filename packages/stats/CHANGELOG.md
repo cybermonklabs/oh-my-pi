@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Recovery and rewind copies count once in usage totals, including orphan-copy forks and copies cached by older readers. The next sync repairs readable transcripts once; deleted transcripts retain their cached rows. Copied tails stay incremental and request details keep physical entry ids.
+- Usage stats, tool sizes, request errors, Spotlight rows, and snapcompact token counts apply later `entry_patch` records; the next sync repairs rows stored before this fix once.
+- The trace timeline and request details show patched entry fields, omit patch records, and link replies through those records, including across syncs.
+- Prompts credit the retry that answered them when a failed reply was discarded; the next sync repairs links from older readers without re-importing unchanged requests.
+- Discarded requests show the final error recorded by their discard marker, including errors set after the request was first stored.
+- From the next upgrade on, the first `omp stats` open finds the rows its cost repairs rewrite through an index instead of reading every stored message. Known limit: the first open of this version reads every message once for each cost repair it still has to run, and holds the write lock while it does (3.3 to 3.6 s for the zero-cost repricing's index at 5.5 million messages with the store in memory, longer when it is read from disk; the no-cache input estimate's index was not measured at that size), so another omp process writing stats in that window can pass its 5 s busy timeout
+- `omp stats` writes its one-time cost and agent-type repairs a batch of rows per statement instead of one statement per message or session, and syncing a Spotlight session's needed lines finds each tool call through an index instead of reading every stored needed-lines row
+- A session holding an entry nested more than about 40,000 levels deep (a tool's `details` or arguments, say) no longer makes the trace's span drawer and the request detail answer HTTP 500 with `Maximum call stack size exceeded`; the trace shows the head of such a tool call's arguments and the tools dashboard counts their characters, where both were left out. A Spotlight experiment session's tool call whose arguments nest more than about 25,000 levels deep no longer fails its ingest
+- The dashboard's JSON views (the span drawer's raw entry and copy button, the request drawer's payloads) show an entry nested more than 1,000 levels deep on one line instead of indented; an entry nested past the browser's `JSON.stringify` stack limit is shown instead of failing to render; a shallower entry is indented as before
+
 ## [19.8.15] - 2026-12-27
 
 ### Fixed

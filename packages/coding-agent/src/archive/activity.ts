@@ -4,6 +4,7 @@
  * reads them in parallel off the JS thread and filters records by time, tool, and regex.
  */
 import * as fs from "node:fs";
+import * as path from "node:path";
 import {
 	type TranscriptCallFilter,
 	type TranscriptFile,
@@ -23,6 +24,8 @@ import { previewLine, shortenPath } from "../utils/render-utils";
 import { formatCount, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { listStatedSessionFiles, parseSessionFileName } from "../session/session-listing";
 import { sessionDirForCwd } from "../session/session-paths";
+import { defaultSessionStorage } from "../session/session-storage";
+import { ARCHIVE_ACTIVITY_DISK_ONLY_REASON, assertSessionsOnDisk } from "../session/session-storage-config";
 import { listSubSessionFiles } from "../session/sub-sessions";
 import type { TimeWindow } from "../session/time-window";
 import { parseCallArgs, type TranscriptKind } from "../session/transcript-view";
@@ -309,6 +312,11 @@ export async function readTranscript(
 	idOrFile: string,
 	options: TranscriptReadOptions,
 ): Promise<{ file: string; records: TranscriptRecord[] }> {
+	const storage = defaultSessionStorage();
+	// A transcript file outside the store reads by its path, whatever the store is.
+	if (!path.isAbsolute(idOrFile) || (await storage.exists(idOrFile))) {
+		assertSessionsOnDisk(storage, "The archive's message and transcript view", ARCHIVE_ACTIVITY_DISK_ONLY_REASON);
+	}
 	const file = await resolveSessionFile(idOrFile);
 	try {
 		await fs.promises.stat(file);
@@ -334,6 +342,11 @@ export async function readTranscript(
  * The scanner filters each record by its own time.
  */
 async function transcriptsInScope(scope: ActivityScope): Promise<Transcripts> {
+	assertSessionsOnDisk(
+		defaultSessionStorage(),
+		"The archive's view of calls, matches and counts",
+		ARCHIVE_ACTIVITY_DISK_ONLY_REASON,
+	);
 	const since = scope.window?.since;
 	const until = scope.window?.until;
 	const transcripts: Transcripts = { files: [], origins: [] };

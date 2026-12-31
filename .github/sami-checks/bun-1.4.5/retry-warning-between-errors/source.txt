@@ -1,0 +1,11 @@
+import {test, expect} from "bun:test";
+let n = 0;
+test("reads the index", () => {
+	n++;
+	if (n === 1) throw new Error("first attempt");
+	if (n === 2) {
+		console.warn("skipped: no index yet");
+		throw new Error("second attempt");
+	}
+	expect(n).toBe(3);
+}, { retry: 3 });

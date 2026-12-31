@@ -4,6 +4,7 @@ import { type AssistantMessage, Effort } from "@oh-my-pi/pi-ai";
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ExtensionSendQueue } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-queue";
 import type { ExtensionActions, LoadExtensionsResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -85,7 +86,7 @@ function createMockSession(onPrompt: (ctx: PromptCtx) => void | Promise<void>, e
 		agent: { state: { systemPrompt: ["test"] } },
 		model: undefined,
 		extensionRunner: undefined,
-		sessionManager: { appendSessionInit: () => {} },
+		sessionManager: { appendSessionInit: () => {}, getSessionId: () => "subagent-session" },
 		getActiveToolNames: () => ["read", "yield"],
 		getEnabledToolNames: () => ["read", "yield"],
 		subscribe: (listener: (event: AgentSessionEvent) => void) => {
@@ -193,6 +194,7 @@ describe("runSubprocess", () => {
 					emit: async (event: { type: string }) => {
 						if (event.type === "session_start") sendUserMessage?.("hello", { deliverAs: "followUp" });
 					},
+					sends: new ExtensionSendQueue(),
 				},
 			},
 		);
@@ -200,6 +202,52 @@ describe("runSubprocess", () => {
 		const { result } = await run(session);
 
 		expect(sendStarted).toBe(true);
+		expect(result.exitCode).toBe(0);
+		expect(result.error).toBeUndefined();
+	});
+
+	it("waits for session_start extension sendUserInput before prompting the subagent", async () => {
+		let extensionSendUserInput: ExtensionActions["sendUserInput"] | undefined;
+		let inputInFlight = false;
+		let inputStarted = false;
+
+		const session = createMockSession(async ({ text, emit }) => {
+			if (text === "hello from session_start") {
+				inputStarted = true;
+				inputInFlight = true;
+				// Like the sendUserMessage case above: the input must still be in flight when the
+				// executor would prompt its task, a moment the test cannot observe.
+				await Bun.sleep(20);
+				inputInFlight = false;
+				return;
+			}
+			if (inputInFlight) {
+				throw new AgentBusyError();
+			}
+			emit(yieldOk());
+		});
+		const mutableSession = session as unknown as {
+			extensionRunner: NonNullable<AgentSession["extensionRunner"]>;
+		};
+		mutableSession.extensionRunner = {
+			initialize: (actions: ExtensionActions) => {
+				extensionSendUserInput = actions.sendUserInput;
+			},
+			onError: () => {},
+			// sendUserInput asks the runner for `input` handlers before it dispatches the text.
+			hasHandlers: () => false,
+			emit: async (event: { type: string }) => {
+				if (event.type === "session_start") {
+					void extensionSendUserInput?.("hello from session_start", { deliverAs: "followUp" });
+				}
+				return undefined;
+			},
+			sends: new ExtensionSendQueue(),
+		} as unknown as NonNullable<AgentSession["extensionRunner"]>;
+
+		const { result } = await run(session, { id: "subagent-session-start-extension-input" });
+
+		expect(inputStarted).toBe(true);
 		expect(result.exitCode).toBe(0);
 		expect(result.error).toBeUndefined();
 	});

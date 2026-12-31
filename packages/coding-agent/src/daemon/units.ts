@@ -115,6 +115,11 @@ interface ProcRuntime {
 	stopRequested: boolean;
 	/** Why the pending stop was requested; becomes `exitReason` when the process exits without its own error. */
 	stopReason?: string;
+	/**
+	 * Owner of a unit whose process outlived the recovery's kill. Its exit owes that owner the completion a recovery
+	 * queues for a unit it ended at once; set until that exit is published.
+	 */
+	recoveryOwner?: string;
 	logReady: boolean;
 	portReady: boolean;
 	/** This launch's output so far, line by line as a terminal leaves each one. */
@@ -749,9 +754,12 @@ export class UnitTable {
 			} else if (!proc) {
 				throw new Error(`Unit ${entry.snapshot.key} has no launch command to relaunch detached`);
 			} else {
-				entry.proc = { ...proc, pty: false };
-				entry.snapshot.policy = { ...policy, hold: "detached", survive: "detached" };
-				await this.#restartEntry(entry);
+				// The running generation keeps its own spec and policy until it has stopped: a refused stop leaves it as
+				// it was, not recorded as detached.
+				await this.#restartEntry(entry, () => {
+					entry.proc = { ...proc, pty: false };
+					entry.snapshot.policy = { ...policy, hold: "detached", survive: "detached" };
+				});
 			}
 		} else {
 			if (policy.hold === "detached" && operation.mode === "session") {
@@ -1914,9 +1922,29 @@ export class UnitTable {
 		};
 	}
 
-	#watchPtyRun(entry: UnitEntry, launch: number, run: Promise<PtyRunResult>): void {
+	#watchPtyRun(entry: UnitEntry, launch: number, session: PtySession, run: Promise<PtyRunResult>): void {
 		void run.then(
-			result => this.#settleProc(entry, launch, result.exitCode, result.timedOut ? "timed out" : undefined),
+			result => {
+				// The native run gives up waiting for a child that outlives its kill and reports `cancelled` with no exit
+				// status. That child is still the unit's process: settling now would clear its pid, and a restart would
+				// launch a second one beside it. It settles when that process exits.
+				const pid = entry.snapshot.pids[0];
+				if (result.exitCode === undefined && result.cancelled && pid !== undefined) {
+					const live = isSameProcess(pid, entry.pidStartedAt) ? Process.fromPid(pid) : null;
+					if (live?.status() === "running") {
+						// The native session itself is closed and refuses further calls: a later stop kills the process
+						// through its pin, not through this session.
+						const runtime = entry.procRuntime;
+						if (runtime?.launch === launch && runtime.pty === session) runtime.pty = undefined;
+						void live.waitForExit().then(
+							() => this.#settleProc(entry, launch),
+							error => this.#settleProc(entry, launch, undefined, errorMessage(error)),
+						);
+						return;
+					}
+				}
+				return this.#settleProc(entry, launch, result.exitCode, result.timedOut ? "timed out" : undefined);
+			},
 			error => this.#settleProc(entry, launch, undefined, errorMessage(error)),
 		);
 	}
@@ -1946,7 +1974,7 @@ export class UnitTable {
 				started.resolve(Number.isSafeInteger(pid) && pid > 0 ? pid : undefined);
 			},
 		);
-		this.#watchPtyRun(entry, launch, run);
+		this.#watchPtyRun(entry, launch, session, run);
 		void run.then(
 			() => started.resolve(undefined),
 			() => started.resolve(undefined),
@@ -2307,16 +2335,24 @@ export class UnitTable {
 	async #publishTerminal(entry: UnitEntry): Promise<void> {
 		const runtime = entry.procRuntime!;
 		const owner = entry.snapshot.owner;
-		const completion: DaemonCompletionEvent | undefined =
-			owner !== undefined && !runtime.stopRequested && this.#subscriptions.has(owner)
-				? { ev: "completed", completionId: crypto.randomUUID(), owner, unit: copySnapshot(entry.snapshot) }
-				: undefined;
-		if (completion) entry.pendingCompletions.push(completion);
+		// The recovery's own stop, published when the process it could not kill exits; a later stop sets its own reason.
+		const recovered =
+			runtime.recoveryOwner !== undefined && runtime.stopReason === "daemon exited" && !entry.removedByDetach;
+		const recoveryOwner = runtime.recoveryOwner;
+		runtime.recoveryOwner = undefined;
+		let completion: DaemonCompletionEvent | undefined;
+		if (recovered) completion = this.#queueRecoveryCompletion(entry, recoveryOwner);
+		else if (owner !== undefined && !runtime.stopRequested && this.#subscriptions.has(owner)) {
+			completion = { ev: "completed", completionId: crypto.randomUUID(), owner, unit: copySnapshot(entry.snapshot) };
+			entry.pendingCompletions.push(completion);
+		}
 		await runtime.log?.close();
 		if (entry.removedByDetach) return;
 		runtime.log = undefined;
 		this.#transition(entry);
-		if (completion) this.#ownerConnections.get(completion.owner)?.connection.send(completion);
+		if (completion && this.#subscriptions.has(completion.owner)) {
+			this.#ownerConnections.get(completion.owner)?.connection.send(completion);
+		}
 		this.#pruneHistory(entry.snapshot.scope);
 		this.#onLivenessChange();
 	}
@@ -2392,18 +2428,29 @@ export class UnitTable {
 		const settled = await this.#waitFor(entry, () => isTerminal(entry.snapshot.state), timeoutMs + 1_000);
 		if (!settled && runtime.pty) runtime.pty.kill();
 		if (!settled && !isTerminal(entry.snapshot.state)) {
-			// A process this image cannot wait on (re-adopted after a crash) settles once it is gone.
-			await this.#settleProc(entry, runtime.launch);
+			// A process this image cannot wait on (re-adopted after a crash) settles once it is gone. One that is
+			// still running has not: settling it here would clear the entry's pids and mark it terminal, and the
+			// restart or replacing open behind this stop would then launch a second process under the same key.
+			// The pin taken before the kill is read, not the pid again: a pid reused since would read as running.
+			if (processRef?.status() !== "running") await this.#settleProc(entry, runtime.launch);
 		}
 	}
 
-	async #restartEntry(entry: UnitEntry): Promise<void> {
+	/** Stop the unit and launch it again; `relaunchAs` changes what is launched, applied only once the stop succeeded. */
+	async #restartEntry(entry: UnitEntry, relaunchAs?: () => void): Promise<void> {
 		const moduleRuntime = entry.moduleRuntime;
 		if (moduleRuntime) throw new Error(`Module unit ${entry.snapshot.key} restarts by being opened again`);
 		const runtime = entry.procRuntime;
 		if (!runtime) throw new Error(`Unit ${entry.snapshot.key} cannot be restarted`);
 		if (!entry.proc) throw new Error(`Service ${entry.snapshot.key} was adopted and has no command to restart`);
 		await this.#stopEntry(entry, 2_000, "restarting");
+		// The stop's kill and its wait are bounded, and a process can outlast both, so a restart that launched here
+		// would put a second process under this key and report it as the unit. A replacing open already refuses this
+		// (`Service <key> did not stop`); a restart refuses it the same way, leaving the old generation as it is.
+		if (!entry.removedByDetach && !isTerminal(entry.snapshot.state)) {
+			throw new Error(`Service ${entry.snapshot.key} did not stop`);
+		}
+		relaunchAs?.();
 		await runtime.log?.close();
 		runtime.log =
 			entry.snapshot.policy.survive === "detached"
@@ -2548,11 +2595,25 @@ export class UnitTable {
 			);
 			return;
 		}
+		let survivor: Process | null = null;
 		if (wasLive && pid !== undefined && isSameProcess(pid, stored.pidStartedAt)) {
 			const target = Process.fromPid(pid);
 			if (target) await terminateUnitProcess(entry, target, 500, 2_000);
+			// A process the kill did not end is still this unit's. Recording it as exited would clear its pid, and a
+			// restart would launch a second one beside it: it stays `stopping` and settles when it exits.
+			if (target?.status() === "running") survivor = target;
 		}
-		if (wasLive) {
+		if (survivor) {
+			entry.snapshot.state = "stopping";
+			runtime.stopRequested = true;
+			runtime.stopReason = "daemon exited";
+			runtime.recoveryOwner = stored.owner;
+			const launch = runtime.launch;
+			void survivor.waitForExit().then(
+				() => this.#settleProc(entry, launch),
+				error => this.#settleProc(entry, launch, undefined, errorMessage(error)),
+			);
+		} else if (wasLive) {
 			entry.snapshot.state = "exited";
 			entry.snapshot.pids = [];
 			entry.snapshot.exitedAt = Date.now();
@@ -2560,19 +2621,27 @@ export class UnitTable {
 			entry.snapshot.readyPending = undefined;
 			entry.pidStartedAt = undefined;
 			runtime.stopRequested = true;
-			const owner = stored.owner;
-			if (owner && entry.completion.capable && entry.pendingCompletions.length === 0) {
-				entry.pendingCompletions.push({
-					ev: "completed",
-					completionId: crypto.randomUUID(),
-					owner,
-					unit: copySnapshot(entry.snapshot),
-				});
-			}
+			this.#queueRecoveryCompletion(entry, stored.owner);
 		} else {
 			runtime.stopRequested = true;
 		}
 		this.#persist(entry);
+	}
+
+	/**
+	 * The completion a recovery owes the owner of a unit the last daemon left running and this one ended. Owners have
+	 * not reconnected yet, so it is held until one subscribes.
+	 */
+	#queueRecoveryCompletion(entry: UnitEntry, owner: string | undefined): DaemonCompletionEvent | undefined {
+		if (!owner || !entry.completion.capable || entry.pendingCompletions.length > 0) return undefined;
+		const completion: DaemonCompletionEvent = {
+			ev: "completed",
+			completionId: crypto.randomUUID(),
+			owner,
+			unit: copySnapshot(entry.snapshot),
+		};
+		entry.pendingCompletions.push(completion);
+		return completion;
 	}
 
 	/** Re-attach a pipe or PTY unit whose fds this image inherited from its predecessor. */
@@ -2603,7 +2672,7 @@ export class UnitTable {
 				const session = PtySession.adopt(fds.master, pid);
 				this.#claimInherited(...owned);
 				runtime.pty = session;
-				this.#watchPtyRun(entry, launch, session.resume(this.#ptyHandlers(entry, launch, session)));
+				this.#watchPtyRun(entry, launch, session, session.resume(this.#ptyHandlers(entry, launch, session)));
 			}
 		} catch (error) {
 			logger.warn("Failed to adopt unit across re-exec", { id: entry.snapshot.id, error: errorMessage(error) });

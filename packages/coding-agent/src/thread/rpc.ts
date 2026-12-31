@@ -62,7 +62,7 @@ function getReceiveMessageOnPort(): typeof WorkerThreads.receiveMessageOnPort {
 	if (!workerThreadsCache) workerThreadsCache = require("node:worker_threads") as typeof WorkerThreads;
 	return workerThreadsCache.receiveMessageOnPort;
 }
-import { logger } from "@oh-my-pi/pi-utils";
+import { errorText, logger } from "@oh-my-pi/pi-utils";
 
 /** One RPC method: argument tuple and result. */
 export interface RpcMethod<A extends unknown[], R> {
@@ -311,6 +311,8 @@ export class RpcTimeoutError extends Error {
 
 const DEFAULT_SYNC_TIMEOUT_MS = 120_000;
 const TAG = "__rpc";
+const atomicsAdd = Atomics.add;
+const atomicsNotify = Atomics.notify;
 const FN_METHOD = "\u0000fn";
 const OBJ_METHOD = "\u0000obj";
 
@@ -388,6 +390,11 @@ type ErrorTag = {
 	/** Own non-enumerable data fields (e.g. pi-ai's classification `errorId`); restored non-enumerable. */
 	hidden?: Record<string, unknown>;
 };
+
+/** An error reply built from the text of a thrown value alone, for when the value cannot be read or sent whole. */
+function textErrorTag(error: unknown): ErrorTag {
+	return { [TAG]: "err", name: "Error", message: errorText(error), stack: undefined };
+}
 
 type Tagged =
 	| { [TAG]: "fn"; id: number; sync: boolean; lossy: boolean }
@@ -509,6 +516,7 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 	readonly #importKey: symbol;
 	#nextId = 1;
 	#closed: string | undefined;
+	#requestStopReason: string | undefined;
 
 	readonly #exports = new Map<number, ExportEntry>();
 	readonly #imports = new Map<number, ImportEntry>();
@@ -581,7 +589,7 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 		return promise;
 	}
 
-	/** Fire-and-forget `method` on the other side. Dropped silently after close. */
+	/** Fire-and-forget `method` on the other side. Dropped silently once outbound requests stop. */
 	notify<K extends keyof Remote & string>(method: K, ...args: Remote[K]["args"]): void {
 		this.#notifyRaw(method, args);
 	}
@@ -598,10 +606,16 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 		return typedResult<Remote[K]["result"]>(this.#requestSync(method, args));
 	}
 
+	/** Refuse new calls and notifications while continuing to dispatch inbound frames. */
+	stopRequests(reason: string): void {
+		this.#requestStopReason ??= reason;
+	}
+
 	/** Close the link: reject pending calls, drop handles, detach the endpoint. Idempotent. */
 	close(reason = "closed"): void {
 		if (this.#closed !== undefined) return;
 		this.#closed = reason;
+		this.stopRequests(reason);
 		this.#detach();
 		const error = RpcClosedError.forLink(this.name, reason);
 		for (const pending of this.#pending.values()) pending.reject(error);
@@ -615,8 +629,8 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 	}
 
 	#request(method: string, args: unknown[], settler: Settler, lossy = false): void {
-		if (this.#closed !== undefined) {
-			settler.reject(RpcClosedError.forLink(this.name, this.#closed));
+		if (this.#requestStopReason !== undefined) {
+			settler.reject(RpcClosedError.forLink(this.name, this.#requestStopReason));
 			return;
 		}
 		let encoded: unknown[];
@@ -638,7 +652,7 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 	}
 
 	#notifyRaw(method: string, args: unknown[], lossy = false, wire = false): void {
-		if (this.#closed !== undefined) return;
+		if (this.#requestStopReason !== undefined) return;
 		const encoded = wire && isWireData(args) ? args : this.#encodeArgs(args, lossy);
 		this.#endpoint.send({ t: "note", m: method, a: encoded, raw: encoded === args });
 	}
@@ -646,7 +660,7 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 	#requestSync(method: string, args: unknown[], lossy = false): unknown {
 		const sync = this.#sync;
 		if (!sync) throw new Error(`RPC link ${this.name} has no sync channel`);
-		if (this.#closed !== undefined) throw RpcClosedError.forLink(this.name, this.#closed);
+		if (this.#requestStopReason !== undefined) throw RpcClosedError.forLink(this.name, this.#requestStopReason);
 		const id = this.#nextId++;
 		const encoded = this.#encodeArgs(args, lossy);
 		this.#endpoint.send({ t: "sync", id, m: method, a: encoded, raw: encoded === args });
@@ -735,9 +749,28 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 	}
 
 	#serveAsync(id: number, method: string, wireArgs: unknown[], raw: boolean): void {
+		// An async caller has no deadline: it waits for this one reply. Like the sync reply, a reply that cannot be
+		// sent is replaced by the send failure, then by that failure's text alone.
+		const reply = (frame: RpcFrame): void => {
+			try {
+				this.#endpoint.send(frame);
+			} catch (error) {
+				try {
+					this.#endpoint.send({ t: "err", id, e: this.#encodeErrorOrText(error) });
+				} catch (error) {
+					try {
+						this.#endpoint.send({ t: "err", id, e: textErrorTag(error) });
+					} catch (e) {
+						try {
+							logger.error("RPC reply could not be sent", { link: this.name, method, error: errorText(e) });
+						} catch {}
+					}
+				}
+			}
+		};
 		const fail = (error: unknown): void => {
 			if (this.#closed !== undefined) return;
-			this.#endpoint.send({ t: "err", id, e: this.#encodeError(error) });
+			reply({ t: "err", id, e: this.#encodeErrorOrText(error) });
 		};
 		let result: unknown;
 		try {
@@ -746,16 +779,36 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 			fail(error);
 			return;
 		}
-		Promise.resolve(result).then(value => {
+		void (async () => {
+			let value: unknown;
+			try {
+				// One `await` settles once: a returned promise whose `constructor` or `then` throws becomes a rejection
+				// here, and a `then` that calls both callbacks cannot make a second reply.
+				value = await result;
+			} catch (error) {
+				fail(error);
+				return;
+			}
 			if (this.#closed !== undefined) return;
+			let frame: RpcFrame;
 			try {
 				const encoded = this.#encode(value);
-				this.#endpoint.send({ t: "ok", id, v: encoded, raw: encoded === value });
+				frame = { t: "ok", id, v: encoded, raw: encoded === value };
 			} catch (error) {
-				// The result could not be encoded or cloned: report that instead of leaving the caller hanging.
+				// The result could not be encoded: report that instead of leaving the caller hanging.
 				fail(error);
+				return;
 			}
-		}, fail);
+			reply(frame);
+		})();
+	}
+
+	#encodeErrorOrText(error: unknown): unknown {
+		try {
+			return this.#encodeError(error);
+		} catch {
+			return textErrorTag(error);
+		}
 	}
 
 	#serveSync(id: number, method: string, wireArgs: unknown[], raw: boolean): void {
@@ -764,25 +817,39 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 			logger.error("Sync RPC received without a reply channel", { link: this.name, method });
 			return;
 		}
-		let reply: SyncReply;
 		try {
-			const result = this.#dispatch(method, this.#decodeArgs(wireArgs, raw));
-			if (result instanceof Promise) {
-				result.catch(() => {});
-				throw new Error(`Sync RPC ${method} has an async handler`);
+			let reply: SyncReply;
+			try {
+				const result = this.#dispatch(method, this.#decodeArgs(wireArgs, raw));
+				if (result instanceof Promise) {
+					result.catch(() => {});
+					throw new Error(`Sync RPC ${method} has an async handler`);
+				}
+				const encoded = this.#encode(result);
+				reply = { id, ok: true, v: encoded, raw: encoded === result };
+			} catch (error) {
+				reply = { id, ok: false, e: this.#encodeErrorOrText(error) };
 			}
-			const encoded = this.#encode(result);
-			reply = { id, ok: true, v: encoded, raw: encoded === result };
-		} catch (error) {
-			reply = { id, ok: false, e: this.#encodeError(error) };
+			try {
+				channel.port.postMessage(reply);
+			} catch (error) {
+				try {
+					channel.port.postMessage({ id, ok: false, e: this.#encodeErrorOrText(error) } satisfies SyncReply);
+				} catch (error) {
+					try {
+						channel.port.postMessage({ id, ok: false, e: textErrorTag(error) } satisfies SyncReply);
+					} catch (e) {
+						try {
+							logger.error("Sync RPC reply could not be sent", { link: this.name, method, error: errorText(e) });
+						} catch {}
+						return;
+					}
+				}
+			}
+		} finally {
+			atomicsAdd(channel.counter, 0, 1);
+			atomicsNotify(channel.counter, 0);
 		}
-		try {
-			channel.port.postMessage(reply);
-		} catch (error) {
-			channel.port.postMessage({ id, ok: false, e: this.#encodeError(error) } satisfies SyncReply);
-		}
-		Atomics.add(channel.counter, 0, 1);
-		Atomics.notify(channel.counter, 0);
 	}
 
 	#dispatch(method: string, args: unknown[]): unknown {

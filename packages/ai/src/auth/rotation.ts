@@ -596,6 +596,7 @@ export class RateLimits implements LimitsApi {
 	): Promise<CredentialRotation> {
 		await this.#deps.pool.adoptExternalChanges();
 		const error = options?.error;
+		if (AIError.isCyberPolicyRefusal(error)) return { switched: false };
 		const status = AIError.status(error);
 		const message = error instanceof Error ? error.message : typeof error === "string" ? error : undefined;
 		// A provider-controlled model id must match the provider and request before any mutation.

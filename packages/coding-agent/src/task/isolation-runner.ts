@@ -22,15 +22,10 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type * as natives from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { postmortem, prompt } from "@oh-my-pi/pi-utils";
+import { logger, postmortem, prompt } from "@oh-my-pi/pi-utils";
 import isolationErrorTemplate from "../prompts/tools/isolation-error.md" with { type: "text" };
 import isolationSummaryTemplate from "../prompts/tools/isolation-summary.md" with { type: "text" };
-import {
-	AgentIdOwnedError,
-	AgentLifecycleManager,
-	freeAgentIdForSpawn,
-	releaseLaunchAfter,
-} from "../registry/agent-lifecycle";
+import { AgentIdOwnedError, AgentLifecycleManager, freeAgentIdForSpawn } from "../registry/agent-lifecycle";
 import { AgentRegistry } from "../registry/agent-registry";
 import { readSnapshot } from "../commit/selective/journal";
 import type { FileChangeReport, ToolSession } from "../tools";
@@ -40,7 +35,7 @@ import { trackLateCleanup } from "../utils/late-cleanup";
 import { withRepoLock } from "../utils/repo-lock";
 import type { ExecutorOptions } from "./executor";
 import { runSubprocess } from "./executor";
-import { needsNativeTeardown, writeRetainedBackend } from "./isolation-ownership";
+import { needsNativeTeardown, releaseIsolationSlotHold, writeRetainedBackend } from "./isolation-ownership";
 import type { NestedRepoPatch, SingleResult } from "./task-details";
 import {
 	applyNestedPatches,
@@ -286,7 +281,15 @@ async function writeIsolationPatch(
 	artifactsDir: string,
 	agentId: string,
 ): Promise<IsolationPatchCapture> {
-	const delta = await changes.delta();
+	return persistIsolationDelta(await changes.delta(), artifactsDir, agentId);
+}
+
+/** Write every part of a captured `delta` to disk, as {@link writeIsolationPatch} does. */
+async function persistIsolationDelta(
+	delta: DeltaPatchResult,
+	artifactsDir: string,
+	agentId: string,
+): Promise<IsolationPatchCapture> {
 	const patchPath = path.join(artifactsDir, `${agentId}.patch`);
 	await Bun.write(patchPath, delta.rootPatch);
 	const nestedPatchPaths = await persistNestedPatches(artifactsDir, agentId, delta.nestedPatches);
@@ -348,9 +351,9 @@ async function trackChanges(workspace: IsolationWorkspace, repoRoot: string): Pr
 /**
  * Move a retained isolation workspace out of its deterministic
  * (`repoRoot` + agent id) slot into a globally unique sibling, so a later
- * isolated run with the same id cannot wipe it: `ensureIsolation`
- * unconditionally removes the deterministic base dir before writing its
- * owner marker. The owner marker, `m` mount, and backend sidecar move along,
+ * isolated run with the same id reclaims nothing of it: `ensureIsolation`
+ * reclaims (removes) what a run that no longer holds the slot left in its
+ * deterministic base dir. The owner marker, `m` mount, and backend sidecar move along,
  * so `omp worktree clear` still classifies and reclaims the workspace with
  * native teardown. Backends needing it (mounts, Btrfs subvolumes) record the
  * sidecar BEFORE the move so it travels atomically — a crash between rename
@@ -385,6 +388,8 @@ export async function retainIsolationWorkspace(
 		}
 	}
 	const retainedBase = await vacateIsolationSlot(baseDir);
+	// This run works in the retained dir now, and no longer in the slot: a later run with this id takes the slot.
+	releaseIsolationSlotHold(baseDir);
 	return { dir: retainedBase ? path.join(retainedBase, path.basename(isolationDir)) : isolationDir, sidecarOk };
 }
 
@@ -485,7 +490,9 @@ function renderIsolationError(context: IsolationErrorContext): string {
  *
  * Patch mode: on success, writes `${artifactsDir}/${agentId}.patch` plus one
  * `${agentId}.nested-<n>-<path>.patch` per nested repo and returns
- * `patchPath` + `nestedPatches` + `nestedPatchPaths`.
+ * `patchPath` + `nestedPatches` + `nestedPatchPaths`. The release of a
+ * kept-alive agent whose work changed after such a run writes its delta
+ * beside them, under the `${agentId}.release` stem, and never over them.
  *
  * Failure paths preserve the underlying `SingleResult` whenever possible so
  * the caller can still surface the subagent's output; only isolation setup
@@ -494,15 +501,34 @@ function renderIsolationError(context: IsolationErrorContext): string {
  * opens so the holder's workspace, patches, branch and record stay as they were.
  *
  * Kept-alive runs retain the isolation handle through idle/parked lifecycle
- * transitions, then capture final changes and clean up on release. One-shot
- * and failed startup paths clean up in `finally`. If captured changes cannot
- * be written to disk, the workspace is retained under a unique `.retained-*`
- * sibling and its path is named in the resulting error.
+ * transitions, then capture final changes and clean up on release. A run's
+ * end that finds no release asked for and no adoption leaves the worktree to
+ * the hook of a release of the agent (which can reach a run on a worker only
+ * after its end) until no release is left in flight; it then takes the
+ * cleanup over, unless the hook came, and a hook called after that captures
+ * nothing. A release still in flight goes on after the result, and the caller's
+ * deferred cleanup waits for it. One-shot and failed startup paths clean up in
+ * `finally`. If captured changes cannot be written to disk, the workspace is
+ * retained under a unique `.retained-*` sibling and its path is named in the
+ * resulting error.
  */
 export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<SingleResult> {
 	let changes: RunChanges | undefined;
 	/** Fingerprint of the delta already handed to the caller at run end; release only re-captures on change. */
 	let handedOff: bigint | number | undefined;
+	/**
+	 * Whether the run's end wrote patch files for the caller, which may apply them after the run, even long after
+	 * (`<id>.patch` and the nested-repo patches of a patch-mode run or of a branch-mode run whose commit failed, the
+	 * nested-repo patches of a branch-mode run). A release leaves them as they are.
+	 */
+	let published = false;
+	/** Capture the run's delta and write all of it for the caller, which then holds it ({@link published}). */
+	const handOffPatch = async (runChanges: RunChanges): Promise<IsolationPatchCapture> => {
+		const capture = await writeIsolationPatch(runChanges, opts.artifactsDir, opts.agentId);
+		handedOff = capture.fingerprint;
+		published = true;
+		return capture;
+	};
 	let workspace: IsolationWorkspace | undefined;
 	let deferredCleanup: Promise<void> | undefined;
 	let retainWorkspace = false;
@@ -513,6 +539,18 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	let releaseIrcWakes: (() => void) | undefined;
 	/** The launch reservation of the id this launch holds, from the registry on main. */
 	let reservation: string | undefined;
+	/**
+	 * Set when the run-end capture is done (the `finally` below). Before that, a release of the agent (the lifecycle's
+	 * hook when its session's own dispose removes it, or the executor's when it keeps no agent) only queues: capturing
+	 * and removing the worktree under the run-end capture lost the result's patch. The `finally` runs it.
+	 */
+	let runEnded = false;
+	let releaseQueued = false;
+	/**
+	 * The cleanup the run's end took over, having found no release asked for, started or in flight and no adoption:
+	 * a release called after it captures nothing (the worktree it would read is gone or going) and waits for it.
+	 */
+	let runEndCleanup: Promise<void> | undefined;
 	const refusal = (): SingleResult => ({
 		...opts.buildFailureResult(new AgentIdOwnedError(opts.agentId)),
 		isolated: true,
@@ -529,8 +567,15 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		return cleanupPromise;
 	};
 	const releaseIsolation = (): Promise<void> => {
+		if (!runEnded) {
+			// Resolve at once: the executor awaits this inside the run whose end performs it.
+			releaseQueued = true;
+			return Promise.resolve();
+		}
 		if (releasePromise) return releasePromise;
-		releasePromise = (async () => {
+		if (runEndCleanup) return runEndCleanup;
+		// Owner jobs or shutdown hooks the run left going on may still write the worktree: capture once they are done.
+		releasePromise = afterDeferredCleanup(async () => {
 			if (!workspace || !changes || retainWorkspace) {
 				await cleanupHandle();
 				return;
@@ -538,7 +583,13 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 			try {
 				let capture: IsolationPatchCapture;
 				try {
-					capture = await writeIsolationPatch(changes, opts.artifactsDir, opts.agentId);
+					const delta = await changes.delta();
+					// Nothing changed since the run's end: the caller already holds that work, and a branch would only
+					// duplicate it.
+					if (published && deltaFingerprint(delta.rootPatch, delta.nestedPatches) === handedOff) return;
+					// A changed delta goes beside the patches the caller holds, never over them.
+					const stem = published ? `${opts.agentId}.release` : opts.agentId;
+					capture = await persistIsolationDelta(delta, opts.artifactsDir, stem);
 				} catch (captureErr) {
 					retainWorkspace = true;
 					const retained = await workspace.retain();
@@ -575,7 +626,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 			} finally {
 				await cleanupHandle();
 			}
-		})();
+		});
 		// Session teardown has only a short grace period. Once the session has
 		// stopped, let a signal exit wait for the final capture and backend stop
 		// rather than abandoning a large sandbox when that grace period expires.
@@ -586,6 +637,22 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		});
 		void releasePromise.then(unregister, unregister);
 		return releasePromise;
+	};
+	/**
+	 * Run `step` once the run's deferred cleanup has settled. One that failed has stopped writing as well (its
+	 * worker's link closed with it, say), so `step` runs then too, and only the failure is logged.
+	 */
+	const afterDeferredCleanup = (step: () => Promise<void>): Promise<void> => {
+		if (!deferredCleanup) return step();
+		return deferredCleanup.then(step, error => {
+			logger.warn("Isolated subagent's deferred cleanup failed", { agentId: opts.agentId, error: String(error) });
+			return step();
+		});
+	};
+	/** The run's end takes the cleanup over ({@link runEndCleanup}), after the cleanup the run deferred. */
+	const takeCleanupOver = (): Promise<void> => {
+		runEndCleanup = afterDeferredCleanup(cleanupHandle);
+		return runEndCleanup;
 	};
 	try {
 		// The workspace slot is keyed by the id, and an agent holding the id owns the
@@ -660,7 +727,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 					: undefined;
 				const msg = mergeErr instanceof Error ? mergeErr.message : String(mergeErr);
 				try {
-					const capture = await writeIsolationPatch(runChanges, opts.artifactsDir, opts.agentId);
+					const capture = await handOffPatch(runChanges);
 					return rememberAgentArtifacts({
 						...result,
 						...capture.artifacts,
@@ -691,6 +758,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 					opts.agentId,
 					commitResult?.nestedPatches ?? [],
 				);
+				published = nestedPatchPaths.length > 0;
 				return rememberAgentArtifacts({
 					...result,
 					branchName: commitResult?.branchName,
@@ -717,8 +785,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		}
 		if (result.exitCode === 0) {
 			try {
-				const capture = await writeIsolationPatch(runChanges, opts.artifactsDir, opts.agentId);
-				handedOff = capture.fingerprint;
+				const capture = await handOffPatch(runChanges);
 				return rememberAgentArtifacts({ ...result, ...capture.artifacts });
 			} catch (patchErr) {
 				retainWorkspace = true;
@@ -740,21 +807,58 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	} finally {
 		/** The workspace cleanup this `finally` hands on past the run's deferred executor cleanup. */
 		let lateCleanup: Promise<void> | undefined;
+		/**
+		 * Hand `cleanup` on past the result: the id's launch reservation waits for it, and so does the caller's deferred
+		 * cleanup (the removal of the artifacts directory a release writes to). The caller keeps the last completion it
+		 * is handed, so this one also waits for the cleanup the run deferred, which the caller was handed before.
+		 */
+		const handOn = (cleanup: Promise<void>): void => {
+			trackLateCleanup(cleanup, { agentId: opts.agentId, resource: "isolation" });
+			lateCleanup = cleanup;
+			opts.baseOptions.onCleanupDeferred?.(Promise.allSettled([deferredCleanup, cleanup]).then(() => {}));
+		};
 		try {
-			if (
-				workspace &&
-				!retainWorkspace &&
-				!releasePromise &&
-				!(opts.baseOptions.keepAlive !== false && AgentLifecycleManager.global().has(opts.agentId))
-			) {
-				if (deferredCleanup) {
-					lateCleanup = deferredCleanup.then(cleanupHandle);
-					trackLateCleanup(lateCleanup, {
-						agentId: opts.agentId,
-						resource: "isolation",
-					});
+			runEnded = true;
+			if (releaseQueued) {
+				// The agent was let go during the run or its run-end capture: its release runs now, on the captured
+				// worktree (a delta the caller already has commits nothing), after the run's deferred cleanup.
+				const queued = releaseIsolation();
+				if (deferredCleanup) handOn(queued);
+				else {
+					trackLateCleanup(queued, { agentId: opts.agentId, resource: "isolation" });
+					await queued.catch(() => {});
+				}
+			} else if (workspace && !retainWorkspace && !releasePromise) {
+				const lifecycle = AgentLifecycleManager.global();
+				if (opts.baseOptions.keepAlive === false) {
+					// A one-shot run's end cleans up.
+					const cleanup = takeCleanupOver();
+					if (deferredCleanup) handOn(cleanup);
+					else await cleanup;
+				} else if (lifecycle.has(opts.agentId)) {
+					// An adoption holds the agent: its release captures and cleans up.
 				} else {
-					await cleanupHandle();
+					// No adoption holds the agent, but a release of it may be in flight, or may have refused the
+					// adoption and called the hook, a call that on a worker reaches this thread only after this end.
+					// `whenReleased` settles once no release is left, and on a worker its answer comes on the same
+					// ordered link as, and after, every hook call main made before: then the hook's release, if one
+					// came, captures and cleans up, else the run's end takes the cleanup over, which a release called
+					// later only waits for. Read after the adoption (on a worker each read is a synchronous round trip
+					// to main, which goes on meanwhile): a release that dropped the adoption before that read counted
+					// itself in flight in the same step. One in flight goes on after the result.
+					const releasing = lifecycle.isReleasing(opts.agentId);
+					const cleanup = lifecycle
+						.whenReleased(opts.agentId)
+						.catch(error => {
+							// On a worker whose link to main closed: no hook can come any more.
+							logger.warn("Isolated subagent's wait for its release failed", {
+								agentId: opts.agentId,
+								error: String(error),
+							});
+						})
+						.then(() => releasePromise ?? takeCleanupOver());
+					if (releasing || deferredCleanup) handOn(cleanup);
+					else await cleanup;
 				}
 			}
 			// The worktree is captured: a held peer message may now wake a turn in it.
@@ -762,10 +866,16 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 				opts.baseOptions.deferIrcWakeRelease(releaseIrcWakes);
 			else releaseIrcWakes?.();
 		} finally {
-			// The id is this launch's until its run's deferred cleanup, and the workspace cleanup this `finally`
-			// hands on after it, have settled.
-			if (reservation !== undefined) {
-				releaseLaunchAfter(AgentRegistry.global(), opts.agentId, reservation, lateCleanup ?? deferredCleanup);
+			// The id is this launch's until the workspace cleanup this `finally` hands on, and the cleanup the run
+			// deferred, have settled, whether they succeed or fail: until then a second launch of the id would open
+			// its workspace where that cleanup still deletes.
+			const held = reservation;
+			if (held !== undefined) {
+				const registry = AgentRegistry.global();
+				const release = () => registry.releaseLaunch(opts.agentId, held);
+				const pending = [lateCleanup, deferredCleanup].filter(cleanup => cleanup !== undefined);
+				if (pending.length > 0) void Promise.allSettled(pending).then(release);
+				else release();
 			}
 		}
 	}

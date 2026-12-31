@@ -11,7 +11,11 @@ import { GoalTool } from "@oh-my-pi/pi-coding-agent/goals/tools/goal-tool";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import {
+	AgentSession,
+	type AgentSessionEvent,
+	PromptDroppedError,
+} from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { normalizeCustomMessagePayload, SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -803,7 +807,7 @@ describe("InteractiveMode goal mode integration", () => {
 
 			expect(prompt).toHaveBeenCalledTimes(1);
 			const [text, promptOptions] = prompt.mock.calls[0]!;
-			expect(promptOptions).toEqual({ synthetic: true, images });
+			expect(promptOptions).toEqual({ synthetic: true, throwOnDrop: true, images });
 			// The rough objective rides inside the kickoff, which tells the agent to finish via `goal` op create.
 			expect(text).toContain("automate flaky test triage");
 			expect(text).toContain('op: "create"');
@@ -831,7 +835,18 @@ describe("InteractiveMode goal mode integration", () => {
 
 			expect(prompt).toHaveBeenCalledTimes(streaming ? 0 : 1);
 			expect(followUp).toHaveBeenCalledTimes(1);
-			expect(followUp.mock.calls[0]?.[2]).toEqual({ synthetic: true });
+			expect(followUp.mock.calls[0]?.[2]).toEqual({ synthetic: true, throwOnDrop: true });
+		});
+
+		it("reports a kickoff that the session refuses instead of an interview that never starts", async () => {
+			vi.spyOn(session, "prompt").mockImplementation(async (_text: string, options?: { throwOnDrop?: boolean }) => {
+				if (options?.throwOnDrop) throw new PromptDroppedError();
+				return true;
+			});
+			const error = vi.spyOn(mode, "showError");
+
+			expect(await mode.handleGuidedGoalCommand("ship it")).toBe(false);
+			expect(error).toHaveBeenCalledTimes(1);
 		});
 
 		it("refuses to start while goal mode is active, paused, or disabled", async () => {

@@ -12,6 +12,7 @@
  * takes the path real input takes (interceptors, focus routing, `onKey`).
  */
 import { type IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
+import { exitAfterCleanup } from "@oh-my-pi/pi-utils/postmortem";
 import type { TspFrame } from "@oh-my-pi/pi-wire";
 import { keypathOf, pathTo } from "../dispatch";
 import type { FramePlan, TerminalDriver } from "../driver/contract";
@@ -352,7 +353,8 @@ export class DebugServer {
 		if (request.op === "quit" && response.ok) {
 			await connection.drained();
 			await this.#target?.stop().catch(() => {});
-			process.exit(0);
+			// A quit while extensions load must give back a session's lease and pass the temporary exit guard.
+			await exitAfterCleanup(0, { exit: "native", emitExitEvent: true });
 		}
 	}
 

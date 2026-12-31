@@ -1,6 +1,6 @@
 /** The agent-hub chat transcript: no SILENT_ABORT_MARKER or error line for a silent abort, and math in a stored prompt. */
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { afterEach, beforeEach, expect, it } from "bun:test";
+import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -32,7 +32,7 @@ afterEach(() => {
 });
 
 /** Render the hub transcript of a JSONL session holding the user turn `prompt` and `assistant`. */
-function renderTranscript(assistant: Partial<AssistantMessage>, prompt = "hello"): string {
+async function renderTranscript(assistant: Partial<AssistantMessage>, prompt = "hello"): Promise<string> {
 	const timestamp = new Date().toISOString();
 	const sessionFile = path.join(tmpDir, "session.jsonl");
 	const entries = [
@@ -73,6 +73,7 @@ function renderTranscript(assistant: Partial<AssistantMessage>, prompt = "hello"
 			lastUpdate: Date.now(),
 		},
 	];
+	const reads = vi.spyOn(agentTranscriptSource, "readFrom");
 	const model = new AgentTranscriptViewerModel({
 		transcript: agentTranscriptSource,
 		agentId: SESSION_ID,
@@ -88,6 +89,9 @@ function renderTranscript(assistant: Partial<AssistantMessage>, prompt = "hello"
 		onClose: () => {},
 		onHubClose: () => {},
 	});
+	await reads.mock.results[0]?.value;
+	await Promise.resolve();
+	reads.mockRestore();
 	const viewer = mountLayer(() => AgentTranscriptViewer({ model }), { columns: 120, rows: 40 });
 	try {
 		return viewer.render(120).join("\n");
@@ -100,20 +104,21 @@ function renderTranscript(assistant: Partial<AssistantMessage>, prompt = "hello"
 it.each([
 	["marker text", { stopReason: "aborted", errorMessage: SILENT_ABORT_MARKER }],
 	["error bit", { stopReason: "aborted", errorId: AIError.create(AIError.Flag.SilentAbort) }],
-] as const)("renders no error line for a silent abort classified by %s", (_label, assistant) => {
-	const text = renderTranscript(assistant);
+] as const)("renders no error line for a silent abort classified by %s", async (_label, assistant) => {
+	const text = await renderTranscript(assistant);
+	expect(text).toContain("hello");
 	expect(text).not.toContain(SILENT_ABORT_MARKER);
 	expect(text).not.toContain("Error:");
 });
 
-it("renders a real error with an Error: line", () => {
-	expect(renderTranscript({ stopReason: "error", errorMessage: "Connection timed out" })).toContain(
+it("renders a real error with an Error: line", async () => {
+	expect(await renderTranscript({ stopReason: "error", errorMessage: "Connection timed out" })).toContain(
 		"Error: Connection timed out",
 	);
 });
 
-it("draws math in a prompt stored as text, and masks a secret beside it", () => {
-	const text = stripEscapes(renderTranscript({}, "In $$2026$$ use $$BILLING_Q7KQ4M2XZ9AB$$ now"));
+it("draws math in a prompt stored as text, and masks a secret beside it", async () => {
+	const text = stripEscapes(await renderTranscript({}, "In $$2026$$ use $$BILLING_Q7KQ4M2XZ9AB$$ now"));
 	expect(text).toContain("In 2026 use 🔒 now");
 	expect(text).not.toMatch(/BILLING|Q7KQ/);
 });

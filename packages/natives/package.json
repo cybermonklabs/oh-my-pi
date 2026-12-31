@@ -35,7 +35,7 @@
     "check": "oxlint . && oxfmt --check --no-error-on-unmatched-pattern 'src/**/*.{ts,tsx}' '{test,bench,examples,scripts}/**/*.ts' '*.ts' && bun run check:types",
     "check:types": "bun check --no-script -p tsconfig.json",
     "lint": "oxlint .",
-    "test": "bun test --parallel",
+    "test": "bun --no-env-file ../../scripts/bun-test.ts --parallel",
     "fix": "oxlint --fix --fix-suggestions . && bun run fmt",
     "fmt": "oxfmt --no-error-on-unmatched-pattern 'src/**/*.{ts,tsx}' '{test,bench,examples,scripts}/**/*.ts' '*.ts'",
     "gen:npm": "bun scripts/gen-npm-packages.ts",
@@ -106,6 +106,11 @@
       "import": "./native/path.js",
       "default": "./native/path.js"
     },
+    "./natives-dir": {
+      "types": "./native/natives-dir.d.ts",
+      "import": "./native/natives-dir.js",
+      "default": "./native/natives-dir.js"
+    },
     "./desktop": {
       "browser": "./native/desktop.browser.js",
       "types": "./native/desktop.d.ts",
@@ -135,6 +140,11 @@
       "types": "./native/sqlite-locks.d.ts",
       "import": "./native/sqlite-locks.js",
       "default": "./native/sqlite-locks.js"
+    },
+    "./fs-publication": {
+      "types": "./native/fs-publication.d.ts",
+      "import": "./native/fs-publication.js",
+      "default": "./native/fs-publication.js"
     }
   }
 }

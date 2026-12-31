@@ -83,7 +83,11 @@ export class AgentOutputManager {
 	 */
 	async #ensureInitialized(): Promise<void> {
 		if (this.#initialized) return;
-		this.#initializing ??= this.#seedFromArtifacts();
+		// The store can fail a read for a moment: the next allocation then reads again.
+		this.#initializing ??= this.#seedFromArtifacts().catch(error => {
+			this.#initializing = undefined;
+			throw error;
+		});
 		await this.#initializing;
 		this.#initialized = true;
 	}
@@ -105,6 +109,8 @@ export class AgentOutputManager {
 		} catch {
 			files = []; // The local artifact directory may not exist on this host yet.
 		}
+		// A key-indexed store lists only a directory it has read, and an earlier process may have written there.
+		await this.#sessionStorage?.refresh?.({ dirs: [dir] });
 		const transcripts = this.#sessionStorage?.listFilesSync(dir, "*.jsonl");
 		if (transcripts) for (const transcript of transcripts) files.push(path.basename(transcript));
 

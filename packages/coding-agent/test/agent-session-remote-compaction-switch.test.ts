@@ -5,9 +5,13 @@
  * session-only switch onto such a target lands at once and leaves that compaction to the target's next turn.
  */
 import { beforeAll, describe, expect, it, vi } from "bun:test";
+import { type } from "@oh-my-pi/omptype";
+import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { Model } from "@oh-my-pi/pi-ai";
+import type { MockModel, MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -66,7 +70,12 @@ describe("switch after an OpenAI remote compaction", () => {
 	const harness = useSessionHarness();
 	beforeAll(() => harness.authStorage.keys.setRuntime("openai", "test-key"));
 
-	function startSession(turns: number, settings: Record<string, unknown> = {}, trimmableTurns = 0) {
+	function startSession(
+		turns: number,
+		settings: Record<string, unknown> = {},
+		trimmableTurns = 0,
+		scripted: { responses?: MockResponse[]; tools?: AgentTool[] } = {},
+	) {
 		const sessionManager = seedRemoteCompaction(turns, trimmableTurns);
 		const compactSpy = vi
 			.spyOn(compactionModule, "compact")
@@ -74,12 +83,15 @@ describe("switch after an OpenAI remote compaction", () => {
 				compactionResult(preparation, `summary by ${model.provider}`),
 			);
 		const created = harness.create({
-			mock: { handler: { content: ["ok"] } },
+			mock: { responses: scripted.responses, handler: { content: ["ok"] } },
+			tools: scripted.tools,
 			model: gpt,
 			messages: sessionManager.buildSessionContext().messages,
 			sessionManager,
 			settings: { "compaction.enabled": true, ...settings },
 			agent: { convertToLlm },
+			// A rate limit cools its route for every session of the registry.
+			modelRegistry: new ModelRegistry(harness.authStorage, harness.tempDir.join("models.yml")),
 		});
 		return { ...created, compactSpy };
 	}
@@ -100,6 +112,61 @@ describe("switch after an OpenAI remote compaction", () => {
 		const toGpt = JSON.stringify(mock.calls[1]!.context.messages);
 		expect(countFacts(toGpt)).toBe(0);
 		expect(toGpt).toContain(PLACEHOLDER);
+	});
+
+	/** What each message of each request says. */
+	const sent = (mock: MockModel) =>
+		mock.calls.map(({ context }) => context.messages.map(({ content }) => JSON.stringify(content)));
+
+	it("sends the plan mode instructions with the history when a fallback takes a run over", async () => {
+		const rateLimit = "429 rate_limit_error: This request would exceed your rate limit. retry-after-ms=600000";
+		const { session, mock } = startSession(
+			6,
+			{
+				"compaction.enabled": false,
+				"retry.enabled": true,
+				"retry.fallbackChains": { [`${gpt.provider}/${gpt.id}`]: [`${claude.provider}/${claude.id}`] },
+			},
+			0,
+			{ responses: [{ stopReason: "error", errorMessage: rateLimit }] },
+		);
+		session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
+
+		await session.prompt("What came before the compaction?");
+		await session.waitForIdle();
+
+		expect(session.model?.provider).toBe("anthropic");
+		const [toGpt, toClaude] = sent(mock);
+		const instructions = toGpt!.at(-2)!;
+		expect(toGpt!.at(-1)).toContain("What came before the compaction?");
+		expect(countFacts(toClaude!.join("\n"))).toBe(6);
+		expect(toClaude!.filter(content => content === instructions)).toHaveLength(1);
+		expect(toClaude!.at(-1)).toBe(instructions);
+	});
+
+	it("sends the plan mode instructions once after a tool of the run picked a model that reads the history", async () => {
+		const pickModel: AgentTool = {
+			name: "pick_model",
+			label: "Pick model",
+			description: "Picks Claude",
+			parameters: type({}),
+			execute: async () => {
+				await session.setModel(claude);
+				return { content: [{ type: "text", text: "picked" }] };
+			},
+		};
+		const { session, mock } = startSession(6, { "compaction.enabled": false }, 0, {
+			responses: [{ content: [{ type: "toolCall", name: pickModel.name, arguments: {} }] }],
+			tools: [pickModel],
+		});
+		session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
+
+		await session.prompt("What came before the compaction?");
+
+		const [toGpt, toClaude] = sent(mock);
+		const instructions = toGpt!.at(-2)!;
+		expect(toClaude!.join("\n")).toContain("picked");
+		expect(toClaude!.filter(content => content === instructions)).toHaveLength(1);
 	});
 
 	it("compacts the history before the first request to a target whose window cannot hold it", async () => {
@@ -125,7 +192,7 @@ describe("switch after an OpenAI remote compaction", () => {
 		// for a shake to pay off.
 		const { session, sessionManager, compactSpy } = startSession(
 			160,
-			{ "compaction.methodOrder": ["remote", "soft"] },
+			{ "compaction.methodOrder": ["remote", "soft"], "compaction.idleEnabled": true },
 			8,
 		);
 		const handoffSpy = vi.spyOn(compactionModule, "generateHandoffFromContext");

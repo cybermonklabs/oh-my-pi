@@ -89,7 +89,7 @@ describe("AgentSession dispose releases retained memory", () => {
 
 	it("rejects late artifact writes while dispose is waiting for its final close", async () => {
 		const { session } = createTestSession();
-		expect(await session.sessionManager.saveArtifact("live spill")).toBe("0");
+		expect(await session.sessionManager.saveArtifact("live spill")).toEqual(expect.any(String));
 		const reachedClose = Promise.withResolvers<void>();
 		const finishClose = Promise.withResolvers<void>();
 		onDispose(() => finishClose.resolve());

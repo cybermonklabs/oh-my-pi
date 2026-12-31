@@ -27,6 +27,7 @@ import { AnthropicApiError, AnthropicConnectionError, AnthropicConnectionTimeout
 export { AnthropicApiError, AnthropicConnectionError, AnthropicConnectionTimeoutError };
 
 import type { FetchImpl } from "../types";
+import { armRequestTimer, reportRequestHeld } from "../utils/idle-iterator";
 import { getShouldRetryFromHeaders } from "../utils/retry-after";
 import type { MessageCreateParams } from "./anthropic-wire";
 
@@ -278,6 +279,7 @@ export class AnthropicHttpClient {
 				response = await this.#fetchOnce(fetchFn, url, method, headers, body, timeoutMs, callerSignal);
 			} catch (error) {
 				if (callerSignal?.aborted) throw createAbortError();
+				if (AIError.isHeldModelCall(error)) throw error;
 				if (attempt < maxRetries) {
 					await this.#backoff(attempt, undefined, callerSignal);
 					continue;
@@ -317,10 +319,15 @@ export class AnthropicHttpClient {
 	): Promise<Response> {
 		const controller = new AbortController();
 		let timedOut = false;
-		const timer = setTimeout(() => {
-			timedOut = true;
-			controller.abort();
-		}, timeoutMs);
+		const disarm = armRequestTimer(
+			controller.signal,
+			timeoutMs,
+			() => {
+				timedOut = true;
+				controller.abort();
+			},
+			wait => reportRequestHeld(callerSignal, wait),
+		);
 		const onAbort = () => controller.abort();
 		callerSignal?.addEventListener("abort", onAbort, { once: true });
 		try {
@@ -335,7 +342,7 @@ export class AnthropicHttpClient {
 			if (timedOut && !callerSignal?.aborted) throw new AIError.AnthropicConnectionTimeoutError();
 			throw error;
 		} finally {
-			clearTimeout(timer);
+			disarm();
 			callerSignal?.removeEventListener("abort", onAbort);
 		}
 	}

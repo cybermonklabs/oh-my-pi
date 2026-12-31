@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { Agent, AgentEvent } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { StreamingEditGuard } from "@oh-my-pi/pi-coding-agent/session/stream-guards";
-import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 
 const failure: AgentEvent = {
 	type: "tool_stream_update",
@@ -24,7 +24,7 @@ function createHarness() {
 	};
 	const aborts: unknown[] = [];
 	const appended: Record<string, unknown>[] = [];
-	const persisted: unknown[][] = [];
+	const persisted: CustomMessage[] = [];
 	const notices: { level: string; message: string }[] = [];
 	const tasks: ((signal: AbortSignal) => Promise<void>)[] = [];
 	let continueCount = 0;
@@ -42,11 +42,6 @@ function createHarness() {
 			},
 		} as unknown as Agent,
 		settings: state.settings,
-		sessionManager: {
-			appendCustomMessageEntry(...args: unknown[]) {
-				persisted.push(args);
-			},
-		} as unknown as SessionManager,
 		isDisposed: () => state.disposed,
 		promptGeneration: () => state.promptGeneration,
 		promptSequence: () => state.promptSequence,
@@ -55,6 +50,9 @@ function createHarness() {
 		},
 		schedulePostPromptTask(task) {
 			tasks.push(task);
+		},
+		persistAppendedMessage(message) {
+			persisted.push(message);
 		},
 	});
 	return { guard, state, aborts, appended, persisted, notices, tasks, continueCount: () => continueCount };
@@ -82,10 +80,7 @@ describe("streaming edit recovery", () => {
 		expect(content).toContain("Failed to find expected lines");
 		expect(content).toContain("Read the target file again");
 
-		const persisted = harness.persisted[0];
-		if (!persisted) throw new Error("expected a persisted recovery entry");
-		expect(persisted[0]).toBe("streaming-edit-recovery");
-		expect(persisted[2]).toBe(false);
+		expect(harness.persisted).toEqual(harness.appended as unknown as CustomMessage[]);
 
 		expect(harness.continueCount()).toBe(1);
 		const info = harness.notices.find(notice => notice.level === "info");

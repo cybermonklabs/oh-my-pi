@@ -12,7 +12,13 @@ import { registerProvider } from "../capability";
 import { readFile } from "../capability/fs";
 import { type MCPServer, mcpCapability } from "../capability/mcp";
 import type { LoadContext, LoadResult, SourceMeta } from "../capability/types";
-import { createSourceMeta, expandEnvVarsDeep, parseMcpPlatforms, parseRequestIdFormat } from "./helpers";
+import {
+	createSourceMeta,
+	expandEnvVarsDeep,
+	parseMcpBooleanField,
+	parseMcpPlatforms,
+	parseRequestIdFormat,
+} from "./helpers";
 
 const PROVIDER_ID = "mcp-json";
 const DISPLAY_NAME = "MCP Config";
@@ -24,7 +30,8 @@ interface MCPConfigFile {
 	mcpServers?: Record<
 		string,
 		{
-			enabled?: boolean;
+			enabled?: boolean | string;
+			lazy?: boolean | string;
 			timeout?: number;
 			requestIdFormat?: "string" | "number";
 			instructions?: boolean;
@@ -62,15 +69,16 @@ function transformMCPConfig(config: MCPConfigFile, source: SourceMeta): MCPServe
 	const servers: MCPServer[] = [];
 
 	if (config.mcpServers) {
-		for (const [name, serverConfig] of Object.entries(config.mcpServers)) {
+		// Expanded before the fields are read, so `"lazy": "${MCP_LAZY}"` is checked by its value.
+		for (const [name, serverConfig] of Object.entries(expandEnvVarsDeep(config.mcpServers))) {
 			// Runtime type validation for user-controlled JSON values
-			let enabled: boolean | undefined;
-			if (serverConfig.enabled !== undefined) {
-				if (typeof serverConfig.enabled === "boolean") {
-					enabled = serverConfig.enabled;
-				} else {
-					logger.warn("MCP server has invalid 'enabled' value, ignoring", { name, value: serverConfig.enabled });
-				}
+			const enabled = parseMcpBooleanField(serverConfig.enabled);
+			if (enabled === undefined && serverConfig.enabled !== undefined) {
+				logger.warn("MCP server has invalid 'enabled' value, ignoring", { name, value: serverConfig.enabled });
+			}
+			const lazy = parseMcpBooleanField(serverConfig.lazy);
+			if (lazy === undefined && serverConfig.lazy !== undefined) {
+				logger.warn("MCP server has invalid 'lazy' value, ignoring", { name, value: serverConfig.lazy });
 			}
 
 			let timeout: number | undefined;
@@ -107,9 +115,10 @@ function transformMCPConfig(config: MCPConfigFile, source: SourceMeta): MCPServe
 				logger.warn("MCP server has invalid 'platforms' value, ignoring", { name, value: serverConfig.platforms });
 			}
 
-			const server: MCPServer = {
+			servers.push({
 				name,
 				enabled,
+				lazy,
 				timeout,
 				requestIdFormat,
 				instructions,
@@ -124,18 +133,7 @@ function transformMCPConfig(config: MCPConfigFile, source: SourceMeta): MCPServe
 				oauth: serverConfig.oauth,
 				transport: serverConfig.type,
 				_source: source,
-			};
-
-			// Expand environment variables
-			if (server.command) server.command = expandEnvVarsDeep(server.command);
-			if (server.args) server.args = expandEnvVarsDeep(server.args);
-			if (server.env) server.env = expandEnvVarsDeep(server.env);
-			if (server.cwd) server.cwd = expandEnvVarsDeep(server.cwd);
-			if (server.url) server.url = expandEnvVarsDeep(server.url);
-			if (server.headers) server.headers = expandEnvVarsDeep(server.headers);
-			if (server.auth) server.auth = expandEnvVarsDeep(server.auth);
-			if (server.oauth) server.oauth = expandEnvVarsDeep(server.oauth);
-			servers.push(server);
+			});
 		}
 	}
 

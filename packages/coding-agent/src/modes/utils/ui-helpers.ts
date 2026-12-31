@@ -14,11 +14,19 @@ import { InternalUrlRouter } from "../../internal-urls";
 import type { AgentSession } from "../../session/agent-session";
 import { type AgentViewSession, localObfuscator } from "../../session/agent-session-handle";
 import type { QueueSnapshot } from "../../session/agent-session-types";
-import { toolExecutionStartTimes } from "../../session/exit-diagnostics";
-import type { SessionContext, StrippedToolCallsMarker } from "../../session/session-context";
+import {
+	ToolFactsIndex,
+	toolExecutionStartTimes,
+	toolFactsIndex,
+	toolStartTimesOnBranch,
+} from "../../session/exit-diagnostics";
+import type {
+	SessionContext,
+	StrippedToolCallsMarker,
+	TranscriptSessionContextOptions,
+} from "../../session/session-context";
 import type { SessionEntry } from "../../session/session-entries";
 import { listSessionRecaps } from "../../session/session-index";
-import { extractSessionInit } from "../../session/session-manager";
 import { detectCacheInvalidation } from "../../session/transcript/cache-invalidation-marker";
 import {
 	assistantMessageLinkTargets,
@@ -30,8 +38,10 @@ import { groupedReadUsageCallIds, readArgsCollapseIntoGroup } from "../../sessio
 import { TranscriptReplayPrefix } from "../../session/transcript/replay-prefix";
 import { ServedModelTracker } from "../../session/transcript/served-model-marker";
 import {
+	asyncJobIds,
 	followsViewportOnly,
 	isSettledJobFrame,
+	type JobResultData,
 	jobResultOf,
 	jobResults,
 	parksAsBackground,
@@ -68,6 +78,7 @@ import {
 	cfgComposerRecallClearedDrafts,
 	cfgDisplayCacheMissMarker,
 	cfgDisplayCollapseCompacted,
+	cfgDisplayHistoryReplayMessages,
 	cfgDisplayStepSummaries,
 	cfgTerminalShowImages,
 	usageItems,
@@ -141,6 +152,31 @@ const TRANSCRIPT_RENDER_CHUNK_MS = 8;
  * durable in the session file and reach the display on the next rebuild.
  */
 const TRANSCRIPT_REPLAY_MAX_ATTEMPTS = 5;
+
+/**
+ * The display transcript the live chat draws of `session`, as the display settings choose it: the
+ * collapsed transcript, or the full one with at most `display.historyReplayMessages` stored messages
+ * before the collapsed one's start, reaching back further only for a `task` call whose background job
+ * still runs. Every replay, rebuild and prefix check of the live chat builds it the same way, so their
+ * prefixes line up.
+ */
+export function liveTranscriptOptions(
+	session: AgentViewSession,
+): Pick<
+	TranscriptSessionContextOptions,
+	"collapseCompactedHistory" | "includeLiveTranscript" | "transcriptHistoryMessages" | "transcriptRunningJobs"
+> {
+	const collapseCompactedHistory = cfgDisplayCollapseCompacted.get(settings);
+	const transcriptHistoryMessages = cfgDisplayHistoryReplayMessages.get(settings);
+	if (collapseCompactedHistory || !(transcriptHistoryMessages > 0)) {
+		return { collapseCompactedHistory, transcriptHistoryMessages, includeLiveTranscript: true };
+	}
+	const transcriptRunningJobs = {
+		jobIds: new Set((session.getAsyncJobSnapshot?.()?.running ?? []).map(job => job.id)),
+		callIds: new Set((session.activeToolExecutionUpdates?.() ?? []).map(update => update.toolCallId)),
+	};
+	return { collapseCompactedHistory, transcriptHistoryMessages, transcriptRunningJobs, includeLiveTranscript: true };
+}
 
 /** The assistant replies of `context` (their prose links resolve before a replay). */
 function assistantMessages(context: SessionContext, from = 0): AssistantMessage[] {
@@ -220,6 +256,18 @@ export async function materializeImageChipLinks(
 			return (await materializeImageReferenceLinks([image], putBlob))?.[0];
 		}),
 	);
+}
+
+/** The ids of the tool calls and tool results among `messages`. */
+function toolCallIdsOf(messages: readonly AgentMessage[]): Set<string> {
+	const ids = new Set<string>();
+	for (const message of messages) {
+		if (message.role === "toolResult") ids.add(message.toolCallId);
+		else if (message.role === "assistant") {
+			for (const block of message.content) if (block.type === "toolCall") ids.add(block.id);
+		}
+	}
+	return ids;
 }
 
 const kActiveModelNotice = Symbol("omp.activeModelNotice");
@@ -582,10 +630,11 @@ export class UiHelpers {
 		}
 
 		const linkTargets = getAssistantMessageLinkTargets(ctx);
-		// When each replayed call began running: with its result's time it dates the card's run, as live.
-		const entries = resume?.addedEntries ?? ctx.viewSession.sessionManager.getEntries();
+		const { sessionManager } = viewSession;
+		const entries = resume?.addedEntries ?? sessionManager.getEntriesView?.() ?? sessionManager.getEntries();
 		// A subagent's view opens with its spawn's shared context; a replica shows history only.
-		const sharedContext = replica || resume ? undefined : extractSessionInit(entries)?.context;
+		const sharedContext =
+			replica || resume ? undefined : entries.findLast(entry => entry.type === "session_init")?.context;
 		if (sharedContext) {
 			presentKeyedRow(ctx, `shared:${sharedContext}`, () =>
 				jsx(SharedContextBlock, {
@@ -595,9 +644,25 @@ export class UiHelpers {
 				}),
 			);
 		}
-		const toolStarts = toolExecutionStartTimes(entries);
-		// The last frames of jobs that settled after their calls returned: the calls' results predate them.
-		const settledJobs = jobResults(entries);
+		// When each replayed call began running (with its result's time it dates the card's run, as live), and the last
+		// frames of jobs that settled after their calls returned (the calls' results predate them). A whole replay asks
+		// the facts the session keeps by call id for the calls it draws: a start from the branch, whose calls these are,
+		// and a frame from every entry, since a job can settle while another branch is shown.
+		let toolStarts: ReadonlyMap<string, number>;
+		let settledJobs: ReadonlyMap<string, JobResultData>;
+		if (resume) {
+			toolStarts = toolExecutionStartTimes(entries);
+			settledJobs = jobResults(entries);
+		} else {
+			const toolFacts = sessionManager.entryIndex?.(toolFactsIndex) ?? ToolFactsIndex.of(entries);
+			const callIds = toolCallIdsOf(sessionContext.messages);
+			toolStarts = toolStartTimesOnBranch(
+				sessionManager.getBranchView?.() ?? sessionManager.getBranch(),
+				0,
+				[...callIds].filter(id => toolFacts.started(id)),
+			);
+			settledJobs = toolFacts.snapshot(callIds);
+		}
 		let readGroup: PendingTool | null = null;
 		const sealReadGroup = (): void => {
 			readGroup?.seal();
@@ -631,9 +696,9 @@ export class UiHelpers {
 		// a run gets the turn's totals, and with them the native footer under its
 		// answer (`⧉ · 12.4s · 19K tok this turn`) whose Copy copies the answer.
 		const turnUsage = resume?.turnUsage ?? new TurnUsageTally();
-		// A clipped replay can open partway through a run: until a run starts in view, the tally would
-		// cover only the replayed part, so that run gets no totals.
-		let runStartUnseen = sessionContext.clipped === true;
+		// A clipped replay can open partway through a run: the tally then covers only the replayed part,
+		// so that run gets no totals. The tally keeps the mark across a catch-up and into the live run.
+		if (!resume && sessionContext.clipped === true) turnUsage.markStartUnseen();
 		const flushPendingUsage = () => {
 			if (!pendingUsage) return;
 			const request = pendingUsage;
@@ -880,10 +945,7 @@ export class UiHelpers {
 				}
 				const turnSummary = turnUsage.add(message);
 				if (lastSegment) assistant.turnUsage.set(undefined);
-				(lastSegment ?? assistant).turnUsage.set(runStartUnseen ? undefined : turnSummary);
-				// The tally starts over after a run's last reply, so the next run counts whole even when nothing
-				// marks its start (an agent-attributed custom message resets nothing below).
-				if (message.stopReason !== "toolUse") runStartUnseen = false;
+				(lastSegment ?? assistant).turnUsage.set(turnSummary);
 				const request = assistantUsageIsBilled(message.usage)
 					? requestUsage(message, turnUsage.startedAt, items)
 					: undefined;
@@ -940,23 +1002,7 @@ export class UiHelpers {
 				const recorded = settledJobs.get(message.toolCallId)?.result;
 				const pending = ctx.pendingTools.get(message.toolCallId);
 				if (pending) {
-					const asyncDetails = message.details as
-						| { async?: { jobId?: unknown; jobIds?: unknown }; progress?: unknown }
-						| undefined;
-					const jobIds = new Set<string>();
-					if (typeof asyncDetails?.async?.jobId === "string") jobIds.add(asyncDetails.async.jobId);
-					if (Array.isArray(asyncDetails?.async?.jobIds)) {
-						for (const id of asyncDetails.async.jobIds) {
-							if (typeof id === "string") jobIds.add(id);
-						}
-					}
-					if (Array.isArray(asyncDetails?.progress)) {
-						for (const entry of asyncDetails.progress) {
-							if (entry && typeof entry === "object" && "jobId" in entry && typeof entry.jobId === "string") {
-								jobIds.add(entry.jobId);
-							}
-						}
-					}
+					const jobIds = new Set(asyncJobIds(message.details));
 					// The job's latest frame in this process, else the last one the session recorded (a resume).
 					const frame = activeFrames.get(message.toolCallId) ?? recorded;
 					// A viewport-only card that froze in scrollback is redrawn from the job's latest frame too:
@@ -1014,9 +1060,12 @@ export class UiHelpers {
 				}
 				// A turn's prompt (see TurnUsageTally.observe) starts its clock, as live; a run starting in view
 				// is counted whole.
-				if (turnUsage.observe(message)) runStartUnseen = false;
+				turnUsage.observe(message);
 				if (!waitingPoll || !joinNotify(waitingPoll, message, transcript)) {
-					if ((message.role === "custom" && message.display) || message.role === "hookMessage") closeWaitingPoll();
+					if ((message.role === "custom" && message.display) || message.role === "hookMessage") {
+						closeWaitingPoll();
+						ctx.eventController?.noteReplayedMessage(message);
+					}
 					if (irc && (message.role === "custom" || message.role === "hookMessage"))
 						irc.render(message, () => this.addMessageToChat(message, undefined, ctx));
 					else this.addMessageToChat(message, undefined, ctx);
@@ -1053,7 +1102,6 @@ export class UiHelpers {
 		// The idle recap is journaled only in history.db, never in the session file, so a replay
 		// (resume, /restart, rebuild) would drop it. Re-show the newest one while the conversation
 		// has not moved since it was recorded and the view still stands at that point.
-		const sessionManager = ctx.viewSession.sessionManager;
 		// A replica shows history only.
 		const tip = replica || resume || ctx.viewSession.isStreaming ? undefined : sessionManager.getConversationTip();
 		if (tip) {
@@ -1112,6 +1160,19 @@ export class UiHelpers {
 		const context = this.#transcriptContext();
 		// The cut message still present means the session was not actually rewound past it.
 		if (context.messages.includes(message)) return false;
+		// A bounded window (`display.historyReplayMessages`) starts earlier after a rewind across the
+		// latest compaction, which anchors it at an older kept region, and only a replay draws the
+		// history that adds. The chat keeps its start only while the new window opens on a person's
+		// prompt that is still on screen: a window that opens on a card, a summary or another custom
+		// message is built afresh each time, and its start may lie far before the chat's first prompt.
+		if (!cfgDisplayCollapseCompacted.get(settings) && cfgDisplayHistoryReplayMessages.get(settings) > 0) {
+			const first = context.messages[0];
+			if (first !== undefined) {
+				const prompt = first.role === "user" || first.role === "bashExecution" || first.role === "pythonExecution";
+				const block = prompt ? this.ctx.transcriptBlocks.get(first) : undefined;
+				if (!block || !this.ctx.shell.transcript.blocks().includes(block)) return false;
+			}
+		}
 		return this.#truncateAt(message, context);
 	}
 
@@ -1161,10 +1222,7 @@ export class UiHelpers {
 	}
 
 	#transcriptContext(): SessionContext {
-		return this.ctx.viewSession.buildTranscriptSessionContext({
-			collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
-			includeLiveTranscript: true,
-		});
+		return this.ctx.viewSession.buildTranscriptSessionContext(liveTranscriptOptions(this.ctx.viewSession));
 	}
 
 	/** Drop the blocks at/after `message`'s, leaving the transcript `context` draws. */
@@ -1210,8 +1268,7 @@ export class UiHelpers {
 			key,
 			prefix: new TranscriptReplayPrefix(
 				session.buildTranscriptSessionContext({
-					collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
-					includeLiveTranscript: true,
+					...liveTranscriptOptions(session),
 					keepInFlightToolCalls: session.isStreaming,
 				}),
 			),
@@ -1378,8 +1435,7 @@ export class UiHelpers {
 		// Collapsed replay keeps in-flight calls so pending tools remain routable during mid-turn rebuilds.
 		const buildContext = (): SessionContext =>
 			ctx.viewSession.buildTranscriptSessionContext({
-				collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
-				includeLiveTranscript: true,
+				...liveTranscriptOptions(ctx.viewSession),
 				keepInFlightToolCalls: ctx.viewSession.isStreaming,
 			});
 		const parked = options.focus && this.#parked?.session === session ? this.#parked : undefined;

@@ -1,0 +1,11 @@
+import {test, expect} from "bun:test";
+console.warn("sql-x: skipped: OMP_TEST_SQL_URL is not set");
+let n = 0;
+test("streams the rows", async () => {
+	n++;
+	const c = new AbortController();
+	if (n === 1) c.abort();
+	await Promise.resolve();
+	c.signal.throwIfAborted();
+	expect(n).toBe(2);
+}, { retry: 2 });

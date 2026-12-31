@@ -2,7 +2,8 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { stringProperty } from "@oh-my-pi/pi-utils";
 import type { CompletedRewindState } from "../tools/checkpoint";
-import { toolCommandDispatches } from "../tools/tool-commands";
+import { TOOL_COMMAND_TRANSPORT_TOOLS, type ToolCommandDispatch, toolCommandDispatches } from "../tools/tool-commands";
+import { coldCheckpointToolMark } from "./cold-message";
 import { REWIND_REPORT_MESSAGE_TYPE } from "./messages";
 import type { SessionEntry } from "./session-entries";
 
@@ -33,6 +34,16 @@ export interface SemanticToolResult {
 	details?: unknown;
 }
 
+function isCommittedCheckpointCommand(
+	dispatch: ToolCommandDispatch,
+): dispatch is ToolCommandDispatch & { tool: SemanticCheckpointToolName } {
+	return (
+		dispatch.mode === "execute" &&
+		dispatch.exitCode === 0 &&
+		(dispatch.tool === "checkpoint" || dispatch.tool === "rewind")
+	);
+}
+
 /**
  * Normalizes successful checkpoint and rewind results: a direct call's own
  * non-error result, or the last `checkpoint`/`rewind` tool command a `bash` run
@@ -48,13 +59,8 @@ export function semanticToolResult(toolName: string | undefined, result: unknown
 		return { toolName, details: "details" in result ? result.details : undefined };
 	}
 	if (toolName === undefined) return undefined;
-	for (const dispatch of toolCommandDispatches(toolName, result).toReversed()) {
-		if (dispatch.mode !== "execute" || dispatch.exitCode !== 0) continue;
-		if (dispatch.tool === "checkpoint" || dispatch.tool === "rewind") {
-			return { toolName: dispatch.tool, details: dispatch.inner };
-		}
-	}
-	return undefined;
+	const dispatch = toolCommandDispatches(toolName, result).findLast(isCommittedCheckpointCommand);
+	return dispatch ? { toolName: dispatch.tool, details: dispatch.inner } : undefined;
 }
 
 /** Restores completed rewind state from a persisted session entry. */
@@ -71,12 +77,23 @@ export function completedRewindFromEntry(entry: SessionEntry): CompletedRewindSt
 	return report.length > 0 ? { report, startedAt, rewoundAt } : undefined;
 }
 
-/** Whether an entry is a successful checkpoint tool result. */
+/**
+ * Whether an entry is a successful checkpoint tool result. A direct call answers from its `toolName` and `isError` as
+ * they are now; a command transport's result reports its checkpoint in its `details`, which a cold result answers
+ * from its mark, so no record is read.
+ */
 export function isSuccessfulCheckpointEntry(
 	entry: SessionEntry,
 ): entry is SessionEntry & { type: "message"; message: Extract<AgentMessage, { role: "toolResult" }> } {
 	if (entry.type !== "message" || entry.message.role !== "toolResult") return false;
-	return semanticToolResult(entry.message.toolName, entry.message)?.toolName === "checkpoint";
+	const { toolName } = entry.message;
+	if (toolName === "checkpoint" || toolName === "rewind") {
+		return toolName === "checkpoint" && entry.message.isError !== true;
+	}
+	if (toolName === undefined || !Object.hasOwn(TOOL_COMMAND_TRANSPORT_TOOLS, toolName)) return false;
+	const mark = coldCheckpointToolMark(entry);
+	if (mark !== undefined) return mark === "checkpoint";
+	return semanticToolResult(toolName, entry.message)?.toolName === "checkpoint";
 }
 
 /** Returns the checkpoint start timestamp represented by an entry. */

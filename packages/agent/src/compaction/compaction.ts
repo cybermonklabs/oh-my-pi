@@ -35,7 +35,8 @@ import type { OpenAIResponsesOptions } from "@oh-my-pi/pi-ai/providers/openai-re
 import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import { defuseToolMarkup } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
 import { calculateOpenAIUsageAccounting } from "@oh-my-pi/pi-ai/providers/openai-shared";
-import { isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
+import { isAnthropicMessagesModel, isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { normalizeSystemPrompts, stripOpenAIResponsesOutputOnlyStatusesForReplay } from "@oh-my-pi/pi-ai/utils";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import type { StandardEffort } from "@oh-my-pi/pi-catalog/effort";
@@ -88,6 +89,7 @@ import {
 	degradeUnresolvedBlobHistoryItems,
 	getPreservedOpenAiRemoteCompactionData,
 	isOpenAiRemoteCompactionApi,
+	OPENAI_REMOTE_COMPACTION_PRESERVE_KEY,
 	requestOpenAiRemoteCompaction,
 	requestRemoteCompaction,
 	shouldUseOpenAiRemoteCompaction,
@@ -701,6 +703,7 @@ function createSummarizationError(prefix: string, response: AssistantMessage): E
 	const text = `${prefix}: ${response.errorMessage || "Unknown error"}`;
 	const error =
 		response.errorStatus === undefined ? new Error(text) : new AIError.ProviderHttpError(text, response.errorStatus);
+	if (response.heldByModelCallGuard) AIError.markHeldModelCall(error);
 	return response.errorId === undefined ? error : AIError.attach(error, response.errorId);
 }
 
@@ -726,6 +729,12 @@ export interface SummaryOptions {
 	remoteSystemPrompt?: string[];
 	initiatorOverride?: MessageAttribution;
 	metadata?: Record<string, unknown>;
+	/**
+	 * Awaited before each remote compaction request (a compaction endpoint, OpenAI Responses compaction, each V2
+	 * attempt), retries included: a returned promise holds the request until it settles, and a rejection refuses
+	 * it. Requests sent through `completeImpl` are held by that transport instead.
+	 */
+	beforeDispatch?: () => void | Promise<void>;
 	convertToLlm?: ConvertToLlm;
 	/**
 	 * The provider context a live turn sends for `summarized` + `retained`, cut to
@@ -845,6 +854,13 @@ export interface SummaryOptions {
 	 * the caller owns retries for the whole compaction attempt.
 	 */
 	oneshotRetry?: OneshotRetryOptions | false;
+	/**
+	 * Whether the provider may send a summarization request again after a rate
+	 * limit (HTTP 429) refused it; see `StreamOptions.retryRateLimits`. A caller
+	 * that answers a refusal by compacting on another model sets `false`, so the
+	 * refusal reaches its candidate walk after one request.
+	 */
+	retryRateLimits?: boolean;
 }
 
 /**
@@ -887,11 +903,15 @@ function remoteCompactionUsageMessage(
  * Resolve the oneshot retry policy for a summarization call. Enabled by default
  * so a lone transient blip cannot abort compaction; `false` opts out for callers
  * that already retry the whole attempt (see `SummaryOptions.oneshotRetry`).
+ * `retryRateLimits` reaches it too, so a caller that can compact on another
+ * model does not wait out a rate limit here either.
  */
 function summaryOneshotRetry(options: SummaryOptions | undefined): OneshotRetryOptions | undefined {
 	const configured = options?.oneshotRetry;
 	if (configured === false) return undefined;
-	return configured ?? {};
+	return options?.retryRateLimits === undefined
+		? (configured ?? {})
+		: { ...configured, retryRateLimits: options.retryRateLimits };
 }
 
 function localCodexCompaction(options: SummaryOptions | undefined) {
@@ -1082,7 +1102,13 @@ async function requestRemoteSummary(
 				endpoint,
 				{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, prompt: promptText, maxTokens },
 				signal,
-				{ fetch: options.fetch, model, apiKey: key, onPayload: options.onPayload },
+				{
+					fetch: options.fetch,
+					model,
+					apiKey: key,
+					onPayload: options.onPayload,
+					beforeDispatch: options.beforeDispatch,
+				},
 			),
 		{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
 	);
@@ -1120,6 +1146,7 @@ function completeSummaryPrompt(
 			cursorRole: "fork",
 			...(options?.isolateCompactionTransport ? { preferWebsockets: false } : {}),
 			codexCompaction: localCodexCompaction(options),
+			retryRateLimits: options?.retryRateLimits,
 		},
 		{
 			telemetry: options?.telemetry,
@@ -1228,7 +1255,7 @@ export interface HandoffFromContextOptions {
 	 * session's payload/response hooks. Sending the same routing + payload shape
 	 * the main loop uses is what lets the handoff oneshot READ the provider
 	 * prompt cache the live turn populated instead of cold-missing the whole
-	 * prefix. `maxTokens` and `toolChoice` are set internally; `reasoning` too,
+	 * prefix. `maxTokens`, `toolChoice` and `toolFreeTurn` are set internally; `reasoning` too,
 	 * unless {@link conversationShaped}.
 	 */
 	streamOptions: SimpleStreamOptions;
@@ -1265,8 +1292,10 @@ export interface HandoffFromContextOptions {
  * `streamOptions` that mirror the live turn's cache routing. That keeps the
  * cache-preserving context construction in the host (which owns the transform
  * pipeline) while this function centralizes the handoff request contract:
- * cache-first `toolChoice: "none"`, clamped reasoning effort, one retry for
- * auto-only `tool_choice` providers, oneshot telemetry, text-only extraction,
+ * cache-first `toolChoice: "none"` (with `toolFreeTurn` on Anthropic Messages), clamped reasoning
+ * effort, one retry for auto-only `tool_choice` providers, one retry with a hard `none` for an
+ * Anthropic Messages reply that ends on a tool call (not on the live session, and not after the
+ * auto-only retry), oneshot telemetry, text-only extraction (which drops the reply's tool calls),
  * and provider-error mapping.
  */
 export async function generateHandoffFromContext(
@@ -1281,6 +1310,12 @@ export async function generateHandoffFromContext(
 				`leave no room for output in its ${model.contextWindow}-token window`,
 		);
 	}
+	// Anthropic Messages keys its cached messages on `tool_choice`, and a live turn sends none, so a `none` there
+	// would write the whole conversation to the cache again: the request goes out as `none` with `toolFreeTurn`, and
+	// the adapter sends no `tool_choice` (the live tools stay only for the cache) unless the request as sent, after
+	// the payload hook, declares a tool the provider runs itself, which only `none` keeps from running. Elsewhere
+	// `none` keeps the model from calling them.
+	const toolFreeTurn = isAnthropicMessagesModel(model);
 	const requestOptions: SimpleStreamOptions = {
 		...options.streamOptions,
 		// Bound the document like a summary: without an explicit cap a local
@@ -1290,6 +1325,7 @@ export async function generateHandoffFromContext(
 		maxTokens: MAX_SUMMARY_TOKENS,
 		...(!options.conversationShaped && { reasoning: resolveCompactionEffort(model, options.thinkingLevel) }),
 		toolChoice: "none",
+		toolFreeTurn,
 	};
 	let response = await instrumentedCompleteSimple(model, context, requestOptions, {
 		telemetry: options.telemetry,
@@ -1297,13 +1333,40 @@ export async function generateHandoffFromContext(
 		completeImpl: options.completeImpl,
 		retry: options.liveSession ? undefined : {},
 	});
-	if (response.stopReason === "error" && !options.liveSession && shouldRetryHandoffWithAutoToolChoice(response)) {
+	// An endpoint that accepts only `auto` refuses `none` with a 400: ask again with `auto` and take that reply's
+	// text, dropping any tool call it makes, since a further `none` request would be refused the same way.
+	const refusedNone =
+		response.stopReason === "error" && !options.liveSession && shouldRetryHandoffWithAutoToolChoice(response);
+	if (refusedNone) {
 		response = await instrumentedCompleteSimple(
 			model,
 			context,
 			{ ...requestOptions, toolChoice: "auto" },
 			{ telemetry: options.telemetry, oneshotKind: "handoff", completeImpl: options.completeImpl, retry: {} },
 		);
+	}
+	// On an Anthropic Messages fork, when no auto-only retry ran: a reply that ends on a tool call holds no finished
+	// document, whether it stopped for the call or ended its turn there. Ask once more with a hard `none` and the same
+	// tools, rather than rewriting the cached prefix up front. If an auto-only endpoint refuses this hard `none`, keep
+	// the text of the earlier reply. The live session's request is sent once (`liveSession`).
+	if (
+		toolFreeTurn &&
+		!options.liveSession &&
+		!refusedNone &&
+		(response.stopReason === "toolUse" || response.stopReason === "stop") &&
+		response.content.at(-1)?.type === "toolCall"
+	) {
+		const toolCallReply = response;
+		const hardNoneReply = await instrumentedCompleteSimple(
+			model,
+			context,
+			{ ...requestOptions, toolFreeTurn: false },
+			{ telemetry: options.telemetry, oneshotKind: "handoff", completeImpl: options.completeImpl, retry: {} },
+		);
+		response =
+			hardNoneReply.stopReason === "error" && shouldRetryHandoffWithAutoToolChoice(hardNoneReply)
+				? toolCallReply
+				: hardNoneReply;
 	}
 
 	if (response.stopReason === "error") {
@@ -1421,12 +1484,15 @@ async function generateShortSummary(
 					cursorRole: "fork",
 					...(options?.isolateCompactionTransport ? { preferWebsockets: false } : {}),
 					codexCompaction: localCodexCompaction(options),
+					// This optional request never reaches the caller's candidate walk.
 				},
 				{
 					telemetry: options?.telemetry,
 					oneshotKind: "compaction_short_summary",
 					completeImpl: options?.completeImpl,
-					retry: summaryOneshotRetry(options),
+					// Unlike the summary above, a failure here is swallowed and never
+					// reaches the candidate walk, so this request keeps provider retries.
+					retry: options?.oneshotRetry === false ? undefined : (options?.oneshotRetry ?? {}),
 				},
 			);
 			switch (response.stopReason) {
@@ -1516,14 +1582,37 @@ export interface CompactionPreparation {
 /**
  * Whether the active model's normal encoder can consume stored native history.
  * Creating future compactions is a separate policy: disabling it does not disable
- * Responses-family replay. Local summaries have no provider restriction.
+ * Responses-family replay. Local summaries have no provider restriction. A history
+ * {@link retireRemoteCompaction} retired for the model is not read either.
  */
 export function canReplayRemoteCompaction(
 	preserveData: Record<string, unknown> | undefined,
 	activeModel: Model,
 ): boolean {
 	const remote = getCompactionV2PreserveData(preserveData) ?? getPreservedOpenAiRemoteCompactionData(preserveData);
-	return !remote || (remote.provider === activeModel.provider && isOpenAiRemoteCompactionApi(activeModel.api));
+	return (
+		!remote ||
+		(remote.provider === activeModel.provider &&
+			isOpenAiRemoteCompactionApi(activeModel.api) &&
+			!retiredReaders(preserveData).includes(activeModel.id))
+	);
+}
+
+/** Ids of the provider's models that read a stored native history no more. */
+function retiredReaders(preserveData: Record<string, unknown> | undefined): unknown[] {
+	const remote = preserveData?.[OPENAI_REMOTE_COMPACTION_PRESERVE_KEY];
+	return isRecord(remote) && Array.isArray(remote.retiredFor) ? remote.retiredFor : [];
+}
+
+/**
+ * `preserveData` with its native history retired for `model`, whose system prompt was replaced since: the opaque item
+ * holds what the model reasoned under the old one. The model then reads the history behind the compaction, as a model
+ * of another provider does. The mark is on the native history, so a later compaction does not inherit it.
+ */
+export function retireRemoteCompaction(preserveData: Record<string, unknown>, model: Model): Record<string, unknown> {
+	const remote = preserveData[OPENAI_REMOTE_COMPACTION_PRESERVE_KEY];
+	const retiredFor = [...retiredReaders(preserveData), model.id];
+	return { ...preserveData, [OPENAI_REMOTE_COMPACTION_PRESERVE_KEY]: { ...(remote as object), retiredFor } };
 }
 
 /**
@@ -1555,11 +1644,9 @@ export function remotePreserveReusable(
 	settings: CompactionSettings,
 ): boolean {
 	const remote = getCompactionV2PreserveData(preserveData) ?? getPreservedOpenAiRemoteCompactionData(preserveData);
-	if (!remote) return true;
 	return (
-		remote.provider === activeModel.provider &&
-		isOpenAiRemoteCompactionApi(activeModel.api) &&
-		shouldUseProviderNativeCompaction(activeModel, settings)
+		!remote ||
+		(canReplayRemoteCompaction(preserveData, activeModel) && shouldUseProviderNativeCompaction(activeModel, settings))
 	);
 }
 
@@ -1590,6 +1677,30 @@ export function findReadableCompactionIndex(
 }
 
 /**
+ * Index on `path` of the first entry kept by the compaction at `compactionIndex`, which names that entry
+ * (`firstKeptEntryId`: `kept: "from"`) or the last one its snapshot covers (`providerReplayThroughEntryId`:
+ * `kept: "after"`); `undefined` where `id` names no entry before the compaction. `positions` answers where an id lies
+ * on `path` without a walk.
+ */
+export function compactionKeptIndex(
+	path: readonly Pick<SessionEntry, "id" | "parentId">[],
+	compactionIndex: number,
+	kept: "from" | "after",
+	id: string | undefined,
+	positions?: { get(id: string): number | undefined },
+): number | undefined {
+	if (!id) return undefined;
+	const index = positions ? (positions.get(id) ?? -1) : path.findIndex(entry => entry.id === id);
+	if (index >= compactionIndex) return undefined;
+	if (index >= 0) return kept === "from" ? index : index + 1;
+	// A load skips a damaged line, which cuts the branch: its first entry then has a parent that is not loaded. The
+	// compaction descends from the entry it names, so an entry missing here lies at or before the cut, and all that is
+	// left before the compaction comes after it. Should the id be wrong instead, turns that the summary already covers
+	// are sent once more; the other choice drops turns that nothing covers, without a sign.
+	return path[0]?.parentId ? 0 : undefined;
+}
+
+/**
  * Pass the caller's warm `tokenizer` (the Agent's for the active model) so the
  * full-branch estimate walk hits its memo; the cold default is for one-shot
  * callers that have no live agent. A cold walk over a long branch blocks the
@@ -1601,9 +1712,11 @@ export function prepareCompaction(
 	settings: CompactionSettings,
 	activeModel?: Model,
 	tokenizer: Tokenizer = new Tokenizer(activeModel),
+	/** An entry the compaction keeps verbatim, with all after it, whatever the budget (input no model has had yet). */
+	keepFromEntryId?: string,
 ): CompactionPreparation | undefined {
 	return withLoopPhase("compaction.prepare", () =>
-		prepareCompactionUnlabeled(pathEntries, settings, activeModel, tokenizer),
+		prepareCompactionUnlabeled(pathEntries, settings, activeModel, tokenizer, keepFromEntryId),
 	);
 }
 
@@ -1612,6 +1725,7 @@ function prepareCompactionUnlabeled(
 	settings: CompactionSettings,
 	activeModel: Model | undefined,
 	tokenizer: Tokenizer,
+	keepFromEntryId: string | undefined,
 ): CompactionPreparation | undefined {
 	const lastEntry = pathEntries[pathEntries.length - 1];
 	// A speculative native record may leave uncovered messages before the record.
@@ -1648,33 +1762,23 @@ function prepareCompactionUnlabeled(
 		(getCompactionV2PreserveData(previousCompaction.preserveData) ||
 			getPreservedOpenAiRemoteCompactionData(previousCompaction.preserveData))
 	) {
-		if (previousCompaction.providerReplayThroughEntryId) {
-			const replayThroughIndex = pathEntries.findIndex(
-				entry => entry.id === previousCompaction.providerReplayThroughEntryId,
-			);
-			if (replayThroughIndex >= 0 && replayThroughIndex < prevCompactionIndex) {
-				// Native replay covers the snapshot, not messages appended while the
-				// request was running. Include that interval in the next preparation.
-				boundaryStart = Math.max(replayThroughIndex, resetBoundaryIndex) + 1;
-			}
+		const { providerReplayThroughEntryId } = previousCompaction;
+		const keptIndex = compactionKeptIndex(pathEntries, prevCompactionIndex, "after", providerReplayThroughEntryId);
+		if (keptIndex !== undefined) {
+			// Native replay covers the snapshot, not messages appended while the
+			// request was running. Include that interval in the next preparation.
+			boundaryStart = Math.max(keptIndex, resetBoundaryIndex + 1);
 		}
 	} else if (previousCompaction) {
 		// Local and Anthropic summaries exclude the retained tail, whose
-		// original entries precede the compaction record.
-		for (let i = 0; i < prevCompactionIndex; i++) {
-			if (pathEntries[i].id === previousCompaction.firstKeptEntryId) {
-				boundaryStart = i;
-				break;
-			}
-		}
-		if (previousCompaction.firstKeptEntryId === "" && previousCompaction.providerReplayThroughEntryId) {
-			// An empty snapshot tail can still have turns appended during
-			// background compaction; those start after the summarized snapshot.
-			const snapshotIdx = pathEntries.findIndex(
-				entry => entry.id === previousCompaction.providerReplayThroughEntryId,
-			);
-			if (snapshotIdx >= 0 && snapshotIdx < prevCompactionIndex) boundaryStart = snapshotIdx + 1;
-		}
+		// original entries precede the compaction record. An empty snapshot tail
+		// can still have turns appended during background compaction; those start
+		// after the summarized snapshot.
+		const { firstKeptEntryId, providerReplayThroughEntryId } = previousCompaction;
+		boundaryStart =
+			(firstKeptEntryId === ""
+				? compactionKeptIndex(pathEntries, prevCompactionIndex, "after", providerReplayThroughEntryId)
+				: compactionKeptIndex(pathEntries, prevCompactionIndex, "from", firstKeptEntryId)) ?? boundaryStart;
 	}
 
 	// Keep original IDs beside the converted messages so estimation, cutting,
@@ -1719,7 +1823,21 @@ function prepareCompactionUnlabeled(
 		}
 	}
 
-	const cutPoint = findCutPoint(compactionEntries, tokenizer, 0, compactionEntries.length, keepRecentTokens);
+	let cutPoint = findCutPoint(compactionEntries, tokenizer, 0, compactionEntries.length, keepRecentTokens);
+	const keepFrom =
+		keepFromEntryId === undefined ? -1 : compactionEntries.findIndex(entry => entry.id === keepFromEntryId);
+	if (keepFrom !== -1) {
+		// A native Anthropic compaction moves the cut forward to a boundary its wire format allows (a tool result and the
+		// input after it are one side): start the tail where that move stops at the entry at the latest.
+		let first = Math.min(cutPoint.firstKeptEntryIndex, keepFrom);
+		while (first > 0 && findAnthropicCompactionCut(compactionMessages, first) > keepFrom) first--;
+		if (first !== cutPoint.firstKeptEntryIndex) {
+			const turnStartIndex = isTurnStartEntry(compactionEntries[first])
+				? -1
+				: findTurnStartIndex(compactionEntries, first, 0);
+			cutPoint = { firstKeptEntryIndex: first, turnStartIndex, isSplitTurn: turnStartIndex !== -1 };
+		}
+	}
 
 	// Get ID of first kept entry
 	const firstKeptEntry = compactionEntries[cutPoint.firstKeptEntryIndex];
@@ -1919,12 +2037,13 @@ function formatRemoteCompactionSummary(inputTokens: number): string {
  */
 export async function compact(
 	preparation: CompactionPreparation,
-	model: Model,
+	requestedModel: Model,
 	apiKey: ApiKey,
 	customInstructions?: string,
 	signal?: AbortSignal,
 	options?: SummaryOptions,
 ): Promise<CompactionResult> {
+	const model = withOpenAIVendorBaseUrl(requestedModel);
 	const {
 		firstKeptEntryId,
 		messagesToSummarize,
@@ -2087,6 +2206,7 @@ export async function compact(
 			if (
 				signal?.aborted ||
 				!canCompactBeforeTail ||
+				AIError.isCyberPolicyRefusal(err) ||
 				!AIError.is(AIError.classify(err), AIError.Flag.ContextOverflow)
 			) {
 				throw err;
@@ -2149,6 +2269,8 @@ export async function compact(
 						)
 					: undefined;
 			const requestTools = live ? live.tools : summaryOptions.tools;
+			// The live turn's prompt replacement time, so the request replays no reasoning bound to a replaced prompt.
+			const systemPromptReplacedAt = live?.systemPromptReplacedAt;
 			// Defused as a normal turn sends it, so the request shares that turn's cached prefix.
 			const { systemPrompt, messages } = defuseToolMarkup(model, {
 				systemPrompt: live?.systemPrompt ?? remoteSystemPrompt,
@@ -2190,6 +2312,7 @@ export async function compact(
 						tools: requestTools,
 						inactiveTools: live?.inactiveTools,
 						supersededTools: live?.supersededTools,
+						systemPromptReplacedAt,
 					},
 					{
 						reasoning: nativeCompactionEffort(model, summaryOptions),
@@ -2253,6 +2376,7 @@ export async function compact(
 					tools: requestTools,
 					inactiveTools: live?.inactiveTools,
 					supersededTools: live?.supersededTools,
+					systemPromptReplacedAt,
 				},
 				turnOptions,
 				summaryOptions.providerSessionState,
@@ -2346,6 +2470,7 @@ export async function compact(
 				key =>
 					requestCompactionV2Streaming(model, key, request, signal, {
 						fetch: summaryOptions.fetch,
+						beforeDispatch: summaryOptions.beforeDispatch,
 						providerSessionState: summaryOptions.providerSessionState,
 						preferWebsockets: summaryOptions.preferWebsockets,
 						codexAccessPrograms: summaryOptions.codexAccessPrograms,
@@ -2377,6 +2502,9 @@ export async function compact(
 			// swallowing it here would downgrade Esc into "fall back to local
 			// summarization" and keep compaction running on an aborted signal.
 			if (signal?.aborted) throw err;
+			// OpenAI judged this history: it goes over no other protocol, to no summary endpoint and to no local summary.
+			// The caller's walk decides where the compaction goes on.
+			if (AIError.isCyberPolicyRefusal(err)) throw new NativeCompactionError(err, true);
 			// The V2 stream retries transient failures itself (`V2_COMPACTION_MAX_RETRIES`).
 			nativeCompactionFailure = selectNativeCompactionFailure(nativeCompactionFailure, {
 				error: err,
@@ -2418,6 +2546,7 @@ export async function compact(
 				key =>
 					requestOpenAiRemoteCompaction(model, key, remoteHistory, instructions, signal, {
 						fetch: summaryOptions.fetch,
+						beforeDispatch: summaryOptions.beforeDispatch,
 						sessionId: summaryOptions.sessionId,
 						promptCacheKey: summaryOptions.remotePromptCacheKey,
 						cacheAffinitySessionId: summaryOptions.cacheAffinitySessionId,
@@ -2440,12 +2569,14 @@ export async function compact(
 				messages: live?.messages ?? convertToLlm(includeTail ? remoteMessages : remotePrefixMessages),
 				tools: live ? live.tools : summaryOptions.tools,
 			});
-			// The live history carries the replacement history in its summary.
+			// The live history carries the replacement history in its summary, and the live turn's prompt
+			// replacement time, so the request replays no reasoning bound to a replaced prompt.
 			const history = buildOpenAiNativeHistory(
 				messages,
 				model,
 				live ? undefined : previousReplacementHistory,
 				supportsOriginalDetail,
+				live?.systemPromptReplacedAt,
 			);
 			return { history, instructions: systemPrompt?.join("\n\n") ?? SUMMARIZATION_SYSTEM_PROMPT };
 		};
@@ -2469,6 +2600,7 @@ export async function compact(
 			// swallowing it here would downgrade Esc into "fall back to local
 			// summarization" and keep compaction running on an aborted signal.
 			if (signal?.aborted) throw err;
+			if (AIError.isCyberPolicyRefusal(err)) throw new NativeCompactionError(err);
 			// V1 `/responses/compact` is a single fetch with no retry of its own.
 			nativeCompactionFailure = selectNativeCompactionFailure(nativeCompactionFailure, {
 				error: err,
@@ -2597,6 +2729,7 @@ export async function compact(
 					providerSessionState: summaryOptions.providerSessionState,
 					forceReasoningOff: summaryOptions.forceReasoningOff,
 					omitDemotedReasoning: summaryOptions.omitDemotedReasoning,
+					retryRateLimits: summaryOptions.retryRateLimits,
 					completeImpl: summaryOptions.completeImpl,
 					telemetry: summaryOptions.telemetry,
 					retry: summaryOneshotRetry(summaryOptions),

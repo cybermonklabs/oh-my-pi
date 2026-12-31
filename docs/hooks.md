@@ -149,7 +149,7 @@ for a busy/rejected reset, and does not change the session id, file, or history.
 
 ### Tool events (pre/post model)
 
-- `tool_call` (pre-execution) → can return `{ block?: boolean; reason?: string; input?: Record<string, unknown>; additionalContext?: string }`. A non-blocking handler that returns `input` replaces the arguments the tool executes with (the raw execution input, not the normalized `event.input` view); ignored when `block` is true. Distinct non-empty `additionalContext` values from all non-blocking handlers carry trusted handler-authored instructions delivered after the tool results and before the next provider request, with developer/system priority where the transport supports it; raw tool output and other untrusted data must stay in the tool result.
+- `tool_call` (pre-execution) → can return `{ block?: boolean; reason?: string; input?: Record<string, unknown>; additionalContext?: string; deadlineMs?: number }`. A non-blocking handler that returns `input` replaces the arguments the tool executes with (the raw execution input, not the normalized `event.input` view); ignored when `block` is true. Distinct non-empty `additionalContext` values from all non-blocking handlers carry trusted handler-authored instructions delivered after the tool results and before the next provider request, with developer/system priority where the transport supports it; raw tool output and other untrusted data must stay in the tool result.
 - `tool_result` (post-execution) → can return `{ content?; details?; isError?; additionalContext?: string }`. Context is delivered outside tool output on both success and failure; check `event.isError` when guidance applies to only one outcome. Overrides merge per field across handlers, so a later return that omits a field (including a context-only return) never erases an earlier handler's value for it.
 
 Returned `input` is not applied to provider-native `computer` calls, whose event
@@ -161,8 +161,10 @@ In the normal extension-runner path, model-issued `tool_call` runs during
 argument preparation, before scheduling, `tool_execution_start`, and approval.
 Replacement input is revalidated and becomes the displayed/persisted/executed
 call. The extension wrapper emits the event for nested or direct dispatches
-the loop did not handle, and approval evaluates the revised input. This differs
-from the standalone `HookToolWrapper` described below.
+the loop did not handle, and approval evaluates the revised input. A
+`deadlineMs` return bounds the call's execution there (see
+[Extensions](./extensions.md#bounding-a-tool-calls-execution-time)). This differs
+from the standalone `HookToolWrapper` described below, which ignores `deadlineMs`.
 
 Eval prelude invocations such as `browser.open(...)`, direct `BrowserTab`
 helpers, `tab.run(...)`, direct `computer` helpers, and

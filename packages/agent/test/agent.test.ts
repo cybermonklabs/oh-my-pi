@@ -13,6 +13,7 @@ import {
 } from "@oh-my-pi/pi-agent-core";
 import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
 import type { AgentMessage, AgentState, StreamFn } from "@oh-my-pi/pi-agent-core/types";
+import { ASIDE_MESSAGE_DISCARD } from "@oh-my-pi/pi-agent-core/types";
 import {
 	type AssistantMessage,
 	type Context,
@@ -391,6 +392,30 @@ describe("Agent", () => {
 		expect(signals).toHaveLength(1);
 	});
 
+	it("continue() tells onNoTurn that a queued-only drain started no turn when a dequeue hook takes the queue back", async () => {
+		const mock = createMockModel({ responses: [{ content: ["answered"] }] });
+		const agent = readyAgent({ streamFn: mock.stream });
+		const events = record(agent);
+		let noTurn = 0;
+		const options = { queuedOnly: true, onNoTurn: () => void noTurn++ };
+		await agent.continue(undefined, options);
+		expect(noTurn).toBe(1);
+		const removeHook = agent.addBeforeQueuedMessageDequeueHook(() => {
+			removeHook();
+			agent.clearAllQueues();
+		});
+		agent.steer(createUserMessage("taken back"));
+		await agent.continue(undefined, options);
+		expect(noTurn).toBe(2);
+		expect(mock.calls).toHaveLength(0);
+		expect(events.some(event => event.type === "agent_start")).toBe(false);
+		// The control: the same drain with its queue in place starts a turn, and onNoTurn hears nothing.
+		agent.steer(createUserMessage("kept"));
+		await agent.continue(undefined, options);
+		expect(noTurn).toBe(2);
+		expect(mock.calls).toHaveLength(1);
+	});
+
 	it.each<{ label: string; agent: () => Agent; act: (agent: Agent) => unknown; hooked: boolean }>([
 		{
 			label: "continue() whose signal is already aborted",
@@ -734,6 +759,33 @@ describe("Agent", () => {
 		if (final.errorId === TRANSIENT) {
 			expect(AIError.retriable(AIError.classifyMessage({ ...final }))).toBe(true);
 		}
+	});
+
+	it("publishes the terminal agent error when an aside thunk throws a revoked proxy", async () => {
+		const { proxy, revoke } = Proxy.revocable({}, {});
+		revoke();
+		const discarded: string[] = [];
+		const receipted = (text: string) =>
+			Object.defineProperty(createUserMessage(text), ASIDE_MESSAGE_DISCARD, {
+				value: () => discarded.push(text),
+			});
+		const batch = [
+			receipted("before"),
+			() => {
+				throw proxy;
+			},
+			receipted("after"),
+		];
+		const { agent } = mockAgent([{ content: ["done"] }]);
+		const events = record(agent);
+		agent.setAsideMessageProvider(boundary => (boundary === "stop" ? batch : []));
+
+		await expect(agent.prompt("hi")).resolves.toBeUndefined();
+
+		expect(discarded).toEqual(["before", "after"]);
+		const final = lastAssistant(agent);
+		expect(final).toMatchObject({ stopReason: "error", errorInternal: true });
+		expect(events.at(-1)).toMatchObject({ type: "agent_end", messages: [final] });
 	});
 
 	it("uses the model selected for the failed request after a mid-run switch to Codex", async () => {

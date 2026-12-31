@@ -1,3 +1,4 @@
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import * as os from "node:os";
 import { logger } from "@oh-my-pi/pi-utils";
 import { daemonClient } from "../daemon/client";
@@ -128,7 +129,7 @@ export class ModelWorkerHost<
 
 	emitProgress(event: Progress, error?: string): void {
 		this.#downloads.observe(event, error);
-		for (const listener of this.#progressListeners) listener(event);
+		notifyObservers(this.#progressListeners, listener => listener(event), "Model worker progress observer failed");
 	}
 
 	/**

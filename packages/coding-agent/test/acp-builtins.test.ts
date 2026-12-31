@@ -123,6 +123,7 @@ function createRuntime() {
 		setModelTemporary: async (_model: unknown, _thinkingLevel?: string) => {},
 		setModelSpeed: (_speed: string) => true,
 		getSessionStats: (): Pick<SessionStats, "aiu"> => ({}),
+		hydratePersistedSubagents: async () => {},
 	};
 	return {
 		output,

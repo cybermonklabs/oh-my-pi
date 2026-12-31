@@ -2187,9 +2187,8 @@ mod tests {
 	}
 
 	fn table(rows: &[&[u8]]) -> State {
-		let mut l = State::default();
-		l.mcols = rows[0].len() as i32;
-		l.mlines = rows.len() as i32;
+		let mut l =
+			State { mcols: rows[0].len() as i32, mlines: rows.len() as i32, ..State::default() };
 		for row in rows {
 			for (i, &c) in row.iter().enumerate() {
 				l.mtab.push(match c {

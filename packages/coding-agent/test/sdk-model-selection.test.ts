@@ -47,7 +47,10 @@ import {
 	installRetryFallbackRole,
 } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
 import { getRestorableSessionModels } from "@oh-my-pi/pi-coding-agent/session/session-context";
-import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import {
+	EPHEMERAL_MODEL_CHANGE_ROLE,
+	TEMPORARY_MODEL_CHANGE_ROLE,
+} from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
@@ -55,6 +58,7 @@ import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
@@ -641,6 +645,22 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(session.model?.maxTokens).toBe(12_345);
 	});
 
+	test("disposing a session disposes the model registry it built, never one it was given", async () => {
+		const disposed: ModelRegistry[] = [];
+		vi.spyOn(ModelRegistry.prototype, "dispose").mockImplementation(function (this: ModelRegistry) {
+			disposed.push(this);
+		});
+		const built = await start({ authStorage: auth("anthropic"), model: sonnet() });
+		const given = authed(["anthropic"]);
+		const lent = await start({ ...given, model: sonnet() });
+		for (const { session } of [built, lent]) {
+			sessions.splice(sessions.indexOf(session), 1);
+			await session.dispose();
+		}
+		expect(disposed).toHaveLength(1);
+		expect(disposed[0]).toBe(built.session.modelRegistry);
+	});
+
 	test("hydrates credential-scoped model caches before fallback validation", async () => {
 		const authStorage = auth("openai");
 		const providers = [
@@ -664,6 +684,39 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			modelPattern: "openai/gpt-4o-mini",
 		});
 		expect(session.configWarnings.filter(warning => warning.includes("discovered-only-model"))).toEqual([]);
+	});
+
+	describe("a model the named provider lacks and only a provider without credentials lists", () => {
+		const COPY = "openai/gpt-4o-audio-preview";
+		const missing = (selector: string) =>
+			`${selector.slice(0, 6)} does not list "${selector}", and kilo's copy has no credentials`;
+		const chain = ["openai/gpt-4o-mini"];
+
+		test.each([COPY, `${COPY}:high`, COPY.replace("openai", "OpenAI")])(
+			"is reported as not found, and no fallback answers for %s",
+			async modelPattern => {
+				const { session, modelFallbackMessage } = await start({
+					...authed(["openai"]),
+					settings: Settings.isolated({ "retry.fallbackChains": { default: chain } }),
+					modelPattern,
+				});
+				expect(session.model).toBeUndefined();
+				expect(modelFallbackMessage).toContain(`Model "${modelPattern}" not found: ${missing(modelPattern)}`);
+			},
+		);
+
+		test("is named when the chain of its role starts the session", async () => {
+			const { session, modelFallbackMessage } = await start({
+				...authed(["openai"]),
+				settings: Settings.isolated({
+					modelRoles: { review: COPY },
+					"retry.fallbackChains": { review: chain },
+				}),
+				modelPattern: "@review",
+			});
+			expect(modelKey(session.model)).toBe(chain[0]);
+			expect(modelFallbackMessage).toBe(`Fallback: ${COPY} -> ${chain[0]}\n${missing(COPY)}`);
+		});
 	});
 
 	test("rehydrates credential-scoped caches after credentials change", async () => {
@@ -871,6 +924,40 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(modelFallbackMessage).toContain(`Fallback: ${RUNTIME} ->`);
 	});
 
+	test.each([
+		{ launch: Effort.Medium, ceiling: undefined, kept: Effort.Medium },
+		{ launch: AUTO_THINKING, ceiling: undefined, kept: AUTO_THINKING },
+		{ launch: Effort.High, ceiling: Effort.Low, kept: Effort.Low },
+	] as const)(
+		"keeps the launch's level $launch for a spent model a fallback stands in for, under the ceiling $ceiling",
+		async ({ launch, ceiling, kept }) => {
+			const env = authed(["anthropic"]);
+			vi.spyOn(env.authStorage.health, "model").mockImplementation(async (_provider, options) =>
+				usage(options.modelId === "claude-sonnet-4-5" ? "depleted" : "healthy"),
+			);
+			const { session } = await start({
+				...env,
+				settings: withRoles(
+					{ task: `${SONNET}:xhigh` },
+					{
+						"retry.usageAwareFallback": true,
+						"retry.fallbackChains": { task: ["anthropic/claude-haiku-4-5:low"] },
+					},
+				),
+				modelPattern: "task",
+				thinkingLevel: launch,
+				thinkingLevelCeiling: ceiling,
+				hasUI: false,
+			});
+			expect(modelKey(session.model)).toBe("anthropic/claude-haiku-4-5");
+			expect(modelKey(session.requestedModel)).toBe(SONNET);
+			expect(session.configuredThinkingLevel()).toBe(kept);
+			expect(session.sessionManager.buildSessionContext().configuredThinkingLevel).toBe(
+				kept === AUTO_THINKING ? undefined : kept,
+			);
+		},
+	);
+
 	test("rejects a depleted terminal fallback after startup skips the primary", async () => {
 		const usageHealth = mockUsage("depleted", "depleted");
 		const { session, modelFallbackMessage } = await deferred("task", {
@@ -968,6 +1055,42 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(modelKey(revived.model)).toBe(RUNTIME);
 		expect(chainFor(revived)).toEqual(empty);
 	});
+
+	test("a resume asks for the model picked for the session, not the fallback that served last", async () => {
+		const sessionManager = SessionManager.create(tempDir, path.join(tempDir, "sessions"));
+		const env = authed(["anthropic", "openai"]);
+		const PICKED = "openai/gpt-4o";
+		sessionManager.appendModelChange(SONNET, "default");
+		sessionManager.appendModelChange(PICKED, TEMPORARY_MODEL_CHANGE_ROLE);
+		sessionManager.appendModelChange(SONNET, EPHEMERAL_MODEL_CHANGE_ROLE, {
+			fallback: { from: PICKED, trigger: "request-error" },
+		});
+		const { session } = await start({ ...env, settings: withRoles({ default: SONNET }), sessionManager });
+		expect(modelKey(session.model)).toBe(PICKED);
+	});
+
+	test.each(["default", "slow"])(
+		"a session of the %s role that starts on a fallback saves the model asked for, and a resume asks for it again",
+		async role => {
+			const fallback = "openai/gpt-4o";
+			const roles = { default: role === "default" ? `${SONNET}:high` : fallback, [role]: `${SONNET}:high` };
+			const settings = () => withRoles(roles, { "retry.fallbackChains": { [role]: [fallback] } });
+			const modelPattern = role === "default" ? undefined : role;
+			const sessionManager = SessionManager.create(tempDir, path.join(tempDir, "sessions"));
+			const keyless = authed(["openai"]);
+			const first = await start({ ...keyless, settings: settings(), modelPattern, sessionManager });
+			expect(modelKey(first.session.model)).toBe(fallback);
+			expect(modelKey(first.session.requestedModel)).toBe(SONNET);
+			expect(sessionManager.buildSessionContext()).toMatchObject({
+				models: { default: SONNET },
+				configuredThinkingLevel: Effort.High,
+			});
+
+			const resumed = await start({ ...keyless, settings: settings(), sessionManager });
+			expect(modelKey(resumed.session.requestedModel)).toBe(SONNET);
+			expect(resumed.session.configuredThinkingLevel()).toBe(Effort.High);
+		},
+	);
 
 	test.each(["pending", "failed"])(
 		"selects the settings default model without waiting for %s usage prefetch or validating auth",
@@ -1369,6 +1492,116 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		const { session, modelFallbackMessage } = await startup;
 		expect(modelKey(session.model)).toBe("runtime-provider/cached-runtime-model");
 		expect(modelFallbackMessage).toBeUndefined();
+	});
+
+	/** Saved on a provider since removed; its new home serves the same model id. */
+	const RETIRED = "retired-gateway/openai/gpt-4o-mini";
+	const MIGRATED = "openai/gpt-4o-mini";
+
+	/**
+	 * A transcript saved on `saved` (a `[selector, role]` pair keeps a role), with OpenAI keyed unless `keyed` is
+	 * false, and `settings` over the chains.
+	 */
+	function retiredResumeOptions(
+		chains: Record<string, string[]> = { [RETIRED]: [MIGRATED] },
+		{
+			saved = [RETIRED],
+			keyed = true,
+			settings = {},
+		}: { saved?: Array<string | [string, string]>; keyed?: boolean; settings?: Record<string, unknown> } = {},
+	) {
+		const options = resumeOptions();
+		hideEnvAuth(options.authStorage);
+		if (keyed) options.authStorage.keys.setRuntime("openai", "test-key");
+		options.sessionManager = SessionManager.inMemory();
+		for (const entry of saved) {
+			const [selector, role] = typeof entry === "string" ? [entry, undefined] : entry;
+			options.sessionManager.appendModelChange(selector, role);
+		}
+		options.settings = withRoles({ default: SONNET }, { "retry.fallbackChains": chains, ...settings });
+		return options;
+	}
+
+	// Only a resume that would refuse to start moves the saved model.
+	test.each([
+		["headless", {}, {}],
+		["tool-UI-only", { hasUI: true, allowSessionModelFallback: false }, {}],
+		["interactive, retry.modelFallback off", { hasUI: true }, { "retry.modelFallback": false }],
+	] as Array<[string, CreateAgentSessionOptions, Record<string, unknown>]>)(
+		"resumes on the same model under the provider its saved model's chain key names (%s)",
+		async (_host, host, settings) => {
+			const { session, modelFallbackMessage } = await start({
+				...retiredResumeOptions(undefined, { settings }),
+				...host,
+			});
+			expect(modelKey(session.model)).toBe(MIGRATED);
+			expect(modelFallbackMessage).toBeUndefined();
+		},
+	);
+
+	test("keeps an interactive resume of a removed provider's saved model on the default model, with a notice", async () => {
+		const { session, modelFallbackMessage } = await start({ ...retiredResumeOptions(), hasUI: true });
+		expect(modelKey(session.model)).toBe(SONNET);
+		expect(modelFallbackMessage).toContain(`Could not restore model ${RETIRED}`);
+	});
+
+	test("keeps an older saved default that restores before a removed provider's preferred role", async () => {
+		const { session, modelFallbackMessage } = await start(
+			retiredResumeOptions(undefined, { saved: [SONNET, [RETIRED, "task"]] }),
+		);
+		expect(modelKey(session.model)).toBe(SONNET);
+		expect(modelFallbackMessage).toContain(`Could not restore model ${RETIRED}`);
+	});
+
+	test("moves a removed provider's preferred role when no older saved model restores either", async () => {
+		const { session } = await start(retiredResumeOptions(undefined, { saved: [MISSING, [RETIRED, "task"]] }));
+		expect(modelKey(session.model)).toBe(MIGRATED);
+	});
+
+	test("discovers a cold chain target before moving a removed provider's saved model", async () => {
+		const saved = "retired-provider/cached-runtime-model";
+		const { session } = await start({
+			...retiredResumeOptions({ [saved]: ["runtime-provider/cached-runtime-model"] }, { saved: [saved] }),
+			extensions: [dynamicOnlyProviderExtension],
+		});
+		expect(modelKey(session.model)).toBe("runtime-provider/cached-runtime-model");
+	});
+
+	test.each<{ name: string; chains: Record<string, string[]>; keyed?: boolean }>([
+		{ name: "no chain key", chains: {} },
+		{ name: "only a role key", chains: { default: [MIGRATED] } },
+		{ name: "only a wildcard key", chains: { "retired-gateway/*": [MIGRATED] } },
+		{ name: "a chain to a different model", chains: { [RETIRED]: [SONNET] } },
+		{ name: "a chain target without credentials", chains: { [RETIRED]: [MIGRATED] }, keyed: false },
+	])("refuses a headless resume of a removed provider's saved model with $name", async ({ chains, keyed }) => {
+		await expect(start(retiredResumeOptions(chains, { keyed }))).rejects.toThrow(
+			`Could not restore model ${RETIRED}`,
+		);
+	});
+
+	/** An extension provider serving `gpt-4o-mini` under its own key. */
+	const mirrorProvider: ExtensionFactory = pi => {
+		pi.registerProvider("mirror-provider", {
+			baseUrl: "https://mirror.example.com/v1",
+			apiKey: "RUNTIME_KEY",
+			api: "openai-completions",
+			models: [inlineModel("gpt-4o-mini")],
+		});
+	};
+	const MIRROR = "mirror-provider/gpt-4o-mini";
+
+	// The same chain moves a removed provider's model and leaves a registered one's alone:
+	// a provider that is still registered, even without credentials, is not a removed one.
+	test.each([
+		{ name: "moves a removed", saved: "retired-mirror/gpt-4o-mini", restores: true },
+		{ name: "refuses a registered", saved: MIGRATED, restores: false },
+	])("$name provider's saved model through a chain to an extension provider", async ({ saved, restores }) => {
+		const startup = start({
+			...retiredResumeOptions({ [saved]: [MIRROR] }, { saved: [saved], keyed: false }),
+			extensions: [mirrorProvider],
+		});
+		if (restores) expect(modelKey((await startup).session.model)).toBe(MIRROR);
+		else await expect(startup).rejects.toThrow(`Could not restore model ${saved}`);
 	});
 
 	/** A fresh persisted session on the settings default, ready to switch at runtime. */

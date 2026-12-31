@@ -4,6 +4,7 @@ import {
 	type AgentMessage,
 	type AgentTool,
 	type AgentToolContext,
+	agentPauseGate,
 	type CompactionSummaryMessage,
 	resolveTelemetry,
 	type StreamFn,
@@ -40,6 +41,8 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { completeSimple, isUsageLimitOutcome, resolveModelServiceTier, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-retry";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { extractHttpStatusFromError, logger, prompt } from "@oh-my-pi/pi-utils";
@@ -71,6 +74,7 @@ import {
 	type AdvisorHeldUpdates,
 	AdvisorOutputQuarantinedError,
 	AdvisorRuntime,
+	type AdvisorTurnRecovery,
 	buildAdvisorQuarantineSourceText,
 	isClassifierRefusal,
 	quarantineAdvisorUnsafeOutput,
@@ -390,6 +394,20 @@ interface ActiveAdvisor {
 	 * would ping-pong forever. Reset with the batch's recovery budgets.
 	 */
 	retryFallbackWalkTried: Set<string>;
+	/** The failing batch's walk after OpenAI refused it with `cyber_policy`. Replaced when the batch ends. */
+	refusalWalk: RefusalWalk;
+	/**
+	 * The route whose latest request asked the provider to hand a 429 back after one request
+	 * (`retryRateLimits: false`), because another route could take it; undefined when it kept the
+	 * provider's retries. Recovery reads it to judge a 429 by its class ({@link SessionAdvisors}'s
+	 * `#recoverAdvisorTurn`).
+	 */
+	rateLimitFastFailed?: string;
+	/**
+	 * A route whose requests keep the provider's 429 retries for the rest of the batch (cleared with the
+	 * recovery budgets). Set by recovery when a fast-failed 429 is of a class `retry.fallbackOn` does not walk.
+	 */
+	keepRateLimitRetriesFor?: string;
 	/**
 	 * Consecutive provider-block waits (usage limit or timed rate limit), bounded
 	 * by retry.maxRetries. Reset on turn success, abandonment, and conversation
@@ -1573,19 +1591,33 @@ export class SessionAdvisors {
 				});
 			};
 			const baseAdvisorStreamFn = this.#advisorStreamFn ?? streamSimple;
-			const advisorStreamFn: StreamFn = (requestModel, context, streamOptions) => {
+			const advisorStreamFn: StreamFn = async (requestModel, context, streamOptions) => {
 				if (
 					cfgOffline.get(this.#host.settings) &&
 					requestModel.provider !== this.#host.agent.state.model?.provider
 				) {
 					throw new Error("Advisor model is outside the active provider under --offline.");
 				}
+				// A rate limit on a model with a usable next chain entry fast-fails
+				// after one request; recovery then judges the 429 by its class and
+				// moves forward to that entry when `retry.fallbackOn` walks that class
+				// (`#recoverAdvisorTurn`). The look-ahead resolves the next entry's key,
+				// so a chain of only keyless entries leaves the model's provider retries
+				// on. A route recovery sent back for a class it does not walk keeps the
+				// provider's retries for the rest of the batch.
+				const route = formatModelStringWithRouting(requestModel);
+				const takeRateLimit =
+					advisorRef.keepRateLimitRetriesFor !== route &&
+					supportsRateLimitRetryControl(requestModel) &&
+					(await this.#advisorHasUsableRouteNow(advisorRef, requestModel, streamOptions?.signal));
+				advisorRef.rateLimitFastFailed = takeRateLimit ? route : undefined;
 				// Read per request so transport setting changes reach existing advisors. Advisors share the
 				// session's provider state, so a latch they flip there reaches the session too.
 				const options = {
 					...this.#host.observeProviderLatches(streamOptions ?? {}),
 					preferWebsockets: streamOptions?.preferWebsockets ?? this.#host.preferWebsockets(requestModel),
 					cursorRole: streamOptions?.cursorRole ?? ("main" as const),
+					...(takeRateLimit ? { retryRateLimits: false } : {}),
 				};
 				// The advisor bills its own lane, whose ledger counts delivered replies only: an attempt
 				// a retry discards stays out of it rather than landing in the primary session's journal.
@@ -1659,6 +1691,7 @@ export class SessionAdvisors {
 				serviceTierResolver: advisorServiceTierResolver,
 			});
 			advisorAgent.setDisableReasoning(shouldDisableReasoning(advisorThinkingLevel));
+			advisorAgent.modelCallScope = this.#host.agent.modelCallScope;
 			advisorAgent.setModelResolver(model => this.#host.modelRegistry.fitContextWindow(model, this.#host.settings));
 			// Pin the advisor's own request head: its tool slate and model are final here.
 			advisorAgent.commitWireTools();
@@ -1774,7 +1807,8 @@ export class SessionAdvisors {
 
 			// Persist this advisor's turns to `<session>/__advisor[.<slug>].jsonl`
 			// (resolved lazily so it follows session switches) for stats attribution
-			// and Agent Hub observability, without registering it as a peer.
+			// and Agent Hub observability, without registering it as a peer. It goes
+			// to the session's own storage, beside the rest of its transcript tree.
 			const { AdvisorTranscriptRecorder }: typeof Recorder = require("../advisor/transcript-recorder");
 			const recorder = new AdvisorTranscriptRecorder(
 				() => this.#host.sessionManager.getSessionFile(),
@@ -1785,7 +1819,10 @@ export class SessionAdvisors {
 				this.#advisorCostSnapshotBarrier
 					? Promise.all([this.#advisorRecorderClosed, this.#advisorCostSnapshotBarrier])
 					: this.#advisorRecorderClosed,
+				this.#host.sessionManager.getStorage(),
 			);
+			// Masks the transcript exactly as the session's own manager masks the session file.
+			recorder.setStoreMasking(this.#host.sessionManager.storeMasking);
 			const runtime = new AdvisorRuntime(advisorAgentFacade, {
 				snapshotMessages: () => this.#host.agent.state.messages,
 				maintainContext: (incoming, signal) => this.#maintainAdvisorContext(advisorRef, incoming, signal),
@@ -1904,6 +1941,7 @@ export class SessionAdvisors {
 				pendingCoveredTurn: 0,
 				retryFallbackPendingSuccess: false,
 				retryFallbackWalkTried: new Set(),
+				refusalWalk: new RefusalWalk(),
 				providerWaitRetries: 0,
 				credentialSwitches: undefined,
 				signature,
@@ -2321,7 +2359,7 @@ export class SessionAdvisors {
 		error: unknown,
 		failedMessages: readonly AgentMessage[],
 		signal: AbortSignal,
-	): Promise<boolean> {
+	): Promise<AdvisorTurnRecovery> {
 		if (error instanceof AdvisorOutputQuarantinedError) return false;
 
 		const failedMessage = failedMessages.findLast(
@@ -2332,6 +2370,7 @@ export class SessionAdvisors {
 
 		const currentModel = advisor.agent.requireModel();
 		const message = assistantFailure?.errorMessage ?? (error instanceof Error ? error.message : String(error));
+		const held = AIError.isHeldModelCall(assistantFailure ?? error);
 		const errorId = assistantFailure
 			? AIError.classifyMessage({
 					api: currentModel.api,
@@ -2339,6 +2378,7 @@ export class SessionAdvisors {
 					errorMessage: message,
 					errorStatus: assistantFailure.errorStatus,
 					errorRequiresCompaction: assistantFailure.errorRequiresCompaction,
+					heldByModelCallGuard: assistantFailure.heldByModelCallGuard,
 				})
 			: AIError.classify(error, currentModel.api);
 		if (AIError.is(errorId, AIError.Flag.Abort) || AIError.is(errorId, AIError.Flag.UserInterrupt)) return false;
@@ -2368,9 +2408,31 @@ export class SessionAdvisors {
 		}
 
 		const retryAfterMs = extractProviderRetryHint(currentModel.provider, message, currentModel.baseUrl);
+		// A verdict on the batch says nothing of the account or the model: it marks no limit, takes no cooldown and pins
+		// no fallback. Only this batch's walk passes over OpenAI's further models.
+		const contentRefused = advisor.refusalWalk.note(currentModel, assistantFailure ?? error);
 		const usageLimit =
-			AIError.is(errorId, AIError.Flag.UsageLimit) ||
-			isUsageLimitOutcome(extractHttpStatusFromError(error), message);
+			!contentRefused &&
+			!held &&
+			(AIError.is(errorId, AIError.Flag.UsageLimit) ||
+				isUsageLimitOutcome(extractHttpStatusFromError(error), message));
+		// The request fast-failed this 429 because another route could take it. Recovery walks only the class
+		// `retry.fallbackOn` admits; a 429 of the other class goes back to its route with the provider's own
+		// retries, as if it had never fast-failed — before any usage-limit bookkeeping, which those retries would
+		// have come before. The route keeps its retries for the rest of the batch, so this happens once per batch
+		// and route. The replay leaves the batch's failure count as it was (`"replay"`): the resend, which carries
+		// the provider's retries, is the request whose outcome counts, so a route that keeps refusing still ends
+		// the batch.
+		const fastFailedRoute = advisor.rateLimitFastFailed;
+		advisor.rateLimitFastFailed = undefined;
+		if (
+			fastFailedRoute === formatModelStringWithRouting(currentModel) &&
+			(assistantFailure?.errorStatus ?? extractHttpStatusFromError(error)) === 429 &&
+			!retryFallbackAdmits(cfgRetry.get(this.#host.settings).fallbackOn, usageLimit)
+		) {
+			advisor.keepRateLimitRetriesFor = fastFailedRoute;
+			return "replay";
+		}
 		let usageRetryAtMs: number | undefined;
 		let usageBlockedUntilMs: number | undefined;
 		let usageRequestedBlockedUntilMs: number | undefined;
@@ -2402,8 +2464,9 @@ export class SessionAdvisors {
 		// "Codex is at capacity" with Retry-After) clears on its own: wait out the
 		// stated window like the primary retry loop instead of burning the
 		// runtime's three 1s retries and dropping the batch.
-		const timedRateLimit = !usageLimit && retryAfterMs !== undefined && AIError.is(errorId, AIError.Flag.Transient);
-		if (!assistantFailure && !accountPolicyDenial && !usageLimit && !timedRateLimit) return false;
+		const timedRateLimit =
+			!contentRefused && !usageLimit && retryAfterMs !== undefined && AIError.is(errorId, AIError.Flag.Transient);
+		if (!assistantFailure && !contentRefused && !accountPolicyDenial && !usageLimit && !timedRateLimit) return false;
 
 		const currentSelector = formatRetryFallbackSelector(currentModel, advisor.thinkingLevel);
 
@@ -2449,10 +2512,13 @@ export class SessionAdvisors {
 		// A refusal by the advisor's primary judges this context, not the model's health:
 		// skip its cooldown and pin the switch. A refusing fallback gets the usual cooldown.
 		const primaryRefused =
+			!contentRefused &&
 			assistantFailure !== undefined &&
 			isClassifierRefusal(assistantFailure) &&
 			(advisor.retryFallback === undefined || advisor.retryFallback.originalSelector === currentSelector);
-		if (!primaryRefused) this.#host.noteRetryFallbackCooldown(currentSelector, retryAfterMs, message);
+		if (!primaryRefused && !contentRefused && !held) {
+			this.#host.noteRetryFallbackCooldown(currentSelector, retryAfterMs, message);
+		}
 		// The request shape this hop leaves. Captured before any swap so the
 		// applied candidate's thinking level cannot leak into the key.
 		const leftKey = this.#advisorFallbackWalkKey(currentModel, advisor.thinkingLevel);
@@ -2466,6 +2532,7 @@ export class SessionAdvisors {
 				const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
 				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
 				if (!candidate || modelsAreEqual(candidate, currentModel)) continue;
+				if (advisor.refusalWalk.skips(candidate)) continue;
 				if (cfgOffline.get(this.#host.settings) && candidate.provider !== this.#host.agent.state.model?.provider)
 					continue;
 				if (!this.#canReplayAdvisorHistory(advisor, candidate)) continue;
@@ -2489,7 +2556,14 @@ export class SessionAdvisors {
 				) {
 					continue;
 				}
-				const apiKey = await this.#host.modelRegistry.getApiKey(candidate, advisor.providerSessionId, { signal });
+				// A credential lookup that throws leaves this entry unusable, not the walk ended.
+				let apiKey: string | undefined;
+				try {
+					apiKey = await this.#host.modelRegistry.getApiKey(candidate, advisor.providerSessionId, { signal });
+				} catch {
+					signal.throwIfAborted();
+					continue;
+				}
 				if (!apiKey) continue;
 				signal.throwIfAborted();
 				const nextThinkingLevel = this.#setAdvisorModel(advisor, candidate, requestedThinkingLevel);
@@ -2541,11 +2615,60 @@ export class SessionAdvisors {
 	#resetRecoveryBudgets(advisor: ActiveAdvisor): void {
 		advisor.providerWaitRetries = 0;
 		advisor.credentialSwitches = undefined;
+		advisor.keepRateLimitRetriesFor = undefined;
+	}
+
+	/**
+	 * Whether a rate limit on the model an advisor request runs on has another
+	 * route that can serve now: retries and model fallback are on, and the walk
+	 * {@link #recoverAdvisorTurn} runs would move the batch off `model` to a chain
+	 * entry whose key resolves now. A chain of only keyless entries leaves the
+	 * model's provider retries on. Whether `retry.fallbackOn` walks the 429
+	 * depends on its class (a usage limit or not), which only the received 429
+	 * tells: recovery judges it there and sends a class it does not walk back to
+	 * the route with the provider's retries. Reads nothing it mutates.
+	 */
+	async #advisorHasUsableRouteNow(advisor: ActiveAdvisor, model: Model, signal?: AbortSignal): Promise<boolean> {
+		const retrySettings = cfgRetry.get(this.#host.settings);
+		if (!retrySettings.enabled || !retrySettings.modelFallback) return false;
+		const currentSelector = formatRetryFallbackSelector(model, advisor.thinkingLevel);
+		const chainKeys = this.#host.retryFallbackChainKeys(currentSelector, model, {
+			pinnedRole: advisor.retryFallback?.role,
+			roleHint: "advisor",
+		});
+		for (const role of chainKeys) {
+			for (const selector of this.#host.findRetryFallbackCandidates(role, currentSelector, model)) {
+				if (this.#host.isRetryFallbackSelectorSuppressed(selector)) continue;
+				const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
+				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
+				if (!candidate || modelsAreEqual(candidate, model)) continue;
+				if (cfgOffline.get(this.#host.settings) && candidate.provider !== this.#host.agent.state.model?.provider)
+					continue;
+				if (!this.#canReplayAdvisorHistory(advisor, candidate)) continue;
+				const requestedThinkingLevel =
+					selector.thinkingLevel === AUTO_THINKING
+						? automaticThinkingLevel(candidate, this.#autoAdvisorThinkingLevel())
+						: (selector.thinkingLevel ?? advisor.thinkingLevel);
+				if (advisor.retryFallbackWalkTried.has(this.#advisorFallbackWalkKey(candidate, requestedThinkingLevel))) {
+					continue;
+				}
+				try {
+					const apiKey = await this.#host.modelRegistry.getApiKey(candidate, advisor.providerSessionId, {
+						signal,
+					});
+					if (apiKey) return true;
+				} catch {
+					signal?.throwIfAborted();
+				}
+			}
+		}
+		return false;
 	}
 
 	/** Start the next batch with a fresh fallback walk; only a true batch end calls this. */
 	#resetFallbackWalk(advisor: ActiveAdvisor): void {
 		advisor.retryFallbackWalkTried.clear();
+		advisor.refusalWalk = new RefusalWalk();
 	}
 
 	/** Identity of one advisor fallback-walk request shape: routed model plus effective thinking level. */
@@ -2952,7 +3075,9 @@ export class SessionAdvisors {
 			phase,
 		});
 
+		const walk = new RefusalWalk();
 		for (const candidate of candidates) {
+			if (walk.skips(candidate)) continue;
 			const apiKey = await this.#host.modelRegistry.getApiKey(candidate, advisorProviderSessionId, { signal });
 			if (!apiKey) continue;
 			if (
@@ -3002,9 +3127,14 @@ export class SessionAdvisors {
 						textVerbosity: cfgTextVerbosity.get(this.#host.settings),
 						codexAccessPrograms: cfgProvidersOpenaiCodexDaybreak.get(this.#host.settings),
 						codexCompaction,
-						// The default transport, wrapped so every provider attempt is journaled.
+						// /pause holds the remote compaction requests, which bypass `completeImpl`.
+						beforeDispatch: agentPauseGate.dispatchHold(signal),
+						// The default transport, wrapped so every provider attempt is journaled and held while paused.
 						completeImpl: async (requestModel, requestContext, requestOptions) => {
-							const message = await completeSimple(requestModel, requestContext, requestOptions);
+							const message = await completeSimple(requestModel, requestContext, {
+								...requestOptions,
+								beforeDispatch: agentPauseGate.dispatchHold(signal, requestOptions?.beforeDispatch),
+							});
 							journal?.(message);
 							return message;
 						},
@@ -3014,6 +3144,7 @@ export class SessionAdvisors {
 				break;
 			} catch (error) {
 				if (signal.aborted) throw error;
+				walk.note(candidate, error);
 				const id = AIError.classify(error, candidate.api);
 				if (error instanceof NativeCompactionError && !AIError.is(id, AIError.Flag.AuthFailed)) {
 					nativeCompactionFailure ??= { error, provider: candidate.provider };

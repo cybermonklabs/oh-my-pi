@@ -9,6 +9,7 @@ import {
 } from "../async/job-manager";
 import { jobOutputSources, primaryOutputSource, RESULT_TAIL_LINES, shellJobOutputs } from "../async/job-output";
 import { type NotifyAllowance, type NotifyPattern, OutputNotifier } from "../async/notify";
+import { reapsBackground } from "./settings";
 import bashPromoted from "../prompts/tools/bash-promoted.md" with { type: "text" };
 import type { ToolSession } from "../tools/registry";
 import { formatTimeoutNotice } from "../tools/details/bash";
@@ -32,6 +33,8 @@ export interface ShellJobLaunch {
 	/** In strict scope even the default (or a capped zero) shares the effective, pausable root deadline. */
 	commandDeadline?: ShellDeadline;
 	lifecycle: "interactive" | "externalHost";
+	/** The host kills the launch's children at session end ({@link reapsBackground}); unset follows `lifecycle`. */
+	reapsBackground?: boolean;
 	/** An external host that opted in to waiting for finite-deadline jobs. */
 	waitShellJobs?: boolean;
 	notify?: NotifyPattern;
@@ -81,6 +84,7 @@ export function shellJobLaunch(
 		strictScope: !!session.strictJobScope,
 		commandDeadline: session.strictJobScope ? deadline : undefined,
 		lifecycle: session.backgroundLifecycle ?? "externalHost",
+		reapsBackground: reapsBackground(session.backgroundLifecycle, session.settings),
 		waitShellJobs: session.waitShellJobs,
 		openAsyncNotify: session.openAsyncNotify?.bind(session),
 		saveArtifact: session.allocateOutputArtifact ? text => saveOutputArtifact(session, text) : undefined,
@@ -88,7 +92,8 @@ export function shellJobLaunch(
 }
 
 export interface ShellJobAdmission {
-	readonly jobLimit: number;
+	/** Jobs the shell may start; undefined for no limit, since the native side would read `Infinity` as 0. */
+	readonly jobLimit: number | undefined;
 	release(): void;
 }
 
@@ -102,7 +107,8 @@ export interface PublishedShellJob {
 	readonly streams: boolean;
 }
 
-export function shellJobNotice(jobs: readonly PublishedShellJob[], interactive: boolean): string {
+/** `reaps`: the host kills the jobs at session end, which only an interactive host does. */
+export function shellJobNotice(jobs: readonly PublishedShellJob[], interactive: boolean, reaps = interactive): string {
 	const now = Date.now();
 	return prompt
 		.render(bashPromoted, {
@@ -117,6 +123,7 @@ export function shellJobNotice(jobs: readonly PublishedShellJob[], interactive: 
 						: `deadline in ${formatDuration(Math.max(0, deadlineAt - now))}`,
 			})),
 			interactive,
+			reaps,
 		})
 		.trim();
 }
@@ -127,10 +134,19 @@ interface Transport {
 	readonly pending: Map<number, ShellJobEvent>;
 }
 const kTransport = Symbol("shell.jobTransport");
-type ObservedShell = Shell & { [kTransport]?: Transport };
+const kKeepsJobs = Symbol("shell.keepsJobs");
+type ObservedShell = Shell & { [kTransport]?: Transport; [kKeepsJobs]?: true };
 /** A session shell may serve both observed tool calls and unobserved user commands. */
 export function hasShellJobTransport(shell: ObservedShell): boolean {
 	return shell[kTransport] !== undefined;
+}
+
+/**
+ * Whether the host leaves this shell's jobs running when their session ends (`bash.reapBackground`
+ * off on an interactive host). Their rows then retire without a kill and stop pinning the shell.
+ */
+export function keepsShellJobs(shell: ObservedShell): boolean {
+	return shell[kKeepsJobs] === true;
 }
 
 function transport(shell: ObservedShell): Transport {
@@ -199,8 +215,9 @@ export class ShellJobController {
 			transport(shell);
 			if (launch.lifecycle === "interactive") this.#launches.set(shell, launch);
 		}
+		const slots = this.manager.availableSlots;
 		return {
-			jobLimit: this.manager.availableSlots,
+			jobLimit: Number.isFinite(slots) ? slots : undefined,
 			release: () => {
 				if (shell && this.#launches.get(shell) === launch) this.#launches.delete(shell);
 			},
@@ -238,8 +255,9 @@ export class ShellJobController {
 					break;
 				}
 				// Closing an external manager can race an unwrapped inline run's boundary.
-				// A registration failure is not authorization to kill the external host's processes.
-				this.#release(shell, jobs.slice(index), launch.lifecycle === "interactive");
+				// A registration failure is not authorization to kill processes the host keeps: an
+				// external host's, or any with `bash.reapBackground` off.
+				this.#release(shell, jobs.slice(index), launch.reapsBackground ?? launch.lifecycle === "interactive");
 				throw error;
 			}
 		}
@@ -256,6 +274,8 @@ export class ShellJobController {
 		const { token } = info;
 		const wasListening = !!shell[kTransport];
 		const state = transport(shell);
+		// At session end this job's row retires without a kill; the shell's retention keeps its work.
+		if (launch.lifecycle === "interactive" && launch.reapsBackground === false) shell[kKeepsJobs] = true;
 		const command = sanitizeText(launch.sanitize?.(info.command) ?? info.command);
 		const label = formatAsyncJobLabel(command);
 		const streams = shell.jobStreams(token) ?? undefined;
@@ -315,7 +335,7 @@ export class ShellJobController {
 								{ ...launch, parentJobId: jobId },
 								deadlineAt,
 							);
-							text += `\n\n${shellJobNotice(children, launch.lifecycle === "interactive")}`;
+							text += `\n\n${shellJobNotice(children, launch.lifecycle === "interactive", launch.reapsBackground)}`;
 						}
 					}
 					try {

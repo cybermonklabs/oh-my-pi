@@ -25,8 +25,14 @@ import { resolveAgentModelPatterns } from "../config/model-resolver";
 import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
 import { fuzzyFilter } from "../utils/fuzzy";
 import { formatDuration, isEnoent, prompt } from "@oh-my-pi/pi-utils";
-import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
-import { ensurePersistedRoster, sessionFileBelongsToRoot } from "../registry/persisted-agents";
+import {
+	type AgentRef,
+	AgentRegistry,
+	type AgentRegistryApi,
+	agentTranscriptStorage,
+	MAIN_AGENT_ID,
+} from "../registry/agent-registry";
+import { ensurePersistedRoster, requirePersistedRoster, sessionFileBelongsToRoot } from "../registry/persisted-agents";
 import { IrcBus } from "../irc/bus";
 import { executeSend, isSessionIrcEnabled, isSubagentToolSession } from "../irc/messaging";
 import { agentMesh } from "../irc/mesh";
@@ -43,6 +49,7 @@ import { spawnDenial } from "../task/spawn-policy";
 import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { parseCliThinkingLevel } from "../thinking/levels";
 import type { ToolSession } from "../tools";
+import { ToolAbortError } from "../tools/tool-errors";
 import agentPromptDoc from "../prompts/internal-urls/agent.md" with { type: "text" };
 import agentProgressTemplate from "../prompts/tools/agent-url-progress.md" with { type: "text" };
 import agentSupersededTemplate from "../prompts/tools/agent-url-superseded.md" with { type: "text" };
@@ -269,8 +276,8 @@ function lastAssistantText(messages: readonly AgentMessage[]): string | undefine
 /**
  * The registered agent a message to `named` means: the id itself when
  * registered (or `all`), the sender's parent for `parent`, else the one agent
- * whose id matches ignoring case. Anything else stays as named, and delivery
- * reports it unknown.
+ * whose id matches ignoring case. A miss keeps the name as typed so a
+ * caller can discover parked refs and try again.
  */
 function resolveRecipient(registry: AgentRegistryApi, senderId: string, named: string): string {
 	if (named === "all" || registry.get(named)) return named;
@@ -281,6 +288,38 @@ function resolveRecipient(registry: AgentRegistryApi, senderId: string, named: s
 	const lower = named.toLowerCase();
 	const [match, ...others] = registry.list().filter(ref => ref.kind !== "advisor" && ref.id.toLowerCase() === lower);
 	return match && others.length === 0 ? match.id : named;
+}
+
+/**
+ * Whether `named` means the same agent before and after the scan of the caller's tree that a subagent no longer
+ * runs at startup. That scan registers the tree's parked transcripts. Of the refs a message or a model control can
+ * target, it replaces only a cold parked subagent ref (no live session) that another tree registered; it never
+ * replaces a live ref or the main session. It may re-register an advisor ref on a newer transcript, but no message
+ * or model control can target an advisor before or after the scan. So only `all`, a registered id whose eligibility
+ * as a message or model-control target the scan cannot change, and a spawn of that id that has not started yet (an
+ * id the scan must not claim before the spawn does) resolve the same without it. Anything else can mean a parked
+ * agent only the scan registers or restores to this tree: a miss, a match that ignores case, `parent` without an
+ * agent of that exact id, and a cold parked ref another tree may have registered.
+ */
+function resolvesWithoutDiscovery(session: ToolSession, registry: AgentRegistryApi, named: string): boolean {
+	if (named === "all") return true;
+	const ref = registry.get(named);
+	if (ref) return ref.kind !== "sub" || ref.status !== "parked" || ref.session !== null;
+	const job = session.asyncJobManager?.getJob(named);
+	return job?.agentId === named && job.status === "running";
+}
+
+/**
+ * Scans the caller's tree for parked transcripts, once per root (later calls reuse the scan). A sender without
+ * its own transcript scans the tree its startup used: the main session's, when its storage matches the sender's.
+ */
+async function discoverParkedPeers(session: ToolSession, registry: AgentRegistryApi, senderId: string): Promise<void> {
+	const sender = registry.get(senderId);
+	await ensurePersistedRoster(
+		registry,
+		session.getSessionFile?.() ?? sender?.sessionFile,
+		sender && agentTranscriptStorage(sender),
+	);
 }
 
 /** Find the live caller or one of its own direct children; a reused id never grants ownership. */
@@ -354,6 +393,83 @@ function isSuperseded(registry: AgentRegistryApi, outputId: string): boolean {
 }
 
 /**
+ * Longest an `agent://<id>` locate or resolve waits before it reports that it did not resolve;
+ * `read` runs one of each. A lookup waits on the session store for the climb to the caller's root
+ * transcript (one look per level) and for the roster scan of that root, which a first lookup of a
+ * tree starts and later ones join. A store that answers does both in far less. A lookup past it
+ * waits on a store that does not answer, or on a cold roster scan of a large tree.
+ */
+const AGENT_READ_DEADLINE_MS = 60_000;
+
+/**
+ * Runs one `agent://<id>` lookup, `work`, until it settles, the caller's `signal` aborts, or
+ * {@link AGENT_READ_DEADLINE_MS} passes. `work` gets a signal that aborts once the read stops
+ * waiting, so a lookup the store releases later stops at its next step instead of listing
+ * directories and asking the store again for a read nobody waits for.
+ */
+async function boundedAgentRead<T>(
+	id: string,
+	signal: AbortSignal | undefined,
+	work: (stop: AbortSignal) => Promise<T>,
+): Promise<T> {
+	const aborted = () =>
+		new ToolAbortError(`Read of agent://${id} aborted before it resolved.`, { cause: signal?.reason });
+	if (signal?.aborted) throw aborted();
+	const { promise: stopped, reject } = Promise.withResolvers<never>();
+	const onAbort = () => reject(aborted());
+	signal?.addEventListener("abort", onAbort, { once: true });
+	const timer = setTimeout(
+		() =>
+			reject(
+				new Error(
+					`agent://${id} did not resolve within ${formatDuration(AGENT_READ_DEADLINE_MS)}: the session store or the agent roster did not answer in time. Read it again later.`,
+				),
+			),
+		AGENT_READ_DEADLINE_MS,
+	);
+	const stop = new AbortController();
+	try {
+		return await Promise.race([work(stop.signal), stopped]);
+	} finally {
+		clearTimeout(timer);
+		signal?.removeEventListener("abort", onAbort);
+		stop.abort();
+	}
+}
+
+/**
+ * Where to look for `ref`'s output when it is a subagent in the caller's own session tree: the
+ * dir of its transcript, where its `<id>.md` is written beside `<id>.jsonl`, and the transcript
+ * of the tree it was judged in. The tree is judged from session files this process holds, never
+ * from the store: the ref's lies below the caller's, or both lie in the main agent's tree. The ref,
+ * and the main agent where the second test asks it, keep their transcripts in the caller's backend
+ * `storage`. Such a ref is the agent the caller names, so this dir alone says whether it published.
+ * Undefined for any other ref: an advisor or main ref, one without a transcript, one in another
+ * backend, or one of another tree, which the roster lookup resolves.
+ */
+function callerTreeScope(
+	registry: AgentRegistryApi,
+	ref: AgentRef | undefined,
+	callerSessionFile: string | undefined,
+	storage: SessionStorage | undefined,
+): { dir: string; tree: string } | undefined {
+	if (ref?.kind !== "sub" || !ref.sessionFile || !callerSessionFile?.endsWith(".jsonl")) return undefined;
+	if (agentTranscriptStorage(ref) !== storage) return undefined;
+	const refFile = ref.sessionFile;
+	// A store that keeps keys as given can spell a transcript's key with `./` or `..`; `<id>.md` is
+	// written at the normalized path.
+	const dir = path.dirname(path.resolve(refFile));
+	if (sessionFileBelongsToRoot(refFile, callerSessionFile)) return { dir, tree: callerSessionFile };
+	// Asked only now: on a worker thread, a registry lookup blocks until the main thread answers.
+	const main = registry.get(MAIN_AGENT_ID);
+	const mainFile = main && agentTranscriptStorage(main) === storage ? main.sessionFile : undefined;
+	if (!mainFile?.endsWith(".jsonl")) return undefined;
+	const inMainTree =
+		sessionFileBelongsToRoot(callerSessionFile, mainFile) && sessionFileBelongsToRoot(refFile, mainFile);
+	return inMainTree ? { dir, tree: mainFile } : undefined;
+}
+
+/**
  * Handler for agent:// URLs.
  *
  * Resolves output IDs like "reviewer_0" to their artifact files,
@@ -391,13 +507,15 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (!outputId) throw new Error("agent:// URL requires an output ID: agent://<id>");
 		if (outputId === "all" || hasPathExtraction(url)) return null;
 		if (crossInstanceEnabled(context) && (outputId === "peers" || /^\d+$/.test(outputId))) return null;
-		const { dirs, root, storage } = await this.#outputScope(context);
-		const registry = context?.agentRegistry ?? AgentRegistry.global();
-		const ref = registry.get(outputId);
-		if (ref && isTranscriptRefInScope(ref, root, storage) && isSuperseded(registry, outputId)) return null;
-		if (dirs.length === 0) return null;
-		const foundPath = (await this.#findOutput(dirs, outputId)).foundPath;
-		return foundPath && !(await isBlankFile(foundPath)) ? foundPath : null;
+		return boundedAgentRead(outputId, context?.signal, async stop => {
+			const registry = context?.agentRegistry ?? AgentRegistry.global();
+			const { dirs, root, storage } = await this.#outputScope(context, outputId, registry, stop);
+			const ref = registry.get(outputId);
+			if (ref && isTranscriptRefInScope(ref, root, storage) && isSuperseded(registry, outputId)) return null;
+			if (dirs.length === 0) return null;
+			const foundPath = (await this.#findOutput(dirs, outputId)).foundPath;
+			return foundPath && !(await isBlankFile(foundPath)) ? foundPath : null;
+		});
 	}
 
 	async write(url: InternalUrl, content: string, context?: WriteContext): Promise<InternalWriteResult> {
@@ -425,6 +543,9 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			if (session.getPlanModeState?.()?.enabled) {
 				throw new Error("Agent model controls are unavailable in plan mode.");
 			}
+			if (!resolvesWithoutDiscovery(session, registry, named)) {
+				await discoverParkedPeers(session, registry, senderId);
+			}
 			const to = resolveRecipient(registry, senderId, named);
 			const target = controlTarget(session, registry, senderId, to);
 			const value = content.trim();
@@ -450,10 +571,24 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (pid ? segments.length > 0 : hasPathExtraction(url)) {
 			throw new Error("agent:// message target cannot have a JSON-path suffix.");
 		}
-		const to = remote ? named : resolveRecipient(registry, senderId, named);
+		let to = remote ? named : resolveRecipient(registry, senderId, named);
 		const progress = url.searchParams.has("progress");
-		if (progress && to === "all") throw new Error("agent://all broadcasts cannot be ?progress updates.");
+		const progressBroadcast = "agent://all broadcasts cannot be ?progress updates.";
+		// Literal `all` is a broadcast whatever the scan finds.
+		if (progress && named === "all") throw new Error(progressBroadcast);
 		if (!content.trim()) throw new Error("agent:// messages require non-empty content.");
+		let sessionFileHint = session.getSessionFile?.();
+		if (!remote && !resolvesWithoutDiscovery(session, registry, named)) {
+			// A subagent starts without scanning its tree's persisted transcripts: scan them here, before a name
+			// the scan could resolve differently counts.
+			await discoverParkedPeers(session, registry, senderId);
+			to = resolveRecipient(registry, senderId, named);
+			// The roster is already refreshed; executeSend only needs to deliver.
+			sessionFileHint = null;
+		}
+		// Any other name is a broadcast only if it means `all` once the scan has run: before it, another tree's
+		// parked `all` can match a name the scan resolves to an exact recipient of this tree.
+		if (progress && to === "all") throw new Error(progressBroadcast);
 		// A spawn waiting for a slot (or still opening its session) has a job but
 		// no live session yet: hold the message for its run to take on start. An
 		// agent run elsewhere never gets one; its bus receiver takes the message.
@@ -470,7 +605,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			};
 		}
 		const result = await executeSend(
-			{ registry, senderId, sessionFileHint: session.getSessionFile?.() },
+			{ registry, senderId, sessionFileHint },
 			{ to, message: content, progress, remote },
 		);
 		const toLabel = remote ? agentMesh()?.label(pid.address) : undefined;
@@ -498,12 +633,15 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const registry = context?.agentRegistry ?? AgentRegistry.global();
 		const pid = crossInstance ? pidTarget(url) : undefined;
 		if (pid && !pid.local) return this.#resolvePeer(url, pid);
-		return this.#resolveOutput(url, {
-			outputId: pid ? (pid.address.id ?? MAIN_AGENT_ID) : outputId,
-			segments: pid ? pid.segments : url.pathname.split("/").filter(Boolean).map(decodeSegment),
-			...(await this.#outputScope(context)),
-			registry,
-		});
+		const id = pid ? (pid.address.id ?? MAIN_AGENT_ID) : outputId;
+		return boundedAgentRead(outputId, context?.signal, async stop =>
+			this.#resolveOutput(url, {
+				outputId: id,
+				segments: pid ? pid.segments : url.pathname.split("/").filter(Boolean).map(decodeSegment),
+				...(await this.#outputScope(context, id, registry, stop)),
+				registry,
+			}),
+		);
 	}
 
 	/**
@@ -761,17 +899,29 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	 * `Main` ref can belong to the other root, whose dir would otherwise win
 	 * the first-hit id map for a shared id. No caller session file: keep the
 	 * pre-existing global scan untouched.
+	 *
+	 * A subagent `id` that `refs` holds in the caller's own tree is looked for in
+	 * its own output dir alone ({@link callerTreeScope}), with nothing asked of
+	 * the store. Once `stop` aborts, a roster lookup the store answers late lists
+	 * nothing: the read that asked for it stopped waiting.
 	 */
-	async #outputScope(context: ResolveContext | undefined): Promise<Pick<OutputTarget, "dirs" | "root" | "storage">> {
+	async #outputScope(
+		context: ResolveContext | undefined,
+		id: string,
+		refs: AgentRegistryApi,
+		stop: AbortSignal,
+	): Promise<Pick<OutputTarget, "dirs" | "root" | "storage">> {
 		const storage = callerTranscriptStorage(context);
+		const callerTree = callerTreeScope(refs, refs.get(id), context?.sessionFile, storage);
+		if (callerTree) return { dirs: [callerTree.dir], root: callerTree.tree, storage };
 		const registry = (storage && context?.agentRegistry) || AgentRegistry.global();
 		const root = context?.sessionFile
-			? await ensurePersistedRoster(registry, context.sessionFile, storage)
+			? await requirePersistedRoster(registry, context.sessionFile, storage)
 			: undefined;
+		stop.throwIfAborted();
 		const preferredDir = root?.slice(0, -6);
-		if (!storage) return { dirs: artifactsDirsFromRegistry({ preferredDir }), root };
-		const dirs = new Set<string>();
-		if (preferredDir) dirs.add(preferredDir);
+		if (!storage || !preferredDir) return { dirs: artifactsDirsFromRegistry({ preferredDir }), root, storage };
+		const dirs = new Set([preferredDir]);
 		for (const ref of registry.list()) {
 			if (ref.kind === "sub" && ref.sessionFile && isTranscriptRefInScope(ref, root, storage)) {
 				dirs.add(path.dirname(ref.sessionFile));

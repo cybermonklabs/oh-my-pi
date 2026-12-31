@@ -1,5 +1,9 @@
 import { describe, expect, it, spyOn } from "bun:test";
-import { defaultConvertToLlm } from "@oh-my-pi/pi-agent-core/compaction";
+import {
+	DEFAULT_COMPACTION_SETTINGS,
+	defaultConvertToLlm,
+	prepareCompaction,
+} from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { convertToLlm, LIVE_DELEGATION_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -9,6 +13,9 @@ import type {
 	SessionEntry,
 	SessionMessageEntry,
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 
 const T = "2025-01-01T00:00:00Z";
@@ -148,7 +155,11 @@ const collapsed = (entries: SessionEntry[]) =>
 	buildSessionContext(entries, undefined, undefined, { transcript: true, collapseCompactedHistory: true });
 
 function texts(ctx: SessionContext): string[] {
-	return ctx.messages.map(m => {
+	return messageTexts(ctx.messages);
+}
+
+function messageTexts(messages: SessionContext["messages"]): string[] {
+	return messages.map(m => {
 		if ("summary" in m) return `summary:${m.summary}`;
 		if (m.role === "user") return typeof m.content === "string" ? m.content : m.role;
 		if (m.role === "assistant") return m.content.map(b => (b.type === "text" ? b.text : b.type)).join("|");
@@ -348,6 +359,74 @@ describe("buildSessionContext", () => {
 			expect(roles(ctx)).toEqual(["compactionSummary", "assistant"]);
 			expect(summaryAt(ctx).providerPayload).toMatchObject({ signature: "sig" });
 			expect(summaryAt(ctx).historyRewriteAt).toBeLessThan(new Date(newTurn.timestamp).getTime());
+		});
+
+		// What a compaction names: the last entry its snapshot covers, or the first one it keeps.
+		const NAMED = {
+			OpenAI: {
+				firstKeptEntryId: "",
+				providerReplayThroughEntryId: "2",
+				preserveData: {
+					openaiRemoteCompaction: { provider: "openai", replacementHistory: [{ type: "compaction" }] },
+				},
+			},
+			Anthropic: {
+				firstKeptEntryId: "",
+				providerReplayThroughEntryId: "2",
+				preserveData: { anthropicCompaction: { provider: "anthropic", content: "Summary", signature: "sig" } },
+			},
+			local: { firstKeptEntryId: "3" },
+		};
+		const UNCOVERED = ["asked meanwhile", "answered meanwhile", "asked again"];
+
+		/** What the request sends, and what the next compaction summarizes, once a session whose line `damaged` is cut short is opened. */
+		async function reopened(named: Partial<CompactionEntry>, damaged?: number) {
+			using dir = TempDir.createSync("@omp-damaged-branch-");
+			const lines = [
+				{ type: "session", version: 3, id: Bun.randomUUIDv7(), timestamp: T, cwd: dir.path() },
+				msg("1", null, "user", "covered"),
+				msg("2", "1", "assistant", "its answer"),
+				msg("3", "2", "user", UNCOVERED[0]!),
+				msg("4", "3", "assistant", UNCOVERED[1]!),
+				msg("5", "4", "user", UNCOVERED[2]!),
+				{ ...compaction("6", "5", "Summary", ""), ...named },
+				msg("7", "6", "user", "after compact"),
+			].map(entry => JSON.stringify(entry));
+			if (damaged !== undefined) lines[damaged] = lines[damaged]!.slice(0, 40);
+			const file = dir.join("session.jsonl");
+			await Bun.write(file, `${lines.join("\n")}\n`);
+			const manager = await SessionManager.open(file, dir.path(), new FileSessionStorage(), {
+				suppressBreadcrumb: true,
+			});
+			const sent = texts(manager.buildSessionContext());
+			const next = prepareCompaction(manager.getBranch(), { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 1 });
+			await manager.close();
+			// Read after the close, as by a summary still running then: a turn that is not summarized yet stays in memory.
+			return { sent, summarized: messageTexts(next?.messagesToSummarize ?? []) };
+		}
+
+		for (const [kind, named] of Object.entries(NAMED)) {
+			it.each([
+				["no line", undefined, UNCOVERED],
+				["the last covered line", 2, UNCOVERED],
+				["the first line after it", 3, UNCOVERED.slice(1)],
+				["a later line", 4, UNCOVERED.slice(2)],
+			])(
+				`sends, and gives the next compaction, each loaded turn that a compaction (${kind}) does not cover, with %s damaged`,
+				async (_, damaged, uncovered) => {
+					expect(await reopened(named, damaged)).toEqual({
+						sent: ["summary:Summary", ...uncovered, "after compact"],
+						summarized: uncovered,
+					});
+				},
+			);
+		}
+
+		it("keeps no turn before a compaction that names an entry a whole branch lacks", async () => {
+			expect(await reopened({ firstKeptEntryId: "absent" })).toEqual({
+				sent: ["summary:Summary", "after compact"],
+				summarized: [],
+			});
 		});
 
 		it("keeps context notes behind a native Anthropic summary so its block opens the request", () => {
@@ -555,6 +634,23 @@ describe("buildSessionContext", () => {
 			msg("4", "3", "assistant", "kept response"),
 			compaction("5", "4", "Compacted", "3"),
 		];
+
+		it("shows turns appended during native compaction after an empty-tail snapshot", () => {
+			const transcript = collapsed([
+				msg("1", null, "user", "summarized question"),
+				msg("2", "1", "assistant", "summarized response"),
+				msg("3", "2", "user", "question during compaction"),
+				msg("4", "3", "assistant", "response during compaction"),
+				{ ...nativeCompaction("5", "4", "Snapshot summary", ""), providerReplayThroughEntryId: "2" },
+				msg("6", "5", "user", "after compact"),
+			]);
+			expect(texts(transcript)).toEqual([
+				"question during compaction",
+				"response during compaction",
+				"summary:Snapshot summary",
+				"after compact",
+			]);
+		});
 
 		it("marks the first post-compaction assistant, not the kept one, as cache miss", () => {
 			const transcript = collapsed([

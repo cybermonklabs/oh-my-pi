@@ -57,12 +57,14 @@ export function wrapStreamFnWithBlobUrlFallback(
 						continue;
 					}
 					// A request over the context window fails whatever carries its images, and inline data only
-					// makes it larger: that error goes to the caller's overflow recovery as it is.
+					// makes it larger: that error goes to the caller's overflow recovery as it is. OpenAI's
+					// `cyber_policy` refusal judges the content, not the image source.
 					if (
 						event.type === "error" &&
 						!sawAttemptContent &&
 						event.error.stopReason === "error" &&
-						!AIError.isContextOverflow(event.error, model.contextWindow ?? undefined)
+						!AIError.isContextOverflow(event.error, model.contextWindow ?? undefined) &&
+						!AIError.isCyberPolicyRefusal(event.error)
 					) {
 						const fallback = clampProviderContextImageBytes(
 							await broker.fallbackContext(attemptContext, model),

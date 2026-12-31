@@ -23,6 +23,7 @@
  * focused kind's widget (an editor turns them into `edit` events); clicks
  * resolve through the last frame's hit regions.
  */
+import { interceptInput } from "../driver/input/dispatch";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 import type {
 	FramePlan,
@@ -80,6 +81,8 @@ import "./painters";
 
 /** Tick of a block drawing smooth motion (a shimmer sweep), ms. */
 const SMOOTH_TICK_MS = 1000 / 20;
+/** How often the minute clock of age labels moves (see {@link PaintContext.minute}), ms. */
+const MINUTE_MS = 60_000;
 
 /**
  * Where a session draws: `inline` on the normal screen (settled blocks retire into terminal
@@ -507,6 +510,9 @@ export class TermBackend {
 	// A content frame can absorb a tick in the same millisecond as the last sample. Clock readers
 	// still have to run to renew their request for ticks, even if the wall time hasn't changed.
 	readonly #clock: Signal<number> = signal(Date.now(), { equals: false });
+	/** Bumped once a minute while painters read it: the clock of age labels (see {@link PaintContext.minute}). */
+	readonly #minute: Signal<number> = signal(0);
+	#minuteTimer: Timer | undefined;
 	/** The hit under the pointer, from the last mouse report. */
 	readonly #hover: Signal<PointerHover | null> = signal<PointerHover | null>(null);
 	readonly #hyperlinks: Signal<boolean>;
@@ -600,6 +606,12 @@ export class TermBackend {
 				this.#scheduleTick(smooth === true);
 				return (options.clock ?? this.#clock)();
 			},
+			minute: () => {
+				if (options.clock) return options.clock();
+				this.#scheduleMinute();
+				this.#minute();
+				return Date.now();
+			},
 			focus: options.surface.focused,
 			reduceMotion: options.reduceMotion ?? (() => false),
 			spinnerInterval: () => read(options.spinnerInterval ?? DEFAULT_SPINNER_INTERVAL_MS),
@@ -616,6 +628,8 @@ export class TermBackend {
 		this.#running = true;
 		this.#pointerFocused = true;
 		this.#clock.set(Date.now());
+		// Restarted: age labels painted before the stop catch up (and their reads arm the minute timer again).
+		this.#minute.set(untrack(this.#minute) + 1);
 		// Restarted (after a suspend): what the terminal holds is unknown, history is written again.
 		this.#pin = undefined;
 		if (this.#committed.size > 0 || this.#emitted.size > 0) this.#requestReplay();
@@ -650,8 +664,10 @@ export class TermBackend {
 		this.#closeSearch();
 		clearTimeout(this.#frame);
 		clearTimeout(this.#tick);
+		clearTimeout(this.#minuteTimer);
 		this.#frame = undefined;
 		this.#tick = undefined;
+		this.#minuteTimer = undefined;
 		this.#frameRequested = false;
 		for (const off of this.#unsubscribe.splice(0)) off();
 		this.#disposeWatch?.();
@@ -933,6 +949,19 @@ export class TermBackend {
 			this.#inTick = false;
 		}
 		if (this.#frameRequested) this.#present();
+	};
+
+	/** Arm the minute for a painter that read it. The timer does not keep the process alive. */
+	#scheduleMinute(): void {
+		if (!this.#running || this.#minuteTimer !== undefined) return;
+		this.#minuteTimer = setTimeout(this.#onMinute, MINUTE_MS);
+		this.#minuteTimer.unref?.();
+	}
+
+	readonly #onMinute = (): void => {
+		this.#minuteTimer = undefined;
+		// Readers repaint and read the clock again, which arms the next minute; with none it stays unarmed.
+		this.#minute.set(untrack(this.#minute) + 1);
 	};
 
 	#paint(node: UiNode, width: number, height?: number): Block {
@@ -1810,7 +1839,7 @@ export class TermBackend {
 			this.#pointerFocused = event.focused;
 			if (!event.focused && this.#window) this.clearHover();
 		} else if (event.type === "mouse" && this.#window && !this.#acceptsMouse(event.mouse)) return;
-		if (!this.#searchInput(event) && !(intercept && this.#options.intercept?.(event))) this.#onInput(event);
+		if (!this.#searchInput(event) && !(intercept && interceptInput(this.#options, event))) this.#onInput(event);
 	}
 
 	/**

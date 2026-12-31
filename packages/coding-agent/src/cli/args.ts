@@ -37,6 +37,7 @@ export interface Args extends TableFlagFields {
 	thinking?: ConfiguredThinkingLevel;
 	serviceTier?: ServiceTierOpenAISettingValue;
 	resume?: string | true;
+	resumeInCwd?: boolean;
 	/** `--restore`: resume the session {@link resume} names, then go on with what its last process left unfinished. */
 	restore?: boolean;
 	mode?: Mode;
@@ -113,6 +114,23 @@ export function validateRestoreLaunch(args: Args, interactive: boolean): void {
 			"--restore resumes one existing session (no continue, fork, import, goal, or --no-session).",
 		);
 	}
+}
+
+/** Reject session selectors that cannot use the session `--session-id` names. */
+export function validateSessionIdLaunch(args: Args): void {
+	if (args.sessionId === undefined) return;
+	const selectors: ReadonlyArray<readonly [boolean, string]> = [
+		[args.restore === true, "--restore"],
+		[args.resume !== undefined, "--resume"],
+		[args.continue === true, "--continue"],
+		[args.fromClaude === true, "--from-claude"],
+		[args.fromCodex === true, "--from-codex"],
+		[args.fromAgy === true, "--from-agy"],
+		[args.mode === "acp", "--mode acp"],
+	];
+	const other = selectors.find(([given]) => given)?.[1];
+	if (other === undefined) return;
+	throw new CliUsageError(`--session-id cannot be combined with ${other}.`);
 }
 
 /** Reject a `--restore` launch carrying a prompt. Runs on the extension-aware reparse, where positionals are settled. */
@@ -254,6 +272,9 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 				// The flag-looking token is still its (rejected) value: `--preset --profile work` must
 				// not activate a profile.
 				if (hasValue) i++;
+			} else if (arg === "--session-id") {
+				// A missing id must not silently start a session under a generated one.
+				throw new CliUsageError("--session-id requires a UUID.");
 			}
 		} else if (Object.hasOwn(OPTIONAL_FLAGS, arg)) {
 			const config = OPTIONAL_FLAGS[arg];

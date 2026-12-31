@@ -25,6 +25,7 @@ import {
 import type { ReadToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/read";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { hideUncoveredGlyph, UNCOVERED_GLYPH } from "./helpers/uncovered-glyph";
 
 /**
  * Token-dense deterministic word salad: each word is `w` + ≤5 digits, ~7
@@ -182,8 +183,9 @@ const thinkingKept = (messages: Message[]) =>
 
 describe("SnapcompactInlineTransformer", () => {
 	it("keeps the system prompt and tool output as text when no face covers them", async () => {
-		// U+0378 is unassigned: no face covers it, and half the text past the ? fallback's share keeps it all as text.
-		const text = `${LARGE}${"\u{378}".repeat(LARGE.length)}`;
+		// Half the text is a glyph no face covers, past the ? fallback's share, so it all stays text.
+		hideUncoveredGlyph();
+		const text = `${LARGE}${UNCOVERED_GLYPH.repeat(LARGE.length)}`;
 		const context = { systemPrompt: [text], messages: [userMessage("go"), toolResult("call_1", text)] };
 		const model = makeModel();
 		const render = spyOn(snapcompact, "renderMany");

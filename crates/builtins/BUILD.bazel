@@ -1,6 +1,6 @@
 load("@bazel_skylib//rules:native_binary.bzl", "native_test")
 load("@crates//:defs.bzl", "aliases", "all_crate_deps")
-load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_doc_test", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -120,6 +120,8 @@ rust_library(
     aliases = aliases(),
     compile_data = glob([
         "src/*.txt",
+        # GNU cp's recorded probe matrix.
+        "src/*.txt.zst",
         # The `file` magic database and rule order.
         "src/file/magic*",
         # Embedded Perl modules.
@@ -157,8 +159,18 @@ rust_library(
 # target's test binary, so the two cannot differ in what they build.
 _FOREIGN_OWNER_TESTS = "::foreign_owner::"
 
+# The gate's libtest-bound.py fails a test by name at its nextest bound:
+# 240 s normally, 300 s per cp probe-matrix piece and 60 s per symlink-swap
+# piece. Bazel must allow twice the longest correct run and leave the
+# longest per-test bound after it. When the matrix was one 1,200 s test,
+# the longest of three 2026-11-26 runs took 197.0 s:
+# max(2 x 197.0, 197.0 + 1,200) = 1,397 s, requiring "eternal" (3,600 s).
+# With the 300 s pieces, "long" would cover the longest later correct run
+# (312.6 s, run 46072839846): 625.2 s. "eternal" stays as a hang bound;
+# the per-test bounds fail first and name the test.
 rust_test(
     name = "builtins_test",
+    timeout = "eternal",
     args = [
         "--skip",
         _FOREIGN_OWNER_TESTS,
@@ -168,7 +180,10 @@ rust_test(
     data = glob(["src/perl/tests/corpus/**"]),
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
-    deps = all_crate_deps(normal_dev = True) + ["//crates/vendor/grep-searcher"],
+    deps = all_crate_deps(normal_dev = True) + [
+        "//crates/shell",
+        "//crates/vendor/grep-searcher",
+    ],
 )
 
 native_test(
@@ -181,4 +196,12 @@ native_test(
         "@platforms//os:windows": ["@platforms//:incompatible"],
         "//conditions:default": [],
     }),
+)
+
+# rustdoc compiles the crate's sources too, so it takes the same list.
+rust_doc_test(
+    name = "builtins_doc_test",
+    crate = ":builtins",
+    crate_features = _BUILTINS_FEATURES,
+    deps = all_crate_deps(normal_dev = True),
 )

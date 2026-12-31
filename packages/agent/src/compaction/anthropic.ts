@@ -247,6 +247,7 @@ export interface AnthropicNativeCompactionOptions
 			| "promptCacheKey"
 			| "providerSessionState"
 			| "maxInFlightRequests"
+			| "retryRateLimits"
 			| "forceReasoningOff"
 			| "omitDemotedReasoning"
 		>,
@@ -297,6 +298,7 @@ export async function requestAnthropicNativeCompaction(
 			promptCacheKey: options.promptCacheKey,
 			providerSessionState: options.providerSessionState,
 			maxInFlightRequests: options.maxInFlightRequests,
+			retryRateLimits: options.retryRateLimits,
 			cursorRole: "fork",
 			forceReasoningOff: options.forceReasoningOff,
 			omitDemotedReasoning: options.omitDemotedReasoning,
@@ -314,9 +316,12 @@ export async function requestAnthropicNativeCompaction(
 	}
 	if (response.stopReason === "error") {
 		const message = `Anthropic compaction failed: ${response.errorMessage ?? "unknown error"}`;
-		throw response.errorStatus === undefined
-			? new Error(message)
-			: new AIError.ProviderHttpError(message, response.errorStatus);
+		const error =
+			response.errorStatus === undefined
+				? new Error(message)
+				: new AIError.ProviderHttpError(message, response.errorStatus);
+		if (response.heldByModelCallGuard) AIError.markHeldModelCall(error);
+		throw error;
 	}
 	const payload = response.providerPayload;
 	if (

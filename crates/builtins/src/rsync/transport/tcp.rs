@@ -559,6 +559,8 @@ fn sock_exec(
 	{
 		use std::os::fd::OwnedFd;
 		let mut cmd = cmd;
+		// On Linux the connect program gets the OOM adjustment and the nice value of tool processes.
+		crate::host::tool_process(&mut cmd, None, crate::host::ToolEnv::Cleared);
 		let (ours, theirs) = socketpair_tcp(&cancel).map_err(|err| {
 			if is_cancel(&err) {
 				RsyncError::cancelled()
@@ -575,6 +577,7 @@ fn sock_exec(
 		let ctl = ConnCtl::default();
 		let child = match spawned {
 			Ok(child) => {
+				crate::host::lower_tool_priority(child.id());
 				Some(super::ChildGuard::new(env, child, Arc::clone(&cancel), false, role))
 			}
 			// The program could not start: upstream's helper exits at once and

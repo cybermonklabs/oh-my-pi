@@ -179,6 +179,39 @@ describe("reactive tracking", () => {
 		});
 	});
 
+	it("runs every effect of one write, however many there are", () => {
+		createRoot(dispose => {
+			const s = signal(0);
+			let runs = 0;
+			for (let i = 0; i < 100_001; i++) {
+				effect(() => {
+					s();
+					runs++;
+				});
+			}
+			runs = 0;
+			s.set(1);
+			expect(runs).toBe(100_001);
+			dispose();
+		});
+	});
+
+	it("ends a flush in which two effects keep waking each other", () => {
+		createRoot(dispose => {
+			const looping = signal(false);
+			const a = signal(0);
+			const b = signal(0);
+			effect(() => {
+				if (looping()) b.set(a() + 1);
+			});
+			effect(() => {
+				if (looping()) a.set(b() + 1);
+			});
+			expect(() => looping.set(true)).toThrow("reactive flush did not settle");
+			dispose();
+		});
+	});
+
 	it("reruns effects in the order they subscribed, one that left and came back last", () => {
 		createRoot(dispose => {
 			const s = signal(0);

@@ -1,6 +1,7 @@
 import type { Agent } from "@oh-my-pi/pi-agent-core";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
+import { createCancelledKernelResult } from "../eval/executor-base";
 import { disposeVmContextsByOwner } from "../eval/js/context-manager";
 import { namespaceSessionId as namespaceJsSessionId } from "../eval/js";
 import { namespaceSessionId as namespacePythonSessionId } from "../eval/py";
@@ -26,6 +27,9 @@ export interface EvalRunnerHost {
 	extensionRunner(): ExtensionRunner | undefined;
 	evalToolSession?: ToolSession;
 	isStreaming(): boolean;
+	/** Undefined admits the cell at once; otherwise resolves once it may start, or false when it never may. */
+	admitCommand(signal: AbortSignal): Promise<boolean> | undefined;
+	commandPresentationScope(): () => boolean;
 	appendSessionMessage(message: PythonExecutionMessage): void;
 }
 
@@ -33,6 +37,8 @@ export interface PythonExecuteOptions {
 	excludeFromContext?: boolean;
 	/** Receives the `pythonExecution` message the cell is recorded as, once it is persisted or queued for a mid-turn flush. */
 	onRecorded?: (message: PythonExecutionMessage) => void;
+	/** The run starts now; the answer says whether its conversation is still the current one. */
+	onAdmitted?: (isCurrentConversation: () => boolean) => void;
 }
 
 /** Owns user-initiated Python execution and retained eval-kernel lifecycle. */
@@ -40,6 +46,7 @@ export class EvalRunner {
 	readonly #host: EvalRunnerHost;
 	readonly #kernelOwnerId: string;
 	#abortControllers = new Set<AbortController>();
+	#waitingControllers = new Set<AbortController>();
 	#pendingMessages: PythonExecutionMessage[] = [];
 	#activeExecutions = new Set<Promise<unknown>>();
 	#disposing = false;
@@ -58,10 +65,25 @@ export class EvalRunner {
 		onChunk?: (chunk: string) => void,
 		options?: PythonExecuteOptions,
 	): Promise<PythonResult> {
-		const excludeFromContext = options?.excludeFromContext === true;
-		const cwd = this.#host.sessionManager.getCwd();
 		this.assertExecutionAllowed();
 		const abortController = new AbortController();
+		this.#waitingControllers.add(abortController);
+		try {
+			while (!this.#disposing && !abortController.signal.aborted) {
+				const admission = this.#host.admitCommand(abortController.signal);
+				if (!admission) break;
+				if (!(await admission)) {
+					abortController.abort();
+					break;
+				}
+			}
+			if (abortController.signal.aborted || this.#disposing) return createCancelledKernelResult("");
+		} finally {
+			this.#waitingControllers.delete(abortController);
+		}
+		options?.onAdmitted?.(this.#host.commandPresentationScope());
+		const excludeFromContext = options?.excludeFromContext === true;
+		const cwd = this.#host.sessionManager.getCwd();
 		const execution = (async (): Promise<PythonResult> => {
 			const extensionRunner = this.#host.extensionRunner();
 			if (extensionRunner?.hasHandlers("user_python")) {
@@ -142,9 +164,20 @@ export class EvalRunner {
 		}
 	}
 
-	/** Cancels every running Python execution. */
-	abort(): void {
+	/** Cancels every running Python execution and, unless `activeOnly`, every one that still waits for its admission. */
+	abort(options?: { activeOnly?: boolean }): void {
 		for (const abortController of this.#abortControllers) abortController.abort();
+		if (!options?.activeOnly) this.#cancelWaiting();
+	}
+
+	#cancelWaiting(): void {
+		for (const controller of this.#waitingControllers) controller.abort();
+		this.#waitingControllers.clear();
+	}
+
+	/** Whether a Python execution waits for its admission. */
+	get isWaiting(): boolean {
+		return this.#waitingControllers.size > 0;
 	}
 
 	/** Whether a Python execution is currently running. */
@@ -180,6 +213,7 @@ export class EvalRunner {
 	/** Prevents new Python executions before asynchronous disposal starts. */
 	beginDispose(): void {
 		this.#disposing = true;
+		this.#cancelWaiting();
 		this.#disposeStarted.resolve();
 	}
 

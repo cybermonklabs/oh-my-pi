@@ -40,6 +40,7 @@ import * as AIError from "./error";
 import { ProviderHttpError } from "./error";
 import { assertProviderEnabled } from "./registry/oauth";
 import { isConcurrencyCapExclusion, isUsageLimitOutcome } from "./error/rate-limit";
+import { heldModelCall } from "./model-call-guard";
 import type { BedrockOptions } from "./providers/amazon-bedrock";
 import { mergeHeaders } from "./providers/anthropic-headers";
 import { reachesOfficialEndpoint } from "./providers/anthropic-state";
@@ -58,6 +59,7 @@ import { streamKimi } from "./providers/kimi";
 import type { KiroOptions } from "./providers/kiro/stream";
 import type { OllamaChatOptions } from "./providers/ollama";
 import type { OpenAICompletionsOptions } from "./providers/openai-completions";
+import { withOpenAIVendorBaseUrl } from "./providers/openai-vendor-model";
 import { streamPiNative } from "./providers/pi-native-client";
 import { streamSynthetic } from "./providers/synthetic";
 import {
@@ -101,7 +103,7 @@ import { withResolvedHeaders } from "./utils/model-headers";
 import { withResponseCredential } from "./utils/provider-response";
 import { withThinkingLoopGuard } from "./utils/thinking-loop";
 import { withDefusedToolMarkup } from "./utils/tool-markup-defuse";
-import { withTransportFetch } from "./utils/transport-fetch";
+import { bindHeldDispatchSlot, withTransportFetch } from "./utils/transport-fetch";
 
 function isGoogleVertexAuthenticatedModel(model: Model<Api>): boolean {
 	return (
@@ -353,7 +355,10 @@ export const __providerInFlightForTesting = {
 };
 
 function withProviderInFlightLimit<
-	TOptions extends Pick<StreamOptions, "signal" | "maxInFlightRequests" | "beforeDispatch" | "headers"> & {
+	TOptions extends Pick<
+		StreamOptions,
+		"signal" | "maxInFlightRequests" | "beforeDispatch" | "routeChosen" | "headers"
+	> & {
 		apiKey?: ApiKey;
 		extraHeaders?: Record<string, string>;
 	},
@@ -377,8 +382,11 @@ function withProviderInFlightLimit<
 	const policy = planCapExempt ? undefined : authPolicyFor(model.provider);
 	const limit = resolveProviderInFlightLimit(model.provider, policy?.maxInFlight, options);
 	if (limit === undefined) {
-		options?.beforeDispatch?.();
-		return healLeakedThinking(model, context, dispatch(false));
+		const held = options?.beforeDispatch?.();
+		// Asked after the hold: a model can start to cool while the call waits.
+		const start = () =>
+			heldModelCall(model, held ? undefined : options) ?? healLeakedThinking(model, context, dispatch(false));
+		return held ? dispatchAfterHold(held, start) : start();
 	}
 	const sharedScope =
 		policy?.maxInFlight !== undefined
@@ -392,13 +400,34 @@ function withProviderInFlightLimit<
 			release?.();
 			release = undefined;
 		};
+		let unbindSlot: (() => void) | undefined;
 		try {
 			release = await acquireProviderSlot(model.provider, limit, options?.signal, sharedScope);
 			if (options?.signal?.aborted) {
 				throw options.signal.reason ?? new AIError.AbortError("Provider request aborted before dispatch");
 			}
-			options?.beforeDispatch?.();
-			const inner = healLeakedThinking(model, context, dispatch(true));
+			const held = options?.beforeDispatch?.();
+			if (held) {
+				// A held dispatch waits without its slot, so requests that share the slot keep going.
+				releaseOnce();
+				await held;
+				release = await acquireProviderSlot(model.provider, limit, options?.signal, sharedScope);
+				if (options?.signal?.aborted) {
+					throw options.signal.reason ?? new AIError.AbortError("Provider request aborted before dispatch");
+				}
+			}
+			// A provider retry held in the transport fetch gives up the slot the same way.
+			unbindSlot = bindHeldDispatchSlot(options?.beforeDispatch, {
+				yield: () => {
+					releaseOnce();
+					return async () => {
+						release = await acquireProviderSlot(model.provider, limit, options?.signal, sharedScope);
+					};
+				},
+			});
+			// Asked after the last wait, for the slot or on the hold: a model can start to cool meanwhile.
+			const inner =
+				heldModelCall(model, held ? undefined : options) ?? healLeakedThinking(model, context, dispatch(true));
 			let terminalEvent: AssistantMessageEvent | undefined;
 			for await (const event of inner) {
 				if (event.type === "done" || event.type === "error") {
@@ -422,6 +451,39 @@ function withProviderInFlightLimit<
 			}
 		} catch (error) {
 			releaseOnce();
+			if (!outer.done) outer.fail(error);
+		} finally {
+			unbindSlot?.();
+		}
+	})();
+	return outer;
+}
+
+/**
+ * Starts `start` once `held` (what a `beforeDispatch` hook returned) settles, relaying its events. A rejected
+ * hold fails the stream with its reason, and nothing is sent.
+ */
+function dispatchAfterHold(held: Promise<void>, start: () => AssistantMessageEventStream): AssistantMessageEventStream {
+	const outer = new AssistantMessageEventStream();
+	void (async () => {
+		try {
+			await held;
+			const inner = start();
+			let terminalEvent: AssistantMessageEvent | undefined;
+			for await (const event of inner) {
+				if (event.type === "done" || event.type === "error") {
+					terminalEvent = event;
+					break;
+				}
+				outer.push(event);
+				if (outer.done) return;
+			}
+			const result = await inner.result();
+			if (!outer.done) {
+				if (terminalEvent) outer.push(terminalEvent);
+				else outer.end(result);
+			}
+		} catch (error) {
 			if (!outer.done) outer.fail(error);
 		}
 	})();
@@ -537,7 +599,11 @@ export function stream<TApi extends Api>(
 	context: Context,
 	options?: OptionsForApi<TApi>,
 ): AssistantMessageEventStream {
-	return withThinkingLoopGuard(model, context, options, (ctx, opts) => streamUnguarded(model, ctx, opts));
+	model = withOpenAIVendorBaseUrl(model);
+	return (
+		heldModelCall(model, options) ??
+		withThinkingLoopGuard(model, context, options, (ctx, opts) => streamUnguarded(model, ctx, opts))
+	);
 }
 
 /** {@link stream} without the loop guard; {@link streamSimple} guards the whole request itself. */
@@ -603,10 +669,13 @@ function streamDispatch<TApi extends Api>(
 	// A provider hook owns every request to the provider, ahead of api-level dispatch.
 	const hooks = getProviderHooks(model.provider);
 	if (hooks?.stream) {
-		const prepared = prepareProviderRequest(model, requestOptions as StreamOptions);
-		return hooks.stream(prepared.model, context, {
-			...prepared.options,
-			apiKey: prepared.options.apiKey || getEnvApiKey(prepared.model.provider),
+		const { model: hookModel, options: prepared } = prepareProviderRequest(model, requestOptions as StreamOptions);
+		const { onSend, ...hookOptions } = prepared;
+		// What the hook does with the request is out of view, so handing it over is its send.
+		if (!prepared.signal?.aborted) onSend?.(hookModel);
+		return hooks.stream(hookModel, context, {
+			...hookOptions,
+			apiKey: hookOptions.apiKey || getEnvApiKey(hookModel.provider),
 			waitForTerminalDrain: limited,
 		});
 	}
@@ -787,6 +856,7 @@ function isRetryableUpstreamError(
 	status: number | undefined,
 	message: string | undefined,
 ): boolean {
+	if (AIError.isHeldModelCall(error)) return false;
 	// A signed-content rejection replays identically on any credential, whatever quota wording rides along.
 	if (AIError.isSignedContentRejection(model.api, { errorStatus: status, errorMessage: message })) return false;
 	if (AIError.isAuthRetryableError(error)) return true;
@@ -795,10 +865,10 @@ function isRetryableUpstreamError(
 	if (AIError.isOpenCodeFreeTierGateMessage(message)) return false;
 	// 401 means the credential is bad; 403 is its valid-token twin (access
 	// denied by plan, model policy, or org restriction — a sibling account may
-	// not share it). Explicit account-scoped policy errors such as Codex
-	// `cyber_policy` are likewise rotatable. A denial of only the requested
-	// model (Codex ChatGPT account, Cursor plan, Anthropic model-not-found 404,
-	// agy `Unknown model ID`, Gemini per-user quota model refusal) is rotatable
+	// not share it). Explicit account-scoped policy errors are likewise
+	// rotatable. A denial of only the requested model (Codex ChatGPT account,
+	// Cursor plan, Anthropic model-not-found 404, agy `Unknown model ID`,
+	// Gemini per-user quota model refusal) is rotatable
 	// when its provider and requested model match.
 	// Usage-limit phrasing (Codex's
 	// "You have hit your ChatGPT usage limit", Anthropic's "usage_limit_reached",
@@ -896,8 +966,12 @@ export function streamSimple<TApi extends Api>(
 	context: Context,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
-	return withThinkingLoopGuard(model, context, withInferenceSessionId(options), (ctx, opts) =>
-		streamSimpleAttempt(model, ctx, opts),
+	model = withOpenAIVendorBaseUrl(model);
+	return (
+		heldModelCall(model, options) ??
+		withThinkingLoopGuard(model, context, withInferenceSessionId(options), (ctx, opts) =>
+			streamSimpleAttempt(model, ctx, opts),
+		)
 	);
 }
 
@@ -1250,15 +1324,18 @@ function streamSimpleRoute<TApi extends Api>(
 	// GitLab Duo Workflow - IDE workflow protocol + WebSocket action bridge
 	if (model.api === "gitlab-duo-agent") {
 		// Does not route through withProviderInFlightLimit, so heal explicitly.
-		requestOptions.beforeDispatch?.();
-		return healLeakedThinking(
-			model,
-			context,
-			streamGitLabDuoWorkflow(model as Model<"gitlab-duo-agent">, context, {
-				...requestOptions,
-				apiKey,
-			}),
-		);
+		const held = requestOptions.beforeDispatch?.();
+		const start = () =>
+			heldModelCall(model, held ? undefined : requestOptions) ??
+			healLeakedThinking(
+				model,
+				context,
+				streamGitLabDuoWorkflow(model as Model<"gitlab-duo-agent">, context, {
+					...requestOptions,
+					apiKey,
+				}),
+			);
+		return held ? dispatchAfterHold(held, start) : start();
 	}
 
 	// Kimi Code managed endpoint (`kimi-code-endpoint` axis) - route to the
@@ -1641,6 +1718,17 @@ function mapGoogleGenerateContentOptions<TApi extends "google-generative-ai" | "
 	});
 }
 
+/**
+ * Whether a request to `model` reports its send through `onSend`. OpenAI Responses calls `onPayload` before the
+ * WebSocket handshake it may await, GitLab Duo Agent starts its reply while it still sets its workflow up, and a
+ * pi-native request never calls it on this side of the wire. A provider hook takes the request out of view, so the
+ * hand-over is its send.
+ */
+export function reportsSend(model: Model<Api>): boolean {
+	if (model.transport === "pi-native" || getProviderHooks(model.provider)?.stream) return true;
+	return model.api === "openai-responses" || model.api === "gitlab-duo-agent";
+}
+
 function mapOptionsForApi<TApi extends Api>(
 	model: Model<TApi>,
 	rawOptions?: SimpleStreamOptions,
@@ -1673,6 +1761,7 @@ function mapOptionsForApi<TApi extends Api>(
 		headers: options?.headers,
 		initiatorOverride: options?.initiatorOverride,
 		maxRetryDelayMs: options?.maxRetryDelayMs,
+		retryRateLimits: options?.retryRateLimits,
 		metadata: options?.metadata,
 		taskBudget: options?.taskBudget,
 		sessionId: options?.sessionId,
@@ -1690,7 +1779,10 @@ function mapOptionsForApi<TApi extends Api>(
 		liveSteering: options?.liveSteering,
 		maxInFlightRequests: options?.maxInFlightRequests,
 		beforeDispatch: options?.beforeDispatch,
+		routeChosen: options?.routeChosen,
 		onPayload: options?.onPayload,
+		onSend: options?.onSend,
+		onWireRequest: options?.onWireRequest,
 		onResponse: options?.onResponse,
 		onSseEvent: options?.onSseEvent,
 		onProviderRetry: options?.onProviderRetry,
@@ -1712,6 +1804,7 @@ function mapOptionsForApi<TApi extends Api>(
 		streamFunctionCallArguments: options?.streamFunctionCallArguments,
 		userProfileId: options?.userProfileId,
 		prewarm: options?.prewarm,
+		toolFreeTurn: options?.toolFreeTurn,
 		...simpleProviderOptions,
 	};
 

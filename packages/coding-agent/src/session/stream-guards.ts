@@ -10,7 +10,6 @@ import { logger, prompt } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import streamingEditRecoveryTemplate from "../prompts/system/streaming-edit-recovery.md" with { type: "text" };
 import type { CustomMessage } from "./messages";
-import type { SessionManager } from "./session-manager";
 import { SettingsToolCallLoopGuard } from "./settings-tool-call-loop-guard";
 import {
 	renderToolCallLoopRedirect,
@@ -42,13 +41,14 @@ const NO_CHANGES_PREVIEW_PREFIX = "No changes would be made";
 export interface StreamGuardsHost {
 	agent: Agent;
 	settings: Settings;
-	sessionManager: SessionManager;
 	isDisposed(): boolean;
 	promptGeneration(): number;
 	/** Monotonic per-prompt counter; changes on each user/agent prompt start. */
 	promptSequence(): number;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
 	schedulePostPromptTask(task: (signal: AbortSignal) => Promise<void>): void;
+	/** Stores a message appended to the agent's context without a `message_end`, in emission order. */
+	persistAppendedMessage(message: CustomMessage): void;
 }
 
 /** Guards streamed edit calls against invalid final previews. */
@@ -160,15 +160,16 @@ export class StreamingEditGuard {
 			if (signal.aborted || this.#host.isDisposed()) return;
 			if (this.#host.promptGeneration() !== generation || this.#host.promptSequence() !== sequence) return;
 			const content = prompt.render(streamingEditRecoveryTemplate, { diagnostic });
-			this.#host.agent.appendMessage({
+			const recovery: CustomMessage = {
 				role: "custom",
 				customType: STREAMING_EDIT_RECOVERY_TYPE,
 				content,
 				display: false,
 				attribution: "agent",
 				timestamp: Date.now(),
-			});
-			this.#host.sessionManager.appendCustomMessageEntry(STREAMING_EDIT_RECOVERY_TYPE, content, false);
+			};
+			this.#host.agent.appendMessage(recovery);
+			this.#host.persistAppendedMessage(recovery);
 			this.#host.emitNotice(
 				"info",
 				`Streaming edit preview failed; retrying with the error context (attempt ${attempt}/${STREAMING_EDIT_RECOVERY_LIMIT}).`,
@@ -217,12 +218,6 @@ export class LoopGuards {
 		};
 		messages.push(redirectMessage);
 		if (this.#host.agent.state.messages !== messages) this.#host.agent.appendMessage(redirectMessage);
-		this.#host.sessionManager.appendCustomMessageEntry(
-			TOOL_CALL_LOOP_REDIRECT_TYPE,
-			content,
-			false,
-			details,
-			"agent",
-		);
+		this.#host.persistAppendedMessage(redirectMessage);
 	}
 }

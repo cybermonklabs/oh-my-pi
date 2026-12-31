@@ -1,4 +1,5 @@
-import { expect, it } from "bun:test";
+import { describe, expect, it } from "bun:test";
+import type { SessionEntry } from "@oh-my-pi/pi-wire";
 import { renderToStaticMarkup } from "react-dom/server";
 import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE } from "../../coding-agent/src/session/compaction/labels";
 import { SHAKE_DELTA_TYPE } from "../../coding-agent/src/session/compaction/types";
@@ -115,6 +116,28 @@ it("recomputes visible compaction titles from recorded metadata without displayi
 	expect(countElements(html, ".tr-divider")).toBe(4);
 });
 
+it("shows home directories as ~ in late-diagnostics messages without changing them or other messages", () => {
+	const report = [
+		"Late LSP diagnostics arrived after the edit returned:",
+		"/home/alice/project/a.ts — diagnostics incomplete: biome: Biome executable not found for /home/alice/project: biome",
+	].join("\n");
+	const custom = { type: "custom_message", parentId: null, timestamp: TIMESTAMP, display: true } as const;
+	const block = { type: "text", text: report } as const;
+	const entries = [
+		{ ...custom, id: "late", customType: "lsp-late-diagnostic", content: report },
+		{ ...custom, id: "late-blocks", customType: "lsp-late-diagnostic", content: [block] },
+		{ ...custom, id: "other", customType: "other-notice", content: "Saved notes to /home/alice/project/notes.md" },
+	];
+	const html = render({ entries });
+	expect(html.split("~/project/a.ts — diagnostics incomplete")).toHaveLength(3);
+	expect(html.split("Biome executable not found for ~/project: biome")).toHaveLength(3);
+	expect(html).toContain("Saved notes to /home/alice/project/notes.md");
+	expect(html).not.toContain("/home/alice/project/a.ts");
+	expect(html).not.toContain("not found for /home/alice");
+	// The stored message, which the model also reads, keeps its paths.
+	expect(block.text).toBe(report);
+});
+
 it("follows the tail when live, but preserves manual scroll until the next reconnect", () => {
 	const element = { scrollTop: 0, scrollHeight: 1_000, clientHeight: 200 };
 	const lock = { current: false };
@@ -140,4 +163,34 @@ it("mounts only the newest 100 entries and offers the rest", () => {
 	expect(html).toContain("message-2-end");
 	expect(html).not.toContain("message-1-end");
 	expect(html).toContain("show 2 earlier");
+});
+
+describe("Transcript context-only entries", () => {
+	it("shows no row for a /clear boundary or a context notebook revision a host sends", () => {
+		const user = (id: string, content: string): SessionEntry => ({
+			type: "message",
+			id,
+			parentId: null,
+			timestamp: "2026-07-15T00:00:00Z",
+			message: { role: "user", content, timestamp: 1 },
+		});
+		const contextOnly: SessionEntry[] = [
+			{ type: "reset_boundary", id: "r1", parentId: "m1", timestamp: "2026-07-15T00:00:01Z" },
+			{
+				type: "custom",
+				customType: "experimental_context_notes",
+				id: "n1",
+				parentId: "r1",
+				timestamp: "2026-07-15T00:00:02Z",
+				data: { version: 1, text: "Keep the rollback plan." },
+			},
+		];
+		const shown = render({ entries: [user("m1", "before"), user("m2", "after")], working: false });
+		const html = render({
+			entries: [user("m1", "before"), ...contextOnly, user("m2", "after")],
+			working: false,
+		});
+		expect(html).toBe(shown);
+		expect(html).not.toContain("rollback plan");
+	});
 });

@@ -16,6 +16,8 @@ import { fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import * as catalogModels from "@oh-my-pi/pi-catalog/models";
 import { calculateUsageCost, getBundledModels } from "@oh-my-pi/pi-catalog/models";
+import { withEndpointDescription } from "@oh-my-pi/pi-catalog/provider-models/advertised-reasoning";
+import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import { writeThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
 import { type Api, type ModelSpec, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { finalizeCustomModel } from "@oh-my-pi/pi-coding-agent/config/custom-models";
@@ -1039,6 +1041,44 @@ describe("ModelRegistry", () => {
 		);
 	});
 
+	test.each([
+		["empty", ""],
+		["blank", " \t "],
+	])("a models.yml baseUrl that is %s is unset", async (_kind, unset) => {
+		const listed: string[] = [];
+		const fetch: FetchImpl = async input => {
+			const url = String(input);
+			if (url.endsWith("/models")) listed.push(url);
+			return Response.json({ data: [{ id: "gpt-5" }] });
+		};
+		const credentials = { ["api" + "Key"]: "TEST_KEY" };
+		const proxyRoot = "https://proxy.example/v1";
+		const registry = create(
+			{
+				openai: { baseUrl: unset, ...credentials },
+				proxy: {
+					baseUrl: proxyRoot,
+					...credentials,
+					api: "openai-completions",
+					models: [{ id: "proxied", baseUrl: unset }],
+				},
+			},
+			{ fetch },
+		);
+		await registry.refreshProvider("openai", "online");
+		expect({
+			error: registry.getError()?.message,
+			listed,
+			vendor: registry.find("openai", "gpt-5")?.baseUrl,
+			model: registry.find("proxy", "proxied")?.baseUrl,
+		}).toEqual({
+			error: undefined,
+			listed: ["https://api.openai.com/v1/models"],
+			vendor: "https://api.openai.com/v1",
+			model: proxyRoot,
+		});
+	});
+
 	describe("thinking metadata", () => {
 		test.each([false, true])(
 			"loads learned capabilities from the registry's scoped database (override=%s)",
@@ -1280,6 +1320,16 @@ describe("ModelRegistry", () => {
 			expect(message).toContain("providers.myprovider.compat.thinkingFormat");
 			expect(message).toContain("deepseek");
 			expect(invalid.find("myprovider", "my-model")).toBeUndefined();
+		});
+
+		test("a configured reasoning outranks an endpoint's stated lack of reasoning, also on a later rebuild", () => {
+			const bundled = catalogModels.getBundledModel("anthropic", "claude-haiku-5-5");
+			if (!bundled) throw new Error("Expected the bundled Haiku 5.5 row");
+			const listed = { id: "claude-haiku-5-5", supports_reasoning: false };
+			const described = buildModel(withEndpointDescription(listed, toModelSpec(bundled)));
+			const patched = applyModelPatch(described, { reasoning: true }, "merge");
+			const rebuilt = mergeDiscoveredModel(patched, bundled);
+			expect([described.reasoning, patched.reasoning, rebuilt.reasoning]).toEqual([false, true, true]);
 		});
 
 		test("model override can change cost fields partially without dropping long-context pricing", () => {
@@ -2128,6 +2178,8 @@ describe("ModelRegistry", () => {
 		test.each([
 			// rich-v6 rows may hold only the first /v2/model/info page.
 			["litellm rich-v6", "litellm-proxy", "litellm", "litellm-rich-v6", "minimax/minimax-m3"],
+			["litellm rich-v11", "litellm-proxy", "litellm", "litellm-rich-v11", "gpt-realtime"],
+			["litellm rich-v12", "litellm-proxy", "litellm", "litellm-rich-v12", "gpt-5.4-team"],
 			// PR #15652 reads `top_provider.max_completion_tokens`; v3 rows kept a larger output limit.
 			[
 				"openai-models-list context-v3",
@@ -2151,10 +2203,10 @@ describe("ModelRegistry", () => {
 			expect(providerModels(registry, provider)).toHaveLength(0);
 		});
 
-		test("restores LiteLLM backend session policy from rich-v11 alias rows without changing their API", () => {
+		test("restores LiteLLM backend session policy from rich-v13 alias rows without changing their API", () => {
 			const baseUrl = "http://litellm-proxy.example:4000/v1";
 			const cached = row("litellm-proxy", "minimax/minimax-m3", "openai-responses", baseUrl, { name: "MiniMax-M3" });
-			writeModelCache("litellm-proxy:litellm-rich-v11", Date.now(), [cached], true, "", cacheDb);
+			writeModelCache("litellm-proxy:litellm-rich-v13", Date.now(), [cached], true, "", cacheDb);
 			const registry = create({ "litellm-proxy": discoveryProvider("litellm", baseUrl) });
 			const model = registry.find("litellm-proxy", cached.id);
 			expect(model).toMatchObject({ name: "MiniMax-M3", api: "openai-responses", providerType: "litellm" });

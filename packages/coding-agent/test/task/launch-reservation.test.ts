@@ -2,32 +2,45 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import {
-	AgentLifecycleManager,
-	LAUNCH_CLEANUP_DEADLINE_MS,
-	releaseLaunchAfter,
-} from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
-import { runIsolatedSubprocess } from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
+import { type IsolationWorkspace, runIsolatedSubprocess } from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
+import { drive, flush } from "../helpers/fake-clock";
 import { taskResult } from "../helpers/Ucodingagen10";
-import { executorOptions, fakeSession, mockCreateAgentSession } from "../helpers/ucodingagen9";
+import { executorOptions, fakeSession, mockCreateAgentSession, yieldingSession } from "../helpers/ucodingagen9";
 
 const OWNER = "SameIdOwner";
+/** Well past 60,000 ms: a reservation bounded by a clock instead of its launch's cleanup is gone by then. */
+const PAST_EXPIRY_MS = 120_000;
+/** Teardown steps added as a test acquires what they release; run newest first, each even if one before threw. */
+const cleanups: Array<() => unknown> = [];
+let scratch: string;
 let artifactsDir: string;
 
 beforeEach(async () => {
 	AgentRegistry.resetGlobalForTests();
 	AgentLifecycleManager.resetGlobalForTests();
-	artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-launch-reservation-"));
+	scratch = await fs.mkdtemp(path.join(os.tmpdir(), "omp-launch-reservation-"));
+	artifactsDir = path.join(scratch, "artifacts");
+	await fs.mkdir(artifactsDir);
 });
 
 afterEach(async () => {
 	vi.useRealTimers();
+	const errors: unknown[] = [];
+	for (const step of cleanups.splice(0).reverse()) {
+		try {
+			await step();
+		} catch (error) {
+			errors.push(error);
+		}
+	}
 	vi.restoreAllMocks();
 	AgentRegistry.resetGlobalForTests();
 	AgentLifecycleManager.resetGlobalForTests();
-	await fs.rm(artifactsDir, { recursive: true, force: true });
+	await fs.rm(scratch, { recursive: true, force: true });
+	if (errors.length > 0) throw errors[0];
 });
 
 /** A live agent holding `OWNER`, with its output file written. */
@@ -44,6 +57,36 @@ async function liveOwner() {
 		history: { outputPath },
 	});
 	return { ref, outputPath };
+}
+
+/**
+ * Records every new reservation `registry` grants from now on, and returns a reader of the token of the first one
+ * granted for an id: a launch keeps its token to itself.
+ */
+function recordReservations(registry: AgentRegistryApi): (id: string) => string | undefined {
+	const reserveLaunch = registry.reserveLaunch.bind(registry);
+	const granted: Array<{ id: string; token: string }> = [];
+	vi.spyOn(registry, "reserveLaunch").mockImplementation((id, token) => {
+		const reserved = reserveLaunch(id, token);
+		if (token === undefined && reserved !== undefined) granted.push({ id, token: reserved });
+		return reserved;
+	});
+	return id => granted.find(grant => grant.id === id)?.token;
+}
+
+/** Whether `token` still holds the launch reservation of `id` in `registry`. */
+function holdsReservation(registry: AgentRegistryApi, id: string, token: string | undefined): boolean {
+	return token !== undefined && registry.reserveLaunch(id, token) === token;
+}
+
+/** Whether a launch of `id` ended with `error` because another launch or agent held the id. */
+function refusedFor(id: string, error: string | undefined): boolean | undefined {
+	return error?.includes(`Agent "${id}" is already owned by another session generation.`);
+}
+
+/** Every path under `dir`, sorted. */
+async function treeEntries(dir: string): Promise<string[]> {
+	return (await fs.readdir(dir, { recursive: true })).sort();
 }
 
 describe("launch reservations", () => {
@@ -72,25 +115,192 @@ describe("launch reservations", () => {
 		expect(registry.reserveLaunch("Parked")).toBeString();
 	});
 
-	it("release a launch's id once its cleanup settles, or at the deadline when it hangs", async () => {
-		vi.useFakeTimers();
-		const registry = AgentRegistry.global();
-		const settled = Promise.withResolvers<void>();
-		const quick = registry.reserveLaunch("Quick")!;
-		releaseLaunchAfter(registry, "Quick", quick, settled.promise);
-		const hung = registry.reserveLaunch("Hung")!;
-		releaseLaunchAfter(registry, "Hung", hung, new Promise(() => {}));
+	for (const settle of ["resolve", "reject"] as const) {
+		it(`holds a launch's id past ${PAST_EXPIRY_MS} ms until its deferred session disposal settles, and releases it once that disposal ${settle}s`, async () => {
+			// If this regresses, the id is let go while the first launch's session disposal still runs under it, at a
+			// clock's expiry or at the run's end, and a same-id launch opens and writes beside that disposal; or a
+			// disposal that fails keeps the id from every later launch.
+			const id = settle === "resolve" ? "DisposalResolves" : "DisposalRejects";
+			const registry = AgentRegistry.global();
+			const tokenOf = recordReservations(registry);
+			// The first launch's session disposal waits for the test, past the run's cleanup grace.
+			const disposalGate = Promise.withResolvers<void>();
+			const first = yieldingSession();
+			const dispose = first.session.dispose.bind(first.session);
+			vi.spyOn(first.session, "dispose").mockImplementation(async options => {
+				await disposalGate.promise;
+				await dispose(options);
+				if (settle === "reject") throw new Error("The first launch's session disposal failed.");
+			});
+			const created = mockCreateAgentSession(first.session);
+			let deferred: Promise<void> | undefined;
+			cleanups.push(async () => {
+				disposalGate.resolve();
+				await deferred;
+			});
 
-		expect(registry.reserveLaunch("Quick")).toBeUndefined();
-		settled.resolve();
-		await settled.promise;
-		expect(registry.reserveLaunch("Quick")).toBeString();
+			vi.useFakeTimers();
+			const launched = await drive(
+				runSubprocess(
+					executorOptions({
+						id,
+						artifactsDir,
+						keepAlive: false,
+						cleanupGraceMs: 0,
+						onCleanupDeferred: completion => {
+							deferred = completion;
+						},
+					}),
+				),
+			);
+			const disposal = deferred;
+			if (!disposal) throw new Error("The first launch's session disposal ended within its cleanup grace.");
+			vi.advanceTimersByTime(PAST_EXPIRY_MS);
+			const heldPastExpiry = holdsReservation(registry, id, tokenOf(id));
+			vi.useRealTimers();
+			const before = await treeEntries(artifactsDir);
+			const fromThisThread = await runSubprocess(executorOptions({ id, artifactsDir, keepAlive: false }));
+			const afterRefusals = { artifacts: await treeEntries(artifactsDir), sessions: created.mock.calls.length };
+			disposalGate.resolve();
+			await disposal;
 
-		vi.advanceTimersByTime(LAUNCH_CLEANUP_DEADLINE_MS - 1);
-		expect(registry.reserveLaunch("Hung")).toBeUndefined();
-		vi.advanceTimersByTime(1);
-		expect(registry.reserveLaunch("Hung")).toBeString();
-	});
+			const again = registry.reserveLaunch(id);
+			if (again !== undefined) registry.releaseLaunch(id, again);
+			expect({
+				first: { exitCode: launched.exitCode, error: launched.error },
+				heldPastExpiry,
+				fromThisThread: { exitCode: fromThisThread.exitCode, refused: refusedFor(id, fromThisThread.error) },
+				...afterRefusals,
+				heldAfterDisposal: holdsReservation(registry, id, tokenOf(id)),
+				reservable: again !== undefined,
+			}).toEqual({
+				first: { exitCode: 0, error: undefined },
+				heldPastExpiry: true,
+				fromThisThread: { exitCode: 1, refused: true },
+				artifacts: before,
+				sessions: 1,
+				heldAfterDisposal: false,
+				reservable: true,
+			});
+		}, 120_000);
+	}
+
+	/** Which of a failed isolated launch's two cleanups is let go first, and how both settle. */
+	const ISOLATED_CLEANUP_ORDERS = [
+		{ id: "RunCleanupFirst", first: "run", settle: "resolve" },
+		{ id: "WorkspaceCleanupFirst", first: "workspace", settle: "reject" },
+	] as const;
+
+	for (const row of ISOLATED_CLEANUP_ORDERS) {
+		it(`holds an isolated launch's id past ${PAST_EXPIRY_MS} ms until both its run's and its workspace's cleanups ${row.settle}, the ${row.first}'s first`, async () => {
+			// If this regresses, the id is let go at a clock's expiry, or once one of the two cleanups settled while the
+			// other still runs under it, and a same-id launch opens its workspace where that cleanup still deletes; or a
+			// cleanup that fails keeps the id from every later launch.
+			const id = row.id;
+			const registry = AgentRegistry.global();
+			const tokenOf = recordReservations(registry);
+			const repoRoot = path.join(scratch, "repo");
+			await fs.mkdir(repoRoot);
+			// The run fails, so the runner returns without waiting for the run's cleanup (its session disposal), which
+			// waits for the test past the run's cleanup grace.
+			const runGate = Promise.withResolvers<void>();
+			const failing = fakeSession({
+				onPrompt: () => {
+					throw new Error("The isolated run failed.");
+				},
+			});
+			const dispose = failing.session.dispose.bind(failing.session);
+			vi.spyOn(failing.session, "dispose").mockImplementation(async options => {
+				await runGate.promise;
+				await dispose(options);
+				if (row.settle === "reject") throw new Error("The run's session disposal failed.");
+			});
+			mockCreateAgentSession(failing.session);
+			// The workspace cleanup, which starts once the run's cleanup has settled, waits for the test too.
+			const workspaceGate = Promise.withResolvers<void>();
+			const workspaceCleanupStarted = Promise.withResolvers<void>();
+			const opened: string[] = [];
+			const openWorkspace = async (_repoRoot: string, agentId: string): Promise<IsolationWorkspace> => {
+				opened.push(agentId);
+				const dir = path.join(scratch, "workspace");
+				await fs.mkdir(dir, { recursive: true });
+				return {
+					dir,
+					// A failed run captures nothing, so the workspace's own start needs no baseline.
+					start: {
+						rootPatch: async () => "",
+						baseline: () => Promise.reject(new Error("A failed run reads no baseline.")),
+					},
+					retain: async () => ({ dir, sidecarOk: true }),
+					cleanup: async () => {
+						workspaceCleanupStarted.resolve();
+						await workspaceGate.promise;
+						if (row.settle === "reject") throw new Error("The workspace cleanup failed.");
+					},
+				};
+			};
+			cleanups.push(async () => {
+				runGate.resolve();
+				workspaceGate.resolve();
+				await flush();
+			});
+			const launch = () =>
+				runIsolatedSubprocess({
+					baseOptions: executorOptions({ id, cwd: repoRoot, artifactsDir, keepAlive: false, cleanupGraceMs: 0 }),
+					context: { repoRoot },
+					openWorkspace,
+					agentId: id,
+					mergeMode: "patch",
+					artifactsDir,
+					buildFailureResult: error => ({
+						...taskResult(id, "task", { output: "", durationMs: 0, requests: 0 }),
+						exitCode: 1,
+						error: String(error),
+					}),
+				});
+
+			vi.useFakeTimers();
+			const failed = await drive(launch());
+			vi.advanceTimersByTime(PAST_EXPIRY_MS);
+			const heldPastExpiry = holdsReservation(registry, id, tokenOf(id));
+			vi.useRealTimers();
+			const before = await treeEntries(artifactsDir);
+			const fromThisThread = await launch();
+			const artifacts = await treeEntries(artifactsDir);
+			const gates = { run: runGate, workspace: workspaceGate };
+			gates[row.first].resolve();
+			// The workspace cleanup starts only once the run's cleanup has settled: after the run's gate, wait for that
+			// start; after the workspace's gate, nothing can start until the run's gate opens.
+			if (row.first === "run") await workspaceCleanupStarted.promise;
+			else await flush();
+			const heldAfterFirst = holdsReservation(registry, id, tokenOf(id));
+			gates[row.first === "run" ? "workspace" : "run"].resolve();
+			await workspaceCleanupStarted.promise;
+			await flush();
+
+			const again = registry.reserveLaunch(id);
+			if (again !== undefined) registry.releaseLaunch(id, again);
+			expect({
+				failed: failed.exitCode,
+				heldPastExpiry,
+				fromThisThread: { exitCode: fromThisThread.exitCode, refused: refusedFor(id, fromThisThread.error) },
+				opened,
+				artifacts,
+				heldAfterFirst,
+				heldAfterBoth: holdsReservation(registry, id, tokenOf(id)),
+				reservable: again !== undefined,
+			}).toEqual({
+				failed: 1,
+				heldPastExpiry: true,
+				fromThisThread: { exitCode: 1, refused: true },
+				opened: [id],
+				artifacts: before,
+				heldAfterFirst: true,
+				heldAfterBoth: false,
+				reservable: true,
+			});
+		}, 120_000);
+	}
 });
 
 describe("a launch refused for an id a live agent holds", () => {

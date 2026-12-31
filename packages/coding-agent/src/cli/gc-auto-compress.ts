@@ -20,7 +20,13 @@ import * as path from "node:path";
 import type { Subprocess } from "bun";
 import { getSessionsDir, isEnoent, tryAcquireFileLock } from "@oh-my-pi/pi-utils";
 import { spawnDetached } from "../subprocess/detached";
-import { resolveCliEntryCmd, workerEnvFromParent } from "../subprocess/worker-client";
+import { defaultSessionStorage } from "../session/session-storage";
+import {
+	assertSessionsOnDisk,
+	GC_AUTO_COMPRESS_DISK_ONLY_REASON,
+	SessionStorageUnsupportedError,
+} from "../session/session-storage-config";
+import { resolveWorkerSpawnCmd, workerEnvFromParent } from "../subprocess/worker-client";
 import type * as GcCompress from "./gc-compress";
 
 /** Minimum time between background runs. Sessions qualify only after days idle, so daily is enough. */
@@ -39,11 +45,22 @@ export const GC_AUTO_COMPRESS_LOG = "gc-auto-compress.log";
 export async function scheduleGcAutoCompress(agentDir: string): Promise<Subprocess | undefined> {
 	const logPath = path.join(agentDir, GC_AUTO_COMPRESS_LOG);
 	if (!(await runIsDue(logPath))) return undefined;
+	// The claim is a lock file beside the log, so its directory must exist first, as for every
+	// `tryAcquireFileLock` caller.
+	await fs.mkdir(agentDir, { recursive: true });
 	const claim = tryAcquireFileLock(logPath);
 	if (claim === null) return undefined;
 	try {
 		// A launch that held the claim before this one may have just started the run.
 		if (!(await runIsDue(logPath))) return undefined;
+		try {
+			assertSessionsOnDisk(defaultSessionStorage(), "gc.autoCompress", GC_AUTO_COMPRESS_DISK_ONLY_REASON);
+		} catch (error) {
+			if (!(error instanceof SessionStorageUnsupportedError)) throw error;
+			// Stamps the interval, so the refusal is logged once a day rather than at every launch.
+			await Bun.write(logPath, `compress skipped: ${error.message}\n`);
+			return undefined;
+		}
 		const { compressMethod } = require("./gc-compress") as typeof GcCompress;
 		if ((await compressMethod(getSessionsDir(agentDir))) === undefined) {
 			// Stamps the interval, so the volume check also runs once a day.
@@ -51,10 +68,11 @@ export async function scheduleGcAutoCompress(agentDir: string): Promise<Subproce
 			return undefined;
 		}
 
-		const cmd = [...resolveCliEntryCmd(), "gc", "--compress", "--apply", "--agent-dir", agentDir];
+		const spawn = resolveWorkerSpawnCmd("gc");
+		const cmd = [...spawn.cmd, "--compress", "--apply", "--agent-dir", agentDir];
 		let proc: Subprocess;
 		try {
-			({ proc } = spawnDetached(cmd, undefined, workerEnvFromParent(), logPath));
+			({ proc } = spawnDetached(cmd, spawn.cwd, workerEnvFromParent(), logPath));
 		} catch (error) {
 			// The log is truncated before the spawn; left behind, it would stamp a run that never started.
 			await fs.rm(logPath, { force: true });

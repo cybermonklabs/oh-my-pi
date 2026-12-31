@@ -26,6 +26,7 @@ import { readSessionHeaderPrefix, type SessionHeaderPrefix } from "./session-hea
 import { parseTerminalBreadcrumb, sessionDirForCwd, sessionDirNamesForCwd } from "./session-paths";
 import { ProjectMoveBroker } from "./project-move-broker";
 import type { ProjectPathMove, SessionOwnerInfo } from "./move-control";
+import { tryAcquireSessionLock } from "./session-storage";
 
 type Rename = ProjectPathMove;
 
@@ -605,6 +606,12 @@ export async function moveProject(
 			throw new CliUsageError(`A previous OMP project move was interrupted; inspect ${marker} before retrying`);
 		const active = broker?.owners ?? [];
 		let plan = await planSessions(roots, sessions, rebase, virtual, active);
+		// An open session keeps writing at its old path: no daemon pauses one that runs without it.
+		for (const id of plan.ids) {
+			const lock = tryAcquireSessionLock(id);
+			if (!lock) throw new CliUsageError(`Close active OMP session ${id} before moving this directory`);
+			locks.push(lock);
+		}
 		const paths = new Map<string, string>();
 		if (broker) {
 			const frozen = new Set<string>();

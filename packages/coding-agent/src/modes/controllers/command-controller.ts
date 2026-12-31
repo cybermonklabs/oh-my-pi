@@ -28,7 +28,7 @@ import { unsavedModelPresetWarning } from "../../config/model-presets";
 import { type BashResult, isPersistentShellCdCommand } from "../../exec/bash-executor";
 import { type LoadedCustomShare, loadCustomShare } from "../../export/custom-share";
 import { parseExportArgs } from "../../export/html/args";
-import { shareSession } from "../../export/share";
+import { maskForShare, shareSession } from "../../export/share";
 import type { CompactOptions } from "../../extensibility/extensions/types";
 import {
 	diffMentalModelContent,
@@ -74,6 +74,8 @@ import {
 	sameRuntimeIdentity,
 } from "../../session/runtime-identity";
 import type { NewSessionOptions } from "../../session/session-entries";
+import { defaultSessionStorage } from "../../session/session-storage";
+import { assertSessionsOnDisk, STATS_DISK_ONLY_REASON } from "../../session/session-storage-config";
 import {
 	cleanSourceCheckoutIfConfigured,
 	createSessionWorktree,
@@ -458,6 +460,7 @@ export class CommandController {
 			return;
 		}
 		try {
+			assertSessionsOnDisk(defaultSessionStorage(), "/trace", STATS_DISK_ONLY_REASON);
 			// Lazy: the stats dashboard (server + sqlite) loads on demand only,
 			// matching src/cli/stats-cli.ts, to keep CLI startup fast.
 			const { formatStatsDashboardUrl, startServer } = await import("@oh-my-pi/omp-stats");
@@ -598,11 +601,17 @@ export class CommandController {
 		const restoreEditor = () => dialog.close();
 
 		// Custom share scripts keep their legacy contract: they receive a path
-		// to a standalone HTML export. No fallback to the default flow on error.
+		// to a standalone HTML export, masked as the default flow's upload is.
+		// No fallback to the default flow on error.
 		if (customShare) {
 			const tmpFile = path.join(os.tmpdir(), `${Snowflake.next()}.html`);
 			try {
-				await session.exportToHtml(tmpFile);
+				const { exportSessionToHtml } = await import("../../export/html");
+				const obfuscator = cfgShareRedactSecrets.get(session.settings) ? session.obfuscator : undefined;
+				await exportSessionToHtml(session.sessionManager, session.state, {
+					outputPath: tmpFile,
+					mask: data => maskForShare(session.sessionManager, data, obfuscator),
+				});
 				const result = await customShare.fn(tmpFile);
 				if (loader.signal.aborted) return;
 				restoreEditor();
@@ -658,6 +667,8 @@ export class CommandController {
 	async handleSessionCommand(): Promise<void> {
 		const session = this.ctx.commandSession();
 		if (!session) return;
+		// A collab guest reads the host's replica; only the host scans its persisted subagents.
+		if (!this.ctx.collabGuest) await session.hydratePersistedSubagents();
 		const stats = session.getSessionStats();
 		const premiumRequests =
 			"premiumRequests" in stats && typeof stats.premiumRequests === "number"
@@ -1029,6 +1040,8 @@ export class CommandController {
 	}
 
 	async handleUsageCommand(reports?: UsageReport[] | null): Promise<void> {
+		// A collab guest reads the host's replica; only the host scans its persisted subagents.
+		if (!this.ctx.collabGuest) await this.ctx.session.hydratePersistedSubagents();
 		let usageReports = reports ?? null;
 		if (!usageReports) {
 			const provider = this.ctx.session as {
@@ -1590,7 +1603,7 @@ export class CommandController {
 
 		// After a `/fork`, the current session ID is changed to the forked one,
 		// so the session ID before the fork is the one we want to show in the hint.
-		const previousSessionId = this.ctx.sessionManager.isSessionOnDisk()
+		const previousSessionId = (await this.ctx.sessionManager.isSessionOnDisk())
 			? this.ctx.sessionManager.getSessionId()
 			: undefined;
 
@@ -1683,16 +1696,15 @@ export class CommandController {
 			return;
 		}
 		const sourceSessionFile = path.resolve(sessionFile);
-		try {
-			await fs.access(sourceSessionFile);
-		} catch {
+		const storage = this.ctx.sessionManager.getStorage();
+		if (!(await storage.exists(sourceSessionFile).catch(() => false))) {
 			this.ctx.showError("Cannot open a fork in another terminal: the persisted session transcript is unavailable.");
 			return;
 		}
 
 		try {
 			const activeProfile = dependencies.getActiveProfile();
-			const activeModel = this.ctx.session.model;
+			const activeModel = this.ctx.session.requestedModel ?? this.ctx.session.model;
 			if (activeProfile) childArgs.push("--profile", activeProfile);
 			if (activeModel) childArgs.push("--model", `${activeModel.provider}/${activeModel.id}`);
 			const activeThinkingLevel = this.ctx.session.configuredThinkingLevel();
@@ -1712,6 +1724,8 @@ export class CommandController {
 				...forkScopeEnvCommand({
 					PI_CODING_AGENT_DIR: this.ctx.settings.getAgentDir(),
 					PI_CONFIG_DIR: getConfigDirName(),
+					OMP_CONFIG_ROOT: environment.OMP_CONFIG_ROOT,
+					OMP_DOWNLOAD_ROOT: environment.OMP_DOWNLOAD_ROOT,
 					OMP_PROFILE: activeProfile,
 					PI_PROFILE: activeProfile,
 					PI_CONFIG_FILES: this.ctx.settings.getConfigFiles().join(path.delimiter),
@@ -2121,6 +2135,7 @@ export class CommandController {
 		try {
 			const result = await this.ctx.session.executeBash(command, chunk => run.appendOutput(chunk), {
 				excludeFromContext,
+				onAdmitted: isCurrent => presentation.admitted?.(isCurrent),
 				onRecorded: message => presentation.record(message),
 				useUserShell: true,
 				// User-shell zsh/fish `!` commands run on a headless PTY; raw
@@ -2231,6 +2246,7 @@ export class CommandController {
 		try {
 			const result = await this.ctx.session.executePython(code, chunk => run.appendOutput(chunk), {
 				excludeFromContext,
+				onAdmitted: isCurrent => presentation.admitted?.(isCurrent),
 				onRecorded: message => presentation.record(message),
 			});
 			const meta = outputMeta().truncationFromSummary(result, { direction: "tail" }).get();

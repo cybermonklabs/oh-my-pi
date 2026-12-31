@@ -1,4 +1,4 @@
-import { isPromptPolicyRefusal, isUsageLimit } from "./flags";
+import { isCyberPolicyRefusal, isPromptPolicyRefusal, isUsageLimit } from "./flags";
 
 /** A gateway-facing classification of an arbitrary upstream/internal error. */
 export interface GatewayErrorClassification {
@@ -25,6 +25,10 @@ export interface GatewayErrorClassification {
 export function classifyGatewayError(err: unknown): GatewayErrorClassification {
 	const message = err instanceof Error ? err.message : String(err);
 	if (isPromptPolicyRefusal(message)) return { status: 400, type: "invalid_request_error", message };
+	// Named, so that a client behind the gateway reads the refusal from any route's body.
+	if (isCyberPolicyRefusal(err)) {
+		return { status: 400, type: "invalid_request_error", message: `${message} (code=cyber_policy)` };
+	}
 
 	// 1. Custom pi-ai errors may attach a numeric `status` property.
 	const statusProp =

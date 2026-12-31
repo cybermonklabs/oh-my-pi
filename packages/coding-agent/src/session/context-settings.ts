@@ -364,7 +364,7 @@ export const cfgCompactionV2RetainedMessageBudget = register({
 export const cfgCompactionIdleEnabled = register({
 	id: "compaction.idleEnabled",
 	type: "boolean",
-	default: true,
+	default: false,
 	ui: {
 		tab: "context",
 		group: "Compaction",

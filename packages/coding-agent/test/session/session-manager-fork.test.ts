@@ -180,6 +180,22 @@ describe("SessionManager.forkFrom", () => {
 		expect(await Bun.file(path.join(skipped.artifactsDir, "1.read.log")).exists()).toBe(false);
 	});
 
+	it("does not copy artifacts when the caller opts out", async () => {
+		using tempDir = TempDir.createSync("@omp-session-fork-no-artifacts-");
+		const { cwd, sessionDir, sourceFile } = await writeSource(tempDir.path(), "source-with-artifacts", []);
+		await Bun.write(path.join(sourceFile.slice(0, -".jsonl".length), "1.read.log"), "tool output");
+
+		const forked = await SessionManager.forkFrom(sourceFile, cwd, sessionDir, undefined, {
+			copyArtifacts: false,
+			suppressBreadcrumb: true,
+		});
+		const forkFile = forked.getSessionFile();
+		if (!forkFile) throw new Error("expected forked session file");
+		const forkArtifactsDir = forkFile.slice(0, -".jsonl".length);
+
+		expect(await Bun.file(path.join(forkArtifactsDir, "1.read.log")).exists()).toBe(false);
+	});
+
 	it("does not treat an extensionless source's parent directory as artifacts", async () => {
 		using tempDir = TempDir.createSync("omp-session-fork-extensionless-");
 		const source = await writeSource(tempDir.path(), "extensionless-source", [], "source");
@@ -372,12 +388,16 @@ describe("SessionManager.forkFrom", () => {
 		const backend: SessionStorageBackend = {
 			init: () => Promise.resolve(),
 			loadIndex: () => Promise.resolve([]),
-			readFull: file => Promise.resolve(files.get(file) ?? null),
+			readFull: file => {
+				const text = files.get(file);
+				return Promise.resolve(text === undefined ? null : { text, title: undefined });
+			},
 			readSlices: (file, prefixBytes, suffixBytes) => {
 				const bytes = Buffer.from(files.get(file) ?? "");
 				return Promise.resolve([
 					bytes.subarray(0, prefixBytes).toString(),
 					suffixBytes > 0 ? bytes.subarray(-suffixBytes).toString() : "",
+					undefined,
 				]);
 			},
 			writeFull: (file, content) => Promise.resolve(void files.set(file, content)),
@@ -650,7 +670,8 @@ describe("SessionManager.forkFrom", () => {
 });
 
 describe("fork copies of saved history", () => {
-	// A trailing space survives only a byte copy: serializing the entries again drops it.
+	// A fork writes each saved entry again, through the store's mask: every field of it, in the source's order. The
+	// space after each source line shows that the line was written anew, not copied.
 	const history = [
 		message("u1", null, user("first")),
 		message("a1", "u1", assistant([toolCall("call-1")])),
@@ -658,6 +679,7 @@ describe("fork copies of saved history", () => {
 		message("a2", "r1", assistant([{ type: "text", text: "ok" }], "stop")),
 	];
 
+	/** A source whose lines end in a space, and `body`, the lines its entries are written as. */
 	async function writeSpacedSource(root: string, entries: readonly Json[]) {
 		const source = await writeSource(root, "spaced-parent", entries);
 		const header = {
@@ -667,9 +689,9 @@ describe("fork copies of saved history", () => {
 			timestamp,
 			cwd: source.cwd,
 		};
-		const body = entries.map(entry => `${JSON.stringify(entry)} \n`).join("");
-		await Bun.write(source.sourceFile, `${JSON.stringify(header)}\n${body}`);
-		return { ...source, body };
+		const lines = entries.map(entry => JSON.stringify(entry));
+		await Bun.write(source.sourceFile, `${JSON.stringify(header)}\n${lines.map(line => `${line} \n`).join("")}`);
+		return { ...source, body: lines.map(line => `${line}\n`).join("") };
 	}
 
 	/** A session file's bytes after its title slot and header lines. */
@@ -680,8 +702,8 @@ describe("fork copies of saved history", () => {
 		return lines.slice(headerAt + 1).join("\n");
 	}
 
-	it("keeps the source's entry lines byte for byte and appends after them", async () => {
-		using tempDir = TempDir.createSync("omp-session-fork-verbatim-");
+	it("writes the source's entries with every field as it was and appends after them", async () => {
+		using tempDir = TempDir.createSync("omp-session-fork-entries-");
 		const source = await writeSpacedSource(tempDir.path(), history);
 		const { manager, file } = await fork(source, "copied");
 		expect(await entryBytes(file)).toBe(source.body);
@@ -693,8 +715,26 @@ describe("fork copies of saved history", () => {
 		expect(reopened.at(-1)).toMatchObject({ type: "custom", customType: "after-fork", parentId: "a2" });
 	});
 
-	it("copies an open session's saved lines on an in-session fork", async () => {
-		using tempDir = TempDir.createSync("omp-session-fork-verbatim-live-");
+	it("gives back the claim of a fork that could not be written, so the same id can be tried again", async () => {
+		using tempDir = TempDir.createSync("omp-session-fork-claim-");
+		const source = await writeSpacedSource(tempDir.path(), history);
+		const sessionFile = path.join(tempDir.path(), "fork.jsonl");
+		await fs.writeFile(sessionFile, "another file\n");
+		const forkUnder = (sessionId: string) =>
+			SessionManager.forkFrom(source.sourceFile, tempDir.path(), source.sessionDir, undefined, {
+				sessionFile,
+				sessionId,
+			});
+		const sessionId = Bun.randomUUIDv7();
+		await expect(forkUnder(sessionId)).rejects.toThrow();
+		await fs.unlink(sessionFile);
+		const second = await forkUnder(sessionId);
+		expect(second.getSessionId()).toBe(sessionId);
+		await second.close();
+	});
+
+	it("writes an open session's saved entries on an in-session fork", async () => {
+		using tempDir = TempDir.createSync("omp-session-fork-entries-live-");
 		const source = await writeSpacedSource(tempDir.path(), history);
 		const manager = await SessionManager.open(source.sourceFile, source.sessionDir);
 		const forked = await manager.fork();
@@ -704,8 +744,8 @@ describe("fork copies of saved history", () => {
 		await manager.close();
 	});
 
-	it("serializes the repaired tail after the copied lines", async () => {
-		using tempDir = TempDir.createSync("omp-session-fork-verbatim-tail-");
+	it("writes the repaired tail after the source's entries", async () => {
+		using tempDir = TempDir.createSync("omp-session-fork-entries-tail-");
 		const pending = [message("u1", null, user("run it")), message("a1", "u1", assistant([toolCall("call-live")]))];
 		const source = await writeSpacedSource(tempDir.path(), pending);
 		const { file } = await fork(source, "repaired", { repairInterruptedTail: true });

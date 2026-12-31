@@ -47,6 +47,29 @@ function agentDir(): string {
 	return dir.path();
 }
 
+/** A fork build's section: `## [<major.minor.patch>-sami.<stamp>] - <date>`, read as its base version. */
+function forkRelease(version: string, stamp: string, body: string): ChangelogEntry {
+	const [major, minor, patch] = version.split(".").map(Number) as [number, number, number];
+	return { major, minor, patch, content: `## [${version}-sami.${stamp}] - 2026-12-16\n\n${body.trimEnd()}` };
+}
+
+/** Four fork builds of 18.18.6 above upstream's 18.18.6 and an already-seen 18.18.5. */
+const FORK_BUILDS = [
+	forkRelease("18.18.6", "20261216-034156", "### Fixed\n\n- Fork four."),
+	forkRelease("18.18.6", "20261215-120000", "### Fixed\n\n- Fork three."),
+	forkRelease("18.18.6", "20261214-120000", "### Added\n\n- Fork two."),
+	forkRelease("18.18.6", "20261213-120000", "### Fixed\n\n- Fork one."),
+	release("18.18.6", "### Fixed\n\n- Upstream six."),
+	release("18.18.5", "### Fixed\n\n- Already seen."),
+];
+
+/** Two fork builds of 18.18.6: the newer ends in a Fixed bullet, the older opens with an uncategorized bullet. */
+const FORK_BUILDS_UNCATEGORIZED = [
+	forkRelease("18.18.6", "20261216-034156", "### Fixed\n\n- Fork fix."),
+	forkRelease("18.18.6", "20261215-120000", "- Loose fork note.\n\n### Added\n\n- Fork feature."),
+	release("18.18.5", "### Fixed\n\n- Already seen."),
+];
+
 describe("startup changelog mode settings", () => {
 	test.each([
 		["collapseChangelog: true\n", "summary"],
@@ -124,6 +147,28 @@ describe("selectStartupChangelog", () => {
 		for (const hidden of ["1.0.2", "1.0.1", "1.0.0"]) expect(selection.markdown).not.toContain(`## [${hidden}]`);
 	});
 
+	test("reads consecutive sections of one version, a fork's builds of it, as one release", () => {
+		const selection = selectStartupChangelog(FORK_BUILDS, "18.18.5", "18.18.6");
+
+		expect(selection.totalUnseenEntries).toBe(1);
+		expect(selection.selectedEntries).toBe(1);
+		expect(selection.latestVersion).toBe("18.18.6");
+		expect(selection.groups.flatMap(group => group.items)).toHaveLength(5);
+		for (const text of ["Fork four.", "Fork three.", "Fork two.", "Fork one.", "Upstream six."]) {
+			expect(selection.markdown).toContain(text);
+		}
+		expect(selection.markdown).not.toContain("Already seen.");
+		expect(formatStartupChangelogSummary(selection)).toStartWith("Updated to v18.18.6 · 5 changes in 1 release\n");
+	});
+
+	test("counts each grouped section's bullets above its first category heading as Other", () => {
+		const selection = selectStartupChangelog(FORK_BUILDS_UNCATEGORIZED, "18.18.5", "18.18.6");
+
+		expect(selection.totalUnseenEntries).toBe(1);
+		const counts = Object.fromEntries(selection.groups.map(group => [group.name, group.items.length]));
+		expect(counts).toEqual({ Fixed: 1, Other: 1, Added: 1 });
+	});
+
 	const half = "x".repeat(Math.ceil(STARTUP_CHANGELOG_MAX_BYTES / 2));
 	test.each([
 		["one oversized release", [added("1.0.4", `${"x".repeat(STARTUP_CHANGELOG_MAX_BYTES * 2)}\nTAIL`)], 1],
@@ -179,13 +224,32 @@ describe("formatStartupChangelogSummary", () => {
 
 describe("parseChangelog", () => {
 	test("reads current source release data and filters versions newer than the previous release", async () => {
-		const [latest, previous] = await parseChangelog(undefined);
+		const entries = await parseChangelog(undefined);
+		const latest = entries[0];
+
 		// A release without user-facing changes gets no section, so the newest may lag VERSION but never lead it.
-		const version = (entry: ChangelogEntry) => `${entry.major}.${entry.minor}.${entry.patch}`;
-		expect(latest!.content).toContain(`## [${version(latest!)}]`);
-		const entries = [latest!, previous!];
+		expect(latest).toBeDefined();
+		const latestVersion = `${latest?.major}.${latest?.minor}.${latest?.patch}`;
+		// A fork release's heading carries a suffix after the version it builds on:
+		// `## [18.18.6-sami.20261216-034156] - 2026-12-16` reads as 18.18.6.
+		expect(latest?.content).toMatch(new RegExp(`^## \\[${latestVersion.replaceAll(".", "\\.")}[\\]-]`));
 		expect(getNewEntries(entries, VERSION)).toEqual([]);
-		expect(getNewEntries(entries, version(previous!))).toEqual([latest!]);
+		const previous = entries[1];
+		expect(previous).toBeDefined();
+
+		// Every release of the latest version, and no other, is newer than any lower version. Fork
+		// releases share the version they build on, so the live file may hold no release of a lower one.
+		const sameVersion = entries.filter(entry => `${entry.major}.${entry.minor}.${entry.patch}` === latestVersion);
+		expect(entries.slice(0, sameVersion.length)).toEqual(sameVersion);
+		const { major, minor, patch } = latest!;
+		const top = Number.MAX_SAFE_INTEGER;
+		const below =
+			patch > 0
+				? `${major}.${minor}.${patch - 1}`
+				: minor > 0
+					? `${major}.${minor - 1}.${top}`
+					: `${major - 1}.${top}.${top}`;
+		expect(getNewEntries(entries, below)).toEqual(sameVersion);
 	});
 });
 
@@ -244,5 +308,48 @@ describe("last changelog marker", () => {
 		expect(selection?.totalUnseenEntries).toBe(2);
 		expect(selection?.markdown).toContain("## [1.5.0]");
 		expect(selection?.markdown).toContain("- Last section.");
+	});
+
+	test("summary mode reads a fork's consecutive builds of one version as one release", async () => {
+		const dir = agentDir();
+		const changelogPath = `${dir}/CHANGELOG.md`;
+		await Bun.write(
+			changelogPath,
+			`# Changelog\n\n## [Unreleased]\n\n${FORK_BUILDS.map(entry => entry.content).join("\n\n")}\n`,
+		);
+
+		const selection = await resolveStartupChangelogForDisplay({
+			mode: "summary",
+			currentVersion: "18.18.6",
+			lastVersion: "18.18.5",
+			changelogPath,
+			agentDir: dir,
+		});
+
+		expect(selection?.totalUnseenEntries).toBe(1);
+		expect(selection?.selectedEntries).toBe(1);
+		for (const text of ["Fork four.", "Fork one.", "Upstream six."]) expect(selection?.markdown).toContain(text);
+		expect(selection?.markdown).not.toContain("Already seen.");
+	});
+
+	test("summary mode counts each grouped section's bullets above its first category heading as Other", async () => {
+		const dir = agentDir();
+		const changelogPath = `${dir}/CHANGELOG.md`;
+		await Bun.write(
+			changelogPath,
+			`# Changelog\n\n## [Unreleased]\n\n${FORK_BUILDS_UNCATEGORIZED.map(entry => entry.content).join("\n\n")}\n`,
+		);
+
+		const selection = await resolveStartupChangelogForDisplay({
+			mode: "summary",
+			currentVersion: "18.18.6",
+			lastVersion: "18.18.5",
+			changelogPath,
+			agentDir: dir,
+		});
+
+		expect(selection?.totalUnseenEntries).toBe(1);
+		const counts = Object.fromEntries((selection?.groups ?? []).map(group => [group.name, group.items.length]));
+		expect(counts).toEqual({ Fixed: 1, Other: 1, Added: 1 });
 	});
 });

@@ -44,7 +44,7 @@ function createTestSession(options: { extensionRunner?: ExtensionRunner; obfusca
 		}),
 		sessionManager: SessionManager.inMemory(),
 		settings: Settings.isolated(),
-		modelRegistry: {} as never,
+		modelRegistry: { selectorSuppression: () => undefined } as never,
 		...options,
 	});
 	sessions.push(session);

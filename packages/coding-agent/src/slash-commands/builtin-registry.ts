@@ -32,6 +32,7 @@ import { isSubagentCommand } from "./subagent-commands";
 import type {
 	BuiltinSlashCommand,
 	ParsedSlashCommand,
+	SlashCommandHost,
 	SlashCommandResult,
 	SlashCommandRuntime,
 	SlashCommandSpec,
@@ -190,6 +191,18 @@ export function buildTuiBuiltinSlashCommands(
  */
 export const BUILTIN_SLASH_COMMANDS_INTERNAL: ReadonlyArray<SlashCommandSpec> = BUILTIN_SLASH_COMMAND_REGISTRY;
 
+/** Host hooks shared by typed built-ins and extension `sendUserInput`. */
+export function tuiSlashCommandHost(ctx: InteractiveModeContext): SlashCommandHost {
+	return {
+		output: (text, ...status) => ctx.showStatus(text, ...status),
+		warn: text => ctx.showWarning(text),
+		report: (title, text) => ctx.showCommandReport({ title, body: () => reportTextView(text.trim()) }),
+		refreshCommands: () => ctx.refreshSlashCommandState(),
+		reloadPlugins: restartExtensions => reloadTuiPluginState(ctx, restartExtensions),
+		notifySessionPinChanged: (sessionId, pinned) => ctx.applySessionPin(sessionId, pinned),
+	};
+}
+
 /**
  * Execute a builtin slash command in the interactive TUI.
  *
@@ -280,12 +293,7 @@ function buildTuiSlashCommandRuntime(ctx: InteractiveModeContext, session: Agent
 		sessionManager,
 		settings,
 		cwd: sessionManager.getCwd(),
-		output: (text, ...status) => ctx.showStatus(text, ...status),
-		warn: text => ctx.showWarning(text),
-		report: (title, text) => ctx.showCommandReport({ title, body: () => reportTextView(text.trim()) }),
-		refreshCommands: () => ctx.refreshSlashCommandState(),
-		reloadPlugins: restartExtensions => reloadTuiPluginState(ctx, restartExtensions),
-		notifySessionPinChanged: (sessionId: string, pinned: boolean) => ctx.applySessionPin(sessionId, pinned),
+		...tuiSlashCommandHost(ctx),
 	};
 }
 

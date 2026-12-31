@@ -545,6 +545,70 @@ describe("task spawn routing", () => {
 		await Promise.all(jobs.map(job => job.promise));
 	});
 
+	it("says of a spawn behind the cap that it is queued, in the reply and in the job's progress, until a slot frees", async () => {
+		const runs = mockGatedRuns();
+		const { manager, tool } = await setup({ "task.maxConcurrency": 1 });
+		// A worker thread's manager runs a job's body only after `register` returned.
+		const register = manager.register.bind(manager);
+		vi.spyOn(manager, "register").mockImplementation((type, label, run, options) =>
+			register(type, label, context => Bun.sleep(0).then(() => run(context)), options),
+		);
+		const text = async (name: string) =>
+			(await tool.execute(`tc-${name}`, { agent: "task", name, task: `Work ${name}.` })).content
+				.map(part => (part.type === "text" ? part.text : ""))
+				.join("");
+
+		expect(await text("First")).not.toContain("queued");
+		expect(await text("Second")).toContain(
+			"Spawned agent `Second` (job `Second`), queued: no subagent slot is free (task.maxConcurrency 1); it starts when one frees.",
+		);
+		const second = manager.getJob("Second")!;
+		await pollUntil(() => second.progressText?.startsWith("Queued") === true);
+		expect(second.progressText).toBe(
+			"Queued for a subagent slot (task.maxConcurrency 1, all held); Second starts when one frees.",
+		);
+		runs.release("First");
+		await pollUntil(() => second.progressText === "Running background task Second...");
+		runs.release("Second");
+		await second.promise;
+	});
+
+	it("marks in a batch's reply the spawns that wait for a slot, and only those", async () => {
+		const runs = mockGatedRuns();
+		const { manager, tool } = await setup({ "task.maxConcurrency": 2, "task.batch": true });
+		const names = ["Alpha", "Beta", "Gamma"];
+		const result = await tool.execute("tc-batch", {
+			context: "Three pieces of one change.",
+			tasks: names.map(name => ({ agent: "task", name, task: `Do ${name}.` })),
+		} as TaskParams);
+		const lines = result.content
+			.map(part => (part.type === "text" ? part.text : ""))
+			.join("")
+			.split("\n");
+		expect(lines[0]).toContain(
+			"1 of them is queued: no subagent slot is free (task.maxConcurrency 2); it starts when one frees.",
+		);
+		expect(lines.filter(line => line.startsWith("- `"))).toEqual([
+			"- `Alpha` (job `Alpha`)",
+			"- `Beta` (job `Beta`)",
+			"- `Gamma` (job `Gamma`), queued for a subagent slot",
+		]);
+		for (const name of names) runs.release(name);
+		await Promise.all(names.map(name => manager.getJob(name)!.promise));
+	});
+
+	it("starts no subagent for a spawn whose job the manager refuses, and gives its slot back", async () => {
+		const runs = mockRuns();
+		const { manager, tool, settle } = await setup({ "task.maxConcurrency": 1 });
+		vi.spyOn(manager, "register").mockImplementationOnce(() => {
+			throw new Error("Background job limit reached (1).");
+		});
+		const refused = await tool.execute("tc-refused", { agent: "task", name: "Refused", task: "Work." });
+		expect(refused.content[0]).toMatchObject({ text: expect.stringContaining("Background job limit reached (1).") });
+		expect((await settle("Next")).status).toBe("completed");
+		expect(runs.mock.calls.map(([options]) => options.id)).toEqual(["Next"]);
+	});
+
 	it("applies a lowered maxConcurrency to work already queued in the semaphore", async () => {
 		const runs = mockGatedRuns();
 		const waitsForPermit = trackPermits();

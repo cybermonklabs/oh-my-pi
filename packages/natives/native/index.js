@@ -138,8 +138,10 @@ export const isoResolve = nativeBindings.isoResolve ?? missingNativeExport("isoR
 export const isoStart = nativeBindings.isoStart ?? missingNativeExport("isoStart");
 export const isoStop = nativeBindings.isoStop ?? missingNativeExport("isoStop");
 export const killProcessFamily = nativeBindings.killProcessFamily ?? missingNativeExport("killProcessFamily");
+export const killProcessFamilyAsync = nativeBindings.killProcessFamilyAsync ?? missingNativeExport("killProcessFamilyAsync");
 export const listAudioDevices = nativeBindings.listAudioDevices ?? missingNativeExport("listAudioDevices");
 export const listProcessesWithEnvPrefix = nativeBindings.listProcessesWithEnvPrefix ?? missingNativeExport("listProcessesWithEnvPrefix");
+export const listProcessesWithEnvPrefixAsync = nativeBindings.listProcessesWithEnvPrefixAsync ?? missingNativeExport("listProcessesWithEnvPrefixAsync");
 export const listWorkspace = nativeBindings.listWorkspace ?? missingNativeExport("listWorkspace");
 export const macOSAutocorrectWord = nativeBindings.macOSAutocorrectWord ?? missingNativeExport("macOSAutocorrectWord");
 export const macOSCheckSpelling = nativeBindings.macOSCheckSpelling ?? missingNativeExport("macOSCheckSpelling");
@@ -159,12 +161,15 @@ export const parseKey = nativeBindings.parseKey ?? missingNativeExport("parseKey
 export const parseKittySequence = nativeBindings.parseKittySequence ?? missingNativeExport("parseKittySequence");
 export const pdfToMarkdown = nativeBindings.pdfToMarkdown ?? missingNativeExport("pdfToMarkdown");
 export const processInfo = nativeBindings.processInfo ?? missingNativeExport("processInfo");
+export const processInfoAsync = nativeBindings.processInfoAsync ?? missingNativeExport("processInfoAsync");
 export const processOutputFiles = nativeBindings.processOutputFiles ?? missingNativeExport("processOutputFiles");
 export const rasterizeSvg = nativeBindings.rasterizeSvg ?? missingNativeExport("rasterizeSvg");
+export const readFileBeneath = nativeBindings.readFileBeneath ?? missingNativeExport("readFileBeneath");
 export const readImageFromClipboard = nativeBindings.readImageFromClipboard ?? missingNativeExport("readImageFromClipboard");
 export const readMacFileUrlsFromClipboard = nativeBindings.readMacFileUrlsFromClipboard ?? missingNativeExport("readMacFileUrlsFromClipboard");
 export const readTextFromClipboard = nativeBindings.readTextFromClipboard ?? missingNativeExport("readTextFromClipboard");
 export const reapChild = nativeBindings.reapChild ?? missingNativeExport("reapChild");
+export const renameNoReplace = nativeBindings.renameNoReplace ?? missingNativeExport("renameNoReplace");
 export const renderHtml = nativeBindings.renderHtml ?? missingNativeExport("renderHtml");
 export const renderMermaidAscii = nativeBindings.renderMermaidAscii ?? missingNativeExport("renderMermaidAscii");
 export const renderPdfPage = nativeBindings.renderPdfPage ?? missingNativeExport("renderPdfPage");
@@ -302,6 +307,15 @@ export const MacOSAppearance = {
 export const ProcessStatus = {
 	Running: "running",
 	Exited: "exited",
+};
+export const ReadSkip = {
+	Large: "large",
+	Binary: "binary",
+};
+export const RenameNoReplaceOutcome = {
+	Moved: "moved",
+	Occupied: "occupied",
+	Unsupported: "unsupported",
 };
 export const ShellAccess = {
 	Read: "read",

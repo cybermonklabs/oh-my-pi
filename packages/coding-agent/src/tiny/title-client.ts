@@ -9,6 +9,7 @@
  * construction and title extraction live here so both workers only ever see
  * message-level `chat` requests.
  */
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import * as os from "node:os";
 import { $env, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { Setting } from "../config/registry";
@@ -523,7 +524,7 @@ export class TinyTitleClient {
 
 	#emitProgress(event: TinyTitleProgressEvent, error?: string): void {
 		this.#downloads.observe(event, error);
-		for (const listener of this.#progressListeners) listener(event);
+		notifyObservers(this.#progressListeners, listener => listener(event), "Title worker progress observer failed");
 	}
 
 	/** Forget the model's connection and fail every request still in flight for it. Returns how many failed. */

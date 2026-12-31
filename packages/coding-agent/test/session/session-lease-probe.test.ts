@@ -346,27 +346,30 @@ await lines.return?.();`,
 		expect(await realm.step()).toBe("refused");
 	}, 30_000);
 
-	it("keeps same-realm claims refcounted but takes no cross-process lock offline", async () => {
+	it("refuses another process's session offline and keeps same-realm claims refcounted", async () => {
 		await using _daemon = await IsolatedDaemon.create(); // Deliberately never started.
 		using dir = TempDir.createSync("omp-lease-offline-");
 		const storage = new FileSessionStorage();
 		const id = Bun.randomUUIDv7();
+		const file = dir.join("draft.jsonl");
 		const child = await owner(id, dir);
 		try {
-			expect(isSessionLeaseHeld(id)).toBe(false);
-			const first = storage.claimSession(id, dir.join("draft.jsonl"), { draftCwd: dir.path() });
-			const second = storage.claimSession(id, dir.join("draft.jsonl"));
-			expect(first).not.toBeNull();
-			expect(second).not.toBeNull();
-			first!();
-			expect(tryAcquireSessionLease(id)).toBeNull();
-			second!();
-			expect(isSessionLeaseHeld(id)).toBe(false);
-			expect(fs.readdirSync(dir.path())).toEqual([]);
+			// No daemon tells the two processes apart: the lock on the operating system does.
+			expect(isSessionLeaseHeld(id)).toBe(true);
+			expect(storage.claimSession(id, file, { draftCwd: dir.path() })).toBeNull();
 		} finally {
 			child.stdin.end();
 			await child.exited;
 		}
+		const first = storage.claimSession(id, file, { draftCwd: dir.path() });
+		const second = storage.claimSession(id, file);
+		expect(first).not.toBeNull();
+		expect(second).not.toBeNull();
+		first!();
+		expect(tryAcquireSessionLease(id)).toBeNull();
+		second!();
+		expect(isSessionLeaseHeld(id)).toBe(false);
+		expect(fs.readdirSync(dir.path())).toEqual([]);
 	}, 15_000);
 
 	it("enrolls an already-open idle draft when its daemon starts later", async () => {

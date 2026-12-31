@@ -14,8 +14,11 @@ import type { EffectiveExtensionRoots } from "@oh-my-pi/pi-coding-agent/capabili
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { type ExtensionRunner, ExtensionSendQueue } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type { HindsightClientApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
+import { loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
+import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
@@ -25,7 +28,12 @@ import {
 	AgentLifecycleManager,
 	type PersistedSubagentReviverFactory,
 } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { type AgentRef, AgentRegistry, type RegisterInput } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import {
+	type AgentRef,
+	AgentRegistry,
+	type RegisterInput,
+	qualifyPersistedAgentId,
+} from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
@@ -205,6 +213,7 @@ interface ReviveOwnerOptions {
 	eventBus?: EventBus;
 	/** Root session model; it grants per-call models only to the root's direct children. */
 	model?: Model;
+	hindsight?: HindsightSessionState;
 }
 
 function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
@@ -222,6 +231,7 @@ function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
 		preparedExtensions: owner.preparedExtensions,
 		allowRestrictedExtensionTools: owner.allowRestrictedExtensionTools === true,
 		getSessionAgents: () => owner.sessionAgents ?? [],
+		getHindsightSessionState: () => owner.hindsight,
 		model: owner.model,
 	} as unknown as AgentSession;
 	return createPersistedSubagentReviverFactory({
@@ -365,6 +375,7 @@ describe("persisted subagent revival", () => {
 			onError: vi.fn(),
 			emit: vi.fn(async () => undefined),
 			emitBeforeAgentStart: vi.fn(async () => undefined),
+			sends: new ExtensionSendQueue(),
 		};
 		stubCreate(undefined, extensionRunner);
 		await revivePersisted();
@@ -372,6 +383,30 @@ describe("persisted subagent revival", () => {
 		expect(extensionRunner.initialize).toHaveBeenCalledTimes(1);
 		expect(extensionRunner.onError).toHaveBeenCalledTimes(1);
 		expect(extensionRunner.emit).toHaveBeenCalledWith({ type: "session_start" });
+	});
+
+	it("asks the owner's extensions for skill folders on cold revival", async () => {
+		const cwd = makeTempDir();
+		MCPManager.setInstance(new MCPManager(cwd));
+		const folder = path.join(cwd, "extension-skills");
+		await Bun.write(
+			path.join(folder, "revived-skill", "SKILL.md"),
+			"---\nname: revived-skill\ndescription: From an extension.\n---\n\nbody\n",
+		);
+		const contributor: PreparedExtension = {
+			path: "<owner-skills>",
+			resolvedPath: "<owner-skills>",
+			factory: pi => {
+				pi.on("resources_discover", () => ({ skillPaths: [folder] }));
+			},
+			error: null,
+		};
+		const { revive } = await realReviver(
+			cwd,
+			{ restrictToolNames: false, modelRole: "default" },
+			{ preparedExtensions: [contributor] },
+		);
+		expect((await revive()).skills.map(skill => skill.name)).toContain("revived-skill");
 	});
 
 	it("loads only extensions allowed by the live owner's root policy", async () => {
@@ -536,6 +571,46 @@ describe("persisted subagent revival", () => {
 		expect(created.options).toMatchObject({ enableLsp: true, enableMCP: true, mcpManager: hostileMcp });
 		expect(created.options?.mcpTools?.map(tool => tool.name)).toEqual(["mcp__server_read"]);
 		expect([created.options?.restrictToolNames, created.options?.customTools]).toEqual([undefined, undefined]);
+	});
+
+	it("gives a cold-revived subagent its root's memory, unless its spawn had none", async () => {
+		const recalled: string[] = [];
+		const client = {
+			recall: async (bankId: string, query: string) => {
+				recalled.push(`${bankId}: ${query}`);
+				return { results: [] };
+			},
+		} as unknown as HindsightClientApi;
+		const settings = Settings.isolated({
+			"memory.backend": "hindsight",
+			"hindsight.apiUrl": "http://localhost:8888",
+		});
+		const hindsight = new HindsightSessionState({
+			sessionId: "root-session",
+			client,
+			bankId: "root-bank",
+			config: loadHindsightConfig(settings),
+			session: {} as AgentSession,
+			banksSet: new Set(),
+		});
+		const revive = async (init: InitContract) =>
+			(
+				await realReviver(
+					makeTempDir(),
+					{ tools: ["recall", "yield"], mcpServers: [], ...init },
+					{ settings, hindsight },
+				)
+			).revive();
+
+		const session = await revive({});
+		await session.getToolByName("recall")?.execute("call", { query: "what was decided" });
+		expect(recalled).toEqual(["root-bank: what was decided"]);
+
+		const withoutMemory = await revive({ memory: false });
+		expect([withoutMemory.getHindsightSessionState(), withoutMemory.getToolByName("recall")]).toEqual([
+			undefined,
+			undefined,
+		]);
 	});
 
 	it("cold-revives a subagent with the MCP servers it spawned with", async () => {
@@ -1066,6 +1141,24 @@ describe("persisted subagent revival", () => {
 		expect(candidates.map(candidate => candidate.raw)).toEqual(["openai/gpt-4o-mini"]);
 	});
 
+	it("holds a revived worker to the list its spawn was held to", async () => {
+		const own = getBundledModel("anthropic", "claude-sonnet-4-5");
+		let model: Model | undefined = own;
+		const created = stubCreate(() => ({ model }));
+		const resolvedModel = `${own.provider}/${own.id}`;
+		const retryFallback = { primary: resolvedModel, chain: ["openai/gpt-4o-mini"], exclusive: true as const };
+		const revive = () => revivePersisted({ resolvedModel, retryFallback }, { modelRegistry: stubRegistry([own]) });
+		await revive();
+		expect(created.options).toMatchObject({
+			modelPattern: [resolvedModel, "openai/gpt-4o-mini"],
+			modelPatternParentFallback: undefined,
+			exclusiveRetryFallbackRole: "subagent:persisted-restricted",
+			disableServerSideFallback: true,
+		});
+		model = undefined;
+		await expect(revive()).rejects.toThrow("task.namedModelFallback: false");
+	});
+
 	it("installs an IRC wake monitor that emits cold-revive lifecycle frames on the shared bus", async () => {
 		const eventBus = new EventBus();
 		const frames: RpcSubagentFrame[] = [];
@@ -1275,6 +1368,7 @@ describe("cold revival replays the system prompt the last request sent", () => {
 				getApiKey: async () => "test-key",
 				getAvailable: () => [],
 				find: () => agent.state.model,
+				selectorSuppression: () => undefined,
 				hasConfiguredAuth: () => true,
 			} as never,
 			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
@@ -1285,6 +1379,8 @@ describe("cold revival replays the system prompt the last request sent", () => {
 				emit: async (event: { type: string }) => {
 					if (event.type === "session_start") hooks.sessionStart?.();
 				},
+				emitResourcesDiscover: async () => ({ skillPaths: [], promptPaths: [], themePaths: [] }),
+				sends: new ExtensionSendQueue(),
 				emitBeforeAgentStart: async (_prompt: string, _images: unknown, systemPrompt: string[]) => {
 					const override = await hooks.beforeAgentStart?.(session, systemPrompt);
 					return override ? { systemPrompt: override } : undefined;
@@ -1458,7 +1554,8 @@ describe("cold revival replays the system prompt the last request sent", () => {
 
 	it("warm-revives with the roster it was sent with, not a discarded rebuild's or a joined peer's", async () => {
 		const spawned = await spawn(makeTempDir(), subagentPrompt);
-		expect(spawned.requests.at(-1)!.join("\n")).toContain("(no other agents)");
+		expect(spawned.requests.at(-1)!.join("\n")).toContain("(no live agents)");
+		expect(spawned.requests.at(-1)!.join("\n")).not.toContain("parked peer(s) omitted");
 		registerPeer();
 		await spawned.session.proposeHeadRefresh(() => false);
 		expect(spawned.session.systemPrompt.join("\n")).not.toContain("`Peer`");
@@ -1620,6 +1717,60 @@ describe("buildWakeRelayBody", () => {
 		expect(body).not.toContain("No answer was produced");
 		expect(body).toContain("# Partial report");
 		expect(body).toContain("history://SmokeKid");
+	});
+});
+
+it.each([1, 2])("names what an agent under qualified id %s spawns by its bare name", async ordinal => {
+	const cwd = makeTempDir();
+	const id = qualifyPersistedAgentId("AcpSessionB", "Worker", ordinal);
+	const ref: AgentRef = { ...createRef(await createPersistedSession(cwd)), id, parentId: "AcpSessionB" };
+	const created = stubCreate();
+	await (
+		await reviverFor(cwd, ref)
+	)(ref);
+
+	expect(created.options).toMatchObject({ agentId: id, parentTaskPrefix: "Worker" });
+});
+
+describe("cold revival of a saved model whose provider was removed", () => {
+	const RETIRED = "retired-gateway/anthropic/claude-sonnet-4-5";
+
+	/** Cold-revives, over the real SDK with Anthropic keyed, a subagent last saved on `RETIRED` with no spawn model. */
+	async function reviveOnRetired(chains: Record<string, string[]>) {
+		const cwd = makeTempDir();
+		const manager = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		const sessionFile = manager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected a persisted session file");
+		manager.appendSessionInit({
+			systemPrompt: ["persisted prompt"],
+			task: "persisted task",
+			tools: ["read", "yield"],
+		});
+		manager.appendModelChange(RETIRED);
+		manager.appendMessage({ ...createAssistantMessage("persisted"), model: "claude-sonnet-4-5" });
+		await manager.close();
+		const ref = registerAgent("persisted-restricted", createRef(sessionFile));
+		const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
+		cleanups.push(() => authStorage.close());
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
+		const settings = Settings.isolated({ "retry.fallbackChains": chains });
+		const reviver = await reviverFor(cwd, ref, { authStorage, modelRegistry, settings });
+		const session = localSession(await reviver(ref));
+		cleanups.unshift(() => session.dispose());
+		return session;
+	}
+
+	it("revives on the same model under the provider the saved model's chain key names", async () => {
+		const session = await reviveOnRetired({ [RETIRED]: ["anthropic/claude-sonnet-4-5"] });
+		expect(`${session.model?.provider}/${session.model?.id}`).toBe("anthropic/claude-sonnet-4-5");
+		expect(session.messages.length).toBeGreaterThan(0);
+	});
+
+	it("refuses without a chain key for the saved model", async () => {
+		await expect(reviveOnRetired({ default: ["anthropic/claude-sonnet-4-5"] })).rejects.toThrow(
+			`Could not restore model ${RETIRED}`,
+		);
 	});
 });
 

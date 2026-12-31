@@ -871,6 +871,60 @@ export function isSqliteBusyError(err: unknown): boolean {
 	return typeof code === "string" && code.startsWith("SQLITE_BUSY");
 }
 
+/**
+ * Runs `fn` in a write transaction that takes the lock without waiting, for work that a later open can do instead,
+ * such as making an index or a one-time repair of one. While another connection holds a lock, or when the store
+ * cannot be written at all (a read-only file), it returns false and has done nothing; any other error is thrown after
+ * `fn`'s writes are rolled back. Inside a caller's transaction, `fn` runs in it as a savepoint.
+ */
+export function writeIfUnlocked(db: Database, fn: () => void): boolean {
+	try {
+		withoutWaiting(db, () => db.transaction(fn).immediate());
+		return true;
+	} catch (error) {
+		if (isSqliteBusyError(error) || isSqliteReadOnlyFamilyError(error)) return false;
+		throw error;
+	}
+}
+
+/**
+ * Makes the indexes of `indexes` (name, statement) that the store lacks, in one {@link writeIfUnlocked} transaction.
+ * Each must only speed reads: while another connection holds a lock, or when the store cannot be written, the open goes
+ * on without them, their reads read as they did before them, and a later open makes them. Each is looked up by name,
+ * so a store that holds them all takes no lock, and a store that holds a name never runs that name's statement again.
+ */
+export function createIndexesIfUnlocked(
+	db: Database,
+	indexes: ReadonlyArray<readonly [name: string, statement: string]>,
+): void {
+	const lookup = db.query("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?");
+	const missing = indexes.filter(([name]) => lookup.get(name) === null);
+	if (missing.length === 0) return;
+	writeIfUnlocked(db, () => {
+		for (const [, statement] of missing) db.run(statement);
+	});
+}
+
+/**
+ * The whole `SQLITE_READONLY` family: unlike {@link isSqliteReadOnlyError}, also the extended codes a store that
+ * cannot be written gives, such as `SQLITE_READONLY_CANTINIT` for a read-only WAL store.
+ */
+function isSqliteReadOnlyFamilyError(err: unknown): boolean {
+	if (err === null || typeof err !== "object" || !("code" in err)) return false;
+	const code = err.code;
+	return typeof code === "string" && code.startsWith("SQLITE_READONLY");
+}
+
+function withoutWaiting<T>(db: Database, fn: () => T): T {
+	const { timeout } = db.query("PRAGMA busy_timeout").get() as { timeout: number };
+	db.run("PRAGMA busy_timeout = 0");
+	try {
+		return fn();
+	} finally {
+		db.run(`PRAGMA busy_timeout = ${timeout}`);
+	}
+}
+
 /** The base `SQLITE_READONLY` that `PRAGMA query_only` gives a statement that would write. */
 function isSqliteReadOnlyError(err: unknown): boolean {
 	return err !== null && typeof err === "object" && "code" in err && err.code === "SQLITE_READONLY";

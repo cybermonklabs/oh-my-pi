@@ -17,6 +17,9 @@
  */
 
 /** What a {@link DownloadActivity}'s `loaded` and `total` count. */
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
+import { describeThrown } from "@oh-my-pi/pi-utils/logger";
+
 export type DownloadUnit = "bytes" | "steps";
 
 /** Snapshot of one download, install or optimization pass. */
@@ -63,7 +66,7 @@ const listeners = new Set<Listener>();
 let nextId = 1;
 
 function emit(activity: DownloadActivity): void {
-	for (const listener of listeners) listener({ ...activity });
+	notifyObservers(listeners, listener => listener({ ...activity }), "Download activity observer failed");
 }
 
 /** Subscribe to every download's updates; returns the unsubscribe function. */
@@ -97,7 +100,7 @@ export function trackDownload(label: string, initial: DownloadProgressUpdate = {
 		fail(error) {
 			if (activity.state !== "running") return;
 			activity.state = "failed";
-			activity.error = error instanceof Error ? error.message : String(error);
+			activity.error = describeThrown(error).message;
 			emit(activity);
 		},
 	};

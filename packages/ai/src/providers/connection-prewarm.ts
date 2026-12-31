@@ -36,6 +36,12 @@ function resolvePrewarmTarget(model: Model<Api>): { url: string; origin: string;
 	return { url: origin, origin, init: {} };
 }
 
+export interface ConnectionPrewarmOptions {
+	fetch?: FetchImpl;
+	/** Asked as the last step before the request goes out; `true` drops the warm-up, and the next one is not throttled. */
+	skipIf?: () => boolean;
+}
+
 /**
  * Opens, or keeps alive, a pooled connection to {@link model}'s API host so
  * the next turn skips DNS + TCP + TLS. Sends a credential-less `HEAD` (nothing
@@ -45,8 +51,13 @@ function resolvePrewarmTarget(model: Model<Api>): { url: string; origin: string;
  * `fetch.preconnect`, which also throws on Windows) is never reused.
  * Throttled per origin; best effort, never throws.
  */
-export async function prewarmModelConnection(model: Model<Api>, options?: { fetch?: FetchImpl }): Promise<void> {
+export async function prewarmModelConnection(model: Model<Api>, options?: ConnectionPrewarmOptions): Promise<void> {
 	let origin: string | undefined;
+	let skipped = false;
+	const refuseWhenSkipped = (): void => {
+		skipped = options?.skipIf?.() === true;
+		if (skipped) throw new Error("Connection prewarm skipped");
+	};
 	try {
 		// Inside the boundary: resolving Anthropic's TLS options throws on an
 		// unusable CA or client-certificate setup, which the real request reports.
@@ -57,7 +68,11 @@ export async function prewarmModelConnection(model: Model<Api>, options?: { fetc
 		const last = prewarmedAt.get(origin);
 		if (last !== undefined && now - last < PREWARM_INTERVAL_MS) return;
 		prewarmedAt.set(origin, now);
-		const response = await transportFetch(model, options?.fetch)(target.url, {
+		const response = await transportFetch(
+			model,
+			options?.fetch,
+			refuseWhenSkipped,
+		)(target.url, {
 			...target.init,
 			method: "HEAD",
 			headers: {},
@@ -65,6 +80,10 @@ export async function prewarmModelConnection(model: Model<Api>, options?: { fetc
 		});
 		await response.body?.cancel();
 	} catch (error) {
+		if (skipped) {
+			if (origin) prewarmedAt.delete(origin);
+			return;
+		}
 		logger.debug("Model connection prewarm failed", {
 			origin,
 			error: error instanceof Error ? error.message : String(error),

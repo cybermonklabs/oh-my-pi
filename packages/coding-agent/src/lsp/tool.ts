@@ -49,9 +49,11 @@ import {
 	waitForProjectLoaded,
 	workspaceDocumentPath,
 } from "./client";
-import { getLinterClient } from "./clients";
+import { clearLinterClientCache, runLinterRequest } from "./clients";
+import { NoBiomeProjectError } from "./clients/biome-project";
 import { locationsNotMentioning, missingOccurrencesNote } from "./completeness";
 import { describeMissingServers, getConfig, getServersForFile, refreshConfig, resolvedServerConfigs } from "./config";
+import { deferredDiagnosticsVersion, supersedeDeferredDiagnostics } from "./deferred-diagnostics";
 import {
 	formatLocationWithContext,
 	hasRustWorkspaceAncestor,
@@ -83,6 +85,7 @@ import {
 	isProjectAwareLspServer,
 	LSP_READONLY_ACTIONS,
 	reloadServer,
+	splitServers,
 } from "./servers";
 import {
 	type CodeAction,
@@ -101,7 +104,7 @@ import {
 	type WorkspaceEdit,
 } from "./types";
 import type { LspIdentitySplit } from "./mux/protocol";
-import { type LspParams, type LspToolDetails } from "../tools/details/lsp";
+import { type IncompleteDiagnostics, type LspParams, type LspToolDetails } from "../tools/details/lsp";
 import {
 	applyCodeAction,
 	codeActionDiagnostics,
@@ -117,6 +120,7 @@ import {
 	formatMatchingDocumentSymbols,
 	formatSymbolInformation,
 	formatWorkspaceEdit,
+	LspOutcomeError,
 	mergeCodeActions,
 	parseSymbolSpec,
 	resolveDiagnosticTargets,
@@ -452,18 +456,26 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		/**
 		 * Rethrow an abort; return for any other error. A caller cancel stays a
 		 * ToolAbortError, while the call's own deadline becomes a ToolError naming the
-		 * budget and server instead of an opaque "Operation aborted".
+		 * budget and server instead of an opaque "Operation aborted". Either keeps the
+		 * detail of an {@link LspOutcomeError} the signal caused: changes made that stay, or
+		 * edits the server may still apply. Then the deadline error asks for the files to
+		 * be read before any retry, which could apply the change twice, instead of
+		 * suggesting one. Any other LspOutcomeError is the call's own failure, even when
+		 * the signal fired meanwhile, and is reported as such.
 		 */
 		const rethrowAbort = (err: unknown, serverName?: string): void => {
+			if (err instanceof LspOutcomeError && !err.stopped) return;
 			if (!(err instanceof ToolAbortError) && !signal?.aborted) return;
+			const detail = err instanceof LspOutcomeError ? ` ${err.detail}` : "";
 			if (timeoutSignal.aborted && !callerSignal?.aborted) {
 				if (err instanceof ToolError) throw err;
 				const server = serverName ? ` on ${serverName}` : "";
-				throw new ToolError(
-					`LSP ${action} timed out after ${timeoutSec}s${server}. The server may still be indexing; try again or pass timeout=<larger>.`,
-				);
+				const next = detail
+					? " Read the files it names, or that the server may still change, before any retry: a retry can apply the change twice."
+					: " The server may still be indexing; try again or pass timeout=<larger>.";
+				throw new ToolError(`LSP ${action} timed out after ${timeoutSec}s${server}.${detail}${next}`);
 			}
-			throw new ToolAbortError();
+			throw detail ? new ToolAbortError(`${ToolAbortError.MESSAGE}.${detail}`) : new ToolAbortError();
 		};
 
 		const sourcePolicy = cfgOperatorLspSources.get(this.session.settings);
@@ -592,6 +604,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			let totalServerAttempts = 0;
 			let totalServerFailures = 0;
 			let targetsWithoutServer = 0;
+			const incomplete: IncompleteDiagnostics[] = [];
 			if (truncatedGlobTargets) {
 				results.push(
 					`${statusSymbol("warning")} Pattern matched more than ${MAX_GLOB_DIAGNOSTIC_TARGETS} files; showing first ${MAX_GLOB_DIAGNOSTIC_TARGETS}. Narrow the glob or use workspace diagnostics.`,
@@ -618,6 +631,8 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				const uri = fileToUri(documentPath);
 				const relPath = formatPathRelativeToCwd(resolved, this.session.cwd);
 				const allDiagnostics: Diagnostic[] = [];
+				/** The server whose report produced each collected diagnostic. */
+				const diagnosticServers = new Map<Diagnostic, string>();
 				const failedServers: string[] = [];
 				const reportedServers: string[] = [];
 				let succeededServers = 0;
@@ -625,17 +640,29 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				const unreportedServers: string[] = [];
 				// Servers still importing/indexing the project when they answered, with their progress.
 				const indexingServers = new Map<string, string>();
+				// Automatic work registered after this point may report newer state than this refresh sees.
+				const startVersion = deferredDiagnosticsVersion(this.session, resolved);
+
+				const absentServers = new Set<string>();
 
 				// Query all applicable servers for this file
-				for (const [index, [serverName, serverConfig]] of servers.entries()) {
-					allServerNames.add(serverName);
+				for (const [serverName, serverConfig] of servers) {
 					totalServerAttempts++;
 					try {
 						throwIfAborted(signal);
 						if (serverConfig.createClient) {
-							const linterClient = getLinterClient(serverName, serverConfig, this.session.cwd);
-							const diagnostics = await linterClient.lint(documentPath, signal);
+							const diagnostics = await runLinterRequest(
+								serverName,
+								serverConfig,
+								this.session.cwd,
+								documentPath,
+								(client, requestSignal) => client.lint(documentPath, requestSignal, timeoutSec * 1000),
+								signal,
+								this.session.lspSession,
+								sourcePolicy,
+							);
 							allDiagnostics.push(...diagnostics);
+							for (const diagnostic of diagnostics) diagnosticServers.set(diagnostic, serverName);
 							succeededServers++;
 							reportedServers.push(serverName);
 							continue;
@@ -704,16 +731,22 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 							}
 						}
 						allDiagnostics.push(...diagnostics);
+						for (const diagnostic of diagnostics) diagnosticServers.set(diagnostic, serverName);
 						succeededServers++;
 						reportedServers.push(serverName);
 					} catch (err) {
-						if (detailed && timeoutSignal.aborted && !callerSignal?.aborted) {
-							unreportedServers.push(...servers.slice(index).map(([name]) => name));
-							break;
+						if (callerSignal?.aborted) throw new ToolAbortError();
+						// Biome does not apply to a file outside every Biome project; that is not a failed server.
+						if (err instanceof NoBiomeProjectError) {
+							totalServerAttempts--;
+							absentServers.add(serverName);
+							continue;
 						}
-						rethrowAbort(err, serverName);
-						// Server failed; record it so a total failure is not reported as clean.
-						failedServers.push(serverName);
+						// Retain findings from successful servers alongside this server's reason.
+						const failure = signal?.aborted ? signal.reason : err;
+						const reason = failure instanceof Error ? failure.message : String(failure);
+						incomplete.push({ server: serverName, reason });
+						failedServers.push(`${serverName}: ${reason}`);
 						totalServerFailures++;
 						logger.debug("LSP diagnostics server failed", {
 							server: serverName,
@@ -722,8 +755,35 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						});
 					}
 				}
-
+				for (const [serverName] of servers) if (!absentServers.has(serverName)) allServerNames.add(serverName);
+				if (absentServers.size === servers.length) {
+					targetsWithoutServer++;
+					results.push(`${statusSymbol("error")} ${target}: ${describeMissingServers(config, resolved)}`);
+					continue;
+				}
+				// One deduplicated, sorted view serves both the explicit output and the ledger, keeping
+				// each diagnostic object, and so its server, through deduplication and sorting.
 				const uniqueDiagnostics = uniqueSortedDiagnostics(allDiagnostics);
+				const formatted = uniqueDiagnostics.map(d => formatDiagnostic(d, relPath));
+				// Only a fully verified report replaces the ledger and supersedes older automatic work:
+				// a failed, unreported, indexing or cancelled explicit consumer must not invalidate an
+				// automatic consumer still awaiting their coalesced scan, nor may a refresh overwrite
+				// state from a write that began after it.
+				if (
+					succeededServers > 0 &&
+					failedServers.length === 0 &&
+					unreportedServers.length === 0 &&
+					indexingServers.size === 0 &&
+					!signal?.aborted
+				) {
+					supersedeDeferredDiagnostics(this.session, resolved, startVersion, {
+						server: reportedServers.join(", "),
+						messages: formatted,
+						messageServers: uniqueDiagnostics.map(d => diagnosticServers.get(d)!),
+						summary: uniqueDiagnostics.length > 0 ? formatDiagnosticsSummary(uniqueDiagnostics) : "OK",
+						errored: uniqueDiagnostics.some(d => d.severity === 1),
+					});
+				}
 
 				const notes: string[] = [];
 				const silentServers = unreportedServers.filter(name => !indexingServers.has(name));
@@ -741,23 +801,21 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						`${statusSymbol("warning")} ${relPath}: ${name} is still indexing (${progress}); ${effect}, retry once it finishes`,
 					);
 				}
-				if (failedServers.length > 0 && (succeededServers > 0 || unreportedServers.length > 0)) {
-					notes.push(`${statusSymbol("warning")} ${relPath}: some servers failed (${failedServers.join(", ")})`);
+				if (failedServers.length > 0) {
+					notes.push(`${statusSymbol("warning")} ${relPath}: diagnostics incomplete: ${failedServers.join("; ")}`);
 				}
 				const lines: string[] = [];
 				if (succeededServers === 0 && unreportedServers.length === 0) {
-					lines.push(
-						`${statusSymbol("error")} ${relPath}: all language servers failed (${failedServers.join(", ")})`,
-					);
+					lines.push(`${statusSymbol("error")} ${relPath}: all language servers failed`);
 				} else if (uniqueDiagnostics.length > 0) {
 					const summary = formatDiagnosticsSummary(uniqueDiagnostics);
 					lines.push(detailed ? `${statusSymbol("error")} ${relPath}: ${summary}` : `${summary}:`);
-					lines.push(formatGroupedDiagnosticMessages(uniqueDiagnostics.map(d => formatDiagnostic(d, relPath))));
-				} else if (succeededServers > 0 && unreportedServers.length > 0) {
+					lines.push(formatGroupedDiagnosticMessages(formatted));
+				} else if (succeededServers > 0 && (unreportedServers.length > 0 || failedServers.length > 0)) {
 					// Clean so far, but not verified until the pending servers report.
 					const partial = `no issues from ${reportedServers.join(", ")}`;
 					lines.push(detailed ? `${statusSymbol("warning")} ${relPath}: ${partial}` : partial);
-				} else if (succeededServers > 0) {
+				} else if (succeededServers > 0 && failedServers.length === 0) {
 					lines.push(detailed ? `${statusSymbol("success")} ${relPath}: no issues` : "OK");
 				}
 				lines.push(...notes);
@@ -770,6 +828,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 							action,
 							serverName: Array.from(allServerNames).join(", "),
 							success: succeededServers > 0 || unreportedServers.length > 0,
+							...(incomplete.length > 0 ? { incomplete } : {}),
 						},
 					};
 				}
@@ -785,6 +844,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 					action,
 					serverName: Array.from(allServerNames).join(", "),
 					success: !allServersFailed && !nothingToCheckWith,
+					...(incomplete.length > 0 ? { incomplete } : {}),
 				},
 			};
 		}
@@ -1489,16 +1549,17 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			stopped = await shutdownStaleClients(this.session.cwd, resolvedServerConfigs(config), signal);
 		}
 		if (stopped && !resolvedFile) {
-			const servers = getLspServers(config);
-			if (servers.length === 0 && stopped.length === 0) {
+			await clearLinterClientCache(this.session.cwd);
+			const { lspServers: servers, customLinterServers: linters } = splitServers(Object.entries(config.servers));
+			if (servers.length === 0 && linters.length === 0 && stopped.length === 0) {
 				return {
 					content: [{ type: "text", text: "No language server found for this action" }],
 					details: { action, success: false, request: params },
 				};
 			}
-			const outputs: string[] = [];
+			const outputs: string[] = linters.map(([name]) => `Reloaded ${name}`);
 			// With no server left in the config, stopping the old ones was the whole reload.
-			let reloaded = servers.length === 0;
+			let reloaded = servers.length === 0 || linters.length > 0;
 			if (stopped.length > 0) {
 				outputs.push(`Stopped ${stopped.length} server(s) with superseded configuration: ${stopped.join(", ")}`);
 			}
@@ -1526,7 +1587,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				content: [{ type: "text", text: outputs.join("\n") }],
 				details: {
 					action,
-					serverName: servers.map(([name]) => name).join(", "),
+					serverName: [...servers, ...linters].map(([name]) => name).join(", "),
 					success: reloaded,
 					request: params,
 				},
@@ -1918,20 +1979,20 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 							applyWorkspaceEdit: edit => {
 								answer = edit;
 								return applyWorkspaceEditWithLsp(edit, this.session.cwd, {
-									signal,
 									recordFileChange: this.session.recordFileChange,
 								});
 							},
-							executeCommand: async commandItem => {
+							executeCommand: async (commandItem, serverEdits) => {
 								await executeCommand(
 									client,
 									{
 										command: commandItem.command,
 										arguments: commandItem.arguments ?? [],
 									},
-									{ signal, recordFileChange: this.session.recordFileChange },
+									{ signal, recordFileChange: this.session.recordFileChange, applied: serverEdits },
 								);
 							},
+							signal,
 						});
 
 						if (!appliedAction) {
@@ -2043,7 +2104,6 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						const shouldApply = apply !== false;
 						if (shouldApply) {
 							const applied = await applyWorkspaceEditWithLsp(result, this.session.cwd, {
-								signal,
 								recordFileChange: this.session.recordFileChange,
 							});
 							output = `Applied rename:\n${applied.map(a => `  ${a}`).join("\n")}`;
@@ -2097,9 +2157,10 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		} catch (err) {
 			if (err instanceof ToolError) throw err;
 			rethrowAbort(err, serverName);
-			// An applied code action also sends resolve/executeCommand, whose method-not-found is not the action's.
+			// An applied code action also sends resolve/executeCommand, whose method-not-found is not the action's;
+			// nor is a workspace edit's failure, whatever its message says.
 			const provider = action === "code_actions" && apply === true ? undefined : ACTION_PROVIDERS[action];
-			if (provider && isMethodNotFoundError(err)) {
+			if (provider && !(err instanceof LspOutcomeError) && isMethodNotFoundError(err)) {
 				const ext = path.extname(resolvedFile!) || path.basename(resolvedFile!);
 				const notes = [...unsupportedNotes, `${serverName}: does not implement ${provider.method}`];
 				const uniqueNotes = [...new Set(notes)].map(note => `  ${note}`).join("\n");

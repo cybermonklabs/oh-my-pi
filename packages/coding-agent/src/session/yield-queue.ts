@@ -18,7 +18,11 @@ export interface YieldDispatcher<P> {
 export interface YieldQueueOptions {
 	isStreaming: () => boolean;
 	injectStreaming?(msg: AgentMessage): void;
-	injectIdle(messages: AgentMessage[]): Promise<void>;
+	/**
+	 * Deliver messages while idle. Their receipts settle once it returns, unless it returns `"deferred"`: another queue
+	 * holds the messages then, and the receipts settle as the transcript takes them or that queue discards them.
+	 */
+	injectIdle(messages: AgentMessage[]): Promise<void | "deferred">;
 	scheduleIdleFlush(run: () => Promise<void>): void;
 }
 
@@ -152,8 +156,7 @@ export class YieldQueue {
 			const delivery = this.takeIdle();
 			if (delivery.messages.length === 0) return;
 			try {
-				await this.#options.injectIdle(delivery.messages);
-				delivery.commit();
+				if ((await this.#options.injectIdle(delivery.messages)) !== "deferred") delivery.commit();
 			} catch (error) {
 				delivery.discard(toError(error));
 				logger.warn("Yield queue idle dispatch failed", { error: errorMessage(error) });

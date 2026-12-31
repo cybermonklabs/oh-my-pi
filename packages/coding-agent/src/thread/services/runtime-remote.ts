@@ -4,6 +4,7 @@
  * {@link EventBus}es, {@link ArtifactManager}, and main's {@link AgentStorage}.
  * The main-side halves live in `./runtime`.
  */
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import type { AssistantMessageEventStream, ServiceTier, StoredAuthCredential } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import { type ArtifactManagerApi, writeArtifact } from "../../session/artifacts";
@@ -171,7 +172,11 @@ export class RemoteEventBus extends EventBus {
 		if (known !== undefined) return known;
 		const present = this.#remote.callSync("watch", channel, next => {
 			this.#presence.set(channel, next);
-			for (const watcher of this.#watchers.get(channel) ?? []) watcher(next);
+			notifyObservers(
+				this.#watchers.get(channel) ?? [],
+				watcher => watcher(next),
+				"Remote event bus presence observer failed",
+			);
 		});
 		this.#presence.set(channel, present);
 		return present;

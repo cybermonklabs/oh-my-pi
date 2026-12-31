@@ -1,0 +1,5 @@
+import {test, expect, describe, it} from "bun:test";
+describe("enum", () => {
+	test("validates", () => { expect(1).toBe(1); });
+	test("validates\nskipped: a valid enum label", () => { expect(1).toBe(1); });
+});

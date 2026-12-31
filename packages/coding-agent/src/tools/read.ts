@@ -110,6 +110,7 @@ import {
 	resolveOutputMaxColumns,
 } from "./output-meta";
 import {
+	assertNotDevicePath,
 	expandPath,
 	formatPathRelativeToCwd,
 	probeLiteralPathExists,
@@ -2539,6 +2540,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			this.session.cwd,
 		);
 		const effectiveParams: ReadParams = effectivePath === params.path ? params : { ...params, path: effectivePath };
+		assertNotDevicePath(effectiveParams.path);
 		// Beside an earlier call that may change files (a `bash` before this read in the same message), wait for it
 		// so the read returns the file as it left it. The model sees the batch's results only after every call ends,
 		// so waiting costs no turn latency. A single web fetch reads nothing an earlier call could change.

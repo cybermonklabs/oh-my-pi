@@ -1,4 +1,4 @@
-import type { AgentEvent, AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import type { AgentEvent, AgentMessage, AgentRouteStop, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Effort } from "@oh-my-pi/pi-ai";
 import type { Rule } from "../capability/rule";
@@ -31,8 +31,8 @@ export type AgentSessionEvent =
 			/**
 			 * True when the model finished its turn and something outside it resumes the run:
 			 * queued input, a peer message, a background-job result or a child agent. False
-			 * while the session continues the model's own work (retry, compaction continuation,
-			 * stop-time reminders, hook continuations).
+			 * while the session continues the model's own work (retry, a move to another model's
+			 * route, compaction continuation, stop-time reminders, hook continuations).
 			 */
 			yielded: boolean;
 			/**
@@ -40,6 +40,8 @@ export type AgentSessionEvent =
 			 * work (a background job, child agent or peer message; see {@link WakeSources}).
 			 */
 			awaiting: boolean;
+			/** The stop that ended the loop before any request, as its `agent_end` would carry it. */
+			stop?: AgentRouteStop;
 	  }
 	| {
 			type: "auto_compaction_start";

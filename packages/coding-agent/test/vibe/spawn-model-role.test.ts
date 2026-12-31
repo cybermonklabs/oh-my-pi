@@ -4,7 +4,11 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	defaultSessionStorage,
+	MemorySessionStorage,
+	setDefaultSessionStorage,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { ExecutorOptions } from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as nameGenerator from "@oh-my-pi/pi-coding-agent/task/name-generator";
@@ -129,6 +133,17 @@ describe("vibe worker spawn options", () => {
 			expect(AgentRegistry.global().get(id)?.status).toBe("aborted");
 		} finally {
 			await manager.close();
+		}
+	});
+
+	it("hands an unsaved parent's worker the configured storage", async () => {
+		const previous = defaultSessionStorage();
+		const storage = new MemorySessionStorage();
+		setDefaultSessionStorage(storage);
+		try {
+			expect((await spawnAndCaptureOptions("good", Settings.isolated())).sessionStorage).toBe(storage);
+		} finally {
+			setDefaultSessionStorage(previous);
 		}
 	});
 

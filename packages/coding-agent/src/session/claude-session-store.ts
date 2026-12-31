@@ -13,6 +13,8 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { directoryIsEnterable, isRecord, parseJsonlLenient, sanitizeText } from "@oh-my-pi/pi-utils";
 import { resolveClaudePaths } from "../config/claude-paths";
+import { Settings } from "../config/settings";
+import { storeMaskingOf } from "../secrets/session-store-mask";
 import { recordForeignSessionImport } from "./foreign-session-import";
 import {
 	collectForeignJsonRecords,
@@ -522,6 +524,8 @@ export class ClaudeSessionStore implements ForeignSessionStore {
 		}
 		recordForeignSessionImport(manager, { source: this.source, id, path: file, cwd: sourceCwd });
 		await manager.moveTo(destination, options?.sessionDir);
+		// The command that imports runs without process settings, so the copy would be stored unmasked.
+		manager.setStoreMasking(storeMaskingOf(await Settings.loadReadOnly({ cwd: destination })));
 		return manager.persistCopy(options);
 	}
 

@@ -359,3 +359,32 @@ test("reload clears old timers and distinguishes reload from real shutdown", asy
 	await testSession.session.dispose();
 	expect(lifecycle).toEqual(["reload", "shutdown"]);
 }, 30_000);
+
+test("reload asks the restarted extension for its skill folders", async () => {
+	await using dir = await TempDir.create("@omp-skill-folder-reload-");
+	const file = dir.join("contributor.ts");
+	const contributing = async (folder: string) => {
+		await Bun.write(
+			dir.join(folder, `skill-${folder}`, "SKILL.md"),
+			`---\nname: skill-${folder}\ndescription: From ${folder}.\n---\n\nbody\n`,
+		);
+		await Bun.write(
+			file,
+			`export default pi => pi.on("resources_discover", () => ({ skillPaths: [${JSON.stringify(dir.join(folder))}] }));`,
+		);
+	};
+	await contributing("before");
+	await using testSession = await createTestSession(dir.path(), {
+		additionalExtensionPaths: [file],
+		skills: undefined,
+	});
+	const { session } = testSession;
+	expect(session.systemPrompt.join("\n")).toContain("skill-before: From before.");
+
+	await contributing("after");
+	expect(await session.reloadAll(() => session.reloadSources(true))).toMatchObject({ errors: [] });
+	const names = session.skills.map(skill => skill.name);
+	expect(names).toContain("skill-after");
+	expect(names).not.toContain("skill-before");
+	expect(session.systemPrompt.join("\n")).toContain("skill-after: From after.");
+}, 30_000);

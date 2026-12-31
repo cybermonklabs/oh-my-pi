@@ -51,6 +51,7 @@ function ensureTerminalStylesLoaded(): void {
 	require("../styles");
 }
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { logListenerFailure } from "@oh-my-pi/pi-utils/listener-failures";
 import { copyToClipboard, isClipboardTerminalLocal } from "../../utils/clipboard";
 import { Dock, type DockSlot, NATIVE_DOCK, NATIVE_TAIL, TERMINAL_DOCK } from "./dock";
 import { Overlays } from "./overlays";
@@ -354,7 +355,13 @@ export class Shell {
 	#intercept(event: InputEvent, from: number): boolean {
 		const list = [...this.#interceptors];
 		for (let i = Math.min(from, list.length - 1); i >= 0; i--) {
-			const result = list[i]!(event);
+			let result: ReturnType<InputInterceptor>;
+			try {
+				result = list[i]!(event);
+			} catch (error) {
+				logListenerFailure("Shell input interceptor failed", error);
+				return true;
+			}
 			if (result === true) return true;
 			if (result === false) continue;
 			for (const next of result) if (!this.#intercept(next, i - 1)) this.#host?.dispatch(next);

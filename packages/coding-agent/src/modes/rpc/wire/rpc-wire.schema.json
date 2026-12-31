@@ -2936,14 +2936,20 @@
 					"type": "string"
 				},
 				"model": {
-					"$ref": "#/$defs/ModelInfo"
+					"$ref": "#/$defs/ModelInfo",
+					"description": "The model that serves the session: `requestedModel`, or a fallback of it."
 				},
 				"thinkingLevel": {
-					"$ref": "#/$defs/ThinkingLevel"
+					"$ref": "#/$defs/ThinkingLevel",
+					"description": "The effort `model` runs at."
+				},
+				"requestedModel": {
+					"$ref": "#/$defs/ModelInfo",
+					"description": "The model the session asks for. It differs from `model` while a fallback serves; the session goes back to it."
 				},
 				"configuredThinkingLevel": {
 					"$ref": "#/$defs/ConfiguredThinkingLevel",
-					"description": "The user's thinking selector: `auto` while auto mode picks the effort, else `thinkingLevel`."
+					"description": "The user's thinking selector for `requestedModel`: `auto` while auto mode picks the effort."
 				},
 				"thinkingLevels": {
 					"type": "array",
@@ -4475,6 +4481,11 @@
 					"type": "object",
 					"properties": {},
 					"additionalProperties": {}
+				},
+				"stop": {
+					"type": "object",
+					"properties": {},
+					"additionalProperties": {}
 				}
 			},
 			"required": [
@@ -5376,8 +5387,23 @@
 					"type": "integer"
 				},
 				"code": {
-					"const": "cost_cap",
-					"description": "`cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request."
+					"enum": [
+						"cost_cap",
+						"session_busy",
+						"cyber_policy",
+						"model_cooldown",
+						"no_route"
+					],
+					"type": "string",
+					"description": "`cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request. `session_busy`: the agent was busy: the prompt was refused, or it waited at least 30 s and another run still held the agent. `cyber_policy`: OpenAI refused the content for cybersecurity risk; resubmitting the same content is refused again. `model_cooldown`: every model the turn can use is cooling past `retry.maxDelayMs`, so omp sent nothing; retryable after `retryAtMs`. `no_route`: no model the turn can use may serve it and none is cooling, so omp sent nothing."
+				},
+				"route": {
+					"type": "string",
+					"description": "For `model_cooldown`: the model whose cooldown ends soonest; for `no_route`: the model the turn asked for."
+				},
+				"retryAtMs": {
+					"type": "integer",
+					"description": "When to try again (epoch ms): for `model_cooldown`, when that cooldown ends."
 				}
 			},
 			"required": [

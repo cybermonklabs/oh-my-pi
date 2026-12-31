@@ -8,6 +8,7 @@
  * terminal that sink writes a private descriptor of it, and fds 1 and 2 go to
  * the log while the driver runs (see `terminal-output-guard`).
  */
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import * as tty from "node:tty";
 import { isolateThreadStartsFromConsole } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -174,7 +175,11 @@ export function createTerminalDriver(
 	// one, and one unsubscribed before its turn is skipped. A key that opens a page (Esc Esc's
 	// rewind) starts that page's backend mid-dispatch; a live Set would hand it the same key.
 	const deliver = (event: InputEvent): void => {
-		for (const listener of Array.from(inputListeners)) if (inputListeners.has(listener)) listener(event);
+		notifyObservers(
+			[...inputListeners],
+			listener => (inputListeners.has(listener) ? listener(event) : undefined),
+			"Terminal driver input observer failed",
+		);
 	};
 	terminal.onInput(deliver);
 	const resizeListeners = new Set<(columns: number, rows: number) => void>();
@@ -234,7 +239,7 @@ export function createTerminalDriver(
 		} catch {
 			// The terminal is gone; nothing to restore.
 		}
-		for (const listener of disconnectListeners) listener(reason);
+		notifyObservers(disconnectListeners, listener => listener(reason), "Terminal disconnect observer failed");
 		if (!ownsProcessTerminal) return;
 		if (process.platform === "win32") {
 			void postmortem.quit(129, { drainStdout: false });

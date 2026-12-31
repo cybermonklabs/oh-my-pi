@@ -1,4 +1,4 @@
-import { clearSubmittedText, runWithDetachedDraft } from "./helpers/draft";
+import { clearSubmittedText, restoreDetachedDraft, runWithDetachedDraft } from "./helpers/draft";
 import { feedback } from "../modes/view-model/chrome/status-notice";
 import { stripDraftPrefix } from "../modes/view-model/prompt/queue-input";
 import * as path from "node:path";
@@ -35,7 +35,7 @@ import { describeLoopCondition } from "../modes/loop-condition";
 import { describeLoopLimitRuntime } from "../modes/loop-limit";
 import type { InteractiveModeContext } from "../modes/types";
 import ratchetKickoffPrompt from "../prompts/ratchet-kickoff.md" with { type: "text" };
-import type { AgentSession } from "../session/agent-session";
+import { type AgentSession, PromptDroppedError } from "../session/agent-session";
 import { isLocalAgentSession } from "../session/agent-session-handle";
 import { modelMentionSelector } from "../session/model-mention-syntax";
 import { describePreferredModel } from "../session/retry-fallback-reason";
@@ -760,15 +760,27 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			// Same delivery as /guided-goal: the kickoff is a hidden developer message queued behind
 			// any in-flight run; the agent's batched `ask` is the first thing the user sees.
 			const images = runtime.input?.images?.length ? runtime.input.images : undefined;
-			if (session.isStreaming) {
-				await session.followUp(armed.kickoff, images, { synthetic: true });
-				return;
-			}
+			const options = { synthetic: true, throwOnDrop: true };
 			try {
-				await session.prompt(armed.kickoff, images ? { synthetic: true, images } : { synthetic: true });
+				if (session.isStreaming) {
+					await session.followUp(armed.kickoff, images, options);
+					return;
+				}
+				try {
+					await session.prompt(armed.kickoff, images ? { ...options, images } : options);
+				} catch (error) {
+					if (!(error instanceof AgentBusyError)) throw error;
+					await session.followUp(armed.kickoff, images, options);
+				}
 			} catch (error) {
-				if (!(error instanceof AgentBusyError)) throw error;
-				await session.followUp(armed.kickoff, images, { synthetic: true });
+				if (!(error instanceof PromptDroppedError)) throw error;
+				restoreDetachedDraft(
+					runtime.ctx.composer,
+					runtime.input?.richText ?? command.text,
+					images,
+					runtime.input?.imageLinks,
+				);
+				runtime.ctx.showError(error.message);
 			}
 		},
 	},

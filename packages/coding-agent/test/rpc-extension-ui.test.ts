@@ -66,6 +66,9 @@ function spawnChild(temp: TempDir, args: string[], timeout = 20_000) {
 	});
 }
 
+/** Real time that separates a frame startup holds from one that ran at once. */
+const HELD_FRAME_WINDOW_MS = 2_000;
+
 /** Spawns an offline SDK runtime with the given inline `extensions` and `runRpcMode` options source. */
 async function spawnRuntime(temp: TempDir, extensions: string, rpcOptions = "") {
 	const fixturePath = temp.join("runtime.ts");
@@ -214,7 +217,7 @@ describe("RPC extension UI over a live process", () => {
   }`,
 		);
 
-	it("answers a dialog session_start awaits, running commands sent meanwhile only after startup, in order", async () => {
+	it("answers a dialog session_start awaits, and answers commands sent meanwhile while it waits, in order", async () => {
 		await using temp = await TempDir.create("rpc-startup-dialog-");
 		const child = await startupDialogRuntime(temp);
 		const stderr = new Response(child.stderr).text();
@@ -224,37 +227,60 @@ describe("RPC extension UI over a live process", () => {
 			if (!isRecord(frame)) continue;
 			if (frame.type === "extension_ui_request" && frame.method === "form") {
 				formId = frame.id;
-				// Held until startup finishes; set_ask_dialog is served during startup independently of forms.
+				child.stdin.write(`${JSON.stringify({ id: "np", type: "negotiate_protocol", protocolVersion: 2 })}\n`);
 				for (const id of ["s1", "s2"]) child.stdin.write(`${JSON.stringify({ id, type: "get_state" })}\n`);
 				child.stdin.write(`${JSON.stringify({ id: "p", type: "prompt", message: "/probe" })}\n`);
 				child.stdin.write(`${JSON.stringify({ id: "s3", type: "get_state" })}\n`);
-				await sendFrame(child, {
-					id: "ask",
-					type: "set_ask_dialog",
-					enabled: true,
-				});
-			} else if (frame.type === "response" && frame.id === "ask") {
-				seen.push("ask");
-				await sendFrame(child, {
-					type: "extension_ui_response",
-					id: formId,
-					data: { trust: "yes" },
-				});
+				await sendFrame(child, { id: "ask", type: "set_ask_dialog", enabled: true });
 			} else if (frame.type === "extension_ui_request" && frame.method === "notify") {
 				seen.push(String(frame.message));
-			} else if (frame.type === "response" && typeof frame.id === "string" && /^(s\d|p)$/.test(frame.id)) {
+				// Ending stdin before the probe's notify would reject the dialog startup awaits.
+				if (frame.message === "askDialog:function") child.stdin.end();
+			} else if (frame.type === "response" && typeof frame.id === "string" && /^(np|s\d|p)$/.test(frame.id)) {
 				seen.push(`${frame.id}:${frame.success}`);
-				// Drain stdout to its end: closing the reader early would break the child's output pipe.
-				if (frame.id === "s3") child.stdin.end();
+				// Answer the dialog only now: every frame answered above was answered while startup waited.
+				if (frame.id === "s3") {
+					await sendFrame(child, { type: "extension_ui_response", id: formId, data: { trust: "yes" } });
+				}
 			}
 		}
 		await child.exited;
-		// The probe's own frames race the later state responses; every other frame's order is fixed.
+		// The prompt's own response races its notify; every other frame's order is fixed.
 		expect(
-			seen.filter(entry => entry !== "p:true" && entry !== "askDialog:function"),
+			seen.filter(entry => entry !== "p:true"),
 			await stderr,
-		).toEqual(["ask", '{"trust":"yes"}', "s1:true", "s2:true", "s3:true"]);
-		expect(seen).toContain("askDialog:function");
+		).toEqual(["np:true", "s1:true", "s2:true", "s3:true", '{"trust":"yes"}', "askDialog:function"]);
+		expect(seen.indexOf("p:true")).toBeGreaterThan(seen.indexOf('{"trust":"yes"}'));
+	}, 30_000);
+
+	it("holds a session change sent while startup waits, and the command behind it, but not set_ask_dialog", async () => {
+		await using temp = await TempDir.create("rpc-startup-dialog-session-");
+		const child = await startupDialogRuntime(temp);
+		const stderr = new Response(child.stderr).text();
+		const seen: string[] = [];
+		let formId: unknown;
+		for await (const frame of readJsonl<unknown>(child.stdout)) {
+			if (!isRecord(frame)) continue;
+			if (frame.type === "extension_ui_request" && frame.method === "form") {
+				formId = frame.id;
+				child.stdin.write(`${JSON.stringify({ id: "n", type: "new_session" })}\n`);
+				child.stdin.write(`${JSON.stringify({ id: "s", type: "get_state" })}\n`);
+				await sendFrame(child, { id: "ask", type: "set_ask_dialog", enabled: true });
+			} else if (frame.type === "extension_ui_request" && frame.method === "notify") {
+				seen.push(String(frame.message));
+			} else if (frame.type === "response" && typeof frame.id === "string" && /^(n|s|ask)$/.test(frame.id)) {
+				seen.push(`${frame.id}:${frame.success}`);
+				if (frame.id === "ask") {
+					// The two frames before `ask` were read, and the agent has nothing else to do: a session change that did
+					// not wait would answer inside this window, before the notify below.
+					await Bun.sleep(HELD_FRAME_WINDOW_MS);
+					await sendFrame(child, { type: "extension_ui_response", id: formId, data: { trust: "yes" } });
+				}
+				if (frame.id === "s") child.stdin.end();
+			}
+		}
+		await child.exited;
+		expect(seen, await stderr).toEqual(["ask:true", '{"trust":"yes"}', "n:true", "s:true"]);
 	}, 30_000);
 
 	it("rejects a dialog session_start awaits when stdin closes, so the process still exits", async () => {

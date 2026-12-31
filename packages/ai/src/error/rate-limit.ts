@@ -511,6 +511,36 @@ export function isBillingCapUsageLimit(status: number | undefined, message: stri
 	);
 }
 
+// Anthropic's empty prepaid balance: the envelope of the HTTP 400, or the in-stream `error` event after a 200. Anchored
+// at the start, since another rejection can quote the sentence, and open at the end, where a retry hint or a request-dump
+// line may follow.
+const CREDIT_BALANCE_TOO_LOW_PATTERN =
+	/^(?:(?:400 )?\{\s*"type":\s*"error",\s*"error":\s*\{\s*"type":\s*"invalid_request_error",\s*"message":\s*"|Anthropic stream error \(invalid_request_error\): )Your credit balance is too low\b/;
+
+// Ten retries, the default budget, then last at least five minutes.
+const CREDIT_BALANCE_BACKOFF_MS = 30 * 1000;
+const CREDIT_BALANCE_JITTER_MS = 7.5 * 1000;
+
+/**
+ * Whether `message` is Anthropic's rejection for an empty prepaid balance. Unlike the other billing caps
+ * ({@link isBillingCapUsageLimit}, which holds for it too) it clears within minutes once the balance is topped up,
+ * as an automatic reload does, so the same request is worth repeating.
+ */
+export function isCreditBalanceTooLow(message: string | undefined): boolean {
+	return message !== undefined && CREDIT_BALANCE_TOO_LOW_PATTERN.test(message);
+}
+
+/**
+ * The wait before an {@link isCreditBalanceTooLow} rejection is repeated: 30 s or the provider's longer `statedMs`, plus
+ * jitter up to `maxDelayMs`, so sessions that failed together do not repeat together. A cap (`<= 0`: none) below that
+ * minimum does not shorten it.
+ */
+export function calculateCreditBalanceBackoffMs(statedMs: number | undefined, maxDelayMs: number): number {
+	const minimumMs = Math.max(statedMs ?? 0, CREDIT_BALANCE_BACKOFF_MS);
+	const roomMs = maxDelayMs > 0 ? Math.max(0, maxDelayMs - minimumMs) : CREDIT_BALANCE_JITTER_MS;
+	return minimumMs + Math.floor(Math.random() * Math.min(CREDIT_BALANCE_JITTER_MS, roomMs));
+}
+
 /**
  * Returns true for failures that should burn one credential and rotate to a
  * sibling account. Decision tree:

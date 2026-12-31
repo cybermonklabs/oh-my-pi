@@ -3,6 +3,8 @@
 
       const marked = new globalThis.ompMarkdown.Marked();
       const compactionEntryLabel = globalThis.ompCompactionEntryLabel;
+      const shortenEmbeddedPaths = globalThis.ompShortenEmbeddedPaths;
+      const LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE = 'lsp-late-diagnostic';
       const THEME_STORAGE_KEY = 'omp-export-theme';
       const themeSelect = document.getElementById('theme-select');
       let themePreference = 'auto';
@@ -432,6 +434,10 @@
         return p;
       }
 
+      // The viewer bundle exposes pi-utils' depth-safe writer. Bounded labels
+      // stop at their cut instead of serializing the whole argument tree.
+      const { stringifyJsonIteratively } = globalThis.ompJson;
+
       function formatToolCall(name, args) {
         switch (name) {
           case 'read': {
@@ -464,8 +470,8 @@
           case 'ls':
             return `[ls: ${shortenPath(String(args.path || '.'))}]`;
           default: {
-            const argsStr = JSON.stringify(args).slice(0, 40);
-            return `[${name}: ${argsStr}${JSON.stringify(args).length > 40 ? '...' : ''}]`;
+            const argsHead = stringifyJsonIteratively(args, { limit: 40 }) ?? '';
+            return `[${name}: ${argsHead.slice(0, 40)}${argsHead.length > 40 ? '...' : ''}]`;
           }
         }
       }
@@ -534,7 +540,7 @@
                 return labelHtml + `<span class="tree-role-assistant">assistant:</span> <span class="tree-muted">(aborted)</span>`;
               }
               if (msg.errorMessage) {
-                return labelHtml + `<span class="tree-role-assistant">assistant:</span> <span class="tree-error">${escapeHtml(truncate(msg.errorMessage))}</span>`;
+                return labelHtml + `<span class="tree-role-assistant">assistant:</span> <span class="tree-error">${escapeHtml(truncate(msg.errorDisplayMessage || msg.errorMessage))}</span>`;
               }
               return labelHtml + `<span class="tree-role-assistant">assistant:</span> <span class="tree-muted">(no text)</span>`;
             }
@@ -563,7 +569,9 @@
             return labelHtml + `<span class="tree-branch-summary">[branch summary]:</span> ${escapeHtml(summary)}`;
           }
           case 'custom_message': {
-            const content = typeof entry.content === 'string' ? entry.content : extractContent(entry.content);
+            const text = typeof entry.content === 'string' ? entry.content : extractContent(entry.content);
+            // Late diagnostics name files and failure reasons by absolute path.
+            const content = entry.customType === LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE ? shortenEmbeddedPaths(text) : text;
             return labelHtml + `<span class="tree-custom">[${escapeHtml(action || entry.customType)}]:</span> ${escapeHtml(truncate(normalizeTreeText(content)))}`;
           }
           case 'model_change':
@@ -1216,7 +1224,7 @@
             if (msg.stopReason === 'aborted') {
               html += '<div class="error-text">Aborted</div>';
             } else if (msg.stopReason === 'error') {
-              html += `<div class="error-text">Error: ${escapeHtml(msg.errorMessage || 'Unknown error')}</div>`;
+              html += `<div class="error-text">Error: ${escapeHtml(msg.errorDisplayMessage || msg.errorMessage || 'Unknown error')}</div>`;
             }
 
             html += '</div>';
@@ -1289,9 +1297,16 @@
           </div>`;
         }
         if (entry.type === 'custom_message' && entry.display) {
+          let content = entry.content;
+          if (typeof content !== 'string') {
+            if (!Array.isArray(content)) content = stringifyJsonIteratively(content) ?? '';
+          } else if (entry.customType === LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE) {
+            // Late diagnostics are text that names files and failure reasons by absolute path.
+            content = shortenEmbeddedPaths(content);
+          }
           return `<div class="hook-message" id="${entryId}">${tsHtml}
             <div class="hook-type">[${escapeHtml(action || entry.customType)}]</div>
-            ${renderMessageContent(entry.content)}
+            ${renderMessageContent(content)}
           </div>`;
         }
 
@@ -1308,6 +1323,7 @@
         const tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
         const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
         const models = new Set();
+        const usageOrigins = new Set();
 
         for (const entry of entryList) {
           if (entry.type === 'message') {
@@ -1317,7 +1333,9 @@
             if (msg.role === 'assistant') {
               assistantMessages++;
               if (msg.model) models.add(msg.provider ? `${msg.provider}/${msg.model}` : msg.model);
-              if (msg.usage) {
+              const origin = entry.copyOf ?? entry.id;
+              if (msg.usage && (origin === undefined || !usageOrigins.has(origin))) {
+                if (origin !== undefined) usageOrigins.add(origin);
                 tokens.input += msg.usage.input || 0;
                 tokens.output += msg.usage.output || 0;
                 tokens.cacheRead += msg.usage.cacheRead || 0;

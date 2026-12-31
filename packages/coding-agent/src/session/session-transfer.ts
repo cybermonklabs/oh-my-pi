@@ -543,8 +543,9 @@ async function placeSession(
 	arrival: SessionTransferDetails,
 ): Promise<{ sessionFile: string; id: string }> {
 	let placed: string | undefined;
+	let manager: SessionManager | undefined;
 	try {
-		const manager = await open();
+		manager = await open();
 		placed = manager.getSessionFile();
 		const id = manager.getSessionId();
 		try {
@@ -555,6 +556,8 @@ async function placeSession(
 		if (!placed) throw new SessionTransferError("Unpacked session has no session file.");
 		return { sessionFile: placed, id };
 	} catch (error) {
+		// Entries the store refused stay in memory, and the next write another session lands there sends them.
+		manager?.releaseRetainedEntries();
 		if (placed) await removeSessionFiles(placed);
 		throw error;
 	}
@@ -689,7 +692,13 @@ export async function forkIfMovedAway(manager: SessionManager, sessionDir?: stri
 		trigger: "transfer",
 		repairInterruptedTail: true,
 	});
-	await appendTransferNotice(fork, { kind: "forked", source, to: marker.to });
+	try {
+		await appendTransferNotice(fork, { kind: "forked", source, to: marker.to });
+	} catch (error) {
+		// As in placeSession: the resume failed, so nothing may write the fork later.
+		fork.releaseRetainedEntries();
+		throw error;
+	}
 	logger.info("Resumed a session that moved away; continuing in a fork", {
 		source,
 		movedTo: marker.to,

@@ -248,6 +248,8 @@ export interface SessionMirrorState {
 	isStreaming: boolean;
 	runStartedAt: number | undefined;
 	ircWakesPending: boolean;
+	/** The home's own {@link AgentSessionHandle.turnInFlight}, published before every answer and reply. */
+	turnInFlight: boolean;
 	hasPendingWake: boolean;
 	/** Senders with a message still queued for a turn of its own (backs `hasQueuedIrcFrom`). */
 	ircQueuedFrom: string[];
@@ -255,6 +257,7 @@ export interface SessionMirrorState {
 	streamMessage: AgentMessage | null;
 	pendingToolCalls: string[];
 	model: Model | undefined;
+	requestedModel: Model | undefined;
 	servingModel: ServingModel | undefined;
 	thinkingLevel: ThinkingLevel | undefined;
 	sessionFile: string | undefined;
@@ -434,6 +437,8 @@ export type SessionHostProtocol = {
 	dispose: RpcMethod<[options?: AgentSessionDisposeOptions], void>;
 	deliverIrcMessage: RpcMethod<[msg: IrcMessage], "injected" | "woken">;
 	waitForIrcReplies: RpcMethod<[], void>;
+	/** The session's `ircWakesPending` read now; its state is published first, so main's copy agrees on arrival. */
+	ircWakesPendingNow: RpcMethod<[], boolean>;
 	applyAgentModelChange: RpcMethod<[change: AgentModelChange], AgentModelSelectionState>;
 	setWorkPoolYieldItems: RpcMethod<[items: readonly WorkPoolYieldItem[]], void>;
 	reloadContext: RpcMethod<[keepCache?: boolean], HeadReload>;
@@ -528,6 +533,8 @@ export type SessionBridgeProtocol = {
 	hasQueuedIrcFrom: RpcMethod<[session: AgentSessionHandle, from: string], boolean>;
 	subscribe: RpcMethod<[session: AgentSessionHandle, listener: AgentSessionEventListener], () => void>;
 	subscribeRunState: RpcMethod<[session: AgentSessionHandle, listener: (state: SessionRunState) => void], () => void>;
+	subscribeWakeState: RpcMethod<[session: AgentSessionHandle, listener: () => void], () => void>;
+	ircWakesPendingNow: RpcMethod<[session: AgentSessionHandle], boolean>;
 	prompt: RpcMethod<[session: AgentSessionHandle, text: string, options?: PromptOptions], boolean>;
 	steer: RpcMethod<[session: AgentSessionHandle, text: string, images?: ImageContent[], options?: SteerOptions], void>;
 	abort: RpcMethod<[session: AgentSessionHandle, options?: SessionAbortOptions], void>;
@@ -553,11 +560,13 @@ export const SESSION_STATE_READERS: {
 	isStreaming: session => session.isStreaming,
 	runStartedAt: session => session.runStartedAt,
 	ircWakesPending: session => session.ircWakesPending,
+	turnInFlight: session => session.turnInFlight,
 	hasPendingWake: session => session.hasPendingWake,
 	isPaused: session => session.agent.isPaused,
 	streamMessage: session => toWireData(session.agent.state.streamMessage),
 	pendingToolCalls: session => [...session.agent.state.pendingToolCalls],
 	model: session => toWireData(session.model),
+	requestedModel: session => toWireData(session.requestedModel),
 	servingModel: session => toWireData(session.servingModel),
 	thinkingLevel: session => session.thinkingLevel,
 	sessionFile: session => session.sessionFile,

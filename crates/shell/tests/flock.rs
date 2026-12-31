@@ -43,11 +43,63 @@ async fn run(dir: &Path, script: &str) -> (Option<i32>, String) {
 	(status, output)
 }
 
+/// Names the one test that the child process runs.
+const CHILD: &str = "PI_SHELL_TEST_FLOCK_CHILD";
+
+/// Returns `true` in the child, where the calling test runs alone in a
+/// process of its own. In the test process, runs that test in the child,
+/// checks that it ran and passed, and returns `false`.
+///
+/// The test is named by its thread: libtest runs each test on a thread named
+/// after it, here the bare function name. Call this first, on that thread.
+/// The child is given the same name, so only that test runs its body there.
+/// A [`CHILD`] that names another test keeps no body in the test process; one
+/// set from outside to this test's own name runs its body there, unisolated.
+///
+/// A lock belongs to its open file description. A child another thread of
+/// this process is spawning starts with a copy of every descriptor, and a
+/// copy it has not closed or replaced keeps the lock until the child exits,
+/// or, for a close-on-exec one, until it execs. A test that reads the
+/// release of a lock its last descriptor's close dropped runs where no other
+/// test spawns.
+fn in_own_process() -> bool {
+	let current = std::thread::current();
+	let test = current
+		.name()
+		.expect("in_own_process runs on a test's own thread");
+	if std::env::var_os(CHILD).is_some_and(|name| name == test) {
+		return true;
+	}
+
+	let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+		.args(["--exact", test, "--nocapture"])
+		.env(CHILD, test)
+		.output()
+		.expect("child test process");
+	let stdout = String::from_utf8_lossy(&output.stdout);
+	let stderr = String::from_utf8_lossy(&output.stderr);
+	assert!(
+		output.status.success() && stdout.contains("1 passed"),
+		"child test {test}: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+		output.status
+	);
+	false
+}
+
 /// Contract: `flock N` locks the file the shell has open on descriptor N,
-/// the shell keeps the lock afterwards, and `-u` or closing the descriptor
-/// drops it.
+/// the shell keeps the lock afterwards, and `-u` drops it. Closing a lock
+/// file's last descriptor drops its lock once no copy of that descriptor is
+/// left open, both for descriptor N and for the descriptor `flock` opens on a
+/// file it locks by name, as the contenders here do. A child another thread
+/// of this process is spawning can hold a copy of such a descriptor until it
+/// exits, or, for a close-on-exec one, until it execs, so the test runs in a
+/// process of its own ([`in_own_process`]).
 #[tokio::test(flavor = "multi_thread")]
 async fn descriptor_form_locks_the_shells_own_file() {
+	if !in_own_process() {
+		return;
+	}
+
 	let dir = tempfile::tempdir().expect("tempdir");
 	let script = r#"
 exec 9>lock
@@ -76,6 +128,10 @@ cat err
 /// The man page's idiom, and bash's allocated descriptors.
 #[tokio::test(flavor = "multi_thread")]
 async fn descriptor_form_in_a_subshell_and_through_a_variable() {
+	if !in_own_process() {
+		return;
+	}
+
 	let dir = tempfile::tempdir().expect("tempdir");
 	let script = r#"
 (
@@ -103,6 +159,10 @@ flock --fd "$held" -c 'echo wrapped'; echo "wrap $?"
 /// fails with `-n`, times out with `-w`, and otherwise waits its turn.
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_invocations_contend() {
+	if !in_own_process() {
+		return;
+	}
+
 	let dir = tempfile::tempdir().expect("tempdir");
 	let script = r#"
 flock lock -c 'touch held; until [ -e release ]; do sleep 0.01; done; echo first >> order' &
@@ -162,6 +222,10 @@ flock --verbose lock echo done | sed 's/took [0-9.]*/took N/'
 /// the cancelled `flock` neither took the lock nor ran its command.
 #[tokio::test(flavor = "multi_thread")]
 async fn cancelled_run_stops_waiting_for_the_lock() {
+	if !in_own_process() {
+		return;
+	}
+
 	let dir = tempfile::tempdir().expect("tempdir");
 	let holder = File::create(dir.path().join("lock")).expect("lock file");
 	holder.try_lock().expect("hold the lock");

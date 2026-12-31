@@ -214,6 +214,32 @@ describe("HostLink request deadlines and cancellation", () => {
 		expect(second.sent.filter(entry => entry.method === "tools/list")).toHaveLength(1);
 	});
 
+	it("labels a tool call whose deadline ends while it waits for a re-attach as never sent, and does not send it", async () => {
+		vi.useFakeTimers();
+		const link = await connected(150);
+		const unit = Promise.withResolvers<void>();
+		host.attachGate = unit.promise;
+		host.tunnel.drop();
+
+		const expired = rejectionOf(link.request("tools/call", { name: "a" }));
+		vi.advanceTimersByTime(150);
+		expect(await expired).toMatchObject({
+			failure: "timeout",
+			requestSent: false,
+			message: "Request timeout after 150ms",
+		});
+
+		// The re-attach completes for the next request, and the expired call reaches neither tunnel.
+		vi.useRealTimers();
+		host.attachGate = undefined;
+		unit.resolve();
+		const second = await host.attached(2);
+		const after = link.request("tools/list");
+		second.push({ id: (await second.next("tools/list")).id, result: { tools: [] } });
+		expect(await after).toEqual({ tools: [] });
+		expect(host.tunnels.flatMap(tunnel => tunnel.sent).map(entry => entry.method)).not.toContain("tools/call");
+	});
+
 	it("stops waiting for refreshed credentials when the caller gives up", async () => {
 		const link = await connected();
 		link.onAuthError = () => new Promise(() => {});
@@ -387,16 +413,20 @@ describe("HostLink request deadlines and cancellation", () => {
 		link.onAuthError = async () => ({ Authorization: "Bearer refreshed" });
 		const updates: MCPProgress[] = [];
 
-		const pending = link.request("tools/call", { name: "slow" }, { onProgress: update => updates.push(update) });
+		const pending = link.request(
+			"resources/read",
+			{ uri: "res://slow" },
+			{ onProgress: update => updates.push(update) },
+		);
 		const first = host.tunnel;
-		const original = await first.next("tools/call");
+		const original = await first.next("resources/read");
 		first.push({ id: original.id, error: encodeHostError(unauthorized()) });
 		const second = await host.attached(2);
-		const retry = await second.next("tools/call");
+		const retry = await second.next("resources/read");
 		// Progress for the request the server refused must not be taken for the retry's.
 		progress(original, 99);
 		progress(retry, 1);
-		second.push({ id: retry.id, result: { content: [] } });
+		second.push({ id: retry.id, result: { contents: [] } });
 		await pending;
 
 		expect(metaOf(retry).progressToken).not.toBe(metaOf(original).progressToken);

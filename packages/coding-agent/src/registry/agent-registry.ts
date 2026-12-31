@@ -624,3 +624,44 @@ export class AgentRegistry implements AgentRegistryApi {
 		}
 	}
 }
+
+/** Every id transitively reachable from `rootId` by following `AgentRef.parentId` links, plus `rootId` itself. */
+export function collectAgentFamily(registry: AgentRegistryApi, rootId: string): ReadonlySet<string> {
+	const childrenByParent = new Map<string, string[]>();
+	for (const ref of registry.list()) {
+		if (ref.parentId === undefined) continue;
+		const siblings = childrenByParent.get(ref.parentId);
+		if (siblings) siblings.push(ref.id);
+		else childrenByParent.set(ref.parentId, [ref.id]);
+	}
+	const family = new Set<string>([rootId]);
+	const queue = [rootId];
+	for (let i = 0; i < queue.length; i++) {
+		for (const childId of childrenByParent.get(queue[i]) ?? []) {
+			if (family.has(childId)) continue;
+			family.add(childId);
+			queue.push(childId);
+		}
+	}
+	return family;
+}
+
+/**
+ * Registry id of a persisted agent whose bare id another agent holds: an agent of another top-level session in this
+ * process, or of an earlier transcript of the same session. Further collisions insert an ordinal before the bare id,
+ * so existing ids and the transcript's filename stay as they are.
+ */
+export function qualifyPersistedAgentId(ownerId: string, bareId: string, ordinal = 1): string {
+	return ordinal === 1 ? `${ownerId}/${bareId}` : `${ownerId}/${ordinal}/${bareId}`;
+}
+
+/**
+ * Inverse of {@link qualifyPersistedAgentId}: the path-safe id without its owner qualifier. Whoever names further
+ * agents after a revived one (`parentTaskPrefix`, which names their transcripts) must use this: a slash would put
+ * those transcripts in a directory the persisted-agent scan never looks inside.
+ */
+export function bareAgentId(id: string, ownerId: string | undefined): string {
+	if (ownerId === undefined) return id;
+	const prefix = `${ownerId}/`;
+	return id.startsWith(prefix) ? id.slice(id.lastIndexOf("/") + 1) : id;
+}

@@ -40,6 +40,8 @@ function compactedSession(dir: TempDir) {
 	const keptId = manager.appendMessage({ role: "user", content: "next", timestamp: 3 });
 	manager.appendMessage(makeAssistantMessage());
 	manager.appendCompaction("summary", undefined, keptId, 1000);
+	// The context a session builds as it finishes compacting puts the entries the compaction left behind in the store.
+	manager.buildSessionContext();
 	return { manager, oldId, contentRef, detailsRef };
 }
 
@@ -75,7 +77,7 @@ it(
 	2 * COLLECT_DEADLINE_MS + 5_000,
 );
 
-it("services an append between cold reads without publishing the replacement early", async () => {
+it("services input between cold reads and stores an append before the slow replacement is published", async () => {
 	using dir = TempDir.createSync("omp-cold-rewrite-");
 	const manager = SessionManager.create(dir.path(), dir.path());
 	managers.push(manager);
@@ -86,28 +88,26 @@ it("services an append between cold reads without publishing the replacement ear
 	manager.appendMessage(makeAssistantMessage());
 	const keptId = manager.appendMessage({ role: "user", content: "original kept prompt", timestamp: 3 });
 	manager.appendCompaction("summary", undefined, keptId, 1000);
+	manager.buildSessionContext();
 	await manager.flush();
 
 	const file = manager.getSessionFile()!;
 	const original = await Bun.file(file).text();
 	const first = manager.getEntry(olderId);
 	const second = manager.getEntry(laterId);
-	const kept = manager.getEntry(keptId);
-	if (
-		first?.type !== "message" ||
-		second?.type !== "message" ||
-		kept?.type !== "message" ||
-		kept.message.role !== "user"
-	) {
+	if (first?.type !== "message" || second?.type !== "message") {
 		throw new Error("Missing journal messages");
 	}
 	const readFirst = Object.getOwnPropertyDescriptor(first.message, "content")?.get;
 	const readSecond = Object.getOwnPropertyDescriptor(second.message, "content")?.get;
-	if (!readFirst || !readSecond) throw new Error("Expected both old messages to be stowed");
-	kept.message.content = "edited kept prompt";
+	if (!readFirst || !readSecond) throw new Error("Expected both old messages to be cold");
+	manager.updateEntryBody(keptId, entry => {
+		if (entry.type !== "message" || entry.message.role !== "user") throw new Error("Expected the kept prompt");
+		entry.message.content = "edited kept prompt";
+	});
 
 	let skew = 0;
-	let input: Promise<{ snapshot: string; id: string }> | undefined;
+	let input: Promise<{ before: string; snapshot: string; id: string }> | undefined;
 	let inputServiced = false;
 	let servicedBeforeSecondRead: boolean | undefined;
 	const realNow = performance.now.bind(performance);
@@ -119,9 +119,10 @@ it("services an append between cold reads without publishing the replacement ear
 					// Force one slice boundary regardless of disk speed, then run input on the next turn.
 					skew += 1000;
 					input = setImmediate().then(() => {
-						const id = manager.appendMessage({ role: "user", content: "during rewrite", timestamp: 4 });
 						inputServiced = true;
-						return { snapshot: fs.readFileSync(file, "utf8"), id };
+						const before = fs.readFileSync(file, "utf8");
+						const id = manager.appendMessage({ role: "user", content: "during rewrite", timestamp: 4 });
+						return { before, snapshot: fs.readFileSync(file, "utf8"), id };
 					});
 				}
 				return readFirst.call(this);
@@ -138,10 +139,13 @@ it("services an append between cold reads without publishing the replacement ear
 		clock.mockRestore();
 	}
 	if (!input) throw new Error("The rewrite did not read the cold field");
-	const { snapshot, id } = await input;
+	const { before, snapshot, id } = await input;
 	expect(servicedBeforeSecondRead).toBe(true);
-	expect(snapshot.startsWith(original)).toBe(true);
+	expect(before).toBe(original);
+	// Recorded while the whole journal is written, an entry is on disk at once: a second whole write takes it, at the
+	// cost of a pause as long as that write.
 	expect(snapshot).toContain("during rewrite");
+	expect(snapshot).toContain("edited kept prompt");
 
 	const reopened = await SessionManager.open(file, dir.path());
 	managers.push(reopened);
@@ -152,11 +156,17 @@ it("services an append between cold reads without publishing the replacement ear
 	expect(messageJson(reopened, id)).toContain("during rewrite");
 });
 
-it("persists an in-place edit of a compacted-away tool result", async () => {
+it("persists an edit of a compacted-away tool result", async () => {
 	using dir = TempDir.createSync("omp-cold-history-");
 	const { manager, oldId } = compactedSession(dir);
 
-	detailsOf(manager, oldId).note = "edited";
+	// What a cold entry reads back is frozen: an edit of it fails where it is made instead of being lost.
+	expect(() => {
+		detailsOf(manager, oldId).note = "lost";
+	}).toThrow(TypeError);
+	manager.updateEntryBody(oldId, () => {
+		detailsOf(manager, oldId).note = "edited";
+	});
 	await manager.rewriteEntries();
 
 	const reopened = await SessionManager.open(manager.getSessionFile()!, dir.path());

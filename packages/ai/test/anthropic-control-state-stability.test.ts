@@ -174,6 +174,38 @@ describe("Anthropic controls derived from the transcript", () => {
 		expectCacheStableContinuation(changed.payload, next.payload);
 	});
 
+	// A session rebuilt from its journal omits empty error turns that the live session's history still holds, so a
+	// record's stored index, and the slot of a control the next request adds, must count the same messages either way.
+	it.each(["user", "developer", "none"] as const)(
+		"sends the same continuation from the live history and from one rebuilt without an empty error turn (retry after it: %s)",
+		async retryKind => {
+			const turn0 = [user("start")];
+			const tools = { tools: [tool("read"), tool("grep")] };
+			const first = await capture(turn0, Effort.High, tools);
+			const turn1 = [...turn0, answering(reply("ready"), first), user("continue")];
+			// The request at `turn1` ended in an empty terminal error (an empty 429).
+			const failed = await capture(turn1, Effort.High, tools);
+			const emptyError = answering(assistant([], "error"), failed);
+			const retry: Message[] =
+				retryKind === "user"
+					? [user("retry")]
+					: retryKind === "developer"
+						? [{ role: "developer", content: "continue under this directive", timestamp: clock++ }]
+						: [];
+			const turn2 = [...turn1, emptyError, ...retry];
+			const changedTools = { tools: [tool("read")], inactiveTools: [tool("grep")] };
+			const changed = await capture(turn2, Effort.Low, changedTools);
+			const live = [...turn2, answering(reply("done"), changed), user("again")];
+			const rebuilt = live.filter(message => message !== emptyError);
+
+			const fromLive = await capture(live, Effort.Low, changedTools);
+			const fromRebuilt = await capture(rebuilt, Effort.Low, changedTools);
+			// A trailing developer message goes out as text blocks and later as the equivalent string.
+			if (retryKind !== "developer") expectCacheStableContinuation(changed.payload, fromLive.payload);
+			expect(withoutCacheControl(fromRebuilt.payload)).toEqual(withoutCacheControl(fromLive.payload));
+		},
+	);
+
 	it("gives a side request the main request's messages as a byte-identical prefix", async () => {
 		const { first, turn1, changed } = await removeGrepAndLowerEffort();
 		const history = [...turn1, answering(reply("done"), changed), user("again")];

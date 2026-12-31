@@ -3,7 +3,7 @@
  * failed"), the StreamingEditGuard aborts the run, and the whole prompt used to die. The guard now appends
  * the preview diagnostic and re-drives the turn so the model can read the file again and correct the patch.
  */
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
@@ -36,6 +36,9 @@ describe("AgentSession streaming edit preview recovery", () => {
 
 	it("aborts the failed preview, then re-drives the model with the diagnostic", async () => {
 		await Bun.write(path.join(harness.cwd, "sample.txt"), "alpha\n");
+		// Only messages take their time from `Date.now()`; an entry's own time comes from `new Date()`.
+		const realNow = Date.now.bind(Date);
+		vi.spyOn(Date, "now").mockImplementation(() => realNow() - 60_000);
 		const settings = Settings.isolated({
 			"edit.mode": "patch",
 			"edit.streamingAbort": true,
@@ -92,6 +95,15 @@ describe("AgentSession streaming edit preview recovery", () => {
 		expect(JSON.stringify(placeholder)).toContain("Tool execution was aborted");
 		const recoveryEntry = messages.find(m => m.role === "custom" && m.customType === "streaming-edit-recovery");
 		expect(recoveryEntry).toMatchObject({ display: false });
+		// A rebuilt context keeps the aborted turn in front of the message that answered it.
+		expect(session.sessionManager.getBranch()).toContainEqual(
+			expect.objectContaining({ customType: "streaming-edit-recovery", startedTurn: true }),
+		);
+		// Saved with its own time, so a resume keeps its place.
+		const saved = session.sessionManager
+			.buildSessionContext()
+			.messages.find(m => m.role === "custom" && m.customType === "streaming-edit-recovery");
+		expect(saved?.timestamp).toBe(recoveryEntry!.timestamp);
 		expect(messages.at(-1)).toMatchObject({
 			role: "assistant",
 			stopReason: "stop",

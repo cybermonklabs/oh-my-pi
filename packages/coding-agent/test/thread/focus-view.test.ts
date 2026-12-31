@@ -79,7 +79,10 @@ async function startWorker(): Promise<FocusProbe> {
 		services: [identityThreadService, agentsThreadService, authService, probeService],
 		initTimeoutMs: 60_000,
 	});
-	cleanups.push(() => worker.terminate("test end"));
+	cleanups.push(async () => {
+		worker.terminate("test end");
+		await worker.ended;
+	});
 	await worker.ready;
 	return probe.promise;
 }

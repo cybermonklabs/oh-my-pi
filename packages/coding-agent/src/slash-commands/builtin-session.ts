@@ -28,6 +28,7 @@ import type { AgentSession } from "../session/agent-session";
 import { isLocalAgentSession } from "../session/agent-session-handle";
 import type { SessionOAuthAccountList } from "../session/agent-session-types";
 import type { ResetUsageAccount } from "../modes/view-model/overlays/reset-usage-selector";
+import { assertSessionsOnDisk, STATS_DISK_ONLY_REASON } from "../session/session-storage-config";
 import {
 	getChangelogPath,
 	parseChangelog,
@@ -247,6 +248,8 @@ function launchSessionStatsDashboard(
 	args: StatsDashboardArgs,
 	owner: Pick<SlashCommandRuntime, "settings" | "session" | "sessionManager">,
 ) {
+	// Throws inside the callers' try: they report the refusal as the launch failure.
+	assertSessionsOnDisk(owner.sessionManager.getStorage(), "/stats", STATS_DISK_ONLY_REASON);
 	const judge = resolveJudge({
 		settings: owner.settings,
 		registry: owner.session.modelRegistry,

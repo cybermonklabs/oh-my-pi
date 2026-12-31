@@ -8,6 +8,7 @@ import {
 	$env,
 	$flag,
 	extractHttpStatusFromError,
+	FetchRefusedError,
 	fetchWithRetry,
 	getFastembedCacheDir,
 	logger,
@@ -16,6 +17,7 @@ import {
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import type { EmbeddingModel, FlagEmbedding } from "fastembed";
 import { loadFastembed, withEmbedSessionBudget } from "./fastembed-runtime";
+import { remoteDispatch } from "./remote-dispatch";
 import {
 	type EmbeddingOutput,
 	getMnemopiRuntimeOptions,
@@ -598,6 +600,10 @@ async function embedApiBatch(
 		input: texts,
 		...(sendInputType() ? { input_type: role === "query" ? "query" : "passage" } : {}),
 	});
+	const dispatch = remoteDispatch((input, init) => {
+		if (allowRemote?.(baseUrl) === false) throw new Error("Remote embedding provider is not allowed");
+		return fetch(input, init);
+	});
 	try {
 		// withAuth re-resolves the key on 401 (force-refresh, then sibling
 		// rotation) when `apiKey` is a resolver. The 429 backoff stays inside
@@ -611,6 +617,7 @@ async function embedApiBatch(
 			if (key !== "") {
 				headers.Authorization = `Bearer ${key}`;
 			}
+			await dispatch.opened();
 			const res = await fetchWithRetry(`${baseUrl.replace(/\/+$/, "")}/embeddings`, {
 				method: "POST",
 				headers,
@@ -619,10 +626,7 @@ async function embedApiBatch(
 				maxAttempts: 3,
 				defaultDelayMs: attempt => 2 ** attempt * 1000,
 				shouldRetryResponse: (_response, detail) => !OVERSIZE_INPUT_PATTERN.test(detail),
-				fetch: (input, init) => {
-					if (allowRemote?.(baseUrl) === false) throw new Error("Remote embedding provider is not allowed");
-					return fetch(input, init);
-				},
+				fetch: dispatch.fetch,
 			});
 			if (res.status === 401) {
 				// Keep the provider's denial text: the log can only show what the error carries.
@@ -655,6 +659,7 @@ async function embedApiBatch(
 			return rows.map(row => new Float32Array(row.embedding));
 		});
 	} catch (error) {
+		if (error instanceof FetchRefusedError) return null;
 		const status = extractHttpStatusFromError(error);
 		const message = error instanceof Error ? error.message : String(error);
 		if (status === undefined) {

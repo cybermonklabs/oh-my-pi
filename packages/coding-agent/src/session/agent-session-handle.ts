@@ -29,6 +29,7 @@ import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { currentThreadId } from "../thread/identity";
 import type { SecretObfuscator } from "../secrets/obfuscator";
+import type { SessionStoreMask } from "../secrets/session-store-mask";
 import type { AgentSession } from "./agent-session";
 import type { RawSseSource } from "../debug/raw-sse-buffer";
 import type { AgentSessionEvent, AgentSessionEventListener } from "./agent-session-events";
@@ -59,6 +60,7 @@ import type { PreferredModel, ServingModel } from "./retry-fallback-chains";
 import type { AdvisorStatusOverviewEntry } from "./session-advisors";
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
 import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "./session-entries";
+import type { SessionEntryIndexHooks, SessionEntryIndexKind } from "./session-entry-indexes";
 import type { TranscriptViewOptions } from "./transcript-view";
 
 /** What a session hands the subagents below it, as it stands when read. */
@@ -139,8 +141,22 @@ export interface AgentSessionHandle {
 	readonly isStreaming: boolean;
 	/** When the current run started; undefined between runs. */
 	readonly runStartedAt: number | undefined;
-	/** Whether the session still owes turns to IRC messages (held, queued, or awaiting compaction). */
+	/**
+	 * Whether the session still owes turns to IRC messages (held, queued, awaiting compaction, or taken by a wake turn
+	 * that has not ended). A handle of a session homed on another thread reads its home's last publish, which can
+	 * lag; {@link ircWakesPendingNow} asks the home.
+	 */
 	readonly ircWakesPending: boolean;
+	/** {@link ircWakesPending} as the session's home thread reads it now; false once a remote home is gone. */
+	ircWakesPendingNow(): Promise<boolean>;
+	/**
+	 * Whether a turn is in flight, so that parking the session now would dispose it in the middle of one. A local
+	 * session counts a submission from its admission or run setup until its run settles, a scheduled continuation,
+	 * and any run it starts by itself. A handle of a session homed on another thread counts the prompts, steers,
+	 * resumes and retries asked through it until they return, and reads the home's own value, which the home
+	 * publishes before every answer and reply.
+	 */
+	readonly turnInFlight: boolean;
 	/**
 	 * Whether the agent acts again without anyone messaging it: its turn is streaming or
 	 * continues, or something wakes it once the turn ends (queued input, or a background
@@ -151,8 +167,10 @@ export interface AgentSessionHandle {
 	readonly messages: AgentMessage[];
 	/** Current transcript path, or undefined when sessions are disabled. */
 	readonly sessionFile: string | undefined;
-	/** Current model, when selected. */
+	/** The model serving the session's requests, when one is selected: {@link requestedModel} or a fallback of it. */
 	readonly model: Model | undefined;
+	/** The model the session asked for. */
+	readonly requestedModel: Model | undefined;
 	/** Effective thinking level applied to the agent. */
 	readonly thinkingLevel: ThinkingLevel | undefined;
 	/** Model actually serving requests when a fallback is active. */
@@ -167,6 +185,12 @@ export interface AgentSessionHandle {
 	subscribe(listener: AgentSessionEventListener): () => void;
 	/** Subscribe to authoritative running/idle transitions; returns the unsubscribe function. */
 	subscribeRunState(listener: (state: "running" | "idle") => void): () => void;
+	/**
+	 * Observe changes of {@link ircWakesPending}, {@link hasPendingWake} and {@link turnInFlight} that no session event
+	 * carries (an IRC wake that ends without a turn, a hold released, a job settling, a prompt that fails before its
+	 * turn); returns the unsubscribe function.
+	 */
+	subscribeWakeState(listener: () => void): () => void;
 	/** Token, request, tool, and cost totals of the session. */
 	getSessionStats(): SessionStats;
 	/** Advisor overview of the session. */
@@ -225,6 +249,15 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	getSessionName(): string | undefined;
 	/** Every entry of the session file. */
 	getEntries(): SessionEntry[];
+	/** {@link getEntries} without the copy: the session's own list, which an append extends. Absent on a mirror. */
+	getEntriesView?(): readonly SessionEntry[];
+	/**
+	 * The index of kind `kind` the session keeps current over its entries (`SessionManager.entryIndex`). Absent on a
+	 * worker-homed mirror, whose readers read its entries.
+	 */
+	entryIndex?<T extends SessionEntryIndexHooks>(kind: SessionEntryIndexKind<T>): T;
+	/** {@link getBranch} at the current leaf without the copy (`SessionManager.getBranchView`). Absent on a mirror. */
+	getBranchView?(): readonly SessionEntry[];
 	/** Entries from the root to `fromId` (default: the current leaf). */
 	getBranch(fromId?: string): SessionEntry[];
 	/** Id of the current leaf entry. */
@@ -258,6 +291,8 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	putBlobSync(data: Buffer, options?: BlobPutOptions): BlobPutResult;
 	/** Path of a session artifact, or null when it is gone. */
 	getArtifactPath(id: string): Promise<string | null>;
+	/** The mask the session's stored writes apply now (the /btw history too), or `null` while its `secrets.maskSessionStore` is off. */
+	storeMask(): SessionStoreMask | null;
 }
 
 /** TTSR rule source the TUI's link resolver reads. */

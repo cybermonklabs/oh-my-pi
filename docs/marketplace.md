@@ -140,7 +140,7 @@ A marketplace catalog lives at `.omp-plugin/marketplace.json` in the repository 
 
 Top-level `metadata.description`, `metadata.version`, and `metadata.pluginRoot` are optional. `metadata.pluginRoot` names the directory that bare-name plugin sources (`"my-plugin"`) resolve under; a source that starts with `./` resolves from the marketplace root. Catalogs written for omp's earlier rule, where `pluginRoot` was prefixed to `./` sources, keep installing: a `./` source absent or not a directory at the root is tried under `pluginRoot`. Other filesystem errors stop validation.
 
-Install version resolution tries catalog `version`, `.claude-plugin/plugin.json`, root `plugin.json`, then `package.json`; it then falls back to the source definition's first seven SHA characters or `0.0.0`. Versions used in cache paths must be 1–128 ASCII letters/digits or `._+-` and cannot contain `..`.
+Install version resolution tries catalog `version`, `.claude-plugin/plugin.json`, root `plugin.json`, then `package.json`; it then falls back to the source definition's first seven SHA characters or `0.0.0`. Versions used in cache paths must be 1–128 ASCII letters/digits or `._+-` and cannot contain `..`. The cache name `<marketplace>___<plugin>___<version>` must leave room for the 7-byte suffix of a later copy, so an install is refused when that name is longer than the filesystem's file-name limit minus 7 bytes (248 bytes where the limit is 255).
 
 ### Plugin entry fields
 
@@ -235,7 +235,8 @@ Invalid catalog JSON or invalid required top-level fields reject the catalog. An
 - `/marketplace update [name]` refreshes catalogs only; it does not reinstall plugins.
 - `omp plugin upgrade name@marketplace` reinstalls every installed scope when `--scope` is omitted. `/marketplace upgrade name@marketplace`, uninstall, and enable/disable require `--scope user|project` when the plugin exists in both scopes.
 - Upgrading all plugins compares only catalog entries that declare `version`. Semver versions must be newer; non-semver versions are treated as changed when unequal. Each installed scope is checked independently. Per-plugin failures are skipped, so an all-plugin upgrade can partially succeed. CLI `--scope` is ignored when upgrading all plugins.
-- Reinstall/upgrade preserves disabled state, feature selection, and settings. User and project installs share version-keyed cache directories, so forcing a reinstall of the same version replaces content used by both scopes. Runtime package-name and cache-path collisions with other plugins are rejected.
+- Reinstall and upgrade preserve disabled state, feature selection, and settings. A forced reinstall of the same version prepares a complete new cache copy before it updates the affected user and current project entries. Earlier copies of that version remain available to running sessions and other projects until an upgrade or uninstall drops that version from a scope. That upgrade or uninstall then removes every cached copy of the dropped version that no install registry or runtime link in the user scope, the current project or an indexed project still points to; copies of other versions stay. Runtime package-name and cache-path collisions with other plugins are rejected.
+- If an installer stops after changing a runtime link but before saving the install registry, those pointers can name different complete copies. Run the same forced install again in the same scope to finish the switch.
 - `marketplace.autoUpdate` controls startup checks: `off`, `notify` (default), or `auto`. Catalogs older than 24 hours are refreshed best-effort before version checks. Despite its name, current `notify` mode writes update availability only to the debug log; it does not show a user-facing notification.
 - Removing a marketplace removes its registry entry and catalog cache; it does not uninstall plugins already cached and registered.
 
@@ -250,7 +251,7 @@ Invalid catalog JSON or invalid required top-level fields reject the catalog. An
     node_modules/<package>        # Symlink to the cached plugin
     cache/
       marketplaces/<name>/       # Cached marketplace clone/catalog
-      plugins/<marketplace>___<plugin>___<version>/  # Cached plugin directories
+      plugins/<marketplace>___<plugin>___<version>[@<generation>]/  # Cached copies
 
 <project>/.omp/
   plugins/

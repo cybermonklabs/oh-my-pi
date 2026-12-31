@@ -15,7 +15,8 @@ import { earlierCalls, everyCall, type FileTouchingTool } from "./earlier-calls"
 
 import todoDescription from "../prompts/tools/todo.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
-import type { SessionEntry } from "../session/session-entries";
+import { type SessionEntry, TODO_HUD_STATE_CUSTOM_TYPE, USER_TODO_EDIT_CUSTOM_TYPE } from "../session/session-entries";
+import type { SessionManager } from "../session/session-manager";
 
 import { normalizePathLikeInput, resolveToCwd } from "./path-utils";
 
@@ -152,9 +153,7 @@ export function nextActionableTask(phases: readonly TodoPhase[]): TodoItem | und
 	return firstPending;
 }
 
-export const USER_TODO_EDIT_CUSTOM_TYPE = "user_todo_edit";
-
-export const TODO_HUD_STATE_CUSTOM_TYPE = "todo_hud_state";
+export { TODO_HUD_STATE_CUSTOM_TYPE, USER_TODO_EDIT_CUSTOM_TYPE };
 
 export type TodoHudVisibility = "dismissed" | "revealed";
 
@@ -260,6 +259,39 @@ export function getLatestTodoPhasesFromEntries(entries: SessionEntry[]): TodoPha
 		if (phases) return clonePhases(phases);
 	}
 	return [];
+}
+
+/** One branch view as far as {@link latestTodoPhases} read it. */
+interface TodoScan {
+	/** {@link SessionManager.editRevision} at the scan: an entry edited in place since is read again. */
+	readonly editRevision: number;
+	scanned: number;
+	/** The newest to-do snapshot before `scanned`. */
+	newest: SessionEntry | undefined;
+}
+
+const todoScans = new WeakMap<readonly SessionEntry[], TodoScan>();
+
+/**
+ * {@link getLatestTodoPhasesFromEntries} of `session`'s branch. Every prune asks, so a later call reads only the
+ * entries added since, and the newest snapshot itself.
+ */
+export function latestTodoPhases(session: Pick<SessionManager, "getBranchView" | "editRevision">): TodoPhase[] {
+	const branch = session.getBranchView();
+	const { editRevision } = session;
+	let scan = todoScans.get(branch);
+	if (!scan || scan.editRevision !== editRevision) {
+		scan = { editRevision, scanned: 0, newest: undefined };
+		todoScans.set(branch, scan);
+	}
+	let phases: TodoPhase[] | undefined;
+	for (let index = branch.length - 1; index >= scan.scanned && !phases; index--) {
+		phases = canonicalTodoPhases(branch[index]!);
+		if (phases) scan.newest = branch[index];
+	}
+	scan.scanned = branch.length;
+	phases ??= scan.newest && canonicalTodoPhases(scan.newest);
+	return phases ? clonePhases(phases) : [];
 }
 
 /** Max open-task labels quoted in a not-found hint; keeps repeated misses cheap. */

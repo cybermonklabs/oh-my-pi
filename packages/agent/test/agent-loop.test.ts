@@ -46,6 +46,7 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import type { HarmonyDetection } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import * as harmonyLeak from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
+import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import {
 	createAssistantMessage,
 	createHarmonyMitigationModel,
@@ -650,6 +651,38 @@ describe("agentLoop with AgentMessage", () => {
 		expect(textOf(result)).toContain("Expected ',' or '}' in object");
 		expect(textOf(result)).toContain('{"value":"ok" nope}');
 	});
+
+	it.each([
+		["a lenient tool every field the model wrote", true, { summary: "ok", findings: [{ title: "t", owner: "o" }] }],
+		["a strict tool the fields its schema names", false, { summary: "ok", findings: [{ title: "t" }] }],
+	])("hands %s, at every depth", async (_name, lenientArgValidation, data) => {
+		const received: unknown[] = [];
+		const reportSchema = type({
+			"+": "reject",
+			data: { "+": "reject", summary: "string", findings: type({ "+": "reject", title: "string" }).array() },
+		});
+		const report = tool<typeof reportSchema>({
+			name: "report",
+			lenientArgValidation,
+			parameters: reportSchema,
+			async execute(_id, args) {
+				received.push(args);
+				return { content: [{ type: "text", text: "ok" }] };
+			},
+		});
+		const written = { data: { summary: "ok", findings: [{ title: "t", owner: "o" }] } };
+		const { mock } = await runLoop({
+			tools: [report],
+			responses: [{ content: [call("report", written, "tool-1")] }, DONE],
+		});
+
+		expect(received).toEqual([{ data }]);
+		// A recorded tool is compared whole with the one a request offers: the flag would redefine it.
+		expect(mock.calls[0].context.tools?.map(sent => Object.keys(sent))).toEqual([
+			["name", "description", "parameters"],
+		]);
+	});
+
 	describe("stream error recovery", () => {
 		const echoCall = call("echo", { value: "hello" }, "tool-1");
 
@@ -1909,6 +1942,122 @@ describe("agentLoop with AgentMessage", () => {
 				}),
 			).rejects.toThrow("later aside failed");
 			expect(discarded?.message).toBe("later aside failed");
+		});
+
+		it("discards every aside of a batch when a thunk in it throws, including the asides after it", async () => {
+			const reason = new Error("aside failed");
+			const committed: string[] = [];
+			const discarded: [string, Error][] = [];
+			const receipted = (text: string) =>
+				hookedAside(text, {
+					commit: () => committed.push(text),
+					discard: error => discarded.push([text, error]),
+				});
+			const before = receipted("before");
+			const after = receipted("after");
+			const lazy = receipted("lazy");
+			let failingCalls = 0;
+			let delivered = false;
+
+			await expect(
+				runLoop({
+					responses: [DONE],
+					getAsideMessages: async () => {
+						if (delivered) return [];
+						delivered = true;
+						return [
+							before,
+							() => {
+								failingCalls++;
+								throw reason;
+							},
+							after,
+							() => {
+								throw new Error("second aside failed");
+							},
+							() => lazy,
+						];
+					},
+				}),
+			).rejects.toBe(reason);
+			expect(failingCalls).toBe(1);
+			expect(committed).toEqual([]);
+			expect(discarded.map(([text]) => text).sort()).toEqual(["after", "before", "lazy"]);
+			for (const [, error] of discarded) expect(error).toBe(reason);
+		});
+
+		it("discards the whole batch and preserves the thrown value when an aside thunk throws a revoked proxy", async () => {
+			const { proxy, revoke } = Proxy.revocable({}, {});
+			revoke();
+			const discarded: [string, Error][] = [];
+			const receipted = (text: string) =>
+				hookedAside(text, {
+					discard: error => discarded.push([text, error]),
+				});
+			const batch = [
+				receipted("before"),
+				() => {
+					throw proxy;
+				},
+				receipted("after"),
+				() => receipted("lazy"),
+			];
+			const exporter = new InMemorySpanExporter();
+			const provider = new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter })] });
+
+			const preservedOriginal = await runLoop({
+				responses: [DONE],
+				telemetry: { tracer: provider.getTracer("aside-settlement-test") },
+				getAsideMessages: async boundary => (boundary === "stop" ? batch : []),
+			}).catch((error: unknown) => error === proxy);
+			const invocationEnded = exporter.getFinishedSpans().some(span => span.name === "invoke_agent");
+			await provider.shutdown();
+			expect({ preservedOriginal, invocationEnded, discarded: discarded.map(([text]) => text) }).toEqual({
+				preservedOriginal: true,
+				invocationEnded: true,
+				discarded: ["before", "after", "lazy"],
+			});
+			const discardReason = discarded[0]?.[1];
+			expect(discardReason).toBeInstanceOf(Error);
+			for (const [, error] of discarded) expect(error).toBe(discardReason);
+		});
+
+		it("does not discard an aside whose commit ran when a later aside's commit hook throws", async () => {
+			const reason = new Error("commit boom");
+			const events: string[] = [];
+			const aside = (text: string, commit?: () => void) =>
+				hookedAside(text, {
+					commit: () => {
+						events.push(`commit ${text}`);
+						commit?.();
+					},
+					discard: () => events.push(`discard ${text}`),
+				});
+			const batch = [
+				aside("first"),
+				aside("failing", () => {
+					throw reason;
+				}),
+				aside("last"),
+			];
+			let atStop = false;
+			let delivered = false;
+
+			await expect(
+				runLoop({
+					responses: [DONE, DONE],
+					onBeforeYield: async () => {
+						atStop = true;
+					},
+					getSteeringMessages: async () => (atStop && !delivered ? [createUserMessage("ordinary steering")] : []),
+					getAsideMessages: async boundary => {
+						if (boundary !== "stop" || delivered) return [];
+						delivered = true;
+						return batch;
+					},
+				}),
+			).rejects.toBe(reason);
+			expect(events).toEqual(["commit first", "commit failing", "discard failing", "discard last"]);
 		});
 
 		it("discards stop-boundary asides when the follow-up drain throws", async () => {

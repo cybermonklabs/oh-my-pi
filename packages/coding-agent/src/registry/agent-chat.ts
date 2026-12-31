@@ -1,7 +1,8 @@
 /**
- * The operator typing to an agent (Agent Hub chat, collab chat, RPC `steer_subagent`): one route for every kind of
- * agent. An agent with a bus receiver (one an extension runs elsewhere) gets the text through it; any other agent is
- * revived if parked and prompted as a steer on its own session.
+ * The operator typing to an agent (Agent Hub chat, collab chat, RPC `steer_subagent`), or an extension prompting one
+ * (`pi.agents.prompt`): one route for every kind of agent. An agent with a bus receiver (one an extension runs
+ * elsewhere) gets the text through it; any other agent is revived if parked and prompted on its own session, as a
+ * steer unless `prompt` says otherwise.
  */
 import { IrcBus, type IrcBusApi } from "../irc/bus";
 import { OPERATOR_SENDER_ID } from "../irc/irc-types";
@@ -24,11 +25,14 @@ export async function sendOperatorMessage<S extends OperatorPromptTarget>(
 		return "receiver";
 	}
 	const session = await options.lifecycle.ensureLive(id);
-	await (options.prompt ?? ((live, body) => live.prompt(body, { streamingBehavior: "steer" })))(session, text);
+	await (options.prompt ?? ((live, body) => live.prompt(body, { streamingBehavior: "steer", throwOnDrop: true })))(
+		session,
+		text,
+	);
 	return "session";
 }
 
 /** What the default operator prompt steers. */
 export interface OperatorPromptTarget {
-	prompt(text: string, options: { streamingBehavior: "steer" }): Promise<unknown>;
+	prompt(text: string, options: { streamingBehavior: "steer"; throwOnDrop: true }): Promise<unknown>;
 }
