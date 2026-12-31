@@ -15,6 +15,7 @@
 import { getSeenDefaultsPath, isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { AnySetting, Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
+import { cfgBashSeccompTracking } from "../exec/settings";
 import { cfgEditMode } from "../edit/settings";
 import { cfgCompactionIdleEnabled, cfgCompactionMethodOrder } from "../session/context-settings";
 import { cfgProvidersAnthropicCacheKeepalive } from "../session/settings";
@@ -97,6 +98,7 @@ const KEPT_BY_FORK: UnannouncedChange = {
 export const DEFAULT_CHANGES: readonly DefaultChange[] = [
 	changed(cfgEditMode, "sloppy", KEPT_BY_FORK),
 	changed(cfgProvidersAnthropicCacheKeepalive, true, KEPT_BY_FORK),
+	changed(cfgBashSeccompTracking, true, KEPT_BY_FORK),
 	changed(cfgCompactionIdleEnabled, true, KEPT_BY_FORK),
 	changed(cfgSteeringTarget, "aside", {
 		about: "What happens to a message you send while omp is working.",

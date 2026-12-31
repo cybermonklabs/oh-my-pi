@@ -295,6 +295,9 @@
 ### Added
 
 - `bash.seccompTracking` (default `true`): set it to `false` to keep the Linux seccomp file-change filter off the programs bash launches. The filter sets `no_new_privs`, so `sudo` and other set-user-ID programs that Python, `make` or `mise` start run without their privileges; with the setting off they keep them, and preload hooks report what Python, Node and Bun write, as on macOS. The cost: with the setting off, writes by other programs (git, compilers, formatters, Go and other static binaries) are not recorded in the bash result's changes or the change journal, so commit drafts do not preselect them.
+### Changed
+
+- `bash.seccompTracking` defaults to `false`: the seccomp file-change filter sets `no_new_privs`, so `sudo` and other set-user-ID programs that Python, `make` or `mise` start ran without their privileges. With the setting off, preload hooks report what Python, Node and Bun write, as on macOS; set it to `true` to also record what other programs write (git, compilers, formatters, Go and other static binaries), with the filter.
 
 ## [19.9.0] - 2026-12-29
 
