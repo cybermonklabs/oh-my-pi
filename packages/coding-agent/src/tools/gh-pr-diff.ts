@@ -462,7 +462,6 @@ async function fetchPrRevision(
  */
 export async function getOrFetchPrDiff(options: PrDiffLookupOptions): Promise<ViewLookupResult<PrDiffPayload>> {
 	const authKey = options.cacheAuthKey === undefined ? (resolveGithubCacheAuthKey() ?? null) : options.cacheAuthKey;
-	const doFetch = () => fetchPrDiffFresh(options.cwd, options.repo, options.number, options.signal);
 	const lookup = await getOrFetchView<PrDiffPayload>({
 		repo: options.repo,
 		kind: "pr-diff",
@@ -470,8 +469,9 @@ export async function getOrFetchPrDiff(options: PrDiffLookupOptions): Promise<Vi
 		includeComments: false,
 		settings: options.settings,
 		authKey,
-		fetchFresh: doFetch,
-		fetchRevision: () => fetchPrRevision(options.cwd, options.repo, options.number, options.signal),
+		signal: options.signal,
+		fetchFresh: signal => fetchPrDiffFresh(options.cwd, options.repo, options.number, signal),
+		fetchRevision: signal => fetchPrRevision(options.cwd, options.repo, options.number, signal),
 	});
 	return {
 		rendered: lookup.rendered,
