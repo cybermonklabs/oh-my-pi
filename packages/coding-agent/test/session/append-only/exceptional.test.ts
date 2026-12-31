@@ -829,3 +829,159 @@ for (const edit of [false, true]) {
 		}
 	}
 }
+
+// A credential-bearing first GPT-6.2 request under a hook that edits the leading developer item, then more requests on
+// GPT-6.2: on the host that chains them too, the record holds the run the first request sent, which every later full
+// request sends again, also after a restart and a switch away and back.
+for (const target of APPEND_ONLY_TARGETS) {
+	it(
+		`a credential first request under a hook that edits the leading developer item, more requests, then a restart and a switch away and back keep the head / ${target.name}`,
+		async () => {
+			using dir = TempDir.createSync("@pi-append-only-");
+			await writeModels(dir, target);
+			const capture = captureRequests();
+			const restoreHost = pinSnapshotHost();
+			const editHook = leadEditHook();
+			let exceptional = true;
+			let sessionFile: string | undefined;
+			let recordsBeforeRestart: SessionEntry[] = [];
+			try {
+				await withSession(
+					dir,
+					target,
+					{ appendSystemPrompt: FIRST_APPEND, extensions: [editHook, credentialHook(() => exceptional)] },
+					async ({ session }) => {
+						await session.prompt("First request on GPT-6.2, with a credential.");
+						exceptional = false;
+						await session.prompt("Second request.");
+						await session.prompt("Third request.");
+						recordsBeforeRestart = committedHeads(session);
+						await session.sessionManager.flush();
+						sessionFile = session.sessionManager.getSessionFile();
+					},
+					() => undefined,
+				);
+				if (!sessionFile) throw new Error("Expected a persisted session to restart");
+				const manager = await SessionManager.open(sessionFile, dir.join("sessions"));
+				await withSession(
+					dir,
+					target,
+					{ appendSystemPrompt: FIRST_APPEND, sessionManager: manager, extensions: [editHook] },
+					async ({ session, registry }) => {
+						await session.prompt("After restarting.");
+						await session.setModel(findModel(registry, GPT61));
+						await session.prompt("Continue on a model that keeps no prefix.");
+						await session.setModel(findModel(registry, target.model));
+						await session.prompt("Return to GPT-6.2.");
+						await manager.flush();
+					},
+					() => undefined,
+				);
+				expect(capture.errors, "requests outside the scripted routes or missing chain anchors").toEqual([]);
+				const record = recordsBeforeRestart.at(-1);
+				expect(record, "a GPT-6.2 request recorded the head").toBeDefined();
+				const [first, second, , restarted, returned] = logical(
+					capture.requests.filter(request => request.body.model === GPT62),
+				);
+				expect(textOf(first!.input?.[0]), "the hook edited the first request").toContain("Hook edit 1.");
+				expect(headOf(record).systemPrompt, "the record holds the run the first request sent").toEqual(
+					leadingDeveloperTexts(first!),
+				);
+				expect(leadingDeveloperTexts(restarted!), "the restarted request sends the first run").toEqual(
+					leadingDeveloperTexts(first!),
+				);
+				expect(leadingDeveloperTexts(returned!), "the returned request sends the first run").toEqual(
+					leadingDeveloperTexts(first!),
+				);
+				expectPrefix(second!, restarted!);
+				expectPrefix(restarted!, returned!);
+			} finally {
+				capture.restore();
+				restoreHost();
+			}
+		},
+		ROW_TIMEOUT_MS,
+	);
+}
+
+// GPT-6.1 used first, so its head stays warm; a rejected first GPT-6.2 request under a hook that edits the leading
+// developer item; a switch back to GPT-6.1 and a request there, which restores its head with no fold of its own. That
+// request does not write the GPT-6.2 head with its built prompt: the head on record holds the run the rejected request
+// sent, which the next GPT-6.2 request sends again, and so does a request after a restart.
+for (const target of APPEND_ONLY_TARGETS) {
+	it(
+		`a rejected first request under a hook that edits the leading developer item, between requests to a warm GPT-6.1, then a restart keeps the head / ${target.name}`,
+		async () => {
+			using dir = TempDir.createSync("@pi-append-only-");
+			await writeModels(dir, target);
+			let rejected = false;
+			const capture = captureRequests(request => {
+				if (request.model !== GPT62 || rejected) return undefined;
+				rejected = true;
+				return streamRejection();
+			});
+			const restoreHost = pinSnapshotHost();
+			const editHook = leadEditHook();
+			let sessionFile: string | undefined;
+			let recordsBeforeRestart: SessionEntry[] = [];
+			try {
+				await withSession(
+					dir,
+					target,
+					{ appendSystemPrompt: FIRST_APPEND, extensions: [editHook] },
+					async ({ session, registry }) => {
+						await session.setModel(findModel(registry, GPT61));
+						await session.prompt("Warm GPT-6.1 first.");
+						await session.setModel(findModel(registry, target.model));
+						await session.prompt("First GPT-6.2 request, rejected in its stream.");
+						await session.setModel(findModel(registry, GPT61));
+						await session.prompt("Back on the warm GPT-6.1.");
+						await session.setModel(findModel(registry, target.model));
+						await session.prompt("Return to GPT-6.2.");
+						recordsBeforeRestart = committedHeads(session);
+						await session.sessionManager.flush();
+						sessionFile = session.sessionManager.getSessionFile();
+					},
+					() => undefined,
+				);
+				if (!sessionFile) throw new Error("Expected a persisted session to restart");
+				const manager = await SessionManager.open(sessionFile, dir.join("sessions"));
+				await withSession(
+					dir,
+					target,
+					{ appendSystemPrompt: FIRST_APPEND, sessionManager: manager, extensions: [editHook] },
+					async ({ session }) => {
+						await session.prompt("After restarting on GPT-6.2.");
+						await manager.flush();
+					},
+					() => undefined,
+				);
+				expect(capture.errors, "requests outside the scripted routes or missing chain anchors").toEqual([]);
+				expect(
+					capture.requests.map(request => request.body.model),
+					"model stints",
+				).toEqual([GPT61, GPT62, GPT61, GPT62, GPT62]);
+				const record = recordsBeforeRestart.at(-1);
+				expect(record, "a GPT-6.2 head is on record").toBeDefined();
+				const [first, returned, restarted] = logical(
+					capture.requests.filter(request => request.body.model === GPT62),
+				);
+				expect(textOf(first!.input?.[0]), "the hook edited the rejected request").toContain("Hook edit 1.");
+				expect(leadingDeveloperTexts(returned!), "the returned request sends the rejected one's run").toEqual(
+					leadingDeveloperTexts(first!),
+				);
+				expect(headOf(record).systemPrompt, "the record holds the run the returned request sent").toEqual(
+					leadingDeveloperTexts(returned!),
+				);
+				expect(leadingDeveloperTexts(restarted!), "the restarted request sends that run").toEqual(
+					leadingDeveloperTexts(returned!),
+				);
+				expectPrefix(returned!, restarted!);
+			} finally {
+				capture.restore();
+				restoreHost();
+			}
+		},
+		ROW_TIMEOUT_MS,
+	);
+}
