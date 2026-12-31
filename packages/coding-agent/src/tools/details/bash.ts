@@ -110,12 +110,14 @@ export function formatTimeoutNotice(timeoutMs?: number): string {
 }
 
 /**
- * Body of the notice on a run whose output stream stopped before the command's output ended (the native bridge
- * gave up on a stalled or failed consumer and discarded the rest); callers bracket it, as `OutputSink.dump` does.
+ * Body of the notice on a run whose output the shell stopped delivering before the output ended: the native bridge
+ * gave up on a stalled or failed consumer, a cancel stopped the read, or a writer the command left behind (a
+ * background job, a program that forked) still held the output open when the command ended. The shell closes its end
+ * once the run returns, so nothing written later reaches the result. Callers bracket it, as `OutputSink.dump` does.
  */
 export function formatOutputIncompleteNotice(exitCode: number | undefined): string {
 	const status = exitCode === undefined ? "" : `; exit code ${exitCode} is still the command's own`;
-	return `output incomplete: the shell stopped delivering output before the command finished, later output was lost${status}`;
+	return `output incomplete: the shell stopped delivering the command's output before it ended, so later output is not here${status}`;
 }
 
 /** Formats the notice bash and eval add when the requested `timeout` was clamped. */
