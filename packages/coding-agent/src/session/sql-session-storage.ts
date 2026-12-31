@@ -5623,7 +5623,6 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			reading = this.#postgres("claimHolder", "read", async transaction => {
 				if (over()) throw new LeaseWaitOver();
 				await run(transaction, PG_LOCAL_STATEMENT_TIMEOUT, { ms: String(Math.ceil(deadline - performance.now())) });
-				if (over()) throw new LeaseWaitOver();
 				return (await run(transaction, lease.probe, values)) as LeaseProbeRow[];
 			});
 		} else {
@@ -5651,7 +5650,6 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 							};
 						},
 						async () => {
-							if (over()) throw new LeaseWaitOver();
 							return (await run(connection, lease.probe, values)) as LeaseProbeRow[];
 						},
 						() => gaveUp,
