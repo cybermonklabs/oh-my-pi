@@ -245,6 +245,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 				find: (provider: string, id: string) =>
 					provider === model.provider && id === model.id ? model : undefined,
 				selectorSuppression: () => undefined,
+				getAvailable: () => [],
 				isUsingOAuth: () => false,
 			} as never,
 			toolRegistry,
