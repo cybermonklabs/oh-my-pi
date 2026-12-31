@@ -572,6 +572,9 @@ struct RgSink<'a, M: Matcher, W: Write> {
 	line_count:  u64,
 	match_count: u64,
 	any_match:   bool,
+	/// The search's halt flag, also checked at each match of a line: one
+	/// long line can hold millions of matches.
+	halt:        Option<Halt<'a>>,
 }
 
 impl<M: Matcher, W: Write> RgSink<'_, M, W> {
@@ -628,12 +631,21 @@ impl<M: Matcher, W: Write> RgSink<'_, M, W> {
 		};
 		self.scratch.clear();
 		let matcher = self.matcher;
+		let halt = self.halt;
+		let mut halted = false;
 		matcher
 			.replace_with_captures(text, &mut self.captures, &mut self.scratch, |captures, output| {
+				if halt.is_some_and(|halt| check_halt(halt).is_err()) {
+					halted = true;
+					return false;
+				}
 				captures.interpolate(|name| matcher.capture_index(name), text, replacement, output);
 				true
 			})
 			.map_err(|error| io::Error::other(error.to_string()))?;
+		if halted {
+			return Err(halted_error());
+		}
 		// `text` is `line` up to its terminator, which ends the replaced line.
 		self.scratch.extend_from_slice(&line[text.len()..]);
 		let mut output = std::mem::take(&mut self.scratch);
@@ -649,8 +661,9 @@ impl<M: Matcher, W: Write> RgSink<'_, M, W> {
 		line_number: Option<u64>,
 		line_offset: u64,
 	) -> io::Result<()> {
-		let matcher = self.matcher;
-		for_each_nonempty_match(matcher, line, line_offset, |found, match_offset| {
+		let (matcher, halt) = (self.matcher, self.halt);
+		let check = || halt.map_or(Ok(()), check_halt);
+		for_each_nonempty_match(matcher, line, line_offset, check, |found, match_offset| {
 			self.write_prefix(line_number, Some(found.start() + 1), match_offset, b':')?;
 			if let Some(replacement) = self.opts.replacement.as_deref() {
 				let matched = matcher
@@ -685,6 +698,9 @@ impl<M: Matcher, W: Write> RgSink<'_, M, W> {
 		let mut at = 0usize;
 		let mut printed = false;
 		while at <= text.len() {
+			if let Some(halt) = self.halt {
+				check_halt(halt)?;
+			}
 			let Some(found) = self
 				.matcher
 				.find_at(text, at)
@@ -721,9 +737,11 @@ impl<M: Matcher, W: Write> Sink for RgSink<'_, M, W> {
 		self.line_count += 1;
 		let line = mat.bytes();
 		let text = line_text(searcher, self.matcher, line);
-		let matches_on_line = count_matches(self.matcher, text)?;
-		self.match_count += if self.opts.count_matches || self.opts.only_matching {
-			matches_on_line.max(1)
+		// Only `--count-matches` reads the count: walking every match of a
+		// long line for nothing would double the work of `-o`, and make a
+		// plain search of that line take as long.
+		self.match_count += if self.opts.count_matches {
+			count_matches(self.matcher, text, self.halt)?.max(1)
 		} else {
 			1
 		};
@@ -843,10 +861,13 @@ fn first_column<M: Matcher>(matcher: &M, line: &[u8]) -> io::Result<Option<usize
 		.map(|matched| matched.start() + 1))
 }
 
-fn count_matches<M: Matcher>(matcher: &M, line: &[u8]) -> io::Result<u64> {
+fn count_matches<M: Matcher>(matcher: &M, line: &[u8], halt: Option<Halt<'_>>) -> io::Result<u64> {
 	let mut at = 0usize;
 	let mut count = 0u64;
 	while at <= line.len() {
+		if let Some(halt) = halt {
+			check_halt(halt)?;
+		}
 		let Some(matched) = matcher
 			.find_at(line, at)
 			.map_err(|error| io::Error::other(error.to_string()))?
@@ -1546,7 +1567,7 @@ async fn push_all<M: Matcher, S: Sink<Error = io::Error>>(
 	scratch: &mut Scratch,
 	sink: S,
 	input: &mut Input<'_>,
-	halt: Option<&AtomicBool>,
+	halt: Option<Halt<'_>>,
 ) -> io::Result<()> {
 	let Scratch { searcher, buf } = scratch;
 	let terminator = bound_terminator(searcher, matcher);
@@ -1574,7 +1595,7 @@ async fn process_input<M: Matcher, W: Write>(
 	matcher: &M,
 	scratch: &mut Scratch,
 	mut input: Input<'_>,
-	halt: Option<&AtomicBool>,
+	halt: Option<Halt<'_>>,
 	display: Option<&[u8]>,
 	opts: &SearchOptions,
 	stats: &mut Stats,
@@ -1612,6 +1633,7 @@ async fn process_input<M: Matcher, W: Write>(
 		line_count: 0,
 		match_count: 0,
 		any_match: false,
+		halt,
 	};
 	push_all(matcher, scratch, &mut sink, &mut input, halt).await?;
 	Ok(sink.any_match)
@@ -1636,12 +1658,26 @@ impl Drop for HaltOnDrop {
 	}
 }
 
-fn check_halt(halt: &AtomicBool) -> io::Result<()> {
-	if halt.load(Ordering::Relaxed) {
-		Err(io::Error::other("search halted"))
+/// What stops a search: its own flag, raised when its search is dropped,
+/// and the host's cancel flag. A search that runs on the body's own task
+/// (the first files of a walk, `--line-buffered`, stdin) cannot be dropped
+/// while it walks one line's matches, so it needs the host's flag too.
+#[derive(Clone, Copy)]
+struct Halt<'a> {
+	own:  &'a AtomicBool,
+	host: &'a AtomicBool,
+}
+
+fn check_halt(halt: Halt<'_>) -> io::Result<()> {
+	if halt.own.load(Ordering::Relaxed) || halt.host.load(Ordering::Relaxed) {
+		Err(halted_error())
 	} else {
 		Ok(())
 	}
+}
+
+fn halted_error() -> io::Error {
+	io::Error::other("search halted")
 }
 
 /// One searched file's output, handed to the consumer in path order.
@@ -1695,7 +1731,8 @@ async fn search_path<M: Matcher + Send + Sync + 'static, W: Write>(
 	stats: &mut Stats,
 	out: &mut W,
 ) -> io::Result<bool> {
-	let (fs, opts, halt) = (&shared.fs, &shared.opts, &*shared.halt);
+	let (fs, opts) = (&shared.fs, &shared.opts);
+	let halt = Halt { own: &shared.halt, host: &shared.cancel };
 	check_halt(halt)?;
 	let command = if shared.search_zip {
 		DecompressionMatcher::new().command(path)
@@ -1771,6 +1808,8 @@ fn report_path_error(
 struct DirSearch<M> {
 	fs:         omp_vfs::Fs,
 	halt:       Arc<AtomicBool>,
+	/// The host's cancel flag, checked beside `halt`.
+	cancel:     Arc<AtomicBool>,
 	direct:     bool,
 	stdout:     Option<StdoutFile>,
 	search_zip: bool,
@@ -1861,6 +1900,7 @@ async fn dir_search<M: Clone>(
 	Arc::new(DirSearch {
 		fs: host.vfs(),
 		halt: halt.flag(),
+		cancel: host.cancel_flag(),
 		direct,
 		stdout: host.stdout_file().await,
 		search_zip: cli.search_zip && !cli.no_search_zip,
@@ -1983,13 +2023,16 @@ async fn search_stdin<M: Matcher, W: Write + Send>(
 ) -> io::Result<bool> {
 	let pending = Pending::default();
 	let mut produced = pending.clone();
+	// Stdin is searched in this body, not in a task of its own, so a cancel
+	// cannot drop it within a line: the host's own stop is its halt.
+	let cancel = host.cancel_flag();
 	let input =
 		Input::Stdin { host, pending: pending.clone(), out: &mut *out, line_buffered: opts.line_buffered };
 	let result = process_input(
 		matcher,
 		&mut Scratch::new(searcher),
 		input,
-		None,
+		Some(Halt { own: &cancel, host: &cancel }),
 		display,
 		opts,
 		stats,
@@ -1997,6 +2040,10 @@ async fn search_stdin<M: Matcher, W: Write + Send>(
 	)
 	.await;
 	out.write_all(&pending.take())?;
+	// A halt here is the host's stop: it reads as the cancelled read it cut short.
+	if result.is_err() && cancel.load(Ordering::Relaxed) {
+		return Err(omp_vfs::cancelled());
+	}
 	result
 }
 
@@ -2869,6 +2916,205 @@ mod tests {
 		assert_null_data(&["-o", "[0-9]$"], "a1\0b2\0", concat!("1\0", "2\0"), concat!("1\0", "2\0"))
 			.await;
 		assert_null_data(&["-xo", "a1"], "a1\0b2\0", "a1\0", "a1\0").await;
+	}
+
+	const HALT_LINE: usize = 200_000;
+	const HALT_RAISE_AT: usize = 1_000;
+
+	/// Runs `rg <flags> <pattern> <operand>` through its own search, in a tree
+	/// holding one file of one line of `HALT_LINE` `x`s, with a matcher that
+	/// raises the host's cancel flag at its `HALT_RAISE_AT`th search, as a
+	/// cancel arriving while the line is walked would. Returns the searches run.
+	async fn searches_after_the_hosts_stop(flags: &[&str], pattern: &str, operand: &str) -> usize {
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::create_dir(dir.path().join("tree")).unwrap();
+		std::fs::write(dir.path().join("tree/line"), [vec![b'x'; HALT_LINE], b"\n".to_vec()].concat()).unwrap();
+		let argv = std::iter::once("rg").chain(flags.iter().copied()).chain([pattern, operand]);
+		let cli = <Rg as clap::Parser>::try_parse_from(argv).unwrap();
+		let opts = search_options(&cli);
+		let (mut host, _capture) = crate::host::Host::for_test_async("rg", "", dir.path());
+		let matcher = crate::grep::CountingMatcher::new(pattern, &host.cancel_flag(), HALT_RAISE_AT);
+		let operands = Operands::new(vec![std::ffi::OsString::from(operand)], false);
+		let mut out = Vec::new();
+		let _ = execute_search(&mut host, &cli, &matcher, &operands, &opts, &mut out).await;
+		matcher.searches()
+	}
+
+	/// Failure mode: the file searches of a walk (the first ones run on the
+	/// body's own task) and every `--line-buffered` file search halted only
+	/// when their search was dropped, which cannot happen while they walk one
+	/// line, and `-o` stepped over empty matches before it looked at the
+	/// halt: each of these ran on after a cancel.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn the_hosts_stop_halts_a_walks_file_search_inside_a_long_line() {
+		let searches = searches_after_the_hosts_stop(&["-o"], ".", "tree").await;
+		assert!(
+			searches < HALT_LINE / 10,
+			"{searches} searches over a line of {HALT_LINE}, the host's stop raised at {HALT_RAISE_AT}"
+		);
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
+	async fn the_hosts_stop_halts_a_line_buffered_file_search_inside_a_long_line() {
+		let searches = searches_after_the_hosts_stop(&["-o", "--line-buffered"], ".", "tree/line").await;
+		assert!(
+			searches < HALT_LINE / 10,
+			"{searches} searches over a line of {HALT_LINE}, the host's stop raised at {HALT_RAISE_AT}"
+		);
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
+	async fn the_hosts_stop_halts_a_walk_over_empty_matches() {
+		let searches = searches_after_the_hosts_stop(&["-o"], "z*", "tree/line").await;
+		assert!(
+			searches < HALT_LINE / 10,
+			"{searches} searches over a line of {HALT_LINE}, the host's stop raised at {HALT_RAISE_AT}"
+		);
+	}
+
+	/// Searches a file of one line of `len` `x`s with `rg <flags> .`, through
+	/// a matcher that raises the search's halt at its `raise_at`th search, as
+	/// a cancel arriving while the line is walked would. Returns the searches
+	/// run, the output and the result.
+	async fn search_one_long_line(flags: &[&str], len: usize, raise_at: usize) -> (usize, Vec<u8>, io::Result<bool>) {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("line");
+		std::fs::write(&path, [vec![b'x'; len], b"\n".to_vec()].concat()).unwrap();
+		let argv = std::iter::once("rg").chain(flags.iter().copied()).chain([".", "line"]);
+		let cli = <Rg as clap::Parser>::try_parse_from(argv).unwrap();
+		let opts = search_options(&cli);
+		let builder = build_searcher(&cli, &opts, BinaryMode::Explicit).unwrap();
+		let halt = Arc::new(AtomicBool::new(false));
+		let matcher = crate::grep::CountingMatcher::new(".", &halt, raise_at);
+		let input = Input::Source(stdio::Source::open(&omp_vfs::Fs::native(), &path).await.unwrap());
+		let mut out = Vec::new();
+		let result = process_input(
+			&matcher,
+			&mut Scratch::new(&builder),
+			input,
+			Some(Halt { own: &halt, host: &halt }),
+			None,
+			&opts,
+			&mut Stats::default(),
+			&mut out,
+		)
+		.await;
+		(matcher.searches(), out, result)
+	}
+
+	/// Failure mode: piped input (`cat big | rg -o .`) was searched with no
+	/// halt at all, so a cancel left the walk over one long line's matches
+	/// running on, a worker busy for 18 to 29 s after a 1 s timeout. Stdin is
+	/// searched in rg's own body, which a cancel cannot drop within a line:
+	/// the host's own stop is its halt. It rises here at the 1,000th search
+	/// of a line of 200,000 matches; before, the search ran every match,
+	/// twice.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn the_hosts_stop_halts_the_walk_over_one_piped_lines_matches() {
+		const LINE: usize = 200_000;
+		const RAISE_AT: usize = 1_000;
+		let dir = tempfile::tempdir().unwrap();
+		let cli = <Rg as clap::Parser>::try_parse_from(["rg", "-o", "."]).unwrap();
+		let opts = search_options(&cli);
+		let builder = build_searcher(&cli, &opts, BinaryMode::Explicit).unwrap();
+		let (mut host, _capture) =
+			crate::host::Host::for_test_async("rg", [vec![b'x'; LINE], b"\n".to_vec()].concat(), dir.path());
+		let matcher = crate::grep::CountingMatcher::new(".", &host.cancel_flag(), RAISE_AT);
+		let mut out = Vec::new();
+		let result = search_stdin(&mut host, &matcher, &builder, None, &opts, &mut Stats::default(), &mut out).await;
+		let error = result.expect_err("the halted search reported success");
+		assert_eq!(error.to_string(), omp_vfs::cancelled().to_string(), "a halt reads as a cancelled read");
+		let searches = matcher.searches();
+		assert!(
+			searches <= RAISE_AT + 1,
+			"{searches} searches over a piped line of {LINE} matches, the host's stop raised at {RAISE_AT}"
+		);
+	}
+
+	/// Failure mode: a cancel of `rg -o . big` over one line of 200 MB left
+	/// the search walking the line's matches to its end, a worker at a full
+	/// core for 17 s after the run, and after its shell, had gone: the search
+	/// looked at its halt only between reads, and the whole line was read
+	/// before its first match. Each walk over a line's matches now looks at
+	/// it at each match. The halt here rises at the 1,000th search (the
+	/// 100th for `--vimgrep`, which prints the whole line per match); before,
+	/// the search ran every match of the line, twice.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_halt_stops_the_walk_over_one_lines_matches() {
+		for (flags, len, raise_at) in [
+			(&["-o"][..], 200_000, 1_000),
+			(&["--count-matches"][..], 200_000, 1_000),
+			(&["-r", "y"][..], 200_000, 1_000),
+			(&["--vimgrep"][..], 5_000, 100),
+		] {
+			let (searches, out, result) = search_one_long_line(flags, len, raise_at).await;
+			let error = result.expect_err("the halted search reported success");
+			assert_eq!(error.to_string(), "search halted", "{flags:?}");
+			assert!(
+				searches <= raise_at + 1,
+				"{flags:?}: {searches} searches over a line of {len} matches, the halt raised at {raise_at}"
+			);
+			let printed = out.iter().filter(|&&byte| byte == b'\n').count();
+			assert!(printed < raise_at, "{flags:?}: printed {printed} records after the halt");
+		}
+	}
+
+	/// Only `--count-matches` reads the count of a line's matches. Before,
+	/// every selected line was walked for it, so `rg . big` over one line of
+	/// 200 MB took 8.2 s where `grep . big` took 0.6 s, and `-o` walked the
+	/// line twice. A plain search and `-c` now run a search or two, and
+	/// `--count-matches` still counts every match.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn only_count_matches_walks_a_lines_matches_to_count_them() {
+		const LEN: usize = 200_000;
+		let line = [vec![b'x'; LEN], b"\n".to_vec()].concat();
+		for (flags, want) in [(&[][..], line.clone()), (&["-c"][..], b"1\n".to_vec())] {
+			let (searches, out, result) = search_one_long_line(flags, LEN, usize::MAX).await;
+			assert!(result.unwrap(), "{flags:?}: no match");
+			assert!(out == want, "{flags:?}: printed {} bytes", out.len());
+			assert!(searches <= 2, "{flags:?}: {searches} searches over a line of {LEN} matches");
+		}
+		let (searches, out, result) = search_one_long_line(&["--count-matches"], LEN, usize::MAX).await;
+		assert!(result.unwrap());
+		assert_eq!(String::from_utf8(out).unwrap(), format!("{LEN}\n"));
+		assert!(searches > LEN, "{searches} searches counted {LEN} matches");
+	}
+
+	/// The numbers rg prints of matches stay ripgrep 15.2.0's now that only
+	/// `--count-matches` (also `-c -o`) walks a line's matches to count them:
+	/// `-c -o`, `--count-matches` with and without `-o`, `-c`, and the
+	/// matches and matched lines of `--json`'s end and summary records, which
+	/// its own printer counts. `--stats` is accepted and prints no numbers,
+	/// as before.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn printed_match_counts_are_ripgreps() {
+		let input = "a1 a2 a3\nb\na4\n";
+		for (args, want) in [
+			(&["-c", "-o", "a[0-9]"][..], "4\n"),
+			(&["--count-matches", "a[0-9]"][..], "4\n"),
+			(&["--count-matches", "-o", "a[0-9]"][..], "4\n"),
+			(&["-c", "a[0-9]"][..], "2\n"),
+			(&["-o", "a[0-9]"][..], "a1\na2\na3\na4\n"),
+			(&["--stats", "a[0-9]"][..], "a1 a2 a3\na4\n"),
+		] {
+			let stdin = [args, &["-"]].concat();
+			let (code, out, err) = run(&stdin, input).await;
+			assert_eq!((code, out.as_str()), (0, want), "{args:?}: {err}");
+		}
+		let (code, out, err) = run(&["--json", "a[0-9]", "-"], input).await;
+		assert_eq!(code, 0, "{err}");
+		let mut seen = Vec::new();
+		for line in out.lines() {
+			let record: serde_json::Value = serde_json::from_str(line).unwrap();
+			let kind = record["type"].as_str().unwrap_or_default().to_owned();
+			if kind == "end" || kind == "summary" {
+				let stats = &record["data"]["stats"];
+				let numbers = (stats["matches"].as_u64(), stats["matched_lines"].as_u64());
+				assert_eq!(numbers, (Some(4), Some(2)), "{line}");
+				seen.push(kind);
+			}
+		}
+		assert_eq!(seen, ["end", "summary"], "{out}");
 	}
 
 	/// Under `--null-data`, `-c` ends each count record with NUL, also after
