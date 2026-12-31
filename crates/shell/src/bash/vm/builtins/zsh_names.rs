@@ -1610,7 +1610,6 @@ fn builtin_names(ctx: &mut Ctx<'_, '_>) -> Result<Vec<BString>, Need> {
 			b.push(BString::from(<&str>::from(i)));
 		}
 	}
-	b.extend(super::zsh_module::builtin_stub_names(ctx.cx.store, ctx.vp)?);
 	b.sort();
 	b.dedup();
 	Ok(b)
