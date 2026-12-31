@@ -34,6 +34,13 @@ const CACHE_BYTES = 16 * 1024 * 1024;
  */
 const WRITE_BATCH_BYTES = 1024 * 1024;
 /**
+ * Why an append fails when the store closed while the append wrote a batch: a sink of the failed write's warning
+ * ran synchronously and closed it ({@link ColdEntryStore.close}). The record is not kept, and the caller is told.
+ */
+const CLOSED_DURING_APPEND = "A cold entry store closed while it took a record, so the record was not kept.";
+/** Why a read of a record fails once its store closed, also when the read's own write let a sink close it. */
+const READ_AFTER_CLOSE = "An older session entry was read after its session closed.";
+/**
  * Free space a write to a store's file leaves on the file's filesystem: this
  * share of the filesystem, and at least {@link MIN_FREE_BYTES}. The filesystem
  * also holds what the session journal and the agent's tools write, and a full
@@ -460,17 +467,28 @@ export class ColdEntryStore {
 		this.#file.close();
 	}
 
-	/** Write one record; its entry becomes cold through `convertToColdEntry` (cold-entries.ts). Only while {@link writable}. */
+	/**
+	 * Write one record; its entry becomes cold through `convertToColdEntry` (cold-entries.ts). Only while
+	 * {@link writable}. An append that writes a batch whose failed write's warning closes the store (a sink that
+	 * ends the session) throws: a closed store cannot read the record back, so the caller is not handed one.
+	 */
 	append(data: Buffer): ColdRecord {
 		if (!this.writable) throw new Error("A cold entry store that closed cannot take a record.");
 		// A record that would take the batch past its size starts the next one,
 		// so a block holds one record larger than that alone.
-		if (this.#pendingBytes > 0 && this.#pendingBytes + data.length > WRITE_BATCH_BYTES) this.#flush();
+		if (this.#pendingBytes > 0 && this.#pendingBytes + data.length > WRITE_BATCH_BYTES) {
+			this.#flush();
+			// A sink of a failed write's warning can close the store ({@link #flush}).
+			if (!this.writable) throw new Error(CLOSED_DURING_APPEND);
+		}
 		const record: ColdRecord = { store: this, offset: this.#bytes, length: data.length };
 		this.#pending.push(data);
 		this.#pendingBytes += data.length;
 		this.#bytes += data.length;
-		if (this.#pendingBytes >= WRITE_BATCH_BYTES) this.#flush();
+		if (this.#pendingBytes >= WRITE_BATCH_BYTES) {
+			this.#flush();
+			if (!this.writable) throw new Error(CLOSED_DURING_APPEND);
+		}
 		return record;
 	}
 
@@ -521,47 +539,70 @@ export class ColdEntryStore {
 	 * or one {@link refuseNearlyFull} refuses before it starts)
 	 * moves the store to blocks, the records that write held first, and tries
 	 * no write again, so a full disk costs one attempt; the file keeps serving
-	 * the records it holds.
+	 * the records it holds. The records leave the gathered ones only once they
+	 * are written or compressed, so a compression that throws loses none.
+	 *
+	 * The batch is the records gathered when this starts, fixed then by count,
+	 * bytes and first offset, and only those leave the gathered ones: a record
+	 * appended while this runs follows the batch. The failed write's warning,
+	 * whose sinks run synchronously and may append to this store or close it,
+	 * is logged only once the batch is in its block, or still gathered when the
+	 * compression threw.
 	 */
 	#flush(): void {
 		if (this.#pendingBytes === 0) return;
-		const data = this.#pending.length === 1 ? this.#pending[0]! : Buffer.concat(this.#pending, this.#pendingBytes);
-		this.#pending = [];
-		this.#pendingBytes = 0;
+		const count = this.#pending.length;
+		const bytes = this.#pendingBytes;
+		const start = this.#bytes - bytes;
+		const data = count === 1 ? this.#pending[0]! : Buffer.concat(this.#pending, bytes);
+		let failedWrite: { error: unknown } | undefined;
 		if (this.#file && !this.#inMemory) {
 			const fd = this.#file.fd;
 			try {
-				if (this.#dir !== undefined) refuseNearlyFull(this.#dir, data.length);
+				if (this.#dir !== undefined) refuseNearlyFull(this.#dir, bytes);
 				let done = 0;
-				while (done < data.length) {
-					done += fs.writeSync(fd, data, done, data.length - done, this.#written + done);
+				while (done < bytes) {
+					done += fs.writeSync(fd, data, done, bytes - done, this.#written + done);
 				}
-				this.#written += data.length;
+				this.#written += bytes;
+				this.#pending.splice(0, count);
+				this.#pendingBytes -= bytes;
 				return;
 			} catch (error) {
 				this.#inMemory = true;
+				failedWrite = { error };
+			}
+		}
+		try {
+			const block: CompressedBlock = {
+				start,
+				end: start + bytes,
+				data: Bun.zstdCompressSync(data, { level: BLOCK_ZSTD_LEVEL }),
+			};
+			this.#pending.splice(0, count);
+			this.#pendingBytes -= bytes;
+			this.#blocks.push(block);
+		} finally {
+			if (failedWrite) {
+				const { error } = failedWrite;
 				logger.warn("Older session entries are kept compressed in memory: writing their store failed", {
 					error: error instanceof Error ? error.message : String(error),
 				});
 			}
 		}
-		const start = this.#bytes - data.length;
-		const block: CompressedBlock = {
-			start,
-			end: this.#bytes,
-			data: Bun.zstdCompressSync(data, { level: BLOCK_ZSTD_LEVEL }),
-		};
-		this.#blocks.push(block);
 	}
 
 	#read(record: ColdRecord): Buffer {
-		if (this.#closed) throw new Error("An older session entry was read after its session closed.");
+		if (this.#closed) throw new Error(READ_AFTER_CLOSE);
 		const pendingStart = this.#bytes - this.#pendingBytes;
 		if (record.offset >= pendingStart) {
 			// A file store writes the batch the record is in, and reads it back
 			// from where that left it; a store in memory reads the gathered bytes.
-			if (!this.#inMemory) this.#flush();
-			else return this.#readPending(record, pendingStart);
+			if (!this.#inMemory) {
+				this.#flush();
+				// A sink of a failed write's warning can close the store ({@link #flush}).
+				if (this.#closed) throw new Error(READ_AFTER_CLOSE);
+			} else return this.#readPending(record, pendingStart);
 		}
 		if (record.offset < this.#written) return this.#readFile(record);
 		return this.#readBlock(record);
