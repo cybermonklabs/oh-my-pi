@@ -276,6 +276,39 @@ it.each(["a linked worktree", "a copy borrowing the repository's objects"] as co
 	},
 );
 
+// detach_git_dir (crates/vcs/src/git/mutate.rs) writes the source's objects into a detached copy's
+// objects/info/alternates as `fs::canonicalize` answers them: on Windows in the verbatim `\\?\C:\…`
+// spelling. The copy must still be served as another checkout of the session's repository. The
+// control: with its alternates emptied the copy borrows nothing, and keeps the checkout note.
+it.each([
+	["name the repository's objects as detach_git_dir writes them", true],
+	["are emptied", false],
+] as const)("serves a copy whose alternates %s only when they name them", async (_, named) => {
+	const gitDir = path.join(cwd, ".git");
+	await Bun.write(path.join(gitDir, "HEAD"), "ref: refs/heads/main\n");
+	await fs.mkdir(path.join(gitDir, "objects"), { recursive: true });
+	await fs.mkdir(path.join(gitDir, "refs", "heads"), { recursive: true });
+	const copyGitDir = path.join(checkout, ".git");
+	await fs.rm(copyGitDir);
+	await Bun.write(path.join(copyGitDir, "HEAD"), "ref: refs/heads/main\n");
+	await fs.mkdir(path.join(copyGitDir, "refs", "heads"), { recursive: true });
+	const objects = await fs.realpath(path.join(gitDir, "objects"));
+	const written = process.platform === "win32" ? `\\\\?\\${objects}` : objects;
+	await Bun.write(path.join(copyGitDir, "objects", "info", "alternates"), named ? `${written}\n` : "");
+
+	const output = await references([location(queriedFile, 0, 4)], false);
+	expect(output).toContain(`${FILE}:1:5`);
+	if (!named) {
+		expect(output).toContain("cannot load the checkout");
+		return;
+	}
+	expect(output).not.toContain("cannot load the checkout");
+	const checkoutClient = await getOrCreateClient(getConfig(cwd).servers[SERVER_NAME]!, checkout);
+	const state = (await sendRequest(checkoutClient, "test/state", {})) as { didOpen: Record<string, number> };
+	expect(Object.keys(state.didOpen)).toEqual([fileToUri(path.join(checkout, "src", FILE))]);
+	expect(Object.keys((await serverState()).didOpen)).toEqual([]);
+});
+
 it("opens a file reached through a symlink inside a folder the server was told about", async () => {
 	await references([]);
 	const state = await serverState();
