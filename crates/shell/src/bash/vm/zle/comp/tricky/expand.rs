@@ -384,7 +384,7 @@ pub fn findcmd_path(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<Option<Vec<u8>>
 	{
 		return Ok(Some(path.to_vec()));
 	}
-	let path = state::lookup(&ex.k.root, ex.cx.store, ex.vp, b"PATH")?
+	let path = state::lookup_special(&ex.k.root, ex.cx.store, ex.vp, b"PATH")?
 		.and_then(|v| v.as_scalar().map(BString::from))
 		.unwrap_or_default();
 	crate::bash::vm::zsh::subst::findcmd(ex, name, &path)
