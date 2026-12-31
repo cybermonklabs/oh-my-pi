@@ -453,6 +453,40 @@ describe.skipIf(!url)("a live session's write behind a lock of its lease row", (
 		}).toEqual({ closed: "done", stored: [1, 1], reported: 1, failure: undefined });
 	}, 120_000);
 
+	it("TESTER sends nothing more once it has reported a lock past one expiry, until the next entry, also after the lock ends", async () => {
+		await using db = await openLeaseDb("postgres", url ?? "");
+		const checks = countLeaseChecks(db);
+		const { file, manager, errors, notices } = await resumed(db, SHORT_WINDOW, checks.wrap);
+		const unlock = await db.lockLeaseRow(ID);
+		let flushed: unknown;
+		let atReport = Number.NaN;
+		let held = Number.NaN;
+		try {
+			manager.appendMessage(userTurn(TEXT));
+			flushed = await settled(manager.flush());
+			atReport = checks.sent();
+			await Bun.sleep(4000);
+			held = checks.sent();
+		} finally {
+			await unlock();
+		}
+		await Bun.sleep(2000);
+		expect(flushed).toMatchObject(LOCK_TIMEOUT);
+		expect({
+			whileHeld: held - atReport,
+			afterwards: checks.sent() - held,
+			stored: await occurrences(db, file, TEXT),
+			inMemory: JSON.stringify(manager.getEntries()).split(TEXT).length - 1,
+			reported: errors.length,
+			id: manager.getSessionId(),
+			notices,
+		}).toEqual({ whileHeld: 0, afterwards: 0, stored: 0, inMemory: 1, reported: 1, id: ID, notices: [] });
+		manager.appendMessage(userTurn("after the lock"));
+		await manager.flush();
+		expect([await occurrences(db, file, TEXT), await occurrences(db, file, "after the lock")]).toEqual([1, 1]);
+		await manager.close();
+	}, 120_000);
+
 	it("publishes a new session's first entry once after a 5 s lock", async () => {
 		await using db = await openLeaseDb("postgres", url ?? "");
 		const storage = await db.open({ lease: STILL });

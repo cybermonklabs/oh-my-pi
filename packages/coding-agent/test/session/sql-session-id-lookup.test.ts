@@ -297,6 +297,83 @@ describe.skipIf(!POSTGRES_URL)("the whole-id lookup by the id table, on PostgreS
 		}
 	});
 
+	it("TESTER opens a session stored after this launch took the claim and before its check, and stores no second one", async () => {
+		await using w = await world(home);
+		const settings = Settings.isolated({ "marketplace.autoUpdate": "off" });
+		const claim = w.storage.acquireSessionClaim!.bind(w.storage);
+		let stored: string | undefined;
+		const after = spyOn(w.storage, "acquireSessionClaim").mockImplementation(async (...args) => {
+			const release = await claim(...args);
+			stored ??= await w.store(w.otherDir, fileName(1, X), sessionText(X, w.otherCwd));
+			return release;
+		});
+		let manager: SessionManager | undefined;
+		try {
+			manager = await createSessionManager(parseArgs(["--session-id", X]), w.roleCwd, settings);
+			expect(stored).toBeDefined();
+			expect(manager?.getSessionFile()).toBe(stored);
+			await manager?.flush();
+			const rows = await w.db.sql(`SELECT path FROM ${w.db.table}_ids WHERE session_id = @1`, [X]);
+			expect(rows.map(row => row.path)).toEqual([stored]);
+			const files = await w.db.sql(`SELECT path FROM ${w.db.table}`);
+			expect(files.map(row => row.path)).toEqual([stored]);
+		} finally {
+			after.mockRestore();
+			await manager?.close();
+		}
+	});
+
+	const msg = (id: string, parent: string | null, role: string, text: string) => JSON.stringify({ type: "message", id, parentId: parent, timestamp: "2026-12-05T00:00:01.000Z", message: { role, content: role === "user" ? text : [{ type: "text", text }], timestamp: 1 } });
+	const custom = (id: string, parent: string | null, text: string) => JSON.stringify({ type: "custom", customType: "note", id, parentId: parent, timestamp: "2026-12-05T00:00:01.000Z", data: text });
+	const SHAPES: Record<string, () => string[]> = {
+		"prompt in the first 4 KB, then 20 MB": () => [msg("m0", null, "user", "hello"), ...Array.from({ length: 200 }, (_, i) => msg(`a${i}`, i ? `a${i - 1}` : "m0", "assistant", "x".repeat(100_000)))],
+		"prompt of 60 KB, then 20 MB": () => [msg("m0", null, "user", `task ${"y".repeat(60_000)}`), ...Array.from({ length: 200 }, (_, i) => msg(`a${i}`, i ? `a${i - 1}` : "m0", "assistant", "x".repeat(100_000)))],
+		"20 MB of other entries before the prompt": () => [...Array.from({ length: 200 }, (_, i) => custom(`c${i}`, i ? `c${i - 1}` : null, "x".repeat(100_000))), msg("m0", "c199", "user", "hello")],
+		"no prompt at all, 20 MB": () => Array.from({ length: 200 }, (_, i) => custom(`c${i}`, i ? `c${i - 1}` : null, "x".repeat(100_000))),
+	};
+	for (const [shape, lines] of Object.entries(SHAPES)) {
+		it(`TESTER-READS ${shape}`, async () => {
+			const sent: SentStatement[] = [];
+			await using w = await world(home, { sent });
+			const settings = Settings.isolated({ "marketplace.autoUpdate": "off" });
+			const [header] = sessionText(Y, w.roleCwd).split("\n");
+			const file = path.join(w.roleDir, fileName(1, X));
+			const text = `${[header, ...lines()].join("\n")}\n`;
+			await w.writer.writeText(file, text);
+			await w.writer.drain();
+			await w.db.sql(`UPDATE ${w.db.table}_ids SET session_id = @1 WHERE path = @2`, [X, file]);
+			for (const args of [["--session-id", X], ["--resume", X]]) {
+				sent.length = 0;
+				let manager: SessionManager | undefined;
+				let failure: unknown;
+				try { manager = await createSessionManager(parseArgs(args), w.roleCwd, settings); } catch (error) { failure = error; }
+				const pages = sent.filter(q => q.values.includes(file) && /start_offset, content/.test(q.sql)).map(q => (q.values as any[]).filter(v => typeof v === "number" || typeof v === "string" && v !== file).slice(0, 2));
+				const heads = sent.filter(q => q.values.includes(file) && /content/.test(q.sql) && !/start_offset, content/.test(q.sql)).map(q => JSON.stringify(q.values.filter(v => v !== file)));
+				console.log("READS", shape, "|", args[0], "size", text.length, "opened", manager?.getSessionFile()?.slice(-20), String(failure ?? "").slice(0, 60), "| head reads", heads.join(" "), "| pages of the body", pages.length, JSON.stringify(pages));
+				await manager?.close();
+			}
+		}, 60_000);
+	}
+
+	it("TESTER a stale prefix row in another project opens nothing: --resume by prefix is not found, and the file is read by slices only", async () => {
+		await using w = await world(home);
+		const settings = Settings.isolated({ "marketplace.autoUpdate": "off" });
+		const stale = await w.store(w.otherDir, fileName(1, X), sessionText(Y, w.otherCwd));
+		await w.db.sql(`UPDATE ${w.db.table}_ids SET session_id = @1 WHERE path = @2`, [X, stale]);
+		for (const key of [X, X.slice(0, 8)]) {
+			let failure: unknown;
+			let manager: SessionManager | undefined;
+			try {
+				manager = await createSessionManager(parseArgs(["--resume", key]), w.roleCwd, settings);
+			} catch (error) {
+				failure = error;
+			}
+			const opened = manager?.getSessionFile();
+			await manager?.close();
+			expect({ key, opened, failure: String(failure).includes("not found") }).toEqual({ key, opened: undefined, failure: true });
+		}
+	});
+
 	it("finds id prefixes by the ids headers name, with no load of every path", async () => {
 		await using w = await world(home);
 		const agree = await w.store(w.roleDir, fileName(1, X), sessionText(X, w.roleCwd));

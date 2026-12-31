@@ -1979,6 +1979,82 @@ describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
 		}).toEqual({ paths: [file, otherFile].sort(), row: closed, edited: false });
 	}, 30_000);
 
+	for (const leave of ["newSession", "fork"] as const) {
+		it(`TESTER ${leave} keeps the outgoing session until the sibling that a real takeover moves it to is stored whole`, async () => {
+			await using db = await openLeaseDb("postgres", postgresLeaseUrl ?? "");
+			const file = await storeCompactedSession(db);
+			const parked = Promise.withResolvers<void>();
+			const go = Promise.withResolvers<void>();
+			let armed = false;
+			let held = "";
+			// Holds the first statement that stores a transcript beside the session's own: the sibling's.
+			const watch = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+				async unsafe(query, values) {
+					const target = (values ?? []).find(value => typeof value === "string" && value.endsWith(".jsonl") && value !== file);
+					if (armed && !held && target && /INSERT INTO/i.test(query)) {
+						held = String(target);
+						parked.resolve();
+						await go.promise;
+					}
+					return await connection.unsafe(query, values);
+				},
+			});
+			const storage = await db.open({
+				lease: STILL,
+				wrap: client => ({
+					options: client.options,
+					unsafe: (query, values) => client.unsafe(query, values),
+					transaction: callback => client.transaction(connection => callback(watch(connection))),
+					end: () => client.end?.() ?? Promise.resolve(),
+					...reserveWrapped(client, watch),
+				}),
+			});
+			const atOpen = await readWhole(db, file);
+			const { manager, notices } = await resume(storage, file);
+			const kept = manager.appendMessage(userTurn("kept in the session"));
+			await manager.flush();
+			await db.ageLease(atOpen.id, STILL.expiryMs + 60_000);
+			const releaseNext = await (await db.open({ lease: STILL })).acquireSessionClaim?.(atOpen.id, file);
+			expect(releaseNext).toBeFunction();
+			armed = true;
+			try {
+				const refused = manager.appendMessage(userTurn("refused by the fence"));
+				await parked.promise;
+				let settled = false;
+				const left = (leave === "newSession" ? manager.newSession() : manager.fork()).finally(() => {
+					settled = true;
+				});
+				await Bun.sleep(800);
+				const whileHeld = { settled, stored: (await db.row(held)) !== undefined };
+				go.resolve();
+				await left;
+				await manager.flush();
+				const sibling = notices[0]?.to ?? "";
+				const seen = {
+					whileHeld,
+					heldTheSibling: held === sibling,
+					notices,
+					sibling: await readWhole(db, sibling),
+					original: (await readWhole(db, file)).ids,
+					left: manager.getSessionId() !== atOpen.id && manager.getSessionFile() !== sibling && manager.getSessionFile() !== file,
+				};
+				console.log("TESTER", leave, JSON.stringify({ ...seen, sibling: { ...seen.sibling, ids: seen.sibling.ids.length }, original: seen.original.length, expected: atOpen.ids.length }));
+				expect(seen).toEqual({
+					whileHeld: { settled: false, stored: false },
+					heldTheSibling: true,
+					notices: [{ reason: "open-elsewhere", from: file, to: sibling }],
+					sibling: { id: expect.any(String), parentSession: atOpen.id, ids: [...atOpen.ids, kept, refused] },
+					original: [...atOpen.ids, kept],
+					left: true,
+				});
+			} finally {
+				go.resolve();
+				await manager.close().catch(() => undefined);
+				releaseNext?.();
+			}
+		}, 110_000);
+	}
+
 	// If this regresses, a session left while its queued rewrite waits on a conflict recovery has that recovery
 	// run against the successor's file, and the outgoing session never gets the edit or the older build's turn.
 	for (const leave of ["newSession", "fork"] as const) {

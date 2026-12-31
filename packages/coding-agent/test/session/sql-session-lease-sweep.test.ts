@@ -279,6 +279,59 @@ describe("the sweep of expired lease rows", () => {
 		);
 
 		it.skipIf(!url)(
+			`TESTER a heartbeat an hour after the open sweeps once, and a second store's heartbeats of that hour delete nothing, on ${adapter}`,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const real = performance.now.bind(performance);
+				let skew = 0;
+				performance.now = () => real() + skew;
+				const releases: Array<(() => void) | null | undefined> = [];
+				try {
+					const beat = (statement: SentStatement) => /^UPDATE \S+ SET heartbeat_at = /.test(statement.sql);
+					const swept = (statement: SentStatement) => statement.values.includes(MARKER) || statement.sql.startsWith("DELETE FROM ");
+					const opened = [];
+					for (const n of [11, 12]) {
+						const sent: SentStatement[] = [];
+						const store = await db.open({ lease: { expiryMs: 600_000, heartbeatMs: 50 }, wrap: client => recordingClient(client, sent) });
+						const own = session(n);
+						await store.writeText(own.file, transcript(own.id, "own"));
+						await store.drain();
+						releases.push(await store.acquireSessionClaim?.(own.id, own.file));
+						opened.push({ store, sent, own });
+					}
+					const [first, second] = opened;
+					await leaseRow(db, "t-old-a", 2 * DAY_MS);
+					await leaseRow(db, "t-23h59", 24 * HOUR_MS - 60_000);
+					await leaseRow(db, "t-24h01", 24 * HOUR_MS + 60_000);
+					for (const each of opened) each.sent.length = 0;
+					skew = HOUR_MS + 60_000;
+					await until(async () => !(await leaseIds(db)).includes("t-old-a"), 20_000, { what: "a sweep by a heartbeat" });
+					await until(() => opened.every(each => each.sent.filter(beat).length > 6), 20_000, { what: "six beats of each" });
+					const ids = await leaseIds(db);
+					expect(ids).toContain("t-23h59");
+					expect(ids).not.toContain("t-24h01");
+					await leaseRow(db, "t-old-b", 2 * DAY_MS);
+					for (const each of opened) each.sent.length = 0;
+					await until(() => opened.every(each => each.sent.filter(beat).length > 6), 20_000, { what: "six more beats of each" });
+					expect(opened.map(each => each.sent.filter(swept).length)).toEqual([0, 0]);
+					expect(await leaseIds(db)).toContain("t-old-b");
+					for (const { store, own } of [first, second]) expect(store.sessionClaimLost?.(own.id)).toBe(false);
+					// Within the hour by the database's marker, whatever the store's own clock says.
+					skew += HOUR_MS + 60_000;
+					for (const each of opened) each.sent.length = 0;
+					await until(() => opened.every(each => each.sent.some(statement => statement.values.includes(MARKER))), 20_000, { what: "one attempt of each store" });
+					await Bun.sleep(500);
+					expect(opened.map(each => each.sent.filter(statement => statement.sql.startsWith("DELETE FROM ")).length)).toEqual([0, 0]);
+					expect(await leaseIds(db)).toContain("t-old-b");
+				} finally {
+					performance.now = real;
+					for (const release of releases) release?.();
+				}
+			},
+			90_000,
+		);
+
+		it.skipIf(!url)(
 			`never deletes a still-valid lease whose custom expiry exceeds 24 hours, on ${adapter}`,
 			async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
