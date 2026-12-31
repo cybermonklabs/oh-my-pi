@@ -3450,7 +3450,7 @@ fn revive_special(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<()> {
 	if name == b"mapfile" {
 		crate::bash::vm::builtins::zsh_mod_mapfile::revive(ex)?;
 	} else if let Some(Special::TiedArray(t)) = specials::lookup(name) {
-		specials::revive_tied_array(ex, t)?;
+		let _ = t;
 	} else {
 		zsh_module::set_param_unset(ex, name, false)?;
 	}
