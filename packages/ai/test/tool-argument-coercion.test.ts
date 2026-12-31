@@ -655,6 +655,68 @@ describe("null and empty-string handling", () => {
 	});
 });
 
+describe("unknown keys of a lenient tool", () => {
+	const lenient = (schema: unknown, args: unknown) =>
+		validateToolArguments(
+			{ name: "t", description: "", parameters: schema as never, lenientArgValidation: true },
+			{ type: "toolCall", id: "call", name: "t", arguments: args as ToolCall["arguments"] },
+		);
+	const tagged = [closed({ kind: { const: "a" }, a: num }), closed({ kind: { const: "b" }, b: str })];
+
+	it.each<[title: string, schema: unknown, args: unknown, strict: unknown, kept: unknown]>([
+		[
+			"in a nested object and an array item, beside other repairs",
+			closed({
+				count: num,
+				data: closed({ summary: str, findings: { type: "array", items: closed({ title: str }) } }),
+			}),
+			{ count: "3", data: { summary: "s", risks: ["r"], findings: [{ title: "t", owner: "o" }] }, extra: 1 },
+			{ count: 3, data: { summary: "s", findings: [{ title: "t" }] } },
+			{ count: 3, data: { summary: "s", risks: ["r"], findings: [{ title: "t", owner: "o" }] }, extra: 1 },
+		],
+		[
+			"in the union branch its tag selects",
+			closed({ data: { anyOf: tagged } }),
+			{ data: { kind: "a", a: "1", extra: true } },
+			{ data: { kind: "a", a: 1 } },
+			{ data: { kind: "a", a: 1, extra: true } },
+		],
+		[
+			"inside an unknown key that was deleted after them",
+			{ allOf: [closed({ opts: closed({ mode: str }) }, []), closed({})] },
+			{ opts: { mode: "fast", extra: 1 } },
+			{},
+			{ opts: { mode: "fast", extra: 1 } },
+		],
+	])("come back %s", (_title, schema, args, strict, kept) => {
+		const written = structuredClone(args);
+		expect(run(schema, args)).toEqual(strict);
+		expect(lenient(schema, args)).toEqual(kept);
+		expect(args).toEqual(written);
+	});
+
+	it("does not bring back a key that only a rejected union branch deleted", () => {
+		// The tag selects the first branch, which deletes `x` and still refuses `a`; the second drops the blank `x`.
+		const schema = closed({
+			v: {
+				anyOf: [
+					closed({ kind: { const: "a" }, k: str, a: num }, ["kind", "a"]),
+					closed({ kind: str, k: str, a: str, x: num }, ["kind", "a"]),
+				],
+			},
+		});
+		expect(lenient(schema, { v: { kind: "a", k: null, a: "s", x: "" } })).toEqual({ v: { kind: "a", a: "s" } });
+	});
+
+	it("comes back as the model wrote it when a repair adds the same key again", () => {
+		const args = {
+			op: "done</arg_key>\n<arg_key>extra</arg_key>\n<arg_value>spilled",
+			extra: "original",
+		};
+		expect(lenient(closed({ op: { enum: ["done"] } }), args)).toEqual({ op: "done", extra: "original" });
+	});
+});
+
 describe("string|array union (regression: #1788)", () => {
 	// `search`/`gh` declare `paths` as union(string, array<string>). Some providers (Z.AI / GLM)
 	// double-serialize arrays into JSON strings, which the union would accept as a literal path.

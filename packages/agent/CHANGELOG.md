@@ -20,6 +20,7 @@
 - `Tokenizer.countsAlike` now also compares the model's identity (API, provider and id), which decides which turns a model that filters reasoning history takes for its own, and its deployment (an Anthropic `officialEndpoint` or prefix-bound thinking), which decides whether another Claude model's signed thinking can be replayed natively (the request may still drop it, for example after a history rewrite). Two identities never compare equal unless all three fields are equal, whatever characters a provider or id holds. `Agent.setModel` and every caller that keeps a Tokenizer while `countsAlike` holds counted a model that differs only there with the rules of the model before it
 - Added `CustomMessage.startedTurn`, set on a custom message that a run took as its input.
 - `Agent.setRouteHook` lets a host choose the model that serves each run once, before the run records or sends anything, make the run wait, or end it with a reason (`agent_end.stop`), and hand a task to another model at a turn boundary.
+- A tool with `lenientArgValidation` receives the unknown fields of its arguments at every depth. Before, only those of the arguments object itself reached it.
 
 ## [19.8.16] - 2026-12-29
 

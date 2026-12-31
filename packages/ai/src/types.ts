@@ -2476,6 +2476,12 @@ export interface Tool<TParameters extends TSchema = TSchema> {
 	parameters: TParameters;
 	/** If true, tool is strictly typed and validated against the parameters schema before execution */
 	strict?: boolean;
+	/**
+	 * The tool refuses bad arguments itself: callers pass it the raw arguments when they do not validate, and
+	 * `validateToolArguments` keeps each key the closed schema does not name, at every depth, except one whose
+	 * value is null. Malformed argument JSON still returns the parse error.
+	 */
+	lenientArgValidation?: boolean;
 	/** Withhold this Anthropic tool until a `tool_addition` message references it. */
 	deferLoading?: boolean;
 	/**
