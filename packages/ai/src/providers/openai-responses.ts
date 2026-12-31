@@ -2218,8 +2218,8 @@ export function buildParams(
 	// Catalog pro aliases (`gpt-5.6-*-pro`): merge AFTER the compat policy so the
 	// mode survives every policy branch (disabled/omitted effort included) while
 	// keeping whatever effort/summary the policy produced — mode and effort are
-	// independent wire fields.
-	if (model.reasoningMode && !reasoningOptions?.forceReasoningOff) {
+	// independent wire fields. A model that does not reason sends neither.
+	if (model.reasoning && model.reasoningMode && !reasoningOptions?.forceReasoningOff) {
 		params.reasoning = { ...params.reasoning, mode: model.reasoningMode };
 	}
 	const responsesEffortControls = applyResponsesStableEffort(

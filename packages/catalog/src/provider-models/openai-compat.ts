@@ -31,13 +31,20 @@ import {
 	type OpenAICompatibleModelRecord,
 	withOpenAICompatibleDiscoveryTimeout,
 } from "../discovery/openai-compatible";
+import { isListedUnderOwnPrefix } from "../discovery/listed-wire-id";
+import { ListingRoster, listingName, seedsSentToEndpoint, seedsServedAt, vendorSeedIds } from "../discovery/own-prefix";
 import { Effort, STANDARD_EFFORTS, type StandardEffort } from "../effort";
 import { FIREWORKS_FAST_SUFFIX, toFireworksPublicModelId } from "../fireworks-model-id";
 import { bedrockMantleGatewayBaseUrl } from "../hosts";
 import { getBundledModelReferenceIndex } from "../identity/bundled";
 import { bareModelId } from "../identity/id";
 import { SNAPSHOT_SUFFIX_PATTERN } from "../identity/metrics";
-import { costReference, inheritReferenceInput, resolveModelReference } from "../identity/reference";
+import {
+	costReference,
+	inheritReferenceInput,
+	lentReferenceThinking,
+	resolveModelReference,
+} from "../identity/reference";
 import type { ModelManagerOptions, ModelsDevFallback } from "../model-manager";
 import { type GeneratedProvider, getBundledModel, getBundledModels, getBundledProviders } from "../models";
 import { datedCost } from "../pricing";
@@ -55,9 +62,10 @@ import {
 	type Provider,
 	type ThinkingConfig,
 	type TokenCost,
+	modelKind,
 	runnerApiKind,
 } from "../types";
-import { discoveryFetch, isAnthropicOAuthToken, isRecord, toBoolean, toNumber, toPositiveNumber } from "../utils";
+import { discoveryFetch, isRecord, toBoolean, toInputCapabilities, toNumber, toPositiveNumber } from "../utils";
 import { ALIBABA_TOKEN_PLAN_BASE_URL, parseAlibabaTokenPlanCredential } from "../wire/alibaba-token-plan";
 import { parseOtariCredential } from "../wire/otari";
 import { normalizeCharmHyperBaseUrl } from "../wire/charm-hyper";
@@ -80,7 +88,16 @@ import {
 	normalizeSingularityApiBaseUrl,
 } from "../wire/singularityapi";
 import { isXiaomiTokenPlanKey } from "../wire/xiaomi-token-plan";
-import { type AdvertisedReasoning, stripBorrowedEffortCompat, withAdvertisedEfforts } from "./advertised-reasoning";
+import {
+	type AdvertisedReasoning,
+	DESCRIBED_ENDPOINT_ROWS,
+	type OwnFields,
+	stripBorrowedEffortCompat,
+	withAdvertisedEfforts,
+	withEndpointDescription,
+	withTaskEndpointDescription,
+} from "./advertised-reasoning";
+import { advertisedOutputKind } from "./advertised-task";
 import { bedrockRuntimeReference } from "./amazon-bedrock";
 import { bedrockFoundationName, bedrockProfileName } from "./bedrock-profiles";
 import { ollamaJudgeSpec } from "./ollama";
@@ -89,6 +106,7 @@ import { getDefaultModelDiscoveryBaseUrl, resolveModelCacheProviderId } from "./
 import { readCatalogCopy, writeCatalogCopy } from "./catalog-copy";
 import { getClinePassModelMetadata } from "./cline-pass";
 import type { ModelManagerConfig } from "./descriptor-types";
+import { listRequestCredentials, withCredentialHeaders } from "./list-credentials";
 import { filterModelsDevCatalogRows } from "./models-dev-policies";
 
 function isGlmReasoningIdentity(provider: string, modelId: string, floor: string): boolean {
@@ -143,10 +161,6 @@ export interface ModelsDevModel {
 
 function toModelName(value: unknown, fallback: string): string {
 	return typeof value === "string" && value.trim() ? value.trim() : fallback;
-}
-
-function toInputCapabilities(value: unknown): ("text" | "image")[] {
-	return Array.isArray(value) && value.includes("image") ? ["text", "image"] : ["text"];
 }
 
 /**
@@ -438,12 +452,13 @@ function mapAnthropicModelsDev(payload: unknown, baseUrl: string): ModelSpec<"an
 	return models.sort((left, right) => left.id.localeCompare(right.id));
 }
 
-function buildAnthropicDiscoveryHeaders(apiKey: string, baseUrl: string): Record<string, string> {
+/** Headers Anthropic's `/v1/models` expects for `apiKey` (an OAuth token rides as a bearer). */
+export function buildAnthropicDiscoveryHeaders(apiKey: string, baseUrl: string): Record<string, string> {
 	return {
 		"anthropic-version": resolveAnthropicApiVersion(baseUrl),
 		"anthropic-dangerous-direct-browser-access": "true",
 		"anthropic-beta": ANTHROPIC_OAUTH_BETA,
-		...(isAnthropicOAuthToken(apiKey) ? { Authorization: `Bearer ${apiKey}` } : { "x-api-key": apiKey }),
+		...listRequestCredentials("anthropic", apiKey).headers,
 	};
 }
 
@@ -451,6 +466,27 @@ function buildAnthropicDiscoveryHeaders(apiKey: string, baseUrl: string): Record
 function anthropicInputCapabilities(capabilities: unknown): ("text" | "image")[] {
 	const imageInput = isRecord(capabilities) ? capabilities.image_input : undefined;
 	return isRecord(imageInput) && imageInput.supported === true ? ["text", "image"] : ["text"];
+}
+
+/**
+ * The query of the page after an Anthropic `/v1/models` page that says it has
+ * more (`has_more`): the page after its `last_id`. Undefined on the last page;
+ * null when the list cannot be read to its end: the page says it has more but
+ * names no `last_id`, or an envelope the list rows sit in (`result`, …) says it
+ * has more. Anthropic's list and the gateways that speak it (LiteLLM's
+ * Anthropic-shaped `/v1/models`) carry the cursor at the top level only.
+ */
+export function anthropicNextPageQuery(page: unknown): Record<string, string> | null | undefined {
+	if (!isRecord(page)) return undefined;
+	if (page.has_more !== true) return envelopeSaysMore(page) ? null : undefined;
+	return typeof page.last_id === "string" && page.last_id.length > 0 ? { after_id: page.last_id } : null;
+}
+
+/** Whether an envelope the list rows may sit in (as `fetchOpenAICompatibleModels` reads them) says more follow. */
+function envelopeSaysMore(node: Record<string, unknown>): boolean {
+	return [node.data, node.models, node.result, node.items].some(
+		child => isRecord(child) && (child.has_more === true || envelopeSaysMore(child)),
+	);
 }
 
 function buildAnthropicReferenceMap(
@@ -479,9 +515,16 @@ function mapWithBundledReference<TApi extends Api>(
 		};
 	}
 	// `/models` rows describe the chat roster: a reused reference's runner kind is not endpoint-authored.
-	const { kind: _inheritedKind, ...chatReference } = reference;
+	// Another provider's row lends its metadata but not its wire ids: its alias
+	// target and routed effort ids (Cursor's `gpt-5.6-sol-none-fast`) name models
+	// on that provider's endpoint, not ones this endpoint listed.
+	const { kind: _inheritedKind, requestModelId, thinking: _referenceThinking, ...chatReference } = reference;
+	const borrowed = reference.provider !== defaults.provider;
+	const thinking = lentReferenceThinking(reference, defaults.provider);
 	return {
 		...chatReference,
+		...(!borrowed && requestModelId !== undefined && { requestModelId }),
+		...(thinking && { thinking }),
 		id: defaults.id,
 		name,
 		api: defaults.api,
@@ -570,6 +613,7 @@ async function fetchOllamaNativeModels(
 	baseUrl: string,
 	resolveMetadata: (modelId: string) => Promise<OllamaResolvedMetadata>,
 	fetchImpl: FetchImpl = discoveryFetch(),
+	redirected = false,
 ): Promise<OllamaModelSpec[] | null> {
 	let response: Response;
 	try {
@@ -587,9 +631,9 @@ async function fetchOllamaNativeModels(
 			const id = entry.model ?? entry.name;
 			if (!id) return null;
 			const metadata = await resolveMetadata(id);
-			const model: ModelSpec<"openai-responses"> = {
+			const row: ModelSpec<"openai-responses"> = {
 				id,
-				name: entry.name ?? id,
+				name: listingName(entry.name) ?? id,
 				api: "openai-responses",
 				provider: "ollama",
 				baseUrl,
@@ -599,7 +643,8 @@ async function fetchOllamaNativeModels(
 				contextWindow: metadata.contextWindow,
 				maxTokens: metadata.maxTokens,
 			};
-			return metadata.capabilities?.includes("decision") ? ollamaJudgeSpec(model, withoutV1Suffix(baseUrl)) : model;
+			if (metadata.capabilities?.includes("decision")) return ollamaJudgeSpec(row, withoutV1Suffix(baseUrl));
+			return redirected ? withEndpointDescription(entry, row, metadata.own) : row;
 		}),
 	);
 	return resolved
@@ -617,6 +662,8 @@ interface OllamaResolvedMetadata {
 	capabilities?: string[];
 	reasoning?: boolean;
 	input?: ("text" | "image")[];
+	/** What `/api/show` stated, without the fallbacks above. */
+	own: OwnFields;
 }
 
 /** Native `/api/show` context and capability metadata; `undefined` when the endpoint is unavailable. */
@@ -670,11 +717,19 @@ function createOllamaMetadataResolver(
 		if (cached) return cached;
 		const pending = (async () => {
 			const metadata = await fetchOllamaShowMetadata(nativeBaseUrl, modelId, fetchImpl);
-			if (!metadata) cache.delete(modelId);
+			if (!metadata) {
+				cache.delete(modelId);
+				return { contextWindow: OLLAMA_FALLBACK_CONTEXT_WINDOW, maxTokens: OLLAMA_DEFAULT_MAX_TOKENS, own: {} };
+			}
 			return {
 				...metadata,
-				contextWindow: metadata?.contextWindow ?? OLLAMA_FALLBACK_CONTEXT_WINDOW,
-				maxTokens: metadata?.maxTokens ?? OLLAMA_DEFAULT_MAX_TOKENS,
+				contextWindow: metadata.contextWindow ?? OLLAMA_FALLBACK_CONTEXT_WINDOW,
+				maxTokens: metadata.maxTokens ?? OLLAMA_DEFAULT_MAX_TOKENS,
+				own: {
+					...(metadata.contextWindow !== undefined && { contextWindow: metadata.contextWindow }),
+					...(metadata.reasoning !== undefined && { reasoning: metadata.reasoning }),
+					...(metadata.input !== undefined && { input: metadata.input }),
+				},
 			};
 		})();
 		cache.set(modelId, pending);
@@ -707,6 +762,8 @@ export interface ProviderConfig {
 	fetch?: FetchImpl;
 	/** Fetch for the shared models.dev catalog; defaults to `fetch`. Kept apart so a provider-scoped proxy stays off it. */
 	catalogFetch?: FetchImpl;
+	/** See `ModelManagerConfig.redirected`. */
+	redirected?: boolean;
 }
 
 function catalogFetchOf(config: ProviderConfig | undefined): FetchImpl | undefined {
@@ -730,6 +787,8 @@ type OpenAICompatibleModelManagerBuilderOptions<TApi extends Api> = Omit<
 	requireApiKey?: true;
 	/** Keep guessed effort ladders instead of filling them from the published catalog. */
 	skipPublishedEffortLadders?: true;
+	/** What a row states under the list's own field names, read at a redirected endpoint (`withEndpointDescription`). */
+	ownFields?: (entry: OpenAICompatibleModelRecord) => OwnFields;
 	/** Extra `/models` request options (query, retry, timeout). */
 	discovery?: Pick<
 		FetchOpenAICompatibleModelsOptions<TApi>,
@@ -772,6 +831,7 @@ function createOpenAICompatibleModelManagerOptions<TApi extends Api>({
 	headers,
 	requireApiKey,
 	skipPublishedEffortLadders,
+	ownFields,
 	discovery,
 	withoutBundledReferences,
 	filterModel,
@@ -780,7 +840,14 @@ function createOpenAICompatibleModelManagerOptions<TApi extends Api>({
 }: OpenAICompatibleModelManagerBuilderOptions<TApi>): ModelManagerOptions<TApi> {
 	const apiKey = defaultBaseUrl === undefined ? resolvedApiKey : config?.apiKey;
 	const baseUrl = defaultBaseUrl === undefined ? resolvedBaseUrl : (config?.baseUrl ?? defaultBaseUrl);
-	const options: FetchOpenAICompatibleModelsOptions<TApi> = { api, provider: providerId, baseUrl, ...discovery };
+	const redirected = config?.redirected === true;
+	const options: FetchOpenAICompatibleModelsOptions<TApi> = {
+		api,
+		provider: providerId,
+		baseUrl,
+		roster: redirected,
+		...discovery,
+	};
 	if (withoutBundledReferences) {
 		options.mapModel = mapModel;
 		options.filterModel = filterModel;
@@ -788,6 +855,42 @@ function createOpenAICompatibleModelManagerOptions<TApi extends Api>({
 		const references = createBundledReferenceMap<TApi>(providerId);
 		options.mapModel = (entry, defaults) => mapModel(entry, defaults, references.get(defaults.id), references);
 		if (filterModel) options.filterModel = (entry, model) => filterModel(entry, model, references);
+	}
+	if (redirected) {
+		// A redirected endpoint's list is its roster of every kind: a row that names a
+		// task this provider runs (its KDL `kind-apis`) is kept past the chat id
+		// filter and takes that kind and runner API, and the endpoint's own
+		// description of a row outranks what the mapper took from the catalog. A
+		// listed id whose own catalog row is a task (OpenAI's `text-embedding-3-small`)
+		// keeps that row's kind and runner though its list row names no output, so the
+		// model manager merges it as that kind, with the endpoint's limits. A row's own declared output
+		// outranks its catalog row: a row whose only output is a kind this provider
+		// has no runner for (OpenAI's speech) is left out, since it is no chat model
+		// and omp cannot run its task here.
+		const kindApis = providerEntries()[providerId]?.kindApis;
+		const listedTask = (entry: OpenAICompatibleModelRecord, id: string) => {
+			const kind = advertisedOutputKind(entry);
+			if (kind) {
+				const taskApi = kindApis?.[kind];
+				return taskApi ? { kind, api: taskApi } : null;
+			}
+			const known: Model | undefined = getBundledModel(providerId, id);
+			return known && modelKind(known) !== "chat" ? { kind: modelKind(known), api: known.api } : undefined;
+		};
+		const mapRow = options.mapModel;
+		const filterRow = options.filterModel;
+		options.mapModel = (entry, defaults, context) => {
+			const row = mapRow ? mapRow(entry, defaults, context) : defaults;
+			if (!row) return row;
+			const task = listedTask(entry, row.id);
+			if (task === null) return null;
+			if (!task) return withEndpointDescription(entry, row, ownFields?.(entry));
+			const { thinking: _thinking, ...untasked } = row;
+			return withTaskEndpointDescription(entry, { ...untasked, ...task, supportsTools: false } as ModelSpec<TApi>);
+		};
+		if (filterRow) {
+			options.filterModel = (entry, model) => filterRow(entry, model) || Boolean(listedTask(entry, model.id));
+		}
 	}
 	const fetchModels = () =>
 		fetchOpenAICompatibleModels({
@@ -798,6 +901,8 @@ function createOpenAICompatibleModelManagerOptions<TApi extends Api>({
 		});
 	return {
 		providerId,
+		// A manager's own merge flags (`manager`) outrank the described merge.
+		...(redirected && DESCRIBED_ENDPOINT_ROWS),
 		...manager,
 		...((!requireApiKey || apiKey) && {
 			fetchDynamicModels: skipPublishedEffortLadders
@@ -832,8 +937,10 @@ function createSimpleAnthropicProviderOptions(
 	const baseUrl = normalizeAnthropicBaseUrl(config?.baseUrl, defaultBaseUrlFallback);
 	const discoveryBaseUrl = toAnthropicDiscoveryBaseUrl(baseUrl);
 	const references = createBundledReferenceMap<"anthropic-messages">(providerId);
+	const redirected = config?.redirected === true;
 	return {
 		providerId,
+		...(redirected && DESCRIBED_ENDPOINT_ROWS),
 		...(apiKey && {
 			fetchDynamicModels: () =>
 				fetchOpenAICompatibleModels({
@@ -841,14 +948,13 @@ function createSimpleAnthropicProviderOptions(
 					provider: providerId,
 					baseUrl: discoveryBaseUrl,
 					headers: buildAnthropicDiscoveryHeaders(apiKey, discoveryBaseUrl),
+					// A redirected endpoint's list is its whole roster: read every page of it.
+					...(redirected && { nextPageQuery: anthropicNextPageQuery }),
 					mapModel: (entry, defaults) => {
 						const reference = references.get(defaults.id);
 						const model = mapWithBundledReference(entry, defaults, reference);
-						return {
-							...model,
-							name: toModelName(entry.display_name, model.name),
-							baseUrl,
-						};
+						const row = { ...model, name: toModelName(entry.display_name, model.name), baseUrl };
+						return redirected ? withEndpointDescription(entry, row) : row;
 					},
 					fetch: config?.fetch,
 				}),
@@ -924,8 +1030,10 @@ async function fetchUmansModelsInfo(
 	apiKey: string | undefined,
 	fetch?: FetchImpl,
 ): Promise<ModelSpec<"anthropic-messages">[] | null> {
-	const headers: Record<string, string> = { Accept: "application/json" };
-	if (apiKey) headers["x-api-key"] = apiKey;
+	const headers: Record<string, string> = {
+		Accept: "application/json",
+		...listRequestCredentials("x-api-key", apiKey).headers,
+	};
 	let payload: unknown;
 	try {
 		const response = await discoveryFetch(fetch)(`${toAnthropicDiscoveryBaseUrl(baseUrl)}/models/info`, {
@@ -938,11 +1046,12 @@ async function fetchUmansModelsInfo(
 		throw new Error("Failed to fetch Umans models info", { cause: error });
 	}
 	if (!isRecord(payload)) return null;
-	const models: ModelSpec<"anthropic-messages">[] = [];
-	for (const [modelId, value] of Object.entries(payload)) {
-		if (modelId && isRecord(value)) models.push(mapUmansModelInfo(modelId, value, baseUrl, references.get(modelId)));
+	const roster = new ListingRoster<"anthropic-messages">("umans", "last", false, baseUrl);
+	for (const [listedId, value] of Object.entries(payload)) {
+		if (!listedId || !isRecord(value)) continue;
+		roster.add(listedId, id => mapUmansModelInfo(id, value, baseUrl, references.get(id)));
 	}
-	return models.sort((left, right) => left.id.localeCompare(right.id));
+	return roster.rows().sort((left, right) => left.id.localeCompare(right.id));
 }
 
 export function umansModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"anthropic-messages"> {
@@ -958,9 +1067,15 @@ export function umansModelManagerOptions(config?: ProviderConfig): ModelManagerO
 }
 const OPENAI_API_BASE_URL = "https://api.openai.com/v1";
 
-export function openaiModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<Api> {
+export interface OpenAIModelManagerConfig extends ProviderConfig {
+	/** The APIs an override scoped to them sends to `baseUrl`; undefined sends every API. */
+	baseUrlApis?: readonly Api[];
+}
+
+export function openaiModelManagerOptions(config?: OpenAIModelManagerConfig): ModelManagerOptions<Api> {
+	const configured = config?.baseUrl;
 	// `OPENAI_BASE_URL` moves the request; the rows keep the provider's address.
-	const baseUrl = config?.baseUrl ?? OPENAI_API_BASE_URL;
+	const baseUrl = configured ?? OPENAI_API_BASE_URL;
 	const discoveryBaseUrl = resolveOpenAIVendorBaseUrl("openai", baseUrl);
 	const options = createOpenAICompatibleModelManagerOptions({
 		api: "openai-responses",
@@ -975,17 +1090,40 @@ export function openaiModelManagerOptions(config?: ProviderConfig): ModelManager
 				: (entry, defaults, reference) => ({ ...mapWithBundledReference(entry, defaults, reference), baseUrl }),
 	});
 	const fetchDiscovered = options.fetchDynamicModels;
-	if (!fetchDiscovered) return options;
+	const apis = config?.baseUrlApis;
+	// A seed a scoped override leaves at the vendor keeps its bundled row there: a proxy's
+	// same-id row would host it at the proxy or send it under the proxy's spelling, and a row
+	// cached under an earlier scope may hold the proxy root.
+	const vendorSeeds = vendorSeedIds("openai", configured, apis);
+	if (!fetchDiscovered) return { ...options, vendorRootSeedIds: vendorSeeds };
+	const endpointSeeds = seedsSentToEndpoint("openai", configured, apis);
 	return {
 		...options,
-		// Append authored seeds neither discovery nor the bundle carries yet (added since the last regen).
+		vendorRootSeedIds: vendorSeeds,
 		fetchDynamicModels: async signal => {
-			const discovered = await fetchDiscovered(signal);
-			if (!discovered) return null;
-			const known = new Set(getBundledModels("openai").map(model => model.id));
-			for (const model of discovered) known.add(model.id);
-			const seeds = seedModels("openai").filter(seed => !known.has(seed.id));
-			return seeds.length === 0 ? discovered : [...discovered, ...seeds.map(seed => ({ ...seed }))];
+			const listed = await fetchDiscovered(signal);
+			if (!listed) return null;
+			const discovered = vendorSeeds ? listed.filter(model => !vendorSeeds.has(model.id)) : listed;
+			const known = new Set(discovered.map(model => model.id));
+			// The static catalog already supplies each bundled seed served without a listing: every
+			// one at the vendor, and at a proxy the ones a scoped override leaves at the vendor. A
+			// seed whose requests go to a proxy is sent there only under an id that proxy lists, so
+			// it stays out of `known` and `seedsServedAt` maps it to its listed target.
+			for (const model of getBundledModels("openai")) {
+				if (!endpointSeeds?.has(model.id)) known.add(model.id);
+			}
+			const seeds = seedsServedAt(
+				"openai",
+				{ baseUrl: configured, root: configured, apis },
+				seedModels("openai").filter(seed => !known.has(seed.id)),
+				discovered,
+			);
+			if (!seeds.length) return discovered;
+			return [
+				...discovered,
+				// This is an authored runner, not a same-id row from a chat list.
+				...seeds.map(seed => ({ ...seed, kind: seed.kind ?? runnerApiKind(seed.api) })),
+			];
 		},
 	};
 }
@@ -1017,7 +1155,11 @@ export function projectOpenAIProReasoningAliases(models: readonly ModelSpec<Api>
 	return out;
 }
 
-/** Capabilities and limits for a resold open-weight id from any bundled upstream row; pricing is never borrowed. */
+/**
+ * Capabilities and limits for a resold open-weight id from any bundled upstream row; pricing is never
+ * borrowed, nor are that row's routed effort ids: they name models on its own provider's endpoint,
+ * which this one did not list.
+ */
 function mapWithCanonicalReference(
 	entry: OpenAICompatibleModelRecord,
 	defaults: ModelSpec<"openai-completions">,
@@ -1027,13 +1169,14 @@ function mapWithCanonicalReference(
 		| ModelSpec<"openai-completions">
 		| undefined;
 	if (!canonical) return undefined;
+	const thinking = withThinking ? lentReferenceThinking(canonical, defaults.provider) : undefined;
 	const contextWindow = canonical.contextWindow ?? defaults.contextWindow;
 	return {
 		...defaults,
 		name: toModelName(entry.name, canonical.name ?? defaults.name),
 		reasoning: canonical.reasoning,
 		input: canonical.input,
-		...(withThinking && canonical.thinking && { thinking: canonical.thinking }),
+		...(thinking && { thinking }),
 		contextWindow,
 		maxTokens:
 			canonical.maxTokens != null && contextWindow != null
@@ -1047,9 +1190,12 @@ export function gmiCloudModelManagerOptions(config?: ProviderConfig): ModelManag
 		api: "openai-completions",
 		providerId: "gmi-cloud",
 		defaultBaseUrl: "https://api.gmi-serving.com/v1",
-		cacheProviderId: resolveModelCacheProviderId("gmi-cloud"),
+		cacheProviderId: resolveModelCacheProviderId("gmi-cloud", { baseUrl: config?.baseUrl }),
 		config,
 		requireApiKey: true,
+		// Must live on the manager options, not only the KDL descriptor:
+		// `createModelManager()` prunes the bundled slice from this flag.
+		dynamicModelsAuthoritative: true,
 		// Bare `{id}` rows: a bundled gmi-cloud row carries GMI's tariff; resold ids use their canonical row.
 		mapModel: (entry, defaults, reference) =>
 			reference
@@ -1192,7 +1338,7 @@ export function novitaModelManagerOptions(config?: ProviderConfig): ModelManager
 			entry.endpoints.includes("chat/completions") &&
 			toPositiveNumber(entry.max_output_tokens, 0) > 0,
 		mapModel: (entry, defaults, reference) => {
-			const name = entry.display_name ?? entry.title ?? entry.name;
+			const name = listingName(entry.display_name) ?? listingName(entry.title) ?? entry.name;
 			const model = mapWithBundledReference({ ...entry, name }, defaults, reference);
 			const cacheRead = isRecord(entry.pricing) ? entry.pricing.input_cache_read : undefined;
 			return {
@@ -1277,8 +1423,10 @@ async function fetchDeepinfraModels(
 	apiKey: string | undefined,
 	fetch?: FetchImpl,
 ): Promise<ModelSpec<"openai-completions">[] | null> {
-	const headers: Record<string, string> = { Accept: "application/json" };
-	if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+	const headers: Record<string, string> = {
+		Accept: "application/json",
+		...listRequestCredentials("bearer", apiKey).headers,
+	};
 	const fetchImpl = discoveryFetch(fetch);
 	let payload: unknown;
 	try {
@@ -1292,14 +1440,12 @@ async function fetchDeepinfraModels(
 		return null;
 	}
 	if (!isRecord(payload) || !Array.isArray(payload.data)) return null;
-	const models = new Map<string, ModelSpec<"openai-completions">>();
-	for (const entry of payload.data) {
-		if (!isRecord(entry)) continue;
-		const reference = typeof entry.id === "string" ? references.get(entry.id) : undefined;
-		const mapped = mapDeepinfraModel(entry, baseUrl, reference);
-		if (mapped && !models.has(mapped.id)) models.set(mapped.id, mapped);
+	const roster = new ListingRoster<"openai-completions">("deepinfra", "first", false, baseUrl);
+	for (const listed of payload.data) {
+		if (!isRecord(listed) || typeof listed.id !== "string") continue;
+		roster.add(listed.id.trim(), id => mapDeepinfraModel({ ...listed, id }, baseUrl, references.get(id)));
 	}
-	return [...models.values()];
+	return roster.rows();
 }
 
 /** DeepInfra's catalog endpoint is public, so discovery works without an API key. */
@@ -1497,8 +1643,16 @@ function mergeCuratedIntoModel(
 	};
 }
 
-/** Drop exclusions and runner ids, overlay curated rows, inject missing curated ids from the first surviving row. */
-function applyXAIOAuthCuration(dynamic: readonly ModelSpec<"openai-responses">[]): ModelSpec<"openai-responses">[] {
+/**
+ * Drop exclusions and runner ids, overlay curated rows, and at the vendor's own endpoint inject missing
+ * curated ids from the first surviving row. Another endpoint (`redirected`) offers only what it lists,
+ * and a listed row that states it reasons keeps reasoning over the curated flag; its stated limits,
+ * input and lack of reasoning are in its `endpointDescription`, which outranks the curated values.
+ */
+function applyXAIOAuthCuration(
+	dynamic: readonly ModelSpec<"openai-responses">[],
+	redirected: boolean,
+): ModelSpec<"openai-responses">[] {
 	const curatedModels: ModelSpec<"openai-responses">[] = [];
 	const runnerIds = new Set<string>();
 	for (const seed of seedModels("xai-oauth")) {
@@ -1507,11 +1661,26 @@ function applyXAIOAuthCuration(dynamic: readonly ModelSpec<"openai-responses">[]
 	}
 	const filtered = dynamic.filter(e => !runnerIds.has(e.id) && !isExcludedModel("xai-oauth", e.id));
 	const byId = new Map(filtered.map(e => [e.id, e]));
-	const template = filtered[0];
+	const template = redirected ? undefined : filtered[0];
+	// An injected row is another model, so it sends neither the template's wire id nor its
+	// effort routes; it is sent under the provider's prefix when the template was listed that way.
 	const curatedFirst: ModelSpec<"openai-responses">[] = [];
 	for (const curated of curatedModels) {
-		const base = byId.get(curated.id) ?? (template && { ...template, id: curated.id, name: curated.id });
-		if (base) curatedFirst.push(mergeCuratedIntoModel(base, curated));
+		const existing = byId.get(curated.id);
+		if (existing) {
+			const merged = mergeCuratedIntoModel(existing, curated);
+			curatedFirst.push(redirected && existing.reasoning ? { ...merged, reasoning: true } : merged);
+			continue;
+		}
+		if (!template) continue;
+		const base: ModelSpec<"openai-responses"> = {
+			...template,
+			id: curated.id,
+			name: curated.id,
+			requestModelId: isListedUnderOwnPrefix(template) ? `xai-oauth/${curated.id}` : undefined,
+			thinking: template.thinking && { ...template.thinking, effortRouting: undefined },
+		};
+		curatedFirst.push(mergeCuratedIntoModel(base, curated));
 	}
 	const curatedIds = new Set(curatedModels.map(c => c.id));
 	return [...curatedFirst, ...filtered.filter(e => !curatedIds.has(e.id)).map(withXaiOAuthCompatDefaults)];
@@ -1553,7 +1722,7 @@ export function xaiOAuthModelManagerOptions(config?: ProviderConfig): ModelManag
 		staticModels,
 		fetchDynamicModels: async signal => {
 			const dynamic = await inner(signal);
-			return dynamic == null ? dynamic : applyXAIOAuthCuration(dynamic);
+			return dynamic == null ? dynamic : applyXAIOAuthCuration(dynamic, config?.redirected === true);
 		},
 	};
 }
@@ -1702,6 +1871,16 @@ export function stripFireworksDeepSeekThinkingToggle(
 	return { ...model, compat: nextCompat };
 }
 
+/** What a control-plane record states under its own names (`withEndpointDescription`). */
+function fireworksOwnFields(record: Record<string, unknown>): OwnFields {
+	const contextWindow = toPositiveNumber(record.contextLength, null);
+	const supportsImage = toBoolean(record.supportsImageInput);
+	return {
+		...(contextWindow !== null && { contextWindow }),
+		...(supportsImage !== undefined && { input: supportsImage ? ["text", "image"] : ["text"] }),
+	};
+}
+
 /** Paginated control-plane `List Models` (lists on-demand models too); any failure returns null. */
 async function fetchFireworksServerlessModels(
 	baseUrl: string,
@@ -1724,7 +1903,7 @@ async function fetchFireworksServerlessModels(
 		return null;
 	}
 	const fetchImpl = discoveryFetch(config?.fetch);
-	const collected = new Map<string, ModelSpec<"openai-completions">>();
+	const roster = new ListingRoster<"openai-completions">("fireworks", "last", false, baseUrl);
 	let pageToken = "";
 	for (let page = 0; page < 25; page++) {
 		const url = new URL(`${origin}/v1/accounts/fireworks/models`);
@@ -1735,7 +1914,7 @@ async function fetchFireworksServerlessModels(
 		try {
 			const response = await fetchImpl(url.toString(), {
 				method: "GET",
-				headers: { Accept: "application/json", Authorization: `Bearer ${apiKey}` },
+				headers: { Accept: "application/json", ...listRequestCredentials("bearer", apiKey).headers },
 			});
 			if (!response.ok) return null;
 			payload = await response.json();
@@ -1747,31 +1926,37 @@ async function fetchFireworksServerlessModels(
 			if (!isRecord(record) || toBoolean(record.supportsServerless) !== true) continue;
 			if (typeof record.state === "string" && record.state !== "READY") continue;
 			// `name` is the resource name, e.g. `accounts/fireworks/models/kimi-k2p7-code`.
-			const id = typeof record.name === "string" && toFireworksPublicModelId(record.name);
-			if (!id) continue;
-			const reference = modelsDevReferences.get(id) ?? bundledReferences(id);
-			const model: ModelSpec<"openai-completions"> = {
-				...reference,
-				id,
-				name: toModelName(record.displayName, reference?.name ?? id),
-				api: "openai-completions",
-				provider: "fireworks",
-				baseUrl,
-				// No reasoning bit on the control plane; every serverless chat LLM Fireworks ships reasons.
-				reasoning: reference?.reasoning ?? true,
-				input: toBoolean(record.supportsImageInput) === true ? ["text", "image"] : (reference?.input ?? ["text"]),
-				cost: fireworksCosts.get(id) ?? reference?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				contextWindow: toPositiveNumber(record.contextLength, reference?.contextWindow ?? null),
-				// No max-output budget either; output caps are rule-owned (providers/fireworks.kdl).
-				maxTokens: reference?.maxTokens ?? null,
-				...(toBoolean(record.supportsTools) === false ? { supportsTools: false } : {}),
-			};
-			collected.set(id, stripFireworksDeepSeekThinkingToggle(model, id));
+			const listedId = typeof record.name === "string" && toFireworksPublicModelId(record.name);
+			if (!listedId) continue;
+			roster.add(listedId, id => {
+				const reference = modelsDevReferences.get(id) ?? bundledReferences(id);
+				const model: ModelSpec<"openai-completions"> = {
+					...reference,
+					id,
+					name: toModelName(record.displayName, reference?.name ?? id),
+					api: "openai-completions",
+					provider: "fireworks",
+					baseUrl,
+					// Another host's reference lends its effort ladder, not its routed effort ids.
+					...(reference?.thinking && { thinking: lentReferenceThinking(reference, "fireworks") }),
+					// No reasoning bit on the control plane; every serverless chat LLM Fireworks ships reasons.
+					reasoning: reference?.reasoning ?? true,
+					input:
+						toBoolean(record.supportsImageInput) === true ? ["text", "image"] : (reference?.input ?? ["text"]),
+					cost: fireworksCosts.get(id) ?? reference?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: toPositiveNumber(record.contextLength, reference?.contextWindow ?? null),
+					// No max-output budget either; output caps are rule-owned (providers/fireworks.kdl).
+					maxTokens: reference?.maxTokens ?? null,
+					...(toBoolean(record.supportsTools) === false ? { supportsTools: false } : {}),
+				};
+				const row = stripFireworksDeepSeekThinkingToggle(model, id);
+				return config?.redirected ? withEndpointDescription(record, row, fireworksOwnFields(record)) : row;
+			});
 		}
 		pageToken = typeof payload.nextPageToken === "string" ? payload.nextPageToken : "";
 		if (!pageToken) break;
 	}
-	return Array.from(collected.values());
+	return roster.rows();
 }
 
 function createModelsDevReferenceMap<TApi extends Api>(
@@ -1824,6 +2009,7 @@ export function fireworksModelManagerOptions(config?: ProviderConfig): ModelMana
 	const baseUrl = config?.baseUrl ?? "https://api.fireworks.ai/inference/v1";
 	return {
 		providerId: "fireworks",
+		...(config?.redirected && DESCRIBED_ENDPOINT_ROWS),
 		...(apiKey && {
 			fetchDynamicModels: () => fetchFireworksServerlessModels(baseUrl, apiKey, bundledReferences, config),
 		}),
@@ -2004,8 +2190,9 @@ async function fetchClinePassLiveCatalog(fetchImpl: FetchImpl): Promise<ClinePas
 			const modality = String(isRecord(raw.architecture) ? (raw.architecture.modality ?? "") : "");
 			const contextWindow = toPositiveNumber(raw.context_length, 0);
 			const maxTokens = toPositiveNumber(topProvider?.max_completion_tokens, 0);
+			const listedName = listingName(raw.name);
 			const entry: ClinePassLiveCatalogEntry = {
-				...(typeof raw.name === "string" && raw.name ? { name: raw.name.replace(/^[^:]+:\s*/, "") } : {}),
+				...(listedName ? { name: listedName.replace(/^[^:]+:\s*/, "") } : {}),
 				...(contextWindow > 0 ? { contextWindow } : {}),
 				...(maxTokens > 0 ? { maxTokens } : {}),
 				...(pricing
@@ -2203,9 +2390,26 @@ function resolveWaferServerlessThinkingFormat(modelId: string, upstreamProvider:
 	return isGlmReasoningIdentity("wafer-serverless", modelId, "4.5") || identity.class === "kimi" ? "zai" : undefined;
 }
 
+/** What a Wafer row states in its `wafer` envelope (`withEndpointDescription`). */
+function waferOwnFields(entry: OpenAICompatibleModelRecord): OwnFields {
+	const wafer = isRecord(entry.wafer) ? entry.wafer : {};
+	const capabilities = isRecord(wafer.capabilities) ? wafer.capabilities : {};
+	const contextWindow = toPositiveNumber(wafer.context_length, toPositiveNumber(entry.max_model_len, null));
+	const reasoning = toBoolean(capabilities.reasoning);
+	const vision = toBoolean(capabilities.vision);
+	return {
+		...(contextWindow !== null && { contextWindow }),
+		...(reasoning !== undefined && { reasoning }),
+		...(vision !== undefined && { input: vision ? ["text", "image"] : ["text"] }),
+	};
+}
+
 export function waferServerlessModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
 	// Rows keep the configured base URL verbatim (discovery normalizes its own copy).
 	const baseUrl = config?.baseUrl ?? "https://pass.wafer.ai/v1";
+	// At another endpoint a capability the envelope leaves out keeps the catalog's value, so the
+	// reasoning wire compat derived below matches the reasoning the row ends up with.
+	const catalog = config?.redirected ? createBundledReferenceMap<"openai-completions">("wafer-serverless") : undefined;
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-completions",
 		providerId: "wafer-serverless",
@@ -2215,12 +2419,19 @@ export function waferServerlessModelManagerOptions(config?: ProviderConfig): Mod
 		requireApiKey: true,
 		skipPublishedEffortLadders: true,
 		withoutBundledReferences: true,
+		ownFields: waferOwnFields,
 		mapModel: (entry, defaults) => {
 			// The `wafer` envelope carries capabilities and internal wholesale pricing.
 			const wafer = isRecord(entry.wafer) ? entry.wafer : {};
 			const capabilities = isRecord(wafer.capabilities) ? wafer.capabilities : {};
 			const pricing = isRecord(wafer.pricing) ? wafer.pricing : {};
-			const reasoning = typeof capabilities.reasoning === "boolean" ? capabilities.reasoning : defaults.reasoning;
+			const listed = catalog?.get(defaults.id);
+			const reasoning =
+				typeof capabilities.reasoning === "boolean"
+					? capabilities.reasoning
+					: (listed?.reasoning ?? defaults.reasoning);
+			const vision =
+				typeof capabilities.vision === "boolean" ? capabilities.vision : listed?.input.includes("image") === true;
 			const contextWindow = toPositiveNumber(
 				wafer.context_length,
 				toPositiveNumber(entry.max_model_len, defaults.contextWindow),
@@ -2233,7 +2444,7 @@ export function waferServerlessModelManagerOptions(config?: ProviderConfig): Mod
 				name: toModelName(wafer.display_name, defaults.name),
 				baseUrl,
 				reasoning,
-				input: capabilities.vision === true ? (["text", "image"] as const) : ["text"],
+				input: vision ? (["text", "image"] as const) : ["text"],
 				cost: {
 					input: waferRate(pricing.input_cents_per_million),
 					output: waferRate(pricing.output_cents_per_million),
@@ -2329,9 +2540,14 @@ function openCodeBaseModelId(id: string): string | null {
 	return suffix ? id.slice(0, -suffix.length) : null;
 }
 
+export interface OpenCodeModelManagerConfig extends ProviderConfig {
+	/** The APIs an override scoped to them sends to `baseUrl`; undefined sends every API. */
+	baseUrlApis?: readonly Api[];
+}
+
 function openCodeModelManagerOptions(
 	providerId: "opencode-go" | "opencode-zen",
-	config?: ProviderConfig,
+	config?: OpenCodeModelManagerConfig,
 ): ModelManagerOptions<Api> {
 	const apiKey = config?.apiKey;
 	const defaultBasePath = withoutV1Suffix(getDefaultModelDiscoveryBaseUrl(providerId)!);
@@ -2367,6 +2583,9 @@ function openCodeModelManagerOptions(
 		providerId,
 		cacheProviderId: resolveModelCacheProviderId(providerId, { apiKey, baseUrl: discoveryBaseUrl }),
 		dynamicModelsAuthoritative: true,
+		// A seed a scoped override leaves at the vendor takes its bundled row, not one cached
+		// under an earlier scope.
+		vendorRootSeedIds: vendorSeedIds(providerId, discoveryBaseUrl, config?.baseUrlApis),
 		// Route pins and capability migrations are cache identity (#8957, #9960, #10543).
 		dropCachedModelIdsOnStaticMismatch: [
 			...apiRouteExactModelIds(providerId),
@@ -2441,14 +2660,22 @@ function openCodeModelManagerOptions(
 					fetch: config?.fetch,
 				});
 				if (!discovered) return null;
-				// Seeds follow a configured base URL; Go's Jev row keeps its System One endpoint.
+				// Seeds follow a configured base URL; Go's Jev row keeps its System One endpoint. A proxy
+				// in front of the gateway serves only the seeds it lists; a seed a scoped override leaves
+				// at the vendor, and Go's Jev, are served where they are authored.
+				const apis = config?.baseUrlApis;
 				const defaultSystemOne = openCodeSystemOneBaseUrl(defaultBasePath);
 				// Chat seeds only fill the bundle: the live listing decides which chat models are served.
-				const seeds = seedModels(providerId)
-					.filter(seed => seed.api === "typesafe")
-					.map(seed =>
-						seed.baseUrl === defaultSystemOne ? { ...seed, baseUrl: openCodeSystemOneBaseUrl(basePath) } : seed,
-					);
+				const seeds = seedsServedAt(
+					providerId,
+					{ baseUrl: discoveryBaseUrl, root: undefined, apis },
+					seedModels(providerId).filter(seed => seed.api === "typesafe"),
+					discovered,
+				).map(seed =>
+					seed.baseUrl === defaultSystemOne && (apis === undefined || apis.includes(seed.api))
+						? { ...seed, baseUrl: openCodeSystemOneBaseUrl(basePath) }
+						: seed,
+				);
 				const seedIds = new Set(seeds.map(seed => seed.id));
 				return [...discovered.filter(model => !seedIds.has(model.id)), ...seeds];
 			},
@@ -2456,11 +2683,11 @@ function openCodeModelManagerOptions(
 	};
 }
 
-export function opencodeZenModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<Api> {
+export function opencodeZenModelManagerOptions(config?: OpenCodeModelManagerConfig): ModelManagerOptions<Api> {
 	return openCodeModelManagerOptions("opencode-zen", config);
 }
 
-export function opencodeGoModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<Api> {
+export function opencodeGoModelManagerOptions(config?: OpenCodeModelManagerConfig): ModelManagerOptions<Api> {
 	return openCodeModelManagerOptions("opencode-go", config);
 }
 
@@ -2471,16 +2698,21 @@ export function ollamaModelManagerOptions(
 	const baseUrl = normalizeOllamaBaseUrl(config?.baseUrl);
 	const references = createBundledReferenceMap<"openai-responses">("ollama");
 	const resolveMetadata = createOllamaMetadataResolver(withoutV1Suffix(baseUrl), config?.fetch);
+	const redirected = config?.redirected === true;
 	return {
 		providerId: "ollama",
+		...(redirected && DESCRIBED_ENDPOINT_ROWS),
 		cacheProviderId: resolveModelCacheProviderId("ollama", { baseUrl }),
 		fetchDynamicModels: async () => {
+			// The rows another endpoint listed, by id, for the description each gets once /api/show answers.
+			const listed = new Map<string, OpenAICompatibleModelRecord>();
 			const openAiCompatible = await fetchOpenAICompatibleModels({
 				api: "openai-responses",
 				provider: "ollama",
 				baseUrl,
 				apiKey,
 				mapModel: (entry, defaults) => {
+					if (redirected) listed.set(defaults.id, entry);
 					const reference = references.get(defaults.id);
 					if (reference) return mapWithBundledReference(entry, defaults, reference);
 					return {
@@ -2496,20 +2728,24 @@ export function ollamaModelManagerOptions(
 				return Promise.all(
 					openAiCompatible.map(async (model): Promise<OllamaModelSpec> => {
 						const metadata = await resolveMetadata(model.id);
-						model.contextWindow = metadata.contextWindow;
+						// At another endpoint the row keeps its own window where /api/show is silent.
+						if (!redirected || metadata.own.contextWindow !== undefined) {
+							model.contextWindow = metadata.contextWindow;
+						}
 						if (metadata.reasoning !== undefined) {
 							model.reasoning = metadata.reasoning;
 							// The effort ladder is rule-owned and derived from the reasoning flag.
 							model.thinking = undefined;
 						}
 						if (metadata.input) model.input = metadata.input;
-						return metadata.capabilities?.includes("decision")
-							? ollamaJudgeSpec(model, withoutV1Suffix(baseUrl))
-							: model;
+						if (metadata.capabilities?.includes("decision")) {
+							return ollamaJudgeSpec(model, withoutV1Suffix(baseUrl));
+						}
+						return redirected ? withEndpointDescription(listed.get(model.id) ?? {}, model, metadata.own) : model;
 					}),
 				);
 			}
-			const nativeFallback = await fetchOllamaNativeModels(baseUrl, resolveMetadata, config?.fetch);
+			const nativeFallback = await fetchOllamaNativeModels(baseUrl, resolveMetadata, config?.fetch, redirected);
 			return nativeFallback && nativeFallback.length > 0 ? nativeFallback : openAiCompatible;
 		},
 	};
@@ -2569,7 +2805,8 @@ export const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
 /** Options for {@link fetchOpenRouterChatModels}; `apiKey` scopes the roster to the key's guardrails. */
 export type OpenRouterChatModelsOptions = Partial<
 	Pick<FetchOpenAICompatibleModelsOptions<"openrouter">, "baseUrl" | "apiKey" | "timeoutMs" | "fetch">
->;
+> &
+	Pick<ModelManagerConfig, "redirected">;
 
 /** Fetch OpenRouter's tool-capable chat roster; `null` on transport/protocol failures. */
 export function fetchOpenRouterChatModels(
@@ -2582,6 +2819,7 @@ export function fetchOpenRouterChatModels(
 		baseUrl: options.baseUrl ?? OPENROUTER_BASE_URL,
 		apiKey: options.apiKey,
 		timeoutMs: options.timeoutMs,
+		roster: options.redirected,
 		filterModel: entry => Array.isArray(entry.supported_parameters) && entry.supported_parameters.includes("tools"),
 		mapModel: (entry, defaults): ModelSpec<"openrouter"> => {
 			const baseModel = mapWithBundledReference(entry, defaults, references.get(defaults.id));
@@ -2589,14 +2827,18 @@ export function fetchOpenRouterChatModels(
 			const params = Array.isArray(entry.supported_parameters)
 				? entry.supported_parameters.filter((value): value is string => typeof value === "string")
 				: [];
-			const thinking = mapOpenRouterThinking(entry, baseModel);
+			// At another endpoint `withEndpointDescription` reads the ladder against the catalog's thinking,
+			// so the catalog's default and lock survive where the row states neither.
+			const thinking = options.redirected ? undefined : mapOpenRouterThinking(entry, baseModel);
 			const architecture = isRecord(entry.architecture) ? entry.architecture : undefined;
+			// The summary names the input before its arrow; an image output is no image input.
+			const summary = String(architecture?.modality ?? "");
 			const input: ("text" | "image")[] = Array.isArray(architecture?.input_modalities)
 				? toInputCapabilities(architecture.input_modalities)
-				: String(architecture?.modality ?? "").includes("image")
+				: (options.redirected ? summary.split("->", 1)[0] : summary).includes("image")
 					? ["text", "image"]
 					: ["text"];
-			return {
+			const row: ModelSpec<"openrouter"> = {
 				...baseModel,
 				reasoning: params.includes("reasoning"),
 				...(thinking !== undefined ? { thinking } : {}),
@@ -2615,6 +2857,11 @@ export function fetchOpenRouterChatModels(
 					samplingParameters: SAMPLING_PARAMETER_NAMES.filter(parameter => params.includes(parameter)),
 				},
 			};
+			if (!options.redirected) return row;
+			// A row without `input_modalities` can still state its input in the summary (`text+image->text`).
+			const statesInput =
+				Array.isArray(architecture?.input_modalities) || typeof architecture?.modality === "string";
+			return withEndpointDescription(entry, row, statesInput ? { input } : {});
 		},
 		fetch: options.fetch,
 	});
@@ -2627,6 +2874,7 @@ export function openrouterModelManagerOptions(config?: ProviderConfig): ModelMan
 	const apiKey = config?.apiKey;
 	const baseUrl = (config?.baseUrl ?? OPENROUTER_BASE_URL).replace(/\/+$/g, "");
 	const decisionsBaseUrl = openrouterDecisionsBaseUrl(baseUrl);
+	const redirected = config?.redirected === true;
 	// Non-chat listings: unpriced, unlimited rows on the chat root that never reason or call tools.
 	const fetchListing = async <TApi extends Api>(
 		label: string,
@@ -2651,29 +2899,33 @@ export function openrouterModelManagerOptions(config?: ProviderConfig): ModelMan
 					);
 				},
 			}),
-			mapModel: (entry, defaults): ModelSpec<TApi> => ({
-				...defaults,
-				baseUrl,
-				reasoning: false,
-				supportsTools: false,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				contextWindow: null,
-				maxTokens: null,
-				...describe(entry),
-			}),
+			mapModel: (entry, defaults): ModelSpec<TApi> => {
+				const row: ModelSpec<TApi> = {
+					...defaults,
+					baseUrl,
+					reasoning: false,
+					supportsTools: false,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: null,
+					maxTokens: null,
+					...describe(entry),
+				};
+				return redirected ? withTaskEndpointDescription(entry, row) : row;
+			},
 			fetch: config?.fetch,
 		});
 		return { label, endpoint: `${baseUrl}${path}/models${query ? `?${new URLSearchParams(query)}` : ""}`, models };
 	};
 	return {
 		providerId: "openrouter",
+		...(redirected && DESCRIBED_ENDPOINT_ROWS),
 		// Hides legacy `openai-completions` cache rows; key-scoped because guardrails filter the roster.
 		cacheProviderId: resolveModelCacheProviderId("openrouter", { apiKey, baseUrl }),
 		// A keyed `/models` lists only guardrail-allowed models; bundled rows must not widen it.
 		dynamicModelsAuthoritative: true,
 		fetchDynamicModels: async () => {
 			const [chatModels, ...listings] = await Promise.all([
-				fetchOpenRouterChatModels({ baseUrl, apiKey, fetch: config?.fetch }),
+				fetchOpenRouterChatModels({ baseUrl, apiKey, redirected, fetch: config?.fetch }),
 				fetchListing("image", "openrouter-images", "/images", () => ({ kind: "image", input: ["text", "image"] }), {
 					modality: "image",
 				}),
@@ -2797,6 +3049,10 @@ export function zenmuxModelManagerOptions(config?: ProviderConfig): ModelManager
 		config,
 		withoutBundledReferences: true,
 		skipPublishedEffortLadders: true,
+		ownFields: entry => {
+			const reasoning = toBoolean(isRecord(entry.capabilities) ? entry.capabilities.reasoning : undefined);
+			return reasoning === undefined ? {} : { reasoning };
+		},
 		mapModel: (entry, defaults) => {
 			const pricings = isRecord(entry.pricings) ? entry.pricings : {};
 			const capabilities = isRecord(entry.capabilities) ? entry.capabilities : undefined;
@@ -2916,6 +3172,12 @@ export function vercelAiGatewayModelManagerOptions(config?: ProviderConfig): Mod
 	const gatewayUrl = (config?.baseUrl?.trim() || "https://ai-gateway.vercel.sh").replace(/\/+$/, "");
 	const catalogBaseUrl = gatewayUrl === "" || gatewayUrl.endsWith("/v1") ? gatewayUrl : `${gatewayUrl}/v1`;
 	const baseUrl = withoutV1Suffix(gatewayUrl);
+	const listedMaxTokens = (entry: OpenAICompatibleModelRecord, fallback: number | null): number | null => {
+		const reported = typeof entry.max_tokens === "number" ? entry.max_tokens : fallback;
+		return entry.id === "meta/muse-spark-1.2-contributor" && typeof reported === "number"
+			? Math.min(reported, 131_072)
+			: reported;
+	};
 	return createOpenAICompatibleModelManagerOptions({
 		api: "anthropic-messages",
 		providerId: "vercel-ai-gateway",
@@ -2925,13 +3187,23 @@ export function vercelAiGatewayModelManagerOptions(config?: ProviderConfig): Mod
 		withoutBundledReferences: true,
 		skipPublishedEffortLadders: true,
 		discovery: { retryWithoutApiKeyOnUnauthorized: true },
+		// The filter keeps only rows with a tag list, and a tag list names every capability.
+		ownFields: entry => {
+			const tags = Array.isArray(entry.tags) ? (entry.tags as string[]) : [];
+			const contextWindow = toPositiveNumber(entry.context_window, null);
+			const maxTokens = listedMaxTokens(entry, null);
+			return {
+				reasoning: tags.includes("reasoning"),
+				input: tags.includes("vision") ? ["text", "image"] : ["text"],
+				...(contextWindow !== null && { contextWindow }),
+				...(maxTokens !== null && maxTokens > 0 && { maxTokens }),
+			};
+		},
 		filterModel: entry => Array.isArray(entry.tags) && entry.tags.includes("tool-use"),
 		mapModel: (entry, defaults) => {
 			const pricing = isRecord(entry.pricing) ? entry.pricing : {};
 			const rate = (key: string): number => (toNumber(pricing[key]) ?? 0) * 1_000_000;
 			const tags = Array.isArray(entry.tags) ? (entry.tags as string[]) : [];
-			const reportedMaxTokens = typeof entry.max_tokens === "number" ? entry.max_tokens : defaults.maxTokens;
-			const modelId = typeof entry.id === "string" ? entry.id : defaults.id;
 			return {
 				...defaults,
 				baseUrl,
@@ -2944,10 +3216,7 @@ export function vercelAiGatewayModelManagerOptions(config?: ProviderConfig): Mod
 					cacheWrite: rate("input_cache_write"),
 				},
 				contextWindow: typeof entry.context_window === "number" ? entry.context_window : defaults.contextWindow,
-				maxTokens:
-					modelId === "meta/muse-spark-1.2-contributor" && typeof reportedMaxTokens === "number"
-						? Math.min(reportedMaxTokens, 131_072)
-						: reportedMaxTokens,
+				maxTokens: listedMaxTokens(entry, defaults.maxTokens),
 			};
 		},
 	});
@@ -3013,7 +3282,7 @@ export function kimiCodeModelManagerOptions(
 					: undefined;
 			return {
 				...defaults,
-				name: typeof entry.display_name === "string" ? entry.display_name : defaults.name,
+				name: listingName(entry.display_name) ?? defaults.name,
 				reasoning,
 				// K2.5's misreported vision support is rule-owned (`input-modalities`).
 				input: entry.supports_image_in === true ? ["text", "image"] : ["text"],
@@ -3146,7 +3415,7 @@ export function lmStudioModelManagerOptions(config?: ProviderConfig): ModelManag
 		providerId: "lm-studio",
 		fetchDynamicModels: async () => {
 			const nativeMetadataPromise = fetchLmStudioNativeModelMetadata(baseUrl, config?.fetch, {
-				headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : undefined,
+				headers: listRequestCredentials("bearer", apiKey).headers,
 			});
 			const models = await fetchOpenAICompatibleModels({
 				api: "openai-completions",
@@ -3410,9 +3679,18 @@ export function inceptionModelManagerOptions(config?: ModelManagerConfig): Model
 }
 
 export function coreWeaveModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
-	return createSimpleOpenAICompletionsOptions("coreweave", "https://api.inference.wandb.ai/v1", {
-		...config,
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "coreweave",
+		defaultBaseUrl: "https://api.inference.wandb.ai/v1",
+		cacheProviderId: resolveModelCacheProviderId("coreweave", { baseUrl: config?.baseUrl }),
+		config,
 		headers: () => coreWeaveProjectHeaders(Bun.env),
+		requireApiKey: true,
+		mapModel: mapWithBundledReference,
+		// Must live on the manager options, not only the KDL descriptor:
+		// `createModelManager()` prunes the bundled slice from this flag.
+		dynamicModelsAuthoritative: true,
 	});
 }
 
@@ -3915,6 +4193,8 @@ export type XiaomiTokenPlanRegion = "sgp" | "ams" | "cn";
 export interface XiaomiModelManagerConfig extends ProviderConfig {
 	providerId?: Provider;
 	tokenPlanRegion?: XiaomiTokenPlanRegion;
+	/** See `ModelManagerConfig.redirected`. */
+	redirected?: boolean;
 }
 
 const XIAOMI_TOKEN_PLAN_BASE_URLS: Record<XiaomiTokenPlanRegion, string> = {
@@ -3964,12 +4244,14 @@ export function xiaomiModelManagerOptions(
 			filterModel: (_entry, model) => !isExcludedModel(providerId, model.id),
 			mapModel: (entry, defaults) => {
 				const model = mapWithBundledReference(entry, defaults, references.get(defaults.id));
-				return { ...model, name: toModelName(entry.display_name, model.name) };
+				const row = { ...model, name: toModelName(entry.display_name, model.name) };
+				return redirected ? withEndpointDescription(entry, row) : row;
 			},
 			fetch: config?.fetch,
 		});
 	return {
 		providerId,
+		...(redirected && DESCRIBED_ENDPOINT_ROWS),
 		...(apiKey && {
 			fetchDynamicModels: async () => {
 				for (const url of baseUrls) {
@@ -4163,7 +4445,7 @@ function applyLiteLLMEffortLevels<TApi extends Api>(
 			acceptsNone: levels.acceptsNone,
 			...(levels.acceptsNone && { requiresEffort: false }),
 		};
-		return withAdvertisedEfforts(model, advertised, isAnthropic) as ModelSpec<TApi>;
+		return withAdvertisedEfforts(model, advertised) as ModelSpec<TApi>;
 	}
 	// No OMP tier was declared (or the group's deployments share none): keep no dial rather than regrowing
 	// one from the reference, identity, or KDL. A declaration still means the deployment takes
@@ -4477,7 +4759,9 @@ function mapLiteLLMRichEntry<TApi extends Api>(
 						? inheritReferenceInput(reference, options.provider)
 						: ["text"],
 			reasoning: typeof supportsReasoning === "boolean" ? supportsReasoning : reference?.reasoning,
-			thinking: reference?.thinking,
+			// The effort ladder, without another host's routed effort ids: rich rows
+			// replace the listed ones after the listing roster checked their wire ids.
+			thinking: lentReferenceThinking(reference, options.provider),
 			cost:
 				reportedCost.input === undefined && reportedCost.output === undefined
 					? (costReference(id, reference)?.cost ?? UNKNOWN_PROXY_COST)
@@ -4653,11 +4937,10 @@ async function fetchLiteLLMRichEndpoint<TApi extends Api>(
 	signal?: AbortSignal,
 ): Promise<LiteLLMRichEndpointResult<TApi>> {
 	const fetchImpl = discoveryFetch(options.fetch);
-	const requestHeaders: Record<string, string> = {
-		Accept: "application/json",
-		...options.headers,
-		...(options.apiKey && { Authorization: `Bearer ${options.apiKey}` }),
-	};
+	const requestHeaders = withCredentialHeaders(
+		{ Accept: "application/json", ...options.headers },
+		listRequestCredentials("bearer", options.apiKey).headers,
+	);
 	const fetchPage = async (
 		page?: number,
 	): Promise<{ payload: unknown; status: number } | { failure: LiteLLMRichEndpointFailure } | null> => {
@@ -4935,6 +5218,10 @@ export function vllmModelManagerOptions(config?: ProviderConfig): ModelManagerOp
 		skipPublishedEffortLadders: true,
 		cacheProviderId: resolveModelCacheProviderId("vllm", { baseUrl }),
 		discovery: { timeoutMs: 10_000 },
+		ownFields: entry => {
+			const maxModelLen = toPositiveNumber(entry.max_model_len, null);
+			return maxModelLen === null ? {} : { contextWindow: maxModelLen };
+		},
 		mapModel: (entry, defaults, reference) => {
 			const model = mapWithBundledReference(entry, defaults, reference);
 			const identity = classifyModel("vllm", model.id, { lenient: true });
@@ -4954,8 +5241,10 @@ export function nanoGptModelManagerOptions(config?: ProviderConfig): ModelManage
 	const resolveReference = createReferenceResolver(() =>
 		createBundledReferenceMap<"openai-completions">("nanogpt" as GeneratedProvider),
 	);
+	const redirected = config?.redirected === true;
 	return {
 		providerId: "nanogpt",
+		...(redirected && DESCRIBED_ENDPOINT_ROWS),
 		...(apiKey && {
 			fetchDynamicModels: async () => {
 				// Base ids with a `:thinking` variant are reasoning-capable.
@@ -4968,23 +5257,24 @@ export function nanoGptModelManagerOptions(config?: ProviderConfig): ModelManage
 					// Only the detailed roster carries per-model pricing, names, and limits (output cap: `max_output_tokens`).
 					query: { detailed: "true" },
 					mapModel: (entry, defaults) => {
-						const maxOutputTokens = entry.max_output_tokens ?? entry.max_completion_tokens;
-						const mapped = mapWithBundledReference(
-							{ ...entry, max_completion_tokens: maxOutputTokens },
-							defaults,
-							resolveReference(defaults.id),
-						);
+						// The detailed roster names its output cap `max_output_tokens`.
+						const listed = {
+							...entry,
+							max_completion_tokens: entry.max_output_tokens ?? entry.max_completion_tokens,
+						};
+						const mapped = mapWithBundledReference(listed, defaults, resolveReference(defaults.id));
 						// `vision` adds images to a model omp does not bundle; a bundled row keeps its own modalities.
 						const addsImages =
 							isRecord(entry.capabilities) &&
 							entry.capabilities.vision === true &&
 							!mapped.input.includes("image") &&
 							!getBundledModel("nanogpt", defaults.id);
-						return {
+						const row: typeof mapped = {
 							...mapped,
 							input: addsImages ? [...mapped.input, "image"] : mapped.input,
 							cost: { ...mapped.cost, ...perMillionPricingCost(entry.pricing, mapped.cost) },
 						};
+						return redirected ? withEndpointDescription(listed, row) : row;
 					},
 					filterModel: (_entry, model) => {
 						const match = NANO_GPT_THINKING_SUFFIX_RE.exec(model.id);
@@ -5211,14 +5501,17 @@ function createCopilotLongContextVariant(
 	return variant;
 }
 
-/** One selectable Copilot `/models` row, capped to its default price tier; its long-context sibling goes to `variants`. */
+/**
+ * One selectable Copilot `/models` row, capped to its default price tier; its long-context sibling
+ * goes to `variants` under the id the endpoint listed.
+ */
 function mapCopilotModel(
 	entry: OpenAICompatibleModelRecord,
 	defaults: ModelSpec<Api>,
 	reference: ModelSpec<Api> | undefined,
 	providerReference: ModelSpec<Api> | undefined,
 	requestBaseUrl: string,
-	variants: ModelSpec<Api>[],
+	variants: Map<string, ModelSpec<Api>>,
 ): ModelSpec<Api> {
 	const limits = nestedRecord(entry, "capabilities", "limits");
 	const supports = nestedRecord(entry, "capabilities", "supports");
@@ -5359,7 +5652,7 @@ function mapCopilotModel(
 	}
 	if (variant) {
 		if (defaultCost && promo) variant.cost = applyCopilotPromo(variant.cost, promo);
-		variants.push(variant);
+		variants.set(String(entry.id), variant);
 		base.contextPromotionTarget = `github-copilot/${variant.id}`;
 	}
 	return base;
@@ -5396,7 +5689,7 @@ export function githubCopilotModelManagerOptions(config?: ProviderConfig): Model
 							discoverGitHubCopilotApiEndpoint(apiKey, fetchImpl, signal),
 						)) ?? baseUrl)
 					: baseUrl;
-				const longContextVariants: ModelSpec<Api>[] = [];
+				const longContextVariants = new Map<string, ModelSpec<Api>>();
 				const models = await fetchOpenAICompatibleModels<Api>({
 					api: "openai-completions",
 					provider: "github-copilot",
@@ -5425,13 +5718,12 @@ export function githubCopilotModelManagerOptions(config?: ProviderConfig): Model
 				if (models === null) return null;
 				// A real upstream id always wins over a synthesized variant with the same id.
 				const takenIds = new Set(models.map(model => model.id));
-				for (const variant of longContextVariants) {
-					if (!takenIds.has(variant.id)) {
-						takenIds.add(variant.id);
-						models.push(variant);
-					}
-				}
-				return models.sort((left, right) => left.id.localeCompare(right.id));
+				const siblings = models.flatMap(model => {
+					const listedId = isListedUnderOwnPrefix(model) ? (model.requestModelId ?? model.id) : model.id;
+					const variant = longContextVariants.get(listedId);
+					return variant && !takenIds.has(variant.id) ? [{ ...variant, requestModelId: listedId }] : [];
+				});
+				return [...models, ...siblings].sort((left, right) => left.id.localeCompare(right.id));
 			},
 		}),
 	};
@@ -5447,6 +5739,7 @@ export function anthropicModelManagerOptions(config?: ProviderConfig): ModelMana
 	const discoveryBaseUrl = toAnthropicDiscoveryBaseUrl(requestBaseUrl);
 	return {
 		providerId: "anthropic",
+		...(config?.redirected && DESCRIBED_ENDPOINT_ROWS),
 		modelsDev: {
 			fetch: () => fetchRevalidatedWellKnownModelsWithTimeout(catalogFetchOf(config)),
 			map: payload => mapAnthropicModelsDev(payload, baseUrl),
@@ -5463,13 +5756,19 @@ export function anthropicModelManagerOptions(config?: ProviderConfig): ModelMana
 					provider: "anthropic",
 					baseUrl: discoveryBaseUrl,
 					headers: buildAnthropicDiscoveryHeaders(apiKey, discoveryBaseUrl),
+					// A redirected endpoint's list is its whole roster, so read every page of it; the vendor's
+					// first page adds to the catalog, as before.
+					...(config?.redirected && { nextPageQuery: anthropicNextPageQuery }),
 					mapModel: (entry, defaults) => {
 						// A model released after this build has no reference row, or a partial one, until models.dev completes it.
 						const known = references.get(defaults.id) ?? defaults;
-						return {
+						const row: ModelSpec<"anthropic-messages"> = {
 							...known,
 							id: defaults.id,
-							name: typeof entry.display_name === "string" ? entry.display_name : defaults.name,
+							// A listing under the provider's prefix that states no name takes the known model's.
+							name:
+								listingName(entry.display_name) ??
+								(entry.id !== defaults.id && known !== defaults ? known.name : defaults.name),
 							api: "anthropic-messages",
 							provider: "anthropic",
 							baseUrl,
@@ -5481,6 +5780,7 @@ export function anthropicModelManagerOptions(config?: ProviderConfig): ModelMana
 							contextWindow: known.contextWindow ?? toPositiveNumber(entry.max_input_tokens, null),
 							maxTokens: known.maxTokens ?? toPositiveNumber(entry.max_tokens, null),
 						};
+						return config?.redirected ? withEndpointDescription(entry, row) : row;
 					},
 					fetch: withAnthropicVendorTls(discoveryFetch(config?.fetch), "anthropic", requestBaseUrl),
 				});
@@ -6046,17 +6346,28 @@ export function modelsDevCatalogFallback(
 
 const COMMAND_CODE_PROVIDER_BASE_PATH = "https://api.commandcode.ai/provider";
 
+export interface CommandCodeModelManagerConfig extends ProviderConfig {
+	/** The APIs an override scoped to them sends to `baseUrl`; undefined sends every API. */
+	baseUrlApis?: readonly Api[];
+}
+
 /** Command Code: mixed-protocol discovery; `api-routes` pin each row's transport, `commandcode.kdl` its policy. */
-export function commandCodeModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<Api> {
-	const basePath = withoutV1Suffix((config?.baseUrl ?? COMMAND_CODE_PROVIDER_BASE_PATH).trim().replace(/\/+$/, ""));
+export function commandCodeModelManagerOptions(config?: CommandCodeModelManagerConfig): ModelManagerOptions<Api> {
+	const baseUrl = config?.baseUrl;
+	const basePath = withoutV1Suffix((baseUrl ?? COMMAND_CODE_PROVIDER_BASE_PATH).trim().replace(/\/+$/, ""));
 	const discoveryBaseUrl = `${basePath}/v1`;
 	return {
 		providerId: "commandcode",
+		// Keyed by the configured base URL, as the registry's startup read is: the
+		// discovery URL appends `/v1`, which the configured one may lack.
 		cacheProviderId: resolveModelCacheProviderId("commandcode", {
 			apiKey: config?.apiKey,
-			baseUrl: discoveryBaseUrl,
+			baseUrl,
 		}),
 		dynamicModelsAuthoritative: true,
+		// A seed a scoped override leaves at the vendor takes its bundled row, not one cached
+		// under an earlier scope.
+		vendorRootSeedIds: vendorSeedIds("commandcode", baseUrl, config?.baseUrlApis),
 		fetchDynamicModels: async () => {
 			const discovered = await fetchOpenAICompatibleModels<Api>({
 				api: "openai-completions",
@@ -6083,8 +6394,15 @@ export function commandCodeModelManagerOptions(config?: ProviderConfig): ModelMa
 				fetch: config?.fetch,
 			});
 			if (!discovered) return null;
-			// The authoritative snapshot would prune the KDL seed rows, so re-append them.
-			const seeds = seedModels("commandcode").map(seed => ({ ...seed, baseUrl: basePath }));
+			// The authoritative snapshot would prune the KDL seed rows, so they are re-appended. A proxy in
+			// front of Command Code serves only the seeds it lists; a seed a scoped override leaves at the
+			// vendor is served there as authored.
+			const seeds = seedsServedAt(
+				"commandcode",
+				{ baseUrl, root: basePath, apis: config?.baseUrlApis },
+				seedModels("commandcode"),
+				discovered,
+			);
 			const seedIds = new Set(seeds.map(seed => seed.id));
 			return [...discovered.filter(model => !seedIds.has(model.id)), ...seeds];
 		},
@@ -6671,7 +6989,6 @@ export function sarvamModelManagerOptions(config?: SimpleProviderConfig): ModelM
 			return withAdvertisedEfforts(
 				mapped,
 				extractSarvamAdvertisedReasoning(entry.reasoning),
-				false,
 			) as ModelSpec<"openai-completions">;
 		},
 	});

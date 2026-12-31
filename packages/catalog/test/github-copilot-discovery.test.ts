@@ -59,6 +59,32 @@ it("bounds default and long context independently using each billed tier's promp
 	}
 });
 
+it("offers a model listed under Copilot's own prefix as its catalog row, once however it is listed", async () => {
+	const bare = { id: "gpt-5", capabilities: { type: "chat", supports: {} } };
+	const prefixed = { ...bare, id: "github-copilot/gpt-5" };
+	const listed = async (...data: object[]) => (await host(...data).fetchDynamicModels?.()) ?? [];
+	const [catalogRow] = await listed(bare);
+	expect(catalogRow).toMatchObject({ id: "gpt-5", contextWindow: 128_000, maxTokens: 128_000 });
+	expect(catalogRow?.thinking?.efforts).toHaveLength(4);
+	expect(await listed(prefixed)).toEqual([{ ...catalogRow, requestModelId: prefixed.id } as never]);
+	expect(await listed(bare, prefixed)).toEqual([catalogRow as never]);
+	expect(await listed(prefixed, bare)).toEqual([catalogRow as never]);
+});
+
+it("sends a long-context sibling under the id its base is listed under", async () => {
+	const tiers = promptTier(272_000, 922_000);
+	const tiered = (id: string) => row(id, 1_050_000, 128_000, 922_000, tiers);
+	const wires = async (...data: object[]) =>
+		(await host(...data).fetchDynamicModels?.())?.map(spec => [spec.id, spec.requestModelId ?? spec.id]);
+	expect(await wires(tiered("github-copilot/gpt-9-tiers"))).toEqual([
+		["gpt-9-tiers", "github-copilot/gpt-9-tiers"],
+		["gpt-9-tiers-1m", "github-copilot/gpt-9-tiers"],
+	]);
+	expect(await wires(row("gpt-9-tiers", 400_000, 128_000), tiered("github-copilot/gpt-9-tiers"))).toEqual([
+		["gpt-9-tiers", "gpt-9-tiers"],
+	]);
+});
+
 it("keeps live default-tier limits over bundled limits on cached reads", async () => {
 	await withTempDir(async dir => {
 		const options = {
