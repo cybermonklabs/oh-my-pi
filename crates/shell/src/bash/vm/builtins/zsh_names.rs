@@ -778,7 +778,7 @@ pub fn hash(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 		} else if let Some(p) = if arg.contains(&b'/') {
 			findcmd(ctx, arg, false)?
 		} else {
-			hashcmd(ctx, arg)?
+			findcmd(ctx, arg, false)?.or(hashcmd(ctx, arg)?)
 		} {
 			ctx.store_record(
 				KeyBuf::CmdHash(arg.clone()),
