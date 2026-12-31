@@ -170,7 +170,7 @@ async function reportLateFailure(senderId: string, message: string, receipt: Irc
 	let error: string | undefined;
 	try {
 		// A notice: it neither answers an earlier message to the recipient nor counts as the recipient's own reply.
-		const relay = await IrcBus.global().sendNotice({
+		const relay = await IrcBus.global().send({
 			from: receipt.to,
 			to: senderId,
 			body,
