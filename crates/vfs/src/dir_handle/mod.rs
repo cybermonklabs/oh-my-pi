@@ -684,7 +684,8 @@ fn host_fifo_open(
 		}
 	};
 	Ok(if reads_only(options) {
-		FifoOpen::start_pinned_reading(pin, fifo_name, creates(options), open, |end| {
+		let flags = options.get_custom_flags();
+		FifoOpen::start_pinned_reading(pin, fifo_name, creates(options), flags, open, |end| {
 			Ok(File::from(end))
 		})
 	} else {
