@@ -3,11 +3,14 @@ import * as path from "node:path";
 import { ConcatSink, isEnoent, logger, toError } from "@oh-my-pi/pi-utils";
 import { mapWithConcurrencyLimitAllSettled } from "../task/parallel";
 import {
+	type JournalPin,
 	type JournalRevision,
 	type JournalTag,
+	type JournalTitle,
 	type JournalWriteBase,
 	NO_JOURNAL_TAG,
 	sameRevision,
+	storedDigest,
 } from "./journal-revision";
 import { encodeLines, type FullBody, FullBodies } from "./session-body";
 import {
@@ -487,27 +490,32 @@ function isKnownRefusal(err: unknown): boolean {
 	return code === "ENOENT" || code === "EEXIST";
 }
 
-/**
- * An owner's pin of a path ({@link SessionStorage.pinRevision}): the revision the owner's next backend write of the
- * path is compared against. After a write of the owner whose outcome is unknown, its tag is {@link NO_JOURNAL_TAG},
- * so no write is sent with it, and `unknown` holds the revision it had: the row that write left untouched, if it
- * landed nothing. The owner's next write reads the row first ({@link IndexedSessionStorage}'s `#settleUnknown`).
- */
-type Pin = {
-	readonly size: number;
-	readonly tag: JournalTag;
-	readonly unknown?: { readonly size: number; readonly tag: JournalTag };
-};
-
 /** The pin a write of `pin`'s owner whose outcome is unknown leaves in place of `pin`: it matches nothing until read. */
 function unknownOutcome(pin: Pin): Pin {
-	const unknown = pin.unknown ?? { size: pin.size, tag: pin.tag };
+	const unknown = pin.unknown ?? {
+		size: pin.size,
+		tag: pin.tag,
+		...(pin.stored ? { stored: pin.stored } : {}),
+		...(pin.title ? { title: pin.title } : {}),
+	};
 	return { size: pin.size, tag: NO_JOURNAL_TAG, unknown };
 }
 
-/** The caller's base of a write from its options: only a tag makes one. */
+/** `stored` fed `lines` after the bytes it holds, in a copy: the bytes an append of them leaves. None stays none. */
+function storedAfter(stored: Bun.CryptoHasher | undefined, lines: readonly string[]): Bun.CryptoHasher | undefined {
+	if (!stored) return undefined;
+	const next = stored.copy();
+	for (const line of lines) next.update(line);
+	return next;
+}
+
+/**
+ * The caller's base of a write from its options: a tag makes one, and so does a create-only size (`null`), which
+ * stays create-only whatever pin the write's owner holds.
+ */
 function callerBase(options: SessionStorageWriteOptions | undefined): JournalWriteBase | undefined {
-	if (!options || options.expectedTag === undefined) return undefined;
+	if (!options) return undefined;
+	if (options.expectedTag === undefined) return options.expectedSize === null ? { expectedSize: null } : undefined;
 	return { expectedSize: options.expectedSize, expectedTag: options.expectedTag };
 }
 
@@ -1049,6 +1057,15 @@ function keysOfSessions(files: readonly string[]): (key: string) => boolean {
 	};
 }
 
+/**
+ * An owner's pin of a path ({@link SessionStorage.pinRevision}): the revision the owner's next backend write of the
+ * path is compared against, and, in `stored`, the bytes the owner's own last write (or the read it adopted) left
+ * there, when known. After a write of the owner whose outcome is unknown, its tag is {@link NO_JOURNAL_TAG}, so no
+ * write is sent with it, and `unknown` holds the revision it had: the row that write left untouched, if it landed
+ * nothing. The owner's next write reads the row first ({@link IndexedSessionStorage}'s `#settleUnknown`).
+ */
+type Pin = JournalPin;
+
 export class IndexedSessionStorage implements SessionStorage {
 	/**
 	 * Sync writes only update {@link #index} and queue the remote publish, so a
@@ -1058,13 +1075,17 @@ export class IndexedSessionStorage implements SessionStorage {
 	/** Set when the backend compares tags ({@link SessionStorageBackend.comparesTags}), with the calls below. */
 	readonly comparesTags?: boolean;
 	readStoredRevision?: (path: string) => Promise<JournalRevision>;
-	pinRevision?: (path: string, revision: { size: number; tag: JournalTag }, owner: object) => void;
+	pinRevision?: (path: string, revision: Pin, owner: object) => void;
 	unpinRevision?: (path: string, owner: object) => void;
 	holdsPin?: (path: string, owner: object) => boolean;
+	pinnedRevision?: (path: string, owner: object) => Pin | undefined;
+	pinMatches?: (path: string, owner: object, revision: JournalRevision) => boolean | undefined;
+	pinSameBytes?: (path: string, owner: object, revision: JournalRevision, storedSha256: string) => boolean | undefined;
 	dropRecoveredRefusal?: (refusal: SessionWriteConflictError) => void;
 	/**
 	 * Each path's pins ({@link SessionStorage.pinRevision}), by the owner that set each: the base the owner's next
-	 * backend write of the path sends. A write sends its own owner's pin and no other.
+	 * backend write of the path sends, the revision of the read the owner adopted or of its last write that landed. A
+	 * write sends its own owner's pin and no other.
 	 */
 	readonly #pins = new Map<string, Map<object, Pin>>();
 	/**
@@ -1197,7 +1218,14 @@ export class IndexedSessionStorage implements SessionStorage {
 			this.pinRevision = (path, revision, owner) => {
 				let pins = this.#pins.get(path);
 				if (!pins) this.#pins.set(path, (pins = new Map()));
-				pins.set(owner, { size: revision.size, tag: revision.tag });
+				// A pin `pinnedRevision` gave (a snapshot's) comes back with the revision it had and the bytes it holds.
+				pins.set(owner, {
+					size: revision.size,
+					tag: revision.tag,
+					...(revision.stored ? { stored: revision.stored } : {}),
+					...(revision.title ? { title: revision.title } : {}),
+					...(revision.unknown ? { unknown: revision.unknown } : {}),
+				});
 			};
 			this.unpinRevision = (path, owner) => {
 				const pins = this.#pins.get(path);
@@ -1205,6 +1233,29 @@ export class IndexedSessionStorage implements SessionStorage {
 				if (pins.size === 0) this.#pins.delete(path);
 			};
 			this.holdsPin = (path, owner) => this.#pins.get(path)?.has(owner) ?? false;
+			this.pinnedRevision = (path, owner) => this.#pins.get(path)?.get(owner);
+			this.pinMatches = (path, owner, revision) => {
+				const pin = this.#pins.get(path)?.get(owner);
+				if (!pin) return undefined;
+				const named = pin.unknown ?? pin;
+				if (named.tag === NO_JOURNAL_TAG) return undefined;
+				return sameRevision(named, revision);
+			};
+			this.pinSameBytes = (path, owner, revision, storedSha256) => {
+				const pins = this.#pins.get(path);
+				const pin = pins?.get(owner);
+				if (!pins || !pin || revision === "absent") return undefined;
+				const known = pin.unknown ?? pin;
+				if (known.stored === undefined) return undefined;
+				if (known.size !== revision.size || storedDigest(known.stored) !== storedSha256) return false;
+				pins.set(owner, {
+					size: revision.size,
+					tag: revision.tag,
+					stored: known.stored,
+					...(known.title ? { title: known.title } : {}),
+				});
+				return true;
+			};
 			// The refusal leaves what drain reports; any other failure, and a refusal nobody recovered, stays there.
 			this.dropRecoveredRefusal = refusal => {
 				if (!refusal.pinned) return;
@@ -1768,13 +1819,10 @@ export class IndexedSessionStorage implements SessionStorage {
 			path,
 			// The publish's answer decides the pin alone; the queue hears `void`, as before.
 			() =>
-				this.#withBase(
-					path,
-					writeBase,
-					pinOwner,
-					base => body.publish(mtimeMs, expectedSize, undefined, base),
-					published => published,
-				).then(() => undefined),
+				this.#withBase(path, writeBase, pinOwner, base => body.publish(mtimeMs, expectedSize, undefined, base), {
+					wrote: published => published,
+					stored: () => body.stored(),
+				}).then(() => undefined),
 			{ trackDrain: true },
 		);
 		this.#trackFrame(path, mtimeMs, write);
@@ -1797,8 +1845,13 @@ export class IndexedSessionStorage implements SessionStorage {
 			const pending = this.#enqueuePath(
 				path,
 				() =>
-					this.#withBase(path, undefined, options?.pinOwner, base =>
-						this.#backend.updateSessionTitle(path, title, mtimeMs, base),
+					this.#withBase(
+						path,
+						undefined,
+						options?.pinOwner,
+						base => this.#backend.updateSessionTitle(path, title, mtimeMs, base),
+						// The title columns are beside the bytes, which stay as the pin had them.
+						{ stored: (_, pin) => pin?.stored },
 					),
 				{ trackDrain: false },
 			);
@@ -2452,7 +2505,7 @@ export class IndexedSessionStorage implements SessionStorage {
 							callerBase(options),
 							options?.pinOwner,
 							base => ready.publish(mtimeMs, options?.expectedSize, mayPublish, base),
-							published => published,
+							{ wrote: published => published, stored: () => ready.stored() },
 						);
 						if (refused) return false;
 					},
@@ -2514,7 +2567,7 @@ export class IndexedSessionStorage implements SessionStorage {
 							undefined,
 							pinOwner,
 							base => this.#backend.move(src, dst, entry.mtimeMs, false, base),
-							() => false,
+							{ wrote: () => false },
 						),
 					{ trackDrain: false },
 				);
@@ -2530,8 +2583,13 @@ export class IndexedSessionStorage implements SessionStorage {
 				await this.#enqueuePaths(
 					[src, dst],
 					() =>
-						this.#withBase(src, undefined, pinOwner, base =>
-							this.#backend.move(src, dst, entry.mtimeMs, noReplace, base),
+						this.#withBase(
+							src,
+							undefined,
+							pinOwner,
+							base => this.#backend.move(src, dst, entry.mtimeMs, noReplace, base),
+							// The row moves with its bytes.
+							{ stored: (at, pin) => (at === dst ? pin?.stored : undefined) },
 						),
 					{ trackDrain: false },
 				);
@@ -2800,14 +2858,25 @@ export class IndexedSessionStorage implements SessionStorage {
 	async #appendLines(path: string, lines: readonly QueuedLine[]): Promise<void> {
 		if (this.#backend.appendBatch && lines.length > 1 && appendsChain(lines)) {
 			try {
-				await this.#withBase(path, undefined, lines[0].pinOwner, base =>
-					this.#backend.appendBatch!(
-						path,
-						lines.map(queued => queued.line),
-						lines[lines.length - 1].frame.mtimeMs,
-						lines[0].frame.previous?.size ?? 0,
-						base,
-					),
+				await this.#withBase(
+					path,
+					undefined,
+					lines[0].pinOwner,
+					base =>
+						this.#backend.appendBatch!(
+							path,
+							lines.map(queued => queued.line),
+							lines[lines.length - 1].frame.mtimeMs,
+							lines[0].frame.previous?.size ?? 0,
+							base,
+						),
+					{
+						stored: (_, pin) =>
+							storedAfter(
+								pin?.stored,
+								lines.map(queued => queued.line),
+							),
+					},
 				);
 				for (const queued of lines) queued.settled.resolve();
 				return;
@@ -2818,8 +2887,13 @@ export class IndexedSessionStorage implements SessionStorage {
 		for (const queued of lines) {
 			const error = queued.getError?.();
 			if (error) throw error;
-			await this.#withBase(path, undefined, queued.pinOwner, base =>
-				this.#backend.append(path, queued.line, queued.frame.mtimeMs, queued.frame.previous?.size ?? 0, base),
+			await this.#withBase(
+				path,
+				undefined,
+				queued.pinOwner,
+				base =>
+					this.#backend.append(path, queued.line, queued.frame.mtimeMs, queued.frame.previous?.size ?? 0, base),
+				{ stored: (_, pin) => storedAfter(pin?.stored, [queued.line]) },
 			);
 			queued.line = "";
 			queued.settled.resolve();
@@ -2831,43 +2905,75 @@ export class IndexedSessionStorage implements SessionStorage {
 		return owner === undefined ? undefined : this.#pins.get(path)?.get(owner);
 	}
 
-	/** Set `owner`'s pin of `path` to `next`, or drop it, when it is still `pin` (a later pin of the owner stays). */
-	#settlePin(path: string, owner: object, pin: Pin, next: Pin | undefined): void {
+	/**
+	 * Set `owner`'s pin of `path` to `next`, or drop it, when it is still `pin` (`undefined`: none); a pin the owner
+	 * set since (a later read it adopted) stays.
+	 */
+	#settlePin(path: string, owner: object, pin: Pin | undefined, next: Pin | undefined): void {
 		const pins = this.#pins.get(path);
 		if (pins?.get(owner) !== pin) return;
 		if (next) {
-			pins.set(owner, next);
+			if (pins) pins.set(owner, next);
+			else this.#pins.set(path, new Map([[owner, next]]));
 			return;
 		}
+		if (!pins) return;
 		pins.delete(owner);
 		if (pins.size === 0) this.#pins.delete(path);
 	}
 
 	/**
 	 * Run the backend write `write` of `path`, which `owner` makes, with its base: the caller's when it carries a
-	 * tag, else `owner`'s pin of the path when it set one (its size in place of the caller's), else the caller's. A
-	 * pin another caller set is never sent. Every backend write of this storage takes its base here, when it starts,
-	 * not when it is queued: a write queued behind the one that commits the pin carries none. Its outcome settles the
-	 * pin it found: a write that changed the row by its own answer (`wrote` of its result; a publish its commit guard
-	 * cancelled and a rename onto itself answer false) releases it, and only that owner's; one that changed nothing
-	 * and a refusal keep it, and a refusal of the pin itself is marked `pinned`. Any other failure leaves its outcome
-	 * unknown: the pin matches nothing until the owner's next write reads the row ({@link #settleUnknown}).
+	 * tag or is create-only, else `owner`'s pin of the path when it set one (its size in place of the caller's), else
+	 * the caller's. A create-only write queued while a delete of the owner hid the row from the listing meets the row
+	 * here if that delete failed, and is refused there. A pin another caller set is never sent. Every backend write of
+	 * this storage takes its base here,
+	 * when it starts, not when it is queued: a write queued behind another of the same owner takes the pin that one
+	 * left. An owner's write on a storage that compares tags asks the backend for the revision it leaves
+	 * ({@link JournalWriteBase.onLeaves}). Its outcome settles the owner's pin, and only that owner's: a write that
+	 * changed the row by its own answer (`wrote` of its result; a publish its commit guard cancelled and a rename onto
+	 * itself answer false) pins the revision it left, whether or not a pin was set before (a delete's `absent` drops
+	 * the pin; a move's destination takes the pin), so the owner's next write is compared against the row this one
+	 * left, never against its size alone; one that changed the row and told no revision makes the pin match nothing.
+	 * A pin it sets holds the bytes `stored` says the write leaves at each path, from the bytes the pin it started on
+	 * held ({@link JournalPin.stored}). One that changed nothing and a refusal keep the pin, and a refusal of the pin
+	 * itself is marked `pinned`. Any other failure leaves its outcome unknown: the pin matches nothing until the
+	 * owner's next write reads the row and finds it untouched ({@link #settleUnknown}).
 	 */
 	async #withBase<T>(
 		path: string,
 		callerBase: JournalWriteBase | undefined,
 		owner: object | undefined,
 		write: (base: JournalWriteBase | undefined) => Promise<T>,
-		wrote: (result: T) => boolean = () => true,
+		{
+			wrote = () => true,
+			stored = () => undefined,
+		}: {
+			wrote?: (result: T) => boolean;
+			stored?: (at: string, pin: Pin | undefined) => Bun.CryptoHasher | undefined;
+		} = {},
 	): Promise<T> {
 		let pin = this.#pinOf(path, owner);
 		if (pin?.unknown && owner !== undefined && callerBase?.expectedTag === undefined) {
 			pin = await this.#settleUnknown(path, owner, pin);
 		}
-		const base: JournalWriteBase | undefined =
-			pin && callerBase?.expectedTag === undefined
+		let base: JournalWriteBase | undefined =
+			pin && callerBase?.expectedTag === undefined && callerBase?.expectedSize !== null
 				? { ...callerBase, expectedSize: pin.size, expectedTag: pin.tag, pinned: true }
 				: callerBase;
+		// Each path the write changes, with the revision it leaves there and the title metadata it sets there (none
+		// told: as it was), as the backend told them before the commit.
+		const told = new Map<string, { revision: JournalRevision; title?: JournalTitle }>();
+		if (owner !== undefined && this.comparesTags) {
+			base = { ...base, onLeaves: (at, revision, title) => told.set(at, { revision, title }) };
+		}
+		// The owner's whole proof of the row a landed write left: its revision, its bytes and its title, the title
+		// the write set, or the one the pin knew where it set none (an append, or the row a move carried over).
+		const leaves = (at: string, left: { revision: JournalRevision; title?: JournalTitle }): Pin | undefined => {
+			if (left.revision === "absent") return undefined;
+			const title = left.title ?? pin?.title;
+			return { ...left.revision, stored: stored(at, pin), ...(title ? { title } : {}) };
+		};
 		let result: T;
 		try {
 			result = await write(base);
@@ -2878,7 +2984,16 @@ export class IndexedSessionStorage implements SessionStorage {
 			}
 			throw err;
 		}
-		if (pin && owner !== undefined && wrote(result)) this.#settlePin(path, owner, pin, undefined);
+		if (owner === undefined || !this.comparesTags || !wrote(result)) return result;
+		const left = told.get(path);
+		if (left === undefined) {
+			if (pin) this.#settlePin(path, owner, pin, { size: pin.size, tag: NO_JOURNAL_TAG });
+		} else {
+			this.#settlePin(path, owner, pin, leaves(path, left));
+		}
+		for (const [at, left] of told) {
+			if (at !== path) this.#settlePin(at, owner, this.#pinOf(at, owner), leaves(at, left));
+		}
 		return result;
 	}
 
