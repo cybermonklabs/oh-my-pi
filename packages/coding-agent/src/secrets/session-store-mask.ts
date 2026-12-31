@@ -111,6 +111,45 @@ function isToken(value: string): boolean {
 }
 
 /**
+ * Whether `part`, a line of a held value that is not one token, is held as a token of its own: a
+ * token of at least {@link MIN_CUT_CHARS} characters that holds no `://`. A PEM armour line and a
+ * line of words hold white space, so neither is.
+ */
+function isCutLeaf(part: string): boolean {
+	return part.length >= MIN_CUT_CHARS && !part.includes("://") && isToken(part);
+}
+
+/**
+ * The parts of `value`, a held value that is not one token, that are held as tokens of their own:
+ * each of its lines that {@link isCutLeaf} takes, and of a JSON document, each such line of each
+ * string the document holds.
+ */
+function cutLeaves(value: string): string[] {
+	let document: unknown = value;
+	if (/^\s*[[{]/.test(value)) {
+		try {
+			document = JSON.parse(value);
+		} catch {
+			document = value;
+		}
+	}
+	const leaves: string[] = [];
+	const pending: unknown[] = [document];
+	while (pending.length > 0) {
+		const item = pending.pop();
+		if (typeof item === "string") {
+			for (const line of item.split("\n")) {
+				const part = line.trim();
+				if (isCutLeaf(part)) leaves.push(part);
+			}
+		} else if (item !== null && typeof item === "object") {
+			for (const child of Object.values(item)) pending.push(child);
+		}
+	}
+	return leaves;
+}
+
+/**
  * An immutable set of secret values and regexes, each mapped to a marker that
  * names its source. `maskText` replaces every held value with a marker and
  * returns text it has masked as it is, so masking is idempotent.
@@ -385,7 +424,10 @@ export class SessionStoreMasker {
 		}
 		collectSafely("env", () => {
 			for (const { name, value } of collectEnvSecretValues(env)) {
-				this.#holdNamed("env", name, value, !name.endsWith("_FILE") && isToken(value));
+				const token = !name.endsWith("_FILE") && isToken(value);
+				this.#holdNamed("env", name, value, token);
+				if (token || name.endsWith("_FILE")) continue;
+				for (const leaf of cutLeaves(value)) this.#holdNamed("env", name, leaf, true);
 			}
 		});
 		collectSafely("file", () => {
@@ -512,7 +554,9 @@ export class SessionStoreMasker {
 		if (entry.type === "plain") {
 			// Obfuscate-mode plain values below the floor are never masked by the obfuscator either.
 			if (entry.mode === "replace" || entry.content.length >= MIN_OBFUSCATE_SECRET_LEN) {
-				held.holdValue(entry.content, isToken(entry.content), source);
+				const token = isToken(entry.content);
+				held.holdValue(entry.content, token, source);
+				if (!token) for (const leaf of cutLeaves(entry.content)) held.holdValue(leaf, true, source);
 			}
 			return;
 		}

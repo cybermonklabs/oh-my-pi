@@ -1194,11 +1194,15 @@ describe("a cut of a held value", () => {
 		expect(mask.maskText(text)).toBe(`${line} ${CUT_VALUE.slice(0, 60)} [REDACTED:file:SERVICE_CONF_FILE]`);
 	});
 
-	it("leaves raw a part of an environment value that is a path, a key of several lines or a JSON document", async () => {
+	it("leaves raw a part of an environment value that is a path, the armour line of a key of several lines, and a URL or a path in a JSON document", async () => {
 		const socket = await writeFile("agent.sock.held", "");
 		const slashToken = `/${[...CUT_VALUE].reverse().join("")}`;
 		const pem = `-----BEGIN OPENSSH PRIVATE KEY-----\n${CUT_VALUE}\n-----END OPENSSH PRIVATE KEY-----`;
-		const account = JSON.stringify({ type: "service_account", auth_uri: "https://accounts.fixture.example/o/auth" });
+		const account = JSON.stringify({
+			type: "service_account",
+			auth_uri: "https://accounts.fixture.example/o/auth",
+			key_dir: path.join(root, "agent"),
+		});
 		const env = {
 			SSH_AUTH_SOCK: socket,
 			GPG_AGENT_AUTH_SOCK: path.join(root, "relay.sock.gone"),
@@ -1214,6 +1218,7 @@ describe("a cut of a held value", () => {
 			path.join(root, "gone", "missing-token-other"),
 			"-----BEGIN OPENSSH PRIVATE KEY----- of another key",
 			'{"type":"service_account","auth_uri":"https://accounts.fixture.example/o/auth?x=1"',
+			path.join(root, "agents-elsewhere"),
 		];
 		expect({
 			parts: parts.map(part => mask.maskText(part)),
@@ -1241,9 +1246,13 @@ describe("a cut of a held value", () => {
 		const ymlKey = pem([lines[2], lines[3]]).split("\n");
 		await Bun.write(
 			projectYml,
-			["- type: plain", "  content: |", ...ymlKey.map(line => `    ${line}`), "  friendlyName: deploy key"].join("\n"),
+			["- type: plain", "  content: |", ...ymlKey.map(line => `    ${line}`), "  friendlyName: deploy key"].join(
+				"\n",
+			),
 		);
-		const mask = maskerFor({ DEPLOY_PRIVATE_KEY: pem([lines[0], lines[1]]), SERVICE_ACCOUNT_KEY: account }).snapshot(cwd);
+		const mask = maskerFor({ DEPLOY_PRIVATE_KEY: pem([lines[0], lines[1]]), SERVICE_ACCOUNT_KEY: account }).snapshot(
+			cwd,
+		);
 		const parts = [
 			lines[1].slice(20, 44),
 			lines[1].slice(20, 43),
