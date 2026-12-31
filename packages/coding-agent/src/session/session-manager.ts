@@ -222,6 +222,7 @@ import {
 	SessionIdError,
 	type SessionContinuation,
 	type SessionInfo,
+	type SessionListingOptions,
 } from "./session-listing";
 import {
 	collectBlobRefNames,
@@ -2883,6 +2884,17 @@ export class ForkSourceNotFoundError extends Error {
 	constructor(sourcePath: string) {
 		super(`Session "${sourcePath}" not found.`);
 		this.name = "ForkSourceNotFoundError";
+	}
+}
+
+/**
+ * Thrown when the store refuses an entry before it records any of it: nothing of the entry was written, so the
+ * caller may append it again.
+ */
+export class SessionEntryRefusedError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "SessionEntryRefusedError";
 	}
 }
 
@@ -12500,6 +12512,20 @@ export class SessionManager {
 		return this.#diskFailure !== undefined;
 	}
 
+	/**
+	 * Whether storage has confirmed the entry `entryId`: the durable frontier covers it. It answers from the frontier
+	 * alone, so an entry the frontier does not cover answers false: one a latched failure left in memory
+	 * ({@link hasPersistenceFailure}) until a flush or a rewrite stores it, and one never written.
+	 */
+	isEntryStored(entryId: string): boolean {
+		const durable = this.#durable;
+		if (durable?.generation !== this.#entriesGeneration || !this.#index.has(entryId)) return false;
+		for (let index = this.#entries.length - 1; index >= durable.confirmed; index--) {
+			if (this.#entries[index]!.id === entryId) return false;
+		}
+		return true;
+	}
+
 	getArtifactsDir(): string | null {
 		if (this.#adoptedArtifactManager) return this.#adoptedArtifactManager.sessionDir;
 		return artifactsDirectoryFor(this.#sessionFile);
@@ -13128,7 +13154,10 @@ export class SessionManager {
 		parentId: string | null,
 		options?: { preserveActiveLeaf?: boolean },
 	): string {
-		if (parentId !== null && !this.#index.has(parentId)) throw new Error(`Entry ${parentId} not found`);
+		// Before anything of the entry is recorded: the caller may append it again.
+		if (parentId !== null && !this.#index.has(parentId)) {
+			throw new SessionEntryRefusedError(`Entry ${parentId} not found`);
+		}
 		const activeLeafId = this.#index.leafId();
 		const entry: SessionMessageEntry = {
 			type: "message",
@@ -15461,20 +15490,28 @@ export class SessionManager {
 	/**
 	 * List sessions for a project directory.
 	 * @param sessionDir Optional dir; defaults to the cwd-derived dir.
+	 * @param options `throwOnError`: a store that cannot be listed throws, not an empty list.
 	 */
 	static async list(
 		cwd: string,
 		sessionDir?: string,
 		storage: SessionStorage = defaultSessionStorage(),
+		options: SessionListingOptions = {},
 	): Promise<SessionInfo[]> {
 		const dir = sessionDir ?? (await SessionManager.getDefaultSessionDirAsync(cwd, undefined, storage));
-		const sessions = await listSessions(dir, storage);
+		const sessions = await listSessions(dir, storage, options);
 		return sortPinnedFirst(sessions, await loadPinnedSessionIds());
 	}
 
-	/** List all sessions across all project directories, pinned sessions first. */
-	static async listAll(storage: SessionStorage = defaultSessionStorage()): Promise<SessionInfo[]> {
-		const sessions = await listAllSessions(storage);
+	/**
+	 * List all sessions across all project directories, pinned sessions first.
+	 * @param options `throwOnError`: a store that cannot be listed throws, not an empty list.
+	 */
+	static async listAll(
+		storage: SessionStorage = defaultSessionStorage(),
+		options: SessionListingOptions = {},
+	): Promise<SessionInfo[]> {
+		const sessions = await listAllSessions(storage, undefined, options);
 		return sortPinnedFirst(sessions, await loadPinnedSessionIds());
 	}
 

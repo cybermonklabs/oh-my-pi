@@ -510,6 +510,12 @@ import {
 	buildAsyncResultBatchMessage,
 	buildTanResultMessages,
 } from "./async-job-delivery";
+import {
+	describeLostBashResult,
+	type LostBashResult,
+	nameUnstoredBashResults,
+	type WrittenBashResult,
+} from "./bash-runner";
 import { type AsyncNotifyEntry, type AsyncNotifySource, buildAsyncNotifyBatchMessage } from "./async-notify";
 import {
 	type BashExecuteOptions,
@@ -1242,6 +1248,14 @@ export interface NavigateTreeResult {
 	 * pre-rebuild UI (issue #6483).
 	 */
 	askReanswerCommitted?: boolean;
+	/**
+	 * Set on an aborted navigation whose Bash flush did not record a queued result: its append failed where it may
+	 * already have written, so it is not retried. The abort keeps the append's error from the caller; this names the
+	 * result instead (the flush also logs it at error level). The cancellation stays a cancellation: a caller that
+	 * sets `reportsLostBashResult` shows this to its person or client; for any other caller the session also emits an
+	 * error `notice` naming it.
+	 */
+	lostBashResult?: LostBashResult;
 }
 
 const EXPERIMENTAL_CONTEXT_REQUIRED_TOOLS: Record<string, true> = {
@@ -2314,8 +2328,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	readonly #maintenance: SessionMaintenance;
 
-	// Branch summarization state
-	#branchSummaryAbortController: AbortController | undefined = undefined;
+	// Branch summarization state: the abort controller of each tree navigation in flight whose branch summary
+	// `abortBranchSummary` stops (a summarizing one from its Bash flush on; any other while its hook runs).
+	readonly #branchSummaryAborts = new Set<AbortController>();
 
 	readonly #handoff: SessionHandoff;
 
@@ -4232,6 +4247,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return () => generation === this.#sessionGeneration;
 			},
 			recordIdle: record => this.recordIdle(record),
+			reportLostBashResult: lost => this.#tellLostBashResult(this.#eventListeners, lost),
 		};
 		this.#bash = new BashRunner(bashHost);
 		// Power assertions are taken per turn (see #beginInFlight); nothing acquired here.
@@ -7811,6 +7827,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#emitTo(this.#eventListeners, event);
 	}
 
+	/** Hands `event` to each of `listeners`, as {@link #emit} hands it to the current ones. */
 	#emitTo(listeners: readonly AgentSessionEventListener[], event: AgentSessionEvent): void {
 		// Listener array is copy-on-write (see `subscribe`), so iterating the
 		// current array is safe against (un)subscribes made by a listener.
@@ -7832,6 +7849,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 			}
 		}
+	}
+
+	/**
+	 * Names a Bash result the session did not save to `listeners`, in an error notice from the source "bash", which
+	 * the terminal, an RPC client and an ACP client show. With no listener left (a disposed session's are gone, and a
+	 * command that ran past a switch and the dispose can still lose its result then), standard error gets it instead;
+	 * the error log has it either way.
+	 */
+	#tellLostBashResult(listeners: readonly AgentSessionEventListener[], lost: LostBashResult): void {
+		const message = describeLostBashResult(lost);
+		if (listeners.length === 0) {
+			process.stderr.write(`${message}\n`);
+			return;
+		}
+		this.#emitTo(listeners, { type: "notice", level: "error", message, source: "bash" });
 	}
 
 	#emitRunState(state: "running" | "idle"): void {
@@ -13229,6 +13261,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Keep that wave alive through this session's process teardown, including
 		// commands that started under a session id this one has since replaced.
 		await Promise.all([drainAbortedShells(this.sessionManager.getSessionId()), this.#bash.drainCancelled()]);
+		// Bash results still queued (one the store refused once, and the ones after it) go to the journal before it
+		// closes, in order, as an explicit flush writes them. A result the flush cannot write is named at once; one the
+		// journal took is named only when the journal's close below rejects and its storage still lacks it. Both are
+		// named to the listeners attached now (see #tellLostBashResult).
+		const writtenBashResults = await this.#bash
+			.flushPendingForClose(lost => this.#tellLostBashResult(this.#eventListeners, lost))
+			.catch((error): WrittenBashResult[] => {
+				logger.error("Session dispose: flushing queued Bash results failed", { error: String(error) });
+				return [];
+			});
 		// After the drain, so a turn the dispose cut off is retained with its last message.
 		await this.#retainHindsightRemainder(hindsightState, options.mnemopiConsolidateTimeoutMs);
 		// A transition held here may resume only after the seal below, which drops its writes, so the records its window
@@ -13248,6 +13290,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		// A kept write still unconfirmed settles after this; a refusal is told to the listeners it would have reached.
 		if (this.#keptUnconfirmed.size > 0) this.#keptResultsListeners = this.#eventListeners;
+		// The close below settles what the journal stored of the Bash results flushed above; these hear what it lost.
+		const listenersAtClose = this.#eventListeners;
 		this.#eventListeners = [];
 		this.#runStateListeners.clear();
 		this.#wakeStateListeners.clear();
@@ -13288,6 +13332,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#transcriptClosedAtDispose = true;
 		this.#cancelUnsavedResultsExitReport?.();
 		this.#cancelUnsavedResultsExitReport = undefined;
+		// The close named below what it could not store; the release drops the entries the runner's check reads.
+		this.#bash.forgetUnconfirmed(this.sessionManager);
+		// Before the release below, which drops the entries the check reads.
+		if (closeError) {
+			nameUnstoredBashResults(writtenBashResults, closeError.error, lost =>
+				this.#tellLostBashResult(listenersAtClose, lost),
+			);
+		}
 
 		// Release retained conversation memory. dispose() is terminal, and every
 		// revival path reopens the transcript from disk (AgentLifecycleManager
@@ -18039,7 +18091,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			navigateTree: async (targetId, options) => {
 				const result = await this.navigateTree(targetId, { summarize: options?.summarize });
-				return { cancelled: result.cancelled };
+				return { cancelled: result.cancelled, lostBashResult: result.lostBashResult };
 			},
 			compact: async instructionsOrOptions => {
 				const instructions = typeof instructionsOrOptions === "string" ? instructionsOrOptions : undefined;
@@ -22308,7 +22360,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.isBackgroundCompacting ||
 				this.isRetrying ||
 				this.#commandAbortControllers.size ||
-				this.#branchSummaryAbortController ||
+				this.#branchSummaryAborts.size > 0 ||
 				this.#titleRefreshInFlight ||
 				this.#autolearnCaptureAbortController ||
 				this.#deferredExtensionLoad ||
@@ -22844,10 +22896,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Cancel in-progress branch summarization.
+	 * Cancel in-progress branch summarization: every summarizing tree navigation in flight resolves
+	 * `{ cancelled: true, aborted: true }` and commits nothing.
 	 */
 	abortBranchSummary(): void {
-		this.#branchSummaryAbortController?.abort();
+		for (const controller of this.#branchSummaryAborts) controller.abort();
 	}
 
 	#isTerminalYieldToolResult(event: { toolName: string; isError?: boolean; result?: { details?: unknown } }): boolean {
@@ -23960,6 +24013,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Whether there are pending bash messages waiting to be flushed */
 	get hasPendingBashMessages(): boolean {
 		return this.#bash.hasPendingMessages;
+	}
+
+	/**
+	 * The commands of the Bash results this session has not stored yet: the ones still queued, and the ones appended
+	 * to the journal that its storage has not confirmed yet (also the ones the dispose's flush appended, until the
+	 * close settles). A process that has to exit before the dispose ends names these, or the exit drops them unnamed
+	 * (the ACP mode does: see `runAcpMode`).
+	 */
+	get unstoredBashCommands(): string[] {
+		return [...this.#bash.pendingCommands, ...this.#bash.unconfirmedCommands];
 	}
 
 	// =========================================================================
@@ -26201,6 +26264,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 * conversation as it was just before.
 			 */
 			onMoved?: (leftLeafId: string | null) => void;
+			/**
+			 * The caller shows a {@link NavigateTreeResult.lostBashResult} to its person or client itself (the `/tree`
+			 * selector, RPC `navigate_tree`). Without it, an aborted navigation that loses a Bash result also emits an
+			 * error `notice` naming it, so a caller that reads only `cancelled` (an extension's `ctx.navigateTree`)
+			 * drops no result unseen.
+			 */
+			reportsLostBashResult?: boolean;
 		} = {},
 	): Promise<NavigateTreeResult> {
 		// A branch summary is a request on the host's transcript; moving the replica's leaf alone sends none.
@@ -26208,7 +26278,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const queued = this.#enterSessionTransition(() => this.navigateTree(targetId, options));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
-		await this.#bash.flushPending();
+		// A summarizing navigation is abortable (`abortBranchSummary`: Esc in /tree, RPC abort_branch_summary) from
+		// here on, its Bash flush included; the scope drops the controller however the navigation ends.
+		const summaryAbort = new AbortController();
+		const summarySignal = summaryAbort.signal;
+		if (options.summarize) this.#branchSummaryAborts.add(summaryAbort);
+		using _summaryAbortScope = { [Symbol.dispose]: () => this.#branchSummaryAborts.delete(summaryAbort) };
+		const summaryAborted = () => options.summarize === true && summarySignal.aborted;
+		// The flush stops before its next append once the summary is aborted. A result it loses is named in the
+		// cancellation: after the abort its error does not reach the caller.
+		const flushed: { lost?: LostBashResult } = {};
+		await this.#bash
+			.flushPending(summaryAborted, lost => {
+				flushed.lost = lost;
+			})
+			.catch((error: unknown) => {
+				if (!summaryAborted()) throw error;
+			});
+		if (summaryAborted()) {
+			const lost = flushed.lost;
+			if (!lost) return { cancelled: true, aborted: true };
+			if (options.reportsLostBashResult !== true) this.emitNotice("error", describeLostBashResult(lost), "bash");
+			return { cancelled: true, aborted: true, lostBashResult: lost };
+		}
 		this.#flushExcludedRows();
 		const oldLeafId = this.sessionManager.getLeafId();
 
@@ -26298,8 +26390,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			userWantsSummary: options.summarize ?? false,
 		};
 
-		// Set up abort controller for summarization
-		this.#branchSummaryAbortController = new AbortController();
+		// The hook's signal: a navigation without a summary is abortable only from here on.
+		this.#branchSummaryAborts.add(summaryAbort);
 		let hookSummary: { summary: string; details?: unknown } | undefined;
 		let fromExtension = false;
 
@@ -26308,15 +26400,35 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const result = (await this.#extensionRunner.emit({
 				type: "session_before_tree",
 				preparation,
-				signal: this.#branchSummaryAbortController.signal,
+				signal: summarySignal,
 			})) as SessionBeforeTreeResult | undefined;
 
-			if (result?.cancel) {
+			// An abort while the hooks ran ends their broadcast (the runner reads no answer after it) and cancels.
+			if (summarySignal.aborted) return { cancelled: true, aborted: true };
+
+			// Each field of the answer is extension code, its summary's fields too. The runner read `cancel` once, under
+			// the abort, and hands on the value read; every other field is read once, here, the abort checked after the
+			// reads, and a getter that throws after it landed the abort cancels too.
+			let cancel: unknown;
+			let copied: { summary: string; details?: unknown } | undefined;
+			try {
+				cancel = result?.cancel;
+				const summary = !cancel && !summarySignal.aborted ? result?.summary : undefined;
+				if (summary && options.summarize && !summarySignal.aborted) {
+					const text = summary.summary;
+					if (!summarySignal.aborted) copied = { summary: text, details: summary.details };
+				}
+			} catch (error) {
+				if (summarySignal.aborted) return { cancelled: true, aborted: true };
+				throw error;
+			}
+			if (summarySignal.aborted) return { cancelled: true, aborted: true };
+			if (cancel) {
 				return { cancelled: true };
 			}
 
-			if (result?.summary && options.summarize) {
-				hookSummary = result.summary;
+			if (copied) {
+				hookSummary = copied;
 				fromExtension = true;
 			}
 		}
@@ -26335,7 +26447,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The summary carries the branch as text: when its model or the session's cannot see images, their
 			// descriptions stand in for them.
 			const describeFor = this.#providerBoundary.imageDescriptionModel(model);
-			const summarySignal = this.#branchSummaryAbortController.signal;
 			if (describeFor) {
 				try {
 					await this.#providerBoundary.prepareImageDescriptions(
@@ -26345,7 +26456,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					);
 				} catch (error) {
 					if (summarySignal.aborted) {
-						this.#branchSummaryAbortController = undefined;
 						return { cancelled: true, aborted: true };
 					}
 					throw error;
@@ -26354,7 +26464,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const result = await generateBranchSummary(entriesToSummarize, {
 				model,
 				apiKey: this.#modelRegistry.resolver(model, this.sessionId),
-				signal: this.#branchSummaryAbortController.signal,
+				signal: summarySignal,
 				customInstructions: this.#obfuscateTextForProvider(options.customInstructions),
 				reserveTokens: cfgBranchSummaryReserveTokens.get(this.settings),
 				metadata: this.agent.metadataForProvider(model.provider),
@@ -26373,7 +26483,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return message;
 				},
 			});
-			this.#branchSummaryAbortController = undefined;
 			if (result.aborted) {
 				return { cancelled: true, aborted: true };
 			}
@@ -26390,6 +26499,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			summaryDetails = hookSummary.details;
 		}
 
+		// The last check before the commit: an abort that lands after the checks above (also one a hook's getter lands
+		// while its answer is read, for a navigation without a summary too) cancels the navigation.
+		if (summarySignal.aborted) return { cancelled: true, aborted: true };
+
 		// A run admitted during the hook or summary awaits would keep writing into the branch the leaf leaves.
 		if (options.keepIf?.()) return { cancelled: true };
 		if (options.requireIdle) this.#assertIdleForSnapshot("navigate the session tree");
@@ -26399,7 +26512,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let branchTransitioned = false;
 		const sorted = await this.#sortQueuedResults(leaf === null ? [] : this.sessionManager.getBranch(leaf));
 		using _sorted = { [Symbol.dispose]: () => this.#endMove(sorted, branchTransitioned) };
-		// The sort may wait for the store: a run admitted meanwhile refuses the move here too, and nothing has moved.
+		// The sort may wait for the store: an abort that lands meanwhile cancels the navigation, as one before the sort
+		// does, and a run admitted meanwhile refuses the move here too; nothing has moved.
+		if (summarySignal.aborted) return { cancelled: true, aborted: true };
 		if (options.keepIf?.()) return { cancelled: true };
 		if (options.requireIdle) this.#assertIdleForSnapshot("navigate the session tree");
 
@@ -26523,7 +26638,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#syncPlanReferenceToBranch();
 		this.#closeCodexProviderSessionsForHistoryRewrite();
 
-		this.#branchSummaryAbortController = undefined;
+		// Committed: an abort from here on has nothing to cancel.
+		this.#branchSummaryAborts.delete(summaryAbort);
 
 		// Report a committed `ask` re-answer so the interactive caller can resume
 		// the agent via `resumeAfterAskReanswer()` *after* rebuilding its
