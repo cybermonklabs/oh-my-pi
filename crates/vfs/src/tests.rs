@@ -3125,9 +3125,11 @@ fn on_gvisor() -> bool {
 /// `refuse`, no open starts one, as where none can be made. No process spawn
 /// is under way from just before the open ends to the writer's open
 /// ([`SPAWNS`]): a child's copy of an end the open held would be such a
-/// reader until its `exec`. The ways whose next writer found a reader, and
-/// how many children the opens started; `None`, after it says why, where the
-/// case cannot be checked.
+/// reader until its `exec`, as would a drop's copy of the descriptor table
+/// made while the open held its end, which is closed before the writer's
+/// open (`fifo_seam::wait_for_table_copies`). The ways whose next writer
+/// found a reader, and how many children the opens started; `None`, after it
+/// says why, where the case cannot be checked.
 #[cfg(target_os = "linux")]
 fn writers_after_unopened_reads(mode: u32, refuse: bool) -> Option<(Vec<String>, usize)> {
 	use std::os::unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _};
@@ -3210,6 +3212,7 @@ fn writers_after_unopened_reads(mode: u32, refuse: bool) -> Option<(Vec<String>,
 			runtime.block_on(async move { drop(open) });
 			no_spawn
 		};
+		crate::fs::fifo_seam::wait_for_table_copies();
 		set_fifo_mode(&fifo, 0o600);
 		match std::fs::OpenOptions::new()
 			.write(true)
@@ -3361,6 +3364,9 @@ fn fifo_ends_held(path: &Path) -> usize {
 /// `EPIPE`, and the FIFO's next reader reads those bytes, then its later ones.
 /// The open's thread is held once the child's end has come back
 /// ([`crate::fifo_child::seam`]), so the cancel lands after the child's open.
+/// A drop's copy of the descriptor table made while the reader, or the end
+/// the child opened, was open is closed before the writer's next write
+/// (`fifo_seam::wait_for_table_copies`).
 #[cfg(target_os = "linux")]
 #[test]
 fn a_cancel_after_the_childs_open_closes_its_end_unread() {
@@ -3374,6 +3380,7 @@ fn a_cancel_after_the_childs_open_closes_its_end_unread() {
 	let reader = fifo_end(&fifo, false).unwrap();
 	let mut writer = fifo_end(&fifo, true).unwrap();
 	drop(reader);
+	crate::fs::fifo_seam::wait_for_table_copies();
 	drop(no_spawn);
 	set_fifo_mode(&fifo, 0o400);
 	let reached = watch.hold_after_open();
@@ -3391,6 +3398,7 @@ fn a_cancel_after_the_childs_open_closes_its_end_unread() {
 	token.cancel();
 	let err = opener.join().unwrap().unwrap_err();
 	assert!(is_cancelled(&err), "{err}");
+	crate::fs::fifo_seam::wait_for_table_copies();
 	let lost = writer.write(b"x").map_err(|err| err.raw_os_error());
 	assert_eq!(lost, Err(Some(libc::EPIPE)), "the cancelled open left a reader");
 	let mut next = fifo_end(&fifo, false).unwrap();
@@ -3405,7 +3413,9 @@ fn a_cancel_after_the_childs_open_closes_its_end_unread() {
 
 /// Bytes a reader left in a FIFO with no writer do not end a read-only open
 /// in a child: as a blocking open, it waits for a writer, and then reads
-/// those bytes and the writer's.
+/// those bytes and the writer's. A drop's copy of the descriptor table made
+/// while the first writer was open is closed before the open
+/// (`fifo_seam::wait_for_table_copies`).
 #[cfg(target_os = "linux")]
 #[test]
 fn a_childs_open_waits_for_a_writer_past_bytes_a_reader_left() {
@@ -3418,6 +3428,7 @@ fn a_childs_open_waits_for_a_writer_past_bytes_a_reader_left() {
 	let mut writer = fifo_end(&fifo, true).unwrap();
 	writer.write_all(b"old").unwrap();
 	drop(writer);
+	crate::fs::fifo_seam::wait_for_table_copies();
 	drop(no_spawn);
 	set_fifo_mode(&fifo, 0o400);
 	let scoped = BlockingFs::native().with_cancellation(CancellationToken::new());
