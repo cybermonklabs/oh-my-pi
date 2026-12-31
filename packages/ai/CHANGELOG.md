@@ -13,6 +13,7 @@
 - `StreamOptions.retryRateLimits: false` hands an HTTP 429 back after one request, with its retry hint in the error, for a caller that can send the request to another model. Anthropic Messages, OpenAI chat completions, OpenAI Responses, Azure OpenAI Responses and GitLab Duo's routes to them repeat it otherwise, up to 10 times on Anthropic Messages. `retryTransientCompletion` and `AuthGatewayRouter.route` take the same option, and `supportsRateLimitRetryControl(model)` tells whether a model's provider reads it.
 - `gatewayChatAdmission` and `gatewayCanServe` tell what the auth gateway's chat route would do with a request before it sends anything.
 - `isCreditBalanceTooLow(message)` recognizes Anthropic's rejection for an empty prepaid balance, and `calculateCreditBalanceBackoffMs` gives the wait before the request is worth repeating.
+- `StreamOptions.toolFreeTurn`: with `toolChoice: "none"`, the caller runs no tool call of the reply, so the Anthropic Messages adapter keeps the tools and sends no `tool_choice` (Anthropic keys its cached messages on it). It still sends `none` when the request after `onPayload` declares a tool the provider runs itself (a typed tool, an MCP server, or a gateway's own web search). Other adapters ignore it.
 
 ### Fixed
 

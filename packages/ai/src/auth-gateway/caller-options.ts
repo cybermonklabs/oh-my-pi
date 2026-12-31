@@ -35,6 +35,8 @@ const OPTION_TIERS = {
 	thinkingTitles: "client",
 	thinkingBudgets: "client",
 	toolChoice: "client",
+	// Narrows how a `none` choice is sent; it names no caller, payer or transport.
+	toolFreeTurn: "client",
 	taskBudget: "client",
 	include: "client",
 	// The gateway builds Anthropic's top-level `compaction` parameter from it.
