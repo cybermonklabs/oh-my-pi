@@ -1,9 +1,10 @@
-import { afterAll, afterEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { isolateDaemonForSmokeTest, probeDaemon } from "@oh-my-pi/pi-coding-agent/daemon/client";
 import * as jsContextManager from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { disposeAllKernelSessions } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
@@ -23,7 +24,16 @@ const authStorage = createInMemoryAuthStorage();
 for (const provider of ["anthropic", "mock"]) authStorage.keys.setRuntime(provider, "test-key");
 const modelRegistry = new ModelRegistry(authStorage);
 
-afterAll(() => authStorage.close());
+// The rows reach the shared omp daemon, which outlives the process that starts it. The file runs a daemon of its
+// own and shuts it down at its end, so it leaves no daemon running.
+let stopDaemon: (() => Promise<void>) | undefined;
+beforeAll(async () => {
+	stopDaemon = await isolateDaemonForSmokeTest();
+});
+afterAll(async () => {
+	await stopDaemon?.();
+	authStorage.close();
+});
 afterEach(async () => {
 	await jsContextManager.disposeAllVmContexts();
 	await disposeAllKernelSessions();
@@ -166,5 +176,29 @@ describe("TTSR eval bridge enforcement", () => {
 		for (const file of files.slice(0, 3)) expect(await Bun.file(file.path).exists()).toBe(true);
 		expect(await Bun.file(files[3]!.path).exists()).toBe(false);
 		expect(transcript).toContain(`near-miss-${kind}`);
+	});
+});
+
+function isAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+// Last in the file: the daemon the rows reached is gone once the file's cleanup ran.
+describe("the omp daemon of this file", () => {
+	it("is gone when the file ends", async () => {
+		const daemon = await probeDaemon();
+		const pid = daemon?.welcome.daemon.pid;
+		daemon?.close();
+		// The rows reached a daemon: without one this row checks nothing.
+		expect(pid).toBeNumber();
+		const stop = stopDaemon;
+		stopDaemon = undefined;
+		await stop?.();
+		expect(isAlive(pid!)).toBe(false);
 	});
 });
