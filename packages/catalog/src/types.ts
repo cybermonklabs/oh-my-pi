@@ -771,6 +771,15 @@ export interface AnthropicCompat {
 	 */
 	streamIdleTimeoutMs?: number;
 	/**
+	 * Stream-watchdog first-event timeout in ms, floored by the idle timeout.
+	 * Set to `0` to wait for the first event without a deadline, matching
+	 * `OpenAICompat.streamFirstEventTimeoutMs`.
+	 *
+	 * When unset, direct Anthropic streams use `PI_STREAM_FIRST_EVENT_TIMEOUT_MS`,
+	 * then 300s. The environment variable wins over this value.
+	 */
+	streamFirstEventTimeoutMs?: number;
+	/**
 	 * Drop the top-level `strict: true` field on tool definitions. Vertex AI's
 	 * Anthropic-compatible endpoint rejects unknown tool fields with
 	 * `tools.<n>.custom.strict: Extra inputs are not permitted`.
@@ -1419,6 +1428,7 @@ export type ResolvedAnthropicCompat = Required<
 	Omit<
 		AnthropicCompat,
 		| "streamIdleTimeoutMs"
+		| "streamFirstEventTimeoutMs"
 		| "bedrockMessagesApi"
 		| "disabledThinking"
 		| "toolRedefinition"
@@ -1465,6 +1475,11 @@ export type ResolvedAnthropicCompat = Required<
 	 * `PI_OPENAI_STREAM_IDLE_TIMEOUT_MS` alias, then 300s.
 	 */
 	streamIdleTimeoutMs?: number;
+	/**
+	 * Stream-watchdog first-event timeout in ms, floored by the idle timeout; 0 waits without a deadline.
+	 * Undefined defers to `PI_STREAM_FIRST_EVENT_TIMEOUT_MS`, then 300s.
+	 */
+	streamFirstEventTimeoutMs?: number;
 	/**
 	 * The configured endpoint is the official first-party Anthropic API
 	 * (https + exact `api.anthropic.com` host; a missing baseUrl counts as

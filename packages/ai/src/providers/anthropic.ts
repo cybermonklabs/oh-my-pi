@@ -22,6 +22,7 @@ import {
 	$env,
 	$flag,
 	logger,
+	MAX_TIMER_DELAY_MS,
 	parseJsonWithRepair,
 	parseStreamingJsonThrottled,
 	readSseEvents,
@@ -2215,7 +2216,10 @@ const streamAnthropicOnce = (
 				getStreamIdleTimeoutMs(
 					transport?.sourceModel.compat.streamIdleTimeoutMs ?? model.compat.streamIdleTimeoutMs,
 				);
-			const firstEventTimeoutMs = options?.streamFirstEventTimeoutMs ?? getStreamFirstEventTimeoutMs(idleTimeoutMs);
+			// Bedrock's Converse compat has no first-event key: its projected Messages model resolves the catalog value.
+			const firstEventTimeoutMs =
+				options?.streamFirstEventTimeoutMs ??
+				getStreamFirstEventTimeoutMs(idleTimeoutMs, model.compat.streamFirstEventTimeoutMs);
 			const requestTimeoutMs =
 				firstEventTimeoutMs !== undefined && firstEventTimeoutMs > 0 ? firstEventTimeoutMs : undefined;
 
@@ -2469,6 +2473,11 @@ const streamAnthropicOnce = (
 				if (requestHeaders) requestHeaders = stripHeaderBetas(requestHeaders, rejectedBetas);
 				const requestOptions = {
 					...createSdkStreamRequestOptions(requestSignal, requestTimeoutMs),
+					// A first-event bound of 0 waits for the response headers without a deadline too, not the client's
+					// 600 s default. The longest timer stands for none, as an SDK-style client takes only a number.
+					...(firstEventTimeoutMs !== undefined && firstEventTimeoutMs <= 0
+						? { timeout: MAX_TIMER_DELAY_MS }
+						: {}),
 					// The provider loop owns retries.
 					maxRetries: 0,
 					...(requestHeaders ? { headers: requestHeaders } : {}),

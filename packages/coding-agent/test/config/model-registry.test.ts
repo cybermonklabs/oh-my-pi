@@ -201,6 +201,38 @@ describe("ModelRegistry", () => {
 		);
 	});
 
+	test("keeps provider-level stream bounds on declared anthropic-messages models without a compat warning", async () => {
+		const anthropic = {
+			baseUrl: "https://gateway.example.test",
+			auth: "apiKey",
+			api: "anthropic-messages",
+			apiKey: "test-key",
+			compat: {
+				replayUnsignedThinking: false,
+				supportsLongCacheRetention: true,
+				streamFirstEventTimeoutMs: 300_000,
+				streamIdleTimeoutMs: 300_000,
+			},
+			models: [
+				{
+					id: "claude-opus-5-5",
+					name: "Claude Opus 5.5",
+					reasoning: true,
+					input: ["text", "image"],
+					contextWindow: 1_000_000,
+					maxTokens: 128_000,
+				},
+			],
+		};
+		await Bun.write(modelsPath, JSON.stringify({ providers: { anthropic } }));
+		await registry.refresh("offline");
+		expect(registry.getError()).toBeUndefined();
+		const model = registry.find("anthropic", "claude-opus-5-5") as Model<"anthropic-messages"> | undefined;
+		expect(model?.api).toBe("anthropic-messages");
+		expect(model?.compat).toMatchObject({ streamFirstEventTimeoutMs: 300_000, streamIdleTimeoutMs: 300_000 });
+		expect((await listModels()).stderr).toBe("");
+	});
+
 	test("reports a failed extension provider discovery on stderr and clears it once discovery succeeds (#17925)", async () => {
 		const failMarker = path.join(tmpDir, "fail");
 		const extPath = path.join(tmpDir, "flow-ext.ts");

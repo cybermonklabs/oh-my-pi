@@ -67,6 +67,7 @@
 - A session that returns to a Claude model after more than about ten turns on another model reads its cached conversation again when its API key, a JWT, was renewed for the same identity in between.
 - A request to a model that reads its Responses input append-only (`isAppendOnlyModel`) whose tools carry MCP credentials sends the effort change it plans in `reasoning`, not as a `configuration_update` item, and records no change for it: the next request places the item before its own turn. Its response's effort record (`responsesEffortControls`) holds no change either, so this holds after a restart too.
 - Tool call arguments padded past OpenAI's length limit with JSON whitespace no longer fail requests ([#22945](https://github.com/can1357/oh-my-pi/pull/22945))
+- An `anthropic-messages` model takes its first-event deadline from `compat.streamFirstEventTimeoutMs` (a models.yml entry or a catalog rule), floored by its idle timeout, as the OpenAI-family providers do. Before, the provider dropped that value and waited the built-in default, so an entry that set a shorter bound waited longer for a stuck host. `0` waits without a deadline, for the response headers too. The catalog rules that turn the deadline off for local serving engines (vLLM, Ollama, llama.cpp and the others) now do so for their `anthropic-messages` models as well; set `compat.streamFirstEventTimeoutMs` or `PI_STREAM_FIRST_EVENT_TIMEOUT_MS` to bound them. `PI_STREAM_FIRST_EVENT_TIMEOUT_MS` and the `streamFirstEventTimeoutMs` option still win.
 
 ## [19.9.0] - 2026-12-29
 
