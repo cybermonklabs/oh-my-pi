@@ -4,8 +4,12 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus, type IrcBusApi } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { executeSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
-import { type IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
-import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import {
+	type IrcDeliveryReceipt,
+	type IrcMessage,
+	type IrcSessionDelivery,
+} from "@oh-my-pi/pi-coding-agent/irc/irc-types";
+import { type AgentLifecycleApi, AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { IdleRecord } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
@@ -30,13 +34,13 @@ interface FakeSession {
 	/** Display-only relay observations emitted on this session. */
 	relayed: CustomMessage[];
 	/** Outcome the fake reports (busy vs idle recipient). */
-	setOutcome: (outcome: "injected" | "woken") => void;
+	setOutcome: (outcome: IrcSessionDelivery) => void;
 	/** Cause the next deliverIrcMessage call to throw. */
 	setError: (error: Error) => void;
 }
 
 function makeFakeSession(): FakeSession {
-	let outcome: "injected" | "woken" = "injected";
+	let outcome: IrcSessionDelivery = "injected";
 	let nextError: Error | null = null;
 	const delivered: IrcMessage[] = [];
 	const relayed: CustomMessage[] = [];
@@ -398,6 +402,530 @@ describe("IRC", () => {
 			// Failed revival never enqueues: the message is lost, not buffered.
 			expect(bus.take("0-Parked")).toBeUndefined();
 		});
+
+		/** The stop refusal's words: a broadcast leg whose recipient stopped running after the broadcast chose it. */
+		const STOPPED = "stopped running before the broadcast reached it";
+		const broadcastLeg = (to: string, body = "everyone: status") =>
+			bus.send({ from: "Main", to, body, broadcast: true });
+
+		// A broadcast reaches only the agents running when it is sent and starts none: a leg whose recipient parked
+		// or was killed after the roster read is refused, and the lifecycle does not revive the agent. Control: a
+		// direct message to the same agent still revives it.
+		it.each([
+			{ ended: "parked", status: "parked", reason: "parked", broadcast: true },
+			{ ended: "parked", status: "parked", reason: "parked", broadcast: false },
+			{ ended: "killed", status: "aborted", reason: "stopped", broadcast: true },
+			{ ended: "killed", status: "aborted", reason: "stopped", broadcast: false },
+		] as const)("a message to a $ended agent revives it only when direct, broadcast: $broadcast", async row => {
+			const id = "0-Ended";
+			const revived = makeFakeSession();
+			revived.setOutcome("woken");
+			const revive = vi.fn(async () => revived.session);
+			registry.register({
+				id,
+				displayName: "task",
+				kind: "sub",
+				session: null,
+				sessionFile: `/tmp/${id}.jsonl`,
+				status: row.status,
+			});
+			const lifecycle = AgentLifecycleManager.global();
+			if (row.status === "parked") lifecycle.adopt(id, { idleTtlMs: 0, revive });
+			else
+				lifecycle.setPersistedSubagentReviverFactory(
+					async () => revive,
+					() => 0,
+				);
+
+			const receipt = row.broadcast ? await broadcastLeg(id, "status?") : await send("Main", id, "status?");
+			expect({
+				receipt,
+				revivals: revive.mock.calls.length,
+				delivered: revived.delivered.map(message => message.body),
+				kept: bus.take(id)?.body,
+			}).toEqual(
+				row.broadcast
+					? {
+							receipt: {
+								to: id,
+								outcome: "failed",
+								error: expect.stringContaining(STOPPED),
+								stopReason: row.reason,
+							},
+							revivals: 0,
+							delivered: [],
+							kept: undefined,
+						}
+					: { receipt: { to: id, outcome: "revived" }, revivals: 1, delivered: ["status?"], kept: undefined },
+			);
+			if (row.broadcast) expect(registry.get(id)?.status).toBe(row.status);
+		});
+
+		// A park publishes that it began at once and detaches the session only after a yield. A broadcast leg that
+		// comes in between waits the park out, and it is refused once the park takes the agent. Control: a direct
+		// message in the same window is delivered to the live session, and it cancels the park.
+		it.each([true, false])("a message to an agent whose park began, broadcast: %p", async broadcast => {
+			const id = "0-Parking";
+			const live = makeFakeSession();
+			const dispose = Promise.withResolvers<void>();
+			const disposeLive = vi.fn(async () => {
+				await dispose.promise;
+			});
+			live.session.dispose = disposeLive;
+			const revive = vi.fn(async () => makeFakeSession().session);
+			registry.register({
+				id,
+				displayName: "task",
+				kind: "sub",
+				session: live.session,
+				sessionFile: `/tmp/${id}.jsonl`,
+				status: "idle",
+			});
+			const lifecycle = AgentLifecycleManager.global();
+			lifecycle.adopt(id, { idleTtlMs: 0, revive });
+			const parking = lifecycle.park(id);
+			expect(lifecycle.isParking(id)).toBe(true);
+			const sending = broadcast ? broadcastLeg(id, "news") : send("Main", id, "news");
+			dispose.resolve();
+			const receipt = await sending;
+			await parking;
+			expect({
+				receipt,
+				delivered: live.delivered.map(message => message.body),
+				status: registry.get(id)?.status,
+				disposed: disposeLive.mock.calls.length,
+			}).toEqual(
+				broadcast
+					? {
+							receipt: {
+								to: id,
+								outcome: "failed",
+								error: expect.stringContaining(STOPPED),
+								stopReason: "parked",
+							},
+							delivered: [],
+							status: "parked",
+							disposed: 1,
+						}
+					: { receipt: { to: id, outcome: "injected" }, delivered: ["news"], status: "idle", disposed: 0 },
+			);
+			expect(revive).not.toHaveBeenCalled();
+			expect(bus.take(id)).toBeUndefined();
+		});
+
+		// A park decides only after a yield whether it takes its agent; for a session homed on another thread, only after
+		// that home answers for the session's IRC wakes. It takes an idle agent and keeps one that began a turn meanwhile
+		// (AgentLifecycleManager.park). A broadcast leg waits out a park that began before the bus read the recipient,
+		// or while the session admitted the leg, and then reads what the park left: a park that takes the agent
+		// refuses the leg, also when the session's admission failed, and nothing is kept for it; a park that keeps the
+		// agent lets the leg through, and a failed admission keeps the message as it does for any message. A leg the
+		// session admitted before such a park took the agent stays with the disposed session.
+		it.each([
+			{ parkBegins: "before the send", admission: "answers", parkTakes: true },
+			{ parkBegins: "before the send", admission: "answers", parkTakes: false },
+			{ parkBegins: "during admission", admission: "answers", parkTakes: true },
+			{ parkBegins: "during admission", admission: "answers", parkTakes: false },
+			{ parkBegins: "during admission", admission: "throws", parkTakes: true },
+			{ parkBegins: "during admission", admission: "throws", parkTakes: false },
+		] as const)(
+			"a broadcast leg and a park that begins $parkBegins, admission $admission, park takes the agent: $parkTakes",
+			async row => {
+				const id = "0-Spanned";
+				const live = makeFakeSession();
+				const wakes = Promise.withResolvers<boolean>();
+				const handOff = Promise.withResolvers<void>();
+				const admit = Promise.withResolvers<void>();
+				const deliver = live.session.deliverIrcMessage.bind(live.session);
+				Object.assign(live.session, {
+					// Homed on another thread: the park asks that home for the session's IRC wakes before it decides.
+					instanceKey: `home-thread:${id}`,
+					ircWakesPendingNow: () => wakes.promise,
+					dispose: vi.fn(async () => {}),
+					deliverIrcMessage: async (message: IrcMessage) => {
+						handOff.resolve();
+						await admit.promise;
+						return deliver(message);
+					},
+				});
+				if (row.admission === "throws") live.setError(new Error("the session closed"));
+				const revive = vi.fn(async () => makeFakeSession().session);
+				registry.register({
+					id,
+					displayName: "task",
+					kind: "sub",
+					session: live.session,
+					sessionFile: `/tmp/${id}.jsonl`,
+					status: "idle",
+				});
+				const lifecycle = AgentLifecycleManager.global();
+				lifecycle.adopt(id, { idleTtlMs: 0, revive });
+				let parking: Promise<void> | undefined;
+				if (row.parkBegins === "before the send") {
+					parking = lifecycle.park(id);
+					expect(lifecycle.isParking(id)).toBe(true);
+				}
+				const sending = broadcastLeg(id, "news");
+				if (row.parkBegins === "during admission") {
+					await handOff.promise;
+					parking = lifecycle.park(id);
+					expect(lifecycle.isParking(id)).toBe(true);
+				}
+				admit.resolve();
+				// Each step queued so far runs out (no timer); the park still waits for the home's answer.
+				await new Promise<void>(resolve => setImmediate(resolve));
+				if (!row.parkTakes) registry.setStatus(id, "running");
+				wakes.resolve(false);
+				const receipt = await sending;
+				await parking;
+				const refused: IrcDeliveryReceipt = {
+					to: id,
+					outcome: "failed",
+					error: expect.stringContaining(STOPPED) as unknown as string,
+					stopReason: "parked",
+				};
+				const reached = row.admission === "answers" && (row.parkBegins === "during admission" || !row.parkTakes);
+				expect({
+					receipt,
+					delivered: live.delivered.map(message => message.body),
+					status: registry.get(id)?.status,
+					kept: bus.take(id)?.body,
+				}).toEqual({
+					receipt: row.parkTakes
+						? refused
+						: row.admission === "answers"
+							? { to: id, outcome: "injected" }
+							: { to: id, outcome: "failed", error: "the session closed" },
+					delivered: reached ? ["news"] : [],
+					status: row.parkTakes ? "parked" : "running",
+					kept: row.admission === "throws" && !row.parkTakes ? "news" : undefined,
+				});
+				expect(revive).not.toHaveBeenCalled();
+			},
+		);
+
+		// A worker's retirement fences its agent until the worker ends or the retirement's deadline passes; then the
+		// worker's exit detaches the session and parks the agent. The lifecycle gate waits behind the fence, then
+		// revives the agent, or fails once the deadline passed. A broadcast leg waits the fence out without that gate:
+		// once the agent parked, the leg is refused and nothing revives the agent, also when the worker never ends.
+		// Control: a direct message waits behind the same fence, and it revives the agent or fails.
+		it.each([
+			{ worker: "ends", broadcast: true },
+			{ worker: "ends", broadcast: false },
+			{ worker: "misses its deadline", broadcast: true },
+			{ worker: "misses its deadline", broadcast: false },
+		] as const)("a message to an agent whose retiring worker $worker, broadcast: $broadcast", async row => {
+			const id = "0-Retiring";
+			const live = registerFake(id);
+			const revived = makeFakeSession();
+			revived.setOutcome("woken");
+			const revive = vi.fn(async () => revived.session);
+			const lifecycle = AgentLifecycleManager.global() as AgentLifecycleManager;
+			lifecycle.adopt(id, { idleTtlMs: 0, revive });
+			const ref = registry.get(id)!;
+			const ended = Promise.withResolvers<void>();
+			const deadline = new AbortController();
+			lifecycle.parkUntilWorkerEnds(ref, { ended: ended.promise, deadline: deadline.signal });
+			expect(lifecycle.isParking(id)).toBe(true);
+			const sending = row.broadcast ? broadcastLeg(id, "news") : send("Main", id, "news");
+			// Each step queued so far runs out (no timer): the message now waits behind the fence.
+			await new Promise<void>(resolve => setImmediate(resolve));
+			// The worker's exit, as at its retirement deadline (which comes first) or once it ended.
+			if (row.worker === "misses its deadline") deadline.abort();
+			registry.detachSession(id, ref);
+			registry.setStatus(id, "parked", ref);
+			if (row.worker === "ends") ended.resolve();
+			const receipt = await sending;
+			expect({
+				receipt,
+				revivals: revive.mock.calls.length,
+				delivered: [...live.delivered, ...revived.delivered].map(message => message.body),
+				kept: bus.take(id)?.body,
+			}).toEqual(
+				row.broadcast
+					? {
+							receipt: {
+								to: id,
+								outcome: "failed",
+								error: expect.stringContaining(STOPPED),
+								stopReason: "parked",
+							},
+							revivals: 0,
+							delivered: [],
+							kept: undefined,
+						}
+					: row.worker === "ends"
+						? { receipt: { to: id, outcome: "revived" }, revivals: 1, delivered: ["news"], kept: undefined }
+						: {
+								receipt: {
+									to: id,
+									outcome: "failed",
+									error: `Agent "${id}" is still waiting for its worker to stop.`,
+								},
+								revivals: 0,
+								delivered: [],
+								kept: undefined,
+							},
+			);
+			if (row.broadcast) expect(registry.get(id)?.status).toBe("parked");
+		});
+
+		// A direct message cancels a park that still waits for its home's answer, and the lifecycle gate waits for that
+		// park to return. A worker's retirement can replace the park with a fence meanwhile; the gate follows the fence
+		// and revives the agent once the worker ended. A broadcast leg that comes after the cancel waits for the
+		// cancelled park and the fence without that gate: once the agent parked, the leg is refused, and it does not
+		// join the revive. Control: the direct message revives the agent.
+		it("a broadcast leg after a direct message cancelled a park that a retirement fence then replaced", async () => {
+			const id = "0-Cancelled";
+			const live = makeFakeSession();
+			const wakes = Promise.withResolvers<boolean>();
+			const asked = Promise.withResolvers<void>();
+			Object.assign(live.session, {
+				// Homed on another thread: the park asks that home for the session's IRC wakes before it decides.
+				instanceKey: `home-thread:${id}`,
+				ircWakesPendingNow: () => {
+					asked.resolve();
+					return wakes.promise;
+				},
+				dispose: vi.fn(async () => {}),
+			});
+			const revived = makeFakeSession();
+			revived.setOutcome("woken");
+			const reviving = Promise.withResolvers<void>();
+			const revive = vi.fn(async () => {
+				await reviving.promise;
+				return revived.session;
+			});
+			registry.register({
+				id,
+				displayName: "task",
+				kind: "sub",
+				session: live.session,
+				sessionFile: `/tmp/${id}.jsonl`,
+				status: "idle",
+			});
+			const lifecycle = AgentLifecycleManager.global() as AgentLifecycleManager;
+			lifecycle.adopt(id, { idleTtlMs: 0, revive });
+			const ref = registry.get(id)!;
+			const parking = lifecycle.park(id);
+			const drain = () => new Promise<void>(resolve => setImmediate(resolve));
+			// The park waits for the home's answer, past the point where a cancel would end it at once.
+			await asked.promise;
+			// Each step queued so far runs out (no timer) after each send: the park still waits for that answer.
+			const direct = send("Main", id, "status?");
+			await drain();
+			expect(lifecycle.isParking(id)).toBe(false);
+			const leg = broadcastLeg(id, "news");
+			await drain();
+			// The worker retires: a fence replaces the cancelled park. Then the park returns, the worker ends, and its
+			// exit parks the agent.
+			const ended = Promise.withResolvers<void>();
+			lifecycle.parkUntilWorkerEnds(ref, { ended: ended.promise, deadline: new AbortController().signal });
+			wakes.resolve(false);
+			await parking;
+			registry.detachSession(id, ref);
+			registry.setStatus(id, "parked", ref);
+			ended.resolve();
+			const legReceipt = await leg;
+			reviving.resolve();
+			expect({
+				leg: legReceipt,
+				direct: await direct,
+				revivals: revive.mock.calls.length,
+				live: live.delivered.map(message => message.body),
+				revived: revived.delivered.map(message => message.body),
+			}).toEqual({
+				leg: { to: id, outcome: "failed", error: expect.stringContaining(STOPPED), stopReason: "parked" },
+				direct: { to: id, outcome: "revived" },
+				revivals: 1,
+				live: [],
+				revived: ["status?"],
+			});
+		});
+
+		// A recipient whose record is gone after the roster read gets the stop refusal, not the unknown-agent answer:
+		// the broadcast names it as removed. Control: a direct message to an unknown name still gets that answer.
+		it.each([true, false])("a message to a removed recipient, broadcast: %p", async broadcast => {
+			expect(broadcast ? await broadcastLeg("0-Gone") : await send("Main", "0-Gone", "hello?")).toEqual(
+				broadcast
+					? {
+							to: "0-Gone",
+							outcome: "failed",
+							error: expect.stringContaining(`${STOPPED} (its record was removed)`),
+							stopReason: "removed",
+						}
+					: { to: "0-Gone", outcome: "failed", error: expect.stringContaining('Unknown agent "0-Gone"') },
+			);
+		});
+
+		// The lifecycle gate awaits the live handle of an adopted recipient. An Agent Hub kill that lands during that
+		// await (it marks the row aborted and detaches the session) stops the broadcast leg. Control: with no kill the
+		// same delivery reaches the session.
+		it.each([false, true])(
+			"a broadcast leg across an Agent Hub kill during the lifecycle gate, kill: %p",
+			async kill => {
+				const id = "0-Adopted";
+				const live = makeFakeSession();
+				registry.register({ id, displayName: "task", kind: "sub", session: live.session, status: "running" });
+				const entered = Promise.withResolvers<void>();
+				const proceed = Promise.withResolvers<void>();
+				const lifecycle = {
+					manages: () => true,
+					isParking: () => false,
+					has: (agent: string) => agent === id,
+					ensureLive: async () => {
+						entered.resolve();
+						await proceed.promise;
+						return live.session;
+					},
+				} as unknown as AgentLifecycleApi;
+				const gated = new IrcBus(registry, lifecycle);
+				const sending = gated.send({ from: "Main", to: id, body: "news", broadcast: true });
+				await entered.promise;
+				if (kill) {
+					registry.setStatus(id, "aborted");
+					registry.detachSession(id);
+				}
+				proceed.resolve();
+				expect(await sending).toEqual(
+					kill
+						? { to: id, outcome: "failed", error: expect.stringContaining(STOPPED), stopReason: "stopped" }
+						: { to: id, outcome: "injected" },
+				);
+				expect(live.delivered.map(message => message.body)).toEqual(kill ? [] : ["news"]);
+				expect(gated.take(id)).toBeUndefined();
+			},
+		);
+
+		// A hand-off the session rejects once an Agent Hub kill stopped the recipient (the worker's link closed) is
+		// that stop: the leg is refused, and nothing is kept for it. Control: the same rejection while the recipient
+		// still runs is a failed leg, kept for a later `wait` of the recipient.
+		it.each([false, true])("a broadcast leg the session rejects, Agent Hub kill during admission: %p", async kill => {
+			const id = "0-Rejecting";
+			const handOff = Promise.withResolvers<void>();
+			const closeLink = Promise.withResolvers<void>();
+			const session = {
+				isStreaming: true,
+				deliverIrcMessage: async () => {
+					handOff.resolve();
+					await closeLink.promise;
+					throw new Error("recipient worker link closed before admission");
+				},
+			} as unknown as AgentSession;
+			registry.register({ id, displayName: "task", kind: "sub", session, status: "running" });
+			const sending = broadcastLeg(id, "news");
+			await handOff.promise;
+			if (kill) {
+				registry.setStatus(id, "aborted");
+				registry.detachSession(id);
+			}
+			closeLink.resolve();
+			expect(await sending).toEqual(
+				kill
+					? { to: id, outcome: "failed", error: expect.stringContaining(STOPPED), stopReason: "stopped" }
+					: { to: id, outcome: "failed", error: "recipient worker link closed before admission" },
+			);
+			expect(bus.take(id)?.body).toBe(kill ? undefined : "news");
+		});
+
+		// A broadcast leg goes to the registration the roster read chose. Another agent registered under the same id
+		// while the bus awaits the lifecycle gate is not that recipient: the leg is refused as removed, the newcomer
+		// gets nothing, and the report names the peer as removed. Control: with no replacement the chosen agent gets it.
+		it.each([false, true])(
+			"a broadcast leg whose recipient another agent replaced during the lifecycle gate, replaced: %p",
+			async replaced => {
+				const id = "0-Chosen";
+				registerFake("Main", "main");
+				const chosen = makeFakeSession();
+				Object.assign(chosen.session, { runStartedAt: Date.now() });
+				registry.register({ id, displayName: "task", kind: "sub", session: chosen.session, status: "running" });
+				const entered = Promise.withResolvers<void>();
+				const proceed = Promise.withResolvers<void>();
+				const lifecycle = {
+					manages: () => true,
+					isParking: () => false,
+					has: (agent: string) => agent === id,
+					ensureLive: async () => {
+						entered.resolve();
+						await proceed.promise;
+						return registry.get(id)?.session;
+					},
+				} as unknown as AgentLifecycleApi;
+				IrcBus.installGlobal(new IrcBus(registry, lifecycle));
+				const sending = executeSend({ registry, senderId: "Main" }, { to: "all", message: "news" });
+				await entered.promise;
+				const replacement = makeFakeSession();
+				if (replaced) {
+					registry.unregister(id);
+					registry.register({
+						id,
+						displayName: "task",
+						kind: "sub",
+						session: replacement.session,
+						status: "idle",
+					});
+				}
+				proceed.resolve();
+				const result = await sending;
+				expect({
+					receipts: result.details?.receipts,
+					named: result.content.some(
+						part => part.type === "text" && part.text.includes("Not sent to 1 removed peer(s)"),
+					),
+					chosen: chosen.delivered.map(message => message.body),
+					replacement: replacement.delivered.map(message => message.body),
+				}).toEqual({
+					receipts: [
+						replaced
+							? { to: id, outcome: "failed", error: expect.stringContaining(STOPPED), stopReason: "removed" }
+							: { to: id, outcome: "injected" },
+					],
+					named: replaced,
+					chosen: replaced ? [] : ["news"],
+					replacement: [],
+				});
+			},
+		);
+
+		// The session can admit a broadcast leg after its own check while an Agent Hub kill lands (a worker's session
+		// answers over RPC). The bus checks the recipient again when the answer comes back: the killed agent does not
+		// run with the leg, and the leg is reported as not sent. Control: with no kill the leg is injected.
+		it.each([false, true])(
+			"a broadcast leg whose agent was killed as its session admitted it, kill: %p",
+			async kill => {
+				const id = "0-Admitting";
+				const live = makeFakeSession();
+				const deliver = live.session.deliverIrcMessage.bind(live.session);
+				live.session.deliverIrcMessage = async (message: IrcMessage) => {
+					const outcome = await deliver(message);
+					if (kill) {
+						registry.setStatus(id, "aborted");
+						registry.detachSession(id);
+					}
+					return outcome;
+				};
+				registry.register({ id, displayName: "task", kind: "sub", session: live.session, status: "running" });
+				expect(await broadcastLeg(id, "news")).toEqual(
+					kill
+						? { to: id, outcome: "failed", error: expect.stringContaining(STOPPED), stopReason: "stopped" }
+						: { to: id, outcome: "injected" },
+				);
+			},
+		);
+
+		// A session that refuses a broadcast leg (`"stopped"`) knows its agent stopped even when this bus's registry
+		// does not show it yet: the leg is reported as not sent, never as a delivery. Control: a direct message the same
+		// session takes is injected.
+		it.each([true, false])("a message the session answers as stopped, broadcast: %p", async broadcast => {
+			const id = "0-Refusing";
+			const live = makeFakeSession();
+			live.setOutcome(broadcast ? "stopped" : "injected");
+			registry.register({ id, displayName: "task", kind: "sub", session: live.session, status: "running" });
+			expect(broadcast ? await broadcastLeg(id, "news") : await send("Main", id, "news")).toEqual(
+				broadcast
+					? { to: id, outcome: "failed", error: expect.stringContaining(STOPPED), stopReason: "stopped" }
+					: { to: id, outcome: "injected" },
+			);
+		});
 	});
 
 	describe("wake-turn replies to broadcasts", () => {
@@ -467,6 +995,8 @@ describe("IRC", () => {
 			attachIrcWakeTurnMonitor(session, { id, agent: wakeAgent });
 			return {
 				wake,
+				/** How many turns a wake started. */
+				turns: () => turns.length,
 				settled: async () => {
 					await Promise.all(turns);
 					await Promise.all(relays);
@@ -496,29 +1026,62 @@ describe("IRC", () => {
 			return { jobManager, delivered };
 		}
 
-		it.each([false, true])(
-			"suppresses broadcast replies but preserves a child yield (yielding: %s)",
-			async yields => {
-				const main = registerFake("Main", "main", "idle");
-				const { jobManager, delivered } = parentJobs();
-				try {
-					const child = registerIdleSubagent("0-A", { parentId: "Main", yields, jobManager });
-					const other = registerIdleSubagent("0-B", { parentId: "Main", jobManager });
-					await executeSend({ registry, senderId: "Main" }, { to: "all", message: "everyone: status" });
-					await child.settled();
-					await other.settled();
-					expect(main.delivered).toEqual([]);
-					expect(delivered).toEqual(yields ? [expect.stringContaining("Not for me.")] : []);
-					if (!yields) {
-						await executeSend({ registry, senderId: "Main" }, { to: "0-A", message: "status?" });
-						await child.settled();
-						expect(delivered).toEqual([expect.stringContaining("Not for me.")]);
-					}
-				} finally {
-					await jobManager.dispose();
-				}
-			},
-		);
+		it("wakes no idle child for a main-agent broadcast and names each as skipped", async () => {
+			const main = registerFake("Main", "main", "idle");
+			const { jobManager, delivered } = parentJobs();
+			try {
+				const a = registerIdleSubagent("0-A", { parentId: "Main", jobManager });
+				const b = registerIdleSubagent("0-B", { parentId: "Main", jobManager });
+				const result = await executeSend(
+					{ registry, senderId: "Main" },
+					{ to: "all", message: "everyone: status" },
+				);
+				expect(result.isError).toBe(false);
+				expect(result.details?.receipts).toEqual([]);
+				expect(result.content[0]).toMatchObject({
+					text: "No running peers to broadcast to.\nNot sent to 2 idle peer(s), because a broadcast starts no agent: 0-A, 0-B. To resume one, message it directly.",
+				});
+				await a.settled();
+				await b.settled();
+				expect([a.turns(), b.turns()]).toEqual([0, 0]);
+				expect(main.delivered).toEqual([]);
+				expect(delivered).toEqual([]);
+			} finally {
+				await jobManager.dispose();
+			}
+		});
+
+		// Control for the row above: the parent's direct message still wakes the idle child, and the woken turn's
+		// output reaches the parent.
+		it("still wakes an idle child for its parent's direct message", async () => {
+			registerFake("Main", "main", "idle");
+			const { jobManager, delivered } = parentJobs();
+			try {
+				const a = registerIdleSubagent("0-A", { parentId: "Main", jobManager });
+				const result = await executeSend({ registry, senderId: "Main" }, { to: "0-A", message: "status?" });
+				expect(result.details?.receipts).toEqual([{ to: "0-A", outcome: "woken" }]);
+				await a.settled();
+				expect(a.turns()).toBe(1);
+				expect(delivered).toEqual([expect.stringContaining("Not for me.")]);
+			} finally {
+				await jobManager.dispose();
+			}
+		});
+
+		it("still delivers a child's own yield from a turn a broadcast leg rode in to its parent, and no reply", async () => {
+			const main = registerFake("Main", "main", "idle");
+			const { jobManager, delivered } = parentJobs();
+			try {
+				const child = registerIdleSubagent("0-A", { parentId: "Main", yields: true, jobManager });
+				// A broadcast leg queued while the child ran can be among the records of a later turn.
+				child.wake([incoming("b-1", "Main", { broadcast: true })]);
+				await child.settled();
+				expect(main.delivered).toEqual([]);
+				expect(delivered).toEqual([expect.stringContaining("Not for me.")]);
+			} finally {
+				await jobManager.dispose();
+			}
+		});
 
 		it("relays once to a sender whose direct message shares the wake with its broadcast", async () => {
 			const sender = registerFake("0-C", "sub", "idle");
@@ -583,6 +1146,69 @@ describe("IRC", () => {
 			const event = await ircEvent;
 			expect(event.type).toBe("irc_message");
 		});
+		// A broadcast starts no agent: a leg that reaches a session whose run ended after the send goes into its
+		// conversation without a turn. Control: a direct message to an idle session still wakes it.
+		it.each([true, false])("a message that reaches an idle session, broadcast: %p", async broadcast => {
+			const { session, promptSpy } = realSession();
+			const message = inbound("m-1", "everyone: status", broadcast ? { broadcast: true } : {});
+			expect(await session.deliverIrcMessage(message)).toBe(broadcast ? "injected" : "woken");
+			if (broadcast) {
+				await session.waitForIdle();
+				expect(session.ircWakesPending).toBe(false);
+				expect(promptSpy).not.toHaveBeenCalled();
+				const kept = session.agent.state.messages.filter(
+					record => record.role === "custom" && record.customType === "irc:incoming",
+				);
+				expect(kept).toMatchObject([{ details: { id: "m-1", from: "0-Peer", broadcast: true } }]);
+				return;
+			}
+			await until(() => promptSpy.mock.calls.length > 0, "the direct message's wake turn to start");
+			expect(promptSpy).toHaveBeenCalledTimes(1);
+			expect(promptSpy.mock.calls[0]![0]).toMatchObject([{ customType: "irc:incoming", details: { id: "m-1" } }]);
+		});
+
+		// The bus checks a broadcast leg's recipient before it calls the session, but that call can wait for the
+		// session's admission (a worker's RPC) while an Agent Hub kill or a park stops the agent. The session checks its
+		// agent again in the step that would queue the leg. A park still in flight is no stop there: it may keep the
+		// agent, and the bus waits it out after the hand-off. A direct message is still taken; with no change the leg is.
+		it.each(["none", "aborted", "parked", "unregistered", "parking"] as const)(
+			"admits a broadcast leg only while its agent runs, agent change: %s",
+			async change => {
+				const id = "0-Me";
+				const session = new AgentSession({
+					agent: new Agent({ initialState: { systemPrompt: ["system prompt"], messages: [], tools: [] } }),
+					sessionManager: SessionManager.inMemory("/tmp"),
+					settings: Settings.isolated({ "compaction.enabled": false }),
+					modelRegistry: {} as never,
+					agentId: id,
+					agentRegistry: registry,
+				});
+				sessions.push(session);
+				Object.defineProperty(session, "isStreaming", { value: true, configurable: true });
+				registry.register({ id, displayName: "task", kind: "sub", session, status: "idle" });
+				const lifecycle = AgentLifecycleManager.global();
+				lifecycle.adopt(id, { idleTtlMs: 0 });
+				const disposing = Promise.withResolvers<void>();
+				vi.spyOn(session, "dispose").mockImplementation(() => disposing.promise);
+				let parking: Promise<void> | undefined;
+				if (change === "aborted" || change === "parked") registry.setStatus(id, change);
+				if (change === "unregistered") registry.unregister(id);
+				if (change === "parking") {
+					parking = lifecycle.park(id);
+					expect(lifecycle.isParking(id)).toBe(true);
+				}
+				try {
+					const leg = session.deliverIrcMessage(inbound("b-1", "everyone: status", { broadcast: true }));
+					const direct = session.deliverIrcMessage(inbound("d-1", "status?"));
+					expect(await leg).toBe(change === "none" || change === "parking" ? "injected" : "stopped");
+					expect(await direct).toBe("injected");
+					expect(session.hasQueuedIrcFrom("0-Peer")).toBe(true);
+				} finally {
+					disposing.resolve();
+					await parking;
+				}
+			},
+		);
 		it("defers an idle wake while a pooled yield contract is installed", async () => {
 			const { session, promptSpy } = realSession();
 			vi.spyOn(session, "proposeHeadRefresh").mockResolvedValue(undefined);

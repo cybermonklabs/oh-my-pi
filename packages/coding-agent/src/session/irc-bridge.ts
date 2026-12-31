@@ -290,8 +290,9 @@ export class IrcBridge {
 		const fromParent = parentId === msg.from;
 		// A subagent's result answers its parent, and its run may be waiting on its
 		// own descendants, whose questions it must see in-run. Anyone else's
-		// message, or a broadcast leg, gets a turn of its own: a broadcast asks
-		// everyone, so answering it must never replace a finished report.
+		// message gets a turn of its own, and a broadcast leg goes into the
+		// conversation after the result without one: neither may replace a
+		// finished report.
 		let fromDescendant = false;
 		const seen = new Set<string>();
 		for (
@@ -392,7 +393,9 @@ export class IrcBridge {
 			}
 			return "injected";
 		}
-		if (this.#host.planModeEnabled()) {
+		// A broadcast starts no agent: a leg that reaches a session no longer streaming (its run ended after the
+		// send) goes into the conversation without a turn, which the session's next turn reads.
+		if (msg.broadcast === true || this.#host.planModeEnabled()) {
 			this.#host.recordIdle({
 				make: () => this.#host.agent.appendMessage(record),
 				save: () => this.#host.sessionManager.appendCustomMessage(record),

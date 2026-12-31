@@ -295,7 +295,7 @@ import {
 } from "../internal-urls";
 import { type ChainJudge, hasNativeJudge, journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
 import { IrcBus } from "../irc/bus";
-import type { IrcMessage } from "../irc/irc-types";
+import type { IrcMessage, IrcSessionDelivery } from "../irc/irc-types";
 import { agentMesh } from "../irc/mesh";
 import type { JobWidgetEntry } from "../tools/details/job-widget";
 import type { DaemonCompletionEvent } from "../daemon/protocol";
@@ -3086,7 +3086,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** IRC records that arrive after the loop's final aside poll — or while an abort skipped that
 	 *  poll — land in pending IRC queues with no loop left to drain them; the queued-message drain's
 	 *  gate (agent.hasQueuedMessages()) does not count peer IRC interrupts. Once idle, wake a turn so
-	 *  the agent responds to the peer. Skip only when a queued steer/follow-up will itself drive a
+	 *  the agent responds to the peer; a broadcast leg goes into context without one
+	 *  (#strandedRecordWakes). Skip only when a queued steer/follow-up will itself drive a
 	 *  resume turn whose aside poll already consumes these (no double-wake). */
 	#resumeStrandedIrcAsides(): void {
 		try {
@@ -3245,6 +3246,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// with `triggerTurn` does, so neither plan mode nor a user interrupt, before or after the
 		// send, folds it: a user who does not want that turn interrupts it once it runs.
 		if (this.#turnRequestingAsides.has(record)) return true;
+		// A broadcast starts no agent. A broadcast leg still queued when the run ends (it came after the
+		// run's last aside poll, or a kill or stop skipped that poll) goes into the conversation without a
+		// turn, also when the agent finished or was killed. A direct message stranded the same way keeps
+		// its turn.
+		if (record.role === "custom" && record.customType === "irc:incoming" && isRecord(record.details)) {
+			if (record.details.broadcast === true) return false;
+		}
 		// Plan mode: fold stranded IRC asides into context without waking an
 		// autonomous turn. Convergence to ask/resolve stays user-driven.
 		if (this.#planModeState?.enabled) return false;
@@ -23478,10 +23486,37 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#irc.hasInterrupts();
 	}
 
-	/** Delivers an IRC message into this recipient session. */
-	deliverIrcMessage(msg: IrcMessage): Promise<"injected" | "woken"> {
+	/**
+	 * Delivers an IRC message into this recipient session. A broadcast leg is refused (`"stopped"`) once this
+	 * session's agent stopped running ({@link #stoppedForBroadcast}), checked in the step that would queue it.
+	 */
+	deliverIrcMessage(msg: IrcMessage): Promise<IrcSessionDelivery> {
+		// A broadcast starts no agent. The bus checks the recipient before it calls here, but this call can
+		// wait for admission (a worker's RPC) while an Agent Hub kill or a park stops the agent.
+		if (msg.broadcast === true && this.#stoppedForBroadcast()) {
+			logger.debug("IRC broadcast leg refused: its agent stopped running", {
+				from: msg.from,
+				to: msg.to,
+				id: msg.id,
+			});
+			return Promise.resolve("stopped");
+		}
 		// The sender's context is active here; the delivery is the recipient's work.
 		return this.#inLogContext(() => this.#irc.deliver(msg));
+	}
+
+	/**
+	 * Whether this session's agent stopped running, as its registry records it: killed (`aborted`), parked, or no
+	 * longer registered. A park still in flight is not a stop here: a park decides only after a yield whether it takes
+	 * the agent, and the bus waits it out once the session admits the leg. A session with no agent id or registry has
+	 * no such record and never reads as stopped.
+	 */
+	#stoppedForBroadcast(): boolean {
+		const registry = this.#agentRegistry;
+		const agentId = this.#agentId;
+		if (!registry || !agentId) return false;
+		const ref = registry.get(agentId);
+		return !ref || ref.status === "aborted" || ref.status === "parked";
 	}
 
 	/** Recognizes parent IRC steering at message consumption, without promoting queued requests. */
