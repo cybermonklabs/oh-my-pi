@@ -2666,6 +2666,10 @@ export class SessionManager {
 	#diskTail: Promise<void> = Promise.resolve();
 	#diskFailure: Error | undefined;
 	#diskFailureLogged = false;
+	/** An observer has been told of the current failure episode, so its end is told too. */
+	#diskFailureTold = false;
+	/** When the first write of the current failure episode was refused, in Unix milliseconds. */
+	#diskFailureSince: number | undefined;
 	/** Lease check timeouts already latched, which the store's drain can hand out again. */
 	readonly #notedLockTimeouts = new WeakSet<Error>();
 	/** FIFO reservation for atomic batches and authoritative recovery. */
@@ -2724,7 +2728,8 @@ export class SessionManager {
 	#breadcrumbFresh = false;
 	#sessionNameChangedCallbacks = new Set<() => void>();
 	#locationChangedCallbacks = new Set<() => void>();
-	#persistenceErrorCallbacks = new Set<(error: Error) => void>();
+	#persistenceErrorCallbacks = new Set<(error: Error, since: number) => void>();
+	#persistenceRecoveredCallbacks = new Set<() => void>();
 	#persistenceNoticeCallbacks = new Map<(notice: SessionStorageNotice) => void, boolean>();
 	/** Move history plus the current incomplete-archive latch, replayed to eligible subscribers. */
 	#persistenceNotices: SessionStorageNotice[] = [];
@@ -2988,20 +2993,25 @@ export class SessionManager {
 	}
 
 	#clearDiskError(): void {
+		const told = this.#diskFailureTold;
+		this.#diskFailureTold = false;
 		this.#diskFailure = undefined;
 		this.#diskFailureLogged = false;
+		this.#diskFailureSince = undefined;
 		if (!this.#heldBasis) this.#leaveStoreQueue();
 		this.#unreadFile = undefined;
 		this.#endLockWait();
+		if (!told) return;
+		for (const observer of this.#persistenceRecoveredCallbacks) this.#invokePersistenceObserver(observer);
 	}
 
 	/**
 	 * Deliver one failure or notice to a single observer. Observer failures are
 	 * swallowed: a host surface that throws must not corrupt session teardown.
 	 */
-	#invokePersistenceObserver<T>(observer: (value: T) => void, value: T): void {
+	#invokePersistenceObserver<T extends unknown[]>(observer: (...values: T) => void, ...values: T): void {
 		try {
-			observer(value);
+			observer(...values);
 		} catch (callbackError) {
 			logger.warn("Session persistence observer failed", {
 				error: toError(callbackError).message,
@@ -3010,7 +3020,13 @@ export class SessionManager {
 	}
 
 	#notifyPersistenceErrorObservers(error: Error): void {
-		for (const observer of this.#persistenceErrorCallbacks) this.#invokePersistenceObserver(observer, error);
+		for (const observer of this.#persistenceErrorCallbacks) this.#tellPersistenceError(observer, error);
+	}
+
+	#tellPersistenceError(observer: (error: Error, since: number) => void, error: Error): void {
+		this.#diskFailureTold = true;
+		this.#diskFailureSince ??= Date.now();
+		this.#invokePersistenceObserver(observer, error, this.#diskFailureSince);
 	}
 
 	/**
@@ -3049,6 +3065,7 @@ export class SessionManager {
 			this.#notedLockTimeouts.add(error);
 		}
 		if (!(this.#diskFailure instanceof SessionPersistenceIndeterminateError)) this.#diskFailure = error;
+		this.#diskFailureSince ??= Date.now();
 		// Only an outage waits for the store to accept writes again. A
 		// permission refusal, a conflict or any other failure of a live session
 		// does not end when another session's write lands: it leaves the queue,
@@ -11215,14 +11232,26 @@ export class SessionManager {
 	 * A failure latched before this call — a store that failed on its first write,
 	 * before the host wired its observer — is replayed to the new subscriber.
 	 * Without the replay the host sees only a dispose rejection it cannot
-	 * attribute to persistence (issue #11493).
+	 * attribute to persistence (issue #11493). `since` is when the first write
+	 * of the episode was refused, in Unix milliseconds.
 	 */
-	onPersistenceError(cb: (error: Error) => void): () => void {
+	onPersistenceError(cb: (error: Error, since: number) => void): () => void {
 		this.#persistenceErrorCallbacks.add(cb);
 		const latched = this.getPersistenceFailure();
-		if (latched) this.#invokePersistenceObserver(cb, latched);
+		if (latched) this.#tellPersistenceError(cb, latched);
 		return () => {
 			this.#persistenceErrorCallbacks.delete(cb);
+		};
+	}
+
+	/**
+	 * Subscribe to the end of a failure that {@link onPersistenceError} reported: the store holds every entry
+	 * again, or the session left that file for another one.
+	 */
+	onPersistenceRecovered(cb: () => void): () => void {
+		this.#persistenceRecoveredCallbacks.add(cb);
+		return () => {
+			this.#persistenceRecoveredCallbacks.delete(cb);
 		};
 	}
 

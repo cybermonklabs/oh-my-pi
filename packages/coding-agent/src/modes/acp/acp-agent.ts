@@ -480,7 +480,12 @@ function steeringQueueFromMeta(meta: unknown): "steering" | "followUp" {
 }
 
 type AcpLifetimeNotification = {
-	method: "_omp/compaction/start" | "_omp/compaction/end" | "_omp/retry/start" | "_omp/retry/end";
+	method:
+		| "_omp/compaction/start"
+		| "_omp/compaction/end"
+		| "_omp/retry/start"
+		| "_omp/retry/end"
+		| "_omp/session/persistence";
 	params: Record<string, unknown>;
 };
 
@@ -2671,9 +2676,23 @@ export class AcpAgent implements Agent {
 			},
 			{ includeArchive: true },
 		);
+		const persistence = (state: { failed: boolean; error?: string; since?: number }): void =>
+			this.#deliverLifetimeNotification(record, {
+				method: "_omp/session/persistence",
+				params: { sessionId: record.protocolSessionId, ...state },
+			});
+		// Subscribed only now, so a failure from before the client knew the session is replayed to it here.
+		const unsubscribeFailures = record.session.sessionManager.onPersistenceError((error, since) =>
+			persistence({ failed: true, error: error.message, since }),
+		);
+		const unsubscribeRecoveries = record.session.sessionManager.onPersistenceRecovered(() =>
+			persistence({ failed: false }),
+		);
 		record.lifetimeUnsubscribe = () => {
 			unsubscribeEvents?.();
 			unsubscribeNotices();
+			unsubscribeFailures();
+			unsubscribeRecoveries();
 		};
 		const pending = record.pendingLifetimeNotifications;
 		record.pendingLifetimeNotifications = undefined;
