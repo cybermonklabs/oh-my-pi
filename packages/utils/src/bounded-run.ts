@@ -14,7 +14,9 @@
  * and could reap the command. The command's argv and environment travel as plain values under prefixed names, and
  * only the command gets them.
  */
+import * as fs from "node:fs";
 import { Process } from "@oh-my-pi/pi-natives";
+import { TempDir } from "./temp";
 
 /** The environment variable that carries a run's spec to its supervisor. */
 const SPEC_ENV = "OMP_BOUNDED_RUN_SPEC";
@@ -55,6 +57,12 @@ export interface BoundedRunOptions {
 	cwd: string;
 	/** The command's environment; defaults to `Bun.env`, which holds what omp loads from `.env` files. */
 	env?: Record<string, string | undefined>;
+	/**
+	 * Bytes the command reads on its stdin; without them its stdin is `/dev/null`. On Linux and macOS the host writes
+	 * them to a file in a private temporary directory, which the supervisor opens as the command's stdin, and removes
+	 * it once the run settles; elsewhere they go through a pipe.
+	 */
+	stdin?: string | Uint8Array;
 	/** An abort asks for a polite stop: SIGTERM to the command's process group, a grace, then SIGKILL. */
 	signal?: AbortSignal;
 	/**
@@ -124,6 +132,8 @@ interface SupervisorSpec {
 	maxTreeRssBytes: number;
 	graceMs: number;
 	hostPid: number;
+	/** The file the command reads as its stdin, in place of `/dev/null`. */
+	stdinPath?: string;
 }
 
 /** The supervisor's report. */
@@ -193,15 +203,15 @@ const DARWIN_LIBC = ["/usr/lib/libSystem.B.dylib"];
 /**
  * Build the supervisor script, run as `bun --config=/dev/null --no-env-file -e <script>` with `BUN_BE_BUN=1`.
  *
- * The supervisor installs every handler before its first turn of the event loop, starts the command with
- * `posix_spawnp` in a new process group (stdin `/dev/null`, stdout and stderr its own, which are the host's pipes; all
- * signals back to their default action and none blocked), and runs one stop state machine: `starting`, `running`,
- * `polite`, `hard`, `reporting`. Its only `kill` calls, all in `send`, are a SIGTERM to the group at most once and a
- * SIGKILL to the group and to the command's pid at the start of the hard stop, each only if a non-reaping `waitid` in
- * the same synchronous block confirms the command is still its unreaped child, and (Linux) a SIGKILL to a pid that
- * such a `waitid` confirms is its own child. A failed pass of the hard stop's sweep (an error, or a /proc that cannot
- * be listed) is tried again; after 20 failed passes the supervisor reports failure. Its timers read the monotonic
- * clock.
+ * The supervisor installs every handler before its first turn of the event loop, starts the command with `posix_spawnp`
+ * in a new process group (stdin the run's stdin file or `/dev/null`, stdout and stderr its own, which are the host's
+ * pipes; all signals back to their default action and none blocked), and runs one stop state machine: `starting`,
+ * `running`, `polite`, `hard`, `reporting`. Its only `kill` calls, all in `send`, are a SIGTERM to the group at most
+ * once and a SIGKILL to the group and to the command's pid at the start of the hard stop, each only if a non-reaping
+ * `waitid` in the same synchronous block confirms the command is still its unreaped child, and (Linux) a SIGKILL to a
+ * pid that such a `waitid` confirms is its own child. A failed pass of the hard stop's sweep (an error, or a /proc that
+ * cannot be listed) is tried again; after 20 failed passes the supervisor reports failure. Its timers read the
+ * monotonic clock.
  *
  * @internal Exported for tests, which pass hooks.
  */
@@ -618,8 +628,9 @@ function spawnCommand(argv, env) {
 	check(libc.posix_spawn_file_actions_init(actions), "posix_spawn_file_actions_init");
 	check(libc.posix_spawnattr_init(attr), "posix_spawnattr_init");
 	try {
-		const devNull = cstr("/dev/null");
-		check(libc.posix_spawn_file_actions_addopen(actions, 0, devNull, 0, 0), "posix_spawn_file_actions_addopen");
+		// Opened O_RDONLY (flags 0): the run's stdin file, or /dev/null.
+		const stdinPath = cstr(spec.stdinPath ?? "/dev/null");
+		check(libc.posix_spawn_file_actions_addopen(actions, 0, stdinPath, 0, 0), "posix_spawn_file_actions_addopen");
 		let flags = 0x02 | 0x04 | 0x08; // POSIX_SPAWN_SETPGROUP | SETSIGDEF | SETSIGMASK
 		if (darwin) {
 			// Close every descriptor but the ones named here: Darwin has no O_CLOEXEC default on inherited fds.
@@ -1032,12 +1043,15 @@ function runSupervised(argv: string[], options: BoundedRunOptions): Promise<Boun
 	const { signal, testHooks } = options;
 	const graceMs = options.graceMs ?? DEFAULT_GRACE_MS;
 	const commandEnv = options.env ?? Bun.env;
+	// The command's stdin bytes go in a file of a temporary directory, which goes once the run settles.
+	const stdinDir = options.stdin === undefined ? undefined : TempDir.createSync("omp-run-stdin-");
 	const spec: SupervisorSpec = {
 		cwd: options.cwd,
 		timeoutMs: options.timeoutMs,
 		maxTreeRssBytes: options.maxTreeRssBytes,
 		graceMs,
 		hostPid: process.pid,
+		stdinPath: stdinDir?.join("stdin"),
 	};
 	// The supervisor's own environment holds none of the caller's variables but PATH, which posix_spawnp searches.
 	const env: Record<string, string> = { BUN_BE_BUN: "1", [SPEC_ENV]: JSON.stringify(spec) };
@@ -1051,22 +1065,30 @@ function runSupervised(argv: string[], options: BoundedRunOptions): Promise<Boun
 	const report = Promise.withResolvers<DoneMessage>();
 	let done: DoneMessage | undefined;
 	// Synchronous up to here and through the spawn, so the supervisor exists when this function returns.
-	const proc = Bun.spawn([process.execPath, ...SUPERVISOR_BUN_FLAGS, "-e", script], {
-		cwd: SUPERVISOR_CWD,
-		env,
-		stdin: "ignore",
-		stdout: "pipe",
-		stderr: "pipe",
-		detached: true,
-		windowsHide: true,
-		serialization: "json",
-		ipc(message) {
-			if (message?.t !== "done" || done) return;
-			done = message as DoneMessage;
-			report.resolve(done);
-			trySend({ t: "ack" });
-		},
-	});
+	let proc: Bun.Subprocess<"ignore", "pipe", "pipe">;
+	try {
+		// Only this user can enter the directory (`mkdtemp`) and read the file.
+		if (spec.stdinPath) fs.writeFileSync(spec.stdinPath, options.stdin ?? "", { mode: 0o600, flag: "wx" });
+		proc = Bun.spawn([process.execPath, ...SUPERVISOR_BUN_FLAGS, "-e", script], {
+			cwd: SUPERVISOR_CWD,
+			env,
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+			detached: true,
+			windowsHide: true,
+			serialization: "json",
+			ipc(message) {
+				if (message?.t !== "done" || done) return;
+				done = message as DoneMessage;
+				report.resolve(done);
+				trySend({ t: "ack" });
+			},
+		});
+	} catch (error) {
+		stdinDir?.[Symbol.dispose]();
+		throw error;
+	}
 	const trySend = (message: object) => {
 		try {
 			proc.send(message);
@@ -1125,6 +1147,7 @@ function runSupervised(argv: string[], options: BoundedRunOptions): Promise<Boun
 		} finally {
 			clearTimeout(backstopTimer);
 			signal?.removeEventListener("abort", onAbort);
+			stdinDir?.[Symbol.dispose]();
 		}
 	})();
 
@@ -1178,12 +1201,13 @@ export async function runWithoutSupervisor(
 	options: BoundedRunOptions,
 	pin: (pid: number) => TreeHandle | null = pid => Process.fromPid(pid),
 ): Promise<BoundedRunResult> {
-	let proc: Bun.Subprocess<"ignore", "pipe", "pipe">;
+	let proc: Bun.Subprocess<"ignore" | Buffer, "pipe", "pipe">;
 	try {
 		proc = Bun.spawn(argv, {
 			cwd: options.cwd,
 			env: options.env ?? Bun.env,
-			stdin: "ignore",
+			// Bun writes the bytes through a pipe as the command reads them.
+			stdin: options.stdin === undefined ? "ignore" : Buffer.from(options.stdin),
 			stdout: "pipe",
 			stderr: "pipe",
 			windowsHide: true,

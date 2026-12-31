@@ -2148,6 +2148,95 @@ describe.skipIf(!linux)("A16: group mode", () => {
 	);
 });
 
+// The bytes a run gives its command on stdin (`stdin`).
+describe.skipIf(!linux)("A30: a run's stdin bytes", () => {
+	/** More than a pipe's buffer holds, with characters of every UTF-8 length. */
+	const INPUT = "a ß € 😀\n".repeat(16 * 1024);
+	/** Prints the path of its stdin and the modes of its directory and of it to stderr, then copies stdin to stdout. */
+	const COPY_STDIN = `f=$(readlink /proc/$$/fd/0); echo "$f" >&2; stat -c %a "$(dirname "$f")" "$f" >&2; exec cat`;
+
+	// Planted faults: (a) the supervisor opens /dev/null in place of the stdin file; (b) the stdin file is not removed
+	// when the run settles.
+	test("reach the command whole, through a file only this user can read, which is gone once the run settles", async () => {
+		const { env } = fixture("a30");
+		const outcome = await settleWithin(
+			runBounded(["sh", "-c", COPY_STDIN], options(env, {}, { stdin: INPUT })),
+			5_000,
+		);
+		expect(outcome.status).toBe("fulfilled");
+		const result = outcome.status === "fulfilled" ? outcome.value : undefined;
+		const [file = "", dirMode, fileMode] = result?.stderr.trim().split("\n") ?? [];
+		expect({
+			exit: result?.exit,
+			length: result?.stdout.length,
+			same: result?.stdout === INPUT,
+			dirMode,
+			fileMode,
+		}).toEqual({ exit: { code: 0 }, length: INPUT.length, same: true, dirMode: "700", fileMode: "600" });
+		expect(path.basename(file)).toBe("stdin");
+		expect(fs.existsSync(path.dirname(file))).toBe(false);
+	}, 30_000);
+
+	// Planted fault: the stdin file is not removed when the run settles.
+	test("are removed with their file when a cancel ends the run", async () => {
+		const { env, file } = fixture("a30-cancel");
+		const named = file("stdin-path");
+		const controller = new AbortController();
+		const run = runBounded(
+			["sh", "-c", `readlink /proc/$$/fd/0 > "$1.tmp" && mv "$1.tmp" "$1"; exec sleep 600`, "sh", named],
+			options(env, {}, { stdin: INPUT, signal: controller.signal }),
+		);
+		await waitForFile(named);
+		const stdinFile = fs.readFileSync(named, "utf8").trim();
+		// Control: the file the command reads is there while it runs.
+		expect(fs.readFileSync(stdinFile, "utf8")).toBe(INPUT);
+
+		controller.abort(new Error("the caller ended"));
+		const outcome = await settleWithin(run, 5_000);
+
+		expect(outcome).toMatchObject({ status: "fulfilled", value: { stopped: "cancel" } });
+		expect(fs.existsSync(path.dirname(stdinFile))).toBe(false);
+	}, 30_000);
+
+	// Control for the tests above: a run given no stdin bytes gives its command /dev/null.
+	test("give way to /dev/null when the run is given none", async () => {
+		const { env } = fixture("a30-none");
+		const outcome = await settleWithin(runBounded(["sh", "-c", "readlink /proc/$$/fd/0"], options(env, {})), 5_000);
+		expect(outcome).toMatchObject({ status: "fulfilled", value: { stdout: "/dev/null\n", exit: { code: 0 } } });
+	}, 30_000);
+
+	// Planted fault: a supervisor that cannot start leaves the stdin file behind.
+	test("are removed with their file when the supervisor cannot start", () => {
+		const { env } = fixture("a30-no-supervisor");
+		let stdinFile = "";
+		let existed = false;
+		const spawn = spyOn(Bun, "spawn").mockImplementation(((_cmd: string[], spawnOptions?: BunSpawnOptions) => {
+			stdinFile = JSON.parse(spawnOptions?.env?.OMP_BOUNDED_RUN_SPEC ?? "{}").stdinPath ?? "";
+			existed = fs.existsSync(stdinFile);
+			throw new Error("the supervisor's exec failed");
+		}) as unknown as typeof Bun.spawn);
+		try {
+			expect(() => runBounded(["cat"], options(env, {}, { stdin: INPUT }))).toThrow("the supervisor's exec failed");
+		} finally {
+			spawn.mockRestore();
+		}
+		expect({ existed, left: fs.existsSync(path.dirname(stdinFile)) }).toEqual({ existed: true, left: false });
+	});
+
+	// Planted fault: the run without a supervisor (Windows) gives its command no stdin.
+	test("reach the command whole on the path without a supervisor", async () => {
+		const { env } = fixture("a30-without-supervisor");
+		const outcome = await settleWithin(runWithoutSupervisor(["cat"], options(env, {}, { stdin: INPUT })), 5_000);
+		expect(outcome.status).toBe("fulfilled");
+		const result = outcome.status === "fulfilled" ? outcome.value : undefined;
+		expect({ exit: result?.exit, length: result?.stdout.length, same: result?.stdout === INPUT }).toEqual({
+			exit: { code: 0 },
+			length: INPUT.length,
+			same: true,
+		});
+	}, 30_000);
+});
+
 describe("runBounded before it starts", () => {
 	test("a signal already aborted starts nothing", async () => {
 		const { env, file } = fixture("pre-aborted");
