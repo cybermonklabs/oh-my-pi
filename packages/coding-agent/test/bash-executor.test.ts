@@ -783,12 +783,20 @@ describe("executeBash", () => {
 	);
 
 	itUnix("returns a real PID for background external commands", async () => {
-		// Redirected so the job does not hold the output pipe open.
-		const result = await run(`${shellQuote(sleepBin)} 30 >/dev/null 2>&1 & echo $!`);
-		const pid = Number.parseInt(result.output.trim(), 10);
-		expect(pid).toBeGreaterThan(0);
-		expect(isAlive(pid)).toBe(true);
-		killPid(pid);
+		// Redirected so the job does not hold the output pipe open. Its own session: the shell reports the job this
+		// row kills ("Killed") before the next command that session reads, and the other rows share the default one.
+		// The row drops that session's shell at its end, as the next row does, so it outlives no row.
+		const sessionKey = "background-pid";
+		let pid = 0;
+		try {
+			const result = await run(`${shellQuote(sleepBin)} 30 >/dev/null 2>&1 & echo $!`, { sessionKey });
+			pid = Number.parseInt(result.output.trim(), 10);
+			expect(pid).toBeGreaterThan(0);
+			expect(isAlive(pid)).toBe(true);
+		} finally {
+			if (pid > 0) killPid(pid);
+			releaseShellSessions(sessionKey);
+		}
 	});
 
 	itUnix("keeps the notice of an earlier command's killed job out of a later command's output", async () => {
