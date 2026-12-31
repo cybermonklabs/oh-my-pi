@@ -68,6 +68,7 @@
 
 ### Fixed
 
+- `gh` and `glab` get the environment of the moment they run, so a variable that a session hook set, such as `OMP_SESSION_ID`, reaches them
 - A subagent revived from its transcript has its session's Hindsight or Mnemopi memory again, so `recall`, `retain` and `reflect` work in it
 - A turn whose model has no fallback waits out a gateway's 429 that states its wait and carries `x-should-retry: false`, instead of ending after one request
 - `async.maxJobs` at `0` or less means no limit on running background jobs, and a value above 100 counts as written. v19.9.0 reads `0` as one job at a time and everything above 100 as 100.
