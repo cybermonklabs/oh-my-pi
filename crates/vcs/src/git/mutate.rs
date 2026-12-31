@@ -951,6 +951,11 @@ impl GitRepo {
 				"destination already exists and is not empty",
 			));
 		}
+		// The spellings git is given for the tree and its `.git`, read before
+		// anything is made, so a destination git cannot be given leaves the
+		// filesystem as it was.
+		super::git_path("git worktree add", path)?;
+		super::git_path("git worktree add", &path.join(".git"))?;
 		if options.keep_changes {
 			if !self.has_worktree() {
 				return Err(Error::backend(
@@ -2665,7 +2670,13 @@ fn copy_worktree_path(source: &Path, target: &Path, relative: &gix::bstr::BStr) 
 fn git_metadata_path(path: &Path) -> Cow<'_, str> {
 	let display = path.to_string_lossy();
 	if cfg!(windows) {
-		Cow::Owned(display.replace('\\', "/"))
+		// The text git_path gives git: a verbatim spelling in the plain one
+		// that names the same directory. worktree_add refuses a destination
+		// with none before it makes anything.
+		super::git_path("git worktree add", path).map_or_else(
+			|_| Cow::Owned(display.replace('\\', "/")),
+			|text| Cow::Owned(text.to_string_lossy().into_owned()),
+		)
 	} else {
 		display
 	}
