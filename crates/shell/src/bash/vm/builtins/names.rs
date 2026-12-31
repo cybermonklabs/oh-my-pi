@@ -308,11 +308,8 @@ fn hashed(ctx: &mut Ctx<'_, '_>, name: &[u8]) -> Result<Option<BString>, Need> {
 	};
 	let shown = phash_search(ctx, name, path.clone(), hits)?;
 	// After the probes, and once: a later probe runs the builtin again.
-	ctx.once(|ctx| {
-		let rec = Record::CmdHash { path, hits: Record::cmd_hit(hits) };
-		ctx.store_record(KeyBuf::CmdHash(name.into()), Some(rec));
-		Ok::<(), Need>(())
-	})?;
+	let rec = Record::CmdHash { path, hits: Record::cmd_hit(hits) };
+	ctx.store_record(KeyBuf::CmdHash(name.into()), Some(rec));
 	Ok(shown)
 }
 
