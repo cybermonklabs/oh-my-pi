@@ -3674,7 +3674,12 @@ function ensureUniqueToolCallIds(message: ToolCallIdsRepairedCarrier, dispatched
  * tool schema and written back to `toolCall.arguments`; run before
  * `message_start`/`message_end` (the streamed path) that makes the revision the
  * single source of truth — history, execution events, persistence, provider
- * replay, concurrency scheduling, and `tool.execute` all agree. Id repair in
+ * replay, concurrency scheduling, and `tool.execute` all agree. A copy of the
+ * model's arguments, taken before the hook runs, moves to
+ * `toolCall.originalArguments` when the hook returned a revision or changed
+ * the call's arguments in place; a call prepared again (a retry, in process or
+ * read back from storage) starts from it, so the hook sees what the model sent
+ * and its revision applies once. Id repair in
  * {@link ensureUniqueToolCallIds} follows the same rule. Failures are recorded
  * per call and surfaced by `executeToolCalls` at the record's scheduled slot.
  */
@@ -3692,6 +3697,12 @@ async function prepareToolCallDispatch(
 	for (const toolCall of assistantMessage.content) {
 		if (toolCall.type !== "toolCall") continue;
 		if ((toolCall as CursorExecResolvedCarrier)[kCursorExecResolved] === true) continue;
+		if (toolCall.originalArguments !== undefined) {
+			// A copy: the replies emitted before this retry share the saved object, and a hook may change its
+			// arguments in place.
+			toolCall.arguments = structuredClone(toolCall.originalArguments);
+			delete toolCall.originalArguments;
+		}
 		const tool = resolveToolForCall(context.tools, toolCall, resolveFallbackTool);
 		// A host fallback accepts aliases (`recal`, a mis-separated MCP name)
 		// that providers reject when replayed as a function-call name.
@@ -3737,6 +3748,9 @@ async function prepareToolCallDispatch(
 		if (observableArgs === undefined) continue;
 		entry.args = observableArgs;
 		if (!beforeToolCall || !tool) continue;
+		// What the model sent, out of the hook's reach: validation can hand the hook the call's own `arguments`
+		// object, and the hook also gets the call.
+		const sent = structuredClone(toolCall.arguments);
 		let beforeResult: BeforeToolCallResult | undefined;
 		try {
 			beforeResult = await beforeToolCall(
@@ -3748,6 +3762,9 @@ async function prepareToolCallDispatch(
 			// aborting the batch — rethrown inside the execution span in runTool.
 			entry.prepareError = e;
 			continue;
+		} finally {
+			// A hook that changed the call's arguments in place revised them as well.
+			if (!Bun.deepEquals(toolCall.arguments, sent)) toolCall.originalArguments = sent;
 		}
 		if (beforeResult?.block) {
 			entry.blocked = true;
@@ -3766,7 +3783,8 @@ async function prepareToolCallDispatch(
 			if (revised === undefined) continue;
 			// Bake the revision into the message itself. On the streamed path this
 			// precedes every consumer snapshot, so there is exactly one version of
-			// the call anywhere downstream.
+			// the call anywhere downstream; the model's own stays beside it.
+			toolCall.originalArguments = sent;
 			toolCall.arguments = beforeResult.args;
 			entry.args = revised;
 		}

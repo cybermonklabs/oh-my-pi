@@ -9,6 +9,7 @@ import type {
 	ToolResultMessage,
 	UserContentBlock,
 } from "@oh-my-pi/pi-ai";
+import { withoutOriginalArguments } from "@oh-my-pi/pi-ai/utils/original-arguments";
 import { dropReasoningDetailsEnvelopes, isReasoningSourceSignature } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { JsonValue, SecretObfuscator } from "./obfuscator";
@@ -1073,10 +1074,13 @@ function obfuscateMessageBatch(obfuscator: SecretObfuscator, messages: Message[]
 		}
 		if (current.role !== "user" && current.role !== "toolResult" && current.role !== "developer") {
 			if (current.role !== "assistant") return current;
-			const content = transformAssistantReplayText(current.content, text =>
-				obfuscator.stripUnsafeFriendlyPlaceholderPrefixes(
-					obfuscator.obfuscate(text, sharedRegexSecretValues),
-					sharedRegexSecretValues,
+			// The redaction covers `arguments`, not the model's arguments from before a hook revised them: those stay off.
+			const content = withoutOriginalArguments(
+				transformAssistantReplayText(current.content, text =>
+					obfuscator.stripUnsafeFriendlyPlaceholderPrefixes(
+						obfuscator.obfuscate(text, sharedRegexSecretValues),
+						sharedRegexSecretValues,
+					),
 				),
 			);
 			if (content === current.content) return current;
