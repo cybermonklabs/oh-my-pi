@@ -1,5 +1,5 @@
 Persistent bash 5.3.
-Each call starts in the session cwd with `set -e` off{% if hasPty %}; `pty` = interactive{% endif %}.
+Each call starts in the session cwd with `set -e` off; use `cwd`, not `cd`{% if hasPty %}; `pty` = interactive{% endif %}.
 Internal URIs work as paths for builtins/coreutils, redirects, globs.
 In-process builtins, ahead of PATH: {{ builtins | join(", ") }}.
 Run finite commands directly (default deadline {{defaultTimeoutSec}}s). Need the foreground back immediately? Use `cmd &`. Each surviving shell job gets a `proc://` ID; `nohup`/`disown` do not hide it.

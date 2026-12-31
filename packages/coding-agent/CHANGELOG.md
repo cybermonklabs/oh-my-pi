@@ -303,6 +303,9 @@
 ### Added
 
 - The `bash.reapBackground` setting is back. It defaults to `true`, which keeps the current behaviour. Set it to `false` on an interactive host that manages the processes its agents start: omp then skips the leftover-process scan and its reminder when the agent stops, and kills nothing that bash calls left running (`cmd &`, `nohup`) when the session ends or is replaced, tracked `&` jobs included. Only work that runs nothing but shell builtins, such as a loop around the builtin `sleep`, still ends with the session. The bash tool's notice for such a job then says that it keeps running.
+### Fixed
+
+- The `bash` tool takes its `cwd` argument again: the command runs in that directory instead of the session directory. A relative `cwd` resolves against the session directory and `/` names the workspace root; a missing directory or a file is an error, and nothing runs. An internal URL directory such as `skill://name` runs through the embedded shell. A leading `cd <path> && …` still selects the directory when `cwd` is omitted. Approval judges a call with `cwd` as `cd <cwd> && <command>`: no `bash.patterns` allow rule approves it outright, and the prompt shows the directory.
 
 ## [19.9.0] - 2026-12-29
 
