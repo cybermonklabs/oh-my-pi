@@ -1435,7 +1435,6 @@ fn expand(
 		// table for a builtin or a function only, once the command is
 		// found ([`lookup`]).
 		if !assign_only
-			&& vp.mode.dialect() != crate::bash::ids::Dialect::Zsh
 			&& builtins::resets_hash(k.engine.config().platform, &name)
 			&& let Err(err) = builtins::flush_hash(&mut k.root, cx.store, vp)
 		{
