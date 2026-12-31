@@ -308,6 +308,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly #holds = new Set<() => void>();
 	/** The `wait`s of {@link dispose} calls; the first to abort drops {@link #holds}. Watched while any is held. */
 	readonly #abandonOn = new Set<AbortSignal>();
+	/** Prompts, steers, resumes and retries asked through this handle that have not returned (see {@link turnInFlight}). */
+	#turnCalls = 0;
 	readonly #modelRegistry: ModelRegistry | undefined;
 	readonly #asyncJobs: AsyncJobManagerApi | undefined;
 	readonly #agentRegistry: AgentRegistryApi | undefined;
@@ -456,6 +458,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	get ircWakesPending(): boolean {
 		return this.#state.ircWakesPending;
+	}
+
+	get turnInFlight(): boolean {
+		return this.#turnCalls > 0 || this.#state.isStreaming;
 	}
 
 	async ircWakesPendingNow(): Promise<boolean> {
@@ -897,11 +903,11 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	resume(): Promise<void> {
-		return this.#command("resume");
+		return this.#turnCall(this.#command("resume"));
 	}
 
 	retry(): Promise<boolean> {
-		return this.#command("retry");
+		return this.#turnCall(this.#command("retry"));
 	}
 
 	abortRetry(): void {
@@ -980,11 +986,24 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	prompt(text: string, options?: PromptOptions): Promise<boolean> {
-		return this.#command("prompt", text, options);
+		return this.#turnCall(this.#command("prompt", text, options));
 	}
 
 	steer(text: string, images?: ImageContent[], options?: SteerOptions): Promise<void> {
-		return this.#command("steer", text, images, options);
+		return this.#turnCall(this.#command("steer", text, images, options));
+	}
+
+	/**
+	 * Count `call`, which asks the home for a turn, until it returns. The home publishes the run it starts before its
+	 * answer, but a park on this thread must not dispose the session while the call is still on its way.
+	 */
+	async #turnCall<T>(call: Promise<T>): Promise<T> {
+		this.#turnCalls++;
+		try {
+			return await call;
+		} finally {
+			this.#turnCalls--;
+		}
 	}
 
 	abort(options?: SessionAbortOptions): Promise<void> {

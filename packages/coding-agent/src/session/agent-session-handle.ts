@@ -150,6 +150,13 @@ export interface AgentSessionHandle {
 	/** {@link ircWakesPending} as the session's home thread reads it now; false once a remote home is gone. */
 	ircWakesPendingNow(): Promise<boolean>;
 	/**
+	 * Whether a turn is in flight, so that parking the session now would dispose it in the middle of one. A local
+	 * session counts a submission from its admission or run setup until its run settles, and any run it starts by
+	 * itself. A handle of a session homed on another thread counts the prompts, steers, resumes and retries asked
+	 * through it until they return, and the streaming its home publishes.
+	 */
+	readonly turnInFlight: boolean;
+	/**
 	 * Whether the agent acts again without anyone messaging it: its turn is streaming or
 	 * continues, or something wakes it once the turn ends (queued input, or a background
 	 * job, live service or running subagent of its own that is not waiting on it).
