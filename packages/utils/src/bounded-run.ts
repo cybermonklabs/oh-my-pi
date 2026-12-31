@@ -81,6 +81,13 @@ export interface BoundedRunOptions {
 	maxStderrBytes: number;
 	/** Grace between the polite and the hard stop; default 1000 ms. */
 	graceMs?: number;
+	/**
+	 * Called once, with the cause of the run's first stop, as soon as the host learns of it: at once when the host's
+	 * own collector stops the run at an output cap, otherwise when the supervisor reports that it began the stop, which
+	 * it does before it ends any process of the run. The report of the run's end can come much later (a stalled
+	 * sweep, a stopped supervisor), so a caller can bound its own wait from here. Not called once the call settled.
+	 */
+	onStop?: (cause: BoundedRunStop) => void;
 	/** @internal Test hooks. */
 	testHooks?: BoundedRunTestHooks;
 }
@@ -111,6 +118,13 @@ export interface BoundedRunResult {
 	spawnError?: string;
 	/** Whether the supervisor reported and exited cleanly; otherwise what went wrong with it. */
 	supervisor: "ok" | { failed: string };
+	/**
+	 * Set only when the host stopped waiting at its backstop, before the supervisor ended the run (`supervisor` then
+	 * says that it did not finish its stop): what the supervisor reports if it runs again and exits, read as
+	 * `supervisor` is, so `"ok"` once every process of the run has ended. It stays pending while the supervisor does
+	 * not exit, for example while it is stopped.
+	 */
+	lateSupervisor?: Promise<BoundedRunResult["supervisor"]>;
 	/** The largest resident memory of the command's process tree that the supervisor sampled. */
 	peakTreeRssBytes?: number;
 	/**
@@ -147,6 +161,12 @@ interface DoneMessage {
 	mode?: "subreaper" | "group";
 	swept?: number;
 	error?: string;
+}
+
+/** The supervisor's notice that it began the run's first stop, sent before it ends any process of the run. */
+interface StoppingMessage {
+	t: "stopping";
+	cause: BoundedRunStop;
 }
 
 /** @internal Hooks the supervisor script reads; production passes none. */
@@ -186,6 +206,8 @@ export interface SupervisorTestHooks {
 	maxScanEntries?: number;
 	/** Step the wall clock (Date.now) back one hour once the polite stop has started. */
 	clockJumpBack?: boolean;
+	/** Hold the report until this file exists, as a supervisor that is late to finish its stop would. */
+	holdReport?: string;
 }
 
 /** @internal */
@@ -281,6 +303,7 @@ let memorySampled = false;
 let mode = linux && hooks.forceMode !== "group" ? "subreaper" : "group";
 let connected = true;
 let finishing = false;
+let stopNoticed = false;
 let spec;
 let libc;
 const adjusted = new Set();
@@ -289,8 +312,21 @@ function requestStop(kind, cause) {
 	if (state === "hard" || state === "reporting") return;
 	stopCause ??= cause;
 	if (state === "starting") return; // checked in the same synchronous block as the spawn
+	noticeStop();
 	if (kind === "hard") startHard();
 	else if (state === "running") startPolite(spec.graceMs);
+}
+
+/**
+ * Tell the host that the run's first stop began, before any process of the run is ended: the report of the run's end
+ * can come much later, and the host bounds its caller's wait from here.
+ */
+function noticeStop() {
+	if (stopNoticed || stopCause === undefined || !connected) return;
+	stopNoticed = true;
+	try {
+		process.send({ t: "stopping", cause: stopCause });
+	} catch {}
 }
 
 function onScriptError(error) {
@@ -804,6 +840,7 @@ function startPolite(graceMs) {
 function startHard() {
 	if (state === "hard" || state === "reporting") return;
 	state = "hard";
+	noticeStop(); // a stop of the supervisor's own (an error, a lost anchor, the host gone at the spawn)
 	clearTimeout(deadlineTimer);
 	clearInterval(ticker);
 	hardStop().then(report, error => {
@@ -911,6 +948,7 @@ async function hardStop() {
 // ── Report, then exit. ──
 function report() {
 	if (state === "reporting") return;
+	if (hooks.holdReport && !fs.existsSync(hooks.holdReport)) return void setTimeout(report, 5);
 	closeScan(); // every end of this process comes through here: finish() runs only once the report is made
 	state = "reporting";
 	clearTimeout(deadlineTimer);
@@ -1021,7 +1059,9 @@ class CappedCollector {
  * supervisor process cannot be started. A caller signal that is already aborted starts nothing.
  *
  * On abort the host asks the supervisor for one polite stop, and the call settles only once the supervisor has
- * exited, that is, once the run's processes are gone (Linux) or its process group is (elsewhere).
+ * exited, that is, once the run's processes are gone (Linux) or its process group is (elsewhere), or at the host's
+ * backstop, 10 s after the deadline and grace, with the supervisor reported as failed and its later report in
+ * {@link BoundedRunResult.lateSupervisor}.
  */
 export function runBounded(argv: string[], options: BoundedRunOptions): Promise<BoundedRunResult> {
 	if (options.signal?.aborted) {
@@ -1079,6 +1119,7 @@ function runSupervised(argv: string[], options: BoundedRunOptions): Promise<Boun
 			windowsHide: true,
 			serialization: "json",
 			ipc(message) {
+				if (message?.t === "stopping") return hearStop((message as StoppingMessage).cause);
 				if (message?.t !== "done" || done) return;
 				done = message as DoneMessage;
 				report.resolve(done);
@@ -1096,10 +1137,18 @@ function runSupervised(argv: string[], options: BoundedRunOptions): Promise<Boun
 			// The channel closed: the supervisor has exited or is exiting.
 		}
 	};
+	let stopHeard = false;
+	let settled = false;
+	const hearStop = (cause: BoundedRunStop) => {
+		if (stopHeard || settled) return;
+		stopHeard = true;
+		options.onStop?.(cause);
+	};
 	let outputStopSent = false;
 	const outputStop = () => {
 		if (outputStopSent) return;
 		outputStopSent = true;
+		hearStop("output");
 		trySend({ t: "stop", kind: "hard", cause: "output" });
 	};
 	const stdout = new CappedCollector(
@@ -1127,14 +1176,19 @@ function runSupervised(argv: string[], options: BoundedRunOptions): Promise<Boun
 			const first = await Promise.race([proc.exited.then(() => "exited" as const), backstop.promise]);
 			if (first === "backstop") {
 				// The supervisor did not end the run in time (a process stuck in uninterruptible sleep, or a stopped
-				// supervisor). Stop waiting; the disconnect is a hard stop if the supervisor runs again. No signal.
+				// supervisor). Stop waiting, and drop the output. The channel stays open: a hard stop waits in it for a
+				// supervisor that runs again, whose report then confirms the run's end through `lateSupervisor`. The
+				// handle is unreferenced, so this process can still exit, which the supervisor takes as a hard stop.
+				// No signal.
 				stdout.cancel();
 				stderr.cancel();
-				try {
-					proc.disconnect();
-				} catch {}
+				trySend({ t: "stop", kind: "hard", cause: "deadline" });
 				proc.unref();
-				return result({ failed: "the supervisor did not finish its stop" });
+				const lateSupervisor = proc.exited.then(async () => {
+					await Promise.race([report.promise, Bun.sleep(REPORT_WAIT_MS)]);
+					return supervisorOutcome();
+				});
+				return { ...result({ failed: "the supervisor did not finish its stop" }), lateSupervisor };
 			}
 			await Promise.all([
 				Promise.race([report.promise, Bun.sleep(REPORT_WAIT_MS)]),
@@ -1145,6 +1199,7 @@ function runSupervised(argv: string[], options: BoundedRunOptions): Promise<Boun
 			]);
 			return result(supervisorOutcome());
 		} finally {
+			settled = true;
 			clearTimeout(backstopTimer);
 			signal?.removeEventListener("abort", onAbort);
 			stdinDir?.[Symbol.dispose]();
@@ -1236,6 +1291,7 @@ export async function runWithoutSupervisor(
 	// but the walk still finds what the command left (Windows keeps parent ids). A later stop walks again, for what an
 	// earlier walk did not end; the first cause is the one reported.
 	const stop = (cause: BoundedRunStop) => {
+		if (stopped === undefined) options.onStop?.(cause);
 		stopped ??= cause;
 		if (!root) proc.kill();
 		else {
