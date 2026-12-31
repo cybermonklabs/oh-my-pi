@@ -24,14 +24,15 @@ use serde::{Deserialize, Serialize};
 
 use super::{
 	Ctx, Need, R, done,
-	zsh_args::{Ops, ZPat, pattern_arg, zx},
-	zsh_print::charset,
+	zsh_args::{Ops, ZPat, zx},
+	zsh_print::{charset, charset_ex},
 	zsh_quote::{Charset, niceformat, quotedzputs},
 };
 use crate::bash::{
 	diag::Diag,
 	ids::IntrinsicId,
 	store::{Key, KeyBuf, MiscKey, Record, StateStore, StoreError},
+	syntax::zsh::tok,
 	vm::{
 		Cx, Kernel,
 		expand::{Expander, X},
@@ -244,6 +245,16 @@ pub struct Tables {
 	/// ([`EDITOR_MODULES`]). Set by [`tables`] from the shell's record.
 	#[serde(skip)]
 	tool:     ToolShell,
+	/// Module names may hold non-ASCII letters and digits
+	/// ([`modname_ok`]). Set by the caller before a module named by the
+	/// user loads; off, only ASCII names load.
+	#[serde(skip)]
+	wide:     WideNames,
+	/// The module builtins whose `builtintab` node this operation made or
+	/// removed: zsh's `DISABLED` flag is on the node, so [`save`] takes
+	/// their names off the disabled list.
+	#[serde(skip)]
+	renewed:  Renewed,
 }
 
 /// The modules a [`crate::bash::Profile::Tool`] shell cannot load: the line
@@ -272,6 +283,33 @@ impl PartialEq for ToolShell {
 
 impl Eq for ToolShell {}
 
+/// Whether [`Tables`] take non-ASCII module names: like [`ToolShell`], a
+/// fact of the shell the tables are used in (never stored, equal to any
+/// other).
+#[derive(Clone, Copy, Debug, Default)]
+struct WideNames(bool);
+
+impl PartialEq for WideNames {
+	fn eq(&self, _: &Self) -> bool {
+		true
+	}
+}
+
+impl Eq for WideNames {}
+
+/// [`Tables::renewed`]: like [`ToolShell`], not part of the tables' state
+/// (never stored, equal to any other).
+#[derive(Clone, Debug, Default)]
+struct Renewed(Vec<BString>);
+
+impl PartialEq for Renewed {
+	fn eq(&self, _: &Self) -> bool {
+		true
+	}
+}
+
+impl Eq for Renewed {}
+
 /// Shell parameters named like module parameters: the name and whether
 /// the visible one is local (zsh's `pm->level`). Taken from the shell's
 /// variables for one operation: not part of the tables' state (never
@@ -287,15 +325,17 @@ impl PartialEq for Existing {
 
 impl Eq for Existing {}
 
-/// A message zsh prints while working on the tables.
+/// A message zsh prints while working on the tables: its text with each
+/// `%s` argument's raw bytes in place ([`zfmt`]), shown with `nicezputs`
+/// when emitted ([`nice`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Msg {
 	/// `zwarnnam(nam, …)`: prefixed with the command name.
-	Nam(BString, String),
+	Nam(BString, BString),
 	/// `zwarn(…)`.
-	Warn(String),
+	Warn(BString),
 	/// `zerr(…)`: also aborts the command line.
-	Err(String),
+	Err(BString),
 	/// A module the engine does not provide.
 	Unavailable(BString),
 }
@@ -312,15 +352,19 @@ const INFIX: u8 = 8;
 const CHECKAUTO: u8 = 16;
 
 /// A feature to enable (`+x`/`x`) or disable (`-x`), a pattern with
-/// `zmodload -m` (zsh `struct feature_enables`).
+/// `zmodload -m` (zsh `struct feature_enables`). `s` is metafied, as zsh
+/// holds it; with `-m` the text after the sign is what `patcompile` left
+/// of it (tokenized, without quote tokens), and zsh compares that text
+/// with a name when the pattern did not compile.
 struct Fe {
 	s:   BString,
 	pat: Option<ZPat>,
 }
 
 impl Fe {
-	fn plain(s: impl Into<BString>) -> Self {
-		Self { s: s.into(), pat: None }
+	/// The feature named by raw bytes `s`.
+	fn plain(s: &[u8]) -> Self {
+		Self { s: tok::metafy(s).into(), pat: None }
 	}
 
 	/// The feature text without its sign.
@@ -331,12 +375,62 @@ impl Fe {
 		}
 	}
 
-	fn matches(&self, feature: &str) -> bool {
+	/// [`Self::bare`] as a message argument ([`printable`]).
+	fn printable(&self) -> BString {
+		printable(self.bare())
+	}
+
+	/// The whole argument, sign included, as a message argument.
+	fn printable_arg(&self) -> BString {
+		printable(&self.s)
+	}
+
+	/// zsh `pattry` of the program, else `strcmp` of the text, against
+	/// the raw `name`.
+	fn matches(&self, name: &[u8]) -> bool {
 		match &self.pat {
-			Some(p) => p.matches(feature.as_bytes()),
-			None => self.bare() == feature.as_bytes(),
+			Some(p) => p.matches(name),
+			None => self.bare() == tok::metafy(name).as_slice(),
 		}
 	}
+}
+
+/// Metafied, tokenized `s` as the raw text `nicezputs` shows (it
+/// untokenizes; [`nice`] does the rest).
+fn printable(s: &[u8]) -> BString {
+	let mut t = s.to_vec();
+	tok::untokenize(&mut t);
+	tok::unmetafy(&t).into()
+}
+
+/// zsh's message format (`zwarn`'s `%s` and `%c`): `fmt` with each `{}`
+/// replaced by the next of `args`, byte for byte.
+fn zfmt(fmt: &str, args: &[&[u8]]) -> BString {
+	let mut parts = fmt.split("{}");
+	let mut out = parts.next().unwrap_or_default().as_bytes().to_vec();
+	let mut args = args.iter();
+	for p in parts {
+		out.extend_from_slice(args.next().copied().unwrap_or_default());
+		out.extend_from_slice(p.as_bytes());
+	}
+	debug_assert!(args.next().is_none(), "zfmt: more arguments than `{{}}` in {fmt:?}");
+	out.into()
+}
+
+/// The character set of zmodload's listings and messages: zsh's
+/// `nicezputs` and `quotedzputs` decode characters by the locale alone
+/// (`mbrtowc`), whatever `MULTIBYTE` says.
+fn nice_charset(ctx: &mut Ctx<'_, '_>) -> Result<Charset, Need> {
+	let utf8 = crate::bash::vm::locale::is_utf8(ctx.k, ctx.cx.store, ctx.vp);
+	Ok(Charset { utf8, ..charset(ctx)? })
+}
+
+/// Message text `s` as zsh's `zerrmsg` prints it: every argument goes
+/// through `nicezputs`, so control characters and (unless `cs` says they
+/// print) non-ASCII bytes show visibly. The fixed text is printable
+/// ASCII, which `nicezputs` leaves alone.
+fn nice(s: &[u8], cs: Charset) -> String {
+	String::from_utf8_lossy(&niceformat(s, false, cs)).into_owned()
 }
 
 /// zsh `hasher`.
@@ -373,16 +467,14 @@ fn hash_order<'k>(keys: impl Iterator<Item = &'k [u8]>, size: usize) -> Vec<usiz
 
 /// zsh `modname_ok`: identifier characters and slashes, slashes only
 /// after identifier characters... (`itype_end(p, IIDENT)` runs then `/`).
-fn modname_ok(name: &[u8]) -> bool {
+/// Non-ASCII letters and digits are identifier characters when `wide`
+/// ([`params::wide_idents_in`]), else no byte above ASCII is.
+fn modname_ok(name: &[u8], wide: bool) -> bool {
+	let s = tok::metafy(name);
 	let mut i = 0;
 	loop {
-		while name
-			.get(i)
-			.is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80)
-		{
-			i += 1;
-		}
-		match name.get(i) {
+		i = crate::bash::syntax::zsh::ident_end(&s, i, wide);
+		match s.get(i) {
 			None => return true,
 			Some(b'/') => i += 1,
 			Some(_) => return false,
@@ -408,6 +500,7 @@ pub static DEFAULT: LazyLock<Tables> = LazyLock::new(|| {
 	}
 	t.load_module(&mut msgs, b"zsh/main", None, false);
 	debug_assert!(msgs.is_empty(), "{msgs:?}");
+	t.renewed = Renewed::default();
 	t
 });
 
@@ -539,6 +632,9 @@ impl Tables {
 	/// The `builtintab` node of module builtin `name` is removed.
 	fn bin_drop(&mut self, name: &[u8]) {
 		self.bin_seq.retain(|n| n.as_slice() != name);
+		if !self.renewed.0.iter().any(|n| n.as_slice() == name) {
+			self.renewed.0.push(name.into());
+		}
 	}
 
 	/// `builtintab`'s builtins in zsh's iteration order (its 85 buckets):
@@ -610,7 +706,7 @@ impl Tables {
 		prefchar: u8,
 		defflags: u8,
 	) -> i32 {
-		let warn = |msgs: &mut Vec<Msg>, s: String| {
+		let warn = |msgs: &mut Vec<Msg>, s: BString| {
 			msgs.push(match cmdnam {
 				Some(n) => Msg::Nam(n.into(), s),
 				None => Msg::Warn(s),
@@ -632,7 +728,7 @@ impl Tables {
 					_ => (true, f.as_slice()),
 				};
 				if feat.is_empty() || feat.get(1) != Some(&b':') {
-					warn(msgs, format!("bad format for autoloadable feature: `{}'", feat.as_bstr()));
+					warn(msgs, zfmt("bad format for autoloadable feature: `{}'", &[feat]));
 					ret = 1;
 					continue;
 				}
@@ -650,13 +746,13 @@ impl Tables {
 				b'f' => "math function",
 				b'p' => "parameter",
 				_ => {
-					warn(msgs, format!("bad autoloadable feature type: `{}'", char::from(fchar)));
+					warn(msgs, zfmt("bad autoloadable feature type: `{}'", &[&[fchar]]));
 					ret = 1;
 					continue;
 				},
 			};
 			if fnam.contains(&b'/') {
-				warn(msgs, format!("{}: `/' is illegal in a {typnam}", fnam.as_bstr()));
+				warn(msgs, zfmt("{}: `/' is illegal in a {}", &[fnam, typnam.as_bytes()]));
 				ret = 1;
 				continue;
 			}
@@ -674,7 +770,7 @@ impl Tables {
 				let Some(m) = found else {
 					if flags & IGNORE == 0 {
 						ret = 1;
-						warn(msgs, format!("{}: no such {typnam}", fnam.as_bstr()));
+						warn(msgs, zfmt("{}: no such {}", &[fnam, typnam.as_bytes()]));
 					}
 					continue;
 				};
@@ -686,11 +782,7 @@ impl Tables {
 					let Some(fi) = d.index(&feature) else {
 						warn(
 							msgs,
-							format!(
-								"module `{}' has no such feature: `{}'",
-								self.mods[i].name,
-								feature.as_bstr()
-							),
+							zfmt("module `{}' has no such feature: `{}'", &[&self.mods[i].name, &feature]),
 						);
 						ret = 1;
 						continue;
@@ -723,9 +815,9 @@ impl Tables {
 					ret = 1;
 				}
 				match subret {
-					1 => warn(msgs, format!("failed to add {typnam} `{}'", fnam.as_bstr())),
-					2 => warn(msgs, format!("{}: no such {typnam}", fnam.as_bstr())),
-					3 => warn(msgs, format!("{}: {typnam} is already defined", fnam.as_bstr())),
+					1 => warn(msgs, zfmt("failed to add {} `{}'", &[typnam.as_bytes(), fnam])),
+					2 => warn(msgs, zfmt("{}: no such {}", &[fnam, typnam.as_bytes()])),
+					3 => warn(msgs, zfmt("{}: {} is already defined", &[fnam, typnam.as_bytes()])),
 					_ => {},
 				}
 			}
@@ -759,7 +851,7 @@ impl Tables {
 					};
 					msgs.push(Msg::Nam(
 						modname.clone(),
-						format!("name clash when adding {what} `{}'", name.as_bstr()),
+						zfmt("name clash when adding {} `{}'", &[what.as_bytes(), name]),
 					));
 					ret = 1;
 					continue;
@@ -774,13 +866,13 @@ impl Tables {
 					} else {
 						"parameter already exists"
 					};
-					msgs.push(Msg::Warn(format!(
-						"Can't add module parameter `{}': {why}",
-						name.as_bstr()
-					)));
+					msgs.push(Msg::Warn(zfmt("Can't add module parameter `{}': {}", &[
+						name,
+						why.as_bytes(),
+					])));
 					msgs.push(Msg::Nam(
 						modname.clone(),
-						format!("error when adding parameter `{}'", name.as_bstr()),
+						zfmt("error when adding parameter `{}'", &[name]),
 					));
 					ret = 1;
 					continue;
@@ -823,10 +915,9 @@ impl Tables {
 		if !d.features {
 			if enables.is_some() {
 				if flags & IGNORE == 0 {
-					msgs.push(Msg::Warn(format!(
-						"module `{}' does not support features",
-						self.mods[i].name
-					)));
+					msgs.push(Msg::Warn(zfmt("module `{}' does not support features", &[&self.mods
+						[i]
+						.name])));
 				}
 				return 1;
 			}
@@ -842,10 +933,9 @@ impl Tables {
 					continue;
 				}
 				if flags & IGNORE == 0 {
-					msgs.push(Msg::Warn(format!(
+					msgs.push(Msg::Warn(zfmt(
 						"module `{}' has no such feature: `{}': autoload cancelled",
-						self.mods[i].name,
-						al.as_bstr()
+						&[&self.mods[i].name, &al],
 					)));
 				}
 				let name = self.mods[i].name.clone();
@@ -857,13 +947,14 @@ impl Tables {
 					0,
 					IGNORE | REMOVE,
 				);
-				if let Some(list) = enables.as_deref_mut() {
-					let before = list.len();
-					let al_str = al.to_str_lossy();
-					list.retain(|fe| !fe.matches(&al_str));
-					if list.len() != before {
-						ret = 1;
-					}
+				// zsh drops only the first enable that names it: its loop
+				// ends after one removal, and a later one gets its own
+				// `has no such feature`.
+				if let Some(list) = enables.as_deref_mut()
+					&& let Some(k) = list.iter().position(|fe| fe.matches(&al))
+				{
+					list.remove(k);
+					ret = 1;
 				}
 			}
 		}
@@ -875,7 +966,7 @@ impl Tables {
 				let on = fe.s.first() != Some(&b'-');
 				let mut found = false;
 				for (fi, f) in d.features().enumerate() {
-					if fe.matches(f) {
+					if fe.matches(f.as_bytes()) {
 						want[fi] = on;
 						found = true;
 						if fe.pat.is_none() {
@@ -890,11 +981,11 @@ impl Tables {
 						} else {
 							"has no such feature"
 						};
-						msgs.push(Msg::Warn(format!(
-							"module `{}' {what}: `{}'",
-							self.mods[i].name,
-							fe.bare().as_bstr()
-						)));
+						msgs.push(Msg::Warn(zfmt("module `{}' {}: `{}'", &[
+							&self.mods[i].name,
+							what.as_bytes(),
+							&fe.printable(),
+						])));
 					}
 					return 1;
 				}
@@ -928,9 +1019,9 @@ impl Tables {
 		silent: bool,
 		busy: &mut Vec<BString>,
 	) -> i32 {
-		if !modname_ok(name) {
+		if !modname_ok(name, self.wide.0) {
 			if !silent {
-				msgs.push(Msg::Err(format!("invalid module name `{}'", name.as_bstr())));
+				msgs.push(Msg::Err(zfmt("invalid module name `{}'", &[name])));
 			}
 			return 1;
 		}
@@ -968,7 +1059,7 @@ impl Tables {
 			return 0;
 		}
 		if busy.contains(&name) {
-			msgs.push(Msg::Err(format!("circular dependencies for module ;{}", name.as_bstr())));
+			msgs.push(Msg::Err(zfmt("circular dependencies for module ;{}", &[&name])));
 			return 1;
 		}
 		busy.push(name.clone());
@@ -1032,11 +1123,10 @@ impl Tables {
 			},
 			None => {
 				if !silent {
-					msgs.push(Msg::Warn(format!(
-						"failed to load module `{}': {}",
-						name.as_bstr(),
-						dlopen_error(name)
-					)));
+					msgs.push(Msg::Warn(zfmt("failed to load module `{}': {}", &[
+						name,
+						dlopen_error(name).as_bytes(),
+					])));
 				}
 				false
 			},
@@ -1053,7 +1143,9 @@ impl Tables {
 	) -> i32 {
 		match self.find(module, true) {
 			Some((i, _)) if self.mods[i].loaded => self.do_module_features(msgs, i, enables, 0),
-			_ => self.load_module(msgs, module, enables, silent),
+			// zsh `find_module(…, FINDMOD_ALIASP, &module)`: the name
+			// `load_module` checks and loads is the end of the alias chain.
+			_ => self.load_module(msgs, &self.resolve(module), enables, silent),
 		}
 	}
 
@@ -1069,7 +1161,7 @@ impl Tables {
 		match feature {
 			None => self.require_module(msgs, module, None, false),
 			Some(f) => {
-				let mut fe = vec![Fe::plain(feature_name(prefix, f))];
+				let mut fe = vec![Fe::plain(&feature_name(prefix, f))];
 				self.require_module(msgs, module, Some(&mut fe), false)
 			},
 		}
@@ -1110,7 +1202,7 @@ impl Tables {
 	) -> i32 {
 		let Some((i, mname)) = self.find(name, true) else {
 			if !silent {
-				msgs.push(Msg::Nam(nam.into(), format!("no such module {}", name.as_bstr())));
+				msgs.push(Msg::Nam(nam.into(), zfmt("no such module {}", &[name])));
 				return 1;
 			}
 			return 0;
@@ -1122,7 +1214,7 @@ impl Tables {
 		if in_use {
 			msgs.push(Msg::Nam(
 				nam.into(),
-				format!("module {mname} is in use by another module and cannot be unloaded"),
+				zfmt("module {} is in use by another module and cannot be unloaded", &[&mname]),
 			));
 			return 1;
 		}
@@ -1318,41 +1410,89 @@ fn save(k: &mut Kernel, store: &mut dyn StateStore, vp: &mut Vproc, t: &Tables) 
 		.flatten()
 		.map(|b| Record::Misc(b.into()));
 	state::store_record(&mut k.root, store, vp, KeyBuf::Misc(MiscKey::ZshModules), rec);
+	// zsh's `DISABLED` flag goes with the `builtintab` node: a builtin whose
+	// node was made again or removed is not disabled. (A store failure
+	// here shows at the next read of the list.)
+	if t.renewed.0.is_empty() {
+		return;
+	}
+	let off = match state::record(store, vp, Key::Misc(MiscKey::DisabledBuiltins)) {
+		Ok(Some(Record::Words(w))) => w.clone(),
+		_ => return,
+	};
+	let kept: Vec<BString> = off
+		.iter()
+		.filter(|n| !t.renewed.0.contains(n))
+		.cloned()
+		.collect();
+	if kept.len() != off.len() {
+		let rec = (!kept.is_empty()).then_some(Record::Words(kept));
+		state::store_record(&mut k.root, store, vp, KeyBuf::Misc(MiscKey::DisabledBuiltins), rec);
+	}
 }
 
-/// Emit `msgs` from a builtin: `true` when one was a `zerr`.
-fn emit(ctx: &mut Ctx<'_, '_>, msgs: Vec<Msg>) -> bool {
+/// The names of the builtin autoload stubs (`builtintab` nodes without
+/// `BINF_ADDED`), for `enable` and `disable`.
+///
+/// # Errors
+/// A store failure.
+pub fn builtin_stub_names(
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+) -> Result<Vec<BString>, StoreError> {
+	read_tables(store, vp, |t| t.bins.iter().map(|a| a.name.clone()).collect())
+}
+
+/// Emit `msgs` from a builtin: `true` when one was a `zerr`. zsh prints
+/// nothing after a `zerr` (`zerr` and `zwarn` return at once while
+/// `errflag` is set), so the messages after the first one are dropped.
+fn emit(ctx: &mut Ctx<'_, '_>, msgs: Vec<Msg>) -> Result<bool, Need> {
+	if msgs.is_empty() {
+		return Ok(false);
+	}
+	let cs = nice_charset(ctx)?;
 	let mut err = false;
 	for m in msgs {
 		match m {
 			Msg::Nam(n, s) => {
+				let s = nice(&s, cs);
 				if n.as_slice() == ctx.name.as_bytes() {
 					ctx.usage(s);
 				} else {
 					ctx.diag(Diag::Usage { msg: s.into() }.by(n.to_string()));
 				}
 			},
-			Msg::Warn(s) => ctx.diag(Diag::Warning { msg: s.into() }),
+			Msg::Warn(s) => ctx.diag(Diag::Warning { msg: nice(&s, cs).into() }),
 			Msg::Err(s) => {
 				err = true;
-				ctx.diag(Diag::Warning { msg: s.into() });
+				ctx.diag(Diag::Warning { msg: nice(&s, cs).into() });
+				break;
 			},
 			Msg::Unavailable(n) => ctx.diag(Diag::ModuleUnavailable { name: n }),
 		}
 	}
-	err
+	Ok(err)
 }
 
 /// Emit `msgs` from an expansion: `Err` for a `zerr`.
 fn emit_ex(ex: &mut Expander<'_, '_>, msgs: Vec<Msg>) -> X<()> {
+	if msgs.is_empty() {
+		return Ok(());
+	}
+	// [`nice_charset`] from an expansion.
+	let cs = Charset {
+		utf8: crate::bash::vm::locale::is_utf8(ex.k, ex.cx.store, ex.vp),
+		..charset_ex(ex)?
+	};
 	let mut fail = None;
 	for m in msgs {
 		let d = match m {
-			Msg::Nam(n, s) => Diag::Usage { msg: s.into() }.by(n.to_string()),
-			Msg::Warn(s) => Diag::Warning { msg: s.into() },
+			Msg::Nam(n, s) => Diag::Usage { msg: nice(&s, cs).into() }.by(n.to_string()),
+			Msg::Warn(s) => Diag::Warning { msg: nice(&s, cs).into() },
 			Msg::Err(s) => {
-				fail = Some(Diag::Warning { msg: s.into() });
-				continue;
+				// As in [`emit`]: nothing after the first `zerr`.
+				fail = Some(Diag::Warning { msg: nice(&s, cs).into() });
+				break;
 			},
 			Msg::Unavailable(n) => Diag::ModuleUnavailable { name: n },
 		};
@@ -1575,14 +1715,22 @@ pub fn builtin_state(
 }
 
 /// Before a module builtin runs (zsh `resolvebuiltin`): load its module if
-/// it is an autoload stub. `false` after `autoloading module M failed to
-/// define builtin: NAME` (status 1, the command line abandoned).
+/// it is an autoload stub. The outcome when the builtin does not run:
+/// status 1 after `autoloading module M failed to define builtin: NAME`
+/// (the autoload cancelled), with the command line abandoned; status 1
+/// and no message when the module failed to load (zsh `execbuiltin`
+/// deletes the stub), the command line going on; the command line
+/// abandoned, the stub kept, after a `zerr` of the load (`invalid module
+/// name`).
 ///
 /// # Errors
 /// A store failure.
-pub fn resolve_builtin(ctx: &mut Ctx<'_, '_>, id: IntrinsicId) -> Result<bool, Need> {
+pub fn resolve_builtin(
+	ctx: &mut Ctx<'_, '_>,
+	id: IntrinsicId,
+) -> Result<Option<super::Outcome>, Need> {
 	if module_of(id).is_none() {
-		return Ok(true);
+		return Ok(None);
 	}
 	let name = ctx.name;
 	resolve_named(ctx, name.as_bytes())
@@ -1590,8 +1738,7 @@ pub fn resolve_builtin(ctx: &mut Ctx<'_, '_>, id: IntrinsicId) -> Result<bool, N
 
 /// [`IntrinsicId::ModuleStub`]: the autoload stub `argv[0]` names a builtin
 /// no module of the engine defines. zsh `resolvebuiltin` loads its module,
-/// which fails to define it (`autoloading module M failed to define
-/// builtin: NAME`, status 1, the command line abandoned).
+/// which fails to define it ([`resolve_builtin`] gives the outcome).
 ///
 /// # Errors
 /// A store failure.
@@ -1599,8 +1746,8 @@ pub fn run_stub(ctx: &mut Ctx<'_, '_>, argv: &[BString]) -> R {
 	let Some(name) = argv.first() else {
 		return done(1);
 	};
-	if !resolve_named(ctx, name)? {
-		return Ok(super::Outcome { status: 1, control: super::Control::DiscardAll });
+	if let Some(outcome) = resolve_named(ctx, name)? {
+		return Ok(outcome);
 	}
 	// The module defined it after all: a builtin of the engine runs.
 	if let Some(id) = IntrinsicId::lookup(name, ctx.vp.mode) {
@@ -1642,41 +1789,42 @@ fn has_stub(
 }
 
 /// [`resolve_builtin`] for the builtin named `name`.
-fn resolve_named(ctx: &mut Ctx<'_, '_>, name: &[u8]) -> Result<bool, Need> {
+fn resolve_named(ctx: &mut Ctx<'_, '_>, name: &[u8]) -> Result<Option<super::Outcome>, Need> {
 	let mut t = tables(ctx.cx.store, ctx.vp)?;
 	let Some(stub) = t.auto(b'b', name).cloned() else {
-		return Ok(true);
+		return Ok(None);
 	};
 	find_existing(&mut t, &ctx.k.root, ctx.cx.store, ctx.vp)?;
+	t.wide = WideNames(params::wide_idents_ctx(ctx));
 	let before = t.clone();
 	let mut msgs = Vec::new();
 	let feature = (!stub.autoall).then_some(name);
 	t.ensurefeature(&mut msgs, &stub.module, b'b', feature);
 	let ok = t.provider(&feature_name(b'b', name)).is_some();
-	if !ok {
+	// A cancelled autoload deleted the stub: `resolvebuiltin`'s `zerr`. A
+	// failed load leaves it, and `execbuiltin` deletes it, unless a `zerr`
+	// of the load has abandoned the command line before.
+	let stays = !ok && t.auto(b'b', name).is_some();
+	if !ok && !stays {
+		msgs.push(Msg::Err(zfmt("autoloading module {} failed to define builtin: {}", &[
+			&stub.module,
+			name,
+		])));
+	}
+	let zerr = msgs.iter().any(|m| matches!(m, Msg::Err(_)));
+	if stays && !zerr {
 		t.remove_auto(b'b', name);
-		msgs.push(Msg::Err(format!(
-			"autoloading module {} failed to define builtin: {}",
-			stub.module,
-			name.as_bstr()
-		)));
 	}
 	run_hooks(ctx, &before, &t)?;
 	save(ctx.k, ctx.cx.store, ctx.vp, &t);
-	emit(ctx, msgs);
-	Ok(ok)
-}
-
-/// Whether module parameter `name` (feature `p:NAME` of a module) exists,
-/// loading its module first when it is autoloadable (zsh's
-/// `PM_AUTOLOAD` parameters, `loadparamnode`). Parameter lookup calls this
-/// for the specials that belong to a module
-/// ([`crate::bash::vm::zsh::specials::Special::module`]).
-///
-/// # Errors
-/// A store failure; `autoloading module M failed to define parameter: N`.
-pub fn param_present(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<bool> {
-	Ok(param_state(ex, name)?.is_some())
+	emit(ctx, msgs)?;
+	Ok(if zerr {
+		Some(super::Outcome { status: 1, control: super::Control::DiscardAll })
+	} else if ok {
+		None
+	} else {
+		Some(super::Outcome { status: 1, control: super::Control::None })
+	})
 }
 
 /// The state of a present module parameter beyond its static flags.
@@ -1691,41 +1839,64 @@ pub struct ParamState {
 	pub unset:    bool,
 }
 
-/// [`param_present`] with the parameter's [`ParamState`].
+/// Module parameter `name` (feature `p:NAME` of a module) as
+/// [`param_state`] finds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModParam {
+	/// Its module provides it.
+	Present(ParamState),
+	/// Its autoload stub, which a failed load of its module leaves (zsh
+	/// `loadparamnode` then gives the stub itself: a scalar whose value is
+	/// the module's name, the load tried again at each use).
+	Stub(BString),
+}
+
+/// Module parameter `name` (feature `p:NAME` of a module) when it exists,
+/// loading its module first when it is autoloadable (zsh's
+/// `PM_AUTOLOAD` parameters, `loadparamnode`). Parameter lookup calls this
+/// for the specials that belong to a module
+/// ([`crate::bash::vm::zsh::specials::Special::module`]) and for the
+/// other autoload stubs.
 ///
 /// # Errors
-/// As [`param_present`].
-pub fn param_state(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<Option<ParamState>> {
+/// A store failure; `autoloading module M failed to define parameter: N`.
+pub fn param_state(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<Option<ModParam>> {
 	let feature = feature_name(b'p', name);
 	let rec = state::record(ex.cx.store, ex.vp, Key::Misc(MiscKey::ZshModules))?.is_some();
 	if !rec && DEFAULT.provider(&feature).is_some() {
-		return Ok(Some(ParamState::default()));
+		return Ok(Some(ModParam::Present(ParamState::default())));
 	}
 	let mut t = tables(ex.cx.store, ex.vp)?;
 	if t.provider(&feature).is_some() {
 		let has = |l: &[BString]| l.iter().any(|n| n.as_slice() == name);
-		return Ok(Some(ParamState { unhidden: has(&t.unhidden), unset: has(&t.unset) }));
+		let unhidden = has(&t.unhidden);
+		return Ok(Some(ModParam::Present(ParamState { unhidden, unset: has(&t.unset) })));
 	}
 	let Some(stub) = t.auto(b'p', name).cloned() else {
 		return Ok(None);
 	};
 	find_existing(&mut t, &ex.k.root, ex.cx.store, ex.vp)?;
+	t.wide = WideNames(params::wide_idents(ex)?);
 	let before = t.clone();
 	let mut msgs = Vec::new();
-	t.remove_auto(b'p', name);
 	t.ensurefeature(&mut msgs, &stub.module, b'p', (!stub.autoall).then_some(name));
-	let ok = t.provider(&feature).is_some();
-	if !ok {
-		msgs.push(Msg::Err(format!(
-			"autoloading module {} failed to define parameter: {}",
-			stub.module,
-			name.as_bstr()
-		)));
-	}
+	// Adding the parameter replaces the stub, and a cancelled autoload
+	// deletes it (the `zerr`); a failed load leaves it.
+	let found = if t.provider(&feature).is_some() {
+		Some(ModParam::Present(ParamState::default()))
+	} else if t.auto(b'p', name).is_some() {
+		Some(ModParam::Stub(stub.module.clone()))
+	} else {
+		msgs.push(Msg::Err(zfmt("autoloading module {} failed to define parameter: {}", &[
+			&stub.module,
+			name,
+		])));
+		None
+	};
 	run_hooks_ex(ex, &before, &t)?;
 	save(ex.k, ex.cx.store, ex.vp, &t);
 	emit_ex(ex, msgs)?;
-	Ok(ok.then(ParamState::default))
+	Ok(found)
 }
 
 /// Whether module parameter `name` exists, without autoloading (for
@@ -1825,10 +1996,11 @@ fn mark(list: &mut Vec<BString>, name: &[u8], on: bool) -> bool {
 
 /// The module providing condition `-name` (infix with `infix`), loading
 /// it first when the condition is autoloadable (zsh `getconddef(…, 1)`):
-/// `None` when no such condition exists.
+/// `None` when no such condition exists (a failed autoload deletes the
+/// stub).
 ///
 /// # Errors
-/// A store failure; a failed autoload.
+/// A store failure; a `zerr` of the load (`invalid module name`).
 pub fn cond_module(ex: &mut Expander<'_, '_>, name: &[u8], infix: bool) -> X<Option<&'static str>> {
 	let c = if infix { b'C' } else { b'c' };
 	let feature = feature_name(c, name);
@@ -1840,6 +2012,7 @@ pub fn cond_module(ex: &mut Expander<'_, '_>, name: &[u8], infix: bool) -> X<Opt
 		return Ok(None);
 	};
 	find_existing(&mut t, &ex.k.root, ex.cx.store, ex.vp)?;
+	t.wide = WideNames(params::wide_idents(ex)?);
 	let before = t.clone();
 	let mut msgs = Vec::new();
 	t.ensurefeature(&mut msgs, &stub.module, c, (!stub.autoall).then_some(name));
@@ -1896,17 +2069,17 @@ pub fn math_module(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<Option<&'static 
 		return Ok(None);
 	};
 	find_existing(&mut t, &ex.k.root, ex.cx.store, ex.vp)?;
+	t.wide = WideNames(params::wide_idents(ex)?);
 	let before = t.clone();
 	let mut msgs = Vec::new();
 	t.remove_auto(b'f', name);
 	t.ensurefeature(&mut msgs, &stub.module, b'f', (!stub.autoall).then_some(name));
 	let found = t.provider(&feature);
 	if found.is_none() {
-		msgs.push(Msg::Err(format!(
-			"autoloading module {} failed to define math function: {}",
-			stub.module,
-			name.as_bstr()
-		)));
+		msgs.push(Msg::Err(zfmt("autoloading module {} failed to define math function: {}", &[
+			&stub.module,
+			name,
+		])));
 	}
 	let module = found.and_then(|i| def(&t.mods[i].name)).map(|d| d.name);
 	run_hooks_ex(ex, &before, &t)?;
@@ -2113,8 +2286,9 @@ pub fn zmodload(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 			return done(1);
 		}
 	}
-	let cs = charset(ctx)?;
+	let cs = nice_charset(ctx)?;
 	let mut t = tables_adding(&ctx.k.root, ctx.cx.store, ctx.vp)?;
+	t.wide = WideNames(params::wide_idents_ctx(ctx));
 	let before = t.clone();
 	let mut msgs = Vec::new();
 	let mut out = Vec::new();
@@ -2136,10 +2310,12 @@ pub fn zmodload(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 	};
 	run_hooks(ctx, &before, &t)?;
 	ctx.out(&out);
-	if t != before {
+	// A node made again with the same contents still clears its disabled
+	// mark ([`Tables::renewed`]).
+	if t != before || !t.renewed.0.is_empty() {
 		save(ctx.k, ctx.cx.store, ctx.vp, &t);
 	}
-	let failed = emit(ctx, msgs);
+	let failed = emit(ctx, msgs)?;
 	if failed {
 		// zsh `zerr`: the rest of the command line is abandoned.
 		return Ok(super::Outcome { status: 1, control: super::Control::DiscardAll });
@@ -2282,7 +2458,8 @@ fn print_all(
 
 /// `zmodload -A`/`-R` (zsh `bin_zmodload_alias`).
 fn zmodload_alias(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
-	let cs = charset(ctx)?;
+	let cs = nice_charset(ctx)?;
+	let wide = params::wide_idents_ctx(ctx);
 	let mut t = tables(ctx.cx.store, ctx.vp)?;
 	let flags = if ops.isset(b'L') { PM_LIST } else { 0 };
 	if args.is_empty() {
@@ -2302,14 +2479,14 @@ fn zmodload_alias(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 			Some(p) => (&a[..p], Some(&a[p + 1..])),
 			None => (a.as_slice(), None),
 		};
-		if !modname_ok(name) {
-			ctx.usage(format!("invalid module name `{}'", name.as_bstr()));
+		if !modname_ok(name, wide) {
+			ctx.usage(format!("invalid module name `{}'", nice(name, cs)));
 			ret = 1;
 			break;
 		}
 		if ops.isset(b'R') {
 			if target.is_some() {
-				ctx.usage(format!("bad syntax for removing module alias: {}", name.as_bstr()));
+				ctx.usage(format!("bad syntax for removing module alias: {}", nice(name, cs)));
 				ret = 1;
 				break;
 			}
@@ -2318,19 +2495,19 @@ fn zmodload_alias(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 					t.mods.remove(i);
 				},
 				Some(_) => {
-					ctx.usage(format!("module is not an alias: {}", name.as_bstr()));
+					ctx.usage(format!("module is not an alias: {}", nice(name, cs)));
 					ret = 1;
 					break;
 				},
 				None => {
-					ctx.usage(format!("no such module alias: {}", name.as_bstr()));
+					ctx.usage(format!("no such module alias: {}", nice(name, cs)));
 					ret = 1;
 					break;
 				},
 			}
 		} else if let Some(target) = target {
-			if !modname_ok(target) {
-				ctx.usage(format!("invalid module name `{}'", target.as_bstr()));
+			if !modname_ok(target, wide) {
+				ctx.usage(format!("invalid module name `{}'", nice(target, cs)));
 				ret = 1;
 				break;
 			}
@@ -2347,14 +2524,14 @@ fn zmodload_alias(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 				}
 			}
 			if cyclic {
-				ctx.usage(format!("module alias would refer to itself: {}", name.as_bstr()));
+				ctx.usage(format!("module alias would refer to itself: {}", nice(name, cs)));
 				ret = 1;
 				break;
 			}
 			match t.node(name) {
 				Some(i) if t.mods[i].alias.is_some() => t.mods[i].alias = Some(target.into()),
 				Some(_) => {
-					ctx.usage(format!("module is not an alias: {}", name.as_bstr()));
+					ctx.usage(format!("module is not an alias: {}", nice(name, cs)));
 					ret = 1;
 					break;
 				},
@@ -2368,12 +2545,12 @@ fn zmodload_alias(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 			match t.node(name) {
 				Some(i) if t.mods[i].alias.is_some() => print_node(&t, i, flags, cs, &mut out),
 				Some(_) => {
-					ctx.usage(format!("module is not an alias: {}", name.as_bstr()));
+					ctx.usage(format!("module is not an alias: {}", nice(name, cs)));
 					ret = 1;
 					break;
 				},
 				None => {
-					ctx.usage(format!("no such module alias: {}", name.as_bstr()));
+					ctx.usage(format!("no such module alias: {}", nice(name, cs)));
 					ret = 1;
 					break;
 				},
@@ -2620,34 +2797,25 @@ fn zmodload_features(
 		msgs.push(Msg::Nam(nam, "-F requires a module name".into()));
 		return Ok(1);
 	};
-	let pats: Option<Vec<ZPat>> = if o(b'm') {
-		let mut v = Vec::with_capacity(args.len());
-		for a in args {
-			let a = match a.first() {
-				Some(b'+' | b'-') => &a[1..],
-				_ => a.as_slice(),
-			};
-			let Some(p) = pattern_arg(ctx, a)? else {
-				return Ok(1);
-			};
-			v.push(p);
+	// zsh compiles each `-m` pattern with no message: one that does not
+	// compile leaves a NULL program, and the argument is then compared as
+	// a plain name (`setfeatureenables`: `has no such feature`). Either
+	// way the argument after its sign is left tokenized and without quote
+	// tokens, and a plain comparison or a message uses that text.
+	let mut fes: Vec<Fe> = Vec::with_capacity(args.len());
+	for a in args {
+		if !o(b'm') {
+			fes.push(Fe::plain(a));
+			continue;
 		}
-		Some(v)
-	} else {
-		None
-	};
-	let fmatch = |iarg: usize, f: &str| -> bool {
-		let arg = &args[iarg];
-		if let Some(p) = &pats {
-			p[iarg].matches(f.as_bytes())
-		} else {
-			let a = match arg.first() {
-				Some(b'+' | b'-') => &arg[1..],
-				_ => arg.as_slice(),
-			};
-			a == f.as_bytes()
-		}
-	};
+		let n = usize::from(matches!(a.first(), Some(b'+' | b'-')));
+		let (kept, pat) = ZPat::compile_quiet(ctx, &a[n..])?;
+		let mut s = BString::from(&a[..n]);
+		s.extend_from_slice(&kept);
+		fes.push(Fe { s, pat });
+	}
+	let pat = |iarg: usize| fes[iarg].pat.as_ref();
+	let fmatch = |iarg: usize, f: &str| fes[iarg].matches(f.as_bytes());
 	if o(b'l') || o(b'L') || o(b'e') {
 		let param = ops.arg(b'P').map(BString::from);
 		let found = t.find(modname, true).map(|(i, _)| i);
@@ -2657,13 +2825,11 @@ fn zmodload_features(
 			};
 			let autos = t.mods[i].autoloads.clone().unwrap_or_default();
 			if o(b'e') {
-				for a in args {
-					let (sense, f) = match a.first() {
-						Some(b'+') => (true, &a[1..]),
-						Some(b'-') => (false, &a[1..]),
-						_ => (true, a.as_slice()),
-					};
-					if autos.iter().any(|x| x == f) != sense {
+				// zsh `linknodebystring`: each name against the argument's
+				// text as a plain string, also under `-m` (never a pattern).
+				for fe in &fes {
+					let sense = fe.s.first() != Some(&b'-');
+					if autos.iter().any(|x| tok::metafy(x) == fe.bare()) != sense {
 						return Ok(1);
 					}
 				}
@@ -2688,7 +2854,7 @@ fn zmodload_features(
 		}
 		let Some(i) = found.filter(|&i| t.is_loaded(i)) else {
 			if !o(b'e') {
-				msgs.push(Msg::Nam(nam, format!("module `{}' is not yet loaded", modname.as_bstr())));
+				msgs.push(Msg::Nam(nam, zfmt("module `{}' is not yet loaded", &[modname])));
 			}
 			return Ok(1);
 		};
@@ -2697,15 +2863,17 @@ fn zmodload_features(
 			if !o(b'e') {
 				msgs.push(Msg::Nam(
 					nam,
-					format!("module `{}' does not support features", t.mods[i].name),
+					zfmt("module `{}' does not support features", &[&t.mods[i].name]),
 				));
 			}
 			return Ok(1);
 		};
 		let enables = t.mods[i].enables.clone();
 		let on = |fi: usize| enables.get(fi).copied().unwrap_or(false);
-		for (iarg, a) in args.iter().enumerate() {
-			let want = match a.first() {
+		for iarg in 0..args.len() {
+			// The sign as zsh reads it, after `tokenize` and `remnulargs`
+			// worked on the argument in place: `\-x` has none.
+			let want = match fes[iarg].s.first() {
 				Some(b'-') => Some(false),
 				Some(b'+') => Some(true),
 				_ => None,
@@ -2717,21 +2885,25 @@ fn zmodload_features(
 						return Ok(1);
 					}
 					found = true;
-					if pats.is_none() {
+					if pat(iarg).is_none() {
 						break;
 					}
 				}
 			}
 			if !found {
 				if !o(b'e') {
-					let what = if pats.is_some() {
+					let what = if pat(iarg).is_some() {
 						"has no feature matching"
 					} else {
 						"has no such feature"
 					};
 					msgs.push(Msg::Nam(
 						nam,
-						format!("module `{}' {what}: `{}'", modname.as_bstr(), a.as_bstr()),
+						zfmt("module `{}' {}: `{}'", &[
+							modname,
+							what.as_bytes(),
+							&fes[iarg].printable_arg(),
+						]),
 					));
 				}
 				return Ok(1);
@@ -2741,11 +2913,13 @@ fn zmodload_features(
 			return Ok(0);
 		}
 		// When listing, zsh compares a plain feature argument with its
-		// sign still on (`strcmp(*fp, *argp)`): `+b:x` selects nothing.
+		// sign still on (`strcmp(*fp, *argp)`): `+b:x` selects nothing. A
+		// `-m` pattern that did not compile is such a plain argument here
+		// (zsh 5.9 calls `pattry` on its NULL program and crashes).
 		let printed = |f: &str| {
 			args.is_empty()
-				|| (0..args.len()).any(|iarg| match &pats {
-					Some(p) => p[iarg].matches(f.as_bytes()),
+				|| (0..args.len()).any(|iarg| match pat(iarg) {
+					Some(p) => p.matches(f.as_bytes()),
 					None => args[iarg].as_slice() == f.as_bytes(),
 				})
 		};
@@ -2805,15 +2979,7 @@ fn zmodload_features(
 		}
 		return Ok(t.autofeatures(msgs, Some(&nam), Some(modname), args, 0, IGNORE));
 	}
-	let mut fe: Vec<Fe> = match pats {
-		Some(ps) => args
-			.iter()
-			.zip(ps)
-			.map(|(a, p)| Fe { s: a.clone(), pat: Some(p) })
-			.collect(),
-		None => args.iter().map(|a| Fe::plain(a.clone())).collect(),
-	};
-	Ok(t.require_module(msgs, modname, Some(&mut fe), o(b's')))
+	Ok(t.require_module(msgs, modname, Some(&mut fes), o(b's')))
 }
 
 /// `zmodload -P NAME`: assign `list` to the array `NAME` (zsh
@@ -2851,8 +3017,13 @@ mod tests {
 
 	#[test]
 	fn modname_ok_matches_zsh() {
-		assert!(modname_ok(b"zsh/net/tcp") && modname_ok(b"a_b"));
-		assert!(!modname_ok(b"zsh/x-y") && !modname_ok(b"a.b"));
+		assert!(modname_ok(b"zsh/net/tcp", false) && modname_ok(b"a_b", false));
+		assert!(!modname_ok(b"zsh/x-y", true) && !modname_ok(b"a.b", true));
+		// Non-ASCII: letters only, and only in a multibyte shell.
+		assert!(modname_ok("zsh/x\u{e9}".as_bytes(), true));
+		assert!(!modname_ok("zsh/x\u{e9}".as_bytes(), false));
+		assert!(!modname_ok("zsh/x\u{a0}".as_bytes(), true));
+		assert!(!modname_ok(b"zsh/x\xe9", true));
 	}
 
 	#[test]
