@@ -1098,12 +1098,9 @@ describe.skipIf(!url)("a claim whose wait for a lock of its own lease row passed
 		const storage = await db.open({
 			lease: LEASE,
 			wrap: client => {
-				// This statement gives the heartbeat 500 ms to idle. Stopped before it, the transaction stays open.
-				heartbeat = gatedClient(
-					client,
-					/^SET LOCAL lock_timeout = \d+; SET LOCAL idle_in_transaction_session_timeout = /,
-					"before",
-				);
+				// The heartbeat is one message (its opening, lock bound, update, read and COMMIT): stopped before it, the
+				// beat is late and holds no transaction open.
+				heartbeat = gatedClient(client, /SET LOCAL lock_timeout = \d+; UPDATE \S+ SET heartbeat_at = /, "before");
 				return heartbeat.client;
 			},
 		});

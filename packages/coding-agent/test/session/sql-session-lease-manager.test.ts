@@ -70,6 +70,8 @@ import { generateSession, KiB, MiB } from "./resume-tail-fixture";
 const ID = "01a1f100-0000-7000-8000-000000000001";
 /** Short timings: a heartbeat every half second, an expiry in three. */
 const SHORT = { expiryMs: 3000, heartbeatMs: 500 };
+/** A PostgreSQL heartbeat's message, its first pass or a wait: its lock bound, then its update of the lease rows. */
+const HEARTBEAT_UPDATE = /SET LOCAL lock_timeout = \d+; UPDATE \S+ SET heartbeat_at = /;
 
 function sessionFile(db: LeaseDb): string {
 	return path.join(db.dir.path(), "sessions", "-project-", `2026-11-17T00-00-00-000Z_${ID}.jsonl`);
@@ -1520,9 +1522,8 @@ describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
 					let heartbeat = false;
 					return {
 						async unsafe(query, values) {
-							if (
-								query.startsWith("SET LOCAL lock_timeout = 500; SET LOCAL idle_in_transaction_session_timeout")
-							) {
+							// A beat is one message: its opening, its lock bound and its update, then COMMIT.
+							if (HEARTBEAT_UPDATE.test(query)) {
 								if (blockHeartbeats) {
 									throw Object.assign(new Error("Heartbeat disconnected"), {
 										code: "ERR_POSTGRES_CONNECTION_CLOSED",
@@ -1532,7 +1533,7 @@ describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
 							}
 							if (delayConfirmation && query.includes("pg_try_advisory_xact_lock(")) confirming = true;
 							const result = await connection.unsafe(query, values);
-							if (query === "COMMIT") {
+							if (query === "COMMIT" || (heartbeat && query.endsWith("; COMMIT"))) {
 								if (confirming && delayConfirmation) {
 									delayConfirmation = false;
 									blockHeartbeats = true;
