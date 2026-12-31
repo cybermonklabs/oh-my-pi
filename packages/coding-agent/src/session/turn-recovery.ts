@@ -5412,7 +5412,9 @@ export class TurnRecovery {
 			if (!preserveFailedTurn) {
 				this.#stripFailedAssistantTail();
 			} else if (options?.continueCommittedText && isTextOnlyTurn(message)) {
-				this.#continueFrom(prompt.render(rateLimitContinueTemplate, { retryCount: this.#retryAttempt, maxRetries }));
+				this.#continueFrom(
+					prompt.render(rateLimitContinueTemplate, { retryCount: this.#retryAttempt, maxRetries }),
+				);
 			}
 		}
 

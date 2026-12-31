@@ -136,7 +136,9 @@ async function runTurn(api: Api, answer: (n: number) => Response | undefined, se
 			const refused = model === PRIMARY ? answer(requests.filter(asked => asked === PRIMARY).length) : undefined;
 			return (
 				refused ??
-				new Response(REPLIES[api](model, `served by ${model}`), { headers: { "content-type": "text/event-stream" } })
+				new Response(REPLIES[api](model, `served by ${model}`), {
+					headers: { "content-type": "text/event-stream" },
+				})
 			);
 		},
 	});

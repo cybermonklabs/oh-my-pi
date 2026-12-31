@@ -594,7 +594,13 @@ describe("persisted subagent revival", () => {
 			banksSet: new Set(),
 		});
 		const revive = async (init: InitContract) =>
-			(await realReviver(makeTempDir(), { tools: ["recall", "yield"], mcpServers: [], ...init }, { settings, hindsight })).revive();
+			(
+				await realReviver(
+					makeTempDir(),
+					{ tools: ["recall", "yield"], mcpServers: [], ...init },
+					{ settings, hindsight },
+				)
+			).revive();
 
 		const session = await revive({});
 		await session.getToolByName("recall")?.execute("call", { query: "what was decided" });

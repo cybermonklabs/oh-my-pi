@@ -42,19 +42,22 @@ afterEach(() => {
 	Object.assign(process.env, saved);
 });
 
-it.skipIf(process.platform === "win32")("gives gh the environment of the moment it runs, under gh's own overrides", async () => {
-	using bin = TempDir.createSync("@pi-forge-env-");
-	await Bun.write(
-		bin.join("gh"),
-		'#!/bin/sh\nprintf "%s" "$OMP_SESSION_ID $GIT_TERMINAL_PROMPT $GH_PROMPT_DISABLED ${LC_ALL-unset}"\n',
-	);
-	await Bun.$`chmod +x ${bin.join("gh")}`.quiet();
-	// Set after `utils/github` loaded, as a session_start hook sets the session id.
-	process.env.PATH = `${bin.path()}${path.delimiter}${saved.PATH ?? ""}`;
-	process.env.OMP_SESSION_ID = "session-set-after-load";
-	Object.assign(process.env, { GIT_TERMINAL_PROMPT: "1", GH_PROMPT_DISABLED: "0", LC_ALL: "de_DE" });
+it.skipIf(process.platform === "win32")(
+	"gives gh the environment of the moment it runs, under gh's own overrides",
+	async () => {
+		using bin = TempDir.createSync("@pi-forge-env-");
+		await Bun.write(
+			bin.join("gh"),
+			'#!/bin/sh\nprintf "%s" "$OMP_SESSION_ID $GIT_TERMINAL_PROMPT $GH_PROMPT_DISABLED ${LC_ALL-unset}"\n',
+		);
+		await Bun.$`chmod +x ${bin.join("gh")}`.quiet();
+		// Set after `utils/github` loaded, as a session_start hook sets the session id.
+		process.env.PATH = `${bin.path()}${path.delimiter}${saved.PATH ?? ""}`;
+		process.env.OMP_SESSION_ID = "session-set-after-load";
+		Object.assign(process.env, { GIT_TERMINAL_PROMPT: "1", GH_PROMPT_DISABLED: "0", LC_ALL: "de_DE" });
 
-	const result = await github.run(process.cwd(), ["--version"]);
+		const result = await github.run(process.cwd(), ["--version"]);
 
-	expect(result.stdout).toBe("session-set-after-load 0 1 unset");
-});
+		expect(result.stdout).toBe("session-set-after-load 0 1 unset");
+	},
+);
