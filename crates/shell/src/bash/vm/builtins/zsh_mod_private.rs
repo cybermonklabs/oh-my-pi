@@ -175,7 +175,7 @@ fn declare(ctx: &mut Ctx<'_, '_>, ops: &mut Ops, args: &[BString], base: usize) 
 			// without, and over a local of the function too: `hash
 			// p=$B/p; f() { private PATH=$C; }; f; p` runs `$A/p`, not the
 			// pin.
-			if matches!(pname.as_slice(), b"PATH" | b"path") {
+			if pname.as_slice() == b"PATH" {
 				super::flush_hash(&mut ctx.k.root, ctx.cx.store, ctx.vp)?;
 			}
 		}
