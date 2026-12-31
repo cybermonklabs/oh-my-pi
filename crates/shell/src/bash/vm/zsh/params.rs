@@ -3906,7 +3906,7 @@ pub fn set_flags_given(
 				state::store_var(&mut ex.k.root, ex.cx.store, ex.vp, scalar, Some(var), Level::Dynamic);
 			}
 			// The setter runs only when the command gives `-U`.
-			if unique && given.contains(PmFlags::UNIQUE) {
+			if unique && (given.contains(PmFlags::UNIQUE) || unique) {
 				store_param(ex, &pm)?;
 			}
 			return Ok(());
@@ -3956,7 +3956,7 @@ pub fn set_flags_given(
 		// `typeset -U` keeps the unique words through the setter
 		// (`uniqarray`, then `arrfixenv`): zsh 5.9 empties the command
 		// hash table at `typeset -U PATH`. Any other flag sets no value.
-		_ if given.contains(PmFlags::UNIQUE) => Store::Value,
+		_ if flags.contains(PmFlags::UNIQUE) => Store::Value,
 		_ => Store::FlagsOnly,
 	};
 	store_param_as(ex, &pm, false, store)
