@@ -31,6 +31,7 @@ import {
 	type AgentContinueOptions,
 	type AgentMessage,
 	type AgentRouteChoice,
+	type AgentRouteStop,
 	type AgentState,
 	type AgentTool,
 	type AgentToolCall,
@@ -286,6 +287,7 @@ import {
 	sessionLocalProtocolOptions,
 } from "../internal-urls";
 import { type ChainJudge, hasNativeJudge, journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
+import { IrcBus } from "../irc/bus";
 import type { IrcMessage } from "../irc/irc-types";
 import { agentMesh } from "../irc/mesh";
 import type { JobWidgetEntry } from "../tools/details/job-widget";
@@ -2856,6 +2858,77 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Folding the last record removes a wake source without starting another loop.
 			this.#scheduleRunCheck();
 		}
+	}
+
+	/**
+	 * A subagent's run that a model cooldown stopped before its first request took IRC messages that no turn answered,
+	 * and its transcript may hold more since its last reply: messages a prompt or a wake folded in without a turn of
+	 * their own, or that the run before took at its last turn boundary. They are in its transcript, but nothing wakes
+	 * the subagent when the cooldown ends, and it parks meanwhile. The bus takes them back and delivers each again once
+	 * the cooldown ends ({@link IrcBus.holdUntil}), which revives the subagent. A parent's message reached the run as
+	 * a steer; it goes back as the message the parent sent, with its id. The main session never parks, and its next
+	 * prompt reads the messages its transcript keeps.
+	 */
+	#holdIrcAfterRouteStop(runMessages: readonly AgentMessage[], stop: AgentRouteStop): void {
+		const agentId = this.#agentId;
+		if (this.#agentKind !== "sub" || agentId === undefined || !stop.retryable || stop.retryAtMs === undefined) return;
+		// Back to the last reply before this run: what follows it reached no request. An earlier stop's reply ends the
+		// scan too, as that stop handed back what came before it.
+		const own = new Set(runMessages);
+		const transcript = this.agent.state.messages;
+		let start = transcript.length;
+		while (start > 0) {
+			const prior = transcript[start - 1]!;
+			if (prior.role === "assistant" && !own.has(prior)) break;
+			start--;
+		}
+		const held: IrcMessage[] = [];
+		const seen = new Set<AgentMessage>();
+		for (const message of [...transcript.slice(start), ...runMessages]) {
+			if (seen.has(message)) continue;
+			seen.add(message);
+			const ircMessage = this.#unansweredIrcMessage(message, agentId);
+			if (ircMessage && !held.some(kept => kept.id === ircMessage.id)) held.push(ircMessage);
+		}
+		if (held.length === 0) return;
+		try {
+			IrcBus.global().holdUntil(agentId, stop.retryAtMs, held);
+		} catch (error) {
+			logger.warn("IRC messages a route stop left unanswered could not be handed back", {
+				agentId,
+				count: held.length,
+				error: String(error),
+			});
+		}
+	}
+
+	/** The bus message `message` delivered to this subagent: an incoming IRC record, or a parent's steer. */
+	#unansweredIrcMessage(message: AgentMessage, agentId: string): IrcMessage | undefined {
+		if (message.role === "user" && message.parentIrc) {
+			const source = this.#irc.parentSteerSource(message);
+			if (source) return source;
+			// A steer this bridge did not make keeps no id: the bus holds it under a new one of the time it came, which
+			// places it among the bus's own ids in send order.
+			const { from, body } = message.parentIrc;
+			return { id: Snowflake.next(message.timestamp), from, to: agentId, body, ts: message.timestamp };
+		}
+		if (message.role !== "custom" || message.customType !== "irc:incoming" || !isRecord(message.details)) {
+			return undefined;
+		}
+		const { id, from, fromLabel, message: body, replyTo } = message.details;
+		if (typeof id !== "string" || typeof from !== "string" || typeof body !== "string") return undefined;
+		return {
+			id,
+			from,
+			to: agentId,
+			body,
+			ts: message.timestamp,
+			...(typeof fromLabel === "string" ? { fromLabel } : {}),
+			...(typeof replyTo === "string" ? { replyTo } : {}),
+			...(message.details.wakeRelay === true ? { wakeRelay: true } : {}),
+			...(message.details.broadcast === true ? { broadcast: true } : {}),
+			...(message.details.progress === true ? { progress: true } : {}),
+		};
 	}
 
 	/** Whether an ACP client's next prompt must own a new agent-initiated turn. */
@@ -8119,7 +8192,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return;
 			}
 			if (event.stop) {
-				// The route hook sent nothing and said why: nothing of this turn is retried, compacted or continued.
+				// The route hook sent nothing and said why: nothing of this turn is retried, compacted or continued. The
+				// IRC messages no request answered since the last reply wait for the cooldown's end on the bus.
+				this.#holdIrcAfterRouteStop(settledMessages, event.stop);
 				await this.#recovery.endTurnOnRouteStop(msg, event.stop);
 				maintenanceRoute("route-stop", { code: event.stop.code });
 				endLoop();

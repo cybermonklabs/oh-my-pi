@@ -1,5 +1,5 @@
 <irc>
-Incoming IRC message from agent `{{from}}`{% if replyTo %} (reply to {{replyTo}}){% endif %}{% if progress %} (progress; its reply follows later){% endif %}:
+Incoming IRC message from agent `{{from}}`{% if replyTo %} (reply to {{replyTo}}){% endif %}{% if progress %} (progress; its reply follows later){% endif %}{% if resent %} (sent again: it came while every model you can use was cooling, so no turn of yours answered it){% endif %}:
 
 {{message}}
 
