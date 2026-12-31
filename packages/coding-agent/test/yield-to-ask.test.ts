@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -16,8 +18,10 @@ import type {
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
+import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import * as yieldToAsk from "@oh-my-pi/pi-coding-agent/session/yield-to-ask";
 import {
 	buildYieldToAskState,
@@ -576,5 +580,50 @@ describe("AgentSession yield-to-ask lifecycle", () => {
 		await runtimeDisabled.waitForRunEnd();
 
 		expect(classifySpy).not.toHaveBeenCalled();
+	});
+
+	it("reads no model usage order at a subagent's text stop, where a main session's stop reads it", async () => {
+		vi.spyOn(yieldToAsk, "classifyYieldToAsk").mockResolvedValue({ shouldExtract: false, scores: POSITIVE_SCORES });
+		const dir = TempDir.createSync("pi-yield-usage-order-");
+		const storage = await AgentStorage.open(path.join(dir.path(), "agent.db"));
+		cleanups.push(() => {
+			AgentStorage.close();
+			dir.removeSync();
+		});
+		// Reads of the order in the stop check's synchronous part. A subagent worker's storage reads it from main with
+		// a blocking call.
+		let checking = false;
+		let reads = 0;
+		vi.spyOn(storage, "getModelUsageOrder").mockImplementation(() => {
+			if (checking) reads++;
+			return [];
+		});
+		const check = TurnRecovery.prototype.handleYieldToAskStop;
+		const stops = vi
+			.spyOn(TurnRecovery.prototype, "handleYieldToAskStop")
+			.mockImplementation(function (this: TurnRecovery, message: AssistantMessage) {
+				checking = true;
+				try {
+					return check.call(this, message);
+				} finally {
+					checking = false;
+				}
+			});
+		const readsAtStop = async (agentKind: "main" | "sub"): Promise<number> => {
+			const { session } = await createYieldAskHarness(
+				[{ content: ["Found the cause. Say the word and I will apply the fix."], stopReason: "stop" }],
+				{ yieldToAsk: "auto", agentKind },
+			);
+			vi.spyOn(session.settings, "getStorage").mockReturnValue(storage);
+			const before = stops.mock.calls.length;
+			reads = 0;
+			await session.prompt(`usage order ${agentKind}`);
+			await session.waitForRunEnd();
+			expect(stops.mock.calls.length).toBeGreaterThan(before);
+			return reads;
+		};
+		// Control: the same stop on a main session reads the order, so the count can see a read.
+		expect(await readsAtStop("main")).toBeGreaterThan(0);
+		expect(await readsAtStop("sub")).toBe(0);
 	});
 });

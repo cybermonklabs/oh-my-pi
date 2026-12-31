@@ -10,6 +10,11 @@ import { LOCAL_ROOT_DIR } from "../session/artifacts-dir-entries";
 export interface LocalProtocolOptions {
 	getArtifactsDir?: () => string | null;
 	getSessionId?: () => string | null;
+	/**
+	 * {@link getArtifactsDir}'s answer, awaited. Options a worker received from main carry it, so a read that must
+	 * not hold the worker (a bash call's file-change privacy) awaits main instead of parking on it.
+	 */
+	readArtifactsDir?: () => Promise<string | null>;
 }
 
 const WINDOWS_LOCAL_ROOT_MAX_CHARS = 180;

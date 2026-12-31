@@ -562,8 +562,8 @@ describe("runSubprocess async quiescence fresh-yield contract", () => {
 			if (promptIndex === 1) h.emitAssistant("Waiting for the first job.");
 		});
 		const originalHandOff = harness.session.handOffBashJobs!.bind(harness.session);
-		harness.session.handOffBashJobs = (ownerId: string) => {
-			const jobs = originalHandOff(ownerId);
+		harness.session.handOffBashJobs = async (ownerId: string) => {
+			const jobs = await originalHandOff(ownerId);
 			runEnded.resolve();
 			return jobs;
 		};
@@ -730,8 +730,8 @@ describe("runSubprocess async quiescence fresh-yield contract", () => {
 			else h.emitTerminalYield({ report: "REPORT: forced by budget" });
 		});
 		const originalHandOff = harness.session.handOffBashJobs!.bind(harness.session);
-		harness.session.handOffBashJobs = (ownerId: string) => {
-			const jobs = originalHandOff(ownerId);
+		harness.session.handOffBashJobs = async (ownerId: string) => {
+			const jobs = await originalHandOff(ownerId);
 			runEnded.resolve();
 			return jobs;
 		};

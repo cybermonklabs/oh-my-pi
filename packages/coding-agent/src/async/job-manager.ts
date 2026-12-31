@@ -597,6 +597,60 @@ export interface AsyncJobManagerApi {
 	isDeliveryPending(jobId: string): boolean;
 	/** True when a foreground snapshot consumed this job's result while its push was still queued. */
 	isDeliverySuperseded(jobId: string): boolean;
+	/*
+	 * The members below give the same answer as their blocking namesakes. A worker's proxy sends them in `call`
+	 * mode, so a bash call or a run's end on a subagent worker awaits main instead of holding the whole worker.
+	 */
+	registerAsync(
+		type: AsyncJobType,
+		label: string,
+		run: AsyncJobRun,
+		options?: AsyncJobRegisterOptions,
+	): Promise<string>;
+	/** {@link atCapacity} and {@link register} in one step: undefined, registering nothing, at capacity. */
+	registerUnlessAtCapacity(
+		type: AsyncJobType,
+		label: string,
+		run: AsyncJobRun,
+		options?: AsyncJobRegisterOptions,
+	): Promise<string | undefined>;
+	availableSlotsAsync(): Promise<number>;
+	publishCompletedAsync(
+		type: AsyncJobType,
+		label: string,
+		result: AsyncJobRunResult,
+		options: { id?: string; ownerId?: string; agentId?: string },
+	): Promise<string>;
+	publishFailedAsync(
+		type: AsyncJobType,
+		label: string,
+		errorText: string,
+		options: { id?: string; ownerId?: string; agentId?: string },
+	): Promise<string>;
+	cancelAsync(id: string, filter?: AsyncJobFilter): Promise<boolean>;
+	getJobAsync(id: string): Promise<AsyncJob | undefined>;
+	/**
+	 * {@link getJobAsync}, and from then on {@link peekJob} answers for the job. Main's manager reads its own row; a
+	 * worker's keeps a copy of main's row, which main's change notices for the job refresh.
+	 */
+	trackJobAsync(id: string): Promise<AsyncJob | undefined>;
+	/**
+	 * The row of a job {@link trackJobAsync} tracks, without a blocking call: main's manager reads its own row. A
+	 * worker's answers from its copy, which is one change behind main's row until main's notice of the change, and
+	 * the read it starts, have landed; undefined for a job it does not track.
+	 */
+	peekJob(id: string): AsyncJob | undefined;
+	getAllJobsAsync(filter?: AsyncJobFilter): Promise<AsyncJob[]>;
+	backgroundJobAsync(jobId: string, options?: AsyncJobBackgroundOptions): Promise<boolean>;
+	/** The job's last output lines and end time, set on the row `generation` names (a job's `resultTail`, `endTime`). */
+	recordJobEndAsync(
+		id: string,
+		generation: number,
+		end: { resultTail?: JobResultTail; endTime: number | undefined },
+	): Promise<void>;
+	closeOwnerJobsAsync(ownerId: string, lifecycle: "interactive" | "externalHost", reason?: unknown): Promise<void>;
+	transferJobsAsync(fromOwnerId: string, ownerId: string): Promise<HandedOffJob[]>;
+	evictCompletedJobsAsync(filter?: AsyncJobFilter): Promise<number>;
 }
 
 /** Trimmed, non-empty job ids from caller input, each once in first-seen order. */
@@ -628,7 +682,7 @@ function formatJobHolders(jobs: Iterable<AsyncJob>): string {
 }
 
 export class AsyncJobManager implements AsyncJobManagerApi {
-	readonly tailCursors = new TailCursorStore(this);
+	readonly tailCursors = new TailCursorStore(id => this.getJob(id));
 	static #instance: AsyncJobManager | undefined;
 
 	/** Legacy pointer to the first live root; child routing uses the parent's scoped manager instead. */
@@ -828,6 +882,97 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const count = this.#projectHolds.get(ownerId);
 		if (count && count > 1) this.#projectHolds.set(ownerId, count - 1);
 		else this.#projectHolds.delete(ownerId);
+	}
+
+	async registerAsync(
+		type: AsyncJobType,
+		label: string,
+		run: AsyncJobRun,
+		options?: AsyncJobRegisterOptions,
+	): Promise<string> {
+		return this.register(type, label, run, options);
+	}
+
+	async registerUnlessAtCapacity(
+		type: AsyncJobType,
+		label: string,
+		run: AsyncJobRun,
+		options?: AsyncJobRegisterOptions,
+	): Promise<string | undefined> {
+		return this.atCapacity ? undefined : this.register(type, label, run, options);
+	}
+
+	async availableSlotsAsync(): Promise<number> {
+		return this.availableSlots;
+	}
+
+	async publishCompletedAsync(
+		type: AsyncJobType,
+		label: string,
+		result: AsyncJobRunResult,
+		options: { id?: string; ownerId?: string; agentId?: string },
+	): Promise<string> {
+		return this.publishCompleted(type, label, result, options);
+	}
+
+	async publishFailedAsync(
+		type: AsyncJobType,
+		label: string,
+		errorText: string,
+		options: { id?: string; ownerId?: string; agentId?: string },
+	): Promise<string> {
+		return this.publishFailed(type, label, errorText, options);
+	}
+
+	async cancelAsync(id: string, filter?: AsyncJobFilter): Promise<boolean> {
+		return this.cancel(id, filter);
+	}
+
+	async getJobAsync(id: string): Promise<AsyncJob | undefined> {
+		return this.getJob(id);
+	}
+
+	async trackJobAsync(id: string): Promise<AsyncJob | undefined> {
+		return this.getJob(id);
+	}
+
+	peekJob(id: string): AsyncJob | undefined {
+		return this.getJob(id);
+	}
+
+	async getAllJobsAsync(filter?: AsyncJobFilter): Promise<AsyncJob[]> {
+		return this.getAllJobs(filter);
+	}
+
+	async backgroundJobAsync(jobId: string, options?: AsyncJobBackgroundOptions): Promise<boolean> {
+		return this.backgroundJob(jobId, options);
+	}
+
+	async recordJobEndAsync(
+		id: string,
+		generation: number,
+		end: { resultTail?: JobResultTail; endTime: number | undefined },
+	): Promise<void> {
+		const job = this.#jobs.get(id);
+		if (job?.generation !== generation) return;
+		if (end.resultTail) job.resultTail = end.resultTail;
+		job.endTime = end.endTime;
+	}
+
+	async closeOwnerJobsAsync(
+		ownerId: string,
+		lifecycle: "interactive" | "externalHost",
+		reason?: unknown,
+	): Promise<void> {
+		this.closeOwnerJobs(ownerId, lifecycle, reason);
+	}
+
+	async transferJobsAsync(fromOwnerId: string, ownerId: string): Promise<HandedOffJob[]> {
+		return this.transferJobs(fromOwnerId, ownerId);
+	}
+
+	async evictCompletedJobsAsync(filter?: AsyncJobFilter): Promise<number> {
+		return this.evictCompletedJobs(filter);
 	}
 
 	register(type: AsyncJobType, label: string, run: AsyncJobRun, options?: AsyncJobRegisterOptions): string {
