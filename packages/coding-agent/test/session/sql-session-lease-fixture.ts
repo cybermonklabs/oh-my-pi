@@ -103,9 +103,17 @@ export function liveLeaseClients(): number {
 	return liveClients.size;
 }
 
-/** A client of `dsn` these fixtures track; `durable` keeps SQLite's default (FULL), see {@link openLeaseDb}. */
-function leaseClient(dsn: string, durable = false): SqlClient {
-	const client = durable ? new SQL(dsn) : openTestSqlClient(dsn);
+/**
+ * A client of `dsn` these fixtures track; `durable` keeps SQLite's default (FULL), see {@link openLeaseDb}. `max` caps
+ * a PostgreSQL or MySQL client's pool of connections (Bun's default otherwise).
+ */
+function leaseClient(dsn: string, durable = false, max?: number): SqlClient {
+	const client =
+		max !== undefined && !dsn.startsWith("sqlite:")
+			? new SQL(dsn, { max })
+			: durable
+				? new SQL(dsn)
+				: openTestSqlClient(dsn);
 	liveClients.add(client);
 	return client;
 }
@@ -151,6 +159,12 @@ export interface LeaseDb extends AsyncDisposable {
 			dsn?: string;
 			wrap?: (client: SqlSessionStorageClient) => SqlSessionStorageClient;
 			load?: boolean;
+			/**
+			 * How many connections the store's client may open on PostgreSQL or MySQL: Bun's default otherwise. A case
+			 * whose subject is the store's own pool opens it at the deployed width (`SESSION_SQL_POOL_MAX`), or a width
+			 * it says why it needs.
+			 */
+			poolMax?: number;
 		},
 	): Promise<SqlSessionStorage>;
 	/** Run `query` on the fixture's own client; `@1`, `@2` … are the dialect's placeholders. */
@@ -224,8 +238,8 @@ export async function openLeaseDb(
 		isolation,
 		sql,
 		async open(options = {}) {
-			const { dsn: storeDsn, wrap, load, ...storeOptions } = options;
-			const client = leaseClient(storeDsn ?? dsn, durable);
+			const { dsn: storeDsn, wrap, load, poolMax, ...storeOptions } = options;
+			const client = leaseClient(storeDsn ?? dsn, durable, poolMax);
 			let storage: SqlSessionStorage;
 			try {
 				const configured = mysqlTestClient(client, isolation);
