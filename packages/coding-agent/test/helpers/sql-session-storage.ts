@@ -235,7 +235,8 @@ export function racingTitleUpdate(
 export class HeldSqlClient implements SqlSessionStorageClient {
 	readonly options: SqlSessionStorageClient["options"];
 	holdNextReplace = false;
-	holdQueryPrefix = "UPDATE omp_session_files SET content";
+	/** The statement to hold: its start, or a pattern it matches. */
+	holdQueryPrefix: string | RegExp = "UPDATE omp_session_files SET content";
 	readonly replaceStarted = Promise.withResolvers<void>();
 	readonly allowReplace = Promise.withResolvers<void>();
 	readonly #client: SqlClient;
@@ -246,7 +247,11 @@ export class HeldSqlClient implements SqlSessionStorageClient {
 	}
 
 	unsafe(query: string, values?: unknown[]) {
-		if (this.holdNextReplace && query.startsWith(this.holdQueryPrefix)) {
+		const held =
+			typeof this.holdQueryPrefix === "string"
+				? query.startsWith(this.holdQueryPrefix)
+				: this.holdQueryPrefix.test(query);
+		if (this.holdNextReplace && held) {
 			this.holdNextReplace = false;
 			this.replaceStarted.resolve();
 			return this.allowReplace.promise.then(() => this.#client.unsafe(query, values));
