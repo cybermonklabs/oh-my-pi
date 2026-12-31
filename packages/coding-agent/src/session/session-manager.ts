@@ -4096,6 +4096,8 @@ export class SessionManager {
 		const current = this.#sessionClaim;
 		if (current?.sessionId === sessionId && current.release) return true;
 		SessionManager.#releaseClaimRef(current);
+		// The claim below can throw (a refused resume): no released claim may stay set as this manager's.
+		this.#sessionClaim = undefined;
 		// A reload can revisit the journal whose claim this manager detached
 		// for its transactional switch. Share that claim, not a second writer
 		// slot, while preserving the switch handles' reference accounting.
