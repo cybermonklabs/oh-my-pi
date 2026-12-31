@@ -291,6 +291,37 @@ describe("an extension's message that the session announces", () => {
 		},
 	);
 
+	it("is drawn once when a rebuild that shows it runs before its event", async () => {
+		await using h = await extensionTranscript(finishedTurn());
+		const { eventController } = h.ctx;
+		const { promise: held, resolve: release } = Promise.withResolvers<void>();
+		void eventController.runSerialized(() => held);
+		void eventController.runSerialized(async () => h.rebuild());
+
+		await h.send(IDLE_NOTICE, { triggerTurn: false });
+		release();
+		await h.settled();
+
+		expect(h.rebuild).toHaveBeenCalledTimes(1);
+		expect(h.copiesOf(IDLE_NOTICE)).toBe(1);
+	});
+
+	it.each([
+		["silent", { deliverAs: "nextTurn", triggerTurn: false }],
+		["announced", { triggerTurn: false }],
+	] as const)("is announced whole before the next one of its tick when it is %s", async (_case, options) => {
+		await using h = await extensionTranscript(finishedTurn());
+		const events: string[] = [];
+		h.created.subscribe(event => {
+			if (event.type !== "message_start" && event.type !== "message_end") return;
+			if (event.message.role === "custom") events.push(`${event.type} ${event.message.content}`);
+		});
+
+		await Promise.all([h.send("A", options), h.send("B", options)]);
+
+		expect(events).toEqual(["message_start A", "message_end A", "message_start B", "message_end B"]);
+	});
+
 	it.each([
 		["silent", { deliverAs: "nextTurn", triggerTurn: false }],
 		["announced", { triggerTurn: false }],

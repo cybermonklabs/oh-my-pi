@@ -2170,6 +2170,11 @@ export class EventController {
 		}
 	}
 
+	/** Notes a message that a replay drew from the session, whose own event can still wait behind that replay. */
+	noteReplayedMessage(message: CustomMessage | HookMessage): void {
+		this.#renderedCustomMessages.add(customMessageSignature(message));
+	}
+
 	async #handleIrcMessage(event: Extract<AgentSessionEvent, { type: "irc_message" }>): Promise<void> {
 		if (!event.message.display) return;
 		const signature = customMessageSignature(event.message);

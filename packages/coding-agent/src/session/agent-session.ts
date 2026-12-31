@@ -18250,13 +18250,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// above, before any listener sees these events, so a transcript replay racing this
 			// append always finds it — EventController defers pre-initial-render custom paints
 			// to that replay. Extension observers are detached so they cannot stall the caller.
-			await this.#emitSessionEvent(
-				{ type: "message_start", message: normalizedAppMessage },
-				{ detachExtensions: true },
-			);
-			await this.#emitSessionEvent(
-				{ type: "message_end", message: normalizedAppMessage },
-				{ detachExtensions: true },
+			// Both go out before anything else can: a listener pairs a start with the next end.
+			await Promise.all(
+				(["message_start", "message_end"] as const).map(type =>
+					this.#emitSessionEvent({ type, message: normalizedAppMessage }, { detachExtensions: true }),
+				),
 			);
 		}
 		return false;

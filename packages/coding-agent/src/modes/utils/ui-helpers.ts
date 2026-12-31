@@ -1065,7 +1065,10 @@ export class UiHelpers {
 				// is counted whole.
 				if (turnUsage.observe(message)) runStartUnseen = false;
 				if (!waitingPoll || !joinNotify(waitingPoll, message, transcript)) {
-					if ((message.role === "custom" && message.display) || message.role === "hookMessage") closeWaitingPoll();
+					if ((message.role === "custom" && message.display) || message.role === "hookMessage") {
+						closeWaitingPoll();
+						ctx.eventController?.noteReplayedMessage(message);
+					}
 					if (irc && (message.role === "custom" || message.role === "hookMessage"))
 						irc.render(message, () => this.addMessageToChat(message, undefined, ctx));
 					else this.addMessageToChat(message, undefined, ctx);

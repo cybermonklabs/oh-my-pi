@@ -50,7 +50,7 @@
 
 ### Changed
 
-- An idle session announces a displayed message that an extension sends with `deliverAs: "nextTurn"` and no `triggerTurn` with `message_start` and `message_end`, as it does every other message sent without a turn. RPC and ACP clients, extensions and guests of a shared session get these events.
+- An idle session announces a displayed message that an extension sends with `deliverAs: "nextTurn"` and no `triggerTurn` with `message_start` and `message_end`, as it does every other message sent without a turn. RPC clients, extensions and guests of a shared session get these events.
 - `tab.saveState()` writes default state files under the config root, so they follow `PI_CONFIG_DIR` and `OMP_CONFIG_ROOT` instead of always `~/.omp/browser-state`
 - The browser relay's native-host launcher and a session forked into another terminal pane carry `OMP_CONFIG_ROOT` and `OMP_DOWNLOAD_ROOT`, so the host and the fork use the roots of the omp that started them
 - Sessions in files take an OS lock on each session and on each write, with or without a daemon, so two processes on one machine no longer write one transcript where no daemon runs.
