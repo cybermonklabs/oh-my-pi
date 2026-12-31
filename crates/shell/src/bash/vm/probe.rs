@@ -34,22 +34,24 @@ const READS_PER_TURN: u32 = 16 * 1024;
 /// through a pipe; a longer one goes through a temporary file, a regular file.
 const DOCUMENT_PIPE_MAX: usize = 64 * 1024;
 
-/// Give the turn back with `key`: the engine waker fires first, so the op
-/// is runnable again at once (`Shell::runnable`). `sc` is marked
+/// Give the turn back: the engine waker fires first, so the op is runnable
+/// again at once (`Shell::runnable`), and it parks on [`WaitKey::Turn`],
+/// which waits for nothing: a reader of a job's pid does not take it for a
+/// wait (`Shell::bang_waits`). `sc` is marked
 /// ([`ScratchIo::gave_turn`](super::proc::ScratchIo::gave_turn)): input is
 /// still coming, so a builtin's op goes on with this probe before it runs
 /// the builtin again, which would replay every answer the builtin has. The
 /// probe keeps what it `counted` in its input
 /// ([`ScratchIo::counts`](super::proc::ScratchIo::counts)), so it goes on
 /// without counting it again.
-fn yield_turn<T>(tcx: &Context<'_>, sc: &mut Scratch, counted: InputCounts, key: T) -> T {
+fn yield_turn(tcx: &Context<'_>, sc: &mut Scratch, counted: InputCounts) -> WaitKey {
 	let io = sc.io();
 	io.gave_turn = true;
 	io.counts = Some(counted);
 	#[cfg(test)]
 	tally::TURNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 	tcx.waker().wake_by_ref();
-	key
+	WaitKey::Turn
 }
 
 /// Test only: what the input probe ([`Probe::Input`]) does, for tests that
@@ -71,6 +73,10 @@ pub(crate) mod tally {
 	pub static PART_TURNS: AtomicUsize = AtomicUsize::new(0);
 	/// The answers of input probes.
 	pub static ANSWERS: AtomicUsize = AtomicUsize::new(0);
+	/// `stat`s of PATH candidates asked of the host.
+	pub static PATH_STATS: AtomicUsize = AtomicUsize::new(0);
+	/// Turns a builtin gave back for its PATH searches.
+	pub static PATH_TURNS: AtomicUsize = AtomicUsize::new(0);
 }
 
 /// How an input probe ([`Probe::Input`]) takes in the bytes it reads.
@@ -404,7 +410,7 @@ pub fn perform(
 				let mut reads = 0;
 				loop {
 					if reads == READS_PER_TURN {
-						return Err(yield_turn(&tcx, sc, InputCounts::default(), WaitKey::Read { fd }));
+						return Err(yield_turn(&tcx, sc, InputCounts::default()));
 					}
 					reads += 1;
 					let mut buf = [0u8; 8192];
@@ -423,10 +429,14 @@ pub fn perform(
 					}
 				}
 			} else {
-				match read_file(&mut tcx, cx, sc, path, max, k.engine.config().input_limit) {
-					Poll::Ready(polled) => ProbeResult::Bytes(polled),
-					Poll::Pending => return Err(WaitKey::Fs { op: FsOp::Open, path: path.clone() }),
-				}
+				ProbeResult::Bytes(read_file(
+					&mut tcx,
+					cx,
+					sc,
+					path,
+					max,
+					k.engine.config().input_limit,
+				)?)
 			}
 		},
 		Probe::DumpHas(q) => {
@@ -434,8 +444,8 @@ pub fn perform(
 			let stamp = (q.mtime_ns, q.size);
 			let funcs = match k.dump_funcs(path, stamp) {
 				Some(funcs) => funcs,
-				None => match read_file(&mut tcx, cx, sc, path, None, k.engine.config().input_limit) {
-					Poll::Ready(Ok(data)) => {
+				None => match read_file(&mut tcx, cx, sc, path, None, k.engine.config().input_limit)? {
+					Ok(data) => {
 						let funcs = super::zsh::zwc::DumpHeader::parse(&data).map_or_else(
 							|_| std::collections::HashSet::new(),
 							|head| head.loadable(&data),
@@ -444,8 +454,7 @@ pub fn perform(
 						k.cache_dump_funcs(path, stamp, std::sync::Arc::clone(&funcs));
 						funcs
 					},
-					Poll::Ready(Err(_)) => std::sync::Arc::default(),
-					Poll::Pending => return Err(WaitKey::Fs { op: FsOp::Open, path: path.clone() }),
+					Err(_) => std::sync::Arc::default(),
 				},
 			};
 			ProbeResult::Ok(funcs.contains(name.as_slice()))
@@ -631,7 +640,7 @@ pub fn perform(
 					break timed_out(input);
 				}
 				if reads == READS_PER_TURN {
-					return Err(yield_turn(&tcx, sc, counts, WaitKey::Read { fd: *fd }));
+					return Err(yield_turn(&tcx, sc, counts));
 				}
 				reads += 1;
 				// On seekable fds read ahead, then give back what follows
@@ -783,7 +792,10 @@ pub(super) fn begin(sc: &mut Scratch, probe: &Probe) {
 /// Cache `r` as the answer of the probe in flight.
 pub(super) fn finish(sc: &mut Scratch, r: ProbeResult) -> ProbeResult {
 	let io = sc.io();
-	io.search = None;
+	io.searched = io
+		.search
+		.take()
+		.map_or(0, |s| u32::try_from(s.cands.len()).unwrap_or(u32::MAX));
 	io.walk = None;
 	io.gave_turn = false;
 	io.counts = None;
@@ -810,6 +822,9 @@ fn keep_deadline(live: &mut Live, probe: Option<&Probe>) {
 	};
 }
 
+/// Read the file at `path` whole, or its first `max` bytes, and at most
+/// `limit`. `Err` is the key to park on: the open or a read pending, or
+/// [`WaitKey::Turn`] after [`READS_PER_TURN`] reads that did not wait.
 fn read_file(
 	tcx: &mut Context<'_>,
 	cx: &mut Cx<'_>,
@@ -817,8 +832,9 @@ fn read_file(
 	path: &BString,
 	max: Option<usize>,
 	limit: usize,
-) -> Poll<Result<BString, BString>> {
+) -> Result<Result<BString, BString>, WaitKey> {
 	let err = |e: &std::io::Error| BString::from(diag::strerror(e).as_bytes());
+	let pending = || WaitKey::Fs { op: FsOp::Open, path: path.clone() };
 	// The bytes so far, beside `sc.live` (the file).
 	let input = &mut sc.io.get_or_insert_with(Box::default).input;
 	let mut reads = 0;
@@ -827,45 +843,45 @@ fn read_file(
 			Live::None => {
 				input.clear();
 				if max == Some(0) {
-					return Poll::Ready(Ok(BString::default()));
+					return Ok(Ok(BString::default()));
 				}
 				let opened = cx.host.fs().open(BStr::new(path), OpenFlags::READ, 0);
 				match opened {
 					FsPoll::Ready(Ok(f)) => sc.live = Live::File(f),
-					FsPoll::Ready(Err(e)) => return Poll::Ready(Err(err(&e))),
+					FsPoll::Ready(Err(e)) => return Ok(Err(err(&e))),
 					FsPoll::Pending(f) => sc.live = Live::Open(f),
 				}
 			},
 			Live::Open(f) => match f.poll(tcx) {
 				Poll::Ready(Ok(file)) => sc.live = Live::File(file),
-				Poll::Ready(Err(e)) => return Poll::Ready(Err(err(&e))),
-				Poll::Pending => return Poll::Pending,
+				Poll::Ready(Err(e)) => return Ok(Err(err(&e))),
+				Poll::Pending => return Err(pending()),
 			},
 			Live::File(f) => {
 				if max.is_some_and(|m| input.len() >= m) {
-					return Poll::Ready(Ok(BString::from(std::mem::take(input))));
+					return Ok(Ok(BString::from(std::mem::take(input))));
 				}
 				if reads == READS_PER_TURN {
-					return yield_turn(tcx, sc, InputCounts::default(), Poll::Pending);
+					return Err(yield_turn(tcx, sc, InputCounts::default()));
 				}
 				reads += 1;
 				let mut buf = [0u8; 8192];
 				let cap = max.map_or(buf.len(), |m| (m - input.len()).min(buf.len()));
 				match f.poll_read(tcx, &mut buf[..cap]) {
 					Poll::Ready(Ok(0)) => {
-						return Poll::Ready(Ok(BString::from(std::mem::take(input))));
+						return Ok(Ok(BString::from(std::mem::take(input))));
 					},
 					Poll::Ready(Ok(n)) if input.len() + n > limit => {
-						return Poll::Ready(Err(input_too_large(input, limit)));
+						return Ok(Err(input_too_large(input, limit)));
 					},
 					Poll::Ready(Ok(n)) => {
 						input.extend_from_slice(&buf[..n]);
 						if max.is_some_and(|m| input.len() >= m) {
-							return Poll::Ready(Ok(BString::from(std::mem::take(input))));
+							return Ok(Ok(BString::from(std::mem::take(input))));
 						}
 					},
-					Poll::Ready(Err(e)) => return Poll::Ready(Err(err(&e))),
-					Poll::Pending => return Poll::Pending,
+					Poll::Ready(Err(e)) => return Ok(Err(err(&e))),
+					Poll::Pending => return Err(pending()),
 				}
 			},
 			_ => sc.live = Live::None,
@@ -1075,9 +1091,12 @@ pub fn path_search(
 				},
 			}
 		} else {
-			let res = match &mut sc.live {
-				Live::Stat(p) => p.poll(tcx),
-				_ => match cx.host.fs().stat(BStr::new(path), true) {
+			let res = if let Live::Stat(p) = &mut sc.live {
+				p.poll(tcx)
+			} else {
+				#[cfg(test)]
+				tally::PATH_STATS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+				match cx.host.fs().stat(BStr::new(path), true) {
 					FsPoll::Ready(r) => Poll::Ready(r),
 					FsPoll::Pending(mut p) => {
 						let r = p.poll(tcx);
@@ -1086,7 +1105,7 @@ pub fn path_search(
 						}
 						r
 					},
-				},
+				}
 			};
 			match res {
 				Poll::Pending => {
