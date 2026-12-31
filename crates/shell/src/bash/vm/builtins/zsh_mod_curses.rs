@@ -965,6 +965,7 @@ impl Reader {
 			part: self.part,
 			timeout_ns,
 			squeeze_nul: false,
+			escapes: None,
 			span_parts: false,
 		};
 		self.part += 1;

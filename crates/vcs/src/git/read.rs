@@ -43,8 +43,9 @@ impl GitRepo {
 			});
 		}
 		let content = std::fs::read_to_string(&self.info().head_path)?;
-		let value = content.trim();
-		if let Some(ref_name) = value.strip_prefix("ref:").map(str::trim) {
+		// git trims ASCII whitespace alone: a ref name keeps every other byte.
+		let value = content.trim_ascii();
+		if let Some(ref_name) = value.strip_prefix("ref:").map(str::trim_ascii) {
 			return Ok(HeadState::Ref {
 				ref_name: ref_name.to_owned(),
 				branch:   ref_name.strip_prefix("refs/heads/").map(str::to_owned),
@@ -1690,25 +1691,14 @@ impl GitRepo {
 		}
 		for dir in [&self.info().git_dir, &self.info().common_dir] {
 			if let Ok(value) = std::fs::read_to_string(dir.join(name))
-				&& let Some(value) = nonempty(value.trim())
+				&& let Some(value) = nonempty(value.trim_ascii())
 			{
 				return Ok(Some(value));
 			}
 		}
 		for dir in [&self.info().git_dir, &self.info().common_dir] {
-			let Ok(content) = std::fs::read_to_string(dir.join("packed-refs")) else {
-				continue;
-			};
-			for line in content
-				.lines()
-				.map(str::trim)
-				.filter(|line| !line.is_empty() && !line.starts_with(['#', '^']))
-			{
-				if let Some((sha, ref_name)) = line.split_once(' ')
-					&& ref_name == name
-				{
-					return Ok(Some(sha.to_owned()));
-				}
+			if let Some(sha) = packed_ref(dir, name) {
+				return Ok(Some(sha));
 			}
 		}
 		Ok(None)
@@ -1718,7 +1708,7 @@ impl GitRepo {
 		let mut value = value;
 		let mut seen = HashSet::new();
 		while let Some(current) = value {
-			let Some(target) = current.strip_prefix("ref:").map(str::trim) else {
+			let Some(target) = current.strip_prefix("ref:").map(str::trim_ascii) else {
 				return Ok(Some(current));
 			};
 			if !seen.insert(target.to_owned()) {
@@ -1778,6 +1768,26 @@ fn staged_blob_is(
 
 fn nonempty(value: &str) -> Option<String> {
 	(!value.is_empty()).then(|| value.to_owned())
+}
+/// The object id `dir/packed-refs` records for the ref `name`. The file is
+/// read as bytes: git stores each ref name as the bytes it was given, and
+/// one name that is not UTF-8 must not hide every other ref in the file.
+/// A line is trimmed of ASCII whitespace alone, as git trims it, so `name`
+/// must come from a `ref:` line trimmed the same way.
+fn packed_ref(dir: &Path, name: &str) -> Option<String> {
+	let content = std::fs::read(dir.join("packed-refs")).ok()?;
+	content
+		.split(|&byte| byte == b'\n')
+		.map(<[u8]>::trim_ascii)
+		.filter(|line| !line.is_empty() && !line.starts_with(b"#") && !line.starts_with(b"^"))
+		.find_map(|line| {
+			let (sha, ref_name) = line.split_at(line.iter().position(|&byte| byte == b' ')?);
+			if &ref_name[1..] == name.as_bytes() {
+				std::str::from_utf8(sha).ok().map(str::to_owned)
+			} else {
+				None
+			}
+		})
 }
 fn valid_ref_path(name: &str) -> bool {
 	!name.is_empty()
@@ -1973,18 +1983,12 @@ fn entry_from_head(path: PathBuf, head: &HeadState) -> WorktreeEntry {
 }
 fn parse_head_with_refs(head_path: &Path, common_dir: &Path) -> Result<HeadState> {
 	let content = std::fs::read_to_string(head_path)?;
-	let value = content.trim();
-	if let Some(name) = value.strip_prefix("ref:").map(str::trim) {
+	let value = content.trim_ascii();
+	if let Some(name) = value.strip_prefix("ref:").map(str::trim_ascii) {
 		let commit = std::fs::read_to_string(common_dir.join(name))
 			.ok()
-			.and_then(|value| nonempty(value.trim()))
-			.or_else(|| {
-				std::fs::read_to_string(common_dir.join("packed-refs"))
-					.ok()?
-					.lines()
-					.filter_map(|line| line.split_once(' '))
-					.find_map(|(sha, candidate)| (candidate == name).then(|| sha.to_owned()))
-			});
+			.and_then(|value| nonempty(value.trim_ascii()))
+			.or_else(|| packed_ref(common_dir, name));
 		Ok(HeadState::Ref {
 			ref_name: name.to_owned(),
 			branch: name.strip_prefix("refs/heads/").map(str::to_owned),
@@ -2415,8 +2419,7 @@ mod tests {
 
 	use tempfile::TempDir;
 
-	use super::*;
-	use super::super::open::status_with_fresh_index;
+	use super::{super::open::status_with_fresh_index, *};
 
 	type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 

@@ -124,7 +124,7 @@ describe("print mode async-result wake (#10363, #20971)", () => {
 		{ label: "deadline beyond the 32-bit timer range", count: 1, extra: 0, delay: 30, budget: 600 * 60 * 60 * 1000 },
 	])("drains $label before advisor catch-up and prints the last answer", async ({ count, extra, delay, budget }) => {
 		const { lines } = captureOutput();
-		const { session, events } = sessionWithJobs(Settings.isolated(), count, {
+		const { session, events } = sessionWithJobs(Settings.isolated({ "async.printWake": true }), count, {
 			jobsStartedByFirstWake: extra,
 			settleMs: delay,
 		});
@@ -137,7 +137,10 @@ describe("print mode async-result wake (#10363, #20971)", () => {
 
 	test("does not wait on jobs when no turn was admitted", async () => {
 		captureOutput();
-		const { session, events } = sessionWithJobs(Settings.isolated(), 1, { initialPending: 1, jobsNeverFinish: true });
+		const { session, events } = sessionWithJobs(Settings.isolated({ "async.printWake": true }), 1, {
+			initialPending: 1,
+			jobsNeverFinish: true,
+		});
 		expect(await runPrintMode(session, { mode: "text", messages: [] })).toBe(0);
 		expect(events).toEqual(["advisor-drain", "advisor-catchup", "dispose(pending=1)"]);
 	});
@@ -151,7 +154,7 @@ describe("print mode async-result wake (#10363, #20971)", () => {
 		"cancels at --max-time ($label) without advisor catch-up or an answer",
 		async ({ budget, options, pending }) => {
 			const { lines, errors } = captureOutput();
-			const { session, events } = sessionWithJobs(Settings.isolated(), 1, options);
+			const { session, events } = sessionWithJobs(Settings.isolated({ "async.printWake": true }), 1, options);
 			expect(await runPrintMode(session, { mode: "text", messages, deadline: Date.now() + budget })).toBe(1);
 			const wakes = pending === 0 ? ["wake:1"] : [];
 			expect(events).toEqual(["prompt:go", ...wakes, "advisor-drain", `dispose(pending=${pending})`]);
@@ -214,7 +217,7 @@ describe("print mode async-result wake with a real session", () => {
 		authStorages.push(authStorage);
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		const settings = Settings.isolated();
-		if (!printWake) cfgAsyncPrintWake.override(settings, false);
+		cfgAsyncPrintWake.override(settings, printWake);
 		const session = new AgentSession({
 			agent,
 			sessionManager: SessionManager.inMemory(),

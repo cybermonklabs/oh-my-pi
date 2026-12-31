@@ -1132,6 +1132,9 @@ function streamCursorWithWireMode(
 
 			// Before connecting: the RunSSE fallback for a failed connect does not push its own start.
 			if (!retryContext) stream.push({ type: "start", partial: output });
+			// Each run asks again: a retry or a fallback to another transport is a request of its own.
+			const held = options?.beforeDispatch?.();
+			if (held) await stream.trackLocalWork(held);
 			if (transportMode === "http2") {
 				const proxyUrl = getProxyForUrl(model.provider, new URL(baseUrl));
 				let client: http2.ClientHttp2Session;

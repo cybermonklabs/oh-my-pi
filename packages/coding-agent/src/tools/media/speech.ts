@@ -5,8 +5,11 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { MediaJobUnsettledError, MissingApiKeyError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { defaultRequestFetch } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import {
 	DEFAULT_XAI_VOICE_ID,
 	isSpeechApi,
@@ -44,6 +47,7 @@ import { mediaDestination, type SavedMedia } from "../media-files";
 import { withJobFollowUp } from "../media-job";
 import { MAX_SPEECH_CHARS, resolveSpeechCandidates } from "../media-speech";
 import { formatPathRelativeToCwd, resolveReadPath, resolveToCwd } from "../path-utils";
+import { pauseHeldFetch } from "../pause-held-fetch";
 import { ToolError, throwIfAborted } from "../tool-errors";
 import {
 	clampNumber,
@@ -2525,6 +2529,7 @@ async function speakCloudModel(model: Model, run: SpeakRun): Promise<MediaAction
 	dropUnsupportedCloudExtras(opts.extra, label, notes);
 
 	const sessionId = run.ctx.sessionManager.getSessionId();
+	await agentPauseGate.waitOutUserPause(run.signal);
 	const result = await synthesizeSpeech(
 		model,
 		{
@@ -2537,7 +2542,12 @@ async function speakCloudModel(model: Model, run: SpeakRun): Promise<MediaAction
 			...(bitRate !== undefined && { bitRate }),
 			...(instructions !== undefined && { instructions }),
 		},
-		{ apiKey: run.ctx.modelRegistry.resolver(model, sessionId), fetch: run.ctx.fetch, signal: run.signal, sessionId },
+		{
+			apiKey: run.ctx.modelRegistry.resolver(model, sessionId),
+			fetch: pauseHeldFetch(run.ctx.fetch ?? defaultRequestFetch(model), model),
+			signal: run.signal,
+			sessionId,
+		},
 	);
 	const file = await saveAudioFile(result.audio, `.${result.format}`, run.outputPath, run.cwd, run.callId);
 	const displayVoice = opts.voice ?? model.voice ?? (api === "xai-tts" ? DEFAULT_XAI_VOICE_ID : "default");
@@ -2813,6 +2823,7 @@ async function transcribeCloudModel(
 		timestampGranularities = options.timestamps.granularities;
 	}
 	for (const key in options.extra) notes.push(`dropped unsupported field '${key}' for ${label}`);
+	await agentPauseGate.waitOutUserPause(signal);
 	const result = await transcribeAudio(
 		model,
 		{
@@ -2825,7 +2836,11 @@ async function transcribeCloudModel(
 			responseFormat,
 			...(timestampGranularities !== undefined && { timestampGranularities }),
 		},
-		{ apiKey: ctx.modelRegistry.resolver(model, ctx.sessionManager.getSessionId()), fetch: ctx.fetch, signal },
+		{
+			apiKey: ctx.modelRegistry.resolver(model, ctx.sessionManager.getSessionId()),
+			fetch: pauseHeldFetch(ctx.fetch ?? defaultRequestFetch(model), model),
+			signal,
+		},
 	);
 	const { data, raw } = normalizeCloudTranscript(result, language);
 	return buildTranscriptOutcome({
@@ -2908,18 +2923,22 @@ function hostsAnyKind(available: MediaAvailability, kinds: readonly MediaKind[])
 	return kinds.some(kind => available.kinds.includes(kind));
 }
 
-/** Record an auth/HTTP candidate failure; rethrow aborts, local failures and uncertain/paid jobs. */
+/**
+ * Record an auth/HTTP candidate failure, or OpenAI's `cyber_policy` refusal (`refused`, however it arrived); rethrow
+ * aborts, local failures and uncertain/paid jobs.
+ */
 function recordCandidateFailure(
 	error: unknown,
 	signal: AbortSignal | undefined,
 	local: boolean,
 	label: string,
 	failures: string[],
+	refused = false,
 ): void {
 	if (error instanceof MediaJobUnsettledError) throw withJobFollowUp(error);
-	if (signal?.aborted || local || !(error instanceof MissingApiKeyError || error instanceof ProviderHttpError))
-		throw error;
-	failures.push(`${label}: ${error.message}`);
+	if (signal?.aborted || local) throw error;
+	if (!refused && !(error instanceof MissingApiKeyError || error instanceof ProviderHttpError)) throw error;
+	failures.push(`${label}: ${error instanceof Error ? error.message : String(error)}`);
 }
 
 function hostedAllowed(available: MediaAvailability, kinds: readonly MediaKind[], ctx: MediaContext): boolean {
@@ -3176,7 +3195,11 @@ async function runSpeak(
 	if (text.length > cap)
 		throw new ToolError(`text is ${text.length} characters; the limit is ${cap}. Split it into several calls.`);
 	const failures: string[] = [];
+	// After OpenAI refuses the text with `cyber_policy`, this request's walk passes over its other OpenAI and
+	// unknown-family speech models (`refusal-walk.ts`).
+	const walk = new RefusalWalk();
 	for (const target of targets) {
+		if (target.kind === "model" && walk.skips(target.model)) continue;
 		const label = target.kind === "model" ? `${target.model.provider}/${target.model.id}` : target.id;
 		const run: SpeakRun = {
 			text,
@@ -3199,6 +3222,7 @@ async function runSpeak(
 				target.kind === "model" && target.model.api === "local-inference",
 				label,
 				failures,
+				target.kind === "model" && walk.note(target.model, error),
 			);
 		}
 	}

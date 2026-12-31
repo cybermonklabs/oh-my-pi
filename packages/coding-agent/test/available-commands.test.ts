@@ -10,7 +10,7 @@ const custom = (name: string, description: string, path?: string, source = "proj
 async function build(
 	session: Record<string, unknown>,
 	fileCommands: FileCommand[] = [],
-	hostFeatures = { plan: true, loop: true, goal: true },
+	hostFeatures = { plan: true, loop: true, goal: true, live: true },
 ) {
 	const loaded: FileCommand[][] = [];
 	const commands = await buildAvailableSlashCommands(
@@ -115,10 +115,13 @@ describe("buildAvailableSlashCommands", () => {
 
 	test("lists a builtin only where the host runs its feature, and keeps its name reserved elsewhere", async () => {
 		const loopFile = [{ name: "loop", description: "My loop note", content: "body", source: "test" }];
-		expect((await build({}, loopFile)).byName.loop.source).toBe("builtin");
+		const everywhere = (await build({}, loopFile)).byName;
+		expect(everywhere.loop.source).toBe("builtin");
+		expect(everywhere.live.input).toEqual({ hint: "[on|off|status]" });
 		// The host cannot run /loop, yet dispatch still resolves the builtin, so the file command is not offered.
-		const { byName } = await build({}, loopFile, { plan: true, loop: false, goal: true });
+		const { byName } = await build({}, loopFile, { plan: true, loop: false, goal: true, live: false });
 		expect(byName.loop).toBeUndefined();
+		expect(byName.live).toBeUndefined();
 		expect(byName.plan.source).toBe("builtin");
 	});
 });

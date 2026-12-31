@@ -1,4 +1,5 @@
 import type { FetchImpl } from "../types";
+import { armPreResponseTimeout } from "../utils/idle-iterator";
 import { getNativeFinishReasonError } from "./native-finish-reason";
 
 /**
@@ -16,8 +17,7 @@ export async function readOpenRouterGenerationError(args: {
 	fetch?: FetchImpl;
 	signal: AbortSignal;
 }): Promise<string | undefined> {
-	const timeout = AbortSignal.timeout(2_000);
-	const signal = AbortSignal.any([args.signal, timeout]);
+	const { signal, clear } = armPreResponseTimeout(args.signal, 2_000);
 	try {
 		const url = new URL(`${args.baseUrl.replace(/\/$/, "")}/generation`);
 		url.searchParams.set("id", args.responseId);
@@ -41,6 +41,8 @@ export async function readOpenRouterGenerationError(args: {
 		// Unavailable diagnostics do not establish a native generation failure.
 		// Cancellation is checked by the caller.
 		return undefined;
+	} finally {
+		clear();
 	}
 }
 

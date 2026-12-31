@@ -33,6 +33,7 @@ import { __saveDirsForTests, getBlobsDir, logger, setAgentDir, TempDir } from "@
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { SQL } from "bun";
 import {
+	DB_NOW,
 	type GatedClient,
 	gatedClient,
 	LEASE_BACKENDS,
@@ -55,6 +56,8 @@ const IMAGE_HASH = sha256(IMAGE_BYTES);
 const BLOB_REF = /blob:sha256:([0-9a-f]{64})/g;
 /** A blob row's insert (not start-up's privilege probe, `INSERT … SELECT … WHERE 1 = 0`), whatever the dialect quotes its table name with. */
 const BLOB_INSERT = /^INSERT INTO \S*_blobs \([^)]*\) VALUES/;
+/** A sweep grace under which no blob row is old (a century), so the sweep only drops dangling references. */
+const NO_BLOB_IS_OLD = 100 * 365 * 86_400_000;
 /**
  * A statement that inserts reference rows, whatever the dialect quotes its table name with: a reference insert, or
  * PostgreSQL's append statement, which inserts an append's references with its parts.
@@ -255,6 +258,12 @@ async function blobCreatedMs(db: LeaseDb): Promise<number> {
 
 async function ageBlobs(db: LeaseDb): Promise<void> {
 	await db.sql(`UPDATE ${db.table}_blobs SET created_ms = 0`);
+}
+
+/** Make the blob row of `hash` `ageMs` old by the database's clock, which the store judges a row's age by. */
+async function stampAge(db: LeaseDb, hash: string, ageMs: number): Promise<void> {
+	const now = DB_NOW[db.adapter];
+	await db.sql(`UPDATE ${db.table}_blobs SET created_ms = ${now} - @1 WHERE sha256 = @2`, [ageMs, hash]);
 }
 
 /**
@@ -664,7 +673,7 @@ describe("session blobs in the SQL session storage", () => {
 				},
 			);
 
-			it("deletes only blobs older than five minutes and collects the others after they age without a transcript", async () => {
+			it("deletes only blobs older than five minutes by the database's clock and collects the others after they age without a transcript", async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const storage = await db.open({ claims: false });
 				const hashes: string[] = [];
@@ -672,30 +681,21 @@ describe("session blobs in the SQL session storage", () => {
 				const file = db.dir.join("sessions", "grace.jsonl");
 				await storage.writeText(file, transcript(ID, hashes.map(hash => `blob:sha256:${hash}`).join(" ")));
 				await storage.drain();
-				const now = Date.now();
-				const before = now - 5 * 60_000;
-				for (const [index, hash] of hashes.entries()) {
-					await db.sql(`UPDATE ${db.table}_blobs SET created_ms = @1 WHERE sha256 = @2`, [
-						before + index - 1,
-						hash,
-					]);
-				}
-				const clock = vi.spyOn(Date, "now").mockReturnValue(now);
-				try {
-					await storage.unlink(file);
-				} finally {
-					clock.mockRestore();
-				}
+				const graceMs = 5 * 60_000;
+				// By the database's clock: a minute past the grace, a minute inside it, and just written.
+				const ages = [graceMs + 60_000, graceMs - 60_000, 0];
+				for (const [index, hash] of hashes.entries()) await stampAge(db, hash, ages[index] ?? 0);
+				await storage.unlink(file);
 				expect(await db.row(file)).toBeUndefined();
 				expect(await db.sql(`SELECT path FROM ${db.table}_refs`)).toEqual([]);
 				expect(await blobHashes(db)).toEqual(hashes.slice(1).sort());
-				expect(await storage.blobTier.sweep(new Set(), before, true)).toEqual({
+				expect(await storage.blobTier.sweep(new Set(), graceMs, true)).toEqual({
 					candidates: 0,
 					deleted: 0,
 					bytes: 0,
 				});
 				await ageBlobs(db);
-				expect(await storage.blobTier.sweep(new Set(), before, true)).toEqual({
+				expect(await storage.blobTier.sweep(new Set(), graceMs, true)).toEqual({
 					candidates: 2,
 					deleted: 2,
 					bytes: 8192,
@@ -703,7 +703,7 @@ describe("session blobs in the SQL session storage", () => {
 				expect(await blobHashes(db)).toEqual([]);
 			});
 
-			it("keeps young parted rows with their parts and applies the sweep's cutoff and kept parts recursively", async () => {
+			it("keeps young parted rows with their parts and applies the sweep's grace and kept parts recursively", async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const inner = imageBytes(34, 320);
 				const outer = Buffer.concat([inner, imageBytes(35, 320)]);
@@ -723,7 +723,7 @@ describe("session blobs in the SQL session storage", () => {
 					[file],
 				);
 				await ageBlobs(db);
-				await db.sql(`UPDATE ${db.table}_blobs SET created_ms = @1 WHERE sha256 = @2`, [Date.now(), outerHash]);
+				await stampAge(db, outerHash, 0);
 				await storage.unlink(file);
 				expect(await blobHashes(db)).toEqual(all);
 				expect(await db.sql(`SELECT path, sha256 FROM ${db.table}_refs ORDER BY path, sha256`)).toEqual(partRefs);
@@ -732,20 +732,21 @@ describe("session blobs in the SQL session storage", () => {
 				await storage.writeText(file, body);
 				await storage.drain();
 				await ageBlobs(db);
-				const now = Date.now();
-				const before = now - 30_000;
+				const graceMs = 30_000;
 				const kept = innerParts[0] ?? "";
 				const boundary = innerParts[1] ?? "";
-				await db.sql(`UPDATE ${db.table}_blobs SET created_ms = @1 WHERE sha256 = @2`, [now - 60_000, innerHash]);
-				await db.sql(`UPDATE ${db.table}_blobs SET created_ms = @1 WHERE sha256 = @2`, [before, boundary]);
+				// By the database's clock: the inner blob a minute old, past the sweep's grace; one of its parts ten
+				// seconds old, inside it.
+				await stampAge(db, innerHash, 60_000);
+				await stampAge(db, boundary, 10_000);
 				await storage.unlink(file);
 				expect(await blobHashes(db)).toEqual([innerHash, ...innerParts].sort());
 				expect((await readBack(storage, [innerHash])).get(innerHash)).toEqual(inner);
 
-				await storage.blobTier.sweep(new Set([kept]), before, true);
+				await storage.blobTier.sweep(new Set([kept]), graceMs, true);
 				expect(await blobHashes(db)).toEqual([kept, boundary].sort());
 				expect(await db.sql(`SELECT path FROM ${db.table}_refs`)).toEqual([]);
-				await storage.blobTier.sweep(new Set(), before + 1, true);
+				await storage.blobTier.sweep(new Set(), 0, true);
 				expect(await blobHashes(db)).toEqual([]);
 			});
 
@@ -806,14 +807,14 @@ describe("session blobs in the SQL session storage", () => {
 					sha256(dangling),
 				]);
 				const named = new Set([sha256(transcriptOnly)]);
-				const before = Date.now() - 60_000;
+				const graceMs = 60_000;
 
-				expect(await storage.blobTier.sweep(named, before, false)).toEqual({
+				expect(await storage.blobTier.sweep(named, graceMs, false)).toEqual({
 					candidates: 1,
 					deleted: 0,
 					bytes: orphan.byteLength,
 				});
-				expect(await storage.blobTier.sweep(named, before, true)).toEqual({
+				expect(await storage.blobTier.sweep(named, graceMs, true)).toEqual({
 					candidates: 2,
 					deleted: 2,
 					bytes: orphan.byteLength + dangling.byteLength,
@@ -1128,7 +1129,7 @@ describe("session blobs in the SQL session storage", () => {
 
 				// Both rows are older than the sweep's grace: only the reference keeps one.
 				await db.sql(`UPDATE ${db.table}_blobs SET created_ms = @1`, [Date.now() - 3 * 86_400_000]);
-				expect(await storage.blobTier.sweep(new Set(), Date.now() - 60_000, true)).toEqual({
+				expect(await storage.blobTier.sweep(new Set(), 60_000, true)).toEqual({
 					candidates: 1,
 					deleted: 1,
 					bytes: dropped.byteLength,
@@ -1877,7 +1878,7 @@ describe("session blobs in the SQL session storage", () => {
 					let sweeping: Promise<unknown> | undefined;
 					try {
 						await Promise.race([gate?.paused(), writing]);
-						sweeping = storage.blobTier.sweep(new Set(), 0, true);
+						sweeping = storage.blobTier.sweep(new Set(), NO_BLOB_IS_OLD, true);
 						// A real wait: what is measured is whether the sweep meets a lock of the write's on the server.
 						first = await Promise.race([
 							sweeping.then(() => "swept"),
@@ -1975,7 +1976,7 @@ describe("session blobs in the SQL session storage", () => {
 							await db.sql(`DELETE FROM ${db.table} WHERE path = @1`, [path]);
 						}
 						gate?.close();
-						sweeping = sweeper.blobTier.sweep(new Set(), 0, true);
+						sweeping = sweeper.blobTier.sweep(new Set(), NO_BLOB_IS_OLD, true);
 						await Promise.race([gate?.paused(), sweeping]);
 						let settled = false;
 						writing = Promise.all(
@@ -2038,7 +2039,7 @@ describe("session blobs in the SQL session storage", () => {
 				await db.sql(`DELETE FROM ${db.table} WHERE path = @1`, [p]);
 
 				gate?.close();
-				const sweeping = sweeper.blobTier.sweep(new Set(), 0, true);
+				const sweeping = sweeper.blobTier.sweep(new Set(), NO_BLOB_IS_OLD, true);
 				let writing: Promise<unknown> | undefined;
 				let first: string | undefined;
 				try {
@@ -2092,7 +2093,7 @@ describe("session blobs in the SQL session storage", () => {
 				let sweeping: Promise<unknown> | undefined;
 				try {
 					await Promise.race([gate?.paused(), writing]);
-					sweeping = storage.blobTier.sweep(new Set(), 0, true);
+					sweeping = storage.blobTier.sweep(new Set(), NO_BLOB_IS_OLD, true);
 					// A real wait: on MySQL a sweep that takes the reference waits on the server for the write's lock.
 					await Promise.race([sweeping, Bun.sleep(1000)]);
 				} finally {
@@ -2145,7 +2146,7 @@ describe("session blobs in the SQL session storage", () => {
 						}
 						await storage.refresh();
 						gate?.close();
-						sweeping = sweeper.blobTier.sweep(new Set(), 0, true);
+						sweeping = sweeper.blobTier.sweep(new Set(), NO_BLOB_IS_OLD, true);
 						await Promise.race([gate?.paused(), sweeping]);
 						await storage.writeText(s, content);
 						renaming = storage.rename(s, d);

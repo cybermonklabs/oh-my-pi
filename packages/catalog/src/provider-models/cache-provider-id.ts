@@ -1,3 +1,5 @@
+import { isProviderCatalogEndpointUrl } from "../compat/catalog-endpoint";
+import { isGeneratedProvider } from "../models";
 import { providerEntry } from "../compat/providers";
 import { CHARM_HYPER_API_BASE_URL, normalizeCharmHyperBaseUrl } from "../wire/charm-hyper";
 import { CODEX_BASE_URL, isOfficialCodexApiUrl } from "../wire/codex";
@@ -82,22 +84,40 @@ function stencilCacheScope(baseUrl: string, apiKey = ""): string {
 }
 
 /**
+ * Cache namespace of the model list one endpoint gives one configured key:
+ * `<namespace>:<tag>:<scope hash>`. A list that replaces a provider's catalog
+ * (a pi-native gateway, a built-in provider at another endpoint, a
+ * vendor-protocol entry, an extension's own discovery) must never answer for
+ * another endpoint, key or owner. `apiKey` is the configured value (a literal,
+ * env name, or `!command`), never resolved, so startup can name the namespace
+ * without running a command; `source` names the extension that supplies the list.
+ */
+export function resolveEndpointModelCacheProviderId(
+	namespace: string,
+	tag: string,
+	scope: { baseUrl: string; apiKey?: string; source?: string },
+): string {
+	const baseUrl = scope.baseUrl.trim().replace(/\/+$/, "");
+	const parts = [scope.apiKey ?? "", baseUrl];
+	if (scope.source !== undefined) parts.unshift(scope.source);
+	return `${namespace}:${tag}:${Bun.hash(parts.join("\u0000")).toString(36)}`;
+}
+
+/**
  * Cache namespace for a provider's auth-gateway roster (`transport: "pi-native"`).
  * Scoped by gateway and configured bearer: a client-scoped gateway token lists
- * only its granted models and the roster replaces the provider's catalog, so
- * another gateway's or token's rows must never serve this one. `apiKey` is the
- * configured value (a literal, env name, or `!command`), never resolved, so
- * startup can name the namespace without running a command. Stencil instead
- * uses the resolved credential: the same configured env name can switch workspaces.
- * Distinct from the provider's own namespace, which holds its direct roster.
+ * only its granted models and the roster replaces the provider's catalog.
+ * Stencil instead uses the resolved credential: the same configured env name can
+ * switch workspaces.
  */
 export function resolvePiNativeModelCacheProviderId(
 	providerId: string,
 	scope: { baseUrl: string; apiKey?: string },
 ): string {
-	const baseUrl = scope.baseUrl.trim().replace(/\/+$/, "");
-	if (providerId === "stencil") return `stencil:pi-native-v2:${stencilCacheScope(baseUrl, scope.apiKey)}`;
-	return `${providerId}:pi-native-v1:${Bun.hash(`${scope.apiKey ?? ""}\u0000${baseUrl}`).toString(36)}`;
+	if (providerId === "stencil") {
+		return `stencil:pi-native-v2:${stencilCacheScope(scope.baseUrl.trim().replace(/\/+$/, ""), scope.apiKey)}`;
+	}
+	return resolveEndpointModelCacheProviderId(providerId, "pi-native-v1", scope);
 }
 
 /**
@@ -119,6 +139,10 @@ export function getDefaultModelDiscoveryBaseUrl(providerId: string): string | un
 	switch (providerId) {
 		case "charm-hyper":
 			return CHARM_HYPER_API_BASE_URL;
+		case "coreweave":
+			return "https://api.inference.wandb.ai/v1";
+		case "gmi-cloud":
+			return "https://api.gmi-serving.com/v1";
 		case "meta":
 		case "muse-code":
 			return "https://api.meta.ai/v1";
@@ -328,7 +352,16 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			const scope = `${options.apiKey ?? ""}\u0000${baseUrl}`;
 			return `litellm:scoped-v6:${Bun.hash(scope).toString(36)}`;
 		}
-		case "gmi-cloud":
+		case "coreweave":
+		case "gmi-cloud": {
+			// Discovery is authoritative, so a warm cache answers for its whole TTL
+			// without asking: the namespace follows the configured endpoint, or a
+			// gateway's list would stand in for the vendor's after `baseUrl` moves.
+			// endpoint-v1 also leaves the unscoped `coreweave` and
+			// `gmi-cloud:models-v1` rows unread.
+			const baseUrl = (options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!).trim().replace(/\/+$/, "");
+			return `${providerId}:endpoint-v1:${Bun.hash(baseUrl).toString(36)}`;
+		}
 		case "siliconflow":
 		case "siliconflow-cn":
 			// models-v1 moves rows enriched before cross-provider reference
@@ -386,7 +419,22 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			// v4: rows cached before discovery dropped Fusion pairings and folded
 			// `-fast` lanes into `priorityLane` list 1000+ duplicate rows.
 			return "devin:models-v4";
-		default:
+		case "cloudflare-workers-ai":
+		case "liquid":
+		case "local":
+		case "nace":
+		case "web":
+			// Seed rows with no endpoint of their own (local inference, web search,
+			// judges): their managers write one namespace at any endpoint.
 			return providerId;
+		default: {
+			const baseUrl = options.baseUrl?.trim().replace(/\/+$/, "");
+			// Only redirected generated providers get an endpoint-scoped namespace.
+			// Local/custom providers keep the id their own manager writes.
+			if (!baseUrl || !isGeneratedProvider(providerId) || isProviderCatalogEndpointUrl(providerId, baseUrl)) {
+				return providerId;
+			}
+			return `${providerId}:models-v1:${Bun.hash(baseUrl).toString(36)}`;
+		}
 	}
 }

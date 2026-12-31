@@ -875,9 +875,12 @@ async fn read_timeout_ends_on_input_that_never_blocks() {
 	assert!(start.elapsed() < Duration::from_secs(2), "returned after {:?}", start.elapsed());
 }
 
-/// The parts of one `read -t` share one deadline. Under `-n` and `-N` each
-/// NUL the read drops ends a part, and on `/dev/zero` each part ends at
-/// once.
+/// The parts of one `read -t` share one deadline. `read -N 2` of `é`, the
+/// second byte 1 s late, takes two parts: the first ends with the two
+/// bytes, one character, and the second waits for one more. The deadline
+/// at 2 s ends it before the `X` at 2.5 s; a second part with a deadline of
+/// its own, from 1 s, would take the `X`. `-n` and `-N` on `/dev/zero`,
+/// and endless `\` continued lines from `yes`, end on their deadline too.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn read_timeout_spans_the_parts_of_one_read() {
@@ -885,11 +888,15 @@ async fn read_timeout_spans_the_parts_of_one_read() {
 	let _guard = shell_test_lock().lock().await;
 	let start = std::time::Instant::now();
 	let (result, output) = time::timeout(
-		Duration::from_secs(10),
+		Duration::from_secs(20),
 		capture_unlocked(
 			concat!(
+				"export LC_ALL=C.UTF-8\n",
+				"{ printf '\\303'; sleep 1; printf '\\251'; sleep 1.5; printf X; } | ",
+				"{ read -N 2 -t 2 x; echo \"parts=$? x=$x\"; }\n",
 				"read -n 1 -t 0.3 x < /dev/zero; echo \"n=$?\"\n",
-				"read -N 1 -t 0.3 x < /dev/zero; echo \"N=$?\"",
+				"read -N 1 -t 0.3 x < /dev/zero; echo \"N=$?\"\n",
+				"yes '\\' | { read -t 0.3 x; echo \"lines=$?\"; }",
 			),
 			None,
 			None,
@@ -898,8 +905,11 @@ async fn read_timeout_spans_the_parts_of_one_read() {
 	)
 	.await
 	.expect("read -t must end at its deadline");
-	assert_eq!((result.exit_code, output.as_str()), (Some(0), "n=142\nN=142\n"));
-	assert!(start.elapsed() < Duration::from_secs(2), "returned after {:?}", start.elapsed());
+	assert_eq!(
+		(result.exit_code, output.as_str()),
+		(Some(0), "parts=142 x=é\nn=142\nN=142\nlines=142\n")
+	);
+	assert!(start.elapsed() < Duration::from_secs(10), "returned after {:?}", start.elapsed());
 }
 
 /// A cancel stops a `read` of endless input. Returning before the 2 s
@@ -921,22 +931,52 @@ async fn cancel_stops_an_endless_read() {
 	assert!(start.elapsed() < Duration::from_millis(1500), "returned after {:?}", start.elapsed());
 }
 
-/// A cancel stops `read -n 1` on `/dev/zero` too, whose parts end at once
-/// and never wait.
+/// A cancel stops a `read` of input that keeps nothing and never waits:
+/// endless `\` continued lines from `yes`, and `read -n 1` on `/dev/zero`.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
-async fn cancel_stops_a_read_whose_parts_never_wait() {
+async fn cancel_stops_a_read_of_input_that_keeps_nothing() {
+	for script in ["yes '\\' | read x", "read -n 1 x < /dev/zero"] {
+		// The clock starts once this run holds the shell test lock.
+		let _guard = shell_test_lock().lock().await;
+		let start = std::time::Instant::now();
+		let (result, output) = time::timeout(
+			Duration::from_secs(10),
+			capture_unlocked(script, None, None, CancelToken::new(Some(300))),
+		)
+		.await
+		.expect("the cancelled run must return");
+		assert!(result.timed_out, "{script}: {result:?} output {output:?}");
+		let took = start.elapsed();
+		assert!(took < Duration::from_millis(1500), "{script}: returned after {took:?}");
+	}
+}
+
+/// A cancel stops `select` of empty replies that never wait (a file of 16 Mi
+/// newlines): each shows the menu and asks again, and the loop gives the
+/// turn back every 16 of them, so the cancel reaches it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_stops_select_of_endless_empty_replies() {
+	let replies = tempfile::NamedTempFile::new().expect("temp file");
+	std::fs::write(replies.path(), vec![b'\n'; 16 << 20]).expect("write the replies");
+	let script = format!(
+		"select x in a b; do :; done < '{}' 2>/dev/null; echo after",
+		replies.path().display()
+	);
 	// The clock starts once this run holds the shell test lock.
 	let _guard = shell_test_lock().lock().await;
 	let start = std::time::Instant::now();
 	let (result, output) = time::timeout(
-		Duration::from_secs(10),
-		capture_unlocked("read -n 1 x < /dev/zero", None, None, CancelToken::new(Some(300))),
+		Duration::from_secs(120),
+		capture_unlocked(&script, None, None, CancelToken::new(Some(300))),
 	)
 	.await
 	.expect("the cancelled run must return");
 	assert!(result.timed_out, "{result:?} output {output:?}");
-	assert!(start.elapsed() < Duration::from_millis(1500), "returned after {:?}", start.elapsed());
+	assert!(!output.contains("after"), "the script ran on: {output:?}");
+	let took = start.elapsed();
+	assert!(took < Duration::from_millis(1500), "returned after {took:?}");
 }
 
 /// `read` does not keep what it takes from an endless NUL source: bash
@@ -1931,6 +1971,278 @@ async fn timeout_spares_background_jobs_of_earlier_commands() {
 		.await
 		.expect("probe the earlier job");
 	assert_eq!(probe.exit_code, Some(0), "the earlier job died with the timed-out command");
+}
+
+/// A timeout ends the background job its command started also when the
+/// minimizer runs the command as several scripts and the timeout comes in a
+/// later one, where the job's script is an earlier one; a job an earlier
+/// command started still lives on, and so does the session. The unminimized
+/// arm is the control.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timeout_in_a_later_minimizer_segment_ends_the_commands_own_job() {
+	let _guard = shell_test_lock().lock().await;
+	let root = tempfile::tempdir().expect("scratch directory");
+	let mut seen = Vec::new();
+	for minimized in [false, true] {
+		let minimizer =
+			minimized.then(|| printf_minimizer(&root.path().join("minimizer.toml"), None));
+		let shell = Shell::new(Some(ShellOptions { minimizer, ..Default::default() }));
+		let run = async |command: &str, timeout_ms: Option<u32>| {
+			let (tx, rx) = flume::unbounded::<String>();
+			let opts = ShellRunOptions { command: command.to_owned(), ..Default::default() };
+			let result = time::timeout(
+				Duration::from_secs(120),
+				shell.run(opts, Some(tx), CancelToken::new(timeout_ms)),
+			)
+			.await
+			.unwrap_or_else(|_| panic!("{command:?} ran for 120 s"))
+			.expect("shell result");
+			(result.timed_out, rx.drain().collect::<String>())
+		};
+		let defined = run("start_job() { sh -c 'sleep 30' & }; x=kept", None).await;
+		assert_eq!(defined, (false, String::new()));
+		let (timed_out, _) = run("start_job; sleep 30", Some(3000)).await;
+		let own = (timed_out, shell.live_background_job_count().await);
+		// The timeout left the session and its state.
+		let (_, state) = run("type start_job >/dev/null && echo \"$x\"", None).await;
+		run("sh -c 'sleep 30' & early=$!", None).await;
+		let (timed_out, _) = run("start_job; sleep 30", Some(3000)).await;
+		let earlier = (timed_out, shell.live_background_job_count().await);
+		let (_, probe) = run("kill -0 \"$early\" && echo alive", None).await;
+		seen.push((minimized, own, state, earlier, probe));
+	}
+	let want =
+		|minimized| (minimized, (true, 0), "kept\n".to_owned(), (true, 1), "alive\n".to_owned());
+	assert_eq!(seen, [want(false), want(true)]);
+}
+
+/// The status and merged output of `command` on `shell`, run in `cwd`, and
+/// how many root scripts it ran as (the minimizer runs a chain as several).
+/// Fails, naming `command`, if it runs for longer than 120 s.
+#[cfg(unix)]
+async fn traced_output(
+	shell: &Shell,
+	cwd: &std::path::Path,
+	command: &str,
+) -> (Option<i32>, String, usize) {
+	use crate::bash::trace::{RunTrace, history::HistoryData};
+	let trace = Arc::new(RunTrace::new(command));
+	let (tx, rx) = flume::unbounded::<String>();
+	let opts = ShellRunOptions {
+		command: command.to_owned(),
+		cwd: Some(cwd.to_str().expect("utf8 cwd").to_owned()),
+		trace: Some(Arc::clone(&trace)),
+		..Default::default()
+	};
+	let result =
+		time::timeout(Duration::from_secs(120), shell.run(opts, Some(tx), CancelToken::default()))
+			.await
+			.unwrap_or_else(|_| panic!("{command:?} ran for 120 s"))
+			.expect("shell result");
+	let scripts = trace
+		.snapshot()
+		.history
+		.iter()
+		.filter(|entry| matches!(entry.data, HistoryData::RunStart))
+		.count();
+	(result.exit_code, rx.drain().collect(), scripts)
+}
+
+/// SIGKILL `pid`, a child of the test's shell; returns once that shell has
+/// reaped it.
+#[cfg(unix)]
+async fn kill_and_reap(pid: i32) {
+	// SAFETY: plain signal delivery to a child this test started.
+	assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0, "kill {pid}");
+	let deadline = time::Instant::now() + Duration::from_secs(60);
+	// SAFETY: signal 0 only probes this pid's existence.
+	while unsafe { libc::kill(pid, 0) } == 0 {
+		assert!(time::Instant::now() < deadline, "{pid} was not reaped in 60 s");
+		time::sleep(Duration::from_millis(10)).await;
+	}
+	let probe = std::io::Error::last_os_error();
+	assert_eq!(probe.raw_os_error(), Some(libc::ESRCH), "probe of {pid}: {probe}");
+}
+
+/// A job that an earlier command started gives no notice in a later
+/// command's output: not when it died between the two commands, not when a
+/// trap the shell ran first reads a line, not when the later command killed
+/// it, and not from a later `wait`, which still gets its status. The same
+/// holds when the minimizer runs the later command as several scripts. A
+/// command's own job that a signal killed keeps its notice, at the line the
+/// command reads next, as bash gives it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_command_prints_no_notice_of_an_earlier_commands_job() {
+	let _guard = shell_test_lock().lock().await;
+	let root = tempfile::tempdir().expect("scratch directory");
+	let cwd = root.path();
+	for minimized in [false, true] {
+		let minimizer = minimized.then(|| printf_minimizer(&cwd.join("minimizer.toml"), None));
+		let shell = Shell::new(Some(ShellOptions { minimizer, ..Default::default() }));
+		let output = async |command: &str| {
+			let (status, out, _) = traced_output(&shell, cwd, command).await;
+			(status, out)
+		};
+		// A background `sleep` that runs on after its command; its pid.
+		let start_job = async |before: &str| {
+			let (status, out) =
+				output(&format!("{before}/bin/sleep 30 >/dev/null 2>&1 & echo $!")).await;
+			assert_eq!(status, Some(0), "{out:?}");
+			out.trim().parse::<i32>().expect("the job's pid")
+		};
+
+		// Each case's output, and the output it must be.
+		let mut seen = Vec::new();
+		let pid = start_job("").await;
+		kill_and_reap(pid).await;
+		seen.push((
+			"a job killed between commands",
+			output("echo one; echo done").await,
+			"one\ndone\n",
+		));
+
+		// The shell runs the trap its job's end queued before the next
+		// command's first line.
+		let pid = start_job("trap : CHLD; ").await;
+		kill_and_reap(pid).await;
+		seen.push(("a trap run before the next command", output("echo done").await, "done\n"));
+		seen.push(("the trap reset", output("trap - CHLD").await, ""));
+
+		let pid = start_job("").await;
+		let killer = format!(
+			"echo one; kill -9 {pid}; while kill -0 {pid} 2>/dev/null; do sleep 0.01; done\necho \
+			 after"
+		);
+		seen.push((
+			"an earlier command's job this command killed",
+			output(&killer).await,
+			"one\nafter\n",
+		));
+
+		let pid = start_job("").await;
+		let waiter = format!(": > ready; wait {pid}; echo \"status=$?\"");
+		let waiting = output(&waiter);
+		let killing = async {
+			time::timeout(Duration::from_secs(60), exists(&cwd.join("ready")))
+				.await
+				.expect("the waiting command made `ready` within 60 s");
+			kill_and_reap(pid).await;
+		};
+		let (waited, ()) = tokio::join!(waiting, killing);
+		std::fs::remove_file(cwd.join("ready")).expect("remove ready");
+		seen.push(("a wait for an earlier command's job", waited, "status=137\n"));
+
+		let wrong: Vec<_> = seen
+			.iter()
+			.filter(|(_, got, want)| *got != (Some(0), (*want).to_owned()))
+			.collect();
+		assert!(wrong.is_empty(), "minimized={minimized}: {wrong:#?}");
+
+		// The control: the notice of a command's own job. Through a
+		// function, the minimizer runs the command as four scripts; the job
+		// is still this command's own.
+		let defined = output("start_job() { /bin/sleep 30 >/dev/null 2>&1 & p=$!; }").await;
+		assert_eq!(defined, (Some(0), String::new()));
+		let (status, own, scripts) =
+			traced_output(&shell, cwd, "start_job; kill -9 \"$p\"; wait \"$p\"; echo done").await;
+		assert_eq!(status, Some(0));
+		assert_eq!(scripts > 1, minimized, "minimized={minimized}: {scripts} root scripts");
+		assert!(
+			own.contains(" Killed ") && own.ends_with("done\n"),
+			"minimized={minimized}: {own:?}"
+		);
+		let (status, own) = output(
+			"/bin/sleep 30 >/dev/null 2>&1 & p=$!; kill -9 $p; while kill -0 $p 2>/dev/null; do \
+			 sleep 0.01; done\necho after",
+		)
+		.await;
+		assert_eq!(status, Some(0));
+		assert!(
+			own.contains(" Killed ") && own.ends_with("after\n"),
+			"minimized={minimized}: {own:?}"
+		);
+		assert_eq!(output("echo last").await, (Some(0), "last\n".to_owned()));
+	}
+}
+
+/// A fork starts from its shell's state after the last command, a killed
+/// job included: the fork's first command is a later command too, and gives
+/// no notice of that job; its `wait` gets the status.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forks_first_command_prints_no_notice_of_an_earlier_commands_job() {
+	let _guard = shell_test_lock().lock().await;
+	let root = tempfile::tempdir().expect("scratch directory");
+	let cwd = root.path();
+	let shell = Shell::new(None);
+	// The job dies after the command's last line read: its notice waits for
+	// a next line.
+	let started = traced_output(
+		&shell,
+		cwd,
+		"/bin/sleep 30 >/dev/null 2>&1 & p=$!; kill -9 \"$p\"; while kill -0 \"$p\" 2>/dev/null; do \
+		 sleep 0.01; done",
+	)
+	.await;
+	assert_eq!(started, (Some(0), String::new(), 1));
+	let fork = shell.fork();
+	let forked = traced_output(&fork, cwd, "echo fork; wait \"$p\"; echo \"wait=$?\"").await;
+	let source = traced_output(&shell, cwd, "echo source; wait \"$p\"; echo \"wait=$?\"").await;
+	assert_eq!(
+		(forked, source),
+		((Some(0), "fork\nwait=137\n".to_owned(), 1), (Some(0), "source\nwait=137\n".to_owned(), 1))
+	);
+}
+
+/// The startup files (the snapshot) and the command after them are one
+/// command, as `bash -c` runs them as one script: a job the startup files
+/// killed keeps its notice there, one-shot and in a shell's first command,
+/// and only there.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_command_after_the_startup_files_keeps_their_jobs_notice() {
+	let _guard = shell_test_lock().lock().await;
+	let root = tempfile::tempdir().expect("scratch directory");
+	let cwd = root.path();
+	let snapshot = cwd.join("startup.sh");
+	std::fs::write(
+		&snapshot,
+		"/bin/sleep 30 >/dev/null 2>&1 & p=$!; kill -9 \"$p\"; while kill -0 \"$p\" 2>/dev/null; do \
+		 sleep 0.01; done\n",
+	)
+	.expect("write the startup file");
+	let snapshot_path = Some(snapshot.to_str().expect("utf8 path").to_owned());
+	let command = "echo done; wait \"$p\"; echo \"wait=$?\"";
+
+	let (tx, rx) = flume::unbounded::<String>();
+	let options = ShellExecuteOptions {
+		command: command.to_owned(),
+		cwd: Some(cwd.to_str().expect("utf8 cwd").to_owned()),
+		snapshot_path: snapshot_path.clone(),
+		..Default::default()
+	};
+	let one_shot = time::timeout(
+		Duration::from_secs(120),
+		execute_shell(options, Some(tx), CancelToken::default()),
+	)
+	.await
+	.expect("the one-shot command ran for 120 s")
+	.expect("one-shot result");
+	let one_shot = (one_shot.exit_code, rx.drain().collect::<String>());
+
+	let shell = Shell::new(Some(ShellOptions { snapshot_path, ..Default::default() }));
+	let (status, out, _) = traced_output(&shell, cwd, command).await;
+	let first = (status, out);
+	for (name, (status, out)) in [("one-shot", one_shot), ("the shell's first command", first)] {
+		assert!(
+			status == Some(0) && out.contains(" Killed ") && out.ends_with("done\nwait=137\n"),
+			"{name}: {status:?} {out:?}"
+		);
+	}
+	let second = traced_output(&shell, cwd, "echo second").await;
+	assert_eq!(second, (Some(0), "second\n".to_owned(), 1));
 }
 
 /// A run that has to be dropped leaves its session in an unknown state, so
@@ -4862,12 +5174,11 @@ async fn pipe_tap_lists_the_file_a_command_redirects_into() {
 fn traced_text(snapshot: &crate::bash::trace::Snapshot, key: NodeKey) -> String {
 	let unit = &snapshot.units[key.unit as usize];
 	let node = &unit.nodes[key.node.0 as usize];
-	let source: &[u8] = match &unit.source {
-		Some(source) => source,
-		None => {
-			let at = unit.at.expect("a unit with no source is located") as usize;
-			&snapshot.script[at..at + unit.bytes as usize]
-		},
+	let source: &[u8] = if let Some(source) = &unit.source {
+		source
+	} else {
+		let at = unit.at.expect("a unit with no source is located") as usize;
+		&snapshot.script[at..at + unit.bytes as usize]
 	};
 	String::from_utf8_lossy(&source[node.lo as usize..node.hi as usize]).into_owned()
 }

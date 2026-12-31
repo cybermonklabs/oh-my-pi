@@ -4273,7 +4273,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		const viewing = this.#viewingLineage();
 		const tangent = untrack(this.#tangents.focused);
 		const working = this.#working.kind;
-		const pendingCompaction = this.viewSession.getPendingColdCompaction?.();
+		// The preview speaks of the next user turn: none while a run is open (it plans a whole trim at each new
+		// entry). The run closes before its `agent_end`, whose handling syncs again, so the chip comes back then.
+		const pendingCompaction =
+			this.viewSession.runStartedAt === undefined ? this.viewSession.getPendingColdCompaction?.() : undefined;
 		// The preview may have started a Spotlight access probe; its answer can change the chip's method.
 		const probe = this.viewSession.spotlightAccessProbe?.();
 		if (probe && probe !== this.#watchedSpotlightProbe) {

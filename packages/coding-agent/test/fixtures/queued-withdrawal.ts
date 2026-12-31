@@ -69,10 +69,23 @@ export async function queueInput(
 	}
 }
 
+export async function sendCard(
+	session: AgentSession,
+	delivery: Delivery | "nextTurn",
+	text: string,
+	tag?: string,
+	attribution?: CustomMessage["attribution"],
+): Promise<boolean> {
+	return session.sendCustomMessage(
+		{ customType: "bridge-card", content: text, display: true, tag, attribution },
+		{ deliverAs: delivery, triggerTurn: true },
+	);
+}
+
 export async function queueTarget(
 	session: AgentSession,
 	delivery: Delivery,
-	{ skill = false, companion = false }: { skill?: boolean; companion?: boolean } = {},
+	{ skill = false, companion = false, card = false }: { skill?: boolean; companion?: boolean; card?: boolean } = {},
 ): Promise<{ message: AgentMessage; companions: AgentMessage[] }> {
 	// Observe inserts into the private aside queue, but never replace the queue or its behavior.
 	const asideInserts = delivery === "aside" ? spyOn(IrcBridge.prototype, "queueAside") : undefined;
@@ -83,7 +96,8 @@ export async function queueTarget(
 			else if (delivery === "steer") session.agent.steer(notice);
 			else session.agent.followUp(notice);
 		}
-		await queueInput(session, delivery, TARGET, TAG, skill);
+		if (card) await sendCard(session, delivery, TARGET, TAG);
+		else await queueInput(session, delivery, TARGET, TAG, skill);
 		const contents = asideInserts
 			? asideInserts.mock.calls.flatMap(([records]) => records)
 			: delivery === "steer"
@@ -91,7 +105,7 @@ export async function queueTarget(
 				: session.agent.peekFollowUpQueue();
 		const index = contents.findIndex(message => tagOf(message) === TAG);
 		const message = contents[index]!;
-		expect(message).toMatchObject({ role: skill ? "custom" : "user", tag: TAG });
+		expect(message).toMatchObject({ role: skill || card ? "custom" : "user", tag: TAG });
 		expect(contentText(message)).toContain(TARGET);
 		const companions = notice ? contents.slice(index - 1, index) : [];
 		if (notice)

@@ -295,7 +295,7 @@ fn binary_buffers_have_no_matches_and_late_nul_lines_end_the_scan() {
 		(b"match\x00\nmatch\n".to_vec(), true, 0),
 		(b"\x00\x01\x02 no hit\n".to_vec(), false, 0),
 		// Match 1's context NUL hides match 2.
-		(doc.clone().into_bytes(), true, 1),
+		(doc.into_bytes(), true, 1),
 		(format!("{pad}match 1\nnul \x00 here\n").into_bytes(), false, 1),
 	] {
 		let outcome = scan::Scanner::default()

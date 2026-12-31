@@ -130,6 +130,11 @@ export interface PaintContext {
 	 * 20 Hz ticks while the block is drawn (a sweep that reads as motion), else the spinner cadence.
 	 */
 	now(smooth?: boolean): number;
+	/**
+	 * Wall clock in ms that moves once a minute: reading it repaints this block when the minute turns,
+	 * never on animation ticks (an age label such as "5m ago"). A scripted terminal clock is read as it is.
+	 */
+	minute(): number;
 	/** Whether `node` holds keyboard focus. */
 	focused(node: UiNode): boolean;
 	/**
@@ -246,6 +251,8 @@ export interface PaintEnvironment {
 	readonly theme: Accessor<Theme>;
 	/** Animation clock in ms (ticked by the backend while painters read it). */
 	readonly clock: (smooth?: boolean) => number;
+	/** Wall clock in ms whose readers repaint once a minute (see {@link PaintContext.minute}); absent: {@link clock}. */
+	readonly minute?: () => number;
 	readonly focus: Accessor<UiNode | null>;
 	readonly reduceMotion: Accessor<boolean>;
 	readonly spinnerInterval: Accessor<number>;
@@ -339,6 +346,7 @@ function createContext(env: PaintEnvironment, width: number, height: number | un
 		},
 		paint: (child, childWidth, childHeight) => paintNode(env, child, childWidth, childHeight),
 		now: smooth => env.clock(smooth),
+		minute: () => (env.minute ?? env.clock)(),
 		focused: node => env.focus() === node,
 		hovered: node => {
 			const hover = env.hover?.();

@@ -4,7 +4,7 @@
  */
 import type { TspPickerItem } from "@oh-my-pi/pi-wire";
 import { LIVE_MODEL } from "./protocol";
-import { STENCIL_LIVE_MODEL } from "./public-protocol";
+import { OPENAI_LIVE_MODEL, STENCIL_LIVE_MODEL } from "./public-protocol";
 import type { LiveRoute } from "./routes";
 import type { LiveProvider } from "./transport";
 import { STENCIL_VOICE_MODEL } from "./voice-protocol";
@@ -45,9 +45,16 @@ export const LIVE_VOICE_MODELS = {
 		manner: "Takes turns",
 		brand: "xai",
 	},
+	[OPENAI_LIVE_MODEL]: {
+		provider: "openai",
+		label: "GPT-Live 1.1",
+		account: "OpenAI API",
+		manner: "Speaks and listens at once",
+		brand: "openai",
+	},
 } as const satisfies Record<string, LiveVoiceModelInfo>;
 
-/** Id of a voice model; it names the service too, since Codex and Stencil Cloud id theirs apart. */
+/** Id of a voice model; it names the service too, since each service ids its models apart. */
 export type LiveVoiceModel = keyof typeof LIVE_VOICE_MODELS;
 
 /** Whether `id` is one of {@link LIVE_VOICE_MODELS}. */
@@ -56,18 +63,19 @@ export function isLiveVoiceModel(id: string): id is LiveVoiceModel {
 }
 
 /**
- * The call panel's voice model rows. Codex's is listed only with a ChatGPT login; Stencil Cloud's
- * always are, disabled with the reason while the call cannot move to them.
+ * The call panel's voice model rows. Codex's is listed only with a ChatGPT login, and OpenAI's API only in a call
+ * on it, since it bills a key; Stencil Cloud's always are, disabled with the reason while the call cannot move to
+ * them.
  */
 export function liveModelPickerItems(
 	route: LiveRoute,
-	accounts: { readonly codex: boolean; readonly stencil: boolean },
+	accounts: { readonly codex: boolean; readonly stencil: boolean; readonly openai?: boolean },
 ): TspPickerItem[] {
 	const items: TspPickerItem[] = [];
 	for (const id in LIVE_VOICE_MODELS) {
 		if (!isLiveVoiceModel(id)) continue;
 		const { provider, label, account, manner, brand } = LIVE_VOICE_MODELS[id];
-		if (provider === "codex" && !accounts.codex) continue;
+		if ((provider === "codex" && !accounts.codex) || (provider === "openai" && !accounts.openai)) continue;
 		const blocked =
 			provider === "stencil" && !accounts.stencil
 				? "Needs a Stencil account: /login stencil"

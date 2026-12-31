@@ -50,7 +50,7 @@ describe("a lazy MCP server in a session", () => {
 		vi.restoreAllMocks();
 	});
 
-	function writeServer(extra: { lazy?: boolean }): void {
+	function writeServer(extra: { lazy?: boolean; args?: string[] }): void {
 		const server = { command: process.execPath, args: [FIXTURE_PATH], env: { [STARTS_ENV]: starts }, ...extra };
 		fs.writeFileSync(kit.dir.join(".mcp.json"), JSON.stringify({ mcpServers: { apify: server } }));
 		clearFsCache();
@@ -129,5 +129,20 @@ describe("a lazy MCP server in a session", () => {
 		expect(requests[1]!.messages).toContain(COMMAND);
 		expect(requests[1]!.messages).not.toContain("disconnected");
 		expect(startCount()).toBe(0);
+	}, 60_000);
+
+	it("tells the model how to load the tools of a server that never connected", async () => {
+		writeServer({ lazy: true, args: [FIXTURE_PATH, "--another-server"] });
+		const { session, requests } = await play([
+			[{ type: "toolCall", name: "bash", arguments: { command: "o2ctl mcp list; o2ctl mcp status apify" } }],
+			[{ type: "toolCall", name: "bash", arguments: { command: "o2ctl mcp reconnect apify" } }],
+		]);
+
+		await session.prompt("Which MCP servers are there?");
+
+		expect(requests[1]!.messages).toContain("apify  config  stdio  not started  0 tools");
+		expect(requests[1]!.messages).toContain("`o2ctl mcp reconnect apify` starts the server and loads them");
+		expect(requests[1]!.messages).not.toContain("starts on first use");
+		expect(requests[2]!.messages).toContain("apify (stdio, connected): 1 tool");
 	}, 60_000);
 });

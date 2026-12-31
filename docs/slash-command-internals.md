@@ -288,7 +288,20 @@ TUI and ACP/RPC dispatch the shared built-in registry before `session.prompt(...
 
 ## 10) Built-in command note: `/pause`
 
-`/pause` (host interactive sessions only) holds agents at safe boundaries; in-flight calls finish. The screen counts draining turns and running jobs; parked or finished turns stop counting. When both counts reach zero, it hides the rows and signals readiness.
+`/pause` (host interactive sessions only) holds agents at safe boundaries. The response already on the wire finishes, and every further model request waits for the resume:
+
+- The next model call of each agent, subagents on worker threads and advisors included, and each request a provider sends again itself: a retry, or an attempt with a rotated credential. On Codex's WebSocket that is each connect, `response.create` and steering input typed while a response runs; on Cursor's connection, each run.
+- What the session sends for itself: titles (the on-device model's too), image descriptions, `/btw`, compaction and handoff summaries, judge questions, the form of a question read from a reply, step summaries, job widgets and captions, routing hints, local memory extraction and consolidation, sharpshooter passes, Mnemopi's completions and embeddings, and Hindsight's retain, recall, reflect and mental-model work.
+- What a running tool sends: image questions and transcripts, edit auto-repair and described edits, eval completions, image, speech and video generation, transcription, hosted media jobs, and the model calls of a commit or an `/annotate` summary.
+- Voices: answers read aloud and their rewrites, `say` in a shell command, and dictation.
+
+The gate is asked again right before the send, so a pause that lands while a request is prepared stops it too. A connection warm-up is dropped instead of held, because it would only race the turn it was meant to speed up. A time limit of a request starts after the wait, and a provider's limits on the wait for a response stop while a retry is held. A caller's own limit keeps running when the pause lands after it started, and can be used up.
+
+Not held are requests that ask no model for new work: credential refreshes, Hindsight's reads and bank setup, and the polls and downloads of a media job that was paid for before the pause. Web searches and requests an extension sends to a provider by itself are not held either, nor what two sockets send after a turn's first request: a retry on the standard Responses WebSocket, and tool results and approvals on GitLab Duo's workflow socket.
+
+A held request whose turn, tool call or session ends is dropped unsent, so neither closing a session nor exiting waits for the resume; a Hindsight retain stays in its local queue for the next session. A project move waits for the memory flush and the running tools of the sessions it moves, so their requests go out during the move, in a paused process too.
+
+The screen counts draining turns and running jobs; parked or finished turns stop counting. When both counts reach zero, it hides the rows and signals readiness.
 
 The interrupt key (Esc by default), Enter, Space, or Ctrl+C resumes; Ctrl+C does not abort agents.
 

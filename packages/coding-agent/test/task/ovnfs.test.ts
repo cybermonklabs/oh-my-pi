@@ -18,6 +18,7 @@ import * as executorModule from "../../src/task/executor";
 import * as worktreeModule from "../../src/task/worktree";
 import { taskIsolationBaseDir } from "../../src/task/worktree";
 import { executorOptions, taskResult } from "../helpers/Ucodingagen10";
+import { markerText } from "../helpers/isolation-marker";
 
 const COMMAND = "/opt/ovnfs/ovnfs";
 const STALE = "omp-authrefactor-stale1";
@@ -94,7 +95,7 @@ describe("ovnfs checkout recovery", () => {
 		const baseDir = taskIsolationBaseDir(repo, agentId);
 		await fs.mkdir(baseDir, { recursive: true });
 		await Bun.write(path.join(baseDir, OVNFS_CHECKOUT_FILE), JSON.stringify({ command: COMMAND, checkout }));
-		await Bun.write(path.join(baseDir, ISOLATION_OWNER_FILE), JSON.stringify({ pid, id: agentId }));
+		await Bun.write(path.join(baseDir, ISOLATION_OWNER_FILE), await markerText({ pid, id: agentId }));
 		return baseDir;
 	}
 

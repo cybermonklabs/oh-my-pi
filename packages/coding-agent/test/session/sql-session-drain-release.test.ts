@@ -1,11 +1,13 @@
 /**
  * `SqlSessionStorage.drain(path)` while another session's lease release is in flight: the drain of one session waits
- * for the releases of the claims that fenced its path, not for every release of the store. Runs against PostgreSQL
- * and MySQL when `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database.
+ * for the releases of the claims that fenced its path, not for every release of the store, and each wait for a
+ * release says so, with the path it drains. Runs against PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` /
+ * `OMP_TEST_SQL_MYSQL_URL` name a database.
  */
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { logger } from "@oh-my-pi/pi-utils";
 import {
 	type GatedClient,
 	gatedClient,
@@ -30,6 +32,10 @@ function sessionFile(db: LeaseDb, id: string): string {
 
 for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 	describe.skipIf(!url)(`a drain of one SQL session during another session's lease release (${adapter})`, () => {
+		afterEach(() => {
+			vi.restoreAllMocks();
+		});
+
 		it("settles without that release, while the closing session's drain and a drain of the store wait for it", async () => {
 			// If this regresses, a drain of one session waits for every lease release of the store. A session that
 			// closes while its lease row's delete waits on the server then holds the flush, the open and the read of
@@ -59,6 +65,12 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			gate.close();
 			releaseClosing?.();
 			await gate.paused();
+			const waits: Array<Record<string, unknown>> = [];
+			const debug = logger.debug.bind(logger);
+			vi.spyOn(logger, "debug").mockImplementation(((message: string, fields?: Record<string, unknown>) => {
+				if (message === "Session store drain waits") waits.push(fields ?? {});
+				return debug(message, fields);
+			}) as never);
 			// Started in this order, so a drain that waits for the closing session's release settles after the
 			// closing session's own drain, never before it.
 			const settled: string[] = [];
@@ -75,6 +87,16 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				await Promise.all(drains);
 			}
 			expect(settled.slice(1).sort()).toEqual(["closing", "store"]);
+			// Each wait for a release said so, with the path it drains and what it waited for.
+			expect(waits).toContainEqual(
+				expect.objectContaining({ path: closing, waitsFor: "the lease release that covers this path" }),
+			);
+			expect(waits).toContainEqual(
+				expect.objectContaining({ path: undefined, waitsFor: "every lease release of the store" }),
+			);
+			expect(
+				waits.some(fields => fields.path === reading && String(fields.waitsFor).includes("lease release")),
+			).toBe(false);
 			// The held delete ran once let go: the closing session's lease row is gone, the reading session's kept.
 			expect([(await db.leases(CLOSING)).length, (await db.leases(READING)).length]).toEqual([0, 1]);
 			releaseReading?.();

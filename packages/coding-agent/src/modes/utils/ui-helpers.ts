@@ -696,9 +696,9 @@ export class UiHelpers {
 		// a run gets the turn's totals, and with them the native footer under its
 		// answer (`⧉ · 12.4s · 19K tok this turn`) whose Copy copies the answer.
 		const turnUsage = resume?.turnUsage ?? new TurnUsageTally();
-		// A clipped replay can open partway through a run: until a run starts in view, the tally would
-		// cover only the replayed part, so that run gets no totals.
-		let runStartUnseen = sessionContext.clipped === true;
+		// A clipped replay can open partway through a run: the tally then covers only the replayed part,
+		// so that run gets no totals. The tally keeps the mark across a catch-up and into the live run.
+		if (!resume && sessionContext.clipped === true) turnUsage.markStartUnseen();
 		const flushPendingUsage = () => {
 			if (!pendingUsage) return;
 			const request = pendingUsage;
@@ -945,10 +945,7 @@ export class UiHelpers {
 				}
 				const turnSummary = turnUsage.add(message);
 				if (lastSegment) assistant.turnUsage.set(undefined);
-				(lastSegment ?? assistant).turnUsage.set(runStartUnseen ? undefined : turnSummary);
-				// The tally starts over after a run's last reply, so the next run counts whole even when nothing
-				// marks its start (an agent-attributed custom message resets nothing below).
-				if (message.stopReason !== "toolUse") runStartUnseen = false;
+				(lastSegment ?? assistant).turnUsage.set(turnSummary);
 				const request = assistantUsageIsBilled(message.usage)
 					? requestUsage(message, turnUsage.startedAt, items)
 					: undefined;
@@ -1063,9 +1060,12 @@ export class UiHelpers {
 				}
 				// A turn's prompt (see TurnUsageTally.observe) starts its clock, as live; a run starting in view
 				// is counted whole.
-				if (turnUsage.observe(message)) runStartUnseen = false;
+				turnUsage.observe(message);
 				if (!waitingPoll || !joinNotify(waitingPoll, message, transcript)) {
-					if ((message.role === "custom" && message.display) || message.role === "hookMessage") closeWaitingPoll();
+					if ((message.role === "custom" && message.display) || message.role === "hookMessage") {
+						closeWaitingPoll();
+						ctx.eventController?.noteReplayedMessage(message);
+					}
 					if (irc && (message.role === "custom" || message.role === "hookMessage"))
 						irc.render(message, () => this.addMessageToChat(message, undefined, ctx));
 					else this.addMessageToChat(message, undefined, ctx);
@@ -1162,15 +1162,16 @@ export class UiHelpers {
 		if (context.messages.includes(message)) return false;
 		// A bounded window (`display.historyReplayMessages`) starts earlier after a rewind across the
 		// latest compaction, which anchors it at an older kept region, and only a replay draws the
-		// history that adds: its first prompt is then not on screen. A window that opens on a summary
-		// or custom message, built afresh each time, is found by its first prompt too.
+		// history that adds. The chat keeps its start only while the new window opens on a person's
+		// prompt that is still on screen: a window that opens on a card, a summary or another custom
+		// message is built afresh each time, and its start may lie far before the chat's first prompt.
 		if (!cfgDisplayCollapseCompacted.get(settings) && cfgDisplayHistoryReplayMessages.get(settings) > 0) {
-			const prompt = context.messages.find(
-				candidate =>
-					candidate.role === "user" || candidate.role === "bashExecution" || candidate.role === "pythonExecution",
-			);
-			const block = prompt && this.ctx.transcriptBlocks.get(prompt);
-			if (prompt && (!block || !this.ctx.shell.transcript.blocks().includes(block))) return false;
+			const first = context.messages[0];
+			if (first !== undefined) {
+				const prompt = first.role === "user" || first.role === "bashExecution" || first.role === "pythonExecution";
+				const block = prompt ? this.ctx.transcriptBlocks.get(first) : undefined;
+				if (!block || !this.ctx.shell.transcript.blocks().includes(block)) return false;
+			}
 		}
 		return this.#truncateAt(message, context);
 	}

@@ -43,6 +43,29 @@ describe("AsyncJobManager ownership across concurrent top-level sessions", () =>
 		await manager.waitForAll();
 	}, 60000);
 
+	it.each([0, 101])(
+		"async.maxJobs at %d lets 101 jobs run, and bash start one with &",
+		async maxJobs => {
+			const session = await kit.start({ settings: Settings.isolated({ "async.maxJobs": maxJobs }) });
+			const manager = session.asyncJobManager!;
+			const release = Promise.withResolvers<string>();
+			try {
+				const bash = await session
+					.getToolByName("bash")!
+					.execute("call-bash", { command: "sleep 60 & echo started" });
+				expect(JSON.stringify(bash.content)).toContain("started");
+				expect(manager.getRunningJobs()).toHaveLength(1);
+				for (let i = 0; i < 100; i++) manager.register("bash", "held", () => release.promise, { ownerId: "Main" });
+				expect(manager.getRunningJobs()).toHaveLength(101);
+			} finally {
+				release.resolve("done");
+				for (const job of manager.getRunningJobs()) manager.cancel(job.id);
+				await manager.waitForAll();
+			}
+		},
+		60000,
+	);
+
 	it("exposes the owning session's jobs through a production extension context", async () => {
 		let observed: AsyncJobSnapshot | null | undefined;
 		const session = await spawn([

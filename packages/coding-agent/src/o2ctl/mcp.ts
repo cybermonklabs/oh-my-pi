@@ -65,7 +65,8 @@ function countTools(count: number): string {
 
 /** A lazy server is no server that is down: its tools can be called as they are. */
 function statusOf(summary: MCPServerSummary): string {
-	return summary.dormant ? "starts on first use" : summary.status;
+	if (!summary.dormant) return summary.status;
+	return summary.tools.length > 0 ? "starts on first use" : "not started";
 }
 
 /** `<name> (<transport>, <status>): <N> tools`. */
@@ -323,7 +324,10 @@ function statusText(detail: MCPServerDetail): string {
 		`status: ${statusOf(detail)}`,
 	];
 	if (detail.runtime) lines.push(`runtime: ${describeRuntime(detail.runtime)}`);
-	lines.push(`tools: ${detail.tools.length === 0 ? "none" : detail.tools.join(", ")}`);
+	const noTools = detail.dormant
+		? `not known yet; \`o2ctl mcp reconnect ${detail.name}\` starts the server and loads them`
+		: "none";
+	lines.push(`tools: ${detail.tools.length === 0 ? noTools : detail.tools.join(", ")}`);
 	// What a server that never started offers beside its tools is not known yet.
 	if (!detail.dormant) {
 		lines.push(

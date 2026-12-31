@@ -37,6 +37,8 @@ import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { CapturedHttpErrorResponse, RawHttpRequestDump } from "../utils/http-inspector";
 import {
+	armPreResponseTimeout,
+	armRequestTimer,
 	getOpenAIStreamFirstEventTimeoutMs,
 	getOpenAIStreamIdleTimeoutMs,
 	iterateWithIdleTimeout,
@@ -304,7 +306,8 @@ interface OpenAIResponsesPolledResult {
  * mismatched id, or a failed/cancelled run ends the poll immediately. The
  * whole recovery is bounded by one wall-clock deadline: each request's timeout
  * is clamped to the time left, and no sleep may cross the deadline, so a
- * stalled host cannot hold an already-failed turn past it. Returns the
+ * stalled host cannot hold an already-failed turn past it. The time a dispatch
+ * hold keeps a poll back is added to it. Returns the
  * terminal object, or undefined on give-up/abort.
  *
  * @internal Exported for tests.
@@ -318,7 +321,14 @@ export async function pollOpenAIResponsesResultForCompletion(args: {
 	/** Sleep between polls; defaults to a real wait honoring `signal`. */
 	wait?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }): Promise<Record<string, unknown> | undefined> {
-	const deadline = Date.now() + OPENAI_RESPONSES_RESUME_DEADLINE_MS;
+	let deadline = Date.now() + OPENAI_RESPONSES_RESUME_DEADLINE_MS;
+	const extendDeadline = (wait: Promise<void>): void => {
+		const heldAt = Date.now();
+		const extend = (): void => {
+			deadline += Date.now() - heldAt;
+		};
+		wait.then(extend, extend);
+	};
 	for (let attempt = 0; attempt < OPENAI_RESPONSES_RESUME_MAX_POLLS; attempt++) {
 		if (args.signal?.aborted) return undefined;
 		if (attempt > 0) {
@@ -332,15 +342,17 @@ export async function pollOpenAIResponsesResultForCompletion(args: {
 		}
 		const remainingMs = deadline - Date.now();
 		if (remainingMs <= 0) return undefined;
-		const attemptTimeout = AbortSignal.timeout(
+		const attempted = armPreResponseTimeout(
+			args.signal,
 			Math.min(OPENAI_RESPONSES_RESUME_POLL_ATTEMPT_TIMEOUT_MS, remainingMs),
+			extendDeadline,
 		);
 		let status: number | undefined;
 		let body: OpenAIResponsesPolledResult | undefined;
 		try {
 			const response = await args.fetchImpl(args.url, {
 				headers: args.headers,
-				signal: args.signal ? AbortSignal.any([args.signal, attemptTimeout]) : attemptTimeout,
+				signal: attempted.signal,
 			});
 			status = response.status;
 			if (status === 200) {
@@ -351,6 +363,8 @@ export async function pollOpenAIResponsesResultForCompletion(args: {
 			}
 		} catch {
 			body = undefined;
+		} finally {
+			attempted.clear();
 		}
 		if (status === 200) {
 			if (body?.id !== args.responseId) return undefined;
@@ -934,11 +948,42 @@ const streamOpenAIResponsesOnce = (
 					}
 				}
 			};
-			const applyPayloadReplacement = async (requestParams: OpenAIResponsesSamplingParams) => {
+			// After an extension deliberately replaced the leading prompt of a prefix-bound model, the request goes out on
+			// the chain its build chose: a hook that attaches another response would send that response's reasoning and
+			// policy again under the new prompt.
+			const keepsBuiltChain = model.thinking?.prefixBinding === true && context.systemPromptReplacedAt !== undefined;
+			const applyPayloadReplacement = async (
+				requestParams: OpenAIResponsesSamplingParams,
+				built: { params: OpenAIResponsesSamplingParams; trailingScaffoldingItems: number },
+			) => {
+				const builtPreviousResponseId = requestParams.previous_response_id;
 				const replacementPayload = await options?.onPayload?.(requestParams, model);
-				const payload =
+				let payload =
 					replacementPayload !== undefined ? (replacementPayload as OpenAIResponsesSamplingParams) : requestParams;
+				if (keepsBuiltChain && payload.previous_response_id !== builtPreviousResponseId) {
+					throw new Error("A replaced Responses system prompt cannot reuse a previous response ID");
+				}
+				// The remembered effort fallback goes first, so it cannot replace the effort a credential request moves
+				// into `reasoning` below: the plan already mapped that effort through the conversation's fallbacks.
 				applyReasoningEffortFallbackForRequest(payload);
+				if (isAppendOnlyModel(model) && carriesToolCredentials(payload.tools)) {
+					// A side request or a fork plans against a copy of the control state, which no later request reads.
+					const parentSessionId = normalizeOpenAIPromptCacheKey(options?.parentSessionId);
+					const ownState =
+						routingSessionId !== undefined &&
+						(parentSessionId === undefined || parentSessionId === routingSessionId) &&
+						!options?.forkEffortControls;
+					const state = ownState
+						? providerSessionState?.effortControls.get(
+								`${model.baseUrl ?? ""}\u0000${model.id}\u0000${routingSessionId}`,
+							)
+						: undefined;
+					const sent = sendPlannedEffortInReasoning(payload, built, state);
+					// The response's effort record was taken before the hook ran. A restart seeds the next request from
+					// it, so it records the state without the change this request sent in `reasoning`.
+					if (state && sent !== payload) recordOpenAIEffortControls(output, openAIEffortControlsRecord(state));
+					payload = sent;
+				}
 				if (model.provider === "stencil") stripStencilBodySpeed(payload);
 				capturePendingLiveRoot(payload);
 				return payload;
@@ -973,7 +1018,10 @@ const streamOpenAIResponsesOnce = (
 						? buildOpenAIResponsesChainedParams(params, trailingScaffoldingItems, chainState)
 						: { params };
 				sentPreviousResponseId = chained.previousResponseId;
-				return { builtParams, chained: { ...chained, params: await applyPayloadReplacement(chained.params) } };
+				return {
+					builtParams,
+					chained: { ...chained, params: await applyPayloadReplacement(chained.params, builtParams) },
+				};
 			};
 			let { builtParams, chained } = await prepareRequest();
 			let activeParams = builtParams.params;
@@ -1050,11 +1098,10 @@ const streamOpenAIResponsesOnce = (
 				activeRequestParams = requestParams;
 				sentInput = requestParams.input;
 				lastSubmittedRequestWasFullReplay = requestParams.previous_response_id === undefined;
-				let requestTimeout: NodeJS.Timeout | undefined;
+				let disarmRequestTimer: (() => void) | undefined;
 				if (!useWebSocket && requestTimeoutMs !== undefined) {
-					requestTimeout = setTimeout(
-						() => abortTracker.abortLocally(firstEventTimeoutAbortError),
-						requestTimeoutMs,
+					disarmRequestTimer = armRequestTimer(requestSignal, requestTimeoutMs, () =>
+						abortTracker.abortLocally(firstEventTimeoutAbortError),
 					);
 				}
 				try {
@@ -1116,11 +1163,11 @@ const streamOpenAIResponsesOnce = (
 					});
 					// Disarm the first-event watchdog as soon as headers arrive — a slow
 					// onResponse callback must not abort an already-connected stream.
-					clearTimeout(requestTimeout);
+					disarmRequestTimer?.();
 					await notifyProviderResponse(options, response, model, requestId);
 					return events;
 				} finally {
-					clearTimeout(requestTimeout);
+					disarmRequestTimer?.();
 				}
 			};
 			let webSocketFirstEventDeadline: number | undefined;
@@ -1349,7 +1396,7 @@ const streamOpenAIResponsesOnce = (
 							// retry must be chainable next turn, and the consecutive stale-failure
 							// breaker only trips when each retry stores and the next turn re-chains.
 							currentParams.store = !zdrRejection;
-							const retryParams = await applyPayloadReplacement(currentParams);
+							const retryParams = await applyPayloadReplacement(currentParams, currentBuilt);
 							chained = { params: retryParams };
 							activeRawRequestDump.body = retryParams;
 							activeParams = currentParams;
@@ -2179,8 +2226,8 @@ export function buildParams(
 	// Catalog pro aliases (`gpt-5.6-*-pro`): merge AFTER the compat policy so the
 	// mode survives every policy branch (disabled/omitted effort included) while
 	// keeping whatever effort/summary the policy produced — mode and effort are
-	// independent wire fields.
-	if (model.reasoningMode && !reasoningOptions?.forceReasoningOff) {
+	// independent wire fields. A model that does not reason sends neither.
+	if (model.reasoning && model.reasoningMode && !reasoningOptions?.forceReasoningOff) {
 		params.reasoning = { ...params.reasoning, mode: model.reasoningMode };
 	}
 	const responsesEffortControls = applyResponsesStableEffort(
@@ -2307,6 +2354,63 @@ function minimizedResponsesEffort(
 	if (lowest === undefined) return undefined;
 	const wire = mapResponsesEffort(model, lowest);
 	return isResponsesStableEffort(wire) ? wire : undefined;
+}
+
+/** Whether an MCP declaration among `tools` carries credentials, in `authorization` or `headers`. */
+function carriesToolCredentials(tools: unknown): boolean {
+	return (
+		Array.isArray(tools) &&
+		tools.some((tool: unknown) => {
+			if (typeof tool !== "object" || tool === null) return false;
+			const { type, authorization, headers } = tool as {
+				type?: unknown;
+				authorization?: unknown;
+				headers?: unknown;
+			};
+			return (
+				type === "mcp" &&
+				(typeof authorization === "string" ||
+					(typeof headers === "object" && headers !== null && Object.keys(headers).length > 0))
+			);
+		})
+	);
+}
+
+/**
+ * Send the effort change that a request whose tools carry MCP credentials planned in its `reasoning`, and record no
+ * transition for it. Such a request changes no earlier input item and records no head, so the next request places
+ * the `configuration_update` item before its own turn. The planned item is the tail item that
+ * {@link planStableOpenAIEffort} places: before the trailing user message, or at the end of a tool loop's history.
+ * The item leaves the sent input, the chain baseline (`built.params`, whose `reasoning` keeps the session's effort)
+ * and the conversation's control state (`state`). When a payload hook replaced the item, the request goes out as
+ * the hook left it. Returns `payload` itself when it moves no change into `reasoning`, and then leaves `state` alone.
+ */
+function sendPlannedEffortInReasoning(
+	payload: OpenAIResponsesSamplingParams,
+	built: { params: OpenAIResponsesSamplingParams; trailingScaffoldingItems: number },
+	state: OpenAIEffortControlState<ResponsesStableEffort> | undefined,
+): OpenAIResponsesSamplingParams {
+	const input = built.params.input;
+	if (!Array.isArray(input) || !Array.isArray(payload.input)) return payload;
+	let at = input.length - built.trailingScaffoldingItems - 1;
+	const last = input[at];
+	if (last && "role" in last && last.role === "user") at--;
+	const planned = input[at];
+	if (planned?.type !== "configuration_update" || !payload.input.includes(planned)) return payload;
+	const effort = planned.reasoning.effort;
+	if (!isResponsesStableEffort(effort)) return payload;
+	built.params.input = input.filter(item => item !== planned);
+	if (state) {
+		// A transition's index counts the input items before it without the `configuration_update` items.
+		const index = input.slice(0, at).filter(item => item.type !== "configuration_update").length;
+		state.transitions = state.transitions.filter(transition => transition.index !== index);
+		state.currentEffort = state.transitions.at(-1)?.effort ?? state.baseEffort;
+	}
+	return {
+		...payload,
+		input: payload.input.filter(item => item !== planned),
+		reasoning: { ...payload.reasoning, effort },
+	};
 }
 
 /**

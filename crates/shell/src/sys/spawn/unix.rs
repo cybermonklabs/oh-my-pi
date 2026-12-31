@@ -2741,7 +2741,7 @@ fn hard_limit() -> i32 {
 /// `close_range`, or a seccomp profile that refuses it); else every number
 /// below [`count_bound`] (no `/proc`, and macOS). Without the host's list
 /// the sweep starts at the walk ([`close_all_but`]). Tests force the slower
-/// ways ([`force_sweep`], [`force_unlisted`]).
+/// ways (`force_sweep`, `force_unlisted`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sweep {
 	CloseRange,

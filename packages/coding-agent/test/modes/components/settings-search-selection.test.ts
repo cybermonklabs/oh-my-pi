@@ -52,6 +52,7 @@ describe("settings search selection", () => {
 	});
 
 	it("keeps the selected row when deleting a character, while it still matches", () => {
+		cfgComposerPredictions.set(settings, true);
 		const term = mountSettingsWindow();
 		term.type("composer");
 		const before = selectedRow(term);
