@@ -6848,7 +6848,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * connection before the end digest query, so two readers cannot each hold
 	 * one connection while waiting for another in a pool of two.
 	 */
-	async *readChunks(path: string, fromByte: number, maxBytes?: number): AsyncGenerator<SessionStorageChunk> {
+	async *readChunks(
+		path: string,
+		fromByte: number,
+		maxBytes?: number,
+		firstPageBytes = FIRST_PAGE_SPAN_BYTES,
+	): AsyncGenerator<SessionStorageChunk> {
 		const digestQuery = this.#q.readChunksDigest;
 		const pass: ChunksPass = {
 			digest: digestQuery ? Buffer.alloc(CHUNKS_DIGEST_BYTES) : undefined,
@@ -6862,9 +6867,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		let failed = false;
 		try {
 			if (this.#adapter === "mysql" && fromByte < SESSION_TITLE_SLOT_BYTES) {
-				yield* this.#inReadSnapshot(snapshot => this.#readChunksIn(path, fromByte, maxBytes, pass, snapshot));
+				yield* this.#inReadSnapshot(snapshot =>
+					this.#readChunksIn(path, fromByte, maxBytes, pass, snapshot, firstPageBytes),
+				);
 			} else {
-				yield* this.#readChunksIn(path, fromByte, maxBytes, pass, undefined);
+				yield* this.#readChunksIn(path, fromByte, maxBytes, pass, undefined, firstPageBytes);
 			}
 		} catch (err) {
 			failed = true;
@@ -6904,12 +6911,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		maxBytes: number | undefined,
 		pass: ChunksPass,
 		snapshot: SqlSessionStorageTransaction | undefined,
+		firstPageBytes: number,
 	): AsyncGenerator<SessionStorageChunk> {
 		pass.snapshot = snapshot;
 		try {
 			const start = await this.#startPass(path, fromByte, pass, maxBytes);
 			yield { title: pass.title };
-			yield* this.#passBytes(path, fromByte, pass, start, maxBytes);
+			yield* this.#passBytes(path, fromByte, pass, start, maxBytes, firstPageBytes);
 		} finally {
 			// The snapshot transaction ends right after this; nothing at the read's end runs in it.
 			pass.snapshot = undefined;
@@ -7067,6 +7075,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		pass: ChunksPass,
 		{ row, size }: { row: ChunksStartRow; size: number },
 		length?: number,
+		firstPageBytes = FIRST_PAGE_SPAN_BYTES,
 	): AsyncGenerator<Uint8Array> {
 		const stop = length === undefined ? size : Math.min(size, fromByte + length);
 		const toEnd = stop === size;
@@ -7095,7 +7104,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			yield head;
 		}
 		if (fromByte >= stop) return;
-		for (let span = FIRST_PAGE_SPAN_BYTES; pass.next < stop; span = Math.min(span * 2, PAGE_SPAN_BYTES)) {
+		for (let span = firstPageBytes; pass.next < stop; span = Math.min(span * 2, PAGE_SPAN_BYTES)) {
 			// The first page starts at the part `fromByte` lies in, but spans from `fromByte` itself.
 			const reach = Math.max(pass.next, fromByte) + span;
 			const end = cut === null ? reach : Math.min(reach, cut);

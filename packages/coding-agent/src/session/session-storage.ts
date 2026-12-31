@@ -12,6 +12,7 @@ import * as logger from "@oh-my-pi/pi-utils/logger";
 import { popLoopPhase, pushLoopPhase, withLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 import { peekFileEnds, readFileRange } from "@oh-my-pi/pi-utils/peek-file";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
+import { ConcatSink } from "@oh-my-pi/pi-utils/stream";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { WORK_SLICE_MS } from "../utils/sliced-work";
 import type { SessionBlobTier } from "./blob-store";
@@ -1279,7 +1280,7 @@ export interface SessionStorage {
 	 * starts a new session instead of resuming one a running process writes.
 	 * Optional for the same reason as `claimSession`.
 	 */
-	isSessionOwnedElsewhere?(sessionPath: string): boolean;
+	isSessionOwnedElsewhere?(sessionPath: string, sessionId?: string): boolean;
 	/**
 	 * Point this process's writer claim for `sessionId` at the file it appends
 	 * to now, after a move carried the journal to a new path. The claim is kept
@@ -2518,6 +2519,8 @@ async function writeLinesToFile(target: string, lines: Iterable<SessionLine>): P
 /** Most bytes one positioned read of {@link readFileWindow} reads: one chunk of a file read with a limit. */
 const FILE_WINDOW_READ_BYTES = 1024 * 1024;
 
+export const SCAN_LINES_READ_BYTES = 64 * 1024;
+
 /**
  * At most `limit` bytes of the file at `path` from byte `fromByte` (its whole
  * part; a negative offset reads from byte 0), as chunks of at most
@@ -2807,13 +2810,27 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	async scanLines(path: string, visit: (line: string) => boolean): Promise<void> {
-		const fileHandle = await fsp.open(path, "r");
+		const handle = await fsp.open(path, "r");
 		try {
-			for await (const line of fileHandle.readLines()) {
-				if (visit(line)) return;
+			const lines = new ConcatSink();
+			const rest = new TextDecoder("utf-8", { ignoreBOM: true });
+			let decoder = new TextDecoder();
+			const decode = (line: Uint8Array): string => {
+				const text = decoder.decode(line.at(-1) === 0x0d ? line.subarray(0, -1) : line);
+				decoder = rest;
+				return text;
+			};
+			for (let at = 0; ; at += SCAN_LINES_READ_BYTES) {
+				const bytes = await readFileRange(handle, at, at + SCAN_LINES_READ_BYTES);
+				for (const line of lines.appendAndFlushLines(bytes)) {
+					if (visit(decode(line))) return;
+				}
+				if (bytes.byteLength < SCAN_LINES_READ_BYTES) break;
 			}
+			const tail = lines.flush();
+			if (tail?.byteLength) visit(decode(tail));
 		} finally {
-			await fileHandle.close();
+			await handle.close();
 		}
 	}
 
@@ -3162,8 +3179,8 @@ export class FileSessionStorage implements SessionStorage {
 	 * passes over an owned session, and would go on in an older conversation without a word. The first write still
 	 * claims the session ({@link claimSession}) and moves this process to a sibling if another one holds its lock.
 	 */
-	isSessionOwnedElsewhere(sessionPath: string): boolean {
-		const sessionId = readSessionHeaderIdSync(sessionPath);
+	isSessionOwnedElsewhere(sessionPath: string, knownId?: string): boolean {
+		const sessionId = knownId ?? readSessionHeaderIdSync(sessionPath);
 		const profile = this.profile ?? getSessionsDir();
 		if (sessionId === undefined || sessionLeases.has(sessionId)) return false;
 		if (localLeaseHeld(profile, `session:${sessionId}`)) return false;

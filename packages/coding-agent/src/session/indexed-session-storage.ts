@@ -11,6 +11,7 @@ import {
 	childDirNames,
 	childKeyName,
 	joinSessionLines,
+	SCAN_LINES_READ_BYTES,
 	SessionLeaseLostError,
 	sessionLeaseId,
 	sessionLeaseRoot,
@@ -229,7 +230,12 @@ export interface SessionStorageBackend {
 	 * without it the storage has no readChunks, and its callers read the whole
 	 * text.
 	 */
-	readChunks?(path: string, fromByte: number, maxBytes?: number): AsyncIterable<SessionStorageChunk>;
+	readChunks?(
+		path: string,
+		fromByte: number,
+		maxBytes?: number,
+		firstPageBytes?: number,
+	): AsyncIterable<SessionStorageChunk>;
 	/**
 	 * Replace content, atomically rejecting when the shared backend's current
 	 * UTF-8 byte length differs from `expectedSize`.
@@ -2210,10 +2216,10 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * {@link readChunks}: the backend's chunks from `fromByte`, with the title
 	 * slot the read's own title makes laid over a read that starts inside it.
 	 */
-	async *#readChunks(path: string, fromByte: number): AsyncGenerator<Uint8Array> {
+	async *#readChunks(path: string, fromByte: number, firstPageBytes?: number): AsyncGenerator<Uint8Array> {
 		await this.#prepareChunkRead(path);
 		const start = Math.max(0, fromByte);
-		yield* titledChunks(this.#backendChunks(path, start), start);
+		yield* titledChunks(this.#backendChunks(path, start, undefined, firstPageBytes), start);
 	}
 
 	/**
@@ -2250,8 +2256,13 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * ignores the limit reads on), from a backend that advertised chunked reads in the constructor: the start
 	 * record, then the stored bytes.
 	 */
-	#backendChunks(path: string, fromByte: number, maxBytes?: number): AsyncIterable<SessionStorageChunk> {
-		return this.#backend.readChunks!(path, fromByte, maxBytes);
+	#backendChunks(
+		path: string,
+		fromByte: number,
+		maxBytes?: number,
+		firstPageBytes?: number,
+	): AsyncIterable<SessionStorageChunk> {
+		return this.#backend.readChunks!(path, fromByte, maxBytes, firstPageBytes);
 	}
 
 	/** Read raw stored bytes for confirmation, stopping at the first chunk beyond the intended body's size. */
@@ -2275,7 +2286,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	async scanLines(path: string, visit: (line: string) => boolean): Promise<void> {
 		// A backend without chunked reads is read whole once, as readText reads it.
 		const chunks = this.#backend.readChunks
-			? this.#readChunks(path, 0)
+			? this.#readChunks(path, 0, SCAN_LINES_READ_BYTES)
 			: [Buffer.from(await this.readText(path), "utf-8")];
 		// Each line decodes on its own; only the first, the start of the text, drops a byte order mark.
 		const rest = new TextDecoder("utf-8", { ignoreBOM: true });
