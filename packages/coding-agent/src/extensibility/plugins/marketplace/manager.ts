@@ -24,7 +24,6 @@ import {
 	getLogicalCachePath,
 	getPublishedCacheVersion,
 	isValidVersionForCache,
-	listPublishedCachePaths,
 } from "./cache";
 import {
 	classifySource,
@@ -657,7 +656,6 @@ export class MarketplaceManager {
 		for (const target of retired) {
 			if (getPublishedCacheVersion(cachePrefix, target) === version) retired.delete(target);
 		}
-		await this.#addCopiesOfRetiredVersions(cachePrefix, marketplace, name, retired);
 		await this.#removeUnreferencedCachePaths(retired, retained);
 
 		this.#clearCache();
@@ -831,7 +829,6 @@ export class MarketplaceManager {
 			}
 			await this.#writeRuntimeConfig(targetScope, config);
 		}
-		await this.#addCopiesOfRetiredVersions(cachePrefix, parsed.marketplace, parsed.name, retired);
 		await this.#removeUnreferencedCachePaths(retired);
 
 		this.#clearCache();
@@ -1364,37 +1361,6 @@ export class MarketplaceManager {
 		const indexed = await readProjectRegistryPaths(indexPath);
 		if (!indexed.includes(registryPath)) {
 			await writeProjectRegistriesIndex(indexPath, [...indexed, registryPath]);
-		}
-	}
-
-	/**
-	 * Add every published copy of each version a retired path names. Installs keep earlier copies of the
-	 * version they publish, for running sessions; once a scope drops that version, its other copies go
-	 * the same way as the one the scope named, so they cannot outlive every install.
-	 */
-	async #addCopiesOfRetiredVersions(
-		cachePrefix: string,
-		marketplace: string,
-		name: string,
-		retired: Set<string>,
-	): Promise<void> {
-		const versions = new Set<string>();
-		for (const target of retired) {
-			const version = getPublishedCacheVersion(cachePrefix, target);
-			if (version !== undefined) versions.add(version);
-		}
-		if (versions.size === 0) return;
-		let copies: string[];
-		try {
-			copies = await listPublishedCachePaths(this.#opts.pluginsCacheDir, marketplace, name);
-		} catch (err) {
-			// The registry and links are already saved; an unreadable cache only keeps the earlier copies.
-			logger.warn("Could not list plugin cache copies; keeping earlier copies", { error: String(err) });
-			return;
-		}
-		for (const copy of copies) {
-			const version = getPublishedCacheVersion(cachePrefix, copy);
-			if (version !== undefined && versions.has(version)) retired.add(copy);
 		}
 	}
 
