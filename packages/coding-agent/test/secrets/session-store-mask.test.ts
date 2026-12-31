@@ -820,6 +820,7 @@ describe("K24: matches that overlap", () => {
 			expect([name, mask.maskText(once)]).toEqual([name, once]);
 		}
 	});
+
 });
 
 describe("K25: a FIFO whose writer waits in its own open", () => {
@@ -1094,5 +1095,111 @@ describe("K31: a masker build that throws", () => {
 		// The next call builds again and masks the old value and the new one.
 		expect(masker.snapshot(cwd).maskText(`${first} ${second}`)).toBe("[REDACTED:env:A_TOKEN] [REDACTED:env:B_TOKEN]");
 		expect(failures()).toEqual([firstFailure, refreshFailure]);
+	});
+});
+
+describe("a cut of a held value", () => {
+	/** Made up for this test: 64 characters, no real token. */
+	const CUT_VALUE = "Qm7xVt2RkL9pWz4NcB8hYd3FjS6gTa1EuK5oMi0rXn2vPq7wLb9eZc4yHs8uDf3G";
+
+	/** How many of the windows of 24 characters of `value` `text` holds: a count, so a failure prints no part of it. */
+	function heldWindows(text: string, value = CUT_VALUE): number {
+		let count = 0;
+		for (let at = 0; at + 24 <= value.length; at++) {
+			if (text.includes(value.slice(at, at + 24))) count++;
+		}
+		return count;
+	}
+
+	it.each([
+		{ part: "its first 60 characters", cut: CUT_VALUE.slice(0, 60), masked: true },
+		{ part: "its last 30 characters", cut: CUT_VALUE.slice(34), masked: true },
+		{ part: "24 characters from its middle", cut: CUT_VALUE.slice(20, 44), masked: true },
+		{ part: "23 characters from its middle", cut: CUT_VALUE.slice(20, 43), masked: false },
+		{ part: "the whole value", cut: CUT_VALUE, masked: true },
+	])("a part that holds $part is masked: $masked", ({ cut, masked }) => {
+		expect(CUT_VALUE).toHaveLength(64);
+		const mask = maskerFor({ SERVICE_API_KEY: CUT_VALUE }).snapshot(cwd);
+		const text = `output: ${cut}… [truncated]`;
+		const expected = masked ? `output: ${ENV_MARKER}… [truncated]` : text;
+		expect(mask.maskText(text)).toBe(expected);
+		expect(mask.maskText(expected)).toBe(expected);
+	});
+
+	it("stores a tool result that holds the value's first 60 characters with the value's marker in their place", async () => {
+		const { manager, errors } = await sessionMaskedBy(maskerFor({ SERVICE_API_KEY: CUT_VALUE }));
+		manager.appendMessage({
+			role: "toolResult",
+			toolCallId: "call",
+			toolName: "bash",
+			content: [{ type: "text", text: `Authorization: Bearer ${CUT_VALUE.slice(0, 60)}…` }],
+			isError: false,
+			timestamp: NOW,
+		});
+		await manager.flush();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Expected a session file");
+		const stored = await Bun.file(file).text();
+		await manager.close();
+		expect({
+			windows: heldWindows(stored),
+			marked: stored.includes(`Authorization: Bearer ${ENV_MARKER}…`),
+			errors: errors.length,
+		}).toEqual({ windows: 0, marked: true, errors: 0 });
+	});
+
+	it("returns a large part that holds no held text as it is", () => {
+		const mask = maskerFor({ SERVICE_API_KEY: CUT_VALUE }).snapshot(cwd);
+		const text = jsonLines(1_000_000, "lantern");
+		expect(mask.maskText(text) === text).toBe(true);
+	});
+
+	it("masks a 60-character cut of a credential file's bearer and leaves the file's URL and JSON text raw", async () => {
+		const url = "https://fixture-broker.example";
+		const file = await writeFile("credential.json", JSON.stringify({ url, token: CUT_VALUE }));
+		await fs.promises.chmod(file, 0o600);
+		const mask = maskerFor({ OMP_AUTH_BROKER_TOKEN_FILE: file }).snapshot(cwd);
+		const head = `{"url":"${url}"`;
+		const text = `${head} ${url} Authorization: Bearer ${CUT_VALUE.slice(0, 60)}…`;
+		expect(mask.maskText(text)).toBe(
+			`${head} ${url} Authorization: Bearer [REDACTED:file:OMP_AUTH_BROKER_TOKEN_FILE]…`,
+		);
+	});
+
+	it("masks a 60-character cut of a _FILE value that is one token", async () => {
+		const tokenFile = await writeFile("github-token.txt", `${CUT_VALUE}\n`);
+		const mask = maskerFor({ GITHUB_TOKEN_FILE: tokenFile }).snapshot(cwd);
+		expect(mask.maskText(`token ${CUT_VALUE.slice(0, 60)}…`)).toBe("token [REDACTED:file:GITHUB_TOKEN_FILE]…");
+	});
+
+	it("leaves raw a cut of a _FILE value of several lines, and masks it whole", async () => {
+		const line = "endpoint https://fixture-service.example/v1";
+		const content = `${line}\n${CUT_VALUE}`;
+		const file = await writeFile("service.conf", content);
+		const mask = maskerFor({ SERVICE_CONF_FILE: file }).snapshot(cwd);
+		const text = `${line} ${CUT_VALUE.slice(0, 60)} ${content}`;
+		expect(mask.maskText(text)).toBe(`${line} ${CUT_VALUE.slice(0, 60)} [REDACTED:file:SERVICE_CONF_FILE]`);
+	});
+
+	it("labels a source by its index when its name holds 24 characters of a held value, and by its name at 23", async () => {
+		const upper = CUT_VALUE.toUpperCase();
+		await Bun.write(
+			projectYml,
+			[
+				"- type: plain",
+				"  content: first-other-value-0001",
+				`  friendlyName: key ${upper.slice(10, 34)}`,
+				"- type: plain",
+				"  content: second-other-value-0002",
+				`  friendlyName: key ${upper.slice(10, 33)}`,
+			].join("\n"),
+		);
+		const mask = maskerFor({ SERVICE_API_KEY: upper }).snapshot(cwd);
+		const names = mask.sources.map(source => source.name);
+		expect({
+			first: names[1],
+			second: names[2] === `KEY${upper.slice(10, 33)}`,
+			windows: heldWindows(names.join(" "), upper),
+		}).toEqual({ first: "project#1", second: true, windows: 0 });
 	});
 });
