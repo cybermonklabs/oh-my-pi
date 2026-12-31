@@ -317,6 +317,7 @@
 ### Fixed
 
 - Automatic Hindsight recall pauses after a failure for `hindsight.recallCooldownMs` (also `HINDSIGHT_RECALL_COOLDOWN_MS`, default 1 minute), doubling after further failures up to 30 minutes, or the configured first pause if longer. Subagents share the pause of the session state they started from. The pause stays in memory until this session state ends and also applies to compaction; a new process starts without it. A notice says when recall can try again; `0` disables the pause without changing an active session's cached prompt ([#19594](https://github.com/can1357/oh-my-pi/pull/19594) by [@sjawhar](https://github.com/sjawhar)).
+- The `bash` tool takes `async: true` again: the call returns at once with a job ID, the command keeps its own `timeout` (300 s by default), and its result arrives as a follow-up that starts a turn, also after the final answer and in RPC and ACP sessions, where a `cmd &` job reports nothing then. No setting gates it. At the job limit the call is refused; a named service and a `pty` request get a notice.
 
 ## [19.9.0] - 2026-12-29
 
