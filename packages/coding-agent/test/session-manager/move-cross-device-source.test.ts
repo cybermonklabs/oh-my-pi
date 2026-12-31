@@ -15,6 +15,10 @@
  * was last checked before that flush: bytes appended to the source during it were left behind. The copy is now
  * flushed through its own handle, on the thread pool, and the source is checked after the flush.
  *
+ * Where hard links fail, a file the move puts back under the source's name went back with a look at the name and a
+ * rename after it, and a file another hand put there in between was replaced. The kernel's rename that never replaces
+ * now does both in one step; where it is refused, or the addon lacks it, the look and the rename remain.
+ *
  * Each fault is injected on the call this build makes and on the call the build before it made: a removal of the
  * source's name by unlink or by rename, the link of the copy, and the flush (both the synchronous one and one through
  * a handle).
@@ -27,8 +31,10 @@ import * as path from "node:path";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import * as atomicFile from "@oh-my-pi/pi-coding-agent/utils/atomic-file";
 import { moveFileAcrossDevices, replaceFileAcrossDevices } from "@oh-my-pi/pi-coding-agent/utils/atomic-file";
 import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import { missingNativeExport, type NativeAddonStatus } from "../../../natives/native/loader-state.js";
 import { makeAssistantMessage } from "./helpers";
 
 const fsError = (code: string, message: string) => Object.assign(new Error(message), { code });
@@ -412,6 +418,204 @@ describe("a cross-device move keeps its only copy", () => {
 			destination: null,
 			left: [],
 			aside: [],
+		});
+	});
+
+	describe("a source put back where hard links fail", () => {
+		type NoReplaceRename = (from: string, to: string) => boolean | null;
+		/** What stands in for the addon's rename, given the real one; undefined is an addon without it. */
+		type Wrap = (real: NoReplaceRename) => NoReplaceRename | undefined;
+		// Read off the module, not imported by name: a build without it then runs the rows that need no seam.
+		const setNoReplaceRename = atomicFile.setNoReplaceRenameForTests as ((wrap: Wrap) => () => void) | undefined;
+
+		/** The link that puts the file back under the source's name fails, as on a file system without hard links. */
+		function noHardLinks() {
+			const linkSync = fs.linkSync.bind(fs);
+			const state = { failed: false };
+			const spy = spyOn(fs, "linkSync").mockImplementation((from, to) => {
+				if (path.resolve(to.toString()) === source && from.toString().endsWith(".moving")) {
+					state.failed = true;
+					throw fsError("EPERM", "EPERM: operation not permitted, link");
+				}
+				linkSync(from, to);
+			});
+			return { state, spy };
+		}
+
+		/** Another file replaces the source just before the move takes its name, so the move puts that file back. */
+		const replacedBeforeRemoval = () =>
+			onRemovalOf(source, remove => {
+				replaceWith(source, "else\n");
+				remove();
+			});
+
+		/** Run the move with `spies` and the no-replace rename `wrap` gives, putting the real rename back after. */
+		async function move(spies: { mockRestore(): void }[], wrap?: Wrap) {
+			const restore = wrap ? setNoReplaceRename?.(wrap) : undefined;
+			try {
+				return await withSpies(spies, () => moveFileAcrossDevices(source, destination));
+			} finally {
+				restore?.();
+			}
+		}
+
+		it("control: puts the file back under the source's name when nothing is there", async () => {
+			const links = noHardLinks();
+			const error = await move([links.spy, ...replacedBeforeRemoval()]);
+			const { error: message, ...rest } = await outcome(error);
+			expect({ linkFailed: links.state.failed, message: REPLACED.test(String(message)), ...rest }).toEqual({
+				linkFailed: true,
+				message: true,
+				source: "else\n",
+				destination: null,
+				left: [],
+				aside: [],
+			});
+		});
+
+		it("keeps a file another hand puts under the source's name just before the file goes back", async () => {
+			const links = noHardLinks();
+			let landed = false;
+			const land = () => {
+				if (landed) return;
+				landed = true;
+				fs.writeFileSync(source, "another hand's\n");
+			};
+			const lstatSync = fs.lstatSync.bind(fs);
+			const spies = [
+				links.spy,
+				...replacedBeforeRemoval(),
+				// A build that looks at the name before it renames onto it: the file lands just after the look.
+				spyOn(fs, "lstatSync").mockImplementation(((file: fs.PathLike, options?: fs.StatSyncOptions) => {
+					try {
+						return lstatSync(file, options);
+					} finally {
+						if (links.state.failed && path.resolve(file.toString()) === source) land();
+					}
+				}) as typeof fs.lstatSync),
+			];
+			// A build whose kernel looks and renames in one step: the file lands just before that step, and the step
+			// answers that the name is taken.
+			const answers: (boolean | null)[] = [];
+			const error = await move(spies, real => (from, to) => {
+				if (path.resolve(to) === source) land();
+				const answer = real(from, to);
+				answers.push(answer);
+				return answer;
+			});
+			const { error: message, ...rest } = await outcome(error);
+			expect({ landed, answers, message: REPLACED.test(String(message)), ...rest }).toEqual({
+				landed: true,
+				// The kernel's own answer: a look before a rename would keep this file too, but not one that lands
+				// after the look.
+				answers: [false],
+				message: true,
+				source: "another hand's\n",
+				destination: null,
+				left: [],
+				// The file the move took, under the private name it could not leave.
+				aside: ["else\n"],
+			});
+		});
+
+		it("puts the file back by looking at the name first where the kernel refuses a rename that never replaces", async () => {
+			if (!setNoReplaceRename) throw new Error("UNKNOWN: this build has no rename that never replaces to refuse");
+			const links = noHardLinks();
+			let refusals = 0;
+			const error = await move([links.spy, ...replacedBeforeRemoval()], () => () => {
+				refusals++;
+				return null;
+			});
+			const { error: message, ...rest } = await outcome(error);
+			expect({ refusals, message: REPLACED.test(String(message)), ...rest }).toEqual({
+				refusals: 1,
+				message: true,
+				source: "else\n",
+				destination: null,
+				left: [],
+				aside: [],
+			});
+		});
+
+		it("keeps a file already under the source's name by looking first where the kernel refuses a rename that never replaces", async () => {
+			if (!setNoReplaceRename) throw new Error("UNKNOWN: this build has no rename that never replaces to refuse");
+			const links = noHardLinks();
+			let refusals = 0;
+			const error = await move([links.spy, ...replacedBeforeRemoval()], () => () => {
+				refusals++;
+				// Another hand's file is under the name before the look, which must find it.
+				fs.writeFileSync(source, "another hand's\n");
+				return null;
+			});
+			const { error: message, ...rest } = await outcome(error);
+			expect({ refusals, message: REPLACED.test(String(message)), ...rest }).toEqual({
+				refusals: 1,
+				message: true,
+				source: "another hand's\n",
+				destination: null,
+				left: [],
+				aside: ["else\n"],
+			});
+		});
+
+		it("puts the file back by looking at the name first where the addon has no rename that never replaces", async () => {
+			if (!setNoReplaceRename) throw new Error("UNKNOWN: this build has no rename that never replaces to take away");
+			const links = noHardLinks();
+			const error = await move([links.spy, ...replacedBeforeRemoval()], () => undefined);
+			const { error: message, ...rest } = await outcome(error);
+			expect({ message: REPLACED.test(String(message)), ...rest }).toEqual({
+				message: true,
+				source: "else\n",
+				destination: null,
+				left: [],
+				aside: [],
+			});
+		});
+
+		it("puts the file back by looking at the name first where a stale addon stands in for the rename", async () => {
+			if (!setNoReplaceRename) throw new Error("UNKNOWN: this build has no rename that never replaces to stub");
+			// The stand-in pi-natives gives an addon built before the export: it throws before it touches a file. The
+			// join's loader also records whether the addon was built from other sources; the release before it does not.
+			const stale = {
+				path: path.join(dir, "pi_natives.node"),
+				version: "19.8.0",
+				packageVersion: "19.9.0",
+				stale: true,
+				builtFromOtherSources: false,
+			} as NativeAddonStatus;
+			const standIn = missingNativeExport("renameNoReplaceSync", stale);
+			const links = noHardLinks();
+			const error = await move([links.spy, ...replacedBeforeRemoval()], () => standIn);
+			const { error: message, ...rest } = await outcome(error);
+			expect({ standIn: typeof standIn, message: REPLACED.test(String(message)), ...rest }).toEqual({
+				standIn: "function",
+				message: true,
+				source: "else\n",
+				destination: null,
+				left: [],
+				aside: [],
+			});
+		});
+
+		it("keeps the file under its private name when the rename that never replaces fails, whatever its error names", async () => {
+			if (!setNoReplaceRename) throw new Error("UNKNOWN: this build has no rename that never replaces to fail");
+			const links = noHardLinks();
+			let calls = 0;
+			const error = await move([links.spy, ...replacedBeforeRemoval()], () => (from, to) => {
+				calls++;
+				// The call's own failure, where a path happens to hold a stale addon's words: not a refusal.
+				const words = "@oh-my-pi/pi-natives export `renameNoReplaceSync` is missing";
+				throw new Error(`Failed to rename ${from} to ${to}/${words}: No such file or directory (os error 2)`);
+			});
+			const { error: message, ...rest } = await outcome(error);
+			expect({ calls, message: REPLACED.test(String(message)), ...rest }).toEqual({
+				calls: 1,
+				message: true,
+				source: null,
+				destination: null,
+				left: [],
+				aside: ["else\n"],
+			});
 		});
 	});
 

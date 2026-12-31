@@ -5641,6 +5641,29 @@ export interface RenameNoReplaceResult {
   filesystem?: string
 }
 
+/**
+ * Rename `from` to `to` only while nothing is under `to`, without yielding.
+ *
+ * The check and the rename are one call to the kernel, so a file another
+ * process creates under `to` meanwhile is never replaced. Returns `true` when
+ * the file moved, and `false` when `to` already names something: both names
+ * then keep what they held. Returns `null` where the platform or the file
+ * system refuses a rename that never replaces (a kernel or a file system
+ * without it): the caller then has no atomic way to keep `to`. Linux, macOS
+ * and Windows have one; on any other system (the repository builds no addon
+ * for one) the call reads as refused.
+ *
+ * On Linux and macOS a move that is invalid in itself (a directory into its
+ * own subtree) answers `EINVAL` too, so it reads as refused as well: a caller
+ * that then looks and renames gets that error from its own rename.
+ *
+ * # Errors
+ *
+ * Any other failure of the rename (a missing `from`, a denied directory); then
+ * nothing moved.
+ */
+export declare function renameNoReplaceSync(from: string, to: string): boolean | null
+
 /** Render HTML as Markdown or plain text on a worker thread. */
 export declare function renderHtml(html: string, options?: RenderHtmlOptions | undefined | null): Promise<string>
 
