@@ -1188,7 +1188,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	};
 
 	try {
-		const hook = preloadHooks ? await touchHookDir() : undefined;
+		// The shell leaves the filter off only on a launch that carries the hook, so seccompOff stages it too.
+		const hook = preloadHooks || seccompOff ? await touchHookDir() : undefined;
 		if (touchTracked) {
 			const step = commandEnv.PI_TOOL_CALL_ID || "bash";
 			touchRoute = await openDaemonTouch(`${step}:${++touchStepSeq}`);
@@ -1201,18 +1202,21 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				...(await dump("cancelled")),
 			};
 		}
+		// The shell adds the hook to each launch; its variables hold only the user's values.
+		const hookEnv = hook ? { ...touchHookEnv(undefined, commandEnv), [TOUCH_HOOK_ENV]: hook } : {};
 		const trackedEnv = touchRoute
 			? {
 					...commandEnv,
-					// The shell adds the hook to each launch; its variables hold only the user's values.
-					...(hook ? { ...touchHookEnv(undefined, commandEnv), [TOUCH_HOOK_ENV]: hook } : {}),
+					...hookEnv,
 					[TOUCH_SOCK_ENV]: touchRoute.sock,
 					[TOUCH_ID_ENV]: touchRoute.id,
 					[TOUCH_SYNC_ENV]: "0",
 					...(seccompTracking && options?.ovnfs ? { PI_TOUCH_OVNFS: options.ovnfs } : {}),
 				}
 			: commandEnv;
-		const runEnv = seccompOff ? { ...trackedEnv, [NO_SECCOMP_ENV]: "1" } : trackedEnv;
+		// Without a touch route the hook still goes with the variable, or the filter and its `no_new_privs`
+		// stay; the preloads report only to a `PI_TOUCH_SOCK`.
+		const runEnv = seccompOff ? { ...trackedEnv, ...hookEnv, [NO_SECCOMP_ENV]: "1" } : trackedEnv;
 		if (controller && launch) {
 			admission = controller.admit(executionShell, launch);
 		}
