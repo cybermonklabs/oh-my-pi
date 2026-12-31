@@ -3,13 +3,11 @@ import type { Dirent } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { scheduler } from "node:timers/promises";
 import type { VcsCommitAuthor, VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as natives from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import {
 	errorMessage,
-	type FileLockHandle,
 	formatBytes,
 	getWorktreeDir,
 	isEisdir,
@@ -17,7 +15,6 @@ import {
 	isEnotdir,
 	logger,
 	Snowflake,
-	tryAcquireFileLock,
 } from "@oh-my-pi/pi-utils";
 import type { SettingValueOf } from "../config/registry";
 
@@ -746,55 +743,6 @@ async function detachSubmodules(sourceRoot: string, isolationRoot: string): Prom
 	}
 }
 
-/**
- * The lock that the rcopy starts of one repository take, a file beside its git common dir. Each start registers its
- * tree with `git worktree add` (in `isoStart`), then deletes that registration again (`detachGitDir`), and git takes
- * no lock there: an add that reads a registration another add is still writing, or one a detach is deleting, dies
- * (`fatal: failed to read .git/worktrees/m/commondir: Success`), and its subagent never starts.
- *
- * Limits: git commands that are not omp's, and older omp builds, take no lock; the one retry is the only defence
- * there. omp's native adds outside isolation (`omp worktree add`, a PR checkout) take no lock either. The lock covers
- * the whole checkout, so rcopy starts of one repository run one at a time. A hook that starts an isolated run of the
- * same repository from inside a locked start (a `post-checkout` hook the add runs) waits for the lock, until that
- * run's abort signal stops it; a caller with no signal waits as long as the holder lives. A native lock on
- * registrations in another file does not exclude this one. `detachGitDir` reads the registration, deletes the tree's
- * `.git`, then deletes the registration it read: an outside `git worktree prune` and `git worktree add` between those
- * steps can give that name to another tree, and the detach deletes it. It also leaves a registration whose `gitdir`
- * is relative (`worktree.useRelativePaths`) in place; a later rcopy start at that path can then fail (`missing but
- * already registered worktree`) until a `git worktree prune`.
- */
-const ISOLATED_START_LOCK = "omp-isolated-start";
-/** How long a start waits before it tries {@link ISOLATED_START_LOCK} again while another start holds it. */
-const ISOLATED_START_LOCK_POLL_MS = 50;
-
-/** Take the rcopy start lock of the repository whose git common dir is `commonDir`, as soon as no start holds it. */
-async function takeIsolatedStartLock(commonDir: string, signal: AbortSignal | undefined): Promise<FileLockHandle> {
-	const file = path.join(commonDir, ISOLATED_START_LOCK);
-	for (;;) {
-		signal?.throwIfAborted();
-		let lock: FileLockHandle | null;
-		try {
-			lock = tryAcquireFileLock(file, { removeOnRelease: true });
-		} catch (err) {
-			throw new Error(`isolation failed: could not take the isolated-start lock ${file}.lock: ${errorMessage(err)}`);
-		}
-		if (lock) return lock;
-		await scheduler.wait(ISOLATED_START_LOCK_POLL_MS, { signal });
-	}
-}
-
-/** Let go of the rcopy start lock; a lock file that could not be removed reads as not held, and is logged. */
-function releaseIsolatedStartLock(lock: FileLockHandle, commonDir: string): void {
-	try {
-		lock.release();
-	} catch (err) {
-		logger.warn("isolation: the isolated-start lock is let go, but its lock file could not be removed", {
-			commonDir,
-			error: errorMessage(err),
-		});
-	}
-}
-
 /** An rcopy start whose worktree registration went, or names another tree, once `git worktree add` returned. */
 class WorktreeRegistrationLost extends Error {}
 
@@ -907,62 +855,68 @@ async function checkWorktreeRegistration(tree: string): Promise<void> {
 
 /**
  * Materialise `mergedDir` from `repoRoot` with the backend `candidate`, and sever its git metadata from the source
- * checkout. An rcopy start runs under the repository's start lock ({@link ISOLATED_START_LOCK}), checks the
- * registration its add made ({@link checkWorktreeRegistration}), and starts once more when its add died on a
- * registration race or its registration was lost; the cleanup before that removes only the tree it made.
+ * checkout. An rcopy start registers its tree with `git worktree add` (in `isoStart`), then deletes that registration
+ * again (`detachGitDir`), and git takes no lock there: an add that reads a registration another add is still writing,
+ * or one a detach is deleting, dies (`fatal: failed to read .git/worktrees/m/commondir: Success`), and its subagent
+ * never starts. The natives write and delete a registration only under the repository's registration lock (a file in
+ * its git common dir, `omp_iso::worktree_registration`), and check each tree out outside it: rcopy starts of one
+ * repository register one at a time and check out together. The start then checks the registration its add made
+ * ({@link checkWorktreeRegistration}), and starts once more when its add died on a registration race or its
+ * registration was lost; the cleanup before that removes only the tree it made.
+ *
+ * Limits: git commands that are not omp's (a `git worktree prune`, a user's add), and omp builds without the native
+ * lock, take no lock; the one retry is the only defence there. omp's native adds outside isolation (`omp worktree add`,
+ * a PR checkout, `PendingWorktree` in omp-vcs) take no lock either until INFRA-3570/v19-pending-worktree-lock-sami. A
+ * start waits for the native lock with no deadline, and the run's abort signal does not stop that wait; the lock is
+ * held while a registration is written or deleted. With a git older than 2.36, or a `post-checkout` hook that only the
+ * configuration names, the whole add runs under that lock, so those starts check out one at a time (`whole_add`,
+ * crates/iso/src/rcopy.rs).
  */
 async function startIsolation(
 	candidate: IsoBackendKind,
 	repoRoot: string,
 	mergedDir: string,
 	sourceCommonDir: string,
-	signal: AbortSignal | undefined,
 ): Promise<void> {
-	const lock = candidate === IsoBackendKind.Rcopy ? await takeIsolatedStartLock(sourceCommonDir, signal) : undefined;
-	try {
-		for (let attempt = 1; ; attempt++) {
-			let started = false;
-			try {
-				await natives.isoStart(candidate, repoRoot, mergedDir);
-				started = true;
-				if (candidate === IsoBackendKind.Rcopy) await checkWorktreeRegistration(mergedDir);
-				break;
-			} catch (err) {
-				const message = errorMessage(err);
-				const lost =
-					err instanceof WorktreeRegistrationLost ||
-					(!started &&
-						candidate === IsoBackendKind.Rcopy &&
-						(NATIVE_REGISTRATION_LOST.test(message) ||
-							(await isRegistrationRace(message, repoRoot, sourceCommonDir))));
-				if (candidate !== IsoBackendKind.Rcopy || !lost || attempt > 1) throw err;
-				logger.warn("isolation: an rcopy start lost its worktree registration; it starts once more", {
-					mergedDir,
-					error: message,
-				});
-				// The tree this start made. A registration it lost stays: it may name another tree.
-				await fs.rm(mergedDir, { recursive: true, force: true });
-			}
+	for (let attempt = 1; ; attempt++) {
+		let started = false;
+		try {
+			await natives.isoStart(candidate, repoRoot, mergedDir);
+			started = true;
+			if (candidate === IsoBackendKind.Rcopy) await checkWorktreeRegistration(mergedDir);
+			break;
+		} catch (err) {
+			const message = errorMessage(err);
+			const lost =
+				err instanceof WorktreeRegistrationLost ||
+				(!started &&
+					candidate === IsoBackendKind.Rcopy &&
+					(NATIVE_REGISTRATION_LOST.test(message) ||
+						(await isRegistrationRace(message, repoRoot, sourceCommonDir))));
+			if (candidate !== IsoBackendKind.Rcopy || !lost || attempt > 1) throw err;
+			logger.warn("isolation: an rcopy start lost its worktree registration; it starts once more", {
+				mergedDir,
+				error: message,
+			});
+			// The tree this start made. A registration it lost stays: it may name another tree.
+			await fs.rm(mergedDir, { recursive: true, force: true });
 		}
-		// Sever the isolation's git metadata from the source checkout. Copy
-		// backends duplicate `repoRoot`'s `.git` verbatim — a linked-worktree
-		// pointer file (or the rcopy `git worktree add` registration) leaves
-		// the isolation sharing the source's HEAD/index/ref namespace, so a
-		// task's git operations would mutate the parent checkout and stack
-		// parallel task branches. Detaching gives each isolation a private,
-		// frozen repo that still borrows the source object DB via alternates.
-		await detachSubmodules(repoRoot, mergedDir);
-		await vcs.detachGitDir(mergedDir, sourceCommonDir);
-	} finally {
-		if (lock) releaseIsolatedStartLock(lock, sourceCommonDir);
 	}
+	// Sever the isolation's git metadata from the source checkout. Copy
+	// backends duplicate `repoRoot`'s `.git` verbatim — a linked-worktree
+	// pointer file (or the rcopy `git worktree add` registration) leaves
+	// the isolation sharing the source's HEAD/index/ref namespace, so a
+	// task's git operations would mutate the parent checkout and stack
+	// parallel task branches. Detaching gives each isolation a private,
+	// frozen repo that still borrows the source object DB via alternates.
+	await detachSubmodules(repoRoot, mergedDir);
+	await vcs.detachGitDir(mergedDir, sourceCommonDir);
 }
 
 export async function ensureIsolation(
 	baseCwd: string,
 	id: string,
 	preferred?: IsoBackendKind,
-	signal?: AbortSignal,
 ): Promise<IsolationHandle> {
 	const repoRoot = await getRepoRoot(baseCwd);
 	const sourceCommonDir = vcs.requireGit(repoRoot).info().commonDir;
@@ -987,7 +941,7 @@ export async function ensureIsolation(
 			await fs.mkdir(baseDir, { recursive: true });
 			await writeIsolationOwner(baseDir, id);
 			try {
-				await startIsolation(candidate, repoRoot, mergedDir, sourceCommonDir, signal);
+				await startIsolation(candidate, repoRoot, mergedDir, sourceCommonDir);
 				// The slot is this run's while its workspace stands: another run with this id is refused it.
 				hold.markOpen();
 				opened = true;
