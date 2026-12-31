@@ -1062,7 +1062,7 @@ describe("AgentSession aside delivery", () => {
 	});
 
 	/** A session whose first model call blocks until `release`, with `^openai/gpt-test` taggable. */
-	function createMentionSession() {
+	function createMentionSession(config?: Partial<AgentSessionConfig>) {
 		const started = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		const created = createSession({
@@ -1073,14 +1073,18 @@ describe("AgentSession aside delivery", () => {
 					return { content: ["done"] };
 				},
 			],
+			config,
 		});
 		spyOn(modelRegistry, "getAvailable").mockReturnValue([created.mock]);
 		return { ...created, started, release };
 	}
 
 	/** Runs `queue` while the first turn is busy, then returns the texts of the last model call. */
-	async function queueWhileBusy(queue: (session: AgentSession) => Promise<unknown>) {
-		const { session, mock, started, release } = createMentionSession();
+	async function queueWhileBusy(
+		queue: (session: AgentSession) => Promise<unknown>,
+		config?: Partial<AgentSessionConfig>,
+	) {
+		const { session, mock, started, release } = createMentionSession(config);
 		const run = session.prompt("go");
 		try {
 			await started.promise;
@@ -1092,6 +1096,52 @@ describe("AgentSession aside delivery", () => {
 		await session.waitForIdle();
 		return { session, mock, texts: mock.calls.at(-1)!.context.messages.map(llmText) };
 	}
+
+	/** Steers the same words into the busy turn twice in one millisecond, each time with its caller's tag. */
+	async function steerSameWordsAtOneTime(session: AgentSession) {
+		const now = Date.now();
+		const clock = spyOn(Date, "now").mockReturnValue(now);
+		try {
+			expect(await session.joinActiveTurn("the same words", undefined, { tag: "m-1" })).toBe(true);
+			expect(await session.joinActiveTurn("the same words", undefined, { tag: "m-2" })).toBe(true);
+		} finally {
+			clock.mockRestore();
+		}
+	}
+
+	function taggedUserRows(sessionManager: SessionManager) {
+		return sessionManager
+			.getEntries()
+			.flatMap(entry => (entry.type === "message" && entry.message.role === "user" ? [entry.message] : []))
+			.filter(message => message.tag !== undefined);
+	}
+
+	it("saves two inputs with the same words and the same time as two rows, each with its caller's tag", async () => {
+		const { session, texts } = await queueWhileBusy(steerSameWordsAtOneTime);
+		// The model read both inputs, so the session must save both.
+		expect(texts.join("\n").split("the same words").length - 1).toBe(2);
+		const rows = taggedUserRows(session.sessionManager);
+		expect(rows.map(row => row.tag)).toEqual(["m-1", "m-2"]);
+		expect(new Set(rows.map(row => row.timestamp)).size).toBe(1);
+	});
+
+	it("keeps both rows and their tags when the session file is saved and opened again", async () => {
+		const sessionDir = path.join(tempDir.path(), "sessions");
+		const { session } = await queueWhileBusy(steerSameWordsAtOneTime, {
+			sessionManager: SessionManager.create(tempDir.path(), sessionDir),
+		});
+		await session.sessionManager.flush();
+		const file = session.sessionManager.getSessionFile();
+		if (!file) throw new Error("Expected a session file");
+		const reopened = await SessionManager.open(file, sessionDir);
+		try {
+			const rows = taggedUserRows(reopened);
+			expect(rows.map(row => row.tag)).toEqual(["m-1", "m-2"]);
+			expect(new Set(rows.map(row => row.timestamp)).size).toBe(1);
+		} finally {
+			await reopened.close();
+		}
+	});
 
 	// The TUI's `->` queue shorthand while busy, messages held during compaction, RPC
 	// steer/follow_up, ACP steering, and extensions' queued sendUserMessage reach the

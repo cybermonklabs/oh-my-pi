@@ -44,7 +44,7 @@ describe("ACP initialize conformance", () => {
 				}),
 			}),
 		);
-		expect(response._meta).toEqual({ steering: { supported: true } });
+		expect(response._meta).toEqual({ steering: { supported: true }, "dev.theorem.legion/messageId": true });
 	});
 
 	it("appends terminal setup only for an opted-in client", async () => {

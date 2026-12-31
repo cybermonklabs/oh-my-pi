@@ -67,7 +67,7 @@ function bus(value: unknown): EventBus | undefined {
 	return value;
 }
 
-function registerBody(jobs: AsyncJobManagerApi, ownerId: string, withInputs: boolean): string {
+function registerBody(jobs: AsyncJobManagerApi, ownerId: string, withInputs: boolean, noDeadline = false): string {
 	const entry: Body = { finish: Promise.withResolvers() };
 	const tap = withInputs ? new TextTap("out", "fixture output") : undefined;
 	entry.tap = tap;
@@ -90,6 +90,7 @@ function registerBody(jobs: AsyncJobManagerApi, ownerId: string, withInputs: boo
 		},
 		{
 			ownerId,
+			noDeadline,
 			...(tap
 				? {
 						process: { command: "fixture --run", cwd: "/fixture", pids: () => [4242] },
@@ -110,7 +111,7 @@ const probe: RuntimeProbe = async (op, ...args) => {
 		case "noop":
 			return true;
 		case "register":
-			return registerBody(manager(args[0]), String(args[1]), args[2] === true);
+			return registerBody(manager(args[0]), String(args[1]), args[2] === true, args[3] === true);
 		case "registerOutput": {
 			const jobs = manager(args[0]);
 			const journal = new LineJournal();
