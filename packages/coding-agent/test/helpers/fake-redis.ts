@@ -57,6 +57,48 @@ function byteWindow(bytes: Buffer, start: number, end: number): Buffer {
 }
 
 /**
+ * `utf8_bad` of the Redis scripts, from 0: 1 when a character of `bytes` that starts at a byte from `from` through
+ * `to` is not UTF-8 or runs past the end of `bytes`, else 0.
+ */
+function utf8Bad(bytes: Uint8Array, from: number, to = bytes.length - 1): number {
+	let i = from;
+	while (i <= to && i < bytes.length) {
+		const b = bytes[i]!;
+		if (b < 0x80) {
+			i++;
+			continue;
+		}
+		const need = b >= 0xc2 && b <= 0xdf ? 1 : b >= 0xe0 && b <= 0xef ? 2 : b >= 0xf0 && b <= 0xf4 ? 3 : -1;
+		if (need < 0 || i + need >= bytes.length) return 1;
+		try {
+			new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(i, i + need + 1));
+		} catch {
+			return 1;
+		}
+		i += need + 1;
+	}
+	return 0;
+}
+
+/**
+ * `char_start` of the Redis scripts, from 0: where the character that holds byte `at` begins, `at` itself or the
+ * byte that leads the continuation bytes at most three back; undefined when no byte of `bytes` leads them.
+ */
+function charStart(bytes: Uint8Array, at: number): number | undefined {
+	if (at >= bytes.length) return at;
+	for (let i = at; i >= 0 && i > at - 4; i--) if ((bytes[i]! & 0xc0) !== 0x80) return i;
+	return undefined;
+}
+
+/** The U+FFFD characters `bytes` hold as UTF-8 (EF BF BD), as `REPLACEMENTS` counts them in a script. */
+function replacementsIn(bytes: Buffer): number {
+	const replacement = Buffer.from([0xef, 0xbf, 0xbd]);
+	let count = 0;
+	for (let at = bytes.indexOf(replacement); at !== -1; at = bytes.indexOf(replacement, at + 3)) count++;
+	return count;
+}
+
+/**
  * The continuation bytes (10xxxxxx), at most three, that run back from byte `at` of `bytes` to the byte that begins
  * their character, as `OMP_READ_FROM`'s `back_to_start` counts them over a GETRANGE; 0 when byte `at` begins one, or
  * when no such byte is found.
@@ -331,7 +373,8 @@ export function createFakeRedis(): FakeRedis {
 		"-- OMP_READ_FULL": ([fileKey, titleKey, metaKey], [path]) => {
 			const text = strings.get(fileKey);
 			if (text === undefined) return null;
-			return [text, fieldOf(titleKey, path), fieldOf(metaKey, path)];
+			const bytes = Buffer.from(text, "utf-8");
+			return [text, fieldOf(titleKey, path), fieldOf(metaKey, path), bytes.length, replacementsIn(bytes), 0];
 		},
 		"-- OMP_SCOPE_ROWS": ([metaKey, pathsKey, sizesKey, markKey], [prefix, dirCount, ...rest]) => {
 			const read = done(markKey);
@@ -362,7 +405,16 @@ export function createFakeRedis(): FakeRedis {
 			if (!strings.has(fileKey)) return null;
 			const head = Number(prefix) > 0 ? byteRange(fileKey, 0, Number(prefix) - 1) : "";
 			const tail = Number(suffix) > 0 ? byteRange(fileKey, -Number(suffix), -1) : "";
-			return [head, tail, fieldOf(titleKey, path)];
+			const bytes = bytesOf(fileKey)!;
+			const want = Math.max(Number(prefix), 0);
+			const headBad = want > 0 ? utf8Bad(bytes.subarray(0, want + 3), 0, want - 1) : 0;
+			let tailBad = 0;
+			if (Number(suffix) > 0) {
+				const wide = bytes.subarray(Math.max(bytes.length - Number(suffix) - 3, 0));
+				const from = charStart(wide, Math.max(wide.length - Number(suffix), 0));
+				tailBad = from === undefined ? 1 : utf8Bad(wide, from);
+			}
+			return [head, tail, fieldOf(titleKey, path), headBad, tailBad, 0];
 		},
 		"-- OMP_READ_FROM": ([fileKey, titleKey, sizeKey, markKey], [offset, most, titledStart, titledMost, path]) => {
 			const bytes = bytesOf(fileKey);
@@ -384,16 +436,17 @@ export function createFakeRedis(): FakeRedis {
 					stop = from + window.length;
 				}
 			}
-			let text = "";
+			let raw = bytes.subarray(0, 0);
 			let before = 0;
 			if (from < stop) {
 				before = backToStart(bytes, from);
 				const rest = byteWindow(bytes, stop, stop + 2);
 				let after = 0;
 				while (after < rest.length && rest[after] >= 0x80 && rest[after] < 0xc0) after++;
-				text = byteWindow(bytes, from - before, stop + after - 1).toString("utf-8");
+				raw = byteWindow(bytes, from - before, stop + after - 1);
 			}
-			return [size, text, title, before, Math.max(0, stop - from)];
+			const text = raw.toString("utf-8");
+			return [size, text, title, before, Math.max(0, stop - from), raw.length, replacementsIn(raw), 0];
 		},
 		"-- OMP_MOVE": (keys, [src, dst, mtimeMs, noReplace]) => {
 			const [srcKey, dstKey, metaKey, titleKey, pathsKey, sizesKey] = keys;
