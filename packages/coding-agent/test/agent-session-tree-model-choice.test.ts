@@ -2,9 +2,10 @@
  * A move in the session tree keeps the session's model. The branch the session goes on with records that choice, so a
  * resume restores it, and replies from an earlier model on that branch do not read as a fallback's.
  */
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { BashRunner, type BashSessionTransition } from "@oh-my-pi/pi-coding-agent/session/bash-runner";
 import { TEMPORARY_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import {
 	bundled,
@@ -53,6 +54,31 @@ describe("the model choice across a tree move", () => {
 
 		await session.navigateTree(first!.id, { summarize: false });
 
+		expect(session.sessionManager.getLastModelChange()).toMatchObject({
+			model: HAIKU,
+			role: TEMPORARY_MODEL_CHANGE_ROLE,
+		});
+		await turn(session, "three");
+		expect(requested).toEqual([SONNET, SONNET, HAIKU]);
+	});
+
+	it("a rewind past a switch whose shell writers' hand-over fails still records the switch where the branch goes on", async () => {
+		const { session, requested } = await switchedAfterTwoTurns();
+		const [first] = transcript(session, "assistant");
+		const finish = BashRunner.prototype.finishSessionTransition;
+		spyOn(BashRunner.prototype, "finishSessionTransition").mockImplementation(function (
+			this: BashRunner,
+			transition: BashSessionTransition,
+			success: boolean,
+		) {
+			finish.call(this, transition, success);
+			if (success) throw new Error("HAND-OVER-FAILED");
+		});
+
+		// The leaf moved before the hand-over failed: the navigation rejects, and the session goes on from the branch.
+		await expect(session.navigateTree(first!.id, { summarize: false })).rejects.toThrow("HAND-OVER-FAILED");
+
+		// Without the record, the branch holds no switch to Haiku, and a resume of it would not restore Haiku.
 		expect(session.sessionManager.getLastModelChange()).toMatchObject({
 			model: HAIKU,
 			role: TEMPORARY_MODEL_CHANGE_ROLE,

@@ -659,6 +659,79 @@ describe("AgentSession bash session ownership", () => {
 		expect(session.sessionManager.getLeafId()).toBe(firstUserEntry.parentId);
 		expect(hasBashMessage("old-branch-command")).toBe(false);
 	});
+
+	it("keeps a late bash result on the branch where it started when a step fails once the leaf moved", async () => {
+		const { completion, extensionRunner } = createGatedBashRunner();
+		createSession(SessionManager.create(tempDir.path(), sessionsDir()), extensionRunner);
+		for (const text of ["first prompt", "second prompt"]) {
+			await session.prompt(text);
+			await session.waitForIdle();
+		}
+		const firstUserEntry = session.sessionManager
+			.getEntries()
+			.find(entry => entry.type === "message" && entry.message.role === "user");
+		if (!firstUserEntry?.parentId) throw new Error("Expected the first user entry under another entry");
+		const originalLeafId = session.sessionManager.getLeafId();
+
+		const bashPromise = session.executeBash("old-branch-command");
+		// The record the move writes once the leaf is on the branch fails, as a branch summary's can.
+		const branch = SessionManager.prototype.branch;
+		vi.spyOn(SessionManager.prototype, "branch").mockImplementation(function (this: SessionManager, id: string) {
+			branch.call(this, id);
+			throw new Error("record refused");
+		});
+		const navigated = await session.navigateTree(firstUserEntry.id).then(
+			() => "resolved",
+			(error: unknown) => (error instanceof Error ? error.message : String(error)),
+		);
+		vi.restoreAllMocks();
+		completion.resolve({ result: bashResult });
+		await bashPromise;
+
+		// If this fails with `startedOnLeftBranch` false and `inConversation` true, the result of a command run on the
+		// branch the leaf left went into the branch it moved to.
+		expect({
+			navigated,
+			leaf: session.sessionManager.getLeafId() === firstUserEntry.parentId,
+			startedOnLeftBranch:
+				findBashEntry(session.sessionManager.getEntries(), "old-branch-command")?.parentId === originalLeafId,
+			inConversation: hasBashMessage("old-branch-command"),
+		}).toEqual({ navigated: "record refused", leaf: true, startedOnLeftBranch: true, inConversation: false });
+	});
+
+	it("keeps a late bash result on the branch where it started when the move cuts a reply", async () => {
+		const { completion, extensionRunner } = createGatedBashRunner();
+		createSession(SessionManager.create(tempDir.path(), sessionsDir()), extensionRunner);
+		for (const text of ["first prompt", "second prompt"]) {
+			await session.prompt(text);
+			await session.waitForIdle();
+		}
+		const firstReply = session.sessionManager
+			.getEntries()
+			.find(entry => entry.type === "message" && entry.message.role === "assistant");
+		if (!firstReply) throw new Error("Expected the first turn's reply");
+		const originalLeafId = session.sessionManager.getLeafId();
+
+		const bashPromise = session.executeBash("old-branch-command");
+		// The cut copy of the reply moves the leaf before the switch itself.
+		const navigated = await session.navigateTree(firstReply.id, { keepPart: 0 }).then(
+			result => (result.cancelled ? "cancelled" : "moved"),
+			(error: unknown) => (error instanceof Error ? error.message : String(error)),
+		);
+		const cutLeafId = session.sessionManager.getLeafId();
+		completion.resolve({ result: bashResult });
+		await bashPromise;
+
+		// If this fails with `startedOnLeftBranch` false and `inConversation` true, the result of a command run on the
+		// branch the leaf left went into the cut branch.
+		expect({
+			navigated,
+			leaf: session.sessionManager.getLeafId() === cutLeafId && cutLeafId !== originalLeafId,
+			startedOnLeftBranch:
+				findBashEntry(session.sessionManager.getEntries(), "old-branch-command")?.parentId === originalLeafId,
+			inConversation: hasBashMessage("old-branch-command"),
+		}).toEqual({ navigated: "moved", leaf: true, startedOnLeftBranch: true, inConversation: false });
+	});
 });
 
 describe("legacy spawnHook shellEnv adapter", () => {

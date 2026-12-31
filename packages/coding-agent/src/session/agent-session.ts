@@ -25718,6 +25718,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptGeneration++;
 		this.#maintenance.cancelSpeculation();
 		this.#maintenance.resetColdCompactionState();
+		// From here a step can move the leaf (an `ask` re-answer, a cut copy, the summary's branch, the switch below),
+		// and the session then runs on the branch the leaf is on. A step after a move that fails (recording the
+		// summary, the shell writers' hand-over, the preset record, the load of the secrets the branch references)
+		// rejects the navigation, but the session still adopts that branch: its conversation, its checkpoint rewind
+		// state, the other state each branch keeps, and the live preset and model choice recorded there, as a move
+		// that completes records them. Left as they were, the next request, and every request built from
+		// `session.messages`, would send the turns of the branch the leaf left, a rewind would go to its checkpoint,
+		// and a resume would restore the model the branch last recorded.
+		// The newest model change of the branch left behind, read before anything below writes to the session.
+		const modelChoice = this.sessionManager.getLastModelChange();
+		// The leaf this navigation leaves, read after the awaited hooks, during which a shell result can move it.
+		const leafAtCommit = this.sessionManager.getLeafId();
+		let branchAdopted = false;
+		using _adoptsBranch = {
+			[Symbol.dispose]: () => {
+				if (!branchAdopted && this.sessionManager.getLeafId() !== leafAtCommit)
+					this.#adoptBranchAfterFailedStep(modelChoice);
+			},
+		};
 
 		// Determine the new leaf position based on target type
 		let newLeafId: string | null;
@@ -25728,57 +25747,57 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// new sibling answer — the trigger for resuming the agent afterwards so the
 		// model consumes it, mirroring a live `ask` completion (issue #6483).
 		let isAskReanswerCompletion = false;
-		// The newest model change of the branch left behind, read before anything below writes to the session.
-		const modelChoice = this.sessionManager.getLastModelChange();
 
-		if (draft) {
-			// User request (plain prompt, or a user-invoked skill/collab prompt): leaf = parent
-			// before its first prelude (null if root), draft goes back to the editor with its images.
-			newLeafId = draft.parentId;
-			editorText = draft.text;
-			editorRichText = draft.richText;
-			if (draft.images.length > 0) editorImages = draft.images;
-		} else if (
-			targetEntry.type === "message" &&
-			targetEntry.message.role === "toolResult" &&
-			targetIsAskResult &&
-			options.reanswerAskResult
-		) {
-			// `ask` toolResult, second pass: the caller re-opened the picker and
-			// is handing back a fresh answer. Branch a *new* sibling toolResult
-			// off the same `ask` toolCall instead of reusing `targetId` — the
-			// original answer's branch stays reachable (issue #5642).
-			const reanswer = options.reanswerAskResult;
-			const toolResultMessage: ToolResultMessage = {
-				role: "toolResult",
-				toolCallId: targetEntry.message.toolCallId,
-				toolName: "ask",
-				content: reanswer.content,
-				details: reanswer.details,
-				isError: reanswer.isError === true,
-				timestamp: Date.now(),
-			};
-			// The new sibling answer itself becomes the leaf below (`branch(newLeafId)`),
-			// so it must not record the pre-navigation leaf as its own.
-			newLeafId = this.sessionManager.appendMessageToBranch(toolResultMessage, targetEntry.parentId, {
-				preserveActiveLeaf: false,
-			});
-			isAskReanswerCompletion = true;
-		} else if (cutMessage) {
-			newLeafId = this.#appendCutCopy(targetId, cutMessage, options.keepPart!);
-		} else {
-			// Anything else (assistant/tool messages, notices, an agent/autoload skill-prompt
-			// injection): keep the selected node on the active branch. Injected skill prompts
-			// must not be re-editable — their content is a large expanded body, not a user
-			// turn (issue #5374).
-			newLeafId = landingId;
-		}
-
-		// Switch leaf (with or without summary)
-		// Summary is attached at the navigation target position (newLeafId), not the old branch
+		// The shell writers' hand-over starts before the first leaf move (an `ask` re-answer, a cut copy, the switch
+		// below), so a result still running for the branch the leaf leaves lands on that branch.
 		const bashTransition = this.#bash.beginSessionTransition();
 		let summaryEntry: BranchSummaryEntry | undefined;
 		try {
+			if (draft) {
+				// User request (plain prompt, or a user-invoked skill/collab prompt): leaf = parent
+				// before its first prelude (null if root), draft goes back to the editor with its images.
+				newLeafId = draft.parentId;
+				editorText = draft.text;
+				editorRichText = draft.richText;
+				if (draft.images.length > 0) editorImages = draft.images;
+			} else if (
+				targetEntry.type === "message" &&
+				targetEntry.message.role === "toolResult" &&
+				targetIsAskResult &&
+				options.reanswerAskResult
+			) {
+				// `ask` toolResult, second pass: the caller re-opened the picker and
+				// is handing back a fresh answer. Branch a *new* sibling toolResult
+				// off the same `ask` toolCall instead of reusing `targetId` — the
+				// original answer's branch stays reachable (issue #5642).
+				const reanswer = options.reanswerAskResult;
+				const toolResultMessage: ToolResultMessage = {
+					role: "toolResult",
+					toolCallId: targetEntry.message.toolCallId,
+					toolName: "ask",
+					content: reanswer.content,
+					details: reanswer.details,
+					isError: reanswer.isError === true,
+					timestamp: Date.now(),
+				};
+				// The new sibling answer itself becomes the leaf below (`branch(newLeafId)`),
+				// so it must not record the pre-navigation leaf as its own.
+				newLeafId = this.sessionManager.appendMessageToBranch(toolResultMessage, targetEntry.parentId, {
+					preserveActiveLeaf: false,
+				});
+				isAskReanswerCompletion = true;
+			} else if (cutMessage) {
+				newLeafId = this.#appendCutCopy(targetId, cutMessage, options.keepPart!);
+			} else {
+				// Anything else (assistant/tool messages, notices, an agent/autoload skill-prompt
+				// injection): keep the selected node on the active branch. Injected skill prompts
+				// must not be re-editable — their content is a large expanded body, not a user
+				// turn (issue #5374).
+				newLeafId = landingId;
+			}
+
+			// Switch leaf (with or without summary)
+			// Summary is attached at the navigation target position (newLeafId), not the old branch
 			if (summaryText) {
 				// Create summary at target position (can be null for root)
 				const summaryId = this.sessionManager.branchWithSummary(
@@ -25800,6 +25819,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// of it this branch keeps.
 			this.#inputUnsent = false;
 		} finally {
+			// A step that failed once the leaf moved (a summary's record, say) still hands the shell writers over to the
+			// branch the leaf is on, so a result still running for the branch it left lands there, not on this one.
+			if (!branchTransitioned && this.sessionManager.getLeafId() !== leafAtCommit) {
+				this.#bash.markSessionTransition(bashTransition);
+				branchTransitioned = true;
+			}
 			this.#bash.finishSessionTransition(bashTransition, branchTransitioned);
 		}
 		// The live preset and model choice stay across the move: record them where the branch now continues, so a resume
@@ -25830,6 +25855,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#syncBranchRegistries();
 		this.#syncPlanReferenceToBranch();
 		this.#closeCodexProviderSessionsForHistoryRewrite();
+		branchAdopted = true;
 
 		this.#branchSummaryAbortController = undefined;
 
@@ -25876,6 +25902,66 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionContext: stateContext,
 			askReanswerCommitted: isAskReanswerCompletion,
 		};
+	}
+
+	/**
+	 * After a step of {@link navigateTree} failed once the leaf had moved: make the session run on the branch the leaf
+	 * is on, as the navigation's own steps do, each on its own so one that fails leaves the others done. The left
+	 * branch's terminal failure and unsent input are dropped first. The live preset and `modelChoice`, the newest model
+	 * change of the branch left behind, are then recorded on the branch, before its context is built, as a move that
+	 * completes records them: a resume restores them. When recording the eval-state snapshot the rebuild appends
+	 * fails, the branch's own messages replace the left branch's, and the next rebuild appends the snapshot again. When
+	 * the branch's context cannot be built (the step the navigation itself can fail at), the conversation and the state
+	 * built from it are not replaced and the failure is logged; the navigation rejects with its own.
+	 */
+	#adoptBranchAfterFailedStep(modelChoice: ModelChangeEntry | undefined): void {
+		this.#prunedTerminalFailure = undefined;
+		this.#inputUnsent = false;
+		const attempt = (step: string, run: () => void): void => {
+			try {
+				run();
+			} catch (error) {
+				logger.warn("Adopting the branch /tree moved to failed at one step", { step, error: String(error) });
+			}
+		};
+		attempt("preset record", () => this.#recordModelPreset());
+		attempt("model choice record", () => this.#recordModelChoice(modelChoice));
+		let context: SessionContext;
+		try {
+			context = this.sessionManager.buildSessionContext({
+				maxFrameDataBytes: frameDataBytesBudget(this.model),
+				model: this.model,
+				retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.settings),
+			});
+		} catch (error) {
+			logger.error("Building the context of the branch /tree moved to failed; the conversation was not replaced", {
+				error: String(error),
+			});
+			return;
+		}
+		const steps: [string, () => void][] = [
+			[
+				"conversation",
+				() => {
+					this.#tools.resetAnnouncedMounts();
+					if (this.#resetWindowDepth > 0) this.#sessionGeneration = ++this.#sessionGenerationSequence;
+					try {
+						this.replaceMessagesFromSessionContext(this.#withEvalStateContext(context).messages);
+					} catch (error) {
+						logger.warn("Recording the eval state of the branch /tree moved to failed", { error: String(error) });
+						this.agent.replaceMessages(context.messages);
+					}
+				},
+			],
+			["heads", () => this.#restartHeads()],
+			["checkpoint rewind state", () => this.#rehydrateCheckpointRewindState()],
+			["advisors", () => this.#advisors.resetSessionState({ preserveCost: true })],
+			["todo", () => this.#todo.syncFromBranch()],
+			["registries", () => this.#syncBranchRegistries()],
+			["plan reference", () => this.#syncPlanReferenceToBranch()],
+			["provider sessions", () => this.#closeCodexProviderSessionsForHistoryRewrite()],
+		];
+		for (const [step, run] of steps) attempt(step, run);
 	}
 
 	/**
