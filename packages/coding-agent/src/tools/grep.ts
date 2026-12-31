@@ -1154,14 +1154,19 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					matchesByFile.get(relativePath)!.push(match);
 				}
 				const displayLines: string[] = [];
-				const hashContexts = new Map<string, { tag: string; path: string; cutLines?: Set<number> }>();
+				// The rows come from the search, the tags from a later read of each file: a row counts as seen only when it
+				// is the tagged text's line (`checkText`), so a write in between leaves the changed lines unseen.
+				const hashContexts = new Map<
+					string,
+					{ tag: string; path: string; cutLines?: Set<number>; checkText: true }
+				>();
 				if (baseDisplayMode.hashLines) {
 					// Notebook JSON lines never anchor an edit; projected notebooks got their tag above.
 					const candidates = fileList.filter(
 						relativePath => !displaySet.has(relativePath) && !relativePath.toLowerCase().endsWith(".ipynb"),
 					);
 					for (const [notebookPath, { tag, path: snapshotPath }] of projectedNotebooks) {
-						if (tag) hashContexts.set(formatPath(notebookPath), { tag, path: snapshotPath });
+						if (tag) hashContexts.set(formatPath(notebookPath), { tag, path: snapshotPath, checkText: true });
 					}
 					// Immutable schemes get no host file; mutable URLs (`local://`) bind to their backing file.
 					const snapshotPaths = await Promise.all(
@@ -1182,7 +1187,13 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					);
 					for (let index = 0; index < editable.length; index++) {
 						const tag = tags[index];
-						if (tag) hashContexts.set(editable[index].relativePath, { tag, path: editable[index].snapshotPath });
+						if (tag) {
+							hashContexts.set(editable[index].relativePath, {
+								tag,
+								path: editable[index].snapshotPath,
+								checkText: true,
+							});
+						}
 					}
 				}
 				const renderMatchesForFile = (relativePath: string): FileMatchSection => {
