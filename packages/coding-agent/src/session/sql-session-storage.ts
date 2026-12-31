@@ -4711,7 +4711,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (deadline - performance.now() <= 0) return refuse();
 			let holder: LeaseProbeRow | undefined;
 			try {
-				const rows = await this.#probeLeaseWithin(claim.sessionId, deadline);
+				const rows = await this.#probeLease(claim.sessionId);
 				if (!rows) return refuse();
 				holder = rows[0];
 			} catch (err) {
