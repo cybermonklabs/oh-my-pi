@@ -651,6 +651,30 @@ describe("agentLoop with AgentMessage", () => {
 		expect(textOf(result)).toContain("Expected ',' or '}' in object");
 		expect(textOf(result)).toContain('{"value":"ok" nope}');
 	});
+
+	it.each([
+		["a lenient tool every field the model wrote", true, { summary: "ok", findings: [{ title: "t", owner: "o" }] }],
+		["a strict tool the fields its schema names", false, { summary: "ok", findings: [{ title: "t" }] }],
+	])("hands %s, at every depth", async (_name, lenientArgValidation, data) => {
+		const received: unknown[] = [];
+		const report = tool({
+			name: "report",
+			lenientArgValidation,
+			parameters: type({
+				"+": "reject",
+				data: { "+": "reject", summary: "string", findings: type({ "+": "reject", title: "string" }).array() },
+			}),
+			async execute(_id, args) {
+				received.push(args);
+				return { content: [{ type: "text", text: "ok" }] };
+			},
+		});
+		const written = { data: { summary: "ok", findings: [{ title: "t", owner: "o" }] } };
+		await runLoop({ tools: [report], responses: [{ content: [call("report", written, "tool-1")] }, DONE] });
+
+		expect(received).toEqual([{ data }]);
+	});
+
 	describe("stream error recovery", () => {
 		const echoCall = call("echo", { value: "hello" }, "tool-1");
 
