@@ -19,6 +19,8 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { CompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { assistantMsg, userMsg } from "../utilities";
@@ -77,6 +79,7 @@ describe("remote compaction and the models a session may move to", () => {
 
 	interface Rig {
 		live: AgentSession;
+		settings: Settings;
 		/** One entry per summary request: whether it asked for the provider-native method, and on which provider. */
 		summaries: Array<{ remote: boolean; provider: string }>;
 		/** The messages of each turn request the live agent sent, as the provider gets them. */
@@ -143,6 +146,7 @@ describe("remote compaction and the models a session may move to", () => {
 		);
 		return {
 			live,
+			settings,
 			summaries,
 			turns,
 			compactions: () =>
@@ -303,6 +307,64 @@ describe("remote compaction and the models a session may move to", () => {
 			expect(count(first!.text, MARK)).toBeLessThan(SEEDED / 2);
 			expect(h.summaries).toEqual([]);
 			expect(h.compactions().map(entry => entry.method)).toEqual(["remote"]);
+		});
+	});
+
+	describe("(3) the models compaction checks are kept between reads of its settings", () => {
+		/** Route candidate builds per prompt in this rig before compaction read the route candidates. */
+		const BASE_BUILDS_PER_PROMPT = 3;
+		/** OpenAI, with a chain to another OpenAI model and to Claude: remote is left out. */
+		const MIXED = { "openai/gpt-5.4": ["openai/gpt-5.2", "anthropic/claude-opus-5-5"] };
+
+		it("(3) a prompt builds the route candidates no more often than before compaction read them", async () => {
+			const builds = vi.spyOn(TurnRecovery.prototype, "routeCandidates");
+			const h = rig({
+				start: openai,
+				order: ["remote", "soft"],
+				chains: MIXED,
+				autoCompact: true,
+				seed: twoExchanges(openai),
+				available: [openai, openaiOther, claude],
+			});
+			await h.live.prompt("first question");
+			// The first read of the session builds the list once.
+			expect(builds.mock.calls.length).toBeLessThanOrEqual(BASE_BUILDS_PER_PROMPT + 1);
+			builds.mockClear();
+			await h.live.prompt("second question");
+			expect(builds.mock.calls.length).toBeLessThanOrEqual(BASE_BUILDS_PER_PROMPT);
+		});
+
+		it("(3) a change of retry.fallbackChains in the session changes the next read", async () => {
+			const h = rig({
+				start: openai,
+				order: ["remote", "soft"],
+				chains: { "openai/gpt-5.4": ["openai/gpt-5.2"] },
+				autoCompact: true,
+				seed: twoExchanges(openai),
+				available: [openai, openaiOther, claude],
+			});
+			// A read keeps the list: OpenAI models only.
+			expect(h.live.compactionBoundaries).not.toBeNull();
+			cfgRetryFallbackChains.override(h.settings, MIXED);
+			await h.live.compact();
+			expect(h.summaries).toEqual([{ remote: false, provider: "openai" }]);
+		});
+
+		it("(3) a change of the live model changes the next read", async () => {
+			const h = rig({
+				start: openai,
+				order: ["remote", "soft"],
+				chains: MIXED,
+				autoCompact: true,
+				seed: twoExchanges(openai),
+				available: [openai, openaiOther, claude],
+			});
+			// A read keeps the list of gpt-5.4, whose chain goes to Claude.
+			expect(h.live.compactionBoundaries).not.toBeNull();
+			// gpt-5.2 has no chain: every model it may go to reads its remote compaction.
+			h.live.agent.setModel(openaiOther);
+			await h.live.compact();
+			expect(h.summaries).toEqual([{ remote: true, provider: "openai" }]);
 		});
 	});
 });
