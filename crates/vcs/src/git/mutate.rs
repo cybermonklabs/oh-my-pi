@@ -4300,6 +4300,45 @@ mod tests {
 		git(temp.path(), &["worktree", "repair", linked.to_str().unwrap()]);
 	}
 
+	/// The registration name is read again when the registration is made, so
+	/// a name another add took after `worktree_add`'s check moves this one on to
+	/// `<name>1`. For `COM` that is the device COM1, which the plain spelling
+	/// of a verbatim common directory cannot name. The registration must be
+	/// refused before it is made, with no `.git` pointer written for git to
+	/// follow, not written in the verbatim spelling git cannot open. The
+	/// control: the free name `COM` is registered and git opens the tree.
+	#[cfg(windows)]
+	#[test]
+	fn a_registration_whose_next_free_name_git_cannot_open_is_refused() {
+		let (temp, _repo) = fixture();
+		let common = fs::canonicalize(temp.path().join(".git")).unwrap();
+		assert!(
+			common.to_string_lossy().starts_with(r"\\?\"),
+			"the common directory must be spelled verbatim: {}",
+			common.display()
+		);
+		let head = git(temp.path(), &["rev-parse", "HEAD"]);
+		let trees = tempfile::tempdir().unwrap();
+		let first = trees.path().join("one").join("COM");
+		let admin = register_worktree(&first, &common, &head).expect("control: the free name COM");
+		assert!(admin.ends_with("COM"), "control: registered as {}", admin.display());
+
+		let second = trees.path().join("two").join("COM");
+		let registered = register_worktree(&second, &common, &head);
+		let device = common.join("worktrees").join("COM1");
+		assert!(
+			registered.is_err() && !second.join(".git").exists() && !device.exists(),
+			"a registration named for the device COM1: {registered:?}; pointer: {:?}; registered: {}",
+			fs::read_to_string(second.join(".git")).ok(),
+			device.exists()
+		);
+		assert_eq!(
+			git(&first, &["rev-parse", "HEAD"]),
+			head,
+			"control: git opens the tree registered as COM"
+		);
+	}
+
 	/// `worktree_prune` drops only an entry whose checkout is known to be
 	/// gone and that nobody locked. As `git worktree prune`, it keeps a
 	/// locked entry (a worktree on a disk that is not mounted here) and
