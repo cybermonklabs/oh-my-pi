@@ -951,7 +951,7 @@ pub fn zsh_candidates(
 			.position(|cs| cs.iter().any(|c| c.file == entry))
 			.unwrap_or(0);
 		out.extend(
-			per_dir[..at]
+			per_dir[..at.min(0)]
 				.iter()
 				.flatten()
 				.filter(|c| c.relative)
