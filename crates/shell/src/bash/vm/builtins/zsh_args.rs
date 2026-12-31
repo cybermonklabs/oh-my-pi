@@ -377,7 +377,7 @@ pub fn pattern_arg(ctx: &mut Ctx<'_, '_>, text: &[u8]) -> Result<Option<ZPat>, N
 /// `enable`, `functions`, `hash`, `typeset`, `unhash`, `unset`, `whence`
 /// and their kin), whose message is `bad pattern : TEXT`.
 pub fn builtin_pattern_arg(ctx: &mut Ctx<'_, '_>, text: &[u8]) -> Result<Option<ZPat>, Need> {
-	pattern_arg_with(ctx, text, "bad pattern : ")
+	pattern_arg_with(ctx, text, "bad pattern: ")
 }
 
 /// [`pattern_arg`] with the message `what` before the text.
