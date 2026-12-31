@@ -20165,6 +20165,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#sessionGeneration = ++this.#sessionGenerationSequence;
 				this.#idleRecordsHeld = true;
 				this.agent.reset();
+				this.#maintenance.clearConversationCaches();
 				this.#planReferenceSent = false;
 				this.#prunedTerminalFailure = undefined;
 				this.#settleDiscardedIrcRecords(this.#irc.clearPending());
