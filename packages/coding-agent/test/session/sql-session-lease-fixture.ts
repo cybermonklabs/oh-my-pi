@@ -350,6 +350,22 @@ export async function openLeaseDb(
 	};
 }
 
+/** Whether a statement of another connection on `table`'s blob rows waits for a row lock now, by the server. */
+export async function blobLockWaiting(db: LeaseDb): Promise<boolean> {
+	const like = `%${db.table}_blobs%`;
+	const rows =
+		db.adapter === "postgres"
+			? await db.sql(
+					"SELECT pid FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE @1 AND pid <> pg_backend_pid()",
+					[like],
+				)
+			: await db.sql(
+					"SELECT trx_mysql_thread_id FROM information_schema.innodb_trx WHERE trx_state = 'LOCK WAIT' AND trx_query LIKE @1",
+					[like],
+				);
+	return rows.length > 0;
+}
+
 /** A current-version transcript of session `id`: its header and one user turn. */
 export function transcript(id: string, text: string, cwd = "/project"): string {
 	const timestamp = "2026-11-17T00:00:00.000Z";

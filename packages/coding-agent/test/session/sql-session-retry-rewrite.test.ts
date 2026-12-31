@@ -60,8 +60,11 @@ const SECOND_ANSWER = "MARKER-SECOND-TURN-ANSWER";
 /** The output tokens the reply after the tool reports, by which the test knows that reply's usage report. */
 const NEXT_REPLY_OUTPUT_TOKENS = 7;
 
-/** A statement of a full write that an append never runs: the full write replaces the session's parts. */
-const FULL_WRITE_STATEMENT = /^DELETE FROM \S+_parts WHERE path = /;
+/**
+ * A statement of a full write that an append never runs: the full write replaces the session's parts (on MySQL and
+ * MariaDB with the parts' primary key forced, by comments between DELETE and WHERE).
+ */
+const FULL_WRITE_STATEMENT = /^DELETE (?:.* )?FROM \S+_parts (?:.* )?WHERE path = /;
 
 interface Hold {
 	readonly client: SqlSessionStorageClient;
