@@ -1448,7 +1448,8 @@ impl Attrs {
 	pub const ZSH_FLOAT_E: Self = Self(1 << 13);
 	/// zsh `-F`: float, fixed output.
 	pub const ZSH_FLOAT_F: Self = Self(1 << 14);
-	/// zsh `-h`: hide a special's specialness in a local.
+	/// zsh `-h` (`PM_HIDE`): a local made over a special so marked is an
+	/// ordinary parameter ([`Self::ZSH_ORDINARY`]).
 	pub const ZSH_HIDE: Self = Self(1 << 20);
 	/// zsh `-H`: hide the value in listings.
 	pub const ZSH_HIDEVAL: Self = Self(1 << 21);
@@ -1464,6 +1465,13 @@ impl Attrs {
 	pub const ZSH_LOCAL_SPECIAL: Self = Self(1 << 50);
 	/// Every zsh-only attribute (bash writes do not apply them).
 	pub const ZSH_ONLY: Self = Self(0x3f_e000);
+	/// zsh on a variable a scope binds: a local of a special's name that is
+	/// an ordinary parameter, not the special (zsh `typeset_single` without
+	/// `newspecial`: `local -h PATH`, or `local PATH` where the visible
+	/// `PATH` carries [`Self::ZSH_HIDE`]). The special's own uses (a command
+	/// search) read past it. Shares its bit with the function-only
+	/// [`Self::ZSH_ZSHSTORED`].
+	pub const ZSH_ORDINARY: Self = Self(1 << 49);
 	/// zsh/param/private on a variable: a private parameter (`private`,
 	/// `local -P`), visible only in the function scope binding it, not in
 	/// the functions that function calls. Shares its bit with the
@@ -1877,6 +1885,16 @@ pub enum MiscKey {
 	/// bash: `SIGCHLD` trap runs owed but held until the next caught signal
 	/// (decimal, `VprocRare::chld_held`); absent when zero.
 	ChldHeld,
+	/// zsh: the array sides of special ties (`path`, `fpath`, …) whose
+	/// global parameter an `unset` left unset (zsh's `PM_UNSET` on it)
+	/// while the scalar side lives on (`Record::Words` of array names):
+	/// `unset path` under a function's `local PATH` unsets the global
+	/// `path` with the local `PATH`, and when the scope ends `PATH` comes
+	/// back set and `path` stays unset (zsh 5.9). An assignment to the
+	/// array at its global binding, or to the scalar while it is unset,
+	/// takes the name out (zsh `createparam`); absent: none
+	/// (`crate::bash::vm::zsh::specials`).
+	ZshUnsetTieArrays,
 }
 
 crate::bash::packed_names::packed_names!(MiscKey);
@@ -1969,6 +1987,7 @@ impl MiscKey {
 			| Self::ZshMathFuncs
 			| Self::ZshPathChecked
 			| Self::Profile
+			| Self::ZshUnsetTieArrays
 			| Self::HeldIgnored => true,
 		}
 	}
