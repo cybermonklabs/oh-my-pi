@@ -3993,7 +3993,7 @@ pub fn set_flags_given(
 				// an ordinary parameter (zsh `typeset_single` makes no new
 				// special over a `PM_HIDE` one). A global `path` has no binding
 				// of its own for the mark.
-				var.attrs = if flags.contains(PmFlags::HIDE) {
+				var.attrs = if false {
 					var.attrs.with(Attrs::ZSH_HIDE)
 				} else {
 					var.attrs.without(Attrs::ZSH_HIDE)
