@@ -130,8 +130,8 @@ export function installFullDisk(watches: (fpath: string) => boolean, full = true
 	return disk;
 }
 
-/** How the SQL seam fails: two refusals, and one write error that is not a refusal (42501). */
-export type SqlRefusal = "read-only" | "connection" | "permission";
+/** How the SQL seam fails: three refusals, and one write error that is not a refusal (42501). */
+export type SqlRefusal = "disk-full" | "read-only" | "connection" | "permission";
 
 // PostgreSQL's append is one statement that starts with its size step; a tagged append reads the row's xmin there too.
 const SESSION_WRITE =
@@ -139,10 +139,11 @@ const SESSION_WRITE =
 
 /**
  * SQLite behind the client interface the SQL store drives, failing as a PostgreSQL store behind a
- * pooler does while `refusal` is set: "read-only" refuses every write with 25006 (a pooled backend left
- * in a read-only transaction), "connection" refuses every statement (the pooler is down), and
- * "permission" fails every write with 42501 (a role without the grant), which is not a refusal but is an error
- * of the SQL store (isSqlStoreError).
+ * pooler does while `refusal` is set: "disk-full" refuses every write with 53100 (the server's disk is
+ * full) and "connection" refuses every statement (the pooler is down), two outages; "read-only" refuses
+ * every write with 25006 (a pooled backend left in a read-only transaction), a permission refusal; and
+ * "permission" fails every write with 42501 (a role without the grant), which is not a refusal but is an
+ * error of the SQL store (isSqlStoreError).
  */
 export class RefusingSqlClient implements SqlSessionStorageClient {
 	readonly options: SqlSessionStorageClient["options"];
@@ -174,6 +175,12 @@ export class RefusingSqlClient implements SqlSessionStorageClient {
 			return Object.assign(new Error("Failed to connect"), {
 				name: "PostgresError",
 				code: "ERR_POSTGRES_CONNECTION_REFUSED",
+			});
+		if (this.refusal === "disk-full")
+			return Object.assign(new Error('could not extend file "base/16384/16385": No space left on device'), {
+				name: "PostgresError",
+				code: "ERR_POSTGRES_SERVER_ERROR",
+				errno: "53100",
 			});
 		if (this.refusal === "permission")
 			return Object.assign(new Error("permission denied for table omp_session_files"), {
