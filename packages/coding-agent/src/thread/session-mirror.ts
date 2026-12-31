@@ -43,6 +43,7 @@ import type {
 	AgentSessionHandle,
 	AgentViewToolSchema,
 	InheritedContext,
+	ParkHold,
 	TemporaryModelOptions,
 	ToolExecutionUpdateEvent,
 } from "../session/agent-session-handle";
@@ -437,8 +438,12 @@ export type SessionHostProtocol = {
 	dispose: RpcMethod<[options?: AgentSessionDisposeOptions], void>;
 	deliverIrcMessage: RpcMethod<[msg: IrcMessage], "injected" | "woken">;
 	waitForIrcReplies: RpcMethod<[], void>;
-	/** The session's `ircWakesPending` read now; its state is published first, so main's copy agrees on arrival. */
-	ircWakesPendingNow: RpcMethod<[], boolean>;
+	/**
+	 * The session's park answer ({@link AgentSessionHandle.holdForPark}), read now; its state is published first, so
+	 * main's copy agrees on arrival. A held answer holds the session's self-started turns until `releaseParkHold`.
+	 */
+	holdForPark: RpcMethod<[], ParkHold>;
+	releaseParkHold: RpcMethod<[], void>;
 	applyAgentModelChange: RpcMethod<[change: AgentModelChange], AgentModelSelectionState>;
 	setWorkPoolYieldItems: RpcMethod<[items: readonly WorkPoolYieldItem[]], void>;
 	reloadContext: RpcMethod<[keepCache?: boolean], HeadReload>;
@@ -534,7 +539,8 @@ export type SessionBridgeProtocol = {
 	subscribe: RpcMethod<[session: AgentSessionHandle, listener: AgentSessionEventListener], () => void>;
 	subscribeRunState: RpcMethod<[session: AgentSessionHandle, listener: (state: SessionRunState) => void], () => void>;
 	subscribeWakeState: RpcMethod<[session: AgentSessionHandle, listener: () => void], () => void>;
-	ircWakesPendingNow: RpcMethod<[session: AgentSessionHandle], boolean>;
+	holdForPark: RpcMethod<[session: AgentSessionHandle], ParkHold>;
+	releaseParkHold: RpcMethod<[session: AgentSessionHandle], void>;
 	prompt: RpcMethod<[session: AgentSessionHandle, text: string, options?: PromptOptions], boolean>;
 	steer: RpcMethod<[session: AgentSessionHandle, text: string, images?: ImageContent[], options?: SteerOptions], void>;
 	abort: RpcMethod<[session: AgentSessionHandle, options?: SessionAbortOptions], void>;
