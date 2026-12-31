@@ -1058,9 +1058,11 @@ export function compactColdStore(entries: readonly SessionEntry[], store: ColdEn
  * bytes count toward the next paced collection
  * (`COLLECT_AFTER_RECORD_BYTES` in cold-entry-store.ts), as a read's do. Returns false,
  * changing nothing, when every value stays, `entry` is cold already, the
- * store is closed, or the record cannot be
- * made, which only a value JSON cannot write causes ({@link entryRecordText};
- * reported once per store): the entry then stays whole.
+ * store is closed, also when it closes while it takes the record or while
+ * the marks read it back (a sink of a failed write's warning that ends the
+ * session), or the record cannot be made, which only a value JSON cannot
+ * write causes ({@link entryRecordText}; reported once per store): the entry
+ * then stays whole.
  */
 export function convertToColdEntry(
 	entry: SessionEntry,
@@ -1103,7 +1105,14 @@ export function convertToColdEntry(
 	}
 	const data = Buffer.from(text, "utf8");
 	const former = slots[COLD_FORMER];
-	const record = former && store.holds(former, data) ? former : store.append(data);
+	let record: ColdRecord;
+	try {
+		record = former && store.holds(former, data) ? former : store.append(data);
+	} catch (error) {
+		// The store closed while it wrote a batch (cold-entry-store.ts `append`): it can read no record back.
+		if (!store.writable) return false;
+		throw error;
+	}
 	delete slots[COLD_FORMER];
 	// Decided from what the cold entry's accessors read back, and only from plain data in memory (marksMayBeRecorded):
 	// from the values held now while the record gives back each the store takes unchanged, else from the cold entry once
@@ -1112,9 +1121,15 @@ export function convertToColdEntry(
 	const admitted = marksMayBeRecorded(entry, entryKeys, heldMessage);
 	const asWritten = admitted && recordHoldsAsWritten(entry, entryKeys, shell, messageKeys);
 	if (asWritten) recordColdMarks(entry);
+	// The marks below read the record back through the accessors; the fields those replace are kept to undo the
+	// conversion when that read lets the store close.
+	const marksReadRecord = admitted && !asWritten;
+	const movesMessage = shell !== undefined && messageKeys.length > 0;
+	const entryBefore = marksReadRecord ? fieldsHeld(entry, movesMessage ? [...entryKeys, "message"] : entryKeys) : [];
+	const messageBefore = marksReadRecord && shell && movesMessage ? fieldsHeld(shell, messageKeys) : [];
 	setRecordSlots(entry, record);
 	for (const key of entryKeys) Object.defineProperty(entry, key, entryFieldAccessor(key));
-	if (shell && messageKeys.length > 0) {
+	if (shell && movesMessage) {
 		setHiddenSlot(shell, COLD_OWNER, entry);
 		admitColdMessageProxy(shell);
 		// The record the entry keeps for a message a direct write took out is that message's (messageRecordOf). This
@@ -1128,16 +1143,55 @@ export function convertToColdEntry(
 		// keep the bodies it held in memory; none is kept while it is cold.
 		forgetConvertMemo(shell);
 	}
-	if (admitted && !asWritten) {
+	if (marksReadRecord) {
 		// The marks read the record back through the accessors, and no field read follows: kept for one, the record
 		// would hold the entry's bodies in memory until other reads push it out.
 		const kept = store.keepsMaterialized(record);
-		recordMarksOfColdEntry(entry);
+		try {
+			recordMarksOfColdEntry(entry);
+		} catch (error) {
+			if (store.writable) throw error;
+		}
+		// A record still gathered is written by that read, and a sink of a failed write's warning can close the store
+		// there (cold-entry-store.ts `#flushOrFail`): a closed store reads no record back, so the entry takes back
+		// what it held, as if it had never gone cold.
+		if (!store.writable) {
+			dropColdMarks(entry);
+			delete slots[COLD_STORE];
+			delete slots[COLD_OFFSET];
+			delete slots[COLD_LENGTH];
+			restoreFieldsHeld(entry, entryBefore);
+			if (shell && movesMessage) {
+				restoreFieldsHeld(shell, messageBefore);
+				const shellSlots: ColdMessageSlots & ColdMessageRecordSlots = shell;
+				delete shellSlots[COLD_OWNER];
+				delete shellSlots[COLD_OWN_RECORD];
+				delete slots[COLD_SHELL_RECORD];
+				releaseColdMessageProxy(shell);
+			}
+			if (former) setHiddenSlot(entry, COLD_FORMER, former);
+			return false;
+		}
 		if (!kept) store.forgetMaterialized(record);
 	}
 	if (REFUSES_MARK_FIELD_WRITES) refuseMarkFieldWrites(entry);
 	if (options?.paced) paceCollection(data.length);
 	return true;
+}
+
+/** The own property descriptors of `holder` named `keys`, in that order, for {@link restoreFieldsHeld}. */
+function fieldsHeld(holder: object, keys: readonly string[]): (readonly [string, PropertyDescriptor])[] {
+	const held: (readonly [string, PropertyDescriptor])[] = [];
+	for (const key of keys) {
+		const field = Object.getOwnPropertyDescriptor(holder, key);
+		if (field) held.push([key, field]);
+	}
+	return held;
+}
+
+/** Put back the properties {@link fieldsHeld} took of `holder`; each keeps its place in the key order. */
+function restoreFieldsHeld(holder: object, held: readonly (readonly [string, PropertyDescriptor])[]): void {
+	for (const [key, field] of held) Object.defineProperty(holder, key, field);
 }
 
 /**
