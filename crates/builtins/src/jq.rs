@@ -729,14 +729,14 @@ def tonumber: tonumber_;
 		let lib_dirs = if paths.is_empty() { &default[..] } else { paths };
 		let origin = omp_vfs::parent_path(path).filter(|p| !p.as_os_str().is_empty());
 		let origin = origin.unwrap_or(Path::new("."));
-		let origin = fs.canonicalize(origin).unwrap_or_else(|_| origin.to_path_buf());
+		let origin = real_path(fs, origin).unwrap_or_else(|_| origin.to_path_buf());
 		let linker = Linker { fs: fs.clone(), lib_dirs: lib_dirs.to_vec(), origin };
 
 		let vars: Vec<_> = vars.iter().map(|v| format!("${v}")).collect();
 		let arena = Arena::default();
 		let read = |import: load::Import<PathBuf>| -> Result<File<String, PathBuf>, String> {
 			let path = find_import(&linker, &import, ".jq")?;
-			let code = fs.read_to_string(&path).map_err(|e| read::directory_open_error(fs, &path, e).to_string())?;
+			let code = read::text_file(fs, &path).map_err(|e| data_file_error(&path, &e))?;
 			Ok(File { code, path })
 		};
 		// The embedded registry replaces jaq-std's hard-coded builtin list.
@@ -754,7 +754,7 @@ def tonumber: tonumber_;
 		if let Err(errs) = import(&modules, |p| {
 			let path = find_import(&linker, &p, ".json")?;
 			let data = read::json_array(fs, &path);
-			vals.push(data.map_err(|e| format!("jq: error loading data file {}: {e}", path.display()))?);
+			vals.push(data.map_err(|e| data_file_error(&path, &e))?);
 			Ok(())
 		}) {
 			modules.discard();
@@ -789,6 +789,14 @@ def tonumber: tonumber_;
 		Val::from(p.to_string_lossy().into_owned())
 	}
 
+	/// jq's report of a module or data file that did not load: its linker
+	/// reads both through `jv_load_file`, so a code module reads "error
+	/// loading data file" too.
+	fn data_file_error(path: &Path, e: &std::io::Error) -> String {
+		let name = path.display().to_string();
+		format!("jq: error loading data file {name}: {}", super::load_error(&name, e))
+	}
+
 	/// jq's `load_module_meta`: the metadata, imports and definitions of the
 	/// module that the input names, searched in the library directories.
 	fn module_meta(linker: &Linker, name: &Val) -> Result<Val, CoreError<Val>> {
@@ -800,7 +808,7 @@ def tonumber: tonumber_;
 		let rel = validate_relpath(&name).map_err(CoreError::str)?;
 		let path = find_lib(linker, rel, linker.lib_dirs.iter().map(|p| Some(p.as_path())), None, ".jq")
 			.map_err(CoreError::str)?;
-		let Ok(code) = linker.fs.read_to_string(&path) else { return Ok(Val::Null) };
+		let Ok(code) = read::text_file(&linker.fs, &path) else { return Ok(Val::Null) };
 		let fname = path.to_string_lossy();
 		let Ok(meta) = load::module_meta(&code, &fname) else { return Ok(Val::Null) };
 
@@ -905,12 +913,24 @@ def tonumber: tonumber_;
 			let candidates = [format!("{rel}{ext}"), format!("{rel}/jq/main{ext}"), format!("{rel}/{base}{ext}")];
 			for candidate in candidates {
 				let path = PathBuf::from(format!("{}/{candidate}", dir.display()));
-				if let Ok(found) = linker.fs.canonicalize(&path) {
+				if let Ok(found) = real_path(&linker.fs, &path) {
 					return Ok(found);
 				}
 			}
 		}
 		Err(format!("module not found: {rel}"))
+	}
+
+	/// The path jq names a module or program directory by (`jq_realpath`):
+	/// `realpath` on Unix; `_fullpath` on Windows, which follows no link and
+	/// adds no `\\?\` prefix, where `canonicalize` does both. It is the
+	/// path messages print and the path the linker reads.
+	fn real_path(fs: &BlockingFs, path: &Path) -> io::Result<PathBuf> {
+		let found = fs.canonicalize(path)?;
+		if cfg!(windows) && fs.is_native_local(path) {
+			return Ok(std::path::absolute(path).unwrap_or(found));
+		}
+		Ok(found)
 	}
 
 	/// Expand a search directory as jq's `build_lib_search_chain`: `~/` is the
@@ -1149,6 +1169,13 @@ mod read {
 	/// A file's text (`--rawfile`), invalid UTF-8 replaced like jq's `jv_load_file`.
 	pub fn raw_file(fs: &BlockingFs, path: &Path) -> io::Result<Val> {
 		Ok(Val::utf8_str(utf8::lossy(load_file(fs, path)?)))
+	}
+
+	/// A code module's text, read as jq's linker reads it (`jv_load_file`):
+	/// invalid UTF-8 replaced, where reading it as a string failed.
+	pub fn text_file(fs: &BlockingFs, path: &Path) -> io::Result<String> {
+		let text = utf8::lossy(load_file(fs, path)?);
+		Ok(String::from_utf8(text).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 	}
 
 	pub type Vals<'a> = Box<dyn Iterator<Item = io::Result<Val>> + 'a>;
@@ -3016,21 +3043,50 @@ mod tests {
 		let (code, _, err) = jq(&["dir", "-f"]);
 		assert_eq!((code, err.as_str()), (2, "jq: Could not open dir: It's a directory\n"));
 
-		// a module that is a directory fails to load with "Is a directory", as
-		// on Unix; on Windows its open was refused ("Access is denied"). These
-		// messages keep the OS error's own text (Unix adds its errno), so only
-		// their start is checked
+		// a module or data file that is a directory fails to load as in jq
+		// 1.8.2, whose linker reads both through `jv_load_file`
 		std::fs::create_dir(dir.path().join("m.jq")).expect("mkdir");
 		std::fs::create_dir(dir.path().join("m.json")).expect("mkdir");
 		let lib = dir.path().to_str().expect("a UTF-8 temporary directory");
-		let (code, _, err) = jq(&["-n", "-L", lib, "import \"m\" as m; 1"]);
-		assert_eq!(code, 3, "stderr: {err:?}");
-		assert!(err.starts_with("jq: error: Is a directory"), "stderr: {err:?}");
-		let (code, _, err) = jq(&["-n", "-L", lib, "import \"m\" as $m; $m"]);
-		assert_eq!(code, 3, "stderr: {err:?}");
-		let line = err.lines().next().unwrap_or_default();
-		let data = line.starts_with("jq: error loading data file ") && line.contains(": Is a directory");
-		assert!(data, "stderr: {err:?}");
+		// the module's path as jq names it: `realpath` on Unix, `_fullpath` on
+		// Windows (no `\\?\` prefix, backslashes)
+		let found = |name: &str| {
+			if cfg!(windows) {
+				format!("{lib}\\{name}")
+			} else {
+				std::fs::canonicalize(format!("{lib}/{name}")).expect("canonical path").display().to_string()
+			}
+		};
+		let not_loaded = |path: &str, why: &str| {
+			format!("jq: error loading data file {path}: Could not open {path}: {why}\n\njq: 1 compile error\n")
+		};
+		for (program, name) in [("import \"m\" as m; 1", "m.jq"), ("include \"m\"; 1", "m.jq"), ("import \"m\" as $m; $m", "m.json")] {
+			let (code, out, err) = jq(&["-n", "-L", lib, program]);
+			let expected = not_loaded(&found(name), "It's a directory");
+			assert_eq!((code, out.as_str(), err.as_str()), (3, "", expected.as_str()), "{program}");
+		}
+		// one the caller may not read reads "Permission denied" (root reads it)
+		#[cfg(unix)]
+		if unsafe { libc::geteuid() } != 0 {
+			use std::os::unix::fs::PermissionsExt;
+			for name in ["p.jq", "p.json"] {
+				std::fs::write(dir.path().join(name), "1\n").expect("write module");
+				std::fs::set_permissions(dir.path().join(name), std::fs::Permissions::from_mode(0)).expect("chmod");
+			}
+			for (program, name) in [("include \"p\"; 1", "p.jq"), ("import \"p\" as $p; $p", "p.json")] {
+				let (code, out, err) = jq(&["-n", "-L", lib, program]);
+				let expected = not_loaded(&found(name), "Permission denied");
+				assert_eq!((code, out.as_str(), err.as_str()), (3, "", expected.as_str()), "{program}");
+			}
+		}
+
+		// the linker reads a module as `jv_load_file` does, invalid UTF-8
+		// replaced, and so does `modulemeta`
+		std::fs::write(dir.path().join("u.jq"), b"module {a: 1};\ndef f: \"\xff\";\n").expect("write module");
+		let (code, out, err) = jq(&["-nc", "-L", lib, "include \"u\"; f | explode"]);
+		assert_eq!((code, out.as_str(), err.as_str()), (0, "[65533]\n", ""));
+		let (code, out, err) = jq(&["-nc", "-L", lib, "\"u\" | modulemeta"]);
+		assert_eq!((code, out.as_str(), err.as_str()), (0, "{\"a\":1,\"deps\":[],\"defs\":[\"f/0\"]}\n", ""));
 	}
 
 	/// Removes the backup and restore privileges from the process token, so an
