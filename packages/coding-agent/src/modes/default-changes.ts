@@ -18,7 +18,7 @@ import type { Settings } from "../config/settings";
 import { cfgEditMode } from "../edit/settings";
 import { cfgEvalToolsEnabled } from "../eval/settings";
 import { cfgCompactionIdleEnabled, cfgCompactionMethodOrder } from "../session/context-settings";
-import { cfgCodexResetsExpirySalvage, cfgProvidersAnthropicCacheKeepalive } from "../session/settings";
+import { cfgProvidersAnthropicCacheKeepalive } from "../session/settings";
 import { cfgTaskCapEffortAtParent, cfgTaskMaxRecursionDepth } from "../task/settings";
 import { cfgAsyncPrintWake, cfgGrepContextAfter, cfgGrepContextBefore } from "../tools/settings";
 import { cfgComposerPredictions, cfgSteeringTarget } from "./settings";
@@ -107,7 +107,6 @@ export const DEFAULT_CHANGES: readonly DefaultChange[] = [
 	changed(cfgGrepContextBefore, 0, KEPT_BY_FORK),
 	changed(cfgGrepContextAfter, 0, KEPT_BY_FORK),
 	changed(cfgAsyncPrintWake, true, KEPT_BY_FORK),
-	changed(cfgCodexResetsExpirySalvage, true, KEPT_BY_FORK),
 	changed(cfgTaskCapEffortAtParent, true, KEPT_BY_FORK),
 	changed(cfgSteeringTarget, "aside", {
 		about: "What happens to a message you send while omp is working.",

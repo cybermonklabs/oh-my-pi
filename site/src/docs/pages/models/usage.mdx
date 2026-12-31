@@ -166,7 +166,7 @@ Prompt caching lowers both latency and token cost on long sessions. Two settings
 | `codexResets.autoRedeem5h` / `autoRedeemWeekly` | `unset` | Auto-redeem consent for saved Codex resets (`unset`, `yes`, `no`). |
 | `codexResets.minBlockedMinutes` | `60` | Minimum wait before auto-redeeming a Codex reset. |
 | `codexResets.keepCredits` | `0` | Minimum saved Codex resets to keep in reserve. |
-| `codexResets.expirySalvage` | `false` | Spend expiring Codex resets before they lapse (within `codexResets.salvageHorizonHours`, default `12`). |
+| `codexResets.expirySalvage` | `true` | Spend expiring Codex resets before they lapse (within `codexResets.salvageHorizonHours`, default `12`). |
 | `claudeResets.autoRedeem5h` / `autoRedeemWeekly` / `autoRedeemFable` | `unset` | Auto-redeem consent for saved Claude resets (`unset`, `yes`, `no`). |
 | `claudeResets.minBlockedMinutes` | `60` | Minimum wait before auto-redeeming a Claude reset. |
 | `claudeResets.keepCredits` | `0` | Minimum saved Claude resets to keep in reserve (salvage horizon `claudeResets.salvageHorizonHours`, default `12`). |

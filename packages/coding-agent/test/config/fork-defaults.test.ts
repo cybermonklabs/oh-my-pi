@@ -31,7 +31,7 @@ const KEPT_SETTINGS: ReadonlyArray<readonly [AnySetting, unknown]> = [
 	[cfgGrepContextBefore, 1],
 	[cfgGrepContextAfter, 3],
 	[cfgAsyncPrintWake, false],
-	[cfgCodexResetsExpirySalvage, false],
+	[cfgCodexResetsExpirySalvage, true],
 	[cfgProvidersWebKeyless, true],
 	[cfgTaskCapEffortAtParent, false],
 ];

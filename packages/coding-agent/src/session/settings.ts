@@ -1862,7 +1862,7 @@ export const cfgCodexResetsSalvageHorizonHours = register({
 export const cfgCodexResetsExpirySalvage = register({
 	id: "codexResets.expirySalvage",
 	type: "boolean",
-	default: false,
+	default: true,
 	ui: {
 		tab: "providers",
 		group: "Services",

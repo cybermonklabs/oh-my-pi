@@ -349,7 +349,6 @@
 - `grep` shows 1 line of context before each match by default (`grep.contextBefore`), so an agent reads less after a search.
 - `grep` shows 3 lines of context after each match by default (`grep.contextAfter`), so an agent reads less after a search.
 - Print mode (`omp -p`, `--mode json`) ends after its last prompt by default (`async.printWake` is off), so scripts that call it end when they expect; `--wait-async` waits for background work for one run.
-- omp spends no saved Codex reset only because it is about to expire (`codexResets.expirySalvage` is off): such a reset lapses, also in its last 5 minutes.
 - A subagent thinks at its own configured level by default, also above its parent's (`task.capEffortAtParent` is off), so an effort chosen for a subagent on purpose applies.
 
 ## [19.9.0] - 2026-12-29
