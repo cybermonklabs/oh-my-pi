@@ -105,9 +105,15 @@ impl Git {
 					self.stage = Some(if let Some(git) = git_path(&self.call) {
 						let argv = std::iter::once(git).chain(args).collect();
 						let redirect = if to_stderr { " >&2" } else { "" };
-						self
-							.child
-							.start(api, turn, &self.call, argv, Placement::Attached, redirect, false);
+						self.child.start(
+							api,
+							turn,
+							&self.call,
+							argv,
+							Placement::Attached,
+							redirect,
+							false,
+						);
 						Stage::Running
 					} else {
 						self.out.push(2, "git: command not found\n");

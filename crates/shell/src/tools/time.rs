@@ -313,9 +313,15 @@ impl Time {
 	) -> Option<CallOutcome> {
 		self.phase = match std::mem::replace(&mut self.phase, Phase::Exit(0)) {
 			Phase::Start(opts) => {
-				self
-					.child
-					.start(api, turn, &self.call, opts.command.clone(), Placement::Attached, "", false);
+				self.child.start(
+					api,
+					turn,
+					&self.call,
+					opts.command.clone(),
+					Placement::Attached,
+					"",
+					false,
+				);
 				Phase::Running { opts, start: turn.now }
 			},
 			Phase::Running { opts, start } => match self.child.status {

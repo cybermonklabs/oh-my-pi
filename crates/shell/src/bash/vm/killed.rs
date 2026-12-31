@@ -60,6 +60,18 @@
 //! jobs )` lists no finished job, where the `-c` shell itself keeps them, and
 //! so does a script file's shell, or a fork of it outside a substitution.
 //!
+//! Root scripts run as one script, as bash runs one: a job one of them
+//! started gets its notice at a report point of a later one. A host that
+//! captures each command's output on its own (the persistent tool session)
+//! marks where each command starts ([`super::Shell::start_command`]); a job
+//! of the root that an earlier command started
+//! ([`super::Kernel::earlier_cmd_jobs`]) then gets no notice at any of
+//! these points, also not from `wait`: a later command's output is no place
+//! for it, as an interactive bash would print it before a prompt. It is
+//! reported with no notice where it would have got one
+//! ([`earlier_command_job`]), and the cleanup deletes it, its status kept for
+//! `wait PID`.
+//!
 //! Each of these points, the end of a `wait`, each fork (`stop_pipeline`) and
 //! each loop iteration (`REAP`: also when `break` or `continue` ends the
 //! body; not at a `return`) deletes the finished jobs already reported
@@ -650,12 +662,26 @@ fn unreported(cx: &mut Cx<'_>, vp: &Vproc, number: u32) -> Option<Signal> {
 		.then_some(sig)
 }
 
+/// Whether job `number` of `vp` is the root's job that an earlier command
+/// of the host started ([`Kernel::earlier_cmd_jobs`]): its notice would
+/// land in a later, unrelated command's output, so it is reported with no
+/// notice (the module doc).
+fn earlier_command_job(k: &Kernel, vp: &Vproc, number: u32) -> bool {
+	vp.parent.is_none()
+		&& !k.earlier_cmd_jobs.is_empty()
+		&& vp
+			.jobs
+			.get(number)
+			.is_some_and(|job| k.earlier_cmd_jobs.contains(&job.vpid))
+}
+
 /// The long notice of job `number` of `vp`, which `sig` killed, at script
 /// line `line`: the job's pid and command, or the lines of its processes
 /// ([`super::proc::Job::procs`], [`process_lines`]), `  (wd: DIR)` after
 /// the last command when the shell's directory is not the one the job
 /// started in (bash `polite_directory_format`). The job is reported now
-/// (`J_NOTIFIED`).
+/// (`J_NOTIFIED`), with no notice (`None`) when an earlier command started
+/// it ([`earlier_command_job`]).
 fn job_line(
 	k: &mut Kernel,
 	cx: &mut Cx<'_>,
@@ -664,6 +690,12 @@ fn job_line(
 	sig: Signal,
 	line: u32,
 ) -> Option<Vec<u8>> {
+	if earlier_command_job(k, vp, number) {
+		if let Some(job) = vp.jobs.get_mut(number) {
+			job.notified = true;
+		}
+		return None;
+	}
 	let job = vp.jobs.get(number)?;
 	let wd = wd_note(k, cx, vp, &job.wd);
 	let platform = k.engine.config().platform;
@@ -756,7 +788,8 @@ pub(super) fn waited(
 /// [`notice_form`] decides for any foreground command: the long one as a
 /// background job's ([`job_line`]), the short one how it ended and its
 /// command (`print_pipeline`). The job is reported now, with a notice or
-/// without one.
+/// without one: always without for an earlier command's job
+/// ([`earlier_command_job`]).
 fn foreground_line(
 	k: &mut Kernel,
 	cx: &mut Cx<'_>,
@@ -790,7 +823,7 @@ fn foreground_line(
 	if let Some(job) = vp.jobs.get_mut(number) {
 		job.notified = true;
 	}
-	bytes
+	bytes.filter(|_| !earlier_command_job(k, vp, number))
 }
 
 /// `vp` reads line `line` of its input next (bash `shell_getc`, which
