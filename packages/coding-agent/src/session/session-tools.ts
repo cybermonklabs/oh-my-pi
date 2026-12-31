@@ -605,6 +605,11 @@ interface CommittedHead {
 	readonly foldedAtSeq: number;
 	/** Whether a request has sent this head; until then replacing it changes no sent bytes. */
 	readonly sent: boolean;
+	/**
+	 * On a model that reads its input append-only, the leading developer run the head's first full request sent
+	 * after the payload hook; every later full request sends it again ({@link SessionTools.keepSentSystemPrompt}).
+	 */
+	readonly sentSystemPrompt?: readonly string[];
 	readonly promptHash: string;
 	readonly toolsHash: string;
 }
@@ -640,6 +645,11 @@ export interface PersistedHeadData {
 	readonly version?: string;
 	readonly modelKey: string;
 	readonly systemPrompt: string[];
+	/**
+	 * The system prompt the head was built from, where {@link systemPrompt} is the leading run its first full
+	 * request sent on a model that reads its input append-only. Absent elsewhere and in older entries.
+	 */
+	readonly built?: string[];
 	readonly wire: WireTools | undefined;
 	/**
 	 * {@link parameterHash} of each declared tool's schema when it was declared, so a restored head
@@ -650,7 +660,7 @@ export interface PersistedHeadData {
 	readonly promptToolNames?: readonly string[];
 }
 
-/** A {@link PersistedHeadData} as read back, with its {@link headHashes} (computed on read, not stored). */
+/** A {@link PersistedHeadData} as read back, with the {@link headHashes} of its built prompt (computed on read). */
 export interface PersistedHead extends PersistedHeadData {
 	readonly promptHash: string;
 	readonly toolsHash: string;
@@ -661,6 +671,11 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 	if (!isRecord(data) || typeof data.modelKey !== "string" || !Array.isArray(data.systemPrompt)) return undefined;
 	const systemPrompt = data.systemPrompt.filter((block): block is string => typeof block === "string");
 	if (systemPrompt.length !== data.systemPrompt.length) return undefined;
+	let built: string[] | undefined;
+	if (data.built !== undefined) {
+		if (!Array.isArray(data.built) || !data.built.every(block => typeof block === "string")) return undefined;
+		built = data.built as string[];
+	}
 	let parameterHashes: Record<string, string> | undefined;
 	if (isRecord(data.parameterHashes)) {
 		parameterHashes = {};
@@ -680,10 +695,11 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 			version,
 			modelKey: data.modelKey,
 			systemPrompt,
+			...(built ? { built } : {}),
 			wire: undefined,
 			parameterHashes,
 			promptToolNames,
-			...headHashes(systemPrompt, undefined),
+			...headHashes(built ?? systemPrompt, undefined),
 		};
 	}
 	if (
@@ -702,11 +718,96 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 		version,
 		modelKey: data.modelKey,
 		systemPrompt,
+		...(built ? { built } : {}),
 		wire: restored,
 		parameterHashes,
 		promptToolNames,
-		...headHashes(systemPrompt, restored),
+		...headHashes(built ?? systemPrompt, restored),
 	};
+}
+
+/** The text of a developer input item, in the short form a request builds or the explicit `message` form. */
+function developerItemText(item: unknown): string | undefined {
+	if (!isRecord(item) || item.role !== "developer" || (item.type !== undefined && item.type !== "message")) {
+		return undefined;
+	}
+	if (typeof item.content === "string") return item.content;
+	const [part, ...rest] = Array.isArray(item.content) ? item.content : [];
+	return rest.length === 0 && isRecord(part) && part.type === "input_text" && typeof part.text === "string"
+		? part.text
+		: undefined;
+}
+
+/**
+ * Where a full request's leading system prompt is, given the developer text of each input item: the run of
+ * developer items that holds a block of `systemPrompt` (found by its text in either form), with any edited items
+ * before it; with no such block, the developer items at the front; with none there either, nowhere.
+ */
+function systemPromptRun(
+	texts: readonly (string | undefined)[],
+	systemPrompt: readonly string[],
+): { start: number; end: number } | undefined {
+	const found = texts.findIndex(text => text !== undefined && systemPrompt.includes(text));
+	let start = found >= 0 ? found : texts[0] !== undefined ? 0 : -1;
+	if (start < 0) return undefined;
+	while (start > 0 && texts[start - 1] !== undefined) start--;
+	let end = start;
+	while (end < texts.length && texts[end] !== undefined) end++;
+	return { start, end };
+}
+
+/**
+ * The leading run a full request sent for the `built` system prompt, after the payload hook. Undefined when the
+ * hook removed a built block or put the built blocks out of their order; items it put before or between them,
+ * and blocks it edited, belong to the run.
+ */
+function sentSystemPromptRun(input: readonly unknown[], built: readonly string[]): string[] | undefined {
+	const texts = input.map(developerItemText);
+	const run = systemPromptRun(texts, built);
+	const sent = run ? texts.slice(run.start, run.end).filter((text): text is string => text !== undefined) : [];
+	if (sent.length < built.length) return undefined;
+	let last = -1;
+	for (const block of built) {
+		const at = sent.indexOf(block, last + 1);
+		if (at >= 0) last = at;
+		else if (sent.includes(block)) return undefined;
+	}
+	return sent;
+}
+
+/** `item`, a developer item {@link developerItemText} reads, with `text` in place of its text. */
+function withDeveloperText(item: Record<string, unknown>, text: string): Record<string, unknown> {
+	if (typeof item.content === "string") return { ...item, content: text };
+	const [part] = item.content as Record<string, unknown>[];
+	return { ...item, content: [{ ...part, text }] };
+}
+
+/**
+ * `input` with `kept` as its leading developer items, whatever the payload hook left: the hook's run
+ * ({@link systemPromptRun}) is replaced in place, and the kept items go first only when there is none. Each
+ * kept item takes the form the request built for it (the message form, a cache breakpoint): the built item
+ * with its text, else the built item in its place with the kept text, else the short form. Undefined when
+ * `input` already sends them.
+ */
+function withSentSystemPrompt(
+	input: readonly unknown[],
+	kept: readonly string[],
+	built: readonly unknown[],
+): unknown[] | undefined {
+	const builtTexts = built.map(developerItemText);
+	const builtRun = systemPromptRun(builtTexts, kept);
+	const forms = builtRun ? built.slice(builtRun.start, builtRun.end) : [];
+	const items = kept.map((text, index) => {
+		const same = forms.find(item => developerItemText(item) === text);
+		if (same) return same;
+		const placed = forms.length === kept.length ? forms[index] : undefined;
+		return isRecord(placed) ? withDeveloperText(placed, text) : { role: "developer", content: text };
+	});
+	const run = systemPromptRun(input.map(developerItemText), kept);
+	if (!run) return [...items, ...input];
+	const { start, end } = run;
+	if (Bun.deepEquals(input.slice(start, end), items)) return undefined;
+	return [...input.slice(0, start), ...items, ...input.slice(end)];
 }
 
 /** Opaque head state from {@link SessionTools.captureHeads}. */
@@ -2405,6 +2506,10 @@ export class SessionTools {
 		invalidateToolSchemaMetadata(this.#host.agent.state.tools);
 		const head = this.#recordCommittedHead(wire, rendered?.activeToolNames ?? this.getActiveToolNames(), false);
 		if (!head) return;
+		// A render of the same prompt keeps the leading run its requests sent.
+		if (previous?.sentSystemPrompt && previous.promptHash === head.promptHash) {
+			this.#heads.set(head.modelKey, { ...head, sentSystemPrompt: previous.sentSystemPrompt });
+		}
 		// Only a replaced head some request sent can have moved sent bytes; a model's first head has
 		// nothing to differ from (a model switch retires the inherited key on its own).
 		const changed =
@@ -2480,10 +2585,12 @@ export class SessionTools {
 	 * the transcript was sent with it, and the first allowed fold absorbs whatever live state changed.
 	 */
 	#adoptPersistedHead(restored: PersistedHead): void {
-		this.#baseSystemPrompt = restored.systemPrompt;
-		this.#applyAgentSystemPrompt(restored.systemPrompt);
+		// The head keeps the prompt it was built from; an entry with `built` recorded the run its requests sent.
+		const built = restored.built ?? restored.systemPrompt;
+		this.#baseSystemPrompt = built;
+		this.#applyAgentSystemPrompt(built);
 		this.#host.agent.setWireTools(restored.wire);
-		this.#recordCommittedHead(
+		const head = this.#recordCommittedHead(
 			restored.wire,
 			restored.wire?.tools.map(tool => tool.name) ?? this.getActiveToolNames(),
 			true,
@@ -2493,6 +2600,7 @@ export class SessionTools {
 				promptToolNames: restored.promptToolNames,
 			},
 		);
+		if (head && restored.built) this.#heads.set(head.modelKey, { ...head, sentSystemPrompt: restored.systemPrompt });
 		this.#headDrift = true;
 	}
 
@@ -2598,6 +2706,35 @@ export class SessionTools {
 			toolsHash,
 			parameterHashes: Object.fromEntries(parameterHashes),
 		};
+	}
+
+	/**
+	 * On a model that reads its input append-only, keeps a full request's leading developer run as the head's
+	 * first full request sent it. `built` is the request as built and `sent` the request after the payload hook;
+	 * the result's `payload` puts the kept run back in place of the run the hook left (undefined when nothing
+	 * changes). `fold` is the fold this request writes: with no run kept yet, the run `sent` sends becomes the
+	 * kept one. The result's `sent` is the run that fold records; undefined when the request keeps none.
+	 */
+	keepSentSystemPrompt(
+		model: Model,
+		built: unknown,
+		sent: unknown,
+		fold?: Pick<HeadFold, "systemPrompt" | "promptHash">,
+	): { payload?: Record<string, unknown>; sent?: readonly string[] } {
+		if (!isAppendOnlyModel(model) || !isRecord(sent) || sent.previous_response_id != null) return {};
+		if (!Array.isArray(sent.input)) return {};
+		const head = this.#heads.get(wireModelKey(model));
+		// A fold made while the request was in flight replaced the head it sends.
+		if (!head || (fold && fold.promptHash !== head.promptHash)) return {};
+		const kept = head.sentSystemPrompt;
+		if (!kept) {
+			const run = fold && sentSystemPromptRun(sent.input, fold.systemPrompt);
+			if (run) this.#heads.set(head.modelKey, { ...head, sentSystemPrompt: run });
+			return { sent: run };
+		}
+		const builtInput = isRecord(built) && Array.isArray(built.input) ? built.input : [];
+		const input = withSentSystemPrompt(sent.input, kept, builtInput);
+		return { payload: input && { ...sent, input }, sent: kept };
 	}
 
 	/**
