@@ -1714,7 +1714,7 @@ fn whence_one(
 	let WhenceHow { printflags, expand, .. } = how;
 	let all = ops.isset(b'a');
 	if !ops.isset(b'p') && !how.matched {
-		if let Some(a) = enabled_alias(ctx, name, false)? {
+		if let Some(a) = get_alias(ctx, name, false)? {
 			print_alias(ctx, &a, how.aliasflags, out)?;
 			*informed = true;
 			if !all {
