@@ -677,6 +677,47 @@ describe("executeBash", () => {
 		killPid(pid);
 	});
 
+	itUnix("keeps the notice of an earlier command's killed job out of a later command's output", async () => {
+		// A persistent session of its own: the shared one may hold other tests' jobs.
+		const sessionKey = `earlier-job-notice-${process.pid}-${Date.now()}`;
+		const inSession = (command: string) => run(command, { timeout: 30_000, sessionKey });
+		const job = `${shellQuote(sleepBin)} 30 >/dev/null 2>&1 &`;
+		// Only ESRCH means the pid is gone; EPERM names a live process of another user.
+		const gone = (pid: number) => {
+			try {
+				process.kill(pid, 0);
+				return false;
+			} catch (err) {
+				return (err as NodeJS.ErrnoException).code === "ESRCH";
+			}
+		};
+		try {
+			const pid = Number.parseInt((await inSession(`${job} echo $!`)).output.trim(), 10);
+			expect(pid).toBeGreaterThan(0);
+			process.kill(pid, "SIGKILL");
+			// The idle shell reaps it; until then the pid names a zombie.
+			await pollUntil(() => gone(pid), Date.now() + 60_000);
+			expect(gone(pid)).toBe(true);
+
+			expect((await inSession("echo done")).output.trim()).toBe("done");
+
+			// The control: a command's own job that a signal killed keeps its notice.
+			const own = await inSession(
+				`${job} p=$!; kill -9 $p; while kill -0 $p 2>/dev/null; do sleep 0.01; done\necho after`,
+			);
+			expect(own.output).toContain(" Killed ");
+			expect(own.output.trim().endsWith("after")).toBe(true);
+
+			// The minimizer runs this command as several scripts; the job is still its own.
+			expect((await inSession(`start_job() { ${job} p=$!; }`)).exitCode).toBe(0);
+			const chained = await inSession('start_job; kill -9 "$p"; wait "$p"; echo done');
+			expect(chained.output).toContain(" Killed ");
+			expect(chained.output.trim().endsWith("done")).toBe(true);
+		} finally {
+			releaseShellSessions(sessionKey);
+		}
+	});
+
 	itUnix("does not arm a deadline when timeout is zero", async () => {
 		// An accidentally armed deadline would be compressed below the command's runtime.
 		shrinkTimers();

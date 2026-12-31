@@ -2415,8 +2415,7 @@ mod tests {
 
 	use tempfile::TempDir;
 
-	use super::*;
-	use super::super::open::status_with_fresh_index;
+	use super::{super::open::status_with_fresh_index, *};
 
 	type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
