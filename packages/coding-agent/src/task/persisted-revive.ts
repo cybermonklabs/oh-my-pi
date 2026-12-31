@@ -539,6 +539,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			modelPatternParentFallback: init.perCallModel || heldChain ? undefined : init.resolvedModel,
 			settings: subagentSettings,
 			sessionManager: reopened,
+			// The owner revives a subagent of the session tree it holds.
+			allowUnleasedResume: true,
 			agentId: ref.id,
 			agentDisplayName: ref.displayName,
 			// `agents` rule scoping keys on the durable definition name (see `persistedAgentName`).
