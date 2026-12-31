@@ -5252,7 +5252,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				});
 				return;
 			}
-			await this.#deleteAbandonedRow(sessionId, paths);
+			// MUTANT A: the late delete is never sent.
 		})();
 		this.#abandonedDeletes.set(abandoned, step);
 		return step;
