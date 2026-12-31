@@ -5337,7 +5337,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				logger.debug("SqlSessionStorage refuses an acquire whose lease row it could not read within the wait", {
 					sessionId: claim.sessionId,
 				});
-				throw new LeaseWaitOver(true);
+				claim.lockedOut = true;
+				return false;
 			}
 			row = rows[0];
 		}
