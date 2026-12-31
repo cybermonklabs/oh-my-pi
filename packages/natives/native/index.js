@@ -168,6 +168,7 @@ export const readImageFromClipboard = nativeBindings.readImageFromClipboard ?? m
 export const readMacFileUrlsFromClipboard = nativeBindings.readMacFileUrlsFromClipboard ?? missingNativeExport("readMacFileUrlsFromClipboard");
 export const readTextFromClipboard = nativeBindings.readTextFromClipboard ?? missingNativeExport("readTextFromClipboard");
 export const reapChild = nativeBindings.reapChild ?? missingNativeExport("reapChild");
+export const renameNoReplaceSync = nativeBindings.renameNoReplaceSync ?? missingNativeExport("renameNoReplaceSync");
 export const renderHtml = nativeBindings.renderHtml ?? missingNativeExport("renderHtml");
 export const renderMermaidAscii = nativeBindings.renderMermaidAscii ?? missingNativeExport("renderMermaidAscii");
 export const renderPdfPage = nativeBindings.renderPdfPage ?? missingNativeExport("renderPdfPage");
