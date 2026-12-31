@@ -217,7 +217,7 @@ export type AsyncJobManagerProtocol = {
 	unwatchJobs: RpcMethod<[jobIds: string[]], number>;
 	acknowledgeDeliveries: RpcMethod<[jobIds: string[]], number>;
 	consumeJobResults: RpcMethod<[jobIds: string[]], number>;
-	isJobResultConsumed: RpcMethod<[jobId: string], boolean>;
+	isJobResultConsumed: RpcMethod<[jobId: string, generation?: number], boolean>;
 	cancelAll: RpcMethod<[filter: AsyncJobFilter | undefined, reason: unknown], void>;
 	transferJobs: RpcMethod<[fromOwnerId: string, ownerId: string], HandedOffJob[]>;
 	evictCompletedJobs: RpcMethod<[filter: AsyncJobFilter | undefined], number>;
@@ -234,7 +234,7 @@ export type AsyncJobManagerProtocol = {
 	>;
 	cancelAndReapOwnerJobs: RpcMethod<[ownerId: string, deadlineAt: number], AsyncJobReapResult>;
 	drainDeliveries: RpcMethod<[options: { timeoutMs?: number; filter?: AsyncJobFilter } | undefined], boolean>;
-	isDeliverySuppressed: RpcMethod<[jobId: string], boolean>;
+	isDeliverySuppressed: RpcMethod<[jobId: string, generation?: number], boolean>;
 	isDeliveryPending: RpcMethod<[jobId: string], boolean>;
 	isDeliverySuperseded: RpcMethod<[jobId: string], boolean>;
 	/** Resolves once the job's run promise settled (immediately for unknown ids). */

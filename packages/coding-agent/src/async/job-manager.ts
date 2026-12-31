@@ -401,6 +401,11 @@ interface AsyncJobDelivery {
 		| "latestDetails"
 		| "request"
 	>;
+	/**
+	 * The acknowledgement this push keeps for when a later job takes its id, whose marks are then that job's: set when
+	 * its row is evicted while acknowledged or taken by a `wait`, or when the id is acknowledged while no row holds it.
+	 */
+	acknowledged?: boolean;
 }
 
 /**
@@ -568,8 +573,11 @@ export interface AsyncJobManagerApi {
 	acknowledgeDeliveries(jobIds: string[]): number;
 	/** Mark settled job results as recovered by a foreground snapshot. */
 	consumeJobResults(jobIds: string[]): number;
-	/** True once a result was auto-delivered or recovered by a foreground snapshot. */
-	isJobResultConsumed(jobId: string): boolean;
+	/**
+	 * True once a result was auto-delivered or recovered by a foreground snapshot. With `generation`, of that job's
+	 * result only: while a later job holds the id, as {@link isDeliverySuppressed} reads it.
+	 */
+	isJobResultConsumed(jobId: string, generation?: number): boolean;
 	/** Cancel running jobs (scoped by `filter`), aborting each with `reason`. */
 	cancelAll(filter?: AsyncJobFilter, reason?: unknown): void;
 	closeOwnerJobs(ownerId: string, lifecycle: "interactive" | "externalHost", reason?: unknown): void;
@@ -592,7 +600,13 @@ export interface AsyncJobManagerApi {
 	/** Cancel every job owned by `ownerId`, then wait until `deadlineAt`. */
 	cancelAndReapOwnerJobs(ownerId: string, deadlineAt: number): Promise<AsyncJobReapResult>;
 	drainDeliveries(options?: { timeoutMs?: number; filter?: AsyncJobFilter }): Promise<boolean>;
-	isDeliverySuppressed(jobId: string): boolean;
+	/**
+	 * Whether the push of `jobId`'s result must not reach its owner: acknowledged or watched by a `wait`. With
+	 * `generation`, of that job's push only. A push can outlive its row (retention evicts the row while the push is
+	 * parked or waits to retry), and a later job may then take the id, with marks of its own. Once its row is gone, a
+	 * job's result is suppressed when no push carries it any more, or each push that does kept an acknowledgement.
+	 */
+	isDeliverySuppressed(jobId: string, generation?: number): boolean;
 	/** True while a settled job's completion is queued or in flight — its push is on the way. */
 	isDeliveryPending(jobId: string): boolean;
 	/** True when a foreground snapshot consumed this job's result while its push was still queued. */
@@ -1182,9 +1196,10 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			)
 				continue;
 			if (this.isDeliverySuppressed(jobId) || this.#consumedJobResults.has(jobId)) continue;
+			// A push of this row's own job: an earlier job's push under the id (its row evicted) is not this result's.
 			const queued =
-				this.#deliveries.some(delivery => delivery.jobId === jobId) ||
-				this.#inFlightDeliveries.some(delivery => delivery.jobId === jobId);
+				this.#deliveries.some(delivery => this.#isDeliveryOf(delivery, job)) ||
+				this.#inFlightDeliveries.some(delivery => this.#isDeliveryOf(delivery, job));
 			if (!queued) {
 				this.#enqueueDelivery(jobId, job.errorText ?? job.resultText ?? "");
 			}
@@ -1200,13 +1215,18 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 		for (const jobId of uniqueJobIds) {
 			this.#suppressedDeliveries.add(jobId);
+			// With no row under the id, the acknowledgement speaks for the results its pending pushes still carry.
+			if (this.#jobs.has(jobId)) continue;
+			for (const delivery of [...this.#deliveries, ...this.#inFlightDeliveries]) {
+				if (delivery.jobId === jobId) delivery.acknowledged = true;
+			}
 		}
 
 		const before = this.#deliveries.length;
 		this.#deliveries.splice(
 			0,
 			this.#deliveries.length,
-			...this.#deliveries.filter(delivery => !this.isDeliverySuppressed(delivery.jobId)),
+			...this.#deliveries.filter(delivery => !this.#isDeliveryDropped(delivery)),
 		);
 		this.#notifyDeliveryQueueChanged();
 		this.#notifyDeliverySettled();
@@ -1237,9 +1257,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return consumed;
 	}
 
-	/** True once a result was auto-delivered or recovered by a foreground snapshot. */
-	isJobResultConsumed(jobId: string): boolean {
-		return this.#consumedJobResults.has(jobId);
+	isJobResultConsumed(jobId: string, generation?: number): boolean {
+		return this.#earlierResultTaken(jobId, generation) ?? this.#consumedJobResults.has(jobId);
 	}
 
 	/**
@@ -1713,13 +1732,20 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 	/** Drop a job row; `reason` leaves an {@link EvictedJob} record for a background job's id. */
 	#evictJob(jobId: string, reason?: EvictedJob["reason"]): boolean {
+		const job = this.#jobs.get(jobId);
+		if (job && (this.#suppressedDeliveries.has(jobId) || this.#consumedJobResults.has(jobId))) {
+			// A push of this row still queued or in flight outlives it, and a later job may take the id: it keeps the
+			// row's acknowledgement, so a result a `wait` took is not pushed again.
+			for (const delivery of [...this.#deliveries, ...this.#inFlightDeliveries]) {
+				if (this.#isDeliveryOf(delivery, job)) delivery.acknowledged = true;
+			}
+		}
 		clearTimeout(this.#evictionTimers.get(jobId));
 		this.#evictionTimers.delete(jobId);
 		this.#suppressedDeliveries.delete(jobId);
 		this.#supersededDeliveries.delete(jobId);
 		this.#watchedJobs.delete(jobId);
 		const delivered = this.#consumedJobResults.delete(jobId);
-		const job = this.#jobs.get(jobId);
 		if (job) {
 			this.tailCursors.forgetJob(jobId, job.generation);
 			this.#runRetainedArtifactsCleanup(job);
@@ -1817,7 +1843,41 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 	#currentDelivery(delivery: AsyncJobDelivery): boolean {
 		const current = this.#jobs.get(delivery.jobId);
-		return !current || current.generation === delivery.jobSnapshot?.generation;
+		return !current || this.#isDeliveryOf(delivery, current);
+	}
+
+	/** Whether `delivery` carries `job`'s own result, not the result of an earlier job that had its id. */
+	#isDeliveryOf(delivery: AsyncJobDelivery, job: AsyncJob): boolean {
+		return delivery.jobId === job.id && delivery.jobSnapshot?.generation === job.generation;
+	}
+
+	/**
+	 * Whether the result of the job of `generation`, whose row is gone, is taken: true once no queued or in-flight push
+	 * carries it unacknowledged ({@link AsyncJobDelivery.acknowledged}); false while one does and a later job holds the
+	 * id, whose marks are its own. Undefined when the id's marks answer: no generation was given, the row under the id
+	 * is that job's, or no row holds the id and a push still carries the result.
+	 */
+	#earlierResultTaken(jobId: string, generation: number | undefined): boolean | undefined {
+		if (generation === undefined) return undefined;
+		const row = this.#jobs.get(jobId);
+		if (row?.generation === generation) return undefined;
+		const carried = [...this.#deliveries, ...this.#inFlightDeliveries].some(
+			delivery =>
+				delivery.jobId === jobId && delivery.jobSnapshot?.generation === generation && !delivery.acknowledged,
+		);
+		if (!carried) return true;
+		return row ? false : undefined;
+	}
+
+	/**
+	 * Whether `delivery`'s push must not reach a sink: by the id's marks, except while a later job holds the id; then
+	 * by the acknowledgement the push kept ({@link AsyncJobDelivery.acknowledged}).
+	 */
+	#isDeliveryDropped(delivery: AsyncJobDelivery): boolean {
+		const row = this.#jobs.get(delivery.jobId);
+		return row && !this.#isDeliveryOf(delivery, row)
+			? delivery.acknowledged === true
+			: this.isDeliverySuppressed(delivery.jobId);
 	}
 
 	#filterDeliveries(filter?: AsyncJobFilter, holdingOnly = false): AsyncJobDelivery[] {
@@ -1825,8 +1885,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			delivery =>
 				(!filter || delivery.ownerId === filter.ownerId) &&
 				(!holdingOnly || !delivery.jobSnapshot || holdsOwnerRun(delivery.jobSnapshot)) &&
-				this.#currentDelivery(delivery) &&
-				!this.isDeliverySuppressed(delivery.jobId),
+				!this.#isDeliveryDropped(delivery),
 		);
 	}
 
@@ -1835,8 +1894,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			delivery =>
 				(!filter || delivery.ownerId === filter.ownerId) &&
 				(!holdingOnly || !delivery.jobSnapshot || holdsOwnerRun(delivery.jobSnapshot)) &&
-				this.#currentDelivery(delivery) &&
-				!this.isDeliverySuppressed(delivery.jobId),
+				!this.#isDeliveryDropped(delivery),
 		);
 	}
 
@@ -1845,7 +1903,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			let selected: AsyncJobDelivery | undefined;
 			for (const delivery of this.#deliveries) {
 				if (delivery.ownerId !== filter.ownerId) continue;
-				if (this.isDeliverySuppressed(delivery.jobId)) continue;
+				if (this.#isDeliveryDropped(delivery)) continue;
 				if (!selected || delivery.nextAttemptAt < selected.nextAttemptAt) {
 					selected = delivery;
 				}
@@ -1868,14 +1926,17 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			if (index === -1) continue;
 			this.#deliveries.splice(index, 1);
 			this.#notifyDeliveryQueueChanged();
-			if (this.isDeliverySuppressed(selected.jobId)) continue;
+			if (this.#isDeliveryDropped(selected)) continue;
 
 			return this.#waitForDeliveryPromise(this.#deliverDelivery(selected), deadline);
 		}
 	}
 
-	isDeliverySuppressed(jobId: string): boolean {
-		return this.#suppressedDeliveries.has(jobId) || this.#watchedJobs.has(jobId);
+	isDeliverySuppressed(jobId: string, generation?: number): boolean {
+		return (
+			this.#earlierResultTaken(jobId, generation) ??
+			(this.#suppressedDeliveries.has(jobId) || this.#watchedJobs.has(jobId))
+		);
 	}
 
 	/**
@@ -2038,7 +2099,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	async #runDeliveryLoop(): Promise<void> {
 		while (this.#deliveries.length > 0) {
 			const delivery = this.#deliveries[0];
-			if (this.isDeliverySuppressed(delivery.jobId)) {
+			if (this.#isDeliveryDropped(delivery)) {
 				this.#deliveries.shift();
 				continue;
 			}
@@ -2050,7 +2111,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			if (this.#deliveries[0] !== delivery) {
 				continue;
 			}
-			if (this.isDeliverySuppressed(delivery.jobId)) {
+			if (this.#isDeliveryDropped(delivery)) {
 				this.#deliveries.shift();
 				continue;
 			}
@@ -2074,7 +2135,10 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	#deliverDelivery(delivery: AsyncJobDelivery): Promise<void> {
-		if (!this.#currentDelivery(delivery)) return Promise.resolve();
+		// The row under the id, while it is still this push's job: once retention evicted that row, a later job may hold
+		// the id, and this push still carries the earlier result (its snapshot stands in for the row).
+		const row = this.#jobs.get(delivery.jobId);
+		const job = row && this.#isDeliveryOf(delivery, row) ? row : undefined;
 		const sink = this.#resolveDeliverySink(delivery.ownerId);
 		if (!sink) {
 			// Dead-letter: owned delivery with no live sink (session disposed or
@@ -2093,11 +2157,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			this.#inFlightDeliveries.push(delivery);
 			let delivered = false;
 			try {
-				const receipt = sink(
-					delivery.jobId,
-					delivery.text,
-					this.#jobs.get(delivery.jobId) ?? this.#reconstructEvictedJob(delivery),
-				);
+				const receipt = sink(delivery.jobId, delivery.text, job ?? this.#reconstructEvictedJob(delivery));
 				// The sink took this push, so a wave row is no longer owed for it: retention bounds the receipt.
 				this.#armWaveEviction(delivery.jobId);
 				await receipt;
@@ -2119,7 +2179,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				delivery.attempt += 1;
 				delivery.lastError = error instanceof Error ? error.message : String(error);
 				delivery.nextAttemptAt = Date.now() + this.#getRetryDelay(delivery.attempt);
-				const suppressed = this.isDeliverySuppressed(delivery.jobId);
+				const suppressed = this.#isDeliveryDropped(delivery);
 				const retrying =
 					!suppressed &&
 					delivery.lastError !== CLOSED_ASYNC_DELIVERY &&
