@@ -2231,7 +2231,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * before it may fold again, and no other event folds one (see {@link #headFoldAllowed}).
 	 */
 	#compactionHeadSeq = Number.NEGATIVE_INFINITY;
-	/** The latest fold not yet written to the branch; written when a primary model call sends it. */
+	/**
+	 * The latest fold not yet written to the branch; written when a primary model call sends it, or, for a model that
+	 * reads its input append-only, once the provider accepts that call ({@link #writeHead}). A later fold for another
+	 * model replaces it; an append-only head no accepted call wrote is then written from the live head
+	 * ({@link #unrecordedAppendOnlyHead}).
+	 */
 	#unpersistedHead: HeadFold | undefined;
 	/** The unwritten fold the model call in flight captured; written once that call goes out. */
 	#inFlightFold: HeadFold | undefined;
@@ -9817,12 +9822,40 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Writes the fold the dispatched request captured to the branch as that request goes out. A fold
-	 * made while it was in flight stays unpersisted until a request sends it.
+	 * made while it was in flight stays unpersisted until a request sends it. A request to a model that reads its
+	 * input append-only also writes that model's live head when the branch holds no record of it.
 	 */
 	#persistFoldedHead(): void {
 		const fold = this.#inFlightFold;
-		if (!fold) return;
 		this.#inFlightFold = undefined;
+		if (fold) this.#writeHead(fold);
+		if (fold && this.#acceptingHead?.fold === fold) return;
+		const unrecorded = this.#unrecordedAppendOnlyHead();
+		if (unrecorded) this.#writeHead(unrecorded);
+	}
+
+	/**
+	 * The live head of the current model when that model reads its input append-only and the branch holds no record
+	 * of it. Its fold went unwritten while no request that sent it was accepted, and a fold for another model then
+	 * replaced it in {@link #unpersistedHead}; a switch back restores the head without a fold. Without the record a
+	 * restart renders a new head.
+	 */
+	#unrecordedAppendOnlyHead(): HeadFold | undefined {
+		const model = this.model;
+		if (!model || !isAppendOnlyModel(model)) return undefined;
+		const head = this.#tools.committedHead;
+		if (!head || head.modelKey !== wireModelKey(model)) return undefined;
+		const recorded = this.#persistedHeadFor(model);
+		if (recorded?.promptHash === head.promptHash && recorded.toolsHash === head.toolsHash) return undefined;
+		return { ...head, changed: false, cause: "unrecorded" };
+	}
+
+	/**
+	 * Writes a fold's head. A model that reads its input append-only has its head written only once the provider
+	 * accepts the request that sends it ({@link #settleAcceptingHead}); until then the fold stays unwritten, so a
+	 * request that is rejected, or whose payload keeps no prefix, leaves it for the next request to write.
+	 */
+	#writeHead(fold: HeadFold): void {
 		const data: PersistedHeadData = {
 			version: VERSION,
 			modelKey: fold.modelKey,
@@ -9831,15 +9864,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			parameterHashes: fold.parameterHashes,
 			promptToolNames: fold.promptToolNames,
 		};
-		this.#writeHead(fold, data);
-	}
-
-	/**
-	 * Writes a fold's head. A model that reads its input append-only has its head written only once the provider
-	 * accepts the request that sends it ({@link #settleAcceptingHead}); until then the fold stays unwritten, so a
-	 * request that is rejected, or whose payload keeps no prefix, leaves it for the next request to write.
-	 */
-	#writeHead(fold: HeadFold, data: PersistedHeadData): void {
 		const model = this.model;
 		if (model && isAppendOnlyModel(model) && fold.modelKey === wireModelKey(model)) {
 			this.#acceptingHead = { fold, data, keepsPrefix: true };
