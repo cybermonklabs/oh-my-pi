@@ -133,8 +133,9 @@ export function installFullDisk(watches: (fpath: string) => boolean, full = true
 /** How the SQL seam fails: two refusals, and one write error that is not a refusal (42501). */
 export type SqlRefusal = "read-only" | "connection" | "permission";
 
+// PostgreSQL's append is one statement that starts with its size step; a tagged append reads the row's xmin there too.
 const SESSION_WRITE =
-	/^\s*(?:(?:INSERT|UPDATE|DELETE)\b|WITH size AS MATERIALIZED \(SELECT byte_len FROM \S+ WHERE .+? FOR UPDATE\), grown AS \(INSERT INTO \S+ \()/i;
+	/^\s*(?:(?:INSERT|UPDATE|DELETE)\b|WITH size AS MATERIALIZED \(SELECT byte_len(?:, CAST\(xmin AS text\) AS tag)? FROM \S+ WHERE .+? FOR UPDATE\), grown AS \(INSERT INTO \S+ \()/i;
 
 /**
  * SQLite behind the client interface the SQL store drives, failing as a PostgreSQL store behind a

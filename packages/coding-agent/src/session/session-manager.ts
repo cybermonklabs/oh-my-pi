@@ -4420,8 +4420,19 @@ export class SessionManager {
 	 * ({@link #recoverOwnFirstPublish}).
 	 */
 	async #recoverFromWriteConflict(error: unknown, recoveries: number, queued = false): Promise<string | undefined> {
-		// A refusal of the adoption pin leaves the journal before anything below reads or merges it.
-		if (this.#isPinnedRefusal(error)) return this.#leavePinnedJournal(error);
+		// A refusal of the adoption pin at the size the pin names is a change the size cannot show (an equal-length
+		// rewrite, a title, the same bytes stored again): it leaves the journal before anything below reads or
+		// merges it. On a store that claims, a refusal at another size is one the store's own size check makes too
+		// (an append states the size the store's index held), so it takes that refusal's path below, as before: read
+		// back and merged where that path recovers, refused to the caller where it does not. A store that claims
+		// nothing checks no append's size, so there the other store's bytes would stay under this session's appends
+		// and titles: every refusal of the pin leaves.
+		if (
+			this.#isPinnedRefusal(error) &&
+			(error.actualSize === error.expectedSize || !this.#recoversQueuedConflicts())
+		) {
+			return this.#leavePinnedJournal(error);
+		}
 		if (
 			queued &&
 			error instanceof SessionWriteConflictError &&
@@ -4471,13 +4482,19 @@ export class SessionManager {
 		const epoch = this.#diskEpoch;
 		let scan = this.#foreignEntryScan();
 		let identity: string | undefined;
+		// The revision the read's start record gave, which the next write is compared against while a pin holds.
+		let revision: JournalRevision | undefined;
 		for (let reads = 1; ; reads++) {
 			identity = sessionFileIdentity(this.#storage, contested);
+			revision = undefined;
 			try {
 				await visitEntriesFromFileStream(contested, scan.visit, {
 					...scan.options,
 					storage: this.#storage,
 					throwIfMissing: true,
+					onStart: start => {
+						revision = start.journalRevision;
+					},
 				});
 				break;
 			} catch (readError) {
@@ -4505,6 +4522,7 @@ export class SessionManager {
 				this.#expectFile(null);
 				this.#oversizedLines = new Set();
 				this.#durable = undefined;
+				this.#repinReadBack(contested, 0, "absent");
 				return contested;
 			}
 		}
@@ -4515,7 +4533,20 @@ export class SessionManager {
 		if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
 		// An append during the await may have moved the frontier past what was read; the retry republishes.
 		this.#adoptForeignEntries({ ...found, extendsFrontier: false }, scan.bytes(), identity);
+		this.#repinReadBack(contested, scan.bytes(), revision);
 		return contested;
+	}
+
+	/**
+	 * After a read back of `file` this manager takes, while it holds the adoption pin of `file` (no write of its own
+	 * landed since its load): the pin becomes the revision that read started on, `size` bytes, so the next write is
+	 * compared against the row the read took, not the one the load took. A read that gave no revision, and a file
+	 * that is gone, drop the pin: the next write is compared against the size alone, as before.
+	 */
+	#repinReadBack(file: string, size: number, revision: JournalRevision | undefined): void {
+		if (!this.#storage.holdsPin?.(file, this)) return;
+		this.#storage.unpinRevision?.(file, this);
+		this.#pinAdoptedRead(file, size, revision);
 	}
 
 	/**
