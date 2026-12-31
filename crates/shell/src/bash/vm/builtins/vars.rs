@@ -3777,13 +3777,6 @@ pub fn unset(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		// 5.2.37 keeps a `hash -p` pin after `PATH() { :; }; unset PATH`,
 		// and drops it at `unset -v PATH` (`unset -f` names a function and
 		// chooses no file).
-		if var.is_none()
-			&& index.is_none()
-			&& !o.has(b'n')
-			&& (o.has(b'v') || ctx.function(name)?.is_none())
-		{
-			flush_for_bash_search_var(ctx, name)?;
-		}
 		if var.is_none() && !o.has(b'v') && !o.has(b'n') && index.is_none() {
 			status |= unset_function(ctx, name)?;
 			continue;
