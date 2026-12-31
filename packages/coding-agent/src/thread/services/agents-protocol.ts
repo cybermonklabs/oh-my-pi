@@ -96,6 +96,7 @@ export type IrcBusProtocol = {
 	park: RpcMethod<[msg: Omit<IrcMessage, "id" | "ts">], IrcMessage>;
 	unreadCount: RpcMethod<[agentId: string], number>;
 	recordReply: RpcMethod<[from: string, to: string], void>;
+	holdUntil: RpcMethod<[agentId: string, untilMs: number, messages: readonly IrcMessage[]], void>;
 	attachReceiver: RpcMethod<[agentId: string, receive: IrcReceiver], () => void>;
 	hasReceiver: RpcMethod<[agentId: string], boolean>;
 	handToReceiver: RpcMethod<[agentId: string, message: Pick<IrcMessage, "from" | "body">], void>;
