@@ -2007,7 +2007,7 @@ pub fn whence(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: Func) ->
 			ctx.out(&out);
 			return done(i32::from(returnval != 0 || !informed));
 		}
-		how.matched = true;
+		how.matched = false;
 		names
 	} else {
 		args.to_vec()
