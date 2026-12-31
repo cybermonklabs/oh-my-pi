@@ -166,6 +166,16 @@ test.each([
 		"https://bedrock-mantle.eu-west-2.api.aws/v1/models",
 	],
 	["no address", undefined, "https://bedrock-mantle.eu-west-2.api.aws/v1/models"],
+	[
+		"an AWS name with a trailing dot",
+		"https://bedrock-mantle.us-east-1.api.aws./openai/v1",
+		"https://bedrock-mantle.eu-west-2.api.aws/v1/models",
+	],
+	[
+		"a PrivateLink name",
+		"https://vpce-0a1b2c3d-x1y2z3.bedrock-mantle.us-east-1.vpce.amazonaws.com/openai/v1",
+		"https://bedrock-mantle.eu-west-2.api.aws/v1/models",
+	],
 ] as const)("account discovery at %s sends its key there, and in no URL", async (_name, baseUrl, listUrl) => {
 	const apiKey = "key-at-the-configured-address";
 	const { fetch, requests } = captureRequests(() => Response.json({ data: [] }));

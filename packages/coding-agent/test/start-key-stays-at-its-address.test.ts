@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { streamSimple } from "@oh-my-pi/pi-ai";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { providerEntries } from "@oh-my-pi/pi-catalog/compat/providers";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -19,8 +20,8 @@ interface Sent {
 	carried: string;
 }
 
-/** Records every request and answers each with an empty 400. */
-function recorder(): { fetch: FetchImpl; sent: Sent[] } {
+/** Records every request and answers it with `answer`'s response, or an empty 400. */
+function recorder(answer?: (url: string) => Response | undefined): { fetch: FetchImpl; sent: Sent[] } {
 	const sent: Sent[] = [];
 	const fetch: FetchImpl = async (input, init) => {
 		const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
@@ -32,7 +33,7 @@ function recorder(): { fetch: FetchImpl; sent: Sent[] } {
 			host: new URL(request.url).hostname,
 			carried: `${headers} ${body}`,
 		});
-		return new Response("{}", { status: 400 });
+		return answer?.(request.url) ?? new Response("{}", { status: 400 });
 	};
 	return { fetch, sent };
 }
@@ -63,8 +64,11 @@ describe("a key configured for a gateway at start", () => {
 		fs.rmSync(tempDir, { recursive: true, force: true });
 	});
 
-	async function startWith(modelsYml: string): Promise<Sent[]> {
-		const { fetch, sent } = recorder();
+	async function startWith(
+		modelsYml: string,
+		answer?: (url: string) => Response | undefined,
+	): Promise<{ sent: Sent[]; registry: ModelRegistry; fetch: FetchImpl }> {
+		const { fetch, sent } = recorder(answer);
 		// Requests that bypass the registry's fetch are recorded too, and none leaves.
 		vi.spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(fetch));
 		const modelsPath = path.join(tempDir, "models.yml");
@@ -74,7 +78,7 @@ describe("a key configured for a gateway at start", () => {
 			fetch,
 		});
 		await registry.refresh("online");
-		return sent;
+		return { sent, registry, fetch };
 	}
 
 	it("stays at the gateway for every built-in provider, and in no URL", async () => {
@@ -92,14 +96,14 @@ describe("a key configured for a gateway at start", () => {
 				`    apiKey: '${key}'`,
 			);
 		}
-		const sent = await startWith(`${lines.join("\n")}\n`);
+		const { sent } = await startWith(`${lines.join("\n")}\n`);
 		// The check is only as wide as the discovery it saw.
 		expect(sent.filter(request => request.carried.includes("FAKE-KEY-")).length).toBeGreaterThan(50);
 		expect(leaks(sent)).toEqual([]);
 	}, 60_000);
 
 	it("lists google's models at its gateway with the key in x-goog-api-key", async () => {
-		const sent = await startWith(
+		const { sent } = await startWith(
 			[
 				"providers:",
 				"  google:",
@@ -118,6 +122,50 @@ describe("a key configured for a gateway at start", () => {
 		expect(google[0]?.carried).toContain("x-goog-api-key=FAKE-KEY-google");
 		expect(leaks(sent)).toEqual([]);
 	}, 60_000);
+
+	it("keeps each model a scoped bedrock-mantle gateway lists at the gateway, on every wire", async () => {
+		// A models list scopes the provider's address to its own wire; the gateway lists models on all three.
+		const roster = ["anthropic.claude-opus-4-8", "qwen.qwen3-coder-480b", "openai.gpt-5.5"];
+		const { sent, registry, fetch } = await startWith(
+			[
+				"providers:",
+				"  bedrock-mantle:",
+				`    baseUrl: https://${GATEWAY_HOST}/v1`,
+				"    apiKey: FAKE-KEY-bedrock-mantle",
+				"    models:",
+				"      - id: gateway-model",
+				"        api: openai-responses",
+				"",
+			].join("\n"),
+			url =>
+				url === `https://${GATEWAY_HOST}/v1/models`
+					? Response.json({ object: "list", data: roster.map(id => ({ id, object: "model" })) })
+					: undefined,
+		);
+		const listed = registry
+			.getAll()
+			.filter(model => model.provider === "bedrock-mantle" && roster.includes(model.id));
+		expect(listed.map(model => model.api).sort()).toEqual([
+			"anthropic-messages",
+			"openai-completions",
+			"openai-responses",
+		]);
+		const before = sent.length;
+		for (const model of listed) {
+			const apiKey = await registry.getApiKey(model);
+			const context = { messages: [{ role: "user" as const, content: "hi", timestamp: 0 }] };
+			await streamSimple(model, context, { apiKey, fetch, maxTokens: 16 })
+				.result()
+				.catch(() => undefined);
+		}
+		const calls = sent.slice(before);
+		// One call per listed model, each with the gateway's key.
+		expect(
+			calls.filter(request => request.carried.includes("FAKE-KEY-bedrock-mantle")).length,
+		).toBeGreaterThanOrEqual(3);
+		expect(sent.filter(request => request.host.endsWith(".api.aws")).map(request => request.url)).toEqual([]);
+		expect(leaks(sent)).toEqual([]);
+	}, 60_000);
 });
 
 describe("Exa MCP", () => {
@@ -126,6 +174,10 @@ describe("Exa MCP", () => {
 	it.each([
 		["lists its tools", () => fetchExaTools("FAKE-KEY-exa", ["web_search_exa"])],
 		["calls a tool", () => callExaTool("web_search_exa", { query: "q" }, "FAKE-KEY-exa")],
+		[
+			"calls a tool over a caller's X-Api-Key",
+			() => callExaTool("web_search_exa", { query: "q" }, "FAKE-KEY-exa", { headers: { "X-Api-Key": "CALLER" } }),
+		],
 	] as const)("%s with its key in x-api-key, and in no URL", async (_name, call) => {
 		const sent: { url: string; key: string | null }[] = [];
 		vi.spyOn(globalThis, "fetch").mockImplementation(

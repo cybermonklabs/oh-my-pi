@@ -72,9 +72,20 @@ export function normalizeMcpToolPayload(payload: unknown): unknown {
 	return payload;
 }
 
-/** Exa MCP reads its key from `x-api-key` before the URL; a URL ends in logs. */
-function exaKeyHeaders(apiKey: string | null): Record<string, string> | undefined {
-	return apiKey ? { "x-api-key": apiKey } : undefined;
+/**
+ * Headers with the Exa key in `x-api-key`, which Exa MCP reads before the URL;
+ * a URL ends in logs. The key replaces a caller's `x-api-key` of any case.
+ */
+function withExaKey(
+	headers: Record<string, string> | undefined,
+	apiKey: string | null,
+): Record<string, string> | undefined {
+	if (!apiKey) return headers;
+	const merged = Object.fromEntries(
+		Object.entries(headers ?? {}).filter(([name]) => name.toLowerCase() !== "x-api-key"),
+	);
+	merged["x-api-key"] = apiKey;
+	return merged;
 }
 
 /** Fetch available tools from Exa MCP */
@@ -82,7 +93,7 @@ export async function fetchExaTools(apiKey: string | null, toolNames: string[]):
 	const params = new URLSearchParams();
 	params.set("toolNames", toolNames.join(","));
 	const url = `https://mcp.exa.ai/mcp?${params.toString()}`;
-	const response = await callMCP(url, "tools/list", undefined, { headers: exaKeyHeaders(apiKey) });
+	const response = await callMCP(url, "tools/list", undefined, { headers: withExaKey(undefined, apiKey) });
 
 	if (response.error) {
 		logger.error("MCP tools/list error", { toolNames, error: response.error });
@@ -122,7 +133,7 @@ export async function callExaTool(
 			name: toolName,
 			arguments: args,
 		},
-		{ ...options, headers: { ...options?.headers, ...exaKeyHeaders(apiKey) } },
+		{ ...options, headers: withExaKey(options?.headers, apiKey) },
 	);
 
 	if (response.error) {
