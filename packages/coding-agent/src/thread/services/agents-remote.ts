@@ -161,6 +161,7 @@ export class RemoteAgentLifecycle
 export class RemoteIrcBus
 	extends remoteClass<IrcBusProtocol>()({
 		send: "call",
+		sendNotice: "call",
 		sentSince: "callSync",
 		unansweredSends: "callSync",
 		lastMessageAt: "callSync",
