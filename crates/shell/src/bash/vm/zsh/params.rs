@@ -3957,7 +3957,7 @@ pub fn set_flags_given(
 		// (`uniqarray`, then `arrfixenv`): zsh 5.9 empties the command
 		// hash table at `typeset -U PATH`. Any other flag sets no value.
 		_ if given.contains(PmFlags::UNIQUE) => Store::Value,
-		_ => Store::FlagsOnly,
+		_ => Store::Value,
 	};
 	store_param_as(ex, &pm, false, store)
 }
