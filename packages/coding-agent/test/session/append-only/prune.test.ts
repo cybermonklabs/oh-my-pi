@@ -188,5 +188,4 @@ inventory(
 			expect(committedHeads(session), "a credential request recorded a head").toEqual([]);
 		}),
 	APPEND_ONLY_TARGETS,
-	"release 2: the head is recorded when the credential request is sent; the requests that follow are the same as in 18.18.6",
 );

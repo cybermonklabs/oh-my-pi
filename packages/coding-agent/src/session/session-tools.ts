@@ -2795,7 +2795,7 @@ export class SessionTools {
 	get committedHead(): PersistedHead | undefined {
 		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
 		if (!head) return undefined;
-		const { modelKey, systemPrompt, wire, promptHash, toolsHash, parameterHashes } = head;
+		const { modelKey, systemPrompt, wire, promptHash, toolsHash, parameterHashes, promptToolNames } = head;
 		return {
 			modelKey,
 			systemPrompt,
@@ -2803,6 +2803,7 @@ export class SessionTools {
 			promptHash,
 			toolsHash,
 			parameterHashes: Object.fromEntries(parameterHashes),
+			promptToolNames,
 		};
 	}
 
@@ -2820,8 +2821,10 @@ export class SessionTools {
 		sent: unknown,
 		fold?: Pick<HeadFold, "systemPrompt" | "promptHash">,
 	): { payload?: Record<string, unknown>; sent?: readonly string[]; override?: readonly string[] } {
-		if (!isAppendOnlyModel(model) || !isRecord(sent) || sent.previous_response_id != null) return {};
-		if (!Array.isArray(sent.input)) return {};
+		if (!isAppendOnlyModel(model) || !isRecord(sent)) return {};
+		const chained = sent.previous_response_id != null;
+		const sentInput = Array.isArray(sent.input) ? sent.input : undefined;
+		if (!chained && !sentInput) return {};
 		const head = this.#heads.get(wireModelKey(model));
 		// A fold made while the request was in flight replaced the head it sends.
 		if (!head || (fold && fold.promptHash !== head.promptHash)) return {};
@@ -2834,13 +2837,15 @@ export class SessionTools {
 			sentPrompt.foldedAtSeq === head.foldedAtSeq
 				? sentPrompt.prompt
 				: undefined;
+		// A chained request sends no leading run: its chain starts with the run its first full request sent.
+		if (chained || !sentInput) return kept && fold ? { sent: kept, override } : {};
 		if (!kept) {
-			const run = fold && sentSystemPromptRun(sent.input, fold.systemPrompt);
+			const run = fold && sentSystemPromptRun(sentInput, fold.systemPrompt);
 			if (run) this.#heads.set(head.modelKey, { ...head, sentSystemPrompt: run });
 			return { sent: run, override: run ? override : undefined };
 		}
 		const builtInput = isRecord(built) && Array.isArray(built.input) ? built.input : [];
-		const input = withSentSystemPrompt(sent.input, kept, builtInput);
+		const input = withSentSystemPrompt(sentInput, kept, builtInput);
 		return { payload: input && { ...sent, input }, sent: kept, override };
 	}
 
