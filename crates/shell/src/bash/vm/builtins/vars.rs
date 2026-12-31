@@ -2886,9 +2886,6 @@ pub fn declare(ctx: &mut Ctx<'_, '_>, args: &[BString], kind: DeclareKind) -> R 
 				// `declare PATH` and `declare -x PATH`; `export PATH` and
 				// `readonly PATH` keep it. bash tests the word as written:
 				// `declare ref` through `declare -n ref=PATH` keeps it too.
-				if !matches!(kind, DeclareKind::Export | DeclareKind::Readonly) {
-					flush_for_bash_search_var(ctx, written)?;
-				}
 			},
 			Some(value) if on.contains(Attrs::NAMEREF) && index.is_none() => {
 				// `declare -n ref=target`: the reference itself, never its
