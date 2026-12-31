@@ -43,6 +43,11 @@ export async function addWorktree(options: AddWorktreeOptions): Promise<void> {
 	// `.git` dir) as git does; worktrees from it get a plain checkout, having no work tree to clone.
 	const repository = vcs.requireGit(cwd, { gitDirs: true });
 	const worktreePath = path.resolve(cwd, options.path);
+	// An add of this path that was killed before it finished left a registration that says so, and maybe a tree. Both
+	// go first, before any branch is made; a registration that nothing proves abandoned is refused here.
+	for (const note of await repository.worktreeReclaimAbandoned(worktreePath)) {
+		console.error(chalk.dim(`note: ${note}`));
+	}
 	try {
 		const stat = await fs.stat(worktreePath);
 		const nonEmpty = !stat.isDirectory() || (await fs.readdir(worktreePath)).length > 0;
