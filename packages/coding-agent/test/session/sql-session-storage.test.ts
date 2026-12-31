@@ -1100,28 +1100,43 @@ describe("SqlSessionStorage (SQLite concurrency)", () => {
 		// The store set its busy timeout, so a collision here would block the thread for 5 s.
 		const [busy] = (await replacerClient.unsafe("PRAGMA busy_timeout")) as Array<{ timeout: number }>;
 		expect(busy?.timeout).toBe(5000);
+		// In one process a busy wait blocks the thread, so the client that holds the lock cannot go on: a
+		// collision waits out the whole busy timeout and then fails. With no busy timeout the same collision
+		// fails at once (SQLITE_BUSY, "database is locked"), so the row counts collisions instead of timing
+		// the trials, and a slow machine cannot fail it.
+		for (const client of [replacerClient, appenderClient]) await client.unsafe("PRAGMA busy_timeout = 0");
 		await replacer.writeText("/sessions/p/replaced.jsonl", "r0\n");
 		const lines: string[] = [];
-		let slowest = 0;
+		const collisions: string[] = [];
+		const wrong: string[] = [];
+		const failure = (step: string) => (error: unknown) => {
+			collisions.push(`trial ${step}: ${error instanceof Error ? error.message : String(error)}`);
+		};
 
 		for (let trial = 1; trial <= 20; trial++) {
 			const body = `r${trial} ${"😀".repeat(trial)}\n`;
 			const line = `a${trial}\n`;
 			const writer = appender.openWriter("/sessions/p/appended.jsonl");
-			const started = performance.now();
 			await Promise.all([
-				replacer.writeTextAtomic("/sessions/p/replaced.jsonl", body, {
-					expectedSize: replacer.statSync("/sessions/p/replaced.jsonl").size,
-				}),
-				writer.append(line),
+				replacer
+					.writeTextAtomic("/sessions/p/replaced.jsonl", body, {
+						expectedSize: replacer.statSync("/sessions/p/replaced.jsonl").size,
+					})
+					.catch(failure(`${trial} replace`)),
+				writer.append(line).catch(failure(`${trial} append`)),
 			]);
-			await writer.close();
-			slowest = Math.max(slowest, performance.now() - started);
+			await writer.close().catch(failure(`${trial} close`));
 			lines.push(line);
-			expect(await readStoredSession(replacerClient, "omp_session_files", "/sessions/p/replaced.jsonl")).toBe(body);
+			const stored = await readStoredSession(replacerClient, "omp_session_files", "/sessions/p/replaced.jsonl");
+			if (stored !== body) wrong.push(`trial ${trial}: replaced holds ${JSON.stringify(stored)}`);
 		}
 
-		expect(slowest).toBeLessThan(1000);
+		expect(collisions).toEqual([]);
+		expect(wrong).toEqual([]);
+		// Neither client went back to waiting: a busy timeout set again would hide a collision in a wait.
+		for (const client of [replacerClient, appenderClient]) {
+			expect(((await client.unsafe("PRAGMA busy_timeout")) as Array<{ timeout: number }>)[0]?.timeout).toBe(0);
+		}
 		expect(await readStoredSession(replacerClient, "omp_session_files", "/sessions/p/appended.jsonl")).toBe(
 			lines.join(""),
 		);
