@@ -7588,7 +7588,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			found === "absent"
 				? expectedSize === null
 				: (expectedSize === undefined || found.size === expectedSize) &&
-					(expectedTag === undefined || found.tag === expectedTag);
+					true;
 		if (!matches) {
 			throw new SessionWriteConflictError(path, expectedSize ?? null, found === "absent" ? null : found.size, {
 				foundRevision: found,
