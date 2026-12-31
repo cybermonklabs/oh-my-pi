@@ -393,6 +393,8 @@ export interface SingleResult {
 		attempt: number;
 		errorMessage: string;
 	};
+	/** The soft request budget, when the run crossed it: its report can be a wrap-up of unfinished work. */
+	crossedBudget?: number;
 	/** Output metadata for agent:// URL integration */
 	outputMeta?: { lineCount: number; charCount: number };
 	/** Bash jobs still running when the agent finished, now the parent's (`task.pendingJobs: handoff`). */
