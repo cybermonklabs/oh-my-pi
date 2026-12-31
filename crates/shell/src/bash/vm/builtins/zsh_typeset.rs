@@ -1220,7 +1220,8 @@ pub fn typeset(
 		return done(returnval);
 	}
 	for asg in &asgs {
-		let Some(pm) = px(ctx, |ex| params::getparam(ex, &asg.name))? else {
+		// zsh `gethashnode2`: an autoload stub is not loaded here.
+		let Some(pm) = px(ctx, |ex| params::getparam_noload(ex, &asg.name))? else {
 			return Ok(Outcome { status: 1, control: Control::DiscardAll });
 		};
 		if ops.isset(b'p') {

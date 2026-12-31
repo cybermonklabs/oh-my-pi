@@ -532,7 +532,7 @@ fn casemodify_mb(s: &[u8], how: CaseMod) -> Vec<u8> {
 				if c != '\0' && super::wcwidth::wcwidth(c) == 0 {
 					// zsh `IS_COMBINING`: part of the previous character.
 					c
-				} else if !c.is_alphanumeric() {
+				} else if !crate::bash::syntax::zsh::iswalnum(c) {
 					nextupper = true;
 					c
 				} else if nextupper {

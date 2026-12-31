@@ -299,3 +299,150 @@ fn print_p_expands_prompt_escapes() {
 	let (out, ..) = zsh(r#"print -P "%% %?""#);
 	assert_eq!(out, "% 0\n");
 }
+
+#[test]
+fn builtin_warns_of_no_such_builtin_before_its_redirections() {
+	// zsh 5.9 `execcmd_exec` (exec.c): `builtin NAME` with no enabled
+	// builtin NAME (a disabled one, a function, an alias or a program
+	// included) warns "no such builtin: NAME" with no command name
+	// (`zwarn`), status 1, and returns before the redirections are opened;
+	// the line goes on. The shell gave bash's "builtin: NAME: not a shell
+	// builtin" and opened them. The first case is a control, and so is
+	// `builtin true > /tmp/out`, which makes the file.
+	let e = "exists=$([[ -f /tmp/out ]] && print yes || print no)";
+	let miss = |n: &str| format!("zsh:1: no such builtin: {n}\n");
+	let cases: [(String, &str, String, i32); 10] = [
+		("builtin print -r x; print st=$?".into(), "x\nst=0\n", String::new(), 0),
+		("builtin nosuch; print st=$?".into(), "st=1\n", miss("nosuch"), 0),
+		("disable echo; builtin echo hi; print st=$?".into(), "st=1\n", miss("echo"), 0),
+		("f() { print f; }; builtin f; print st=$?".into(), "st=1\n", miss("f"), 0),
+		("builtin ls; print st=$?".into(), "st=1\n", miss("ls"), 0),
+		(format!("builtin true > /tmp/out; print st=$? {e}"), "st=0 exists=yes\n", String::new(), 0),
+		(
+			format!("builtin nosuch > /tmp/out; print st=$? {e}"),
+			"st=1 exists=no\n",
+			miss("nosuch"),
+			0,
+		),
+		("alias a=print; builtin a x; print st=$?".into(), "st=1\n", miss("a"), 0),
+		("builtin nosuch || print alt=$?; print end".into(), "alt=1\nend\n", miss("nosuch"), 0),
+		("setopt errexit; builtin nosuch; print after".into(), "", miss("nosuch"), 1),
+	];
+	for (src, out, err, st) in cases {
+		assert_eq!(super::zsh_mem(&src), (out.to_owned(), err, st), "{src}");
+	}
+	// bash 5.2 keeps its message.
+	assert_eq!(
+		super::run("builtin nosuch; echo st=$?"),
+		("st=1\n".into(), "bash: line 1: builtin: nosuch: not a shell builtin\n".into(), 0)
+	);
+}
+
+#[test]
+fn builtin_miss_after_each_precommand_opens_no_redirection() {
+	// zsh 5.9 `execcmd_exec`'s precommand walk (exec.c): the word after
+	// `builtin` is looked up among the builtins alone, also after `exec`
+	// (and its options), after a second `builtin` or after `-`, and when it
+	// is an option word such as `--` or `-x`, which zsh names. A miss warns
+	// and returns before the redirections are opened: the file keeps its
+	// text, and the shell goes on after `exec`. After `builtin -`, `builtin
+	// noglob` or `builtin command` the next word is an ordinary command.
+	// Once `exec` is seen, the option words after each later modifier are
+	// exec's. The shell checked only `builtin NAME` at the start: it
+	// emptied the file for the others, took `--` as the end of the options
+	// and `-x` as a bad option, stopped after `exec builtin nosuch`, and
+	// named `-` after `builtin`. The first three cases are controls.
+	let keep = "print keep >/tmp/out; ";
+	let show = r#"; print -r -- st=$? "<$(</tmp/out)>""#;
+	let miss = |n: &str| format!("zsh:1: no such builtin: {n}\n");
+	let lost = || "zsh:1: command not found: nosuch\n".to_owned();
+	let cases: [(String, &str, String); 20] = [
+		(format!("{keep}builtin true >/tmp/out{show}"), "st=0 <>\n", String::new()),
+		(format!("{keep}builtin - true >/tmp/out{show}"), "st=0 <>\n", String::new()),
+		(format!("{keep}builtin nosuch >/tmp/out{show}"), "st=1 <keep>\n", miss("nosuch")),
+		// After `exec`, `builtin` or `-`.
+		(format!("{keep}(exec builtin nosuch >/tmp/out){show}"), "st=1 <keep>\n", miss("nosuch")),
+		(format!("{keep}(exec -l builtin nosuch >/tmp/out){show}"), "st=1 <keep>\n", miss("nosuch")),
+		(
+			format!("{keep}(exec -a x builtin nosuch >/tmp/out){show}"),
+			"st=1 <keep>\n",
+			miss("nosuch"),
+		),
+		(format!("{keep}exec builtin -- nosuch >/tmp/out{show}"), "st=1 <keep>\n", miss("nosuch")),
+		(format!("{keep}builtin builtin nosuch >/tmp/out{show}"), "st=1 <keep>\n", miss("nosuch")),
+		(
+			format!("{keep}(builtin exec builtin nosuch >/tmp/out){show}"),
+			"st=1 <keep>\n",
+			miss("nosuch"),
+		),
+		(format!("{keep}- builtin nosuch >/tmp/out{show}"), "st=1 <keep>\n", miss("nosuch")),
+		(
+			format!("{keep}builtin nocorrect nosuch >/tmp/out{show}"),
+			"st=1 <keep>\n",
+			miss("nocorrect"),
+		),
+		("exec builtin nosuch; print st=$?".into(), "st=1\n", miss("nosuch")),
+		("exec builtin -- true; print st=$?".into(), "", String::new()),
+		// An option word is a name.
+		(format!("{keep}builtin -- nosuch >/tmp/out{show}"), "st=1 <keep>\n", miss("--")),
+		("builtin -- true; print st=$?".into(), "st=1\n", miss("--")),
+		("builtin -x true; print st=$?".into(), "st=1\n", miss("-x")),
+		// After `builtin -`, `builtin noglob` or `builtin command`: a command.
+		("builtin - nosuch; print st=$?".into(), "st=127\n", lost()),
+		("builtin noglob nosuch; print st=$?".into(), "st=127\n", lost()),
+		("builtin command nosuch; print st=$?".into(), "st=127\n", lost()),
+		// `POSIX_BUILTINS`: `command` does not end the walk.
+		(
+			format!("setopt posixbuiltins; {keep}command builtin nosuch >/tmp/out{show}"),
+			"st=1 <keep>\n",
+			miss("nosuch"),
+		),
+	];
+	for (src, out, err) in cases {
+		assert_eq!(super::zsh_mem(&src), (out.to_owned(), err, 0), "{src}");
+	}
+}
+
+#[test]
+fn exec_and_dash_report_a_missing_command_as_any_command() {
+	// zsh 5.9 `execute` reports a name it does not find after `exec`,
+	// `exec -l`, `exec -a` or the `-` modifier as it reports any command
+	// ("command not found"), and looks a name with no slash up in the path
+	// alone: a directory of the name in the working directory is not found
+	// either. The shell gave bash's "exec: NAME: not found", and "cannot
+	// execute: Is a directory" (126) for the directory. The first case is
+	// a control.
+	let lost = |n: &str| format!("zsh:1: command not found: {n}\n");
+	let cases: [(&str, &str, String); 6] = [
+		("- true; print st=$?", "st=0\n", String::new()),
+		("- nosuch; print st=$?", "st=127\n", lost("nosuch")),
+		("(exec nosuch); print st=$?", "st=127\n", lost("nosuch")),
+		("(exec -l nosuch); print st=$?", "st=127\n", lost("nosuch")),
+		("(exec -a x nosuch); print st=$?", "st=127\n", lost("nosuch")),
+		("cd /; - tmp; print st=$?", "st=127\n", lost("tmp")),
+	];
+	for (src, out, err) in cases {
+		assert_eq!(super::zsh_mem(src), (out.to_owned(), err, 0), "{src}");
+	}
+}
+
+#[test]
+fn builtin_miss_shows_the_word_as_zsh_nice_formats_it() {
+	// zsh 5.9 `zerrmsg` prints the word of "no such builtin" through
+	// `nicezputs`: a tab as `\t`, a byte above ASCII that starts no
+	// character as `\M-^?`, or as it is under `PRINT_EIGHT_BIT`. The shell
+	// printed the tab as it is and put U+FFFD in place of the byte. The
+	// first case is a control.
+	let cases: [(&str, &[u8]); 4] = [
+		("builtin nosuch; print st=$?", b"zsh:1: no such builtin: nosuch\n"),
+		(r"builtin $'missing\tname'; print st=$?", b"zsh:1: no such builtin: missing\\tname\n"),
+		(r"builtin $'no\xffx'; print st=$?", b"zsh:1: no such builtin: no\\M-^?x\n"),
+		(
+			r"setopt printeightbit; builtin $'no\xffx'; print st=$?",
+			b"zsh:1: no such builtin: no\xffx\n",
+		),
+	];
+	for (src, err) in cases {
+		assert_eq!(super::zsh_raw(src), (b"st=1\n".to_vec(), err.to_vec(), 0), "{src}");
+	}
+}
