@@ -16,6 +16,7 @@ import type { DaemonClient } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import { runEvalWait } from "@oh-my-pi/pi-coding-agent/eval/handle-bridge";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { USER_AWAIT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-awaits";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { IdleRecord } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
@@ -1383,6 +1384,38 @@ describe("wait", () => {
 			expect(await idleText(childWait())).toContain(OWES_NONE);
 			// A wake relay asks for no reply back.
 			expect(IrcBus.global().unansweredSends("Main", 0)).toHaveLength(wakeRelay ? 0 : 1);
+		});
+
+		test("a question still being delivered to a parked agent keeps the caller's wait blocking for its reply", async () => {
+			AgentLifecycleManager.resetGlobalForTests();
+			const registry = AgentRegistry.global();
+			const main = new LiveSession();
+			const revived = new LiveSession();
+			const gate = Promise.withResolvers<void>();
+			registry.register({ id: "Main", displayName: "Main", kind: "main", session: main.session, status: "running" });
+			registry.register({ id: "Parked", displayName: "Parked", kind: "sub", session: null, status: "parked" });
+			AgentLifecycleManager.global().adopt("Parked", {
+				idleTtlMs: 0,
+				revive: async () => {
+					await gate.promise;
+					return revived.session;
+				},
+			});
+			const asking = send("Main", "Parked", "which codeword?");
+			try {
+				const waiting = waitAs("Main");
+				expect(await stillPending(waiting)).toBe(true);
+				gate.resolve();
+				expect((await asking).outcome).toBe("revived");
+				expect(revived.delivered).toMatchObject([{ from: "Main", body: "which codeword?" }]);
+				expect(await stillPending(waiting)).toBe(true);
+				await send("Parked", "Main", "heliotrope");
+				expect(await received(waiting, main)).toMatchObject([{ from: "Parked", body: "heliotrope" }]);
+			} finally {
+				gate.resolve();
+				await asking;
+				AgentLifecycleManager.resetGlobalForTests();
+			}
 		});
 
 		test("blocks for a second question asked in the same millisecond its first was answered", async () => {
