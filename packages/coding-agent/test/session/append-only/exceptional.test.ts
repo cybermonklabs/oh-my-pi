@@ -111,11 +111,13 @@ inventory(
 	"credential tools: exceptional first",
 	() => credentialRow({ ...MCP_SERVER, headers: { Authorization: `Bearer ${MCP_CREDENTIAL}` } }, true),
 	APPEND_ONLY_TARGETS,
+	"release 2: the head is recorded when the credential request is sent; the requests that follow are the same as in 18.18.6",
 );
 inventory(
 	"credential tools: effort changes on the exceptional request",
 	() => credentialRow({ ...MCP_SERVER, authorization: MCP_CREDENTIAL }, false, true),
 	APPEND_ONLY_TARGETS,
+	"release 2: the credential request gets its low effort from a configuration update item, not from `reasoning`",
 );
 
 /** A forced named tool on a host that takes only string `tool_choice` values. */
@@ -290,6 +292,7 @@ inventory(
 		};
 	},
 	APPEND_ONLY_TARGETS,
+	"release 2: the head is recorded when the request is sent, not at its first accepted event",
 );
 
 /**
@@ -356,6 +359,91 @@ inventory(
 	APPEND_ONLY_TARGETS,
 );
 
+/** A vendor prompt's line for each tool: a hook renders the lines for the tools the session has into block 0. */
+const TOOL_ADVICE: readonly (readonly [tool: string, line: string])[] = [
+	["ask", "Ask the user when a choice is theirs."],
+	["bash", "Run commands in the shell tool."],
+	["edit", "Change files with the edit tool."],
+	["eval", "Run code cells with the eval tool."],
+	["glob", "Find files by name with the glob tool."],
+	["grep", "Search file contents with the grep tool."],
+	["read", "Read files with the read tool."],
+	["task", "Give independent work to subagents."],
+	["todo", "Track the steps of the work in the todo list."],
+	["write", "Create new files with the write tool."],
+];
+const ADVICE_HEADING = "# Tool advice\n";
+const ADVICE_END = "\n\n# Session prompt\n";
+
+/** `text` with the advice for `tools` in front, in place of the advice an earlier rendering put there. */
+function withToolAdvice(text: string, tools: readonly string[]): string {
+	const end = text.startsWith(ADVICE_HEADING) ? text.indexOf(ADVICE_END) : -1;
+	const base = end < 0 ? text : text.slice(end + ADVICE_END.length);
+	const advice = TOOL_ADVICE.filter(([tool]) => tools.includes(tool)).map(([, line]) => `- ${line}`);
+	return `${ADVICE_HEADING}${advice.join("\n")}${ADVICE_END}${base}`;
+}
+
+inventory(
+	"payload hook renders the leading developer item from the active tools, and a tool goes",
+	() => {
+		const renders: { grep: boolean; text: string }[] = [];
+		// Each mode binds `pi.getActiveTools()` to the session's enabled tools; these sessions bind no mode.
+		let activeTools: () => string[] = () => [];
+		const extension: ExtensionFactory = pi => {
+			pi.on("before_provider_request", event => {
+				const payload = event.payload as WireRequest;
+				// Block 0 leads a full request; a delta request starts with new items.
+				if (payload.previous_response_id !== undefined) return undefined;
+				const [lead, ...rest] = payload.input ?? [];
+				const tools = activeTools();
+				const edited = withLeadText(lead, text => {
+					const rendered = withToolAdvice(text, tools);
+					renders.push({ grep: tools.includes("grep"), text: rendered });
+					return rendered === text ? undefined : rendered;
+				});
+				return edited ? { ...payload, input: [edited, ...rest] } : undefined;
+			});
+		};
+		return {
+			count: 3,
+			customPrefix: true,
+			options: { extensions: [extension], toolNames: ["read", "bash", "grep"] },
+			async drive({ session }) {
+				activeTools = () => session.getEnabledToolNames();
+				await session.prompt("First turn.");
+				await session.setActiveToolsByName(["read", "bash"]);
+				await session.prompt("Turn after grep goes.");
+			},
+			// A delta request sends no block 0; the full request after a resume does.
+			reopen: {
+				options: { extensions: [extension], toolNames: ["read", "bash"] },
+				async drive({ session }) {
+					activeTools = () => session.getEnabledToolNames();
+					await session.prompt("Turn after resuming.");
+				},
+			},
+			assert(requests) {
+				const [first, ...later] = logical(requests);
+				// The hook saw the tool change: each render after request 1 lacks the grep line.
+				const [firstRender, ...laterRenders] = renders;
+				expect(firstRender?.grep, "the hook rendered request 1's block 0 with grep").toBe(true);
+				expect(leadingDeveloperTexts(first!)[0], "request 1 sent the hook's render").toBe(firstRender?.text);
+				expect(laterRenders.length, "the hook rendered block 0 again after grep went").toBeGreaterThan(0);
+				for (const render of laterRenders) {
+					expect(render.grep, "the hook saw grep go").toBe(false);
+					expect(render.text, "the hook's render after grep went").not.toBe(firstRender?.text);
+				}
+				for (const [index, request] of later.entries()) {
+					expect(request.input?.[0], `request ${index + 2} replaced the kept developer item`).toEqual(
+						first!.input?.[0],
+					);
+				}
+			},
+		};
+	},
+	APPEND_ONLY_TARGETS,
+);
+
 inventory(
 	"payload hook removes the leading developer items",
 	() => {
@@ -392,6 +480,7 @@ inventory(
 		};
 	},
 	APPEND_ONLY_TARGETS,
+	"release 2: the head is recorded when the request is sent, before the hook removes the system prompt",
 );
 
 /** A hook that leaves the first request alone and rewrites every later one with `rewrite`. */
