@@ -24,6 +24,7 @@
 ### Fixed
 
 - Returning to an Anthropic model after a long stretch on another model can reuse the earlier cached prompt when its contents are unchanged.
+- Returning to an Anthropic model can now reuse the earlier cached prompt when the provider reports several eligible thinking-block drops.
 
 ## [19.9.0] - 2026-12-29
 
