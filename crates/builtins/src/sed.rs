@@ -9245,6 +9245,11 @@ pub fn process_all_files(
 		context.input_name.clone_from(path);
 		context.looked_past_input = false;
 		process_file(commands.clone(), &mut reader, output, context, host)?;
+		// A cancelled run stopped inside this file: what it read so far must
+		// not replace the whole file.
+		if context.in_place && host.is_cancelled() {
+			break;
+		}
 		// A pending `N` at the end of a file read ahead into the next one.
 		context.looked_past_input |= context.input_action.is_some();
 
@@ -11708,6 +11713,29 @@ mod tests {
 			let out = std::fs::read_to_string(dir.path().join("out")).unwrap();
 			assert_eq!(out.len(), written.len(), "{args:?}");
 			assert_eq!(out, written, "{args:?}");
+		}
+	}
+
+	/// A cancel leaves the files of `sed -i` that it had not finished as they
+	/// were, and no temporary file beside them.
+	#[test]
+	fn a_cancelled_in_place_edit_replaces_no_file() {
+		for args in [&["-i", "s/a/b/"][..], &["-i.bak", "s/a/b/"], &["-n", "-i", "p"]] {
+			let dir = tempfile::tempdir().unwrap();
+			let names = ["one", "two", "three"];
+			for name in names {
+				std::fs::write(dir.path().join(name), "a\na\n").unwrap();
+			}
+			let (mut host, _capture) = crate::host::Host::for_test("sed", "", dir.path());
+			host.cancel_for_test();
+			let argv = ["sed"].iter().chain(args).chain(&names);
+			let parsed = <Sed as clap::Parser>::try_parse_from(argv).unwrap();
+			crate::host::run_caught::<Sed>(parsed, &mut host);
+			for name in names {
+				let kept = std::fs::read_to_string(dir.path().join(name)).unwrap();
+				assert_eq!(kept, "a\na\n", "{args:?} {name}");
+			}
+			assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), names.len(), "{args:?}");
 		}
 	}
 
