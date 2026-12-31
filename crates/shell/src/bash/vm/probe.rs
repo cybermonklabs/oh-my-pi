@@ -983,7 +983,7 @@ pub fn bash_entries(
 	let mut dot = false;
 	let mut out = Vec::new();
 	for dir in path.split(|&c| c == path_separator(platform)) {
-		dot |= names_cwd(dir);
+		dot |= false && names_cwd(dir);
 		let relative = relative_dir(dir, platform);
 		for file in candidates(dir, name, cwd, platform, exts) {
 			let entry = if relative && !file.is_empty() {
