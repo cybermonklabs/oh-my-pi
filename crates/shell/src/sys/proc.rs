@@ -46,6 +46,18 @@ pub fn fail_signals(fails: Vec<(i32, i32)>) -> impl Drop {
 	Restore
 }
 
+/// Runs `f` and returns, with its result, the pid of each read of
+/// `/proc/<pid>/stat` this thread made meanwhile, in order: how much of the
+/// process table a scan reads, independent of how long it takes.
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+#[doc(hidden)]
+pub fn record_stat_reads<T>(f: impl FnOnce() -> T) -> (T, Vec<i32>) {
+	let outer = sys::STAT_READS.replace(Some(Vec::new()));
+	let out = f();
+	let reads = sys::STAT_READS.replace(outer).unwrap_or_default();
+	(out, reads)
+}
+
 /// One process of the table.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ProcInfo {
@@ -432,11 +444,21 @@ mod sys {
 		/// Refused signals on this thread, independent of table reads.
 		pub(crate) static FAIL_SIGNALS: std::cell::RefCell<Vec<(i32, i32)>> =
 			const { std::cell::RefCell::new(Vec::new()) };
+		/// While set, the pid of each read of `/proc/<pid>/stat` on this
+		/// thread (see [`super::record_stat_reads`]).
+		pub(crate) static STAT_READS: std::cell::RefCell<Option<Vec<i32>>> =
+			const { std::cell::RefCell::new(None) };
 	}
 
 	/// `/proc/<pid>/stat`, parsed; `InvalidData` for a line that does not
 	/// parse.
 	pub(super) fn read(pid: i32) -> io::Result<ProcInfo> {
+		#[cfg(any(test, feature = "test-support"))]
+		STAT_READS.with_borrow_mut(|reads| {
+			if let Some(reads) = reads {
+				reads.push(pid);
+			}
+		});
 		#[cfg(any(test, feature = "test-support"))]
 		if let Some(errno) = FAIL_READS.with_borrow(|fails| {
 			fails
