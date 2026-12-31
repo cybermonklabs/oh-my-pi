@@ -57,7 +57,7 @@ it("counts a session's user turns without reading an older body back twice", asy
 
 	const newest = session.getEntry(`u${OLDER_TURNS + 2}`);
 	if (newest?.type !== "message" || newest.message.role !== "user") throw new Error("newest question missing");
-	newest.message.content = "...";
+	Object.assign(newest.message, { content: "..." });
 	invalidateMessageCache(newest.message);
 	expect(countUserTurns(session.getEntries())).toBe(OLDER_TURNS + 1);
 	await session.close();
