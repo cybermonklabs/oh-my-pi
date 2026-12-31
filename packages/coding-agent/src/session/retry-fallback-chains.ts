@@ -15,7 +15,6 @@ import {
 } from "../config/model-resolver";
 import { getRoleInfo, isKindRole } from "../config/model-roles";
 
-import type { InitialRetryFallbackState } from "./agent-session-types";
 import { cfgRetryFallbackChains, cfgRetryFallbackRevertPolicy, type RetrySettings } from "./settings";
 
 /** Configured fallback chains keyed by role or model selector. */
@@ -51,18 +50,6 @@ export interface RetryFallbackResolutionContext {
 	chains: RetryFallbackChains;
 	getModelRole(role: string): string | undefined;
 	modelLookup: RetryFallbackModelLookup;
-}
-
-/** Active retry fallback state retained until the primary can be restored. */
-export interface ActiveRetryFallbackState extends InitialRetryFallbackState {
-	lastAppliedFallbackThinkingLevel: ConfiguredThinkingLevel | undefined;
-	pinned: boolean;
-	/**
-	 * Set once a turn on the fallback target settles successfully. Until then the
-	 * switch is only a routing decision — nothing has been produced by the new
-	 * model, so no observer may report the run as having used it.
-	 */
-	served?: boolean;
 }
 
 /** The model a usage fallback stands in for, as the session's status shows it. */
@@ -113,11 +100,30 @@ export interface PickedModel {
 const RETRY_BACKOFF_MAX_DELAY_MS = 8_000;
 const RETRY_BACKOFF_JITTER_RATIO = 0.25;
 
+/** Exponential backoff for `attempt`, capped; the jitter policies below shape it. */
+function cappedRetryBackoffMs(baseDelayMs: number, attempt: number): number {
+	return Math.min(Math.max(0, baseDelayMs) * 2 ** Math.max(0, attempt - 1), RETRY_BACKOFF_MAX_DELAY_MS);
+}
+
 /** Calculates capped exponential retry delay with downward jitter. */
 export function calculateRetryBackoffDelayMs(baseDelayMs: number, attempt: number): number {
-	const cappedDelayMs = Math.min(Math.max(0, baseDelayMs) * 2 ** Math.max(0, attempt - 1), RETRY_BACKOFF_MAX_DELAY_MS);
-	const jitter = 1 - Math.random() * RETRY_BACKOFF_JITTER_RATIO;
-	return cappedDelayMs * jitter;
+	return cappedRetryBackoffMs(baseDelayMs, attempt) * (1 - Math.random() * RETRY_BACKOFF_JITTER_RATIO);
+}
+
+/**
+ * Capped exponential retry delay with **full** jitter: uniform over
+ * `[0, cap)` rather than the narrow `[0.75, 1]` band
+ * {@link calculateRetryBackoffDelayMs} uses.
+ *
+ * For a retry every session of a fleet reaches at the same instant — a shared
+ * gateway restarting drops every open stream in the same millisecond — the
+ * narrow band concentrates the replay into a window a quarter of the delay
+ * wide, which is a wall for the host coming back up. Full jitter spreads the
+ * same requests across the whole window. Only right where the delay is a
+ * plain backoff with no provider-stated timing to honour.
+ */
+export function calculateFullJitterRetryDelayMs(baseDelayMs: number, attempt: number): number {
+	return cappedRetryBackoffMs(baseDelayMs, attempt) * Math.random();
 }
 
 /** Parses a configured retry fallback selector. */
@@ -221,6 +227,11 @@ export interface RetryFallbackRole {
 	primary: string;
 	/** Fallback selectors walked after the primary; empty explicitly disables fallbacks. */
 	chain: string[];
+	/**
+	 * The session's own model walks this chain and no other (`exclusiveRetryFallbackRole`). Settings cannot hold it,
+	 * so installing the role ignores it; `session_init` stores it for cold revival.
+	 */
+	exclusive?: true;
 }
 
 /** Reads the primary and chain installed for `role`, including an explicitly empty chain. */

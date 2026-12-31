@@ -25,6 +25,7 @@ import {
 	markTextFrames,
 	clampProviderContextImages,
 } from "@oh-my-pi/pi-coding-agent/session/provider-image-budget";
+import { freezeAndMeasure } from "@oh-my-pi/pi-coding-agent/session/cold-entry-store";
 import { restoreEnvValue } from "../helpers/settings-test-state";
 
 const SPEC_BASE = {
@@ -300,6 +301,12 @@ describe("provider context image budgets", () => {
 		const images = (indices: number[]) => ctx(indices.map(i => user([text(`text-${i}`), image(`image-${i}`)], i)));
 		const all = seq(13, i => i);
 		const kept = seq(9, i => `image-${i + 4}`);
+
+		it("clamps images whose stored blocks were read back frozen", () => {
+			const cold = images(all);
+			freezeAndMeasure(cold.messages);
+			expect(imageData(clampProviderContextImages(cold, UMANS_MODEL, undefined, new Set<string>()))).toEqual(kept);
+		});
 
 		it("never brings an evicted image back when a request carries fewer images", () => {
 			const evicted = new Set<string>();
@@ -605,7 +612,7 @@ describe("provider context image budgets", () => {
 		expect(clampProviderContextImageBytes(context, model)).toBe(context);
 	});
 
-	const frame = (fill: string) => image(fill.repeat(1_600_000));
+	const frame = (fill: string) => image(fill.repeat(3_000_000));
 	it.each([
 		["ANTHROPIC_BASE_URL", { ANTHROPIC_BASE_URL: "https://anthropic-proxy.example/v1" }],
 		[
@@ -625,9 +632,9 @@ describe("provider context image budgets", () => {
 			expect(capArchiveFrameBytes(context, ANTHROPIC_MODEL)).toBe(context);
 			Object.assign(Bun.env, reroute);
 			expect(clampProviderContextImageBytes(context, ANTHROPIC_MODEL)).toBe(context);
-			// The proxy's 3 MB frame budget keeps only the newest frame.
+			// The proxy's default 5.7 MB frame budget keeps only the newest frame.
 			expect(imageData(capArchiveFrameBytes(context, ANTHROPIC_MODEL))).toEqual([
-				"C".repeat(1_600_000),
+				"C".repeat(3_000_000),
 				HALF_ANTHROPIC_IMAGE_BUDGET,
 				HALF_ANTHROPIC_IMAGE_BUDGET,
 			]);

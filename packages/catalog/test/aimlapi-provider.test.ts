@@ -30,6 +30,30 @@ describe("AIML API built-in provider", () => {
 	});
 
 	test.each([
+		{ listing: "listed under the same prefix", siblingListed: true },
+		{ listing: "not listed", siblingListed: false },
+	])(
+		"offers a listing under its own prefix as its catalog row, sent as listed, its effort variant $listing",
+		async ({ siblingListed }) => {
+			// The bundled row routes its efforts to the bare `-thinking` variant: a route goes out under
+			// the id the gateway listed, and one to an unlisted variant is dropped.
+			const id = "baidu/ernie-4-5-21b-a3b";
+			const listed = `aimlapi/${id}`;
+			const { fetch } = listFetch(siblingListed ? [{ id: listed }, { id: `${listed}-thinking` }] : [{ id: listed }]);
+			const testKey = "aiml-test-key";
+			const options = aimlApiModelManagerOptions({ apiKey: testKey, baseUrl: "https://gw.example/v1", fetch });
+			const models = (await options.fetchDynamicModels?.()) ?? [];
+			const model = models.find(row => row.id === id);
+
+			expect(models.map(row => row.id).sort()).toEqual(siblingListed ? [id, `${id}-thinking`] : [id]);
+			expect(model?.requestModelId).toBe(listed);
+			const routed = new Set(Object.values(model?.thinking?.effortRouting ?? {}));
+			expect(routed.has(`${listed}-thinking`)).toBe(siblingListed);
+			expect([...routed].filter(wireId => !wireId?.startsWith("aimlapi/"))).toEqual([]);
+		},
+	);
+
+	test.each([
 		["alibaba/qwen-image", false],
 		["gpt-4o-mini-tts", false],
 		["google/veo-3.1-first-last-image-to-video", false],

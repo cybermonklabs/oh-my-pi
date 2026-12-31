@@ -27,6 +27,31 @@ import { sanitizeText } from "./sanitize-text";
 import { setTerminalOutputRedirectTarget } from "./terminal-output-guard";
 import { drainModuleLoadEvents, type ModuleLoadEvent, stopModuleLoadTiming, timingModeIncludes } from "./timing-buffer";
 import { isRecord } from "./type-guards";
+
+/** Format a caught value without relying on its getters or coercion to succeed. */
+export function describeThrown(
+	error: unknown,
+	options?: Readonly<{ includeStack?: boolean; useString?: boolean }>,
+): { message: string; stack?: string } {
+	let message = "<unprintable thrown value>";
+	let isError = false;
+	try {
+		isError = error instanceof Error;
+		message = String(isError && !options?.useString ? (error as Error).message : error);
+	} catch {
+		// A thrown value can itself throw during formatting.
+	}
+	if (options?.includeStack && isError) {
+		try {
+			const stack: unknown = (error as Error).stack;
+			if (typeof stack === "string") return { message, stack };
+		} catch {
+			// A broken stack getter should not discard the message.
+		}
+	}
+	return { message };
+}
+
 /** Severity names accepted by the centralized logger. */
 export type LogLevel = "error" | "warn" | "info" | "debug";
 

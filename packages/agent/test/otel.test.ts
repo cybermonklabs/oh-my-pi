@@ -14,16 +14,25 @@ import {
 	type GatewayResponseCacheStatus,
 	GenAIAttr,
 	GenAIOperation,
+	instrumentedCompleteSimple,
 	OpenAIAttr,
 	OmpGenAIAttr,
 	SemconvAttr,
 	recordHandoff,
+	recordJudgmentTelemetry,
 	recordManualChatTelemetry,
 	resolveTelemetry,
 	type TelemetryHookContext,
 } from "@oh-my-pi/pi-agent-core/telemetry";
 import type { AgentLoopConfig, AgentMessage, AgentTool, StreamFn } from "@oh-my-pi/pi-agent-core/types";
-import type { AssistantMessageEvent, Message, Usage } from "@oh-my-pi/pi-ai";
+import {
+	type ApiKey,
+	type ApiKeyResolver,
+	type AssistantMessageEvent,
+	isApiKeyResolver,
+	type Message,
+	type Usage,
+} from "@oh-my-pi/pi-ai";
 import {
 	createMockModel,
 	type MockModel,
@@ -517,6 +526,125 @@ describe("agent-loop OTEL instrumentation", () => {
 			[OmpGenAIAttr.CostOutputUsd]: 0.22,
 		});
 	});
+
+	it("records the raw provider id next to the normalized provider name", async () => {
+		const { chat } = await run([{ content: ["ok"] }], {}, { model: { id: "gpt-codex", provider: "openai-codex" } });
+		expect(chat?.attributes[GenAIAttr.ProviderName]).toBe("openai");
+		expect(chat?.attributes[OmpGenAIAttr.ProviderId]).toBe("openai-codex");
+	});
+
+	it.each<[string, ApiKey | undefined, string]>([
+		["a subscription login", () => ({ apiKey: "access-token", credentialType: "oauth" }), "subscription_oauth"],
+		[
+			"an Anthropic Console login",
+			() => ({ apiKey: "sk-ant-oat01-console", credentialType: "oauth", loginProvider: "anthropic-console" }),
+			"console_oauth",
+		],
+		["a stored API key", () => ({ apiKey: "sk-live", credentialType: "api_key" }), "api_key"],
+		["an Anthropic OAuth token passed as a key", "sk-ant-oat01-abc", "subscription_oauth"],
+		["a bearer with no provenance", "sk-plain", "unknown"],
+		["no credential", undefined, "unknown"],
+	])("classifies the chat span auth kind for %s", async (_label, apiKey, expected) => {
+		const { chat } = await run([{ content: ["ok"] }], { getApiKey: () => apiKey });
+		expect(chat?.attributes[OmpGenAIAttr.AuthKind]).toBe(expected);
+	});
+
+	it("records the credential a provider rotated to mid-request", async () => {
+		const resolver: ApiKeyResolver = ({ error }) =>
+			error === undefined
+				? { apiKey: "access-token", credentialType: "oauth" }
+				: { apiKey: "sk-fallback", credentialType: "api_key" };
+		// Like a provider's auth retry: the first bearer fails, so it resolves a sibling.
+		const rotating =
+			(mock: MockModel): StreamFn =>
+			(model, ctx, options) => {
+				const out = new AssistantMessageEventStream();
+				void (async () => {
+					const key = options?.apiKey;
+					if (isApiKeyResolver(key)) {
+						await key({ lastChance: false, error: undefined });
+						await key({ lastChance: true, error: new Error("401") });
+					}
+					for await (const event of mock.stream(model, ctx, options)) out.push(event);
+				})();
+				return out;
+			};
+		const { chat } = await run([{ content: ["ok"] }], { getApiKey: () => resolver }, { stream: rotating });
+		expect(chat?.attributes[OmpGenAIAttr.AuthKind]).toBe("api_key");
+	});
+
+	it("records the auth kind a oneshot's resolver used", async () => {
+		const mock = createMockModel({ id: "oneshot-model", provider: "anthropic" });
+		await instrumentedCompleteSimple(
+			mock.model,
+			{ systemPrompt: [], messages: [] },
+			{ apiKey: () => ({ apiKey: "sk-ant-oat01-oneshot", credentialType: "oauth" }) },
+			{
+				telemetry: resolveTelemetry({}, "conv-1"),
+				oneshotKind: "test",
+				completeImpl: async (model, _ctx, options) => {
+					if (isApiKeyResolver(options.apiKey)) await options.apiKey({ lastChance: false, error: undefined });
+					return {
+						role: "assistant",
+						content: [{ type: "text", text: "ok" }],
+						api: model.api,
+						provider: model.provider,
+						model: model.id,
+						usage: fullUsage({ input: 1, output: 1, totalTokens: 2 }),
+						stopReason: "stop",
+						timestamp: Date.now(),
+					};
+				},
+			},
+		);
+		expect(findSpan("chat oneshot-model")?.attributes[OmpGenAIAttr.AuthKind]).toBe("subscription_oauth");
+	});
+
+	it("records the auth kind on manual chat spans, unknown when the caller does not name it", async () => {
+		const telemetry = resolveTelemetry({}, "manual-conv");
+		const model = createMockModel({ id: "mock-model", provider: "mock-provider" });
+		await recordManualChatTelemetry(telemetry, { model, authKind: "console_oauth" });
+		expect(findSpan("chat mock-model")?.attributes[OmpGenAIAttr.AuthKind]).toBe("console_oauth");
+
+		exporter.reset();
+		await recordManualChatTelemetry(telemetry, { model });
+		expect(findSpan("chat mock-model")?.attributes[OmpGenAIAttr.AuthKind]).toBe("unknown");
+	});
+
+	it("records raw provider id, auth kind and cache-write lifetimes on judgment spans", async () => {
+		await recordJudgmentTelemetry(resolveTelemetry({}, "conv-1"), {
+			provider: "openai-codex",
+			model: "gpt-judge",
+			purpose: "find",
+			usage: fullUsage({ input: 1, output: 1, cacheWrite: 100, totalTokens: 102, cttl: { ephemeral1h: 100 } }),
+			stopReason: "stop",
+			startTime: Date.now(),
+			authKind: "subscription_oauth",
+		});
+		expect(findSpan("judgment gpt-judge")?.attributes).toMatchObject({
+			[GenAIAttr.ProviderName]: "openai",
+			[OmpGenAIAttr.ProviderId]: "openai-codex",
+			[OmpGenAIAttr.AuthKind]: "subscription_oauth",
+			[GenAIAttr.UsageCacheCreationEphemeral5mInputTokens]: 0,
+			[GenAIAttr.UsageCacheCreationEphemeral1hInputTokens]: 100,
+		});
+	});
+
+	it.each<[string, Usage["cttl"], number | undefined, number | undefined]>([
+		["5-minute and 1-hour writes", { ephemeral5m: 600, ephemeral1h: 400 }, 600, 400],
+		// Untiered writes (1000 - 400) bill at the 5-minute rate.
+		["1-hour writes and an untiered rest", { ephemeral1h: 400 }, 600, 400],
+		["writes with no lifetimes", undefined, undefined, undefined],
+	])(
+		"splits cache writes by lifetime the way the catalog prices them: %s",
+		async (_label, cttl, fiveMinute, oneHour) => {
+			const usage = { input: 10, output: 5, cacheWrite: 1000, totalTokens: 1015, ...(cttl ? { cttl } : {}) };
+			const { chat } = await run([{ content: ["ok"], usage }]);
+			expect(chat?.attributes[GenAIAttr.UsageCacheCreationInputTokens]).toBe(1000);
+			expect(chat?.attributes[GenAIAttr.UsageCacheCreationEphemeral5mInputTokens]).toBe(fiveMinute);
+			expect(chat?.attributes[GenAIAttr.UsageCacheCreationEphemeral1hInputTokens]).toBe(oneHour);
+		},
+	);
 
 	it("applies dynamic attributes, normalization hooks, and cost deltas", async () => {
 		const deltas: unknown[] = [];

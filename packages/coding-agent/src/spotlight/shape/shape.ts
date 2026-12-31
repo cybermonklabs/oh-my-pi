@@ -378,8 +378,8 @@ function cutTarget(run: Run, view: View): { url: string; spans: Span[] | null } 
 
 /** Stands in the shaped text for the saved copy's URL until the copy is written; no tool output holds it. */
 const PENDING_COPY = "\u0000spotlight-copy\u0000";
-/** What the savings gate counts {@link PENDING_COPY} as: a session spill's URL, the size it ships with. */
-const COUNTED_COPY = spillUrl(100);
+/** What the savings gate counts {@link PENDING_COPY} as: a session spill's URL with an id of 16 digits, as new ids have. */
+const COUNTED_COPY = spillUrl(Number.MAX_SAFE_INTEGER);
 
 /**
  * Lines of no file (notes of earlier shaping) can't be named by file lines, so a file-addressed cut keeps them, as

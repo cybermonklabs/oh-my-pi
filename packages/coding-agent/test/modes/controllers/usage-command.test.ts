@@ -465,6 +465,7 @@ describe("interactive /usage account visibility", () => {
 				fetchUsageReports,
 				getUsageReportingModelSelectors: () => [],
 				getSessionStats: () => ({}),
+				hydratePersistedSubagents: async () => {},
 			},
 			shell,
 			showWarning: (message: string) => warnings.push(message),

@@ -13,6 +13,8 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import * as fs from "node:fs/promises";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { type EntryPatchRecord, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
+import { CONTEXT_NOTES_ENTRY_TYPE } from "../session/context-notes";
 import type {
 	BusChannel,
 	CollabUiRequest,
@@ -27,14 +29,16 @@ import { cfgContinueShortcuts } from "../modes/settings";
 import type { InteractiveModeContext } from "../modes/types";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { sendOperatorMessage } from "../registry/agent-chat";
-import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, agentTranscriptStorage } from "../registry/agent-registry";
+import { isSessionTreeRef } from "../registry/persisted-agents";
 import type { AgentSessionEvent } from "../session/agent-session";
 import { toWireEvent } from "../session/loop-end-wire";
 import { stripImagesFromMessage, USER_INTERRUPT_LABEL } from "../session/messages";
 import { describeFallbackApplied } from "../session/retry-fallback-reason";
 import type { SessionEntry as StoredSessionEntry } from "../session/session-entries";
+import { customSessionStorage, readSessionTextFrom, sessionTreeStorage } from "../session/session-storage";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL } from "../task/types";
-import { generateRoomKey, generateWriteToken, importRoomKey } from "./crypto";
+import { type CollabFrameRefusedError, generateRoomKey, generateWriteToken, importRoomKey } from "./crypto";
 import { collabDisplayName } from "./display-name";
 import {
 	type AgentSnapshot,
@@ -53,6 +57,7 @@ import {
 	formatCollabWebLink,
 	generateRoomId,
 	parseCollabLink,
+	TRANSCRIPT_READ_CAP,
 } from "./protocol";
 import {
 	type CollabAccess,
@@ -71,7 +76,11 @@ import {
 	type ReplicatedEntry,
 	serializeReplicatedEntry,
 	serializeReplicatedEvent,
+	withoutResumeRecord,
 } from "./replication-shrink";
+
+/** The fetch cap {@link CollabHost} serves transcripts by; defined in `./protocol`, which the session layer reads. */
+export { TRANSCRIPT_READ_CAP };
 
 /** Events that change the footer state guests render. */
 const STATE_TRIGGER_EVENTS: Record<string, true> = {
@@ -123,6 +132,7 @@ const WIRE_SESSION_ENTRY_TYPES: Record<Exclude<WireSessionEntry["type"], "custom
 	branch_summary: true,
 	model_change: true,
 	thinking_level_change: true,
+	reset_boundary: true,
 };
 const COLLAB_BUS_CHANNELS = [
 	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
@@ -134,28 +144,43 @@ function isWireAgentEvent(event: AgentSessionEvent): event is AgentSessionEvent 
 }
 
 function isWireSessionEntry(entry: StoredSessionEntry): entry is StoredSessionEntry & WireSessionEntry {
-	return entry.type in WIRE_SESSION_ENTRY_TYPES;
+	return entry.type === "custom"
+		? entry.customType === CONTEXT_NOTES_ENTRY_TYPE
+		: entry.type in WIRE_SESSION_ENTRY_TYPES;
 }
 
 /**
- * The nearest of entry `id` and its ancestors that guests receive ({@link isWireSessionEntry}); `id` itself when
- * the host holds no such entry. Null when the walk reaches the root, a `/clear` boundary (the host's context
- * starts after it, and guests never receive it), or the first repeat of a parent cycle, which a corrupt file can
- * hold and where the host's own walks stop too.
+ * The nearest ancestor guests receive; an unknown id stays unchanged and a
+ * parent cycle ends at null. Patch records are skipped even in live links,
+ * so older guests and guests that missed an oversized patch keep their chain.
+ * `anchors` keeps each skipped id's answer, `null` included, for one snapshot.
  */
-function wireAncestorId(id: string | null, getEntry: (id: string) => StoredSessionEntry | undefined): string | null {
+function wireAncestorId(
+	id: string | null,
+	getEntry: (id: string) => StoredSessionEntry | undefined,
+	anchors?: Map<string, string | null>,
+): string | null {
 	let current = id;
-	let seen: Set<string> | undefined;
+	let skipped: Set<string> | undefined;
 	while (current !== null) {
+		const known = anchors?.get(current);
+		if (known !== undefined) {
+			current = known;
+			break;
+		}
 		const entry = getEntry(current);
-		if (!entry || isWireSessionEntry(entry)) return current;
-		if (entry.type === "reset_boundary") return null;
-		seen ??= new Set();
-		if (seen.has(current)) return null;
-		seen.add(current);
+		if (!entry || isWireSessionEntry(entry)) break;
+		skipped ??= new Set();
+		if (skipped.has(current)) {
+			current = null;
+			break;
+		}
+		skipped.add(current);
 		current = entry.parentId;
 	}
-	return null;
+	// Every skipped id leads to the same answer: the same wire entry, unknown id, root or cycle.
+	if (anchors && skipped) for (const skippedId of skipped) anchors.set(skippedId, current);
+	return current;
 }
 
 /**
@@ -163,19 +188,49 @@ function wireAncestorId(id: string | null, getEntry: (id: string) => StoredSessi
  * ancestor guests receive. Guests receive no other entry (the `tool_execution_start` record before each tool
  * result, model usage, a mode change), so a link to one would name an entry no guest holds, and each walk of a
  * guest's parent links (the replica a guest resumes, the context it builds again after a compaction) would stop
- * there. The host holds the whole tree, so the link follows the host's own branch, also after a `/tree` move,
- * and is null past a `/clear` boundary, where the host's context starts ({@link wireAncestorId}).
- * Returns a copy when a link changes, else `entry` itself; never changes `entry`.
+ * there. The host holds the whole tree, so the link follows the host's own branch, also after a `/tree` move.
+ * Guests receive `/clear` boundaries and apply their usual context-reset rule.
+ * A compaction's `firstKeptEntryId` and `providerReplayThroughEntryId` are links too: naming an entry no guest
+ * holds, they would drop the turns the compaction keeps from the context a guest builds.
+ * Returns a copy when a link changes, else `entry` itself; never changes `entry`. `anchors` is the
+ * {@link wireAncestorId} memo of one snapshot.
  */
 function linkToWireAncestors<E extends StoredSessionEntry>(
 	entry: E,
 	getEntry: (id: string) => StoredSessionEntry | undefined,
+	anchors?: Map<string, string | null>,
 ): E {
-	const parentId = wireAncestorId(entry.parentId, getEntry);
-	if (typeof entry.activeLeafId !== "string") return parentId === entry.parentId ? entry : { ...entry, parentId };
-	const activeLeafId = wireAncestorId(entry.activeLeafId, getEntry);
-	if (parentId === entry.parentId && activeLeafId === entry.activeLeafId) return entry;
-	return { ...entry, parentId, activeLeafId };
+	const parentId = wireAncestorId(entry.parentId, getEntry, anchors);
+	const { activeLeafId: leaf } = entry;
+	const activeLeafId = typeof leaf === "string" ? wireAncestorId(leaf, getEntry, anchors) : leaf;
+	const linked = parentId === entry.parentId && activeLeafId === leaf ? entry : { ...entry, parentId, activeLeafId };
+	if (linked.type !== "compaction") return linked;
+	const { providerReplayThroughEntryId: through } = linked;
+	const firstKeptEntryId = firstKeptIdForGuests(linked, getEntry);
+	const providerReplayThroughEntryId = through && (wireAncestorId(through, getEntry, anchors) ?? through);
+	if (firstKeptEntryId === linked.firstKeptEntryId && providerReplayThroughEntryId === through) return linked;
+	return { ...linked, firstKeptEntryId, providerReplayThroughEntryId };
+}
+
+/** The first entry guests receive ({@link isWireSessionEntry}) among those `compaction` keeps. */
+function firstKeptIdForGuests(
+	compaction: Extract<StoredSessionEntry, { type: "compaction" }>,
+	getEntry: (id: string) => StoredSessionEntry | undefined,
+): string {
+	const { firstKeptEntryId } = compaction;
+	const kept = getEntry(firstKeptEntryId);
+	if (!kept || isWireSessionEntry(kept)) return firstKeptEntryId;
+	let first = firstKeptEntryId;
+	const seen = new Set<string>();
+	let current = compaction.parentId;
+	while (current !== null && current !== firstKeptEntryId && !seen.has(current)) {
+		seen.add(current);
+		const entry = getEntry(current);
+		if (!entry) return firstKeptEntryId;
+		if (isWireSessionEntry(entry)) first = current;
+		current = entry.parentId;
+	}
+	return current === firstKeptEntryId ? first : firstKeptEntryId;
 }
 
 /**
@@ -188,8 +243,6 @@ function progressKey(data: unknown): string | undefined {
 	return `bus-progress:${data.progress.id}`;
 }
 const CONNECT_TIMEOUT_MS = 15_000;
-/** Max bytes served per fetch-transcript reply (guest re-requests from `newSize`). */
-export const TRANSCRIPT_READ_CAP = 4 * 1024 * 1024;
 const TRANSCRIPT_ENTRY_TOO_LARGE_ERROR = `transcript entry exceeds transcript fetch cap (${TRANSCRIPT_READ_CAP} bytes)`;
 /**
  * Soft byte cap per `snapshot-chunk` frame. The first MB of a snapshot takes
@@ -582,6 +635,7 @@ export class CollabHost {
 		socket.onRoomRecreated = () => this.#handleRoomRecreated();
 		socket.onPeerOverload = peer => this.#handlePeerOverload(peer);
 		socket.onFrame = (frame, fromPeer) => this.#handleFrame(frame, fromPeer);
+		socket.onRefusedFrame = (refused, fromPeer) => this.#handleRefusedFrame(refused, fromPeer);
 		socket.onControl = msg => {
 			if (msg.t === "peer-left") this.#handlePeerLeft(msg.peer);
 		};
@@ -650,7 +704,7 @@ export class CollabHost {
 			for (const channel of COLLAB_BUS_CHANNELS) {
 				this.#busUnsubscribers.push(
 					observabilityBus.on(channel, data => {
-						if (!this.#broadcastAllowed()) return;
+						if (!this.#broadcastAllowed() || !this.#isOwnBusFrame(data)) return;
 						// A progress frame is the subagent's whole progress so far, so a newer one
 						// supersedes any still queued for the same subagent (as message_update does):
 						// a busy host's subagents can't fill the queue behind a slow welcome.
@@ -679,6 +733,8 @@ export class CollabHost {
 					this.#send({ t: "event", event: oversizedEntryNotice(entry.type) });
 				}
 				this.#socket?.send(encodeEntryFrame(bounded.json));
+			} else if (isEntryPatchRecord(entry) && this.#broadcastAllowed()) {
+				this.#broadcastEntryPatchRecord(entry);
 			}
 			// Model/thinking/title changes land as entries while idle; refresh
 			// guest state promptly (debounce + JSON diff dedupe).
@@ -923,6 +979,16 @@ export class CollabHost {
 		else socket?.send(frame);
 	}
 
+	/** Send a patch whole or not at all: a shortened one would write shortened fields. Snapshots already hold them. */
+	#broadcastEntryPatchRecord(record: StoredSessionEntry & EntryPatchRecord): void {
+		const json = JSON.stringify(linkToWireAncestors(record, id => this.#ctx.sessionManager.getEntry(id)));
+		if (Buffer.byteLength(json, "utf-8") > MAX_REPLICATED_PAYLOAD_BYTES) {
+			this.#send({ t: "event", event: oversizedEntryNotice(record.customType) });
+			return;
+		}
+		this.#socket?.send(encodeEntryFrame(json));
+	}
+
 	#handleFrame(frame: CollabFrame, fromPeer: number): void {
 		// Controls are dispatched synchronously while frames finish decrypting, so
 		// a hello can land after its sender's `peer-left`. The socket settled the
@@ -987,6 +1053,19 @@ export class CollabHost {
 		}
 	}
 
+	/**
+	 * A guest's request the decoder refused (a `fetch-transcript` whose `fromByte` is not a safe integer): answered
+	 * with the fixed reason under the request's `reqId`, reading nothing, so the guest neither waits out its timeout
+	 * nor reads from an offset the session reads do not take. A request without a safe-integer `reqId` names none
+	 * a guest waits on, so it goes unanswered.
+	 */
+	#handleRefusedFrame(refused: CollabFrameRefusedError, fromPeer: number): void {
+		if (!this.#socket?.isServing(fromPeer) || !this.#guestTrafficAllowed()) return;
+		const { reqId } = refused;
+		if (reqId === undefined || !Number.isSafeInteger(reqId)) return;
+		this.#send({ t: "transcript", reqId, text: "", newSize: 0, error: refused.message }, fromPeer);
+	}
+
 	/** Timing-safe write-token check; peers without a valid token are read-only. */
 	#verifyWriteToken(token: string | undefined): boolean {
 		const expected = this.#writeToken;
@@ -1040,10 +1119,13 @@ export class CollabHost {
 		// copy. Chunk frames are assembled from these strings only as the
 		// transport drains.
 		const snapshot = this.#ctx.sessionManager.snapshotForReplication();
+		const anchors = new Map<string, string | null>();
 		const snapshotEntries = this.#serializeSnapshotEntries(
 			snapshot.entries
 				.filter(isWireSessionEntry)
-				.map(entry => linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id))),
+				.map(entry =>
+					withoutResumeRecord(linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id), anchors)),
+				),
 		);
 		const state = this.#buildState();
 		const welcome = encodeFrame({
@@ -1500,10 +1582,47 @@ export class CollabHost {
 		}
 	}
 
+	/**
+	 * Whether `ref` is the shared session, one of its subagents at any depth or one of their advisors. The registry
+	 * holds the agents of every session of the process, and a guest sees and reaches only those of this one.
+	 * Stricter than the Agent Hub's `inSession`: the hub shows its own user what nothing places, a guest must not see it.
+	 */
+	#belongsToSession(ref: AgentRef): boolean {
+		const { sessionManager } = this.#ctx;
+		const sessionFile = sessionManager.getSessionFile();
+		// Another store can hold the same path, or a copy of this session under its id.
+		const storage = sessionTreeStorage({ getSessionFile: () => sessionFile ?? null, sessionManager });
+		if (ref.sessionFile && agentTranscriptStorage(ref) !== customSessionStorage(storage)) return false;
+		const rootSessionId =
+			ref.history?.rootSessionId ?? (ref.kind === "main" ? ref.session?.sessionManager.getSessionId() : undefined);
+		if (rootSessionId !== undefined) return rootSessionId === this.#sessionId;
+		return !!ref.sessionFile && !!sessionFile?.endsWith(".jsonl") && isSessionTreeRef(ref, sessionFile);
+	}
+
+	/** The agent of the shared session with this id; undefined for another session's as for an unknown id. */
+	#ownAgent(id: string): AgentRef | undefined {
+		const ref = AgentRegistry.global().get(id);
+		return ref && this.#belongsToSession(ref) ? ref : undefined;
+	}
+
+	/**
+	 * Whether a subagent frame is about an agent of the shared session: a subagent of an earlier session still
+	 * publishes on the bus after a `/resume`. A frame before its agent registers is judged by its transcript.
+	 */
+	#isOwnBusFrame(data: unknown): boolean {
+		if (!isRecord(data)) return true;
+		const { id } = isRecord(data.progress) ? data.progress : data;
+		const ref = typeof id === "string" ? AgentRegistry.global().get(id) : undefined;
+		if (ref) return this.#belongsToSession(ref);
+		const sessionFile = typeof data.sessionFile === "string" ? data.sessionFile : null;
+		return isSessionTreeRef({ sessionFile }, this.#ctx.sessionManager.getSessionFile() ?? undefined);
+	}
+
 	#snapshotAgents(): AgentSnapshot[] {
 		return (
 			AgentRegistry.global()
 				.list()
+				.filter(ref => this.#belongsToSession(ref))
 				// Advisor transcripts are local observability only; never mirror them to
 				// guests (the wire AgentSnapshot kind has no `advisor`, and guests must not
 				// be able to chat/kill/revive them).
@@ -1536,9 +1655,10 @@ export class CollabHost {
 			this.#rejectReadOnly("agent control", fromPeer);
 			return;
 		}
+		const ref = this.#ownAgent(agentId);
 		// Advisor refs are excluded from snapshots, but reject control by id defensively:
 		// a stale/malicious client must never chat/kill/revive a read-only advisor transcript.
-		if (AgentRegistry.global().get(agentId)?.kind === "advisor") {
+		if (ref?.kind === "advisor") {
 			this.#send({ t: "error", message: `agent ${agentId}: advisor transcripts are read-only` }, fromPeer);
 			return;
 		}
@@ -1546,6 +1666,8 @@ export class CollabHost {
 			logger.warn("collab agent-cmd failed", { cmd, agentId, error: String(err) });
 			this.#send({ t: "error", message: `agent ${agentId}: ${String(err)}` }, fromPeer);
 		};
+		// Answered here, so that another session's agent and an unknown id cannot differ.
+		const unknown = () => fail(new Error(`Unknown agent "${agentId}"`));
 		switch (cmd) {
 			case "chat": {
 				const trimmed = text?.trim();
@@ -1555,18 +1677,18 @@ export class CollabHost {
 				}
 				// Mirrors the hub's chat: revive if parked, steer if mid-turn, or hand to an extension agent's receiver.
 				if (!this.#guestTrafficAllowed() || !this.#guestActionsReady()) return;
+				if (!ref) return unknown();
 				sendOperatorMessage(agentId, trimmed, {
 					lifecycle: AgentLifecycleManager.global(),
 					prompt: async (session, body) => {
 						if (!this.#guestTrafficAllowed() || !this.#guestActionsReady()) return;
-						await session.prompt(body, { streamingBehavior: "steer" });
+						await session.prompt(body, { streamingBehavior: "steer", throwOnDrop: true });
 					},
 				}).catch(fail);
 				break;
 			}
 			case "kill": {
 				const kill = async () => {
-					const ref = AgentRegistry.global().get(agentId);
 					if (!ref || !this.#guestTrafficAllowed()) return;
 					if (ref.status === "running" && ref.session) {
 						await ref.session.abort({ reason: USER_INTERRUPT_LABEL });
@@ -1578,6 +1700,7 @@ export class CollabHost {
 				break;
 			}
 			case "revive":
+				if (!ref) return unknown();
 				AgentLifecycleManager.global().ensureLive(agentId).catch(fail);
 				break;
 		}
@@ -1594,13 +1717,48 @@ export class CollabHost {
 	): Promise<void> {
 		const reply = (text: string, newSize: number, error?: string, file?: TranscriptFileIdentity) =>
 			this.#send({ t: "transcript", reqId, text, newSize, error, file }, fromPeer);
-		const ref = AgentRegistry.global().get(agentId);
+		const ref = this.#ownAgent(agentId);
 		if (!ref?.sessionFile || ref.kind === "advisor") {
 			reply("", fromByte, "no transcript available");
 			return;
 		}
 		const file = ref.sessionFile;
 		try {
+			const storage = agentTranscriptStorage(ref);
+			if (storage) {
+				// A stored transcript has no file identity, so a guest that names one starts over.
+				if (lastFile && (lastFile.dev || lastFile.ino || lastFile.birthtimeNs)) {
+					reply("", 0);
+					return;
+				}
+				const lead = atRecordStart && fromByte > 0 ? 1 : 0;
+				const { text, size } = await readSessionTextFrom(
+					storage,
+					file,
+					fromByte - lead,
+					TRANSCRIPT_READ_CAP + lead,
+				);
+				if (size < fromByte) {
+					reply("", size, undefined, {});
+					return;
+				}
+				if (lead > 0 && text[0] !== "\n") {
+					reply("", 0);
+					return;
+				}
+				let page = text.slice(lead);
+				const reachedEof = fromByte + TRANSCRIPT_READ_CAP >= size;
+				if (!reachedEof) {
+					const lastNewline = page.lastIndexOf("\n");
+					if (lastNewline < 0) {
+						reply("", fromByte, TRANSCRIPT_ENTRY_TOO_LARGE_ERROR);
+						return;
+					}
+					page = page.slice(0, lastNewline + 1);
+				}
+				reply(page, reachedEof ? size : fromByte + Buffer.byteLength(page, "utf8"), undefined, {});
+				return;
+			}
 			// The size, the identity and the bytes all come from this one open file, whatever lands on the path.
 			const handle = await fs.open(file, "r");
 			try {

@@ -249,7 +249,7 @@ pub fn getnameddir(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<Option<BString>>
 
 /// The home directory of user `name` from the password database (zsh
 /// `getpwnam`); a host without one knows only the current user.
-fn user_home(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<Option<BString>> {
+pub(crate) fn user_home(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<Option<BString>> {
 	if let Some(users) = user_db(ex, PwQuery::UserName(BString::from(name)))? {
 		return Ok(users.into_iter().next().map(|(_, dir)| dir));
 	}

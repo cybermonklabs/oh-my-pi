@@ -72,7 +72,7 @@ import { jobResults } from "../../session/transcript/tool-execution";
 import type { TurnAct, TurnMessage } from "../../session/transcript/transcript-actions";
 import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import {
-	findSessionContinuation,
+	findNewestSessionContinuation,
 	readFamilyTree,
 	readSessionInfo,
 	type SessionInfo,
@@ -80,7 +80,8 @@ import {
 import { sessionLeafCounts } from "../../session/conversation-tree";
 import { SessionManager } from "../../session/session-manager";
 import { loadPinnedSessionIds, setSessionPinned } from "../../session/session-pins";
-import { FileSessionStorage } from "../../session/session-storage";
+import { defaultSessionStorage } from "../../session/session-storage";
+import { assertSessionsOnDisk, STATS_DISK_ONLY_REASON } from "../../session/session-storage-config";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { LogoutAccount, LogoutAccountAction } from "../view-model/overlays/logout-account-selector";
@@ -580,7 +581,7 @@ export class SelectorController {
 								onPluginsChanged: async () => {
 									const projectPath = await resolveActiveProjectRegistryPath(this.ctx.sessionManager.getCwd());
 									clearPluginRootsAndCaches(projectPath ? [projectPath] : undefined);
-									await this.ctx.refreshSkillState();
+									await this.ctx.refreshSkillState({ rediscover: true });
 									await this.ctx.refreshSlashCommandState();
 									resetCapabilities();
 								},
@@ -662,6 +663,7 @@ export class SelectorController {
 			// A rejection leaves the dashboard up with "History unavailable" in place of the heatmap.
 			loadActivity: async (push, signal) => {
 				try {
+					assertSessionsOnDisk(defaultSessionStorage(), "/usage activity heatmap", STATS_DISK_ONLY_REASON);
 					await loadDailyActivity(push, signal);
 				} catch (error) {
 					logger.warn("Usage activity history unavailable", {
@@ -864,7 +866,7 @@ export class SelectorController {
 	async showAgentsDashboard(): Promise<void> {
 		if (this.#focusOpenMenu("agents-dashboard")) return;
 		const menu = this.#claimMenu("agents-dashboard");
-		const activeModel = this.ctx.session.model;
+		const activeModel = this.ctx.session.requestedModel ?? this.ctx.session.model;
 		const activeModelPattern = activeModel ? `${activeModel.provider}/${activeModel.id}` : undefined;
 		const defaultModelPattern = this.ctx.settings.getModelRole("default");
 		const deps = createAgentsHubDeps(
@@ -991,9 +993,9 @@ export class SelectorController {
 	 * Apply a session-only model to the viewed session: update agent state but
 	 * never persist to settings. The switch lands at once, even when the target
 	 * cannot hold the transcript: the target's own pre-prompt maintenance brings
-	 * the context down before its first request — the deferred model-switch pass
-	 * (`compaction.idleMethodOrder`, spotlight → shake by default, previewed in
-	 * the composer), then the threshold pass.
+	 * the context down before its first request — with `compaction.idleEnabled`,
+	 * the deferred model-switch pass (`compaction.idleMethodOrder`, spotlight →
+	 * shake by default, previewed in the composer), then the threshold pass.
 	 */
 	async #applySessionModel(
 		model: Model,
@@ -1035,11 +1037,13 @@ export class SelectorController {
 			targets?.reduce((max, { session }) => Math.max(max, session.getContextUsage()?.tokens ?? 0), 0) ??
 			viewed.getContextUsage()?.tokens ??
 			0;
-		const current = viewed.model;
+		const current = viewed.requestedModel ?? viewed.model;
 		const quickRoleOrder = targets ? [] : cfgCycleOrder.get(this.ctx.settings);
 		const quickRoleCycle = targets ? undefined : viewed.getRoleModelCycle(quickRoleOrder);
 		const currentSelector =
-			current && (!targets || targets.every(({ session }) => routedModelsAreEqual(session.model, current)))
+			current &&
+			(!targets ||
+				targets.every(({ session }) => routedModelsAreEqual(session.requestedModel ?? session.model, current)))
 				? `${current.provider}/${current.id}`
 				: undefined;
 		// Preselect the effective Task model in task mode: the configured override,
@@ -1363,7 +1367,7 @@ export class SelectorController {
 							const resolved = resolveModelRoleValue(fallbackRoleValue, roleModelCandidates(session), {
 								settings: this.ctx.settings,
 							});
-							const liveDiffers = !routedModelsAreEqual(session.model, resolved.model);
+							const liveDiffers = !routedModelsAreEqual(session.requestedModel ?? session.model, resolved.model);
 							if (resolved.model && (fallbackRoleValue !== previousEffectiveRoleValue || liveDiffers)) {
 								const fallbackModel = resolved.model;
 								const isAuto = resolved.thinkingLevel === AUTO_THINKING;
@@ -1513,7 +1517,7 @@ export class SelectorController {
 					options: {
 						initialProviderId: hubOptions.initialProviderId,
 						currentSelector: () => {
-							const model = this.ctx.session.model;
+							const model = this.ctx.session.requestedModel ?? this.ctx.session.model;
 							return model ? `${model.provider}/${model.id}` : undefined;
 						},
 					},
@@ -2013,7 +2017,9 @@ export class SelectorController {
 	async #forkAt(entryId: string): Promise<void> {
 		// An entry fork requires an idle session; stop the running turn first.
 		if (this.ctx.session.isStreaming) await this.ctx.session.abort();
-		const previous = this.ctx.sessionManager.isSessionOnDisk() ? this.ctx.sessionManager.getSessionId() : undefined;
+		const previous = (await this.ctx.sessionManager.isSessionOnDisk())
+			? this.ctx.sessionManager.getSessionId()
+			: undefined;
 		// The fork keeps a prefix of the history on screen: drop only what it leaves out, as a rewind does.
 		const shown = this.ctx.transcriptMessages();
 		try {
@@ -2281,9 +2287,15 @@ export class SelectorController {
 						// claim it; the live rename would then fork onto
 						// a sibling and still report success, leaving the
 						// row here pointing at the old path. Claim the
-						// lease up front and refuse while it is held by
-						// someone else.
-						const claim = new FileSessionStorage().claimSession(session.id, session.path);
+						// lease up front, waiting for SQL storage's answer,
+						// and refuse while it is held by someone else. A
+						// storage that claims nothing has no other owner to refuse for.
+						const storage = this.ctx.sessionManager.getStorage();
+						const claim = storage.acquireSessionClaim
+							? await storage.acquireSessionClaim(session.id, session.path)
+							: storage.claimSession
+								? storage.claimSession(session.id, session.path)
+								: () => {};
 						if (!claim) {
 							throw new Error("Failed to rename session: it is currently in use by another omp process");
 						}
@@ -2382,7 +2394,7 @@ export class SelectorController {
 	 * recaps, so their rows are purged there too.
 	 */
 	async #deleteSessionWithArtifacts(sessionPath: string): Promise<void> {
-		await new FileSessionStorage().deleteSessionWithArtifacts(sessionPath, {
+		await SessionManager.deleteSessionFile(sessionPath, undefined, {
 			recapJournalPath: this.ctx.sessionManager.getRecapJournalPath(),
 		});
 	}
@@ -2428,10 +2440,11 @@ export class SelectorController {
 				return false;
 			}
 		}
-		// The conversation may have gone on in a sibling file while another process held this one.
+		// The conversation may have gone on in a sibling file while another process held this one, or in a newer
+		// stored copy elsewhere: a pick names the conversation, so the newest copy of it opens.
 		const continuation =
 			options?.continuation ??
-			(options?.followContinuation ? await findSessionContinuation(sessionPath) : undefined);
+			(options?.followContinuation ? await findNewestSessionContinuation(sessionPath) : undefined);
 		const target = await this.#relocateStranded(continuation?.session.path ?? sessionPath);
 		await this.ctx.prepareSessionSwitch();
 		// AgentSession owns the transaction. It restores the complete source state
@@ -2535,8 +2548,7 @@ export class SelectorController {
 		}
 
 		// Check if session file exists (may not exist for brand new sessions)
-		const storage = new FileSessionStorage();
-		const fileExists = await storage.exists(sessionFile);
+		const fileExists = await defaultSessionStorage().exists(sessionFile);
 		if (!fileExists) {
 			this.ctx.showError("Session has not been saved yet");
 			return;
@@ -2995,6 +3007,8 @@ export class SelectorController {
 			remote,
 			sessionFile,
 			sessionId: this.ctx.sessionManager.getSessionId(),
+			// An unsaved session's store holds no transcript: its subagents write to the default one.
+			storage: sessionFile ? this.ctx.sessionManager.getStorage?.() : undefined,
 		});
 		const size = this.ctx.shell.size;
 		let cancelled = false;

@@ -56,6 +56,13 @@ export interface ResolvedApiKey {
 	/** Durable row id of the credential that supplied this bearer, when known. */
 	credentialId?: number;
 	/**
+	 * Kind of credential that supplied this bearer, when the resolver knows it:
+	 * an OAuth login (subscription or account token) or a static API key.
+	 */
+	credentialType?: "oauth" | "api_key";
+	/** Login that minted an OAuth bearer stored under another provider id (e.g. `anthropic-console`). */
+	loginProvider?: string;
+	/**
 	 * The OAuth access token behind this bearer, when the bearer came from a
 	 * stored OAuth credential. A provider whose API key wraps the token in a
 	 * structured document makes the two differ, so a 401 recovery names this
@@ -339,6 +346,8 @@ export async function resolveNextAuthRetryKey(
 ): Promise<string | undefined> {
 	if (signal?.aborted) return undefined;
 	if (state.attempts >= AUTH_RETRY_MAX_ATTEMPTS) return undefined;
+	// Ahead of `isAuthError`: a caller's own classifier cannot make refused content sendable.
+	if (AIError.isCyberPolicyRefusal(error)) return undefined;
 	if (error instanceof AIError.OAuthError && error.kind === "token-refresh") {
 		if (state.tokenRefreshReplayUsed) return undefined;
 		state.tokenRefreshReplayUsed = true;
@@ -545,6 +554,7 @@ export async function withOAuthAccess<T>(
 	while (true) {
 		let next: OAuthAccess | undefined;
 		if (signal?.aborted || attemptCount >= AUTH_RETRY_MAX_ATTEMPTS) break;
+		if (AIError.isCyberPolicyRefusal(lastError)) break;
 		const tokenRefreshReplay = lastError instanceof AIError.OAuthError && lastError.kind === "token-refresh";
 		if (tokenRefreshReplay) {
 			if (tokenRefreshReplayUsed) break;

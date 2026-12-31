@@ -4,6 +4,8 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { createLspWritethrough } from "@oh-my-pi/pi-coding-agent/lsp";
 import * as lspClient from "@oh-my-pi/pi-coding-agent/lsp/client";
+import { BiomeClient } from "@oh-my-pi/pi-coding-agent/lsp/clients/biome-client";
+import type { LinterCliLimits } from "@oh-my-pi/pi-coding-agent/lsp/clients/biome-process";
 import * as lspConfig from "@oh-my-pi/pi-coding-agent/lsp/config";
 import {
 	formatContent,
@@ -22,6 +24,7 @@ import type { DeferredDiagnosticsEntry, ToolSession } from "@oh-my-pi/pi-coding-
 import { type FileDiagnosticsResult, FileFormatResult } from "@oh-my-pi/pi-coding-agent/tools/details/lsp";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { type ptree, TempDir } from "@oh-my-pi/pi-utils";
+import { writeFakeExecutable } from "../helpers/fake-executable";
 
 const TEST_SERVER: ServerConfig = { command: "test-lsp", fileTypes: ["ts"], rootMarkers: [] };
 const FORMATTED = "export const value = 1;\n";
@@ -195,7 +198,7 @@ describe("LSP diagnostics freshness", () => {
 			const result = await writethroughOf(false, false)(filePath, FORMATTED);
 			expect(result.finalContent).toBe(FORMATTED);
 			expect(await Bun.file(filePath).text()).toBe(FORMATTED);
-			expect(notify).toHaveBeenCalledWith(cwd, [{ filePath, type: FileChangeType.Created }], undefined);
+			expect(notify).toHaveBeenCalledWith(cwd, [{ filePath, type: FileChangeType.Created }]);
 			expect(lspConfig.loadConfig).not.toHaveBeenCalled();
 			expect(getOrCreate).not.toHaveBeenCalled();
 			vi.restoreAllMocks();
@@ -376,18 +379,52 @@ describe("LSP diagnostics freshness", () => {
 		expect(result?.diagnostics?.summary).not.toBe("OK");
 	});
 
+	it("formats with the LSP server when the only custom formatter is an unresolved, target-discovered Biome", async () => {
+		const filePath = file("formatted.ts");
+		await Bun.write(file("biome.json"), "{}\n");
+		installVirtualTime();
+		const client = createClient(cwd, TEST_SERVER);
+		client.serverCapabilities = { documentFormattingProvider: true };
+		// The definition `getServersForFile` adds for an ancestor biome.json: no resolved executable.
+		const biome: ServerConfig = {
+			command: "omp-test-unresolvable-biome",
+			fileTypes: ["ts"],
+			rootMarkers: ["biome.json"],
+			createClient: BiomeClient.create,
+		};
+		mockServers([
+			["test-lsp", TEST_SERVER],
+			["biome", biome],
+		]);
+		vi.spyOn(lspClient, "getOrCreateClient").mockResolvedValue(client);
+		vi.spyOn(lspClient, "syncContent").mockImplementation(async (mockClient, target) =>
+			openFile(mockClient, fileToUri(target)),
+		);
+		vi.spyOn(lspClient, "notifySaved").mockImplementation(async (mockClient, target) =>
+			publishDiagnostics(mockClient, fileToUri(target), [], 1),
+		);
+		vi.spyOn(lspClient, "sendRequest").mockResolvedValue([
+			{ range: { start: { line: 0, character: 0 }, end: { line: 1, character: 0 } }, newText: FORMATTED },
+		]);
+		const result = await writethroughOf(true, true)(filePath, UNFORMATTED);
+		expect(result?.diagnostics?.formatter).toBe(FileFormatResult.FORMATTED);
+		expect(await Bun.file(filePath).text()).toBe(FORMATTED);
+		// Diagnostics still select the unresolved Biome and report why it could not run.
+		expect(result?.diagnostics?.incomplete).toEqual([
+			{ server: "biome", reason: expect.stringContaining("Biome executable not found") },
+		]);
+	});
+
 	it("announces batched sibling writes before syncing the diagnostic target", async () => {
 		const tsPath = file("probe.tsx");
 		const events: string[] = [];
-		const notifySignals: Array<AbortSignal | undefined> = [];
 		mockLspServer(cwd, (client, uri) =>
 			publishDiagnostics(client, uri, [], client.openFiles.get(uri)?.version ?? null),
 		);
 		vi.spyOn(lspConfig, "getServersForFile").mockImplementation((_config, filePath) =>
 			filePath.endsWith(".module.scss") ? [] : [["test-lsp", TEST_SERVER]],
 		);
-		vi.spyOn(lspClient, "notifyWorkspaceWatchedFiles").mockImplementation(async (_cwd, changes, notifySignal) => {
-			notifySignals.push(notifySignal);
+		vi.spyOn(lspClient, "notifyWorkspaceWatchedFiles").mockImplementation(async (_cwd, changes) => {
 			for (const change of changes) events.push(`watched:${path.basename(change.filePath)}:${change.type}`);
 		});
 		vi.spyOn(lspClient, "syncContent").mockImplementation(async (client, filePath) => {
@@ -406,7 +443,6 @@ describe("LSP diagnostics freshness", () => {
 		});
 		expect(result.diagnostics?.summary).toBe("no issues");
 		expect(events[0]).toBe(`watched:probe.module.scss:${FileChangeType.Created}`);
-		expect(notifySignals.some(signal => signal instanceof AbortSignal)).toBe(true);
 		expect(events).toContain("sync:probe.tsx");
 	});
 
@@ -648,12 +684,12 @@ describe("LSP diagnostics freshness", () => {
  * user-abort-only signal, and the edit tool runs `exclusive`, so one wedged server would queue every
  * later edit behind it. Each server's whole pipeline therefore runs under a wall-clock budget
  * (`pipelineBudgetMs`, defaulting to the diagnostics wait budget plus
- * `DIAGNOSTICS_PIPELINE_GRACE_MS`); an overrunning server is rejected and skipped by the
- * `Promise.allSettled` collection. These cases use the custom-linter branch (no real LSP process)
- * with the budget shrunk so the bound is observable in milliseconds.
+ * `DIAGNOSTICS_PIPELINE_GRACE_MS`); an overrunning server remains an incomplete outcome.
+ * These cases use the custom-linter branch (no real LSP process) with the budget shrunk
+ * so the bound is observable in milliseconds.
  */
 describe("diagnostics pipeline wall-clock budget", () => {
-	/** Diagnostics from linter `name` (unique: getLinterClient caches by `serverName:cwd`) under `budgetMs`. */
+	/** Collect diagnostics from one custom linter under a short pipeline budget. */
 	function lintWith(name: string, lint: LinterClient["lint"], budgetMs: number) {
 		const config: ServerConfig = {
 			command: name,
@@ -673,8 +709,9 @@ describe("diagnostics pipeline wall-clock budget", () => {
 
 	it("a linter that never settles cannot hang getDiagnosticsForFile", async () => {
 		const started = Date.now();
-		// The hung server is skipped, so no server produced results.
-		expect(await lintWith("hung-linter", () => Promise.withResolvers<Diagnostic[]>().promise, 50)).toBeUndefined();
+		const result = await lintWith("hung-linter", () => Promise.withResolvers<Diagnostic[]>().promise, 50);
+		expect(result?.incomplete).toEqual([{ server: "hung-linter", reason: expect.any(String) }]);
+		expect(result?.summary).not.toBe("OK");
 		// Bounded by the budget, not any multi-second default; generous ceiling for slow CI machines.
 		expect(Date.now() - started).toBeLessThan(5_000);
 	});
@@ -693,7 +730,8 @@ describe("diagnostics pipeline wall-clock budget", () => {
 			);
 			return pending.promise;
 		};
-		expect(await lintWith("cancellable-linter", lint, 50)).toBeUndefined();
+		const result = await lintWith("cancellable-linter", lint, 50);
+		expect(result?.incomplete).toEqual([{ server: "cancellable-linter", reason: expect.any(String) }]);
 		expect(aborted).toBe(true);
 	});
 
@@ -701,4 +739,54 @@ describe("diagnostics pipeline wall-clock budget", () => {
 		const result = await lintWith("healthy-linter", async () => [], 5_000);
 		expect(result).toMatchObject({ server: "healthy-linter", summary: "OK", errored: false });
 	});
+
+	/**
+	 * Diagnostics for a file a stand-in `biome` lints under `pipelineBudgetMs`: the stand-in runs `source`, in which
+	 * `REPORT` prints one error on the linted file, with the runner's own bounds set to `limits`.
+	 */
+	async function biomeDiagnostics(
+		source: string,
+		limits: LinterCliLimits,
+		pipelineBudgetMs: number,
+	): Promise<FileDiagnosticsResult | undefined> {
+		const tmp = TempDir.createSync("@omp-lsp-biome-budget-");
+		try {
+			const root = tmp.path();
+			const target = path.join(root, "target.ts");
+			await Bun.write(target, "export const target = 1;\n");
+			const report = `process.stdout.write(JSON.stringify({ diagnostics: [{ category: "lint/suspicious/noDoubleEquals",
+	severity: "error", message: "stand-in diagnostic", location: { path: process.argv[process.argv.length - 1],
+	start: { line: 1, column: 1 }, end: { line: 1, column: 2 } } }] }));`;
+			const config: ServerConfig = {
+				command: "biome",
+				fileTypes: [".ts"],
+				rootMarkers: [],
+				resolvedCommand: writeFakeExecutable(root, "biome", source.replace("REPORT", report)),
+				createClient: (serverConfig, cwd) => new BiomeClient(serverConfig, cwd, limits),
+			};
+			return await getDiagnosticsForFile(target, root, [["biome", config]], { pipelineBudgetMs });
+		} finally {
+			tmp.removeSync();
+		}
+	}
+
+	it("gives a Biome lint the pipeline budget when it is longer than the runner's own bound", async () => {
+		const result = await biomeDiagnostics("setTimeout(() => { REPORT }, 2_500);\n", { timeoutMs: 1_000 }, 8_000);
+		expect(result?.messages.join("\n")).toContain("stand-in diagnostic");
+	}, 30_000);
+
+	it.skipIf(process.platform !== "linux")(
+		"reports a Biome lint that ends at its memory cap as incomplete, not as a clean file",
+		async () => {
+			const result = await biomeDiagnostics(
+				"const held = [];\nsetInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024, 1)); }, 20);\n",
+				{ maxRssBytes: 128 * 1024 * 1024 },
+				20_000,
+			);
+			expect(result?.incomplete).toEqual([{ server: "biome", reason: expect.stringContaining("memory cap") }]);
+			expect(result?.messages).toEqual([]);
+			expect(result?.summary).not.toBe("OK");
+		},
+		30_000,
+	);
 });

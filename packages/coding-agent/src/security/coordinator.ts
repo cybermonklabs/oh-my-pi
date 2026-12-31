@@ -5,6 +5,7 @@ import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import type { AsyncJobManagerApi } from "../async/job-manager";
+import { createTurnApiKeyResolver } from "../config/api-key-resolver";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 import type { ToolDefinition } from "../extensibility/extensions";
@@ -261,7 +262,7 @@ async function createDefaultSecuritySession(input: SecurityScanSessionFactoryInp
 		getApiKey: createSecurityAuthResolver({
 			authStorage: input.host.authStorage,
 			auth: input.plan.account,
-			providerResolver: model => input.host.modelRegistry.resolver(model, providerSessionId),
+			providerResolver: model => createTurnApiKeyResolver(input.host.modelRegistry, model, providerSessionId),
 		}),
 		providerSessionId,
 		sessionManager: input.sessionManager,

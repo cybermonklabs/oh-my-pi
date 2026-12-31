@@ -21,7 +21,7 @@ import type { AgentLifecycleApi } from "../../registry/agent-lifecycle";
 import type { AgentRegistryApi } from "../../registry/agent-registry";
 import { EXTENSION_AGENT_ENTRY } from "../../registry/persisted-agents";
 import { SessionManager } from "../../session/session-manager";
-import { customSessionStorage } from "../../session/session-storage";
+import { artifactKey, customSessionStorage } from "../../session/session-storage";
 import type { AgentOutputManager } from "../../task/output-manager";
 import {
 	type SubagentLifecyclePayload,
@@ -58,13 +58,18 @@ export interface ExtensionAgentAccess {
 	outputManager: AgentOutputManager;
 	/** Publish a `task:subagent:*` frame on the session's buses. */
 	emitFrame(channel: string, payload: unknown): void;
+	/** The main session whose subagent tree the agent joins, as a `task` spawn records it. */
+	rootSessionId(): string | undefined;
 }
 
 /** Where {@link startExtensionAgent} registers. */
 export interface ExtensionAgentHost extends ExtensionJobHost, ExtensionAgentAccess {
 	manager: Pick<AsyncJobManagerApi, "register" | "cancel" | "getJob" | "onJobSettled">;
-	/** The owner's session: its file places the transcript, its backend stores it, and it saves capped-result artifacts. */
-	sessionManager: Pick<SessionManager, "saveArtifact" | "getSessionFile" | "getStorage">;
+	/**
+	 * The owner's session: its file places the transcript, its backend stores it, its masking covers it, and it saves
+	 * capped-result artifacts.
+	 */
+	sessionManager: Pick<SessionManager, "saveArtifact" | "getSessionFile" | "getStorage" | "storeMasking">;
 	cwd: string;
 	/** Run `close` when the owner's session shuts down; returns the unregister. */
 	onTeardown(close: () => Promise<void>): () => void;
@@ -99,13 +104,15 @@ export async function startExtensionAgent(
 	const agent = (spec.agent && extensionJobText(spec.agent)) || "external";
 	const description = (spec.description && extensionJobText(spec.description)) || undefined;
 	const model = (spec.model && extensionJobText(spec.model)) || undefined;
+	// Read before the first wait: a `/new` during one gives the owner another session, which the agent does not join.
+	const rootSessionId = host.rootSessionId();
+	const ownerSessionFile = host.sessionManager.getSessionFile();
 
 	await host.outputManager.reserve(registry.list().map(ref => ref.id));
 	const id = await host.outputManager.allocate(spec.name);
-	const ownerSessionFile = host.sessionManager.getSessionFile();
-	// Where a spawned subagent's transcript goes: the owner's session folder.
-	const sessionFile = ownerSessionFile ? path.join(ownerSessionFile.slice(0, -6), `${id}.jsonl`) : null;
 	const storage = host.sessionManager.getStorage();
+	// Where a spawned subagent's transcript goes: the owner's session folder.
+	const sessionFile = ownerSessionFile ? artifactKey(storage, ownerSessionFile.slice(0, -6), `${id}.jsonl`) : null;
 	let transcript: SessionManager;
 	if (sessionFile) {
 		await fs.mkdir(path.dirname(sessionFile), { recursive: true });
@@ -115,6 +122,8 @@ export async function startExtensionAgent(
 			forkTrigger: "task",
 			suppressBreadcrumb: true,
 		});
+		const { storeMasking } = host.sessionManager;
+		if (storeMasking) transcript.setStoreMasking(storeMasking);
 		// Marks the transcript as one driven elsewhere, for a scan after a restart (it never gets a `session_init`).
 		transcript.appendCustomEntry(EXTENSION_AGENT_ENTRY, { agent });
 		// A new session file is written lazily, at its first assistant message; readers need it now.
@@ -146,7 +155,7 @@ export async function startExtensionAgent(
 			sessionStorage: sessionFile ? customSessionStorage(storage) : undefined,
 			status: "running",
 			activity: description,
-			history: { agent, resolvedModel: model },
+			history: { agent, resolvedModel: model, rootSessionId },
 			runsElsewhere: true,
 		},
 		null,
@@ -335,7 +344,8 @@ export async function startExtensionAgent(
 				if (end.kind === "completed" && sessionFile) {
 					const candidate = path.join(path.dirname(sessionFile), `${id}.md`);
 					try {
-						await Bun.write(candidate, end.text);
+						// `agent://<id>` serves this file: it holds markers, the job's result keeps the values.
+						await Bun.write(candidate, transcript.storeMask()?.maskText(end.text) ?? end.text);
 						outputPath = candidate;
 					} catch (error) {
 						logger.warn("Failed to persist extension agent output", {

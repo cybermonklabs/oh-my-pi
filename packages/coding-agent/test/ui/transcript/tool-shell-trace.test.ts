@@ -17,6 +17,7 @@ import "../../../src/ui/tools";
 import { presentShellTrace } from "../../../src/ui/tools/shell-viz";
 import { ToolCall } from "../../../src/ui/transcript/tool-block";
 import { liveAfterGc } from "../../helpers/gc";
+import { freezeAndMeasure } from "../../../src/session/cold-entry-store";
 
 /**
  * Run `command` and give its final result to a card, as a session does: the persisted trace is what
@@ -149,6 +150,21 @@ describe("a bash call's shell presentation", () => {
 	});
 
 	// A result lives in the transcript for the whole session; the native run it was bound to must not.
+	it("draws the trace of a result that was put away and read back frozen", async () => {
+		const command = "printf 'first\\n'";
+		const run = await executeBash(command, { cwd: tempDir.path(), timeout: 5000, onTrace: () => {} });
+		if (!run.trace) throw new Error("Expected a run trace");
+		const trace: unknown = JSON.parse(JSON.stringify(persistedShellTrace(run.trace)));
+		if (!isShellTrace(trace)) throw new Error("Expected a persisted trace");
+		freezeAndMeasure(trace);
+
+		const call = new ToolCall({ id: "cold", name: "bash", args: { command } });
+		call.setArgsComplete();
+		call.updateResult({ content: [{ type: "text", text: "first\n" }], details: { trace } }, false);
+		const drawn = await nextPresentation(call, frame => frame.timeline.length > 0);
+		expect(drawn.rows.some(row => row.state === "ok")).toBe(true);
+	});
+
 	it("keeps a finished run for the card drawing it, not for the result the transcript keeps", async () => {
 		const cwd = tempDir.path();
 		// Several: the collector may pin the most recently dropped object (see `liveAfterGc`).

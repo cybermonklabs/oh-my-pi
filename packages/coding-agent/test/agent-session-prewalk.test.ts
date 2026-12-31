@@ -461,7 +461,8 @@ describe("AgentSession prewalk", () => {
 		await created.session.waitForIdle();
 		expect(created.requested.slice(retryBoundary)).toEqual([created.target.id, fallback.id]);
 		expect(created.session.model?.id).toBe(fallback.id);
-		expect(created.session.configuredThinkingLevel()).toBe(Effort.High);
+		expect(created.session.configuredThinkingLevel()).toBe(Effort.Low);
+		expect(created.session.agent.state.thinkingLevel).toBe(Effort.High);
 
 		now += 240;
 		await created.session.prompt("continue after the primary cooldown");

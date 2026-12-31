@@ -165,6 +165,89 @@ describe("headless startup resume", () => {
 	);
 });
 
+describe("headless startup resume of a removed provider's saved model", () => {
+	/**
+	 * Starts `--resume` of a transcript saved on `gone/shared-model`, whose `gone` provider no longer
+	 * exists; `other` serves `shared-model` and records every request, which fails and ends the turn.
+	 */
+	async function resumeGone(mode: "print" | "rpc", chains: Record<string, string[]>) {
+		using tempDir = TempDir.createSync("omp-resume-removed-");
+		const requests: { provider: string; body: string }[] = [];
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				requests.push({ provider: new URL(request.url).pathname.split("/")[1], body: await request.text() });
+				return Response.json({ error: { message: "Loopback provider" } }, { status: 400 });
+			},
+		});
+		try {
+			const agent = tempDir.join("home", ".omp", "agent");
+			const other = {
+				baseUrl: `${server.url.origin}/other/v1`,
+				api: "openai-completions",
+				auth: "none",
+				models: [loopbackModel("default-model"), loopbackModel("shared-model")],
+			};
+			await Bun.write(path.join(agent, "models.yml"), JSON.stringify({ providers: { other } }));
+			await Bun.write(
+				path.join(agent, "config.yml"),
+				JSON.stringify({
+					modelRoles: { default: "other/default-model" },
+					retry: { enabled: false, fallbackChains: chains },
+					compaction: { enabled: false },
+				}),
+			);
+			const sessionFile = tempDir.join("saved.jsonl");
+			await writeTranscript(sessionFile, tempDir.path(), "saved", "gone/shared-model");
+			const args = mode === "print" ? ["-p", "Continue the previous turn."] : ["--mode", "rpc"];
+			const proc = spawnCli(tempDir, "--resume", sessionFile, ...args);
+			try {
+				if (mode === "rpc")
+					proc.stdin.write(`${JSON.stringify({ id: "resume", type: "prompt", message: "Continue." })}\n`);
+				else proc.stdin.end();
+				const stdout = (async () => {
+					let text = "";
+					for await (const bytes of proc.stdout) {
+						text += new TextDecoder().decode(bytes);
+						if (mode === "rpc" && text.includes('"type":"agent_end"')) proc.stdin.end();
+					}
+					return text;
+				})();
+				const [exitCode, out, stderr] = await Promise.all([proc.exited, stdout, new Response(proc.stderr).text()]);
+				return { exitCode, out, stderr, requests };
+			} finally {
+				proc.kill();
+				await proc.exited;
+			}
+		} finally {
+			server.stop(true);
+		}
+	}
+
+	test.each(["print", "rpc"] as const)(
+		"starts in %s mode on the model the saved model's chain key names, with the saved history",
+		async mode => {
+			const { stderr, requests } = await resumeGone(mode, { "gone/shared-model": ["other/shared-model"] });
+			expect(stderr).not.toContain("Could not restore model");
+			expect(requests.map(request => request.provider)).toEqual(["other"]);
+			expect(requests[0]?.body).toContain('"model":"shared-model"');
+			expect(requests[0]?.body).toContain("ZEBRA-42");
+		},
+		30_000,
+	);
+
+	test("still exits before ready in rpc mode when the chain leads to a different model", async () => {
+		const { exitCode, out, stderr, requests } = await resumeGone("rpc", {
+			"gone/shared-model": ["other/default-model"],
+		});
+		expect(stderr).toContain("Could not restore model gone/shared-model");
+		expect(exitCode).toBe(1);
+		expect(requests).toEqual([]);
+		expect(out).toContain('"source":"session-model-restore"');
+	}, 30_000);
+});
+
 type RpcFrame = { type?: string; id?: string; success?: boolean; error?: string; data?: Record<string, unknown> };
 
 describe("headless runtime session switch", () => {

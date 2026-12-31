@@ -7,11 +7,15 @@
  * caller-supplied hooks.
  */
 import { toError } from "@oh-my-pi/pi-utils";
+import { createExtensionAgentActions } from "../extensibility/extensions/agents-handler";
 import { runExtensionCompact, runExtensionSetModel } from "../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../extensibility/extensions/get-commands-handler";
+import { dispatchSessionMessage } from "../extensibility/extensions/send-message-handler";
+import { sendSessionUserInput } from "../extensibility/extensions/send-user-input-handler";
 import type { ExtensionError, ExtensionMode, ExtensionUIContext } from "../extensibility/extensions/types";
 import type { AgentSession } from "../session/agent-session";
 import { computeSessionContextBreakdownWithSavings } from "../session/context-usage-runtime";
+import type { SlashCommandHost } from "../slash-commands/types";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
 
 /** Action name for an extension-originated send failure. */
@@ -47,11 +51,33 @@ export interface InitializeExtensionsOptions {
 		change: () => Promise<T>,
 		options: { detachesRun: boolean },
 	) => Promise<T>;
+	/**
+	 * Wait for every send a startup handler started (a `triggerTurn` send runs a
+	 * whole turn) before returning. Defaults to `true`: a caller that prompts as
+	 * soon as this returns would otherwise hit AgentBusyError. A host that keeps
+	 * reading commands while a turn runs (RPC) passes `false`, so its client can
+	 * steer, query or abort the startup turn like any other turn.
+	 */
+	drainSends?: boolean;
+	/**
+	 * How the built-ins an extension runs through `sendUserInput` reach the host's client: the
+	 * {@link SlashCommandHost} the host's own typed input passes them (RPC; print mode passes the
+	 * headless host with its MCP hooks). Omitted (subagents), a built-in's output only returns to the
+	 * extension.
+	 */
+	slashCommandHost?: SlashCommandHost;
+	/**
+	 * Undefined while input may run. Once it returns a reason, each `sendUserInput` call still pending stops
+	 * before its next step (no later `input` handler, no dispatch, no admission past a plugin reload) and
+	 * rejects with that reason. Called at each step, so it can read the clock.
+	 */
+	sendUserInputStop?: () => Error | undefined;
 }
 
 /**
  * Initialize the session's extension runner with the standard action set
- * shared by non-interactive modes, then emit `session_start`.
+ * shared by non-interactive modes, then emit `session_start` and
+ * `resources_discover`.
  *
  * No-op when the session was constructed without an extension runner.
  */
@@ -70,14 +96,22 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 		trackExtensionSend,
 		filterActiveTools,
 		wrapSessionChange = change => change(),
+		drainSends = true,
+		slashCommandHost,
+		sendUserInputStop,
 	} = options;
 	const shutdown = onShutdown ?? (() => {});
 
+	// A `session_start` or `resources_discover` handler can call these sends. The runner holds them until
+	// the startup round below has given the session its skills, and tracks them for draining.
 	runner.initialize(
 		// ExtensionActions
 		{
 			sendMessage: (message, sendOptions) => {
-				const sendTask = session.sendCustomMessage(message, sendOptions);
+				const held = runner.sends.holding;
+				const sendTask = dispatchSessionMessage(session, runner.sends, message, sendOptions, options =>
+					session.sendCustomMessage(message, options),
+				);
 				trackExtensionSend?.(sendTask);
 				if (sendOptions?.triggerTurn || sendOptions?.deliverAs === "aside") {
 					// sendCustomMessage resolves `false` for outcomes that provably start no turn
@@ -102,26 +136,53 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 						);
 					}
 				}
-				sendTask.catch(e => {
-					reportSendError("extension_send", toError(e));
-				});
+				runner.sends.track(
+					sendTask.catch(e => {
+						reportSendError("extension_send", toError(e));
+					}),
+				);
+				return held ? Promise.resolve() : sendTask.then(() => {});
 			},
 			sendUserMessage: (content, sendOptions) => {
-				const sendTask = session.sendUserMessage(content, sendOptions);
+				const sendTask = runner.sends.dispatch(() => session.sendUserMessage(content, sendOptions));
 				trackExtensionSend?.(sendTask);
 				if (trackAgentInvokingMessage) {
 					trackAgentInvokingMessage(sendTask);
 				} else {
 					markAgentInvokingMessage?.();
 				}
-				sendTask.catch(e => {
-					reportSendError("extension_send_user", toError(e));
-				});
+				runner.sends.track(
+					sendTask.catch(e => {
+						reportSendError("extension_send_user", toError(e));
+					}),
+				);
 				return sendTask;
+			},
+			sendUserInput: (text, inputOptions) => {
+				const inputTask = sendSessionUserInput(session, text, inputOptions, slashCommandHost, sendUserInputStop);
+				trackExtensionSend?.(inputTask);
+				// A submitted prompt or skill starts a turn, and so does a built-in that reports one (`/retry`);
+				// the rest handle the text locally.
+				const invokingTask = inputTask.then(result => {
+					if (result.handled !== "prompt" && result.handled !== "skill" && !result.agentInvoked) {
+						throw new Error("input did not invoke the agent");
+					}
+				});
+				invokingTask.catch(() => {});
+				if (trackAgentInvokingMessage) {
+					trackAgentInvokingMessage(invokingTask);
+				} else {
+					invokingTask.then(
+						() => markAgentInvokingMessage?.(),
+						() => {},
+					);
+				}
+				return inputTask;
 			},
 			appendEntry: (customType, data) => {
 				session.sessionManager.appendCustomEntry(customType, data);
 			},
+			...createExtensionAgentActions(session),
 			setLabel: (targetId, label) => {
 				session.sessionManager.appendLabelChange(targetId, label);
 			},
@@ -146,6 +207,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 			isIdle: () => !session.isStreaming,
 			abort: () => session.abort({ reason: USER_INTERRUPT_LABEL }),
 			hasPendingMessages: () => session.queuedMessageCount > 0,
+			withdrawQueued: (tags, options) => session.withdrawQueued(tags, options),
 			shutdown,
 			getContextUsage: () => session.getContextUsage(),
 			getSystemPrompt: () => session.systemPrompt,
@@ -215,5 +277,9 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 	);
 
 	runner.onError(reportRuntimeError);
-	await runner.emit({ type: "session_start" });
+	await runner.sends.withHeld(async () => {
+		await runner.emit({ type: "session_start" });
+		await session.discoverStartupSkillPaths();
+	});
+	if (drainSends) await runner.sends.drain();
 }

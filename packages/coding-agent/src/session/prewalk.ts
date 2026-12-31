@@ -239,6 +239,13 @@ export class PrewalkCoordinator {
 		this.#todoSeen = false;
 	}
 
+	/** Takes back `arm`, the auto arm of a task whose run never started; an arm another task or a selection set stays. */
+	releaseAutoArm(arm: Prewalk): void {
+		if (arm !== this.#autoArm || arm !== this.#prewalk) return;
+		this.#scrubPlanNudge(undefined, true);
+		this.#clearPrewalkState();
+	}
+
 	/**
 	 * A later model/effort selection owns the active model, even if its identity is unchanged: it drops the handoff,
 	 * cancels a pending auto arm, and supersedes any prewalk switch still in flight. Manual and configured arms stay.

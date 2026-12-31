@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { getSecretPlaceholderKeyPath, isEnoent, isProjectTrusted, logger } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
+import { readAuthBrokerFileBearers } from "./auth-broker-file-secret";
 import { type NamedSecretEntry, type SecretEntry, SecretObfuscator } from "./obfuscator";
 import { CONNECTION_URL_PASSWORD_RE, CREDENTIAL_PATTERNS, SECRET_ENV_PATTERNS } from "./patterns";
 import { sanitizeSecretFriendlyName, secretEntriesNeedPlaceholderKey } from "./placeholder";
@@ -166,29 +167,46 @@ export { secretEntriesNeedPlaceholderKey, secretEntryNeedsPlaceholderKey } from 
 export * from "./store";
 
 /**
- * Load secrets from project-local and global secrets.yml files.
- * Project-local entries override global entries with matching content.
+ * Load secrets from project-local and global secrets.yml files: the project file of `cwd`, and that of each of
+ * `extraProjectDirs` (each directory read once). Project-local entries override global entries with matching
+ * content, and the entries of `cwd`'s project those of the other projects.
  */
-export async function loadSecrets(cwd: string, agentDir: string): Promise<SecretEntry[]> {
-	const projectPath = path.join(cwd, ".omp", "secrets.yml");
+export async function loadSecrets(
+	cwd: string,
+	agentDir: string,
+	extraProjectDirs: readonly string[] = [],
+): Promise<SecretEntry[]> {
 	const globalPath = path.join(agentDir, "secrets.yml");
 
 	const globalEntries = await loadSecretsFile(globalPath);
-	const projectEntries = isProjectTrusted() ? await loadSecretsFile(projectPath) : [];
+	// `cwd`'s project first, whole; each other project adds only the contents no project before it holds.
+	const projectEntries: SecretEntry[] = [];
+	const projectContents = new Set<string>();
+	if (isProjectTrusted()) {
+		const read = new Set<string>();
+		for (const dir of [cwd, ...extraProjectDirs]) {
+			const resolved = path.resolve(dir);
+			if (read.has(resolved)) continue;
+			read.add(resolved);
+			const entries = await loadSecretsFile(path.join(resolved, ".omp", "secrets.yml"));
+			for (const entry of entries) {
+				if (!projectContents.has(entry.content)) projectEntries.push(entry);
+			}
+			for (const entry of entries) projectContents.add(entry.content);
+		}
+	}
 
 	if (globalEntries.length === 0) return projectEntries;
 	if (projectEntries.length === 0) return globalEntries;
 
 	// Merge: project overrides global by content match
-	const projectContents = new Set(projectEntries.map(e => e.content));
-	const merged = [...globalEntries.filter(e => !projectContents.has(e.content)), ...projectEntries];
-	return merged;
+	return [...globalEntries.filter(e => !projectContents.has(e.content)), ...projectEntries];
 }
 
 /** Minimum env var value length to consider as a secret. */
 const MIN_ENV_VALUE_LENGTH = 8;
 
-/** Collect environment variable values that look like secrets. */
+/** Collect secret environment values, including observed broker credential-file bearers. */
 export function collectEnvSecrets(): SecretEntry[] {
 	const entries: SecretEntry[] = [];
 	const seen = new Set<string>();
@@ -218,6 +236,11 @@ export function collectEnvSecrets(): SecretEntry[] {
 		} catch {
 			// Malformed percent-encoding — the raw password is already registered.
 		}
+	}
+	for (const bearer of readAuthBrokerFileBearers()) {
+		if (seen.has(bearer)) continue;
+		seen.add(bearer);
+		entries.push({ type: "plain", content: bearer, mode: "obfuscate" });
 	}
 	return entries;
 }
@@ -255,6 +278,8 @@ export interface BuildSecretObfuscatorOptions {
 	includeScanner: boolean;
 	/** Only secrets the user has introduced in this session. */
 	namedSecrets?: readonly NamedSecretEntry[];
+	/** Projects besides `cwd`'s whose `.omp/secrets.yml` the scanner also loads ({@link loadSecrets}). */
+	extraProjectDirs?: readonly string[];
 }
 
 /**
@@ -268,9 +293,11 @@ export async function buildSecretObfuscator({
 	keyDir,
 	includeScanner,
 	namedSecrets,
+	extraProjectDirs,
 }: BuildSecretObfuscatorOptions): Promise<SecretObfuscator | undefined> {
 	const entries = includeScanner ? collectEnvSecrets() : [];
-	if (includeScanner) entries.push(...(await logger.time("loadSecrets", loadSecrets, cwd, agentDir)));
+	if (includeScanner)
+		entries.push(...(await logger.time("loadSecrets", loadSecrets, cwd, agentDir, extraProjectDirs)));
 	const placeholderKey =
 		namedSecrets?.length || secretEntriesNeedPlaceholderKey(entries)
 			? await getSecretPlaceholderKey(keyDir)
@@ -281,7 +308,11 @@ export async function buildSecretObfuscator({
 	}
 
 	if (entries.length === 0 && !namedSecrets?.length) return undefined;
-	const obfuscator = new SecretObfuscator(entries, placeholderKey ?? (() => getSecretPlaceholderKeySync(keyDir)));
+	const obfuscator = new SecretObfuscator(
+		entries,
+		placeholderKey ?? (() => getSecretPlaceholderKeySync(keyDir)),
+		includeScanner ? readAuthBrokerFileBearers : undefined,
+	);
 	for (const entry of namedSecrets ?? []) obfuscator.registerNamedSecret(entry.id, entry.value, entry);
 	return obfuscator;
 }

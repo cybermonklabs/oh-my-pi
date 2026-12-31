@@ -8,7 +8,7 @@
  * file parsed, and committed atomically through the edit tool's `replace`
  * engine with a snapshot guard so concurrent external writes are refused.
  */
-import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { agentPauseGate, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import {
 	type Api,
 	type AssistantMessage,
@@ -25,7 +25,7 @@ import { parseCodeStatus } from "@oh-my-pi/pi-natives";
 import { concreteThinkingLevel, toReasoningEffort } from "../thinking/levels";
 import type { EditToolDetails, EditToolPerFileResult } from "../tools/details/edit";
 import { splitMagicSections } from "./magic-sections";
-import { ToolError } from "../tools/tool-errors";
+import { ToolAbortError, ToolError } from "../tools/tool-errors";
 import { isEnoent, logger, prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { getModelMatchPreferences, resolveModelRoleValue, resolveRoleSelection } from "../config/model-resolver";
@@ -393,6 +393,8 @@ async function resolveApplier(session: ToolSession, signal?: AbortSignal): Promi
 		throw new ToolError(`The edit cannot reach ${name}: no credential for ${model.provider}.`);
 	}
 
+	await agentPauseGate.waitOutUserPause(signal);
+	signal?.throwIfAborted();
 	const timeout = AbortSignal.timeout(APPLY_TIMEOUT_MS);
 	const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
 	const ceiling = Math.min(model.maxTokens ?? COMPLETION_MAX_TOKENS, COMPLETION_MAX_TOKENS);
@@ -422,6 +424,7 @@ async function resolveApplier(session: ToolSession, signal?: AbortSignal): Promi
 						reasoning,
 						disableReasoning: reasoning === undefined,
 						signal: combined,
+						beforeDispatch: agentPauseGate.userPauseHold(combined),
 					},
 				);
 				session.costGate?.record(attempt.usage.cost.total);
@@ -504,11 +507,13 @@ async function applySection(options: {
  * untouched and does not stop the others.
  *
  * Resolves with the applied diffs and, for a failed section, why it was not
- * applied; `isError` only when no section applied.
+ * applied; `isError` only when no section applied. After an abort, a section
+ * not yet written is reported as not applied beside those that wrote.
  *
  * # Errors
  * {@link ToolError} for a malformed payload (see {@link parseMagicInput}),
  * when no apply model is usable, and when the only section fails.
+ * {@link ToolAbortError} when the call is aborted and no section wrote.
  */
 export async function runMagicEdit(options: {
 	session: ToolSession;
@@ -531,12 +536,19 @@ export async function runMagicEdit(options: {
 			try {
 				return { section, result: await applySection({ session, section, applier, apply, signal }) };
 			} catch (error) {
-				if (!(error instanceof ToolError) || sections.length === 1) throw error;
-				return { section, failure: error.message };
+				// After an abort, a section that had not written fails like a refused one, so the result still
+				// shows what the other sections wrote; with none written, the call ends as aborted below.
+				if (sections.length === 1 || !(error instanceof ToolError || signal?.aborted)) throw error;
+				return {
+					section,
+					failure:
+						error instanceof ToolError ? error.message : "the call was aborted before this file was written",
+				};
 			}
 		}),
 	);
 	if (settled.length === 1 && settled[0].result) return settled[0].result;
+	if (signal?.aborted && !settled.some(entry => entry.result)) throw new ToolAbortError();
 
 	const content: AgentToolResult<EditToolDetails>["content"] = [];
 	const perFileResults: EditToolPerFileResult[] = [];

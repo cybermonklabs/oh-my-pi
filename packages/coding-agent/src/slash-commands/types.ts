@@ -8,6 +8,7 @@ import type { ConversationPosition } from "../modes/utils/conversation-position"
 import type { MCPManager } from "../mcp/manager";
 import type { MCPServerConfig } from "../mcp/types";
 import type { AgentSession } from "../session/agent-session";
+import type { InputOrigin } from "../session/agent-session-types";
 import type { SessionManager } from "../session/session-manager";
 
 /** Declarative subcommand definition for commands like /mcp. */
@@ -76,6 +77,11 @@ export interface SlashCommandRuntime {
 	warn?: (text: string) => void;
 	/** Show a titled read-only listing; absent where the host has no report surface (callers then use `output`). */
 	report?: (title: string, text: string) => void;
+	/**
+	 * `"outside"` when an extension relays a person's command through `sendUserInput` with that origin;
+	 * commands that send the history to a model (`/compact`, `/handoff`) pass it on. Unset otherwise.
+	 */
+	origin?: InputOrigin;
 	/** Re-advertise the available command list (no-op outside ACP). */
 	refreshCommands: () => Promise<void> | void;
 	/** Refresh plugin state. `/reload` also restarts extension instances; marketplace changes leave them running. */
@@ -116,12 +122,55 @@ export interface SlashCommandRuntime {
 	runGoalCommand?: (args: string) => Promise<GoalCommandResult>;
 	/** Start the `/guided-goal` interview; absent where the host has no goal controller. Resolves to the kickoff prompt. */
 	startGuidedGoal?: (initial: string) => Promise<string>;
+	/** The host's live voice call; absent where the host runs none (ACP, print mode, subagents). */
+	live?: SlashCommandLiveHost;
 }
 
 /** Outcome of `/loop` in a host that runs loops: a refusal, or a status line and/or the prompt that starts the loop. */
 export type LoopCommandResult = { error: string } | { message?: string; prompt?: string };
 /** Outcome of `/goal` in a host with a goal controller: a status line and/or the prompt that starts the goal's first turn. */
 export type GoalCommandResult = { message?: string; prompt?: string };
+/** The host's live voice call as `/live status` reports it. */
+export type LiveCallStatus =
+	| { state: "off" }
+	| {
+			state: "starting" | "open";
+			/** The service that runs the call; unset until the start resolves it, and on a custom endpoint. */
+			provider?: string;
+			/** The voice asked for; unset for the service's own. */
+			voice?: string;
+			/** When the call was asked for. */
+			since: Date;
+			muted: boolean;
+	  };
+/** At most one live voice call at a time, on the host's microphone and speaker. */
+export interface SlashCommandLiveHost {
+	/** Starts a call and resolves once it records, or as `off` when a stop ended the start. Rejects with the reason it failed. */
+	open(): Promise<LiveCallStatus>;
+	/** Ends the call, connecting or open; resolves once it has ended. */
+	stop(): Promise<void>;
+	status(): LiveCallStatus;
+}
+
+/**
+ * Host hooks shared by typed built-ins and extension `sendUserInput`. Request-scoped
+ * cancellation and turn ownership stay with the request.
+ */
+export type SlashCommandHost = Pick<
+	SlashCommandRuntime,
+	| "output"
+	| "warn"
+	| "report"
+	| "refreshCommands"
+	| "reloadPlugins"
+	| "setPlanMode"
+	| "notifyTitleChanged"
+	| "notifySessionPinChanged"
+	| "notifyConfigChanged"
+	| "mcpManager"
+	| "reconnectMcpServer"
+	| "live"
+>;
 
 /**
  * Runtime for TUI-only handlers (`handleTui`). The TUI dispatcher synthesizes a
@@ -167,7 +216,7 @@ export interface SlashCommandSpec extends BuiltinSlashCommand {
 }
 
 /** Text-mode host features a builtin can depend on (see {@link SlashCommandSpec.hostFeature}). */
-export type SlashCommandHostFeature = "plan" | "loop" | "goal";
+export type SlashCommandHostFeature = "plan" | "loop" | "goal" | "live";
 
 /** Result returned by `executeAcpBuiltinSlashCommand`. */
 export type AcpBuiltinSlashCommandResult =

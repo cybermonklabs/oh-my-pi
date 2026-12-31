@@ -72,6 +72,8 @@ export interface MessageStats {
  * decision of the ingest path, not something the parser or a caller supplies.
  */
 export interface MessageStatsInput extends Omit<MessageStats, "usage" | "costUnpriced"> {
+	/** Original entry of this model call (`copyOf ?? id`); older callers default to `entryId`. */
+	origin?: string;
 	usage: Omit<Usage, "cost"> & { cost?: Partial<Usage["cost"]> };
 }
 
@@ -111,6 +113,8 @@ export interface SessionMessageEntry {
 	parentId: string | null;
 	timestamp: string;
 	message: AssistantMessage | { role: "user" | "toolResult" };
+	/** Original entry id for a copy of the same logical model call. */
+	copyOf?: string;
 }
 
 export interface SessionServiceTierChangeEntry {
@@ -134,6 +138,8 @@ export interface SessionModelUsageEntry {
 	usage: Usage;
 	stopReason?: StopReason;
 	errorMessage?: string;
+	/** Original entry id for a copy of the same logical model call. */
+	copyOf?: string;
 	/** Wall time of the request in milliseconds; absent on older entries. */
 	duration?: number;
 	/** Milliseconds until the first token; absent on older entries. */
@@ -216,17 +222,23 @@ export interface UserMessageStats {
 }
 
 /**
- * Pair emitted by the parser for each assistant message that answers a user
- * message: the first assistant message descending from it through non-message
- * entries, whether the user message was parsed in this pass or an earlier one.
- * The aggregator applies the link to the persisted `user_messages` row so it
- * stops showing up in the "unknown" model bucket.
+ * Pair emitted by the parser for the first assistant reply below a user message through non-message
+ * entries, or a retraction when a discard marker names that reply. The aggregator updates the stored
+ * user message so it credits the model whose retry answered it, even across incremental syncs.
  */
 export interface UserMessageLink {
 	sessionFile: string;
 	entryId: string;
-	model: string;
-	provider: string;
+	/** Null with provider for a retraction, which clears the stored link. */
+	model: string | null;
+	provider: string | null;
+}
+
+/** The final error recorded by a discard marker after its assistant message was stored. */
+export interface MessageErrorUpdate {
+	sessionFile: string;
+	entryId: string;
+	errorMessage: string;
 }
 
 /**

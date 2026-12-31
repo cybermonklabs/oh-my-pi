@@ -1,3 +1,4 @@
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import type { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
@@ -156,6 +157,7 @@ describe("memories/storage", () => {
 				getSessionDir: () => sessionDir,
 				getSessionId: () => "current-thread",
 				getCwd: () => PROJECT_CWD,
+				getStorage: () => new FileSessionStorage(),
 				getBranch: () => [],
 				appendCustomEntry: () => "",
 			},

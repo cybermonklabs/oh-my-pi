@@ -4,17 +4,18 @@
  * and a scripted OpenAI-compatible server the worker's model registry finds through
  * `models.yml` (the worker mirror re-reads it, so no spies reach into the worker).
  */
-import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
-import { __resetDirsFromEnvForTests, logger, removeWithRetries } from "@oh-my-pi/pi-utils";
+import { __resetDirsFromEnvForTests, logger, removeWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
 import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { AsyncJobManager } from "../../src/async/job-manager";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
+import { artifactsDirsFromRegistry } from "../../src/internal-urls/registry-helpers";
 import { IrcBus } from "../../src/irc/bus";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "../../src/registry/agent-registry";
@@ -25,13 +26,17 @@ import { CostGate } from "../../src/session/cost-gate";
 import { convertToLlm } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
 import { FileSessionStorage } from "../../src/session/session-storage";
+import * as discoveryModule from "../../src/task/discovery";
 import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "../../src/task/executor";
 import { createPersistedSubagentReviverFactory } from "../../src/task/persisted-revive";
+import { runStructuredSubagent } from "../../src/task/structured-subagent";
 import { type AgentDefinition, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../../src/task/types";
 import { SubagentWorkerPool, setSubagentWorkerPoolForTests } from "../../src/thread/subagent-worker";
+import type { ToolSession } from "../../src/tools";
 import { EventBus } from "../../src/utils/event-bus";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { mirrorOf, waitFor } from "../helpers/t-coding-agen-34";
+import { holdStallableWorker, observeNativeClose } from "./retirement-test-helpers";
 
 const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
 const MODEL = "fake/fake-model";
@@ -269,7 +274,7 @@ afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 	await AgentLifecycleManager.global().dispose();
 	setSubagentWorkerPoolForTests(undefined);
-	pool.dispose();
+	await pool.dispose();
 	server.stop();
 	await jobs.dispose({ timeoutMs: 1_000 });
 	AgentLifecycleManager.resetGlobalForTests();
@@ -460,6 +465,20 @@ describe("subagent runs routed into pooled workers", () => {
 		const woken = mirrorOf(AgentRegistry.global().get("Parked")?.session);
 		expect(woken).not.toBe(revived);
 		expect(pool.forThread(woken.home)?.alive).toBe(true);
+		// The worker owes the message a turn: asked, it says so, and main's copy agrees once the answer arrives.
+		expect(await woken.ircWakesPendingNow()).toBe(true);
+		expect(woken.ircWakesPending).toBe(true);
+		// Main hears when the wake ends, from the worker's next publish.
+		const wakesEnded = Promise.withResolvers<void>();
+		const stopWatching = woken.subscribeWakeState(() => {
+			if (!woken.ircWakesPending) wakesEnded.resolve();
+		});
+		try {
+			await wakesEnded.promise;
+		} finally {
+			stopWatching();
+		}
+		expect(await woken.ircWakesPendingNow()).toBe(false);
 		// Let the wake turn settle before teardown.
 		await waitFor(() => !woken.isStreaming && !woken.ircWakesPending);
 	});
@@ -481,6 +500,84 @@ describe("subagent runs routed into pooled workers", () => {
 			"started",
 			"failed",
 		]);
+	});
+
+	it("keeps a detached run's transcript through eviction when its worker dies right after main adopted the agent", async () => {
+		// Main's lifecycle takes the agent and the run's release hook in the adoption the worker sends, and the worker
+		// dies before anything else crosses. The run must leave the agent's hold to the lifecycle, or evicting the
+		// result deletes the transcript the parked agent revives from.
+		const id = "LostAfterAdopt";
+		const lifecycle = AgentLifecycleManager.global();
+		const registry = AgentRegistry.global();
+		const parent = rootSession();
+		const discovery = vi
+			.spyOn(discoveryModule, "discoverAgents")
+			.mockResolvedValue({ agents: [{ ...AGENT, model: [MODEL] }], projectAgentsDir: null });
+		cleanups.push(() => discovery.mockRestore());
+		const adopt = lifecycle.adopt.bind(lifecycle);
+		const adoption = vi.spyOn(lifecycle, "adopt").mockImplementation((target, options, expected) => {
+			adopt(target, options, expected);
+			if (target === id) pool.workers()[0]?.terminate("worker crashed after the adoption");
+		});
+		cleanups.push(() => adoption.mockRestore());
+		const toolSession = {
+			cwd,
+			settings,
+			authStorage,
+			modelRegistry,
+			eventBus,
+			costGate,
+			asyncJobManager: jobs,
+			enableMCP: false,
+			enableLsp: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			getSessionAgents: () => [],
+			getAgentId: () => MAIN_AGENT_ID,
+		} as unknown as ToolSession;
+		let evict: (() => Promise<void>) | undefined;
+
+		const done = await runStructuredSubagent({
+			session: toolSession,
+			invocationKind: "task",
+			assignment: "ping",
+			structured: false,
+			agent: AGENT.name,
+			keepAlive: true,
+			detached: true,
+			identity: { id },
+			onArtifactsRetained: cleanup => {
+				evict = cleanup;
+			},
+			enableLsp: false,
+		});
+		cleanups.push(() => fs.rm(done.artifactsDir, { recursive: true, force: true }));
+
+		expect(done.result.error).toContain("exited mid-run");
+		const ref = registry.get(id);
+		if (!ref?.sessionFile || !evict) throw new Error("Expected a parked agent and a retained result");
+		expect(ref.status).toBe("parked");
+		expect(lifecycle.has(id, ref)).toBe(true);
+		await evict();
+		expect(await Bun.file(ref.sessionFile).exists()).toBe(true);
+		expect(artifactsDirsFromRegistry()).toContain(done.artifactsDir);
+
+		lifecycle.setPersistedSubagentReviverFactory(
+			createPersistedSubagentReviverFactory({
+				session: parent,
+				authStorage,
+				modelRegistry,
+				settings,
+				enableLsp: false,
+				eventBus,
+			}),
+			() => 0,
+		);
+		const revived = await lifecycle.ensureLive(id);
+		expect(registry.get(id)?.session).toBe(revived);
+		expect(await lifecycle.release(id)).toBe(true);
+		expect(await Bun.file(ref.sessionFile).exists()).toBe(false);
+		expect(artifactsDirsFromRegistry()).not.toContain(done.artifactsDir);
 	});
 
 	it("fails a turn whose worker dies with an error naming it, and cold-revives the agent in a new worker", async () => {
@@ -525,4 +622,108 @@ describe("subagent runs routed into pooled workers", () => {
 		});
 		expect(again.output).toBe("pong");
 	});
+
+	it.each(["explicit retirement", "idle retirement", "after native close", "retirement deadline"] as const)(
+		"cold-revives the same transcript across %s",
+		async when => {
+			const idle = when === "idle retirement";
+			pool = new SubagentWorkerPool({
+				maxWorkers: () => 1,
+				hostsOnMain: false,
+				idleMs: idle ? 25 : 600_000,
+				worker: { entry: new URL("../fixtures/subagent-stall-worker.ts", import.meta.url) },
+			});
+			setSubagentWorkerPoolForTests(pool);
+			const { value: placement, native, ended } = observeNativeClose(() => pool.place());
+			const worker = placement.worker;
+			if (!worker) throw new Error("No worker placed");
+			try {
+				const result = await runSubprocess(
+					runOptions("Raced", "ping", { sessionStorage: new FileSessionStorage() }),
+				);
+				expect(result.output).toBe("pong");
+				const ref = AgentRegistry.global().get("Raced");
+				const sessionFile = ref?.sessionFile;
+				expect(sessionFile).toBeString();
+				const lifecycle = AgentLifecycleManager.global();
+				const build = createPersistedSubagentReviverFactory({
+					session: rootSession(),
+					authStorage,
+					modelRegistry,
+					settings,
+					enableLsp: false,
+					eventBus,
+				});
+				let nativeClosed = false;
+				void ended.then(() => {
+					nativeClosed = true;
+				});
+				const factoryCalls: boolean[] = [];
+				lifecycle.setPersistedSubagentReviverFactory(
+					ref => {
+						factoryCalls.push(nativeClosed);
+						return build(ref);
+					},
+					() => 0,
+				);
+				if (when !== "retirement deadline") {
+					await lifecycle.park("Raced");
+					expect(ref?.status).toBe("parked");
+				}
+				const release = await holdStallableWorker();
+				try {
+					if (idle) {
+						placement.release();
+						await waitFor(() => !worker.alive, 2_000);
+						expect(worker.exitReason).toBe("idle");
+					} else if (when === "retirement deadline") {
+						const force = vi.spyOn(Worker.prototype, "terminate").mockImplementation(() => {});
+						let pending: Promise<unknown>;
+						vi.useFakeTimers();
+						try {
+							worker.terminate("retirement deadline probe");
+							pending = lifecycle.ensureLive("Raced").catch((error: unknown) => error);
+							vi.advanceTimersByTime(1_000);
+						} finally {
+							vi.useRealTimers();
+							force.mockRestore();
+						}
+						const first = await withTimeout(pending, 5_000, "Revive did not return at the retirement deadline");
+						expect(first).toMatchObject({ name: "WorkerRetirementPendingError" });
+						expect(ref?.status).toBe("parked");
+						const retry = await lifecycle.ensureLive("Raced").catch((error: unknown) => error);
+						expect(retry).toMatchObject({ name: "WorkerRetirementPendingError" });
+						expect(nativeClosed).toBe(false);
+						expect(factoryCalls).toEqual([]);
+					} else {
+						worker.terminate("explicit retirement probe");
+					}
+					if (when === "after native close" || when === "retirement deadline") {
+						release();
+						await withTimeout(ended, 5_000, "Native worker did not exit before cold revival");
+					}
+					const followUp = runSubagentFollowUpTurn({ id: "Raced", agent: AGENT, message: "again" });
+					release();
+					const answer = await followUp;
+					expect({
+						output: answer.output,
+						error: answer.error,
+						movedOff: mirrorOf(ref?.session).home !== worker.threadId,
+						sessionFile: ref?.sessionFile,
+						factoryCalls,
+					}).toEqual({ output: "pong", error: undefined, movedOff: true, sessionFile, factoryCalls: [true] });
+				} catch (error) {
+					release();
+					native.terminate();
+					throw error;
+				} finally {
+					release();
+					worker.terminate();
+					await withTimeout(ended, 5_000, "Native worker did not exit during revival test cleanup");
+				}
+			} finally {
+				placement.release();
+			}
+		},
+	);
 });

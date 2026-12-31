@@ -5,6 +5,7 @@ import { dlopen, FFIType, ptr } from "bun:ffi";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import {
 	type Api,
 	type AssistantMessage,
@@ -13,7 +14,9 @@ import {
 	type Model,
 	retryTransientCompletion,
 } from "@oh-my-pi/pi-ai";
+import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-retry";
 import { MarkupHealingScanner } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { SPINNER_FRAMES } from "../modes/view-model/theme/symbols";
 import { $env, isTerminalHeadless, isWsl, logger, prompt } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -320,6 +323,10 @@ export async function generateSessionTitle(
 	// fails (download missing, runtime crash, abort, or no output), leave the
 	// session untitled rather than advancing into a paid fallback candidate.
 	try {
+		if (agentPauseGate.userPauseHolds) {
+			await agentPauseGate.waitOutUserPause(signal);
+			signal?.throwIfAborted();
+		}
 		const started = performance.now();
 		let localTitle: string | null;
 		if (signal) {
@@ -390,8 +397,51 @@ async function generateTitleOnlineWithModels(
 	// markers work uniformly everywhere.
 	const systemPrompt = titleSystemPrompt ? [titleSystemPrompt, TITLE_MARKER_INSTRUCTION] : [TITLE_SYSTEM_PROMPT];
 	const userMessage = formatTitleUserMessage(firstMessage);
+	// After OpenAI refuses the title request with `cyber_policy`, this request's walk skips its other OpenAI and
+	// unknown-family models (`refusal-walk.ts`).
+	const walk = new RefusalWalk();
 
-	for (const model of models) {
+	// Walk the models in order. A model with a usable later model fast-fails its
+	// rate limit and the walk moves on; the last usable model keeps its provider
+	// retries. The look-ahead only decides that: each model's own attempt reads
+	// its key again, so a key that became available after the look-ahead (or one
+	// that was revoked since) is judged as it is when the request is sent.
+	const resolveKey = async (model: Model): Promise<string | undefined> => {
+		try {
+			if (credentialSourceSessionId && sessionId && credentialSourceSessionId !== sessionId) {
+				const foregroundCredential = registry.authStorage.oauth
+					.accounts(model.provider, credentialSourceSessionId)
+					.find(account => account.active);
+				if (foregroundCredential) {
+					registry.authStorage.sessions.pin(model.provider, sessionId, foregroundCredential.credentialId);
+				}
+			}
+			const key = await registry.getApiKey(model, sessionId, { signal });
+			signal?.throwIfAborted();
+			return key;
+		} catch (error) {
+			signal?.throwIfAborted();
+			logger.debug("title-generator: credential lookup failed", {
+				provider: model.provider,
+				id: model.id,
+				error: String(error),
+			});
+			return undefined;
+		}
+	};
+	// Each attempt judges its later models as they are now: an answer from an
+	// earlier attempt's look-ahead may have changed since.
+	const laterModelUsable = async (from: number): Promise<boolean> => {
+		for (let index = from; index < models.length; index++) {
+			// A model the walk will skip serves no fallback.
+			if (walk.skips(models[index])) continue;
+			if (await resolveKey(models[index])) return true;
+		}
+		return false;
+	};
+
+	for (let step = 0; step < models.length; step++) {
+		const model = models[step];
 		const modelName = `${model.provider}/${model.id}`;
 		const modelContext = {
 			titleSessionId: sessionId,
@@ -408,17 +458,16 @@ async function generateTitleOnlineWithModels(
 			});
 			return null;
 		}
+		if (walk.skips(model)) {
+			logger.debug("title-generator: skipped after a cyber_policy refusal", {
+				...modelContext,
+				reason: "refused-content",
+			});
+			continue;
+		}
 
 		try {
-			if (credentialSourceSessionId && sessionId && credentialSourceSessionId !== sessionId) {
-				const foregroundCredential = registry.authStorage.oauth
-					.accounts(model.provider, credentialSourceSessionId)
-					.find(account => account.active);
-				if (foregroundCredential) {
-					registry.authStorage.sessions.pin(model.provider, sessionId, foregroundCredential.credentialId);
-				}
-			}
-			const apiKey = await registry.getApiKey(model, sessionId);
+			const apiKey = await resolveKey(model);
 			if (!apiKey) {
 				logger.warn("title-generator: no API key", { ...modelContext, reason: "missing-api-key" });
 				continue;
@@ -434,6 +483,10 @@ async function generateTitleOnlineWithModels(
 			// request is already recorded; metadataResolver can then return the correct
 			// account_uuid rather than the snapshot-at-call-site value.
 			const metadata = metadataResolver?.(model.provider);
+			// A later model that can serve makes a resend of a rate limit here pure
+			// latency: fast-fail and move on. The last usable model keeps its retries.
+			const nextModelUsable = supportsRateLimitRetryControl(model) && (await laterModelUsable(step + 1));
+			signal?.throwIfAborted();
 
 			// Title generation is a 3-7 word task, but the ceiling has to survive
 			// backends that ignore `disableReasoning` (see TITLE_MAX_TOKENS above).
@@ -467,7 +520,10 @@ async function generateTitleOnlineWithModels(
 							temperature: 0,
 							metadata,
 							signal,
+							// A title is sent outside the agent loop: /pause parks it until resume.
+							beforeDispatch: agentPauseGate.dispatchHold(signal),
 							oneOff: true,
+							retryRateLimits: nextModelUsable ? false : undefined,
 						},
 					);
 					// Every attempt that reached the provider was billed, failures included,
@@ -475,7 +531,12 @@ async function generateTitleOnlineWithModels(
 					reportTitleAttempt(onUsage, message, userMessage, modelContext);
 					return message;
 				},
-				{ signal, provider: model.provider, baseUrl: model.baseUrl },
+				{
+					signal,
+					provider: model.provider,
+					baseUrl: model.baseUrl,
+					retryRateLimits: nextModelUsable ? false : undefined,
+				},
 			);
 
 			if (response.stopReason === "aborted" || signal?.aborted) {
@@ -488,6 +549,7 @@ async function generateTitleOnlineWithModels(
 			}
 
 			if (response.stopReason === "error") {
+				walk.note(model, response);
 				logger.warn("title-generator: response error", {
 					...modelContext,
 					reason: "provider-response-error",
@@ -531,6 +593,7 @@ async function generateTitleOnlineWithModels(
 				});
 				return null;
 			}
+			walk.note(model, err);
 			logger.warn("title-generator: error", {
 				...modelContext,
 				reason: "exception",

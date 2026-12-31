@@ -1,9 +1,10 @@
-import * as fs from "node:fs/promises";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import { type AgentRef, AgentRegistry } from "../../registry/agent-registry";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
+import { applyEntryPatchesInWindow } from "../../session/entry-patches";
 import type { FileEntry, SessionMessageEntry } from "../../session/session-entries";
 import { parseSessionEntries } from "../../session/session-loader";
+import { defaultSessionStorage, readSessionLinesFrom, type SessionStorage } from "../../session/session-storage";
 import { type AgentProgress } from "../../task/task-details";
 import {
 	type SubagentEventPayload,
@@ -67,12 +68,28 @@ function addPruned(set: Set<string>, value: string, maxSize: number): void {
 	}
 }
 
-export async function readRpcSubagentTranscript(sessionFile: string, fromByte = 0): Promise<RpcSubagentMessagesResult> {
+/**
+ * The complete entries of `sessionFile` from byte `fromByte`, read in a window
+ * of at most 8 MiB (more only for a line longer than 4 MiB), so a long
+ * transcript is never held whole; a caller reads on from `nextByte`. A cursor
+ * past the end, or one no record ends right before (the transcript was
+ * rewritten since the caller's last read), reads the transcript again from its
+ * start and reports `reset`, so the caller drops what it read before. A
+ * rewrite that still ends a record right before the cursor goes unseen: the
+ * read then goes on from the cursor in the new body. `entry_patch` records
+ * apply to this window's entries and stay among them, for a client that holds
+ * earlier windows.
+ */
+export async function readRpcSubagentTranscript(
+	sessionFile: string,
+	fromByte = 0,
+	storage: SessionStorage = defaultSessionStorage(),
+): Promise<RpcSubagentMessagesResult> {
 	let startByte = Number.isFinite(fromByte) ? Math.max(0, Math.trunc(fromByte)) : 0;
-	const file = Bun.file(sessionFile);
-	let size: number;
+	let text: string;
 	try {
-		({ size } = await fs.stat(sessionFile));
+		// From the byte before the cursor: the newline of the record the caller read last.
+		({ text } = await readSessionLinesFrom(storage, sessionFile, Math.max(0, startByte - 1)));
 	} catch (err) {
 		if (!isEnoent(err)) throw err;
 		return {
@@ -85,15 +102,18 @@ export async function readRpcSubagentTranscript(sessionFile: string, fromByte = 
 		};
 	}
 	let reset = false;
-	if (startByte > size) {
+	if (startByte > 0 && text.startsWith("\n")) {
+		text = text.slice(1);
+	} else if (startByte > 0) {
 		startByte = 0;
 		reset = true;
+		({ text } = await readSessionLinesFrom(storage, sessionFile, 0));
 	}
 
-	const text = startByte >= size ? "" : await file.slice(startByte).text();
 	const lastNewline = text.lastIndexOf("\n");
 	const completeText = lastNewline >= 0 ? text.slice(0, lastNewline + 1) : "";
 	const entries = completeText.length > 0 ? parseSessionEntries(completeText) : [];
+	applyEntryPatchesInWindow(entries);
 	const nextByte = startByte + Buffer.byteLength(completeText, "utf8");
 
 	return {

@@ -76,6 +76,9 @@ function makeHost(tools: readonly TtsrTool[] = []): CoordinatorHostBundle {
 		schedulePostPromptTask,
 		scheduleAgentContinue,
 		promptGeneration: () => 0,
+		persistAppendedMessage: vi.fn(),
+		messagesStored: vi.fn(async () => {}),
+		recordDroppedTurn: vi.fn(),
 	} as unknown as TtsrCoordinatorHost;
 	return {
 		host,
@@ -849,6 +852,11 @@ describe("TTSR interrupt retry", () => {
 		});
 
 		const userPrompt = { role: "user", content: "run tool", timestamp: 1 } as AgentMessage;
+		// The provider gave this earlier turn's call the same id.
+		const earlierTurn = [
+			{ role: "assistant", content: [{ type: "toolCall", id: "call_abc", name: "bash" }], timestamp: 1.2 },
+			{ role: "toolResult", toolCallId: "call_abc", content: [{ type: "text", text: "earlier output" }] },
+		] as unknown as AgentMessage[];
 		const toolCall: ToolCall = {
 			type: "toolCall",
 			id: "call_abc",
@@ -885,7 +893,7 @@ describe("TTSR interrupt retry", () => {
 			timestamp: 3,
 		} as AgentMessage;
 
-		messages.push(userPrompt, interrupted);
+		messages.push(userPrompt, ...earlierTurn, interrupted);
 
 		coordinator.onAssistantMessageStart();
 		expect(await coordinator.checkMessageUpdate(textDelta(interrupted, CONDITION))).toBe(true);
@@ -893,15 +901,110 @@ describe("TTSR interrupt retry", () => {
 		// During unwind the loop appends the tool result, its hook context and an empty aborted tail; a follow-up arrives after.
 		messages.push(syntheticToolResult, hookContext, abortedTail, queuedFollowUp);
 
+		const recordedWhileLive: AgentMessage[] = [];
+		(host.recordDroppedTurn as Mock<TtsrCoordinatorHost["recordDroppedTurn"]>).mockImplementation(turn => {
+			if (host.agent.state.messages.includes(turn)) recordedWhileLive.push(turn);
+		});
+
 		const task = schedulePostPromptTask.mock.calls[0]?.[0];
 		if (!task) throw new Error("Expected a scheduled retry task");
 		await task(new AbortController().signal);
 
 		const finalMessages = host.agent.state.messages;
-		expect(finalMessages).toHaveLength(3);
-		expect(finalMessages[0]).toBe(userPrompt);
-		expect(finalMessages[1]).toBe(queuedFollowUp);
-		expect(finalMessages[2]).toMatchObject({ role: "custom", customType: "ttsr-injection" });
+		expect(finalMessages.slice(0, -1)).toEqual([userPrompt, ...earlierTurn, queuedFollowUp]);
+		expect(finalMessages.at(-1)).toMatchObject({ role: "custom", customType: "ttsr-injection" });
 		expect(scheduleAgentContinue).toHaveBeenCalledTimes(1);
+		// Each is recorded before it leaves the live context.
+		expect(recordedWhileLive).toEqual([interrupted, abortedTail]);
+	});
+
+	/** A discard-mode interrupt whose retry task runs on `signal` and waits until the interrupted reply is stored. */
+	async function waitsForStorage(signal: AbortSignal = new AbortController().signal) {
+		const bundle = makeHost();
+		const { host, appendMessage, schedulePostPromptTask } = bundle;
+		const manager = new TtsrManager({
+			enabled: true,
+			contextMode: "discard",
+			interruptMode: "always",
+			repeatMode: "once",
+		});
+		expect(manager.addRule(makeRule("text"))).toBe(true);
+		const coordinator = new TtsrCoordinator(host, manager);
+		appendMessage.mockImplementation(message => {
+			host.agent.state.messages.push(message);
+		});
+		const stored = Promise.withResolvers<void>();
+		const waiting = Promise.withResolvers<void>();
+		(host.messagesStored as Mock<TtsrCoordinatorHost["messagesStored"]>).mockImplementation(() => {
+			waiting.resolve();
+			return stored.promise;
+		});
+		const prompt = { role: "user", content: "write it", timestamp: 1 } as AgentMessage;
+		const interrupted = assistantMessage();
+		host.agent.state.messages.push(prompt, interrupted);
+		coordinator.onAssistantMessageStart();
+		expect(await coordinator.checkMessageUpdate(textDelta(interrupted, CONDITION))).toBe(true);
+		const task = schedulePostPromptTask.mock.calls[0]?.[0];
+		if (!task) throw new Error("Expected a scheduled retry task");
+		const retry = task(signal);
+		await waiting.promise;
+		return { ...bundle, coordinator, prompt, interrupted, stored, retry };
+	}
+
+	it("discards the reply, injects and schedules the retry only once the reply is stored", async () => {
+		const { host, scheduleAgentContinue, prompt, interrupted, stored, retry } = await waitsForStorage();
+		expect(host.agent.state.messages).toEqual([prompt, interrupted]);
+		expect(host.recordDroppedTurn).not.toHaveBeenCalled();
+		expect(scheduleAgentContinue).not.toHaveBeenCalled();
+
+		stored.resolve();
+		await retry;
+
+		expect(host.recordDroppedTurn).toHaveBeenCalledWith(interrupted);
+		const injected = host.agent.state.messages[1];
+		expect(host.agent.state.messages).toEqual([prompt, injected!]);
+		expect(injected).toMatchObject({ role: "custom", customType: "ttsr-injection" });
+		expect(host.persistAppendedMessage).toHaveBeenCalledWith(injected);
+		expect(scheduleAgentContinue).toHaveBeenCalledTimes(1);
+	});
+
+	it.each<[string, (host: TtsrCoordinatorHost, controller: AbortController) => void]>([
+		[
+			"a newer prompt starts",
+			host => {
+				host.promptGeneration = () => 1;
+			},
+		],
+		["its task is cancelled", (_host, controller) => controller.abort()],
+	])("keeps the reply, live and stored, when %s before it is stored", async (_name, supersede) => {
+		const controller = new AbortController();
+		const { host, coordinator, scheduleAgentContinue, prompt, interrupted, stored, retry } = await waitsForStorage(
+			controller.signal,
+		);
+		supersede(host, controller);
+		stored.resolve();
+		await retry;
+
+		expect(host.agent.state.messages).toEqual([prompt, interrupted]);
+		expect(host.recordDroppedTurn).not.toHaveBeenCalled();
+		expect(host.persistAppendedMessage).not.toHaveBeenCalled();
+		expect(scheduleAgentContinue).not.toHaveBeenCalled();
+		expect(coordinator.resumeGate).toBeUndefined();
+		expect(coordinator.abortPending).toBe(false);
+	});
+
+	it("keeps the injection and the resume gate when the interrupted reply's end arrives before it is stored", async () => {
+		const { host, coordinator, scheduleAgentContinue, interrupted, stored, retry } = await waitsForStorage();
+		coordinator.onAssistantMessageEnd({ ...interrupted, stopReason: "aborted" } as AssistantMessage);
+		expect(coordinator.abortPending).toBe(true);
+		expect(coordinator.resumeGate).toBeDefined();
+
+		stored.resolve();
+		await retry;
+
+		expect(host.agent.state.messages[1]).toMatchObject({ role: "custom", customType: "ttsr-injection" });
+		expect(scheduleAgentContinue).toHaveBeenCalledTimes(1);
+		expect(coordinator.abortPending).toBe(false);
+		expect(coordinator.resumeGate).toBeDefined();
 	});
 });

@@ -11,10 +11,11 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { EvalToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/eval";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
+import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
-function evalTool(asyncJobManager: AsyncJobManager, maxTimeout = 0): EvalTool {
+function evalTool(asyncJobManager: AsyncJobManager, maxTimeout = 0, extra: Partial<ToolSession> = {}): EvalTool {
 	return new EvalTool({
 		cwd: "/tmp/eval-test",
 		hasUI: false,
@@ -24,6 +25,7 @@ function evalTool(asyncJobManager: AsyncJobManager, maxTimeout = 0): EvalTool {
 			"tools.maxTimeout": maxTimeout,
 		}),
 		asyncJobManager,
+		...extra,
 	} satisfies ToolSession);
 }
 
@@ -227,6 +229,65 @@ describe("EvalTool auto-background", () => {
 		expect(jobFrames.at(-1)).toEqual({ state: "completed", text: expect.stringContaining("done") });
 		await asyncJobManager.dispose();
 	});
+
+	it.each(["live", "cancelled", "stopped"] as const)(
+		"moves a cell to the background on a steer only while its job row runs in the foreground (%s)",
+		async row => {
+			const manager = new AsyncJobManager({});
+			const register = vi.spyOn(manager, "register");
+			const began = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const steer = new AbortController();
+			let sessionAbort: AbortController | undefined;
+			// The cell ignores its signals, so only the tool's own decision can end the call before `release`.
+			vi.spyOn(evalIndex.jsBackend, "execute").mockImplementation((async () => {
+				began.resolve();
+				await release.promise;
+				return baseResult({ output: "gate released" });
+			}) as never);
+			const tool = evalTool(manager, 0, {
+				trackEvalExecution: <T>(execution: Promise<T>, abortController: AbortController) => {
+					sessionAbort = abortController;
+					return execution;
+				},
+			});
+			const running = tool
+				.execute(
+					"call-steer",
+					{ language: "js", code: "print('live')" },
+					undefined,
+					undefined,
+					steeringContext(steer.signal),
+				)
+				.then(
+					result => ({ jobId: result.details?.async?.jobId, error: undefined as unknown }),
+					(error: unknown) => ({ jobId: undefined, error }),
+				);
+			try {
+				await began.promise;
+				const jobId = register.mock.results[0]?.value as string;
+				expect(manager.getJob(jobId)).toMatchObject({ status: "running", foreground: true });
+				// Main cancels the hidden row, or the session stops the cell, in the tick before a message steers.
+				if (row === "cancelled") expect(manager.cancel(jobId)).toBeTrue();
+				if (row === "stopped") sessionAbort?.abort();
+				steer.abort();
+				const outcome = await running;
+				if (row === "live") {
+					expect(outcome).toEqual({ jobId, error: undefined });
+					expect(manager.getAllJobs().map(job => job.id)).toEqual([jobId]);
+				} else {
+					expect(outcome.jobId).toBeUndefined();
+					expect(outcome.error).toBeInstanceOf(ToolAbortError);
+					expect(manager.getAllJobs()).toEqual([]);
+					expect(manager.getJob(jobId)?.status).toBe("cancelled");
+				}
+			} finally {
+				release.resolve();
+				await running;
+				await manager.dispose();
+			}
+		},
+	);
 
 	it.each([
 		{ state: "completed", suffix: "", text: "plot ready" },

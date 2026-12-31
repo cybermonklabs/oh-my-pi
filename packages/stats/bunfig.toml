@@ -1,0 +1,3 @@
+[test]
+# `bun test` run from this directory reads this file, not the root bunfig.toml.
+preload = ["../coding-agent/test/preload.ts"]

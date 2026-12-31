@@ -520,6 +520,17 @@ describe("bash.patterns", () => {
 		expect(approval({ command: "make build" })).toEqual(ALLOW);
 	});
 
+	it("judges and shows an `async` call as the same command without it", () => {
+		const bash = createBashTool(patterns(["rm -rf *", "deny"], ["git push *", "prompt"], ["make *", "allow"]));
+		const approval = dynamicApproval(bash);
+		expect(approval({ command: "rm -rf /tmp/victim", async: true })).toEqual(denied("rm -rf *"));
+		expect(approval({ command: "git push origin main", async: true })).toEqual(prompted("git push *"));
+		expect(approval({ command: "make build", async: true })).toEqual(ALLOW);
+		expect(bash.formatApprovalDetails({ command: "git push origin main", async: true })).toEqual([
+			"Command: git push origin main",
+		]);
+	});
+
 	it("resolves operator bash.patterns with operator bash.allowedEnvVars, not project ones", () => {
 		const rules = patterns(["go test*", "allow"], ["LD_PRELOAD=*", "prompt"]);
 		const approval = operatorBashApproval(rules, { "bash.allowedEnvVars": ["LD_PRELOAD"], ...rules });

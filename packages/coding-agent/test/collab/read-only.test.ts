@@ -105,6 +105,7 @@ describe("collab read-only links", () => {
 			kind: "sub",
 			session,
 			sessionFile: "/tmp/Remote-Killed-Sub.jsonl",
+			history: { rootSessionId: host.sessionId },
 			status: "running",
 		});
 		defer(() => registry.unregister(id, ref));
@@ -128,7 +129,14 @@ describe("collab read-only links", () => {
 		const file = dir.join("session.jsonl");
 		await Bun.write(file, text);
 		const registry = AgentRegistry.global();
-		const ref = registry.register({ id, displayName: id, kind, session: null, sessionFile: file });
+		const ref = registry.register({
+			id,
+			displayName: id,
+			kind,
+			session: null,
+			sessionFile: file,
+			history: { rootSessionId: host.sessionId },
+		});
 		defer(() => registry.unregister(id, ref));
 
 		const guest = await joinWelcomed(host.viewLink, { name: `reader-${kind}` });

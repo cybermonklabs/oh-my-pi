@@ -546,8 +546,8 @@ impl Injector {
 		Ok(())
 	}
 
-	/// Steps per [`Shell::step`] call: K under `step` and `exec` (a fault at
-	/// every Yield), one under `pause` (every op is a safepoint).
+	/// Ops between faults: K under `step` and `exec` (a fault at every
+	/// Yield), one under `pause` (every op is a safepoint).
 	fn budget(&self) -> Budget {
 		match self.plan {
 			None => Budget::default(),
@@ -557,7 +557,13 @@ impl Injector {
 	}
 
 	/// Run the shell until script `parts.run` finishes; its status. Faults
-	/// are injected at every `Yield` as the plan says.
+	/// are injected at every `Yield` as the plan says. The ops between two
+	/// faults are counted across steps ([`Shell::ops`]): a step that ends
+	/// before its budget (every vproc parked: on a child, on a writer
+	/// thread's settle of its output) does not start the count again, so
+	/// where faults land does not depend on how the shell's output is
+	/// written (on macOS every pipe goes through a writer thread, and a
+	/// script that writes at every command never reached K ops in a step).
 	///
 	/// # Errors
 	///
@@ -567,16 +573,22 @@ impl Injector {
 		let root = Vpid(cfg.vpid_base);
 		let every_k = self.budget();
 		let mut callouts = Callouts::new(&self.parker);
+		// Ops run since the last `Yield`.
+		let mut since = 0u64;
 		let status = loop {
 			// While a deferred snapshot waits, every op is a safepoint.
 			let budget = if self.pending {
 				Budget { max_ops: 1, max_ns: u64::MAX }
 			} else {
-				every_k
+				let left = u64::from(every_k.max_ops).saturating_sub(since);
+				Budget { max_ops: u32::try_from(left).unwrap_or(u32::MAX), ..every_k }
 			};
 			NativeHost::dispatch_signals(&shell.control(), root);
 			callouts.poll(&mut shell, &mut host, &mut store);
-			match shell.step(&mut Cx { host: &mut host, store: &mut store }, budget) {
+			let before = shell.ops();
+			let step = shell.step(&mut Cx { host: &mut host, store: &mut store }, budget);
+			since += shell.ops() - before;
+			match step {
 				Step::Done { run: done, status } if done == run => break status,
 				Step::Done { run, status } => callouts.on_done(&shell, run, status),
 				Step::Call { id, call } => {
@@ -586,11 +598,13 @@ impl Injector {
 					wait_runnable(&mut self.parker, &shell, root, &callouts);
 				},
 				Step::Yield => {
+					since = 0;
 					// A busy shell never parks: notice background exits here.
 					self.parker.poll_exits();
 					let Some(plan) = self.plan else {
 						continue;
 					};
+					let budget = every_k;
 					match plan.mode {
 						Mode::Pause => {
 							if self.coin.chance(1.0 / f64::from(plan.k)) {
@@ -916,6 +930,7 @@ mod os {
 	}
 
 	/// The set of signals whose bits (n - 1) are set in `bits`.
+	#[cfg(not(any(target_os = "linux", target_os = "android")))]
 	fn set_of(bits: u64) -> libc::sigset_t {
 		// SAFETY: sigset_t is plain data; sigemptyset initializes it.
 		let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
@@ -948,14 +963,42 @@ mod os {
 	}
 
 	/// Set this thread's signal mask to the signals in `bits`.
+	///
+	/// On Linux with the system call on the kernel's 64-signal set, which
+	/// `bits` is: glibc's `sigaddset` refuses its internal signals 32 and 33
+	/// and its `pthread_sigmask` leaves them out of a set it sets, so either
+	/// would drop a block of them that [`block_signals`] read.
 	pub fn set_signal_mask(bits: u64) -> io::Result<()> {
-		let set = set_of(bits);
-		// SAFETY: the set is valid; the old mask is not wanted.
-		let rc = unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &raw const set, ptr::null_mut()) };
-		if rc == 0 {
-			Ok(())
-		} else {
-			Err(io::Error::from_raw_os_error(rc))
+		#[cfg(any(target_os = "linux", target_os = "android"))]
+		{
+			// SAFETY: the kernel only reads the set; the old mask is not
+			// wanted.
+			let rc = unsafe {
+				libc::syscall(
+					libc::SYS_rt_sigprocmask,
+					libc::SIG_SETMASK,
+					&raw const bits,
+					ptr::null_mut::<u64>(),
+					size_of::<u64>(),
+				)
+			};
+			if rc == 0 {
+				Ok(())
+			} else {
+				Err(io::Error::last_os_error())
+			}
+		}
+		#[cfg(not(any(target_os = "linux", target_os = "android")))]
+		{
+			let set = set_of(bits);
+			// SAFETY: the set is valid; the old mask is not wanted.
+			let rc =
+				unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &raw const set, ptr::null_mut()) };
+			if rc == 0 {
+				Ok(())
+			} else {
+				Err(io::Error::from_raw_os_error(rc))
+			}
 		}
 	}
 
@@ -1046,7 +1089,7 @@ mod os {
 		Ok(bytes)
 	}
 
-	/// `exec` the running binary (same argv[0]) with `args`; returns only
+	/// `exec` the running binary (same `argv[0]`) with `args`; returns only
 	/// on failure. Linux re-executes `/proc/self/exe`, so a binary replaced
 	/// on disk meanwhile does not take over.
 	pub fn exec(args: &[OsString]) -> io::Error {
@@ -1145,5 +1188,52 @@ mod tests {
 			(stats.skipped, stats.skipped_ext, stats.skipped_task, stats.skipped_fd),
 			(2, 1, 1, 1)
 		);
+	}
+
+	/// glibc's own signals 32 and 33: bit `n - 1` for signal `n`.
+	#[cfg(target_os = "linux")]
+	const GLIBC_SIGNALS: u64 = (1 << (32 - 1)) | (1 << (33 - 1));
+
+	/// Change the calling thread's mask by `how` with `set` through the
+	/// system call, which takes glibc's signals 32 and 33 too
+	/// (`pthread_sigmask` leaves them out); the mask it had, as the kernel
+	/// holds it. `SIG_BLOCK` with an empty set only reads it.
+	#[cfg(target_os = "linux")]
+	fn raw_mask(how: libc::c_int, set: u64) -> u64 {
+		let mut old = 0u64;
+		// SAFETY: the kernel's 64-signal sets, valid for the call.
+		let rc = unsafe {
+			libc::syscall(
+				libc::SYS_rt_sigprocmask,
+				how,
+				&raw const set,
+				&raw mut old,
+				size_of::<u64>(),
+			)
+		};
+		assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+		old
+	}
+
+	/// Failure mode: `exec` mode puts back the mask it saved when it blocked
+	/// every signal ([`super::os::block_signals`], then
+	/// [`super::os::set_signal_mask`]) through glibc, which leaves its own
+	/// signals 32 and 33 out of a set it sets: a shell that blocked them
+	/// through the raw call has them unblocked after the round trip.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_saved_mask_comes_back_with_signals_32_and_33_blocked() {
+		let (held, saved, after) = std::thread::spawn(|| {
+			raw_mask(libc::SIG_BLOCK, GLIBC_SIGNALS);
+			let held = raw_mask(libc::SIG_BLOCK, 0);
+			let saved = super::os::block_signals().unwrap();
+			super::os::set_signal_mask(saved).unwrap();
+			(held, saved, raw_mask(libc::SIG_BLOCK, 0))
+		})
+		.join()
+		.unwrap();
+		assert_eq!(held & GLIBC_SIGNALS, GLIBC_SIGNALS, "the raw block took");
+		assert_eq!(saved, held, "the mask block_signals saved");
+		assert_eq!(after, held, "the thread's mask {held:#x} became {after:#x}");
 	}
 }

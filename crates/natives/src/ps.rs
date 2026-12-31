@@ -28,9 +28,15 @@ pub struct ProcessTerminateOptions<'env> {
 	pub root_forwards_term: Option<bool>,
 	/// Milliseconds to wait after polite termination before hard-killing.
 	/// Omit to use the default grace period. Pass a negative value to skip the
-	/// graceful phase and hard-kill immediately.
+	/// graceful phase and hard-kill immediately. The wait keeps this bound by
+	/// the clock, and can end past it by one check (in group mode, a scan of
+	/// the process table), plus its first check when that alone outlasts the
+	/// bound, plus any delay of the scheduler.
 	pub graceful_ms:        Option<i32>,
-	/// Milliseconds to wait after hard-kill for the process tree to exit.
+	/// Milliseconds to wait after hard-kill for the process tree to exit. The
+	/// wait keeps this bound by the clock, and can end past it by one check
+	/// (in group mode, a scan of the process table), plus its first check when
+	/// that alone outlasts the bound, plus any delay of the scheduler.
 	pub timeout_ms:         Option<u32>,
 	/// Abort signal for cancelling termination while waiting.
 	pub signal:             Option<Unknown<'env>>,
@@ -77,7 +83,10 @@ pub struct Process {
 #[napi]
 #[allow(clippy::use_self, reason = "napi return types must name the exported class")]
 impl Process {
-	/// Open a stable process reference from a PID.
+	/// Open a stable process reference from a PID: `null` when the process is
+	/// gone, or cannot be read to pin it (no descriptor left). Where
+	/// `pidfd_open` is unavailable (`ENOSYS`, or `EPERM` from a seccomp or LSM
+	/// filter), the process is pinned by its start time instead.
 	#[napi]
 	pub fn from_pid(pid: i32) -> Option<Process> {
 		core_process::Process::from_pid(pid).map(Self::from_inner)
@@ -102,6 +111,19 @@ impl Process {
 	#[napi(getter)]
 	pub fn ppid(&self) -> Option<i32> {
 		self.inner.ppid()
+	}
+
+	/// The kernel's start mark of this process, read when it was pinned: on
+	/// Linux the boot id and the start in clock ticks since that boot
+	/// (`/proc/<pid>/stat` field 22); on macOS and Windows the start time the
+	/// kernel recorded. A pid recorded with its mark names that process
+	/// alone (one that reused the pid has another mark), whatever the wall
+	/// clock did since. `null` when the boot id cannot be read (no descriptor
+	/// left, a sandbox that hides it): no mark is known, which proves nothing
+	/// about the process.
+	#[napi(getter)]
+	pub fn start_mark(&self) -> Option<String> {
+		self.inner.start_mark()
 	}
 
 	/// Launch arguments for this process.
@@ -146,6 +168,21 @@ impl Process {
 	///
 	/// By default this waits 1000ms after polite termination before
 	/// hard-killing. Pass `graceful_ms < 0` to skip the graceful phase.
+	///
+	/// The call can take longer than `graceful_ms` and `timeout_ms` together:
+	/// before each signal it walks the process tree, and the hard signal also
+	/// walks the tree of each process the polite signal reached that has left
+	/// it; a walk can wait for processes to stop, up to about 5 s for each
+	/// level of the tree, and on Linux with a grace period the polite signal's
+	/// walk steps each process it stopped itself that blocks the signal, one
+	/// after another, up to about 5 s of steps for each, then one more wait of
+	/// up to about 5 s for it to stop (about 10 s in all). Each wait can also
+	/// end past its bound by one check, plus its first check when that alone
+	/// outlasts the bound, plus any delay of the scheduler. Resolves `false`
+	/// when the hard wait's last look did not see the tree, and with `group`
+	/// the process group, ended: a process still ran, or the group could not
+	/// be read. `true` can come past the bound, when a look that ran late
+	/// finds them ended.
 	#[napi]
 	pub fn terminate<'env>(
 		&self,
@@ -349,16 +386,43 @@ pub struct ProcessOutputFiles {
 /// also withholds the environment of Apple platform binaries (`/bin/sh`,
 /// `/bin/sleep`, …) even from the same user, so those never match there.
 /// Empty on platforms without a readable process environment (Windows).
+///
+/// The scan reads files of every process on the host, and on Linux a read can
+/// wait on the kernel for a long time (on a host with thousands of workqueue
+/// threads, for one). Prefer [`list_processes_with_env_prefix_async`] unless
+/// the caller cannot wait: this one blocks the JS thread.
 #[napi]
 pub fn list_processes_with_env_prefix(name: String, prefix: String) -> Result<Vec<TaggedProcess>> {
 	scan::with_env_prefix(&name, &prefix).map_err(|err| napi::Error::from_reason(err.to_string()))
 }
 
+/// Same result as [`list_processes_with_env_prefix`], but the scan runs on the
+/// native blocking pool, so it never stalls the JavaScript event loop.
+#[napi]
+pub fn list_processes_with_env_prefix_async(
+	name: String,
+	prefix: String,
+) -> task::Promise<Vec<TaggedProcess>> {
+	task::blocking("ps.list_processes_with_env_prefix", (), move |_| {
+		list_processes_with_env_prefix(name, prefix)
+	})
+}
+
 /// The record of each of `pids` that is alive (zombies and unknown pids
 /// skipped), from one process-table scan. Empty on Windows.
+///
+/// Prefer [`process_info_async`] unless the caller cannot wait: the scan blocks
+/// the JS thread.
 #[napi]
 pub fn process_info(pids: Vec<i32>) -> Result<Vec<TaggedProcess>> {
 	scan::info(&pids).map_err(|err| napi::Error::from_reason(err.to_string()))
+}
+
+/// Same result as [`process_info`], but the scan runs on the native blocking
+/// pool, so it never stalls the JavaScript event loop.
+#[napi]
+pub fn process_info_async(pids: Vec<i32>) -> task::Promise<Vec<TaggedProcess>> {
+	task::blocking("ps.process_info", (), move |_| process_info(pids))
 }
 
 /// Regular files a process's stdout/stderr (fd 1/2) point at; a field is
@@ -374,9 +438,18 @@ pub fn process_output_files(pid: i32) -> ProcessOutputFiles {
 ///
 /// One process-table snapshot, the ppid walk plus every group/session a
 /// member leads, then SIGCONT the stopped ones. Windows kills each pid's tree.
+/// Prefer [`kill_process_family_async`] unless the caller cannot wait: the
+/// snapshot blocks the JS thread.
 #[napi]
 pub fn kill_process_family(pids: Vec<i32>) -> Result<u32> {
 	scan::kill_family(&pids).map_err(|err| napi::Error::from_reason(err.to_string()))
+}
+
+/// Same as [`kill_process_family`], but the snapshot and the signals run on the
+/// native blocking pool, so they never stall the JavaScript event loop.
+#[napi]
+pub fn kill_process_family_async(pids: Vec<i32>) -> task::Promise<u32> {
+	task::blocking("ps.kill_process_family", (), move |_| kill_process_family(pids))
 }
 
 /// Environment-tagged process scans and family kills over the shell's
@@ -456,7 +529,8 @@ mod scan {
 			.cloned()
 			.collect();
 		let members = proc::family(&table, &roots);
-		Ok(u32::try_from(proc::signal_each(&members, libc::SIGKILL)).unwrap_or(u32::MAX))
+		let sent = proc::signal_each(&members, libc::SIGKILL)?;
+		Ok(u32::try_from(sent).unwrap_or(u32::MAX))
 	}
 }
 
@@ -730,6 +804,40 @@ mod tests {
 		let now = now_ms();
 		assert!((now - 60_000.0..=now + 60_000.0).contains(&p.started_at));
 		assert!(process_info(Vec::new()).unwrap().is_empty());
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn family_kill_does_not_signal_a_root_the_scan_cannot_read() {
+		let mut tagged = Tagged::new();
+		let root = tagged.sleeper("unreadable", libc::SIG_DFL, Stdio::null());
+		tagged.wait_for(&["unreadable"]);
+		let failure = proc::fail_reads(vec![(Some(root), libc::ENOENT)]);
+		let killed = kill_process_family(vec![root]);
+		drop(failure);
+		assert_eq!(killed.unwrap(), 0, "an unreadable root was signalled");
+		assert!(!gone_now(root), "an unreadable root was killed by bare pid");
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn family_kill_reports_signal_failure_before_scan_failure_and_attempts_other_members() {
+		let mut tagged = Tagged::new();
+		let refused = tagged.sleeper("refused", libc::SIG_DFL, Stdio::null());
+		let readable = tagged.sleeper("readable", libc::SIG_DFL, Stdio::null());
+		let unrelated = tagged.sleeper("unrelated", libc::SIG_DFL, Stdio::null());
+		tagged.wait_for(&["refused", "readable", "unrelated"]);
+		let reads = proc::fail_reads(vec![(Some(unrelated), libc::EIO)]);
+		let signals = proc::fail_signals(vec![(refused, libc::EACCES)]);
+		let error = kill_process_family(vec![refused, readable]).unwrap_err();
+		drop(signals);
+		drop(reads);
+		let message = error.to_string();
+		assert!(message.contains("Permission denied"), "{message}");
+		assert!(!message.contains("but one the walk could not read"), "{message}");
+		assert!(!gone_now(refused), "a refused signal must leave its target alive");
+		assert!(gone(readable), "one failure spared another readable member");
+		assert!(!gone_now(unrelated), "an unrelated process was killed");
 	}
 
 	#[test]

@@ -15,8 +15,14 @@
 import { getSeenDefaultsPath, isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { AnySetting, Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
-import { cfgCompactionMethodOrder } from "../session/context-settings";
-import { cfgSteeringTarget } from "./settings";
+import { cfgBashSeccompTracking } from "../exec/settings";
+import { cfgEditMode } from "../edit/settings";
+import { cfgEvalToolsEnabled } from "../eval/settings";
+import { cfgCompactionIdleEnabled, cfgCompactionMethodOrder } from "../session/context-settings";
+import { cfgProvidersAnthropicCacheKeepalive } from "../session/settings";
+import { cfgTaskCapEffortAtParent, cfgTaskMaxRecursionDepth } from "../task/settings";
+import { cfgAsyncPrintWake, cfgGrepContextAfter, cfgGrepContextBefore } from "../tools/settings";
+import { cfgComposerPredictions, cfgSteeringTarget } from "./settings";
 
 /**
  * What the question tells the user, beyond the setting's name and values. Each is a sentence or two
@@ -87,8 +93,23 @@ function changed<T>(
 	};
 }
 
+const KEPT_BY_FORK: UnannouncedChange = {
+	unannounced: "The fork's users already have this default; only upstream's releases set another one.",
+};
+
 /** Every change, oldest first for each setting. */
 export const DEFAULT_CHANGES: readonly DefaultChange[] = [
+	changed(cfgEditMode, "sloppy", KEPT_BY_FORK),
+	changed(cfgProvidersAnthropicCacheKeepalive, true, KEPT_BY_FORK),
+	changed(cfgBashSeccompTracking, true, KEPT_BY_FORK),
+	changed(cfgCompactionIdleEnabled, true, KEPT_BY_FORK),
+	changed(cfgComposerPredictions, true, KEPT_BY_FORK),
+	changed(cfgTaskMaxRecursionDepth, 1, KEPT_BY_FORK),
+	changed(cfgEvalToolsEnabled, false, KEPT_BY_FORK),
+	changed(cfgGrepContextBefore, 0, KEPT_BY_FORK),
+	changed(cfgGrepContextAfter, 0, KEPT_BY_FORK),
+	changed(cfgAsyncPrintWake, true, KEPT_BY_FORK),
+	changed(cfgTaskCapEffortAtParent, true, KEPT_BY_FORK),
 	changed(cfgSteeringTarget, "aside", {
 		about: "What happens to a message you send while omp is working.",
 		before: "omp answers on the side with an extra request and keeps working. Only instructions reach the task.",
@@ -98,6 +119,11 @@ export const DEFAULT_CHANGES: readonly DefaultChange[] = [
 	changed(cfgCompactionMethodOrder, ["remote", "snapcompact", "handoff", "spotlight", "shake", "smolscan", "soft"], {
 		unannounced: "Only swaps two fallback methods; whoever set an order chose it deliberately and keeps it.",
 	}),
+	changed(
+		cfgCompactionMethodOrder,
+		["remote", "handoff", "snapcompact", "spotlight", "shake", "smolscan", "soft"],
+		KEPT_BY_FORK,
+	),
 ];
 
 /** Canonical representation of a default stored in `seen-defaults.json` and `setting-defaults.json`. */

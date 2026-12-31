@@ -244,6 +244,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 				getApiKey: async () => "test-key",
 				find: (provider: string, id: string) =>
 					provider === model.provider && id === model.id ? model : undefined,
+				selectorSuppression: () => undefined,
 				isUsingOAuth: () => false,
 			} as never,
 			toolRegistry,

@@ -6,6 +6,8 @@ import {
 	type AgentToolContext,
 	type AgentToolResult,
 	type AgentToolUpdateCallback,
+	isToolDeadlineMs,
+	ToolCallDeadline,
 	type ToolLoadMode,
 } from "@oh-my-pi/pi-agent-core";
 import type { ComputerSafetyCheck, Static, TSchema, UserContentBlock } from "@oh-my-pi/pi-ai";
@@ -384,6 +386,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		let pendingAdditionalContext: string | undefined;
 		let effectiveParams = params;
 		let replacementInputProvided = false;
+		// Direct dispatches bypass the loop, so their wrapper owns the execution deadline.
+		let deadline: ToolCallDeadline | undefined;
 		const cancelPreflight = (): void => {
 			if (!loopDispatchedToolCall) this.runner.cancelToolCallPreflight?.(toolCallId);
 		};
@@ -421,6 +425,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				if (applied.input !== undefined) {
 					replacementInputProvided = true;
 					effectiveParams = applied.input as typeof params;
+				}
+				if (isToolDeadlineMs(callResult?.deadlineMs)) {
+					deadline = new ToolCallDeadline(callResult.deadlineMs);
 				}
 			} catch (err) {
 				if (err instanceof Error) {
@@ -548,6 +555,12 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			}
 		}
 
+		// Released before the call goes on, so only the approval itself stays off the loop's clock.
+		using approvalWait = new DisposableStack();
+		if (approvalCheck.required) {
+			const resumeDeadline = context?.toolCall?.holdDeadline?.();
+			if (resumeDeadline) approvalWait.defer(resumeDeadline);
+		}
 		try {
 			checkApprovalContext();
 			if (approvalCheck.required) {
@@ -701,6 +714,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				context.providerSafetyApproved = true;
 			}
 		}
+		approvalWait.dispose();
 
 		if (this.runner.hasHandlers("tool_call_final")) {
 			try {
@@ -730,18 +744,48 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// Execute the actual tool
 		let result: AgentToolResult<TDetails, TParameters>;
 		let executionError: Error | undefined;
+		const executeSignal = deadline ? AbortSignal.any(signal ? [signal, deadline.signal] : [deadline.signal]) : signal;
+		const executeUpdate: AgentToolUpdateCallback<TDetails, TParameters> | undefined =
+			deadline && onUpdate
+				? partialResult => {
+						if (!deadline.expired) onUpdate(partialResult);
+					}
+				: onUpdate;
+		let executeContext = context;
+		if (deadline && context && (context.addAdditionalContext || context.toolCall?.earlierSettled)) {
+			executeContext = { ...context };
+			if (context.addAdditionalContext) {
+				executeContext.addAdditionalContext = additional => {
+					if (!deadline.expired) context.addAdditionalContext?.(additional);
+				};
+			}
+			const inheritedToolCall = context.toolCall;
+			if (inheritedToolCall?.earlierSettled) {
+				executeContext.toolCall = {
+					...inheritedToolCall,
+					earlierSettled: matches => {
+						// A nested dispatch must pause its own clock as well as the inherited loop clock.
+						const earlier = inheritedToolCall.earlierSettled?.(matches);
+						if (!earlier) return earlier;
+						return earlier.finally(deadline.hold());
+					},
+				};
+			}
+		}
 
 		try {
+			deadline?.start();
 			// Name the owning session for process-wide file-mutation fallbacks and
 			// expose its settings to registered tools and any fallback handlers they
 			// trigger. `sdk.ts` wraps the whole tool registry with this class whenever
 			// a runner exists.
-			result = await this.runner.runScoped(() =>
+			const running = this.runner.runScoped(() =>
 				withFileMutationSession(this.runner.sessionId, () => {
-					signal?.throwIfAborted();
-					return this.tool.execute(toolCallId, privateParams, signal, onUpdate, context);
+					executeSignal?.throwIfAborted();
+					return this.tool.execute(toolCallId, privateParams, executeSignal, executeUpdate, executeContext);
 				}),
 			);
+			result = await (deadline ? deadline.race(running) : running);
 		} catch (err) {
 			executionError = toError(err);
 			result = {
@@ -749,6 +793,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				details: undefined as TDetails,
 				isError: true,
 			};
+		} finally {
+			deadline?.dispose();
 		}
 		if (secrets) result = secrets.transformResult(result, toolName) as typeof result;
 		if (!loopDispatchedToolCall) {

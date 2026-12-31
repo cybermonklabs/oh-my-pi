@@ -7,7 +7,9 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { FileSessionStorage, MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 
 const fsError = (code: string, message: string) => Object.assign(new Error(message), { code });
-const isTempReplace = (source: string, target: string) => source.includes(".tmp") && target.endsWith(".jsonl");
+// Matched on the file name: the directory (the OS temp dir) can itself contain ".tmp".
+const isTempReplace = (source: string, target: string) =>
+	path.basename(source).endsWith(".tmp") && target.endsWith(".jsonl");
 
 /**
  * Injects Windows-style rename failures at the sync layer used by FileSessionStorage.writeTextAtomic.

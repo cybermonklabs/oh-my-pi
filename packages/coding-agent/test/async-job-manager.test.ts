@@ -455,6 +455,27 @@ describe("AsyncJobManager", () => {
 		expect(manager.getJob(queuedJobId)?.status).toBe("completed");
 	});
 
+	test.each([
+		{ cap: 0, runs: 101 },
+		{ cap: -1, runs: 101 },
+		{ cap: 0.5, runs: 1 },
+		{ cap: 101, runs: 101 },
+	])("a cap of $cap lets $runs jobs run at once", async ({ cap, runs }) => {
+		const manager = new AsyncJobManager({ maxRunningJobs: () => cap, onJobComplete: async () => {} });
+		const release = Promise.withResolvers<void>();
+		const start = () => manager.register("bash", "held", () => release.promise.then(() => "done"));
+		try {
+			for (let i = 0; i < runs; i++) start();
+			expect(manager.getRunningJobs()).toHaveLength(runs);
+			expect(manager.atCapacity).toBe(cap > 0);
+			if (cap > 0) expect(start).toThrow(`Background job limit reached (${runs})`);
+		} finally {
+			release.resolve();
+			await manager.waitForAll();
+			await manager.dispose();
+		}
+	});
+
 	test("names who holds the running slots when the job limit refuses a job", async () => {
 		const manager = new AsyncJobManager({ maxRunningJobs: 12, onJobComplete: async () => {} });
 		const hold = async ({ signal }: { signal: AbortSignal }) => {
@@ -528,6 +549,33 @@ describe("AsyncJobManager", () => {
 		expect(manager.getAllJobs().map(job => job.id)).toEqual([promoted]);
 		await manager.drainDeliveries({ timeoutMs: 2_000 });
 		expect(completions.map(c => c.jobId)).toEqual([promoted]);
+		await manager.dispose();
+	});
+
+	test("promotes under onlyIfRunningInForeground only a row that still runs in the foreground", async () => {
+		const { manager, completions } = recordingManager();
+		const gate = Promise.withResolvers<string>();
+		const cancelled = manager.register("bash", "cancelled", () => gate.promise, { foreground: true });
+		const settled = manager.register("bash", "settled", async () => "done", { foreground: true });
+		const live = manager.register("bash", "live", () => gate.promise, { foreground: true });
+		// Main cancels the hidden row while its caller still decides from what it saw of it.
+		expect(manager.cancel(cancelled)).toBeTrue();
+		await manager.getJob(settled)?.promise;
+		const onlyLive = { onlyIfRunningInForeground: true };
+
+		expect(manager.backgroundJob(cancelled, onlyLive)).toBeFalse();
+		expect(manager.backgroundJob(settled, onlyLive)).toBeFalse();
+		expect(manager.backgroundJob("unknown", onlyLive)).toBeFalse();
+		expect(manager.backgroundJob(live, onlyLive)).toBeTrue();
+		// Already visible: the condition refuses it again, where a plain promotion reports success.
+		expect(manager.backgroundJob(live, onlyLive)).toBeFalse();
+		expect(manager.backgroundJob(live)).toBeTrue();
+		expect(manager.getAllJobs().map(job => job.id)).toEqual([live]);
+
+		gate.resolve("released");
+		await manager.waitForAll();
+		await manager.drainDeliveries({ timeoutMs: 2_000 });
+		expect(completions.map(c => c.jobId)).toEqual([live]);
 		await manager.dispose();
 	});
 

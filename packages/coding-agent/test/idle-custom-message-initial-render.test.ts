@@ -3,10 +3,9 @@ import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { Message } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ExtensionActions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { type ExtensionActions, ExtensionSendQueue } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
@@ -20,6 +19,7 @@ import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
 
 const IDLE_NOTICE = "IDLE_EXTENSION_NOTICE";
+const CARD_REPLY = "CARD_REPLY";
 
 let tempDir: TempDir;
 let authStorage: AuthStorage;
@@ -48,12 +48,17 @@ afterEach(() => {
 function createInteractiveTranscript(history: Message[] = []) {
 	const sessionManager = SessionManager.inMemory(tempDir.path());
 	for (const message of history) sessionManager.appendMessage(message);
-	const model = createMockModel({ provider: "openai", id: "gpt-test" }).model;
+	const mock = createMockModel({
+		provider: "openai",
+		id: "gpt-test",
+		handler: () => ({ content: [CARD_REPLY] }),
+	});
+	const { model } = mock;
 	const agent = new Agent({
 		getApiKey: () => "test-key",
 		initialState: { model, systemPrompt: ["Test"], tools: [], messages: history },
 		convertToLlm,
-		streamFn: () => new AssistantMessageEventStream(),
+		streamFn: mock.stream,
 	});
 	const settings = Settings.isolated({
 		"compaction.enabled": false,
@@ -82,7 +87,7 @@ function createInteractiveTranscript(history: Message[] = []) {
 	ctx.renderInitialMessages = helpers.renderInitialMessages.bind(helpers);
 	const controller = new EventController(ctx);
 	ctx.eventController = controller;
-	created.subscribe(event => controller.handleEvent(event));
+	created.subscribe(event => controller.dispatchSessionEvent(event));
 	ctx.present(() => jsx("text", { spans: [{ t: "WELCOME_BANNER" }] }));
 	return {
 		ctx,
@@ -128,8 +133,64 @@ describe("idle display messages during initial transcript render", () => {
 	});
 });
 
+type SendOptions = Parameters<ExtensionActions["sendMessage"]>[1];
+
+/** The drawn transcript of `history`, with an extension's actions wired to it and a rebuild that draws it anew. */
+async function extensionTranscript(history: Message[]) {
+	const h = createInteractiveTranscript(history);
+	const { ctx, created } = h;
+	const controller = ctx.eventController;
+	let actions: ExtensionActions | undefined;
+	const fakeRunner = {
+		initialize: (a: ExtensionActions) => {
+			actions = a;
+		},
+		onError: () => {},
+		emit: async () => undefined,
+		sends: new ExtensionSendQueue(),
+		hasHandlers: () => false,
+		setToolApprovalPreviewWaiter: () => () => {},
+		getMessageRenderer: () => undefined,
+		getAssistantThinkingRenderers: () => undefined,
+		getAssistantTextRenderers: () => [],
+		getComposerShapes: () => [],
+	};
+	Object.defineProperty(created, "extensionRunner", {
+		value: fakeRunner,
+		configurable: true,
+	});
+	const rebuild = vi.fn(() => {
+		ctx.shell.transcript.retain(new Set());
+		ctx.renderSessionContext(created.buildTranscriptSessionContext());
+	});
+	ctx.rebuildChatFromMessages = rebuild;
+	await new ExtensionUiController(ctx).initHooksAndCustomTools();
+	await ctx.renderInitialMessages({ preserveExistingChat: true });
+	const send = vi.spyOn(created, "sendCustomMessage");
+	return {
+		...h,
+		rebuild,
+		/** Sends `content` from the extension; resolves once the controller has shown it. */
+		send: async (content: string, options: SendOptions, display = true, tag?: string): Promise<void> => {
+			actions!.sendMessage({ customType: "example.notice", content, display, attribution: "agent", tag }, options);
+			// The controller registered its paint continuation before this await.
+			await send.mock.results.at(-1)?.value;
+		},
+		/** Resolves once the turns that the sends started ended and the view drew every queued event. */
+		settled: async (): Promise<void> => {
+			await created.waitForIdle();
+			await controller.runSerialized(async () => {});
+		},
+		/** The first line of the drawn transcript that holds each text. */
+		linesOf: (...texts: string[]): number[] => {
+			const lines = renderTranscript(ctx);
+			return texts.map(text => lines.findIndex(line => line.includes(text)));
+		},
+	};
+}
+
 it.each([true, false])("keeps existing transcript blocks when an extension sends display:%s", async display => {
-	await using h = createInteractiveTranscript([
+	await using h = await extensionTranscript([
 		{ role: "user", content: "FIRST_PROMPT", timestamp: 1 },
 		{
 			...createAssistantMessage(""),
@@ -146,48 +207,174 @@ it.each([true, false])("keeps existing transcript blocks when an extension sends
 		},
 		createAssistantMessage("FINAL_REPLY"),
 	]);
-	const { ctx, created } = h;
-	let actions: ExtensionActions | undefined;
-	const fakeRunner = {
-		initialize: (a: ExtensionActions) => {
-			actions = a;
-		},
-		onError: () => {},
-		emit: async () => undefined,
-		hasHandlers: () => false,
-		setToolApprovalPreviewWaiter: () => () => {},
-		getMessageRenderer: () => undefined,
-		getAssistantThinkingRenderers: () => undefined,
-		getAssistantTextRenderers: () => [],
-		getComposerShapes: () => [],
-	};
-	Object.defineProperty(created, "extensionRunner", {
-		value: fakeRunner,
-		configurable: true,
-	});
-
-	const rebuild = vi.fn();
-	ctx.rebuildChatFromMessages = rebuild;
-	await new ExtensionUiController(ctx).initHooksAndCustomTools();
-	await ctx.renderInitialMessages({ preserveExistingChat: true });
+	const { ctx } = h;
 	const before = [...ctx.shell.transcript.blocks()];
 	expect(before.some(block => ctx.transcriptEntry(block)?.kind === "tool")).toBe(true);
 
-	const send = vi.spyOn(created, "sendCustomMessage");
-	actions!.sendMessage(
-		{ customType: "example.notice", content: IDLE_NOTICE, display, attribution: "agent" },
-		{ deliverAs: "nextTurn", triggerTurn: false },
-	);
-	// The controller registered its paint continuation before this await.
-	await send.mock.results.at(-1)?.value;
+	await h.send(IDLE_NOTICE, { deliverAs: "nextTurn", triggerTurn: false }, display);
+	await h.settled();
 
 	const after = ctx.shell.transcript.blocks();
-	expect(rebuild).not.toHaveBeenCalled();
+	expect(h.rebuild).not.toHaveBeenCalled();
 	expect(after).toHaveLength(before.length + Number(display));
 	for (const [index, block] of before.entries()) expect(after[index]).toBe(block);
 	expect(h.copiesOf(IDLE_NOTICE)).toBe(Number(display));
 	if (display) {
-		const rendered = renderTranscript(ctx).join("\n");
-		expect(rendered.indexOf("FINAL_REPLY")).toBeLessThan(rendered.indexOf(IDLE_NOTICE));
+		const [reply, notice] = h.linesOf("FINAL_REPLY", IDLE_NOTICE);
+		expect(reply).toBeLessThan(notice!);
 	}
+});
+
+describe("an extension's message that the session announces", () => {
+	const finishedTurn = (): Message[] => [
+		{ role: "user", content: "FIRST_PROMPT", timestamp: 1 },
+		createAssistantMessage("FINAL_REPLY"),
+	];
+
+	it.each([
+		["starts no turn", false],
+		["starts a turn", true],
+	])("is drawn once, with no rebuild, when it %s", async (_case, triggerTurn) => {
+		await using h = await extensionTranscript(finishedTurn());
+		const before = [...h.ctx.shell.transcript.blocks()];
+
+		await h.send(IDLE_NOTICE, { triggerTurn });
+
+		expect(h.rebuild).not.toHaveBeenCalled();
+		const after = h.ctx.shell.transcript.blocks();
+		for (const [index, block] of before.entries()) expect(after[index]).toBe(block);
+		expect(h.copiesOf(IDLE_NOTICE)).toBe(1);
+		expect(h.copiesOf(CARD_REPLY)).toBe(Number(triggerTurn));
+		const lines = h.linesOf("FINAL_REPLY", IDLE_NOTICE, ...(triggerTurn ? [CARD_REPLY] : []));
+		expect(lines).toEqual(lines.toSorted((a, b) => a - b));
+	});
+
+	it("is drawn once, with no rebuild, when the turn it starts replaces the history", async () => {
+		await using h = await extensionTranscript(finishedTurn());
+		const { created } = h;
+		const before = created.messages;
+		created.subscribe(event => {
+			// As a prune after the turn does.
+			if (event.type !== "agent_end") return;
+			created.replaceMessagesFromSessionContext(created.buildDisplaySessionContext().messages);
+		});
+
+		await h.send(IDLE_NOTICE, { triggerTurn: true });
+
+		expect(created.messages).not.toBe(before);
+		expect(h.rebuild).not.toHaveBeenCalled();
+		expect(h.copiesOf(IDLE_NOTICE)).toBe(1);
+		expect(h.copiesOf(CARD_REPLY)).toBe(1);
+	});
+
+	it.each([
+		["start no turn", 28, { deliverAs: "steer", triggerTurn: false }],
+		["wait for the next turn", 28, { deliverAs: "nextTurn", triggerTurn: false }],
+		["ask for a turn, which the first of them starts", 50, { deliverAs: "aside", triggerTurn: true }],
+	] as const)(
+		"is drawn once, in order and with no rebuild, among others of one tick that %s",
+		async (_case, count, options) => {
+			await using h = await extensionTranscript(finishedTurn());
+			const texts = Array.from({ length: count }, (_, i) => `NOTICE_${i}_END`);
+			const now = vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
+			try {
+				await Promise.all(texts.map(text => h.send(text, options)));
+			} finally {
+				now.mockRestore();
+			}
+			await h.settled();
+
+			expect(h.rebuild).not.toHaveBeenCalled();
+			for (const text of texts) expect(h.copiesOf(text)).toBe(1);
+			const lines = h.linesOf("FINAL_REPLY", ...texts);
+			expect(lines).toEqual(lines.toSorted((a, b) => a - b));
+		},
+	);
+
+	it("is drawn once when a rebuild that shows it runs before its event", async () => {
+		await using h = await extensionTranscript(finishedTurn());
+		const { eventController } = h.ctx;
+		const { promise: held, resolve: release } = Promise.withResolvers<void>();
+		void eventController.runSerialized(() => held);
+		void eventController.runSerialized(async () => h.rebuild());
+
+		await h.send(IDLE_NOTICE, { triggerTurn: false });
+		release();
+		await h.settled();
+
+		expect(h.rebuild).toHaveBeenCalledTimes(1);
+		expect(h.copiesOf(IDLE_NOTICE)).toBe(1);
+	});
+
+	it.each([
+		["silent", { deliverAs: "nextTurn", triggerTurn: false }],
+		["announced", { triggerTurn: false }],
+	] as const)("is announced whole before the next one of its tick when it is %s", async (_case, options) => {
+		await using h = await extensionTranscript(finishedTurn());
+		const events: string[] = [];
+		h.created.subscribe(event => {
+			if (event.type !== "message_start" && event.type !== "message_end") return;
+			if (event.message.role === "custom") events.push(`${event.type} ${event.message.content}`);
+		});
+
+		await Promise.all([h.send("A", options), h.send("B", options)]);
+
+		expect(events).toEqual(["message_start A", "message_end A", "message_start B", "message_end B"]);
+	});
+
+	it.each([
+		["silent", { deliverAs: "nextTurn", triggerTurn: false }],
+		["announced", { triggerTurn: false }],
+	] as const)("is drawn once after a withdrawn send when it is %s", async (_case, options) => {
+		await using h = await extensionTranscript(finishedTurn());
+
+		const withdrawn = h.send("WITHDRAWN_NOTICE", { deliverAs: "nextTurn", triggerTurn: false }, true, "taken-back");
+		const kept = h.send("KEPT_NOTICE", options);
+		h.created.withdrawQueued(["taken-back"]);
+		await Promise.all([withdrawn, kept]);
+		await h.settled();
+
+		expect(h.copiesOf("WITHDRAWN_NOTICE")).toBe(0);
+		expect(h.copiesOf("KEPT_NOTICE")).toBe(1);
+	});
+
+	it.each([
+		["after the newest one stored, however far that is ahead of the clock", 60_000],
+		["of its own when the newest one stored has a damaged time", Number.NaN],
+	])("gets a time %s", async (_case, ahead) => {
+		await using h = await extensionTranscript(finishedTurn());
+		const stored = Date.now() + ahead;
+		h.created.agent.appendMessage({
+			role: "custom",
+			customType: "example.notice",
+			content: "STORED_BY_AN_EARLIER_PROCESS",
+			display: true,
+			timestamp: stored,
+		});
+
+		await h.send(IDLE_NOTICE, { triggerTurn: false });
+		await h.settled();
+
+		expect(h.copiesOf(IDLE_NOTICE)).toBe(1);
+		const sent = h.created.messages.at(-1)!;
+		expect(sent).toMatchObject({ content: IDLE_NOTICE });
+		if (Number.isFinite(stored)) expect(sent.timestamp).toBe(stored + 1);
+		else expect(Number.isFinite(sent.timestamp)).toBe(true);
+	});
+
+	it.each([0, 1, 2, 3, 4, 5])(
+		"is drawn once, after the history, when it lands in a replay (offset %s)",
+		async offset => {
+			await using h = await extensionTranscript(finishedTurn());
+
+			const replay = h.ctx.renderInitialMessages({ clearTerminalHistory: true });
+			for (let tick = 0; tick < offset; tick++) await Promise.resolve();
+			await h.send(IDLE_NOTICE, { triggerTurn: false });
+			await replay;
+
+			expect(h.copiesOf(IDLE_NOTICE)).toBe(1);
+			const [reply, notice] = h.linesOf("FINAL_REPLY", IDLE_NOTICE);
+			expect(reply).toBeLessThan(notice!);
+		},
+	);
 });

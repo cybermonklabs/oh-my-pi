@@ -2,8 +2,8 @@ import { $env } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import type { LocalWorkSource } from "./event-stream";
 
-const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 900_000;
-const DEFAULT_STREAM_FIRST_EVENT_TIMEOUT_MS = 900_000;
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 300_000;
+const DEFAULT_STREAM_FIRST_EVENT_TIMEOUT_MS = 300_000;
 /** Re-mint persistent race promises every N iterations (see hoisted-racer comment). */
 const RACER_REMINT_INTERVAL = 1024;
 
@@ -108,21 +108,86 @@ export function getOpenAIStreamFirstEventTimeoutMs(
  * the retry loop's base signal reserved for caller cancellation. Reusing the
  * guard as the loop signal makes its timeout indistinguishable from cancellation.
  *
+ * The budget stops while a dispatch hold keeps the request back, and so does
+ * any timer behind `callerSignal`; `onHeld` hears of each such wait.
+ *
  * Returns the caller signal unchanged (and a no-op `clear`) when no positive
  * timeout is configured.
  */
 export function armPreResponseTimeout(
 	callerSignal: AbortSignal | undefined,
 	timeoutMs: number | undefined,
+	onHeld?: HeldRequestListener,
 ): { signal: AbortSignal | undefined; clear: () => void } {
 	if (timeoutMs === undefined || timeoutMs <= 0) return { signal: callerSignal, clear: () => {} };
 	const controller = new AbortController();
-	const timer = setTimeout(() => {
-		controller.abort(new DOMException("The operation timed out.", "TimeoutError"));
-	}, timeoutMs);
-	timer.unref?.();
 	const signal = callerSignal ? AbortSignal.any([callerSignal, controller.signal]) : controller.signal;
-	return { signal, clear: () => clearTimeout(timer) };
+	const clear = armRequestTimer(
+		signal,
+		timeoutMs,
+		() => controller.abort(new DOMException("The operation timed out.", "TimeoutError")),
+		wait => {
+			onHeld?.(wait);
+			reportRequestHeld(callerSignal, wait);
+		},
+	);
+	return { signal, clear };
+}
+
+/** Hears of each wait at a dispatch hold; `wait` settles when the request goes on or fails. */
+export type HeldRequestListener = (wait: Promise<void>) => void;
+
+/** By the signal a request carries, what bounds that request's time. */
+const heldRequestListeners = new WeakMap<AbortSignal, HeldRequestListener>();
+
+/** Tells `listener` of each wait at a dispatch hold of the requests that carry `signal`. */
+export function onRequestHeld(signal: AbortSignal, listener: HeldRequestListener): void {
+	heldRequestListeners.set(signal, listener);
+}
+
+/** Reports `wait`, a dispatch hold's, to what bounds the time of the request carrying `signal`. */
+export function reportRequestHeld(signal: AbortSignal | null | undefined, wait: Promise<void>): void {
+	if (signal) heldRequestListeners.get(signal)?.(wait);
+}
+
+/**
+ * Runs `onTimeout` once the requests that carry `signal` have waited `timeoutMs` for a response. The time a dispatch
+ * hold keeps one back does not count: the timer bounds the provider's silence, and nothing was sent yet. `onHeld`
+ * hears of each such wait. Returns the disarm.
+ */
+export function armRequestTimer(
+	signal: AbortSignal,
+	timeoutMs: number,
+	onTimeout: () => void,
+	onHeld?: HeldRequestListener,
+): () => void {
+	let remainingMs = timeoutMs;
+	let startedAt = 0;
+	let holds = 0;
+	let disarmed = false;
+	let timer: NodeJS.Timeout | undefined;
+	const start = (): void => {
+		if (disarmed) return;
+		startedAt = Date.now();
+		timer = setTimeout(onTimeout, remainingMs);
+		timer.unref?.();
+	};
+	const release = (): void => {
+		if (--holds === 0) start();
+	};
+	start();
+	onRequestHeld(signal, wait => {
+		onHeld?.(wait);
+		if (holds++ === 0) {
+			clearTimeout(timer);
+			remainingMs = Math.max(0, remainingMs - (Date.now() - startedAt));
+		}
+		wait.then(release, release);
+	});
+	return () => {
+		disarmed = true;
+		clearTimeout(timer);
+	};
 }
 
 export interface IdleTimeoutIteratorOptions {

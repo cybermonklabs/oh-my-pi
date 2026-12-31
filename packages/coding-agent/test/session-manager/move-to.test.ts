@@ -263,7 +263,7 @@ describe("SessionManager.moveTo", () => {
 					await fsp.writeFile(newFile, bytes.replace(JSON.stringify(cwdA), JSON.stringify(cwdB)));
 				}
 				await applyMoveControl({ phase: "moved", token, paths });
-				expect(session.isSessionOnDisk()).toBe(!draft);
+				expect(await session.isSessionOnDisk()).toBe(!draft);
 				expect(session.getRecordedCwd()).toBe(cwdB);
 				expect(session.getSessionFile()).toBe(newFile);
 				await applyMoveControl({ phase: "thaw", token });
@@ -376,17 +376,23 @@ describe("SessionManager.moveTo", () => {
 		const destinationDir = path.join(testAgentDir, "destination");
 		const destination = path.join(destinationDir, path.basename(oldFile));
 		if (!error) await Bun.write(destination, "another session");
+		// The copy takes the source's name off it with a rename before it removes it: both are its removal.
 		const unlink = fs.unlinkSync.bind(fs);
 		const unlinkSpy = spyOn(fs, "unlinkSync").mockImplementation(file => {
 			if (error === "source removal denied" && file.toString() === oldFile) throw fsError("EACCES", error);
 			return unlink(file);
+		});
+		const renameSync = fs.renameSync.bind(fs);
+		const renameSyncSpy = spyOn(fs, "renameSync").mockImplementation((from, to) => {
+			if (error === "source removal denied" && from.toString() === oldFile) throw fsError("EACCES", error);
+			return renameSync(from, to);
 		});
 		const renameSpy = failRename(from => {
 			if (from === oldFile || from === destination) return fsError("EXDEV", "cross-device move");
 			if (error === "artifact move denied" && from === oldArtifacts) return fsError("EACCES", error);
 		});
 
-		await withSpies([renameSpy, unlinkSpy], () =>
+		await withSpies([renameSpy, unlinkSpy, renameSyncSpy], () =>
 			expect(session.moveTo(cwdB, destinationDir)).rejects.toThrow(error),
 		);
 

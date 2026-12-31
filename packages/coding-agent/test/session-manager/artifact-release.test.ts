@@ -31,11 +31,14 @@ describe("SessionManager artifact terminal release", () => {
 		using dir = TempDir.createSync("omp-artifact-release-");
 		const manager = SessionManager.inMemory(dir.path());
 		const firstEntry = manager.appendMessage({ role: "user", content: "first branch", timestamp: 1 });
-		expect(await manager.saveArtifact("first spill")).toBe("0");
+		const first = await manager.saveArtifact("first spill");
+		expect(first).toEqual(expect.any(String));
 		await manager.close();
 		manager.appendMessage({ role: "user", content: "second branch", timestamp: 2 });
 		manager.branch(firstEntry);
-		expect(await manager.saveArtifact("second spill")).toBe("1");
+		const second = await manager.saveArtifact("second spill");
+		expect(second).toEqual(expect.any(String));
+		expect(second).not.toBe(first);
 		await release(manager);
 		await expectNoNewSpills(manager);
 	});

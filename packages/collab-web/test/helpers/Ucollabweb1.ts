@@ -26,3 +26,19 @@ export function message(id: string, message: WireMessage): SessionEntry {
 export function userEntry(id: string, content = id): SessionEntry {
 	return message(id, { role: "user", content, timestamp: 1 });
 }
+
+/** An `entry_patch` record that sets the content of the message `entryId`. */
+export function contentRecord(id: string, entryId: string, content: unknown): SessionEntry {
+	return {
+		type: "custom",
+		customType: "entry_patch",
+		id,
+		parentId: entryId,
+		timestamp: TIMESTAMP,
+		data: { patches: [{ entryId, message: { content } }] },
+	};
+}
+
+export function contentOf(entry: SessionEntry | undefined): unknown {
+	return entry?.type === "message" ? entry.message.content : undefined;
+}

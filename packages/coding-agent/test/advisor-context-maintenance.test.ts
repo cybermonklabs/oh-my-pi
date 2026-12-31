@@ -20,8 +20,9 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { estimateToolSchemaTokens } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { createInMemoryAuthStorage, fixedAdvisorTools } from "./helpers/agent-session-setup";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 
 const CONTEXT_WINDOW = 372_000;
@@ -241,6 +242,90 @@ describe("AgentSession advisor context maintenance", () => {
 		expect(JSON.stringify(advisorCall.context.messages)).toContain("small current update");
 		expect(JSON.stringify(advisor.state.messages)).not.toContain("prior advisor output");
 		expect(session.getAdvisorCost()).toBeCloseTo(0.5, 8);
+	});
+
+	// The mock models' family is unknown to the catalog, so the walk treats them as it treats OpenAI's.
+	it("walks the advisor overflow compaction past the next skipped-family candidate after a cyber_policy refusal", async () => {
+		registerMockApi();
+		const isCompaction = (context: { messages: unknown }) =>
+			JSON.stringify(context.messages).includes("<conversation>");
+		const primaryMock = createMockModel({ provider: "anthropic", responses: [{ content: ["primary complete"] }] });
+		const advisorMock = createMockModel({
+			provider: "anthropic",
+			contextWindow: CONTEXT_WINDOW,
+			handler: context =>
+				isCompaction(context)
+					? { stopReason: "error", errorMessage: "cyber_policy: flagged for possible cybersecurity risk." }
+					: { content: ["advisor reviewed current update"] },
+		});
+		const unknownFallback = createMockModel({
+			id: "advisor-compaction-fallback",
+			provider: "anthropic",
+			contextWindow: CONTEXT_WINDOW,
+			handler: { content: ["unexpected summary"] },
+		});
+		const claudeFallback = createMockModel({
+			id: "claude-sonnet-4-5",
+			provider: "anthropic",
+			contextWindow: CONTEXT_WINDOW,
+			handler: { content: ["claude advisor summary"] },
+		});
+		expect(advisorMock.identity.class).toBe("unknown");
+		expect(unknownFallback.identity.class).toBe("unknown");
+		expect(claudeFallback.identity.class).toBe("anthropic");
+		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
+		const settings = Settings.isolated({
+			"advisor.syncBacklog": "1",
+			"compaction.enabled": true,
+			"compaction.methodOrder": ["soft"],
+			"contextPromotion.enabled": false,
+			modelRoles: { advisor: "anthropic/claude-sonnet-4-5" },
+		});
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: primaryMock, systemPrompt: [], tools: [] },
+			streamFn: primaryMock.stream,
+		});
+		const attempted: string[] = [];
+		const realCompact = compactionModule.compact;
+		vi.spyOn(compactionModule, "compact").mockImplementation((preparation, model, ...rest) => {
+			attempted.push(model.id);
+			return realCompact(preparation, model, ...rest);
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+			advisorTools: fixedAdvisorTools(),
+			advisorStreamFn: advisorMock.stream,
+		});
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		const advisor = session.getAdvisorAgent();
+		if (!advisor) throw new Error("Expected advisor agent");
+		advisor.setModel(advisorMock);
+		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([advisorMock, unknownFallback, claudeFallback]);
+		vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
+		// The walk's candidates, in order: the refusing advisor model, a skipped-family candidate, then Claude.
+		vi.spyOn(SessionMaintenance.prototype, "resolveCompactionModelCandidates").mockReturnValue([
+			advisorMock,
+			unknownFallback,
+			claudeFallback,
+		]);
+		advisor.state.messages.push(
+			usageAnchor(advisorMock, Date.now() - 2_000),
+			usageAnchor(advisorMock, Date.now() - 1_000),
+		);
+
+		await session.prompt("small current update");
+		await session.waitForIdle();
+
+		const compactionCalls = (mock: MockModel) => mock.calls.filter(call => isCompaction(call.context)).length;
+		expect(compactionCalls(advisorMock)).toBe(1);
+		expect(compactionCalls(unknownFallback)).toBe(0);
+		expect(compactionCalls(claudeFallback)).toBeGreaterThan(0);
+		expect(attempted).toContain(advisorMock.id);
+		expect(attempted).not.toContain(unknownFallback.id);
 	});
 
 	it("ignores late context-promotion credentials after a session transition", async () => {

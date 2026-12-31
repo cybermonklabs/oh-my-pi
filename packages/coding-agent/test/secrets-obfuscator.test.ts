@@ -544,6 +544,47 @@ describe("SecretObfuscator message transforms", () => {
 		expect(obfuscated.tools).toBe(context.tools);
 	});
 
+	it("protects old and rotated broker bearers in the same provider session", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-provider-bearer-rotation-"));
+		const file = path.join(dir, "broker.json");
+		const previous = process.env.OMP_AUTH_BROKER_TOKEN_FILE;
+		const old = "previousFixtureBearer12345";
+		const current = "currentFixtureBearer67890";
+		const publish = async (token: string) => {
+			await fs.writeFile(`${file}.new`, JSON.stringify({ url: "https://fixture-broker.example", token }), {
+				mode: 0o600,
+			});
+			await fs.rename(`${file}.new`, file);
+		};
+		try {
+			await publish(old);
+			process.env.OMP_AUTH_BROKER_TOKEN_FILE = file;
+			const obfuscator = await buildSecretObfuscator({ cwd: dir, agentDir: dir, keyDir: dir, includeScanner: true });
+			const input: Context = { messages: [{ role: "user", content: `before ${old}`, timestamp: 1 }] };
+			expect(JSON.stringify(obfuscateProviderContext(obfuscator, input))).not.toContain(old);
+
+			await publish(current);
+			const rotated: Context = {
+				messages: [
+					{
+						role: "user",
+						content: `safe note ${old} ${current} ${JSON.stringify({ token: current })}`,
+						timestamp: 2,
+					},
+				],
+			};
+			const sent = JSON.stringify(obfuscateProviderContext(obfuscator, rotated));
+			expect(sent).not.toContain(old);
+			expect(sent).not.toContain(current);
+			expect(sent).toContain("safe note");
+			expect(obfuscator?.deobfuscate(sent)).toContain(current);
+		} finally {
+			if (previous === undefined) delete process.env.OMP_AUTH_BROKER_TOKEN_FILE;
+			else process.env.OMP_AUTH_BROKER_TOKEN_FILE = previous;
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("redacts a background bash job's command and output in its agent-attributed notice", () => {
 		const job = {
 			type: "bash",
@@ -1679,6 +1720,62 @@ describe("loadSecrets", () => {
 		const entries = await loadYaml('- type: regex\n  content: "tok_[a-z0-9]+"\n  friendlyName: "tok_abc123"\n');
 		expect(entries[0]?.friendlyName).toBe("tok_abc123");
 		expect(new SecretObfuscator(entries).obfuscate("use tok_abc123 now")).toMatch(/^use \$\$[A-Z0-9]+:L\$\$ now$/);
+	});
+
+	async function withProjects(
+		run: (dirs: { a: string; b: string; agentDir: string }) => Promise<void>,
+		files: { a: string; b: string; global?: string },
+	): Promise<void> {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-secret-projects-"));
+		try {
+			const a = path.join(root, "a");
+			const b = path.join(root, "b");
+			const agentDir = path.join(root, "agent");
+			await Bun.write(path.join(a, ".omp", "secrets.yml"), files.a);
+			await Bun.write(path.join(b, ".omp", "secrets.yml"), files.b);
+			await fs.mkdir(agentDir, { recursive: true });
+			if (files.global) await Bun.write(path.join(agentDir, "secrets.yml"), files.global);
+			await run({ a, b, agentDir });
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}
+
+	it("adds each extra project's entries once, with cwd's project winning a shared content", async () => {
+		await withProjects(
+			async ({ a, b, agentDir }) => {
+				const entries = await loadSecrets(a, agentDir, [b, a, `${b}${path.sep}`]);
+				expect(entries.map(entry => [entry.content, entry.friendlyName])).toEqual([
+					["global-only-secret", undefined],
+					["shared-secret", "FROM_A"],
+					["a-only-secret", undefined],
+					["b-only-secret", undefined],
+				]);
+				// Without extra projects only cwd's project loads.
+				expect((await loadSecrets(a, agentDir)).map(entry => entry.content)).not.toContain("b-only-secret");
+			},
+			{
+				a: "- type: plain\n  content: shared-secret\n  friendlyName: FROM_A\n- type: plain\n  content: a-only-secret\n",
+				b: "- type: plain\n  content: shared-secret\n  friendlyName: FROM_B\n- type: plain\n  content: b-only-secret\n",
+				global: "- type: plain\n  content: global-only-secret\n- type: plain\n  content: shared-secret\n",
+			},
+		);
+	});
+
+	it("reads no project file, extra ones included, in an untrusted project", async () => {
+		const previous = process.env.OMP_UNTRUSTED_PROJECT;
+		process.env.OMP_UNTRUSTED_PROJECT = "1";
+		try {
+			await withProjects(
+				async ({ a, b, agentDir }) => {
+					expect(await loadSecrets(a, agentDir, [b])).toEqual([]);
+				},
+				{ a: "- type: plain\n  content: a-only-secret\n", b: "- type: plain\n  content: b-only-secret\n" },
+			);
+		} finally {
+			if (previous === undefined) delete process.env.OMP_UNTRUSTED_PROJECT;
+			else process.env.OMP_UNTRUSTED_PROJECT = previous;
+		}
 	});
 });
 

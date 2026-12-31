@@ -19,6 +19,8 @@
  * await host.stop();
  * ```
  */
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
+import { interceptInput } from "./driver/input/dispatch";
 import { createTerminalDriver, type ProcessTerminalDriver, type TerminalDriverOptions } from "./driver";
 import { LoopWatchdog } from "./diag/loop-watchdog";
 import type { KeyEvent } from "./events";
@@ -515,7 +517,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		let mouse: MouseTracking = "off";
 		options.beforeTerminalRenderer?.();
 		const presenting = tapFrames(driver, frame => {
-			for (const listener of frameListeners) listener(frame);
+			notifyObservers(frameListeners, listener => listener(frame), "Terminal frame observer failed");
 		});
 		const backend = new TermBackend({
 			surface: options.surface,
@@ -657,7 +659,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 	if (!connection && options.clear) driver.resetDisplay();
 	renderer = connection ? nativeRenderer(connection) : termRenderer();
 	offEarly();
-	for (const event of early) if (!options.intercept?.(event)) renderer.dispatch(event);
+	for (const event of early) if (!interceptInput(options, event)) renderer.dispatch(event);
 	if (connection?.confirmation === "assumed") {
 		const unconfirmed = connection;
 		const fallBack = (reason: string): void => {

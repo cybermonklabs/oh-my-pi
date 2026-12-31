@@ -22,14 +22,18 @@ const model: Model = buildModel({
 	maxTokens: 4096,
 });
 
-function message(text: string, stopReason: "stop" | "error" = "stop"): AssistantMessage {
+function message(
+	text: string,
+	stopReason: "stop" | "error" = "stop",
+	errorMessage = "image rejected",
+): AssistantMessage {
 	return {
 		...createAssistantMessage(text),
 		api: model.api,
 		provider: model.provider,
 		model: model.id,
 		stopReason,
-		...(stopReason === "error" ? { errorMessage: "image rejected" } : {}),
+		...(stopReason === "error" ? { errorMessage } : {}),
 	};
 }
 
@@ -77,7 +81,10 @@ class FakeFallbackService extends ImageUrlService {
 	}
 }
 
-function scriptedStream(kind: "error" | "success" | "content-error"): AssistantMessageEventStream {
+function scriptedStream(
+	kind: "error" | "success" | "content-error",
+	errorMessage = "image rejected",
+): AssistantMessageEventStream {
 	const stream = new AssistantMessageEventStream();
 	queueMicrotask(() => {
 		stream.push({ type: "start", partial: message("") });
@@ -89,7 +96,7 @@ function scriptedStream(kind: "error" | "success" | "content-error"): AssistantM
 			stream.push({ type: "text_start", contentIndex: 0, partial: message("") });
 			stream.push({ type: "text_delta", contentIndex: 0, delta: "partial", partial: message("partial") });
 		}
-		stream.push({ type: "error", reason: "error", error: message("", "error") });
+		stream.push({ type: "error", reason: "error", error: message("", "error", errorMessage) });
 	});
 	return stream;
 }
@@ -119,6 +126,24 @@ describe("provider-file stream fallback", () => {
 		expect(await eventTypes(await wrapped(model, imageContext("native")))).toEqual([...events]);
 		expect(calls).toEqual([...expected]);
 		expect(service.fallbacks).toEqual(expected.slice(0, -1));
+	});
+
+	// OpenAI's `cyber_policy` refusal judges the content, not the image source: it ends the request, which is not
+	// sent again with another image source.
+	it("does not re-send a cyber_policy refusal with another image source", async () => {
+		const calls: string[] = [];
+		const base: StreamFn = (_model, context) => {
+			calls.push(channelOf(context));
+			return scriptedStream("error", "cyber_policy: This content was flagged for possible cybersecurity risk.");
+		};
+		const service = new FakeFallbackService();
+		const wrapped = wrapStreamFnWithBlobUrlFallback(base, () => service);
+
+		const events = await eventTypes(await wrapped(model, imageContext("native")));
+
+		expect(calls).toEqual(["native"]);
+		expect(service.fallbacks).toEqual([]);
+		expect(events).toEqual(["start", "error"]);
 	});
 
 	it("limits restored inline screenshot bytes before retrying a failed URL request", async () => {

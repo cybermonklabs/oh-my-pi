@@ -3,10 +3,14 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { streamSimple } from "@oh-my-pi/pi-ai";
-import { withAuth } from "@oh-my-pi/pi-ai/auth-retry";
+import { resolveApiKeyOnce, withAuth } from "@oh-my-pi/pi-ai/auth-retry";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
+import { SessionAccountPoolScope } from "@oh-my-pi/pi-coding-agent/config/account-pools";
+import { ApiKeyCommandError, createTurnApiKeyResolver } from "@oh-my-pi/pi-coding-agent/config/api-key-resolver";
 import { invalidateAllCommandConfigs, resolveConfigValue } from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
@@ -278,6 +282,39 @@ describe("ModelRegistry command-resolved models.yml values", () => {
 		const model = registry.find("dyn-proxy", "dyn-model");
 		if (!model) throw new Error("Expected dynamic model");
 		await expect401RefreshesHeaders(registry, model, bearerFile, tenantFile);
+	});
+
+	test("a failed apiKey command fails a turn's request retryably, naming the provider and never the command", async () => {
+		const secret = "synthetic-command-secret";
+		const { registry, model } = proxy({ apiKey: `!false --token=${secret}` });
+		const scoped = new SessionAccountPoolScope(authStorage, { anthropic: [] }, "pooled-session").registry(registry);
+
+		for (const turnRegistry of [registry, scoped]) {
+			const error = await resolveApiKeyOnce(createTurnApiKeyResolver(turnRegistry, model, "turn")).catch(
+				(failure: unknown) => failure,
+			);
+			if (!(error instanceof ApiKeyCommandError)) throw new Error(`Expected the command's failure, got ${error}`);
+			expect(error.message).toMatch(
+				/^The apiKey command for provider custom-proxy produced no key retry-after-ms=\d{4,5}$/,
+			);
+			expect(error.message).not.toContain(secret);
+			expect(AIError.retriable(AIError.classify(error))).toBe(true);
+		}
+		// A request outside a turn has no retry to wait for: it gets no key at once.
+		expect(await resolveApiKeyOnce(registry.resolver(model))).toBeUndefined();
+	});
+
+	test("a failed apiKey command is nothing to wait for where no key is needed or the provider is turned off", async () => {
+		const keyless = registryWith({ "bedrock-mantle": { apiKey: "!false" } });
+		const mantle = keyless.getAll().find(candidate => candidate.provider === "bedrock-mantle");
+		if (!mantle) throw new Error("Expected a bundled bedrock-mantle model");
+		expect(await resolveApiKeyOnce(createTurnApiKeyResolver(keyless, mantle))).toBeUndefined();
+
+		const { model } = proxy({ apiKey: "!false" });
+		const turnedOff = new ModelRegistry(authStorage, modelsPath, {
+			settings: Settings.isolated({ disabledProviders: ["custom-proxy"] }),
+		});
+		expect(await resolveApiKeyOnce(createTurnApiKeyResolver(turnedOff, model))).toBeUndefined();
 	});
 
 	test("resolveConfigValue runs a command once for concurrent callers and re-runs only after invalidation", async () => {

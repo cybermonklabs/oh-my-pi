@@ -86,9 +86,14 @@ async function handleCompact(command: ParsedSlashCommand, runtime: SlashCommandR
 		const { mode, instructions } = parsed;
 		let result;
 		try {
+			const { signal, origin } = runtime;
 			result = await runtime.session.compact(
 				instructions,
-				runtime.signal ? { mode, signal: runtime.signal } : mode ? { mode } : undefined,
+				signal || origin
+					? { mode, ...(signal && { signal }), ...(origin && { origin }) }
+					: mode
+						? { mode }
+						: undefined,
 			);
 		} catch (err) {
 			// Don't append an out-of-turn notice after the host already reported its interrupt.

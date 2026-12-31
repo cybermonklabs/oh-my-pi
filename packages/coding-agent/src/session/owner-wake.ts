@@ -39,8 +39,9 @@ export function hasOwnerWake(wake: OwnerWake, sources: "jobs" | "jobs-or-agents"
 const NO_WAKE: OwnerWake = { jobs: [], jobsWake: false, agents: [] };
 
 /**
- * Read {@link OwnerWake} for `agentId` (unowned jobs manager-wide without one) from a
- * manager and registry local to the calling thread.
+ * Read {@link OwnerWake} for `agentId` from a manager and registry local to the calling thread. Without an agent id
+ * the session has no delivery sink: unowned jobs go to the manager's caller callback and another owner's jobs to that
+ * owner, so no job can wake its run.
  */
 export function computeOwnerWake(
 	manager: AsyncJobManagerApi | undefined,
@@ -50,8 +51,8 @@ export function computeOwnerWake(
 	const jobs = new Set<string>();
 	// Clones running a `/tan`: neither the job nor its agent resumes this run.
 	let tangents: Set<string> | undefined;
-	if (manager) {
-		const ownerFilter = agentId ? { ownerId: agentId } : undefined;
+	if (manager && agentId) {
+		const ownerFilter = { ownerId: agentId };
 		for (const job of manager.getRunningJobs(ownerFilter)) {
 			if (job.request !== undefined && job.agentId !== undefined) (tangents ??= new Set()).add(job.agentId);
 			if (holdsOwnerRun(job) && !manager.isDeliverySuppressed(job.id)) jobs.add(job.id);

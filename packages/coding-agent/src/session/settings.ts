@@ -42,6 +42,8 @@ const EMPTY_NUMBER_RECORD: Record<string, number> = {};
 const EMPTY_STRING_ARRAYS_RECORD: Record<string, string[]> = {};
 const EMPTY_STRING_RECORD: Record<string, string> = {};
 const DEFAULT_TOOL_CALL_LOOP_EXEMPT_TOOLS: string[] = ["wait", "vibe_wait"];
+/** Mirrors the catalog's `server-side-fallback-models` chain for Fable/Mythos on first-party Anthropic. */
+const DEFAULT_ANTHROPIC_SERVER_SIDE_FALLBACK_MODELS: string[] = ["claude-opus-5"];
 
 /** Scope of the resume picker's current-folder list. */
 export const cfgSessionWorktreeScope = register({
@@ -964,6 +966,19 @@ export const cfgRetryRateLimitWalksChain = register({
 	},
 });
 
+export const cfgRetryRateLimitFallbackMaxContextTokens = register({
+	id: "retry.rateLimitFallbackMaxContextTokens",
+	type: "number",
+	default: 100_000,
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Rate Limit Fallback Context Cap",
+		description:
+			"A session's own rate limit does not move it down retry.fallbackChains while its context is larger than this many tokens: the turn keeps retrying the rate-limited model and, once retry.maxRetries is spent or the stated wait is past retry.maxDelayMs, ends with the provider's error. The new model would have to write the whole context to its prompt cache.",
+	},
+});
+
 export const cfgRetryUsageAwareFallback = register({
 	id: "retry.usageAwareFallback",
 	type: "boolean",
@@ -1064,6 +1079,55 @@ export const cfgRetryFallbackRevertPolicy = register({
 	},
 });
 
+export const cfgRetryFallbackNotice = register({
+	id: "retry.fallbackNotice",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Fallback Notice",
+		description:
+			"Tell the session which model serves it when a retry fallback moves it to another model and again when it returns to its primary: one hidden notice per change, in the style of the startup `Fallback:` line, with the refusal or error behind the move. Sent only once a turn on the new model has been served: a run that goes on gets it with its next model request, otherwise it rides with the next prompt, steer or follow-up; it never starts a turn by itself. Off (the default), the session's context never names the serving model.",
+	},
+});
+
+export const cfgRetryFallbackReturn = register({
+	id: "retry.fallbackReturn",
+	type: "enum",
+	values: ["cooldown", "compaction"] as const,
+	default: "cooldown",
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Return From Fallback",
+		description:
+			"When a session that a rate limit or an overload moved to a fallback model goes back to its own model",
+		options: [
+			{ value: "cooldown", label: "After the cooldown", description: "At the first turn after the cooldown ends" },
+			{
+				value: "compaction",
+				label: "After the next compaction",
+				description:
+					"Stay on the fallback until a compaction the session's own model can read, a /clear or a model choice; the own model serves meanwhile only when no later model can. Needs compaction on",
+			},
+		],
+	},
+});
+
+export const cfgRetryFallbackReturnMaxTokens = register({
+	id: "retry.fallbackReturnMaxTokens",
+	type: "number",
+	default: 0,
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Early Return Limit",
+		description:
+			"With retry.fallbackReturn at compaction: return before the compaction while the own model's prompt cache still holds its last prompt, unchanged, and what was added since, the next input included, is at most this many tokens. 0 turns this early return off.",
+	},
+});
+
 /** Retry/backoff and usage-aware fallback policy (`retry.*` except fallback chains/revert policy). */
 export const cfgRetry = combine({
 	enabled: cfgRetryEnabled,
@@ -1074,6 +1138,7 @@ export const cfgRetry = combine({
 	modelFallback: cfgRetryModelFallback,
 	fallbackOn: cfgRetryFallbackOn,
 	rateLimitWalksChain: cfgRetryRateLimitWalksChain,
+	rateLimitFallbackMaxContextTokens: cfgRetryRateLimitFallbackMaxContextTokens,
 	usageAwareFallback: cfgRetryUsageAwareFallback,
 	usageReservePct: cfgRetryUsageReservePct,
 	usageReservePolicy: cfgRetryUsageReservePolicy,
@@ -1095,6 +1160,19 @@ export const cfgProvidersAnthropicServerSideFallback = register({
 	},
 });
 
+export const cfgProvidersAnthropicServerSideFallbackModels = register({
+	id: "providers.anthropic.serverSideFallbackModels",
+	type: "array",
+	default: DEFAULT_ANTHROPIC_SERVER_SIDE_FALLBACK_MODELS,
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Anthropic Server-Side Fallback Chain",
+		description:
+			'Ordered bare Anthropic model ids forwarded as the server-side `fallbacks` chain when Anthropic Server-Side Fallback is enabled, e.g. ["claude-opus-5", "claude-opus-4-8"]. These are API model ids, not provider/model selectors, and each must be in the requested model\'s allowed fallback models. Unset follows the catalog chain for the model (Claude Opus 5 for Fable/Mythos). An empty list sends no fallbacks even when the toggle is on; the API accepts at most three entries, so longer chains use the first three.',
+	},
+});
+
 export const cfgProvidersAnthropicDumpRefusals = register({
 	id: "providers.anthropic.dumpRefusals",
 	type: "boolean",
@@ -1111,7 +1189,7 @@ export const cfgProvidersAnthropicDumpRefusals = register({
 export const cfgProvidersAnthropicCacheKeepalive = register({
 	id: "providers.anthropic.cacheKeepalive",
 	type: "boolean",
-	default: true,
+	default: false,
 	ui: {
 		tab: "model",
 		group: "Retry & Fallback",
@@ -1944,4 +2022,21 @@ export const cfgSessionMaxCost = register({
 	type: "number",
 	default: undefined,
 	validate: validateCostThreshold("session.maxCost"),
+});
+
+/**
+ * Keep a screened copy of each main-turn provider request for replay. Read only from the user profile or an operator
+ * overlay: a project cannot turn it on.
+ */
+export const cfgCaptureProviderRequests = register({
+	id: "session.captureProviderRequests",
+	type: "boolean",
+	default: false,
+});
+
+/** `gs://<bucket>/<prefix>/` for {@link cfgCaptureProviderRequests}; read only from the user profile or an operator overlay. */
+export const cfgProviderCaptureDestination = register({
+	id: "session.providerCaptureDestination",
+	type: "string",
+	default: undefined,
 });

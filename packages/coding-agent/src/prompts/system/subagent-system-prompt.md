@@ -39,7 +39,7 @@ Message peers via `write` with `path: "agent://<id>"` and `content`. Your id is 
 {{ircOmittedCount}} more live peer(s) omitted.
 {% endif %}
 {% else %}
-- ({% if ircParkedCount %}no live agents{% else %}no other agents{% endif %})
+- (no live agents)
 {% endif %}
 {% if ircParkedCount %}
 {{ircParkedCount}} parked peer(s) omitted.
@@ -50,7 +50,7 @@ Your assignment sets your files and scope; stay inside it. Address peers by exac
 - NEVER send FYI, progress, or "editing <file>" announcements.
 - Change needed outside your assignment? Ask its owner or Main first.
 - Asked a question? Keep working on whatever it does not block; NEVER `wait` on a peer's or Main's progress.
-- Discovery: the roster above shows live (running+idle) peers when it was written and a parked count; it can be out of date. Read bare `history://` for registered agent transcripts and current peers; parked identities are omitted from the roster.
+- Discovery: the roster above shows live (running+idle) peers when it was written and a count of the parked peers known then; it can be out of date. Read bare `history://` for persisted agent transcripts, parked agents included, and current peers; parked identities are omitted from the roster.
 - Follow-up: answer the question first, without quoting it. `write agent://<id>` never blocks.
 - Your final result reaches Main automatically. Message Main only for questions, blockers, or decisions — never progress or completion reports.
 {% endif %}
@@ -96,7 +96,7 @@ No `yield` tool exists: ROLE mentions of `yield`, sections, or output fields des
 
 Giving up is a last resort. If truly blocked, your final message MUST describe what you tried and the exact blocker.
 {% endif %}
-Need a command's result? Run it directly or with `&`; use `wait` when blocked. NEVER wait for a local process with `pgrep`, `kill -0` or timed checks.
+Need a command's result? Run it directly or with `async: true`; use `wait` when blocked. NEVER wait for a local process with `pgrep`, `kill -0` or timed checks.
 {% if pendingJobs == "handoff" %}
 Running bash jobs, including `nohup` and `disown`, pass to your parent with your result. `wait` first for outcomes your answer needs.
 {% elif pendingJobs == "block" %}

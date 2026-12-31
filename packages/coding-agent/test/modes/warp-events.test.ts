@@ -2,6 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { VERSION } from "@oh-my-pi/pi-utils/dirs";
+import type { ModelRegistry } from "../../src/config/model-registry";
+import { Settings } from "../../src/config/settings";
+import { ExtensionRuntime, loadExtensionFromFactory } from "../../src/extensibility/extensions/loader";
+import { ExtensionRunner } from "../../src/extensibility/extensions/runner";
 import type {
 	AgentEndEvent,
 	AgentStartEvent,
@@ -16,6 +20,9 @@ import type {
 } from "../../src/extensibility/extensions/types";
 import { createWarpEventBridgeExtension, createWarpEventEmitter } from "../../src/modes/warp-events";
 import { SILENT_ABORT_MARKER, SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../../src/session/messages";
+import { SessionManager } from "../../src/session/session-manager";
+import { CodingAgentSpeculativeExecutionHost } from "../../src/speculation/host";
+import { EventBus } from "../../src/utils/event-bus";
 import { startActiveTerminal } from "../helpers/active-terminal";
 
 const protocol = "WARP_CLI_AGENT_PROTOCOL_VERSION";
@@ -104,6 +111,14 @@ function bridge(cwd = process.cwd()) {
 	};
 }
 
+async function bindWarpBridge(sessionManager: SessionManager) {
+	const cwd = sessionManager.getCwd();
+	const runtime = new ExtensionRuntime();
+	const extension = await loadExtensionFromFactory(createWarpEventBridgeExtension(), cwd, new EventBus(), runtime);
+	const runner = new ExtensionRunner([extension], runtime, cwd, sessionManager, {} as ModelRegistry);
+	return { extension, runner };
+}
+
 function envelope(cwd = process.cwd()) {
 	return { v: 1, agent: "omp", session_id: sessionId, cwd, project: path.basename(cwd), plugin_version: VERSION };
 }
@@ -153,6 +168,59 @@ describe("Warp CLI-agent events", () => {
 		expect(createWarpEventEmitter({ sessionId })).toBeUndefined();
 		expect(write).not.toHaveBeenCalled();
 	});
+
+	// An idle handler is not free: the speculative tool host reads any lifecycle handler as a reason to veto a
+	// launch (the next case), so outside Warp the bridge registers none at all.
+	it.each([
+		["unset", undefined, []],
+		["0", "0", []],
+		["not-a-number", "not-a-number", []],
+		["1, in Warp (control)", "1", ["session_start"]],
+	] as const)(
+		"registers the Warp bridge's handlers only in Warp (protocol version %s)",
+		async (_, version, expected) => {
+			if (version === undefined) delete process.env[protocol];
+			else process.env[protocol] = version;
+			const sessionManager = SessionManager.inMemory();
+			const { extension, runner } = await bindWarpBridge(sessionManager);
+
+			await runner.emit({ type: "session_start" });
+
+			const registered = [...extension.handlers.keys()];
+			if (expected.length > 0) expect(registered).toEqual(expect.arrayContaining([...expected]));
+			else expect(registered).toEqual([]);
+		},
+	);
+
+	it.each([
+		["outside Warp", false, { allowed: true }],
+		["in Warp", true, { allowed: false, reason: "active extension lifecycle handler" }],
+	] as const)(
+		"applies the Warp bridge's speculative task launch veto only in Warp (%s)",
+		async (_, active, expected) => {
+			if (!active) delete process.env[protocol];
+			const sessionManager = SessionManager.inMemory();
+			const { runner } = await bindWarpBridge(sessionManager);
+			const settings = Settings.isolated({ "tools.approvalMode": "yolo", "toolInterceptor.enabled": false });
+			const toolSession = {
+				cwd: sessionManager.getCwd(),
+				settings,
+				hasUI: false,
+				getSessionFile: () => null,
+				getSessionSpawns: () => "*",
+			};
+			const host = new CodingAgentSpeculativeExecutionHost(settings, toolSession, runner);
+			const args = { context: "ctx", tasks: [{ name: "Alpha", agent: "task", task: "List the files." }] };
+
+			expect(
+				host.authorizeLaunch({
+					tool: { name: "task", approval: "exec" },
+					toolCall: { type: "toolCall", id: "call-task", name: "task", arguments: args },
+					args,
+				}),
+			).toEqual(expected);
+		},
+	);
 
 	it("associates each stop with the last admitted prompt, not a continuation or queued input", () => {
 		const { send, finish, write, bodies } = bridge();

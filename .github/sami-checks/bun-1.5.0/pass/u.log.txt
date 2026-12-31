@@ -1,0 +1,9 @@
+bun test v1.5.0 (9749a871a)
+
+case.test.ts:
+(pass) reads the rows [0.08ms]
+
+ 1 pass
+ 0 fail
+ 1 expect() calls
+Ran 1 test across 1 file. [16.00ms]

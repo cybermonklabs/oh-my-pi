@@ -33,6 +33,7 @@ beforeEach(async () => {
 	await Settings.init({ inMemory: true });
 });
 afterEach(async () => {
+	vi.restoreAllMocks();
 	for (const dispose of teardown.splice(0)) dispose();
 	resetSettingsForTest();
 	await tempDir.remove();
@@ -99,7 +100,7 @@ it("types into the draft of an agent that takes messages; Esc clears the draft b
 });
 
 it("names each reply's edit target in the mode its model selects", async () => {
-	cfgEditModelVariants.set(settings, { "claude-sonnet": "hashline" });
+	cfgEditModelVariants.set(settings, { "claude-sonnet": "hashline", "gpt-5": "sloppy" });
 	const editReply = (id: string, provider: string, model: string, input: string) => ({
 		type: "message",
 		id,
@@ -126,9 +127,12 @@ it("names each reply's edit target in the mode its model selects", async () => {
 		editReply("old", "openai", "gpt-5.5", "*** Edit File: src/legacy.ts all\n*** Find\nold\n*** Replace\nnew\n"),
 	];
 	await Bun.write(sessionFile, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+	const reads = vi.spyOn(agentTranscriptSource, "readFrom");
 	const { model } = viewerModel("sub", 40, sessionFile);
 	const viewer = mountLayer(() => AgentTranscriptViewer({ model }), { columns: 120, rows: 40 });
 	teardown.push(() => viewer.dispose());
+	await Promise.resolve(reads.mock.results[0]?.value);
+	await Promise.resolve();
 
 	const heads = viewer
 		.render(120)
@@ -215,7 +219,10 @@ it("replays compaction methods, token counts, warnings and legacy handoffs along
 	];
 	const sessionFile = tempDir.join("compaction.jsonl");
 	await Bun.write(sessionFile, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+	const reads = vi.spyOn(agentTranscriptSource, "readFrom");
 	const { model } = viewerModel("sub", 80, sessionFile);
+	await Promise.resolve(reads.mock.results[0]?.value);
+	await Promise.resolve();
 	const viewer = mountLayer(() => AgentTranscriptViewer({ model }), { columns: 120, rows: 80 });
 	teardown.push(() => viewer.dispose());
 
@@ -295,7 +302,10 @@ it("shows a backgrounded call's output and files from the session's record of it
 		},
 	];
 	await Bun.write(sessionFile, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+	const reads = vi.spyOn(agentTranscriptSource, "readFrom");
 	const { model } = viewerModel("sub", 40, sessionFile);
+	await Promise.resolve(reads.mock.results[0]?.value);
+	await Promise.resolve();
 	const blocks = model.blocks();
 	expect(blocks.map(block => `${block.kind}:${block.id}`)).toEqual([
 		"assistant:call",

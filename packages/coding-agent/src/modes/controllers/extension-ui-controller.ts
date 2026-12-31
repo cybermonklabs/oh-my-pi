@@ -40,13 +40,17 @@ import type {
 	ExtensionWidgetContent,
 	ExtensionWidgetOptions,
 	SendMessageHandler,
+	SendUserInputHandler,
 	SendUserMessageHandler,
 	TerminalInputHandler,
 } from "../../extensibility/extensions";
+import { createExtensionAgentActions } from "../../extensibility/extensions/agents-handler";
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
 import { extensionLinkClicksAvailable } from "../../extensibility/extensions/link-clicks";
 import type { ExtensionHostUIContext } from "../../extensibility/extensions/runner";
 import type { ExtensionUiHost } from "../../extensibility/extensions/render-types";
+import { dispatchSessionMessage } from "../../extensibility/extensions/send-message-handler";
+import { sendSessionUserInput } from "../../extensibility/extensions/send-user-input-handler";
 import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
 import { cfgToolsApprovalKeys } from "../../tools/settings";
 import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOptions } from "../../modes/types";
@@ -100,6 +104,7 @@ import { type OverlayHandle, type OverlayOptions, within } from "../../ui/shell"
 import { findNode } from "../../ui/node-tree";
 import { registerComposerShape } from "../../ui/styles/composer/shapes";
 import { getAvailableThemesWithPaths, getThemeByName, setTheme } from "../../ui/theme/service";
+import { tuiSlashCommandHost } from "../../slash-commands/builtin-registry";
 import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import { disambiguateDisplayLabels, sanitizeCarriageReturns } from "../../utils/render-utils";
 import { type BlockedKind, type DialogKind, holdBlockedStatus } from "../../utils/run-status";
@@ -395,9 +400,11 @@ export class ExtensionUiController {
 		const actions: ExtensionActions = {
 			sendMessage: this.#sendExtensionMessage,
 			sendUserMessage: this.#sendExtensionUserMessage,
+			sendUserInput: this.#sendExtensionUserInput,
 			appendEntry: (customType, data) => {
 				sessionManager.appendCustomEntry(customType, data);
 			},
+			...createExtensionAgentActions(session),
 			setLabel: (targetId, label) => {
 				sessionManager.appendLabelChange(targetId, label);
 			},
@@ -425,6 +432,7 @@ export class ExtensionUiController {
 			isIdle: () => !session.isStreaming,
 			abort: () => session.abort({ reason: USER_INTERRUPT_LABEL }),
 			hasPendingMessages: () => session.queuedMessageCount > 0,
+			withdrawQueued: (tags, options) => session.withdrawQueued(tags, options),
 			shutdown: () => this.ctx.requestShutdown(),
 			resolvePlanReview: (reviewId, choice, input) => this.ctx.resolvePlanReview(reviewId, choice, input),
 			getPendingPlanReview: () => this.ctx.getPendingPlanReview(),
@@ -509,7 +517,11 @@ export class ExtensionUiController {
 		extensionRunner.onError((error: ExtensionError) => {
 			this.showExtensionError(error.extensionPath, error.error);
 		});
-		await extensionRunner.emit({ type: "session_start" });
+		// A turn a held send starts is not awaited: it runs like any other turn, rendered live and interruptible.
+		await extensionRunner.sends.withHeld(async () => {
+			await extensionRunner.emit({ type: "session_start" });
+			await session.discoverStartupSkillPaths();
+		});
 	}
 
 	/** The tool calls' `context.ui` (`undefined` before init); `/tree` `ask` re-answer (issue #5642) reuses it. */
@@ -1907,6 +1919,15 @@ export class ExtensionUiController {
 		return true;
 	}
 
+	/**
+	 * Extension-originated sends go through the runner so a startup or reload discovery round can hold
+	 * them until the session has its skills. Without a runner nothing holds them.
+	 */
+	#dispatchExtensionSend<T>(send: () => Promise<T>): Promise<T> {
+		const sends = this.ctx.session.extensionRunner?.sends;
+		return sends ? sends.dispatch(send) : send();
+	}
+
 	#sendExtensionMessage: SendMessageHandler = (message, options) => {
 		const normalized = normalizeCustomMessagePayload(message);
 		// A row kept out of context never starts a turn, whatever its options ask (see `sendCustomMessage`).
@@ -1917,20 +1938,17 @@ export class ExtensionUiController {
 				options?.deliverAs === "followUp" ||
 				options?.deliverAs === "aside");
 		if (startsTurn && this.#rejectGuestExtensionTurn()) return;
-		const wasStreaming = this.ctx.session.isStreaming;
-		const messageCountBefore = this.ctx.session.messages.length;
-		this.ctx.session
-			.sendCustomMessage(normalized, options)
-			.then(() => {
-				// `deliverAs: "nextTurn"` without a trigger is the one idle arm that appends
-				// to the session silently (no message_start/message_end), so nothing else
-				// paints it and nothing else in the transcript changed.
-				const silentAppend = options?.deliverAs === "nextTurn" && !startsTurn;
-				this.#applyCustomMessageDisplay(wasStreaming, normalized, silentAppend ? messageCountBefore : undefined);
-			})
-			.catch((err: unknown) => {
-				this.ctx.showError(`Extension sendMessage failed: ${errorMessage(err)}`);
-			});
+		const { session } = this.ctx;
+		const sends = session.extensionRunner?.sends;
+		const held = sends?.holding === true;
+		// The view draws the message from its event: now, or when the turn it waits for takes it.
+		const task = dispatchSessionMessage(session, sends, normalized, options, async sessionOptions => {
+			await this.ctx.session.sendCustomMessage(normalized, sessionOptions);
+		});
+		task.catch((err: unknown) => {
+			this.ctx.showError(`Extension sendMessage failed: ${errorMessage(err)}`);
+		});
+		return held ? Promise.resolve() : task;
 	};
 
 	/** Every `sendUserMessage` form prompts or queues a user turn (see `AgentSession.sendUserMessage`). */
@@ -1940,7 +1958,7 @@ export class ExtensionUiController {
 			denied.catch(() => {});
 			return denied;
 		}
-		const task = this.ctx.session.sendUserMessage(content, options);
+		const task = this.#dispatchExtensionSend(() => this.ctx.session.sendUserMessage(content, options));
 		task.catch((err: unknown) => {
 			this.ctx.showError(`Extension sendUserMessage failed: ${errorMessage(err)}`);
 		});
@@ -1948,33 +1966,13 @@ export class ExtensionUiController {
 	};
 
 	/**
-	 * @param silentAppendBaseline message count before a silent idle `nextTurn` append,
-	 *   or `undefined` when the send was not such an append.
+	 * A collab guest's typed prompts go to the host and its other commands, apart from a few read-only local ones
+	 * (`COLLAB_GUEST_ALLOWED_COMMANDS`), are host-only, so a guest runs none of an extension's input on the replica.
 	 */
-	#applyCustomMessageDisplay(
-		wasStreaming: boolean,
-		message: { customType: string; display?: boolean },
-		silentAppendBaseline: number | undefined,
-	): void {
-		// Streaming cases update via message_end. Gate on initialChatRendered (#1955): a session_start
-		// sendMessage({display:true}) before renderInitialMessages would otherwise be duplicated.
-		if (wasStreaming || !message.display || !this.ctx.initialChatRendered) return;
-		if (silentAppendBaseline !== undefined && !this.ctx.session.isStreaming) {
-			// Append only the new message instead of replaying the whole transcript (#12183), unless
-			// it did not land as a plain append (queued behind a turn that began meanwhile).
-			const messages = this.ctx.session.messages;
-			const appended = messages.at(-1);
-			if (
-				messages.length === silentAppendBaseline + 1 &&
-				appended?.role === "custom" &&
-				appended.customType === message.customType
-			) {
-				this.ctx.addMessageToChat(appended);
-				return;
-			}
-		}
-		this.ctx.rebuildChatFromMessages();
-	}
+	#sendExtensionUserInput: SendUserInputHandler = async (text, options) => {
+		if (this.#rejectGuestExtensionTurn()) return { handled: "unavailable" };
+		return sendSessionUserInput(this.ctx.session, text, options, tuiSlashCommandHost(this.ctx));
+	};
 
 	/**
 	 * Present a modal dialog in the composer's place: `present` shows it, given the `settle` its view

@@ -7,6 +7,7 @@ It covers runtime behavior as implemented today, including precedence, invalid-d
 ## Implementation files
 
 - [`src/task/discovery.ts`](../packages/coding-agent/src/task/discovery.ts)
+- [`src/task/discovery-snapshots.ts`](../packages/coding-agent/src/task/discovery-snapshots.ts)
 - [`src/task/agents.ts`](../packages/coding-agent/src/task/agents.ts)
 - [`src/task/types.ts`](../packages/coding-agent/src/task/types.ts)
 - [`src/task/index.ts`](../packages/coding-agent/src/task/index.ts)
@@ -236,7 +237,7 @@ A missing name fails preflight with `Unknown agent "...". Available: ...`; no su
 
 ### Description vs execution-time discovery
 
-`TaskTool.create()` memoizes discovery by resolved working directory plus the complete effective extension-root configuration when building the model-facing tool description. Each description read also includes the user-tagged model agents frozen into the current base prompt surface (see [user-tagged model agents](#user-tagged-model-agents)) rather than the live set, so tagging a model mid-session cannot mutate the provider tool prefix. Execution rediscovers agents and merges the live session agents, so the runtime set can differ from the earlier description if agent or extension files changed mid-session. Blocking behavior is determined after policy resolution rather than from a stale description-time agent object.
+`TaskTool.create()` memoizes discovery by resolved working directory plus the complete effective extension-root configuration when building the model-facing tool description, and publishes each settled scan; an explicit rescan (`refreshAgentDiscovery`: creating an agent in the agents hub, plugin reloads) publishes a new one, which the description lists. Each description read also includes the user-tagged model agents frozen into the current base prompt surface (see [user-tagged model agents](#user-tagged-model-agents)) rather than the live set, so tagging a model mid-session cannot mutate the provider tool prefix. Execution rediscovers agents and merges the live session agents, so the runtime set can differ from the earlier description if agent or extension files changed mid-session. Blocking behavior is determined after policy resolution rather than from a stale description-time agent object. A model that keeps its request head until a compaction (GPT-6.2) keeps the description it was sent; agents a rescan added, dropped or described anew reach it as a hidden `task-agents` system notice on the next user turn.
 
 ## Model and structured-output precedence
 
@@ -247,6 +248,12 @@ For task dispatch, model precedence is:
 3. the parent's active model, then its configured/default model fallback
 
 A call's per-call `model` (task item / flat call, eval `agent()` / `workpool()`; see below) replaces steps 2 and 3 when it is approved. It is a conflict error, rather than outranking anything, for an agent with a step-1 entry or a mention agent whose tag names a level. Role aliases in steps 1 and 2 are expanded through `modelRoles`. Host callers (SDK `runStructuredSubagent({ model })`, `omp cleanse --model`) supply an ungated model ahead of the settings override.
+
+### Named models and fallback
+
+By default a subagent's model walks `retry.fallbackChains` like any session: the child gets a `subagent:<id>` chain of the later entries of its model list, or, for a single model, the chain of its role or `default`. A chain keyed by the model or its provider applies too, and the parent's model stands in where the named one has no working credentials at spawn.
+
+With `task.namedModelFallback: false`, a model named by a selector (a frontmatter `model`, `task.agentModelOverrides`, a mention agent, or a host caller's `model`) runs only on the models that selector lists, in order. No configured chain, parent's model, prewalk target, context promotion or provider server-side fallback takes its place. An entry without working credentials at spawn is skipped for the next one; when none has them the spawn fails and names them. The hold is stored with the spawn, so a revived subagent keeps it. A role alias (`@task`, `@smol`) keeps its role's chain, and a subagent that inherits the parent's model keeps the parent's routing.
 
 ### Per-call `model`
 
@@ -284,7 +291,7 @@ Grants come from the operator's settings or an SDK host's settings instance; a p
 
 The operator's own files stay trusted: the global config, `--config` files and user-level agent files grant as written, and anything able to edit them can change grants like any other setting. The gate covers only calls that pass `model`; a call without it routes through `task.agentModelOverrides`, agent frontmatter and `modelRoles`, project layers included, as before.
 
-When per-call selection is enabled for a surface, the task/eval tool descriptions list approved role models and the narrowing allowlist. Provider-qualified role values are listed as configured, without checking availability; bare values are resolved through the current registry to exact `provider/model-id` selectors and omitted without one. Glob role values grant nothing and are not listed. The advertisement uses the same literal allowlist comparison as dispatch.
+When per-call selection is enabled for a surface, the task/eval tool descriptions list approved role models and the narrowing allowlist. Provider-qualified role values are listed as configured, without checking availability; bare values are resolved through the current registry to exact `provider/model-id` selectors and omitted without one. Glob role values grant nothing and are not listed. The advertisement uses the same literal allowlist comparison as dispatch. In a session, the list is frozen into the base prompt surface: a role or allowlist edit mid-session approves at once, and a model that keeps its request head until a compaction (GPT-6.2) is told the whole new list in a hidden `per-call-models` system notice on the next user turn.
 
 A `model` for an agent with a `task.agentModelOverrides` entry fails preflight with a conflict error, so the operator's override is never silently replaced. A `model` for a mention agent whose tag names a level fails the same way, even when it repeats the tagged selector, because per-call selection would cap the user's chosen effort at `task.maxEffort` ([effort level suffix](#effort-level-suffix)).
 
@@ -392,7 +399,7 @@ If denied: `Cannot spawn '...'. Allowed: ...`.
 
 ### Recursion-depth gating
 
-`task.maxRecursionDepth` defaults to `1`; a negative value disables the cap. Depth counts from the top-level session (depth `0`), so `0` removes `task` from the top-level session and disables subagents entirely, while `1` allows one generation of subagents that cannot nest. The shared policy rejects a spawn when the current task depth has already reached the cap. When a child reaches the cap, `runSubprocess` also removes `task` from its tool list and sets its spawn policy empty.
+`task.maxRecursionDepth` defaults to `2`; a negative value disables the cap. Depth counts from the top-level session (depth `0`), so `0` removes `task` from the top-level session and disables subagents entirely, while `1` allows one generation of subagents that cannot nest. The shared policy rejects a spawn when the current task depth has already reached the cap. When a child reaches the cap, `runSubprocess` also removes `task` from its tool list and sets its spawn policy empty.
 
 For an explicit agent tool list, `runSubprocess` auto-adds `task` when `spawns` is declared and depth permits it. The legacy `exec` entry expands to `bash` plus `eval` when an eval backend is available. A list containing `task` or `bash` also gains `wait` unless the parent requires an exact restricted tool list; tool construction still omits `wait` when there is no async, IRC, or service wake source. Outbound peer messaging requires `write` in the child tool list and IRC enabled; inbound steering does not.
 

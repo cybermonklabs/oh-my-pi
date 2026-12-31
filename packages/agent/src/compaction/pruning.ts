@@ -5,21 +5,27 @@
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { isAlternateFormReadSelector } from "@oh-my-pi/pi-utils";
 import type { Tokenizer } from "../tokenizer";
-import type { AgentMessage, AgentToolCall } from "../types";
+import type { AgentMessage } from "../types";
 import type { SessionEntry, SessionMessageEntry } from "./entries";
 import { invalidateMessageCache } from "./message-cache";
 import { type ConvertToLlm, defaultConvertToLlm, getMessageFromEntry } from "./messages";
 import {
 	BASE_PROTECTED_TOOLS,
-	collectToolCallsById,
 	getToolResultMessage,
 	isProtectedToolResult,
+	type PrefixToolCallCache,
 	type ProtectedToolMatcher,
+	SentToolCalls,
 } from "./tool-protection";
 import { resolveReadTarget } from "./utils";
 
 /** Bound warm-cache pruning by the provider's prompt-cache lookback window. */
 export interface CacheLookbackConfig {
+	/**
+	 * The history's current compaction epoch keeps a prefix that the model already sent, on any model:
+	 * blanking a tool result would change input that prefix carried, so no result is pruned.
+	 */
+	retainsPrefix?: boolean;
 	/**
 	 * Prompt-cache lookback of the model the next request goes to, in block
 	 * positions (catalog `prompt-cache-lookback`; Anthropic: 20). When set,
@@ -110,7 +116,7 @@ export interface PruneResult {
 const NOTHING_PRUNED: PruneResult = { prunedCount: 0, tokensSaved: 0, undo: () => {} };
 
 /** Blank `message` to `notice`, returning the step that restores it. */
-function blankToolResult(message: ToolResultMessage, notice: string, prunedAt: number): () => void {
+export function blankToolResult(message: ToolResultMessage, notice: string, prunedAt: number): () => void {
 	const { content, prunedAt: previousPrunedAt } = message;
 	message.content = [{ type: "text", text: notice }];
 	message.prunedAt = prunedAt;
@@ -196,6 +202,8 @@ export interface SupersedePruneConfig extends CacheLookbackConfig {
 	 * Undefined = no compaction (the whole branch is sent).
 	 */
 	keepBoundaryId?: string;
+	/** Session-owned index of calls before the compaction boundary. */
+	prefixToolCalls?: PrefixToolCallCache;
 	/** Tool-result protection matchers (same contract as {@link PruneConfig.protectedTools}). */
 	protectedTools: readonly ProtectedToolMatcher[];
 }
@@ -329,32 +337,6 @@ function resolveBoundaryIndex(entries: readonly SessionEntry[], keepBoundaryId: 
 	return 0;
 }
 
-/**
- * Tool-call lookup for results in the sent region `entries[start, end)`.
- * Calls there are indexed eagerly; the summarized-away prefix is indexed only
- * on the first miss, so lookups match a whole-branch scan while the common
- * case never walks history the boundary already excludes.
- */
-class SentToolCalls {
-	readonly #entries: readonly SessionEntry[];
-	readonly #start: number;
-	readonly #sent: Map<string, AgentToolCall>;
-	#prefix: Map<string, AgentToolCall> | undefined;
-
-	constructor(entries: readonly SessionEntry[], start: number) {
-		this.#entries = entries;
-		this.#start = start;
-		this.#sent = collectToolCallsById(entries, start);
-	}
-
-	get(id: string): AgentToolCall | undefined {
-		const call = this.#sent.get(id);
-		if (call !== undefined || this.#start === 0) return call;
-		this.#prefix ??= collectToolCallsById(this.#entries, 0, this.#start);
-		return this.#prefix.get(id);
-	}
-}
-
 interface SupersedeCandidate {
 	entry: SessionMessageEntry;
 	message: ToolResultMessage;
@@ -466,15 +448,17 @@ function collectUselessResults(
  * the read→edit→read loop) or when the context has been idle long enough that
  * the provider cache is cold anyway (then all still-sent candidates flush).
  * Never mutates entries before `keepBoundaryId` (summarized away — not sent),
- * and never walks them unless a sent result's call lives there.
+ * and never walks them unless a sent result's call lives there. Prunes nothing
+ * while `retainsPrefix` holds: an already-sent prefix carries each result as it went out.
  */
 function selectSupersededCandidates(
 	entries: readonly SessionEntry[],
 	tokenizer: Tokenizer,
 	config: SupersedePruneConfig,
 ): SupersedeCandidate[] {
+	if (config.retainsPrefix) return [];
 	const boundaryIndex = resolveBoundaryIndex(entries, config.keepBoundaryId);
-	const toolCalls = new SentToolCalls(entries, boundaryIndex);
+	const toolCalls = new SentToolCalls(entries, boundaryIndex, config.prefixToolCalls);
 	const candidates = config.supersedeKey
 		? collectSupersededResults(
 				entries,
@@ -593,6 +577,8 @@ export function pruneToolOutputs(
 	tokenizer: Tokenizer,
 	config: PruneConfig = DEFAULT_PRUNE_CONFIG,
 ): PruneResult {
+	if (config.retainsPrefix) return NOTHING_PRUNED;
+
 	let accumulatedTokens = 0;
 	let tokensSaved = 0;
 

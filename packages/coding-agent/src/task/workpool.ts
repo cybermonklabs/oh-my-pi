@@ -2,14 +2,17 @@ import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import workpoolBatchTemplate from "../prompts/tools/workpool-batch.md" with { type: "text" };
 import workpoolTurnResultTemplate from "../prompts/tools/workpool-turn-result.md" with { type: "text" };
+import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON } from "../async/job-manager";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import type { CustomMessage } from "../session/messages";
+import type { SessionManager } from "../session/session-manager";
 import type { ToolSession } from "../tools";
 import { isSessionIrcEnabled } from "../irc/messaging";
 import { ToolError } from "../tools/tool-errors";
 import { isCompletionProbeEnabled } from "./completion-probe";
 import { runSubagentFollowUpTurn, softRequestBudgetFor } from "./executor";
+import { TASK_LAUNCH_DISCARDED_CUSTOM_TYPE } from "./speculative-launch";
 import {
 	type EffectiveSubagentPolicy,
 	reserveStructuredSubagentId,
@@ -109,6 +112,10 @@ interface TurnOutcome {
 
 const DELIVERY_OUTPUT_LIMIT = 6_000;
 
+/** A tool session's manager with the calls that reach sessions it left, which {@link ToolSession} does not name. */
+type PoolSessionManager = NonNullable<ToolSession["sessionManager"]> &
+	Partial<Pick<SessionManager, "getLeftSessionsMark" | "getLeftSessions" | "appendCustomEntriesToSession">>;
+
 /** Dispatches queued items across keep-alive subagents under one aggregate job. */
 export class WorkPool {
 	readonly name: string;
@@ -132,6 +139,9 @@ export class WorkPool {
 	#poolJobStarted = false;
 	readonly #drainWaiters: PromiseWithResolvers<void>[] = [];
 	readonly #freshQueue: WorkPoolItem[] = [];
+	/** The session the pool began in, an entry which that session and its copies hold, and the sessions left before. */
+	readonly #began: { sessionId: string | null | undefined; entryId: string | null | undefined; leftMark: number };
+	#stopRecorded: Promise<void> | undefined;
 
 	constructor(session: ToolSession, options: WorkPoolCreateOptions) {
 		this.name = options.name;
@@ -148,6 +158,12 @@ export class WorkPool {
 		if (session.asyncJobManager.getJob(this.name)) {
 			throw new ToolError(`workpool job id "${this.name}" already exists`);
 		}
+		const sessions: PoolSessionManager | undefined = session.sessionManager;
+		this.#began = {
+			sessionId: sessions?.getSessionId?.(),
+			entryId: sessions?.getLeafId?.(),
+			leftMark: sessions?.getLeftSessionsMark?.() ?? 0,
+		};
 	}
 
 	/** Current worker ceiling from the live `task.maxConcurrency` setting. */
@@ -184,6 +200,15 @@ export class WorkPool {
 			async ({ signal }) => {
 				const onAbort = (): void => {
 					this.close();
+					// A shutdown cuts the workers off, and `omp --restore` goes on with them. The manager aborts each batch
+					// with that reason itself; a cancel from here would come first, and its worker would read as stopped.
+					if (signal.reason === ASYNC_JOB_MANAGER_SHUTDOWN_REASON) return;
+					this.#stopRecorded = this.#recordStop().catch(error => {
+						logger.warn("workpool: could not record its stopped workers", {
+							pool: this.name,
+							error: String(error),
+						});
+					});
 					for (const batch of this.batches) manager.cancel(batch.jobId, { ownerId: this.ownerId });
 				};
 				if (signal.aborted) onAbort();
@@ -200,6 +225,7 @@ export class WorkPool {
 					manager.consumeJobResults(batchIds);
 					manager.unwatchJobs(batchIds);
 					this.closed = true;
+					await this.#stopRecorded;
 					const summary = `Pool \`${this.name}\` drained: ${this.items.length} item(s), ${this.batches.length} batch(es).`;
 					this.#card(signal.aborted ? "cancelled" : "completed", this.ownerId, summary);
 					return this.#renderAggregateResult();
@@ -212,6 +238,39 @@ export class WorkPool {
 		if (id !== this.name) {
 			manager.cancel(id, { ownerId: this.ownerId });
 			throw new ToolError(`workpool job id "${this.name}" is unavailable`);
+		}
+	}
+
+	/**
+	 * A stop ends each worker in the transcript that worker writes. A session that went on in another file since the
+	 * pool began holds a copy of that transcript as it was mid-run, and `omp --restore` would go on with the copy: a
+	 * move to a sibling file records no activation that rules it out. So the stop names the workers in each such
+	 * session that holds the pool.
+	 */
+	async #recordStop(): Promise<void> {
+		const sessions: PoolSessionManager | undefined = this.session.sessionManager;
+		const { sessionId, entryId, leftMark } = this.#began;
+		if (!sessions || !entryId) return;
+		const records = [...new Set(this.batches.map(batch => batch.agentId))].map(agentId => ({
+			customType: TASK_LAUNCH_DISCARDED_CUSTOM_TYPE,
+			data: { agentId },
+		}));
+		const liveId = sessions.getSessionId?.();
+		if (liveId !== sessionId && sessions.getEntries().some(entry => entry.id === entryId)) {
+			for (const { customType, data } of records) sessions.appendCustomEntry(customType, data);
+		}
+		for (const { id, file } of sessions.getLeftSessions?.(leftMark) ?? []) {
+			if (id === sessionId || id === liveId) continue;
+			const outcome = await sessions
+				.appendCustomEntriesToSession?.(id, file, records, { holding: [entryId] })
+				.catch(error => String(error));
+			if (outcome === undefined || outcome === "appended" || outcome === "no-records") continue;
+			logger.warn("workpool: could not record its stopped workers in a session it left", {
+				pool: this.name,
+				sessionId: id,
+				file,
+				outcome,
+			});
 		}
 	}
 

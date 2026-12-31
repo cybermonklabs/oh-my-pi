@@ -2,7 +2,7 @@
  * Settings declared by this domain (see `config/registry.ts`). Declaration order is the
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
-import { combine, register, type SettingValueOf } from "../config/registry";
+import { combine, register, type ScopeLike, type SettingValueOf } from "../config/registry";
 
 /** One bash-interceptor rule: commands matching `pattern` are redirected to `tool`. */
 export interface BashInterceptorRule {
@@ -141,6 +141,27 @@ export const cfgBashAllowCompoundCommands = register({
 	},
 });
 
+export const cfgBashReapBackground = register({
+	id: "bash.reapBackground",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "shell",
+		group: "Bash",
+		label: "Reap Background Processes",
+		description:
+			"On an interactive host, remind the agent about processes its bash calls left running (`cmd &`, `nohup`) when it stops, and kill those not registered as services at session end. Off: no process scan, reminder or kill",
+	},
+});
+
+/**
+ * Whether the host ends what a session's bash calls left running (`cmd &`, `nohup`) with the
+ * session: only an interactive host does, and only while `bash.reapBackground` is on.
+ */
+export function reapsBackground(lifecycle: "interactive" | "externalHost" | undefined, scope: ScopeLike): boolean {
+	return lifecycle === "interactive" && cfgBashReapBackground.get(scope);
+}
+
 export const cfgBashGitGuard = register({
 	id: "bash.gitGuard",
 	type: "boolean",
@@ -227,6 +248,19 @@ export const cfgBashDirenvLoadTimeoutMs = register({
 		label: "direnv Load Timeout (ms)",
 		description:
 			"Max wait for embedded .envrc evaluation (a cold devenv shell can be slow); on timeout the session runs without its exports",
+	},
+});
+
+export const cfgBashSeccompTracking = register({
+	id: "bash.seccompTracking",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "shell",
+		group: "Bash",
+		label: "Seccomp File Tracking",
+		description:
+			"On Linux, record what the programs bash launches write with a seccomp filter. The filter sets no_new_privs, so sudo and other set-user-ID programs that Python, make or mise start lose their privileges; off reports only Python, Node and Bun writes, through preload hooks, and records no writes by other programs (git, compilers, Go and static binaries)",
 	},
 });
 

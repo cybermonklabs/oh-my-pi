@@ -138,6 +138,8 @@ describe("InteractiveMode tray", () => {
 	});
 
 	afterEach(async () => {
+		// Unregistering a viewed subagent starts the way back to the main view, which nothing awaits.
+		await mode.unfocusSession();
 		for (const release of pending.splice(0)) release();
 		for (const id of ["TrayScan", "TrayReview", "TrayOld", "TrayNext", "TrayOther"])
 			AgentRegistry.global().unregister(id);

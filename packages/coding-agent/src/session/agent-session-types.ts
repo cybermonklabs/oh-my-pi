@@ -64,6 +64,7 @@ import type { SettingsGatedToolDelta, SkillVisibilitySnapshot, SystemPromptRebui
 import type { ModelInstruction } from "./model-instructions";
 import type { AdvisorToolFactory } from "./session-advisors";
 import type { CostGateApi } from "./cost-gate";
+import type { DateCwdReminderInjector } from "./date-cwd-reminder";
 import type { SessionManager } from "./session-manager";
 
 /** Maximum time the interactive shutdown path waits for memory-backend writes (Mnemopi consolidation, Hindsight's last retain). */
@@ -90,6 +91,14 @@ export interface AgentSessionDisposeOptions {
 	 * `omp --restore` goes on with it. `SIGINT` and `MANUAL` stop it, as a quit does.
 	 */
 	reason?: postmortem.Reason;
+	/**
+	 * When the final close fails, keep the conversation in memory (the agent's messages and the session
+	 * manager's entries) instead of releasing it, also after the send of a close the store refused for an
+	 * outage lands or ends (the session manager is sealed with `keepEntries`). The interactive mode sets
+	 * it: after a failed teardown it stays open, so its user can still `/export` or `/dump` the session the
+	 * store did not take. Every other caller releases it, as after a close that lands.
+	 */
+	keepTranscriptAfterFailedClose?: boolean;
 }
 
 /** Listener notified when command metadata changes. */
@@ -117,6 +126,15 @@ export interface HandedOffJob {
 	id: string;
 	/** The job's command, cut like {@link AsyncJobSnapshotItem.label}. */
 	label: string;
+}
+
+/** A no-turn append. Held records are all made and saved before any of their paints run. */
+export interface IdleRecord {
+	/** The message it appends, by which a withdrawal finds the record while it is held. */
+	readonly message?: AgentMessage;
+	readonly make?: () => void;
+	readonly save?: () => void;
+	readonly paint?: () => void;
 }
 
 /** One async job as a job inspector (the jobs sheet) shows it beyond its snapshot row. */
@@ -224,7 +242,7 @@ export interface InitialRetryFallbackState {
 	role: string;
 	/** Configured primary selector retained for restoration when it becomes available. */
 	originalSelector: string;
-	/** Thinking selector configured for the unavailable primary. */
+	/** Thinking level of the unavailable primary: the one its launch or its transcript states, else its selector's own. */
 	originalThinkingLevel: ConfiguredThinkingLevel | undefined;
 	/** Prevent automatic restoration of an explicitly pinned fallback. */
 	pinned?: boolean;
@@ -291,6 +309,11 @@ export interface AgentSessionConfig {
 	 * startup fallback, are not affected.
 	 */
 	disableModelFallback?: boolean;
+	/**
+	 * The one `retry.fallbackChains` key the session's own model walks: no model-selector, wildcard, other role or
+	 * `default` chain applies to it, and context promotion is off. A hinted role (the advisor's) keeps its own chain.
+	 */
+	exclusiveRetryFallbackRole?: string;
 	/** Retry chain ownership when startup selected one of its fallback entries. */
 	initialRetryFallback?: InitialRetryFallbackState;
 	/** Skip retry.fallbackChains validation at construction; the host calls `validateRetryFallbackChains()` later. */
@@ -326,6 +349,11 @@ export interface AgentSessionConfig {
 	 * it when the context changes; side-channel requests never arm it.
 	 */
 	cacheWarmer?: CacheWarmer;
+	/**
+	 * The date/cwd reminder injector the main loop's provider-context transform applies. A compaction tells it
+	 * which turns the history still holds, so it keeps nothing for the turns the compaction cut.
+	 */
+	dateCwdReminder?: DateCwdReminderInjector;
 	/** Returns the current enabled eval prelude definitions. */
 	getEvalPreludes?: () => readonly EvalPreludeDefinition[];
 	/** Tool bridge context used by user-initiated Python cells to project enabled eval preludes. */
@@ -356,6 +384,15 @@ export interface AgentSessionConfig {
 	skillWarnings?: SkillWarning[];
 	/** Whether runtime reloads may rediscover disk-backed skills. */
 	skillsReloadable?: boolean;
+	/**
+	 * A fixed `skills` snapshot was forwarded for perf (subagent inheriting
+	 * its parent's discovery), not to freeze the set: `discoverStartupSkillPaths`
+	 * still merges directories the subagent's own `resources_discover`
+	 * handlers contribute at its own startup into the inherited snapshot.
+	 */
+	mergeDiscoveredSkillPaths?: boolean;
+	/** Parent-hidden skill names, independent of a discovered skill's frontmatter. */
+	inheritedHiddenSkillNames?: readonly string[];
 	/** Custom TypeScript slash commands. */
 	customCommands?: LoadedCustomCommand[];
 	skillsSettings?: SkillsSettings;
@@ -475,6 +512,8 @@ export interface AgentSessionConfig {
 	evalBoundToolNames?: Iterable<string>;
 	/** Accessor for live MCP server instructions. */
 	getMcpServerInstructions?: () => Map<string, string> | undefined;
+	/** Whether a lazy MCP server waits for its first use, so its missing instructions are no withdrawal. */
+	isMcpServerDormant?: (server: string) => boolean;
 	/** Installs a host-owned MCP instructions source; see {@link AgentSession.setMcpServerInstructionsSource}. */
 	setMcpServerInstructionsSource?: (source: (() => Map<string, string> | undefined) | undefined) => void;
 	/** Installs or clears a host-owned MCP manager; see {@link AgentSession.setHostMcpManager}. */
@@ -570,6 +609,26 @@ export interface AgentSessionConfig {
 	showsTitle?: boolean;
 }
 
+/**
+ * Where a piece of input came from, set only where it crosses the session's outer boundary.
+ * `"outside"`: a person, or a harness on their behalf (an extension relaying a person's turn). Anything
+ * else, unset included, came from inside the session: its extensions, loops, job results, queued drains,
+ * other agents. It is an option passed at that boundary: it changes no behaviour, and nothing stores it to read back.
+ */
+export type InputOrigin = "outside" | "inside";
+
+/** Lifetime of a tagged extension input until it opens a run or enters a queue. */
+export interface QueuedInputAdmission {
+	readonly withdrawn: boolean;
+	readonly signal: AbortSignal;
+	/** Make this input withdrawable once it is preparing for a queue. */
+	track(): void;
+	/** Allow withdrawal during an idle skill's read only behind a competing run. The returned function ends the read. */
+	trackSkillRead(): () => void;
+	/** Stop tracking admission. Transfer staged effects only if the input entered the queue. */
+	finish(admitted?: boolean): void;
+}
+
 /** Options for AgentSession.prompt(). */
 export interface PromptOptions {
 	/** The submitted document. The string input is only its routing projection. */
@@ -581,6 +640,8 @@ export interface PromptOptions {
 	 * objective). Queued-message removal and promotion match it (default: `text`).
 	 */
 	typedText?: string;
+	/** Where this prompt came from; see {@link InputOrigin}. Default: inside. */
+	origin?: InputOrigin;
 	/** Whether to expand file-based prompt templates (default: true). */
 	expandPromptTemplates?: boolean;
 	/**
@@ -610,6 +671,18 @@ export interface PromptOptions {
 	userInitiated?: boolean;
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
+	/** Caller correlation id recorded as `tag` on the user message this prompt submits (see `sendUserInput`). */
+	tag?: string;
+	/** Internal admission shared with the extension input handler. */
+	inputAdmission?: QueuedInputAdmission;
+	/** Prepare a tagged input's effects and track it immediately if it is queue-bound. */
+	prepareInput?: (queueBound: boolean) => QueuedInputAdmission;
+	/**
+	 * Internal: throws once the input may no longer run here, as when `/new` replaced the session
+	 * `sendUserInput` sent it to. Checked when the prompt is admitted, after any wait for a plugin reload or a
+	 * project move.
+	 */
+	assertInputCurrent?: () => void;
 	/** Skip pre-send compaction checks for this prompt. */
 	skipCompactionCheck?: boolean;
 	/** Delegator's open-endedness description (task tool `solutionSpace`); replaces the prompt as `auto` thinking classification input. */
@@ -639,6 +712,12 @@ export interface PromptOptions {
 	 * is queued as an aside.
 	 */
 	onPromptQueued?: (queued: readonly AgentMessage[]) => void;
+	/**
+	 * Called synchronously just before this prompt claims the agent for its own run, and again before each retry
+	 * when another run still holds the agent. A successful claim lets no other run start first, so the first
+	 * `agent_start` after the last call is this prompt's own run. Not called when the prompt goes onto a queue.
+	 */
+	onRunClaim?: () => void;
 	/**
 	 * Text prompts that must run after this one, in order. The session holds them off the
 	 * queue until this prompt reaches the agent (its run goes live, it lands on a queue, or an
@@ -690,6 +769,13 @@ export interface FollowUpOptions {
 	attribution?: MessageAttribution;
 	/** Called synchronously with the messages pushed onto the follow-up queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
+	/** Where this follow-up came from; see {@link InputOrigin}. Default: inside. */
+	origin?: InputOrigin;
+	/**
+	 * Reject with `PromptDroppedError` when the session refuses the message because it is being replaced or reloaded.
+	 * Its text went to the host's drop handler before (default: false).
+	 */
+	throwOnDrop?: boolean;
 }
 
 /** Options for AgentSession.steer(). */
@@ -702,6 +788,13 @@ export interface SteerOptions {
 	attribution?: MessageAttribution;
 	/** Called synchronously with the messages pushed onto the steering queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
+	/** Where this steer came from; see {@link InputOrigin}. Default: inside. */
+	origin?: InputOrigin;
+	/**
+	 * Reject with `PromptDroppedError` when the session refuses the message because it is being replaced or reloaded.
+	 * Its text went to the host's drop handler before (default: false).
+	 */
+	throwOnDrop?: boolean;
 }
 
 /** Options for AgentSession.sendUserMessage(). */
@@ -710,6 +803,8 @@ export interface SendUserMessageOptions {
 	deliverAs?: "steer" | "followUp" | "aside";
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
+	/** Where this message came from; see {@link InputOrigin}. Default: inside. */
+	origin?: InputOrigin;
 }
 
 /** Result from cycleModel(). */
@@ -864,6 +959,8 @@ export interface EphemeralTurnOptions {
 	 * Names the turn in the session journal (`recap`, `btw`). When set and no
 	 * `onUsage` is given, every billed attempt is written as a `model_usage` entry
 	 * with its reply; the prompt is left out, since the turn reads the conversation.
+	 * A `/btw` entry stays off the active path, so billing cannot invalidate the answer's promotion, and the
+	 * result's {@link BtwAssistantMessage.btwUsageOrigin} names it for `AgentSession.branchFromBtw`.
 	 */
 	purpose?: string;
 	signal?: AbortSignal;
@@ -872,10 +969,28 @@ export interface EphemeralTurnOptions {
 	replyMaxBytes?: number;
 }
 
+/**
+ * The `model_usage` row that billed a `/btw` answer, named by its persisted identity. Plain JSON, so the
+ * binding survives a caller serializing the answer; `AgentSession.branchFromBtw` checks it against that row and
+ * strips it before the answer joins a conversation.
+ */
+export interface BtwUsageOrigin {
+	/** Journal (`SessionManager.getSessionId()`) the row was written to. */
+	sessionId: string;
+	entryId: string;
+	/** The leaf the side turn read, which the row hangs under and promotion must still stand on. */
+	parentId: string | null;
+	/** The row's timestamp: the provider reply's own time. */
+	timestamp: string;
+}
+
+/** A side turn's reply; a `/btw` turn whose call was billed carries its billing row. */
+export type BtwAssistantMessage = AssistantMessage & { btwUsageOrigin?: BtwUsageOrigin };
+
 /** A side-turn response that is not appended to session history. */
 export interface EphemeralTurnResult {
 	replyText: string;
-	assistantMessage: AssistantMessage;
+	assistantMessage: BtwAssistantMessage;
 	/**
 	 * What the turn added after its prompt, in order: each tool round's call and results (`readTools`), then the
 	 * final reply without tool calls. Replayed as `history` (after the prompt), a later side turn sees what this

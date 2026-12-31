@@ -299,6 +299,11 @@ function overflowFrame(frame: object): object {
 	};
 }
 
+/** Whether `line` is the frame sent in place of an event that exceeded the transport limits. */
+export function isRpcFrameErrorLine(line: string): boolean {
+	return line.startsWith('{"type":"rpc_frame_error"');
+}
+
 function encodeRpcFrameFromJson(
 	frame: object,
 	json: string,

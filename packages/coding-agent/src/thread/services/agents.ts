@@ -25,7 +25,13 @@
  */
 import { logger } from "@oh-my-pi/pi-utils";
 import { IrcBus } from "../../irc/bus";
-import { type AdoptOptions, type AgentReviver, AgentLifecycleManager } from "../../registry/agent-lifecycle";
+import {
+	type AdoptOptions,
+	type AgentReviver,
+	AgentLifecycleManager,
+	WorkerRetirementPendingError,
+	type WorkerRetirement,
+} from "../../registry/agent-lifecycle";
 import { AgentRegistry, type RegistryListener } from "../../registry/agent-registry";
 import { PromptDroppedError, SessionBusyError } from "../../session/agent-session";
 import type { WorkerThreadLink } from "../protocol";
@@ -86,6 +92,7 @@ async function holdingWorker<R>(peer: WorkerPeer, call: () => Promise<R>, wait?:
 function registerSessionErrors(): void {
 	registerRpcError("PromptDroppedError", message => Object.assign(new PromptDroppedError(), { message }));
 	registerRpcError("SessionBusyError", message => Object.assign(new SessionBusyError("continue"), { message }));
+	registerRpcError("WorkerRetirementPendingError", message => new WorkerRetirementPendingError(message));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -109,6 +116,7 @@ export class MainSessionBridge {
 	readonly #revivers = new Set<{ lifecycle: AgentLifecycleManager; id: string; revive: AgentReviver }>();
 	/** Launch reservations this worker took and has not released, by id. */
 	readonly #launches = new Map<string, { registry: AgentRegistry; token: string }>();
+	#retirement: WorkerRetirement | undefined;
 	/** Aborts IRC waits the worker parked on main. */
 	readonly exited = new AbortController();
 
@@ -235,6 +243,34 @@ export class MainSessionBridge {
 		if (this.#launches.get(id)?.token === token) this.#launches.delete(id);
 	}
 
+	retire(retirement: WorkerRetirement): void {
+		this.#retirement = retirement;
+		this.forgetRetiringRevivers();
+		const lifecycle = AgentLifecycleManager.global();
+		if (lifecycle instanceof AgentLifecycleManager) {
+			for (const ref of this.#homedRefs()) {
+				if (ref.sessionFile) lifecycle.parkUntilWorkerEnds(ref, retirement);
+			}
+		}
+	}
+
+	forgetRetiringRevivers(): void {
+		if (this.#retirement) this.#forgetRevivers();
+	}
+
+	#forgetRevivers(): void {
+		// forgetReviver can remove entries from this ledger via an adoption's drop hook.
+		const revivers = [...this.#revivers];
+		this.#revivers.clear();
+		for (const { lifecycle, id, revive } of revivers) lifecycle.forgetReviver(id, revive, this.#retirement);
+	}
+
+	*#homedRefs() {
+		for (const ref of AgentRegistry.global().list()) {
+			if (ref.session instanceof RemoteAgentSession && ref.session.home === this.threadId) yield ref;
+		}
+	}
+
 	/** The worker died: see the module doc for the ordering. */
 	exit(reason: string): void {
 		this.exited.abort(new Error(`Subagent worker ${this.#peer.threadId} exited: ${reason}`));
@@ -246,15 +282,15 @@ export class MainSessionBridge {
 				logger.debug("Dropping a dead worker's subscription failed", { error: String(error) });
 			}
 		}
-		const revivers = [...this.#revivers];
-		this.#revivers.clear();
-		for (const { lifecycle, id, revive } of revivers) lifecycle.forgetReviver(id, revive);
+		this.#forgetRevivers();
 		for (const [id, launch] of this.#launches) launch.registry.releaseLaunch(id, launch.token);
 		this.#launches.clear();
 		const registry = AgentRegistry.global();
-		for (const ref of registry.list()) {
-			const session = ref.session;
-			if (!(session instanceof RemoteAgentSession) || session.home !== this.#peer.threadId) continue;
+		const lifecycle = AgentLifecycleManager.global();
+		for (const ref of this.#homedRefs()) {
+			if (this.#retirement && ref.sessionFile && lifecycle instanceof AgentLifecycleManager) {
+				lifecycle.parkUntilWorkerEnds(ref, this.#retirement);
+			}
 			registry.detachSession(ref.id, ref);
 			if (ref.status !== "aborted") registry.setStatus(ref.id, ref.sessionFile ? "parked" : "aborted", ref);
 		}
@@ -290,6 +326,9 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 			bridge.forward(listener, forward => session.subscribe(event => forward(toWireData(event)))),
 		subscribeRunState: (bridge, session, listener) =>
 			bridge.forward(listener, forward => session.subscribeRunState(forward)),
+		subscribeWakeState: (bridge, session, listener) =>
+			bridge.forward(listener, forward => session.subscribeWakeState(forward)),
+		ircWakesPendingNow: (_bridge, session) => session.ircWakesPendingNow(),
 		prompt: (_bridge, session, text, options) => session.prompt(text, options),
 		steer: (_bridge, session, text, images, options) => session.steer(text, images, options),
 		abort: (_bridge, session, options) => session.abort(options),
@@ -337,11 +376,16 @@ function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry, Agent
 
 function serveLifecycle(bridge: MainSessionBridge): RpcServe<AgentLifecycleManager, AgentLifecycleProtocol> {
 	return {
-		adopt: (lifecycle, id, opts, expected) => lifecycle.adopt(id, bridge.adopted(lifecycle, id, opts), expected),
+		adopt: (lifecycle, id, opts, expected) => {
+			lifecycle.adopt(id, bridge.adopted(lifecycle, id, opts), expected);
+			bridge.forgetRetiringRevivers();
+		},
 		has: (lifecycle, id, expected) => lifecycle.has(id, expected),
 		reclaimDeadCorpse: (lifecycle, id, expected) => lifecycle.reclaimDeadCorpse(id, expected),
 		manages: (lifecycle, registry) => lifecycle.manages(registry),
 		isParking: (lifecycle, id, expected) => lifecycle.isParking(id, expected),
+		isReleasing: (lifecycle, id) => lifecycle.isReleasing(id),
+		whenReleased: (lifecycle, id) => lifecycle.whenReleased(id),
 		park: (lifecycle, id) => lifecycle.park(id),
 		ensureLive: (lifecycle, id) => lifecycle.ensureLive(id),
 		release: (lifecycle, id, expected, options) => lifecycle.release(id, expected, options),
@@ -352,6 +396,7 @@ function serveLifecycle(bridge: MainSessionBridge): RpcServe<AgentLifecycleManag
 function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 	return {
 		send: (bus, msg) => bus.send(msg),
+		sendNotice: (bus, msg) => bus.sendNotice(msg),
 		sentSince: (bus, from, to, sinceTs) => bus.sentSince(from, to, sinceTs),
 		unansweredSends: (bus, from, sinceTs) => bus.unansweredSends(from, sinceTs),
 		lastMessageAt: (bus, from, to) => bus.lastMessageAt(from, to),
@@ -392,6 +437,10 @@ function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 }
 
 const bridges = new Map<WorkerPeer["threadId"], MainSessionBridge>();
+
+export function retireAgentWorkerBridge(peer: WorkerPeer, ended: Promise<void>, deadline: AbortSignal): void {
+	bridges.get(peer.threadId)?.retire({ ended, deadline });
+}
 
 function installMain(peer: WorkerPeer): void {
 	registerSessionErrors();

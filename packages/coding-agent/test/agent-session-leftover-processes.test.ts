@@ -8,9 +8,11 @@ import { BASH_SESSION_ENV, bashSessionTag } from "@oh-my-pi/pi-coding-agent/exec
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import * as services from "@oh-my-pi/pi-coding-agent/launch/services";
+import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-hub-types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { cfgLaunchEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import * as natives from "@oh-my-pi/pi-natives";
 import type { TaggedProcess } from "@oh-my-pi/pi-natives";
@@ -34,11 +36,67 @@ async function waitFor(check: () => boolean, what: string): Promise<void> {
 	throw new Error(`Timed out waiting for ${what}`);
 }
 
+/** How long each stubbed process-table read takes in the rows below. */
+const SLOW_SCAN_MS = 1_500;
+
+/**
+ * Longest turn of the event loop the session may hold while a process-table read runs. One synchronous read of a
+ * real table of about 28,000 processes held the thread for 0.5 to 0.9 s, so a single read left on the thread fails.
+ */
+const LOOP_GAP_LIMIT_MS = 250;
+
+/** Blocks this thread for `ms`, as a synchronous native call that waits on the kernel does. */
+function blockThread(ms: number): void {
+	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * Longest wait between event-loop turns from the call until the returned stop is called. Real time on purpose: a
+ * blocked thread stops fake timers too, so only the wall clock shows how long the loop waited.
+ */
+function recordLoopGaps(): () => number {
+	let last = performance.now();
+	let longest = 0;
+	const tick = setInterval(() => {
+		const now = performance.now();
+		longest = Math.max(longest, now - last);
+		last = now;
+	}, 5);
+	return () => {
+		clearInterval(tick);
+		return Math.max(longest, performance.now() - last);
+	};
+}
+
+/**
+ * Makes every process-table read of the addon take {@link SLOW_SCAN_MS} of real time and return `table` (a lookup:
+ * the asked pids in it): a synchronous export on the calling thread, a promise export off it, as the native pool
+ * runs it. An addon without the promise exports gets only the synchronous fakes.
+ */
+function slowTable(table: TaggedProcess[]): Array<{ mockRestore(): void }> {
+	const lookup = (pids: number[]) => table.filter(proc => pids.includes(proc.pid));
+	const reads = {
+		listProcessesWithEnvPrefix: () => (blockThread(SLOW_SCAN_MS), table),
+		processInfo: (pids: number[]) => (blockThread(SLOW_SCAN_MS), lookup(pids)),
+		listProcessesWithEnvPrefixAsync: async () => (await Bun.sleep(SLOW_SCAN_MS), table),
+		processInfoAsync: async (pids: number[]) => (await Bun.sleep(SLOW_SCAN_MS), lookup(pids)),
+	};
+	return Object.entries(reads)
+		.filter(([name]) => name in natives)
+		.map(([name, read]) => vi.spyOn(natives as Record<string, unknown>, name).mockImplementation(read as never));
+}
+
 describe.skipIf(process.platform === "win32")("AgentSession leftover background processes", () => {
 	const harness = useSessionHarness();
 	let sessionManager: SessionManager;
 	/** Leftover pids a case started, killed after it whatever it asserted. */
 	const spawned: number[] = [];
+	/**
+	 * Rows with real processes read the host's real process table, which takes seconds on a host with tens of
+	 * thousands of processes, and the slow-read row waits for several stubbed reads in a row; the session's own reads
+	 * run off the JS thread, so the test timer runs through them.
+	 */
+	const SLOW_ROW_TIMEOUT_MS = 60_000;
 	beforeAll(async () => {
 		const scripts = {
 			"sleeper.ts": "await Bun.sleep(300_000);\n",
@@ -66,10 +124,11 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 			backgroundLifecycle?: ToolSession["backgroundLifecycle"];
 			extensionRunner?: ExtensionRunner;
 			asyncJobManager?: AsyncJobManager;
+			settings?: Readonly<Record<string, unknown>>;
 		} = {},
 	) {
 		const manager = SessionManager.inMemory(harness.cwd);
-		const settings = Settings.isolated({ "todo.enabled": false });
+		const settings = Settings.isolated({ "todo.enabled": false, ...options.settings });
 		const toolSession: ToolSession = {
 			cwd: harness.cwd,
 			settings,
@@ -175,25 +234,29 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		}
 	});
 
-	it("reminds once per leftover root and reaps owned families at session end, including nohup", async () => {
-		const session = createSession();
-		const { plain, sub, subChild, nohup, held, heldNohup } = await spawnLeftovers();
+	it(
+		"reminds once per leftover root and reaps owned families at session end, including nohup",
+		async () => {
+			const session = createSession();
+			const { plain, sub, subChild, nohup, held, heldNohup } = await spawnLeftovers();
 
-		const [first, ...rest] = await stopTurn(session);
-		expect(rest).toEqual([]);
-		for (const pid of [plain, sub, held]) expect(first).toContain(`pid ${pid} (&,`);
-		for (const pid of [nohup, heldNohup]) expect(first).toContain(`pid ${pid} (nohup,`);
-		// A root's descendants belong to it.
-		expect(first).not.toContain(`pid ${subChild} `);
-		expect(first).toContain("o2ctl services add <name> <pid>");
-		expect(first).toContain("survive turns, not session end, including `nohup`");
-		expect(first).toMatch(/NEVER adopt or kill\b.*self-managed daemon/);
-		expect(await stopTurn(session)).toHaveLength(1);
+			const [first, ...rest] = await stopTurn(session);
+			expect(rest).toEqual([]);
+			for (const pid of [plain, sub, held]) expect(first).toContain(`pid ${pid} (&,`);
+			for (const pid of [nohup, heldNohup]) expect(first).toContain(`pid ${pid} (nohup,`);
+			// A root's descendants belong to it.
+			expect(first).not.toContain(`pid ${subChild} `);
+			expect(first).toContain("o2ctl services add <name> <pid>");
+			expect(first).toContain("survive turns, not session end, including `nohup`");
+			expect(first).toMatch(/NEVER adopt or kill\b.*self-managed daemon/);
+			expect(await stopTurn(session)).toHaveLength(1);
 
-		await session.dispose();
-		const pids = [plain, sub, subChild, held, nohup, heldNohup];
-		await waitFor(() => pids.every(pid => !alive(pid)), "all unregistered leftovers to die");
-	});
+			await session.dispose();
+			const pids = [plain, sub, subChild, held, nohup, heldNohup];
+			await waitFor(() => pids.every(pid => !alive(pid)), "all unregistered leftovers to die");
+		},
+		SLOW_ROW_TIMEOUT_MS,
+	);
 
 	it.each([undefined, "sub"] as const)(
 		"never scans, reminds or reaps under an external host (%s)",
@@ -207,72 +270,237 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 			expect(scan).not.toHaveBeenCalled();
 			expect(Object.values(leftovers).every(alive)).toBe(true);
 		},
+		SLOW_ROW_TIMEOUT_MS,
 	);
 
-	it("does not suggest adopting leftovers as services when service launch is disabled", async () => {
-		const session = createSession();
-		cfgLaunchEnabled.override(session.settings, false);
-		const { plain } = await spawnLeftovers();
+	it.each([undefined, "sub"] as const)(
+		"never scans, reminds or reaps on an interactive host with bash.reapBackground off (%s)",
+		async agentKind => {
+			const session = createSession({ agentKind, settings: { "bash.reapBackground": false } });
+			const leftovers = await spawnLeftovers();
+			const scan = vi.spyOn(natives, "listProcessesWithEnvPrefixAsync");
 
-		const [reminder] = await stopTurn(session);
-		expect(reminder).toContain(`pid ${plain} (&,`);
-		expect(reminder).not.toContain("o2ctl services add");
-		expect(reminder).toContain("stop it if no longer needed");
-		await session.dispose();
-	});
+			expect(await stopTurn(session)).toEqual([]);
+			await session.dispose();
+			expect(scan).not.toHaveBeenCalled();
+			expect(Object.values(leftovers).every(alive)).toBe(true);
+		},
+		SLOW_ROW_TIMEOUT_MS,
+	);
 
-	it("leaves service processes out of the reminder and the session-end kill", async () => {
-		const session = createSession();
-		const { plain, sub, subChild } = await spawnLeftovers();
-		vi.spyOn(services, "listRegisteredServicePids").mockResolvedValue([sub]);
+	it.each([undefined, true])(
+		"scans, reminds and reaps with bash.reapBackground %p",
+		async reapBackground => {
+			const session = createSession(
+				reapBackground === undefined ? {} : { settings: { "bash.reapBackground": reapBackground } },
+			);
+			await runTagged("/bin/sleep 307 >/dev/null 2>&1 &");
+			const leftover = await pidOf("/bin/sleep 307");
+			const scan = vi.spyOn(natives, "listProcessesWithEnvPrefixAsync");
 
-		const [reminder] = await stopTurn(session);
-		expect(reminder).not.toContain(`pid ${sub} `);
-		expect(reminder).toContain(`pid ${plain} `);
+			const [reminder, ...rest] = await stopTurn(session);
+			expect(rest).toEqual([]);
+			expect(reminder).toContain(`pid ${leftover} (&,`);
+			await session.dispose();
+			expect(scan).toHaveBeenCalled();
+			await waitFor(() => !alive(leftover), "the unregistered leftover to die");
+		},
+		SLOW_ROW_TIMEOUT_MS,
+	);
 
-		await session.dispose();
-		await waitFor(() => !alive(plain), "the unregistered leftover to die");
-		expect([alive(sub), alive(subChild)]).toEqual([true, true]);
-	});
+	/**
+	 * A main session that owns `jobs`, as the SDK sets one up, with the real bash tool on its
+	 * tool session: a `cmd &` the tool starts is a shell-child job owned by the main agent.
+	 */
+	function createBashSession(settings: Readonly<Record<string, unknown>>) {
+		const manager = SessionManager.inMemory(harness.cwd);
+		const jobs = new AsyncJobManager({ backgroundLifecycle: "interactive" });
+		const sessionSettings = Settings.isolated({
+			"todo.enabled": false,
+			"bashInterceptor.enabled": false,
+			...settings,
+		});
+		const toolSession: ToolSession = {
+			cwd: harness.cwd,
+			settings: sessionSettings,
+			hasUI: false,
+			backgroundLifecycle: "interactive",
+			asyncJobManager: jobs,
+			getAgentId: () => MAIN_AGENT_ID,
+			getSessionId: () => manager.getSessionId(),
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+		};
+		vi.spyOn(services, "listRegisteredServicePids").mockResolvedValue([]);
+		const created = harness.create({
+			sessionManager: manager,
+			config: {
+				settings: sessionSettings,
+				evalToolSession: toolSession,
+				ownedAsyncJobManager: jobs,
+				agentId: MAIN_AGENT_ID,
+			},
+		});
+		sessionManager = created.sessionManager;
+		return { session: created.session, jobs, tool: new BashTool(toolSession) };
+	}
 
-	it("rechecks registrations on /new before reaping the outgoing session's leftovers", async () => {
-		const session = createSession();
-		await runTagged("nohup /bin/sleep 311 >/dev/null 2>&1 & /bin/sleep 312 >/dev/null 2>&1 &");
-		const unregistered = await pidOf("/bin/sleep 311");
-		const adopted = await pidOf("/bin/sleep 312");
-		const [reminder] = await stopTurn(session);
-		expect(reminder).toContain(`pid ${adopted} `);
-		vi.spyOn(services, "listRegisteredServicePids").mockResolvedValue([adopted]);
+	it.each([
+		[false, "keeps"],
+		[undefined, "kills"],
+		[true, "kills"],
+	] as const)(
+		"with bash.reapBackground %p, session end %s a bash tool `&` child",
+		async (reapBackground, fate) => {
+			const { session, jobs, tool } = createBashSession(
+				reapBackground === undefined ? {} : { "bash.reapBackground": reapBackground },
+			);
+			const result = await tool.execute("bg", { command: "/bin/sleep 308 >/dev/null 2>&1 &" });
+			const [job] = result.details?.backgroundJobs ?? [];
+			if (!job) throw new Error("the `&` child was not published as a job");
+			expect(jobs.getJob(job.id)?.origin).toBe("shellChild");
+			let child = 0;
+			await waitFor(() => {
+				const pids = [...(jobs.getJob(job.id)?.process?.pids() ?? [])];
+				child = natives.processInfo(pids).find(proc => proc.command.includes("sleep 308"))?.pid ?? 0;
+				return child > 0;
+			}, "the `&` child's pid");
+			spawned.push(child);
 
-		expect(await session.newSession()).toBe(true);
-		await waitFor(() => !alive(unregistered), "the previous session's nohup leftover to die");
-		expect(alive(adopted)).toBe(true);
-	});
+			await session.dispose();
+			if (fate === "kills") {
+				await waitFor(() => !alive(child), "the `&` child to die");
+			} else {
+				// Survival is real OS process state with no event to await: sample it for 1 s. On a head
+				// that kills it, the child is gone at the first sample.
+				for (let i = 0; i < 10; i++) {
+					expect(alive(child)).toBe(true);
+					await Bun.sleep(100);
+				}
+			}
+			// The notice tells the agent which of the two happens.
+			const text = result.content.map(part => (part.type === "text" ? part.text : "")).join("");
+			if (fate === "kills") {
+				expect(text).toContain("Killed at session end unless registered.");
+			} else {
+				expect(text).toContain("Keeps running after the session ends, unless only shell builtins are running.");
+				expect(text).not.toContain("Killed at session end");
+			}
+		},
+		SLOW_ROW_TIMEOUT_MS,
+	);
 
-	it("leaves a tagged leaf under an untagged intermediate of a service alone", async () => {
-		const session = createSession();
-		await runTagged(`'${process.execPath}' service-tree.ts >/dev/null 2>&1 &`);
-		const service = await pidOf("service-tree.ts");
-		const leaf = await pidOf("sleeper.ts svc-leaf");
-		const wrapper = natives.processInfo([leaf])[0]?.ppid ?? 0;
-		spawned.push(wrapper);
-		expect(wrapper).not.toBe(service);
-		vi.spyOn(services, "listRegisteredServicePids").mockResolvedValue([service]);
+	it.each([
+		[false, "keeps"],
+		[undefined, "kills"],
+		[true, "kills"],
+	] as const)(
+		"with bash.reapBackground %p, session end %s a bash tool `nohup` child",
+		async (reapBackground, fate) => {
+			const { session, tool } = createBashSession(
+				reapBackground === undefined ? {} : { "bash.reapBackground": reapBackground },
+			);
+			await tool.execute("nohup", { command: "nohup /bin/sleep 309 >/dev/null 2>&1 &" });
+			const child = await pidOf("/bin/sleep 309");
 
-		expect(await stopTurn(session)).toEqual([]);
-		await session.dispose();
-		expect(alive(leaf)).toBe(true);
-	});
+			await session.dispose();
+			if (fate === "kills") {
+				await waitFor(() => !alive(child), "the `nohup` child to die");
+			} else {
+				// Survival is real OS process state with no event to await: sample it for 1 s.
+				for (let i = 0; i < 10; i++) {
+					expect(alive(child)).toBe(true);
+					await Bun.sleep(100);
+				}
+			}
+		},
+		SLOW_ROW_TIMEOUT_MS,
+	);
 
-	it("leaves a daemon that detached itself out of the reminder and the session-end kill", async () => {
-		const session = createSession();
-		await runTagged(`'${process.execPath}' daemonize.ts`);
-		const daemon = await pidOf("sleeper.ts daemon");
+	it(
+		"does not suggest adopting leftovers as services when service launch is disabled",
+		async () => {
+			const session = createSession();
+			cfgLaunchEnabled.override(session.settings, false);
+			const { plain } = await spawnLeftovers();
 
-		expect(await stopTurn(session)).toEqual([]);
-		await session.dispose();
-		expect(alive(daemon)).toBe(true);
-	});
+			const [reminder] = await stopTurn(session);
+			expect(reminder).toContain(`pid ${plain} (&,`);
+			expect(reminder).not.toContain("o2ctl services add");
+			expect(reminder).toContain("stop it if no longer needed");
+			await session.dispose();
+		},
+		SLOW_ROW_TIMEOUT_MS,
+	);
+
+	it(
+		"leaves service processes out of the reminder and the session-end kill",
+		async () => {
+			const session = createSession();
+			const { plain, sub, subChild } = await spawnLeftovers();
+			vi.spyOn(services, "listRegisteredServicePids").mockResolvedValue([sub]);
+
+			const [reminder] = await stopTurn(session);
+			expect(reminder).not.toContain(`pid ${sub} `);
+			expect(reminder).toContain(`pid ${plain} `);
+
+			await session.dispose();
+			await waitFor(() => !alive(plain), "the unregistered leftover to die");
+			expect([alive(sub), alive(subChild)]).toEqual([true, true]);
+		},
+		SLOW_ROW_TIMEOUT_MS,
+	);
+
+	it(
+		"rechecks registrations on /new before reaping the outgoing session's leftovers",
+		async () => {
+			const session = createSession();
+			await runTagged("nohup /bin/sleep 311 >/dev/null 2>&1 & /bin/sleep 312 >/dev/null 2>&1 &");
+			const unregistered = await pidOf("/bin/sleep 311");
+			const adopted = await pidOf("/bin/sleep 312");
+			const [reminder] = await stopTurn(session);
+			expect(reminder).toContain(`pid ${adopted} `);
+			vi.spyOn(services, "listRegisteredServicePids").mockResolvedValue([adopted]);
+
+			expect(await session.newSession()).toBe(true);
+			await waitFor(() => !alive(unregistered), "the previous session's nohup leftover to die");
+			expect(alive(adopted)).toBe(true);
+		},
+		SLOW_ROW_TIMEOUT_MS,
+	);
+
+	it(
+		"leaves a tagged leaf under an untagged intermediate of a service alone",
+		async () => {
+			const session = createSession();
+			await runTagged(`'${process.execPath}' service-tree.ts >/dev/null 2>&1 &`);
+			const service = await pidOf("service-tree.ts");
+			const leaf = await pidOf("sleeper.ts svc-leaf");
+			const wrapper = natives.processInfo([leaf])[0]?.ppid ?? 0;
+			spawned.push(wrapper);
+			expect(wrapper).not.toBe(service);
+			vi.spyOn(services, "listRegisteredServicePids").mockResolvedValue([service]);
+
+			expect(await stopTurn(session)).toEqual([]);
+			await session.dispose();
+			expect(alive(leaf)).toBe(true);
+		},
+		SLOW_ROW_TIMEOUT_MS,
+	);
+
+	it(
+		"leaves a daemon that detached itself out of the reminder and the session-end kill",
+		async () => {
+			const session = createSession();
+			await runTagged(`'${process.execPath}' daemonize.ts`);
+			const daemon = await pidOf("sleeper.ts daemon");
+
+			expect(await stopTurn(session)).toEqual([]);
+			await session.dispose();
+			expect(alive(daemon)).toBe(true);
+		},
+		SLOW_ROW_TIMEOUT_MS,
+	);
 
 	/** A process of this session's tag for a stubbed scan; pids above 2^31 - 1, which no process can have. */
 	function sentinel(n: number, ppid: number, command: string, tagged = true): TaggedProcess {
@@ -317,8 +545,8 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		alsoRestore: Array<{ mockRestore(): void }> = [],
 	): Promise<void> {
 		const spies = [
-			vi.spyOn(natives, "listProcessesWithEnvPrefix").mockImplementation(scan),
-			vi.spyOn(natives, "processInfo").mockImplementation(lookup),
+			vi.spyOn(natives, "listProcessesWithEnvPrefixAsync").mockImplementation(async () => scan()),
+			vi.spyOn(natives, "processInfoAsync").mockImplementation(async pids => lookup(pids)),
 			...alsoRestore,
 		];
 		try {
@@ -447,17 +675,118 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		);
 	});
 
-	it("does not remind subagents", async () => {
-		const session = createSession({ agentKind: "sub" });
-		await spawnLeftovers();
-		expect(await stopTurn(session)).toEqual([]);
+	it(
+		"does not remind subagents",
+		async () => {
+			const session = createSession({ agentKind: "sub" });
+			await spawnLeftovers();
+			expect(await stopTurn(session)).toEqual([]);
+		},
+		SLOW_ROW_TIMEOUT_MS,
+	);
+
+	it(
+		"keeps the event loop turning while a slow process-table read runs",
+		async () => {
+			const session = createSession();
+			const leftover = sentinel(1, 1, "sleep 306");
+			const spies = slowTable([leftover]);
+			try {
+				const started = performance.now();
+				const stop = recordLoopGaps();
+				const [reminder, ...rest] = await stopTurn(session);
+				const longestGap = stop();
+				expect(rest).toEqual([]);
+				expect(reminder).toContain(`pid ${leftover.pid} (&,`);
+				// The slow read ran inside the measured window, and no turn of the loop waited for it.
+				expect(performance.now() - started).toBeGreaterThanOrEqual(SLOW_SCAN_MS);
+				expect(longestGap).toBeLessThan(LOOP_GAP_LIMIT_MS);
+			} finally {
+				for (const spy of spies) spy.mockRestore();
+				await session.dispose();
+			}
+		},
+		SLOW_ROW_TIMEOUT_MS,
+	);
+
+	/** Stubs every process-table read to wait for the returned release, then list `leftover`; family kills kill nothing. */
+	function heldTable(leftover: TaggedProcess) {
+		const read = Promise.withResolvers<void>();
+		const scan = vi
+			.spyOn(natives, "listProcessesWithEnvPrefixAsync")
+			.mockImplementation(async () => (await read.promise, [leftover]));
+		const kill = vi.spyOn(natives, "killProcessFamilyAsync").mockResolvedValue(0);
+		return { release: () => read.resolve(), scan, spies: [scan, kill] };
+	}
+
+	/** The leftover reminders among the messages `appendMessage` was called with. */
+	function remindersIn(calls: unknown[][]): unknown[] {
+		return calls.filter(([message]) => JSON.stringify(message).includes("unregistered background process"));
+	}
+
+	it("drops the reminder of a process-table read that outlives its session", async () => {
+		const session = createSession();
+		const table = heldTable(sentinel(1, 1, "sleep 306"));
+		const appended = vi.spyOn(sessionManager, "appendMessage");
+		try {
+			const turn = stopTurn(session);
+			await waitFor(() => table.scan.mock.calls.length > 0, "the reminder's process-table read");
+			const disposed = session.dispose();
+			await waitFor(() => session.isDisposed, "the session to begin its dispose");
+			table.release();
+			await disposed;
+			await turn;
+			expect(remindersIn(appended.mock.calls)).toEqual([]);
+		} finally {
+			for (const spy of [...table.spies, appended]) spy.mockRestore();
+		}
+	});
+
+	it("drops the reminder of a process-table read that an abort overtakes", async () => {
+		const session = createSession();
+		const table = heldTable(sentinel(1, 1, "sleep 306"));
+		const appended = vi.spyOn(sessionManager, "appendMessage");
+		try {
+			const turn = stopTurn(session);
+			await waitFor(() => table.scan.mock.calls.length > 0, "the reminder's process-table read");
+			const aborted = session.abort();
+			table.release();
+			await aborted;
+			await turn;
+			expect(remindersIn(appended.mock.calls)).toEqual([]);
+		} finally {
+			for (const spy of [...table.spies, appended]) spy.mockRestore();
+			await session.dispose();
+		}
+	});
+
+	it("lets a project move freeze a session whose leftover listing outlasts the move's deadline", async () => {
+		const session = createSession();
+		const read = Promise.withResolvers<void>();
+		const scan = vi.spyOn(natives, "listProcessesWithEnvPrefixAsync").mockImplementation(async () => {
+			await read.promise;
+			return [];
+		});
+		const deadline = new AbortController();
+		session.holdProjectMoveInput();
+		try {
+			const safePoint = session.awaitProjectMoveSafePoint(deadline.signal);
+			await waitFor(() => scan.mock.calls.length > 0, "the safe point's process-table read");
+			deadline.abort(new DOMException("The operation timed out.", "TimeoutError"));
+			read.resolve();
+			await safePoint;
+		} finally {
+			scan.mockRestore();
+			session.releaseProjectMoveInput();
+			await session.dispose();
+		}
 	});
 
 	it("still runs session_stop hooks when listing the leftovers throws", async () => {
-		// As a native addon built before `listProcessesWithEnvPrefix` existed does.
-		vi.spyOn(sessionProcessesModule, "listLeftoverProcesses").mockImplementation(() => {
-			throw new TypeError("listProcessesWithEnvPrefix is not a function");
-		});
+		// As a native addon built before `listProcessesWithEnvPrefixAsync` existed does.
+		vi.spyOn(sessionProcessesModule, "listLeftoverProcesses").mockRejectedValue(
+			new TypeError("listProcessesWithEnvPrefixAsync is not a function"),
+		);
 		const extensionRunner = {
 			emit: vi.fn().mockResolvedValue(undefined),
 			emitBeforeAgentStart: vi.fn().mockResolvedValue(undefined),
@@ -470,4 +799,10 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		expect(extensionRunner.emitSessionStop).toHaveBeenCalledTimes(1);
 		await session.dispose();
 	});
+});
+
+it("the loop-gap recorder sees a process-table read that blocks the thread", () => {
+	const stop = recordLoopGaps();
+	blockThread(SLOW_SCAN_MS);
+	expect(stop()).toBeGreaterThanOrEqual(SLOW_SCAN_MS);
 });

@@ -17,6 +17,7 @@ import {
 	matchesUsageLimitText,
 	parseJsonBody,
 	parseRateLimitReason,
+	type RateLimitReason,
 } from "./rate-limit";
 
 export const Flag = {
@@ -61,6 +62,15 @@ export const Flag = {
 	 * 1024, above every HTTP status.
 	 */
 	RetriesExhausted: 0x0000_0400,
+	/**
+	 * A statusless wire failure, with no capacity signal: a socket or stream
+	 * closed, a chunked body was cut, or an SSE stream lost its terminal event.
+	 * Turn recovery may replay it before advancing the fallback chain.
+	 *
+	 * This bit overlaps raw HTTP statuses, so is() and kindsFromId() read it
+	 * only on classified ids.
+	 */
+	Connection: 0x0000_0200,
 	/** HTTP 413 byte/media rejection — token compaction cannot shrink bytes or media budgets (#9235). */
 	PayloadRejected: 0x8000_0000,
 } as const;
@@ -88,6 +98,7 @@ const KIND_MASK =
 	Flag.FastModeUnsupported |
 	Flag.CacheControlUnsupported |
 	Flag.RetriesExhausted |
+	Flag.Connection |
 	Flag.OAuthExpiry;
 
 const RETRIABLE_KINDS =
@@ -264,7 +275,14 @@ export const MALFORMED_RESPONSE_FINISH_PATTERN = /\bfinish reason:\s*MALFORMED_R
 const CONTENT_FILTER_PATTERN = /\b(?:incomplete:\s*)?content_filter\b/i;
 /** OpenAI's verdict on the prompt itself: every credential, transport and replay is refused alike. */
 const PROMPT_POLICY_REFUSAL_PATTERN = /\byour prompt was flagged as potentially violating our usage policy\b/i;
-const ACCOUNT_POLICY_PATTERN = /\bcyber_policy\b|trusted access for cyber/i;
+/**
+ * OpenAI's refusal of content it flags for cybersecurity risk, as text carries it: the `cyber_policy` code in a code
+ * position (`code=cyber_policy`, a body's `"code": "cyber_policy"`), or a sentence OpenAI's message carries when a body
+ * or an event arrives without the code. The bare word anywhere else (a provider name, a model id) is no refusal.
+ */
+const CYBER_POLICY_PATTERN =
+	/\bcode\b["']?\s*[:=]\s*["']?cyber_policy\b|trusted access for cyber|\bflagged for possible cybersecurity risk\b/i;
+const CYBER_POLICY_CODE = /^cyber_policy$/i;
 /**
  * A refusal of an account without an eligible Google AI plan: Gemini's own
  * "Using your Google AI plan in third-party apps requires an active Google AI
@@ -561,6 +579,7 @@ export function isOAuthExpiry(errorMessage: string): boolean {
 const ERROR_KIND_LABELS: readonly [Flag, string][] = [
 	[Flag.ThinkingLoop, "thinking-loop"],
 	[Flag.Transient, "transient"],
+	[Flag.Connection, "connection"],
 	[Flag.Timeout, "timeout"],
 	[Flag.UsageLimit, "usage-limit"],
 	[Flag.StaleResponsesItem, "stale-responses-item"],
@@ -594,7 +613,7 @@ export function create(...flags: number[]): number {
 }
 
 export function is(id: number | undefined, flag: Flag): boolean {
-	return ((id ?? 0) & flag) !== 0;
+	return isClassified(id) && ((id ?? 0) & flag) !== 0;
 }
 
 export function retriable(id: number | undefined, opts?: { replayUnsafe?: boolean }): boolean {
@@ -608,6 +627,11 @@ export function retriable(id: number | undefined, opts?: { replayUnsafe?: boolea
 
 function isClassified(id: number | undefined): boolean {
 	return ((id ?? 0) & Flag.Class) !== 0;
+}
+
+/** Raw HTTP statuses share the low bits with kinds, but carry no kind flags. */
+function kindsFromId(id: number | undefined): number {
+	return isClassified(id) ? (id ?? 0) & KIND_MASK : 0;
 }
 
 /** `id` with `flag` set; a raw-status id becomes a classified one carrying only `flag`. */
@@ -698,6 +722,107 @@ function isTransientErrorText(text: string): boolean {
 	);
 }
 
+/**
+ * Capacity wording the rate-limit parsers do not already name: a far side that
+ * answered and declined to serve for load. The parsers own every throttle with
+ * a recognised reason or usage-limit phrasing, so this covers only the plain
+ * English and the bare status codes they leave, including the spellings a
+ * gateway emits beside its own transport diagnostic (`TooManyRequests`,
+ * `slow down`, `model is busy`).
+ */
+const CAPACITY_PRESSURE_PATTERN =
+	/\b(?:no[_ -]?capacity|(?:high|peak)[ _-]?demand|(?:at|over|insufficient)[ _-]?capacity|capacity[ _-]?(?:exceeded|exhausted)|peak[ _-]?load)\b|overloaded|\bbusy\b|rate.?limit|too[ _-]?many[ _-]?requests|service.?unavailable|temporar(?:y|ily)[ _-]?unavailable|slow down|\b(?:429|503|529)\b/i;
+
+/**
+ * Whether the far side declined to serve for load or quota, so an identical
+ * replay re-hits the same cap. Defers to the rate-limit parsers first; the
+ * regex only covers what they leave.
+ */
+function isCapacityPressure(text: string, reason: RateLimitReason): boolean {
+	if (reason !== "UNKNOWN") return true;
+	if (matchesUsageLimitText(text)) return true;
+	return CAPACITY_PRESSURE_PATTERN.test(text);
+}
+
+/**
+ * Transport diagnostics for a wire that died after the request was accepted:
+ * the socket, the SSE stream or the chunked transfer failed partway. Two kinds
+ * of wording are deliberately absent. Connect-phase (`unable to connect`,
+ * `fetch failed`, `ECONNREFUSED`, `EAI_AGAIN`, `ETIMEDOUT`) is already
+ * replayed by `fetchWithRetry` on its own budget. A bare mention of the
+ * transfer-encoding header is a request fault, not a cut body, so only the
+ * error spelling matches.
+ */
+const CONNECTION_FAILURE_PATTERN =
+	/connection (?:closed|reset|aborted)|closed the connection|socket hang up|socket is closed|other side closed|use of closed network connection|reset before headers|premature close|incomplete chunked|transfer[ _-]?encoding\s*error|\bECONNRESET\b|\bEPIPE\b|HTTP2(?:StreamReset|RefusedStream)/i;
+
+/**
+ * undici's whole diagnostic for a response body that ended early is the bare
+ * word `terminated`. Anchored, because the word on its own inside a sentence
+ * means something else entirely — a killed process ("Process terminated by
+ * signal SIGKILL"), a policy stop ("terminated: content policy") — neither of
+ * which an identical replay recovers.
+ */
+const UNDICI_TERMINATED_PATTERN = /^(?:TypeError:\s*)?terminated\.?$/i;
+
+/**
+ * Wire failures a runtime reports only as an errno on `err.code`, leaving the
+ * message generic. `UND_ERR_SOCKET` is undici's own code for a socket that
+ * died mid-response.
+ *
+ * Not handled, and deliberately: an HTTP/2 GOAWAY. Every route in use here is
+ * HTTP/1.1, the frame surfaces differently in each runtime, and widening the
+ * flag on wording nobody has observed would be a guess. Revisit when a route
+ * actually speaks HTTP/2.
+ *
+ * Errnos only, never a provider's own error code: the branch that reads this
+ * does not look at the message, so a code copied verbatim from an upstream
+ * payload must never be matched here, or a terminal failure becomes retriable.
+ */
+const WIRE_FAILURE_CODE_PATTERN = /^(?:ECONNRESET|EPIPE|ECONNABORTED|UND_ERR_SOCKET)$/;
+
+/**
+ * Whether a failure happened on the wire rather than at the model — see
+ * {@link Flag.Connection}.
+ *
+ * Restricted to failures carrying no HTTP status. A status means the request
+ * reached a status line, which `fetchWithRetry` and the provider's pre-output
+ * retry already replay on their own budgets; by the time such an error reaches
+ * turn recovery the same model has been asked many times. A statusless wire
+ * failure — the stream cut mid-body, the socket closed, the chunked transfer
+ * truncated — is past the point either of those budgets covers, so it arrives
+ * with almost no replay spent on it.
+ */
+function isConnectionFailure(text: string, status: number | undefined, reason: RateLimitReason): boolean {
+	if (status !== undefined) return false;
+	if (isCapacityPressure(text, reason)) return false;
+	return (
+		isUnexpectedSocketCloseMessage(text) ||
+		isStreamReadErrorText(text) ||
+		PYTHON_HTTP2_STREAM_RESET_PATTERN.test(text) ||
+		PYTHON_HTTP_INCOMPLETE_CHUNK_PATTERN.test(text) ||
+		isStreamEnvelopeTruncationText(text) ||
+		isTransientStreamDropError(text) ||
+		isTransientStreamParseError(text) ||
+		CODEX_HTTP_BODY_READ_ERROR_PATTERN.test(text) ||
+		UNDICI_TERMINATED_PATTERN.test(text.trim()) ||
+		CONNECTION_FAILURE_PATTERN.test(text)
+	);
+}
+
+/**
+ * `Flag.Connection` means "no status, no capacity signal", but both assembly
+ * points OR per-link kinds together: a statusless connection-worded cause
+ * under a 429 or 5xx wrapper, or beside a proven usage limit, would otherwise
+ * carry the bit past its own guard and hold the fallback chain for a throttled
+ * route. Strip it when the assembled picture contradicts it.
+ */
+function withoutContradictedConnection(kinds: number, status: number | undefined): number {
+	if ((kinds & Flag.Connection) === 0) return kinds;
+	if (status !== undefined || (kinds & Flag.UsageLimit) !== 0) return kinds & ~Flag.Connection;
+	return kinds;
+}
+
 function isTimeoutText(text: string): boolean {
 	return TIMEOUT_PATTERN.test(text);
 }
@@ -723,7 +848,7 @@ function isProviderFinishErrorText(text: string): boolean {
 
 /** Whether error text (or a raw response body) carries a provider usage-policy refusal of the prompt. */
 export function isPromptPolicyRefusal(text: string): boolean {
-	return PROMPT_POLICY_REFUSAL_PATTERN.test(text);
+	return PROMPT_POLICY_REFUSAL_PATTERN.test(text) || CYBER_POLICY_PATTERN.test(text);
 }
 
 function isContentBlockedText(text: string): boolean {
@@ -775,7 +900,6 @@ function classifyText(
 		if (isContentBlockedText(errorMessage)) kinds |= Flag.ContentBlocked;
 
 		if (
-			ACCOUNT_POLICY_PATTERN.test(errorMessage) ||
 			isCodexChatGPTAccountPolicyText(errorMessage, provider, modelId) ||
 			(provider === "cursor" && isCursorPlanPolicyText(errorMessage))
 		) {
@@ -837,6 +961,13 @@ function classifyText(
 			) {
 				kinds |= Flag.Transient;
 			}
+			// Connection-level within the same non-terminal-4xx window: the wire or
+			// a gateway in front of the model failed, so an identical replay is
+			// worth one cheap try before the fallback chain advances. A usage limit
+			// already proven above is a cap the replay re-hits, never that.
+			if ((kinds & Flag.UsageLimit) === 0 && isConnectionFailure(errorMessage, statusClean, reason)) {
+				kinds |= Flag.Connection | Flag.Transient;
+			}
 		}
 		// A concurrency cap (e.g. Vertex "Online prediction concurrent requests
 		// quota exceeded") is transient — shed-and-backoff. The bare wording need
@@ -878,8 +1009,33 @@ function classifyText(
 	return fallbackStatus ?? 0;
 }
 
+/** A failure that can say a model-call guard held its call (`AssistantMessage.heldByModelCallGuard`). */
+type HeldCarrier = { heldByModelCallGuard?: true };
+
+/** Records `failure` as the failure of a model call a guard held (`model-call-guard.ts`): no request went out for it. */
+export function markHeldModelCall(failure: object): void {
+	(failure as HeldCarrier).heldByModelCallGuard = true;
+}
+
+/**
+ * Whether `error`, or a cause it wraps (a native compaction failure's, say), is the failure of a model call a guard
+ * held ({@link markHeldModelCall}). No request went out, so no provider judged it.
+ */
+export function isHeldModelCall(error: unknown): boolean {
+	const seen = new Set<object>();
+	let link: unknown = error;
+	while (link !== null && typeof link === "object" && !seen.has(link)) {
+		if ((link as HeldCarrier).heldByModelCallGuard === true) return true;
+		seen.add(link);
+		link = "cause" in link ? link.cause : undefined;
+	}
+	return false;
+}
+
+/** The kinds of failure `error` and its causes show; none for a held call ({@link isHeldModelCall}), whatever its text. */
 export function classify(error: unknown, api?: Api): number {
 	let kinds = 0;
+	if (isHeldModelCall(error)) return 0;
 	const seen = new Set<object>();
 	const causeTokenEvidence = hasCauseTokenContextOverflowEvidence(error);
 	let link: unknown = error;
@@ -898,11 +1054,11 @@ export function classify(error: unknown, api?: Api): number {
 			seen.add(link);
 
 			if ("errorId" in link && typeof (link as { errorId: unknown }).errorId === "number") {
-				kinds |= (link as { errorId: number }).errorId & KIND_MASK;
+				kinds |= kindsFromId((link as { errorId: number }).errorId);
 			}
 			if ("code" in link && typeof link.code === "string") {
-				if (ACCOUNT_POLICY_PATTERN.test(link.code)) {
-					kinds |= Flag.AccountPolicy | Flag.ContentBlocked;
+				if (CYBER_POLICY_CODE.test(link.code)) {
+					kinds |= Flag.ContentBlocked;
 				} else if (ANTHROPIC_ACCOUNT_POLICY_PATTERN.test(link.code)) {
 					kinds |= Flag.AccountPolicy;
 				}
@@ -914,6 +1070,9 @@ export function classify(error: unknown, api?: Api): number {
 					!isTerminalClientErrorStatus(status(link) ?? governingTerminalStatus)
 				) {
 					kinds |= Flag.Transient;
+					// Final assembly excludes Connection for any HTTP status, even
+					// when the errno still qualifies as transient.
+					if (WIRE_FAILURE_CODE_PATTERN.test(link.code)) kinds |= Flag.Connection;
 				}
 			}
 		}
@@ -989,14 +1148,14 @@ export function classify(error: unknown, api?: Api): number {
 
 		const linkStatus = status(link);
 		const textId = classifyText(linkMessage, linkStatus ?? governingTerminalStatus, causeTokenEvidence, api);
-		kinds |= textId & KIND_MASK;
+		kinds |= kindsFromId(textId);
 		if (isTerminalClientErrorStatus(linkStatus)) governingTerminalStatus = linkStatus;
 		if (governingStatus === undefined) governingStatus = linkStatus;
 
 		link = typeof link === "object" && "cause" in link ? (link as { cause: unknown }).cause : undefined;
 	}
 
-	return kinds !== 0 ? create(kinds) : (status(error) ?? 0);
+	return kinds !== 0 ? create(withoutContradictedConnection(kinds, status(error))) : (status(error) ?? 0);
 }
 
 /**
@@ -1012,6 +1171,32 @@ export function isUsageLimit(error: unknown, api?: Api): boolean {
 /** Whether an upstream rejection is an account-scoped policy denial worth retrying with a sibling credential. */
 export function isAccountPolicyError(error: unknown, api?: Api): boolean {
 	return is(classify(error, api), Flag.AccountPolicy);
+}
+
+/**
+ * Whether `error` (an error, its causes, an assistant message or a text) is OpenAI's `cyber_policy` refusal. It judges
+ * the content: no login, route or retry cures it, and every copy sent again adds a refusal to the organization's
+ * record, so a caller ends the request instead of sending it again.
+ */
+export function isCyberPolicyRefusal(error: unknown): boolean {
+	if (isHeldModelCall(error)) return false;
+	const seen = new Set<object>();
+	let link: unknown = error;
+	while (link !== undefined && link !== null) {
+		if (typeof link === "string") return CYBER_POLICY_PATTERN.test(link);
+		if (typeof link !== "object" || seen.has(link)) return false;
+		seen.add(link);
+		if ("code" in link && typeof link.code === "string" && CYBER_POLICY_CODE.test(link.code)) return true;
+		if (
+			"errorMessage" in link &&
+			typeof link.errorMessage === "string" &&
+			CYBER_POLICY_PATTERN.test(link.errorMessage)
+		)
+			return true;
+		if ("message" in link && typeof link.message === "string" && CYBER_POLICY_PATTERN.test(link.message)) return true;
+		link = "cause" in link ? link.cause : undefined;
+	}
+	return false;
 }
 
 /**
@@ -1276,6 +1461,7 @@ export function isGitHubCopilotPolicyDenial(
 	return errorMessage !== undefined && GITHUB_COPILOT_POLICY_DENIAL_PATTERN.test(errorMessage);
 }
 
+/** {@link classify} for a stored failed reply; keeps the result as its `errorId`. */
 export function classifyMessage(message: {
 	api?: Api;
 	provider?: string;
@@ -1285,7 +1471,12 @@ export function classifyMessage(message: {
 	errorClassificationMessage?: string;
 	errorStatus?: number;
 	errorRequiresCompaction?: boolean;
+	heldByModelCallGuard?: true;
 }): number {
+	if (message.heldByModelCallGuard) {
+		message.errorId = 0;
+		return 0;
+	}
 	if (message.errorRequiresCompaction === true) {
 		const id = create(Flag.ContextOverflow);
 		message.errorId = id;
@@ -1305,7 +1496,7 @@ export function classifyMessage(message: {
 		message.model,
 	);
 
-	let kinds = ((existingId ?? 0) | textId) & KIND_MASK;
+	let kinds = kindsFromId(existingId) | kindsFromId(textId);
 	// Two-phase finalization: drop stale status-inferred payload bit when final text proves token overflow (#9235).
 	if (
 		currentStatus === 413 &&
@@ -1321,6 +1512,7 @@ export function classifyMessage(message: {
 		// auto-retry would loop. Strip Transient so the recovery message surfaces immediately.
 		kinds &= ~Flag.Transient;
 	}
+	kinds = withoutContradictedConnection(kinds, currentStatus);
 	const id = kinds !== 0 ? create(kinds) : (statusFromId(textId) ?? statusFromId(existingId) ?? currentStatus ?? 0);
 
 	message.errorId = id;

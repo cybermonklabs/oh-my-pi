@@ -8,6 +8,7 @@ import type { Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { ModelRouter } from "@oh-my-pi/pi-coding-agent/session/model-router";
 import {
 	type RecoveryCompactionResult,
 	kUsageLimitRequestProvider,
@@ -15,6 +16,7 @@ import {
 	TurnRecovery,
 	type TurnRecoveryHost,
 } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
+import { CONTINUE_REMINDER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createProviderErrorMessage } from "../../ai/src/providers/error-message";
 
@@ -107,7 +109,9 @@ function codexQuota(content: Block[] = []): AssistantMessage {
 }
 
 function reminderText(message: AgentMessage | undefined): string {
-	if (message?.role !== "developer") throw new Error("expected developer reminder");
+	if (message?.role !== "custom" || message.customType !== CONTINUE_REMINDER_MESSAGE_TYPE) {
+		throw new Error("expected the continue reminder");
+	}
 	return typeof message.content === "string"
 		? message.content
 		: message.content.map(part => (part.type === "text" ? part.text : "")).join("");
@@ -135,6 +139,7 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 	});
 	for (const [role, selector] of Object.entries(options.modelRoles ?? {})) settings.setModelRole(role, selector);
 	const state = { messages: options.messages ?? [] };
+	const router = new ModelRouter({ registry: modelRegistry, settings });
 	return {
 		agent: {
 			state,
@@ -153,10 +158,13 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		configWarnings: [],
 		model: () => current,
 		contextFitsModel: () => options.contextFits !== false,
+		contextTokens: () => 0,
 		textOutput: () => options.textOutput ?? "committed",
 		thinkingLevel: () => undefined,
+		requestedThinkingLevel: () => undefined,
 		configuredThinkingLevel: () => undefined,
-		setThinkingLevel: () => {},
+		requestedModel: () => current,
+		modelRouter: () => router,
 		thinkingLevelCeiling: () => undefined,
 		isDisposed: () => false,
 		isStreaming: () => false,
@@ -170,10 +178,10 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		scheduleAgentContinue: () => {},
 		waitForSessionMessagePersistence: async () => {},
 		appendSessionMessage: () => {},
+		persistAppendedMessage: () => {},
+		messagesStored: async () => {},
+		retainTerminalFailure() {},
 		sessionMessageAlreadyPersisted: () => false,
-		setModelWithProviderSessionReset: async () => {},
-		resolveActiveEditMode: () => "hashline",
-		reconcileHead: async () => {},
 		forceHeadFold: async () => {},
 		resetCurrentResponsesProviderSession: () => {},
 		maybeAutoRedeemReset: async () => ({ restored: false }),
@@ -201,6 +209,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		authStorage = await AuthStorage.create(tempDir.join("testauth.db"));
 		// Live-role resolution filters by provider auth; pin a runtime key so host env credentials don't matter.
 		authStorage.keys.setRuntime("anthropic", "test-key");
+		authStorage.keys.setRuntime("openai", "test-key");
 		modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"), { settings: Settings.isolated() });
 	});
 
@@ -210,75 +219,6 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 	});
 
 	afterEach(() => mock.restore());
-
-	describe("fallback application races", () => {
-		function fallbackSetup(blockOn: "reconcile" | "event") {
-			const state = {
-				active: model,
-				modelChanges: [] as string[],
-				events: [] as string[],
-				thinking: [] as unknown[],
-			};
-			const entered = Promise.withResolvers<void>();
-			const release = Promise.withResolvers<void>();
-			const block = async () => {
-				entered.resolve();
-				await release.promise;
-			};
-			const host = createHost();
-			host.model = () => state.active;
-			host.sessionManager = {
-				appendModelChange: (selector: string) => state.modelChanges.push(selector),
-				getSessionId: () => "replay-unsafe-session",
-			} as never;
-			host.setThinkingLevel = level => state.thinking.push(level);
-			host.setModelWithProviderSessionReset = async next => {
-				state.active = next;
-				if (blockOn === "reconcile" && next.id === mini.id) await block();
-			};
-			host.emitSessionEvent = async event => {
-				state.events.push(event.type);
-				if (blockOn === "event" && event.type === "retry_fallback_applied") await block();
-			};
-			const controller = new AbortController();
-			const applying = new TurnRecovery(host).applyRetryFallbackCandidate(
-				"default",
-				{ raw: MINI, provider: mini.provider, id: mini.id, thinkingLevel: undefined },
-				SONNET,
-				{ pinFallback: true, apiKey: "test-key", signal: controller.signal, cause: { trigger: "request-error" } },
-			);
-			return { state, entered: entered.promise, release: release.resolve, controller, applying };
-		}
-
-		it("rolls back a usage fallback cancelled during model reconciliation", async () => {
-			const { state, entered, release, controller, applying } = fallbackSetup("reconcile");
-			await entered;
-			controller.abort();
-			release();
-			expect(await applying).toBe(false);
-			expect(state).toMatchObject({ active: model, modelChanges: [], events: [] });
-		});
-
-		it("does not commit a fallback superseded during model reconciliation", async () => {
-			const { state, entered, release, applying } = fallbackSetup("reconcile");
-			const selected = { ...mini, baseUrl: "https://user-selected-route.example" };
-			await entered;
-			state.active = selected;
-			release();
-			expect(await applying).toBe(false);
-			expect(state).toEqual({ active: selected, modelChanges: [], events: [], thinking: [] });
-		});
-
-		it("keeps a committed fallback when cancellation arrives during applied-event delivery", async () => {
-			const { state, entered, release, controller, applying } = fallbackSetup("event");
-			await entered;
-			controller.abort();
-			release();
-			expect(await applying).toBe(true);
-			expect(state.active).toMatchObject({ provider: mini.provider, id: mini.id });
-			expect(state.modelChanges).toEqual([MINI]);
-		});
-	});
 
 	it.each<[string, Block[], Partial<AssistantMessage>, boolean]>([
 		["partial visible text", [TEXT], {}, false],
@@ -413,7 +353,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		])("%s", async (_label, between, second) => {
 			const recovery = rec({ shakeSucceeds: true });
 			expect(await recovery.handleResponsesRequestBodyReadTimeout(timeoutTurn())).toBe("handled-retry");
-			if (between) await recovery.onAssistantSettledSuccessfully(settled(between));
+			if (between) await recovery.onAssistantSettledSuccessfully(settled(between), recovery.noteReplyEnded());
 			expect(await recovery.handleResponsesRequestBodyReadTimeout(timeoutTurn())).toBe(second);
 		});
 	});
@@ -446,6 +386,23 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			},
 		);
 
+		it.each([
+			{ picked: "after the request went out", ageMs: 1_000, left: true },
+			{ picked: "before the request went out", ageMs: -1_000, left: false },
+		])("leaves out the old provider's limit only when another was picked $picked", async ({ ageMs, left }) => {
+			// The run keeps its route, so the old provider still serves it.
+			const { host, recovery, delays, redeem } = quotaHost(codex);
+			host.requestedModel = () => model;
+			const mark = spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: false });
+			const failed = { ...codexQuota(), timestamp: Date.now() - ageMs };
+			recovery.onRequestedModelChanged(true);
+			await recovery.recordUsageLimitOutcome(failed);
+			expect(mark).toHaveBeenCalledTimes(left ? 0 : 1);
+			await recovery.handleRetryableError(failed);
+			expect(redeem).toHaveBeenCalledTimes(left ? 0 : 1);
+			if (left) expect(delays[0] ?? Infinity).toBeLessThan(60_000);
+		});
+
 		it("still attributes a same-provider quota error to the current provider", async () => {
 			const mark = spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: true });
 			const failed = msg([], {
@@ -461,6 +418,22 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 				modelId: model.id,
 				signal: expect.any(AbortSignal),
 			});
+		});
+
+		it("does not mark a usage limit for an error that is also a cyber_policy refusal", async () => {
+			const mark = spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: true });
+			try {
+				// The error is classified both cyber_policy (ContentBlocked) and a quota limit. The refusal takes
+				// precedence: no credential is marked or rotated.
+				const failed = msg([], {
+					errorMessage:
+						"cyber_policy: This content was flagged for possible cybersecurity risk. 429 usage_limit_reached: Weekly limit reached, retry-after-ms=1000",
+				});
+				expect(await rec().recordUsageLimitOutcome(failed)).toBe(false);
+				expect(mark).not.toHaveBeenCalled();
+			} finally {
+				mark.mockRestore();
+			}
 		});
 
 		it("ignores old-provider quota policy when the model changes during marking", async () => {

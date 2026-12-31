@@ -42,12 +42,12 @@ function persistedSession(inits: PersistedSessionInit[], storage?: SessionStorag
 	const manager = SessionManager.create(cwd, path.join(cwd, "sessions"), storage);
 	for (const init of inits) manager.appendSessionInit(init);
 	manager.appendMessage(makeAssistantMessage());
-	return { cwd: manager.getCwd(), file: manager.getSessionFile()! };
+	return { cwd, file: manager.getSessionFile()! };
 }
 
 async function writeJsonl(entries: object[]): Promise<string> {
-	const file = path.join(tempDir(), "session.jsonl");
-	await Bun.write(file, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+	const file = path.join(tempDir(), "fixture.jsonl");
+	await Bun.write(file, `${entries.map(e => JSON.stringify(e)).join("\n")}\n`);
 	return file;
 }
 
@@ -62,7 +62,7 @@ describe("SessionManager.peekSessionInit", () => {
 		{ name: "non-file storage", makeStorage: () => new MemorySessionStorage(), owns: true },
 	])("returns the latest session_init contract and the header cwd from $name", async ({ makeStorage, owns }) => {
 		const storage = makeStorage();
-		const latest = {
+		const latest: PersistedSessionInit = {
 			systemPrompt: ["second", "rules"],
 			task: "t2",
 			context: "shared goal",
@@ -70,11 +70,20 @@ describe("SessionManager.peekSessionInit", () => {
 			spawns: "task",
 			readSummarize: false,
 			restrictToolNames: true,
+			systemPromptSources: [
+				{
+					id: "rules",
+					kind: "instruction-files",
+					label: "rules",
+					block: 1,
+					start: 0,
+					end: 5,
+				},
+			],
 		};
-		const first = { systemPrompt: ["first"], task: "t1", tools: ["read"], spawns: "" };
-		const { cwd, file } = persistedSession([first, latest], owns ? storage : undefined);
-		// Latest init wins: the reviver must rebuild from the most recent contract.
-		expect(await SessionManager.peekSessionInit(file, storage)).toMatchObject({ cwd, init: latest });
+		const { cwd, file } = persistedSession([{ systemPrompt: ["first"], task: "t1", tools: [] }, latest], storage);
+		expect(await SessionManager.peekSessionInit(file, storage)).toEqual({ cwd, init: latest });
+		expect(await Bun.file(file).exists()).toBe(!owns);
 	});
 
 	it("returns init: null for a session file with no session_init (a main/legacy session)", async () => {

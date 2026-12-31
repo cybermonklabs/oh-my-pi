@@ -13,6 +13,7 @@
  * pending state with it, so the published end state is unchanged.
  */
 
+import { EntryPatchReplay, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 import type {
 	AgentSnapshot,
 	AssistantMessage,
@@ -35,6 +36,7 @@ import {
 } from "../../../coding-agent/src/session/compaction/labels";
 import { importRoomKey } from "./codec";
 import { compactionNotice } from "./compaction";
+import { repaintPatchedRows } from "./entry-patch-rows";
 import { COLLAB_PROTO, encodeBase64Url, parseCollabLink } from "./link";
 import { CollabSocket } from "./socket";
 
@@ -94,11 +96,18 @@ const SNAPSHOT_PROGRESS_TIMEOUT_MS = 30_000;
 /** Commit delay when `requestAnimationFrame` is unavailable (tests, non-DOM hosts). */
 const FRAME_FALLBACK_MS = 16;
 
+/** Named here, since a program without the DOM types (coding-agent's tests) also compiles this file. */
+interface AnimationFrameHost {
+	requestAnimationFrame?: (callback: () => void) => number;
+	cancelAnimationFrame?: (handle: number) => void;
+}
+
 /** Runs `callback` on the next animation frame; returns its cancel function. */
 function scheduleFrame(callback: () => void): () => void {
-	if (typeof requestAnimationFrame === "function") {
-		const id = requestAnimationFrame(callback);
-		return () => cancelAnimationFrame(id);
+	const host = globalThis as AnimationFrameHost;
+	if (typeof host.requestAnimationFrame === "function") {
+		const id = host.requestAnimationFrame(callback);
+		return () => host.cancelAnimationFrame?.(id);
 	}
 	const timer = setTimeout(callback, FRAME_FALLBACK_MS);
 	return () => clearTimeout(timer);
@@ -149,6 +158,8 @@ export class GuestClient {
 	 * frames that arrived meanwhile (published after the snapshot, at the tail).
 	 */
 	#pendingSnapshot: { entries: SessionEntry[]; live: SessionEntry[]; total: number } | null = null;
+	/** The `entry_patch` records of `#entries`: they set fields on rows and are no rows themselves. */
+	readonly #patches = new EntryPatchReplay<SessionEntry>();
 	#state: SessionState | null = null;
 	#agents: readonly AgentSnapshot[] = [];
 	#progress: ReadonlyMap<string, SubagentProgressPayload> = new Map();
@@ -419,6 +430,7 @@ export class GuestClient {
 				if (frame.entryCount === 0) {
 					this.#entries = [];
 					this.#publishedEntries = [];
+					this.#patches.clear();
 					this.#pendingSnapshot = null;
 				} else {
 					this.#pendingSnapshot = { entries: [], live: [], total: frame.entryCount };
@@ -461,14 +473,17 @@ export class GuestClient {
 					break;
 				}
 				this.#entries = pending.entries;
-				this.#entries.push(...pending.live);
+				this.#entries.push(...pending.live.filter(entry => !isEntryPatchRecord(entry)));
+				this.#patches.clear();
+				this.#patches.add(pending.entries);
+				this.#patches.add(pending.live);
 				this.#publishedEntries = [...this.#entries];
 				this.#pendingSnapshot = null;
 				this.#clearSnapshotProgressTimer();
 				this.#phase = "live";
 				break;
 			}
-			case "entry":
+			case "entry": {
 				if (this.#compactionRecord !== undefined) {
 					const entry = frame.entry;
 					if (entry.type === "compaction") this.#compactionRecord = entry;
@@ -491,9 +506,13 @@ export class GuestClient {
 					this.#pendingSnapshot.live.push(frame.entry);
 					break;
 				}
-				this.#entries.push(frame.entry);
+				const changed = this.#patches.add([frame.entry]);
+				if (changed.length > 0) this.#entries = repaintPatchedRows(this.#entries, changed);
+				if (!isEntryPatchRecord(frame.entry)) this.#entries.push(frame.entry);
+				else if (changed.length === 0) break;
 				this.#publishedEntries = [...this.#entries];
 				break;
+			}
 			case "event":
 				this.#applyEvent(frame.event);
 				break;

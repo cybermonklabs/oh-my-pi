@@ -15,6 +15,7 @@ import type {
 	OpenAICompat,
 	ProviderSessionState,
 	ReasoningSummary,
+	ResponsesEffortControls,
 	ResponsesToolControls,
 	ServiceTier,
 	StreamFunction,
@@ -34,8 +35,10 @@ import { createAbortSourceTracker } from "../utils/abort";
 import { sendsAdditionalTools } from "../utils/tool-carry";
 import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
-import type { RawHttpRequestDump } from "../utils/http-inspector";
+import type { CapturedHttpErrorResponse, RawHttpRequestDump } from "../utils/http-inspector";
 import {
+	armPreResponseTimeout,
+	armRequestTimer,
 	getOpenAIStreamFirstEventTimeoutMs,
 	getOpenAIStreamIdleTimeoutMs,
 	iterateWithIdleTimeout,
@@ -64,6 +67,7 @@ import {
 	NO_STRICT,
 	normalizeSchemaForMoonshot,
 	sanitizeSchemaForOpenAIResponses,
+	stripSchemaPatterns,
 	toolWireSchema,
 } from "../utils/schema";
 import {
@@ -75,9 +79,12 @@ import { wireGrammarDefinition } from "./grammar";
 import {
 	applyEffortFallbackToControlState,
 	type OpenAIEffortControlState,
+	openAIEffortControlsRecord,
 	planStableOpenAIEffort,
+	recordOpenAIEffortControls,
 	releaseOpenAIEffortControlSession,
 	resolveOpenAIEffortControlState,
+	seedOpenAIEffortControlState,
 } from "./openai-configuration-update";
 import {
 	applyOpenAIReasoningEffortFallback,
@@ -125,6 +132,7 @@ import {
 	normalizeOpenAIPromptCacheKey,
 	getOpenAIStrictToolsScope,
 	getOpenRouterResponsesSessionId,
+	isAppendOnlyModel,
 	isCompiledGrammarTooLargeStrictError,
 	isOpenAIResponsesRefusedEncryptedReasoningError,
 	isOpenAIResponsesStalePreviousResponseError,
@@ -298,7 +306,8 @@ interface OpenAIResponsesPolledResult {
  * mismatched id, or a failed/cancelled run ends the poll immediately. The
  * whole recovery is bounded by one wall-clock deadline: each request's timeout
  * is clamped to the time left, and no sleep may cross the deadline, so a
- * stalled host cannot hold an already-failed turn past it. Returns the
+ * stalled host cannot hold an already-failed turn past it. The time a dispatch
+ * hold keeps a poll back is added to it. Returns the
  * terminal object, or undefined on give-up/abort.
  *
  * @internal Exported for tests.
@@ -312,7 +321,14 @@ export async function pollOpenAIResponsesResultForCompletion(args: {
 	/** Sleep between polls; defaults to a real wait honoring `signal`. */
 	wait?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }): Promise<Record<string, unknown> | undefined> {
-	const deadline = Date.now() + OPENAI_RESPONSES_RESUME_DEADLINE_MS;
+	let deadline = Date.now() + OPENAI_RESPONSES_RESUME_DEADLINE_MS;
+	const extendDeadline = (wait: Promise<void>): void => {
+		const heldAt = Date.now();
+		const extend = (): void => {
+			deadline += Date.now() - heldAt;
+		};
+		wait.then(extend, extend);
+	};
 	for (let attempt = 0; attempt < OPENAI_RESPONSES_RESUME_MAX_POLLS; attempt++) {
 		if (args.signal?.aborted) return undefined;
 		if (attempt > 0) {
@@ -326,15 +342,17 @@ export async function pollOpenAIResponsesResultForCompletion(args: {
 		}
 		const remainingMs = deadline - Date.now();
 		if (remainingMs <= 0) return undefined;
-		const attemptTimeout = AbortSignal.timeout(
+		const attempted = armPreResponseTimeout(
+			args.signal,
 			Math.min(OPENAI_RESPONSES_RESUME_POLL_ATTEMPT_TIMEOUT_MS, remainingMs),
+			extendDeadline,
 		);
 		let status: number | undefined;
 		let body: OpenAIResponsesPolledResult | undefined;
 		try {
 			const response = await args.fetchImpl(args.url, {
 				headers: args.headers,
-				signal: args.signal ? AbortSignal.any([args.signal, attemptTimeout]) : attemptTimeout,
+				signal: attempted.signal,
 			});
 			status = response.status;
 			if (status === 200) {
@@ -345,6 +363,8 @@ export async function pollOpenAIResponsesResultForCompletion(args: {
 			}
 		} catch {
 			body = undefined;
+		} finally {
+			attempted.clear();
 		}
 		if (status === 200) {
 			if (body?.id !== args.responseId) return undefined;
@@ -928,11 +948,42 @@ const streamOpenAIResponsesOnce = (
 					}
 				}
 			};
-			const applyPayloadReplacement = async (requestParams: OpenAIResponsesSamplingParams) => {
+			// After an extension deliberately replaced the leading prompt of a prefix-bound model, the request goes out on
+			// the chain its build chose: a hook that attaches another response would send that response's reasoning and
+			// policy again under the new prompt.
+			const keepsBuiltChain = model.thinking?.prefixBinding === true && context.systemPromptReplacedAt !== undefined;
+			const applyPayloadReplacement = async (
+				requestParams: OpenAIResponsesSamplingParams,
+				built: { params: OpenAIResponsesSamplingParams; trailingScaffoldingItems: number },
+			) => {
+				const builtPreviousResponseId = requestParams.previous_response_id;
 				const replacementPayload = await options?.onPayload?.(requestParams, model);
-				const payload =
+				let payload =
 					replacementPayload !== undefined ? (replacementPayload as OpenAIResponsesSamplingParams) : requestParams;
+				if (keepsBuiltChain && payload.previous_response_id !== builtPreviousResponseId) {
+					throw new Error("A replaced Responses system prompt cannot reuse a previous response ID");
+				}
+				// The remembered effort fallback goes first, so it cannot replace the effort a credential request moves
+				// into `reasoning` below: the plan already mapped that effort through the conversation's fallbacks.
 				applyReasoningEffortFallbackForRequest(payload);
+				if (isAppendOnlyModel(model) && carriesToolCredentials(payload.tools)) {
+					// A side request or a fork plans against a copy of the control state, which no later request reads.
+					const parentSessionId = normalizeOpenAIPromptCacheKey(options?.parentSessionId);
+					const ownState =
+						routingSessionId !== undefined &&
+						(parentSessionId === undefined || parentSessionId === routingSessionId) &&
+						!options?.forkEffortControls;
+					const state = ownState
+						? providerSessionState?.effortControls.get(
+								`${model.baseUrl ?? ""}\u0000${model.id}\u0000${routingSessionId}`,
+							)
+						: undefined;
+					const sent = sendPlannedEffortInReasoning(payload, built, state);
+					// The response's effort record was taken before the hook ran. A restart seeds the next request from
+					// it, so it records the state without the change this request sent in `reasoning`.
+					if (state && sent !== payload) recordOpenAIEffortControls(output, openAIEffortControlsRecord(state));
+					payload = sent;
+				}
 				if (model.provider === "stencil") stripStencilBodySpeed(payload);
 				capturePendingLiveRoot(payload);
 				return payload;
@@ -959,6 +1010,7 @@ const streamOpenAIResponsesOnce = (
 				const { params, trailingScaffoldingItems } = builtParams;
 				wireToolNames = builtParams.toolNamesByWire;
 				recordResponsesToolControls(output, builtParams.responsesToolControls);
+				recordOpenAIEffortControls(output, builtParams.responsesEffortControls);
 				if (chainState && !chainState.disabled) params.store = true;
 				applyReasoningEffortFallbackForRequest(params);
 				const chained: OpenAIResponsesChainedParams =
@@ -966,7 +1018,10 @@ const streamOpenAIResponsesOnce = (
 						? buildOpenAIResponsesChainedParams(params, trailingScaffoldingItems, chainState)
 						: { params };
 				sentPreviousResponseId = chained.previousResponseId;
-				return { builtParams, chained: { ...chained, params: await applyPayloadReplacement(chained.params) } };
+				return {
+					builtParams,
+					chained: { ...chained, params: await applyPayloadReplacement(chained.params, builtParams) },
+				};
 			};
 			let { builtParams, chained } = await prepareRequest();
 			let activeParams = builtParams.params;
@@ -1043,11 +1098,10 @@ const streamOpenAIResponsesOnce = (
 				activeRequestParams = requestParams;
 				sentInput = requestParams.input;
 				lastSubmittedRequestWasFullReplay = requestParams.previous_response_id === undefined;
-				let requestTimeout: NodeJS.Timeout | undefined;
+				let disarmRequestTimer: (() => void) | undefined;
 				if (!useWebSocket && requestTimeoutMs !== undefined) {
-					requestTimeout = setTimeout(
-						() => abortTracker.abortLocally(firstEventTimeoutAbortError),
-						requestTimeoutMs,
+					disarmRequestTimer = armRequestTimer(requestSignal, requestTimeoutMs, () =>
+						abortTracker.abortLocally(firstEventTimeoutAbortError),
 					);
 				}
 				try {
@@ -1061,6 +1115,7 @@ const streamOpenAIResponsesOnce = (
 							throw new Error("OpenAI responses WebSocket requests do not support background: true");
 						}
 						const lease = webSocketLease!;
+						const onWireRequest = options?.onWireRequest;
 						return lease.session.events(requestParams, {
 							signal: requestSignal,
 							chain: isOpenAIResponsesWebSocketChainEnabled(options, model) && !lease.chainDisabled,
@@ -1070,9 +1125,14 @@ const streamOpenAIResponsesOnce = (
 							onSend: input => {
 								sentInput = input;
 							},
+							onSent: () => options?.onSend?.(model),
+							onWire: onWireRequest
+								? (url, wireHeaders, payload) => onWireRequest("websocket", model, url, wireHeaders, payload)
+								: undefined,
 						});
 					}
 					const headersWithTimeout = withStainlessTimeout(headers, requestTimeoutMs);
+					const transportFetch = options?.fetch ?? fetch;
 					const { events, response, requestId } = await postOpenAIStream<ResponseStreamEvent>({
 						url: requestUrl,
 						headers: headersWithTimeout,
@@ -1080,9 +1140,14 @@ const streamOpenAIResponsesOnce = (
 						signal: requestSignal,
 						maxAttempts: options?.maxHttpAttempts,
 						maxRetryDelayMs: options?.maxRetryDelayMs,
+						retryRateLimits: options?.retryRateLimits,
 						onRetry: retry => notifyProviderRetry(options, model, retry),
 						fetch: wrapFetchForCopilotFallback(
-							wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
+							// Each attempt reports its send as it goes out, after the compression that it can wait on.
+							wrapFetchForRequestCompression((input, init) => {
+								if (!init?.signal?.aborted) options?.onSend?.(model);
+								return transportFetch(input, init);
+							}, model),
 							model.provider === "github-copilot",
 							resolveCopilotRequestIdentity(options?.headers),
 							copilotCacheKey,
@@ -1098,11 +1163,11 @@ const streamOpenAIResponsesOnce = (
 					});
 					// Disarm the first-event watchdog as soon as headers arrive — a slow
 					// onResponse callback must not abort an already-connected stream.
-					clearTimeout(requestTimeout);
+					disarmRequestTimer?.();
 					await notifyProviderResponse(options, response, model, requestId);
 					return events;
 				} finally {
-					clearTimeout(requestTimeout);
+					disarmRequestTimer?.();
 				}
 			};
 			let webSocketFirstEventDeadline: number | undefined;
@@ -1265,11 +1330,13 @@ const streamOpenAIResponsesOnce = (
 								strictRetryAvailable &&
 								!requestSignal.aborted &&
 								(compiledGrammarTooLarge ||
-									shouldRetryWithoutStrictTools(error, capturedErrorResponse, {
+									(shouldRetryWithoutStrictTools(error, capturedErrorResponse, {
 										model,
 										strictToolsApplied: activeStrictToolsApplied,
 										tools: context.tools,
-									}));
+									}) &&
+										(!isAppendOnlyModel(model) ||
+											refusesKeptStrictTool(error, capturedErrorResponse, activeParams.tools))));
 							if (canRetryWithoutStrictTools) {
 								strictRetryAvailable = false;
 								forceDisableStrictTools = true;
@@ -1323,12 +1390,13 @@ const streamOpenAIResponsesOnce = (
 							);
 							const currentParams = currentBuilt.params;
 							recordResponsesToolControls(output, currentBuilt.responsesToolControls);
+							recordOpenAIEffortControls(output, currentBuilt.responsesEffortControls);
 							// Only ZDR forces `store: false` (the org never persists responses). A
 							// non-ZDR stale baseline is transient, so keep storing: the full-context
 							// retry must be chainable next turn, and the consecutive stale-failure
 							// breaker only trips when each retry stores and the next turn re-chains.
 							currentParams.store = !zdrRejection;
-							const retryParams = await applyPayloadReplacement(currentParams);
+							const retryParams = await applyPayloadReplacement(currentParams, currentBuilt);
 							chained = { params: retryParams };
 							activeRawRequestDump.body = retryParams;
 							activeParams = currentParams;
@@ -1573,6 +1641,7 @@ const streamOpenAIResponsesOnce = (
 						(replaySafe &&
 							options?.maxHttpAttempts === undefined &&
 							transientStreamRetryAttempt < OPENAI_RESPONSES_MAX_TRANSIENT_STREAM_RETRIES &&
+							!(options?.retryRateLimits === false && AIError.status(streamFailure) === 429) &&
 							isRetryableOpenAIResponsesStreamFailure(streamFailure));
 					if (!canRetry) {
 						forwardAttemptEvents();
@@ -1910,6 +1979,7 @@ export function buildParams(
 	strictToolsApplied: boolean;
 	toolNamesByWire: ReadonlyMap<string, string> | undefined;
 	responsesToolControls: ResponsesToolControls | undefined;
+	responsesEffortControls: ResponsesEffortControls | undefined;
 } {
 	const sourceContext = context;
 	// The session latch holds for every rebuild (stale-anchor recovery, compaction), not only the
@@ -1920,6 +1990,7 @@ export function buildParams(
 	const toolPlan = planResponsesRequestTools(
 		sourceContext,
 		sendsAdditionalTools(model) && !disableAdditionalTools && !additionalToolsLatched,
+		model,
 		options?.toolChoice,
 		// `tool_choice` may only name a top-level tool. String-only hosts force by narrowing
 		// top-level tools to the chosen one, so carried tools would stay callable next to it.
@@ -1929,9 +2000,17 @@ export function buildParams(
 				(model.compat.supportsNamedToolChoice || planned.messages === sourceContext.messages)),
 	);
 	context = toolPlan.context;
+	const appendOnly = isAppendOnlyModel(model);
+	// An append-only transcript whose top-level tools went without `strict` keeps them so, a resumed one too.
 	const disableStrictTools =
-		disableStrictToolsOverride || isStrictToolsDisabledForScope(providerSessionState, strictToolsScope);
+		disableStrictToolsOverride ||
+		isStrictToolsDisabledForScope(providerSessionState, strictToolsScope) ||
+		(appendOnly && toolPlan.record?.withoutStrict === true);
 	const strictMode = !disableStrictTools && model.compat.supportsStrictMode !== false;
+	if (toolPlan.record) {
+		if (appendOnly && disableStrictTools) toolPlan.record.withoutStrict = true;
+		else delete toolPlan.record.withoutStrict;
+	}
 	// Function tools the request's `additional_tools` items declare, and whether any is strict.
 	const additionalFunctionTools: Tool[] = [];
 	let additionalStrict = false;
@@ -1978,7 +2057,12 @@ export function buildParams(
 		dropEncryptedReasoning,
 		additionalToolsItem: tools => {
 			const emitted: Tool[] = [];
-			const converted = convertTools(tools, strictMode, model, undefined, emitted);
+			// An append-only model's carried declarations go without strict decoding or schema patterns: a strict
+			// refusal of one could only be undone by rewriting input already sent, and a host that checks only the
+			// top-level tools passes the item on unchecked.
+			const converted = appendOnly
+				? convertTools(tools, false, model, undefined, emitted).map(withoutSchemaPatterns)
+				: convertTools(tools, strictMode, model, undefined, emitted);
 			emitted.forEach((tool, index) => {
 				if (converted[index]?.type === "function") additionalFunctionTools.push(tool);
 			});
@@ -2069,14 +2153,18 @@ export function buildParams(
 	let wireToolNames: ReadonlyMap<string, string> | undefined;
 	if (context.tools) {
 		const emittedTools: Tool[] = [];
-		const tools = convertTools(
+		// An append-only model's strict fallback drops only `strict` and keeps each declaration's bytes: the
+		// declared tools are part of the prefix its reasoning is bound to.
+		const keepStrictSchemas = appendOnly && disableStrictTools && model.compat.supportsStrictMode !== false;
+		const converted = convertTools(
 			context.tools,
-			strictMode,
+			strictMode || keepStrictSchemas,
 			model,
 			undefined,
 			emittedTools,
 			hasResponsesVideoItems(messages),
 		);
+		const tools = keepStrictSchemas ? converted.map(withoutToolStrict) : converted;
 		params.tools = tools;
 		strictToolsApplied ||= tools.some(t => (t as { strict?: boolean }).strict === true);
 		if (toolNaming) {
@@ -2115,14 +2203,15 @@ export function buildParams(
 		}
 	}
 
-	if (shouldDropAutoToolChoiceForReasoning(model, model.compat, params.tool_choice, options)) {
+	const reasoningOptions = appendOnly ? appendOnlyReasoningOptions(model, options) : options;
+	if (shouldDropAutoToolChoiceForReasoning(model, model.compat, params.tool_choice, reasoningOptions)) {
 		delete params.tool_choice;
 	}
 
 	const reasoningPolicy = resolveOpenAICompatPolicy(model, {
 		endpoint: "responses",
-		reasoning: options?.reasoning,
-		disableReasoning: options?.disableReasoning,
+		reasoning: reasoningOptions?.reasoning,
+		disableReasoning: reasoningOptions?.disableReasoning,
 		toolChoice: params.tool_choice,
 		strictResponsesPairing: options?.strictResponsesPairing,
 		includeEncryptedReasoning: options?.includeEncryptedReasoning,
@@ -2130,18 +2219,25 @@ export function buildParams(
 		omitReasoningEffort: options?.omitReasoningEffort,
 	});
 	applyResponsesCompatPolicy(params, reasoningPolicy, {
-		reasoningSummary: resolveReasoningSummaryOption(model, options),
-		forceReasoningOff: options?.forceReasoningOff,
+		reasoningSummary: resolveReasoningSummaryOption(model, reasoningOptions),
+		forceReasoningOff: reasoningOptions?.forceReasoningOff,
 		mapEffort: effort => mapResponsesEffort(model, effort as NonNullable<OpenAIResponsesOptions["reasoning"]>),
 	});
 	// Catalog pro aliases (`gpt-5.6-*-pro`): merge AFTER the compat policy so the
 	// mode survives every policy branch (disabled/omitted effort included) while
 	// keeping whatever effort/summary the policy produced — mode and effort are
-	// independent wire fields.
-	if (model.reasoningMode && !options?.forceReasoningOff) {
+	// independent wire fields. A model that does not reason sends neither.
+	if (model.reasoning && model.reasoningMode && !reasoningOptions?.forceReasoningOff) {
 		params.reasoning = { ...params.reasoning, mode: model.reasoningMode };
 	}
-	applyResponsesStableEffort(model, params, messages, options, providerSessionState);
+	const responsesEffortControls = applyResponsesStableEffort(
+		model,
+		params,
+		messages,
+		sourceContext.messages,
+		reasoningOptions,
+		providerSessionState,
+	);
 
 	if (model.compat.isVercelGatewayHost) {
 		applyVercelResponsesCacheControls(params, model.compat, cacheRetention);
@@ -2153,8 +2249,8 @@ export function buildParams(
 	applyOpenAIResponsesPromptCachePolicy(params, model, options, cacheHeadItem);
 
 	let trailingScaffoldingItems = 0;
-	if (options?.forceReasoningOff && model.compat.requiresReasoningOffJuiceInstruction) {
-		const effort = options.reasoning ?? "medium";
+	if (reasoningOptions?.forceReasoningOff && model.compat.requiresReasoningOffJuiceInstruction) {
+		const effort = reasoningOptions.reasoning ?? "medium";
 		const juice = getJuiceValue(effort);
 		messages.push({
 			role: "developer",
@@ -2169,30 +2265,40 @@ export function buildParams(
 		strictToolsApplied,
 		toolNamesByWire: wireToolNames,
 		responsesToolControls: toolPlan.record,
+		responsesEffortControls,
 	};
 }
 
 /**
  * Keep the request-level effort byte-stable across a conversation and carry
  * later changes as `configuration_update` items (GPT-6 family, standard
- * reasoning mode). Requires a routing session id and provider session state to
- * remember the baseline; without them every request stands alone and sends its
- * own effort.
+ * reasoning mode). A model that reads its input append-only
+ * ({@link isAppendOnlyModel}) and takes no such item keeps the baseline until a
+ * compaction rewrites the history. Requires a routing session id and provider
+ * session state to remember the baseline; without them every request stands
+ * alone and sends its own effort. For a model that reads its input
+ * append-only, a state the provider session state lost (a restart) is seeded
+ * from the newest record on the transcript's responses, and the return value
+ * is the record of the conversation's own state for this request's response;
+ * a side request or a fork plans against a copy and records none.
  */
 function applyResponsesStableEffort(
 	model: Model<"openai-responses">,
 	params: OpenAIResponsesSamplingParams,
 	input: ResponseInput,
+	messages: Context["messages"],
 	options: OpenAIResponsesOptions | undefined,
 	providerSessionState: OpenAIResponsesProviderSessionState | undefined,
-): void {
-	if (!model.compat.supportsConfigurationUpdate || model.reasoningMode === "pro" || !providerSessionState) return;
+): ResponsesEffortControls | undefined {
+	const appendOnly = isAppendOnlyModel(model);
+	const updates = model.compat.supportsConfigurationUpdate === true && model.reasoningMode !== "pro";
+	if ((!updates && !appendOnly) || !providerSessionState) return undefined;
 	const reasoning = params.reasoning;
-	if (!reasoning || !("effort" in reasoning)) return;
+	if (!reasoning || !("effort" in reasoning)) return undefined;
 	const effort = reasoning.effort;
-	if (effort === undefined || effort === null || effort === "none") return;
+	if (effort === undefined || effort === null || effort === "none") return undefined;
 	const sessionId = getOpenAIResponsesRoutingSessionId(options);
-	if (!sessionId) return;
+	if (!sessionId) return undefined;
 	const fallbackBaseUrl = (model.baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
 	const rememberedFallback = getOpenAIReasoningEffortFallback(
 		providerSessionState,
@@ -2202,21 +2308,41 @@ function applyResponsesStableEffort(
 			typeof params.model === "string" ? params.model : model.id,
 		),
 	);
-	if (rememberedFallback === null) return;
+	if (rememberedFallback === null) return undefined;
+	const parentSessionId = normalizeOpenAIPromptCacheKey(options?.parentSessionId);
 	const state = resolveOpenAIEffortControlState(
 		providerSessionState.effortControls,
 		id => `${model.baseUrl ?? ""}\u0000${model.id}\u0000${id}`,
 		sessionId,
-		normalizeOpenAIPromptCacheKey(options?.parentSessionId),
+		parentSessionId,
 		options?.forkEffortControls,
 		options?.parentProviderSessionState
 			? peekOpenAIResponsesProviderSessionState(model, options.parentProviderSessionState)?.effortControls
 			: providerSessionState.effortControls,
 	);
+	if (appendOnly) seedOpenAIEffortControlState(state, model, messages, isResponsesStableEffort);
 	params.reasoning = {
 		...reasoning,
-		effort: planStableOpenAIEffort(state, input, effort, minimizedResponsesEffort(model, options)),
+		effort: planStableOpenAIEffort(state, input, effort, minimizedResponsesEffort(model, options), updates),
 	};
+	const ownState = (parentSessionId === undefined || parentSessionId === sessionId) && !options?.forkEffortControls;
+	return appendOnly && ownState ? openAIEffortControlsRecord(state) : undefined;
+}
+
+/**
+ * Reasoning options of a model that reads its input append-only ({@link isAppendOnlyModel}). Its prefix
+ * binds the request-level `reasoning`, so turning reasoning off (`disableReasoning`, `forceReasoningOff`)
+ * runs at the model's lowest supported effort instead: no `none` effort and no Juice instruction. The
+ * stable-effort plan then sends that change like any other effort change.
+ */
+function appendOnlyReasoningOptions(
+	model: Model<"openai-responses">,
+	options: OpenAIResponsesOptions | undefined,
+): OpenAIResponsesOptions | undefined {
+	if (!options?.disableReasoning && !options?.forceReasoningOff) return options;
+	const lowest = minimumSupportedEffort(model);
+	if (lowest === undefined) return options;
+	return { ...options, reasoning: lowest, disableReasoning: false, forceReasoningOff: false };
 }
 
 /** The model's lowest effort on the wire when the caller asked to minimize it (`minimizeEffort`). */
@@ -2228,6 +2354,63 @@ function minimizedResponsesEffort(
 	if (lowest === undefined) return undefined;
 	const wire = mapResponsesEffort(model, lowest);
 	return isResponsesStableEffort(wire) ? wire : undefined;
+}
+
+/** Whether an MCP declaration among `tools` carries credentials, in `authorization` or `headers`. */
+function carriesToolCredentials(tools: unknown): boolean {
+	return (
+		Array.isArray(tools) &&
+		tools.some((tool: unknown) => {
+			if (typeof tool !== "object" || tool === null) return false;
+			const { type, authorization, headers } = tool as {
+				type?: unknown;
+				authorization?: unknown;
+				headers?: unknown;
+			};
+			return (
+				type === "mcp" &&
+				(typeof authorization === "string" ||
+					(typeof headers === "object" && headers !== null && Object.keys(headers).length > 0))
+			);
+		})
+	);
+}
+
+/**
+ * Send the effort change that a request whose tools carry MCP credentials planned in its `reasoning`, and record no
+ * transition for it. Such a request changes no earlier input item and records no head, so the next request places
+ * the `configuration_update` item before its own turn. The planned item is the tail item that
+ * {@link planStableOpenAIEffort} places: before the trailing user message, or at the end of a tool loop's history.
+ * The item leaves the sent input, the chain baseline (`built.params`, whose `reasoning` keeps the session's effort)
+ * and the conversation's control state (`state`). When a payload hook replaced the item, the request goes out as
+ * the hook left it. Returns `payload` itself when it moves no change into `reasoning`, and then leaves `state` alone.
+ */
+function sendPlannedEffortInReasoning(
+	payload: OpenAIResponsesSamplingParams,
+	built: { params: OpenAIResponsesSamplingParams; trailingScaffoldingItems: number },
+	state: OpenAIEffortControlState<ResponsesStableEffort> | undefined,
+): OpenAIResponsesSamplingParams {
+	const input = built.params.input;
+	if (!Array.isArray(input) || !Array.isArray(payload.input)) return payload;
+	let at = input.length - built.trailingScaffoldingItems - 1;
+	const last = input[at];
+	if (last && "role" in last && last.role === "user") at--;
+	const planned = input[at];
+	if (planned?.type !== "configuration_update" || !payload.input.includes(planned)) return payload;
+	const effort = planned.reasoning.effort;
+	if (!isResponsesStableEffort(effort)) return payload;
+	built.params.input = input.filter(item => item !== planned);
+	if (state) {
+		// A transition's index counts the input items before it without the `configuration_update` items.
+		const index = input.slice(0, at).filter(item => item.type !== "configuration_update").length;
+		state.transitions = state.transitions.filter(transition => transition.index !== index);
+		state.currentEffort = state.transitions.at(-1)?.effort ?? state.baseEffort;
+	}
+	return {
+		...payload,
+		input: payload.input.filter(item => item !== planned),
+		reasoning: { ...payload.reasoning, effort },
+	};
 }
 
 /**
@@ -2295,6 +2478,41 @@ export function mapOpenAIResponsesToolChoiceForTools(
 	return customTool
 		? { type: "custom", name: customTool.customWireName ?? customTool.name }
 		: { ...mapped, name: encodeResponsesToolName(mapped.name, naming) };
+}
+
+/** `tool` without the `pattern` assertions of its parameter schema. */
+function withoutSchemaPatterns(tool: OpenAITool): OpenAITool {
+	if (tool.type !== "function" || !tool.parameters) return tool;
+	return { ...tool, parameters: stripSchemaPatterns(tool.parameters) };
+}
+
+/** `tool` without its `strict` flag. */
+function withoutToolStrict(tool: OpenAITool): OpenAITool {
+	if (tool.type !== "function" || !("strict" in tool)) return tool;
+	const { strict: _strict, ...declaration } = tool;
+	// The wire type lists `strict` as required, but the API takes a declaration without it, as `convertTools` sends.
+	return declaration as OpenAITool;
+}
+
+/**
+ * Whether a strict-schema refusal may take an append-only model's strict fallback: it names no function,
+ * or a function the refused request declared top-level with `strict: true`. A refusal that names a tool an
+ * `additional_tools` item carries, or one the request never declared, changes no declaration.
+ */
+function refusesKeptStrictTool(
+	error: unknown,
+	captured: CapturedHttpErrorResponse | undefined,
+	tools: readonly OpenAITool[] | undefined,
+): boolean {
+	const text = [error instanceof Error ? error.message : undefined, captured?.bodyText]
+		.filter((part): part is string => typeof part === "string")
+		.join("\n");
+	const name =
+		/\b(?:invalid schema for function|invalid tool parameters schema for(?: function)?)\s+(['"`])([^'"`\r\n]+)\1/i.exec(
+			text,
+		)?.[2];
+	if (name === undefined) return true;
+	return tools?.some(tool => tool.type === "function" && tool.strict === true && tool.name === name) ?? false;
 }
 
 /** @internal Exported for tests. */

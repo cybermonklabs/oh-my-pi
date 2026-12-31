@@ -1,0 +1,3 @@
+import {test, expect} from "bun:test";
+const work = new Function("globalThis.__n = (globalThis.__n ?? 0) + 1; if (globalThis.__n === 1) throw new Error(\"Skipping is a display label\");\n//# sourceURL=bin");
+test("labels the row", work, { retry: 2 });

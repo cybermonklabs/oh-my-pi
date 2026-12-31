@@ -5,9 +5,12 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getProjectDir, isEnoent, pathIsWithin } from "@oh-my-pi/pi-utils";
+import { applyEntryPatches } from "../session/entry-patches";
 import { ANONYMIZED_REVIEW_NOTE, anonymizeSessionTranscripts } from "../session/session-anonymizer";
 import type { SessionEntry, SessionHeader } from "../session/session-entries";
 import { loadSessionFile } from "../session/session-loader";
+import { defaultSessionStorage, FileSessionStorage } from "../session/session-storage";
+import { applyToolResultPrunes } from "../session/tool-result-prunes";
 import { resolveSessionFileArg } from "./session-arg";
 import { CliUsageError } from "./usage-error";
 
@@ -27,13 +30,20 @@ export async function runAnonymizeCommand(args: AnonymizeCommandArgs): Promise<v
 		throw new CliUsageError(err instanceof Error ? err.message : String(err));
 	}
 	const outDir = path.resolve(args.out ?? `${path.basename(sourcePath, ".jsonl")}.anon`);
-	// Subagent transcripts sit next to the real file, not next to a symlink pointing at it.
-	const sourceReal = await fs.realpath(sourcePath);
-	if (!(await fs.stat(sourceReal)).isFile()) throw new CliUsageError(`${sourcePath} is not a session file`);
+	// Subagent transcripts sit next to the real file, not next to a symlink pointing at it. Any other store keeps its
+	// sessions under their paths as keys, with no symlinks and no local file to stat.
+	let sourceReal = sourcePath;
+	if (defaultSessionStorage() instanceof FileSessionStorage) {
+		sourceReal = await fs.realpath(sourcePath);
+		if (!(await fs.stat(sourceReal)).isFile()) throw new CliUsageError(`${sourcePath} is not a session file`);
+	}
 	const { entries: records, malformedRecords } = await loadSessionFile(sourceReal);
 	// The loader returns [] for a file without a valid session header.
 	const header = records.find((record): record is SessionHeader => record.type === "session");
 	if (!header) throw new CliUsageError(`${sourcePath} is not a valid session file`);
+	// The export redacts what prune and patch records hold, so their effects go inline first.
+	applyToolResultPrunes(records);
+	applyEntryPatches(records);
 	const result = await anonymizeSessionTranscripts({
 		header,
 		entries: records.filter((record): record is SessionEntry => record.type !== "session"),

@@ -155,11 +155,15 @@ export const stateDefs = {
 		"Saved model presets (sorted, project-layer presets included) and the active one; `active` is `null` when the session is on none or holds edits of its own.",
 	),
 	SessionState: {
-		"model?": "ModelInfo",
-		"thinkingLevel?": "ThinkingLevel",
+		"model?": doc("ModelInfo", "The model that serves the session: `requestedModel`, or a fallback of it."),
+		"thinkingLevel?": doc("ThinkingLevel", "The effort `model` runs at."),
+		"requestedModel?": doc(
+			"ModelInfo",
+			"The model the session asks for. It differs from `model` while a fallback serves; the session goes back to it.",
+		),
 		"configuredThinkingLevel?": doc(
 			"ConfiguredThinkingLevel",
-			"The user's thinking selector: `auto` while auto mode picks the effort, else `thinkingLevel`.",
+			"The user's thinking selector for `requestedModel`: `auto` while auto mode picks the effort.",
 		),
 		"thinkingLevels?": doc(
 			"ConfiguredThinkingLevel[]",

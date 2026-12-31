@@ -39,10 +39,12 @@ function assistantMessageLinkHrefs(message: AssistantMessage): string[] {
 	for (const content of message.content) {
 		if (content.type !== "text") continue;
 		const block: TextWithHrefs = content;
-		let memo = block[kHrefs];
+		// A cold body reads back from its store frozen, and a frozen block cannot hold the memo.
+		const cached = Object.isExtensible(block);
+		let memo = cached ? block[kHrefs] : undefined;
 		if (memo?.text !== block.text) {
 			memo = { text: block.text, hrefs: markdownLinkUrls(block.text) };
-			block[kHrefs] = memo;
+			if (cached) block[kHrefs] = memo;
 		}
 		for (const href of memo.hrefs) hrefs.add(href);
 	}

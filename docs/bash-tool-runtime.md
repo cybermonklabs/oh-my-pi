@@ -10,7 +10,7 @@ There are two different bash execution surfaces in coding-agent:
 
 1. **Tool-call surface** (`toolName: "bash"`): used when the model calls the bash tool.
    - Entry point: `BashTool.execute()`.
-   - Parameters include `command`, optional `timeout`, `pty` and `notify`. With `launch.enabled`, `name` and `ready` select supervised service execution. There is no model-facing `env` parameter.
+   - Parameters include `command`, optional `timeout`, `cwd`, `pty`, `async` and `notify`. With `launch.enabled`, `name` and `ready` select supervised service execution. There is no model-facing `env` parameter.
 2. **User bang-command surface** (`!cmd` from interactive input or RPC `bash` command): session-level helper path.
    - Entry point: `AgentSession.executeBash()`.
 
@@ -25,7 +25,8 @@ Set `bash.enabled: false` in settings to remove the model-facing `bash` tool fro
 `BashTool.execute()` currently handles input as follows:
 
 - trims service names and normalizes empty readiness fields,
-- extracts a leading single-line `cd <path> && ...` into the working directory, unless the path needs shell expansion,
+- extracts a leading single-line `cd <path> && ...` into `cwd` when `cwd` was not supplied, unless the path needs shell expansion,
+- `async: true` backgrounds a finite command at once; it is ignored with a notice for a named service, and makes `pty` ignored with a notice,
 - a nonblank `notify` subscribes to matching lines once backgrounded; it does not change execution mode,
 - rejects a `notify` regex that does not compile, or a session that cannot take its notices, before running anything,
 - passes `notify` with a service name to the launch broker, which reports the service's matching output,
@@ -33,7 +34,7 @@ Set `bash.enabled: false` in settings to remove the model-facing `bash` tool fro
 - a named service has no command timeout; readiness uses `ready.timeout`,
 - ignores `ready` without a nonblank `name`, adding a notice.
 
-There are no structured `head` or `tail` parameters. Command text is never rewritten for internal URLs. The embedded shell and its in-process coreutils resolve `scheme://` paths through an injected async filesystem (`InternalUrlFilesystem`) at the moment of each operation, so URLs built from variables, redirections, globs, and `cd` into a URL all work. File-backed schemes operate on their backing files, and `ln -s` from one to a host path stores the backing file's path; rendered resources are read-only. An external program has no view of that filesystem, so the program path, every argument (`skill://example-skill/tool.py`, `--index=skill://example-skill/data`), and the working directory it is spawned with are translated to the files they alias. Translation covers whole arguments and `--option=URL` values only; a bare scheme root (`local://`), a root followed by words (`skill:// external command`), and URLs embedded in other text stay literal, as do schemes the filesystem does not route (`https://`, `s3://`) and arguments naming a scheme that aliases no file (`omp://`, `history://`). A URL the provider rejects (an unknown skill, a path escaping its root) fails the command with the provider's error. External programs cannot start in a scheme that aliases no file, nor in a read-only one (`skill://`), since the child could write anywhere under its working directory; read-only is otherwise enforced only for builtins, so an external program handed a translated read-only path can still write it. `xargs`, `find -exec`/`-execdir`, and `ifne` run their commands through the shell's own dispatch in a subshell, so `… | xargs cat` reaches the in-process `cat` and its URL arguments. The finite-command routes also load configured direnv/devenv changes. SDK callers of the executor can supply an `env` overlay; the bash tool itself uses shell assignments for per-command variables.
+There are no structured `head` or `tail` parameters. Command text is never rewritten for internal URLs. The embedded shell and its in-process coreutils resolve `scheme://` paths through an injected async filesystem (`InternalUrlFilesystem`) at the moment of each operation, so URLs built from variables, redirections, globs, `cd`, and a URL `cwd` all work. File-backed schemes operate on their backing files, and `ln -s` from one to a host path stores the backing file's path; rendered resources are read-only. An external program has no view of that filesystem, so the program path, every argument (`skill://example-skill/tool.py`, `--index=skill://example-skill/data`), and the working directory it is spawned with are translated to the files they alias. Translation covers whole arguments and `--option=URL` values only; a bare scheme root (`local://`), a root followed by words (`skill:// external command`), and URLs embedded in other text stay literal, as do schemes the filesystem does not route (`https://`, `s3://`) and arguments naming a scheme that aliases no file (`omp://`, `history://`). A URL the provider rejects (an unknown skill, a path escaping its root) fails the command with the provider's error. External programs cannot start in a scheme that aliases no file, nor in a read-only one (`skill://`), since the child could write anywhere under its working directory; read-only is otherwise enforced only for builtins, so an external program handed a translated read-only path can still write it. `xargs`, `find -exec`/`-execdir`, and `ifne` run their commands through the shell's own dispatch in a subshell, so `… | xargs cat` reaches the in-process `cat` and its URL arguments. The finite-command routes also load configured direnv/devenv changes. SDK callers of the executor can supply an `env` overlay; the bash tool itself uses shell assignments for per-command variables.
 
 ### Approval policy
 
@@ -48,6 +49,8 @@ Whole-chain restrictions are scanned with deny precedence, even when a matching 
 After those checks, the chain receives an explicit `write`-tier allow only when every segment explicitly resolves to `allow`. If any segment is unmatched, bash retains its standalone `exec` tier with no explicit policy, so the generic approval resolver applies `tools.approval.bash` and then the active mode. Unmatched segments therefore inherit existing policy rather than always prompting.
 
 Literal quoted arguments are accepted, but expansions, assignments, other control operators, redirections, globbing, newlines, malformed syntax, and shell-state-changing builtins (`cd`, `source`, `eval`, and similar) do not qualify. These inputs retain legacy approval behavior. Critical destructive and remote-fetch-and-execute checks still inspect the whole raw and canonical input and its segments, so an allowed prefix cannot conceal a critical later segment. Approval does not rewrite execution: the shell receives the original command, preserving native `&&` short-circuiting.
+
+An explicit `cwd` argument is a directory change: approval judges and shows the call as `cd <cwd> && <command>`, so no `allow` rule approves it outright, and the prompt names the directory. Critical patterns still check the command itself.
 
 Pattern approval is not containment. Once approved, a process keeps the shell's ambient filesystem, network, and subprocess access. Interception and approval are also separate mechanisms: interception routes misuse toward dedicated tools; approval governs whether execution may proceed.
 
@@ -85,7 +88,7 @@ Named-service calls omit the rules whose suggested tool is `bash`, so service co
 
 ## 3) CWD validation and timeout resolution
 
-A hoisted host `cd` target is resolved relative to session cwd and validated via filesystem `stat`. A recognized internal-URL target is normalized and validated through `InternalUrlFilesystem`; the embedded shell enters it, and a service's or pty command's shell process starts in the session cwd and enters it from there.
+A host `cwd` is resolved relative to session cwd and validated via filesystem `stat`: an explicit `cwd` through `resolveToCwd`, where `/` names the workspace root, and a hoisted `cd` target as the shell would, where `/` is the filesystem root. A recognized internal-URL cwd is normalized and validated through `InternalUrlFilesystem`; the embedded shell enters it, and a service's or pty command's shell process starts in the session cwd and enters it from there.
 
 - missing path -> `ToolError("Working directory does not exist: ...")`
 - non-directory -> `ToolError("Working directory is not a directory: ...")`
@@ -216,7 +219,7 @@ A waiting interpreter serves a command for the same interpreter binary, options 
 - CPython before 3.10 and other implementations (PyPy), and a `python` that is a script (pyenv and asdf shims) or a program that starts another interpreter (mise shims);
 - interactive sessions (`-i`, `PYTHONINSPECT`, a terminal on stdin with no program), `-v`, `-x`, `-X importtime`, long options;
 - a program directory holding a module named like a preloaded one (`json.py`), and an import directory changed since the interpreter started (a `pip install`);
-- `ulimit` limits, and Linux while file-change tracking is on;
+- `ulimit` limits, and Linux while seccomp file-change tracking is on;
 - `PI_DISABLE_WARM_PYTHON=1` in the command's environment.
 
 At most two interpreters wait at a time; one unused for 10 minutes exits.
@@ -253,7 +256,9 @@ The per-command child environment is then built by `buildNonInteractiveEnv()` (`
 - locale pinned to `LANG=C.UTF-8`/`LC_ALL=C.UTF-8` (byte-order collation, `C` numbers and messages, UTF-8 text) over any inherited locale, unless the caller or direnv env sets `LANG` or an `LC_*` variable; macOS ships no `C.UTF-8`, so there `LANG` and every `LC_*` category are `C` except `LC_CTYPE=en_US.UTF-8`, under an empty `LC_ALL`; user `!` commands keep the inherited locale, with the UTF-8 default applied on Windows only when none is set,
 - on Windows, Python UTF-8 stdio defaults (`PYTHONIOENCODING`, `PYTHONUTF8`) are added when neither is inherited or passed.
 
-Without seccomp file tracking (macOS, Windows), the shell adds the hook that reports what a launched Python, Node or Bun changes to `PYTHONPATH`, `NODE_OPTIONS` and `BUN_OPTIONS` of each program it starts, on top of the program's own values. The shell's variables never show it, and `unset PI_TOUCH_HOOK` launches the rest of the command without it.
+Without seccomp file tracking (macOS, Windows, or Linux with `bash.seccompTracking: false`), the shell adds the hook that reports what a launched Python, Node or Bun changes to `PYTHONPATH`, `NODE_OPTIONS` and `BUN_OPTIONS` of each program it starts, on top of the program's own values. The shell's variables never show it, and `unset PI_TOUCH_HOOK` launches the rest of the command without it.
+
+Seccomp file tracking installs a filter on each program the shell launches, and the filter sets `no_new_privs` for that program and every process it starts: a set-user-ID program in that tree (a `sudo` that Python, `make` or `mise` starts) runs without its privileges. With `bash.seccompTracking: false`, or `PI_DISABLE_SECCOMP_TRACKING` on in omp's own environment, each command's environment gets `PI_DISABLE_SECCOMP_TRACKING=1` and the preload hook, and the shell installs no filter on a launch that carries both. An inline or exported `PI_DISABLE_SECCOMP_TRACKING=1` under `bash.seccompTracking: true`, or a launch after `unset PI_TOUCH_HOOK`, keeps the filter, so its writes stay recorded. The cost of turning the filter off: only the shell's own builtins and redirections and the Python, Node and Bun it launches report their writes; writes by every other program (git, compilers, formatters, `make` recipes, Go and other static binaries, C code inside Python) are no longer recorded in the run's changes or the change journal, and commit drafts never preselect them.
 
 ## Streaming and cancellation
 
@@ -329,13 +334,13 @@ For non-PTY foreground execution, `BashTool` passes an `onPreview` callback to `
 
 For PTY execution, live rendering is handled by custom UI overlay, not by `onUpdate` text chunks.
 
-An ordinary command stays inline for up to 60 s (or until 1 s before its deadline). With a free slot, a command that outlasts the window returns a running job ID and later its result. A steer or an approval prompt may background it early. Print/JSON without async wake keeps ordinary commands inline. A foreground PTY stays attached.
+An ordinary command stays inline for up to 60 s (or until 1 s before its deadline). With a free slot, a command that outlasts the window returns a running job ID and later its result. `async: true` returns that job at once; at the job limit it fails instead of running inline. A steer or an approval prompt may background a command early. Print/JSON without async wake keeps ordinary commands inline. A foreground PTY stays attached.
 
 In the embedded shell, `a & b & echo started` returns the launcher’s output and status, plus one `proc://` ID per still-live child. Pipelines and compound commands are jobs, not one row per stage. An in-command `wait` that finishes leaves no new job. `disown` and `nohup` do not hide children. `wait` observes the jobs owned by the caller; `write proc://<id>/kill` cancels only that tree. A timer-promoted command publishes its children before its own completion. At the job limit the shell refuses the extra launch instead of losing track of it. Eval `sh()` uses the same child publication while continuing to wait for the root command.
 
 An omitted `timeout` limits the root command to 300 s by default. Surviving children are observed without a run hold, subject only to a positive `tools.maxTimeout`. A positive explicit timeout gives each child the time remaining on the launching command. Strict workers (cannot hand off their jobs) give all survivors the finite command budget and reject explicitly unbounded unnamed work. Other workers can hand their running bash jobs to the parent. Quick, unattended successes need not start a turn; `wait` and `proc://` still expose the outcome.
 
-On an interactive host, unregistered children survive turns but end with the session, `nohup` included. A non-interactive host does not issue leftover notices or kill children at disconnect, and no shell child keeps its final answer open. An external program started with `&` can keep running after omp exits; it does not need `nohup`. Redirect its output to a file if it will keep writing.
+On an interactive host, unregistered children survive turns but end with the session, `nohup` included. With `bash.reapBackground: false`, an interactive host skips the leftover process scan and the leftover notices, and kills none of them when the session ends or is replaced: a tracked `&` child's job row closes and its process keeps running. The session's shell is kept while one of its jobs runs an external process or a nested shell (`sh -c`); a job that runs only shell builtins, such as a loop around the builtin `sleep`, ends with the shell. A non-interactive host does not issue leftover notices or kill children at disconnect, and no shell child keeps its final answer open. An external program started with `&` can keep running after omp exits; it does not need `nohup`. Redirect its output to a file if it will keep writing.
 
 Shell loops and bare `sh -c` normally run inside omp’s embedded shell and stop when omp exits. To keep a loop running on POSIX, launch a separate OS shell, for example `/bin/sh -c 'while ./step; do sleep 1; done' >run.log 2>&1 &`. Use `name` for a supervised service in a durable workspace.
 

@@ -561,6 +561,44 @@ describe("session secret boundaries", () => {
 		expect(prompt).not.toContain(SECRET);
 	});
 
+	it("sends no side request when the session closes while an extension still prepares it", async () => {
+		const model = createMockModel({ handler: { content: ["Answer"] } });
+		const preparing = Promise.withResolvers<void>();
+		const prepared = Promise.withResolvers<void>();
+		const target = await openSession(model, {}, [], undefined, [
+			pi => {
+				pi.on("context", async () => {
+					preparing.resolve();
+					await prepared.promise;
+				});
+			},
+		]);
+		await target.registerNamedSecret(NAMED_ATOM.id, SECRET);
+		const outcome = target.runEphemeralTurn({ promptText: `Where is ${SECRET} used?` }).then(
+			result => result.replyText,
+			(error: Error) => error.message,
+		);
+		await preparing.promise;
+		await target.dispose();
+		prepared.resolve();
+
+		expect(await outcome).toBe("Session disposed during ephemeral turn.");
+		expect(model.calls.map(call => JSON.stringify(call.context.messages))).toEqual([]);
+	});
+
+	it("still masks a secret in a session that its host prompts again after closing it", async () => {
+		const model = createMockModel({ handler: { content: ["Answer"] } });
+		const target = await openSession(model);
+		await target.registerNamedSecret(NAMED_ATOM.id, SECRET);
+		await target.dispose();
+		await target.prompt(`Rotate ${SECRET} now.`);
+
+		expect(model.calls).toHaveLength(1);
+		const prompt = JSON.stringify(model.calls[0]?.context.messages);
+		expect(prompt).not.toContain(SECRET);
+		expect(prompt).toContain("Rotate $$SEC1$$ now.");
+	});
+
 	it.each(["auto", "on"] as const)("scans unregistered environment secrets only in on mode (%s)", async mode => {
 		const previous = process.env.TEST_API_KEY;
 		process.env.TEST_API_KEY = SECRET;

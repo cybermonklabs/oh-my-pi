@@ -58,6 +58,11 @@ export interface TunnelFetchTarget {
 	 * Optional sub-pool key within `(url, sessionId)` (see {@link DeltaTunnelScope.lane}).
 	 */
 	lane?: string;
+	/**
+	 * Runs as the last step before a request's frames go on the socket, after any wait for the connection, its
+	 * `HELLO` and the encoding. Throwing refuses that attempt with nothing sent.
+	 */
+	beforeSend?: () => void;
 }
 
 /**
@@ -145,6 +150,7 @@ export function tunnelFetch(
 			// The session keeps these bytes as its anchor and zeroes them later, so they must be its own.
 			body: typeof rawBody === "string" ? TEXT_ENCODER.encode(rawBody) : rawBody.slice(),
 			signal: init.signal ?? undefined,
+			beforeSend: target.beforeSend,
 		});
 		if (!response) return base(input, init);
 		const bodiless = response.status === 204 || response.status === 205 || response.status === 304;

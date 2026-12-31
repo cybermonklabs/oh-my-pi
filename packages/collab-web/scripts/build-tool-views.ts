@@ -6,6 +6,7 @@
  * hosts such as editor extensions can render tool cards the way omp does.
  */
 import * as path from "node:path";
+import { clientBundlePlugins } from "@oh-my-pi/omp-stats/client-bundle";
 
 const collabDir = path.join(import.meta.dir, "..");
 const defaultOutFile = path.join(collabDir, "../coding-agent/dist/tool-views.js");
@@ -18,6 +19,7 @@ export async function buildToolViews(outFile: string = defaultOutFile): Promise<
 		format: "iife",
 		minify: true,
 		define: { "process.env.NODE_ENV": JSON.stringify("production") },
+		plugins: clientBundlePlugins,
 	});
 	if (!result.success) throw new AggregateError(result.logs, "Tool views bundle failed");
 

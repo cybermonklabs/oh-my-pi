@@ -192,7 +192,10 @@ export function inspectorPreview(
 				[
 					"Health",
 					[
-						{ s: MCP_HEALTH_STYLE[state], t: `${glyph(MCP_HEALTH_GLYPH[state])} ${mcpHealthLabel(state)}` },
+						{
+							s: MCP_HEALTH_STYLE[state],
+							t: `${glyph(MCP_HEALTH_GLYPH[state])} ${mcpHealthLabel(state, snap?.dormant)}`,
+						},
 						{ s: "muted", t: `  ${snap?.transport ?? "stdio"}` },
 					],
 				],

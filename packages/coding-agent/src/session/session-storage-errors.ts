@@ -8,6 +8,16 @@ export function enoent(p: string): NodeJS.ErrnoException {
 	return err;
 }
 
+/** Node-shaped `EEXIST` error for a destination path a refusing rename found taken. */
+export function eexist(p: string): NodeJS.ErrnoException {
+	const err = new Error(`EEXIST: file already exists, rename to '${p}'`) as NodeJS.ErrnoException;
+	err.code = "EEXIST";
+	err.errno = -17;
+	err.path = p;
+	err.syscall = "rename";
+	return err;
+}
+
 /** Node-shaped `ENOTDIR` error for a regular file where a directory component is required. */
 export function enotdir(p: string): NodeJS.ErrnoException {
 	const err = new Error(`ENOTDIR: not a directory, open '${p}'`) as NodeJS.ErrnoException;
@@ -16,4 +26,26 @@ export function enotdir(p: string): NodeJS.ErrnoException {
 	err.path = p;
 	err.syscall = "open";
 	return err;
+}
+
+/**
+ * A synchronous call of an indexed session storage on a path or directory it
+ * has not loaded (see `IndexedSessionStorage.refresh` with a scope): the
+ * storage cannot tell whether the path exists, so it refuses rather than
+ * answer "absent", an answer a caller could act on by overwriting a stored
+ * file. `path` is the path or directory named, `undefined` for a call that
+ * needs every path the store holds (`listAllSync`).
+ */
+export class SessionIndexScopeError extends Error {
+	readonly path: string | undefined;
+
+	constructor(path: string | undefined) {
+		super(
+			path === undefined
+				? "Session storage has not loaded every path it holds: refresh it without a scope first"
+				: `Session storage has not loaded ${path}: refresh it with that path or its directory first`,
+		);
+		this.name = "SessionIndexScopeError";
+		this.path = path;
+	}
 }

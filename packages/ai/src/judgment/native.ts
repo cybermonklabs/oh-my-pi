@@ -31,15 +31,18 @@ import {
 	resolveJudgmentImageInput,
 } from "@oh-my-pi/pi-catalog/compat/judgment-images";
 import { resolveJudgmentBasePath, resolveJudgmentQuestionsMax } from "@oh-my-pi/pi-catalog/compat/judgment-questions";
+import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { TYPESAFE_DEFAULT_BASE_URL } from "@oh-my-pi/pi-catalog/discovery";
 import type { Api, FetchImpl } from "@oh-my-pi/pi-catalog/types";
 import { parseGitHubCopilotApiKey } from "@oh-my-pi/pi-catalog/wire/github-copilot";
 import { $env, isRecord, parseImageMetadata, tryParseJson } from "@oh-my-pi/pi-utils";
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { assertModelCallAllowed } from "../model-call-guard";
 import { validateImageInput } from "../images/shared";
 import { resolveCopilotRequestIdentity, resolveGitHubCopilotBaseUrl } from "../providers/github-copilot-headers";
 import { withInferenceUserAgent } from "../providers/inference-headers";
+import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
 import { redactSensitiveInObject } from "../providers/transform-messages";
 import type { ImageContent, Model, Usage } from "../types";
 import { getRetryAfterMsFromHeaders } from "../utils/retry-after";
@@ -236,6 +239,13 @@ export interface NativeJudgeOptions extends NativeJudgeConnection {
 	imageInput?: JudgmentImageInput;
 	/** Fields merged over every encoded request body (e.g. OpenRouter `provider` routing preferences). */
 	extraBody?: Record<string, unknown>;
+	/** The catalog model the judge calls: the model-call guards read it (`addModelCallGuard`). Unset: none is asked. */
+	catalogModel?: Model;
+	/**
+	 * Whether a variable sent this judge's requests away from the vendor's own
+	 * address; such a judge, given no fetch, trusts the `NODE_EXTRA_CA_CERTS` CA.
+	 */
+	redirected?: boolean;
 }
 
 /** Per-call options for {@link NativeJudge.judge}. */
@@ -421,6 +431,7 @@ export class NativeJudge implements Judge {
 	readonly #maxQuestions: number | undefined;
 	readonly #imageInput: JudgmentImageInput | undefined;
 	readonly #extraBody: Record<string, unknown> | undefined;
+	readonly #catalogModel: Model | undefined;
 
 	constructor(options: NativeJudgeOptions) {
 		this.#apiKey = options.apiKey;
@@ -431,7 +442,7 @@ export class NativeJudge implements Judge {
 		this.#basePath = options.basePath ?? "";
 		this.model = options.model ?? typesafeModel();
 		this.#headers = options.headers;
-		this.#fetch = options.fetch ?? fetch;
+		this.#fetch = vendorRequestFetch(options.fetch, options.redirected ?? false);
 		this.#timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 		if (options.maxQuestions !== undefined && !(Number.isInteger(options.maxQuestions) && options.maxQuestions > 0)) {
 			throw new RangeError(`NativeJudge maxQuestions must be a positive integer, got ${options.maxQuestions}`);
@@ -439,6 +450,7 @@ export class NativeJudge implements Judge {
 		this.#maxQuestions = options.maxQuestions;
 		this.#imageInput = options.imageInput;
 		this.#extraBody = options.extraBody;
+		this.#catalogModel = options.catalogModel;
 		const optedIntoImages = options.supportsImages ?? this.#wire.imagesRequireOptIn !== true;
 		if (this.#wire.images !== undefined && optedIntoImages) this.supportsImages = true;
 		this.label = `${this.provider}/${this.model}`;
@@ -448,6 +460,7 @@ export class NativeJudge implements Judge {
 		request: JudgmentRequest<Q>,
 		options?: NativeJudgeCallOptions,
 	): Promise<JudgmentResult<Q>> {
+		if (this.#catalogModel) assertModelCallAllowed(this.#catalogModel);
 		// The state goes to the wire as is, past the message transforms that redact chat requests.
 		const redacted = redactSensitiveInObject(request.state);
 		if (redacted.changed) request = { ...request, state: redacted.result as JudgmentState };
@@ -568,7 +581,7 @@ export class NativeJudge implements Judge {
 		const signal = options?.signal;
 		const { payload, headers } = await withAuth(
 			this.#apiKey,
-			key => this.#attempt(body, key, signal, requestHeaders),
+			key => this.#attempt(body, key, signal, requestHeaders, options?.beforeDispatch),
 			{ signal },
 		);
 		const decoded = this.#wire.decode(payload, request);
@@ -637,6 +650,7 @@ export class NativeJudge implements Judge {
 		key: string,
 		signal: AbortSignal | undefined,
 		requestHeaders: Readonly<Record<string, string>> | undefined,
+		hold: JudgeOptions["beforeDispatch"],
 	): Promise<{ payload: unknown; headers: Headers }> {
 		const endpoint = this.#endpoint(key);
 		const target = this.#wire.target(`${endpoint.baseUrl}${this.#basePath}`, this.model, endpoint.key);
@@ -652,6 +666,10 @@ export class NativeJudge implements Judge {
 		if (this.provider === "github-copilot") applyCopilotIdentity(headers, requestHeaders);
 		for (let attempt = 0; ; attempt++) {
 			signal?.throwIfAborted();
+			// Each attempt, retries included, waits on the caller's hold (a process pause) before it is sent.
+			await hold?.();
+			signal?.throwIfAborted();
+			if (this.#catalogModel) assertModelCallAllowed(this.#catalogModel);
 			const timeout = AbortSignal.timeout(this.#timeoutMs);
 			let response: Response;
 			try {
@@ -678,7 +696,8 @@ export class NativeJudge implements Judge {
 			const transient =
 				(response.status === 408 || response.status === 429 || response.status >= 500) &&
 				!isGatewayCredentialsExhausted(error);
-			if (!transient || attempt + 1 >= MAX_ATTEMPTS) throw error;
+			// A gateway can relay a content refusal as a 5xx.
+			if (!transient || AIError.isCyberPolicyRefusal(text) || attempt + 1 >= MAX_ATTEMPTS) throw error;
 			await Bun.sleep(backoffMs(attempt, response.headers));
 		}
 	}
@@ -712,6 +731,7 @@ function applyCopilotIdentity(
  * @throws ConfigurationError when the model's API is not a judgment API.
  */
 export function createNativeJudge(model: Model, connection: NativeJudgeConnection): NativeJudge {
+	model = withOpenAIVendorBaseUrl(model);
 	if (!isJudgmentApi(model.api)) {
 		throw new AIError.ConfigurationError(`${model.provider}/${model.id} does not answer native judgments`);
 	}
@@ -726,6 +746,8 @@ export function createNativeJudge(model: Model, connection: NativeJudgeConnectio
 		supportsImages: nativeJudgmentSupportsImages(model),
 		imageInput: resolveJudgmentImageInput(model),
 		extraBody: openRouterDecisionsBody(model),
+		catalogModel: model,
+		redirected: isRedirectedOpenAIModel(model),
 	});
 }
 

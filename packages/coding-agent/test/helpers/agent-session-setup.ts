@@ -6,6 +6,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { AdvisorToolFactory } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
 
 export const ZERO_USAGE = {
@@ -96,4 +97,18 @@ export function activateTodoTool(session: AgentSession, cwd: string): void {
 /** Advisor tools that hand every advisor the same fixture instances; for mocks whose state does not matter. */
 export function fixedAdvisorTools(...tools: AgentTool[]): AdvisorToolFactory {
 	return { names: () => tools.map(tool => tool.name), create: () => ({ tools }) };
+}
+
+/** Session storage of a process that may not write the session another omp process owns. */
+export class OwnedElsewhereStorage extends FileSessionStorage {
+	readonly #ownedId: string;
+
+	constructor(ownedId: string) {
+		super();
+		this.#ownedId = ownedId;
+	}
+
+	override claimSession(sessionId: string, sessionPath: string): (() => void) | null {
+		return sessionId === this.#ownedId ? null : super.claimSession(sessionId, sessionPath);
+	}
 }

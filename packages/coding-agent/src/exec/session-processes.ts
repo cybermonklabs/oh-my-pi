@@ -14,12 +14,17 @@
  * of its own ({@link detachedItself}) only inherited the tag: it and the root above it are left
  * alone. The shared omp daemon and the units it starts for a bash call never carry it
  * ({@link withoutBashSession}).
+ *
+ * Every process-table read here goes through the native `*Async` exports, which run on the
+ * native blocking pool: a scan reads files of every process on the host, and one read can wait
+ * on the kernel for seconds (on a host with thousands of workqueue threads), which on the JS
+ * thread would hold the whole UI.
  */
 import {
 	type HeldProcess,
-	killProcessFamily,
-	listProcessesWithEnvPrefix,
-	processInfo,
+	killProcessFamilyAsync,
+	listProcessesWithEnvPrefixAsync,
+	processInfoAsync,
 	type TaggedProcess,
 } from "@oh-my-pi/pi-natives";
 
@@ -66,20 +71,22 @@ export interface LeftoverProcess {
  * before any root is chosen: pids that keep changing (a running job's externals) and were
  * started during the scan go through the same ancestry checks as the rest.
  */
-export function listLeftoverProcesses(
+export async function listLeftoverProcesses(
 	sessionId: string,
 	held: readonly HeldProcess[],
 	excludedPids: Iterable<number>,
 	excludedAfterScan: () => Iterable<number>,
-): LeftoverProcess[] {
+): Promise<LeftoverProcess[]> {
 	if (!sessionId) return [];
-	const procs = ownedTagged(sessionId, listProcessesWithEnvPrefix(BASH_SESSION_ENV, `${sessionId}@`));
+	const excluded = new Set(excludedPids);
+	const tagged = await listProcessesWithEnvPrefixAsync(BASH_SESSION_ENV, `${sessionId}@`);
+	// Read at once: a job's child that the table holds can end, and leave the job's pids, while the lookups below run.
+	for (const pid of excludedAfterScan()) excluded.add(pid);
+	const procs = await ownedTagged(sessionId, tagged);
 	const seen = new Set(procs.map(proc => proc.pid));
 	const unseen = held.filter(proc => !seen.has(proc.pid)).map(proc => proc.pid);
-	if (unseen.length > 0) procs.push(...processInfo(unseen));
+	if (unseen.length > 0) procs.push(...(await processInfoAsync(unseen)));
 	const detached = new Set(held.filter(proc => proc.detached).map(proc => proc.pid));
-	const excluded = new Set(excludedPids);
-	for (const pid of excludedAfterScan()) excluded.add(pid);
 	const ownTag = bashSessionTag(sessionId);
 	for (const proc of procs) if (detachedItself(proc, ownTag)) excluded.add(proc.pid);
 	// Real ppids for pids the env scan misses (macOS hides the env of Apple-signed binaries),
@@ -93,7 +100,7 @@ export function listLeftoverProcesses(
 		while (frontier.size > 0) {
 			frontier = new Set([...frontier].filter(pid => !attempted.has(pid)));
 			for (const pid of frontier) attempted.add(pid);
-			for (const proc of processInfo([...frontier])) {
+			for (const proc of await processInfoAsync([...frontier])) {
 				known.set(proc.pid, proc.ppid);
 				realPpids.set(proc.pid, proc.ppid);
 				if (proc.ppid > 1 && proc.ppid !== proc.pid && !known.has(proc.ppid)) frontier.add(proc.ppid);
@@ -118,13 +125,13 @@ function detachedItself(proc: TaggedProcess, ownTag: string): boolean {
  * The processes of `tagged` (scanned for `sessionId`'s tag prefix) this omp process owns: those
  * its own bash calls tagged, and those whose tagging omp is gone. A tag's owner is live while a
  * process holds its pid that started no later than the tagged process; one started after it took
- * a reused pid. `lookup` resolves the owner pids ({@link processInfo}).
+ * a reused pid. `lookup` resolves the owner pids ({@link processInfoAsync}).
  */
-export function ownedTagged(
+export async function ownedTagged(
 	sessionId: string,
 	tagged: readonly TaggedProcess[],
-	lookup: (pids: number[]) => TaggedProcess[] = processInfo,
-): TaggedProcess[] {
+	lookup: (pids: number[]) => Promise<TaggedProcess[]> = processInfoAsync,
+): Promise<TaggedProcess[]> {
 	const prefix = `${sessionId}@`;
 	const ownerOf = (proc: TaggedProcess): number | undefined => {
 		const owner = proc.envValue?.startsWith(prefix) ? proc.envValue.slice(prefix.length) : "";
@@ -135,7 +142,7 @@ export function ownedTagged(
 		const owner = ownerOf(proc);
 		if (owner !== undefined && owner !== process.pid) foreign.add(owner);
 	}
-	const holders = new Map(foreign.size > 0 ? lookup([...foreign]).map(proc => [proc.pid, proc]) : []);
+	const holders = new Map(foreign.size > 0 ? (await lookup([...foreign])).map(proc => [proc.pid, proc]) : []);
 	return tagged.filter(proc => {
 		const owner = ownerOf(proc);
 		if (owner === undefined) return false;
@@ -204,6 +211,6 @@ export function leftoverRoots(
 }
 
 /** SIGKILL all owned, unregistered leftover families, irrespective of SIGHUP disposition. */
-export function killLeftoverProcesses(leftovers: readonly LeftoverProcess[]): number {
-	return leftovers.length ? killProcessFamily(leftovers.map(proc => proc.pid)) : 0;
+export async function killLeftoverProcesses(leftovers: readonly LeftoverProcess[]): Promise<number> {
+	return leftovers.length ? await killProcessFamilyAsync(leftovers.map(proc => proc.pid)) : 0;
 }

@@ -35,6 +35,7 @@
  * publisher reports. A closed mirror keeps its last state, rejects commands
  * with an error naming the worker, and treats `dispose` as already done.
  */
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import { type AgentMessage, type AgentTool, ThinkingLevel, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type { Effort, ImageContent, Model, ServiceTier, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
 import { AUTO_THINKING } from "../thinking/levels";
@@ -70,6 +71,7 @@ import {
 	type TemporaryModelOptions,
 	type ToolExecutionUpdateEvent,
 } from "../session/agent-session-handle";
+import { settingsStoreMask } from "../secrets/session-store-mask";
 import type {
 	AgentSessionDisposeOptions,
 	AsyncJobInspection,
@@ -150,12 +152,14 @@ export function emptyMirrorState(): SessionMirrorState {
 		isStreaming: false,
 		runStartedAt: undefined,
 		ircWakesPending: false,
+		turnInFlight: false,
 		hasPendingWake: false,
 		ircQueuedFrom: [],
 		isPaused: false,
 		streamMessage: null,
 		pendingToolCalls: [],
 		model: undefined,
+		requestedModel: undefined,
 		servingModel: undefined,
 		thinkingLevel: undefined,
 		sessionFile: undefined,
@@ -305,6 +309,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly #holds = new Set<() => void>();
 	/** The `wait`s of {@link dispose} calls; the first to abort drops {@link #holds}. Watched while any is held. */
 	readonly #abandonOn = new Set<AbortSignal>();
+	/** Prompts, steers, resumes and retries asked through this handle that have not returned (see {@link turnInFlight}). */
+	#turnCalls = 0;
 	readonly #modelRegistry: ModelRegistry | undefined;
 	readonly #asyncJobs: AsyncJobManagerApi | undefined;
 	readonly #agentRegistry: AgentRegistryApi | undefined;
@@ -339,6 +345,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly #listeners = new Set<AgentSessionEventListener>();
 	readonly #runStateListeners = new Set<(state: SessionRunState) => void>();
 	readonly #speculationStateListeners = new Set<() => void>();
+	readonly #wakeStateListeners = new Set<() => void>();
 	#closed: string | undefined;
 
 	constructor(init: RemoteAgentSessionInit) {
@@ -418,6 +425,8 @@ export class RemoteAgentSession implements AgentViewSession {
 			putBlob: (data: Buffer, options?: BlobPutOptions): Promise<BlobPutResult> => blobs().put(data, options),
 			putBlobSync: (data: Buffer, options?: BlobPutOptions): BlobPutResult => blobs().putSync(data, options),
 			getArtifactPath: id => this.#command("getArtifactPath", id),
+			// Built here from the main-side settings: a mask is compiled regexes and never crosses threads.
+			storeMask: () => settingsStoreMask(this.settings, this.#state.cwd),
 		};
 	}
 
@@ -452,6 +461,21 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#state.ircWakesPending;
 	}
 
+	get turnInFlight(): boolean {
+		return this.#turnCalls > 0 || this.#state.turnInFlight || this.#state.isStreaming;
+	}
+
+	async ircWakesPendingNow(): Promise<boolean> {
+		// Gone with its home worker: nothing there runs a wake any more.
+		if (this.#closed !== undefined) return false;
+		try {
+			return await this.#command("ircWakesPendingNow");
+		} catch (error) {
+			if (error instanceof RpcClosedError) return false;
+			throw error;
+		}
+	}
+
 	get hasPendingWake(): boolean {
 		const pending = this.#state.pendingWake;
 		return typeof pending === "boolean"
@@ -469,6 +493,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	get model(): Model | undefined {
 		return this.#state.model;
+	}
+
+	get requestedModel(): Model | undefined {
+		return this.#state.requestedModel;
 	}
 
 	get thinkingLevel(): ThinkingLevel | undefined {
@@ -626,6 +654,8 @@ export class RemoteAgentSession implements AgentViewSession {
 		return buildSessionContext(this.#entries, this.#entryIndex.leafId(), this.#entryIndex.entriesById(), {
 			transcript: true,
 			collapseCompactedHistory: options?.collapseCompactedHistory,
+			transcriptHistoryMessages: options?.transcriptHistoryMessages,
+			transcriptRunningJobs: options?.transcriptRunningJobs,
 			includeLiveTranscript: options?.includeLiveTranscript,
 			inFlightToolCallIds: keepLive ? this.#runToolCallIds : undefined,
 			resolveFrameData: data => lazyImageDataSync(blobs(), data),
@@ -874,11 +904,11 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	resume(): Promise<void> {
-		return this.#command("resume");
+		return this.#turnCall(this.#command("resume"));
 	}
 
 	retry(): Promise<boolean> {
-		return this.#command("retry");
+		return this.#turnCall(this.#command("retry"));
 	}
 
 	abortRetry(): void {
@@ -939,6 +969,17 @@ export class RemoteAgentSession implements AgentViewSession {
 		};
 	}
 
+	/**
+	 * Told when a patch from the home worker changes `ircWakesPending`, the pending wake or the home's turn state, and
+	 * when the last turn call asked through this handle returns.
+	 */
+	subscribeWakeState(listener: () => void): () => void {
+		this.#wakeStateListeners.add(listener);
+		return () => {
+			this.#wakeStateListeners.delete(listener);
+		};
+	}
+
 	deliverIrcMessage(msg: IrcMessage): Promise<"injected" | "woken"> {
 		return this.#command("deliverIrcMessage", msg);
 	}
@@ -949,11 +990,24 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	prompt(text: string, options?: PromptOptions): Promise<boolean> {
-		return this.#command("prompt", text, options);
+		return this.#turnCall(this.#command("prompt", text, options));
 	}
 
 	steer(text: string, images?: ImageContent[], options?: SteerOptions): Promise<void> {
-		return this.#command("steer", text, images, options);
+		return this.#turnCall(this.#command("steer", text, images, options));
+	}
+
+	/**
+	 * Count `call`, which asks the home for a turn, until it returns. The home publishes the run it starts before its
+	 * answer, but a park on this thread must not dispose the session while the call is still on its way.
+	 */
+	async #turnCall<T>(call: Promise<T>): Promise<T> {
+		this.#turnCalls++;
+		try {
+			return await call;
+		} finally {
+			if (--this.#turnCalls === 0) this.#notifyWakeState();
+		}
 	}
 
 	abort(options?: SessionAbortOptions): Promise<void> {
@@ -1019,6 +1073,24 @@ export class RemoteAgentSession implements AgentViewSession {
 		if (this.#closed !== undefined) return;
 		this.#state = { ...this.#state, ...patch };
 		if (patch.pendingToolCalls) this.#pendingToolCalls = new Set(patch.pendingToolCalls);
+		if (
+			patch.ircWakesPending !== undefined ||
+			patch.pendingWake !== undefined ||
+			patch.turnInFlight !== undefined ||
+			patch.isStreaming !== undefined
+		) {
+			this.#notifyWakeState();
+		}
+	}
+
+	#notifyWakeState(): void {
+		notifyObservers(
+			[...this.#wakeStateListeners],
+			listener => listener(),
+			error => {
+				logger.warn("RemoteAgentSession wake-state listener threw", { key: this.instanceKey, error });
+			},
+		);
 	}
 
 	#emitSpeculationChange(): void {
@@ -1101,17 +1173,13 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	#dispatch(event: AgentSessionEvent): void {
-		// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: the loop body may add or remove listeners
-		for (const listener of [...this.#listeners]) {
-			try {
-				listener(event);
-			} catch (error) {
-				logger.warn("RemoteAgentSession listener threw", {
-					key: this.instanceKey,
-					error: error instanceof Error ? error.message : String(error),
-				});
-			}
-		}
+		notifyObservers(
+			[...this.#listeners],
+			listener => listener(event),
+			error => {
+				logger.warn("RemoteAgentSession listener threw", { key: this.instanceKey, error });
+			},
+		);
 	}
 
 	/**
@@ -1131,17 +1199,13 @@ export class RemoteAgentSession implements AgentViewSession {
 	/** Bridge only: report a run-state transition to run-state subscribers. */
 	applyRunState(state: SessionRunState): void {
 		if (this.#closed !== undefined) return;
-		// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: the loop body may add or remove listeners
-		for (const listener of [...this.#runStateListeners]) {
-			try {
-				listener(state);
-			} catch (error) {
-				logger.warn("RemoteAgentSession run-state listener threw", {
-					key: this.instanceKey,
-					error: error instanceof Error ? error.message : String(error),
-				});
-			}
-		}
+		notifyObservers(
+			[...this.#runStateListeners],
+			listener => listener(state),
+			error => {
+				logger.warn("RemoteAgentSession run-state listener threw", { key: this.instanceKey, error });
+			},
+		);
 	}
 
 	/**
@@ -1155,6 +1219,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#state = {
 			...this.#state,
 			isStreaming: false,
+			turnInFlight: false,
 			runStartedAt: undefined,
 			pendingWake: false,
 			streamMessage: null,
@@ -1168,6 +1233,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#listeners.clear();
 		this.#runStateListeners.clear();
 		this.#speculationStateListeners.clear();
+		this.#wakeStateListeners.clear();
 	}
 
 	/** A forwarded event as it happened at home: a stream patch applies to the message received last. */

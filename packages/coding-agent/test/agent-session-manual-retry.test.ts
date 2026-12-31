@@ -7,7 +7,13 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { getLeftOutTurns, withLeftOutTurns } from "@oh-my-pi/pi-coding-agent/session/left-out-turns";
+import {
+	convertToLlm,
+	kPersistedSessionEntryId,
+	type PersistedAssistantMessage,
+	USER_INTERRUPT_LABEL,
+} from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
@@ -35,7 +41,13 @@ const abortedBoundary = () =>
 	assistant({ content: [{ type: "text", text: "" }], stopReason: "aborted", errorMessage: "Interrupted by user" });
 
 /** Esc during tool execution: the tool-calling turn, its result, then the aborted boundary. */
-function interruptedToolTurn(name: string, args: Record<string, unknown>, resultText: string, isError = true) {
+function interruptedToolTurn(
+	name: string,
+	args: Record<string, unknown>,
+	resultText: string,
+	isError = true,
+	details?: Record<string, unknown>,
+) {
 	return [
 		assistant({ content: [{ type: "toolCall", id: "call_1", name, arguments: args }], stopReason: "toolUse" }),
 		{
@@ -44,6 +56,7 @@ function interruptedToolTurn(name: string, args: Record<string, unknown>, result
 			toolName: name,
 			content: [{ type: "text", text: resultText }],
 			isError,
+			details,
 			timestamp: Date.now(),
 		},
 		abortedBoundary(),
@@ -79,6 +92,22 @@ type StartOptions = Pick<AgentOptions, "getToolChoice" | "convertToLlm"> & {
 	messages?: AgentMessage[];
 	sessionManager?: SessionManager;
 };
+
+/** Custom rows a run took as its input before a gate stopped it ahead of its first request, so no answer follows. */
+const STARTED_TURN_ROWS = [
+	["a rule injection", "ttsr-injection", "Output interrupted: violated user-defined rule."],
+	["a background result", "async-result", "Background job bg_1 finished: build ok"],
+] as const;
+
+const startedTurnRow = (customType: string, content: string): AgentMessage => ({
+	role: "custom",
+	customType,
+	content,
+	display: false,
+	attribution: "agent",
+	startedTurn: true,
+	timestamp: Date.now(),
+});
 
 describe("AgentSession manual retry", () => {
 	const authStorage = createInMemoryAuthStorage();
@@ -122,6 +151,138 @@ describe("AgentSession manual retry", () => {
 		await session.prompt(text);
 		await session.waitForIdle();
 	}
+
+	it("removes only the selected one of two equal failures whose text differs from the stored one", async () => {
+		const manager = SessionManager.inMemory();
+		const task = { role: "user", content: "retry the latest failure", timestamp: 1 } as const;
+		manager.appendMessage(task);
+		const failed = assistant({
+			content: [{ type: "text", text: "masked partial reply" }],
+			stopReason: "error",
+			errorMessage: "request failed",
+			timestamp: 2,
+		});
+		const row = startedTurnRow("peer-card", "another turn");
+		const firstId = manager.appendMessage(failed);
+		manager.appendCustomMessageEntry(
+			"peer-card",
+			"another turn",
+			false,
+			undefined,
+			"agent",
+			3,
+			undefined,
+			undefined,
+			undefined,
+			true,
+		);
+		const selectedId = manager.appendMessage({ ...failed });
+		const restored = (entryId: string): PersistedAssistantMessage => ({
+			...failed,
+			content: [{ type: "text", text: "unmasked partial reply" }],
+			[kPersistedSessionEntryId]: entryId,
+		});
+		const first = restored(firstId);
+		const mock = createMockModel({ responses: [{ content: ["recovered"], stopReason: "stop" }] });
+		const session = startSession(mock, {
+			sessionManager: manager,
+			messages: [withLeftOutTurns(task, [first]), withLeftOutTurns(row, [restored(selectedId)])],
+		});
+
+		expect(await session.retry()).toBe(true);
+		await session.waitForIdle();
+
+		expect(session.agent.state.messages.map(message => getLeftOutTurns(message))).toEqual([
+			[first],
+			undefined,
+			undefined,
+		]);
+		const marks = manager
+			.getBranch()
+			.flatMap(entry => (entry.type === "custom" && entry.customType === "retry-replaced-turn" ? [entry.data] : []));
+		expect(marks).toEqual([{ entryId: selectedId }]);
+		expect(mock.calls).toHaveLength(1);
+		expect(lastAgentMessage(session).content).toEqual([{ type: "text", text: "recovered" }]);
+	});
+
+	it.each(STARTED_TURN_ROWS)(
+		"retries an aborted tool-call turn past %s no answer followed",
+		async (_label, customType, content) => {
+			const executed: string[] = [];
+			const mock = createMockModel({ responses: [{ content: ["retried past the row"], stopReason: "stop" }] });
+			const session = startSession(mock, {
+				tools: [recordingTool("ask", executed)],
+				messages: [
+					user("ask me"),
+					...interruptedToolTurn("ask", { value: "which?" }, "Ask tool was cancelled by the user"),
+					startedTurnRow(customType, content),
+				],
+			});
+			expect(session.hasAbortedToolCallTail).toBe(true);
+			await expect(session.retry()).resolves.toBe(true);
+			await session.waitForIdle();
+			expect(executed).toEqual([]);
+			expect(mock.calls).toHaveLength(1);
+			expect(
+				session.agent.state.messages.map(message =>
+					message.role === "custom" ? message.customType : message.role,
+				),
+			).toEqual(["user", "assistant", "toolResult", customType, "assistant"]);
+			expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "retried past the row" });
+		},
+	);
+
+	it.each(STARTED_TURN_ROWS)(
+		"retries a stored failed tool-call turn past %s no answer followed, after a reopen",
+		async (_label, customType, content) => {
+			const mock = createMockModel({
+				responses: [stalledWrite, { content: ["recovered past the row"], stopReason: "stop" }],
+			});
+			const sessionManager = SessionManager.inMemory();
+			let session = startSession(mock, { sessionManager });
+			await prompt(session, "write before the row");
+			sessionManager.appendCustomMessageEntry(
+				customType,
+				content,
+				false,
+				undefined,
+				"agent",
+				Date.now(),
+				undefined,
+				undefined,
+				undefined,
+				true,
+			);
+			const reopenedManager = SessionManager.inMemory();
+			reopenedManager.restoreState(sessionManager.captureState());
+			await session.dispose();
+			const { messages } = reopenedManager.buildSessionContext();
+			expect(messages.map(message => message.role)).toEqual(["user", "custom"]);
+			session = startSession(mock, { sessionManager: reopenedManager, messages });
+			expect(session.hasAbortedToolCallTail).toBe(true);
+			await expect(session.retry()).resolves.toBe(true);
+			await session.waitForIdle();
+			expect(mock.calls).toHaveLength(2);
+			expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "recovered past the row" });
+		},
+	);
+
+	it("does not run a batch again whose calls failed on their own, with no turn cut off", async () => {
+		const executed: string[] = [];
+		const mock = createMockModel();
+		const session = startSession(mock, {
+			tools: [recordingTool("probe", executed)],
+			messages: [
+				user("run the probe"),
+				...interruptedToolTurn("probe", { value: "again" }, "probe failed").slice(0, 2),
+			],
+		});
+		await expect(session.retry()).resolves.toBe(false);
+		await session.waitForIdle();
+		expect(executed).toEqual([]);
+		expect(mock.calls).toHaveLength(0);
+		expect(session.agent.state.messages.map(message => message.role)).toEqual(["user", "assistant", "toolResult"]);
+	});
 
 	it.each([
 		{
@@ -248,7 +409,7 @@ describe("AgentSession manual retry", () => {
 		expect(session.hasAbortedToolCallTail).toBe(expected);
 	});
 
-	it("re-executes the aborted tool call instead of re-issuing it via the model", async () => {
+	it("executes a tool skipped before dispatch instead of re-issuing it via the model", async () => {
 		const executed: string[] = [];
 		// One response only: the retry must re-run the tool directly, spending the
 		// single model call on the continuation after the fresh result.
@@ -257,7 +418,12 @@ describe("AgentSession manual retry", () => {
 			tools: [recordingTool("probe", executed)],
 			messages: [
 				user("run the probe"),
-				...interruptedToolTurn("probe", { value: "again" }, "Execution interrupted"),
+				// Esc landed after the arguments finished streaming but before the tool started.
+				...interruptedToolTurn("probe", { value: "again" }, "Execution interrupted", true, {
+					__synthetic: true,
+					executed: false,
+					source: "interrupt_skipped",
+				}),
 			],
 		});
 
@@ -440,9 +606,7 @@ describe("AgentSession manual retry", () => {
 				if (context.messages.at(-1)?.role === "user") {
 					return { content: [{ type: "toolCall", name: "probe", arguments: {} }] };
 				}
-				if (transcript.includes("probed")) return { content: ["done after retry"] };
-				// The interrupted run's follow-up call after the aborted tool; the abort cancels it.
-				return { content: ["unreachable"], delayMs: 60_000 };
+				return { content: ["done after retry"] };
 			},
 		});
 		const session = startSession(mock, { tools: [probeTool], convertToLlm });
@@ -455,7 +619,8 @@ describe("AgentSession manual retry", () => {
 		await session.waitForIdle();
 		await expect(session.retry()).resolves.toBe(true);
 		await session.waitForIdle();
-		expect(probeRuns).toBe(2);
+		// The interrupted call may have had effects: retry answers from its result, not by running it again.
+		expect(probeRuns).toBe(1);
 		expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "done after retry" });
 
 		// The resumed run finished; a late aside must wake the agent, not stay folded

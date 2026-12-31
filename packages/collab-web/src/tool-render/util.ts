@@ -2,7 +2,8 @@
  * Pure helpers shared by tool renderers. Host-agnostic; no DOM beyond
  * `globalThis` feature probes, no host package imports.
  */
-import { parseJsonStringArray } from "@oh-my-pi/pi-utils/json";
+import { parseJsonStringArray, stringifyJsonIteratively } from "@oh-my-pi/pi-utils/json";
+import { nestsDeeperThan } from "@oh-my-pi/pi-utils/nested-walk";
 import type { ToolResultImage, ToolResultLike } from "./types";
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -40,6 +41,23 @@ export function shortenPath(p: string): string {
 		}
 	}
 	return p;
+}
+
+/**
+ * A URL, kept verbatim, or a `/Users/<x>` / `/home/<x>` home directory that starts a path inside text
+ * (after whitespace, a quote, an opening bracket or a separator such as `:` or `=`).
+ */
+const EMBEDDED_HOME_RE =
+	/[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s"'<>]+|(^|[\s"'`([{=,:<>&|])\/(?:Users|home)\/[^/\\\s"'`)\]},;:<>&|]+/g;
+
+/**
+ * {@link shortenPath} for every path embedded in display text, such as a diagnostic failure reason.
+ * The viewer cannot know the host's home directory, so any `/Users/<x>` / `/home/<x>` becomes `~`.
+ */
+export function shortenEmbeddedPaths(text: string): string {
+	return text.replace(EMBEDDED_HOME_RE, (match, boundary: string | undefined) =>
+		boundary === undefined ? match : `${boundary}~`,
+	);
 }
 
 /**
@@ -161,11 +179,17 @@ export function detailsRecord(result: ToolResultLike | undefined): Record<string
 	return result && isRecord(result.details) ? result.details : null;
 }
 
+/** Deeper arguments render as bounded one-line JSON rather than quadratically growing indented JSON. */
+export const DEEP_ARGS_LEVELS = 1_000;
+
 /** Compact one-line JSON digest of arbitrary args (generic summary fallback). */
 export function argsDigest(args: unknown, maxLen = 96): string {
 	if (args == null) return "";
 	if (isRecord(args) && Object.keys(args).length === 0) return "";
-	return truncate(normalizeWs(display(args)), maxLen);
+	const text = nestsDeeperThan(args, DEEP_ARGS_LEVELS)
+		? (stringifyJsonIteratively(args, { limit: maxLen }) ?? "")
+		: display(args);
+	return truncate(normalizeWs(text), maxLen);
 }
 
 interface HljsLike {

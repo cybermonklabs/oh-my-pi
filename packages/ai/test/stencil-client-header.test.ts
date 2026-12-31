@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { complete, completeSimple, generateImage } from "@oh-my-pi/pi-ai";
+import { gatewayChatAdmission } from "@oh-my-pi/pi-ai/auth-gateway";
 import { fastModeBeta } from "@oh-my-pi/pi-ai/providers/anthropic-headers";
 import type { Api, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
@@ -135,6 +136,34 @@ describe("Stencil Cloud per-turn speed", () => {
 			expect(await response.json()).toMatchObject({ service_tier: "default" });
 			expect(gateway.calls.at(-1)?.headers.get("x-stencil-speed")).toBe(speed ?? null);
 			expect(gateway.calls.at(-1)?.json).not.toHaveProperty("service_tier");
+		}
+	});
+
+	it("the gateway's chat admission refuses a Stencil speed the model lacks, as dispatch does", async () => {
+		const standard = model("openai-responses", "stencil", "https://cloud.example.test/v1", "openai/gpt-6.2-sol");
+		const fast = {
+			...model("openai-responses", "stencil", "https://cloud.example.test/v1", "openai/gpt-6.2-sol-fast"),
+			serviceTiers: ["priority"],
+		};
+		const models = [standard, fast];
+		await using gateway = await startGateway({
+			models,
+			keys: { stencil: "key" },
+			upstream: () => responsesSse("hi"),
+		});
+		const headers = { "content-type": "application/json", "x-stencil-speed": "fast" };
+		for (const [target, status] of [
+			[standard, 400],
+			[fast, 200],
+		] as const) {
+			const body = { model: target.id, input: "hi", stream: false };
+			expect((await gateway.post("/v1/responses", body, headers)).status).toBe(status);
+			const admission = gatewayChatAdmission(
+				{ resolveModel: id => models.find(candidate => candidate.id === id) },
+				new Request("http://gateway/v1/responses", { method: "POST", headers, body: JSON.stringify(body) }),
+				body,
+			);
+			expect(admission && "status" in admission ? admission.status : 200).toBe(status);
 		}
 	});
 });

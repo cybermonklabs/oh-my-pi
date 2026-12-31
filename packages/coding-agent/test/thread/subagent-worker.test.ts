@@ -12,15 +12,18 @@ import {
 	type SubagentWorkerPoolOptions,
 } from "../../src/thread/subagent-worker";
 
-const cleanups: Array<() => void> = [];
+const cleanups: Array<() => unknown> = [];
 
-afterEach(() => {
-	for (const cleanup of cleanups.splice(0)) cleanup();
+afterEach(async () => {
+	for (const cleanup of cleanups.splice(0)) await cleanup();
 });
 
 function startWorker(options: SubagentWorkerOptions = {}): SubagentWorker {
 	const worker = new SubagentWorker(options);
-	cleanups.push(() => worker.terminate());
+	cleanups.push(async () => {
+		worker.terminate();
+		await worker.ended;
+	});
 	return worker;
 }
 
@@ -34,7 +37,7 @@ function nextImmediate(): Promise<void> {
 /** Fake timers for the rest of the test (idle countdowns started from here on are driven by `vi`). */
 function useFakeTimers(): void {
 	vi.useFakeTimers();
-	cleanups.push(() => vi.useRealTimers());
+	cleanups.unshift(() => vi.useRealTimers());
 }
 
 /** A pool of up to `maxWorkers`; `options` overrides the rest (e.g. `hostsOnMain: false` to place every run on a worker). */
@@ -228,7 +231,11 @@ describe("SubagentWorkerPool", () => {
 		// Threshold 1: two concurrent runs open two worker slots.
 		const pool = workerOnlyPool(2, { idleMs: 1_000, threshold: 1 });
 		const exits: Array<{ worker: SubagentWorker; reason: string }> = [];
-		pool.onWorkerExit((worker, reason) => exits.push({ worker, reason }));
+		const exited = Promise.withResolvers<void>();
+		pool.onWorkerExit((worker, reason) => {
+			exits.push({ worker, reason });
+			if (exits.length === 2) exited.resolve();
+		});
 		const [a, b] = await Promise.all([leaseFrom(pool), leaseFrom(pool)]);
 		expect(a.worker).not.toBe(b.worker);
 		useFakeTimers();
@@ -237,9 +244,11 @@ describe("SubagentWorkerPool", () => {
 		vi.advanceTimersByTime(999);
 		expect(exits).toEqual([]);
 		vi.advanceTimersByTime(1);
+		expect(pool.workers()).toEqual([]);
+		expect(exits).toEqual([]);
+		await exited.promise;
 		expect(exits.map(exit => exit.reason)).toEqual(["idle", "idle"]);
 		expect(exits.every(exit => exit.worker.link.closed)).toBe(true);
-		expect(pool.workers()).toEqual([]);
 	});
 
 	it("reuses a resident worker and only expires it after releasing the resident session", async () => {

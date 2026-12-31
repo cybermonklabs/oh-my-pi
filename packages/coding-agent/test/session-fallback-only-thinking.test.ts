@@ -163,6 +163,26 @@ describe("fallback-only thinking entries", () => {
 		}
 	});
 
+	test("restores the level a person picked between two fallback hops, not the one before them", async () => {
+		freshDir();
+		const sessionManager = SessionManager.inMemory(tempDir);
+		sessionManager.appendModelChange(PRIMARY);
+		sessionManager.appendThinkingLevelChange(Effort.High, Effort.High);
+		sessionManager.appendModelChange("openai-codex/gpt-5.6-sol", EPHEMERAL_MODEL_CHANGE_ROLE, FALLBACK);
+		sessionManager.appendThinkingLevelChange(Effort.Low, Effort.Low);
+		sessionManager.appendThinkingLevelChange(Effort.Medium, Effort.Medium);
+		sessionManager.appendModelChange("openai/gpt-4o-mini", EPHEMERAL_MODEL_CHANGE_ROLE, FALLBACK);
+		sessionManager.appendThinkingLevelChange(Effort.Low, Effort.Low);
+		sessionManager.appendMessage({ role: "user", content: "continue", timestamp: Date.now() });
+
+		const { session } = await createAgentSession(sessionOptions(sessionManager));
+		try {
+			expect(session.configuredThinkingLevel()).toBe(Effort.Medium);
+		} finally {
+			await session.dispose();
+		}
+	});
+
 	test("switching sessions uses the configured default when only a fallback wrote a thinking level", async () => {
 		freshDir();
 		const target = await writeTranscript(fallbackOnlyTranscript({ secondHop: true }));

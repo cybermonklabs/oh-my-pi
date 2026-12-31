@@ -33,6 +33,10 @@ export function startFlakyHttpMcpServer(
 		log?: (line: string) => void;
 		/** When set, MCP requests whose `Authorization` header differs from its current value get 401. */
 		authorization?: () => string;
+		/** Runs before every MCP request is answered; a pending promise holds the request. */
+		beforeRequest?: (request: Request) => void | Promise<void>;
+		/** How soon a client is told to reopen a GET stream that ended; its own default when absent. */
+		listenerRetryMs?: number;
 	} = {},
 ): FlakyHttpMcpServer {
 	const log = options.log ?? (() => {});
@@ -57,6 +61,7 @@ export function startFlakyHttpMcpServer(
 				setDown(false);
 				return new Response("up\n");
 			}
+			await options.beforeRequest?.(request);
 			if (state.down) {
 				if (request.method === "POST") state.refusals += 1;
 				return new Response("restarting", { status: 503 });
@@ -74,7 +79,8 @@ export function startFlakyHttpMcpServer(
 					start(controller) {
 						// Flush the headers: a stream with no bytes yet leaves the
 						// client's fetch() unresolved and the loss undetectable.
-						controller.enqueue(new TextEncoder().encode(": connected\n\n"));
+						const retry = options.listenerRetryMs === undefined ? "" : `retry: ${options.listenerRetryMs}\n`;
+						controller.enqueue(new TextEncoder().encode(`: connected\n${retry}\n`));
 						close = () => {
 							closeStream.delete(close);
 							try {

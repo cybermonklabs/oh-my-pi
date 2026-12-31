@@ -2,7 +2,9 @@ import { afterAll, beforeAll, expect, it } from "bun:test";
 import * as path from "node:path";
 import { createContext, runInContext } from "node:vm";
 import { HTMLElement, parseHTML } from "@oh-my-pi/pi-utils/dom";
+import { stringifyJsonIteratively } from "@oh-my-pi/pi-utils/json";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
+import { nestedChain } from "../../ai/test/helpers/deep-nesting";
 import { buildToolViews } from "../scripts/build-tool-views";
 
 const temp = TempDir.createSync("omp-tool-views-build-");
@@ -15,7 +17,11 @@ beforeAll(async () => {
 });
 afterAll(() => temp[Symbol.dispose]());
 
-it("renders a tool card on a bare page without the export shell", () => {
+it.each([
+	["a tool with a view of its own", "bash", { command: "echo hello-tool-views" }, "echo hello-tool-views"],
+	["a tool without one, by its arguments", "unnamed_tool", { target: "hello-tool-views" }, "hello-tool-views"],
+	["deeply nested arguments", "unnamed_tool", nestedChain(), '{"next":{"next":'],
+])("renders a card for %s on a bare page without the export shell", (_case, name, args, shown) => {
 	const { document, window } = parseHTML(
 		'<!doctype html><html><head><style id="host-theme"></style></head><body></body></html>',
 	);
@@ -55,11 +61,11 @@ it("renders a tool card on a bare page without the export shell", () => {
 	expect(document.body.children.length).toBe(0);
 
 	// The lightweight DOM doesn't auto-upgrade custom elements.
-	context.toolPayload = JSON.stringify({
-		name: "bash",
-		args: { command: "echo hello-tool-views" },
+	context.toolPayload = stringifyJsonIteratively({
+		name,
+		args,
 		defaultOpen: true,
-		result: { content: [{ type: "text", text: "hello-tool-views" }] },
+		result: { content: [{ type: "text", text: "ok" }] },
 	});
 	runInContext(
 		`
@@ -72,7 +78,7 @@ it("renders a tool card on a bare page without the export shell", () => {
 	);
 	try {
 		flush();
-		expect(document.querySelector("omp-tool-view")?.textContent).toContain("echo hello-tool-views");
+		expect(document.querySelector("omp-tool-view")?.textContent).toContain(shown);
 	} finally {
 		runInContext("tool.remove(); tool.disconnectedCallback();", context);
 		flush();

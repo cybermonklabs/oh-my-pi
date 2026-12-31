@@ -10,12 +10,14 @@
 import { getAgentDir, isEnoent } from "@oh-my-pi/pi-utils";
 import { Args, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { shareHelp as commandHelp } from "../cli/command-help";
+import { installSessionStorageForCommand } from "../cli/session-arg";
 import { Settings } from "../config/settings";
 import { shareSession } from "../export/share";
 import { buildSecretObfuscator } from "../secrets";
 import { resolveResumableSession } from "../session/session-listing";
 import { SessionManager } from "../session/session-manager";
 
+import { storeMaskingOf } from "../secrets/session-store-mask";
 import { cfgSecretsEnabled, isSecretsPasteEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import { cfgShareRedactSecrets, cfgShareServerUrl, cfgShareStore } from "./settings";
 
@@ -36,6 +38,7 @@ export default class Share extends Command {
 
 	async run(): Promise<void> {
 		const { args, flags } = await this.parse(Share);
+		if (!(await installSessionStorageForCommand())) return;
 
 		const sessionArg = args.session ?? "";
 		let sessionPath: string | undefined = sessionArg;
@@ -61,6 +64,8 @@ export default class Share extends Command {
 		// share.redactSecrets/secrets.enabled policy governs, not the invoking cwd's.
 		const cwd = sm.getCwd();
 		const settings = await Settings.loadReadOnly({ cwd });
+		// No session binds this manager; what was stored before `secrets.maskSessionStore` was on is masked here.
+		sm.setStoreMasking(storeMaskingOf(settings));
 		const mode = cfgSecretsEnabled.get(settings);
 		const obfuscator =
 			cfgShareRedactSecrets.get(settings) && isSecretsPasteEnabled(mode)

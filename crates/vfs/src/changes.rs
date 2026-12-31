@@ -129,13 +129,20 @@ pub fn canonical_host_path(path: &Path) -> io::Result<PathBuf> {
 /// Resolve afresh: a symlinked directory may have been replaced since the
 /// previous touch.
 pub fn change_path(path: &Path) -> PathBuf {
+	change_path_by(path, |dir| canonical_host_path(dir).ok())
+}
+
+/// [`change_path`] by the caller's own `canonical`, which answers as
+/// [`canonical_host_path`] does, `None` where that fails: for a caller that
+/// resolves many paths at one moment and keeps what it read.
+pub fn change_path_by(path: &Path, mut canonical: impl FnMut(&Path) -> Option<PathBuf>) -> PathBuf {
 	for dir in path.ancestors().skip(1) {
 		let existing = if dir.as_os_str().is_empty() {
 			Path::new(".")
 		} else {
 			dir
 		};
-		if let Ok(mut real) = canonical_host_path(existing) {
+		if let Some(mut real) = canonical(existing) {
 			real.extend(path.strip_prefix(dir).expect("ancestor").components());
 			return real;
 		}

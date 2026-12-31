@@ -44,11 +44,13 @@ import {
 	createReportBundle,
 	type DebugLogSource,
 	getArtifactCacheStats,
+	type ReportBundleOptions,
 } from "./report-bundle";
 import { collectSystemInfo, formatSystemInfo } from "./system-info";
 import { ARTIFACT_CACHE_MAX_AGE_DAYS, DEBUG_TOOLS, type DebugTool, isDebugTool } from "./menu";
 import type { AgentRef, AgentRegistryApi } from "../registry/agent-registry";
-import type { AgentViewSession } from "../session/agent-session-handle";
+import { type AgentViewSession, isLocalAgentSession } from "../session/agent-session-handle";
+import { FileSessionStorage } from "../session/session-storage";
 import { type RequestRow, requestReportRows } from "../ui/transcript/messages/request-line";
 
 /**
@@ -271,7 +273,7 @@ export class DebugTools {
 			const result = await this.#working("Generating report…", async () => {
 				const cpuProfile = await session.stop();
 				return createReportBundle({
-					sessionFile: await this.#viewSessionFile(),
+					...(await this.#viewTranscript()),
 					settings: this.#resolvedSettings(),
 					agents: await snapshotAgents(),
 					cpuProfile,
@@ -304,7 +306,7 @@ export class DebugTools {
 		try {
 			const result = await this.#working("Creating report bundle…", async () =>
 				createReportBundle({
-					sessionFile: await this.#viewSessionFile(),
+					...(await this.#viewTranscript()),
 					settings: this.#resolvedSettings(),
 					agents: await snapshotAgents(),
 				}),
@@ -321,7 +323,7 @@ export class DebugTools {
 				const memoryStats = collectMemoryStats();
 				setLabel("Creating report bundle…");
 				return createReportBundle({
-					sessionFile: await this.#viewSessionFile(),
+					...(await this.#viewTranscript()),
 					settings: this.#resolvedSettings(),
 					agents: await snapshotAgents(),
 					memoryStats,
@@ -517,6 +519,16 @@ export class DebugTools {
 		} catch (err) {
 			this.#host.showError(`Failed to clear cache: ${errorText(err)}`);
 		}
+	}
+
+	/** What a report bundle reads the viewed session's transcripts from. */
+	async #viewTranscript(): Promise<Pick<ReportBundleOptions, "sessionFile" | "storage">> {
+		const session = this.#host.viewSession;
+		return {
+			sessionFile: await this.#viewSessionFile(),
+			// Only a session in plain files runs on a worker, whose mirror here names no store.
+			storage: isLocalAgentSession(session) ? session.sessionManager.getStorage() : new FileSessionStorage(),
+		};
 	}
 
 	/** The viewed session's file after its writer flushed (a worker-homed session buffers there). */

@@ -31,8 +31,8 @@ Before calling a compaction method, omp automatically trims stale copies of file
 When usage still crosses the trigger, omp walks `compaction.methodOrder` in order and falls through if a method is unavailable or fails. The default order is:
 
 1. `remote`: provider-native server compaction when the active route supports it.
-2. `handoff`: generates a structured continuation brief covering goals, decisions, progress, and next steps, in the background and over the warm prompt cache.
-3. `snapcompact`: archives older history locally onto dense bitmap images for vision-capable models, with no summarization request.
+2. `snapcompact`: archives older history locally onto dense bitmap images for vision-capable models, with no summarization request.
+3. `handoff`: generates a structured continuation brief covering goals, decisions, progress, and next steps, in the background and over the warm prompt cache.
 4. `shake`: replaces eligible bulky tool outputs and large blocks with short, recoverable `local://N.log` spill references without calling a model.
 5. `soft`: summarizes older history locally with a model.
 
@@ -135,6 +135,7 @@ compaction:
 | `contextPromotion.enabled` | `false` | Promotes to a model's larger-context target on overflow before compacting. |
 | `extendedContext` | `false` | Uses larger advertised context windows where supported (may incur premium pricing). |
 | `display.collapseCompacted` | `true` | Collapses pre-compaction history behind the divider in the live transcript. |
+| `display.historyReplayMessages` | `1000` | With `display.collapseCompacted` off, how many stored messages from before the latest compaction's kept region the live transcript draws (`0` draws the whole history). |
 
 ## Keep sessions lean
 

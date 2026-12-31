@@ -90,6 +90,23 @@ it("get_state follows a model preset switch", async () => {
 	}
 }, 30_000);
 
+it("get_state tells the model that serves with its effort from the one asked for with the user's", async () => {
+	using dir = TempDir.createSync("omp-rpc-mode-state-fallback-");
+	const client = clientFor(dir.path(), ["fallback"]);
+	try {
+		await client.start();
+		await client.promptAndWait("hello");
+		expect(await client.getState()).toMatchObject({
+			model: { id: "claude-haiku-4-5" },
+			thinkingLevel: "low",
+			requestedModel: { id: "claude-sonnet-4-5" },
+			configuredThinkingLevel: "high",
+		});
+	} finally {
+		await client.stop();
+	}
+}, 30_000);
+
 it("get_state reports every mode off when settings leave them off", async () => {
 	using dir = TempDir.createSync("omp-rpc-mode-state-off-");
 	const client = clientFor(dir.path());

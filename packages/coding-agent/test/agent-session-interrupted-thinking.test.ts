@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type AgentMessage, agentLoop } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -118,6 +118,20 @@ describe("AgentSession interrupted thinking persistence", () => {
 		const llm = convertToLlm(messages, GPT);
 		expect(JSON.stringify(llm.find(entry => entry.role === "assistant"))).not.toContain('"thinking"');
 		expect(JSON.stringify(llm.filter(entry => entry.role === "developer"))).toContain(REASONING_TEXT);
+	});
+
+	it("saves the hidden quote with its own time, so a resume keeps its place", async () => {
+		// Only the message takes its time from `Date.now()`; the entry's own time comes from `new Date()`.
+		const now = Date.now() - 60_000;
+		const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+		try {
+			const harness = await createSession();
+			const messages = await emitAssistantEnd(harness, thinking(), isHiddenEntry);
+			expect(messages.find(isHidden)?.timestamp).toBe(now);
+			expect(harness.sessionManager.buildSessionContext().messages.find(isHidden)?.timestamp).toBe(now);
+		} finally {
+			clock.mockRestore();
+		}
 	});
 
 	it("gates saved continuity by the receiving model, without rewriting warm history", async () => {

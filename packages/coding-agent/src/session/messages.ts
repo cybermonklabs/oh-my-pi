@@ -56,6 +56,7 @@ export {
 	resolveAbortLabel,
 	isCustomMessageContent,
 	normalizeCustomMessagePayload,
+	withdrawalTagOf,
 	type BashExecutionMessage,
 	type PythonExecutionMessage,
 	type CustomMessage,
@@ -91,6 +92,7 @@ import liveEndedTemplate from "../live/prompts/live-ended.md" with { type: "text
 import voiceRequestTemplate from "../live/prompts/voice-request.md" with { type: "text" };
 import userInterjectionTemplate from "../prompts/steering/user-interjection.md" with { type: "text" };
 import { cleanTinyMessage, formatTitleConversationContext, type TitleConversationTurn } from "../tiny/message-preproc";
+import { isColdMessage } from "./cold-message";
 
 export {
 	type BranchSummaryMessage,
@@ -102,6 +104,7 @@ export {
 
 import { formatExitCodeNotice } from "../tools/details/bash";
 import { formatOutputNotice } from "../tools/output-meta-format";
+import { copyLeftOutTurns, leftOutTurnsAt } from "./left-out-turns";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 
 /**
@@ -487,6 +490,9 @@ function normalizeSessionMessageForProviderReplay(message: AgentMessage): unknow
 /** Custom message type for hidden interrupted-thinking continuity context. */
 export const INTERRUPTED_THINKING_MESSAGE_TYPE = "interrupted-thinking";
 
+/** Custom message type of the hidden notice that tells the model its whole system prompt after a held change. */
+export const SYSTEM_PROMPT_CHANGE_MESSAGE_TYPE = "system-prompt-change";
+
 /** Custom message type naming the subagents a restored turn must not spawn again (`omp --restore`). */
 export const RESTORED_SUBAGENTS_MESSAGE_TYPE = "restored-subagents";
 
@@ -595,6 +601,15 @@ export function isEmptyErrorTurn(message: Pick<AssistantMessage, "stopReason" | 
 		}
 	});
 }
+
+/**
+ * The id of the session entry that stores an assistant message: set on a live reply when it is persisted, and on the
+ * copy of a failed, stopped or cut-off reply that a context rebuild hands out.
+ */
+export const kPersistedSessionEntryId = Symbol("persistedSessionEntryId");
+
+/** An assistant message that may know the session entry storing it. */
+export type PersistedAssistantMessage = AssistantMessage & { [kPersistedSessionEntryId]?: string };
 
 /** Non-whitespace text. Tolerates malformed blocks: transcripts replayed off
  *  disk predate current shapes, and a missing field must not throw. */
@@ -825,6 +840,7 @@ function wrapSteeringUserMessage(message: SteeringUserMessage): UserMessage {
 					timestamp: message.timestamp,
 				};
 	copyPerCallContextMessage(userMessage, message);
+	copyLeftOutTurns(userMessage, message);
 	if (userMessage.richText) {
 		richSteeringEnvelopes.add(userMessage);
 		return userMessage;
@@ -862,7 +878,7 @@ export function wrapSteeringForModel(messages: AgentMessage[]): AgentMessage[] {
 		let wrappedMessage = steeringWrapperCache.get(message);
 		if (wrappedMessage === undefined) {
 			wrappedMessage = wrapSteeringUserMessage(message);
-			steeringWrapperCache.set(message, wrappedMessage);
+			if (!isColdMessage(message)) steeringWrapperCache.set(message, wrappedMessage);
 		}
 		if (wrappedMessage === message) continue;
 		if (wrappedMessages === undefined) {
@@ -1201,6 +1217,8 @@ interface ConvertArrayMemo {
 	prefixOutputLen: number;
 	/** {@link VoiceScope} state before the tail, so growth resumes the scan at the old tail. */
 	prefixVoiceOpen: boolean;
+	/** Left-out turns before the tail that a message appended later may put back, which a reused prefix would miss. */
+	leftOutOpen: boolean;
 }
 
 let convertGeneration = 0;
@@ -1364,6 +1382,9 @@ function convertOneContent(m: AgentMessage, interruptedNext: boolean, obfuscator
 			const split = convertImageBearingCustomMessage(m);
 			if (split) return split;
 			const converted = convertMessageToLlm(m);
+			if (converted?.role === "developer" && m.customType === SYSTEM_PROMPT_CHANGE_MESSAGE_TYPE) {
+				return [{ ...converted, promptChange: true }];
+			}
 			return converted ? [converted] : [];
 		}
 		case "hookMessage": {
@@ -1601,7 +1622,11 @@ function convertMessageAt(
 export interface ContextViewMessage {
 	message: Message;
 	sourceIndex: number;
+	/** The message this one was converted from: a turn put back after `sourceIndex`, else the message there. */
+	sourceMessage: AgentMessage;
 	convertedIndex: number;
+	/** With `anyReader`: a turn only that option keeps, one `model` is not sent (an interrupted-thinking quote). */
+	readerOnly?: true;
 }
 
 /**
@@ -1617,25 +1642,49 @@ export interface ContextViewMessage {
  * reporting them from `convertToLlm` would add a per-message callback and
  * disable its cache shortcuts, a cost every request would pay even when
  * `/context` is never opened.
+ *
+ * `anyReader` keeps every turn some model is sent, the interrupted-thinking
+ * quotes `model` would not read included (marked `readerOnly`): for state
+ * about turns that must hold across a model switch.
  */
-export function convertMessagesForContextView(messages: AgentMessage[], model?: Model): ContextViewMessage[] {
+export function convertMessagesForContextView(
+	messages: AgentMessage[],
+	model?: Model,
+	options?: { anyReader?: boolean },
+): ContextViewMessage[] {
 	const modelMessages = wrapSteeringForModel(messages);
-	const includeInterruptedThinking = model !== undefined && readerIncludesThinking(model);
+	const modelReads = model !== undefined && readerIncludesThinking(model);
+	const includeInterruptedThinking = options?.anyReader === true || modelReads;
 	const takesVideo = model !== undefined && takesVideoReferences(model);
 	const result: ContextViewMessage[] = [];
 	const voice: VoiceScope = { open: false };
-	for (let sourceIndex = 0; sourceIndex < modelMessages.length; sourceIndex++) {
-		for (const message of convertMessageAt(
-			modelMessages,
-			sourceIndex,
-			includeInterruptedThinking,
-			voice,
-			convertOne,
-			takesVideo,
-		)) {
+	const add = (fragment: readonly Message[], sourceIndex: number, sourceMessage: AgentMessage) => {
+		const readerOnly =
+			!modelReads &&
+			sourceMessage.role === "custom" &&
+			sourceMessage.customType === INTERRUPTED_THINKING_MESSAGE_TYPE;
+		for (const message of fragment) {
 			const replay = toProviderReplayMessage(message);
-			if (replay) result.push({ message: replay, sourceIndex, convertedIndex: result.length });
+			if (!replay) continue;
+			const converted: ContextViewMessage = {
+				message: replay,
+				sourceIndex,
+				sourceMessage,
+				convertedIndex: result.length,
+			};
+			if (readerOnly) converted.readerOnly = true;
+			result.push(converted);
 		}
+	};
+	for (let sourceIndex = 0; sourceIndex < modelMessages.length; sourceIndex++) {
+		add(
+			convertMessageAt(modelMessages, sourceIndex, includeInterruptedThinking, voice, convertOne, takesVideo),
+			sourceIndex,
+			messages[sourceIndex],
+		);
+		const leftOut = leftOutTurnsAt(modelMessages, sourceIndex);
+		if (!leftOut?.back) continue;
+		for (const turn of leftOut.turns) add(convertOne(turn, false), sourceIndex, turn);
 	}
 	return result;
 }
@@ -1666,7 +1715,7 @@ function convertOneCached(
 		copyPerCallContextMessage(message, m);
 		copySideRequestStart(message, m);
 	}
-	convertCache.set(m, { interruptedNext, projection: key, fragment });
+	if (!isColdMessage(m)) convertCache.set(m, { interruptedNext, projection: key, fragment });
 	return fragment;
 }
 
@@ -1722,7 +1771,8 @@ export function convertToLlm(messages: AgentMessage[], model?: Model, obfuscator
 	// (neighbor-sensitive: a following interrupted-thinking marker may now exist)
 	// plus the appended suffix. The boundary-identity check (old tail still sits
 	// at its old index) rejects an in-place interior splice-replace that grew the
-	// array while swapping earlier identities, forcing a full rebuild.
+	// array while swapping earlier identities, forcing a full rebuild; so does a
+	// prefix whose left-out turns wait on what comes after it.
 	let out: Message[];
 	let start: number;
 	const voice: VoiceScope = { open: false };
@@ -1731,7 +1781,8 @@ export function convertToLlm(messages: AgentMessage[], model?: Model, obfuscator
 		len > memo.length &&
 		memo.length > 0 &&
 		messages[memo.length - 1] === memo.tail &&
-		memo.prefixOutputLen <= memo.output.length
+		memo.prefixOutputLen <= memo.output.length &&
+		!memo.leftOutOpen
 	) {
 		out = memo.output.slice(0, memo.prefixOutputLen);
 		start = memo.length - 1;
@@ -1745,6 +1796,7 @@ export function convertToLlm(messages: AgentMessage[], model?: Model, obfuscator
 	// reaches the final index so the next growth can reuse this prefix.
 	let prefixOutputLen = 0;
 	let prefixVoiceOpen = false;
+	let leftOutOpen = false;
 	const convert = (m: AgentMessage, interruptedNext: boolean) =>
 		convertOneCached(m, interruptedNext, obfuscator, projection);
 	for (let i = start; i < len; i++) {
@@ -1754,6 +1806,12 @@ export function convertToLlm(messages: AgentMessage[], model?: Model, obfuscator
 		}
 		const fragment = convertMessageAt(messages, i, includeInterruptedThinking, voice, convert, takesVideo);
 		for (const msg of fragment) out.push(msg);
+		const leftOut = leftOutTurnsAt(messages, i);
+		if (leftOut?.back) {
+			for (const turn of leftOut.turns) out.push(...convert(turn, false));
+		} else if (leftOut?.open && i < len - 1) {
+			leftOutOpen = true;
+		}
 	}
 	if (len === 0) prefixOutputLen = 0;
 
@@ -1769,6 +1827,16 @@ export function convertToLlm(messages: AgentMessage[], model?: Model, obfuscator
 		tail,
 		prefixOutputLen,
 		prefixVoiceOpen,
+		leftOutOpen,
 	});
 	return out;
+}
+
+/** Custom message type of the hidden notice naming the model that now serves the session (`retry.fallbackNotice`). */
+export const MODEL_FALLBACK_NOTICE_TYPE = "model-fallback-notice";
+
+/** Drops the memoized conversions of `message`: they would keep the bodies a cold entry moved out of memory. */
+export function forgetConvertMemo(message: object): void {
+	convertCache.delete(message as AgentMessage);
+	steeringWrapperCache.delete(message as AgentMessage);
 }

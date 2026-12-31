@@ -1,14 +1,16 @@
-import { afterEach, beforeEach, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { type AsyncJob, AsyncJobManager } from "../src/async";
 import { buildJobResult } from "../src/async/job-control";
 import { Settings } from "../src/config/settings";
 import type { ToolSession } from "../src/tools";
-import { BashTool } from "../src/tools/bash";
+import { BashTool, type BashToolInput } from "../src/tools/bash";
 import { releaseShellSessions } from "../src/exec/bash-executor";
+import { convertToLlm } from "../src/session/messages";
 import { runEvalShell } from "../src/eval/shell-bridge";
 import { WriteTool } from "../src/tools/write";
+import { messageTexts, toolCallResponse, useSessionHarness } from "./helpers/agent-session-8";
 
 let dir: TempDir;
 let manager: AsyncJobManager;
@@ -201,6 +203,119 @@ it("in an external host, a strict-scope `&` child holds the run only when the ho
 	const heldChild = waiting.details?.backgroundJobs?.[0];
 	if (!heldChild) throw new Error("expected a published child");
 	expect(manager.getJob(heldChild.id)?.holdsRun).toBe(true);
+});
+
+/** Prints `late 42` once the test wrote `release`, so it never ends before the test allows it. */
+const RELEASED_COMMAND = "until test -e release; do sleep 0.02; done; echo late $((40 + 2))";
+
+it("answers an `async` call while its command still runs, whatever the session or its window", async () => {
+	const hosts: Partial<ToolSession>[] = [
+		{},
+		{ backgroundLifecycle: "interactive" },
+		{ timedPromotion: false },
+		{ strictJobScope: true },
+	];
+	for (const [index, host] of hosts.entries()) {
+		const result = await new BashTool({ ...session(), ...host }).execute(`async-${index}`, {
+			command: RELEASED_COMMAND,
+			async: true,
+		});
+		const job = manager.getJob(result.details?.async?.jobId ?? "");
+		expect(job).toMatchObject({ status: "running", origin: "command" });
+		// Unset, not false: the run waits for this job on every host.
+		expect(job?.holdsRun).toBeUndefined();
+	}
+	await Bun.write(dir.join("release"), "");
+	await manager.waitForAll();
+	expect(manager.getAllJobs().map(job => job.resultText?.includes("late 42"))).toEqual(hosts.map(() => true));
+}, 10_000);
+
+it("ends an `async` command at its own timeout and says so in the result", async () => {
+	// Without `async` the call would stay in the foreground until 1 s before the deadline, past the marker.
+	const result = await new BashTool(session()).execute("async-deadline", {
+		command: "echo begun; sleep 1; touch marker; sleep 30",
+		async: true,
+		timeout: 3,
+	});
+	expect(await Bun.file(dir.join("marker")).exists()).toBe(false);
+	const job = manager.getJob(result.details?.async?.jobId ?? "");
+	if (!job) throw new Error("expected a background job");
+	await job.promise;
+	expect(job.status).toBe("failed");
+	expect(job.errorText).toContain("begun");
+	expect(job.errorText).toContain("timed out");
+	expect(await Bun.file(dir.join("marker")).exists()).toBe(true);
+});
+
+it("runs an `async` command without the terminal that `pty` asks for, and says so", async () => {
+	const result = await new BashTool({ ...session(), hasUI: true }).execute("async-pty", {
+		command: "test -t 1 && echo on a terminal || echo no terminal",
+		async: true,
+		pty: true,
+	});
+	expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("[pty ignored") });
+	const job = manager.getJob(result.details?.async?.jobId ?? "");
+	await job?.promise;
+	expect(job?.resultText).toContain("no terminal");
+});
+
+it("refuses an `async` call it cannot run in the background, before any side effect", async () => {
+	const full = new AsyncJobManager({ maxRunningJobs: 1 });
+	const gate = Promise.withResolvers<string>();
+	full.register("task", "occupied slot", () => gate.promise);
+	const call = { command: "touch marker", async: true };
+	try {
+		await expect(new BashTool({ ...session(), asyncJobManager: full }).execute("full", call)).rejects.toThrow(
+			"Background job limit reached (1)",
+		);
+		await expect(new BashTool({ ...session(), asyncJobManager: undefined }).execute("none", call)).rejects.toThrow(
+			"async is unavailable",
+		);
+		expect(await Bun.file(dir.join("marker")).exists()).toBe(false);
+	} finally {
+		gate.resolve("done");
+		await full.dispose();
+	}
+});
+
+describe("a background command that ends after the model's final answer", () => {
+	const harness = useSessionHarness();
+
+	/** Texts of each model request: the call is made, the answer given, and only then the command released. */
+	async function requestsAround(call: BashToolInput, backgroundLifecycle: ToolSession["backgroundLifecycle"]) {
+		const toolSession: ToolSession = { ...session(), getAgentId: () => "Main", backgroundLifecycle };
+		const { session: agent, mock } = harness.create({
+			mock: {
+				responses: [toolCallResponse("bash", { ...call }), { content: ["Started it."] }, { content: ["Noted."] }],
+			},
+			tools: [new BashTool(toolSession)],
+			agent: { convertToLlm },
+			settings: { "todo.enabled": false },
+			config: { agentId: "Main", asyncJobManager: manager, evalToolSession: toolSession },
+		});
+		await agent.prompt("start it");
+		await agent.waitForIdle();
+		expect(agent.getLastAssistantText()).toBe("Started it.");
+		await Bun.write(dir.join("release"), "");
+		await manager.waitForAll();
+		await manager.drainDeliveries();
+		await agent.waitForRunEnd();
+		return mock.calls.map(request => messageTexts(request.context.messages).join("\n"));
+	}
+
+	it.each(["externalHost", "interactive"] as const)(
+		"wakes the session with the output of an `async` command (%s)",
+		async lifecycle => {
+			const requests = await requestsAround({ command: RELEASED_COMMAND, async: true }, lifecycle);
+			expect(requests.map(text => text.includes("late 42"))).toEqual([false, false, true]);
+		},
+		10_000,
+	);
+
+	it("starts no turn for a finite `&` command on an external host", async () => {
+		const requests = await requestsAround({ command: `(${RELEASED_COMMAND}) &`, timeout: 20 }, "externalHost");
+		expect(requests).toHaveLength(2);
+	});
 });
 
 it("publishes children of eval sh without substituting their status for the root's", async () => {

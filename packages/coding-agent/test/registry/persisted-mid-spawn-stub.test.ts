@@ -80,4 +80,73 @@ describe("registerPersistedSubagents mid-spawn stubs", () => {
 
 		expect(originalGet("Worker")).toMatchObject({ status: "running", session: liveSession });
 	});
+
+	it("retries under the disambiguated key instead of grafting descendants onto a foreign winner of the bare id", async () => {
+		using tempDir = TempDir.createSync("@omp-mid-spawn-foreign-bare-win-");
+		const dir = tempDir.path();
+		const sessionBFile = path.join(dir, "sessionB.jsonl");
+		const workerFileB = path.join(dir, "sessionB", "Worker.jsonl");
+		const grandchildFileB = path.join(dir, "sessionB", "Worker", "Grandchild.jsonl");
+		const workerFileA = path.join(dir, "sessionA", "Worker.jsonl");
+		await Bun.write(sessionBFile, `${JSON.stringify(header("sessionB"))}\n`);
+		await Bun.write(
+			workerFileB,
+			`${[
+				JSON.stringify(header("workerB")),
+				JSON.stringify({
+					type: "session_init",
+					id: "siB",
+					parentId: null,
+					timestamp: "2026-08-13T17:14:49.000Z",
+					systemPrompt: "review",
+					task: "session B's own Worker",
+					tools: ["read"],
+				}),
+			].join("\n")}\n`,
+		);
+		await Bun.write(
+			grandchildFileB,
+			`${[
+				JSON.stringify(header("grandchildB")),
+				JSON.stringify({
+					type: "session_init",
+					id: "siGB",
+					parentId: null,
+					timestamp: "2026-08-13T17:14:50.000Z",
+					systemPrompt: "review",
+					task: "session B's own Worker's child",
+					tools: ["read"],
+				}),
+			].join("\n")}\n`,
+		);
+
+		const registry = new AgentRegistry();
+		const originalGet = registry.get.bind(registry);
+		let injected = false;
+		registry.get = id => {
+			const current = originalGet(id);
+			// Another session registers its own "Worker" while this scan reads metadata.
+			if (id === "Worker" && !injected && !current) {
+				injected = true;
+				queueMicrotask(() => {
+					registry.register({
+						id: "Worker",
+						displayName: "Worker",
+						kind: "sub",
+						parentId: "AcpSessionA",
+						session: null,
+						sessionFile: workerFileA,
+						status: "parked",
+					});
+				});
+			}
+			return current;
+		};
+
+		await registerPersistedSubagents(registry, sessionBFile, { rootParentId: "AcpSessionB" });
+
+		expect(originalGet("Worker")?.sessionFile).toBe(workerFileA);
+		expect(originalGet("AcpSessionB/Worker")?.sessionFile).toBe(workerFileB);
+		expect(originalGet("Grandchild")?.parentId).toBe("AcpSessionB/Worker");
+	});
 });

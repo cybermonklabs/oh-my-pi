@@ -29,6 +29,7 @@ import { BUILTIN_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/builtin-name
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { goneOnByATurn, storedPatches, writeSessionCopy } from "./helpers/session-copy";
 
 const authStorage = createInMemoryAuthStorage();
 authStorage.keys.setRuntime("anthropic", "test-key");
@@ -548,6 +549,50 @@ describe("experimental context management", () => {
 		release.resolve();
 		await expect(compacted).rejects.toThrow(CompactionCancelledError);
 		expect(boundaries(manager)).toHaveLength(0);
+	});
+
+	// A switch does not wait for a rollover that runs before a prompt. A copy of the session holds the boundary under
+	// the same id, so a dead-end warning put on the newest compaction badges the copy as paused.
+	it("leaves a copy the session switched to while the rollover ended as it was", async () => {
+		using dir = TempDir.createSync("pi-experimental-rollover-copy-");
+		const manager = SessionManager.create(dir.path(), dir.path());
+		let copy: { id: string; file: string } | undefined;
+		const runtime = new ExtensionRuntime();
+		const extension = await loadExtensionFromFactory(
+			pi => {
+				pi.on("auto_compaction_end", async () => {
+					if (copy) return;
+					copy = await writeSessionCopy(manager, dir.path(), goneOnByATurn);
+					await session.switchSession(copy.file);
+				});
+			},
+			dir.path(),
+			new EventBus(),
+			runtime,
+		);
+		const { session, agent, tools } = setup({
+			manager,
+			messages: history(20_000),
+			overrides: { "compaction.thresholdTokens": 10_000 },
+			extensionRunner: new ExtensionRunner([extension], runtime, dir.path(), manager, modelRegistry),
+		});
+		await session.setActiveToolsByName(tools.map(tool => tool.name));
+		vi.spyOn(agent, "prompt").mockResolvedValue();
+		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 190_000, contextWindow: 200_000, percent: 95 });
+		const events = observe(session);
+
+		await session.prompt("Go on.");
+		await session.waitForIdle();
+		await manager.flush();
+
+		if (!copy) throw new Error("Expected a rollover before the prompt");
+		expect(manager.getSessionId()).toBe(copy.id);
+		// The rollover did reach its dead end after the switch.
+		expect(events.some(event => event.type === "notice" && event.source === "compaction")).toBe(true);
+		expect({
+			boundaries: boundaries(manager).map(entry => [entry.details, entry.warning]),
+			stored: await storedPatches(copy.file),
+		}).toEqual({ boundaries: [[{ kind: "experimental-context-rollover", version: 1 }, undefined]], stored: [] });
 	});
 
 	it.each([

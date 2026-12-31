@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import { Database, type SQLQueryBindings } from "bun:sqlite";
 import * as fs from "node:fs/promises";
 import type { ServiceTier, StopReason, Usage } from "@oh-my-pi/pi-ai";
 import { pricingPeerFor } from "@oh-my-pi/pi-catalog/compat/behavior";
@@ -10,8 +10,8 @@ import {
 	hasRecurringTariff,
 } from "@oh-my-pi/pi-catalog/models";
 import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
-import { $envpos, getConfigRootDir, getStatsDbPath, VERSION } from "@oh-my-pi/pi-utils";
-import { ChunkedInsert } from "./chunked-insert";
+import { $envpos, createIndexesIfUnlocked, getConfigRootDir, getStatsDbPath, VERSION } from "@oh-my-pi/pi-utils";
+import { ChunkedInsert, rowsPerStatement, updateFromValues, valuesList } from "./chunked-insert";
 import { classifyAgentType, type ParseSessionResult, readResetFork, type SessionParserState } from "./parser";
 import { ensureRollupSchema, getDailyActivityFromRollup } from "./rollup";
 import {
@@ -27,6 +27,7 @@ import type {
 	AgentType,
 	DailyActivityPoint,
 	FrustrationCounts,
+	MessageErrorUpdate,
 	MessageStats,
 	MessageStatsInput,
 	SnapcompactCompactionStats,
@@ -154,6 +155,15 @@ const SPOTLIGHT_ARG_TOKENS_BACKFILL_KEY = "spotlight_v5_arg_tokens";
 // count only with the arm that shipped. Every transcript that can hold
 // Spotlight entries is re-parsed once by the new rules.
 const SPOTLIGHT_TOGGLE_BACKFILL_KEY = "spotlight_v6_toggle";
+// Rows stored before entry_patch records were applied are derived again once, for transcripts
+// modified since the first writer of those records. Older cursors remain untouched.
+const ENTRY_PATCH_BACKFILL_KEY = "entry_patch_v1";
+const ENTRY_PATCH_SINCE_MS = Date.parse("2026-11-15T13:34:58Z");
+// Older readers stored marked copies as separate calls. Re-derive affected files once, only with the
+// origin-column migration, so those copies yield to their call's first stored row. No journal carries
+// copyOf before the build that writes it; this floor precedes that build. Older cursors stay put.
+const ORIGIN_BACKFILL_KEY = "messages_origin_v1";
+const ORIGIN_SINCE_MS = Date.parse("2026-12-06T07:53:12Z");
 // Snapcompact compactions are filled by the parser; transcripts ingested before
 // the table existed are re-parsed once. Compaction entries carry `method` and
 // `tokensAfter` only since this date, so older cursors stay put.
@@ -269,13 +279,12 @@ function initializeStatsDatabase(database: Database): void {
 			agent_type TEXT NOT NULL DEFAULT 'main',
 			service_tier TEXT,
 			purpose TEXT,
+			origin TEXT,
 			UNIQUE(session_file, entry_id)
 		);
 
-		-- Fork-guard identity lookups key on (entry_id, timestamp). Time-first
-		-- keeps one transcript's rows in a few neighbouring leaves; entry-first
-		-- scattered every insert, delete and lookup across the whole index. The
-		-- composite also serves every timestamp range scan.
+		-- Time-first keeps one transcript's rows in neighbouring leaves and also serves range scans.
+		-- Logical-origin guards still use this index's timestamp prefix; details retain physical ids.
 		DROP INDEX IF EXISTS idx_messages_timestamp;
 		DROP INDEX IF EXISTS idx_messages_entry_timestamp;
 		CREATE INDEX IF NOT EXISTS idx_messages_timestamp_entry ON messages(timestamp, entry_id);
@@ -443,6 +452,8 @@ function initializeStatsDatabase(database: Database): void {
 			edit TEXT NOT NULL,
 			PRIMARY KEY (session_file, tool_call_id)
 		) WITHOUT ROWID;
+		-- The fork guard of upsertSpotlightNeeds looks a call up by its id alone.
+		CREATE INDEX IF NOT EXISTS idx_spotlight_needs_call ON spotlight_needs(tool_call_id);
 
 		-- Snapcompact compactions: the session's context estimate before and after each one.
 		CREATE TABLE IF NOT EXISTS snapcompact_compactions (
@@ -518,6 +529,19 @@ function initializeStatsDatabase(database: Database): void {
 		database.run("ALTER TABLE spotlight_calls ADD COLUMN arg_tokens TEXT");
 	}
 	const messageColumns = database.query("PRAGMA table_info(messages)").all() as { name: string }[];
+	// Nullable so older writers can keep inserting rows with their existing column lists.
+	if (!messageColumns.some(column => column.name === "origin")) {
+		database.transaction(() => {
+			database.run("ALTER TABLE messages ADD COLUMN origin TEXT");
+			database.run("UPDATE messages SET origin = entry_id");
+			reparseModifiedSince(database, ORIGIN_BACKFILL_KEY, ORIGIN_SINCE_MS);
+		})();
+	}
+	// Each sync repairs older writers' NULL-origin rows from their journals. Deleted journals keep
+	// their cached usage and remain in this partial index without disturbing other sessions' cursors.
+	database.run(
+		"CREATE INDEX IF NOT EXISTS idx_messages_origin_missing ON messages(session_file) WHERE origin IS NULL",
+	);
 	if (!messageColumns.some(column => column.name === "premium_requests")) {
 		database.run("ALTER TABLE messages ADD COLUMN premium_requests REAL NOT NULL DEFAULT 0");
 	}
@@ -644,6 +668,7 @@ function initializeStatsDatabase(database: Database): void {
 	reparseSpotlightSessions(database, SPOTLIGHT_NEEDS_BACKFILL_KEY);
 	reparseSpotlightSessions(database, SPOTLIGHT_ARG_TOKENS_BACKFILL_KEY);
 	reparseModifiedSince(database, SPOTLIGHT_TOGGLE_BACKFILL_KEY, SPOTLIGHT_SINCE_MS);
+	reparseModifiedSince(database, ENTRY_PATCH_BACKFILL_KEY, ENTRY_PATCH_SINCE_MS);
 	reparseModifiedSince(database, SNAPCOMPACT_COMPACTIONS_BACKFILL_KEY, SNAPCOMPACT_COMPACTIONS_SINCE_MS);
 	reparseModifiedSince(database, MODEL_USAGE_PURPOSE_BACKFILL_KEY, MODEL_USAGE_SINCE_MS);
 	reparseModifiedSince(database, TOOL_APPROVALS_BACKFILL_KEY, TOOL_APPROVALS_SINCE_MS);
@@ -794,27 +819,35 @@ function calculateNoCacheInputCost(
 	return calculateUncachedInputCost(cost, promptInputTokens, timestamp);
 }
 
+// The rows each backfill reads. Just before its read, each backfill makes a partial index of exactly these rows, keyed
+// by a column its WHERE fixes, so the read searches the index instead of scanning `messages`. The open finds that index
+// by name alone, so a WHERE edited under the old name leaves a store's old index in place and the read scans again:
+// change the index name with its WHERE.
+const CATALOG_COST_BACKFILL_ROWS = "cost_total = 0 AND total_tokens > 0";
+const NO_CACHE_INPUT_BACKFILL_ROWS = "cost_no_cache_input IS NULL";
+
 function backfillMissingCatalogCosts(database: Database): void {
 	const ran = database.query("SELECT value FROM meta WHERE key = ?").get(CATALOG_COST_BACKFILL_KEY) as
 		| { value: string }
 		| undefined;
 	if (ran?.value === VERSION) return;
+	createIndexesIfUnlocked(database, [
+		[
+			"idx_messages_cost_missing",
+			`CREATE INDEX IF NOT EXISTS idx_messages_cost_missing ON messages(cost_total) WHERE ${CATALOG_COST_BACKFILL_ROWS}`,
+		],
+	]);
 	const markRan = database.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)");
 	const rows = database
 		.query(`
 			SELECT id, provider, model, timestamp, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
 			FROM messages
-			WHERE cost_total = 0 AND total_tokens > 0
+			WHERE ${CATALOG_COST_BACKFILL_ROWS}
 		`)
 		.all() as CostBackfillRow[];
 
-	const update = database.query(`
-		UPDATE messages
-		SET cost_input = ?, cost_output = ?, cost_cache_read = ?, cost_cache_write = ?, cost_total = ?
-		WHERE id = ?
-	`);
-
 	const applyBackfill = database.transaction(() => {
+		const updates: [number, number, number, number, number, number][] = [];
 		for (const row of rows) {
 			// A stored zero cannot distinguish missing historical prices from an
 			// explicitly free request. Never reprice recorded recurring-tariff
@@ -839,8 +872,19 @@ function backfillMissingCatalogCosts(database: Database): void {
 
 			if (!cost || cost.total === 0) continue;
 
-			update.run(cost.input, cost.output, cost.cacheRead, cost.cacheWrite, cost.total, row.id);
+			updates.push([row.id, cost.input, cost.output, cost.cacheRead, cost.cacheWrite, cost.total]);
 		}
+		updateFromValues(
+			database,
+			updates,
+			values => `
+				UPDATE messages
+				SET cost_input = v.column2, cost_output = v.column3, cost_cache_read = v.column4,
+					cost_cache_write = v.column5, cost_total = v.column6
+				FROM (VALUES ${values}) AS v
+				WHERE messages.id = v.column1
+			`,
+		);
 		markRan.run(CATALOG_COST_BACKFILL_KEY, VERSION);
 	});
 
@@ -852,17 +896,23 @@ function backfillNoCacheInputCosts(database: Database): void {
 		| { value: string }
 		| undefined;
 	if (row?.value === BACKFILL_COMPLETE) return;
+	createIndexesIfUnlocked(database, [
+		[
+			"idx_messages_no_cache_input_missing",
+			`CREATE INDEX IF NOT EXISTS idx_messages_no_cache_input_missing ON messages(cost_no_cache_input) WHERE ${NO_CACHE_INPUT_BACKFILL_ROWS}`,
+		],
+	]);
 	const markComplete = database.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)");
 	const rows = database
 		.query(`
 			SELECT id, provider, model, timestamp, input_tokens, cache_read_tokens, cache_write_tokens
 			FROM messages
-			WHERE cost_no_cache_input IS NULL
+			WHERE ${NO_CACHE_INPUT_BACKFILL_ROWS}
 		`)
 		.all() as NoCacheInputCostBackfillRow[];
 
-	const update = database.query("UPDATE messages SET cost_no_cache_input = ? WHERE id = ?");
 	const applyBackfill = database.transaction(() => {
+		const updates: [number, number][] = [];
 		for (const row of rows) {
 			const cost = calculateNoCacheInputCost(
 				row.provider,
@@ -875,8 +925,14 @@ function backfillNoCacheInputCosts(database: Database): void {
 				},
 				row.timestamp,
 			);
-			update.run(cost ?? 0, row.id);
+			updates.push([row.id, cost ?? 0]);
 		}
+		updateFromValues(
+			database,
+			updates,
+			values =>
+				`UPDATE messages SET cost_no_cache_input = v.column2 FROM (VALUES ${values}) AS v WHERE messages.id = v.column1`,
+		);
 		markComplete.run(NO_CACHE_INPUT_BACKFILL_KEY, BACKFILL_COMPLETE);
 	});
 	applyBackfill();
@@ -890,7 +946,9 @@ function backfillNoCacheInputCosts(database: Database): void {
  * parser-filled rows. Keys: {@link SPOTLIGHT_BACKFILL_KEY} (the Spotlight
  * tables are new), {@link SPOTLIGHT_TOGGLE_BACKFILL_KEY} (the experiment became
  * a toggle), {@link SNAPCOMPACT_COMPACTIONS_BACKFILL_KEY} (the table is new),
- * {@link MODEL_USAGE_PURPOSE_BACKFILL_KEY} (`messages.purpose` is new).
+ * {@link MODEL_USAGE_PURPOSE_BACKFILL_KEY} (`messages.purpose` is new), and
+ * {@link ENTRY_PATCH_BACKFILL_KEY} (stored rows use their entries' patched fields), and
+ * {@link ORIGIN_BACKFILL_KEY} (logical call origins), run only by the origin-column migration.
  */
 function reparseModifiedSince(database: Database, key: string, sinceMs: number): void {
 	const row = database.query<{ value: string }, [string]>("SELECT value FROM meta WHERE key = ?").get(key);
@@ -1168,6 +1226,8 @@ export function applySessionParseResults(sessions: ParsedSession[]): {
 					const toolById = new Map(tools.map(row => [row.tool_call_id, row]));
 					const absentMessages = new Set(messageById.keys());
 					const absentUsers = new Set(userById.keys());
+					// Apply each retraction and every later link of the same prompt in order.
+					const retracted = new Set<string>();
 					const absentTools = new Set(toolById.keys());
 					const stats = result.stats.filter(row => {
 						if (messageById.get(row.entryId) !== row.timestamp) return true;
@@ -1191,9 +1251,14 @@ export function applySessionParseResults(sessions: ParsedSession[]): {
 						userStats,
 						toolCalls,
 						// A reused ID needs fresh linkage after its old identity is removed.
-						userLinks: result.userLinks.filter(
-							row => absentUsers.has(row.entryId) || userById.get(row.entryId)?.model == null,
-						),
+						userLinks: result.userLinks.filter(row => {
+							if (row.model === null) retracted.add(row.entryId);
+							return (
+								retracted.has(row.entryId) ||
+								absentUsers.has(row.entryId) ||
+								userById.get(row.entryId)?.model == null
+							);
+						}),
 						toolResults: result.toolResults.filter(
 							row => absentTools.has(row.toolCallId) || toolById.get(row.toolCallId)?.result_chars == null,
 						),
@@ -1278,6 +1343,7 @@ export function applySessionParseResults(sessions: ParsedSession[]): {
 		// Remove replaced rows before choosing new fork owners, then write each table once per batch.
 		changes +=
 			insertMessageStats(parsedRows(writes, result => result.stats)) +
+			updateMessageErrors(parsedRows(writes, result => result.messageErrors)) +
 			insertUserMessageStats(parsedRows(writes, result => result.userStats)) +
 			updateUserMessageLinks(parsedRows(writes, result => result.userLinks)) +
 			insertToolCalls(parsedRows(writes, result => result.toolCalls)) +
@@ -1313,8 +1379,25 @@ export function getDataVersion(): number | null {
 	return db.query<{ data_version: number }, []>("PRAGMA data_version").get()?.data_version ?? null;
 }
 
+/**
+ * Drop only the cursors of sessions with older writers' NULL-origin rows, using the partial index.
+ * A readable journal is required to repair them; deleted journals keep their cached rows and are
+ * revisited without invalidating other cursors. Unmarked copies cannot be recognized as copies.
+ * Returns whether a reconciliation replay is pending.
+ */
 export function prepareSessionSync(): boolean {
-	return Boolean(db?.query("SELECT 1 FROM meta WHERE key = 'session_reconciliation'").get());
+	if (!db) return false;
+	const database = db;
+	const sessions = database
+		.query<{ session_file: string }, []>("SELECT DISTINCT session_file FROM messages WHERE origin IS NULL")
+		.all();
+	if (sessions.length > 0) {
+		const drop = database.query("DELETE FROM file_offsets WHERE session_file = ?");
+		database.transaction(() => {
+			for (const { session_file } of sessions) drop.run(session_file);
+		})();
+	}
+	return Boolean(database.query("SELECT 1 FROM meta WHERE key = 'session_reconciliation'").get());
 }
 
 export function completeSessionSync(reconcile: boolean): void {
@@ -1324,21 +1407,11 @@ export function completeSessionSync(reconcile: boolean): void {
 /**
  * Insert message stats into the database.
  *
- * Forked / branched sessions (see `SessionManager.fork()` and
- * `createBranchedSession()` in `@oh-my-pi/pi-coding-agent`) deep-copy a parent
- * session's entries into a new JSONL — same `entry_id`, `timestamp`, `model`,
- * `provider`, token counts, and `responseId`. The `UNIQUE(session_file,
- * entry_id)` constraint alone keys each row by file, so without the guard
- * below the same provider request would land twice and inflate every
- * aggregate. The {@link ChunkedInsert} fork guard skips inserts whose
- * `(entry_id, timestamp)` already exists under a different `session_file` —
- * first-write-wins across the lineage. Same-file re-syncs still hit the
- * `ON CONFLICT(session_file, entry_id)` upsert below, which re-derives the
- * stored cost (orchestration-aware) and keeps `premium_requests` monotonic, so
- * a forced re-parse repairs historical `premium_requests` and cost fix-ups. It
- * also rewrites the parser-derived `purpose`, `duration` and `ttft`, so a row
- * stored by a build that did not read them from `model_usage` entries is
- * repaired by the same re-parse.
+ * Forks retain physical ids; recovery and rewind copies have new ids with the same logical origin
+ * (`copyOf ?? id`). The first stored row owns `(origin, timestamp)`, including same-file copies.
+ * Its physical identity still permits re-sync upserts of cost, premium requests, credits, purpose
+ * and timings. NULL origins from older writers mean `entry_id`; later reconciliation removes the
+ * second stored row, retaining physical ids for request details and reply links.
  */
 export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 	if (!db) return 0;
@@ -1348,6 +1421,7 @@ export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 		columns: [
 			"session_file",
 			"entry_id",
+			"origin",
 			"folder",
 			"model",
 			"provider",
@@ -1375,8 +1449,10 @@ export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 			"service_tier",
 			"purpose",
 		],
-		identity: ["entry_id", "timestamp"],
+		identity: ["COALESCE(origin, entry_id)", "timestamp"],
+		rowIdentity: "entry_id",
 		upsert: `ON CONFLICT(session_file, entry_id) DO UPDATE SET
+			origin = excluded.origin,
 			duration = excluded.duration,
 			ttft = excluded.ttft,
 			purpose = excluded.purpose,
@@ -1397,12 +1473,14 @@ export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 			const noCacheInputCost = calculateNoCacheInputCost(s.provider, s.model, s.usage, s.timestamp) ?? 0;
 			const reportedNano = s.usage.aiu?.nano;
 			const aiuNano = isValidAiuNano(reportedNano) ? reportedNano : null;
+			const origin = s.origin ?? s.entryId;
 			writer.add(
 				s.sessionFile,
-				[s.entryId, s.timestamp],
+				[origin, s.timestamp],
 				[
 					s.sessionFile,
 					s.entryId,
+					origin,
 					s.folder,
 					s.model,
 					s.provider,
@@ -1434,6 +1512,24 @@ export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 		}
 		return writer.finish();
 	});
+}
+
+/** Write a discarded assistant message's final error, which its marker records after the message was stored. */
+export function updateMessageErrors(updates: Iterable<MessageErrorUpdate>): number {
+	if (!db) return 0;
+	const stmt = db.query(`
+		UPDATE messages
+		   SET error_message = ?
+		 WHERE session_file = ? AND entry_id = ? AND error_message IS NOT ?
+	`);
+	let updated = 0;
+	atomically(db, () => {
+		for (const row of updates) {
+			const result = stmt.run(row.errorMessage, row.sessionFile, row.entryId, row.errorMessage);
+			if (result.changes > 0) updated++;
+		}
+	});
+	return updated;
 }
 
 /**
@@ -1728,14 +1824,20 @@ function backfillAgentType(database: Database): void {
 	const sessionFiles = database.query("SELECT DISTINCT session_file FROM messages").all() as {
 		session_file: string;
 	}[];
-	const update = database.query("UPDATE messages SET agent_type = ? WHERE session_file = ?");
 	const markComplete = database.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)");
 	const apply = database.transaction(() => {
+		const updates: [string, AgentType][] = [];
 		for (const { session_file } of sessionFiles) {
 			const agentType = classifyAgentType(session_file);
 			// Rows already default to 'main'; only the nested transcripts move.
-			if (agentType !== "main") update.run(agentType, session_file);
+			if (agentType !== "main") updates.push([session_file, agentType]);
 		}
+		updateFromValues(
+			database,
+			updates,
+			values =>
+				`UPDATE messages SET agent_type = v.column2 FROM (VALUES ${values}) AS v WHERE messages.session_file = v.column1`,
+		);
 		markComplete.run(AGENT_TYPE_BACKFILL_KEY, BACKFILL_COMPLETE);
 	});
 	apply();
@@ -1905,26 +2007,33 @@ export function insertUserMessageStats(stats: Iterable<UserMessageStats>): numbe
 }
 
 /**
- * Backfill the responding `model`/`provider` on user-message rows that were
- * persisted before their assistant reply was parsed by an incremental tail
- * read. Each row is updated at most once because the `model IS NULL` guard
- * short-circuits subsequent passes.
+ * Link a prompt to its reply or retract the link when a discard marker names that reply.
+ * Apply updates in transcript order so a later retry can fill the cleared row. A link only fills
+ * an uncredited row; a retraction only clears a credited one.
  *
  * Returns the number of rows actually updated.
  */
 export function updateUserMessageLinks(links: Iterable<UserMessageLink>): number {
 	if (!db) return 0;
 
-	const stmt = db.query(`
+	const link = db.query(`
 		UPDATE user_messages
 		   SET model = ?, provider = ?
 		 WHERE session_file = ? AND entry_id = ? AND model IS NULL
 	`);
+	const retract = db.query(`
+		UPDATE user_messages
+		   SET model = NULL, provider = NULL
+		 WHERE session_file = ? AND entry_id = ? AND model IS NOT NULL
+	`);
 
 	let updated = 0;
 	atomically(db, () => {
-		for (const link of links) {
-			const result = stmt.run(link.model, link.provider, link.sessionFile, link.entryId);
+		for (const row of links) {
+			const result =
+				row.model === null
+					? retract.run(row.sessionFile, row.entryId)
+					: link.run(row.model, row.provider, row.sessionFile, row.entryId);
 			if (result.changes > 0) updated++;
 		}
 	});
@@ -2410,23 +2519,35 @@ export function upsertSpotlightShapes(rows: Iterable<SpotlightShapeRow>): number
 	});
 }
 
+/** A `spotlight_needs` row a batch of {@link upsertSpotlightNeeds} writes, keyed by its tool call id. */
+interface WrittenSpotlightNeed {
+	sessionFile: string;
+	file: string;
+	open: number;
+	reread: string;
+	edit: string;
+}
+
+/** What a batch of {@link upsertSpotlightNeeds} reads for each of its rows before writing. */
+interface StoredSpotlightNeed {
+	/** Index of the row in its batch. */
+	i: number;
+	/** 1 when another transcript already stored the row's call. */
+	claimed: number;
+	file: string | null;
+	reread: string | null;
+	edit: string | null;
+}
+
 /**
  * Merge needed lines of shaped reads: ranges add to the stored ones (a tail parse brings only its own calls'),
  * `open` takes the latest. A fork's copy of another transcript's read is skipped, first writer wins.
+ * Each batch is read with one statement and written with one, with the outcome of writing row by row.
  */
 export function upsertSpotlightNeeds(rows: Iterable<SpotlightNeedRow>): number {
 	if (!db) return 0;
 	const database = db;
-	const claimed = database.query<{ one: number }, [string, string]>(
-		"SELECT 1 AS one FROM spotlight_needs WHERE tool_call_id = ? AND session_file <> ? LIMIT 1",
-	);
-	const stored = database.query<{ file: string; reread: string; edit: string }, [string, string]>(
-		"SELECT file, reread, edit FROM spotlight_needs WHERE session_file = ? AND tool_call_id = ?",
-	);
-	const write = database.query(
-		"INSERT OR REPLACE INTO spotlight_needs (session_file, tool_call_id, file, open, reread, edit) VALUES (?, ?, ?, ?, ?, ?)",
-	);
-	const ranges = (json: string | undefined): [number, number][] => {
+	const ranges = (json: string | null): [number, number][] => {
 		if (!json) return [];
 		const value: unknown = JSON.parse(json);
 		return Array.isArray(value)
@@ -2436,20 +2557,50 @@ export function upsertSpotlightNeeds(rows: Iterable<SpotlightNeedRow>): number {
 				)
 			: [];
 	};
+	const pending = [...rows];
+	// The write binds six values per row, the read three.
+	const batchRows = rowsPerStatement(6);
 	let changes = 0;
 	atomically(database, () => {
-		for (const r of rows) {
-			if (claimed.get(r.toolCallId, r.sessionFile)) continue;
-			const old = stored.get(r.sessionFile, r.toolCallId);
-			changes += write.run(
-				r.sessionFile,
-				r.toolCallId,
-				// A list read's later parse may first touch another window: the stored file stays.
-				old?.file ?? r.file,
-				r.open ? 1 : 0,
-				JSON.stringify(mergeRanges([...ranges(old?.reread), ...r.reread])),
-				JSON.stringify(mergeRanges([...ranges(old?.edit), ...r.edit])),
-			).changes;
+		for (let start = 0; start < pending.length; start += batchRows) {
+			const batch = pending.slice(start, start + batchRows);
+			using lookup = database.prepare<StoredSpotlightNeed, SQLQueryBindings[]>(`
+				SELECT v.column1 AS i,
+					EXISTS (
+						SELECT 1 FROM spotlight_needs AS c WHERE c.tool_call_id = v.column3 AND c.session_file <> v.column2
+					) AS claimed,
+					n.file, n.reread, n.edit
+				FROM (VALUES ${valuesList(batch.length, 3)}) AS v
+				LEFT JOIN spotlight_needs AS n ON n.session_file = v.column2 AND n.tool_call_id = v.column3
+			`);
+			const stored: StoredSpotlightNeed[] = [];
+			for (const row of lookup.all(...batch.flatMap((r, i) => [i, r.sessionFile, r.toolCallId]))) {
+				stored[row.i] = row;
+			}
+			// The read predates the batch's own rows, so a call written earlier in the batch is held by that
+			// row's transcript and carries that row's merged ranges, as when written one row at a time.
+			const written = new Map<string, WrittenSpotlightNeed>();
+			for (const [i, r] of batch.entries()) {
+				const earlier = written.get(r.toolCallId);
+				if (earlier ? earlier.sessionFile !== r.sessionFile : stored[i].claimed) continue;
+				const prior = earlier ?? stored[i];
+				written.set(r.toolCallId, {
+					sessionFile: r.sessionFile,
+					// A list read's later parse may first touch another window: the stored file stays.
+					file: prior.file ?? r.file,
+					open: r.open ? 1 : 0,
+					reread: JSON.stringify(mergeRanges([...ranges(prior.reread), ...r.reread])),
+					edit: JSON.stringify(mergeRanges([...ranges(prior.edit), ...r.edit])),
+				});
+				changes++;
+			}
+			if (written.size === 0) continue;
+			using write = database.prepare(
+				`INSERT OR REPLACE INTO spotlight_needs (session_file, tool_call_id, file, open, reread, edit) VALUES ${valuesList(written.size, 6)}`,
+			);
+			write.run(
+				...[...written].flatMap(([toolCallId, w]) => [w.sessionFile, toolCallId, w.file, w.open, w.reread, w.edit]),
+			);
 		}
 	});
 	return changes;

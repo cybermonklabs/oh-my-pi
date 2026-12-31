@@ -43,6 +43,7 @@ import {
 	formatAsyncJobLabel,
 	type NotifyPattern,
 	OutputNotifier,
+	promoteRunningForegroundJob,
 	raceJobSettlement,
 	resolveAutoBackgroundWaitMs,
 } from "../async";
@@ -92,7 +93,7 @@ import { canLaunchNamed, canManageServices } from "../o2ctl/services";
 import { formatArtifactErrorNotice } from "./output-meta-format";
 import { formatOutputNotice } from "./output-meta-format";
 import { outputMeta, resolveInlineByteCapBudget } from "./output-meta";
-import { resolveShellDirectory } from "./path-utils";
+import { resolveShellDirectory, resolveToCwd } from "./path-utils";
 import {
 	bashApprovalDialect,
 	clauseMutatesShellState,
@@ -122,6 +123,7 @@ import {
 	cfgBashAllowCompoundCommands,
 	cfgBashGitGuard,
 	cfgBashPatterns,
+	reapsBackground,
 } from "../exec/settings";
 import { cfgDisplayShellVisualization } from "../modes/settings";
 import { cfgWorktreeClone, ovnfsCommand } from "../task/settings";
@@ -522,7 +524,9 @@ const SERVICE_READY = type({
 const bashSchemaBase = type({
 	command: "string",
 	"timeout?": type("number").describe(BASH_TIMEOUT_DESCRIPTION),
+	"cwd?": "string",
 	"pty?": "boolean",
+	"async?": "boolean",
 	"notify?": "string",
 });
 
@@ -540,8 +544,11 @@ type BashToolSchema = typeof bashSchemaBase | typeof bashSchemaWithService | typ
 export interface BashToolInput {
 	command: string;
 	timeout?: number;
+	cwd?: string;
 	name?: string;
 	ready?: ServiceReady;
+	/** Return at once: the command runs as a background job that keeps its `timeout` and delivers its result. */
+	async?: boolean;
 	/** Report matching output lines after promotion, or while a named service runs. */
 	notify?: string;
 	pty?: boolean;
@@ -656,6 +663,21 @@ function noticeUrlWrites(notices: string[]): (report: UrlWriteReport) => void {
 		if (failed) notices.push(`[${url} failed: ${text}]`);
 		else if (text) notices.push(`[${url}: ${text}]`);
 	};
+}
+
+/**
+ * The command text approval judges and shows: an explicit `cwd` is a directory change, judged as
+ * `cd <cwd> && <command>`. `bash.patterns` never allows a directory change outright, and the prompt
+ * names the directory.
+ */
+function approvalCommandText(command: string, cwd: unknown): string {
+	return typeof cwd === "string" && cwd !== "" ? `cd ${quotePosixArgument(cwd)} && ${command}` : command;
+}
+
+/** Explicit tool `cwd` keeps the workspace-root alias; a hoisted shell `cd` does not. */
+function resolveCommandCwd(cwd: string | undefined, sessionCwd: string, hoistedShellCwd: boolean): string {
+	if (!cwd) return sessionCwd;
+	return hoistedShellCwd ? resolveShellDirectory(cwd, sessionCwd) : resolveToCwd(cwd, sessionCwd);
 }
 
 /** Words that may precede a simple command in a command list without being its name. */
@@ -874,7 +896,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const rawCommand = input.command;
 		const command = typeof rawCommand === "string" ? rawCommand : "";
 		// An intercepted call is refused outright; asking first would only approve a doomed call.
-		const cwdCommand = extractLeadingCdTarget(command)?.rest ?? command;
+		const cwdCommand = input.cwd ? command : (extractLeadingCdTarget(command)?.rest ?? command);
 		const name = typeof input.name === "string" ? blankToUndefined(input.name) : undefined;
 		const toolCommands = new Set(toolCommandNames(this.session));
 		const interception = bashInterception(
@@ -892,6 +914,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// `bash.patterns` and critical patterns would only match data. Each tool command passes
 		// its own approval when it runs; the line itself only reads.
 		if (isToolCommandLine(command, toolCommands)) return "read";
+		const judged = approvalCommandText(command, input.cwd);
 		const { session: policy, authority } = this.#patternPolicies();
 		// Without `bash.patterns` rules the native analysis only feeds critical-command prompts,
 		// which a caller that cannot prompt (yolo, tier-only reads) never shows.
@@ -901,8 +924,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const allowCompound = cfgBashAllowCompoundCommands.get(this.session.settings);
 		const shell = this.session.settings.getShellConfig().shell;
 		const dialect = bashApprovalDialect(shell);
-		const analysis = dialect ? analyzeBashApproval(command, dialect) : null;
-		const repaired = dialect ? repairHeredocContinuations(command) : null;
+		const analysis = dialect ? analyzeBashApproval(judged, dialect) : null;
+		const repaired = dialect ? repairHeredocContinuations(judged) : null;
 		const extraRestrictionSegments = repaired ? analyzeBashApproval(repaired, dialect!).restrictionSegments : [];
 		const compoundSegments =
 			extraRestrictionSegments.length === 0 ? extractLiteralAndChainFromAnalysis(analysis, allowCompound) : null;
@@ -911,7 +934,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				? (analysis.andChain as (ApprovalAndClause & { simple: ApprovalSimpleCommand })[])
 				: null;
 		const decision = resolveBashPatternDecision(
-			command,
+			judged,
 			analysis,
 			extraRestrictionSegments,
 			compoundClauses,
@@ -924,7 +947,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			authority === policy
 				? decision
 				: resolveBashPatternDecision(
-						command,
+						judged,
 						analysis,
 						extraRestrictionSegments,
 						compoundClauses,
@@ -951,11 +974,16 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				reason: `Prompt required by bash pattern: ${prompted.rule.match}`,
 			};
 		}
-		const singleArgvLine = analysis?.valid && analysis.single ? analysis.single.argv.join(" ") : undefined;
+		// Critical patterns read the command itself too: the `cd` that an explicit `cwd` adds must not hide it.
+		const plain = judged === command ? analysis : dialect ? analyzeBashApproval(command, dialect) : null;
+		const singleArgvLine = plain?.valid && plain.single ? plain.single.argv.join(" ") : undefined;
 		const criticalCommand =
 			command !== "" &&
 			CRITICAL_BASH_PATTERNS.some(
-				pattern => pattern.test(command) || (singleArgvLine !== undefined && pattern.test(singleArgvLine)),
+				pattern =>
+					pattern.test(command) ||
+					pattern.test(judged) ||
+					(singleArgvLine !== undefined && pattern.test(singleArgvLine)),
 			);
 		if (!compoundSegments && criticalCommand) {
 			return { tier: "exec", override: true, reason: "Critical pattern detected" };
@@ -1079,8 +1107,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	}
 
 	readonly formatApprovalDetails = (args: unknown): string[] => {
-		const rawCommand = (args as Partial<BashToolInput>).command;
-		const command = typeof rawCommand === "string" ? rawCommand : "(missing)";
+		const input = args as Partial<BashToolInput>;
+		const rawCommand = input.command;
+		const command = typeof rawCommand === "string" ? approvalCommandText(rawCommand, input.cwd) : "(missing)";
 		if (typeof rawCommand === "string") {
 			const compound = this.#formatCompoundApprovalDetails(command);
 			if (compound) return compound;
@@ -1458,8 +1487,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const fork = "fork" in result ? result.fork : undefined;
 		if (fork && !fork.carried) notices.push(FORK_STATE_LOST_NOTICE);
 		const published = "backgroundJobs" in result ? result.backgroundJobs : undefined;
-		if (published?.length)
-			notices.push(shellJobNotice(published, this.session.backgroundLifecycle === "interactive"));
+		if (published?.length) {
+			const lifecycle = this.session.backgroundLifecycle;
+			notices.push(
+				shellJobNotice(published, lifecycle === "interactive", reapsBackground(lifecycle, this.session.settings)),
+			);
+		}
 		if (fork?.jobs) notices.push(FORK_JOBS_NOTICE);
 		if (notices.length > 0) outputLines.push("", ...notices);
 		// Shaped output already leads with its exit status.
@@ -1995,8 +2028,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		{
 			command: rawCommand,
 			timeout: rawTimeout,
+			cwd,
 			name: rawName,
 			ready: rawReady,
+			async: rawAsync,
 			notify: rawNotify,
 			pty,
 		}: BashToolInput,
@@ -2017,25 +2052,31 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const earlier = earlierCalls(ctx, signal, pty === true ? everyCall : OBSERVED_BY.exec);
 		if (earlier) await earlier;
 
-		// Extract a leading `cd <path> && ...` / `cd <path>; ...` into the working
-		// directory. The scanner captures only a single path token and defers to the
-		// shell for anything else (redirects, extra args, shell expansion), so it
-		// never absorbs shell syntax like `cd /tmp 2>/dev/null && ...`. `&&` always
-		// hoists: a missing directory fails early, as the shell would short-circuit.
-		// `;` runs the rest even when `cd` fails, so it hoists only onto an existing
-		// host directory; anything else (URL targets included) stays with the shell.
-		// The target is a shell path: `/` is the filesystem root.
-		let cwd: string | undefined;
-		const cd = extractLeadingCdTarget(command);
-		const virtualTarget = cd !== null && InternalUrlRouter.instance().canHandle(cd.path);
-		const semicolonDirectory =
-			cd?.separator === ";" &&
-			!virtualTarget &&
-			(await fs.promises.stat(resolveShellDirectory(cd.path, this.session.cwd)).catch(() => null))?.isDirectory();
-		if (cd && (cd.separator === "&&" || semicolonDirectory === true)) {
-			cwd = cd.path;
-			command = cd.rest;
-			if (cd.separator === ";") ran.cdSeparator = ";";
+		// Extract a leading `cd <path> && ...` / `cd <path>; ...` into cwd when the
+		// model ignores the cwd parameter. The scanner captures only a single path
+		// token and defers to the shell for anything else (redirects, extra args,
+		// shell expansion), so it never absorbs shell syntax like
+		// `cd /tmp 2>/dev/null && ...` into the structured cwd. `&&` always hoists:
+		// a missing directory fails early, as the shell would short-circuit. `;`
+		// runs the rest even when `cd` fails, so it hoists only onto an existing host
+		// directory; anything else (URL targets included) stays with the shell.
+		// The target is a shell path: `/` is the filesystem root, not the workspace
+		// alias an explicit tool `cwd` keeps.
+		const explicitCwd = cwd;
+		let hoistedShellCwd = false;
+		if (!cwd) {
+			const cd = extractLeadingCdTarget(command);
+			const virtualTarget = cd !== null && InternalUrlRouter.instance().canHandle(cd.path);
+			const semicolonDirectory =
+				cd?.separator === ";" &&
+				!virtualTarget &&
+				(await fs.promises.stat(resolveShellDirectory(cd.path, this.session.cwd)).catch(() => null))?.isDirectory();
+			if (cd && (cd.separator === "&&" || semicolonDirectory === true)) {
+				hoistedShellCwd = !virtualTarget;
+				cwd = cd.path;
+				command = cd.rest;
+				if (cd.separator === ";") ran.cdSeparator = ";";
+			}
 		}
 		const sanitizeOutput = ctx?.toolSecrets?.sanitizeText;
 		const name = blankToUndefined(rawName);
@@ -2043,6 +2084,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		if (!name) validateShellJobTimeout(this.session, rawTimeout, maxTimeout);
 		const ready = normalizeReady(rawReady);
 		const notifySource = blankToUndefined(rawNotify);
+		const asyncRequested = rawAsync === true;
 		const pendingNotices: string[] = [];
 		if (name !== undefined) {
 			if (!this.#launchEnabled) throw new ToolError("Service launch is disabled in this session.");
@@ -2054,14 +2096,16 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				);
 			}
 			if (rawTimeout !== undefined) pendingNotices.push("[timeout ignored: use ready.timeout]");
+			if (asyncRequested) pendingNotices.push("[async ignored: services start async]");
 			// Host and timeout configure a readiness condition without naming one.
 			if (
 				ready === undefined &&
 				(blankToUndefined(rawReady?.host) !== undefined || Number.isFinite(rawReady?.timeout))
 			)
 				pendingNotices.push("[ready ignored: needs log or port]");
-		} else if (ready !== undefined) {
-			pendingNotices.push("[ready ignored: needs name]");
+		} else {
+			if (ready !== undefined) pendingNotices.push("[ready ignored: needs name]");
+			if (asyncRequested && pty) pendingNotices.push("[pty ignored: async runs without a terminal]");
 		}
 		if (
 			notifySource !== undefined &&
@@ -2137,11 +2181,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// tier this command was approved at. A URL cwd stays a URL: only that
 		// filesystem can enter it, so a service's or pty command's shell process
 		// starts on the host and enters it.
-		const approval = this.approval({ command: rawCommand }, undefined, { prompts: false });
+		const approval = this.approval({ command: rawCommand, cwd: explicitCwd }, undefined, { prompts: false });
 		const approvalTier = typeof approval === "string" ? approval : approval.tier;
 		const router = InternalUrlRouter.instance();
 		const virtualCwd = cwd && router.canHandle(cwd) ? router.normalize(cwd) : undefined;
-		const commandCwd = virtualCwd ?? (cwd ? resolveShellDirectory(cwd, this.session.cwd) : this.session.cwd);
+		const commandCwd = virtualCwd ?? resolveCommandCwd(cwd, this.session.cwd, hoistedShellCwd);
 		if (cwd) ran.cwd = commandCwd;
 		// Where a process for this command starts: a URL directory has none of its own.
 		const hostCwd = virtualCwd === undefined ? commandCwd : this.session.cwd;
@@ -2254,11 +2298,16 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const liveOutput = sanitizeOutput ? undefined : this.session.getClientBridge?.()?.openToolOutput?.(toolCallId);
 
 		const autoBgManager = this.session.asyncJobManager;
+		if (asyncRequested && !autoBgManager) throw new ToolError("async is unavailable in this session.");
 		// At the running-job cap, fall through to direct foreground execution
-		// instead of failing every bash call until a slot frees up.
-		if (!pty && autoBgManager && !autoBgManager.atCapacity) {
-			const foregroundWaitMs =
-				this.session.timedPromotion !== false ? resolveAutoBackgroundWaitMs(timeoutMs) : undefined;
+		// instead of failing every bash call until a slot frees up. An `async` call
+		// is refused there: its caller asked not to wait for the command.
+		if (autoBgManager && (asyncRequested || (!pty && !autoBgManager.atCapacity))) {
+			const foregroundWaitMs = asyncRequested
+				? 0
+				: this.session.timedPromotion !== false
+					? resolveAutoBackgroundWaitMs(timeoutMs)
+					: undefined;
 			// A tool command about to ask the user promotes the run to the background at once.
 			const approvalPrompt = Promise.withResolvers<{ kind: "approval" }>();
 			const verdictHold = new VerdictHold();
@@ -2334,10 +2383,18 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				autoBgManager.releaseForegroundJob(job.jobId);
 				throw new ToolAbortError(job.getLatestText() || "[aborted]");
 			}
-			job.background();
-			autoBgManager.backgroundJob(job.jobId, {
+			// Main may have cancelled the row, or the command may have settled, while the wait reported:
+			// promote only a row that still runs in the foreground.
+			const promotion = promoteRunningForegroundJob(autoBgManager, job.jobId, {
 				foregroundWindowSpent: waitResult.kind === "elapsed" && !detachRequested,
 			});
+			if (promotion === "settled") {
+				const settled = await job.completion;
+				if (settled.kind === "completed") return settled.result;
+				throw settled.error;
+			}
+			if (promotion === "ended") throw new ToolAbortError(job.getLatestText() || "[aborted]");
+			job.background();
 			// "steer": a queued user/peer message arrived mid-wait — background
 			// the command (it keeps running) so the message injects promptly.
 			// "approval": a tool command is asking the user; the prompt stays open while the job runs on.

@@ -4,6 +4,7 @@
  */
 import { describe, expect, it, vi } from "bun:test";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
+import { PromptDroppedError } from "../../src/session/agent-session";
 import type { AgentSessionHandle } from "../../src/session/agent-session-handle";
 import { FLEET_SENT_MESSAGE_TYPE } from "../../src/ui/fleet/types";
 import { useInteractiveMode } from "../helpers/tcodingagen17";
@@ -23,5 +24,19 @@ describe("fleet rows", () => {
 			{ display: true, excludeFromContext: true, details: { ref: "UxDialogs", text: "tighten the radius" } },
 		]);
 		expect(prompt).toHaveBeenCalledTimes(1);
+	});
+
+	it("reports a message that the agent's session refuses", async () => {
+		const prompt = async (_text: string, options?: { throwOnDrop?: boolean }) => {
+			if (options?.throwOnDrop) throw new PromptDroppedError();
+			return true;
+		};
+		const live = { activeToolExecutionUpdates: () => [], prompt } as unknown as AgentSessionHandle;
+		vi.spyOn(AgentLifecycleManager.global(), "ensureLive").mockResolvedValue(live);
+		const reported = Promise.withResolvers<void>();
+		const error = vi.spyOn(fixture.mode, "showError").mockImplementation(() => reported.resolve());
+		await fixture.mode.sendToAgent("UxDialogs", "tighten the radius");
+		await Promise.race([reported.promise, Bun.sleep(1_000)]);
+		expect(error).toHaveBeenCalledTimes(1);
 	});
 });

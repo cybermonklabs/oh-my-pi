@@ -682,6 +682,18 @@ export interface ModelDoses {
 	readonly neurons: readonly NeuronDose[];
 }
 
+/**
+ * Sees the exact request a transport sent: over HTTP once the fetch took a POST, over a WebSocket once the request's
+ * frame went to the socket. A throw is ignored: an observer neither refuses nor fails the request.
+ */
+export type WireRequestObserver = (
+	transport: "http" | "websocket",
+	model: Model,
+	url: string | URL | Request,
+	headers: RequestInit["headers"],
+	body: RequestInit["body"],
+) => void;
+
 export interface StreamOptions {
 	/**
 	 * Whether a tool call the model writes as text runs, for models the
@@ -775,6 +787,21 @@ export interface StreamOptions {
 	 * Default: 60000 (60 seconds). Set to 0 to disable the cap.
 	 */
 	maxRetryDelayMs?: number;
+	/**
+	 * Whether the provider sends a request again after a rate limit (HTTP 429)
+	 * refused it. Default `true`: the provider waits the response's retry hint
+	 * (or its own backoff) and resends, within its retry budget. A caller that
+	 * can send the request to another model sets `false`: the 429 ends the call
+	 * after one request, with the response's retry timing kept on the error, and
+	 * the caller's fallback decides what happens next.
+	 *
+	 * Honored by: `anthropic-messages`, `openai-completions` (Kimi Code and
+	 * Synthetic included), `openai-responses`, `azure-openai-responses`, and
+	 * GitLab Duo's routes to them. A 429
+	 * that Anthropic Messages answers by changing the request (dropping fast
+	 * mode, or the subscription's slow lane) still sends that changed request.
+	 */
+	retryRateLimits?: boolean;
 	/**
 	 * Optional metadata to include in API requests.
 	 * Providers extract the fields they understand and ignore the rest.
@@ -925,8 +952,25 @@ export interface StreamOptions {
 	 * are not covered.
 	 */
 	maxInFlightRequests?: Record<string, number>;
-	/** Called after the provider slot is acquired, before each model dispatch; throwing refuses that attempt. */
-	beforeDispatch?: () => void;
+	/**
+	 * Called after the provider slot is acquired, before each model dispatch and each HTTP attempt (retries
+	 * included); throwing refuses that attempt. A returned promise holds the attempt until it settles, and a
+	 * rejection refuses it (a process pause parks side requests and provider retries this way).
+	 */
+	beforeDispatch?: () => void | Promise<void>;
+	/**
+	 * Called as the last step before every HTTP attempt of the request, in the transport fetch the request is
+	 * built with ({@link transportFetch}): retries, provider resends, and an attempt whose credential lookup or
+	 * signing ran after `onPayload`, after any `PI_REQ_DEBUG` request dump, on the delta tunnel as on plain HTTP.
+	 * On the delta tunnel it runs again right before the request's frames go on the socket, and before the HTTP
+	 * send when the tunnel sends nothing. Throwing refuses that attempt.
+	 */
+	beforeHttpAttempt?: () => void;
+	/**
+	 * The caller's router chose this call's model for it, so no model-call guard is asked (`addModelCallGuard`), except
+	 * after a `beforeDispatch` that held the call.
+	 */
+	routeChosen?: boolean;
 	/** @internal Keep the in-flight permit until a provider's bounded terminal drain finishes. */
 	waitForTerminalDrain?: boolean;
 	/**
@@ -940,6 +984,15 @@ export interface StreamOptions {
 		model?: Model<Api>,
 		signal?: AbortSignal,
 	) => unknown | undefined | Promise<unknown | undefined>;
+	/**
+	 * Called as a request attempt goes to the transport: after `onPayload`, after a connection handshake the provider
+	 * awaits itself, over HTTP as the fetch starts after any compression of the request body, and over a WebSocket once
+	 * the request's frame went to the socket. Only a request to a model for which `reportsSend` is true calls it; for any
+	 * other model, the return of `onPayload` is that moment.
+	 */
+	onSend?: (model?: Model<Api>) => void;
+	/** Sees each request this call sends, exactly as sent ({@link WireRequestObserver}), and not nested requests. */
+	onWireRequest?: WireRequestObserver;
 	/**
 	 * Optional callback for provider response metadata after headers are received.
 	 * Standard Responses WS reports each physical handshake once with
@@ -964,7 +1017,7 @@ export interface StreamOptions {
 	 * in the iterator while waiting for the first semantic stream event. Set to
 	 * `0` to disable both layers for this request. After the first semantic
 	 * event arrives, `streamIdleTimeoutMs` governs inter-event stalls. Falls
-	 * back to `PI_STREAM_FIRST_EVENT_TIMEOUT_MS` and then to a 900s default.
+	 * back to `PI_STREAM_FIRST_EVENT_TIMEOUT_MS` and then to a 300s default.
 	 * OpenAI-family transports additionally honor
 	 * `PI_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS` as the most-specific override and
 	 * floor the first-event budget at the resolved idle (per-call
@@ -983,7 +1036,7 @@ export interface StreamOptions {
 	 * mid-stream stalls (broker dies, half-open socket, model produces no real
 	 * progress for too long). Set to `0` to disable. Falls back to
 	 * `PI_STREAM_IDLE_TIMEOUT_MS` (alias: `PI_OPENAI_STREAM_IDLE_TIMEOUT_MS`)
-	 * and then to a 900s default.
+	 * and then to a 300s default.
 	 */
 	streamIdleTimeoutMs?: number;
 	/**
@@ -1092,6 +1145,14 @@ export interface StreamOptions {
 	 * so callers gate it on `promptCacheRefresh` returning "prewarm".
 	 */
 	prewarm?: boolean;
+	/**
+	 * With a `none` tool choice: the caller runs no tool call the reply makes, so the Anthropic Messages adapter keeps
+	 * the tools and sends no `tool_choice`, as the requests before it did: Anthropic keys the cached messages on
+	 * `tool_choice`, so a `none` they did not send writes them all to the cache again. It sends `none` when the request
+	 * as sent, after `onPayload`, declares a tool the provider runs itself, which only `none` keeps from running.
+	 * Other adapters send `none` as given.
+	 */
+	toolFreeTurn?: boolean;
 }
 
 /**
@@ -1111,6 +1172,8 @@ export interface LiveSteering {
  */
 export interface LiveSteerClaim {
 	readonly messages: readonly UserMessage[];
+	/** Told that the input was sent, before the server acknowledges it. */
+	markSent?(): void;
 	/** The server owns the input: the caller records it right after the current response. */
 	accept(): void;
 	/** Not delivered: the caller sends the input with its next request. */
@@ -1635,9 +1698,9 @@ export interface AnthropicMessagePayload {
  */
 export interface AnthropicRequestControls {
 	/**
-	 * `context.messages.length` of the request that produced this response, i.e. the
-	 * response's own index. A record found at another index belongs to a history that was
-	 * rewritten before it (compaction, dropped messages) and is not replayed as controls.
+	 * The response's index, counted over the request's messages other than empty
+	 * error turns. Replay treats a record at a different counted index as rewritten
+	 * history and does not replay its control changes.
 	 */
 	messageIndex: number;
 	/** Present when the request kept a stable tool declaration (`supportsMidConversationToolChanges`). Source tool names, not wire names. */
@@ -1779,6 +1842,8 @@ export interface UserMessage {
 	historyRewriteAt?: number;
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
+	/** Caller correlation id for the input this message came from (an extension's `sendUserInput` `tag`). Never sent to providers. */
+	tag?: string;
 	/** Provider-specific opaque payload used to reconstruct transport-native history. */
 	providerPayload?: ProviderPayload;
 	timestamp: number; // Unix timestamp in milliseconds
@@ -1800,6 +1865,11 @@ export interface DeveloperMessage {
 	 * `additional_tools` input item (see {@link ResponsesToolControls}); never stored.
 	 */
 	additionalTools?: Tool[];
+	/**
+	 * The message tells the model its whole system prompt after a change the request's leading system prompt does not
+	 * show. A model that reads its input append-only takes it as a system-role item where it was told.
+	 */
+	promptChange?: boolean;
 	timestamp: number; // Unix timestamp in milliseconds
 }
 
@@ -1811,16 +1881,42 @@ export interface DeveloperMessage {
  */
 export interface ResponsesToolControls {
 	/**
-	 * `context.messages.length` of the request that produced this response, i.e. the response's
-	 * own index. A record found at another index belongs to a rewritten history and is not replayed.
+	 * The response's index, counted over the request's messages other than empty error turns.
+	 * A record at a different counted index belongs to a rewritten history and is not replayed.
 	 */
 	messageIndex: number;
 	/** Top-level `tools` in wire order. */
 	declared: string[];
-	/** Tools this request added in an `additional_tools` item placed right before its response. */
-	added: string[];
+	/**
+	 * Tools this request added in an `additional_tools` item placed right before its response, each as sent, so
+	 * later requests replay that item unchanged, a resumed one included, also where its tools went from the context
+	 * or changed since. A name alone is a record from a release that kept no definition: the context supplies it.
+	 */
+	added: (Tool | string)[];
 	/** Tools that item defined again, as sent, so later requests replay them. */
 	redefined?: Tool[];
+	/**
+	 * Top-level `tools` went without `strict` after a strict-schema refusal, on a model that reads its input
+	 * append-only. Later requests over the same transcript, a resumed one included, keep them that way.
+	 */
+	withoutStrict?: true;
+}
+
+/**
+ * The reasoning effort an OpenAI Responses request kept stable (`configuration_update` items, or the
+ * baseline of a model that reads its input append-only), recorded on its response so a later request
+ * over the same transcript plans against it when the provider session state has none (a restart).
+ * Wire efforts; an index counts the request's input items without `configuration_update` items.
+ */
+export interface ResponsesEffortControls {
+	/** The request-level effort the conversation's baseline request sent, and every later request kept. */
+	baseEffort: string;
+	/** Where a conversation that sends no `configuration_update` items set its baseline. */
+	baseAnchor?: { index: number; anchor: string };
+	/** The effort in force after this request. */
+	currentEffort: string;
+	/** Each change sent as a `configuration_update` item before `input[index]`; `anchor` fingerprints `input[index - 1]`. */
+	transitions: { index: number; anchor: string; effort: string }[];
 }
 
 /** How an automatic retry recovered or ultimately settled a failed attempt. */
@@ -1911,8 +2007,14 @@ export interface RefusalTimeline {
 	readonly events: readonly RefusalStreamEvent[];
 }
 
+export type ProviderRequestCapture =
+	| { status: "CAPTURED"; turnId: string; manifest: string }
+	| { status: "UNCAPTURED"; reason: string };
+
 export interface AssistantMessage {
 	role: "assistant";
+	/** Reference to an opt-in exact wire capture, or why the turn was not captured. */
+	requestCapture?: ProviderRequestCapture;
 	content: (
 		| TextContent
 		| ThinkingContent
@@ -1929,6 +2031,11 @@ export interface AssistantMessage {
 	credentialId?: number;
 	contextSnapshot?: ContextSnapshot;
 	retryRecovery?: AssistantRetryRecovery;
+	/**
+	 * An automatic retry continued from this failed turn and its tool results instead of replacing it, so the live
+	 * context keeps the turn, and one rebuilt from the session does too.
+	 */
+	continued?: true;
 	responseId?: string; // Provider-specific response/message identifier when the upstream API exposes one
 	/** Provider request id (Anthropic's `request-id` response header); provider support asks for it when a request is refused or fails. */
 	requestId?: string;
@@ -2002,6 +2109,11 @@ export interface AssistantMessage {
 	 */
 	errorRequiresCompaction?: boolean;
 	/**
+	 * The reply of a model call a model-call guard held (`addModelCallGuard`): no request went out, so no provider
+	 * judged it, whatever `errorMessage` says. Kept in the session file; read it through `AIError.isHeldModelCall`.
+	 */
+	heldByModelCallGuard?: true;
+	/**
 	 * Stable identifiers for request features the provider silently dropped
 	 * during this turn (e.g. `"priority"`). Set when a server-side rejection
 	 * triggered an in-provider fallback retry that succeeded without the
@@ -2018,6 +2130,8 @@ export interface AssistantMessage {
 	requestControls?: AnthropicRequestControls;
 	/** Tool declaration an OpenAI Responses request kept stable; see {@link ResponsesToolControls}. */
 	responsesToolControls?: ResponsesToolControls;
+	/** Reasoning effort an OpenAI Responses request kept stable; see {@link ResponsesEffortControls}. */
+	responsesEffortControls?: ResponsesEffortControls;
 	/** Provider-specific opaque payload used to reconstruct transport-native history. */
 	providerPayload?: ProviderPayload;
 	/** In-memory fallback credit handle attached when a refusal response carries a fallback credit token. */
@@ -2382,6 +2496,12 @@ export interface Tool<TParameters extends TSchema = TSchema> {
 	parameters: TParameters;
 	/** If true, tool is strictly typed and validated against the parameters schema before execution */
 	strict?: boolean;
+	/**
+	 * The tool refuses bad arguments itself: callers pass it the raw arguments when they do not validate, and
+	 * `validateToolArguments` keeps each key the closed schema does not name, at every depth, except one whose
+	 * value is null. Malformed argument JSON still returns the parse error.
+	 */
+	lenientArgValidation?: boolean;
 	/** Withhold this Anthropic tool until a `tool_addition` message references it. */
 	deferLoading?: boolean;
 	/**
@@ -2426,6 +2546,13 @@ export interface Tool<TParameters extends TSchema = TSchema> {
 
 export interface Context {
 	systemPrompt?: string[];
+	/**
+	 * When an extension last deliberately replaced the leading system prompt (ms since epoch). A Responses model that
+	 * binds its reasoning to the prompt prefix (`thinking.prefixBinding`) replays no reasoning from turns at or before
+	 * it, and one that reads its input append-only no prompt notice either (`DeveloperMessage.promptChange`). A payload
+	 * hook may not change the previous response ID such a request was built with.
+	 */
+	systemPromptReplacedAt?: number;
 	messages: Message[];
 	tools?: Tool[];
 	/**
@@ -2482,4 +2609,19 @@ export interface AnthropicFallbackCreditHandle {
 	refusedContent?: AssistantMessage["content"];
 	/** How many of other models' reasoning blocks the refused request replayed as text. */
 	demotedReasoningBlocks?: number;
+}
+
+/**
+ * Recognize unchecked image blocks, including persisted blob references.
+ * This checks only the discriminant and string data, not an embedded image's MIME type or bytes.
+ */
+export function isImageBlock(value: unknown): value is { type: "image"; data: string } {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		"type" in value &&
+		value.type === "image" &&
+		"data" in value &&
+		typeof value.data === "string"
+	);
 }

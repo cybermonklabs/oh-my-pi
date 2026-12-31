@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Api, AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
-import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -19,7 +19,11 @@ import type { RetryFallbackRole } from "@oh-my-pi/pi-coding-agent/session/retry-
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
+import { runStructuredSubagent } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import {
@@ -155,11 +159,14 @@ describe("subagent runtime model resolution", () => {
 							activeModel = model("custom", "coding-router");
 							activeLevel = ThinkingLevel.Max;
 						}
-						await recovery.onAssistantSettledSuccessfully({
-							role: "assistant",
-							content: [{ type: "text", text: "literal model produced this answer" }],
-							stopReason: "stop",
-						} as AssistantMessage);
+						await recovery.onAssistantSettledSuccessfully(
+							{
+								role: "assistant",
+								content: [{ type: "text", text: "literal model produced this answer" }],
+								stopReason: "stop",
+							} as AssistantMessage,
+							recovery.noteReplyEnded(),
+						);
 						// A newly armed model must not steal the settled answer's identity.
 						activeModel = model("custom", "unserved-candidate");
 					});
@@ -521,5 +528,260 @@ describe("subagent runtime fallback on a real provider error", () => {
 		expect(result.exitCode).toBe(0);
 		expect(result.resolvedModel).toBe(FALLBACK);
 		expect(result.resolvedModelIsFallback).toBe(true);
+	});
+
+	describe("a subagent whose model a selector named", () => {
+		const NAMED = "anthropic/claude-opus-4";
+		const LISTED = "openai/gpt-4o-mini";
+		const OTHER = "google/gemini-2.5-flash";
+		const HELD = { "task.namedModelFallback": false };
+
+		/** A child model that fails every request with {@link OVERLOADED}, or yields at once. */
+		function workerModel(selector: string, fails: boolean, contextWindow?: number): MockModel {
+			const [provider, id] = selector.split("/");
+			if (fails) return createMockModel({ provider, id, contextWindow, handler: () => ({ throw: OVERLOADED }) });
+			return createMockModel({
+				provider,
+				id,
+				contextWindow,
+				handler: context =>
+					context.messages.at(-1)?.role === "toolResult"
+						? { content: ["ok"] }
+						: {
+								content: [
+									{ type: "toolCall", name: "yield", arguments: { type: "result", data: "recovered" } },
+								],
+							},
+			});
+		}
+
+		/** A child model that writes a file, which hands an armed prewalk off, then yields. */
+		function writerModel(selector: string): MockModel {
+			const [provider, id] = selector.split("/");
+			return createMockModel({
+				provider,
+				id,
+				handler: context => {
+					const results = context.messages.filter(message => message.role === "toolResult").length;
+					const calls = [
+						{ name: "write", arguments: { path: "notes.txt", content: "notes" } },
+						{ name: "yield", arguments: { type: "result", data: "done" } },
+					];
+					const call = calls[results];
+					return { content: call ? [{ type: "toolCall", ...call }] : ["ok"] };
+				},
+			});
+		}
+
+		const workerSettings = (extra: Record<string, unknown>) =>
+			Settings.isolated({
+				"task.agentIdleTtlMs": 0,
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 1,
+				"retry.maxRetries": 2,
+				"todo.enabled": false,
+				"todo.reminders": false,
+				"advisor.enabled": false,
+				...extra,
+			});
+
+		function workerRegistry(models: MockModel[], authedProviders = models.map(mock => mock.provider)) {
+			const authStorage = createInMemoryAuthStorage();
+			for (const provider of authedProviders) authStorage.keys.setRuntime(provider, "test-key");
+			const modelRegistry = new ModelRegistry(authStorage);
+			const find = modelRegistry.find.bind(modelRegistry);
+			vi.spyOn(modelRegistry, "find").mockImplementation(
+				(provider, id) => models.find(m => m.provider === provider && m.id === id) ?? find(provider, id),
+			);
+			const hasProvider = modelRegistry.hasProvider.bind(modelRegistry);
+			vi.spyOn(modelRegistry, "hasProvider").mockImplementation(
+				provider => models.some(m => m.provider === provider) || hasProvider(provider),
+			);
+			vi.spyOn(modelRegistry, "getAvailable").mockImplementation(() => models);
+			return { authStorage, modelRegistry };
+		}
+
+		async function runWorker(
+			id: string,
+			models: MockModel[],
+			extra: Record<string, unknown>,
+			spawn: Partial<ExecutorOptions> & {
+				agentModel?: string[];
+				authedProviders?: string[];
+				tools?: string[];
+				prewalk?: string;
+			},
+		) {
+			const { agentModel, authedProviders, tools, prewalk, ...options } = spawn;
+			const { authStorage, modelRegistry } = workerRegistry(models, authedProviders);
+			try {
+				return await runSubprocess({
+					cwd: path.join(root, "home", "work"),
+					agent: { ...taskAgent, name: "named-worker", tools: tools ?? ["read"], model: agentModel, prewalk },
+					task: "work",
+					index: 0,
+					id,
+					...options,
+					authStorage,
+					modelRegistry,
+					settings: workerSettings(extra),
+					enableLsp: false,
+					enableMCP: false,
+					enableIrc: false,
+				});
+			} finally {
+				authStorage.close();
+			}
+		}
+
+		it.each([
+			{ held: true, extra: HELD },
+			{ held: false, extra: {} },
+		])("goes to another model of a configured chain: held=$held", async ({ held, extra }) => {
+			const named = workerModel(NAMED, true);
+			const other = workerModel(OTHER, false);
+			const chains = { [NAMED]: [OTHER], "anthropic/*": [OTHER], default: [OTHER] };
+			const result = await runWorker(
+				`Chain${held}`,
+				[named, other],
+				{ ...extra, modelRoles: { default: NAMED }, "retry.fallbackChains": chains },
+				{ agentModel: [NAMED] },
+			);
+			expect(named.calls.length).toBeGreaterThan(0);
+			expect(other.calls.length > 0).toBe(!held);
+			expect(result.exitCode === 0).toBe(!held);
+			if (held) expect(result.error).toContain(OVERLOADED);
+			else expect(result.resolvedModel).toBe(OTHER);
+		});
+
+		it("held, walks the later entries of its own list and nothing after them", async () => {
+			const named = workerModel(NAMED, true);
+			const listed = workerModel(LISTED, true);
+			const other = workerModel(OTHER, false);
+			const result = await runWorker(
+				"List",
+				[named, listed, other],
+				{
+					...HELD,
+					"retry.maxDelayMs": 1000,
+					"retry.fallbackChains": { [NAMED]: [OTHER], [LISTED]: [OTHER], default: [OTHER] },
+				},
+				{ modelOverride: [NAMED, LISTED] },
+			);
+			expect(named.calls.length).toBeGreaterThan(0);
+			expect(listed.calls.length).toBeGreaterThan(0);
+			expect(other.calls).toHaveLength(0);
+			expect(result.exitCode).not.toBe(0);
+		});
+
+		it("keeps a role alias on its role's chain", async () => {
+			const named = workerModel(NAMED, true);
+			const other = workerModel(OTHER, false);
+			const result = await runWorker(
+				"Role",
+				[named, other],
+				{ ...HELD, modelRoles: { "worker-role": NAMED }, "retry.fallbackChains": { "worker-role": [OTHER] } },
+				{ agentModel: ["@worker-role"], modelOverride: [NAMED], modelRole: "worker-role" },
+			);
+			expect(result).toMatchObject({ exitCode: 0, resolvedModel: OTHER, resolvedModelIsFallback: true });
+		});
+
+		it("keeps an inherited parent model on its configured chain", async () => {
+			const named = workerModel(NAMED, true);
+			const other = workerModel(OTHER, false);
+			const { authStorage, modelRegistry } = workerRegistry([named, other]);
+			const agent: AgentDefinition = { ...taskAgent, name: "inheriting-worker", tools: ["read"], model: undefined };
+			vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [agent], projectAgentsDir: null });
+			const parent = {
+				cwd: path.join(root, "home", "work"),
+				hasUI: false,
+				settings: workerSettings({ ...HELD, "retry.fallbackChains": { [NAMED]: [OTHER] } }),
+				authStorage,
+				modelRegistry,
+				getSessionFile: () => null,
+				getSessionSpawns: () => "*",
+				getRequestedModelString: () => NAMED,
+				getActiveModelString: () => NAMED,
+				enableMCP: false,
+				enableLsp: false,
+				enableIrc: false,
+			} as unknown as ToolSession;
+			try {
+				const { result } = await runStructuredSubagent({
+					session: parent,
+					invocationKind: "task",
+					assignment: "work",
+					agent: agent.name,
+					identity: { id: "Inherited" },
+				});
+				expect(result).toMatchObject({ exitCode: 0, resolvedModel: OTHER, resolvedModelIsFallback: true });
+			} finally {
+				authStorage.close();
+			}
+		});
+
+		it("held, is never promoted to a model with a larger window", async () => {
+			const named = Object.assign(
+				createMockModel({
+					provider: "anthropic",
+					id: "claude-opus-4",
+					contextWindow: 4000,
+					handler: () => ({ throw: "prompt is too long: 5000 tokens > 4000 maximum" }),
+				}),
+				{ contextPromotionTarget: OTHER },
+			);
+			const other = workerModel(OTHER, false, 1_000_000);
+			const result = await runWorker(
+				"Promotion",
+				[named, other],
+				{ ...HELD, "contextPromotion.enabled": true },
+				{ agentModel: [NAMED] },
+			);
+			expect(other.calls).toHaveLength(0);
+			expect(result.exitCode).not.toBe(0);
+		});
+
+		it.each([
+			{ held: true, extra: HELD },
+			{ held: false, extra: {} },
+		])("without a key runs on the parent's model: held=$held", async ({ held, extra }) => {
+			const named = workerModel(NAMED, false);
+			const parent = workerModel(OTHER, false);
+			const result = await runWorker(`Keyless${held}`, [named, parent], extra, {
+				agentModel: [NAMED],
+				parentActiveModelPattern: OTHER,
+				authedProviders: ["google"],
+			});
+			expect(named.calls).toHaveLength(0);
+			expect(parent.calls.length > 0).toBe(!held);
+			expect(result.exitCode === 0).toBe(!held);
+			if (held) expect(result.error).toContain(`${NAMED} has no working credentials`);
+		});
+
+		it("held, starts on the first entry of its list that has a key", async () => {
+			const named = workerModel(NAMED, false);
+			const listed = workerModel(LISTED, false);
+			const result = await runWorker("ListKey", [named, listed], HELD, {
+				modelOverride: [NAMED, LISTED],
+				authedProviders: ["openai"],
+			});
+			expect(named.calls).toHaveLength(0);
+			expect(result).toMatchObject({ exitCode: 0, resolvedModel: LISTED });
+		});
+
+		it.each([
+			{ held: true, extra: HELD },
+			{ held: false, extra: {} },
+		])("hands off to its prewalk target: held=$held", async ({ held, extra }) => {
+			const named = writerModel(NAMED);
+			const target = writerModel(OTHER);
+			const result = await runWorker(`Prewalk${held}`, [named, target], extra, {
+				agentModel: [NAMED],
+				prewalk: OTHER,
+				tools: ["read", "write"],
+			});
+			expect(target.calls.length > 0).toBe(!held);
+			expect(result.exitCode).toBe(0);
+		});
 	});
 });

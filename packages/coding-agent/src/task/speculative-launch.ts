@@ -24,8 +24,19 @@ import {
 	type ToolSpeculationFinalizeContext,
 	type ToolSpeculationStreamSession,
 } from "@oh-my-pi/pi-agent-core";
+import { isRecord } from "@oh-my-pi/pi-utils";
+import type { SessionEntry } from "../session/session-entries";
 import type { TaskParams } from "./task-details";
 import type { SpawnRun } from "./spawn-run";
+
+/** Custom entry type of the record a parent's transcript keeps of a worker it stopped: `omp --restore` skips it. */
+export const TASK_LAUNCH_DISCARDED_CUSTOM_TYPE = "task-launch-discarded";
+
+/** The subagent id such a record names; undefined for any other entry. */
+export function readDiscardedLaunch(entry: SessionEntry): string | undefined {
+	if (entry.type !== "custom" || entry.customType !== TASK_LAUNCH_DISCARDED_CUSTOM_TYPE) return undefined;
+	return isRecord(entry.data) && typeof entry.data.agentId === "string" ? entry.data.agentId : undefined;
+}
 
 /**
  * Incremental scanner over streamed batch-task argument JSON. Extracts the

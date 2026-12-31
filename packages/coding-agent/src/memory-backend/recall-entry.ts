@@ -9,10 +9,13 @@
  * the block holds, so a resume can report what changed since as a new message
  * rather than rewriting the block.
  */
-import type { SessionEntry } from "../session/session-entries";
+import type { CustomMessageEntry, SessionEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 
 export const MEMORY_RECALL_ENTRY_TYPE = "memory_recall";
+
+/** Withdraws a recorded recall whose turn was cancelled before it was sent ({@link withdrawRecall}). */
+export const MEMORY_RECALL_WITHDRAWN_ENTRY_TYPE = "memory_recall_withdrawn";
 
 /**
  * Hidden message reporting what changed in a reused recall's memories. Its details
@@ -20,6 +23,13 @@ export const MEMORY_RECALL_ENTRY_TYPE = "memory_recall";
  * report and its bookkeeping reach the transcript together, only once delivered.
  */
 export const MEMORY_RECALL_CHANGES_MESSAGE_TYPE = "memory-recall-changes";
+
+/**
+ * Hidden message carrying a recall that arrived when the conversation's prompt had been sent without it and the cached
+ * prompt could not take a new block: it goes after the turn's newest content, so the cached prompt keeps its bytes. A
+ * resumed or later turn whose history holds it does not deliver the same recall again.
+ */
+export const MEMORY_RECALL_MESSAGE_TYPE = "memory-recall";
 
 /** One memory in a recall block, as last reported to the model. */
 export interface RecalledMemory {
@@ -91,6 +101,23 @@ function isMemoryRecallEntryData(data: unknown): data is MemoryRecallEntryData {
 	);
 }
 
+interface MemoryRecallWithdrawnEntryData {
+	version: 1;
+	/** Id of the {@link MEMORY_RECALL_ENTRY_TYPE} entry withdrawn. */
+	entryId: string;
+}
+
+function isMemoryRecallWithdrawnEntryData(data: unknown): data is MemoryRecallWithdrawnEntryData {
+	return (
+		typeof data === "object" &&
+		data !== null &&
+		"version" in data &&
+		data.version === 1 &&
+		"entryId" in data &&
+		typeof data.entryId === "string"
+	);
+}
+
 function isMemoryRecallChangesDetails(details: unknown): details is MemoryRecallChangesDetails {
 	return (
 		typeof details === "object" &&
@@ -107,48 +134,93 @@ function isMemoryRecallChangesDetails(details: unknown): details is MemoryRecall
  * memories still current per the latest change report delivered after it. Undefined
  * when the branch needs a fresh recall: none was recorded since the last context
  * reset, or no turn followed one (a branch that edits the first prompt asks a
- * different question).
+ * different question). A withdrawn recall is never reused, whatever follows it.
+ * Several scopes name one source of recalls under the forms releases recorded it
+ * in; the latest recall under any of them counts.
  */
 export function findPersistedRecall(
 	sessionManager: Pick<SessionManager, "getBranch">,
-	scope: string,
+	scope: string | readonly string[],
 ): PersistedRecall | undefined {
+	const scopes: readonly string[] = typeof scope === "string" ? [scope] : scope;
 	const entries: SessionEntry[] = sessionManager.getBranch();
 	let turnFollowed = false;
-	let reported: RecalledMemory[] | undefined;
+	// The change reports after the recall, newest first. Their details are read only once that recall is found:
+	// a long session holds thousands of reports whose bodies lie in the cold store.
+	const reports: CustomMessageEntry[] = [];
+	let withdrawn: Set<string> | undefined;
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index];
 		if (entry.type === "reset_boundary") return undefined;
 		if (entry.type === "message") {
 			turnFollowed = true;
 		} else if (entry.type === "custom_message" && entry.customType === MEMORY_RECALL_CHANGES_MESSAGE_TYPE) {
-			if (reported === undefined && isMemoryRecallChangesDetails(entry.details) && entry.details.scope === scope) {
-				reported = entry.details.memories;
-			}
+			reports.push(entry);
+		} else if (entry.type === "custom" && entry.customType === MEMORY_RECALL_WITHDRAWN_ENTRY_TYPE) {
+			if (isMemoryRecallWithdrawnEntryData(entry.data)) (withdrawn ??= new Set()).add(entry.data.entryId);
 		} else if (
 			turnFollowed &&
 			entry.type === "custom" &&
 			entry.customType === MEMORY_RECALL_ENTRY_TYPE &&
+			!withdrawn?.has(entry.id) &&
 			isMemoryRecallEntryData(entry.data) &&
-			entry.data.scope === scope
+			scopes.includes(entry.data.scope)
 		) {
-			return { text: entry.data.text, memories: reported ?? entry.data.memories, query: entry.data.query };
+			let memories = entry.data.memories;
+			for (const report of reports) {
+				if (isMemoryRecallChangesDetails(report.details) && scopes.includes(report.details.scope)) {
+					memories = report.details.memories;
+					break;
+				}
+			}
+			return { text: entry.data.text, memories, query: entry.data.query };
 		}
 	}
 	return undefined;
 }
 
-/** Records a fresh recall. */
+/** Records a fresh recall; returns its entry id for {@link withdrawRecall}. */
 export function persistRecall(
 	sessionManager: Pick<SessionManager, "appendCustomEntry">,
 	scope: string,
 	recall: PersistedRecall,
-): void {
-	sessionManager.appendCustomEntry(MEMORY_RECALL_ENTRY_TYPE, {
+): string {
+	return sessionManager.appendCustomEntry(MEMORY_RECALL_ENTRY_TYPE, {
 		version: 1,
 		scope,
 		text: recall.text,
 		memories: recall.memories,
 		...(recall.query === undefined ? {} : { query: recall.query }),
 	} satisfies MemoryRecallEntryData);
+}
+
+/**
+ * Withdraws the recall recorded as `entryId`, whose turn was cancelled before it was sent: later
+ * turns may follow it, but it reached no model, so no later turn reuses it.
+ */
+export function withdrawRecall(sessionManager: Pick<SessionManager, "appendCustomEntry">, entryId: string): void {
+	sessionManager.appendCustomEntry(MEMORY_RECALL_WITHDRAWN_ENTRY_TYPE, {
+		version: 1,
+		entryId,
+	} satisfies MemoryRecallWithdrawnEntryData);
+}
+
+/**
+ * A memory backend's `instructions` without a recall the conversation already carries as a hidden recall message
+ * ({@link MEMORY_RECALL_MESSAGE_TYPE}), so a rebuilt system prompt does not repeat it. Backends append their recall
+ * as the last paragraph of their instructions; only a recall found there verbatim (or as the whole text) is left
+ * out, and every other byte is kept. A backend that renders its recall differently keeps it.
+ */
+export function withoutDeliveredRecalls(
+	instructions: string | undefined,
+	recalls: readonly string[],
+): string | undefined {
+	if (!instructions) return instructions;
+	for (const recall of recalls) {
+		if (!recall) continue;
+		if (instructions === recall) return undefined;
+		const paragraph = `\n\n${recall}`;
+		if (instructions.endsWith(paragraph)) return instructions.slice(0, -paragraph.length);
+	}
+	return instructions;
 }

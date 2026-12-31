@@ -1,10 +1,18 @@
 import { describe, expect, it, vi } from "bun:test";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import * as ai from "@oh-my-pi/pi-ai";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import type { SessionStopEvent, SessionStopEventResult } from "@oh-my-pi/pi-coding-agent/extensibility/shared-events";
+import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import type { AgentSession, AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { CompactionMethod } from "@oh-my-pi/pi-coding-agent/session/compaction/types";
-import { cfgCompactionMethodOrder } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import {
+	cfgCompactionMethodOrder,
+	cfgCompactionRemoteEndpoint,
+} from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
@@ -32,6 +40,7 @@ describe("automatic compaction method chain", () => {
 		seed?: (m: SessionManager) => void,
 		hookSummarizes = true,
 		idle = false,
+		config: Partial<AgentSessionConfig> = {},
 	) {
 		harness.authStorage.keys.setRuntime("mock", "test-key");
 		const mock = createMockModel({ contextWindow: 400_000, responses });
@@ -39,8 +48,17 @@ describe("automatic compaction method chain", () => {
 		seed?.(sessionManager);
 		const tools = [stubTool("noop")];
 		const extensionRunner = await inlineExtensionRunner(harness, sessionManager, pi => {
-			pi.on("session_stop", () => {
+			pi.on("session_stop", event => {
 				state.stopHooks++;
+				state.ends.push("stop");
+				state.stopEvents.push({ ...event, messages: structuredClone(event.messages) });
+				return state.stopAnswers.shift();
+			});
+			pi.on("session_stop", () => {
+				state.ends.push("later stop handler");
+			});
+			pi.on("agent_end", event => {
+				state.ends.push(event.willContinue ? "loop end" : "run end");
 			});
 			if (!hookSummarizes) return;
 			pi.on("session_before_compact", event => ({ compaction: compactionResult(event.preparation) }));
@@ -54,7 +72,7 @@ describe("automatic compaction method chain", () => {
 				convertToLlm,
 				initialState: { model: mock, tools, messages: sessionManager.buildSessionContext().messages },
 			},
-			config: { extensionRunner },
+			config: { extensionRunner, ...config },
 			settings: {
 				"compaction.enabled": true,
 				"compaction.methodOrder": methodOrder,
@@ -74,6 +92,11 @@ describe("automatic compaction method chain", () => {
 			methods: [] as string[],
 			passesBefore: [] as number[],
 			stopHooks: 0,
+			stopEvents: [] as SessionStopEvent[],
+			/** What the first stop handler answers at its next passes, in order; nothing once it is empty. */
+			stopAnswers: [] as SessionStopEventResult[],
+			/** Stop handlers and extension `agent_end`s, in order. */
+			ends: [] as string[],
 		};
 		session.subscribe(event => {
 			if (event.type === "notice" && event.level === "warning") state.notices.push(event.message);
@@ -131,14 +154,172 @@ describe("automatic compaction method chain", () => {
 	});
 
 	it.each([
-		{ name: "blocks follow-up turns while over the ceiling", input: 190_000, stops: 0 },
-		{ name: "allows follow-up turns under it", input: 1_000, stops: 1 },
-	])("$name", async ({ input, stops }) => {
-		const state = await start(["shake"], [{ content: ["done"], usage: { input } }]);
+		{ name: "blocks follow-up turns while over the ceiling", input: 190_000, calls: 1 },
+		{ name: "allows follow-up turns under it", input: 1_000, calls: 2 },
+	])("$name", async ({ input, calls }) => {
+		const state = await start(["shake"], [{ content: ["done"], usage: { input } }, { content: ["went on"] }]);
+		state.stopAnswers.push({ continue: true, additionalContext: "Go on." });
 
 		await state.session.prompt("one");
 		await state.session.waitForIdle();
-		expect(state.stopHooks).toBe(stops);
+		expect(state.mock.calls).toHaveLength(calls);
+		expect(state.stopHooks).toBe(calls);
+	});
+
+	describe("the stop handlers after a failed pass", () => {
+		const HINT = "Context that only a stop handler asks for.";
+
+		function activateGoal(session: AgentSession): void {
+			const now = Date.now();
+			session.setGoalModeState({
+				enabled: true,
+				mode: "active",
+				goal: {
+					id: "goal",
+					objective: "Finish the work.",
+					status: "active",
+					tokensUsed: 0,
+					timeUsedSeconds: 0,
+					createdAt: now,
+					updatedAt: now,
+				},
+			});
+		}
+
+		/** A finished turn for the summarizer. */
+		function smallTurn(manager: SessionManager): void {
+			manager.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
+			manager.appendMessage(assistantMessage("first answer"));
+		}
+		const answered = ["stop", "later stop handler", "run end"];
+		const advisory: SessionStopEventResult = { continue: true, additionalContext: HINT };
+		const block: SessionStopEventResult = { decision: "block", reason: HINT };
+
+		it.each<{ goal: boolean; name: string; answer: SessionStopEventResult | undefined; ends: string[] }>([
+			{ goal: false, name: "nothing", answer: undefined, ends: answered },
+			{ goal: true, name: "nothing", answer: undefined, ends: answered },
+			{
+				goal: false,
+				name: "a continuation",
+				answer: advisory,
+				ends: ["stop", "later stop handler", "loop end", ...answered],
+			},
+			{
+				goal: true,
+				name: "a continuation",
+				answer: advisory,
+				ends: ["stop", "later stop handler", "loop end", ...answered],
+			},
+			{ goal: false, name: "a block", answer: block, ends: ["stop", "loop end", ...answered] },
+			{ goal: true, name: "a block", answer: block, ends: ["stop", "loop end", ...answered] },
+		])(
+			"takes one more turn only where a stop handler asks for it, when the provider refuses the summary: $name, active goal $goal",
+			async ({ goal, answer, ends }) => {
+				vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error("400 invalid request"));
+				// Every reply reports the full context again.
+				const full: MockResponse = { content: ["done"], usage: { input: 190_000 } };
+				const state = await start(["soft"], [full, full, full], smallTurn, false);
+				if (goal) activateGoal(state.session);
+				if (answer) state.stopAnswers.push(answer);
+
+				await state.session.prompt("one");
+				await state.session.waitForIdle();
+				expect(state.ends).toEqual(ends);
+				expect(state.mock.calls).toHaveLength(answer ? 2 : 1);
+				expect(state.passesBefore).toEqual(answer ? [1, 2] : [1]);
+				expect(JSON.stringify(state.mock.calls[1]?.context.messages ?? []).includes(HINT)).toBe(
+					answer !== undefined,
+				);
+				expect(state.stopEvents.map(event => event.stop_hook_active)).toEqual(answer ? [false, true] : [false]);
+			},
+		);
+
+		it("stops after 8 more turns when a stop handler asks for one each time and the provider refuses each summary", async () => {
+			vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error("400 invalid request"));
+			const full: MockResponse = { content: ["done"], usage: { input: 190_000 } };
+			const state = await start(
+				["soft"],
+				Array.from({ length: 12 }, () => full),
+				smallTurn,
+				false,
+			);
+			state.stopAnswers.push(...Array.from({ length: 12 }, () => advisory));
+
+			await state.session.prompt("one");
+			await state.session.waitForIdle();
+			expect(state.mock.calls).toHaveLength(9);
+			expect(state.ends.at(-1)).toBe("run end");
+		});
+
+		it.each([
+			{ name: "nothing", answer: undefined },
+			{ name: "a continuation", answer: advisory },
+			{ name: "a block", answer: block },
+		])(
+			"runs every stop handler once and drops the answer when a summary leaves no headroom: $name",
+			async ({ answer }) => {
+				const state = await start(
+					["soft"],
+					[{ content: ["done"], usage: { input: 190_000 } }, { content: ["next"] }],
+					largeLastTurn,
+				);
+				// The usage stays over the ceiling although the pass commits its summary.
+				const usage = vi.spyOn(state.session, "getContextUsage").mockReturnValue({
+					tokens: 190_000,
+					contextWindow: 400_000,
+					percent: 47.5,
+				});
+				if (answer) state.stopAnswers.push(answer);
+
+				await state.session.agent.continue();
+				await state.session.waitForIdle();
+				expect(state.notices).toContainEqual(FAILED);
+				expect(state.ends).toEqual(answered);
+				expect(state.mock.calls).toHaveLength(1);
+				const messages: AgentMessage[] = state.stopEvents[0]?.messages ?? [];
+				expect(messages).toContainEqual(
+					expect.objectContaining({ role: "compactionSummary", summary: "compacted" }),
+				);
+				expect(JSON.stringify(messages)).not.toContain("first answer");
+
+				// The dropped answer reaches no later request.
+				usage.mockRestore();
+				await state.session.prompt("two");
+				await state.session.waitForIdle();
+				expect(JSON.stringify(state.mock.calls[1]?.context.messages)).toContain("two");
+				expect(JSON.stringify(state.mock.calls[1]?.context.messages)).not.toContain(HINT);
+			},
+		);
+
+		it("leaves the stop handlers to the end of the turn that a background result starts", async () => {
+			const jobs = new AsyncJobManager({});
+			const result = Promise.withResolvers<string>();
+			try {
+				const state = await start(
+					["shake"],
+					[
+						{ content: ["done"], usage: { input: 190_000 } },
+						{ content: ["read it"], usage: { input: 190_000 } },
+					],
+					undefined,
+					true,
+					false,
+					{ asyncJobManager: jobs, agentId: MAIN_AGENT_ID },
+				);
+				jobs.register("bash", "build", () => result.promise, { ownerId: MAIN_AGENT_ID });
+
+				await state.session.prompt("one");
+				await state.session.waitForIdle();
+				expect(state.ends).toEqual(["loop end"]);
+				result.resolve("build passed");
+				await state.session.waitForRunEnd();
+				expect(state.mock.calls).toHaveLength(2);
+				expect(state.ends).toEqual(["loop end", "stop", "later stop handler", "run end"]);
+			} finally {
+				result.resolve("build passed");
+				await jobs.dispose();
+			}
+		});
 	});
 
 	it("sends a prompt that takes context over the ceiling", async () => {
@@ -188,6 +369,19 @@ describe("automatic compaction method chain", () => {
 		expect(state.passesBefore[5]).toBe(5);
 	});
 
+	it("walks the chain a manual pass resolved when the method order gets shorter while its first method runs", async () => {
+		const state = await start(["remote", "handoff", "shake"], [], largeLastTurn, false);
+		cfgCompactionRemoteEndpoint.override(state.session.settings, "http://127.0.0.1:1/compact");
+		const compact = vi.spyOn(compactionModule, "compact").mockImplementationOnce(async () => {
+			cfgCompactionMethodOrder.override(state.session.settings, ["remote", "soft"]);
+			throw new Error("the first method failed");
+		});
+		compact.mockImplementation(async preparation => compactionResult(preparation));
+
+		expect((await state.session.compact()).summary).toBeTruthy();
+		expect(compact).toHaveBeenCalledTimes(2);
+	});
+
 	it("does not hold a failure against a model that replaced the one the pass measured", async () => {
 		const next = createMockModel({ id: "next-model", contextWindow: 400_000, responses: overTrigger("b", 2) });
 		const state = await start(["smolscan"], overTrigger("a", 4), largeLastTurn);
@@ -235,6 +429,55 @@ describe("automatic compaction method chain", () => {
 		// The rescue moved the large result out of context, so the pass succeeded.
 		expect(JSON.stringify(state.session.messages)).not.toContain(words(50_000).slice(-200));
 		expect(state.notices).toEqual([]);
+	});
+
+	describe("after a /clear", () => {
+		const CLEARED = "cleared-secret-plan";
+
+		/** A conversation with a large tool result, a `/clear`, and two small finished turns. With `compacted`, a
+		 *  compaction stands before the large result. */
+		const clearedConversation = (compacted: boolean) => (manager: SessionManager) => {
+			const kept = manager.appendMessage({ role: "user", content: `Follow the ${CLEARED}.`, timestamp: Date.now() });
+			manager.appendMessage(assistantMessage("Understood."));
+			if (compacted) manager.appendCompaction(`Summary of the ${CLEARED}.`, undefined, kept, 150_000);
+			largeLastTurn(manager);
+			// Long enough that a shake does not keep the large result as recent.
+			manager.appendMessage(assistantMessage(`This follows the ${CLEARED}. ${words(20_000)}`));
+			manager.appendResetBoundary();
+			for (const turn of ["third", "fourth"]) {
+				manager.appendMessage({ role: "user", content: turn, timestamp: Date.now() });
+				manager.appendMessage(assistantMessage(`${turn} answer`));
+			}
+		};
+		const histories = [
+			{ history: "no compaction before it", compacted: false },
+			{ history: "a compaction before it", compacted: true },
+		];
+
+		// Its summary is newer than the clear, so every later request would carry the cleared turns again.
+		it.each(histories)("keeps the cleared turns from smolscan, with $history", async ({ compacted }) => {
+			const smol = vi.spyOn(ai, "completeSimple").mockResolvedValue(assistantMessage("nothing to keep"));
+			const state = await start(["smolscan"], overTrigger("a", 1), clearedConversation(compacted));
+
+			await state.session.prompt("one");
+			await state.session.waitForIdle();
+
+			expect(smol).toHaveBeenCalled();
+			expect(JSON.stringify(smol.mock.calls.map(([, context]) => context))).not.toContain(CLEARED);
+			expect(state.sessionManager.getLatestCompaction()?.method).toBe("smolscan");
+			expect(JSON.stringify(state.session.messages)).not.toContain(CLEARED);
+		});
+
+		// Text of the cleared turns is in no request: dropping it frees nothing, whatever it counts.
+		it.each(histories)("tries the method after a shake, with $history", async ({ compacted }) => {
+			const responses = [...overTrigger("a", 1).slice(0, 1), { content: ["done"], usage: { input: 1_000 } }];
+			const state = await start(["shake", "soft"], responses, clearedConversation(compacted));
+
+			await state.session.prompt("one");
+			await state.session.waitForIdle();
+
+			expect(state.methods).toEqual(["shake", "context-full"]);
+		});
 	});
 
 	it("shortens text before it removes images when shake frees too little", async () => {

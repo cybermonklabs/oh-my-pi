@@ -9,7 +9,9 @@ import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AdvisorOutputQuarantinedError, AdvisorRuntime } from "@oh-my-pi/pi-coding-agent/advisor/runtime";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SHAKE_DELTA_TYPE } from "@oh-my-pi/pi-coding-agent/session/shake-delta";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { logger } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -122,6 +124,32 @@ describe("AgentSession per-turn prune persistence", () => {
 		// Rewinding to before the prune delta restores the original tool result on the new branch.
 		reloaded.branch(prePruneLeafId);
 		expect(resultText(reloaded.buildSessionContext().messages)).toBe(BIG_TEXT);
+	});
+
+	it("keeps a turn that fails as its prune rebuilds the context, live and after a reopen", async () => {
+		const { session, sessionManager } = setup();
+		const failed: AssistantMessage = {
+			...grepCall("call-failed", "FIXME"),
+			stopReason: "error",
+			errorMessage: "400 invalid_request_error: bad thing in stream",
+		};
+		const unrun: ToolResultMessage = {
+			...toolResult("call-failed", "grep", "Tool call was not executed."),
+			details: { __synthetic: true, source: "assistant_stop_error", executed: false },
+			isError: true,
+		};
+		await commitTurn(session, [failed, unrun]);
+		expect(resultText(session.agent.state.messages)).toBe(USELESS_NOTICE);
+
+		await sessionManager.flush();
+		const reloaded = await SessionManager.open(sessionManager.getSessionFile()!, harnessDir().path());
+		const nextRequest = (messages: AgentMessage[]) => convertToLlm([...messages, user("Go on.")]);
+		const live = nextRequest(session.agent.state.messages);
+		expect(live.slice(-3).map(message => message.role)).toEqual(["assistant", "toolResult", "user"]);
+		expect(nextRequest(reloaded.buildSessionContext().messages).map(message => message.role)).toEqual(
+			live.map(message => message.role),
+		);
+		expect(session.getLastAssistantMessage()).toMatchObject({ stopReason: "error" });
 	});
 
 	it("prunes a result behind an OpenAI remote compaction that the active model reads instead of replaying", async () => {
@@ -273,4 +301,35 @@ describe("AgentSession per-turn prune persistence", () => {
 		expect(replayed).not.toContain("30 lines");
 		runtime.dispose();
 	});
+
+	// A read of the same file supersedes only a read that a request still carries.
+	it.each([
+		{ history: "a compaction before the clear", compacted: true },
+		{ history: "no compaction", compacted: false },
+	])(
+		"does not prune a read the user cleared when the same file is read again, with $history",
+		async ({ compacted }) => {
+			const { session, sessionManager } = setup();
+			const fileBody = "export const value = 1;\n".repeat(200);
+			const readCall = (id: string) =>
+				assistantMessage([{ type: "toolCall", id, name: "read", arguments: { path: "src/a.ts" } }]);
+			sessionManager.appendMessage(readCall("call-cleared"));
+			const clearedId = sessionManager.appendMessage(toolResult("call-cleared", "read", fileBody));
+			if (compacted) sessionManager.appendCompaction("Read src/a.ts.", undefined, clearedId, 10_000);
+			session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+			expect(await session.resetSessionContext()).toBeDefined();
+			await commitTurn(session, [
+				readCall("call-newer"),
+				toolResult("call-newer", "read", fileBody),
+				say("Read it again."),
+			]);
+
+			const pruned = sessionManager
+				.getEntries()
+				.flatMap(entry => (entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE ? [entry.data] : []));
+			expect(JSON.stringify(pruned)).not.toContain(clearedId);
+			const cleared = sessionManager.getModelBranch().find(entry => entry.id === clearedId);
+			expect(cleared).toMatchObject({ message: { content: [{ type: "text", text: fileBody }] } });
+		},
+	);
 });

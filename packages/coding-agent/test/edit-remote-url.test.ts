@@ -120,7 +120,6 @@ function streamingAborts(files: Preview[]): number {
 	const guard = new StreamingEditGuard({
 		agent: { abort: () => aborts++ },
 		settings: Settings.isolated({ "edit.streamingAbort": true }),
-		sessionManager: { getCwd: () => process.cwd() },
 		isDisposed: () => false,
 		promptGeneration: () => 0,
 		promptSequence: () => 0,

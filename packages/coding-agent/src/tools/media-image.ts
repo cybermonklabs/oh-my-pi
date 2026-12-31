@@ -1,6 +1,7 @@
 /** The image side of media generation: which image models can serve a request, and running it through them. */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import {
 	type FetchImpl,
 	type GeneratedImage,
@@ -12,6 +13,8 @@ import {
 	type Model,
 } from "@oh-my-pi/pi-ai";
 import { MediaJobUnsettledError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { defaultRequestFetch } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
 import { isEnoent, logger, parseImageMetadata, ptree, truncate, untilAborted } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -25,6 +28,7 @@ import { resolveConfiguredModelTarget } from "../session/role-models";
 import { mediaDestination } from "./media-files";
 import { withJobFollowUp } from "./media-job";
 import { resolveReadPath, specialFileKind } from "./path-utils";
+import { pauseHeldFetch } from "./pause-held-fetch";
 import { ToolError } from "./tool-errors";
 
 const IMAGE_TIMEOUT = 3 * 60 * 1000;
@@ -365,6 +369,7 @@ export function generateImageMedia(
 ): Promise<ImageOutcome> {
 	return untilAborted(signal, async () => {
 		const sessionId = ctx.sessionManager.getSessionId();
+		await agentPauseGate.waitOutUserPause(signal);
 		const requestSignal = ptree.combineSignals(signal, IMAGE_TIMEOUT);
 		const effectiveSettings = ctx.settings ?? settings;
 		const registry = ctx.modelRegistry;
@@ -378,14 +383,18 @@ export function generateImageMedia(
 			candidates = defaultImageCandidates(resolveRoleChain("image", effectiveSettings, pool), ctx.model, pool);
 		}
 
-		const failures: ProviderHttpError[] = [];
+		const failures: Error[] = [];
 		const skipped: string[] = [];
 		const offline = cfgOffline.get(effectiveSettings);
 		const activeProvider = ctx.model?.provider;
 		const authenticated = async (model: Model) =>
 			isAuthenticated(await registry.getApiKey(model, sessionId, { signal: requestSignal }));
 		let inputImages: ImageGenerationRequest["inputImages"];
+		// After OpenAI refuses the prompt with `cyber_policy`, this request's walk passes over its other OpenAI and
+		// unknown-family image routes (`refusal-walk.ts`).
+		const walk = new RefusalWalk();
 		for (const model of candidates) {
+			if (walk.skips(model)) continue;
 			const label = `${model.provider}/${model.id}`;
 			if (offline && (!activeProvider || model.provider !== activeProvider)) {
 				skipped.push(`${label} (offline provider restriction)`);
@@ -449,7 +458,7 @@ export function generateImageMedia(
 				const started = performance.now();
 				const result = await generateImage(withRegistryHeaders(model, registry), request, {
 					apiKey: registry.resolver(carrier ?? model, sessionId),
-					fetch: ctx.fetch ?? fetch,
+					fetch: pauseHeldFetch(ctx.fetch ?? defaultRequestFetch(carrier ?? model), model),
 					signal: requestSignal,
 					carrier: carrier && withRegistryHeaders(carrier, registry),
 					sessionId,
@@ -474,8 +483,12 @@ export function generateImageMedia(
 			} catch (error) {
 				// An unsettled job is billed: another candidate would pay for the image twice.
 				if (error instanceof MediaJobUnsettledError) throw withJobFollowUp(error);
-				if (!(error instanceof ProviderHttpError) || requestSignal?.aborted) throw error;
-				failures.push(error);
+				if (requestSignal?.aborted) throw error;
+				// An HTTP failure walks on; so does OpenAI's `cyber_policy` refusal, however it arrived (an error
+				// status, a reply that failed at HTTP 200, a failed stream).
+				const refused = walk.note(model, error);
+				if (!(error instanceof ProviderHttpError) && !refused) throw error;
+				failures.push(error instanceof Error ? error : new Error(String(error)));
 			}
 		}
 

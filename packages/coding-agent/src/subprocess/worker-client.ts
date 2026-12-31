@@ -1,3 +1,4 @@
+import { notifyObservers } from "@oh-my-pi/pi-utils/listener-failures";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -331,7 +332,7 @@ export function createWorkerSubprocess<Outbound>(options: {
 		serialization: "advanced",
 		windowsHide: true,
 		ipc(message) {
-			for (const handler of inbound) handler(message as Outbound);
+			notifyObservers(inbound, handler => handler(message as Outbound), "Worker IPC message observer failed");
 		},
 		onDisconnect() {
 			disconnected.resolve();
@@ -352,7 +353,7 @@ export function createWorkerSubprocess<Outbound>(options: {
 			void stderrDrained.promise.finally(() => {
 				const suffix = stderrTail.suffix();
 				const err = new Error(`${options.exitLabel} exited with ${reason}${suffix}`);
-				for (const handler of errors) handler(err);
+				notifyObservers(errors, handler => handler(err), "Worker exit observer failed");
 			});
 		},
 	});
@@ -366,7 +367,7 @@ export function createWorkerSubprocess<Outbound>(options: {
 		if (faulted) return;
 		faulted = true;
 		const err = new Error(`${options.exitLabel}: worker sent a malformed IPC frame; recycling worker`, { cause });
-		for (const handler of errors) handler(err);
+		notifyObservers(errors, handler => handler(err), "Worker IPC fault observer failed");
 		// Recycle the (possibly still-alive) worker; mark the exit intentional so
 		// the SIGKILL's onExit does not surface a duplicate error.
 		intentionalExit.value = true;

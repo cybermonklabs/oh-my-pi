@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
+import { setImmediate } from "node:timers/promises";
 import { Type } from "@oh-my-pi/omptype/typebox";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { Context, ImageContent } from "@oh-my-pi/pi-ai";
@@ -22,12 +23,13 @@ import {
 	MnemopiSessionState,
 	setMnemopiSessionState,
 } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
+import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionProviderBoundary } from "@oh-my-pi/pi-coding-agent/session/session-provider-boundary";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 
 const BASE = ["base identity", "base tools"];
@@ -100,6 +102,7 @@ describe("queued user delivery policy", () => {
 	const tempDirs: TempDir[] = [];
 
 	afterEach(async () => {
+		setSystemTime();
 		await session?.dispose();
 		for (const dir of tempDirs.splice(0)) dir.removeSync();
 		vi.restoreAllMocks();
@@ -115,8 +118,12 @@ describe("queued user delivery policy", () => {
 		const events: BeforeAgentStartEvent[] = [];
 		const delivered: AgentMessage[] = [];
 		const manager = SessionManager.inMemory();
-		// Only credential and model lookups are needed; requests use the local scripted provider.
-		const registry = { getApiKey: async () => "test-key", find: () => undefined } as unknown as ModelRegistry;
+		// Only credential, model and cooldown lookups are needed; requests use the local scripted provider.
+		const registry = {
+			getApiKey: async () => "test-key",
+			find: () => undefined,
+			selectorSuppression: () => undefined,
+		} as unknown as ModelRegistry;
 		let beforePrepare: (() => Promise<void>) | undefined;
 		const extensions = [
 			extension("policy", async event => {
@@ -214,6 +221,7 @@ describe("queued user delivery policy", () => {
 		backendId: "mnemopi" | "hindsight",
 		recall: (attempt: number) => Promise<string | undefined> | string | undefined,
 		policy = false,
+		overrides: Record<string, unknown> = {},
 	) {
 		const dir = TempDir.createSync("pi-queued-memory-");
 		tempDirs.push(dir);
@@ -232,6 +240,7 @@ describe("queued user delivery policy", () => {
 			"hindsight.autoRetain": false,
 			"hindsight.autoRecall": true,
 			"hindsight.mentalModelsEnabled": false,
+			...overrides,
 		});
 		const backend = await memoryBackend.resolveMemoryBackend(settings);
 		let recalls = 0;
@@ -304,11 +313,19 @@ describe("queued user delivery policy", () => {
 		},
 	);
 
-	it("retries failed real mnemopi recall on the next committed turn", async () => {
-		const fx = await setupMemory("mnemopi", attempt => {
-			if (attempt === 1) throw new Error("recall unavailable");
-			return "recovered recall";
-		});
+	it.each([
+		["mnemopi", undefined],
+		["hindsight", { "hindsight.recallCooldownMs": 0 }],
+	] as const)("retries failed real %s recall on the next committed turn", async (backendId, overrides) => {
+		const fx = await setupMemory(
+			backendId,
+			attempt => {
+				if (attempt === 1) throw new Error("recall unavailable");
+				return "recovered recall";
+			},
+			false,
+			overrides,
+		);
 		await session.prompt("lookup unavailable");
 		expect(fx.prompt(0)).not.toContain("recovered recall");
 		await session.prompt("lookup recovered");
@@ -317,17 +334,80 @@ describe("queued user delivery policy", () => {
 		expect(fx.recalls()).toBe(2);
 	});
 
-	it("does not retry failed real hindsight recall once its turn is delivered (#21424)", async () => {
+	it("pauses compaction and prompt recall after a failed first-turn recall", async () => {
+		const fx = await setupMemory("hindsight", async attempt => {
+			if (attempt === 1) throw new Error("recall unavailable");
+			return "recovered recall";
+		});
+		const { requests } = fx;
+		await session.prompt("lookup unavailable");
+		await session.prompt("lookup skipped");
+		await session.prompt("lookup skipped again");
+		const state = session.getHindsightSessionState()!;
+		const messages = [{ role: "user", content: "look up the project" }];
+		expect(await state.recallForCompaction(messages)).toBeUndefined();
+		expect(fx.recalls()).toBe(1);
+		expect(requests).toHaveLength(3);
+		for (const request of requests) expect(JSON.stringify(request)).not.toContain("recovered recall");
+
+		setSystemTime(Date.now() + 60_000 + 1_000);
+		expect(await state.recallForCompaction(messages)).toContain("recovered recall");
+		expect(fx.recalls()).toBe(2);
+		await session.prompt("lookup after the wait");
+		expect(fx.recalls()).toBe(3);
+		expect(fx.prompt(-1)).toContain("recovered recall");
+	});
+
+	it("a replacement hindsight state recalls without inheriting the prior state's pause", async () => {
 		const fx = await setupMemory("hindsight", attempt => {
 			if (attempt === 1) throw new Error("recall unavailable");
 			return "recovered recall";
 		});
 		await session.prompt("lookup unavailable");
-		await session.prompt("lookup recovered");
-		// The first request went out without the recall; inserting it now would rewrite its cached prefix.
-		expect(fx.prompt(1)).not.toContain("recovered recall");
-		expect(fx.prompt(1)).toEqual(fx.prompt(0));
+		const state = session.getHindsightSessionState()!;
+		session.setHindsightSessionState(
+			new HindsightSessionState({
+				sessionId: session.sessionId,
+				session,
+				config: state.config,
+				client: state.client,
+				bankId: state.bankId,
+				banksSet: state.banksSet,
+			}),
+		);
+		state.dispose();
+
+		await session.prompt("first prompt in the replacement state");
+		expect(fx.recalls()).toBe(2);
+		expect(fx.requests).toHaveLength(2);
+		expect(fx.prompt(1)).toContain("recovered recall");
+		const recalledPrompt = fx.requests[1].systemPrompt;
+
+		setSystemTime(Date.now() + 60_000 + 1_000);
+		await session.prompt("ordinary prompt after the pause");
+		expect(fx.recalls()).toBe(2);
+		expect(fx.requests).toHaveLength(3);
+		expect(fx.requests[2].systemPrompt).toEqual(recalledPrompt);
+	});
+
+	it("recalls after the pause when its first paused turn was cancelled before delivery", async () => {
+		const failedAt = Date.now();
+		setSystemTime(failedAt);
+		const fx = await setupMemory("hindsight", attempt => {
+			if (attempt === 1) throw new Error("recall unavailable");
+			return "recovered recall";
+		});
+		const state = session.getHindsightSessionState()!;
+		expect(await state.recallForCompaction([{ role: "user", content: "look up the project" }])).toBeUndefined();
+		await fx.interrupt(() => session.steer("cancel paused first turn"));
+		expect(fx.requests).toEqual([]);
 		expect(fx.recalls()).toBe(1);
+
+		setSystemTime(failedAt + 60_000 + 1_000);
+		await session.prompt("deliver after the pause");
+		await session.waitForIdle();
+		expect(fx.recalls()).toBe(2);
+		expect(fx.prompt(0)).toContain("recovered recall");
 	});
 
 	it.each(BACKENDS)("discards late real %s recall after the queue is replaced", async backendId => {
@@ -441,7 +521,7 @@ describe("queued user delivery policy", () => {
 		expect(fx.prompt(1)).toContain("recall overflow");
 	});
 
-	it("prepares idle steer and follow-up from saved policy, never for synthetic continuations", async () => {
+	it("prepares idle steer, follow-up and a synthetic batch starting its own run from saved policy", async () => {
 		const { requests, manager, events, delivered } = setup();
 		await session.steer("first queued task");
 		await session.waitForIdle();
@@ -458,9 +538,10 @@ describe("queued user delivery policy", () => {
 			[...BASE, "policy:first queued task", "independent policy"],
 			[...BASE, "independent policy"],
 			on,
-			on,
+			[...BASE, "policy:", "independent policy"],
 		]);
-		expect(events.map(event => event.prompt)).toEqual(["first queued task", "off steer", "on follow-up"]);
+		expect(events.map(event => event.prompt)).toEqual(["first queued task", "off steer", "on follow-up", ""]);
+		expect(events.map(event => event.reason)).toEqual(["prompt", "prompt", "prompt", "wake"]);
 		expect(customOf(delivered, "prepared-context")).toMatchObject([
 			{ content: "context:first queued task", attribution: "user" },
 			{ content: "context:off steer" },
@@ -929,5 +1010,142 @@ describe("queued user delivery policy", () => {
 		expect(delivered.filter(message => message.role === "user")).toMatchObject(
 			["first task", "dequeued input"].map(queued),
 		);
+	});
+
+	it("does not prepare agent messages that join a run its prompt prepared", async () => {
+		const held = gate();
+		const { requests, events } = setup([
+			async () => {
+				await held.pause();
+				return { content: ["first response"] };
+			},
+			{ content: ["continued"] },
+		]);
+		const prompt = session.prompt("user task");
+		await held.started.promise;
+		await session.followUp("internal continuation", undefined, { synthetic: true });
+		held.release.resolve();
+		await prompt;
+		await session.waitForIdle();
+		expect(events.map(event => event.prompt)).toEqual(["user task"]);
+		expect(requests).toHaveLength(2);
+		expect(requests[1]?.systemPrompt).toEqual(requests[0]?.systemPrompt);
+	});
+
+	it("prepares a run that agent messages start with the handlers' current answer, after the run before it ended and after /new", async () => {
+		const live = Promise.withResolvers<void>();
+		const { requests, events, manager } = setup([
+			{ content: ["done"] },
+			{ content: ["done"] },
+			() => {
+				live.resolve();
+				return { content: ["working"], delayMs: 60_000 };
+			},
+			{ content: ["done"] },
+		]);
+		await session.prompt("original");
+		// The handler answers otherwise from here on.
+		manager.appendCustomEntry("policy-mode", { enabled: false });
+		await session.followUp("internal continuation", undefined, { synthetic: true });
+		await session.waitForIdle();
+		// A prepared run is still going when /new replaces the session.
+		const running = session.prompt("in flight");
+		await live.promise;
+		expect(await session.newSession()).toBe(true);
+		await running.catch(() => {});
+		// The new transcript is empty, so an agent's steer, not a follow-up, starts its first run.
+		await session.steer("carry on", undefined, { attribution: "agent" });
+		await session.waitForIdle();
+
+		expect(events.map(event => event.reason)).toEqual(["prompt", "wake", "prompt", "wake"]);
+		expect(requests.map(request => request.systemPrompt)).toEqual([
+			[...BASE, "policy:original", "independent policy"],
+			[...BASE, "independent policy"],
+			[...BASE, "independent policy"],
+			// The new session's transcript holds no policy entry, so the handler applies its policy again.
+			[...BASE, "policy:", "independent policy"],
+		]);
+	});
+
+	it("recalls no memory for a turn that no prompt starts, and leaves the recall to the next prompt", async () => {
+		const { requests, recalls, prompt, events } = await setupMemory("mnemopi", () => "recalled fact", true);
+		await session.sendCustomMessage(
+			{ customType: "card", content: "card text", display: true },
+			{ triggerTurn: true },
+		);
+		await session.waitForIdle();
+		expect(events.map(event => event.reason)).toEqual(["wake"]);
+		expect(recalls()).toBe(0);
+		expect(requests).toHaveLength(1);
+
+		await session.prompt("what do you know?");
+		await session.waitForIdle();
+		expect(recalls()).toBe(1);
+		expect(prompt(1) + JSON.stringify(requests[1]?.messages)).toContain("recalled fact");
+	});
+
+	/** Whether `promise` settles while a handler is still held. */
+	async function settlesWithin(promise: Promise<unknown>, turns = 200): Promise<boolean> {
+		let settled = false;
+		const settle = (): void => {
+			settled = true;
+		};
+		void promise.then(settle, settle);
+		for (let turn = 0; turn < turns && !settled; turn++) await setImmediate();
+		return settled;
+	}
+
+	it("ends a background delivery's preparation at an abort without waiting on a held handler, and keeps the delivery", async () => {
+		const { events, requests, delivered, pausePreparation } = setup();
+		const held = gate();
+		pausePreparation(held.pause);
+		session.yieldQueue.register<string>("note", {
+			build: notes => ({
+				role: "custom",
+				customType: "note",
+				content: notes.join("\n"),
+				display: false,
+				attribution: "agent",
+				timestamp: Date.now(),
+			}),
+		});
+		session.yieldQueue.enqueue("note", "late diagnostic");
+		// A build that prepares no turn for the delivery sends it at once.
+		await Promise.race([held.started.promise, session.waitForIdle()]);
+
+		const aborted = session.abort();
+		const abortSettled = await settlesWithin(aborted);
+		held.release.resolve();
+		await aborted;
+		await session.waitForIdle();
+
+		expect(abortSettled).toBe(true);
+		expect(events.map(event => event.reason)).toEqual(["wake"]);
+		expect(requests).toEqual([]);
+		expect(customOf(delivered, "note")).toHaveLength(1);
+	});
+
+	it("ends a peer message's preparation at an abort without waiting on a held handler, and gives the message its turn", async () => {
+		const { events, requests, delivered, pausePreparation } = setup();
+		const held = gate();
+		const again = Promise.withResolvers<void>();
+		pausePreparation(async () => {
+			if (events.length > 1) again.resolve();
+			else await held.pause();
+		});
+		await session.deliverIrcMessage({ id: "irc-1", from: "Peer", to: MAIN_AGENT_ID, body: "ping", ts: Date.now() });
+		await Promise.race([held.started.promise, session.waitForIdle()]);
+
+		await session.abort();
+		// The idle delivery window opens again for the message.
+		await withTimeout(again.promise, 8_000, "The peer's message got no second preparation");
+		const idleSettled = await settlesWithin(session.waitForIdle());
+		held.release.resolve();
+		await session.waitForIdle();
+
+		expect(idleSettled).toBe(true);
+		expect(events.map(event => event.reason)).toEqual(["wake", "wake"]);
+		expect(requests).toHaveLength(1);
+		expect(customOf(delivered, "irc:incoming")).toHaveLength(1);
 	});
 });

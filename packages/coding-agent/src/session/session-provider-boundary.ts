@@ -1,6 +1,11 @@
 /** Provider-facing message, image, secret, and stream normalization for a session. */
 
-import type { Agent, AgentMessage } from "@oh-my-pi/pi-agent-core";
+import {
+	type Agent,
+	type AgentMessage,
+	filterProviderReplayMessages,
+	unpairedToolCallTail,
+} from "@oh-my-pi/pi-agent-core";
 import type { CompactionPreparation } from "@oh-my-pi/pi-agent-core/compaction";
 import type {
 	AssistantMessage,
@@ -27,7 +32,7 @@ import {
 	type SessionContext,
 	type TranscriptSessionContextOptions,
 } from "./session-context";
-import type { SessionManager } from "./session-manager";
+import type { SessionContextBuildOptions, SessionManager } from "./session-manager";
 
 import {
 	cfgModelLoopGuardCheckAssistantContent,
@@ -116,14 +121,19 @@ export class SessionProviderBoundary {
 	/**
 	 * Builds the masked context for display and replay as `model` reads it: sized for its
 	 * frame budget, standing on the newest compaction it can replay (the active model unless a caller is about
-	 * to adopt another).
+	 * to adopt another). Pass `measureOnly` for a build that only measures and does not become the agent's
+	 * context.
 	 */
-	buildDisplaySessionContext(model = this.#host.model()): SessionContext {
+	buildDisplaySessionContext(
+		model = this.#host.model(),
+		options?: Pick<SessionContextBuildOptions, "measureOnly">,
+	): SessionContext {
 		return this.#host.sessionManager.buildSessionContext({
 			inFlightToolCallIds: this.#inFlightToolCallIds(),
 			maxFrameDataBytes: snapcompact.frameDataBytesBudget(model),
 			model,
 			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.#host.settings),
+			measureOnly: options?.measureOnly,
 		});
 	}
 
@@ -137,13 +147,13 @@ export class SessionProviderBoundary {
 	}
 
 	/**
-	 * Tool call ids of the assistant turn the running agent loop is still executing.
-	 * Only tool results can follow that turn; a later user message means the last
-	 * assistant belongs to an earlier, finished turn and its unpaired calls are dead.
+	 * Tool call ids of the assistant turn the running agent loop is still executing, or that a retry left at the end of
+	 * an idle agent's messages for its next run to execute again. Only tool results can follow that turn; a later user
+	 * message means the last assistant belongs to an earlier, finished turn and its unpaired calls are dead.
 	 */
 	#inFlightToolCallIds(): Set<string> | undefined {
 		const { isStreaming, messages } = this.#host.agent.state;
-		if (!isStreaming) return undefined;
+		if (!isStreaming && !unpairedToolCallTail(messages)) return undefined;
 		for (let i = messages.length - 1; i >= 0; i--) {
 			const message = messages[i];
 			if (message.role === "user") return undefined;
@@ -169,6 +179,8 @@ export class SessionProviderBoundary {
 		return this.#host.sessionManager.buildSessionContext({
 			transcript: true,
 			collapseCompactedHistory: options?.collapseCompactedHistory,
+			transcriptHistoryMessages: options?.transcriptHistoryMessages,
+			transcriptRunningJobs: options?.transcriptRunningJobs,
 			includeLiveTranscript: options?.includeLiveTranscript,
 			inFlightToolCallIds: keepLive ? this.#host.runToolCallIds() : undefined,
 			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.#host.settings),
@@ -197,7 +209,8 @@ export class SessionProviderBoundary {
 	}
 
 	/**
-	 * Converts side-request messages through the session's secret boundary. With `withImageDescriptions`, each
+	 * Converts side-request messages through the session's secret boundary, without the refusals a live request leaves
+	 * out as well: a summary request that quotes one is refused itself. With `withImageDescriptions`, each
 	 * image with a description {@link prepareImageDescriptions} made is replaced by it, before obfuscation so
 	 * secrets read off an image are redacted too.
 	 */
@@ -207,7 +220,7 @@ export class SessionProviderBoundary {
 		options?: { withImageDescriptions: boolean },
 	): Message[] {
 		const obfuscator = this.#host.obfuscator();
-		let converted = convertToLlm(messages, reader, obfuscator);
+		let converted = filterProviderReplayMessages(convertToLlm(messages, reader, obfuscator));
 		const descriptions = this.#host.imageDescriptions;
 		if (options?.withImageDescriptions && descriptions) {
 			converted = converted.map(message => descriptions.withDescriptions(message));

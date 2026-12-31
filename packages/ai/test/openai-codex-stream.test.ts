@@ -32,7 +32,7 @@ import { createOpenAIResponsesHistoryPayload } from "@oh-my-pi/pi-ai/utils";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { withEnv } from "./helpers";
 import {
 	CHATGPT_BACKEND,
@@ -694,30 +694,38 @@ describe("openai-codex streaming", () => {
 		});
 	});
 
-	it("promotes a completed computer call on max-output truncation to tool use", async () => {
-		const computerItem = {
-			type: "computer_call",
-			id: "item_computer",
-			call_id: "call_computer",
-			actions: [{ type: "screenshot" }],
-			pending_safety_checks: [],
-			status: "completed",
-		};
-		const { result } = await runCodexSseEvents([
-			itemAdded(computerItem, 0),
-			itemDone(computerItem, 0),
-			{
-				type: "response.incomplete",
-				response: {
-					id: "resp_1",
-					status: "incomplete",
-					incomplete_details: { reason: "max_output_tokens" },
-					usage: DEFAULT_USAGE,
+	it.each([
+		["completed", undefined, "toolUse"],
+		["incomplete", undefined, "length"],
+		["completed", "incomplete", "length"],
+	] as const)(
+		"ends a max-output truncation whose computer call ended %s and is listed %s at %s",
+		async (status, listed, stopReason) => {
+			const computerItem = {
+				type: "computer_call",
+				id: "item_computer",
+				call_id: "call_computer",
+				actions: [{ type: "screenshot" }],
+				pending_safety_checks: [],
+				status,
+			};
+			const { result } = await runCodexSseEvents([
+				itemAdded(computerItem, 0),
+				itemDone(computerItem, 0),
+				{
+					type: "response.incomplete",
+					response: {
+						id: "resp_1",
+						status: "incomplete",
+						incomplete_details: { reason: "max_output_tokens" },
+						usage: DEFAULT_USAGE,
+						...(listed ? { output: [{ ...computerItem, status: listed }] } : {}),
+					},
 				},
-			},
-		]);
-		expect(result.stopReason).toBe("toolUse");
-	});
+			]);
+			expect(result.stopReason).toBe(stopReason);
+		},
+	);
 
 	it.each([
 		[
@@ -852,6 +860,176 @@ describe("openai-codex streaming", () => {
 			expect(toolCall.arguments).toEqual({ path: "README.md" });
 		},
 	);
+
+	describe("a tool call's item binds to the call its id and call id name", () => {
+		const a = '{"path":"a.txt"}';
+		const b = '{"path":"b.txt"}';
+		const calls = (result: AssistantMessage) =>
+			result.content.flatMap(block =>
+				block.type === "toolCall" ? [{ id: block.id.split("|")[0], arguments: block.arguments }] : [],
+			);
+
+		it("binds an item with no id to the call its call id names, not the call at its output index", async () => {
+			const { result } = await runCodexSseEvents([
+				itemAdded(functionCall({ call_id: "call_a", name: "read_file" }), 0),
+				itemAdded(functionCall({ call_id: "call_b", name: "read_file" }), 1),
+				itemDone(functionCall({ call_id: "call_b", name: "read_file", arguments: b }), 0),
+				itemDone(functionCall({ call_id: "call_a", name: "read_file", arguments: a }), 1),
+				completed(),
+			]);
+			expect(calls(result)).toEqual([
+				{ id: "call_a", arguments: { path: "a.txt" } },
+				{ id: "call_b", arguments: { path: "b.txt" } },
+			]);
+		});
+
+		it("binds a closed call's item that comes again to no call that opened later at its output index", async () => {
+			const first = functionCall({ id: "fc_a", call_id: "call_a", name: "read_file" });
+			const second = functionCall({ id: "fc_b", call_id: "call_b", name: "read_file" });
+			const { result } = await runCodexSseEvents([
+				itemAdded(first, 0),
+				itemDone({ ...first, arguments: a }, 0),
+				itemAdded(second, 0),
+				itemDone({ ...first, arguments: '{"path":"again.txt"}' }, 0),
+				itemDone({ ...second, arguments: b }, 0),
+				completed(),
+			]);
+			expect(calls(result)).toEqual([
+				{ id: "call_a", arguments: { path: "a.txt" } },
+				{ id: "call_b", arguments: { path: "b.txt" } },
+			]);
+		});
+
+		it("control: an item with its own call id and another id binds to that call", async () => {
+			const item = functionCall({ id: "fc_a", call_id: "call_a", name: "read_file" });
+			const { result } = await runCodexSseEvents([
+				itemAdded(item, 0),
+				argsDelta("fc_a", a, 0),
+				itemDone({ ...item, id: "fc_signed", arguments: a }, 0),
+				completed(),
+			]);
+			expect(calls(result)).toEqual([{ id: "call_a", arguments: { path: "a.txt" } }]);
+			expect(result.stopReason).toBe("toolUse");
+		});
+
+		it("binds an item whose id and call id name two open calls to neither, and runs no call of the turn", async () => {
+			const first = functionCall({ id: "fc_a", call_id: "call_a", name: "read_file" });
+			const second = functionCall({ id: "fc_b", call_id: "call_b", name: "read_file" });
+			const { result } = await runCodexSseEvents([
+				itemAdded(first, 0),
+				itemAdded(second, 1),
+				argsDelta("fc_a", a, 0),
+				argsDelta("fc_b", b, 1),
+				itemDone({ ...second, call_id: "call_a", arguments: a }, 0),
+				itemDone({ ...second, arguments: b }, 1),
+				completed(),
+			]);
+			expect(result.stopReason).toBe("length");
+		});
+
+		it("logs the ids of a tool call item routing cannot bind, and logs nothing for a call that owns no id", async () => {
+			const first = functionCall({ id: "fc_a", call_id: "call_a", name: "read_file" });
+			const second = functionCall({ id: "fc_b", call_id: "call_b", name: "read_file" });
+			const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+			try {
+				await runCodexSseEvents([
+					itemAdded(first, 0),
+					itemAdded(second, 1),
+					itemDone({ ...second, call_id: "call_a", arguments: a }, 0),
+					completed(),
+				]);
+				await runCodexSseEvents([
+					itemAdded(second, 0),
+					itemDone(
+						functionCall({ id: "fc_stranger", call_id: "call_stranger", name: "read_file", arguments: a }),
+						0,
+					),
+					completed(),
+				]);
+				// Control: an item whose ids name no call binds by output index to a call that owns no id.
+				await runCodexSseEvents([
+					itemAdded(functionCall({ call_id: "", name: "read_file" }), 0),
+					itemDone(functionCall({ id: "fc_late", call_id: "call_late", name: "read_file", arguments: a }), 0),
+					completed(),
+				]);
+				const disagreements = warn.mock.calls.filter(
+					([text]) => typeof text === "string" && text.includes("no tool call of the turn runs"),
+				);
+				expect(disagreements).toEqual([
+					[
+						"[codex] a tool call item's ids name two open calls; no tool call of the turn runs, and the turn ends at length",
+						{ itemId: "fc_b", callId: "call_a" },
+					],
+					[
+						"[codex] a tool call item's ids name no call, at the output index of a call that owns an id; no tool call of the turn runs, and the turn ends at length",
+						{ itemId: "fc_stranger", callId: "call_stranger", outputIndex: 0 },
+					],
+				]);
+			} finally {
+				warn.mockRestore();
+			}
+		});
+
+		it("binds an item whose ids name no call, at the output index of a call that owns an id, to no call", async () => {
+			const first = functionCall({ id: "fc_a", call_id: "call_a", name: "read_file" });
+			const second = functionCall({ id: "fc_b", call_id: "call_b", name: "read_file" });
+			const { result } = await runCodexSseEvents([
+				itemAdded(first, 0),
+				itemDone({ ...first, arguments: a }, 0),
+				itemAdded(second, 0),
+				itemDone(
+					functionCall({
+						id: "fc_stranger",
+						call_id: "call_stranger",
+						name: "read_file",
+						arguments: '{"path":"stranger.txt"}',
+					}),
+					0,
+				),
+				itemDone({ ...second, arguments: b }, 0),
+				completed(),
+			]);
+			expect(calls(result)).toEqual([
+				{ id: "call_a", arguments: { path: "a.txt" } },
+				{ id: "call_b", arguments: { path: "b.txt" } },
+			]);
+			expect(result.stopReason).toBe("length");
+		});
+
+		it("binds an item whose ids name no call, without an output index, to no call", async () => {
+			const item = functionCall({ id: "fc_a", call_id: "call_a", name: "read_file" });
+			const { result } = await runCodexSseEvents([
+				itemAdded(item),
+				argsDelta("fc_a", a),
+				itemDone(functionCall({ id: "fc_stranger", call_id: "call_stranger", name: "read_file", arguments: b })),
+				completed(),
+			]);
+			expect(calls(result)).toEqual([{ id: "call_a", arguments: { path: "a.txt" } }]);
+			expect(result.stopReason).toBe("length");
+		});
+
+		it("control: an item whose ids name no call binds without an output index to a call that owns no id", async () => {
+			const { result } = await runCodexSseEvents([
+				itemAdded(functionCall({ call_id: "", name: "read_file" })),
+				itemDone(functionCall({ id: "fc_late", call_id: "call_late", name: "read_file", arguments: a })),
+				completed(),
+			]);
+			expect(calls(result).map(call => call.arguments)).toEqual([{ path: "a.txt" }]);
+			expect(result.stopReason).toBe("toolUse");
+		});
+
+		it("control: an item whose ids name no call binds by output index to a call that owns no id", async () => {
+			const { result } = await runCodexSseEvents([
+				itemAdded(functionCall({ call_id: "", name: "read_file" }), 0),
+				argsDelta(undefined, a, 0),
+				itemDone(functionCall({ id: "fc_late", call_id: "call_late", name: "read_file", arguments: a }), 0),
+				completed(),
+			]);
+			// One call, the one at that output index, takes the item's arguments.
+			expect(calls(result).map(call => call.arguments)).toEqual([{ path: "a.txt" }]);
+			expect(result.stopReason).toBe("toolUse");
+		});
+	});
 
 	it("persists lenient-repaired tool-call args on the native history item (#14155)", async () => {
 		const item = functionCall({ id: "fc_1", call_id: "call_1", name: "bash" });

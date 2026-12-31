@@ -3,7 +3,7 @@
  * gates the first request on them. Pins which sources may defer, and that a deferred source ends up as live as an
  * eagerly loaded one.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
@@ -11,6 +11,7 @@ import {
 	partitionStartupExtensions,
 	recordStartupVerdicts,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/startup-deferral";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
@@ -110,5 +111,62 @@ describe("startup-deferred extensions", () => {
 		expect(fs.readFileSync(logPath, "utf8")).toBe("eager\ndeferred\n");
 		// Subagents and forks inherit the deferred source like an eager one.
 		expect(session.extensionPaths).toContain(deferredPath);
+	});
+
+	it("discovers a deferred extension's skill folders before its sends go out, without asking the eager ones again", async () => {
+		const log = kit.dir.join("resources.log");
+		const skills = kit.dir.join("contributed");
+		for (const name of ["hidden-skill", "visible-skill"]) {
+			await Bun.write(
+				kit.dir.join("contributed", name, "SKILL.md"),
+				`---\nname: ${name}\ndescription: Discovered after the composer starts.\n---\nBody\n`,
+			);
+		}
+		const logReason = (label: string) =>
+			`require("node:fs").appendFileSync(${JSON.stringify(log)}, "${label}:" + event.reason + "\\n");`;
+		const eager = extension("eager.ts", `pi.on("resources_discover", event => { ${logReason("eager")} });`);
+		const deferred = extension(
+			"deferred.ts",
+			`pi.on("session_start", () => {
+				pi.sendMessage({ customType: "deferred-ready", content: "ready", display: true }, { triggerTurn: false });
+			});
+			pi.on("resources_discover", event => {
+				${logReason("deferred")}
+				return { skillPaths: [${JSON.stringify(skills)}] };
+			});`,
+		);
+		const eventBus = new EventBus();
+		const session = await kit.start({
+			disableExtensionDiscovery: undefined,
+			preloadedExtensions: await loadExtensions([eager], kit.dir.path(), eventBus),
+			deferredExtensionPaths: [deferred],
+			mergeDiscoveredSkillPaths: true,
+			inheritedHiddenSkillNames: ["hidden-skill"],
+			eventBus,
+			rules: [],
+			preloadedCustomToolPaths: [],
+			toolNames: ["read"],
+		});
+		await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
+		const discoveredAtSend: boolean[] = [];
+		const sent = Promise.withResolvers<void>();
+		const send = session.sendCustomMessage.bind(session);
+		vi.spyOn(session, "sendCustomMessage").mockImplementation(async (...args) => {
+			discoveredAtSend.push(session.skills.some(skill => skill.name === "visible-skill"));
+			const result = await send(...args);
+			sent.resolve();
+			return result;
+		});
+
+		await session.loadDeferredExtensions();
+		await sent.promise;
+
+		expect(discoveredAtSend).toEqual([true]);
+		expect(await Bun.file(log).text()).toBe("eager:startup\ndeferred:startup\n");
+		// A name the parent hid stays unlisted, though the skill's own file does not hide it.
+		const systemPrompt = session.systemPrompt.join("\n");
+		expect(systemPrompt).toContain("visible-skill");
+		expect(systemPrompt).not.toContain("hidden-skill");
+		expect(session.skills.map(skill => skill.name)).toContain("hidden-skill");
 	});
 });

@@ -249,7 +249,8 @@ test("a reachable daemon rejecting the move client is not an offline move", asyn
 	}
 });
 
-test("a live RPC host keeps its session and writes the next turn only at the moved path", async () => {
+// A move of an open session can lose or misplace its next turns, also with the daemon, so it waits for the close.
+test("a project is not moved while a live RPC host has a session in it, and is after the host ends", async () => {
 	const { daemon } = await TestDaemon.start();
 	daemonDir = daemon.dir;
 	const client = new RpcClient({
@@ -262,16 +263,19 @@ test("a live RPC host keeps its session and writes the next turn only at the mov
 		await client.promptAndWait("before moving");
 		const before = await client.getState();
 		if (!before.sessionFile) throw new Error("RPC session did not persist its first turn");
+		const refused = await cli(source, destination);
+		expect(refused.code).not.toBe(0);
+		expect(refused.stderr).toContain(`Close active OMP session ${before.sessionId} before moving this directory`);
+		await client.promptAndWait("after the refusal");
+		expect(await client.getState()).toMatchObject({ sessionId: before.sessionId, sessionFile: before.sessionFile });
+		await client.stop();
 		const moved = await cli(source, destination);
 		expect(moved.code, moved.stderr).toBe(0);
-		await client.promptAndWait("after moving");
-		const after = await client.getState();
 		const file = path.join(destination, path.relative(source, before.sessionFile));
-		expect(after).toMatchObject({ sessionId: before.sessionId, sessionFile: file });
 		expect((await readSessionHeaderPrefix(file))?.header.cwd).toBe(destination);
 		const transcript = await Bun.file(file).text();
 		expect(transcript).toContain("before moving");
-		expect(transcript).toContain("after moving");
+		expect(transcript).toContain("after the refusal");
 		expect(await fs.stat(source).catch(() => undefined)).toBeUndefined();
 	} finally {
 		try {

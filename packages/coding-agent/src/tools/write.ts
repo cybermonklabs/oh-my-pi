@@ -33,6 +33,7 @@ import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { readSnapshot } from "../commit/selective/journal";
 import { detectLineEnding, normalizeToLF, restoreLineEndings } from "../edit/normalize";
 import { InternalUrlRouter, sessionResolveContext, sessionWriteContext } from "../internal-urls";
+import { hasUnverifiedDiagnostics } from "./details/lsp";
 import { createLspWritethrough, type WritethroughCallback, writethroughNoop } from "../lsp";
 import { getLspBatchRequest } from "../lsp/batch";
 import { DeferredDiagnostics } from "../lsp/deferred-diagnostics";
@@ -61,7 +62,13 @@ import { isReadTruncationNotice } from "./hashline-format";
 import { unwrapHashlineHeaderPath } from "./hashline-header-path";
 import { outputMeta } from "./output-meta";
 import { hasColumnTruncationClause, isColumnTruncationNotice } from "./output-meta-format";
-import { formatPathRelativeToCwd, probeLiteralPathExists, resolveToCwd, specialFileKind } from "./path-utils";
+import {
+	assertNotDevicePath,
+	formatPathRelativeToCwd,
+	probeLiteralPathExists,
+	resolveToCwd,
+	specialFileKind,
+} from "./path-utils";
 import { enforcePlanModeWrite, resolvePlanPath } from "./plan-mode-guard";
 import { decodeUtf8Text } from "./read-format";
 import { routeReadThroughBridge } from "./read-summary";
@@ -93,6 +100,7 @@ const LINE_BREAK_SCAN_BYTES = 64 * 1024;
 function assertWriteTargetAddressable(target: string, router: InternalUrlRouter): void {
 	const trimmed = target.trim();
 	if (path.win32.isAbsolute(trimmed) || router.canHandle(trimmed)) return;
+	assertNotDevicePath(trimmed);
 	const uriLike = trimmed.match(URI_LIKE_WRITE_PATH_RE);
 	if (!uriLike) return;
 	const scheme = uriLike[1]!.toLowerCase();
@@ -252,6 +260,38 @@ function appendNoteToResult(result: AgentToolResult<WriteToolDetails>, note: str
 		firstText.text = firstText.text.length > 0 ? `${firstText.text}\n${note}` : note;
 	} else {
 		result.content.push({ type: "text", text: note });
+	}
+}
+
+const ABORTED_AFTER_WRITE_BEGAN_NOTE =
+	"Note: the call was aborted after this write had begun; the write was completed.";
+
+/**
+ * Run a write's `body` as `untilAborted` does until the write begins: an abort before
+ * then ends the call at once, and the body's own abort checks keep the write from
+ * starting. Once `began()` is true the write goes ahead whatever the abort, so the
+ * call waits for the body and reports what it wrote, noting the abort. Reporting it
+ * as aborted would tell the agent a change it may then make twice did not happen.
+ */
+async function untilAbortedBeforeWrite(
+	signal: AbortSignal | undefined,
+	began: () => boolean,
+	body: () => Promise<AgentToolResult<WriteToolDetails>>,
+): Promise<AgentToolResult<WriteToolDetails>> {
+	if (!signal || signal.aborted) return untilAborted(signal, body);
+	const beforeWrite = new AbortController();
+	let abortedAfterBegin = false;
+	const onAbort = () => {
+		if (began()) abortedAfterBegin = true;
+		else beforeWrite.abort(signal.reason);
+	};
+	signal.addEventListener("abort", onAbort, { once: true });
+	try {
+		const result = await untilAborted(beforeWrite.signal, body);
+		if (abortedAfterBegin) appendNoteToResult(result, ABORTED_AFTER_WRITE_BEGAN_NOTE);
+		return result;
+	} finally {
+		signal.removeEventListener("abort", onAbort);
 	}
 }
 
@@ -469,6 +509,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				: undefined,
 			requestTimeoutSec: cfgLspRequestTimeout.get(settings),
 			sourcePolicy: cfgOperatorLspSources.get(settings),
+			lspSession: this.session.lspSession,
 		});
 		return { writethrough, deferred: enableDiagnostics ? this.#deferredDiagnostics : undefined };
 	}
@@ -500,7 +541,8 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		content: string,
 		contentBytes: number,
 		rawContent: string,
-		signal?: AbortSignal,
+		signal: AbortSignal | undefined,
+		onWriteBegin: () => void,
 	): Promise<AgentToolResult<WriteToolDetails>> {
 		const { absolutePath, archiveSubPath } = resolved;
 		const parentDir = path.dirname(absolutePath);
@@ -546,6 +588,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				try {
 					await writeArchive(tmpPath, format, entries);
 					signal?.throwIfAborted();
+					onWriteBegin();
 					await fs.rename(tmpPath, finalPath);
 				} catch (error) {
 					await fs.rm(tmpPath, { force: true }).catch(() => {});
@@ -640,7 +683,16 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				content: [{ type: "text", text: `Writing ${byteLength} bytes to ${shortenPath(displayPath)}...` }],
 				details: resolvedPath ? { resolvedPath } : {},
 			});
-		return untilAborted(signal, async () => {
+		// Set right after the last abort check before a file, archive or SQLite write, or by a handler right before it
+		// changes a local file (`conflict://`, through the write context's `onWriteBegin`): from then the write goes
+		// ahead, and an abort no longer ends the call (see untilAbortedBeforeWrite). Other handler-owned writes never
+		// set it: their handlers get the signal themselves, and the call keeps returning at the abort.
+		let writeBegan = false;
+		const beginWrite = () => {
+			writeBegan = true;
+		};
+		const writeHasBegun = () => writeBegan;
+		return untilAbortedBeforeWrite(signal, writeHasBegun, async () => {
 			// Text payloads lose hashline display prefixes copied from read output; verbatim payloads
 			// (messages, stdin, setting values, conflict directives) reach their handler as written.
 			const verbatim = policy?.payload === "verbatim";
@@ -670,10 +722,16 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 						await enforcePlanModeWrite(this.session, path, { op: "update", signal });
 					}
 					emitWriteProgress(cleanBytes, path);
+					// The last check before the handler: past it, the handler sees the signal itself.
+					signal?.throwIfAborted();
 					const handlerResult = await router.write(
 						path,
 						cleanContent,
-						sessionWriteContext(this.session, { signal, toolCall: { id: toolCallId, onUpdate, context } }),
+						sessionWriteContext(this.session, {
+							signal,
+							onWriteBegin: beginWrite,
+							toolCall: { id: toolCallId, onUpdate, context },
+						}),
 					);
 					// The flag tells the prewalk gate this write was not implementation work.
 					const fileFreeDetails: WriteToolDetails = touchesNoFiles ? { touchesNoFiles: true } : {};
@@ -711,6 +769,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 					cleanBytes,
 					content,
 					signal,
+					beginWrite,
 				);
 				if (stripped) appendNoteToResult(result, STRIPPED_NOTE);
 				return result;
@@ -720,6 +779,9 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			if (sqlite) {
 				await enforcePlanModeWrite(this.session, sqlite.sqlitePath, { op: "update", signal });
 				emitWriteProgress(cleanBytes, path, sqlite.absolutePath);
+				// The row write below is synchronous and checks no signal: refuse it here once aborted.
+				signal?.throwIfAborted();
+				beginWrite();
 				const result = await this.#writeSqliteRow(path, cleanContent, sqlite);
 				if (stripped) appendNoteToResult(result, STRIPPED_NOTE);
 				return result;
@@ -764,8 +826,9 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				existing?.isFile() && !editorOwnsFile
 					? await readTextFileConvention(absolutePath, existing.size, signal).catch(() => undefined)
 					: undefined;
-			// `untilAborted` has already rejected the call if it was cancelled during the scan; don't write.
+			// The call has already ended as aborted if it was cancelled during the scan; don't write.
 			signal?.throwIfAborted();
+			beginWrite();
 			const { text: writeContent, applied } = applyTextFileConvention(cleanContent, convention);
 			const writeBytes = writeContent === cleanContent ? cleanBytes : Buffer.byteLength(writeContent, "utf8");
 			emitWriteProgress(writeBytes, displayPath, absolutePath);
@@ -807,7 +870,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 						...(diagnostics && {
 							diagnostics,
 							meta: outputMeta()
-								.diagnostics(diagnostics.summary, diagnostics.messages ?? [])
+								.diagnostics(diagnostics.summary, diagnostics.messages, hasUnverifiedDiagnostics(diagnostics))
 								.get(),
 						}),
 					},

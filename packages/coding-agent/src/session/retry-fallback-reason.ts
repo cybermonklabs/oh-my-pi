@@ -35,6 +35,15 @@ export function describeFallbackApplied(event: { from: string; to: string; reaso
 	return `Fallback: ${event.from} -> ${event.to}${reason}`;
 }
 
+/** Whether usage alone holds every account of a model. A reading without accounts (a plan gate left none) says nothing. */
+export function isUsageSpent(health: ModelUsageHealth): boolean {
+	return (
+		health.state === "depleted" &&
+		health.accounts.length > 0 &&
+		health.accounts.every(account => account.depletedBy === "usage")
+	);
+}
+
 /** Earliest future reset (epoch ms) any account in `health` reports, or `undefined` when none does. */
 export function earliestUsageReset(health: ModelUsageHealth, now: number): number | undefined {
 	let earliest: number | undefined;

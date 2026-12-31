@@ -1,3 +1,4 @@
+import { logListenerFailure } from "@oh-my-pi/pi-utils/listener-failures";
 import * as fs from "node:fs/promises";
 import { isEnoent, logger, ptree, raiseOomScore } from "@oh-my-pi/pi-utils";
 import { NON_INTERACTIVE_ENV } from "../exec/non-interactive-env";
@@ -683,11 +684,15 @@ export class DapClient {
 			try {
 				await handler(message.body, message);
 			} catch (error) {
-				logger.warn("DAP event handler failed", {
-					adapter: this.adapter.name,
-					event: message.event,
-					error: toErrorMessage(error),
-				});
+				logListenerFailure(
+					messageText =>
+						logger.warn("DAP event handler failed", {
+							adapter: this.adapter.name,
+							event: message.event,
+							error: messageText,
+						}),
+					error,
+				);
 			}
 		}
 	}

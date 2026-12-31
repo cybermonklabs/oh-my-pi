@@ -5,6 +5,8 @@ import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { hindsightConfig } from "./helpers/ucodingagen25";
 
+type RetainResult = Awaited<ReturnType<HindsightApi["retain"]>>;
+
 const sessionId = "test-session";
 const bankId = "test-bank";
 
@@ -92,6 +94,28 @@ describe("Hindsight incremental full-session retention cache", () => {
 			[bankId, firstBlocks.join("\n\n")],
 			[bankId, firstBlocks.join("\n\n")],
 		]);
+	});
+
+	it.each([
+		{ name: "a conversation reset", change: (state: HindsightSessionState) => state.resetConversationTracking() },
+		{ name: "a session switch", change: (state: HindsightSessionState) => state.setSessionId("next-session") },
+	])("keeps what $name set while a forced retain was sent", async ({ change }) => {
+		const { state, retain } = sessionState(first);
+		const sent = Promise.withResolvers<RetainResult>();
+		retain.mockImplementationOnce(() => sent.promise);
+		const forced = state.forceRetainCurrentSession();
+		for (let tries = 0; retain.mock.calls.length === 0 && tries < 1000; tries++) await Bun.sleep(1);
+		expect(retain).toHaveBeenCalledTimes(1);
+		state.lastRetainedTurn = 0;
+		change(state);
+		sent.resolve({} as RetainResult);
+		await forced;
+		// The old transcript's turn count is not the new transcript's retain position.
+		expect(state.lastRetainedTurn).toBe(0);
+		// Nor is its transcript the new transcript's cache: the next retain sends the whole transcript again.
+		await state.retainSession(first);
+		expect(retain).toHaveBeenCalledTimes(2);
+		expect(retain.mock.calls[1]?.[1]).toBe(firstBlocks.join("\n\n"));
 	});
 
 	it("rebuilds when only the retained prefix timestamp changes", async () => {

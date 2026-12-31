@@ -85,6 +85,50 @@ export interface MCPFetchInit {
 	method: "GET" | "POST" | "DELETE";
 	body?: string;
 	signal?: AbortSignal;
+	/** Return a redirect response instead of sending the request a second time. */
+	redirect?: "manual";
+}
+
+/**
+ * The request that opens a server's use in each era: `initialize` of a handshake-era server, `server/discover` of a
+ * 2026-07-28 server, which sends no `initialize`. The error names what the request does.
+ */
+const OPENING_REQUESTS: Record<string, string> = { initialize: "initialization", "server/discover": "discovery" };
+
+/**
+ * Where to send the requests after `response`, which followed any redirect:
+ * tool calls never follow one, so they go straight to a same-origin target.
+ * Another origin is never learned, and the opening request of either era
+ * ({@link OPENING_REQUESTS}) refuses it outright, since every tool call to
+ * that server would meet the redirect.
+ */
+export async function learnedMCPEndpoint(endpoint: string, response: Response, method: string): Promise<string> {
+	if (!response.url || response.url === endpoint) return endpoint;
+	if (new URL(response.url).origin === new URL(endpoint).origin) return response.url;
+	if (!Object.hasOwn(OPENING_REQUESTS, method)) return endpoint;
+	await response.body?.cancel();
+	throw new Error(
+		`MCP ${OPENING_REQUESTS[method]} redirected to another origin; configure the final endpoint directly.`,
+	);
+}
+
+/**
+ * `body` for an error message, followed by where a 3xx `response` that was not followed points:
+ * `(redirect to <origin><path>; configure the final endpoint directly)`, so the operator can configure that endpoint.
+ * Any other response leaves `body` as it is. A relative `Location` resolves against `requested`, the URL the request
+ * went to. Query and fragment are left out: they can carry credentials.
+ */
+export function withRedirectNote(body: string, response: Response, requested: string): string {
+	const location = REDIRECT_STATUSES[response.status] ? response.headers.get("Location") : null;
+	if (!location) return body;
+	let target: URL;
+	try {
+		target = new URL(location, response.url || requested);
+	} catch {
+		return body;
+	}
+	const note = `(redirect to ${target.origin}${target.pathname}; configure the final endpoint directly)`;
+	return body ? `${body} ${note}` : note;
 }
 
 /**
@@ -94,6 +138,7 @@ export interface MCPFetchInit {
  * Non-locked servers keep the platform default redirect behavior. Locked
  * non-GET requests only follow 307/308 (method-preserving); a 301/302/303
  * redirect of a JSON-RPC POST is a connection error, never a silent GET.
+ * With `init.redirect: "manual"` neither follows: the redirect is the response.
  *
  * `timeout: false` keeps the runtime's socket idle timer out of the MCP timeout
  * surface. MCP calls are long-poll shaped — a server may stay silent for as
@@ -109,7 +154,7 @@ export async function mcpFetch(
 	originLocked: boolean,
 ): Promise<Response> {
 	const extraCa = resolveExtraCa();
-	if (!originLocked) {
+	if (!originLocked || init.redirect === "manual") {
 		const options = { ...init, headers: mergeMCPHeaders(sources), timeout: false };
 		return fetch(url, extraCa ? withExtraCaInit(options, extraCa) : options);
 	}

@@ -9,7 +9,13 @@
  */
 import { type } from "@oh-my-pi/omptype";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
-import { createMCPJsonRpcError, MCPTransportError, type MCPTransportKind } from "./errors";
+import {
+	createMCPJsonRpcError,
+	MCPTransportError,
+	type MCPTransportKind,
+	normalizeMCPTransportError,
+	unsentMCPTransportError,
+} from "./errors";
 import { mcpHostAccess } from "./host/access";
 import {
 	decodeHostError,
@@ -160,7 +166,8 @@ export class HostLink implements MCPTransport {
 	onReattach?: (change: HostLinkReattach) => void | Promise<void>;
 	/**
 	 * Called on a 401/403 from a remote server, at the era probe of an attach
-	 * or on a request; headers back retarget the link and retry once.
+	 * or on a request; headers back retarget the link and retry a request
+	 * other than a tool call once.
 	 */
 	onAuthError?: () => Promise<Record<string, string> | null>;
 
@@ -222,13 +229,18 @@ export class HostLink implements MCPTransport {
 			return await this.#exchange<T>(method, params, options, deadline, ran);
 		} catch (error) {
 			if (!isUnauthorized(error)) throw error;
-			const refreshed = await this.#awaitShared(
+			const refresh = this.#awaitShared(
 				this.#refreshAuth(ran.generation),
 				options?.signal,
 				deadline.timeoutMs,
 				Date.now(),
 			);
-			if (!refreshed) throw error;
+			// The server read the refused tool call, which may have acted first: fresh credentials serve the next call only.
+			if (method === "tools/call") {
+				await refresh.catch(() => false);
+				throw error;
+			}
+			if (!(await refresh)) throw error;
 			return await this.#exchange<T>(method, params, options, deadline, ran);
 		}
 	}
@@ -300,6 +312,7 @@ export class HostLink implements MCPTransport {
 			failure: "closed",
 			message: "Transport not connected",
 			retryable: true,
+			requestSent: false,
 		});
 	}
 
@@ -699,8 +712,15 @@ export class HostLink implements MCPTransport {
 	): Promise<T> {
 		const signal = options?.signal;
 		const startedAt = Date.now();
-		// A newer attachment may start being taken while this one is awaited.
-		while (this.#retaking) await this.#awaitShared(this.#retaking, signal, deadline.timeoutMs, startedAt);
+		try {
+			// A newer attachment may start being taken while this one is awaited.
+			while (this.#retaking) await this.#awaitShared(this.#retaking, signal, deadline.timeoutMs, startedAt);
+		} catch (error) {
+			if (signal?.aborted) throw error;
+			throw error instanceof MCPTransportError
+				? unsentMCPTransportError(error)
+				: normalizeMCPTransportError(error, { transport: this.#kind, stage: "connect", requestSent: false });
+		}
 		const attached = this.#attached;
 		if (!attached) throw this.#notConnected();
 		if (signal?.aborted) throw abortReason(signal);
@@ -725,6 +745,7 @@ export class HostLink implements MCPTransport {
 				failure: "unknown",
 				message: `MCP request could not be serialized: ${error instanceof Error ? error.message : String(error)}`,
 				retryable: false,
+				requestSent: false,
 				cause: error,
 			});
 		}
@@ -746,6 +767,14 @@ export class HostLink implements MCPTransport {
 			else resolve(value as T);
 			return true;
 		};
+
+		/** Settle with `error`; a request still in the tunnel's backlog never reached the host. */
+		const fail = (error: Error): boolean =>
+			settle(
+				error instanceof MCPTransportError && attached.backlog.some(entry => entry.id === id)
+					? unsentMCPTransportError(error)
+					: error,
+			);
 
 		const sendCancellation = (reason: string): void => {
 			if (!sent || this.#attached !== attached) return;
@@ -774,7 +803,7 @@ export class HostLink implements MCPTransport {
 			const limit = delay < deadline.timeoutMs ? deadline.maxTotalMs : deadline.timeoutMs;
 			clearTimeout(timer);
 			timer = setTimeout(() => {
-				if (settle(this.#timeoutError(limit))) sendCancellation(`Request timed out after ${limit}ms`);
+				if (fail(this.#timeoutError(limit))) sendCancellation(`Request timed out after ${limit}ms`);
 			}, delay);
 		};
 
@@ -797,7 +826,7 @@ export class HostLink implements MCPTransport {
 				settle(undefined, value);
 			},
 			reject: error => {
-				settle(error);
+				fail(error);
 			},
 		});
 		if (isMCPTimeoutEnabled(deadline.timeoutMs)) armTimer();
@@ -815,6 +844,7 @@ export class HostLink implements MCPTransport {
 					failure: "closed",
 					message: `MCP host tunnel rejected the request: ${error instanceof Error ? error.message : String(error)}`,
 					retryable: true,
+					requestSent: false,
 					cause: error,
 				}),
 			);

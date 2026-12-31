@@ -104,6 +104,12 @@ export interface MemoryPromptPreparation {
 	notice?: { content: string; details: unknown };
 	/** Commit synchronously after delivery validation; false rejects lost ownership without state writes. */
 	commit(): boolean;
+	/**
+	 * Undo a successful {@link commit} whose turn was cancelled before its messages reached the
+	 * conversation, so the next turn is offered the recall again. A no-op once a newer turn or a
+	 * reset superseded this preparation.
+	 */
+	rollback?(): void;
 }
 
 export interface MemoryBackend {

@@ -46,6 +46,8 @@ pub struct Timers(Arc<Shared>);
 impl Timers {
 	/// Arm a timer firing at `at`.
 	pub fn arm(&self, at: Instant) -> Box<dyn Timer> {
+		#[cfg(any(test, feature = "test-support"))]
+		crate::sys::work::timer();
 		let slot = Arc::new(Slot::default());
 		let mut st = self.0.state.lock();
 		let id = st.next_id;
@@ -55,10 +57,13 @@ impl Timers {
 		if !st.started {
 			st.started = true;
 			let shared = Arc::clone(&self.0);
-			thread::Builder::new()
-				.name("shell-timers".into())
-				.spawn(move || run(&shared))
-				.expect("spawning the timer thread");
+			crate::sys::thread::spawn_helper(
+				thread::Builder::new().name("shell-timers".into()),
+				move || {
+					run(&shared);
+				},
+			)
+			.expect("spawning the timer thread");
 		}
 		drop(st);
 		self.0.cv.notify_one();
@@ -83,6 +88,8 @@ fn run(shared: &Shared) {
 			let slot = st.slots.remove(&id);
 			if let Some(slot) = slot {
 				slot.fired.store(true, Ordering::Release);
+				#[cfg(any(test, feature = "test-support"))]
+				crate::sys::work::timer();
 				let waker = slot.waker.lock().take();
 				if let Some(w) = waker {
 					// Wake without the heap lock: the woken engine may arm or

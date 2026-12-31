@@ -24,6 +24,7 @@ import {
 	type AssistantMessage,
 	type AssistantMessageEventStream,
 	type Context,
+	heldModelCall,
 	type Model,
 	type SimpleStreamOptions,
 	streamSimple,
@@ -151,7 +152,8 @@ export const getModels = getBundledModels;
 
 const ANTHROPIC_MESSAGES_API = {
 	// Loads the Anthropic transport on first invocation, not extension setup.
-	stream: streamAnthropic,
+	stream: (...request: Parameters<typeof streamAnthropic>) =>
+		heldModelCall(request[0], request[2]) ?? streamAnthropic(...request),
 	streamSimple: (model: Model<"anthropic-messages">, context: Context, options?: SimpleStreamOptions) =>
 		streamSimple(model, context, options),
 };

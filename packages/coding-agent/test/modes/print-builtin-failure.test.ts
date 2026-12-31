@@ -53,6 +53,22 @@ describe("print mode builtin exit codes", () => {
 		else expect(stderr.join("")).not.toMatch(/not found|\/mcp list/);
 	});
 
+	test("marks a CLI builtin as input from outside the session (/compact)", async () => {
+		using dir = TempDir.createSync("omp-print-compact-");
+		vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+		const compactOptions: unknown[] = [];
+		const { session, prompts } = printSession(dir.path(), {
+			getContextUsage: () => undefined,
+			compact: async (_instructions?: string, options?: unknown) => {
+				compactOptions.push(options);
+				return { summary: "", tokensBefore: 0 };
+			},
+		} as unknown as Partial<AgentSession>);
+		await runPrintMode(session, { mode: "text", messages: ["/compact"] });
+		expect(prompts).toEqual([]);
+		expect(compactOptions).toEqual([expect.objectContaining({ origin: "outside" })]);
+	});
+
 	test("prints the answer of a builtin-started turn (/retry)", async () => {
 		using dir = TempDir.createSync("omp-print-retry-");
 		const stdout: string[] = [];

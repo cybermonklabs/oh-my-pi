@@ -299,4 +299,34 @@ impl FileSystem for MemFs {
 			.collect();
 		Ok(ReadDir::from_entries(entries))
 	}
+
+	/// Removes a non-directory, a symlink itself; ancestor symlinks are
+	/// followed.
+	async fn remove_file(&self, path: &Path) -> io::Result<()> {
+		let mut tree = self.tree.lock();
+		let (real, node) = tree.lookup(path, false)?;
+		if matches!(node.kind, Kind::Dir) {
+			return Err(crate::is_a_directory());
+		}
+		tree.nodes.remove(&real);
+		Ok(())
+	}
+
+	/// Removes an empty directory; ancestor symlinks are followed.
+	async fn remove_dir(&self, path: &Path) -> io::Result<()> {
+		let mut tree = self.tree.lock();
+		let (real, node) = tree.lookup(path, false)?;
+		if !matches!(node.kind, Kind::Dir) {
+			return Err(crate::not_a_directory());
+		}
+		if tree
+			.nodes
+			.keys()
+			.any(|child| crate::parent_path(child) == Some(real.as_path()))
+		{
+			return Err(io::ErrorKind::DirectoryNotEmpty.into());
+		}
+		tree.nodes.remove(&real);
+		Ok(())
+	}
 }

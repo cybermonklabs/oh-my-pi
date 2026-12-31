@@ -296,8 +296,12 @@ describe("AgentSession auto-compaction queue resume", () => {
 		else session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
 		if (interrupt) {
 			session.agent.state.isStreaming = true;
-			vi.spyOn(session, "abort").mockImplementation(async () => {
+			// No loop runs the turn the flag stands for: end it, then let the real abort do the rest, its generation
+			// bump included, which the resume is keyed on.
+			const abort = session.abort.bind(session);
+			vi.spyOn(session, "abort").mockImplementation(async options => {
 				session.agent.state.isStreaming = false;
+				await abort(options);
 			});
 		}
 		const prompted: Dispatched[][] = [];

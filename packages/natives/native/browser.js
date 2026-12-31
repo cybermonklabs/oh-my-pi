@@ -219,8 +219,10 @@ export const isoResolve = (...args) => callWasmExport("isoResolve", args);
 export const isoStart = (...args) => callWasmExport("isoStart", args);
 export const isoStop = (...args) => callWasmExport("isoStop", args);
 export const killProcessFamily = (...args) => callWasmExport("killProcessFamily", args);
+export const killProcessFamilyAsync = (...args) => callWasmExport("killProcessFamilyAsync", args);
 export const listAudioDevices = (...args) => callWasmExport("listAudioDevices", args);
 export const listProcessesWithEnvPrefix = (...args) => callWasmExport("listProcessesWithEnvPrefix", args);
+export const listProcessesWithEnvPrefixAsync = (...args) => callWasmExport("listProcessesWithEnvPrefixAsync", args);
 export const listWorkspace = (...args) => callWasmExport("listWorkspace", args);
 export const macOSAutocorrectWord = (...args) => callWasmExport("macOSAutocorrectWord", args);
 export const macOSCheckSpelling = (...args) => callWasmExport("macOSCheckSpelling", args);
@@ -240,12 +242,15 @@ export const parseKey = (...args) => callWasmExport("parseKey", args);
 export const parseKittySequence = (...args) => callWasmExport("parseKittySequence", args);
 export const pdfToMarkdown = (...args) => callWasmExport("pdfToMarkdown", args);
 export const processInfo = (...args) => callWasmExport("processInfo", args);
+export const processInfoAsync = (...args) => callWasmExport("processInfoAsync", args);
 export const processOutputFiles = (...args) => callWasmExport("processOutputFiles", args);
 export const rasterizeSvg = (...args) => callWasmExport("rasterizeSvg", args);
+export const readFileBeneath = (...args) => callWasmExport("readFileBeneath", args);
 export const readImageFromClipboard = (...args) => callWasmExport("readImageFromClipboard", args);
 export const readMacFileUrlsFromClipboard = (...args) => callWasmExport("readMacFileUrlsFromClipboard", args);
 export const readTextFromClipboard = (...args) => callWasmExport("readTextFromClipboard", args);
 export const reapChild = (...args) => callWasmExport("reapChild", args);
+export const renameNoReplace = (...args) => callWasmExport("renameNoReplace", args);
 export const renderHtml = (...args) => callWasmExport("renderHtml", args);
 export const renderMermaidAscii = (...args) => callWasmExport("renderMermaidAscii", args);
 export const renderPdfPage = (...args) => callWasmExport("renderPdfPage", args);
@@ -383,6 +388,15 @@ export const MacOSAppearance = {
 export const ProcessStatus = {
 	Running: "running",
 	Exited: "exited",
+};
+export const ReadSkip = {
+	Large: "large",
+	Binary: "binary",
+};
+export const RenameNoReplaceOutcome = {
+	Moved: "moved",
+	Occupied: "occupied",
+	Unsupported: "unsupported",
 };
 export const ShellAccess = {
 	Read: "read",

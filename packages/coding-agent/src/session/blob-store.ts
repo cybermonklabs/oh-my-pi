@@ -8,11 +8,11 @@ import {
 	isBlobRef,
 	parseBlobRef as parseCanonicalBlobRef,
 } from "@oh-my-pi/pi-ai/utils/blob-ref";
-import { isEexist, isEnoent, logger, Snowflake } from "@oh-my-pi/pi-utils";
+import { isEexist, isEnoent, isEnotdir, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import type { BlobFiles } from "@oh-my-pi/pi-tui/native/blobs";
 import type { LazyFrameData } from "@oh-my-pi/snapcompact";
 
-export { BLOB_HASH_RE, isBlobRef };
+export { BLOB_HASH_RE, BLOB_PREFIX, isBlobRef };
 
 /**
  * A reused blob older than this gets its mtime refreshed (metadata only, never
@@ -181,8 +181,91 @@ function ensureDisplayPathSync(blobPath: string, displayPath: string, data: Buff
 	writeFileAtomicSync(displayPath, data);
 }
 
+/**
+ * A second store behind the local blob store, for the blobs a session
+ * references and cannot draw again: the SQL session storage's blob table. A
+ * session resumed on a machine whose blob store lacks them reads them back
+ * from it.
+ */
+export interface SessionBlobTier {
+	/**
+	 * Queue `data` (its SHA-256 `hash`) for the tier. It lands before any
+	 * transcript write that names it, so no transcript the tier's storage
+	 * holds names a blob the tier lacks; bytes that do not hash to `hash` are
+	 * never stored.
+	 */
+	store(hash: string, data: Buffer, mimeType: string | undefined): void;
+	/** Of `hashes`, the ones the tier holds, each with its size in bytes. */
+	sizes(hashes: readonly string[]): Promise<Map<string, number>>;
+	/**
+	 * Read the tier's bytes of `hashes` in batches bounded by bytes, handing each
+	 * blob to `visit` before the next batch is read.
+	 */
+	read(hashes: readonly string[], visit: (hash: string, data: Buffer) => Promise<void>): Promise<void>;
+	/**
+	 * Rewrite each of `hashes`' rows whose bytes do not hash to its key, from
+	 * `local`'s bytes when they do; answers how many it rewrote.
+	 */
+	repair(hashes: readonly string[], local: (hash: string) => Promise<Buffer | null>): Promise<number>;
+	/**
+	 * Record that the session at `sessionPath` names `hashes`, once the queued
+	 * ones among them land, so a delete of another session keeps their rows.
+	 * A session written before the tier has no such rows of its own.
+	 */
+	reference(sessionPath: string, hashes: readonly string[]): Promise<void>;
+	/** Whether a successful full reference backfill marked this tier complete. */
+	referencesComplete?(): Promise<boolean>;
+	/** Mark references complete only after every stored transcript's references have been backfilled. */
+	markReferencesComplete?(): Promise<void>;
+	/**
+	 * Add references without claiming the session: a backfill must cover sessions another process holds too.
+	 * Every hash is referenced, including one the tier lacks. Existing blob rows take the ordinary reference-write locks.
+	 */
+	backfillReferences?(sessionPath: string, hashes: readonly string[]): Promise<void>;
+	/** Of `hashes`, those named by any reference. */
+	referenced?(hashes: readonly string[]): Promise<Set<string>>;
+	/**
+	 * Hashes referenced by stored sessions, excluding dangling paths and parted blobs' own references.
+	 * Marked GC follows these roots' part lists so missing part-reference rows cannot hide needed parts.
+	 */
+	referenceRoots?(): Promise<Set<string>>;
+	/**
+	 * `omp gc`'s sweep: delete the blobs older than `graceMs` that no
+	 * session's references name and `referenced` (the hashes GC read from
+	 * transcripts or complete references, with the parts each parted one lists) lacks, and the
+	 * parts of a deleted parted blob that `referenced` lacks. A blob's age is
+	 * read on the database's clock at both ends: the insert stamps it, and the
+	 * sweep compares it with the database's time less `graceMs`, so neither
+	 * the writer's clock nor the collector's decides it. Without `apply`, only
+	 * counts.
+	 */
+	sweep(referenced: ReadonlySet<string>, graceMs: number, apply: boolean): Promise<SessionBlobSweep>;
+	/**
+	 * The parts each parted blob of `hashes` lists in its own row, one level, as the tier reads it back; a blob
+	 * the tier lacks or holds whole is not in the answer. gc keeps them with each blob a transcript names,
+	 * whatever references name them.
+	 */
+	blobParts?(hashes: readonly string[]): Promise<Map<string, string[]>>;
+}
+
+/** What {@link SessionBlobTier.sweep} found and deleted. */
+export interface SessionBlobSweep {
+	candidates: number;
+	deleted: number;
+	bytes: number;
+}
+
 export class BlobStore {
-	constructor(readonly dir: string) {}
+	constructor(
+		readonly dir: string,
+		/** The tier behind this store, if it has one. */
+		readonly tier?: SessionBlobTier,
+	) {}
+
+	/** Hand `data`, stored here under `hash`, to the tier; no-op without a tier. */
+	mirror(hash: string, data: Buffer, mimeType: string | undefined): void {
+		this.tier?.store(hash, data, mimeType);
+	}
 
 	/**
 	 * Write binary data to the blob store.
@@ -281,6 +364,25 @@ export class BlobStore {
 			if (isEnoent(err)) return null;
 			throw err;
 		}
+	}
+
+	/**
+	 * Stored byte length without reading the blob; null when it is absent
+	 * (ENOENT or ENOTDIR). Any other error, such as a store it may not read,
+	 * is thrown.
+	 */
+	async size(hash: string): Promise<number | null> {
+		try {
+			return (await fsp.stat(path.join(this.dir, hash))).size;
+		} catch (err) {
+			if (isEnoent(err) || isEnotdir(err)) return null;
+			throw err;
+		}
+	}
+
+	/** Where the blob `hash` is stored, whether or not it exists. */
+	blobPath(hash: string): string {
+		return path.join(this.dir, hash);
 	}
 
 	/** Check if a blob exists. */
@@ -411,21 +513,38 @@ export function isAudioDataUrl(data: string): boolean {
 /**
  * Externalize a provider image data URL to the blob store, returning a blob reference.
  * The full data URL string is preserved so transport-native history can be reconstructed on resume.
+ * With `mirror`, the blob also goes to the store's tier (see {@link BlobStore.mirror}).
  */
-export function externalizeImageDataUrlSync(blobStore: BlobStore, dataUrl: string): string {
+export function externalizeImageDataUrlSync(
+	blobStore: BlobStore,
+	dataUrl: string,
+	options?: { mirror?: boolean },
+): string {
 	if (isBlobRef(dataUrl)) return dataUrl;
-	return blobStore.putSync(Buffer.from(dataUrl, "utf8")).ref;
+	const data = Buffer.from(dataUrl, "utf8");
+	const { hash, ref } = blobStore.putSync(data);
+	if (options?.mirror) blobStore.mirror(hash, data, dataUrl.slice("data:".length, dataUrl.indexOf(";")));
+	return ref;
 }
 
 /**
  * Externalize an image's base64 data to the blob store, returning a blob reference.
  * If the data is already a blob reference, returns it unchanged.
+ * With `mirror`, the blob also goes to the store's tier (see {@link BlobStore.mirror}).
  */
-export function externalizeImageDataSync(blobStore: BlobStore, base64Data: string, mimeType?: string): string {
+export function externalizeImageDataSync(
+	blobStore: BlobStore,
+	base64Data: string,
+	mimeType?: string,
+	options?: { mirror?: boolean },
+): string {
 	if (isBlobRef(base64Data)) return base64Data;
-	return blobStore.putSync(Buffer.from(base64Data, "base64"), {
+	const data = Buffer.from(base64Data, "base64");
+	const { hash, ref } = blobStore.putSync(data, {
 		extension: blobExtensionForImageMimeType(mimeType) ?? blobExtensionForAudioMimeType(mimeType),
-	}).ref;
+	});
+	if (options?.mirror) blobStore.mirror(hash, data, mimeType);
+	return ref;
 }
 
 /**
@@ -461,7 +580,6 @@ export function resolveImageDataUrlSync(blobStore: BlobStore, data: string): str
 /**
  * Resolve a blob reference back to base64 data.
  * If the data is not a blob reference, returns it unchanged.
- * If the blob is missing, logs a warning and returns a placeholder.
  */
 export async function resolveImageData(blobStore: BlobStore, data: string): Promise<string> {
 	const hash = parseBlobRef(data);
@@ -470,7 +588,7 @@ export async function resolveImageData(blobStore: BlobStore, data: string): Prom
 	const buffer = await blobStore.get(hash);
 	if (!buffer) {
 		logger.warn("Blob not found for image reference", { hash });
-		return data; // Return the ref as-is; downstream will see invalid base64 but won't crash
+		return data;
 	}
 	return buffer.toString("base64");
 }

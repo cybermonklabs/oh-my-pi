@@ -4,9 +4,12 @@ import {
 	createOAuthProvenance,
 	refreshReasonFor,
 	resolveAfterRotation,
+	resolvedApiKeyBearer,
 } from "@oh-my-pi/pi-ai/auth-retry";
 import type { AuthApiKeyOptions, AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { Api, Model } from "@oh-my-pi/pi-ai/types";
+import type { ModelRegistry } from "./model-registry";
 
 /** Model slice accepted by the model-form `resolver(model, sessionId)` overload. */
 export type ApiKeyResolverModel = Pick<Model<Api>, "provider" | "baseUrl" | "id">;
@@ -18,6 +21,27 @@ export interface ApiKeyResolverOptions {
 	baseUrl?: string;
 	/** Provider model id forwarded to model-scoped usage ranking/backoff. */
 	modelId?: string;
+}
+
+/**
+ * A provider's `!command` apiKey produced no key: it failed, timed out or printed nothing. Transient, so the turn's
+ * retry asks again; the message carries what is left of the command's failure backoff as the standard
+ * `retry-after-ms` hint, so each retry runs the command. It never holds the command, which can carry credentials.
+ */
+export class ApiKeyCommandError extends Error {
+	constructor(provider: string, retryAfterMs: number | undefined) {
+		const hint = retryAfterMs ? ` retry-after-ms=${retryAfterMs}` : "";
+		super(`The apiKey command for provider ${provider} produced no key${hint}`);
+		this.name = "ApiKeyCommandError";
+		AIError.attach(this, AIError.create(AIError.Flag.Transient));
+	}
+}
+
+const API_KEY_COMMAND_FAILURE_PATTERN = /\bThe apiKey command for provider \S+ produced no key\b/;
+
+/** Whether a turn's error text is an {@link ApiKeyCommandError}, which turn recovery retries on its own cap. */
+export function isApiKeyCommandFailureMessage(errorMessage: string | undefined): boolean {
+	return errorMessage !== undefined && API_KEY_COMMAND_FAILURE_PATTERN.test(errorMessage);
 }
 
 /**
@@ -99,5 +123,29 @@ export function createApiKeyResolver(
 			rejectedAccessToken,
 			serviceTier,
 		});
+	};
+}
+
+/**
+ * `registry.resolver` for an agent turn's requests: an initial resolve that finds no key because the provider's
+ * `!command` apiKey produced none throws {@link ApiKeyCommandError}, which the turn's retry waits out. Requests
+ * outside a turn have no such retry and keep the plain resolver, where the missing key fails them at once.
+ */
+export function createTurnApiKeyResolver(
+	registry: Pick<ModelRegistry, "resolver" | "retriesFailedCommandKey" | "commandKeyRetryAfterMs">,
+	model: ApiKeyResolverModel,
+	sessionId?: string,
+): ApiKeyResolver {
+	const resolve = registry.resolver(model, sessionId);
+	return async ctx => {
+		const resolved = await resolve(ctx);
+		if (
+			ctx.error !== undefined ||
+			resolvedApiKeyBearer(resolved) !== undefined ||
+			!registry.retriesFailedCommandKey(model.provider)
+		) {
+			return resolved;
+		}
+		throw new ApiKeyCommandError(model.provider, await registry.commandKeyRetryAfterMs(model.provider));
 	};
 }

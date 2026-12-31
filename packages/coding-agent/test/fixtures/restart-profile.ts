@@ -1,8 +1,10 @@
 import { vi } from "bun:test";
+import * as nativeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import { getActiveProfile, setProfile } from "@oh-my-pi/pi-utils";
+import * as natives from "@oh-my-pi/pi-natives";
+import { getActiveProfile, postmortem, setProfile } from "@oh-my-pi/pi-utils";
 import { extractProfileFlags } from "../../src/cli/profile-bootstrap";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
@@ -11,8 +13,65 @@ import { AuthStorage } from "../../src/session/auth-storage";
 import { AgentSession } from "../../src/session/agent-session";
 import { SessionManager } from "../../src/session/session-manager";
 import * as workerClient from "../../src/subprocess/worker-client";
+import type { RpcLink } from "../../src/thread/rpc";
+import { setSubagentWorkerPoolForTests, SubagentWorkerPool } from "../../src/thread/subagent-worker";
 import { initTheme } from "../../src/ui/theme/service";
 import { createModeTerminal, transcriptText } from "../helpers/mode-terminal";
+import type { ReportMainApi, ReportWorkerApi } from "../thread/subagent-worker-retirement.test";
+
+async function witnessRetirementAtRestart(): Promise<void> {
+	const pool = new SubagentWorkerPool({
+		maxWorkers: () => 1,
+		hostsOnMain: false,
+		worker: { services: [], entry: new URL("../thread/subagent-worker-retirement-fixture.ts", import.meta.url) },
+	});
+	setSubagentWorkerPoolForTests(pool);
+	const { worker } = pool.place();
+	if (!worker) throw new Error("Expected the pool to place the run on a worker");
+	await worker.ready;
+	const link = worker.link as RpcLink<ReportMainApi, ReportWorkerApi>;
+	const events: string[] = [];
+	const reports: string[] = [];
+	link.onNotify("report", text => {
+		reports.push(text);
+		events.push("report received");
+	});
+	let nativePostReturned = false;
+	let reportsWhenPosted: number | undefined;
+	let exitHookRan = false;
+	postmortem.register(
+		"restart-exit-only-pool",
+		() => {
+			exitHookRan = true;
+			return pool.dispose();
+		},
+		{ exitOnly: true },
+	);
+	const cleanup = postmortem.cleanup;
+	vi.spyOn(postmortem, "cleanup").mockImplementation(async () => {
+		await cleanup();
+		const gate = new Int32Array(new SharedArrayBuffer(4));
+		await link.call("run", gate.buffer, true);
+		// Keep main in the reply continuation until the worker has posted the report.
+		if (Atomics.load(gate, 0) === 0) Atomics.wait(gate, 0, 0, 2_000);
+		nativePostReturned = Atomics.load(gate, 0) === 1;
+		reportsWhenPosted = reports.length;
+		events.push("cleanup posted report");
+	});
+	const drainStdout = postmortem.drainStdout;
+	vi.spyOn(postmortem, "drainStdout").mockImplementation(async () => {
+		await drainStdout();
+		events.push("stdout drained");
+	});
+	vi.spyOn(natives, "execReplace").mockImplementation(() => {
+		events.push("exec");
+		nativeFs.writeSync(
+			1,
+			`${JSON.stringify({ events, reports, nativePostReturned, reportsWhenPosted, exitHookRan })}\n`,
+		);
+		process.reallyExit(0);
+	});
+}
 
 if (process.argv[2] === "receive") {
 	const extracted = extractProfileFlags(process.argv.slice(3));
@@ -64,6 +123,7 @@ if (process.argv[2] === "receive") {
 		process.chdir(worktree);
 		await fs.rmdir(worktree);
 	}
+	if (process.argv[2] === "retire") await witnessRetirementAtRestart();
 	await mode.restart();
 	if (removeCwd) {
 		process.chdir(cwd);

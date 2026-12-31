@@ -1,0 +1,2910 @@
+// Bun Snapshot v1, https://bun.sh/docs/test/snapshots
+
+exports[`per-turn-prune / claude-opus-5-5 1`] = `
+{
+  "requests": [
+    {
+      "messages": [
+        "user",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "Read the same file twice in this run.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+        ],
+      },
+      "systemBlocks": 2,
+      "tools": [
+        "read",
+        "bash",
+        "goal",
+      ],
+    },
+    {
+      "messages": [
+        "user",
+        "assistant",
+        "user",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "text": "Read the same file twice in this run.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "id": "toolu_1",
+                "input": {
+                  "i": "Read the fixture",
+                  "path": "note.txt",
+                },
+                "name": "read",
+                "type": "tool_use",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "content": [
+                  {
+                    "text": "sha256:f7161fc11d6ae6c1 (207 chars)",
+                    "type": "text",
+                  },
+                ],
+                "is_error": false,
+                "tool_use_id": "toolu_1",
+                "type": "tool_result",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+        ],
+      },
+      "systemBlocks": 2,
+      "tools": [
+        "read",
+        "bash",
+        "goal",
+      ],
+    },
+    {
+      "messages": [
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+        "user",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "text": "Read the same file twice in this run.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "id": "toolu_1",
+                "input": {
+                  "i": "Read the fixture",
+                  "path": "note.txt",
+                },
+                "name": "read",
+                "type": "tool_use",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "content": [
+                  {
+                    "text": "sha256:f7161fc11d6ae6c1 (207 chars)",
+                    "type": "text",
+                  },
+                ],
+                "is_error": false,
+                "tool_use_id": "toolu_1",
+                "type": "tool_result",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "id": "toolu_2",
+                "input": {
+                  "i": "Read the fixture",
+                  "path": "note.txt",
+                },
+                "name": "read",
+                "type": "tool_use",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "content": [
+                  {
+                    "text": "sha256:f7161fc11d6ae6c1 (207 chars)",
+                    "type": "text",
+                  },
+                ],
+                "is_error": false,
+                "tool_use_id": "toolu_2",
+                "type": "tool_result",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+        ],
+      },
+      "systemBlocks": 2,
+      "tools": [
+        "read",
+        "bash",
+        "goal",
+      ],
+    },
+    {
+      "messages": [
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+        "user",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "text": "Read the same file twice in this run.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "id": "toolu_1",
+                "input": {
+                  "i": "Read the fixture",
+                  "path": "note.txt",
+                },
+                "name": "read",
+                "type": "tool_use",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "content": [
+                  {
+                    "text": "sha256:f7161fc11d6ae6c1 (207 chars)",
+                    "type": "text",
+                  },
+                ],
+                "is_error": false,
+                "tool_use_id": "toolu_1",
+                "type": "tool_result",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "id": "toolu_2",
+                "input": {
+                  "i": "Read the fixture",
+                  "path": "note.txt",
+                },
+                "name": "read",
+                "type": "tool_use",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "content": [
+                  {
+                    "text": "sha256:f7161fc11d6ae6c1 (207 chars)",
+                    "type": "text",
+                  },
+                ],
+                "is_error": false,
+                "tool_use_id": "toolu_2",
+                "type": "tool_result",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "seen 3",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "Continue using both read results.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+        ],
+      },
+      "systemBlocks": 2,
+      "tools": [
+        "read",
+        "bash",
+        "goal",
+      ],
+    },
+  ],
+  "toolDefinitions": {
+    "bash": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "async": {
+            "type": "boolean",
+          },
+          "command": {
+            "type": "string",
+          },
+          "cwd": {
+            "type": "string",
+          },
+          "name": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+          "notify": {
+            "type": "string",
+          },
+          "pty": {
+            "type": "boolean",
+          },
+          "ready": {
+            "additionalProperties": false,
+            "properties": {
+              "host": {
+                "description": "<authored prose 1>",
+                "type": "string",
+              },
+              "log": {
+                "type": "string",
+              },
+              "port": {
+                "type": "number",
+              },
+              "timeout": {
+                "type": "number",
+              },
+            },
+            "type": "object",
+          },
+          "timeout": {
+            "description": "<authored prose 1>",
+            "type": "number",
+          },
+        },
+        "required": [
+          "command",
+        ],
+        "type": "object",
+      },
+    },
+    "goal": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "objective": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+          "op": {
+            "description": "<authored prose 1>",
+            "enum": [
+              "create",
+              "get",
+              "complete",
+              "pause",
+              "resume",
+              "drop",
+            ],
+            "type": "string",
+          },
+          "token_budget": {
+            "description": "<authored prose 1>",
+            "type": "integer",
+          },
+        },
+        "required": [
+          "op",
+        ],
+        "type": "object",
+      },
+    },
+    "read": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+        },
+        "required": [
+          "path",
+        ],
+        "type": "object",
+      },
+    },
+  },
+}
+`;
+
+exports[`per-turn-prune / gpt-6.1-sol 1`] = `
+{
+  "requests": [
+    {
+      "input": [
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "Read the same file twice in this run.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+      ],
+    },
+    {
+      "input": [
+        "user",
+        "function_call",
+        "function_call_output",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "Read the same file twice in this run.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "arguments": "{"i":"Read the fixture","path":"note.txt"}",
+            "call_id": "call_1",
+            "name": "read",
+            "type": "function_call",
+          },
+          {
+            "call_id": "call_1",
+            "output": "sha256:f7161fc11d6ae6c1 (207 chars)",
+            "type": "function_call_output",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+      ],
+    },
+    {
+      "input": [
+        "user",
+        "function_call",
+        "function_call_output",
+        "function_call",
+        "function_call_output",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "Read the same file twice in this run.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "arguments": "{"i":"Read the fixture","path":"note.txt"}",
+            "call_id": "call_1",
+            "name": "read",
+            "type": "function_call",
+          },
+          {
+            "call_id": "call_1",
+            "output": "sha256:f7161fc11d6ae6c1 (207 chars)",
+            "type": "function_call_output",
+          },
+          {
+            "arguments": "{"i":"Read the fixture","path":"note.txt"}",
+            "call_id": "call_2",
+            "name": "read",
+            "type": "function_call",
+          },
+          {
+            "call_id": "call_2",
+            "output": "sha256:f7161fc11d6ae6c1 (207 chars)",
+            "type": "function_call_output",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+      ],
+    },
+    {
+      "input": [
+        "user",
+        "function_call",
+        "function_call_output",
+        "function_call",
+        "function_call_output",
+        "message/assistant",
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "Read the same file twice in this run.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "arguments": "{"i":"Read the fixture","path":"note.txt"}",
+            "call_id": "call_1",
+            "name": "read",
+            "type": "function_call",
+          },
+          {
+            "call_id": "call_1",
+            "output": "[Superseded by a newer read of this file]",
+            "type": "function_call_output",
+          },
+          {
+            "arguments": "{"i":"Read the fixture","path":"note.txt"}",
+            "call_id": "call_2",
+            "name": "read",
+            "type": "function_call",
+          },
+          {
+            "call_id": "call_2",
+            "output": "sha256:f7161fc11d6ae6c1 (207 chars)",
+            "type": "function_call_output",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 3",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "Continue using both read results.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+      ],
+    },
+  ],
+  "toolDefinitions": {
+    "bash": {
+      "description": "<authored prose 1>",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "async": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "command": {
+            "type": "string",
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
+            "description": "<authored prose 1>",
+          },
+          "notify": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "pty": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "ready": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "host": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                    "description": "<authored prose 1>",
+                  },
+                  "log": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                  },
+                  "port": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                  },
+                  "timeout": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                  },
+                },
+                "required": [
+                  "log",
+                  "port",
+                  "host",
+                  "timeout",
+                ],
+                "type": "object",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "timeout": {
+            "anyOf": [
+              {
+                "type": "number",
+              },
+              {
+                "type": "null",
+              },
+            ],
+            "description": "<authored prose 1>",
+          },
+        },
+        "required": [
+          "command",
+          "timeout",
+          "cwd",
+          "pty",
+          "async",
+          "notify",
+          "name",
+          "ready",
+        ],
+        "type": "object",
+      },
+      "strict": true,
+    },
+    "read": {
+      "description": "<authored prose 1>",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+        },
+        "required": [
+          "path",
+        ],
+        "type": "object",
+      },
+      "strict": true,
+    },
+  },
+}
+`;
+
+exports[`idle-flush / claude-opus-5-5 1`] = `
+{
+  "requests": [
+    {
+      "messages": [
+        "user",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "Read the fixture.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+        ],
+      },
+      "systemBlocks": 2,
+      "tools": [
+        "read",
+        "bash",
+        "goal",
+      ],
+    },
+    {
+      "messages": [
+        "user",
+        "assistant",
+        "user",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "text": "Read the fixture.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "id": "toolu_1",
+                "input": {
+                  "i": "Read the fixture",
+                  "path": "note.txt",
+                },
+                "name": "read",
+                "type": "tool_use",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "content": [
+                  {
+                    "text": "sha256:f7161fc11d6ae6c1 (207 chars)",
+                    "type": "text",
+                  },
+                ],
+                "is_error": false,
+                "tool_use_id": "toolu_1",
+                "type": "tool_result",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+        ],
+      },
+      "systemBlocks": 2,
+      "tools": [
+        "read",
+        "bash",
+        "goal",
+      ],
+    },
+    {
+      "messages": [
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+        "user",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "text": "Read the fixture.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "id": "toolu_1",
+                "input": {
+                  "i": "Read the fixture",
+                  "path": "note.txt",
+                },
+                "name": "read",
+                "type": "tool_use",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "content": [
+                  {
+                    "text": "sha256:f7161fc11d6ae6c1 (207 chars)",
+                    "type": "text",
+                  },
+                ],
+                "is_error": false,
+                "tool_use_id": "toolu_1",
+                "type": "tool_result",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "seen 2",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "sha256:68aa9189801fe222 (56124 chars)",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+        ],
+      },
+      "systemBlocks": 2,
+      "tools": [
+        "read",
+        "bash",
+        "goal",
+      ],
+    },
+    {
+      "messages": [
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+        "user",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "text": "Read the fixture.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "id": "toolu_1",
+                "input": {
+                  "i": "Read the fixture",
+                  "path": "note.txt",
+                },
+                "name": "read",
+                "type": "tool_use",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "content": [
+                  {
+                    "text": "sha256:f7161fc11d6ae6c1 (207 chars)",
+                    "type": "text",
+                  },
+                ],
+                "is_error": false,
+                "tool_use_id": "toolu_1",
+                "type": "tool_result",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 2",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:68aa9189801fe222 (56124 chars)",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "id": "toolu_3",
+                "input": {
+                  "i": "Read the fixture",
+                  "path": "note.txt",
+                },
+                "name": "read",
+                "type": "tool_use",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "content": [
+                  {
+                    "text": "sha256:f7161fc11d6ae6c1 (207 chars)",
+                    "type": "text",
+                  },
+                ],
+                "is_error": false,
+                "tool_use_id": "toolu_3",
+                "type": "tool_result",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+        ],
+      },
+      "systemBlocks": 2,
+      "tools": [
+        "read",
+        "bash",
+        "goal",
+      ],
+    },
+    {
+      "messages": [
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+        "user",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "text": "Read the fixture.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "id": "toolu_1",
+                "input": {
+                  "i": "Read the fixture",
+                  "path": "note.txt",
+                },
+                "name": "read",
+                "type": "tool_use",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "content": [
+                  {
+                    "text": "sha256:f7161fc11d6ae6c1 (207 chars)",
+                    "type": "text",
+                  },
+                ],
+                "is_error": false,
+                "tool_use_id": "toolu_1",
+                "type": "tool_result",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 2",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:68aa9189801fe222 (56124 chars)",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "id": "toolu_3",
+                "input": {
+                  "i": "Read the fixture",
+                  "path": "note.txt",
+                },
+                "name": "read",
+                "type": "tool_use",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "content": [
+                  {
+                    "text": "sha256:f7161fc11d6ae6c1 (207 chars)",
+                    "type": "text",
+                  },
+                ],
+                "is_error": false,
+                "tool_use_id": "toolu_3",
+                "type": "tool_result",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "seen 4",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "Check the retained results before maintenance.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+        ],
+      },
+      "systemBlocks": 2,
+      "tools": [
+        "read",
+        "bash",
+        "goal",
+      ],
+    },
+    {
+      "messages": [
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+        "user",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "text": "Read the fixture.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "id": "toolu_1",
+                "input": {
+                  "i": "Read the fixture",
+                  "path": "note.txt",
+                },
+                "name": "read",
+                "type": "tool_use",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "content": [
+                  {
+                    "text": "[Superseded by a newer read of this file]",
+                    "type": "text",
+                  },
+                ],
+                "is_error": false,
+                "tool_use_id": "toolu_1",
+                "type": "tool_result",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 2",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:68aa9189801fe222 (56124 chars)",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "id": "toolu_3",
+                "input": {
+                  "i": "Read the fixture",
+                  "path": "note.txt",
+                },
+                "name": "read",
+                "type": "tool_use",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "content": [
+                  {
+                    "text": "sha256:f7161fc11d6ae6c1 (207 chars)",
+                    "type": "text",
+                  },
+                ],
+                "is_error": false,
+                "tool_use_id": "toolu_3",
+                "type": "tool_result",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 4",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "text": "Check the retained results before maintenance.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "seen 5",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "Resume after the idle flush interval.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+        ],
+      },
+      "systemBlocks": 2,
+      "tools": [
+        "read",
+        "bash",
+        "goal",
+      ],
+    },
+  ],
+  "toolDefinitions": {
+    "bash": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "async": {
+            "type": "boolean",
+          },
+          "command": {
+            "type": "string",
+          },
+          "cwd": {
+            "type": "string",
+          },
+          "name": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+          "notify": {
+            "type": "string",
+          },
+          "pty": {
+            "type": "boolean",
+          },
+          "ready": {
+            "additionalProperties": false,
+            "properties": {
+              "host": {
+                "description": "<authored prose 1>",
+                "type": "string",
+              },
+              "log": {
+                "type": "string",
+              },
+              "port": {
+                "type": "number",
+              },
+              "timeout": {
+                "type": "number",
+              },
+            },
+            "type": "object",
+          },
+          "timeout": {
+            "description": "<authored prose 1>",
+            "type": "number",
+          },
+        },
+        "required": [
+          "command",
+        ],
+        "type": "object",
+      },
+    },
+    "goal": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "objective": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+          "op": {
+            "description": "<authored prose 1>",
+            "enum": [
+              "create",
+              "get",
+              "complete",
+              "pause",
+              "resume",
+              "drop",
+            ],
+            "type": "string",
+          },
+          "token_budget": {
+            "description": "<authored prose 1>",
+            "type": "integer",
+          },
+        },
+        "required": [
+          "op",
+        ],
+        "type": "object",
+      },
+    },
+    "read": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+        },
+        "required": [
+          "path",
+        ],
+        "type": "object",
+      },
+    },
+  },
+}
+`;
+
+exports[`idle-flush / gpt-6.1-sol 1`] = `
+{
+  "requests": [
+    {
+      "input": [
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "Read the fixture.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+      ],
+    },
+    {
+      "input": [
+        "user",
+        "function_call",
+        "function_call_output",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "Read the fixture.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "arguments": "{"i":"Read the fixture","path":"note.txt"}",
+            "call_id": "call_1",
+            "name": "read",
+            "type": "function_call",
+          },
+          {
+            "call_id": "call_1",
+            "output": "sha256:f7161fc11d6ae6c1 (207 chars)",
+            "type": "function_call_output",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+      ],
+    },
+    {
+      "input": [
+        "user",
+        "function_call",
+        "function_call_output",
+        "message/assistant",
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "Read the fixture.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "arguments": "{"i":"Read the fixture","path":"note.txt"}",
+            "call_id": "call_1",
+            "name": "read",
+            "type": "function_call",
+          },
+          {
+            "call_id": "call_1",
+            "output": "sha256:f7161fc11d6ae6c1 (207 chars)",
+            "type": "function_call_output",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 2",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:68aa9189801fe222 (56124 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+      ],
+    },
+    {
+      "input": [
+        "user",
+        "function_call",
+        "function_call_output",
+        "message/assistant",
+        "user",
+        "function_call",
+        "function_call_output",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "Read the fixture.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "arguments": "{"i":"Read the fixture","path":"note.txt"}",
+            "call_id": "call_1",
+            "name": "read",
+            "type": "function_call",
+          },
+          {
+            "call_id": "call_1",
+            "output": "sha256:f7161fc11d6ae6c1 (207 chars)",
+            "type": "function_call_output",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 2",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:68aa9189801fe222 (56124 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "arguments": "{"i":"Read the fixture","path":"note.txt"}",
+            "call_id": "call_3",
+            "name": "read",
+            "type": "function_call",
+          },
+          {
+            "call_id": "call_3",
+            "output": "sha256:f7161fc11d6ae6c1 (207 chars)",
+            "type": "function_call_output",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+      ],
+    },
+    {
+      "input": [
+        "user",
+        "function_call",
+        "function_call_output",
+        "message/assistant",
+        "user",
+        "function_call",
+        "function_call_output",
+        "message/assistant",
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "Read the fixture.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "arguments": "{"i":"Read the fixture","path":"note.txt"}",
+            "call_id": "call_1",
+            "name": "read",
+            "type": "function_call",
+          },
+          {
+            "call_id": "call_1",
+            "output": "sha256:f7161fc11d6ae6c1 (207 chars)",
+            "type": "function_call_output",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 2",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:68aa9189801fe222 (56124 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "arguments": "{"i":"Read the fixture","path":"note.txt"}",
+            "call_id": "call_3",
+            "name": "read",
+            "type": "function_call",
+          },
+          {
+            "call_id": "call_3",
+            "output": "sha256:f7161fc11d6ae6c1 (207 chars)",
+            "type": "function_call_output",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 4",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "Check the retained results before maintenance.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+      ],
+    },
+    {
+      "input": [
+        "user",
+        "function_call",
+        "function_call_output",
+        "message/assistant",
+        "user",
+        "function_call",
+        "function_call_output",
+        "message/assistant",
+        "user",
+        "message/assistant",
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "Read the fixture.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "arguments": "{"i":"Read the fixture","path":"note.txt"}",
+            "call_id": "call_1",
+            "name": "read",
+            "type": "function_call",
+          },
+          {
+            "call_id": "call_1",
+            "output": "[Superseded by a newer read of this file]",
+            "type": "function_call_output",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 2",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "sha256:68aa9189801fe222 (56124 chars)",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "arguments": "{"i":"Read the fixture","path":"note.txt"}",
+            "call_id": "call_3",
+            "name": "read",
+            "type": "function_call",
+          },
+          {
+            "call_id": "call_3",
+            "output": "sha256:f7161fc11d6ae6c1 (207 chars)",
+            "type": "function_call_output",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 4",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "Check the retained results before maintenance.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 5",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "Resume after the idle flush interval.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+      ],
+    },
+  ],
+  "toolDefinitions": {
+    "bash": {
+      "description": "<authored prose 1>",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "async": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "command": {
+            "type": "string",
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
+            "description": "<authored prose 1>",
+          },
+          "notify": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "pty": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "ready": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "host": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                    "description": "<authored prose 1>",
+                  },
+                  "log": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                  },
+                  "port": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                  },
+                  "timeout": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                  },
+                },
+                "required": [
+                  "log",
+                  "port",
+                  "host",
+                  "timeout",
+                ],
+                "type": "object",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "timeout": {
+            "anyOf": [
+              {
+                "type": "number",
+              },
+              {
+                "type": "null",
+              },
+            ],
+            "description": "<authored prose 1>",
+          },
+        },
+        "required": [
+          "command",
+          "timeout",
+          "cwd",
+          "pty",
+          "async",
+          "notify",
+          "name",
+          "ready",
+        ],
+        "type": "object",
+      },
+      "strict": true,
+    },
+    "read": {
+      "description": "<authored prose 1>",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+        },
+        "required": [
+          "path",
+        ],
+        "type": "object",
+      },
+      "strict": true,
+    },
+  },
+}
+`;

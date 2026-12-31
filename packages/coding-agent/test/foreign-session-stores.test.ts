@@ -8,14 +8,17 @@ import { collapseVariantId } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
 import { AgySessionStore, defaultAgyAppDataDir } from "../src/session/agy-session-store";
+import { resetSettingsForTest, Settings } from "../src/config/settings";
 import { ClaudeSessionStore } from "../src/session/claude-session-store";
 import { CodexSessionStore } from "../src/session/codex-session-store";
 import { foreignSessionListings, persistForeignSession } from "../src/session/foreign-session-import";
 import type { ForeignSessionInfo } from "../src/session/foreign-session-store";
 import { buildSessionContext } from "../src/session/session-context";
 import { SessionManager } from "../src/session/session-manager";
-import { FileSessionStorage } from "../src/session/session-storage";
+import { FileSessionStorage, setDefaultSessionStorage } from "../src/session/session-storage";
 import { getLatestTodoPhasesFromEntries } from "../src/tools/todo";
+import { useAgentDir } from "./helpers/settings-test-state";
+import { LEASE_BACKENDS, openLeaseDb } from "./session/sql-session-lease-fixture";
 
 let tempRoot: string;
 let claudeRoot: string;
@@ -1133,6 +1136,47 @@ it("imports an exact Claude file into the requested worktree even when the origi
 		"No conversation messages",
 	);
 });
+
+for (const { adapter, url } of [{ adapter: "files" as const, url: "files" }, ...LEASE_BACKENDS]) {
+	// If this regresses, an import stores a secret the agent holds as the other tool recorded it. The command runs
+	// without process settings; the picker (`--from-claude`, `--from-codex`, `--from-agy`) runs with them.
+	it.skipIf(!url).each(["import-claude", "the picker"])(
+		`masks a held secret that %s stores (${adapter})`,
+		async way => {
+			const value = "made-up-import-value-5f21";
+			await using cleanup = new AsyncDisposableStack();
+			const agentDir = path.join(tempRoot, "agent");
+			useAgentDir(cleanup, agentDir);
+			await Bun.write(path.join(agentDir, "config.yml"), "secrets:\n  maskSessionStore: true\n");
+			await Bun.write(path.join(agentDir, "secrets.yml"), `- type: plain\n  content: ${value}\n`);
+			const db = adapter === "files" ? undefined : cleanup.use(await openLeaseDb(adapter, url ?? ""));
+			if (db) {
+				setDefaultSessionStorage(await db.open());
+				cleanup.defer(() => setDefaultSessionStorage(new FileSessionStorage()));
+			}
+			const cwd = path.join(tempRoot, "project");
+			await fs.mkdir(cwd);
+			const file = await writeJsonl(claudeSessionPath(cwd, "held"), [claudeUser(`Deploy with ${value}`, { cwd })]);
+			const store = new ClaudeSessionStore(claudeRoot);
+			const options = { sessionDir: path.join(tempRoot, "omp-sessions"), suppressBreadcrumb: true };
+			let imported: SessionManager;
+			if (way === "import-claude") imported = await store.importTranscript(file, cwd, options);
+			else {
+				cleanup.defer(() => resetSettingsForTest());
+				await Settings.init({ cwd, agentDir });
+				imported = await persistForeignSession(store, (await store.list())[0]!, options);
+			}
+			const sessionFile = imported.getSessionFile()!;
+			await imported.close();
+			const stored = db ? (await db.row(sessionFile))!.content : await Bun.file(sessionFile).text();
+
+			expect({
+				value: stored.includes(value),
+				marker: stored.includes("Deploy with [REDACTED:secrets.yml:global#1]"),
+			}).toEqual({ value: false, marker: true });
+		},
+	);
+}
 
 it("rejects a directory named like a Claude transcript", async () => {
 	const directory = path.join(tempRoot, "directory.jsonl");

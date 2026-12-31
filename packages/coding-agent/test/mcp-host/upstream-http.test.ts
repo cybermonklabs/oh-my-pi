@@ -484,7 +484,7 @@ describe("x-mcp-header on Streamable HTTP", () => {
 			expect(server.seen[1].headers.get("Mcp-Param-Region")).toBe("eu-west-1");
 		});
 
-		it("gives up after the spec's bound when the server never answers the list", async () => {
+		it("gives up after the spec's bound when the server never answers the list, and never sends the call", async () => {
 			const server = serveSlowList();
 			const peer = await mcpUpstreams.start({ ...httpSpec(server.url), timeoutMs: 150 }, "modern", realDeps());
 			peers.push(peer);
@@ -495,7 +495,7 @@ describe("x-mcp-header on Streamable HTTP", () => {
 				"the fetch was not bounded",
 			);
 
-			expect(failure).toMatchObject({ failure: "timeout" });
+			expect(failure).toMatchObject({ failure: "timeout", requestSent: false });
 			expect(server.seen.map(entry => entry.body.method)).toEqual(["tools/list"]);
 			server.answer();
 		});
@@ -1366,6 +1366,86 @@ describe("handshake-era Streamable HTTP GET listener", () => {
 
 		await withTimeout(sixth.promise, SETTLE_MS, "the listener stopped polling a live server");
 		await upstream.close();
+	});
+
+	it("keeps asking an unreachable server for the listener, at growing pauses", async () => {
+		const pauses: number[] = [];
+		vi.spyOn(piUtils, "sleepLong").mockImplementation(async delayMs => void pauses.push(delayMs));
+		const back = Promise.withResolvers<void>();
+		const { url, seen } = serve(() => {
+			if (seen.length === 1) return new Response("retry: 10000\n\n", SSE);
+			if (seen.length <= 8) return new Response("restarting", { status: 503 });
+			back.resolve();
+			return stalled(": open\n\n", SSE);
+		});
+		const upstream = await legacyUpstream(url, { timeoutMs: 0 });
+
+		await upstream.startSSEListener();
+		await withTimeout(back.promise, SETTLE_MS, "the listener gave up on the server");
+
+		expect(pauses).toEqual([10_000, 20_000, 40_000, 80_000, 160_000, 300_000, 300_000, 300_000]);
+	});
+
+	it("keeps reopening a listener whose silent streams each last long before they end", async () => {
+		vi.spyOn(piUtils, "sleepLong").mockResolvedValue();
+		let now = 0;
+		vi.spyOn(Date, "now").mockImplementation(() => (now += 60_000));
+		const sixth = Promise.withResolvers<void>();
+		const { url, seen } = serve(() => {
+			if (seen.length === 6) sixth.resolve();
+			return seen.length < 6 ? new Response(": open\n\n", SSE) : stalled(": open\n\n", SSE);
+		});
+		const upstream = await legacyUpstream(url, { timeoutMs: 0 });
+
+		await upstream.startSSEListener();
+
+		await withTimeout(sixth.promise, SETTLE_MS, "the listener gave up on a server behind an idle timeout");
+	});
+
+	it("retires a session the server no longer knows when the listener is reopened", async () => {
+		const { url, seen } = serveLegacy(() => json(1, {}), {
+			listener: () =>
+				seen.filter(entry => entry.method === "GET").length === 1
+					? new Response("retry: 10\n\n", SSE)
+					: new Response("Session not found", { status: 404 }),
+		});
+		const peer = await legacyPeer(url);
+
+		expect(await withTimeout(peer.closed, SETTLE_MS, "the peer outlived its session")).toEqual({ stderr: "" });
+		expect(seen.some(entry => entry.method === "DELETE")).toBe(false);
+	});
+
+	it("lets a running call finish when the reopened listener does not know the session", async () => {
+		const answer = Promise.withResolvers<void>();
+		let listener: ReadableStreamDefaultController<Uint8Array> | undefined;
+		const { url } = serveLegacy(
+			async entry => {
+				listener?.close();
+				await answer.promise;
+				return json(entry.body.id, { content: [] });
+			},
+			{
+				listener: () => {
+					if (listener) return new Response("Session not found", { status: 404 });
+					const body = new ReadableStream<Uint8Array>({
+						start(controller) {
+							listener = controller;
+							controller.enqueue(encoder.encode("retry: 10\n\n"));
+						},
+					});
+					return new Response(body, SSE);
+				},
+			},
+		);
+		const peer = await legacyPeer(url);
+		// The call's own response is held, so the next one is the refused listener's.
+		const refused = responseHead();
+
+		const call = peer.request("tools/call", { name: "slow", _meta: requestMeta() });
+		await refused;
+		answer.resolve();
+
+		expect(await call).toMatchObject({ content: [] });
 	});
 
 	it.each<[string, () => Response]>([

@@ -68,7 +68,7 @@ describe("default live route", () => {
 });
 
 describe("live voice model picker", () => {
-	const offered = (route: LiveRoute, accounts: { codex: boolean; stencil: boolean }) =>
+	const offered = (route: LiveRoute, accounts: { codex: boolean; stencil: boolean; openai?: boolean }) =>
 		liveModelPickerItems(route, accounts).map(item => [item.id, item.disabled === undefined]);
 
 	test("offers what the accounts and the route allow", () => {
@@ -85,6 +85,13 @@ describe("live voice model picker", () => {
 		expect(offered(onLaptop, { codex: false, stencil: true })).toEqual([
 			["openai/gpt-live-1.1", true],
 			["xai/grok-voice-3.0", false],
+		]);
+	});
+
+	test("lists OpenAI's API in a call on it", () => {
+		expect(offered({ kind: "host" }, { codex: true, stencil: true, openai: true })).toContainEqual([
+			"gpt-live-1.1",
+			true,
 		]);
 	});
 });

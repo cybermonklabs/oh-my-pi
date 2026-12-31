@@ -35,6 +35,7 @@ export function toWireEvent(event: AgentSessionEvent): WireSessionEvent {
 			isTerminal: false,
 			yielded: event.yielded,
 			...(event.awaiting ? { awaitingAsyncWork: true } : {}),
+			...(event.stop ? { stop: event.stop } : {}),
 		};
 	}
 	if (event.type === "agent_end") return { ...event, isTerminal: true, yielded: true };
@@ -49,5 +50,12 @@ export function fromWireEvent(event: WireSessionEvent | AgentSessionEvent): Agen
 	if (event.type !== "agent_end" || !("isTerminal" in event)) return event;
 	const { isTerminal, yielded, awaitingAsyncWork, ...end } = event;
 	if (isTerminal !== false) return end;
-	return { type: "agent_pause", messages: end.messages, yielded, awaiting: awaitingAsyncWork === true };
+	const { messages, stop } = end;
+	return {
+		type: "agent_pause",
+		messages,
+		yielded,
+		awaiting: awaitingAsyncWork === true,
+		...(stop ? { stop } : {}),
+	};
 }

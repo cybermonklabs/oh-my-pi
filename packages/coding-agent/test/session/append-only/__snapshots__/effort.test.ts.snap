@@ -1,0 +1,1723 @@
+// Bun Snapshot v1, https://bun.sh/docs/test/snapshots
+
+exports[`effort-change / claude-opus-5-5 1`] = `
+{
+  "requests": [
+    {
+      "messages": [
+        "user",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "First turn at high effort.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+        ],
+      },
+      "systemBlocks": 2,
+      "tools": [
+        "read",
+        "bash",
+        "goal",
+      ],
+    },
+    {
+      "messages": [
+        "user",
+        "assistant",
+        "system",
+        "user",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "text": "First turn at high effort.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "seen 1",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [],
+            "output_config": {
+              "effort": "low",
+            },
+            "role": "system",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "After adjusting effort.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+        ],
+      },
+      "systemBlocks": 2,
+      "tools": [
+        "read",
+        "bash",
+        "goal",
+      ],
+    },
+    {
+      "messages": [
+        "user",
+        "assistant",
+        "system",
+        "user",
+        "assistant",
+        "user",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "text": "First turn at high effort.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 1",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [],
+            "output_config": {
+              "effort": "low",
+            },
+            "role": "system",
+          },
+          {
+            "content": [
+              {
+                "text": "After adjusting effort.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "seen 2",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "One more turn.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+        ],
+      },
+      "systemBlocks": 2,
+      "tools": [
+        "read",
+        "bash",
+        "goal",
+      ],
+    },
+  ],
+  "toolDefinitions": {
+    "bash": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "async": {
+            "type": "boolean",
+          },
+          "command": {
+            "type": "string",
+          },
+          "cwd": {
+            "type": "string",
+          },
+          "name": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+          "notify": {
+            "type": "string",
+          },
+          "pty": {
+            "type": "boolean",
+          },
+          "ready": {
+            "additionalProperties": false,
+            "properties": {
+              "host": {
+                "description": "<authored prose 1>",
+                "type": "string",
+              },
+              "log": {
+                "type": "string",
+              },
+              "port": {
+                "type": "number",
+              },
+              "timeout": {
+                "type": "number",
+              },
+            },
+            "type": "object",
+          },
+          "timeout": {
+            "description": "<authored prose 1>",
+            "type": "number",
+          },
+        },
+        "required": [
+          "command",
+        ],
+        "type": "object",
+      },
+    },
+    "goal": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "objective": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+          "op": {
+            "description": "<authored prose 1>",
+            "enum": [
+              "create",
+              "get",
+              "complete",
+              "pause",
+              "resume",
+              "drop",
+            ],
+            "type": "string",
+          },
+          "token_budget": {
+            "description": "<authored prose 1>",
+            "type": "integer",
+          },
+        },
+        "required": [
+          "op",
+        ],
+        "type": "object",
+      },
+    },
+    "read": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+        },
+        "required": [
+          "path",
+        ],
+        "type": "object",
+      },
+    },
+  },
+}
+`;
+
+exports[`effort-change / gpt-6.1-sol 1`] = `
+{
+  "requests": [
+    {
+      "input": [
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "First turn at high effort.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+      ],
+    },
+    {
+      "input": [
+        "user",
+        "message/assistant",
+        "configuration_update",
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "First turn at high effort.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 1",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "reasoning": {
+              "effort": "low",
+            },
+            "type": "configuration_update",
+          },
+          {
+            "content": [
+              {
+                "text": "After adjusting effort.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+      ],
+    },
+    {
+      "input": [
+        "user",
+        "message/assistant",
+        "configuration_update",
+        "user",
+        "message/assistant",
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "First turn at high effort.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 1",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "reasoning": {
+              "effort": "low",
+            },
+            "type": "configuration_update",
+          },
+          {
+            "content": [
+              {
+                "text": "After adjusting effort.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 2",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "One more turn.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+      ],
+    },
+  ],
+  "toolDefinitions": {
+    "bash": {
+      "description": "<authored prose 1>",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "async": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "command": {
+            "type": "string",
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
+            "description": "<authored prose 1>",
+          },
+          "notify": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "pty": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "ready": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "host": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                    "description": "<authored prose 1>",
+                  },
+                  "log": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                  },
+                  "port": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                  },
+                  "timeout": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                  },
+                },
+                "required": [
+                  "log",
+                  "port",
+                  "host",
+                  "timeout",
+                ],
+                "type": "object",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "timeout": {
+            "anyOf": [
+              {
+                "type": "number",
+              },
+              {
+                "type": "null",
+              },
+            ],
+            "description": "<authored prose 1>",
+          },
+        },
+        "required": [
+          "command",
+          "timeout",
+          "cwd",
+          "pty",
+          "async",
+          "notify",
+          "name",
+          "ready",
+        ],
+        "type": "object",
+      },
+      "strict": true,
+    },
+    "read": {
+      "description": "<authored prose 1>",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+        },
+        "required": [
+          "path",
+        ],
+        "type": "object",
+      },
+      "strict": true,
+    },
+  },
+}
+`;
+
+exports[`thinking-off / claude-opus-5-5 1`] = `
+{
+  "requests": [
+    {
+      "messages": [
+        "user",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "First turn at high effort.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "display": "summarized",
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+        ],
+      },
+      "systemBlocks": 2,
+      "tools": [
+        "read",
+        "bash",
+        "goal",
+      ],
+    },
+    {
+      "messages": [
+        "user",
+        "assistant",
+        "system",
+        "user",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "text": "First turn at high effort.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "seen 1",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [],
+            "output_config": {
+              "effort": "low",
+            },
+            "role": "system",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "After adjusting effort.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+        ],
+      },
+      "systemBlocks": 2,
+      "tools": [
+        "read",
+        "bash",
+        "goal",
+      ],
+    },
+    {
+      "messages": [
+        "user",
+        "assistant",
+        "system",
+        "user",
+        "assistant",
+        "user",
+      ],
+      "request": {
+        "context_management": {
+          "edits": [
+            {
+              "keep": "all",
+              "type": "clear_thinking_20251015",
+            },
+          ],
+        },
+        "max_tokens": 128000,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "text",
+              },
+              {
+                "text": "First turn at high effort.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 1",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [],
+            "output_config": {
+              "effort": "low",
+            },
+            "role": "system",
+          },
+          {
+            "content": [
+              {
+                "text": "After adjusting effort.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "seen 2",
+                "type": "text",
+              },
+            ],
+            "role": "assistant",
+          },
+          {
+            "content": [
+              {
+                "cache_control": {
+                  "ttl": "1h",
+                  "type": "ephemeral",
+                },
+                "text": "One more turn.",
+                "type": "text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "metadata": {
+          "user_id": "{"session_id":"<session>"}",
+        },
+        "model": "claude-opus-5-5",
+        "output_config": {
+          "effort": "high",
+        },
+        "stream": true,
+        "system": [
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+          {
+            "text": "<authored prose 1>",
+            "type": "text",
+          },
+        ],
+        "thinking": {
+          "block_binding": {
+            "prefix_mismatch_behavior": "drop_block",
+          },
+          "type": "adaptive",
+        },
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+          },
+          {
+            "cache_control": {
+              "ttl": "1h",
+              "type": "ephemeral",
+            },
+            "definition": "bash",
+            "name": "bash",
+          },
+          {
+            "defer_loading": true,
+            "definition": "goal",
+            "name": "goal",
+          },
+        ],
+      },
+      "systemBlocks": 2,
+      "tools": [
+        "read",
+        "bash",
+        "goal",
+      ],
+    },
+  ],
+  "toolDefinitions": {
+    "bash": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "async": {
+            "type": "boolean",
+          },
+          "command": {
+            "type": "string",
+          },
+          "cwd": {
+            "type": "string",
+          },
+          "name": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+          "notify": {
+            "type": "string",
+          },
+          "pty": {
+            "type": "boolean",
+          },
+          "ready": {
+            "additionalProperties": false,
+            "properties": {
+              "host": {
+                "description": "<authored prose 1>",
+                "type": "string",
+              },
+              "log": {
+                "type": "string",
+              },
+              "port": {
+                "type": "number",
+              },
+              "timeout": {
+                "type": "number",
+              },
+            },
+            "type": "object",
+          },
+          "timeout": {
+            "description": "<authored prose 1>",
+            "type": "number",
+          },
+        },
+        "required": [
+          "command",
+        ],
+        "type": "object",
+      },
+    },
+    "goal": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "objective": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+          "op": {
+            "description": "<authored prose 1>",
+            "enum": [
+              "create",
+              "get",
+              "complete",
+              "pause",
+              "resume",
+              "drop",
+            ],
+            "type": "string",
+          },
+          "token_budget": {
+            "description": "<authored prose 1>",
+            "type": "integer",
+          },
+        },
+        "required": [
+          "op",
+        ],
+        "type": "object",
+      },
+    },
+    "read": {
+      "description": "<authored prose 1>",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+        },
+        "required": [
+          "path",
+        ],
+        "type": "object",
+      },
+    },
+  },
+}
+`;
+
+exports[`thinking-off / gpt-6.1-sol 1`] = `
+{
+  "requests": [
+    {
+      "input": [
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "First turn at high effort.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto",
+        },
+        "store": false,
+        "stream": true,
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+      ],
+    },
+    {
+      "input": [
+        "user",
+        "message/assistant",
+        "configuration_update",
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "First turn at high effort.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 1",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "reasoning": {
+              "effort": "low",
+            },
+            "type": "configuration_update",
+          },
+          {
+            "content": [
+              {
+                "text": "After adjusting effort.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+        },
+        "store": false,
+        "stream": true,
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+      ],
+    },
+    {
+      "input": [
+        "user",
+        "message/assistant",
+        "configuration_update",
+        "user",
+        "message/assistant",
+        "user",
+      ],
+      "request": {
+        "include": [
+          "reasoning.encrypted_content",
+        ],
+        "input": [
+          {
+            "content": [
+              {
+                "text": "sha256:f568f253084e57cf (139 chars)",
+                "type": "input_text",
+              },
+              {
+                "text": "First turn at high effort.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 1",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "reasoning": {
+              "effort": "low",
+            },
+            "type": "configuration_update",
+          },
+          {
+            "content": [
+              {
+                "text": "After adjusting effort.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+          {
+            "content": [
+              {
+                "text": "seen 2",
+                "type": "output_text",
+              },
+            ],
+            "role": "assistant",
+            "type": "message",
+          },
+          {
+            "content": [
+              {
+                "text": "One more turn.",
+                "type": "input_text",
+              },
+            ],
+            "role": "user",
+          },
+        ],
+        "instructions": "<authored prose 1>",
+        "max_output_tokens": 128000,
+        "model": "gpt-6.1-sol",
+        "prompt_cache_key": "<key>",
+        "reasoning": {
+          "effort": "high",
+        },
+        "store": false,
+        "stream": true,
+        "tools": [
+          {
+            "definition": "read",
+            "name": "read",
+            "type": "function",
+          },
+          {
+            "definition": "bash",
+            "name": "bash",
+            "type": "function",
+          },
+        ],
+      },
+      "tools": [
+        "read",
+        "bash",
+      ],
+    },
+  ],
+  "toolDefinitions": {
+    "bash": {
+      "description": "<authored prose 1>",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "async": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "command": {
+            "type": "string",
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
+            "description": "<authored prose 1>",
+          },
+          "notify": {
+            "anyOf": [
+              {
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "pty": {
+            "anyOf": [
+              {
+                "type": "boolean",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "ready": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "host": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                    "description": "<authored prose 1>",
+                  },
+                  "log": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                  },
+                  "port": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                  },
+                  "timeout": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                      },
+                      {
+                        "type": "null",
+                      },
+                    ],
+                  },
+                },
+                "required": [
+                  "log",
+                  "port",
+                  "host",
+                  "timeout",
+                ],
+                "type": "object",
+              },
+              {
+                "type": "null",
+              },
+            ],
+          },
+          "timeout": {
+            "anyOf": [
+              {
+                "type": "number",
+              },
+              {
+                "type": "null",
+              },
+            ],
+            "description": "<authored prose 1>",
+          },
+        },
+        "required": [
+          "command",
+          "timeout",
+          "cwd",
+          "pty",
+          "async",
+          "notify",
+          "name",
+          "ready",
+        ],
+        "type": "object",
+      },
+      "strict": true,
+    },
+    "read": {
+      "description": "<authored prose 1>",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "<authored prose 1>",
+            "type": "string",
+          },
+        },
+        "required": [
+          "path",
+        ],
+        "type": "object",
+      },
+      "strict": true,
+    },
+  },
+}
+`;

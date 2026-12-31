@@ -14,7 +14,7 @@ import {
 	type SessionInfo,
 } from "../../../session/session-listing";
 import { sessionDirForCwd } from "../../../session/session-paths";
-import { FileSessionStorage } from "../../../session/session-storage";
+import { defaultSessionStorage, FileSessionStorage } from "../../../session/session-storage";
 import { FuzzyQuery, FuzzyText } from "../../../utils/fuzzy";
 import { splitCardTitle } from "../../../utils/title-card";
 import {
@@ -143,6 +143,8 @@ export class HistoryMentions {
 
 	/** Publish indexed titles only; do not queue transcript reads before a query. */
 	async warm(): Promise<void> {
+		// Only file storage has the local title index; other stores load on the first query.
+		if (!(defaultSessionStorage() instanceof FileSessionStorage)) return;
 		const cwd = this.#host.getCwd();
 		if (this.#snapshot?.cwd === cwd || this.#inflight?.cwd === cwd) return;
 		const infos = await listIndexedSessions(sessionDirForCwd(cwd)).catch(() => undefined);
@@ -170,9 +172,10 @@ export class HistoryMentions {
 		void (async () => {
 			try {
 				const dir = sessionDirForCwd(cwd);
+				const storage = defaultSessionStorage();
 				// Read before listing: a session created mid-listing must still count as a change.
-				const mtime = dirMtimeMs(dir);
-				const listing = await listSessionsForPicker(dir, new FileSessionStorage(), new Set());
+				const mtime = storage instanceof FileSessionStorage ? dirMtimeMs(dir) : undefined;
+				const listing = await listSessionsForPicker(dir, storage, new Set());
 				if (listing.sessions.length > 0 && this.#inflight?.promise === promise) {
 					this.#snapshot = { cwd, entries: toSummaries(listing.sessions) };
 				}

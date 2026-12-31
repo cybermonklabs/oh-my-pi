@@ -62,6 +62,9 @@ function setup(rules: Rule[], judge: Judge) {
 		ruleJudge: () => judge,
 		deliverRuleWarning: async (content: string, rules: string[]) => void warnings.push({ content, rules }),
 		sessionGeneration: () => generation,
+		persistAppendedMessage: vi.fn(),
+		messagesStored: vi.fn(async () => {}),
+		recordDroppedTurn: vi.fn(),
 	} satisfies TtsrCoordinatorHost;
 	return { coordinator: new TtsrCoordinator(host, manager), abort, warnings, replaceSession: () => generation++ };
 }

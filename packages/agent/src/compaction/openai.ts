@@ -16,6 +16,7 @@
  */
 
 import { attach, create, Flag, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { assertModelCallAllowed } from "@oh-my-pi/pi-ai/model-call-guard";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "@oh-my-pi/pi-ai/utils/blob-ref";
 import { getCodexAttestationHeader } from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
@@ -35,10 +36,12 @@ import {
 	encodeResponsesToolResultOutput,
 	getOpenAIPromptCacheKey,
 	hoistInterleavedResponsesToolBatchMessages,
+	isAppendOnlyModel,
 	modelSupportsVideoRead,
 	parseAzureDeploymentNameMap,
 	parseTextSignature,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
 import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import type {
 	AssistantMessage,
@@ -61,6 +64,7 @@ import {
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
 import { compactOversizedFunctionCallArguments } from "@oh-my-pi/pi-ai/utils/tool-call-arguments";
+import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
 import { applyCodexRequestHeaders, CODEX_BASE_URL, getCodexAccountId } from "@oh-my-pi/pi-catalog/wire/codex";
 import { $env, isRecord, logger, prompt, ptree, stringifyJson, structuredCloneJSON } from "@oh-my-pi/pi-utils";
@@ -686,12 +690,16 @@ function computerFailureNote(call: Record<string, unknown>, output: string): Rec
  * @param model - Target model (used for provider gating + tool-call id rules).
  * @param previousReplacementHistory - History from a prior compaction whose
  *   encrypted reasoning we want to preserve.
+ * @param systemPromptReplacedAt - When an extension last deliberately replaced the
+ *   leading system prompt (`Context.systemPromptReplacedAt`). On a model that binds
+ *   its reasoning to the prompt prefix, turns at or before it replay no reasoning.
  */
 export function buildOpenAiNativeHistory(
 	messages: Message[],
 	model: Model,
 	previousReplacementHistory?: Array<Record<string, unknown>>,
 	supportsImageDetailOriginal = false,
+	systemPromptReplacedAt?: number,
 ): Array<Record<string, unknown>> {
 	const supportsAudio = model.input.includes("audio");
 	const supportsVideoRead = modelSupportsVideoRead(model);
@@ -703,6 +711,9 @@ export function buildOpenAiNativeHistory(
 			)
 		: [];
 	const transformedMessages = transformMessages(messages, model, id => normalizeOpenAiCompactionToolCallId(id));
+	// As a normal Responses turn: reasoning bound to a prompt prefix an extension deliberately replaced is not
+	// replayed, and later turns' reasoning was issued under the new prefix.
+	const reasoningCutoff = model.thinking?.prefixBinding ? systemPromptReplacedAt : undefined;
 
 	let msgIndex = 0;
 	const knownCallIds = new Set<string>();
@@ -713,6 +724,11 @@ export function buildOpenAiNativeHistory(
 	const demotedComputerCallIds = new Set<string>();
 	addOpenAiCallIds(input, knownCallIds, customCallIds, computerCallIds, videoMetadataCallIds, videoReadCallIds);
 	for (const message of transformedMessages) {
+		const beforePromptReplacement = reasoningCutoff !== undefined && message.timestamp <= reasoningCutoff;
+		// As a normal turn leaves them out: a model that reads its input append-only has the replacing prompt instead.
+		if (beforePromptReplacement && message.role === "developer" && message.promptChange && isAppendOnlyModel(model)) {
+			continue;
+		}
 		if (message.role === "user" || message.role === "developer") {
 			const providerPayload = (message as { providerPayload?: AssistantMessage["providerPayload"] }).providerPayload;
 			const rawHistoryItems = getOpenAIResponsesHistoryItems(providerPayload, model.provider);
@@ -725,7 +741,13 @@ export function buildOpenAiNativeHistory(
 					}
 				}
 				const historyItems = adaptComputerHistoryForCompaction(
-					degradeUnresolvedBlobHistoryItems(dropMalformedOpenAIResponsesToolCalls(rawHistoryItems)),
+					degradeUnresolvedBlobHistoryItems(
+						dropMalformedOpenAIResponsesToolCalls(
+							beforePromptReplacement
+								? rawHistoryItems.filter(item => item.type !== "reasoning")
+								: rawHistoryItems,
+						),
+					),
 					model.supportsComputerUse === true,
 					supportsVideoRead,
 				);
@@ -814,7 +836,13 @@ export function buildOpenAiNativeHistory(
 					}
 				}
 				const historyItems = adaptComputerHistoryForCompaction(
-					degradeUnresolvedBlobHistoryItems(dropMalformedOpenAIResponsesToolCalls(providerPayload.items)),
+					degradeUnresolvedBlobHistoryItems(
+						dropMalformedOpenAIResponsesToolCalls(
+							beforePromptReplacement
+								? providerPayload.items.filter(item => item.type !== "reasoning")
+								: providerPayload.items,
+						),
+					),
 					model.supportsComputerUse === true,
 					supportsVideoRead,
 				);
@@ -852,6 +880,7 @@ export function buildOpenAiNativeHistory(
 
 			for (const block of assistant.content) {
 				if (block.type === "thinking" && assistant.stopReason !== "error" && block.thinkingSignature) {
+					if (beforePromptReplacement) continue;
 					try {
 						const reasoningItem = JSON.parse(block.thinkingSignature) as Record<string, unknown>;
 						if (reasoningItem && typeof reasoningItem === "object" && reasoningItem.type === "reasoning") {
@@ -1111,10 +1140,13 @@ export async function requestOpenAiRemoteCompaction(
 		codexCompaction?: CodexCompactionContext;
 		/** Forwarded to {@link trimRemoteCompactionInputToContextWindow}. */
 		rewriteOutputs?: boolean;
+		/** See `SummaryOptions.beforeDispatch`. */
+		beforeDispatch?: () => void | Promise<void>;
 	},
 ): Promise<OpenAiRemoteCompactionResponse> {
+	model = withOpenAIVendorBaseUrl(model);
+	let fetchImpl: FetchImpl = vendorRequestFetch(opts?.fetch, isRedirectedOpenAIModel(model), fetch);
 	model = await withResolvedHeaders(model, signal);
-	let fetchImpl: FetchImpl = opts?.fetch ?? fetch;
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
 		({ model, apiKey, fetch: fetchImpl } = await prepareBedrockCompactionRequest(model, apiKey, opts?.fetch, signal));
 	}
@@ -1229,6 +1261,8 @@ export async function requestOpenAiRemoteCompaction(
 		}
 	}
 
+	await opts?.beforeDispatch?.();
+	assertModelCallAllowed(model);
 	const response = await fetchImpl(endpoint, {
 		method: "POST",
 		headers,
@@ -1310,6 +1344,8 @@ export async function requestRemoteCompaction(
 		model?: Model;
 		apiKey?: string;
 		onPayload?: SimpleStreamOptions["onPayload"];
+		/** See `SummaryOptions.beforeDispatch`. */
+		beforeDispatch?: () => void | Promise<void>;
 	},
 ): Promise<RemoteCompactionResponse> {
 	let endpointPath = endpoint;
@@ -1344,6 +1380,8 @@ export async function requestRemoteCompaction(
 	const replacement = await opts?.onPayload?.(body, opts.model, signal);
 	if (replacement !== undefined) body = replacement;
 
+	await opts?.beforeDispatch?.();
+	if (opts?.model) assertModelCallAllowed(opts.model);
 	const response = await (opts?.fetch ?? fetch)(endpoint, {
 		method: "POST",
 		headers,

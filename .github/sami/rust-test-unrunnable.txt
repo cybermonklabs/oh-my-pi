@@ -1,0 +1,19 @@
+# #[ignore]d tests no runner of the rust_test jobs in
+# .github/workflows/sami-rust-test.yml can run: they need what neither the
+# GitHub-hosted runner nor the job gives, so they run nowhere. The rust_test
+# job (Linux) accounts for each as not run, and shows it so on every run: a
+# warning per line, and a table of them in the step summary. It fails for a
+# line whose why cites no #[ignore] (the attribute, `#[ignore]` or
+# `#[ignore = "<reason>"]`, and its <file>.rs:<line>),
+# for a line whose test ran or is no #[ignore]d test of its binary (remove
+# the line), and for a line whose test another list has a runner run
+# (rust-test-ignored.txt, rust-test-ignored-root.txt,
+# rust-test-child-entries.txt or rust-test-macos.txt). Add a line only after
+# reading the test: what it needs, why no runner of these jobs has it, and the
+# upstream #[ignore] that leaves it unrun.
+# One per line: <bazel test target> <libtest test name>  <what it needs and why no runner has it, citing its #[ignore]>.
+//crates/natives:pi_natives_test desktop::linux::x11::input::tests::temporary_pair_contention_does_not_disable_mpx_for_the_session  needs an Xorg server with uinput hot-plug and a writable /dev/uinput: #[ignore = "needs an isolated Xorg display with uinput hotplug"] (input.rs:1633); its two MPX pairs come from Mpx::create (input.rs:1635), which makes a uinput device and waits for the server to bind it as a slave (mpx.rs:259-261). The hosted runner image ships Xvfb and no Xorg, and Xvfb binds no uinput device, so the writable /dev/uinput the job gives a `display: uinput: ` run is not enough
+//crates/natives:pi_natives_test desktop::linux::x11::mpx::tests::a_call_whose_slave_moved_while_it_ran_does_not_report_success  needs Xorg with uinput hot-plug: #[ignore = "needs Xorg with uinput hotplug"] (mpx.rs:2551; its doc comment, mpx.rs:2546-2549); its pair comes from Mpx::create (mpx.rs:2555), whose uinput slave only a hot-plugging Xorg binds (mpx.rs:259-261). The hosted runner image ships Xvfb and no Xorg, so the writable /dev/uinput the job gives a `display: uinput: ` run is not enough
+//crates/natives:pi_natives_test desktop::linux::x11::mpx::tests::a_client_catching_up_late_finds_no_slave_on_an_unannounced_master  needs a fresh Xorg with uinput hot-plug, where the session adds its pair: #[ignore = "needs a fresh Xorg with uinput hotplug"] (mpx.rs:2226; its doc comment, mpx.rs:2223-2224); Mpx::create (mpx.rs:2245) makes a uinput slave only a hot-plugging Xorg binds (mpx.rs:259-261). The hosted runner image ships Xvfb and no Xorg, so the writable /dev/uinput the job gives a `display: uinput: ` run is not enough
+//crates/natives:pi_natives_test desktop::linux::x11::mpx::tests::a_session_hands_its_pair_to_the_next_without_removing_it  needs Xorg with uinput hot-plug and a writable /dev/uinput: #[ignore = "needs Xorg with uinput hotplug"] (mpx.rs:2073; its doc comment, mpx.rs:2069-2071); its pairs come from Mpx::create (mpx.rs:2083), whose uinput slaves only a hot-plugging Xorg binds (mpx.rs:259-261). The hosted runner image ships Xvfb and no Xorg, so the writable /dev/uinput the job gives a `display: uinput: ` run is not enough
+//crates/natives:pi_natives_test desktop::linux::x11::mpx::tests::a_slave_the_server_moved_is_put_back_before_input  needs Xorg with uinput hot-plug, which floats a slave it disables and attaches it again (its doc comment, mpx.rs:2439-2442): #[ignore = "needs Xorg with uinput hotplug"] (mpx.rs:2444); its pair comes from Mpx::create (mpx.rs:2448), whose uinput slave only a hot-plugging Xorg binds (mpx.rs:259-261). The hosted runner image ships Xvfb and no Xorg, so the writable /dev/uinput the job gives a `display: uinput: ` run is not enough

@@ -19,6 +19,7 @@ import {
 	formatSessionHistoryMarkdown,
 	PRIMARY_CONTEXT_CUSTOM_TYPES,
 } from "../session/session-history-format";
+import { CLASSIFIER_REFUSAL_SAME_MODEL_RETRIES } from "../session/refusal-retries";
 import { ADVISOR_RENDER_OPTIONS, renderAdvisorDeltaChunks } from "./delta-split";
 import { fingerprintMessage } from "./message-fingerprint";
 
@@ -50,6 +51,9 @@ export interface AdvisorAgent {
 	reviewStart?(): number;
 	readonly state: { messages: AgentMessage[]; error?: string };
 }
+
+/** What {@link AdvisorRuntimeHost.onTurnError} answers for a failed batch; see there. */
+export type AdvisorTurnRecovery = boolean | "replay";
 
 export interface AdvisorRuntimeHost {
 	/** Live primary transcript (use `agent.state.messages`). */
@@ -88,15 +92,17 @@ export interface AdvisorRuntimeHost {
 	 * or the dropped-after-3 path. Lets the host apply credential-level remedies
 	 * and configured model fallback that the advisor loop cannot perform itself.
 	 * Return `true` after switching models so the same clean batch is retried
-	 * immediately with a fresh failure budget. `failedMessages` contains the
-	 * failed prompt's appended turns before rollback. Errors thrown here are
-	 * logged and swallowed.
+	 * immediately with a fresh failure budget, or `"replay"` to resend the batch
+	 * on the same route with the provider's own retries it skipped: the failure
+	 * count stays as it was, so the resend's own outcome is the one that counts.
+	 * `failedMessages` contains the failed prompt's appended turns before
+	 * rollback. Errors thrown here are logged and swallowed.
 	 */
 	onTurnError?(
 		error: unknown,
 		failedMessages: readonly AgentMessage[],
 		signal: AbortSignal,
-	): Promise<boolean | undefined> | boolean | undefined;
+	): Promise<AdvisorTurnRecovery | undefined> | AdvisorTurnRecovery | undefined;
 	/** Called after a successful advisor turn so the host can finish fallback lifecycle reporting. */
 	onTurnSuccess?(): Promise<void> | void;
 	/** Called when a failed batch is permanently dropped so replay-only state can be discarded. */
@@ -341,6 +347,8 @@ export class AdvisorRuntime {
 	 * terminal turn ends the cascade, or on reset, so a later refusal starts fresh.
 	 */
 	readonly #refusalModelsTried = new Set<string>();
+	/** Unchanged resends each model got in this refusal cascade. Cleared with `#refusalModelsTried`. */
+	readonly #refusalRetries = new Map<string, number>();
 	readonly #configuredIncludeThinking: boolean;
 	/** Whether primary reasoning is included in advisor deltas for the current model. */
 	#includeThinking: boolean;
@@ -523,7 +531,7 @@ export class AdvisorRuntime {
 		return true;
 	}
 
-	/** Hold a superseded batch ahead of everything captured after it. */
+	/** Hold a batch that no review judged (superseded, or its call held) ahead of everything captured after it. */
 	#holdSuperseded(text: string, rawMessages: AgentMessage[], turns: number, wip: boolean): void {
 		this.#superseded = false;
 		this.#backlog = Math.max(0, this.#backlog - turns);
@@ -797,6 +805,7 @@ export class AdvisorRuntime {
 		this.#droppedBacklogs = 0;
 		this.#consecutiveQuarantines = 0;
 		this.#refusalModelsTried.clear();
+		this.#refusalRetries.clear();
 		this.#failureNotified = false;
 		this.#resetAdvisorContext(true, true, reason);
 	}
@@ -1539,6 +1548,7 @@ export class AdvisorRuntime {
 					this.#droppedBacklogs = 0;
 					this.#consecutiveQuarantines = 0;
 					this.#refusalModelsTried.clear();
+					this.#refusalRetries.clear();
 					if (this.host.onTurnSuccess) {
 						try {
 							await raceWithSignal(Promise.resolve(this.host.onTurnSuccess()), iterationAbort.signal);
@@ -1592,12 +1602,40 @@ export class AdvisorRuntime {
 					this.#rollbackFailedTurn(failedStart);
 					logger.debug("advisor turn failed", { err: String(err) });
 					if (classifierRefusal) {
+						const refusalModel = this.host.getModelIdentity?.() ?? this.#modelIdentity ?? "";
+						// OpenAI's `cyber_policy` refusal ends only the batch it answers: no copy, stripped or not, goes
+						// back to the model, and later batches keep the reasoning.
+						const cyberPolicyRefusal = AIError.isCyberPolicyRefusal(terminalFailure ?? err);
+						// Unchanged resends precede the persistent reasoning strip and the model walk.
+						const refusalRetries = this.#refusalRetries.get(refusalModel) ?? 0;
+						if (
+							!cyberPolicyRefusal &&
+							!this.#refusalModelsTried.has(refusalModel) &&
+							refusalRetries < CLASSIFIER_REFUSAL_SAME_MODEL_RETRIES
+						) {
+							this.#refusalRetries.set(refusalModel, refusalRetries + 1);
+							this.#pending.unshift({
+								text: batch(),
+								rawMessages,
+								renderRevision: this.#renderRevision,
+								turns: finalTurns,
+								wip,
+								overflowRecovery: recoveringOverflow || undefined,
+							});
+							logger.debug("advisor refusal resent to the same model", {
+								model: refusalModel,
+								retry: refusalRetries + 1,
+							});
+							continue;
+						}
 						// Stripping only recovers when it changes what was sent: a batch
 						// without primary reasoning would be resent byte-for-byte and
 						// refused again, so it goes straight to the model fallback.
 						const strippingChangesBatch =
-							this.#includeThinking && this.#renderPreparedDelta(preparedMessages, wip, false) !== renderBatch();
-						this.#includeThinking = false;
+							!cyberPolicyRefusal &&
+							this.#includeThinking &&
+							this.#renderPreparedDelta(preparedMessages, wip, false) !== renderBatch();
+						if (!cyberPolicyRefusal) this.#includeThinking = false;
 						if (strippingChangesBatch) {
 							// Do NOT advance #seenContext here: the requeued batch is
 							// re-deduped by #prepareBatch on the next drain, so a mutation
@@ -1623,7 +1661,6 @@ export class AdvisorRuntime {
 						// exhaustion (the host returns false once candidates run out); the
 						// tried-set only stops a cyclic chain from revisiting a model. The
 						// primary turn-recovery path already allows fallback on refusals.
-						const refusalModel = this.host.getModelIdentity?.() ?? this.#modelIdentity ?? "";
 						let refusalRecovered = false;
 						try {
 							if (!this.#refusalModelsTried.has(refusalModel)) {
@@ -1661,6 +1698,7 @@ export class AdvisorRuntime {
 						// The batch is terminal, so the next primary update is a new
 						// refusal cascade and must be allowed to try the chain again.
 						this.#refusalModelsTried.clear();
+						this.#refusalRetries.clear();
 						this.#notifyFailureOnce(err);
 						this.#notifyTurnAbandoned();
 						this.#clearSeenContext();
@@ -1669,12 +1707,14 @@ export class AdvisorRuntime {
 						continue;
 					}
 					let recovered = false;
+					let replay = false;
 					try {
-						recovered =
-							(await raceWithSignal(
-								Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
-								iterationAbort.signal,
-							)) === true;
+						const answer = await raceWithSignal(
+							Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
+							iterationAbort.signal,
+						);
+						replay = answer === "replay";
+						recovered = answer === true || replay;
 					} catch (hookErr) {
 						logger.debug("advisor onTurnError hook failed", { err: String(hookErr) });
 					}
@@ -1707,8 +1747,11 @@ export class AdvisorRuntime {
 					// Epoch guard after the async error hook.
 					if (this.#epoch !== epoch) continue;
 					if (recovered) {
-						this.#consecutiveFailures = 0;
-						this.#failureNotified = false;
+						// A same-route replay with the provider's own retries leaves the count as it was.
+						if (!replay) {
+							this.#consecutiveFailures = 0;
+							this.#failureNotified = false;
+						}
 						this.#pending.unshift({
 							text: batch(),
 							rawMessages,
@@ -1717,6 +1760,15 @@ export class AdvisorRuntime {
 							wip,
 							overflowRecovery: recoveringOverflow || undefined,
 						});
+						continue;
+					}
+					if (terminalFailure?.heldByModelCallGuard) {
+						// No request went out: the next update takes this batch along and asks for the route again.
+						this.#consecutiveFailures = 0;
+						this.#notifyFailureOnce(err);
+						this.#notifyTurnAbandoned();
+						this.supersede(true);
+						this.#holdSuperseded(batch(), rawMessages, finalTurns, wip);
 						continue;
 					}
 					if (AIError.isUsageLimit(err)) {

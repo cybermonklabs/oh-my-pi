@@ -74,8 +74,8 @@ For `SessionInfo` list entries:
 4. Resolve stale pre-fix subagent breadcrumbs to their interactive parent session.
 5. If the breadcrumb's cwd differs, no longer exists, and no genuine current-cwd session takes precedence, re-root only when its recorded device/inode matches the current directory (`open` + `moveTo`). A deleted, unmounted, or cross-filesystem-moved project is not positive evidence of a rename.
 6. Otherwise use a breadcrumb whose cwd matches current cwd (and is within an explicit `sessionDir`, when supplied); for a cwd mismatch use the newest non-empty current-bucket session.
-7. Without a usable breadcrumb, choose the newest non-empty session by mtime; if none exists, create a new session.
-8. When the chosen session (including one re-rooted in step 5) went on in another file of its directory (a sibling whose header names it in `continuationOf`), open that copy instead and report it to `onSessionContinuation`. The session a breadcrumb names keeps the `--resume` rule (`findSessionContinuation`); a pick by mtime uses `findRecentSessionContinuation`, which looks at the linked copies in both directions.
+7. Without a usable breadcrumb, choose the newest non-empty session by mtime; if none exists, create a new session. This pick reads stored bytes again, without using the listing cache, and accepts only a header that meets the [stored-header rule](session.md#session-discovery-utilities).
+8. When the chosen session (including one re-rooted in step 5) went on in another file of its directory (a sibling whose header names it in `continuationOf`), open that copy instead and report it to `onSessionContinuation`. The session a breadcrumb names keeps the `--resume` rule (`findSessionContinuation`); a pick by mtime uses `findRecentSessionContinuation`, which looks at the linked copies in both directions. Its walk to a parent matches generated names in the directory listing and checks id-table candidates on SQL storage.
 
 Terminal ID derivation prefers TTY path and falls back to env-based identifiers (`ZELLIJ_PANE_ID`, `TMUX_PANE`, `CMUX_SURFACE_ID`, `KITTY_WINDOW_ID`, `WEZTERM_PANE`, `TERM_SESSION_ID`, `WT_SESSION`). Zellij IDs also include `ZELLIJ_SESSION_NAME` when present, with path separators normalized.
 
@@ -188,9 +188,21 @@ Lifecycle/state transition:
 13.   restore advisor cost for a different session, finish the bash transition, notify session-change callbacks, and return `true` on success
       `switchSession()` returns `false` when a before-switch hook cancels or cwd policy rejects the transition. A cross-project switch without a cwd-change callback is rejected rather than silently adopting the target cwd; callback rejection is also cancellation.
 
-Failures after the snapshot restore the previous manager and runtime state, reconnect/reconcile it, and mark the bash transition failed. Cwd-policy rejection returns `false`; other failures rethrow. Mode-reconciliation and base-prompt-refresh failures on the success path are logged without rolling back the switch.
+Failures after the snapshot restore the outgoing runtime state, reconnect/reconcile it, and mark the bash transition failed. The manager keeps every outgoing entry recorded while the target loaded. Its rollback snapshot is captured at the synchronous handoff to the loaded target; if the load fails before that handoff, the live manager state stays in place. A refused write remains owed to the outgoing session. If replacement recovery moved that session to a sibling during loading, the switch holds both the detached old claim and the sibling's claim until commit or rollback. A failed switch restores the sibling's claim and releases the old one. Before handoff, the switch waits for the outgoing session's key load and publication, whether or not it moved to a sibling, including a move while waiting for the target's claim. It then refuses to leave entries that are not proven stored in two cases: the session moved to a sibling during the switch, or another writer changed its file and the read that follows got no answer. The next write, `flush()` or `close()` reads that file again, so a repeated `switchSession`, which flushes first, can leave once the store answers. Entries of any other refused write do not stop this step. A drain that still has work after four passes refuses the switch too. Each refusal leaves the outgoing session open, and the command can be tried again. This does not change close-time conflict recovery. Cwd-policy rejection returns `false`; other failures rethrow. Mode-reconciliation and base-prompt-refresh failures on the success path are logged without rolling back the switch.
 
 The recorded model resolves as in startup resume: the first role/default candidate that is registered, enabled, and has credentials configured, retried once after a provider-scoped discovery refresh. When none resolves for a different session, the switch throws `Could not restore model <provider/id>` before `session_switch` and rolls back. A session created with `hasUI` and `allowSessionModelFallback` (the TUI) instead keeps its current model when `retry.modelFallback` is on, and reports `Could not restore model <provider/id>. Using <provider/id>` through `onModelFallback` or a `notice` event. A same-file reload keeps the current model. Callers that choose the model pass `model` (RPC `open_session`/`switch_session` with `provider`/`modelId`); collab replicas pass `keepModel`, since the host's state supplies theirs.
+
+### Input while the conversation is replaced
+
+A switch and a reload hold a reset window from step 2 until the switch can no longer be undone. `/new` holds it until the new session is set up, just before its `session_switch`, and `/clear` until its boundary is stored. Nothing starts a turn in it:
+
+- A prompt, a steer or a follow-up is refused (`PromptDroppedError`), and the TUI puts its text back into the editor.
+- A message that starts no turn (a finished job, a `/tan` result) is saved at once in the session that is being left. Once the target is loaded, a record goes to the session that was opened.
+- A message that asks for a turn gets it afterwards if its session goes on, by a reload or because the switch was undone. Otherwise it is dropped with a warning in the log.
+- A peer's message is kept for a wake afterwards, in the session it was delivered to. A reload delivers what waited before it as well.
+- `!` and `$` commands wait, can be cancelled meanwhile, and run in the session that follows.
+- A `/schedule` prompt that comes due stays pending in its own session.
+- What a `session_switch` handler sends is delivered once the switch ends, and is dropped if the switch is undone.
 
 ## UI state rebuild after interactive switch
 

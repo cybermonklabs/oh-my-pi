@@ -60,6 +60,9 @@ function harness(frontmatter: string, { retryTaskFirst = false }: { retryTaskFir
 		},
 		scheduleAgentContinue,
 		promptGeneration: () => 0,
+		persistAppendedMessage: vi.fn(),
+		messagesStored: vi.fn(async () => {}),
+		recordDroppedTurn: vi.fn(),
 	} as unknown as TtsrCoordinatorHost;
 	const manager = new TtsrManager({ interruptMode: "always", repeatMode: "once" });
 	manager.addRule(probeRule(frontmatter));
