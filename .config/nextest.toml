@@ -101,3 +101,43 @@ threads-required = "num-test-threads"
 [[profile.ci.overrides]]
 filter = 'package(omp-shell) & test(/^shell::tests::read_runaway::/)'
 threads-required = "num-test-threads"
+
+# The omp-shell rows that read 256 MiB from a pipe one byte at a time, as bash's `read` does (a
+# byte read past the delimiter cannot be given back), run past the 240 s above: such rows took
+# 325 s to 337 s on the CI's ubuntu runner (platform checks run 52990724962). The drain-cut row
+# (`process_input_tail`) also waits for its read's 900 s deadline (`CUT_DEADLINE`), after a control
+# that ends 120 s past its own 3 s deadline (`CUT_GRACE`). The tail and limit rows stop each shell
+# they start at 1500 s (`KILL_AFTER`); the bound of these rows is 26 periods of 60 s (1,560 s). One
+# override per row, because the gate's runner (`libtest-bound.py`) reads a filter that names one
+# test and refuses a regular expression.
+[[profile.default.overrides]]
+filter = 'package(omp-shell) & test(=a_reader_after_the_shell_starts_at_the_next_line)'
+slow-timeout = { period = "60s", terminate-after = 26 }
+
+[[profile.default.overrides]]
+filter = 'package(omp-shell) & test(=a_drain_cut_by_its_deadline_leaves_nothing_for_a_child)'
+slow-timeout = { period = "60s", terminate-after = 26 }
+
+[[profile.default.overrides]]
+filter = 'package(omp-shell) & test(=a_reader_after_a_refusal_reads_the_next_line_whole)'
+slow-timeout = { period = "60s", terminate-after = 26 }
+
+[[profile.default.overrides]]
+filter = 'package(omp-shell) & test(=a_capped_read_drops_the_rest_of_its_line_and_the_script_goes_on)'
+slow-timeout = { period = "60s", terminate-after = 26 }
+
+[[profile.ci.overrides]]
+filter = 'package(omp-shell) & test(=a_reader_after_the_shell_starts_at_the_next_line)'
+slow-timeout = { period = "60s", terminate-after = 26 }
+
+[[profile.ci.overrides]]
+filter = 'package(omp-shell) & test(=a_drain_cut_by_its_deadline_leaves_nothing_for_a_child)'
+slow-timeout = { period = "60s", terminate-after = 26 }
+
+[[profile.ci.overrides]]
+filter = 'package(omp-shell) & test(=a_reader_after_a_refusal_reads_the_next_line_whole)'
+slow-timeout = { period = "60s", terminate-after = 26 }
+
+[[profile.ci.overrides]]
+filter = 'package(omp-shell) & test(=a_capped_read_drops_the_rest_of_its_line_and_the_script_goes_on)'
+slow-timeout = { period = "60s", terminate-after = 26 }

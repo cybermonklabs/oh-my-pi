@@ -2889,6 +2889,9 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 					},
 				};
 			let extra = extra_fds(vp);
+			if let Some(key) = waits_for_drain(k, vp, &extra) {
+				return Some(Flow::Block(key));
+			}
 			let argv = st(vp).argv.clone();
 			let tag = st(vp).tag;
 			let jobs = job_pids(vp, &argv);
@@ -2957,6 +2960,9 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			cx.host.forward_signals();
 			if k.ctl.word() & super::control::SIGNAL != 0 {
 				return Some(Flow::Block(WaitKey::Signal));
+			}
+			if let Some(key) = waits_for_drain(k, vp, &extra_fds(vp)) {
+				return Some(Flow::Block(key));
 			}
 			let exec_as = st(vp).exec_as.clone();
 			let env = if exec_as.as_ref().is_some_and(|e| e.clear_env) {
@@ -6864,7 +6870,9 @@ fn spawn_error(name: BString, err: std::io::Error) -> (Diag, i32) {
 
 /// How an external gets fd object `h`, as its input or its `output`: a
 /// slot the script closed stays closed (bash's child inherits it so); an
-/// object a restore lost reads as the null device.
+/// object a restore lost, and an input a refusal cut inside a line
+/// ([`FdRef::refused`]), read as the null device: the rest of that line is
+/// no process's input.
 fn stdio_spec(h: &FdRef, output: bool) -> StdioSpec {
 	let os = if output {
 		h.os_output_handle()
@@ -6873,13 +6881,29 @@ fn stdio_spec(h: &FdRef, output: bool) -> StdioSpec {
 	};
 	if h.origin() == FdOrigin::Closed {
 		StdioSpec::Closed
-	} else if !h.is_open() {
+	} else if !h.is_open() || (!output && h.refused()) {
 		StdioSpec::Null
 	} else if let Some(os) = os {
 		StdioSpec::Inherit(os)
 	} else {
 		StdioSpec::Pipe(h.clone())
 	}
+}
+
+/// Whether a process the shell starts now would get a descriptor of a
+/// stream a drain is reading to the end of its refused line
+/// ([`crate::bash::fd::DrainHold`]): the key to park the op on until a
+/// drain ends, so it starts once that drain ended. What it reads then is a
+/// line, not the middle of one the shell refused.
+fn waits_for_drain(k: &Kernel, vp: &Vproc, extra: &[(i32, FdRef)]) -> Option<WaitKey> {
+	let stdio = [(0, vp.fds.handle(0)), (1, vp.fds.handle(1)), (2, vp.fds.handle(2))];
+	let (fd, _) = stdio.iter().chain(extra).find(|(_, h)| h.drain_running())?;
+	crate::bash::fd::DrainHold::wake_at_end(&k.waker);
+	// The drain may have ended between the check and the registration.
+	if !stdio.iter().chain(extra).any(|(_, h)| h.drain_running()) {
+		k.waker.wake_by_ref();
+	}
+	Some(WaitKey::Read { fd: *fd })
 }
 
 fn extra_fds(vp: &Vproc) -> Vec<(i32, FdRef)> {

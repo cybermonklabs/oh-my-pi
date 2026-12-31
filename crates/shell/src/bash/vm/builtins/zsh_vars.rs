@@ -30,7 +30,7 @@ use crate::bash::{
 	vm::{
 		Cx, Kernel,
 		expand::{Expander, Stop},
-		proc::{GetoptsState, PendingWrite, Probe, ProbeResult, Vproc},
+		proc::{GetoptsState, OnLimit, PendingWrite, Probe, ProbeResult, Vproc},
 		state,
 		zsh::{arith, math::Number, params},
 	},
@@ -673,6 +673,13 @@ fn read_input(
 			squeeze_nul: false,
 			escapes: pairs.filter(|_| !one),
 			span_parts: true,
+			// Without `-r` a backslash before the delimiter continues the line,
+			// so the rest of a refused line runs past it.
+			on_limit: if raw {
+				OnLimit::Drain
+			} else {
+				OnLimit::DrainContinued
+			},
 		};
 		let answer = match ctx.probe(probe) {
 			Ok(a) => a,

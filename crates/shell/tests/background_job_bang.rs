@@ -662,15 +662,17 @@ async fn a_job_whose_substitution_reads_long_is_known_by_its_program() {
 	.await;
 }
 
-/// `read -n 1` of 100 NULs and a `y` takes many input parts (a NUL each),
-/// and its builtin gives the turn back between them.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_job_whose_substitution_reads_many_parts_is_known_by_its_program() {
+/// zsh `read -d é` of 100 `\é` and an `xé` ends an input part at each `\é`
+/// (the probe does not take a two-byte delimiter escaped, as in
+/// `read_runaway::a_read_of_many_parts_gives_the_turn_back`): 101 parts,
+/// and its builtin gives the turn back between them, 6 times.
+#[test]
+fn a_zsh_job_whose_substitution_reads_many_parts_is_known_by_its_program() {
 	let row = format!(
-		r#"Z=$(mktemp); printf '\0%.0s' {{1..100}} > "$Z"; printf y >> "$Z"; {}; rm "$Z""#,
-		pid_row(r#"f() { local v=$(read -r -n 1 x < "$Z"); exec PROG; }; f"#)
+		r#"Z=$(mktemp); repeat 100 printf %s '\é' >> "$Z"; printf %s 'xé' >> "$Z"; {}; rm "$Z""#,
+		pid_row(r#"f() { local v=$(export LC_ALL=C.UTF-8; read -d é x < "$Z"); exec PROG; }; f"#)
 	);
-	assert_shell_outputs(&[(row.as_str(), "program\nst=143\n")]).await;
+	assert_zsh_outputs(&[(row.as_str(), "program\nst=143\n")]);
 }
 
 /// `select` of 1000 empty replies (a regular file of empty lines) gives
@@ -699,6 +701,29 @@ async fn a_job_whose_substitution_sources_an_endless_fd_is_known_by_its_program(
 #[tokio::test(flavor = "multi_thread")]
 async fn a_job_whose_substitution_sources_an_endless_file_is_known_by_its_program() {
 	assert_known_by_its_program("f() { local v=$(. /dev/zero 2>/dev/null); exec PROG; }; f").await;
+}
+
+/// `.` of an engine fd on a regular file whose one line runs 160 MiB past
+/// the input limit: the read refuses the line, and the drain of its rest
+/// gives the turn back once, after 16384 reads of 8 KiB.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_whose_substitution_drains_a_refused_line_is_known_by_its_program() {
+	use std::io::Write;
+	let dir = tempfile::tempdir().expect("temp dir");
+	let file = dir.path().join("line");
+	let mut w = std::io::BufWriter::new(std::fs::File::create(&file).expect("create the line"));
+	let mib = vec![b'x'; 1 << 20];
+	for _ in 0..416 {
+		w.write_all(&mib).expect("write the line");
+	}
+	w.write_all(b"\n").expect("write the line");
+	w.flush().expect("write the line");
+	drop(w);
+	assert_known_by_its_program(&format!(
+		"f() {{ local v=$(. /dev/fd/3 3<'{}' 2>/dev/null); exec PROG; }}; f",
+		file.display()
+	))
+	.await;
 }
 
 /// Differences from bash, kept on purpose; bash names the program in each.

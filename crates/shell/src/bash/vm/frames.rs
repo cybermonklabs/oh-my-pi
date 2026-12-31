@@ -60,7 +60,7 @@ use crate::bash::{
 /// Raised with every change to it (a field of a serialized type, an enum
 /// variant), and when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains
 /// a variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 51;
+pub const FRAMES_VERSION: u32 = 52;
 
 const MAGIC: [u8; 4] = *b"OBF1";
 
@@ -443,6 +443,10 @@ struct ScratchImage {
 	/// A bash `( … )`'s own `{var}` redirections made so far
 	/// ([`ScratchIo::var_fds`]).
 	var_fds:      Option<Vec<super::proc::VarFd>>,
+	/// The rest of a refused line being dropped ([`ScratchIo::drain`]): a
+	/// restored op goes on dropping it, and takes its hold on the stream
+	/// again before its first read.
+	drain:        Option<super::proc::Drain>,
 	children:     Vec<(Vpid, Option<i32>)>,
 	/// How the stages of a pipeline the shell waits for ended so far
 	/// ([`super::proc::PipelineWait::procs`]).
@@ -553,6 +557,7 @@ fn scratch_image(
 		input: io.map_or_default(|io| io.input.clone()),
 		saved: saved_image(io.map_or_default(|io| io.saved.as_slice()), fds),
 		var_fds: io.and_then(|io| io.var_fds.as_deref().cloned()),
+		drain: io.and_then(|io| io.drain.as_ref().map(|d| d.drain)),
 		children: sc.children.clone(),
 		procs: sc.pipeline.as_ref().map_or_default(|p| p.procs.clone()),
 		inline: sc.inline(),
@@ -1223,6 +1228,7 @@ impl Shell {
 							&& img.input.is_empty()
 							&& saved.is_empty()
 							&& img.var_fds.is_none()
+							&& img.drain.is_none()
 						{
 							None
 						} else {
@@ -1249,6 +1255,9 @@ impl Shell {
 								child: None,
 								gave_turn: false,
 								counts: None,
+								drain: img
+									.drain
+									.map(|drain| Box::new(super::proc::DrainState { drain, hold: None })),
 							}))
 						};
 						Some(Box::new(Scratch {
