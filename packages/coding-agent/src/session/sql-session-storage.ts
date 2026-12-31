@@ -3775,16 +3775,31 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	 * `path`: each write of `path` landed the blobs its content names before
 	 * it committed, and another session's queued image or release, which more
 	 * sessions writing images or closing can keep in flight, is not waited for.
+	 * Each wait says so while it lasts (see {@link waitSaying}).
 	 */
 	override async drain(path?: string): Promise<void> {
 		try {
 			await super.drain(path);
 			// A blob this land tries and still cannot land is warned about; one its pass did not try (see SqlBlobTier)
 			// gets no warning line of its own, since its failure names the blob whose write ended the pass. Either
-			// stays queued, and the drain does not reject for it.
-			if (path === undefined) await this.#backend.blobs.land().catch(() => undefined);
+			// stays queued, and the drain does not reject for it. The land is one pass over the blobs queued so far,
+			// any session's: blobs land in the order they were queued.
+			if (path === undefined && this.#backend.blobs.queued > 0) {
+				let land: Promise<void> | undefined = this.#backend.blobs.land().catch(() => undefined);
+				await this.waitSaying({ path }, "the blob writes queued so far, any session's", () => {
+					const pass = land;
+					land = undefined;
+					return pass ? [pass] : [];
+				});
+			}
 		} finally {
-			await (path === undefined ? this.#backend.releasesSettled() : this.#backend.releasesSettledFor(path));
+			if (path === undefined)
+				await this.waitSaying({ path }, "every lease release of the store", () => this.#backend.releasesInFlight());
+			else
+				await this.waitSaying({ path }, "the lease release that covers this path", () => {
+					const release = this.#backend.releaseInFlight(path);
+					return release ? [release] : [];
+				});
 		}
 	}
 
@@ -3846,6 +3861,11 @@ class SqlBlobTier implements SessionBlobTier {
 
 	constructor(backend: SqlSessionStorageBackend) {
 		this.#backend = backend;
+	}
+
+	/** How many blobs wait to land: queued, or failed and queued again. */
+	get queued(): number {
+		return this.#queued.size;
 	}
 
 	store(hash: string, data: Buffer, mimeType: string | undefined): void {
@@ -4260,7 +4280,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	readonly #leasedPaths = new Map<string, LeaseClaim>();
 	/** Claim releases in flight, by session id; a new claim of the id waits for its release. */
 	readonly #releases = new Map<string, Promise<void>>();
-	/** {@link #releases} again, by each path the claim fenced when its release began ({@link releasesSettledFor}). */
+	/** {@link #releases} again, by each path the claim fenced when its release began ({@link releaseInFlight}). */
 	readonly #releasesByPath = new Map<string, Promise<void>>();
 	/**
 	 * Cancels this store's exit release (see {@link #armExitRelease}): set while it holds a lease row, unset once it
@@ -4859,16 +4879,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		while (this.#releases.size > 0) await Promise.allSettled(this.#releases.values());
 	}
 
-	/**
-	 * Resolve once every claim release in flight that fences `path` has finished ({@link releaseInFlight}). Another
-	 * lease's release is not waited for.
-	 */
-	async releasesSettledFor(path: string): Promise<void> {
-		for (;;) {
-			const release = this.releaseInFlight(path);
-			if (!release) return;
-			await release;
-		}
+	/** The claim releases in flight; a drain of the whole store waits until none is left. */
+	releasesInFlight(): Promise<void>[] {
+		return [...this.#releases.values()];
 	}
 
 	/**
