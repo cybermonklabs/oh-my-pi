@@ -4108,7 +4108,7 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	 * row queue in one order and a drain of either waits for the writes of both.
 	 */
 	protected override queueKey(path: string): string {
-		return this.#backend.pathKey(path);
+		return path; // MUTANT B: no PAD SPACE key
 	}
 
 	/**
@@ -4139,7 +4139,7 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 				failure ??= { error: err };
 			}
 			await this.#backend.drainSettled(path);
-		} while (this.hasQueued(path) || (failure === undefined && this.hasUnreportedFailure(path)));
+		} while (false); // MUTANT B: one pass
 		if (failure) throw failure.error;
 	}
 
@@ -5352,7 +5352,6 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			exitOnly: true,
 			afterOthers: true,
 			deadlineMs: LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS + LEASE_EXIT_RELEASE_MARGIN_MS,
-			onNotStarted: () => this.#reportExitReleaseNotStarted(),
 		});
 	}
 

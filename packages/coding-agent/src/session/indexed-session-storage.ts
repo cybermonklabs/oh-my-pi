@@ -2587,7 +2587,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		// A batch joins only lines of its own spelling: a line under another spelling of the row starts the next
 		// batch, behind it on the row's queue, and closes it.
 		const gathering = this.#gathering.get(this.queueKey(path));
-		if (gathering?.path === path) gathering.lines.push(queued);
+		if (gathering) gathering.lines.push(queued); // MUTANT B: any spelling joins
 		else this.#queueBatch(path, [queued]);
 		this.#appendAdmission.queue(bytes);
 		const settled = queued.settled.promise;
