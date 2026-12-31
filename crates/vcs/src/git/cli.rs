@@ -968,6 +968,234 @@ mod tests {
 		}
 	}
 
+	/// A repository with one commit at `dir/source`, and the URL a clone
+	/// reads it by.
+	async fn a_source_repository(dir: &Path) -> String {
+		let source = dir.join("source");
+		std::fs::create_dir(&source).expect("create source");
+		git(&source, &["init", "-q", "-b", "main"]).await;
+		git(&source, &["commit", "-q", "--allow-empty", "-m", "base"]).await;
+		source
+			.to_str()
+			.expect("the temporary directory is Unicode text")
+			.replace('\\', "/")
+	}
+
+	/// git refuses a clone into a directory that holds anything, or into a
+	/// file. What was at the target is the caller's, so the refusal must
+	/// leave it and what it holds. The control: a clone into a target that
+	/// is not there succeeds.
+	#[tokio::test]
+	async fn a_refused_clone_leaves_the_destination_that_was_there() {
+		let temp = tempfile::tempdir().expect("tempdir");
+		let url = a_source_repository(temp.path()).await;
+		let fresh = temp.path().join("fresh");
+		clone(&url, &fresh, &CloneOptions::default(), None)
+			.await
+			.expect("control: a clone into a target that is not there");
+		assert!(fresh.join(".git").is_dir(), "control: the clone left no checkout");
+
+		let occupied = temp.path().join("occupied");
+		std::fs::create_dir(&occupied).unwrap();
+		std::fs::write(occupied.join("caller-owned.txt"), b"the caller's bytes").unwrap();
+		let refused = clone(&url, &occupied, &CloneOptions::default(), None)
+			.await
+			.expect_err("git cloned into a directory that holds a file")
+			.to_string();
+		assert!(refused.contains("already exists"), "git refused for another reason: {refused}");
+		assert_eq!(
+			std::fs::read(occupied.join("caller-owned.txt"))
+				.ok()
+				.as_deref(),
+			Some(&b"the caller's bytes"[..]),
+			"the refused clone removed what the caller had in the destination"
+		);
+
+		let file = temp.path().join("a-file");
+		std::fs::write(&file, b"the caller's file").unwrap();
+		let refused = clone(&url, &file, &CloneOptions::default(), None)
+			.await
+			.expect_err("git cloned over a file")
+			.to_string();
+		assert!(refused.contains("already exists"), "git refused for another reason: {refused}");
+		assert_eq!(
+			std::fs::read(&file).ok().as_deref(),
+			Some(&b"the caller's file"[..]),
+			"the refused clone removed the caller's file"
+		);
+	}
+
+	/// A link at the target to a directory that holds anything is refused
+	/// as that directory is, and the link is the caller's: it must stay.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn a_refused_clone_leaves_a_link_that_was_there() {
+		let temp = tempfile::tempdir().expect("tempdir");
+		let url = a_source_repository(temp.path()).await;
+		let full = temp.path().join("full");
+		std::fs::create_dir(&full).unwrap();
+		std::fs::write(full.join("caller-owned.txt"), b"the caller's bytes").unwrap();
+		let link = temp.path().join("link");
+		std::os::unix::fs::symlink(&full, &link).unwrap();
+
+		clone(&url, &link, &CloneOptions::default(), None)
+			.await
+			.expect_err("git cloned into a link to a directory that holds a file");
+		assert!(
+			std::fs::symlink_metadata(&link).is_ok_and(|meta| meta.file_type().is_symlink()),
+			"the refused clone removed the caller's link"
+		);
+		assert_eq!(
+			std::fs::read(full.join("caller-owned.txt")).ok().as_deref(),
+			Some(&b"the caller's bytes"[..]),
+			"control: the directory behind the link keeps its file"
+		);
+	}
+
+	/// A clone that fails removes what it made and nothing else. Where the
+	/// target was not there, it goes (the control: the cleanup runs); where
+	/// an empty directory was there, it stays, empty. Two failures: git
+	/// cannot read the source, and the pinned commit is not in the clone.
+	#[tokio::test]
+	async fn a_failed_clone_removes_only_the_directory_it_made() {
+		let temp = tempfile::tempdir().expect("tempdir");
+		let url = a_source_repository(temp.path()).await;
+		let missing = temp
+			.path()
+			.join("no-such-source")
+			.to_str()
+			.expect("the temporary directory is Unicode text")
+			.replace('\\', "/");
+		let pinned = CloneOptions {
+			sha: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
+			..CloneOptions::default()
+		};
+		for (case, source, options) in [
+			("unreadable-source", missing.as_str(), CloneOptions::default()),
+			("missing-commit", url.as_str(), pinned),
+		] {
+			let made = temp.path().join(format!("made-{case}"));
+			clone(source, &made, &options, None)
+				.await
+				.expect_err(&format!("{case}: the clone succeeded"));
+			assert!(
+				std::fs::symlink_metadata(&made).is_err(),
+				"control, {case}: the failed clone left the directory it made"
+			);
+
+			let kept = temp.path().join(format!("kept-{case}"));
+			std::fs::create_dir(&kept).unwrap();
+			clone(source, &kept, &options, None)
+				.await
+				.expect_err(&format!("{case}: the clone succeeded"));
+			assert_eq!(
+				std::fs::read_dir(&kept).map(Iterator::count).ok(),
+				Some(0),
+				"{case}: the failed clone removed the directory that was there, or left something in \
+				 it"
+			);
+		}
+	}
+
+	/// A link at the target to an empty directory is the caller's: git clones
+	/// through it, and when the pinned checkout then fails, the link and the
+	/// directory behind it stay. The control: the clone went through the link.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn a_failed_pinned_clone_through_a_link_to_an_empty_directory_keeps_the_link() {
+		let temp = tempfile::tempdir().expect("tempdir");
+		let url = a_source_repository(temp.path()).await;
+		let dir = temp.path().join("empty");
+		std::fs::create_dir(&dir).unwrap();
+		let link = temp.path().join("link");
+		std::os::unix::fs::symlink(&dir, &link).unwrap();
+		let pinned = CloneOptions {
+			sha: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
+			..CloneOptions::default()
+		};
+		let err = clone(&url, &link, &pinned, None)
+			.await
+			.expect_err("a pinned clone of a commit the source lacks succeeded")
+			.to_string();
+		assert!(err.contains("failed to checkout"), "control: the clone itself failed: {err}");
+		assert!(
+			std::fs::symlink_metadata(&link).is_ok_and(|meta| meta.file_type().is_symlink()),
+			"the failed clone removed the caller's link"
+		);
+		assert!(dir.is_dir(), "the failed clone removed the directory behind the link");
+	}
+
+	/// A url git reads as an option must reach git as the source it is.
+	/// Read as `--bare`, `git clone` took the caller's checkout at the target
+	/// as its source and cloned it beside the target; the pinned checkout
+	/// then failed in the caller's checkout, and the clean-up removed it.
+	/// The control: the caller's checkout is a repository git reads.
+	#[tokio::test]
+	async fn a_failed_pinned_clone_whose_url_reads_as_an_option_leaves_the_caller_checkout() {
+		let temp = tempfile::tempdir().expect("tempdir");
+		let checkout = temp.path().join("checkout");
+		std::fs::create_dir(&checkout).unwrap();
+		git(&checkout, &["init", "-q", "-b", "main"]).await;
+		std::fs::write(checkout.join("caller-owned.txt"), b"the caller's bytes").unwrap();
+		git(&checkout, &["add", "caller-owned.txt"]).await;
+		git(&checkout, &["commit", "-q", "-m", "caller"]).await;
+		assert_eq!(
+			git(&checkout, &["rev-parse", "--is-inside-work-tree"]).await,
+			"true",
+			"control: the caller's checkout"
+		);
+
+		let pinned = CloneOptions {
+			sha: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
+			..CloneOptions::default()
+		};
+		clone("--bare", &checkout, &pinned, None)
+			.await
+			.expect_err("a pinned clone of the source --bare succeeded");
+		assert_eq!(
+			std::fs::read(checkout.join("caller-owned.txt"))
+				.ok()
+				.as_deref(),
+			Some(&b"the caller's bytes"[..]),
+			"the failed clone removed the caller's checkout"
+		);
+		assert!(checkout.join(".git").is_dir(), "the failed clone removed the caller's .git");
+	}
+
+	/// git is given the target as text. A target whose name is not UTF-8
+	/// reached git as another name (U+FFFD for the byte), git cloned there,
+	/// the pinned checkout then failed in the caller's directory, and the
+	/// clean-up removed it. The control: the caller's directory holds its
+	/// file before the call.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn a_failed_pinned_clone_into_a_name_that_is_not_utf8_leaves_the_caller_directory() {
+		use std::os::unix::ffi::OsStrExt;
+		let temp = tempfile::tempdir().expect("tempdir");
+		let url = a_source_repository(temp.path()).await;
+		let caller = temp
+			.path()
+			.join(std::ffi::OsStr::from_bytes(b"caller-\xff"));
+		std::fs::create_dir(&caller).unwrap();
+		std::fs::write(caller.join("caller-owned.txt"), b"the caller's bytes").unwrap();
+		assert!(caller.join("caller-owned.txt").is_file(), "control: the caller's file");
+
+		let pinned = CloneOptions {
+			sha: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
+			..CloneOptions::default()
+		};
+		clone(&url, &caller, &pinned, None)
+			.await
+			.expect_err("a pinned clone of a commit the source lacks succeeded");
+		assert_eq!(
+			std::fs::read(caller.join("caller-owned.txt"))
+				.ok()
+				.as_deref(),
+			Some(&b"the caller's bytes"[..]),
+			"the failed clone removed what the caller had in a directory whose name is not UTF-8"
+		);
+	}
+
 	#[cfg(unix)]
 	struct PipeHolder(tempfile::TempDir);
 
