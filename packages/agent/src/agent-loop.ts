@@ -1968,6 +1968,10 @@ async function runLoopBody(
 					stream.push({ type: "message_start", message: snapshotAssistantMessage(message) });
 					stream.push({ type: "message_end", message: snapshotAssistantMessage(message) });
 				}
+				// Take the calls the stream prepared off the reply now, before any branch below: the session keeps the
+				// reply, so an entry left on it (a reply a hook aborted, calls skipped, a throw) would stay as long.
+				const streamedDispatch = preparedDispatchByMessage.get(message);
+				preparedDispatchByMessage.delete(message);
 				newMessages.push(message);
 				answeredInRun = true;
 				pausedOnRoute = false;
@@ -2136,6 +2140,7 @@ async function runLoopBody(
 						telemetry,
 						invokeAgentSpan,
 						[...liveAccepted, ...liveDeferred],
+						streamedDispatch,
 					);
 					toolResults.push(...executionResult.toolResults);
 					// A tool that began executing is progress.
@@ -2916,9 +2921,6 @@ async function streamAssistantResponse(
 						const preparedDispatch = finalToolCallsCanDispatch
 							? await prepareToolCallDispatch(finalMessage, context, config, requestSignal)
 							: undefined;
-						if (preparedDispatch?.size) {
-							preparedDispatchByMessage.set(finalMessage, preparedDispatch);
-						}
 						if (speculationCoordinator) {
 							if (!finalToolCallsCanDispatch || !preparedDispatch) {
 								await speculationCoordinator.close("final message cannot reach tool dispatch");
@@ -2942,6 +2944,8 @@ async function streamAssistantResponse(
 						await finishChat(finalMessage);
 						speculationSettled = true;
 						providerStreamSettled = true;
+						// Handed to the caller, which takes it as soon as this returns.
+						if (preparedDispatch?.size) preparedDispatchByMessage.set(finalMessage, preparedDispatch);
 						return finalMessage;
 					}
 					if (requestSignal?.aborted) {
@@ -3183,9 +3187,6 @@ async function streamAssistantResponse(
 				const preparedDispatch = finalToolCallsCanDispatch
 					? await prepareToolCallDispatch(trailing, context, config, requestSignal)
 					: undefined;
-				if (preparedDispatch?.size) {
-					preparedDispatchByMessage.set(trailing, preparedDispatch);
-				}
 				if (speculationCoordinator) {
 					if (!finalToolCallsCanDispatch || !preparedDispatch) {
 						await speculationCoordinator.close("final message cannot reach tool dispatch");
@@ -3207,6 +3208,8 @@ async function streamAssistantResponse(
 				await finishChat(trailing);
 				speculationSettled = true;
 				providerStreamSettled = true;
+				// Handed to the caller, which takes it as soon as this returns.
+				if (preparedDispatch?.size) preparedDispatchByMessage.set(trailing, preparedDispatch);
 				return trailing;
 			} catch (error) {
 				if (!speculationSettled) {
@@ -3444,9 +3447,12 @@ interface PreparedToolCall {
 /**
  * Prepare results computed in the stream-done branch (before `message_start`/
  * `message_end`) so a `beforeToolCall` args revision is baked into the message
- * every consumer snapshots. `executeToolCalls` consumes them; a message that
- * bypassed the streamed path (e.g. Harmony-recovered) is prepared at dispatch
- * time instead.
+ * every consumer snapshots. `streamAssistantResponse` sets an entry as its last
+ * step, and the agent loop takes it off as soon as the call returns, before it
+ * decides whether the calls run, and hands it to `executeToolCalls`: the session
+ * keeps every message, so an entry left on one would stay as long. A message
+ * that bypassed the streamed path (Harmony-recovered, or a resumed tail) is
+ * prepared at dispatch time instead.
  */
 const preparedDispatchByMessage = new WeakMap<AssistantMessage, Map<string, PreparedToolCall>>();
 
@@ -3822,6 +3828,8 @@ async function executeToolCalls(
 	// Steering the provider took off the queue during the response that emitted
 	// this batch; it injects at this batch's boundary like queued steering.
 	liveSteering: readonly AgentMessage[],
+	// The calls the reply's stream already prepared (validation + `beforeToolCall`), taken off the reply by the loop.
+	streamedDispatch?: Map<string, PreparedToolCall>,
 ): Promise<{
 	toolResults: ToolResultMessage[];
 	additionalContext?: string;
@@ -3884,8 +3892,7 @@ async function executeToolCalls(
 	// `message_end`, so hook revisions are already part of the message; anything
 	// that bypassed the streamed path is prepared here instead.
 	const preparedDispatch =
-		preparedDispatchByMessage.get(assistantMessage) ??
-		(await prepareToolCallDispatch(assistantMessage, currentContext, config, signal));
+		streamedDispatch ?? (await prepareToolCallDispatch(assistantMessage, currentContext, config, signal));
 	const speculationCoordinator = SpeculativeOperationCoordinator.take(assistantMessage);
 
 	const records = toolCalls.map(toolCall => {
