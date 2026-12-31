@@ -12653,9 +12653,9 @@ export class SessionManager {
 	}
 
 	/**
-	 * Append copies to the current leaf in order, with fresh ids, parents and runtimes; keep timestamps,
-	 * usage and cache-refresh state. `copyOf` always names the first original, so journal-wide totals
-	 * count a logical call once while branch readers retain its active copy.
+	 * Append copies to the current leaf in order, with fresh ids, parents and runtimes, each selecting itself (no
+	 * `activeLeafId`); keep timestamps, usage and cache-refresh state. `copyOf` always names the first original, so
+	 * journal-wide totals count a logical call once while branch readers retain its active copy.
 	 *
 	 * References follow the copied branch: labels mark their target's copy, a shake shortens the copies of
 	 * the entries it names, a served fallback names its model change's copy, and compactions keep the region
@@ -12674,6 +12674,9 @@ export class SessionManager {
 			copyIds.set(entry.id, id);
 			firstCopyId ??= id;
 			const copy = { ...entry, id, parentId, runtime, copyOf: entry.copyOf ?? entry.id };
+			// A copy goes on the current leaf and selects itself. The original's `activeLeafId` names the leaf of the branch
+			// it was written beside, which can be an entry the caller has just taken off: replayed, it would select that one.
+			delete copy.activeLeafId;
 			if (copy.type === "label") copy.targetId = copyIds.get(copy.targetId) ?? copy.targetId;
 			if (copy.type === "custom" && copy.customType === SHAKE_DELTA_TYPE)
 				copy.data = copiedShakeData(copy.data, copyIds);
