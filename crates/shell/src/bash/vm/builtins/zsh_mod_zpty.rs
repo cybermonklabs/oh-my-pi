@@ -702,7 +702,10 @@ fn parse_error(ctx: &mut Ctx<'_, '_>, src: &[u8]) -> Result<Option<ParseError>, 
 /// zsh `ptywrite`: the strings, separated by spaces, with a newline
 /// unless `-n`; without strings, standard input to its end. zsh's
 /// `ptywritestr` fails on an empty string (it wrote nothing): the write
-/// stops there with status 1.
+/// stops there with status 1. Standard input past
+/// [`EngineConfig::input_limit`](crate::bash::EngineConfig::input_limit)
+/// is not written at all: the write fails with the limit's message and
+/// status 1 (zsh streams its input and has no such limit).
 fn ptywrite(ctx: &mut Ctx<'_, '_>, cmd: &PtyCmd, args: &[BString], nonl: bool) -> R {
 	if args.is_empty() {
 		let input = Probe::Input {
@@ -715,8 +718,17 @@ fn ptywrite(ctx: &mut Ctx<'_, '_>, cmd: &PtyCmd, args: &[BString], nonl: bool) -
 			squeeze_nul: false,
 			span_parts:  false,
 		};
-		if let ProbeResult::Input { data, .. } = ctx.probe(input)? {
-			ctx.out_fd(cmd.fd, &data);
+		match ctx.probe(input)? {
+			ProbeResult::Input { data, .. } => ctx.out_fd(cmd.fd, &data),
+			// Nothing was written. Status 0 would tell the caller the bytes
+			// went, and it would wait for the reply to a command it never
+			// sent.
+			ProbeResult::Bytes(Err(msg)) => {
+				ctx.usage(msg.to_string());
+				return done(1);
+			},
+			// An input probe answers nothing else; nothing was written.
+			_ => return done(1),
 		}
 		return done(0);
 	}
