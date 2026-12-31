@@ -15,7 +15,6 @@
  */
 import { subprocessToolRegistry } from "./subprocess-tool-registry";
 import { isTaskToolDetails } from "./task-details";
-import * as path from "node:path";
 import type {
 	AgentTool,
 	AgentToolResult,

@@ -184,10 +184,6 @@ async function waitUntil(what: string, done: () => boolean, deadlineMs = STEP_DE
 	}
 }
 
-function noSubagentRunning(): boolean {
-	return subagentRefs().every(ref => ref.status !== "running");
-}
-
 function allParked(): boolean {
 	const subs = subagentRefs();
 	return subs.length > 0 && subs.every(ref => ref.status === "parked" && ref.session === null);
