@@ -78,6 +78,7 @@ import malformedFunctionCallRetryTemplate from "../prompts/system/malformed-func
 import schemaEnforcementRetryTemplate from "../prompts/system/schema-enforcement-retry.md" with { type: "text" };
 import modelFallbackNoticeTemplate from "../prompts/system/model-fallback-notice.md" with { type: "text" };
 import preciseModeContinueTemplate from "../prompts/system/precise-mode-continue.md" with { type: "text" };
+import rateLimitContinueTemplate from "../prompts/system/rate-limit-continue.md" with { type: "text" };
 import streamStallContinueTemplate from "../prompts/system/stream-stall-continue.md" with { type: "text" };
 import unexpectedStopRetryTemplate from "../prompts/system/unexpected-stop-retry.md" with { type: "text" };
 import { AUTO_THINKING } from "../thinking/levels";
@@ -728,7 +729,22 @@ type RetryPolicyOptions = {
 	fireworksFastFallback?: boolean;
 	hardErrorFallback?: boolean;
 	preserveFailedTurn?: boolean;
+	/**
+	 * A rate limit cut the reply after its text rendered ({@link TurnRecovery.isCommittedTextRateLimit}): the turn
+	 * stays, and once the wait is over, or on the next model, the answer goes on from where it stopped.
+	 */
+	continueCommittedText?: boolean;
 };
+
+/** Whether `message` holds visible text and nothing a continuation could repeat: no tool call, image or server tool. */
+function isTextOnlyTurn(message: AssistantMessage): boolean {
+	let hasText = false;
+	for (const block of message.content) {
+		if (block.type === "toolCall" || block.type === "image" || block.type === "anthropicServerTool") return false;
+		if (block.type === "text" && hasNonWhitespace(block.text)) hasText = true;
+	}
+	return hasText;
+}
 
 type UsageLimitOutcome = {
 	switchedCredential: boolean;
@@ -1514,12 +1530,7 @@ export class TurnRecovery {
 		}
 		if (!this.autoRetryEnabled || this.#host.abortInProgress() || this.#host.isDisposed()) return false;
 		if (this.#host.textOutput() === "buffered") return false;
-		let hasText = false;
-		for (const block of message.content) {
-			if (block.type === "toolCall" || block.type === "image" || block.type === "anthropicServerTool") return false;
-			if (block.type === "text" && hasNonWhitespace(block.text)) hasText = true;
-		}
-		if (!hasText) return false;
+		if (!isTextOnlyTurn(message)) return false;
 
 		this.#streamStallContinueCount++;
 		if (this.#streamStallContinueCount > STREAM_STALL_CONTINUE_MAX_RETRIES) {
@@ -1549,6 +1560,20 @@ export class TurnRecovery {
 			generation: this.#host.promptGeneration(),
 		});
 		return true;
+	}
+
+	/**
+	 * A rate limit that ended a turn after its text rendered: a text-only turn, or one whose tool calls all have
+	 * results, a real one for a call that ran and an `executed: false` one for a call that did not. Its text is shown
+	 * and its calls may have run, so {@link isRetryableError} refuses to send it again; {@link handleRetryableError}
+	 * with `continueCommittedText` keeps it and goes on from there.
+	 */
+	isCommittedTextRateLimit(message: AssistantMessage): boolean {
+		if (message.stopReason !== "error" || message.errorStatus !== 429) return false;
+		if (AIError.is(this.#classifyRetryMessage(message), AIError.Flag.UsageLimit)) return false;
+		if (!this.autoRetryEnabled || this.#host.abortInProgress() || this.#host.isDisposed()) return false;
+		if (this.#host.textOutput() === "buffered") return false;
+		return isTextOnlyTurn(message) || this.#toolCallsResolved(message);
 	}
 
 	/** Removes a persisted failed assistant turn after its persistence slot settles ({@link discardAssistantTurn}). */
@@ -3085,24 +3110,27 @@ export class TurnRecovery {
 		// race, so unmarked MCP/todo blocks can continue once every emitted
 		// call has a matching result. A reasonless abort ends the turn and
 		// the agent loop pairs leftover calls with `executed: false`.
-		const resolvedToolCallIds: string[] = [];
+		if (!this.#toolCallsResolved(message)) return undefined;
+		return reasonlessAbort ? "reasonless-abort" : "stream-stall";
+	}
+
+	/** Whether `message` emitted tool calls and every one of them has a result after it in the live context. */
+	#toolCallsResolved(message: AssistantMessage): boolean {
+		const unresolvedToolCallIds = new Set<string>();
 		for (const block of message.content) {
-			if (block.type !== "toolCall") continue;
-			resolvedToolCallIds.push(block.id);
+			if (block.type === "toolCall") unresolvedToolCallIds.add(block.id);
 		}
-		if (resolvedToolCallIds.length === 0) return undefined;
+		if (unresolvedToolCallIds.size === 0) return false;
 
 		const messages = expandLeftOutTurns(this.#host.agent.state.messages);
 		const assistantIndex = this.#assistantIndex(messages, message);
-		if (assistantIndex < 0) return undefined;
+		if (assistantIndex < 0) return false;
 
-		const unresolvedToolCallIds = new Set(resolvedToolCallIds);
 		for (let i = assistantIndex + 1; i < messages.length; i++) {
 			const candidate = messages[i];
 			if (candidate.role === "toolResult") unresolvedToolCallIds.delete(candidate.toolCallId);
 		}
-		if (unresolvedToolCallIds.size > 0) return undefined;
-		return reasonlessAbort ? "reasonless-abort" : "stream-stall";
+		return unresolvedToolCallIds.size === 0;
 	}
 
 	/**
@@ -4714,6 +4742,7 @@ export class TurnRecovery {
 			this.#sessionLeftProvider(requestProvider, message, model);
 		const preserveFailedTurn =
 			options?.preserveFailedTurn === true ||
+			options?.continueCommittedText === true ||
 			(!schemaEnforcementFailure &&
 				(classifierRefusal || AIError.is(id, AIError.Flag.MalformedFunctionCall) || AIError.retriable(id)) &&
 				this.#unexecutedToolCallsReplaySafe(message));
@@ -5377,9 +5406,14 @@ export class TurnRecovery {
 		// tail after the backoff (covering rebuilds during the sleep too) and
 		// strip a still-failed assistant tail by position. Never when preserving
 		// the failed turn — the kept turn ends in synthetic tool results that
-		// continue() accepts — and never once a newer prompt owns the session.
-		if (!preserveFailedTurn && this.#host.promptGeneration() === generation) {
-			this.#stripFailedAssistantTail();
+		// continue() accepts, or in the reminder below — and never once a newer
+		// prompt owns the session.
+		if (this.#host.promptGeneration() === generation) {
+			if (!preserveFailedTurn) {
+				this.#stripFailedAssistantTail();
+			} else if (options?.continueCommittedText && isTextOnlyTurn(message)) {
+				this.#continueFrom(prompt.render(rateLimitContinueTemplate, { retryCount: this.#retryAttempt, maxRetries }));
+			}
 		}
 
 		const continuation = ++this.#retryContinuation;

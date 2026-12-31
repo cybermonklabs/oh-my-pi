@@ -1,7 +1,8 @@
 /**
  * A gateway answers a request it cannot serve now with a 429 that states its wait (`retry-after`) and carries
  * `x-should-retry: false`: no replay before that wait. A turn whose model has no fallback waits it out and is
- * served; a turn with a chain goes on to the next model at once.
+ * served; a turn with a chain goes on to the next model at once. A limit can also cut a reply that has begun: its
+ * visible text stays, and the answer goes on from there.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
@@ -96,6 +97,20 @@ const REPLIES: Record<Api, (model: string, text: string) => string> = {
 	},
 };
 
+/** The frame each API reports a rate limit with once its stream has begun. */
+const LIMIT_FRAMES: Record<Api, string> = {
+	"anthropic-messages": `event: error\ndata: ${JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "Number of request tokens has exceeded your rate limit" } })}\n\n`,
+	"openai-responses": `event: response.failed\ndata: ${JSON.stringify({ type: "response.failed", response: { id: "resp_1", object: "response", status: "failed", output: [], error: { code: "rate_limit_exceeded", message: "Rate limit reached for requests" } } })}\n\n`,
+	"openai-completions": `data: ${JSON.stringify({ error: { message: "Rate limit reached for requests", type: "rate_limit_error", code: 429 } })}\n\n`,
+};
+
+/** A reply of `model` that shows `text` and is then cut by a rate limit. */
+function cutReply(api: Api, model: string, text: string): Response {
+	const whole = REPLIES[api](model, text);
+	const end = whole.indexOf("\n\n", whole.indexOf(text)) + 2;
+	return new Response(whole.slice(0, end) + LIMIT_FRAMES[api], { headers: { "content-type": "text/event-stream" } });
+}
+
 const cleanups: (() => Promise<void> | void)[] = [];
 
 afterEach(async () => {
@@ -109,11 +124,14 @@ afterEach(async () => {
 /** One prompt to the primary; `answer` refuses its `n`th request, or serves it when it returns undefined. */
 async function runTurn(api: Api, answer: (n: number) => Response | undefined, settings: Record<string, unknown> = {}) {
 	const requests: string[] = [];
+	const bodies: string[] = [];
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
 		async fetch(request) {
-			const { model } = (await request.json()) as { model: string };
+			const body = await request.text();
+			bodies.push(body);
+			const { model } = JSON.parse(body) as { model: string };
 			requests.push(model);
 			const refused = model === PRIMARY ? answer(requests.filter(asked => asked === PRIMARY).length) : undefined;
 			return (
@@ -183,8 +201,11 @@ async function runTurn(api: Api, answer: (n: number) => Response | undefined, se
 	await session.prompt("Summarize the repository");
 	await session.waitForIdle();
 	const last = session.agent.state.messages.at(-1) as AssistantMessage;
+	const replies = session.agent.state.messages.filter(message => message.role === "assistant") as AssistantMessage[];
 	return {
 		requests,
+		bodies,
+		texts: replies.map(reply => reply.content.map(block => (block.type === "text" ? block.text : "")).join("")),
 		announced,
 		ends,
 		waitedSeconds: Math.round(waits.mock.calls.reduce((total, call) => total + Number(call[0]), 0) / 1_000),
@@ -234,5 +255,41 @@ describe.each(APIS)("a gateway's rate limit with x-should-retry: false on %s", a
 	])("sends no replay of %s", async (_name, refused) => {
 		const turn = await runTurn(api, refused);
 		expect(turn).toMatchObject({ requests: [PRIMARY], announced: [], waitedSeconds: 0, stopReason: "error" });
+	});
+});
+
+describe.each(APIS)("a rate limit that cuts a reply after its text rendered on %s", api => {
+	const BEGUN = "The repository holds three";
+
+	it("keeps the text, waits and goes on from there on the same model", async () => {
+		const turn = await runTurn(api, n => (n === 1 ? cutReply(api, PRIMARY, BEGUN) : undefined));
+		expect(turn).toMatchObject({
+			requests: [PRIMARY, PRIMARY],
+			texts: [BEGUN, `served by ${PRIMARY}`],
+			stopReason: "stop",
+		});
+		expect(turn.waitedSeconds).toBeGreaterThan(0);
+		expect(turn.ends).toMatchObject([{ success: true }]);
+		// The second request carries what the user has seen, then the request to go on from there.
+		const begun = turn.bodies[1]!.indexOf(BEGUN);
+		expect(begun).toBeGreaterThan(-1);
+		expect(turn.bodies[1]!.indexOf("Continue exactly where it stopped")).toBeGreaterThan(begun);
+	});
+
+	it("lets the next model of a chain go on from there", async () => {
+		const turn = await runTurn(api, () => cutReply(api, PRIMARY, BEGUN), CHAIN);
+		expect(turn).toMatchObject({
+			requests: [PRIMARY, FALLBACK],
+			texts: [BEGUN, `served by ${FALLBACK}`],
+			stopReason: "stop",
+		});
+	});
+
+	it("ends with what was shown once the session's own retries are spent, or when retry is off", async () => {
+		const spent = await runTurn(api, () => cutReply(api, PRIMARY, BEGUN), { "retry.maxRetries": 1 });
+		expect(spent).toMatchObject({ requests: [PRIMARY, PRIMARY], texts: [BEGUN, BEGUN], stopReason: "error" });
+		vi.restoreAllMocks();
+		const off = await runTurn(api, () => cutReply(api, PRIMARY, BEGUN), { "retry.enabled": false });
+		expect(off).toMatchObject({ requests: [PRIMARY], texts: [BEGUN], stopReason: "error" });
 	});
 });

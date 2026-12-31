@@ -68,6 +68,7 @@
 
 ### Fixed
 
+- A rate limit that cuts a reply after its first visible text keeps that text, waits or changes the model, and goes on from there, instead of ending the turn with an error
 - `gh` and `glab` get the environment of the moment they run, so a variable that a session hook set, such as `OMP_SESSION_ID`, reaches them
 - A subagent revived from its transcript has its session's Hindsight or Mnemopi memory again, so `recall`, `retain` and `reflect` work in it
 - A turn whose model has no fallback waits out a gateway's 429 that states its wait and carries `x-should-retry: false`, instead of ending after one request
