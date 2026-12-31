@@ -3083,7 +3083,7 @@ export class SessionManager {
 	#notifyPersistenceErrorObservers(error: Error, batch: AtomicEntryBatch | undefined): void {
 		if (batch) batch.reportedLive = true;
 		for (const observer of this.#persistenceErrorCallbacks) {
-			this.#invokePersistenceObserver(() => observer(error, batch), undefined);
+			this.#invokePersistenceObserver(() => observer(error, undefined), undefined);
 		}
 	}
 
@@ -11401,7 +11401,7 @@ export class SessionManager {
 		this.#persistenceErrorCallbacks.add(cb);
 		const latched = this.getPersistenceFailure();
 		const batch = this.#diskFailureBatch;
-		if (latched) this.#invokePersistenceObserver(() => cb(latched, batch), undefined);
+		if (latched) this.#invokePersistenceObserver(() => cb(latched, undefined), undefined);
 		return () => {
 			this.#persistenceErrorCallbacks.delete(cb);
 		};
