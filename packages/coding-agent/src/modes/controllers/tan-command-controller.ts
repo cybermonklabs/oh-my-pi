@@ -263,7 +263,8 @@ export class TanCommandController {
 		using card = this.ctx.dispatchTangent(trimmedWork, startTime);
 
 		await this.ctx.sessionManager.ensureOnDisk();
-		await this.ctx.sessionManager.flush();
+		// The clone is read from the session file: every write queued on it, a later one too, lands first.
+		await this.ctx.sessionManager.flush({ untilIdle: true });
 
 		// The clone's transcript nests beside the parent's task subagents, so its id
 		// comes from the same allocator; registry ids cover agents not yet on disk.
