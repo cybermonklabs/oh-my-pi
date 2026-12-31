@@ -2765,7 +2765,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 						}
 						break None;
 					}
-					if let Some(run) = search.and_then(|s| s.run) {
+					if let Some(run) = search.and_then(|s| s.run.filter(|_| false)) {
 						sc.exec.as_mut().expect("exec").target = Some(Target::External(run));
 						break None;
 					}
