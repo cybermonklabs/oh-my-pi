@@ -104,7 +104,11 @@ import type { PromptCacheStatus } from "../modes/view-model/status-line/host";
 import type { ModelRegistry } from "../config/model-registry";
 import { CHAT_MODEL_ROLE_IDS } from "../config/model-roles";
 import type { Settings } from "../config/settings";
-import type { ExtensionRunner, SessionBeforeCompactResult } from "../extensibility/extensions";
+import type {
+	ExtensionRunner,
+	SessionBeforeCompactEvent,
+	SessionBeforeCompactResult,
+} from "../extensibility/extensions";
 import type { CompactOptions, ContextUsage } from "../extensibility/extensions/types";
 import type { GoalModeState } from "../goals/state";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
@@ -238,6 +242,29 @@ const COMPACTION_CHECK_VETOED: CompactionCheckResult = {
 	continuationScheduled: false,
 	vetoedByHook: true,
 };
+
+/**
+ * The `session_before_compact` hooks' answer, read while the compaction's signal was live: `no hooks` when no
+ * extension handles the event (nothing ran, and nothing was read); `aborted` when the abort landed before every
+ * field of it was read, else the hook's cancel, or the compaction it supplied, copied.
+ */
+type BeforeCompactAnswer =
+	| { kind: "no hooks" }
+	| { kind: "aborted" }
+	| { kind: "cancel" }
+	| { kind: "continue"; compaction: CompactionResult | undefined };
+
+/** Every field of a hook's compaction that maintenance reads. */
+const HOOK_COMPACTION_FIELDS = [
+	"summary",
+	"shortSummary",
+	"firstKeptEntryId",
+	"tokensBefore",
+	"details",
+	"preserveData",
+	"providerReplayThroughEntryId",
+] as const satisfies readonly (keyof CompactionResult)[];
+
 const COMPACTION_CHECK_CONTINUATION: CompactionCheckResult = {
 	continuationScheduled: true,
 };
@@ -2306,23 +2333,22 @@ export class SessionMaintenance {
 			let preserveData: Record<string, unknown> | undefined;
 			let providerReplayThroughEntryId: string | undefined;
 
-			if (this.#host.extensionRunner?.hasHandlers("session_before_compact")) {
-				const result = (await this.#host.extensionRunner.emit({
-					type: "session_before_compact",
-					preparation,
-					branchEntries: pathEntries,
-					customInstructions,
-					signal: compactionSignal,
-				})) as SessionBeforeCompactResult | undefined;
-
-				if (result?.cancel) {
-					throw new CompactionCancelledError();
-				}
-
-				if (result?.compaction) {
-					hookCompaction = result.compaction;
-					fromExtension = true;
-				}
+			const hook = await this.#askBeforeCompactHooks({
+				preparation,
+				branchEntries: pathEntries,
+				customInstructions,
+				signal: compactionSignal,
+			});
+			// An abort a getter queued lands after the hooks' last check, before this resumes: it cancels too, so the
+			// `session.compacting` hook below never starts after the abort. With no hook, the steps below report an
+			// abort as before.
+			if (hook.kind === "aborted" || (hook.kind !== "no hooks" && compactionSignal.aborted)) {
+				throw new CompactionCancelledError(undefined, { cause: compactionSignal.reason });
+			}
+			if (hook.kind === "cancel") throw new CompactionCancelledError();
+			if (hook.kind === "continue" && hook.compaction) {
+				hookCompaction = hook.compaction;
+				fromExtension = true;
 			}
 
 			const compactionPrep = await this.#prepareCompactionFromHooks(preparation, hookCompaction, compactionSignal);
@@ -2743,19 +2769,17 @@ export class SessionMaintenance {
 		};
 		let hookCompaction: CompactionResult | undefined;
 		let fromExtension = false;
-		if (this.#host.extensionRunner?.hasHandlers("session_before_compact")) {
-			const hookResult = (await this.#host.extensionRunner.emit({
-				type: "session_before_compact",
-				preparation,
-				branchEntries: entries,
-				customInstructions: undefined,
-				signal: signal,
-			})) as SessionBeforeCompactResult | undefined;
-			if (hookResult?.cancel) throw new CompactionCancelledError();
-			if (hookResult?.compaction) {
-				hookCompaction = hookResult.compaction;
-				fromExtension = true;
-			}
+		const hook = await this.#askBeforeCompactHooks({
+			preparation,
+			branchEntries: entries,
+			customInstructions: undefined,
+			signal,
+		});
+		if (hook.kind === "cancel") throw new CompactionCancelledError();
+		// An abort (`aborted`) is the signal's: `throwIfSuperseded` reports it.
+		if (hook.kind === "continue" && hook.compaction) {
+			hookCompaction = hook.compaction;
+			fromExtension = true;
 		}
 		throwIfSuperseded();
 		const prepared = await this.#prepareCompactionFromHooks(preparation, hookCompaction, signal);
@@ -2859,31 +2883,29 @@ export class SessionMaintenance {
 
 			let hookCompaction: CompactionResult | undefined;
 			let fromExtension = false;
-			if (this.#host.extensionRunner?.hasHandlers("session_before_compact")) {
-				const hookResult = (await this.#host.extensionRunner.emit({
-					type: "session_before_compact",
-					preparation,
-					branchEntries: this.#host.sessionManager.getModelBranch(),
-					customInstructions: undefined,
-					signal: controller.signal,
-				})) as SessionBeforeCompactResult | undefined;
-				if (hookResult?.cancel) {
-					await emitAuto(
-						{
-							type: "auto_compaction_end",
-							action: "context-full",
-							result: undefined,
-							aborted: true,
-							willRetry: false,
-						},
-						detachPostCommit,
-					);
-					return COMPACTION_CHECK_NONE;
-				}
-				if (hookResult?.compaction) {
-					hookCompaction = hookResult.compaction;
-					fromExtension = true;
-				}
+			const hook = await this.#askBeforeCompactHooks({
+				preparation,
+				branchEntries: this.#host.sessionManager.getModelBranch(),
+				customInstructions: undefined,
+				signal: controller.signal,
+			});
+			if (hook.kind === "cancel") {
+				await emitAuto(
+					{
+						type: "auto_compaction_end",
+						action: "context-full",
+						result: undefined,
+						aborted: true,
+						willRetry: false,
+					},
+					detachPostCommit,
+				);
+				return COMPACTION_CHECK_NONE;
+			}
+			// An abort (`aborted`) is the signal's: the check below reports it.
+			if (hook.kind === "continue" && hook.compaction) {
+				hookCompaction = hook.compaction;
+				fromExtension = true;
 			}
 			if (controller.signal.aborted || !this.#usesExperimentalContextManagement()) {
 				await emitAuto(
@@ -5710,6 +5732,47 @@ export class SessionMaintenance {
 		};
 	}
 
+	/**
+	 * Emits `session_before_compact` and reads the hooks' answer while the event's signal is live. The answer is
+	 * extension code (its fields can be getters), so once the abort lands, in a hook or in one of those getters, no
+	 * further field of it is read and the answer is `aborted`. An error after the abort is the abort's, wherever it is
+	 * thrown (a getter maintenance reads here, or one the extension runner reads before it returns): the answer is
+	 * `aborted` and the error is logged as a warning. Each field is read once, `cancel` first, and a hook's compaction
+	 * is copied field by field, so no later step reads the hook's object. The caller checks the signal again once this
+	 * returns: an abort queued in a getter (a microtask) lands only after the last check here.
+	 */
+	async #askBeforeCompactHooks(event: Omit<SessionBeforeCompactEvent, "type">): Promise<BeforeCompactAnswer> {
+		const runner = this.#host.extensionRunner;
+		if (!runner?.hasHandlers("session_before_compact")) return { kind: "no hooks" };
+		const { signal } = event;
+		try {
+			const answer = (await runner.emit({
+				type: "session_before_compact",
+				...event,
+			})) as SessionBeforeCompactResult | undefined;
+			if (signal.aborted) return { kind: "aborted" };
+			if (!answer) return { kind: "continue", compaction: undefined };
+			const cancel = answer.cancel;
+			if (signal.aborted) return { kind: "aborted" };
+			if (cancel) return { kind: "cancel" };
+			const hookCompaction = answer.compaction;
+			if (signal.aborted) return { kind: "aborted" };
+			if (!hookCompaction) return { kind: "continue", compaction: undefined };
+			const compaction: Record<string, unknown> = {};
+			for (const field of HOOK_COMPACTION_FIELDS) {
+				compaction[field] = hookCompaction[field];
+				if (signal.aborted) return { kind: "aborted" };
+			}
+			return { kind: "continue", compaction: compaction as unknown as CompactionResult };
+		} catch (error) {
+			if (!signal.aborted) throw error;
+			logger.warn("A session_before_compact hook's answer failed after the compaction's abort; it is cancelled", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return { kind: "aborted" };
+		}
+	}
+
 	async #prepareCompactionFromHooks(
 		preparation: CompactionPreparation,
 		hookCompaction: CompactionResult | undefined,
@@ -8130,38 +8193,39 @@ export class SessionMaintenance {
 			let codexCompaction: CodexCompactionContext | undefined;
 			let providerReplayThroughEntryId: string | undefined;
 
-			if (this.#host.extensionRunner?.hasHandlers("session_before_compact")) {
-				const hookResult = (await this.#host.extensionRunner.emit({
-					type: "session_before_compact",
-					preparation,
-					branchEntries: pathEntriesForCompaction,
-					customInstructions: undefined,
-					signal: autoCompactionSignal,
-				})) as SessionBeforeCompactResult | undefined;
-
-				if (hookResult?.cancel) {
+			const hook = await this.#askBeforeCompactHooks({
+				preparation,
+				branchEntries: pathEntriesForCompaction,
+				customInstructions: undefined,
+				signal: autoCompactionSignal,
+			});
+			// An abort that landed while the hooks ran or their answer was read, or one a getter queued, which lands
+			// after the hooks' last check: the `session.compacting` hook below never starts after it. With no hook,
+			// the steps below report an abort as before.
+			const hookAborted = hook.kind === "aborted" || (hook.kind !== "no hooks" && autoCompactionSignal.aborted);
+			if (hookAborted || hook.kind === "cancel") {
+				if (!hookAborted) {
 					logger.debug("Automatic compaction vetoed by session_before_compact hook", {
 						reason,
 						phase: options.phase,
 						triggerContextTokens: options.triggerContextTokens,
 					});
-					await emitAuto(
-						{
-							type: "auto_compaction_end",
-							action,
-							result: undefined,
-							aborted: true,
-							willRetry: false,
-						},
-						options.detachPostCommit === true,
-					);
-					return COMPACTION_CHECK_VETOED;
 				}
-
-				if (hookResult?.compaction) {
-					hookCompaction = hookResult.compaction;
-					fromExtension = true;
-				}
+				await emitAuto(
+					{
+						type: "auto_compaction_end",
+						action,
+						result: undefined,
+						aborted: true,
+						willRetry: false,
+					},
+					options.detachPostCommit === true,
+				);
+				return hookAborted ? COMPACTION_CHECK_NONE : COMPACTION_CHECK_VETOED;
+			}
+			if (hook.kind === "continue" && hook.compaction) {
+				hookCompaction = hook.compaction;
+				fromExtension = true;
 			}
 
 			const compactionPrep = await this.#prepareCompactionFromHooks(

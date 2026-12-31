@@ -57,6 +57,7 @@ import { type AgentViewSession, localObfuscator } from "../../session/agent-sess
 import type { SessionOAuthAccountList } from "../../session/agent-session-types";
 import type { AiuTotals } from "../../session/aiu-billing";
 import type { ResetCreditAccountStatus, ResetCreditRedeemOutcome } from "../../session/auth-storage";
+import { describeLostBashResult } from "../../session/bash-runner";
 import { credentialStoreLabel } from "../../session/auth-broker-config";
 import {
 	createForeignSessionStore,
@@ -1909,6 +1910,8 @@ export class SelectorController {
 				requireIdle: true,
 				keepPart: options.part,
 				keepIf: options.keepTurn,
+				// A Bash result an aborted navigation lost is shown below.
+				reportsLostBashResult: true,
 			});
 			// A past `ask` answer is not landed on: its form opens again, and the fresh answer
 			// becomes a sibling branch (issue #5642).
@@ -1922,7 +1925,13 @@ export class SelectorController {
 					allowAskReopen: true,
 					requireIdle: true,
 					reanswerAskResult: reanswer,
+					reportsLostBashResult: true,
 				});
+			}
+			// The cancel stays a cancel; a Bash result its flush lost is named with it, as the append's error is when no
+			// abort lands.
+			if (result.cancelled && result.lostBashResult) {
+				this.ctx.showError(describeLostBashResult(result.lostBashResult));
 			}
 			if (result.aborted) {
 				done();
