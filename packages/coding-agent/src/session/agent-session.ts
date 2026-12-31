@@ -10265,7 +10265,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * head then records as built, and `override` the per-turn override that request sent in place of it. A model
 	 * that reads its input append-only has its head written only once the provider accepts the request that sends
 	 * it ({@link #settleAcceptingHead}); until then the fold stays unwritten, so a request that is rejected, or
-	 * whose payload keeps no prefix, leaves it for the next request to write.
+	 * whose payload keeps no prefix, leaves it for the next request to write. A request to another model leaves such a
+	 * fold unwritten too.
 	 */
 	#writeHead(fold: HeadFold, sent?: readonly string[], override?: readonly string[]): void {
 		const data: PersistedHeadData = {
@@ -10278,8 +10279,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			promptToolNames: fold.promptToolNames,
 		};
 		const model = this.model;
-		if (model && isAppendOnlyModel(model) && fold.modelKey === wireModelKey(model)) {
-			this.#acceptingHead = { fold, data, keepsPrefix: true };
+		const current = model && fold.modelKey === wireModelKey(model) ? model : undefined;
+		const [provider = "", modelId = ""] = fold.modelKey.split("\u0000");
+		if (isAppendOnlyModel(current ?? this.#modelRegistry.find(provider, modelId))) {
+			if (current) this.#acceptingHead = { fold, data, keepsPrefix: true };
+			// A request to another model does not send this fold: it stays in #unpersistedHead for a request that does.
 			return;
 		}
 		if (this.#unpersistedHead === fold) this.#unpersistedHead = undefined;
