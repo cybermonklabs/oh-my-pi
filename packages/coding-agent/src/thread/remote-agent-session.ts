@@ -342,6 +342,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly #listeners = new Set<AgentSessionEventListener>();
 	readonly #runStateListeners = new Set<(state: SessionRunState) => void>();
 	readonly #speculationStateListeners = new Set<() => void>();
+	readonly #wakeStateListeners = new Set<() => void>();
 	#closed: string | undefined;
 
 	constructor(init: RemoteAgentSessionInit) {
@@ -455,6 +456,17 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	get ircWakesPending(): boolean {
 		return this.#state.ircWakesPending;
+	}
+
+	async ircWakesPendingNow(): Promise<boolean> {
+		// Gone with its home worker: nothing there runs a wake any more.
+		if (this.#closed !== undefined) return false;
+		try {
+			return await this.#command("ircWakesPendingNow");
+		} catch (error) {
+			if (error instanceof RpcClosedError) return false;
+			throw error;
+		}
 	}
 
 	get hasPendingWake(): boolean {
@@ -950,6 +962,14 @@ export class RemoteAgentSession implements AgentViewSession {
 		};
 	}
 
+	/** Told when a patch from the home worker changes `ircWakesPending` or the pending wake. */
+	subscribeWakeState(listener: () => void): () => void {
+		this.#wakeStateListeners.add(listener);
+		return () => {
+			this.#wakeStateListeners.delete(listener);
+		};
+	}
+
 	deliverIrcMessage(msg: IrcMessage): Promise<"injected" | "woken"> {
 		return this.#command("deliverIrcMessage", msg);
 	}
@@ -1030,6 +1050,15 @@ export class RemoteAgentSession implements AgentViewSession {
 		if (this.#closed !== undefined) return;
 		this.#state = { ...this.#state, ...patch };
 		if (patch.pendingToolCalls) this.#pendingToolCalls = new Set(patch.pendingToolCalls);
+		if (patch.ircWakesPending !== undefined || patch.pendingWake !== undefined) {
+			notifyObservers(
+				[...this.#wakeStateListeners],
+				listener => listener(),
+				error => {
+					logger.warn("RemoteAgentSession wake-state listener threw", { key: this.instanceKey, error });
+				},
+			);
+		}
 	}
 
 	#emitSpeculationChange(): void {
@@ -1171,6 +1200,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#listeners.clear();
 		this.#runStateListeners.clear();
 		this.#speculationStateListeners.clear();
+		this.#wakeStateListeners.clear();
 	}
 
 	/** A forwarded event as it happened at home: a stream patch applies to the message received last. */
