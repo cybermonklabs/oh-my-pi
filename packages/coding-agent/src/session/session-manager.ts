@@ -9695,7 +9695,7 @@ export class SessionManager {
 					repairError instanceof SessionPersistenceIndeterminateError
 						? repairError
 						: this.#latchIndeterminate(operationError, [toError(repairError)], {
-								repairAttempted: repairing,
+								repairAttempted: true,
 								batch,
 							});
 				this.#reportBatchFailure(failure, batch);
@@ -9707,7 +9707,7 @@ export class SessionManager {
 			this.#notifyDurableEntries(retainedNotifications);
 			// The repair kept the store as memory is: only a failure the store gave is a persistence failure. The
 			// callback's own throw or a superseded batch reaches the caller alone.
-			if (batch.storeFailed) this.#reportBatchFailure(operationError, batch);
+			this.#reportBatchFailure(operationError, batch);
 			throw error;
 		}
 	}
