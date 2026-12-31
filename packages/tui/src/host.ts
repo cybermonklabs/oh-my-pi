@@ -358,7 +358,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 	const native = options.native ?? true;
 	const watchdog = new LoopWatchdog();
 	let stopped = false;
-	let haltRenderer: (() => void) | undefined;
+	let haltRenderer: ((flush: boolean) => void) | undefined;
 	let cancelConfirmation: (() => void) | undefined;
 	const driver = createTerminalDriver(
 		{
@@ -374,12 +374,12 @@ export async function startHost(options: HostOptions): Promise<Host> {
 					}
 				: {}),
 		},
-		() => {
+		flush => {
 			if (stopped) return;
 			stopped = true;
 			watchdog.stop();
 			cancelConfirmation?.();
-			haltRenderer?.();
+			haltRenderer?.(flush);
 		},
 	);
 	// Both read the reply to the driver's `hello` probe, so they exist before it starts.
@@ -550,9 +550,14 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			environment: backend.environment,
 			stop: host.stop,
 		});
-		haltRenderer = () => {
+		haltRenderer = flush => {
 			debug?.stop();
-			backend.stop();
+			try {
+				// A stop request (SIGTERM) writes the transcript into terminal history, as `stop` below does.
+				if (flush) backend.flush();
+			} finally {
+				backend.stop();
+			}
 		};
 		backend.start();
 		return {

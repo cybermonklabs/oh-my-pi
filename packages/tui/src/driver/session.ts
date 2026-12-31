@@ -17,7 +17,7 @@ import type { TerminalIdentity, TerminalStdinListenerMap } from "./io";
 import { sendNotification, type TerminalNotification } from "./notify";
 
 let active: ProcessTerminalDriver | null = null;
-let restore: (() => Promise<void>) | undefined;
+let restore: ((flush: boolean) => Promise<void>) | undefined;
 let restoreRegistered = false;
 let detected: DetectedTerminal | undefined;
 let stdoutErrorsHandled = false;
@@ -26,7 +26,7 @@ let activeStdinListeners: TerminalStdinListenerMap | null = null;
 /** Record `driver` as the terminal's owner (its `start`). */
 export function claimTerminal(
 	driver: ProcessTerminalDriver,
-	restoreOwner: () => Promise<void>,
+	restoreOwner: (flush: boolean) => Promise<void>,
 	stdinListeners?: TerminalStdinListenerMap,
 ): void {
 	active = driver;
@@ -36,8 +36,12 @@ export function claimTerminal(
 	restoreRegistered = true;
 	// Only the actual exit event cannot await replies. Signals and fatal errors
 	// still have an event loop: hand the terminal back before printing the report.
+	// A stop request (SIGTERM, SIGINT) first writes the transcript the renderer still
+	// owes into history, as a graceful exit does; a hangup or a fatal error does not.
 	postmortem.register("terminal-restore", reason =>
-		reason === postmortem.Reason.EXIT ? emergencyTerminalRestore() : restore?.(),
+		reason === postmortem.Reason.EXIT
+			? emergencyTerminalRestore()
+			: restore?.(reason === postmortem.Reason.SIGTERM || reason === postmortem.Reason.SIGINT),
 	);
 }
 

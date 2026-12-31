@@ -116,10 +116,13 @@ function envFlag(value: string | undefined): boolean | undefined {
 	return undefined;
 }
 
-/** Compose the process terminal driver. `stopRenderer` releases a host that cannot stop itself on a fatal exit. */
+/**
+ * Compose the process terminal driver. `stopRenderer` releases a host that cannot stop itself on a fatal exit;
+ * with `flush` (a stop request) it first writes the transcript it still owes, as a graceful stop does.
+ */
 export function createTerminalDriver(
 	options: TerminalDriverOptions = {},
-	stopRenderer?: () => void,
+	stopRenderer?: (flush: boolean) => void,
 ): ProcessTerminalDriver {
 	const env = options.env ?? Bun.env;
 	// The process's own terminal (not an injected one): foreign output is kept off its viewport while we run,
@@ -488,11 +491,13 @@ export function createTerminalDriver(
 		stopping = handBack(emergency);
 		return stopping;
 	};
-	const restoreOwner = async (): Promise<void> => {
+	// A stop request hands back as a graceful stop does: the renderer writes the transcript it still owes and the
+	// writer keeps an unfinished replay fill. A fatal error hands back at once.
+	const restoreOwner = async (flush: boolean): Promise<void> => {
 		try {
-			stopRenderer?.();
+			stopRenderer?.(flush);
 		} finally {
-			await stop(true);
+			await stop(!flush);
 		}
 	};
 
@@ -569,7 +574,7 @@ export function createTerminalDriver(
 			// again: it goes out. A running session drops its stale frames and tears down afresh.
 			restoredNow = true;
 			try {
-				stopRenderer?.();
+				stopRenderer?.(false);
 			} finally {
 				running = false;
 				try {

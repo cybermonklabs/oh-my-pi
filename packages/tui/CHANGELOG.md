@@ -6,6 +6,7 @@
 
 - One update that reaches more than 100,000 parts of a long transcript no longer ends with "reactive flush did not settle"; only updates that keep waking each other do.
 - The first frame after a whole transcript lands (a resume, a rebuild of the chat) no longer paints and writes every block in one piece: it retires settled blocks into terminal history for at most 32 ms and leaves the rest, in order, to the next frames. On a 325,891-entry session that frame held the terminal for 15 s.
+- A SIGTERM or SIGINT while those frames still owe blocks no longer cuts the terminal history short: the renderer writes the rest of the transcript before it hands the terminal back, as a normal exit does.
 
 ## [19.9.0] - 2026-12-29
 
