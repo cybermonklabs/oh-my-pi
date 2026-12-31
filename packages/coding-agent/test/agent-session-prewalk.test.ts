@@ -605,6 +605,168 @@ describe("AgentSession prewalk", () => {
 		expect(created.session.getPrewalkState()?.target.id).toBe(created.target.id);
 	});
 
+	/** Makes the agent's model resolver throw for `models`, so their route install fails; returns the step that ends it. */
+	function refuseInstall(created: { session: AgentSession }, ...models: Model[]): () => void {
+		let refusing = false;
+		created.session.agent.setModelResolver(model => {
+			if (refusing && models.some(refused => refused.id === model.id)) {
+				throw new Error("the host could not resolve the route");
+			}
+			return model;
+		});
+		refusing = true;
+		return () => created.session.agent.setModelResolver(undefined);
+	}
+
+	/** Every model change the session journaled, as `model (role)`. */
+	function modelChanges(created: { session: AgentSession }): string[] {
+		return created.session.sessionManager
+			.getEntries()
+			.flatMap(entry => (entry.type === "model_change" ? [`${entry.model} (${entry.role})`] : []));
+	}
+
+	/** What a selection call ended with. */
+	function outcome(selection: Promise<unknown>): Promise<string> {
+		return selection.then(
+			() => "selected",
+			error => String(error),
+		);
+	}
+
+	const refused = "Error: the host could not resolve the route";
+
+	// An explicit selection whose route fails to install (the agent's model resolver throws) writes nothing: the session
+	// keeps the model it requested and serves, its effort, its journal and the prewalk hand-off, so /new still returns
+	// to the hand-off's source. Control (install fails=false): no selection, and /new restores it.
+	for (const failInstall of [false, true]) {
+		it(`a failed explicit selection keeps the prewalk hand-off (install fails=${failInstall})`, async () => {
+			const created = createSession(run("old", "todo", "write"));
+			await created.session.prompt("old task");
+			await created.session.waitForIdle();
+			expect(created.session.model?.id).toBe(created.target.id);
+			expect(created.session.configuredThinkingLevel()).toBe(Effort.Low);
+			const journal = modelChanges(created);
+			const other = modelOrThrow("claude-opus-4-5");
+			const endRefusal = refuseInstall(created, other);
+			const selection = failInstall ? await outcome(created.session.setModel(other)) : "no selection";
+			endRefusal();
+			const afterSelection = {
+				selection,
+				requested: created.session.requestedModel?.id,
+				serving: created.session.model?.id,
+				effort: created.session.configuredThinkingLevel(),
+				journal: modelChanges(created),
+			};
+			expect(await created.session.newSession()).toBe(true);
+			const afterNew = {
+				requested: created.session.requestedModel?.id,
+				effort: created.session.configuredThinkingLevel(),
+			};
+			console.log(`HANDOFF-ROW install fails=${failInstall}: ${JSON.stringify({ afterSelection, afterNew })}`);
+			expect(afterSelection).toEqual({
+				selection: failInstall ? refused : "no selection",
+				requested: created.target.id,
+				serving: created.target.id,
+				effort: Effort.Low,
+				journal,
+			});
+			expect(afterNew).toEqual({ requested: created.primary.id, effort: Effort.High });
+		});
+	}
+
+	// Two selections whose installs fail together: neither may take back its write onto the other's.
+	it("two explicit selections that fail together keep the requested model and the prewalk hand-off", async () => {
+		const created = createSession(run("old", "todo", "write"));
+		await created.session.prompt("old task");
+		await created.session.waitForIdle();
+		const journal = modelChanges(created);
+		const first = modelOrThrow("claude-opus-4-5");
+		const second = modelOrThrow("claude-opus-4-6");
+		const endRefusal = refuseInstall(created, first, second);
+		const selections = await Promise.all([first, second].map(model => outcome(created.session.setModel(model))));
+		endRefusal();
+		const afterSelection = {
+			selections,
+			requested: created.session.requestedModel?.id,
+			serving: created.session.model?.id,
+			effort: created.session.configuredThinkingLevel(),
+			journal: modelChanges(created),
+		};
+		expect(await created.session.newSession()).toBe(true);
+		const afterNew = {
+			requested: created.session.requestedModel?.id,
+			effort: created.session.configuredThinkingLevel(),
+		};
+		console.log(`HANDOFF-ROW two failed selections: ${JSON.stringify({ afterSelection, afterNew })}`);
+		expect(afterSelection).toEqual({
+			selections: [refused, refused],
+			requested: created.target.id,
+			serving: created.target.id,
+			effort: Effort.Low,
+			journal,
+		});
+		expect(afterNew).toEqual({ requested: created.primary.id, effort: Effort.High });
+	});
+
+	it("/new still restores the prewalk source when a selection made while the planning model loads fails", async () => {
+		const created = createSession(run("t", "todo", "write"));
+		await created.session.prompt("task");
+		expect(created.session.model?.id).toBe(created.target.id);
+		const { loading, release } = holdMetadataRefresh(created.primary);
+		const reset = created.session.newSession();
+		await loading;
+		const other = modelOrThrow("claude-opus-4-5");
+		const endRefusal = refuseInstall(created, other);
+		let selection: string;
+		try {
+			selection = await outcome(created.session.setModel(other));
+		} finally {
+			endRefusal();
+			release();
+		}
+		expect(await reset).toBe(true);
+
+		expect({
+			selection,
+			requested: created.session.requestedModel?.id,
+			serving: created.session.model?.id,
+			effort: created.session.configuredThinkingLevel(),
+		}).toEqual({
+			selection: refused,
+			requested: created.primary.id,
+			serving: created.primary.id,
+			effort: Effort.High,
+		});
+	});
+
+	it("a configured handoff in flight still lands when a same-model selection made while it loads fails", async () => {
+		const created = createSession(run("t", "todo", "write"));
+		const { loading, release } = holdMetadataRefresh(created.target);
+		const task = created.session.prompt("task");
+		await loading;
+		const endRefusal = refuseInstall(created, created.primary);
+		let selection: string;
+		try {
+			selection = await outcome(created.session.setModel(created.primary));
+		} finally {
+			endRefusal();
+			release();
+		}
+		await task;
+
+		expect({
+			selection,
+			serving: created.session.model?.id,
+			effort: created.session.configuredThinkingLevel(),
+			outcomes: created.notices.filter(message => /^Prewalk: (switched|cancelled)/.test(message)),
+		}).toEqual({
+			selection: refused,
+			serving: created.target.id,
+			effort: Effort.Low,
+			outcomes: [`Prewalk: switched to ${created.target.provider}/${created.target.id} after first write call.`],
+		});
+	});
+
 	it("/new completes and stays on the handoff model when the planning model lost its credentials", async () => {
 		const created = createSession([...run("old", "todo", "write"), say("fresh done")]);
 		await created.session.prompt("old task");

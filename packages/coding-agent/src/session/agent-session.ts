@@ -1842,6 +1842,15 @@ export interface SessionUiTeardown {
 }
 
 /**
+ * The outcome of a requested model's write at its route's install, which the write reaches with no await in between:
+ * `landed` once the route serves (or needed no install), `refused` when the install throws.
+ */
+interface RouteLanding {
+	landed(): void;
+	refused(): void;
+}
+
+/**
  * A run cut while the session is disconnected from the agent (`/compact`, `/new`, a session switch). A run aborted
  * before its request went out commits its input only as it ends, after the disconnect.
  */
@@ -4284,12 +4293,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			reconcileHead: () => this.#tools.reconcileHead(),
 			applyThinkingLevel: level => this.#applyServingLevel(level),
 			setRequestedModel: async (model, selection = "explicit") => {
-				// An explicit selection, including same-model reselection, takes ownership when it publishes. The write
-				// publishes before its first await, so releasing first lets an in-flight prewalk switch see the newer
-				// selection without a window where the new model is live but the handoff still owns the session.
-				if (selection === "explicit") this.#prewalk.releaseHandoff();
-				await this.#setRequestedModel(model);
-				if (selection === "explicit") this.#recovery.notePickedModel();
+				// An explicit selection, including same-model reselection, takes ownership when it publishes: where its
+				// route lands, with no await since the write, so an in-flight prewalk switch sees the newer selection and
+				// the new model is never live while the handoff still owns the session. A selection whose route fails to
+				// install publishes nothing: the handoff, and a prewalk switch or restore in flight, stay as they were.
+				const explicit = selection === "explicit";
+				await this.#setRequestedModel(
+					model,
+					undefined,
+					explicit ? () => this.#prewalk.releaseHandoff() : undefined,
+				);
+				if (explicit) this.#recovery.notePickedModel();
 			},
 			notePromptShapeChanging: () => this.#notePromptShapeChanging(),
 			magicKeywordEnabled: keyword => this.#magicKeywordEnabled(keyword),
@@ -22635,30 +22649,62 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * its chain. A run in flight keeps its route and ends at its next turn boundary ({@link #leavesRunRoute}); another
 	 * row of that same route (its window, its endpoint) takes effect at the run's next request.
 	 * With `restore`, a transcript's own model serves as it was saved, and the next run chooses for it.
+	 * Without it, the write publishes where its route lands (`onLanded`). The write, the route choice and the install run
+	 * with no await in between, so a route that fails to install takes the write back, with the route state it reset,
+	 * before another caller can read it; a throw before the route lands takes it back too, unless a later write replaced
+	 * it. Then the error goes on.
 	 */
 	async #setRequestedModel(
 		model: Model | undefined,
 		restore?: { restoringSession: boolean; commit?: boolean },
+		onLanded?: () => void,
 	): Promise<void> {
 		const previous = this.requestedModel;
+		const kept = { requested: this.#requestedModel, candidate: this.#servingCandidate };
 		this.#requestedModel = model;
 		if (restore) {
 			this.#servingCandidate = model && { model, requested: true };
 			await this.#setModelWithProviderSessionReset(model, restore);
 			return;
 		}
-		const running = this.agent.state.isStreaming;
-		this.#recovery.onRequestedModelChanged(running);
-		if (running) {
-			if (routedModelsAreEqual(model, this.#installedModel)) await this.#setModelWithProviderSessionReset(model);
-			else if (this.#hostWroteModel()) this.#installModel(this.#installedModel);
-			if (!routedModelsAreEqual(previous, model)) this.#emit({ type: "model_changed" });
-			return;
+		const keptRoute = this.#recovery.holdRouteState();
+		let outcome: "landed" | "refused" | undefined;
+		const landing: RouteLanding = {
+			landed: () => {
+				outcome = "landed";
+				onLanded?.();
+			},
+			refused: () => {
+				outcome = "refused";
+				if (this.#requestedModel !== model) return;
+				this.#requestedModel = kept.requested;
+				this.#servingCandidate = kept.candidate;
+				keptRoute();
+			},
+		};
+		try {
+			const running = this.agent.state.isStreaming;
+			this.#recovery.onRequestedModelChanged(running);
+			if (running) {
+				if (routedModelsAreEqual(model, this.#installedModel)) {
+					await this.#setModelWithProviderSessionReset(model, undefined, landing);
+				} else {
+					if (this.#hostWroteModel()) this.#installModel(this.#installedModel);
+					landing.landed();
+				}
+				if (!routedModelsAreEqual(previous, model)) this.#emit({ type: "model_changed" });
+				return;
+			}
+			if (!model) return;
+			const answer = this.#router.chooseNow(this.#recovery.routeRequest(model));
+			if (answer.kind === "model") await this.#serve(answer.candidate, answer, landing);
+			else await this.#serve({ model, requested: true }, undefined, landing);
+		} catch (error) {
+			if (outcome === undefined) landing.refused();
+			throw error;
+		} finally {
+			if (outcome === undefined) landing.landed();
 		}
-		if (!model) return;
-		const answer = this.#router.chooseNow(this.#recovery.routeRequest(model));
-		if (answer.kind === "model") await this.#serve(answer.candidate, answer);
-		else await this.#serve({ model, requested: true });
 	}
 
 	/** The messages after the last reply and its tool results: the input of a turn no request has opened. */
@@ -22712,11 +22758,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Serves the session on `candidate`: its model and effort, provider sessions, history and request head follow the
 	 * route, and the recovery state records a move between the requested model and a fallback. Returns whether the
-	 * route changed.
+	 * route changed. `landing` hears where the route lands: after its install, or at once when it needs none.
 	 */
 	async #serve(
 		candidate: RouteCandidate,
 		pass?: { passedOver?: string; capped?: readonly CappedRoute[] },
+		landing?: RouteLanding,
 	): Promise<boolean> {
 		const from = this.model;
 		const moved = !routedModelsAreEqual(from, candidate.model);
@@ -22735,8 +22782,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A pick of the route that serves under another row (its window, endpoint, frame shape) installs that row.
 		const reconfigured = candidate.requested === true && this.#servingCandidate?.model !== candidate.model;
 		this.#servingCandidate = candidate;
-		if (moved || reconfigured) await this.#setModelWithProviderSessionReset(candidate.model);
-		else this.#installedModel = from;
+		if (moved || reconfigured) {
+			await this.#setModelWithProviderSessionReset(candidate.model, undefined, landing);
+		} else {
+			this.#installedModel = from;
+			landing?.landed();
+		}
 		this.#applyServingLevel(this.#models.thinkingLevel);
 		// The check that admitted the turn read this route's usage too, or took the turn off the route it left. A
 		// requested model that is no return was judged by none: the router leaves it to the check before the call.
@@ -22951,10 +23002,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #setModelWithProviderSessionReset(
 		model: Model | undefined,
 		options?: { restoringSession: boolean; commit?: boolean },
+		landing?: RouteLanding,
 	): Promise<void> {
 		const currentModel = this.model;
 		if (!currentModel && !model) return;
 		const isChanging = !routedModelsAreEqual(currentModel, model);
+		const sentSwitch = currentModel !== undefined && model !== undefined && isChanging && !options?.restoringSession;
+		// A restore puts back the model the resumed session's prefix was cached under, so the key it just adopted from
+		// that session's header still matches; only a sent switch drops it. The shape is the outgoing route's: read first.
+		if (sentSwitch) this.#notePromptShapeChanging();
+		// The route installs before the provider sessions and the maintenance state move, so a route that fails to install
+		// leaves them as they were.
+		try {
+			this.#installModel(model);
+		} catch (error) {
+			landing?.refused();
+			throw error;
+		}
 		// A transition to no model has already closed all provider sessions.
 		if (currentModel && model) {
 			// Reselecting the same routed model on the same transport keeps its provider sessions: their
@@ -22972,14 +23036,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A transcript transition (reload, session switch) commits at once: its new history is
 			// no conversation the parked sessions can continue.
 			if (options?.commit) this.#closeParkedProviderSessions();
-			if (isChanging && !options?.restoringSession) {
-				this.#maintenance.noteModelSwitch(currentModel);
-				// A restore puts back the model the resumed session's prefix was cached under, so the
-				// key it just adopted from that session's header still matches; only a sent switch drops it.
-				this.#notePromptShapeChanging();
-			}
+			if (sentSwitch) this.#maintenance.noteModelSwitch(currentModel);
 		}
-		this.#installModel(model);
+		landing?.landed();
 		// Model mutations driven through ModelControls (explicit /model, prewalk
 		// hand-offs, retry-fallback, model cycling) funnel through this method,
 		// so this is the single point that notifies subscribers (ACP config

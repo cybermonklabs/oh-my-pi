@@ -4511,6 +4511,40 @@ export class TurnRecovery {
 		this.#servingChange = undefined;
 	}
 
+	/**
+	 * Reads the route state that {@link onRequestedModelChanged} resets and {@link takeRoute} moves, for a requested model
+	 * whose route may still fail to install. The returned step puts that state back, so the session keeps the fallback it
+	 * served on; the step a route's announcement takes after it serves never ran.
+	 */
+	holdRouteState(): () => void {
+		const runFallback = this.#runFallback;
+		const requestedChangedDuringRun = this.#requestedChangedDuringRun;
+		const requestedChangedAt = this.#requestedChangedAt;
+		const usageFallback = this.#usageFallback;
+		const pinnedRole = this.#pinnedRole;
+		const cyberPolicyWalk = this.#cyberPolicyWalk;
+		const fallbackRoutedFor = this.#fallbackRoutedFor;
+		const routedFallback = this.#routedFallback;
+		const usageLeft = this.#usageLeft;
+		const spentQuotaProvider = this.#spentQuotaProvider;
+		const lastFailureCause = this.#lastFailureCause;
+		const servingChange = this.#servingChange;
+		return () => {
+			this.#runFallback = runFallback;
+			this.#requestedChangedDuringRun = requestedChangedDuringRun;
+			this.#requestedChangedAt = requestedChangedAt;
+			this.#usageFallback = usageFallback;
+			this.#pinnedRole = pinnedRole;
+			this.#cyberPolicyWalk = cyberPolicyWalk;
+			this.#fallbackRoutedFor = fallbackRoutedFor;
+			this.#routedFallback = routedFallback;
+			this.#usageLeft = usageLeft;
+			this.#spentQuotaProvider = spentQuotaProvider;
+			this.#lastFailureCause = lastFailureCause;
+			this.#servingChange = servingChange;
+		};
+	}
+
 	/** Ends the turn the route hook stopped before any request: `message` is kept, and an open retry saga closes. */
 	async endTurnOnRouteStop(message: AssistantMessage, stop: AgentRouteStop): Promise<void> {
 		if (this.#retryAttempt === 0) return this.persistTerminalEmptyErrorTurn(message);
