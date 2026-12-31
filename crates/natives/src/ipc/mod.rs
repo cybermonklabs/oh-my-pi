@@ -49,6 +49,7 @@ const DEFAULT_MAX_FRAME_BYTES: u32 = 64 * 1024 * 1024;
 const DEFAULT_CONNECT_TIMEOUT_MS: u32 = 3000;
 
 /// Transport failure carrying an errno-style code.
+#[derive(Debug)]
 pub struct IpcError {
 	code:    &'static str,
 	message: String,
@@ -169,6 +170,46 @@ pub fn ipc_endpoint(dir: String, name: String) -> String {
 	}
 }
 
+/// Remove a `<endpoint>.bind.lock` that a listener of a Unix `endpoint` left.
+///
+/// Older builds kept that file after a bind; a listener now removes it once
+/// its bind settles, unless that unlink fails. This takes the steps a bind
+/// takes: lock the file, check that the path still names the locked file, and
+/// remove it while it holds the lock; it never makes the file, and never waits
+/// for its lock. Resolves true when it removed the file and false when there
+/// was none; always false on Windows, which has no such file. Rejects with
+/// EBUSY, leaving the file, while another process holds its lock or when the
+/// path came to name another file while this held the lock; with the unlink's
+/// error when the file stays; like `IpcServer.listen` when the endpoint is in
+/// the shared relocation directory, by any spelling of its path, and that is
+/// not a directory this user owns (EACCES), or when the file is a symbolic
+/// link (ELOOP) or cannot be opened.
+#[napi(js_name = "ipcRemoveBindLock", ts_return_type = "Promise<boolean>")]
+pub fn ipc_remove_bind_lock(env: &Env, endpoint: String) -> Result<PromiseRaw<'_, bool>> {
+	env.spawn_future_with_callback(
+		async move {
+			#[cfg(unix)]
+			{
+				let socket = std::path::PathBuf::from(endpoint);
+				let joined =
+					napi::bindgen_prelude::spawn_blocking(move || unix::remove_bind_lock(&socket)).await;
+				Ok(match joined {
+					Ok(outcome) => outcome,
+					Err(error) => Err(IpcError::new("EIO", format!("remove task failed: {error}"))),
+				})
+			}
+			#[cfg(windows)]
+			{
+				drop(endpoint);
+				Ok(Ok(false))
+			}
+		},
+		|env, outcome: std::result::Result<bool, IpcError>| {
+			outcome.map_err(|error| error.into_js(env))
+		},
+	)
+}
+
 type ConnectionCallback =
 	ThreadsafeFunction<IpcConnection, UnknownReturnValue, IpcConnection, napi::Status, false>;
 
@@ -232,12 +273,12 @@ impl IpcServer {
 	/// Bind and listen.
 	///
 	/// Unix: creates the parent dir (0700) if missing; under an exclusive flock
-	/// on `<path>.bind.lock`, rejects EADDRINUSE when a live server answers,
-	/// otherwise replaces the stale socket file; the socket is chmod 0600 before
-	/// `listen()`. Windows: first pipe instance (exists → EADDRINUSE), remote
-	/// clients rejected, DACL granting only the current user.
-	/// `onConnection` receives each accepted, peer-verified connection (not yet
-	/// started).
+	/// on `<path>.bind.lock` (removed once the bind settles), rejects EADDRINUSE
+	/// when a live server answers, otherwise replaces the stale socket file; the
+	/// socket is chmod 0600 before `listen()`. Windows: first pipe instance
+	/// (exists → EADDRINUSE), remote clients rejected, DACL granting only the
+	/// current user. `onConnection` receives each accepted, peer-verified
+	/// connection (not yet started).
 	#[napi(
 		ts_args_type = "endpoint: string, options: IpcListenOptions, onConnection: (connection: \
 		                IpcConnection) => void",

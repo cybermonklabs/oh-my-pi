@@ -575,12 +575,12 @@ export declare class IpcServer {
    * Bind and listen.
    *
    * Unix: creates the parent dir (0700) if missing; under an exclusive flock
-   * on `<path>.bind.lock`, rejects EADDRINUSE when a live server answers,
-   * otherwise replaces the stale socket file; the socket is chmod 0600 before
-   * `listen()`. Windows: first pipe instance (exists → EADDRINUSE), remote
-   * clients rejected, DACL granting only the current user.
-   * `onConnection` receives each accepted, peer-verified connection (not yet
-   * started).
+   * on `<path>.bind.lock` (removed once the bind settles), rejects EADDRINUSE
+   * when a live server answers, otherwise replaces the stale socket file; the
+   * socket is chmod 0600 before `listen()`. Windows: first pipe instance
+   * (exists → EADDRINUSE), remote clients rejected, DACL granting only the
+   * current user. `onConnection` receives each accepted, peer-verified
+   * connection (not yet started).
    */
   static listen(endpoint: string, options: IpcListenOptions, onConnection: (connection: IpcConnection) => void): Promise<IpcServer>
   /**
@@ -3821,6 +3821,24 @@ export interface IpcListenOptions {
    */
   maxFrameBytes?: number
 }
+
+/**
+ * Remove a `<endpoint>.bind.lock` that a listener of a Unix `endpoint` left.
+ *
+ * Older builds kept that file after a bind; a listener now removes it once
+ * its bind settles, unless that unlink fails. This takes the steps a bind
+ * takes: lock the file, check that the path still names the locked file, and
+ * remove it while it holds the lock; it never makes the file, and never waits
+ * for its lock. Resolves true when it removed the file and false when there
+ * was none; always false on Windows, which has no such file. Rejects with
+ * EBUSY, leaving the file, while another process holds its lock or when the
+ * path came to name another file while this held the lock; with the unlink's
+ * error when the file stays; like `IpcServer.listen` when the endpoint is in
+ * the shared relocation directory, by any spelling of its path, and that is
+ * not a directory this user owns (EACCES), or when the file is a symbolic
+ * link (ELOOP) or cannot be opened.
+ */
+export declare function ipcRemoveBindLock(endpoint: string): Promise<boolean>
 
 /** Shared credential basename policy for host change tracking and jfind. */
 export declare function isCredentialFileName(name: string): boolean
