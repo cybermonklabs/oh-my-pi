@@ -111,24 +111,27 @@ use crate::file::POLL_SLICE;
 ///
 /// A read-only open started with [`FifoOpen::start_reading`] (or
 /// [`FifoOpen::start_pinned_reading`]) on Linux, off gVisor, of a pinned FIFO
-/// this process may not write, without `O_CREAT`, is a quiet read
-/// ([`quiet`]): the drop cannot open its peer there, so its helper does not
-/// wait in `open(2)`. It opens the pinned FIFO for reading without waiting,
-/// the way the drop reaches it, with the caller's other flags (`flags`), so
-/// the kernel refuses that open what it refuses the caller's (the write
-/// permission `O_TRUNC` asks, `O_NOATIME`'s owner); a refused open goes on
-/// to the caller's `open`, below. It waits for a writer on that end itself,
-/// polling it with a wake-up pipe and asking `tee(2)` of one byte whether a
-/// writer is there. The wait is over when a blocking open would have
-/// returned: a writer is there, bytes came, or a writer came and went
-/// (`POLLHUP`); the end, made blocking, becomes the open's result through
-/// `adopt`, as the look's does. A writer that opens and writes nothing is
-/// seen at most [`quiet::QUIET_LAST`] after it opened. The drop wakes the
-/// helper, which closes its end and ends, and waits for that, for at most
-/// [`LEAVE_AFTER`]. Where the wait cannot tell whether a writer is there
-/// (bytes another reader left, with no sign of a writer; `tee(2)` refused;
-/// the pinned FIFO not reached), the helper runs the caller's `open` as any
-/// other, and is left as below.
+/// this process may not write (`faccessat` refuses `W_OK` with `EACCES`),
+/// without `O_CREAT`, is a quiet read ([`quiet`]): the drop cannot open its
+/// peer there, so its helper does not wait in `open(2)`. It opens the pinned
+/// FIFO for reading without waiting, the way the drop reaches it, with the
+/// caller's other flags (`flags`), so the kernel refuses that open what it
+/// refuses the caller's (the write permission `O_TRUNC` asks, `O_NOATIME`'s
+/// owner); a refused open goes on to the caller's `open`, below. It waits
+/// for a writer on that end itself, polling it with a wake-up pipe and
+/// asking `tee(2)` of one byte whether a writer is there. The wait is over
+/// when a blocking open would have returned: a writer is there, bytes came,
+/// or a writer came and went (`POLLHUP`); the end, made blocking, becomes
+/// the open's result through `adopt`, as the look's does. A writer that
+/// opens and writes nothing is seen about [`quiet::QUIET_LAST`] after it
+/// opened, later where the helper waits to run. The drop wakes the helper,
+/// which closes its end and ends, and waits for that, for at most
+/// [`LEAVE_AFTER`]; a helper held off its thread longer keeps its end, a
+/// reader, until it runs. Where the wait cannot tell whether a writer is
+/// there (bytes another reader left, with no sign of a writer; `tee(2)`
+/// refused; the pinned FIFO not reached), the helper runs the caller's
+/// `open` as any other, holding its end until that open returns, so bytes
+/// in the FIFO stay there, and is left as below.
 ///
 /// What is left: a FIFO this process may not open for both reading and
 /// writing keeps its helper until its other end opens, but for a quiet read;
@@ -2138,13 +2141,15 @@ mod quiet {
 	/// writers ([`tee_tells_writers`]), and this process may not write it, so
 	/// the drop could not release a helper in `open(2)`.
 	pub(super) fn wanted(node: &Node) -> bool {
-		node.pin.is_some() && tee_tells_writers() && !may_write(node)
+		node.pin.is_some() && tee_tells_writers() && may_not_write(node)
 	}
 
-	/// Whether this process may write the FIFO `node` reaches, by its
-	/// effective IDs: through the pin's `/proc/self/fd/N`, else by name. False
-	/// when it cannot be asked.
-	fn may_write(node: &Node) -> bool {
+	/// Whether this process may not write the FIFO `node` reaches, by its
+	/// effective IDs, through the pin's `/proc/self/fd/N`, else by name:
+	/// `faccessat` refuses `W_OK` with `EACCES`. Any other answer (it may, the
+	/// check itself failed or was refused otherwise, it cannot be asked)
+	/// leaves the open to the drop's release, as before quiet reads.
+	fn may_not_write(node: &Node) -> bool {
 		let asked = if let Some(reopen) = &node.reopen {
 			CString::new(reopen.as_os_str().as_bytes())
 				.ok()
@@ -2157,7 +2162,10 @@ mod quiet {
 		asked.is_some_and(|(dir, path, flags)| {
 			// SAFETY: `path` is a NUL-terminated string alive for the call, and
 			// `dir` is the working directory or a descriptor `node` holds.
-			unsafe { libc::faccessat(dir, path.as_ptr(), libc::W_OK, libc::AT_EACCESS | flags) == 0 }
+			let refused =
+				unsafe { libc::faccessat(dir, path.as_ptr(), libc::W_OK, libc::AT_EACCESS | flags) }
+					!= 0;
+			refused && io::Error::last_os_error().raw_os_error() == Some(libc::EACCES)
 		})
 	}
 
@@ -2291,9 +2299,10 @@ mod quiet {
 		Ready(fs::File),
 		/// The open was stopped ([`Wake::stop`]); the end is closed.
 		Stopped,
-		/// Nothing tells whether a writer is there: the end is closed, and a
-		/// plain `open(2)` waits for one.
-		Plain,
+		/// Nothing tells whether a writer is there: a plain `open(2)` waits
+		/// for one, while the end, where it was opened, stays open until that
+		/// open returns, so the bytes a writer put there are kept for it.
+		Plain(Option<fs::File>),
 	}
 
 	/// The open of a quiet read's helper, for the open `node` reaches with
@@ -2315,11 +2324,15 @@ mod quiet {
 	{
 		let waited = node
 			.upgrade()
-			.map_or(Read::Plain, |node| read(&node, wake, flags));
+			.map_or(Read::Plain(None), |node| read(&node, wake, flags));
 		match waited {
 			Read::Ready(end) => adopt(end),
-			Read::Plain if wake.go_plain() => open(path, pinned),
-			Read::Stopped | Read::Plain => Err(io::Error::other("the FIFO open was dropped")),
+			Read::Plain(held) if wake.go_plain() => {
+				let opened = open(path, pinned);
+				drop(held);
+				opened
+			},
+			Read::Stopped | Read::Plain(_) => Err(io::Error::other("the FIFO open was dropped")),
 		}
 	}
 
@@ -2333,17 +2346,19 @@ mod quiet {
 	/// (`tee(2)` fails with `EAGAIN`), bytes came, or a writer came and went
 	/// (`POLLHUP`): when a blocking open would have returned. A writer that
 	/// opens and writes nothing is seen by `tee(2)` only, between two polls,
-	/// so at most [`QUIET_LAST`] after it opened. Where the first `tee(2)`
-	/// finds bytes, a reader that left may have left them, with no writer, or
-	/// a writer that is still there wrote them: a writer that came and went
-	/// ends the wait ([`hung_up`]); else nothing tells whether a writer is
-	/// there, and so it is where `tee(2)` fails, and where the pinned FIFO
-	/// cannot be opened ([`Read::Plain`]): the caller's own open then gives
-	/// the error of one it is refused.
+	/// [`QUIET_LAST`] apart once the wait has gone on, plus whatever time the
+	/// helper waits to run. Where the first `tee(2)` finds bytes, a reader
+	/// that left may have left them, with no writer, or a writer that is
+	/// still there wrote them: a writer that came and went ends the wait
+	/// ([`hung_up`]); else nothing tells whether a writer is there, and so it
+	/// is where `tee(2)` fails, and where the pinned FIFO cannot be opened
+	/// ([`Read::Plain`]): the caller's own open then gives the error of one it
+	/// is refused, and the end held meanwhile keeps the bytes a writer that
+	/// went before that open put there.
 	fn read(node: &Node, wake: &Wake, flags: libc::c_int) -> Read {
 		let others = flags & !(libc::O_ACCMODE | libc::O_NOFOLLOW);
 		let Ok(Some(end)) = node.try_open_pinned(libc::O_RDONLY | others) else {
-			return Read::Plain;
+			return Read::Plain(None);
 		};
 		let fd = end.as_raw_fd();
 		let scratch = wake.write.as_raw_fd();
@@ -2352,9 +2367,9 @@ mod quiet {
 		loop {
 			match seen(fd, scratch) {
 				Seen::NoWriter => {},
-				Seen::Bytes if first && !hung_up(fd) => return Read::Plain,
+				Seen::Bytes if first && !hung_up(fd) => return Read::Plain(Some(end)),
 				Seen::Writer | Seen::Bytes => break,
-				Seen::Unknown => return Read::Plain,
+				Seen::Unknown => return Read::Plain(Some(end)),
 			}
 			first = false;
 			let mut fds = [libc::pollfd { fd, events: libc::POLLIN, revents: 0 }, libc::pollfd {
@@ -2370,7 +2385,7 @@ mod quiet {
 				return Read::Stopped;
 			}
 			if failed.is_some_and(|e| e.kind() != io::ErrorKind::Interrupted) {
-				return Read::Plain;
+				return Read::Plain(Some(end));
 			}
 			// Bytes, a writer that came and went, or an error a read reports.
 			if ready > 0 && fds[0].revents != 0 {
@@ -2384,7 +2399,7 @@ mod quiet {
 		if made_blocking(&end) {
 			Read::Ready(end)
 		} else {
-			Read::Plain
+			Read::Plain(Some(end))
 		}
 	}
 }
