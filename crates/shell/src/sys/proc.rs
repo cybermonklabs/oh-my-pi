@@ -116,6 +116,8 @@ fn signal_all(mut procs: Vec<ProcInfo>, sig: Signal) -> io::Result<Vec<ProcInfo>
 
 /// Send `sig` to `p` if the pid still names the process that was scanned.
 /// `Ok(false)` when it has exited or the pid now names another process.
+/// `p` is a process ([`list`], or [`info`] of a process id), not a thread
+/// that does not lead its group: on Linux such a thread's id reads as gone.
 pub fn signal_pinned(p: &ProcInfo, sig: Signal) -> io::Result<bool> {
 	sys::signal_pinned(p, i32::from(sig.number(Platform::current())))
 }
@@ -319,10 +321,24 @@ mod sys {
 	pub fn signal_pinned(p: &ProcInfo, sig: i32) -> io::Result<bool> {
 		let pidfd = match pidfd_open(p.pid) {
 			Ok(fd) => Some(fd),
-			Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(false),
-			// Kernels before 5.3: fall back to a start-time recheck.
-			Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => None,
-			Err(e) => return Err(e),
+			Err(e) => match e.raw_os_error() {
+				Some(libc::ESRCH) => return Ok(false),
+				// With flags 0 and a positive pid, Linux answers `EINVAL`
+				// (before 6.16) or `ENOENT` (6.16 on, "pidfd: improve uapi
+				// when task isn't found") only for a pid that no thread-group
+				// leader has: a process reaped while its process group or
+				// session, which has its number, still has another member
+				// (6.16 says `ESRCH` for that one), or a live thread that
+				// does not lead its group. The pids here are leaders: the
+				// top level of /proc ([`list`]) lists no other thread, and
+				// the sweep's come from there. So the process is gone, as
+				// for `ESRCH`; an error here would stop the sweep before it
+				// signals the rest of the group.
+				Some(libc::EINVAL | libc::ENOENT) if p.pid > 0 => return Ok(false),
+				// Kernels before 5.3: fall back to a start-time recheck.
+				Some(libc::ENOSYS) => None,
+				_ => return Err(e),
+			},
 		};
 		// With the pidfd open the pid cannot be reused for another process
 		// while we check that it still names the scanned one.
@@ -522,5 +538,94 @@ mod tests {
 		assert!(signal_pinned(&p, Signal::Kill).unwrap());
 		let status = child.wait().unwrap();
 		assert!(!status.success());
+	}
+
+	/// Two `sleep`s in one new process group: the first leads it, the second
+	/// joins it. Each is killed and reaped on drop.
+	#[cfg(target_os = "linux")]
+	fn sleeping_group() -> (std::process::Child, std::process::Child) {
+		use std::os::unix::process::CommandExt as _;
+		let sleep = |group: i32| {
+			std::process::Command::new("/bin/sleep")
+				.arg("600")
+				.process_group(group)
+				.spawn()
+				.unwrap()
+		};
+		let leader = sleep(0);
+		let member = sleep(leader.id() as i32);
+		(leader, member)
+	}
+
+	/// The control of the next test: the sweep KILLs each member of a group
+	/// whose leader still runs.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn the_sweep_kills_each_member_of_a_live_group() {
+		use std::os::unix::process::ExitStatusExt as _;
+		let (mut leader, mut member) = sleeping_group();
+		let pgid = leader.id() as i32;
+		let mut want = vec![pgid, member.id() as i32];
+		want.sort_unstable();
+		let sent = kill_group(pgid, Signal::Kill).map(|sent| {
+			let mut pids: Vec<i32> = sent.iter().map(|p| p.pid).collect();
+			pids.sort_unstable();
+			pids
+		});
+		if sent.is_err() {
+			let _ = leader.kill();
+			let _ = member.kill();
+		}
+		let statuses = (leader.wait().unwrap().signal(), member.wait().unwrap().signal());
+		assert_eq!(sent.map_err(|e| e.to_string()), Ok(want), "the sweep's KILL");
+		assert_eq!(statuses, (Some(libc::SIGKILL), Some(libc::SIGKILL)));
+	}
+
+	/// The sweep after a cancel's grace scans a group, then KILLs each
+	/// process it read. A leader reaped in between, while another member of
+	/// its group lives on, is no error and gets no signal: the group keeps
+	/// the leader's pid, and Linux before 6.16 answers `pidfd_open` of that
+	/// pid with `EINVAL` (6.16 on: `ESRCH`). The member still gets KILL.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn the_sweep_skips_a_leader_reaped_after_the_scan_and_kills_the_rest_of_its_group() {
+		use std::os::unix::process::ExitStatusExt as _;
+		let (mut leader, mut member) = sleeping_group();
+		let pgid = leader.id() as i32;
+		let mid = member.id() as i32;
+		let scanned = group_members(pgid).unwrap();
+		let mut read: Vec<i32> = scanned.iter().map(|p| p.pid).collect();
+		read.sort_unstable();
+		let mut both = vec![pgid, mid];
+		both.sort_unstable();
+		leader.kill().unwrap();
+		leader.wait().unwrap();
+		let held = info(mid).map(|p| p.pgid);
+		// What the kernel answers for the reaped leader's pid (the message).
+		// SAFETY: pidfd_open takes scalar arguments; a descriptor it returns
+		// is closed at once.
+		let open = unsafe { libc::syscall(libc::SYS_pidfd_open, pgid, 0) };
+		let kernel = if open < 0 {
+			io::Error::last_os_error().to_string()
+		} else {
+			// SAFETY: the descriptor was just returned and is ours.
+			unsafe { libc::close(open as i32) };
+			"a pidfd".to_owned()
+		};
+		let sent = signal_all(scanned, Signal::Kill)
+			.map(|sent| sent.iter().map(|p| p.pid).collect::<Vec<_>>())
+			.map_err(|e| e.to_string());
+		if sent.is_err() {
+			let _ = member.kill();
+		}
+		let status = member.wait().unwrap();
+		assert_eq!(read, both, "the scan read the leader and the member");
+		assert_eq!(held, Some(pgid), "the control: the member holds the reaped leader's group");
+		assert_eq!(
+			sent,
+			Ok(vec![mid]),
+			"the sweep's KILL (pidfd_open of the reaped leader: {kernel})"
+		);
+		assert_eq!(status.signal(), Some(libc::SIGKILL), "the member got KILL from the sweep");
 	}
 }
