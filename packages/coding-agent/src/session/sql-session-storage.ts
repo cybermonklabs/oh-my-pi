@@ -6283,7 +6283,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					}
 				}
 				for (const row of columns) {
-					if (!(row.name in declared)) found.push(`column ${row.name}, which the store does not declare`);
+					// Its own keys only: `in` also finds what every object inherits, so a column named `constructor`,
+					// `__proto__` or `toString` would pass as declared.
+					if (!Object.hasOwn(declared, row.name))
+						found.push(`column ${row.name}, which the store does not declare`);
 					if (row.has_default) found.push(`a default on column ${row.name}`);
 					if (row.generated !== "") found.push(`column ${row.name} generated from an expression`);
 					if (row.identity !== "") found.push(`identity column ${row.name}`);

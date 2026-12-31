@@ -773,6 +773,28 @@ describe.skipIf(!pgUrl)("SqlSessionStorage start-up on PostgreSQL", () => {
 			again: { locks: 0, creates: 0 },
 		});
 	});
+
+	// Names every JavaScript object has (`constructor`, `__proto__`, `toString`, `hasOwnProperty`) are no
+	// columns the store declares either; `planted_extra`, which no object has, is the control.
+	for (const column of ["constructor", "__proto__", "toString", "hasOwnProperty", "planted_extra"]) {
+		it(`refuses a session table with an undeclared column ${column}, whatever createTable is`, async () => {
+			await using db = await openLeaseDb("postgres", pgUrl ?? "");
+			await db.open({ load: false });
+			await db.sql(`ALTER TABLE ${db.table} ADD COLUMN "${column}" TEXT`);
+			const named = `column ${column}, which the store does not declare`;
+			const outcomes: Record<string, string> = {};
+			for (const createTable of [true, false]) {
+				outcomes[`createTable ${createTable}`] = await db.open({ createTable, load: false }).then(
+					() => "opened",
+					(err: unknown) => (String(err).includes(named) ? "refused, naming it" : String(err)),
+				);
+			}
+			expect(outcomes).toEqual({
+				"createTable true": "refused, naming it",
+				"createTable false": "refused, naming it",
+			});
+		});
+	}
 });
 
 describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects", () => {

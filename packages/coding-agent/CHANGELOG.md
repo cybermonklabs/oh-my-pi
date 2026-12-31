@@ -61,6 +61,7 @@
 
 ### Fixed
 
+- Under `session.storage: sql` on PostgreSQL, a store table with a column named `constructor`, `__proto__`, `toString` or `hasOwnProperty` now refuses the start, naming the column, as any column the store does not declare does. Before, the start-up check looked each column's name up with `in`, which also finds what every JavaScript object inherits, so such a column passed as declared and the store opened on it whatever `createTable` is.
 - A rate limit (HTTP 429) on a model whose fallback could take the turn goes to that fallback after one request. Before, the provider repeated the request first, up to 10 times with up to a minute between two of them. Auto-compaction, advisors, titles and `omp auth-gateway stdio` do the same with their own next model. With no such model, the repeats stay.
 - A run or a subagent that `/pause` holds no longer sends its next request to a model that started to cool meanwhile, nor does a provider's own repeat of a failed request: the session goes on with the model that can serve after the pause.
 - An empty Anthropic prepaid balance (`Your credit balance is too low`) no longer ends the turn at once when there is no other account or fallback model: the request is repeated every 30 to 37.5 seconds, up to `retry.maxRetries` times, so a top-up or an automatic reload lets the turn go on.
