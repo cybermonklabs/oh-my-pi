@@ -7,6 +7,7 @@ import { getAgentDbPath } from "@oh-my-pi/pi-utils";
 import { cfgNoSpotlight, cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
 import type { AuthStorage } from "../session/auth-storage";
+import type { CostGateApi, CostLedger } from "../session/cost-gate";
 import { peekStencilAuth, type StencilCredential } from "../stencil/credential";
 import { clearSpotlightDenial, SpotlightClient, spotlightAccess } from "./client";
 import { cfgSpotlightExperimentEnabled, cfgSpotlightModel, cfgSpotlightTimeoutMs, cfgSpotlightUrl } from "./settings";
@@ -38,6 +39,10 @@ export interface CreateSpotlightClientOptions {
 	credential?: StencilCredential;
 	/** Defaults to `spotlight.timeoutMs`. */
 	timeoutMs?: number;
+	/** The session tree's cost gate, read per ranking; omitted outside a session (`SpotlightClientOptions.costGate`). */
+	costGate?: () => CostGateApi | undefined;
+	/** The session's journal, where a priced ranking's cost is written; omitted outside a session. */
+	ledger?: CostLedger;
 }
 
 /**
@@ -54,6 +59,8 @@ export function createSpotlightClient(settings: Settings, options: CreateSpotlig
 		credential: options.credential,
 		allowRequest: () => spotlightAllowed(settings, options.sessionProvider?.(), url),
 		sessionId: options.sessionId,
+		costGate: options.costGate,
+		ledger: options.ledger,
 		storage,
 		...(storage && { probeLockPath: `${getAgentDbPath(settings.getAgentDir())}.spotlight-access` }),
 	});

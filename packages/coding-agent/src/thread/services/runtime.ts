@@ -64,6 +64,7 @@ function serveCostGate(peer: WorkerPeer, subscriptions: PeerCleanups): RpcServe<
 		spent: gate => gate.spent,
 		check: gate => gate.check(),
 		record: (gate, cost) => gate.record(cost),
+		report: (gate, message) => gate.report(message),
 		watchCap: (gate, listener) => {
 			const stop = subscriptions.track(
 				peer.threadId,

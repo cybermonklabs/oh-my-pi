@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- `streamProxy` waits for the request's `beforeDispatch` hold (`/pause`, a slot) and then asks pi-ai's model-call guards of the call's scope before it sends, so a guard that holds the call by then (a cooling route, or a cost cap an app registers as a guard) sends nothing to the proxy; the call ends with the guard's reason, marked as held (`AIError.isHeldModelCall`). Before, `streamProxy` ignored `beforeDispatch` and the guards and sent at once.
 - A handoff on an Anthropic Messages model sends no `tool_choice`, as the turns before it do, so it reads their prompt cache instead of writing the whole conversation to it again. It sends `tool_choice: none` only when the request declares a tool the provider runs itself. A reply that ends on a tool call is asked again once with `tool_choice: none` (not on the conversation's own provider session), and the handoff prompt says that tools are not available.
 - `compact()` ends with a `NativeCompactionError` when OpenAI refuses the history with `cyber_policy`. Before, it sent the same history over the other protocol, to `remoteEndpoint` or to a local summary.
 - A run that starts while the process is paused chooses its route after the pause, and a request that a later pause held no longer counts as `routeChosen`, so the model-call guards are asked about it.
