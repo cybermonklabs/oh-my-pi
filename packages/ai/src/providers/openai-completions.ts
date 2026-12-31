@@ -1002,8 +1002,12 @@ function createOpenAICompletionsStreamError(chunk: unknown, provider: string): E
 
 	const parsed = AIError.OpenAIHttpError.parseEnvelope(chunk, undefined);
 	const detail = parsed.detail ?? "Provider returned an in-band OpenAI completions stream error";
+	// The chunk's machine code, nested or flat (`{ code, message }`). It rides as the error's `code`, where the shared
+	// classifiers read it: a `cyber_policy` refusal stays one whatever its sentence says.
+	const flatCode = Reflect.get(chunk, "code");
+	const code = parsed.code ?? (typeof flatCode === "string" && flatCode.trim() ? flatCode.trim() : undefined);
 	if (!structuredError) {
-		return new AIError.ProviderResponseError(detail, { provider, kind: "runtime" });
+		return new AIError.ProviderResponseError(detail, { provider, kind: "runtime", code });
 	}
 
 	const typeValue = Reflect.get(error, "type");
@@ -1013,7 +1017,7 @@ function createOpenAICompletionsStreamError(chunk: unknown, provider: string): E
 		parseOpenAICompletionsErrorStatus(codeValue) ??
 		(type ? OPENAI_COMPLETIONS_ERROR_STATUS_BY_TYPE[type.toUpperCase()] : undefined);
 	if (status === undefined) {
-		return new AIError.ProviderResponseError(detail, { provider, kind: "runtime" });
+		return new AIError.ProviderResponseError(detail, { provider, kind: "runtime", code });
 	}
 	return new AIError.ProviderHttpError(`${status} ${detail}`, status, { code: parsed.code });
 }
