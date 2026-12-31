@@ -256,14 +256,15 @@ enum PathRules {
 }
 
 /// The first `git` in `path`, entries relative to `cwd` (an empty one is
-/// `cwd`), as the file to launch.
+/// `cwd`, a drive-relative one `C:bin` is at `cwd` on its drive, as the
+/// shell's search reads them), as the file to launch.
 fn find_git(path: &[u8], cwd: &Path, rules: &PathRules) -> Option<PathBuf> {
 	let separator = match rules {
 		PathRules::Unix => ":",
 		PathRules::Windows(_) => ";",
 	};
 	path.split_str(separator).find_map(|dir| {
-		let git = cwd.join(dir.to_path_lossy()).join("git");
+		let git = super::extra::at_cwd(cwd, dir.to_path_lossy().as_os_str()).join("git");
 		match rules {
 			PathRules::Unix => executable(&git).then_some(git),
 			PathRules::Windows(pathext) => pathext.search(&git, |file| file != git.as_path()),
@@ -299,5 +300,25 @@ mod tests {
 			Some(temp.path().join("cmd").join("git.exe"))
 		);
 		assert_eq!(find_git(b"missing", temp.path(), &rules), None);
+	}
+
+	/// A drive-relative entry (`C:cmd`) is that drive's current directory:
+	/// the working directory, on the drive it is on, as the shell's own
+	/// search reads it, not the process's.
+	#[cfg(windows)]
+	#[test]
+	fn a_drive_relative_entry_is_at_the_working_directory() {
+		let temp = tempfile::tempdir().expect("tempdir");
+		std::fs::create_dir(temp.path().join("cmd")).expect("create cmd");
+		std::fs::write(temp.path().join("cmd/git.exe"), b"").expect("write git.exe");
+		let bytes = temp.path().as_os_str().as_encoded_bytes();
+		assert!(bytes[0].is_ascii_alphabetic() && bytes[1] == b':', "{temp:?} is on no drive");
+		let entry = format!("{}:cmd", char::from(bytes[0]));
+		let rules = PathRules::Windows(Pathext::parse(None));
+		assert_eq!(
+			find_git(entry.as_bytes(), temp.path(), &rules),
+			Some(temp.path().join("cmd").join("git.exe")),
+			"{entry} at {temp:?}"
+		);
 	}
 }

@@ -297,10 +297,16 @@ enum Kind {
 	Hashed(BString),
 }
 
+/// Whether `name` names a path, so no `PATH` search or hash finds it
+/// ([`probe::names_a_path`]): on Windows a `\` or a drive (`C:file`) too.
+fn names_path(ctx: &Ctx<'_, '_>, name: &[u8]) -> bool {
+	probe::names_a_path(name, ctx.k.engine.config().platform)
+}
+
 /// The hashed path of `name`, counting the lookup as a hit, as bash's
 /// `phash_search` does.
 fn hashed(ctx: &mut Ctx<'_, '_>, name: &[u8]) -> Result<Option<BString>, Need> {
-	if name.contains(&b'/') {
+	if names_path(ctx, name) {
 		return Ok(None);
 	}
 	match ctx.record(Key::CmdHash(BStr::new(name)))? {
@@ -373,7 +379,7 @@ fn kinds(
 	let mut self_shell = false;
 	if !path_only {
 		// A host command that comes before functions and aliases hides both.
-		let preempted = !name.contains(&b'/') && ctx.cx.host.preempts_functions(BStr::new(name));
+		let preempted = !names_path(ctx, name) && ctx.cx.host.preempts_functions(BStr::new(name));
 		// Aliases count only while alias expansion is on.
 		if !preempted
 			&& ctx.option(OptId::ExpandAliases)?
@@ -399,7 +405,7 @@ fn kinds(
 			return Ok(found);
 		}
 		let mode = mode_of(ctx.vp);
-		let rctx = ResolveCtx { has_slash: name.contains(&b'/'), via: Via::Type };
+		let rctx = ResolveCtx { has_slash: names_path(ctx, name), via: Via::Type };
 		let resolved = ctx.cx.host.resolve(BStr::new(name), mode, rctx);
 		// `enable -n` hides a builtin; `enable -f` makes `strmatch` one.
 		let intrinsic = match resolved {
@@ -443,7 +449,7 @@ fn kinds(
 		found.push(Kind::Hashed(h));
 		return Ok(found);
 	}
-	if name.contains(&b'/') {
+	if names_path(ctx, name) {
 		let p = absolute(&ctx.vp.cwd, name);
 		if ctx.probe(Probe::Access { path: p, mode: 4 })? == ProbeResult::Ok(true) {
 			found.push(Kind::File(name.into()));
@@ -962,7 +968,7 @@ pub fn hash(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			}
 			continue;
 		}
-		if name.contains(&b'/') {
+		if names_path(ctx, name) {
 			continue;
 		}
 		let path = ctx.scalar(b"PATH")?.unwrap_or_default();
