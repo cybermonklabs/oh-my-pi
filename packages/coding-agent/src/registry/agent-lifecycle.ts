@@ -1154,7 +1154,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			const session = ref.session;
 			if (ref.status !== "idle" || !session) continue;
 			if (this.#parks.has(id) || this.#registry.get(id) !== ref) continue;
-			if (session.ircWakesPending || session.turnInFlight) {
+			if (session.ircWakesPending) {
 				this.#watchWakes(id, adopted, session);
 				continue;
 			}
