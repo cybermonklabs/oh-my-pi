@@ -1990,6 +1990,7 @@ export class ExtensionUiController {
 		countBefore: number,
 		silentAppend: boolean,
 	): void {
+		if (process.env.REPLAY_LOG) { const all = this.ctx.session.messages; const s = all.slice(countBefore).filter(m => m.role === 'custom' && m.customType === message.customType); (require("node:fs") as typeof import("node:fs")).appendFileSync(process.env.REPLAY_LOG!, `${JSON.stringify({ wall: Date.now(), apply: message.customType, wasStreaming, display: message.display, rendered: this.ctx.initialChatRendered, streamingNow: this.ctx.session.isStreaming, countBefore, countNow: all.length, sent: s.length, painted: s.map(m => this.ctx.eventController.hasPaintedCustomMessage(m)), sameTypeAnywhere: all.filter(m => m.role === 'custom' && m.customType === message.customType).length, silentAppend })}\n`); }
 		// Streaming cases update via message_end. Gate on initialChatRendered (#1955): a session_start
 		// sendMessage({display:true}) before renderInitialMessages would otherwise be duplicated.
 		if (wasStreaming || !message.display || !this.ctx.initialChatRendered) return;

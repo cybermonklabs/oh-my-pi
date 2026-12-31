@@ -152,6 +152,7 @@ const TRANSCRIPT_RENDER_CHUNK_MS = 8;
  * durable in the session file and reach the display on the next rebuild.
  */
 const TRANSCRIPT_REPLAY_MAX_ATTEMPTS = 5;
+const replayLog = (row: object): void => { if (process.env.REPLAY_LOG) (require("node:fs") as typeof import("node:fs")).appendFileSync(process.env.REPLAY_LOG, `${JSON.stringify({ wall: Date.now(), ...row })}\n`); };
 
 /**
  * The display transcript the live chat draws of `session`, as the display settings choose it: the
@@ -1438,7 +1439,9 @@ export class UiHelpers {
 				keepInFlightToolCalls: ctx.viewSession.isStreaming,
 			});
 		const parked = options.focus && this.#parked?.session === session ? this.#parked : undefined;
+		const firstAt = performance.now();
 		let context = buildContext();
+		replayLog({ firstBuildMs: Math.round(performance.now() - firstAt), messages: context.messages.length, streaming: ctx.viewSession.isStreaming });
 
 		// Build off-screen: incremental construction still yields to terminal input, while the
 		// shown transcript keeps drawing until the replacement is ready to swap in.
@@ -1499,6 +1502,7 @@ export class UiHelpers {
 			ctx.updatePendingMessagesDisplay();
 			let irc: IrcExpiryReplay | undefined;
 			while (true) {
+				const passAt = performance.now(), passSync = ctx.viewSession.isStreaming;
 				const passRendererSetVersion = this.#textRendererSetVersion;
 				irc =
 					parked?.irc && parked.key.sessionId === ctx.session.sessionManager.getSessionId()
@@ -1518,6 +1522,7 @@ export class UiHelpers {
 				}
 				if (superseded()) return;
 				const entriesChanged = ctx.viewSession.sessionManager.getEntries().length !== replayEntryCount;
+				replayLog({ pass: replayAttempts + 1, ms: Math.round(performance.now() - passAt), sync: passSync, streamingNow: ctx.viewSession.isStreaming, messages: context.messages.length, before: replayEntryCount, after: ctx.viewSession.sessionManager.getEntries().length });
 				if (!entriesChanged && passRendererSetVersion === this.#textRendererSetVersion) break;
 				replayAttempts++;
 				if (replayAttempts >= TRANSCRIPT_REPLAY_MAX_ATTEMPTS) {
@@ -1535,8 +1540,10 @@ export class UiHelpers {
 				// changed, while the transcript replay yielded. The display callback stayed gated by
 				// initialChatRendered; discard the stale partial tree and replay the current session
 				// once more instead of letting a reentrant synchronous rebuild interleave.
+				const buildAt = performance.now();
 				context = buildContext();
 				replayEntryCount = ctx.viewSession.sessionManager.getEntries().length;
+				replayLog({ rebuildMs: Math.round(performance.now() - buildAt), messages: context.messages.length });
 				await refreshAssistantMessageLinkTargets(ctx, assistantMessages(context));
 				if (superseded()) return;
 				transcript.abort();
@@ -1568,6 +1575,7 @@ export class UiHelpers {
 			if (parking) this.#parked = parking;
 			this.#shown = ctx.viewSession;
 			this.#lastStatus = undefined;
+			replayLog({ committed: true });
 			committed = true;
 			options.onCommit?.(context);
 		} finally {

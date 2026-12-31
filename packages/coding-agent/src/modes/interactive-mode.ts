@@ -4401,6 +4401,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	rebuildChatFromMessages(options?: { readonly reuseRows?: boolean }): void {
+		if (process.env.REPLAY_LOG) (require("node:fs") as typeof import("node:fs")).appendFileSync(process.env.REPLAY_LOG!, `${JSON.stringify({ wall: Date.now(), rebuildChat: new Error().stack?.split('\\n').slice(2, 5).map(l => l.trim().slice(0, 120)) })}\n`);
 		this.#uiHelpers.discardParkedView();
 		// Mid-stream rebuilds replay committed messages only: the in-flight reply and its pending tool calls keep
 		// their live blocks in place, the replay lands above them (#3656).

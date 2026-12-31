@@ -1807,6 +1807,7 @@ export class EventController {
 	 * session's transcript and must not bleed into the new one.
 	 */
 	resetTranscriptAnchors(): void {
+		if (process.env.REPLAY_LOG) (require("node:fs") as typeof import("node:fs")).appendFileSync(process.env.REPLAY_LOG!, `${JSON.stringify({ wall: Date.now(), resetAnchors: true })}\n`);
 		if (this.#messageUpdateTimer) {
 			clearTimeout(this.#messageUpdateTimer);
 			this.#messageUpdateTimer = undefined;
@@ -2026,6 +2027,7 @@ export class EventController {
 
 	async #handleMessageStart(event: Extract<AgentSessionEvent, { type: "message_start" }>): Promise<void> {
 		this.#ensureWorkingLoaderWhileStreaming();
+		if (process.env.REPLAY_LOG && event.message.role === 'custom') (require("node:fs") as typeof import("node:fs")).appendFileSync(process.env.REPLAY_LOG!, `${JSON.stringify({ wall: Date.now(), start: event.message.customType, rendered: this.ctx.initialChatRendered, streaming: this.ctx.viewSession.isStreaming, inState: this.ctx.session.messages.includes(event.message), seen: this.#renderedCustomMessages.has(customMessageSignature(event.message)) })}\n`);
 		if (event.message.role === "hookMessage" || event.message.role === "custom") {
 			if (event.message.role === "custom" && !this.ctx.initialChatRendered && !this.ctx.viewSession.isStreaming) {
 				// Idle custom append while no transcript render has committed (e.g. a startup
