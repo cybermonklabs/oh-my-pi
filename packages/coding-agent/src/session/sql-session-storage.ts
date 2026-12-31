@@ -4684,7 +4684,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			const lockBound = options.waitMs === undefined ? LEASE_CLAIM_LOCK_BOUND_MS : deadline - performance.now();
 			// With a wait, the claim's read of the lease row after a lock wait that ran out ends with the wait too.
 			const lookupBy = options.waitMs === undefined ? undefined : deadline;
-			const claim = this.claim(sessionId, file, options.onLost, lockBound, lookupBy);
+			const claim = this.claim(sessionId, file, options.onLost, lockBound);
 			if (!claim) {
 				// Only a SQLite claim's OS lock refuses here: another process holds it, and may be letting it go.
 				const left = lockDeadline - performance.now();
