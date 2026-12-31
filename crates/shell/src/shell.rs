@@ -2703,12 +2703,8 @@ async fn read_output(
 		let n = match next_read(&reader, &mut buf, &cancel_token, &mut drain).await {
 			Ok(Some(n @ 1..)) => n,
 			Ok(Some(_)) => break,
-			// Stopped short of the end of file: the pipe was still open, so its
-			// writer may write more than was read.
-			Ok(None) => {
-				incomplete = true;
-				break;
-			},
+			// MUTANT: the streaming reader counts a stop before EOF as complete.
+			Ok(None) => break,
 			Err(_) => {
 				incomplete = true;
 				break;
@@ -2725,11 +2721,8 @@ async fn read_output(
 				continue;
 			},
 			PipeRead::End => break,
-			// As on Unix: stopped short of the end of file.
-			PipeRead::Stopped => {
-				incomplete = true;
-				break;
-			},
+			// MUTANT: the streaming reader counts a stop before EOF as complete.
+			PipeRead::Stopped => break,
 			PipeRead::Failed => {
 				incomplete = true;
 				break;
