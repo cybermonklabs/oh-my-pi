@@ -1,4 +1,23 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { scheduler } from "node:timers/promises";
+
+/**
+ * Runs a function, with any arguments after it, in the async context in which this file was first evaluated, and
+ * returns what it returns. A timer keeps the async context it is armed in (the value of every `AsyncLocalStorage` store
+ * at that moment: the logger's context, a session's scopes) until it runs or is cleared. A timer that one caller arms
+ * for later, for an agent that may finish first, keeps that caller's stores, and all they reach, as long. Armed inside
+ * this, it keeps the context of this file's first evaluation instead of its caller's; its callback carries what it
+ * needs from the caller as plain values.
+ *
+ * Limit: the context is taken once, when this file (src/async.ts) is first evaluated in the realm (a process or a
+ * worker thread). It is empty only when that evaluation runs outside every store: when the first module that imports
+ * this file is loaded by a static import at process or worker start, or, as in the CLI and its worker entries, by an
+ * import at start before anything enters a store. A host that first loads pi-utils (its root, or any module that
+ * imports this file) inside a store of its own keeps that store's value here for the life of the realm, and every
+ * timer armed through this runs in that store.
+ */
+export const inEmptyContext: <R, TArgs extends unknown[]>(fn: (...args: TArgs) => R, ...args: TArgs) => R =
+	AsyncLocalStorage.snapshot();
 
 /**
  * Largest delay `setTimeout` (and `timers/promises` `scheduler.wait`)
