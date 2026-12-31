@@ -95,8 +95,11 @@ export interface TodoTrackerHost {
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	scheduleAgentContinue(options: { source: string; generation?: number }): void;
 	promptGeneration(): number;
-	/** Something outside the model (a background job, child agent or queued peer message) will resume the run. */
-	hasWakeSources(): boolean;
+	/**
+	 * Something outside the model (a background job, child agent or queued peer message) will resume the run. A promise
+	 * where the answer comes from main (a subagent worker's session).
+	 */
+	hasWakeSources(): boolean | Promise<boolean>;
 	getActiveToolNames(): string[];
 	getEnabledToolNames(): string[];
 	toolRegistry(): Map<string, AgentTool>;
@@ -318,7 +321,8 @@ export class TodoTracker {
 			});
 			return false;
 		}
-		if (this.#host.hasWakeSources()) {
+		const wakes = this.#host.hasWakeSources();
+		if (typeof wakes === "boolean" ? wakes : await wakes) {
 			logger.debug("Todo completion: background work or child agents will resume the run; skipping reminder", {
 				incomplete: incomplete.length,
 			});

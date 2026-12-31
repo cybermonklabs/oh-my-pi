@@ -34,10 +34,11 @@ import {
 } from "../../registry/agent-lifecycle";
 import { AgentRegistry, type RegistryListener } from "../../registry/agent-registry";
 import { PromptDroppedError, SessionBusyError } from "../../session/agent-session";
+import { stalledWaiters } from "../../session/stalled-waiters";
 import type { WorkerThreadLink } from "../protocol";
 import { installPeerBridge } from "../peer-agent-session";
 import { RemoteAgentSession, SessionHostClient } from "../remote-agent-session";
-import { isRpcProxy, registerRpcError, type RpcServe, rpcSync } from "../rpc";
+import { isRpcProxy, registerRpcError, type RpcServe, rpcNote } from "../rpc";
 import type { ThreadService, WorkerPeer } from "../services";
 import { holdRemoteSession, onLocalSessionRegistered, releaseRemoteSession } from "../session-directory";
 import {
@@ -168,8 +169,8 @@ export class MainSessionBridge {
 	}
 
 	/**
-	 * Keep `stop` until it runs or the worker dies; returns it marked sync so
-	 * the worker can unsubscribe without a round trip of its own.
+	 * Keep `stop` until it runs or the worker dies; returns it marked as a
+	 * notification, so the worker unsubscribes without waiting for main.
 	 */
 	track(stop: () => void): () => void {
 		return trackWorkerSubscription(this.#subscriptions, stop);
@@ -367,6 +368,8 @@ function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry, Agent
 		awaitsBlocksOn: (registry, agent, target, sentAt) => registry.awaits.blocksOn(agent, target, sentAt),
 		awaitsBlockedVia: (registry, agent, target, sentAt) => registry.awaits.blockedVia(agent, target, sentAt),
 		awaitsWaitersOn: (registry, target) => registry.awaits.waitersOn(target),
+		// The same function a worker would run over its proxies of this registry and of `IrcBus.global()`.
+		stalledWaiters: (registry, agentId) => stalledWaiters(registry, agentId),
 		awaitsSubscribe: (registry, listener) => bridge.forward(listener, forward => registry.awaits.onChange(forward)),
 	};
 }
@@ -420,7 +423,7 @@ function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 			// `exit` aborts this before it drops tracked subscriptions, so the receiver is still ours here.
 			bridge.exited.signal.addEventListener("abort", onExit, { once: true });
 			const detach = bridge.track(bus.attachReceiver(agentId, receive));
-			return rpcSync(() => {
+			return rpcNote(() => {
 				bridge.exited.signal.removeEventListener("abort", onExit);
 				detach();
 			});

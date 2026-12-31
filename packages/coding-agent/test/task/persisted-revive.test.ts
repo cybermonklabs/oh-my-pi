@@ -35,6 +35,7 @@ import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/p
 import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { ArtifactManagerApi } from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { type CustomMessage, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -210,13 +211,56 @@ interface ReviveOwnerOptions {
 	eventBus?: EventBus;
 	/** Root session model; it grants per-call models only to the root's direct children. */
 	model?: Model;
+	/** The root's artifact manager, which the revived session adopts. */
+	artifactManager?: ArtifactManagerApi;
+}
+
+/**
+ * An artifact manager as a subagent worker sees main's: `sessionDir` is a blocking read of main, `readSessionDir` an
+ * awaited one. It logs each read.
+ */
+class ReadLoggingArtifacts implements ArtifactManagerApi {
+	readonly reads: string[] = [];
+	readonly dir: string;
+	readonly #sessionDir: string;
+
+	constructor(sessionDir: string) {
+		this.#sessionDir = sessionDir;
+		this.dir = path.join(sessionDir, "local");
+	}
+
+	get sessionDir(): string {
+		this.reads.push("blocking");
+		return this.#sessionDir;
+	}
+
+	readSessionDir(): Promise<string> {
+		this.reads.push("awaited");
+		return Promise.resolve(this.#sessionDir);
+	}
+
+	allocatePath(): Promise<{ id: string; path: string }> {
+		return Promise.reject(new Error("no spill in this test"));
+	}
+
+	save(): Promise<string> {
+		return Promise.reject(new Error("no spill in this test"));
+	}
+
+	exists(): Promise<boolean> {
+		return Promise.resolve(false);
+	}
+
+	getPath(): Promise<string | null> {
+		return Promise.resolve(null);
+	}
 }
 
 function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
 	const parentSession = {
 		sessionManager: {
 			getCwd: () => cwd,
-			getArtifactManager: () => undefined,
+			getArtifactManager: () => owner.artifactManager,
 			getSessionId: () => "root-session",
 			getStorage: () => new FileSessionStorage(),
 		},
@@ -528,6 +572,14 @@ describe("persisted subagent revival", () => {
 		await Bun.write(artifactPath, completedReport);
 		await runWake(handle);
 		expect(await Bun.file(artifactPath).text()).toBe(completedReport);
+	});
+
+	it("adopts the root's artifact manager with an awaited read of its session directory first", async () => {
+		const artifacts = new ReadLoggingArtifacts(makeTempDir());
+		stubCreate();
+		await revivePersisted({}, { artifactManager: artifacts });
+		// On a subagent worker the manager is main's, which keeps this answer: no later read of it waits for main.
+		expect(artifacts.reads[0]).toBe("awaited");
 	});
 
 	it("cold-revives a restricted contract without loading hostile same-name capabilities", async () => {

@@ -1,6 +1,7 @@
 import { type PipeStreams, type ShellFsDirEntry, ShellFsFileType } from "@oh-my-pi/pi-natives";
 import { formatBytes, formatDuration, logger, sanitizeText, spillUrl, truncate } from "@oh-my-pi/pi-utils";
 import type { AsyncJob } from "../async";
+import type { EvictedJob } from "../async/job-manager";
 import { jobOutputSources, type JobOutputSource, jobStreamUri } from "../async/job-output";
 import { resolveTailSelector } from "../tools/read-selector";
 import { formatSingleLine } from "../tools/details/read";
@@ -12,9 +13,12 @@ import {
 	describeEvictedJob,
 	executeCancel,
 	runningAgentsOutsideJobs,
+	runningAgentsOutsideJobsAsync,
 	runningTaskProgressSuffix,
 	settledJobIds,
+	settledJobIdsOf,
 	snapshotJobs,
+	snapshotJobsAsync,
 } from "../async/job-control";
 import { collapseCommand } from "../cli/ps-model";
 import type { UnitSnapshot } from "../daemon/daemon-types";
@@ -30,7 +34,10 @@ import {
 	stopService,
 } from "../launch/services";
 import { AGENT_KILL_LABEL } from "../session/messages";
+import { RemoteAgentRegistry } from "../thread/services/agents-remote";
+import { RemoteAsyncJobManager } from "../thread/services/async-jobs-remote";
 import type { ProcReadDetails } from "../tools/details/proc-render";
+import type { AgentActivitySnapshot, JobSnapshot } from "../tools/details/wait";
 import procPromptDoc from "../prompts/internal-urls/proc.md" with { type: "text" };
 import procReferenceDoc from "../prompts/internal-urls/proc-reference.md" with { type: "text" };
 import type { ToolSession } from "../tools";
@@ -95,6 +102,64 @@ function serviceMode(service: UnitSnapshot): "persist" | "session" | "detached" 
 
 function ownerJobs(session: ToolSession): AsyncJob[] {
 	return session.asyncJobManager?.getAllJobs({ ownerId: session.getAgentId?.() ?? undefined }) ?? [];
+}
+
+/**
+ * A subagent worker's reads for a proc:// handler. Each is an awaited call to main where the in-process read would
+ * park the whole worker on main; a read of a proxy that is not main's stays the in-process read.
+ */
+class WorkerProcReads {
+	readonly #session: ToolSession;
+	readonly #manager: RemoteAsyncJobManager | undefined;
+	readonly #registry: RemoteAgentRegistry | undefined;
+	readonly #ownerId: string | undefined;
+
+	constructor(
+		session: ToolSession,
+		manager: RemoteAsyncJobManager | undefined,
+		registry: RemoteAgentRegistry | undefined,
+	) {
+		this.#session = session;
+		this.#manager = manager;
+		this.#registry = registry;
+		this.#ownerId = session.getAgentId?.() ?? undefined;
+	}
+
+	/** The caller's jobs; see {@link ownerJobs}. */
+	async jobs(): Promise<AsyncJob[]> {
+		return this.#manager ? this.#manager.getAllJobsAsync({ ownerId: this.#ownerId }) : ownerJobs(this.#session);
+	}
+
+	/** See {@link runningAgentsOutsideJobs}. */
+	async agents(): Promise<AgentActivitySnapshot[]> {
+		return this.#registry
+			? runningAgentsOutsideJobsAsync(this.#session, this.#registry, this.#manager)
+			: runningAgentsOutsideJobs(this.#session);
+	}
+
+	/** See {@link snapshotJobs}. */
+	async snapshots(jobs: AsyncJob[]): Promise<JobSnapshot[]> {
+		return this.#manager ? snapshotJobsAsync(this.#manager, jobs) : snapshotJobs(this.#session, jobs);
+	}
+
+	/** The caller's evicted job `id`; see `AsyncJobManagerApi.getEvictedJob`. */
+	async evicted(id: string): Promise<EvictedJob | undefined> {
+		return this.#manager
+			? this.#manager.getEvictedJobAsync(id, { ownerId: this.#ownerId })
+			: this.#session.asyncJobManager?.getEvictedJob(id, { ownerId: this.#ownerId });
+	}
+
+	/** The manager's row for `id` now. */
+	async job(id: string): Promise<AsyncJob | undefined> {
+		return this.#manager ? this.#manager.getJobAsync(id) : this.#session.asyncJobManager?.getJob(id);
+	}
+}
+
+/** {@link WorkerProcReads} for a session on a subagent worker; undefined in-process, where a handler reads at once. */
+function workerReads(session: ToolSession): WorkerProcReads | undefined {
+	const manager = session.asyncJobManager instanceof RemoteAsyncJobManager ? session.asyncJobManager : undefined;
+	const registry = session.agentRegistry instanceof RemoteAgentRegistry ? session.agentRegistry : undefined;
+	return manager || registry ? new WorkerProcReads(session, manager, registry) : undefined;
 }
 
 /**
@@ -207,16 +272,19 @@ async function streamPage(
 
 /** The caller's job behind `proc://<id>/streams`; the error says what `id` is when it is not one. */
 async function streamsJob(session: ToolSession, id: string, signal: AbortSignal | undefined): Promise<AsyncJob> {
-	const job = ownerJobs(session).find(item => item.id === id);
+	const worker = workerReads(session);
+	const job = (worker ? await worker.jobs() : ownerJobs(session)).find(item => item.id === id);
 	if (!job) {
-		const kind = runningAgentsOutsideJobs(session).some(agent => agent.id === id)
+		const kind = (worker ? await worker.agents() : runningAgentsOutsideJobs(session)).some(agent => agent.id === id)
 			? "an agent"
 			: cfgLaunchEnabled.get(session.settings) &&
 				  (await listServicesTolerant(session, signal)).services.some(service => service.key === id)
 				? "a service"
 				: undefined;
 		if (kind) throw new Error(`${id} is ${kind}; it has no streams. Read proc://${id} for its output.`);
-		const evicted = session.asyncJobManager?.getEvictedJob(id, { ownerId: session.getAgentId?.() ?? undefined });
+		const evicted = worker
+			? await worker.evicted(id)
+			: session.asyncJobManager?.getEvictedJob(id, { ownerId: session.getAgentId?.() ?? undefined });
 		throw new Error(evicted ? `No streams kept: ${describeEvictedJob(evicted)}` : `Background job not found: ${id}`);
 	}
 	return job;
@@ -232,9 +300,18 @@ function pipeStreams(job: AsyncJob): PipeStreams {
 	return streams;
 }
 
-/** In a worker, listing and paging cross the registry boundary. Don't return a recycled or transferred row. */
-function assertStreamsRetained(session: ToolSession, job: AsyncJob): void {
-	const current = session.asyncJobManager?.getJob(job.id);
+/**
+ * In a worker, listing and paging cross the registry boundary. Don't return a recycled or transferred row. The
+ * check is a promise on a subagent worker, whose read of main's row is an awaited call.
+ */
+function assertStreamsRetained(session: ToolSession, job: AsyncJob): Promise<void> | undefined {
+	const worker = workerReads(session);
+	if (worker) return worker.job(job.id).then(current => assertRetained(session, job, current));
+	assertRetained(session, job, session.asyncJobManager?.getJob(job.id));
+	return undefined;
+}
+
+function assertRetained(session: ToolSession, job: AsyncJob, current: AsyncJob | undefined): void {
 	if (!current || current.generation !== job.generation || current.ownerId !== (session.getAgentId?.() ?? undefined)) {
 		throw new Error(`Stream no longer owned or retained: proc://${job.id}/streams`);
 	}
@@ -265,7 +342,8 @@ async function streamsResource(
 				throw new Error(`Stream not found: proc://${id}/streams/${stream}. List them with proc://${id}/streams.`);
 			result = await streamPage(url, source, context);
 		}
-		assertStreamsRetained(session, job);
+		const retained = assertStreamsRetained(session, job);
+		if (retained) await retained;
 		return result;
 	}
 	const streams = pipeStreams(job);
@@ -327,8 +405,11 @@ export class ProcProtocolHandler implements ProtocolHandler {
 		if (!session) throw new Error("proc:// requires a tool session");
 		const { id, action } = target(url);
 		if (!id || action !== "stdin" || !cfgLaunchEnabled.get(session.settings)) return null;
-		if (ownerJobs(session).some(job => job.id === id)) return null;
-		if (runningAgentsOutsideJobs(session).some(agent => agent.id === id)) return null;
+		const worker = workerReads(session);
+		if ((worker ? await worker.jobs() : ownerJobs(session)).some(job => job.id === id)) return null;
+		if ((worker ? await worker.agents() : runningAgentsOutsideJobs(session)).some(agent => agent.id === id)) {
+			return null;
+		}
 		const logPath = await serviceLogPath(session, id);
 		if (!logPath) return null;
 		return options?.create || (await Bun.file(logPath).exists()) ? logPath : null;
@@ -344,15 +425,17 @@ export class ProcProtocolHandler implements ProtocolHandler {
 			let streams: readonly { id: number }[];
 			if (job.outputs) {
 				streams = await jobOutputSources(job);
-				assertStreamsRetained(session, job);
+				const retained = assertStreamsRetained(session, job);
+				if (retained) await retained;
 			} else streams = pipeStreams(job).list();
 			return streams.map(info => ({ name: String(info.id), fileType: ShellFsFileType.File }));
 		}
 		if (id || procTarget.action !== "stdin") throw new Error(`Not a directory: ${url.rawHref ?? url.href}`);
 
 		const names = new Map<string, "job" | "other">();
-		for (const job of ownerJobs(session)) names.set(job.id, "job");
-		for (const agent of runningAgentsOutsideJobs(session)) {
+		const worker = workerReads(session);
+		for (const job of worker ? await worker.jobs() : ownerJobs(session)) names.set(job.id, "job");
+		for (const agent of worker ? await worker.agents() : runningAgentsOutsideJobs(session)) {
 			if (!names.has(agent.id)) names.set(agent.id, "other");
 		}
 		if (cfgLaunchEnabled.get(session.settings)) {
@@ -374,14 +457,17 @@ export class ProcProtocolHandler implements ProtocolHandler {
 		if (procTarget.action === "streams") return streamsResource(url, session, id, procTarget.stream, context);
 		if (procTarget.action !== "stdin") throw new Error(writeOnlyError(id || "<id>", procTarget.action));
 		if (!id && context?.skipDirectoryListing) return textResource(url, "", undefined, true);
-		const jobs = ownerJobs(session);
+		const worker = workerReads(session);
+		const jobs = worker ? await worker.jobs() : ownerJobs(session);
 		// Jobs and agents are in-process; a hung daemon must not hide them.
 		const { services, error: servicesError } = cfgLaunchEnabled.get(session.settings)
 			? await listServicesTolerant(session, context?.signal)
 			: { services: [], error: undefined };
 		if (!id) {
 			const now = Date.now();
-			const snapshots = snapshotJobs(session, jobs);
+			const snapshots = worker ? await worker.snapshots(jobs) : snapshotJobs(session, jobs);
+			// On a worker one read of main's registry serves the rows and the details.
+			const agents = worker ? await worker.agents() : undefined;
 			const rows = [
 				...jobs.map((job, index) => {
 					const duration =
@@ -392,7 +478,7 @@ export class ProcProtocolHandler implements ProtocolHandler {
 					const intent = job.intent ? `${job.intent} — ` : "";
 					return `${job.id} [${job.type}] ${jobState(job)} ${duration} — ${intent}${job.label.replace(/\s+/g, " ")}${progress}`;
 				}),
-				...runningAgentsOutsideJobs(session).map(
+				...(agents ?? runningAgentsOutsideJobs(session)).map(
 					agent =>
 						`${agent.id} [task] running up ${formatDuration(agent.ageMs)} — ${agent.activity ?? "agent"}${agentStaleNote(agent)}`,
 				),
@@ -401,7 +487,7 @@ export class ProcProtocolHandler implements ProtocolHandler {
 			];
 			return textResource(url, rows.join("\n") || "No background jobs or services.", undefined, true, {
 				jobs: snapshots,
-				agents: runningAgentsOutsideJobs(session),
+				agents: agents ?? runningAgentsOutsideJobs(session),
 				daemons: services,
 			});
 		}
@@ -421,7 +507,7 @@ export class ProcProtocolHandler implements ProtocolHandler {
 			);
 		}
 		if (job) {
-			const snapshot = snapshotJobs(session, [job])[0];
+			const snapshot = (worker ? await worker.snapshots([job]) : snapshotJobs(session, [job]))[0];
 			const lines = [
 				`${job.id} [${job.type}] — ${jobState(job)} — ${job.intent ? `${job.intent} — ` : ""}${job.label}${runningTaskProgressSuffix(snapshot, { duration: true })}`,
 			];
@@ -443,7 +529,7 @@ export class ProcProtocolHandler implements ProtocolHandler {
 				log: lines.slice(1).join("\n"),
 			});
 		}
-		const agent = runningAgentsOutsideJobs(session).find(item => item.id === id);
+		const agent = (worker ? await worker.agents() : runningAgentsOutsideJobs(session)).find(item => item.id === id);
 		if (agent)
 			return textResource(
 				url,
@@ -452,7 +538,9 @@ export class ProcProtocolHandler implements ProtocolHandler {
 				false,
 				{ agents: [agent] },
 			);
-		const evicted = session.asyncJobManager?.getEvictedJob(id, { ownerId: session.getAgentId?.() ?? undefined });
+		const evicted = worker
+			? await worker.evicted(id)
+			: session.asyncJobManager?.getEvictedJob(id, { ownerId: session.getAgentId?.() ?? undefined });
 		if (evicted) return textResource(url, describeEvictedJob(evicted));
 		if (servicesError)
 			throw new Error(`Background job or service not found: ${id} (services unavailable: ${servicesError})`);
@@ -474,11 +562,18 @@ export class ProcProtocolHandler implements ProtocolHandler {
 		// rather than calling the result genuinely late (#16052 review).
 		const callStartedAt = Date.now();
 		const manager = session.asyncJobManager;
-		const settledAtEntry = manager ? settledJobIds(manager, ownerId) : undefined;
-		const jobs = ownerJobs(session);
+		const worker = workerReads(session);
+		// On a worker one read of main's rows gives both the entry state and the lookups below, as in-process.
+		const workerJobs = worker ? await worker.jobs() : undefined;
+		const settledAtEntry = manager
+			? workerJobs
+				? settledJobIdsOf(workerJobs)
+				: settledJobIds(manager, ownerId)
+			: undefined;
+		const jobs = workerJobs ?? ownerJobs(session);
 		const exactJob = jobs.find(item => item.id === id);
 		const agentJob = exactJob ? undefined : runningJobOfAgent(jobs, id);
-		const agent = runningAgentsOutsideJobs(session).find(item => item.id === id);
+		const agent = (worker ? await worker.agents() : runningAgentsOutsideJobs(session)).find(item => item.id === id);
 		let service: UnitSnapshot | undefined;
 		if (cfgLaunchEnabled.get(session.settings)) {
 			try {
@@ -546,7 +641,7 @@ export class ProcProtocolHandler implements ProtocolHandler {
 				details: { proc: { op: "cancel", jobs: [], cancelled: [{ id, status: outcome.status }] } },
 			};
 		}
-		const evicted = manager?.getEvictedJob(id, { ownerId });
+		const evicted = worker ? await worker.evicted(id) : manager?.getEvictedJob(id, { ownerId });
 		if (evicted) {
 			return {
 				content: [{ type: "text", text: `Nothing to cancel: ${describeEvictedJob(evicted)}` }],
