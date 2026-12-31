@@ -56,7 +56,7 @@ describe("stream timeout precedence", () => {
 		["steady state is the floor", 500_000, 300_000, {}, 500_000],
 		["environment override", undefined, 300_000, { [firstEnv]: "42" }, 42],
 		["environment disable", undefined, 300_000, { [firstEnv]: "0" }, undefined],
-		["global default", undefined, undefined, {}, 900_000],
+		["global default", undefined, undefined, {}, 300_000],
 	] as const)("resolves first event timeout: %s", (_label, idle, fallback, env, expected) => {
 		Object.assign(Bun.env, env);
 		expect(getStreamFirstEventTimeoutMs(idle, fallback)).toBe(expected);

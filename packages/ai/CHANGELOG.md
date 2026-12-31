@@ -34,6 +34,9 @@
 - Added `AssistantMessage.continued`, set on a stored failed turn that an automatic retry kept and continued from.
 - A Claude reply that comes through a gateway, Bedrock or Vertex keeps its redacted reasoning and the mark of a server-side fallback. Before, the stored turn lost them, and Anthropic refused the next request because its latest assistant message had changed.
 - `validateToolArguments` keeps the fields a closed schema does not name at every depth for a tool with `lenientArgValidation`, a flag that `Tool` now has. Before, it deleted the ones below the root and told nobody, so a subagent's report lost them.
+### Changed
+
+- The stream watchdogs wait 300 s by default again, for the first event and between events, not 900 s: with `PI_STREAM_FIRST_EVENT_TIMEOUT_MS` and `PI_STREAM_IDLE_TIMEOUT_MS` unset, a stuck host ends an attempt after 5 minutes, not 15, unless the model's catalog entry or an OpenAI-specific variable sets another window. A slow one-shot completion that needs longer sets those variables; the `providers.streamFirstEventTimeoutSeconds` and `providers.streamIdleTimeoutSeconds` settings reach session turns only.
 
 ## [19.9.0] - 2026-12-29
 
