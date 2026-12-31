@@ -2036,7 +2036,7 @@ pub fn enable(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: Func) ->
 	} else if ops.isset(b'a') {
 		(MiscKey::ZshDisabledAliases, table_names(ctx, Ht::Alias)?)
 	} else {
-		(MiscKey::DisabledBuiltins, builtin_names(ctx)?)
+		(MiscKey::DisabledBuiltins, builtin_names(ctx)?.into_iter().filter(|n| IntrinsicId::lookup(n, ctx.vp.mode).is_some() || word_list(PREFIXES).any(|w| w == n.as_slice())).collect())
 	};
 	let mut disabled = words(ctx, key)?;
 	if args.is_empty() {
