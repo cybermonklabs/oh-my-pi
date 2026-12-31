@@ -483,6 +483,16 @@ export declare class FileLock {
   /** Try to acquire `path` without blocking. */
   static tryAcquire(path: string, options?: FileLockOptions | undefined | null): FileLock
   /**
+   * Try to acquire `path` without blocking, only when `path` exists. Unlike
+   * `tryAcquire()`, it never creates `path`: a missing path fails, and
+   * nothing is left behind. On Unix the lock is taken on the file it opened,
+   * so it can lock a file in a directory where no new file can be created,
+   * and a missing path fails with "No such file or directory". On Windows
+   * the lock is the named mutex of `tryAcquire()`: the call checks first
+   * that `path` exists, and holds no file, which can go after that check.
+   */
+  static tryAcquireExisting(path: string): FileLock
+  /**
    * Whether any handle, in any process including this one, holds `path`.
    *
    * Observes without taking the lock: an `F_OFD_GETLK` query plus a
@@ -495,6 +505,14 @@ export declare class FileLock {
   static isHeld(path: string, options?: FileLockOptions | undefined | null): boolean
   /** Whether this handle owns the requested lock. */
   get acquired(): boolean
+  /**
+   * The device and inode of the file this handle's lock is on, read from
+   * the descriptor that holds the lock (`fstat(2)`). A path looked up
+   * before or after the claim can name another file than the one the claim
+   * opened; this cannot. `null` when the handle holds no lock, and on
+   * Windows, where the lock is a named mutex and covers no file.
+   */
+  lockedFile(): FileLockIdentity | null
   /**
    * Release this handle's ownership without affecting a successor. A
    * `removeOnRelease` lock whose file could not be removed is released
@@ -3489,6 +3507,15 @@ export interface FileChangePrivacy {
   workRoots: Array<string>
   /** Always private, including descendants. Overrides a work root. */
   privatePaths: Array<string>
+}
+
+/**
+ * The device and inode of the file a lock is on ([`FileLock::locked_file`]),
+ * as `fs.statSync(path, { bigint: true })` reports them.
+ */
+export interface FileLockIdentity {
+  dev: bigint
+  ino: bigint
 }
 
 /**
