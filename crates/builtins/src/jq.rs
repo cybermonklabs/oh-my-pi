@@ -736,7 +736,7 @@ def tonumber: tonumber_;
 		let arena = Arena::default();
 		let read = |import: load::Import<PathBuf>| -> Result<File<String, PathBuf>, String> {
 			let path = find_import(&linker, &import, ".jq")?;
-			let code = fs.read_to_string(&path).map_err(|e| e.to_string())?;
+			let code = fs.read_to_string(&path).map_err(|e| read::directory_open_error(fs, &path, e).to_string())?;
 			Ok(File { code, path })
 		};
 		// The embedded registry replaces jaq-std's hard-coded builtin list.
@@ -1105,11 +1105,33 @@ mod read {
 	/// Read a whole file through the injected filesystem into owned bytes.
 	///
 	/// Never memory-mapped: jq runs inside the host process, where a concurrent
-	/// truncation of a mapped file would SIGBUS the whole host.
+	/// truncation of a mapped file would SIGBUS the whole host. On Windows the
+	/// open of a directory fails; [`directory_open_error`] gives it the error
+	/// Unix gives.
 	pub fn load_file(fs: &BlockingFs, path: &Path) -> io::Result<Vec<u8>> {
 		let mut bytes = Vec::new();
-		fs.open(path)?.read_to_end(&mut bytes)?;
+		fs.open(path).map_err(|e| directory_open_error(fs, path, e))?.read_to_end(&mut bytes)?;
 		Ok(bytes)
+	}
+
+	/// Return `error`, from a failed read open of `path` through `fs`, as the
+	/// `EISDIR` that Unix gives when Windows refused the open because `path`
+	/// is a directory: `CreateFileW` opens no directory without
+	/// `FILE_FLAG_BACKUP_SEMANTICS` and fails with `ERROR_ACCESS_DENIED`. On
+	/// Unix jq opens a directory to read only when the caller may list it, and
+	/// then its read fails with `EISDIR`, so the error becomes `EISDIR` only
+	/// when `path` opens as a directory. With it the caller takes the branch
+	/// jq takes for a directory on Unix. A provider's refusal keeps its
+	/// meaning, as do other errors and every error on another platform.
+	pub fn directory_open_error(fs: &BlockingFs, path: &Path, error: io::Error) -> io::Error {
+		if cfg!(windows)
+			&& error.kind() == io::ErrorKind::PermissionDenied
+			&& fs.is_native_local(path)
+			&& fs.open_dir(path, true).is_ok()
+		{
+			return io::Error::new(io::ErrorKind::IsADirectory, "Is a directory");
+		}
+		error
 	}
 
 	pub fn invalid_data(e: impl std::error::Error + Send + Sync + 'static) -> std::io::Error {
@@ -2976,6 +2998,9 @@ mod tests {
 		let (code, _, err) = jq(&["-n", "--rawfile", "n", "nope.json", "$n"]);
 		let expected = "jq: Bad JSON in --rawfile n nope.json: Could not open nope.json: No such file or directory\n";
 		assert_eq!((code, err.as_str()), (2, expected));
+		let (code, _, err) = jq(&["-n", "--rawfile", "n", "dir", "$n"]);
+		let expected = "jq: Bad JSON in --rawfile n dir: Could not open dir: It's a directory\n";
+		assert_eq!((code, err.as_str()), (2, expected));
 		let (code, _, err) = jq(&["-n", "--slurpfile", "n", "dir", "$n"]);
 		let expected = "jq: Bad JSON in --slurpfile n dir: Could not open dir: It's a directory\n";
 		assert_eq!((code, err.as_str()), (2, expected));
@@ -2990,6 +3015,130 @@ mod tests {
 		// the program given before `-f` is still its file
 		let (code, _, err) = jq(&["dir", "-f"]);
 		assert_eq!((code, err.as_str()), (2, "jq: Could not open dir: It's a directory\n"));
+
+		// a module that is a directory fails to load with "Is a directory", as
+		// on Unix; on Windows its open was refused ("Access is denied"). These
+		// messages keep the OS error's own text (Unix adds its errno), so only
+		// their start is checked
+		std::fs::create_dir(dir.path().join("m.jq")).expect("mkdir");
+		std::fs::create_dir(dir.path().join("m.json")).expect("mkdir");
+		let lib = dir.path().to_str().expect("a UTF-8 temporary directory");
+		let (code, _, err) = jq(&["-n", "-L", lib, "import \"m\" as m; 1"]);
+		assert_eq!(code, 3, "stderr: {err:?}");
+		assert!(err.starts_with("jq: error: Is a directory"), "stderr: {err:?}");
+		let (code, _, err) = jq(&["-n", "-L", lib, "import \"m\" as $m; $m"]);
+		assert_eq!(code, 3, "stderr: {err:?}");
+		let line = err.lines().next().unwrap_or_default();
+		let data = line.starts_with("jq: error loading data file ") && line.contains(": Is a directory");
+		assert!(data, "stderr: {err:?}");
+	}
+
+	/// Removes the backup and restore privileges from the process token, so an
+	/// access check honours a directory's DACL. With the backup privilege
+	/// enabled (Git Bash enables it for an administrator, as on the Windows
+	/// runners, and every child inherits it) an open with
+	/// `FILE_FLAG_BACKUP_SEMANTICS`, which is how the VFS opens a directory,
+	/// passes any DACL, as root lists any directory on Unix. nextest runs each
+	/// test in a process of its own. `windows-sys` declares the token calls
+	/// under its `Win32_Security` feature, which this crate does not enable.
+	#[cfg(windows)]
+	fn remove_backup_privileges() {
+		use windows_sys::{
+			Win32::{
+				Foundation::{CloseHandle, HANDLE, LUID},
+				System::Threading::GetCurrentProcess,
+			},
+			core::BOOL,
+		};
+
+		/// `TOKEN_PRIVILEGES` with one privilege.
+		#[repr(C)]
+		struct TokenPrivileges {
+			count:      u32,
+			luid:       LUID,
+			attributes: u32,
+		}
+		#[link(name = "advapi32")]
+		unsafe extern "system" {
+			fn OpenProcessToken(process: HANDLE, access: u32, token: *mut HANDLE) -> BOOL;
+			fn LookupPrivilegeValueW(system: *const u16, name: *const u16, luid: *mut LUID) -> BOOL;
+			fn AdjustTokenPrivileges(
+				token: HANDLE,
+				disable_all: BOOL,
+				state: *const TokenPrivileges,
+				length: u32,
+				previous: *mut TokenPrivileges,
+				returned: *mut u32,
+			) -> BOOL;
+		}
+		const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
+		const SE_PRIVILEGE_REMOVED: u32 = 0x0004;
+
+		let mut token: HANDLE = std::ptr::null_mut();
+		// SAFETY: `token` is a valid out pointer; the pseudo handle needs no close.
+		let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token) };
+		assert_ne!(opened, 0, "OpenProcessToken: {}", io::Error::last_os_error());
+		for name in ["SeBackupPrivilege", "SeRestorePrivilege"] {
+			let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+			let mut luid = LUID::default();
+			// SAFETY: `name` is NUL-terminated and outlives the call; `luid` is a
+			// valid out pointer.
+			let found = unsafe { LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut luid) };
+			assert_ne!(found, 0, "LookupPrivilegeValueW: {}", io::Error::last_os_error());
+			let state = TokenPrivileges { count: 1, luid, attributes: SE_PRIVILEGE_REMOVED };
+			// SAFETY: `token` was opened with TOKEN_ADJUST_PRIVILEGES and `state`
+			// outlives the call; no previous state is asked for. A token without
+			// the privilege succeeds with ERROR_NOT_ALL_ASSIGNED, as wanted.
+			let adjusted = unsafe {
+				AdjustTokenPrivileges(token, 0, &state, 0, std::ptr::null_mut(), std::ptr::null_mut())
+			};
+			assert_ne!(adjusted, 0, "AdjustTokenPrivileges: {}", io::Error::last_os_error());
+		}
+		// SAFETY: `token` is an open handle this function owns.
+		unsafe { CloseHandle(token) };
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn a_directory_the_caller_may_not_list_reads_permission_denied() {
+		// On Unix jq opens a file to read (`fopen` for an operand, `open` in
+		// `jv_load_file`), which fails with EACCES for a directory the caller
+		// may not list, so jq 1.7 reads "Permission denied" there, not "It's a
+		// directory". `icacls` denies everyone the listing.
+		use std::os::windows::fs::OpenOptionsExt;
+
+		use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY};
+		remove_backup_privileges();
+		let dir = tempfile::TempDir::new().expect("tempdir");
+		let d = dir.path().join("dir");
+		std::fs::create_dir(&d).expect("mkdir");
+		let icacls = |args: &[&str]| {
+			let out = std::process::Command::new("icacls").arg(&d).args(args).output().expect("icacls");
+			assert!(out.status.success(), "icacls {args:?}: {out:?}");
+		};
+		icacls(&["/deny", "*S-1-1-0:(RD)"]);
+		// The control: a listing open of `dir`, as the VFS makes one, fails.
+		let listing = std::fs::OpenOptions::new()
+			.access_mode(FILE_LIST_DIRECTORY)
+			.custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+			.open(&d)
+			.map(drop);
+		let mut rows = Vec::new();
+		for (args, expected) in [
+			(&[".", "dir"][..], "jq: error: Could not open file dir: Permission denied\n"),
+			(&["-n", "--rawfile", "n", "dir", "$n"], "jq: Bad JSON in --rawfile n dir: Could not open dir: Permission denied\n"),
+			(&["-n", "--slurpfile", "n", "dir", "$n"], "jq: Bad JSON in --slurpfile n dir: Could not open dir: Permission denied\n"),
+			(&["dir", "-f"], "jq: Could not open dir: Permission denied\n"),
+		] {
+			let (code, out, err) = run_jq_in(dir.path().to_path_buf(), HashMap::new(), args, "");
+			rows.push((args, (code, out, err), expected));
+		}
+		// Give the listing back first, so the temporary directory can go.
+		icacls(&["/remove:d", "*S-1-1-0"]);
+		assert!(listing.is_err(), "the denial left dir listable: {listing:?}");
+		for (args, (code, out, err), expected) in rows {
+			assert_eq!((code, out.as_str(), err.as_str()), (2, "", expected), "{args:?}");
+		}
 	}
 
 	#[test]
