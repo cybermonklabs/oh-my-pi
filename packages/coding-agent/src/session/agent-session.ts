@@ -21755,7 +21755,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return (
 			this.#ircWakeHolds > 0 ||
 			this.#ircWakesAwaitingCompaction > 0 ||
-			this.#ircWakesInFlight > 0 ||
 			this.#irc.hasPending()
 		);
 	}
