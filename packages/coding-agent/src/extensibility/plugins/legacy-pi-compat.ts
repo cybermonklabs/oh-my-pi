@@ -1,7 +1,6 @@
 // oxlint-disable-next-line typescript/triple-slash-reference -- legacy virtual module declarations.
 /// <reference path="./legacy-pi-virtual-modules.d.ts" />
 
-import { Database } from "bun:sqlite";
 import type { OnLoadCallback } from "bun";
 import * as fs from "node:fs";
 import { createRequire, isBuiltin } from "node:module";
@@ -18,6 +17,7 @@ import {
 	relativePathWithinNormalizedRoot,
 	stripWindowsExtendedLengthPathPrefix,
 } from "@oh-my-pi/pi-utils";
+import { Database } from "@oh-my-pi/pi-utils/sqlite-database";
 import { registerPluginCacheInvalidator } from "../../discovery/helpers";
 import { assertBunCanImport } from "../module-path";
 

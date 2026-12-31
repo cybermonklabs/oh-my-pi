@@ -212,6 +212,7 @@ import {
 import type { ShapeInput } from "../spotlight/types";
 import { readBinary, resolveBinaryViewPath } from "./read-binary";
 import { readSqlite, resolveSqliteReadPath } from "./read-sqlite";
+import { assertSqliteRawReadSafe } from "@oh-my-pi/pi-utils/held-file";
 import {
 	type JsonSelector,
 	isJsonQueryText,
@@ -2945,6 +2946,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					? { path: literalSplit.path, sel: literalSplit.sel }
 					: { path: literalSplit.path };
 		}
+		const rawProbePath = isRawSelector(parseSel(literalSplit.sel))
+			? await resolveReadPath(literalSplit.path, this.session.cwd)
+			: undefined;
+		if (rawProbePath !== undefined) assertSqliteRawReadSafe(rawProbePath);
 		const rawPathIsLiteral =
 			!located &&
 			literalSplit.sel === undefined &&
@@ -3160,6 +3165,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			}
 			return dirResult;
 		}
+		if (absolutePath !== rawProbePath) assertSqliteRawReadSafe(absolutePath);
 
 		if (parsed.kind === "conflicts") {
 			return this.#readFileConflicts(absolutePath, suffixResolution, signal);

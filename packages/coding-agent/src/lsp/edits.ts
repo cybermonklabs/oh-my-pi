@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEexist, isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { assertNotHeldOpen, keepGuardFields } from "@oh-my-pi/pi-utils/held-file";
 import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
 import { formatPathRelativeToCwd } from "../tools/path-utils";
 import type { FileChangeReport } from "../tools/registry";
@@ -164,10 +165,33 @@ export function flattenWorkspaceTextEdits(edit: WorkspaceEdit): Map<string, Text
  * Edits are applied in reverse order (bottom-to-top) to preserve line/character indices.
  */
 export async function applyTextEdits(filePath: string, edits: TextEdit[]): Promise<string> {
+	assertNotHeldOpen(filePath);
 	const content = await readTextFromDisk(filePath);
 	const result = applyTextEditsToString(content, edits);
+	assertNotHeldOpen(filePath);
 	await Bun.write(filePath, result);
 	return result;
+}
+
+/** Moving or removing a directory also changes the names of its files. */
+async function assertTreeNotHeldOpen(filePath: string): Promise<void> {
+	let stat;
+	try {
+		stat = await fs.lstat(filePath);
+	} catch (error) {
+		if (isEnoent(error)) return;
+		throw error;
+	}
+	if (!stat.isDirectory()) {
+		if (stat.isFile()) assertNotHeldOpen(filePath);
+		return;
+	}
+	for await (const entry of await fs.opendir(filePath)) {
+		if (entry.isSymbolicLink()) continue;
+		const child = path.join(filePath, entry.name);
+		if (entry.isFile()) assertNotHeldOpen(child);
+		else await assertTreeNotHeldOpen(child);
+	}
 }
 
 /** A reference file and the text edits a rename computed for it. */
@@ -181,14 +205,12 @@ export interface RenameReferenceEdit {
  *
  * The reference edits (import/usage rewrites in other files) must be written
  * before the move so their positions match the pre-move file contents, but a
- * failed move must not leave those files half-rewritten: each edited file is
- * snapshotted first, and if `mkdir`/`rename` throws, every snapshot is restored
- * before the error propagates. A failed move therefore leaves the source,
- * destination, and every reference file exactly as they were.
+ * failed move must not leave those files half-rewritten. Keep the original
+ * text of each attempted write so an edit or move failure can restore it.
  *
  * `recordFileChange` receives the edits and the move once both are on disk; a rolled-back rename reports nothing.
  *
- * @throws the original `mkdir`/`rename` error, after rolling back the edits.
+ * @throws The original failure after rollback, or an aggregate if restoration also fails.
  */
 export async function applyEditsThenRename(
 	references: RenameReferenceEdit[],
@@ -196,18 +218,51 @@ export async function applyEditsThenRename(
 	dest: string,
 	recordFileChange?: RecordFileChange,
 ): Promise<void> {
-	const backups: Array<{ filePath: string; original: string }> = [];
+	await assertTreeNotHeldOpen(source);
+	await assertTreeNotHeldOpen(dest);
+	for (const { filePath } of references) assertNotHeldOpen(filePath);
+	const backups = new Map<string, string>();
 	const edited: FileChangeReport[] = [];
-	for (const { filePath, edits } of references) {
-		backups.push({ filePath, original: await readTextFromDisk(filePath) });
-		await applyJournaledTextEdits(filePath, edits, recordFileChange && (change => edited.push(change)));
-	}
-	const moved = recordFileChange ? await snapshotFiles(source) : [];
+	let moved: FileContents[] = [];
 	try {
+		for (const { filePath, edits } of references) {
+			assertNotHeldOpen(filePath);
+			const before = recordFileChange && (await readSnapshot(filePath));
+			const content = await readTextFromDisk(filePath);
+			const result = applyTextEditsToString(content, edits);
+			assertNotHeldOpen(filePath);
+			if (!backups.has(filePath)) backups.set(filePath, content);
+			await Bun.write(filePath, result);
+			if (before) edited.push({ path: filePath, tool: "lsp", before: before.text, after: result });
+		}
 		await fs.mkdir(path.dirname(dest), { recursive: true });
+		await assertTreeNotHeldOpen(source);
+		// The journal reads the files it moves only after they are checked.
+		if (recordFileChange) moved = await snapshotFiles(source);
+		await assertTreeNotHeldOpen(dest);
 		await fs.rename(source, dest);
 	} catch (err) {
-		await Promise.all(backups.map(({ filePath, original }) => Bun.write(filePath, original)));
+		const failures: { filePath: string; error: unknown }[] = [];
+		// Paths can alias the same file. Undo later writes before earlier ones.
+		for (const [filePath, original] of [...backups].reverse()) {
+			try {
+				assertNotHeldOpen(filePath);
+				await Bun.write(filePath, original);
+			} catch (error) {
+				failures.push({ filePath, error });
+			}
+		}
+		if (failures.length > 0) {
+			const rollbackErrors = failures.map(failure => failure.error);
+			throw keepGuardFields(
+				new AggregateError(
+					[err, ...rollbackErrors],
+					`Could not restore ${failures.map(failure => failure.filePath).join(", ")} after ${String(err)}`,
+				),
+				err,
+				...rollbackErrors,
+			);
+		}
 		throw err;
 	}
 	if (recordFileChange) {
@@ -329,6 +384,8 @@ async function applyJournaledTextEdits(
 	edits: TextEdit[],
 	recordFileChange: RecordFileChange | undefined,
 ): Promise<void> {
+	// The journal reads the file before applyTextEdits checks it, so check first.
+	if (recordFileChange) assertNotHeldOpen(filePath);
 	const before = recordFileChange && (await readSnapshot(filePath));
 	const after = await applyTextEdits(filePath, edits);
 	if (before) recordFileChange?.({ path: filePath, tool: "lsp", before: before.text, after });
@@ -427,10 +484,13 @@ export async function applyWorkspaceEdit(
 			} else if (op.kind === "create") {
 				const filePath = uriToFile(op.uri);
 				await fs.mkdir(path.dirname(filePath), { recursive: true });
+				// The journal reads an overwritten file, so check it first.
+				if (op.options?.overwrite && recordFileChange) assertNotHeldOpen(filePath);
 				// Without `overwrite` the create lands only where nothing existed.
 				const before = op.options?.overwrite ? recordFileChange && (await readSnapshot(filePath)) : { text: null };
 				try {
 					if (op.options?.overwrite) {
+						assertNotHeldOpen(filePath);
 						await Bun.write(filePath, "");
 					} else {
 						const handle = await fs.open(filePath, "wx");
@@ -468,10 +528,16 @@ export async function applyWorkspaceEdit(
 						// source, so let fs.rename change the case in place instead.
 						const sourceStat = await fs.lstat(oldPath);
 						if (sourceStat.dev !== targetStat.dev || sourceStat.ino !== targetStat.ino) {
-							if (recordFileChange) overwritten = await snapshotFiles(newPath);
+							if (sourceStat.isFile()) assertNotHeldOpen(oldPath);
+							if (recordFileChange) {
+								// The journal reads the files it displaces, so check them first.
+								await assertTreeNotHeldOpen(newPath);
+								overwritten = await snapshotFiles(newPath);
+							}
 							const holdDir = await fs.mkdtemp(path.join(path.dirname(newPath), ".omp-displaced-"));
 							const holdFile = path.join(holdDir, path.basename(newPath));
 							try {
+								await assertTreeNotHeldOpen(newPath);
 								await fs.rename(newPath, holdFile);
 							} catch (error) {
 								await fs.rm(holdDir, { recursive: true, force: true }).catch(() => {});
@@ -482,20 +548,35 @@ export async function applyWorkspaceEdit(
 					} catch (error) {
 						if (!isEnoent(error)) throw error;
 					}
-					const moved = recordFileChange ? await snapshotFiles(oldPath) : [];
+					let moved: FileContents[] = [];
 					try {
+						await assertTreeNotHeldOpen(oldPath);
+						// The journal reads the files it moves only after they are checked.
+						if (recordFileChange) moved = await snapshotFiles(oldPath);
+						await assertTreeNotHeldOpen(newPath);
 						await fs.rename(oldPath, newPath);
 					} catch (error) {
 						if (displaced) {
 							try {
+								await assertTreeNotHeldOpen(newPath);
 								await fs.rename(displaced.file, newPath);
-							} catch {
-								// Restoration failed: the destination really is gone, so
-								// report it to reconciliation as an executed delete.
-								if (recordFileChange) journalDelete(overwritten, recordFileChange);
-								record({ kind: "delete", uri: op.newUri });
+								await fs.rm(displaced.dir, { recursive: true, force: true }).catch(() => {});
+							} catch (restoreError) {
+								// The path may have been reopened since displacement. Keep the
+								// original intact if it cannot be placed back.
+								logger.warn("LSP rename: could not restore displaced destination", {
+									recoveryPath: displaced.file,
+									error: String(restoreError),
+								});
+								await fs.lstat(newPath).catch(error => {
+									// The destination really is gone, so report it to
+									// reconciliation as an executed delete.
+									if (isEnoent(error)) {
+										if (recordFileChange) journalDelete(overwritten, recordFileChange);
+										record({ kind: "delete", uri: op.newUri });
+									}
+								});
 							}
-							await fs.rm(displaced.dir, { recursive: true, force: true }).catch(() => {});
 						}
 						throw error;
 					}
@@ -513,12 +594,16 @@ export async function applyWorkspaceEdit(
 				record({ kind: "rename", oldUri: op.oldUri, newUri: op.newUri });
 			} else {
 				const filePath = uriToFile(op.uri);
+				// The journal reads the files it is about to remove, so check them first.
+				if (recordFileChange) await assertTreeNotHeldOpen(filePath);
 				const deleted = recordFileChange ? await snapshotFiles(filePath) : [];
 				try {
 					const stat = await fs.lstat(filePath);
 					if (stat.isDirectory() && !stat.isSymbolicLink() && !op.options?.recursive) {
 						await fs.rmdir(filePath);
 					} else {
+						// A recursive delete removes every file below the directory.
+						await assertTreeNotHeldOpen(filePath);
 						await fs.rm(filePath, { recursive: op.options?.recursive ?? false });
 					}
 				} catch (error) {

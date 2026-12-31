@@ -9,7 +9,7 @@
  * row references. Once v1 is empty its tables are dropped and one full `VACUUM` switches the file to
  * incremental auto-vacuum (`judgment_vacuum_pending` marks that step as owed across restarts).
  */
-import { Database } from "bun:sqlite";
+import { Database } from "@oh-my-pi/pi-utils/sqlite-database";
 import {
 	JUDGMENT_BATCH_SIZE as BATCH_SIZE,
 	pruneJudgmentCache,

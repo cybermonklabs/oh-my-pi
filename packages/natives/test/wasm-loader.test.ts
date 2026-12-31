@@ -323,6 +323,8 @@ describe("browser subpath shims", () => {
 		expect(calls).toEqual([]);
 		expect(sqliteLocks.installSqliteLockShim()).toBe(false);
 		expect(sqliteLocks.heldFileKind("/tmp/db")).toBeNull();
+		expect(sqliteLocks.ensureSqliteOfdLocks()).toBe(false);
+		expect(sqliteLocks.heldFileMutation("/tmp/db")).toBeNull();
 	});
 
 	it("bundles browser.js cleanly for browser targets", async () => {

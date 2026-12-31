@@ -650,7 +650,7 @@ fn floor_of_redirs(redirs: &ChildRedirs) -> RawFd {
 		ChildRedir::Open { fds, .. } => fds.iter().copied().max().unwrap_or(0),
 		ChildRedir::Dup { fd, src, .. } => (*fd).max(*src),
 		ChildRedir::Close { fd } => *fd,
-		ChildRedir::Fail { .. } => 0,
+		ChildRedir::Fail { .. } | ChildRedir::Refused { .. } => 0,
 	});
 	highest.max().unwrap_or(0).saturating_add(1)
 }
@@ -1103,8 +1103,9 @@ pub(super) fn start(
 	spec: SpawnSpec<'_>,
 	measured: bool,
 	changes: Option<SpawnChanges>,
+	child_open: Option<omp_vfs::NativeChildOpen>,
 ) -> Started {
-	try_start(shared, spec, measured, changes).unwrap_or_else(|e| Started::Done(Err(e)))
+	try_start(shared, spec, measured, changes, child_open).unwrap_or_else(|e| Started::Done(Err(e)))
 }
 
 fn try_start(
@@ -1112,6 +1113,7 @@ fn try_start(
 	spec: SpawnSpec<'_>,
 	measured: bool,
 	changes: Option<SpawnChanges>,
+	child_open: Option<omp_vfs::NativeChildOpen>,
 ) -> io::Result<Started> {
 	let SpawnSpec {
 		path,
@@ -1217,7 +1219,7 @@ fn try_start(
 	#[cfg(target_os = "linux")]
 	let measuring = report.is_some();
 	let direct = |fds: &[(i32, Source)]| match &redirs {
-		Some(redirs) => fork_redirs(&program, fds, place, redirs, seccomp.as_ref(), None),
+		Some(redirs) => fork_redirs(&program, fds, place, redirs, child_open, seccomp.as_ref(), None),
 		None => launch(&shared.state, &program, fds, place, seccomp.as_ref()),
 	};
 	// A spare runs the program as an already started interpreter: nothing
@@ -1257,7 +1259,7 @@ fn try_start(
 			if redirs.is_none() && is_busy(&launched) && !may_need_script_fallback(path, cwd) =>
 		{
 			let waits = ChildRedirs { list: Vec::new(), exec_diag };
-			fork_redirs(&program, &fds, place, &waits, seccomp.as_ref(), Some((&report, status)))
+			fork_redirs(&program, &fds, place, &waits, None, seccomp.as_ref(), Some((&report, status)))
 		},
 		OnBusy::Retry | OnBusy::Child { .. } if redirs.is_none() && is_busy(&launched) => {
 			// A child that took the terminal before its exec was refused gave
@@ -1983,6 +1985,7 @@ enum ChildStep {
 	Dup { fd: i32, src: i32, diag: Vec<u8> },
 	Close { fd: i32 },
 	Fail { text: Vec<u8> },
+	Refused { errno: i32, diag: Vec<u8> },
 }
 
 impl ChildStep {
@@ -2016,6 +2019,9 @@ impl ChildStep {
 			},
 			ChildRedir::Close { fd } => Self::Close { fd: *fd },
 			ChildRedir::Fail { text } => Self::Fail { text: text.to_vec() },
+			ChildRedir::Refused { errno, diag } => {
+				Self::Refused { errno: *errno, diag: diag.to_vec() }
+			},
 		})
 	}
 }
@@ -2288,6 +2294,7 @@ fn fork_redirs(
 	fds: &[(i32, Source)],
 	place: Place,
 	redirs: &ChildRedirs,
+	child_open: Option<omp_vfs::NativeChildOpen>,
 	seccomp: Option<&Seccomp>,
 	busy: Option<(&[u8], u8)>,
 ) -> io::Result<(i32, Place)> {
@@ -2460,10 +2467,25 @@ fn fork_redirs(
 			for step in &steps {
 				match step {
 					ChildStep::Open { fds, path, flags, mode, diag } => {
-						let fd = libc::open(path.as_ptr(), *flags, libc::c_uint::from(*mode));
-						if fd < 0 {
-							child_fail(diag, errno(), 1, texts);
-						}
+						let result = if let Some(open) = child_open {
+							open(path, *flags, libc::c_uint::from(*mode))
+						} else {
+							let fd = libc::open(path.as_ptr(), *flags, libc::c_uint::from(*mode));
+							if fd < 0 {
+								Err(io::Error::last_os_error().into())
+							} else {
+								Ok(fd)
+							}
+						};
+						let fd = match result {
+							Ok(fd) => fd,
+							Err(error) => {
+								if let Some(detail) = error.detail {
+									child_exit(&[diag.as_slice(), detail.as_bytes(), b"\n"], 1);
+								}
+								child_fail(diag, error.errno, 1, texts)
+							},
+						};
 						for &target in fds {
 							if target != fd && libc::dup2(fd, target) < 0 {
 								child_fail(diag, errno(), 1, texts);
@@ -2482,6 +2504,7 @@ fn fork_redirs(
 						libc::close(*fd);
 					},
 					ChildStep::Fail { text } => child_exit(&[text.as_slice()], 1),
+					ChildStep::Refused { errno, diag } => child_fail(diag, *errno, 1, texts),
 				}
 			}
 			// Last: the filter must not see the redirections' opens.

@@ -8,6 +8,11 @@
 - Added `writeIfUnlocked`, which runs a write transaction only if it can take the write lock at once and does nothing while another connection holds a lock or when the store cannot be written, for work a later open can do instead, such as making an index that only speeds reads
 - Added `setDefaultProcessName()` so a generic name never overwrites a name set with `setProcessName()` ([#24958](https://github.com/can1357/oh-my-pi/pull/24958) by [@sjawhar](https://github.com/sjawhar)).
 
+### Changed
+
+- Use `@oh-my-pi/pi-utils/sqlite-database` for guarded Bun SQLite connections. It and the shared openers (`openSqliteReader`, `openSqliteDatabase`, `openSqliteDatabaseSync`) require lock protection on Linux and report guard refusals with a `code` and the checked `path`. `ensureSqliteLockShim` no longer runs inside the openers.
+- `assertNotHeldOpen` reports `unreadable-hard-link` when a nonempty file has multiple hard links and permissions prevent checking for SQLite data.
+
 ### Fixed
 
 - `setProcessName()` preserves the host process title when called from a worker thread and still names the calling thread on Linux ([#24958](https://github.com/can1357/oh-my-pi/pull/24958) by [@sjawhar](https://github.com/sjawhar)).

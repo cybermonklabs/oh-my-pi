@@ -1,4 +1,3 @@
-import { Database, type SQLQueryBindings } from "bun:sqlite";
 import * as fs from "node:fs/promises";
 import type { ServiceTier, StopReason, Usage } from "@oh-my-pi/pi-ai";
 import { pricingPeerFor } from "@oh-my-pi/pi-catalog/compat/behavior";
@@ -11,6 +10,7 @@ import {
 } from "@oh-my-pi/pi-catalog/models";
 import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
 import { $envpos, createIndexesIfUnlocked, getConfigRootDir, getStatsDbPath, VERSION } from "@oh-my-pi/pi-utils";
+import { Database, type SQLQueryBindings } from "@oh-my-pi/pi-utils/sqlite-database";
 import { ChunkedInsert, rowsPerStatement, updateFromValues, valuesList } from "./chunked-insert";
 import { classifyAgentType, type ParseSessionResult, readResetFork, type SessionParserState } from "./parser";
 import { ensureRollupSchema, getDailyActivityFromRollup } from "./rollup";

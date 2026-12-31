@@ -44,8 +44,8 @@
  *   "these exact bytes belong at this path".
  * - `acp-bridge.ts`'s `bridge.writeTextFile` — a remote-client transport.
  * - Removing a DIRECTORY is never the intent: the delete seam refuses to divert a
- *   target it can confirm is one, and reports `confirmedFile: false` when the
- *   target's metadata is behind the same boundary and the check cannot be resolved.
+ *   known directory. When metadata is denied, only a handler that checks locks
+ *   can receive the request, with `confirmedFile: false`.
  * - The `lsp` tool's own writes: applying a workspace edit or a code action
  *   (`lsp/edits.ts`), and the Biome formatter, which writes the buffer and then
  *   shells out to `biome format --write` (`lsp/clients/biome-client.ts`) — a
@@ -57,9 +57,8 @@
  * a denial creating a missing parent after `ENOENT`. Every other error
  * rethrows untouched.
  *
- * With no handler registered this module is inert: the primitive runs exactly as
- * it did before, a failure rethrows from the same place, and no extra syscalls
- * are performed.
+ * Lock guards run even with no handler registered. Only a handler with a
+ * privileged lock check can act on a target the agent cannot inspect.
  *
  * ## The path a handler is given
  *
@@ -119,7 +118,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent, isFsError, logger, truncate } from "@oh-my-pi/pi-utils";
-import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
+import { assertNotHeldOpen, HeldFileBusyError, HeldFileProbeDeniedError } from "@oh-my-pi/pi-utils/held-file";
 import type { BunFile } from "bun";
 import type { ExtensionContext } from "../extensibility/extensions/types";
 import { resolveSyscallTarget } from "./path-utils";
@@ -151,16 +150,22 @@ export interface FileWriteFallbackRequest {
 	/** The exact bytes the tool intended to write. */
 	content: string;
 	/**
-	 * The error that proves the write hit a permission boundary. Usually the write's
-	 * own `EPERM`/`EACCES`/`EROFS`; for a write into a directory the host may not
-	 * create, the denial raised by creating that directory, in which case `dst`'s
-	 * parent may not exist yet and the handler is responsible for creating it.
+	 * The permission denial that blocked the write: the lock probe, the write
+	 * itself, or the attempt to create a missing parent directory. In the last
+	 * case the handler is responsible for creating the parent.
 	 */
 	cause: unknown;
 }
 
 /** Extension-authored handler. Return `true` once `content` is durably on disk at `dst`. */
-export type FileWriteFallbackHandler = (req: FileWriteFallbackRequest, ctx: ExtensionContext) => Promise<boolean>;
+export type FileWriteFallbackHandler = ((req: FileWriteFallbackRequest, ctx: ExtensionContext) => Promise<boolean>) & {
+	/**
+	 * Required when the core cannot inspect the target. In the privileged writer's
+	 * context run `assertNotHeldOpen(dst)` (including both Linux lock queries).
+	 * Return true only if checked and clear, false if locked, or throw on failure.
+	 */
+	checkLocks?(dst: string, ctx: ExtensionContext): Promise<boolean>;
+};
 
 /** A handler already bound to its owning extension's live context. */
 export type BoundFileWriteFallbackHandler = (req: FileWriteFallbackRequest) => Promise<boolean>;
@@ -176,15 +181,13 @@ export interface FileDeleteFallbackRequest {
 	 * than its target — which is also why this may still name a symlink.
 	 */
 	dst: string;
-	/** The `EPERM`/`EACCES`/`EROFS` that proves the unlink hit a permission boundary. */
+	/** The permission denial that blocked the lock check or unlink. */
 	cause: unknown;
 	/**
 	 * Whether `dst` was confirmed to be a plain regular file before diverting.
 	 *
-	 * `false` means the seam could not establish that, either because the target's
-	 * own metadata is behind the same boundary that denied the unlink — the common
-	 * sandbox case, since `unlink` on a directory also reports `EPERM` on Darwin —
-	 * or because `dst` is a symlink.
+	 * `false` means the agent could not inspect `dst`'s metadata or saw an entry
+	 * other than a regular file, such as a symlink.
 	 *
 	 * A handler MUST remove `dst` with a plain unlink. It MUST NOT remove it
 	 * recursively, and MUST NOT resolve the path first: when this is `false` the
@@ -197,7 +200,18 @@ export interface FileDeleteFallbackRequest {
 }
 
 /** Extension-authored handler. Return `true` once `dst` is gone from disk. */
-export type FileDeleteFallbackHandler = (req: FileDeleteFallbackRequest, ctx: ExtensionContext) => Promise<boolean>;
+export type FileDeleteFallbackHandler = ((
+	req: FileDeleteFallbackRequest,
+	ctx: ExtensionContext,
+) => Promise<boolean>) & {
+	/**
+	 * Required when the core cannot inspect the target. In the privileged context,
+	 * use `lstat` so a final symlink is checked as a link, not through its target.
+	 * Run `assertNotHeldOpen(dst)` for a regular file. Return true only if checked
+	 * and clear, false if locked, or throw if unable to check.
+	 */
+	checkLocks?(dst: string, ctx: ExtensionContext): Promise<boolean>;
+};
 
 /** A handler already bound to its owning extension's live context. */
 export type BoundFileDeleteFallbackHandler = (req: FileDeleteFallbackRequest) => Promise<boolean>;
@@ -216,7 +230,46 @@ export function isPermissionDeniedError(error: unknown): boolean {
 	return error instanceof Error && PERMISSION_DENIED_MESSAGE.test(error.message);
 }
 
-const fallbackHandlers: BoundFileWriteFallbackHandler[] = [];
+export interface FallbackRegistration<Handler> {
+	handler: Handler;
+	checkLocks?: (dst: string) => Promise<boolean>;
+	extensionPath?: string;
+}
+
+type FallbackGroup<Handler> = () => Iterable<FallbackRegistration<Handler>>;
+type RegisteredGroup<Handler> = { registrations: FallbackGroup<Handler>; active: boolean };
+type LiveRegistration<Handler> = FallbackRegistration<Handler> & { group: RegisteredGroup<Handler> };
+
+function addGroup<Handler>(groups: RegisteredGroup<Handler>[], registrations: FallbackGroup<Handler>): () => void {
+	const group = { registrations, active: true };
+	groups.push(group);
+	return () => {
+		group.active = false;
+		const index = groups.indexOf(group);
+		if (index !== -1) groups.splice(index, 1);
+	};
+}
+
+function* registrations<Handler>(groups: RegisteredGroup<Handler>[]): Iterable<LiveRegistration<Handler>> {
+	for (const group of Array.from(groups)) {
+		if (!group.active) continue;
+		for (const registration of group.registrations()) {
+			if (!group.active) break;
+			yield { ...registration, group };
+		}
+	}
+}
+
+const fallbackHandlers: RegisteredGroup<BoundFileWriteFallbackHandler>[] = [];
+const deleteFallbackHandlers: RegisteredGroup<BoundFileDeleteFallbackHandler>[] = [];
+
+export function addFileWriteFallbackGroup(group: FallbackGroup<BoundFileWriteFallbackHandler>): () => void {
+	return addGroup(fallbackHandlers, group);
+}
+
+export function addFileDeleteFallbackGroup(group: FallbackGroup<BoundFileDeleteFallbackHandler>): () => void {
+	return addGroup(deleteFallbackHandlers, group);
+}
 
 /** Whether any fallback is registered. Lets a caller skip work that only this seam needs. */
 export function hasFileWriteFallback(): boolean {
@@ -228,15 +281,13 @@ export function hasFileWriteFallback(): boolean {
  * permission-denied. Returns a disposer that removes this exact registration; the
  * runner calls it on session shutdown so no handler outlives its session.
  */
-export function addFileWriteFallback(handler: BoundFileWriteFallbackHandler): () => void {
-	fallbackHandlers.push(handler);
-	return () => {
-		const index = fallbackHandlers.indexOf(handler);
-		if (index !== -1) fallbackHandlers.splice(index, 1);
-	};
+export function addFileWriteFallback(
+	handler: BoundFileWriteFallbackHandler,
+	checkLocks?: FallbackRegistration<BoundFileWriteFallbackHandler>["checkLocks"],
+	extensionPath?: string,
+): () => void {
+	return addFileWriteFallbackGroup(() => [{ handler, checkLocks, extensionPath }]);
 }
-
-const deleteFallbackHandlers: BoundFileDeleteFallbackHandler[] = [];
 
 /** Whether any delete fallback is registered. */
 export function hasFileDeleteFallback(): boolean {
@@ -250,12 +301,12 @@ export function hasFileDeleteFallback(): boolean {
  * handing it a request with no content would let it "broker" an empty write and
  * truncate the file it was asked to remove. Opting in is explicit for that reason.
  */
-export function addFileDeleteFallback(handler: BoundFileDeleteFallbackHandler): () => void {
-	deleteFallbackHandlers.push(handler);
-	return () => {
-		const index = deleteFallbackHandlers.indexOf(handler);
-		if (index !== -1) deleteFallbackHandlers.splice(index, 1);
-	};
+export function addFileDeleteFallback(
+	handler: BoundFileDeleteFallbackHandler,
+	checkLocks?: FallbackRegistration<BoundFileDeleteFallbackHandler>["checkLocks"],
+	extensionPath?: string,
+): () => void {
+	return addFileDeleteFallbackGroup(() => [{ handler, checkLocks, extensionPath }]);
 }
 
 const mutationSessionStorage = new AsyncLocalStorage<string>();
@@ -286,6 +337,46 @@ export function withFileMutationSession<T>(sessionId: string | undefined, fn: ()
 	return mutationSessionStorage.run(sessionId, fn);
 }
 
+/** Other guard errors are refusals, never filesystem failures eligible for brokering. */
+function getLockProbeDenial(dst: string): HeldFileProbeDeniedError | undefined {
+	// The native lock check is Linux-only; don't load the addon elsewhere.
+	if (process.platform !== "linux") return undefined;
+	try {
+		assertNotHeldOpen(dst);
+	} catch (error) {
+		if (error instanceof HeldFileProbeDeniedError) return error;
+		throw error;
+	}
+}
+
+async function checkFallbackLocks(
+	target: string,
+	{ checkLocks, extensionPath, group }: LiveRegistration<unknown>,
+): Promise<boolean> {
+	if (!checkLocks) return false;
+	let clear: boolean;
+	try {
+		clear = await checkLocks(target);
+	} catch (error) {
+		logger.warn("Privileged file lock check failed", { dst: target, extension: extensionPath, error: String(error) });
+		return false;
+	}
+	if (!group.active) return false;
+	if (clear === false) {
+		throw new HeldFileBusyError(target, "locked");
+	}
+	return clear === true;
+}
+
+async function lstatForUnlink(dst: string) {
+	try {
+		return await fs.lstat(dst);
+	} catch (error) {
+		if (!isPermissionDeniedError(error)) throw error;
+		return null;
+	}
+}
+
 /**
  * Remove a file, consulting registered delete fallbacks when the unlink is denied.
  *
@@ -294,7 +385,14 @@ export function withFileMutationSession<T>(sessionId: string | undefined, fn: ()
  * must propagate — `edit`'s `REM` turns it into a `NotFoundError`.
  */
 export async function deleteFileWithFallback(dst: string, file?: BunFile): Promise<void> {
+	// The last component is the object being removed. A symlink pointing to a
+	// held file is safe to unlink; an alias in a parent component still leads to
+	// the actual file and must not bypass the lock probe.
+	const localStat = await lstatForUnlink(dst);
+	const lockDenial =
+		localStat === null ? new HeldFileProbeDeniedError(dst) : localStat.isFile() ? getLockProbeDenial(dst) : undefined;
 	try {
+		if (lockDenial) throw lockDenial;
 		if (file) {
 			await file.unlink();
 		} else {
@@ -302,8 +400,8 @@ export async function deleteFileWithFallback(dst: string, file?: BunFile): Promi
 		}
 	} catch (error) {
 		if (deleteFallbackHandlers.length === 0 || !isPermissionDeniedError(error)) throw error;
-		// A handler is more privileged than the unlink that just failed, so it is told
-		// which path really gets removed, not the lexical one the tool used. `unlink`
+		// A handler is more privileged than the agent, so it is told which path
+		// really gets removed, not the lexical one the tool used. `unlink`
 		// follows every component ABOVE the last, so `ws/link/victim` under a
 		// `ws/link -> /elsewhere` link removes a file outside `ws` while a helper's
 		// prefix allowlist still passes. The final component is deliberately left
@@ -317,12 +415,7 @@ export async function deleteFileWithFallback(dst: string, file?: BunFile): Promi
 		// intent. `lstat` rather than `stat`, so the link itself is judged — removing
 		// a symlink is a legitimate file removal, and following it here would ask the
 		// wrong question.
-		const stat = await fs.lstat(target).catch((statError: unknown) => {
-			// A sandbox that denies the unlink usually denies the target's metadata
-			// too, so a denied `lstat` is expected here and must still divert — it
-			// just leaves the question unresolved, which `confirmedFile` reports.
-			// Any OTHER `lstat` failure is not something this seam should paper over.
-			if (isPermissionDeniedError(statError)) return null;
+		const stat = await lstatForUnlink(target).catch(() => {
 			throw error;
 		});
 		if (stat?.isDirectory()) throw error;
@@ -330,17 +423,19 @@ export async function deleteFileWithFallback(dst: string, file?: BunFile): Promi
 		// realpaths `dst` for auditing, or removes it recursively, would act on the
 		// link's target instead. Only a plain regular file is a confirmed file.
 		const confirmedFile = stat?.isFile() ?? false;
+		const requiresLockCheck = stat === null || (confirmedFile && getLockProbeDenial(target) !== undefined);
 		// The process-wide registry can hand this to a handler from another session,
 		// so the request names the one that issued it.
 		const sessionId = mutationSessionStorage.getStore();
-		// Snapshot: a concurrent session shutdown splices the live array, and
-		// iterating it directly would skip whichever handler shifted into the hole.
-		for (const handler of Array.from(deleteFallbackHandlers)) {
+		for (const registration of registrations(deleteFallbackHandlers)) {
+			if (requiresLockCheck && !(await checkFallbackLocks(target, registration))) continue;
+			if (!registration.group.active) continue;
 			try {
-				if (await handler({ dst: target, cause: error, confirmedFile, sessionId })) return;
+				if (await registration.handler({ dst: target, cause: error, confirmedFile, sessionId })) return;
 			} catch (handlerError) {
 				logger.warn("File delete fallback handler threw; trying next handler", {
 					dst: target,
+					extension: registration.extensionPath,
 					error: handlerError instanceof Error ? handlerError.message : String(handlerError),
 				});
 			}
@@ -358,11 +453,12 @@ const SMALL_WRITE_OPTIONS = { mode: 0o664 };
 
 export async function writeFileWithFallback(dst: string, content: string, file?: BunFile): Promise<void> {
 	// Overwriting a live SQLite database or `-shm` destroys it (issue #15586).
-	// The native lock check is Linux-only; don't load the addon elsewhere.
-	if (process.platform === "linux") assertNotHeldOpen(dst);
+	// Check inside the loop so a destination created by the parent retry is checked too.
 	const pathBacked = !file || file.name === dst;
 	for (let attempt = 0; ; attempt++) {
+		const lockDenial = getLockProbeDenial(dst);
 		try {
+			if (lockDenial) throw lockDenial;
 			if (!pathBacked) {
 				// A descriptor or an external writer cannot be reopened by path.
 				await file.write(content);
@@ -381,11 +477,14 @@ export async function writeFileWithFallback(dst: string, content: string, file?:
 			}
 			return;
 		} catch (error) {
+			// A denied lock probe is the boundary: nothing was written, and only a
+			// handler whose privileged lock check finds the target clear may act.
+			const requiresLockCheck = lockDenial !== undefined;
 			let cause = error;
 			// Match Bun.write's parent creation, without probing existing parents
 			// or repeating a denied mkdir to recover its errno. A supplied writer
 			// can also hide a mkdir denial behind ENOENT when a broker is present.
-			if (attempt === 0 && (pathBacked || hasFileWriteFallback()) && isEnoent(error)) {
+			if (!requiresLockCheck && attempt === 0 && (pathBacked || hasFileWriteFallback()) && isEnoent(error)) {
 				try {
 					await fs.mkdir(path.dirname(dst), { recursive: true });
 					continue;
@@ -396,20 +495,23 @@ export async function writeFileWithFallback(dst: string, content: string, file?:
 			// Bun's empty-file path reports mkdir failures directly; nonempty
 			// writes surface the original open error instead.
 			const original = pathBacked && content.length === 0 ? cause : error;
-			if (!hasFileWriteFallback() || !isPermissionDeniedError(cause)) throw original;
+			if (!hasFileWriteFallback() || (!requiresLockCheck && !isPermissionDeniedError(cause))) throw original;
 
 			// A privileged handler must see where open() would actually land,
 			// never a lexical path that can escape its allowlist through a link.
 			const target = await resolveSyscallTarget(dst, true);
 			if (target !== null) {
 				const sessionId = mutationSessionStorage.getStore();
-				// Session shutdown can splice the live array while a handler awaits.
-				for (const handler of Array.from(fallbackHandlers)) {
+				// Session shutdown can deactivate a group while a handler awaits.
+				for (const registration of registrations(fallbackHandlers)) {
+					if (requiresLockCheck && !(await checkFallbackLocks(target, registration))) continue;
+					if (!registration.group.active) continue;
 					try {
-						if (await handler({ dst: target, content, cause, sessionId })) return;
+						if (await registration.handler({ dst: target, content, cause, sessionId })) return;
 					} catch (handlerError) {
 						logger.warn("File write fallback handler threw; trying next handler", {
 							dst: target,
+							extension: registration.extensionPath,
 							error: handlerError instanceof Error ? handlerError.message : String(handlerError),
 						});
 					}

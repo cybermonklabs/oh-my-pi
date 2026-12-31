@@ -687,6 +687,12 @@ pub(crate) struct OwnerWalk<'a> {
 	pub confine: Option<&'a Path>,
 	/// Whether a symlink owned by this uid may be followed.
 	pub trusted: &'a dyn Fn(u32) -> bool,
+	/// Check an existing regular file at the final writable open.
+	#[cfg(target_os = "linux")]
+	pub mutations: omp_vfs::NativeMutations,
+	/// Check an existing regular file at the final read-only open.
+	#[cfg(target_os = "linux")]
+	pub reads: omp_vfs::NativeReads,
 }
 
 /// The default trust rule: uid 0 or the effective uid.
@@ -857,6 +863,21 @@ pub(crate) fn owner_walk_open(
 			if !pin_transit && outside(&abspath, true) {
 				return Err(sys::errno(libc::ELOOP));
 			}
+			#[cfg(target_os = "linux")]
+			if sys::is_reg(&st) {
+				let leaf = OsStr::from_bytes(&comp);
+				if flags & libc::O_ACCMODE == libc::O_RDONLY {
+					match at {
+						Some(dir) => walk.reads.check_at(dir, leaf, false)?,
+						None => walk.reads.check_nofollow(Path::new(leaf))?,
+					}
+				} else {
+					match at {
+						Some(dir) => walk.mutations.check_entry_at(dir, leaf)?,
+						None => walk.mutations.check_entry(Path::new(leaf))?,
+					}
+				}
+			}
 			return sys::openat(at, &name, flags | libc::O_NOFOLLOW, mode);
 		}
 		if !sys::is_dir(&st) {
@@ -1000,7 +1021,14 @@ fn operator_open(
 	#[cfg(unix)]
 	if fs.is_native_local(path) {
 		let (flags, mode) = kind.flags();
-		let walk = OwnerWalk { confine: opts.confine, trusted: &trusted_owner };
+		let walk = OwnerWalk {
+			confine: opts.confine,
+			trusted: &trusted_owner,
+			#[cfg(target_os = "linux")]
+			mutations: fs.as_async().native_mutations(),
+			#[cfg(target_os = "linux")]
+			reads: fs.as_async().native_reads(),
+		};
 		let fd = owner_walk_open(path.as_os_str().as_bytes(), flags, mode, &walk)?;
 		return Ok(omp_vfs::File::from(std::fs::File::from(fd)));
 	}
@@ -1071,7 +1099,14 @@ pub(crate) fn open_operator_dir(
 	if insecure {
 		return sys::openat(None, &sys::cstr(bytes)?, sys::TRAVERSE, 0);
 	}
-	let walk = OwnerWalk { confine, trusted };
+	let walk = OwnerWalk {
+		confine,
+		trusted,
+		#[cfg(target_os = "linux")]
+		mutations: omp_vfs::NativeMutations::default(),
+		#[cfg(target_os = "linux")]
+		reads: omp_vfs::NativeReads::default(),
+	};
 	owner_walk_open(bytes, sys::TRAVERSE, 0, &walk)
 }
 
@@ -1322,7 +1357,14 @@ mod tests {
 	}
 
 	fn walk_bytes(path: &Path, trusted: &dyn Fn(u32) -> bool, flags: libc::c_int) -> io::Result<OwnedFd> {
-		let walk = OwnerWalk { confine: None, trusted };
+		let walk = OwnerWalk {
+			confine: None,
+			trusted,
+			#[cfg(target_os = "linux")]
+			mutations: omp_vfs::NativeMutations::default(),
+			#[cfg(target_os = "linux")]
+			reads: omp_vfs::NativeReads::default(),
+		};
 		owner_walk_open(path.as_os_str().as_bytes(), flags, 0o600, &walk)
 	}
 
@@ -1399,7 +1441,14 @@ mod tests {
 		fs::write(base.join("jail/ok"), b"o").unwrap();
 		symlink("../secret", base.join("jail/escape")).unwrap();
 		let jail = base.join("jail");
-		let walk = OwnerWalk { confine: Some(&jail), trusted: &trusted_owner };
+		let walk = OwnerWalk {
+			confine: Some(&jail),
+			trusted: &trusted_owner,
+			#[cfg(target_os = "linux")]
+			mutations: omp_vfs::NativeMutations::default(),
+			#[cfg(target_os = "linux")]
+			reads: omp_vfs::NativeReads::default(),
+		};
 		let open = |p: &Path| owner_walk_open(p.as_os_str().as_bytes(), libc::O_RDONLY, 0, &walk);
 		assert!(open(&jail.join("ok")).is_ok());
 		let err = open(&jail.join("escape")).unwrap_err();

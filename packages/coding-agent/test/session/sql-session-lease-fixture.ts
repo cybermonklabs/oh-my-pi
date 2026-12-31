@@ -105,7 +105,7 @@ export function liveLeaseClients(): number {
 
 /** A client of `dsn` these fixtures track; `durable` keeps SQLite's default (FULL), see {@link openLeaseDb}. */
 function leaseClient(dsn: string, durable = false): SqlClient {
-	const client = durable ? new SQL(dsn) : openTestSqlClient(dsn);
+	const client = openTestSqlClient(dsn, { durable });
 	liveClients.add(client);
 	return client;
 }
