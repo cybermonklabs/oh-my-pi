@@ -15,6 +15,7 @@ use crate::proctree;
 mod builtins;
 mod direnv;
 mod env_cwd;
+mod held_sed_diff;
 mod held_text_utils;
 mod output_completeness;
 mod output_drain;

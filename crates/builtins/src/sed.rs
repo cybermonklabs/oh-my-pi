@@ -106,6 +106,13 @@ pub struct ProcessingContext {
 	pub input_action: Option<InputAction>,
 	/// Hold space
 	pub hold:                 ByteSpace,
+	/// Bytes of the current input file held whole in memory (a regular file
+	/// read up front), counted with the spaces against `input_limit`.
+	pub input_held:           usize,
+	/// The most bytes sed holds at one time: the pattern and hold spaces, the
+	/// input file held whole and the text a command builds
+	/// ([`Host::input_limit`](crate::host::Host::input_limit)).
+	pub input_limit:          usize,
 	/// Nesting of { } at compile time
 	pub parsed_block_nesting: usize,
 	/// Command associated with each label
@@ -171,8 +178,13 @@ impl LineSource {
 		let LineSourceState::Open(reader) = &mut self.reader else {
 			return Ok(None);
 		};
+		// The line waits in the queue until the end of the cycle: input held,
+		// so past the limit the read fails.
 		let mut line = Vec::new();
-		if reader.read_until(separator, &mut line).map_err(|e| read_error(&self.path, &e))? == 0 {
+		if crate::held::read_until(reader, separator, &mut line, host.input_limit())
+			.map_err(|e| read_error(&self.path, &e))?
+			== 0
+		{
 			self.reader = LineSourceState::Closed;
 			return Ok(None);
 		}
@@ -391,6 +403,33 @@ impl ReplacementTemplate {
 				ReplacementPart::Unconverted(ch) => case.append_unconverted(*ch, result),
 			}
 		}
+	}
+
+	/// About the length of [`Self::apply_captures`]' result, without building
+	/// it: the text it copies, before any case conversion.
+	pub fn len_captures(&self, caps: &Captures) -> usize {
+		self.parts.iter().fold(0usize, |len, part| {
+			len.saturating_add(match part {
+				ReplacementPart::Literal(s) => s.len(),
+				ReplacementPart::WholeMatch => caps.get(0).map_or(0, |m| m.as_bytes().len()),
+				ReplacementPart::Group(n) => caps.get(*n as usize).map_or(0, |m| m.as_bytes().len()),
+				ReplacementPart::Case(_) => 0,
+				ReplacementPart::Unconverted(ch) => ch.len_utf8(),
+			})
+		})
+	}
+
+	/// About the length of [`Self::apply_match`]'s result, without building
+	/// it: the text it copies, before any case conversion.
+	pub fn len_match(&self, m: &Match) -> usize {
+		self.parts.iter().fold(0usize, |len, part| {
+			len.saturating_add(match part {
+				ReplacementPart::Literal(s) => s.len(),
+				ReplacementPart::WholeMatch => m.as_bytes().len(),
+				ReplacementPart::Group(_) | ReplacementPart::Case(_) => 0,
+				ReplacementPart::Unconverted(ch) => ch.len_utf8(),
+			})
+		})
 	}
 
 	/// Apply the template to the given RE single match.
@@ -867,7 +906,8 @@ pub fn compile_with_stdin(
 	context: &mut ProcessingContext,
 	stdin: OpenFile,
 ) -> SedResult<Option<Rc<RefCell<Command>>>> {
-	let provider = ScriptLineProvider::with_stdin(scripts, stdin, context.paths.clone());
+	let mut provider = ScriptLineProvider::with_stdin(scripts, stdin, context.paths.clone());
+	provider.input_limit = context.input_limit;
 	compile_with_provider(provider, context)
 }
 
@@ -5505,9 +5545,18 @@ impl ReadLineCursor {
 
 
 	/// If a record is available, return it and whether it was terminated.
-	fn get_line(&mut self) -> io::Result<Option<(Vec<u8>, bool)>> {
+	/// The record is input held beside `beside` bytes sed holds already:
+	/// past `limit` together the read fails ([`crate::held::TooLong`]).
+	fn get_line(&mut self, beside: usize, limit: usize) -> io::Result<Option<(Vec<u8>, bool)>> {
 		self.buffer.clear();
-		if self.reader.read_until(self.separator, &mut self.buffer)? == 0 {
+		let read = crate::held::read_until_beside(
+			&mut self.reader,
+			self.separator,
+			&mut self.buffer,
+			beside,
+			limit,
+		)?;
+		if read == 0 {
 			return Ok(None);
 		}
 		let terminated = self.buffer.last() == Some(&self.separator);
@@ -5533,6 +5582,19 @@ pub struct IOChunk<'a> {
 }
 
 impl<'a> IOChunk<'a> {
+	/// The bytes this chunk holds of its own: none for a record served from
+	/// an input file held whole ([`ProcessingContext::input_held`] counts
+	/// it).
+	///
+	/// [`ProcessingContext::input_held`]: crate::sed::command::ProcessingContext::input_held
+	pub fn held_len(&self) -> usize {
+		match &self.content {
+			IOChunkContent::Owned { content, .. } => content.len(),
+			#[cfg(unix)]
+			IOChunkContent::SliceInput { .. } => 0,
+		}
+	}
+
 	/// Construct an IOChunk from the given content
 	fn from_content(content: IOChunkContent<'a>) -> Self {
 		Self { utf8_valid: Cell::new(None), content }
@@ -5702,11 +5764,16 @@ fn line_reader_read_input(file: impl Read + 'static, separator: u8, unbuffered: 
 	LineReader::ReadInput(ReadLineCursor::new(file, separator, unbuffered))
 }
 
-/// Return a LineReader that serves all of `file`, read into memory up front.
+/// Return a LineReader that serves all of `file`, read into memory up front
+/// (input held: past `limit` the read fails).
 #[cfg(unix)]
-fn line_reader_slice_input(mut file: impl Read, separator: u8) -> io::Result<LineReader<'static>> {
+fn line_reader_slice_input(
+	mut file: impl Read,
+	separator: u8,
+	limit: usize,
+) -> io::Result<LineReader<'static>> {
 	let mut data = Vec::new();
-	file.read_to_end(&mut data)?;
+	crate::held::read_to_end(&mut file, &mut data, limit)?;
 	// SAFETY: the heap buffer of `data` is never mutated or reallocated, and it
 	// lives in the same variant as the cursor borrowing it.
 	let slice: &'static [u8] = unsafe { std::slice::from_raw_parts(data.as_ptr(), data.len()) };
@@ -5730,11 +5797,22 @@ impl<'a> LineReader<'a> {
 
 		// Regular host files are read whole, never memory-mapped: sed runs in
 		// the host process, where truncating a mapped file under it raises
-		// SIGBUS and kills the host. Provider files and non-regular host files
-		// (pipes, process substitution) stream.
+		// SIGBUS and kills the host. Provider files, non-regular host files
+		// (pipes, process substitution) and files larger than a quarter of
+		// the input sed may hold stream: a file held whole counts against the
+		// limit with the spaces (`ProcessingContext::input_held`), and a
+		// quarter leaves the spaces the rest.
 		#[cfg(unix)]
-		if !unbuffered && file.is_native() && file.metadata().is_ok_and(|meta| meta.is_file()) {
-			return line_reader_slice_input(file, separator);
+		{
+			let limit = host.input_limit();
+			if !unbuffered
+				&& file.is_native()
+				&& file
+					.metadata()
+					.is_ok_and(|meta| meta.is_file() && meta.len() <= (limit / 4) as u64)
+			{
+				return line_reader_slice_input(file, separator, limit);
+			}
 		}
 
 		Ok(line_reader_read_input(file, separator, unbuffered))
@@ -5754,8 +5832,32 @@ impl<'a> LineReader<'a> {
 		Ok(line_reader_read_input(file, b'\n', false))
 	}
 
+	/// The bytes of the input held whole in memory (a regular file read up
+	/// front); 0 for a stream.
+	pub fn held(&self) -> usize {
+		match self {
+			#[cfg(unix)]
+			LineReader::SliceInput { _data: data, .. } => data.len(),
+			LineReader::ReadInput(_) => 0,
+			#[cfg(not(unix))]
+			LineReader::_Phantom(_) => 0,
+		}
+	}
+
 	/// Return the next line, if available.
+	#[cfg(test)]
 	pub fn get_line(&mut self) -> io::Result<Option<IOChunk<'a>>> {
+		self.get_line_beside(0, usize::MAX)
+	}
+
+	/// Return the next line, if available: a line read from a stream is held
+	/// beside `beside` bytes sed holds already, and past `limit` together the
+	/// read fails ([`crate::held::TooLong`]).
+	pub fn get_line_beside(
+		&mut self,
+		beside: usize,
+		limit: usize,
+	) -> io::Result<Option<IOChunk<'a>>> {
 		match self {
 			#[cfg(unix)]
 			LineReader::SliceInput { cursor, .. } => {
@@ -5769,7 +5871,7 @@ impl<'a> LineReader<'a> {
 			},
 
 			LineReader::ReadInput(cursor) => {
-				if let Some((line, terminated)) = cursor.get_line()? {
+				if let Some((line, terminated)) = cursor.get_line(beside, limit)? {
 					let chunk = IOChunk::from_content(IOChunkContent::new_owned(line, terminated));
 					Ok(Some(chunk))
 				} else {
@@ -8569,21 +8671,37 @@ fn shell_command(_cmd: &[u8], _host: &Host) -> io::Result<ProcessCommand> {
 	Err(omp_vfs::unsupported("the 'e' command requires a platform shell"))
 }
 
-/// Run `cmd` through the platform shell for `e` or `s///e` and return its standard output.
-fn shell_output(cmd: &[u8], host: &Host) -> SedResult<Vec<u8>> {
-	shell_command(cmd, host)
-		.and_then(|mut shell| {
-			// The streams of `output()`.
-			let child = shell
-				.stdin(std::process::Stdio::null())
-				.stdout(std::process::Stdio::piped())
-				.stderr(std::process::Stdio::piped())
-				.spawn()?;
-			crate::host::lower_tool_priority(child.id());
-			child.wait_with_output()
-		})
-		.map(|output| output.stdout)
-		.map_err(|_| SedError::new(4, "error in subprocess"))
+/// Run `cmd` through the platform shell for `e` or `s///e` and return its
+/// standard output, which sed then holds: past
+/// [`ProcessingContext::input_limit`] bytes the child is killed and sed
+/// fails with the named error ([`space_error`]).
+fn shell_output(cmd: &[u8], host: &Host, context: &ProcessingContext) -> SedResult<Vec<u8>> {
+	let mut bytes = Vec::new();
+	let read = shell_command(cmd, host).and_then(|mut shell| {
+		// The streams of `output()`; the child's stderr is not kept.
+		let mut child = shell
+			.stdin(std::process::Stdio::null())
+			.stdout(std::process::Stdio::piped())
+			.stderr(std::process::Stdio::null())
+			.spawn()?;
+		crate::host::lower_tool_priority(child.id());
+		let read = match child.stdout.take() {
+			Some(mut stdout) => {
+				crate::held::read_to_end(&mut stdout, &mut bytes, context.input_limit)
+			},
+			None => Ok(0),
+		};
+		if read.is_err() {
+			let _ = child.kill();
+		}
+		child.wait()?;
+		read
+	});
+	match read {
+		Ok(_) => Ok(bytes),
+		Err(error) if crate::held::is_too_long(&error) => Err(space_error(context)),
+		Err(_) => Err(SedError::new(4, "error in subprocess")),
+	}
 }
 
 /// Drop one trailing record separator from shell output that replaces the
@@ -8615,6 +8733,13 @@ fn substitute(
 		}
 		context.saved_regex_from_address = false;
 	}
+	// Everything sed holds counts against one limit: the result is charged
+	// against the room left beside the pattern space, the hold space and the
+	// input held whole, before each replacement is appended.
+	// `:a;s/.*/&&/;ba` fails once the old pattern space and its double no
+	// longer fit together.
+	let room = room(held_beside(pattern.held_len(), context), context.input_limit);
+	let mut too_long = false;
 	let regex = re_or_saved_re(sub.regex.as_ref(), context, false)?;
 	let text = pattern.as_bytes();
 
@@ -8623,13 +8748,17 @@ fn substitute(
 	let mut result = Vec::new();
 	let mut last_end = 0;
 	let mut replaced = false;
-	let mut before_match = |result: &mut Vec<u8>, start: usize, end: usize| {
-		if !replaced {
-			result.reserve(text.len());
-			replaced = true;
+	// Appends the text before a match and makes room for its replacement,
+	// about `replacement` bytes; false, with nothing appended, past `room`.
+	let mut before_match =
+		|result: &mut Vec<u8>, start: usize, end: usize, replacement: usize| {
+		if !grow_within(result, (start - last_end).saturating_add(replacement), room) {
+			return false;
 		}
+		replaced = true;
 		result.extend_from_slice(&text[last_end..start]);
 		last_end = end;
+		true
 	};
 
 	let single = sub.occurrence == 1 && !sub.global;
@@ -8637,16 +8766,23 @@ fn substitute(
 	let subst_result = if single && !needs_groups {
 		regex.find(pattern).map(|matched| {
 			if let Some(m) = matched {
-				before_match(&mut result, m.start(), m.end());
-				sub.replacement.apply_match(&m, &mut result);
+				if before_match(&mut result, m.start(), m.end(), sub.replacement.len_match(&m)) {
+					sub.replacement.apply_match(&m, &mut result);
+				} else {
+					too_long = true;
+				}
 			}
 		})
 	} else if single {
 		regex.captures(pattern).and_then(|matched| {
 			if let Some(caps) = matched {
 				let m = caps.get(0).unwrap();
-				before_match(&mut result, m.start(), m.end());
-				sub.replacement.apply_captures(&caps, &mut result);
+				if before_match(&mut result, m.start(), m.end(), sub.replacement.len_captures(&caps))
+				{
+					sub.replacement.apply_captures(&caps, &mut result);
+				} else {
+					too_long = true;
+				}
 			}
 			Ok(())
 		})
@@ -8657,7 +8793,15 @@ fn substitute(
 			// `Ng` replaces the Nth match and every later one (GNU).
 			if count == sub.occurrence || (sub.global && count > sub.occurrence) {
 				let m = caps.get(0).unwrap();
-				before_match(&mut result, m.start(), m.end());
+				if !before_match(
+					&mut result,
+					m.start(),
+					m.end(),
+					sub.replacement.len_captures(&caps),
+				) {
+					too_long = true;
+					return Ok(ControlFlow::Break(()));
+				}
 				sub.replacement.apply_captures(&caps, &mut result);
 			}
 			Ok(if !sub.global && count == sub.occurrence {
@@ -8668,6 +8812,13 @@ fn substitute(
 		})
 	};
 	subst_result?;
+	// A case conversion can make a replacement longer than its estimate.
+	if too_long
+		|| result.len() > room
+		|| (replaced && !grow_within(&mut result, text.len() - last_end, room))
+	{
+		return Err(space_error(context));
+	}
 	if !replaced {
 		return Ok(());
 	}
@@ -8675,11 +8826,19 @@ fn substitute(
 	pattern.set_bytes(result, pattern.is_terminated());
 
 	if sub.execute {
-		let mut shell_out = shell_output(pattern.as_bytes(), host)?;
+		let mut shell_out = shell_output(pattern.as_bytes(), host, context)?;
 		trim_line_end(&mut shell_out, context.separator());
 		pattern.set_bytes(shell_out, pattern.is_terminated());
 	}
 
+	// `p` and `w` write the pattern space before the check after each
+	// command: check first, so no pattern space past the limit is written
+	// (the output of the `e` flag's command can pass it beside the hold
+	// space). GNU sed fails as it reads that output, before either write
+	// (sed 4.9 sed/execute.c:1156 `str_append`, :1176-1179).
+	if sub.print_flag || sub.write_file.is_some() {
+		check_held(pattern.held_len(), context.hold.content.len(), context)?;
+	}
 	if sub.print_flag {
 		write_chunk(output, context, pattern)?;
 	}
@@ -8690,19 +8849,44 @@ fn substitute(
 	Ok(())
 }
 
-/// Apply the specified transliteration in the provided pattern space.
-fn transliterate(pattern: &mut IOChunk, trans: &Transliteration) {
+/// Apply the specified transliteration in the provided pattern space. The
+/// result is built only when a character changes, at its exact length,
+/// which is charged against the room left beside what sed holds
+/// ([`room`]): past it the named error, before anything is allocated.
+fn transliterate(
+	pattern: &mut IOChunk,
+	trans: &Transliteration,
+	context: &ProcessingContext,
+) -> SedResult<()> {
 	let bytes = pattern.as_bytes();
+	let mut len = bytes.len();
+	let mut changed = false;
+	for chunk in bytes.utf8_chunks() {
+		for ch in chunk.valid().chars() {
+			let mapped = trans.lookup(ch);
+			if mapped != ch {
+				changed = true;
+				len = len - ch.len_utf8() + mapped.len_utf8();
+			}
+		}
+	}
+	if !changed {
+		return Ok(());
+	}
 	let mut result = Vec::new();
+	if !grow_within(
+		&mut result,
+		len,
+		room(held_beside(pattern.held_len(), context), context.input_limit),
+	) {
+		return Err(space_error(context));
+	}
 	let mut chunk_start = 0;
 	let mut last_end = 0;
 	for chunk in bytes.utf8_chunks() {
 		for (offset, ch) in chunk.valid().char_indices() {
 			let mapped = trans.lookup(ch);
 			if mapped != ch {
-				if last_end == 0 {
-					result.reserve(bytes.len());
-				}
 				let start = chunk_start + offset;
 				result.extend_from_slice(&bytes[last_end..start]);
 				result.extend_from_slice(mapped.encode_utf8(&mut [0; 4]).as_bytes());
@@ -8711,10 +8895,9 @@ fn transliterate(pattern: &mut IOChunk, trans: &Transliteration) {
 		}
 		chunk_start += chunk.valid().len() + chunk.invalid().len();
 	}
-	if last_end != 0 {
-		result.extend_from_slice(&bytes[last_end..]);
-		pattern.set_bytes(result, pattern.is_terminated());
-	}
+	result.extend_from_slice(&bytes[last_end..]);
+	pattern.set_bytes(result, pattern.is_terminated());
+	Ok(())
 }
 
 /// Output any data queued for output at the end of the cycle.
@@ -8785,6 +8968,67 @@ fn list(output: &mut OutputBuffer, line: &IOChunk, max_width: usize) -> SedResul
 }
 
 /// Handle address 0 read at the beginning of each file.
+/// GNU sed's exit status when a command cannot grow the pattern or hold
+/// space. GNU sed 4.9: sed/execute.c:153 `resize_line` grows a space with
+/// `REALLOC` (basicdefs.h:36, `xnrealloc`), whose failure calls `xalloc_die`
+/// (lib/xmalloc.c:85-86), which exits with `exit_failure`
+/// (lib/xalloc-die.c:34), `EXIT_FAILURE` (lib/exitfail.c:24), 1.
+const EXIT_SPACE: i32 = 1;
+
+/// The error of a command that would grow what sed holds past
+/// [`ProcessingContext::input_limit`], named for the input it was reading,
+/// with GNU sed's status for a space it cannot grow ([`EXIT_SPACE`]).
+fn space_error(context: &ProcessingContext) -> SedError {
+	let error = crate::held::TooLong { limit: context.input_limit };
+	SedError::new(EXIT_SPACE, format!("{}: {error}", context.input_name.display()))
+}
+
+/// Everything sed holds at one time counts against one limit,
+/// [`ProcessingContext::input_limit`]: the pattern and hold spaces, the
+/// input file held whole ([`ProcessingContext::input_held`]), and the text
+/// a command builds (`s`, `y`, `G`, `H`, `N`, `g`, `h`). This is the room a
+/// command has for what it builds while `held` bytes are held beside it.
+const fn room(held: usize, limit: usize) -> usize {
+	limit.saturating_sub(held)
+}
+
+/// What sed holds beside a command's result: `pattern` bytes of the
+/// pattern space's own, the hold space and the input held whole.
+fn held_beside(pattern: usize, context: &ProcessingContext) -> usize {
+	pattern
+		.saturating_add(context.hold.content.len())
+		.saturating_add(context.input_held)
+}
+
+/// Makes room in `text`, which a command builds, for `more` bytes: its
+/// length and its capacity are charged against `room`. The capacity grows
+/// geometrically but never past `room`; false, with nothing allocated, once
+/// the length would pass it.
+fn grow_within(text: &mut Vec<u8>, more: usize, room: usize) -> bool {
+	let need = text.len().saturating_add(more);
+	if need > room {
+		return false;
+	}
+	if need > text.capacity() {
+		let capacity = need.max(text.capacity().saturating_mul(2)).min(room);
+		text.reserve_exact(capacity - text.len());
+	}
+	true
+}
+
+/// Fails once sed holds more than the limit after a command: the pattern
+/// space's own bytes, `hold` and the input held whole.
+fn check_held(pattern: usize, hold: usize, context: &ProcessingContext) -> SedResult<()> {
+	let held = pattern
+		.saturating_add(hold)
+		.saturating_add(context.input_held);
+	if held > context.input_limit {
+		Err(space_error(context))
+	} else {
+		Ok(())
+	}
+}
+
 fn process_address_0(
 	commands: Option<Rc<RefCell<Command>>>,
 	output: &mut OutputBuffer,
@@ -8825,7 +9069,22 @@ fn process_file(
 	let separator = context.separator();
 
 	// Loop over the input lines as pattern space.
-	'lines: while let Some(mut pattern) = reader.get_line().map_err(|e| read_error(&context.input_name, &e))? {
+	// A failed read, a line past the limit among them, is GNU sed's `panic
+	// ("read error on %s: %s")`. A line read from a stream is held beside
+	// the hold space and the lines an `N` holds.
+	'lines: while let Some(mut pattern) = reader
+		.get_line_beside(
+			context.hold.content.len().saturating_add(
+				context
+					.input_action
+					.as_ref()
+					.and_then(|action| action.prepend.as_ref())
+					.map_or(0, Vec::len),
+			),
+			context.input_limit,
+		)
+		.map_err(|e| read_error(&context.input_name, &e))?
+	{
 		// snapshot-backed input never
 		// touches the (cancel-aware) stdin reader, so poll the host cancel
 		// flag here to keep long file runs abortable.
@@ -8839,6 +9098,12 @@ fn process_file(
 			if let Some(action) = context.input_action.take() {
 				// Continue processing the `n` or `N` command.
 				if let Some(mut combined_lines) = action.prepend {
+					// The lines held grow against the room beside the line read,
+					// the hold space and the input held.
+					let room = room(held_beside(pattern.held_len(), context), context.input_limit);
+					if !grow_within(&mut combined_lines, 1 + pattern.as_bytes().len(), room) {
+						return Err(space_error(context));
+					}
 					combined_lines.push(separator);
 					combined_lines.extend_from_slice(pattern.as_bytes());
 					pattern.set_bytes(combined_lines, pattern.is_terminated());
@@ -8911,12 +9176,12 @@ fn process_file(
 					let shell_cmd = extract_variant!(command, Text);
 					if shell_cmd.is_empty() {
 						// Replace the pattern space with the output of running it.
-						let mut shell_out = shell_output(pattern.as_bytes(), host)?;
+						let mut shell_out = shell_output(pattern.as_bytes(), host, context)?;
 						trim_line_end(&mut shell_out, separator);
 						pattern.set_bytes(shell_out, pattern.is_terminated());
 					} else {
 						// Output the command's output before the end-of-cycle print.
-						let shell_out = shell_output(shell_cmd.as_bytes(), host)?;
+						let shell_out = shell_output(shell_cmd.as_bytes(), host, context)?;
 						output.write_raw(&shell_out)?;
 					}
 				},
@@ -8937,25 +9202,54 @@ fn process_file(
 					output.write_owned_content(context.input_name.as_os_str().as_encoded_bytes(), true)?;
 				},
 				'g' => {
-					// Replace pattern with the contents of the hold space.
-					pattern.copy_bytes(&context.hold.content, context.hold.terminated);
+					// Replace pattern with the contents of the hold space, in the
+					// pattern buffer emptied first: the copy is charged against
+					// the room beside the hold space and the input held.
+					pattern.clear();
+					let room = room(held_beside(0, context), context.input_limit);
+					let (pat_content, pat_terminated) = pattern.fields_mut();
+					if !grow_within(pat_content, context.hold.content.len(), room) {
+						return Err(space_error(context));
+					}
+					pat_content.extend_from_slice(&context.hold.content);
+					*pat_terminated = context.hold.terminated;
 				},
 				'G' => {
-					// Append a separator followed by hold space contents.
+					// Append a separator followed by hold space contents: the
+					// pattern space grows against the room beside the hold space
+					// and the input held.
+					let room = room(held_beside(0, context), context.input_limit);
 					let (pat_content, pat_terminated) = pattern.fields_mut();
+					if !grow_within(pat_content, 1 + context.hold.content.len(), room) {
+						return Err(space_error(context));
+					}
 					pat_content.push(separator);
 					pat_content.extend_from_slice(&context.hold.content);
 					*pat_terminated = context.hold.terminated;
 				},
 				'h' => {
 					// Replace hold with the contents of the pattern space, reusing
-					// the hold buffer.
+					// the hold buffer: the copy is charged against the room
+					// beside the pattern space and the input held.
 					context.hold.content.clear();
+					let room = room(held_beside(pattern.held_len(), context), context.input_limit);
+					if !grow_within(&mut context.hold.content, pattern.as_bytes().len(), room) {
+						return Err(space_error(context));
+					}
 					context.hold.content.extend_from_slice(pattern.as_bytes());
 					context.hold.terminated = pattern.is_terminated();
 				},
 				'H' => {
-					// Append a separator followed by the pattern space contents.
+					// Append a separator followed by the pattern space contents:
+					// the hold space grows against the room beside the pattern
+					// space and the input held.
+					let room = room(
+						pattern.held_len().saturating_add(context.input_held),
+						context.input_limit,
+					);
+					if !grow_within(&mut context.hold.content, 1 + pattern.as_bytes().len(), room) {
+						return Err(space_error(context));
+					}
 					context.hold.content.push(separator);
 					context.hold.content.extend_from_slice(pattern.as_bytes());
 					context.hold.terminated = pattern.is_terminated();
@@ -9094,7 +9388,7 @@ fn process_file(
 				},
 				'y' => {
 					let trans = extract_variant!(command, Transliteration);
-					transliterate(&mut pattern, trans);
+					transliterate(&mut pattern, trans, context)?;
 				},
 				'z' => {
 					// Clear the pattern contents, but preserve termination state
@@ -9111,6 +9405,8 @@ fn process_file(
 				// The compilation should supply only valid codes.
 				_ => panic!("invalid command code"),
 			} // match
+			// No command leaves the spaces past the limit together.
+			check_held(pattern.held_len(), context.hold.content.len(), context)?;
 			// Advance to next command.
 			current.clone_from(&command.next);
 		}
@@ -9244,7 +9540,10 @@ pub fn process_all_files(
 
 		context.input_name.clone_from(path);
 		context.looked_past_input = false;
+		context.input_held = reader.held();
+		check_held(0, context.hold.content.len(), context)?;
 		process_file(commands.clone(), &mut reader, output, context, host)?;
+		context.input_held = 0;
 		// A pending `N` at the end of a file read ahead into the next one.
 		context.looked_past_input |= context.input_action.is_some();
 
@@ -9509,6 +9808,9 @@ pub struct ScriptLineProvider {
 	line_terminated: bool,
 	/// True once every script source has been read.
 	exhausted:       bool,
+	/// The most bytes a script line may hold
+	/// ([`ProcessingContext::input_limit`]): past it the read fails.
+	pub input_limit:  usize,
 }
 
 /// Encapsulation of the script line provider's state
@@ -9546,6 +9848,7 @@ impl ScriptLineProvider {
 			line_len: 0,
 			line_terminated: false,
 			exhausted: false,
+			input_limit: crate::held::DEFAULT_LIMIT,
 		}
 	}
 
@@ -9630,11 +9933,16 @@ impl ScriptLineProvider {
 		let State::Active { reader, line_number, .. } = &mut self.state else {
 			return Ok(None);
 		};
-		let mut line = String::new();
-		let bytes = reader.read_line(&mut line)?;
+		// A script line is input held: past the limit the read fails.
+		let mut held = Vec::new();
+		let bytes = crate::held::read_until(reader, b'\n', &mut held, self.input_limit)?;
 		if bytes == 0 {
 			return Ok(None);
 		}
+		// `BufRead::read_line`'s error for a line that is not UTF-8.
+		let mut line = String::from_utf8(held).map_err(|_| {
+			io::Error::new(io::ErrorKind::InvalidData, "stream did not contain valid UTF-8")
+		})?;
 		*line_number += 1;
 		self.line_start += self.line_len;
 		self.line_len = bytes;
@@ -9874,6 +10182,7 @@ fn sed_main(matches: &ArgMatches, host: &mut Host) -> SedResult<()> {
 	let (scripts, files) = get_scripts_files(matches)?;
 	let mut context = build_context(matches, host.paths());
 	context.utf8 = crate::locale::ctype_is_utf8(host);
+	context.input_limit = host.input_limit();
 
 	let executable = compiler::compile_with_stdin(scripts, &mut context, host.stdin.file().clone())?;
 	process_all_files(executable, files, &mut context, host)?;
@@ -10108,6 +10417,8 @@ fn build_context(matches: &ArgMatches, paths: &ShellPaths) -> ProcessingContext 
 		looked_past_input:    false,
 		input_action:         None,
 		hold:                 ByteSpace { content: Vec::new(), terminated: true },
+		input_held:           0,
+		input_limit:          crate::held::DEFAULT_LIMIT,
 		parsed_block_nesting: 0,
 		label_to_command_map: HashMap::new(),
 		range_commands:       Vec::new(),
@@ -11732,5 +12043,153 @@ mod tests {
 		assert_eq!(std::fs::read_to_string(dir.path().join("out")).unwrap(), "");
 		crate::host::run_util::<Sed>(&["p"], "x\n", dir.path());
 		assert_eq!(std::fs::read_to_string(dir.path().join("out")).unwrap(), "");
+	}
+
+	/// Contract: sed holds a line, its pattern and hold spaces; a line past the
+	/// limit fails with the named error and GNU sed's status for a failed read,
+	/// 4 (GNU sed 4.9 sed/utils.h:25, sed/utils.c:258-259); spaces that `N`,
+	/// `G` or `H` grow past it fail with the named error and GNU sed's status
+	/// for a space it cannot grow, 1 (GNU sed 4.9 sed/execute.c:153,
+	/// lib/xalloc-die.c:34, lib/exitfail.c:24); short lines far past it in all
+	/// pass, and a regular file larger than a quarter of the limit streams
+	/// instead of being read whole.
+	#[test]
+	fn held_input_past_the_limit_fails_with_the_named_error() {
+		let run =
+			|args: &[&str], stdin: &str| crate::host::run_util_limited::<Sed>(args, stdin, "/", 16);
+		let (code, capture) = run(&["-n", "$p"], "0123456789abcdefXYZ");
+		assert_eq!((code, capture.out().as_str()), (4, ""));
+		assert!(
+			capture
+				.err()
+				.contains("input exceeds 16 bytes, the most a read keeps"),
+			"{}",
+			capture.err()
+		);
+		let many = "line\n".repeat(20) + "last\n";
+		let (code, capture) = run(&["-n", "$p"], &many);
+		assert_eq!((code, capture.out().as_str(), capture.err().as_str()), (0, "last\n", ""));
+		for script in [":a;N;ba", "H;$!d;x", "G;h"] {
+			let (code, capture) = run(&[script], &many);
+			assert_eq!(code, 1, "{script}: {}", capture.err());
+			assert!(capture.err().contains("input exceeds 16 bytes"), "{script}: {}", capture.err());
+		}
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("big"), &many).unwrap();
+		let (code, capture) =
+			crate::host::run_util_limited::<Sed>(&["-n", "$p", "big"], "", dir.path(), 16);
+		assert_eq!((code, capture.out().as_str(), capture.err().as_str()), (0, "last\n", ""));
+	}
+
+	/// Contract: everything sed holds at one time counts against one limit:
+	/// the text a command builds (`s`, `y`, `G`, `h`) is charged against the
+	/// room left beside the pattern and hold spaces, before it is allocated,
+	/// and past it the command fails with the named error. So `:a;s/.*/&&/;ba`
+	/// fails once the pattern space and its double no longer fit together
+	/// (at 32 bytes of a limit of 64, never printing 64), `y` fails when the
+	/// old and the new pattern space together pass the limit, and `G`
+	/// counts the hold space and its copy; within the limit they run. The
+	/// status is GNU sed's for a space it cannot grow, 1: GNU sed 4.9
+	/// sed/execute.c:153 `resize_line` → `REALLOC` → lib/xmalloc.c:85-86
+	/// `xalloc_die ()` → lib/xalloc-die.c:34 `error (exit_failure, ...)`,
+	/// lib/exitfail.c:24 `exit_failure = EXIT_FAILURE`.
+	#[test]
+	fn a_command_growing_the_spaces_past_the_limit_fails_with_the_named_error() {
+		let run =
+			|args: &[&str], stdin: &str| crate::host::run_util_limited::<Sed>(args, stdin, "/", 64);
+		let refused = ": input exceeds 64 bytes, the most a read keeps\n";
+		let scripts = [
+			":a;s/.*/&&/;ba",
+			":a;s/.*/&&/;/x{100}/!ba",
+			":a;s/(.*)/\\1\\1/;/x{100}/!ba",
+			":a;s/x/xx/g;/x{100}/!ba",
+		];
+		for script in scripts {
+			let (code, capture) = run(&["-E", script], "x\n");
+			assert_eq!((code, capture.out().as_str()), (1, ""), "{script}: {}", capture.err());
+			let err = capture.err();
+			assert!(err.starts_with("sed: ") && err.ends_with(refused), "{script}: {err}");
+			assert!(!err.contains("read error"), "{script}: {err}");
+		}
+		// Charged against the room left, before it is built: from 32 bytes
+		// the double (64) does not fit beside the 32, so `p` never prints it.
+		let (code, capture) = run(&["-E", "-n", ":a;s/.*/&&/p;ba"], "x\n");
+		assert_eq!(code, 1, "{}", capture.err());
+		assert_eq!(capture.out().lines().map(str::len).max(), Some(32), "{}", capture.out());
+		let (code, capture) = run(&["h;G;G;G"], &("x".repeat(20) + "\n"));
+		assert_eq!((code, capture.out().as_str()), (1, ""), "{}", capture.err());
+		assert!(capture.err().ends_with(refused), "{}", capture.err());
+		// `y` builds a new pattern space beside the old one: 40 + 40 bytes
+		// pass the limit, also when no character grows.
+		for script in ["y/x/y/", "y/x/\u{e9}/"] {
+			let (code, capture) = run(&[script], &("x".repeat(40) + "\n"));
+			assert_eq!((code, capture.out().as_str()), (1, ""), "{script}: {}", capture.err());
+			assert!(capture.err().ends_with(refused), "{script}: {}", capture.err());
+		}
+		let (code, capture) = run(&["y/x/\u{e9}/"], &("x".repeat(20) + "\n"));
+		assert_eq!(
+			(code, capture.out(), capture.err()),
+			(0, "\u{e9}".repeat(20) + "\n", String::new())
+		);
+		// A line is read beside the hold space: 25 bytes held, then a line of
+		// 45 is a read past the limit, GNU sed's status 4 for a failed read.
+		let (code, capture) = run(&["1h;1d"], &("x".repeat(25) + "\n" + &"y".repeat(45) + "\n"));
+		assert_eq!((code, capture.out().as_str()), (4, ""), "{}", capture.err());
+		let err = capture.err();
+		assert!(err.starts_with("sed: read error on ") && err.ends_with(refused), "{err}");
+		let (code, capture) = run(&["-E", ":a;s/.*/&&/;/x{32}/!ba"], "x\n");
+		assert_eq!((code, capture.out(), capture.err()), (0, "x".repeat(32) + "\n", String::new()));
+	}
+
+	/// Contract: what sed reads beside its input lines is held within the
+	/// limit too: a script line (`-f`) and a line `R` queues fail past it with
+	/// the named error and status 4, and within it they run. On Unix the
+	/// output of the `e` flag's command is read only up to the limit, so a
+	/// command that never stops (`yes`) fails with the named error and
+	/// status 1 (with no bound it is read until memory runs out), and a
+	/// regular file held whole counts with the spaces: `h;G;G` of a 4-byte
+	/// file holds 11 + 3 bytes of spaces beside its 4.
+	#[test]
+	fn script_lines_r_lines_and_command_output_are_held_within_the_limit() {
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("script"), format!("s/x/{}/\n", "y".repeat(40))).unwrap();
+		std::fs::write(dir.path().join("long"), "z".repeat(40) + "\n").unwrap();
+		std::fs::write(dir.path().join("short"), "z\n").unwrap();
+		let run = |args: &[&str], limit: usize| {
+			crate::host::run_util_limited::<Sed>(args, "x\n", dir.path(), limit)
+		};
+		let refused = "input exceeds 32 bytes, the most a read keeps\n";
+		let (code, capture) = run(&["-f", "script"], 32);
+		assert_eq!((code, capture.out().as_str()), (4, ""), "{}", capture.err());
+		assert!(capture.err().ends_with(refused), "{}", capture.err());
+		let (code, capture) = run(&["-f", "script"], 64);
+		assert_eq!((code, capture.out()), (0, "y".repeat(40) + "\n"), "{}", capture.err());
+		let (code, capture) = run(&["R long"], 32);
+		assert_eq!((code, capture.out().as_str()), (4, ""), "{}", capture.err());
+		let err = capture.err();
+		assert!(err.starts_with("sed: read error on long: ") && err.ends_with(refused), "{err}");
+		let (code, capture) = run(&["R short"], 32);
+		assert_eq!((code, capture.out().as_str(), capture.err().as_str()), (0, "x\nz\n", ""));
+		#[cfg(unix)]
+		{
+			let (code, capture) = run(&["s/.*/yes/e"], 32);
+			assert_eq!((code, capture.out().as_str()), (1, ""), "{}", capture.err());
+			assert!(capture.err().ends_with(&format!("sed: -: {refused}")), "{}", capture.err());
+			std::fs::write(dir.path().join("four"), "abc\n").unwrap();
+			let file = |script: &str| {
+				crate::host::run_util_limited::<Sed>(&[script, "four"], "", dir.path(), 16)
+			};
+			let (code, capture) = file("h;G;G");
+			assert_eq!((code, capture.out().as_str()), (1, ""), "{}", capture.err());
+			assert!(
+				capture
+					.err()
+					.ends_with("four: input exceeds 16 bytes, the most a read keeps\n"),
+				"{}",
+				capture.err()
+			);
+			let (code, capture) = file("h;G");
+			assert_eq!((code, capture.out().as_str()), (0, "abc\nabc\n"), "{}", capture.err());
+		}
 	}
 }

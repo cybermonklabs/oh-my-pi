@@ -8,7 +8,7 @@ use std::{
 	borrow::Cow,
 	collections::BTreeSet,
 	ffi::{OsStr, OsString},
-	io::{Read, Write},
+	io::Write,
 	ops::Range,
 	path::{Path, PathBuf},
 	time::SystemTime,
@@ -142,6 +142,9 @@ struct Options<'a> {
 	labels:              &'a [OsString],
 	excludes:            &'a [glob::Pattern],
 	time_zone:           &'a TimeZone,
+	/// The most bytes of input diff holds at one time: both files and its
+	/// line data for them ([`Host::input_limit`]).
+	input_limit:         usize,
 }
 
 /// A classified operand and its resolved filesystem path.
@@ -224,6 +227,7 @@ impl Utility for Diff {
 			labels: &self.labels,
 			excludes: &excludes,
 			time_zone: &time_zone,
+			input_limit: host.input_limit(),
 		};
 		match diff_main(&self.file1, &self.file2, opts, host) {
 			Ok(code) => code,
@@ -278,8 +282,9 @@ fn diff_main(file_a: &OsStr, file_b: &OsStr, opts: Options<'_>, host: &mut Host)
 	let differed = if let (Operand::Dir(res_a), Operand::Dir(res_b)) = (&op_a, &op_b) {
 		diff_dirs(&name_a, res_a, &name_b, res_b, opts, host, &mut out)
 	} else {
-		read_operand(&op_a, &name_a, host).and_then(|(bytes_a, mtime_a)| {
-			let (bytes_b, mtime_b) = read_operand(&op_b, &name_b, host)?;
+		read_operand(&op_a, &name_a, host, 0, opts.input_limit).and_then(|(bytes_a, mtime_a)| {
+			let (bytes_b, mtime_b) =
+				read_operand(&op_b, &name_b, host, bytes_a.len(), opts.input_limit)?;
 			diff_pair(&name_a, &bytes_a, mtime_a, &name_b, &bytes_b, mtime_b, opts, None, &mut out)
 		})
 	};
@@ -316,23 +321,27 @@ fn classify(name: &Path, new_file: bool, host: &Host) -> Result<Operand, String>
 /// Reads an operand's contents plus the modification time shown in unified and
 /// context headers. Stdin has no mtime (the current time is used); a `-N`
 /// absent file reports the epoch, like GNU's `/dev/null` stand-in.
+///
+/// The operand is input held whole beside the `beside` bytes diff already
+/// holds (the other operand): past `limit` together the read fails.
 fn read_operand(
 	op: &Operand,
 	name: &Path,
 	host: &mut Host,
+	beside: usize,
+	limit: usize,
 ) -> Result<(Vec<u8>, Option<SystemTime>), String> {
 	match op {
 		Operand::Stdin => {
-			let mut buf = Vec::new();
-			host.stdin
-				.read_to_end(&mut buf)
+			let bytes = read_held(&mut host.stdin, beside, limit)
 				.map_err(|err| format!("-: {}", strip_errno(&err)))?;
-			Ok((buf, None))
+			Ok((bytes, None))
 		},
 		Operand::File(resolved) => {
 			let fs = host.fs();
 			let bytes = fs
-				.read(resolved)
+				.open(resolved)
+				.and_then(|mut file| read_held(&mut file, beside, limit))
 				.map_err(|err| format!("{}: {}", name.display(), strip_errno(&err)))?;
 			let mtime = fs.metadata(resolved).ok().and_then(|meta| meta.modified().ok());
 			Ok((bytes, mtime))
@@ -340,6 +349,43 @@ fn read_operand(
 		Operand::Dir(_) => unreachable!("directories are handled by diff_dirs"),
 		Operand::Absent => Ok((Vec::new(), Some(SystemTime::UNIX_EPOCH))),
 	}
+}
+
+/// `r` to its end, held beside `beside` bytes diff already holds, within
+/// `limit` together.
+fn read_held(
+	r: &mut (impl std::io::Read + ?Sized),
+	beside: usize,
+	limit: usize,
+) -> std::io::Result<Vec<u8>> {
+	let mut held = crate::held::Held::with_limit(limit);
+	held.charge(beside)?;
+	held.read_to_end(r)?;
+	Ok(held.into_vec())
+}
+
+/// What diff holds for each line of either file beside its bytes: the line's
+/// slice ([`FileLines`]), its comparison key ([`normalize_lines`]) and an
+/// estimate of the tokens and edits the line comparison keeps for it.
+const LINE_BYTES: usize =
+	size_of::<&str>() + size_of::<Cow<'static, str>>() + 3 * size_of::<usize>();
+
+/// What diff holds for a pair before it builds their comparison keys: both
+/// files, the copies of any that are not UTF-8, and [`LINE_BYTES`] for each
+/// of their lines, failing past `limit`: all diff holds for a pair at one
+/// time counts against one limit ([`normalize_lines`] adds the keys it
+/// copies).
+fn check_pair_held(
+	bytes_a: &[u8],
+	bytes_b: &[u8],
+	copies: usize,
+	limit: usize,
+) -> Result<usize, crate::held::TooLong> {
+	let lines = |bytes: &[u8]| memchr::memchr_iter(b'\n', bytes).count() + 1;
+	let held = (lines(bytes_a) + lines(bytes_b))
+		.saturating_mul(LINE_BYTES)
+		.saturating_add(bytes_a.len() + bytes_b.len() + copies);
+	crate::held::check_limit(held, limit).map(|()| held)
 }
 
 /// One input split into lines without terminators, remembering whether the
@@ -402,15 +448,50 @@ fn collapse_spaces(line: &str) -> String {
 /// Comparison keys for a whole file. A final line missing its newline gets a
 /// NUL sentinel so `"a\n"` and `"a"` still compare unequal after
 /// normalization (real diff reports them with the no-newline marker).
-fn normalize_lines<'a>(file: &FileLines<'a>, opts: Options<'_>) -> Vec<Cow<'a, str>> {
-	let mut norm: Vec<Cow<'a, str>> =
-		file.lines.iter().map(|&line| normalize_line(line, opts)).collect();
-	if file.missing_newline {
-		if let Some(last) = norm.last_mut() {
-			last.to_mut().push('\0');
+///
+/// A key that is a copy of its line (case folded with `-i`, white space
+/// removed or collapsed with `-w` or `-b`, or the line with its sentinel)
+/// is held beside the files: its capacity is added to `held` as it is made,
+/// and past [`Options::input_limit`] the keys fail with
+/// [`crate::held::TooLong`]. A folded key is at least as long as its line,
+/// so with `-i` the line's length is checked before it is folded and no
+/// copy is made past the limit.
+fn normalize_lines<'a>(
+	file: &FileLines<'a>,
+	opts: Options<'_>,
+	held: &mut usize,
+) -> Result<Vec<Cow<'a, str>>, crate::held::TooLong> {
+	let limit = opts.input_limit;
+	let mut norm: Vec<Cow<'a, str>> = Vec::with_capacity(file.lines.len());
+	for &line in &file.lines {
+		if opts.ignore_case {
+			crate::held::check_limit(held.saturating_add(line.len()), limit)?;
 		}
+		let key = normalize_line(line, opts);
+		*held = held.saturating_add(copied(&key));
+		crate::held::check_limit(*held, limit)?;
+		norm.push(key);
 	}
-	norm
+	if file.missing_newline
+		&& let Some(last) = norm.last_mut()
+	{
+		let before = copied(last);
+		crate::held::check_limit(held.saturating_add(last.len() + 1), limit)?;
+		last.to_mut().push('\0');
+		*held = held.saturating_add(copied(last).saturating_sub(before));
+		crate::held::check_limit(*held, limit)?;
+	}
+	Ok(norm)
+}
+
+/// The bytes `key` holds of its own: its capacity when it is a copy, none
+/// when it borrows its line.
+fn copied(key: &Cow<'_, str>) -> usize {
+	if let Cow::Owned(copy) = key {
+		copy.capacity()
+	} else {
+		0
+	}
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -515,10 +596,24 @@ fn diff_pair(
 	}
 	let text_a = String::from_utf8_lossy(bytes_a);
 	let text_b = String::from_utf8_lossy(bytes_b);
+	let copies = [&text_a, &text_b]
+		.iter()
+		.map(|text| {
+			if let Cow::Owned(copy) = text {
+				copy.len()
+			} else {
+				0
+			}
+		})
+		.sum();
+	let mut held = check_pair_held(bytes_a, bytes_b, copies, opts.input_limit)
+		.map_err(|error| format!("{}: {error}", name_b.display()))?;
 	let old = FileLines::split(&text_a);
 	let new = FileLines::split(&text_b);
-	let norm_a = normalize_lines(&old, opts);
-	let norm_b = normalize_lines(&new, opts);
+	let norm_a = normalize_lines(&old, opts, &mut held)
+		.map_err(|error| format!("{}: {error}", name_a.display()))?;
+	let norm_b = normalize_lines(&new, opts, &mut held)
+		.map_err(|error| format!("{}: {error}", name_b.display()))?;
 	let ops = line_edits(&diff_line_tokens(&norm_a, &norm_b));
 	let suppressed: Vec<bool> =
 		ops.iter().map(|op| is_suppressed(op, &norm_a, &norm_b, opts)).collect();
@@ -883,11 +978,13 @@ fn diff_dirs(
 			(Some(ma), Some(mb)) => {
 				let bytes_a = host
 					.fs()
-					.read(&child_res_a)
+					.open(&child_res_a)
+					.and_then(|mut file| read_held(&mut file, 0, opts.input_limit))
 					.map_err(|err| format!("{}: {}", child_name_a.display(), strip_errno(&err)))?;
 				let bytes_b = host
 					.fs()
-					.read(&child_res_b)
+					.open(&child_res_b)
+					.and_then(|mut file| read_held(&mut file, bytes_a.len(), opts.input_limit))
 					.map_err(|err| format!("{}: {}", child_name_b.display(), strip_errno(&err)))?;
 				let prefix = pair_prefix(&child_name_a, &child_name_b, opts);
 				differed |= diff_pair(
@@ -912,7 +1009,8 @@ fn diff_dirs(
 					};
 					let bytes = host
 						.fs()
-						.read(present_res)
+						.open(present_res)
+						.and_then(|mut file| read_held(&mut file, 0, opts.input_limit))
 						.map_err(|err| format!("{}: {}", present_name.display(), strip_errno(&err)))?;
 					let prefix = pair_prefix(&child_name_a, &child_name_b, opts);
 					let present_mtime = meta.modified().ok();
@@ -973,7 +1071,7 @@ mod tests {
 	use clap::Parser as _;
 
 	use super::{Diff, Format, Options, diff_pair};
-	use crate::host::{Host, Utility, run_caught, run_util};
+	use crate::host::{Host, Utility, run_caught, run_util, run_util_limited};
 
 	fn run_in(cwd: &Path, stdin: &str, args: &[&str]) -> (i32, String, String) {
 		let (code, capture) = run_util::<Diff>(args, stdin, cwd);
@@ -983,6 +1081,64 @@ mod tests {
 	fn write_pair(dir: &Path, a: &str, b: &str) {
 		fs::write(dir.join("a.txt"), a).unwrap();
 		fs::write(dir.join("b.txt"), b).unwrap();
+	}
+
+	/// [`run_in`] with the input limit `limit`.
+	fn run_limited(cwd: &Path, stdin: &str, args: &[&str], limit: usize) -> (i32, String, String) {
+		let (code, capture) = run_util_limited::<Diff>(args, stdin, cwd, limit);
+		(code, capture.out(), capture.err())
+	}
+
+	/// Contract: diff holds both files, and its line data for them, at one
+	/// time, all against one limit: two files each within the limit that
+	/// together pass it fail with the named error and diff's status for
+	/// trouble, and so do short files of many lines, whose line data passes
+	/// it. The status is 2: GNU diffutils 3.10 src/system.h:58 `#define
+	/// EXIT_TROUBLE 2`; src/io.c:85-86 a failed read calls
+	/// `pfatal_with_name`, which is `die (EXIT_TROUBLE, ...)`
+	/// (src/util.c:87-91); src/diff.c:299 `exit_failure = EXIT_TROUBLE` for a
+	/// buffer it cannot grow.
+	#[test]
+	fn files_held_together_past_the_limit_fail_with_the_named_error() {
+		let refused =
+			|name: &str| format!("diff: {name}: input exceeds 4096 bytes, the most a read keeps\n");
+		let dir = tempfile::tempdir().unwrap();
+		write_pair(dir.path(), &("x".repeat(2999) + "\n"), &("y".repeat(2999) + "\n"));
+		let (code, out, err) = run_limited(dir.path(), "", &["a.txt", "b.txt"], 4096);
+		assert_eq!((code, out.as_str()), (2, ""));
+		assert_eq!(err, refused("b.txt"));
+		let (code, _, err) =
+			run_limited(dir.path(), &("y".repeat(2999) + "\n"), &["a.txt", "-"], 4096);
+		assert_eq!((code, err), (2, refused("-")));
+		write_pair(dir.path(), &"\n".repeat(100), &("\n".repeat(99) + "z\n"));
+		let (code, out, err) = run_limited(dir.path(), "", &["a.txt", "b.txt"], 4096);
+		assert_eq!((code, out.as_str()), (2, ""));
+		assert_eq!(err, refused("b.txt"));
+		write_pair(dir.path(), "one\n", "two\n");
+		assert_eq!(
+			run_limited(dir.path(), "", &["a.txt", "b.txt"], 4096),
+			(1, "1c1\n< one\n---\n> two\n".to_owned(), String::new())
+		);
+	}
+
+	/// Contract: the comparison keys diff copies count against the same
+	/// limit as the files they come from: `-i` folds each line into a copy,
+	/// so two files that differ only in case and fit the limit together fail
+	/// with the named error and status 2 (cited at
+	/// `files_held_together_past_the_limit_fail_with_the_named_error`) once a
+	/// folded copy would pass it. With room they compare equal, and without
+	/// `-i` (no copies) they differ.
+	#[test]
+	fn folded_copies_past_the_limit_fail_with_the_named_error() {
+		let dir = tempfile::tempdir().unwrap();
+		write_pair(dir.path(), &("A".repeat(1000) + "\n"), &("a".repeat(1000) + "\n"));
+		let args = ["-i", "a.txt", "b.txt"];
+		assert_eq!(run_limited(dir.path(), "", &args, 8192), (0, String::new(), String::new()));
+		let (code, out, err) = run_limited(dir.path(), "", &args, 4096);
+		assert_eq!((code, out.as_str()), (2, ""));
+		assert_eq!(err, "diff: b.txt: input exceeds 4096 bytes, the most a read keeps\n");
+		let (code, _, err) = run_limited(dir.path(), "", &["a.txt", "b.txt"], 4096);
+		assert_eq!((code, err.as_str()), (1, ""));
 	}
 
 	#[test]
@@ -1119,7 +1275,7 @@ mod tests {
 					format, brief: false, report_identical: false, recursive: false, new_file: false,
 					ignore_case: false, ignore_all_space: false, ignore_space_change: false,
 					ignore_blank_lines: false, strip_trailing_cr: false, labels: &[], excludes: &[],
-					time_zone: &time_zone,
+					time_zone: &time_zone, input_limit: crate::held::DEFAULT_LIMIT,
 				};
 				let mut output = Vec::new();
 				assert!(diff_pair(Path::new("a.txt"), b"old\n", Some(time), Path::new("b.txt"),
