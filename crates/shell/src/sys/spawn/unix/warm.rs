@@ -162,11 +162,15 @@ impl Pool {
 		}
 		self.spares.push(spare);
 		if !self.janitor {
-			self.janitor = thread::Builder::new()
-				.name("omp-warm-janitor".into())
-				.stack_size(64 << 10)
-				.spawn(janitor)
-				.is_ok();
+			// A helper thread: the shell's signals go to its main thread
+			// ([`crate::sys::thread`]).
+			self.janitor = crate::sys::thread::spawn_helper(
+				thread::Builder::new()
+					.name("omp-warm-janitor".into())
+					.stack_size(64 << 10),
+				janitor,
+			)
+			.is_ok();
 		}
 		JANITOR.notify_one();
 		evicted
@@ -176,6 +180,8 @@ impl Pool {
 /// Kill the spares nobody claimed within [`IDLE`]; ends once the pool is
 /// empty.
 fn janitor() {
+	#[cfg(test)]
+	tests::record_mask("omp-warm-janitor");
 	let mut pool = POOL.lock();
 	loop {
 		let now = Instant::now();
@@ -386,23 +392,28 @@ pub(super) fn claim(
 	served
 }
 
-/// Start a spare for `job`'s key on a thread of its own; `job.key` is in
+/// Start a spare for `job`'s key on a helper thread of its own, which the
+/// shell's signals do not reach ([`crate::sys::thread`]); `job.key` is in
 /// [`Pool::starting`] until it joined the pool or failed.
 fn start_spare(shared: &Arc<Shared>, job: &Job<'_>) {
 	let recipe = Recipe::new(job);
 	let shared = Arc::clone(shared);
 	let key = job.key.clone();
-	let started = thread::Builder::new()
-		.name("omp-warm-start".into())
-		.stack_size(256 << 10)
-		.spawn(move || {
+	let started = crate::sys::thread::spawn_helper(
+		thread::Builder::new()
+			.name("omp-warm-start".into())
+			.stack_size(256 << 10),
+		move || {
+			#[cfg(test)]
+			tests::record_mask("omp-warm-start");
 			let spare = recipe.launch(&shared, key.clone());
 			let mut pool = POOL.lock();
 			pool.starting.retain(|k| *k != key);
 			let evicted = spare.map_or_default(|spare| pool.add(spare));
 			drop(pool);
 			drop(evicted);
-		});
+		},
+	);
 	if started.is_err() {
 		POOL.lock().starting.retain(|k| *k != job.key);
 	}
