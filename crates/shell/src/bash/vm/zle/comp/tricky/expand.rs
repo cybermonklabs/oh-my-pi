@@ -379,13 +379,17 @@ fn insert_expansions(zw: &mut Zw<'_, '_>, vl: Vec<Vec<u8>>, lst: i32, k: K<i32>)
 /// `name` (raw bytes) from the command hash table or a `$PATH` search.
 pub fn findcmd_path(ex: &mut Expander<'_, '_>, name: &[u8]) -> X<Option<Vec<u8>>> {
 	use crate::bash::store::{Key, Record};
-	if let Some(Record::CmdHash { path, .. }) =
-		state::record(ex.cx.store, ex.vp, Key::CmdHash(bstr::BStr::new(name)))?
-	{
-		return Ok(Some(path.to_vec()));
-	}
+	let entry = match state::record(ex.cx.store, ex.vp, Key::CmdHash(bstr::BStr::new(name)))? {
+		Some(Record::CmdHash { path, hits }) => Some((path.to_vec(), hits & Record::CMD_PINNED != 0)),
+		_ => None,
+	};
 	let path = state::lookup_special(&ex.k.root, ex.cx.store, ex.vp, b"PATH")?
 		.and_then(|v| v.as_scalar().map(BString::from))
 		.unwrap_or_default();
-	crate::bash::vm::zsh::subst::findcmd(ex, name, &path)
+	match entry {
+		Some((entry, pinned)) => {
+			crate::bash::vm::zsh::subst::findcmd_after(ex, name, &path, &entry, pinned)
+		},
+		None => crate::bash::vm::zsh::subst::findcmd(ex, name, &path, None),
+	}
 }

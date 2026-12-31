@@ -571,24 +571,55 @@ fn iscom(ctx: &Ctx<'_, '_>, path: &[u8]) -> Result<bool, Need> {
 /// default path instead (`command -p`). Without `defpath` the command
 /// table's entry for `name` comes first while its file is still a
 /// command ([`iscom`]): the path `hash NAME=PATH` gave, or the one a
-/// search found.
+/// search found, after the relative `$PATH` elements before that one's
+/// directory (zsh 5.9: `PATH=b:$A; hash -f; whence -p p` prints `b/p`
+/// where `b/p` is).
 fn findcmd(ctx: &mut Ctx<'_, '_>, name: &[u8], defpath: bool) -> Result<Option<BString>, Need> {
 	if name.contains(&b'/') {
 		let path = crate::bash::vm::probe::absolute(&ctx.vp.cwd, name);
 		return Ok(iscom(ctx, &path)?.then(|| name.into()));
 	}
+	let mut entry = None;
 	if !defpath
-		&& let Some(Record::CmdHash { path, .. }) = ctx.record(Key::CmdHash(BStr::new(name)))?
+		&& let Some(Record::CmdHash { path, hits }) = ctx.record(Key::CmdHash(BStr::new(name)))?
 		&& iscom(ctx, &path)?
 	{
-		return Ok(Some(path));
+		if hits & Record::CMD_PINNED == 0 {
+			entry = Some(path);
+		} else {
+			return Ok(Some(path));
+		}
 	}
 	let path = if defpath {
 		default_path(ctx.k.engine.config().platform)
 	} else {
 		ctx.search_scalar(b"PATH")?.unwrap_or_default()
 	};
-	Ok(match ctx.probe(Probe::Path { name: name.into(), path })? {
+	Ok(match ctx.probe(Probe::ZshPath { name: name.into(), path, entry })? {
+		ProbeResult::Path(p) => p,
+		_ => None,
+	})
+}
+
+/// zsh `hashcmd`: `name` (without a slash) in the first absolute `$PATH`
+/// element that has it as a command, the file the command table can hold
+/// (one in a relative element depends on the working directory).
+fn hashcmd(ctx: &mut Ctx<'_, '_>, name: &[u8]) -> Result<Option<BString>, Need> {
+	if name.contains(&b'/') {
+		return Ok(None);
+	}
+	let platform = ctx.k.engine.config().platform;
+	let separator = crate::bash::vm::probe::path_separator(platform);
+	let path = ctx.search_scalar(b"PATH")?.unwrap_or_default();
+	let dirs: Vec<&[u8]> = path
+		.split(|&c| c == separator)
+		.filter(|d| !crate::bash::vm::probe::relative_dir(d, platform))
+		.collect();
+	if dirs.is_empty() {
+		return Ok(None);
+	}
+	let path = BString::from(dirs.join(&[separator][..]));
+	Ok(match ctx.probe(Probe::ZshPath { name: name.into(), path, entry: None })? {
 		ProbeResult::Path(p) => p,
 		_ => None,
 	})
@@ -781,7 +812,11 @@ pub fn hash(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 			if ops.isset(b'v') {
 				print_cmd(ctx, arg, &path, true, 0, &mut out)?;
 			}
-		} else if let Some(p) = findcmd(ctx, arg, false)? {
+		} else if let Some(p) = if arg.contains(&b'/') {
+			findcmd(ctx, arg, false)?
+		} else {
+			hashcmd(ctx, arg)?
+		} {
 			ctx.store_record(
 				KeyBuf::CmdHash(arg.clone()),
 				Some(Record::CmdHash { path: p.clone(), hits: 0 }),
