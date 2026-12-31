@@ -165,12 +165,26 @@ function binds(values: unknown, test: (value: string) => boolean): boolean {
  */
 const WINDOW_READ = /^SELECT 0 AS kind, 0 AS start_offset, byte_len, /;
 
+/** The store's read of a row's revision (`DialectQueries.storedRevision`): its size and its tag, without a lock. */
+const REVISION_READ = /^SELECT byte_len, .+? AS tag FROM \S+ WHERE path = (?:\?|\$1|\?1)$/;
+
+/** The mark of a full write's staging path (`SqlSessionStorageBackend.#stagingPrefix`), where its parts go first. */
+const STAGING_MARK = "#staging-";
+
 /** What {@link plannedClient} does to the store's transactions, and what it counts of them. */
 interface Plan {
 	/** The refused session's file, once known. */
 	path?: string;
 	/** Transactions still to lose the answer of after they commit, among those that bind {@link REFUSED}. */
 	loseAfterCommit: number;
+	/**
+	 * While set, a transaction loses its answer ({@link loseAfterCommit}) only where it carries {@link REFUSED} into
+	 * a session file's row: it binds a session file and {@link REFUSED}, or a session file and a staging path that a
+	 * part holding {@link REFUSED} went to (a full write's swap). A full write's staging of its parts loses none.
+	 */
+	intoRow?: boolean;
+	/** The staging paths a committed part holding {@link REFUSED} went to. */
+	stagedMarker: Set<string>;
 	/** While set, each statement that binds {@link path} fails with it before it is sent. */
 	failPath?: () => Error;
 	/** Read-backs (window reads in a write transaction) still to fail with {@link rangeReadError} before they are sent. */
@@ -180,6 +194,11 @@ interface Plan {
 	pathTx: number;
 	markerTx: number;
 	earlierTx: number;
+	/**
+	 * Reads of {@link path}'s revision outside `transaction()` (on the client or a reserved connection), sent or not:
+	 * the read with which a session whose last write's outcome is unknown starts its next send.
+	 */
+	pathReads: number;
 	/** Answers taken away after a commit. */
 	lost: number;
 	/** The errors the store's transactions threw. */
@@ -187,19 +206,62 @@ interface Plan {
 }
 
 function newPlan(): Plan {
-	return { loseAfterCommit: 0, failRangeReads: 0, pathTx: 0, markerTx: 0, earlierTx: 0, lost: 0, thrown: [] };
+	return {
+		loseAfterCommit: 0,
+		stagedMarker: new Set(),
+		failRangeReads: 0,
+		pathTx: 0,
+		markerTx: 0,
+		earlierTx: 0,
+		pathReads: 0,
+		lost: 0,
+		thrown: [],
+	};
+}
+
+/** What one transaction bound, for {@link Plan.intoRow}: a session file, and the staging paths. */
+interface RowCarry {
+	file: boolean;
+	staging: string[];
+}
+
+function newRowCarry(): RowCarry {
+	return { file: false, staging: [] };
+}
+
+/** Add what `values` bind to `carry`. */
+function noteRowCarry(carry: RowCarry, values: unknown): void {
+	if (!Array.isArray(values)) return;
+	for (const value of values) {
+		if (typeof value !== "string") continue;
+		if (value.includes(STAGING_MARK)) carry.staging.push(value);
+		else if (value.endsWith(".jsonl")) carry.file = true;
+	}
+}
+
+/**
+ * After a transaction committed that bound {@link REFUSED} (`marker`) or not, with `carry`: note the staging paths
+ * its parts holding {@link REFUSED} went to, and whether it loses its answer as `plan` says.
+ */
+function losesAnswer(plan: Plan, marker: boolean, carry: RowCarry): boolean {
+	if (marker) for (const staging of carry.staging) plan.stagedMarker.add(staging);
+	if (plan.loseAfterCommit <= 0) return false;
+	if (!plan.intoRow) return marker;
+	return carry.file && (marker || carry.staging.some(staging => plan.stagedMarker.has(staging)));
 }
 
 /**
  * `client`, run as `plan` says: each transaction is counted by what it binds; the first ones that bind
- * {@link REFUSED} commit and then report a lost connection (the server took the append, and its answer did not
- * come); statements that bind the refused file, or a read-back in a write transaction, can fail before they are sent.
+ * {@link REFUSED} (or, under {@link Plan.intoRow}, carry it into a session file's row) commit and then report a lost
+ * connection (the server took the write, and its answer did not come); statements that bind the refused file, or a
+ * read-back in a write transaction, can fail before they are sent.
  */
 function plannedClient(client: SqlSessionStorageClient, plan: Plan): SqlSessionStorageClient {
 	interface Seen {
 		path: boolean;
 		marker: boolean;
 		earlier: boolean;
+		carry: RowCarry;
 	}
 	const wrap = (executor: SqlSessionStorageTransaction, seen?: Seen): SqlSessionStorageTransaction => ({
 		async unsafe(query, values) {
@@ -208,6 +270,9 @@ function plannedClient(client: SqlSessionStorageClient, plan: Plan): SqlSessionS
 				seen.path ||= bindsPath;
 				seen.marker ||= binds(values, value => value.includes(REFUSED));
 				seen.earlier ||= binds(values, value => value.includes(EARLIER));
+				noteRowCarry(seen.carry, values);
+			} else if (bindsPath && REVISION_READ.test(query)) {
+				plan.pathReads++;
 			}
 			if (bindsPath && plan.failPath) throw plan.failPath();
 			// The read-back of a landed append: the store's window read in the append's transaction.
@@ -222,7 +287,7 @@ function plannedClient(client: SqlSessionStorageClient, plan: Plan): SqlSessionS
 		options: client.options,
 		unsafe: (query, values) => wrap(client).unsafe(query, values),
 		async transaction(callback) {
-			const seen: Seen = { path: false, marker: false, earlier: false };
+			const seen: Seen = { path: false, marker: false, earlier: false, carry: newRowCarry() };
 			try {
 				await client.transaction(transaction => callback(wrap(transaction, seen)));
 			} catch (err) {
@@ -233,7 +298,7 @@ function plannedClient(client: SqlSessionStorageClient, plan: Plan): SqlSessionS
 				if (seen.marker) plan.markerTx++;
 				if (seen.earlier) plan.earlierTx++;
 			}
-			if (seen.marker && plan.loseAfterCommit > 0) {
+			if (losesAnswer(plan, seen.marker, seen.carry)) {
 				plan.loseAfterCommit--;
 				plan.lost++;
 				throw closedError();
@@ -299,24 +364,25 @@ const INTERLEAVED = "a line another writer appended";
 /**
  * `client` on PostgreSQL, run as `plan` says. The store sends every statement of a write on a reserved connection,
  * and its `COMMIT` alone as the last round trip: each transaction is counted by what it binds when it ends, and the
- * `COMMIT` of one that bound {@link REFUSED}, while {@link Plan.loseAfterCommit} is above 0, runs and then reports a
- * lost connection, as Bun's client gives one.
+ * `COMMIT` of one that bound {@link REFUSED} (or, under {@link Plan.intoRow}, carried it into a session file's row),
+ * while {@link Plan.loseAfterCommit} is above 0, runs and then reports a lost connection, as Bun's client gives one.
  */
 function losingPgClient(client: SqlSessionStorageClient, plan: Plan): SqlSessionStorageClient {
 	const wrap = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => {
-		let seen = { path: false, marker: false };
+		let seen = { path: false, marker: false, carry: newRowCarry() };
 		return {
 			async unsafe(query, values) {
 				const file = plan.path;
 				seen.path ||= file !== undefined && (query.includes(file) || binds(values, value => value === file));
 				seen.marker ||= query.includes(REFUSED) || binds(values, value => value.includes(REFUSED));
+				noteRowCarry(seen.carry, values);
 				const result = await connection.unsafe(query, values);
 				if (!/^\s*(?:COMMIT|ROLLBACK)\s*;?\s*$/i.test(query)) return result;
 				const ended = seen;
-				seen = { path: false, marker: false };
+				seen = { path: false, marker: false, carry: newRowCarry() };
 				if (ended.path) plan.pathTx++;
 				if (ended.marker) plan.markerTx++;
-				if (ended.marker && /^\s*COMMIT/i.test(query) && plan.loseAfterCommit > 0) {
+				if (/^\s*COMMIT/i.test(query) && losesAnswer(plan, ended.marker, ended.carry)) {
 					plan.loseAfterCommit--;
 					plan.lost++;
 					throw Object.assign(new Error("Connection closed"), {
@@ -367,10 +433,15 @@ function readOnlyPgClient(client: SqlSessionStorageClient, plan: Plan): SqlSessi
 type Before = "no other writer" | "another writer first";
 
 /**
- * On a store that claims none (the SDK's default), a session's append whose commit lands and whose answer is lost,
- * after another store appended a line to the same file or not (`before`); then another session's write lands, which
- * sends it again, and the session's own next append goes. The append's text holds characters of more than one byte.
- * What the store holds at each step, and what `plan` counted.
+ * On a store that claims none (the SDK's default), a session's write whose commit carries its turn into a session
+ * file's row, lands, and loses its answer, after another store appended a line to the same file or not (`before`);
+ * then another session's write lands, which sends it again, and the session's own next append goes. The turn's text
+ * holds characters of more than one byte. Without another writer, that write is the append to the session's file.
+ * After another writer's line, the session's pin names the row its own last write left, which the row no longer is:
+ * the store refuses the append to that file, and the session leaves for a sibling, whose first write is a full write:
+ * it stages its parts first, then swaps them into the sibling's row, and the swap is the commit whose answer is lost
+ * ({@link Plan.intoRow}). What the store holds at each step, in the file the session writes (the sibling, if it left),
+ * in the file it started in and in every file, and what `plan` counted.
  */
 async function lostAnswerClaimingNone(
 	adapter: "mysql" | "postgres",
@@ -385,7 +456,7 @@ async function lostAnswerClaimingNone(
 	const other = await storedSession(db, storage, "other");
 	const file = refused.getSessionFile() as string;
 	if (before === "another writer first") {
-		// The session does not know of this line, so its append lands past where it expects it.
+		// The session does not know of this line, so its append meets a row its pin does not name.
 		const second = await db.open({ lease: STILL, claims: false });
 		await second.refresh({ paths: [file] });
 		await second
@@ -398,54 +469,94 @@ async function lostAnswerClaimingNone(
 	const interleavedBefore = copies(await storedText(db, file), INTERLEAVED);
 	plan.path = file;
 	plan.loseAfterCommit = 1;
+	plan.intoRow = true;
 	const failure = firstFailure(refused);
 	refused.appendMessage(userTurn(`${REFUSED} \u03c0\u{1F30D}`));
-	await until(() => failure.error !== undefined, 15_000, { what: "the refused append's failure" });
-	const atFailure = copies(await storedText(db, file), REFUSED);
+	// The append's lost answer is the session's failure, and the session sends again once another session's write
+	// lands. After another writer's line, the lost answer is that of the sibling's first write, part of the move: the
+	// store reads a failed publish back (IndexedSessionStorage's #publishAtomic), finds there the body the move sent,
+	// and the move lands with no failure.
+	await until(() => plan.lost > 0 && (failure.error !== undefined || refused.getSessionFile() !== file), 15_000, {
+		what: "the lost answer",
+	});
+	await settled(storage);
+	// The file the session writes from now on, whose transactions `plan` counts.
+	const current = refused.getSessionFile() as string;
+	plan.path = current;
+	const atFailure = copies(await storedText(db, current), REFUSED);
 	const pathTx = plan.pathTx;
 	other.appendMessage(userTurn("other: a write that lands"));
 	await other.flush();
-	await until(() => plan.pathTx > pathTx, 10_000, { what: "the refused session sent again" });
+	if (current === file) await until(() => plan.pathTx > pathTx, 10_000, { what: "the refused session sent again" });
 	await settled(storage);
-	const afterOther = copies(await storedText(db, file), REFUSED);
+	const afterOther = copies(await storedText(db, current), REFUSED);
 	refused.appendMessage(userTurn(LATER));
 	const flushed = await refused.flush().then(
 		() => "flushed",
 		(error: unknown) => `rejected: ${codesOf(error).join(",")}`,
 	);
-	const text = await storedText(db, file);
+	const text = await storedText(db, current);
+	const journal = await storedText(db, file);
 	failure.stop();
 	const result = {
 		lost: plan.lost,
 		closed: codesOf(failure.error).find(code => code.endsWith("_CONNECTION_CLOSED")),
+		forked: current !== file && refused.getSessionFile() === current,
 		interleavedBefore,
 		atFailure,
 		afterOther,
 		flushed,
+		earlier: copies(text, "refused: stored before the refusal"),
 		copies: copies(text, REFUSED),
-		interleaved: copies(text, INTERLEAVED),
 		laterOnce: copies(text, LATER),
+		interleaved: copies(journal, INTERLEAVED),
+		journalCopies: copies(journal, REFUSED),
+		journalLater: copies(journal, LATER),
 		inOther: copies(await storedText(db, other.getSessionFile() as string), REFUSED),
+		...(await copiesEverywhere(db)),
 	};
 	await other.close();
 	await refused.close();
 	return result;
 }
 
-/** What {@link lostAnswerClaimingNone} finds when every entry is stored once. */
+/** How often the turns of {@link lostAnswerClaimingNone} are stored in all the files the store holds. */
+async function copiesEverywhere(db: LeaseDb): Promise<{ everywhere: number; laterEverywhere: number }> {
+	let everywhere = 0;
+	let laterEverywhere = 0;
+	for (const each of await db.paths()) {
+		const text = await storedText(db, each);
+		everywhere += copies(text, REFUSED);
+		laterEverywhere += copies(text, LATER);
+	}
+	return { everywhere, laterEverywhere };
+}
+
+/**
+ * What {@link lostAnswerClaimingNone} finds when every entry is stored once: in the file the session started in, or,
+ * after another writer's line, in the sibling it left for, while that file keeps the other writer's line and none of
+ * the session's later entries; and in no other file. The session reports the lost answer of its append (`closed`),
+ * and none of its move's, whose publish the store read back where it landed.
+ */
 function storedOnce(before: Before, closed: string): Record<string, unknown> {
-	const interleaved = before === "another writer first" ? 1 : 0;
+	const forked = before === "another writer first";
 	return {
 		lost: 1,
-		closed,
-		interleavedBefore: interleaved,
+		closed: forked ? undefined : closed,
+		forked,
+		interleavedBefore: forked ? 1 : 0,
 		atFailure: 1,
 		afterOther: 1,
 		flushed: "flushed",
+		earlier: 1,
 		copies: 1,
-		interleaved,
 		laterOnce: 1,
+		interleaved: forked ? 1 : 0,
+		journalCopies: forked ? 0 : 1,
+		journalLater: forked ? 0 : 1,
 		inOther: 0,
+		everywhere: 1,
+		laterEverywhere: 1,
 	};
 }
 
@@ -2075,18 +2186,21 @@ describe.skipIf(!MYSQL_URL)("a session a MySQL-family store refused, and another
 			plan.failPath = closedError;
 			refused.appendMessage(userTurn(REFUSED));
 			await until(() => refusedFailure.error !== undefined, 15_000, { what: "the refused append's failure" });
-			const pathTx = plan.pathTx;
+			// A send of the refused session: a transaction that binds its file, or the read of the file's revision
+			// with which a send starts while the outcome of the session's last write is unknown.
+			const sends = () => plan.pathTx + plan.pathReads;
+			const sent = sends();
 			other.appendMessage(userTurn("other: a write that lands"));
 			await other.flush();
-			await until(() => plan.pathTx > pathTx, 10_000, { what: "the refused session sent again, and refused again" });
+			await until(() => sends() > sent, 10_000, { what: "the refused session sent again, and refused again" });
 			// The refused send settles; no drain of the whole store runs, which would take its failure.
 			await Bun.sleep(500);
 			if (own) {
 				// The session's own write, refused; settled by a drain of its path alone, since a drain of the whole
 				// store (the session's flush) would take the failure.
-				const sentBefore = plan.pathTx;
+				const sentBefore = sends();
 				refused.appendMessage(userTurn(LATER));
-				await until(() => plan.pathTx > sentBefore, 10_000, { what: "the refused session's own next write" });
+				await until(() => sends() > sentBefore, 10_000, { what: "the refused session's own next write" });
 				await storage.drain(file).catch(() => undefined);
 			}
 			const otherFlushed = await other.flush().then(
