@@ -29,7 +29,12 @@ import {
 	type SecretFileRead,
 	type UnchangedSecretFile,
 } from "./secrets-file";
-import { buildSessionStoreMatcher, MARKER_PREFIX, type SessionStoreMatcher } from "./session-store-matcher";
+import {
+	buildSessionStoreMatcher,
+	MARKER_PREFIX,
+	MIN_CUT_CHARS,
+	type SessionStoreMatcher,
+} from "./session-store-matcher";
 import { cfgSecretsMaskSessionStore } from "./settings";
 
 export type SessionStoreMaskSourceKind = "env" | "file" | "secrets.yml";
@@ -73,12 +78,19 @@ interface HeldValue {
 	 * value itself when it holds none, so a value without an escape is not kept twice.
 	 */
 	readonly escaped: string;
+	/**
+	 * Whether a run of {@link MIN_CUT_CHARS} characters or more of it is masked too: true for a token
+	 * or a key, false for the whole content of a file that is more than one token.
+	 */
+	readonly cuts: boolean;
 }
 
 const REFRESH_INTERVAL_MS = 60_000;
 /** The most the file a `_FILE` variable names may hold: a larger one gives no value. A secrets.yml has no bound. */
 const MAX_FILE_SOURCE_BYTES = MIB;
 const UNSAFE_NAME_CHARS = /[^A-Za-z0-9_.-]/g;
+/** A `_FILE` value that is one token: one line without white space that opens no JSON object or array. */
+const FILE_TOKEN = /^[^\s[{]\S*$/;
 
 /**
  * An immutable set of secret values and regexes, each mapped to a marker that
@@ -119,10 +131,17 @@ class HeldSet {
 		return source;
 	}
 
-	holdValue(value: string, source: () => HeldSource): void {
-		if (this.values.has(value)) return;
+	holdValue(value: string, cuts: boolean, source: () => HeldSource): void {
+		const held = this.values.get(value);
+		if (held !== undefined) {
+			if (cuts && !held.cuts) {
+				this.values.set(value, { ...held, cuts });
+				this.additions++;
+			}
+			return;
+		}
 		const escaped = JSON.stringify(value).slice(1, -1);
-		this.values.set(value, { source: source(), escaped: escaped === value ? value : escaped });
+		this.values.set(value, { source: source(), escaped: escaped === value ? value : escaped, cuts });
 		this.additions++;
 	}
 
@@ -193,14 +212,21 @@ function collectSafely(kind: SessionStoreMaskSourceKind, collect: () => void): v
 	}
 }
 
-/** Whether `label` contains a held plain value or a non-empty match of a held regex. */
+/**
+ * Whether `label` contains a held plain value, {@link MIN_CUT_CHARS} characters of a held value that
+ * is masked in part too, or a non-empty match of a held regex.
+ */
 function exposesSecret(
 	label: string,
 	values: ReadonlyMap<string, HeldValue>,
 	regexes: ReadonlyMap<string, HeldRegex>,
 ): boolean {
-	for (const value of values.keys()) {
+	for (const [value, { cuts }] of values) {
 		if (label.includes(value)) return true;
+		if (!cuts || value.length < MIN_CUT_CHARS) continue;
+		for (let at = 0; at + MIN_CUT_CHARS <= label.length; at++) {
+			if (value.includes(label.slice(at, at + MIN_CUT_CHARS))) return true;
+		}
 	}
 	for (const { regex } of regexes.values()) {
 		regex.lastIndex = 0;
@@ -277,7 +303,8 @@ export class SessionStoreMasker {
 			if (!value) return;
 			this.#collectFile(AUTH_BROKER_TOKEN_FILE_ENV, value);
 			for (const bearer of observedAuthBrokerFileBearers(value)) {
-				if (bearer.length >= MIN_ENV_VALUE_LENGTH) this.#holdNamed("file", AUTH_BROKER_TOKEN_FILE_ENV, bearer);
+				if (bearer.length >= MIN_ENV_VALUE_LENGTH)
+					this.#holdNamed("file", AUTH_BROKER_TOKEN_FILE_ENV, bearer, true);
 			}
 		});
 		const projects: ProjectState[] = [];
@@ -339,7 +366,7 @@ export class SessionStoreMasker {
 			logger.warn("Session store masking could not read the environment", { error: String(err) });
 		}
 		collectSafely("env", () => {
-			for (const { name, value } of collectEnvSecretValues(env)) this.#holdNamed("env", name, value);
+			for (const { name, value } of collectEnvSecretValues(env)) this.#holdNamed("env", name, value, true);
 		});
 		collectSafely("file", () => {
 			for (const [name, value] of Object.entries(env)) {
@@ -381,13 +408,13 @@ export class SessionStoreMasker {
 			return;
 		}
 		this.#loggedReasons.delete(this.#reasonKey("file", name));
-		this.#holdNamed("file", name, content);
+		this.#holdNamed("file", name, content, FILE_TOKEN.test(content));
 		if (brokerFile) {
 			const bearer = authBrokerFileBearer(content);
 			if (bearer !== undefined) observeAuthBrokerFileBearer(filePath, bearer);
 		}
 		for (const line of content.split("\n")) {
-			for (const password of connectionUrlPasswords(line.trim())) this.#holdNamed("file", name, password);
+			for (const password of connectionUrlPasswords(line.trim())) this.#holdNamed("file", name, password, true);
 		}
 	}
 
@@ -463,15 +490,15 @@ export class SessionStoreMasker {
 		if (entry.type === "plain") {
 			// Obfuscate-mode plain values below the floor are never masked by the obfuscator either.
 			if (entry.mode === "replace" || entry.content.length >= MIN_OBFUSCATE_SECRET_LEN) {
-				held.holdValue(entry.content, source);
+				held.holdValue(entry.content, true, source);
 			}
 			return;
 		}
 		held.holdRegex(compileSecretRegex(entry.content, entry.flags), source);
 	}
 
-	#holdNamed(kind: "env" | "file", name: string, value: string): void {
-		this.#named.holdValue(value, () => {
+	#holdNamed(kind: "env" | "file", name: string, value: string, cuts: boolean): void {
+		this.#named.holdValue(value, cuts, () => {
 			const key = `${kind}:${name}`;
 			let source = this.#namedSources.get(key);
 			if (source === undefined) {
@@ -511,7 +538,9 @@ export class SessionStoreMasker {
 		const regexes = new Map<string, HeldRegex>();
 		for (const set of sets) {
 			for (const [value, held] of set.values) {
-				if (!values.has(value)) values.set(value, held);
+				const first = values.get(value);
+				if (first === undefined) values.set(value, held);
+				else if (held.cuts && !first.cuts) values.set(value, { ...first, cuts: true });
 			}
 			for (const [key, held] of set.regexes) {
 				if (!regexes.has(key)) regexes.set(key, held);
@@ -541,12 +570,17 @@ export class SessionStoreMasker {
 		// quote, a backslash or a control character only escaped, so the escaped form is held too,
 		// with the same marker; a held value of that text keeps its own. A marker needs no escape:
 		// masked JSON stays valid.
+		const cuts = new Set<string>();
 		for (const { source, escaped } of values.values()) {
 			if (!literals.has(escaped)) literals.set(escaped, markers.get(source)!);
+		}
+		for (const [value, held] of values) {
+			if (held.cuts) cuts.add(value).add(held.escaped);
 		}
 		const matcher = buildSessionStoreMatcher(
 			literals,
 			Array.from(regexes.values(), ({ regex, source }) => ({ regex, marker: markers.get(source)! })),
+			cuts,
 		);
 		logger.info("Session store masking sources", { sources: [...listed] });
 		return new SessionStoreMask(matcher, sources, literals.size === 0 && regexes.size === 0);

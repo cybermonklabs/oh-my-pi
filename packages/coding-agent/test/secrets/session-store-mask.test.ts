@@ -796,10 +796,10 @@ describe("K24: matches that overlap", () => {
 			masked: "see [REDACTED:env:EDGE_TOKEN] end",
 		},
 		{
-			name: "(f) a short value that starts where a longer value's start occurs, though the longer value does not",
+			name: "(f) a short value that starts where a longer value's start occurs: 45 characters of the longer value are a cut of it",
 			env: { A_TOKEN: SHORT, B_TOKEN: LONG },
 			text: `see ${SHORT}-and-a-longer-tail-of-the-XXXX end`,
-			masked: "see [REDACTED:env:A_TOKEN]-and-a-longer-tail-of-the-XXXX end",
+			masked: "see [REDACTED:env:B_TOKEN]XXXX end",
 		},
 		{
 			name: "(g) a value that occurs twice, the second starting inside the first",
@@ -821,6 +821,19 @@ describe("K24: matches that overlap", () => {
 		}
 	});
 
+	it("K24: masks a short value that starts where a longer value's start occurs, though the longer value, masked only whole, does not", () => {
+		const matcher = storeMatcher.buildSessionStoreMatcher(
+			new Map([
+				[SHORT, "[REDACTED:env:A_TOKEN]"],
+				[LONG, "[REDACTED:file:B_FILE]"],
+			]),
+			[],
+			new Set(),
+		);
+		expect(matcher.mask(`see ${SHORT}-and-a-longer-tail-of-the-XXXX end`)).toBe(
+			"see [REDACTED:env:A_TOKEN]-and-a-longer-tail-of-the-XXXX end",
+		);
+	});
 });
 
 describe("K25: a FIFO whose writer waits in its own open", () => {

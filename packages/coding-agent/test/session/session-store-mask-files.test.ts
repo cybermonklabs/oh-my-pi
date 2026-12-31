@@ -359,9 +359,9 @@ describe("secrets.maskSessionStore on the files outside the session store", () =
 			const ownValue = "work-project-plain-value-17";
 			await Bun.write(tmp.join("home", "work", ".omp", "secrets.yml"), plainYml(ownValue));
 			const build = storeMatcher.buildSessionStoreMatcher;
-			spyOn(storeMatcher, "buildSessionStoreMatcher").mockImplementation((literals, regexes) => {
+			spyOn(storeMatcher, "buildSessionStoreMatcher").mockImplementation((literals, regexes, cuts) => {
 				if (!literals.has(ownValue)) throw new Error("injected output-file mask failure");
-				return build(literals, regexes);
+				return build(literals, regexes, cuts);
 			});
 			const warn = spyOn(logger, "warn").mockImplementation(() => {});
 			const written = async (artifactsDir: string): Promise<{ md: boolean; json: boolean }> => ({
