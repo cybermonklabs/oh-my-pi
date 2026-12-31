@@ -56,6 +56,8 @@ export class SpawnRun {
 	#onArtifactsRetained: ((cleanup: () => Promise<void>) => void) | undefined;
 	#retainedCleanup: (() => Promise<void>) | undefined;
 	#discarded = false;
+	/** Set as the run settles, before `result` does: from then on the run delivers nothing and binds no owner sink. */
+	#settled = false;
 	readonly #retire: (() => Promise<void>) | undefined;
 	/**
 	 * The subagent's finished tool calls with their results, as the `tools`
@@ -80,26 +82,35 @@ export class SpawnRun {
 		this.#retire = retire;
 		const invokedAt = Date.now();
 		this.started = permit.acquire(this.#controller.signal).then(() => ({ invokedAt, acquiredAt: Date.now() }));
-		this.result = this.started.then(async timing => {
-			try {
-				return await body({
-					signal: this.#controller.signal,
-					timing,
-					onUpdate: update => {
-						this.#lastUpdate = update;
-						return this.#onUpdate?.(update);
-					},
-					onArtifactsRetained: cleanup => {
-						if (this.#onArtifactsRetained) this.#onArtifactsRetained(cleanup);
-						else if (this.#discarded) void cleanup();
-						else this.#retainedCleanup = cleanup;
-					},
-					tools: this.tools,
-				});
-			} finally {
-				permit.release();
-			}
-		});
+		this.result = this.started.then(
+			async timing => {
+				try {
+					return await body({
+						signal: this.#controller.signal,
+						timing,
+						onUpdate: update => {
+							// A settled run keeps the last update it sent while it ran, and reaches no owner.
+							if (this.#settled) return;
+							this.#lastUpdate = update;
+							return this.#onUpdate?.(update);
+						},
+						onArtifactsRetained: cleanup => {
+							if (this.#onArtifactsRetained) this.#onArtifactsRetained(cleanup);
+							else if (this.#discarded || this.#settled) void cleanup();
+							else this.#retainedCleanup = cleanup;
+						},
+						tools: this.tools,
+					});
+				} finally {
+					this.#settle();
+					permit.release();
+				}
+			},
+			error => {
+				this.#settle();
+				throw error;
+			},
+		);
 		// Close the tap once the run settles. The rejection handler also keeps an
 		// unadopted run quiet: owners await `result` only after adoption, and a
 		// discarded run is never awaited.
@@ -107,7 +118,10 @@ export class SpawnRun {
 		void this.result.then(closeTools, closeTools);
 	}
 
-	/** Bind the adopting owner: its abort cancels the run, and buffered progress/artifacts flush to it. */
+	/**
+	 * Bind the adopting owner: its abort cancels the run, and buffered progress/artifacts flush to it.
+	 * A run adopted after it settled binds no sink: it only hands over what it kept.
+	 */
 	attach(owner: SpawnRunOwner): void {
 		const signal = owner.signal;
 		if (signal?.aborted) this.#controller.abort(signal.reason);
@@ -119,15 +133,28 @@ export class SpawnRun {
 			const detach = () => signal.removeEventListener("abort", onAbort);
 			void this.result.then(detach, detach);
 		}
-		this.#onUpdate = owner.onUpdate;
+		if (!this.#settled) {
+			this.#onUpdate = owner.onUpdate;
+			this.#onArtifactsRetained = owner.onArtifactsRetained;
+		}
 		if (this.#lastUpdate) void owner.onUpdate?.(this.#lastUpdate);
-		this.#onArtifactsRetained = owner.onArtifactsRetained;
 		const retained = this.#retainedCleanup;
 		this.#retainedCleanup = undefined;
 		if (retained) {
 			if (owner.onArtifactsRetained) owner.onArtifactsRetained(retained);
 			else void retained();
 		}
+	}
+
+	/**
+	 * Mark the run settled and drop the owner's sinks. They close over the owner's job and that job's
+	 * row, which can outlive the run, so a settled run holds neither; this runs before `result`
+	 * settles, so no owner continuation sees a run that still delivers.
+	 */
+	#settle(): void {
+		this.#settled = true;
+		this.#onUpdate = undefined;
+		this.#onArtifactsRetained = undefined;
 	}
 
 	/**
