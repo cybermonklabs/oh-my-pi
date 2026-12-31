@@ -188,6 +188,18 @@ describe("pruneSupersededToolResults — tail case", () => {
 		expect(stalePass(entries, { keepBoundaryId: results[0]!.id, now: T0 + 1_000 }).prunedCount).toBe(1);
 		expect(texts(results)).toEqual([S, F]);
 	});
+
+	test("retainsPrefix keeps every result, also through the idle flush", () => {
+		const { entries, results } = reads("src/foo.ts", "src/bar.ts", "src/foo.ts", "src/bar.ts");
+		const bigAt = T0 + 4_000;
+		const all = [...entries, textEntry(BIG_TEXT, bigAt)];
+		const over = { suffixTokenLimit: 0, idleFlushMs: 30 * MIN, now: bigAt + 30 * MIN };
+		expect(stalePass(all, { ...over, retainsPrefix: true }).prunedCount).toBe(0);
+		expect(texts(results)).toEqual([F, F, F, F]);
+		// The same idle gap without the flag flushes both stale reads.
+		expect(stalePass(all, over).prunedCount).toBe(2);
+		expect(texts(results)).toEqual([S, S, F, F]);
+	});
 });
 
 describe("pruneSupersededToolResults — selectors", () => {
@@ -355,6 +367,12 @@ describe("pruneToolOutputs — supersede priority fold", () => {
 		const { entries, results } = reads("src/foo.ts", "src/foo.ts");
 		expect(overflowPass(entries, { supersedeKey: readToolSupersedeKey }).prunedCount).toBe(1);
 		expect(texts(results)).toEqual([S, F]);
+	});
+
+	test("retainsPrefix keeps a superseded result that the fold would rewrite", () => {
+		const { entries, results } = reads("src/foo.ts", "src/foo.ts");
+		expect(overflowPass(entries, { supersedeKey: readToolSupersedeKey, retainsPrefix: true }).prunedCount).toBe(0);
+		expect(texts(results)).toEqual([F, F]);
 	});
 
 	test("(g) without supersedeKey, behavior is unchanged (regression guard)", () => {
