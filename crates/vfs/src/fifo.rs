@@ -2870,7 +2870,9 @@ mod tests {
 	/// and the count starts once the releaser has started and no drop that
 	/// came while it started (and made a table for itself alone) is still
 	/// making one, so the tables made for the process are made before it.
-	/// No process spawn or fork is under way from each close to its write
+	/// No process spawn or fork, and no scan of this process's descriptors
+	/// (`crate::tests::descriptors_on`, whose `fstat` of the closed reader
+	/// would keep it a moment), is under way from each close to its write
 	/// ([`crate::tests::SPAWNS`]).
 	#[cfg(target_os = "linux")]
 	#[test]
