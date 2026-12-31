@@ -6,6 +6,7 @@ import { type FileLockHandle, getBlobsDir, isEnoent, logger, postmortem, Snowfla
 import { digestStream } from "../utils/file-hash";
 import { BLOB_PREFIX, type SessionBlobSweep, type SessionBlobTier } from "./blob-store";
 import {
+	exitWritesDeadline,
 	IndexedSessionStorage,
 	SessionAppendBatchRolledBackError,
 	type SessionStorageBackend,
@@ -4819,7 +4820,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 */
 	#armExitRelease(): void {
 		if (this.#cancelExitRelease) return;
-		this.#cancelExitRelease = postmortem.register("sql-session-leases", () => this.releaseHeld(), {
+		this.#cancelExitRelease = postmortem.register("sql-session-leases", () => this.releaseHeld(true), {
 			exitOnly: true,
 			afterOthers: true,
 			deadlineMs: LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS,
@@ -4832,9 +4833,29 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * `releaseHeldClaims`). Each release waits for the store's queued writes under the claim, then deletes the lease
 	 * row within the release bound, and logs a release that fails or is not answered (the row then expires on its
 	 * own). Entries a session manager holds but never handed to the store are not written.
+	 *
+	 * `atExit`, from the exit callback alone: a release waits for those writes only until the exit stops waiting for
+	 * queued writes ({@link exitWritesDeadline}, by which the store's exit wait has named each such write's file). A
+	 * claim whose writes settled by then is given up as before. One with a write still queued keeps its claim and its
+	 * lease row, which expires on its own once the process ends: that write can still land before the process ends,
+	 * and no other process takes the session while it can. The release itself stops waiting, so the exit ends
+	 * within postmortem's pass. A release already in flight when the exit starts keeps its own wait.
 	 */
-	async releaseHeld(): Promise<void> {
-		const settle = this.#exitSettle ?? (async () => {});
+	async releaseHeld(atExit = false): Promise<void> {
+		const waitForWrites = this.#exitSettle ?? (async () => {});
+		const settle: ClaimSettle = atExit
+			? async (paths, fenced, quiet) => {
+					// `quiet` gives the claim up. The wait's first scan runs at once, so a claim with nothing queued is
+					// given up also past the bound; a scan after the bound no longer gives it up.
+					let inBound = true;
+					const left = Math.max(0, exitWritesDeadline() - Date.now());
+					await withinBound(
+						waitForWrites(paths, fenced, () => inBound && quiet?.()),
+						left,
+					);
+					inBound = false;
+				}
+			: waitForWrites;
 		for (const claim of this.#leases.values()) {
 			// A claim whose last reference is gone is releasing already.
 			if (claim.refs <= 0) continue;

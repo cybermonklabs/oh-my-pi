@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { ConcatSink, isEnoent, logger, toError } from "@oh-my-pi/pi-utils";
+import { APP_NAME, ConcatSink, isEnoent, logger, postmortem, toError } from "@oh-my-pi/pi-utils";
 import { mapWithConcurrencyLimitAllSettled } from "../task/parallel";
 import { encodeLines, type FullBody, FullBodies } from "./session-body";
 import {
@@ -438,6 +438,62 @@ function appendsChain(lines: readonly QueuedLine[]): boolean {
 }
 
 const RESOLVED = Promise.resolve();
+
+/**
+ * How long a process exit waits, at most, for the writes still queued on its session stores, from the first exit
+ * callback of a store (see {@link exitWritesDeadline}). It ends before postmortem's 10 s pass deadline, so the lines
+ * that name what was not stored still come out, and a SQL store's lease release, which starts once the wait settles,
+ * still has time to delete its rows.
+ */
+const EXIT_WAIT_BOUND_MS = 7_000;
+/** When this process's exit stops waiting for queued session writes; set by the first exit callback of a store. */
+let exitWaitUntil: number | undefined;
+
+/**
+ * When this process's exit stops waiting for the writes still queued on its session stores: the first call starts
+ * the bound ({@link EXIT_WAIT_BOUND_MS}), and every store's wait, and a SQL store's lease release at exit, share it.
+ * Called only from exit-only callbacks, so only once the process exits.
+ */
+export function exitWritesDeadline(): number {
+	exitWaitUntil ??= Date.now() + EXIT_WAIT_BOUND_MS;
+	return exitWaitUntil;
+}
+
+/** Whether every one of `work` settles within `ms`; the timer does not keep the process alive. */
+async function settledWithin(work: readonly Promise<unknown>[], ms: number): Promise<"done" | "timeout"> {
+	const { promise: timeout, resolve } = Promise.withResolvers<"timeout">();
+	const timer = setTimeout(() => resolve("timeout"), ms);
+	timer.unref();
+	try {
+		return await Promise.race([Promise.allSettled(work).then(() => "done" as const), timeout]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/**
+ * Name each of `files`, whose queued writes the exit stopped waiting for, once on stderr and once in the log; `named`
+ * holds the files this store named already. The write can still land before the process ends, so its entries may
+ * be lost, not surely.
+ */
+function reportUnstored(files: readonly string[], named: Set<string>): void {
+	for (const file of files) {
+		if (named.has(file)) continue;
+		named.add(file);
+		logger.error("Session store: a write was not stored when the exit stopped waiting; its entries may be lost", {
+			file,
+			waitedMs: EXIT_WAIT_BOUND_MS,
+		});
+		// A terminal its owner declared gone can block a write to fd 2 (see postmortem.declareTerminalDead).
+		if (postmortem.isTerminalDeclaredDead()) continue;
+		try {
+			fs.writeSync(
+				2,
+				`${APP_NAME}: the session store did not store a write to ${file} within ${EXIT_WAIT_BOUND_MS / 1000} s of exit; its last entries may be lost\n`,
+			);
+		} catch {}
+	}
+}
 
 /**
  * Queued, unsettled append bytes on one store, across all its paths, above
@@ -1068,6 +1124,13 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * {@link refresh} whose read is in flight keeps the path's local entry ({@link #refreshWindows}).
 	 */
 	readonly #releasedPaths = new Set<string>();
+	/**
+	 * Cancels this store's exit wait ({@link #armExitWait}): set from the store's first write until the exit, and in an
+	 * exit while the wait runs.
+	 */
+	#cancelExitWait: (() => void) | undefined;
+	/** The files this store's exit wait has named as not stored, so each is named once. */
+	readonly #namedAtExit = new Set<string>();
 	#assertExpectedSize(path: string, expectedSize: number | null | undefined): void {
 		if (expectedSize === undefined) return;
 		const actualSize = this.#index.get(path)?.size ?? null;
@@ -2806,6 +2869,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			this.#pathTails.set(path, tail);
 			this.#pathPending.set(path, tracked);
 		}
+		this.#armExitWait();
 		tail.finally(() => {
 			for (const path of unique) {
 				if (this.#pathTails.get(path) === tail) this.#pathTails.delete(path);
@@ -2854,6 +2918,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		const settled = Promise.withResolvers<void>();
 		const tail = ahead.length === 0 ? settled.promise : Promise.all([...ahead, settled.promise]).then(() => {});
 		for (const path of unique) this.#asyncWriteTail.set(path, tail);
+		this.#armExitWait();
 		void tail.then(() => {
 			for (const path of unique) {
 				if (this.#asyncWriteTail.get(path) === tail) this.#asyncWriteTail.delete(path);
@@ -2877,6 +2942,72 @@ export class IndexedSessionStorage implements SessionStorage {
 			await write();
 		} finally {
 			reservation.release();
+		}
+	}
+
+	/**
+	 * Make a process exit wait for the writes queued on this store: postmortem's exit-only callback, registered once
+	 * at the store's first write, which holds the store only weakly. At exit it waits until no write is queued on the
+	 * whole store, or until the exit's bound ({@link exitWritesDeadline}), and then names each file whose write was not
+	 * stored. It is no `afterOthers` callback, so a SQL store's lease release, which is, starts once this has settled.
+	 * In an exit it is registered again by the next write once its wait ended, and postmortem runs a registration made
+	 * during the exit at once and waits for it: a write queued later in the exit (a session that a teardown closes, or
+	 * whose aborted run ends then) is waited for too, within the same bound. A close in a running process still waits
+	 * for its own files alone (`SessionManager.close`): only the exit, when no session goes on, waits for every one.
+	 */
+	#armExitWait(): void {
+		if (this.#cancelExitWait) return;
+		const store = new WeakRef(this);
+		const waitAtExit = (): Promise<void> | undefined => {
+			const live = store.deref();
+			return live === undefined ? undefined : live.#waitAtExit();
+		};
+		this.#cancelExitWait = postmortem.register("session-store-writes", waitAtExit, {
+			exitOnly: true,
+			deadlineMs: EXIT_WAIT_BOUND_MS,
+		});
+	}
+
+	/** Whether any write is queued on the store, or holds its place in a path's write order. */
+	#hasQueuedWrites(): boolean {
+		return this.#pathPending.size > 0 || this.#asyncWriteTail.size > 0 || this.#drainPending.size > 0;
+	}
+
+	/**
+	 * The exit callback of {@link #armExitWait}: no promise when nothing is queued, so such an exit does not wait. The
+	 * first exit callback of any store starts the exit's bound, also when it finds nothing queued.
+	 */
+	#waitAtExit(): Promise<void> | undefined {
+		const until = exitWritesDeadline();
+		if (!this.#hasQueuedWrites()) {
+			this.#disarmExitWait();
+			return undefined;
+		}
+		return this.#waitForQueuedWrites(until);
+	}
+
+	/**
+	 * Cancel this store's exit wait, so the next write registers it again. Called in the same tick as the check that
+	 * found the store idle or the bound spent, so no write queued in between goes without a wait.
+	 */
+	#disarmExitWait(): void {
+		this.#cancelExitWait?.();
+		this.#cancelExitWait = undefined;
+	}
+
+	/** Wait until no write is queued on the store, also one queued meanwhile, until `until`; then name what is left. */
+	async #waitForQueuedWrites(until: number): Promise<void> {
+		try {
+			while (this.#hasQueuedWrites()) {
+				const left = until - Date.now();
+				const queued = [...this.#drainPending, ...this.#pathPending.values(), ...this.#asyncWriteTail.values()];
+				if (left <= 0 || (await settledWithin(queued, left)) === "timeout") {
+					reportUnstored(this._pathsWithQueuedWrites(), this.#namedAtExit);
+					return;
+				}
+			}
+		} finally {
+			this.#disarmExitWait();
 		}
 	}
 }
