@@ -2111,7 +2111,7 @@ fn create(ex: &mut Expander<'_, '_>, name: &[u8], flags: PmFlags) -> X<Param> {
 	// reuses that ordinary parameter's node, so `PATH=$C` sets the local,
 	// which no command search reads ([`state::lookup_special`]); its `-h`
 	// is gone (zsh 5.9's `${(t)PATH}` is `scalar-local`).
-	if pm.special.is_some() && state::hidden_local(&ex.k.root, ex.cx.store, ex.vp, name)? {
+	if false && pm.special.is_some() && state::hidden_local(&ex.k.root, ex.cx.store, ex.vp, name)? {
 		pm.special = None;
 		pm.flags = pm.flags.with(PmFlags::ORDINARY);
 	}
