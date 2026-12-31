@@ -86,6 +86,9 @@ pub mod live;
 #[cfg(not(target_family = "wasm"))]
 pub mod memory;
 pub mod mermaid;
+/// Rust `log` and `tracing` records forwarded to omp's logger.
+#[cfg(not(target_family = "wasm"))]
+pub mod native_log;
 #[cfg(not(target_family = "wasm"))]
 mod nonce;
 #[cfg(not(target_family = "wasm"))]
@@ -408,13 +411,15 @@ pub fn pi_natives_build_version() -> Option<String> {
 }
 
 /// Native module entry point: install crash diagnostics before any tool can
-/// invoke a panicking or allocating native call, make the programs the shell
-/// starts for the model the out-of-memory killer's first pick
-/// ([`omp_builtins::oom`]), not the host, and size napi-rs's built-in Tokio
-/// runtime. This runs during `.node` load, while the dynamic-loader lock is
-/// held, so it MUST NOT spawn threads; recording the runtime's thread counts
-/// spawns none. It must happen here: module registration, which follows this
-/// and precedes the loader's [`omp_install_tokio_runtime`] call, already builds
+/// invoke a panicking or allocating native call, forward the `log` and
+/// `tracing` records of every linked crate to omp's logger (see
+/// [`native_log`]), make the programs the shell starts for the model the
+/// out-of-memory killer's first pick ([`omp_builtins::oom`]), not the host,
+/// and size napi-rs's built-in Tokio runtime. This runs during `.node` load,
+/// while the dynamic-loader lock is held, so it MUST NOT spawn threads;
+/// neither the log forwarder nor recording the runtime's thread counts spawns
+/// one. It must happen here: module registration, which follows this and
+/// precedes the loader's [`omp_install_tokio_runtime`] call, already builds
 /// that runtime.
 ///
 /// On Windows, a custom Tokio runtime is host-sized to prevent aborts under
@@ -426,6 +431,7 @@ fn init_native_module() {
 	#[cfg(not(target_family = "wasm"))]
 	{
 		crash_handler::install();
+		native_log::install();
 		omp_builtins::oom::enable();
 	}
 	#[cfg(not(any(target_os = "windows", target_family = "wasm")))]

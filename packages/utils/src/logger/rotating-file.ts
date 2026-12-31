@@ -4,6 +4,16 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { localDay } from "../dirs";
 
+/**
+ * Where a record got on its way into the log file ({@link RotatingFileSink.write}):
+ *
+ * - `"written"`: the whole batch holding the record was appended to the sink's descriptor.
+ * - `"failed"`: the record is not in the file, or not whole: the sink is closed, or the batch
+ *   write took less than all of it. A write that throws reaches the caller as a throw.
+ * - `"unknown"`: the record is buffered for a later batch, whose write nobody is told about.
+ */
+export type LogFileWrite = "written" | "failed" | "unknown";
+
 /** Write batching for {@link RotatingFileSink}. */
 export interface RotatingFileBatchOptions {
 	/** Longest a buffered record waits before an unref'd timer writes it. */
@@ -115,10 +125,11 @@ export class RotatingFileSink {
 	 * `flushNow` is set or the buffer reached its size threshold; either way the
 	 * whole buffer, this record included, is then written in order. `day` is the
 	 * record's `localDay` key, so callers that already took the record's `Date`
-	 * reuse it.
+	 * reuse it. Returns where the record got ({@link LogFileWrite}); a write that
+	 * fails throws.
 	 */
-	write(line: string, flushNow = false, day = localDay(new Date())): void {
-		if (this.#closed) return;
+	write(line: string, flushNow = false, day = localDay(new Date())): LogFileWrite {
+		if (this.#closed) return "failed";
 		this.#selectFile(day);
 		const record = `${line}${os.EOL}`;
 		const bytes = Buffer.byteLength(record, "utf8");
@@ -127,21 +138,26 @@ export class RotatingFileSink {
 		this.#activeBytes += bytes;
 		const batch = this.#batch;
 		if (flushNow || !batch || this.#pendingBytes >= batch.maxBytes) {
-			this.flush();
-		} else if (this.#flushTimer === undefined) {
+			return this.flush() ? "written" : "failed";
+		}
+		if (this.#flushTimer === undefined) {
 			this.#flushTimer = setTimeout(this.#flushFromTimer, batch.intervalMs);
 			this.#flushTimer.unref();
 		}
+		return "unknown";
 	}
 
-	/** Write every buffered record to the active file now. */
-	flush(): void {
+	/**
+	 * Write every buffered record to the active file now. Returns false when the
+	 * file took less than the whole batch; a write that fails throws.
+	 */
+	flush(): boolean {
 		if (this.#flushTimer !== undefined) {
 			clearTimeout(this.#flushTimer);
 			this.#flushTimer = undefined;
 		}
 		const activePath = this.#activePath;
-		if (this.#pendingBytes === 0 || !activePath) return;
+		if (this.#pendingBytes === 0 || !activePath) return true;
 		const buf = Buffer.from(this.#pending, "utf8");
 		// Drop the batch even if the write below fails, so a broken file cannot
 		// make the buffer grow without bound.
@@ -154,9 +170,10 @@ export class RotatingFileSink {
 		let off = 0;
 		while (off < buf.length) {
 			const written = fs.writeSync(this.#fd!, buf, off);
-			if (written <= 0) break;
+			if (written <= 0) return false;
 			off += written;
 		}
+		return true;
 	}
 
 	#flushFromTimer = (): void => {
