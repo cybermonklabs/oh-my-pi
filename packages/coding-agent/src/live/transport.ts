@@ -849,7 +849,8 @@ export class LiveTransport implements LiveCall {
 			resolve(answer);
 		};
 		socket.onopen = () => {
-			if (settled) {
+			// A socket that opens while the call closes has nobody left to close it.
+			if (settled || this.#state !== "connecting") {
 				socket.close(1000, "stale");
 				return;
 			}

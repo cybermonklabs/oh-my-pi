@@ -45,6 +45,10 @@ interface ServerOptions {
 	/** Called when omp asks for the end of the call, before the final usage, with the message sent before. */
 	onClose?: (last: WireMessage | undefined, socket: Bun.ServerWebSocket<undefined>) => void;
 	refuseAttach?: boolean;
+	/** Called when omp asks for the sideband, which opens once the answer settles. */
+	holdAttach?: () => Promise<void>;
+	/** Called when a sideband closes. */
+	onSidebandClosed?: () => void;
 }
 
 interface LiveServer {
@@ -80,6 +84,7 @@ function openAIServer(options: ServerOptions = {}): LiveServer {
 				);
 			}
 			const path = decodeURIComponent(pathname);
+			await options.holdAttach?.();
 			if (path === `/v1/live/sessions/${sessionId}/attach` && !options.refuseAttach && srv.upgrade(request)) {
 				attaches.push({ path, headers: request.headers });
 				return undefined;
@@ -91,6 +96,7 @@ function openAIServer(options: ServerOptions = {}): LiveServer {
 				sockets.push(socket);
 				for (const event of options.events ?? []) socket.send(JSON.stringify(event));
 			},
+			close: () => options.onSidebandClosed?.(),
 			message(socket, data) {
 				const message = JSON.parse(String(data)) as WireMessage;
 				received.push(message);
@@ -156,6 +162,8 @@ interface CallOptions {
 	settings?: Record<string, unknown>;
 	getKey?: () => Promise<string | undefined>;
 	history?: AgentMessage[];
+	/** The call runs on the host's own audio peer ({@link nativePeers}), not on the caller's. */
+	hostAudio?: boolean;
 }
 
 /** A call the controller runs on `base`; the session stands in for the agent and records what it is asked. */
@@ -208,7 +216,7 @@ function liveCall(server: LiveServer, options: CallOptions = {}) {
 			for (const part of message.content) if (part.type === "text") text += part.text;
 			return text;
 		},
-		sdpOffer: "v=0 offer",
+		...(options.hostAudio ? {} : { sdpOffer: "v=0 offer" }),
 		callbacks: {
 			onPhase: () => {},
 			onLevels: () => {},
@@ -427,6 +435,39 @@ describe("where a call on OpenAI's API goes", () => {
 	});
 });
 
+test("a sideband that opens while the call closes is closed, not kept", async () => {
+	const attachAsked = Promise.withResolvers<void>();
+	const attach = Promise.withResolvers<void>();
+	const sidebandClosed = Promise.withResolvers<string>();
+	const server = openAIServer({
+		holdAttach: () => {
+			attachAsked.resolve();
+			return attach.promise;
+		},
+		onSidebandClosed: () => sidebandClosed.resolve("closed"),
+	});
+	const mediaClosing = Promise.withResolvers<void>();
+	const mediaClosed = Promise.withResolvers<void>();
+	nativePeers(undefined, async () => {
+		mediaClosing.resolve();
+		await mediaClosed.promise;
+	});
+	const { transport } = openAITransport(server.base, { sdpOffer: undefined });
+	const connecting = transport.connect().then(
+		() => "connected",
+		() => "failed",
+	);
+	await attachAsked.promise;
+	const closing = transport.close();
+	await mediaClosing.promise;
+	attach.resolve();
+	const sideband = await Promise.race([sidebandClosed.promise, Bun.sleep(3_000).then(() => "still open")]);
+	mediaClosed.resolve();
+	await closing;
+	expect(sideband).toBe("closed");
+	expect(await connecting).toBe("failed");
+});
+
 describe("the requests of a call on OpenAI's API", () => {
 	test("each holds the user's words before its delegation, also when they arrive after it", async () => {
 		const call = await callThatHears(
@@ -634,6 +675,21 @@ describe("what the voice is told on OpenAI's API", () => {
 		]);
 	});
 
+	test("the answer to a request made right before the audio route changes", async () => {
+		const server = openAIServer();
+		nativePeers();
+		const call = liveCall(server, { hostAudio: true });
+		await call.controller.start();
+		await call.hears(...asked);
+		await call.controller.switchRoute({ kind: "host" });
+		const answer = assistant("Yes, it is green.");
+		call.emit({ type: "agent_start" });
+		call.says(answer);
+		call.emit({ type: "agent_end", messages: [answer] });
+		await server.got(2);
+		expect(appends(server.received)).toEqual([["session.commentary.append", null, "Yes, it is green."]]);
+	});
+
 	test("not the answer of a run that no spoken request started", async () => {
 		const server = openAIServer();
 		const call = liveCall(server);
@@ -803,7 +859,10 @@ interface NativePeer {
 }
 
 /** Replaces the native media peer; `onOpen` runs when its data channel opens. */
-function nativePeers(onOpen: (peer: NativePeer) => void = () => {}): NativePeer[] {
+function nativePeers(
+	onOpen: (peer: NativePeer) => void = () => {},
+	onClose: () => Promise<void> = async () => {},
+): NativePeer[] {
 	const made: NativePeer[] = [];
 	// bun's spyOn types a class export's implementation as `never`; a plain constructible function suffices.
 	const spy = vi.spyOn(natives, "LiveWebRtcPeer") as unknown as {
@@ -817,7 +876,7 @@ function nativePeers(onOpen: (peer: NativePeer) => void = () => {}): NativePeer[
 			waitForOpen: async () => onOpen(peer),
 			setMuted: () => {},
 			stats: () => ({}),
-			close: async () => {},
+			close: onClose,
 		};
 		made.push(peer);
 		return peer;

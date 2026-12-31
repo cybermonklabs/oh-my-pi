@@ -528,6 +528,8 @@ export class LiveSessionController {
 			this.#reconnecting = true;
 			this.#refreshAudioPhase();
 			const retired = this.#pendingDelegations.splice(0).map(entry => entry.id);
+			// Their answers are still owed: spoken as updates once the new media stands.
+			if (retired.length > 0) this.#spokenRun = true;
 			this.#answering = undefined;
 			this.#candidate = undefined;
 			logger.info("Live call switching", {
