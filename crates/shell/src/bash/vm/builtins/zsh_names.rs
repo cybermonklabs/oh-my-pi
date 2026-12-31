@@ -1587,7 +1587,10 @@ struct WhenceHow {
 fn is_builtin(ctx: &mut Ctx<'_, '_>, name: &[u8]) -> Result<bool, Need> {
 	// A module builtin exists while its module provides it or a stub
 	// names it (a stub may name a builtin no module of the engine has).
-	let present = word_list(PREFIXES).any(|w| w == name)
+	if word_list(PREFIXES).any(|w| w == name) {
+		return Ok(true);
+	}
+	let present = false
 		|| match IntrinsicId::lookup(name, ctx.vp.mode) {
 			Some(id) => super::zsh_module::builtin_present(ctx.cx.store, ctx.vp, id, name)?,
 			None => super::zsh_module::builtin_stub(ctx.cx.store, ctx.vp, name)?,
