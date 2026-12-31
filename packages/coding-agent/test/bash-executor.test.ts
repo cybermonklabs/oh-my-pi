@@ -293,7 +293,7 @@ describe("executeBash", () => {
 		if (!persisted?.history) throw new Error("Expected a persisted history");
 		// Each record's JSON counts against the budget; the array adds only its brackets and commas.
 		expect(Buffer.byteLength(JSON.stringify(persisted.history))).toBeLessThanOrEqual(
-			256 * 1024 + persisted.history.length + 1,
+			64 * 1024 + persisted.history.length + 1,
 		);
 		expect(persisted.historyTruncated).toBe(true);
 		// The newest records survive, so the run's end replays.
