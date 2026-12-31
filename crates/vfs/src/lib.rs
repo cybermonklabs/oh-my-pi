@@ -36,6 +36,8 @@ mod canonicalize;
 mod changes;
 mod dir;
 mod error;
+#[cfg(target_os = "linux")]
+mod fifo_child;
 mod file;
 mod fs;
 mod metadata;
