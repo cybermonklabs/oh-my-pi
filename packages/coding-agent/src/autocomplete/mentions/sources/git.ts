@@ -80,9 +80,10 @@ export class GitMentionSource implements MentionSource {
 						current.set(part, partial);
 						emit();
 					});
-					if (signal.aborted || !settled) return;
-					current.set(part, settled);
-					emit();
+					if (signal.aborted) return;
+					// No settled answer (the part dropped a stale read): what it showed last stops loading.
+					current.set(part, settled ?? { ...(current.get(part) ?? baseline), loading: false });
+					if (settled) emit();
 				};
 				await refine();
 			}),

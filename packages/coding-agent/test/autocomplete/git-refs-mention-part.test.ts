@@ -3,13 +3,16 @@
  * branches, tags and status do not wait for it. Its rows are the ones the native log gave; without git, or with a
  * failing git, the list works without commits and shows no error. Reading them runs no program the repository names.
  */
-import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
+import { UnifiedMentionEngine } from "../../src/autocomplete/mentions/engine";
+import { GithubMentionPart } from "../../src/autocomplete/mentions/sources/forge";
+import { GitMentionSource } from "../../src/autocomplete/mentions/sources/git";
 import { GitRefsMentionPart } from "../../src/autocomplete/mentions/sources/vcs";
-import type { MentionQuery, MentionSourceResult } from "../../src/autocomplete/mentions/types";
+import { MATCH_TIER, type MentionQuery, type MentionSourceResult } from "../../src/autocomplete/mentions/types";
 
 const SPECIAL_SUBJECT = `fix: ünïcödé "quotes" & <tags> $(echo no) \`ticks\` 100% {braces}`;
 
@@ -108,6 +111,101 @@ async function withPath<T>(value: string, body: () => Promise<T>): Promise<T> {
 	}
 }
 
+const REAL_GIT = Bun.which("git") ?? "/usr/bin/git";
+
+/** A `git` for the front of `PATH`, and the files its `log` runs write. */
+interface FakeGit {
+	readonly dir: string;
+	/** A gated log waits for this file before it runs. */
+	readonly gate: string;
+	/** Each log run's arguments, one line per run. */
+	readonly argv: string;
+	/** Each log run's pid, one line per run. */
+	readonly pids: string;
+}
+
+/**
+ * A `git` whose `log` writes its arguments and pid, waits for the gate when `gated`, then runs the real log; with
+ * `failFirst`, the first log gives nothing and fails. A real process stands in for the slow log, so fake timers cannot
+ * hold it. Every other command is the real git's.
+ */
+function fakeGit(gated: boolean, failFirst = false): FakeGit {
+	const temp = TempDir.createSync("pi-fake-git-");
+	temps.push(temp);
+	const dir = temp.path();
+	const fake = {
+		dir,
+		gate: path.join(dir, "gate"),
+		argv: path.join(dir, "argv"),
+		pids: path.join(dir, "pids"),
+	};
+	const failed = path.join(dir, "failed");
+	const beforeLog =
+		(gated ? `while [ ! -e '${fake.gate}' ]; do sleep 0.02; done; ` : "") +
+		(failFirst ? `[ -e '${failed}' ] || { : > '${failed}'; exit 1; }; ` : "");
+	fs.writeFileSync(
+		path.join(dir, "git"),
+		[
+			"#!/bin/sh",
+			'case " $* " in',
+			`*" log "*) printf '%s\\n' "$*" >> '${fake.argv}'; echo $$ >> '${fake.pids}'; ${beforeLog}exec '${REAL_GIT}' "$@" ;;`,
+			`*) exec '${REAL_GIT}' "$@" ;;`,
+			"esac",
+			"",
+		].join("\n"),
+	);
+	fs.chmodSync(path.join(dir, "git"), 0o755);
+	return fake;
+}
+
+function lines(file: string): string[] {
+	return fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n").filter(Boolean) : [];
+}
+
+async function waitUntil(ready: () => boolean, ms = 3_000): Promise<boolean> {
+	for (const deadline = Date.now() + ms; !ready(); await Bun.sleep(20)) if (Date.now() > deadline) return false;
+	return true;
+}
+
+/** Whether process `pid` has ended (gone, or a zombie). */
+function ended(pid: number): boolean {
+	try {
+		return fs.readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]?.startsWith("Z") ?? true;
+	} catch {
+		return true;
+	}
+}
+
+/** Whether the part has published a refresh of `dir` (its tag shows; the cold frame-0 list has none). */
+function published(part: GitRefsMentionPart): boolean {
+	return rows(part.querySync(bareQuery)).some(row => row.startsWith("v1.0"));
+}
+
+/** Holds the first branch read of any repository until `release`; later reads run at once. */
+function holdFirstBranchRead(dir: string): { started: () => boolean; release: () => void } {
+	const native = Object.getPrototypeOf(vcs.git(dir)!);
+	const read = native.listBranches;
+	const held = Promise.withResolvers<void>();
+	let calls = 0;
+	spyOn(native, "listBranches").mockImplementation(function (this: unknown, ...args: unknown[]) {
+		return calls++ === 0 ? held.promise.then(() => read.apply(this, args)) : read.apply(this, args);
+	});
+	return { started: () => calls > 0, release: () => held.resolve() };
+}
+
+/** The real picker engine over the Git source. Its GitHub half would ask the network; this repository has no GitHub remote. */
+function gitPicker(dir: string, refs: GitRefsMentionPart): UnifiedMentionEngine {
+	spyOn(GithubMentionPart.prototype, "querySync").mockReturnValue({
+		category: "vcs",
+		items: [],
+		bestTier: MATCH_TIER.None,
+		total: 0,
+		available: false,
+	});
+	spyOn(GithubMentionPart.prototype, "queryAsync").mockResolvedValue(null);
+	return new UnifiedMentionEngine({ getBasePath: () => dir, sources: [new GitMentionSource(() => dir, refs)] });
+}
+
 describe("GitRefsMentionPart recent commits", () => {
 	it("lists branches and commits while the native commit log never answers", async () => {
 		const dir = repository(["first", "second"]);
@@ -159,6 +257,37 @@ describe("GitRefsMentionPart recent commits", () => {
 		expect(fs.existsSync(ran)).toBe(false);
 	});
 
+	it("lists the commits and runs no fetch command that the repository's config names for a missing mailmap blob", async () => {
+		const dir = repository(["first", "second"]);
+		const outside = TempDir.createSync("pi-named-program-");
+		temps.push(outside);
+		const ran = path.join(outside.path(), "ran");
+		const program = path.join(outside.path(), "program");
+		fs.writeFileSync(program, `#!/bin/sh\ntouch '${ran}'\nexit 1\n`);
+		fs.chmodSync(program, 0o755);
+		// A promisor remote whose URL is a command, and a mailmap blob that is missing, so git fetches it through that remote.
+		const blob = Bun.spawnSync([REAL_GIT, "-C", dir, "rev-parse", "HEAD:file.txt"]).stdout.toString().trim();
+		fs.rmSync(path.join(dir, ".git", "objects", blob.slice(0, 2), blob.slice(2)));
+		const config = {
+			"mailmap.blob": blob,
+			"core.repositoryformatversion": "1",
+			"extensions.partialClone": "o",
+			"remote.o.promisor": "true",
+			"remote.o.url": `ext::${program}`,
+			"protocol.ext.allow": "always",
+		};
+		for (const [name, value] of Object.entries(config)) git(dir, "config", name, value);
+		Bun.spawnSync([REAL_GIT, "-C", dir, "log", "--oneline"]);
+		expect(fs.existsSync(ran)).toBe(true);
+		fs.rmSync(ran);
+
+		const result = await answer(new GitRefsMentionPart(() => dir), commitQuery);
+
+		expect(result).not.toBe("no answer");
+		expect(rows(result === "no answer" ? null : result).map(row => row.slice(8))).toEqual(["second", "first"]);
+		expect(fs.existsSync(ran)).toBe(false);
+	});
+
 	it("works without commits and shows no error when git is not on the PATH", async () => {
 		const dir = repository(["first"]);
 		const empty = TempDir.createSync("pi-no-git-");
@@ -176,35 +305,230 @@ describe("GitRefsMentionPart recent commits", () => {
 		expect(debug.mock.calls.some(([message]) => String(message).includes("git log"))).toBe(true);
 	});
 
-	it("draws branches before a slow log answers and adds its commits when they come", async () => {
-		const dir = repository(["first"]);
-		const fake = TempDir.createSync("pi-slow-git-");
-		temps.push(fake);
-		// A real process stands in for the slow log, so fake timers cannot hold it: it answers once `gate` exists.
-		const gate = path.join(fake.path(), "gate");
-		const script = path.join(fake.path(), "git");
-		fs.writeFileSync(
-			script,
-			`#!/bin/sh\nwhile [ ! -e '${gate}' ]; do sleep 0.02; done\necho "abcdef0123 LATE_SUBJECT"\n`,
+	it("gives an open list the commits once a slow log has ended", async () => {
+		const dir = repository(["first", "second"]);
+		const fake = fakeGit(true);
+		const part = new GitRefsMentionPart(() => dir);
+		const partials: MentionSourceResult[] = [];
+
+		const result = await withPath(`${fake.dir}:${Bun.env.PATH}`, async () => {
+			const pending = part.queryAsync(bareQuery, new AbortController().signal, partial => partials.push(partial));
+			try {
+				expect(await waitUntil(() => partials.length > 0)).toBe(true);
+			} finally {
+				fs.writeFileSync(fake.gate, "");
+			}
+			return await Promise.race([pending, Bun.sleep(5_000).then(() => "no answer" as const)]);
+		});
+
+		const early = rows(partials[0]!);
+		expect(early.some(row => row.startsWith("main "))).toBe(true);
+		expect(early.some(row => row.endsWith(" first") || row.endsWith(" second"))).toBe(false);
+		expect(result).not.toBe("no answer");
+		const late = rows(result === "no answer" ? null : result);
+		expect(late.filter(row => row.endsWith(" second") || row.endsWith(" first"))).toHaveLength(2);
+		expect(rows(part.querySync(commitQuery)).map(row => row.slice(8))).toEqual(["second", "first"]);
+	});
+
+	it("settles an open list when a slow log gives nothing, and reads the log again after the snapshot's 15 s", async () => {
+		const dir = repository(["first", "second"]);
+		const fake = fakeGit(true, true);
+		const part = new GitRefsMentionPart(() => dir);
+		const partials: MentionSourceResult[] = [];
+
+		try {
+			await withPath(`${fake.dir}:${Bun.env.PATH}`, async () => {
+				const pending = part.queryAsync(bareQuery, new AbortController().signal, partial => partials.push(partial));
+				try {
+					expect(await waitUntil(() => partials.length > 0)).toBe(true);
+				} finally {
+					fs.writeFileSync(fake.gate, "");
+				}
+				const failed = await Promise.race([pending, Bun.sleep(5_000).then(() => "no answer" as const)]);
+				expect(failed).not.toBe("no answer");
+				expect(rows(failed === "no answer" ? null : failed).some(row => row.startsWith("main "))).toBe(true);
+				expect(rows(part.querySync(commitQuery))).toEqual([]);
+
+				setSystemTime(new Date(Date.now() + 16_000));
+				const next = await answer(part, commitQuery);
+				expect(rows(next === "no answer" ? null : next).map(row => row.slice(8))).toEqual(["second", "first"]);
+			});
+		} finally {
+			setSystemTime();
+		}
+		expect(lines(fake.pids)).toHaveLength(2);
+	});
+
+	it("reads the log of the commit that HEAD names, by its full hash before the closing `--`, in UTF-8", async () => {
+		const dir = repository(["first", "second"]);
+		const head = Bun.spawnSync([REAL_GIT, "-C", dir, "rev-parse", "HEAD"]).stdout.toString().trim();
+		const fake = fakeGit(false);
+
+		const result = await withPath(`${fake.dir}:${Bun.env.PATH}`, () =>
+			answer(new GitRefsMentionPart(() => dir), commitQuery),
 		);
-		fs.chmodSync(script, 0o755);
+
+		expect(result).not.toBe("no answer");
+		expect(rows(result === "no answer" ? null : result).map(row => row.slice(8))).toEqual(["second", "first"]);
+		const runs = lines(fake.argv).map(run => run.split(" "));
+		expect(runs).toHaveLength(1);
+		expect(runs[0]!.slice(-2)).toEqual([head, "--"]);
+		expect(runs[0]).toContain("--encoding=UTF-8");
+	});
+
+	it("runs no log for a HEAD that does not name a full hash, and still lists the branches", async () => {
+		const dir = repository(["first", "second"]);
+		const native = Object.getPrototypeOf(vcs.git(dir)!);
+		const written = path.join(dir, "written");
+		spyOn(native, "headSync").mockReturnValue({ kind: "detached", commit: `--output=${written}` });
+		const fake = fakeGit(false);
+
+		const result = await withPath(`${fake.dir}:${Bun.env.PATH}`, () =>
+			answer(new GitRefsMentionPart(() => dir), bareQuery),
+		);
+
+		expect(result).not.toBe("no answer");
+		expect(rows(result === "no answer" ? null : result).some(row => row.startsWith("main "))).toBe(true);
+		expect(lines(fake.argv)).toEqual([]);
+		expect(fs.existsSync(written)).toBe(false);
+	});
+
+	it("publishes no commits read for a HEAD that has moved on, and the next query reads again", async () => {
+		const dir = repository(["first", "second"]);
+		git(dir, "tag", "v1.0");
+		const fake = fakeGit(true);
 		const part = new GitRefsMentionPart(() => dir);
 
-		const early = await withPath(`${fake.path()}:${Bun.env.PATH}`, async () => {
-			const result = await answer(part, bareQuery);
-			fs.writeFileSync(gate, "");
-			return result;
-		});
-		expect(early).not.toBe("no answer");
-		const drawn = rows(early === "no answer" ? null : early);
-		expect(drawn.some(row => row.startsWith("main "))).toBe(true);
-		expect(drawn.some(row => row.includes("LATE_SUBJECT"))).toBe(false);
+		await withPath(`${fake.dir}:${Bun.env.PATH}`, async () => {
+			const pending = part.queryAsync(bareQuery, new AbortController().signal, () => {});
+			try {
+				// The list is drawn (branches and tags, the log still running) when a new commit moves HEAD.
+				expect(await waitUntil(() => published(part))).toBe(true);
+				git(dir, "commit", "-q", "--allow-empty", "-m", "third");
+			} finally {
+				fs.writeFileSync(fake.gate, "");
+			}
+			await Promise.race([pending, Bun.sleep(5_000)]);
+			await waitUntil(() => lines(fake.pids).every(pid => ended(Number(pid))));
+			await Bun.sleep(50);
+			expect(rows(part.querySync(commitQuery))).toEqual([]);
 
-		let late = rows(part.querySync(commitQuery));
-		for (let tries = 0; tries < 250 && late.length === 0; tries++) {
-			await Bun.sleep(20);
-			late = rows(part.querySync(commitQuery));
-		}
-		expect(late).toEqual(["abcdef0 LATE_SUBJECT"]);
+			const next = await answer(part, commitQuery);
+			expect(rows(next === "no answer" ? null : next).map(row => row.slice(8))).toEqual([
+				"third",
+				"second",
+				"first",
+			]);
+		});
+	});
+
+	it("ends the running log when a refresh for another HEAD starts", async () => {
+		const dir = repository(["first"]);
+		git(dir, "tag", "v1.0");
+		const fake = fakeGit(true);
+		const part = new GitRefsMentionPart(() => dir);
+		const first = new AbortController();
+		const second = new AbortController();
+
+		await withPath(`${fake.dir}:${Bun.env.PATH}`, async () => {
+			try {
+				void part.queryAsync(commitQuery, first.signal, () => {});
+				expect(await waitUntil(() => published(part))).toBe(true);
+				first.abort();
+				git(dir, "commit", "-q", "--allow-empty", "-m", "second");
+				void part.queryAsync(commitQuery, second.signal, () => {});
+				expect(await waitUntil(() => lines(fake.pids).length === 2)).toBe(true);
+				const [older, newer] = lines(fake.pids).map(Number);
+
+				expect(await waitUntil(() => ended(older!), 2_000)).toBe(true);
+				expect(ended(newer!)).toBe(false);
+			} finally {
+				second.abort();
+				fs.writeFileSync(fake.gate, "");
+				await waitUntil(() => lines(fake.pids).every(pid => ended(Number(pid))));
+			}
+		});
+	});
+
+	it.each(["HEAD", "directory"] as const)(
+		"keeps a newer snapshot when an older read ends after the %s went away and back",
+		async moved => {
+			const dir = repository(["first", "second"]);
+			const other = repository(["other"]);
+			let cwd = dir;
+			const part = new GitRefsMentionPart(() => cwd);
+			const hold = holdFirstBranchRead(dir);
+			const fake = fakeGit(true);
+			const query = () => part.queryAsync(commitQuery, new AbortController().signal, () => {});
+
+			await withPath(`${fake.dir}:${Bun.env.PATH}`, async () => {
+				// The older read of `dir` waits for its branches; its log still runs when the read away stops it.
+				const older = query();
+				expect(hold.started()).toBe(true);
+				if (moved === "HEAD") git(dir, "checkout", "-q", "--detach", "HEAD~1");
+				else cwd = other;
+				const away = query();
+				fs.writeFileSync(fake.gate, "");
+				await away;
+				if (moved === "HEAD") git(dir, "checkout", "-q", "main");
+				else cwd = dir;
+				expect(rows(await query()).map(row => row.slice(8))).toEqual(["second", "first"]);
+
+				hold.release();
+				await older;
+			});
+			await Bun.sleep(50);
+			const shown = part.querySync(commitQuery);
+			expect(rows(shown).map(row => row.slice(8))).toEqual(["second", "first"]);
+			expect(shown.loading).toBe(false);
+		},
+	);
+
+	it("settles an open cold `@git:commit:` list without loading when HEAD moves during its read", async () => {
+		const dir = repository(["first", "second"]);
+		const hold = holdFirstBranchRead(dir);
+		const picker = gitPicker(dir, new GitRefsMentionPart(() => dir));
+		const text = "@git:commit:";
+
+		const pending = picker.queryAsync([text], 0, text.length, new AbortController().signal);
+		expect(hold.started()).toBe(true);
+		git(dir, "commit", "-q", "--allow-empty", "-m", "third");
+		hold.release();
+		const settled = await Promise.race([pending, Bun.sleep(5_000).then(() => "no answer" as const)]);
+
+		expect(settled).not.toBe("no answer");
+		expect(settled === "no answer" ? undefined : settled?.mention.loading).toBe(false);
+	});
+
+	it.each([
+		["gets the commits when it ends", false],
+		["is left without loading when it gives nothing", true],
+	] as const)("subscribes a word search to the warm snapshot's late log, which %s", async (_case, failing) => {
+		const dir = repository(["first", "unicorn subject"]);
+		git(dir, "tag", "v1.0");
+		const fake = fakeGit(true, failing);
+		const part = new GitRefsMentionPart(() => dir);
+		const picker = gitPicker(dir, part);
+		const text = "@unicorn";
+		const found = (snapshot: { items: readonly { description?: string }[] }) =>
+			snapshot.items.some(item => item.description?.includes("unicorn") === true);
+
+		const settled = await withPath(`${fake.dir}:${Bun.env.PATH}`, async () => {
+			part.warm();
+			try {
+				expect(await waitUntil(() => published(part))).toBe(true);
+				expect(picker.querySync([text], 0, text.length)?.hasAsyncPending).toBe(true);
+				return picker.queryAsync([text], 0, text.length, new AbortController().signal);
+			} finally {
+				fs.writeFileSync(fake.gate, "");
+			}
+		});
+
+		expect(settled).not.toBeNull();
+		expect(found(settled!)).toBe(!failing);
+		expect(settled!.mention.loading).toBe(false);
+		const after = picker.querySync([text], 0, text.length)!;
+		expect(after.mention.loading).toBe(false);
+		expect(found(after)).toBe(!failing);
 	});
 });

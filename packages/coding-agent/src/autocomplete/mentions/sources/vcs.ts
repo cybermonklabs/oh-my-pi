@@ -42,15 +42,17 @@ const GIT_UNTRUSTED_ARGS = ["-c", "core.fsmonitor=", "-c", "log.showSignature=fa
 const GIT_UNTRUSTED_ENV = { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" } as const;
 const SNAPSHOT_TTL_MS = 15_000;
 const HEX_PREFIX_RE = /^[0-9a-f]{5,40}$/i;
+/** A whole SHA-1 or SHA-256 commit id: HEAD of a repository nobody trusted yet goes into argv only in this form. */
+const FULL_HASH_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const TAG_HINT_RE = /^v\d/i;
 
 /**
- * The `git log --oneline` lines of the newest `count` commits of the repository at `cwd`; none when git is missing,
- * fails or runs past {@link COMMIT_LOG_TIMEOUT_MS}. The process runs beside the program and holds no exit (an unref'd
- * `Bun.spawn`: `ptree`'s wrapper keeps the event loop alive while it reads); a cleanup pass (the session's end, the
- * process's exit) ends it.
+ * The `git log --oneline` lines of `commit` and its `count - 1` newest ancestors in the repository at `cwd`; none when
+ * git is missing, fails or runs past {@link COMMIT_LOG_TIMEOUT_MS}. The process runs beside the program and holds no
+ * exit (an unref'd `Bun.spawn`: `ptree`'s wrapper keeps the event loop alive while it reads); `signal` or a cleanup pass
+ * (the session's end, the process's exit) ends it.
  */
-async function gitLogOnelines(cwd: string, count: number): Promise<string[]> {
+async function gitLogOnelines(cwd: string, commit: string, count: number, signal: AbortSignal): Promise<string[]> {
 	const env: Record<string, string | undefined> = {
 		...Bun.env,
 		...GIT_UNTRUSTED_ENV,
@@ -61,6 +63,7 @@ async function gitLogOnelines(cwd: string, count: number): Promise<string[]> {
 	let child: Bun.Subprocess<"ignore", "pipe", "ignore"> | undefined;
 	const stop = () => child?.kill();
 	const unregister = postmortem.register("mention-git-log", stop);
+	signal.addEventListener("abort", stop, { once: true });
 	const timer = setTimeout(stop, COMMIT_LOG_TIMEOUT_MS);
 	timer.unref();
 	try {
@@ -76,6 +79,9 @@ async function gitLogOnelines(cwd: string, count: number): Promise<string[]> {
 				"--oneline",
 				"--no-decorate",
 				"--no-color",
+				"--encoding=UTF-8",
+				commit,
+				"--",
 			],
 			{
 				env,
@@ -93,6 +99,7 @@ async function gitLogOnelines(cwd: string, count: number): Promise<string[]> {
 		logger.debug("git log for the Git mentions did not run", { cwd, error: String(error) });
 	} finally {
 		clearTimeout(timer);
+		signal.removeEventListener("abort", stop);
 		unregister();
 	}
 	return [];
@@ -213,15 +220,24 @@ function parsePorcelainDirtyPaths(porcelain: string): Set<string> {
 	return dirty;
 }
 
-function headCacheKey(repo: VcsGitRepo): { key: string; branch: string | undefined } {
+/** HEAD as a snapshot keys it: `key` names the kind, branch and commit. */
+interface HeadKey {
+	readonly key: string;
+	readonly branch: string | undefined;
+	/** HEAD's full commit hash, the one form that goes into `git log`'s arguments; undefined for any other value. */
+	readonly commit: string | undefined;
+}
+
+function headCacheKey(repo: VcsGitRepo): HeadKey {
 	try {
 		const head = repo.headSync();
 		return {
 			key: `${head.kind}:${head.branch ?? ""}:${head.commit ?? ""}`,
 			branch: head.branch ?? undefined,
+			commit: head.commit && FULL_HASH_RE.test(head.commit) ? head.commit : undefined,
 		};
 	} catch {
-		return { key: "", branch: undefined };
+		return { key: "", branch: undefined, commit: undefined };
 	}
 }
 
@@ -313,11 +329,21 @@ function wantsRefs(subKind: MentionSubKind | undefined): boolean {
 	);
 }
 
+/** The one `git log` a {@link GitRefsMentionPart} runs, by directory and HEAD. */
+interface CommitLog {
+	readonly key: string;
+	readonly lines: Promise<string[]>;
+	readonly stop: AbortController;
+	/** The published snapshot its lines are still to join; `joined` settles once they joined it or were dropped. */
+	late?: { readonly snapshot: VcsSnapshot; readonly joined: Promise<void> };
+}
+
 /** The refs half of Git: branches, recent commits, tags, and diffs with warm SWR caching. */
 export class GitRefsMentionPart implements MentionPart {
 	readonly #getCwd: () => string;
 	#snapshot: VcsSnapshot | undefined;
-	#inflight: { cwd: string; promise: Promise<VcsSnapshot | undefined> } | undefined;
+	#inflight: { key: string; promise: Promise<VcsSnapshot | undefined> } | undefined;
+	#log: CommitLog | undefined;
 
 	constructor(getCwd: () => string) {
 		this.#getCwd = getCwd;
@@ -335,9 +361,9 @@ export class GitRefsMentionPart implements MentionPart {
 		const cwd = this.#getCwd();
 		const repo = vcs.git(cwd);
 		if (!repo) return;
-		const { key } = headCacheKey(repo);
-		if (this.#isFresh(cwd, key)) return;
-		void this.#refresh(cwd, repo, key);
+		const head = headCacheKey(repo);
+		if (this.#isFresh(cwd, head.key)) return;
+		void this.#refresh(cwd, repo, head);
 	}
 
 	#isFresh(cwd: string, headKey: string): boolean {
@@ -347,13 +373,31 @@ export class GitRefsMentionPart implements MentionPart {
 		return Date.now() - snap.loadedAt < SNAPSHOT_TTL_MS;
 	}
 
-	#refresh(cwd: string, repo: VcsGitRepo, headKey: string): Promise<VcsSnapshot | undefined> {
-		if (this.#inflight?.cwd === cwd) return this.#inflight.promise;
+	#refresh(cwd: string, repo: VcsGitRepo, head: HeadKey): Promise<VcsSnapshot | undefined> {
+		const key = `${cwd}\0${head.key}`;
+		if (this.#inflight?.key === key) return this.#inflight.promise;
 		const { promise, resolve } = Promise.withResolvers<VcsSnapshot | undefined>();
-		this.#inflight = { cwd, promise };
+		this.#inflight = { key, promise };
+		// One log per provider: a refresh for another directory or HEAD ends the running one first.
+		if (this.#log?.key !== key) {
+			this.#log?.stop.abort();
+			const stop = new AbortController();
+			const started = head.commit
+				? { key, stop, lines: gitLogOnelines(cwd, head.commit, COMMIT_LOG_COUNT, stop.signal) }
+				: undefined;
+			this.#log = started;
+			// A log with lines stays for its HEAD; one that gave none (it failed or met its limit) goes, so the next
+			// refresh reads again.
+			void started?.lines.then(lines => {
+				if (lines.length === 0 && this.#log === started) this.#log = undefined;
+			});
+		}
+		const log = this.#log;
+		const commitLines = log?.lines ?? Promise.resolve([]);
+		// Neither phase is published once the directory or HEAD has changed: the next query reads again.
+		const current = () => this.#getCwd() === cwd && headCacheKey(repo).key === head.key;
 		void (async () => {
 			try {
-				const commitLines = gitLogOnelines(cwd, COMMIT_LOG_COUNT);
 				const [branches, tags, porcelain, defaultBranch] = await Promise.all([
 					repo.listBranches(false).catch(() => [] as string[]),
 					listGitTags(repo).catch(() => [] as string[]),
@@ -362,11 +406,15 @@ export class GitRefsMentionPart implements MentionPart {
 				]);
 				// A slow log does not hold back the rest: past a short wait, the commits join the snapshot when they come.
 				const early = await Promise.race([commitLines, Bun.sleep(COMMIT_LOG_WAIT_MS).then(() => undefined)]);
-				const latest = headCacheKey(repo);
+				// A refresh that a newer one replaced publishes nothing either: its snapshot would hide the newer one.
+				if (!current() || this.#inflight?.promise !== promise) {
+					resolve(undefined);
+					return;
+				}
 				const snapshot: VcsSnapshot = {
 					cwd,
-					headKey: latest.key || headKey,
-					currentBranch: latest.branch,
+					headKey: head.key,
+					currentBranch: head.branch,
 					branches,
 					commits: parseOnelines(early ?? []),
 					tags,
@@ -376,12 +424,14 @@ export class GitRefsMentionPart implements MentionPart {
 					loadedAt: Date.now(),
 				};
 				this.#snapshot = snapshot;
-				resolve(snapshot);
-				if (!early) {
-					void commitLines.then(lines => {
-						if (this.#snapshot === snapshot) this.#snapshot = { ...snapshot, commits: parseOnelines(lines) };
+				if (log && !early) {
+					const joined = commitLines.then(lines => {
+						if (this.#snapshot === snapshot && current())
+							this.#snapshot = { ...snapshot, commits: parseOnelines(lines) };
 					});
+					log.late = { snapshot, joined };
 				}
+				resolve(snapshot);
 			} catch {
 				resolve(this.#snapshot);
 			} finally {
@@ -558,7 +608,8 @@ export class GitRefsMentionPart implements MentionPart {
 		const { key, branch } = headCacheKey(repo);
 		const fresh = this.#isFresh(cwd, key);
 		if (this.#snapshot?.cwd === cwd) {
-			return this.#querySnapshot(q, this.#snapshot, !fresh);
+			// An early snapshot counts as loading until its own late log has settled, so the picker waits for the commits.
+			return this.#querySnapshot(q, this.#snapshot, !fresh || this.#log?.late?.snapshot === this.#snapshot);
 		}
 		// Cold snapshot: still emit HEAD branch synchronously on frame 0 while full refresh runs.
 		const cold: VcsSnapshot = {
@@ -580,18 +631,28 @@ export class GitRefsMentionPart implements MentionPart {
 	async queryAsync(
 		q: MentionQuery,
 		signal: AbortSignal,
-		_onPartial: (result: MentionSourceResult) => void,
+		onPartial: (result: MentionSourceResult) => void,
 	): Promise<MentionSourceResult | null> {
 		const cwd = this.#getCwd();
 		const repo = vcs.git(cwd);
 		if (!repo || signal.aborted || !wantsRefs(q.subKind)) return null;
-		const { key } = headCacheKey(repo);
+		const head = headCacheKey(repo);
 		let snap = this.#snapshot?.cwd === cwd ? this.#snapshot : undefined;
-		if (!this.#isFresh(cwd, key)) {
-			snap = await this.#refresh(cwd, repo, key);
+		if (!this.#isFresh(cwd, head.key)) {
+			snap = await this.#refresh(cwd, repo, head);
 			if (signal.aborted || !snap) return null;
 		}
 		if (!snap) return null;
+		const late = this.#log?.late;
+		if (late?.snapshot === snap) {
+			// An open list shows what there is and gets the commits once the log has ended (or met its limit).
+			onPartial(this.#querySnapshot(q, snap, true));
+			const aborted = Promise.withResolvers<void>();
+			signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+			await Promise.race([late.joined, aborted.promise]);
+			if (signal.aborted || this.#snapshot?.cwd !== cwd) return null;
+			snap = this.#snapshot;
+		}
 
 		const base = this.#querySnapshot(q, snap, false);
 
