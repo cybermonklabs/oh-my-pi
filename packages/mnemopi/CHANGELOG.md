@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- When `OMP_CONFIG_ROOT` is set, mnemopi keeps its data under `<OMP_CONFIG_ROOT>/mnemopi/data` and never copies in the legacy `~/.hermes` triples database; `MNEMOPI_DATA_DIR` still wins
+
 ## [19.8.12] - 2026-12-23
 
 ### Fixed

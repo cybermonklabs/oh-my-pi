@@ -1724,6 +1724,8 @@ export class CommandController {
 				...forkScopeEnvCommand({
 					PI_CODING_AGENT_DIR: this.ctx.settings.getAgentDir(),
 					PI_CONFIG_DIR: getConfigDirName(),
+					OMP_CONFIG_ROOT: environment.OMP_CONFIG_ROOT,
+					OMP_DOWNLOAD_ROOT: environment.OMP_DOWNLOAD_ROOT,
 					OMP_PROFILE: activeProfile,
 					PI_PROFILE: activeProfile,
 					PI_CONFIG_FILES: this.ctx.settings.getConfigFiles().join(path.delimiter),
