@@ -61,24 +61,46 @@ impl Pathext {
 			.is_some_and(|ext| self.exts.iter().any(|e| ext.eq_ignore_ascii_case(&e[1..])))
 	}
 
-	/// Whether `path` is an existing file with an executable extension.
-	pub fn is_executable(&self, path: &Path) -> bool {
-		self.has_executable_extension(path) && path.is_file()
+	/// The file the shell's own search finds for `path` on Windows, in its
+	/// order: `path`, then, unless its name already ends in one of these
+	/// extensions, `path` with each of them in turn
+	/// ([`candidates`](crate::bash::vm::probe::candidates)), each looked up
+	/// as the shell's `stat` does, a missing name as `name.exe`
+	/// ([`omp_vfs::msys::with_exe`]). The first that is a regular file and
+	/// that `accept`s wins; one that exists as anything else (a directory)
+	/// is passed over, not tried as `name.exe`.
+	pub fn search(&self, path: &Path, accept: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+		search(path, &self.exts, accept)
 	}
+}
 
-	/// `path` itself when it is executable, else the first `path` + extension
-	/// that exists as a file.
-	pub fn resolve(&self, path: PathBuf) -> Option<PathBuf> {
-		if self.is_executable(&path) {
-			return Some(path);
-		}
-		self.exts.iter().find_map(|ext| {
+/// [`Pathext::search`] with `extensions` (lowercased, each with its leading
+/// dot); with none, the lookup of a path the shell runs as written: the path
+/// itself, or, missing, `path.exe`.
+pub fn search(
+	path: &Path,
+	extensions: &[String],
+	accept: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+	let name = path
+		.file_name()
+		.map(|name| name.to_string_lossy().to_ascii_lowercase());
+	let spelled = name.is_some_and(|name| extensions.iter().any(|ext| name.ends_with(ext.as_str())));
+	let suffixes = if spelled { &[][..] } else { extensions };
+	std::iter::once(path.to_path_buf())
+		.chain(suffixes.iter().map(|ext| {
 			let mut name = path.as_os_str().to_owned();
 			name.push(ext);
-			let candidate = PathBuf::from(name);
-			candidate.is_file().then_some(candidate)
+			PathBuf::from(name)
+		}))
+		.find_map(|candidate| {
+			omp_vfs::msys::with_exe(&candidate, |file| {
+				std::fs::metadata(file)
+					.map(|meta| (meta.is_file() && accept(file)).then(|| file.to_path_buf()))
+			})
+			.ok()
+			.flatten()
 		})
-	}
 }
 
 #[cfg(test)]
@@ -101,19 +123,62 @@ mod tests {
 		assert!(!p.has_executable_extension(Path::new("tool")));
 	}
 
+	/// The search tries the name, then its spellings in order; a name that
+	/// already ends in one is not spelled again; a directory is passed over;
+	/// `accept` can turn a file down. On Windows a missing candidate is
+	/// tried as `name.exe` before the next one, as the shell's lookups do.
 	#[test]
-	fn resolve_appends_extensions_in_order() {
-		let dir = std::env::temp_dir().join(format!("obash-pathext-{}", std::process::id()));
-		std::fs::create_dir_all(&dir).unwrap();
-		std::fs::write(dir.join("t.cmd"), b"").unwrap();
-		std::fs::write(dir.join("t.bat"), b"").unwrap();
+	fn search_tries_the_name_then_its_spellings_as_the_shell_does() {
+		let dir = tempfile::tempdir().unwrap();
+		let at = |name: &str| dir.path().join(name);
+		for file in ["t.cmd", "t.bat", "u.bat.bat", "v", "v.bat", "w.bat"] {
+			std::fs::write(at(file), b"").unwrap();
+		}
+		std::fs::create_dir(at("w")).unwrap();
 		let p = Pathext::parse(None);
 		assert_eq!(
-			p.resolve(dir.join("t")),
-			Some(dir.join("t.bat")),
+			p.search(&at("t"), |_| true),
+			Some(at("t.bat")),
 			".bat precedes .cmd in the fallback list"
 		);
-		assert_eq!(p.resolve(dir.join("missing")), None);
-		std::fs::remove_dir_all(&dir).unwrap();
+		assert_eq!(
+			p.search(&at("u.bat"), |_| true),
+			None,
+			"a name that ends in an extension is not spelled again"
+		);
+		assert_eq!(p.search(&at("v"), |_| true), Some(at("v")), "the name itself first");
+		assert_eq!(
+			p.search(&at("v"), |file| file != at("v").as_path()),
+			Some(at("v.bat")),
+			"a file turned down"
+		);
+		assert_eq!(p.search(&at("w"), |_| true), Some(at("w.bat")), "a directory is passed over");
+		assert_eq!(p.search(&at("missing"), |_| true), None);
+		assert_eq!(search(&at("t"), &[], |_| true), None, "no spellings for a path run as written");
+		// With `.BAT` alone, a `.exe` found is the `name.exe` lookup, not a
+		// spelling.
+		#[cfg(windows)]
+		{
+			for file in ["x.exe", "x.bat", "w.exe", "y.bat.exe"] {
+				std::fs::write(at(file), b"").unwrap();
+			}
+			let bat = Pathext::parse(Some(OsStr::new(".BAT")));
+			assert_eq!(
+				bat.search(&at("x"), |_| true),
+				Some(at("x.exe")),
+				"a missing name is `name.exe` first"
+			);
+			assert_eq!(
+				bat.search(&at("w"), |_| true),
+				Some(at("w.bat")),
+				"a directory is not tried as `name.exe`"
+			);
+			assert_eq!(
+				bat.search(&at("y"), |_| true),
+				Some(at("y.bat.exe")),
+				"each spelling is tried as `.exe` too"
+			);
+			assert_eq!(search(&at("x"), &[], |_| true), Some(at("x.exe")), "a path run as written");
+		}
 	}
 }
