@@ -3511,26 +3511,34 @@ impl ChildEnv {
 /// cancellation flag.
 ///
 /// When fd 0 is a descriptor whose reads can block (on unix, a pipe, FIFO,
-/// terminal, socket or device; on Windows, a pipe), reads wait for readiness
-/// in short slices so an abort or `timeout` is observed even when input never
-/// arrives. A cancelled read fails with [`omp_vfs::cancelled`], not EOF,
-/// so a utility never reports a result for input it did not finish reading
+/// terminal, socket or device; on Windows, a pipe or a console), reads wait
+/// for readiness in short slices so an abort or `timeout` is observed even
+/// when input never arrives. A cancelled read fails with
+/// [`omp_vfs::cancelled`], not EOF, so a utility never reports a result for
+/// input it did not finish reading
 /// (`timeout 1 md5sum - < big` printed a checksum of a prefix); it unwinds
 /// rather than leaving a detached thread writing to descriptors the host has
 /// moved on from, and what it says about the error is dropped.
 pub(crate) struct Stdin {
-	file:   OpenFile,
+	file:    OpenFile,
 	#[cfg_attr(not(unix), allow(dead_code, reason = "readiness polling is unix-only"))]
-	fd:     Option<i32>,
+	fd:      Option<i32>,
 	/// Whether fd 0 is a Windows pipe, decided once here rather than by a
 	/// `GetFileType` before every read.
 	#[cfg_attr(not(windows), allow(dead_code, reason = "Windows pipes have no pollable descriptor"))]
-	pipe:   bool,
+	pipe:    bool,
+	/// Whether fd 0 is a Windows console's input, whose reads start only once
+	/// a key is down ([`omp_vfs::wait_console_input`]).
+	#[cfg_attr(not(windows), allow(dead_code, reason = "only a Windows console read waits for a key"))]
+	console: bool,
+	/// What the last read of that console left ([`omp_vfs::ConsoleReads`]).
+	#[cfg(windows)]
+	console_reads: omp_vfs::ConsoleReads,
 	/// The command's cancellation. A provider-backed fd 0 (`< virtual://f`) has
 	/// no descriptor to poll, and the facade that opened it is usually the
 	/// outer command's, not this command's (a `timeout` operand), so its reads
 	/// are raced against this command's token directly.
-	cancel: CommandCancel,
+	cancel:  CommandCancel,
 }
 
 /// Whether fd 0 needs the Windows pipe readiness probe; `false` off Windows
@@ -3542,6 +3550,18 @@ fn is_pipe_file(file: &OpenFile) -> bool {
 
 #[cfg(not(windows))]
 const fn is_pipe_file(_file: &OpenFile) -> bool {
+	false
+}
+
+/// Whether fd 0 is a Windows console's input buffer; `false` off Windows.
+#[cfg(windows)]
+pub(crate) fn is_console_file(file: &OpenFile) -> bool {
+	matches!(file, OpenFile::File(file)
+		if !crate::openfile::is_pipe(file) && std::io::IsTerminal::is_terminal(&**file))
+}
+
+#[cfg(not(windows))]
+const fn is_console_file(_file: &OpenFile) -> bool {
 	false
 }
 
@@ -3564,7 +3584,17 @@ impl Stdin {
 		let file = self.file.try_clone()?;
 		let fd = pollable_fd(&file);
 		let pipe = is_pipe_file(&file);
-		Ok(Self { file, fd, pipe, cancel: self.cancel.clone() })
+		let console = is_console_file(&file);
+		Ok(Self {
+			file,
+			fd,
+			pipe,
+			console,
+			// The rest of a line belongs to the console, which both read.
+			#[cfg(windows)]
+			console_reads: self.console_reads.clone(),
+			cancel: self.cancel.clone(),
+		})
 	}
 
 	/// Whether the command was cancelled, for utilities that read fd 0's
@@ -3599,6 +3629,13 @@ impl Read for Stdin {
 		if self.cancel.fired() {
 			return Err(omp_vfs::cancelled());
 		}
+		// A zero-byte read returns 0 at once, as read(2) does on a pipe,
+		// terminal or file: no readiness wait (one lasts until input comes),
+		// and no zero-byte `ReadFile`, which on an empty Windows pipe waits
+		// for data too.
+		if buf.is_empty() {
+			return Ok(0);
+		}
 		#[cfg(unix)]
 		if let Some(fd) = self.fd {
 			// SAFETY: `fd` is owned by the live `OpenFile` held in this struct.
@@ -3607,10 +3644,16 @@ impl Read for Stdin {
 		}
 		#[cfg(windows)]
 		if self.pipe
-			&& !buf.is_empty()
 			&& let OpenFile::File(file) = &self.file
 		{
 			omp_vfs::wait_pipe_readable(file, || self.cancel.fired())?;
+		}
+		#[cfg(windows)]
+		if self.console
+			&& let OpenFile::File(file) = &self.file
+		{
+			let cancel = &self.cancel;
+			return self.console_reads.read(file, buf, || cancel.fired());
 		}
 		match (&self.file, &self.cancel.token) {
 			(OpenFile::Vfs(file), Some(token)) => file.read_until_cancelled(buf, token),
@@ -4400,10 +4443,13 @@ fn build_host(invocation: Opened, spec: Spec) -> Result<Host, Early> {
 
 	Ok(Host {
 		stdin: Stdin {
-			pipe:   is_pipe_file(&stdin),
-			file:   stdin,
-			fd:     stdin_fd,
-			cancel: command_cancel,
+			pipe:    is_pipe_file(&stdin),
+			console: is_console_file(&stdin),
+			#[cfg(windows)]
+			console_reads: omp_vfs::ConsoleReads::default(),
+			file:    stdin,
+			fd:      stdin_fd,
+			cancel:  command_cancel,
 		},
 		stdout,
 		stderr,
@@ -5598,10 +5644,13 @@ mod testing {
 			};
 			let host = Self {
 				stdin:                 Stdin {
-					pipe:   false,
-					file:   OpenFile::stream(stdin),
-					fd:     None,
-					cancel: command_cancel.clone(),
+					pipe:    false,
+					console: false,
+					#[cfg(windows)]
+					console_reads: omp_vfs::ConsoleReads::default(),
+					file:    OpenFile::stream(stdin),
+					fd:      None,
+					cancel:  command_cancel.clone(),
 				},
 				stdout:                SigpipeGuard::wrap(
 					stdout,
@@ -6941,6 +6990,68 @@ mod testing {
 			.map(|dir| runner.cwd.join(dir).join(name))
 			.find(|candidate| candidate.is_file())
 			.ok_or_else(not_found)
+	}
+
+	/// The read end of `pipe` as a file.
+	#[cfg(any(unix, windows))]
+	fn pipe_file(pipe: std::io::PipeReader) -> std::fs::File {
+		#[cfg(unix)]
+		return std::os::fd::OwnedFd::from(pipe).into();
+		#[cfg(windows)]
+		return std::os::windows::io::OwnedHandle::from(pipe).into();
+	}
+
+	/// A zero-byte read of fd 0 returns 0 at once, as read(2) does: on a pipe
+	/// with no data whose writer is open, a closed pipe, a file and the
+	/// terminal (the console on Windows). Each read runs on a thread of its
+	/// own, so one that waits fails the row instead of hanging it. (The join
+	/// check builds fd 0 as the join's own `Stdin` construction does.)
+	#[cfg(any(unix, windows))]
+	#[test]
+	fn a_zero_byte_read_of_stdin_returns_at_once() {
+		fn zero_read(what: &str, file: std::fs::File) {
+			let cancel = CommandCancel {
+				flag:     Arc::new(AtomicBool::new(false)),
+				token:    None,
+				silences: true,
+			};
+			let file = OpenFile::from(file);
+			let mut stdin = Stdin {
+				fd: super::pollable_fd(&file),
+				pipe: super::is_pipe_file(&file),
+				console: super::is_console_file(&file),
+				#[cfg(windows)]
+				console_reads: omp_vfs::ConsoleReads::default(),
+				file,
+				cancel,
+			};
+			let (done, result) = std::sync::mpsc::sync_channel(1);
+			std::thread::spawn(move || {
+				let _ = done.send(stdin.read(&mut []).map_err(|error| error.to_string()));
+			});
+			let read = result.recv_timeout(std::time::Duration::from_secs(3));
+			assert_eq!(read, Ok(Ok(0)), "a zero-byte read of {what}");
+		}
+		let (open, _writer) = std::io::pipe().expect("open pipe");
+		zero_read("a pipe with no data whose writer is open", pipe_file(open));
+		let (closed, writer) = std::io::pipe().expect("closed pipe");
+		drop(writer);
+		zero_read("a closed pipe", pipe_file(closed));
+		let dir = tempfile::tempdir().expect("file fixture");
+		std::fs::write(dir.path().join("input"), b"xyz").expect("write the file");
+		zero_read("a file", std::fs::File::open(dir.path().join("input")).expect("open the file"));
+		#[cfg(unix)]
+		let (terminal, _master) = {
+			let pty = nix::pty::openpty(None, None).expect("a terminal");
+			(std::fs::File::from(pty.slave), pty.master)
+		};
+		#[cfg(windows)]
+		let terminal = std::fs::OpenOptions::new()
+			.read(true)
+			.write(true)
+			.open("CONIN$")
+			.expect("UNKNOWN: no console input to read on this runner");
+		zero_read("the terminal", terminal);
 	}
 
 	/// An in-memory [`openfile::Stream`]: a cursor over fixed input, or an
