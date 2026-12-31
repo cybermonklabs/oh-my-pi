@@ -88,6 +88,7 @@ function makeFakeSession(deps: FakeSessionDeps) {
 			getCwd: () => deps.cwd ?? "/tmp",
 			getSessionFile: () => null,
 			getSessionId: () => deps.sessionId,
+			storeMask: () => null,
 		},
 		subscribe(listener: AgentSessionEventListener) {
 			listeners.add(listener);

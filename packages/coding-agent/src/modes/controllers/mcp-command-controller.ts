@@ -71,6 +71,8 @@ import { cfgMcpAllowedServers, cfgMcpEnableProjectConfig } from "../../mcp/setti
 
 const MCP_MANUAL_INPUT_PROVIDER_ID = "mcp";
 const MCP_TEST_ESCAPE_GRACE_MS = 5_000;
+/** How long `/mcp test` lets its own connection close before the session connects the server. */
+const MCP_TEST_CLOSE_BEFORE_SYNC_MS = 2_000;
 /** Reason recorded on the OAuth flow's AbortController when the user hits Esc. */
 const MCP_OAUTH_USER_CANCEL_REASON = "MCP OAuth flow cancelled by user";
 
@@ -582,6 +584,8 @@ export class MCPCommandController {
 				}
 			} else if (state === "connecting") {
 				status.set(fg("muted", `◌ "${safeName}" is still connecting...`));
+			} else if (manager.describeServer(name)?.dormant) {
+				status.set(fg("muted", `○ "${safeName}" starts on first use`));
 			} else if (suppressDisconnectedWarning) {
 				status.set(fg("muted", `◌ Connection check complete for "${safeName}"`));
 			} else {
@@ -599,13 +603,29 @@ export class MCPCommandController {
 		}
 	}
 
-	async #syncManagerConnection(name: string, config: MCPServerConfig): Promise<void> {
+	/**
+	 * Hand a just-tested server to the manager. The user asked for a lazy one by name, so it is connected too, which
+	 * loads its current tools now and for later sessions. False when that left the session without a connection.
+	 */
+	async #syncManagerConnection(name: string, config: MCPServerConfig): Promise<boolean> {
 		const manager = this.#ctx.mcpManager;
-		if (!manager || manager.getConnectionStatus(name) !== "disconnected") return;
-		await manager.connectServers({ [name]: config }, {});
-		if (manager.getConnectionStatus(name) === "connected") {
-			await this.#ctx.session.refreshMCPTools(manager.getTools());
+		if (!manager || manager.getConnectionStatus(name) === "connected") return true;
+		if (!config.lazy) {
+			if (manager.getConnectionStatus(name) !== "disconnected") return true;
+			await manager.connectServers({ [name]: config }, {});
+			if (manager.getConnectionStatus(name) === "connected") {
+				await this.#ctx.session.refreshMCPTools(manager.getTools());
+			}
+			return true;
 		}
+		// The next startup looks its tools up by the config discovery yields, not by the file's entry.
+		if (manager.getConnectionStatus(name) === "disconnected") await this.#connectEnabledMCPServer(name);
+		// A start another call began can fail for its own reasons; only this command's attempt answers for it.
+		const joined = manager.getConnectionStatus(name) === "connecting";
+		let connection = await manager.reconnectServer(name, { manual: true });
+		if (!connection && joined) connection = await manager.reconnectServer(name, { manual: true });
+		await this.#ctx.session.refreshMCPTools(manager.getTools());
+		return connection !== null;
 	}
 
 	async #handleWizardComplete(name: string, config: MCPServerConfig, scope: ScopeValue): Promise<void> {
@@ -737,8 +757,20 @@ export class MCPCommandController {
 			const text = describeServerRuntime(manager?.getServerRuntime(name));
 			return text ? fg("dim", ` (${text})`) : "";
 		};
-		const statusOf = (name: string): string =>
-			stateLabel(manager?.getConnectionStatus(name) ?? "disconnected", LIST_STATUS, "muted") + runtimeOf(name);
+		const statusOf = (name: string): string => {
+			const server = manager?.describeServer(name);
+			if (server?.dormant) {
+				const count = server.tools.length;
+				const hint =
+					count > 0
+						? `${count} tool${count === 1 ? "" : "s"}, starts on first use`
+						: `no tools yet, /mcp reconnect ${name} loads them`;
+				return fg("muted", ` ○ not started · ${hint}`);
+			}
+			return (
+				stateLabel(manager?.getConnectionStatus(name) ?? "disconnected", LIST_STATUS, "muted") + runtimeOf(name)
+			);
+		};
 
 		for (const { label, path, servers } of configured) {
 			const rows = Object.entries(servers).map(([name, config]) => {
@@ -880,7 +912,21 @@ export class MCPCommandController {
 				lines.push("", "  Available tools:", ...tools.map(tool => `    • ${tool.name}`));
 			}
 			lines.push("");
-			await this.#syncManagerConnection(name, config);
+			const closed = disconnectServer(connection).catch(() => {});
+			connection = undefined;
+			// A server that admits one client must not still hold this one when the session connects.
+			if (this.#ctx.mcpManager && this.#ctx.mcpManager.getConnectionStatus(name) !== "connected") {
+				await withTimeout(closed, MCP_TEST_CLOSE_BEFORE_SYNC_MS, "MCP test connection close timed out").catch(
+					() => {},
+				);
+			}
+			if (!(await this.#syncManagerConnection(name, config))) {
+				lines.push(
+					fg("warning", `  This session could not connect "${name}" to load its current tools.`),
+					`  Run ${fg("accent", `/mcp reconnect ${name}`)} to try again.`,
+					"",
+				);
+			}
 			this.#showLines(lines);
 		} catch (error) {
 			if (abortController.signal.aborted || (error instanceof Error && error.name === "AbortError")) {
@@ -943,7 +989,9 @@ export class MCPCommandController {
 			const status = stateLabel(state, {
 				connected: "Connected",
 				connecting: "Connecting",
-				disconnected: "Not connected yet",
+				disconnected: this.#ctx.mcpManager?.describeServer(name)?.dormant
+					? "Starts on first use"
+					: "Not connected yet",
 			});
 			this.#showLines([
 				"",

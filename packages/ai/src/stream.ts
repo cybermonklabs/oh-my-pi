@@ -1779,6 +1779,7 @@ function mapOptionsForApi<TApi extends Api>(
 		routeChosen: options?.routeChosen,
 		onPayload: options?.onPayload,
 		onSend: options?.onSend,
+		onWireRequest: options?.onWireRequest,
 		onResponse: options?.onResponse,
 		onSseEvent: options?.onSseEvent,
 		onProviderRetry: options?.onProviderRetry,
@@ -1800,6 +1801,7 @@ function mapOptionsForApi<TApi extends Api>(
 		streamFunctionCallArguments: options?.streamFunctionCallArguments,
 		userProfileId: options?.userProfileId,
 		prewarm: options?.prewarm,
+		toolFreeTurn: options?.toolFreeTurn,
 		...simpleProviderOptions,
 	};
 

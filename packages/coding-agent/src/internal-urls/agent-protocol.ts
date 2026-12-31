@@ -26,6 +26,7 @@ import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/mode
 import { fuzzyFilter } from "../utils/fuzzy";
 import { formatDuration, isEnoent, prompt } from "@oh-my-pi/pi-utils";
 import {
+	type AgentRef,
 	AgentRegistry,
 	type AgentRegistryApi,
 	agentTranscriptStorage,
@@ -48,6 +49,7 @@ import { spawnDenial } from "../task/spawn-policy";
 import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { parseCliThinkingLevel } from "../thinking/levels";
 import type { ToolSession } from "../tools";
+import { ToolAbortError } from "../tools/tool-errors";
 import agentPromptDoc from "../prompts/internal-urls/agent.md" with { type: "text" };
 import agentProgressTemplate from "../prompts/tools/agent-url-progress.md" with { type: "text" };
 import agentSupersededTemplate from "../prompts/tools/agent-url-superseded.md" with { type: "text" };
@@ -391,6 +393,83 @@ function isSuperseded(registry: AgentRegistryApi, outputId: string): boolean {
 }
 
 /**
+ * Longest an `agent://<id>` locate or resolve waits before it reports that it did not resolve;
+ * `read` runs one of each. A lookup waits on the session store for the climb to the caller's root
+ * transcript (one look per level) and for the roster scan of that root, which a first lookup of a
+ * tree starts and later ones join. A store that answers does both in far less. A lookup past it
+ * waits on a store that does not answer, or on a cold roster scan of a large tree.
+ */
+const AGENT_READ_DEADLINE_MS = 60_000;
+
+/**
+ * Runs one `agent://<id>` lookup, `work`, until it settles, the caller's `signal` aborts, or
+ * {@link AGENT_READ_DEADLINE_MS} passes. `work` gets a signal that aborts once the read stops
+ * waiting, so a lookup the store releases later stops at its next step instead of listing
+ * directories and asking the store again for a read nobody waits for.
+ */
+async function boundedAgentRead<T>(
+	id: string,
+	signal: AbortSignal | undefined,
+	work: (stop: AbortSignal) => Promise<T>,
+): Promise<T> {
+	const aborted = () =>
+		new ToolAbortError(`Read of agent://${id} aborted before it resolved.`, { cause: signal?.reason });
+	if (signal?.aborted) throw aborted();
+	const { promise: stopped, reject } = Promise.withResolvers<never>();
+	const onAbort = () => reject(aborted());
+	signal?.addEventListener("abort", onAbort, { once: true });
+	const timer = setTimeout(
+		() =>
+			reject(
+				new Error(
+					`agent://${id} did not resolve within ${formatDuration(AGENT_READ_DEADLINE_MS)}: the session store or the agent roster did not answer in time. Read it again later.`,
+				),
+			),
+		AGENT_READ_DEADLINE_MS,
+	);
+	const stop = new AbortController();
+	try {
+		return await Promise.race([work(stop.signal), stopped]);
+	} finally {
+		clearTimeout(timer);
+		signal?.removeEventListener("abort", onAbort);
+		stop.abort();
+	}
+}
+
+/**
+ * Where to look for `ref`'s output when it is a subagent in the caller's own session tree: the
+ * dir of its transcript, where its `<id>.md` is written beside `<id>.jsonl`, and the transcript
+ * of the tree it was judged in. The tree is judged from session files this process holds, never
+ * from the store: the ref's lies below the caller's, or both lie in the main agent's tree. The ref,
+ * and the main agent where the second test asks it, keep their transcripts in the caller's backend
+ * `storage`. Such a ref is the agent the caller names, so this dir alone says whether it published.
+ * Undefined for any other ref: an advisor or main ref, one without a transcript, one in another
+ * backend, or one of another tree, which the roster lookup resolves.
+ */
+function callerTreeScope(
+	registry: AgentRegistryApi,
+	ref: AgentRef | undefined,
+	callerSessionFile: string | undefined,
+	storage: SessionStorage | undefined,
+): { dir: string; tree: string } | undefined {
+	if (ref?.kind !== "sub" || !ref.sessionFile || !callerSessionFile?.endsWith(".jsonl")) return undefined;
+	if (agentTranscriptStorage(ref) !== storage) return undefined;
+	const refFile = ref.sessionFile;
+	// A store that keeps keys as given can spell a transcript's key with `./` or `..`; `<id>.md` is
+	// written at the normalized path.
+	const dir = path.dirname(path.resolve(refFile));
+	if (sessionFileBelongsToRoot(refFile, callerSessionFile)) return { dir, tree: callerSessionFile };
+	// Asked only now: on a worker thread, a registry lookup blocks until the main thread answers.
+	const main = registry.get(MAIN_AGENT_ID);
+	const mainFile = main && agentTranscriptStorage(main) === storage ? main.sessionFile : undefined;
+	if (!mainFile?.endsWith(".jsonl")) return undefined;
+	const inMainTree =
+		sessionFileBelongsToRoot(callerSessionFile, mainFile) && sessionFileBelongsToRoot(refFile, mainFile);
+	return inMainTree ? { dir, tree: mainFile } : undefined;
+}
+
+/**
  * Handler for agent:// URLs.
  *
  * Resolves output IDs like "reviewer_0" to their artifact files,
@@ -428,13 +507,15 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (!outputId) throw new Error("agent:// URL requires an output ID: agent://<id>");
 		if (outputId === "all" || hasPathExtraction(url)) return null;
 		if (crossInstanceEnabled(context) && (outputId === "peers" || /^\d+$/.test(outputId))) return null;
-		const { dirs, root, storage } = await this.#outputScope(context);
-		const registry = context?.agentRegistry ?? AgentRegistry.global();
-		const ref = registry.get(outputId);
-		if (ref && isTranscriptRefInScope(ref, root, storage) && isSuperseded(registry, outputId)) return null;
-		if (dirs.length === 0) return null;
-		const foundPath = (await this.#findOutput(dirs, outputId)).foundPath;
-		return foundPath && !(await isBlankFile(foundPath)) ? foundPath : null;
+		return boundedAgentRead(outputId, context?.signal, async stop => {
+			const registry = context?.agentRegistry ?? AgentRegistry.global();
+			const { dirs, root, storage } = await this.#outputScope(context, outputId, registry, stop);
+			const ref = registry.get(outputId);
+			if (ref && isTranscriptRefInScope(ref, root, storage) && isSuperseded(registry, outputId)) return null;
+			if (dirs.length === 0) return null;
+			const foundPath = (await this.#findOutput(dirs, outputId)).foundPath;
+			return foundPath && !(await isBlankFile(foundPath)) ? foundPath : null;
+		});
 	}
 
 	async write(url: InternalUrl, content: string, context?: WriteContext): Promise<InternalWriteResult> {
@@ -552,12 +633,15 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const registry = context?.agentRegistry ?? AgentRegistry.global();
 		const pid = crossInstance ? pidTarget(url) : undefined;
 		if (pid && !pid.local) return this.#resolvePeer(url, pid);
-		return this.#resolveOutput(url, {
-			outputId: pid ? (pid.address.id ?? MAIN_AGENT_ID) : outputId,
-			segments: pid ? pid.segments : url.pathname.split("/").filter(Boolean).map(decodeSegment),
-			...(await this.#outputScope(context)),
-			registry,
-		});
+		const id = pid ? (pid.address.id ?? MAIN_AGENT_ID) : outputId;
+		return boundedAgentRead(outputId, context?.signal, async stop =>
+			this.#resolveOutput(url, {
+				outputId: id,
+				segments: pid ? pid.segments : url.pathname.split("/").filter(Boolean).map(decodeSegment),
+				...(await this.#outputScope(context, id, registry, stop)),
+				registry,
+			}),
+		);
 	}
 
 	/**
@@ -815,13 +899,26 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	 * `Main` ref can belong to the other root, whose dir would otherwise win
 	 * the first-hit id map for a shared id. No caller session file: keep the
 	 * pre-existing global scan untouched.
+	 *
+	 * A subagent `id` that `refs` holds in the caller's own tree is looked for in
+	 * its own output dir alone ({@link callerTreeScope}), with nothing asked of
+	 * the store. Once `stop` aborts, a roster lookup the store answers late lists
+	 * nothing: the read that asked for it stopped waiting.
 	 */
-	async #outputScope(context: ResolveContext | undefined): Promise<Pick<OutputTarget, "dirs" | "root" | "storage">> {
+	async #outputScope(
+		context: ResolveContext | undefined,
+		id: string,
+		refs: AgentRegistryApi,
+		stop: AbortSignal,
+	): Promise<Pick<OutputTarget, "dirs" | "root" | "storage">> {
 		const storage = callerTranscriptStorage(context);
+		const callerTree = callerTreeScope(refs, refs.get(id), context?.sessionFile, storage);
+		if (callerTree) return { dirs: [callerTree.dir], root: callerTree.tree, storage };
 		const registry = (storage && context?.agentRegistry) || AgentRegistry.global();
 		const root = context?.sessionFile
 			? await requirePersistedRoster(registry, context.sessionFile, storage)
 			: undefined;
+		stop.throwIfAborted();
 		const preferredDir = root?.slice(0, -6);
 		if (!storage || !preferredDir) return { dirs: artifactsDirsFromRegistry({ preferredDir }), root, storage };
 		const dirs = new Set([preferredDir]);

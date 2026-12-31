@@ -16,6 +16,7 @@ import {
 	type ExtensionRunner,
 	ExtensionSendQueue,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import type { ToolActivityMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
@@ -669,6 +670,7 @@ describe("UiHelpers.renderInitialMessages — extension sendMessage(display:true
 			onError: () => {},
 			emit: async () => undefined,
 			sends: new ExtensionSendQueue(),
+			setToolApprovalPreviewWaiter: () => () => {},
 			getMessageRenderer: () => undefined,
 			getAssistantThinkingRenderers: () => undefined,
 			getAssistantTextRenderers: () => [],
@@ -702,6 +704,7 @@ describe("UiHelpers.renderInitialMessages — extension sendMessage(display:true
 				},
 			},
 		});
+		ctx.eventController = new EventController(ctx);
 		const helpers = new UiHelpers(ctx);
 		ctx.renderSessionContext = (context, options) => helpers.renderSessionContext(context, options);
 		ctx.renderSessionContextIncrementally = (context, options, renderChunk) =>

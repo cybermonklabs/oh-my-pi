@@ -67,7 +67,10 @@ class PathFailingBackend implements SessionStorageBackend {
 	}
 
 	loadIndex(): Promise<Iterable<SessionStorageIndexEntry>> {
-		return Promise.resolve([]);
+		const mtimeMs = Date.now();
+		return Promise.resolve(
+			Array.from(this.files, ([path, text]) => ({ path, size: Buffer.byteLength(text), mtimeMs })),
+		);
 	}
 
 	readFull(path: string): Promise<SessionStorageFullRead | null> {
@@ -75,8 +78,10 @@ class PathFailingBackend implements SessionStorageBackend {
 		return Promise.resolve(text === undefined ? null : { text, title: undefined });
 	}
 
-	readSlices(): Promise<[string, string, undefined]> {
-		return Promise.resolve(["", "", undefined]);
+	readSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string, undefined]> {
+		const bytes = Buffer.from(this.files.get(path) ?? "");
+		const suffix = suffixBytes > 0 ? bytes.subarray(-suffixBytes).toString() : "";
+		return Promise.resolve([bytes.subarray(0, prefixBytes).toString(), suffix, undefined]);
 	}
 
 	async writeFull(path: string, content: string): Promise<void> {
@@ -494,12 +499,20 @@ describe("SessionManager.close and the sessions its manager had", () => {
 
 	const leaves: Array<{
 		how: string;
-		leave: (manager: SessionManager, question: string, target: string) => unknown;
+		leave: (manager: SessionManager, question: string, target: string, copy: string) => unknown;
 	}> = [
 		{ how: "/new", leave: manager => manager.newSession() },
 		{ how: "a fork", leave: manager => manager.fork() },
 		{ how: "a branch", leave: (manager, question) => manager.createBranchedSession(question) },
 		{ how: "a switch", leave: (manager, _question, target) => manager.setSessionFile(target) },
+		{
+			how: "a switch to another file of the same session",
+			leave: async (manager, _question, _target, copy) => {
+				const id = manager.getSessionId();
+				await manager.setSessionFile(copy);
+				expect(manager.getSessionId()).toBe(id);
+			},
+		},
 	];
 	for (const { how, leave } of leaves) {
 		for (const when of ["open when", "queued after"] as const) {
@@ -512,11 +525,13 @@ describe("SessionManager.close and the sessions its manager had", () => {
 				await other.close();
 				const manager = SessionManager.create("/cwd", "/sessions/main", storage);
 				const { file, question } = await answered(manager);
+				const copy = "/sessions/main/copy.jsonl";
+				await storage.writeTextAtomic(copy, backend.files.get(file) as string);
 				const worker = await workerOf(backend, storage, file);
 				let close: Promise<void> | undefined;
 				try {
 					if (when === "open when") await worker.queue();
-					await leave(manager, question, target.file);
+					await leave(manager, question, target.file, copy);
 					expect(manager.getSessionFile()).not.toBe(file);
 					if (when === "queued after") await worker.queue();
 					let flushed = false;
@@ -598,6 +613,27 @@ describe("SessionManager.close and the sessions its manager had", () => {
 			expect(worker.stored()).toBe(true);
 		});
 	}
+
+	it("waits for a subagent's write under a branch that a restored state took back", async () => {
+		// If this regresses, a branch that was rolled back is forgotten, and a process that exits after the close loses
+		// what was still queued under it.
+		const { backend, storage } = await indexedStore();
+		const manager = SessionManager.create("/cwd", "/sessions/main", storage);
+		const { file, question } = await answered(manager);
+		const before = manager.captureState();
+		const worker = await workerOf(backend, storage, manager.createBranchedSession(question) as string);
+		await worker.queue();
+		manager.restoreState(before);
+		expect(manager.getSessionFile()).toBe(file);
+		const { done, returned } = closing(manager);
+		try {
+			expect(await returned()).toBe(false);
+		} finally {
+			worker.release();
+			await done;
+		}
+		expect(worker.stored()).toBe(true);
+	});
 
 	it("drains the whole of a store without drainSessions, and logs the failure that reports instead of failing", async () => {
 		// If this regresses, a session on a user's storage module that has no `drainSessions`, and whose drain of a path

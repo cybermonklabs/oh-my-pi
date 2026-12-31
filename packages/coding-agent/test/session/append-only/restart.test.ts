@@ -10,10 +10,12 @@ import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { cfgTodoEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { answer as messagesAnswer, textOf } from "../../helpers/anthropic-gateway";
 import { responsesTextAnswer } from "../../helpers/openai-gateway";
 import {
+	APPEND_ONLY_TARGETS,
 	call,
 	changePersonality,
 	committedHeadEntries,
@@ -22,15 +24,20 @@ import {
 	expectPrefix,
 	expectRestartNotice,
 	FIRST_APPEND,
+	findModel,
+	GPT61,
+	GPT62,
 	headOf,
 	inventory,
 	logical,
 	lookupTool,
 	NEXT_APPEND,
+	OPUS,
 	PRAGMATIC,
 	readOverlay,
 	restartPrompt,
 	strictFallbackRow,
+	TARGETS,
 	tail,
 	type WireRequest,
 	wireNotices,
@@ -81,6 +88,8 @@ for (const kind of ["lapse", "appended-text", "setting", "held-due"] as const) {
 	});
 }
 
+const additions = (body: WireRequest) => body.input?.filter(item => item.type === "additional_tools");
+
 for (const kind of ["tool-added", "tool-removed", "declaration-changed"] as const) {
 	inventory(`restart-${kind}`, () => {
 		const original = lookupTool();
@@ -113,12 +122,197 @@ for (const kind of ["tool-added", "tool-removed", "declaration-changed"] as cons
 				const [first, before, after] = logical(requests);
 				expectPrefix({ ...before!, tools: first!.tools }, after!);
 				expectAddedTool(first!, before!, kind === "tool-added" ? original.name : added.name);
-				const additions = (body: WireRequest) => body.input?.filter(item => item.type === "additional_tools");
 				expect(additions(after!), "additional tool declarations at restart").toEqual(additions(before!));
 			},
 		};
 	});
 }
+
+/**
+ * A tool an `additional_tools` item added stays where it was sent after a restart: the restarted session starts
+ * with it ("by-settings"), gets it back only after its first request ("not-yet-back"), or gets it back with a new
+ * description ("defined-anew"), which goes by value at the end of `input`.
+ */
+for (const kind of ["by-settings", "not-yet-back", "defined-anew"] as const) {
+	const redefined = { ...lookupTool(), description: "Find a record by its new key." };
+	inventory(
+		`restart-carried-tool-${kind}`,
+		() => ({
+			count: kind === "defined-anew" ? 3 : 4,
+			options:
+				kind === "by-settings"
+					? { toolNames: undefined, settings: Settings.isolated({ ...defaultSettings, "todo.enabled": false }) }
+					: {},
+			async drive({ session, settings, setClock }) {
+				await session.prompt("First turn.");
+				if (kind === "by-settings") {
+					cfgTodoEnabled.override(settings, true);
+					// As in tools.test.ts: one microtask turn lets the settings listeners start before this reconcile.
+					await Promise.resolve();
+					await session.reconcileBuiltinTools();
+					await session.prompt("After enabling the todo tool.");
+					setClock(7);
+					await session.prompt("After the hold deadline.");
+					return;
+				}
+				await session.refreshRpcHostTools([lookupTool()]);
+				await session.prompt("After adding the tool.");
+			},
+			restarts: [
+				{
+					options:
+						kind === "by-settings"
+							? {
+									toolNames: undefined,
+									settings: Settings.isolated({ ...defaultSettings, "todo.enabled": true }),
+								}
+							: {},
+					async drive({ session }) {
+						if (kind === "defined-anew") await session.refreshRpcHostTools([redefined]);
+						await session.prompt("After restarting.");
+						if (kind !== "not-yet-back") return;
+						await session.refreshRpcHostTools([lookupTool()]);
+						await session.prompt("After the tool is back.");
+					},
+				},
+			],
+			assert(requests) {
+				const sent = logical(requests);
+				const carried = sent.findIndex(request => additions(request)?.length);
+				expect(carried, "an item added the tool before the restart").toBeGreaterThan(0);
+				const before = sent[carried]!;
+				const restarted = kind === "by-settings" ? sent.slice(3) : sent.slice(2);
+				for (const [index, after] of restarted.entries()) {
+					if (kind === "defined-anew") {
+						expect(
+							additions(after)?.slice(additions(before)!.length),
+							"the new description goes by value",
+						).toMatchObject([{ tools: [{ name: redefined.name, description: redefined.description }] }]);
+					} else {
+						expect(additions(after), `additional tool declarations ${index + 1} after the restart`).toEqual(
+							additions(before),
+						);
+					}
+				}
+			},
+		}),
+		APPEND_ONLY_TARGETS,
+	);
+}
+
+const CONTROL_TARGETS = TARGETS.filter(target => target.model !== GPT62);
+const todoSettings = (enabled: boolean): CreateAgentSessionOptions => ({
+	toolNames: undefined,
+	settings: Settings.isolated({ ...defaultSettings, "todo.enabled": enabled }),
+});
+const offered = (request: WireRequest) =>
+	[
+		...(request.tools ?? []),
+		...(additions(request) ?? []).flatMap(item => (item.tools as unknown[] | undefined) ?? []),
+	].map(tool => (isRecord(tool) ? tool.name : undefined));
+
+/**
+ * A restarted session starts with a tool no request before the restart sent. GPT-6.2 carries it in an
+ * `additional_tools` item at once. A control model keeps the head it resumed, and its snapshot pins those bytes.
+ */
+inventory("restart-starts-with-unsent-tool", () => ({
+	count: 2,
+	options: todoSettings(false),
+	async drive({ session }) {
+		await session.prompt("One.");
+	},
+	restarts: [
+		{
+			options: todoSettings(true),
+			async drive({ session }) {
+				await session.prompt("Two.");
+			},
+		},
+	],
+	assert(requests) {
+		const [before, after] = logical(requests);
+		expect(offered(before!), "todo before the restart").not.toContain("todo");
+		expect(offered(after!), "todo after the restart").toContain("todo");
+	},
+}));
+
+/** A control model that restarts without a tool its kept head declares keeps that head. */
+inventory(
+	"restart-lacks-sent-tool",
+	() => ({
+		count: 2,
+		options: todoSettings(true),
+		async drive({ session }) {
+			await session.prompt("One.");
+		},
+		restarts: [
+			{
+				options: todoSettings(false),
+				async drive({ session }) {
+					await session.prompt("Two.");
+				},
+			},
+		],
+	}),
+	CONTROL_TARGETS,
+);
+
+/** The carried-tool restarts above, on the control models: their requests stay as they were. */
+for (const kind of ["by-settings", "not-yet-back", "defined-anew"] as const) {
+	const redefined = { ...lookupTool(), description: "Find a record by its new key." };
+	inventory(
+		`restart-carried-tool-${kind} control`,
+		() => ({
+			options: kind === "by-settings" ? todoSettings(false) : {},
+			async drive({ session, settings, setClock }) {
+				await session.prompt("First turn.");
+				if (kind === "by-settings") {
+					cfgTodoEnabled.override(settings, true);
+					await Promise.resolve();
+					await session.reconcileBuiltinTools();
+					await session.prompt("After enabling the todo tool.");
+					setClock(7);
+					await session.prompt("After the hold deadline.");
+					return;
+				}
+				await session.refreshRpcHostTools([lookupTool()]);
+				await session.prompt("After adding the tool.");
+			},
+			restarts: [
+				{
+					options: kind === "by-settings" ? todoSettings(true) : {},
+					async drive({ session }) {
+						if (kind === "defined-anew") await session.refreshRpcHostTools([redefined]);
+						await session.prompt("After restarting.");
+						if (kind !== "not-yet-back") return;
+						await session.refreshRpcHostTools([lookupTool()]);
+						await session.prompt("After the tool is back.");
+					},
+				},
+			],
+		}),
+		CONTROL_TARGETS,
+	);
+}
+
+/** A control model left for the other one, a tool change there, and a switch back while its cache is warm. */
+inventory(
+	"switch-back-warm",
+	target => ({
+		count: 3,
+		async drive({ session, registry }) {
+			const home = findModel(registry, target.model);
+			const other = findModel(registry, target.model === OPUS ? GPT61 : OPUS);
+			await session.prompt("One.");
+			await session.setModel(other);
+			await session.refreshRpcHostTools([lookupTool()]);
+			await session.prompt("Two.");
+			await session.setModel(home);
+			await session.prompt("Three.");
+		},
+	}),
+	CONTROL_TARGETS,
+);
 
 /** Rewrites the session file to its header and messages: a transcript from a release that wrote no head. */
 async function keepLegacyMessages(sessionFile: string): Promise<void> {
@@ -133,7 +327,11 @@ async function keepLegacyMessages(sessionFile: string): Promise<void> {
 			parentId = entry.id;
 			return linked;
 		});
-	await Bun.write(sessionFile, [header, ...messages].map(entry => JSON.stringify(entry)).join("\n") + "\n");
+	// That release recorded neither the tool controls nor the effort of its responses.
+	const dropped = new Set(["responsesToolControls", "responsesEffortControls"]);
+	const legacy = (entry: unknown) =>
+		JSON.stringify(entry, (key, value: unknown) => (dropped.has(key) ? undefined : value));
+	await Bun.write(sessionFile, [header, ...messages].map(legacy).join("\n") + "\n");
 }
 
 inventory("restart-no-record", (_target, dir) => {

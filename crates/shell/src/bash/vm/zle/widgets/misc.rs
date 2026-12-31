@@ -504,8 +504,7 @@ mod tests {
 	fn cut(zle: &Zle) -> String {
 		zle.cutbuf
 			.as_ref()
-			.map(|c| c.buf.iter().collect())
-			.unwrap_or_default()
+			.map_or_default(|c| c.buf.iter().collect())
 	}
 
 	#[test]

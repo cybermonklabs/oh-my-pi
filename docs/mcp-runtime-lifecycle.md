@@ -39,7 +39,17 @@ For each server, `connectServers()`:
 
 Discovery and list requests carry the `stale-ok` hint, so a server the host already knows answers within the startup window without a process. A stale entry is served at once and revalidated by the host; a difference arrives as a list-change notification. A server the host has never seen is probed first, which takes as long as the server takes to start.
 
-There are no deferred or cached tool handles in the session: a server that has not answered by the end of the startup window contributes nothing until it does, and then registers through the manager's tools-changed callback.
+A server that has not answered by the end of the startup window contributes nothing until it does, and then registers through the manager's tools-changed callback.
+
+### Lazy servers
+
+A server with `lazy: true` stops after validation. It gets no link, resolves no credentials and emits no `connecting` event, and `waitForStartup` leaves it out. `connectServers()` keeps its unresolved config and publishes the tools it had when it last connected, as `MCPTool`s over a `DormantMCPServer` instead of a connection.
+
+- **Where the tools come from**: `MCPToolCache` (`mcp_tools:<name>` in agent.db). Every connect and tool refresh of a configured server writes it, lazy or not, so a server can become lazy later; a dormant start renews the 30-day expiry. The entry holds a hash of the unresolved config without `lazy`, `enabled`, `timeout`, `requestIdFormat` and `instructions`, and another hash is a miss. The host's store does not serve here: its key needs the resolved credentials. With no entry the server has no tools until `/mcp reconnect` or `/mcp test` connects it.
+- **First call**: runs `reconnectServer(name)`, which concurrent calls share, waits until the owning session holds the server's own tools, then sends the call. From there the server is an ordinary connection; its instructions reach the model as a notice before the next request. A failed start fails the call with `requestSent: false` and leaves the tools in place, so a later call starts the server again.
+- **Dormant again**: `/mcp reload`, a cwd change and a settings change drop the connection and publish the cached tools again. The model keeps the instructions it was told; a dormant server does not withdraw them.
+- **Status**: `getConnectionStatus` stays `disconnected`. `listServers()` and `describeServer()` set `dormant` while no start has failed, and `/mcp list`, `/extensions` and `o2ctl mcp` then say that the server starts on first use.
+- Mounts ignore `lazy`: mounting is a request to connect.
 
 ### Manager state
 
@@ -124,6 +134,7 @@ Subprocess units survive a daemon re-exec with their pipes; sessions re-attach a
 | Config discovery throws | empty tool set plus a synthetic `.mcp.json` error; the session starts |
 | Invalid server config | that server is skipped with a validation error |
 | Server cannot start or connect | error recorded for that server; status `failed` with exit code and stderr tail; others continue |
+| Lazy server cannot start | the call that needed it fails and names the server; its tools stay and the next call tries again |
 | Server slower than the startup window | no tools at startup; they register when it answers |
 | Server exits with requests in flight | those requests fail (non-retryable) with exit code and stderr; the next request starts a new process |
 | Server crashes repeatedly | crash guard: requests fail immediately for 30 s; `/mcp reconnect` clears it |
@@ -144,4 +155,5 @@ Subprocess units survive a daemon re-exec with their pipes; sessions re-attach a
 - [`src/mcp/host/local.ts`](../packages/coding-agent/src/mcp/host/local.ts), [`access.ts`](../packages/coding-agent/src/mcp/host/access.ts) — in-process host and host selection.
 - [`src/daemon/modules/mcp.ts`](../packages/coding-agent/src/daemon/modules/mcp.ts) — the daemon module.
 - [`src/mcp/tool-bridge.ts`](../packages/coding-agent/src/mcp/tool-bridge.ts) — `MCPTool`.
+- [`src/mcp/tool-cache.ts`](../packages/coding-agent/src/mcp/tool-cache.ts) — tools of the last connect, for lazy servers.
 - [`src/mcp/loader.ts`](../packages/coding-agent/src/mcp/loader.ts), [`src/sdk.ts`](../packages/coding-agent/src/sdk.ts) — startup wiring.

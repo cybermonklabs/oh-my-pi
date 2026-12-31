@@ -49,6 +49,14 @@ export interface MCPReconnectOptions {
 /** Reconnect callback: brings a failed connection back, optionally authorizing first. */
 export type MCPReconnect = (options?: MCPReconnectOptions) => Promise<MCPServerConnection | null>;
 
+/** A lazy server that has not started: what its tools need to describe themselves, and to start it. */
+export interface DormantMCPServer {
+	readonly name: string;
+	readonly _source?: MCPServerConnection["_source"];
+	/** Start the server, or join the start of another call; rejects with why it did not start. */
+	start(): Promise<MCPServerConnection>;
+}
+
 /**
  * Told about every MCP tool call when it starts, by tool-call id; returns the
  * callback the call awaits before it returns its result. Lets the owning
@@ -841,7 +849,7 @@ export function deduplicateMCPToolsByName<T extends MCPToolOriginSource>(tools: 
 }
 
 /**
- * CustomTool wrapping an MCP tool with an active connection.
+ * CustomTool wrapping an MCP tool of a connected server, or of a dormant one that its first call starts.
  */
 export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 	readonly name: string;
@@ -872,18 +880,18 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 	readonly strict = false as const;
 	readonly formatApprovalDetails = formatApprovalArguments;
 
-	/** Create MCPTool instances for all tools from an MCP server connection */
+	/** Create MCPTool instances for all tools of a connected or dormant MCP server */
 	static fromTools(
-		connection: MCPServerConnection,
+		server: MCPServerConnection | DormantMCPServer,
 		tools: MCPToolDefinition[],
 		reconnect?: MCPReconnect,
 		observeCall?: MCPToolCallObserver,
 	): MCPTool[] {
-		return tools.map(tool => new MCPTool(connection, tool, reconnect, observeCall));
+		return tools.map(tool => new MCPTool(server, tool, reconnect, observeCall));
 	}
 
 	constructor(
-		private connection: MCPServerConnection,
+		private connection: MCPServerConnection | DormantMCPServer,
 		private readonly tool: MCPToolDefinition,
 		private readonly reconnect?: MCPReconnect,
 		private readonly observeCall?: MCPToolCallObserver,
@@ -921,6 +929,16 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 	): Promise<CustomToolResult<MCPToolDetails>> {
 		throwIfAborted(signal);
 		const args = await prepareOutboundArgs(params, this.tool.inputSchema, ctx);
+		if ("start" in this.connection) {
+			const dormant = this.connection;
+			try {
+				this.connection = await untilAborted(signal, () => dormant.start());
+			} catch (error) {
+				rethrowIfAborted(error, signal);
+				const { provider, providerName } = dormant._source ?? {};
+				return buildErrorResult(error, dormant.name, this.tool.name, provider, providerName);
+			}
+		}
 		const provider = this.connection._source?.provider;
 		const providerName = this.connection._source?.providerName;
 		const progress = progressUpdater(onUpdate, this.connection.name, this.tool.name, provider, providerName);

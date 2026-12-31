@@ -9481,7 +9481,6 @@ exports[`notice-kinds tool-command-mount-notice / claude-opus-5-5 1`] = `
         "additionalProperties": false,
         "properties": {
           "input": {
-            "description": "<authored prose 1>",
             "type": "string",
           },
         },
@@ -10463,7 +10462,7 @@ exports[`notice-kinds tool-command-mount-notice / gpt-6.1-sol 1`] = `
     "edit": {
       "description": "<authored prose 1>",
       "format": {
-        "definition": "sha256:b42ccb1b9a5e8d97 (450 chars)",
+        "definition": "sha256:ea6e1bcaa88c5ba1 (724 chars)",
         "syntax": "lark",
         "type": "grammar",
       },

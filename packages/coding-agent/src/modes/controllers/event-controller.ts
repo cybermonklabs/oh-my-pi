@@ -373,6 +373,8 @@ export class EventController {
 	// reads collapses into one group even across completion boundaries.
 	#lastVisibleBlockCount = 0;
 	#renderedCustomMessages = new Set<string>();
+	/** The custom messages drawn from their own event, by object: two messages can share a signature. */
+	#paintedCustomMessages = new WeakSet<object>();
 	// Start order belongs to the call, not to its provisional ID.
 	#runningToolIntents = new Map<string, { label: string; order: number }>();
 	#nextToolIntentOrder = 0;
@@ -1817,6 +1819,7 @@ export class EventController {
 		this.#resetReadGroup();
 		this.#lastVisibleBlockCount = 0;
 		this.#renderedCustomMessages.clear();
+		this.#paintedCustomMessages = new WeakSet();
 		this.#resetToolIntents();
 		this.#clearTurnToolCalls();
 		this.#backgroundCallIds.clear();
@@ -2040,6 +2043,7 @@ export class EventController {
 				return;
 			}
 			this.#renderedCustomMessages.add(signature);
+			this.#paintedCustomMessages.add(event.message);
 			this.#resetReadGroup();
 			// A directly-invoked `/skill:` or writable-collab custom prompt starts the turn's clock.
 			this.#turnUsage.observe(event.message);
@@ -2170,11 +2174,17 @@ export class EventController {
 		}
 	}
 
+	/** Whether the transcript already shows `message`, drawn from its own `message_start` or IRC event. */
+	hasPaintedCustomMessage(message: object): boolean {
+		return this.#paintedCustomMessages.has(message);
+	}
+
 	async #handleIrcMessage(event: Extract<AgentSessionEvent, { type: "irc_message" }>): Promise<void> {
 		if (!event.message.display) return;
 		const signature = customMessageSignature(event.message);
 		if (this.#renderedCustomMessages.has(signature)) return;
 		this.#renderedCustomMessages.add(signature);
+		this.#paintedCustomMessages.add(event.message);
 		this.#resetReadGroup();
 		this.#closeOpenWait();
 		const [block] = this.ctx.addMessageToChat(event.message);

@@ -286,10 +286,7 @@ pub fn safe_remove_file(host: &mut Host,
 			Some(false)
 		},
 		Err(e) if is_missing_under_force(&e, options) => Some(false),
-		Err(e) => {
-			let _ = show_removal_error(host, e, path);
-			Some(true)
-		},
+		Err(e) => Some(show_removal_error(host, e, path)),
 	}
 }
 
@@ -313,7 +310,6 @@ pub fn safe_remove_empty_dir(host: &mut Host,
 		Err(e) => Some(show_removal_error(host, e, path)),
 	}
 }
-
 
 /// Helper to handle unlink operation with error reporting
 fn handle_unlink(host: &mut Host, 
@@ -472,7 +468,8 @@ fn path_push(buf: &mut Vec<u8>, name: &OsStr) {
 /// Whether `name` is an empty directory in `dir_fd`, asked through the
 /// descriptor rather than the path: past `PATH_MAX` a path-based check fails,
 /// and a failure counts as non-empty. An unreadable directory still counts as
-/// non-empty.
+/// non-empty, and so does one that is not the directory `id` (see
+/// [`open_stat_subdir`]).
 #[cfg(not(target_os = "redox"))]
 fn is_subdir_empty(dir_fd: &DirFd, name: &OsStr, id: (u64, u64)) -> bool {
 	open_stat_subdir(dir_fd, name, id)
@@ -710,6 +707,51 @@ pub fn safe_remove_dir_recursive_impl(
 	true // Return error
 }
 
+/// The device-and-inode checks on their own, on any kernel: a real directory
+/// at the name that is not the one `stat_at` or `lstat` found is refused, for
+/// the descent, for `-i`'s emptiness listing, and for the operand.
+#[cfg(all(test, not(target_os = "redox")))]
+mod stat_subdir_tests {
+	use std::{ffi::OsStr, os::unix::fs::MetadataExt};
+
+	use uucore::safe_traversal::{DirFd, SymlinkBehavior};
+
+	use super::{is_subdir_empty, open_stat_dir, open_stat_subdir};
+
+	#[test]
+	fn a_subdirectory_that_is_not_the_one_stat_at_found_is_refused() {
+		let tmp = tempfile::tempdir().unwrap();
+		std::fs::create_dir(tmp.path().join("sub")).unwrap();
+		std::fs::create_dir(tmp.path().join("other")).unwrap();
+		let id = |name: &str| {
+			let meta = std::fs::symlink_metadata(tmp.path().join(name)).unwrap();
+			(meta.dev(), meta.ino())
+		};
+		let dir = DirFd::open(tmp.path(), SymlinkBehavior::NoFollow).unwrap();
+		let sub = OsStr::new("sub");
+		assert!(open_stat_subdir(&dir, sub, id("sub")).is_ok(), "the directory stat_at found");
+		let err = open_stat_subdir(&dir, sub, id("other")).err().expect("another directory's id was accepted");
+		assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR));
+		assert!(is_subdir_empty(&dir, sub, id("sub")), "the empty directory stat_at found");
+		assert!(!is_subdir_empty(&dir, sub, id("other")), "-i listed a directory stat_at did not find");
+	}
+
+	#[test]
+	fn an_operand_that_is_not_the_directory_lstat_found_is_refused() {
+		let tmp = tempfile::tempdir().unwrap();
+		std::fs::create_dir(tmp.path().join("sub")).unwrap();
+		std::fs::create_dir(tmp.path().join("other")).unwrap();
+		let id = |name: &str| {
+			let meta = std::fs::symlink_metadata(tmp.path().join(name)).unwrap();
+			(meta.dev(), meta.ino())
+		};
+		let sub = tmp.path().join("sub");
+		assert!(open_stat_dir(&sub, id("sub")).is_ok(), "the directory lstat found");
+		let err = open_stat_dir(&sub, id("other")).err().expect("another directory's id was accepted");
+		assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR));
+	}
+}
+
 }
 #[cfg(all(unix, not(target_os = "redox")))]
 use platform::{safe_remove_dir_recursive, safe_remove_empty_dir, safe_remove_file};
@@ -758,13 +800,15 @@ fn verbose_removed_directory(host: &mut Host, path: &Path, options: &Options) {
 	}
 }
 
-/// Reports the removal failure without Rust's OS-error suffix.
+/// Reports a removal failure with the OS's text, without Rust's errno suffix.
+/// A provider's permission refusal without an errno uses EACCES's wording.
 fn show_removal_error(host: &mut Host, error: io::Error, path: &Path) -> bool {
-	if error.kind() == io::ErrorKind::PermissionDenied {
-		show_error!(host, "cannot remove {}: {}", path.quote(), denial_text(&error));
+	let reason = if error.kind() == io::ErrorKind::PermissionDenied && error.raw_os_error().is_none() {
+		"Permission denied".to_owned()
 	} else {
-		show_error!(host, "cannot remove {}: {}", path.quote(), strip_errno(&error));
-	}
+		strip_errno(&error)
+	};
+	show_error!(host, "cannot remove {}: {reason}", path.quote());
 	true
 }
 
@@ -1328,7 +1372,6 @@ pub fn remove(host: &mut Host, files: &[&OsStr], options: &Options) -> bool {
 					remove_file(host, file, options)
 				}
 			},
-
 			Err(e) => report_unless_missing(host, e, file, options),
 		}
 		.bitor(had_err);
@@ -1376,6 +1419,19 @@ fn is_writable_metadata(metadata: &Metadata) -> bool {
 #[cfg(not(unix))]
 fn is_writable_metadata(_metadata: &Metadata) -> bool {
 	true
+}
+
+/// Removes `path`, and when it is a directory (not a symlink to one)
+/// everything in it, as `rm -r` does with no prompt, and no output but the
+/// errors it reports and, under `verbose`, `rm -v`'s `removed` lines; returns
+/// whether it reported an error. A native tree goes through the descriptor
+/// walk of [`safe_remove_dir_recursive`]. mv removes what a move across
+/// filesystems copied with this, as GNU mv removes with rm's code.
+#[cfg(all(feature = "util.mv", unix, not(target_os = "redox")))]
+pub(crate) fn remove_moved(host: &mut Host, path: &Path, verbose: bool) -> bool {
+	let options =
+		Options { recursive: true, interactive: InteractiveMode::Never, verbose, ..Options::default() };
+	remove_dir_recursive(host, path, &options)
 }
 
 /// Recursively remove the directory tree rooted at the given path.
@@ -2115,93 +2171,6 @@ mod tests {
 		}
 	}
 
-	/// Isolate process-wide resource limits from the other libtest threads.
-	#[cfg(target_os = "linux")]
-	fn own_process() -> bool {
-		const OWN_PROCESS: &str = "OMP_BUILTINS_RM_TEST_OWN_PROCESS";
-		let current = std::thread::current();
-		let test = current
-			.name()
-			.filter(|name| name.contains("::"))
-			.expect("own_process must run on the test's own thread");
-		if std::env::var_os(OWN_PROCESS).is_some_and(|name| name == test) {
-			return true;
-		}
-		let ran = std::process::Command::new(std::env::current_exe().unwrap())
-			.args(["--exact", test, "--test-threads=1", "--nocapture"])
-			.env(OWN_PROCESS, test)
-			.output()
-			.unwrap();
-		let out = String::from_utf8_lossy(&ran.stdout);
-		let err = String::from_utf8_lossy(&ran.stderr);
-		assert!(ran.status.success(), "{test} failed in its own process:\n{out}{err}");
-		assert!(out.contains("1 passed"), "{test} did not run in its own process:\n{out}{err}");
-		eprint!("{err}");
-		false
-	}
-
-	/// Exhaust descriptors after the empty probe or descent approval: opening
-	/// needs one spare fd, and listing needs another for its duplicate.
-	#[cfg(target_os = "linux")]
-	#[test]
-	fn interactive_native_open_or_listing_failure_requires_confirmation() {
-		if !own_process() {
-			return;
-		}
-		let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-		// SAFETY: getrlimit writes only this initialized struct.
-		assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
-		for (operand, unreadable) in [("empty", "empty"), ("tree", "tree/empty")] {
-			for spare_fds in [0, 1] {
-				for (answer, removed, descended) in [
-					("n\n", false, false),
-					("y\n", true, false),
-					("y\n", true, true),
-				] {
-					let cwd = tempdir().unwrap();
-					let target = cwd.path().join(unreadable);
-					std::fs::create_dir_all(&target).unwrap();
-					let child = target.join("file");
-					if descended {
-						std::fs::write(&child, b"").unwrap();
-					}
-					let stdin = if operand == unreadable { answer.to_owned() } else { format!("y\n{answer}n\n") };
-					let (mut host, capture) = Host::for_test(Rm::NAME, stdin, cwd.path());
-					let rm = Rm::try_parse_from(["rm", "-ri", operand]).unwrap();
-					let ran = std::sync::Arc::new(AtomicBool::new(false));
-					let seen = std::sync::Arc::clone(&ran);
-					let mut reduced = limit;
-					host.hook_at(unreadable, move || {
-						// Make the directory removable after a nonempty probe
-						// has already obtained the user's descent approval.
-						if descended {
-							std::fs::remove_file(child).unwrap();
-						}
-						// Count free slots, not the highest inherited fd: the
-						// runner may leave gaps below an open descriptor.
-						// SAFETY: F_GETFD only reads flags; unused fds fail.
-						let open = |fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1;
-						let unavailable = (0..libc::c_int::MAX).filter(|&fd| !open(fd)).nth(spare_fds).unwrap();
-						reduced.rlim_cur = unavailable as libc::rlim_t;
-						// SAFETY: own_process isolates this soft-limit change.
-						assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &reduced) }, 0);
-						seen.store(true, Ordering::SeqCst);
-					});
-					let code = rm.run(&mut host);
-					// SAFETY: restore the saved limit before assertions/cleanup.
-					assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
-					let err = capture.err();
-					assert!(ran.load(Ordering::SeqCst), "the descriptor limit did not change: {err}");
-					assert_eq!(code, 0, "{operand}, {spare_fds}, {answer:?}, {descended}: {err}");
-					assert_eq!(!target.exists(), removed, "{operand}, {spare_fds}, {answer:?}, {descended}: {err}");
-					assert_eq!(err.matches(format!("'{unreadable}'?").as_str()).count(), 1, "{err}");
-					assert_eq!(err.contains(format!("descend into directory '{unreadable}'?").as_str()), descended, "{err}");
-					assert_eq!(err.matches('?').count(), if operand == unreadable { 1 } else { 3 }, "{err}");
-				}
-			}
-		}
-	}
-
 	/// EMFILE names the directory rm could not open/list, not a nonempty
 	/// ancestor. Sparse inherited descriptors must not change this test.
 	#[cfg(target_os = "linux")]
@@ -2209,7 +2178,7 @@ mod tests {
 	fn force_reports_a_directory_it_has_no_descriptor_to_open() {
 		use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-		if !own_process() {
+		if !crate::own_process::own_process() {
 			return;
 		}
 		let cwd = tempdir().unwrap();
@@ -2340,6 +2309,215 @@ mod tests {
 					keeps_directory_replacement("tree", swapped, flags, replacement);
 				}
 			}
+		}
+	}
+
+	/// How many tests each swapping run is split into. Each piece has its
+	/// own bound in `.config/nextest.toml`, and a whole-binary run reports
+	/// every piece. The originating fork's shared-libtest gate stopped a
+	/// binary after no result for the longest bound of its unreported tests;
+	/// nextest instead bounds each test's duration in a separate process.
+	/// The whole 2,000 runs took up to 922 s on runc beside 64 busy loops,
+	/// reporting nothing until they ended.
+	#[cfg(unix)]
+	const SWAP_PIECES: usize = 4;
+
+	/// Runs `rm -r root` a piece of 2,000 times while `swapped`, the operand
+	/// `root` or `root/sub`, flips between a directory and a symlink to
+	/// `outside/`. Returns how many runs removed a file in `outside/`.
+	#[cfg(unix)]
+	fn rm_r_while_swapping(swapped: &str, piece: usize) -> usize {
+		const RUNS: usize = 2_000;
+		let runs = RUNS / SWAP_PIECES;
+		let (mut escapes, mut refusals) = (0, 0);
+		for _ in 0..runs {
+			let cwd = tempdir().unwrap();
+			let (parked, outside) = (cwd.path().join("parked"), cwd.path().join("outside"));
+			let (sub, flipped) = (cwd.path().join("root/sub"), cwd.path().join(swapped));
+			std::fs::create_dir_all(&sub).unwrap();
+			std::fs::create_dir_all(&outside).unwrap();
+			for i in 0..4 {
+				std::fs::write(sub.join(format!("in{i}")), b"").unwrap();
+				std::fs::write(outside.join(format!("victim{i}")), b"").unwrap();
+			}
+			let stop = AtomicBool::new(false);
+			let err = std::thread::scope(|scope| {
+				scope.spawn(|| {
+					while !stop.load(Ordering::Relaxed) {
+						if std::fs::rename(&flipped, &parked).is_err() {
+							std::thread::yield_now();
+							continue;
+						}
+						let _ = std::os::unix::fs::symlink(&outside, &flipped);
+						for _ in 0..50 {
+							std::hint::spin_loop();
+						}
+						let _ = std::fs::remove_file(&flipped);
+						let _ = std::fs::rename(&parked, &flipped);
+					}
+				});
+				let (_, capture) = run_util::<Rm>(&["-r", "root"], "", cwd.path());
+				stop.store(true, Ordering::Relaxed);
+				capture.err()
+			});
+			if (0..4).any(|i| !outside.join(format!("victim{i}")).exists()) {
+				escapes += 1;
+			}
+			if err.contains("Not a directory") || err.contains("symbolic links") {
+				refusals += 1;
+			}
+		}
+		eprintln!(
+			"piece {} of {SWAP_PIECES}, {runs} of {RUNS} runs swapping {swapped}: {escapes} removed a file outside the \
+			 tree, {refusals} refused the swapped directory",
+			piece + 1
+		);
+		escapes
+	}
+
+	/// `rm -r root` removes nothing outside `root` while `root/sub` flips
+	/// between a directory and a symlink to `outside/`, 2,000 times. A kernel
+	/// that refuses the symlink at the directory open passes this as it is;
+	/// gVisor before release-20261109.0, which follows a symlink to a
+	/// directory despite `O_NOFOLLOW` when `O_DIRECTORY` is set
+	/// (google/gvisor#14786), passes it only because rm keeps no directory but
+	/// the one it stat'd.
+	#[cfg(unix)]
+	#[test]
+	fn recursive_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_1() {
+		let escapes = rm_r_while_swapping("root/sub", 0);
+		assert_eq!(escapes, 0, "rm -r removed files outside the tree through a swapped symlink");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn recursive_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_2() {
+		let escapes = rm_r_while_swapping("root/sub", 1);
+		assert_eq!(escapes, 0, "rm -r removed files outside the tree through a swapped symlink");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn recursive_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_3() {
+		let escapes = rm_r_while_swapping("root/sub", 2);
+		assert_eq!(escapes, 0, "rm -r removed files outside the tree through a swapped symlink");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn recursive_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_4() {
+		let escapes = rm_r_while_swapping("root/sub", 3);
+		assert_eq!(escapes, 0, "rm -r removed files outside the tree through a swapped symlink");
+	}
+
+	/// The same while the operand `root` itself flips. rm checks the operand
+	/// with `lstat`, so on every kernel it must not open a symlink put there
+	/// since.
+	#[cfg(unix)]
+	#[test]
+	fn recursive_removal_deletes_nothing_through_an_operand_swapped_for_a_symlink_1() {
+		let escapes = rm_r_while_swapping("root", 0);
+		assert_eq!(escapes, 0, "rm -r removed files outside the operand through a swapped symlink");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn recursive_removal_deletes_nothing_through_an_operand_swapped_for_a_symlink_2() {
+		let escapes = rm_r_while_swapping("root", 1);
+		assert_eq!(escapes, 0, "rm -r removed files outside the operand through a swapped symlink");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn recursive_removal_deletes_nothing_through_an_operand_swapped_for_a_symlink_3() {
+		let escapes = rm_r_while_swapping("root", 2);
+		assert_eq!(escapes, 0, "rm -r removed files outside the operand through a swapped symlink");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn recursive_removal_deletes_nothing_through_an_operand_swapped_for_a_symlink_4() {
+		let escapes = rm_r_while_swapping("root", 3);
+		assert_eq!(escapes, 0, "rm -r removed files outside the operand through a swapped symlink");
+	}
+
+	/// GNU rm -f ignores only ENOENT, ENOTDIR, EINVAL and EILSEQ.
+	#[cfg(unix)]
+	#[test]
+	fn the_classifier_ignores_what_gnu_counts_as_nonexistent() {
+		let force = super::Options { force: true, interactive: super::InteractiveMode::Never, ..super::Options::default() };
+		let plain = super::Options { force: false, interactive: super::InteractiveMode::Never, ..super::Options::default() };
+		for (errno, ignored) in [
+			(libc::ENOENT, true),
+			(libc::ENOTDIR, true),
+			(libc::EINVAL, true),
+			(libc::EILSEQ, true),
+			(libc::EACCES, false),
+			(libc::ELOOP, false),
+			(libc::ENAMETOOLONG, false),
+			(libc::EMFILE, false),
+		] {
+			let e = std::io::Error::from_raw_os_error(errno);
+			assert_eq!(super::is_missing_under_force(&e, &force), ignored, "-f, errno {errno}: {e}");
+			assert!(!super::is_missing_under_force(&e, &plain), "no -f, errno {errno}: {e}");
+		}
+	}
+
+	/// A different empty directory put in place of the stat'd subdirectory is kept.
+	#[cfg(unix)]
+	#[test]
+	fn an_empty_directory_swapped_in_after_the_stat_is_kept() {
+		const TREE: &str = "rm-seam-empty-swap";
+		let cwd = tempdir().unwrap();
+		let tree = cwd.path().join(TREE);
+		std::fs::create_dir_all(tree.join("sub")).unwrap();
+		std::fs::write(tree.join("sub/in"), b"").unwrap();
+		let other = cwd.path().join("other");
+		std::fs::create_dir(&other).unwrap();
+		let ran = std::sync::Arc::new(AtomicBool::new(false));
+		let (sub, parked, seen) = (tree.join("sub"), cwd.path().join("parked"), std::sync::Arc::clone(&ran));
+		let (mut host, capture) = Host::for_test(Rm::NAME, "", cwd.path());
+		host.hook_at(Path::new(TREE).join("sub"), move || {
+			std::fs::rename(&sub, &parked).unwrap();
+			std::fs::rename(&other, &sub).unwrap();
+			seen.store(true, Ordering::SeqCst);
+		});
+		let code = Rm::try_parse_from(["rm", "-r", TREE]).unwrap().run(&mut host);
+		let err = capture.err();
+		assert!(ran.load(Ordering::SeqCst), "the swap at rm's seam did not run: ({code}, {err:?})");
+		assert!(tree.join("sub").is_dir(), "removed a directory that was not the one it stat'd: ({code}, {err:?})");
+		assert_eq!(code, 1, "{err}");
+		assert!(err.starts_with("rm: cannot remove 'rm-seam-empty-swap/sub': Not a directory"), "{err}");
+	}
+
+	/// The operand's replacement is kept too: -r reports it, -rf ignores ENOTDIR.
+	#[cfg(unix)]
+	#[test]
+	fn an_empty_directory_swapped_in_for_the_operand_after_the_lstat_is_kept() {
+		const OPERAND: &str = "rm-seam-empty-operand";
+		for (flags, want_code, want_err) in
+			[("-r", 1, "rm: cannot remove 'rm-seam-empty-operand': Not a directory"), ("-rf", 0, "")]
+		{
+			let cwd = tempdir().unwrap();
+			let operand = cwd.path().join(OPERAND);
+			std::fs::create_dir(&operand).unwrap();
+			std::fs::write(operand.join("in"), b"").unwrap();
+			let other = cwd.path().join("other");
+			std::fs::create_dir(&other).unwrap();
+			let ran = std::sync::Arc::new(AtomicBool::new(false));
+			let (moved, parked, seen) = (operand.clone(), cwd.path().join("parked"), std::sync::Arc::clone(&ran));
+			let (mut host, capture) = Host::for_test(Rm::NAME, "", cwd.path());
+			host.hook_at(OPERAND, move || {
+				std::fs::rename(&moved, &parked).unwrap();
+				std::fs::rename(&other, &moved).unwrap();
+				seen.store(true, Ordering::SeqCst);
+			});
+			let code = Rm::try_parse_from(["rm", flags, OPERAND]).unwrap().run(&mut host);
+			let err = capture.err();
+			assert!(ran.load(Ordering::SeqCst), "{flags}: the swap at rm's seam did not run: ({code}, {err:?})");
+			assert!(operand.is_dir(), "{flags}: removed a directory that was not the one it lstat'd: ({code}, {err:?})");
+			assert!(cwd.path().join("parked/in").exists(), "{flags}: touched the directory it lstat'd: ({code}, {err:?})");
+			assert_eq!((code, err.trim_end()), (want_code, want_err), "{flags}");
 		}
 	}
 
@@ -2495,6 +2673,157 @@ mod tests {
 		assert!(cwd.path().join("keep").exists());
 		assert_eq!(capture.out(), "");
 		assert!(capture.err().contains("rm: remove file 'keep'?"));
+	}
+
+	/// A host filesystem served through a provider, failing the target's
+	/// listings after its first emptiness probe (or at the probe too).
+	#[cfg(unix)]
+	#[derive(Debug)]
+	struct ListingFailureFs {
+		native:     omp_vfs::BlockingFs,
+		path:       std::path::PathBuf,
+		errno:      i32,
+		fail_probe: bool,
+		probed:     AtomicBool,
+		removals:   std::sync::atomic::AtomicUsize,
+	}
+
+	#[cfg(unix)]
+	impl ListingFailureFs {
+		fn new(path: std::path::PathBuf, errno: i32, fail_probe: bool) -> Self {
+			Self {
+				native: omp_vfs::BlockingFs::native(),
+				path,
+				errno,
+				fail_probe,
+				probed: AtomicBool::new(false),
+				removals: std::sync::atomic::AtomicUsize::new(0),
+			}
+		}
+	}
+
+	#[cfg(unix)]
+	#[async_trait::async_trait]
+	impl omp_vfs::FileSystem for ListingFailureFs {
+		async fn open(&self, path: &Path, options: &omp_vfs::OpenOptions) -> std::io::Result<omp_vfs::File> {
+			self.native.open_with(path, options)
+		}
+
+		async fn metadata(&self, path: &Path) -> std::io::Result<omp_vfs::Metadata> {
+			self.native.metadata(path)
+		}
+
+		async fn symlink_metadata(&self, path: &Path) -> std::io::Result<omp_vfs::Metadata> {
+			self.native.symlink_metadata(path)
+		}
+
+		async fn read_dir(&self, path: &Path) -> std::io::Result<omp_vfs::ReadDir> {
+			if path == self.path && (self.probed.swap(true, Ordering::SeqCst) || self.fail_probe) {
+				return Err(std::io::Error::from_raw_os_error(self.errno));
+			}
+			self.native.read_dir(path)
+		}
+
+		async fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+			self.removals.fetch_add(1, Ordering::SeqCst);
+			self.native.remove_file(path)
+		}
+
+		async fn remove_dir(&self, path: &Path) -> std::io::Result<()> {
+			self.removals.fetch_add(1, Ordering::SeqCst);
+			self.native.remove_dir(path)
+		}
+	}
+
+	/// A permission failure after an empty probe must not bypass -i, but an
+	/// approved descent must not ask again before the fallback removal.
+	#[cfg(unix)]
+	#[test]
+	fn interactive_provider_permission_failure_requires_confirmation() {
+		for (operand, unreadable) in [("empty", "empty"), ("tree", "tree/empty")] {
+			for (fail_probe, answer, removed) in [(false, "n\n", false), (false, "y\n", true), (true, "y\n", true)] {
+				let cwd = tempdir().unwrap();
+				let target = cwd.path().join(unreadable);
+				std::fs::create_dir_all(&target).unwrap();
+				let provider = std::sync::Arc::new(ListingFailureFs::new(target.clone(), libc::EACCES, fail_probe));
+				// Approve the parent's descent, but keep it at its final
+				// prompt so only the target's answer determines its fate.
+				let stdin = if operand == unreadable { answer.to_owned() } else { format!("y\n{answer}n\n") };
+				let (mut host, capture) = Host::for_test(Rm::NAME, stdin, cwd.path());
+				host.set_test_fs(&omp_vfs::Fs::new(provider.clone()));
+				let code = Rm::try_parse_from(["rm", "-ri", operand]).unwrap().run(&mut host);
+				let err = capture.err();
+				assert_eq!(code, 0, "{operand}, {fail_probe}, {answer:?}: {err}");
+				assert_eq!(!target.exists(), removed, "{operand}, {fail_probe}, {answer:?}: {err}");
+				assert_eq!(provider.removals.load(Ordering::SeqCst), usize::from(removed), "{err}");
+				assert_eq!(capture.out(), "");
+				assert!(!err.contains("cannot remove"), "{err}");
+				assert_eq!(err.matches(format!("'{unreadable}'?").as_str()).count(), 1, "{err}");
+				assert_eq!(err.contains(format!("descend into directory '{unreadable}'?").as_str()), fail_probe, "{err}");
+				assert_eq!(err.matches('?').count(), if operand == unreadable { 1 } else { 3 }, "{err}");
+			}
+		}
+	}
+
+	/// Exhaust descriptors after the empty probe or descent approval:
+	/// opening needs one spare fd, listing needs another for its duplicate.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn interactive_native_open_or_listing_failure_requires_confirmation() {
+		if !crate::own_process::own_process() {
+			return;
+		}
+		for (operand, unreadable) in [("empty", "empty"), ("tree", "tree/empty")] {
+			for spare_fds in [0, 1] {
+				for (answer, removed, descended) in [
+					("n\n", false, false),
+					("y\n", true, false),
+					("y\n", true, true),
+				] {
+					let cwd = tempdir().unwrap();
+					let target = cwd.path().join(unreadable);
+					std::fs::create_dir_all(&target).unwrap();
+					let child = target.join("file");
+					if descended {
+						std::fs::write(&child, b"").unwrap();
+					}
+					let stdin = if operand == unreadable { answer.to_owned() } else { format!("y\n{answer}n\n") };
+					let (mut host, capture) = Host::for_test(Rm::NAME, stdin, cwd.path());
+					let rm = Rm::try_parse_from(["rm", "-ri", operand]).unwrap();
+					let ran = std::sync::Arc::new(AtomicBool::new(false));
+					let seen = std::sync::Arc::clone(&ran);
+					let limit = std::sync::Arc::new(std::sync::Mutex::new(None));
+					let saved_limit = std::sync::Arc::clone(&limit);
+					host.hook_at(unreadable, move || {
+						// Make the directory removable after its nonempty
+						// probe has obtained the user's descent approval.
+						if descended {
+							std::fs::remove_file(child).unwrap();
+						}
+						// Count free slots, not the highest inherited fd:
+						// the runner may leave gaps below an open descriptor.
+						// SAFETY: F_GETFD only reads flags; unused fds fail.
+						let open = |fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1;
+						let unavailable = (0..libc::c_int::MAX).filter(|&fd| !open(fd)).nth(spare_fds).unwrap();
+						*saved_limit.lock().unwrap() =
+							Some(crate::deep_tree::limit_descriptors(unavailable as libc::rlim_t));
+						seen.store(true, Ordering::SeqCst);
+					});
+					let code = rm.run(&mut host);
+					// Restore the limit before assertions/cleanup.
+					drop(limit.lock().unwrap().take());
+					let err = capture.err();
+					assert!(ran.load(Ordering::SeqCst), "the descriptor limit did not change: {err}");
+					assert_eq!(code, 0, "{operand}, {spare_fds}, {answer:?}, {descended}: {err}");
+					assert_eq!(!target.exists(), removed, "{operand}, {spare_fds}, {answer:?}, {descended}: {err}");
+					assert_eq!(capture.out(), "");
+					assert!(!err.contains("cannot remove"), "{err}");
+					assert_eq!(err.matches(format!("'{unreadable}'?").as_str()).count(), 1, "{err}");
+					assert_eq!(err.contains(format!("descend into directory '{unreadable}'?").as_str()), descended, "{err}");
+					assert_eq!(err.matches('?').count(), if operand == unreadable { 1 } else { 3 }, "{err}");
+				}
+			}
+		}
 	}
 
 	#[test]
@@ -2663,9 +2992,10 @@ mod tests {
 	/// out of its subdirectory. Redox removes through the provider walk rather
 	/// than the descriptor walk, so it is not covered.
 	///
-	/// Keep the chain shallow beyond that: on macOS every file operation slows
-	/// with its directory's depth, so building and removing the chain grows
-	/// quadratically, and 5,000 levels took over five minutes.
+	/// This 1,100-level case uses the ambient open-file limit. On macOS every
+	/// file operation slows with its directory's depth, so building and
+	/// removing the chain grows quadratically. Historically, 5,000 levels took
+	/// over five minutes.
 	#[cfg(all(unix, not(target_os = "redox")))]
 	#[test]
 	fn removes_a_directory_chain_deeper_than_the_stack() {
@@ -2676,8 +3006,11 @@ mod tests {
 		const DEPTH: usize = 1_100;
 		const NAME: &str = "level";
 		const { assert!(DEPTH * (NAME.len() + 1) > libc::PATH_MAX as usize) };
-		let cwd = tempdir().unwrap();
+		let cwd = crate::deep_tree::tempdir();
 		let root = cwd.path().join("deep");
+		// Whatever rm leaves is removed before `cwd` drops, whose
+		// `remove_dir_all` would hold one descriptor per level of the chain.
+		let _chain = crate::deep_tree::RemoveTree(root.clone());
 		std::fs::create_dir(&root).unwrap();
 		let mut dir = DirFd::open(&root, SymlinkBehavior::NoFollow).unwrap();
 		for _ in 0..DEPTH {
@@ -2690,6 +3023,105 @@ mod tests {
 		let cwd_path = cwd.path().to_path_buf();
 		let (code, err) = std::thread::Builder::new()
 			.stack_size(256 * 1024)
+			.spawn(move || {
+				let (code, capture) = run_util::<Rm>(&["-rf", "deep"], "", cwd_path);
+				(code, capture.err())
+			})
+			.unwrap()
+			.join()
+			.unwrap();
+
+		assert_eq!((code, err.as_str()), (0, ""));
+		assert!(!root.exists(), "rm -rf left the chain behind");
+	}
+
+	/// A 400-level directory chain past `PATH_MAX`, with a file at every
+	/// level, must be removed on a 256 KiB stack under an open-file limit of
+	/// 32. The limit belongs to the whole process, so the test runs in its
+	/// own process.
+	///
+	/// Before rm kept its walk on a stack of its own, recursion overflowed a
+	/// 256 KiB stack from 201 levels. Keep this chain shallow beyond that:
+	/// building and removing deep paths grows quadratically on macOS, and a
+	/// Bazel server removing a 1,215-level chain left in its sandbox died.
+	#[cfg(all(unix, not(target_os = "redox")))]
+	#[test]
+	fn removes_a_directory_chain_deeper_than_the_stack_with_32_descriptors() {
+		use std::ffi::OsStr;
+
+		use uucore::safe_traversal::{DirFd, SymlinkBehavior};
+
+		if !crate::own_process::own_process() {
+			return;
+		}
+		const DEPTH: usize = 400;
+		const NAME: &str = "level-of-the-chain";
+		const { assert!(DEPTH * (NAME.len() + 1) > libc::PATH_MAX as usize) };
+		let cwd = crate::deep_tree::tempdir();
+		let root = cwd.path().join("deep");
+		// Whatever rm leaves is removed before `cwd` drops, whose
+		// `remove_dir_all` would hold one descriptor per level of the chain.
+		let _chain = crate::deep_tree::RemoveTree(root.clone());
+		std::fs::create_dir(&root).unwrap();
+		let mut dir = DirFd::open(&root, SymlinkBehavior::NoFollow).unwrap();
+		for _ in 0..DEPTH {
+			dir.open_file_at(OsStr::new("f")).unwrap();
+			dir.mkdir_at(OsStr::new(NAME), 0o755).unwrap();
+			dir = dir.open_subdir(OsStr::new(NAME), SymlinkBehavior::NoFollow).unwrap();
+		}
+		drop(dir);
+		let _limit = crate::deep_tree::limit_descriptors(32);
+
+		let cwd_path = cwd.path().to_path_buf();
+		let (code, err) = std::thread::Builder::new()
+			.stack_size(256 * 1024)
+			.spawn(move || {
+				let (code, capture) = run_util::<Rm>(&["-rf", "deep"], "", cwd_path);
+				(code, capture.err())
+			})
+			.unwrap()
+			.join()
+			.unwrap();
+
+		assert_eq!((code, err.as_str()), (0, ""));
+		assert!(!root.exists(), "rm -rf left the chain behind");
+	}
+
+	/// A 5,000-level directory chain must be removed on a 512 KiB stack.
+	/// Every level holds an empty file, so the walk resumes listing after
+	/// returning from a subdirectory. An overflow aborts the process, so
+	/// the test runs in its own process.
+	///
+	/// This isolated workload deliberately retains all 5,000 levels despite
+	/// the historical macOS cost noted above.
+	#[cfg(all(unix, not(target_os = "redox")))]
+	#[test]
+	fn removes_a_5000_level_directory_chain_deeper_than_the_stack() {
+		use std::ffi::OsStr;
+
+		use uucore::safe_traversal::{DirFd, SymlinkBehavior};
+
+		if !crate::own_process::own_process() {
+			return;
+		}
+		const DEPTH: usize = 5_000;
+		let cwd = crate::deep_tree::tempdir();
+		let root = cwd.path().join("deep");
+		// Whatever rm leaves is removed before `cwd` drops, whose
+		// `remove_dir_all` would hold one descriptor per level of the chain.
+		let _chain = crate::deep_tree::RemoveTree(root.clone());
+		std::fs::create_dir(&root).unwrap();
+		let mut dir = DirFd::open(&root, SymlinkBehavior::NoFollow).unwrap();
+		for _ in 0..DEPTH {
+			dir.open_file_at(OsStr::new("f")).unwrap();
+			dir.mkdir_at(OsStr::new("d"), 0o755).unwrap();
+			dir = dir.open_subdir(OsStr::new("d"), SymlinkBehavior::NoFollow).unwrap();
+		}
+		drop(dir);
+
+		let cwd_path = cwd.path().to_path_buf();
+		let (code, err) = std::thread::Builder::new()
+			.stack_size(512 * 1024)
 			.spawn(move || {
 				let (code, capture) = run_util::<Rm>(&["-rf", "deep"], "", cwd_path);
 				(code, capture.err())
@@ -2762,6 +3194,7 @@ mod tests {
 			Some((code, capture.err()))
 		};
 		let Some((code, err)) = run("-rf") else {
+			eprintln!("skipped: this user writes into a directory of mode 555 (root), so nothing is unremovable");
 			return;
 		};
 
@@ -2795,6 +3228,50 @@ mod tests {
 		assert_eq!(code, 0, "{}", capture.err());
 		assert!(!tree.exists());
 		assert_eq!(std::fs::read(target.join("keep")).unwrap(), b"data");
+	}
+
+	/// Missing operands and paths through non-directories are silent only under -f.
+	#[cfg(unix)]
+	#[test]
+	fn missing_entries_are_silent_only_under_force() {
+		let cwd = tempdir().unwrap();
+		std::fs::write(cwd.path().join("file"), b"").unwrap();
+		let run = |args: &[&str]| {
+			let (code, capture) = run_util::<Rm>(args, "", cwd.path());
+			(code, capture.err())
+		};
+		for flags in ["-f", "-rf"] {
+			for operand in ["missing", "file/x"] {
+				assert_eq!(run(&[flags, operand]), (0, String::new()), "{flags} {operand}");
+			}
+		}
+		assert_eq!(run(&["missing"]), (1, "rm: cannot remove 'missing': No such file or directory\n".to_owned()));
+		assert_eq!(run(&["file/x"]), (1, "rm: cannot remove 'file/x': Not a directory\n".to_owned()));
+		assert!(cwd.path().join("file").is_file());
+	}
+
+	/// A busy mount point is reported while removable siblings are removed.
+	#[cfg(target_os = "linux")]
+	#[test]
+	#[ignore = "mounts a tmpfs; run as root with --ignored"]
+	fn force_reports_a_mount_point_it_cannot_remove() {
+		let cwd = tempdir().unwrap();
+		let point = cwd.path().join("tree/point");
+		std::fs::create_dir_all(&point).unwrap();
+		std::fs::write(cwd.path().join("tree/other"), b"").unwrap();
+		let mounted = std::process::Command::new("mount")
+			.args(["-t", "tmpfs", "tmpfs"])
+			.arg(&point)
+			.stderr(std::process::Stdio::null())
+			.status()
+			.is_ok_and(|status| status.success());
+		assert!(mounted, "mount -t tmpfs failed: run this test as root");
+		let (code, capture) = run_util::<Rm>(&["-rf", "tree"], "", cwd.path());
+		let unmounted = std::process::Command::new("umount").arg(&point).status();
+		assert_eq!((code, capture.err().as_str()), (1, "rm: cannot remove 'tree/point': Device or resource busy\n"));
+		assert!(point.is_dir());
+		assert!(!cwd.path().join("tree/other").exists());
+		assert!(unmounted.is_ok_and(|status| status.success()));
 	}
 
 	#[cfg(windows)]

@@ -73,6 +73,22 @@ A sealed or held transcript's confirmed publication clears the manager's local f
 
 Ownership recovery carries an unmaterialized fresh boundary to its sibling until publication is confirmed; a refused sibling write must not let `--continue` reopen an older conversation. Recovery from an already published session keeps its non-fresh behavior.
 
+## Provider request capture
+
+Set `session.captureProviderRequests: true` and `session.providerCaptureDestination: gs://<bucket>/<prefix>/` in your user profile or an operator overlay. Project settings cannot enable capture or choose its destination. Capture is off by default. It observes the last supported request handed to the sender after provider and extension changes; auxiliary requests such as title generation and cache warming do not produce captures.
+
+Set `GCE_METADATA_HOST` before launching Oh My Pi to select a metadata relay (`host` or `host:port`). If unset, the uploader uses `metadata.google.internal`. The token request goes directly to the selected host. If a relay refuses or cannot supply a token, an otherwise eligible turn answers but records `UNCAPTURED` with reason `capture-store-unavailable`. The uploader does not try the default host.
+
+The configured Google Cloud Storage destination uses only the machine or pod's metadata identity. Under `<prefix>/<session-id>/`, it writes chunks of the exact wire bytes to `chunks/<sha256>` by create-only requests. Chunk boundaries are content-defined, so consecutive turns can reuse existing chunks. `turns/<turn-id>.json` lists the chunk hashes in body order, the SHA-256 of the reassembled body, the credential-pattern `version`, route metadata and the kept headers. Headers are restricted to API versions, beta flags, content type and content encoding. The target omits URL credentials, query parameters and fragments.
+
+Only session IDs in UUID version 7 format can appear in capture object names. A session with any other ID continues to answer normally, but its turns show `UNCAPTURED` with reason `invalid-capture-session-id`.
+
+An assistant entry's `message.requestCapture` has `CAPTURED`, `turnId` and `manifest` only after the manifest is stored. Before fetching a manifest, check that its path names the journal's session. A lease recovery can move an entry to a sibling journal; do not replay its capture there. Verify each chunk and the reassembled body against the hashes in the manifest, and compare the rebuilt request with those bytes before replaying it. A missing grant or failed upload records `UNCAPTURED` and leaves the session running. No local copy or session database capture table is needed.
+
+If the body matches a credential pattern or repeats one of the request's own credentials (an authorization, key or token header, a cookie, or a URL password or key parameter), neither it nor later requests from the session are stored. With `secrets.maskSessionStore` on, a body holding a value that mask would hide in the session journal is treated the same way and records `UNCAPTURED` with reason `secret:session-store-mask`. Requests with images or other opaque attachments are also `UNCAPTURED`. Set access and retention policies before enabling capture: the objects still contain private conversation text. With a 90-day lifecycle, the writer leaves a 10-day margin by marking turns that would reuse a chunk at least 80 days old `UNCAPTURED` with the reason `chunk near expiry`. Older manifests may outlast the chunks they reference. An interruption can leave unreferenced objects; the lifecycle deletes them, and an assistant turn with no capture record is not replayable.
+
+Credential screening is pattern-based. Ordinary prompt or tool-output text can contain passwords or private data that do not match any pattern. Give the destination no wider audience than the session journal.
+
 ## File Format
 
 Session files are JSONL: one JSON object per line. Current files physically begin with a fixed-width, 256-byte `type: "title"` slot (including its newline), followed by the session header and then `SessionEntry` values. Legacy files may begin directly with the header. Loaders strip the physical slot and fold its current title/source into the logical header.

@@ -15,9 +15,24 @@ mod duration;
 pub mod extras;
 #[cfg(any(feature = "util.cp", feature = "util.ln", feature = "util.mv"))]
 mod file_backup;
+/// Descriptor-relative fixtures and bounded cleanup for deep-tree tests.
+#[cfg(all(
+	test,
+	any(feature = "util.cp", feature = "util.mv", feature = "util.rm", feature = "util.du", feature = "util.find")
+))]
+mod deep_tree;
+/// Runs tests that change or observe process-wide state in their own process.
+#[cfg(test)]
+mod own_process;
+/// Seccomp filters that tests put on a thread, or on a child before it execs.
+#[cfg(all(test, target_os = "linux"))]
+mod seccomp;
 #[cfg(any(feature = "util.ls", feature = "util.stat", feature = "util.find"))]
 mod fsmeta;
 mod host;
+pub use host::lower_tool_priority;
+#[cfg(target_os = "linux")]
+pub use host::{HostFiles, TOOL_NICE, prefer_oom_kill};
 #[cfg(unix)]
 pub use host::read_process_umask;
 mod openfile;
@@ -30,20 +45,14 @@ mod stack;
 #[cfg(any(feature = "util.awk", feature = "util.perl"))]
 mod deep;
 mod stdio;
-/// The shell's locale categories, shared by the locale-aware utilities.
-#[cfg(any(
-	feature = "util.column",
-	feature = "util.date",
-	feature = "util.df",
-	feature = "util.du",
-	feature = "util.env",
-	feature = "util.fold",
-	feature = "util.grep",
-	feature = "util.sed",
-	feature = "util.sort",
-	feature = "util.uniq"
-))]
+/// The shell's locale categories, shared by the locale-aware utilities, and
+/// the GNU name quoting [`extras`] re-exports for the shell's own commands
+/// (`timeout`, `nohup`): compiled in every build, as `extras` is.
 mod locale;
+/// Writes test programs from a child, so no fork holds them busy.
+/// Linux locale tests need these even when no utility feature is enabled.
+#[cfg(all(test, any(target_os = "linux", all(unix, feature = "util.rsync"))))]
+mod testprog;
 /// GNU `QUOTING_STYLE` names, shared by the utilities that honor them.
 #[cfg(any(feature = "util.du", feature = "util.env"))]
 mod quoting_style;
@@ -51,13 +60,16 @@ mod quoting_style;
 #[cfg(any(
 	feature = "util.awk",
 	feature = "util.date",
+	feature = "util.diff",
 	feature = "util.direnv",
 	feature = "util.du",
 	feature = "util.file",
+	feature = "util.find",
 	feature = "util.fswatch",
 	feature = "util.ls",
 	feature = "util.perl",
 	feature = "util.rsync",
+	feature = "util.stat",
 	feature = "util.tar",
 	feature = "util.touch",
 	feature = "util.uptime"

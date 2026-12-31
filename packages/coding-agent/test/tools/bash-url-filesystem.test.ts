@@ -206,6 +206,19 @@ describe("bash proc:// and other handler-written URLs", () => {
 		expect(await listingError(id)).toContain("No streams kept:");
 	});
 
+	it("runs an `async` command in a URL directory", async () => {
+		await fs.mkdir(path.join(localRoot, "notes"), { recursive: true });
+		await fs.writeFile(path.join(localRoot, "notes", "todo.txt"), "from the url directory\n");
+		const started = await new BashTool(session).execute("bg", {
+			command: "until test -e done; do sleep 0.02; done; cat todo.txt",
+			cwd: "local://notes",
+			async: true,
+		});
+		await fs.writeFile(path.join(localRoot, "notes", "done"), "");
+		await manager.waitForAll();
+		expect(manager.getJob(started.details?.async?.jobId ?? "")?.resultText).toContain("from the url directory");
+	}, 10_000);
+
 	it("omits ambiguous job and service IDs from proc:// shell traversal", async () => {
 		cfgLaunchEnabled.override(session.settings, true);
 		const daemon = await IsolatedDaemon.create();
@@ -245,7 +258,7 @@ describe("bash proc:// and other handler-written URLs", () => {
 	});
 
 	it("cancels a background job through a redirect to proc://<id>/kill and shows the handler's answer", async () => {
-		const started = await new BashTool(session).execute("bg", { command: "sleep 30", timeout: 1 });
+		const started = await new BashTool(session).execute("bg", { command: "sleep 30", async: true });
 		const id = started.details?.async?.jobId;
 		if (!id) throw new Error("expected a background job");
 

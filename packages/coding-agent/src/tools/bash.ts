@@ -526,6 +526,7 @@ const bashSchemaBase = type({
 	"timeout?": type("number").describe(BASH_TIMEOUT_DESCRIPTION),
 	"cwd?": "string",
 	"pty?": "boolean",
+	"async?": "boolean",
 	"notify?": "string",
 });
 
@@ -546,6 +547,8 @@ export interface BashToolInput {
 	cwd?: string;
 	name?: string;
 	ready?: ServiceReady;
+	/** Return at once: the command runs as a background job that keeps its `timeout` and delivers its result. */
+	async?: boolean;
 	/** Report matching output lines after promotion, or while a named service runs. */
 	notify?: string;
 	pty?: boolean;
@@ -2028,6 +2031,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			cwd,
 			name: rawName,
 			ready: rawReady,
+			async: rawAsync,
 			notify: rawNotify,
 			pty,
 		}: BashToolInput,
@@ -2080,6 +2084,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		if (!name) validateShellJobTimeout(this.session, rawTimeout, maxTimeout);
 		const ready = normalizeReady(rawReady);
 		const notifySource = blankToUndefined(rawNotify);
+		const asyncRequested = rawAsync === true;
 		const pendingNotices: string[] = [];
 		if (name !== undefined) {
 			if (!this.#launchEnabled) throw new ToolError("Service launch is disabled in this session.");
@@ -2091,14 +2096,16 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				);
 			}
 			if (rawTimeout !== undefined) pendingNotices.push("[timeout ignored: use ready.timeout]");
+			if (asyncRequested) pendingNotices.push("[async ignored: services start async]");
 			// Host and timeout configure a readiness condition without naming one.
 			if (
 				ready === undefined &&
 				(blankToUndefined(rawReady?.host) !== undefined || Number.isFinite(rawReady?.timeout))
 			)
 				pendingNotices.push("[ready ignored: needs log or port]");
-		} else if (ready !== undefined) {
-			pendingNotices.push("[ready ignored: needs name]");
+		} else {
+			if (ready !== undefined) pendingNotices.push("[ready ignored: needs name]");
+			if (asyncRequested && pty) pendingNotices.push("[pty ignored: async runs without a terminal]");
 		}
 		if (
 			notifySource !== undefined &&
@@ -2291,11 +2298,16 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const liveOutput = sanitizeOutput ? undefined : this.session.getClientBridge?.()?.openToolOutput?.(toolCallId);
 
 		const autoBgManager = this.session.asyncJobManager;
+		if (asyncRequested && !autoBgManager) throw new ToolError("async is unavailable in this session.");
 		// At the running-job cap, fall through to direct foreground execution
-		// instead of failing every bash call until a slot frees up.
-		if (!pty && autoBgManager && !autoBgManager.atCapacity) {
-			const foregroundWaitMs =
-				this.session.timedPromotion !== false ? resolveAutoBackgroundWaitMs(timeoutMs) : undefined;
+		// instead of failing every bash call until a slot frees up. An `async` call
+		// is refused there: its caller asked not to wait for the command.
+		if (autoBgManager && (asyncRequested || (!pty && !autoBgManager.atCapacity))) {
+			const foregroundWaitMs = asyncRequested
+				? 0
+				: this.session.timedPromotion !== false
+					? resolveAutoBackgroundWaitMs(timeoutMs)
+					: undefined;
 			// A tool command about to ask the user promotes the run to the background at once.
 			const approvalPrompt = Promise.withResolvers<{ kind: "approval" }>();
 			const verdictHold = new VerdictHold();

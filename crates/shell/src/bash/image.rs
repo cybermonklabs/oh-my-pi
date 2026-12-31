@@ -333,6 +333,12 @@ impl ImageDiff {
 	pub const fn is_empty(&self) -> bool {
 		self.vars.is_empty() && self.records.is_empty()
 	}
+
+	/// The global variables the diff changes, each with its new record
+	/// (`None`: removed).
+	pub fn vars(&self) -> impl Iterator<Item = (&BString, Option<&Record>)> {
+		self.vars.iter().map(|(n, r)| (n, r.as_ref()))
+	}
 }
 
 #[cfg(test)]

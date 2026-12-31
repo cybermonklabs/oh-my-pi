@@ -25,6 +25,14 @@ rust_library(
     deps = all_crate_deps(normal = True),
 )
 
+# The gate's libtest-bound.py reports a test by name after its 240 s
+# no-progress bound. The longest of eight correct runs on 2026-11-26 took
+# 70.6 s (run 45821320132): max(2 x 70.6, 70.6 + 240) = 310.6 s,
+# requiring "long" (900 s), rather than "medium" (300 s).
+# The whole-target run budget remains 300 s to catch a slowdown even when
+# tests keep reporting. No correct gate run crossed it: the longest was
+# at least 85 s by a progress line in 45818577372; the longest timed run
+# was 72.3 s in 46072839846.
 rust_test(
     name = "grep-searcher_test",
     timeout = "long",

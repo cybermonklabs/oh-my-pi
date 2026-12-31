@@ -44,7 +44,7 @@ import { validateServerName } from "./config-writer";
 import { type McpHostAccess, type McpUpstreamStatus, mcpIdentity } from "./host/contract";
 import type { HostLinkReattach } from "./link";
 import { setGeneratedHeader } from "./host/header-policy";
-import { MCPOAuthLoginRequiredError } from "./errors";
+import { MCPOAuthLoginRequiredError, MCPTransportError } from "./errors";
 import {
 	isMcpOAuthLoginRefreshRejected,
 	lookupMcpOAuthCredential,
@@ -57,7 +57,14 @@ import type { McpConnectionStatusEvent } from "./startup-events";
 import { resolveMCPStartupTimeoutMs } from "./timeout";
 
 import type { MCPToolDetails } from "../tools/details/mcp";
-import { type MCPReconnect, type MCPReconnectOptions, MCPTool, type MCPToolCallObserver } from "./tool-bridge";
+import {
+	type DormantMCPServer,
+	type MCPReconnect,
+	type MCPReconnectOptions,
+	MCPTool,
+	type MCPToolCallObserver,
+} from "./tool-bridge";
+import type { MCPToolCache } from "./tool-cache";
 import type { MCPDroppedServer, MCPTransformContext } from "./transforms";
 import type {
 	MCPAuthChallenge,
@@ -369,6 +376,8 @@ export interface MCPServerSummary {
 	tools: string[];
 	/** Newest connect failure, while not connected. */
 	error?: string;
+	/** Set while a `lazy` server waits for its first use: the first call to one of its {@link tools} starts it. */
+	dormant?: true;
 }
 
 /** {@link MCPServerSummary} plus what `o2ctl mcp status` shows. */
@@ -581,6 +590,8 @@ export class MCPManager implements MCPManagerApi {
 		private idleMs: number = MCP_DEFAULT_IDLE_MS,
 		/** Where this manager's servers are hosted; the process-wide host when absent. Tests script their own. */
 		private hostAccess?: McpHostAccess,
+		/** Tools of earlier connects, for lazy servers; without it they have none until something connects them. */
+		private toolCache?: MCPToolCache,
 	) {}
 
 	/**
@@ -1127,9 +1138,13 @@ export class MCPManager implements MCPManagerApi {
 
 		// Prepare connection tasks
 		const connectionTasks: ConnectionTask[] = [];
+		const lazyServers: [name: string, config: MCPServerConfig][] = [];
 
 		for (const [name, config] of Object.entries(configs)) {
-			this.#startupServers.add(name);
+			const lazy = config.lazy === true && !this.#mounts.has(name);
+			// Dormant by design: in the startup barrier it would be reported as a server that failed.
+			if (lazy) this.#startupServers.delete(name);
+			else this.#startupServers.add(name);
 			// Connecting a server by name (`/mcp enable`) ends its built-in drop.
 			this.#builtinDrops.delete(name);
 			if (sources[name]) {
@@ -1154,7 +1169,7 @@ export class MCPManager implements MCPManagerApi {
 				continue;
 			}
 
-			statusServerNames.push(name);
+			if (!lazy) statusServerNames.push(name);
 
 			// Validate config
 			const validationErrors = validateServerConfig(name, config);
@@ -1163,11 +1178,16 @@ export class MCPManager implements MCPManagerApi {
 				errors.set(name, message);
 				validationFailures.push({ name, message });
 				reportedErrors.add(name);
+				this.#startupServers.add(name);
 				continue;
 			}
 
 			// Save config early so reconnection works even if the initial connect times out.
 			this.#serverConfigs.set(name, config);
+			if (lazy) {
+				lazyServers.push([name, config]);
+				continue;
+			}
 			const connectionEpoch = this.#epoch;
 			const scope = this.#beginConnect(name);
 			const connectSignal = scope.signal;
@@ -1241,6 +1261,7 @@ export class MCPManager implements MCPManagerApi {
 					if (this.#pendingToolLoads.get(name) !== toolsPromise) return;
 					this.#pendingToolLoads.delete(name);
 					this.#publishServerTools(name, connection, serverTools);
+					this.#cacheServerTools(name, config, serverTools);
 					published = true;
 					// The owner session holds the tools before anyone hears `connected`.
 					try {
@@ -1305,12 +1326,12 @@ export class MCPManager implements MCPManagerApi {
 			this.#startupUpdates.set(name, startupUpdate);
 		}
 
+		if (lazyServers.length > 0) this.#publishDormantServers(lazyServers, startup === true);
+
 		// Notify about servers we're connecting to, including configs that fail fast.
-		if (statusServerNames.length > 0) {
-			notify({ type: "connecting", serverNames: statusServerNames });
-			for (const { name, message } of validationFailures) {
-				notify(createMcpStartupFailure(name, message, sources[name]));
-			}
+		if (statusServerNames.length > 0) notify({ type: "connecting", serverNames: statusServerNames });
+		for (const { name, message } of validationFailures) {
+			notify(createMcpStartupFailure(name, message, sources[name]));
 		}
 
 		if (connectionTasks.length > 0) {
@@ -1353,6 +1374,75 @@ export class MCPManager implements MCPManagerApi {
 			connectedServers: Array.from(connectedServers),
 			exaApiKeys: [], // Will be populated by discoverAndConnect
 		};
+	}
+
+	/**
+	 * Offer the tools each lazy server had when it last connected, without connecting it: its launch may ask the
+	 * user for an approval, so only the first call to one of them starts it. A server nothing is cached for offers
+	 * none until a requested reconnect.
+	 */
+	#publishDormantServers(servers: readonly [name: string, config: MCPServerConfig][], startup: boolean): void {
+		const claim = {};
+		const changed: string[] = [];
+		for (const [name, config] of servers) {
+			this.#lastConnectErrors.delete(name);
+			const cached = this.toolCache?.get(name, config);
+			// Otherwise only connects write the entry, and a server can stay dormant for longer than it lasts.
+			if (cached) this.toolCache?.set(name, config, cached);
+			// Tools still registered then belong to the server an earlier config named.
+			else if (!this.#tools.some(tool => tool.mcpServerName === name)) continue;
+			if (startup) this.#startupOwned.set(name, claim);
+			const server: DormantMCPServer = {
+				name,
+				_source: this.#sources.get(name),
+				start: () => this.#startDormantServer(name),
+			};
+			const reconnect: MCPReconnect = options => this.reconnectServer(name, options);
+			this.#replaceServerTools(
+				name,
+				MCPTool.fromTools(server, cached ?? [], reconnect, this.#observeToolCall(name)),
+			);
+			changed.push(name);
+		}
+		if (changed.length === 0) return;
+		const update = this.#notifyOwnerToolsChanged()
+			.catch(error => logger.warn("MCP owner tools-changed notification failed", { error }))
+			.finally(() => {
+				for (const name of changed) {
+					if (this.#startupUpdates.get(name) === update) this.#startupUpdates.delete(name);
+					if (this.#startupOwned.get(name) === claim) this.#endStartup(name);
+				}
+			});
+		for (const name of changed) this.#startupUpdates.set(name, update);
+	}
+
+	/**
+	 * Start dormant server `name` for a call; concurrent calls share the start. Resolves once the owning session
+	 * holds the server's own tools, so its next request carries them and the server's instructions.
+	 */
+	async #startDormantServer(name: string): Promise<MCPServerConnection> {
+		const settled = this.#pendingReconnections.has(name)
+			? undefined
+			: (this.#connections.get(name) ?? (await this.#pendingConnections.get(name)?.catch(() => undefined)));
+		const connection = settled ?? (await this.reconnectServer(name));
+		if (!connection) {
+			const type = this.getServerConfig(name)?.type;
+			throw new MCPTransportError({
+				transport: type === "http" || type === "sse" ? "http" : "stdio",
+				stage: "connect",
+				failure: "connect",
+				message: this.#describeNotConnected(name),
+				retryable: true,
+				requestSent: false,
+			});
+		}
+		await this.#ownerToolsRun?.catch(() => {});
+		return connection;
+	}
+
+	/** Keep the tools of a configured server for sessions in which it is lazy; a mount ends with its process. */
+	#cacheServerTools(name: string, config: MCPServerConfig, tools: readonly MCPToolDefinition[]): void {
+		if (!this.#mounts.has(name)) this.toolCache?.set(name, config, tools);
 	}
 
 	/**
@@ -1843,6 +1933,7 @@ export class MCPManager implements MCPManagerApi {
 		};
 		const error = status === "connected" ? undefined : this.#lastConnectErrors.get(name);
 		if (error !== undefined) summary.error = error;
+		else if (status === "disconnected" && summary.origin === "config" && config?.lazy) summary.dormant = true;
 		return summary;
 	}
 
@@ -2290,6 +2381,7 @@ export class MCPManager implements MCPManagerApi {
 		const serverTools = await listTools(connection, { signal });
 		if (this.#connections.get(name) !== connection) return { catalog: Promise.resolve() };
 		this.#publishServerTools(name, connection, serverTools);
+		this.#cacheServerTools(name, connection.config, serverTools);
 		this.#notifyOwnerToolsChanged().catch(error => logger.debug("MCP tools-changed handler failed", { error }));
 		// A listing begun before the reload describes what the server offered then.
 		this.#pendingResourceRefresh.delete(name);
@@ -2446,6 +2538,7 @@ export class MCPManager implements MCPManagerApi {
 		try {
 			const serverTools = await listTools(connection, { signal: scope.signal });
 			this.#publishServerTools(name, connection, serverTools);
+			this.#cacheServerTools(name, config, serverTools);
 			this.#notifyOwnerToolsChanged().catch(error => logger.debug("MCP tools-changed handler failed", { error }));
 			void this.#loadServerResourcesAndPrompts(name, connection);
 			return connection;
@@ -2539,6 +2632,7 @@ export class MCPManager implements MCPManagerApi {
 			if (callProvoked) this.#callProvokedToolRefreshes.add(name);
 			throw error;
 		}
+		this.#cacheServerTools(name, connection.config, serverTools);
 		const reconnect: MCPReconnect = options => this.reconnectServer(name, options);
 		const customTools = MCPTool.fromTools(connection, serverTools, reconnect, this.#observeToolCall(name));
 		if (callProvoked) this.#scopeAddedTools(name, customTools);
