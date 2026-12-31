@@ -729,7 +729,9 @@ mod tests {
 		use omp_vfs::TouchDisposition::{Handled, SkipParent};
 		let canonical = real_path(&root).unwrap();
 		let filtered = |path: PathBuf| omp_vfs::report_filtered_touch(id, &path);
-		assert_eq!(filtered(canonical.join("build/ignored")), SkipParent);
+		// Native separators: on Windows `build/ignored` is another spelling of
+		// the path (touch_path caches no alias spelling), not the path itself.
+		assert_eq!(filtered(canonical.join("build").join("ignored")), SkipParent);
 		assert_eq!(filtered(canonical.join("skip.out")), Handled);
 		assert_eq!(filtered(canonical.join("build")), Handled);
 		assert_eq!(filtered(real_path(temp.path()).unwrap().join("outside")), SkipParent);
