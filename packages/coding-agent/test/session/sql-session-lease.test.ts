@@ -13,6 +13,7 @@ import * as path from "node:path";
 import { isSessionStoreOutage, SessionLeaseLostError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { PG_CONDITIONAL_PARAMETERS, pgOpening } from "@oh-my-pi/pi-coding-agent/session/sql-session-postgres-settings";
 import {
+	LEASE_REPLY_BOUND_MS,
 	postgresWriteIdleCapMs,
 	SESSION_LEASE_EXPIRY_MS,
 	SESSION_LEASE_HEARTBEAT_MS,
@@ -63,20 +64,24 @@ const LOCK_SLACK_MS = 3500;
 
 /**
  * Session {@link ID} claimed by a store whose next write stalls inside its
- * transaction, right after its fence locked the lease row, until
- * `holdMs` passed or `finish()` runs; with `stale`, the lease was aged past
- * its expiry first, so the holder looks dead to the database clock.
+ * transaction, right after its fence locked the lease row and before its own
+ * write statement runs, until `holdMs` passed or `finish()` runs; with `stale`, the
+ * lease was aged past its expiry first, so the holder looks dead to the
+ * database clock. The gate holds the write where a deployment's slow write
+ * stalls, between its own statement and its `COMMIT`, with every lock its
+ * fence took still held; a gate on the fence's own statement would hold the
+ * store between that statement's answer and the store's reading of it, which
+ * is what {@link LEASE_REPLY_BOUND_MS} bounds.
  */
 async function stallHolderInsideAWrite(
 	db: LeaseDb,
 	options: { stale: boolean; holdMs: number },
 ): Promise<{ inside(): boolean; finish(): Promise<void> }> {
 	let gate: GatedClient | undefined;
-	const fence = new RegExp(`FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder = `);
 	const holder = await db.open({
 		lease: STILL,
 		wrap: client => {
-			gate = gatedClient(client, fence);
+			gate = gatedClient(client, sessionWrite(db), "before");
 			return gate.client;
 		},
 	});
@@ -105,6 +110,20 @@ async function stallHolderInsideAWrite(
 
 function sessionFile(db: LeaseDb, id = ID): string {
 	return path.join(db.dir.path(), "sessions", "-project-", `2026-11-17T00-00-00-000Z_${id}.jsonl`);
+}
+
+/**
+ * The write's own statement on the session table: the first statement a
+ * write runs after its fence answered. A gate held BEFORE it holds the
+ * write's transaction open, with every lock its fence took, which is how a
+ * write stays in flight in a deployment: the fence's statements answered, and
+ * the work or the `COMMIT` that follows is slow. After it is a different
+ * place on MySQL, where that statement carries the transaction's `COMMIT`.
+ * The lease table's name starts with the session table's and a `_`, where no
+ * word boundary is, so this matches no fence statement.
+ */
+function sessionWrite(db: LeaseDb): RegExp {
+	return new RegExp(`\\b${db.table}\\b`);
 }
 
 function processConfig(db: LeaseDb, lease = STILL): LeaseProcessConfig {
@@ -1253,11 +1272,10 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		it("makes a claim wait for a write in flight from a store that holds no claim on the session", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			let gate: GatedClient | undefined;
-			const foreignFence = new RegExp(`FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder <> `);
 			const writer = await db.open({
 				lease: STILL,
 				wrap: client => {
-					gate = gatedClient(client, foreignFence);
+					gate = gatedClient(client, sessionWrite(db), "before");
 					return gate.client;
 				},
 			});
@@ -1265,7 +1283,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			const file = sessionFile(db);
 			gate.close();
 			const written = writer.writeText(file, transcript(ID, "a write without a claim"));
-			// The write found no fresh lease of the session and is still open; it is let go in 3 s.
+			// The write's fence answered and took its locks; the write is held before its own statement, as a
+			// slow write in a deployment is, and is let go in 3 s. The bound ended when the fence answered.
 			await gate.paused();
 			let letGoAt = Number.POSITIVE_INFINITY;
 			setTimeout(() => {
@@ -1284,30 +1303,79 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			release?.();
 		}, 30_000);
 
+		// The bound's own boundary. A write's lease check that reaches {@link LEASE_REPLY_BOUND_MS} answers
+		// indeterminate, never a pass: the rule the read-back deadline follows, that the clock at arrival decides.
+		// These two rows hold the check itself (the fence's statement), which is what the bound measures: one
+		// exactly as long as the bound, one past it.
+		for (const holdMs of [LEASE_REPLY_BOUND_MS, LEASE_REPLY_BOUND_MS + 1000]) {
+			it(`refuses a write whose lease check is held ${holdMs === LEASE_REPLY_BOUND_MS ? "exactly to" : "past"} its bound, and says which wait ended`, async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				let gate: GatedClient | undefined;
+				const foreignFence = new RegExp(
+					`FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder <> `,
+				);
+				const writer = await db.open({
+					lease: STILL,
+					wrap: client => {
+						gate = gatedClient(client, foreignFence);
+						return gate.client;
+					},
+				});
+				if (!gate) throw new Error("the writer's client was not gated");
+				const file = sessionFile(db);
+				gate.close();
+				const written = writer.writeText(file, transcript(ID, "a write whose lease check is held")).then(
+					() => ({ outcome: "written", outage: false, message: "" }),
+					(err: unknown) => ({
+						outcome: "refused",
+						outage: isSessionStoreOutage(err),
+						message: err instanceof Error ? err.message : String(err),
+					}),
+				);
+				await gate.paused();
+				const heldFrom = performance.now();
+				const timer = setTimeout(() => gate?.open(), holdMs);
+				const result = await written;
+				const settledMs = performance.now() - heldFrom;
+				clearTimeout(timer);
+				gate.open();
+				expect({
+					outcome: result.outcome,
+					outage: result.outage,
+					saysWhichWait: result.message.includes("the session lease check did not answer within its bound"),
+					gaveUpAtItsBound:
+						settledMs >= LEASE_REPLY_BOUND_MS - 500 && settledMs < LEASE_REPLY_BOUND_MS + LOCK_SLACK_MS,
+				}).toEqual({ outcome: "refused", outage: true, saysWhichWait: true, gaveUpAtItsBound: true });
+				await writer.drain().catch(() => undefined);
+			}, 60_000);
+		}
+
 		it("keeps two lease tables apart: a write in flight under one table's lease makes no claim of the same session id under another wait", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			// Another session and lease table on the same database, as a second deployment would have.
 			await using elsewhere = await openLeaseDb(adapter, url ?? "");
 			let gate: GatedClient | undefined;
-			const foreignFence = new RegExp(`FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder <> `);
 			const writer = await db.open({
 				lease: STILL,
 				wrap: client => {
-					gate = gatedClient(client, foreignFence);
+					gate = gatedClient(client, sessionWrite(db), "before");
 					return gate.client;
 				},
 			});
 			if (!gate) throw new Error("the writer's client was not gated");
+			// The other store opens before the write is held: its own start-up (82 ms to 3.2 s measured on MySQL) is
+			// no part of the 4 s the claim has.
+			const claimer = await elsewhere.open({ lease: STILL });
 			gate.close();
 			const written = writer.writeText(sessionFile(db), transcript(ID, "a write without a claim"));
-			// The write found no fresh lease of the session in its table and holds its transaction open for 4 s.
+			// The write's fence answered in its own table and took its locks; the write is held 4 s before its
+			// own statement, with its transaction and those locks open.
 			await gate.paused();
 			let letGoAt = Number.POSITIVE_INFINITY;
 			setTimeout(() => {
 				letGoAt = performance.now();
 				gate?.open();
 			}, 4000);
-			const claimer = await elsewhere.open({ lease: STILL });
 			const release = await claimer.acquireSessionClaim?.(ID, sessionFile(elsewhere), { waitMs: 3000 });
 			const claimedAt = performance.now();
 			await written;
@@ -1331,13 +1399,10 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					await using db = await openLeaseDb(adapter, url ?? "");
 					const leaseTable = spelling === "upper case" ? db.leaseTable.toUpperCase() : db.leaseTable;
 					let gate: GatedClient | undefined;
-					const foreignFence = new RegExp(
-						`FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder <> `,
-					);
 					const writer = await db.open({
 						lease: STILL,
 						wrap: client => {
-							gate = gatedClient(client, foreignFence);
+							gate = gatedClient(client, sessionWrite(db), "before");
 							return gate.client;
 						},
 					});
@@ -1350,7 +1415,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					const file = sessionFile(db);
 					gate.close();
 					const written = writer.writeText(file, transcript(ID, "a write without a claim"));
-					// The write found no fresh lease of the session and is still open; it is let go in 3 s.
+					// The write's fence answered and took its locks; the write is held before its own statement,
+					// as a slow write is, and is let go in 3 s. The bound ended when the fence answered.
 					await gate.paused();
 					let letGoAt = Number.POSITIVE_INFINITY;
 					setTimeout(() => {
@@ -1394,57 +1460,56 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			);
 		}
 
-		it("bounds a claim behind a stalled write from a store that holds no claim by its wait, except on MySQL, which bounds no INSERT", async () => {
+		it("bounds a claim behind a stalled write from a store that holds no claim by its wait, and leaves no row", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const holdMs = 10_000;
 			const waitMs = 3000;
 			let gate: GatedClient | undefined;
-			const foreignFence = new RegExp(`FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder <> `);
 			const writer = await db.open({
 				lease: STILL,
 				wrap: client => {
-					gate = gatedClient(client, foreignFence);
+					gate = gatedClient(client, sessionWrite(db), "before");
 					return gate.client;
 				},
 			});
 			if (!gate) throw new Error("the writer's client was not gated");
+			// Opened before the write stalls, so the claim's wait alone is measured, from the acquire call.
+			const claimer = await db.open({ lease: STILL });
 			const file = sessionFile(db);
 			gate.close();
 			const written = writer.writeText(file, transcript(ID, "a write without a claim"));
-			// The write found no fresh lease of the session and stays open for 10 s.
+			// The write's fence answered and took its locks; the write stays open for 10 s before its own
+			// statement, as a stalled write does, and its lease check is not waiting meanwhile.
 			await gate.paused();
-			const stalledAt = performance.now();
 			let letGoAt = Number.POSITIVE_INFINITY;
 			setTimeout(() => {
 				letGoAt = performance.now();
 				gate?.open();
 			}, holdMs);
-			const claimer = await db.open({ lease: STILL });
+			const calledAt = performance.now();
 			const release = await claimer.acquireSessionClaim?.(ID, file, { waitMs });
 			const answeredAt = performance.now();
-			await written;
-			const outcome = {
-				held: release === null ? "refused" : typeof release,
-				answeredWithinWait: answeredAt - stalledAt < waitMs + LOCK_SLACK_MS,
-				answeredAfterTheWriteWasLetGo: answeredAt >= letGoAt,
-			};
-			if (db.server === "mysql") {
-				// MySQL has no statement-scoped bound for an INSERT's lock wait: the
-				// claim's insert waits for the write's gap lock, then claims.
-				expect(outcome).toEqual({
-					held: "function",
-					answeredWithinWait: false,
-					answeredAfterTheWriteWasLetGo: true,
-				});
-			} else {
-				// Refused once the wait ends, the session held by the other process.
-				expect(outcome).toEqual({
-					held: "refused",
-					answeredWithinWait: true,
-					answeredAfterTheWriteWasLetGo: false,
-				});
-			}
 			release?.();
+			await written;
+			// On MySQL the claim's own insert waits behind the write's lock, past the claim's bound: the bound
+			// closes the claim's connection and ends its statement on the server (KILL), so no row is written,
+			// and the release of the claim the store refused deletes by this store's token whatever row there is.
+			// `drain()` waits for that delete. On PostgreSQL the bound closed the connection the insert would have
+			// run on.
+			await claimer.drain();
+			expect({
+				held: release === null ? "refused" : typeof release,
+				answeredWithinWait: answeredAt - calledAt < waitMs + LOCK_SLACK_MS,
+				answeredAfterTheWriteWasLetGo: answeredAt >= letGoAt,
+				leasesLeft: (await db.leases(ID)).length,
+			}).toEqual({
+				// Refused once the wait ends, the session held by the other process: the store's own bound
+				// gave up on the attempt, which says nothing about the session (see LEASE_CLAIM_LOCK_BOUND_MS).
+				held: "refused",
+				answeredWithinWait: true,
+				answeredAfterTheWriteWasLetGo: false,
+				leasesLeft: 0,
+			});
 		}, 60_000);
 
 		it(`refuses a write past the fence's lock bound and ${adapter === "postgres" ? "keeps" : "loses"} the claim`, async () => {
@@ -1889,8 +1954,9 @@ for (const { setting, url } of ROLLBACK_ON_TIMEOUT_SERVERS) {
 				expect(await dead.acquireSessionClaim?.(ID, file)).toBeFunction();
 				await db.ageLease(ID, STILL.expiryMs + 60_000);
 				let gate: GatedClient | undefined;
+				// A claim sends its values in its statements' text (`_utf8mb4 X'…'`), so the driver prepares none of them.
 				const lockRead = new RegExp(
-					`^SELECT holder, CASE WHEN .* FROM ${db.leaseTable} WHERE session_id = \\? FOR UPDATE`,
+					`^SELECT holder, CASE WHEN .* FROM ${db.leaseTable} WHERE session_id = (?:\\?|_utf8mb4 X'[0-9a-f]*') FOR UPDATE`,
 				);
 				const first = await db.open({
 					lease: STILL,
