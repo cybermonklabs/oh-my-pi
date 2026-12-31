@@ -1924,6 +1924,33 @@ async fn live_background_job_count_tracks_external_background_jobs() {
 	shell.abort().await;
 }
 
+/// `close` ends the session's background jobs at once, an in-engine loop
+/// among them, as the host does with a released shell that nothing still
+/// needs. Dropping the shell ends them only once it is collected. A later run
+/// gets a fresh session. The loop writes, so its end is seen without timing.
+#[tokio::test(flavor = "multi_thread")]
+async fn close_ends_an_in_engine_background_loop_at_once() {
+	let _guard = shell_test_lock().lock().await;
+	let output = tempfile::NamedTempFile::new().expect("output file");
+	let shell = Shell::new(None);
+	let run = |command: String| {
+		shell.run(ShellRunOptions { command, ..Default::default() }, None, CancelToken::default())
+	};
+	let path = quote_arg(&output.path().to_string_lossy());
+	run(format!("while :; do echo x >> {path}; done &"))
+		.await
+		.expect("start the loop");
+	while fs::metadata(output.path()).map_or(0, |meta| meta.len()) == 0 {
+		time::sleep(Duration::from_millis(10)).await;
+	}
+	shell.close().await;
+	assert!(!still_written(output.path()).await, "the loop outlived close");
+	let after = run("true".into()).await.expect("run after close");
+	assert_eq!(after.exit_code, Some(0));
+	assert_eq!(shell.live_background_job_count().await, 0, "a fresh session has no jobs");
+	shell.abort().await;
+}
+
 /// A command that times out ends what it started, but a server or VM an
 /// earlier command left running with `&` lives on, and so does the session
 /// that owns it (its variables included).
