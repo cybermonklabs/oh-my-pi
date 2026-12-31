@@ -172,10 +172,13 @@ function reasoningPayload(message: AgentMessage): "none" | "encrypted" | "opaque
 	return encrypted ? "encrypted" : "none";
 }
 
+function readerKey(reader: ModelIdentity | undefined): string {
+	return reader ? `${reader.api}\0${reader.provider}\0${reader.id}` : "";
+}
+
 /** Identity of the reader whose replayed reasoning a {@link Tokenizer} counts; equal keys count it alike. */
 export function reasoningReplayKey(model: TokenizerModel | null | undefined): string {
-	const reader = reasoningReplayReader(model);
-	return reader ? `${reader.api}\0${reader.provider}\0${reader.id}` : "";
+	return readerKey(reasoningReplayReader(model));
 }
 
 /** Request state a {@link Tokenizer} counts for, beyond its model. */
@@ -187,6 +190,79 @@ export interface TokenizerOptions {
 	 * reasoning or its signature. Default: true.
 	 */
 	nativeHistoryReplay?: boolean;
+}
+
+/**
+ * Everything a {@link Tokenizer} counts with, read from its model and options once, when it is built: it reads
+ * neither again, so a model changed in place later does not change what a built Tokenizer counts.
+ */
+interface CountingInputs {
+	readonly encoding: natives.Encoding | null;
+	readonly frameBilling: snapcompact.FrameBilling;
+	readonly reasoningReader: ModelIdentity | undefined;
+	readonly model: ModelIdentity | undefined;
+	readonly sendsAudio: boolean;
+	readonly videoBudget: number;
+	readonly filtersReasoningHistory: boolean;
+	readonly rebuiltThinkingTurns: RebuiltThinkingTurns | null;
+	readonly dropsOllamaThinking: boolean;
+	readonly dropsCompletionsThinking: boolean;
+	readonly opaqueReplayPolicy: "none" | "optional" | "always";
+	readonly readsDeploymentSignatures: boolean;
+	readonly thinkingReplayTokens: ThinkingReplayTokens;
+	readonly nativeHistoryReplay: boolean;
+}
+
+function countingInputs(model: TokenizerModel | null | undefined, options?: TokenizerOptions): CountingInputs {
+	const compat = model?.compat;
+	return {
+		encoding: tokenizerEncodingForModel(model),
+		frameBilling: snapcompact.frameBilling(model ?? undefined),
+		reasoningReader: reasoningReplayReader(model),
+		model: modelIdentity(model),
+		sendsAudio: sendsAudio(model),
+		videoBudget: videoBudget(model),
+		filtersReasoningHistory: filtersReasoningHistory(model),
+		rebuiltThinkingTurns: rebuiltThinkingTurns(model),
+		dropsOllamaThinking: ollamaChatDropsOwnThinking(model),
+		dropsCompletionsThinking: completionsDropsOwnThinking(model),
+		opaqueReplayPolicy: opaqueReplayPolicy(model),
+		readsDeploymentSignatures:
+			model?.api === "anthropic-messages" &&
+			((compat !== undefined && "officialEndpoint" in compat && compat.officialEndpoint === true) ||
+				model.thinking?.prefixBinding === true),
+		thinkingReplayTokens: resolveThinkingReplayTokens(model ?? {}),
+		nativeHistoryReplay: options?.nativeHistoryReplay ?? true,
+	};
+}
+
+/** Each input of `inputs` by value, model identities as separate fields: equal keys count every message alike. */
+function countingKey(inputs: CountingInputs): string {
+	const fields = (identity: ModelIdentity | undefined) => identity && [identity.api, identity.provider, identity.id];
+	return JSON.stringify([
+		inputs.encoding,
+		snapcompact.frameBillingKey(inputs.frameBilling),
+		fields(inputs.reasoningReader) ?? null,
+		fields(inputs.model) ?? null,
+		inputs.sendsAudio,
+		inputs.videoBudget,
+		inputs.filtersReasoningHistory,
+		inputs.rebuiltThinkingTurns,
+		inputs.dropsOllamaThinking,
+		inputs.dropsCompletionsThinking,
+		inputs.opaqueReplayPolicy,
+		inputs.readsDeploymentSignatures,
+		inputs.thinkingReplayTokens,
+		inputs.nativeHistoryReplay,
+	]);
+}
+
+/**
+ * Identity of what a {@link Tokenizer} built for `model` with `options` counts: Tokenizers with equal keys count
+ * every message alike ({@link Tokenizer.countingKey}).
+ */
+export function tokenizerCountingKey(model: TokenizerModel | null | undefined, options?: TokenizerOptions): string {
+	return countingKey(countingInputs(model, options));
 }
 
 /**
@@ -410,6 +486,8 @@ export class Tokenizer {
 	readonly thinkingReplayTokens: ThinkingReplayTokens;
 	/** Whether the counted request replays native Responses history; see {@link TokenizerOptions}. */
 	readonly nativeHistoryReplay: boolean;
+	/** What this Tokenizer counts ({@link tokenizerCountingKey}): another with an equal key counts every message alike. */
+	readonly countingKey: string;
 
 	/**
 	 * Prices one message off its JS object; the walk, the string reads and
@@ -439,26 +517,24 @@ export class Tokenizer {
 	 * that compat set.
 	 */
 	constructor(model?: TokenizerModel | null, options?: TokenizerOptions) {
-		this.#encoding = tokenizerEncodingForModel(model);
-		this.#frameBilling = snapcompact.frameBilling(model ?? undefined);
-		this.frameBillingKey = snapcompact.frameBillingKey(this.#frameBilling);
-		this.#reasoningReader = reasoningReplayReader(model);
-		this.#model = modelIdentity(model);
-		this.#sendsAudio = sendsAudio(model);
-		this.#videoBudget = videoBudget(model);
-		this.#filtersReasoningHistory = filtersReasoningHistory(model);
-		this.#rebuiltThinkingTurns = rebuiltThinkingTurns(model);
-		this.#dropsOllamaThinking = ollamaChatDropsOwnThinking(model);
-		this.#dropsCompletionsThinking = completionsDropsOwnThinking(model);
-		this.#opaqueReplayPolicy = opaqueReplayPolicy(model);
-		const compat = model?.compat;
-		this.#readsDeploymentSignatures =
-			model?.api === "anthropic-messages" &&
-			((compat !== undefined && "officialEndpoint" in compat && compat.officialEndpoint) ||
-				model.thinking?.prefixBinding === true);
-		this.reasoningReplayKey = reasoningReplayKey(model);
-		this.thinkingReplayTokens = resolveThinkingReplayTokens(model ?? {});
-		this.nativeHistoryReplay = options?.nativeHistoryReplay ?? true;
+		const inputs = countingInputs(model, options);
+		this.#encoding = inputs.encoding;
+		this.#frameBilling = inputs.frameBilling;
+		this.frameBillingKey = snapcompact.frameBillingKey(inputs.frameBilling);
+		this.#reasoningReader = inputs.reasoningReader;
+		this.#model = inputs.model;
+		this.#sendsAudio = inputs.sendsAudio;
+		this.#videoBudget = inputs.videoBudget;
+		this.#filtersReasoningHistory = inputs.filtersReasoningHistory;
+		this.#rebuiltThinkingTurns = inputs.rebuiltThinkingTurns;
+		this.#dropsOllamaThinking = inputs.dropsOllamaThinking;
+		this.#dropsCompletionsThinking = inputs.dropsCompletionsThinking;
+		this.#opaqueReplayPolicy = inputs.opaqueReplayPolicy;
+		this.#readsDeploymentSignatures = inputs.readsDeploymentSignatures;
+		this.reasoningReplayKey = readerKey(inputs.reasoningReader);
+		this.thinkingReplayTokens = inputs.thinkingReplayTokens;
+		this.nativeHistoryReplay = inputs.nativeHistoryReplay;
+		this.countingKey = countingKey(inputs);
 		this.#counter = createMessageCounter(messageCounterOptions(this.#encoding, this.#frameBilling, this.#model));
 	}
 
@@ -830,21 +906,12 @@ export class Tokenizer {
 		return message.usage?.reasoningTokens ?? null;
 	}
 
-	/** Whether a Tokenizer built for `model` with `options` would count every message as this one does. */
+	/**
+	 * Whether a Tokenizer built for `model` with `options` would count every message as this one does: their
+	 * {@link countingKey}s are equal, the model's identity (which names the dialect another model's thinking is
+	 * demoted to) and its deployment-signature reading included.
+	 */
 	countsAlike(model: TokenizerModel | null | undefined, options?: TokenizerOptions): boolean {
-		return (
-			tokenizerEncodingForModel(model) === this.#encoding &&
-			sendsAudio(model) === this.#sendsAudio &&
-			videoBudget(model) === this.#videoBudget &&
-			snapcompact.frameBillingKey(snapcompact.frameBilling(model ?? undefined)) === this.frameBillingKey &&
-			reasoningReplayKey(model) === this.reasoningReplayKey &&
-			filtersReasoningHistory(model) === this.#filtersReasoningHistory &&
-			rebuiltThinkingTurns(model) === this.#rebuiltThinkingTurns &&
-			resolveThinkingReplayTokens(model ?? {}) === this.thinkingReplayTokens &&
-			ollamaChatDropsOwnThinking(model) === this.#dropsOllamaThinking &&
-			completionsDropsOwnThinking(model) === this.#dropsCompletionsThinking &&
-			opaqueReplayPolicy(model) === this.#opaqueReplayPolicy &&
-			(options?.nativeHistoryReplay ?? true) === this.nativeHistoryReplay
-		);
+		return tokenizerCountingKey(model, options) === this.countingKey;
 	}
 }

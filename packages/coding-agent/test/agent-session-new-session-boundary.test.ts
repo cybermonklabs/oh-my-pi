@@ -1,7 +1,8 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -9,6 +10,7 @@ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensi
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -407,6 +409,61 @@ describe("AgentSession.newSession boundary", () => {
 		}
 		expect(sessionManager.getSessionId()).not.toBe(previousSessionId);
 		expect(await forwardedEvents(agent, session, "after late failure")).toContain("message_end");
+	});
+
+	it("drops the outgoing conversation's candidate tokenizers when the successor file fails to write", async () => {
+		const { agent, session, sessionManager } = await createHarness();
+		// The session's maintenance, caught the first time a successful /new clears its caches.
+		let maintenance: SessionMaintenance | undefined;
+		const { clearConversationCaches } = SessionMaintenance.prototype;
+		const clear = spyOn(SessionMaintenance.prototype, "clearConversationCaches").mockImplementation(function (
+			this: SessionMaintenance,
+		) {
+			maintenance = this;
+			clearConversationCaches.call(this);
+		});
+		const { countMessage } = Tokenizer.prototype;
+		const count = spyOn(Tokenizer.prototype, "countMessage");
+		const ensureOnDisk = sessionManager.ensureOnDisk.bind(sessionManager);
+		const write = spyOn(sessionManager, "ensureOnDisk");
+		try {
+			expect(await session.newSession()).toBe(true);
+			if (!maintenance) throw new Error("/new did not clear the session's caches");
+			const fits: SessionMaintenance = maintenance;
+			const candidate = getBundledModel("anthropic", "claude-sonnet-4-5");
+			const used = new Set<Tokenizer>();
+			let current: AgentMessage | undefined;
+			count.mockImplementation(function (this: Tokenizer, ...args: Parameters<typeof countMessage>) {
+				if (args[0] === current && this !== agent.tokenizer) used.add(this);
+				return countMessage.apply(this, args);
+			});
+			/** The candidate tokenizer that counts a new message of the live conversation. */
+			const candidateTokenizer = (content: string): Tokenizer => {
+				used.clear();
+				current = { role: "user", content, timestamp: 1 };
+				agent.appendMessage(current);
+				expect(fits.contextFitsModel(candidate)).toBe(true);
+				expect(used.size).toBe(1);
+				return [...used][0];
+			};
+			const outgoing = candidateTokenizer("A message of the outgoing conversation.");
+			const history = agent.state.messages;
+			const outgoingId = sessionManager.getSessionId();
+			write.mockImplementation(async () => {
+				if (sessionManager.getSessionId() !== outgoingId) throw new Error("successor write refused");
+				await ensureOnDisk();
+			});
+			await expect(session.newSession()).rejects.toThrow("successor write refused");
+			// The reset emptied the same array in place, and the session-id sync after the write never ran.
+			expect(sessionManager.getSessionId()).not.toBe(outgoingId);
+			expect(agent.state.messages).toBe(history);
+			expect(agent.state.messages).toHaveLength(0);
+			expect(candidateTokenizer("A message of the successor conversation.")).not.toBe(outgoing);
+		} finally {
+			write.mockRestore();
+			count.mockRestore();
+			clear.mockRestore();
+		}
 	});
 
 	it("does not reattach agent subscriptions when dispose finishes while newSession awaits mode reconciliation", async () => {

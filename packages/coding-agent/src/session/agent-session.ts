@@ -19376,6 +19376,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#sessionGeneration = ++this.#sessionGenerationSequence;
 				this.#idleRecordsHeld = true;
 				this.agent.reset();
+				// With the reset, not at the session-id sync: a successor write that fails below skips that sync, and
+				// the emptied array would keep the outgoing conversation's candidate tokenizers.
+				this.#maintenance.clearConversationCaches();
 				this.#planReferenceSent = false;
 				this.#prunedTerminalFailure = undefined;
 				this.#settleDiscardedIrcRecords(this.#irc.clearPending());

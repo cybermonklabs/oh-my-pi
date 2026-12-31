@@ -13,6 +13,8 @@ import {
 	type StreamFn,
 	type ThinkingLevel,
 	Tokenizer,
+	type TokenizerOptions,
+	tokenizerCountingKey,
 } from "@oh-my-pi/pi-agent-core";
 import {
 	AGGRESSIVE_SHAKE_CONFIG,
@@ -482,6 +484,12 @@ const SNAPCOMPACT_POST_COMPACTION_TARGET = 0.6;
 /** Payload-shaped 413s share text patterns with overflow; trust the payload classification when local
  *  occupancy stays under this ceiling (≥10% headroom) and reported usage stays within the window (#9235). */
 const PAYLOAD_REJECTION_OCCUPANCY_CEILING = 0.9;
+
+/**
+ * Most candidate tokenizers a session keeps for one message array ({@link SessionMaintenance}'s fit checks): more
+ * than a fallback chain holds, so a chain's candidates each keep their counts from one model call to the next.
+ */
+const CANDIDATE_TOKENIZERS = 8;
 
 /** A speculation-produced compaction result, ready to commit at threshold. */
 interface ArmedSpeculation {
@@ -1031,6 +1039,20 @@ export class SessionMaintenance {
 		() => this.#host.sessionManager.bodyRevision,
 		assistantToolCallContent,
 	);
+	/**
+	 * The tokenizers that count for models that count unlike the active model ({@link #countingTokenizer}). A
+	 * Tokenizer keeps its per-message counts, so each is kept from one fit check to the next: each model call asks
+	 * whether a rate limit has another route, which judges the fit of the fallback candidates the router reaches, and
+	 * a new Tokenizer per check counted the whole history again each time. They are kept per message array of the
+	 * agent, so a new array (`replaceMessages`, whose dropped messages the agent's own tokenizer forgets) lets go of
+	 * all of them, as does {@link clearConversationCaches} (`/clear` and `/new` empty the agent's array in place),
+	 * and per {@link Tokenizer.countingKey}, so a model whose counting inputs change, in place too, gets another. At
+	 * most {@link CANDIDATE_TOKENIZERS} are kept per array, the one unused longest going first: each can hold
+	 * megabytes of counted text, and a session whose fallback chains change would otherwise keep every one. An
+	 * owner's in-place rewrite of a message still recounts (`invalidateMessageCache` bumps the version every
+	 * Tokenizer reads).
+	 */
+	#candidateTokenizers = new WeakMap<readonly AgentMessage[], Map<string, Tokenizer>>();
 	readonly #host: SessionMaintenanceHost;
 
 	get #model(): Model | undefined {
@@ -1059,6 +1081,32 @@ export class SessionMaintenance {
 
 	get #tokenizer() {
 		return this.#host.agent.tokenizer;
+	}
+
+	/**
+	 * The tokenizer that counts `model`'s requests with `options`: the active model's own when it counts alike,
+	 * else the one {@link #candidateTokenizers} keeps for its counting key over the agent's messages.
+	 */
+	#countingTokenizer(model: Model, options?: TokenizerOptions): Tokenizer {
+		const countingKey = tokenizerCountingKey(model, options);
+		const active = this.#tokenizer;
+		if (countingKey === active.countingKey) return active;
+		const history = this.#host.messages();
+		let byKey = this.#candidateTokenizers.get(history);
+		if (!byKey) {
+			byKey = new Map();
+			this.#candidateTokenizers.set(history, byKey);
+		}
+		let tokenizer = byKey.get(countingKey);
+		if (tokenizer) {
+			// Last in the map is the one used most recently.
+			byKey.delete(countingKey);
+		} else {
+			tokenizer = new Tokenizer(model, options);
+			if (byKey.size >= CANDIDATE_TOKENIZERS) byKey.delete(byKey.keys().next().value as string);
+		}
+		byKey.set(countingKey, tokenizer);
+		return tokenizer;
 	}
 
 	/**
@@ -3994,9 +4042,13 @@ export class SessionMaintenance {
 		this.clearCompactionFailure();
 	}
 
-	/** Releases what the passes keep of the history, once it is replaced or released. */
+	/**
+	 * Releases what the passes keep of the history, once it is replaced or released, and the tokenizers that counted
+	 * it for other models ({@link #candidateTokenizers}: `/clear` and `/new` empty the agent's array in place).
+	 */
 	clearConversationCaches(): void {
 		this.#prefixToolCalls.clear();
+		this.#candidateTokenizers = new WeakMap();
 	}
 
 	/** Forget that context could not get under the ceiling, so automatic compaction runs again. */
@@ -6302,9 +6354,9 @@ export class SessionMaintenance {
 		const tokenizerOptions = {
 			nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, this.#host.providerSessionState),
 		};
-		const tokenizer = this.#tokenizer.countsAlike(model, tokenizerOptions)
-			? this.#tokenizer
-			: new Tokenizer(model, tokenizerOptions);
+		// A history rebuilt for another compaction boundary below holds copies, each counted once while it lives, and
+		// the messages it keeps, whose counts the candidate's tokenizer shares with the live history.
+		const tokenizer = this.#countingTokenizer(model, tokenizerOptions);
 		const storedExcludedTokens = activeExcludedMessage
 			? tokenizer.countMessage(activeExcludedMessage, { excludeEncryptedReasoning: true })
 			: 0;
@@ -6386,7 +6438,7 @@ export class SessionMaintenance {
 		// the messages as they stand.
 		const biller = anchor && (this.#host.modelRegistry.find(anchor.provider, anchor.model) ?? this.#model);
 		const pricedMessages = biller ? this.#messagesAsRead(messages, branch, biller) : messages;
-		const pricedBy = biller && !this.#tokenizer.countsAlike(biller) ? new Tokenizer(biller) : this.#tokenizer;
+		const pricedBy = biller ? this.#countingTokenizer(biller) : this.#tokenizer;
 		let shift = 0;
 		for (const [index, sent] of sentMessages.entries()) {
 			let priced = pricedMessages[index]!;
@@ -7104,7 +7156,7 @@ export class SessionMaintenance {
 			let unfolded = snapcompact.viewWithoutFrames(entry.summary, archive, options);
 			// The original too: a frameless archive was sized for the window that compacted.
 			if (targetTokens !== undefined) {
-				const tokenizer = this.#tokenizer.countsAlike(model) ? this.#tokenizer : new Tokenizer(model);
+				const tokenizer = this.#countingTokenizer(model);
 				const keptText = (view: snapcompact.ArchiveView) =>
 					`${view.archive.textHead ?? ""}${view.archive.textTail ?? ""}`;
 				let chars = keptText(unfolded).length;
