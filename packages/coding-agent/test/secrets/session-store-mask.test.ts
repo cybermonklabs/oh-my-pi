@@ -1269,6 +1269,41 @@ describe("a cut of a held value", () => {
 		]);
 	});
 
+	it("leaves raw a part of an identifier that a held JSON document holds under a key that names no secret, such as a service account's e-mail, and masks a cut of a string under a key that names one", async () => {
+		const clientSecret = "cs_fixture_4kQm7xVt2RkL9pWz4NcB8hYd3FjS";
+		const appsDomain = ["apps", "googleusercontent", "com"].join(".");
+		const ymlKeyId = "9c1e5a77b0d243f68e2a4b19c7d05f3e8a6b2c41";
+		const account = JSON.stringify({
+			type: "service_account",
+			private_key_id: "71b4b03499065b5a921fca499bf24ac7c3ea0cde",
+			client_email: "deployer@acme-prod-417.iam.gserviceaccount.com",
+		});
+		const client = JSON.stringify({
+			installed: {
+				client_id: `fixture-client-0001-k3j4h5g6.${appsDomain}`,
+				client_secret: clientSecret,
+				redirect_uris: ["http://localhost"],
+			},
+		});
+		const fromEnv = maskerFor({ SERVICE_ACCOUNT_KEY: account, GOOGLE_CLIENT_SECRET_JSON: client }).snapshot(cwd);
+		const ymlAccount = JSON.stringify({
+			type: "service_account",
+			private_key_id: ymlKeyId,
+			client_email: "ci-runner@acme-ci-2201.iam.gserviceaccount.com",
+		});
+		await Bun.write(projectYml, ["- type: plain", `  content: '${ymlAccount}'`, "  friendlyName: gcp key"].join("\n"));
+		const fromYml = maskerFor({}).snapshot(cwd);
+		const email = "member: serviceAccount:builder@other-team-9.iam.gserviceaccount.com";
+		const clientId = `other app: fixture-client-0002-zzzzyyyy.${appsDomain}`;
+		expect({
+			env: [email, clientId, `a ${clientSecret.slice(0, 30)} b`].map(text => fromEnv.maskText(text)),
+			yml: [email, `a ${ymlKeyId.slice(4, 34)} b`].map(text => fromYml.maskText(text)),
+		}).toEqual({
+			env: [email, clientId, "a [REDACTED:env:GOOGLE_CLIENT_SECRET_JSON] b"],
+			yml: [email, "a [REDACTED:secrets.yml:GCPKEY] b"],
+		});
+	});
+
 	it("labels a source by its index when its name holds 24 characters of a held value, and by its name at 23", async () => {
 		const upper = CUT_VALUE.toUpperCase();
 		await Bun.write(
