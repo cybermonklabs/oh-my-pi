@@ -49,8 +49,9 @@
 #   --notes     write the complete release body: the previous release,
 #               automated-build information and candidate commit, each
 #               allow-listed drop with its reason, and new content-drops.md
-# Exit: 0 carried or allowed, 1 unallowed findings, 2 usage or git error, or a
-#       malformed allow-list or content-drops.md.
+# Exit: 0 carried or allowed, 1 unallowed findings, 2 usage or git error, a
+#       malformed allow-list or content-drops.md, or notes that are not UTF-8
+#       or are over GitHub's 125000-character limit for a release body.
 set -euo pipefail
 
 prev="" new="HEAD" upstream="upstream/main" allow="" notes=""
@@ -192,6 +193,12 @@ if [[ -n $notes ]]; then
 		if [[ -s $tmp/allowed ]]; then
 			echo "Deliberately not carried from it (.github/sami/carried-drops.txt):"
 			awk -F'\t' '{printf "- %s %s (%s): %s\n", $2, $3, $1, $4}' "$tmp/allowed"
+		elif [[ -s $tmp/content-body ]] && git merge-base --is-ancestor "$prev" "$new"; then
+			# The body below lists content that is not carried, so say
+			# where the commits are, not that they are carried.
+			echo "Every commit of it is in this release's history."
+		elif [[ -s $tmp/content-body ]]; then
+			echo "Every commit of it is in this release's history or has the same patch in it."
 		else
 			echo "Every commit of it is carried."
 		fi
@@ -202,6 +209,17 @@ if [[ -n $notes ]]; then
 			cat "$tmp/content-body"
 		fi
 	} >"$notes"
+	# GitHub refuses a release body over 125000 characters, and publish
+	# pushes the tag before it creates the release, so fail here, before any
+	# tag exists. Count characters (code points), not bytes: UTF-32 has four
+	# bytes per character in every locale. Notes that are not UTF-8 fail too:
+	# the release step reads body_path as UTF-8 and turns each bad byte into
+	# U+FFFD, so the release body would not be the attested file.
+	chars=$(iconv -f UTF-8 -t UTF-32LE <"$notes" | wc -c) ||
+		die "iconv could not read the notes ($notes) as UTF-8, so the release body would not be the attested file"
+	chars=$((chars / 4))
+	((chars <= 125000)) ||
+		die "the notes ($notes) are $chars characters, and GitHub takes a release body of at most 125000 characters: shorten $content_drops or the allow-list reasons"
 fi
 bad=$(wc -l <"$tmp/failed")
 if ((bad)); then

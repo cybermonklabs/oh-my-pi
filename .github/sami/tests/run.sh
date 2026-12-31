@@ -34,7 +34,13 @@
 #     lines publish_lint allows, so no if:, continue-on-error, body text or
 #     folded value gets in; the workflow names publish and its steps once and
 #     is written so that each line's indentation fixes its place in the YAML,
-#     so those steps are the ones GitHub reads (publish_lint, W73 to W88).
+#     so those steps are the ones GitHub reads (publish_lint, W73 to W88 and
+#     W92, the tag step moved after the release step).
+#   - sami-build.yml's carry and attest: carry's carry-check.sh --notes step,
+#     which fails on notes GitHub would refuse as a release body, is exactly
+#     the step notes_lint allows, with shell: bash; the step right after it
+#     uploads those notes as upload-notes; and attest needs carry, so the
+#     notes it attests passed the check (notes_lint, W93 to W100).
 #   - the candidate branch: every file that names the branch a candidate is
 #     pushed to names the same one (candidate_lint, cases C*).
 #   - the build seed: gate-seed.sh, against stubs of bazelisk and gh (its
@@ -2406,7 +2412,7 @@ cc_case() (
 	empty-body | blank-body | missing-without-content | inverse-without-content | \
 	named-revert-without-content | missing-with-content | inverse-with-content | \
 	named-revert-with-content | allowed-missing | allowed-inverse | \
-	patch-equivalent | bad-allow) ;;
+	patch-equivalent | patch-equivalent-with-content | ancestor-with-content | bad-allow) ;;
 	*) echo "unknown carry fixture: $mode" >&2; exit 2 ;;
 	esac
 	export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 TMPDIR="$w/tmp"
@@ -2440,7 +2446,7 @@ cc_case() (
 		git add source
 		git commit -qm 'Remove B' -m "This reverts commit $previous."
 		;;
-	patch-equivalent)
+	patch-equivalent | patch-equivalent-with-content)
 		git checkout -q --detach "$upstream"
 		echo 'upstream movement' >base
 		git add base
@@ -2552,6 +2558,18 @@ BODY
 		# the notes disclose the drop though no finding is made.
 		if grep -qE '^  (allowed|FAIL) ' "$w/check.log"; then echo 'unexpected whole-commit finding'; exit 1; fi
 		;;
+	ancestor-with-content)
+		# The previous release is an ancestor and the body lists content
+		# that is not carried: the notes claim history, not carriage.
+		grep -qxF "Every commit of it is in this release's history." "$w/notes"
+		;;
+	patch-equivalent-with-content)
+		grep -qxF "Every commit of it is in this release's history or has the same patch in it." "$w/notes"
+		;;
+	patch-equivalent)
+		# Without a body, nothing in the notes says that content is not carried.
+		grep -qxF 'Every commit of it is carried.' "$w/notes"
+		;;
 	esac
 	if [ "${#note_args[@]}" -gt 0 ]; then
 		[ "$(head -n 1 "$w/notes")" = "Previous release: $previous (${previous:0:12})." ]
@@ -2563,6 +2581,10 @@ BODY
 			# newlines (or none) included, and hold it once.
 			tail -c "$(($(wc -c <"$w/body")))" "$w/notes" >"$w/actual-body"
 			cmp "$w/body" "$w/actual-body"
+			if grep -qxF 'Every commit of it is carried.' "$w/notes"; then
+				echo 'the notes say every commit is carried above content that is not carried'
+				exit 1
+			fi
 			[ "$(grep -cF 'Old commit:' "$w/notes")" = 1 ]
 		elif grep -qF 'Old commit:' "$w/notes"; then
 			echo 'the notes hold a body that is not new in the --new commit'
@@ -2606,7 +2628,91 @@ ccrun CC-content-does-not-allow-named-revert 1 named-revert-with-content
 ccrun CC-legacy-allow-missing-still-works 0 allowed-missing
 ccrun CC-legacy-allow-inverse-still-works 0 allowed-inverse
 ccrun CC-legacy-patch-equivalence-still-works 0 patch-equivalent
+ccrun CC-content-notes-claim-history-not-carriage 0 ancestor-with-content
+ccrun CC-content-notes-patch-equivalent-claim-no-carriage 0 patch-equivalent-with-content
 ccrun CC-legacy-reason-required 2 bad-allow
+
+# GitHub refuses a release body over 125000 characters ("body is too long
+# (maximum is 125000 characters)"), and publish pushes the tag before it
+# creates the release. So carry-check.sh fails when the notes it writes are
+# over that limit. It counts characters (code points), not bytes or UTF-16
+# units: the padding is "é", two bytes and one character, after one U+1F600,
+# four bytes, one character and two UTF-16 units, so notes of exactly 125000
+# characters are more than 125000 bytes and more than 125000 UTF-16 units.
+# cc_size_case <dir> <0, 1 or invalid>: notes of exactly the limit plus 0 or 1
+# characters, or a padding byte that is not UTF-8.
+cc_size_case() (
+	set -e
+	w="$1" extra="$2" limit=125000
+	export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 TMPDIR="$w/tmp"
+	cd "$w/repo"
+	git -c init.defaultBranch=main init -q
+	git config user.email h@example.invalid
+	git config user.name harness
+	printf 'A\n' >source
+	git add source
+	git commit -qm upstream
+	upstream="$(git rev-parse HEAD)"
+	printf 'A\nB\nC\n' >source
+	git commit -qam 'Add B and C'
+	previous="$(git rev-parse HEAD)"
+	printf 'A\nC\n' >source
+	git commit -qam 'Remove only B'
+	base="$(git rev-parse HEAD)"
+	: >"$w/allow"
+	content=.github/sami/content-drops.md
+	chars() { iconv -f UTF-8 -t UTF-32LE "$1" | wc -c | awk '{print $1 / 4}'; }
+	# notes_with <n> [<byte>]: on base, commit a content-drops.md whose body
+	# pads with <n> "é" (and <byte>), and run carry-check.sh; its exit is $got.
+	notes_with() {
+		git checkout -q --detach "$base"
+		mkdir -p "$(dirname "$content")"
+		{
+			printf 'Previous release commit: %s\n\nPadding: \360\237\230\200 ' "$previous"
+			printf '%*s' "$1" '' | sed 's/ /é/g'
+			printf '%b\n' "${2:-}"
+		} >"$content"
+		git add "$content"
+		git commit -qm "Pad the notes with $1 characters"
+		if bash "$repo/.github/sami/carry-check.sh" --prev "$previous" --new HEAD --upstream "$upstream" --allow "$w/allow" --notes "$w/notes" >"$w/check.log" 2>&1; then got=0; else got=$?; fi
+		cat "$w/check.log"
+	}
+	notes_with 1
+	[ "$got" = 0 ]
+	fixed=$(($(chars "$w/notes") - 1))
+	if [ "$extra" = invalid ]; then
+		notes_with 1 '\377'
+		[ "$got" = 2 ] || { echo "expected exit 2, got $got"; exit 1; }
+		grep -qF 'could not read the notes' "$w/check.log"
+		exit 0
+	fi
+	notes_with $((limit + extra - fixed))
+	# The fixture is what it says: the notes are exactly limit + extra
+	# characters, more bytes than the limit and more UTF-16 units than it.
+	[ "$(chars "$w/notes")" = $((limit + extra)) ]
+	[ "$(wc -c <"$w/notes")" -gt "$limit" ]
+	[ "$(iconv -f UTF-8 -t UTF-16LE "$w/notes" | wc -c)" -gt $((2 * limit)) ]
+	if [ "$extra" = 0 ]; then
+		[ "$got" = 0 ] || { echo "expected exit 0, got $got"; exit 1; }
+	else
+		[ "$got" = 2 ] || { echo "expected exit 2, got $got"; exit 1; }
+		grep -qF "$((limit + extra)) characters" "$w/check.log"
+		grep -qF "$limit characters" "$w/check.log"
+	fi
+)
+ccsize() {
+	local name="$1" extra="$2" w out rc
+	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	w="$(mktemp -d "$scratch/carry.XXXXXX")"
+	mkdir -p "$w/repo/.github/sami" "$w/tmp"
+	out="$(cc_size_case "$w" "$extra" 2>&1)"
+	rc=$?
+	verdict "$name" 0 "$rc" '' "$out"
+	if [ "$rc" != 0 ]; then printf '%s\n' "$out" | sed 's/^/    | /'; fi
+}
+ccsize CC-notes-at-the-release-body-limit-pass 0
+ccsize CC-notes-over-the-release-body-limit-fail 1
+ccsize CC-notes-not-utf8-fail invalid
 
 # --- the jobs' caches -------------------------------------------------------------
 # cache_lint <workflow> <bun-install action> <bazel-cache action> <jobs>:
@@ -3283,6 +3389,139 @@ plint W85-flow-step-with-a-comment 1 '^the workflow has lines outside the form t
 plint W86-sequence-line-continues-a-value 1 '^the workflow has lines outside the form this lint reads line by line: \[2: a line continues the value above it:   - continued\]$' 's|^name: Build sami branch$|&\n  - continued|'
 plint W87-alias-in-a-flow-collection 1 '^the workflow has lines outside the form this lint reads line by line: \[2: anchor, alias, tag or indicator in a flow collection: env2: \{A: &shared value, B: \*shared\}\]$' 's|^name: Build sami branch$|&\nenv2: {A: \&shared value, B: *shared}|'
 plint W88-run-posts-a-release-through-gh-api 1 '^the workflow names action-gh-release 1 times, not once, or writes a release through gh or the REST API$' 's|^          body_path: \${{ steps\.verify\.outputs\.notes_path }}$|&\n      - run: gh api -X POST repos/o/r/releases -f tag_name=x|'
+# The tag step moved after the release step: the release API would make the
+# tag at the default branch, and the tag step would then pass over it or stop.
+plint W92-publish-releases-before-the-tag-step 1 '^publish has no step before its release step that is exactly the tag step this lint allows, so the release could be made without the tag at the built commit: $' '/^      - name: Tag the verified commit over SSH$/,/^        run: bash \.github\/sami\/push-release-tag\.sh$/{H;d;};/^          body_path: \${{ steps\.verify\.outputs\.notes_path }}$/{p;x;s/^\n//;}'
+
+# notes_lint <workflow>: the notes that attest signs, and that publish later
+# takes as the release body, are the file that carry's check wrote and
+# passed. carry-check.sh with --notes writes the notes, and fails on a
+# finding, on notes that are not valid UTF-8 and on notes over the 125000
+# characters that GitHub takes as a release body (the CC-notes-* cases).
+# carry's next step uploads that file, and attest downloads it by that step's
+# artifact id (W60). So the size check runs before attest, and a body that
+# GitHub would refuse fails the candidate run, before publish pushes a tag.
+# The lint holds carry's check step and its upload step to exactly the lines
+# below, the action's commit pin aside, with the upload step right after the
+# check step: a step between them could rewrite the file, and a
+# continue-on-error on the check or an if: such as always() on the upload
+# would upload notes that the check refused. The check step names shell:
+# bash, which runs its block with -e and pipefail whatever a defaults key
+# says: under a defaults shell of `bash {0}` the block would go on past a
+# failed check, and the step would pass. It holds attest's needs to
+# exactly the line below, so attest runs only after carry passed (cache_lint
+# holds attest's if: to one with no status function). It reads the workflow
+# through yaml_lines, as publish_lint does, and takes each step's lines from
+# the workflow itself, without blank and comment-only lines, so the text of
+# a run block is compared too.
+carry_check_step='      - name: Check carriage against the newest v*-sami.* tag
+        shell: bash
+        run: |
+          bash .github/sami/carry-check.sh --new HEAD --upstream upstream/main --notes "$RUNNER_TEMP/carry-notes.md"
+          cat "$RUNNER_TEMP/carry-notes.md" >>"$GITHUB_STEP_SUMMARY"'
+carry_upload_step='      - name: Upload the release notes
+        id: upload-notes
+        uses: actions/upload-artifact@<commit>
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/carry-notes.md
+          if-no-files-found: error'
+attest_needs='    needs: [carry, release_binary]'
+notes_lint() {
+	local wf="$1" rc=0 d j n end k a b chk up s
+	d="$(mktemp -d "$scratch/notes.XXXXXX")"
+	yaml_lines "$wf" >"$d/lines.tsv"
+	if grep -q '^BAD' "$d/lines.tsv"; then
+		echo "the workflow has lines outside the form this lint reads line by line: $(grep '^BAD' "$d/lines.tsv" | cut -f 2- | awk -F'\t' '{ printf "%s[%s: %s: %s]", (NR > 1 ? " " : ""), $1, $2, $3 }')"
+		return 1
+	fi
+	for j in carry attest; do
+		n="$(cut -f 2- "$d/lines.tsv" | awk -v j="  $j:" '/^[^ ]/ { root = $0 } $0 == j { n++; if (root != "jobs:") n += 100 } END { print n + 0 }')"
+		if [ "$n" != 1 ]; then
+			echo "the workflow does not name $j exactly once, under jobs: ($n)"
+			return 1
+		fi
+	done
+	# carry's structure lines, numbered as in the workflow, and the number of
+	# the first line after the job.
+	awk -F'\t' '$2 == "  carry:" { on = 1; next } on { match($2, /^ */); if (RLENGTH <= 2) exit; print }' "$d/lines.tsv" >"$d/carry.tsv"
+	end="$(awk -F'\t' '$2 == "  carry:" { on = 1; next } on { match($2, /^ */); if (RLENGTH <= 2) { print $1; exit } }' "$d/lines.tsv")"
+	[ -n "$end" ] || end="$(awk 'END { print NR + 1 }' "$wf")"
+	n="$(grep -c $'\t    steps:$' "$d/carry.tsv" || true)"
+	if [ "$n" != 1 ]; then
+		echo "carry has $n lines [    steps:], not 1"
+		return 1
+	fi
+	# One file per carry step: its lines from the workflow, the upload action's
+	# pin and the comment after it written as <commit>.
+	awk -F'\t' -v end="$end" '
+		{ match($2, /^ */); ind = RLENGTH }
+		ind == 4 { if (s) print s "\t" $1; s = ""; on = ($2 == "    steps:"); next }
+		on && ind == 6 && $2 ~ /^      - / { if (s) print s "\t" $1; s = $1 }
+		END { if (s) print s "\t" end }
+	' "$d/carry.tsv" >"$d/steps.tsv"
+	k=0
+	while IFS=$'\t' read -r a b; do
+		k=$((k + 1))
+		awk -v a="$a" -v b="$b" 'NR >= a && NR < b && !/^ *(#.*)?$/' "$wf" |
+			sed -E 's/^(        uses: actions\/upload-artifact@)[0-9a-f]{40}( +#.*)?$/\1<commit>/' >"$d/$k.yml"
+	done <"$d/steps.tsv"
+	chk=''
+	for s in $(seq 1 "$k"); do
+		if [ "$(cat "$d/$s.yml")" = "$carry_check_step" ]; then
+			chk="$s"
+			break
+		fi
+	done
+	if [ -z "$chk" ]; then
+		s="$(grep -l 'carry-check\.sh' "$d"/[0-9]*.yml 2>/dev/null | head -n 1 || true)"
+		echo "carry has no step that is exactly the check step this lint allows, so the notes it uploads need not be ones carry-check.sh passed: ${s:+$(step_diff "$carry_check_step" "$s")}"
+		rc=1
+	fi
+	up="$(grep -lxF '        id: upload-notes' "$d"/[0-9]*.yml 2>/dev/null | sed 's|.*/||; s|\.yml$||' | sort -n)"
+	n="$(printf '%s' "$up" | grep -c . || true)"
+	if [ "$n" != 1 ]; then
+		echo "carry has $n steps with [        id: upload-notes], not 1"
+		return 1
+	fi
+	if [ "$(cat "$d/$up.yml")" != "$carry_upload_step" ]; then
+		echo "carry's upload-notes step is not exactly the one this lint allows: $(step_diff "$carry_upload_step" "$d/$up.yml")"
+		rc=1
+	fi
+	if [ -n "$chk" ] && [ "$up" != $((chk + 1)) ]; then
+		echo "carry's upload-notes step is step $up, not the step right after its check step (step $chk), so the file it uploads need not be the one the check passed"
+		rc=1
+	fi
+	s="$(awk -F'\t' '$2 == "  attest:" { on = 1; next } on { match($2, /^ */); if (RLENGTH <= 2) exit; if ($2 ~ /^    needs:/) print $2 }' "$d/lines.tsv")"
+	if [ "$s" != "$attest_needs" ]; then
+		echo "attest's needs is not exactly [$attest_needs], so attest could run when carry's check failed: $(printf '%s\n' "${s:-none}" | awk '{ printf "%s[%s]", (NR > 1 ? " " : ""), $0 }')"
+		rc=1
+	fi
+	if [ "$rc" = 0 ]; then
+		echo "carry: its check step runs carry-check.sh --notes, and the step right after it uploads that file as upload-notes, each exactly the step this lint allows; attest needs carry"
+	fi
+	return "$rc"
+}
+# nlint <name> <want> <message regex> <sed for sami-build.yml>: notes_lint on
+# the repository's workflow, edited by the sed script (an empty one leaves it
+# as it is).
+nlint() {
+	local name="$1" want="$2" msg="$3" w out rc
+	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	w="$(mktemp -d "$scratch/nlint.XXXXXX")"
+	sed -e "${4:-p;d}" "$repo/.github/workflows/sami-build.yml" >"$w/sami-build.yml"
+	out="$(notes_lint "$w/sami-build.yml" 2>&1)"
+	rc=$?
+	verdict "$name" "$want" "$rc" "$msg" "$out"
+}
+nlint W93-carry-checks-the-notes-then-uploads-them 0 '^carry: its check step runs carry-check\.sh --notes, and the step right after it uploads that file as upload-notes' ''
+nlint W94-carry-uploads-the-notes-before-the-check 1 "^carry's upload-notes step is step 4, not the step right after its check step \\(step 5\\)" '/^  carry:$/,/^  version:$/{/^      - name: Check carriage against the newest v\*-sami\.\* tag$/,/GITHUB_STEP_SUMMARY"$/{H;d;};/^          if-no-files-found: error$/{p;x;s/^\n//;};}'
+nlint W95-carry-check-continue-on-error 1 "^carry has no step that is exactly the check step this lint allows, so the notes it uploads need not be ones carry-check\\.sh passed: \\[\\+ {9}continue-on-error: true\\]$" 's|^      - name: Check carriage against the newest v\*-sami\.\* tag$|&\n        continue-on-error: true|'
+nlint W96-carry-upload-runs-after-a-failed-check 1 "^carry's upload-notes step is not exactly the one this lint allows: \\[\\+ {9}if: \\\$\\{\\{ always\\(\\) \\}\\}\\]$" 's|^        id: upload-notes$|&\n        if: ${{ always() }}|'
+nlint W97-carry-step-between-check-and-upload 1 "^carry's upload-notes step is step 6, not the step right after its check step \\(step 4\\)" 's|^          cat "\$RUNNER_TEMP/carry-notes\.md" >>"\$GITHUB_STEP_SUMMARY"$|&\n      - run: printf x >>"$RUNNER_TEMP/carry-notes.md"|'
+nlint W98-carry-check-without-the-notes-flag 1 "^carry has no step that is exactly the check step this lint allows, so the notes it uploads need not be ones carry-check\\.sh passed: \\[- {11}bash .* --notes .*\\] \\[\\+ {11}bash \\.github/sami/carry-check\\.sh --new HEAD --upstream upstream/main\\]$" 's| --notes "\$RUNNER_TEMP/carry-notes\.md"$||'
+nlint W99-attest-needs-without-carry 1 "^attest's needs is not exactly \\[    needs: \\[carry, release_binary\\]\\], so attest could run when carry's check failed: \\[    needs: \\[release_binary\\]\\]$" 's/^    needs: \[carry, release_binary\]$/    needs: [release_binary]/'
+nlint W100-carry-check-shell-not-pinned 1 "^carry has no step that is exactly the check step this lint allows, so the notes it uploads need not be ones carry-check\\.sh passed: \\[- {9}shell: bash\\]$" '/^      - name: Check carriage against the newest v\*-sami\.\* tag$/,/GITHUB_STEP_SUMMARY"$/{/^        shell: bash$/d;}'
 
 # --- the candidate branch's name -------------------------------------------------
 # candidate_lint <dir>: every place that names the branch a release candidate
@@ -3994,7 +4233,7 @@ EOF
 		SEED_DIR="$dir" SEED_ARCHIVE="$archive" OMP_BAZEL_RC="$rcf" \
 		bash --noprofile --norc "$seed_sh" build //crates/... 2>&1)"
 	rc=$?
-	out+=$'\n'"step outputs: $(tr '\n' ' ' <"$w/build.out" 2>/dev/null)"
+	out+=$'\n'"step outputs: $(tr '\n' ' ' 2>/dev/null <"$w/build.out")"
 	if [ -f "$archive" ]; then
 		# The number the step published must be the archive's own, in its log and
 		# in its output, not a number of the right shape: every reader checks the
