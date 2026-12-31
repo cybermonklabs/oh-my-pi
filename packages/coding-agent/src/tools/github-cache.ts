@@ -605,13 +605,18 @@ export function invalidateAllForRepo(repo?: string): void {
 	});
 }
 
-/** Drop live PR rows after a push, leaving issues and retained snapshots alone. */
+/**
+ * Drop live PR and MR view rows after a push, leaving issues and retained snapshots alone. Diff rows
+ * stay: one answers only while the live revision probe matches it, so a push that moves the head or
+ * the base fetches the diff again, and a push that does not leaves a large diff's single fetch alone.
+ */
 export function invalidatePullRequestsForRepo(repo: string): void {
 	invalidateRows("invalidatePullRequestsForRepo", db => {
 		const [ghRepo, glRepo] = repoForms(repo);
-		db.query(
-			"DELETE FROM github_view_cache WHERE (repo = ? AND kind IN ('pr', 'pr-diff')) OR (repo = ? AND kind IN ('mr', 'mr-diff'))",
-		).run(ghRepo, glRepo);
+		db.query("DELETE FROM github_view_cache WHERE (repo = ? AND kind = 'pr') OR (repo = ? AND kind = 'mr')").run(
+			ghRepo,
+			glRepo,
+		);
 		db.query("DELETE FROM github_forge_index WHERE repo = ? AND kind = 'pr'").run(ghRepo);
 	});
 }
