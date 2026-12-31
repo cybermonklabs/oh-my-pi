@@ -1424,7 +1424,22 @@ fn expand(
 			&& index.is_none()
 			&& let Some(top) = state::scope_count(&k.root, vp).checked_sub(1)
 		{
-			let var = prefix_var(&value);
+			let mut var = prefix_var(&value);
+			// zsh: a prefix assignment to a name a hiding local binds
+			// (`local -h PATH=$B; PATH=$C p`) assigns that ordinary
+			// parameter, not the special: the search and `$path` read past
+			// it as past the local (zsh 5.9 runs the caller's `$A/p`), and
+			// it empties no hash table.
+			if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+				match state::hidden_local(&k.root, cx.store, vp, &name) {
+					Ok(true) => var.attrs = var.attrs.with(Attrs::ZSH_ORDINARY),
+					Ok(false) => {},
+					Err(err) => {
+						k.fail(err);
+						return Some(Flow::Discard(1));
+					},
+				}
+			}
 			for &other in prompt_siblings(vp.mode.dialect() == crate::bash::ids::Dialect::Zsh, &name) {
 				state::scope_set(&mut k.root, cx.store, vp, top, other, Some(var.clone()));
 			}
@@ -2424,6 +2439,25 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 				.assigns
 				.iter()
 				.any(|(n, _)| n.as_slice() == b"path" || builtins::resets_hash(platform, n));
+		// One a hiding local takes (`local -h PATH`; its temporary is
+		// ordinary, as the local is) changes no search.
+		let flushes = flushes && {
+			let names: Vec<BString> = st(vp).assigns.iter().map(|(n, _)| n.clone()).collect();
+			let mut any = false;
+			for n in names {
+				if n.as_slice() == b"path" || builtins::resets_hash(platform, &n) {
+					match state::hidden_local(&k.root, cx.store, vp, &n) {
+						Ok(true) => {},
+						Ok(false) => any = true,
+						Err(err) => {
+							k.fail(err);
+							return Some(Flow::Discard(1));
+						},
+					}
+				}
+			}
+			any
+		};
 		if flushes && let Err(err) = builtins::flush_hash(&mut k.root, cx.store, vp) {
 			k.fail(err);
 			return Some(Flow::Discard(1));
@@ -2473,7 +2507,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 					let path = if std_path {
 						BString::from(probe::standard_path(k.engine.config().platform))
 					} else {
-						state::lookup(&k.root, cx.store, vp, b"PATH")
+						state::lookup_special(&k.root, cx.store, vp, b"PATH")
 							.ok()
 							.flatten()
 							.and_then(|v| v.as_scalar().map(BString::from))
@@ -2629,6 +2663,30 @@ fn scope_vars(
 		vars.insert(name.clone(), Some(var));
 	}
 	vars
+}
+
+/// zsh: a call's prefix assignment to a name a hiding local binds
+/// (`local -h PATH=$B; PATH=$C g`) stays that ordinary parameter in the
+/// function's scope, as its temporary is ([`lookup`]): `g`'s search and
+/// `$path` read the special past it (zsh 5.9 runs the caller's `$A/p`).
+fn ordinary_temps(
+	k: &Kernel,
+	cx: &mut Cx<'_>,
+	vp: &Vproc,
+	zsh: bool,
+	vars: &mut VarMap,
+) -> Result<(), StoreError> {
+	if !zsh {
+		return Ok(());
+	}
+	for (name, var) in vars.iter_mut() {
+		if let Some(var) = var
+			&& state::hidden_local(&k.root, cx.store, vp, name)?
+		{
+			var.attrs = var.attrs.with(Attrs::ZSH_ORDINARY);
+		}
+	}
+	Ok(())
 }
 
 /// The other names of the zsh prompt special `name` ([`PROMPT_GROUPS`]);
@@ -3618,9 +3676,13 @@ fn call_function(
 	let zsh = vp.mode.dialect() == crate::bash::ids::Dialect::Zsh;
 	let s = st(vp);
 	let args = s.argv[1..].to_vec();
-	let vars = scope_vars(zsh, &s.values, &s.assigns);
+	let mut vars = scope_vars(zsh, &s.values, &s.assigns);
 	s.waiting = Some(Awaited::Frame);
 	s.stage = Stage::Await;
+	if let Err(err) = ordinary_temps(k, cx, vp, zsh, &mut vars) {
+		k.fail(err);
+		return Some(Flow::Discard(1));
+	}
 	let trace_once = attrs.contains(Attrs::ZSH_TRACE_ONCE);
 	let callee = Callee { name, body, mode, sticky, file, traced, trace_once, warn_nested };
 	let call = Call { args, vars, line, node: op.node, depth, argzero: None };
@@ -3814,9 +3876,13 @@ fn ksh_autoload(
 	let zsh = vp.mode.dialect() == crate::bash::ids::Dialect::Zsh;
 	let s = st(vp);
 	let args = s.argv[1..].to_vec();
-	let vars = scope_vars(zsh, &s.values, &s.assigns);
+	let mut vars = scope_vars(zsh, &s.values, &s.assigns);
 	s.waiting = Some(Awaited::Frame);
 	s.stage = Stage::Await;
+	if let Err(err) = ordinary_temps(k, cx, vp, zsh, &mut vars) {
+		k.fail(err);
+		return Some(Flow::Discard(1));
+	}
 	let callee = Callee {
 		name: BString::from(name),
 		body,
@@ -6755,7 +6821,7 @@ fn zsh_refused(
 			} else if prog.starts_with(b"/") {
 				None
 			} else {
-				let search = state::lookup(&k.root, cx.store, vp, b"PATH")
+				let search = state::lookup_special(&k.root, cx.store, vp, b"PATH")
 					.ok()
 					.flatten()
 					.and_then(|v| v.as_scalar().map(BString::from))
