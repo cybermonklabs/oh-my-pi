@@ -34,6 +34,8 @@ export function seanceIsolationOptions(cwd: string) {
 		inheritedSessionAgents: undefined,
 		contextFiles: [],
 		skills: [],
+		// No reload hook either: `/reload tree` would fold the parent's rules, context files and skills into a consult.
+		inheritContext: undefined,
 		workspaceTree: {
 			rootPath: cwd,
 			rendered: "",

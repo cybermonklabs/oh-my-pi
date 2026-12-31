@@ -138,9 +138,20 @@ function peersByProject(peers: MeshPeer[], own: string | undefined, now: number)
 function crossInstanceEnabled(context?: ResolveContext): boolean {
 	const session = context?.session;
 	const settings = session?.settings ?? context?.settings;
+	// A seance consult reads only its source's saved outputs, never another instance's agents.
+	if (session?.seanceSourceArtifactsDir) return false;
 	if (settings === undefined || !cfgTaskCrossInstance.get(settings)) return false;
 	// A subagent with `task.peerMessaging` off gets no peer roster either: it coordinates only through its result.
 	return session === undefined || !isSubagentToolSession(session) || cfgTaskPeerMessaging.get(settings);
+}
+
+/**
+ * The registry whose agents `agent://` answers for: the caller's. A seance consult gets none: the live agents of the
+ * process that hosts it (its main agent included) are not part of the saved session it consults.
+ */
+function callerRegistry(context: ResolveContext | undefined): AgentRegistryApi | undefined {
+	if (context?.session?.seanceSourceArtifactsDir) return undefined;
+	return context?.agentRegistry ?? AgentRegistry.global();
 }
 
 function decodeSegment(segment: string): string {
@@ -429,9 +440,9 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (outputId === "all" || hasPathExtraction(url)) return null;
 		if (crossInstanceEnabled(context) && (outputId === "peers" || /^\d+$/.test(outputId))) return null;
 		const { dirs, root, storage } = await this.#outputScope(context);
-		const registry = context?.agentRegistry ?? AgentRegistry.global();
-		const ref = registry.get(outputId);
-		if (ref && isTranscriptRefInScope(ref, root, storage) && isSuperseded(registry, outputId)) return null;
+		const registry = callerRegistry(context);
+		const ref = registry?.get(outputId);
+		if (registry && ref && isTranscriptRefInScope(ref, root, storage) && isSuperseded(registry, outputId)) return null;
 		if (dirs.length === 0) return null;
 		const foundPath = (await this.#findOutput(dirs, outputId)).foundPath;
 		return foundPath && !(await isBlankFile(foundPath)) ? foundPath : null;
@@ -549,7 +560,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		}
 		const crossInstance = crossInstanceEnabled(context);
 		if (crossInstance && outputId === "peers") return this.#resolvePeers(url);
-		const registry = context?.agentRegistry ?? AgentRegistry.global();
+		const registry = callerRegistry(context);
 		const pid = crossInstance ? pidTarget(url) : undefined;
 		if (pid && !pid.local) return this.#resolvePeer(url, pid);
 		return this.#resolveOutput(url, {
