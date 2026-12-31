@@ -482,8 +482,8 @@ mod filter {
 	};
 
 	use jaq_core::{
-		Ctx, DataT, Error as CoreError, Exn, RunPtr, Vars, box_iter::box_once, compile, data, load,
-		native,
+		Ctx, DataT, Error as CoreError, Exn, RunPtr, ValR, Vars, box_iter::box_once, compile, data,
+		load, native,
 	};
 	use jaq_std::{
 		ValT as _,
@@ -503,12 +503,54 @@ mod filter {
 		type Data<'a> = &'a Data<'a>;
 		type V<'a> = Val;
 
+		const CHECK_ADD: bool = true;
 		const CHECK_CANCELLATION: bool = true;
+		const CHECK_COLLECT: bool = true;
 
+		/// A cancel, or a holder past the input limit
+		/// ([`read::Position::over`]): the run stops, also inside a `try`.
 		fn cancelled(data: &Self::Data<'_>) -> bool {
-			data.session.cancelled()
+			data.session.stopped()
 		}
 
+		/// An array the filter builds (`[f]`, such as `[inputs]`) holds its
+		/// values: what each takes kept ([`read::kept_size`]) counts, and past
+		/// the input limit the array fails with the named error. The run then
+		/// stops ([`read::Position::over`]) and ends with jq's status for a
+		/// system error, 2, also when a `try` caught the error.
+		fn collect<'a>(
+			data: &Self::Data<'a>,
+			held: &mut usize,
+			value: &Self::V<'a>,
+		) -> Result<(), CoreError<Self::V<'a>>> {
+			let limit = data.session.input.limit;
+			*held = held.saturating_add(read::kept_size(value, limit));
+			over_limit(data.session, *held, limit)
+		}
+
+		/// A sum `+` or `+=` returns may be kept and grown again (`reduce
+		/// inputs as $x ([]; . + [$x])`), so what it takes kept counts
+		/// ([`read::sum_size`]): past the input limit the sum fails as
+		/// [`Kind::collect`] fails.
+		fn add<'a>(data: &Self::Data<'a>, l: Self::V<'a>, r: Self::V<'a>) -> ValR<Self::V<'a>> {
+			let before = read::length(&l).max(read::length(&r));
+			let sum = (l + r)?;
+			let limit = data.session.input.limit;
+			match read::sum_size(before, &sum, limit) {
+				Some(size) => over_limit(data.session, size, limit).map(|()| sum),
+				None => Ok(sum),
+			}
+		}
+	}
+
+	/// The error of a value that takes `size` kept, past `limit`: the run then
+	/// stops ([`read::Position::over`]) and ends with jq's status for a system
+	/// error, 2, also when a `try` caught the error.
+	fn over_limit(session: &Session, size: usize, limit: usize) -> Result<(), CoreError<Val>> {
+		crate::held::check_limit(size, limit).map_err(|error| {
+			session.input.over.set(Some(error));
+			CoreError::str(error)
+		})
 	}
 
 	/// What natives see while a filter runs.
@@ -677,6 +719,8 @@ def tonumber: tonumber_;
 		lib_dirs: Vec<PathBuf>,
 		/// directory of the program file, or the working directory (`PROGRAM_ORIGIN`)
 		origin:   PathBuf,
+		/// The input limit: a module or data file past it fails to load.
+		limit:    usize,
 	}
 
 	fn defs() -> impl Iterator<Item = load::parse::Def<&'static str>> {
@@ -721,6 +765,7 @@ def tonumber: tonumber_;
 		code: &str,
 		vars: &[String],
 		paths: &[PathBuf],
+		limit: usize,
 	) -> Result<Program, Vec<FileReports>> {
 		use compile::Compiler;
 		use load::{Arena, Const, File, Loader, import};
@@ -730,13 +775,13 @@ def tonumber: tonumber_;
 		let origin = omp_vfs::parent_path(path).filter(|p| !p.as_os_str().is_empty());
 		let origin = origin.unwrap_or(Path::new("."));
 		let origin = fs.canonicalize(origin).unwrap_or_else(|_| origin.to_path_buf());
-		let linker = Linker { fs: fs.clone(), lib_dirs: lib_dirs.to_vec(), origin };
+		let linker = Linker { fs: fs.clone(), lib_dirs: lib_dirs.to_vec(), origin, limit };
 
 		let vars: Vec<_> = vars.iter().map(|v| format!("${v}")).collect();
 		let arena = Arena::default();
 		let read = |import: load::Import<PathBuf>| -> Result<File<String, PathBuf>, String> {
 			let path = find_import(&linker, &import, ".jq")?;
-			let code = fs.read_to_string(&path).map_err(|e| e.to_string())?;
+			let code = read::load_text(fs, &path, limit).map_err(|e| e.to_string())?;
 			Ok(File { code, path })
 		};
 		// The embedded registry replaces jaq-std's hard-coded builtin list.
@@ -753,7 +798,7 @@ def tonumber: tonumber_;
 		let mut vals = Vec::new();
 		if let Err(errs) = import(&modules, |p| {
 			let path = find_import(&linker, &p, ".json")?;
-			let data = read::json_array(fs, &path);
+			let data = read::json_array(fs, &path, limit);
 			vals.push(data.map_err(|e| format!("jq: error loading data file {}: {e}", path.display()))?);
 			Ok(())
 		}) {
@@ -800,7 +845,9 @@ def tonumber: tonumber_;
 		let rel = validate_relpath(&name).map_err(CoreError::str)?;
 		let path = find_lib(linker, rel, linker.lib_dirs.iter().map(|p| Some(p.as_path())), None, ".jq")
 			.map_err(CoreError::str)?;
-		let Ok(code) = linker.fs.read_to_string(&path) else { return Ok(Val::Null) };
+		let Ok(code) = read::load_text(&linker.fs, &path, linker.limit) else {
+			return Ok(Val::Null);
+		};
 		let fname = path.to_string_lossy();
 		let Ok(meta) = load::module_meta(&code, &fname) else { return Ok(Val::Null) };
 
@@ -940,7 +987,8 @@ def tonumber: tonumber_;
 	/// `process` gets the outputs of each input and may stop the run, and
 	/// `parse_error` each input that failed to parse. `stop` is checked before
 	/// each input is read (jq's `jq_util_input_errors`). Returns a read
-	/// failure other than a parse error, which ends the run.
+	/// failure other than a parse error, which ends the run, or the limit a
+	/// holder passed ([`read::Position::over`]), which ends it too.
 	///
 	/// This function cannot return an `Iterator` because it creates an `RcIter`.
 	pub(crate) fn run(
@@ -965,20 +1013,27 @@ def tonumber: tonumber_;
 				message
 			})
 		}));
+		// A holder past the limit stopped the run: its error is the run's
+		// failure, reported once, not as an error of the filter.
+		let failed = || {
+			read_error
+				.take()
+				.or_else(|| session.input.over.get().map(io::Error::from))
+		};
 		let filter = &program.filter;
 		let data = Data { lut: &filter.lut, inputs: &iter, session, linker: &program.linker };
 		let ctx = Ctx::<Kind>::new(&data, Vars::new(vars.iter().cloned()));
 		let mut run = |input| {
 			let outputs = filter.id.run((ctx.clone(), input)).map(|r| r.map_err(Error::from));
-			process(&mut outputs.take_while(|_| !session.cancelled()))
+			process(&mut outputs.take_while(|_| !session.stopped()))
 		};
 
 		if null_input {
 			let _ = run(Val::Null);
-			return read_error.take();
+			return failed();
 		}
 		let mut inputs = data.inputs;
-		while !stop() && !session.cancelled() {
+		while !stop() && !session.stopped() {
 			let Some(item) = inputs.next() else { break };
 			let flow = match item {
 				Ok(input) => run(input),
@@ -991,7 +1046,7 @@ def tonumber: tonumber_;
 				break;
 			}
 		}
-		read_error.take()
+		failed()
 	}
 
 	/// The compile errors of one file, displayed as jq reports them, one
@@ -1092,7 +1147,7 @@ def tonumber: tonumber_;
 mod read {
 	use std::{
 		cell::{Cell, RefCell},
-		io::{self, BufRead, Read},
+		io::{self, BufRead},
 		path::Path,
 		rc::Rc,
 	};
@@ -1101,15 +1156,42 @@ mod read {
 	use omp_vfs::BlockingFs;
 
 	use super::{Cli, Val};
+	use crate::held;
 
-	/// Read a whole file through the injected filesystem into owned bytes.
+	/// Read a whole file through the injected filesystem into owned bytes:
+	/// input held, so past `limit` bytes the read fails ([`held::TooLong`]).
+	/// A directory fails with `EISDIR` on every platform (`directory_error`).
 	///
 	/// Never memory-mapped: jq runs inside the host process, where a concurrent
 	/// truncation of a mapped file would SIGBUS the whole host.
-	pub fn load_file(fs: &BlockingFs, path: &Path) -> io::Result<Vec<u8>> {
-		let mut bytes = Vec::new();
-		fs.open(path)?.read_to_end(&mut bytes)?;
-		Ok(bytes)
+	pub fn load_file(fs: &BlockingFs, path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+		held::read_file(fs, path, limit).map_err(|e| directory_error(fs, path, e))
+	}
+
+	/// `error`, from a failed load of `path` through `fs`, as the `EISDIR`
+	/// Unix gives when Windows refused the open because `path` is a directory:
+	/// `CreateFileW` opens no directory without `FILE_FLAG_BACKUP_SEMANTICS`
+	/// and fails with `ERROR_ACCESS_DENIED`. Unix opens a directory to read
+	/// only when the caller may list it, so the error reads as `EISDIR` only
+	/// when the directory opens as one. A provider's refusal keeps its
+	/// meaning, as do other errors and every error on another platform.
+	fn directory_error(fs: &BlockingFs, path: &Path, error: io::Error) -> io::Error {
+		if cfg!(windows)
+			&& error.kind() == io::ErrorKind::PermissionDenied
+			&& fs.is_native_local(path)
+			&& fs.open_dir(path, true).is_ok()
+		{
+			return io::Error::new(io::ErrorKind::IsADirectory, "Is a directory");
+		}
+		error
+	}
+
+	/// A whole text file (a module's source), held as [`load_file`] holds
+	/// it, and checked for UTF-8 as `BlockingFs::read_to_string` checks it.
+	pub fn load_text(fs: &BlockingFs, path: &Path, limit: usize) -> io::Result<String> {
+		String::from_utf8(load_file(fs, path, limit)?).map_err(|_| {
+			io::Error::new(io::ErrorKind::InvalidData, "stream did not contain valid UTF-8")
+		})
 	}
 
 	pub fn invalid_data(e: impl std::error::Error + Send + Sync + 'static) -> std::io::Error {
@@ -1117,16 +1199,45 @@ mod read {
 	}
 
 	/// The values of a JSON file as one array (`--slurpfile`, data modules),
-	/// read like jq's `jv_load_file`; a parse error's text is jq's message.
-	pub fn json_array(fs: &BlockingFs, path: &Path) -> io::Result<Val> {
-		let bytes = load_file(fs, path)?;
-		let vals = jaq_json::read::parse_file(&bytes).map_err(invalid_data)?;
+	/// read like jq's `jv_load_file` (jaq-json's `parse_file`): in chunks of
+	/// 4096 bytes, each completed to a whole UTF-8 sequence, failing on the
+	/// first error, whose text is jq's message. The file's text and the
+	/// values parsed from it ([`Scan::cost`]) are held together: past `limit`
+	/// the load fails ([`held::TooLong`]) before the parser takes the chunk
+	/// that passes it.
+	pub fn json_array(fs: &BlockingFs, path: &Path, limit: usize) -> io::Result<Val> {
+		const CHUNK: usize = 4096;
+		let bytes = load_file(fs, path, limit)?;
+		let (mut rest, mut scan, mut taken) = (&bytes[..], Scan::default(), 0_usize);
+		let mut parser = Parser::new(Flags::default());
+		let mut vals = Vec::new();
+		while !rest.is_empty() {
+			let mut n = rest.len().min(CHUNK);
+			let mut eof = n < CHUNK;
+			if !eof && let Some(missing) = utf8::missing_bytes(&rest[..n]).filter(|&m| m > 0) {
+				let extra = missing.min(rest.len() - n);
+				n += extra;
+				eof = extra < missing;
+			}
+			let (chunk, next) = rest.split_at(n);
+			rest = next;
+			taken = taken.saturating_add(scan.cost(chunk));
+			held::check_limit(taken.saturating_add(bytes.len()), limit)?;
+			parser.set_buf(chunk, !eof);
+			while let Some(v) = parser.next(chunk) {
+				vals.push(v.map_err(invalid_data)?);
+			}
+			if eof {
+				break;
+			}
+		}
 		Ok(Val::Arr(vals.into()))
 	}
 
-	/// A file's text (`--rawfile`), invalid UTF-8 replaced like jq's `jv_load_file`.
-	pub fn raw_file(fs: &BlockingFs, path: &Path) -> io::Result<Val> {
-		Ok(Val::utf8_str(utf8::lossy(load_file(fs, path)?)))
+	/// A file's text (`--rawfile`), invalid UTF-8 replaced like jq's
+	/// `jv_load_file`; past `limit` bytes the load fails.
+	pub fn raw_file(fs: &BlockingFs, path: &Path, limit: usize) -> io::Result<Val> {
+		Ok(Val::utf8_str(utf8::lossy(load_file(fs, path, limit)?)))
 	}
 
 	pub type Vals<'a> = Box<dyn Iterator<Item = io::Result<Val>> + 'a>;
@@ -1135,19 +1246,53 @@ mod read {
 	pub type Loaded = Vec<u8>;
 
 	/// Where the current input came from, for `input_filename` and
-	/// `input_line_number`. Updated by the input stream as it reads.
-	#[derive(Default)]
+	/// `input_line_number`, and what the input values hold. Updated by the
+	/// input stream as it reads.
 	pub struct Position {
 		/// The file operand as given, `"<stdin>"`, or `null` before any input.
 		pub filename: RefCell<Val>,
 		/// Newline-terminated lines of that input read so far.
 		pub lines:    Rc<Cell<usize>>,
+		/// The memory the input value being read takes ([`Scan::cost`]), or
+		/// all values, slurped (`-s`): past [`Position::limit`], beside the
+		/// text of the operand it is read from, the read fails. Emptied
+		/// before each value read one by one: what a filter keeps of many
+		/// values (`[inputs]`) is counted where it keeps them ([`kept_size`]).
+		pub held:     Cell<usize>,
+		/// The limit a holder passed (the input, an array the filter built, a
+		/// sum): the run stops and fails with it.
+		pub over:     Cell<Option<held::TooLong>>,
+		/// The most jq holds: the invocation's input limit
+		/// (`Host::input_limit`).
+		pub limit:    usize,
 	}
 
 	impl Position {
+		pub fn new(limit: usize) -> Self {
+			Self {
+				filename: RefCell::default(),
+				lines: Rc::default(),
+				held: Cell::new(0),
+				over: Cell::new(None),
+				limit,
+			}
+		}
+
 		fn enter(&self, name: Val) {
 			self.filename.replace(name);
 			self.lines.set(0);
+		}
+
+		/// `too_long`, named after the current input as jq names it (the
+		/// operand as given, or `<stdin>`).
+		fn too_long(&self, too_long: held::TooLong) -> io::Error {
+			let message = match &*self.filename.borrow() {
+				Val::TStr(name) | Val::BStr(name) => {
+					format!("{}: {too_long}", String::from_utf8_lossy(name))
+				},
+				_ => too_long.to_string(),
+			};
+			io::Error::new(io::ErrorKind::OutOfMemory, message)
 		}
 	}
 
@@ -1156,7 +1301,7 @@ mod read {
 	pub fn stdin<'a>(cli: &Cli, read: impl BufRead + 'a, pos: &'a Position) -> Vals<'a> {
 		let read: Source<'a> = Box::new(read);
 		let name = Val::from(String::from("<stdin>"));
-		Box::new(Inputs::new(cli, Box::new(core::iter::once((name, read))), pos))
+		Box::new(Inputs::new(cli, Box::new(core::iter::once((name, read, 0))), pos))
 	}
 
 	/// Input values read from the file operands, which jq treats as one stream:
@@ -1168,11 +1313,269 @@ mod read {
 		files: impl Iterator<Item = (Val, Loaded)> + 'a,
 		pos: &'a Position,
 	) -> Vals<'a> {
-		let files = files.map(|(name, bytes)| (name, Box::new(io::Cursor::new(bytes)) as Source<'a>));
+		// Each operand's text is held whole beside the values read from it.
+		let files = files.map(|(name, bytes)| {
+			let text = bytes.len();
+			(name, Box::new(io::Cursor::new(bytes)) as Source<'a>, text)
+		});
 		Box::new(Inputs::new(cli, Box::new(files), pos))
 	}
 
 	type Source<'a> = Box<dyn BufRead + 'a>;
+
+	/// An operand as the reader takes it: its name, its contents, and the
+	/// bytes held beside the values read from it (a file operand's text,
+	/// loaded whole; none for standard input).
+	type Operand<'a> = (Val, Source<'a>, usize);
+
+	/// What each value takes in the array, object or slurp that holds it:
+	/// its `Val`, twice over for the room a growing `Vec` keeps beside its
+	/// values (it doubles its capacity as it grows).
+	const SLOT_BYTES: usize = 2 * size_of::<Val>();
+
+	/// What an array or object owns beside its values: its shared
+	/// allocation's counts and the `Vec` or map in it, estimated.
+	const CONTAINER_BYTES: usize = 64;
+
+	/// What an object member holds beside its key and its value: its entry's
+	/// hash and its slot in the map's index, twice over for growth.
+	const MEMBER_BYTES: usize = 4 * size_of::<usize>();
+
+	/// What a string owns beside its bytes: its boxed `Bytes` handle (four
+	/// words) and the allocations' headers, estimated.
+	const STRING_BYTES: usize = 64;
+
+	/// What a string takes for each byte: its buffer grows by doubling while
+	/// the string is parsed and keeps its capacity, up to twice its length.
+	const STRING_BYTE: usize = 2;
+
+	/// What a number owns beside its `Val` when it is kept as its text (one
+	/// with a fraction or an exponent) or as a big integer (one longer than
+	/// [`SHORT_INTEGER`]): a shared allocation, its header and the digits'
+	/// own, estimated, beside one byte for each digit.
+	const NUMBER_BYTES: usize = 64;
+
+	/// The longest number, sign included, that is always a machine integer:
+	/// the largest `isize` has 19 digits.
+	const SHORT_INTEGER: usize = 18;
+
+	/// A number or literal being scanned.
+	#[derive(Clone, Copy)]
+	struct Token {
+		/// Its bytes so far.
+		len:    usize,
+		/// It starts as a number does (a digit or a sign).
+		number: bool,
+		/// It was charged [`NUMBER_BYTES`].
+		owns:   bool,
+	}
+
+	/// Where a scan of JSON text is: inside a string, after a backslash,
+	/// inside a number or literal.
+	#[derive(Clone, Copy, Default)]
+	struct Scan {
+		in_string: bool,
+		escaped:   bool,
+		token:     Option<Token>,
+	}
+
+	impl Scan {
+		/// The memory the values parsed from `text`, the next bytes of the
+		/// input, take: at least each value's own size, the size of its slot
+		/// and what it owns. Each value (each string, number, literal, array
+		/// and object) takes [`SLOT_BYTES`]; an array or object
+		/// [`CONTAINER_BYTES`] more and each object member (each `:`)
+		/// [`MEMBER_BYTES`]; a string [`STRING_BYTES`] and [`STRING_BYTE`]
+		/// for each byte; a number or literal one byte for each of its bytes,
+		/// and [`NUMBER_BYTES`] more for a number kept as text or as a big
+		/// integer. White space and the other separators take none.
+		fn cost(&mut self, text: &[u8]) -> usize {
+			text
+				.iter()
+				.fold(0_usize, |cost, &byte| cost.saturating_add(self.step(byte)))
+		}
+
+		/// [`Scan::cost`] of the next byte.
+		#[inline(always)]
+		fn step(&mut self, byte: u8) -> usize {
+			if self.in_string {
+				if self.escaped {
+					self.escaped = false;
+					STRING_BYTE
+				} else if byte == b'\\' {
+					self.escaped = true;
+					0
+				} else if byte == b'"' {
+					self.in_string = false;
+					0
+				} else {
+					STRING_BYTE
+				}
+			} else {
+				if !ends_token(byte) {
+					return self.token_byte(byte);
+				}
+				self.token = None;
+				match byte {
+					b'"' => {
+						self.in_string = true;
+						SLOT_BYTES + STRING_BYTES
+					},
+					b'[' | b'{' => SLOT_BYTES + CONTAINER_BYTES,
+					b':' => MEMBER_BYTES,
+					_ => 0,
+				}
+			}
+		}
+
+		/// [`Scan::cost`] of a byte of a number or literal: the first one
+		/// starts a value.
+		#[inline(always)]
+		fn token_byte(&mut self, byte: u8) -> usize {
+			let mut cost = 1;
+			let token = self.token.get_or_insert_with(|| {
+				cost += SLOT_BYTES;
+				Token { len: 0, number: matches!(byte, b'0'..=b'9' | b'+' | b'-'), owns: false }
+			});
+			token.len += 1;
+			if token.number
+				&& !token.owns
+				&& (matches!(byte, b'.' | b'e' | b'E') || token.len > SHORT_INTEGER)
+			{
+				token.owns = true;
+				cost += NUMBER_BYTES;
+			}
+			cost
+		}
+	}
+
+	/// Whether `byte`, outside a string, ends a number or literal: white
+	/// space, a bracket, a separator or a quote.
+	#[inline(always)]
+	const fn ends_token(byte: u8) -> bool {
+		matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | b'[' | b']' | b'{' | b'}' | b',' | b':' | b'"')
+	}
+
+	/// What `value` takes kept in an array: its slot and what it owns alone,
+	/// counted as [`Scan::cost`] counts the same value read. A part another
+	/// value shares (an `Rc` or a string buffer with another owner) takes no
+	/// more memory for this one, so it does not count. Stops counting past
+	/// `stop`.
+	pub fn kept_size(value: &Val, stop: usize) -> usize {
+		use jaq_json::{Num, Rc};
+		let mut size = 0_usize;
+		let mut todo: Vec<Box<dyn Iterator<Item = &Val> + '_>> = Vec::new();
+		let mut next = Some(value);
+		loop {
+			let Some(value) = next
+				.take()
+				.or_else(|| todo.last_mut().and_then(Iterator::next))
+			else {
+				if todo.pop().is_none() {
+					return size;
+				}
+				continue;
+			};
+			size = size.saturating_add(SLOT_BYTES).saturating_add(match value {
+				Val::Null | Val::Bool(_) | Val::Num(Num::Int(_) | Num::Float(_)) => 0,
+				Val::Num(Num::BigInt(n)) => {
+					if Rc::strong_count(n) == 1 {
+						NUMBER_BYTES
+					} else {
+						0
+					}
+				},
+				Val::Num(Num::Dec(n)) => {
+					if Rc::strong_count(n) == 1 {
+						NUMBER_BYTES + n.len()
+					} else {
+						0
+					}
+				},
+				Val::BStr(b) | Val::TStr(b) => {
+					STRING_BYTES
+						+ if b.is_unique() {
+							b.len().saturating_mul(STRING_BYTE)
+						} else {
+							0
+						}
+				},
+				Val::Arr(a) if Rc::strong_count(&**a) == 1 => {
+					todo.push(Box::new(a.iter()));
+					CONTAINER_BYTES
+				},
+				Val::Obj(o) if Rc::strong_count(&**o) == 1 => {
+					todo.push(Box::new(o.iter().flat_map(|(k, v)| [k, v])));
+					CONTAINER_BYTES.saturating_add(o.len().saturating_mul(MEMBER_BYTES))
+				},
+				Val::Arr(_) | Val::Obj(_) => 0,
+			});
+			if size > stop {
+				return size;
+			}
+		}
+	}
+
+	/// The length `+` grows: an array's values, an object's members, a
+	/// string's bytes; 0 for any other value.
+	pub fn length(value: &Val) -> usize {
+		match value {
+			Val::Arr(a) => a.len(),
+			Val::Obj(o) => o.len(),
+			Val::BStr(b) | Val::TStr(b) => b.len(),
+			_ => 0,
+		}
+	}
+
+	/// What `sum`, the sum of a `+` whose longer side had length `before`
+	/// ([`length`]), takes kept ([`kept_size`]), when it is counted:
+	///
+	/// - a string: each time (it counts its bytes at once);
+	/// - an array or an object: each time its length reaches a power of two. A
+	///   count walks the whole sum, so a sum that `reduce` grows one value at a
+	///   time is counted after 1, 2, 4, 8, ... values, and the counts of a sum
+	///   grown to n values walk fewer than 2n values in all. Between two counts
+	///   the sum can grow to twice the values it had at the last.
+	///
+	/// `None` for a sum not counted: a number, `null`, a boolean, and an
+	/// array or an object between two powers of two (or no longer than its
+	/// longer side).
+	pub fn sum_size(before: usize, sum: &Val, stop: usize) -> Option<usize> {
+		let reached =
+			|after: usize| after > before && (before == 0 || after.ilog2() > before.ilog2());
+		match sum {
+			Val::BStr(_) | Val::TStr(_) => Some(kept_size(sum, stop)),
+			Val::Arr(a) if reached(a.len()) => Some(kept_size(sum, stop)),
+			Val::Obj(o) if reached(o.len()) => Some(kept_size(sum, stop)),
+			_ => None,
+		}
+	}
+
+	/// How a chunk of input counts against the limit ([`Position::held`]).
+	enum Cost {
+		/// JSON text: as the values parsed from it take memory
+		/// ([`Scan::cost`]), not by its length: `[[],[],...]` and `0 0 0 ...`
+		/// take far more as values than as text.
+		Json(Scan),
+		/// Raw lines (`-R`): each line a string value.
+		Lines,
+		/// Raw text, slurped (`-R -s`): one string.
+		Text,
+	}
+
+	impl Cost {
+		fn of(&mut self, text: &[u8]) -> usize {
+			match self {
+				Self::Json(scan) => scan.cost(text),
+				Self::Lines => text.len().saturating_mul(STRING_BYTE).saturating_add(
+					memchr::memchr_iter(b'\n', text)
+						.count()
+						.saturating_mul(SLOT_BYTES + STRING_BYTES),
+				),
+				Self::Text => text.len().saturating_mul(STRING_BYTE),
+			}
+		}
+	}
 
 	/// Most bytes one `fgets` call of jq reads (its buffer of 4096 bytes keeps
 	/// room for a UTF-8 sequence and the NUL).
@@ -1227,23 +1630,33 @@ mod read {
 
 	/// The operands, read one after another in chunks.
 	struct Reader<'a> {
-		files:   Box<dyn Iterator<Item = (Val, Source<'a>)> + 'a>,
+		files:   Box<dyn Iterator<Item = Operand<'a>> + 'a>,
 		current: Option<Source<'a>>,
 		at_eof:  bool,
 		buf:     Vec<u8>,
 		pos:     &'a Position,
+		/// How the chunks read count against the limit.
+		cost:    Cost,
+		/// The bytes held beside the values of the current operand: its text.
+		beside:  usize,
 	}
 
 	impl Reader<'_> {
 		/// Read the next chunk into `buf`, moving on to the next operand at the
 		/// end of one; returns whether all input is read
 		/// (`jq_util_input_read_more`).
+		///
+		/// The chunk is input held ([`Position::held`]): past the limit, with
+		/// the operand's text beside it, the read fails with
+		/// [`held::TooLong`] named after the operand, before the parser takes
+		/// the chunk, and the run stops ([`Position::over`]).
 		fn read_more(&mut self) -> io::Result<bool> {
 			if self.current.is_none() || self.at_eof {
 				self.current = None;
-				if let Some((name, read)) = self.files.next() {
+				if let Some((name, read, beside)) = self.files.next() {
 					self.pos.enter(name);
 					self.current = Some(read);
+					self.beside = beside;
 					self.at_eof = false;
 				}
 			}
@@ -1253,6 +1666,14 @@ mod read {
 				self.at_eof = eof;
 				if newline {
 					self.pos.lines.update(|n| n + 1);
+				}
+				let taken = self.pos.held.get().saturating_add(self.cost.of(&self.buf));
+				self.pos.held.set(taken);
+				if let Err(too_long) =
+					held::check_limit(taken.saturating_add(self.beside), self.pos.limit)
+				{
+					self.pos.over.set(Some(too_long));
+					return Err(self.pos.too_long(too_long));
 				}
 			}
 			Ok(self.current.is_none())
@@ -1276,7 +1697,7 @@ mod read {
 	impl<'a> Inputs<'a> {
 		fn new(
 			cli: &Cli,
-			files: Box<dyn Iterator<Item = (Val, Source<'a>)> + 'a>,
+			files: Box<dyn Iterator<Item = Operand<'a>> + 'a>,
 			pos: &'a Position,
 		) -> Self {
 			let flags = Flags {
@@ -1287,8 +1708,21 @@ mod read {
 			let slurped = cli.slurp.then(|| {
 				if cli.raw_input { Slurped::Text(Vec::new()) } else { Slurped::Values(Vec::new()) }
 			});
+			let cost = match (cli.raw_input, cli.slurp) {
+				(false, _) => Cost::Json(Scan::default()),
+				(true, false) => Cost::Lines,
+				(true, true) => Cost::Text,
+			};
 			Self {
-				reader: Reader { files, current: None, at_eof: false, buf: Vec::new(), pos },
+				reader: Reader {
+					files,
+					current: None,
+					at_eof: false,
+					buf: Vec::new(),
+					pos,
+					cost,
+					beside: 0,
+				},
 				parser: (!cli.raw_input).then(|| Parser::new(flags)),
 				slurped,
 			}
@@ -1303,6 +1737,11 @@ mod read {
 		/// on after it like jq's: with `--seq` after the bad text, else from the
 		/// next chunk.
 		fn next(&mut self) -> Option<Self::Item> {
+			// A value read one by one starts its count anew: what the filter
+			// keeps of the values before it is counted where it keeps them.
+			if self.slurped.is_none() {
+				self.reader.pos.held.set(0);
+			}
 			let mut is_last = false;
 			let mut line: Option<Vec<u8>> = None;
 			loop {
@@ -1836,7 +2275,12 @@ impl Utility for Jq {
 
 				let out = output::Output::new(&cli, printer);
 				let mut stdout = host.stdout_writer();
-				let (ret, exit_status) = real_main(&cli, host, &mut stdout, &out, &session);
+				// Off a terminal, with standard error elsewhere, outputs are
+				// batched ([`Paced`]); `--unbuffered` delivers each output.
+				let paced = !host.stdout.is_terminal()
+					&& !cli.unbuffered
+					&& !matches!(stdout, crate::host::StreamWriter::Shared(_));
+				let (ret, exit_status) = real_main(&cli, host, &mut stdout, &out, &session, paced);
 				// as jq's `jq_exit_with_status` and `jq_exit`, through `exit(3)`
 				let code = if exit_status { ret.abs() } else { ret.max(0) };
 				code & 0xff
@@ -1870,7 +2314,7 @@ impl Session {
 			stderr:         RefCell::new(host.stderr_clone()),
 			cancel:         host.cancel_flag(),
 			reported_error: host.reported_error_flag(),
-			input:          read::Position::default(),
+			input:          read::Position::new(host.input_limit()),
 			debug:          output::Printer::compact(),
 			quiet:          false,
 		}
@@ -1878,6 +2322,12 @@ impl Session {
 
 	fn cancelled(&self) -> bool {
 		self.cancel.load(Ordering::Relaxed)
+	}
+
+	/// Whether the run stops: a cancel, or a holder past the input limit
+	/// ([`read::Position::over`]).
+	fn stopped(&self) -> bool {
+		self.cancelled() || self.input.over.get().is_some()
 	}
 
 	/// Writes what the program sends to stderr.
@@ -1966,18 +2416,111 @@ fn load_error(name: &str, e: &io::Error) -> String {
 	match e.kind() {
 		io::ErrorKind::InvalidData => e.to_string(),
 		io::ErrorKind::IsADirectory => format!("Could not open {name}: It's a directory"),
+		// held whole, past the input limit: `name` was opened and read
+		_ if crate::held::is_too_long(e) => format!("{name}: {e}"),
 		_ => format!("Could not open {name}: {}", strerror(e)),
 	}
 }
 
+/// jq's standard output when `paced`: outputs gather up to
+/// [`Paced::CAPACITY`] and go to the shell's writer in one write, as jq's
+/// own standard output off a terminal is fully buffered (C stdio). What is
+/// pending is delivered before jq may wait (a read of standard input, the
+/// load of a file operand), so what jq printed shows before it blocks. Not
+/// paced, each output is one write, flushed through its newline: into the
+/// shell's pipe, that write took most of the time of `jq -c . n | tail -n 1`
+/// over 50 Mi numbers (`jq_held`'s timing rows).
+struct Paced<'w> {
+	out:     RefCell<&'w mut dyn Write>,
+	pending: RefCell<Vec<u8>>,
+	/// A delivery before a wait failed: the next write reports it.
+	failed:  Cell<Option<io::Error>>,
+	paced:   bool,
+}
+
+impl<'w> Paced<'w> {
+	const CAPACITY: usize = 64 << 10;
+
+	fn new(out: &'w mut dyn Write, paced: bool) -> Self {
+		Self {
+			out: RefCell::new(out),
+			pending: RefCell::new(Vec::new()),
+			failed: Cell::new(None),
+			paced,
+		}
+	}
+
+	/// Writes the pending output to the shell's writer.
+	fn deliver(&self) -> io::Result<()> {
+		if let Some(error) = self.failed.take() {
+			return Err(error);
+		}
+		let mut pending = self.pending.borrow_mut();
+		if pending.is_empty() {
+			return Ok(());
+		}
+		let written = self.out.borrow_mut().write_all(&pending);
+		pending.clear();
+		written
+	}
+
+	/// [`Paced::deliver`] before jq may wait; a failure is reported by the
+	/// next write.
+	fn deliver_before_wait(&self) {
+		if let Err(error) = self.deliver() {
+			self.failed.set(Some(error));
+		}
+	}
+}
+
+impl Write for &Paced<'_> {
+	fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+		self.write_all(buf)?;
+		Ok(buf.len())
+	}
+
+	fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+		if !self.paced {
+			return self.out.borrow_mut().write_all(buf);
+		}
+		let full = {
+			let mut pending = self.pending.borrow_mut();
+			pending.extend_from_slice(buf);
+			pending.len() >= Paced::CAPACITY
+		};
+		if full { self.deliver() } else { Ok(()) }
+	}
+
+	fn flush(&mut self) -> io::Result<()> {
+		self.deliver()?;
+		self.out.borrow_mut().flush()
+	}
+}
+
+/// Standard input that delivers jq's pending output ([`Paced`]) before each
+/// read, which may wait.
+struct DeliverFirst<'p, 'w, R> {
+	read: R,
+	out:  &'p Paced<'w>,
+}
+
+impl<R: io::Read> io::Read for DeliverFirst<'_, '_, R> {
+	fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+		self.out.deliver_before_wait();
+		self.read.read(buf)
+	}
+}
+
 /// The run of a program after its arguments are parsed, as jq's `main`;
-/// returns jq's status and whether `-e` maps it.
+/// returns jq's status and whether `-e` maps it. `paced`: outputs are
+/// batched ([`Paced`]).
 fn real_main(
 	cli: &Cli,
 	host: &mut Host,
 	stdout: &mut dyn Write,
 	out: &output::Output,
 	session: &Session,
+	paced: bool,
 ) -> (i32, bool) {
 	let fs = host.fs().clone();
 	let (vars, mut ctx): (Vec<String>, Vec<Val>) = match binds(cli, &fs, host, &session.env) {
@@ -1991,7 +2534,7 @@ fn real_main(
 	let (path, code) = match cli.filter.as_ref().expect("a program") {
 		cli::Filter::FromFile(name) => {
 			let shown = name.display().to_string();
-			let code = match read::load_file(&fs, &host.resolve(name)) {
+			let code = match read::load_file(&fs, &host.resolve(name), session.input.limit) {
 				Ok(code) => code,
 				Err(e) => {
 					session.write_stderr(format!("jq: {}\n", load_error(&shown, &e)).as_bytes());
@@ -2006,7 +2549,9 @@ fn real_main(
 		},
 		cli::Filter::Inline(filter) => (PathBuf::from("<inline>"), filter.clone()),
 	};
-	let mut program = match filter::parse_compile(&fs, &path, &code, &vars, &cli.library_path) {
+	let limit = session.input.limit;
+	let mut program = match filter::parse_compile(&fs, &path, &code, &vars, &cli.library_path, limit)
+	{
 		Ok(program) => program,
 		Err(reports) => {
 			session.write_stderr(compile_errors(&reports).as_bytes());
@@ -2021,6 +2566,10 @@ fn real_main(
 	let mut write_error = None;
 	let mut reported = false;
 	let mut buf = Vec::new();
+	// outputs batched when `paced` ([`Paced`])
+	let batched = Paced::new(stdout, paced);
+	let mut writer = &batched;
+	let stdout: &mut dyn Write = &mut writer;
 	let mut process = |outputs: &mut dyn Iterator<Item = Result<Val, Error>>| {
 		match process(outputs, out, &mut buf, stdout, session) {
 			Ok(Processed { status, halted, raised }) => {
@@ -2052,7 +2601,7 @@ fn real_main(
 	// file operands that could not be read, as jq's `jq_util_input_errors`
 	let failures = Cell::new(false);
 	let read_error = if cli.files.is_empty() {
-		let stdin = io::BufReader::new(&mut host.stdin);
+		let stdin = io::BufReader::new(DeliverFirst { read: &mut host.stdin, out: &batched });
 		let inputs = read::stdin(cli, stdin, &session.input);
 		filter::run(cli.null_input, &program, &ctx, session, inputs, || false, &mut process, &mut parse_error)
 	} else {
@@ -2061,17 +2610,22 @@ fn real_main(
 		let operands: Vec<_> = cli.files.iter().map(|name| (name, host.resolve(name))).collect();
 		let stdin = &mut host.stdin;
 		let files = operands.into_iter().filter_map(|(name, path)| {
+			batched.deliver_before_wait();
+			// An operand is held whole: past the limit its load fails.
 			let (name, loaded) = if name.as_os_str() == "-" {
 				let mut bytes = Vec::new();
-				(String::from("<stdin>"), io::Read::read_to_end(stdin, &mut bytes).map(|_| bytes))
+				let got = crate::held::read_to_end(stdin, &mut bytes, limit);
+				(String::from("<stdin>"), got.map(|_| bytes))
 			} else {
-				(name.display().to_string(), read::load_file(&fs, &path))
+				(name.display().to_string(), read::load_file(&fs, &path, limit))
 			};
 			match loaded {
 				Ok(bytes) => Some((Val::from(name), bytes)),
 				Err(e) => {
 					let msg = if e.kind() == io::ErrorKind::IsADirectory {
 						format!("jq: error: {}\n", strerror(&e))
+					} else if crate::held::is_too_long(&e) {
+						format!("jq: error: {name}: {e}\n")
 					} else {
 						format!("jq: error: Could not open file {name}: {}\n", strerror(&e))
 					};
@@ -2176,9 +2730,9 @@ fn binds(cli: &Cli, fs: &BlockingFs, host: &Host, env: &Val) -> Result<Vec<(Stri
 				let raw = matches!(value, cli::Named::RawFile(_));
 				let resolved = host.resolve(Path::new(path));
 				let loaded = if raw {
-					read::raw_file(fs, &resolved)
+					read::raw_file(fs, &resolved, host.input_limit())
 				} else {
-					read::json_array(fs, &resolved)
+					read::json_array(fs, &resolved, host.input_limit())
 				};
 				loaded.map_err(|e| {
 					let which = if raw { "rawfile" } else { "slurpfile" };
@@ -2267,7 +2821,7 @@ fn run_tests(host: &mut Host, library_path: &[PathBuf], args: &[OsString]) -> i3
 				*count = atoi(n.as_encoded_bytes());
 				continue;
 			}
-			let file = match read::load_file(&fs, &host.resolve(Path::new(arg))) {
+			let file = match read::load_file(&fs, &host.resolve(Path::new(arg)), host.input_limit()) {
 				Ok(file) => file,
 				Err(e) => {
 					session.report(format!("fopen: {}\n", strerror(&e)).as_bytes());
@@ -2325,7 +2879,7 @@ struct Tests<'a> {
 impl Tests<'_> {
 	/// Runs the tests of one file; `Some` is the status jq exits with.
 	fn run_file(self, read: impl BufRead, mut skip: i32, mut take: i32) -> Option<i32> {
-		let mut lines = TestLines { read, n: 0 };
+		let mut lines = TestLines { read, n: 0, limit: self.session.input.limit };
 		let (mut tests, mut passed, mut invalid) = (0, 0, 0);
 		let (mut must_fail, mut check_msg) = (false, false);
 		let tests_to_skip = skip.max(0);
@@ -2363,7 +2917,15 @@ impl Tests<'_> {
 				tests += 1;
 				let _ = writeln!(w, "Test #{}: '{prog}' at line number {}", tests + tests_to_skip, lines.n);
 				let vars = [String::from("ENV")];
-				let compiled = filter::parse_compile(self.fs, &PathBuf::new(), prog, &vars, self.library_path);
+				let limit = self.session.input.limit;
+				let compiled = filter::parse_compile(
+					self.fs,
+					&PathBuf::new(),
+					prog,
+					&vars,
+					self.library_path,
+					limit,
+				);
 
 				if must_fail {
 					match compiled {
@@ -2496,14 +3058,18 @@ impl Tests<'_> {
 /// A test file's lines as jq's `fgets` reads them, newline included, and
 /// how many were read.
 struct TestLines<R> {
-	read: R,
-	n:    u32,
+	read:  R,
+	n:     u32,
+	/// The input limit: one line is input held.
+	limit: usize,
 }
 
 impl<R: BufRead> TestLines<R> {
+	/// The next line; `None` at the end, or at a read error or a line past
+	/// the limit, which end the tests.
 	fn next_line(&mut self) -> Option<String> {
 		let mut line = Vec::new();
-		match self.read.read_until(b'\n', &mut line) {
+		match crate::held::read_until(&mut self.read, b'\n', &mut line, self.limit) {
 			Ok(0) | Err(_) => None,
 			Ok(_) => {
 				self.n += 1;
@@ -2548,7 +3114,7 @@ mod tests {
 	use clap::Parser as _;
 
 	use super::{Jq, cli};
-	use crate::host::{Host, Utility, run_util};
+	use crate::host::{Host, Utility, run_util, run_util_limited};
 
 	fn run_jq_in(
 		cwd: PathBuf,
@@ -2597,6 +3163,17 @@ mod tests {
 	/// Runs jq with `out` as its standard output; returns jq's status and
 	/// stderr.
 	fn run_jq_into(out: &mut Writes, args: &[&str], stdin: &str) -> (i32, String) {
+		run_jq_into_paced(out, args, stdin, false)
+	}
+
+	/// [`run_jq_into`], with its outputs batched ([`super::Paced`]) when
+	/// `paced`.
+	fn run_jq_into_paced(
+		out: &mut Writes,
+		args: &[&str],
+		stdin: &str,
+		paced: bool,
+	) -> (i32, String) {
 		let (mut host, capture) = Host::for_test("jq", stdin, ".");
 		let argv = std::iter::once("jq").chain(args.iter().copied());
 		let cli::Action::Run(cli) = Jq::try_parse_from(argv).expect("parses").action else {
@@ -2606,9 +3183,270 @@ mod tests {
 			let session = super::Session::new(&host);
 			let printer = super::output::Printer::new(cli.indent, cli.sort_keys, cli.ascii_output, None);
 			let output = super::output::Output::new(&cli, printer);
-			super::real_main(&cli, &mut host, out, &output, &session)
+			super::real_main(&cli, &mut host, out, &output, &session, paced)
 		};
 		(ret, capture.err())
+	}
+
+	/// [`run_jq`] in `cwd`, with the input limit `limit`
+	/// ([`run_util_limited`]).
+	fn run_jq_limited(
+		cwd: impl Into<PathBuf>,
+		args: &[&str],
+		stdin: &str,
+		limit: usize,
+	) -> (i32, String, String) {
+		let (code, capture) = run_util_limited::<Jq>(args, stdin, cwd, limit);
+		(code, capture.out(), capture.err())
+	}
+
+	/// Contract: jq bounds the memory of each parsed input value, estimated
+	/// per node (a fixed cost for each value and member, and the bytes of its
+	/// strings, keys and numbers), not the length of its text: an input whose
+	/// value takes more than the limit fails with the named error and a
+	/// non-zero status, also when its text is far shorter, from standard
+	/// input, a file operand or `--slurpfile`. A small value passes, and so
+	/// does a stream of small values longer than the limit. The status is
+	/// jq's for an input it cannot read, 2 (`JQ_ERROR_SYSTEM`, jq 1.7.1
+	/// src/main.c:173): src/util.c:306-307 `if (ferror(state->current_input))`
+	/// / `state->failures++`, then src/main.c:761-762 `ret = JQ_ERROR_SYSTEM`;
+	/// `--slurpfile`: src/main.c:549-553 `Bad JSON in --%s` / `ret =
+	/// JQ_ERROR_SYSTEM`; docs/content/manual/manual.yml:287-289 "exits with 2
+	/// if there was any usage problem or system error".
+	#[test]
+	fn a_value_past_the_limit_fails_with_the_named_error() {
+		// 151 bytes of text; about 5 KB as values.
+		let nested = format!("[{}[]]", "[],".repeat(49));
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("in.json"), &nested).unwrap();
+		let too_long = "input exceeds 4096 bytes, the most a read keeps";
+		for (args, stdin, want) in [
+			(&["-c", "length"][..], nested.as_str(), format!("jq: error: <stdin>: {too_long}\n")),
+			(&["-c", "length", "in.json"], "", format!("jq: error: in.json: {too_long}\n")),
+			(
+				&["-n", "-c", "--slurpfile", "v", "in.json", "$v|length"],
+				"",
+				format!("jq: Bad JSON in --slurpfile v in.json: in.json: {too_long}\n"),
+			),
+		] {
+			let (code, out, err) = run_jq_limited(dir.path(), args, stdin, 4096);
+			assert_eq!((code, out.as_str(), err.as_str()), (2, "", want.as_str()), "{args:?}");
+		}
+		assert_eq!(
+			run_jq_limited(".", &["-c", "length"], "[[],[]]", 4096),
+			(0, "2\n".into(), String::new())
+		);
+		let stream = "[[],[]]\n".repeat(200);
+		assert_eq!(
+			run_jq_limited(".", &["-c", "length"], &stream, 4096),
+			(0, "2\n".repeat(200), String::new())
+		);
+	}
+
+	/// Contract: each held value counts at least its own size (its `Val`
+	/// slot, with the room a growing `Vec` keeps, and what it owns), not
+	/// only the bytes of its text: 4096 numbers `0`, 8 KiB of text, take
+	/// more than 64 KiB as values, where one byte for each digit and the
+	/// text count 12 KiB. Held together, slurped (`-s`) or kept in an array
+	/// the filter builds (`[inputs]`, also inside a `try`), from standard
+	/// input or a file operand, they fail with the named error, once, and
+	/// jq's status 2 (cited at
+	/// `a_value_past_the_limit_fails_with_the_named_error`); read one at a
+	/// time, as the filter takes them or as `input` and `inputs` read them
+	/// for a filter that keeps only a count, they pass.
+	#[test]
+	fn each_held_value_counts_its_slot() {
+		let limit = 64 << 10;
+		let numbers = "0\n".repeat(4096);
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("n"), &numbers).unwrap();
+		let too_long = "input exceeds 65536 bytes, the most a read keeps\n";
+		for (args, stdin, name) in [
+			(&["-s", "length"][..], numbers.as_str(), "<stdin>: "),
+			(&["-s", "length", "n"], "", "n: "),
+			(&["-n", "[inputs] | length"], numbers.as_str(), ""),
+			(&["-n", "[inputs] | length", "n"], "", ""),
+			(&["-n", "try ([inputs] | length) catch \"caught\"", "n"], "", ""),
+			(&["-c", "[., inputs] | length", "n"], "", ""),
+		] {
+			let (code, out, err) = run_jq_limited(dir.path(), args, stdin, limit);
+			assert_eq!(
+				(code, out.as_str(), err),
+				(2, "", format!("jq: error: {name}{too_long}")),
+				"{args:?}"
+			);
+		}
+		for (args, stdin) in [(&["-c", "."][..], numbers.as_str()), (&["-c", ".", "n"], "")] {
+			let got = run_jq_limited(dir.path(), args, stdin, limit);
+			assert_eq!(got, (0, numbers.clone(), String::new()), "{args:?}");
+		}
+		for (args, stdin, want) in [
+			(&["-n", "reduce inputs as $x (0; . + 1)"][..], numbers.as_str(), "4096\n"),
+			(&["-n", "reduce inputs as $x (0; . + 1)", "n"], "", "4096\n"),
+			(&["-n", "[limit(3; inputs)] | length", "n"], "", "3\n"),
+		] {
+			let (code, out, err) = run_jq_limited(dir.path(), args, stdin, limit);
+			assert_eq!((code, out.as_str(), err.as_str()), (0, want, ""), "{args:?}");
+		}
+	}
+
+	/// Contract: a sum `+` or `+=` returns counts what it takes kept
+	/// (`read::sum_size`). An array (appended to, prepended to, or grown by
+	/// `+=` in an object), a string or an object that `reduce` grows from
+	/// 4096 numbers `0` past 64 KiB fails with the named error and jq's
+	/// status 2, also inside a `try`, and so does a sum used as an index
+	/// (`.[l + r]`, whose key jq builds before it looks it up); the same sums
+	/// that stay under the limit pass, and so do numbers added. Before, `+`
+	/// counted nothing, so `reduce inputs as $x ([]; . + [$x])` grew with no
+	/// limit.
+	#[test]
+	fn a_sum_that_grows_past_the_limit_fails() {
+		let limit = 64 << 10;
+		let numbers = "0\n".repeat(4096);
+		for args in [
+			&["-n", "reduce inputs as $x ([]; . + [$x]) | length"][..],
+			&["-n", "reduce inputs as $x ([]; [$x] + .) | length"],
+			&["-n", "reduce inputs as $x ({a: []}; .a += [$x]) | .a | length"],
+			&["-n", "reduce inputs as $x (\"\"; . + \"0123456789abcdef\") | length"],
+			&["-n", "reduce inputs as $x ({}; . + {(length | tostring): $x}) | length"],
+			&["-n", "try (reduce inputs as $x ([]; . + [$x]) | length) catch \"caught\""],
+		] {
+			let (code, out, err) = run_jq_limited(".", args, &numbers, limit);
+			let want = "jq: error: input exceeds 65536 bytes, the most a read keeps\n";
+			assert_eq!((code, out.as_str(), err.as_str()), (2, "", want), "{args:?}");
+		}
+		for (args, want) in [
+			(&["-n", "[limit(100; inputs)] | reduce .[] as $x ([]; . + [$x]) | length"][..], "100\n"),
+			(&["-n", "reduce limit(100; inputs) as $x (\"\"; . + \"ab\") | length"], "200\n"),
+			(
+				&["-n", "reduce limit(100; inputs) as $x ({}; . + {(length | tostring): $x}) | length"],
+				"100\n",
+			),
+			(&["-n", "reduce inputs as $x (0; . + $x + 1)"], "4096\n"),
+		] {
+			let (code, out, err) = run_jq_limited(".", args, &numbers, limit);
+			assert_eq!((code, out.as_str(), err.as_str()), (0, want, ""), "{args:?}");
+		}
+		// 20000 bytes of text, 40 KB as a string; as a key, `$s + $s` is 80 KB
+		let long = format!("\"{}\"", "x".repeat(20_000));
+		let want = "jq: error: input exceeds 65536 bytes, the most a read keeps\n";
+		let got = run_jq_limited(".", &[". as $s | {} | .[$s + $s]"], &long, limit);
+		assert_eq!(got, (2, String::new(), want.into()));
+		let got = run_jq_limited(".", &[". as $s | {} | .[$s + \"y\"]"], &long, limit);
+		assert_eq!(got, (0, "null\n".into(), String::new()));
+	}
+
+	/// Contract: what jq holds whole or by line fails past the input limit
+	/// with the named error and jq's status 2, never read on past it: a file
+	/// operand (held whole), the `-` operand, a `-f` program file,
+	/// `--rawfile`, a module's source, a raw line (`-R`) and raw input
+	/// slurped (`-R -s`); a `--run-tests` file past it fails to load (jq's
+	/// `fopen:` message, status 1), and a line of `--run-tests` input past it
+	/// ends the tests, as a read error does. Short raw lines that together
+	/// pass the limit pass, one by one.
+	#[test]
+	fn whole_inputs_and_raw_lines_past_the_limit_fail_with_the_named_error() {
+		let dir = tempfile::tempdir().unwrap();
+		let long = "1 ".repeat(100);
+		std::fs::write(dir.path().join("big"), &long).unwrap();
+		std::fs::write(dir.path().join("prog"), format!(".{}", " ".repeat(199))).unwrap();
+		std::fs::write(dir.path().join("m.jq"), format!("def f: 1;{}", " ".repeat(199))).unwrap();
+		let too_long = "input exceeds 64 bytes, the most a read keeps";
+		for (args, stdin, want) in [
+			(&[".", "big"][..], "", format!("jq: error: big: {too_long}\n")),
+			(&[".", "-"], long.as_str(), format!("jq: error: <stdin>: {too_long}\n")),
+			(&["-n", "-f", "prog"], "", format!("jq: prog: {too_long}\n")),
+			(
+				&["-n", "--rawfile", "r", "big", "$r"],
+				"",
+				format!("jq: Bad JSON in --rawfile r big: big: {too_long}\n"),
+			),
+		] {
+			let (code, out, err) = run_jq_limited(dir.path(), args, stdin, 64);
+			assert_eq!((code, out.as_str(), err.as_str()), (2, "", want.as_str()), "{args:?}");
+		}
+		let (code, out, err) =
+			run_jq_limited(dir.path(), &["-n", "-L", ".", "import \"m\" as m; m::f"], "", 64);
+		assert_eq!((code, out.as_str()), (3, ""), "{err}");
+		assert!(err.contains(too_long), "{err}");
+
+		let line = format!("{}\n", "x".repeat(100));
+		let short = "ab\n".repeat(100);
+		let want = "jq: error: <stdin>: input exceeds 256 bytes, the most a read keeps\n";
+		for (args, stdin) in [(&["-R", "."][..], line.as_str()), (&["-R", "-s", "."], short.as_str())]
+		{
+			let (code, out, err) = run_jq_limited(".", args, stdin, 256);
+			assert_eq!((code, out.as_str(), err.as_str()), (2, "", want), "{args:?}");
+		}
+		assert_eq!(
+			run_jq_limited(".", &["-R", "."], &short, 256),
+			(0, "\"ab\"\n".repeat(100), String::new())
+		);
+		let (code, out, err) = run_jq_limited(".", &["-R", "-s", "."], &"ab\n".repeat(10), 256);
+		assert_eq!((code, out, err), (0, format!("\"{}\"\n", "ab\\n".repeat(10)), String::new()));
+
+		let tests = format!(".{}\n1\n1\n", " ".repeat(100));
+		let (_, out, _) = run_jq_limited(".", &["--run-tests"], &tests, 64);
+		assert!(out.contains("0 of 0 tests passed"), "{out}");
+		let (code, out, err) = run_jq_limited(dir.path(), &["--run-tests", "big"], "", 64);
+		assert_eq!((code, out, err), (1, String::new(), format!("fopen: {too_long}\n")));
+		let (_, out, _) = run_jq_limited(".", &["--run-tests"], ".\n1\n1\n", 64);
+		assert!(out.contains("1 of 1 tests passed"), "{out}");
+	}
+
+	/// Contract: a file operand's values, read in chunks with each chunk's
+	/// values counted, are those of the same text on standard input, errors
+	/// included: scalars, containers and strings with escapes, values with
+	/// nothing between them (`1"a"[2]`, `1-2`), a BOM, and text that does
+	/// not parse.
+	#[test]
+	fn a_file_operand_reads_as_standard_input_does() {
+		let dir = tempfile::tempdir().unwrap();
+		for text in [
+			"1 [2,{\"a\":[3]}] \"s\\\"t\" null true 1.5e3 -0 123456789012345678901234567890\n",
+			"1\"a\"[2]{\"b\":1}3",
+			"1-2 3",
+			"\u{feff}[1] 2",
+			"[1, 2",
+			"{\"a\" 1}",
+			"1 2 ]",
+		] {
+			std::fs::write(dir.path().join("in.json"), text).unwrap();
+			let from_stdin = run_jq_in(dir.path().into(), HashMap::new(), &["-c", "."], text);
+			let from_file = run_jq_in(dir.path().into(), HashMap::new(), &["-c", ".", "in.json"], "");
+			assert_eq!(from_file, from_stdin, "{text:?}");
+		}
+	}
+
+	/// Contract: paced (off a terminal), outputs reach the shell's writer in
+	/// batches, not one write each, and every byte arrives in order; what is
+	/// pending is delivered before each read of standard input (so 40 KB
+	/// read through 8 KiB reads arrive in several writes, under the batch's
+	/// 64 KiB) and before each file operand is loaded. Not paced, each
+	/// output is one write.
+	#[test]
+	fn paced_outputs_reach_the_writer_in_batches() {
+		let numbers = "0\n".repeat(20_000);
+		let mut out = Writes::default();
+		assert_eq!(run_jq_into_paced(&mut out, &["-c", "."], &numbers, true), (0, String::new()));
+		assert_eq!(out.calls.concat(), numbers.as_bytes());
+		assert!((2..10).contains(&out.calls.len()), "{} writes", out.calls.len());
+
+		let dir = tempfile::tempdir().unwrap();
+		let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+		std::fs::write(&a, "0\n".repeat(10)).unwrap();
+		std::fs::write(&b, "1\n".repeat(10)).unwrap();
+		let (a, b) = (a.to_str().unwrap(), b.to_str().unwrap());
+		let mut out = Writes::default();
+		assert_eq!(run_jq_into_paced(&mut out, &["-c", ".", a, b], "", true), (0, String::new()));
+		assert_eq!(out.calls, ["0\n".repeat(10).into_bytes(), "1\n".repeat(10).into_bytes()]);
+
+		let mut out = Writes::default();
+		assert_eq!(
+			run_jq_into_paced(&mut out, &["-c", "."], &"0\n".repeat(100), false),
+			(0, String::new())
+		);
+		assert_eq!(out.calls.len(), 100);
 	}
 
 	#[test]
@@ -3077,7 +3915,8 @@ mod tests {
 		let path = dir.path().join("in.json");
 		let json = format!("[{}]", vec!["1"; 8192].join(","));
 		std::fs::write(&path, &json).expect("write input");
-		let loaded = super::read::load_file(&omp_vfs::BlockingFs::native(), &path).expect("load");
+		let fs = omp_vfs::BlockingFs::native();
+		let loaded = super::read::load_file(&fs, &path, crate::held::DEFAULT_LIMIT).expect("load");
 		std::fs::File::options()
 			.write(true)
 			.open(&path)

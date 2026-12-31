@@ -1,6 +1,6 @@
 //! Mapping from compile-time data types to run-time data types.
 
-use crate::{Lut, ValT};
+use crate::{Error, Lut, ValR, ValT};
 
 /// Data types that filters operate on.
 ///
@@ -42,7 +42,31 @@ pub trait DataT: 'static {
         false
     }
 
+    /// Whether `[f]` reports each value it collects to [`DataT::collect`].
+    const CHECK_COLLECT: bool = false;
 
+    /// Called by `[f]` with each value `f` outputs, before the array keeps
+    /// it. `held` starts at 0 for each array and is this function's own
+    /// count of what the array holds so far; an error ends the array with
+    /// that error.
+    fn collect<'a>(
+        _data: &Self::Data<'a>,
+        _held: &mut usize,
+        _value: &Self::V<'a>,
+    ) -> Result<(), Error<Self::V<'a>>> {
+        Ok(())
+    }
+
+    /// Whether `+` (`l + r` and `l += r`) adds through [`DataT::add`].
+    const CHECK_ADD: bool = false;
+
+    /// `l + r` for `+` and `+=` when [`DataT::CHECK_ADD`] is set: the host
+    /// sees the sum before a filter keeps it (an array, a string or an
+    /// object that `reduce` grows) and can end it with an error. The
+    /// default adds as `+` does without the hook.
+    fn add<'a>(_data: &Self::Data<'a>, l: Self::V<'a>, r: Self::V<'a>) -> ValR<Self::V<'a>> {
+        l + r
+    }
 }
 
 /// Types that provide an `'a`-lived LUT for the data types given in `D`.
