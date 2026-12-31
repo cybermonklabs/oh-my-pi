@@ -2092,6 +2092,14 @@ async fn kill_and_reap(pid: i32) {
 	assert_eq!(probe.raw_os_error(), Some(libc::ESRCH), "probe of {pid}: {probe}");
 }
 
+/// The signal text in bash's notice of a job `kill -9` ended, with the
+/// spaces around it: the C library's `strsignal` text, glibc's `Killed`,
+/// Darwin's `Killed: 9` (`j_strsignal`).
+#[cfg(unix)]
+fn killed_notice() -> String {
+	format!(" {} ", crate::testkit::strsignal(libc::SIGKILL))
+}
+
 /// A job that an earlier command started gives no notice in a later
 /// command's output: not when it died between the two commands, not when a
 /// trap the shell ran first reads a line, not when the later command killed
@@ -2177,7 +2185,7 @@ async fn a_later_command_prints_no_notice_of_an_earlier_commands_job() {
 		assert_eq!(status, Some(0));
 		assert_eq!(scripts > 1, minimized, "minimized={minimized}: {scripts} root scripts");
 		assert!(
-			own.contains(" Killed ") && own.ends_with("done\n"),
+			own.contains(&killed_notice()) && own.ends_with("done\n"),
 			"minimized={minimized}: {own:?}"
 		);
 		let (status, own) = output(
@@ -2187,7 +2195,7 @@ async fn a_later_command_prints_no_notice_of_an_earlier_commands_job() {
 		.await;
 		assert_eq!(status, Some(0));
 		assert!(
-			own.contains(" Killed ") && own.ends_with("after\n"),
+			own.contains(&killed_notice()) && own.ends_with("after\n"),
 			"minimized={minimized}: {own:?}"
 		);
 		assert_eq!(output("echo last").await, (Some(0), "last\n".to_owned()));
@@ -2264,7 +2272,7 @@ async fn the_command_after_the_startup_files_keeps_their_jobs_notice() {
 	let first = (status, out);
 	for (name, (status, out)) in [("one-shot", one_shot), ("the shell's first command", first)] {
 		assert!(
-			status == Some(0) && out.contains(" Killed ") && out.ends_with("done\nwait=137\n"),
+			status == Some(0) && out.contains(&killed_notice()) && out.ends_with("done\nwait=137\n"),
 			"{name}: {status:?} {out:?}"
 		);
 	}
