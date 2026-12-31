@@ -36,14 +36,7 @@
 
 import type { InbandScanEvent } from "../dialect/types";
 import { isAnthropicServerToolHistoryBlock } from "../providers/anthropic-wire";
-import type {
-	AssistantMessage,
-	ImageContent,
-	StopReason,
-	TextContent,
-	ThinkingContent,
-	ToolCall,
-} from "../types";
+import type { AssistantMessage, ImageContent, StopReason, TextContent, ThinkingContent, ToolCall } from "../types";
 import {
 	clearStreamingPartialJson,
 	type StreamingPartialJsonCarrier,
