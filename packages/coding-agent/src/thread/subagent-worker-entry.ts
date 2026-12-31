@@ -23,6 +23,8 @@ import { installGlobalProxyFetch } from "@oh-my-pi/pi-ai/utils/proxy";
 import { logger } from "@oh-my-pi/pi-utils";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
 import { captureCpuProfile } from "../debug/profiler";
+import { RemoteSessionStorage } from "../session/remote-session-storage";
+import { setDefaultSessionStorage } from "../session/session-storage";
 import { isThreadId, setCurrentThreadId } from "./identity";
 import {
 	SUBAGENT_WORKER_RETIRE,
@@ -73,6 +75,21 @@ let started = false;
 
 function start(init: SubagentWorkerInit): void {
 	setCurrentThreadId(init.threadId);
+	// Main's store lives on the session storage thread: this realm's default is a client of it over the worker's own
+	// link, before any service can open a session. A sync call that meets the thread dead or past its deadline
+	// reports it to main, which ends the process; the call itself fails.
+	if (init.storage && init.storageCapabilities) {
+		setDefaultSessionStorage(
+			new RemoteSessionStorage(init.storage, init.storageCapabilities, {
+				// Every entry this worker's sessions make is owned by the storage thread before it counts as made.
+				spool: true,
+				onSyncFailure: error => {
+					port.postMessage({ type: "session-storage-fatal", reason: error.message });
+					return error;
+				},
+			}),
+		);
+	}
 	const link: WorkerThreadLink = new RpcLink(
 		{
 			send: frame => port.postMessage(frame),
