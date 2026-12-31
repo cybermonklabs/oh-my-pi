@@ -82,8 +82,9 @@ export function linterUnverifiedError(linter: string, why: string): Error {
 }
 
 /**
- * Start `command` bounded by `limits` through `runBounded` (`@oh-my-pi/pi-utils`). Resolves with `runBounded`'s
- * result, or with the error its supervisor could not start with: `runBounded` rejects, or throws, only then.
+ * Start `command` bounded by `limits` through `runBounded` (`@oh-my-pi/pi-utils`), with `stdin` as its stdin when
+ * given. Resolves with `runBounded`'s result, or with the error its supervisor could not start with: `runBounded`
+ * rejects, or throws, only then.
  */
 async function startLinterRun(
 	command: string,
@@ -91,11 +92,13 @@ async function startLinterRun(
 	cwd: string,
 	signal: AbortSignal | undefined,
 	limits: LinterCliLimits,
+	stdin?: string,
 ): Promise<BoundedRunResult | Error> {
 	const bounds = linterRunBounds(limits);
 	try {
 		return await runBounded([command, ...args], {
 			cwd,
+			stdin,
 			signal,
 			timeoutMs: bounds.timeoutMs,
 			maxTreeRssBytes: bounds.maxRssBytes,
@@ -262,6 +265,8 @@ export class BiomeCleanupError extends Error {
  * wall-clock bound each start a {@link BIOME_CLEANUP_DEADLINE_MS} deadline (a memory or output stop, which the
  * supervisor makes on its own, falls under the wall-clock bound's); a run whose end is not confirmed by then, or
  * cannot be, rejects with {@link BiomeCleanupError}, and its owner keeps it.
+ *
+ * The CLI reads `stdin`, when given, on its stdin.
  */
 export async function runBiome(
 	args: string[],
@@ -270,10 +275,11 @@ export async function runBiome(
 	signal: AbortSignal | undefined,
 	limits: LinterCliLimits,
 	owner: BiomeRunOwner,
+	stdin?: string,
 ): Promise<LinterCliResult> {
 	signal?.throwIfAborted();
 	const argv = [command, ...args];
-	const started = startLinterRun(command, args, cwd, signal, limits);
+	const started = startLinterRun(command, args, cwd, signal, limits, stdin);
 	// A supervisor that could not start ran nothing; one that reported has seen every process of the run end.
 	const outcome = started.then(run => {
 		if (run instanceof Error || run.supervisor === "ok") return "exited" as const;

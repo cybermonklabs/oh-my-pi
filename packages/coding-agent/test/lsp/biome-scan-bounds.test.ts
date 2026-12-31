@@ -105,11 +105,17 @@ if (target.endsWith("blocker.ts")) {
 	}
 }, 40_000);
 
-test("a format that a bound ended returns the supplied content even when its run exited 0", async () => {
+// Planted fault: format returns the output of a run that exited 0 although a bound ended it or its end was not seen.
+test.each([
+	["a bound ended it", { exceeded: "timeout" }],
+	["its end was not seen", { unverified: "stopped (signalled)" }],
+] as const)("a format returns the supplied content when its run exited 0 but %s", async (_name, outcome) => {
 	const target = path.join(dir, "format.ts");
-	vi.spyOn(biomeProcess, "runBiome").mockImplementation(async () => {
-		await Bun.write(target, "partially formatted\n");
-		return { stdout: "", stderr: "", exitCode: 0, exceeded: "timeout" };
+	vi.spyOn(biomeProcess, "runBiome").mockResolvedValue({
+		stdout: "partially formatted\n",
+		stderr: "",
+		exitCode: 0,
+		...outcome,
 	});
 	const client = new BiomeClient({ command: process.execPath, fileTypes: [".ts"], rootMarkers: [] }, dir);
 	try {

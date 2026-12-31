@@ -93,6 +93,17 @@ const PRINT_REPORT = `process.stdout.write(JSON.stringify({ diagnostics: [{
 `;
 /** Child source: never exit. */
 const HANG = "setInterval(() => {}, 60_000);\n";
+/**
+ * Child source: begin Biome's output, then never exit. As Biome does, it formats the file its last argument names
+ * under `--write`, and under `--stdin-file-path=<path>` it reads the content from stdin and writes stdout.
+ */
+const PARTIAL_FORMAT = `const fs = require("node:fs");
+const last = process.argv.at(-1);
+if (last.startsWith("--stdin-file-path=")) {
+	fs.readFileSync(0);
+	fs.writeSync(1, "export const val");
+} else fs.writeFileSync(last, "export const val");
+${HANG}`;
 /** Child source: ignore SIGTERM. */
 const IGNORE_TERM = `process.on("SIGTERM", () => {});\n`;
 /** Child source: grow resident memory by 8 MiB every 20 ms up to 512 MiB, then idle. */
@@ -156,8 +167,14 @@ async function writeTarget(name = "example.ts"): Promise<string> {
 	return target;
 }
 
+/** Biome's notice on stderr for a file its configuration ignores, which it then passes through unformatted. */
+const IGNORED_NOTICE = "The content was not formatted because the path `<path>` is ignored.";
+
 describe("BiomeClient format", () => {
-	test("formats the supplied content instead of stale on-disk content", async () => {
+	// Planted faults: (a) `--write <path>` in place of the content on stdin (the stand-in then exits 7, as it would
+	// for any argument list but Biome's stdin form); (b) the client writes the file itself, here the content it was
+	// given before the run.
+	test("formats the supplied content through stdin and stdout, and leaves the file to its caller", async () => {
 		const target = path.join(dir, "example.ts");
 		const unformatted = "export const value:number=1\n";
 		const formatted = "export const value: number = 1;\n";
@@ -166,34 +183,66 @@ describe("BiomeClient format", () => {
 			dir,
 			"biome",
 			`import * as fs from "node:fs";
-const [command, flag, target] = process.argv.slice(2);
-if (command !== "format" || flag !== "--write" || target !== ${JSON.stringify(target)}) process.exit(7);
-if (fs.readFileSync(target, "utf8") !== ${JSON.stringify(unformatted)}) process.exit(9);
-fs.writeFileSync(target, ${JSON.stringify(formatted)});
+const args = process.argv.slice(2);
+if (args.join(" ") !== ${JSON.stringify(`format --stdin-file-path=${target}`)}) process.exit(7);
+if (fs.readFileSync(0, "utf8") !== ${JSON.stringify(unformatted)}) process.exit(9);
+process.stdout.write(${JSON.stringify(formatted)});
 `,
 		);
 		expect(await client(command).format(target, unformatted)).toBe(formatted);
-		expect(await Bun.file(target).text()).toBe(formatted);
+		expect(await Bun.file(target).text()).toBe("export const stale = true;\n");
 	});
 
-	test("returns the original content when Biome fails", async () => {
-		const command = writeFakeExecutable(dir, "biome-failure", "process.exit(1);\n");
+	// Planted fault: the output of a run that exited non-zero is returned, here the stand-in's partial output.
+	test("returns the original content when Biome fails, whatever it printed", async () => {
+		const command = writeFakeExecutable(
+			dir,
+			"biome-failure",
+			`process.stdout.write("export const val");\nprocess.exit(1);\n`,
+		);
 		const content = "export const value = 1;\n";
 		expect(await client(command).format(path.join(dir, "example.ts"), content)).toBe(content);
 	});
 
-	test.skipIf(repoBiome === null)("honors config includes with a real Biome", async () => {
-		await Bun.write(
-			path.join(dir, "biome.json"),
-			JSON.stringify({ formatter: { enabled: true }, files: { includes: ["src/**/*.ts"] } }),
+	// Biome 2.5 passes the content of an ignored file through to stdout; this stand-in prints nothing, as a Biome that
+	// did not would, so only the notice keeps the content. Planted fault: the notice is not honoured, and the format
+	// returns the empty output.
+	test("keeps the content of a file Biome reports it did not format", async () => {
+		const target = path.join(dir, "ignored.ts");
+		const command = writeFakeExecutable(
+			dir,
+			"biome-ignored",
+			`process.stderr.write(${JSON.stringify(IGNORED_NOTICE)}.replace("<path>", process.argv.at(-1).replace("--stdin-file-path=", "")) + "\\n");\n`,
 		);
-		const results: string[] = [];
-		for (const file of ["src/configured.ts", "excluded/excluded.ts"]) {
-			await Bun.write(path.join(dir, file), "export const v:number=1\n");
-			results.push(await client(repoBiome!).format(path.join(dir, file), "export const v:number=1\n"));
-		}
-		expect(results).toEqual(["export const v: number = 1;\n", "export const v:number=1\n"]);
+		const content = "export const value:number=1\n";
+		expect(await client(command).format(target, content)).toBe(content);
 	});
+
+	// A whitespace-only file formats to an empty one: an empty output is Biome's result unless it says otherwise.
+	test.skipIf(repoBiome === null)(
+		"formats through stdin with a real Biome, honoring config includes and file types, and writes no file",
+		async () => {
+			await Bun.write(
+				path.join(dir, "biome.json"),
+				JSON.stringify({ formatter: { enabled: true }, files: { includes: ["src/**"] } }),
+			);
+			const cases = [
+				["src/configured.ts", "export const v:number=1\n", "export const v: number = 1;\n"],
+				["src/blank.ts", "\n\n", ""],
+				["excluded/excluded.ts", "export const v:number=1\n", "export const v:number=1\n"],
+				["src/notes.txt", "hello   world\n", "hello   world\n"],
+			] as const;
+			const results: string[] = [];
+			for (const [file, content] of cases) {
+				await Bun.write(path.join(dir, file), "on disk\n");
+				results.push(await client(repoBiome!).format(path.join(dir, file), content));
+			}
+			expect(results).toEqual(cases.map(([, , formatted]) => formatted));
+			expect(cases.map(([file]) => fs.readFileSync(path.join(dir, file), "utf8"))).toEqual(
+				cases.map(() => "on disk\n"),
+			);
+		},
+	);
 });
 
 describe("BiomeClient lint", () => {
@@ -679,6 +728,7 @@ require("node:fs").writeFileSync(${JSON.stringify(exited)}, "");
 		expect(markedPids(marked.mark)).toEqual([]);
 	}, 30_000);
 
+	// Planted fault: format returns Biome's stdout whatever the run's outcome (a run a bound ended has none).
 	test("the time limit ends a format whose Biome never exits, keeping the content", async () => {
 		const { command } = writeWrappedBiome("biome-wrapped-format", HANG);
 		const content = "export const value = 1;\n";
@@ -690,47 +740,58 @@ require("node:fs").writeFileSync(${JSON.stringify(exited)}, "");
 		expect(markedPids(marked.mark)).toEqual([]);
 	}, 30_000);
 
-	// Planted fault: format returns the supplied content without writing it back. The stand-in writes part of its
-	// output before it makes its ready file; the 3 s time limit leaves its start time to spare.
-	test("a format the time limit ends after Biome began writing leaves the supplied content on disk", async () => {
+	// Planted faults: (a) `--write <path>` in place of stdin, so the stand-in writes its partial output into the file;
+	// (b) format returns Biome's stdout whatever the run's outcome. The stand-in begins its output before it makes its
+	// ready file; the 3 s time limit leaves its start time to spare.
+	test("a format the time limit ends after Biome began its output returns the supplied content and writes nothing", async () => {
 		const target = path.join(dir, "example.ts");
-		const partial = "export const val";
-		const { command, ready } = writeWrappedBiome(
-			"biome-partial-format",
-			`require("node:fs").writeFileSync(process.argv.at(-1), ${JSON.stringify(partial)});\n${HANG}`,
-		);
+		await Bun.write(target, "on disk\n");
+		const { command, ready } = writeWrappedBiome("biome-partial-format", PARTIAL_FORMAT);
 		const content = "export const value = 1;\n";
 		const formatting = client(command, { timeoutMs: 3_000 }).format(target, content);
 		await waitForFile(ready);
-		expect(fs.readFileSync(target, "utf8")).toBe(partial);
+		const whileRunning = fs.readFileSync(target, "utf8");
 
 		const outcome = await settleWithin(formatting, 10_000);
 
 		expect(outcome).toEqual({ status: "fulfilled", value: content });
-		expect(fs.readFileSync(target, "utf8")).toBe(content);
+		expect({ whileRunning, after: fs.readFileSync(target, "utf8") }).toEqual({
+			whileRunning: "on disk\n",
+			after: "on disk\n",
+		});
 		expect(markedPids(marked.mark)).toEqual([]);
 	}, 30_000);
 
 	// Planted fault: format does not give its signal to the run, which then lasts to its 600 s bound.
-	test("an aborted format ends Biome's tree and rejects without writing the file again", async () => {
+	test("an aborted format ends Biome's tree, rejects, and writes nothing", async () => {
 		const target = path.join(dir, "example.ts");
-		const partial = "export const val";
-		const { command, ready } = writeWrappedBiome(
-			"biome-aborted-format",
-			`require("node:fs").writeFileSync(process.argv.at(-1), ${JSON.stringify(partial)});\n${HANG}`,
-		);
+		await Bun.write(target, "on disk\n");
+		const { command, ready } = writeWrappedBiome("biome-aborted-format", PARTIAL_FORMAT);
 		const controller = new AbortController();
 		const formatting = client(command, LONG).format(target, "export const value = 1;\n", controller.signal);
 		await waitForFile(ready);
-		expect(fs.readFileSync(target, "utf8")).toBe(partial);
 
 		controller.abort(new Error("the write's budget elapsed"));
 		const outcome = await settleWithin(formatting, 8_000);
 
 		expect(outcome.status).toBe("rejected");
 		expect(markedPids(marked.mark)).toEqual([]);
-		// The caller that aborted owns the file now: a write-back here could land after that caller moved on.
-		expect(fs.readFileSync(target, "utf8")).toBe(partial);
+		expect(fs.readFileSync(target, "utf8")).toBe("on disk\n");
+	}, 30_000);
+
+	// Planted fault: format returns Biome's stdout whatever the run's outcome (the output cap drops what it kept).
+	test("the output cap ends a format whose Biome writes more than it, keeping the content", async () => {
+		const { command } = writeWrappedBiome("biome-wrapped-format-flood", FLOOD);
+		const content = "export const value = 1;\n";
+		const formatting = client(command, { ...LONG, maxOutputBytes: MiB }).format(
+			path.join(dir, "example.ts"),
+			content,
+		);
+
+		const outcome = await settleWithin(formatting, 8_000);
+
+		expect(outcome).toEqual({ status: "fulfilled", value: content });
+		expect(markedPids(marked.mark)).toEqual([]);
 	}, 30_000);
 
 	test("the output cap ends a lint whose Biome writes more than it, and the lint fails", async () => {

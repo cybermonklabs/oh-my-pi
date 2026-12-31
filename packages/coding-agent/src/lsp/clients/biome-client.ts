@@ -3,7 +3,6 @@ import * as path from "node:path";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { Diagnostic, DiagnosticSeverity, LinterClient, ServerConfig } from "../types";
 import {
-	BiomeCleanupError,
 	BiomeRunOwner,
 	type BiomeRunState,
 	type LinterCliLimits,
@@ -135,34 +134,26 @@ export class BiomeClient implements LinterClient {
 
 	async #format(filePath: string, content: string, signal: AbortSignal): Promise<string> {
 		signal.throwIfAborted();
-		// Keep the standalone LinterClient contract: callers supply the content to
-		// format, regardless of what is currently on disk.
-		await Bun.write(filePath, content);
-		try {
-			const result = await runBiome(
-				["format", "--write", ...this.#args, filePath],
-				this.cwd,
-				this.#command,
-				signal,
-				this.#limits,
-				this.#runs,
-			);
-			if (result.exitCode === 0 && !result.exceeded && !result.unverified) return await Bun.file(filePath).text();
-		} catch (error) {
-			// An abort, the caller's or this client's disposal, ends the run and rejects here once its process tree has
-			// ended or its cleanup deadline has passed, and writes nothing: the caller that aborted may have stopped
-			// waiting, and a later write of `content` would revert whatever was written since.
-			if (signal.aborted) throw error;
-			if (error instanceof BiomeCleanupError) {
-				// A bound ended the run while the caller still waits, but the tree's exit is not confirmed: put back the
-				// content the caller supplied before rejecting. A process of that tree may still write the file.
-				await Bun.write(filePath, content).catch(() => {});
-				throw error;
-			}
-		}
-		// A run that failed, or that a bound ended, may have written part of its output: the file holds what this returns.
-		await Bun.write(filePath, content);
-		return content;
+		// Biome reads the content on stdin and prints its output, so no process of the run can write the file, however
+		// late it ends; the caller commits what this returns. An abort, the caller's or this client's disposal, ends
+		// the run and rejects once its tree has ended or its cleanup deadline has passed, as does a bound whose tree's
+		// end is not confirmed by then.
+		const result = await runBiome(
+			["format", ...this.#args, `--stdin-file-path=${filePath}`],
+			this.cwd,
+			this.#command,
+			signal,
+			this.#limits,
+			this.#runs,
+			content,
+		);
+		// Only a run that exited 0 within its bounds (the output cap included) with its end seen has printed its whole
+		// output; any other run returns the content it was given.
+		if (result.exitCode !== 0 || result.exceeded || result.unverified) return content;
+		// Biome exits 0 for a file it ignores, prints the content back, and says so on stderr. An empty output alone is
+		// a real result: whitespace-only content formats to "".
+		if (result.stderr.includes("The content was not formatted")) return content;
+		return result.stdout;
 	}
 
 	async lint(filePath: string, signal?: AbortSignal, budgetMs?: number): Promise<Diagnostic[]> {

@@ -38,6 +38,7 @@ import {
 	type WorkspaceEdit,
 } from "@oh-my-pi/pi-coding-agent/lsp/types";
 import type { LspParams, LspToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/lsp";
+import * as fileWriteFallback from "@oh-my-pi/pi-coding-agent/tools/file-write-fallback";
 import {
 	applyCodeAction,
 	collectGlobMatches,
@@ -2063,26 +2064,83 @@ describe("lsp regressions", () => {
 		expect(await runLsp({ action: "diagnostics", file: target, timeout: 8 })).toContain("stand-in diagnostic");
 	}, 30_000);
 
-	it("puts the content back when the write's budget ends a Biome format, and writes nothing after it returns", async () => {
-		const target = path.join(cwd, "target.ts");
-		const command = biomeStandIn(
-			"biome-format-hang",
-			`require("node:fs").writeFileSync(process.argv[process.argv.length - 1], "export const val");
-setInterval(() => {}, 1_000);
-`,
-		);
-		// The runner's own bound outlasts the write's 5 s budget and the 4.5 s the write then waits for the formatter,
-		// so only the budget's abort can end this run before the later write below.
+	/**
+	 * A stand-in `biome format` named `name`. It begins Biome's output, then records its pid, its parent (the run's
+	 * supervisor) and its arguments in `started`. With `fail` it then exits 1. Otherwise it runs until it is stopped,
+	 * and once `late` exists it writes a stale output and makes `<late>.done`. As Biome does, it writes the file its
+	 * last argument names under `--write`, and under `--stdin-file-path=<path>` reads the content from stdin and writes
+	 * stdout.
+	 */
+	function formatStandIn(name: string, { fail = false } = {}): { command: string; started: string; late: string } {
+		const started = path.join(cwd, `${name}.started`);
+		const late = path.join(cwd, `${name}.late`);
+		const source = `const fs = require("node:fs");
+const args = process.argv.slice(2);
+const last = args.at(-1);
+const stdin = last.startsWith("--stdin-file-path=");
+if (stdin) fs.readFileSync(0);
+const output = text => (stdin ? fs.writeSync(1, text) : fs.writeFileSync(last, text));
+output("export const val");
+fs.writeFileSync(${JSON.stringify(started)}, JSON.stringify({ pid: process.pid, supervisor: process.ppid, args }));
+${fail ? "process.exit(1);" : ""}
+const wait = setInterval(() => {
+	if (!fs.existsSync(${JSON.stringify(late)})) return;
+	clearInterval(wait);
+	output("export const stale = 3;\\n");
+	fs.writeFileSync(${JSON.stringify(`${late}.done`)}, "");
+	setInterval(() => {}, 60_000);
+}, 20);
+`;
+		return { command: writeFakeExecutable(cwd, name, source), started, late };
+	}
+
+	/** Serve `.ts` files with a Biome client for `command` whose runs end at `timeoutMs`. */
+	function useBiomeFormatter(command: string, timeoutMs: number): void {
 		useServers({
 			biome: {
 				...FAKE_TS,
 				command: "biome",
 				resolvedCommand: command,
-				createClient: (config, root) => new BiomeClient(config, root, { timeoutMs: 12_000 }),
+				createClient: (config, root) => new BiomeClient(config, root, { timeoutMs }),
 			},
 		});
+	}
+
+	/** Poll `condition` every 20 ms; a real process changes it, on the OS clock. Fails after `ms`. */
+	async function until(condition: () => boolean, ms: number): Promise<void> {
+		const deadline = Date.now() + ms;
+		while (!condition()) {
+			if (Date.now() > deadline) throw new Error(`condition unmet after ${ms} ms`);
+			await Bun.sleep(20);
+		}
+	}
+
+	/** A process's state, parent and start time from /proc (Linux), or undefined once it is gone. */
+	function procStat(pid: number): { state: string; parent: number; start: string } | undefined {
+		try {
+			const raw = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+			const fields = raw.slice(raw.lastIndexOf(") ") + 2).split(" ");
+			return { state: fields[0]!, parent: Number(fields[1]), start: fields[19]! };
+		} catch (error) {
+			if (piUtils.hasFsCode(error, "ENOENT")) return undefined;
+			throw error;
+		}
+	}
+
+	/** Whether a process runs: it exists and is not a zombie. */
+	function procLive(pid: number): boolean {
+		const state = procStat(pid)?.state;
+		return state !== undefined && state !== "Z" && state !== "X";
+	}
+
+	// The runner's own bound (12 s) outlasts the write's 5 s budget, so only the budget's abort ends the run. Planted
+	// fault: `--write <path>` in place of stdin, so the stand-in writes its partial output into the file and the write
+	// leaves it there.
+	it("returns with its content on disk when its budget ends a Biome format that began its output", async () => {
+		const target = path.join(cwd, "target.ts");
+		const { command, started } = formatStandIn("biome-format-hang");
+		useBiomeFormatter(command, 12_000);
 		const content = "export const value = 1;\n";
-		const started = Date.now();
 
 		const result = await createLspWritethrough(cwd, { enableFormat: true, enableDiagnostics: false })(
 			target,
@@ -2091,13 +2149,127 @@ setInterval(() => {}, 1_000);
 
 		expect(result.finalContent).toBe(content);
 		expect(fs.readFileSync(target, "utf8")).toBe(content);
-		const later = "export const later = 2;\n";
-		fs.writeFileSync(target, later);
-		// Real time: the bound that would end an unaborted run is the 12 s timer of a real child process, and a write
-		// the format makes after its run ends can land only before that bound plus its own write-back.
-		await Bun.sleep(Math.max(0, started + 13_000 - Date.now()));
-		expect(fs.readFileSync(target, "utf8")).toBe(later);
-	}, 40_000);
+		// The stand-in began its output, so the budget cut the format short.
+		expect(JSON.parse(fs.readFileSync(started, "utf8")).args).toEqual([
+			"format",
+			expect.stringMatching(/^--stdin-file-path=.*target\.ts$/),
+		]);
+	}, 30_000);
+
+	// Planted fault: `--write <path>` in place of stdin, so the failed run's partial output stays in the file.
+	it("commits its content when its Biome format fails after beginning its output", async () => {
+		const target = path.join(cwd, "target.ts");
+		const { command, started } = formatStandIn("biome-format-fail", { fail: true });
+		useBiomeFormatter(command, 12_000);
+		const content = "export const value = 1;\n";
+
+		const result = await createLspWritethrough(cwd, { enableFormat: true, enableDiagnostics: false })(
+			target,
+			content,
+		);
+
+		expect(fs.existsSync(started)).toBe(true);
+		expect(result.finalContent).toBe(content);
+		expect(fs.readFileSync(target, "utf8")).toBe(content);
+	}, 30_000);
+
+	// A custom formatter can settle after the write stopped waiting for it: `LspLinterClient.format` takes no signal.
+	// Planted fault: the write's own work, which goes on after its stop, commits that late result.
+	it("commits nothing of a format that settles after the write stopped waiting for it", async () => {
+		const target = path.join(cwd, "target.ts");
+		const started = Promise.withResolvers<void>();
+		const late = Promise.withResolvers<string>();
+		useServers({
+			late: {
+				...FAKE_TS,
+				command: "late-formatter",
+				createClient: () => ({
+					format: () => {
+						started.resolve();
+						return late.promise;
+					},
+					lint: async () => [],
+				}),
+			},
+		});
+		const writes = vi.spyOn(fileWriteFallback, "writeFileWithFallback");
+		const controller = new AbortController();
+		const content = "export const value = 1;\n";
+		const writing = createLspWritethrough(cwd, { enableFormat: true, enableDiagnostics: false })(
+			target,
+			content,
+			controller.signal,
+		);
+		await started.promise;
+		controller.abort(new Error("the caller stopped"));
+		const result = await writing;
+
+		late.resolve("export const formatted = 1;\n");
+		// The write's work resumes in microtasks once the late result settles, and a commit calls the write at once:
+		// one turn of the event loop runs them all.
+		const turn = Promise.withResolvers<void>();
+		setImmediate(turn.resolve);
+		await turn.promise;
+
+		expect(result.finalContent).toBe(content);
+		expect(writes.mock.calls.map(([, bytes]) => bytes)).toEqual([content]);
+		expect(fs.readFileSync(target, "utf8")).toBe(content);
+	});
+
+	// The run's supervisor is held with SIGSTOP, so it can neither stop the formatter nor report: the write's budget
+	// ends while the formatter runs on, and the formatter's late output comes after the write returned and a newer
+	// write landed. Linux only: the test reads the supervisor's state and parent from /proc. Planted fault:
+	// `--write <path>` in place of stdin, so the formatter writes the file itself and overwrites the newer write.
+	it.skipIf(process.platform !== "linux")(
+		"keeps a newer write when a Biome format outlives its write while the run's supervisor is suspended",
+		async () => {
+			const target = path.join(cwd, "target.ts");
+			const { command, started, late } = formatStandIn("biome-format-late");
+			useBiomeFormatter(command, 25_000);
+			const original = "export const value = 1;\n";
+			const later = "export const later = 2;\n";
+			const begun = Date.now();
+			const writing = createLspWritethrough(cwd, { enableFormat: true, enableDiagnostics: false })(target, original);
+			await until(() => fs.existsSync(started), 10_000);
+			const { pid, supervisor } = JSON.parse(fs.readFileSync(started, "utf8")) as {
+				pid: number;
+				supervisor: number;
+			};
+			const birth = procStat(supervisor)?.start;
+			expect(procStat(supervisor)?.parent).toBe(process.pid);
+			expect(procStat(pid)?.parent).toBe(supervisor);
+			const resume = () => {
+				const stat = procStat(supervisor);
+				if (stat?.start === birth && stat?.state === "T") process.kill(supervisor, "SIGCONT");
+			};
+			try {
+				process.kill(supervisor, "SIGSTOP");
+				await until(() => procStat(supervisor)?.state === "T", 1_000);
+				const whileFormatting = fs.readFileSync(target, "utf8");
+				const result = await writing;
+				const returnedAfter = Date.now() - begun;
+				const returned = fs.readFileSync(target, "utf8");
+				fs.writeFileSync(target, later);
+				fs.writeFileSync(late, "");
+				await until(() => fs.existsSync(`${late}.done`), 5_000);
+				resume();
+				await until(() => !procLive(pid) && !procLive(supervisor), 5_000);
+
+				expect({
+					finalContent: result.finalContent,
+					whileFormatting,
+					returned,
+					after: fs.readFileSync(target, "utf8"),
+				}).toEqual({ finalContent: original, whileFormatting: original, returned: original, after: later });
+				// The write stops waiting for the formatter at its 5 s budget: it returns before a further 4.5 s wait
+				// would end.
+				expect(returnedAfter).toBeLessThan(8_000);
+			} finally {
+				resume();
+			}
+		},
+		30_000,
+	);
 
 	/** Workspace-symbol search over servers (keyed by name) that each throw or answer with symbols. */
 	function searchSymbols(answers: Record<string, Error | SymbolInformation[]>, query: string) {
