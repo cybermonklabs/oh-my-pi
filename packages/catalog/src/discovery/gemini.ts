@@ -65,7 +65,7 @@ const geminiModelListResponseSchema = type({
  * Configuration for Google Generative AI model discovery.
  */
 export interface GeminiDiscoveryOptions {
-	/** API key for the Google Generative AI public endpoint. */
+	/** API key, sent as `x-goog-api-key`: a URL ends in logs. */
 	apiKey: string;
 	/** Optional endpoint override for testing or proxying. */
 	baseUrl?: string;
@@ -105,11 +105,12 @@ export async function fetchGeminiModels(
 	let nextPageToken: string | undefined;
 
 	for (let page = 0; page < maxPages; page += 1) {
-		const requestUrl = buildModelsUrl(baseUrl, options.apiKey, pageSize, nextPageToken);
+		const requestUrl = buildModelsUrl(baseUrl, pageSize, nextPageToken);
 		let response: Response;
 		try {
 			response = await fetchImpl(requestUrl, {
 				method: "GET",
+				headers: { "x-goog-api-key": options.apiKey },
 				signal: options.signal,
 			});
 		} catch {
@@ -153,9 +154,8 @@ export async function fetchGeminiModels(
 	return Array.from(modelsById.values()).sort((left, right) => left.id.localeCompare(right.id));
 }
 
-function buildModelsUrl(baseUrl: string, apiKey: string, pageSize: number, pageToken?: string): URL {
+function buildModelsUrl(baseUrl: string, pageSize: number, pageToken?: string): URL {
 	const url = new URL(`${baseUrl}/models`);
-	url.searchParams.set("key", apiKey);
 	url.searchParams.set("pageSize", String(pageSize));
 	if (pageToken) {
 		url.searchParams.set("pageToken", pageToken);

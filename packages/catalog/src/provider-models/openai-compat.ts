@@ -3905,6 +3905,15 @@ const XIAOMI_TOKEN_PLAN_BASE_URLS: Record<XiaomiTokenPlanRegion, string> = {
 	cn: "https://token-plan-cn.xiaomimimo.com/v1",
 };
 
+/**
+ * The address a person gave a provider, or undefined at the vendor's own: a full catalog snapshot answers `baseUrl`
+ * with the catalog's address, which is not always the one that lists the models.
+ */
+function redirectedBaseUrl(config: ProviderConfig | undefined, vendorDomain: string): string | undefined {
+	const host = config?.baseUrl ? URL.parse(config.baseUrl)?.hostname : undefined;
+	return host === vendorDomain || host?.endsWith(`.${vendorDomain}`) ? undefined : config?.baseUrl;
+}
+
 /** Builds a Xiaomi model manager, preserving Token Plan region provider ids during discovery. */
 export function xiaomiModelManagerOptions(
 	config?: XiaomiModelManagerConfig,
@@ -3915,12 +3924,15 @@ export function xiaomiModelManagerOptions(
 		config?.tokenPlanRegion !== undefined ||
 		providerId.startsWith("xiaomi-token-plan-") ||
 		(apiKey !== undefined && isXiaomiTokenPlanKey(apiKey));
-	// Token-plan keys always use a TP cluster (tried in order); the catalog's baseUrl would pin the standard endpoint.
-	const baseUrls = !isTokenPlanKey
-		? [config?.baseUrl ?? "https://api.xiaomimimo.com/v1"]
-		: config?.tokenPlanRegion
-			? [XIAOMI_TOKEN_PLAN_BASE_URLS[config.tokenPlanRegion]]
-			: Object.values(XIAOMI_TOKEN_PLAN_BASE_URLS);
+	const redirected = redirectedBaseUrl(config, "xiaomimimo.com");
+	// At Xiaomi's own address a token-plan key always uses a TP cluster (tried in order).
+	const baseUrls = redirected
+		? [redirected]
+		: !isTokenPlanKey
+			? [config?.baseUrl ?? "https://api.xiaomimimo.com/v1"]
+			: config?.tokenPlanRegion
+				? [XIAOMI_TOKEN_PLAN_BASE_URLS[config.tokenPlanRegion]]
+				: Object.values(XIAOMI_TOKEN_PLAN_BASE_URLS);
 	const references = createBundledReferenceMap<"openai-completions">("xiaomi");
 	for (const seed of seedModels<"openai-completions">(providerId)) {
 		references.set(seed.id, seed);
@@ -5672,7 +5684,7 @@ export function zaiModelManagerOptions(config?: ProviderConfig): ModelManagerOpt
 	return createOpenAICompatibleModelManagerOptions<ZaiApi>({
 		api: "anthropic-messages",
 		providerId: "zai",
-		baseUrl: ZAI_OPENAI_BASE_URL,
+		baseUrl: redirectedBaseUrl(config, "z.ai") ?? ZAI_OPENAI_BASE_URL,
 		apiKey: config?.apiKey,
 		config,
 		requireApiKey: true,

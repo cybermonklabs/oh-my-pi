@@ -7,6 +7,7 @@
 - `productIdentityKey` (`@oh-my-pi/pi-catalog/identity`) gives one key to a model across its providers, spellings and routes, and separate keys to products that share a class, family and revision; `productIdentityKeys` gives a row the keys of both the id its provider is sent and its own catalog id ([#19682](https://github.com/can1357/oh-my-pi/pull/19682) by [@sjawhar](https://github.com/sjawhar))
 ### Fixed
 
+- A `google`, `zai` or Xiaomi provider with a `baseUrl` of its own asks that address for its models. Before, each start sent its key to the vendor instead, for `google` in the URL. The Gemini key now goes in the `x-goog-api-key` header everywhere.
 - Fixed LiteLLM discovery sending OpenAI-backed models that the Responses API refuses to the Responses API, and routing an alias by its name instead of by the OpenAI model its deployment serves.
 - Fixed Responses requests to an `openai` provider model at an address other than `api.openai.com` sending `stream_options.include_obfuscation`. A gateway that translates the call to chat completions keeps `stream_options`, drops `stream`, and the upstream answers 400. The opt-out now goes only to the `openai` provider at exactly `api.openai.com`, so other providers at that host and OpenAI's regional hosts, such as `eu.api.openai.com`, no longer send it; this costs stream bandwidth only, and `compat.supportsObfuscationOptOut: true` in models.yml keeps it. The model cache is invalidated, so discovered models are fetched again once; an offline start before that shows only the bundled models for those providers.
 

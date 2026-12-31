@@ -4,6 +4,8 @@ import type { FetchImpl } from "../types";
 
 export interface GoogleModelManagerConfig {
 	apiKey?: string;
+	/** Endpoint of the native Gemini API (`…/v1beta`); Google's own when omitted. */
+	baseUrl?: string;
 	fetch?: FetchImpl;
 }
 
@@ -32,11 +34,12 @@ export function googleModelManagerOptions(
 	config?: GoogleModelManagerConfig,
 ): ModelManagerOptions<"google-generative-ai"> {
 	const apiKey = config?.apiKey;
+	const baseUrl = config?.baseUrl;
 	return {
 		providerId: "google",
 		dropCachedModelIdsOnStaticMismatch: GEMINI_FLASH_CACHE_MIGRATION_MODEL_IDS,
 		...(apiKey
-			? { fetchDynamicModels: () => fetchGeminiModels({ apiKey, fetch: toDiscoveryFetch(config?.fetch) }) }
+			? { fetchDynamicModels: () => fetchGeminiModels({ apiKey, baseUrl, fetch: toDiscoveryFetch(config?.fetch) }) }
 			: undefined),
 	};
 }
