@@ -108,12 +108,14 @@ mod apfs;
 mod btrfs;
 pub mod cow;
 mod diff;
+pub mod identity;
 mod linux_reflink;
 mod overlayfs;
 mod projfs;
 mod rcopy;
 mod tree;
 mod windows_block_clone;
+pub mod worktree_registration;
 mod zfs;
 
 pub use diff::{ChangeKind, Diff, FileChange};
