@@ -759,12 +759,16 @@ fn cancel_local_copy_reports_like_upstream() {
 	let (dst, run_ended) = (dir.path().join("dst"), Arc::clone(&ended));
 	let canceller = std::thread::spawn(move || {
 		let deadline = Instant::now() + Duration::from_secs(120);
+		// The receiver's file's own size, read through the file: on Windows a
+		// directory entry's size (`DirEntry::metadata`) is the one the listing
+		// recorded, which stays 0 until the receiver closes the file, so the
+		// copy would look under way only once it had ended.
 		let under_way = || {
 			fs::read_dir(&dst)
 				.into_iter()
 				.flatten()
 				.flatten()
-				.any(|entry| entry.metadata().is_ok_and(|meta| meta.len() > 0))
+				.any(|entry| fs::metadata(entry.path()).is_ok_and(|meta| meta.len() > 0))
 		};
 		while !under_way() && !run_ended.load(Ordering::Relaxed) && Instant::now() < deadline {
 			std::thread::sleep(Duration::from_millis(10));
@@ -961,6 +965,135 @@ fn a_cancel_after_the_exit_is_logged_changes_only_the_status() {
 	let dir = tree();
 	let (code, out, err) = copy_cancelled_at(dir.path(), &[], "dst/", Some("exit logged"));
 	assert_eq!((code, out.as_str(), err.as_str()), (RERR_SIGNAL, "", ""));
+}
+
+/// A cancel that lands while the client waits for its local server half (the
+/// client's side has ended; the half is at its end): the client stops waiting
+/// at once, logs the signal trailer and stops the half, whose generator
+/// reports SIGUSR1, the two lines of a cancel mid-copy
+/// (`cancel_local_copy_reports_like_upstream`). The half used to wait up to
+/// 10 s to be stopped while the client waited for it to end.
+#[test]
+fn a_cancel_while_the_client_waits_for_its_half_ends_the_run_at_once() {
+	use clap::Parser as _;
+	let dir = tempfile::tempdir().unwrap();
+	make_tree(&dir.path().join("src"));
+	let (mut host, cap) = crate::host::Host::for_test_owning("rsync", Vec::new(), dir.path());
+	let cancel = host.cancel_flag_for_test();
+	let cancelled_at = Arc::new(std::sync::Mutex::new(None));
+	let at = Arc::clone(&cancelled_at);
+	*super::SERVER_BEFORE_END.lock().unwrap() = Some((
+		"dst-waited-for",
+		Box::new(move || {
+			// Time for the client to reach its wait for the half.
+			std::thread::sleep(Duration::from_millis(300));
+			*at.lock().unwrap() = Some(Instant::now());
+			cancel.store(true, Ordering::Relaxed);
+		}),
+	));
+	let parsed = Rsync::try_parse_from(["rsync", "--", "-a", "src/", "dst-waited-for/"]).unwrap();
+	let code = crate::host::run_caught::<Rsync>(parsed, &mut host);
+	let ended = Instant::now();
+	let left = super::SERVER_BEFORE_END.lock().unwrap().take();
+	let err = cap.err();
+	assert!(left.is_none(), "the server half never reached its end: code {code}, stderr {err:?}");
+	let took = ended.saturating_duration_since(cancelled_at.lock().unwrap().expect("the hook ran"));
+	assert!(
+		took < Duration::from_secs(2),
+		"the run ended {took:?} after the cancel: code {code}, stderr {err:?}"
+	);
+	assert_eq!(
+		(code, err.as_str()),
+		(
+			RERR_SIGNAL,
+			"rsync error: received SIGINT, SIGTERM, or SIGHUP (code 20) at rsync.c(874) \
+			 [sender=3.5.1]\nrsync error: received SIGUSR1 (code 19) at main.c(1687) \
+			 [generator=3.5.1]\n"
+		)
+	);
+}
+
+/// A cancel that lands just after the local half read the host's cancel at
+/// its end and found none, before the client stops the half: only the
+/// client logs a signal trailer. The half ends as it would have, or, when
+/// the client stops it first, as the stopped child does (`received
+/// SIGUSR1`). The half used to read the cancel a second time and log its own
+/// `received SIGINT` line beside the client's.
+#[test]
+fn a_cancel_after_the_half_checked_for_one_logs_one_signal_trailer() {
+	use clap::Parser as _;
+	let dir = tempfile::tempdir().unwrap();
+	make_tree(&dir.path().join("src"));
+	let (mut host, cap) = crate::host::Host::for_test_owning("rsync", Vec::new(), dir.path());
+	let cancel = host.cancel_flag_for_test();
+	*super::SERVER_AFTER_CANCEL_READ.lock().unwrap() = Some((
+		"dst-checked-first",
+		Box::new(move || {
+			// Time for the client to reach its wait for the half; the half
+			// goes on at once, before the client stops it.
+			std::thread::sleep(Duration::from_millis(300));
+			cancel.store(true, Ordering::Relaxed);
+		}),
+	));
+	let parsed = Rsync::try_parse_from(["rsync", "--", "-a", "src/", "dst-checked-first/"]).unwrap();
+	let code = crate::host::run_caught::<Rsync>(parsed, &mut host);
+	let left = super::SERVER_AFTER_CANCEL_READ.lock().unwrap().take();
+	let err = cap.err();
+	assert!(left.is_none(), "the server half never reached its end: code {code}, stderr {err:?}");
+	let trailer = "rsync error: received SIGINT, SIGTERM, or SIGHUP (code 20) at rsync.c(874) [sender=3.5.1]\n";
+	let stopped = "rsync error: received SIGUSR1 (code 19) at main.c(1687) [generator=3.5.1]\n";
+	assert_eq!(code, RERR_SIGNAL, "stderr {err:?}");
+	assert!(
+		err == trailer || err == format!("{trailer}{stopped}"),
+		"one signal trailer, the client's: stderr {err:?}"
+	);
+}
+
+/// The client's wait for its in-process half ([`super::PeerKind::join_local`],
+/// which `PeerKind::status` and the recovery after a failed drain use) ends
+/// at once on a host cancel and leaves the half to `stop`: a half that saw
+/// the cancel at its end waits to be stopped, so a join held the run until
+/// that wait ran out (10 s). The control: with no cancel the join waits for
+/// a half that ends by itself and returns its status.
+#[test]
+fn a_cancel_ends_the_clients_wait_for_its_half_and_leaves_it_to_stop() {
+	type Half = Box<dyn FnOnce(Arc<AtomicBool>) -> i32 + Send>;
+	let peer = |kill: &Arc<AtomicBool>, cancel: &Arc<AtomicBool>, half: Half| {
+		let k = Arc::clone(kill);
+		super::PeerKind::Local {
+			handle: Some(thread::spawn(move || half(k))),
+			kill: Arc::clone(kill),
+			cancel: Arc::clone(cancel),
+		}
+	};
+	// The control: no cancel; a half that ends after 50 ms with status 7.
+	let (kill, cancel) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+	let mut done = peer(&kill, &cancel, Box::new(|_| {
+		thread::sleep(Duration::from_millis(50));
+		7
+	}));
+	assert_eq!(done.join_local(), Some(7));
+	// A half that waits to be stopped (up to 10 s, as at its end), then a cancel.
+	let (kill, cancel) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+	let mut waiting = peer(&kill, &cancel, Box::new(|kill| {
+		let start = Instant::now();
+		while !kill.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(10) {
+			thread::sleep(Duration::from_millis(1));
+		}
+		// Stopped: SIGUSR1's code 19, as `stop` makes the half report it.
+		if kill.load(Ordering::Relaxed) { 19 } else { 0 }
+	}));
+	let start = Instant::now();
+	cancel.store(true, Ordering::Relaxed);
+	assert_eq!(waiting.join_local(), None, "a cancelled wait returns no status");
+	assert!(start.elapsed() < Duration::from_secs(1), "the wait ended {:?} after the cancel", start.elapsed());
+	assert!(
+		matches!(&waiting, super::PeerKind::Local { handle: Some(_), .. }),
+		"the half is left to stop"
+	);
+	waiting.stop();
+	assert!(start.elapsed() < Duration::from_secs(2), "stop took {:?}", start.elapsed());
+	assert!(kill.load(Ordering::Relaxed));
 }
 
 /// A cancelled run ends with upstream's signal exit (code 20).
