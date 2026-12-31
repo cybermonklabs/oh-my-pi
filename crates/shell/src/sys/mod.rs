@@ -88,6 +88,7 @@ pub(crate) use crate::sys::{
 pub use crate::sys::{
 	fs::{StdFile, StdFs, std_stream},
 	park::Parker,
+	pump::os::settle_kicks as settle_feed_ends,
 	relay::{ByteDecoder, OutputDecoding},
 	spawn::{
 		Exits, Leftover, NativeSpawner, Sessions, SpawnChanges, SpawnConfig, dispositions_changed,

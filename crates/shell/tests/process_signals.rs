@@ -8766,6 +8766,367 @@ fn a_caught_signal_that_ends_the_shell_leaves_its_foreground_command_running() {
 	}
 }
 
+/// The reader of a pipeline's last stage reads its end of file once a
+/// signal the shell catches has ended it (bash's EXIT trap), so the run's
+/// output ends: obash's process held the only write end of its input. On
+/// macOS that input is a FIFO, whose end of file a read that returns
+/// nothing takes away from the other readers. The shell's own last read of
+/// it at its end took it from the `cat` the close had woken, which then
+/// waited for ever, holding the run's output open (the `{child} | cat` rows
+/// of [`a_caught_signal_that_ends_the_shell_leaves_its_foreground_command_running`]
+/// timed out). [`ONE_READER`]: also opening it by path, also a
+/// grandchild, also an extra fd that a child may open by path.
+#[test]
+fn a_caught_signal_that_ends_the_shell_ends_the_reader_of_its_pipe() {
+	term_rows(ONE_READER);
+}
+
+/// As [`a_caught_signal_that_ends_the_shell_ends_the_reader_of_its_pipe`],
+/// with [`READERS_IN_TURN`]: a reader that starts after the end reads it at
+/// once.
+#[test]
+fn a_caught_signal_that_ends_the_shell_ends_the_readers_of_its_pipe_in_turn() {
+	term_rows(READERS_IN_TURN);
+}
+
+/// As [`a_caught_signal_that_ends_the_shell_ends_the_reader_of_its_pipe`],
+/// with [`READERS_AT_ONCE`]: of two readers asleep in a macOS FIFO when its
+/// last write end closes, one got the end and the other slept on, with no
+/// shell left to bring it again.
+#[test]
+fn a_caught_signal_that_ends_the_shell_ends_the_readers_of_its_pipe_at_once() {
+	term_rows(READERS_AT_ONCE);
+}
+
+/// Each of `rows` ([`ReaderRow`]), its rounds each: `TERM` once the readers
+/// sleep in their reads and the producer still runs (a round where it may
+/// have ended first does not count), and at most 10 s for the output's end.
+fn term_rows(rows: &[ReaderRow]) {
+	for row in rows {
+		let script = format!("trap 'echo x' EXIT; {}; echo after", row.script);
+		let (mut done, mut late) = (0, 0);
+		while done < row.rounds {
+			match term_once_readers_sleep(&script, row, TEN_S) {
+				Ok(Some(_)) => done += 1,
+				Ok(None) => {
+					late += 1;
+					assert!(late <= row.rounds, "{script}: the producer ended first in {late} rounds");
+				},
+				Err(e) => panic!("{script}: round {} of {}: {e}", done + 1, row.rounds),
+			}
+		}
+	}
+}
+
+const TEN_S: Duration = Duration::from_secs(10);
+
+/// The signal comes this long before the end of the producer's life, or
+/// the round is not made.
+const MARGIN: Duration = Duration::from_millis(500);
+
+/// A pipeline of [`term_rows`].
+struct ReaderRow {
+	/// The pipeline, between the EXIT trap and `echo after`.
+	script:  &'static str,
+	/// The names of its readers ([`READERS`] for most).
+	names:   &'static [&'static str],
+	/// How many processes of the group by those names sleep in their reads
+	/// before the signal.
+	readers: usize,
+	/// How many lines `0` its readers print at their end of file (`wc -c`):
+	/// a reader that something killed prints none.
+	zeros:   usize,
+	rounds:  u32,
+	/// The producer's life in seconds.
+	life:    u64,
+}
+
+/// The readers of most rows.
+const READERS: &[&str] = &["cat", "head", "wc"];
+
+const fn row(script: &'static str, readers: usize, rounds: u32, life: u64) -> ReaderRow {
+	ReaderRow { script, names: READERS, readers, zeros: 0, rounds, life }
+}
+
+const ONE_READER: &[ReaderRow] = &[
+	// The release's own, whose producer ends 3 s in.
+	row("/bin/sleep 3 | /bin/cat", 1, 20, 3),
+	row("/bin/sleep 30 | /usr/bin/head -1", 1, 3, 30),
+	row("/bin/sleep 30 | /bin/sh -c '/bin/cat'", 1, 3, 30),
+	row("/bin/sleep 30 | /bin/cat /dev/stdin", 1, 3, 30),
+	row("/bin/sleep 30 | /bin/cat /dev/fd/3 3<&0 < /dev/null", 1, 3, 30),
+	ReaderRow { zeros: 1, ..row("/bin/sleep 30 | /usr/bin/wc -c", 1, 3, 30) },
+];
+
+const READERS_IN_TURN: &[ReaderRow] = &[
+	row("/bin/sleep 30 | { /usr/bin/head -1; /bin/cat; }", 1, 3, 30),
+	row("{ echo a; /bin/sleep 30; } | while read l; do /bin/cat; done", 1, 3, 30),
+	row("/bin/sleep 30 | /bin/sh -c '/usr/bin/head -1; /bin/cat'", 1, 3, 30),
+	// The `sh` itself reads (macOS's `/bin/sh` runs bash or dash as `sh`).
+	ReaderRow {
+		names: &["sh", "bash", "dash"],
+		..row("/bin/sleep 30 | /bin/sh -c 'while read l; do /bin/cat; done'", 1, 3, 30)
+	},
+	ReaderRow {
+		zeros: 1,
+		..row("/bin/sleep 30 | /bin/sh -c '/usr/bin/head -1; /usr/bin/wc -c'", 1, 3, 30)
+	},
+];
+
+const READERS_AT_ONCE: &[ReaderRow] = &[
+	row("/bin/sleep 30 | { /bin/cat <&0 & /bin/cat; }", 2, 5, 30),
+	row("/bin/sleep 30 | /bin/sh -c 'exec 3<&0; /bin/cat <&3 & /bin/cat <&3 & wait'", 2, 5, 30),
+	row(
+		"/bin/sleep 30 | /bin/sh -c 'exec 3<&0; /bin/cat <&3 & /bin/cat <&3 & /bin/cat <&3 & wait'",
+		3,
+		5,
+		30,
+	),
+	ReaderRow {
+		zeros: 2,
+		..row(
+			"/bin/sleep 30 | /bin/sh -c 'exec 3<&0; /usr/bin/wc -c <&3 & /usr/bin/wc -c <&3 & wait'",
+			2,
+			5,
+			30,
+		)
+	},
+];
+
+/// A row of [`group_rows`]: its pid, state, and program name (the last
+/// element of the program's path).
+fn group_row(row: &str) -> Option<(libc::pid_t, &str, &str)> {
+	let mut fields = row.split_whitespace();
+	let pid = fields.next()?.parse().ok()?;
+	let state = fields.nth(2)?;
+	let program = fields.next()?;
+	Some((pid, state, program.rsplit('/').next().unwrap_or(program)))
+}
+
+/// One round of [`term_rows`]: obash as bash runs `script` in a process
+/// group of its own and gets `TERM` once `row.readers` processes of the
+/// group named in `row.names` sleep in their reads: each in state `S`, then
+/// each of its threads seen blocked through a span (`wait_blocked_alone`),
+/// as nothing else of theirs waits before their read, and each still there
+/// after it (one that ended first fails the round). Its standard output
+/// (which the readers hold, and the producer does not) must end within
+/// `wait` with `x` and `row.zeros` lines `0`, and the shell must have ended
+/// of the signal, seen (unreaped) before the group is killed. How long after
+/// the signal the output ended; `None`: the producer could have ended
+/// before the signal (it was due within [`MARGIN`], or was gone at it), so
+/// the round is not made.
+fn term_once_readers_sleep(
+	script: &str,
+	row: &ReaderRow,
+	wait: Duration,
+) -> Result<Option<Duration>, String> {
+	use std::io::Read as _;
+
+	let life = Duration::from_secs(row.life);
+	let born = Instant::now();
+	let mut started = Run::obash("bash", &["-c", script]).own_group().spawn();
+	let pid = libc::pid_t::try_from(started.child.id()).expect("a pid");
+	let drain = |from: Option<Box<dyn io::Read + Send>>| {
+		let (tx, rx) = std::sync::mpsc::channel();
+		std::thread::spawn(move || {
+			let mut text = Vec::new();
+			if let Some(mut from) = from {
+				let _ = from.read_to_end(&mut text);
+			}
+			let _ = tx.send(text);
+		});
+		rx
+	};
+	let out = drain(started.child.stdout.take().map(|s| Box::new(s) as _));
+	let err = drain(started.child.stderr.take().map(|s| Box::new(s) as _));
+	let round = || {
+		let limit = Instant::now() + TEN_S;
+		let readers = loop {
+			let rows = group_rows(pid);
+			let asleep: Vec<libc::pid_t> = rows
+				.lines()
+				.filter_map(group_row)
+				.filter(|&(reader, state, name)| {
+					reader != pid && state.starts_with('S') && row.names.contains(&name)
+				})
+				.map(|(reader, ..)| reader)
+				.collect();
+			if asleep.len() >= row.readers {
+				break asleep;
+			}
+			if born.elapsed() + MARGIN >= life {
+				return Ok(None);
+			}
+			if Instant::now() > limit {
+				return Err(format!("{} readers never slept in 10 s:\n{rows}", row.readers));
+			}
+			std::thread::sleep(Duration::from_millis(10));
+		};
+		for &reader in &readers {
+			pty_support::wait_blocked_alone(reader);
+		}
+		// Each reader still there: one that ended before the signal, of an
+		// early end of file or a failed open, would leave nothing for the
+		// signal to strand, and an `x` alone would pass. The margin is
+		// checked after the look, so that the producer ran through it.
+		let rows = group_rows(pid);
+		if born.elapsed() + MARGIN >= life {
+			return Ok(None);
+		}
+		let alive = |reader: libc::pid_t| {
+			rows
+				.lines()
+				.filter_map(group_row)
+				.any(|(p, state, _)| p == reader && !state.starts_with('Z'))
+		};
+		if let Some(gone) = readers.iter().find(|&&reader| !alive(reader)) {
+			return Err(format!("reader {gone} ended before the signal:\n{rows}"));
+		}
+		let sent = Instant::now();
+		// SAFETY: kill takes integer ids; the shell is not reaped yet.
+		if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+			return Err(format!("signal the shell: {}", io::Error::last_os_error()));
+		}
+		// The producer still ran when the signal came.
+		let producing = group_rows(pid)
+			.lines()
+			.filter_map(group_row)
+			.any(|(_, state, name)| name == "sleep" && !state.starts_with('Z'));
+		if !producing {
+			return Ok(None);
+		}
+		let Ok(stdout) = out.recv_timeout(wait) else {
+			return Err(format!(
+				"the output did not end in {} s; the group:\n{}",
+				wait.as_secs(),
+				group_rows(pid)
+			));
+		};
+		let ended = sent.elapsed();
+		let text = String::from_utf8_lossy(&stdout);
+		let mut lines: Vec<&str> = text.lines().map(str::trim).collect();
+		lines.sort_unstable();
+		let mut want = vec!["0"; row.zeros];
+		want.push("x");
+		want.sort_unstable();
+		if lines != want {
+			return Err(format!("printed {text:?}"));
+		}
+		// Ended (a zombie), before the group is killed.
+		let limit = Instant::now() + TEN_S;
+		while !process_support::ended_unreaped(pid, false) {
+			if Instant::now() > limit {
+				return Err(format!("the output ended, the shell ran on:\n{}", group_rows(pid)));
+			}
+			std::thread::sleep(Duration::from_millis(10));
+		}
+		Ok(Some(ended))
+	};
+	let made = round();
+	// SAFETY: kill takes integer ids; the shell is not reaped yet, so its pid
+	// names its group and no other.
+	unsafe { libc::kill(-pid, libc::SIGKILL) };
+	let status = started.child.wait().expect("reap the shell");
+	let stderr = err.recv_timeout(TEN_S).unwrap_or_default();
+	let stderr = String::from_utf8_lossy(&stderr);
+	match made {
+		Ok(Some(_)) if status.signal() != Some(libc::SIGTERM) => {
+			Err(format!("the shell ended by {status}, not TERM; stderr {stderr:?}"))
+		},
+		Err(e) => Err(format!("{e}; stderr {stderr:?}")),
+		made => made,
+	}
+}
+
+/// A command's standard input that the shell feeds (a pipe from a builtin,
+/// a here-string) opens by path, `/dev/stdin` and `/dev/fd/0`, as bash's
+/// pipe does, with input and without, also after the feed has ended
+/// (`sleep` first), through `sh -c` and Python; it is a pipe to `test -p`
+/// and to `fstat` (the check many programs make for piped input); and a
+/// write to it fails, with `EBADF` as a write to a pipe's read end does.
+/// Every row runs; the failure names each row that failed.
+#[test]
+fn a_fed_standard_input_opens_by_path_and_refuses_writes() {
+	let python = std::process::Command::new("python3")
+		.args(["-I", "-c", ""])
+		.status()
+		.is_ok_and(|s| s.success());
+	let py = "python3 -I -c 'print(open(\"/dev/stdin\").read(), end=\"\")'";
+	let mut rows: Vec<(String, &str)> = Vec::new();
+	for (reader, by_python) in [
+		("/bin/cat /dev/stdin", false),
+		("/bin/cat /dev/fd/0", false),
+		("/bin/sh -c '/bin/cat /dev/stdin'", false),
+		("/bin/sh -c '/bin/cat /dev/fd/0'", false),
+		("/bin/sh -c '/bin/sleep 0.3; /bin/cat /dev/stdin'", false),
+		(py, true),
+	] {
+		if by_python && !python {
+			eprintln!("no python3: its rows are not run");
+			continue;
+		}
+		rows.push((format!("printf 'x\\n' | {reader}"), "x\n"));
+		rows.push((format!("{reader} <<< x"), "x\n"));
+		rows.push((format!("printf '' | {reader}"), ""));
+		rows.push((format!(": | {reader}"), ""));
+		rows.push((format!("{reader} < <(printf '')"), ""));
+	}
+	let piped = "/bin/sh -c 'if [ -p /dev/stdin ]; then /bin/cat; else echo not a pipe; fi'";
+	rows.push((format!("printf 'x\\n' | {piped}"), "x\n"));
+	rows.push((format!(": | {piped}"), ""));
+	if python {
+		let fifo = "python3 -I -c 'import os, stat; print(stat.S_ISFIFO(os.fstat(0).st_mode))'";
+		rows.push((format!("printf 'x\\n' | {fifo}"), "True\n"));
+		let write = "python3 -I -c 'import errno, os\ntry:\n    os.write(0, b\"y\")\n    \
+		             print(\"wrote\")\nexcept OSError as e:\n    print(errno.errorcode[e.errno])'";
+		rows.push((format!("printf 'x\\n' | {write}"), "EBADF\n"));
+		rows.push((format!("{write} <<< x"), "EBADF\n"));
+	}
+	// `/bin/echo`, not the builtin: macOS's `/bin/sh` (bash 3.2) keeps the
+	// bytes of a builtin `echo` whose write failed and prints them with the
+	// next `echo`, at the base as at the head ("y\nrefused\nx\n").
+	rows.push((
+		"printf 'x\\n' | /bin/sh -c 'if /bin/echo y >&0 2>/dev/null; then echo wrote; else echo \
+		 refused; fi; /bin/cat'"
+			.to_owned(),
+		"refused\nx\n",
+	));
+	let failed: Vec<String> = rows
+		.iter()
+		.filter_map(|(script, want)| {
+			let got = Run::obash("bash", &["-c", script.as_str()]).go();
+			let stdout = String::from_utf8_lossy(&got.stdout);
+			(stdout != *want || got.code != Some(0)).then(|| {
+				format!(
+					"{script}: printed {stdout:?}, status {:?}, stderr {:?}",
+					got.code,
+					String::from_utf8_lossy(&got.stderr)
+				)
+			})
+		})
+		.collect();
+	assert!(
+		failed.is_empty(),
+		"{} of {} rows failed:\n{}",
+		failed.len(),
+		rows.len(),
+		failed.join("\n")
+	);
+}
+
+/// `ps` of the processes in group `pgid`: pid, group, parent, state, name.
+fn group_rows(pgid: libc::pid_t) -> String {
+	let out = std::process::Command::new("/bin/ps")
+		.args(["-A", "-o", "pid=,pgid=,ppid=,stat=,comm="])
+		.output()
+		.map_or_else(|e| format!("ps: {e}"), |o| String::from_utf8_lossy(&o.stdout).into_owned());
+	let pgid = pgid.to_string();
+	out.lines()
+		.filter(|row| row.split_whitespace().nth(1) == Some(pgid.as_str()))
+		.map(|row| format!("{row}\n"))
+		.collect()
+}
+
 /// An interactive shell's `HUP` from outside, with an EXIT trap that
 /// writes `$F`: bash runs the trap, then dies of the signal (its
 /// `terminating_signals` are caught interactive or not); zsh's handler

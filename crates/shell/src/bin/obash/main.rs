@@ -229,6 +229,13 @@ extern "C" fn main(
 ) -> std::ffi::c_int {
 	let status = std::panic::catch_unwind(obash).unwrap_or(101);
 	let _ = io::stdout().flush();
+	// The repeats of the end of file of its macOS feeds get up to a quarter
+	// of a second before the process goes. `Exit::end` gave them that for a
+	// shell that ran (also one that died of a signal, which never comes
+	// here); this is for the test modes, which return without it, and for
+	// feeds that closed since. Each call has its own quarter second: one
+	// that finds feeds closed after `Exit::end` adds up to that much.
+	omp_shell::sys::settle_feed_ends();
 	#[cfg(unix)]
 	// SAFETY: `_exit` has no preconditions.
 	unsafe {
