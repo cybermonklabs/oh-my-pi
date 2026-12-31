@@ -10744,17 +10744,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#settleResetWindow(): void {
 		const generation = this.#sessionGeneration;
-		const wakes = this.#resetIrcRecords;
-		const sends = this.#resetHeldSends;
 		const returns = this.#resetPromptReturns;
-		this.#resetIrcRecords = [];
-		this.#resetHeldSends = [];
 		this.#resetPromptReturns = [];
 		// Newest first: a later prompt's setup built on what an earlier one had taken.
 		for (const held of returns.reverse()) held.giveBack(this.#generationNow(held.generation) === generation);
 		this.#settleIdleRecords();
+		// Read only now: a listener that heard of a record above can have withdrawn what the window still held.
+		const wakes = this.#resetIrcRecords;
+		const sends = [...this.#resetHeldSends];
+		this.#resetIrcRecords = [];
 		// A disposed session starts no turn and puts back nothing the window held.
 		if (this.#isDisposed) {
+			this.#resetHeldSends = [];
 			for (const take of this.#nextTurnTakes) if (take.resetHeld) this.#nextTurnTakes.delete(take);
 			for (const wake of wakes) this.#discardIrcRecords(wake.records, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
 			for (const held of sends) this.#dropHeldSend(held);
@@ -10798,6 +10799,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 		for (const held of sends) {
+			// A listener of an earlier step or send can have withdrawn it.
+			const at = this.#resetHeldSends.indexOf(held);
+			if (at < 0) continue;
+			this.#resetHeldSends.splice(at, 1);
 			if (this.#generationNow(held.generation) === generation) held.send();
 			else this.#dropHeldSend(held);
 		}
@@ -15970,7 +15975,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return true;
 		} finally {
 			giveBackPreparation?.();
-			if (!claimed && options?.queuedTake && this.#resetWindowDepth > 0) options.queuedTake.resetHeld = true;
+			if (options?.queuedTake && !claimed) {
+				// No run has the messages: a withdrawal finds them until their queue has them back.
+				options.queuedTake.setup = setupAbort;
+				if (this.#resetWindowDepth > 0) options.queuedTake.resetHeld = true;
+			}
 			this.#returnPromptPreparation(preparation);
 			if (nextTurnTake) this.#endNextTurnTake(nextTurnTake);
 			releaseOpeners?.();
