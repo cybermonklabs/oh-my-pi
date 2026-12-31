@@ -428,6 +428,7 @@ import {
 	type AgentModelSelectionState,
 	type AgentViewSession,
 	type InheritedContext,
+	type ParkHold,
 	type TemporaryModelOptions,
 	type ToolExecutionUpdateEvent,
 } from "./agent-session-handle";
@@ -2461,6 +2462,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#postPromptTasksPromise: Promise<void> | undefined = undefined;
 	#postPromptTasksResolve: (() => void) | undefined = undefined;
 	#postPromptTasksAbortController = new AbortController();
+	/**
+	 * Set while a park on another thread holds the turns this session would start by itself ({@link holdForPark}).
+	 * {@link releaseParkHold} and the dispose resolve it.
+	 */
+	#parkHold: PromiseWithResolvers<void> | undefined;
 	/**
 	 * Cancels the current turn's pre-dispatch setup (memory-backend auto-recall and
 	 * other awaited preparation in {@link #prepareAgentStart}) when {@link abort} runs.
@@ -8744,6 +8750,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				options.onSkip?.("stale-generation");
 				return;
 			}
+			if (this.#parkHold) {
+				// A park asked whether the session is quiet and was told it is: the turn waits for the park to end. A
+				// park that disposes the session ends the hold in `beginDispose`, and the task ends without its turn.
+				await this.#awaitParkHold(signal);
+				if (signal.aborted || this.#isDisposed) {
+					options?.onSkip?.("aborted");
+					return;
+				}
+			}
 			await task(signal);
 		})();
 		this.#trackPostPromptTask(scheduled);
@@ -11275,6 +11290,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#isDisposed = true;
 		this.#wakeInFlightDrainWaiters();
 		this.#wakeQueueDrainWaiters();
+		// What a park held ends without its turn: it sees `#isDisposed`. The background results it held reach the
+		// transcript first, without a turn, where the revived session reads them; refused here, they would be lost, since
+		// the dispose also clears their owner's finished jobs (#cancelOwnAsyncJobs).
+		if (this.#parkHold) this.#keepHeldDeliveries();
+		void this.releaseParkHold();
 		for (const dispose of this.#disposers.splice(0)) dispose();
 		if (this.#runActive) this.#closeRun();
 		this.#modelDiscoveryAbortController.abort();
@@ -14063,11 +14083,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<boolean> {
 		if (this.#collabReplica) throw new CollabReplicaTurnError();
+		// A park was told the session is quiet: a prompt made meanwhile (an extension's sendUserMessage on the
+		// session's home) waits for the park to end, and is dropped below once the park disposes the session.
+		const heldForPark = this.#parkHold !== undefined;
+		if (heldForPark) await this.#awaitParkHold();
 		// A dispose under way rejects new work at once ({@link beginDispose}): a prompt made during it is dropped here,
 		// before any admission, as any dropped prompt is. A prompt admitted before the dispose began is not refused here;
 		// the dispose's abort point ends it if it is still being prepared ({@link #doDispose}).
 		// Input its caller already took back is not reported dropped as well.
-		if (this.#disposeInProgress() && !options?.inputAdmission?.withdrawn) {
+		if ((this.#disposeInProgress() || (heldForPark && this.#isDisposed)) && !options?.inputAdmission?.withdrawn) {
 			this.#reportDroppedPrompt(text, options, this.#createPromptFollowUps(options?.followUps));
 			if (options?.throwOnDrop) throw new PromptDroppedError();
 			return true;
@@ -16626,6 +16650,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			turnEnd?: AbortSignal;
 		},
 	): Promise<boolean> {
+		if (this.#parkHold) {
+			// A park was told the session is quiet: a message queued meanwhile (an extension's follow-up on the
+			// session's home) would wait on a drain the dispose skips, and the dispose clears the queue. It waits for
+			// the park to end instead, and is not queued once the park disposes the session.
+			await this.#awaitParkHold();
+			if (this.#isDisposed) {
+				options?.inputAdmission?.finish();
+				return false;
+			}
+		}
 		while (this.#inputBlocked) await this.#inputBlocked;
 		using _writer = this.#independentMoveWriter.enter();
 		const sentInWindow = this.#resetWindowDepth > 0;
@@ -17342,6 +17376,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			inputAdmission?: QueuedInputAdmission;
 		},
 	): Promise<boolean> {
+		if (this.#parkHold) {
+			// A park was told the session is quiet: a turn the session starts by itself waits for the park to end. Once
+			// the park disposes the session, the message reaches the transcript without a turn.
+			await this.#awaitParkHold();
+			if (this.#isDisposed) {
+				await this.#keepUnstartedMessage(
+					message,
+					this.#sessionGeneration,
+					options?.turnRequested !== false,
+					options?.inputAdmission,
+				);
+				return false;
+			}
+		}
 		const sessionGeneration = this.#sessionGeneration;
 		if (this.#holdSendForReset(message, options, sessionGeneration)) return false;
 		// Until its own run has the message, an abort or another run can still leave it waiting: keep it withdrawable.
@@ -22086,9 +22134,57 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 	}
 
-	/** {@link ircWakesPending}, answered for a handle on another thread that asks this session's home. */
-	ircWakesPendingNow(): Promise<boolean> {
-		return Promise.resolve(this.ircWakesPending);
+	/**
+	 * {@link AgentSessionHandle.holdForPark}: a session that owes no IRC turn, has no turn in flight and no post-prompt
+	 * task holds every turn it would start by itself until {@link releaseParkHold} or its dispose.
+	 */
+	holdForPark(): Promise<ParkHold> {
+		const wakesPending = this.ircWakesPending;
+		const turnInFlight = this.turnInFlight;
+		// A task past its hold check (one waiting for a compaction, say) would start its turn after the answer.
+		const workPending = this.#postPromptTasks.size > 0;
+		const held = !wakesPending && !turnInFlight && !workPending && !this.#isDisposed;
+		if (held) this.#parkHold ??= Promise.withResolvers<void>();
+		return Promise.resolve({ wakesPending, turnInFlight, workPending, held });
+	}
+
+	/** {@link AgentSessionHandle.releaseParkHold}: the turns the hold kept start now. */
+	releaseParkHold(): Promise<void> {
+		const hold = this.#parkHold;
+		this.#parkHold = undefined;
+		hold?.resolve();
+		return Promise.resolve();
+	}
+
+	/**
+	 * At a dispose that ends a park's hold: the background results the hold kept from a turn are written into the
+	 * transcript without one, and their receipts settle as delivered, as when a prompt takes them along
+	 * ({@link #foldIdleDeliveriesIntoPrompt}).
+	 */
+	#keepHeldDeliveries(): void {
+		const delivery = this.yieldQueue.takeIdle();
+		if (delivery.messages.length === 0) return;
+		this.#recordWithoutTurn(delivery.messages);
+		delivery.commit();
+	}
+
+	/** Wait until no park holds this session's self-started turns ({@link holdForPark}), or until `signal` aborts. */
+	async #awaitParkHold(signal?: AbortSignal): Promise<void> {
+		while (this.#parkHold && !signal?.aborted) {
+			const released = this.#parkHold.promise;
+			if (!signal) {
+				await released;
+				continue;
+			}
+			const aborted = Promise.withResolvers<void>();
+			const onAbort = () => aborted.resolve();
+			signal.addEventListener("abort", onAbort, { once: true });
+			try {
+				await Promise.race([released, aborted.promise]);
+			} finally {
+				signal.removeEventListener("abort", onAbort);
+			}
+		}
 	}
 
 	/**
