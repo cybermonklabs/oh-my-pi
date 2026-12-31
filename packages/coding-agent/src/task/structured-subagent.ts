@@ -73,6 +73,8 @@ import { AgentOutputManager } from "./output-manager";
 import type { PromptCacheFanoutMember } from "./prompt-cache-fanout";
 import { ovnfsWorkspace } from "./ovnfs";
 import { spawnRootSessionId } from "./root-session";
+import { isBundledSeance, prepareSeance, type PreparedSeanceSession } from "./seance";
+import { SEANCE_AGENT_NAME } from "./seance-policy";
 import { resolveSpawnPolicy, spawnDenial } from "./spawn-policy";
 import type { AgentDefinition } from "./types";
 import type {
@@ -141,8 +143,11 @@ export interface StructuredSubagentRequest {
 	 */
 	steps?: string[];
 	agent?: string;
+	/** Saved source session selected for the bundled seance agent. */
+	sourceSession?: string;
 	/**
-	 * Model chosen by host code (SDK callers, `omp cleanse --model`).
+	 * Model chosen by host code (SDK callers, `omp cleanse --model`) or, for the
+	 * bundled seance agent, the override of its source session's saved model.
 	 * Not gated by `task.perCallModel`.
 	 */
 	model?: string | string[];
@@ -152,6 +157,12 @@ export interface StructuredSubagentRequest {
 	 * operator-approved models.
 	 */
 	perCallModel?: string;
+	/**
+	 * The model-facing `model` of a task call naming the `seance` agent. Honoured as
+	 * the source-session override only when that name resolves to the bundled seance;
+	 * a project or user agent shadowing the name gets it as a {@link perCallModel}.
+	 */
+	seanceModel?: string | string[];
 
 	/** Presence, rather than truthiness, makes this the highest-priority schema. */
 	outputSchema?: unknown;
@@ -213,6 +224,8 @@ export interface EffectiveSubagentPolicy {
 	agent: AgentDefinition;
 	effectiveAgent: AgentDefinition;
 	modelOverride?: string[];
+	/** Prepared read-only source fork for the bundled seance agent. */
+	preparedSession?: PreparedSeanceSession;
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
 	/** No request, override or agent definition named the model: {@link modelOverride} is the parent session's. */
@@ -421,6 +434,7 @@ function preflightPerCallModel(
 	if (request.model !== undefined) fail("A call cannot supply both a host model and a per-call model.");
 	const disabled = perCallModelDisabledReason(settings, request.invocationKind);
 	if (disabled) fail(disabled);
+	if (isBundledSeance(agent)) fail(`Per-call model is not supported for the \`${SEANCE_AGENT_NAME}\` agent.`);
 	if (hasModelOverride) {
 		fail(
 			`Per-call model conflicts with task.agentModelOverrides for agent "${agent.name}". Omit model to use the configured override.`,
@@ -508,12 +522,13 @@ export async function resolveEffectiveSubagentPolicy(
 ): Promise<EffectiveSubagentPolicy> {
 	// A per-call model is approved against the operator settings behind any overlay, so reload those too.
 	await request.session.settings.reloadFromDisk({
-		includeParents: request.perCallModel !== undefined,
+		includeParents: request.perCallModel !== undefined || request.seanceModel !== undefined,
 	});
 	const spawnPolicy = resolveSpawnPolicy(request.session.getSessionSpawns());
 	const agentName = request.agent?.trim() || spawnPolicy.defaultAgent;
 	const planMode = request.session.getPlanModeState?.()?.enabled === true;
-	assertPlanControlsAllowed(request, planMode);
+	// A name that resolves to the bundled seance refuses plan mode itself (prepareSeance).
+	if (agentName !== SEANCE_AGENT_NAME) assertPlanControlsAllowed(request, planMode);
 	const denial = spawnDenial(request.session, agentName, request.blockedAgent);
 	if (denial) throw new StructuredSubagentError("preflight", denial);
 
@@ -539,6 +554,31 @@ export async function resolveEffectiveSubagentPolicy(
 			`Agent "${agentName}" is disabled in settings. Enable it via /agents, or use a different agent type.${enabled.length > 0 ? ` Available: ${enabled.join(", ")}` : ""}`,
 		);
 	}
+	if (agentName === SEANCE_AGENT_NAME && !isBundledSeance(agent)) assertPlanControlsAllowed(request, planMode);
+	let preparedSeance: { modelPatterns: string[]; session: PreparedSeanceSession } | undefined;
+	if (isBundledSeance(agent)) {
+		try {
+			preparedSeance = await prepareSeance({
+				session: request.session,
+				// A sessionless caller reads and writes the configured store, as its children do.
+				storage: sessionTreeStorage(request.session),
+				invocationKind: request.invocationKind,
+				agent,
+				sourceSession: request.sourceSession,
+				model: request.seanceModel ?? request.model,
+				planMode,
+				isolationRequested: request.isolation?.requested === true,
+				hasCustomTools: (request.customTools?.length ?? 0) > 0,
+			});
+		} catch (error) {
+			throw new StructuredSubagentError(
+				"preflight",
+				error instanceof Error ? error.message : "The bundled seance agent rejected this invocation.",
+				{ cause: error },
+			);
+		}
+	}
+	const hasPreparedSeance = preparedSeance !== undefined;
 	const effectiveAgent = planMode ? createPlanModeAgent(agent) : agent;
 	// An agent declaring `structured: true` keeps its result contract when the caller opts out (`task.structured` off).
 	const schema = resolveSchema(
@@ -576,7 +616,13 @@ export async function resolveEffectiveSubagentPolicy(
 		: undefined;
 	const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(request.session.settings));
 	const oauthAccountPools = Object.hasOwn(agentAccountPools, agentName) ? agentAccountPools[agentName] : undefined;
-	const perCallSelector: unknown = request.perCallModel;
+	// Interpret the original seance value using this same resolved agent that dispatch will execute.
+	// Custom agents get ordinary task placeholders; bundled seance retains every explicit override.
+	const perCallSelector: unknown =
+		request.perCallModel ??
+		(isBundledSeance(agent) || normalizeModelSelector(request.seanceModel) === undefined
+			? undefined
+			: request.seanceModel);
 	const parentActiveModel = request.session.getActiveModel?.();
 	const userTagged = sessionAgents.includes(agent);
 	const userTaggedEffort =
@@ -598,17 +644,20 @@ export async function resolveEffectiveSubagentPolicy(
 						? parentModelGrantPattern(parentActiveModel)
 						: request.session.getActiveModelString?.(),
 				);
-	const parentActiveModelPattern = perCallModelGrants ? undefined : request.session.getActiveModelString?.();
+	// A seance runs only the source's saved models (or the call's override of them), never the parent's.
+	const parentActiveModelPattern =
+		hasPreparedSeance || perCallModelGrants ? undefined : request.session.getActiveModelString?.();
 	const modelResolution = {
-		requestModel: request.model,
-		settingsOverride: agentModelOverrides[agentName],
-		agentModel: effectiveAgent.model,
+		requestModel: preparedSeance?.modelPatterns ?? request.model,
+		settingsOverride: hasPreparedSeance ? undefined : agentModelOverrides[agentName],
+		agentModel: hasPreparedSeance ? undefined : effectiveAgent.model,
 		settings: request.session.settings,
 		// A spawn that inherits its model asks for what this session asks for, not for a fallback serving it now.
-		activeModelPattern: perCallModelGrants
-			? undefined
-			: (request.session.getRequestedModelString?.() ?? parentActiveModelPattern),
-		fallbackModelPattern: request.session.getModelString?.(),
+		activeModelPattern:
+			hasPreparedSeance || perCallModelGrants
+				? undefined
+				: (request.session.getRequestedModelString?.() ?? parentActiveModelPattern),
+		fallbackModelPattern: hasPreparedSeance ? undefined : request.session.getModelString?.(),
 	};
 	// Role identity and patterns come from one call so they cannot be derived
 	// from different sources: the expansion below discards the alias, and the
@@ -635,6 +684,7 @@ export async function resolveEffectiveSubagentPolicy(
 		agent,
 		effectiveAgent,
 		modelOverride,
+		preparedSession: preparedSeance?.session,
 		modelRole,
 		modelInherited,
 		serviceTierOverride,
@@ -652,8 +702,9 @@ export async function resolveEffectiveSubagentPolicy(
 		applyChanges:
 			request.isolation?.apply ??
 			(request.invocationKind === "task" ? cfgTaskIsolationApply.get(request.session.settings) : true),
-		enableLsp: !planMode && (request.enableLsp ?? request.session.enableLsp ?? true),
+		enableLsp: !hasPreparedSeance && !planMode && (request.enableLsp ?? request.session.enableLsp ?? true),
 		enableIrc:
+			!hasPreparedSeance &&
 			!planMode &&
 			(request.enableIrc ?? (request.session.enableIrc !== false && isSessionIrcEnabled(request.session))),
 		effort: userTaggedEffort ? undefined : request.effort,
@@ -671,6 +722,7 @@ async function applySpawnHook(
 	request: StructuredSubagentRequest,
 	policy: EffectiveSubagentPolicy,
 ): Promise<EffectiveSubagentPolicy> {
+	if (policy.preparedSession !== undefined) return policy;
 	const emit = request.session.emitBeforeSubagentSpawn;
 	if (!emit) return policy;
 	const spawnKey =
@@ -820,7 +872,8 @@ function buildExecutorOptions(
 ): ExecutorOptions {
 	const { session } = request;
 	const localProtocolOptions = sessionLocalProtocolOptions(session);
-	const restrictToolNames = policy.planMode || session.restrictToolNames === true;
+	const preparedSession = policy.preparedSession;
+	const restrictToolNames = preparedSession !== undefined || policy.planMode || session.restrictToolNames === true;
 	const enableMCP = !restrictToolNames && (session.enableMCP ?? true);
 	return {
 		cwd: session.cwd,
@@ -831,6 +884,7 @@ function buildExecutorOptions(
 		agent: policy.effectiveAgent,
 		...spawnPrompts(request, policy.structured),
 		assignment: request.assignment.trim(),
+		preparedSession,
 		context: request.context?.trim() || undefined,
 		planReference: undefined,
 		// Task `name` is the spawn handle (id allocation). Eval `label` is a
@@ -917,10 +971,11 @@ function buildExecutorOptions(
 		// Parent snapshot forwarded for perf; the child still merges its own
 		// resources_discover contributions.
 		mergeDiscoveredSkillPaths: true,
+		// Autoload runs after session start, outside the seance isolation options.
 		// Names only: the executor resolves them against the child session's
 		// merged skill set after startup `resources_discover`, so child-discovered
 		// or child-replaced skills autoload correctly.
-		autoloadSkillNames: policy.agent.autoloadSkills,
+		autoloadSkillNames: preparedSession ? undefined : policy.agent.autoloadSkills,
 		workspaceTree: session.workspaceTree,
 		promptTemplates: session.promptTemplates,
 		rules: session.rules,
@@ -935,7 +990,7 @@ function buildExecutorOptions(
 		preloadedPreparedExtensions: session.preparedExtensions,
 		preloadedCustomToolPaths: restrictToolNames ? [] : session.customToolPaths,
 		localProtocolOptions,
-		parentArtifactManager: session.getArtifactManager?.() ?? undefined,
+		parentArtifactManager: preparedSession ? undefined : (session.getArtifactManager?.() ?? undefined),
 		parentHindsightSessionState: session.getHindsightSessionState?.(),
 		parentMnemopiSessionState: session.getMnemopiSessionState?.(),
 		parentTelemetry: session.getTelemetry?.(),
@@ -951,7 +1006,7 @@ async function loadPlanReference(
 	request: StructuredSubagentRequest,
 	policy: EffectiveSubagentPolicy,
 ): Promise<{ path: string; content: string } | undefined> {
-	if (policy.planMode) return undefined;
+	if (policy.planMode || policy.preparedSession !== undefined) return undefined;
 	return loadOverallPlanReference(
 		request.session.getPlanReferencePath?.() ?? "local://PLAN.md",
 		sessionLocalProtocolOptions(request.session),
@@ -1123,7 +1178,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			...request.identity,
 			label: request.identity?.label ?? (request.invocationKind === "eval" ? "EvalAgent" : undefined),
 		});
-		await refreshSkillsForAutoload(request.session, policy.agent);
+		if (policy.preparedSession === undefined) await refreshSkillsForAutoload(request.session, policy.agent);
 		const baseOptions = buildExecutorOptions(request, policy, lease, id);
 		baseOptions.onCleanupDeferred = completion => {
 			deferredCleanup = completion;

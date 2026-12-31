@@ -50,6 +50,8 @@ import type {
 	AgentHubOpenOptions,
 	InteractiveModeContext,
 	ResumeSessionOptions,
+	SelectOnlyModelSelectorOptions,
+	SessionPickHandler,
 	SubmittedUserInput,
 } from "../../modes/types";
 import { AgentRegistry } from "../../registry/agent-registry";
@@ -304,6 +306,7 @@ type MenuKind =
 	| "settings"
 	| "model-picker"
 	| "agent-model-picker"
+	| "model-picker-select"
 	| "model-hub"
 	| "agents-dashboard"
 	| "agent-hub"
@@ -932,14 +935,74 @@ export class SelectorController {
 	/**
 	 * Open a model selector. A focused subagent always gets the session-only
 	 * picker: the hub assigns roles for the main session and future spawns,
-	 * not the agent being viewed.
+	 * not the agent being viewed. `selectOnly` hands the pick to the caller
+	 * (`/seance`) and changes nothing on any session.
 	 */
-	showModelSelector(options?: { temporaryOnly?: boolean }): void {
+	showModelSelector(options?: { temporaryOnly?: boolean; selectOnly?: SelectOnlyModelSelectorOptions }): void {
+		if (options?.selectOnly) {
+			this.#showSelectOnlyModelPicker(options.selectOnly);
+			return;
+		}
 		if (options?.temporaryOnly || this.ctx.focusedAgentId) {
 			this.#showModelPicker();
 			return;
 		}
 		this.#showModelHub({});
+	}
+
+	/**
+	 * Selection-only model picker: the picked `provider/id` goes to `selectOnly.onSelect`, and no session,
+	 * role or setting changes. It replaces any open model picker; it offers no quick roles, Task mode or slider.
+	 */
+	#showSelectOnlyModelPicker(selectOnly: SelectOnlyModelSelectorOptions): void {
+		const menuKind = "model-picker-select";
+		for (const kind of ["model-picker", "agent-model-picker", menuKind] as const) {
+			this.#openMenus.get(kind)?.handle?.close();
+		}
+		const menu = this.#claimMenu(menuKind);
+		const isCurrent = () => this.#openMenus.get(menuKind) === menu;
+		const done = () => {
+			if (!isCurrent()) return;
+			menu.handle?.close();
+			this.focusActiveEditorArea();
+		};
+		const viewed = this.ctx.viewSession;
+		const size = this.ctx.shell.size;
+		const callbacks: ModelPickerProps["callbacks"] = {
+			onPick: (_model, selector) => {
+				if (!isCurrent()) return;
+				// Close first: the caller may open its own UI, and a repeated Enter must not pick twice.
+				done();
+				void (async () => {
+					try {
+						await selectOnly.onSelect(selector);
+					} catch (error) {
+						this.ctx.showError(errorMessage(error));
+					}
+				})();
+			},
+			onCancel: done,
+		};
+		menu.handle = this.ctx.shell.overlays.show(
+			() => {
+				const picker = ModelPicker({
+					source: createModelBrowserSource(this.ctx.settings, model => viewed.effectiveServiceTier(model)),
+					registry: this.ctx.session.modelRegistry,
+					scopedModels: this.ctx.session.scopedModels,
+					callbacks,
+					options: { currentSelector: selectOnly.currentSelector, selectOnly: true },
+					terminalRows: () => size().rows,
+				});
+				return this.ctx.shell.native() ? picker : bottomSheetView(menuKind, picker);
+			},
+			{
+				focus: root => {
+					menu.focus = firstOfKind(root, "picker");
+					return menu.focus;
+				},
+				onClose: () => this.#releaseMenu(menuKind, menu),
+			},
+		);
 	}
 
 	/** Switch explicitly addressed agents without changing the displayed session or its configured roles. */
@@ -1032,6 +1095,7 @@ export class SelectorController {
 			if (this.#focusOpenMenu(menuKind)) return;
 			this.#openMenus.get("agent-model-picker")?.handle?.close();
 		}
+		this.#openMenus.get("model-picker-select")?.handle?.close();
 		const viewed = targets?.[0]?.session ?? this.ctx.viewSession;
 		const currentContextTokens =
 			targets?.reduce((max, { session }) => Math.max(max, session.getContextUsage()?.tokens ?? 0), 0) ??
@@ -2197,7 +2261,11 @@ export class SelectorController {
 		}
 	}
 
-	async showSessionSelector(source?: ForeignSessionSource): Promise<void> {
+	/**
+	 * Open the session picker. `onSelect` makes it selection-only (`/seance`): the pick is handed over
+	 * instead of resumed, and the picker offers no delete, rename or pin.
+	 */
+	async showSessionSelector(source?: ForeignSessionSource, onSelect?: SessionPickHandler): Promise<void> {
 		let sessions: SessionInfo[];
 		let onSelectSession: (session: SessionInfo) => Promise<boolean>;
 		let selectorOptions: Omit<SessionSelectorProps, "sessions" | "onSelect" | "onCancel" | "onExit">;
@@ -2264,8 +2332,15 @@ export class SelectorController {
 				? (query: string, sessionIds?: ReadonlySet<string>) =>
 						historyStorage.matchingSessionExcerpts(query, 200, sessionIds)
 				: undefined;
-			onSelectSession = session => this.handleResumeSession(session.path, { followContinuation: true });
-			selectorOptions = {
+			onSelectSession = onSelect
+				? async session => {
+						// Close the picker first: the caller may open a follow-up picker.
+						done();
+						await onSelect(session);
+						return true;
+					}
+				: session => this.handleResumeSession(session.path, { followContinuation: true });
+			const manageSessions: Pick<SessionSelectorProps, "onDelete" | "onRename" | "onSetPinned"> = {
 				onDelete: async session => {
 					if (!(await this.#detachActiveSessionBeforeDeletion(session.path))) {
 						return false;
@@ -2321,6 +2396,9 @@ export class SelectorController {
 					await setSessionPinned(session.id, pinned);
 					this.ctx.applySessionPin(session.id, pinned);
 				},
+			};
+			selectorOptions = {
+				...(onSelect ? { title: "Select a Session to Consult" } : manageSessions),
 				historyMatcher,
 				projectName: path.basename(getProjectDir()),
 				completeSessions: listing.complete,

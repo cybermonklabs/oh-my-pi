@@ -41,7 +41,9 @@ import { IrcBus } from "../irc/bus";
 import { isSessionIrcEnabled } from "../irc/messaging";
 import { isReadOnlyAgent } from "./read-only-policy";
 import { formatTaskResultSummary } from "./result-summary";
-import { isScoutSpawnable, resolveSpawnPolicy } from "./spawn-policy";
+import { isScoutSpawnable, type ResolvedSpawnPolicy, resolveSpawnPolicy } from "./spawn-policy";
+import { isBundledSeance, seanceTaskGuidance, seanceTaskSchemaFields, validateSeanceParams } from "./seance";
+import { SEANCE_AGENT_NAME } from "./seance-policy";
 import { type AgentDefinition, canSpawnAtDepth, getTaskSchema, type TaskToolSchemaInstance } from "./types";
 import type { AgentProgress, SingleResult, TaskItem, TaskParams, TaskToolDetails } from "./task-details";
 import { AsyncJobError, type AsyncJobManagerApi } from "../async";
@@ -162,6 +164,13 @@ interface TaskDescriptionOptions {
 	strictSchemaDefault: boolean;
 	/** Resolves `task.agentModelOverrides` and role aliases so each agent names the model it runs on. */
 	settings: Settings;
+	planMode: boolean;
+}
+
+/** Plan mode hides seance; a `spawns` list led by it defaults to the next permitted agent. */
+function defaultAgentFor(spawnPolicy: ResolvedSpawnPolicy, planMode: boolean): string {
+	if (!planMode || spawnPolicy.defaultAgent !== SEANCE_AGENT_NAME) return spawnPolicy.defaultAgent;
+	return spawnPolicy.allowedAgents?.find(agent => agent !== SEANCE_AGENT_NAME) ?? spawnPolicy.defaultAgent;
 }
 
 /** Render the tool description from a cached agent list and current settings. */
@@ -176,6 +185,9 @@ function renderDescription(options: TaskDescriptionOptions): string {
 	} else if (spawnPolicy.allowedAgents !== null) {
 		const allowed = new Set(spawnPolicy.allowedAgents);
 		filteredAgents = filteredAgents.filter(agent => allowed.has(agent.name));
+	}
+	if (options.planMode) {
+		filteredAgents = filteredAgents.filter(agent => !isBundledSeance(agent));
 	}
 	const overrides = cfgTaskAgentModelOverrides.get(options.settings);
 	const renderedAgents = filteredAgents.map(agent => {
@@ -202,12 +214,13 @@ function renderDescription(options: TaskDescriptionOptions): string {
 			structured: !options.structured && agent.structured === true,
 		};
 	});
+	const seanceAgent = filteredAgents.find(agent => agent.name === SEANCE_AGENT_NAME);
 	const scoutAvailable = isScoutSpawnable(options.disabledAgents, options.parentSpawns);
 	return prompt.render(taskDescriptionTemplate, {
 		agents: renderedAgents,
 		scoutAvailable,
 		spawningDisabled,
-		defaultAgent: spawnPolicy.defaultAgent,
+		defaultAgent: defaultAgentFor(spawnPolicy, options.planMode),
 		isolationEnabled: options.isolationEnabled,
 		applyIsolatedChanges: options.applyIsolatedChanges,
 		batchEnabled: options.batchEnabled,
@@ -220,6 +233,7 @@ function renderDescription(options: TaskDescriptionOptions): string {
 		hasBlockingAgents: renderedAgents.some(agent => agent.blocking),
 		hasStructuredAgents: renderedAgents.some(agent => agent.structured),
 		hasModelMentions: options.sessionAgents.length > 0,
+		seanceGuidance: seanceAgent && isBundledSeance(seanceAgent) ? seanceTaskGuidance : "",
 		ircEnabled: options.ircEnabled,
 		asyncGuidance: options.asyncGuidance,
 		strictSchemaDefault: options.strictSchemaDefault,
@@ -359,6 +373,7 @@ function validateSpawnParams(
 	params: TaskParams,
 	batchEnabled: boolean,
 	stepsEnabled: boolean,
+	defaultAgent: string,
 	settings: Settings,
 ): string | undefined {
 	const tasks = params.tasks;
@@ -379,7 +394,7 @@ function validateSpawnParams(
 			if (inputError) return inputError;
 			const effortError = validateEffort(item.effort, label);
 			if (effortError) return effortError;
-			const modelError = validateModel(item, label, settings);
+			const modelError = validateModel(item, label, defaultAgent, settings);
 			if (modelError) return modelError;
 			const wakeError = validateWake(item.wake, label);
 			if (wakeError) return wakeError;
@@ -406,15 +421,28 @@ function validateSpawnParams(
 	return (
 		validateTaskInput(params, "The call", stepsEnabled) ??
 		validateEffort(params.effort, "The call") ??
-		validateModel(params, "The call", settings)
+		validateModel(params, "The call", defaultAgent, settings)
 	);
 }
 
-function validateModel(item: TaskItem | TaskParams, label: string, settings: Settings): string | undefined {
-	return invalidModelSelectorReason(item.model, label, { settings, invocationKind: "task" });
+/**
+ * A `model` on a call naming `seance` is checked at preflight, once the name resolves:
+ * the bundled seance takes it as its source-session override, a shadowing agent as a per-call model.
+ */
+function validateModel(
+	item: TaskItem | TaskParams,
+	label: string,
+	defaultAgent: string,
+	settings: Settings,
+): string | undefined {
+	return (item.agent?.trim() || defaultAgent) === SEANCE_AGENT_NAME
+		? undefined
+		: invalidModelSelectorReason(item.model, label, { settings, invocationKind: "task" });
 }
 
-function spawnModelFields(params: TaskParams): Pick<StructuredSubagentRequest, "perCallModel"> {
+function spawnModelFields(params: TaskParams): Pick<StructuredSubagentRequest, "perCallModel" | "seanceModel"> {
+	if (params.model === undefined) return {};
+	if (params.agent === SEANCE_AGENT_NAME) return { seanceModel: params.model };
 	// `validateModel` rejected anything but one string before dispatch.
 	return typeof params.model === "string" ? { perCallModel: params.model } : {};
 }
@@ -437,6 +465,7 @@ function resolveSpawnItems(params: TaskParams): TaskItem[] {
 	if ("tools" in params) item.tools = params.tools;
 	if ("effort" in params) item.effort = params.effort;
 	if ("isolated" in params) item.isolated = params.isolated;
+	if ("sourceSession" in params) item.sourceSession = params.sourceSession;
 	if ("model" in params) item.model = params.model;
 	return [item];
 }
@@ -461,6 +490,7 @@ function spawnParamsFor(params: TaskParams, item: TaskItem, defaultAgent: string
 	if ("schemaMode" in item) spawn.schemaMode = item.schemaMode;
 	if ("tools" in item) spawn.tools = item.tools;
 	if ("effort" in item) spawn.effort = item.effort;
+	if ("sourceSession" in item) spawn.sourceSession = item.sourceSession;
 	if ("model" in item) spawn.model = item.model;
 	if (item.isolated !== undefined) {
 		spawn.isolated = item.isolated;
@@ -483,27 +513,43 @@ function isEmptyModelPlaceholder(model: unknown): boolean {
 }
 
 /**
- * Drop empty `model` placeholders from the call and its batch items so they
- * route like an omitted model. Copy-on-write: the submitted arguments are
- * never mutated, and the same reference is returned when nothing changed.
+ * The placeholder fields of one call or item: an empty `model` and a blank `sourceSession`. Seance's
+ * model override keeps an empty value: it is checked once dispatch resolves the agent, and must not
+ * fall back to the saved model when explicitly empty.
  */
-function normalizeTaskModelPlaceholders(params: TaskParams): TaskParams {
+function placeholderKeys(item: TaskItem | TaskParams, defaultAgent: string): ("model" | "sourceSession")[] {
+	const keys: ("model" | "sourceSession")[] = [];
+	if ((item.agent?.trim() || defaultAgent) !== SEANCE_AGENT_NAME && isEmptyModelPlaceholder(item.model)) {
+		keys.push("model");
+	}
+	if (typeof item.sourceSession === "string" && item.sourceSession.trim() === "") keys.push("sourceSession");
+	return keys;
+}
+
+/**
+ * Drop empty `model` and `sourceSession` placeholders from the call and its batch
+ * items so they route like omitted fields. Copy-on-write: the submitted arguments
+ * are never mutated, and the same reference is returned when nothing changed.
+ */
+function normalizeTaskModelPlaceholders(params: TaskParams, defaultAgent: string): TaskParams {
 	const originalTasks = params.tasks;
 	let normalizedTasks: TaskItem[] | undefined;
 	if (Array.isArray(originalTasks)) {
 		for (let i = 0; i < originalTasks.length; i++) {
 			const item = originalTasks[i];
-			if (!isRecord(item) || !isEmptyModelPlaceholder(item.model)) continue;
+			if (!isRecord(item)) continue;
+			const keys = placeholderKeys(item, defaultAgent);
+			if (keys.length === 0) continue;
 			normalizedTasks ??= originalTasks.slice();
 			const copy = { ...item };
-			delete copy.model;
+			for (const key of keys) delete copy[key];
 			normalizedTasks[i] = copy;
 		}
 	}
-	const emptyRootModel = isEmptyModelPlaceholder(params.model);
-	if (!emptyRootModel && !normalizedTasks) return params;
+	const rootKeys = placeholderKeys(params, defaultAgent);
+	if (rootKeys.length === 0 && !normalizedTasks) return params;
 	const copy = { ...params };
-	if (emptyRootModel) delete copy.model;
+	for (const key of rootKeys) delete copy[key];
 	if (normalizedTasks) copy.tasks = normalizedTasks;
 	return copy;
 }
@@ -518,11 +564,14 @@ function planSpawns(
 	batchEnabled: boolean,
 	stepsEnabled: boolean,
 	defaultAgent: string,
+	seanceAdvertised: boolean,
 	settings: Settings,
 ): SpawnPlan | string {
-	const params = normalizeTaskModelPlaceholders(repairTaskParams(rawParams as TaskParams));
+	const params = normalizeTaskModelPlaceholders(repairTaskParams(rawParams as TaskParams), defaultAgent);
 	const error =
-		validateShapeParams(batchEnabled, params) ?? validateSpawnParams(params, batchEnabled, stepsEnabled, settings);
+		validateShapeParams(batchEnabled, params) ??
+		validateSpawnParams(params, batchEnabled, stepsEnabled, defaultAgent, settings) ??
+		validateSeanceParams({ params, batchEnabled, defaultAgent, seanceAdvertised });
 	if (error) return error;
 	const items = resolveSpawnItems(params);
 	return { params, items, spawns: items.map(item => spawnParamsFor(params, item, defaultAgent)) };
@@ -877,6 +926,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				this.#isBatchEnabled(),
 				cfgTaskSteps.get(this.session.settings),
 				this.#defaultAgent(),
+				this.#seanceSchemaFields() !== undefined,
 				this.session.settings,
 			);
 			return typeof plan === "string" ? undefined : plan.spawns;
@@ -919,6 +969,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			steps: cfgTaskSteps.get(this.session.settings),
 			perCallModel: perCallModelEnabled(this.session.settings, "task"),
 			defaultAgent: this.#defaultAgent(),
+			seanceFields: this.#seanceSchemaFields(),
 		});
 	}
 
@@ -966,6 +1017,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			parentSpawns: this.session.getSessionSpawns() ?? "*",
 			strictSchemaDefault: this.session.outputSchemaMode === "strict",
 			settings: this.session.settings,
+			planMode,
 		});
 	}
 	private constructor(
@@ -1023,7 +1075,26 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	}
 
 	#defaultAgent(): string {
-		return resolveSpawnPolicy(this.session.getSessionSpawns()).defaultAgent;
+		return defaultAgentFor(
+			resolveSpawnPolicy(this.session.getSessionSpawns()),
+			this.session.getPlanModeState?.()?.enabled === true,
+		);
+	}
+
+	/** The seance fields the schema advertises: only while the bundled seance agent is spawnable outside plan mode. */
+	#seanceSchemaFields(): typeof seanceTaskSchemaFields | undefined {
+		const spawnPolicy = resolveSpawnPolicy(this.session.getSessionSpawns());
+		const planMode = this.session.getPlanModeState?.()?.enabled === true;
+		const disabledAgents = cfgTaskDisabledAgents.get(this.session.settings);
+		if (planMode || !spawnPolicy.enabled || disabledAgents.includes(SEANCE_AGENT_NAME)) return undefined;
+		if (spawnPolicy.allowedAgents !== null && !spawnPolicy.allowedAgents.includes(SEANCE_AGENT_NAME))
+			return undefined;
+		const agents =
+			discoverySnapshots.get(discoveryCacheKey(this.session.cwd, this.session.effectiveExtensionRoots?.())) ??
+			this.#discoveredAgents;
+		const sessionAgents = this.session.advertisedSessionAgents?.() ?? this.session.getSessionAgents?.() ?? [];
+		const seanceAgent = [...agents, ...sessionAgents].find(agent => agent.name === SEANCE_AGENT_NAME);
+		return seanceAgent && isBundledSeance(seanceAgent) ? seanceTaskSchemaFields : undefined;
 	}
 
 	/** Session-retained id allocator; async ids are claimed before job registration. */
@@ -1142,6 +1213,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			assignment: spawnAssignment(params),
 			context: this.#isBatchEnabled() ? params.context?.trim() || undefined : undefined,
 			agent: params.agent,
+			sourceSession: params.sourceSession,
 			...spawnModelFields(params),
 			...this.#resultParams(params),
 			...this.#effortParams(params),
@@ -1201,6 +1273,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			batchEnabled,
 			cfgTaskSteps.get(this.session.settings),
 			defaultAgent,
+			this.#seanceSchemaFields() !== undefined,
 			this.session.settings,
 		);
 		if (typeof plan === "string") {
@@ -2028,6 +2101,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				context,
 				steps: params.steps,
 				agent: params.agent,
+				sourceSession: params.sourceSession,
 				...spawnModelFields(params),
 				...this.#resultParams(params),
 				...this.#effortParams(params),

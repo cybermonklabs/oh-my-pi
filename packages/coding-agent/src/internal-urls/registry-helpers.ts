@@ -93,17 +93,18 @@ export function artifactsDirsFromRegistry(options?: {
  */
 export function sessionFilesFromDisk(
 	preferredDir: string | undefined,
-	options: { preserveDuplicates: true },
+	options: { preserveDuplicates: true; onlyPreferred?: boolean },
 ): Promise<Map<string, string[]>>;
 export function sessionFilesFromDisk(
 	preferredDir?: string,
-	options?: { preserveDuplicates?: false },
+	options?: { preserveDuplicates?: false; onlyPreferred?: boolean },
 ): Promise<Map<string, string>>;
 export async function sessionFilesFromDisk(
 	preferredDir?: string,
-	options?: { preserveDuplicates?: boolean },
+	options?: { preserveDuplicates?: boolean; onlyPreferred?: boolean },
 ): Promise<Map<string, string> | Map<string, string[]>> {
-	const dirs = artifactsDirsFromRegistry({ diskTranscriptsOnly: true });
+	// `onlyPreferred` scans the preferred tree alone (a seance reads only its source's tree).
+	const dirs = options?.onlyPreferred ? [] : artifactsDirsFromRegistry({ diskTranscriptsOnly: true });
 	if (preferredDir) dirs.unshift(preferredDir);
 	const listings = new Map<string, Promise<Dirent[] | null>>();
 	const list = (dir: string, depth: number): Promise<Dirent[] | null> => {
@@ -162,13 +163,14 @@ export async function sessionFilesFromDisk(
 
 /**
  * What a caller can read without a registry ref. Custom stores never fall back to disk. A caller without a root
- * has its children in the temporary artifacts dirs registered for it.
+ * has its children in the temporary artifacts dirs registered for it. `onlyRoot` keeps a disk scan to `root`'s tree.
  */
 export async function transcriptFiles(
 	root: string | undefined,
 	storage: SessionStorage | undefined,
+	options?: { onlyRoot?: boolean },
 ): Promise<Map<string, string>> {
-	if (!storage) return sessionFilesFromDisk(root?.slice(0, -6));
+	if (!storage) return sessionFilesFromDisk(root?.slice(0, -6), { onlyPreferred: options?.onlyRoot });
 	const files = new Map<string, string>();
 	const dirs = root ? [root.slice(0, -6)] : [...extraArtifactsDirs];
 	for (const dir of dirs) {
@@ -179,6 +181,36 @@ export async function transcriptFiles(
 		}
 	}
 	return files;
+}
+
+/**
+ * Every transcript in the tree under `dir`, by agent id, each id with all of its files and whether each is a direct
+ * child of `dir`. A custom store lists its keys under `dir`; any other store scans `dir` on disk, and no other tree.
+ */
+export async function treeTranscriptCandidates(
+	dir: string,
+	storage: SessionStorage | undefined,
+): Promise<Map<string, { file: string; direct: boolean }[]>> {
+	const found = new Map<string, { file: string; direct: boolean }[]>();
+	const add = (id: string, file: string, direct: boolean): void => {
+		const candidates = found.get(id);
+		if (candidates) candidates.push({ file, direct });
+		else found.set(id, [{ file, direct }]);
+	};
+	const custom = customSessionStorage(storage);
+	if (custom) {
+		await custom.refresh?.({ prefixes: artifactsTreeScope(...artifactsTreeStems(dir)).prefixes });
+		for (const { agentId, file, parent } of await listSubSessionFiles(`${dir}.jsonl`, { storage: custom })) {
+			add(agentId, file, parent === null);
+		}
+		return found;
+	}
+	const preferredDir = path.resolve(dir);
+	const files = await sessionFilesFromDisk(dir, { onlyPreferred: true, preserveDuplicates: true });
+	for (const [id, candidates] of files) {
+		for (const file of candidates) add(id, file, path.resolve(path.dirname(file)) === preferredDir);
+	}
+	return found;
 }
 
 /**

@@ -99,7 +99,7 @@ import {
 	createAgentSession,
 	discoverAuthStorage,
 } from "../sdk";
-import { type SessionStoreMask, settingsStoreMask } from "../secrets/session-store-mask";
+import { type SessionStoreMask, settingsStoreMask, storeMaskingOf } from "../secrets/session-store-mask";
 import {
 	type AgentSession,
 	type AgentSessionEvent,
@@ -180,6 +180,8 @@ import {
 	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
 	TASK_SUBAGENT_PROGRESS_CHANNEL,
 } from "./types";
+import type { PreparedSeanceSession } from "./seance";
+import { seanceIsolationOptions } from "./seance-policy";
 import {
 	type AgentProgress,
 	type AgentStreaming,
@@ -534,6 +536,8 @@ export interface ExecutorOptions {
 	 */
 	steps?: string[];
 	assignment?: string;
+	/** Read-only source fork the bundled seance agent consults; the run forks it instead of opening a new session. */
+	preparedSession?: PreparedSeanceSession;
 	/** Shared background from the task call (`task.batch`), rendered into the subagent's system prompt. */
 	context?: string;
 	/**
@@ -5224,6 +5228,8 @@ interface SubagentSessionSpec {
 		| "onFirstChatDispatch"
 	>;
 	prompt: SubagentPromptInputs;
+	/** A seance consult: its assignment block follows the subagent prompt, and its isolation overrides every option. */
+	seance?: Pick<PreparedSeanceSession, "promptSuffix">;
 }
 
 /** Launch-only session inputs: a revived session restores these from its transcript or goes without. */
@@ -5306,8 +5312,11 @@ function buildSubagentSessionOptions(
 			// Per-spawn text (context, worktree, IRC roster) goes after the trailing
 			// `<project-context>` block so spawns of the same agent share the static
 			// prompt prefix as a cache hit.
-			return [...defaultPrompt, subagentPrompt];
+			const seancePrompt = spec.seance?.promptSuffix(inputs.model);
+			return [...defaultPrompt, subagentPrompt, ...(seancePrompt ? [seancePrompt] : [])];
 		},
+		// Seance isolation overrides every inherited field above in one place.
+		...(spec.seance ? seanceIsolationOptions(spec.options.cwd ?? sessionManager.getCwd()) : {}),
 	};
 }
 
@@ -5761,6 +5770,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		signal,
 		onProgress,
 	} = options;
+	const preparedSession = options.preparedSession;
 	const cleanupGraceMs = options.cleanupGraceMs ?? TASK_ABORT_CLEANUP_GRACE_MS;
 	const structured = usesYield(outputSchema);
 	const startTime = Date.now();
@@ -5814,10 +5824,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	// spawn's owner is its parent subagent) and lands on the child's
 	// `modelRoles.advisor`. The expanded pattern is also what the session
 	// contract persists, so cold revival under root settings reuses it.
-	const advisorSelection = resolveAgentAdvisorSelection({
-		settingsOverride: cfgTaskAgentAdvisor.get(settings)[agent.name],
-		agentAdvisor: agent.advisor,
-	});
+	const advisorSelection = preparedSession
+		? undefined
+		: resolveAgentAdvisorSelection({
+				settingsOverride: cfgTaskAgentAdvisor.get(settings)[agent.name],
+				agentAdvisor: agent.advisor,
+			});
 	const advisorRolePattern = advisorSelection?.model
 		? resolveAgentAdvisorRolePattern(advisorSelection.model, settings)
 		: undefined;
@@ -5850,7 +5862,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	const { softRequestBudget, softRequestBudgetNotice } = softRequestBudgetFor(agent.name, settings);
 	const parentDepth = options.taskDepth ?? 0;
 	const childDepth = parentDepth + 1;
-	const restrictToolNames = options.restrictToolNames === true;
+	const restrictToolNames = options.restrictToolNames === true || preparedSession !== undefined;
 	const atMaxDepth = maxRecursionDepth >= 0 && childDepth >= maxRecursionDepth;
 
 	// Add tools if specified. Unstructured runs never get `yield`, even when
@@ -5888,6 +5900,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	}
 	// Inbound steering works without messaging; outbound peer coordination requires write.
 	const ircEnabled =
+		!preparedSession &&
 		options.enableIrc !== false &&
 		isIrcEnabled(subagentSettings, childDepth) &&
 		(toolNames === undefined || toolNames.includes("write"));
@@ -5950,6 +5963,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	let releaseIrcWakes: (() => void) | undefined;
 	let registryAbortUnsubscribe: (() => void) | null = null;
 	let reviveSession: AgentReviver | null = null;
+	// A seance fork that never reached its restricted init is removed; these find it and its session.
+	let pendingSessionManager: Promise<SessionManager> | undefined;
+	let openedSessionManager: SessionManager | undefined;
+	let untrackedSession: AgentSession | undefined;
+	let pendingSessionDisposal: Promise<void> | undefined;
 	const wakeOptions: IrcWakeTurnMonitorOptions = {
 		id,
 		index,
@@ -6232,14 +6250,40 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				refused = true;
 				throw new AgentIdOwnedError(id);
 			}
-			const sessionManagerPromise = sessionFile
-				? SessionManager.open(sessionFile, undefined, options.sessionStorage, {
-						initialCwd: effectiveCwd,
-						parentSession: options.sessionFile ?? undefined,
-						forkTrigger: "task",
-						suppressBreadcrumb: true,
-					})
-				: Promise.resolve(SessionManager.inMemory(effectiveCwd));
+			const fork = preparedSession?.fork;
+			if (fork && !sessionFile) {
+				throw new Error("The prepared session fork requires a persisted child session file.");
+			}
+			const sessionManagerPromise = fork
+				? SessionManager.forkFrom(
+						fork.sourceFile,
+						effectiveCwd,
+						undefined,
+						options.sessionStorage ?? defaultSessionStorage(),
+						{
+							trigger: "task",
+							suppressBreadcrumb: true,
+							sessionFile: sessionFile ?? undefined,
+							// A read-only consult: header `seanceSource`, inert inherited inits and model candidates.
+							seance: true,
+							// The consult's spend is its own: what it copies stays the source's.
+							resetInheritedCost: true,
+							repairInterruptedTail: true,
+							// The consult reads the source's artifacts in place (`local://`); it copies none.
+							copyArtifacts: false,
+							// Written before the subagent's session binds it: masked by the parent's setting and agent dir.
+							storeMasking: storeMaskingOf(settings),
+						},
+					)
+				: sessionFile
+					? SessionManager.open(sessionFile, undefined, options.sessionStorage, {
+							initialCwd: effectiveCwd,
+							parentSession: options.sessionFile ?? undefined,
+							forkTrigger: "task",
+							suppressBreadcrumb: true,
+						})
+					: Promise.resolve(SessionManager.inMemory(effectiveCwd));
+			if (preparedSession) pendingSessionManager = sessionManagerPromise;
 			// Setup below can fail before this promise's consumption boundary.
 			// Observe rejection immediately while preserving it for the later await.
 			sessionManagerPromise.catch(() => {});
@@ -6286,7 +6330,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			let prewalk: Prewalk | undefined;
 			const judgmentUsage: JudgmentUsage[] = [];
 			const canPrewalk =
-				!perCallModelGrants && !namedModelsOnly && (toolNames === undefined || canArmPrewalkHandoff(toolNames));
+				!preparedSession &&
+				!perCallModelGrants &&
+				!namedModelsOnly &&
+				(toolNames === undefined || canArmPrewalkHandoff(toolNames));
 			const unconditionalPattern = !canPrewalk
 				? undefined
 				: resolveAgentPrewalkPattern({
@@ -6488,18 +6535,23 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					ircRenders: new Map(),
 					reviving: false,
 				},
+				seance: preparedSession ? { promptSuffix: preparedSession.promptSuffix } : undefined,
 			};
 
 			trackInheritedContext(sessionSpec, options);
 
 			const sessionManager = await awaitAbortable(sessionManagerPromise);
-			if (options.parentArtifactManager) {
+			if (preparedSession) openedSessionManager = sessionManager;
+			// A consult's artifacts are its own; it reads the source's in place.
+			if (options.parentArtifactManager && !preparedSession) {
 				sessionManager.adoptArtifactManager(options.parentArtifactManager);
 			}
 			sessionOpenedAt = performance.now();
 			await resolveSubagentIrcRoot(sessionSpec.prompt, sessionManager, sessionFile);
 
-			const hasExistingModelRole = sessionManager.getLastModelChangeRole() !== undefined;
+			// A seance fork inherits the source's model roles; they describe the
+			// source run, not this consult, so the consult still pins its own chain.
+			const hasExistingModelRole = !preparedSession && sessionManager.getLastModelChangeRole() !== undefined;
 			// Subscribe before the builder mints proxies so a manager change during
 			// session startup is replayed on bind instead of lost.
 			const mcpFollower = mcpManager
@@ -6532,6 +6584,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					}),
 				);
 				({ session, modelFallbackMessage } = await awaitAbortable(sessionPromise));
+				if (preparedSession) untrackedSession = session;
 				// Stash the sibling family candidate once the child session exists,
 				// independent of its initial model, so a later model change (retry
 				// fallback, model switch) still finds it. Consumption is gated per
@@ -6549,7 +6602,16 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				// Abort raced session startup. The session may still resolve later
 				// holding live LSP/MCP child processes — dispose it when it does so
 				// a cancelled subagent cannot leak them.
-				void sessionPromise?.then(created => created.session.dispose()).catch(() => {});
+				const disposal = sessionPromise?.then(created => created.session.dispose());
+				if (preparedSession && disposal) {
+					// The failed fork is removed only once this disposal stops writing to it.
+					pendingSessionDisposal = disposal.then(
+						() => {},
+						() => {},
+					);
+				} else {
+					void disposal?.catch(() => {});
+				}
 				throw err;
 			}
 			mcpFollower?.bind(session);
@@ -6575,6 +6637,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			sessionCreatedAt = performance.now();
 
 			monitor.setActiveSession(session);
+			if (preparedSession) untrackedSession = undefined;
 			// Neither the agent's patterns nor the parent's model resolved (the session
 			// says why): name the agent and the setting to fix instead of letting the
 			// first prompt fail with the generic `/login` error.
@@ -6614,7 +6677,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// except under prewalk, whose plan nudge + todo gate require the
 			// subagent to commit its own todo list before the hand-off.
 			const isParentOwnedTool = (name: string): boolean => !prewalk && name === "todo";
-			if (sessionFile !== null) {
+			// A seance consult revives cold, from its restricted init (`restoreSeanceSession`), never warm.
+			if (sessionFile !== null && !preparedSession) {
 				const reviveCapture: WarmReviveCapture = {
 					sessionFile,
 					driver,
@@ -6893,9 +6957,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				}
 			}
 			const session = monitor.takeActiveSession();
+			// A consult kept alive is revived from its restricted init, which a failed start never wrote.
+			const keepAlive = options.keepAlive !== false && (!preparedSession || readyAt !== undefined);
 			if (session) {
 				monitor.captureSalvage(session);
-				if (options.keepAlive !== false) {
+				if (keepAlive) {
 					attachIrcWakeTurnMonitor(session, wakeOptions);
 				}
 				await finalizeSubagentLifecycle({
@@ -6903,7 +6969,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					session,
 					aborted,
 					abortKind: monitor.abortKind(),
-					keepAlive: options.keepAlive !== false,
+					keepAlive,
 					isolated: worktree !== undefined,
 					agentIdleTtlMs,
 					maxIdleAgents,
@@ -6931,6 +6997,64 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						logger.warn("Subagent async job cleanup exceeded its deadline after session shutdown", {
 							id,
 							pendingJobIds: reap.pendingJobIds,
+						});
+					}
+				}
+			}
+			if (preparedSession && untrackedSession) {
+				const incompleteSession = untrackedSession;
+				untrackedSession = undefined;
+				const disposal = Promise.resolve().then(() => incompleteSession.dispose());
+				pendingSessionDisposal = disposal.then(
+					() => {},
+					() => {},
+				);
+				try {
+					await untilAborted(AbortSignal.timeout(Math.max(0, cleanupDeadlineAt - Date.now())), () => disposal);
+				} catch (cleanupError) {
+					if (Date.now() >= cleanupDeadlineAt) {
+						deferCleanup(disposal);
+					} else {
+						logger.warn("Incomplete subagent session disposal failed", {
+							id,
+							error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
+						});
+					}
+				}
+			}
+			if (preparedSession && readyAt === undefined) {
+				// A fork that never reached its restricted init holds the source's whole contract and none of its own:
+				// nothing may revive it, so it is removed.
+				const removeFailedFork = (async () => {
+					await pendingSessionDisposal;
+					if (deferredSessionShutdown) await deferredSessionShutdown;
+					let manager = openedSessionManager;
+					if (!manager && pendingSessionManager) {
+						manager = await pendingSessionManager.catch(() => undefined);
+					}
+					if (manager) {
+						const ownedSessionFile = manager.getSessionFile();
+						if (ownedSessionFile) await manager.dropSession(ownedSessionFile);
+					}
+				})().catch(cleanupError => {
+					logger.warn("Failed to remove incomplete prepared session fork", {
+						id,
+						sessionFile: openedSessionManager?.getSessionFile(),
+						error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
+					});
+				});
+				try {
+					await untilAborted(
+						AbortSignal.timeout(Math.max(0, cleanupDeadlineAt - Date.now())),
+						() => removeFailedFork,
+					);
+				} catch (cleanupError) {
+					if (Date.now() >= cleanupDeadlineAt) {
+						deferCleanup(removeFailedFork);
+					} else {
+						logger.warn("Incomplete prepared session fork cleanup failed", {
+							id,
+							error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
 						});
 					}
 				}

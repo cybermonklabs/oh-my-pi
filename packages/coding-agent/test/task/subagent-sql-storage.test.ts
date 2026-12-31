@@ -202,8 +202,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			}
 		}, 60_000);
 
-		it("is read but never revived or written to when it is a consult of a dead agent", async () => {
-			const refused = "historical-session consultation was removed";
+		it("is read but never revived or written to when it is a consult without a seance contract", async () => {
+			const refused = "its seance contract could not be restored";
 			await using db = await openLeaseDb(adapter, url!);
 			const cwd = workspace.join("home", "work");
 			const setup = agentSetup("consult reply");
@@ -240,8 +240,9 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				await ensurePersistedRoster(AgentRegistry.global(), parentFile, laterStore);
 				const parked = AgentRegistry.global().get("Consult")!;
 				expect(parked.status).toBe("parked");
-				expect(await coldReviver(later, setup)(parked)).toEqual({ refused });
-				await expect(lifecycle.ensureLive("Consult")).rejects.toThrow(refused);
+				// A marked transcript whose own init is not a seance contract gets no reviver, as a failed consult start.
+				expect(await coldReviver(later, setup)(parked)).toBeUndefined();
+				await expect(lifecycle.ensureLive("Consult")).rejects.toThrow("cannot be revived");
 				await laterStore.drain();
 				expect((await db.row(childFile))?.content).toBe(marked);
 			} finally {

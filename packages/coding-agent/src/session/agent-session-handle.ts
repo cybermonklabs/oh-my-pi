@@ -59,7 +59,7 @@ import type { CustomMessage } from "./messages";
 import type { PreferredModel, ServingModel } from "./retry-fallback-chains";
 import type { AdvisorStatusOverviewEntry } from "./session-advisors";
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
-import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "./session-entries";
+import type { ModelUsageRecord, SessionEntry, SessionHeader, SessionSpend, UsageStatistics } from "./session-entries";
 import type { SessionEntryIndexHooks, SessionEntryIndexKind } from "./session-entry-indexes";
 import type { TranscriptViewOptions } from "./transcript-view";
 
@@ -227,6 +227,10 @@ export interface AgentSessionHandle {
 export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	/** Display name of the session. */
 	getSessionName(): string | undefined;
+	/** Header of the session file. Absent on a mirror, which publishes {@link getSeanceSourceArtifactsDir} instead. */
+	getHeader?(): SessionHeader | null;
+	/** A worker-homed seance fork's source artifacts directory, as its home thread published it. Absent locally. */
+	getSeanceSourceArtifactsDir?(): string | undefined;
 	/** Every entry of the session file. */
 	getEntries(): SessionEntry[];
 	/** {@link getEntries} without the copy: the session's own list, which an append extends. Absent on a mirror. */

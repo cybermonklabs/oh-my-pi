@@ -364,6 +364,7 @@ import {
 	withoutAgentsMd,
 } from "./system-prompt";
 import { expandAtImports } from "./discovery/at-imports";
+import { seanceSourceArtifactsDir } from "./task/seance-policy";
 import type { AgentDefinition } from "./task/types";
 import { refreshAgentDiscovery } from "./task";
 import { modelGrantAdvertisementNeedsCatalog } from "./task/model-approval";
@@ -3183,6 +3184,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			},
 			restrictToolNames,
 			allowRestrictedExtensionTools,
+			get seanceSourceArtifactsDir() {
+				return seanceSourceArtifactsDir(sessionManager.getHeader());
+			},
 			get hasEditTool() {
 				if (options.hasEditTool !== undefined) return options.hasEditTool;
 				const requestedToolNames = options.toolNames ? normalizeToolNames(options.toolNames) : undefined;

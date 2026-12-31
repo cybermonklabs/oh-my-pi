@@ -68,6 +68,8 @@ import {
 	PerCallModelUnavailableError,
 	type PerCallModelGrants,
 } from "./model-approval";
+import { type RestoredSeanceSession, restoreSeanceSession } from "./seance";
+import { seanceIsolationOptions } from "./seance-policy";
 import { cfgTaskAgentAccountPools, cfgTaskCapEffortAtParent, taskEffortCeiling } from "./settings";
 import type { AgentDefinition } from "./types";
 
@@ -173,7 +175,28 @@ export function persistedAgentDefinition(displayName: string, init: PersistedSes
 	};
 }
 
-const RETIRED_CONSULT_REVIVAL_REASON = "historical-session consultation was removed";
+/**
+ * The read-only contract of a seance consult (a file whose header names its `seanceSource`): its own restricted
+ * `session_init`, written once its startup finished. A consult that wrote none (a start that failed after the fork)
+ * holds only the source's copied entries and has no contract, so it gets none, and nothing revives it.
+ */
+async function restoreConsult(
+	init: PersistedSessionInit | null | undefined,
+	cwd: string,
+	modelRegistry: ModelRegistry,
+	sessionFile: string,
+): Promise<RestoredSeanceSession | undefined> {
+	if (!init) return undefined;
+	try {
+		return await restoreSeanceSession({ init, cwd, modelRegistry });
+	} catch (error) {
+		logger.warn("Unable to restore persisted seance session", {
+			sessionFile,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return undefined;
+	}
+}
 
 /**
  * Build the factory the {@link AgentLifecycleManager} uses to cold-revive a
@@ -204,7 +227,10 @@ export function createPersistedSubagentReviverFactory(
 		// Revive only through the backend holding the transcript; the same path in another one is a different file.
 		if (agentTranscriptStorage(ref) !== customSessionStorage(sessionStorage)) return undefined;
 		const peek = await SessionManager.peekSessionInit(sessionFile, sessionStorage);
-		if (peek?.retiredConsult) return { refused: RETIRED_CONSULT_REVIVAL_REASON };
+		// A seance consult revives only under its own read-only contract; without one it stays transcript-only.
+		if (peek?.retiredConsult && !(await restoreConsult(peek.init, peek.cwd, ctx.modelRegistry, sessionFile))) {
+			return undefined;
+		}
 		// No persisted contract (pre-session_init file) or the recorded workspace
 		// is gone (isolated/merged worktree, moved dir): leave it transcript-only
 		// (history://) rather than resurrect a wrong or broken session.
@@ -318,16 +344,23 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		suppressBreadcrumb: true,
 		throwIfMissing: true,
 	});
-	if (reopened.getHeader()?.seanceSource !== undefined) {
-		await reopened.close();
-		throw new Error(`Cannot revive subagent "${ref.id}": ${RETIRED_CONSULT_REVIVAL_REASON}.`);
-	}
 	const entries = reopened.getEntries();
 	const init = extractSessionInit(entries);
 	if (!init) {
 		await reopened.close();
 		throw new Error(
 			`Cannot revive subagent "${ref.id}": session file "${sessionFile}" has no persisted session contract. The agent was not revived.`,
+		);
+	}
+	// A seance consult revives read-only, in the cwd its record holds, on the model its record names.
+	const consult =
+		reopened.getHeader()?.seanceSource === undefined
+			? undefined
+			: await restoreConsult(init, reopened.getCwd(), spec.modelRegistry, sessionFile);
+	if (reopened.getHeader()?.seanceSource !== undefined && !consult) {
+		await reopened.close();
+		throw new Error(
+			`Cannot revive subagent "${ref.id}": its seance contract could not be restored. The agent was not revived.`,
 		);
 	}
 	if (!hasConversationalHistory(entries)) {
@@ -338,6 +371,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	}
 	// A child that shared the project its root left runs where the root runs, or its tools change the old project.
 	if (
+		!consult &&
 		spec.rootLeftCwd !== undefined &&
 		normalizePathForComparison(reopened.getCwd()) === normalizePathForComparison(spec.rootLeftCwd)
 	) {
@@ -481,16 +515,23 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	// was working on; the spawn selection only backs it up when it is unavailable.
 	const sessionLocalModel = reopened.getSessionLocalModelChange()?.model;
 	// A per-call worker revives only onto its exact saved model: no role alias, no auth fallback.
-	const persistedModelPattern = init.perCallModel
-		? undefined
-		: sessionLocalModel
-			? [sessionLocalModel, ...(spawnModelPattern === undefined ? [] : [spawnModelPattern].flat())]
-			: spawnModelPattern;
-	const artifactManager = spec.artifactManager;
+	// A seance fork's selections belong to its source run, never to the consult: it starts on its own model.
+	const persistedModelPattern = consult
+		? consult.modelPattern
+		: init.perCallModel
+			? undefined
+			: sessionLocalModel
+				? [sessionLocalModel, ...(spawnModelPattern === undefined ? [] : [spawnModelPattern].flat())]
+				: spawnModelPattern;
+	// A seance consult keeps its own artifacts and its isolation.
+	const artifactManager = consult ? undefined : spec.artifactManager;
 	if (artifactManager) reopened.adoptArtifactManager(artifactManager);
 	// A restricted persisted contract must not consult process-global MCP
 	// state: same-name MCP tools are untrusted capability sources.
-	const restrictToolNames = init.restrictToolNames === true;
+	const restrictToolNames = consult !== undefined || init.restrictToolNames === true;
+	// A consult's tools are its record's read-only ones, whatever else its record lists.
+	const toolNames = consult ? consult.toolNames : init.tools;
+	const mountedToolNames = consult ? undefined : init.mountedTools;
 	// A subagent limited to no MCP server revives without one, as it spawned.
 	const mcpServers = init.mcpServers;
 	const mcpManager = restrictToolNames || mcpServers?.length === 0 ? undefined : MCPManager.instance();
@@ -517,9 +558,10 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 
 	let session: AgentSession;
 	try {
-		const cwd = spec.root.sessionManager.getCwd();
+		const cwd = consult ? consult.cwd : spec.root.sessionManager.getCwd();
 		// A list its spawn narrowed comes back as that fixed list; without one, the session rediscovers every skill.
 		const skills =
+			!consult &&
 			init.skills &&
 			(await narrowedSkills(init.skills, init.hiddenSkills, {
 				cwd,
@@ -536,7 +578,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			modelRegistry: spec.modelRegistry,
 			...(perCallModel ? { model: perCallModel, thinkingLevel: init.perCallThinkingLevel ?? undefined } : {}),
 			...(persistedModelPattern ? { modelPattern: persistedModelPattern } : {}),
-			modelPatternParentFallback: init.perCallModel || heldChain ? undefined : init.resolvedModel,
+			modelPatternParentFallback: init.perCallModel || heldChain || consult ? undefined : init.resolvedModel,
 			settings: subagentSettings,
 			sessionManager: reopened,
 			agentId: ref.id,
@@ -569,21 +611,26 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			taskDepth,
 			// Same cap as a fresh spawn: bridge long tool waits, never warm after the subagent settles.
 			cacheWarming: "streaming",
-			toolNames: init.tools,
+			toolNames,
 			// The persisted enabled set includes tool commands: keep them as commands,
 			// or they come back as top-level tools and change the replayed tool list.
-			mountedToolNames: init.mountedTools,
+			mountedToolNames,
 			outputSchema: init.outputSchema,
 			outputSchemaMode: init.outputSchemaMode,
 			restrictToolNames: restrictToolNames || undefined,
 			allowRestrictedExtensionTools: spec.allowRestrictedExtensionTools,
 			requireYieldTool: usesYield(init.outputSchema),
 			// The narrowed skill list is fixed; rules and context files are rediscovered here.
-			inheritContext: parent => ({
-				skills: init.skills && parent.skills && selectNarrowedSkills(parent.skills, init.skills, init.hiddenSkills),
-			}),
+			inheritContext: consult
+				? undefined
+				: parent => ({
+						skills:
+							init.skills &&
+							parent.skills &&
+							selectNarrowedSkills(parent.skills, init.skills, init.hiddenSkills),
+					}),
 			systemPrompt: () => [...init.systemPrompt],
-			skills,
+			skills: skills || undefined,
 			// Inherit current owner policy, never extension authority from a transcript.
 			extensionRoots: spec.extensionRoots,
 			preloadedPreparedExtensions: spec.preparedExtensions,
@@ -609,6 +656,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 						mcpToolScope: mcpFollower?.scope,
 						syncMCPTools: mcpFollower ? () => mcpFollower.sync() : undefined,
 					}),
+			// Seance isolation overrides every inherited field above in one place, as at its spawn.
+			...(consult ? seanceIsolationOptions(consult.cwd) : {}),
 		}));
 	} catch (error) {
 		mcpFollower?.dispose();
@@ -654,7 +703,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	// Clamp the active set to the persisted list: createAgentSession's
 	// `alwaysInclude` can re-add non-defaultInactive extension/custom tools
 	// the original run didn't carry. Unknown/missing names are ignored.
-	await session.setActiveToolsByName([...init.tools, ...session.getMountedToolCommandNames()]);
+	await session.setActiveToolsByName([...toolNames, ...session.getMountedToolCommandNames()]);
 	// The yield tool's schema carries the last batch's items; the replayed prefix must match it.
 	if (init.workPoolYieldItems) await session.setWorkPoolYieldItems(init.workPoolYieldItems);
 	// Wire the extension runtime exactly as the live executor does. Without

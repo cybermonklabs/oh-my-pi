@@ -50,6 +50,8 @@ export interface ModelPickerCallbacks {
 export interface ModelPickerOptions {
 	/** When switching explicit agents, support model-mention modifiers in the search field. */
 	agentTargets?: number;
+	/** A pick only names a model for the caller (`/seance`): no session switch, quick roles or Task mode. */
+	selectOnly?: boolean;
 	/** Session token count; models with smaller context windows are grayed and compact-first on pick. */
 	currentContextTokens?: number;
 	/** `provider/id` of the session's active model; highlighted and preselected. */

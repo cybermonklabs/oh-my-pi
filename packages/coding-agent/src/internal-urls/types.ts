@@ -322,6 +322,12 @@ export interface ResolveContext {
 	 * as a second exact identity alongside {@link sessionFile}.
 	 */
 	sessionId?: string;
+	/**
+	 * Seance forks: the consulted session's artifacts dir, read in place.
+	 * History completions may use this scalar without constructing a tool
+	 * session; tool resolution reads {@link session}.seanceSourceArtifactsDir.
+	 */
+	seanceSourceArtifactsDir?: string;
 	/** Registry that owns the calling session; defaults to the process-wide registry. */
 	agentRegistry?: AgentRegistryApi;
 	/** Settings of the calling session (used by `issue://`/`pr://` for cache TTLs). */

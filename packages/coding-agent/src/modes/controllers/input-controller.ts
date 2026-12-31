@@ -92,6 +92,7 @@ import { AudioError, prepareAudioContent } from "../../utils/audio";
 import { audioMimeForPath, isAudioPath } from "../../utils/audio-preview";
 import { persistSessionMediaFile } from "../../utils/media-file";
 import { isVideoPath } from "../../utils/video-preview";
+import { viewSeanceSourceArtifactsDir } from "../../task/seance-policy";
 import { openLocalFileInEditor } from "../local-file-editor";
 import { createModelBrowserSource } from "../model-browser-source";
 import {
@@ -4222,6 +4223,7 @@ export class InputController {
 					sessionId: manager.getSessionId(),
 					sessionFile: manager.getSessionFile(),
 					activeRepoRoot,
+					seanceSourceArtifactsDir: viewSeanceSourceArtifactsDir(manager),
 				};
 			},
 			keybindings: this.ctx.keybindings,

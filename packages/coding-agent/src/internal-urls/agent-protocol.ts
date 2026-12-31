@@ -818,6 +818,9 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	 */
 	async #outputScope(context: ResolveContext | undefined): Promise<Pick<OutputTarget, "dirs" | "root" | "storage">> {
 		const storage = callerTranscriptStorage(context);
+		// A seance fork reads only its source's outputs, in place.
+		const seanceDir = context?.session?.seanceSourceArtifactsDir;
+		if (seanceDir) return { dirs: [seanceDir], root: `${seanceDir}.jsonl`, storage };
 		const registry = (storage && context?.agentRegistry) || AgentRegistry.global();
 		const root = context?.sessionFile
 			? await requirePersistedRoster(registry, context.sessionFile, storage)

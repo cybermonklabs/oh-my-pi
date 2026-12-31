@@ -216,6 +216,7 @@ function emptyViewState(): SessionViewState {
 	return {
 		providerSessionId: "",
 		sessionName: undefined,
+		seanceSourceArtifactsDir: undefined,
 		leafId: null,
 		agentEffort: undefined,
 		tools: [],
@@ -401,6 +402,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			getUsageStatistics: () => this.#state.usageStatistics,
 			getForkBaseline: () => this.#state.forkBaseline,
 			getSessionName: () => this.#view.sessionName,
+			getSeanceSourceArtifactsDir: () => this.#view.seanceSourceArtifactsDir,
 			getEntries: () => [...this.#entries],
 			getBranch: fromId => this.#entryIndex.pathTo(fromId),
 			getLeafId: () => this.#entryIndex.leafId(),

@@ -40,10 +40,18 @@ const outputSchemaInputSchema = type("object | boolean | string | null");
 // Coarse per-spawn thinking effort; must stay in sync with TASK_EFFORTS in ../thinking.
 const effortRule = '"lo" | "med" | "hi"' as const;
 
+// Per-spawn fields the schema declares only conditionally: `sourceSession`
+// while seance is advertised, `model` while seance is advertised or per-call
+// model is enabled for task calls. Typed against SeanceTaskSchemaFields so a
+// field added there fails to compile until it is listed here too; a missed key
+// would be dropped on batch items.
+const GATED_ITEM_KEY_SET = { sourceSession: true, model: true } as const satisfies Record<SeanceItemKey, true>;
+const GATED_ITEM_KEYS = Object.keys(GATED_ITEM_KEY_SET);
+
 /**
- * Keep a batch item's `model` key through undeclared-key deletion: argument
+ * Keep a batch item's gated keys through undeclared-key deletion: argument
  * validation re-attaches only root keys, so without this an undeclared
- * `tasks[].model` (per-call model disabled) is deleted before execute()
+ * `tasks[].model` or `tasks[].sourceSession` is deleted before execute()
  * instead of reaching the preflight refusal, leaving the child on its own
  * model while the caller believes it pinned another. Other stale item keys are
  * still deleted, and the wire schema is unchanged.
@@ -52,7 +60,9 @@ function keepItemModelKey<T, I>(item: FluentType<T, I>): FluentType<unknown, I> 
 	return item.onUndeclaredKey("ignore").pipe((input: unknown): unknown => {
 		const out: unknown = item(input);
 		if (out instanceof type.errors || !isRecord(out) || !isRecord(input)) return out;
-		if (Object.hasOwn(input, "model") && !Object.hasOwn(out, "model")) out.model = input.model;
+		for (const key of GATED_ITEM_KEYS) {
+			if (Object.hasOwn(input, key) && !Object.hasOwn(out, key)) out[key] = input[key];
+		}
 		return out;
 	});
 }
@@ -148,6 +158,16 @@ function taskAgentSchemaRule(defaultAgent: string): string {
 	return "string";
 }
 
+/** Task fields the seance schema adds or widens; `seanceTaskSchemaFields` in ./seance must match it exactly. */
+export type SeanceTaskSchemaFields = {
+	"sourceSession?"?: FluentType<string>;
+	"model?"?: FluentType<string | string[]>;
+};
+
+type SeanceItemKey = {
+	[K in keyof SeanceTaskSchemaFields]-?: K extends `${infer Name}?` ? Name : never;
+}[keyof SeanceTaskSchemaFields];
+
 function createTaskSchema(options: {
 	isolationEnabled: boolean;
 	batchEnabled: boolean;
@@ -157,6 +177,7 @@ function createTaskSchema(options: {
 	structured: boolean;
 	steps: boolean;
 	perCallModel: boolean;
+	seanceFields: SeanceTaskSchemaFields;
 }): BaseType {
 	const agent = taskAgentSchemaRule(options.defaultAgent);
 	const taskFields = options.steps ? { steps: "string[]" } : { task: "string" };
@@ -166,10 +187,11 @@ function createTaskSchema(options: {
 		: {};
 	const toolsField = options.evalToolsEnabled ? { "tools?": "string[]" } : {};
 	// `model` is declared only when the caller may send it: a per-call selector
-	// while `task.perCallModel` allows task calls. An
+	// while `task.perCallModel` allows task calls, or seance's selector list. An
 	// undeclared `model` still reaches preflight (root keys survive lenient
 	// validation; batch items keep it via keepItemModelKey) and is refused there.
-	const gatedFields = options.perCallModel ? { "model?": "string" } : {};
+	// Seance widens `model` to its selector list and adds `sourceSession`.
+	const gatedFields = { ...(options.perCallModel ? { "model?": "string" } : {}), ...options.seanceFields };
 	if (options.batchEnabled) {
 		if (options.isolationEnabled) {
 			const item = type.raw({
@@ -256,6 +278,8 @@ export function getTaskSchema(options: {
 	defaultAgent?: string;
 	/** Advertise the per-call `model` field (`task.perCallModel` allows task calls); default off. */
 	perCallModel?: boolean;
+	/** Advertise historical source/model fields for the bundled seance agent. */
+	seanceFields?: SeanceTaskSchemaFields;
 }): TaskToolSchemaInstance {
 	const defaultAgent = options.defaultAgent ?? "task";
 	const effortEnabled = options.effortEnabled ?? false;
@@ -263,11 +287,20 @@ export function getTaskSchema(options: {
 	const structured = options.structured ?? true;
 	const steps = options.steps ?? false;
 	const perCallModel = options.perCallModel ?? false;
-	if (defaultAgent === "task" && !effortEnabled && evalToolsEnabled && structured && !steps && !perCallModel) {
+	const seanceFields = options.seanceFields ?? {};
+	if (
+		defaultAgent === "task" &&
+		!effortEnabled &&
+		evalToolsEnabled &&
+		structured &&
+		!steps &&
+		!perCallModel &&
+		!options.seanceFields
+	) {
 		if (options.batchEnabled) return options.isolationEnabled ? taskSchemaBatch : taskSchemaBatchNoIsolation;
 		return options.isolationEnabled ? taskSchema : taskSchemaNoIsolation;
 	}
-	const key = `${options.isolationEnabled ? "iso" : "flat"}:${options.batchEnabled ? "batch" : "single"}:${effortEnabled ? "effort" : "default"}:${evalToolsEnabled ? "tools" : "notools"}:${structured ? "structured" : "prose"}:${steps ? "steps" : "task"}:${perCallModel ? "model" : "nomodel"}:${defaultAgent}`;
+	const key = `${options.isolationEnabled ? "iso" : "flat"}:${options.batchEnabled ? "batch" : "single"}:${effortEnabled ? "effort" : "default"}:${evalToolsEnabled ? "tools" : "notools"}:${structured ? "structured" : "prose"}:${steps ? "steps" : "task"}:${perCallModel ? "model" : "nomodel"}:${options.seanceFields ? "seance" : "plain"}:${defaultAgent}`;
 	const cached = taskSchemaCache.get(key);
 	if (cached) return cached;
 	const schema = createTaskSchema({
@@ -278,6 +311,7 @@ export function getTaskSchema(options: {
 		structured,
 		defaultAgent,
 		perCallModel,
+		seanceFields,
 	});
 	taskSchemaCache.set(key, schema);
 	return schema;

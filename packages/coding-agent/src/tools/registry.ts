@@ -337,6 +337,8 @@ export interface ToolSession {
 	restrictToolNames?: boolean;
 	/** Restricted session that admits its bound extensions' tools; restricted task subagents inherit it. */
 	allowRestrictedExtensionTools?: boolean;
+	/** Seance forks: the consulted session's artifacts dir, read in place by history://, local://, agent://. */
+	readonly seanceSourceArtifactsDir?: string;
 	/** Task recursion depth (0 = top-level, 1 = first child, etc.) */
 	taskDepth?: number;
 	/**

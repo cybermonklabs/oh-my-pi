@@ -347,6 +347,8 @@ export interface SessionViewState {
 	/** Provider-facing session id (`AgentSession.sessionId`). */
 	providerSessionId: string;
 	sessionName: string | undefined;
+	/** Source artifacts directory of a seance fork (from its header's `seanceSource`); undefined otherwise. */
+	seanceSourceArtifactsDir: string | undefined;
 	leafId: string | null;
 	/** Effort applied to the agent loop (`agent.state.thinkingLevel`). */
 	agentEffort: Effort | undefined;

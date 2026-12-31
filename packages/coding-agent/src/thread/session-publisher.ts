@@ -69,6 +69,7 @@ import {
 import type { RawSseDebugDelta } from "../debug/raw-sse-buffer";
 import type { RequestTrace, RequestTraceState } from "../session/request-trace";
 import type { SessionEntry } from "../session/session-entries";
+import { seanceSourceArtifactsDir } from "../task/seance-policy";
 import type { TokenRateSnapshot } from "../utils/token-rate";
 import { isRpcProxy, notifyWire, type RpcServe } from "./rpc";
 import {
@@ -672,6 +673,7 @@ export class SessionPublisher {
 		return {
 			providerSessionId: session.sessionId,
 			sessionName: manager.getSessionName(),
+			seanceSourceArtifactsDir: seanceSourceArtifactsDir(manager.getHeader()),
 			leafId: manager.getLeafId(),
 			agentEffort: session.agent.state.thinkingLevel,
 			tools,

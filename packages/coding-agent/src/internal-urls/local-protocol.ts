@@ -502,11 +502,27 @@ export class LocalProtocolHandler implements ProtocolHandler {
 		};
 	}
 
+	/**
+	 * A seance fork reads the `local://` files its source conversation names in place: a path missing under the
+	 * fork's own root resolves under the source's.
+	 */
+	static async #readOptions(
+		url: InternalUrl,
+		opts: LocalProtocolOptions,
+		context: ResolveContext | undefined,
+	): Promise<LocalProtocolOptions> {
+		const sourceDir = context?.session?.seanceSourceArtifactsDir;
+		if (!sourceDir || !extractRelativePath(url) || (await locateLocalTarget(url, opts, false))) return opts;
+		const source: LocalProtocolOptions = { getArtifactsDir: () => sourceDir };
+		return (await locateLocalTarget(url, source, false)) ? source : opts;
+	}
+
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
-		const opts = LocalProtocolHandler.resolveOptions(context);
-		if (!opts) {
+		const own = LocalProtocolHandler.resolveOptions(context);
+		if (!own) {
 			throw new Error("No session - local:// unavailable");
 		}
+		const opts = await LocalProtocolHandler.#readOptions(url, own, context);
 
 		const resolved = await resolveLocalTarget(url, opts);
 		if (resolved.kind === "listing") {
@@ -524,7 +540,8 @@ export class LocalProtocolHandler implements ProtocolHandler {
 		if (!opts) {
 			throw new Error("No session - local:// unavailable");
 		}
-		return locateLocalTarget(url, opts, options?.create === true);
+		if (options?.create === true) return locateLocalTarget(url, opts, true);
+		return locateLocalTarget(url, await LocalProtocolHandler.#readOptions(url, opts, context), false);
 	}
 
 	locateSync(url: InternalUrl, context?: ResolveContext): string | undefined {

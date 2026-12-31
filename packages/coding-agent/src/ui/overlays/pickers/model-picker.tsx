@@ -91,6 +91,7 @@ const HEIGHT_FRACTION = 0.4;
 const STATUS_HINT = "Session-only switch — role models stay unchanged";
 const QUICK_ROLE_HINT = "Quick role switch — applies its model and thinking for this session";
 const TASK_HINT = "Task subagent switch — spawned task agents use this model (session-only)";
+const SELECT_ONLY_HINT = "Selection only — does not change the session model";
 
 /** The scope listing every model. */
 const ALL_SCOPE = "all";
@@ -211,7 +212,8 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 	const options = props.options ?? {};
 	const quickRoleKey = `@`;
 	const cycleKey = formatKeyHint("ctrl+p");
-	const taskBindings = !options.agentTargets && callbacks.onPickTask ? options.taskModeKeys : undefined;
+	const taskBindings =
+		!options.agentTargets && !options.selectOnly && callbacks.onPickTask ? options.taskModeKeys : undefined;
 	const taskKey = taskBindings?.[0];
 	const taskKeys = new Set<string>(taskBindings);
 	const currentQuickRole = options.currentQuickRole ? `${quickRoleKey}${options.currentQuickRole}` : undefined;
@@ -333,7 +335,8 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 
 	/** The browser's rows for the query's mode: a leading `@` lists the quick roles (outside task mode). */
 	const syncItems = (query: string, refresh = false): void => {
-		const wantRoles = !options.agentTargets && query.startsWith(quickRoleKey) && !taskMode.peek();
+		const wantRoles =
+			!options.agentTargets && !options.selectOnly && query.startsWith(quickRoleKey) && !taskMode.peek();
 		const changed = wantRoles !== roleMode.peek();
 		if (!changed && !refresh) return;
 		batch(() => {
@@ -570,8 +573,16 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 				break;
 			default: {
 				const steps = options.thinkingLevelFor ? ` · ${keyGlyph("left")}/${keyGlyph("right")} thinking` : "";
-				const use = options.agentTargets ? "use for selected agents" : "use for this session";
-				const search = options.agentTargets ? "type to search · :effort:speed" : "type to search · @ quick roles";
+				const use = options.selectOnly
+					? "select model"
+					: options.agentTargets
+						? "use for selected agents"
+						: "use for this session";
+				const search = options.selectOnly
+					? "type to search"
+					: options.agentTargets
+						? "type to search · :effort:speed"
+						: "type to search · @ quick roles";
 				hint = `${nav} models · ${confirm} ${use} · ${provider}${steps} · ${search} · ${close}`;
 			}
 		}
@@ -598,7 +609,9 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 					? "Switch Agent Model"
 					: options.agentTargets
 						? "Switch Agent Models"
-						: "Switch Model",
+						: options.selectOnly
+							? "Select Model"
+							: "Switch Model",
 			...(taskMode() ? { tone: "error" } : {}),
 			status: error
 				? { text: error, tone: "error" }
@@ -606,7 +619,10 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 					? { text: TASK_HINT, tone: "error" }
 					: roleMode()
 						? { text: QUICK_ROLE_HINT, tone: "muted" }
-						: { text: note ?? STATUS_HINT, tone: note ? "warning" : "muted" },
+						: {
+								text: note ?? (options.selectOnly ? SELECT_ONLY_HINT : STATUS_HINT),
+								tone: note ? "warning" : "muted",
+							},
 			...(shown
 				? {
 						thinking: shown.disabled
@@ -629,7 +645,11 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 			layout="rows"
 			preview={() => (roleMode() ? "none" : "aside")}
 			placeholder={() =>
-				mode() === "task" ? "Search Task models…" : options.agentTargets ? "Search models…" : "Search, @ for roles…"
+				mode() === "task"
+					? "Search Task models…"
+					: options.agentTargets || options.selectOnly
+						? "Search models…"
+						: "Search, @ for roles…"
 			}
 			scopes={() => (mode() === "role" ? undefined : scopes())}
 			scope={() => (mode() === "role" ? undefined : scope())}
