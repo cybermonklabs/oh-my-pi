@@ -2782,6 +2782,24 @@ mod tests {
 	#[cfg(unix)]
 	#[test]
 	fn line_buffered_output_to_a_regular_file_is_written_per_result() {
+		line_buffered_output_to_a_file_holds(b"hit\n", "hit");
+	}
+
+	/// A first line of two bytes, too short for a byte-order mark and unable
+	/// to begin one, is searched when it comes: rg sniffs for a byte-order
+	/// mark by default, and its search of stdin held `x\n` back until a third
+	/// byte or the end of input came.
+	#[cfg(unix)]
+	#[test]
+	fn line_buffered_output_holds_no_short_first_line() {
+		line_buffered_output_to_a_file_holds(b"x\n", "x");
+	}
+
+	/// Runs `rg --line-buffered pattern -` to a regular file, writes `line`
+	/// on its stdin and asserts that the file holds `line` within 5 s while
+	/// stdin is still open.
+	#[cfg(unix)]
+	fn line_buffered_output_to_a_file_holds(line: &'static [u8], pattern: &'static str) {
 		use std::{
 			io::Write as _,
 			os::fd::OwnedFd,
@@ -2802,16 +2820,16 @@ mod tests {
 				let (mut host, _) = Host::for_test_async("rg", "", root);
 				host.set_test_stdout(OpenFile::from(out));
 				host.set_test_stdin(OpenFile::from(stdin));
-				let parsed = Rg::try_parse_from(["rg", "--line-buffered", "hit", "-"]).unwrap();
+				let parsed = Rg::try_parse_from(["rg", "--line-buffered", pattern, "-"]).unwrap();
 				run_caught_async::<Rg>(parsed, &mut host).await
 			});
 			let _ = done.send(status);
 		});
-		stdin_writer.write_all(b"hit\n").unwrap();
+		stdin_writer.write_all(line).unwrap();
 		let start = Instant::now();
 		loop {
 			let got = std::fs::read(&path).unwrap();
-			if got == b"hit\n" {
+			if got == line {
 				break;
 			}
 			assert!(
