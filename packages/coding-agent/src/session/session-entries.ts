@@ -139,8 +139,11 @@ export interface SessionHeader {
 	providerPromptCacheKey?: string;
 	/** Local-only Task candidate, gated by the actual request model's cache policy; omitted from shares and HTML. */
 	taskPromptCacheKey?: string;
-	/** Read-only legacy marker, retained only to refuse revival of the retired historical-session consult. */
-	readonly seanceSource?: string;
+	/**
+	 * Source session file of a read-only seance fork. Its artifacts stay in the
+	 * source: `history://`, `local://`, and `agent://` read them from there.
+	 */
+	seanceSource?: string;
 	/**
 	 * Last entry a fork copied from its parent with the inherited spend reset (`forkFrom` with
 	 * `resetInheritedCost`). Model calls at or before it, in file order, are the parent's: billing

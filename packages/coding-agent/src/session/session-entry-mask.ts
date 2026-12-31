@@ -287,6 +287,7 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 			"cwd",
 			"parentSession",
 			"continuationOf",
+			"seanceSource",
 			"origin",
 			"forkTrigger",
 			"forkedAt",

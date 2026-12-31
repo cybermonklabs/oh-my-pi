@@ -148,6 +148,7 @@ import {
 	type ModelFallbackOf,
 	type ModelUsageEntry,
 	type ModelUsageRecord,
+	MODEL_CANDIDATES_ENTRY_TYPE,
 	lastSelfSelectedLeafId,
 	type NewSessionOptions,
 	isAutomaticForkTrigger,
@@ -1765,6 +1766,7 @@ interface LoadedTranscript extends SessionFileVisit {
 /** How {@link SessionManager.forkFrom} turns each source entry into one of the fork's. */
 interface ForkEntryOptions {
 	resetInheritedCost?: boolean;
+	seance?: boolean;
 }
 
 /** Where `SessionManager.#loadTranscript` reads a transcript from and what it does to each entry. */
@@ -8018,7 +8020,7 @@ export class SessionManager {
 				}
 				migration.migrate(raw);
 				if (raw.type === "session" && fork) return;
-				const entry = raw as SessionEntry;
+				let entry = raw as SessionEntry;
 				if (
 					entry.type === "message" &&
 					entry.message.role === "assistant" &&
@@ -8027,6 +8029,12 @@ export class SessionManager {
 					repairedMessages++;
 				}
 				if (fork?.resetInheritedCost) SessionManager.#resetInheritedUsageCost(entry);
+				if (fork?.seance && entry.type === "session_init") entry = SessionManager.#neutralizedSessionInit(entry);
+				// The source's list candidates belong to its requested model, not to the consult, whose own model list
+				// alone gives it candidates: an inert copy keeps the tree position, and no restore reads it.
+				if (fork?.seance && entry.type === "custom" && entry.customType === MODEL_CANDIDATES_ENTRY_TYPE) {
+					entry = { ...entry, customType: `source_${MODEL_CANDIDATES_ENTRY_TYPE}` };
+				}
 				if (
 					entry.type === "message" &&
 					entry.message.role === "assistant" &&
@@ -13099,6 +13107,13 @@ export class SessionManager {
 	 * recursively by default; nested agents that deliberately share their parent's
 	 * artifact root may disable this with `copyArtifacts: false`.
 	 *
+	 * `seance` creates a read-only consult fork instead: artifacts stay in the
+	 * source (the header's `seanceSource` points lookups at them), inherited
+	 * workspace roots are dropped, the source's `session_init` contracts
+	 * become inert `source_session_init` custom entries so revival never
+	 * mistakes them for the fork's own, and its list candidates
+	 * (`model-candidates`) inert `source_model-candidates` entries.
+	 *
 	 * `storeMasking` is the binding of the session that owns the fork ({@link setStoreMasking}).
 	 * The fork is written here, before any session binds the new manager, so it masks by its
 	 * owner's `secrets.maskSessionStore` and agent dir; without it, as an unbound manager does.
@@ -13116,6 +13131,7 @@ export class SessionManager {
 			sessionFile?: string;
 			resetInheritedCost?: boolean;
 			repairInterruptedTail?: boolean;
+			seance?: boolean;
 			/** Id of the fork in place of a minted one (see `NewSessionOptions.sessionId`). */
 			sessionId?: string;
 			/** @internal `false` keeps every entry whole in memory. */
@@ -13134,7 +13150,7 @@ export class SessionManager {
 		try {
 			loaded = await manager.#loadTranscript(sourcePath, {
 				throwIfMissing: true,
-				fork: { resetInheritedCost: options?.resetInheritedCost },
+				fork: { resetInheritedCost: options?.resetInheritedCost, seance: options?.seance },
 			});
 		} catch (err) {
 			if (isEnoent(err) || isEnotdir(err)) throw new ForkSourceNotFoundError(sourcePath);
@@ -13159,9 +13175,12 @@ export class SessionManager {
 		manager.#header.inheritedThroughEntryId = options?.resetInheritedCost
 			? history.at(-1)?.id
 			: inheritedPrefixEnd(sourceHeader?.inheritedThroughEntryId, history);
-		manager.#additionalDirectories = (sourceHeader?.additionalDirectories ?? []).filter(d => d !== path.resolve(cwd));
+		manager.#additionalDirectories = options?.seance
+			? []
+			: (sourceHeader?.additionalDirectories ?? []).filter(d => d !== path.resolve(cwd));
 		manager.#header.additionalDirectories =
 			manager.#additionalDirectories.length > 0 ? manager.#additionalDirectories : undefined;
+		if (options?.seance) manager.#header.seanceSource = path.resolve(sourcePath);
 		manager.#sessionName = manager.#header.title;
 		manager.#titleSource = manager.#header.titleSource;
 		manager.#titleUpdatedAt = nowIso();
@@ -13183,7 +13202,8 @@ export class SessionManager {
 			}
 		}
 		// A reader of the fork's artifacts waits from before its file is written until they are copied in.
-		const reservedCopy = options?.copyArtifacts !== false ? reserveArtifactCopy(manager.#sessionFile!) : undefined;
+		const reservedCopy =
+			!options?.seance && options?.copyArtifacts !== false ? reserveArtifactCopy(manager.#sessionFile!) : undefined;
 		try {
 			await manager.#writeNewSessionFile();
 			if (reservedCopy) {
@@ -13201,6 +13221,18 @@ export class SessionManager {
 			throw error;
 		}
 		return manager;
+	}
+
+	/** An inherited `session_init` entry as an inert custom entry keeping the same tree position. */
+	static #neutralizedSessionInit(entry: SessionInitEntry): CustomEntry {
+		return {
+			type: "custom",
+			customType: "source_session_init",
+			id: entry.id,
+			parentId: entry.parentId,
+			timestamp: entry.timestamp,
+			data: entry,
+		};
 	}
 
 	/**
