@@ -189,3 +189,34 @@ describe("a store wait held for a minute", () => {
 		expect(backend.sessions.get(child)).toBe('{"type":"session"}\n');
 	});
 });
+
+describe("a store wait held for 1,000 seconds", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+		vi.restoreAllMocks();
+	});
+
+	it("says it still waits at 10, 30, 70, 150 and 310 s, then every 5 minutes, and leaves no timer once it settles", async () => {
+		const { backend, storage } = await store();
+		const lines = captureLogs();
+		backend.held.add(OWN);
+		storage.writeTextSync(OWN, "own\n");
+		vi.useFakeTimers();
+		const timersBefore = vi.getTimerCount();
+		const draining = storage.drain(OWN);
+		await settleMicrotasks();
+
+		await holdFor(1_000_000);
+		const waitedMs = stillWaitingWaitedMs(lines);
+		const timersWhileWaiting = vi.getTimerCount();
+		backend.releaseAll();
+		await draining;
+		const timersAfter = vi.getTimerCount();
+		vi.useRealTimers();
+
+		expect(waitedMs).toEqual([10_000, 30_000, 70_000, 150_000, 310_000, 610_000, 910_000]);
+		expect(timersWhileWaiting).toBe(timersBefore + 1);
+		expect(timersAfter).toBe(timersBefore);
+		expect(backend.sessions.get(OWN)).toBe("own\n");
+	});
+});
