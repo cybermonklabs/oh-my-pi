@@ -1314,6 +1314,13 @@ const LEASE_RELEASE_BOUND_MS = 2000;
 /** How much longer than {@link LEASE_RELEASE_BOUND_MS} a release waits for a database that does not answer at all. */
 const LEASE_RELEASE_GRACE_MS = 250;
 /**
+ * How much longer than its own bound the exit release is given before postmortem stops waiting for it. Without
+ * it the two deadlines are equal, and the exit release's report of a lease it could not give back survives only
+ * because `releaseHeld` arms its timer before postmortem arms its own: one `await` added ahead of that bound
+ * would flip the order and lose the report.
+ */
+const LEASE_EXIT_RELEASE_MARGIN_MS = 500;
+/**
  * A lease row whose heartbeat is this old or more, on the database clock, is deleted by the sweep of
  * expired leases (see `SqlSessionStorageBackend.sweepExpiredLeases`): a holder that lapsed for less, and
  * that nobody took over, keeps its claim.
@@ -1627,6 +1634,25 @@ function withinBound(work: Promise<void>, ms: number): Promise<"done" | "timeout
 		},
 	);
 	return promise;
+}
+/**
+ * One claim release in flight: the session it frees and the paths that lease held, read as the release starts.
+ * A drain of one of those paths waits for this release; a drain of any other path does not, unless the lease
+ * fences that path by its key alone (a subagent transcript under the session's artifacts directory).
+ */
+interface LeaseReleaseRecord {
+	readonly sessionId: string;
+	/** The release as a drain and the exit release wait for it: its `DELETE` within the release bound. */
+	readonly settled: Promise<void>;
+	/**
+	 * When the release's `DELETE`, and every earlier one of the session, truly ended, answered or failed: what the
+	 * session's next claim waits for. A `DELETE` the bound stopped waiting for may still be sent, and every claim
+	 * of this store names one token, so it would remove a row claimed after it.
+	 */
+	readonly ended: Promise<void>;
+	readonly paths: ReadonlySet<string>;
+	/** The delete of a row a claim attempt the reply bound gave up on may have committed ({@link #lateDeletes}). */
+	readonly late: boolean;
 }
 /** Bytes of a session's head a claim reads to check that the path still holds that session. */
 const SESSION_HEADER_PREFIX_BYTES = 64 * 1024;
@@ -4061,9 +4087,8 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 			const slot = writers.get(sessionId);
 			if (slot && slot.count > 0) slot.path = file;
 		};
-		this.releaseHeldClaims = async () => {
-			await withinBound(backend.releaseHeld(), LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS);
-		};
+		// The release bounds its own wait and says each lease it stopped waiting for (see releaseHeld).
+		this.releaseHeldClaims = () => backend.releaseHeld();
 	}
 
 	/**
@@ -4122,29 +4147,55 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	}
 
 	/**
-	 * {@link IndexedSessionStorage.drain}, then the blob writes queued so far,
-	 * then the claim releases in flight, so a closed session's lease is gone.
-	 * With `path`, no blob write and only the releases of claims that fenced
-	 * `path`: each write of `path` landed the blobs its content names before
-	 * it committed, and another session's queued image or release, which more
-	 * sessions writing images or closing can keep in flight, is not waited for.
+	 * {@link IndexedSessionStorage.queueKey}: the key the server compares a path by (MySQL's and MariaDB's
+	 * PAD SPACE ignores trailing spaces, see `SqlSessionStorageBackend.pathKey`), so two spellings of one
+	 * row queue in one order and a drain of either waits for the writes of both.
+	 */
+	protected override queueKey(path: string): string {
+		return this.#backend.pathKey(path);
+	}
+
+	/**
+	 * {@link IndexedSessionStorage.drain} (the writes queued on `path`, or on
+	 * every path where it names none), then, without `path`, the blob writes
+	 * queued so far, then the claim releases in flight, so a closed session's
+	 * lease is gone: those of the lease that fenced `path` where it names one,
+	 * and bounded (see `drainSettled`). With `path`, no blob write: each write
+	 * of `path` landed the blobs its content names before it committed, and
+	 * another session's queued image, which more sessions writing images can
+	 * keep in flight, is not waited for. A write queued on `path` while the
+	 * releases ran is drained too, until none is queued or running once they
+	 * settled, and one that already failed by then (a synchronous write, whose
+	 * failure only a drain reports) is reported: the drain never returns
+	 * success past it. The first failure is the one reported. A drain of one
+	 * path waits for no other session's write or lease.
 	 */
 	override async drain(path?: string): Promise<void> {
-		try {
-			await super.drain(path);
-			// A blob this land tries and still cannot land is warned about; one its pass did not try (see SqlBlobTier)
-			// gets no warning line of its own, since its failure names the blob whose write ended the pass. Either
-			// stays queued, and the drain does not reject for it.
-			if (path === undefined) await this.#backend.blobs.land().catch(() => undefined);
-		} finally {
-			await (path === undefined ? this.#backend.releasesSettled() : this.#backend.releasesSettledFor(path));
-		}
+		let failure: { error: unknown } | undefined;
+		// One wait for the releases, from the first time this drain waits for them, however often a write queued
+		// meanwhile sends the drain round again: a session that writes on while its release stalls never holds the
+		// drain past the release bound.
+		let releasesUntil: number | undefined;
+		const said = new Set<string>();
+		do {
+			try {
+				await super.drain(path);
+				// A blob this land tries and still cannot land is warned about; one its pass did not try (see SqlBlobTier)
+				// gets no warning line of its own, since its failure names the blob whose write ended the pass. Either
+				// stays queued, and the drain does not reject for it.
+				if (path === undefined) await this.#backend.blobs.land().catch(() => undefined);
+			} catch (err) {
+				failure ??= { error: err };
+			}
+			releasesUntil ??= performance.now() + LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS;
+			await this.#backend.drainSettled(path, releasesUntil, said);
+		} while (this.hasQueued(path) || (failure === undefined && this.hasUnreportedFailure(path)));
+		if (failure) throw failure.error;
 	}
 
 	/** Also the claim releases of `files` in flight, so that a closed session's lease is gone. */
 	protected override _openWork(files: readonly string[]): Promise<void>[] {
-		const releases = files.map(file => this.#backend.releaseInFlight(file)).filter(release => release !== undefined);
-		return [...super._openWork(files), ...releases];
+		return [...super._openWork(files), ...files.flatMap(file => this.#backend.releasesCovering(file))];
 	}
 }
 
@@ -4511,6 +4562,12 @@ interface LeaseClaim {
 	lockedOut: boolean;
 	/** The claim statement in flight, or the one that answered. */
 	attempt: Promise<boolean> | undefined;
+	/**
+	 * Whether the delete of a row an earlier claim attempt of the session may have committed, which the reply bound
+	 * gave up on, was left to this claim because it registered before that attempt ended (see #deleteAbandonedRow):
+	 * the row is this claim's where it claims the session, and its release deletes it whatever the claim's outcome.
+	 */
+	owesAbandonedRow: boolean;
 	/** Heartbeat round current when the claim statement answered: only a later round can find the lease gone. */
 	heldRound: number;
 	/**
@@ -4621,10 +4678,28 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * references to the claim remain; the claim's last release removes the rest once its queued writes settle.
 	 */
 	readonly #leasedPaths = new Map<string, LeaseClaim>();
-	/** Claim releases in flight, by session id; a new claim of the id waits for its release. */
-	readonly #releases = new Map<string, Promise<void>>();
-	/** {@link #releases} again, by each path the claim fenced when its release began ({@link releasesSettledFor}). */
-	readonly #releasesByPath = new Map<string, Promise<void>>();
+	/**
+	 * Every claim release in flight, one record each: a session released at one path while its earlier release
+	 * of another path is still running has both here, so a drain of either path waits for the release that
+	 * covers it (see {@link #owedFor}).
+	 */
+	readonly #releases = new Set<LeaseReleaseRecord>();
+	/**
+	 * The newest release of each session, until its `DELETE` and every earlier one truly ended (`ended`): a new claim
+	 * of the session waits for that, the next release and late delete for its bounded `settled`.
+	 */
+	readonly #latestRelease = new Map<string, LeaseReleaseRecord>();
+	/**
+	 * The deletes that wait for a claim attempt this store's reply bound gave up on, by the session they free and
+	 * the paths that lease held. They are not in {@link #releases} while they wait: nothing may be sent while such an
+	 * attempt still holds its row's lock, and a caller waiting for the release must not wait for an attempt its own
+	 * bound already gave up on. The delete runs once that attempt ended. A drain of one path waits only for the
+	 * deletes of the lease that held it, and no drain waits past the release bound; the exit release waits for all of
+	 * them, under its own bound (see {@link drainSettled} and {@link releasesSettled}).
+	 */
+	readonly #lateDeletes = new Map<Promise<void>, { sessionId: string; paths: ReadonlySet<string> }>();
+	/** The late step of each attempt the reply bound gave up on: one wait and one `DELETE` however many releases wait for it. */
+	readonly #abandonedDeletes = new WeakMap<{ ended: Promise<void>; error: unknown }, Promise<void>>();
 	/**
 	 * Cancels this store's exit release (see {@link #armExitRelease}): set while it holds a lease row, unset once it
 	 * holds none.
@@ -4925,13 +5000,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				foreign: false,
 				lockedOut: false,
 				attempt: undefined,
+				owesAbandonedRow: false,
 				heldRound: 0,
 				validUntil: Number.POSITIVE_INFINITY,
 				lapsed: false,
 				confirming: undefined,
 				lockBoundMs: Math.max(1, Math.ceil(lockBoundMs)),
 				lock,
-				after: this.#releases.get(leaseId),
+				after: this.#latestRelease.get(leaseId)?.ended,
 				listeners: new Set(),
 			};
 			this.#leases.set(leaseId, claim);
@@ -5052,7 +5128,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			const shared = claim.refs > 1;
 			lockedOut = claim.lockedOut;
 			this.release(claim, file, options.onLost, settle);
-			await this.#releases.get(claim.sessionId);
+			await this.#latestRelease.get(claim.sessionId)?.settled;
 			if (shared || claim.foreign || options.waitMs === undefined || this.#gate !== "row") return refuse();
 			let holder: LeaseProbeRow | undefined;
 			try {
@@ -5113,12 +5189,19 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			return;
 		}
 		const { sessionId } = claim;
-		const previous = this.#releases.get(sessionId) ?? Promise.resolve();
+		// An attempt this store's reply bound gave up on may be in flight now, or the bound may give up on it while
+		// this release waits for the claim's writes, so it is read here and again at the delete.
+		let abandoned = this.#abandonedClaims.get(sessionId);
+		const before = this.#latestRelease.get(sessionId);
+		const previous = before?.settled ?? Promise.resolve();
+		// The DELETE once sent: the bound stops waiting for it, the session's next claim does not (see `ended`).
+		let sent: Promise<void> | undefined;
 		const released = previous
 			.then(async () => {
 				// The claim's paths stay fenced while their queued writes settle, and so does every key the lease
-				// fences by its name alone (#fencesOf): a write queued there commits under this lease.
-				const names = new Set([file, ...claim.paths.keys()]);
+				// fences by its name alone (#fencesOf): a write queued there commits under this lease. The queues are
+				// named by the key the server compares a path by (pathKey), so the claim's paths are too.
+				const names = new Set([file, ...claim.paths.keys()].map(name => this.pathKey(name)));
 				// A claim this store took again meanwhile keeps its writes, and the release stops waiting for them.
 				const revived = () => claim.refs > 0 || this.#leases.get(sessionId) !== claim;
 				let removed = false;
@@ -5151,20 +5234,18 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				// expires. The delete names this store's lease token, so where the row belongs to another holder, or
 				// there is no row, it changes nothing.
 				await (claim.attempt ?? Promise.resolve(false)).catch(() => false);
+				abandoned ??= this.#abandonedClaims.get(sessionId);
 				const lease = this.#q.lease;
-				if (claim.state === "lost" || !lease) return;
-				// The database gives the delete up after 2 s (see #deleteLease); this
-				// stops waiting shortly after, should the database not answer at all.
-				// Either way the unrefreshed row expires on its own.
-				const outcome = await withinBound(
-					this.#deleteLease(lease, sessionId),
-					LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS,
-				);
-				if (outcome === "timeout") {
-					logger.warn("SqlSessionStorage stopped waiting to release a session lease; it expires on its own", {
-						sessionId,
-					});
-				}
+				// A claim found lost has no row of this store's to delete, unless an earlier attempt's row was left to it.
+				if ((claim.state === "lost" && !claim.owesAbandonedRow) || !lease) return;
+				// An attempt the bound gave up on may still hold the row it may commit. A delete sent now would queue
+				// behind its lock, and a release that waited for it would make its caller wait for an attempt that
+				// already failed, so the delete runs once that attempt ended (see #lateDeletes). A delete left to this
+				// claim was left once that attempt had ended, so it goes now.
+				if (abandoned && !claim.owesAbandonedRow) return;
+				const deletion = this.#deleteWithinBound(lease, sessionId);
+				sent = deletion.sent;
+				await deletion.waited;
 			})
 			.catch(err => {
 				// The row expires on its own once its heartbeat stops.
@@ -5173,19 +5254,137 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					error: toError(err).message,
 				});
 			});
-		this.#releases.set(sessionId, released);
-		const fencedPaths = new Set([file, ...claim.paths.keys()]);
-		for (const fenced of fencedPaths) this.#releasesByPath.set(fenced, released);
-		void released.finally(() => {
-			if (this.#releases.get(sessionId) === released) this.#releases.delete(sessionId);
-			for (const fenced of fencedPaths) {
-				if (this.#releasesByPath.get(fenced) === released) this.#releasesByPath.delete(fenced);
-			}
-			if (this.#leases.size === 0 && this.#releases.size === 0) {
-				this.#cancelExitRelease?.();
-				this.#cancelExitRelease = undefined;
-			}
+		// The paths this lease held, read before the release clears them: a drain of one of them waits for this
+		// release, and a drain of any other path does not, unless the lease fences it by its key alone (#owedFor).
+		const paths: ReadonlySet<string> = new Set([file, ...claim.paths.keys()]);
+		const ended = Promise.allSettled([before?.ended, released.then(() => sent)]).then(() => undefined);
+		this.#recordRelease({ sessionId, settled: released, ended, paths, late: false });
+		// Registered with the release itself, before anything awaits, so a drain that starts the moment this returns
+		// still waits for the delete. Whether the attempt was given up on is read inside, once the release settled:
+		// the bound may give up on it while this release waits for the claim's writes, which it can only while the
+		// claim's statement has not answered (`pending`); an answered claim's release is an ordinary one.
+		if (abandoned || (claim.state === "pending" && !claim.lock)) {
+			const late = released.then(() => (abandoned ? this.#afterAbandoned(sessionId, abandoned, paths) : undefined));
+			this.#lateDeletes.set(late, { sessionId, paths });
+			void late.finally(() => {
+				this.#lateDeletes.delete(late);
+				this.#disarmExitReleaseIfIdle();
+			});
+		}
+	}
+
+	/**
+	 * Send the `DELETE` of this store's lease row of `sessionId` and wait for it within the release bound. The
+	 * database gives the delete up after 2 s (see #deleteLease); `waited` stops waiting shortly after, should the
+	 * database not answer at all, and says so, as it says a delete that failed: either way the unrefreshed row
+	 * expires on its own. `sent` is the statement itself, which may still run after that.
+	 */
+	#deleteWithinBound(lease: LeaseQueries, sessionId: string): { sent: Promise<void>; waited: Promise<void> } {
+		const sent = this.#deleteLease(lease, sessionId);
+		const waited = withinBound(sent, LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS).then(
+			outcome => {
+				if (outcome === "timeout") {
+					logger.warn("SqlSessionStorage stopped waiting to release a session lease; it expires on its own", {
+						sessionId,
+					});
+				}
+			},
+			(err: unknown) => {
+				logger.warn("SqlSessionStorage could not release a session lease", {
+					sessionId,
+					error: toError(err).message,
+				});
+			},
+		);
+		return { sent, waited };
+	}
+
+	/**
+	 * Track `record`, a release of its session's lease: a drain of one of the paths it held waits for it until it
+	 * `settled`, and the next claim of the session until it `ended` ({@link #latestRelease}).
+	 */
+	#recordRelease(record: LeaseReleaseRecord): void {
+		const { sessionId } = record;
+		this.#releases.add(record);
+		this.#latestRelease.set(sessionId, record);
+		void record.settled.finally(() => {
+			this.#releases.delete(record);
+			this.#disarmExitReleaseIfIdle();
 		});
+		void record.ended.finally(() => {
+			if (this.#latestRelease.get(sessionId) === record) this.#latestRelease.delete(sessionId);
+		});
+	}
+
+	/**
+	 * Once the attempt `abandoned` ended, delete the row it may have committed ({@link #deleteAbandonedRow}), once
+	 * per attempt however many releases wait for it (a claim registered again before its release ran is released
+	 * again on the same attempt; see {@link #abandonedDeletes}). The step ends once the `DELETE` is recorded as the
+	 * session's release, in the same turn: a drain and the exit release then wait for it as for any release in flight.
+	 */
+	#afterAbandoned(
+		sessionId: string,
+		abandoned: { ended: Promise<void>; error: unknown },
+		paths: ReadonlySet<string>,
+	): Promise<void> {
+		const known = this.#abandonedDeletes.get(abandoned);
+		if (known) return known;
+		const step = (async () => {
+			// An attempt can stay in flight for as long as its connection does: a reply that never comes, a driver
+			// that holds the call open. The row it may have committed is this store's only until it expires, and
+			// from then another store claims the session over it, so the wait ends there and says whose row was left.
+			if ((await withinBound(abandoned.ended, this.#expiryMs)) === "timeout") {
+				logger.warn("SqlSessionStorage left a session lease of a claim attempt that has not ended", {
+					sessionId,
+					waitedMs: this.#expiryMs,
+				});
+				return;
+			}
+			void this.#deleteAbandonedRow(sessionId, paths);
+		})();
+		this.#abandonedDeletes.set(abandoned, step);
+		return step;
+	}
+
+	/**
+	 * Delete the lease row a claim attempt this store's reply bound gave up on may have committed, once that attempt
+	 * ended and holds its lock no longer. The delete names this store's lease token, so a row of another holder, or
+	 * no row at all, leaves it changing nothing. That token is the same for every claim this store makes, so where
+	 * the store holds a claim of the session again the row is that claim's, and nothing is sent now: the claim's own
+	 * release deletes it, also where that claim ends lost (a path that holds another session), see
+	 * {@link LeaseClaim.owesAbandonedRow}. Otherwise the delete counts as a release of the session from the moment it
+	 * is decided, in the same turn: a claim of the session made from then on waits until the `DELETE` truly ended,
+	 * so it never removes that claim's row.
+	 */
+	#deleteAbandonedRow(sessionId: string, paths: ReadonlySet<string>): Promise<void> {
+		const lease = this.#q.lease;
+		if (!lease) return Promise.resolve();
+		const successor = this.#leases.get(sessionId);
+		if (successor) {
+			successor.owesAbandonedRow = true;
+			return Promise.resolve();
+		}
+		const before = this.#latestRelease.get(sessionId);
+		let sent: Promise<void> | undefined;
+		const settled = (before?.settled ?? Promise.resolve()).then(() => {
+			const deletion = this.#deleteWithinBound(lease, sessionId);
+			sent = deletion.sent;
+			return deletion.waited;
+		});
+		const ended = Promise.allSettled([before?.ended, settled.then(() => sent)]).then(() => undefined);
+		this.#recordRelease({ sessionId, settled, ended, paths, late: true });
+		return settled;
+	}
+
+	/**
+	 * Drop the exit release once this store holds nothing and owes nothing: no claim, no release in flight, and no
+	 * delete waiting for an attempt the bound gave up on. A pending late delete keeps the hook armed, since the row
+	 * it frees outlives the release that registered it.
+	 */
+	#disarmExitReleaseIfIdle(): void {
+		if (this.#leases.size > 0 || this.#releases.size > 0 || this.#lateDeletes.size > 0) return;
+		this.#cancelExitRelease?.();
+		this.#cancelExitRelease = undefined;
 	}
 
 	/** {@link SessionStorageBackend.claimsPath}: whether a claim of this store still holds `file`, by its key as the claim names it. */
@@ -5226,15 +5425,43 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * that long for it once the others settle, also past postmortem's 10 s deadline when another callback's
 	 * `deadlineMs` held the pass open that long. When another callback never settles, it does not start: a release
 	 * before that callback (a mode's dispose) settled would let it write after the release, so the row stays and
-	 * expires. `exitOnly`: a keep-alive cleanup releases nothing.
+	 * expires, and each lease it leaves is said by session and path ({@link #reportExitReleaseNotStarted}), as it is
+	 * where an exit ends the process during a keep-alive cleanup, which runs no exit-only callback.
+	 * `exitOnly`: a keep-alive cleanup releases nothing.
 	 */
 	#armExitRelease(): void {
 		if (this.#cancelExitRelease) return;
 		this.#cancelExitRelease = postmortem.register("sql-session-leases", () => this.releaseHeld(), {
 			exitOnly: true,
 			afterOthers: true,
-			deadlineMs: LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS,
+			deadlineMs: LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS + LEASE_EXIT_RELEASE_MARGIN_MS,
+			onNotStarted: () => this.#reportExitReleaseNotStarted(),
 		});
+	}
+
+	/**
+	 * The process ends before the exit release started (another callback of the exit's cleanup never settled, or
+	 * the exit came during a keep-alive cleanup), so nothing gives back what this store still holds: each lease row
+	 * is said here, once, with the session and every path its claim and its releases in flight hold (a path the
+	 * claim's last reference let go is only in its release). A row left this way expires on its own.
+	 */
+	#reportExitReleaseNotStarted(): void {
+		const left = new Map<string, Set<string>>();
+		const add = (sessionId: string, paths: Iterable<string>): void => {
+			const known = left.get(sessionId) ?? new Set<string>();
+			for (const path of paths) known.add(path);
+			left.set(sessionId, known);
+		};
+		for (const claim of this.#leases.values()) {
+			if (!claim.lock && claim.state !== "lost") add(claim.sessionId, claim.paths.keys());
+		}
+		for (const { sessionId, paths } of this.#owedFor(undefined)) add(sessionId, paths);
+		for (const [sessionId, paths] of left) {
+			logger.warn("SqlSessionStorage left a session lease: the process ended before its exit release started", {
+				sessionId,
+				paths: [...paths],
+			});
+		}
 	}
 
 	/**
@@ -5242,7 +5469,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * callback {@link #armExitRelease} registers), and before an exclusive stop's `process.exit` (the facade's
 	 * `releaseHeldClaims`). Each release waits for the store's queued writes under the claim, then deletes the lease
 	 * row within the release bound, and logs a release that fails or is not answered (the row then expires on its
-	 * own). Entries a session manager holds but never handed to the store are not written.
+	 * own). Entries a session manager holds but never handed to the store are not written. This waits for the
+	 * releases within that same bound and says each session whose release it stopped waiting for, so an exit that
+	 * ends the process at its deadline never leaves a lease row unsaid.
 	 */
 	async releaseHeld(): Promise<void> {
 		const settle = this.#exitSettle ?? (async () => {});
@@ -5255,7 +5484,23 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			claim.refs = 1;
 			this.release(claim, file, undefined, settle);
 		}
-		await this.releasesSettled();
+		if ((await withinBound(this.releasesSettled(), LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS)) !== "timeout") {
+			return;
+		}
+		// A delete still waiting for an attempt the bound gave up on is said first, as what it is; a release whose
+		// delete the exit budget did not cover is said as well: its row may still be in the table.
+		const owed = this.#owedFor(undefined).sort((a, b) => Number(b.waiting) - Number(a.waiting));
+		const said = new Set<string>();
+		for (const { sessionId, paths, waiting } of owed) {
+			if (said.has(sessionId)) continue;
+			said.add(sessionId);
+			logger.warn(
+				waiting
+					? "SqlSessionStorage left a session lease for a claim attempt that outlasted the exit"
+					: "SqlSessionStorage left a session lease whose release outlasted the exit",
+				{ sessionId, paths: [...paths] },
+			);
+		}
 	}
 
 	/**
@@ -5285,30 +5530,98 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		);
 	}
 
-	/** Resolve once every claim release in flight has finished. */
-	async releasesSettled(): Promise<void> {
-		while (this.#releases.size > 0) await Promise.allSettled(this.#releases.values());
-	}
-
 	/**
-	 * Resolve once every claim release in flight that fences `path` has finished ({@link releaseInFlight}). Another
-	 * lease's release is not waited for.
+	 * Resolve once everything a drain of `path` waits for has finished ({@link #owedFor}), or everything where it
+	 * names none, as the exit release does: each claim release in flight, and each delete waiting for a claim attempt
+	 * the reply bound gave up on. This waits as long as they take; {@link drainSettled} is what a drain waits on.
 	 */
-	async releasesSettledFor(path: string): Promise<void> {
+	async releasesSettled(path?: string): Promise<void> {
 		for (;;) {
-			const release = this.releaseInFlight(path);
-			if (!release) return;
-			await release;
+			const owed = this.#owedFor(path);
+			if (owed.length === 0) return;
+			await Promise.allSettled(owed.map(release => release.settled));
 		}
 	}
 
 	/**
-	 * A claim release in flight that fences `path`: one that named it, or the release of the lease that fences it by
-	 * its key alone, as #fencesOf finds it (a subagent transcript under the session's artifacts directory).
+	 * The releases in flight ({@link #releases}) and the late deletes ({@link #lateDeletes}) a drain of `path` waits
+	 * for, or all of them for no path: each of a lease that held `path` when its release began, by the key the
+	 * server compares it by ({@link pathKey}), and each of the lease that fences `path` by its key alone, as #fencesOf
+	 * finds it (a subagent transcript under the session's artifacts directory). Another lease's is not waited for: a
+	 * session's close drains its own path, and another session's stalled attempt blocks nobody but the session it
+	 * names. `late` marks a delete of a row an attempt the reply bound gave up on may have committed, `waiting` one
+	 * still waiting for that attempt to end.
 	 */
-	releaseInFlight(path: string): Promise<void> | undefined {
+	#owedFor(path: string | undefined): Array<{
+		sessionId: string;
+		settled: Promise<void>;
+		paths: ReadonlySet<string>;
+		late: boolean;
+		waiting: boolean;
+	}> {
+		const owed = [
+			...[...this.#releases].map(({ sessionId, settled, paths, late }) => ({
+				sessionId,
+				settled,
+				paths,
+				late,
+				waiting: false,
+			})),
+			...[...this.#lateDeletes].map(([settled, held]) => ({ ...held, settled, late: true, waiting: true })),
+		];
+		if (path === undefined) return owed;
 		const leaseId = this.#leasedPaths.get(path)?.sessionId ?? sessionLeaseId(path);
-		return this.#releasesByPath.get(path) ?? (leaseId === undefined ? undefined : this.#releases.get(leaseId));
+		return owed.filter(release => release.sessionId === leaseId || this.#holdsKey(release.paths, path));
+	}
+
+	/**
+	 * The settling of each claim release in flight a drain of `path` waits for ({@link #owedFor}), without the late
+	 * deletes: a session's close waits for these with no bound, and a late delete may wait for an attempt as long as
+	 * the lease's expiry. Its bounded drain of each path waits for those ({@link drainSettled}).
+	 */
+	releasesCovering(path: string): Promise<void>[] {
+		return this.#owedFor(path)
+			.filter(release => !release.late)
+			.map(release => release.settled);
+	}
+
+	/**
+	 * The key the server compares `path` by, as a primary key of the session table: on MySQL and MariaDB
+	 * `utf8mb4_bin` is PAD SPACE, so trailing spaces do not count and `"x "` names the row `"x"` names. Both
+	 * other dialects compare a key exactly.
+	 */
+	pathKey(path: string): string {
+		return this.#adapter === "mysql" ? path.replace(/ +$/u, "") : path;
+	}
+
+	/** Whether `paths` holds `path` by the key the server compares it by ({@link pathKey}). */
+	#holdsKey(paths: Iterable<string>, path: string): boolean {
+		const key = this.pathKey(path);
+		for (const held of paths) if (this.pathKey(held) === key) return true;
+		return false;
+	}
+
+	/**
+	 * What {@link SqlSessionStorage.drain} waits for: the same releases and late deletes ({@link releasesSettled}),
+	 * until `until`, one bound for the whole drain however many rounds it makes. A delete still waiting for an
+	 * attempt the reply bound gave up on runs on after this returns, and the exit release covers it, so one stalled
+	 * reply stops no later work of the session that drained. Each session whose release or delete is still running
+	 * then is said here, once per drain (`said`), so a wait this did not finish is never silent.
+	 */
+	async drainSettled(path: string | undefined, until: number, said: Set<string>): Promise<void> {
+		const leftMs = until - performance.now();
+		if (leftMs > 0 && (await withinBound(this.releasesSettled(path), leftMs)) !== "timeout") return;
+		const owed = this.#owedFor(path).sort((a, b) => Number(b.waiting) - Number(a.waiting));
+		for (const { sessionId, waiting } of owed) {
+			if (said.has(sessionId)) continue;
+			said.add(sessionId);
+			logger.warn(
+				waiting
+					? "SqlSessionStorage drained with a session lease of a claim attempt that has not ended"
+					: "SqlSessionStorage drained with a session lease whose release has not finished",
+				{ sessionId, boundMs: LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS },
+			);
+		}
 	}
 
 	/** Whether this store's claim on the lease `leaseId` (see {@link sessionLeaseId}) is lost to another holder. */
