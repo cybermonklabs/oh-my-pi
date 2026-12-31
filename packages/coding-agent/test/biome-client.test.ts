@@ -193,6 +193,51 @@ process.stdout.write(${JSON.stringify(formatted)});
 		expect(await Bun.file(target).text()).toBe("export const stale = true;\n");
 	});
 
+	// The format's content reaches Biome through a file named from TMPDIR, which can be relative to the host's
+	// directory while Biome runs in the project's. Planted fault: the run gets that file's path as the host names it,
+	// relative to the host's directory, so Biome's stdin cannot be opened and the format returns its content unchanged.
+	test("formats from a host whose TMPDIR is relative and whose directory is not the project's", async () => {
+		const project = path.join(dir, "project");
+		const hostDir = path.join(dir, "host");
+		fs.mkdirSync(project);
+		fs.mkdirSync(path.join(hostDir, "tmp"), { recursive: true });
+		const target = path.join(project, "example.ts");
+		const unformatted = "export const value:number=1\n";
+		const formatted = "export const value: number = 1;\n";
+		const command = writeFakeExecutable(
+			dir,
+			"biome-stdin",
+			`import * as fs from "node:fs";
+if (fs.readFileSync(0, "utf8") !== ${JSON.stringify(unformatted)}) process.exit(9);
+process.stdout.write(${JSON.stringify(formatted)});
+`,
+		);
+		const host = path.join(dir, "format-host.ts");
+		fs.writeFileSync(
+			host,
+			`import { BiomeClient } from ${JSON.stringify(path.resolve(import.meta.dir, "../src/lsp/clients/biome-client"))};
+const [command, target, cwd, content] = process.argv.slice(2);
+const client = new BiomeClient({ command: "biome", fileTypes: [".ts"], rootMarkers: [], resolvedCommand: command }, cwd);
+const output = await client.format(target, content);
+await client.dispose();
+console.log(JSON.stringify(output));
+`,
+		);
+		const run = Bun.spawn([process.execPath, host, command, target, project, unformatted], {
+			cwd: hostDir,
+			env: { ...Bun.env, TMPDIR: "tmp", [MARK_ENV]: marked.mark },
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr] = [new Response(run.stdout).text(), new Response(run.stderr).text()];
+		// A real host process and its run, on the OS clock.
+		const exited = await settleWithin(run.exited, 15_000);
+		if (exited.status === "pending") run.kill("SIGKILL");
+		expect({ exited: exited.status, code: run.exitCode }, await stderr).toEqual({ exited: "fulfilled", code: 0 });
+		expect(JSON.parse(await stdout)).toBe(formatted);
+		expect(fs.readdirSync(path.join(hostDir, "tmp"))).toEqual([]);
+	}, 30_000);
+
 	// Planted fault: the output of a run that exited non-zero is returned, here the stand-in's partial output.
 	test("returns the original content when Biome fails, whatever it printed", async () => {
 		const command = writeFakeExecutable(
