@@ -403,6 +403,22 @@ interface AsyncJobDelivery {
 	>;
 }
 
+/** A job's notice or result queued on a subagent worker's session, as it asks main whether to take it. */
+export interface QueuedDelivery {
+	kind: "result" | "notice";
+	jobId: string;
+	/** Generation of the row the delivery came from; undefined for a result delivered without a row. */
+	generation: number | undefined;
+}
+
+/** Main's answer for one {@link QueuedDelivery} (see {@link AsyncJobManager.claimQueuedDeliveries}). */
+export interface QueuedDeliveryVerdict {
+	/** Whether the worker may build the delivery into its transcript now. */
+	take: boolean;
+	/** For a notice taken: whether its job still runs. */
+	running?: boolean;
+}
+
 /**
  * Whether `job`'s owner keeps its run open for the job's result. An observed job
  * (`holdsRun: false`) is only noted, and a `/tan` ({@link AsyncJob.request}) was the
@@ -568,6 +584,11 @@ export interface AsyncJobManagerApi {
 	acknowledgeDeliveries(jobIds: string[]): number;
 	/** Mark settled job results as recovered by a foreground snapshot. */
 	consumeJobResults(jobIds: string[]): number;
+	/**
+	 * {@link consumeJobResults} for the rows a snapshot read: a job whose id names a row of another generation now is
+	 * left alone. A job read without a generation, or whose row is gone, is consumed by id.
+	 */
+	consumeJobResultsAt(jobs: readonly { id: string; generation?: number }[]): number;
 	/** True once a result was auto-delivered or recovered by a foreground snapshot. */
 	isJobResultConsumed(jobId: string): boolean;
 	/** Cancel running jobs (scoped by `filter`), aborting each with `reason`. */
@@ -597,6 +618,51 @@ export interface AsyncJobManagerApi {
 	isDeliveryPending(jobId: string): boolean;
 	/** True when a foreground snapshot consumed this job's result while its push was still queued. */
 	isDeliverySuperseded(jobId: string): boolean;
+	/*
+	 * The members below give the same answer as their blocking namesakes. A worker's proxy sends them in `call`
+	 * mode, so a bash call or a run's end on a subagent worker awaits main instead of holding the whole worker.
+	 */
+	registerAsync(
+		type: AsyncJobType,
+		label: string,
+		run: AsyncJobRun,
+		options?: AsyncJobRegisterOptions,
+	): Promise<string>;
+	/** {@link atCapacity} and {@link register} in one step: undefined, registering nothing, at capacity. */
+	registerUnlessAtCapacity(
+		type: AsyncJobType,
+		label: string,
+		run: AsyncJobRun,
+		options?: AsyncJobRegisterOptions,
+	): Promise<string | undefined>;
+	availableSlotsAsync(): Promise<number>;
+	publishCompletedAsync(
+		type: AsyncJobType,
+		label: string,
+		result: AsyncJobRunResult,
+		options: { id?: string; ownerId?: string; agentId?: string },
+	): Promise<string>;
+	publishFailedAsync(
+		type: AsyncJobType,
+		label: string,
+		errorText: string,
+		options: { id?: string; ownerId?: string; agentId?: string },
+	): Promise<string>;
+	cancelAsync(id: string, filter?: AsyncJobFilter): Promise<boolean>;
+	getJobAsync(id: string): Promise<AsyncJob | undefined>;
+	getAllJobsAsync(filter?: AsyncJobFilter): Promise<AsyncJob[]>;
+	getRunningJobsAsync(filter?: AsyncJobFilter): Promise<AsyncJob[]>;
+	retireShellJobAsync(id: string, generation: number): Promise<boolean>;
+	backgroundJobAsync(jobId: string, options?: AsyncJobBackgroundOptions): Promise<boolean>;
+	/** The job's last output lines and end time, set on the row `generation` names (a job's `resultTail`, `endTime`). */
+	recordJobEndAsync(
+		id: string,
+		generation: number,
+		end: { resultTail?: JobResultTail; endTime: number | undefined },
+	): Promise<void>;
+	closeOwnerJobsAsync(ownerId: string, lifecycle: "interactive" | "externalHost", reason?: unknown): Promise<void>;
+	transferJobsAsync(fromOwnerId: string, ownerId: string): Promise<HandedOffJob[]>;
+	evictCompletedJobsAsync(filter?: AsyncJobFilter): Promise<number>;
 }
 
 /** Trimmed, non-empty job ids from caller input, each once in first-seen order. */
@@ -628,7 +694,7 @@ function formatJobHolders(jobs: Iterable<AsyncJob>): string {
 }
 
 export class AsyncJobManager implements AsyncJobManagerApi {
-	readonly tailCursors = new TailCursorStore(this);
+	readonly tailCursors = new TailCursorStore(id => this.getJob(id));
 	static #instance: AsyncJobManager | undefined;
 
 	/** Legacy pointer to the first live root; child routing uses the parent's scoped manager instead. */
@@ -666,6 +732,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #supersededDeliveries = new Set<string>();
 	readonly #watchedJobs = new Map<string, number>();
 	readonly #consumedJobResults = new Set<string>();
+	/**
+	 * Results a worker's take consumed ({@link claimQueuedDeliveries}) while their delivery's receipt is open, with the
+	 * row generation each belongs to.
+	 */
+	readonly #deliveryClaims = new Map<string, number | undefined>();
 	readonly #evictionTimers = new Map<string, NodeJS.Timeout>();
 	readonly #evicted = new Map<string, EvictedJob>();
 	readonly #releasedForegroundJobs = new Set<string>();
@@ -828,6 +899,97 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const count = this.#projectHolds.get(ownerId);
 		if (count && count > 1) this.#projectHolds.set(ownerId, count - 1);
 		else this.#projectHolds.delete(ownerId);
+	}
+
+	async registerAsync(
+		type: AsyncJobType,
+		label: string,
+		run: AsyncJobRun,
+		options?: AsyncJobRegisterOptions,
+	): Promise<string> {
+		return this.register(type, label, run, options);
+	}
+
+	async registerUnlessAtCapacity(
+		type: AsyncJobType,
+		label: string,
+		run: AsyncJobRun,
+		options?: AsyncJobRegisterOptions,
+	): Promise<string | undefined> {
+		return this.atCapacity ? undefined : this.register(type, label, run, options);
+	}
+
+	async availableSlotsAsync(): Promise<number> {
+		return this.availableSlots;
+	}
+
+	async publishCompletedAsync(
+		type: AsyncJobType,
+		label: string,
+		result: AsyncJobRunResult,
+		options: { id?: string; ownerId?: string; agentId?: string },
+	): Promise<string> {
+		return this.publishCompleted(type, label, result, options);
+	}
+
+	async publishFailedAsync(
+		type: AsyncJobType,
+		label: string,
+		errorText: string,
+		options: { id?: string; ownerId?: string; agentId?: string },
+	): Promise<string> {
+		return this.publishFailed(type, label, errorText, options);
+	}
+
+	async cancelAsync(id: string, filter?: AsyncJobFilter): Promise<boolean> {
+		return this.cancel(id, filter);
+	}
+
+	async getJobAsync(id: string): Promise<AsyncJob | undefined> {
+		return this.getJob(id);
+	}
+
+	async getAllJobsAsync(filter?: AsyncJobFilter): Promise<AsyncJob[]> {
+		return this.getAllJobs(filter);
+	}
+
+	async getRunningJobsAsync(filter?: AsyncJobFilter): Promise<AsyncJob[]> {
+		return this.getRunningJobs(filter);
+	}
+
+	async retireShellJobAsync(id: string, generation: number): Promise<boolean> {
+		return this.retireShellJob(id, generation);
+	}
+
+	async backgroundJobAsync(jobId: string, options?: AsyncJobBackgroundOptions): Promise<boolean> {
+		return this.backgroundJob(jobId, options);
+	}
+
+	async recordJobEndAsync(
+		id: string,
+		generation: number,
+		end: { resultTail?: JobResultTail; endTime: number | undefined },
+	): Promise<void> {
+		const job = this.#jobs.get(id);
+		if (job?.generation !== generation) return;
+		if (end.resultTail) job.resultTail = end.resultTail;
+		job.endTime = end.endTime;
+	}
+
+	async closeOwnerJobsAsync(
+		ownerId: string,
+		lifecycle: "interactive" | "externalHost",
+		reason?: unknown,
+	): Promise<void> {
+		this.closeOwnerJobs(ownerId, lifecycle, reason);
+	}
+
+	async transferJobsAsync(fromOwnerId: string, ownerId: string): Promise<HandedOffJob[]> {
+		return this.transferJobs(fromOwnerId, ownerId);
+	}
+
+	async evictCompletedJobsAsync(filter?: AsyncJobFilter): Promise<number> {
+		return this.evictCompletedJobs(filter);
 	}
 
 	register(type: AsyncJobType, label: string, run: AsyncJobRun, options?: AsyncJobRegisterOptions): string {
@@ -1221,20 +1383,56 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 */
 	consumeJobResults(jobIds: string[]): number {
 		const uniqueJobIds = distinctJobIds(jobIds);
+		// A result a worker's take claimed is on its way into that worker's transcript and reads as consumed already.
+		// Its delivery stays unacknowledged, so a take that fails still retries it (see #endDeliveryClaim).
+		const open = uniqueJobIds.filter(jobId => !this.#deliveryClaims.has(jobId));
 		// Record the superseded push BEFORE acknowledging: acknowledgement drops
 		// the queued entry, so `isDeliveryPending` is false by the time the
 		// per-job consume below runs, and the delivery line could no longer tell a
 		// push this snapshot superseded from one that was never queued (#16135
 		// review).
-		for (const jobId of uniqueJobIds) {
+		for (const jobId of open) {
 			if (this.isDeliveryPending(jobId)) this.#supersededDeliveries.add(jobId);
 		}
-		this.acknowledgeDeliveries(uniqueJobIds);
+		this.acknowledgeDeliveries(open);
 		let consumed = 0;
-		for (const jobId of uniqueJobIds) {
+		for (const jobId of open) {
 			if (this.#consumeJobResult(jobId)) consumed += 1;
 		}
 		return consumed;
+	}
+
+	consumeJobResultsAt(jobs: readonly { id: string; generation?: number }[]): number {
+		const kept = jobs.filter(job => {
+			const row = this.#jobs.get(job.id);
+			return job.generation === undefined || !row || row.generation === job.generation;
+		});
+		return this.consumeJobResults(kept.map(job => job.id));
+	}
+
+	/**
+	 * For each job notice or result a subagent worker's session holds queued for `ownerId`, whether the worker may
+	 * take it into its transcript now: the checks its yield queue would otherwise make by blocking calls to main as
+	 * it builds them. A notice is taken while its job's row is the one it came from and `ownerId` still owns it.
+	 * A result is taken unless its row moved on, a `wait` holds it back, or something consumed it. Taking a result
+	 * consumes it here, in the same step as the checks, so a snapshot after this answer reports it delivered and
+	 * does not hand it over a second time; the receipt of its delivery then ends the claim (see
+	 * {@link #endDeliveryClaim}).
+	 */
+	claimQueuedDeliveries(ownerId: string, entries: readonly QueuedDelivery[]): QueuedDeliveryVerdict[] {
+		return entries.map(({ kind, jobId, generation }) => {
+			const row = this.#jobs.get(jobId);
+			if (kind === "notice") {
+				if (!row || row.generation !== generation || row.ownerId !== ownerId) return { take: false };
+				return { take: true, running: row.status === "running" };
+			}
+			if (row && generation !== undefined && (row.generation !== generation || row.ownerId !== ownerId)) {
+				return { take: false };
+			}
+			if (this.isDeliverySuppressed(jobId) || this.#consumedJobResults.has(jobId)) return { take: false };
+			if (this.#consumeJobResult(jobId)) this.#deliveryClaims.set(jobId, generation);
+			return { take: true };
+		});
 	}
 
 	/** True once a result was auto-delivered or recovered by a foreground snapshot. */
@@ -1508,6 +1706,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#supersededDeliveries.clear();
 		this.#watchedJobs.clear();
 		this.#consumedJobResults.clear();
+		this.#deliveryClaims.clear();
 		this.#releasedForegroundJobs.clear();
 		this.#usedAutoIds.clear();
 		this.#deliverySinks.clear();
@@ -1578,6 +1777,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#suppressedDeliveries.delete(id);
 		this.#supersededDeliveries.delete(id);
 		this.#consumedJobResults.delete(id);
+		this.#deliveryClaims.delete(id);
 		this.#releasedForegroundJobs.delete(id);
 		return id;
 	}
@@ -1719,6 +1919,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#supersededDeliveries.delete(jobId);
 		this.#watchedJobs.delete(jobId);
 		const delivered = this.#consumedJobResults.delete(jobId);
+		this.#deliveryClaims.delete(jobId);
 		const job = this.#jobs.get(jobId);
 		if (job) {
 			this.tailCursors.forgetJob(jobId, job.generation);
@@ -2102,6 +2303,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				this.#armWaveEviction(delivery.jobId);
 				await receipt;
 				delivered = true;
+				this.#endDeliveryClaim(delivery, true);
 				// A foreground snapshot may have consumed this result while the
 				// sink receipt was parked. The receipt has now settled, so the
 				// suppression tombstone no longer needs the full retention window.
@@ -2116,6 +2318,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					this.#scheduleEviction(delivery.jobId, this.#consumedResultEvictionMs);
 				}
 			} catch (error) {
+				this.#endDeliveryClaim(delivery, false);
 				delivery.attempt += 1;
 				delivery.lastError = error instanceof Error ? error.message : String(error);
 				delivery.nextAttemptAt = Date.now() + this.#getRetryDelay(delivery.attempt);
@@ -2161,6 +2364,19 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		})();
 		delivery.promise = promise;
 		return promise;
+	}
+
+	/**
+	 * Ends the claim a worker's take left on `delivery`'s result ({@link claimQueuedDeliveries}) once the delivery's
+	 * receipt settled. A rejected receipt means the result never reached the transcript: it is no longer consumed,
+	 * so a retry, a `wait` or a snapshot can still hand it over.
+	 */
+	#endDeliveryClaim(delivery: AsyncJobDelivery, delivered: boolean): void {
+		const { jobId } = delivery;
+		if (!this.#deliveryClaims.has(jobId)) return;
+		if (this.#deliveryClaims.get(jobId) !== delivery.jobSnapshot?.generation) return;
+		this.#deliveryClaims.delete(jobId);
+		if (!delivered && this.#consumedJobResults.delete(jobId)) this.#notifyJobsChanged(jobId);
 	}
 
 	/**

@@ -12,7 +12,8 @@ import * as fs from "node:fs/promises";
 import type { ToolTier } from "@oh-my-pi/pi-agent-core";
 import { SHELL_PROCESS_SELECTOR } from "@oh-my-pi/pi-utils";
 import { getActiveSkills } from "../extensibility/skills";
-import { LocalProtocolHandler, resolveLocalRoot } from "../internal-urls/local-protocol";
+import { LocalProtocolHandler } from "../internal-urls/local-protocol";
+import { resolveLocalRootAsync } from "../internal-urls/local-root";
 import { InternalUrlRouter } from "../internal-urls/router";
 import type { ResolveContext } from "../internal-urls/types";
 import { resolveCliEntryCmd } from "../subprocess/worker-client";
@@ -43,7 +44,7 @@ export async function shellMounts(context: ResolveContext, tier: ToolTier): Prom
 	let script = "";
 	const localOptions = LocalProtocolHandler.resolveOptions(context);
 	if (localOptions) {
-		const root = resolveLocalRoot(localOptions);
+		const root = await resolveLocalRootAsync(localOptions);
 		// The session scratch root always exists, like a mount point.
 		await fs.mkdir(root, { recursive: true });
 		const decision = InternalUrlRouter.instance().writeTier("local://", undefined, context.session);

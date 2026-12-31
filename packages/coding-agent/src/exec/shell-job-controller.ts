@@ -7,7 +7,13 @@ import {
 	type AsyncJobFilter,
 	type AsyncJobManagerApi,
 } from "../async/job-manager";
-import { jobOutputSources, primaryOutputSource, RESULT_TAIL_LINES, shellJobOutputs } from "../async/job-output";
+import {
+	jobOutputSources,
+	type JobResultTail,
+	primaryOutputSource,
+	RESULT_TAIL_LINES,
+	shellJobOutputs,
+} from "../async/job-output";
 import { type NotifyAllowance, type NotifyPattern, OutputNotifier } from "../async/notify";
 import { reapsBackground } from "./settings";
 import bashPromoted from "../prompts/tools/bash-promoted.md" with { type: "text" };
@@ -207,46 +213,57 @@ export class ShellJobController {
 
 	constructor(readonly manager: AsyncJobManagerApi) {}
 
-	admit(shell?: Shell, launch?: ShellJobLaunch): ShellJobAdmission {
+	/**
+	 * Admits one shell run: its launch is tracked at once, and its job limit is main's free slots, awaited, so a
+	 * subagent worker does not park on main while main's event loop is busy.
+	 */
+	async admit(shell?: Shell, launch?: ShellJobLaunch): Promise<ShellJobAdmission> {
 		// Simultaneous roots each get the currently free slots. Reserving them all here would
 		// starve every fork of a busy shell until its foreground command finished.
 		if (shell && launch) {
 			transport(shell);
 			if (launch.lifecycle === "interactive") this.#launches.set(shell, launch);
 		}
-		return {
-			jobLimit: this.manager.availableSlots,
-			release: () => {
-				if (shell && this.#launches.get(shell) === launch) this.#launches.delete(shell);
-			},
+		const release = () => {
+			if (shell && this.#launches.get(shell) === launch) this.#launches.delete(shell);
 		};
+		try {
+			return { jobLimit: await this.manager.availableSlotsAsync(), release };
+		} catch (error) {
+			release();
+			throw error;
+		}
 	}
 
-	publish(
+	/**
+	 * Publishes a run's surviving jobs as rows, one after another. Each row's reads and register are awaited, so a
+	 * subagent worker does not park on main while main's event loop is busy.
+	 */
+	async publish(
 		shell: Shell,
 		jobs: readonly ShellJobInfo[],
 		launch: ShellJobLaunch,
 		admission: ShellJobAdmission,
-	): PublishedShellJob[] {
+	): Promise<PublishedShellJob[]> {
 		try {
-			return this.#publish(shell, jobs, launch, deadlineFor(launch));
+			return await this.#publish(shell, jobs, launch, deadlineFor(launch));
 		} finally {
 			admission.release();
 		}
 	}
 
-	#publish(
+	async #publish(
 		shell: Shell,
 		jobs: readonly ShellJobInfo[],
 		launch: ShellJobLaunch,
 		deadlineAt: number | undefined,
-	): PublishedShellJob[] {
+	): Promise<PublishedShellJob[]> {
 		const published: PublishedShellJob[] = [];
 		for (let index = 0; index < jobs.length; index++) {
 			const info = jobs[index];
 			try {
 				const existing = this.#published.get(shell)?.get(info.token);
-				published.push(existing ?? this.#register(shell, info, launch, deadlineAt));
+				published.push(existing ?? (await this.#register(shell, info, launch, deadlineAt)));
 			} catch (error) {
 				if (error instanceof Error && error.message === RETIRED_SHELL_PARENT) {
 					this.#release(shell, jobs.slice(index), false);
@@ -262,12 +279,12 @@ export class ShellJobController {
 		return published;
 	}
 
-	#register(
+	async #register(
 		shell: ObservedShell,
 		info: ShellJobInfo,
 		launch: ShellJobLaunch,
 		deadlineAt: number | undefined,
-	): PublishedShellJob {
+	): Promise<PublishedShellJob> {
 		const { manager } = this;
 		const { token } = info;
 		const wasListening = !!shell[kTransport];
@@ -283,7 +300,7 @@ export class ShellJobController {
 		const holdsRun =
 			(launch.lifecycle === "interactive" || launch.waitShellJobs === true) &&
 			(launch.strictScope || launch.timeout.kind === "finite");
-		const parent = launch.parentJobId ? manager.getJob(launch.parentJobId) : undefined;
+		const parent = launch.parentJobId ? await manager.getJobAsync(launch.parentJobId) : undefined;
 		if (launch.parentJobId && !parent) throw new Error(RETIRED_SHELL_PARENT);
 		const ownerId = parent ? parent.ownerId : launch.ownerId;
 		const settled = Promise.withResolvers<ShellJobEvent | undefined>();
@@ -307,7 +324,7 @@ export class ShellJobController {
 			shell.releaseJob(token);
 			settled.resolve(undefined);
 		};
-		const id = manager.register(
+		const id = await manager.registerAsync(
 			"bash",
 			label,
 			async ({ jobId, signal }) => {
@@ -315,7 +332,8 @@ export class ShellJobController {
 				else signal.addEventListener("abort", cancel, { once: true });
 				try {
 					const event = await settled.promise;
-					const row = manager.getJob(jobId);
+					// Awaited: on a subagent worker, a job's end does not park on main while main's event loop is busy.
+					const row = await manager.getJobAsync(jobId);
 					if (!event?.exit || retired || !row) {
 						if (event?.children) this.#release(shell, event.children, false);
 						return "observation ended";
@@ -327,7 +345,7 @@ export class ShellJobController {
 					if (event.children?.length) {
 						if (signal.aborted || timedOut) this.discard(shell, event.children);
 						else {
-							const children = this.#publish(
+							const children = await this.#publish(
 								shell,
 								event.children,
 								{ ...launch, parentJobId: jobId },
@@ -336,6 +354,7 @@ export class ShellJobController {
 							text += `\n\n${shellJobNotice(children, launch.lifecycle === "interactive", launch.reapsBackground)}`;
 						}
 					}
+					let resultTail: JobResultTail | undefined;
 					try {
 						// Read on the originating thread, not through the manager's worker proxy.
 						const sources = await jobOutputSources({ id: jobId, generation: row.generation, outputs });
@@ -377,7 +396,7 @@ export class ShellJobController {
 										}
 									}
 								}
-								row.resultTail = {
+								resultTail = {
 									streamId: primary.id,
 									uri,
 									from: tail.from,
@@ -389,7 +408,8 @@ export class ShellJobController {
 					} catch (error) {
 						logger.warn("Failed reading terminal shell job output", { jobId, error: String(error) });
 					}
-					row.endTime = exit.endedAt;
+					// One awaited call sets the tail and the end time on main's row, as the two row writes did.
+					await manager.recordJobEndAsync(jobId, row.generation, { resultTail, endTime: exit.endedAt });
 					if (timedOut || exit.kind !== "exited" || exit.status !== 0) throw new AsyncJobError(text);
 					return text;
 				} finally {
@@ -520,9 +540,10 @@ export class ShellJobController {
 		}
 	}
 
+	/** Awaits the manager's answers, so a subagent worker's session end does not park on main. */
 	async terminate(filter: AsyncJobFilter): Promise<void> {
-		const jobs = this.manager.getRunningJobs(filter).filter(job => job.origin === "shellChild");
-		for (const job of jobs) this.manager.cancel(job.id, filter);
+		const jobs = (await this.manager.getRunningJobsAsync(filter)).filter(job => job.origin === "shellChild");
+		await Promise.all(jobs.map(job => this.manager.cancelAsync(job.id, filter)));
 		await Promise.all(jobs.map(job => job.promise));
 	}
 
@@ -532,20 +553,26 @@ export class ShellJobController {
 		}
 	}
 
-	/** Transfer only after the daemon acknowledged this exact pid. Never signal that unit again. */
-	prepareAdoption(pid: number, filter: AsyncJobFilter): (() => string | undefined) | undefined {
-		for (const job of this.manager.getRunningJobs()) {
+	/**
+	 * Transfer only after the daemon acknowledged this exact pid. Never signal that unit again. The manager's answers
+	 * are awaited, so a subagent worker does not park on main.
+	 */
+	async prepareAdoption(
+		pid: number,
+		filter: AsyncJobFilter,
+	): Promise<(() => Promise<string | undefined>) | undefined> {
+		for (const job of await this.manager.getRunningJobsAsync()) {
 			if (job.origin !== "shellChild" || !job.process?.pids().includes(pid)) continue;
 			if (job.ownerId !== filter.ownerId) throw new ToolError(`pid ${pid} belongs to another agent's shell job`);
 			if (job.process.adoptablePid !== pid)
 				throw new ToolError(`pid ${pid} is part of a compound shell job; start the service with name instead`);
-			return () => {
-				const current = this.manager.getJob(job.id);
+			return async () => {
+				const current = await this.manager.getJobAsync(job.id);
 				if (
 					current?.generation === job.generation &&
 					current.status === "running" &&
 					current.process?.pids().includes(pid) &&
-					this.manager.retireShellJob(job.id, job.generation)
+					(await this.manager.retireShellJobAsync(job.id, job.generation))
 				)
 					return job.id;
 			};
@@ -556,11 +583,11 @@ export class ShellJobController {
 			if (held?.job === undefined) continue;
 			if (launch.ownerId !== filter.ownerId) throw new ToolError(`pid ${pid} belongs to another agent's shell job`);
 			const token = held.job;
-			return () => {
+			return async () => {
 				const published = this.#published.get(shell)?.get(token);
-				const job = published && this.manager.getJob(published.id);
+				const job = published && (await this.manager.getJobAsync(published.id));
 				if (!job) shell.releaseJob(token);
-				else if (this.manager.retireShellJob(job.id, job.generation)) return job.id;
+				else if (await this.manager.retireShellJobAsync(job.id, job.generation)) return job.id;
 			};
 		}
 		return undefined;

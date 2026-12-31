@@ -34,6 +34,7 @@ import {
 } from "../../registry/agent-lifecycle";
 import { AgentRegistry, type RegistryListener } from "../../registry/agent-registry";
 import { PromptDroppedError, SessionBusyError } from "../../session/agent-session";
+import { stalledWaiters } from "../../session/stalled-waiters";
 import type { WorkerThreadLink } from "../protocol";
 import { installPeerBridge } from "../peer-agent-session";
 import { RemoteAgentSession, SessionHostClient } from "../remote-agent-session";
@@ -367,6 +368,8 @@ function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry, Agent
 		awaitsBlocksOn: (registry, agent, target, sentAt) => registry.awaits.blocksOn(agent, target, sentAt),
 		awaitsBlockedVia: (registry, agent, target, sentAt) => registry.awaits.blockedVia(agent, target, sentAt),
 		awaitsWaitersOn: (registry, target) => registry.awaits.waitersOn(target),
+		// The same function a worker would run over its proxies of this registry and of `IrcBus.global()`.
+		stalledWaiters: (registry, agentId) => stalledWaiters(registry, agentId),
 		awaitsSubscribe: (registry, listener) => bridge.forward(listener, forward => registry.awaits.onChange(forward)),
 	};
 }

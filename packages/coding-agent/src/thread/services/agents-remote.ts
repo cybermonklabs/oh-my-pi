@@ -60,6 +60,10 @@ export class RemoteAgentAwaits
 		blocksOn: ["callSync", "awaitsBlocksOn"],
 		blockedVia: ["callSync", "awaitsBlockedVia"],
 		waitersOn: ["callSync", "awaitsWaitersOn"],
+		// The same protocol methods in `call` mode: a `wait` on a worker awaits main instead of parking on it.
+		holdAsync: ["call", "awaitsHold"],
+		blocksOnAsync: ["call", "awaitsBlocksOn"],
+		blockedViaAsync: ["call", "awaitsBlockedVia"],
 	})
 	implements AgentAwaitsApi
 {
@@ -96,10 +100,24 @@ export class RemoteAgentRegistry
 		list: "callSync",
 		listVisibleTo: "callSync",
 		isRunning: "callSync",
+		// The same protocol methods in `call` mode: the worker awaits main's answer instead of parking on it.
+		getAsync: ["call", "get"],
+		setStatusAsync: ["call", "setStatus"],
+		markResultAcceptedAsync: ["call", "markResultAccepted"],
+		setHistoryAsync: ["call", "setHistory"],
+		releaseLaunchAsync: ["call", "releaseLaunch"],
+		detachSessionAsync: ["call", "detachSession"],
+		unregisterAsync: ["call", "unregister"],
+		/** Main's `stalledWaiters(registry, agentId)` over its registry and IRC bus, awaited. */
+		stalledWaitersAsync: ["call", "stalledWaiters"],
+		// Reads of a `wait` or a `proc://` read or kill on a worker.
+		listAsync: ["call", "list"],
+		staleAcceptedRunsAsync: ["call", "staleAcceptedRuns"],
+		isRunningAsync: ["call", "isRunning"],
 	})
 	implements AgentRegistryApi
 {
-	readonly awaits: AgentAwaitsApi;
+	readonly awaits: RemoteAgentAwaits;
 	readonly #remote: RemoteObject<AgentRegistryProtocol>;
 	readonly #listeners: ForwardedListeners<[RegistryEvent]>;
 
@@ -162,10 +180,14 @@ export class RemoteIrcBus
 	extends remoteClass<IrcBusProtocol>()({
 		send: "call",
 		sentSince: "callSync",
+		sentSinceAsync: ["call", "sentSince"],
 		unansweredSends: "callSync",
+		unansweredSendsAsync: ["call", "unansweredSends"],
 		lastMessageAt: "callSync",
+		lastMessageAtAsync: ["call", "lastMessageAt"],
 		wait: "call",
 		take: "callSync",
+		takeAsync: ["call", "take"],
 		park: "callSync",
 		unreadCount: "callSync",
 		recordReply: "notify",
