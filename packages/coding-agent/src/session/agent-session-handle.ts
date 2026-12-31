@@ -150,6 +150,14 @@ export interface AgentSessionHandle {
 	/** {@link ircWakesPending} as the session's home thread reads it now; false once a remote home is gone. */
 	ircWakesPendingNow(): Promise<boolean>;
 	/**
+	 * Whether a turn is in flight, so that parking the session now would dispose it in the middle of one. A local
+	 * session counts a submission from its admission or run setup until its run settles, a scheduled continuation,
+	 * and any run it starts by itself. A handle of a session homed on another thread counts the prompts, steers,
+	 * resumes and retries asked through it until they return, and reads the home's own value, which the home
+	 * publishes before every answer and reply.
+	 */
+	readonly turnInFlight: boolean;
+	/**
 	 * Whether the agent acts again without anyone messaging it: its turn is streaming or
 	 * continues, or something wakes it once the turn ends (queued input, or a background
 	 * job, live service or running subagent of its own that is not waiting on it).
@@ -178,8 +186,9 @@ export interface AgentSessionHandle {
 	/** Subscribe to authoritative running/idle transitions; returns the unsubscribe function. */
 	subscribeRunState(listener: (state: "running" | "idle") => void): () => void;
 	/**
-	 * Observe changes of {@link ircWakesPending} and {@link hasPendingWake} that no session event carries (an IRC wake
-	 * that ends without a turn, a hold released, a job settling); returns the unsubscribe function.
+	 * Observe changes of {@link ircWakesPending}, {@link hasPendingWake} and {@link turnInFlight} that no session event
+	 * carries (an IRC wake that ends without a turn, a hold released, a job settling, a prompt that fails before its
+	 * turn); returns the unsubscribe function.
 	 */
 	subscribeWakeState(listener: () => void): () => void;
 	/** Token, request, tool, and cost totals of the session. */

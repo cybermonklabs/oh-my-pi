@@ -2250,6 +2250,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#idleYieldFlush: (() => Promise<void>) | undefined;
 	/** {@link subscribeWakeState} listeners. */
 	readonly #wakeStateListeners = new Set<() => void>();
+	/** {@link turnInFlight} as {@link subscribeWakeState} listeners were last told it ({@link #noteTurnState}). */
+	#turnInFlightTold = false;
+	/** Whether a {@link #noteTurnState} check waits for its microtask. */
+	#turnStateCheckQueued = false;
 	/** {@link onBeforeSessionSwitchHooks} listeners. */
 	readonly #beforeSessionSwitchListeners = new Set<() => SessionUiTeardown>();
 	/** Notices of agents left blocked on this one as its run settles; see {@link #continueForStalledWaiters}. */
@@ -2722,6 +2726,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#beginInFlight(): number {
 		this.#promptInFlightCount++;
+		this.#noteTurnState();
 		if (this.#promptInFlightCount === 1) {
 			this.#acquirePowerAssertion();
 			this.#beginComputerTurn();
@@ -2735,6 +2740,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// count to a newer turn; with none in flight it still settles, since a turn begun while abort() was
 		// finishing has its bracket reset by it and ends here.
 		if (epoch === this.#inFlightEpoch) this.#promptInFlightCount = Math.max(0, this.#promptInFlightCount - 1);
+		this.#noteTurnState();
 		if (this.#promptInFlightCount !== 0) return;
 		// No turn is in flight any more, a continued run or one that queued messages started included.
 		this.#tools.clearTurnSystemPromptOverride();
@@ -3678,6 +3684,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#inFlightEpoch++;
 		this.#promptInFlightCount = 0;
 		this.#clientPromptInFlightCount = 0;
+		this.#noteTurnState();
 		this.#clientRunClaimed = false;
 		this.yieldQueue.requestIdleFlush();
 		this.#releasePowerAssertion();
@@ -6219,6 +6226,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		outcome.setupGeneration = this.#promptGeneration;
 		outcome.setupAdmission = admission;
 		this.#pendingRunSetups.add(outcome);
+		this.#noteTurnState();
 	}
 
 	async #admitSubmission<T>(
@@ -6255,6 +6263,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<T> {
 		while (this.#inputBlocked) await this.#inputBlocked;
 		this.#admittedSubmissionCount++;
+		this.#noteTurnState();
 		try {
 			if (this.hasPendingDeferredExtensions) await this.loadDeferredExtensions();
 			return await this.#inLogContext(work);
@@ -6263,6 +6272,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Remove the aside from the inactive count before removing its matching submission.
 			asideAdmission?.settle();
 			this.#admittedSubmissionCount--;
+			this.#noteTurnState();
 			// Excluded asides (replaced transcript or ACP-deferred) can remain admitted without holding this run open.
 			this.#scheduleRunCheck();
 			this.#projectMoveWake?.();
@@ -6606,6 +6616,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#emitRunState(state: "running" | "idle"): void {
 		if (state === "idle") this.#runStartedAt = undefined;
 		else this.#runStartedAt ??= Date.now();
+		this.#noteTurnState();
 		for (const listener of this.#runStateListeners) {
 			try {
 				listener(state);
@@ -8891,11 +8902,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			schedulerToken: request.schedulerToken,
 		});
 		this.#pendingAgentContinueCount++;
+		this.#noteTurnState();
 		let pendingReleased = false;
 		const releasePending = (flushIfIdle: boolean): void => {
 			if (pendingReleased) return;
 			pendingReleased = true;
 			this.#pendingAgentContinueCount = Math.max(0, this.#pendingAgentContinueCount - 1);
+			this.#noteTurnState();
 			if (flushIfIdle && this.#pendingAgentContinueCount === 0 && !this.isStreaming && !this.#isDisposed) {
 				this.yieldQueue.requestIdleFlush();
 			}
@@ -14180,6 +14193,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// count.
 		const claimEpoch = this.#inFlightEpoch;
 		this.#clientPromptInFlightCount++;
+		this.#noteTurnState();
 		const followUps = this.#createPromptFollowUps(options?.followUps);
 		try {
 			this.#rejectQueuedExtensionCommands(options?.followUps);
@@ -14202,6 +14216,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} finally {
 			if (claimEpoch === this.#inFlightEpoch) {
 				this.#clientPromptInFlightCount = Math.max(0, this.#clientPromptInFlightCount - 1);
+				this.#noteTurnState();
 				// Dropped after the settle wake inside #endInFlight (this
 				// frame settles after #promptWithMessage returns): wake the
 				// parked steers again so they re-check against zero and
@@ -21963,11 +21978,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Observe changes of {@link ircWakesPending} and {@link hasPendingWake} that no session
+	 * Observe changes of {@link ircWakesPending}, {@link hasPendingWake} and {@link turnInFlight} that no session
 	 * event carries: an IRC wake hold taken or released, an idle compaction's waiting wakes
 	 * settling, an owned job settling, its delivery ending or being acknowledged, a child
-	 * agent's status or any block changing. Main's lifecycle observes them to park the
-	 * session once its wakes end (a worker-homed session's publisher republishes on them
+	 * agent's status or any block changing, a submission that ends before its turn. Main's lifecycle observes them to
+	 * park the session once its wakes and turn end (a worker-homed session's publisher republishes on them
 	 * for main's mirror), and agents waiting on it read a current {@link hasPendingWake}.
 	 */
 	subscribeWakeState(listener: () => void): () => void {
@@ -21978,6 +21993,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#notifyWakeState(): void {
 		notifyObservers(this.#wakeStateListeners, listener => listener(), "Session wake state observer failed");
 		this.#scheduleRunCheck();
+	}
+
+	/**
+	 * Tell {@link subscribeWakeState} listeners on the next microtask when {@link turnInFlight} changed; calls coalesce.
+	 * Called wherever one of its terms changes (the run-setup terms end with their submission's admission).
+	 */
+	#noteTurnState(): void {
+		if (this.#turnStateCheckQueued) return;
+		this.#turnStateCheckQueued = true;
+		queueMicrotask(() => {
+			this.#turnStateCheckQueued = false;
+			const inFlight = this.turnInFlight;
+			if (inFlight === this.#turnInFlightTold) return;
+			this.#turnInFlightTold = inFlight;
+			notifyObservers(this.#wakeStateListeners, listener => listener(), "Session wake state observer failed");
+		});
 	}
 
 	/**
@@ -22035,6 +22066,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** {@link ircWakesPending}, answered for a handle on another thread that asks this session's home. */
 	ircWakesPendingNow(): Promise<boolean> {
 		return Promise.resolve(this.ircWakesPending);
+	}
+
+	/**
+	 * {@link AgentSessionHandle.turnInFlight}: from a submission's admission or run setup until its run settles, and
+	 * while a continuation is scheduled (a retry returns once it has scheduled one).
+	 */
+	get turnInFlight(): boolean {
+		return (
+			this.hasRunInProgress ||
+			this.hasAdmittedSubmission ||
+			this.#pendingAgentContinueCount > 0 ||
+			this.#clientPromptInFlightCount > 0 ||
+			this.#promptInFlightCount > 0
+		);
 	}
 
 	/** Emits an IRC relay observation for UI rendering without persisting it. */
