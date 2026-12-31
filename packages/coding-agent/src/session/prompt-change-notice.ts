@@ -13,6 +13,8 @@
  * A turn's `before_agent_start` override changes the prompt on top of the head. A model that reads its input
  * append-only keeps the prompt its requests over the head sent, and is told the sections the override adds, changes
  * or removes ({@link systemPromptSectionNotice}). Such a notice tells no whole prompt, so the notices above skip it.
+ * Where the head also holds a change of its base prompt, the same section notice tells the base's changed sections
+ * and records the base it told, which the notices above then count as told.
  */
 import { type AgentMessage, systemPromptHash } from "@oh-my-pi/pi-agent-core";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
@@ -40,6 +42,11 @@ export interface SystemPromptChangeDetails {
 	skills?: Array<{ name: string; description: string }>;
 	/** The sections a section notice told ({@link systemPromptSectionNotice}); absent on a whole-prompt notice. */
 	changes?: PromptSectionChange[];
+	/**
+	 * On a section notice that also told a held change of the base prompt: the hash of that base prompt, which the
+	 * model works from since, as after a whole-prompt notice of it.
+	 */
+	basePromptHash?: string;
 }
 
 /** A system prompt and its hash. */
@@ -83,11 +90,18 @@ export function hasSystemPromptSectionNotice(headHash: string, messages: readonl
 	return messages.some(message => toldSectionChanges(message, headHash) !== undefined);
 }
 
-/** The hash of the prompt the newest notice told over the head prompt `headHash`, if one was. */
+/**
+ * The hash of the base prompt the newest notice told over the head prompt `headHash`, if one did: the prompt a
+ * whole-prompt notice holds, or the base a section notice told with its sections.
+ */
 function toldPromptHash(headHash: string, messages: readonly AgentMessage[]): string | undefined {
 	for (let index = messages.length - 1; index >= 0; index--) {
-		const details = noticeDetails(messages[index]!);
+		const message = messages[index]!;
+		const details = noticeDetails(message);
 		if (details?.headHash === headHash) return details.promptHash;
+		if (message.role !== "custom" || toldSectionChanges(message, headHash) === undefined) continue;
+		const base = isRecord(message.details) ? message.details.basePromptHash : undefined;
+		if (typeof base === "string") return base;
 	}
 	return undefined;
 }
@@ -139,10 +153,31 @@ export function systemPromptChangeNotice(
 	};
 }
 
+/** The sections of `blocks` in store form (`masked`), by key ({@link promptSectionKey}). */
+function storedSections(blocks: readonly string[], masked: (text: string) => string): Map<string, PromptSection> {
+	return new Map(
+		promptSections(blocks.map(masked), { includeFrame: true }).map(section => [promptSectionKey(section), section]),
+	);
+}
+
+/** The sections of `blocks` as the prompt holds them, by the key of their store form (`masked`). */
+function liveSections(blocks: readonly string[], masked: (text: string) => string): Map<string, PromptSection> {
+	return new Map(
+		promptSections(blocks, { includeFrame: true }).map(section => [
+			promptSectionKey({ ...section, name: masked(section.name) }),
+			section,
+		]),
+	);
+}
+
 /**
  * The notice of the sections that `turnPrompt`, a turn's system prompt, adds to, changes in or removes from the one the
- * model works from while `kept` leads its requests over `head`: `kept`, with the sections each section notice in
- * `messages` told over `head`. Undefined when no section changed. `mask` is the session store's.
+ * model works from while `kept` leads its requests over `head`: `kept`, then each notice in `messages` told over
+ * `head` in order. `live` is the base prompt the live instructions render, where the head holds a change of it: the
+ * turn's prompt is compared as built on it, so the notice also tells the sections it changes from the head's, except
+ * those the turn's prompt changed itself, and records the base it told. Undefined when no section changed; null where
+ * a whole-prompt notice told over `head` holds a prompt other than `live` and the head's, whose sections are not
+ * known. `mask` is the session store's.
  */
 export function systemPromptSectionNotice(
 	head: HashedPrompt,
@@ -150,33 +185,56 @@ export function systemPromptSectionNotice(
 	turnPrompt: readonly string[],
 	messages: readonly AgentMessage[],
 	mask: SessionStoreMask | null,
-): CustomMessage<SystemPromptChangeDetails> | undefined {
+	live?: readonly string[],
+): CustomMessage<SystemPromptChangeDetails> | null | undefined {
 	// Compared as the session store writes them; `maskText` throws where it cannot vouch for a block.
 	const masked = (text: string) => (mask ? mask.maskText(text) : text);
-	const told = new Map<string, PromptSection>(
-		promptSections(kept.map(masked), { includeFrame: true }).map(section => [promptSectionKey(section), section]),
-	);
+	const headSections = storedSections(head.systemPrompt, masked);
+	const headPromptHash = systemPromptHash(head.systemPrompt.map(masked));
+	const liveBase = live && storedSections(live, masked);
+	const basePromptHash = live && systemPromptHash(live.map(masked));
+	let told: Map<string, PromptSection> | undefined = storedSections(kept, masked);
 	for (const message of messages) {
+		const whole = noticeDetails(message);
+		if (whole) {
+			// A whole-prompt notice replaces the prompt in full.
+			if (whole.headHash !== head.promptHash) continue;
+			if (whole.promptHash === basePromptHash && liveBase) told = new Map(liveBase);
+			else if (whole.promptHash === headPromptHash) told = new Map(headSections);
+			else told = undefined;
+			continue;
+		}
 		for (const section of toldSectionChanges(message, head.promptHash) ?? []) {
 			const name = masked(section.name);
 			const key = promptSectionKey({ ...section, name });
-			if (section.change === "removed") told.delete(key);
-			else if (section.text !== undefined) told.set(key, { ...section, name, text: masked(section.text) });
+			if (section.change === "removed") told?.delete(key);
+			else if (section.text !== undefined) told?.set(key, { ...section, name, text: masked(section.text) });
 		}
 	}
-	const maskedTurnPrompt = turnPrompt.map(masked);
-	const changes = diffPromptSections(told.values(), promptSections(maskedTurnPrompt, { includeFrame: true }));
+	if (!told) return null;
+	const target = storedSections(turnPrompt, masked);
+	// The sections the target takes from the live base: those it changes from the head's, where the turn's prompt
+	// holds the head's text.
+	const fromLive = new Set<string>();
+	if (liveBase) {
+		for (const change of diffPromptSections(headSections.values(), [...liveBase.values()])) {
+			const key = promptSectionKey(change);
+			if (target.get(key)?.text !== headSections.get(key)?.text) continue;
+			const section = liveBase.get(key);
+			if (section) target.set(key, section);
+			else target.delete(key);
+			fromLive.add(key);
+		}
+	}
+	const changes = diffPromptSections(told.values(), [...target.values()]);
 	if (changes.length === 0) return undefined;
 	// Compare in store form, but send the live text of a genuinely changed section.
 	if (mask) {
-		const liveByKey = new Map(
-			promptSections(turnPrompt, { includeFrame: true }).map(section => [
-				promptSectionKey({ ...section, name: masked(section.name) }),
-				section,
-			]),
-		);
+		const turnByKey = liveSections(turnPrompt, masked);
+		const liveByKey = live && liveSections(live, masked);
 		for (const change of changes) {
-			const section = liveByKey.get(promptSectionKey(change));
+			const key = promptSectionKey(change);
+			const section = (fromLive.has(key) ? liveByKey : turnByKey)?.get(key);
 			if (section && change.text === masked(section.text)) Object.assign(change, section);
 		}
 	}
@@ -191,7 +249,12 @@ export function systemPromptSectionNotice(
 				text: change.text,
 			})),
 		}),
-		details: { headHash: head.promptHash, promptHash: systemPromptHash(maskedTurnPrompt), changes },
+		details: {
+			headHash: head.promptHash,
+			promptHash: systemPromptHash(turnPrompt.map(masked)),
+			changes,
+			...(basePromptHash ? { basePromptHash } : {}),
+		},
 		attribution: "agent",
 		display: false,
 		timestamp: Date.now(),

@@ -650,6 +650,12 @@ export interface PersistedHeadData {
 	 * request sent on a model that reads its input append-only. Absent elsewhere and in older entries.
 	 */
 	readonly built?: string[];
+	/**
+	 * With {@link built}: the per-turn override (a `before_agent_start` hook's prompt) the head's requests sent in place
+	 * of {@link built}, so a resumed session tells a later turn's change of it ({@link SentPrompt}). Absent where they
+	 * sent {@link built}, and in older entries.
+	 */
+	readonly override?: string[];
 	readonly wire: WireTools | undefined;
 	/**
 	 * {@link parameterHash} of each declared tool's schema when it was declared, so a restored head
@@ -676,6 +682,12 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 		if (!Array.isArray(data.built) || !data.built.every(block => typeof block === "string")) return undefined;
 		built = data.built as string[];
 	}
+	// Only beside `built`; a malformed override is dropped, as the head stands without it.
+	const override =
+		built && Array.isArray(data.override) && data.override.every(block => typeof block === "string")
+			? (data.override as string[])
+			: undefined;
+	const sent = built ? { built, ...(override ? { override } : {}) } : {};
 	let parameterHashes: Record<string, string> | undefined;
 	if (isRecord(data.parameterHashes)) {
 		parameterHashes = {};
@@ -695,7 +707,7 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 			version,
 			modelKey: data.modelKey,
 			systemPrompt,
-			...(built ? { built } : {}),
+			...sent,
 			wire: undefined,
 			parameterHashes,
 			promptToolNames,
@@ -718,7 +730,7 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 		version,
 		modelKey: data.modelKey,
 		systemPrompt,
-		...(built ? { built } : {}),
+		...sent,
 		wire: restored,
 		parameterHashes,
 		promptToolNames,
@@ -885,6 +897,12 @@ export class SessionTools {
 	#promptChangeNotice:
 		| { modelKey: string; headHash: string; notice: CustomMessage<SystemPromptChangeDetails> | undefined }
 		| undefined;
+	/**
+	 * The base prompt the live instructions rendered over the current head, named by the head's model, prompt hash and
+	 * fold sequence, where the head may hold a change of it ({@link #renderPromptChangeNotice}). A turn whose prompt a
+	 * model that reads its input append-only keeps tells its changes with the turn's sections ({@link #keepSentPrompt}).
+	 */
+	#liveBasePrompt: (Omit<SentPrompt, "override"> & { modelKey: string }) | undefined;
 	/**
 	 * The newest notice a turn start or step took ({@link takePromptChangeNotice}), and what says whether the input
 	 * that holds it can still reach the context. Until its message is in the context, a preparation counts it as told
@@ -1248,9 +1266,10 @@ export class SessionTools {
 	 * For a model that reads its input append-only, the system prompt the latest request over its current head sent,
 	 * which the turn keeps in place of `turnPrompt`, the prompt the turn would send: changing it would change the
 	 * leading items of every later request. The notice of the sections `turnPrompt` changes is prepared for the turn to
-	 * take. Undefined where the head has sent nothing, and where neither `turnPrompt` (an `override`), nor the kept
-	 * prompt, nor a notice told over the head comes from an override: the head's own notices tell a change of its base
-	 * ({@link #renderPromptChangeNotice}).
+	 * take; where the head holds a change of its base, the notice tells the base's changed sections too, in place of the
+	 * whole-prompt notice. Undefined where the head has sent nothing, and where neither `turnPrompt` (an `override`),
+	 * nor the kept prompt, nor a notice told over the head comes from an override: the head's own notices tell a change
+	 * of its base ({@link #renderPromptChangeNotice}).
 	 */
 	#keepSentPrompt(turnPrompt: string[], override: boolean): string[] | undefined {
 		if (!isAppendOnlyModel(this.#host.model())) return undefined;
@@ -1261,7 +1280,16 @@ export class SessionTools {
 		}
 		const context = this.#promptChangeContext();
 		if (!override && !sent.override && !hasSystemPromptSectionNotice(head.promptHash, context)) return undefined;
-		let notice: CustomMessage<SystemPromptChangeDetails> | undefined;
+		const live = this.#liveBasePrompt;
+		// A held change of the base goes in the same notice as the turn's sections, in place of the whole-prompt one.
+		const base =
+			this.#headDrift &&
+			live?.modelKey === head.modelKey &&
+			live.promptHash === head.promptHash &&
+			live.foldedAtSeq === head.foldedAtSeq
+				? live.prompt
+				: undefined;
+		let notice: CustomMessage<SystemPromptChangeDetails> | null | undefined;
 		try {
 			notice = systemPromptSectionNotice(
 				head,
@@ -1269,12 +1297,16 @@ export class SessionTools {
 				turnPrompt,
 				context,
 				this.#host.sessionManager.storeMask(),
+				base,
 			);
 		} catch (error) {
 			logger.debug("Prompt sections for the change notice failed", { error: String(error) });
 			return undefined;
 		}
-		if (notice) this.#promptChangeNotice = { modelKey: head.modelKey, headHash: head.promptHash, notice };
+		// A whole-prompt notice told a prompt whose sections are unknown: the prepared one, which holds the whole live
+		// prompt, goes first, and a later turn tells the sections over it.
+		if (notice === null) return sent.prompt;
+		if (notice || base) this.#promptChangeNotice = { modelKey: head.modelKey, headHash: head.promptHash, notice };
 		return sent.prompt;
 	}
 
@@ -2506,10 +2538,8 @@ export class SessionTools {
 		invalidateToolSchemaMetadata(this.#host.agent.state.tools);
 		const head = this.#recordCommittedHead(wire, rendered?.activeToolNames ?? this.getActiveToolNames(), false);
 		if (!head) return;
-		// A render of the same prompt keeps the leading run its requests sent.
-		if (previous?.sentSystemPrompt && previous.promptHash === head.promptHash) {
-			this.#heads.set(head.modelKey, { ...head, sentSystemPrompt: previous.sentSystemPrompt });
-		}
+		// The new head keeps no leading run: a sent append-only head folds only after a compaction, and the fold's
+		// first full request records the run of the new epoch ({@link keepSentSystemPrompt}).
 		// Only a replaced head some request sent can have moved sent bytes; a model's first head has
 		// nothing to differ from (a model switch retires the inherited key on its own).
 		const changed =
@@ -2600,7 +2630,16 @@ export class SessionTools {
 				promptToolNames: restored.promptToolNames,
 			},
 		);
-		if (head && restored.built) this.#heads.set(head.modelKey, { ...head, sentSystemPrompt: restored.systemPrompt });
+		if (head && restored.built) {
+			this.#heads.set(head.modelKey, { ...head, sentSystemPrompt: restored.systemPrompt });
+			// What the head's requests sent, so the first turn that changes it keeps it and is told the change.
+			this.#sentPrompts.set(head.modelKey, {
+				promptHash: head.promptHash,
+				foldedAtSeq: head.foldedAtSeq,
+				prompt: restored.override ?? built,
+				override: restored.override !== undefined,
+			});
+		}
 		this.#headDrift = true;
 	}
 
@@ -2713,28 +2752,37 @@ export class SessionTools {
 	 * first full request sent it. `built` is the request as built and `sent` the request after the payload hook;
 	 * the result's `payload` puts the kept run back in place of the run the hook left (undefined when nothing
 	 * changes). `fold` is the fold this request writes: with no run kept yet, the run `sent` sends becomes the
-	 * kept one. The result's `sent` is the run that fold records; undefined when the request keeps none.
+	 * kept one. The result's `sent` is the run that fold records; undefined when the request keeps none. With it,
+	 * `override` is the per-turn override the request sent in place of the fold's prompt, which the fold records too.
 	 */
 	keepSentSystemPrompt(
 		model: Model,
 		built: unknown,
 		sent: unknown,
 		fold?: Pick<HeadFold, "systemPrompt" | "promptHash">,
-	): { payload?: Record<string, unknown>; sent?: readonly string[] } {
+	): { payload?: Record<string, unknown>; sent?: readonly string[]; override?: readonly string[] } {
 		if (!isAppendOnlyModel(model) || !isRecord(sent) || sent.previous_response_id != null) return {};
 		if (!Array.isArray(sent.input)) return {};
 		const head = this.#heads.get(wireModelKey(model));
 		// A fold made while the request was in flight replaced the head it sends.
 		if (!head || (fold && fold.promptHash !== head.promptHash)) return {};
 		const kept = head.sentSystemPrompt;
+		// Recorded when the request went out (`markHeadSent`), before its payload hook ran.
+		const sentPrompt = fold && this.#sentPrompts.get(head.modelKey);
+		const override =
+			sentPrompt?.override &&
+			sentPrompt.promptHash === head.promptHash &&
+			sentPrompt.foldedAtSeq === head.foldedAtSeq
+				? sentPrompt.prompt
+				: undefined;
 		if (!kept) {
 			const run = fold && sentSystemPromptRun(sent.input, fold.systemPrompt);
 			if (run) this.#heads.set(head.modelKey, { ...head, sentSystemPrompt: run });
-			return { sent: run };
+			return { sent: run, override: run ? override : undefined };
 		}
 		const builtInput = isRecord(built) && Array.isArray(built.input) ? built.input : [];
 		const input = withSentSystemPrompt(sent.input, kept, builtInput);
-		return { payload: input && { ...sent, input }, sent: kept };
+		return { payload: input && { ...sent, input }, sent: kept, override };
 	}
 
 	/**
@@ -2749,14 +2797,16 @@ export class SessionTools {
 			head && !head.sent
 				? { modelKey: head.modelKey, promptHash: head.promptHash, foldedAtSeq: head.foldedAtSeq }
 				: undefined;
-		// The agent sends the prompt it holds now.
+		// The agent sends the prompt it holds now. A prompt a turn kept is the one sent before: an override where that
+		// one was, after a resume too, where no hook of this process built it.
 		const prompt = this.#host.agent.state.systemPrompt;
+		const previous = head && this.#sentPrompts.get(head.modelKey);
 		this.#inFlightPrompt = head && {
 			modelKey: head.modelKey,
 			promptHash: head.promptHash,
 			foldedAtSeq: head.foldedAtSeq,
 			prompt,
-			override: this.baseOfSystemPrompt(prompt) !== prompt,
+			override: (previous?.prompt === prompt && previous.override) || this.baseOfSystemPrompt(prompt) !== prompt,
 		};
 	}
 
@@ -2796,6 +2846,7 @@ export class SessionTools {
 		// does not count it as told.
 		this.#promptChangeNotice = undefined;
 		this.#takenPromptChangeNotice = undefined;
+		this.#liveBasePrompt = undefined;
 		this.#restartSeq = this.#host.forcedSeq();
 		const model = this.#host.model();
 		if (!restored || !model || restored.modelKey !== wireModelKey(model)) {
@@ -3343,6 +3394,7 @@ export class SessionTools {
 	async #preparePromptChangeNotice(): Promise<void> {
 		if (!this.#untoldPromptChangeHead()) {
 			this.#promptChangeNotice = undefined;
+			this.#liveBasePrompt = undefined;
 			return;
 		}
 		try {
@@ -3369,9 +3421,11 @@ export class SessionTools {
 	 * Renders the live instructions with the tools and surface the current head's prompt was rendered with, where
 	 * the head may hold a prompt change its model was not told, and prepares the notice of it. The caller holds the
 	 * tool registry's mutation lock. An earlier preparation's notice stays takeable until this one has its own: a
-	 * turn start or a step that comes while this renders takes that one.
+	 * turn start or a step that comes while this renders takes that one. The rendered prompt is kept for a turn's
+	 * section notice ({@link #liveBasePrompt}).
 	 */
 	async #renderPromptChangeNotice(): Promise<void> {
+		this.#liveBasePrompt = undefined;
 		const head = this.#untoldPromptChangeHead();
 		if (!head) {
 			this.#promptChangeNotice = undefined;
@@ -3396,6 +3450,12 @@ export class SessionTools {
 				skills,
 			);
 			this.#promptChangeNotice = { modelKey: head.modelKey, headHash: head.promptHash, notice };
+			this.#liveBasePrompt = {
+				modelKey: head.modelKey,
+				promptHash: head.promptHash,
+				foldedAtSeq: head.foldedAtSeq,
+				prompt: rendered.built.systemPrompt,
+			};
 		} catch (error) {
 			logger.debug("Prompt render for the change notice failed", { error: String(error) });
 		}
@@ -3438,7 +3498,7 @@ export class SessionTools {
 	 * Gives back the notice {@link takePromptChangeNotice} returned, where it is one of `unsent`, the input of a turn
 	 * that did not start: the next turn start or step takes it. Nothing changes where its message reached the context,
 	 * where a later preparation holds a notice of its own, which holds the whole newer prompt, or where the transcript
-	 * changed since the take ({@link restartHeads} forgets the taken notice).
+	 * changed since the take ({@link restartHeads} and {@link forgetTakenPromptChangeNotice} forget the taken notice).
 	 */
 	returnPromptChangeNotice(unsent: readonly AgentMessage[]): void {
 		const notice = this.#takenPromptChangeNotice?.notice;
@@ -3451,6 +3511,15 @@ export class SessionTools {
 		if (prepared?.notice && prepared.modelKey === head.modelKey && prepared.headHash === head.promptHash) return;
 		this.#promptChangeNotice = { modelKey: head.modelKey, headHash: head.promptHash, notice };
 		this.#stepNoticesDue = true;
+	}
+
+	/**
+	 * The transcript was compacted: forgets the taken notice, so a preparation from now on counts as told only the
+	 * notices the new context holds. A compaction drops a notice that reached the old context; one whose input still
+	 * comes is in the new context when it lands, and at worst is told once more.
+	 */
+	forgetTakenPromptChangeNotice(): void {
+		this.#takenPromptChangeNotice = undefined;
 	}
 
 	/**
