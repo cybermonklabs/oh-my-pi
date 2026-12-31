@@ -563,7 +563,7 @@ fn iscom(ctx: &mut Ctx<'_, '_>, path: &[u8]) -> Result<bool, Need> {
 	}
 	Ok(matches!(
 		ctx.probe(Probe::Stat { path: abs, follow: true })?,
-		ProbeResult::Stat(Some(s)) if s.kind == crate::bash::fs::StatKind::File
+		ProbeResult::Stat(Some(_))
 	))
 }
 
