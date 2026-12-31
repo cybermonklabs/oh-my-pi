@@ -70,10 +70,8 @@
 - Added `listProcessesWithEnvPrefixAsync()`, `processInfoAsync()`, and `killProcessFamilyAsync()`. They read the process table on a worker thread and return a promise, so a slow `/proc` read does not block the JavaScript thread.
 ### Fixed
 
-- X11 input-device ownership now keeps treating a process as live when its leader thread exited but other threads remain, so another session no longer takes or releases that process's input pair
 ### Fixed
 
-- Fixed a background command whose redirection open waits (`cmd < fifo &` in the bash shell) holding the shell's other pipes, and descriptors its own redirections close, until the open finished; a bad redirection after that open no longer leaves the FIFO's reader waiting forever.
 - The Linux GNU native addon no longer requires `libm.so.6` for the `exp2f` and `log2f` calls in its audio and image dependencies, so the release build no longer rejects it.
 - Fixed `spawnRaw()` and `spawnBreakaway()` children (the omp daemon, its supervised units and its workers) keeping open every descriptor their starter held without close-on-exec, such as the lock `flock(1)` hands its command, for as long as they ran.
 ### Added
