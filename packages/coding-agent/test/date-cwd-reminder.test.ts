@@ -24,6 +24,7 @@ import {
 	isDateCwdReminderControl,
 	renderDateCwdReminder,
 } from "@oh-my-pi/pi-coding-agent/session/date-cwd-reminder";
+import { INTERRUPTED_THINKING_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { formatLocalCalendarDate } from "@oh-my-pi/pi-coding-agent/utils/local-date";
 import { normalizePromptPath } from "@oh-my-pi/pi-coding-agent/utils/prompt-path";
@@ -53,6 +54,17 @@ const send = (injector: DateCwdReminderInjector, messages: Message[], date: stri
 	injector.transform({ systemPrompt, messages }, date, "/work");
 const datesIn = (messages: Message[]) =>
 	messages.flatMap(message => JSON.stringify(message.content).match(/2026-08-1\d/) ?? []);
+/**
+ * `send` for the main loop on a model that is not sent the turns `leftOut` of `held`, the history: the request leaves
+ * them out, and the injector is given the history's turns (`heldTurns`).
+ */
+const sendLeaving = (injector: DateCwdReminderInjector, held: Message[], leftOut: Message[], date: string) =>
+	injector.transform(
+		{ systemPrompt: ["system"], messages: held.filter(message => !leftOut.includes(message)) },
+		date,
+		"/work",
+		() => held.map(message => ({ message, sent: !leftOut.includes(message) })),
+	);
 
 /** Every request resends the bytes of the one before it as its prefix. */
 function expectAppendOnly(requests: string[][]): void {
@@ -225,6 +237,145 @@ describe("DateCwdReminderInjector", () => {
 		// The second result never had the reminder behind it; it must not inherit it from the dropped one.
 		const after = send(injector, [user("summary", 3), second, toolResult("two", 2)], D15);
 		expect(after.messages.map(message => message.role)).toEqual(["user", "assistant", "toolResult"]);
+	});
+
+	describe("on a turn that only some models are sent", () => {
+		// An interrupted-thinking note: a developer turn, left out for a model whose classifier refuses quoted reasoning.
+		const note: Message = { role: "developer", content: "THINKING-NOTE", timestamp: 4 };
+		const interrupted = { ...ai("interrupted"), timestamp: 3 };
+		// Developer turns of the note's millisecond and attribution: they share its key, told apart by ordinals.
+		const before: Message = { role: "developer", content: "BEFORE", timestamp: 4 };
+		const after: Message = { role: "developer", content: "AFTER", timestamp: 4 };
+		/** The wire form of the turn right after the note. */
+		const afterNote = (messages: Message[]) => wire(messages)[messages.indexOf(note) + 1];
+
+		it("sends the reminder placed on it again after a request that left it out", () => {
+			const injector = new DateCwdReminderInjector();
+			const reader = [user("first", 1), interrupted, note];
+			send(injector, reader, D14);
+			// The date rolls over with no new user turn: the reminder goes after the note, the last turn.
+			expect(afterNote(send(injector, reader, D15).messages)).toBe(control(D15));
+			// A model that is not sent the note is told the date after its own last turn.
+			const omitted = sendLeaving(injector, reader, [note], D15);
+			expect(wire(omitted.messages)).not.toContain(JSON.stringify(["developer", "THINKING-NOTE"]));
+			expect(wire(omitted.messages).at(-1)).toBe(control(D15));
+			expect(afterNote(send(injector, reader, D15).messages)).toBe(control(D15));
+		});
+
+		it("keeps that reminder when the first request after a compaction leaves the note out", () => {
+			const injector = new DateCwdReminderInjector();
+			const old = [user("old", 1), { ...ai("old answer"), timestamp: 1 }];
+			const kept = [user("kept", 2), interrupted, note];
+			send(injector, [...old, ...kept], D14);
+			expect(afterNote(send(injector, [...old, ...kept], D15).messages)).toBe(control(D15));
+			// The compaction keeps the turns from `kept` on, every turn some model is sent counted.
+			const held = [user("summary", 5), ...kept];
+			injector.retainTurns(held);
+			sendLeaving(injector, held, [note], D15);
+			expect(afterNote(send(injector, held, D15).messages)).toBe(control(D15));
+		});
+
+		it("keeps that reminder when, of the turns sent before, a compaction keeps the note alone", () => {
+			const injector = new DateCwdReminderInjector();
+			const history = [user("first", 1), interrupted, note];
+			send(injector, history, D14);
+			expect(afterNote(send(injector, history, D15).messages)).toBe(control(D15));
+			// Of the turns sent before, the compaction keeps the note alone, and the next request leaves it out.
+			const held = [user("summary", 5), note];
+			injector.retainTurns(held);
+			sendLeaving(injector, held, [note], D15);
+			expect(afterNote(send(injector, held, D15).messages)).toBe(control(D15));
+		});
+
+		it("keeps that reminder on the note, not on a turn that shares its key, after a request that left it out", () => {
+			const injector = new DateCwdReminderInjector();
+			const history = [user("first", 1), interrupted, before, note];
+			send(injector, history, D14);
+			expect(afterNote(send(injector, history, D15).messages)).toBe(control(D15));
+			const grown = [...history, after];
+			sendLeaving(injector, grown, [note], D15);
+			expect(afterNote(send(injector, grown, D15).messages)).toBe(control(D15));
+		});
+
+		it("keeps that reminder on the note, not on a turn that shares its key, after a compaction", () => {
+			const injector = new DateCwdReminderInjector();
+			const old = [user("old", 1), { ...ai("old answer"), timestamp: 1 }];
+			const kept = [user("kept", 2), interrupted, before, note];
+			send(injector, [...old, ...kept], D14);
+			expect(afterNote(send(injector, [...old, ...kept], D15).messages)).toBe(control(D15));
+			const held = [user("summary", 5), ...kept, after];
+			injector.retainTurns(held);
+			sendLeaving(injector, held, [note], D15);
+			expect(afterNote(send(injector, held, D15).messages)).toBe(control(D15));
+		});
+
+		it("restores that reminder from the journal when the resumed session's first request leaves the note out", () => {
+			const placements: DateCwdReminderPlacement[] = [];
+			const journal: DateCwdReminderJournal = {
+				load: () => placements,
+				record: placement => {
+					placements.push(placement);
+				},
+			};
+			const reader = [user("first", 1), interrupted, note];
+			const earlier = new DateCwdReminderInjector(journal);
+			send(earlier, reader, D14);
+			expect(afterNote(send(earlier, reader, D15).messages)).toBe(control(D15));
+			const resumed = new DateCwdReminderInjector(journal);
+			sendLeaving(resumed, reader, [note], D15);
+			expect(afterNote(send(resumed, reader, D15).messages)).toBe(control(D15));
+		});
+		it("keeps a restored reminder when a compaction then keeps the note alone", () => {
+			const placements: DateCwdReminderPlacement[] = [];
+			const journal: DateCwdReminderJournal = {
+				load: () => placements,
+				record: placement => {
+					placements.push(placement);
+				},
+			};
+			const reader = [user("first", 1), interrupted, note];
+			const earlier = new DateCwdReminderInjector(journal);
+			send(earlier, reader, D14);
+			expect(afterNote(send(earlier, reader, D15).messages)).toBe(control(D15));
+			const resumed = new DateCwdReminderInjector(journal);
+			sendLeaving(resumed, reader, [note], D15);
+			const held = [user("summary", 5), note];
+			resumed.retainTurns(held);
+			expect(afterNote(send(resumed, held, D15).messages)).toBe(control(D15));
+		});
+
+		it("keeps that reminder when a context hook also drops a turn that shares the note's key", () => {
+			const injector = new DateCwdReminderInjector();
+			const second: Message = { role: "developer", content: "SECOND", timestamp: 4 };
+			const history = [user("first", 1), interrupted, before, second, note];
+			send(injector, history, D14);
+			expect(afterNote(send(injector, history, D15).messages)).toBe(control(D15));
+			injector.transform(
+				{ systemPrompt: ["system"], messages: history.filter(message => message !== second && message !== note) },
+				D15,
+				"/work",
+				() => history.map(message => ({ message, sent: message !== note })),
+			);
+			expect(afterNote(send(injector, history, D15).messages)).toBe(control(D15));
+		});
+
+		it("keeps a per-call message that shares the note's key from taking a saved turn's reminder", () => {
+			const injector = new DateCwdReminderInjector();
+			const history = [user("first", 1), interrupted, note];
+			send(injector, history, D14);
+			send(injector, history, D15);
+			const grown = [...history, after];
+			// A model that is not sent the note is told the date after its own last turn, `after`.
+			const omitted = sendLeaving(injector, grown, [note], D15);
+			expect(wire(omitted.messages).at(-1)).toBe(control(D15));
+			const hook: Message = { role: "developer", content: "HOOK", timestamp: 4 };
+			markPerCallContextMessage(hook);
+			const messages = [user("first", 1), interrupted, hook, after];
+			const hooked = injector.transform({ systemPrompt: ["system"], messages }, D15, "/work", () =>
+				grown.map(message => ({ message, sent: message !== note })),
+			).messages;
+			expect(wire(hooked)[hooked.indexOf(after) + 1]).toBe(control(D15));
+		});
 	});
 
 	it("keeps a turn's reminder when a later same-millisecond turn is not resent", () => {
@@ -772,7 +923,7 @@ describe("date-cwd reminder on the provider wire", () => {
 			cleanups.push(() => opened.dispose());
 			return opened;
 		};
-		return { contexts, open, sent: () => contexts.map(context => wire(context.messages)) };
+		return { contexts, open, sent: () => contexts.map(context => wire(context.messages)), model, authStorage };
 	}
 
 	it("keeps the date/cwd out of the system prompt and pins the reminder to the first user turn across requests", async () => {
@@ -1018,5 +1169,74 @@ describe("date-cwd reminder on the provider wire", () => {
 			{ type: "text", text: renderDateCwdReminder(D16, normalizePromptPath(tempDir.path())) },
 			{ type: "text", text: "second" },
 		]);
+	});
+
+	it("sends an interrupted-thinking note with its reminder again after a request on a model that is not sent the note", async () => {
+		using tempDir = TempDir.createSync("pi-date-cwd-reminder-");
+		const { contexts, open, sent, model, authStorage } = await wireHarness(tempDir, (request, stream) => {
+			if (request > 1) return pushDone(stream);
+			// The first request fails on an overload and its retry crosses midnight: no new user turn follows the note.
+			setSystemTime(new Date(2026, 7, 15, 0, 1));
+			const error = { ...ai(""), content: [], stopReason: "error" as const, errorMessage: "overloaded_error: 503" };
+			stream.push({ type: "error", reason: "error", error });
+		});
+		// Its classifier refuses quoted reasoning, so it is not sent the note.
+		const sonnet = buildModel({
+			id: "claude-sonnet-4-5",
+			name: "Claude Sonnet 4.5",
+			api: model.api,
+			provider: "anthropic",
+			baseUrl: model.baseUrl,
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 4096,
+			maxTokens: 1024,
+		} as ModelSpec<Api>) as Model<Api>;
+		authStorage.keys.setRuntime(sonnet.provider, "test-key");
+		const sessionManager = SessionManager.inMemory(tempDir.path());
+		sessionManager.appendMessage({ role: "user", content: "LATEST prompt", timestamp: 2_000 });
+		sessionManager.appendMessage({ ...ai("LATEST answer"), timestamp: 2_001 });
+		sessionManager.appendCustomMessageEntry(
+			INTERRUPTED_THINKING_MESSAGE_TYPE,
+			"THINKING-NOTE",
+			false,
+			{ interruptedAt: 2_002, provider: model.provider, model: model.id, blockCount: 1 },
+			"agent",
+			2_002,
+		);
+		const session = await open({
+			sessionManager,
+			settings: Settings.isolated({
+				"compaction.enabled": false,
+				"retry.enabled": true,
+				"retry.baseDelayMs": 1,
+				"retry.maxRetries": 1,
+				"retry.modelFallback": false,
+			}),
+		});
+		const reminder = control(D15, normalizePromptPath(tempDir.path()));
+		const carriesNote = (request: string[]) => request.some(message => message.includes("THINKING-NOTE"));
+
+		setSystemTime(new Date(2026, 7, 14, 23, 59));
+		await session.agent.continue();
+		await session.waitForIdle();
+		// Control: the retry ends with the note and the reminder of the new day right after it.
+		expect(contexts).toHaveLength(2);
+		const retried = sent()[1]!;
+		expect(carriesNote(retried.slice(-2, -1))).toBe(true);
+		expect(retried.at(-1)).toBe(reminder);
+
+		await session.setModel(sonnet, "default", { persist: false });
+		await session.sendUserMessage("on another model");
+		// Control: that model's request leaves the note out.
+		expect(contexts).toHaveLength(3);
+		expect(carriesNote(sent()[2]!)).toBe(false);
+
+		await session.setModel(model, "default", { persist: false });
+		await session.sendUserMessage("back");
+		expect(contexts).toHaveLength(4);
+		// Back on the first model, the note goes out with its reminder: the request repeats what that model was sent.
+		expectAppendOnly([retried, sent()[3]!]);
 	});
 });
