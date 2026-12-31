@@ -398,27 +398,36 @@ const FIFO_RELEASE_ATTEMPTS: usize = 10;
 
 /// One end of a FIFO being opened on a helper thread, so that the wait for
 /// the other end observes a token and, for async callers, holds no runtime
-/// worker. The helper runs the ordinary blocking open, so the open returns
-/// exactly when it would without a token: once the other end connects.
+/// worker. The open returns exactly when it would without a token: once the
+/// other end connects.
 ///
-/// Once the token fires, when this process may open the other end, a
-/// non-blocking open of the other end connects to the waiting open and closes
-/// at once; it is tried again while the helper has not reached `open` yet
-/// (`ENXIO`). The helper's descriptor is closed, and the open fails with
-/// [`crate::cancelled`]. Other opens of the same end waiting at that moment
-/// are released too: a reader reads EOF, a writer's first write fails with
-/// `EPIPE`.
+/// A read-only open on Linux, off gVisor, is a quiet read ([`quiet`]): its
+/// helper opens the FIFO without waiting (`O_NONBLOCK`) and waits for a
+/// writer itself, in no `open(2)`. When the token fires, or the open is
+/// dropped before it finishes (the job that made it was aborted, its run
+/// task was dropped), the helper is woken, closes its end and answers, and
+/// the open fails with [`crate::cancelled`]. No other end is opened, so this
+/// holds whatever the FIFO's mode.
 ///
-/// An open that is dropped before it finishes (the job that made it was
-/// aborted, its run task was dropped) is released the same way, on a
-/// detached thread, so the helper does not take the next connection.
+/// Every other open's helper runs the ordinary blocking open. Once the token
+/// fires, when this process may open the other end, a non-blocking open of
+/// the other end connects to the waiting open and closes at once; it is tried
+/// again while the helper has not reached `open` yet (`ENXIO`). The helper's
+/// descriptor is closed, and the open fails with [`crate::cancelled`]. Other
+/// opens of the same end waiting at that moment are released too: a reader
+/// reads EOF, a writer's first write fails with `EPIPE`. A dropped open is
+/// released the same way, on a detached thread, so the helper does not take
+/// the next connection.
 ///
-/// When it may not (a FIFO this process can read but not write, or the
-/// reverse), or the release fails, the open still fails with
-/// [`crate::cancelled`], but the helper stays blocked in `open` until the
-/// other end arrives. It then takes that connection and closes it: the next
-/// writer's first write fails with `EPIPE`, the next reader reads EOF. Without
-/// a token the whole command would have stayed blocked there instead.
+/// When it may not (a FIFO this process can write but not read; under gVisor
+/// or off Linux also one it can read but not write), or the release fails,
+/// the open still fails with [`crate::cancelled`], but the helper stays
+/// blocked in `open` until the other end arrives. It then takes that
+/// connection and closes it: the next writer's bytes are lost, or the next
+/// reader reads EOF. Without a token the whole command would have stayed
+/// blocked there instead. A quiet read that finds bytes in the FIFO and
+/// cannot tell whether a writer is there waits through such a helper too
+/// ([`quiet::read`]).
 #[cfg(unix)]
 struct FifoOpening {
 	path:       PathBuf,
@@ -429,6 +438,9 @@ struct FifoOpening {
 	done:       Arc<tokio::sync::Notify>,
 	/// Whether the open has ended: its result was taken, or it was released.
 	settled:    bool,
+	/// A quiet read's wake-up, which ends its helper's wait ([`quiet`]).
+	#[cfg(target_os = "linux")]
+	quiet:      Option<Arc<quiet::Wake>>,
 }
 
 #[cfg(unix)]
@@ -443,6 +455,27 @@ impl FifoOpening {
 		if token.is_cancelled() {
 			return Err(crate::cancelled());
 		}
+		#[cfg(target_os = "linux")]
+		if matches!(end, FifoEnd::Read) && quiet::reads_quietly() {
+			let wake = Arc::new(quiet::Wake::new()?);
+			let helper = Arc::clone(&wake);
+			let mut opening = Self::spawn(scope, path, options, end, move |scope, path, options| {
+				quiet::read(scope, path, options, &helper)
+			})?;
+			opening.quiet = Some(wake);
+			return Ok(opening);
+		}
+		Self::spawn(scope, path, options, end, native_open)
+	}
+
+	/// Runs `open` on a helper thread.
+	fn spawn(
+		scope: &Scope,
+		path: &Path,
+		options: &OpenOptions,
+		end: FifoEnd,
+		open: impl FnOnce(&Scope, &Path, &OpenOptions) -> io::Result<File> + Send + 'static,
+	) -> io::Result<Self> {
 		let (sender, opened) = std::sync::mpsc::sync_channel(1);
 		let done = Arc::new(tokio::sync::Notify::new());
 		let (scope, owned_path, options, notify) =
@@ -451,7 +484,7 @@ impl FifoOpening {
 			.name("pi-vfs-fifo-open".to_owned())
 			.spawn(move || {
 				// After a cancellation nobody receives; the file then closes here.
-				let _ = sender.send(native_open(&scope, &owned_path, &options));
+				let _ = sender.send(open(&scope, &owned_path, &options));
 				notify.notify_one();
 			})?;
 		Ok(Self {
@@ -461,6 +494,8 @@ impl FifoOpening {
 			opened,
 			done,
 			settled: false,
+			#[cfg(target_os = "linux")]
+			quiet: None,
 		})
 	}
 
@@ -503,28 +538,50 @@ impl FifoOpening {
 		}
 	}
 
-	/// Ends a cancelled open: releases the helper's open when this process may
-	/// open the other end. The release takes microseconds unless the helper
-	/// has not reached `open` yet, and is bounded by [`FIFO_RELEASE_ATTEMPTS`]
-	/// slices.
+	/// Ends a cancelled open: ends a quiet read's wait, else releases the
+	/// helper's open when this process may open the other end. Either takes
+	/// microseconds unless the helper has not got there yet, and is bounded
+	/// by [`FIFO_RELEASE_ATTEMPTS`] slices.
 	fn cancel(mut self) -> io::Result<File> {
-		if self.releasable {
+		if !self.end_quiet(FIFO_RELEASE_ATTEMPTS) && self.releasable {
 			release_fifo_open(&self.path, self.end, &self.opened);
 		}
 		self.settled = true;
 		Err(crate::cancelled())
 	}
+
+	/// Ends a quiet read ([`quiet`]): wakes its helper, which closes its end
+	/// of the FIFO and answers, and waits for that answer at most `slices`
+	/// poll slices. False for any other open.
+	fn end_quiet(&self, slices: usize) -> bool {
+		#[cfg(target_os = "linux")]
+		if let Some(wake) = &self.quiet {
+			use std::sync::mpsc::RecvTimeoutError;
+			wake.stop();
+			for _ in 0..slices {
+				if !matches!(self.opened.recv_timeout(POLL_SLICE), Err(RecvTimeoutError::Timeout)) {
+					break;
+				}
+			}
+			return true;
+		}
+		let _ = slices;
+		false
+	}
 }
 
 #[cfg(unix)]
 impl Drop for FifoOpening {
-	/// Releases an open dropped before it ended. The first attempt runs here,
-	/// so the release is done, and the helper's descriptor closed, before what
-	/// follows the drop (the next command) opens this FIFO; it takes
-	/// microseconds. A helper that has not reached `open` yet is left to a
-	/// detached thread, so that no runtime worker waits for it.
+	/// Releases an open dropped before it ended. A quiet read's helper is
+	/// woken, and closes its end as soon as it runs; the first slice of the
+	/// wait for that runs here. Any other helper's open is released: the
+	/// first attempt runs here, so the release is done, and the helper's
+	/// descriptor closed, before what follows the drop (the next command)
+	/// opens this FIFO; it takes microseconds. A helper that has not reached
+	/// `open` yet is left to a detached thread, so that no runtime worker
+	/// waits for it.
 	fn drop(&mut self) {
-		if self.settled || !self.releasable {
+		if self.settled || self.end_quiet(1) || !self.releasable {
 			return;
 		}
 		match native::open(&self.path, &self.end.release_options()) {
@@ -583,6 +640,307 @@ fn release_attempt(
 #[cfg(unix)]
 fn helper_exited() -> io::Error {
 	io::Error::other("FIFO open thread exited")
+}
+
+/// Quiet reads ([`FifoOpening`]): on Linux, off gVisor, a read-only open of
+/// a FIFO whose helper waits for a writer in no `open(2)`, so an open that
+/// ends unopened leaves no reader behind, whatever the FIFO's mode.
+#[cfg(target_os = "linux")]
+mod quiet {
+	use std::{
+		os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd},
+		sync::{
+			LazyLock,
+			atomic::{AtomicBool, Ordering},
+		},
+		time::Duration,
+	};
+
+	use super::{
+		FifoEnd, FifoOpening, File, OpenOptions, Path, Scope, helper_exited, io, native_open,
+	};
+
+	/// The first wait of a quiet read's poll for a writer that opened and
+	/// wrote nothing ([`read`]); each next wait is twice as long, up to
+	/// [`QUIET_LAST`].
+	const QUIET_FIRST: Duration = Duration::from_millis(1);
+
+	/// The longest wait of that poll: a quiet read ends at most this long
+	/// after a writer that opened and wrote nothing (and for as long as a
+	/// loaded machine keeps the helper from running). A writer that writes,
+	/// or that closes, ends it at once.
+	const QUIET_LAST: Duration = Duration::from_millis(10);
+
+	/// Whether read-only opens of a FIFO are quiet reads here: off gVisor,
+	/// where `tee(2)` tells a FIFO's writers ([`tee_tells_writers`]).
+	pub(super) fn reads_quietly() -> bool {
+		!on_gvisor() && tee_tells_writers()
+	}
+
+	/// Whether this process runs under gVisor, read once: the release
+	/// uname(2) gives ends in `-gvisor` (`4.19.0-gvisor`). gVisor's FIFOs keep
+	/// the helper in `open(2)`, as before quiet reads.
+	fn on_gvisor() -> bool {
+		static ON_GVISOR: LazyLock<bool> = LazyLock::new(|| {
+			let mut name = std::mem::MaybeUninit::<libc::utsname>::uninit();
+			// SAFETY: uname fills the struct it is handed, which outlives the
+			// call.
+			if unsafe { libc::uname(name.as_mut_ptr()) } != 0 {
+				return false;
+			}
+			// SAFETY: uname succeeded, so it filled the struct.
+			let name = unsafe { name.assume_init() };
+			// SAFETY: uname's `release` is a NUL-terminated string in the struct.
+			let release = unsafe { std::ffi::CStr::from_ptr(name.release.as_ptr()) };
+			release.to_bytes().ends_with(b"-gvisor")
+		});
+		*ON_GVISOR
+	}
+
+	/// A pipe whose two ends do not block and close on `exec`: (read, write).
+	fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+		let mut fds = [0; 2];
+		// SAFETY: pipe2 writes two descriptors into the array, which outlives
+		// the call.
+		if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+			return Err(io::Error::last_os_error());
+		}
+		// SAFETY: both were just opened, and nothing else owns them.
+		Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+	}
+
+	/// What `tee(2)` of at most one byte from a FIFO's read end says of the
+	/// FIFO ([`seen`]).
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	enum Seen {
+		/// No bytes, and a writer is there (`EAGAIN`).
+		Writer,
+		/// No bytes and no writer (0).
+		NoWriter,
+		/// Bytes, with a writer or none.
+		Bytes,
+		/// Another error.
+		Unknown,
+	}
+
+	/// Asks `tee(2)` what `end`, a FIFO's read end, holds, copying at most
+	/// one byte into `scratch`, the write end of a pipe that has room; `end`
+	/// keeps its bytes.
+	fn seen(end: RawFd, scratch: RawFd) -> Seen {
+		// SAFETY: both descriptors are open for the call; tee only links what
+		// `end`'s pipe holds into `scratch`'s.
+		let copied = unsafe { libc::tee(end, scratch, 1, libc::SPLICE_F_NONBLOCK) };
+		match copied {
+			0 => Seen::NoWriter,
+			n if n > 0 => Seen::Bytes,
+			_ if io::Error::last_os_error().raw_os_error() == Some(libc::EAGAIN) => Seen::Writer,
+			_ => Seen::Unknown,
+		}
+	}
+
+	/// Whether `tee(2)` tells a FIFO's writers as [`read`] needs, read once
+	/// on a pipe: with no bytes, `EAGAIN` while it has a writer, and 0 once
+	/// it has none. A seccomp filter that refuses `tee` answers otherwise.
+	fn tee_tells_writers() -> bool {
+		static TELLS: LazyLock<bool> = LazyLock::new(|| {
+			let (Ok((end, writer)), Ok((_reader, scratch))) = (pipe(), pipe()) else {
+				return false;
+			};
+			let with_writer = seen(end.as_raw_fd(), scratch.as_raw_fd());
+			drop(writer);
+			let without = seen(end.as_raw_fd(), scratch.as_raw_fd());
+			(with_writer, without) == (Seen::Writer, Seen::NoWriter)
+		});
+		*TELLS
+	}
+
+	/// A quiet read's wake-up: a pipe whose read end the helper polls with
+	/// its end of the FIFO, and to whose write end [`Self::stop`] writes. The
+	/// helper's `tee(2)` copies there too.
+	pub(super) struct Wake {
+		read:    OwnedFd,
+		write:   OwnedFd,
+		stopped: AtomicBool,
+	}
+
+	impl Wake {
+		pub(super) fn new() -> io::Result<Self> {
+			let (read, write) = pipe()?;
+			Ok(Self { read, write, stopped: AtomicBool::new(false) })
+		}
+
+		/// Ends the helper's wait: it closes its end of the FIFO and answers.
+		pub(super) fn stop(&self) {
+			self.stopped.store(true, Ordering::Release);
+			// SAFETY: writes one byte of a live buffer to our own descriptor,
+			// which does not block; a full pipe wakes the poll already.
+			unsafe { libc::write(self.write.as_raw_fd(), [1u8].as_ptr().cast(), 1) };
+		}
+
+		fn stopped(&self) -> bool {
+			self.stopped.load(Ordering::Acquire)
+		}
+
+		/// Empties the pipe, so that the poll waits again.
+		fn drain(&self) {
+			let mut buf = [0u8; 64];
+			// SAFETY: reads into a live buffer, at most its length, from our
+			// own descriptor, which does not block.
+			while unsafe { libc::read(self.read.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) } > 0
+			{
+			}
+		}
+	}
+
+	/// Whether `end`, a FIFO's read end opened without waiting, hangs up
+	/// (`POLLHUP`): no writer is there, and one was since `end` opened. Linux
+	/// gives no `POLLHUP` to a read end opened with no writer until a writer
+	/// opened after it (`fifo_open` sets the end's count of writers seen); to
+	/// one opened while a writer was there, once no writer is.
+	fn hung_up(end: RawFd) -> bool {
+		let mut fd = libc::pollfd { fd: end, events: 0, revents: 0 };
+		// SAFETY: polls our own descriptor, without waiting, from a live
+		// `pollfd`.
+		let ready = unsafe { libc::poll(&raw mut fd, 1, 0) };
+		ready == 1 && fd.revents & libc::POLLHUP != 0
+	}
+
+	/// Makes `end` blocking, as a blocking open leaves it; false when it
+	/// cannot.
+	fn made_blocking(end: RawFd) -> bool {
+		// SAFETY: F_GETFL reads the status flags of our own open descriptor.
+		let flags = unsafe { libc::fcntl(end, libc::F_GETFL) };
+		// SAFETY: F_SETFL sets the status flags of our own open descriptor.
+		flags >= 0 && unsafe { libc::fcntl(end, libc::F_SETFL, flags & !libc::O_NONBLOCK) } >= 0
+	}
+
+	/// What a quiet read's helper gives once its open was stopped; never
+	/// seen, as nobody takes the result of a stopped open.
+	fn dropped() -> io::Error {
+		io::Error::other("the FIFO open was dropped")
+	}
+
+	/// The helper of a quiet read of `path`: the caller's open with
+	/// `O_NONBLOCK` added, which returns at once, then the wait for a writer
+	/// on the end it returned. That wait is in no `open(2)`: [`Wake::stop`]
+	/// ends it, and the end closes as this returns. It is over once a writer
+	/// is there (`tee(2)` fails with `EAGAIN`), bytes came, or a writer came
+	/// and went (`POLLHUP`): when a blocking open would have returned, with
+	/// the end it would have returned, made blocking as that open leaves it.
+	/// A writer that opens and writes nothing is seen by `tee(2)` only,
+	/// between two polls, so at most [`QUIET_LAST`] after it opened. Where
+	/// the first `tee(2)` finds bytes, a reader that left may have left them,
+	/// with no writer, or a writer that is still there wrote them: a writer
+	/// that came and went ends the open ([`hung_up`]); else nothing tells
+	/// whether a writer is there, and a plain open waits in `open(2)` for it
+	/// ([`wait_as_plain_open`]).
+	pub(super) fn read(
+		scope: &Scope,
+		path: &Path,
+		options: &OpenOptions,
+		wake: &Wake,
+	) -> io::Result<File> {
+		let mut quiet = options.clone();
+		quiet.custom_flags(options.get_custom_flags() | libc::O_NONBLOCK);
+		let end = native_open(scope, path, &quiet)?;
+		let Some(fd) = end.native().map(|file| file.as_raw_fd()) else {
+			// Not a host file: wait as a blocking open does.
+			drop(end);
+			return native_open(scope, path, options);
+		};
+		let scratch = wake.write.as_raw_fd();
+		let mut gap = QUIET_FIRST;
+		match seen(fd, scratch) {
+			Seen::Writer => {},
+			Seen::Bytes if hung_up(fd) => {},
+			Seen::Bytes | Seen::Unknown => wait_as_plain_open(scope, path, options, fd, wake)?,
+			Seen::NoWriter => loop {
+				let mut fds = [libc::pollfd { fd, events: libc::POLLIN, revents: 0 }, libc::pollfd {
+					fd:      wake.read.as_raw_fd(),
+					events:  libc::POLLIN,
+					revents: 0,
+				}];
+				let ms = libc::c_int::try_from(gap.as_millis()).unwrap_or(libc::c_int::MAX);
+				// SAFETY: polls our own descriptors from a live array of two.
+				let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, ms) };
+				let failed = (ready < 0).then(io::Error::last_os_error);
+				if wake.stopped() {
+					return Err(dropped());
+				}
+				if failed.is_some_and(|e| e.kind() != io::ErrorKind::Interrupted) {
+					wait_as_plain_open(scope, path, options, fd, wake)?;
+					break;
+				}
+				// Bytes, a writer that came and went, or an error a read reports.
+				if ready > 0 && fds[0].revents != 0 {
+					break;
+				}
+				if fds[1].revents != 0 {
+					wake.drain();
+				}
+				match seen(fd, scratch) {
+					Seen::NoWriter => {},
+					Seen::Writer | Seen::Bytes => break,
+					Seen::Unknown => {
+						wait_as_plain_open(scope, path, options, fd, wake)?;
+						break;
+					},
+				}
+				gap = (gap * 2).min(QUIET_LAST);
+			},
+		}
+		if made_blocking(fd) {
+			Ok(end)
+		} else {
+			Err(io::Error::last_os_error())
+		}
+	}
+
+	/// A quiet read's wait for a writer where `tee(2)` cannot tell whether
+	/// one is there: a plain open of `path` (a [`FifoOpening`] whose helper
+	/// waits in `open(2)`), while this helper looks at `end`, the quiet
+	/// read's end, for `POLLHUP`, and at `wake` for the stop. Over once the
+	/// plain open returns (a writer is there, or came), or once `end` hangs
+	/// up: a writer that came since `end` opened and went before the plain
+	/// open entered `open(2)` no longer wakes that open, but a blocking open
+	/// made when `end` was would have returned for it. A plain open woken
+	/// meanwhile is given [`QUIET_LAST`] to return, so that its drop needs
+	/// no peer. The plain open's end is closed: `end`, opened before it,
+	/// holds the FIFO's bytes. A stopped wait drops the plain open, which
+	/// releases its helper as any drop does ([`FifoOpening`]).
+	fn wait_as_plain_open(
+		scope: &Scope,
+		path: &Path,
+		options: &OpenOptions,
+		end: RawFd,
+		wake: &Wake,
+	) -> io::Result<()> {
+		use std::sync::mpsc::RecvTimeoutError;
+		let mut plain = FifoOpening::spawn(scope, path, options, FifoEnd::Read, native_open)?;
+		loop {
+			if wake.stopped() {
+				return Err(dropped());
+			}
+			match plain.opened.recv_timeout(QUIET_LAST) {
+				Ok(opened) => {
+					plain.settled = true;
+					return opened.map(drop);
+				},
+				Err(RecvTimeoutError::Disconnected) => {
+					plain.settled = true;
+					return Err(helper_exited());
+				},
+				Err(RecvTimeoutError::Timeout) => {},
+			}
+			if hung_up(end) {
+				if let Ok(opened) = plain.opened.recv_timeout(QUIET_LAST) {
+					plain.settled = true;
+					drop(opened);
+				}
+				return Ok(());
+			}
+		}
+	}
 }
 
 /// Whether this process may open `path` with `mode` (`R_OK`, `W_OK`), by its

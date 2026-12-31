@@ -698,6 +698,124 @@ fn fifo_this_process_cannot_write_still_opens_on_connect_and_observes_the_token(
 	assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
 }
 
+/// Whether this process runs under gVisor: the release uname(2) gives ends
+/// in `-gvisor` (`4.19.0-gvisor`).
+#[cfg(target_os = "linux")]
+fn on_gvisor() -> bool {
+	let mut name = std::mem::MaybeUninit::<libc::utsname>::uninit();
+	// SAFETY: uname fills the struct it is handed, which outlives the call.
+	if unsafe { libc::uname(name.as_mut_ptr()) } != 0 {
+		return false;
+	}
+	// SAFETY: uname succeeded, so it filled the struct.
+	let name = unsafe { name.assume_init() };
+	// SAFETY: uname's `release` is a NUL-terminated string in the struct.
+	let release = unsafe { std::ffi::CStr::from_ptr(name.release.as_ptr()) };
+	release.to_bytes().ends_with(b"-gvisor")
+}
+
+/// Ends a read-only open of a FIFO of mode `mode` with no writer, in each way
+/// an open can end unopened: its token fires (a blocking caller), or its
+/// future is dropped (an aborted job). After each, a non-blocking write-only
+/// open, the next writer, must find no reader (`ENXIO`): a reader the open
+/// left would take that writer's connection and close it unread, and the
+/// bytes the writer wrote would be lost. The ways whose next writer found a
+/// reader; `None`, after it says why, where the case cannot be checked.
+#[cfg(target_os = "linux")]
+fn writers_after_unopened_reads(mode: u32) -> Option<Vec<String>> {
+	use std::os::unix::{
+		ffi::OsStrExt as _,
+		fs::{OpenOptionsExt as _, PermissionsExt as _},
+	};
+	let set_mode = |path: &Path, mode: u32| {
+		std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+	};
+	let dir = TempDir::new("fifo-unopened");
+	let fifo = dir.0.join("fifo");
+	BlockingFs::native()
+		.make_node(&fifo, crate::NodeKind::Fifo, 0o600)
+		.unwrap();
+	if mode & 0o200 == 0 {
+		set_mode(&fifo, mode);
+		let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+		// SAFETY: `c_path` is a NUL-terminated string alive for the call.
+		let writable =
+			unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), libc::W_OK, libc::AT_EACCESS) };
+		if writable == 0 {
+			eprintln!(
+				"UNKNOWN: this process may write a mode {mode:o} FIFO (root); nothing was checked"
+			);
+			return None;
+		}
+		if on_gvisor() {
+			eprintln!(
+				"KNOWN: under gVisor a read-only FIFO open still waits in open(2), and one that ends \
+				 unopened on a FIFO this process may not write leaves that wait; nothing was checked"
+			);
+			return None;
+		}
+	}
+	let mut found = Vec::new();
+	for how in ["token", "drop"] {
+		set_mode(&fifo, mode);
+		if how == "token" {
+			let token = CancellationToken::new();
+			let scoped = BlockingFs::native().with_cancellation(token.clone());
+			let canceller = std::thread::spawn(move || {
+				std::thread::sleep(Duration::from_millis(150));
+				token.cancel();
+			});
+			let err = scoped.open(&fifo).unwrap_err();
+			canceller.join().unwrap();
+			assert!(is_cancelled(&err), "{how}: {err}");
+		} else {
+			let runtime = tokio::runtime::Builder::new_current_thread()
+				.enable_all()
+				.build()
+				.unwrap();
+			let fs = Fs::native().with_cancellation(CancellationToken::new());
+			let waited = runtime.block_on(async {
+				tokio::time::timeout(Duration::from_millis(150), fs.open(&fifo)).await
+			});
+			assert!(waited.is_err(), "{how}: the open returned with no writer");
+		}
+		set_mode(&fifo, 0o600);
+		match std::fs::OpenOptions::new()
+			.write(true)
+			.custom_flags(libc::O_NONBLOCK)
+			.open(&fifo)
+		{
+			Err(err) if err.raw_os_error() == Some(libc::ENXIO) => {},
+			Err(err) => panic!("{how}: the next writer's open: {err}"),
+			// Its close lets a reader the open left go.
+			Ok(_writer) => found.push(format!("{how}: the next writer found a reader the open left")),
+		}
+	}
+	Some(found)
+}
+
+/// The control of the row below: on a FIFO this process may write, a
+/// read-only open that ends unopened leaves no reader for the next writer
+/// (its helper's wait is released by a writer opened and closed at once).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_read_open_ended_unopened_leaves_no_reader_on_a_fifo_it_may_write() {
+	if let Some(found) = writers_after_unopened_reads(0o600) {
+		assert!(found.is_empty(), "{found:?}");
+	}
+}
+
+/// On a FIFO this process may read but not write (mode 0400), a read-only
+/// open that ends unopened leaves no reader either. No writer can be opened
+/// to release a wait in `open(2)`, so the open must not wait there.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_read_open_ended_unopened_leaves_no_reader_on_a_fifo_it_may_not_write() {
+	if let Some(found) = writers_after_unopened_reads(0o400) {
+		assert!(found.is_empty(), "{found:?}");
+	}
+}
+
 /// An async whole-file read of a host file under a token can wait without
 /// yielding: `Fs::read` for a FIFO's writer that never comes,
 /// `File::read_to_end_async` for data from a writer that connected and never
