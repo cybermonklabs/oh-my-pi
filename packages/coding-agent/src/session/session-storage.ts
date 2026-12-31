@@ -1185,10 +1185,7 @@ export interface SessionStorage {
 	 * rows from history.db and stats.db (`purgeDeletedSessionRows`), and from
 	 * `recapJournalPath` when the session journals its recaps there.
 	 */
-	deleteSessionWithArtifacts(
-		sessionPath: string,
-		options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string },
-	): Promise<void>;
+	deleteSessionWithArtifacts(sessionPath: string, options?: SessionArtifactPaths): Promise<void>;
 	/**
 	 * Serialize a synchronous mutation with the backend's writers. File storage
 	 * coordinates across processes when a daemon is running, otherwise only locally.
@@ -1226,11 +1223,7 @@ export interface SessionStorage {
 	 * Refresh a held writer's location (including a draft without a journal) in the move broker. Only file storage
 	 * implements it: `omp mv` moves session files, and no other backend registers its claims with the daemon.
 	 */
-	updateSessionOwner?(
-		sessionId: string,
-		sessionPath: string,
-		options: { draftCwd: string; draftDirectories: readonly string[] },
-	): void;
+	updateSessionOwner?(sessionId: string, sessionPath: string, options: SessionOwnerUpdate): void;
 	/**
 	 * {@link claimSession} for a session being opened, which answers only once
 	 * the claim is known held or refused: `null` when another process holds
@@ -1292,9 +1285,17 @@ export interface SessionStorage {
 	/**
 	 * Give back every claim this process still holds through this storage, whoever took it, within the release's
 	 * bound: for a caller about to end the process by `process.exit`, which runs no asynchronous cleanup. A claim
-	 * found lost or never held deletes nothing. Only SQL storage implements it.
+	 * found lost or never held deletes nothing. Only SQL storage implements it. It answers `false` when a release since
+	 * its last answer was not confirmed, one it waited for or an earlier one (the store could not delete a lease row
+	 * within the bound, which then expires on its own); `true` or nothing when every one was.
 	 */
-	releaseHeldClaims?(): Promise<void>;
+	releaseHeldClaims?(): Promise<boolean | undefined>;
+	/**
+	 * A commit guard of this storage's caller ({@link WriteTextAtomicOptions.commitGuard}) may have turned false with
+	 * no call of this storage after it (a manager's seal): a storage that reads the guards at its calls, not at the
+	 * commit, reads them now. A storage that calls each guard at its commit omits it.
+	 */
+	commitGuardsChanged?(): void;
 	/**
 	 * Atomically delete a session and its artifacts only when `shouldDelete`
 	 * accepts the current session content. Optional because backends without a
@@ -1361,7 +1362,20 @@ export async function readStoredSlices(
 	return [head, tail, undefined];
 }
 
-interface SessionWriterOptions {
+/** The artifacts {@link SessionStorage.deleteSessionWithArtifacts} removes beside the transcript. */
+export interface SessionArtifactPaths {
+	historyDbPath?: string;
+	statsDbPath?: string;
+	recapJournalPath?: string;
+}
+
+/** The draft directories {@link SessionStorage.updateSessionOwner} records for a claim. */
+export interface SessionOwnerUpdate {
+	draftCwd: string;
+	draftDirectories: readonly string[];
+}
+
+export interface SessionWriterOptions {
 	flags?: "a" | "w";
 	onError?: (err: Error) => void;
 	/** SessionManager closes its descriptor before acknowledging a move freeze. */
