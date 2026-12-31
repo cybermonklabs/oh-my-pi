@@ -2159,7 +2159,7 @@ fn unset_pm(ex: &mut Expander<'_, '_>, pm: &Param) -> X<()> {
 			Level::Dynamic,
 			state::VarEdit::Replace(var),
 		)?;
-		return search_var_changed(ex, &pm.name);
+		return Ok(());
 	}
 	state::unset_var(&mut ex.k.root, ex.cx.store, ex.vp, &pm.name, state::UnsetKeeps::AllScoped);
 	// zsh's `strsetfn(pm, NULL)` empties the variable the other prompt
@@ -2169,10 +2169,7 @@ fn unset_pm(ex: &mut Expander<'_, '_>, pm: &Param) -> X<()> {
 		share_prompt(ex, &pm.name, &BString::default())?;
 	}
 	// zsh `unsetparam_pm` clears `PM_DECLARED` (like ksh, not bash).
-	drop_attrs(ex, &pm.name, Attrs::ZSH_DEFAULTED)?;
-	// An unset changes the search as an assignment does: on a Windows
-	// engine `unset PATHEXT` empties the command hash table.
-	search_var_changed(ex, &pm.name)
+	drop_attrs(ex, &pm.name, Attrs::ZSH_DEFAULTED)
 }
 
 /// zsh `unsetparam_pm` keeps the special `PATH` at level 0, unset, with

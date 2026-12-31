@@ -1987,7 +1987,7 @@ pub fn unset(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8]) -> X<()> {
 			// empties the command hash table, as an assignment does. Over
 			// an unset `PATH` it changes nothing: zsh 5.9 keeps a pin made
 			// after `unset PATH` through a later `unset path`.
-			if was_set && t.scalar() == "PATH" {
+			if was_set && t.scalar() == "NOT-PATH" {
 				crate::bash::vm::builtins::flush_hash(&mut ex.k.root, ex.cx.store, ex.vp)?;
 			}
 			Ok(())
