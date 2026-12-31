@@ -32,8 +32,9 @@ import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
  * A text that OpenAI refused with `cyber_policy` goes to no second OpenAI model in the side requests that walk a
  * model list of their own: judgments, `completion()` in eval, web search, titles, commit messages and memory
  * completions. Each walks past the other OpenAI models (`refusal-walk.ts`) and still asks a model of another family;
- * with none left, the refusal is the result. Control: an ordinary failure still walks to the next OpenAI model.
- * Synthetic refusals, fake keys and stubbed model calls only.
+ * with none left, the refusal is the result. A refusal that arrives inside a stream keeps its code, so the walk does
+ * not depend on its sentence. Control: an ordinary failure still walks to the next OpenAI model. Synthetic refusals,
+ * fake keys, stubbed model calls and fetches only.
  */
 
 function bundled(provider: string, id: string): Model<Api> {
@@ -423,4 +424,79 @@ describe("memory completions", () => {
 		expect(await complete("Remember Sam's employer.")).toBe("Sam works at Globex.");
 		expect(asked).toEqual([ref(OPENAI), ref(CODEX)]);
 	});
+});
+
+describe("a refusal inside a stream", () => {
+	/** OpenAI's refusal in words the sentence check does not know: only the code says what it is. */
+	const SENTENCE = "Your request was declined by a safety system.";
+	const realCompleteSimple = ai.completeSimple;
+	/** The OpenAI model on the Chat Completions wire. */
+	const COMPLETIONS = { ...OPENAI, api: "openai-completions" } as Model<Api>;
+
+	/**
+	 * The first model's request goes through its real provider to a fetch that answers with `frames`; every other
+	 * model answers `text`. Returns the `provider/id` of every model asked, in order.
+	 */
+	function streamFirst(first: Model<Api>, frames: unknown[], text: string): string[] {
+		const asked: string[] = [];
+		const body = frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join("");
+		const fetch = async () => new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (model, context, options) => {
+			asked.push(ref(model));
+			if (ref(model) !== ref(first)) return message(model, text);
+			return realCompleteSimple(model, context, { ...options, fetch: fetch as never });
+		});
+		return asked;
+	}
+
+	function commitMessage(chain: Model<Api>[]) {
+		const registry = {
+			getAvailable: () => chain,
+			getApiKey: async () => "test-key",
+			resolver: () => async () => "test-key",
+		} as never;
+		const settings = Settings.isolated({ modelRoles: { smol: ref(chain[0]!) } });
+		return generateCommitMessage("diff --git a/x b/x\n+change\n", registry, settings);
+	}
+
+	it.each([
+		[
+			"a Responses error event",
+			OPENAI,
+			[{ type: "error", error: { type: "invalid_request_error", code: "cyber_policy", message: SENTENCE } }],
+		],
+		[
+			"a Responses failed response",
+			OPENAI,
+			[
+				{ type: "response.created", response: { id: "resp_1", status: "in_progress" } },
+				{
+					type: "response.failed",
+					response: { id: "resp_1", status: "failed", error: { code: "cyber_policy", message: SENTENCE } },
+				},
+			],
+		],
+		["a Completions error chunk", COMPLETIONS, [{ error: { code: "cyber_policy", message: SENTENCE } }]],
+		["a flat Completions error chunk", COMPLETIONS, [{ code: "cyber_policy", message: SENTENCE }]],
+	] as const)("walks past the second OpenAI model after %s coded cyber_policy", async (_label, first, frames) => {
+		const asked = streamFirst(first, [...frames], "fix scope handling");
+		expect(await commitMessage([first, CODEX, CLAUDE])).toBe("fix scope handling");
+		expect(asked).toEqual([ref(first), ref(CLAUDE)]);
+	});
+
+	it.each([
+		[
+			"a Responses error event",
+			OPENAI,
+			[{ type: "error", error: { type: "invalid_request_error", code: "invalid_prompt", message: SENTENCE } }],
+		],
+		["a Completions error chunk", COMPLETIONS, [{ error: { code: "invalid_prompt", message: SENTENCE } }]],
+	] as const)(
+		"control: %s with another code is no refusal: the walk goes on to the next OpenAI model",
+		async (_label, first, frames) => {
+			const asked = streamFirst(first, [...frames], "fix scope handling");
+			expect(await commitMessage([first, CODEX, CLAUDE])).toBe("fix scope handling");
+			expect(asked).toEqual([ref(first), ref(CODEX)]);
+		},
+	);
 });

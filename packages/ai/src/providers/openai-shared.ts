@@ -5498,6 +5498,15 @@ export function isOpenAIResponsesRefusedEncryptedReasoningError(error: unknown):
 	);
 }
 
+/**
+ * The machine code a failed event's error object names (`cyber_policy`, say). It rides as the thrown error's `code`,
+ * where the shared classifiers read it; the text's leading code is display only.
+ */
+function responsesEventErrorCode(error: Record<string, unknown> | undefined): string | undefined {
+	const code = error?.code;
+	return typeof code === "string" && code.trim() ? code.trim() : undefined;
+}
+
 /** Preserve one error/usage mapping for ordinary processing and pre-generation validation negotiation. */
 export function throwOpenAIResponsesEventError(
 	event: ResponseStreamEvent,
@@ -5511,7 +5520,7 @@ export function throwOpenAIResponsesEventError(
 		if (inBand) throw inBand;
 		throw new AIError.ProviderResponseError(
 			`Error Code ${error.code ?? "unknown"}: ${error.message ?? "no message"}`,
-			{ provider, kind: "output" },
+			{ provider, kind: "output", code: responsesEventErrorCode(error) },
 		);
 	}
 	const response = isRecord(envelope.response) ? envelope.response : undefined;
@@ -5534,5 +5543,5 @@ export function throwOpenAIResponsesEventError(
 				  statusDetails.reason.length > 0
 				? `status_details: ${statusDetails.reason}`
 				: "Unknown error (no error details in response)";
-	throw new AIError.ProviderResponseError(message, { provider, kind: "output" });
+	throw new AIError.ProviderResponseError(message, { provider, kind: "output", code: responsesEventErrorCode(error) });
 }
