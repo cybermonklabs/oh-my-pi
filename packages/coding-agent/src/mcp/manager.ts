@@ -181,6 +181,20 @@ function createMcpStartupFailure(serverName: string, error: string, source?: Sou
 }
 
 /**
+ * How a lost `http`/`sse` server is brought back without being asked: one quiet attempt after `retryBaseMs`, the
+ * pause doubled up to `retryMaxMs`, until it runs again, is disconnected or is configured anew. A server is lost
+ * when it fails after it was connected, or when its startup sent no header because the header's command returned no
+ * value; any other server that never connected stays away. A stdio server is never tried again on a timer: a
+ * process that exits at once would be spawned over and over.
+ */
+export interface MCPReconnectPolicy {
+	readonly retryBaseMs: number;
+	readonly retryMaxMs: number;
+}
+
+const DEFAULT_RECONNECT_POLICY: MCPReconnectPolicy = { retryBaseMs: 15_000, retryMaxMs: 5 * 60_000 };
+
+/**
  * Bounded buffer for notifications received before any listener attaches.
  * Mirrors {@link IrcBus}'s `MAILBOX_CAP` — drop-oldest on overflow. Drained
  * into the first {@link MCPManager.addNotificationListener} subscriber, then
@@ -542,6 +556,8 @@ export class MCPManager implements MCPManagerApi {
 	#subscribedResources = new Map<string, Set<string>>();
 	#pendingResourceRefresh = new Map<string, { connection: MCPServerConnection; promise: Promise<void> }>();
 	#pendingReconnections = new Map<string, Promise<MCPServerConnection | null>>();
+	/** Lost remote servers (see {@link MCPReconnectPolicy}); `timer` is set while the next attempt waits. */
+	#lostRemoteServers = new Map<string, { timer: NodeJS.Timeout | undefined; delayMs: number }>();
 	/** Preserved configs for reconnection after connection loss. */
 	#serverConfigs = new Map<string, MCPServerConfig>();
 	/** Servers mounted at runtime ({@link mountServer}), by name; kept across {@link disconnectAll}, never written to config. */
@@ -592,6 +608,7 @@ export class MCPManager implements MCPManagerApi {
 		private hostAccess?: McpHostAccess,
 		/** Tools of earlier connects, for lazy servers; without it they have none until something connects them. */
 		private toolCache?: MCPToolCache,
+		private reconnectPolicy: MCPReconnectPolicy = DEFAULT_RECONNECT_POLICY,
 	) {}
 
 	/**
@@ -1183,6 +1200,7 @@ export class MCPManager implements MCPManagerApi {
 			}
 
 			// Save config early so reconnection works even if the initial connect times out.
+			this.#forgetLostServer(name);
 			this.#serverConfigs.set(name, config);
 			if (lazy) {
 				lazyServers.push([name, config]);
@@ -1193,8 +1211,11 @@ export class MCPManager implements MCPManagerApi {
 			const connectSignal = scope.signal;
 
 			// Resolve auth config before connecting, but do so per-server in parallel.
+			let headerCommandFailed = false;
 			const connectionPromise = (async () => {
-				const resolvedConfig = await this.#resolveConnectConfig(name, config, connectSignal);
+				const resolvedConfig = await this.#resolveConnectConfig(name, config, connectSignal, () => {
+					headerCommandFailed = true;
+				});
 				return this.#connect(name, config, resolvedConfig, scope);
 			})().then(
 				async connection => {
@@ -1222,6 +1243,7 @@ export class MCPManager implements MCPManagerApi {
 				error => {
 					if (this.#pendingConnections.get(name) === connectionPromise) {
 						this.#pendingConnections.delete(name);
+						if (headerCommandFailed && !connectSignal.aborted) this.#noteLostServer(name);
 					}
 					throw error;
 				},
@@ -2126,6 +2148,7 @@ export class MCPManager implements MCPManagerApi {
 		this.#pendingResourceRefresh.delete(name);
 		this.#pendingReloads.delete(name);
 		this.#ready.delete(name);
+		this.#forgetLostServer(name);
 		// A connect still in flight holds a unit lease; nothing else would ever give it back.
 		this.#serverScopes.get(name)?.controller.abort();
 		this.#serverScopes.delete(name);
@@ -2169,6 +2192,7 @@ export class MCPManager implements MCPManagerApi {
 		this.#epoch++;
 		this.#connectAbort.abort();
 		this.#connectAbort = new AbortController();
+		for (const name of this.#lostRemoteServers.keys()) this.#forgetLostServer(name);
 		const pendingConnections = new Map(this.#pendingConnections);
 		const pendingToolLoads = new Map(this.#pendingToolLoads);
 		const promises = Array.from(this.#connections, ([name, connection]) => this.#discardConnection(name, connection));
@@ -2232,18 +2256,67 @@ export class MCPManager implements MCPManagerApi {
 	): Promise<MCPServerConnection | null> {
 		const pending = this.#pendingReconnections.get(name);
 		if (pending) return pending;
-		const attempt = this.#doReconnect(name, options ?? {});
+		return this.#trackReconnect(name, this.#doReconnect(name, options ?? {}));
+	}
+
+	/** Register an in-flight reconnect so concurrent callers share it; its outcome settles a lost server's schedule. */
+	async #trackReconnect(
+		name: string,
+		attempt: Promise<MCPServerConnection | null>,
+	): Promise<MCPServerConnection | null> {
 		this.#pendingReconnections.set(name, attempt);
 		try {
 			return await attempt;
 		} finally {
 			if (this.#pendingReconnections.get(name) === attempt) this.#pendingReconnections.delete(name);
+			this.#settleLostServer(name);
 		}
+	}
+
+	/** Put `name` on the retry schedule if it is a remote server. */
+	#noteLostServer(name: string): void {
+		const type = this.getServerConfig(name)?.type;
+		if (type !== "http" && type !== "sse") return;
+		if (!this.#lostRemoteServers.has(name)) {
+			this.#lostRemoteServers.set(name, { timer: undefined, delayMs: this.reconnectPolicy.retryBaseMs });
+		}
+		this.#settleLostServer(name);
+	}
+
+	/** The host answers a reconnect from its store while the server is still down, so being connected is not enough. */
+	#isRunning(name: string): boolean {
+		return this.getConnectionStatus(name) === "connected" && this.#runtimes.get(name)?.state !== "failed";
+	}
+
+	/** End the schedule of a lost server that runs again; otherwise see that its next attempt is due. */
+	#settleLostServer(name: string): void {
+		const lost = this.#lostRemoteServers.get(name);
+		// A reconnect in flight settles the schedule itself.
+		if (!lost || this.#pendingReconnections.has(name)) return;
+		if (this.#isRunning(name)) {
+			this.#forgetLostServer(name);
+			return;
+		}
+		if (lost.timer) return;
+		lost.timer = setTimeout(() => {
+			lost.timer = undefined;
+			if (this.#pendingReconnections.has(name)) return;
+			// A call may have started the server meanwhile.
+			if (this.#isRunning(name)) this.#forgetLostServer(name);
+			else void this.#trackReconnect(name, this.#doReconnect(name, { scheduled: true }));
+		}, lost.delayMs);
+		lost.timer.unref();
+		lost.delayMs = Math.min(lost.delayMs * 2, this.reconnectPolicy.retryMaxMs);
+	}
+
+	#forgetLostServer(name: string): void {
+		clearTimeout(this.#lostRemoteServers.get(name)?.timer);
+		this.#lostRemoteServers.delete(name);
 	}
 
 	async #doReconnect(
 		name: string,
-		options: MCPReconnectOptions & { manual?: boolean },
+		options: MCPReconnectOptions & { manual?: boolean; scheduled?: boolean },
 	): Promise<MCPServerConnection | null> {
 		const connection = this.#connections.get(name);
 		let config = connection?.config ?? this.#serverConfigs.get(name);
@@ -2332,6 +2405,11 @@ export class MCPManager implements MCPManagerApi {
 			// Stale tools stay registered so they remain selected: a later call
 			// retries the reconnect, or the user runs /mcp reconnect <name>.
 			const msg = error instanceof Error ? error.message : String(error);
+			if (connection) this.#noteLostServer(name);
+			if (options.scheduled) {
+				logger.debug("MCP scheduled reconnect failed", { path: `mcp:${name}`, error: msg });
+				return null;
+			}
 			logger.error("MCP reconnect failed", { path: `mcp:${name}`, error: msg });
 			this.#emitConnectionStatus({ type: "failed", serverName: name, error: msg });
 			return null;
@@ -2343,9 +2421,10 @@ export class MCPManager implements MCPManagerApi {
 		name: string,
 		connection: HostedMCPConnection,
 		config: MCPServerConfig,
-		options: MCPReconnectOptions & { manual?: boolean },
+		options: MCPReconnectOptions & { manual?: boolean; scheduled?: boolean },
 	): Promise<void> {
-		this.#ready.delete(name);
+		// A quiet attempt takes nothing from the session until the server has answered it.
+		if (!options.scheduled) this.#ready.delete(name);
 		const signal = this.#serverScopes.get(name)?.signal ?? this.#connectAbort.signal;
 		const link = connection.transport;
 		const resolvedConfig = await this.#resolveConnectConfig(name, config, signal);
@@ -2361,6 +2440,9 @@ export class MCPManager implements MCPManagerApi {
 			await link.retarget(spec, signal);
 		} else if (options.manual || (options.staleSession && link.status?.era === "legacy")) {
 			await link.restart();
+		} else if (options.scheduled) {
+			// The host's store would answer for a server that is still down.
+			await discoverServer({ ...connection, live: true }, { signal });
 		}
 		await this.#reloadServer(name, connection, signal);
 	}
@@ -2416,16 +2498,21 @@ export class MCPManager implements MCPManagerApi {
 	 * failure is kept for the `connected` warning. A server that refuses the credential-less connect reaches the
 	 * auth-error hook, whose forced refresh reports the login as needing renewal.
 	 */
-	async #resolveConnectConfig(name: string, config: MCPServerConfig, signal: AbortSignal): Promise<MCPServerConfig> {
+	async #resolveConnectConfig(
+		name: string,
+		config: MCPServerConfig,
+		signal: AbortSignal,
+		onHeaderCommandFailure?: () => void,
+	): Promise<MCPServerConfig> {
 		try {
-			const resolved = await this.#resolveAuthConfig(config, { signal });
+			const resolved = await this.#resolveAuthConfig(config, { signal, onHeaderCommandFailure });
 			this.#unusableLogins.delete(name);
 			return resolved;
 		} catch (error) {
 			if (!(error instanceof MCPOAuthLoginRequiredError)) throw error;
 			logger.warn("MCP OAuth login unusable; connecting without credentials", { path: `mcp:${name}`, error });
 			this.#unusableLogins.set(name, error);
-			return this.#resolveAuthConfig(config, { signal, oauth: false });
+			return this.#resolveAuthConfig(config, { signal, oauth: false, onHeaderCommandFailure });
 		}
 	}
 
@@ -2448,7 +2535,9 @@ export class MCPManager implements MCPManagerApi {
 			},
 			// A connect given up on may still attach and report; only the registered one speaks for the server.
 			onStatus: status => {
-				if (this.#serverScopes.get(name) === scope) this.#runtimes.set(name, status);
+				if (this.#serverScopes.get(name) !== scope) return;
+				this.#runtimes.set(name, status);
+				if (status.state === "failed" && this.#ready.has(name)) this.#noteLostServer(name);
 			},
 			onReattach: change => this.#linkReattached(name, change),
 			// From the first attach on: the era probe is where a stale token is refused first.
@@ -2490,6 +2579,7 @@ export class MCPManager implements MCPManagerApi {
 					const message = error instanceof Error ? error.message : String(error);
 					logger.debug("Failed to reload MCP server after re-attach", { path: `mcp:${name}`, error: message });
 					this.#emitConnectionStatus({ type: "failed", serverName: name, error: message });
+					this.#noteLostServer(name);
 				},
 			)
 			.finally(() => {
@@ -2893,7 +2983,7 @@ export class MCPManager implements MCPManagerApi {
 	 */
 	async #resolveAuthConfig(
 		config: MCPServerConfig,
-		opts?: { forceRefresh?: boolean; oauth?: boolean; signal?: AbortSignal },
+		opts?: { forceRefresh?: boolean; oauth?: boolean; signal?: AbortSignal; onHeaderCommandFailure?: () => void },
 	): Promise<MCPServerConfig> {
 		const signal = opts?.signal;
 		let resolved: MCPServerConfig = { ...config };
@@ -3001,6 +3091,7 @@ export class MCPManager implements MCPManagerApi {
 				for (const [key, value] of Object.entries(resolved.headers)) {
 					const resolvedValue = await untilAborted(signal, () => resolveConfigValue(value));
 					if (resolvedValue) nextHeaders[key] = resolvedValue;
+					else if (isCommandConfigValue(value)) opts?.onHeaderCommandFailure?.();
 				}
 				resolved = { ...resolved, headers: nextHeaders };
 			}
