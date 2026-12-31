@@ -103,9 +103,13 @@ export function liveLeaseClients(): number {
 	return liveClients.size;
 }
 
-/** A client of `dsn` these fixtures track; `durable` keeps SQLite's default (FULL), see {@link openLeaseDb}. */
-function leaseClient(dsn: string, durable = false): SqlClient {
-	const client = durable ? new SQL(dsn) : openTestSqlClient(dsn);
+/**
+ * A client of `dsn` these fixtures track; `durable` keeps SQLite's default (FULL), see {@link openLeaseDb}; `poolMax`
+ * caps its pool (for a PostgreSQL or MySQL row whose store must wait for its pool).
+ */
+function leaseClient(dsn: string, durable = false, poolMax?: number): SqlClient {
+	const client =
+		poolMax !== undefined ? new SQL(dsn, { max: poolMax }) : durable ? new SQL(dsn) : openTestSqlClient(dsn);
 	liveClients.add(client);
 	return client;
 }
@@ -139,10 +143,11 @@ export interface LeaseDb extends AsyncDisposable {
 	/**
 	 * A new store on its own client. `dsn` overrides the URL (a proxy's);
 	 * `wrap` wraps the client the store sends its statements through;
-	 * `leaseTable` names the fixture's lease table another way (its spelling).
-	 * A store loads no row when it opens; the store this gives has loaded
-	 * every row (`refresh()`), as the cases read and write paths
-	 * synchronously, unless `load` is false.
+	 * `leaseTable` names the fixture's lease table another way (its spelling);
+	 * `poolMax` caps how many connections the store's client may open
+	 * (Bun's default otherwise). A store loads no row when it opens; the
+	 * store this gives has loaded every row (`refresh()`), as the cases read
+	 * and write paths synchronously, unless `load` is false.
 	 */
 	open(
 		options?: Partial<
@@ -151,6 +156,7 @@ export interface LeaseDb extends AsyncDisposable {
 			dsn?: string;
 			wrap?: (client: SqlSessionStorageClient) => SqlSessionStorageClient;
 			load?: boolean;
+			poolMax?: number;
 		},
 	): Promise<SqlSessionStorage>;
 	/** Run `query` on the fixture's own client; `@1`, `@2` … are the dialect's placeholders. */
@@ -224,8 +230,8 @@ export async function openLeaseDb(
 		isolation,
 		sql,
 		async open(options = {}) {
-			const { dsn: storeDsn, wrap, load, ...storeOptions } = options;
-			const client = leaseClient(storeDsn ?? dsn, durable);
+			const { dsn: storeDsn, wrap, load, poolMax, ...storeOptions } = options;
+			const client = leaseClient(storeDsn ?? dsn, durable, poolMax);
 			let storage: SqlSessionStorage;
 			try {
 				const configured = mysqlTestClient(client, isolation);
