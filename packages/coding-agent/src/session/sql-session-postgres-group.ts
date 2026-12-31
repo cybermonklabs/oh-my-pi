@@ -97,6 +97,97 @@ export function pgBlock(
 	return pgDoBlock(renderPgTemplate(template, types, values));
 }
 
+/**
+ * The type each marker family of the store's PostgreSQL statements is rendered as: a family is a marker's name with
+ * its trailing digits made `#` (`p0`, `p1` are `p#`). Built from the census (`sql-session-postgres-markers.test.ts`),
+ * which prepares every statement on a server, reads the types the server infers for its parameters, and prepares
+ * each statement again rendered with this map, so no entry rests on reading the SQL by hand.
+ *
+ * `len` and `take` are `int8` though some statements take them as `integer`: there the marker stands inside an
+ * explicit cast (`CAST(@take AS integer)`), which takes an `int8` literal; the census's rendered prepare proves it.
+ * `content` has no entry: transcript text and blob bytes are never rendered, only staged bound (design 14.5, 14.6).
+ */
+export const PG_MARKER_TYPES: Readonly<Record<string, PgLiteralType>> = {
+	anchor: "int8",
+	anchor_id: "text",
+	"c#": "text",
+	cut: "int8",
+	dir: "text",
+	dir_end: "text",
+	dst: "text",
+	end: "int8",
+	expected: "int8",
+	from: "int8",
+	grace: "int8",
+	"h#": "text",
+	hashes: "text[]",
+	high: "text",
+	holder: "text",
+	host: "text",
+	len: "int8",
+	low: "text",
+	marker: "text",
+	mime: "text",
+	most: "int8",
+	mtime: "int8",
+	next: "int8",
+	"o#": "int8",
+	offset: "int8",
+	"p#": "text",
+	path: "text",
+	pattern: "text",
+	pid: "int8",
+	prefix: "int4",
+	row_from: "int4",
+	row_id: "text",
+	"s#": "text",
+	"sha#": "text",
+	shift: "int8",
+	sid: "text",
+	"sid#": "text",
+	source_from: "int4",
+	source_take: "int4",
+	src: "text",
+	start: "int8",
+	stem: "text",
+	suffix: "int4",
+	table: "text",
+	take: "int8",
+	time_from: "int4",
+	time_take: "int4",
+	title: "text",
+	title_from: "int4",
+	title_source: "text",
+	title_take: "int4",
+	title_updated_at: "text",
+	titled_end: "int8",
+	titled_offset: "int8",
+	titled_row_from: "int4",
+	titled_take: "int4",
+};
+
+/** The family of marker `name`: its trailing digits made `#` (see {@link PG_MARKER_TYPES}). */
+export function pgMarkerFamily(name: string): string {
+	return name.replace(/\d+$/, "#");
+}
+
+/**
+ * Render one of the store's statements (its `template`, with `@name` markers) with `values`, each marker as
+ * {@link PG_MARKER_TYPES} declares its family. A marker whose family has no entry (`content`) has no type, so the
+ * renderer refuses it (`SqlLiteralError`).
+ */
+export function pgRenderStatement(
+	statement: { readonly template: string },
+	values: Readonly<Record<string, PgLiteralValue>>,
+): string {
+	const types: Record<string, PgLiteralType> = {};
+	for (const [, name] of statement.template.matchAll(/@(\w+)/g)) {
+		const type = name === undefined ? undefined : PG_MARKER_TYPES[pgMarkerFamily(name)];
+		if (name !== undefined && type !== undefined) types[name] = type;
+	}
+	return renderPgTemplate(statement.template, types, values);
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // The staging gate
 // ---------------------------------------------------------------------------------------------------------------

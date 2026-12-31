@@ -20,6 +20,7 @@ import type { JournalWriteBase } from "./journal-revision";
 import {
 	LINE_STREAM_CHUNK,
 	SessionLeaseLostError,
+	SessionPublishRefusedError,
 	SessionWriteConflictError,
 	sessionHeaderIdInPrefix,
 	writeLinesToDescriptor,
@@ -384,15 +385,16 @@ type WriteFullStream = NonNullable<SessionStorageBackend["writeFullStream"]>;
 
 /**
  * The backend must consume the stream through its end before committing, including the final guard check. True
- * when the backend write committed, false when the guard refused it, before it began or at the stream's end.
+ * when the backend write committed, false when the guard refused it: before it began, at the stream's end, or at the
+ * backend's admission of the swap, where `write` hands the guard on (see {@link SessionPublishRefusedError}).
  */
 async function publishStream(
-	write: (chunks: AsyncIterable<Uint8Array>) => Promise<void>,
+	write: (chunks: AsyncIterable<Uint8Array>, mayPublish: (() => boolean) | undefined) => Promise<void>,
 	chunks: AsyncIterable<Uint8Array>,
 	mayPublish: (() => boolean) | undefined,
 ): Promise<boolean> {
 	if (!mayPublish) {
-		await write(chunks);
+		await write(chunks, undefined);
 		return true;
 	}
 	if (!mayPublish()) return false;
@@ -404,10 +406,10 @@ async function publishStream(
 		throw new Error("A session rewrite's commit guard failed while the store read its body");
 	}
 	try {
-		await write(guarded(mayPublish));
+		await write(guarded(mayPublish), mayPublish);
 		return true;
 	} catch (err) {
-		if (!refused) throw err;
+		if (!refused && !(err instanceof SessionPublishRefusedError)) throw err;
 		return false;
 	}
 }
@@ -439,7 +441,12 @@ export class FullBodies {
 			publish: async (mtimeMs, expectedSize, mayPublish, base) => {
 				if (held === undefined) throw new Error(RELEASED_BODY_MESSAGE);
 				if (mayPublish?.() === false) return false;
-				await this.#backend.writeFull(path, held, mtimeMs, title, expectedSize, base);
+				try {
+					await this.#backend.writeFull(path, held, mtimeMs, title, expectedSize, base, mayPublish);
+				} catch (err) {
+					if (err instanceof SessionPublishRefusedError) return false;
+					throw err;
+				}
 				return true;
 			},
 			isStored: async () => held !== undefined && (await this.#backend.readFull(path))?.text === held,
@@ -500,7 +507,7 @@ export class FullBodies {
 			// `kept` is read again from its start for a backend that reads the body once before the stream.
 			publish: (mtimeMs, expectedSize, mayPublish, base) =>
 				publishStream(
-					chunks =>
+					(chunks, guard) =>
 						writeFullStream.call(
 							this.#backend,
 							path,
@@ -511,6 +518,7 @@ export class FullBodies {
 							expectedSize,
 							() => kept.chunks(),
 							base,
+							guard,
 						),
 					kept.chunks(),
 					mayPublish,
@@ -570,7 +578,7 @@ export class FullBodies {
 			publish: async (mtimeMs, expectedSize, mayPublish, base) => {
 				try {
 					return await publishStream(
-						chunks =>
+						(chunks, guard) =>
 							writeFullStream.call(
 								this.#backend,
 								path,
@@ -582,6 +590,7 @@ export class FullBodies {
 								// The lines read again, as the stream reads them, held to what they measured.
 								() => streamLines(lines, measured),
 								base,
+								guard,
 							),
 						streamLines(lines, measured),
 						mayPublish,

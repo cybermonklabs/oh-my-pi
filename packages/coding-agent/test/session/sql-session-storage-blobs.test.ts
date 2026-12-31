@@ -26,6 +26,7 @@ import {
 	SessionRenameRaceError,
 	SqlSessionStorage,
 	type SqlSessionStorageClient,
+	type SqlSessionStorageReservedConnection,
 	type SqlSessionStorageResult,
 	type SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
@@ -316,6 +317,45 @@ async function partKeys(db: LeaseDb, hash: string): Promise<string[]> {
 	const content = Buffer.from(row?.content as Uint8Array);
 	if (Number(row?.byte_len) === content.byteLength) return [];
 	return content.toString("latin1").match(/[0-9a-f]{64}/g) ?? [];
+}
+
+/** The part keys `blob:sha256:<hash>` references, in `sha256` order. */
+async function partRefs(db: LeaseDb, hash: string): Promise<string[]> {
+	const rows = await db.sql(`SELECT sha256 FROM ${db.table}_refs WHERE path = @1 ORDER BY sha256`, [`blob:sha256:${hash}`]);
+	return rows.map(row => String(row.sha256));
+}
+
+/**
+ * `client` holding the root insert of `hash` (the blob row's own insert, not a part's) until `release` resolves;
+ * `reached` resolves when it starts to wait.
+ */
+function holdRootInsert(hash: string) {
+	const reached = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	let held = false;
+	const hold = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+		unsafe: (query, values) => {
+			if (!held && BLOB_INSERT.test(query) && values?.[0] === hash) {
+				held = true;
+				reached.resolve();
+				return release.promise.then(() => executor.unsafe(query, values));
+			}
+			return executor.unsafe(query, values);
+		},
+	});
+	const wrap = (client: SqlSessionStorageClient): SqlSessionStorageClient => ({
+		options: client.options,
+		unsafe: hold(client).unsafe,
+		transaction: callback => client.transaction(transaction => callback(hold(transaction))),
+		reserve: client.reserve
+			? async () => {
+					const reserved = await (client.reserve as () => Promise<SqlSessionStorageReservedConnection>)();
+					return { ...hold(reserved), release: () => reserved.release(), close: () => reserved.close() };
+				}
+			: undefined,
+		end: () => client.end?.() ?? Promise.resolve(),
+	});
+	return { wrap, reached: reached.promise, release: () => release.resolve() };
 }
 
 /** The bytes `storage` reads back for each of `hashes` the table holds. */
@@ -872,6 +912,55 @@ describe("session blobs in the SQL session storage", () => {
 					{ bytes: 320, hash: innerHash },
 				]);
 			});
+
+			it("stores a parted blob once: an insert at another part limit finds its row and stages nothing", async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				// Five parts at a limit of 128. The second insert, at a limit of 320, is the retry of an insert whose
+				// reply was lost after the limit changed, or another store with another limit (design 14.0, root first).
+				const data = imageBytes(41, 640);
+				const hash = await storeBlob(await db.open({ claims: false, maxBlobBytes: 128 }), data);
+				const before = { parts: await partKeys(db, hash), refs: await partRefs(db, hash), rows: await blobHashes(db) };
+				expect(before.parts).toHaveLength(5);
+				expect(before.refs).toEqual([...before.parts].sort());
+				await storeBlob(await db.open({ claims: false, maxBlobBytes: 320 }), data);
+				// Mutant m38 (no root first) and base: two more part rows, referenced from the blob beside the first five.
+				expect({ parts: await partKeys(db, hash), refs: await partRefs(db, hash), rows: await blobHashes(db) }).toEqual(
+					before,
+				);
+				const read = await readBack(await db.open({ claims: false }), [hash]);
+				expect(sha256(read.get(hash) ?? Buffer.alloc(0))).toBe(hash);
+			});
+
+			// SQLite runs one write transaction at a time, so two inserts never both get past their look for the row.
+			it.skipIf(adapter === "sqlite")(
+				"a parted insert that loses the race for the blob's row adds no reference and leaves the winner's parts",
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const data = imageBytes(43, 640);
+					const hash = sha256(data);
+					const held = holdRootInsert(hash);
+					// The loser cuts at 320 and is held at its row's insert, after its look found no row.
+					const loser = await db.open({ claims: false, maxBlobBytes: 320, wrap: held.wrap });
+					loser.blobTier.store(hash, data, "image/png");
+					const losing = loser.drain();
+					await held.reached;
+					// The winner cuts at 128 and commits first.
+					await storeBlob(await db.open({ claims: false, maxBlobBytes: 128 }), data);
+					const winner = { parts: await partKeys(db, hash), refs: await partRefs(db, hash) };
+					held.release();
+					await losing;
+					const loserParts = [0, 320].map(start => sha256(data.subarray(start, start + 320)));
+					expect({
+						parts: await partKeys(db, hash),
+						refs: await partRefs(db, hash),
+						// The loser's parts below the row's key were staged before it lost; nothing references them.
+						loserRefs: (
+							await db.sql(`SELECT path FROM ${db.table}_refs WHERE sha256 IN (@1, @2)`, loserParts)
+						).length,
+					}).toEqual({ ...winner, loserRefs: 0 });
+					expect(winner.parts).toHaveLength(5);
+				},
+			);
 
 			it("ends the read of a part list that loops back to a blob it is part of, reading each row once", async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
