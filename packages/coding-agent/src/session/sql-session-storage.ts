@@ -42,6 +42,7 @@ import {
 } from "./session-storage";
 import { eexist, enoent } from "./session-storage-errors";
 import type { SessionTitleUpdate } from "./session-title-slot";
+import { type PgLane, pgLaneGate } from "./sql-session-postgres-lanes";
 import { PG_CONDITIONAL_PARAMETERS, PG_REPAIR_RETRIES, pgOpening } from "./sql-session-postgres-settings";
 
 /**
@@ -1712,7 +1713,7 @@ const PG_NO_RESERVE =
 /** The warning of each PostgreSQL connection the store closes because no transaction can repair it (see `#postgres`). */
 const PG_REPAIR_WARNING = "SqlSessionStorage closed a PostgreSQL connection it cannot repair";
 /** The operation a PostgreSQL transaction of the store runs for, as {@link PG_REPAIR_WARNING} names it. */
-type PgOperation =
+export type PgOperation =
 	| "open"
 	| "loadIndex"
 	| "readFull"
@@ -1743,6 +1744,20 @@ type PgOperation =
 	| "blob.reference"
 	| "blob.mark"
 	| "blob.sweep";
+/**
+ * The lane a PostgreSQL transaction of the store waits for a connection in
+ * (see `sql-session-postgres-lanes.ts`) unless its caller names one. Reads,
+ * start-up and the lease's claim, heartbeat and release are interactive: a
+ * person or a starting session waits for them, and a heartbeat that waits
+ * behind the queue loses the lease. Every other write is bulk; a full write
+ * that creates a session names the interactive lane itself.
+ */
+export function pgTransactionLane(operation: PgOperation, mode: "read" | "write" | "start-up"): PgLane {
+	if (mode !== "write") return "interactive";
+	return operation === "open" || operation === "claim" || operation === "heartbeat" || operation === "release"
+		? "interactive"
+		: "bulk";
+}
 /** The SQLSTATE of a PostgreSQL server error (Bun's `errno`), or `undefined` for any other error. */
 function pgSqlstate(error: unknown): string | undefined {
 	if (!(error instanceof Error)) return undefined;
@@ -5415,16 +5430,21 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		operation: PgOperation,
 		fences: readonly LeaseFence[],
 		work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
+		lane?: PgLane,
 	): Promise<void> {
 		const lease = this.#q.lease;
-		if (!lease || this.#gate !== "row" || fences.length === 0) return this.#transaction(operation, work);
+		if (!lease || this.#gate !== "row" || fences.length === 0) return this.#transaction(operation, work, lane);
 		const deadline = performance.now() + LEASE_FENCE_LOCK_BOUND_MS;
 		for (;;) {
 			try {
-				await this.#transaction(operation, async transaction => {
-					await this.#runFences(transaction, lease, fences, deadline);
-					await work(transaction);
-				});
+				await this.#transaction(
+					operation,
+					async transaction => {
+						await this.#runFences(transaction, lease, fences, deadline);
+						await work(transaction);
+					},
+					lane,
+				);
 				return;
 			} catch (err) {
 				if (!(err instanceof FenceLockRefused)) throw err;
@@ -5921,6 +5941,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * be read as the attempt that ended before it.
 	 * `work` must never wait for another transaction of this store: in a pool
 	 * of one server connection it would wait for its own.
+	 *
+	 * Each attempt waits for its connection in `lane` (see
+	 * {@link pgTransactionLane} and `sql-session-postgres-lanes.ts`).
 	 */
 	async #postgres<T>(
 		operation: PgOperation,
@@ -5928,14 +5951,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		work: (transaction: SqlSessionStorageTransaction, answers: readonly SqlSessionStorageResult[]) => Promise<T>,
 		after?: readonly string[],
 		onAttempt?: () => void,
+		lane: PgLane = pgTransactionLane(operation, mode),
 	): Promise<T> {
 		const opening = mode === "read" ? this.#openings.read : this.#openings.write;
 		let endedOnce = false;
 		let idleOnce = false;
 		for (let attempt = 1; ;) {
-			const reserving = this.#client.reserve?.();
-			if (!reserving) throw new Error(PG_NO_RESERVE);
-			const reserved = await reserving;
+			const reserved = await this.#reserve(lane);
 			// What a failure leaves of this attempt's transaction.
 			let state: PgTransactionState = "unopened";
 			let result: T;
@@ -6037,6 +6059,19 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
+	 * A connection of the client's pool for one transaction of `lane`: through
+	 * the pool's lane gate when the client says how many connections its pool
+	 * holds (`Bun.SQL` does), else in the pool's own order.
+	 */
+	async #reserve(lane: PgLane): Promise<SqlSessionStorageReservedConnection> {
+		const client = this.#client;
+		const reserve = client.reserve?.bind(client);
+		if (!reserve) throw new Error(PG_NO_RESERVE);
+		const gate = pgLaneGate(client);
+		return gate ? gate.reserve(lane, reserve) : reserve();
+	}
+
+	/**
 	 * Whether `err` is the error {@link #postgres} threw after its last
 	 * repairless attempt. Its operation exhausted {@link PG_REPAIR_RETRIES}
 	 * + 1 repairless attempts and closed their connections, so no retry of the store runs it
@@ -6088,8 +6123,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	#transaction(
 		operation: PgOperation,
 		work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
+		lane?: PgLane,
 	): Promise<void> {
-		if (this.#adapter === "postgres") return this.#retryConflicts(() => this.#postgres(operation, "write", work));
+		if (this.#adapter === "postgres") {
+			return this.#retryConflicts(() => this.#postgres(operation, "write", work, undefined, undefined, lane));
+		}
 		if (this.#adapter === "mysql") return this.#retryConflicts(() => this.#client.transaction(work));
 		return this.#exclusive(async () => {
 			await this.#client.unsafe("BEGIN IMMEDIATE");
@@ -7150,16 +7188,22 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 							new Bun.SHA256().update(bytes.subarray(range.start, range.start + range.bytes)).digest("hex"),
 						),
 					);
+		// A write that creates the session is part of opening it (see pgTransactionLane).
 		await this.#withBlobRefs(named, allowGone =>
-			this.#fencedTransaction("writeFull", fences, async transaction => {
-				this.#wrote(path);
-				await this.#replaceRow(transaction, path, mtimeMs, title, bytes.byteLength, expectedSize);
-				// A created session also drops parts orphaned under its path.
-				await this.#replaceParts(transaction, path, bytes, kept);
-				await this.#setIdRow(transaction, path, sid);
-				// The content is replaced whole, and so are its references: dropped only after the blob rows' locks.
-				await this.#addRefs(transaction, path, named, allowGone, true);
-			}),
+			this.#fencedTransaction(
+				"writeFull",
+				fences,
+				async transaction => {
+					this.#wrote(path);
+					await this.#replaceRow(transaction, path, mtimeMs, title, bytes.byteLength, expectedSize);
+					// A created session also drops parts orphaned under its path.
+					await this.#replaceParts(transaction, path, bytes, kept);
+					await this.#setIdRow(transaction, path, sid);
+					// The content is replaced whole, and so are its references: dropped only after the blob rows' locks.
+					await this.#addRefs(transaction, path, named, allowGone, true);
+				},
+				expectedSize === null ? "interactive" : undefined,
+			),
 		);
 	}
 
@@ -7201,9 +7245,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const stagingAt = (epochMs: number): string => `${prefix}${String(epochMs).padStart(STAGING_EPOCH_DIGITS, "0")}`;
 		const staging = `${stagingAt(now)}-${Snowflake.next()}`;
 		const fences = this.#fencesOf([path]);
+		// A write that creates the session is part of opening it (see pgTransactionLane): its staging, its swap
+		// and its cleanup alike.
+		const lane = expectedSize === null ? "interactive" : undefined;
 		const fenced = async (work: (transaction: SqlSessionStorageTransaction) => Promise<void>): Promise<void> => {
 			await this.#awaitClaims(fences);
-			await this.#fencedTransaction("writeFullStream", fences, work);
+			await this.#fencedTransaction("writeFullStream", fences, work, lane);
 		};
 		let landed = false;
 		try {
@@ -7297,7 +7344,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			try {
 				if (!(err instanceof SessionLeaseFenceTimeoutError)) await fenced(removeStaged);
 				// Another check would wait for the same lock. No other write names this staging path.
-				else if (landed) await this.#transaction("writeFullStream", removeStaged);
+				else if (landed) await this.#transaction("writeFullStream", removeStaged, lane);
 			} catch {
 				// The write's own failure is the one to report; the path's next full write removes this set once it is stale.
 			}
