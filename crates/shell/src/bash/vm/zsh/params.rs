@@ -391,7 +391,7 @@ impl Param {
 		// assignment binds is none (`x=2 f`, `PATH=$B f`: zsh sets the
 		// parameter itself and puts its value back after the call).
 		let bound =
-			self.scope.is_some() && !self.is_temp() && self.special.is_none_or(Special::is_plain);
+			self.scope.is_some() && self.special.is_none_or(Special::is_plain);
 		if bound || matches!(self.special, Some(Special::Comp(_))) || f.contains(PmFlags::LOCAL) {
 			s.push_str("-local");
 		}
