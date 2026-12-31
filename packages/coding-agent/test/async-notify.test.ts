@@ -344,6 +344,20 @@ describe("notify delivery", () => {
 		expect(manager.getAllJobs()).toEqual([]);
 	});
 
+	it("reports a matching line of an `async` command from its first output on", async () => {
+		const active = createSession();
+		const started = await bashFor(active).execute("async-notify", {
+			command: "echo 'ERROR at once'; until [ -e go ]; do sleep 0.05; done",
+			notify: "ERROR",
+			async: true,
+		});
+		const jobId = started.details?.async?.jobId;
+		if (!jobId) throw new Error("Expected a background job");
+		await until(() => notices(active.agent.state.messages).length > 0, "the match to reach the transcript");
+		expect(notices(active.agent.state.messages)[0].details?.reports).toEqual([report(jobId, ["ERROR at once"])]);
+		await active.waitForIdle();
+	}, 10_000);
+
 	it("ends a blocked wait with the match and injects it after the wait, the job still running", async () => {
 		manager.register("bash", "build", () => Promise.withResolvers<string>().promise, {
 			id: "build",

@@ -666,14 +666,17 @@ describe("openai-codex streaming", () => {
 		});
 	});
 
-	it("promotes a completed computer call on max-output truncation to tool use", async () => {
+	it.each([
+		["completed", "toolUse"],
+		["incomplete", "length"],
+	] as const)("ends a max-output truncation whose computer call ended %s at %s", async (status, stopReason) => {
 		const computerItem = {
 			type: "computer_call",
 			id: "item_computer",
 			call_id: "call_computer",
 			actions: [{ type: "screenshot" }],
 			pending_safety_checks: [],
-			status: "completed",
+			status,
 		};
 		const { result } = await runCodexSseEvents([
 			itemAdded(computerItem, 0),
@@ -688,7 +691,7 @@ describe("openai-codex streaming", () => {
 				},
 			},
 		]);
-		expect(result.stopReason).toBe("toolUse");
+		expect(result.stopReason).toBe(stopReason);
 	});
 
 	it.each([

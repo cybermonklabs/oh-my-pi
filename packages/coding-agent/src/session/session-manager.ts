@@ -2377,6 +2377,11 @@ export class SessionManager {
 	readonly #leftSessions = new Map<string, { file: string; mark: number }>();
 	/** The order mark of the latest leave recorded in {@link #leftSessions}; 0 before any. */
 	#leftSessionsMark = 0;
+	/**
+	 * The files of the sessions this manager left, which {@link close} waits for beside its own. {@link #leftSessions}
+	 * lacks some: it holds one file for each session id, and none that a restored state took back.
+	 */
+	#leftFiles = new Set<string>();
 	/** Ids this conversation had before {@link #moveOffSessionFile} gave it a new one; see {@link continuesSession}. */
 	#movedOffSessionIds: string[] = [];
 	/**
@@ -2942,6 +2947,7 @@ export class SessionManager {
 		}
 		if (this.#storedEntries) this.#storedEntries.file = map(this.#storedEntries.file);
 		for (const left of this.#leftSessions.values()) left.file = map(left.file);
+		this.#leftFiles = new Set([...this.#leftFiles].map(map));
 		if (this.#sessionFile === previousSessionFile) this.#notifyLocationListeners();
 		else this.#notifySessionFileChanged(previousSessionFile);
 	}
@@ -6827,6 +6833,9 @@ export class SessionManager {
 		this.#sessionDir = snapshot.sessionDir;
 		this.#sessionStorageDirs = snapshot.sessionStorageDirs;
 		this.#sessionFile = snapshot.sessionFile;
+		// The transcript of a refused adoption was never this manager's: its close waits for no write of it.
+		if (previousSessionFile && previousSessionFile !== this.#heldAdoptionFile)
+			this.#leftFiles.add(previousSessionFile);
 		// A refusal of the file the snapshot names still holds; one of another file says nothing of it.
 		if (this.#parentLeaseRefusedFile !== this.#sessionFile) this.#parentLeaseRefusedFile = undefined;
 		this.#latchArchiveRestoreNotice(snapshot.archiveRestoreNotice);
@@ -7124,6 +7133,7 @@ export class SessionManager {
 		};
 		await this.#setSessionFileClaiming(sessionFile, options?.claim, switched);
 		const left = switched.left;
+		if (left) this.#leftFiles.add(left.file);
 		if (left && this.#sessionId !== left.id) this.#recordLeftSession(left.id, left.file);
 		// The paths this switch left settle before it returns: the session left and each sibling or fork a move off it
 		// made, their writes and the releases of the claims that fence them. A drain of one path waits for that path
@@ -9810,8 +9820,8 @@ export class SessionManager {
 	 * sessions, so a content change it still owes is dropped, then sends the
 	 * sessions the same store refused and waits for those sends (see
 	 * {@link #sendRefusedSessions}). Waits until the store has no write queued
-	 * for this session or for a session this manager left
-	 * ({@link getLeftSessions}), their subagents' transcripts included, since
+	 * for this session or for a file this manager left
+	 * ({@link #leftFiles}), their subagents' transcripts included, since
 	 * the process may exit next; {@link flush} waits for this session alone.
 	 */
 	async close(): Promise<void> {
@@ -9911,10 +9921,7 @@ export class SessionManager {
 				if (!borrowedClaim) {
 					const closed = [...releasing].filter(file => file !== undefined);
 					if (this.#storage.drainSessions)
-						await this.#storage.drainSessions(() => [
-							...closed,
-							...this.getLeftSessions().map(left => left.file),
-						]);
+						await this.#storage.drainSessions(() => [...closed, ...this.#leftFiles]);
 					else
 						await this.#storage.drain().catch(error =>
 							logger.warn(
@@ -10795,6 +10802,7 @@ export class SessionManager {
 			return;
 		}
 		this.#leftSessions.set(id, { file, mark: ++this.#leftSessionsMark });
+		this.#leftFiles.add(file);
 	}
 
 	getSessionFile(): string | undefined {

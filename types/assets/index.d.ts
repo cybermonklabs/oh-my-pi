@@ -73,3 +73,31 @@ declare module "axe-core/axe.min.js" {
 	const content: string;
 	export default content;
 }
+
+// Eval prelude and MCP namespace scripts imported as text (coding-agent
+// src/*/prelude-definition.ts, src/mcp/eval-namespaces.ts).
+declare module "*/prelude.js" {
+	const content: string;
+	export default content;
+}
+
+declare module "*/eval-namespace.js" {
+	const content: string;
+	export default content;
+}
+
+// Touch-hook scripts imported as text (coding-agent src/eval/touch-hook/stage.ts).
+declare module "*/_omp_preload.cjs" {
+	const content: string;
+	export default content;
+}
+
+declare module "*/_omp_touch.cjs" {
+	const content: string;
+	export default content;
+}
+
+declare module "*/_omp_touch_worker.cjs" {
+	const content: string;
+	export default content;
+}

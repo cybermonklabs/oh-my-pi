@@ -836,6 +836,8 @@ class CodexStreamRuntime {
 	 * `length`.
 	 */
 	keysDisagree = false;
+	/** A call's item ended `incomplete`: the output limit cut the call. */
+	callCut = false;
 	/**
 	 * Most recently added open item for events that omit both `item_id` and
 	 * `output_index`. Always tracks the latest `output_item.added`, including
@@ -888,6 +890,7 @@ class CodexStreamRuntime {
 		this.pendingSummaryDeltas.clear();
 		this.closedToolCallKeys.clear();
 		this.keysDisagree = false;
+		this.callCut = false;
 		this.cutoffSummaries = createSequentialCutoffSummaryState();
 	}
 
@@ -2101,8 +2104,14 @@ async function openCodexWebSocketTransport(
 			});
 		const notification = websocketConnection.notifyHandshake(options?.onResponse, model);
 		if (notification) await notification;
+		const onWireRequest = options?.onWireRequest;
 		const eventStream = websocketConnection.streamRequest(
-			{ send: withCodexRoutingFieldsFirst(websocketRequest) },
+			{
+				send: withCodexRoutingFieldsFirst(websocketRequest),
+				onWire: onWireRequest
+					? (url, wireHeaders, payload) => onWireRequest("websocket", model, url, wireHeaders, payload)
+					: undefined,
+			},
 			timeouts,
 			requestSetup.requestSignal,
 			onSseEvent,
@@ -2787,6 +2796,7 @@ class CodexStreamProcessor {
 			runtime.closeOpenItem(entry);
 			for (const key of [itemId, callId]) if (key) runtime.closedToolCallKeys.add(key);
 			runtime.canSafelyReplayWebsocketOverSse = false;
+			if ("status" in item && item.status === "incomplete") runtime.callCut = true;
 			stream.push({ type: "toolcall_end", contentIndex: index, toolCall, partial: output });
 		};
 
@@ -2976,6 +2986,7 @@ class CodexStreamProcessor {
 		}
 
 		const shouldPromoteIncompleteToolUse =
+			!runtime.callCut &&
 			status === "incomplete" &&
 			incompleteReason === "max_output_tokens" &&
 			hasExecutableIncompleteResponsesToolCalls(output);
@@ -4121,7 +4132,11 @@ interface CodexWebSocketRequestTimeouts {
 
 /** What {@link CodexWebSocketConnection.streamRequest} puts on the wire before reading a response. */
 type CodexWebSocketExchange =
-	| { send: Record<string, unknown> }
+	| {
+			send: Record<string, unknown>;
+			/** Sees the request frame's exact message once the socket took it. */
+			onWire?: (url: string, headers: Record<string, string>, payload: string | Uint8Array) => void;
+	  }
 	/** Read the successor the server creates from accepted steering; nothing is sent. */
 	| { attachSteerIds: readonly string[] };
 

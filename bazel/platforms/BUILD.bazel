@@ -1,14 +1,21 @@
 # One platform per shipped pi_natives addon. linux platforms inherit the zig
 # libc-aware platforms so cc toolchain resolution pins glibc 2.17 (the shipped
 # portability floor) or musl; x86_64 platforms get -Ctarget-cpu=x86-64-v2 via
-# //crates/natives. darwin resolves against //bazel/toolchains/darwin on
-# linux hosts (the host Xcode toolchain on mac hosts), win32 against
-# //bazel/toolchains/msvc.
+# //crates/natives, except linux-x64-modern, whose //bazel/variants:modern
+# constraint selects -Ctarget-cpu=x86-64-v3 there. darwin resolves against
+# //bazel/toolchains/darwin on linux hosts (the host Xcode toolchain on mac
+# hosts), win32 against //bazel/toolchains/msvc.
 
 package(default_visibility = ["//visibility:public"])
 
 platform(
     name = "linux-x64",
+    parents = ["@zig_sdk//libc_aware/platform:linux_amd64_gnu.2.17"],
+)
+
+platform(
+    name = "linux-x64-modern",
+    constraint_values = ["//bazel/variants:modern"],
     parents = ["@zig_sdk//libc_aware/platform:linux_amd64_gnu.2.17"],
 )
 

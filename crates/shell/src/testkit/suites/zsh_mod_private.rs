@@ -15,13 +15,13 @@ fn check(src: &str, out: &str, err: &str, status: i32) {
 
 #[test]
 fn unload_and_reload() {
-	check(r#"(zmodload -u zsh/param/private && zmodload zsh/param/private)"#, r#""#, r#""#, 0);
+	check(r"(zmodload -u zsh/param/private && zmodload zsh/param/private)", r"", r"", 0);
 }
 
 #[test]
 fn basic_scope_hiding() {
 	check(
-		r#"zmodload zsh/param/private
+		r"zmodload zsh/param/private
 typeset scalar_test=toplevel
 () {
  print $scalar_test
@@ -30,13 +30,13 @@ typeset scalar_test=toplevel
  unset scalar_test
  print $+scalar_test
 }
-print $scalar_test"#,
-		r#"toplevel
+print $scalar_test",
+		r"toplevel
 local scalar_test
 0
 toplevel
-"#,
-		r#""#,
+",
+		r"",
 		0,
 	);
 }
@@ -44,19 +44,19 @@ toplevel
 #[test]
 fn enter_and_exit_a_scope() {
 	check(
-		r#"zmodload zsh/param/private
+		r"zmodload zsh/param/private
 typeset scalar_test=toplevel
 print $scalar_test
 () {
  private scalar_test=function
  print $scalar_test
 }
-print $scalar_test"#,
-		r#"toplevel
+print $scalar_test",
+		r"toplevel
 function
 toplevel
-"#,
-		r#""#,
+",
+		r"",
 		0,
 	);
 }
@@ -64,7 +64,7 @@ toplevel
 #[test]
 fn variable_defined_only_in_scope() {
 	check(
-		r#"zmodload zsh/param/private
+		r"zmodload zsh/param/private
 print $+unset_test
 () {
  private unset_test
@@ -72,13 +72,13 @@ print $+unset_test
  unset_test=setme
  print $unset_test
 }
-print $+unset_test"#,
-		r#"0
+print $+unset_test",
+		r"0
 local unset_test
 setme
 0
-"#,
-		r#""#,
+",
+		r"",
 		0,
 	);
 }
@@ -86,7 +86,7 @@ setme
 #[test]
 fn nested_scope_with_different_type() {
 	check(
-		r#"zmodload zsh/param/private
+		r"zmodload zsh/param/private
 typeset -a array_test=(top level)
 () {
  local -Pa array_test=(in function)
@@ -96,12 +96,12 @@ typeset -a array_test=(top level)
  }
  print $array_test
 }
-print $array_test"#,
-		r#"local array_test
+print $array_test",
+		r"local array_test
 in function
 top level
-"#,
-		r#""#,
+",
+		r"",
 		0,
 	);
 }
@@ -109,15 +109,15 @@ top level
 #[test]
 fn type_of_private_may_not_be_changed_by_assignment() {
 	check(
-		r#"zmodload zsh/param/private
+		r"zmodload zsh/param/private
 typeset -a array_test=(top level)
 () {
  private array_test
  array_test=(in function)
-}"#,
-		r#""#,
-		r#"(anon):2: array_test: attempt to assign array value to non-array
-"#,
+}",
+		r"",
+		r"(anon):2: array_test: attempt to assign array value to non-array
+",
 		1,
 	);
 }
@@ -125,15 +125,15 @@ typeset -a array_test=(top level)
 #[test]
 fn associative_array_fields_may_not_be_private() {
 	check(
-		r#"zmodload zsh/param/private
+		r"zmodload zsh/param/private
 typeset -A hash_test=(top level)
 () {
  setopt localoptions noglob
  private hash_test[top]
-}"#,
-		r#""#,
-		r#"(anon):private:2: hash_test[top]: can't create local array elements
-"#,
+}",
+		r"",
+		r"(anon):private:2: hash_test[top]: can't create local array elements
+",
 		1,
 	);
 }
@@ -141,17 +141,17 @@ typeset -A hash_test=(top level)
 #[test]
 fn tied_params_may_not_be_private() {
 	check(
-		r#"zmodload zsh/param/private
+		r"zmodload zsh/param/private
 () {
  private path
 }
 () {
  private PATH
-}"#,
-		r#""#,
-		r#"(anon):private:1: can't change scope of existing param: path
+}",
+		r"",
+		r"(anon):private:1: can't change scope of existing param: path
 (anon):private:1: can't change scope of existing param: PATH
-"#,
+",
 		1,
 	);
 }
@@ -159,14 +159,14 @@ fn tied_params_may_not_be_private() {
 #[test]
 fn privates_may_hide_tied_parameters() {
 	check(
-		r#"zmodload zsh/param/private
+		r"zmodload zsh/param/private
 () {
  private -h path
  print X$path
-}"#,
-		r#"X
-"#,
-		r#""#,
+}",
+		r"X
+",
+		r"",
 		0,
 	);
 }
@@ -174,7 +174,7 @@ fn privates_may_hide_tied_parameters() {
 #[test]
 fn private_hides_value_from_surrounding_scope() {
 	check(
-		r#"zmodload zsh/param/private
+		r"zmodload zsh/param/private
 typeset -a hash_test=(top level)
 typeset -p hash_test
 inner () {
@@ -187,14 +187,14 @@ outer () {
  inner
 }
 outer
-print ${(kv)hash_test}"#,
-		r#"typeset -a hash_test=( top level )
+print ${(kv)hash_test}",
+		r"typeset -a hash_test=( top level )
 hash_test=( [in]=function )
 typeset -g -a hash_test=( top level )
 array top level
 top level
-"#,
-		r#""#,
+",
+		r"",
 		0,
 	);
 }
@@ -202,14 +202,14 @@ top level
 #[test]
 fn private_cannot_be_redeclared_as_local() {
 	check(
-		r#"zmodload zsh/param/private
+		r"zmodload zsh/param/private
 () {
  private -a array_test
  local array_test=scalar
-}"#,
-		r#""#,
-		r#"(anon):local:2: array_test: inconsistent type for assignment
-"#,
+}",
+		r"",
+		r"(anon):local:2: array_test: inconsistent type for assignment
+",
 		1,
 	);
 }
@@ -217,14 +217,14 @@ fn private_cannot_be_redeclared_as_local() {
 #[test]
 fn local_cannot_be_redeclared_as_private() {
 	check(
-		r#"zmodload zsh/param/private
+		r"zmodload zsh/param/private
 () {
  local hash_test=scalar
  private -A hash_test
-}"#,
-		r#""#,
-		r#"(anon):private:2: can't change scope of existing param: hash_test
-"#,
+}",
+		r"",
+		r"(anon):private:2: can't change scope of existing param: hash_test
+",
 		1,
 	);
 }
@@ -232,7 +232,7 @@ fn local_cannot_be_redeclared_as_private() {
 #[test]
 fn exported_private_behaves_like_a_local() {
 	check(
-		r#"zmodload zsh/param/private
+		r"zmodload zsh/param/private
 inner () {
  print $+scalar_test ${(t)scalar_test}
 }
@@ -240,11 +240,11 @@ inner () {
  private -x scalar_test=whaat
  inner
  print Y $scalar_test ${(t)scalar_test}
-}"#,
-		r#"0
+}",
+		r"0
 Y whaat scalar-local-export-hide-special
-"#,
-		r#""#,
+",
+		r"",
 		0,
 	);
 }
@@ -252,7 +252,7 @@ Y whaat scalar-local-export-hide-special
 #[test]
 fn exported_private_arrays_do_not_export() {
 	check(
-		r#"zmodload zsh/param/private
+		r"zmodload zsh/param/private
 inner () {
  typeset -p array_test
 }
@@ -260,11 +260,11 @@ inner () {
  local -Pax array_test=(whaat)
  print Y $array_test
  inner
-}"#,
-		r#"Y whaat
-"#,
-		r#"inner:typeset:1: no such variable: array_test
-"#,
+}",
+		r"Y whaat
+",
+		r"inner:typeset:1: no such variable: array_test
+",
 		1,
 	);
 }
@@ -272,7 +272,7 @@ inner () {
 #[test]
 fn export_does_not_change_scope() {
 	check(
-		r#"zmodload zsh/param/private
+		r"zmodload zsh/param/private
 inner () {
  print $+scalar_test
 }
@@ -284,12 +284,12 @@ inner () {
   print $+scalar_test
  }
  print Y $scalar_test ${(t)scalar_test}
-}"#,
-		r#"0
+}",
+		r"0
 0
 Y whaat scalar-local-export-hide-special
-"#,
-		r#""#,
+",
+		r"",
 		0,
 	);
 }
@@ -297,7 +297,7 @@ Y whaat scalar-local-export-hide-special
 #[test]
 fn not_visible_in_anonymous_functions_1() {
 	check(
-		r#"zmodload zsh/param/private
+		r"zmodload zsh/param/private
 typeset -A hash_test=(top level)
 () {
  local -PA hash_test=(in function)
@@ -306,12 +306,12 @@ typeset -A hash_test=(top level)
  }
  print Y ${(kv)hash_test}
 }
-print ${(kv)hash_test}"#,
-		r#"X top level
+print ${(kv)hash_test}",
+		r"X top level
 Y in function
 top level
-"#,
-		r#""#,
+",
+		r"",
 		0,
 	);
 }
@@ -319,7 +319,7 @@ top level
 #[test]
 fn not_visible_in_anonymous_functions_2() {
 	check(
-		r#"zmodload zsh/param/private
+		r"zmodload zsh/param/private
 typeset -A hash_test=(top level)
 () {
  local -PA hash_test=(in function)
@@ -329,12 +329,12 @@ typeset -A hash_test=(top level)
  }
  print Y ${(kv)hash_test}
 }
-print ${(okv)hash_test}"#,
-		r#"X top level
+print ${(okv)hash_test}",
+		r"X top level
 Y in function
 deeper in level top
-"#,
-		r#""#,
+",
+		r"",
 		0,
 	);
 }
@@ -342,7 +342,7 @@ deeper in level top
 #[test]
 fn not_visible_in_anonymous_functions_3() {
 	check(
-		r#"zmodload zsh/param/private
+		r"zmodload zsh/param/private
 typeset -A hash_test=(top level)
 () {
  local -Pa array_test=(in function)
@@ -358,12 +358,12 @@ typeset -A hash_test=(top level)
  }
  print Y ${(kv)hash_test} Z $array_test
 }
-print ${(kv)hash_test} ${(t)array_test}"#,
-		r#"X top level
+print ${(kv)hash_test} ${(t)array_test}",
+		r"X top level
 array_test not set
-"#,
-		r#"(anon):4: array_test: can't change parameter attribute
-"#,
+",
+		r"(anon):4: array_test: can't change parameter attribute
+",
 		1,
 	);
 }
@@ -371,7 +371,7 @@ array_test not set
 #[test]
 fn not_visible_in_anonymous_functions_4() {
 	check(
-		r#"zmodload zsh/param/private
+		r"zmodload zsh/param/private
 typeset -a array_test
 typeset -A hash_test=(top level)
 () {
@@ -384,12 +384,12 @@ typeset -A hash_test=(top level)
  }
  print Y ${(kv)hash_test} Z $array_test
 }
-print ${(kv)hash_test} $array_test"#,
-		r#"X top level
+print ${(kv)hash_test} $array_test",
+		r"X top level
 Y in function Z in function
 even deeper even deeper
-"#,
-		r#""#,
+",
+		r"",
 		0,
 	);
 }
@@ -397,7 +397,7 @@ even deeper even deeper
 #[test]
 fn not_visible_in_anonymous_functions_5() {
 	check(
-		r#"zmodload zsh/param/private
+		r"zmodload zsh/param/private
 typeset -A hash_test=(top level)
 () {
  local -PA hash_test=(in function)
@@ -407,12 +407,12 @@ typeset -A hash_test=(top level)
  }
  print Y ${(kv)hash_test}
 }
-print ${(t)hash_test} ${(kv)hash_test}"#,
-		r#"X top level
+print ${(t)hash_test} ${(kv)hash_test}",
+		r"X top level
 Y
 
-"#,
-		r#""#,
+",
+		r"",
 		0,
 	);
 }
@@ -420,11 +420,11 @@ Y
 #[test]
 fn special_parameters_cannot_be_made_private() {
 	check(
-		r#"zmodload zsh/param/private
-( () { private SECONDS } )"#,
-		r#""#,
-		r#"(anon):private: can't change scope of existing param: SECONDS
-"#,
+		r"zmodload zsh/param/private
+( () { private SECONDS } )",
+		r"",
+		r"(anon):private: can't change scope of existing param: SECONDS
+",
 		1,
 	);
 }
@@ -432,11 +432,11 @@ fn special_parameters_cannot_be_made_private() {
 #[test]
 fn private_may_hide_a_special() {
 	check(
-		r#"zmodload zsh/param/private
-() { private -h SECONDS; SECONDS=5; print $SECONDS ${(t)SECONDS} }"#,
-		r#"5 scalar-local-hide-special
-"#,
-		r#""#,
+		r"zmodload zsh/param/private
+() { private -h SECONDS; SECONDS=5; print $SECONDS ${(t)SECONDS} }",
+		r"5 scalar-local-hide-special
+",
+		r"",
 		0,
 	);
 }
@@ -444,7 +444,7 @@ fn private_may_hide_a_special() {
 #[test]
 fn nested_assignment_creating_a_global_fails() {
 	check(
-		r#"zmodload zsh/param/private
+		r"zmodload zsh/param/private
 f() {
  x=1
 }
@@ -453,10 +453,10 @@ g() {
  f
  echo $x
 }
-g; echo ${x-unset}"#,
-		r#""#,
-		r#"f:1: x: can't change parameter attribute
-"#,
+g; echo ${x-unset}",
+		r"",
+		r"f:1: x: can't change parameter attribute
+",
 		1,
 	);
 }
@@ -464,7 +464,7 @@ g; echo ${x-unset}"#,
 #[test]
 fn nested_typeset_g_fails() {
 	check(
-		r#"zmodload zsh/param/private
+		r"zmodload zsh/param/private
 f() {
  typeset -g x=5
 }
@@ -472,10 +472,10 @@ g() {
  private x=2
  f
 }
-g"#,
-		r#""#,
-		r#"f:1: x: can't change parameter attribute
-"#,
+g",
+		r"",
+		r"f:1: x: can't change parameter attribute
+",
 		1,
 	);
 }
@@ -483,19 +483,19 @@ g"#,
 #[test]
 fn redeclaring_a_private_fails() {
 	check(
-		r#"zmodload zsh/param/private
+		r"zmodload zsh/param/private
 g() {
  private x=2
  private x
  private y z=3 x
  print $? $x ${(t)y} ${(t)z}
 }
-g"#,
-		r#"1 2 scalar-local-hide-special scalar-local-hide-special
-"#,
-		r#"g:private:2: can't change scope of existing param: x
+g",
+		r"1 2 scalar-local-hide-special scalar-local-hide-special
+",
+		r"g:private:2: can't change scope of existing param: x
 g:private:3: can't change scope of existing param: x
-"#,
+",
 		0,
 	);
 }
@@ -503,17 +503,17 @@ g:private:3: can't change scope of existing param: x
 #[test]
 fn assignment_to_unset_private_fails() {
 	check(
-		r#"zmodload zsh/param/private
+		r"zmodload zsh/param/private
 () {
  private x=1
  unset x
  print ${+x}
  x=2
-}"#,
-		r#"0
-"#,
-		r#"(anon):4: x: can't change parameter attribute
-"#,
+}",
+		r"0
+",
+		r"(anon):4: x: can't change parameter attribute
+",
 		1,
 	);
 }
@@ -521,7 +521,7 @@ fn assignment_to_unset_private_fails() {
 #[test]
 fn listings_of_a_private() {
 	check(
-		r#"zmodload zsh/param/private
+		r"zmodload zsh/param/private
 () {
  private x=1
  print ${(t)x}
@@ -531,14 +531,14 @@ fn listings_of_a_private() {
  local x=3
  print $x
  typeset -i x
-}"#,
-		r#"scalar-local-hide-special
+}",
+		r"scalar-local-hide-special
 x=1
 local x
 3
-"#,
-		r#"(anon):typeset:8: x: can't change type of a special parameter
-"#,
+",
+		r"(anon):typeset:8: x: can't change type of a special parameter
+",
 		1,
 	);
 }
@@ -546,13 +546,13 @@ local x
 #[test]
 fn bad_option_t() {
 	check(
-		r#"zmodload zsh/param/private
+		r"zmodload zsh/param/private
 () {
  private -T A a
-}"#,
-		r#""#,
-		r#"(anon):1: bad option: -T
-"#,
+}",
+		r"",
+		r"(anon):1: bad option: -T
+",
 		1,
 	);
 }
@@ -560,16 +560,16 @@ fn bad_option_t() {
 #[test]
 fn top_level_private_is_global() {
 	check(
-		r#"zmodload zsh/param/private
+		r"zmodload zsh/param/private
 private x=1; print $x; typeset -p x
 setopt warncreateglobal
-private y=2; print $y"#,
-		r#"1
+private y=2; print $y",
+		r"1
 typeset x=1
 2
-"#,
-		r#"zsh:private:4: invalid local scope, using globals
-"#,
+",
+		r"zsh:private:4: invalid local scope, using globals
+",
 		0,
 	);
 }
@@ -577,10 +577,10 @@ typeset x=1
 #[test]
 fn local_p_needs_the_module() {
 	check(
-		r#"() { local -P x=1 }"#,
-		r#""#,
-		r#"(anon):local: bad option: -P
-"#,
+		r"() { local -P x=1 }",
+		r"",
+		r"(anon):local: bad option: -P
+",
 		1,
 	);
 }
@@ -588,15 +588,15 @@ fn local_p_needs_the_module() {
 #[test]
 fn local_p_after_loading() {
 	check(
-		r#"zmodload zsh/param/private
+		r"zmodload zsh/param/private
 () {
  local -P x=1
  local y=2
  print ${(t)x} ${(t)y}
-}"#,
-		r#"scalar-local-hide-special scalar-local
-"#,
-		r#""#,
+}",
+		r"scalar-local-hide-special scalar-local
+",
+		r"",
 		0,
 	);
 }
@@ -604,15 +604,15 @@ fn local_p_after_loading() {
 #[test]
 fn plus_declares_plain_locals() {
 	check(
-		r#"zmodload zsh/param/private
+		r"zmodload zsh/param/private
 x=1
 () {
  private + x
  print ${(t)x}
-}"#,
-		r#"scalar-local
-"#,
-		r#""#,
+}",
+		r"scalar-local
+",
+		r"",
 		0,
 	);
 }
@@ -620,7 +620,7 @@ x=1
 #[test]
 fn outer_global_seen_and_set_from_nested() {
 	check(
-		r#"zmodload zsh/param/private
+		r"zmodload zsh/param/private
 a=top
 f() {
  print $a
@@ -631,12 +631,12 @@ g() {
  f
  print $a
 }
-g; print $a"#,
-		r#"top
+g; print $a",
+		r"top
 mine
 changed
-"#,
-		r#""#,
+",
+		r"",
 		0,
 	);
 }
@@ -644,13 +644,13 @@ changed
 #[test]
 fn not_an_identifier() {
 	check(
-		r#"zmodload zsh/param/private
+		r"zmodload zsh/param/private
 () {
  private 1x
-}"#,
-		r#""#,
-		r#"(anon):private:1: not an identifier: 1x
-"#,
+}",
+		r"",
+		r"(anon):private:1: not an identifier: 1x
+",
 		1,
 	);
 }
@@ -665,10 +665,10 @@ eval "() {
  print \$a \${(t)a} \$b \${(kv)h} \${(t)h}
 }"
 eval "private c=(3 4)"; print $c ${(t)c}"#,
-		r#"1 2 array-local-hide-special x k v association-local-hide-special
+		r"1 2 array-local-hide-special x k v association-local-hide-special
 3 4 array
-"#,
-		r#""#,
+",
+		r"",
 		0,
 	);
 }
@@ -676,10 +676,10 @@ eval "private c=(3 4)"; print $c ${(t)c}"#,
 #[test]
 fn no_reserved_word_before_loading() {
 	check(
-		r#"private a=(1 2)"#,
-		r#""#,
-		r#"zsh:1: unknown file attribute: 1
-"#,
+		r"private a=(1 2)",
+		r"",
+		r"zsh:1: unknown file attribute: 1
+",
 		1,
 	);
 }

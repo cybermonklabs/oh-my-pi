@@ -5,8 +5,10 @@ import { memoryNoticeErrorText } from "../memory-backend/messages";
 import { findPersistedRecall, persistRecall, withdrawRecall } from "../memory-backend/recall-entry";
 import type { MemoryPromptPreparation } from "../memory-backend/types";
 import type { AgentSession } from "../session/agent-session";
+import { endpointUrlWithoutCredentials } from "../utils/endpoint-url";
 import { type BankScope, ensureBankExists, type HindsightBankSet } from "./bank";
-import type { HindsightClientApi, MentalModelSummary, RetainResponse } from "./client";
+import type { HindsightClientApi, MentalModelSummary, RecallOptions, RecallResponse, RetainResponse } from "./client";
+import { HindsightAppendRetainer, type RetainTextMask } from "./append-retain";
 import type { HindsightConfig } from "./config";
 import {
 	composeRecallQuery,
@@ -14,8 +16,10 @@ import {
 	HINDSIGHT_RECALL_MAX_QUERY_TOKENS,
 	type HindsightMessage,
 	prepareRetentionTranscript,
+	recallIncludeOptions,
 	sliceLastTurnsByUserBoundary,
 	truncateRecallQuery,
+	withRecallReferences,
 } from "./content";
 import {
 	ensureMentalModels,
@@ -32,6 +36,7 @@ import {
 	type TranscriptReceipt,
 	type TranscriptRetain,
 } from "./outbox";
+import { RecallFailureWait, type RecallWait, recallSkippedNotice } from "./recall-wait";
 
 /** `notice` source of Hindsight recall/retain failures; print mode writes these to stderr. */
 export const HINDSIGHT_NOTICE_SOURCE = "Hindsight";
@@ -55,9 +60,9 @@ interface RecallOutcome {
 	ok: boolean;
 }
 /**
- * What a subagent alias reads from its parent state: the routing it copies and the
- * snippets the developer prompt shows. A subagent worker holds a remote implementation
- * whose client and bank set are main's live ones.
+ * What a subagent alias reads from its parent state: the routing it copies, the snippets
+ * the developer prompt shows, and the recall pause it shares. A subagent worker holds a
+ * remote implementation whose client, bank set and recall pause are main's live ones.
  */
 export interface HindsightSessionStateApi {
 	readonly client: HindsightClientApi;
@@ -69,6 +74,11 @@ export interface HindsightSessionStateApi {
 	readonly banksSet: HindsightBankSet;
 	readonly lastRecallSnippet?: string;
 	readonly mentalModelsSnippet?: string;
+	/**
+	 * The pause after a failed automatic recall, which this state and its subagent aliases
+	 * share. An alias of a parent without one keeps a pause of its own.
+	 */
+	readonly recallWait?: RecallWait;
 }
 
 export interface HindsightSessionStateOptions {
@@ -85,13 +95,20 @@ export interface HindsightSessionStateOptions {
 	config: HindsightConfig;
 	session: AgentSession;
 	banksSet: HindsightBankSet;
+	/**
+	 * The mask the session store applies now, or null while it masks nothing. Each transcript retain
+	 * sends its text masked with it. Unset: the text goes as the session holds it.
+	 */
+	storeMask?: () => RetainTextMask | null;
 	lastRetainedTurn?: number;
 	hasRecalledForFirstTurn?: boolean;
 	/**
 	 * When set, this entry is a subagent alias that reuses the parent's bank,
-	 * scope, config, client, and banksSet. Aliases skip auto-recall and
-	 * auto-retain — those run on the parent only — but the recall/retain/reflect
-	 * tools resolve via the alias so they persist to the same bank as the parent.
+	 * scope, config, client, and banksSet. Aliases run no first-turn recall and
+	 * no auto-retain — those run on the parent only — and their compaction
+	 * recall shares the parent's pause after a failed recall. The
+	 * recall/retain/reflect tools resolve via the alias so they persist to the
+	 * same bank as the parent.
 	 */
 	aliasOf?: HindsightSessionStateApi;
 }
@@ -446,6 +463,12 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	// or silently retaining nothing forever. Hashing is orders of magnitude
 	// cheaper than the re-formatting this cache avoids.
 	#lastRetainedPrefixKey: string = "";
+	/**
+	 * Bumped by each change of the transcript the retention tracking follows: a session id set and a conversation
+	 * reset. A retain sent under an earlier value records neither the transcript cache nor the retain position
+	 * (`lastRetainedTurn`) when it returns: those belong to the transcript the change set up.
+	 */
+	#retentionGeneration = 0;
 	/** In-flight transcript retain run; see {@link #requestRetain}. */
 	#retainRun?: Promise<void>;
 	/** Retain requested while {@link #retainRun} is in flight; the strongest request wins. */
@@ -462,6 +485,10 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	#recallGeneration = 0;
 	/** Counts adopted first-turn recalls, so a give-back leaves a recall adopted after it in place. */
 	#recallAdoptions = 0;
+	/** Pause after a failed automatic recall (`hindsight.recallCooldownMs`); an alias holds its parent's. */
+	readonly recallWait: RecallWait;
+	/** The failure record whose first skip this state already announced. */
+	#shownFailureId: number | undefined;
 	/** Cached `<mental_models>` block injected into developer instructions. */
 	mentalModelsSnippet?: string;
 	/** When the current bootstrap/boundary load settled; gates the first-turn race. */
@@ -480,9 +507,13 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	/** Failures already shown, as `<id> <failure time>`. Kept across `/new`: the user has seen them. */
 	readonly #warnedMentalModelFailures = new Set<string>();
 	unsubscribe?: () => void;
-	/** Alias states delegate persistence config to a primary parent state. */
+	/** Alias states delegate persistence config to a primary parent state and share its recall pause. */
 	aliasOf?: HindsightSessionStateApi;
 	readonly retainQueue: HindsightRetainQueue;
+	/** The `append` mode's retains ({@link HindsightAppendRetainer}). */
+	readonly #appendRetainer: HindsightAppendRetainer;
+	/** See {@link HindsightSessionStateOptions.storeMask}. */
+	readonly storeMask: () => RetainTextMask | null;
 
 	constructor(options: HindsightSessionStateOptions) {
 		this.sessionId = options.sessionId;
@@ -494,6 +525,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.config = options.config;
 		this.session = options.session;
 		this.banksSet = options.banksSet;
+		this.recallWait = options.aliasOf?.recallWait ?? new RecallFailureWait(this.config.recallCooldownMs);
 		this.lastRetainedTurn = options.lastRetainedTurn ?? 0;
 		this.#lastRetainedMessageIndex = 0;
 		this.#cachedTranscript = "";
@@ -501,6 +533,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.hasRecalledForFirstTurn = options.hasRecalledForFirstTurn ?? false;
 		this.aliasOf = options.aliasOf;
 		this.retainQueue = new HindsightRetainQueue(this, options.agentDir ?? getAgentDir());
+		this.storeMask = options.storeMask ?? (() => null);
+		this.#appendRetainer = new HindsightAppendRetainer(this, kind => void this.#requestRetain(kind));
 		this.#turnsAtTrackingStart = this.#currentUserTurns();
 	}
 
@@ -515,13 +549,17 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	setSessionId(sessionId: string): void {
 		if (this.sessionId !== sessionId) this.#recallGeneration++;
 		this.sessionId = sessionId;
+		this.#retentionGeneration++;
 		this.#lastRetainedMessageIndex = 0;
 		this.#cachedTranscript = "";
 		this.#lastRetainedPrefixKey = "";
+		// AgentSession rekeys right after a fork or a branch: the copy takes its source's append position.
+		this.#appendRetainer.noteSession();
 	}
 
 	resetConversationTracking(): void {
 		this.#recallGeneration++;
+		this.#retentionGeneration++;
 		this.lastRetainedTurn = 0;
 		this.hasRecalledForFirstTurn = false;
 		this.lastRecallSnippet = undefined;
@@ -529,6 +567,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.#cachedTranscript = "";
 		this.#lastRetainedPrefixKey = "";
 		this.#turnsAtTrackingStart = this.#currentUserTurns();
+		this.#appendRetainer.noteSession();
 	}
 
 	/**
@@ -560,10 +599,18 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		await this.retainQueue.flush();
 	}
 
+	/**
+	 * The automatic recall, of the first turn and of compaction. It records the outcome in
+	 * {@link recallWait}: an answer ends the pause. A failure of the current generation starts
+	 * a pause, or a doubled one when an earlier pause has ended; a failure while a pause runs
+	 * changes nothing. Aborted or superseded recalls record nothing. The `recall` tool calls
+	 * the client directly and does not use it.
+	 */
 	async recallForContext(query: string, signal?: AbortSignal): Promise<RecallOutcome> {
 		const generation = this.#recallGeneration;
+		let context: string | null = null;
 		try {
-			const response = await this.client.recall(this.bankId, query, {
+			const response = await this.#recall(query, {
 				budget: this.config.recallBudget,
 				maxTokens: this.config.recallMaxTokens,
 				types: this.config.recallTypes.length > 0 ? this.config.recallTypes : undefined,
@@ -571,27 +618,53 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				tagsMatch: this.recallTagsMatch,
 				signal,
 			});
-			if (signal?.aborted) return { context: null, ok: false };
+			if (signal?.aborted || this.#recallGeneration !== generation) return { context: null, ok: false };
 			const results = response.results ?? [];
-			if (results.length === 0) return { context: null, ok: true };
-			const formatted = formatMemories(results);
-			const block = `<memories>\n${this.config.recallPromptPreamble}\n\n${formatted}\n</memories>`;
-			return { context: block, ok: true };
+			if (results.length > 0) {
+				const formatted = formatMemories(results);
+				context = `<memories>\n${this.config.recallPromptPreamble}\n\n${formatted}\n</memories>`;
+			}
 		} catch (err) {
 			// A cancelled turn (Esc) is not a failure.
 			if (signal?.aborted) return { context: null, ok: false };
 			const errorText = err instanceof Error ? err.message : String(err);
-			logger.warn("Hindsight: recall failed", { bankId: this.bankId, error: errorText });
 			// A conversation reset or session switch since the request makes its failure stale.
-			if (this.#recallGeneration === generation) {
-				this.session.emitNotice(
-					"warning",
-					`Memory recall failed: ${memoryNoticeErrorText(errorText)}`,
-					HINDSIGHT_NOTICE_SOURCE,
-				);
+			const failure = this.#recallGeneration === generation ? memoryNoticeErrorText(errorText) : undefined;
+			const retryAt = failure !== undefined ? this.recallWait.record({ ok: false, failure }) : undefined;
+			const retryAfter = retryAt !== undefined ? new Date(retryAt).toISOString() : undefined;
+			logger.warn("Hindsight: recall failed", { bankId: this.bankId, error: errorText, retryAfter });
+			if (failure !== undefined) {
+				this.session.emitNotice("warning", `Memory recall failed: ${failure}`, HINDSIGHT_NOTICE_SOURCE);
 			}
 			return { context: null, ok: false };
 		}
+		// Outside the `try`, so nothing the record does reads as a failed recall.
+		this.recallWait.record({ ok: true });
+		return { context, ok: true };
+	}
+
+	/**
+	 * Whether an automatic recall waits out a recent failure. The first skip of each failure
+	 * record logs and notifies in this state's session, later ones stay quiet; an alias
+	 * shares the record but announces its first skip in its own session.
+	 */
+	#skipRecallAfterFailure(): boolean {
+		const skip = this.recallWait.skip();
+		if (!skip) return false;
+		if (skip.failure.id !== this.#shownFailureId) {
+			const now = Date.now();
+			const cause = skip.failure.error;
+			logger.warn("Hindsight: recall skipped after a recent failure", {
+				bankId: this.bankId,
+				failedAt: new Date(skip.failure.at).toISOString(),
+				retryAfter: new Date(skip.retryAt).toISOString(),
+				failures: skip.failure.failures,
+				error: cause,
+			});
+			this.session.emitNotice("warning", recallSkippedNotice(skip.retryAt, cause, now), HINDSIGHT_NOTICE_SOURCE);
+			this.#shownFailureId = skip.failure.id;
+		}
+		return true;
 	}
 
 	#sessionSourceTimestamp(): Date | undefined {
@@ -605,6 +678,17 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	}
 
 	/**
+	 * A recall of this state's bank that, with `hindsight.recallReferenceKeys`, asks for the source
+	 * facts and gives each memory its reference ({@link withRecallReferences}).
+	 */
+	async #recall(query: string, options: RecallOptions): Promise<RecallResponse> {
+		const keys = this.config.recallReferenceKeys;
+		const include = recallIncludeOptions(keys);
+		const response = await this.client.recall(this.bankId, query, include ? { ...options, include } : options);
+		return withRecallReferences(response, keys);
+	}
+
+	/**
 	 * Sends the transcript. `windowTurns` sizes the chunk in `last-turn` mode (default
 	 * `retainEveryNTurns + retainOverlapTurns`); `signal` cancels a retain that has not
 	 * been sent yet. `persist` marks the session-end remaining-turn retain: its payload
@@ -612,7 +696,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * document, so a shutdown deadline cannot drop it. `full-session` keeps its one
 	 * session document, and every delivered send drops any pending snapshot of it;
 	 * `last-turn` keys the document by the turns it covers, so a replay cannot
-	 * overwrite a snapshot of a different turn range.
+	 * overwrite a snapshot of a different turn range. A session id set or conversation
+	 * reset while it is sent leaves the transcript cache as that change set it.
 	 */
 	async retainSession(
 		messages: HindsightMessage[],
@@ -622,6 +707,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			persist?: { firstTurn: number; lastTurn: number };
 		} = {},
 	): Promise<void> {
+		const generation = this.#retentionGeneration;
 		const retainedAt = new Date();
 		const sourceTimestamp = this.#sessionSourceTimestamp() ?? retainedAt;
 		const retainFullWindow = this.config.retainMode === "full-session";
@@ -665,6 +751,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			if (!windowTranscript) return;
 			transcript = windowTranscript;
 		}
+		// The bank, and the outbox copy, hold no value the session store masks; the cache keeps the text as read.
+		transcript = this.storeMask()?.maskText(transcript) ?? transcript;
 
 		const { conversationTags } = this.config;
 		const tags = conversationTags.length
@@ -728,7 +816,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		// nor start before the discard; until then its drains defer.
 		if (retainFullWindow) await this.retainQueue.deliverExclusively(send);
 		else await send();
-		if (nextCachedTranscript !== undefined) {
+		if (nextCachedTranscript !== undefined && generation === this.#retentionGeneration) {
 			this.#cachedTranscript = nextCachedTranscript;
 			// prefixKey hashes [0, hashedThrough) of this same snapshot; extend it instead of rehashing from 0.
 			this.#lastRetainedPrefixKey = extendRetentionPrefixKey(prefixKey, messages, hashedThrough, messages.length);
@@ -784,8 +872,21 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			kind === "remaining" ? Math.max(this.lastRetainedTurn, this.#turnsAtTrackingStart) : this.lastRetainedTurn;
 		const newTurns = userTurns - retainedThrough;
 		if (newTurns < (kind === "remaining" ? 1 : this.config.retainEveryNTurns)) return;
+		if (this.config.retainMode === "append") {
+			const everyNTurns = kind === "remaining" ? 1 : this.config.retainEveryNTurns;
+			const generation = this.#retentionGeneration;
+			const through = await this.#appendRetainer.retain(
+				kind,
+				{ lastUserTurn: retainedThrough, everyNTurns },
+				signal,
+			);
+			// A session id set or conversation reset while it ran keeps the retain position it set.
+			if (through !== undefined && generation === this.#retentionGeneration) this.lastRetainedTurn = through;
+			return;
+		}
 		const messages = extractMessages(entries, start);
 		if (messages.length === 0) return;
+		const generation = this.#retentionGeneration;
 
 		try {
 			await this.retainSession(
@@ -798,7 +899,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 						}
 					: undefined,
 			);
-			this.lastRetainedTurn = userTurns;
+			// A session id set or conversation reset while it was sent keeps the retain position it set.
+			if (generation === this.#retentionGeneration) this.lastRetainedTurn = userTurns;
 			if (this.config.debug) {
 				logger.debug("Hindsight: auto-retain succeeded", {
 					providerSessionId: this.sessionId,
@@ -838,6 +940,13 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	}
 
 	async #forceRetain(): Promise<void> {
+		if (this.config.retainMode === "append") {
+			const generation = this.#retentionGeneration;
+			const through = await this.#appendRetainer.retain("forced", undefined);
+			// A session id set or conversation reset while it ran keeps the retain position it set.
+			if (through !== undefined && generation === this.#retentionGeneration) this.lastRetainedTurn = through;
+			return;
+		}
 		const manager = this.session.sessionManager;
 		const entries = manager.getEntries();
 		const messages = extractMessages(entries, retentionStart(entries, manager.getHeader?.()));
@@ -850,9 +959,13 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.#lastRetainedMessageIndex = 0;
 		this.#cachedTranscript = "";
 		this.#lastRetainedPrefixKey = "";
+		const generation = this.#retentionGeneration;
 		try {
 			await this.retainSession(messages);
-			this.lastRetainedTurn = messages.filter(m => m.role === "user").length;
+			// A session id set or conversation reset while it was sent keeps the retain position it set.
+			if (generation === this.#retentionGeneration) {
+				this.lastRetainedTurn = messages.filter(m => m.role === "user").length;
+			}
 		} catch (err) {
 			logger.warn("Hindsight: forced retain failed", {
 				providerSessionId: this.sessionId,
@@ -871,19 +984,26 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		}
 		this.#warnFailedMentalModels();
 
-		if (!this.config.autoRecall || this.hasRecalledForFirstTurn) return undefined;
+		if (signal?.aborted || !this.config.autoRecall || this.hasRecalledForFirstTurn) return undefined;
 
 		const latestPrompt = promptText.trim();
 		if (!latestPrompt) return undefined;
 		const generation = ++this.#recallGeneration;
 		// Reuse this transcript's recall so a resumed session sends the same prompt. Hindsight
 		// memories cannot be looked up by id, so changes since are not reported.
-		const persisted = findPersistedRecall(this.session.sessionManager, this.#recallScope());
+		const persisted = findPersistedRecall(this.session.sessionManager, [
+			this.#recallScope(),
+			this.#earlierRecallScope(),
+		]);
 		if (persisted !== undefined) {
 			return {
 				context: persisted.text || undefined,
 				...this.#stageRecall(generation, persisted.text, false),
 			};
+		}
+		if (this.#skipRecallAfterFailure()) {
+			// Delivery without recall still freezes this transcript's prompt, just like a failed recall.
+			return { context: undefined, ...this.#stageRecall(generation, "", false) };
 		}
 
 		const history = extractMessages(this.session.sessionManager.getEntries());
@@ -898,7 +1018,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		const { context, ok } = await this.recallForContext(truncated, signal);
 		// A cancelled turn sends nothing, so the next prompt is still the first turn.
 		if (signal?.aborted) return undefined;
-		// A failed recall still consumes the first turn: a later success would change the cached system prompt (#21424).
+		if (this.#recallGeneration !== generation) return undefined;
+		// Delivery after a failed recall freezes the cached system prompt; preparation alone does not (#21424).
 		if (!ok) return { context: undefined, ...this.#stageRecall(generation, "", false) };
 
 		return {
@@ -985,10 +1106,27 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	}
 
 	/**
-	 * Identifies the server, account, bank and tag filter a recall reads, so a persisted
-	 * recall is only reused for the same ones. The account is a hash of the API token.
+	 * Identifies the server, bank and tag filter a recall reads, so a persisted recall is only reused for the same
+	 * ones. The server is `hindsight.apiUrl` without a key its userinfo or query can carry
+	 * ({@link endpointUrlWithoutCredentials}). Nothing in it derives from a credential: the recall entry is written
+	 * into the session, which is stored, copied and read wherever the transcript is.
 	 */
 	#recallScope(): string {
+		return JSON.stringify([
+			"hindsight",
+			this.config.hindsightApiUrl === null ? null : endpointUrlWithoutCredentials(this.config.hindsightApiUrl),
+			this.bankId,
+			this.recallTags ?? [],
+			this.recallTagsMatch ?? null,
+		]);
+	}
+
+	/**
+	 * The scope earlier releases recorded for the same recall: `hindsight.apiUrl` as configured and a hash of the
+	 * API token, then the bank and tag filter. Matched so that a transcript they wrote resumes with the recall its
+	 * first prompt sent; never written ({@link #recallScope} is).
+	 */
+	#earlierRecallScope(): string {
 		return JSON.stringify([
 			"hindsight",
 			this.config.hindsightApiUrl,
@@ -1002,7 +1140,9 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	async recallForCompaction(messages: HindsightMessage[], signal?: AbortSignal): Promise<string | undefined> {
 		const lastUser = messages.findLast(m => m.role === "user");
 		if (!lastUser) return undefined;
+		if (this.#skipRecallAfterFailure()) return undefined;
 
+		const generation = this.#recallGeneration;
 		const query = composeRecallQuery(lastUser.content, messages, this.config.recallContextTurns);
 		const truncated = truncateRecallQuery(
 			query,
@@ -1011,6 +1151,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			HINDSIGHT_RECALL_MAX_QUERY_TOKENS,
 		);
 		const { context } = await this.recallForContext(truncated, signal);
+		if (signal?.aborted || this.#recallGeneration !== generation) return undefined;
 		return context ?? undefined;
 	}
 
@@ -1135,6 +1276,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			// a yielded pause is the model finishing its turn while such work keeps the run
 			// open. Non-yielded pauses continue the model's own work (retry, compaction).
 			if (event.type === "agent_end" || (event.type === "agent_pause" && event.yielded)) {
+				this.#appendRetainer.noteSession();
 				void this.#requestRetain("auto");
 				// Drain any queued tool-initiated retain calls now that the turn
 				// is settled. The queue is also debounced/size-bounded, but
@@ -1159,6 +1301,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.unsubscribe?.();
 		this.unsubscribe = undefined;
 		this.retainQueue.dispose();
+		this.#appendRetainer.dispose();
 	}
 
 	async #proposeHeadRefreshAfter(

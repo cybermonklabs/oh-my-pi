@@ -117,6 +117,16 @@ fn syntax_errors_match_bash_messages_and_lines() {
 }
 
 #[test]
+fn a_quote_that_opens_a_line_starts_on_it() {
+	assert_err(b"echo l1\n\"abc", 2, "unexpected EOF while looking for matching `\"'");
+	assert_err(b"echo l1\n'abc", 2, "unexpected EOF while looking for matching `''");
+	assert_err(b"echo l1\n`abc", 2, "unexpected EOF while looking for matching ``'");
+	assert_err(b"echo l1\nx=(1\n\"2)", 3, "unexpected EOF while looking for matching `\"'");
+	assert_err(b"declare __=(1\n'2)\n", 2, "unexpected EOF while looking for matching `''");
+	assert_err(b"declare __=(1\n`2)\n", 2, "unexpected EOF while looking for matching ``'");
+}
+
+#[test]
 fn token_errors_echo_the_line_but_eof_errors_do_not() {
 	assert!(err(b"echo a; fi").echoes_line());
 	assert!(!err(b"if true; then").echoes_line());

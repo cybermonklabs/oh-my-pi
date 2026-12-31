@@ -4,11 +4,12 @@
  * do not emit a terminal stop before the continuation runs. A run that ends with no reply runs
  * the hooks too, so a subscriber can tell it from an answered one, but nothing they answer restarts it.
  */
-import { expect, it } from "bun:test";
+import { expect, it, spyOn } from "bun:test";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import type { SessionStopEventResult } from "@oh-my-pi/pi-coding-agent/extensibility/shared-events";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { useSessionHarness } from "./helpers/agent-session-9";
 
 const h = useSessionHarness({ openai: "openai-test-key" });
@@ -97,3 +98,44 @@ it.each<{ name: string; answer: SessionStopEventResult | undefined }>([
 		expect(events.slice(6)).toEqual(answered);
 	},
 );
+
+it("runs session_stop and its continuation at a normal end while a handoff speculation still runs", async () => {
+	let sessionStopCalls = 0;
+	const extensionRunner = {
+		emit: async () => {},
+		emitBeforeAgentStart: async () => undefined,
+		hasHandlers: (eventType: string) => eventType === "session_stop",
+		emitSessionStop: async () =>
+			++sessionStopCalls === 1 ? { continue: true, additionalContext: "hook says continue" } : undefined,
+	} as unknown as ExtensionRunner;
+	// A handoff speculation that is still generating when each turn settles: speculation skips maintenance.
+	const handoff = Promise.withResolvers<void>();
+	const spy = spyOn(SessionMaintenance.prototype, "speculationCompletion").mockImplementation(method =>
+		method === "handoff" ? handoff.promise : undefined,
+	);
+	try {
+		const { session, mock } = h.create({
+			model: getBundledModel("openai", "gpt-5")!,
+			mock: {
+				responses: [
+					{ content: ["first settle"], stopReason: "stop" },
+					{ content: ["after session_stop continuation"], stopReason: "stop" },
+				],
+			},
+			settings: { "compaction.enabled": false, "retry.enabled": false },
+			defaultRole: true,
+			extensionRunner,
+		});
+
+		await session.prompt("Settle while the handoff runs");
+		await session.waitForIdle();
+
+		expect(sessionStopCalls).toBe(2);
+		expect(mock.calls).toHaveLength(2);
+		expect(JSON.stringify(mock.calls[1]!.context.messages)).toContain("hook says continue");
+		expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+	} finally {
+		handoff.resolve();
+		spy.mockRestore();
+	}
+});

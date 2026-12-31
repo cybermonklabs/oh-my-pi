@@ -1426,6 +1426,16 @@ async fn grep_quiet_and_line_regexp() {
 	let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// `grep -o` with a pattern that ends in `$` prints the match at the end of
+/// each piped line, as GNU grep does; it used to print nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn grep_only_matching_prints_a_match_anchored_at_the_line_end_of_a_pipe() {
+	let (result, output) =
+		execute_captured("printf 'v = 258\\nx 7\\n' | grep -oE '[0-9]+$'".into()).await;
+	assert_eq!(result.exit_code, Some(0), "{output}");
+	assert_eq!(output, "258\n7\n");
+}
+
 /// The destructive uutils builtins (`rm`, `mv`) must operate on paths
 /// resolved against the shell working directory, not the host process cwd.
 #[tokio::test(flavor = "multi_thread")]
@@ -1563,15 +1573,24 @@ async fn uutils_find_display_and_actions_split_paths() {
 
 	// -exec substitutes the operand-relative path and runs in the shell cwd,
 	// so the relative `{}` resolves and the child's redirect lands in the
-	// cwd.
-	session
-		.run_test("find . -name keep.log -exec sh -c 'printf %s \"$1\" > ex.txt' sh {} ';'", &params)
+	// cwd. `find`'s own diagnostics go into the failure: a command it could
+	// not run (a lookup that found nothing, a refused `exec`) is the first
+	// thing to read here.
+	let errors = tempfile::tempfile().expect("exec diagnostics");
+	let exec = session
+		.run_test(
+			"find . -name keep.log -exec sh -c 'printf %s \"$1\" > ex.txt' sh {} ';'",
+			&TestStdio::null().stderr(&errors),
+		)
 		.await
 		.expect("exec");
+	let said = read_capture(&errors);
 	assert_eq!(
 		read("ex.txt"),
 		"./keep.log",
-		"-exec {{}} should be operand-relative and run in the shell cwd"
+		"-exec {{}} should be operand-relative and run in the shell cwd (find left {}, said \
+		 {said:?})",
+		exit_code(&exec)
 	);
 
 	// -exec children must write through the scope streams — an inherited
@@ -1946,8 +1965,11 @@ async fn shebangless_background_script_with_fifo_stdin() {
 		("./s < input & wait; echo status=$?", "hi\ndata\nstatus=0\n"),
 		("./s & wait; echo status=$?", "hi\nstatus=0\n"),
 		("mkfifo f; printf 'data\\n' > f & ./s < f; wait; echo status=$?", "hi\ndata\nstatus=0\n"),
+		// A FIFO of its own: row 3's `< f` opened in this process, where a
+		// child another test forks can keep a copy of that read end for this
+		// row's writer to meet before this row's reader opens.
 		(
-			"./s < f & timeout 2 sh -c \"printf 'data\\n' > f\"; wait; echo status=$?",
+			"mkfifo g; ./s < g & timeout 2 sh -c \"printf 'data\\n' > g\"; wait; echo status=$?",
 			"hi\ndata\nstatus=0\n",
 		),
 	] {
@@ -1967,10 +1989,7 @@ async fn shebangless_background_script_with_fifo_stdin() {
 		 'data\\n' > f; wait; echo status=$?",
 		quote_arg(dir.path().to_str().expect("utf8 path")),
 	);
-	let (result, output) =
-		tokio::time::timeout(std::time::Duration::from_secs(10), execute_captured(command))
-			.await
-			.expect("FIFO script must finish");
+	let (result, output) = execute_captured(command).await;
 	assert_eq!(result.exit_code, Some(0), "{output}");
 	assert_eq!(output, "hi\ndata\nstatus=0\n");
 }
@@ -2070,26 +2089,150 @@ async fn xargs_exit_137_is_not_signal_death() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn xargs_parallel_signal_death_stops_scheduling() {
-	let (result, output) = execute_captured(
-		"printf 'first\\nsecond\\nthird\\n' | xargs -n1 -P2 /bin/sh -c 'case \"$1\" in first) sleep \
-		 1;; second) kill -9 $$;; third) echo unexpected;; esac' _"
-			.into(),
+	// The first command ends once xargs has reaped the second, which kills
+	// itself: xargs sees that death while the first still runs.
+	let dir = tempfile::tempdir().expect("scratch directory");
+	// Each loop gives up after 3000 polls (at least 30 s), longer than the
+	// run's 20 s bound: if xargs held the killed child until the first command
+	// ended, the bound fails the test before a loop could give up and pass it.
+	// They poll every 10 ms. The second waits for the death of a process that
+	// is not its child, which no shell primitive waits on. The first could read
+	// a FIFO instead, but a read cannot give up: under a faulty xargs that
+	// never starts `second`, the child would outlive the test.
+	let script = concat!(
+		"case \"$1\" in ",
+		"first) n=0; until [ -s \"$0\" ] || [ $n -ge 3000 ]; do sleep 0.01; n=$((n+1)); done; ",
+		"n=0; while kill -0 \"$(cat \"$0\")\" 2>/dev/null && [ $n -lt 3000 ]; do sleep 0.01; \
+		 n=$((n+1)); done;; ",
+		"second) echo $$ > \"$0\"; kill -9 $$;; ",
+		"third) echo unexpected;; esac",
+	);
+	let (result, output) = time::timeout(
+		Duration::from_secs(20),
+		execute_captured(format!(
+			"printf 'first\\nsecond\\nthird\\n' | xargs -n1 -P2 /bin/sh -c {} {}",
+			quote_arg(script),
+			quote_arg(&dir.path().join("second.pid").to_string_lossy())
+		)),
 	)
-	.await;
+	.await
+	.expect("xargs did not finish within 20 s");
 	assert_eq!(result.exit_code, Some(125), "{output}");
 	assert!(output.contains("xargs: /bin/sh: terminated by signal 9"), "{output}");
 	assert!(!output.contains("unexpected"), "{output}");
 }
 
+/// Contract: with no limit on commands at once (`-P 0`), xargs takes in a
+/// signal death the shell reported before it starts another command: it
+/// stops, says so, exits 125, and `second` never runs. A real signal, the
+/// shell's report of it and the real adapter are on the path. The input
+/// holds back `second`, whose reading starts its command, until the adapter
+/// has published that `first` ended (`finished_watch`): no timing decides the
+/// order. Time only ends a run that stops making progress: when no end of
+/// `first` is published within `PROGRESS`, or the run does not end within
+/// `PROGRESS` after it. The test then aborts the run through its cancel
+/// token and waits for the executor to stop it (its grace, then abort),
+/// frees and joins the gate's writer, and fails naming the step. It runs
+/// on a runtime of its own, which on a failure it shuts down without
+/// waiting for its blocking threads: an aborted run can leave xargs blocked
+/// there for a command it started after the abort, and that must not keep
+/// the failure from being reported.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
-async fn xargs_unlimited_parallel_observes_signal_before_next_launch() {
-	let (result, output) = execute_captured(
-		"{ printf 'first\\n'; sleep 1; printf 'second\\nthird\\n'; } | xargs -n1 -P0 /bin/sh -c 'if \
-		 [ \"$1\" = first ]; then kill -9 $$; else echo unexpected; fi' _"
-			.into(),
-	)
-	.await;
+#[test]
+fn xargs_unlimited_parallel_takes_in_a_signal_death_before_the_next_start() {
+	use std::{
+		io::Write as _,
+		os::unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _},
+	};
+
+	const PROGRESS: Duration = Duration::from_secs(120);
+	let runtime = tokio::runtime::Builder::new_multi_thread()
+		.enable_all()
+		.build()
+		.expect("the test's runtime");
+	let watch = crate::tools::finished_watch::watch();
+	let first = watch.word().to_owned();
+	let dir = tempfile::tempdir().expect("scratch directory");
+	let gate = dir.path().join("xargs-gate");
+	let path = std::ffi::CString::new(gate.as_os_str().as_bytes()).expect("gate path");
+	// SAFETY: `path` is a NUL-terminated path that outlives the call.
+	assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0, "mkfifo");
+	// Once `first` has ended, a line through the gate lets the producer go on
+	// to `second`. Opening the write end waits for a reader: the producer, or
+	// on a failure the test itself, which frees the writer that way.
+	let (heard, ended) = flume::bounded(1);
+	let writer = {
+		let gate = gate.clone();
+		let ends = watch.ends();
+		std::thread::spawn(move || {
+			let end = ends.recv_timeout(PROGRESS).is_ok();
+			let _ = heard.send(end);
+			if end && let Ok(mut writer) = std::fs::OpenOptions::new().write(true).open(&gate) {
+				let _ = writer.write_all(b"\n");
+			}
+		})
+	};
+	let mut ct = CancelToken::default();
+	let abort = ct.emplace_abort_token();
+	let (chunks, received) = flume::unbounded();
+	let command = format!(
+		"{{ printf '%s\\n' {first}; /bin/sh -c 'read -r _ < \"$1\"' _ {}; printf \
+		 'second\\nthird\\n'; }} | xargs -n1 -P0 /bin/sh -c 'case $1 in first-*) kill -9 $$;; *) \
+		 echo unexpected;; esac' _",
+		quote_arg(&gate.to_string_lossy())
+	);
+	let (failure, result) = runtime.block_on(async {
+		let run =
+			execute_shell(ShellExecuteOptions { command, ..Default::default() }, Some(chunks), ct);
+		tokio::pin!(run);
+		let mut ran = None;
+		let failure = tokio::select! {
+			biased;
+			end = ended.recv_async() => match end {
+				Ok(true) => match time::timeout(PROGRESS, &mut run).await {
+					Ok(result) => {
+						ran = Some(result);
+						None
+					},
+					Err(_) => Some(format!(
+						"the run did not end within {PROGRESS:?} after the end of `{first}` was \
+						 published"
+					)),
+				},
+				_ => Some(format!(
+					"the adapter published no end of `{first}` within {PROGRESS:?}: xargs did not \
+					 start `first` once it read it, or the end of `first` was lost"
+				)),
+			},
+			result = &mut run => {
+				ran = Some(result);
+				Some(format!("the run ended before the adapter published the end of `{first}`"))
+			},
+		};
+		let result = if let Some(result) = ran {
+			result
+		} else {
+			abort.abort(AbortReason::User);
+			(&mut run).await
+		};
+		(failure, result)
+	});
+	// No writer is left waiting for a reader, and none outlives the test.
+	drop(watch);
+	let reader = std::fs::OpenOptions::new()
+		.read(true)
+		.custom_flags(libc::O_NONBLOCK)
+		.open(&gate)
+		.expect("the gate's read end");
+	writer.join().expect("the gate's writer");
+	drop(reader);
+	let result = result.expect("shell execution");
+	let output: String = received.try_iter().collect();
+	if let Some(failure) = failure {
+		runtime.shutdown_background();
+		panic!("{failure} (status {:?})\n{output}", result.exit_code);
+	}
+	drop(runtime);
 	assert_eq!(result.exit_code, Some(125), "{output}");
 	assert!(output.contains("xargs: /bin/sh: terminated by signal 9"), "{output}");
 	assert!(!output.contains("unexpected"), "{output}");
@@ -2151,6 +2294,8 @@ async fn uutils_jq_filters_json_and_propagates_exit_status() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn uutils_head_stdin_read_is_cancellable() {
+	use std::io::Write as _;
+
 	let config = ShellConfig {
 		session_env:   None,
 		snapshot_path: None,
@@ -2161,33 +2306,70 @@ async fn uutils_head_stdin_read_is_cancellable() {
 	};
 	let mut session = create_session(&config).await.expect("create_session");
 
-	// Hold the pipe's write end open with no data so `head` blocks reading.
-	let (reader, _writer) = pipe_to_files("cancel").expect("pipe");
+	// Hold the pipe's write end open so `head` blocks reading. It reads the
+	// byte written here first; its next read then waits on an empty pipe.
+	let (reader, writer) = pipe_to_files("cancel").expect("pipe");
+	(&writer)
+		.write_all(b"x")
+		.expect("write the byte head reads first");
+	let probe = reader.try_clone().expect("clone the pipe's read end");
+	assert_eq!(queued_in_pipe(&probe), 1, "FIONREAD must count the byte in the pipe");
 	let params = TestStdio::null().stdin(&reader);
 	drop(reader);
 	let token = CancellationToken::new();
-	let cancel = token.clone();
+	let limit = Duration::from_secs(10);
 
-	let canceller = tokio::spawn(async move {
-		time::sleep(Duration::from_millis(150)).await;
-		token.cancel();
-	});
-	let result = time::timeout(
-		Duration::from_secs(5),
-		session.run_test_with("head -n 1000000", &params, cancel),
-	)
-	.await;
-	let _ = canceller.await;
-
+	let run = session.run_test_with("head -n 1000000", &params, token.clone());
+	tokio::pin!(run);
+	// The pipe's writer stays open, so only the cancel can end `head`. Once
+	// `head` has taken the byte, its next read waits. Only polling sees the
+	// byte leave: checks 1 ms apart at first, at most 20 ms apart later.
+	let mut backoff = crate::testkit::Backoff::new();
+	let early = tokio::select! {
+		result = &mut run => Some(result),
+		taken = time::timeout(Duration::from_secs(5), async {
+			while queued_in_pipe(&probe) > 0 {
+				time::sleep(backoff.pause()).await;
+			}
+		}) => {
+			taken.expect("head never took the byte waiting in its stdin");
+			None
+		},
+	};
+	assert!(early.is_none(), "head ended before the cancel");
+	// Only this limit tells a prompt cancel from a late one: the test
+	// runner's per-test bound fails a run that never ends, not one that ends
+	// a minute late. It counts from the cancel, and the run's end is read
+	// where the run returns, so a late return fails even when it beats the
+	// timeout's own wake-up. Measured from the cancel to the run's end, idle
+	// and beside 64 busy loops, on gVisor and runc, as root and as uid 1000,
+	// each test alone (30 runs per case) and in the whole test binary: at
+	// most 0.25 s. 10 s is 40 times that.
+	let cancelled_at = time::Instant::now();
+	token.cancel();
+	let result = time::timeout(limit, &mut run).await;
+	let took = cancelled_at.elapsed();
 	let exec = result
-		.expect("head must return promptly after cancel, not hang on the open pipe")
+		.expect("head must return within 10 s of the cancel, not hang on the open pipe")
 		.expect("run");
-	// Core contract: prompt return (the 5s timeout did NOT fire) proves the
-	// read unblocked and the blocking task unwound cleanly — no hang, no
-	// detached thread. The session cancels a run with TERM to everything it
-	// started and reports the TERM-cancelled run as 128 + 15.
+	assert!(took < limit, "head returned {took:?} after the cancel, past the 10 s limit");
+	// Core contract: a prompt return proves the read unblocked and the
+	// blocking task unwound cleanly — no hang, no detached thread. The
+	// session cancels a run with TERM to everything it started and reports
+	// the TERM-cancelled run as 128 + 15.
 	assert!(exec.cancelled, "the run must report that it was cancelled");
 	assert_eq!(exit_code(&exec), 143, "cancelled stdin read should report TERM's status");
+}
+
+/// The bytes waiting in the pipe `end` reads from (`FIONREAD`).
+#[cfg(unix)]
+fn queued_in_pipe(end: &std::fs::File) -> libc::c_int {
+	use std::os::fd::AsRawFd as _;
+	let mut queued: libc::c_int = 0;
+	// SAFETY: FIONREAD writes one `c_int` to `queued`, which outlives the call.
+	let rc = unsafe { libc::ioctl(end.as_raw_fd(), libc::FIONREAD, &raw mut queued) };
+	assert_eq!(rc, 0, "FIONREAD: {}", std::io::Error::last_os_error());
+	queued
 }
 
 /// The disable env vars must actually gate registration: the global switch
@@ -2254,25 +2436,37 @@ async fn is_session_builtin(session: &mut ShellSessionCore, name: &str) -> bool 
 /// shadows runs that program: `find /c /v ""` counts lines with cmd's
 /// `FIND` (pi's GNU `find` read `/c` as drive `C:` and walked it), and its
 /// search string reaches `FIND` quoted, as `FIND` requires, even when it
-/// starts with `/`. GNU syntax keeps pi's `find`.
+/// starts with `/`. GNU syntax keeps pi's `find`. `PATH` is System32 alone,
+/// because a Git Bash `PATH` can put Git's GNU `find.exe` before `FIND`.
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread")]
 async fn windows_switch_syntax_runs_the_shadowed_system_program() {
+	let root = std::env::var_os("SystemRoot").expect("Windows SystemRoot");
+	let system32 = std::path::PathBuf::from(root).join("System32");
 	// Varied text: `FIND` guesses UTF-16 (`IsTextUnicode`) for tiny uniform
 	// input such as `a\nb\n`.
 	let input = r"printf 'apple pie\r\nbanana split\r\nGET /api/users\r\n'";
 	let (result, output) = execute_captured(format!(
-		"{input} | find /c /v \"\"; {input} | find /i \"BANANA\"; {input} | find /i \"/API\"; find \
-		 . -maxdepth 0"
+		"PATH='{}'; {input} | find /c /v \"\"; {input} | find /i \"BANANA\"; {input} | find /i \
+		 \"/API\"; find . -maxdepth 0",
+		system32.display(),
 	))
 	.await;
-	assert_eq!(result.exit_code, Some(0), "{output}");
 	let lines: Vec<&str> = output
 		.lines()
 		.map(str::trim_end)
 		.filter(|l| !l.is_empty())
 		.collect();
-	assert_eq!(lines, ["3", "banana split", "GET /api/users", "."]);
+	// A walk of `C:` prints thousands of system file names, some of them
+	// shaped like secrets to a scan of the test's output: a failure shows
+	// the exit code, the line count and the first lines only.
+	assert!(
+		result.exit_code == Some(0) && lines == ["3", "banana split", "GET /api/users", "."],
+		"exit {:?}, {} lines, the first {:?}",
+		result.exit_code,
+		lines.len(),
+		&lines[..lines.len().min(4)],
+	);
 }
 
 /// The POSIX form of `timeout` must still run its operand when backgrounded,

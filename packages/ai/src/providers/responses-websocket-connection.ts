@@ -46,9 +46,16 @@ export interface ResponsesWebSocketTimeouts {
 	idleTimeoutMs?: number;
 }
 
-/** `more` are frames the peer must receive right after `send`, before anything else. */
+/**
+ * `more` are frames the peer must receive right after `send`, before anything else. `onWire` sees the `send` frame's
+ * exact message once the socket took it, with the connection's URL and handshake headers; a throw is ignored.
+ */
 export type ResponsesWebSocketExchange =
-	| { send: Record<string, unknown>; more?: readonly Record<string, unknown>[] }
+	| {
+			send: Record<string, unknown>;
+			more?: readonly Record<string, unknown>[];
+			onWire?: (url: string, headers: Record<string, string>, payload: string | Uint8Array) => void;
+	  }
 	| { receive: true };
 
 /**
@@ -470,7 +477,19 @@ export class ResponsesWebSocketConnection {
 				this.#debugResponseLog = debugSession
 					? await debugSession.openResponseLog("WebSocket 101 Switching Protocols", this.#handshakeHeaders)
 					: undefined;
-				this.sendControl(exchange.send);
+				const onWire = exchange.onWire;
+				this.sendControl(
+					exchange.send,
+					onWire
+						? payload => {
+								try {
+									onWire(this.#options.url, this.#options.headers, payload);
+								} catch {
+									// An observer must neither refuse the request nor log a raw request.
+								}
+							}
+						: undefined,
+				);
 				if (exchange.more) for (const frame of exchange.more) this.sendControl(frame);
 				onSent?.();
 			}
@@ -558,8 +577,8 @@ export class ResponsesWebSocketConnection {
 		}
 	}
 
-	/** Hand `frame` to the socket; `onSent` is called synchronously once the socket has taken it. */
-	sendControl(frame: Record<string, unknown>, onSent?: () => void): void {
+	/** Hand `frame` to the socket; `onSent` is called synchronously with the sent message once the socket has taken it. */
+	sendControl(frame: Record<string, unknown>, onSent?: (payload: string | Uint8Array) => void): void {
 		let payload: string | Uint8Array;
 		if (this.#options.codec) payload = this.#options.codec.encode(frame);
 		else {
@@ -582,7 +601,7 @@ export class ResponsesWebSocketConnection {
 				{ cause: error },
 			);
 		}
-		onSent?.();
+		onSent?.(payload);
 	}
 
 	#retire(error: ResponsesWebSocketTransportError, reason: string): void {

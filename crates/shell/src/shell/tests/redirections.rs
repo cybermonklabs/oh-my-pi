@@ -245,7 +245,14 @@ async fn builtin_and_redirection_changes_reach_the_change_sink() {
 /// as it reaches `make`. And `/dev/fd/N` naming such a host descriptor, which
 /// is no descriptor of the script, fails as `3<&N` does, in its place after
 /// the FIFO open: the process never takes the host's object through it, and
-/// the FIFO's reader (`cat fifo`) gets end of file.
+/// the FIFO's reader (`/bin/cat fifo`) gets end of file.
+///
+/// The FIFO's reader is `/bin/cat`, a process of its own, as bash's `cat`
+/// is. The builtin `cat` would open the FIFO in this process, where every
+/// test runs as a thread and many fork: a child forked while the first
+/// `cat fifo` holds the read end keeps a copy, the second command's open
+/// can meet that copy before the second `cat fifo` opens, and that `cat`
+/// then waits for a writer that has already come and gone.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deferred_command_keeps_the_hosts_inherited_fds_but_takes_none_by_dev_fd() {
 	use std::{
@@ -277,10 +284,10 @@ async fn a_deferred_command_keeps_the_hosts_inherited_fds_but_takes_none_by_dev_
 	drop(read);
 	let script = format!(
 		"/bin/sh -c 'if [ -e /dev/fd/{n} ]; then echo has; else echo none; fi > kept' > fifo &
-cat fifo
+/bin/cat fifo
 wait
 /bin/sh -c 'cat <&3 > took' > fifo 3< /dev/fd/{n} &
-cat fifo
+/bin/cat fifo
 wait $!
 echo \"status $?\"
 cat kept; if [ -e took ]; then echo took; cat took; else echo refused; fi"
@@ -311,10 +318,9 @@ cat kept; if [ -e took ]; then echo took; cat took; else echo refused; fi"
 		"an inherited fd did not reach the process, or /dev/fd/{n} took the host's object: \
 		 {output:?}"
 	);
+	let bad_fd = format!("/dev/fd/{n}: Bad file descriptor");
 	assert!(
-		output
-			.lines()
-			.any(|l| l.ends_with(&format!("/dev/fd/{n}: Bad file descriptor"))),
+		output.lines().any(|l| l.ends_with(&bad_fd)),
 		"/dev/fd/{n} was not refused as a closed fd: {output:?}"
 	);
 }

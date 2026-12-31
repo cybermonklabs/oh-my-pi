@@ -384,6 +384,33 @@ describe("Chrome native host install", () => {
 	);
 
 	it.skipIf(process.platform === "win32")(
+		"hands the installing omp's config and download roots to the host, so it uses the root it was installed under",
+		async () => {
+			const dir = home.join("relay");
+			const source = home.join("print-roots.ts");
+			await Bun.write(
+				source,
+				"process.stdout.write(JSON.stringify({ configRoot: process.env.OMP_CONFIG_ROOT ?? null, downloadRoot: process.env.OMP_DOWNLOAD_ROOT ?? null }));\n",
+			);
+			const options = { platform: "linux" as const, home: home.path(), dir, command: [process.execPath, source] };
+			const configRoot = home.join("omp's root");
+			const downloadRoot = home.join("shared downloads");
+			await writeRelayNativeHost([], {
+				...options,
+				env: { OMP_CONFIG_ROOT: configRoot, OMP_DOWNLOAD_ROOT: downloadRoot },
+			});
+			// Chrome's environment: none of the shell profile's variables.
+			const host = Bun.spawn([path.join(dir, "native-host")], {
+				cwd: home.path(),
+				env: { HOME: home.path(), PATH: process.env.PATH },
+				stdout: "pipe",
+			});
+			expect(await new Response(host.stdout).json()).toEqual({ configRoot, downloadRoot });
+			expect(await host.exited).toBe(0);
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
 		"names the stable launcher omp was started through, not the versioned install that upgrades prune",
 		async () => {
 			const keg = home.join("Cellar", "omp", "1.0", "bin", "omp");

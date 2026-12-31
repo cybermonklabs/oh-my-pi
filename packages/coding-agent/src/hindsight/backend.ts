@@ -8,7 +8,7 @@
  */
 
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { logger, prompt } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import type { MemoryBackend, MemoryBackendStartOptions, MemoryPromptPreparation } from "../memory-backend/types";
 import hindsightInstructions from "../prompts/system/hindsight-instructions.md" with { type: "text" };
@@ -39,9 +39,10 @@ export const hindsightBackend: MemoryBackend = {
 		if (!sessionId) return;
 
 		// Subagents alias the parent's state so recall/retain/reflect tool calls
-		// persist to the same Hindsight bank. Auto-recall and auto-retain stay
-		// with the parent — running them per subagent would double-recall and
-		// pollute the bank with internal exploration transcripts.
+		// persist to the same Hindsight bank. First-turn recall and auto-retain
+		// stay with the parent — running them per subagent would double-recall and
+		// pollute the bank with internal exploration transcripts. A subagent's
+		// compaction recall shares the parent's pause after a failed recall.
 		if (options.taskDepth > 0) {
 			const parent = options.parentHindsightSessionState;
 			if (!parent) return;
@@ -62,7 +63,7 @@ export const hindsightBackend: MemoryBackend = {
 					aliasOf: parent,
 				}),
 			);
-			// Aliases don't run auto-recall/auto-retain, so any pending retain
+			// Aliases run no first-turn recall and no auto-retain, so any pending retain
 			// queue belongs to the previous alias and is safe to drop after a
 			// best-effort flush (`flushRetainQueue` is no-op when empty).
 			await previous?.flushRetainQueue();
@@ -344,6 +345,8 @@ async function installPrimaryState(
 		config,
 		session,
 		banksSet,
+		// The bank gets no value the session file masks (`secrets.maskSessionStore`).
+		storeMask: () => session.sessionManager.storeMask(),
 		lastRetainedTurn: 0,
 		hasRecalledForFirstTurn: false,
 	});
@@ -430,9 +433,20 @@ function hindsightConfigsEqual(a: HindsightConfig, b: HindsightConfig): boolean 
 			if (!Array.isArray(left) || !Array.isArray(right) || !stringArraysEqual(left, right)) return false;
 			continue;
 		}
+		if (isRecord(left) || isRecord(right)) {
+			if (!isRecord(left) || !isRecord(right) || !recordsEqual(left, right)) return false;
+			continue;
+		}
 		if (left !== right) return false;
 	}
 	return true;
+}
+
+/** Record equality by entries: `loadHindsightConfig` builds a new record on every read. */
+function recordsEqual(a: Readonly<Record<string, unknown>>, b: Readonly<Record<string, unknown>>): boolean {
+	const keys = Object.keys(a);
+	if (keys.length !== Object.keys(b).length) return false;
+	return keys.every(key => Object.hasOwn(b, key) && a[key] === b[key]);
 }
 
 /** Tag-array equality: order matters because we never reorder on the way in. */

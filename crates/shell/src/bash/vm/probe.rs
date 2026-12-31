@@ -46,12 +46,24 @@ fn yield_turn<T>(tcx: &Context<'_>, key: T) -> T {
 /// the bytes kept so far are freed.
 fn input_too_large(input: &mut Vec<u8>, limit: usize) -> BString {
 	drop(std::mem::take(input));
+	limit_message(limit)
+}
+
+/// The text of [`input_too_large`] for `limit`.
+fn limit_message(limit: usize) -> BString {
 	let size = if limit.is_multiple_of(1 << 20) {
 		format!("{} MiB", limit >> 20)
 	} else {
 		format!("{limit} bytes")
 	};
 	BString::from(format!("input exceeds {size}, the most a read keeps"))
+}
+
+/// Whether `msg`, a failed read's answer (`ProbeResult::Bytes(Err)`), is the
+/// engine's bound on one read ([`input_too_large`]) rather than the
+/// `strerror` text of a read the system failed.
+pub fn over_input_limit(k: &Kernel, msg: &[u8]) -> bool {
+	msg == limit_message(k.engine.config().input_limit).as_slice()
 }
 
 /// The cached answer to `p`.
@@ -227,7 +239,7 @@ pub fn perform(
 			let io = sc.io();
 			if io.search.is_none() {
 				let extensions = executable_extensions(k, cx, vp);
-				io.search = Some(PathSearch {
+				io.search = Some(Box::new(PathSearch {
 					cands:         candidates(
 						path,
 						name,
@@ -238,17 +250,19 @@ pub fn perform(
 					idx:           0,
 					checking_exec: false,
 					nonexec:       None,
-				});
+				}));
 			}
-			match path_search(&mut tcx, cx, sc, false) {
+			match path_search(&mut tcx, cx, sc, false, false) {
 				// Windows reports the probed path: `shown_candidate` splits PATH
 				// on `:` and its `idx` stops addressing one entry once every
 				// entry expands to a name plus its PATHEXT candidates.
-				Search::Found(found) if k.engine.config().platform == Platform::Windows => {
+				Search::Found(found) | Search::Refused(found)
+					if k.engine.config().platform == Platform::Windows =>
+				{
 					ProbeResult::Path(Some(found))
 				},
 				// bash shows `dir/name` as built (`./e` for an empty entry).
-				Search::Found(_) => {
+				Search::Found(_) | Search::Refused(_) => {
 					let idx = sc
 						.io
 						.as_ref()
@@ -751,7 +765,10 @@ pub const fn path_separator(platform: Platform) -> u8 {
 }
 
 /// `dir/name` for every `$PATH` entry; on Windows each is followed by the
-/// `extensions` (`PATHEXT`) spellings unless `name` already ends in one.
+/// `extensions` (`PATHEXT`) spellings unless `name` already ends in one. An
+/// empty or `.` entry is the current directory, where an empty name names
+/// no file (zsh runs `execve("")` there, bash skips the directory `./`):
+/// its candidate is empty.
 pub fn candidates(
 	path: &[u8],
 	name: &[u8],
@@ -766,6 +783,10 @@ pub fn candidates(
 	let windows = platform == Platform::Windows;
 	let mut out = Vec::new();
 	for dir in path.split(|&c| c == path_separator(platform)) {
+		if name.is_empty() && (dir.is_empty() || dir == b".") {
+			out.push(BString::default());
+			continue;
+		}
 		let mut base = if dir.is_empty() {
 			BString::from(cwd)
 		} else {
@@ -820,7 +841,8 @@ pub fn shown_candidate(path: &[u8], name: &[u8], idx: usize) -> Option<BString> 
 pub use crate::bash::fs::url_root_len;
 
 /// `name` made absolute against `cwd`: a name starting with `/` or a URL
-/// path ([`url_root_len`]) is already absolute.
+/// path ([`url_root_len`]) is already absolute. An empty name stays empty:
+/// it names no file (the kernel's `ENOENT`), not the working directory.
 pub fn absolute(cwd: &[u8], name: &[u8]) -> BString {
 	absolute_on(
 		cwd,
@@ -842,7 +864,7 @@ pub fn absolute_on(cwd: &[u8], name: &[u8], platform: Platform) -> BString {
 	{
 		return native;
 	}
-	if name.first() == Some(&b'/') || url_root_len(name).is_some() {
+	if name.is_empty() || name.first() == Some(&b'/') || url_root_len(name).is_some() {
 		return name.into();
 	}
 	if platform == Platform::Windows && is_windows_absolute(name) {
@@ -864,19 +886,24 @@ pub const fn is_windows_absolute(name: &[u8]) -> bool {
 
 pub enum Search {
 	Found(BString),
+	/// No candidate can be run: the one the OS refuses (`EACCES`).
+	Refused(BString),
 	NotFound,
 	Pending(WaitKey),
 }
 
 /// Probe PATH candidates through the pollable `Fs`: `stat` (regular file),
 /// then `access(X)`. Unless `executable_only`, without an executable
-/// candidate the first regular file is found (bash's `FS_EXEC_PREFERRED`;
-/// running it fails with `Permission denied`).
+/// candidate the first regular file is refused (bash's `FS_EXEC_PREFERRED`;
+/// running it fails with `Permission denied`), and for `zsh` the first that
+/// exists but is not a regular file (a directory) too: zsh's `execute` tries
+/// it, and reports the `EACCES` `execve` gives.
 pub fn path_search(
 	tcx: &mut Context<'_>,
 	cx: &mut Cx<'_>,
 	sc: &mut Scratch,
 	executable_only: bool,
+	zsh: bool,
 ) -> Search {
 	// The search, beside `sc.live` (its fs operation).
 	let Some(search) = sc.io.as_mut().and_then(|io| io.search.as_mut()) else {
@@ -886,7 +913,7 @@ pub fn path_search(
 		let Some(path) = search.cands.get(search.idx) else {
 			if !executable_only && let Some(i) = search.nonexec.take() {
 				search.idx = i;
-				return Search::Found(search.cands[i].clone());
+				return Search::Refused(search.cands[i].clone());
 			}
 			return Search::NotFound;
 		};
@@ -939,10 +966,13 @@ pub fn path_search(
 				},
 				Poll::Ready(r) => {
 					sc.live = Live::None;
-					if r.is_ok_and(|st| st.kind == StatKind::File) {
-						search.checking_exec = true;
-					} else {
-						search.idx += 1;
+					match r {
+						Ok(st) if st.kind == StatKind::File => search.checking_exec = true,
+						Ok(_) if zsh => {
+							search.nonexec.get_or_insert(search.idx);
+							search.idx += 1;
+						},
+						_ => search.idx += 1,
 					}
 				},
 			}
@@ -1024,6 +1054,15 @@ mod tests {
 	fn absolute_keeps_absolute_names() {
 		assert_eq!(absolute(b"/x", b"/bin/sh"), "/bin/sh");
 		assert_eq!(absolute(b"/x/", b"./a"), "/x/./a");
+	}
+
+	/// An empty name names no file (`open("")` is `ENOENT`): under a URL
+	/// working directory or on Windows too, it does not become the working
+	/// directory (the provider's or the drive's).
+	#[test]
+	fn an_empty_name_stays_empty_under_any_working_directory() {
+		assert_eq!(absolute(b"virtual://d", b""), "");
+		assert_eq!(absolute_on(br"C:\project", b"", Platform::Windows), "");
 	}
 
 	#[test]

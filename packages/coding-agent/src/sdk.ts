@@ -210,6 +210,7 @@ import {
 	type MCPLoadResult,
 	MCPManager,
 	type MCPManagerApi,
+	MCPToolCache,
 	type MCPToolScope,
 	type MCPToolsLoadResult,
 	reconnectMCPServers,
@@ -299,6 +300,7 @@ import {
 } from "./session/provider-image-budget";
 import { clampProviderContextAudio } from "./session/provider-audio-budget";
 import { loadProviderMedia } from "./session/provider-media";
+import { pendingRequestCaptures, ProviderRequestCaptureTurn } from "./session/provider-request-capture";
 import {
 	expandDefaultRetryFallbackChains,
 	findRetryFallbackCandidates,
@@ -487,11 +489,13 @@ import { textToolCallsAllowed } from "./session/text-tool-call-consent";
 import { cfgAutolearnEnabled, cfgAutolearnMaxTurns } from "./autolearn/settings";
 import { cfgBrowserEnabled } from "./tools/browser/settings";
 import {
+	cfgCaptureProviderRequests,
 	cfgDefaultThinkingLevel,
 	cfgIncludeModelInPrompt,
 	cfgIncludeWorkspaceTree,
 	cfgInlineToolDescriptors,
 	cfgPersonality,
+	cfgProviderCaptureDestination,
 	cfgProvidersCacheWarming,
 	cfgProvidersCacheWarmingCompactPercent,
 	cfgProvidersCacheWarmingCompactTokens,
@@ -3583,7 +3587,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		};
 		if (ownsMCPDiscovery && isMainThread()) {
 			if (deferMCPDiscoveryForUI) {
-				const deferredMCPManager = new MCPManager(cwd, undefined, mcpIdleStopMs);
+				const cacheStorage = settings.getStorage();
+				const deferredMCPManager = new MCPManager(
+					cwd,
+					undefined,
+					mcpIdleStopMs,
+					undefined,
+					cacheStorage ? new MCPToolCache(cacheStorage) : undefined,
+				);
 				ownedMcpManager = deferredMCPManager;
 				mcpManager = deferredMCPManager;
 				deferredMCPManager.setAuthStorage(authStorage);
@@ -5971,6 +5982,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// mid-session settings UI toggles take effect without a session recreate.
 		const speculativeToolExecution = createSpeculativeToolExecutionConfig(settings, toolSession, extensionRunner);
 		let mainRequestProvider: string | undefined;
+		/** The main request's capture, until its reply's `message_end` hands it to the session. */
+		let requestCaptureTurn: ProviderRequestCaptureTurn | undefined;
 
 		agent = new Agent({
 			initialState: {
@@ -6006,6 +6019,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getApiKey: effectiveGetApiKey,
 			streamFn: (streamModel, context, streamOptions) => {
 				mainRequestProvider = undefined;
+				requestCaptureTurn = undefined;
 				// A collab guest's replica sends nothing: continue, retry and queued input reach the loop without a prompt.
 				if (session.isCollabReplica) return Promise.reject(new CollabReplicaTurnError());
 				options.assertDispatchModel?.(streamModel);
@@ -6043,6 +6057,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				};
 				session.noteRequestOpening(reportsSend(streamModel));
 				mainRequestProvider = streamModel.provider;
+				// Only the user profile or an operator overlay turns capture on or names where it goes: a project cannot.
+				const captureOptIn = cfgCaptureProviderRequests.provenance(settings);
+				const destinationSource = cfgProviderCaptureDestination.provenance(settings);
+				const capture =
+					(captureOptIn === "global" || captureOptIn === "overlay") && cfgCaptureProviderRequests.get(settings)
+						? new ProviderRequestCaptureTurn(
+								sessionManager,
+								(destinationSource === "global" || destinationSource === "overlay"
+									? cfgProviderCaptureDestination.get(settings)
+									: undefined) ?? "",
+							)
+						: undefined;
+				requestCaptureTurn = capture;
 				// The transcript's connection line follows the request from here to its reply's message_end.
 				const request = session.requests.begin(streamModel);
 				const send = () =>
@@ -6051,7 +6078,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						...(session.hasRateLimitFallback(streamModel) ? { retryRateLimits: false } : {}),
 						...request.instrument(merged),
 						...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
+						...(capture ? { onWireRequest: capture.observe } : {}),
 						onPayload: async (payload, payloadModel, signal) => {
+							// A new attempt: a request an earlier attempt sent is not this one's.
+							capture?.beginAttempt();
 							session.markPromptCacheDispatched(requestContext);
 							const replacement = await onPayload?.(payload, payloadModel, signal);
 							// A provider that reports its send can still await a handshake here.
@@ -6186,8 +6216,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				(event.message as typeof event.message & { [kUsageLimitRequestProvider]?: string })[
 					kUsageLimitRequestProvider
 				] = mainRequestProvider;
+				if (requestCaptureTurn) {
+					pendingRequestCaptures.set(event.message, requestCaptureTurn);
+					requestCaptureTurn = undefined;
+				}
 			} else if (event.type === "turn_end" || event.type === "agent_end") {
 				mainRequestProvider = undefined;
+				requestCaptureTurn = undefined;
 			}
 		});
 		// Catalog rows carry the registry settings' extended-window opt-ins; this
@@ -6652,6 +6687,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 				return out;
 			},
+			isMcpServerDormant: name => mcpManager?.describeServer(name)?.dormant === true,
 			setMcpServerInstructionsSource: source => {
 				hostMcpServerInstructions = source;
 			},
