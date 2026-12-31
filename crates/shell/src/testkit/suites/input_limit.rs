@@ -213,3 +213,24 @@ fn the_parts_of_one_mapfile_share_the_input_limit() {
 	assert_eq!((stdout.as_str(), status), ("st=1 n=7\n", 0), "{stderr}");
 	assert!(stderr.contains("input exceeds 4096 bytes, the most a read keeps"), "{stderr}");
 }
+
+/// A command substitution keeps at most the bound. `${ cmd; }` captures the
+/// shell's own stdout: a write past the bound fails there with `File too
+/// large`, not with `EPIPE`, whose virtual SIGPIPE would end the shell, so
+/// the substitution reports the bound, keeps nothing and the shell goes on.
+/// `$(cmd)` stops its writer as a closed pipe does. Exactly the bound is
+/// kept (the control).
+#[test]
+fn a_substitution_past_the_limit_fails_and_the_shell_goes_on() {
+	for (src, out) in [
+		("x=${ printf '%011d' 0; }; echo \"reached st=$? len=${#x}\"", "reached st=1 len=0\n"),
+		("x=$(printf '%011d' 0); echo \"reached len=${#x}\"", "reached len=0\n"),
+	] {
+		let (stdout, stderr, status) = bash_with_limit(MemFs::new(), 10, src);
+		assert_eq!((stdout.as_str(), status), (out, 0), "{src}: {stderr}");
+		assert!(stderr.contains("input exceeds 10 bytes, the most a read keeps"), "{src}: {stderr}");
+	}
+	let src = "x=${ printf '%010d' 0; }; y=$(printf '%010d' 0); echo \"st=$? ${#x} ${#y}\"";
+	let (stdout, stderr, status) = bash_with_limit(MemFs::new(), 10, src);
+	assert_eq!((stdout.as_str(), stderr.as_str(), status), ("st=0 10 10\n", "", 0));
+}

@@ -348,19 +348,105 @@ impl File for MemBuf {
 	}
 }
 
-/// A write-only growing buffer: the stdout of a command substitution.
-#[derive(Clone, Default)]
-pub struct Capture(Arc<Mutex<Vec<u8>>>);
+/// A write-only growing buffer: the stdout of a command substitution. It
+/// holds at most `limit` bytes
+/// ([`EngineConfig::input_limit`](crate::bash::EngineConfig::input_limit)),
+/// spare room included: the write that would pass it drops what it holds
+/// and fails, and so does every later write; the substitution then reports
+/// the limit ([`Capture::passed_limit`]). bash grows its buffer until the
+/// process runs out of memory.
+///
+/// The failure is `EPIPE` for a forked substitution's capture
+/// ([`Capture::new`]): its writer stops as at a closed pipe. A capture that
+/// is the shell's own stdout (`${ cmd; }`, [`Capture::in_shell`]) fails with
+/// `EFBIG` instead, as a write past a file size limit does: `EPIPE` would end
+/// the shell itself (its virtual `SIGPIPE`), not a child.
+#[derive(Clone)]
+pub struct Capture(Arc<Mutex<CaptureBuf>>);
+
+/// What a [`Capture`] holds.
+struct CaptureBuf {
+	data:     Vec<u8>,
+	/// The most bytes `data` may hold.
+	limit:    usize,
+	/// A write passed `limit`: `data` is empty, and every write fails.
+	passed:   bool,
+	/// The shell's own stdout ([`Capture::in_shell`]): a write past the
+	/// limit fails with `EFBIG`, not `EPIPE`.
+	in_shell: bool,
+}
+
+impl CaptureBuf {
+	/// Append `bytes`, or pass the limit: drop what is held and fail.
+	fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+		if !self.passed && bytes.len() <= self.limit - self.data.len() {
+			let need = self.data.len() + bytes.len();
+			if need > self.data.capacity() {
+				// Doubling, but never to more room than the limit.
+				let room = self
+					.data
+					.capacity()
+					.saturating_mul(2)
+					.clamp(need, self.limit);
+				self.data.reserve_exact(room - self.data.len());
+			}
+			self.data.extend_from_slice(bytes);
+			return Ok(());
+		}
+		self.passed = true;
+		self.data = Vec::new();
+		Err(io::Error::from(if self.in_shell {
+			io::ErrorKind::FileTooLarge
+		} else {
+			io::ErrorKind::BrokenPipe
+		}))
+	}
+}
+
+/// An empty capture at the engine's default limit: the placeholder of a
+/// restored `$(< file)` frame (`FrameKind::Cat`, whose image keeps its
+/// capture as a memory object) until the restore puts the frame's own
+/// capture in.
+impl Default for Capture {
+	fn default() -> Self {
+		Self::new(crate::bash::EngineConfig::default().input_limit)
+	}
+}
 
 impl Capture {
-	/// Take everything written so far.
-	pub fn take(&self) -> Vec<u8> {
-		std::mem::take(&mut *self.0.lock())
+	/// An empty capture that holds at most `limit` bytes, for a forked
+	/// substitution: a write past the limit fails with `EPIPE`.
+	pub fn new(limit: usize) -> Self {
+		Self::with(limit, false)
 	}
 
-	/// Append `bytes`, as a write to it does.
+	/// An empty capture that holds at most `limit` bytes and is the shell's
+	/// own stdout (`${ cmd; }`): a write past the limit fails with `EFBIG`.
+	pub fn in_shell(limit: usize) -> Self {
+		Self::with(limit, true)
+	}
+
+	fn with(limit: usize, in_shell: bool) -> Self {
+		Self(Arc::new(Mutex::new(CaptureBuf { data: Vec::new(), limit, passed: false, in_shell })))
+	}
+
+	/// Take everything written so far (nothing once a write passed the
+	/// limit).
+	pub fn take(&self) -> Vec<u8> {
+		std::mem::take(&mut self.0.lock().data)
+	}
+
+	/// The limit a write passed, if one did: the substitution fails with
+	/// the limit's message.
+	pub fn passed_limit(&self) -> Option<usize> {
+		let buf = self.0.lock();
+		buf.passed.then_some(buf.limit)
+	}
+
+	/// Append `bytes`, as a write to it does; past the limit it holds
+	/// nothing ([`Capture::passed_limit`]).
 	pub fn append(&self, bytes: &[u8]) {
-		self.0.lock().extend_from_slice(bytes);
+		let _ = self.0.lock().write(bytes);
 	}
 
 	/// Identity of the shared buffer.
@@ -378,7 +464,13 @@ impl Capture {
 
 	/// Image of the shared buffer.
 	pub fn image(&self) -> MemImage {
-		MemImage::Capture { data: self.0.lock().clone() }
+		let buf = self.0.lock();
+		MemImage::Capture {
+			data:     buf.data.clone(),
+			limit:    buf.limit,
+			passed:   buf.passed,
+			in_shell: buf.in_shell,
+		}
 	}
 }
 
@@ -441,7 +533,13 @@ pub enum MemImage {
 	/// Captured output so far.
 	Capture {
 		/// The bytes.
-		data: Vec<u8>,
+		data:     Vec<u8>,
+		/// The most bytes it may hold ([`Capture::new`]).
+		limit:    usize,
+		/// A write passed `limit` ([`Capture::passed_limit`]).
+		passed:   bool,
+		/// The shell's own stdout ([`Capture::in_shell`]).
+		in_shell: bool,
 	},
 }
 
@@ -604,7 +702,14 @@ impl MemObj {
 			MemImage::Buf { data, pos } => {
 				Self::Buf(MemBuf { data: data.into(), pos: Arc::new(Mutex::new(pos)) })
 			},
-			MemImage::Capture { data } => Self::Capture(Capture(Arc::new(Mutex::new(data)))),
+			MemImage::Capture { data, limit, passed, in_shell } => {
+				Self::Capture(Capture(Arc::new(Mutex::new(CaptureBuf {
+					data,
+					limit,
+					passed,
+					in_shell,
+				}))))
+			},
 		}
 	}
 
@@ -642,8 +747,7 @@ impl File for Capture {
 	}
 
 	fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-		self.0.lock().extend_from_slice(buf);
-		Poll::Ready(Ok(buf.len()))
+		Poll::Ready(self.0.lock().write(buf).map(|()| buf.len()))
 	}
 
 	fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -708,6 +812,74 @@ mod tests {
 		let big = vec![7u8; PIPE_CAPACITY + 10];
 		assert!(matches!(w.poll_write(&mut cx(), &big), Poll::Ready(Ok(n)) if n == PIPE_CAPACITY));
 		assert!(w.poll_write(&mut cx(), b"x").is_pending());
+	}
+
+	#[test]
+	fn capture_past_its_limit_keeps_nothing_and_breaks_its_writers() {
+		let mut c = Capture::new(4);
+		let mut dup = c.dup().unwrap();
+		assert!(matches!(c.poll_write(&mut cx(), b"abc"), Poll::Ready(Ok(3))));
+		assert!(matches!(dup.poll_write(&mut cx(), b"d"), Poll::Ready(Ok(1))));
+		assert_eq!(c.passed_limit(), None, "4 bytes are within a limit of 4");
+		let Poll::Ready(Err(err)) = dup.poll_write(&mut cx(), b"e") else {
+			panic!("expected EPIPE past the limit");
+		};
+		assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+		assert_eq!(c.passed_limit(), Some(4));
+		assert!(c.take().is_empty(), "the bytes held were dropped");
+		let Poll::Ready(Err(err)) = c.poll_write(&mut cx(), b"") else {
+			panic!("every later write fails");
+		};
+		assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+		c.append(b"x");
+		assert!(c.take().is_empty(), "an append past the limit keeps nothing");
+	}
+
+	#[test]
+	fn capture_image_keeps_its_limit_and_its_refusal() {
+		let c = Capture::in_shell(4);
+		c.append(b"ab");
+		let MemObj::Capture(mut back) = MemObj::rebuild(c.image(), Waker::noop()) else {
+			panic!("a capture rebuilds as a capture");
+		};
+		back.append(b"cde");
+		assert_eq!(back.passed_limit(), Some(4), "the limit came back with the image");
+		let Poll::Ready(Err(err)) = back.poll_write(&mut cx(), b"") else {
+			panic!("every later write fails");
+		};
+		assert_eq!(err.kind(), io::ErrorKind::FileTooLarge, "the shell's own came back as such");
+		let MemObj::Capture(again) = MemObj::rebuild(back.image(), Waker::noop()) else {
+			panic!("a capture rebuilds as a capture");
+		};
+		assert_eq!(again.passed_limit(), Some(4), "the refusal came back with the image");
+		assert!(again.take().is_empty());
+	}
+
+	// `${ cmd; }` captures the shell's own stdout: `EPIPE` there would end
+	// the shell (its virtual SIGPIPE), so its refusal is `EFBIG`.
+	#[test]
+	fn the_shells_own_capture_refuses_with_efbig() {
+		let mut c = Capture::in_shell(4);
+		assert!(matches!(c.poll_write(&mut cx(), b"abcd"), Poll::Ready(Ok(4))));
+		let Poll::Ready(Err(err)) = c.poll_write(&mut cx(), b"e") else {
+			panic!("expected a failure past the limit");
+		};
+		assert_eq!(err.kind(), io::ErrorKind::FileTooLarge);
+		assert_eq!(c.passed_limit(), Some(4));
+		assert!(c.take().is_empty());
+	}
+
+	// The room a capture keeps stays within its limit: a growth that would
+	// double past it stops at it.
+	#[test]
+	fn capture_room_stays_within_its_limit() {
+		let c = Capture::new(10);
+		c.append(b"12345678");
+		c.append(b"9");
+		assert!(c.0.lock().data.capacity() <= 10, "{}", c.0.lock().data.capacity());
+		c.append(b"0");
+		assert_eq!(c.passed_limit(), None);
+		assert_eq!(c.take(), b"1234567890");
 	}
 
 	#[test]
