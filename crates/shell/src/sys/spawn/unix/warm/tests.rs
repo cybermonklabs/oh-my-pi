@@ -512,3 +512,254 @@ fn python_command_lines_split_as_the_interpreter_splits_them() {
 		assert!(!is_python(name.as_bytes()), "{name}");
 	}
 }
+
+/// The signals of each thread [`record_mask`] read as it started, by name,
+/// as a bit per signal number, in the order the threads started.
+static THREAD_MASKS: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+
+/// Records the calling thread's blocked signals (1 to 31) under `name`: the
+/// pool's threads call it first ([`super::janitor`], [`super::start_spare`]).
+pub(super) fn record_mask(name: &'static str) {
+	// SAFETY: plain data, filled by pthread_sigmask.
+	let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+	// SAFETY: a null new set only reads the thread's mask.
+	unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &raw mut mask) };
+	let blocked = (1..=31)
+		// SAFETY: `mask` is an initialized set, and each number a valid signal.
+		.filter(|&sig| unsafe { libc::sigismember(&raw const mask, sig) } == 1)
+		.fold(0_u64, |bits, sig| bits | 1 << sig);
+	THREAD_MASKS.lock().push((name, blocked));
+}
+
+/// Signals the shell's handlers take, which no helper thread may take.
+const SHELLS: [libc::c_int; 7] = [
+	libc::SIGINT,
+	libc::SIGTERM,
+	libc::SIGHUP,
+	libc::SIGQUIT,
+	libc::SIGWINCH,
+	libc::SIGCHLD,
+	libc::SIGTSTP,
+];
+
+/// Signals a fault raises in the faulting thread, which a helper leaves
+/// open (`SIGTRAP` keeps its creator's block).
+const FAULTS: [libc::c_int; 5] =
+	[libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGSYS];
+
+/// Of a [`record_mask`] record, the shell's signals it left open and the
+/// fault signals it blocked.
+fn wrong_signals(blocked: u64) -> (Vec<libc::c_int>, Vec<libc::c_int>) {
+	(
+		SHELLS
+			.into_iter()
+			.filter(|&sig| blocked & 1 << sig == 0)
+			.collect(),
+		FAULTS
+			.into_iter()
+			.filter(|&sig| blocked & 1 << sig != 0)
+			.collect(),
+	)
+}
+
+/// Set in the process [`in_own_process`] starts.
+const OWN_PROCESS: &str = "OMP_SHELL_WARM_OWN_PROCESS";
+
+/// Runs the test `name` again in a process of its own ([`OWN_PROCESS`] set),
+/// so the pool and the thread records it reads are its own, whatever ran
+/// before it in this process (libtest and Bazel run many tests in one), and
+/// fails with its output when that process fails or runs no test by that
+/// name. Of its output a passing run passes on only what follows an
+/// `UNKNOWN:` mark. True in that process.
+fn in_own_process(name: &str) -> bool {
+	if std::env::var_os(OWN_PROCESS).is_some() {
+		return true;
+	}
+	let output = Command::new(std::env::current_exe().expect("the test binary"))
+		.args(["--exact", name, "--nocapture", "--test-threads=1"])
+		.env(OWN_PROCESS, "1")
+		.output()
+		.expect("run the test in a process of its own");
+	let text = format!(
+		"{}{}",
+		String::from_utf8_lossy(&output.stdout),
+		String::from_utf8_lossy(&output.stderr)
+	);
+	assert!(output.status.success(), "{name} failed in a process of its own:\n{text}");
+	assert!(
+		text.contains("test result: ok. 1 passed"),
+		"{name} ran no test in a process of its own:\n{text}"
+	);
+	// libtest prints a test's first line after its name, so the mark is
+	// looked for in the line.
+	for line in text
+		.lines()
+		.filter_map(|line| line.find("UNKNOWN:").map(|at| &line[at..]))
+	{
+		println!("{line}");
+	}
+	false
+}
+
+/// Failure mode: the warm pool's threads (`omp-warm-start`, which starts a
+/// spare, and `omp-warm-janitor`, which kills idle ones) took the shell's
+/// signals: a process-directed SIGINT, SIGWINCH or SIGCHLD went to one of
+/// them while the pool had spares, and the main thread acted on what came
+/// after the signal before its handler's record. Each blocks every signal
+/// but those a fault raises in the thread itself, as the spawner's other
+/// helper threads do ([`crate::sys::thread::spawn_helper`]). Runs in a
+/// process of its own, so both records are of the threads it started.
+#[test]
+fn the_warm_pools_threads_block_the_shells_signals() {
+	if !in_own_process(
+		"sys::spawn::unix::warm::tests::the_warm_pools_threads_block_the_shells_signals",
+	) {
+		return;
+	}
+	let Some(python) = python() else {
+		println!("UNKNOWN: no python3 a spare supports, so no pool thread started");
+		return;
+	};
+	let _spares = SPARES.lock();
+	// A key no other test uses, so this spawn starts a spare of its own.
+	let env = env(&[("WARM_TEST", "pool-thread-masks")]);
+	let case = Case { args: &["-c", "pass"], ..Case::default() };
+	// The cold spawn starts a spare of this key on `omp-warm-start`, which
+	// starts the janitor once it adds the spare to the pool; the loop waits
+	// for both threads' records.
+	run(&spawner(true), &python, Path::new("/"), &env, &case);
+	let names = ["omp-warm-start", "omp-warm-janitor"];
+	let deadline = Instant::now() + Duration::from_secs(30);
+	let masks = loop {
+		let masks: Vec<(&str, u64)> = THREAD_MASKS
+			.lock()
+			.iter()
+			.copied()
+			.filter(|(name, _)| names.contains(name))
+			.collect();
+		if names
+			.iter()
+			.all(|name| masks.iter().any(|(started, _)| started == name))
+		{
+			break masks;
+		}
+		assert!(Instant::now() < deadline, "the pool's threads did not both start: {masks:?}");
+		thread::sleep(Duration::from_millis(10));
+	};
+	for (name, blocked) in masks {
+		let (open, shut) = wrong_signals(blocked);
+		assert!(
+			open.is_empty() && shut.is_empty(),
+			"{name} takes the shell's signals {open:?} and blocks the fault signals {shut:?} (mask \
+			 {blocked:#x})"
+		);
+	}
+}
+
+/// Control of the row above: the record tells a thread
+/// [`crate::sys::thread::spawn_helper`] started from one a plain
+/// `thread::Builder` started from this test's thread, which takes every
+/// signal.
+#[test]
+fn the_mask_record_tells_a_helper_thread_from_a_plain_one() {
+	let helper = crate::sys::thread::spawn_helper(thread::Builder::new(), || {
+		record_mask("control-helper");
+	})
+	.expect("start a helper thread");
+	let plain = thread::Builder::new()
+		.spawn(|| record_mask("control-plain"))
+		.expect("start a plain thread");
+	helper.join().expect("the helper thread returns");
+	plain.join().expect("the plain thread returns");
+	let masks = THREAD_MASKS.lock().clone();
+	let of = |name: &str| {
+		masks
+			.iter()
+			.find(|(started, _)| *started == name)
+			.map(|&(_, blocked)| wrong_signals(blocked))
+	};
+	assert_eq!(of("control-helper"), Some((vec![], vec![])), "the helper thread: {masks:?}");
+	assert_eq!(of("control-plain"), Some((SHELLS.to_vec(), vec![])), "the plain thread: {masks:?}");
+}
+
+/// Failure mode: [`super::Pool::add`] started the janitor with its caller's
+/// signals, so a caller that takes the shell's signals gave them to the
+/// janitor; today its one caller is `omp-warm-start`, whose block the
+/// janitor would inherit. The janitor blocks them whatever thread adds the
+/// spare: here this test's thread, which takes every signal. Runs in a
+/// process of its own, so no janitor runs before it.
+#[test]
+fn a_janitor_started_from_a_thread_that_takes_signals_blocks_them() {
+	if !in_own_process(
+		"sys::spawn::unix::warm::tests::a_janitor_started_from_a_thread_that_takes_signals_blocks_them",
+	) {
+		return;
+	}
+	let _spares = SPARES.lock();
+	record_mask("janitor-row-caller");
+	let (ctl, _theirs) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
+	let mut pool = super::POOL.lock();
+	assert!(!pool.janitor, "a janitor runs before this row in a process of its own");
+	let sleeper = Command::new("sleep")
+		.arg("60")
+		.spawn()
+		.expect("spawn sleep");
+	let pid = i32::try_from(sleeper.id()).expect("pid fits in i32");
+	let spare = super::Spare {
+		key: super::Key {
+			path:  "janitor-row".into(),
+			file:  super::FileId { dev: 0, ino: 0, size: 0, mtime: (0, 0) },
+			argv0: "janitor-row".into(),
+			flags: Vec::new(),
+			env:   blake3::hash(b"janitor-row"),
+			cwd:   None,
+		},
+		pid,
+		ctl,
+		ready: false,
+		released: false,
+		// Expired: the janitor kills and reaps it at once, then ends.
+		expires: Instant::now(),
+	};
+	let evicted = pool.add(spare);
+	if !pool.janitor {
+		// Dropping the spare kills and reaps the sleep.
+		pool.spares.retain(|spare| spare.pid != pid);
+		panic!("the janitor did not start");
+	}
+	drop(pool);
+	drop(evicted);
+	// The janitor ends once it has killed and reaped the expired spare and
+	// the pool is empty.
+	let deadline = Instant::now() + Duration::from_secs(30);
+	while super::POOL.lock().janitor {
+		assert!(Instant::now() < deadline, "the janitor did not end");
+		thread::sleep(Duration::from_millis(10));
+	}
+	// SAFETY: kill takes scalars; signal 0 only checks that the pid names a
+	// process.
+	let left = unsafe { libc::kill(pid, 0) } == 0;
+	assert!(!left, "the janitor left the expired spare's process {pid} unreaped");
+	// The janitor reaped it: this wait finds no child (`ECHILD`).
+	let mut sleeper = sleeper;
+	let _ = sleeper.wait();
+	let masks = THREAD_MASKS.lock().clone();
+	let of = |name: &str| {
+		masks
+			.iter()
+			.find(|(started, _)| *started == name)
+			.map(|&(_, blocked)| wrong_signals(blocked))
+	};
+	assert_eq!(
+		of("janitor-row-caller"),
+		Some((SHELLS.to_vec(), vec![])),
+		"this test's thread takes the shell's signals, so a janitor that inherits them shows: \
+		 {masks:?}"
+	);
+	assert_eq!(
+		of("omp-warm-janitor"),
+		Some((vec![], vec![])),
+		"the janitor a signal-taking thread started (shell's signals it takes, fault signals it \
+		 blocks): {masks:?}"
+	);
+}
