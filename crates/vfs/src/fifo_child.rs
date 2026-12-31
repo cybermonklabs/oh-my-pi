@@ -19,11 +19,15 @@
 //! it. It starts with every signal blocked, so no handler of this process
 //! runs in it. It asks for `SIGKILL` once the thread that made it ends
 //! (`PR_SET_PDEATHSIG`; it exits at once where this process already has),
-//! closes every descriptor it does not need, says so, opens the FIFO with the
-//! caller's flags, sends what it got back over a socket (`SCM_RIGHTS`), and
-//! exits. Until it has closed them it holds a copy of each of this process's
-//! descriptors: a moment, as for any fork. Without `close_range` (before
-//! Linux 5.9) it closes them one at a time, up to the descriptor limit.
+//! closes every descriptor it does not need, says so, waits until this side
+//! tells it to go on, opens the FIFO with the caller's flags, sends what it
+//! got back over a socket (`SCM_RIGHTS`), and exits. This side tells it to
+//! go on only once the stop can kill it (its pidfd is in the stop's slot,
+//! the open is not stopped, and a signal reaches it), so no child is in
+//! `open(2)` that a stop cannot kill. Until it has closed them it holds a
+//! copy of each of this process's descriptors: a moment, as for any fork.
+//! Where `close_range` fails (before Linux 5.9, or refused by a filter), it
+//! opens nothing.
 //!
 //! A writer that connects before the stop is the open's own: the end the
 //! child got, or sent, is closed unread when the stop comes, as the end of
@@ -33,21 +37,21 @@
 //! thread that waits for it, once that thread runs.
 //!
 //! Where the child cannot be made (a kernel without `CLONE_PIDFD` or
-//! without waiting by pidfd, a filter that refuses the calls, no
-//! descriptor or process left), nothing is opened and [`open`] says so
-//! ([`NotStarted`]): the caller then opens as it does without a child.
+//! without waiting by pidfd, a filter that refuses the calls or the signal,
+//! no `close_range`, no descriptor or process left), nothing is opened and
+//! [`open`] says so ([`NotStarted`]): the caller then opens as it does
+//! without a child.
 //!
 //! The kernel facts this rests on: `clone` takes `CLONE_PIDFD` since Linux
-//! 5.2, `clone3` came in 5.3, `pidfd_send_signal` in 5.1, and waiting by
-//! pidfd (`waitid` with `P_PIDFD`) in 5.4; `close_range` came in 5.9, and
-//! the child closes one descriptor at a time without it.
+//! 5.2, `clone3` came in 5.3, `pidfd_send_signal` in 5.1, waiting by pidfd
+//! (`waitid` with `P_PIDFD`) in 5.4, and `close_range` in 5.9.
 
 use std::{
 	ffi::CString,
 	fs, io,
 	os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd},
 	sync::{
-		Mutex, MutexGuard, PoisonError,
+		Arc, Mutex, MutexGuard, PoisonError,
 		atomic::{AtomicBool, Ordering},
 	},
 };
@@ -86,8 +90,9 @@ pub(crate) struct Stop {
 	write:   OwnedFd,
 	stopped: AtomicBool,
 	plain:   AtomicBool,
-	/// The running child's pidfd, which [`Stop::stop`] kills it through.
-	child:   Mutex<Option<OwnedFd>>,
+	/// The child's pidfd, which [`Stop::stop`] kills it through, until the
+	/// stop is dropped: a stop while the child is reaped still kills it.
+	child:   Mutex<Option<Arc<OwnedFd>>>,
 }
 
 impl Stop {
@@ -115,7 +120,8 @@ impl Stop {
 	/// kill), so it holds no end of the FIFO by then.
 	pub(crate) fn stop(&self) {
 		self.stopped.store(true, Ordering::SeqCst);
-		if let Some(child) = lock(&self.child).as_ref() {
+		let child = lock(&self.child).clone();
+		if let Some(child) = child {
 			kill(child.as_fd());
 			exited(child.as_fd());
 		}
@@ -184,6 +190,38 @@ fn kill(pidfd: BorrowedFd<'_>) {
 	};
 }
 
+/// Whether a signal reaches the child `pidfd` names (signal 0, which only
+/// checks): where a filter refuses `pidfd_send_signal`, no stop could kill
+/// it.
+fn signals(pidfd: BorrowedFd<'_>) -> bool {
+	// SAFETY: as in [`kill`]; signal 0 is sent to no one.
+	let sent = unsafe {
+		libc::syscall(
+			libc::SYS_pidfd_send_signal,
+			pidfd.as_raw_fd(),
+			0,
+			std::ptr::null::<libc::siginfo_t>(),
+			0u32,
+		)
+	};
+	sent == 0
+}
+
+/// Tells the child on `socket` to go on to its open ([`GO`]).
+fn go_on(socket: BorrowedFd<'_>) -> bool {
+	let code = GO;
+	// SAFETY: sends the bytes of a live integer on our own socket.
+	let sent = unsafe {
+		libc::send(
+			socket.as_raw_fd(),
+			(&raw const code).cast(),
+			size_of::<libc::c_int>(),
+			libc::MSG_NOSIGNAL,
+		)
+	};
+	usize::try_from(sent).is_ok_and(|sent| sent == size_of::<libc::c_int>())
+}
+
 /// Whether this process may not write `path`, relative to `dir` (a final
 /// symbolic link not followed with `nofollow`), by its effective IDs:
 /// `faccessat` refuses `W_OK` with `EACCES`. Any other answer (it may, the
@@ -211,9 +249,14 @@ const READY: libc::c_int = -1;
 /// The child could not take a step before its open, and opened nothing.
 const NOT_OPENED: libc::c_int = -2;
 
+/// What this side sends the child once a stop can kill it: go on to the
+/// open. A child whose socket ends first opens nothing.
+const GO: libc::c_int = 1;
+
 /// Opens as `request` says in a child, and waits until the child answers
 /// or the open is stopped ([`Stop::stop`]). [`NotStarted`] where no child
-/// was made, or the child ended before its open: nothing was opened.
+/// was made, no stop could kill it, or it ended before its open: nothing
+/// was opened.
 pub(crate) fn open(stop: &Stop, request: &Request) -> Result<Opened, NotStarted> {
 	#[cfg(test)]
 	let id = seam::id(request);
@@ -237,20 +280,26 @@ pub(crate) fn open(stop: &Stop, request: &Request) -> Result<Opened, NotStarted>
 	};
 	#[cfg(test)]
 	let mut spawning = Some(spawning);
-	let child = start(calls, request, theirs.as_raw_fd())?;
+	let child = Arc::new(start(calls, request, theirs.as_raw_fd())?);
 	drop(theirs);
 	#[cfg(test)]
 	seam::note_started(id);
+	#[cfg(test)]
+	seam::pause(id);
 	// The stop kills the child through the slot from now on; a stop that
-	// came before it was filled is seen here.
-	*lock(&stop.child) = Some(child);
+	// came before it was filled is seen here, and the child, not told to go
+	// on, has opened nothing.
+	*lock(&stop.child) = Some(Arc::clone(&child));
 	if stop.stopped() {
 		stop.stop();
+	} else if !(signals(child.as_fd()) && go_on(ours.as_fd())) {
+		// No stop could kill it: it is not told to go on, and exits once its
+		// socket ends, having opened nothing.
+		drop(ours);
+		reap(child.as_fd());
+		return Err(NotStarted);
 	}
-	let pidfd = lock(&stop.child)
-		.as_ref()
-		.map(|fd| fd.as_raw_fd())
-		.unwrap_or(-1);
+	let pidfd = child.as_raw_fd();
 	let mut answer = None;
 	loop {
 		if stop.stopped() {
@@ -296,16 +345,13 @@ pub(crate) fn open(stop: &Stop, request: &Request) -> Result<Opened, NotStarted>
 			break;
 		}
 	}
-	// The child is killed unless it answered, and reaped either way, before
-	// the slot is emptied: a stop meanwhile kills it through the slot.
+	// The child is killed unless it answered, and reaped either way; its
+	// pidfd stays in the slot, so a stop meanwhile kills it.
 	let killed = answer.is_none() || stop.stopped();
 	if killed {
 		stop_child(stop);
 	}
-	let child = lock(&stop.child).take();
-	if let Some(child) = child {
-		reap_or_leave(child, killed);
-	}
+	reap_or_leave(child, killed);
 	// Whatever else the socket holds: the answer of a child that ended, or
 	// an end sent before the stop, which is closed unread.
 	let mut late = None;
@@ -351,7 +397,8 @@ pub(crate) fn open(stop: &Stop, request: &Request) -> Result<Opened, NotStarted>
 
 /// Kills the child, if it still runs, through the stop's slot.
 fn stop_child(stop: &Stop) {
-	if let Some(child) = lock(&stop.child).as_ref() {
+	let child = lock(&stop.child).clone();
+	if let Some(child) = child {
 		kill(child.as_fd());
 	}
 }
@@ -429,11 +476,10 @@ fn receive(socket: BorrowedFd<'_>, flags: libc::c_int) -> Option<Message> {
 /// Reaps the child `pidfd` names. A killed child that has not exited yet
 /// (the kernel holds it in an uninterruptible wait past [`EXIT_WAIT`]) is
 /// reaped by a detached thread, so that the open returns: a killed child
-/// sends nothing more.
-fn reap_or_leave(pidfd: OwnedFd, killed: bool) {
-	let pidfd = std::sync::Arc::new(pidfd);
+/// sends nothing more. Where no thread can be started, it is reaped here.
+fn reap_or_leave(pidfd: Arc<OwnedFd>, killed: bool) {
 	if killed && !has_exited(pidfd.as_fd()) {
-		let theirs = std::sync::Arc::clone(&pidfd);
+		let theirs = Arc::clone(&pidfd);
 		let reaper = std::thread::Builder::new()
 			.name("omp-fifo-reap".into())
 			.spawn(move || reap(theirs.as_fd()));
@@ -684,7 +730,8 @@ fn start(calls: Calls, request: &Request, socket: RawFd) -> Result<OwnedFd, NotS
 
 /// The whole of the child: asks for `SIGKILL` when the thread that made it
 /// ends, and opens nothing where `parent`, that thread's process, has ended
-/// already; closes every descriptor but those in `keep`, says so, opens
+/// already; closes every descriptor but those in `keep`, says so, waits for
+/// [`GO`] on `socket` (and opens nothing where the socket ends first), opens
 /// `path` (relative to `dir`) with `flags`, sends what it got on `socket`,
 /// and exits.
 ///
@@ -711,6 +758,16 @@ unsafe fn run_child(
 			libc::_exit(0);
 		}
 		send(socket, READY, -1);
+		let mut code: libc::c_int = 0;
+		let got = loop {
+			let got = libc::recv(socket, (&raw mut code).cast(), size_of::<libc::c_int>(), 0);
+			if got >= 0 || *libc::__errno_location() != libc::EINTR {
+				break got;
+			}
+		};
+		if got != size_of::<libc::c_int>() as isize || code != GO {
+			libc::_exit(0);
+		}
 		let end = loop {
 			let end = libc::openat(dir, path, flags);
 			if end >= 0 || *libc::__errno_location() != libc::EINTR {
@@ -727,8 +784,7 @@ unsafe fn run_child(
 }
 
 /// Closes every descriptor of the child's but those in `keep` (sorted; -1
-/// for none): `close_range` over each gap, else one descriptor at a time up
-/// to the descriptor limit.
+/// for none), by `close_range` over each gap; false where that fails.
 ///
 /// # Safety
 ///
@@ -759,22 +815,7 @@ unsafe fn close_others(keep: &[RawFd; 3]) -> bool {
 /// As [`run_child`].
 unsafe fn close_between(low: libc::c_uint, high: libc::c_uint) -> bool {
 	// SAFETY: the function's contract; close_range takes no pointer.
-	if unsafe { libc::syscall(libc::SYS_close_range, low, high, 0u32) } == 0 {
-		return true;
-	}
-	let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-	// SAFETY: getrlimit writes the struct it is handed.
-	if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0 {
-		return false;
-	}
-	let end = libc::c_uint::try_from(limit.rlim_cur.min(1 << 24)).unwrap_or(1 << 24);
-	let mut fd = low;
-	while fd <= high && fd < end {
-		// SAFETY: closes a descriptor of the child's own table.
-		unsafe { libc::close(fd as libc::c_int) };
-		fd += 1;
-	}
-	true
+	unsafe { libc::syscall(libc::SYS_close_range, low, high, 0u32) == 0 }
 }
 
 /// Sends `code`, and `end` when it is a descriptor, on `socket`.
@@ -810,9 +851,11 @@ unsafe fn send(socket: RawFd, code: libc::c_int, end: RawFd) {
 
 /// Test seams, for the opens of one FIFO a test watches ([`seam::watch`]):
 /// refuse their child (so they go on without one), count the children
-/// started, and hold the thread of one whose child opened, until the open is
-/// stopped. A FIFO is known by its device and inode, which the test's path
-/// and an open's own (a pin's `/proc/self/fd/N`, a directory entry) share.
+/// started, pause the thread of one whose child started before the stop can
+/// reach that child, and hold the thread of one whose child opened, until
+/// the open is stopped. A FIFO is known by its device and inode, which the
+/// test's path and an open's own (a pin's `/proc/self/fd/N`, a directory
+/// entry) share.
 #[cfg(test)]
 pub(crate) mod seam {
 	use std::{
@@ -827,8 +870,10 @@ pub(crate) mod seam {
 	struct Entry {
 		id:      (u64, u64),
 		refuse:  bool,
+		refused: usize,
 		started: usize,
 		hold:    Option<mpsc::Sender<()>>,
+		pause:   Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
 	}
 
 	static ENTRIES: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
@@ -843,7 +888,14 @@ pub(crate) mod seam {
 	pub(crate) fn watch(path: &Path) -> Watch {
 		let meta = std::fs::metadata(path).unwrap();
 		let id = (meta.dev(), meta.ino());
-		lock(&ENTRIES).push(Entry { id, refuse: false, started: 0, hold: None });
+		lock(&ENTRIES).push(Entry {
+			id,
+			refuse: false,
+			refused: 0,
+			started: 0,
+			hold: None,
+			pause: None,
+		});
 		Watch { id }
 	}
 
@@ -862,6 +914,11 @@ pub(crate) mod seam {
 			with(self.id, |e| e.started).unwrap_or(0)
 		}
 
+		/// How many of its opens were refused a child ([`Watch::refuse`]).
+		pub(crate) fn refused(&self) -> usize {
+			with(self.id, |e| e.refused).unwrap_or(0)
+		}
+
 		/// The next of its opens whose child opened holds its thread before
 		/// it hands the end over, until the open is stopped (at most 10 s);
 		/// the receiver hears when it got there.
@@ -869,6 +926,16 @@ pub(crate) mod seam {
 			let (reached, heard) = mpsc::channel();
 			with(self.id, |e| e.hold = Some(reached));
 			heard
+		}
+
+		/// The next of its opens whose child started pauses its thread before
+		/// the stop can reach the child, until the sender is used or dropped
+		/// (at most 10 s); the receiver hears when it got there.
+		pub(crate) fn pause_before_publish(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+			let (reached, heard) = mpsc::channel();
+			let (go_on, wait) = mpsc::channel();
+			with(self.id, |e| e.pause = Some((reached, wait)));
+			(heard, go_on)
 		}
 	}
 
@@ -906,13 +973,27 @@ pub(crate) mod seam {
 	}
 
 	pub(super) fn refused(id: Option<(u64, u64)>) -> bool {
-		id.and_then(|id| with(id, |e| e.refuse)).unwrap_or(false)
+		id.and_then(|id| {
+			with(id, |e| {
+				e.refused += usize::from(e.refuse);
+				e.refuse
+			})
+		})
+		.unwrap_or(false)
 	}
 
 	pub(super) fn note_started(id: Option<(u64, u64)>) {
 		if let Some(id) = id {
 			with(id, |e| e.started += 1);
 		}
+	}
+
+	pub(super) fn pause(id: Option<(u64, u64)>) {
+		let Some((reached, wait)) = id.and_then(|id| with(id, |e| e.pause.take()).flatten()) else {
+			return;
+		};
+		let _ = reached.send(());
+		let _ = wait.recv_timeout(Duration::from_secs(10));
 	}
 
 	pub(super) fn hold(id: Option<(u64, u64)>, stop: &Stop) {
@@ -1038,6 +1119,36 @@ mod tests {
 		let opened = open(&stop, &request(&path));
 		stopper.join().unwrap();
 		assert!(matches!(opened, Ok(Opened::Stopped)), "the open was not stopped");
+		assert_eq!(watch.started(), 1);
+		assert!(!has_reader(&path), "the stopped open left a reader");
+		let _ = std::fs::remove_dir_all(dir);
+	}
+
+	/// A stop that comes before it can reach the child (whose pidfd is not in
+	/// the stop's slot yet) leaves no reader at any time: the child opens
+	/// only once told to go on, which comes after that.
+	#[test]
+	fn a_stop_before_the_child_is_reachable_leaves_no_reader() {
+		let (dir, path) = fifo("unreachable");
+		let watch = seam::watch(&path);
+		let (reached, go_on) = watch.pause_before_publish();
+		let stop = Arc::new(Stop::new().unwrap());
+		let opener = {
+			let (stop, request) = (Arc::clone(&stop), request(&path));
+			thread::spawn(move || matches!(open(&stop, &request), Ok(Opened::Stopped)))
+		};
+		reached
+			.recv_timeout(Duration::from_secs(10))
+			.expect("no child started");
+		stop.stop();
+		// Time for the child to reach `open(2)`, were it not waiting.
+		let deadline = std::time::Instant::now() + Duration::from_millis(300);
+		while std::time::Instant::now() < deadline {
+			assert!(!has_reader(&path), "a child the stop could not reach opened");
+			thread::sleep(Duration::from_millis(5));
+		}
+		drop(go_on);
+		assert!(opener.join().unwrap(), "the open was not stopped");
 		assert_eq!(watch.started(), 1);
 		assert!(!has_reader(&path), "the stopped open left a reader");
 		let _ = std::fs::remove_dir_all(dir);
