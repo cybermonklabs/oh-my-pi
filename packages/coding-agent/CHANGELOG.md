@@ -41,6 +41,8 @@
 
 ### Changed
 
+- `tab.saveState()` writes default state files under the config root, so they follow `PI_CONFIG_DIR` and `OMP_CONFIG_ROOT` instead of always `~/.omp/browser-state`
+- The browser relay's native-host launcher and a session forked into another terminal pane carry `OMP_CONFIG_ROOT` and `OMP_DOWNLOAD_ROOT`, so the host and the fork use the roots of the omp that started them
 - Sessions in files take an OS lock on each session and on each write, with or without a daemon, so two processes on one machine no longer write one transcript where no daemon runs.
 - `omp mv` refuses to move a directory while a session of it is open, and names the session to close.
 - A Redis store finds a session by the id in its file name. A session in a file named for another id is not found, and a nested subagent transcript is not found by an id prefix.

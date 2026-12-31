@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added `OMP_CONFIG_ROOT`, an absolute config root that replaces `~/.omp` on every OS (profiles, the default agent directory, and all state, data and caches move under it), and `OMP_DOWNLOAD_ROOT`, a config root that holds only the version-fixed downloads (the managed Chromium, the native addon and its grammars, FastEmbed models and runtime, tiny models), so several config roots share one copy; added `getConfigRootOverride()` and `getBrowserStateDir()`
 - Added `createIndexesIfUnlocked`, which makes the named indexes a store lacks in one `writeIfUnlocked` transaction, finding each by its name, so a store that holds them all takes no lock
 - Added `writeIfUnlocked`, which runs a write transaction only if it can take the write lock at once and does nothing while another connection holds a lock or when the store cannot be written, for work a later open can do instead, such as making an index that only speeds reads
 - Added `setDefaultProcessName()` so a generic name never overwrites a name set with `setProcessName()` ([#24958](https://github.com/can1357/oh-my-pi/pull/24958) by [@sjawhar](https://github.com/sjawhar)).
