@@ -68,6 +68,7 @@
 
 ### Fixed
 
+- A memory recall that came late, after the backend failed at the first prompt, survives a compaction between two tool calls. Before, the prompt rendered after the compaction still took it as on its way, and the rest of the session had no memories.
 - A rate limit that cuts a reply after its first visible text keeps that text, waits or changes the model, and goes on from there, instead of ending the turn with an error
 - `gh` and `glab` get the environment of the moment they run, so a variable that a session hook set, such as `OMP_SESSION_ID`, reaches them
 - A subagent revived from its transcript has its session's Hindsight or Mnemopi memory again, so `recall`, `retain` and `reflect` work in it

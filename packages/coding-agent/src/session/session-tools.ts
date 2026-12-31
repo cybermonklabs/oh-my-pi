@@ -2732,6 +2732,9 @@ export class SessionTools {
 	reconcileHead(): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
 			if (this.#host.isDisposed()) return;
+			// Once the context holds the recall a turn committed to deliver, the context alone says whether it still
+			// does: a compaction can take the message out, and the prompt rendered after it must carry the recall.
+			if (this.#stagedRecall) this.#carriedRecalls();
 			const model = this.#host.model();
 			// Hosts without an explicit capture still fold the startup head against its own tools.
 			this.seedHeadSignature();
