@@ -1556,7 +1556,9 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * gathering lines on `path` closes here, so a line another session queues later goes in a batch of its own,
 	 * which the drain does not wait for. The drain reports a failure of a drain-tracked op on `path` queued
 	 * before this was taken, and leaves a later op's failure for that op's own session to drain. Every
-	 * drain-tracked op is queued when its write is called, so none of the session's is left out.
+	 * drain-tracked op is queued when its write is called, so none of the session's is left out. A failure of an
+	 * op that settled before this was taken is such a failure too: with nothing queued on `path`, the drain only
+	 * reports it, so a caller that drains this in place of {@link drain} (a flush) does not miss it.
 	 */
 	writesQueued(path: string, _options?: { underClaim?: boolean }): QueuedWrites | undefined {
 		this.#gathering.delete(path);
@@ -1565,7 +1567,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		if (queued) work.push(queued);
 		const ordered = this.#asyncWriteTail.get(path);
 		if (ordered) work.push(ordered);
-		if (work.length === 0) return undefined;
+		if (work.length === 0 && !this.#drainErrors.has(path)) return undefined;
 		const through = this.#opSeq;
 		return {
 			drain: async () => {

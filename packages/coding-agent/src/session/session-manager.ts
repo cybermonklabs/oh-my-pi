@@ -8677,8 +8677,9 @@ export class SessionManager {
 				this.#forceFileCreation = true;
 				await this.#rewriteAtomically();
 				// The rewrite can queue appends for entries recorded while it
-				// published. Confirm those too before reporting the move complete.
-				await this.flush();
+				// published. Confirm those too before reporting the move complete,
+				// and every write to the path, a later one too.
+				await this.flush({ untilIdle: true });
 			} else if (
 				relocationToken &&
 				relocationToken.preWriteValid &&
@@ -8707,7 +8708,7 @@ export class SessionManager {
 				this.#appendToCurrentSessionFile();
 				// Persistence failures are already latched and reported by the
 				// write path. Keep the move error rather than replacing it.
-				await this.flush().catch(() => undefined);
+				await this.flush({ untilIdle: true }).catch(() => undefined);
 			}
 			throw error;
 		} finally {
@@ -8795,7 +8796,8 @@ export class SessionManager {
 		if (this.#atomicEntryBatch) throw new Error("Atomic persistence lock ownership was violated.");
 		try {
 			await this.ensureOnDisk();
-			await this.flush();
+			// The batch publishes the whole journal in one replace: no append may still be queued on the file.
+			await this.flush({ untilIdle: true });
 		} catch (error) {
 			const operationError = toError(error);
 			await this.#authoritativelyRewriteCurrentStateLocked(operationError);
@@ -8890,13 +8892,17 @@ export class SessionManager {
 		if (durable) this.#appendTailPastFrontier(durable);
 	}
 
-	/** {@link #healMissingEntries} on the disk queue, then wait until a deferring backend confirms what it wrote. */
-	async #healMissingEntriesAndSettle(afterSeal = false): Promise<void> {
+	/**
+	 * {@link #healMissingEntries} on the disk queue, then wait until a deferring backend confirms what it wrote. With
+	 * `drain` "queued" (a flush) it waits for the writes queued on each own path when its drain begins; else, as a
+	 * close or a switch does, until nothing is queued there, a later write too ({@link #drainOwnWrites}).
+	 */
+	async #healMissingEntriesAndSettle(afterSeal = false, drain: "queued" | "all" = "all"): Promise<void> {
 		await this.#scheduleDiskWork(async () => this.#healMissingEntries(afterSeal), { ignoreEpoch: true }).catch(
 			() => undefined,
 		);
 		await this.#scheduleDiskWork(async () => {
-			await this.#drainOwnWrites();
+			await this.#drainOwnWrites(drain);
 		}).catch(() => undefined);
 		await Promise.all(this.#pendingAppendConfirmations);
 	}
@@ -8925,8 +8931,13 @@ export class SessionManager {
 	 * is drained by what was queued there when the manager left it, not by its path: the path's queue holds the
 	 * writes another manager makes there later, which are not this one's to wait for or report. It leaves
 	 * {@link #leftWritePaths} once that drain settled, failed or not, unless the manager left it again meanwhile.
+	 *
+	 * With `scope` "queued" (a flush), an own path's drain waits for the writes queued on it when that drain begins
+	 * ({@link SessionStorage.writesQueued}), not for a later one: a session that keeps writing, as a running agent
+	 * does, would otherwise keep its own flush waiting for as long as it writes. A later write's failure stays for
+	 * the next drain of the path. With "all" (a close, a switch), it waits until nothing is queued on the path.
 	 */
-	async #drainOwnWrites(): Promise<void> {
+	async #drainOwnWrites(scope: "queued" | "all" = "all"): Promise<void> {
 		const drained = new Set<string>();
 		const drainedLeft = new Set<QueuedWrites>();
 		let failure: { error: unknown } | undefined;
@@ -8937,7 +8948,9 @@ export class SessionManager {
 			for (const path of paths) {
 				drained.add(path);
 				try {
-					await this.#storage.drain(path);
+					const queued = scope === "queued" ? this.#storage.writesQueued?.(path) : undefined;
+					// Nothing queued: the path's drain returns at once, with a failure of a write that settled before.
+					await (queued ? queued.drain() : this.#storage.drain(path));
 				} catch (error) {
 					failure ??= { error };
 				}
@@ -8967,8 +8980,19 @@ export class SessionManager {
 	 * `OMP_SESSION_EXCLUSIVE=1` stop it rejects with the stop
 	 * ({@link SessionExclusiveStopError}) while storage does not hold every entry.
 	 * A queued whole rewrite settles first along with any sibling's artifact copy.
+	 * Each drain waits for the writes queued on the session's paths when it
+	 * begins, not for later ones, so a session that keeps writing does not
+	 * keep its flush waiting ({@link #drainOwnWrites}).
+	 *
+	 * A caller that leaves the session next, or stops writing it (a switch, a
+	 * branch, a fork, a move, an exit), passes `untilIdle`: each drain then
+	 * waits for the writes queued while it waits too, until none is queued on
+	 * the session's paths. An entry appended during the flush could otherwise
+	 * be refused after it returns, when nothing writes the session to store
+	 * that entry again.
 	 */
-	async flush(): Promise<void> {
+	async flush(options?: { untilIdle?: boolean }): Promise<void> {
+		const drain = options?.untilIdle ? "all" : "queued";
 		await this.#pendingDrop?.settled.promise;
 		// Entries waiting for the store to load the session's directory are written once it has.
 		if (this.#scopeLoad) await this.#scopeSettled();
@@ -8988,11 +9012,11 @@ export class SessionManager {
 			// flush() see the write durably visible to readers: this manager's own
 			// writes only, never another session's (see #drainOwnWrites).
 			await this.#scheduleDiskWork(async () => {
-				await this.#drainOwnWrites();
+				await this.#drainOwnWrites(drain);
 			}).catch(() => undefined);
 			await Promise.all(this.#pendingAppendConfirmations);
 			await this.#pendingArtifactCopy?.done;
-			if (this.#hasUnsavedEntries()) await this.#healMissingEntriesAndSettle();
+			if (this.#hasUnsavedEntries()) await this.#healMissingEntriesAndSettle(false, drain);
 			if (!this.#parentMoveFollow && !this.#queuedConflictRecovery && !this.#pendingWholeRewrite) break;
 			await this.#parentMoveFollow;
 			await this.#queuedConflictRecovery;
@@ -9053,25 +9077,29 @@ export class SessionManager {
 	 * whole rewrite is not made durable synchronously: that rewrite reads the
 	 * entries before the cut first (see {@link #rewriteWithHistory}), and on any
 	 * storage the promise is then {@link flush}'s, which waits for it.
+	 *
+	 * Nothing writes the session after the exit record this serves, so each
+	 * flush here waits until no write is queued on the session's paths
+	 * ({@link flush} with `untilIdle`), a write queued while it waits included.
 	 */
 	flushSyncThenConfirm(): Promise<void> | undefined {
 		if (!this.#storage.defersSyncPublish) {
 			this.flushSync();
-			return this.#pendingWholeRewrite ? this.flush() : undefined;
+			return this.#pendingWholeRewrite ? this.flush({ untilIdle: true }) : undefined;
 		}
 		let flushed: Promise<void>;
 		try {
 			this.flushSync();
-			flushed = this.flush();
+			flushed = this.flush({ untilIdle: true });
 		} catch (error) {
 			if (!(error instanceof SessionWriteConflictError)) throw error;
 			// The drain hands back (and clears) the first failure of this manager's
 			// own writes, and the conflict latched first keeps that failure out of the
 			// persistence log: report it in place of the conflict when the flush fails too.
 			flushed = this.#drainOwnWrites().then(
-				() => this.flush(),
+				() => this.flush({ untilIdle: true }),
 				drainError =>
-					this.flush().catch(() => {
+					this.flush({ untilIdle: true }).catch(() => {
 						throw drainError;
 					}),
 			);

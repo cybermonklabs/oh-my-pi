@@ -18590,7 +18590,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						logger.error("Failed to delete session during /delete", { err });
 					}
 				} else {
-					await this.sessionManager.flush();
+					// The new session leaves this one, which nothing writes afterwards.
+					await this.sessionManager.flush({ untilIdle: true });
 				}
 				await this.sessionManager.newSession({
 					...options,
@@ -18694,10 +18695,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return setSessionName.call(this.sessionManager, name, source, trigger);
 	}
 
-	/** Write pending bash output and every session entry to the session file, as {@link fork} does before copying it. */
+	/**
+	 * Write pending bash output and every session entry to the session file, as {@link fork} does before copying it.
+	 * The flush waits until no write is queued on the file: a fork leaves the session next.
+	 */
 	async flushToDisk(): Promise<void> {
 		await this.#bash.flushPending();
-		await this.sessionManager.flush();
+		await this.sessionManager.flush({ untilIdle: true });
 	}
 
 	/**
@@ -20718,8 +20722,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.#sessionBeforeSwitchReconciler?.();
 
 		await this.#bash.flushPending();
-		// Flush pending writes before switching so restore snapshots reflect committed state.
-		await this.sessionManager.flush();
+		// Flush pending writes before switching so restore snapshots reflect committed state. A switch to another
+		// session leaves this one, which nothing writes afterwards, so the flush waits until no write is queued on its file.
+		await this.sessionManager.flush({ untilIdle: true });
 		if (!this.sessionManager.isHistoryLoaded()) await this.sessionManager.loadHistory();
 		const previousSessionState = this.sessionManager.captureState();
 		const bashTransition = this.#bash.beginSessionTransition();
@@ -21361,8 +21366,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		if (this.#tools.hasPendingPromptApply) await this.applyPendingPrompt(`stored prompt ${reason}`);
 		await this.#bash.flushPending();
-		// Flush pending writes before branching
-		await this.sessionManager.flush();
+		// Flush pending writes before branching; the branch leaves this session, which nothing writes afterwards.
+		await this.sessionManager.flush({ untilIdle: true });
 		// Last refusal point. Nothing below is rolled back when the transition stops, so an
 		// idle-only snapshot refuses here, after the flush awaits but before any state of the
 		// old session (pending messages, auto-learn capture) is discarded.
@@ -21529,7 +21534,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#usagePreflightReadyForNextModelCall = false;
 		if (this.#tools.hasPendingPromptApply) await this.applyPendingPrompt("stored prompt btw branch");
 		await this.#bash.flushPending();
-		await this.sessionManager.flush();
+		// The branch below leaves this session, which nothing writes afterwards.
+		await this.sessionManager.flush({ untilIdle: true });
 		const bashTransition = this.#bash.beginSessionTransition();
 		this.#abortAutolearnCapture();
 		await this.#drainAutolearnCapture();

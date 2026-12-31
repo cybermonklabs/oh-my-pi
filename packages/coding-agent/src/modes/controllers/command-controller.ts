@@ -1559,7 +1559,8 @@ export class CommandController {
 		}
 
 		try {
-			await this.ctx.sessionManager.flush();
+			// The fork's process reads the session file as it starts: every write queued on it, a later one too, lands first.
+			await this.ctx.sessionManager.flush({ untilIdle: true });
 		} catch (error) {
 			logger.error("Failed to flush the session before opening a terminal fork", { error });
 			this.ctx.showError("Cannot open a fork in another terminal: failed to save the current session.");

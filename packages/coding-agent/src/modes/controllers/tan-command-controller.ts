@@ -176,7 +176,8 @@ export class TanCommandController {
 		const label = `/tan ${previewWork(trimmedWork)}`;
 
 		await this.ctx.sessionManager.ensureOnDisk();
-		await this.ctx.sessionManager.flush();
+		// The clone is read from the session file: every write queued on it, a later one too, lands first.
+		await this.ctx.sessionManager.flush({ untilIdle: true });
 
 		// The clone lives where this session lives, so a failed dispatch removes it from there.
 		const parentStorage = this.ctx.sessionManager.getStorage();

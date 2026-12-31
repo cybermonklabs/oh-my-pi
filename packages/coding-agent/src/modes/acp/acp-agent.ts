@@ -2155,7 +2155,8 @@ export class AcpAgent implements Agent {
 			if (isPromptTurnInFlight(loaded.promptTurn)) {
 				throw new Error(`ACP session fork is unavailable while a prompt is in progress: ${sessionId}`);
 			}
-			await loaded.session.sessionManager.flush();
+			// The fork is read from the session file: every write queued on it, a later one too, lands first.
+			await loaded.session.sessionManager.flush({ untilIdle: true });
 			const sessionPath = loaded.session.sessionManager.getSessionFile();
 			if (!sessionPath) {
 				throw new Error(`ACP session cannot be forked before it is persisted: ${sessionId}`);
