@@ -164,7 +164,8 @@ describe("UiHelpers.renderInitialMessages", () => {
 
 		expect(harness.transcriptSpy).toHaveBeenCalledWith(expect.objectContaining({ collapseCompactedHistory: true }));
 		expect(llmContextSpy).not.toHaveBeenCalled();
-		expect(renderSpy).toHaveBeenCalledWith(transcript, { updateFooter: true });
+		// An idle replay also passes the extension it pauses for (see ReplayExtension).
+		expect(renderSpy).toHaveBeenCalledWith(transcript, expect.objectContaining({ updateFooter: true }));
 		expect(harness.commits()).toEqual([false]);
 	});
 

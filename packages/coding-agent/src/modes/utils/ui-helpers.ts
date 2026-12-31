@@ -12,7 +12,7 @@ import { settings } from "../../config/settings";
 import { logoIcon } from "../../config/provider-icons";
 import { InternalUrlRouter } from "../../internal-urls";
 import type { AgentSession } from "../../session/agent-session";
-import { type AgentViewSession, localObfuscator } from "../../session/agent-session-handle";
+import { type AgentViewSession, hasOpenRun, localObfuscator } from "../../session/agent-session-handle";
 import type { QueueSnapshot } from "../../session/agent-session-types";
 import {
 	ToolFactsIndex,
@@ -363,6 +363,27 @@ interface ReplayContinuation {
 	readonly readAssistants: Map<string, AssistantView>;
 }
 
+/**
+ * A full replay that entries appended while it yields may extend ({@link RenderSessionContextOptions.extension}).
+ * Its steps pause after their last message, before they close open groups and hand in-flight state to the
+ * controller, until the driver gives them a longer context that starts with the one drawn, or lets them finish.
+ */
+export interface ReplayExtension {
+	/** The paused steps, for the driver to resume. */
+	steps: Generator<void, void, void> | undefined;
+	/** Set while the steps wait after their last message. */
+	waiting: boolean;
+	/** The longer context to go on with; none lets the steps finish. */
+	next: ReplayContext | undefined;
+	/** The staged transcript's length and last block after the replay's latest chunk. */
+	length: number;
+	last: TranscriptBlock | undefined;
+	/** Something other than the replay and its notices wrote to the staged transcript. */
+	touched: boolean;
+	/** Rows something else appended to the staged transcript (a live turn's), taken out again on extension. */
+	foreign: TranscriptBlock[];
+}
+
 /** Synchronous {@link materializeImageChipLinks} for transcript rebuilds. */
 export function imageLinksForMessage(
 	images: readonly ImageContent[],
@@ -575,18 +596,31 @@ export class UiHelpers {
 		options: RenderSessionContextOptions,
 		renderChunk?: () => void,
 	): Promise<void> {
-		await this.#renderChunks(this.#renderSessionContextSteps(sessionContext, options), renderChunk);
+		const steps = this.#renderSessionContextSteps(sessionContext, options);
+		const extension = options.extension;
+		if (extension) extension.steps = steps;
+		await this.#renderChunks(steps, renderChunk, extension);
 	}
 
-	async #renderChunks(steps: Generator<void, void, void>, renderChunk?: () => void): Promise<void> {
+	async #renderChunks(
+		steps: Generator<void, void, void>,
+		renderChunk?: () => void,
+		extension?: ReplayExtension,
+	): Promise<void> {
 		const session = this.ctx.viewSession;
 		const buildChunk = (): boolean => {
+			if (extension) this.#noteStagedWrites(extension);
 			const start = performance.now();
+			let done = false;
 			for (let i = 0; i < TRANSCRIPT_RENDER_CHUNK_MESSAGES; i++) {
-				if (steps.next().done) return true;
+				if (steps.next().done || extension?.waiting) {
+					done = true;
+					break;
+				}
 				if (performance.now() - start >= TRANSCRIPT_RENDER_CHUNK_MS) break;
 			}
-			return false;
+			if (extension) this.#markStaged(extension);
+			return done;
 		};
 		// Publish all blocks and result updates from a chunk before following their fleet routes.
 		while (!batch(buildChunk)) {
@@ -594,6 +628,49 @@ export class UiHelpers {
 			await waitForImmediate();
 			if (session !== this.ctx.viewSession) return;
 		}
+	}
+
+	#markStaged(extension: ReplayExtension): void {
+		const transcript = this.ctx.shell.transcript;
+		extension.length = transcript.length;
+		extension.last = transcript.at(-1);
+	}
+
+	/**
+	 * Note what changed the staged transcript since the replay's latest chunk. Rows something else appended
+	 * are foreign: an extension takes them out again, as a restart drops them, and draws their entries from
+	 * the session. A notice (status, warning, error) stays where it landed, as in a replay that does not
+	 * start over. Any other change needs the full replay.
+	 */
+	#noteStagedWrites(extension: ReplayExtension): void {
+		const transcript = this.ctx.shell.transcript;
+		const length = transcript.length;
+		if (length === extension.length && transcript.at(-1) === extension.last) return;
+		if (
+			length > extension.length &&
+			(extension.length === 0 || transcript.at(extension.length - 1) === extension.last)
+		) {
+			for (let i = extension.length; i < length; i++) {
+				const block = transcript.at(i)!;
+				if (!this.#notices.has(block)) extension.foreign.push(block);
+			}
+		} else extension.touched = true;
+		this.#markStaged(extension);
+	}
+
+	/** Take the foreign rows out of the staged transcript, with the routes into them. */
+	#dropForeignRows(extension: ReplayExtension, messages: readonly AgentMessage[]): void {
+		if (extension.foreign.length === 0) return;
+		const ctx = this.ctx;
+		const foreign = new Set(extension.foreign);
+		extension.foreign = [];
+		for (const message of messages) {
+			const block = ctx.transcriptBlocks.get(message);
+			if (block && foreign.has(block)) ctx.transcriptBlocks.delete(message);
+		}
+		for (const [id, pending] of ctx.pendingTools) if (foreign.has(pending.block)) ctx.pendingTools.delete(id);
+		for (const block of foreign) ctx.shell.transcript.remove(block);
+		this.#markStaged(extension);
 	}
 
 	/** The steps of a history replay into `target`'s own transcript (a replica of the session's). */
@@ -613,23 +690,28 @@ export class UiHelpers {
 		const { viewSession } = ctx;
 		// Preserved: message_start handler owns this lifecycle (see #783)
 		if (!resume) ctx.pendingTools.clear();
-		const activeFrames = new Map(
+		let activeFrames = new Map(
 			ctx.viewSession.activeToolExecutionUpdates?.().map(event => [event.toolCallId, event.partialResult]),
 		);
-		const runningAsyncJobs = ctx.viewSession.getAsyncJobSnapshot?.()?.running ?? [];
+		let runningAsyncJobs = ctx.viewSession.getAsyncJobSnapshot?.()?.running ?? [];
+		const extension = resume || replica ? undefined : options.extension;
 		// Reseed the cache-invalidation baseline: this rebuild re-derives every
 		// turn's marker from usage, and the last turn becomes the live baseline.
 		if (!resume) {
 			ctx.lastAssistantUsage = undefined;
 			ctx.servedModelTracker = new ServedModelTracker();
 		}
+		// An extendable replay keeps its own baseline and announced models while it yields: a reply a turn
+		// draws live meanwhile writes ctx's, and its rows come out again (see #dropForeignRows).
+		let replayUsage = ctx.lastAssistantUsage;
+		const servedModels = extension ? new ServedModelTracker() : ctx.servedModelTracker;
 
 		if (options.updateFooter) {
 			ctx.statusLine.refresh();
 			ctx.updateEditorBorderColor();
 		}
 
-		const linkTargets = getAssistantMessageLinkTargets(ctx);
+		let linkTargets = getAssistantMessageLinkTargets(ctx);
 		const { sessionManager } = viewSession;
 		const entries = resume?.addedEntries ?? sessionManager.getEntriesView?.() ?? sessionManager.getEntries();
 		// A subagent's view opens with its spawn's shared context; a replica shows history only.
@@ -770,8 +852,8 @@ export class UiHelpers {
 			}
 		}
 		const native = ctx.shell.native();
-		const messages = sessionContext.messages;
-		const count = resume?.end ?? messages.length;
+		let messages = sessionContext.messages;
+		let count = resume?.end ?? messages.length;
 		const from = resume?.from ?? 0;
 		let results: Map<string, ToolResultMessage | undefined> | undefined;
 		if (transcript.repairing) {
@@ -798,13 +880,51 @@ export class UiHelpers {
 				}
 			}
 		}
-		for (let i = from; i < count; i++) {
-			// Yield BEFORE each message (except the first) rather than after: the
-			// per-message body has several early `continue` paths (preserved live
-			// results, image-only and grouped `read` results), and a trailing yield
-			// is skipped by all of them. Yielding at the top of the next iteration
-			// is reached no matter how the prior message exited.
-			if (i > from) yield;
+		for (let i = from; ; i++) {
+			if (i >= count) {
+				// Entries appended while the replay yielded extend it from here (see ReplayExtension): open
+				// read groups, waits, usage rows and calls without results carry over the seam.
+				while (extension && i >= count) {
+					extension.waiting = true;
+					yield;
+					extension.waiting = false;
+					const next = extension.next;
+					extension.next = undefined;
+					if (!next) break;
+					const added = next.messages.slice(count);
+					for (const message of added) this.ctx.noteDisplayableThinkingContent(message);
+					const callIds = toolCallIdsOf(added);
+					if (callIds.size > 0) {
+						const facts =
+							sessionManager.entryIndex?.(toolFactsIndex) ??
+							ToolFactsIndex.of(sessionManager.getEntriesView?.() ?? sessionManager.getEntries());
+						const branch = sessionManager.getBranchView?.() ?? sessionManager.getBranch();
+						const starts = toolStartTimesOnBranch(
+							branch,
+							0,
+							[...callIds].filter(id => facts.started(id)),
+						);
+						toolStarts = new Map([...toolStarts, ...starts]);
+						settledJobs = new Map([...settledJobs, ...facts.snapshot(callIds)]);
+					}
+					activeFrames = new Map(
+						ctx.viewSession.activeToolExecutionUpdates?.().map(event => [event.toolCallId, event.partialResult]),
+					);
+					runningAsyncJobs = ctx.viewSession.getAsyncJobSnapshot?.()?.running ?? [];
+					linkTargets = getAssistantMessageLinkTargets(ctx);
+					sessionContext = next;
+					messages = next.messages;
+					count = messages.length;
+				}
+				if (i >= count) break;
+			} else if (i > from) {
+				// Yield BEFORE each message (except the first) rather than after: the
+				// per-message body has several early `continue` paths (preserved live
+				// results, image-only and grouped `read` results), and a trailing yield
+				// is skipped by all of them. Yielding at the top of the next iteration
+				// is reached no matter how the prior message exited.
+				yield;
+			}
 			const message = messages[i]!;
 			if (isLiveTranscriptMessage(message)) {
 				// Voice rows are interleaved display only: neither role starts or ends
@@ -829,11 +949,14 @@ export class UiHelpers {
 				const explained = sessionContext.cacheMissExplainedAt?.[i] ?? false;
 				assistant.cacheInvalidation.set(
 					cfgDisplayCacheMissMarker.get(ctx.settings) && !explained
-						? (detectCacheInvalidation(ctx.lastAssistantUsage, usage) ?? undefined)
+						? (detectCacheInvalidation(replayUsage, usage) ?? undefined)
 						: undefined,
 				);
-				if (usage.cacheRead + usage.cacheWrite + usage.input > 0) ctx.lastAssistantUsage = usage;
-				assistant.servedModelMismatch.set(ctx.servedModelTracker.check(message));
+				if (usage.cacheRead + usage.cacheWrite + usage.input > 0) {
+					replayUsage = usage;
+					ctx.lastAssistantUsage = usage;
+				}
+				assistant.servedModelMismatch.set(servedModels.check(message));
 				// Rebuild reconstructs immutable history; seal (not finalize) because
 				// a pending entry otherwise keeps the group active indefinitely.
 				if (assistantHasVisibleContent(message)) {
@@ -1115,6 +1238,10 @@ export class UiHelpers {
 				if (text) presentKeyedRow(ctx, `recap:${text}`, () => recapBlock(text));
 			}
 		}
+		if (extension) {
+			ctx.lastAssistantUsage = replayUsage;
+			ctx.servedModelTracker = servedModels;
+		}
 		// A compaction (or model/plan-mode switch) after the last assistant turn
 		// rewrote the prompt prefix: the next live turn's miss is expected.
 		if (sessionContext.nextCacheMissExplained) ctx.lastAssistantUsage = undefined;
@@ -1390,6 +1517,42 @@ export class UiHelpers {
 		};
 	}
 
+	/**
+	 * Whether `next`, built when the session stood at `key`, only adds messages to what a paused pass drew
+	 * from `from`: the pass then draws them after its last one instead of starting over. A rewind, a branch
+	 * move, a compaction, an edit of a drawn entry, a turn that ran meanwhile, or a row drawn live into the
+	 * staged transcript needs the full replay.
+	 */
+	#extendsReplay(
+		extension: ReplayExtension,
+		from: ViewKey,
+		drawn: TranscriptReplayPrefix,
+		key: ViewKey,
+		next: SessionContext,
+	): boolean {
+		const ctx = this.ctx;
+		// A turn's live events route into the staged maps: its replay stays whole and atomic.
+		if (key.streaming || key.runStartedAt !== undefined || from.runStartedAt !== undefined) return false;
+		if (!canExtendView(from, key) || key.entries <= from.entries || !drawn.matches(next)) return false;
+		const captions = cfgDisplayStepSummaries.get(ctx.settings);
+		for (const entry of ctx.session.sessionManager.getEntriesView().slice(from.entries, key.entries)) {
+			// A compaction or branch summary changes what the transcript shows before it; a job's last frame
+			// and a late step caption change rows already drawn.
+			if (entry.type === "compaction" || entry.type === "branch_summary" || jobResultOf(entry)) return false;
+			if (captions && entry.type === "model_usage" && entry.purpose === STEP_SUMMARY_PURPOSE) return false;
+		}
+		this.#noteStagedWrites(extension);
+		if (extension.touched) return false;
+		// Display can precede persistence: a prompt or reply drawn live may only be a foreign row, which
+		// comes out before its entry is drawn.
+		const foreign = new Set(extension.foreign);
+		for (let i = drawn.length; i < next.messages.length; i++) {
+			const block = ctx.transcriptBlocks.get(next.messages[i]!);
+			if (block && !foreign.has(block)) return false;
+		}
+		return true;
+	}
+
 	/** Invalidate main's cached view when rendering settings change or the mode is torn down. */
 	discardParkedView(): void {
 		this.#parking = undefined;
@@ -1498,12 +1661,17 @@ export class UiHelpers {
 			ctx.clearPendingExecRuns();
 			ctx.updatePendingMessagesDisplay();
 			let irc: IrcExpiryReplay | undefined;
+			let extension: ReplayExtension | undefined;
 			while (true) {
 				const passRendererSetVersion = this.#textRendererSetVersion;
 				irc =
 					parked?.irc && parked.key.sessionId === ctx.session.sessionManager.getSessionId()
 						? parked.irc.beginReplay()
 						: undefined;
+				extension = undefined;
+				// What the pass drew from, while it may be extended (see #extendsReplay).
+				let drawnKey: ViewKey | undefined;
+				let drawn: TranscriptReplayPrefix | undefined;
 				// Live events mutate the same maps; keep their replay atomic so a delta cannot land
 				// halfway through rebuilding its pending tool block. A focus change queues the
 				// view's events behind its rebuild, so its replay may yield to input.
@@ -1514,11 +1682,60 @@ export class UiHelpers {
 				} else if (ctx.viewSession.isStreaming && !options.focus) {
 					ctx.renderSessionContext(context, renderOptions);
 				} else {
-					await ctx.renderSessionContextIncrementally(context, renderOptions);
+					// An idle pass over main's view pauses after its last message: entries appended while
+					// it yields are drawn after it instead of starting over.
+					if (ctx.viewSession === ctx.session && !hasOpenRun(ctx.viewSession)) {
+						extension = {
+							steps: undefined,
+							waiting: false,
+							next: undefined,
+							length: transcript.length,
+							last: transcript.at(-1),
+							touched: false,
+							foreign: [],
+						};
+						drawnKey = viewKey(ctx.session);
+						drawn = new TranscriptReplayPrefix(context);
+					}
+					await ctx.renderSessionContextIncrementally(
+						context,
+						extension ? { ...renderOptions, extension } : renderOptions,
+					);
 				}
 				if (superseded()) return;
-				const entriesChanged = ctx.viewSession.sessionManager.getEntries().length !== replayEntryCount;
-				if (!entriesChanged && passRendererSetVersion === this.#textRendererSetVersion) break;
+				let changed = false;
+				// A context built for an extension that did not fit, still current for the full replay.
+				let rebuilt: SessionContext | undefined;
+				while (true) {
+					const entryCount = ctx.viewSession.sessionManager.getEntries().length;
+					const rendererChanged = passRendererSetVersion !== this.#textRendererSetVersion;
+					changed =
+						entryCount !== replayEntryCount ||
+						rendererChanged ||
+						(drawnKey !== undefined && !canExtendView(drawnKey, viewKey(ctx.session)));
+					if (!changed || rendererChanged || !extension?.waiting) break;
+					if (replayAttempts + 1 >= TRANSCRIPT_REPLAY_MAX_ATTEMPTS) break;
+					// Read before the build: an entry the build itself sees later counts as appended next time.
+					const key = viewKey(ctx.session);
+					const next = buildContext();
+					rebuilt = next;
+					if (!this.#extendsReplay(extension, drawnKey!, drawn!, key, next)) break;
+					await refreshAssistantMessageLinkTargets(ctx, assistantMessages(next, drawn!.length));
+					rebuilt = undefined;
+					if (superseded()) return;
+					this.#noteStagedWrites(extension);
+					if (extension.touched || hasOpenRun(ctx.viewSession)) break;
+					this.#dropForeignRows(extension, next.messages);
+					replayAttempts++;
+					replayEntryCount = key.entries;
+					drawnKey = key;
+					drawn = new TranscriptReplayPrefix(next);
+					context = next;
+					extension.next = next;
+					await this.#renderChunks(extension.steps!, undefined, extension);
+					if (superseded()) return;
+				}
+				if (!changed) break;
 				replayAttempts++;
 				if (replayAttempts >= TRANSCRIPT_REPLAY_MAX_ATTEMPTS) {
 					// A source keeps persisting entries faster than a full replay pass
@@ -1532,10 +1749,11 @@ export class UiHelpers {
 					break;
 				}
 				// An extension persisted a display message, or the extension text renderer set
-				// changed, while the transcript replay yielded. The display callback stayed gated by
-				// initialChatRendered; discard the stale partial tree and replay the current session
-				// once more instead of letting a reentrant synchronous rebuild interleave.
-				context = buildContext();
+				// changed, while the transcript replay yielded, and it does not only add to what the
+				// pass drew. The display callback stayed gated by initialChatRendered; discard the
+				// stale partial tree and replay the current session once more instead of letting a
+				// reentrant synchronous rebuild interleave.
+				context = rebuilt ?? buildContext();
 				replayEntryCount = ctx.viewSession.sessionManager.getEntries().length;
 				await refreshAssistantMessageLinkTargets(ctx, assistantMessages(context));
 				if (superseded()) return;
@@ -1543,6 +1761,13 @@ export class UiHelpers {
 				stage();
 				ctx.transcriptBlocks = new WeakMap();
 				ctx.pendingTools.clear();
+			}
+			// A pass paused for appended entries closes its open groups and hands its in-flight state on.
+			if (extension?.waiting) {
+				const steps = extension.steps!;
+				batch(() => {
+					while (!steps.next().done) {}
+				});
 			}
 
 			// Rows drawn with the old text renderer set are already in scrollback; retire them as

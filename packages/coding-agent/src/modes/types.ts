@@ -100,6 +100,7 @@ import type { EventController } from "./controllers/event-controller";
 import type { OAuthManualInputManager } from "./oauth-manual-input";
 import type { TanDispatch } from "./tangents";
 import type { ConversationPosition } from "./utils/conversation-position";
+import type { ReplayExtension } from "./utils/ui-helpers";
 import type { ShowStatusOptions } from "./view-model/chrome/status-notice";
 import type { TrackSegment } from "./view-model/chrome/segment-track";
 import type { TurnUsageSummary } from "./view-model/overlays/usage-row";
@@ -424,6 +425,11 @@ export interface RenderSessionContextOptions {
 	updateFooter?: boolean;
 	/** Tool calls whose existing live block remains the sole render owner across a rebuild. */
 	preservedLiveToolCallIds?: ReadonlySet<string>;
+	/**
+	 * Set by the transcript replay only: its steps pause after the last message so entries appended
+	 * meanwhile can be drawn after it ({@link ReplayExtension}).
+	 */
+	extension?: ReplayExtension;
 }
 
 export interface RenderInitialMessagesOptions {
