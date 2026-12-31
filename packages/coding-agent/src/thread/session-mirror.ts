@@ -435,6 +435,8 @@ export type SessionHostProtocol = {
 	dispose: RpcMethod<[options?: AgentSessionDisposeOptions], void>;
 	deliverIrcMessage: RpcMethod<[msg: IrcMessage], "injected" | "woken">;
 	waitForIrcReplies: RpcMethod<[], void>;
+	/** The session's `ircWakesPending` read now; its state is published first, so main's copy agrees on arrival. */
+	ircWakesPendingNow: RpcMethod<[], boolean>;
 	applyAgentModelChange: RpcMethod<[change: AgentModelChange], AgentModelSelectionState>;
 	setWorkPoolYieldItems: RpcMethod<[items: readonly WorkPoolYieldItem[]], void>;
 	reloadContext: RpcMethod<[keepCache?: boolean], HeadReload>;
@@ -529,6 +531,8 @@ export type SessionBridgeProtocol = {
 	hasQueuedIrcFrom: RpcMethod<[session: AgentSessionHandle, from: string], boolean>;
 	subscribe: RpcMethod<[session: AgentSessionHandle, listener: AgentSessionEventListener], () => void>;
 	subscribeRunState: RpcMethod<[session: AgentSessionHandle, listener: (state: SessionRunState) => void], () => void>;
+	subscribeWakeState: RpcMethod<[session: AgentSessionHandle, listener: () => void], () => void>;
+	ircWakesPendingNow: RpcMethod<[session: AgentSessionHandle], boolean>;
 	prompt: RpcMethod<[session: AgentSessionHandle, text: string, options?: PromptOptions], boolean>;
 	steer: RpcMethod<[session: AgentSessionHandle, text: string, images?: ImageContent[], options?: SteerOptions], void>;
 	abort: RpcMethod<[session: AgentSessionHandle, options?: SessionAbortOptions], void>;
