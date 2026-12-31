@@ -35,9 +35,9 @@ export interface TryAcquireFileLockOptions {
 	 * Remove `${filePath}.lock` as the lease is released, while it is still held, so a released lease leaves no
 	 * file (Unix; a Windows lease has no file). A release that cannot remove the file lets go of the lease still,
 	 * leaves the file, which reads as not held, and then throws an error naming the file and the errno. A lease that
-	 * ends with its process leaves the file, and the next holder removes it. Every Unix attempt keeps a lock only on
-	 * the file the path still names, so a process that opened the file just before its removal does not hold the
-	 * lock of a removed file. A Windows lease also takes the name of the path's canonical form folded to one case,
+	 * ends with its process leaves the file, and the next holder removes it. On Unix an
+	 * attempt with this option keeps a lock only on the file the path still names, so a process that opened the file
+	 * just before its removal does not hold the lock of a removed file. A Windows lease with it also takes the name of the path's canonical form folded to one case,
 	 * so every spelling of one file names one lease. Use it only for a path that no older build locks: an older
 	 * build does not make that check. Every holder and every {@link isFileLockHeld} probe of such a path passes it.
 	 * Without it, a lease is the one older builds take.
