@@ -1241,10 +1241,11 @@ export function normalizeTools(tools: AgentContext["tools"], options: NormalizeT
 }
 
 /**
- * The provider-bound spec of `t`: its {@link Tool} fields and nothing else.
+ * The provider-bound spec of `t`: the {@link Tool} fields a provider reads.
  * Tool instances carry host state (a tool's `session`, renderers, caches) that a
  * spread would copy into the context, where transports serializing it whole
- * (`pi-native`, proxy) ship it with every request.
+ * (`pi-native`, proxy) ship it with every request. `lenientArgValidation` stays out
+ * too: a session's recorded tools lack it, and one that differs is sent anew.
  */
 function toolSpec(t: AgentTool, parameters: TSchema, description: string): Tool {
 	const spec: Tool = { name: t.name, description, parameters };

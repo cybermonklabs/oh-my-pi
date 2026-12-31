@@ -4202,6 +4202,8 @@ export async function processResponsesStream<TApi extends Api>(
 	// Set when routing cannot tell which call an event or item belongs to: its ids name two calls, or name no
 	// call at the output index of a call that owns an id. Then no call of the turn runs: it ends at `length`.
 	let keysDisagree = false;
+	// A call's item ended `incomplete`: the output limit cut the call, also when a done event closed its input.
+	let callCut = false;
 	let lastOpenItem: StreamingItem | null = null;
 	const openItemsInOrder: StreamingItem[] = [];
 
@@ -4712,17 +4714,17 @@ export async function processResponsesStream<TApi extends Api>(
 						? (item.id ?? item.call_id)
 						: (item.id ?? undefined),
 			};
-			const entry =
+			const isToolCall =
 				item.type === "function_call" ||
 				item.type === "custom_tool_call" ||
 				item.type === "computer_call" ||
 				item.type === "video_metadata_call" ||
-				item.type === "video_read_call"
-					? lookupToolCallItem([item.id, item.call_id], itemKey)
-					: lookupOpenItem(itemKey);
+				item.type === "video_read_call";
+			const entry = isToolCall ? lookupToolCallItem([item.id, item.call_id], itemKey) : lookupOpenItem(itemKey);
 			// Its ids name a closed call, two open calls, or no call at the output index of a call that owns an
 			// id: no call takes the item, and native history keeps no second item with a call's ids.
 			if (entry === null) continue;
+			if (isToolCall && "status" in item && item.status === "incomplete") callCut = true;
 			if (item.type === "reasoning") {
 				const own = openItemOfKind(entry, "thinking", item.id);
 				// Prefer the routed entry; the bare itemId find misroutes when ids are
@@ -4886,6 +4888,7 @@ export async function processResponsesStream<TApi extends Api>(
 		} else if (terminalEvent) {
 			const response = terminalEvent.response;
 			const shouldPromoteIncompleteToolUse =
+				!callCut &&
 				response?.status === "incomplete" &&
 				response.incomplete_details?.reason === "max_output_tokens" &&
 				hasExecutableIncompleteResponsesToolCalls(output);
@@ -5010,7 +5013,10 @@ export function hasExecutableIncompleteResponsesToolCalls(output: AssistantMessa
 		// call finished only when those arguments parsed; it sends no input-done
 		// for a custom call the stop may have cut.
 		if (pending[kStreamingArgumentsDone]) {
-			if (pending.customWireName === undefined && "__parseError" in pending.arguments) return false;
+			if (pending.customWireName !== undefined) continue;
+			// A blank arguments-done leaves the streamed text in place and proves nothing: that text must be whole.
+			if (rawArguments !== undefined && classifyJsonPrefix(rawArguments) !== "complete") return false;
+			if ("__parseError" in pending.arguments) return false;
 			continue;
 		}
 		if (pending.customWireName !== undefined || rawArguments === undefined) return false;
