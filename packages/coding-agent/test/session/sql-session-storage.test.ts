@@ -201,6 +201,36 @@ function capturingClient(
 	return { client, queries };
 }
 
+/**
+ * `real`'s SQLite client, which records each statement that failed because another connection held the file's lock
+ * (SQLITE_BUSY): with a busy timeout of 0, each is a busy wait the statement would otherwise have made. With
+ * `ownQueue`, the client hides the file name, so the store queues its calls per client object, as for two processes.
+ */
+function busyCounting(real: SQL, ownQueue = false): { client: SqlSessionStorageClient; busy: string[] } {
+	const busy: string[] = [];
+	const counted = async <T>(sql: string, run: () => Promise<T>): Promise<T> => {
+		try {
+			return await run();
+		} catch (error) {
+			if (/SQLITE_BUSY|database is locked/.test(`${(error as { code?: unknown }).code} ${String(error)}`)) {
+				busy.push(sql);
+			}
+			throw error;
+		}
+	};
+	const wrap = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+		unsafe: (sql, values) => counted(sql, () => executor.unsafe(sql, values)),
+	});
+	return {
+		busy,
+		client: {
+			options: ownQueue ? { ...real.options, filename: undefined } : real.options,
+			unsafe: (sql, values) => counted(sql, () => real.unsafe(sql, values)),
+			transaction: callback => real.transaction(executor => callback(wrap(executor))),
+		},
+	};
+}
+
 const SESSION_HEADER = `${JSON.stringify({ type: "session", id: "s", timestamp: "t1", cwd: "/repo" })}\n`;
 
 /** The first line every reader of `storage` gives `path`: its text, its head slice and its line scan. */
@@ -1088,43 +1118,66 @@ describe("SqlSessionStorage (SQLite concurrency)", () => {
 		}
 	});
 
-	it("lets clients of one file in one process take turns without waiting out the busy timeout", async () => {
+	/**
+	 * Twenty turns of two stores on one SQLite file in this process, a whole write and an append in each, both
+	 * started at once. The store sets a busy timeout of 5 s at open; the row then sets it to 0 on both connections,
+	 * so a statement that finds the other connection's lock fails at once with SQLITE_BUSY instead of blocking the
+	 * thread: each such failure is a busy wait the turn would have made. The row counts them, so a slow disk, which
+	 * slows a COMMIT but makes no busy wait, cannot fail it. With `ownQueue` the appender's client hides the file
+	 * name, so its store queues its calls on their own, as another process's would.
+	 */
+	async function takeTurns(ownQueue: boolean) {
 		using dir = TempDir.createSync("@omp-sql-session-sqlite-clients-");
 		const file = dir.join("sessions.sqlite");
 		const replacerClient = new SQL(`sqlite:${file}`);
 		const appenderClient = new SQL(`sqlite:${file}`);
 		clients.push(replacerClient, appenderClient);
-		const replacer = await createLoaded({ client: replacerClient });
-		// A wrapper around the second client still shares the file's turn.
-		const appender = await createLoaded({ client: capturingClient("sqlite", appenderClient).client });
-		// The store set its busy timeout, so a collision here would block the thread for 5 s.
+		const replacerBusy = busyCounting(replacerClient);
+		const appenderBusy = busyCounting(appenderClient, ownQueue);
+		const replacer = await createLoaded({ client: replacerBusy.client });
+		// A wrapper around the second client still shares the file's turn, unless it hides the file name.
+		const appender = await createLoaded({ client: appenderBusy.client });
 		const [busy] = (await replacerClient.unsafe("PRAGMA busy_timeout")) as Array<{ timeout: number }>;
-		expect(busy?.timeout).toBe(5000);
+		const busyTimeout = busy?.timeout;
+		for (const client of [replacerClient, appenderClient]) await client.unsafe("PRAGMA busy_timeout = 0");
 		await replacer.writeText("/sessions/p/replaced.jsonl", "r0\n");
-		const lines: string[] = [];
-		let slowest = 0;
-
+		const failures: string[] = [];
+		let replaced = 0;
+		let appended = 0;
 		for (let trial = 1; trial <= 20; trial++) {
 			const body = `r${trial} ${"😀".repeat(trial)}\n`;
-			const line = `a${trial}\n`;
 			const writer = appender.openWriter("/sessions/p/appended.jsonl");
-			const started = performance.now();
-			await Promise.all([
+			const [whole, append] = await Promise.allSettled([
 				replacer.writeTextAtomic("/sessions/p/replaced.jsonl", body, {
 					expectedSize: replacer.statSync("/sessions/p/replaced.jsonl").size,
 				}),
-				writer.append(line),
+				writer.append(`a${trial}\n`),
 			]);
-			await writer.close();
-			slowest = Math.max(slowest, performance.now() - started);
-			lines.push(line);
-			expect(await readStoredSession(replacerClient, "omp_session_files", "/sessions/p/replaced.jsonl")).toBe(body);
+			await writer.close().catch(() => undefined);
+			for (const settled of [whole, append]) {
+				if (settled.status === "rejected") failures.push(String(settled.reason).slice(0, 120));
+			}
+			if (whole.status === "fulfilled") replaced++;
+			if (append.status === "fulfilled") appended++;
 		}
+		return {
+			busyTimeout,
+			busyWaits: replacerBusy.busy.length + appenderBusy.busy.length,
+			failures,
+			replaced,
+			appended,
+		};
+	}
 
-		expect(slowest).toBeLessThan(1000);
-		expect(await readStoredSession(replacerClient, "omp_session_files", "/sessions/p/appended.jsonl")).toBe(
-			lines.join(""),
-		);
+	it("lets clients of one file in one process take turns without waiting out the busy timeout", async () => {
+		const turns = await takeTurns(false);
+		expect(turns).toEqual({ busyTimeout: 5000, busyWaits: 0, failures: [], replaced: 20, appended: 20 });
+	});
+
+	it("counts the busy waits of a client that queues on its own (the control of the row above)", async () => {
+		const turns = await takeTurns(true);
+		expect(turns.busyTimeout).toBe(5000);
+		expect(turns.busyWaits).toBeGreaterThan(0);
 	});
 
 	it("waits for another process's write lock on the same SQLite file instead of failing", async () => {
