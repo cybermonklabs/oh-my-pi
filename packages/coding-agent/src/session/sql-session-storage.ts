@@ -5238,8 +5238,6 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 									claimSending(send);
 									const [row] = (await this.#lockingRead(transaction, "lock", values)) as LeaseLockRow[];
 									if (row && row.holder !== this.#holder && rowNumber(row.stale) !== 1) return;
-									// An acquire's claim writes no lease row once its wait is over (the lock read answered late).
-									claimSending(send);
 									// MariaDB's insert waits at most what is left of the bound.
 									const insert =
 										this.#mysqlLocks === "mariadb" && lease.insertWithin
@@ -5297,12 +5295,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					throw new Error(`the session lock's try answered ${JSON.stringify(row ?? null)}`);
 				}
 				if (!row.locked) return undefined;
-				// An acquire's claim writes no lease row once its wait is over (the lock's try answered late).
-				claimSending(send);
 				const left = Math.max(1, Math.ceil(deadline - performance.now()));
 				await transaction.unsafe(`SET LOCAL lock_timeout = ${left}`);
-				// Nor once the setting's answer came after the wait.
-				claimSending(send);
 				const sentAt = performance.now();
 				return { sentAt, wrote: (await run(transaction, write, values)).length > 0 };
 			}).catch((err: unknown) => {
