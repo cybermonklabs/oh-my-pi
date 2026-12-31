@@ -2418,7 +2418,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 		// it at `PATH=$C :`. The end of a function's scope empties it again
 		// ([`exec::drop_scratch`]).
 		let platform = k.engine.config().platform;
-		let flushes = zsh
+		let flushes = !zsh
 			&& matches!(s.target, Some(Target::Intrinsic(_) | Target::Function(_)))
 			&& s
 				.assigns
