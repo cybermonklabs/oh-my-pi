@@ -126,13 +126,15 @@ fn no_line_editor_or_completion_modules() {
 	           $m 2>/dev/null; print -n $?; done; echo; (bindkey -l) >/dev/null 2>&1; echo $?; \
 	           (compadd x)";
 	// `compadd` fails outside a completion widget either way; only the
-	// tool's cannot load it.
+	// tool's cannot load it. Its module needs `zsh/zle` first, and the
+	// message names only that one, as zsh 5.9 does when `zle.so` does not
+	// load.
 	let ran = run(ModeId::Zsh, Profile::User, &MemFs::new(), false, src);
 	assert_eq!(ran.out, "00000\n0\n");
 	assert!(!ran.err.contains("zsh/complete"), "{}", ran.err);
 	let ran = run(ModeId::Zsh, Profile::Tool, &MemFs::new(), false, src);
 	assert_eq!(ran.out, "11110\n1\n");
-	assert!(ran.err.contains("zsh/complete"), "{}", ran.err);
+	assert_eq!(ran.err, "zsh:1: failed to load module: zsh/zle\n");
 }
 
 /// A nested interactive `zsh -i`/`bash -i` started by a tool shell reads
