@@ -790,7 +790,7 @@ describe("a held send never replaces a file another writer changed", () => {
 		["in place, at the same length", "Held: FIRST ANSWER"],
 		["keeping its entries, at another length", "Held: first answer, pruned by maintenance"],
 	] as const) {
-		it(`another writer rewrote it ${what}: kept, and the dropped transcript is released`, async () => {
+		it(`another writer rewrote it ${what}: kept, and the held transcript goes to a sibling`, async () => {
 			const dir = tempDir();
 			const { disk, file, child } = await heldChild(dir);
 			const theirs = fs.readFileSync(file, "utf8").replace("Held: first answer", replacement);
@@ -803,12 +803,17 @@ describe("a held send never replaces a file another writer changed", () => {
 			await parent.close();
 
 			expect(fs.readFileSync(file, "utf8")).toBe(theirs);
-			expect(disk.attempts).toEqual([]);
-			expect(child.getEntries()).toHaveLength(0);
+			// The held transcript goes to a sibling of the file, which held nothing: the only write.
+			expect(disk.attempts).toHaveLength(1);
+			const [sibling] = disk.attempts;
+			expect(sibling).not.toBe(file);
+			expect(path.dirname(sibling!)).toBe(path.dirname(file));
+			expect(fs.readFileSync(sibling!, "utf8")).toContain("Held: refused answer");
+			expect(child.holdsTranscript()).toBe(false);
 		});
 	}
 
-	it("unreadable at the send: kept without a write; readable later as another writer's: dropped, and kept", async () => {
+	it("unreadable at the send: kept without a write; readable later as another writer's: kept, and sent to a sibling", async () => {
 		const dir = tempDir();
 		const { disk, file } = await heldChild(dir);
 		const theirs = fs.readFileSync(file, "utf8").replace("Held: first answer", "another writer's answer, longer");
@@ -843,11 +848,14 @@ describe("a held send never replaces a file another writer changed", () => {
 		await SessionManager.create(dir.path(), dir.join("main2")).close();
 		expect(fs.readFileSync(file, "utf8")).toBe(theirs);
 
-		// Dropped: a later close no longer reads it.
+		// Sent to a sibling, which held nothing: a later close no longer reads the file, and writes nothing more.
+		expect(disk.attempts).toHaveLength(1);
+		expect(disk.attempts[0]).not.toBe(file);
+		expect(fs.readFileSync(disk.attempts[0]!, "utf8")).toContain("Held: refused answer");
 		reads.splice(0);
 		await SessionManager.create(dir.path(), dir.join("main3")).close();
 		expect(reads).toEqual([]);
-		expect(disk.attempts).toEqual([]);
+		expect(disk.attempts).toHaveLength(1);
 	});
 
 	it("a SQL store's row another process rewrote at another length while the close was refused", async () => {
