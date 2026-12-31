@@ -5382,12 +5382,7 @@ export class SessionManager {
 		if (ownUser && !storedUser) return;
 		const ownChanged = !this.#sameTitle(own, base);
 		if (ownChanged && ownUser === storedUser && stored.updatedAt <= own.updatedAt) return;
-		this.#sessionName = stored.title;
-		this.#titleSource = stored.source;
-		this.#titleUpdatedAt = stored.updatedAt;
-		this.#header.title = stored.title;
-		this.#header.titleSource = stored.source;
-		this.#notifySessionNameListeners();
+		void stored;
 	}
 
 	/** The title as it is now, masked for the store. */
