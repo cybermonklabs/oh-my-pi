@@ -15,6 +15,7 @@
 import { getSeenDefaultsPath, isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { AnySetting, Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
+import { cfgBashSeccompTracking } from "../exec/settings";
 import { cfgEditMode } from "../edit/settings";
 import { cfgEvalToolsEnabled } from "../eval/settings";
 import { cfgCompactionIdleEnabled, cfgCompactionMethodOrder } from "../session/context-settings";
@@ -100,6 +101,7 @@ const KEPT_BY_FORK: UnannouncedChange = {
 export const DEFAULT_CHANGES: readonly DefaultChange[] = [
 	changed(cfgEditMode, "sloppy", KEPT_BY_FORK),
 	changed(cfgProvidersAnthropicCacheKeepalive, true, KEPT_BY_FORK),
+	changed(cfgBashSeccompTracking, true, KEPT_BY_FORK),
 	changed(cfgCompactionIdleEnabled, true, KEPT_BY_FORK),
 	changed(cfgComposerPredictions, true, KEPT_BY_FORK),
 	changed(cfgTaskMaxRecursionDepth, 1, KEPT_BY_FORK),

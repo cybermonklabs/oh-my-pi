@@ -354,6 +354,9 @@
 - `grep` shows 3 lines of context after each match by default (`grep.contextAfter`), so an agent reads less after a search.
 - Print mode (`omp -p`, `--mode json`) ends after its last prompt by default (`async.printWake` is off), so scripts that call it end when they expect; `--wait-async` waits for background work for one run.
 - A subagent thinks at its own configured level by default, also above its parent's (`task.capEffortAtParent` is off), so an effort chosen for a subagent on purpose applies.
+### Changed
+
+- `bash.seccompTracking` defaults to `false`: the seccomp file-change filter sets `no_new_privs`, so `sudo` and other set-user-ID programs that Python, `make` or `mise` start ran without their privileges. With the setting off, preload hooks report what Python, Node and Bun write, as on macOS; set it to `true` to also record what other programs write (git, compilers, formatters, Go and other static binaries), with the filter.
 
 ## [19.9.0] - 2026-12-29
 
