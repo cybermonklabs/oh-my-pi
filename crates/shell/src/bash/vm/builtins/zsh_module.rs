@@ -2630,7 +2630,10 @@ fn zmodload_features(
 				Some(b'+' | b'-') => &a[1..],
 				_ => a.as_slice(),
 			};
-			v.push(ZPat::compile_quiet(ctx, a)?);
+			let Some(p) = super::zsh_args::pattern_arg(ctx, a)? else {
+				return Ok(1);
+			};
+			v.push(Some(p));
 		}
 		Some(v)
 	} else {
