@@ -17359,20 +17359,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			inputAdmission?: QueuedInputAdmission;
 		},
 	): Promise<boolean> {
-		if (this.#parkHold) {
-			// A park was told the session is quiet: a turn the session starts by itself waits for the park to end. Once
-			// the park disposes the session, the message reaches the transcript without a turn.
-			await this.#awaitParkHold();
-			if (this.#isDisposed) {
-				await this.#keepUnstartedMessage(
-					message,
-					this.#sessionGeneration,
-					options?.turnRequested !== false,
-					options?.inputAdmission,
-				);
-				return false;
-			}
-		}
 		const sessionGeneration = this.#sessionGeneration;
 		if (this.#holdSendForReset(message, options, sessionGeneration)) return false;
 		// Until its own run has the message, an abort or another run can still leave it waiting: keep it withdrawable.
