@@ -566,6 +566,8 @@ interface HostConfig {
 	cwd?: string;
 	/** The run's stdin bytes. */
 	stdin?: string;
+	/** The run's memory cap; default 1 GiB. */
+	maxTreeRssBytes?: number;
 }
 
 /**
@@ -618,7 +620,7 @@ const run = runBounded(config.argv, {
 	env: { ...Bun.env, ${MARK_ENV}: config.mark },
 	signal: controller.signal,
 	timeoutMs: config.timeoutMs ?? 600_000,
-	maxTreeRssBytes: 1024 ** 3,
+	maxTreeRssBytes: config.maxTreeRssBytes ?? 1024 ** 3,
 	maxStdoutBytes: 1 << 20,
 	maxStderrBytes: 1 << 20,
 	graceMs: config.graceMs,
@@ -2224,19 +2226,21 @@ return scanDir;`,
 
 const pidfdFilter = linux ? probePidfdFilter() : ({ ok: false, reason: "seccomp is Linux-only" } as const);
 
+// What the bound guarantees where `pidfd_open` fails: the run's results, the end of its whole process tree and its
+// memory cap. A run on Linux calls no native code. The native layer can still give a process handle under the filter
+// (`Process.fromPid` pins a process by its start time where `pidfd_open` fails), so each host reads what it gave and
+// reports it, and no assertion here depends on that answer.
 describe.skipIf(!pidfdFilter.ok)(
 	`A11: without pidfd${pidfdFilter.ok ? "" : ` (skipped: ${pidfdFilter.reason})`}`,
 	() => {
-		// Planted fault: the runner made to need Process.fromPid (refuse to run when it returns null).
+		// Planted fault: the supervisor's signals made to need pidfd_open (each signal skipped when it fails).
 		test("A1 under a seccomp filter that fails pidfd_open", async () => {
 			const { mark, file } = fixture("a11-a1");
 			const exited = file("exited");
 			const host = await runHost({ mark, argv: [script("leftovers.sh"), exited], hooks: {} }, true);
 			expect(host.exit, host.stderr).toEqual({ code: 0, signal: null });
-			expect(host.report).toMatchObject({
-				hasNativeHandle: false,
-				result: { stdout: "out\n", exit: { code: 0 }, supervisor: "ok" },
-			});
+			expect(typeof host.report?.hasNativeHandle).toBe("boolean");
+			expect(host.report?.result).toMatchObject({ stdout: "out\n", exit: { code: 0 }, supervisor: "ok" });
 			expect(markedPids(mark)).toEqual([]);
 		}, 30_000);
 
@@ -2255,8 +2259,22 @@ describe.skipIf(!pidfdFilter.ok)(
 				true,
 			);
 			expect(host.exit, host.stderr).toEqual({ code: 0, signal: null });
-			expect(host.report).toMatchObject({ hasNativeHandle: false, result: { stopped: "cancel" } });
+			expect(typeof host.report?.hasNativeHandle).toBe("boolean");
+			expect(host.report?.result).toMatchObject({ stopped: "cancel", supervisor: "ok" });
 			expect(fs.readFileSync(workerLog, "utf8")).toBe("term\nfinished\n");
+			expect(markedPids(mark)).toEqual([]);
+		}, 30_000);
+
+		test("A4 under a seccomp filter that fails pidfd_open", async () => {
+			const { mark } = fixture("a11-a4");
+			const host = await runHost(
+				{ mark, argv: [script("orphan-alloc.sh"), "512"], hooks: {}, maxTreeRssBytes: 128 * MiB },
+				true,
+			);
+			expect(host.exit, host.stderr).toEqual({ code: 0, signal: null });
+			expect(typeof host.report?.hasNativeHandle).toBe("boolean");
+			expect(host.report?.result).toMatchObject({ stopped: "memory", supervisor: "ok", memorySampled: true });
+			expect(host.report?.result.peakTreeRssBytes ?? 0).toBeGreaterThan(128 * MiB);
 			expect(markedPids(mark)).toEqual([]);
 		}, 30_000);
 
