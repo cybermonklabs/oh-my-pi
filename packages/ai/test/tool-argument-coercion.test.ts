@@ -663,7 +663,7 @@ describe("unknown keys of a lenient tool", () => {
 		);
 	const tagged = [closed({ kind: { const: "a" }, a: num }), closed({ kind: { const: "b" }, b: str })];
 
-	it.each<[title: string, schema: unknown, args: unknown, strict: unknown, kept: unknown]>([
+	it.each<[title: string, schema: unknown, args: unknown, strict: Props, kept: Props]>([
 		[
 			"in a nested object and an array item, beside other repairs",
 			closed({
