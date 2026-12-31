@@ -857,10 +857,18 @@ fn typeset_single(
 		let print = ts.ops.isset(b'p');
 		let pe = ts.pe;
 		let r = px(ctx, |ex| {
-			params::set_flags(ex, pname, PmFlags::from_bits(flags), width, base)?;
+			params::set_flags_given(
+				ex,
+				pname,
+				PmFlags::from_bits(flags),
+				width,
+				base,
+				PmFlags::from_bits(on),
+			)?;
 			assign(ex, pname, &asg.value, array_param)?;
 			if readonly_on != 0 {
-				params::set_flags(ex, pname, PmFlags::from_bits(flags | readonly_on), width, base)?;
+				let f = PmFlags::from_bits(flags | readonly_on);
+				params::set_flags_given(ex, pname, f, width, base, PmFlags::from_bits(on))?;
 			}
 			let mut out = Vec::new();
 			if print && let Some(p) = params::getparam(ex, pname)? {
@@ -987,6 +995,16 @@ fn typeset_single(
 		Special::TiedArray(t) if newspecial => Some(t.scalar()),
 		_ => None,
 	});
+	// zsh 5.9 empties the command hash table at `local PATH` and `local
+	// path`: a new special starts empty through its setter. `local -h PATH`
+	// makes a plain parameter and keeps the table. A new `PATHEXT` on a
+	// Windows engine changes which file a bare name runs
+	// ([`super::resets_hash`]).
+	let empties_hash = if newspecial {
+		matches!(pname, b"PATH" | b"path")
+	} else {
+		pname == b"PATHEXT" && super::resets_hash(ctx.k.engine.config().platform, pname)
+	};
 	let r = px(ctx, |ex| {
 		if let Some(partner) = tied_local {
 			let partner = partner.as_bytes();
@@ -1009,6 +1027,9 @@ fn typeset_single(
 				params::refuse_private(ex, pname)?;
 			}
 			create_in(ex, pname, PmFlags::from_bits(flags), (width, base), scope);
+		}
+		if empties_hash {
+			super::flush_hash(&mut ex.k.root, ex.cx.store, ex.vp)?;
 		}
 		assign(ex, pname, &value, array_param)?;
 		if readonly_on != 0 {

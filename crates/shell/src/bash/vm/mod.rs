@@ -3882,7 +3882,7 @@ impl Shell {
 			}
 		}
 		exec::unwind(&mut self.k.root, cx.store, p, 0);
-		while state::drop_scope(&mut self.k.root, cx.store, p) {}
+		while state::close_scope(&mut self.k.root, cx.store, p) {}
 		p.out.clear();
 		p.blocked = None;
 		p.stopped = false;

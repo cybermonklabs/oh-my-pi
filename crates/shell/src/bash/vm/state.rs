@@ -3181,6 +3181,52 @@ pub fn drop_scope(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) -
 	true
 }
 
+/// Whether scope `i` of `vp` binds a name that chooses the file a bare
+/// command runs: `PATH`, on a Windows engine `PATHEXT`
+/// ([`super::builtins::resets_hash`]), and in zsh the `path` array tied to
+/// `PATH`.
+///
+/// # Errors
+/// [`StoreError`] when the store cannot be read.
+fn binds_search_var(
+	root: &Root,
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+	i: usize,
+) -> Result<bool, StoreError> {
+	if !scope_may_bind(root, vp, i) {
+		return Ok(false);
+	}
+	for name in [&b"PATH"[..], b"PATHEXT"] {
+		if super::builtins::resets_hash(root.platform(), name) && scope_binds(store, vp, i, name)? {
+			return Ok(true);
+		}
+	}
+	Ok(vp.mode.dialect() == crate::bash::ids::Dialect::Zsh && scope_binds(store, vp, i, b"path")?)
+}
+
+/// Pop `vp`'s innermost scope as the function call, trap or command that
+/// pushed it ends ([`drop_scope`]), emptying the command hash table first
+/// when the scope bound a search variable ([`binds_search_var`]): the
+/// value the scope hid comes back, and a name hashed while the scope's own
+/// value was in force may now be another file. bash 5.2.37 and zsh 5.9
+/// both search again, so after a function with a `local PATH` returns the
+/// caller's own file runs. A store failure is kept on `root`.
+pub fn close_scope(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) -> bool {
+	if let Some(top) = scope_count(root, vp).checked_sub(1) {
+		match binds_search_var(root, store, vp, top) {
+			Ok(true) => {
+				if let Err(err) = super::builtins::flush_hash(root, store, vp) {
+					root.fail(err);
+				}
+			},
+			Ok(false) => {},
+			Err(err) => root.fail(err),
+		}
+	}
+	drop_scope(root, store, vp)
+}
+
 /// Pop `vp`'s innermost scope and return it.
 pub fn pop_scope(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) -> Option<Scope> {
 	if vp.image.is_some() {
