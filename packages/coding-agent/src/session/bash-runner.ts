@@ -3,6 +3,7 @@ import type { Agent } from "@oh-my-pi/pi-agent-core";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import {
+	ABORT_STOP_WAIT_MS,
 	type BashPtyOptions,
 	type BashResult,
 	drainAbortedShells,
@@ -61,6 +62,30 @@ export interface BashSessionTransition {
 	resolveNew: (destination: BashAppendDestination) => void;
 }
 
+/**
+ * A bash run whose stop is not confirmed, a manual command's or a Bash tool call's: `running` when it was
+ * still going when the stop stopped waiting for it, `no_word` when the shell stopped it but gave no word
+ * that it ended.
+ */
+export interface UnconfirmedBashRun {
+	command: string;
+	reason: "running" | "no_word";
+}
+
+/** A bash command in flight, or one whose end was never confirmed. */
+interface BashRun {
+	command: string;
+	/** Settles once the run ends (`true`) or the shell gives up on it without its end (`false`). */
+	end: Promise<boolean>;
+	/** The shell gave no word of the run's end: nothing confirms it later, so the run stays unconfirmed. */
+	noWord?: true;
+	/**
+	 * Its stop was already reported as not confirmed (by its result, or by a stop's answer): a later stop
+	 * names it again at once and never waits for it, since the wait it had did not end it.
+	 */
+	declared?: true;
+}
+
 /** Capabilities the bash runner borrows from its owning session. */
 export interface BashRunnerHost {
 	agent: Agent;
@@ -79,6 +104,16 @@ export class BashRunner {
 	readonly #host: BashRunnerHost;
 	#abortControllers = new Map<AbortController, "waiting" | "active">();
 	#disposing = false;
+	/**
+	 * One per run in flight, or whose end was never confirmed: a run leaves only once its end is confirmed,
+	 * which can be after its result, and never when the shell gave no word of it.
+	 */
+	#runs = new Set<BashRun>();
+	/**
+	 * The Bash tool runs whose result reported a stop that is not confirmed ({@link noteToolStop}), until their
+	 * end is. A stop of the manual commands ({@link stop}) neither cancels nor names them.
+	 */
+	#toolRuns = new Set<BashRun>();
 	/** Session ids of cancelled commands; a command keeps the id it started under across transitions. */
 	#cancelledSessionIds = new Set<string>();
 	#pendingMessages: PendingBashMessage[] = [];
@@ -124,12 +159,30 @@ export class BashRunner {
 			throw error;
 		}
 		this.#abortControllers.set(abortController, "active");
+		// Recorded before the `user_bash` hook: a stop (`abort_bash`, Esc) during the hook reaches this command,
+		// and the executor then starts no shell for it.
+		const commandEnd = Promise.withResolvers<boolean>();
+		const record: BashRun = { command, end: commandEnd.promise };
+		this.#runs.add(record);
+		// Reads the run's end once, as soon as it is known: transcript recording can wait on a session transition,
+		// and a run that has ended must not be named as still running meanwhile.
+		let runEnd: Promise<boolean> | undefined;
+		const settle = (end: Promise<boolean>): void => {
+			if (runEnd) return;
+			runEnd = end;
+			void end.then(confirmed => {
+				// Before the end settles, so a stop waiting on it reads the record's final state.
+				if (confirmed) this.#runs.delete(record);
+				else record.noWord = true;
+				commandEnd.resolve(confirmed);
+			});
+		};
 		const target = this.#captureSessionTarget();
 		let targetTransferred = false;
-		options?.onAdmitted?.(this.#host.commandPresentationScope());
 		const excludeFromContext = options?.excludeFromContext === true;
 		const cwd = this.#host.sessionManager.getCwd();
 		try {
+			options?.onAdmitted?.(this.#host.commandPresentationScope());
 			const extensionRunner = this.#host.extensionRunner();
 			if (extensionRunner?.hasHandlers("user_bash")) {
 				const hookResult = await extensionRunner.emitUserBash({
@@ -140,6 +193,12 @@ export class BashRunner {
 				});
 				if (hookResult?.result) {
 					this.#abortControllers.delete(abortController);
+					// The hook ran the command itself, and its result is the run's end: read it now, before the transcript
+					// write can wait on a session transition. A stop it reports as not confirmed has nothing to confirm it
+					// later.
+					const unconfirmed = hookResult.result.stopUnconfirmed === true;
+					if (unconfirmed) record.declared = true;
+					settle(Promise.resolve(!unconfirmed));
 					targetTransferred = true;
 					await this.#recordResultForTarget(target, command, hookResult.result, options);
 					return hookResult.result;
@@ -176,6 +235,7 @@ export class BashRunner {
 					timeout: clampTimeout("bash", undefined, cfgToolsMaxTimeout.get(this.#host.settings)) * 1000,
 					allocateArtifact: () => this.#claimSpill(target, spills),
 					onMinimizedSave: originalText => this.#saveOriginalArtifact(target, originalText),
+					onRun: settle,
 					env: {
 						...shellEnv,
 						...sessionShellEnv({ id: target.sessionId, file: this.#host.sessionManager.getSessionFile() }),
@@ -187,12 +247,16 @@ export class BashRunner {
 				this.#abortControllers.delete(abortController);
 				for (const spill of spills) this.#openSpills.delete(spill);
 			}
-			if (result.cancelled) this.#cancelledSessionIds.add(target.sessionId);
+			// A run whose stop is not confirmed may still be going: drain it like a cancelled one.
+			if (result.cancelled || result.stopUnconfirmed) this.#cancelledSessionIds.add(target.sessionId);
+			if (result.stopUnconfirmed) record.declared = true;
 			targetTransferred = true;
 			await this.#recordResultForTarget(target, command, result, options);
 			return result;
 		} finally {
 			this.#abortControllers.delete(abortController);
+			// No run started (or the hook answered for it): nothing is left running.
+			settle(Promise.resolve(true));
 			if (!targetTransferred) await this.#releaseSessionTarget(target);
 		}
 	}
@@ -225,6 +289,65 @@ export class BashRunner {
 			controller.abort();
 			if (state === "waiting") this.#abortControllers.delete(controller);
 		}
+	}
+
+	/**
+	 * Cancels the bash commands of this call ({@link abort}), waits for each running one's run to end, up to
+	 * {@link ABORT_STOP_WAIT_MS}, and returns the runs whose stop is not confirmed: those still going at that
+	 * bound, and those the shell gave no word of an end for, at this call or before (empty once every run has
+	 * ended). A run stays unconfirmed until its end is confirmed, so a repeated stop names it again; a run
+	 * already reported unconfirmed is named at once and never waited for again. A command that starts after
+	 * this call is not its target: `abort_bash` and `bash` frames race, and a stop must not cancel the command
+	 * that followed it. With no run at this call it answers in the same task.
+	 */
+	async stop(options?: { activeOnly?: boolean }): Promise<UnconfirmedBashRun[]> {
+		const targets = [...this.#runs];
+		this.abort(options);
+		if (targets.length === 0) return [];
+		const waited = targets.filter(target => !target.declared);
+		if (waited.length > 0) {
+			const { promise: elapsed, resolve } = Promise.withResolvers<void>();
+			const timer = setTimeout(resolve, ABORT_STOP_WAIT_MS);
+			try {
+				await Promise.race([Promise.all(waited.map(target => target.end)), elapsed]);
+			} finally {
+				clearTimeout(timer);
+			}
+		}
+		// A run whose native end has settled leaves `#runs` a few promise steps later (its end is read through
+		// the executor's `onRun` chain). Those steps run before the next task: read the set after them, so a run
+		// that has ended is never named.
+		await new Promise<void>(resolve => setImmediate(resolve));
+		const unconfirmed = targets.filter(target => this.#runs.has(target));
+		for (const target of unconfirmed) target.declared = true;
+		return unconfirmed.map(target => ({ command: target.command, reason: target.noWord ? "no_word" : "running" }));
+	}
+
+	/**
+	 * The runs already reported as not confirmed ({@link stop}, their own result, or a Bash tool call's result
+	 * ({@link noteToolStop})) whose end is still not confirmed. Cancels and waits for nothing.
+	 */
+	unconfirmedRuns(): UnconfirmedBashRun[] {
+		return [...this.#runs, ...this.#toolRuns]
+			.filter(run => run.declared)
+			.map(run => ({ command: run.command, reason: run.noWord ? "no_word" : "running" }));
+	}
+
+	/**
+	 * Notes a Bash tool run whose result reported a stop that is not confirmed: {@link unconfirmedRuns} names it
+	 * until `ended` settles `true` (its run ended), and for good when it settles `false` (the shell gave no word
+	 * of an end).
+	 */
+	noteToolStop(command: string, ended: Promise<boolean>): void {
+		const record: BashRun = { command, end: ended, declared: true };
+		this.#toolRuns.add(record);
+		void ended.then(
+			confirmed => {
+				if (confirmed) this.#toolRuns.delete(record);
+				else record.noWord = true;
+			},
+			() => this.#toolRuns.delete(record),
+		);
 	}
 
 	/** Cancels the commands that wait for their admission: none starts once disposal began. */
@@ -429,6 +552,7 @@ export class BashRunner {
 			output: result.output,
 			exitCode: result.exitCode,
 			cancelled: result.cancelled,
+			...(result.stopUnconfirmed ? { stopUnconfirmed: true } : {}),
 			truncated: result.truncated,
 			images: result.images,
 			meta,

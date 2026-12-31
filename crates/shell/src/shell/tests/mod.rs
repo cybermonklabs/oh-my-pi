@@ -26,6 +26,7 @@ mod read_runaway;
 mod redirections;
 mod run_deadline;
 mod session;
+mod stop_unconfirmed;
 mod stopped_reader;
 mod urlmap;
 

@@ -307,13 +307,23 @@ class RpcCommandError(RpcError):
     """Raised when the RPC server returns `success: false`.
 
     `code` carries the server's machine-readable error code when present.
+    `data` is the failure's data where the command carries one (a
+    `stop_unconfirmed` failure of `abort_and_restore_queue`: the withdrawn
+    input; of `abort_and_deliver_queue`: `aborted`), else None.
     """
 
-    def __init__(self, command: str, error: str, code: str | None = None):
+    def __init__(
+        self,
+        command: str,
+        error: str,
+        code: str | None = None,
+        data: object | None = None,
+    ):
         super().__init__(f"{command}: {error}")
         self.command = command
         self.error = error
         self.code = code
+        self.data = data
 
 
 class RpcProtocolError(RpcError):
@@ -1531,6 +1541,7 @@ class RpcClient(WireClient):
                 command=str(response.get("command", command_type)),
                 error=str(response.get("error", "")),
                 code=raw_code if isinstance(raw_code, str) else None,
+                data=_clone_json_value(response.get("data")),
             )
 
         data = response.get("data")

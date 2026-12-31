@@ -109,8 +109,16 @@ type RpcOk =
 			data?: unknown;
 	  };
 
-/** Failed response to any command. */
-type RpcFail = { type: "response"; id?: string; command: string; success: false; error: string; code?: string };
+/** Failed response to any command; `data` rides it only where the command says so (`abort_and_restore_queue`). */
+type RpcFail = {
+	type: "response";
+	id?: string;
+	command: string;
+	success: false;
+	error: string;
+	code?: string;
+	data?: unknown;
+};
 
 /** Message lifecycle frames, read with pi-wire's message shapes (the same JSON a collab host forwards). */
 type RpcMessageEvent = {
@@ -172,16 +180,21 @@ interface PendingUi {
 	method: "select" | "confirm" | "input" | "editor";
 }
 
-/** A rejected rpc command; `code` is the server's machine-readable reason. */
+/** A rejected rpc command; `code` is the server's machine-readable reason, `data` what the failure still carries. */
 class RpcCommandError extends Error {
 	constructor(
 		message: string,
 		readonly code: string | undefined,
+		readonly data?: unknown,
 	) {
 		super(message);
 		this.name = "RpcCommandError";
 	}
 }
+
+/** omp stopped the turn, but a shell command's stop is not confirmed: it may still run. */
+const isStopUnconfirmed = (error: unknown): error is RpcCommandError =>
+	error instanceof RpcCommandError && error.code === "stop_unconfirmed";
 
 const CONFIRM_YES = "Yes";
 const CONFIRM_NO = "No";
@@ -302,7 +315,12 @@ export class RpcPanelSession implements PanelSession {
 	}
 
 	deliverQueue(): void {
-		this.#send({ type: "abort_and_deliver_queue" }, "couldn’t interrupt");
+		this.#call({ type: "abort_and_deliver_queue" }).catch(error => {
+			// Interrupted, and the queued input went on; only a shell command may still run.
+			if (isStopUnconfirmed(error)) this.#pushNotice("warning", errorMessage(error));
+			else this.#pushNotice("error", `couldn’t interrupt: ${errorMessage(error)}`);
+			this.#commit();
+		});
 	}
 
 	/** Fire-and-forget `command`; a failure becomes an error notice led by `failure`. */
@@ -319,10 +337,20 @@ export class RpcPanelSession implements PanelSession {
 		this.#rebuildState();
 		this.#commit();
 		try {
-			const response = await this.#call({ type: "abort_and_restore_queue" });
-			if (response.command !== "abort_and_restore_queue")
-				throw new Error("unexpected response to abort_and_restore_queue");
-			const { steering, followUp, imagesDropped, truncated } = response.data;
+			let restored: AbortAndRestoreQueueResult;
+			try {
+				const response = await this.#call({ type: "abort_and_restore_queue" });
+				if (response.command !== "abort_and_restore_queue")
+					throw new Error("unexpected response to abort_and_restore_queue");
+				restored = response.data;
+			} catch (error) {
+				// The turn stopped and the withdrawn input still comes back; a shell command may still run.
+				const data = isStopUnconfirmed(error) ? (error.data as AbortAndRestoreQueueResult | undefined) : undefined;
+				if (!data?.steering || !data.followUp) throw error;
+				this.#pushNotice("warning", errorMessage(error));
+				restored = data;
+			}
+			const { steering, followUp, imagesDropped, truncated } = restored;
 			if (truncated) this.#pushNotice("warning", "some queued messages were too large to hand back");
 			else if (imagesDropped) this.#pushNotice("warning", "queued images were too large to hand back");
 			return [...steering, ...followUp].map(message => ({ text: message.text, images: message.images ?? [] }));
@@ -592,7 +620,7 @@ export class RpcPanelSession implements PanelSession {
 				if (!pending || id === undefined) return;
 				this.#pending.delete(id);
 				if (frame.success) pending.resolve(frame);
-				else pending.reject(new RpcCommandError(frame.error, frame.code));
+				else pending.reject(new RpcCommandError(frame.error, frame.code, frame.data));
 				return;
 			}
 			case "message_start":

@@ -185,6 +185,42 @@ it("steers with image attachments and restores the queue only after stop is ackn
 	expect(snap().state?.isAborting).toBeUndefined();
 });
 
+it("restores the queue and warns when omp cannot confirm a shell command's stop", async () => {
+	const { worker, session, snap } = await attached();
+	const error = "The stop is not confirmed, so a shell command may still run: `sleep 600` (still running)";
+	const fail = (command: string, data: unknown) =>
+		worker.line("response", {
+			id: worker.last(command).id,
+			command,
+			success: false,
+			error,
+			code: "stop_unconfirmed",
+			data,
+		});
+
+	const stop = session.abort();
+	fail("abort_and_restore_queue", { steering: [{ text: "fix the header" }], followUp: [] });
+	expect(await stop).toEqual([{ text: "fix the header", images: [] }]);
+	expect(snap().state?.isAborting).toBeUndefined();
+
+	session.deliverQueue();
+	fail("abort_and_deliver_queue", { aborted: true });
+	await until(session, snapshot => snapshot.notices.length === 2);
+	expect(snap().notices).toMatchObject([
+		{ level: "warning", message: error },
+		{ level: "warning", message: error },
+	]);
+
+	const other = session.abort();
+	worker.line("response", {
+		id: worker.last("abort_and_restore_queue").id,
+		command: "abort_and_restore_queue",
+		success: false,
+		error: "busy",
+	});
+	await expect(other).rejects.toThrow("busy");
+});
+
 it("queues RPC dialogs, encodes answers by type, and handles withdrawn or unsupported forms", async () => {
 	const { worker, session, snap } = await attached();
 	const ask = (id: string, method: string, fields: object) =>

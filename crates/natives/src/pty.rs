@@ -109,11 +109,15 @@ pub struct PtyArgvStartOptions<'env> {
 #[napi(object)]
 pub struct PtyRunResult {
 	/// Exit code when the command completes.
-	pub exit_code: Option<i32>,
+	pub exit_code:        Option<i32>,
 	/// Whether command was cancelled by signal/user kill.
-	pub cancelled: bool,
+	pub cancelled:        bool,
 	/// Whether command timed out.
-	pub timed_out: bool,
+	pub timed_out:        bool,
+	/// Set when the run stopped waiting for the child's exit (past the kill
+	/// grace and the exit wait): the child was signalled, but its end is not
+	/// confirmed.
+	pub stop_unconfirmed: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -1093,7 +1097,7 @@ fn wait_pid_exit_code(pid: i32) -> std::io::Result<i32> {
 /// instead of rejecting the promise with a setup error.
 fn aborted_before_spawn(ct: &task::CancelToken) -> PtyRunResult {
 	let timed_out = matches!(ct.abort_reason(), None | Some(task::AbortReason::Timeout));
-	PtyRunResult { exit_code: None, cancelled: !timed_out, timed_out }
+	PtyRunResult { exit_code: None, cancelled: !timed_out, timed_out, stop_unconfirmed: None }
 }
 
 fn run_pty_sync(
@@ -1474,6 +1478,9 @@ fn drive_pty(
 		}
 	};
 	cancel_task.abort();
+	// `None` only once termination started: the run gave up waiting for the
+	// child's exit.
+	let stop_unconfirmed = status.is_none().then_some(true);
 	let exit_code = status
 		.transpose()
 		.map_err(|err| Error::from_reason(format!("Failed waiting PTY process: {err}")))?;
@@ -1520,7 +1527,7 @@ fn drive_pty(
 		|| abort_pump.abort(),
 	);
 	drop(pump_task);
-	Ok(PtyRunResult { exit_code, cancelled, timed_out })
+	Ok(PtyRunResult { exit_code, cancelled, timed_out, stop_unconfirmed })
 }
 
 /// Wait for the JS pump after the child has exited and the master is dropped.

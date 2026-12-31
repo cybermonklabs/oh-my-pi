@@ -2154,7 +2154,8 @@ export class CommandController {
 				},
 			});
 			const meta = outputMeta().truncationFromSummary(result, { direction: "tail" }).get();
-			run.setComplete(result.exitCode, result.cancelled, {
+			// A stop that is not confirmed shows as cancelled; its output carries the notice that says so.
+			run.setComplete(result.exitCode, result.cancelled || result.stopUnconfirmed === true, {
 				output: result.output,
 				truncation: meta?.truncation,
 				artifactError: meta?.artifactError,

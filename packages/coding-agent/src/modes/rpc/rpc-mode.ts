@@ -61,7 +61,9 @@ import {
 	SessionBusyError,
 } from "../../session/agent-session";
 import { computeSessionContextCategories } from "../../session/context-view";
+import { ABORT_STOP_WAIT_MS } from "../../exec/bash-executor";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
+import type { UnconfirmedBashRun } from "../../session/bash-runner";
 import { agentMesh } from "../../irc/mesh";
 import { disposeLocalMcpHost } from "../../mcp/host/local";
 import type { MCPManager } from "../../mcp/manager";
@@ -821,25 +823,72 @@ export function fitRemoveQueuedMessageResponse(
 	return encodedBytes(full) <= maxBytes ? full : response({ removed: true, imagesDropped: true });
 }
 
+/** How many commands a `stop_unconfirmed` message names at most; it counts the rest. */
+const STOP_UNCONFIRMED_NAMED = 10;
+
+/**
+ * The message of an abort command's `stop_unconfirmed` failure: each bash command whose stop is not
+ * confirmed (the first `named`, then a count of the rest), by its first line (clipped), and why. A run
+ * the shell gave no word of an end for stays unconfirmed for the life of the session, and the message
+ * says that a restart clears it.
+ */
+export function stopUnconfirmedMessage(runs: readonly UnconfirmedBashRun[], named = STOP_UNCONFIRMED_NAMED): string {
+	const listed = runs.slice(0, named).map(({ command, reason }) => {
+		const [first = ""] = command.split("\n", 1);
+		const text = first.length > 80 || first.length < command.length ? `${first.slice(0, 80)}…` : first;
+		const why =
+			reason === "running"
+				? `still running ${ABORT_STOP_WAIT_MS / 1000} seconds after the cancel`
+				: "the shell gave no word that it ended";
+		return `\`${text}\` (${why})`;
+	});
+	const rest = runs.length - listed.length;
+	if (rest > 0) listed.push(listed.length > 0 ? `and ${rest} more` : `${rest} command${rest === 1 ? "" : "s"}`);
+	const permanent = runs.some(run => run.reason === "no_word")
+		? ". Nothing can confirm the end of a command the shell gave no word for: every abort fails this way until the session restarts"
+		: "";
+	return `The stop is not confirmed, so a shell command may still run: ${listed.join("; ")}${permanent}`;
+}
+
 /**
  * Build the `abort_and_restore_queue` response within `maxBytes`. The queue is already withdrawn,
  * so an oversized response must not become a transport-limit error that loses it: images go first
  * (`imagesDropped`, keeping every text), then the newest entries (`truncated`, keeping an
- * oldest-first prefix of steering then follow-ups).
+ * oldest-first prefix of steering then follow-ups). With `unconfirmed`, the abort's stop is not
+ * confirmed: the response is that `stop_unconfirmed` failure, and still carries the withdrawn input.
+ * The input comes before the names of the commands: at each step the failure names fewer of them
+ * (down to a count) before any input, images included, is dropped.
  */
 export function fitAbortAndRestoreQueueResponse(
 	id: string | undefined,
 	restored: RpcAbortAndRestoreQueueResult,
 	maxBytes: number,
+	unconfirmed: readonly UnconfirmedBashRun[] = [],
 ): RpcResponse {
-	const response = (data: RpcAbortAndRestoreQueueResult): RpcResponse => ({
+	const response = (data: RpcAbortAndRestoreQueueResult, named = STOP_UNCONFIRMED_NAMED): RpcResponse => ({
 		id,
 		type: "response",
 		command: "abort_and_restore_queue",
-		success: true,
+		...(unconfirmed.length > 0
+			? {
+					success: false as const,
+					error: stopUnconfirmedMessage(unconfirmed, named),
+					code: "stop_unconfirmed" as const,
+				}
+			: { success: true as const }),
 		data,
 	});
-	const full = response(restored);
+	/** The response carrying `data` that names as many commands as fit, halving down to none. */
+	const naming = (data: RpcAbortAndRestoreQueueResult): RpcResponse => {
+		let named = Math.min(unconfirmed.length, STOP_UNCONFIRMED_NAMED);
+		let reply = response(data, named);
+		while (named > 0 && encodedBytes(reply) > maxBytes) {
+			named = Math.floor(named / 2);
+			reply = response(data, named);
+		}
+		return reply;
+	};
+	const full = naming(restored);
 	if (encodedBytes(full) <= maxBytes) return full;
 	const imagesDropped = [...restored.steering, ...restored.followUp].some(entry => entry.images?.length);
 	const flags = imagesDropped ? { imagesDropped: true as const } : {};
@@ -847,22 +896,22 @@ export function fitAbortAndRestoreQueueResponse(
 		steering: restored.steering.map(({ text }) => ({ text })),
 		followUp: restored.followUp.map(({ text }) => ({ text })),
 	};
-	if (imagesDropped) {
-		const withoutImages = response({ ...textOnly, ...flags });
-		if (encodedBytes(withoutImages) <= maxBytes) return withoutImages;
-	}
+	// Rich text and images go, every text stays: an entry carries rich text without any image too.
+	const textsWhole = naming({ ...textOnly, ...flags });
+	if (encodedBytes(textsWhole) <= maxBytes) return textsWhole;
+	// Past this point input is dropped: the failure names no command, only their count.
 	const fitted: RpcAbortAndRestoreQueueResult = { steering: [], followUp: [], ...flags, truncated: true };
 	// Exact: each entry adds its own JSON plus a comma after the first in its array.
-	let remaining = maxBytes - encodedBytes(response(fitted));
+	let remaining = maxBytes - encodedBytes(response(fitted, 0));
 	for (const queue of ["steering", "followUp"] as const) {
 		for (const entry of textOnly[queue]) {
 			const cost = encodedBytes(entry) + (fitted[queue].length > 0 ? 1 : 0);
-			if (cost > remaining) return response(fitted);
+			if (cost > remaining) return response(fitted, 0);
 			fitted[queue].push(entry);
 			remaining -= cost;
 		}
 	}
-	return response(fitted);
+	return response(fitted, 0);
 }
 
 export type RpcSubagentResetRegistry = Pick<RpcSubagentRegistry, "clear">;
@@ -1874,6 +1923,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		return { id, type: "response", command, success: false, error: message, ...(code ? { code } : {}) };
 	};
 
+	/** An abort command's failure when a bash run's stop (a manual command's or a Bash tool call's) is not confirmed. */
+	const stopUnconfirmed = (id: string | undefined, command: string, runs: readonly UnconfirmedBashRun[]) =>
+		error(id, command, stopUnconfirmedMessage(runs), "stop_unconfirmed");
+
 	const extensionUserMessageTracker = new RpcExtensionUserMessageTracker();
 	const wordPredictor = new RpcWordPredictor();
 	const btw = new RpcBtwController(session, output);
@@ -2619,6 +2672,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				loopController.stopForHostAbort();
 				abortBuiltinCommands("RPC command aborted by host");
 				await session.abort({ reason: USER_INTERRUPT_LABEL });
+				// Answered by the rule of `abort_bash`: "stopped" only once the end of every bash run it stopped (manual
+				// commands and the turn's Bash tool calls) is confirmed.
+				const unconfirmed = session.unconfirmedBashRuns();
+				if (unconfirmed.length > 0) return stopUnconfirmed(id, "abort", unconfirmed);
 				return success(id, "abort");
 			}
 
@@ -2634,7 +2691,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					reason: USER_INTERRUPT_LABEL,
 					detachTools: restored.steering.length + restored.followUp.length > 0,
 				});
-				return fitAbortAndRestoreQueueResponse(id, restored, frameEncoder.maxIntactFrameBytes);
+				// The input is withdrawn either way: a `stop_unconfirmed` failure hands it back too.
+				return fitAbortAndRestoreQueueResponse(
+					id,
+					restored,
+					frameEncoder.maxIntactFrameBytes,
+					session.unconfirmedBashRuns(),
+				);
 			}
 
 			case "abort_and_deliver_queue": {
@@ -2647,6 +2710,20 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					await session.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: true, detachTools: true });
 					return true;
 				});
+				// The abort stopped the bash runs too: answered by the rule of `abort`. The queue is
+				// delivered either way, so a `stop_unconfirmed` failure still carries `aborted`.
+				const unconfirmed = aborted ? session.unconfirmedBashRuns() : [];
+				if (unconfirmed.length > 0) {
+					return {
+						id,
+						type: "response",
+						command: "abort_and_deliver_queue",
+						success: false,
+						error: stopUnconfirmedMessage(unconfirmed),
+						code: "stop_unconfirmed",
+						data: { aborted },
+					};
+				}
 				return success(id, "abort_and_deliver_queue", { aborted });
 			}
 
@@ -2668,6 +2745,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				loopController.stopForHostAbort();
 				abortBuiltinCommands("RPC command aborted by host");
 				await session.abort({ reason: USER_INTERRUPT_LABEL });
+				// A prompt must not start beside a command that may still run: nothing is submitted.
+				const unconfirmed = session.unconfirmedBashRuns();
+				if (unconfirmed.length > 0) return stopUnconfirmed(id, "abort_and_prompt", unconfirmed);
 				const ticket = promptResults.begin(id);
 				void dispatchOrderedUserInput(command, ticket).then(
 					outcome => {
@@ -3293,7 +3373,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "abort_bash": {
-				session.abortBash();
+				// A client reads this answer as "the command stopped", so it comes once the runs have ended.
+				const unconfirmed = await session.stopBash();
+				if (unconfirmed.length > 0) return stopUnconfirmed(id, "abort_bash", unconfirmed);
 				return success(id, "abort_bash");
 			}
 

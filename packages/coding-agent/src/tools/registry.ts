@@ -563,6 +563,12 @@ export interface ToolSession {
 	getContextMessages?: () => readonly Message[];
 	/** Records a call into an eval prelude, so the session can send that prelude's first-call guide. */
 	noteEvalPreludeCall?: (name: string) => void;
+	/**
+	 * Notes a Bash tool run whose result reported a stop that is not confirmed (`stopUnconfirmed`): `ended`
+	 * settles `true` once its run ends, `false` when the shell gave no word of an end. Until its end is
+	 * confirmed, the session's abort answers (RPC `abort` and the like) name it.
+	 */
+	noteUnconfirmedBashStop?: (command: string, ended: Promise<boolean>) => void;
 	/** The Spotlight experiment's handle on this session; present only while `spotlight.experiment.enabled`. */
 	spotlight?: SpotlightSession;
 	/** Replace the active workpool item contract and refresh its provider-facing prompt. */

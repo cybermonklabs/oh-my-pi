@@ -184,6 +184,8 @@ export interface BashExecutionMessage {
 	truncated: boolean;
 	timestamp: number;
 	exitCode?: number;
+	/** The command was cancelled, but its run had not ended 5 seconds after the cancel, or the shell stopped it with no word that it ended: its stop is not confirmed and the run may still go on (`cancelled` is false; `abort`, `abort_and_prompt`, `abort_and_restore_queue`, `abort_and_deliver_queue` and `abort_bash` fail with `stop_unconfirmed` until its end is confirmed). */
+	stopUnconfirmed?: boolean;
 	images?: ImageContent[];
 	meta?: Record<string, unknown>;
 	excludeFromContext?: boolean;
@@ -651,6 +653,7 @@ export interface PublishedShellJob {
 
 export interface BashResult {
 	output: string;
+	/** False for a stop that is not confirmed: see `stopUnconfirmed`. */
 	cancelled: boolean;
 	truncated: boolean;
 	totalLines: number;
@@ -661,6 +664,8 @@ export interface BashResult {
 	backgroundJobs?: PublishedShellJob[];
 	exitCode?: number;
 	timedOut?: boolean;
+	/** The command was cancelled, but its run had not ended 5 seconds after the cancel, or the shell stopped it with no word that it ended: its stop is not confirmed and the run may still go on (`cancelled` is false; `abort`, `abort_and_prompt`, `abort_and_restore_queue`, `abort_and_deliver_queue` and `abort_bash` fail with `stop_unconfirmed` until its end is confirmed). */
+	stopUnconfirmed?: boolean;
 	/** The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own. */
 	outputIncomplete?: boolean;
 	artifactId?: string;
@@ -1815,7 +1820,7 @@ export interface RpcResponse {
 	success: boolean;
 	/** The command's `id`; absent for failures the server could not correlate. */
 	id?: string;
-	/** Command result on success; its shape is the command's `result`. */
+	/** Command result on success; its shape is the command's `result`. A failure carries it only where the command says so (`abort_and_restore_queue`: the withdrawn input). */
 	data?: unknown;
 	/** Failure message when `success` is false. */
 	error?: string;
