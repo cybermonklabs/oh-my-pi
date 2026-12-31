@@ -2,7 +2,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
-import { completeSimple, Effort, type Model, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import { type AssistantMessage, completeSimple, Effort, type Model, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { errorMessage, prompt, withFileLock } from "@oh-my-pi/pi-utils";
 
@@ -13,7 +13,15 @@ import { redactMemorySecrets as redactSecrets } from "../memory-backend/redact";
 import { truncateApproxTokens } from "../mnemopi/config";
 import consolidateInputTemplate from "../prompts/memories/sharpshooter-consolidate-input.md" with { type: "text" };
 import consolidateSystemTemplate from "../prompts/memories/sharpshooter-consolidate-system.md" with { type: "text" };
-import { journalCompletion, type ModelUsageLedger } from "../session/model-usage-journal";
+import {
+	admitSideCall,
+	type CostGateApi,
+	type CostLedger,
+	journalSideCallUsage,
+	type SideCallCharge,
+	type SideCallUsage,
+} from "../session/cost-gate";
+import { completionRecord } from "../session/model-usage-journal";
 import { resolveSharpshooterModel } from "./extract";
 import {
 	readSharpshooterState,
@@ -108,7 +116,14 @@ export async function runSharpshooterConsolidation(options: {
 	getSessionProvider?: () => string | undefined;
 	force?: boolean;
 	/** Session journal the pass's model usage is billed to; unjournaled when omitted. */
-	usageLedger?: Partial<ModelUsageLedger>;
+	usageLedger?: CostLedger;
+	/**
+	 * The cost gate of the session the pass works for: read as each attempt is admitted and before it sends, and
+	 * charged what the attempt cost.
+	 */
+	costGate?: () => CostGateApi | undefined;
+	/** Whether that session still holds the bank's timer: a pass for one that released it sends nothing. */
+	holds?: () => boolean;
 }): Promise<SharpshooterConsolidationResult> {
 	const bankDir = sharpshooterBankDir(options.agentDir, options.cwd);
 	try {
@@ -186,7 +201,9 @@ async function consolidateLocked(
 		sessionId: string;
 		getSessionProvider?: () => string | undefined;
 		force?: boolean;
-		usageLedger?: Partial<ModelUsageLedger>;
+		usageLedger?: CostLedger;
+		costGate?: () => CostGateApi | undefined;
+		holds?: () => boolean;
 	},
 	bankDir: string,
 ): Promise<SharpshooterConsolidationResult> {
@@ -233,12 +250,67 @@ async function consolidateLocked(
 		if (cfgOffline.get(options.settings) && options.getSessionProvider?.() !== model.provider) {
 			return { ran: false, reason: "no_model" };
 		}
-		const journal = journalCompletion(options.usageLedger, { purpose: "sharpshooter:consolidate" });
+		// Each completion attempt is admitted once, when pi-ai first dispatches it (`beforeDispatch`): by the cap of
+		// the session the pass works for (`CostCapError`, nothing sent), and only while that session holds the bank's
+		// timer. The cap is read again as the last step before the attempt's own first HTTP send (`beforeHttpAttempt`,
+		// after any request dump). The request is the attempt's own once pi-ai reports it built (`onPayload`) or
+		// going out (`onSend`, for a model whose transport reports its send); an HTTP send before that is a
+		// thinking-capability probe's, which forwards neither hook, reads the cap too and leaves that read to the
+		// request. After that send the attempt's further sends (the loop guard's continuation after a cut, a
+		// provider's resend) are part of the admitted attempt, as the session's own stream treats them: none is
+		// refused, so the spend the attempt already made comes back in its final message. The pass asks for no
+		// Responses WebSocket, whose send runs no `beforeHttpAttempt`. What each attempt cost, a failed one's reported
+		// usage included, is charged to the gate that admitted it and written to that session's journal before the
+		// retry decision, so a retry reads the cap with it counted.
+		const ledger = options.usageLedger;
+		const owner = ledger && { sessionId: ledger.getSessionId(), parentId: ledger.getLeafId() };
+		let charge: SideCallCharge | undefined;
+		let ownRequest = false;
+		let sent = false;
+		const admitAttempt = (): void => {
+			if (charge) return;
+			if (options.holds && !options.holds()) {
+				throw new Error("The session this pass worked for released the bank's timer, so the request was not sent.");
+			}
+			charge = admitSideCall(options.costGate, ledger);
+		};
+		const readCapBeforeSend = (): void => {
+			admitAttempt();
+			if (sent) return;
+			options.costGate?.()?.admit();
+			if (ownRequest) sent = true;
+		};
+		const chargeAttempt = (message: AssistantMessage): void => {
+			const attemptCharge = charge;
+			charge = undefined;
+			const usage: SideCallUsage = {
+				purpose: "sharpshooter:consolidate",
+				api: message.api,
+				provider: message.provider,
+				model: message.model,
+				usage: message.usage,
+				stopReason: message.stopReason,
+				errorMessage: message.errorMessage,
+				duration: message.duration,
+				ttft: message.ttft,
+				completion: completionRecord(input, message),
+			};
+			// An attempt that pi-ai ended with a message before it was admitted (an abort, a model-call guard's hold)
+			// sent nothing: it is journaled at no charge. An attempt whose admission at dispatch threw ended with no
+			// message, so there is nothing to journal.
+			if (attemptCharge) attemptCharge(usage);
+			else if (ledger && owner) {
+				journalSideCallUsage(ledger, usage, owner, notice => options.costGate?.()?.report?.(notice));
+			}
+		};
 		const response = await retryTransientCompletion(
 			() => {
 				if (cfgOffline.get(options.settings) && options.getSessionProvider?.() !== model.provider) {
 					throw new Error("Sharpshooter model provider differs from the active session provider");
 				}
+				charge = undefined;
+				ownRequest = false;
+				sent = false;
 				return completeSimple(
 					model,
 					{
@@ -253,10 +325,20 @@ async function consolidateLocked(
 						reasoning: clampThinkingLevelForModel(model, Effort.Medium),
 						toolChoice: "required",
 						oneOff: true,
+						preferWebsockets: false,
+						beforeDispatch: admitAttempt,
+						beforeHttpAttempt: readCapBeforeSend,
+						onPayload: () => {
+							ownRequest = true;
+							return undefined;
+						},
+						onSend: () => {
+							ownRequest = true;
+						},
 					},
 				);
 			},
-			{ provider: model.provider, onAttempt: message => journal?.(message, input) },
+			{ provider: model.provider, onAttempt: chargeAttempt },
 		);
 		if (response.stopReason === "error") {
 			throw new Error(response.errorMessage || "sharpshooter consolidation model error");

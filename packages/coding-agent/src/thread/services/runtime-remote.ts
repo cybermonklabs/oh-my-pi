@@ -30,6 +30,8 @@ export type CostGateProtocol = {
 	spent: RpcMethod<[], number>;
 	check: RpcMethod<[], CostCapRefusal | undefined>;
 	record: RpcMethod<[cost: number], void>;
+	/** Tells the person `message` through the root session's notices (`CostGateApi.report`). */
+	report: RpcMethod<[message: string], void>;
 	/**
 	 * Subscribe `listener` to `session.maxCost` changes, each carrying whether a cap is set
 	 * afterwards; returns whether one is set now. Main drops the subscription once the listener
@@ -132,6 +134,11 @@ export class RemoteCostGate extends remoteClass<CostGateProtocol>()({ spent: "ge
 	record(cost: number): void {
 		if (!(cost > 0)) return;
 		this.#remote.notify("record", cost);
+	}
+
+	/** The root gate tells the person, through the root session's notices. */
+	report(message: string): void {
+		this.#remote.notify("report", message);
 	}
 
 	meter(stream: AssistantMessageEventStream): AssistantMessageEventStream {

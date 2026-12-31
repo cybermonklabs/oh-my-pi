@@ -5,6 +5,13 @@ import { STENCIL_SPOTLIGHT_MODELS, stencilCloudUrl } from "@oh-my-pi/pi-catalog/
 import { CLIENT_IDENTITY, isRecord, logger, USER_AGENT, withFileLock } from "@oh-my-pi/pi-utils";
 import { MAX_SPOTLIGHT_BODY_BYTES, STENCIL_CLIENT_HEADER, STENCIL_SESSION_HEADER } from "@oh-my-pi/pi-wire";
 import type { AgentStorageApi } from "../session/agent-storage";
+import {
+	admitSideCall,
+	CostCapError,
+	type CostGateApi,
+	type CostLedger,
+	type SideCallCharge,
+} from "../session/cost-gate";
 import { StencilCredential } from "../stencil/credential";
 import type { SpotlightThinking } from "./types";
 
@@ -246,6 +253,22 @@ export class SpotlightError extends Error {
 	}
 }
 
+/**
+ * A ranking the session's cost gate did not admit (`admitSideCall`), as the {@link SpotlightError} every caller falls
+ * back on (a rule, the algorithmic rank): nothing was sent. Its `cause` is the gate's error, a {@link CostCapError} once
+ * the session crossed `session.maxCost`.
+ */
+function refusedRanking(error: unknown): SpotlightError {
+	const reason = error instanceof Error ? error.message : String(error);
+	const refused = new SpotlightError(
+		`spotlight: ${reason}`,
+		0,
+		error instanceof CostCapError ? "cost_cap" : "cost_gate",
+	);
+	refused.cause = error;
+	return refused;
+}
+
 export interface SpotlightClientOptions {
 	url?: string;
 	model?: string;
@@ -261,6 +284,15 @@ export interface SpotlightClientOptions {
 	storage?: AgentStorageApi | null;
 	/** Lock target shared by processes using this agent.db, held only during a fresh access check. */
 	probeLockPath?: string;
+	/**
+	 * The cost gate of the session the rankings serve: read right before each ranking leaves, so a session past
+	 * `session.maxCost` sends none (a {@link SpotlightError} with code `cost_cap`, which callers fall back on), and the
+	 * gate that admitted a ranking is the one charged for it.
+	 * Unset outside a session (`omp find`, `omp spot`).
+	 */
+	costGate?: () => CostGateApi | undefined;
+	/** That session's journal: a priced ranking's cost is written there too, so a gate rebuilt from it counts it. */
+	ledger?: CostLedger;
 }
 
 /**
@@ -279,6 +311,8 @@ export class SpotlightClient {
 	#sessionId: (() => string | undefined) | undefined;
 	#storage: AgentStorageApi | null | undefined;
 	#probeLockPath: string | undefined;
+	readonly #costGate: (() => CostGateApi | undefined) | undefined;
+	readonly #ledger: CostLedger | undefined;
 	/** The last ranking found no credential; cleared once one resolves, so a later loss is reported again. */
 	#credentialMissing = false;
 	/**
@@ -303,6 +337,8 @@ export class SpotlightClient {
 		this.#sessionId = options.sessionId;
 		this.#storage = options.storage;
 		this.#probeLockPath = options.probeLockPath;
+		this.#costGate = options.costGate;
+		this.#ledger = options.ledger;
 	}
 
 	/**
@@ -427,6 +463,8 @@ export class SpotlightClient {
 		const started = performance.now();
 		const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
 		let response: Response;
+		let charge: SideCallCharge | undefined;
+		let refusal: { error: unknown } | undefined;
 		try {
 			requestSignal.throwIfAborted();
 			let body: string | Uint8Array = json;
@@ -434,6 +472,14 @@ export class SpotlightClient {
 				const compressed = await Bun.zstdCompress(json, { level: 1 });
 				requestSignal.throwIfAborted();
 				if (compressed.byteLength < size) body = compressed;
+			}
+			// Each ranking is priced: the session's cap is read in the step that sends (code `cost_cap`, nothing sent), and
+			// the gate that admitted it is charged, whatever the session did while the answer was on its way.
+			try {
+				charge = admitSideCall(this.#costGate, this.#ledger);
+			} catch (error) {
+				refusal = { error: refusedRanking(error) };
+				throw refusal.error;
 			}
 			response = await this.#fetch(this.url, {
 				method: "POST",
@@ -446,12 +492,34 @@ export class SpotlightClient {
 				signal: requestSignal,
 			});
 		} catch (error) {
+			if (refusal) throw refusal.error;
 			const timedOut = deadline.aborted && !signal?.aborted;
 			throw new SpotlightError(
 				timedOut ? `spotlight: no answer within ${timeoutMs} ms` : `spotlight: ${String(error)}`,
 				0,
 				timedOut ? "timeout" : "transport",
 			);
+		}
+		// What the ranking cost goes on the session tree's spend before the reply is read, so a priced answer this client
+		// cannot read or parse still counts. An account Stencil exempts reports the would-be price, so its gate counts a
+		// ceiling, never less than it spent.
+		const costUsd = Number(response.headers.get("stencil-cost-usd") ?? 0) || 0;
+		if (costUsd > 0) {
+			charge?.({
+				purpose: "spotlight",
+				api: "spotlight",
+				provider: "stencil",
+				model: this.model,
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: costUsd },
+				},
+				stopReason: response.status === 200 ? "stop" : "error",
+			});
 		}
 		const text = await response.text();
 		const ms = Math.round(performance.now() - started);
@@ -464,7 +532,7 @@ export class SpotlightClient {
 		this.#grant(token);
 		return {
 			...reply,
-			costUsd: Number(response.headers.get("stencil-cost-usd") ?? 0) || 0,
+			costUsd,
 			ms,
 			requestId: response.headers.get("x-request-id"),
 		};

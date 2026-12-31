@@ -1,6 +1,7 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import { VERSION } from "@oh-my-pi/pi-utils/dirs";
 import type { Settings } from "../config/settings";
+import type { CostGateApi } from "../session/cost-gate";
 import type { CustomEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import intentField from "../prompts/spotlight/intent-field.md" with { type: "text" };
@@ -204,11 +205,16 @@ export function startSpotlightExperiment(
 	settings: Settings,
 	sessionManager: SessionManager,
 	getSessionProvider?: () => string | undefined,
+	costGate?: () => CostGateApi | undefined,
 ): SpotlightExperiment | undefined {
 	if (!cfgSpotlightExperimentEnabled.get(settings)) return undefined;
+	// Each ranking is admitted by the session tree's current gate (`costGate`) and charged to it, and its cost is
+	// written to `sessionManager`'s journal.
 	const client = createSpotlightClient(settings, {
 		sessionProvider: getSessionProvider,
 		sessionId: () => sessionManager.getSessionId(),
+		costGate,
+		ledger: sessionManager,
 	});
 	const experiment = new SpotlightExperiment(client, cfgSpotlightThinking.get(settings), sessionManager, {
 		holdout: cfgSpotlightExperimentHoldout.get(settings),
