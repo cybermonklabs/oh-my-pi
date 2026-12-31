@@ -404,7 +404,13 @@ function serveMcpManager(state: PeerIntegrationState): RpcServe<MCPManager, McpM
 		ensureServerResources: (manager, name) => manager.ensureServerResources(name),
 		waitForPendingConnections: manager => manager.waitForPendingConnections(),
 		readServerResource: (manager, name, uri, options) => manager.readServerResource(name, uri, options),
-		serverInstructions: manager => manager.getServerInstructions(),
+		serverInstructionsState: manager => ({
+			instructions: manager.getServerInstructions(),
+			dormant: manager
+				.listServers()
+				.filter(server => server.dormant)
+				.map(server => server.name),
+		}),
 		reconcileBrowserFilter: (manager, enabled) => manager.reconcileBrowserFilter(enabled),
 		mountServer: (manager, name, config, options) => manager.mountServer(name, config, options),
 		unmountServer: (manager, name) => manager.unmountServer(name),

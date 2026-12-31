@@ -71,8 +71,8 @@ describe("MCP on a subagent worker, inside a turn", () => {
 	});
 
 	/** One read made while main's event loop is held: the request reaches the worker before the hold begins. */
-	async function readWhileMainBlocked(what: "instructions" | "servers") {
-		const reading = probe.mcpTimedRead(what);
+	async function readWhileMainBlocked(what: "instructions" | "servers" | "dormant" | "detail", server?: string) {
+		const reading = probe.mcpTimedRead(what, server);
 		blockMain(BLOCK_MS);
 		const { value, ms } = await reading;
 		return { value, waitedForMain: ms >= BLOCK_MS / 2 };
@@ -94,6 +94,55 @@ describe("MCP on a subagent worker, inside a turn", () => {
 	it("control: a blocking call to main from the same place waits for the hold", async () => {
 		expect((await probe.mcpTimedRead("servers")).value).toEqual(["first"]);
 		expect(await readWhileMainBlocked("servers")).toEqual({ value: ["first"], waitedForMain: true });
+	});
+
+	it("reads which servers are dormant from its copy while main's loop is held, without waiting for it", async () => {
+		// The session's first refresh, made when it is created, with main free.
+		expect(await stepAndSettle()).toEqual({ changed: true, value: [`first: ${SERVER_INSTRUCTIONS}`] });
+		// A lazy server waits for its first use: main reports it dormant, with no instructions, so only which servers
+		// are dormant changes, and the next refresh brings that.
+		await manager.connectServers({ lazy: { ...instructionsServer("lazy"), lazy: true } }, {});
+		expect(manager.isServerDormant("lazy")).toBe(true);
+		expect(await stepAndSettle()).toEqual({ changed: true, value: [`first: ${SERVER_INSTRUCTIONS}`] });
+		expect(await readWhileMainBlocked("dormant", "lazy")).toEqual({ value: ["lazy"], waitedForMain: false });
+		expect(await readWhileMainBlocked("dormant", "first")).toEqual({ value: [], waitedForMain: false });
+	});
+
+	it("control: a blocking read of the dormant server's detail from the same place waits for the hold", async () => {
+		await manager.connectServers({ lazy: { ...instructionsServer("lazy"), lazy: true } }, {});
+		expect((await probe.mcpTimedRead("detail", "lazy")).value).toEqual(["lazy"]);
+		expect(await readWhileMainBlocked("detail", "lazy")).toEqual({ value: ["lazy"], waitedForMain: true });
+	});
+
+	it("takes a server's instructions and its dormancy from one moment on main", async () => {
+		await stepAndSettle();
+		const servers = manager.listServers.bind(manager);
+		const instructions = manager.getServerInstructions.bind(manager);
+		// "first" wakes just after main serves one read of its instructions: from then on it has instructions and is
+		// not dormant. A pair read at two moments would hold no instructions for an awake server.
+		let awake = false;
+		manager.getServerInstructions = () => {
+			if (awake) return new Map([["first", "awake"]]);
+			queueMicrotask(() => {
+				awake = true;
+			});
+			return new Map();
+		};
+		manager.listServers = () =>
+			servers().map(server => {
+				const summary = { ...server };
+				if (awake) delete summary.dormant;
+				else summary.dormant = true;
+				return summary;
+			});
+		try {
+			const copy = await stepAndSettle();
+			const dormant = (await probe.mcpTimedRead("dormant", "first")).value;
+			expect({ instructions: copy.value, dormant }).toEqual({ instructions: [], dormant: ["first"] });
+		} finally {
+			manager.getServerInstructions = instructions;
+			manager.listServers = servers;
+		}
 	});
 
 	it("starts a step's refresh while main's loop is held without waiting, and the refresh lands once main answers", async () => {

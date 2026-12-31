@@ -2913,12 +2913,17 @@ export class SessionTools {
 			for (const server of details.removed) if (typeof server === "string") known.delete(server);
 		}
 		const live = this.#getMcpServerInstructions?.() ?? new Map<string, string>();
-		// After this notice the model knows `live`, whether or not anything was new.
-		this.#mcpInstructionsSeen = live;
+		// A known server whose instructions are gone is told removed unless it is dormant (waiting for its first use).
+		const gone = new Map<string, boolean>();
+		for (const server of known.keys()) {
+			if (!live.has(server)) gone.set(server, this.#isMcpServerDormant?.(server) === true);
+		}
+		// After this notice the model knows `live` and `gone`, whether or not anything was new.
+		this.#mcpInstructionsSeen = { live, gone };
 		const announced = [...live]
 			.filter(([server, instructions]) => known.get(server) !== instructions)
 			.map(([server, instructions]) => ({ server, instructions }));
-		const removed = [...known.keys()].filter(server => !live.has(server) && !this.#isMcpServerDormant?.(server));
+		const removed = [...gone].filter(([, dormant]) => !dormant).map(([server]) => server);
 		if (announced.length === 0 && removed.length === 0) return undefined;
 		return {
 			role: "custom",
@@ -2932,10 +2937,11 @@ export class SessionTools {
 	}
 
 	/**
-	 * The MCP server instructions as this session's last notice read them: what its model knows of them since then.
-	 * Undefined before the first notice, which the prompt takes.
+	 * The MCP server instructions as this session's last notice read them, and whether each known server whose
+	 * instructions were gone was dormant then: what its model knows of them since. Undefined before the first notice,
+	 * which the prompt takes.
 	 */
-	#mcpInstructionsSeen: ReadonlyMap<string, string> | undefined;
+	#mcpInstructionsSeen: { live: ReadonlyMap<string, string>; gone: ReadonlyMap<string, boolean> } | undefined;
 
 	/**
 	 * Starts a refresh of the MCP server instructions without waiting for it: a step reads the instructions as they
@@ -2955,13 +2961,19 @@ export class SessionTools {
 		);
 	}
 
-	/** Whether the instructions differ from what this session's last notice read ({@link #mcpInstructionsSeen}). */
+	/**
+	 * Whether the instructions, or the dormancy of a server whose instructions were gone, differ from what this
+	 * session's last notice read ({@link #mcpInstructionsSeen}).
+	 */
 	#mcpInstructionsUnseen(): boolean {
 		const seen = this.#mcpInstructionsSeen;
 		if (!seen) return false;
 		const live = this.#getMcpServerInstructions?.() ?? new Map<string, string>();
-		if (live.size !== seen.size) return true;
-		for (const [server, instructions] of live) if (seen.get(server) !== instructions) return true;
+		if (live.size !== seen.live.size) return true;
+		for (const [server, instructions] of live) if (seen.live.get(server) !== instructions) return true;
+		for (const [server, dormant] of seen.gone) {
+			if ((this.#isMcpServerDormant?.(server) === true) !== dormant) return true;
+		}
 		return false;
 	}
 

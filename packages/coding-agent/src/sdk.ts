@@ -6687,7 +6687,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 				return out;
 			},
-			isMcpServerDormant: name => mcpManager?.describeServer(name)?.dormant === true,
+			isMcpServerDormant: name => mcpManager?.isServerDormant(name) === true,
 			setMcpServerInstructionsSource: source => {
 				hostMcpServerInstructions = source;
 			},

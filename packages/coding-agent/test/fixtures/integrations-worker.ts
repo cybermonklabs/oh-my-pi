@@ -55,10 +55,15 @@ export interface IntegrationsProbe {
 	watchTools(): Promise<{ changed: Promise<void> }>;
 	/**
 	 * Read from this worker's `MCPManager` as a session does inside a turn, timed: the server instructions (read at
-	 * every step) or the connected servers (a blocking call to main). The first call takes the manager; later ones
-	 * reuse it, so they make no other call to main.
+	 * every step), whether `server` is dormant (read at a step that finds a known server's instructions gone), or the
+	 * connected servers and `server`'s detail (blocking calls to main). The value of a dormant read is `[server]` when
+	 * it is dormant, else `[]`. The first call takes the manager; later ones reuse it, so they make no other call to
+	 * main.
 	 */
-	mcpTimedRead(what: "instructions" | "servers"): Promise<{ value: string[]; ms: number }>;
+	mcpTimedRead(
+		what: "instructions" | "servers" | "dormant" | "detail",
+		server?: string,
+	): Promise<{ value: string[]; ms: number }>;
 	/**
 	 * A step boundary's work on the instructions, timed: start a refresh without waiting for it (as `SessionTools`
 	 * does), then read the copy. {@link mcpInstructionsSettled} waits for that refresh.
@@ -252,10 +257,17 @@ function buildProbe(): IntegrationsProbe {
 			unwatch = MCPManager.instance()?.addToolsChangedListener(() => resolve());
 			return { changed: promise };
 		},
-		mcpTimedRead: async what => {
+		mcpTimedRead: async (what, server = "") => {
 			const manager = timed();
 			const start = performance.now();
-			const value = what === "instructions" ? instructionLines(manager) : manager.getConnectedServers();
+			const value =
+				what === "instructions"
+					? instructionLines(manager)
+					: what === "servers"
+						? manager.getConnectedServers()
+						: (what === "dormant" ? manager.isServerDormant(server) : manager.describeServer(server)?.dormant)
+							? [server]
+							: [];
 			return { value, ms: performance.now() - start };
 		},
 		mcpInstructionsStep: async () => {

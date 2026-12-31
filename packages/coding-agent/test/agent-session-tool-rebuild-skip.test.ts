@@ -140,6 +140,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		AgentSessionConfig,
 		| "getMcpServerInstructions"
 		| "refreshMcpServerInstructions"
+		| "isMcpServerDormant"
 		| "createVibeTools"
 		| "skills"
 		| "reconcileSettingsGatedTools"
@@ -293,6 +294,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 			},
 			getMcpServerInstructions: options.getMcpServerInstructions,
 			refreshMcpServerInstructions: options.refreshMcpServerInstructions,
+			isMcpServerDormant: options.isMcpServerDormant,
 			bindsMcpToEval: options.bindsMcpToEval,
 			mcpNamespaceThreshold: options.mcpNamespaceThreshold,
 			toolCommands,
@@ -795,17 +797,22 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 	});
 
 	/**
-	 * Main's MCP server instructions and a subagent worker's copy of them, as `RemoteMCPManager` keeps it: one refresh
-	 * is out at a time, and it lands (bringing the copy up to main's) only when the row calls `answer`.
+	 * Main's MCP server instructions and dormant servers, and a subagent worker's copy of them, as `RemoteMCPManager`
+	 * keeps it: one refresh is out at a time, and it lands (bringing the copy up to main's) only when the row calls
+	 * `answer`.
 	 */
 	function workerInstructionsCopy() {
 		const main = new Map<string, string>();
+		const mainDormant = new Set<string>();
 		let copy = new Map<string, string>();
+		let copyDormant = new Set<string>();
 		let out: PromiseWithResolvers<boolean> | undefined;
 		let refreshes = 0;
 		return {
 			main,
+			mainDormant,
 			getMcpServerInstructions: () => copy,
+			isMcpServerDormant: (server: string) => copyDormant.has(server),
 			refreshMcpServerInstructions: (): Promise<boolean> => {
 				refreshes++;
 				out ??= Promise.withResolvers<boolean>();
@@ -817,8 +824,13 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 				const answered = out;
 				if (!answered) return false;
 				out = undefined;
-				const changed = [...main].some(([server, text]) => copy.get(server) !== text) || copy.size !== main.size;
+				const changed =
+					[...main].some(([server, text]) => copy.get(server) !== text) ||
+					copy.size !== main.size ||
+					mainDormant.size !== copyDormant.size ||
+					[...mainDormant].some(server => !copyDormant.has(server));
 				copy = new Map(main);
+				copyDormant = new Set(mainDormant);
 				answered.resolve(changed);
 				await answered.promise;
 				return true;
@@ -1006,6 +1018,56 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		await session.prompt("next");
 		expect(contexts).toHaveLength(4);
 		expect(instructionNoticesIn(addedIn(contexts, 3))).toEqual([expect.stringContaining("Search with search.")]);
+	});
+
+	it("tells a session a server's dormancy another refresh brought into the worker's shared copy", async () => {
+		const worker = workerInstructionsCopy();
+		const answered: boolean[] = [];
+		const answerProbe: AgentTool = {
+			...basicTool("answer_probe", "Answer Probe"),
+			async execute() {
+				const step = answered.length + 1;
+				if (step === 1) worker.main.set("nucleus", "Search with search.");
+				if (step === 3) {
+					// The server goes dormant: its instructions leave, and it is not told removed.
+					worker.main.delete("nucleus");
+					worker.mainDormant.add("nucleus");
+				}
+				answered.push(await worker.answer());
+				if (step === 4) {
+					// It stops being dormant with no instructions, and a refresh this session did not start brings that
+					// into the copy: the refresh this session starts next finds nothing new in the copy.
+					worker.mainDormant.delete("nucleus");
+					void worker.refreshMcpServerInstructions();
+					expect(await worker.answer()).toBe(true);
+				}
+				return { content: [{ type: "text", text: "answered" }] };
+			},
+		};
+		const { session, contexts } = newSession({
+			cached: true,
+			extraTools: [answerProbe],
+			getMcpServerInstructions: worker.getMcpServerInstructions,
+			refreshMcpServerInstructions: worker.refreshMcpServerInstructions,
+			isMcpServerDormant: worker.isMcpServerDormant,
+			responses: [
+				...["one", "two", "three", "four", "five"].map(value => ({
+					content: [{ type: "toolCall" as const, name: answerProbe.name, arguments: { value } }],
+				})),
+				{ content: ["done"] },
+			],
+		});
+		await session.refreshMCPTools([SEARCH]);
+		await session.prompt("work");
+		expect(answered).toEqual([true, true, true, true, true]);
+		expect(instructionNoticesIn(contexts[1])).toEqual([expect.stringContaining("Search with search.")]);
+		// Dormant: gone, and not told removed.
+		expect(instructionNoticesIn(addedIn(contexts, 3))).toEqual([]);
+		expect(instructionNoticesIn(addedIn(contexts, 4))).toEqual([]);
+		// Awake with no instructions: told removed.
+		expect(instructionNoticesIn(addedIn(contexts, 5))).toEqual([
+			expect.stringMatching(/no longer apply:\s*- `nucleus`/),
+		]);
 	});
 
 	it("delivers one coalesced notice with inline docs, matching its pre-prompt estimate", async () => {

@@ -180,4 +180,8 @@ class ServerScopedMCPManager implements MCPManagerApi {
 	describeServer(name: string): MCPServerDetail | undefined {
 		return this.#has(name) ? this.base.describeServer(name) : undefined;
 	}
+
+	isServerDormant(name: string): boolean {
+		return this.#has(name) && this.base.isServerDormant(name);
+	}
 }

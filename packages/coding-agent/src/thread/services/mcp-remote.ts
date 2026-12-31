@@ -65,7 +65,8 @@ export type McpManagerProtocol = {
 		[name: string, uri: string, options: MCPInputRequestOptions | undefined],
 		MCPResourceReadResult | undefined
 	>;
-	serverInstructions: RpcMethod<[], Map<string, string>>;
+	/** The instructions and the dormant servers, read in one handler on main, so the two come from one moment. */
+	serverInstructionsState: RpcMethod<[], { instructions: Map<string, string>; dormant: string[] }>;
 	reconcileBrowserFilter: RpcMethod<[enabled: boolean], void>;
 	mountServer: RpcMethod<
 		[name: string, config: MCPServerConfig | undefined, options: MCPMountOptions | undefined],
@@ -118,6 +119,8 @@ export class RemoteMCPManager
 	 * step boundary. A change on main reaches this copy at the first refresh main answers after it.
 	 */
 	#instructions = new Map<string, string>();
+	/** Main's lazy servers that wait for their first use, read with {@link #instructions}. */
+	#dormant = new Set<string>();
 	/** The refresh main has not answered yet; a second caller shares it. */
 	#instructionsRead: Promise<boolean> | undefined;
 
@@ -130,17 +133,29 @@ export class RemoteMCPManager
 		return new Map(this.#instructions);
 	}
 
+	/** Answers from the copy {@link refreshServerInstructions} keeps: false before the first read lands. */
+	isServerDormant(name: string): boolean {
+		return this.#dormant.has(name);
+	}
+
 	/**
-	 * Reads main's server instructions into this worker's copy; resolves whether the copy changed. One read is in
-	 * flight at a time. A read main does not answer (the link is closing) keeps the copy, and the next refresh asks
-	 * again.
+	 * Reads main's server instructions, and which servers are dormant, into this worker's copy; resolves whether the
+	 * copy changed. One read is in flight at a time. A read main does not answer (the link is closing) keeps the copy,
+	 * and the next refresh asks again.
 	 */
 	refreshServerInstructions(): Promise<boolean> {
-		this.#instructionsRead ??= this.#remote.call("serverInstructions").then(
-			instructions => {
+		this.#instructionsRead ??= this.#remote.call("serverInstructionsState").then(
+			({ instructions, dormant }) => {
 				this.#instructionsRead = undefined;
-				const changed = !sameInstructions(this.#instructions, instructions);
-				if (changed) this.#instructions = instructions;
+				const dormantNow = new Set(dormant);
+				const changed =
+					!sameInstructions(this.#instructions, instructions) ||
+					dormantNow.size !== this.#dormant.size ||
+					dormant.some(name => !this.#dormant.has(name));
+				if (changed) {
+					this.#instructions = instructions;
+					this.#dormant = dormantNow;
+				}
 				return changed;
 			},
 			error => {

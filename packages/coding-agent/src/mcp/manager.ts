@@ -376,6 +376,12 @@ export interface MCPManagerApi {
 	listServers(): MCPServerSummary[];
 	/** One server's detail, undefined when unknown. */
 	describeServer(name: string): MCPServerDetail | undefined;
+	/**
+	 * Whether `name` is a lazy server that waits for its first use ({@link MCPServerSummary.dormant}). A session asks at
+	 * every step that finds a known server's instructions gone, so a subagent worker answers from the copy
+	 * {@link refreshServerInstructions} keeps, without a blocking call to main.
+	 */
+	isServerDormant(name: string): boolean;
 }
 
 /** Where a server in {@link MCPManagerApi.listServers} comes from. */
@@ -1941,6 +1947,10 @@ export class MCPManager implements MCPManagerApi {
 			detail.instructions = connection.instructions;
 		}
 		return detail;
+	}
+
+	isServerDormant(name: string): boolean {
+		return this.describeServer(name)?.dormant === true;
 	}
 
 	#summarize(name: string): MCPServerSummary {
