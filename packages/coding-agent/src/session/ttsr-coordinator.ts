@@ -174,13 +174,18 @@ export class TtsrCoordinator {
 		this.#toolStreams.clear();
 	}
 
-	/** Advances repeat-gap tracking at turn end. */
+	/**
+	 * Advances repeat-gap tracking at turn end, and drops the turn's tool-call inspections: its calls were checked and
+	 * their outputs handed to the judge by now, and the session keeps their arguments objects, which key them, for its
+	 * life.
+	 */
 	onTurnEnd(): void {
 		this.#manager?.incrementMessageCount();
 		this.#emittedTriggerRules.clear();
 		// The turn's tool calls have all run or been skipped; a bucket never delivered must not keep
 		// claiming its rules. Not at the next message start: a final-only response is preflighted first.
 		this.#dropLoopToolBuckets();
+		this.#inspector.clear();
 	}
 
 	/** Drops the agent loop's undelivered tool buckets; a running bridged call still delivers its own. */
