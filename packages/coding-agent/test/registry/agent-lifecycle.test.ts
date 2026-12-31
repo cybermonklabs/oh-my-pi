@@ -339,6 +339,33 @@ describe("AgentLifecycleManager", () => {
 			expect(isLive("Wake-Owed")).toBe(true);
 		});
 
+		it("parks the other idle agent when a message keeps the agent the cap was parking and its wake ends without a turn", async () => {
+			// Homed on another thread: the cap's park asks the home for its wakes, and waits for the answer.
+			const kept = wakeStateStub("worker-1");
+			const answer = Promise.withResolvers<boolean>();
+			Object.assign(kept.session, {
+				ircWakesPendingNow: () => {
+					kept.state.asked++;
+					return answer.promise;
+				},
+			});
+			adoptIdle("Kept-Old", 1, kept.session);
+			adoptIdle("Kept-New", 1);
+			await flushAsync();
+			expect(kept.state.asked).toBe(1);
+
+			// A message arrives meanwhile: delivery asks for the live session, which cancels the park.
+			const live = lifecycle.ensureLive("Kept-Old");
+			answer.resolve(false);
+			expect(await live).toBe(kept.session);
+			// The message's wake ends without running a turn (it failed before dispatch): no status changes.
+			kept.set(true);
+			kept.set(false);
+			await flushAsync();
+			expect(isLive("Kept-Old")).toBe(true);
+			expect(registry.get("Kept-New")).toMatchObject({ status: "parked", session: null });
+		});
+
 		it("a cap <= 0 never parks", async () => {
 			for (const id of ["Uncapped-A", "Uncapped-B", "Uncapped-C"]) adoptIdle(id, 0);
 			await flushAsync();
