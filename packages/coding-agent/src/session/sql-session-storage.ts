@@ -5175,7 +5175,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			lookupBy === undefined
 				? undefined
 				: {
-						by: Math.max(lookupBy, performance.now() + LEASE_CLAIM_SEND_FLOOR_MS),
+						by: lookupBy,
 						cut: false,
 						sent: false,
 					};
