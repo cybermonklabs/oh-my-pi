@@ -96,7 +96,7 @@ export async function executeSend(
 	if (!receipts) {
 		sends.forEach((sending, index) => {
 			void sending.then(
-				receipt => reportLateFailure(senderId, message, receipt),
+				receipt => undefined,
 				(error: unknown) =>
 					reportLateFailure(senderId, message, {
 						to: targets[index]!,
