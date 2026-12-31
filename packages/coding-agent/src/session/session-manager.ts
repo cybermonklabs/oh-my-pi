@@ -299,7 +299,14 @@ import {
 	sessionLeaseId,
 	sessionLeaseRoot,
 } from "./session-storage";
-import { overlayTitleSlotContent, type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
+import {
+	overlayTitleSlotContent,
+	parseTitleSlotFromContent,
+	type SessionTitleUpdate,
+	serializeTitleSlot,
+	slottedTitle,
+	titleUpdateFromSlot,
+} from "./session-title-slot";
 import {
 	copyTranscriptTree,
 	moveTranscriptTree,
@@ -2415,6 +2422,13 @@ export class SessionManager {
 	#droppedSessionFile: string | undefined;
 	#header!: SessionHeader;
 	#titleUpdatedAt = "";
+	/**
+	 * The title the store holds for `file`, as this manager last read or wrote it there (masked and cut to the slot,
+	 * as a read gives it): set by a load, by a title update or a whole write of its own that landed, and by a read
+	 * back; a rename of the journal carries it to the new path. A read back that finds another title found another
+	 * writer's ({@link #takeStoredTitle}). None for a file means not known: nothing is compared.
+	 */
+	#titleBase: { file: string; title: SessionTitleUpdate } | undefined;
 	#hasTitleSlot = true;
 	#entriesArray: SessionEntry[] = [];
 	/** The registered entry indexes over `#entries` ({@link entryIndex}); replaced with every replacement of the list. */
@@ -4384,8 +4398,9 @@ export class SessionManager {
 			const chunks = transcriptByteChunksSync(contested, this.#storage);
 			if (!chunks) return undefined;
 			const scan = this.#foreignEntryScan();
+			let storedTitle: SessionTitleUpdate | undefined;
 			try {
-				visitEntriesFromChunksSync(chunks, scan.visit, scan.options);
+				storedTitle = visitEntriesFromChunksSync(chunks, scan.visit, scan.options);
 			} catch (readError) {
 				if (readError instanceof SessionReadConflictError) {
 					if (reads >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#leaveContestedFile();
@@ -4406,6 +4421,7 @@ export class SessionManager {
 			if (!found) return this.#moveOffSessionFile("replaced");
 			resolveBlobRefsInEntriesSync(found.foreign, this.#blobs);
 			this.#adoptForeignEntries(found, scan.bytes(), identity);
+			this.#takeStoredTitle(contested, storedTitle);
 			return contested;
 		}
 	}
@@ -4490,11 +4506,13 @@ export class SessionManager {
 		let identity: string | undefined;
 		// The revision the read's start record gave, which the next write is compared against while a pin holds.
 		let revision: JournalRevision | undefined;
+		// The title the read found, which another writer may have set since this manager last read or wrote it.
+		let storedTitle: SessionTitleUpdate | undefined;
 		for (let reads = 1; ; reads++) {
 			identity = sessionFileIdentity(this.#storage, contested);
 			revision = undefined;
 			try {
-				await visitEntriesFromFileStream(contested, scan.visit, {
+				storedTitle = await visitEntriesFromFileStream(contested, scan.visit, {
 					...scan.options,
 					storage: this.#storage,
 					throwIfMissing: true,
@@ -4539,6 +4557,7 @@ export class SessionManager {
 		if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
 		// An append during the await may have moved the frontier past what was read; the retry republishes.
 		this.#adoptForeignEntries({ ...found, extendsFrontier: false }, scan.bytes(), identity);
+		this.#takeStoredTitle(contested, storedTitle);
 		this.#repinReadBack(contested, scan.bytes(), revision);
 		return contested;
 	}
@@ -5209,6 +5228,8 @@ export class SessionManager {
 		identity?: string,
 	): void {
 		this.#expectFile(bytes, identity);
+		const written = atSessionFile ? titleUpdateFromSlot(parseTitleSlotFromContent(stamp.prefix)) : undefined;
+		if (written && this.#sessionFile) this.#titleBase = { file: this.#sessionFile, title: written };
 		this.#unansweredFirstPublishes = undefined;
 		this.#oversizedLines = new Set(oversizedLines);
 		SessionManager.#storeAccepted(this.#storage, this);
@@ -5342,6 +5363,37 @@ export class SessionManager {
 				}
 				this.#noteDiskFailure(err);
 			});
+	}
+
+	/** Whether two titles as a store holds them are the same: title, source and time. */
+	#sameTitle(a: SessionTitleUpdate | undefined, b: SessionTitleUpdate | undefined): boolean {
+		return a?.title === b?.title && a?.source === b?.source && a?.updatedAt === b?.updatedAt;
+	}
+
+	/**
+	 * A read back of `file` found `stored`, the title the store holds. When that is not the title this manager last
+	 * read or wrote there ({@link #titleBase}), another writer set it, and the session takes it, so that the whole
+	 * write that follows keeps it instead of writing this session's title over it. Unless this session set its own
+	 * title since: then the later of the two stands. A title the user set is never replaced by a generated one.
+	 */
+	#takeStoredTitle(file: string, stored: SessionTitleUpdate | undefined): void {
+		if (stored === undefined) return;
+		const base = this.#titleBase?.file === file ? this.#titleBase.title : undefined;
+		this.#titleBase = { file, title: stored };
+		if (base === undefined || this.#sameTitle(stored, base)) return;
+		const own = slottedTitle(this.#storedTitle());
+		if (this.#sameTitle(own, stored)) return;
+		const ownUser = this.#titleSource === "user";
+		const storedUser = stored.source === "user";
+		if (ownUser && !storedUser) return;
+		const ownChanged = !this.#sameTitle(own, base);
+		if (ownChanged && ownUser === storedUser && stored.updatedAt <= own.updatedAt) return;
+		this.#sessionName = stored.title;
+		this.#titleSource = stored.source;
+		this.#titleUpdatedAt = stored.updatedAt;
+		this.#header.title = stored.title;
+		this.#header.titleSource = stored.source;
+		this.#notifySessionNameListeners();
 	}
 
 	/** The title as it is now, masked for the store. */
@@ -6256,7 +6308,9 @@ export class SessionManager {
 					return false;
 				}
 				try {
-					await this.#storage.updateSessionTitle(sessionFile, this.#storedTitle(), { pinOwner: this });
+					const title = this.#storedTitle();
+					await this.#storage.updateSessionTitle(sessionFile, title, { pinOwner: this });
+					this.#titleBase = { file: sessionFile, title: slottedTitle(title) };
 					return false;
 				} catch {
 					this.#rewriteRequired = true;
@@ -7846,6 +7900,8 @@ export class SessionManager {
 		this.#oversizedLines = loaded.oversizedLines;
 		this.#additionalDirectories = header.additionalDirectories ?? [];
 		this.#titleUpdatedAt = titleSlot?.updatedAt ?? header.timestamp;
+		// A journal with no title slot: its base is the title this session would write there (none if it has no title).
+		this.#titleBase = { file: resolvedSessionFile, title: titleSlot ?? slottedTitle(this.#storedTitle()) };
 		this.#hasTitleSlot = titleSlot !== undefined;
 		this.#fileIsCurrent = true;
 		this.#rewriteRequired = loaded.migrated || loaded.malformedRecords > 0 || loaded.sanitized;
@@ -8992,6 +9048,8 @@ export class SessionManager {
 			}
 			landed = true;
 			this.#expectFile(this.#expectedDiskSize, sessionFileIdentity(this.#storage, to));
+			// The rename carried the journal, and with it the title the store holds there.
+			if (this.#titleBase?.file === from) this.#titleBase = { file: to, title: this.#titleBase.title };
 		} finally {
 			// A move that landed, or a rollback that did not, leaves the journal at the destination.
 			if (relocating) relocating.phase = landed === (mode === "move") ? "dest" : "source";
