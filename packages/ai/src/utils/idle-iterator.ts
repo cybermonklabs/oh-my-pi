@@ -52,12 +52,16 @@ export function getOpenAIStreamIdleTimeoutMs(fallbackMs: number = DEFAULT_STREAM
  * Providers whose first response can legitimately take longer (heavy reasoning,
  * slow cold-start proxies) can pass `fallbackMs` to widen the floor used when
  * neither env var nor caller option is set. Caller options still take precedence;
- * env overrides still trump the fallback.
+ * env overrides still trump the fallback. A per-model fallback of `0` (a
+ * catalog rule or models.yml `compat.streamFirstEventTimeoutMs: 0`) waits
+ * without a deadline unless a positive env override is set, and returns the
+ * `0` sentinel, as {@link getOpenAIStreamFirstEventTimeoutMs} does.
  */
 export function getStreamFirstEventTimeoutMs(
 	idleTimeoutMs?: number,
 	fallbackMs: number = DEFAULT_STREAM_FIRST_EVENT_TIMEOUT_MS,
 ): number | undefined {
+	if (fallbackMs <= 0) return normalizeIdleTimeoutMs($env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS, 0) ?? 0;
 	const fallback = idleTimeoutMs === undefined ? fallbackMs : Math.max(fallbackMs, idleTimeoutMs);
 	return normalizeIdleTimeoutMs($env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS, fallback);
 }

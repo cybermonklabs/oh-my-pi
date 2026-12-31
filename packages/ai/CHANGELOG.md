@@ -21,6 +21,7 @@
 - A request that OpenAI refuses with `cyber_policy` is sent once. It judges the content, so it is classified as blocked content instead of an account policy: no other login, transport or provider retry sends it again, and the auth gateway reports it as HTTP 400. New: `AIError.isCyberPolicyRefusal`, and `RefusalWalk` (`@oh-my-pi/pi-ai/refusal-walk`) for a caller that tries several models.
 - A tool result whose call is gone is left out of the request when its tool never ran. Before, each one went out as a `<stale-tool-result>` note that said only that. The output of a tool that ran keeps its note.
 - Added `AssistantMessage.continued`, set on a stored failed turn that an automatic retry kept and continued from.
+- An `anthropic-messages` model takes its first-event deadline from `compat.streamFirstEventTimeoutMs` (a models.yml entry or a catalog rule), floored by its idle timeout, as the OpenAI-family providers do. Before, the provider dropped that value and waited the built-in default, so an entry that set a shorter bound waited longer for a stuck host. `0` waits without a deadline, for the response headers too. The catalog rules that turn the deadline off for local serving engines (vLLM, Ollama, llama.cpp and the others) now do so for their `anthropic-messages` models as well; set `compat.streamFirstEventTimeoutMs` or `PI_STREAM_FIRST_EVENT_TIMEOUT_MS` to bound them. `PI_STREAM_FIRST_EVENT_TIMEOUT_MS` and the `streamFirstEventTimeoutMs` option still win.
 
 ## [19.9.0] - 2026-12-29
 

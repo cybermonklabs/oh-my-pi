@@ -970,6 +970,7 @@ function resolveAnthropicPolicy(
 		disabledThinking: undefined,
 		toolRedefinition: undefined,
 		supportsNoneToolChoice: undefined,
+		streamFirstEventTimeoutMs: undefined,
 		streamIdleTimeoutMs: spec.compat?.streamIdleTimeoutMs,
 	};
 	applyWireAxes(compat, axes.wire, "anthropic-messages");

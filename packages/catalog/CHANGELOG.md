@@ -8,6 +8,7 @@
 ### Fixed
 
 - Fixed LiteLLM discovery sending OpenAI-backed models that the Responses API refuses to the Responses API, and routing an alias by its name instead of by the OpenAI model its deployment serves.
+- An `anthropic-messages` entry keeps `compat.streamFirstEventTimeoutMs` (`AnthropicCompat.streamFirstEventTimeoutMs`): the `stream-first-event-timeout-ms` axis covers the anthropic record, so a models.yml value or a provider rule reaches the model. Before, the value was dropped.
 
 ## [19.9.0] - 2026-12-29
 
