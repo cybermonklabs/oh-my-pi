@@ -258,7 +258,7 @@ describe("bash proc:// and other handler-written URLs", () => {
 	});
 
 	it("cancels a background job through a redirect to proc://<id>/kill and shows the handler's answer", async () => {
-		const started = await new BashTool(session).execute("bg", { command: "sleep 30", timeout: 1 });
+		const started = await new BashTool(session).execute("bg", { command: "sleep 30", async: true });
 		const id = started.details?.async?.jobId;
 		if (!id) throw new Error("expected a background job");
 
