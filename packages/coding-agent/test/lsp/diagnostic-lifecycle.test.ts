@@ -255,7 +255,7 @@ describe("incomplete diagnostic outcomes", () => {
 				signal.addEventListener("abort", () => aborted.resolve(), { once: true });
 				await cleanup.promise;
 				signal.throwIfAborted();
-				return { stdout: '{"diagnostics":[]}', stderr: "", exitCode: 0, ok: true };
+				return { stdout: '{"diagnostics":[]}', stderr: "", exitCode: 0 };
 			});
 			const owner = new LspSession();
 			const lifetime = owner.signal;
