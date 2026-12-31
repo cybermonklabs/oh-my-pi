@@ -243,11 +243,19 @@ export class IrcBridge {
 		return records;
 	}
 
-	/** Takes matching records, with their companions, out of every queue a tagged input can wait in. */
+	/** Takes matching records, with their companions, out of the queues a tagged input can wait in, except
+	 *  {@link withdrawIdleWakes}'s. */
 	withdrawAsides(matches: (record: AgentMessage) => boolean): AgentMessage[] {
 		const removed = takeQueuedGroups(this.#asides, matches);
 		removed.push(...takeQueuedGroups(this.#deferredWakes, matches));
-		removed.push(...takeQueuedGroups(this.#idleWakes, matches));
+		return removed;
+	}
+
+	/** Takes matching records out of the wakes held for the idle delivery window. What they leave waits as asides, for
+	 *  the caller to resume: the turn can have been the removed record's. */
+	withdrawIdleWakes(matches: (record: AgentMessage) => boolean): AgentMessage[] {
+		const removed = takeQueuedGroups(this.#idleWakes, matches);
+		if (removed.length > 0) this.queueAside(this.drainIdleWakes());
 		return removed;
 	}
 

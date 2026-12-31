@@ -49,6 +49,7 @@ import { getSessionSlashCommands } from "../../extensibility/extensions/get-comm
 import { extensionLinkClicksAvailable } from "../../extensibility/extensions/link-clicks";
 import type { ExtensionHostUIContext } from "../../extensibility/extensions/runner";
 import type { ExtensionUiHost } from "../../extensibility/extensions/render-types";
+import { dispatchSessionMessage } from "../../extensibility/extensions/send-message-handler";
 import { sendSessionUserInput } from "../../extensibility/extensions/send-user-input-handler";
 import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
 import { cfgToolsApprovalKeys } from "../../tools/settings";
@@ -1937,11 +1938,13 @@ export class ExtensionUiController {
 				options?.deliverAs === "followUp" ||
 				options?.deliverAs === "aside");
 		if (startsTurn && this.#rejectGuestExtensionTurn()) return;
-		const held = this.ctx.session.extensionRunner?.sends?.holding === true;
-		const task = this.#dispatchExtensionSend(async () => {
+		const { session } = this.ctx;
+		const sends = session.extensionRunner?.sends;
+		const held = sends?.holding === true;
+		const task = dispatchSessionMessage(session, sends, normalized, options, async sessionOptions => {
 			const wasStreaming = this.ctx.session.isStreaming;
 			const messageCountBefore = this.ctx.session.messages.length;
-			await this.ctx.session.sendCustomMessage(normalized, options);
+			await this.ctx.session.sendCustomMessage(normalized, sessionOptions);
 			// `deliverAs: "nextTurn"` without a trigger is the one idle arm that appends
 			// to the session silently (no message_start/message_end), so nothing else
 			// paints it and nothing else in the transcript changed.
