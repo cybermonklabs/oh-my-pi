@@ -141,6 +141,18 @@ export function isMintedAgentRef(value: unknown): value is AgentRef {
 	return typeof value === "object" && value !== null && Reflect.get(value, kMintedRef) === true;
 }
 
+const kLineage = Symbol("agent-registry.lineage");
+
+/**
+ * The generation that first registered the agent `ref` stands for: its own, or, for a ref {@link AgentRegistry.reopen}
+ * made after a kill, that of the agent it reopened. Two refs of one lineage are one agent; an agent registered afresh
+ * under a vacant id, from any transcript, starts its own. Undefined for a ref no registry on this thread minted.
+ */
+export function agentLineage(ref: AgentRef): number | undefined {
+	const lineage: unknown = Reflect.get(ref, kLineage);
+	return typeof lineage === "number" ? lineage : undefined;
+}
+
 /**
  * Whether messaging `ref` resumes it: a live `idle` agent, or a `parked` or
  * killed one whose transcript is on disk. Task summaries use it to tell the
@@ -285,6 +297,11 @@ export class AgentRegistry implements AgentRegistryApi {
 	}
 
 	register(input: RegisterInput): AgentRef {
+		return this.#mint(input, undefined);
+	}
+
+	/** Mints a ref of a new {@link agentLineage}, or of `lineage`, the one {@link reopen} continues. */
+	#mint(input: RegisterInput, lineage: number | undefined): AgentRef {
 		const now = Date.now();
 		const ref: AgentRef = {
 			id: input.id,
@@ -305,6 +322,7 @@ export class AgentRegistry implements AgentRegistryApi {
 		};
 		setTranscriptStorage(ref, input.sessionStorage ?? localTranscriptStorage(input.session));
 		Object.defineProperty(ref, kMintedRef, { value: true });
+		Object.defineProperty(ref, kLineage, { value: lineage ?? ref.generation });
 		this.#refs.set(ref.id, ref);
 		this.#snapshot = undefined;
 		// Name colours follow arrival order; a re-registered or restored ref keeps its original `createdAt`.
@@ -350,19 +368,22 @@ export class AgentRegistry implements AgentRegistryApi {
 	reopen(id: string, expected: AgentRef): AgentRef | undefined {
 		const current = this.#refs.get(id);
 		if (current !== expected || current.status !== "aborted" || current.session) return undefined;
-		return this.register({
-			id,
-			displayName: current.displayName,
-			kind: current.kind,
-			parentId: current.parentId,
-			parentSessionKey: current.parentSessionKey,
-			session: null,
-			sessionFile: current.sessionFile,
-			sessionStorage: agentTranscriptStorage(current),
-			status: "parked",
-			createdAt: current.createdAt,
-			history: current.history,
-		});
+		return this.#mint(
+			{
+				id,
+				displayName: current.displayName,
+				kind: current.kind,
+				parentId: current.parentId,
+				parentSessionKey: current.parentSessionKey,
+				session: null,
+				sessionFile: current.sessionFile,
+				sessionStorage: agentTranscriptStorage(current),
+				status: "parked",
+				createdAt: current.createdAt,
+				history: current.history,
+			},
+			agentLineage(current) ?? current.generation,
+		);
 	}
 
 	/** File identity and history survive relocation; don't detach/re-register the agent or reset its spend. */
