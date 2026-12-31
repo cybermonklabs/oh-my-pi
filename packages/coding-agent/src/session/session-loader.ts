@@ -1356,7 +1356,7 @@ export async function visitSessionFile(
 export async function probeSessionFile(
 	filePath: string,
 	storage: SessionStorage,
-	options: LoadSessionOptions = {},
+	options: LoadSessionOptions & { headOnly?: boolean } = {},
 ): Promise<SessionHeaderAdoption & { loaded: SessionLoadResult | undefined }> {
 	let streamed = false;
 	let size: number | undefined;
@@ -1375,7 +1375,7 @@ export async function probeSessionFile(
 	}
 	// A refreshing probe has no size here: it takes the header from the refreshing stream below, whose first window
 	// gives the view its row.
-	if (size !== undefined && streamed) {
+	if (size !== undefined && (streamed || options.headOnly)) {
 		try {
 			const head = await readStreamedHead(filePath, storage, size);
 			if (head) return { ...head, loaded: undefined };
