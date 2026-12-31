@@ -669,8 +669,11 @@ describe("executeBash", () => {
 	);
 
 	itUnix("returns a real PID for background external commands", async () => {
-		// Redirected so the job does not hold the output pipe open.
-		const result = await run(`${shellQuote(sleepBin)} 30 >/dev/null 2>&1 & echo $!`);
+		// Redirected so the job does not hold the output pipe open. Its own session: the shell reports the job this
+		// row kills ("Killed") before the next command that session reads, and the other rows share the default one.
+		const result = await run(`${shellQuote(sleepBin)} 30 >/dev/null 2>&1 & echo $!`, {
+			sessionKey: "background-pid",
+		});
 		const pid = Number.parseInt(result.output.trim(), 10);
 		expect(pid).toBeGreaterThan(0);
 		expect(isAlive(pid)).toBe(true);
