@@ -82,8 +82,8 @@
 #     own as soon as it ends. The summary has a row for each of the two jobs, read from that job's
 #     result; a drift fails rust_test's row.
 #   - macOS: platform-checks.yml (the fork's platform checks, a called workflow) builds omp-shell's
-#     tests once on macos-15 and runs them under nextest; the summary reads its own report
-#     (pc-report) as one unit.
+#     tests once on macos-15 and runs them under nextest; the summary reads its legs' and builds'
+#     artifacts (pc-results-*, pc-build-*) as one unit, by pc.py's own evaluate and its own plan.
 #   - clippy: cargo clippy --tests --no-deps --keep-going --message-format=json -- --cap-lints warn of
 #     omp-shell, omp-vcs, omp-vfs, omp-xfs, omp-builtins and omp-natives, one unit per crate, then each
 #     crate again with an unused import planted as its control (.github/sami-checks/clippy.sh). A
@@ -166,7 +166,7 @@
 # seen: the comparison's own control.
 # Artifacts: sc-report (summary.md, verdict.json, and results.json, each unit's result, which the
 # next cut's summary compares with), sc-res-<job> (each unit's result and log), sc-build, and the
-# platform checks' own (pc-report, pc-results-*, pc-build-*).
+# platform checks' own (pc-report, pc-results-*, pc-build-*; the summary reads the last two).
 # Known failures: .github/sami-checks/known-failures.txt names tests that fail on every tree for a
 # reason the tree does not own yet; the summary shows each failure KNOWN (with the reason) or NEW, a
 # unit whose only failures are known reads KNOWN unless a test in it skipped itself and passed as no
@@ -318,6 +318,8 @@ jobs:
       platform_crates: ${{ steps.plan.outputs.platform_crates }}
       platform_partitions: ${{ steps.plan.outputs.platform_partitions }}
       platform_retries: ${{ steps.plan.outputs.platform_retries }}
+      platform_repeat: ${{ steps.plan.outputs.platform_repeat }}
+      platform_legs: ${{ steps.plan.outputs.platform_legs }}
       clippy_crates: ${{ steps.plan.outputs.clippy_crates }}
       gvisor: ${{ steps.plan.outputs.gvisor }}
       gv_set_shards: ${{ steps.plan.outputs.gv_set_shards }}
@@ -1376,8 +1378,8 @@ jobs:
           if-no-files-found: warn
 
   platforms:
-    # macOS: the fork's platform checks, called on the candidate. Its report job's
-    # pc-report is what the summary reads.
+    # macOS: the fork's platform checks, called on the candidate. The summary reads the legs' and
+    # builds' artifacts of its run (pc-results-*, pc-build-*).
     name: platforms
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.jobs), 'platforms')
@@ -1400,10 +1402,12 @@ jobs:
       crates: ${{ needs.plan.outputs.platform_crates }}
       partitions: ${{ needs.plan.outputs.platform_partitions }}
       retries: ${{ needs.plan.outputs.platform_retries }}
-      # Every passing test's output in each leg's JUnit report, which the platform checks' report
-      # writes to passes.json: the summary reads a skip marker in it as on the Linux rows (a test
-      # that passed having checked nothing makes its unit UNKNOWN), and a pass with no output kept
-      # reads UNKNOWN, so this cannot be dropped quietly.
+      # The summary reads the run by its own plan (sc.py platform_plan), from these same constants.
+      repeat: ${{ needs.plan.outputs.platform_repeat }}
+      legs: ${{ needs.plan.outputs.platform_legs }}
+      # Every passing test's output in each leg's JUnit report: the summary reads a skip marker in
+      # it as on the Linux rows (a test that passed having checked nothing makes its unit UNKNOWN),
+      # and a pass with no output kept reads UNKNOWN, so this cannot be dropped quietly.
       keep_success_output: true
       # The control `silent=macos-bash`: the macOS legs skip the Homebrew bash install, and their
       # check stops them, so the macOS row must read UNKNOWN.
@@ -1500,9 +1504,11 @@ jobs:
           path: tool
           persist-credentials: false
           # .github/sami: the rustfmt row's units are the workspaces its rust-test-cargo-workspaces.txt lists.
+          # .github/platform-checks: the platform rows read the legs' artifacts by pc.py's own evaluate.
           sparse-checkout: |
             .github/sami-checks
             .github/sami
+            .github/platform-checks
       # Each artifact lands in a folder of its own name (no merge), so no job's files replace another's.
       - name: Results
         continue-on-error: true
@@ -1518,16 +1524,9 @@ jobs:
         with:
           name: sc-build
           path: ${{ github.workspace }}/sc/build
-      # The platform checks' report (passes.json: every passing attempt's output, where a skip
-      # marker is read), each leg's record and JUnit report (its times and retries), and each
-      # build's record and log (an UNKNOWN names a failed build's first compiler error).
-      - name: Platform report
-        if: contains(fromJSON(needs.plan.outputs.jobs), 'platforms')
-        continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: pc-report
-          path: ${{ github.workspace }}/sc/pc
+      # Each leg's record, test list and JUnit report (every passing attempt's output, where a skip
+      # marker is read; its times and retries), and each build's record and log (an UNKNOWN names a
+      # failed build's first compiler error): sc.py platforms reads them by pc.py's evaluate.
       - name: Platform legs
         if: contains(fromJSON(needs.plan.outputs.jobs), 'platforms')
         continue-on-error: true

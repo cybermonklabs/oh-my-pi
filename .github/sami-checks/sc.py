@@ -22,7 +22,8 @@
                                            (METADATA: `cargo metadata --no-deps`) that it did not lint named UNKNOWN
   sc.py clippy-baseline LOG CRATE DIR METADATA   one crate's findings as clippy-baseline.txt lines (to regenerate it);
                                            a crate not linted whole keeps its baseline lines
-  sc.py platforms PC OUT                   one result per platform from platform-checks' pc-report under PC
+  sc.py platforms PC OUT                   one result per platform of SC_PLATFORMS from platform-checks' legs and builds
+                                           under PC, read by pc.py's own evaluate in this process by this file's plan
   sc.py summary RESULTS BUILD [KNOWN]      the step summary (markdown) on stdout, its verdict line also to $SC_VERDICT;
                                            a row SC_ROWS does not name reads NOT RUN; exit 0 when every row that ran
                                            passed, 1 when it found a fault, else 2 when a row (or the summary) could not be read
@@ -201,6 +202,10 @@ PLATFORM_PARTITIONS = 3
 # A failed platform test runs once more (nextest retries): one that then passes reads FLAKY, which
 # is a pass a flaky known-failure entry needs; with a single repeat a failure alone shows none.
 PLATFORM_RETRIES = 1
+# The repeats of the platform tests and the legs each partition's repeats split over. The call passes
+# them, and platform_results reads the run by the same plan (pc.py matrix over these constants).
+PLATFORM_REPEAT = 1
+PLATFORM_LEGS = 1
 # The clippy row: the crates the fork's hand-run clippy gate linted, one unit each.
 CLIPPY_CRATES = ("omp-shell", "omp-vcs", "omp-vfs", "omp-xfs", "omp-builtins", "omp-natives")
 # The name of the unused import clippy.sh plants as the clippy row's control.
@@ -532,6 +537,8 @@ def cmd_plan():
         "platform_crates": PLATFORM_CRATES,
         "platform_partitions": PLATFORM_PARTITIONS,
         "platform_retries": PLATFORM_RETRIES,
+        "platform_repeat": PLATFORM_REPEAT,
+        "platform_legs": PLATFORM_LEGS,
         "clippy_crates": " ".join(CLIPPY_CRATES),
         "gvisor": only("gvisor", gvisor_matrix()),
         "gv_set_shards": GV_SET_SHARDS,
@@ -688,15 +695,25 @@ def skip_reading(name, out, rules):
     return lines, "; ".join(used)
 
 
+def counted_passes(passed, self_skipped):
+    """PASSED, a reader's count of the tests that passed, without the self-skips of SELF_SKIPPED: each test that printed
+    a skip marker and checked nothing, once for each passing run of it that PASSED counts. A reader takes them out where
+    it reads them, so every path out of it reports the same count, and the summary's columns (passed / ... / skipped
+    themselves) hold each test once. The caller gives only the self-skips its PASSED counts: a run that failed, or that
+    passed only on a retry, is no pass to take off, and a reader whose count already leaves the failures out
+    (platform_results) leaves their names out of SELF_SKIPPED. The count is of runs, not of names: one failed case and
+    one passing case of one name are two runs, and a name is never read for a verdict in it, so a test whose own name
+    ends in `(...)` is counted as any other is."""
+    return passed - len(self_skipped)
+
+
 def skip_verdict(res):
     """A unit whose passing tests printed a skip marker: those tests are not passes, and the unit
     is UNKNOWN unless it already failed or is UNKNOWN for another reason. A partial pass (the
-    partial-skip list) stays a pass and is only listed. A test that failed, or passed only on a
-    retry, is already not counted as a pass, so it is not taken off again."""
+    partial-skip list) stays a pass and is only listed. Its reader already left such a test out of
+    `passed` (counted_passes), so this does not take it out again."""
     s = res["self_skipped"]
     if s:
-        failing = {f.split(" (", 1)[0] for f in res.get("failures") or ()}
-        res["passed"] -= len([n for n in s if n not in failing])
         if res["status"] == "PASS":
             res["status"] = "UNKNOWN"
             res["skip_only"] = True
@@ -877,8 +894,11 @@ def parse_libtest(log, exit_code, secs, row, unit, who, partial_path=None, absen
     incomplete, hard = libtest_gap(suite_start, suite_end, passed, failed, ignored, unfinished, unmatched, code)
 
     def r(status, note=""):
-        res = result(row, unit, who, status, exit_code, secs, passed, failed, ignored, failures, tests, note, skipped,
-                     partial, skip_lines, absent_lines=absent_lines, partial_lines=partial_lines)
+        # libtest's own count (`passed`) holds the self-skips, which libtest_gap compares with the suite event; the
+        # unit's count does not.
+        res = result(row, unit, who, status, exit_code, secs, counted_passes(passed, skipped), failed, ignored,
+                     failures, tests, note, skipped, partial, skip_lines, absent_lines=absent_lines,
+                     partial_lines=partial_lines)
         res.update(absent_unread=absent_why or "", incomplete=incomplete, printed_absent=sorted(printed))
         return res
 
@@ -923,6 +943,24 @@ def passed_attempt(out):
     """How an attempt that passed reads: `skip` when its output holds a skip marker (it checked
     nothing), else `pass`. The one rule for every retry: record_retry's and nextest's own."""
     return "skip" if SKIP_MARKER.search(out or "") else "pass"
+
+
+# How a reader names a case that holds a retry element with no <failure> or <error> beside it (junit_cases).
+RETRY_ALONE = "a retry element with no <failure> or <error> on its case, a shape nextest never writes: "
+
+
+# The type nextest gives the <failure> of its flaky failure (a test that failed, then passed on a retry; nextest-runner
+# junit.rs), whose failed attempts it writes as <flakyFailure>/<flakyError> beside it. bun writes no <failure> of it.
+NEXTEST_FLAKY_FAIL = "flaky failure"
+# How a reader names a case whose <failure> is of that type with no flaky attempt beside it (junit_cases).
+FLAKY_FAIL_BARE = ("a <failure> of type `flaky failure` with no <flakyFailure> or <flakyError> beside it, a shape nextest "
+                   "never writes, so the attempts it names are not read: ")
+
+
+def retry_alone(cases):
+    """RETRY_ALONE naming each case of CASES (junit_cases') that holds a retry element alone, with its tags, or ""."""
+    lone = list(dict.fromkeys(f"{c[0]} ({', '.join(f'<{tag}>' for tag in c[4][4])})" for c in cases if c[4][4]))
+    return RETRY_ALONE + ", ".join(lone[:12]) if lone else ""
 
 
 def nextest_attempts(flaky, rerun, out):
@@ -981,8 +1019,8 @@ def case_seconds(text):
 
 
 def junit_cases(path, damage=None, ids=None):
-    """(full name, kind, seconds, output, (retries, first failure, nextest's retry elements, their output)) of
-    each <testcase> once, from a JUnit report's path or its parsed root. bun nests a <testsuite> per describe block,
+    """(full name, kind, seconds, output, (retries, first failure, nextest's retry elements, their output, the tags of
+    retry elements alone on the case, bare)) of each <testcase> once, from a JUnit report's path or its parsed root. bun nests a <testsuite> per describe block,
     so walking every suite's cases would count a nested case once per enclosing suite. kind is ok, failed, skipped or
     flaky. nextest's own retries (its Jenkins JUnit: <flakyFailure>/<flakyError> for each failed attempt of
     a test that passed in the end, <rerunFailure>/<rerunError> for each failed retry of a test that
@@ -990,7 +1028,11 @@ def junit_cases(path, damage=None, ids=None):
     after the first attempt (nextest_attempts), with the first failure's message. Each retry element's own
     <system-out>/<system-err>, where nextest puts that attempt's output, is the last item. A case with
     <failure> as well as flaky attempts (nextest's flaky-fail) is `failed`: the runner counted it
-    failed. DAMAGE: junit_root's, for a path. IDS, a dict, gets each name's case identities in report order: `file:line`
+    failed. A <rerunFailure>/<rerunError> with no <failure> or <error> on its case is a shape nextest never writes (it
+    writes a retry only beside the failure it retried): the case is `failed`, never a pass, and its tags are the last
+    item but one, so its reader names it. A <failure> of type `flaky failure` (NEXTEST_FLAKY_FAIL) says the case is
+    nextest's flaky failure, whose attempts are its <flakyFailure>/<flakyError>: with none of them the case is `failed`
+    and bare, the last item, is true, so its reader names it (FLAKY_FAIL_BARE). DAMAGE: junit_root's, for a path. IDS, a dict, gets each name's case identities in report order: `file:line`
     of each case that ran, None for a skipped one (JUnit gives a case no identity of its own beyond its name,
     class, file and line; bun 1.4.5 writes those, with `time` and `assertions`, which change from
     run to run, and no index: two cases of one name at one `file:line` cannot be told apart)."""
@@ -1007,9 +1049,10 @@ def junit_cases(path, damage=None, ids=None):
         failed = [e for e in case if e.tag in ("failure", "error")]
         flaky = [e for e in case if e.tag in ("flakyFailure", "flakyError")]
         rerun = [e for e in case if e.tag in ("rerunFailure", "rerunError")] if failed else []
+        alone = list(dict.fromkeys(e.tag for e in case if e.tag in ("rerunFailure", "rerunError"))) if not failed else []
         if case.find("skipped") is not None:
             kind = "skipped"
-        elif failed:
+        elif failed or alone:
             kind = "failed"
         else:
             kind = "flaky" if flaky else "ok"
@@ -1028,7 +1071,8 @@ def junit_cases(path, damage=None, ids=None):
         retries = nextest_attempts(len(flaky), len(rerun), out) if elements else []
         attempts = "".join((x.text or "") for e in case if e.tag in ("flakyFailure", "flakyError", "rerunFailure", "rerunError")
                            for x in e if x.tag in ("system-out", "system-err"))
-        yield full, kind, t, out, (retries, message, elements, attempts)
+        bare = not flaky and any(e.tag == "failure" and e.get("type") == NEXTEST_FLAKY_FAIL for e in failed)
+        yield full, kind, t, out, (retries, message, elements, attempts, alone, bare)
 
 
 def junit_declared_gap(root):
@@ -1125,18 +1169,25 @@ def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, pa
                               "scope": "own-process", "first_failure": first} for i, o in enumerate(outcomes, 1)]
 
     unrecorded = [c[0] for c in cases if len(retries.get(c[0], [])) != c[4][2]]
-    # What keeps this report from being a whole run's: no case, a case whose retry elements are not all read, fewer or
+    # What keeps this report from being a whole run's: no case, a retry element alone on its case (retry_alone), a
+    # flaky failure's <failure> with no flaky attempt beside it (FLAKY_FAIL_BARE), a case whose retry elements are not
+    # all read, fewer or
     # more cases than it declares, or an exit other than the runner's own for what the report records (its success where
     # no case failed, its failure where one did; flaky cases passed in the end). cover reads it for every attempt, and the
     # status below reads it too; record_retry passes a retry's real exit.
+    alone = retry_alone(cases)
+    bare = list(dict.fromkeys(c[0] for c in cases if c[4][5]))
     incomplete = ("the JUnit report names no test" if not cases
+                  else alone if alone
+                  else FLAKY_FAIL_BARE + ", ".join(bare[:12]) if bare
                   else "a flaky case has no recorded retry: " + ", ".join(unrecorded[:12]) if unrecorded
                   else junit_declared_gap(root)
                   or (f"exit {exit_code}, which the report does not explain ({len(hard)} failed)"
                       if code not in (fail_exits if hard else ok_exits) else ""))
 
     def r(s, note=""):
-        res = result(row, unit, who, s, exit_code, secs, passed, len(failures), ignored, failures, tests,
+        res = result(row, unit, who, s, exit_code, secs, counted_passes(passed, skipped), len(failures), ignored,
+                     failures, tests,
                      "; ".join(n for n in (damage_note, note) if n), skipped, partial, skip_lines, retries,
                      absent_lines=absent_lines, partial_lines=partial_lines)
         if damage:
@@ -2055,194 +2106,286 @@ def parse_clippy(log, exit_code, secs, crate, crate_dir, ctl_log, ctl_file, meta
     return r("PASS", note=said, fell=fell)
 
 
-def read_kv(path):
-    out = {}
-    for line in read_lines(path) or ():
-        k, sep, v = line.partition("=")
-        if sep:
-            out[k.strip()] = v.strip()
-    return out
+def load_pc():
+    """The platform checks' own pc.py, beside this file in the same checkout (.github/platform-checks): its evaluate is
+    the one reading of the legs' and builds' artifacts, which pc.py report renders and platform_results judges, each in
+    its own process from the raw artifacts, so nothing pc.py derives is an input here."""
+    import importlib.util
+
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "platform-checks", "pc.py")
+    spec = importlib.util.spec_from_file_location("sc_platform_checks", path)
+    pc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pc)
+    return pc
 
 
-def read_tsv(path):
-    rows = [l.split("\t") for l in read_lines(path) or ()]
-    return [dict(zip(rows[0], r)) for r in rows[1:]] if rows else None
+def platform_plan(pc, commit, platforms):
+    """The plan of sami-checks.yml's call of the platform checks, from this file's own constants (the plan job's
+    outputs, which the call passes) through pc.py's matrix: head COMMIT, no base and no plant, PLATFORMS (those of
+    PLATFORMS this run planned), PLATFORM_REPEAT repeats over PLATFORM_LEGS legs in PLATFORM_PARTITIONS partitions, the
+    runner's user alone."""
+    builds, legs = pc.matrix([p for p in platforms if p in PLATFORMS], PLATFORM_REPEAT, PLATFORM_LEGS, PLATFORM_PARTITIONS,
+                             False, False, False)
+    return {"head": commit, "base": "", "plant": "", "plant_tree": "", "repeat": PLATFORM_REPEAT, "builds": builds,
+            "legs": legs}
 
 
-def platform_results(pc_dir, commit, partial_path=None, not_markers_path=SKIP_FORMS_NOT_MARKERS):
-    """One result per platform in PLATFORMS from the platform checks' own report (pc-report:
-    summary.md, verdicts.tsv, tests.tsv, passes.json) and each leg's meta.env and JUnit report, all
-    found under pc_dir. The verdict is the report's own, for the head tree and the runner's user: PASS
-    reads PASS; FAIL, TIMEOUT and FLAKY read FAIL with each test that did not pass named; any
-    other verdict, a report of another commit, or a platform it gives no verdict for reads UNKNOWN.
-    An UNKNOWN names the head build's failure on that platform, when its build record
-    (pc-build-<platform>-head) shows one, with the first compiler error. Each passing attempt the
-    report counted is read from passes.json (pc.py writes each test's kept output of exactly the
-    passing attempts tests.tsv counts in `passed`; the legs keep it with keep_success_output, which
-    sami-checks.yml sets) by the Linux rows' rule: a test whose output holds a skip marker the
-    partial-skip list (partial_path) does not let it print skipped itself, and its unit is UNKNOWN
-    by name (skip_reading, skip_verdict). Its unit is UNKNOWN too, or stays FAIL when a test failed,
-    for a passing attempt whose output is empty or not in passes.json, where a marker could not be
-    seen (unread_output), and for a line of a passing attempt's output that says it skipped in a form
-    SKIP_MARKER does not read and the exceptions file (not_markers_path) does not name
-    (unread_skip_lines: the skip-lines unit's rule, which reads the Linux rows' output and not the
-    platforms')."""
-    where = {}
-    for dirpath, _, names in os.walk(pc_dir):
-        for n in names:
-            where.setdefault(n, []).append(os.path.join(dirpath, n))
+def pc_retries(obs, of, repeat):
+    """(retries, unread, part): the retries that stand for a failed test (failure_reason reads them), whether its failure
+    is unread, and whether any of its observations' retries are. Its retries are nextest's own after the first attempt
+    of ONE observation (nextest_attempts), one record each, scope own-process, `of` the tests its leg ran. An
+    observation's retries are unread when its retry elements have no record each, when they do not match its failure
+    (evaluate's retries_odd: a <failure> of type `flaky failure` with no flaky attempt, or flaky attempts beside a
+    <failure> of another type), or when it is nextest's flaky failure (evaluate's flaky_fail, read from that type, never
+    from a count of elements) whose last attempt, which passed, left no output evaluate could read whole: nextest keeps
+    that attempt's output at testcase level as a passing attempt's (nextest-runner junit.rs), so a flaky failure with
+    none read hides what that attempt printed (a skip). The observation is the worst
+    failed one whose retries are read: the first whose retries did not end in a pass (a failure no retry passed), else
+    the last. The failure is unread only when no failed observation's retries are read (the worst is then chosen among
+    them all): an unread one never hides a failure another repeat read. A retry of one repeat never stands for another's
+    failure, and only what evaluate counts (no leg it rejected, no repeat a deadline stopped, no case held twice in a
+    repeat) is one."""
+    tries = []
+    for o in obs:
+        if o["status"] in ("FAIL", "FLAKY"):
+            ts = nextest_attempts(o["flaky"], o["rerun"], o.get("output") or "")
+            gone = bool(o["retries_odd"]) or bool((o["flaky"] or o["rerun"]) and len(ts) != (o["flaky"] or o["rerun"])) or (
+                o["flaky_fail"] and not (o.get("output") or "").strip())
+            tries.append((o, ts, gone))
+    read = [(o, ts) for o, ts, gone in tries if not gone]
+    pool = read or [(o, ts) for o, ts, _ in tries]
+    lost, part = bool(tries) and not read, any(gone for _, _, gone in tries)
+    worst = next(((o, ts) for o, ts in pool if not ts or ts[-1] != "pass"), pool[-1] if pool else None)
+    if worst is None:
+        return [], lost, part
+    o, ts = worst
+    where = {"note": f"repeat {o['repeat']} of {repeat}"} if repeat > 1 else {}
+    return [{"outcome": x, "ran": 1, "of": of[o["leg"]], "shape": f"nextest's own retry {i} of {len(ts)}",
+             "scope": "own-process", "first_failure": o["first_failure"], **where} for i, x in enumerate(ts, 1)], lost, part
+
+
+def blind_attempt(o, pats):
+    """Whether observation O (evaluate's) is nextest's flaky failure whose last attempt, which passed, left no output
+    evaluate read whole (None, or blank), or one with a skip line the summary does not read (unread_skip_lines)."""
+    return bool(o["flaky_fail"]) and (not (o.get("output") or "").strip() or bool(unread_skip_lines(o["output"], pats)))
+
+
+def platform_row(ev, p, rules, pats):
+    """platform_results' result for platform P from evaluate's reading EV: see there."""
+    unit = PLATFORM_CRATES
+    groups = [g for g in ev["groups"] if (g["platform"], g["tree"], g["user"]) == (p, "head", "user")]
+    builds = [b for b in ev["builds"] if (b["platform"], b["tree"]) == (p, "head")]
+    said = []
+    if len(groups) != 1:
+        said.append(f"the platform checks' plan gives {len(groups)} groups of legs for the head on {p}, not 1")
+    if len(builds) != 1:
+        said.append(f"the platform checks' plan gives {len(builds)} builds of the head on {p}, not 1")
+    elif not builds[0]["usable"]:
+        # What the legs of an unusable build read (no record, a build that failed, another commit built) is no result of
+        # this commit: its failures are not read, and the line is named.
+        b = builds[0]
+        said.append(f"the head's test build is unusable: {b['why']}" + (f": {b['first_error']}" if b["first_error"] else ""))
+        if len(groups) == 1:
+            said.append(f"its legs read: {groups[0]['line']}")
+    if said:
+        return result(p, unit, "runner", "UNKNOWN", "-", 0, note="; ".join(said))
+    g = groups[0]
+    # A run_seconds that is no short whole number is no timing.
+    secs = max((int(l["run_seconds"]) for l in g["legs"] if re.fullmatch(r"[0-9]{1,9}", str(l["run_seconds"]))), default=0)
+    exit_code = ",".join(str(l["run_exit"] or "?") for l in g["legs"]) or "-"
+    repeat = g["repeat"]
+    names = [f"{t['binary']}::{t['test']}" for t in g["tests"]]
+    ran_by_leg = {}
+    for o in [o for t in g["tests"] for o in t["observations"]] + g["unselected"]:
+        if o["status"] != "SKIPPED":
+            ran_by_leg.setdefault(o["leg"], set()).add((o["binary"], o["test"]))
+    of = {leg: len(ts) for leg, ts in ran_by_leg.items()}
+    # Each thing the group did not read (evaluate's `unread`): the summary weighs them as it weighs a test it cannot
+    # read. A PASS is no pass beside one; beside a failure it can read the unit stays FAIL, and the summary reads it FAIL
+    # when a failure it can read is NEW, else UNKNOWN, never KNOWN (cmd_summary).
+    facts = [u["detail"] for u in g["unread"]]
+    # Each failure is named as the JUnit report names its test (binary::test), so the known-failure list can name it;
+    # a timeout, a test with no verdict, and a run outside its leg's own list get their verdict after the name
+    # (`verdict_named`), and no entry makes one KNOWN (failure_reason). An unread failure (`unread_failures`: a test
+    # with no verdict, a failure whose retries are unread, a run outside its leg's list that could not start or that a
+    # report holds twice in one repeat) reads UNKNOWN whatever an entry says, never NEW, and is no pass. A case a report
+    # holds twice in one repeat is no status of its test there (evaluate's DUPLICATE: the test reads UNKNOWN unless
+    # another repeat failed), so its retries and its time stand for nothing.
+    bad, bare, unread_failed, retries, lost, blind, times = [], {}, [], {}, [], [], []
+
+    def fail(name, test, unread=False):
+        if name not in bare:
+            bad.append(name)
+            bare[name] = test
+        if unread and name not in unread_failed:
+            unread_failed.append(name)
+
+    for n, t in zip(names, g["tests"]):
+        obs, v = [o for o in t["observations"] if not o["duplicate"]], t["verdict"]
+        times += [(n, o["seconds"]) for o in obs if o["status"] != "SKIPPED"]
+        # A failure read in one repeat stands beside a repeat that does not hold the test (evaluate's verdict ranks such
+        # a repeat above FLAKY): it is read as that failure, and the repeat stays unread in facts (test-unknown).
+        if v == "UNKNOWN":
+            v = next((s for s in ("TIMEOUT", "FAIL", "FLAKY") if any(o["status"] == s for o in obs)), v)
+        if v in ("FAIL", "FLAKY"):
+            retries[n], gone, part = pc_retries(obs, of, repeat)
+            fail(n, n, unread=gone)
+            if any(blind_attempt(o, pats) for o in obs):
+                blind.append(n)
+            elif part and not any(o["retries_odd"] for o in obs):
+                lost.append(n)
+        elif v != "PASS":
+            fail(f"{n} ({v})", n, unread=v == "UNKNOWN")
+    if lost:
+        facts.append("a flaky case has no recorded retry: " + ", ".join(lost[:12]))
+    for u in g["unselected"]:
+        # A run outside its leg's list reads NEW whatever its last attempt printed; what it printed is still unread.
+        n = f"{u['binary']}::{u['test']}"
+        if not u["duplicate"] and blind_attempt(u, pats) and n not in blind:
+            blind.append(n)
+    if blind:
+        facts.append("a failed case's last attempt passed (nextest's flaky failure: a <failure> of type `flaky failure` "
+                     "beside its <flakyFailure>), and the report keeps no whole output of that attempt, or one with a skip "
+                     "line the summary does not read, so what it printed is unread: " + ", ".join(blind[:12]))
+    # A run of a test its leg's own list did not select (another partition's test, an ignored one, one no list holds, one
+    # two partitions' lists hold, any run of a leg that left no list it could read): a failure read there is a failure of
+    # the run, NEW whatever an entry of the test says;
+    # one that could not start, or a run a report holds twice in one repeat whatever its status, is unread, under a name
+    # of its own, so it never makes a failure the test's own partition read unread. It is never a run of the test as its
+    # own partition counts it, so no retry of it stands for that test.
+    for u in g["unselected"]:
+        n = f"{u['binary']}::{u['test']}"
+        why = ("a run of a leg that left no test list it could read" if u.get("unlisted") else
+               "a test two partitions' lists hold" if u["shared"] else "an ignored test that ran" if u["ignored"]
+               else "a run outside its leg's test list")
+        if u["duplicate"]:
+            fail(f"{n} ({u['status']}: {why}, held twice in one repeat)", n, unread=True)
+            continue
+        times.append((n, u["seconds"]))
+        if u["status"] in ("FAIL", "FLAKY", "TIMEOUT", "ERROR"):
+            fail(f"{n} ({u['status']}: {why})", n, unread=u["status"] == "ERROR")
+    readable = [f for f in bad if f not in unread_failed]
+    status = "FAIL" if readable else "UNKNOWN" if facts or unread_failed or not g["tests"] else "PASS"
+    note = "; ".join([g["line"]] + facts) if facts else g["line"] if status == "UNKNOWN" else ""
+    # Every passing attempt evaluate counted (a retry's pass too, whatever the test's verdict) is read from its
+    # observation's output by the Linux rows' rule. A libtest binary prints `running 1 test` for each test nextest runs,
+    # so a kept output is never empty: an empty one, or none, is unread. Each output that was kept is read all the same,
+    # so an unread attempt hides no skip in another. A test skipped itself when any of its passing attempts printed a
+    # skip marker the partial-skip list does not let it print; each line of one in a form the summary does not read is
+    # unread.
+    skipped, partial, skip_lines, unread, unread_lines, outputs_whole = [], [], {}, [], {}, []
+    for n, t in zip(names, g["tests"]):
+        outs = [o.get("output") for o in t["observations"] if o["status"] in ("PASS", "FLAKY") and not o["duplicate"]]
+        if not outs:
+            continue
+        kept = [o for o in outs if isinstance(o, str) and o.strip()]
+        odd = False
+        for o in kept:
+            for l in unread_skip_lines(o, pats):
+                unread_lines.setdefault(l, []).append(n)
+                odd = True
+        # Whole: every passing attempt's output kept, and no line of it a skip line the summary does not read.
+        if len(kept) != len(outs):
+            unread.append(n)
+        elif not odd:
+            outputs_whole.append(n)
+        reads = [k for k in (skip_reading(n, o, rules) for o in kept) if k]
+        whole = [k for k in reads if not k[1]]
+        if whole:
+            skipped.append(n)
+            skip_lines[n] = list(dict.fromkeys(l for k in whole for l in k[0]))
+        elif reads:
+            partial.append((n, len(dict.fromkeys(l for k in reads for l in k[0])), "; ".join(dict.fromkeys(k[1] for k in reads))))
+    # The passed column counts each test that passed every repeat and whose failure is not unread; a self-skip is taken
+    # off it only for such a test (counted_passes).
+    passes = [n for n, t in zip(names, g["tests"]) if t["verdict"] == "PASS" and n not in unread_failed]
+    failures = bad + [n for n in unread_failed if n not in bad]
+    res = skip_verdict(result(p, unit, "runner", status, exit_code, secs,
+                              counted_passes(len(passes), [n for n in skipped if n in passes]), len(failures), g["ignored"],
+                              failures, times, note, skipped, partial, skip_lines,
+                              retries={f: retries[f] for f in bad if retries.get(f)}))
+    # The test each failure names, where its name carries the verdict after it: cmd_summary's stale-entry check reads
+    # the test from here, never from the name's text.
+    res["failed_tests"] = sorted({bare.get(f, f) for f in failures})
+    res["verdict_named"] = [f for f in bad if bare[f] != f]
+    if facts:
+        res["unread_facts"] = facts
+    if unread_failed:
+        res["unread_failures"] = unread_failed
+    res["unread_output"] = unread
+    # Every test the head's lists name, whatever they select (evaluate's inventory: an ignored test, and one left to
+    # another partition, among them), so a known-failure entry of one is not listed as gone, and whether those lists are
+    # whole (`inventory_whole`: each partition left one, each lists every suite), which alone shows a test is in no suite
+    # of the run; the tests whose
+    # every passing attempt's output was read (`outputs_whole`: kept, with no skip line the summary does not read), which
+    # alone can show a test ran without skipping itself; and the tests that passed every repeat so read, failed nowhere
+    # and skipped themselves in none (`passed_whole`), which alone can show a known failure passed. Both say a test ran
+    # whole, so they need the whole group read: none while anything is unread (a repeat, a partition, a leg, a test held
+    # twice, a doubt, a run outside a leg's own list that is no skip, a passing attempt's output, a skip line).
+    res["listed"] = sorted(set(names) | {f"{i['binary']}::{i['test']}" for i in g["inventory"]})
+    res["inventory_whole"] = g["inventory_whole"]
+    failed_anywhere = set(res["failed_tests"])
+    res["outputs_whole"] = [] if facts or unread_failed or unread or unread_lines else outputs_whole
+    res["passed_whole"] = [n for n in passes if n in res["outputs_whole"] and n not in skipped and n not in failed_anywhere]
+    res["unread_skip_lines"] = [f"{l!r}, printed by {ts[0]}" + (f" and {len(ts) - 1} more" if len(ts) > 1 else "")
+                                for l, ts in sorted(unread_lines.items())]
+    said = []
+    if unread:
+        said.append(f"{len(unread)} test(s) passed with no output kept in the platform checks' report, so a skip marker it "
+                    "printed cannot be read: " + ", ".join(unread[:12]))
+    if unread_lines:
+        said.append(f"{len(unread_lines)} skip line(s) of passing tests that the summary does not read (each must be read "
+                    "by SKIP_MARKER or named in skip-forms-not-markers.txt): " + "; ".join(res["unread_skip_lines"][:6]))
+    if said:
+        res.pop("skip_only", None)
+        res["note"] = "; ".join(([res["note"]] if res["note"] else []) + said)
+        if res["status"] == "PASS":
+            res["status"] = "UNKNOWN"
+    return res
+
+
+def platform_results(pc_dir, commit, partial_path=None, not_markers_path=SKIP_FORMS_NOT_MARKERS, platforms=PLATFORMS,
+                     plan=None):
+    """One result per platform in PLATFORMS from the platform checks' raw artifacts under pc_dir (each leg's
+    pc-results-* folder and each build's pc-build-*, as the summary downloads them), read by pc.py's own evaluate in
+    this process: the one reading pc.py report renders, here by this run's own plan (platform_plan: head COMMIT, of
+    PLATFORMS those the run planned; PLAN in its place), so nothing pc.py derived is read, and a leg or build that is not
+    the plan's own is no result. A fault loading pc.py or reading the artifacts leaves every row UNKNOWN, named.
+
+    A platform's row reads evaluate's one group for the head tree and the runner's user, beside its one build of the
+    head there; with no such group or build, or with a build evaluate finds unusable (no record, a build that failed,
+    another commit built: its first compiler error named), the row is UNKNOWN, and what its legs read is no failure of
+    this commit.
+
+    Else the row reads the group's tests, not its line: FAIL when a failure it can read is in it (a listed test that
+    failed, was flaky or timed out in a repeat, also beside a repeat that does not hold it, or a run outside its leg's
+    own list that did: a readable failure fails the row beside anything unread), else UNKNOWN when anything is unread
+    (the group's `unread`, a test with no verdict) or it ran nothing, else PASS. Each thing unread is in
+    `unread_facts`, beside a failure too, so the summary never reads the row KNOWN beside one. Each failed test's
+    retries are those of one observation of it whose retries are read (pc_retries). Each passing
+    attempt's kept output is read by the Linux rows' rule: a test whose output holds a skip marker the partial-skip list
+    (partial_path) does not let it print skipped itself, and its unit is UNKNOWN by name (skip_reading, skip_verdict);
+    its unit is UNKNOWN too, or stays FAIL when a test failed, for a passing attempt whose output is empty, where a
+    marker could not be seen (unread_output), and for a line of a passing attempt's output that says it skipped in a
+    form SKIP_MARKER does not read and the exceptions file (not_markers_path) does not name (unread_skip_lines: the
+    skip-lines unit's rule, which reads the Linux rows' output and not the platforms'). A fault reading one platform's
+    row leaves that row UNKNOWN, naming it, and every other row written."""
     unit = PLATFORM_CRATES
 
     def unknown(note):
         return [result(p, unit, "runner", "UNKNOWN", "-", 0, note=note) for p in PLATFORMS]
 
-    if len(where.get("verdicts.tsv", ())) != 1:
-        return unknown(f"the platform checks' report (pc-report) was not read: {len(where.get('verdicts.tsv', ()))} verdicts.tsv found")
-    report = os.path.dirname(where["verdicts.tsv"][0])
-    summary = "\n".join(read_lines(os.path.join(report, "summary.md")) or ())
-    verdicts = read_tsv(os.path.join(report, "verdicts.tsv"))
-    tests = read_tsv(os.path.join(report, "tests.tsv"))
-    if verdicts is None or tests is None:
-        return unknown("the platform checks' report has no verdicts.tsv or tests.tsv to read")
-    m = re.search(r"^\| head \| `([0-9a-f]{40})` \|$", summary, re.M)
-    if not m or m.group(1) != commit:
-        return unknown(f"the platform checks' report is of head {m.group(1) if m else '(none named)'}, not {commit}")
     try:
-        outputs = {(e["platform"], e["tree"], e["user"], e["binary"], e["test"]): e["outputs"]
-                   for e in json.load(open(os.path.join(report, "passes.json"), encoding="utf-8"))}
-    except (OSError, ValueError, TypeError, KeyError):
-        outputs = None
-    legs = {}
-    for path in where.get("meta.env", ()):
-        kv = read_kv(path)
-        if (kv.get("tree"), kv.get("who")) == ("head", "user"):
-            legs.setdefault(kv.get("platform"), []).append((kv, os.path.dirname(path)))
-
-    def build_failure(p):
-        for path in where.get("build.env", ()):
-            d = os.path.dirname(path)
-            kv = read_kv(path)
-            if os.path.basename(d) != f"pc-build-{p}-head" or kv.get("exit") in (None, "0"):
-                continue
-            log = read_lines(os.path.join(d, "build-head.log")) or []
-            for i, l in enumerate(log):
-                if re.match(r"error(\[E\d+\])?: ", l):
-                    at = next((x.split("-->", 1)[1].strip() for x in log[i + 1:i + 3] if "-->" in x), "")
-                    return f"the head's test build failed (exit {kv['exit']}): {l.strip()}" + (f" at {at}" if at else "")
-            return f"the head's test build failed (exit {kv['exit']})"
-        return ""
-
+        pc = load_pc()
+        ev = pc.evaluate(plan or platform_plan(pc, commit, platforms), pc_dir, pc_dir)
+    except Exception as err:
+        return unknown(f"the platform checks' artifacts could not be read: {type(err).__name__}: {err}"[:300])
     rules = partial_rules(partial_path)
     pats = not_marker_patterns(not_markers_path)
-
-    def row(p):
-        key = lambda row: (row.get("platform"), row.get("tree"), row.get("user")) == (p, "head", "user")
-        lines = [v.get("verdict", "") for v in verdicts if key(v)]
-        if len(lines) != 1:
-            bf = build_failure(p)
-            return result(p, unit, "runner", "UNKNOWN", "-", 0, note=f"the platform checks' report gives {len(lines)} verdicts "
-                          f"for the head on {p}, not 1" + (f"; {bf}" if bf else ""))
-        line = lines[0]
-        mine = [t for t in tests if key(t)]
-        # A failure is named as the JUnit report names the test (binary::test), so the known-failure
-        # list can name it. A timeout, or a test with no verdict, gets its verdict after the name, so no
-        # entry makes it KNOWN. Its retries are nextest's own, in the same run (the shared reader,
-        # junit_cases: a <flakyFailure> attempt that then passed is a fail then a pass; each
-        # <rerunFailure> is a fail), one record each, scope own-process, over every repeat of every
-        # leg: failure_reason gives a flaky entry its reason only when one of them passed.
-        bad = []
-        for t in mine:
-            v = t.get("verdict")
-            if v != "PASS":
-                bad.append(f"{t.get('binary')}::{t.get('test')}" + ("" if v in ("FAIL", "FLAKY") else f" ({v})"))
-        times, retries, unrecorded = [], {}, []
-        for _, d in legs.get(p, ()):
-            try:
-                cases = list(junit_cases(os.path.join(d, "junit.xml")))
-            except (OSError, ET.ParseError):
-                continue
-            times += [(c[0], c[2]) for c in cases if c[1] != "skipped"]
-            of = len({c[0] for c in cases if c[1] != "skipped"})
-            for c in cases:
-                outcomes, first, elements = c[4][:3]
-                # Each of nextest's retry elements has its record, as parse_junit requires: else the
-                # reading of them is broken, and the case would read without its retries.
-                if len(outcomes) != elements:
-                    unrecorded.append(c[0])
-                retries.setdefault(c[0], []).extend(
-                    {"outcome": o, "ran": 1, "of": of, "shape": f"nextest's own retry {i} of {len(outcomes)}",
-                     "scope": "own-process", "first_failure": first} for i, o in enumerate(outcomes, 1))
-        # A run_seconds that is no short whole number (a record the platform report read as malformed)
-        # is no timing: the row keeps the report's verdict.
-        secs = max((int(kv["run_seconds"]) for kv, _ in legs.get(p, ())
-                    if re.fullmatch(r"[0-9]{1,9}", kv.get("run_seconds", ""))), default=0)
-        exit_code = ",".join(kv.get("run_exit", "?") for kv, _ in legs.get(p, ())) or "-"
-        ign = re.search(r"\bignored=(\d+)", line)
-        status = {"PASS": "PASS", "FAIL": "FAIL", "TIMEOUT": "FAIL", "FLAKY": "FAIL"}.get(line.split(" ", 1)[0], "UNKNOWN")
-        note = line if status == "UNKNOWN" else ""
-        if (status == "PASS" and (bad or not mine)) or (status == "FAIL" and not bad):
-            status, note = "UNKNOWN", f"the verdict ({line}) and the report's test list disagree"
-        if unrecorded:
-            status, note = "UNKNOWN", "a flaky case has no recorded retry: " + ", ".join(sorted(set(unrecorded))[:12])
-        if status == "UNKNOWN" and build_failure(p):
-            note += "; " + build_failure(p)
-        # Every passing attempt the report counted (tests.tsv's `passed`, a retry's pass too, whatever
-        # the test's verdict) is read from passes.json. A libtest binary prints `running 1 test` for
-        # each test nextest runs, so a kept output is never empty: an empty one, a test with no entry,
-        # or one with another count than `passed`, is unread. Each output that was kept is read all the
-        # same, so an unread attempt hides no skip in another. A test skipped itself when any of its
-        # passing attempts printed a skip marker the partial-skip list does not let it print; each line
-        # of one in a form the summary does not read is unread.
-        skipped, partial, skip_lines, unread, unread_lines = [], [], {}, [], {}
-        for t in mine:
-            n = f"{t.get('binary')}::{t.get('test')}"
-            outs = (outputs or {}).get((p, "head", "user", t.get("binary"), t.get("test")))
-            passed = str(t.get("passed")).split("/", 1)[0]
-            if passed == "0" and not outs:
-                continue
-            kept = [o for o in outs if isinstance(o, str) and o.strip()] if isinstance(outs, list) else []
-            if not isinstance(outs, list) or str(len(outs)) != passed or len(kept) != len(outs):
-                unread.append(n)
-            outs = kept
-            for o in outs:
-                for l in unread_skip_lines(o, pats):
-                    unread_lines.setdefault(l, []).append(n)
-            reads = [k for k in (skip_reading(n, o, rules) for o in outs) if k]
-            whole = [k for k in reads if not k[1]]
-            if whole:
-                skipped.append(n)
-                skip_lines[n] = list(dict.fromkeys(l for k in whole for l in k[0]))
-            elif reads:
-                partial.append((n, len(dict.fromkeys(l for k in reads for l in k[0])), "; ".join(dict.fromkeys(k[1] for k in reads))))
-        res = skip_verdict(result(p, unit, "runner", status, exit_code, secs, len(mine) - len(bad), len(bad),
-                                  int(ign.group(1)) if ign else 0, bad, times, note, skipped, partial, skip_lines,
-                                  retries={f: retries[f] for f in bad if retries.get(f)}))
-        res["unread_output"] = unread
-        res["unread_skip_lines"] = [f"{l!r}, printed by {ts[0]}" + (f" and {len(ts) - 1} more" if len(ts) > 1 else "")
-                                    for l, ts in sorted(unread_lines.items())]
-        said = []
-        if outputs is None:
-            said.append(f"the platform checks' report has no readable passes.json, so no passing test's output was read "
-                        f"({len(unread)} test(s))")
-        elif unread:
-            said.append(f"{len(unread)} test(s) passed with no output kept in the platform checks' passes.json, so a skip "
-                        "marker it printed cannot be read: " + ", ".join(unread[:12]))
-        if unread_lines:
-            said.append(f"{len(unread_lines)} skip line(s) of passing tests that the summary does not read (each must "
-                        "be read by SKIP_MARKER or named in skip-forms-not-markers.txt): " + "; ".join(res["unread_skip_lines"][:6]))
-        if said:
-            res.pop("skip_only", None)
-            res["note"] = "; ".join(([res["note"]] if res["note"] else []) + said)
-            if res["status"] == "PASS":
-                res["status"] = "UNKNOWN"
-        return res
-
     out = []
     for p in PLATFORMS:
-        # A fault reading one platform's unit leaves that row UNKNOWN, naming it, and every other row
-        # written: a summary with no row file at all would lose the rows that read fine.
         try:
-            out.append(row(p))
+            out.append(platform_row(ev, p, rules, pats))
         except Exception as err:
             out.append(result(p, unit, "runner", "UNKNOWN", "-", 0,
                               note=f"this platform's results could not be read: {type(err).__name__}: {err}"[:300]))
@@ -2251,7 +2394,8 @@ def platform_results(pc_dir, commit, partial_path=None, not_markers_path=SKIP_FO
 
 def cmd_platforms(pc_dir, out_dir):
     os.makedirs(out_dir, exist_ok=True)
-    for r in platform_results(pc_dir, os.environ.get("SC_COMMIT", "")):
+    platforms = [p for p in os.environ.get("SC_PLATFORMS", "").split(",") if p]
+    for r in platform_results(pc_dir, os.environ.get("SC_COMMIT", ""), platforms=platforms):
         json.dump(r, open(os.path.join(out_dir, f"{r['row']}.json"), "w", encoding="utf-8"))
         print(f"PLATFORM {r['row']} {r['status']}: {r['passed']} passed, {r['failed']} not passed {r['note']}")
 
@@ -3575,7 +3719,16 @@ def cmd_summary(results_dir, build_dir, known_path=None):
         alone from a shared process does not show the race of the full run, and a test that failed in
         the last run it ran is failed. When that last run was not read whole and did not read the test
         failing, or its last pass may be of another case than the one that failed (test_runs' `unclear`),
-        the failure is not judged: it reads UNKNOWN here, and its unit UNKNOWN."""
+        the failure is not judged: it reads UNKNOWN here, and its unit UNKNOWN. So is a failure its reader could not
+        read (`unread_failures`: platform_results names one whose leg report and test list disagree, that no leg
+        read here holds, or that the report gives no verdict), whatever an entry says: it is never NEW, so it alone never
+        fails a unit, and never KNOWN. A failure whose name carries its verdict (`verdict_named`: a platform timeout,
+        `binary::test (TIMEOUT)`) is NEW whatever an entry says: an entry names a test, never a verdict."""
+        if f in r.get("unread_failures", ()):
+            return "not read", ("UNKNOWN (its reader could not read this failure, so it is not judged: the unit's note "
+                                "says why)")
+        if f in r.get("verdict_named", ()):
+            return None, "**NEW** (its verdict is after the test's name, and no known-failure entry makes it known)"
         why = known_reason(known, row, r["who"], r["unit"], f)
         seq = test_runs(r, f)
         outcomes = [o for o, _ in seq]
@@ -3825,8 +3978,12 @@ def cmd_summary(results_dir, build_dir, known_path=None):
             # printed a skip line in a form the summary does not read, where a skip could not be seen.
             if r["status"] == "FAIL" and r["failures"] and all(failure_reason(r, key, f)[0] for f in r["failures"]):
                 if unlisted:
+                    # The reader's note stays beside them: a failure it could not read refers to it.
                     r = dict(r, status="UNKNOWN", note=f"every failure is known, but {len(unlisted)} test(s) skipped themselves here"
-                                                       f"{as_no_other}: " + ", ".join(unlisted[:12]))
+                                                       f"{as_no_other}: " + ", ".join(unlisted[:12])
+                                                       + (f"; its reader's note: {r['note']}"
+                                                          if (r.get("unread_failures") or r.get("unread_facts")) and r.get("note")
+                                                          else ""))
                 elif r.get("not_linted"):
                     r = dict(r, status="UNKNOWN", note=f"every failure is known, but {len(r['not_linted'])} unit(s) of the crate "
                                                        "were not linted, each named below")
@@ -3843,9 +4000,12 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                     r = dict(r, status="UNKNOWN", note="every failure is known, but a retry of the unit was not read, or not "
                                                        "read whole, so what it ran is not known: " + "; ".join(gone)[:600])
                 elif unjudged := [f for f in r["failures"] if failure_reason(r, key, f)[1].startswith("UNKNOWN (")]:
-                    # A failure whose last pass may be of another case than the one that failed is not judged.
+                    # A failure whose last pass may be of another case than the one that failed is not judged; so is one
+                    # its reader could not read, whose reason is the reader's note, which stays.
                     r = dict(r, status="UNKNOWN", note="every failure is known or not judged, but these are not judged (each "
-                                                       "named below): " + ", ".join(unjudged[:12]))
+                                                       "named below): " + ", ".join(unjudged[:12])
+                                                       + (f"; its reader's note: {r['note']}"
+                                                          if r.get("unread_failures") and r.get("note") else ""))
                 elif r.get("unread_output"):
                     r = dict(r, status="UNKNOWN", note=f"every failure is known, but {len(r['unread_output'])} test(s) passed with no "
                                                        "output kept in the platform checks' passes.json, so a skip marker it printed "
@@ -3854,6 +4014,11 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                     r = dict(r, status="UNKNOWN", note=f"every failure is known, but {len(r['unread_skip_lines'])} skip line(s) of "
                                                        "passing tests are not read (each must be read by SKIP_MARKER or named in "
                                                        "skip-forms-not-markers.txt): " + "; ".join(r["unread_skip_lines"][:6]))
+                elif r.get("unread_facts"):
+                    # What its reader could not read of the report (platform_results' `unread_facts`): a failure it
+                    # can read that is NEW fails the unit (the `all` above is false then), and nothing makes it KNOWN.
+                    r = dict(r, status="UNKNOWN", note="every failure is known, but its reader could not read all of the "
+                                                       "report: " + "; ".join(r["unread_facts"])[:600])
                 else:
                     r = dict(r, status="KNOWN")
             # Absence records that could not be read leave a unit whose failures are all known UNKNOWN, never KNOWN.
@@ -3898,8 +4063,10 @@ def cmd_summary(results_dir, build_dir, known_path=None):
         for r in rs:
             if r["status"] == "UNKNOWN":
                 details.append(f"- **{title}** `{r['unit']}` ({r['who']}): UNKNOWN: {r['note']}")
-            elif r.get("damaged"):
-                # A damaged report that reads FAIL (parse_junit): its note names each byte read as U+FFFD.
+            elif r.get("damaged") or r.get("unread_facts"):
+                # A damaged report that reads FAIL (parse_junit): its note names each byte read as U+FFFD. A unit that
+                # reads FAIL beside what its reader could not read (platform_results' `unread_facts`): its note says
+                # what, which each failure not read refers to.
                 details.append(f"- **{title}** `{r['unit']}` ({r['who']}): {r['status']}: {r['note']}")
             for f in r["failures"]:
                 details.append(f"- **{title}** `{r['unit']}` ({r['who']}): FAILED `{f}`: {failure_reason(r, key, f)[1]}"
@@ -4066,6 +4233,22 @@ def cmd_summary(results_dir, build_dir, known_path=None):
     # listed when its test ran without skipping itself, or printed no skip line that starts so.
     # An entry is listed only where every attempt that could show its test failing was read whole: a unit with a retry
     # that left nothing to read, or that did not read whole, cannot show that the test never failed or skipped itself.
+    # A failure a platform names with its verdict after the name (a timeout: `binary::test (TIMEOUT)`) is that test's
+    # own failure: its entry is never listed as passed, nor its test as gone. The test is read from the reader's own
+    # field (platform_results' `failed_tests`), never cut from a name's text: a test's own name may end in `(...)`. The
+    # name with its verdict (`verdict_named`) is no test, so an entry of it is not kept by it.
+    def failed_tests(r):
+        return {*r.get("failed_tests", ()), *(f for f in r["failures"] if f not in r.get("verdict_named", ()))}
+
+    def not_all_seen(rs):
+        """Why a test the results do not show may still be in their unit: a run that is not whole (`incomplete`), or a
+        platform report its reader could not read all of (`unread_facts`: a line whose names it cannot all read, a leg
+        it cannot place), did not show every test of its unit. A platform result says itself whether its test lists are
+        whole (`inventory_whole`): a test they do not name is in no suite of the run, whatever else of its reports is
+        unread, and a test lists that are not whole do not name may be in one."""
+        return any(not r["inventory_whole"] if "inventory_whole" in r else r.get("incomplete") or r.get("unread_facts")
+                   for r in rs)
+
     def entry_results(row, who, unit):
         def read(r):
             return None if r is None or any(t.get("unread") or t.get("not_whole")
@@ -4074,29 +4257,40 @@ def cmd_summary(results_dir, build_dir, known_path=None):
             return [read(got.get(e)) for e in exp if e[0] == row and e[2] == who], "its row"
         return [read(got.get((row, unit, who)))], "its unit"
 
+    def whole(rs, test, field):
+        """Whether each result that keeps FIELD (platform_results' `passed_whole`, `outputs_whole`) holds TEST: a platform
+        test the results name passed, or ran without skipping itself, only where that reader read it so whole. A result
+        with no such field is read by its names, as before."""
+        return all(r.get(field) is None or test in r[field] for r in rs)
+
     stale = []
     for (row, who, unit, test), why in sorted(known.items()):
         rs, where = entry_results(row, who, unit)
-        if not rs or any(r is None or r["status"] == "UNKNOWN" or test in r["failures"] for r in rs):
+        if not rs or any(r is None or r["status"] == "UNKNOWN" or test in failed_tests(r) for r in rs):
             continue
-        names = {n for r in rs for n in r.get("names_seen", [n for n, _ in r["tests"]])}
+        names = {n for r in rs for n in r.get("names_seen", [n for n, _ in r["tests"]]) + r.get("listed", [])}
         if test in names and why.startswith("flaky: "):
             continue
-        # A run that is not whole (`incomplete`) did not show every test of its unit: a test it did not show did not
-        # leave its unit.
-        if test not in names and any(r.get("incomplete") for r in rs):
+        # A name is no proof of a pass: a platform test passed only where its reader read every repeat pass whole.
+        if test in names and not whole(rs, test, "passed_whole"):
+            continue
+        # A test the results do not all show (not_all_seen) did not leave its unit.
+        if test not in names and not_all_seen(rs):
             continue
         stale.append(f"- `{unit}` ({who}) `{test}`: " + ("passed" if test in names else f"no longer in {where}")
                      + f" (listed for: {why})")
     for (row, who, unit, test), entries in sorted(skips.items()):
         rs, where = entry_results(row, who, unit)
-        if not rs or any(r is None or (r["status"] == "UNKNOWN" and not r.get("skip_only")) or test in r["failures"]
+        if not rs or any(r is None or (r["status"] == "UNKNOWN" and not r.get("skip_only")) or test in failed_tests(r)
                          for r in rs):
             continue
-        names = {n for r in rs for n in r.get("names_seen", [n for n, _ in r["tests"]])}
+        names = {n for r in rs for n in r.get("names_seen", [n for n, _ in r["tests"]]) + r.get("listed", [])}
         printed = [line for r in rs for line in r.get("skip_lines", {}).get(test, [])]
+        # A platform test shows what it printed only where its reader read every passing attempt's output.
+        if test in names and not whole(rs, test, "outputs_whole"):
+            continue
         for pattern, why, start in entries:
-            if test not in names and any(r.get("incomplete") for r in rs):
+            if test not in names and not_all_seen(rs):
                 continue
             if test not in names:
                 gone = f"no longer in {where}"
@@ -4751,6 +4945,17 @@ def selftest_in(d):
     check("libtest no log", parse_libtest(os.path.join(d, "absent"), "0", 1, "r", "u", "w")["status"], "UNKNOWN")
     r = lt([s1, a_s, a_skip, end_ok], 0)
     check("libtest self-skip", (r["status"], r["passed"], r["self_skipped"]), ("UNKNOWN", 0, ["a"]))
+    # A test that printed a skip marker and passed is no pass on any path out of the reader, so the summary's columns
+    # hold it once, as a skip. Red before: a path that ends before the verdict (a contradictory exit) counted it in
+    # `passed` too. The control: plain passes on the same path are all counted.
+    b_ok = {"type": "test", "event": "ok", "name": "b", "exec_time": 0.1}
+    end_ok2 = {"type": "suite", "event": "ok", "passed": 2, "failed": 0}
+    r = lt([s0, a_s, a_skip, b_s, b_ok, end_ok2], 101)
+    check("libtest a self-skip on a contradictory exit is no pass",
+          (r["status"], r["passed"], r["self_skipped"], r["passed"] + len(r["self_skipped"])), ("UNKNOWN", 1, ["a"], 2))
+    r = lt([s0, a_s, a_ok, b_s, b_ok, end_ok2], 101)
+    check("  the control: plain passes on a contradictory exit are all counted", (r["status"], r["passed"], r["self_skipped"]),
+          ("UNKNOWN", 2, []))
     busy_t = "sys::spawn::unix::tests::a_busy_program_runs_once_its_holder_lets_go"
     nr_s = {"type": "test", "event": "started", "name": busy_t}
     nr_ok = {"type": "test", "event": "ok", "name": busy_t, "exec_time": 0.1}
@@ -4794,6 +4999,40 @@ def selftest_in(d):
                 'skipped: no reflink here\n</system-out></testcase></testsuite></testsuites>')
     r = parse_junit(js, "0", 1, "b", "u", "r", (0,), (100,))
     check("nextest self-skip", (r["status"], r["self_skipped"]), ("UNKNOWN", ["p::t1"]))
+    # The same on nextest's report: a contradictory exit (100 with no failure) reports the count the verdict does,
+    # without the self-skip. Red before: 1. The control: the plain pass of the same exit is counted.
+    r = parse_junit(js, "100", 1, "b", "u", "r", (0,), (100,))
+    check("nextest a self-skip on a contradictory exit is no pass", (r["status"], r["passed"], r["self_skipped"]),
+          ("UNKNOWN", 0, ["p::t1"]))
+    j1 = os.path.join(d, "j1.xml")
+    with open(j1, "w") as f:
+        f.write('<testsuites><testsuite name="p"><testcase classname="p" name="t1" time="1"/></testsuite></testsuites>')
+    r = parse_junit(j1, "100", 1, "b", "u", "r", (0,), (100,))
+    check("  the control: a plain pass on a contradictory exit is counted", (r["status"], r["passed"], r["self_skipped"]),
+          ("UNKNOWN", 1, []))
+    # A failed case and a self-skipped passing case of one name are two runs: the self-skip is taken off the passes that
+    # count it, whatever the other case did. Red before: the name was among the failures, so the skip stayed counted
+    # as a pass (1), and bun's cross-check, which adds the self-skips back, counted it twice. The control: two names.
+    jd = os.path.join(d, "dup.xml")
+    for second, want, label in (("t1", ("FAIL", 0, ["p::t1"]), "nextest: a failed case and a self-skip of one name, no pass"),
+                                ("t2", ("FAIL", 0, ["p::t2"]), "  the control: the same cases under two names")):
+        with open(jd, "w") as f:
+            f.write('<testsuites><testsuite name="p"><testcase classname="p" name="t1" time="1"><failure/></testcase>'
+                    f'<testcase classname="p" name="{second}" time="1"><system-out>skipped: no reflink here\n</system-out>'
+                    '</testcase></testsuite></testsuites>')
+        r = parse_junit(jd, "100", 1, "b", "u", "r", (0,), (100,))
+        check(label, (r["status"], r["passed"], r["self_skipped"]), want)
+    bdj, bdl = os.path.join(d, "dup.bun.xml"), os.path.join(d, "dup.bun.log")
+    for second, label in (("x", "bun: a failed case and a self-skip of one name agree with bun's counts"),
+                          ("y", "  the control: the same cases under two names")):
+        open(bdj, "w").write('<testsuites name="bun test"><testsuite name="t.test.ts" file="t.test.ts">'
+                             '<testcase name="x" classname="d" time="0.1"><failure/></testcase>'
+                             f'<testcase name="{second}" classname="d" time="0.1"><system-out>skipped: no database URL\n'
+                             '</system-out></testcase></testsuite></testsuites>')
+        open(bdl, "w").write(f"bun test v1.4.5 (a7733435c)\n\nt.test.ts:\n(fail) d > x [0.10ms]\n(pass) d > {second} [0.10ms]\n\n"
+                             " 1 pass\n 1 fail\nRan 2 tests across 1 file. [0.10s]\n")
+        r = parse_bun(bdj, bdl, "1", 1, "ts-small", "u")
+        check(label, (r["status"], r["passed"], len(r["self_skipped"]), "bun counts" in r["note"]), ("FAIL", 0, 1, False))
     jn = os.path.join(d, "n.xml")
     with open(jn, "w") as f:
         f.write('<testsuites><testsuite name="file.test.ts"><testsuite name="outer"><testcase classname="outer" '
@@ -5247,82 +5486,191 @@ def selftest_in(d):
                 manifest="/t/crates/shell/Cargo.toml"), 0)
     check("clippy: another crate's warning, by its manifest, is not the crate's: PASS with its control caught", r["status"], "PASS")
 
-    # The platform rows: the platform checks' own report, read per platform.
+    # The platform rows: the platform checks' legs and builds as the jobs leave them, read per platform by pc.py's own
+    # evaluate (platform_results). Each fixture writes a test list as the pinned nextest writes it and a JUnit report with
+    # the counts quick-junit writes (pc.py's own fixture helpers), and the plan it is read by (pc_fixture).
     commit = "c" * 40
-    pc = os.path.join(d, "pc")
-    rep = os.path.join(pc, "pc-report")
-    leg = os.path.join(pc, "pc-results-macos-head-user-1")
-    os.makedirs(rep)
-    os.makedirs(leg)
+    pc = load_pc()
+    zle = "omp-shell::zle_widgets_pty"
 
-    def pc_report(head, verdicts):
-        write("pc/pc-report/summary.md", f"| what | commit |\n|---|---|\n| head | `{head}` |\n| base | `-` |\n")
-        write("pc/pc-report/verdicts.tsv", "platform\ttree\tuser\tverdict\n" + "".join(f"{p}\thead\tuser\t{v}\n" for p, v in verdicts))
+    def pc_case(name, kind="pass", out=None, binary=zle, seconds="1"):
+        """One nextest <testcase>. kind: pass (its output OUT, libtest's own when OUT is None, none when ""), fail,
+        refail (a <failure> and the <rerunFailure> of its failed retry: failed every attempt), flaky (a failed
+        attempt, then the pass whose output is OUT), flakyfail (as flaky, with nextest's <failure> of type `flaky
+        failure` beside it: its flaky failure), timeout, lone (a <rerunFailure> alone, a shape nextest never writes),
+        lone_error (a <rerunError> alone), error (an <error>: nextest's execution failure, the test could not start),
+        skip (a <skipped/>). Output is kept as nextest keeps it (junit.rs, set_execute_status_props): OUT in the one
+        <system-out>, beside one empty <system-err>."""
+        from xml.sax.saxutils import escape
+        said = f"running 1 test\ntest {name} ... ok\n" if out is None else out
+        kept = f"<system-out>{escape(said)}</system-out><system-err></system-err>" if said else ""
+        inner = {"pass": kept,
+                 "fail": '<failure type="test failure with exit code 101" message="left 1, right 2"/>',
+                 "refail": '<failure type="test failure with exit code 101" message="left 1, right 2"/>'
+                           '<rerunFailure type="test failure with exit code 101" message="left 1, right 2"/>',
+                 "flaky": '<flakyFailure type="test failure with exit code 101" message="no end within 30s"/>' + kept,
+                 "flakyfail": '<failure type="flaky failure" message="passed on a retry"/>'
+                              '<flakyFailure type="test failure with exit code 101" message="no end within 30s"/>' + kept,
+                 "timeout": '<failure type="test timeout" message="no end"/>',
+                 "lone": '<rerunFailure type="test failure with exit code 101" message="x"/>',
+                 "lone_error": '<rerunError type="test failure with exit code 101" message="x"/>',
+                 "error": '<error type="execution failure" message="could not start"/>',
+                 "skip": "<skipped/>"}[kind]
+        return f'<testcase classname="{binary}" name="{name}" time="{seconds}">{inner}</testcase>'
 
-    write("pc/pc-report/tests.tsv", "platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run\n"
-          "macos\thead\tuser\tomp-shell\ta::x\tPASS\t1/1\t0\t0\t0\t0\nmacos\thead\tuser\tomp-shell\ta::y\tTIMEOUT\t0/1\t0\t0\t1\t0\n")
-    write("pc/pc-results-macos-head-user-1/meta.env", "platform=macos\ntree=head\nwho=user\nleg=1\nrun_exit=100\nrun_seconds=2220\n")
-    pc_report(commit, [("macos", "TIMEOUT (1 past the time bound: omp-shell a::y) run=2 ignored=1")])
-    got = {r["row"]: r for r in platform_results(pc, commit)}
-    check("platform timeout reads FAIL with its test named",
-          (got["macos"]["status"], got["macos"]["failures"], got["macos"]["passed"], got["macos"]["ignored"], got["macos"]["seconds"]),
-          ("FAIL", ["omp-shell::a::y (TIMEOUT)"], 1, 1, 2220.0))
-    pc_report(commit, [("ubuntu", "PASS (2 passed in 1 of 1 repeats) run=2 ignored=0")])
-    check("platform the report gives no verdict for", platform_results(pc, commit)[0]["status"], "UNKNOWN")
-    # A platform whose head build failed: its UNKNOWN names the first compiler error.
-    os.makedirs(os.path.join(pc, "pc-build-macos-head"))
-    write("pc/pc-build-macos-head/build.env", "sha=x\nexit=101\nseconds=898\n")
-    write("pc/pc-build-macos-head/build-head.log", "   Compiling omp-shell v1.0.0\nerror[E0063]: missing field `on_busy`\n"
-          "   --> crates/shell/src/sys/spawn/unix/tests.rs:688:11\nerror: could not compile `omp-shell`\n")
-    note = platform_results(pc, commit)[0]["note"]
-    check("platform build failure named", "failed (exit 101): error[E0063]: missing field `on_busy` at crates/shell/src/sys/spawn/unix/tests.rs:688:11" in note, True)
-    # The cases below are of a head that built.
-    os.remove(os.path.join(pc, "pc-build-macos-head", "build.env"))
-    pc_report(commit, [("macos", "UNKNOWN (no test list: no archive) run=? ignored=?")])
-    check("platform UNKNOWN verdict", platform_results(pc, commit)[0]["status"], "UNKNOWN")
-    pc_report(commit, [("macos", "PASS (2 passed in 1 of 1 repeats) run=2 ignored=0")])
-    check("platform PASS beside a test that did not pass", platform_results(pc, commit)[0]["status"], "UNKNOWN")
-    pc_report("d" * 40, [("macos", "TIMEOUT (1 past the time bound: omp-shell a::y) run=2 ignored=1")])
-    check("platform report of another commit", {r["status"] for r in platform_results(pc, commit)}, {"UNKNOWN"})
-    check("no platform report", {r["status"] for r in platform_results(os.path.join(d, "nopc"), commit)}, {"UNKNOWN"})
-    # A leg whose meta.env the platform report read as malformed: the report's UNKNOWN stands. Timing
-    # no one can read (a run_seconds that is no short whole number, a JUnit time that is no number)
-    # is no timing, and an error reading one platform's unit leaves that row UNKNOWN and every other
-    # row written.
-    pc_report(commit, [("macos", "UNKNOWN (no test list: no archive, the list failed, or the leg did not run) run=? ignored=? "
-                                 "(leg 1: its meta.env is malformed: line 6: the value of run_seconds is not printable ASCII)")])
-    junit_ok = junit_cases
+    def pc_fixture(name, legs, repeat=None, build="ok", platform="macos", binary=zle):
+        """d/NAME: LEGS and the head's build as the jobs leave them, and in d/NAME/plan.json the plan of a run of those
+        legs (mac reads by it). Each leg: (its number, the tests its list selects, [the cases of each of its repeats],
+        and optionally a dict: part and parts, offset, count, ignored (tests its list holds as ignored), list_exit,
+        run_exit (by default nextest's: 100 when a case failed, timed out or could not start, else 0; None: no line),
+        run_seconds, meta (more meta.env lines), gone (the leg left no folder), list_text (list.json's whole text),
+        suite_attrs and root_attrs ({attribute: value} over the counts of each <testsuite> and of <testsuites>; None:
+        none written)). A test is a name in BINARY or (binary, name). build: ok (built the commit), failed (exit 101, a
+        compiler error in its log), none (no record), or a commit (it built that one). REPEAT: the run's repeats (the
+        first leg's count by default)."""
+        root = os.path.join(d, name)
+        os.makedirs(root)
+        plans = []
+        for n, tests, runs, *more in legs:
+            o = more[0] if more else {}
+            plan = {"platform": platform, "tree": "head", "who": "user", "leg": n, "offset": o.get("offset", 0),
+                    "count": o.get("count", max(len(runs), 1)), "partition": o.get("part", 1), "partitions": o.get("parts", 1)}
+            plans.append(plan)
+            if o.get("gone"):
+                continue
+            ld = os.path.join(root, f"pc-results-{platform}-head-user-{n}")
+            os.makedirs(ld)
+            # One suite per binary in each repeat, named as nextest names it (the binary id, @stress-N in a stress run).
+            suites = []
+            for i, cases in enumerate(runs):
+                by = {}
+                for c in cases:
+                    by.setdefault(re.search(r'classname="([^"]*)"', c)[1], []).append(c)
+                suites += [f'<testsuite name="{b}{f"@stress-{i}" if len(runs) > 1 else ""}">{"".join(cs)}</testsuite>'
+                           for b, cs in by.items()]
+            xml = pc._counts("<testsuites>" + "".join(suites) + "</testsuites>", o.get("root_attrs"), o.get("suite_attrs"))
+            said = o.get("run_exit", "100" if re.search(r"<(failure|error|rerunFailure|rerunError)[ />]", xml) else "0")
+            write(os.path.join(ld, "meta.env"),
+                  f"platform={platform}\ntree=head\nwho=user\nleg={n}\noffset={plan['offset']}\ncount={plan['count']}\n"
+                  f"partition={plan['partition']}/{plan['partitions']}\nlist_exit={o.get('list_exit', '0')}\n"
+                  + (f"run_exit={said}\n" if said is not None else "")
+                  + f"run_seconds={o.get('run_seconds', '60')}\n{o.get('meta', '')}")
+            key = lambda t: t if isinstance(t, tuple) else (binary, t)
+            write(os.path.join(ld, "list.json"), o["list_text"] if "list_text" in o else
+                  pc._list([key(t) for t in tests], [key(t) for t in o.get("ignored", ())]))
+            write(os.path.join(ld, "junit.xml"), xml)
+        if build != "none":
+            bd = os.path.join(root, f"pc-build-{platform}-head")
+            os.makedirs(bd)
+            write(os.path.join(bd, "build.env"), f"exit={'101' if build == 'failed' else '0'}\n"
+                                                 f"sha={build if build not in ('ok', 'failed') else commit}\n")
+            write(os.path.join(bd, "build-head.log"), "   Compiling omp-shell v1.0.0\nerror[E0063]: missing field `on_busy`\n"
+                  "   --> crates/shell/src/sys/spawn/unix/tests.rs:688:11\nerror: could not compile `omp-shell`\n")
+        write(os.path.join(root, "plan.json"), json.dumps({
+            "head": commit, "base": "", "plant": "", "plant_tree": "", "repeat": repeat or plans[0]["count"],
+            "builds": [{"platform": platform, "tree": "head"}], "legs": plans}))
+        return root
 
-    def junit_boom(path):
+    def mac(root, *args):
+        plan = json.load(open(os.path.join(root, "plan.json")))
+        return {r["row"]: r for r in platform_results(root, commit, *args, plan=plan)}["macos"]
+
+    root = pc_fixture("pcb-timeout", [(1, ["a::x", "a::y"], [[pc_case("a::x", binary="omp-shell"),
+                                                              pc_case("a::y", "timeout", binary="omp-shell")]],
+                                       {"ignored": ["a::i"], "run_exit": "100", "run_seconds": "2220"})], binary="omp-shell")
+    r = mac(root)
+    check("platform timeout reads FAIL with its test named, its verdict after the name",
+          (r["status"], r["failures"], r.get("verdict_named"), r.get("failed_tests"), r["passed"], r["ignored"], r["seconds"], r["exit"]),
+          ("FAIL", ["omp-shell::a::y (TIMEOUT)"], ["omp-shell::a::y (TIMEOUT)"], ["omp-shell::a::y"], 1, 1, 2220.0, "100"))
+    check("platform rows the plan gives no legs or build for are UNKNOWN",
+          mac(pc_fixture("pcb-ubuntu", [(1, ["a::x"], [[pc_case("a::x")]])], platform="ubuntu"))["note"],
+          "the platform checks' plan gives 0 groups of legs for the head on macos, not 1; the platform checks' plan gives 0 "
+          "builds of the head on macos, not 1")
+    # A head build evaluate finds unusable: what its legs read is no result of this commit, so a failure they read is
+    # not read (UNKNOWN, no failure), and the note names why, with the first compiler error. The control: the same legs
+    # of a build of the commit read the failure.
+    fail_legs = [(1, ["a::x"], [[pc_case("a::x", "fail")]])]
+    for build, why, want in (("failed", "the build failed (exit 101): error[E0063]: missing field `on_busy` at "
+                                        "crates/shell/src/sys/spawn/unix/tests.rs:688:11", ("UNKNOWN", [], True, True)),
+                             ("d" * 40, f"it built {'d' * 40}, not {commit}", ("UNKNOWN", [], True, True)),
+                             ("none", "no build record", ("UNKNOWN", [], True, True)),
+                             ("ok", "", ("FAIL", [f"{zle}::a::x"], False, None))):
+        r = mac(pc_fixture(f"pcb-build-{build[:6]}", fail_legs, build=build))
+        check(f"platform head build {build[:6]}: UNKNOWN with no failure read, why named; the control (ok) reads the failure",
+              (r["status"], r["failures"], "its legs read: FAIL (1 failed" in r["note"], (why in r["note"]) if why else None),
+              want)
+    check("platform: a leg with no test list reads UNKNOWN, named",
+          (lambda r: (r["status"], (r.get("unread_facts") or [""])[0]))(mac(pc_fixture("pcb-nolist", [(1, ["a::x"], [[]], {"list_exit": "1"})]))),
+          ("UNKNOWN", "no usable test list: no partition left one (each of its legs left none, left a record not its own, "
+                      "or left a list that cannot be read)"))
+    clean = pc_fixture("pcb-clean", [(1, ["a::x", "a::y"], [[pc_case("a::x"), pc_case("a::y")]])])
+    check("platform: legs as the jobs leave them read PASS", (mac(clean)["status"], mac(clean)["passed"]), ("PASS", 2))
+    # The reader reads by its own plan, never by what a leg's files say: the same legs read by the run's own plan
+    # (platform_plan: PLATFORM_PARTITIONS partitions, so this one leg's record of partition 1/1 is not the plan's leg 1)
+    # are no result, and the other partitions' legs left nothing. Red before (a13cf09d): the reader took the plan of
+    # the report pc.py wrote, whatever it was. The control is the row above: the fixture's own plan reads PASS.
+    r = {r["row"]: r for r in platform_results(clean, commit)}["macos"]
+    check("platform: legs of another plan than the run's own are not read: UNKNOWN, named",
+          (r["status"], r["failures"], f"its meta.env's partition is '1/1', not the plan's '1/{PLATFORM_PARTITIONS}'" in r["note"]),
+          ("UNKNOWN", [], True))
+    # The plan platform_results reads by is the call's own: sami-checks.yml's platforms job passes the platforms,
+    # partitions, repeat and legs of the plan job's outputs of these constants, and no base, plant or as_root (each of
+    # which pc.py's plan reads as more builds or legs). The control: this file's plan outputs name each of them.
+    wf = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "workflows", "sami-checks.yml"), encoding="utf-8").read()
+    call = re.search(r"\n  platforms:\n(.*?)\n  [a-z]", wf, re.S)
+    given = dict(re.findall(r"\n      ([a-z_]+): (.*)", call.group(1))) if call else {}
+    check("the platforms call passes the plan platform_results reads by",
+          ({k: given.get(k) for k in ("platforms", "partitions", "repeat", "legs")}, sorted({"base", "plant", "as_root"} & set(given)),
+           [k for k in ("platforms", "platform_partitions", "platform_repeat", "platform_legs")
+            if f"      {k}: ${{{{ steps.plan.outputs.{k} }}}}" not in wf]),
+          ({"platforms": "${{ needs.plan.outputs.platforms }}", "partitions": "${{ needs.plan.outputs.platform_partitions }}",
+            "repeat": "${{ needs.plan.outputs.platform_repeat }}", "legs": "${{ needs.plan.outputs.platform_legs }}"}, [], []))
+    # nextest exited 137 and its report holds only passes: evaluate reads it unread (run-exit), and the row is UNKNOWN,
+    # named. Red before (4b081960): PASS. The control is pcb-clean (exit 0).
+    r = mac(pc_fixture("pcb-exit-137", [(1, ["a::x", "a::y"], [[pc_case("a::x"), pc_case("a::y")]], {"run_exit": "137"})]))
+    check("platform: nextest's exit 137 beside passes is UNKNOWN, named",
+          (r["status"], "leg 1: nextest exited '137', yet its report holds no failure, timeout or error" in r.get("unread_facts", [])),
+          ("UNKNOWN", True))
+    # No artifacts at all (the platform checks did not run, or nothing downloaded): every row UNKNOWN, the build named.
+    check("no platform artifacts", [(r["status"], "no build record" in r["note"]) for r in platform_results(os.path.join(d, "nopc"), commit)],
+          [("UNKNOWN", True)] * len(PLATFORMS))
+    # A pc.py that cannot be loaded or that fails on the artifacts: every row UNKNOWN, the fault named.
+    load_ok = load_pc
+
+    def load_boom():
+        raise RuntimeError("no pc.py")
+
+    globals()["load_pc"] = load_boom
+    try:
+        got = [(r["status"], "could not be read: RuntimeError: no pc.py" in r["note"]) for r in platform_results(clean, commit)]
+    finally:
+        globals()["load_pc"] = load_ok
+    check("platform rows with pc.py not loaded: UNKNOWN, the fault named", got, [("UNKNOWN", True)] * len(PLATFORMS))
+    # Timing no one can read (a run_seconds that is no short whole number, a JUnit time that is no number) is no timing,
+    # and a fault reading one platform's row leaves that row UNKNOWN, naming the fault, and every other row written.
+    root = pc_fixture("pcb-time", [(1, ["a::x"], [[pc_case("a::x", seconds="oops")]])])
+    check("platform: a JUnit time that is no number is 0.0", mac(root)["tests"], [[f"{zle}::a::x", 0.0]])
+    for what, seconds, secs in (("of 4301 digits", "9" * 4301, 0.0), ("of 310 digits", "9" * 310, 0.0), ("of 7", "7", 7.0)):
+        r = mac(pc_fixture(f"pcb-secs-{len(seconds)}", [(1, ["a::x"], [[pc_case("a::x")]], {"run_seconds": seconds})]))
+        check(f"platform: a run_seconds {what} is {'no timing' if secs == 0.0 else 'its timing'}", (r["status"], r["seconds"]),
+              ("PASS", secs))
+    check("platform: a run_seconds with a tab in meta.env is a malformed leg record: UNKNOWN, named",
+          (lambda r: (r["status"], "its meta.env is malformed" in r["note"]))(
+              mac(pc_fixture("pcb-tab", [(1, ["a::x"], [[pc_case("a::x")]], {"run_seconds": "1\t2"})]))), ("UNKNOWN", True))
+    row_ok = platform_row
+
+    def row_boom(*args):
         raise RuntimeError("boom")
 
-    for what, seconds, junit, reader, secs in (("a run_seconds with a tab", "1\t2", None, junit_ok, 0.0),
-                                               ("a run_seconds of 4301 digits", "9" * 4301, None, junit_ok, 0.0),
-                                               ("a run_seconds of 310 digits", "9" * 310, None, junit_ok, 0.0),
-                                               ("a JUnit time that is no number", "7", "oops", junit_ok, 7.0),
-                                               ("an error reading the unit", "7", None, junit_boom, 0.0)):
-        write("pc/pc-results-macos-head-user-1/meta.env",
-              f"platform=macos\ntree=head\nwho=user\nleg=1\nrun_exit=0\nrun_seconds={seconds}\n")
-        jx = os.path.join(pc, "pc-results-macos-head-user-1", "junit.xml")
-        if junit is None:
-            if os.path.exists(jx):
-                os.remove(jx)
-        else:
-            write("pc/pc-results-macos-head-user-1/junit.xml", '<testsuites><testsuite name="omp-shell">'
-                  f'<testcase name="a::x" classname="omp-shell" time="{junit}"/></testsuite></testsuites>')
-        globals()["junit_cases"] = reader
-        try:
-            rows_got = {r["row"]: r for r in platform_results(pc, commit)}
-            # The macOS note: the report's own UNKNOWN line, or for a fault, the fault named.
-            said = ("RuntimeError: boom" in rows_got["macos"]["note"] if reader is junit_boom
-                    else rows_got["macos"]["note"].startswith("UNKNOWN (no test list"))
-            got = {p: (r["status"], r["seconds"]) + ((said,) if p == "macos" else ()) for p, r in rows_got.items()}
-        except Exception as err:  # the check is that nothing escapes; name whatever did
-            got = {"error": repr(err)[:200]}
-        finally:
-            globals()["junit_cases"] = junit_ok
-        check(f"platform rows with {what}: the report's UNKNOWN stands, its note says why, and every row is written",
-              got, {"macos": ("UNKNOWN", secs, True)})
+    globals()["platform_row"] = row_boom
+    try:
+        got = {r["row"]: (r["status"], "RuntimeError: boom" in r["note"]) for r in platform_results(root, commit)}
+    except Exception as err:  # the check is that nothing escapes; name whatever did
+        got = {"error": repr(err)[:200]}
+    finally:
+        globals()["platform_row"] = row_ok
+    check("platform rows with an error reading the unit: UNKNOWN, the fault named, every row written", got,
+          {p: ("UNKNOWN", True) for p in PLATFORMS})
 
     # The rustfmt row: one workspace's `cargo fmt --all --check -v`, in the shape cargo prints it (the
     # target roots, the rustfmt command, then `Diff in` and the lines of each place).
@@ -8575,6 +8923,27 @@ def selftest_in(d):
         f"FAILED `{fa}`: **NEW** (listed as `flaky: an assertion`, but no retry of its shape passed it: fail (in its own "
         "process again: 1 of 3 tests, nextest's own retry 1 of 2); fail" in out,
         "| omp-builtins, nextest default profile | **FAIL** |" in out, rc), (True, True, 1))
+    # nextest's flaky failure (a <failure> of type `flaky failure` beside the <flakyFailure> of each failed attempt;
+    # junit.rs) with its <flakyFailure> taken out is a shape nextest never writes. Its type attribute decides its
+    # result: the case failed (nextest fails the run on a flaky failure), so that failure is read, whatever attempts
+    # are missing; the report is not read whole (FLAKY_FAIL_BARE), so the failure is never KNOWN under an entry of the
+    # test: NEW, exit 1. Red before (17545b0d): a plain failure, KNOWN, exit 0. The control: a plain failure of the test
+    # under that entry, KNOWN, exit 0.
+    ff_n = "fixture-project::basic::test_flaky_fail"
+    ff_bare = ('<testcase name="test_flaky_fail" classname="fixture-project::basic" time="0.004">'
+               '<failure type="flaky failure" message="test passed on attempt 2/2 but is configured to fail when flaky"/>'
+               '<system-out>\nrunning 1 test\n</system-out><system-err></system-err></testcase>')
+    for label, case, want in (
+            ("nextest: a flaky failure with its <flakyFailure> taken out, under an entry of the test: its type reads "
+             "a failure, never KNOWN: NEW", ff_bare, (False, True, 1)),
+            ("  the control: a plain failure of the test under that entry: KNOWN",
+             ff_bare.replace('type="flaky failure"', 'type="test failure"'), (True, False, 0))):
+        r = nextest(cwd + case, 100)
+        json.dump(r, open(os.path.join(res, "b-runner.json"), "w"))
+        open(known_file, "w").write(zle_k + f"builtins\trunner\tomp-builtins\t{ff_n}\tthe host lacks a tool\n")
+        rc, out = summary()
+        check(label, ("| omp-builtins, nextest default profile | **KNOWN** |" in out,
+                      (r.get("incomplete") or "").startswith(FLAKY_FAIL_BARE), rc), want)
     # The last attempt of a flaky case is its own output: one that printed a skip marker checked
     # nothing, so it is `skip` (passed_attempt, as for record_retry) and the listed test reads NEW
     # (CiReview at 075957a9: it read KNOWN).
@@ -8606,6 +8975,49 @@ def selftest_in(d):
     # Not read whole, with failures: FAIL (as parse_libtest reads a stopped binary), never KNOWN; the note says why.
     check("nextest: a case with retry elements and no record", (r["status"], r["note"]),
           ("FAIL", f"not read whole: a flaky case has no recorded retry: {fa}, {fm4}"))
+    # A retry element alone on its case, with no <failure> or <error>: nextest writes a <rerunFailure> only beside the
+    # failure it retried, so it never writes this shape (nextest 0.9.151 cannot: a crafted report). The case is a
+    # failure, never a pass, and the report is not read whole, naming the case and the element; a known failure beside
+    # it does not make its unit KNOWN. Red before: the element was left out and the case read as a pass (the unit PASS
+    # on exit 0, UNKNOWN for its exit on 100, with no failure either way), and beside a known failure the unit read
+    # KNOWN. The controls: the same element beside its <failure> is that failure's retry, read whole; the known failure
+    # alone makes the unit KNOWN.
+    lone = ('<testcase name="test_lone" classname="fixture-project::basic" time="0.004">'
+            + attempt("rerunFailure", "thread &apos;test_lone&apos; panicked at tests/basic.rs:7:5:") + '</testcase>')
+    fl = "fixture-project::basic::test_lone"
+    lone_note = f"a retry element with no <failure> or <error> on its case, a shape nextest never writes: {fl} (<rerunFailure>)"
+    for code, want in ((100, "FAIL"), (0, "UNKNOWN")):
+        r = nextest(cwd + lone, code)
+        check(f"nextest: a <rerunFailure> alone on its case is a failure, never a pass (exit {code})",
+              (r["status"], r["failures"], r["passed"], r["incomplete"]), (want, [fl], 1, lone_note))
+    r = nextest(cwd + lone.replace('time="0.004">', 'time="0.004"><failure type="test failure">assertion failed</failure>', 1), 100)
+    check("  the control: beside its <failure> the element is that failure's retry, read whole",
+          (r["status"], r["failures"], r["incomplete"], [x["outcome"] for x in r["retries"].get(fl, [])]), ("FAIL", [fl], "", ["fail"]))
+    open(known_file, "w").write(zle_k + f"builtins\trunner\tomp-builtins\t{fa}\tan assertion\n")
+    for cases, want, label in ((cwd + fail_assert + lone, (False, False), "  and a known failure beside it does not make its unit KNOWN"),
+                               (cwd + fail_assert, (True, True), "  the control: the known failure alone makes the unit KNOWN")):
+        json.dump(nextest(cases, 100), open(os.path.join(res, "b-runner.json"), "w"))
+        rc, out = summary()
+        check(label, ("| omp-builtins, nextest default profile | **KNOWN** |" in out, rc == 0), want)
+    # A test whose own name ends in `(...)` that failed: its known-failure entry is neither listed as passed nor its
+    # `skips: ` entry as run without skipping itself. Red before: the stale check cut ` (API)` off the failure's name,
+    # found the entry's test passing, and listed both entries, exit 1. The control: the same entry of the test that
+    # passed is listed as passed.
+    api = '<testcase name="query (API)" classname="fixture-project::basic" time="0.004">{}</testcase>'
+    fapi = "fixture-project::basic::query (API)"
+    known_api = f"builtins\trunner\tomp-builtins\t{fapi}\tan assertion\n"
+    for failed, entries, want, label in (
+            (True, known_api, (False, True, 0), "a failed test whose name ends in `(...)`: its entry is not listed as passed"),
+            (True, known_api + f"builtins\trunner\tomp-builtins\t{fapi}\tskips: no API here\tskipped: no API\n",
+             (False, True, 0), "  nor its `skips: ` entry as run without skipping itself"),
+            (False, known_api, (True, False, 1), "  the control: the same entry of the test that passed is listed as passed")):
+        open(known_file, "w").write(zle_k + entries)
+        case = api.format('<failure type="test failure">assertion failed</failure>' if failed else "")
+        json.dump(nextest(cwd + case, 100 if failed else 0), open(os.path.join(res, "b-runner.json"), "w"))
+        rc, out = summary()
+        check(label, (f"`{fapi}`: passed" in out or f"`{fapi}`: ran without skipping itself" in out,
+                      "| omp-builtins, nextest default profile | **KNOWN** |" in out, rc), want)
+    open(known_file, "w").write(zle_k)
     open(known_file, "w").write("# none\n")
     json.dump(nx("runner", ["c"], ["a"]), open(os.path.join(res, "b-runner.json"), "w"))
     # A `*` entry names its test in any unit of its row (a coding-agent shard moves when a file is added).
@@ -8653,113 +9065,829 @@ def selftest_in(d):
               open(os.path.join(res, "macos.json"), "w"))
     rc, out = summary()
     check("a platform timeout of a listed failure is NEW", ("| macOS: omp-shell, platform checks | **FAIL** |" in out, rc), (True, 1))
-    # A platform failure's retries are nextest's own, read from the head leg's JUnit report by the
-    # shared reader: a flaky entry gives KNOWN only when a retry passed (<flakyFailure> then a pass);
-    # failing every try (<rerunFailure>) reads NEW; a repeat that passed is not a retry and counts
-    # for nothing; a test that passed only on its retry and has no entry reads NEW, as flaky.
-    def own_output(case):
-        """A <testcase>'s own output as pc.py's report keeps it in passes.json: its <system-out>, then
-        its <system-err>, each ending in a newline (a <flakyFailure> here holds none)."""
-        from xml.sax.saxutils import unescape
-        return "".join(s if s.endswith("\n") else s + "\n" for s in
-                       (unescape(m) for m in re.findall(r"<system-(?:out|err)>(.*?)</system-(?:out|err)>", case, re.S)))
-
-    def platform_run(name, line, verdict, passed, cases):
-        """The macOS head leg of a run that kept passing output (keep_success_output): one JUnit repeat
-        per case of transposes (a passing case without output gets libtest's), `other` passing each, and
-        pc-report's passes.json holding each passing case's own output."""
-        os.makedirs(os.path.join(d, name, "pc-report"))
-        leg = os.path.join(d, name, "pc-results-macos-head-user-1")
-        os.makedirs(leg)
-        ran = "<system-out>running 1 test\ntest {} ... ok\n</system-out>"
-        cases = [c if "<failure" in c or "<system-" in c else c + ran.format("transposes") for c in cases]
-        write(f"{name}/pc-report/summary.md", f"| what | commit |\n|---|---|\n| head | `{commit}` |\n")
-        write(f"{name}/pc-report/verdicts.tsv", f"platform\ttree\tuser\tverdict\nmacos\thead\tuser\t{line}\n")
-        write(f"{name}/pc-report/tests.tsv", "platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run\n"
-              f"macos\thead\tuser\tomp-shell::zle_widgets_pty\ttransposes\t{verdict}\t{passed}\t0\t0\t0\t0\n"
-              f"macos\thead\tuser\tomp-shell::zle_widgets_pty\tother\tPASS\t{len(cases)}/{len(cases)}\t0\t0\t0\t0\n")
-        write(f"{name}/pc-report/passes.json", json.dumps([
-            {"platform": "macos", "tree": "head", "user": "user", "binary": "omp-shell::zle_widgets_pty", "test": "transposes",
-             "outputs": [own_output(c) for c in cases if "<failure" not in c]},
-            {"platform": "macos", "tree": "head", "user": "user", "binary": "omp-shell::zle_widgets_pty", "test": "other",
-             "outputs": [own_output(ran.format("other"))] * len(cases)}]))
-        write(f"{name}/pc-results-macos-head-user-1/meta.env", "platform=macos\ntree=head\nwho=user\nleg=1\nrun_exit=100\nrun_seconds=60\n")
-        suites = "".join(f'<testsuite name="omp-shell::zle_widgets_pty@stress-{i}">'
-                         f'<testcase classname="omp-shell::zle_widgets_pty" name="transposes" time="1">{c}</testcase>'
-                         f'<testcase classname="omp-shell::zle_widgets_pty" name="other" time="1">{ran.format("other")}</testcase>'
-                         '</testsuite>' for i, c in enumerate(cases))
-        write(f"{name}/pc-results-macos-head-user-1/junit.xml", f"<testsuites>{suites}</testsuites>")
-        r = {x["row"]: x for x in platform_results(os.path.join(d, name), commit)}["macos"]
+    # A platform failure's retries are nextest's own, from the leg's JUnit report: those of one observation of the test (the
+    # first whose retries did not end in a pass, else the last), one record each, scope own-process. A flaky entry gives
+    # KNOWN only when the last of them passed (<flakyFailure> then a pass); failing every try (<rerunFailure>) reads
+    # NEW; a repeat that passed is not a retry and counts for nothing; a test that passed only on its retry and has no
+    # entry reads NEW, as flaky. Each fixture is the leg as its job leaves it (pc_fixture).
+    def platform_run(name, cases, other="pass", extra=(), legs=None, build="ok"):
+        """The macOS head of a run that kept passing output: one leg whose list selects transposes and other, its report
+        holding one repeat per item of CASES (transposes' case), `other` as OTHER (a pc_case kind) says, and EXTRA's
+        cases (tests its list does not select) in each repeat; LEGS (pc_fixture's) in its place. The reader's result
+        and the summary."""
+        root = pc_fixture(name, legs or [(1, ["transposes", "other"],
+                                          [[c, pc_case("other", other)] + list(extra) for c in cases])], build=build)
+        r = mac(root)
         json.dump(r, open(os.path.join(res, "macos.json"), "w"))
         return r, summary()
 
     t = "`omp-shell::zle_widgets_pty::transposes`"
     tn = "omp-shell::zle_widgets_pty::transposes"
-    failed_twice = '<failure message="left 1, right 2"/><rerunFailure message="left 1, right 2"/>'
-    flaky_pass = '<flakyFailure message="no end within 30s"/>'
+    on = "omp-shell::zle_widgets_pty::other"
+    failed_twice = pc_case("transposes", "refail")
+    flaky_pass = pc_case("transposes", "flaky")
     flaky_entry = f"macos\trunner\tomp-shell\t{tn}\tflaky: fails 1 of 2 upstream\n"
-    open(known_file, "w").write(flaky_entry + "set-runner\trunner\tomp-shell::zle_pty\tk\tthe host's zsh\n")
-    r, (rc, out) = platform_run("pcf1", "FAIL (1 failed: x) run=4 ignored=0", "FAIL", "0/2", [failed_twice, failed_twice])
-    check("a platform test listed flaky that failed every retry is NEW",
+    zle_only = "set-runner\trunner\tomp-shell::zle_pty\tk\tthe host's zsh\n"
+    entry_tn = f"macos\trunner\tomp-shell\t{tn}\tthe host lacks a tool\n"
+    platform_known = "| macOS: omp-shell, platform checks | **KNOWN** |"
+    platform_fail = "| macOS: omp-shell, platform checks | **FAIL** |"
+    open(known_file, "w").write(flaky_entry + zle_only)
+    r, (rc, out) = platform_run("pcf1", [failed_twice, failed_twice])
+    check("a platform test listed flaky that failed every retry is NEW: its retries are one repeat's",
           ([x["outcome"] for x in r["retries"].get(tn, [])], {x["scope"] for x in r["retries"].get(tn, [])},
+           (r["retries"].get(tn) or [{}])[0].get("note"),
            f"FAILED {t}: **NEW** (listed as `flaky: fails 1 of 2 upstream`, but no retry of its shape passed it: fail (in its own process again" in out,
-           "| macOS: omp-shell, platform checks | **FAIL** |" in out, rc),
-          (["fail", "fail"], {"own-process"}, True, True, 1))
-    r, (rc, out) = platform_run("pcf2", "FAIL (1 failed: x) run=4 ignored=0", "FAIL", "1/2", [failed_twice, ""])
+           platform_fail in out, rc),
+          (["fail"], {"own-process"}, "repeat 1 of 2", True, True, 1))
+    r, (rc, out) = platform_run("pcf2", [failed_twice, pc_case("transposes")])
     check("a platform test listed flaky that passed only in another repeat is NEW",
           (f"FAILED {t}: **NEW** (listed as `flaky: fails 1 of 2 upstream`, but no retry of its shape passed it" in out, rc), (True, 1))
-    r, (rc, out) = platform_run("pcf3", "FLAKY (1 passed only on a retry: x) run=3 ignored=0", "FLAKY", "1/1", [flaky_pass])
+    r, (rc, out) = platform_run("pcf3", [flaky_pass])
     check("a platform test listed flaky that passed on its retry is KNOWN",
           ([x["outcome"] for x in r["retries"].get(tn, [])],
            f"FAILED {t}: KNOWN (flaky: fails 1 of 2 upstream; it passed on retry 1 of 1, in its own process again: 1 of 2 tests, "
-           "nextest's own retry 1 of 1; first failure: no end within 30s)" in out,
-           "| macOS: omp-shell, platform checks | **KNOWN** |" in out, rc),
+           "nextest's own retry 1 of 1; first failure: no end within 30s)" in out, platform_known in out, rc),
           (["pass"], True, True, 0))
-    open(known_file, "w").write("set-runner\trunner\tomp-shell::zle_pty\tk\tthe host's zsh\n")
-    r, (rc, out) = platform_run("pcf4", "FLAKY (1 passed only on a retry: x) run=3 ignored=0", "FLAKY", "1/1", [flaky_pass])
+    # A repeat that failed every attempt beside a later repeat that passed on its retry: the terminal failure is the one
+    # its retries stand for, never the other repeat's flaky pass. Red before (9a12cc71): the retries were pooled by name
+    # over every repeat, so the later flaky pass made the failure KNOWN under its flaky entry, exit 0. The control is
+    # pcf3: the flaky pass alone is KNOWN.
+    r, (rc, out) = platform_run("pcf-terminal-then-flaky", [failed_twice, flaky_pass])
+    check("a repeat that failed every attempt is NEW beside another repeat's flaky pass",
+          ([x["outcome"] for x in r["retries"].get(tn, [])], (r["retries"].get(tn) or [{}])[0].get("note"), platform_fail in out, rc),
+          (["fail"], "repeat 1 of 2", True, 1))
+    r, (rc, out) = platform_run("pcf-flaky-then-plain-failure", [flaky_pass, pc_case("transposes", "fail")])
+    check("  and a plain failure (no retry) after a repeat's flaky pass is NEW: no retry of it ran",
+          (f"FAILED {t}: **NEW** (listed as `flaky: fails 1 of 2 upstream`, but no retry of its unit ran)" in out, rc), (True, 1))
+    open(known_file, "w").write(zle_only)
+    r, (rc, out) = platform_run("pcf4", [flaky_pass])
     check("a platform test that passed only on its retry, with no entry, is NEW and flaky",
-          (f"FAILED {t}: **NEW** (flaky, and not on the known-failure list: it passed on retry 1 of 1" in out,
-           "| macOS: omp-shell, platform checks | **FAIL** |" in out, rc),
+          (f"FAILED {t}: **NEW** (flaky, and not on the known-failure list: it passed on retry 1 of 1" in out, platform_fail in out, rc),
           (True, True, 1))
-    # A listed flaky test whose passing retry printed a skip line checked nothing on that try: the
-    # shared reader (passed_attempt) gives `skip`, and the test reads NEW.
-    open(known_file, "w").write(flaky_entry + "set-runner\trunner\tomp-shell::zle_pty\tk\tthe host's zsh\n")
-    r, (rc, out) = platform_run("pcf5", "FLAKY (1 passed only on a retry: x) run=3 ignored=0", "FLAKY", "1/1",
-                                [flaky_pass + "<system-out>skipped: no zsh here\n</system-out>"])
+    # A listed flaky test whose passing retry printed a skip line checked nothing on that try: the shared reader
+    # (passed_attempt) gives `skip`, and the test reads NEW; on stderr after stdout with no last newline too (pc.py keeps
+    # the boundary), where the test skipped itself and its failure is not taken off the passes again (skip_verdict).
+    open(known_file, "w").write(flaky_entry + zle_only)
+    r, (rc, out) = platform_run("pcf5", [pc_case("transposes", "flaky", "skipped: no zsh here\n")])
     check("a platform test listed flaky whose passing retry skipped is NEW",
           ([x["outcome"] for x in r["retries"].get(tn, [])],
            f"FAILED {t}: **NEW** (listed as `flaky: fails 1 of 2 upstream`, but no retry of its shape passed it: skip" in out,
-           "| macOS: omp-shell, platform checks | **FAIL** |" in out, rc),
+           platform_fail in out, rc),
           (["skip"], True, True, 1))
-    # A case with nextest's retry elements and no record of them is UNKNOWN by name (the reading of the
-    # elements planted broken, as for parse_junit).
-    g = globals()
-    kept = g["nextest_attempts"]
-    g["nextest_attempts"] = lambda flaky, rerun, out: []
-    try:
-        r, _ = platform_run("pcf6", "FAIL (1 failed: x) run=4 ignored=0", "FAIL", "0/2", [failed_twice, failed_twice])
-    finally:
-        g["nextest_attempts"] = kept
-    check("a platform case with retry elements and no record", (r["status"], r["note"]),
-          ("UNKNOWN", f"a flaky case has no recorded retry: {tn}"))
-    # A listed flaky test whose passing retry printed a skip line on stderr after stdout that has no
-    # last newline: the line starts a line of its own (junit_cases and passes.json both keep the
-    # boundary), so the retry is `skip` and the test skipped itself; its failure is not taken off
-    # the passes again (skip_verdict). Not KNOWN.
-    r, (rc, out) = platform_run("pcf7", "FLAKY (1 passed only on a retry: x) run=2 ignored=0", "FLAKY", "1/1",
-                                [flaky_pass + "<system-out>running 1 test\nprogress</system-out>"
-                                 "<system-err>skipped: no tty here\n</system-err>"])
+    r, (rc, out) = platform_run("pcf7", [flaky_pass.replace(
+        "<system-out>running 1 test\ntest transposes ... ok\n</system-out><system-err></system-err>",
+        "<system-out>running 1 test\nprogress</system-out><system-err>skipped: no tty here\n</system-err>")])
     check("a platform test listed flaky whose passing retry skipped on stderr is not KNOWN",
-          ([x["outcome"] for x in r["retries"].get(tn, [])], r.get("self_skipped"), r["passed"],
-           "| macOS: omp-shell, platform checks | **FAIL** |" in out, rc),
+          ([x["outcome"] for x in r["retries"].get(tn, [])], r.get("self_skipped"), r["passed"], platform_fail in out, rc),
           (["skip"], [tn], 1, True, 1))
-    # Self-skips on the platform rows. sami-checks.yml calls the platform checks with
-    # keep_success_output, and pc.py's report writes passes.json: each test's kept output of each
-    # passing attempt it counted. A test whose output holds a skip marker reads as on the Linux rows:
-    # its unit UNKNOWN by name, KNOWN with a `skips: ` entry of its row, user, unit and test (its
-    # entry never covers another row's, and no Linux row's pass covers it), PASS with no
-    # marker, partial with a partial-skip entry's lines and witness. A passing attempt whose output
-    # is empty or not in passes.json could not show a marker: its unit reads UNKNOWN.
+    # A case with nextest's retry elements and no record of them (the reading of the elements planted broken): its
+    # failure is unread, named, and the unit UNKNOWN.
+    kept = globals()["nextest_attempts"]
+    globals()["nextest_attempts"] = lambda flaky, rerun, out: []
+    try:
+        r, _ = platform_run("pcf6", [failed_twice, failed_twice])
+    finally:
+        globals()["nextest_attempts"] = kept
+    check("a platform case with retry elements and no record is an unread failure, named",
+          (r["status"], f"a flaky case has no recorded retry: {tn}" in r["note"], r.get("unread_failures")), ("UNKNOWN", True, [tn]))
+    # A listed test that timed out did not pass: its failure is `binary::test (TIMEOUT)`, so no entry makes it KNOWN,
+    # and its known-failure entry is not listed for removal as passed. The control: the same entry of the test that
+    # passed is listed for removal as passed.
+    open(known_file, "w").write(entry_tn + zle_only)
+    for timed, want in ((True, ("FAIL", False, False, 1)), (False, ("PASS", True, True, 1))):
+        r, (rc, out) = platform_run(f"pcf-timeout-entry-{timed}", [pc_case("transposes", "timeout" if timed else "pass")])
+        check("a listed platform test that timed out: its known-failure entry is not listed as passed" if timed
+              else "  the control: the same entry of the test that passed is listed for removal",
+              (r["status"], f"`{tn}`: passed (listed for: the host lacks a tool)" in out,
+               "### Known-failure entries to remove" in out, rc), want)
+    # The reader reads the legs' own files, nothing pc.py derived from them: a download without them shows nothing, so
+    # the unit is UNKNOWN, exit 2, and the known flake is not KNOWN. The control: the same run with the files reads KNOWN.
+    open(known_file, "w").write(flaky_entry + zle_only)
+    r, (rc, out) = platform_run("pcf-download", [flaky_pass])
+    check("  the control: a known flake with the leg's files in the download is KNOWN", (platform_known in out, rc), (True, 0))
+    leg_dir = os.path.join(d, "pcf-download", "pc-results-macos-head-user-1")
+    for f in ("list.json", "junit.xml", "meta.env"):
+        os.remove(os.path.join(leg_dir, f))
+    r = mac(os.path.join(d, "pcf-download"))
+    json.dump(r, open(os.path.join(res, "macos.json"), "w"))
+    rc, out = summary()
+    check("a known flake whose leg's files are not in the download is UNKNOWN: no test list, no retry read",
+          (r["status"], r["retries"].get(tn), platform_known in out, "no usable test list" in " ".join(r.get("unread_facts", [])), rc),
+          ("UNKNOWN", None, False, True, 2))
+    # A retry element alone on a platform case (a crafted report: nextest never writes it): never a pass, and the unit
+    # UNKNOWN naming the case and the element. The control: the same case with no element is PASS, both tests counted.
+    open(known_file, "w").write(zle_only)
+    for lone, want in ((True, ("UNKNOWN", True, [f"{tn} (UNKNOWN)"], 1)), (False, ("PASS", False, [], 2))):
+        r, (rc, out) = platform_run(f"pcf-lone-{lone}", [pc_case("transposes", "lone" if lone else "pass")])
+        check("a platform case with a <rerunFailure> alone is UNKNOWN by name, and no pass" if lone
+              else "  the control: the case with no element is PASS",
+              (r["status"], "a case of a shape nextest does not write: omp-shell::zle_widgets_pty transposes (<rerunFailure>)" in r["note"],
+               r["failures"], r["passed"]), want)
+    # A test the report holds twice in one repeat (failed, then passed): which case stands is not known, so the test has
+    # no verdict, its failure is unread, it is no pass, and the unit is UNKNOWN. Red before (9a12cc71): the line read PASS
+    # from the last case, and with the leg's file gone from the download the unit read PASS. The control is
+    # pcf-lone-False.
+    r, (rc, out) = platform_run("pcf-twice", [pc_case("transposes", "fail") + pc_case("transposes")])
+    check("a test held twice in one repeat is an unread failure, no pass, and neither case's time is its time",
+          (r["status"], r.get("unread_failures"), r["passed"], "more than once in one repeat" in r["note"],
+           [n for n, _ in r["tests"]].count(tn), rc),
+          ("UNKNOWN", [f"{tn} (UNKNOWN)"], 1, True, 0, 2))
+    # A run of a test its leg's own list did not select (here one no list holds) that failed is a failure of the run:
+    # NEW whatever an entry of its test says, also beside a known failure, so the unit FAILs, exit 1, and the entry is not
+    # listed as passed. Red before (9a12cc71): with the leg's report gone from the download it was lost, and beside a
+    # known failure the unit read KNOWN, exit 0 (E9's control: a readable failure outside the list reads NEW). The
+    # control: with no such run the known failure makes the unit KNOWN, exit 0.
+    un = "omp-shell::zle_widgets_pty::unlisted"
+    un_f = f"{un} (FAIL: a run outside its leg's test list)"
+    unlisted = pc_case("unlisted", "fail")
+    open(known_file, "w").write(entry_tn + f"macos\trunner\tomp-shell\t{un}\tthe host lacks a tool\n" + zle_only)
+    r, (rc, out) = platform_run("pcf-unlisted", [pc_case("transposes", "fail")], extra=[unlisted])
+    check("a failed run outside its leg's list is NEW whatever an entry says, beside a known failure too",
+          (r["status"], un_f in r["failures"], un_f in r.get("verdict_named", ()), f"FAILED `{un_f}`: **NEW**" in out,
+           platform_known in out, f"`{un}`: passed" in out, rc),
+          ("FAIL", True, True, True, False, False, 1))
+    open(known_file, "w").write(entry_tn + zle_only)
+    r, (rc, out) = platform_run("pcf-unlisted-control", [pc_case("transposes", "fail")])
+    check("  the control: with no such run the known failure makes the unit KNOWN", (r["status"], platform_known in out, rc),
+          ("FAIL", True, 0))
+    open(known_file, "w").write(entry_tn + zle_only)
+    r, (rc, out) = platform_run("pcf-unlisted-pass", [pc_case("transposes", "fail")], extra=[pc_case("unlisted")])
+    check("  a passing run outside the list is unread beside the known failure: UNKNOWN, never KNOWN",
+          (r["status"], "a leg's own list did not select" in " ".join(r.get("unread_facts", [])), platform_known in out, rc),
+          ("FAIL", True, False, 2))
+    # E9's control: every listed test passed, and a run outside its leg's list failed: the failure is read, NEW, and
+    # fails the unit, exit 1, whatever the group's line says (its line reads UNKNOWN). Red before (9a12cc71): UNKNOWN,
+    # exit 2.
+    open(known_file, "w").write(zle_only)
+    r, (rc, out) = platform_run("pcf-e9", [pc_case("transposes")], extra=[unlisted])
+    check("E9's control: a readable failure outside its leg's list beside passing tests is NEW and fails the unit",
+          (r["status"], f"FAILED `{un_f}`: **NEW**" in out, platform_fail in out, rc), ("FAIL", True, True, 1))
+    # A known-failure entry that names a platform failure with its verdict after the name (`binary::test (TIMEOUT)`)
+    # names no test: the timeout reads NEW, and the entry is listed for removal as gone. The control is the test's own
+    # entry (the row "a listed platform test that timed out" above).
+    open(known_file, "w").write(f"macos\trunner\tomp-shell\t{tn} (TIMEOUT)\tthe host lacks a tool\n" + zle_only)
+    r, (rc, out) = platform_run("pcf-timeout-named-entry", [pc_case("transposes", "timeout")])
+    check("an entry naming a platform failure with its verdict is no entry of it: the timeout is NEW, the entry gone",
+          (r.get("verdict_named"), f"FAILED `{tn} (TIMEOUT)`: **NEW**" in out, f"`{tn} (TIMEOUT)`: no longer in its unit" in out,
+           platform_known in out, rc),
+          ([f"{tn} (TIMEOUT)"], True, True, False, 1))
+    # A listed test the report gives no verdict (pc.py's UNKNOWN: here a retry element alone on its case) is a failure
+    # its reader could not read: beside a known failure it reads UNKNOWN, never NEW, and the unit is UNKNOWN, exit 2;
+    # beside a NEW failure the unit fails, exit 1. The control is pcf-unlisted-control.
+    for entries, want, label in (
+            (entry_tn + zle_only, ([f"{on} (UNKNOWN)"], True, False, False, False, 2),
+             "a listed test the report gives no verdict is an unread failure, not NEW: beside a known failure, UNKNOWN"),
+            (zle_only, ([f"{on} (UNKNOWN)"], True, False, False, True, 1), "  and beside a NEW failure the unit fails")):
+        open(known_file, "w").write(entries)
+        r, (rc, out) = platform_run(f"pcf-no-verdict-{entries == zle_only}", [pc_case("transposes", "fail")], other="lone_error")
+        check(label, (r.get("unread_failures"), f"FAILED `{on} (UNKNOWN)`: UNKNOWN (its reader could not read" in out,
+                      f"FAILED `{on} (UNKNOWN)`: **NEW**" in out, platform_known in out, platform_fail in out, rc), want)
+
+    def two_partitions(name, p1_case, p2_extra=(), p2_list_exit="0"):
+        """Two partitions of the macOS head: leg 1 (partition 1/2) selects transposes and other, its report holding
+        P1_CASE for transposes; leg 2 (partition 2/2) selects p2 alone, and its report holds P2_EXTRA too (runs of
+        tests its own list does not select)."""
+        return platform_run(name, [], legs=[
+            (1, ["transposes", "other"], [[p1_case, pc_case("other")]], {"parts": 2}),
+            (2, ["p2"], [[pc_case("p2")] + list(p2_extra)], {"part": 2, "parts": 2, "list_exit": p2_list_exit})])
+
+    # A run of a test in another partition's leg (one its own list does not select) is no run of the test as the
+    # report counts it: its retries stand for no failure of the test, and its own failure or flaky pass is a failure
+    # of the run. Red before (9a12cc71): retries pooled by name made partition 2's flaky pass credit partition 1's
+    # failure. The control: the flaky pass in the test's own partition is KNOWN.
+    open(known_file, "w").write(flaky_entry + zle_only)
+    r, (rc, out) = two_partitions("pcf-partition-retry", failed_twice, [flaky_pass])
+    check("another partition's run of a test is none of its retries: its failure under a flaky entry is NEW",
+          ([x["outcome"] for x in r["retries"].get(tn, [])],
+           f"FAILED {t}: **NEW** (listed as `flaky: fails 1 of 2 upstream`, but no retry of its shape passed it" in out,
+           platform_known in out, rc),
+          (["fail"], True, False, 1))
+    r, (rc, out) = two_partitions("pcf-partition-retry-control", flaky_pass)
+    check("  the control: the flaky pass in the test's own partition is KNOWN",
+          ([x["outcome"] for x in r["retries"].get(tn, [])], platform_known in out, rc), (["pass"], True, 0))
+    # A leg the report rejected (its list failed: no results) gives no retry: its flaky pass of the test never stands
+    # for the test's failure in its own partition. Red before (9a12cc71): the reader took retries from any leg whose own
+    # list it could read, and the known flake read KNOWN, exit 0. The control is pcf-partition-retry-control.
+    r, (rc, out) = two_partitions("pcf-rejected-leg", failed_twice, [flaky_pass], p2_list_exit="1")
+    check("a rejected leg's flaky pass is no retry: the failure under its flaky entry is NEW, the partition unread",
+          ([x["outcome"] for x in r["retries"].get(tn, [])], platform_known in out,
+           "no test list for partition 2 of 2" in " ".join(r.get("unread_facts", [])), rc),
+          (["fail"], False, True, 1))
+    # A failed run of another partition's test beside a known failure (the test passed in its own partition): the unit
+    # FAILs, exit 1, and the test is no proof of a pass. Red before (9a12cc71): the test was listed, so the reader took
+    # no note of it, and the known failure made the unit KNOWN, exit 0. The control: the same partitions without it.
+    stray = pc_case("other", "fail")
+    open(known_file, "w").write(entry_tn + f"macos\trunner\tomp-shell\t{on}\tthe host lacks a tool\n" + zle_only)
+    r, (rc, out) = two_partitions("pcf-partition-stray", pc_case("transposes", "fail"), [stray])
+    check("a failed run of another partition's test fails the unit beside a known failure; its entry is not passed",
+          (r["status"], f"{on} (FAIL: a run outside its leg's test list)" in r["failures"], platform_known in out,
+           f"`{on}`: passed" in out, rc),
+          ("FAIL", True, False, False, 1))
+    r, (rc, out) = two_partitions("pcf-partition-stray-control", pc_case("transposes", "fail"))
+    check("  the control: without it the known failure makes the unit KNOWN, and the passing test's entry is listed as passed",
+          (r["status"], platform_known in out, f"`{on}`: passed" in out, rc), ("FAIL", True, True, 1))
+    # A partition that left nothing beside a known failure: what it held is unread, so the unit is UNKNOWN, exit 2,
+    # never KNOWN, and an entry of a test the results do not show is not listed as gone (it may be in that partition);
+    # beside a NEW failure the unit FAILs, exit 1, and its details show the unit's note. Red before (9a12cc71): KNOWN,
+    # exit 0, and the entry was listed as gone. The control: both partitions read, the known failure is KNOWN and the
+    # entry of a test no partition holds is gone.
+    missing = "omp-shell::zle_widgets_pty::missing"
+    gap_legs = [(1, ["transposes", "other"], [[pc_case("transposes", "fail"), pc_case("other")]], {"parts": 2}),
+                (2, ["missing"], [[]], {"part": 2, "parts": 2, "gone": True})]
+    for entries, want, label in (
+            (entry_tn + zle_only + f"macos\trunner\tomp-shell\t{missing}\tthe host lacks a tool\n",
+             ("FAIL", False, False, True, 2), "a partition that left nothing beside a known failure: UNKNOWN, the entry of a "
+                                              "test it may hold is not gone"),
+            (zle_only, ("FAIL", False, True, True, 1), "  and beside a NEW failure the unit fails, its details showing why")):
+        open(known_file, "w").write(entries)
+        r, (rc, out) = platform_run(f"pcf-gap-{entries == zle_only}", [], legs=gap_legs)
+        check(label, (r["status"], platform_known in out, f"(runner): FAIL: FAIL (1 failed" in out,
+                      "no test list for partition 2 of 2" in out and f"`{missing}`: no longer in" not in out, rc), want)
+    open(known_file, "w").write(entry_tn + zle_only + f"macos\trunner\tomp-shell\t{missing}\tthe host lacks a tool\n")
+    r, (rc, out) = platform_run("pcf-gap-control", [], legs=[gap_legs[0][:3] + ({"parts": 2},),
+                                                             (2, ["p2"], [[pc_case("p2")]], {"part": 2, "parts": 2})])
+    check("  the control: both partitions read, the known failure is KNOWN and the entry of a test neither holds is gone",
+          (platform_known in out, f"`{missing}`: no longer in its unit" in out, rc), (True, True, 1))
+    # A repeat a deadline stopped gives nothing: its flaky pass is no retry of the failure in the repeat before it, and
+    # the cut is unread. Red before (9a12cc71): the stopped repeat's flaky pass credited the failure, KNOWN, exit 0.
+    open(known_file, "w").write(flaky_entry + zle_only)
+    r, (rc, out) = platform_run("pcf-deadline", [], legs=[
+        (1, ["transposes", "other"], [[failed_twice, pc_case("other")], [flaky_pass, pc_case("other")]],
+         {"meta": "cancelled=deadline\n"})])
+    check("a repeat a deadline stopped is no retry: the failure before it is NEW under its flaky entry",
+          ([x["outcome"] for x in r["retries"].get(tn, [])], platform_known in out, r["status"], rc), (["fail"], False, "FAIL", 1))
+    # A pass whose test the report does not list is no proof of a pass: a known-failure entry of a test only a run
+    # outside its leg's list passed is not listed as passed (nor as gone: the results name it). Red before (9a12cc71):
+    # the entry was listed for removal as passed. The control is pcf-partition-stray-control's passed entry.
+    open(known_file, "w").write(entry_tn + zle_only + f"macos\trunner\tomp-shell\t{un}\tthe host lacks a tool\n")
+    r, (rc, out) = platform_run("pcf-pass-outside", [pc_case("transposes", "fail")], extra=[pc_case("unlisted")])
+    check("a pass outside its leg's list is no proof of a pass: its entry is not listed",
+          (f"`{un}`: passed" in out, f"`{un}`: no longer in" in out), (False, False))
+    # An open self-skip beside a known failure and a failure its reader could not read: the summary keeps the reader's
+    # note, which the unread failure refers to. Red before (9a12cc71): the note named only the self-skip. The control:
+    # with a `skips: ` entry for the self-skip, the unread failure's note is shown as before, and the self-skip reads
+    # KNOWN (before 4b081960's review the control did not check that, so a known_skip that matched nothing passed it).
+    sk = "omp-shell::zle_widgets_pty::sk"
+    skip_legs = [(1, ["transposes", "other", "sk"], [[pc_case("transposes", "fail"), pc_case("other", "lone_error"),
+                                                      pc_case("sk", "pass", "running 1 test\nskipped: no tty here\n")]])]
+    for entries, label, known in ((entry_tn + zle_only, "an open self-skip beside an unread failure keeps the reader's note", False),
+                                  (entry_tn + zle_only + f"macos\trunner\tomp-shell\t{sk}\tskips: no tty\tskipped: no tty\n",
+                                   "  the control: with the self-skip known, the note is shown as before, the skip KNOWN", True)):
+        open(known_file, "w").write(entries)
+        r, (rc, out) = platform_run(f"pcf-open-skip-{'skips' in entries}", [], legs=skip_legs)
+        check(label, ("its reader's note: " in out and "a shape nextest does not write" in out, platform_known in out,
+                      f"SKIPPED ITSELF `{sk}`: KNOWN (no tty)" in out, rc),
+              (True, False, known, 2))
+    # The summary shows a FAIL unit's note only where its reader could not read all of the report. The control for the
+    # note line: a FAIL unit its reader read whole shows no `(runner): FAIL:` line at all, whatever follows it.
+    open(known_file, "w").write(zle_only)
+    r, (rc, out) = platform_run("pcf-note-shown-control", [pc_case("transposes", "fail")])
+    check("  the control: a FAIL unit its reader read whole shows no note line",
+          ("(runner): FAIL:" in out, platform_fail in out, rc), (False, True, 1))
+    # The head build a report says is unusable reads no failure: the unit UNKNOWN beside a failure its legs read. Red
+    # before (9a12cc71): a build of another commit's failure read NEW, exit 1. The control is pcf-note-shown-control.
+    r, (rc, out) = platform_run("pcf-wrong-build", [pc_case("transposes", "fail")], build="b" * 40)
+    check("a failure from a build of another commit is not read: UNKNOWN, exit 2",
+          (r["status"], r["failures"], platform_fail in out, rc), ("UNKNOWN", [], False, 2))
+    # A test that failed in one repeat and is missing from another repeat's report, beside its known-failure entry:
+    # what the other repeat held is unread, so the unit is UNKNOWN, exit 2, never KNOWN. Red before (4b081960): KNOWN,
+    # exit 0 (the missing run was in the counts and nowhere unread). The control: the test failed in both repeats.
+    open(known_file, "w").write(entry_tn + zle_only)
+    for both, want in ((False, (False, "FAIL", True, 2)), (True, (True, "FAIL", False, 0))):
+        r, (rc, out) = platform_run(f"pcf-fail-missing-{both}", [], legs=[(1, ["transposes", "other"], [
+            [pc_case("transposes", "fail"), pc_case("other")],
+            [pc_case("transposes", "fail"), pc_case("other")] if both else [pc_case("other")]])])
+        check("a known failure missing from another repeat's report is UNKNOWN, never KNOWN" if not both
+              else "  the control: the known failure in both repeats is KNOWN",
+              (platform_known in out, r["status"], "missing from a repeat's report" in " ".join(r.get("unread_facts", [])), rc),
+              want)
+
+    def platform_legs(name, legs, repeat):
+        """platform_run over LEGS of REPEAT repeats."""
+        r = mac(pc_fixture(name, legs, repeat=repeat))
+        json.dump(r, open(os.path.join(res, "macos.json"), "w"))
+        return r, summary()
+
+    # A leg read for nothing (its meta.env malformed) is a gap of its partition: the failure its other leg read is
+    # read, NEW, exit 1. Red before (4b081960): the malformed leg left the group no test list, UNKNOWN, exit 2, the
+    # failure not named. The control for the gap: pcf-note-shown-control (the failure alone, NEW).
+    open(known_file, "w").write(zle_only)
+    first = (1, ["transposes", "other"], [[pc_case("transposes", "fail"), pc_case("other")]], {"count": 1})
+    r, (rc, out) = platform_legs("pcf-split-malformed", [first, (2, ["transposes", "other"], [[pc_case("transposes"), pc_case("other")]],
+                                                                 {"offset": 1, "count": 1, "meta": "x=1\nx=2\n"})], 2)
+    check("a split partition's malformed leg: the other leg's failure is read, NEW, exit 1",
+          (r["status"], tn in r["failures"], f"FAILED {t}: **NEW**" in out, rc), ("FAIL", True, True, 1))
+    # A split partition's leg whose list selects a test more (p2), which failed there: the leg is read, so its failure
+    # of a test its own list selects is that test's failure (never one outside the list), NEW, exit 1, and the test is
+    # named (list-differs), unread in the repeat of the leg whose list did not select it; no repeat is a gap. Red before
+    # (1880d03b): the leg was read for nothing, its repeat a gap, UNKNOWN, exit 2, the failure lost. The control: p2
+    # passed there, so no failure is read, and p2 is unread (UNKNOWN), still named.
+    for p2, want in (("fail", ("FAIL", [f"{zle}::p2"], 1, False, True)),
+                     ("pass", ("UNKNOWN", [f"{zle}::p2 (UNKNOWN)"], 2, False, True))):
+        r, (rc, out) = platform_legs(f"pcf-split-differs-{p2}", [
+            (1, ["transposes", "other"], [[pc_case("transposes"), pc_case("other")]], {"count": 1}),
+            (2, ["transposes", "other", "p2"], [[pc_case("transposes"), pc_case("other"), pc_case("p2", p2)]],
+             {"offset": 1, "count": 1})], 2)
+        check("a split partition's leg whose list selects a test more, failed there: the failure read, NEW, the test named"
+              if p2 == "fail" else "  the control: that test passed there: no failure read, the test unread and named",
+              (r["status"], [f for f in r["failures"] if "p2" in f], rc,
+               "a partition left no JUnit report for repeat 2" in r.get("unread_facts", []),
+               any("test lists select 1 test(s) differently" in f and f.endswith(f"{zle} p2")
+                   for f in r.get("unread_facts", []))), want)
+    # A failed case with a flaky attempt beside its <failure> (nextest's flaky-fail): its last attempt passed, and
+    # nextest keeps that attempt's output at testcase level as a passing attempt's (nextest-runner junit.rs), so it is
+    # read as a flaky case's last attempt is: a skip it printed reads skip, NEW, never KNOWN under a flaky entry; a pass
+    # is KNOWN under one, NEW under none. An attempt that left no output is unread (its failure too), and one with a
+    # skip line the summary does not read is unread in facts: never KNOWN. Red before (1880d03b): evaluate kept no
+    # output of a failed case, so every flaky-fail was unread, UNKNOWN, exit 2, under no entry too. Red before that
+    # (4b081960): the attempt read as a pass from no output, KNOWN, exit 0. The control of the skip is pcf5 (the same
+    # skip on a flaky case reads skip, NEW).
+    for label, entries, said, want in (
+            ("a flaky-fail whose last attempt printed a skip: its retry reads skip, NEW, never KNOWN", flaky_entry,
+             "skipped: no API here\n", (False, None, False, True, 1)),
+            ("a flaky-fail whose last attempt passed, under a flaky entry: KNOWN", flaky_entry, None,
+             (True, None, False, False, 0)),
+            ("  the same under no entry: NEW", "", None, (False, None, False, True, 1)),
+            ("a flaky-fail whose last attempt left no output: unread, never KNOWN", flaky_entry, "",
+             (False, [tn], True, False, 2)),
+            ("a flaky-fail whose last attempt printed a skip line the summary does not read: never KNOWN", flaky_entry,
+             "running 1 test\nthe host let us skip the rest\n", (False, None, True, False, 2))):
+        open(known_file, "w").write(entries + zle_only)
+        r, (rc, out) = platform_run(f"pcf-flaky-fail-{len(label)}", [pc_case("transposes", "flakyfail", said)])
+        check(label, (platform_known in out, r.get("unread_failures"), "nextest's flaky failure" in r["note"],
+                      f"FAILED {t}: **NEW**" in out, rc), want)
+    # nextest's flaky failure is read from its <failure>'s type, `flaky failure` (junit.rs), never from a count of
+    # elements. A <failure> whose type and retry elements do not match that keeps its failure and reads no retry: a
+    # junit-shape fact, and the failure unread, never KNOWN, exit 2. Its output is whole only in one <system-out> and
+    # one <system-err>: with either taken out, the one left is not the last attempt's whole output (a skip there is not
+    # in it), so the failure is unread, exit 2. Red before (17545b0d): the type with its <flakyFailure> taken out read a
+    # plain failure, KNOWN under an entry of the test, exit 0; a <flakyFailure> beside a <failure> of another type read
+    # as a flaky failure, KNOWN under a flaky entry, exit 0; a flaky failure whose <system-err> was taken out read its
+    # <system-out> as the last attempt's output, KNOWN, exit 0. The controls: nextest's flaky failure with each flaky
+    # tag and both wrappers, KNOWN under a flaky entry, exit 0; whole with no output, unread, exit 2, and no junit-shape
+    # fact; with its skip on <system-err> kept, it reads skip, NEW, exit 1.
+    flaky_failure = '<failure type="flaky failure" message="passed on a retry"/>'
+    flaky_attempt = '<flakyFailure type="test failure with exit code 101" message="no end within 30s"/>'
+    flaky_error = '<flakyError type="test abort" message="aborted"/>'
+    plain_failure = '<failure type="test failure with exit code 101" message="left 1, right 2"/>'
+    ran_ok = "<system-out>running 1 test\ntest transposes ... ok\n</system-out>"
+    no_err = "<system-err></system-err>"
+
+    def nx_case(inner, name="transposes"):
+        """One <testcase> of zle_widgets_pty holding INNER as written."""
+        return f'<testcase classname="{zle}" name="{name}" time="1">{inner}</testcase>'
+
+    def shaped(r):
+        """Whether R's facts name a case nextest does not write so: retries that do not match its failure, or other
+        than one <system-out> and one <system-err>."""
+        return any("retries do not match its failure" in f or "writes one of each or neither" in f
+                   for f in r.get("unread_facts", []))
+
+    for row, (label, entries, case, want) in enumerate((
+            ("nextest's flaky failure with both wrappers, under a flaky entry: KNOWN", flaky_entry,
+             nx_case(flaky_failure + flaky_attempt + ran_ok + no_err), (True, None, False, 0)),
+            ("  the same with a <flakyError>: KNOWN", flaky_entry, nx_case(flaky_failure + flaky_error + ran_ok + no_err),
+             (True, None, False, 0)),
+            ("a <failure> of type `flaky failure` with its <flakyFailure> taken out, no output, under an entry of the "
+             "test: never KNOWN", entry_tn, nx_case(flaky_failure), (False, [tn], True, 2)),
+            ("  the same with its output: never KNOWN", entry_tn, nx_case(flaky_failure + ran_ok + no_err),
+             (False, [tn], True, 2)),
+            ("  the control: the flaky failure whole with no output, under that entry: unread", entry_tn,
+             nx_case(flaky_failure + flaky_attempt), (False, [tn], False, 2)),
+            ("a <flakyFailure> beside a <failure> of another type, under a flaky entry: never KNOWN", flaky_entry,
+             nx_case(plain_failure + flaky_attempt + ran_ok + no_err), (False, [tn], True, 2)),
+            ("a flaky failure whose <system-err> (a skip) is taken out, under a flaky entry: never KNOWN", flaky_entry,
+             nx_case(flaky_failure + flaky_attempt + ran_ok), (False, [tn], True, 2)),
+            ("a flaky failure whose <system-out> is taken out, under a flaky entry: never KNOWN", flaky_entry,
+             nx_case(flaky_failure + flaky_attempt + "<system-err>a warning\n</system-err>"), (False, [tn], True, 2)),
+            ("  the control: that skip kept on <system-err>: it reads skip, NEW", flaky_entry,
+             nx_case(flaky_failure + flaky_attempt + ran_ok + "<system-err>skipped: no API here\n</system-err>"),
+             (False, None, False, 1)))):
+        open(known_file, "w").write(entries + zle_only)
+        r, (rc, out) = platform_run(f"pcf-ff-type-{row}", [case])
+        check(label, (platform_known in out, r.get("unread_failures"), shaped(r), rc), want)
+    # A run outside its leg's list reads NEW whatever its last attempt printed, and a flaky failure there whose last
+    # attempt left no output read whole is named in facts too. Red before (17545b0d): NEW, the blind attempt named
+    # nowhere. The control: the same run with its output, NEW, nothing named.
+    open(known_file, "w").write(flaky_entry + zle_only)
+    for row, (label, inner, want) in enumerate((
+            ("a flaky failure outside its leg's list whose last attempt left no output: NEW, the attempt named",
+             flaky_failure + flaky_attempt, ("FAIL", True, 1)),
+            ("  the control: the same with its output: NEW, nothing named",
+             flaky_failure + flaky_attempt + "<system-out>running 1 test\ntest stray ... ok\n</system-out>" + no_err,
+             ("FAIL", False, 1)))):
+        r, (rc, out) = platform_run(f"pcf-ff-outside-{row}", [pc_case("transposes")], extra=[nx_case(inner, "stray")])
+        check(label, (r["status"], any("last attempt passed" in f and f"{zle}::stray" in f for f in r.get("unread_facts", [])),
+                      rc), want)
+    # A failed case's <system-out> and <system-err> hold its output, never its result: two of either in the case are a
+    # junit-shape fact, and its failure stands: NEW, exit 1, named, in the production plan of three partitions; under an
+    # entry of the test it is never KNOWN, exit 2, and neither entry of a passing test beside it is listed. Red before
+    # (17545b0d): the case read ERROR, its failure unread, UNKNOWN, exit 2. The controls: the case as nextest writes it
+    # (one of each): NEW, exit 1; under the entry KNOWN, the passing test's two entries listed, exit 1.
+    def three_parts(failed):
+        """The three partitions' legs: partition 1 runs transposes (its case FAILED) and other, 2 runs u2, 3 runs u3."""
+        own = {1: ["transposes", "other"], 2: ["u2"], 3: ["u3"]}
+        return [(p, tests, [[failed, pc_case("other")] if p == 1 else [pc_case(x) for x in tests]],
+                 {"part": p, "parts": 3, "list_text": pc._list([(zle, x) for x in tests], (),
+                                                               [(zle, x) for q, xs in own.items() if q != p for x in xs])})
+                for p, tests in own.items()]
+
+    other_entries = (f"macos\trunner\tomp-shell\t{on}\tthe host lacks a tool\n"
+                     f"macos\trunner\tomp-shell\t{on}\tskips: no tty\tskipped: no tty\n")
+    for row, (label, entries, wrappers, want) in enumerate((
+            ("the control: a failed case as nextest writes it: NEW", "", "<system-out>a</system-out>" + no_err,
+             ("FAIL", True, False, False, False, 1)),
+            ("a failed case with two <system-out>: NEW", "", "<system-out>a</system-out><system-out>b</system-out>" + no_err,
+             ("FAIL", True, True, False, False, 1)),
+            ("a failed case with two <system-err>: NEW", "", "<system-out>a</system-out><system-err>b</system-err>"
+                                                              "<system-err>c</system-err>", ("FAIL", True, True, False, False, 1)),
+            ("  the control under an entry of the test: KNOWN, the passing test's entries listed", entry_tn + other_entries,
+             "<system-out>a</system-out>" + no_err, ("FAIL", False, False, True, True, 1)),
+            ("a failed case with two <system-out> under an entry of the test: never KNOWN, no entry listed",
+             entry_tn + other_entries, "<system-out>a</system-out><system-out>b</system-out>" + no_err,
+             ("FAIL", False, True, False, False, 2)))):
+        open(known_file, "w").write(entries + zle_only)
+        r, (rc, out) = platform_run(f"pcf-wrappers-{row}", [], legs=three_parts(nx_case(plain_failure + wrappers)))
+        check(label, (r["status"], f"FAILED {t}: **NEW**" in out, shaped(r), f"`{on}`: passed" in out,
+                      f"`{on}`: ran without skipping itself" in out, rc), want)
+    # A test's ignored is its own #[ignore], the same in every list of one build: two partitions' lists that leave k to
+    # the third as a test that runs, and the third's that holds it ignored, are a list-differs fact naming k, so the row
+    # is never PASS, exit 2, and beside a failure it reads, FAIL, exit 1, the fact named. Red before (17545b0d): PASS,
+    # exit 0 (the ignored holder cleared the orphan check). The controls: every list holds k ignored, or k runs in the
+    # third and passed: PASS, exit 0.
+    def k_parts(held, fail=False):
+        """The three partitions' legs: partition p runs up (u1 FAILED with FAIL), and HELD(p) says how its list holds k:
+        runs (it ran, passed), ignored, else (another partition's) or else-ignored (an ignored one of another)."""
+        legs = []
+        for p in (1, 2, 3):
+            how = held(p)
+            tests = [f"u{p}"] + (["k"] if how == "runs" else [])
+            rest = [f"u{q}" for q in (1, 2, 3) if q != p]
+            legs.append((p, tests, [[pc_case(x, "fail" if fail and x == "u1" else "pass") for x in tests]],
+                         {"part": p, "parts": 3, "ignored": ["k"] if how == "ignored" else [],
+                          "list_text": pc._list([(zle, x) for x in tests], [(zle, "k")] if how == "ignored" else (),
+                                                [(zle, x) for x in rest] + ([(zle, "k")] if how == "else" else []),
+                                                [(zle, "k")] if how == "else-ignored" else ())}))
+        return legs
+
+    torn = lambda p: "ignored" if p == 3 else "else"
+    open(known_file, "w").write(zle_only)
+    for row, (label, legs, want) in enumerate((
+            ("two lists leave k to the third as a test that runs, the third holds it ignored: UNKNOWN", k_parts(torn),
+             ("UNKNOWN", True, 2)),
+            ("  the same beside a failure it reads: FAIL, the disagreement named", k_parts(torn, fail=True),
+             ("FAIL", True, 1)),
+            ("  the control: every list holds k ignored: PASS", k_parts(lambda p: "ignored" if p == 3 else "else-ignored"),
+             ("PASS", False, 0)),
+            ("  the control: k runs in the third and passed: PASS", k_parts(lambda p: "runs" if p == 3 else "else"),
+             ("PASS", False, 0)))):
+        r, (rc, out) = platform_run(f"pcf-ignored-{row}", [], legs=legs)
+        check(label, (r["status"], any("as ignored in one list and not in another" in f and f"{zle} k (ignored in leg 3; "
+                                       "not in leg 1, 2)" in f for f in r.get("unread_facts", [])), rc), want)
+    # A pass's output is whole only in one <system-out> and one <system-err>: with the <system-err> that held its
+    # recognised skip taken out, the pass is unread (UNKNOWN, exit 2) and neither entry of the test is listed. Red
+    # before (17545b0d): its <system-out> read as its whole output, so it ran without skipping itself: KNOWN, and both
+    # entries listed to remove, exit 1. The control: the skip kept, the self-skip KNOWN under its skips: entry, exit 0,
+    # neither entry listed.
+    ns_out = "running 1 test\ntest ns ... ok\n"
+    ns_two = (f"macos\trunner\tomp-shell\t{zle}::ns\tskips: no tty\tskipped: no tty\n"
+              f"macos\trunner\tomp-shell\t{zle}::ns\tthe host lacks a tool\n")
+    open(known_file, "w").write(ns_two + zle_only)
+    for row, (label, err, want) in enumerate((
+            ("  the control: a pass with its skip on <system-err>: KNOWN, neither entry listed",
+             "<system-err>skipped: no tty\n</system-err>", ("UNKNOWN", [], False, False, True, 0)),
+            ("a pass whose <system-err> (its skip) is taken out: unread, neither entry listed", "",
+             ("UNKNOWN", [f"{zle}::ns"], False, False, False, 2)))):
+        r, (rc, out) = platform_run(f"pcf-capture-{row}", [pc_case("transposes")],
+                                    extra=[], legs=[(1, ["transposes", "other", "ns"],
+                                                     [[pc_case("transposes"), pc_case("other"),
+                                                       nx_case(f"<system-out>{ns_out}</system-out>{err}", "ns")]])])
+        check(label, (r["status"], r.get("unread_output"), f"`{zle}::ns`: passed" in out,
+                      f"`{zle}::ns`: ran without skipping itself" in out, platform_known in out, rc), want)
+    # A test held twice in one repeat whose last case failed: an unread failure as when the last case passed (pcf-twice),
+    # UNKNOWN, exit 2, never NEW. Red before (4b081960): NEW, exit 1. The control: pcf-note-shown-control (one failed
+    # case, NEW).
+    open(known_file, "w").write(zle_only)
+    r, (rc, out) = platform_run("pcf-twice-fail-last", [pc_case("transposes") + pc_case("transposes", "fail")])
+    check("a test held twice in one repeat, its last case failed: an unread failure, never NEW",
+          (r["status"], r.get("unread_failures"), f"FAILED {t}: **NEW**" in out, rc), ("UNKNOWN", [f"{tn} (UNKNOWN)"], False, 2))
+    # Round 6 (the review of 00415706). A split partition's leg whose list differs and whose deadline cut it: the leg is
+    # read, so its cut is the group's, and the other leg's failure stands beside it, NEW, exit 1. Red before (00415706):
+    # the report read as not holding together (a cut not named), UNKNOWN, exit 2, no failure. The control is
+    # pcf-split-malformed (a gap, no cut).
+    r, (rc, out) = platform_legs("pcf-split-differs-cut", [first, (2, ["transposes", "other", "p2"],
+                                                                   [[pc_case("transposes"), pc_case("other"), pc_case("p2")]],
+                                                                   {"offset": 1, "count": 1, "meta": "cancelled=deadline\n"})], 2)
+    check("a split partition's leg whose list differs, cut by its deadline: the other leg's failure is read, NEW, exit 1",
+          (r["status"], tn in r["failures"], f"FAILED {t}: **NEW**" in out, rc), ("FAIL", True, True, 1))
+    # A split partition's second leg whose list.json is no object (`[]`): its list cannot be read, so the first leg's
+    # failure reads NEW, exit 1. Red before (00415706): pc.py raised AttributeError and wrote no report at all.
+    r, (rc, out) = platform_legs("pcf-list-shape", [first, (2, ["transposes", "other"], [[pc_case("transposes"), pc_case("other")]],
+                                                            {"offset": 1, "count": 1, "list_text": "[]"})], 2)
+    check("a split partition's leg whose list.json is no object: the other leg's failure is read, NEW, exit 1",
+          (r["status"], tn in r["failures"], f"FAILED {t}: **NEW**" in out, rc), ("FAIL", True, True, 1))
+    # Two partitions whose lists share a test (other): it is no partition's, so it is an unread failure (UNKNOWN,
+    # named); its run that failed in partition 2 is a failure of the run, NEW, beside the known failure of transposes,
+    # exit 1. Red before (00415706): no test list, UNKNOWN, exit 2, no failure read. The control is
+    # pcf-partition-stray-control (disjoint lists).
+    open(known_file, "w").write(entry_tn + zle_only)
+    r, (rc, out) = platform_run("pcf-shared", [], legs=[
+        (1, ["transposes", "other"], [[pc_case("transposes", "fail"), pc_case("other")]], {"parts": 2, "run_exit": "100"}),
+        (2, ["other", "p2"], [[pc_case("other", "fail"), pc_case("p2")]], {"part": 2, "parts": 2, "run_exit": "100"})])
+    check("partitions that share a test: its failed run is NEW beside a known failure, the shared test unread",
+          (r["status"], f"{on} (FAIL: a test two partitions' lists hold)" in r["failures"],
+           f"{on} (UNKNOWN)" in r.get("unread_failures", []), platform_known in out, rc), ("FAIL", True, True, False, 1))
+    # A JUnit report that declares more tests than it holds: what it holds is not all the run did, so the unit is
+    # UNKNOWN, named, never PASS. Red before (00415706): PASS. The control: the counts as nextest writes them, PASS.
+    open(known_file, "w").write(zle_only)
+    for attrs, want in (({"tests": "3"}, ("UNKNOWN", True)), (None, ("PASS", False))):
+        r, (rc, out) = platform_run(f"pcf-declared-{bool(attrs)}", [], legs=[
+            (1, ["transposes", "other"], [[pc_case("transposes"), pc_case("other")]], {"suite_attrs": attrs})])
+        check("a JUnit report that declares 3 tests and holds 2: UNKNOWN, named" if attrs
+              else "  the control: the counts as nextest writes them read PASS",
+              (r["status"], "declares 3 tests and holds 2" in " ".join(r.get("unread_facts", []))), want)
+    # nextest's exit 137 beside a known failure: the exit says the run did more than its report shows, so the unit is
+    # UNKNOWN, exit 2, never KNOWN. Red before (00415706): KNOWN, exit 0. The control: exit 100 beside it is KNOWN.
+    open(known_file, "w").write(entry_tn + zle_only)
+    for exit_, want in (("137", (False, True, 2)), ("100", (True, False, 0))):
+        r, (rc, out) = platform_run(f"pcf-exit-{exit_}-known", [], legs=[
+            (1, ["transposes", "other"], [[pc_case("transposes", "fail"), pc_case("other")]], {"run_exit": exit_})])
+        check("nextest's exit 137 beside a known failure: UNKNOWN, never KNOWN" if exit_ == "137"
+              else "  the control: exit 100 beside it is KNOWN",
+              (platform_known in out, "nextest exited '137'" in " ".join(r.get("unread_facts", [])), rc), want)
+    # A leg whose meta.env names no nextest exit (leg.sh writes it before it copies the JUnit report): UNKNOWN, named.
+    # Red before (00415706): PASS. The control is pcb-clean (exit 0).
+    open(known_file, "w").write(zle_only)
+    r, (rc, out) = platform_run("pcf-no-exit", [], legs=[
+        (1, ["transposes", "other"], [[pc_case("transposes"), pc_case("other")]], {"run_exit": None})])
+    check("a leg whose meta.env names no nextest exit: UNKNOWN, named",
+          (r["status"], "leg 1: its meta.env names no nextest exit" in r.get("unread_facts", []), rc), ("UNKNOWN", True, 2))
+    # A run outside the list held twice in one repeat beside a known failure: unread whatever its cases read, under a
+    # name of its own (`binary::test (STATUS: why, held twice in one repeat)`), so the unit is UNKNOWN, exit 2: never
+    # KNOWN (its last case skipped), never NEW (its last case failed). Red before (00415706): KNOWN, exit 0 (the skipped
+    # case dropped the run), and NEW, exit 1. The control is pcf-unlisted-control (no such run, KNOWN).
+    open(known_file, "w").write(entry_tn + zle_only)
+    for first_kind, last in (("fail", "skip"), ("pass", "fail")):
+        r, (rc, out) = platform_run(f"pcf-unlisted-twice-{last}", [pc_case("transposes", "fail")],
+                                    extra=[pc_case("unlisted", first_kind), pc_case("unlisted", last)])
+        check(f"a run outside the list held twice, its last case {'skipped' if last == 'skip' else 'failed'}: unread beside a "
+              "known failure, never KNOWN or NEW",
+              (r["status"], any(f.startswith(un + " (") and f.endswith(", held twice in one repeat)")
+                                for f in r.get("unread_failures", [])), platform_known in out,
+               f"FAILED `{un_f}`: **NEW**" in out, rc), ("FAIL", True, False, False, 2))
+    # A run outside the list that could not start (an <error>, nextest's execution failure) beside a known failure: no
+    # failure of its test is read, so it is unread under its own name, and the unit is UNKNOWN, exit 2, never NEW. The
+    # control is pcf-unlisted (a failed run outside the list: NEW, exit 1).
+    r, (rc, out) = platform_run("pcf-unlisted-error", [pc_case("transposes", "fail")], extra=[pc_case("unlisted", "error")])
+    un_e = f"{un} (ERROR: a run outside its leg's test list)"
+    check("a run outside the list that could not start: unread beside a known failure, never NEW",
+          (r["status"], un_e in r.get("unread_failures", []), f"FAILED `{un_e}`: **NEW**" in out, platform_known in out, rc),
+          ("FAIL", True, False, False, 2))
+    # A test its own partition passed that another partition's report holds twice (failed, then passed): no proof of a
+    # pass, so its known-failure entry is not listed as passed. Red before (00415706): listed for removal as passed. The
+    # control is pcf-partition-stray-control (the passing test's entry listed as passed).
+    open(known_file, "w").write(entry_tn + f"macos\trunner\tomp-shell\t{on}\tthe host lacks a tool\n" + zle_only)
+    r, (rc, out) = platform_run("pcf-partition-twice", [], legs=[
+        (1, ["transposes"], [[pc_case("transposes", "fail"), pc_case("other", "fail"), pc_case("other")]], {"parts": 2}),
+        (2, ["other"], [[pc_case("other")]], {"part": 2, "parts": 2})])
+    check("a test another partition holds twice (failed, then passed) is no proof of a pass: its entry is not listed",
+          (f"`{on}`: passed" in out, any(f.startswith(on + " (") for f in r.get("unread_failures", []))), (False, True))
+    # A test that passed whole beside something its reader did not read (its JUnit report declares one failure more than
+    # it holds; a pass outside its leg's list): neither of its entries is listed for removal, since what was not read may
+    # hold a case of it. Red before (a13cf09d): both were listed beside a count gap. The control: the same report with
+    # its counts as nextest writes them, and nothing outside the list, lists both (an entry listed for removal is exit 1).
+    open(known_file, "w").write(entry_tn + f"macos\trunner\tomp-shell\t{on}\tthe host lacks a tool\n"
+                                + f"macos\trunner\tomp-shell\t{on}\tskips: no tty\tskipped: no tty\n" + zle_only)
+    for label, extra, more, want in (
+            ("its JUnit report declares one failure more than it holds", [], {"suite_attrs": {"failures": "2"}},
+             (False, False, "FAIL", 2)),
+            ("a pass outside its leg's list", [pc_case("unlisted")], {}, (False, False, "FAIL", 2)),
+            (None, [], {}, (True, True, "FAIL", 1))):
+        r, (rc, out) = platform_run(f"pcf-whole-{len(extra)}-{bool(more)}-{label is None}", [], legs=[
+            (1, ["transposes", "other"], [[pc_case("transposes", "fail"), pc_case("other")] + extra], more)])
+        check(f"a test that passed whole beside what its reader did not read ({label}): neither of its entries is listed"
+              if label else "  the control: with nothing unread both entries of the test are listed",
+              (f"`{on}`: passed" in out, f"`{on}`: ran without skipping itself" in out, r["status"], rc), want)
+    # The same beside a pass whose output was not kept (an empty <system-out>): it may hide a skip, so neither entry of
+    # the test that passed whole is listed. Red before (cf5f34cf): both listed. The control: that pass with libtest's
+    # own output, both listed.
+    for quiet, want in ((pc_case("quiet", out=""), (False, False, "FAIL", 2)), (pc_case("quiet"), (True, True, "FAIL", 1))):
+        r, (rc, out) = platform_run(f"pcf-whole-quiet-{want[0]}", [], legs=[
+            (1, ["transposes", "other", "quiet"], [[pc_case("transposes", "fail"), pc_case("other"), quiet]])])
+        check("a test that passed whole beside a pass whose output was not kept: neither of its entries is listed"
+              if not want[0] else "  the control: that pass with its output kept, both entries of the test are listed",
+              (f"`{on}`: passed" in out, f"`{on}`: ran without skipping itself" in out, r["status"], rc), want)
+    # A pass whose <system-out> holds an element (no shape quick-junit writes) with a skip line after it: the report is
+    # not read whole (junit-shape), so neither entry of the test is listed for removal. Red before (cf5f34cf): the
+    # element hid the skip line, and both entries were listed (as passed, and as ran without skipping itself). The
+    # control: the same output with no element and no skip line, both listed.
+    for odd in (True, False):
+        said = "running 1 test\n" + ("<i/>skipped: no tty\n" if odd else "")
+        r, (rc, out) = platform_run(f"pcf-inner-{odd}", [], legs=[(1, ["transposes", "other"], [[
+            pc_case("transposes", "fail"),
+            f'<testcase classname="{zle}" name="other" time="1"><system-out>{said}</system-out><system-err></system-err></testcase>']])])
+        check("a pass whose output holds an element before its skip line: neither entry of it is listed" if odd
+              else "  the control: its output with no element, both entries of it are listed",
+              (f"`{on}`: passed" in out, f"`{on}`: ran without skipping itself" in out, rc), (not odd, not odd, 2 if odd else 1))
+
+    def platform_spoilt(name, legs, path, spoil):
+        """platform_run over LEGS (pc_fixture's), the artifact at PATH (under the run's folder) first rewritten by SPOIL."""
+        root = pc_fixture(name, legs)
+        f = os.path.join(root, path)
+        write(f, spoil(open(f, encoding="utf-8").read()))
+        r = mac(root)
+        json.dump(r, open(os.path.join(res, "macos.json"), "w"))
+        return r, summary()
+
+    # A fault reading one leg's report that is no parse error (its XML declaration names an encoding Python has no codec
+    # for: LookupError) leaves that leg unread alone: the other leg's failure stands, NEW, exit 1. Red before
+    # (cf5f34cf): the fault left the reader, and every platform row read UNKNOWN with no failure, exit 2. The control:
+    # a report cut short (an XML syntax error), read so before.
+    open(known_file, "w").write(zle_only)
+    for label, spoil in (("a leg's report whose XML declaration names an encoding Python has no codec for",
+                          lambda x: '<?xml version="1.0" encoding="bogus"?>' + x),
+                         ("  the control: a leg's report cut short", lambda x: x[:-6])):
+        r, (rc, out) = platform_spoilt(f"pcf-fault-{len(label)}", [
+            (1, ["transposes"], [[pc_case("transposes", "fail")]], {"parts": 2}),
+            (2, ["other"], [[pc_case("other")]], {"part": 2, "parts": 2})],
+            os.path.join("pc-results-macos-head-user-2", "junit.xml"), spoil)
+        check(f"{label}: the other leg's failure stands, NEW",
+              (r["status"], tn in r["failures"], f"FAILED {t}: **NEW**" in out, rc), ("FAIL", True, True, 1))
+    # A test each partition's test list leaves to another partition: no partition ran it, so the platform row is never
+    # PASS (partition-orphan), exit 2. Red before (cf5f34cf): PASS, exit 0. The control: partition 3 owns it, PASS.
+    for owned in (False, True):
+        legs = []
+        for p, mine in ((1, "transposes"), (2, "other"), (3, "third")):
+            runs = [mine] + (["orphan"] if p == 3 and owned else [])
+            rest = [x for x in ("transposes", "other", "third", "orphan") if x not in runs]
+            legs.append((p, runs, [[pc_case(x) for x in runs]],
+                         {"part": p, "parts": 3, "list_text": pc._list([(zle, x) for x in runs], (), [(zle, x) for x in rest])}))
+        r, (rc, out) = platform_run(f"pcf-orphan-{owned}", [], legs=legs)
+        check("  the control: partition 3 owns the test, PASS" if owned
+              else "a test each partition's list leaves to another: no partition ran it, UNKNOWN",
+              (r["status"], any(f.startswith("1 test(s) each partition's test list leaves to another partition")
+                                and f.endswith(f"{zle} orphan") for f in r.get("unread_facts", [])), rc),
+              ("PASS", False, 0) if owned else ("UNKNOWN", True, 2))
+    # A test that failed once and passed on its retry (FLAKY) in one repeat, absent from the next repeat's report: the
+    # failure read stands, NEW, exit 1, and the absent repeat stays unread (beside a flaky entry: never KNOWN, exit 2).
+    # Red before (cf5f34cf): the absent repeat outranked the flaky one, and the test was an unread failure, exit 2. The
+    # control: a test that passed in one repeat and is absent from the next is unread, exit 2.
+    for label, first, entries, want in (
+            ("a flaky repeat beside a repeat whose report lacks the test: the failure read, NEW", flaky_pass, zle_only,
+             ("FAIL", True, False, True, False, 1)),
+            ("  beside a flaky entry: never KNOWN", flaky_pass, flaky_entry + zle_only, ("FAIL", True, False, False, False, 2)),
+            ("  the control: a pass beside a repeat whose report lacks the test is unread", pc_case("transposes"), zle_only,
+             ("UNKNOWN", False, False, False, False, 2))):
+        open(known_file, "w").write(entries)
+        r, (rc, out) = platform_run(f"pcf-flaky-absent-{len(label)}", [], legs=[
+            (1, ["transposes", "other"], [[first, pc_case("other")], [pc_case("other")]])])
+        check(label, (r["status"], tn in r["failures"], tn in r.get("unread_failures", []), f"FAILED {t}: **NEW**" in out,
+                      platform_known in out, rc), want)
+    # A plain failure in one repeat beside nextest's flaky-fail in another whose last attempt left no output: the
+    # plain failure is read, NEW, exit 1, and the blind repeat stays unread in facts. Red before (cf5f34cf): the blind
+    # repeat made the whole test unread, exit 2. The control: that flaky-fail alone is unread, exit 2.
+    open(known_file, "w").write(zle_only)
+    for label, cases, want in (
+            ("a plain failure beside a repeat of nextest's flaky-fail with no output: the failure read, NEW",
+             [pc_case("transposes", "fail"), pc_case("transposes", "flakyfail", "")], ("FAIL", False, True, True, 1)),
+            ("  the control: that flaky-fail alone is unread", [pc_case("transposes", "flakyfail", "")],
+             ("UNKNOWN", True, True, False, 2))):
+        r, (rc, out) = platform_run(f"pcf-fail-blind-{len(cases)}", cases)
+        check(label, (r["status"], tn in r.get("unread_failures", []),
+                      any("last attempt passed" in f for f in r.get("unread_facts", [])), f"FAILED {t}: **NEW**" in out, rc), want)
+    # Two legs of one partition whose lists run and ignore the same tests, one leaving an unrelated test (u) to another
+    # partition where the other gives it another reason: no list differs, so the later leg's failure is read, NEW, exit 1,
+    # and no test is named. Red before (a6e8a2c4): the later leg was read for nothing, UNKNOWN, exit 2. The control: its
+    # list runs a test more (p2), which is named (list-differs); the failure of a test both lists select still stands.
+    open(known_file, "w").write(zle_only)
+    mine, u = [(zle, "transposes"), (zle, "other")], [(zle, "u")]
+    for more, want in (([], ("FAIL", True, True, 1, False)), (["p2"], ("FAIL", True, True, 1, True))):
+        r, (rc, out) = platform_legs(f"pcf-reason-{len(more)}", [
+            (1, ["transposes", "other"], [[pc_case("transposes"), pc_case("other")]],
+             {"count": 1, "parts": 2, "list_text": pc._list(mine, (), u).replace('"reason": "partition"', '"reason": "string"')}),
+            (2, ["transposes", "other"] + more, [[pc_case("transposes", "fail"), pc_case("other")] + [pc_case(x) for x in more]],
+             {"offset": 1, "count": 1, "parts": 2, "list_text": pc._list(mine + [(zle, x) for x in more], (), u)}),
+            (3, ["u"], [[pc_case("u")], [pc_case("u")]], {"part": 2, "parts": 2, "count": 2, "list_text": pc._list(u, (), mine)})], 2)
+        check("  the control: the later leg's list runs a test more: that test named, the failure still NEW" if more
+              else "a split partition's legs whose lists differ only in why a test is not run: the later leg's failure read, NEW",
+              (r["status"], tn in r["failures"], f"FAILED {t}: **NEW**" in out, rc,
+               any("test lists select" in f for f in r.get("unread_facts", []))), want)
+    # A report holding a suite nextest does not write (one with no name and no case) beside passing tests: not read
+    # whole, UNKNOWN, exit 2. Red before (a6e8a2c4): PASS, exit 0. The control: the same report without it, PASS.
+    for label, spoil, want in (("a report holding a suite with no name and no case: UNKNOWN, never PASS",
+                                lambda x: x.replace("</testsuites>", '<testsuite tests="0" skipped="0" errors="0" failures="0"/>'
+                                                                     "</testsuites>"), ("UNKNOWN", 2)),
+                               ("  the control: that report without it, PASS", lambda x: x, ("PASS", 0))):
+        r, (rc, out) = platform_spoilt(f"pcf-suite-{want[1]}", [(1, ["transposes", "other"], [[pc_case("transposes"),
+                                                                                               pc_case("other")]])],
+                                       os.path.join("pc-results-macos-head-user-1", "junit.xml"), spoil)
+        check(label, (r["status"], rc), want)
+    # Two <system-out> in a suite (quick-junit writes one at most) beside a known failure and a test that passed whole:
+    # the report is not read whole (junit-shape), so the unit is never KNOWN and neither entry of the passing test is
+    # listed for removal. Red before (a6e8a2c4): KNOWN, both entries listed. The control: one <system-out>, both listed.
+    open(known_file, "w").write(entry_tn + f"macos\trunner\tomp-shell\t{on}\tthe host lacks a tool\n"
+                                + f"macos\trunner\tomp-shell\t{on}\tskips: no tty\tskipped: no tty\n" + zle_only)
+    for label, wrappers, want in (("two <system-out> in a suite beside a known failure: never KNOWN, neither entry of a "
+                                   "test that passed listed", 2, (False, False, False, 2)),
+                                  ("  the control: one <system-out>, KNOWN, both entries listed", 1, (True, True, True, 1))):
+        r, (rc, out) = platform_spoilt(f"pcf-wrap-{wrappers}", [(1, ["transposes", "other"], [[pc_case("transposes", "fail"),
+                                                                                               pc_case("other")]])],
+                                       os.path.join("pc-results-macos-head-user-1", "junit.xml"),
+                                       lambda x: x.replace("</testsuite>", "<system-out>a</system-out>" * wrappers + "</testsuite>"))
+        check(label, (f"`{on}`: passed" in out, f"`{on}`: ran without skipping itself" in out, platform_known in out, rc), want)
+    # Round 10 (the review of 1880d03b).
+    # A known-failure entry of a test its leg's list names as ignored: the test is in its unit (evaluate's inventory),
+    # so the entry is not listed as gone. Red before (1880d03b): listed for removal, no longer in its unit, exit 1. The
+    # control: an entry of a test no list names is listed as gone, exit 1.
+    ig = f"{zle}::ig"
+    open(known_file, "w").write(entry_tn + f"macos\trunner\tomp-shell\t{ig}\tthe host lacks a tool\n" + zle_only)
+    for named, want in ((True, (False, True, 0)), (False, (True, True, 1))):
+        r, (rc, out) = platform_run(f"pcf-ignored-entry-{named}", [], legs=[
+            (1, ["transposes", "other"], [[pc_case("transposes", "fail"), pc_case("other")]],
+             {"ignored": ["ig"] if named else []})])
+        check("an entry of a test its list names as ignored is not listed as gone" if named
+              else "  the control: an entry of a test no list names is listed as gone",
+              (f"`{ig}`: no longer in its unit" in out, platform_known in out, rc), want)
+
+    def spoil_once(old, new):
+        """A SPOIL for platform_spoilt that puts NEW in place of the first OLD, which the report must hold."""
+        def spoil(x):
+            assert old in x, (old, x[:300])
+            return x.replace(old, new, 1)
+        return spoil
+
+    # Text a JUnit report holds where quick-junit writes none (after a case's <system-out>, between two cases): the
+    # report is not read whole (junit-shape), so a run of passing tests is UNKNOWN, and beside a known failure the unit
+    # is never KNOWN and neither entry of a test that passed is listed. Red before (1880d03b): PASS, exit 0; KNOWN, both
+    # entries listed, exit 1. The controls: the report as nextest writes it, PASS; pcf-wrap's (KNOWN, both listed).
+    junit1 = os.path.join("pc-results-macos-head-user-1", "junit.xml")
+    # Each case keeps its output as nextest does, in one <system-out> and one <system-err> (the empty one written
+    # <system-err />): the text goes after the last of them.
+    text_spoils = (("text after a case's output", spoil_once("<system-err /></testcase>",
+                                                             "<system-err />skipped: no tty</testcase>")),
+                   ("text between two cases", spoil_once("</testcase><testcase", "</testcase>skipped: no tty<testcase")))
+    open(known_file, "w").write(zle_only)
+    for label, spoil in text_spoils + (("  the control: the report as nextest writes it", None),):
+        r, (rc, out) = platform_spoilt(f"pcf-text-pass-{len(label)}", [(1, ["transposes", "other"], [[
+            pc_case("transposes"), pc_case("other")]])], junit1, spoil or (lambda x: x))
+        check(f"{label}: " + ("PASS" if spoil is None else "UNKNOWN, named, never PASS"),
+              (r["status"], any("holds the text 'skipped: no tty'" in f for f in r.get("unread_facts", [])), rc),
+              ("PASS", False, 0) if spoil is None else ("UNKNOWN", True, 2))
+    open(known_file, "w").write(entry_tn + f"macos\trunner\tomp-shell\t{on}\tthe host lacks a tool\n"
+                                + f"macos\trunner\tomp-shell\t{on}\tskips: no tty\tskipped: no tty\n" + zle_only)
+    for label, spoil in text_spoils:
+        r, (rc, out) = platform_spoilt(f"pcf-text-known-{len(label)}", [(1, ["transposes", "other"], [[
+            pc_case("transposes", "fail"), pc_case("other")]])], junit1, spoil)
+        check(f"{label} beside a known failure: never KNOWN, neither entry of a test that passed listed",
+              (f"`{on}`: passed" in out, f"`{on}`: ran without skipping itself" in out, platform_known in out, rc),
+              (False, False, False, 2))
+    # A partition whose leg left no test list (its list.json gone) in a plan of three: its tests are unknown, but what
+    # its report holds is read, so its failure is a failure of the run, NEW whatever an entry of the test says, exit 1,
+    # and the partition is named. Red before (1880d03b): its report was not read, UNKNOWN, exit 2, the failure lost.
+    # The control: with its list the failure is its test's, KNOWN under its entry, exit 0.
+    p2n = f"{zle}::p2"
+    p2_f = f"{p2n} (FAIL: a run of a leg that left no test list it could read)"
+    open(known_file, "w").write(f"macos\trunner\tomp-shell\t{p2n}\tthe host lacks a tool\n" + zle_only)
+    for gone in (True, False):
+        root = pc_fixture(f"pcf-list-gone-{gone}", [(p, [x], [[pc_case(x, "fail" if x == "p2" else "pass")]],
+                                                     {"part": p, "parts": 3})
+                                                    for p, x in ((1, "transposes"), (2, "p2"), (3, "other"))])
+        if gone:
+            os.remove(os.path.join(root, "pc-results-macos-head-user-2", "list.json"))
+        r = mac(root)
+        json.dump(r, open(os.path.join(res, "macos.json"), "w"))
+        rc, out = summary()
+        check("a partition whose list.json is gone in a plan of three: its failure read, NEW, the partition named" if gone
+              else "  the control: with its list the failure is its test's, KNOWN",
+              (r["status"], p2_f in r["failures"], f"FAILED `{p2_f}`: **NEW**" in out, platform_known in out,
+               "no test list for partition 2 of 3" in " ".join(r.get("unread_facts", [])), rc),
+              ("FAIL", True, True, False, True, 1) if gone else ("FAIL", False, False, True, False, 0))
+    # A known-failure entry of a test no list names, beside a report that declares one failure more than it holds
+    # (a junit-count fact, unread): the lists are whole (each partition left one, each lists every suite), so the test
+    # is in no suite of the run, and the entry is listed as gone whatever else is unread. Red before (1880d03b): kept,
+    # as any unread fact kept every entry of a test the results did not show. The control: a list holding a suite it
+    # does not list (skipped) is not whole, so the entry is kept.
+    gone_n = f"{zle}::gone"
+    open(known_file, "w").write(entry_tn + f"macos\trunner\tomp-shell\t{gone_n}\tthe host lacks a tool\n" + zle_only)
+    for whole_list in (True, False):
+        lt = json.loads(pc._list([(zle, x) for x in ("transposes", "other", "quiet")], []))
+        if not whole_list:
+            lt["rust-suites"]["omp-shell::skipped_bin"] = {"binary-id": "omp-shell::skipped_bin", "status": "skipped",
+                                                           "testcases": {}}
+        r, (rc, out) = platform_run(f"pcf-inventory-{whole_list}", [], legs=[
+            (1, ["transposes", "other", "quiet"], [[pc_case("transposes", "fail"), pc_case("other"), pc_case("quiet")]],
+             {"list_text": json.dumps(lt), "suite_attrs": {"failures": "2"}})])
+        check("an entry of a test whole lists do not name, beside an unread count gap: listed as gone" if whole_list
+              else "  the control: a list with a skipped suite is not whole: the entry is kept",
+              (r["status"], r["inventory_whole"], f"`{gone_n}`: no longer in its unit" in out, platform_known in out,
+               any("declares 2 failures and holds 1" in f for f in r.get("unread_facts", []))),
+              ("FAIL", whole_list, whole_list, False, True))
+    # Self-skips on the platform rows. sami-checks.yml calls the platform checks with keep_success_output, and each leg's
+    # JUnit report holds each passing attempt's kept output. A test whose output holds a skip marker reads as on
+    # the Linux rows: its unit UNKNOWN by name, KNOWN with a `skips: ` entry of its row, user, unit and test (its entry
+    # never covers another row's, and no Linux row's pass covers it), PASS with no marker, partial with a partial-skip
+    # entry's lines and witness. A passing attempt whose output is empty or absent could not show a marker: its unit
+    # reads UNKNOWN.
     kept_platform = {}
     for f in os.listdir(res):
         if json.load(open(os.path.join(res, f)))["row"] in PLATFORMS:
@@ -8778,36 +9906,14 @@ def selftest_in(d):
 
     known_list()
 
-    def platform_skips(name, platform, tests, passes=None, no_passes=False):
-        """platform_results (pskip_partial the partial-skip list, pskip_not_markers the exceptions file) and
-        the summary over one repeat: pc-report, and the head leg's JUnit report (its times). tests are
-        (binary, test, output) of tests that passed, output None for one that failed. passes.json holds
-        each passing test's output, with passes' changes ({(binary, test): outputs, or None for no
-        entry}); no_passes leaves it out."""
-        os.makedirs(os.path.join(d, name, "pc-report"))
-        os.makedirs(os.path.join(d, name, f"pc-results-{platform}-head-user-1"))
-        from xml.sax.saxutils import escape
-        write(f"{name}/pc-results-{platform}-head-user-1/meta.env", f"platform={platform}\ntree=head\nwho=user\nleg=1\nrun_exit=0\nrun_seconds=60\n")
-        write(f"{name}/pc-results-{platform}-head-user-1/junit.xml", "<testsuites><testsuite name=\"s\">" + "".join(
-            f'<testcase classname="{b}" name="{t}" time="1">'
-            + ('<failure message="x"/>' if o is None else f"<system-out>{escape(o)}</system-out>") + "</testcase>"
-            for b, t, o in tests) + "</testsuite></testsuites>")
-        fails = sum(o is None for _, _, o in tests)
-        line = (f"FAIL ({fails} failed: x) run={len(tests)} ignored=0" if fails
-                else f"PASS ({len(tests)} passed in 1 of 1 repeats) run={len(tests)} ignored=0")
-        write(f"{name}/pc-report/summary.md", f"| what | commit |\n|---|---|\n| head | `{commit}` |\n")
-        write(f"{name}/pc-report/verdicts.tsv", f"platform\ttree\tuser\tverdict\n{platform}\thead\tuser\t{line}\n")
-        write(f"{name}/pc-report/tests.tsv", "platform\ttree\tuser\tbinary\ttest\tverdict\tpassed\tflaky\tfailed\ttimed_out\tnot_run\n"
-              + "".join(f"{platform}\thead\tuser\t{b}\t{t}\t" + ("FAIL\t0/1\t0\t1" if o is None else "PASS\t1/1\t0\t0") + "\t0\t0\n"
-                        for b, t, o in tests))
-        entries = {(b, t): [] if o is None else [o] for b, t, o in tests}
-        entries.update(passes or {})
-        if not no_passes:
-            write(f"{name}/pc-report/passes.json", json.dumps([
-                {"platform": platform, "tree": "head", "user": "user", "binary": b, "test": t, "outputs": o}
-                for (b, t), o in entries.items() if o is not None]))
-        r = {x["row"]: x for x in platform_results(os.path.join(d, name), commit, pskip_partial, pskip_not_markers)}[platform]
-        json.dump(r, open(os.path.join(res, f"{platform}.json"), "w"))
+    def platform_skips(name, tests, legs=None):
+        """platform_results (pskip_partial the partial-skip list, pskip_not_markers the exceptions file) and the summary
+        over one macOS leg and repeat: tests are (binary, test, output) of tests that passed, output None for one that
+        failed. LEGS (pc_fixture's) in place of the leg."""
+        root = pc_fixture(name, legs or [(1, [(b, t) for b, t, _ in tests],
+                                          [[pc_case(t, "fail" if o is None else "pass", o, binary=b) for b, t, o in tests]])])
+        r = mac(root, pskip_partial, pskip_not_markers)
+        json.dump(r, open(os.path.join(res, "macos.json"), "w"))
         return r, summary()
 
     mac_title, runner_title = (next(t for t, k in ROWS if k == p) for p in ("macos", "set-runner"))
@@ -8816,7 +9922,7 @@ def selftest_in(d):
     ns_line = f"UNCOMPARED: {ns_t}: no user namespace to map a uid without an entry: Err(Os {{ code: 2 }})"
     ran = "running 1 test\ntest {} ... ok\n"
     plain = ("omp-shell", "bash::ir::tests::a", ran.format("bash::ir::tests::a"))
-    r, (rc, out) = platform_skips("pskip1", "macos", [plain, (ns_b, ns_t, ran.format(ns_t) + ns_line + "\n")])
+    r, (rc, out) = platform_skips("pskip1", [plain, (ns_b, ns_t, ran.format(ns_t) + ns_line + "\n")])
     check("a macOS passing test with a skip line reads UNKNOWN, named",
           (r["self_skipped"], r["skip_lines"], r["passed"], f"| {mac_title} | **UNKNOWN** | 0 / 0 / 0 / 1 |" in out,
            f"- **{mac_title}** `omp-shell` (runner): UNKNOWN: 1 test(s) skipped themselves here: {ns_n}" in out,
@@ -8850,7 +9956,7 @@ def selftest_in(d):
     rc, out = summary()
     check("a Linux pass of the same test does not cover a macOS self-skip", (f"| {mac_title} | **UNKNOWN** |" in out, rc), (True, 2))
     open(set_root_lib, "w").write(set_root_kept)
-    r, (rc, out) = platform_skips("pskip3", "macos", [plain, (ns_b, ns_t, ran.format(ns_t) + "the order compares as zsh's\n")])
+    r, (rc, out) = platform_skips("pskip3", [plain, (ns_b, ns_t, ran.format(ns_t) + "the order compares as zsh's\n")])
     check("macOS passing tests with no skip line read PASS",
           (r["self_skipped"], r["status"], f"| {mac_title} | **PASS** | 1 / 0 / 0 / 0 |" in out, rc), ([], "PASS", True, 0))
     known_list(ns_entry)
@@ -8861,79 +9967,100 @@ def selftest_in(d):
     known_list()
     # A partial-skip entry: its lines with its witness pass as partial, on a platform as on Linux.
     open(pskip_partial, "w").write(f"{ns_n}\tUNCOMPARED: {{t}}: no user namespace to map a uid without an entry: {{e}}\t^the root half ran$\tthe root half covers it\n")
-    r, (rc, out) = platform_skips("pskip4", "macos", [plain, (ns_b, ns_t, ns_line + "\nthe root half ran\n")])
+    r, (rc, out) = platform_skips("pskip4", [plain, (ns_b, ns_t, ns_line + "\nthe root half ran\n")])
     check("a macOS partial skip with its witness passes as partial",
           (r["self_skipped"], r["partial"], f"| {mac_title} | **PASS** |" in out, rc), ([], [[ns_n, 1, "the root half covers it"]], True, 0))
     open(pskip_partial, "w").write("# none\n")
-    # A pass whose output the leg did not keep (keep_success_output off: pc.py writes "") cannot show
-    # a skip marker, so its unit is UNKNOWN, named; with every failure known as well.
+    # A pass whose output the leg did not keep (keep_success_output off: pc.py keeps "") cannot show a skip marker, so
+    # its unit is UNKNOWN, named; with every failure known as well. A `skips: ` entry of such a test is not listed as
+    # ran without skipping itself (what it printed is not known), nor a known-failure entry as passed. Red before
+    # (9a12cc71): both entries were listed for removal.
     c_n = "omp-shell::bash::ir::tests::c"
-    r, (rc, out) = platform_skips("pskip5", "macos", [plain, ("omp-shell", "bash::ir::tests::c", "")])
+    r, (rc, out) = platform_skips("pskip5", [plain, ("omp-shell", "bash::ir::tests::c", "")])
     check("a macOS passing test with an empty output reads UNKNOWN, unread",
           (r["status"], r.get("unread_output"), f"| {mac_title} | **UNKNOWN** |" in out,
-           f"1 test(s) passed with no output kept in the platform checks' passes.json, so a skip marker it printed cannot be read: {c_n}"
+           f"1 test(s) passed with no output kept in the platform checks' report, so a skip marker it printed cannot be read: {c_n}"
            in r["note"], rc),
           ("UNKNOWN", [c_n], True, True, 2))
-    known_list("macos\trunner\tomp-shell\tomp-shell::bash::ir::tests::f\tmacOS's own\n")
-    r, (rc, out) = platform_skips("pskip6", "macos", [plain, ("omp-shell", "bash::ir::tests::c", ""), ("omp-shell", "bash::ir::tests::f", None)])
-    check("a known macOS failure beside a passing test with an empty output reads UNKNOWN",
-          (r["status"], f"| {mac_title} | **UNKNOWN** |" in out, "every failure is known, but 1 test(s) passed with no output kept" in out, rc),
-          ("FAIL", True, True, 2))
+    f_entry = "macos\trunner\tomp-shell\tomp-shell::bash::ir::tests::f\tmacOS's own\n"
+    known_list(f_entry + f"macos\trunner\tomp-shell\t{c_n}\tskips: no tty\tskipped: no tty\n"
+               + f"macos\trunner\tomp-shell\t{c_n}\tthe host lacks a tool\n")
+    r, (rc, out) = platform_skips("pskip6", [plain, ("omp-shell", "bash::ir::tests::c", ""), ("omp-shell", "bash::ir::tests::f", None)])
+    check("a known macOS failure beside a passing test with an empty output reads UNKNOWN; neither entry of it is listed",
+          (r["status"], f"| {mac_title} | **UNKNOWN** |" in out, "every failure is known, but 1 test(s) passed with no output kept" in out,
+           f"`{c_n}`: ran without skipping itself" in out, f"`{c_n}`: passed" in out, rc),
+          ("FAIL", True, True, False, False, 2))
+    known_list(f_entry + f"macos\trunner\tomp-shell\t{c_n}\tskips: no tty\tskipped: no tty\n"
+               + f"macos\trunner\tomp-shell\t{c_n}\tthe host lacks a tool\n")
+    r, (rc, out) = platform_skips("pskip6-control", [plain, ("omp-shell", "bash::ir::tests::c", ran.format("c")),
+                                                     ("omp-shell", "bash::ir::tests::f", None)])
+    check("  the control: with its output kept both entries of the test are listed",
+          (f"`{c_n}`: ran without skipping itself" in out, f"`{c_n}`: passed" in out, rc), (True, True, 1))
     known_list()
-    # passes.json missing, or with no entry or another count than `passed` for a test: what it passed
-    # was not read.
-    r, (rc, out) = platform_skips("pskip10", "macos", [plain], no_passes=True)
-    check("a macOS report with no passes.json reads UNKNOWN",
-          (r["status"], r.get("unread_output"), "the platform checks' report has no readable passes.json" in r["note"], rc),
-          ("UNKNOWN", ["omp-shell::bash::ir::tests::a"], True, 2))
-    r, (rc, out) = platform_skips("pskip11", "macos", [plain, ("omp-shell", "bash::ir::tests::c", ran.format("c"))],
-                                  passes={plain[:2]: None, ("omp-shell", "bash::ir::tests::c"): [ran.format("c")] * 2})
-    check("a macOS test with no passes.json entry, and one with another count, read UNKNOWN",
-          (r["status"], r.get("unread_output"), rc), ("UNKNOWN", ["omp-shell::bash::ir::tests::a", c_n], 2))
-    # Two repeats of one test, through pc.py's own report: repeat 1 kept output that holds a skip line,
-    # repeat 2 kept none. The blank attempt is unread, and the readable one is still read, so the test
-    # skipped itself, by name, and is not counted as a pass (GPT review at 1d5bfa07: the blank one hid
-    # the skip, and the test was counted).
-    os.makedirs(os.path.join(d, "pskip12", "pc-results-macos-head-user-1"))
-    write("pskip12/pc-results-macos-head-user-1/meta.env", "platform=macos\ntree=head\nwho=user\nleg=1\noffset=0\ncount=2\n"
-          "partition=1/1\nlist_exit=0\nrun_exit=0\nrun_seconds=60\n")
-    write("pskip12/pc-results-macos-head-user-1/list.json", json.dumps({"rust-suites": {"omp-shell": {"testcases": {
-        t: {"ignored": False, "filter-match": {"status": "matches"}} for t in ("a", "mixed")}}}}))
-    write("pskip12/pc-results-macos-head-user-1/junit.xml", "<testsuites>" + "".join(
-        f'<testsuite name="omp-shell@stress-{i}"><testcase classname="omp-shell" name="a" time="1">'
-        f"<system-out>running 1 test\ntest a ... ok\n</system-out></testcase>"
-        f'<testcase classname="omp-shell" name="mixed" time="1">{out}</testcase></testsuite>'
-        for i, out in enumerate(("<system-out>skipped: no tty\n</system-out>", ""))) + "</testsuites>")
-    pc_env = dict(os.environ, PC_REPEAT="2", PC_LEGS="1", PC_BUILDS_JSON="[]", PC_HEAD=commit, PC_CRATES="omp-shell",
-                  PC_FILTER="all()", PC_RETRIES="1", PC_TIMEOUT_MINUTES="10", PC_AS_ROOT="false",
-                  PC_LEGS_JSON=json.dumps([{"platform": "macos", "tree": "head", "who": "user", "leg": 1, "offset": 0,
-                                            "count": 2, "partition": 1, "partitions": 1}]))
-    subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "platform-checks", "pc.py"),
-                    "report", os.path.join(d, "pskip12"), os.path.join(d, "pskip12"), os.path.join(d, "pskip12", "pc-report")],
-                   env=pc_env, capture_output=True, text=True)
-    mixed = {e["test"]: e["outputs"] for e in json.load(open(os.path.join(d, "pskip12", "pc-report", "passes.json")))}
-    r = {x["row"]: x for x in platform_results(os.path.join(d, "pskip12"), commit, pskip_partial, pskip_not_markers)}["macos"]
+    # A pass whose kept output is blank (whitespace alone) is unread too.
+    r, (rc, out) = platform_skips("pskip10", [plain[:2] + (" \n",)])
+    check("a macOS pass whose kept output is blank reads UNKNOWN",
+          (r["status"], r.get("unread_output"), rc), ("UNKNOWN", ["omp-shell::bash::ir::tests::a"], 2))
+    # Two repeats of one test: repeat 1 kept output that holds a skip line, repeat 2 kept none. The blank attempt is
+    # unread, and the readable one is still read, so the test skipped itself, by name, and is not counted as a pass.
+    r, (rc, out) = platform_skips("pskip12", [], legs=[(1, [("omp-shell", "a"), ("omp-shell", "mixed")], [
+        [pc_case("a", binary="omp-shell"), pc_case("mixed", "pass", "skipped: no tty\n", binary="omp-shell")],
+        [pc_case("a", binary="omp-shell"), pc_case("mixed", "pass", "", binary="omp-shell")]])])
     check("a macOS test with one repeat's skip line kept and one repeat blank: skipped itself, unread, not a pass",
-          (mixed.get("mixed"), r["status"], r["self_skipped"], r.get("unread_output"), r["passed"]),
-          (["skipped: no tty\n", ""], "UNKNOWN", ["omp-shell::mixed"], ["omp-shell::mixed"], 1))
-    # A skip line in a form SKIP_MARKER does not read, printed only on a platform, which the skip-lines
-    # unit (it reads the Linux rows' output) never sees: the platform's unit is UNKNOWN naming it, also
-    # beside known failures, until SKIP_MARKER reads it or skip-forms-not-markers.txt names it.
+          (r["status"], r["self_skipped"], r.get("unread_output"), r["passed"]),
+          ("UNKNOWN", ["omp-shell::mixed"], ["omp-shell::mixed"], 1))
+    # A skip line in a form SKIP_MARKER does not read, printed only on a platform, which the skip-lines unit (it reads
+    # the Linux rows' output) never sees: the platform's unit is UNKNOWN naming it, also beside known failures, until
+    # SKIP_MARKER reads it or skip-forms-not-markers.txt names it.
     flock = ("omp-shell", "bash::ir::tests::g", "flock is not supported here, skipping the rest\n")
-    r, (rc, out) = platform_skips("pskip7", "macos", [plain, flock])
+    r, (rc, out) = platform_skips("pskip7", [plain, flock])
     check("a macOS skip line the summary does not read reads UNKNOWN, named",
           (r["status"], r.get("unread_skip_lines"), f"| {mac_title} | **UNKNOWN** |" in out, rc),
           ("UNKNOWN", ["'flock is not supported here, skipping the rest', printed by omp-shell::bash::ir::tests::g"], True, 2))
-    known_list("macos\trunner\tomp-shell\tomp-shell::bash::ir::tests::f\tmacOS's own\n")
-    r, (rc, out) = platform_skips("pskip8", "macos", [plain, flock, ("omp-shell", "bash::ir::tests::f", None)])
+    known_list(f_entry)
+    r, (rc, out) = platform_skips("pskip8", [plain, flock, ("omp-shell", "bash::ir::tests::f", None)])
     check("a known macOS failure beside a skip line the summary does not read reads UNKNOWN",
           (r["status"], f"| {mac_title} | **UNKNOWN** |" in out, "skip line(s) of passing tests are not read" in out, rc),
           ("FAIL", True, True, 2))
     known_list()
     open(pskip_not_markers, "w").write("crates/shell/x.rs\tflock is not supported here, x\tnot a skip: a hand-made line\n")
-    r, (rc, out) = platform_skips("pskip9", "macos", [plain, flock])
+    r, (rc, out) = platform_skips("pskip9", [plain, flock])
     check("a macOS skip line the exceptions file names reads PASS", (r["status"], r.get("unread_skip_lines"), rc), ("PASS", [], 0))
     open(pskip_not_markers, "w").write("# none\n")
+    # A passing test whose output holds a skip line the summary does not read, beside a known failure: neither its
+    # known-failure entry nor its `skips: ` entry is listed for removal (what that line says is not read). Red before
+    # (4b081960): both were listed, as passed and as ran without skipping itself. The control: the same test with its
+    # ordinary output, both listed.
+    g_n = "omp-shell::bash::ir::tests::g"
+    for odd in (True, False):
+        known_list(f_entry + f"macos\trunner\tomp-shell\t{g_n}\tthe host lacks a tool\n"
+                   + f"macos\trunner\tomp-shell\t{g_n}\tskips: no flock\tflock is not supported here{{}}\n")
+        r, (rc, out) = platform_skips(f"pskip-odd-entries-{odd}", [plain, flock if odd else ("omp-shell", "bash::ir::tests::g", ran.format("g")),
+                                                                  ("omp-shell", "bash::ir::tests::f", None)])
+        check("a passing test's skip line the summary does not read: neither entry of it is listed" if odd
+              else "  the control: with its ordinary output both entries of it are listed",
+              (f"`{g_n}`: passed" in out, f"`{g_n}`: ran without skipping itself" in out), (not odd, not odd))
+    # A test that passed whole beside another test's skip line the summary does not read (and a known failure): neither
+    # entry of it is listed, since the group is not read whole. Red before (cf5f34cf): both were listed. The control:
+    # with the other test's ordinary output, both are listed.
+    a_n = "omp-shell::bash::ir::tests::a"
+    for odd in (True, False):
+        known_list(f_entry + f"macos\trunner\tomp-shell\t{a_n}\tthe host lacks a tool\n"
+                   + f"macos\trunner\tomp-shell\t{a_n}\tskips: no tty\tskipped: no tty\n")
+        r, (rc, out) = platform_skips(f"pskip-odd-beside-{odd}", [plain, flock if odd else ("omp-shell", "bash::ir::tests::g", ran.format("g")),
+                                                                 ("omp-shell", "bash::ir::tests::f", None)])
+        check("a test that passed whole beside another's skip line the summary does not read: neither entry of it is listed"
+              if odd else "  the control: beside the other's ordinary output both entries of it are listed",
+              (f"`{a_n}`: passed" in out, f"`{a_n}`: ran without skipping itself" in out), (not odd, not odd))
+    known_list()
+    # A known failure whose ordinary entry names a test that skipped itself: the entry is not listed as passed (the
+    # test checked nothing). Red before (9a12cc71): a name in the results was proof of a pass, and the entry was listed.
+    known_list(f_entry + f"macos\trunner\tomp-shell\t{ns_n}\tthe host lacks a tool\n")
+    r, (rc, out) = platform_skips("pskip-skip-entry", [plain, (ns_b, ns_t, ran.format(ns_t) + ns_line + "\n"),
+                                                       ("omp-shell", "bash::ir::tests::f", None)])
+    check("a known-failure entry of a test that skipped itself is not listed as passed",
+          (f"`{ns_n}`: passed" in out, rc), (False, 2))
+    known_list()
     for p in PLATFORMS:
         os.remove(os.path.join(res, f"{p}.json"))
     for f, text in kept_platform.items():
