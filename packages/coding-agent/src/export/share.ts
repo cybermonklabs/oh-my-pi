@@ -521,6 +521,8 @@ function redactShareMessage(
 									// With its `arguments` as they are: the last pass masks them, however deep they nest.
 									...block,
 									thoughtSignature: dropToolCallReasoningDetail(block.thoughtSignature),
+									// The model's arguments from before a hook revised them: retry state the viewer never reads.
+									originalArguments: undefined,
 									intent:
 										block.intent === undefined
 											? undefined

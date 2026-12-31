@@ -36,6 +36,7 @@ import {
 	getStreamIdleTimeoutMs,
 	iterateWithIdleTimeout,
 } from "../utils/idle-iterator";
+import { contextWithoutOriginalArguments } from "../utils/original-arguments";
 import { notifyProviderResponse } from "../utils/provider-response";
 import { createInitialAssistantMessage } from "./assistant-stream";
 
@@ -195,7 +196,8 @@ export function streamPiNative<TApi extends Api>(
 			);
 			const body = JSON.stringify({
 				modelId: `${model.provider}/${model.id}`,
-				context,
+				// The gateway reads the context whole; a revised call's original arguments are this process's retry state.
+				context: contextWithoutOriginalArguments(context),
 				options: buildWireOptions(model as Model<Api>, options),
 				stream: true,
 			});

@@ -1611,6 +1611,13 @@ export interface ToolCall {
 	id: string;
 	name: string;
 	arguments: Record<string, unknown>;
+	/**
+	 * Harness-level: the arguments the model sent, kept when a `beforeToolCall` hook revised `arguments` (returned new
+	 * ones or changed them in place) before the call ran. A retry prepares the call from these, so the hook sees what
+	 * the model sent. Never sent to a provider: providers send the fields they map, and the transports that send the
+	 * context whole (pi-native, the agent proxy) leave it out with `contextWithoutOriginalArguments`.
+	 */
+	originalArguments?: Record<string, unknown>;
 	[kStreamingPartialJson]?: string;
 	thoughtSignature?: string; // Google-specific: opaque signature for reusing thought context
 	intent?: string; // Harness-level intent metadata extracted from traced tool arguments
