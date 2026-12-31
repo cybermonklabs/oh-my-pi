@@ -21,6 +21,7 @@ mod output_drain;
 mod process_control;
 #[cfg(target_os = "linux")]
 mod read_runaway;
+mod read_runaway_path_search;
 mod redirections;
 mod run_deadline;
 mod session;

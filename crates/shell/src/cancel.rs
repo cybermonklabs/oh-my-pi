@@ -142,6 +142,13 @@ impl Deadline {
 			.map(|expires| expires.saturating_duration_since(Instant::now()))
 	}
 
+	/// Test only: the instant the deadline elapses at, as its clock last
+	/// started; `None` while paused.
+	#[cfg(test)]
+	pub(crate) fn expires(&self) -> Option<Instant> {
+		self.state().expires
+	}
+
 	fn elapsed(&self) -> bool {
 		self.remaining().is_some_and(|left| left.is_zero())
 	}
