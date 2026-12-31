@@ -333,6 +333,9 @@
 
 - An interrupted reinstall of the same marketplace plugin version no longer leaves the installed plugin pointing to a missing cache directory.
 - A marketplace plugin whose cache name is too long for the filesystem to keep a reinstall copy beside it is refused at install with an error that says so, instead of installing and then failing every same-version reinstall.
+### Fixed
+
+- After OpenAI refuses an image or speech prompt with `cyber_policy`, the request no longer sends it to another OpenAI or unknown-family model: `media.image.gen`, `media.image.edit` and `media.speech.speak` pass over those and go on to a model of another family, or end with the refusal.
 
 ## [19.9.0] - 2026-12-29
 

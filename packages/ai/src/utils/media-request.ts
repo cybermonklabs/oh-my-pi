@@ -30,6 +30,31 @@ export async function mediaRequestHeaders(
 	return headers;
 }
 
+/**
+ * What a media reply's body says about a failure, whatever the HTTP status: a reply that failed at HTTP 200
+ * (`status: "failed"`, or an `error`) is one, with or without a code. `body` is the raw response text or its parsed
+ * JSON, or a parsed stream frame. The code is the error's (`error.code`), else the body's own (`code`, as a flat
+ * frame carries it). The error a transport builds carries it on, so the shared classifiers (`isCyberPolicyRefusal`,
+ * `classify`) see it, and a `cyber_policy` refusal is recognized whatever message comes with it.
+ */
+export function mediaReplyFailure(body: unknown): { code: string | undefined } | undefined {
+	let parsed: unknown = body;
+	if (typeof body === "string") {
+		try {
+			parsed = JSON.parse(body);
+		} catch {
+			return undefined;
+		}
+	}
+	if (!isRecord(parsed)) return undefined;
+	const error = parsed.error;
+	const code = [isRecord(error) ? error.code : undefined, parsed.code]
+		.find((value): value is string => typeof value === "string" && value.trim() !== "")
+		?.trim();
+	const failed = parsed.status === "failed" || (error !== undefined && error !== null);
+	return failed || code ? { code } : undefined;
+}
+
 /** `window` of a `plan_limit` refusal that spent the media budget; any other window is shared with chat. */
 const MEDIA_BUDGET_WINDOW = "30d";
 
