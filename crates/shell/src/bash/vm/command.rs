@@ -5955,7 +5955,8 @@ fn resume(
 
 /// A failed write of a zsh builtin's output to `fd`: `bin_print`'s
 /// `CLOSE_CLEANLY` (`print`/`echo`/`printf` fail with `NAME: write
-/// error`, but for `EBADF` on standard output), then `execcmd`'s check of
+/// error`, but for `EBADF` on standard output), `zpty -w`'s line for the
+/// pty (`ptywrite` fails with 1, no message), then `execcmd`'s check of
 /// `stdout` when the command did not redirect fd 1 (`write error`, the
 /// status kept).
 fn zsh_write_error(
@@ -5981,6 +5982,14 @@ fn zsh_write_error(
 		state.target,
 		Some(Target::Intrinsic(IntrinsicId::Print | IntrinsicId::Echo | IntrinsicId::Printf))
 	);
+	// zsh's `ptywritestr` gives `fin + 1` for a write that failed once the
+	// command has ended with nothing written, and `ptywrite` then returns 1.
+	// A status the command already has (an empty string) stays. Its output
+	// to fd 1 (`zpty -r` without a parameter) is checked below as any
+	// command's.
+	if fd != 1 && state.status == 0 && state.target == Some(Target::Intrinsic(IntrinsicId::Zpty)) {
+		state.status = 1;
+	}
 	let mut diags = Vec::new();
 	if print && (fd != 1 || !ebadf) {
 		state.status = 1;
