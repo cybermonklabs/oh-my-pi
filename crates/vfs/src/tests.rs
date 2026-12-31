@@ -2150,21 +2150,42 @@ fn change_collector_reports_each_flush_once() {
 }
 
 /// Held for writing while a test of this binary spawns a process
-/// (`dir_handle::alone`) or forks one (the FIFO release's fork test), and for
-/// reading while a test looks for ends of its FIFOs, or holds an end whose
-/// copy would change what such a look or a wait of the test sees: the new
-/// process holds a copy of every descriptor of this one from its fork until
-/// its `exec` has closed them (every descriptor here is close-on-exec), or
-/// until it exits when it runs no `exec`, ends this process has closed since
-/// included, so a look meanwhile could see an end this process no longer
-/// holds. `Command::spawn` can return before that close (a vfork-ed parent
-/// goes on once the child's `exec` has replaced its memory), so the spawner
-/// holds this until the child's first output, which the new program writes;
-/// a forked child that runs no `exec` is waited for while this is held. A
-/// test that holds it for writing looks at its own FIFO without taking it
+/// (`dir_handle::alone`) or forks one (the FIFO release's fork test, a FIFO
+/// open's child: [`child_spawn_guard`]), and for reading while a test looks for
+/// ends of its FIFOs, or holds an end whose copy would change what such a look
+/// or a wait of the test sees: the new process holds a copy of every descriptor
+/// of this one from its fork until its `exec` has closed them (every descriptor
+/// here is close-on-exec), or until it exits when it runs no `exec`, ends this
+/// process has closed since included, so a look meanwhile could see an end this
+/// process no longer holds. `Command::spawn` can return before that close (a
+/// vfork-ed parent goes on once the child's `exec` has replaced its memory), so
+/// the spawner holds this until the child's first output, which the new program
+/// writes; a forked child that runs no `exec` is waited for while this is held.
+/// A test that holds it for writing looks at its own FIFO without taking it
 /// again.
 #[cfg(unix)]
 pub(crate) static SPAWNS: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
+
+/// [`SPAWNS`] for writing, for a FIFO open's child ([`crate::fifo_child`])
+/// from its start until it has closed its copies of this process's
+/// descriptors; `None` once `stopped` says its open was stopped first. It
+/// is not waited for while the open waits: a test that holds [`SPAWNS`] for
+/// reading across a FIFO open that starts a child would keep it out until
+/// that test ends the open.
+#[cfg(target_os = "linux")]
+pub(crate) fn child_spawn_guard(
+	stopped: impl Fn() -> bool,
+) -> Option<parking_lot::RwLockWriteGuard<'static, ()>> {
+	loop {
+		if let Some(spawning) = SPAWNS.try_write() {
+			return Some(spawning);
+		}
+		if stopped() {
+			return None;
+		}
+		std::thread::sleep(Duration::from_millis(1));
+	}
+}
 
 /// Whether the FIFO at `path` has a reader: a write-only open that does not
 /// wait fails with ENXIO when it has none. No process spawn is under way
@@ -3052,27 +3073,24 @@ fn on_gvisor() -> bool {
 /// future is dropped (an aborted job). After each, a non-blocking write-only
 /// open, the next writer, must find no reader (`ENXIO`): a reader the open
 /// left would take that writer's connection and close it unread, and the
-/// bytes the writer wrote would be lost. No process spawn is under way from
-/// the open to the writer's ([`SPAWNS`]): a child's copy of an end the open
-/// held would be such a reader until its `exec`. The ways whose next writer
-/// found a reader; `None`, after it says why, where the case cannot be
-/// checked.
+/// bytes the writer wrote would be lost. Where the open waits in a child
+/// ([`crate::fifo_child`]), it ends once the child has started; with
+/// `refuse`, no open starts one, as where none can be made. No process spawn
+/// is under way from just before the open ends to the writer's open
+/// ([`SPAWNS`]): a child's copy of an end the open held would be such a
+/// reader until its `exec`. The ways whose next writer found a reader, and
+/// how many children the opens started; `None`, after it says why, where the
+/// case cannot be checked.
 #[cfg(target_os = "linux")]
-fn writers_after_unopened_reads(mode: u32) -> Option<Vec<String>> {
-	use std::os::unix::{
-		ffi::OsStrExt as _,
-		fs::{OpenOptionsExt as _, PermissionsExt as _},
-	};
-	let set_mode = |path: &Path, mode: u32| {
-		std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
-	};
+fn writers_after_unopened_reads(mode: u32, refuse: bool) -> Option<(Vec<String>, usize)> {
+	use std::os::unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _};
 	let dir = TempDir::new("fifo-unopened");
 	let fifo = dir.0.join("fifo");
 	BlockingFs::native()
 		.make_node(&fifo, crate::NodeKind::Fifo, 0o600)
 		.unwrap();
 	if mode & 0o200 == 0 {
-		set_mode(&fifo, mode);
+		set_fifo_mode(&fifo, mode);
 		let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
 		// SAFETY: `c_path` is a NUL-terminated string alive for the call.
 		let writable =
@@ -3091,32 +3109,52 @@ fn writers_after_unopened_reads(mode: u32) -> Option<Vec<String>> {
 			return None;
 		}
 	}
+	let watch = crate::fifo_child::seam::watch(&fifo);
+	if refuse {
+		watch.refuse();
+	}
+	let child = mode & 0o200 == 0 && !refuse;
 	let mut found = Vec::new();
 	for how in ["token", "drop"] {
-		let _no_spawn = SPAWNS.read();
-		set_mode(&fifo, mode);
-		if how == "token" {
+		set_fifo_mode(&fifo, mode);
+		let before = watch.started();
+		// The open's child, where one is wanted, has started, and has had a
+		// moment to reach `open(2)`.
+		let started = || {
+			if child {
+				assert!(children_started(&watch, before + 1), "{how}: no child started");
+			}
+		};
+		let no_spawn = if how == "token" {
 			let token = CancellationToken::new();
 			let scoped = BlockingFs::native().with_cancellation(token.clone());
-			let canceller = std::thread::spawn(move || {
-				std::thread::sleep(Duration::from_millis(150));
-				token.cancel();
-			});
-			let err = scoped.open(&fifo).unwrap_err();
-			canceller.join().unwrap();
+			let opener = {
+				let fifo = fifo.clone();
+				std::thread::spawn(move || scoped.open(&fifo))
+			};
+			std::thread::sleep(Duration::from_millis(150));
+			started();
+			let no_spawn = SPAWNS.read();
+			token.cancel();
+			let err = opener.join().unwrap().unwrap_err();
 			assert!(is_cancelled(&err), "{how}: {err}");
+			no_spawn
 		} else {
 			let runtime = tokio::runtime::Builder::new_current_thread()
 				.enable_all()
 				.build()
 				.unwrap();
 			let fs = Fs::native().with_cancellation(CancellationToken::new());
-			let waited = runtime.block_on(async {
-				tokio::time::timeout(Duration::from_millis(150), fs.open(&fifo)).await
-			});
+			let mut open = Box::pin(fs.open(&fifo));
+			let waited = runtime
+				.block_on(async { tokio::time::timeout(Duration::from_millis(150), &mut open).await });
 			assert!(waited.is_err(), "{how}: the open returned with no writer");
-		}
-		set_mode(&fifo, 0o600);
+			started();
+			let no_spawn = SPAWNS.read();
+			runtime.block_on(async move { drop(open) });
+			no_spawn
+		};
+		set_fifo_mode(&fifo, 0o600);
 		match std::fs::OpenOptions::new()
 			.write(true)
 			.custom_flags(libc::O_NONBLOCK)
@@ -3127,28 +3165,333 @@ fn writers_after_unopened_reads(mode: u32) -> Option<Vec<String>> {
 			// Its close lets a reader the open left go.
 			Ok(_writer) => found.push(format!("{how}: the next writer found a reader the open left")),
 		}
+		drop(no_spawn);
 	}
-	Some(found)
+	Some((found, watch.started()))
 }
 
 /// The control of the row below: on a FIFO this process may write, a
 /// read-only open that ends unopened leaves no reader for the next writer
-/// (its helper's wait is released by a writer opened and closed at once).
+/// (its helper's wait is released by a writer opened and closed at once),
+/// and starts no child.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_read_open_ended_unopened_leaves_no_reader_on_a_fifo_it_may_write() {
-	if let Some(found) = writers_after_unopened_reads(0o600) {
+	if let Some((found, children)) = writers_after_unopened_reads(0o600, false) {
 		assert!(found.is_empty(), "{found:?}");
+		assert_eq!(children, 0);
 	}
 }
 
 /// On a FIFO this process may read but not write (mode 0400), a read-only
 /// open that ends unopened leaves no reader either. No writer can be opened
-/// to release a wait in `open(2)`, so the open must not wait there.
+/// to release a wait in `open(2)`, so the open waits in a child
+/// ([`crate::fifo_child`]), which the end of the open kills.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_read_open_ended_unopened_leaves_no_reader_on_a_fifo_it_may_not_write() {
-	if let Some(found) = writers_after_unopened_reads(0o400) {
+	if let Some((found, children)) = writers_after_unopened_reads(0o400, false) {
 		assert!(found.is_empty(), "{found:?}");
+		assert_eq!(children, 2, "each way's open waits in a child");
 	}
+}
+
+/// Where no child can be made, a read-only open of a FIFO this process may
+/// not write goes on as before children, in its helper's own `open(2)`, and
+/// opens nothing first: the open that ends unopened leaves that `open(2)`,
+/// whose reader the next writer finds (the loss the child removes).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_read_open_with_no_child_waits_in_its_own_open_as_before() {
+	if let Some((found, children)) = writers_after_unopened_reads(0o400, true) {
+		assert_eq!(found.len(), 2, "{found:?}");
+		assert_eq!(children, 0);
+	}
+}
+
+#[cfg(target_os = "linux")]
+fn set_fifo_mode(path: &Path, mode: u32) {
+	use std::os::unix::fs::PermissionsExt as _;
+	std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// An end of the FIFO at `path`, opened without waiting: a reader, or with
+/// `write` a writer (`ENXIO` with no reader).
+#[cfg(target_os = "linux")]
+fn fifo_end(path: &Path, write: bool) -> io::Result<std::fs::File> {
+	use std::os::unix::fs::OpenOptionsExt as _;
+	std::fs::OpenOptions::new()
+		.read(!write)
+		.write(write)
+		.custom_flags(libc::O_NONBLOCK)
+		.open(path)
+}
+
+/// A FIFO of mode 0400, which this process may read but not write, in a
+/// directory of its own, and the seams of its opens in a child
+/// ([`crate::fifo_child::seam`]); `None`, after it says why, where that
+/// cannot be checked.
+#[cfg(target_os = "linux")]
+fn fifo_it_may_not_write(name: &str) -> Option<(TempDir, PathBuf, crate::fifo_child::seam::Watch)> {
+	use std::os::unix::ffi::OsStrExt as _;
+	let dir = TempDir::new(name);
+	let fifo = dir.0.join("fifo");
+	BlockingFs::native()
+		.make_node(&fifo, crate::NodeKind::Fifo, 0o600)
+		.unwrap();
+	set_fifo_mode(&fifo, 0o400);
+	let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+	// SAFETY: `c_path` is a NUL-terminated string alive for the call.
+	if unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), libc::W_OK, libc::AT_EACCESS) } == 0
+	{
+		eprintln!("UNKNOWN: this process may write a mode 400 FIFO (root); nothing was checked");
+		return None;
+	}
+	if on_gvisor() {
+		eprintln!(
+			"KNOWN: under gVisor a read-only FIFO open waits in its own open(2); nothing was checked"
+		);
+		return None;
+	}
+	let watch = crate::fifo_child::seam::watch(&fifo);
+	Some((dir, fifo, watch))
+}
+
+/// Whether `watch` saw `count` children start within 10 s; then a moment
+/// for the last to reach `open(2)`.
+#[cfg(target_os = "linux")]
+fn children_started(watch: &crate::fifo_child::seam::Watch, count: usize) -> bool {
+	let deadline = std::time::Instant::now() + Duration::from_secs(10);
+	while watch.started() < count {
+		if std::time::Instant::now() >= deadline {
+			return false;
+		}
+		std::thread::sleep(Duration::from_millis(1));
+	}
+	std::thread::sleep(Duration::from_millis(50));
+	true
+}
+
+/// How many descriptors of this process are ends of the FIFO at `path`:
+/// open for reading or writing (an `O_PATH` descriptor is no end).
+#[cfg(target_os = "linux")]
+fn fifo_ends_held(path: &Path) -> usize {
+	use std::os::unix::fs::MetadataExt as _;
+	let meta = std::fs::metadata(path).unwrap();
+	let id = (meta.dev(), meta.ino());
+	std::fs::read_dir("/proc/self/fd")
+		.unwrap()
+		.filter_map(Result::ok)
+		.filter(|entry| {
+			let Ok(held) = std::fs::metadata(entry.path()) else {
+				return false;
+			};
+			let info = Path::new("/proc/self/fdinfo").join(entry.file_name());
+			let flags = std::fs::read_to_string(info).ok().and_then(|info| {
+				info
+					.lines()
+					.find_map(|line| line.strip_prefix("flags:"))
+					.and_then(|flags| i32::from_str_radix(flags.trim(), 8).ok())
+			});
+			(held.dev(), held.ino()) == id && flags.is_some_and(|flags| flags & libc::O_PATH == 0)
+		})
+		.count()
+}
+
+/// A writer that connected before a read-only open in a child ended is the
+/// open's own: the end the child opened for it is closed unread when the
+/// open is cancelled, as a result nobody took is. Bytes the writer wrote
+/// while the open was held stay in the FIFO; its next write fails with
+/// `EPIPE`, and the FIFO's next reader reads those bytes, then its later ones.
+/// The open's thread is held once the child's end has come back
+/// ([`crate::fifo_child::seam`]), so the cancel lands after the child's open.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cancel_after_the_childs_open_closes_its_end_unread() {
+	let Some((_dir, fifo, watch)) = fifo_it_may_not_write("fifo-child-cancel") else {
+		return;
+	};
+	// A writer that waits for nothing: opened while a reader that goes at
+	// once is there.
+	set_fifo_mode(&fifo, 0o600);
+	let no_spawn = SPAWNS.read();
+	let reader = fifo_end(&fifo, false).unwrap();
+	let mut writer = fifo_end(&fifo, true).unwrap();
+	drop(reader);
+	drop(no_spawn);
+	set_fifo_mode(&fifo, 0o400);
+	let reached = watch.hold_after_open();
+	let token = CancellationToken::new();
+	let scoped = BlockingFs::native().with_cancellation(token.clone());
+	let opener = {
+		let fifo = fifo.clone();
+		std::thread::spawn(move || scoped.open(&fifo))
+	};
+	reached
+		.recv_timeout(Duration::from_secs(10))
+		.expect("the child's open did not return its end");
+	writer.write_all(b"before ").unwrap();
+	let no_spawn = SPAWNS.read();
+	token.cancel();
+	let err = opener.join().unwrap().unwrap_err();
+	assert!(is_cancelled(&err), "{err}");
+	let lost = writer.write(b"x").map_err(|err| err.raw_os_error());
+	assert_eq!(lost, Err(Some(libc::EPIPE)), "the cancelled open left a reader");
+	let mut next = fifo_end(&fifo, false).unwrap();
+	writer.write_all(b"after").unwrap();
+	drop(writer);
+	let mut got = String::new();
+	next.read_to_string(&mut got).unwrap();
+	drop(no_spawn);
+	assert_eq!(got, "before after", "the cancelled open read the FIFO");
+	assert_eq!(watch.started(), 1);
+}
+
+/// Bytes a reader left in a FIFO with no writer do not end a read-only open
+/// in a child: as a blocking open, it waits for a writer, and then reads
+/// those bytes and the writer's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_childs_open_waits_for_a_writer_past_bytes_a_reader_left() {
+	let Some((_dir, fifo, watch)) = fifo_it_may_not_write("fifo-child-leftover") else {
+		return;
+	};
+	set_fifo_mode(&fifo, 0o600);
+	let no_spawn = SPAWNS.read();
+	let other = fifo_end(&fifo, false).unwrap();
+	let mut writer = fifo_end(&fifo, true).unwrap();
+	writer.write_all(b"old").unwrap();
+	drop(writer);
+	drop(no_spawn);
+	set_fifo_mode(&fifo, 0o400);
+	let scoped = BlockingFs::native().with_cancellation(CancellationToken::new());
+	let (sent, opened) = std::sync::mpsc::channel();
+	let opener = {
+		let fifo = fifo.clone();
+		std::thread::spawn(move || {
+			let _ = sent.send(scoped.open(&fifo));
+		})
+	};
+	assert!(children_started(&watch, 1), "no child started");
+	assert!(
+		opened.recv_timeout(Duration::from_millis(300)).is_err(),
+		"the open returned with no writer"
+	);
+	set_fifo_mode(&fifo, 0o600);
+	let no_spawn = SPAWNS.read();
+	let mut writer = fifo_end(&fifo, true).unwrap();
+	writer.write_all(b"new").unwrap();
+	drop(writer);
+	drop(no_spawn);
+	let mut end = opened
+		.recv_timeout(Duration::from_secs(10))
+		.expect("the open did not return for its writer")
+		.unwrap();
+	opener.join().unwrap();
+	let mut got = String::new();
+	end.read_to_string(&mut got).unwrap();
+	assert_eq!(got, "oldnew");
+	drop(other);
+}
+
+/// A writer already there ends a read-only open in a child at once, as it
+/// ends a blocking open; the end it returns reads the writer's bytes.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_childs_open_returns_at_once_for_a_writer_already_there() {
+	let Some((_dir, fifo, watch)) = fifo_it_may_not_write("fifo-child-writer") else {
+		return;
+	};
+	set_fifo_mode(&fifo, 0o600);
+	let no_spawn = SPAWNS.read();
+	let reader = fifo_end(&fifo, false).unwrap();
+	let mut writer = fifo_end(&fifo, true).unwrap();
+	drop(reader);
+	drop(no_spawn);
+	set_fifo_mode(&fifo, 0o400);
+	let scoped = BlockingFs::native().with_cancellation(CancellationToken::new());
+	let started = std::time::Instant::now();
+	let mut end = scoped.open(&fifo).unwrap();
+	assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+	assert_eq!(watch.started(), 1);
+	writer.write_all(b"idle").unwrap();
+	drop(writer);
+	let mut got = String::new();
+	end.read_to_string(&mut got).unwrap();
+	assert_eq!(got, "idle");
+}
+
+/// While a read-only open in a child waits, this process holds no end of
+/// the FIFO (its pin, where it has one, is an `O_PATH` descriptor, no end),
+/// so a process another thread forks meanwhile copies none. The control: an
+/// end opened meanwhile is seen.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_read_open_in_a_child_holds_no_end_while_it_waits() {
+	let Some((_dir, fifo, watch)) = fifo_it_may_not_write("fifo-child-held") else {
+		return;
+	};
+	let token = CancellationToken::new();
+	let scoped = BlockingFs::native().with_cancellation(token.clone());
+	let opener = {
+		let fifo = fifo.clone();
+		std::thread::spawn(move || scoped.open(&fifo))
+	};
+	assert!(children_started(&watch, 1), "no child started");
+	let control = fifo_end(&fifo, false).unwrap();
+	assert_eq!(fifo_ends_held(&fifo), 1, "control: an end this process holds is not seen");
+	drop(control);
+	assert_eq!(fifo_ends_held(&fifo), 0, "the open holds an end of the FIFO while it waits");
+	token.cancel();
+	let err = opener.join().unwrap().unwrap_err();
+	assert!(is_cancelled(&err), "{err}");
+}
+
+/// A writer that opens, writes and closes at once ends a read-only open in a
+/// child, as it ends a blocking open: the end it returns reads those bytes,
+/// with no second writer.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_childs_open_reads_a_writer_that_came_and_went() {
+	let Some((_dir, fifo, watch)) = fifo_it_may_not_write("fifo-child-came") else {
+		return;
+	};
+	let scoped = BlockingFs::native().with_cancellation(CancellationToken::new());
+	let (sent, opened) = std::sync::mpsc::channel();
+	let opener = {
+		let fifo = fifo.clone();
+		std::thread::spawn(move || {
+			let _ = sent.send(scoped.open(&fifo));
+		})
+	};
+	assert!(children_started(&watch, 1), "no child started");
+	set_fifo_mode(&fifo, 0o600);
+	// The child in `open(2)` is the reader the writer's open needs.
+	let deadline = std::time::Instant::now() + Duration::from_secs(10);
+	loop {
+		let no_spawn = SPAWNS.read();
+		match fifo_end(&fifo, true) {
+			Ok(mut writer) => {
+				writer.write_all(b"first").unwrap();
+				drop(writer);
+				drop(no_spawn);
+				break;
+			},
+			Err(err)
+				if err.raw_os_error() == Some(libc::ENXIO) && std::time::Instant::now() < deadline =>
+			{
+				drop(no_spawn);
+				std::thread::sleep(Duration::from_millis(1));
+			},
+			Err(err) => panic!("the writer's open: {err}"),
+		}
+	}
+	let mut end = opened
+		.recv_timeout(Duration::from_secs(10))
+		.expect("the open did not return for its writer")
+		.unwrap();
+	opener.join().unwrap();
+	let mut got = String::new();
+	end.read_to_string(&mut got).unwrap();
+	assert_eq!(got, "first");
 }
