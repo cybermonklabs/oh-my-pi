@@ -939,9 +939,17 @@ export interface SessionStorage {
 	 *
 	 * File-like backends rewrite the fixed-width JSONL title slot; indexed
 	 * backends can store the semantic title fields and synthesize the slot when
-	 * reading.
+	 * reading. With `options.expectedIdentity` ({@link SessionStorageStat.identity}),
+	 * file storage refuses with {@link SessionWriteConflictError}, writing nothing,
+	 * when the file it opened at `path` is another one: it checks the open file
+	 * under the publish lock, so a file put there after any earlier check is met
+	 * too. Backends without file identities ignore it.
 	 */
-	updateSessionTitle(path: string, update: SessionTitleUpdate): Promise<void>;
+	updateSessionTitle(
+		path: string,
+		update: SessionTitleUpdate,
+		options?: Pick<SessionStorageWriteOptions, "expectedIdentity">,
+	): Promise<void>;
 	statSync(path: string): SessionStorageStat;
 	/**
 	 * The stored byte length from a fresh backend read, before any display title overlay.
@@ -1487,6 +1495,11 @@ function statPathByHandle(filePath: string): fs.BigIntStats | undefined {
 	}
 }
 
+/** {@link SessionStorageStat.identity} of the file `stats` describe; undefined where the filesystem gives no inode. */
+function statsIdentity(stats: fs.Stats): string | undefined {
+	return stats.ino ? `${stats.dev}:${stats.ino}` : undefined;
+}
+
 function fileStat(path: string): SessionStorageStat {
 	const stats = fs.statSync(path);
 	return {
@@ -1494,7 +1507,7 @@ function fileStat(path: string): SessionStorageStat {
 		mtimeMs: stats.mtimeMs,
 		mtime: stats.mtime,
 		birthtimeMs: stats.birthtimeMs,
-		identity: stats.ino ? `${stats.dev}:${stats.ino}` : undefined,
+		identity: statsIdentity(stats),
 	};
 }
 
@@ -2917,7 +2930,11 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
-	async updateSessionTitle(fpath: string, update: SessionTitleUpdate): Promise<void> {
+	async updateSessionTitle(
+		fpath: string,
+		update: SessionTitleUpdate,
+		options?: Pick<SessionStorageWriteOptions, "expectedIdentity">,
+	): Promise<void> {
 		const target = sessionPublishTarget(fpath);
 		this.#withPublishLock(
 			target,
@@ -2926,6 +2943,14 @@ export class FileSessionStorage implements SessionStorage {
 				try {
 					if (journal && !isLockedJournal(fs.fstatSync(fd, { bigint: true }), journal)) {
 						throw journalReplacedError(target);
+					}
+					// The file opened, not the one a stat before the lock saw: a cooperating writer replaces under this lock.
+					if (options?.expectedIdentity !== undefined) {
+						const opened = fs.fstatSync(fd);
+						const found = statsIdentity(opened);
+						if (found !== undefined && found !== options.expectedIdentity) {
+							throw new SessionWriteConflictError(target, opened.size, opened.size);
+						}
 					}
 					const buf = Buffer.from(serializeTitleSlot(update), "utf-8");
 					let offset = 0;
