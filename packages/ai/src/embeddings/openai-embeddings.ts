@@ -94,7 +94,7 @@ export async function embedOpenAI(
 	model = withOpenAIVendorBaseUrl(model);
 	const fetchImpl = vendorRequestFetch(options.fetch, isRedirectedOpenAIModel(model));
 	const body = {
-		model: model.id,
+		model: model.requestModelId ?? model.id,
 		input: request.input,
 		encoding_format: request.encodingFormat,
 		...(request.dimensions !== undefined && { dimensions: request.dimensions }),

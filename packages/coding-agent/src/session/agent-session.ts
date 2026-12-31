@@ -1481,6 +1481,18 @@ interface TitleInput {
 const INTERRUPTED_THINKING_MIN_CHARS = 60;
 const SESSION_CWD_CHANGE_REJECTED = Symbol("sessionCwdChangeRejected");
 
+/** Whether `refreshed` describes the same selector differently: limits, input, price class, reasoning or its effort levels. */
+function describesDifferently(current: Model, refreshed: Model): boolean {
+	return (
+		refreshed.contextWindow !== current.contextWindow ||
+		refreshed.maxTokens !== current.maxTokens ||
+		refreshed.reasoning !== current.reasoning ||
+		refreshed.input.join() !== current.input.join() ||
+		refreshed.pricingStatus !== current.pricingStatus ||
+		!Bun.deepEquals(refreshed.thinking, current.thinking)
+	);
+}
+
 /**
  * Translate a `power.sleepPrevention` mode into `PowerAssertion.start` options,
  * or `undefined` when the mode asks for no assertion at all.
@@ -5254,7 +5266,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// once discovery settles.
 		void this.#retryInactiveAdvisorAfterModelDiscovery();
 		void this.#revalidateFallbackChainsAfterModelDiscovery();
-		if (config.rebindModelAfterDiscovery) void this.#rebindActiveModelAfterModelDiscovery();
+		if (config.rebindModelAfterDiscovery) {
+			void this.#rebindActiveModelAfterModelDiscovery();
+			if (typeof this.#modelRegistry.onCatalogLanded === "function") {
+				this.addDisposer(this.#modelRegistry.onCatalogLanded(() => void this.#followEndpointDescription()));
+			}
+		}
 		void this.#surfaceModelRegistryWarningsAfterDiscovery();
 		this.#watchWorkspaceAndPowerSettings();
 		this.#watchSessionSettings();
@@ -21150,7 +21167,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Takes the requested model's row from the catalog again when its window, inputs, price class or pass speeds changed,
+	 * Takes the requested model's row from the catalog again when its description or pass speeds changed,
 	 * so a return to it serves with the current ones.
 	 */
 	#refreshRequestedModel(): void {
@@ -21159,9 +21176,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!found) return;
 		const refreshed = this.#modelRegistry.fitContextWindow(withUpstreamPinOf(found, requested), this.settings);
 		if (
-			refreshed.contextWindow !== requested.contextWindow ||
-			refreshed.input.join() !== requested.input.join() ||
-			refreshed.pricingStatus !== requested.pricingStatus ||
+			describesDifferently(requested, refreshed) ||
 			refreshed.serviceTiers?.join() !== requested.serviceTiers?.join()
 		) {
 			this.#requestedModel = refreshed;
@@ -25566,7 +25581,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * discovery; the bundled base entry still carries the full long-context
 	 * window, so a fresh session runs with the 1.05M window that contradicts the
 	 * 400K catalog value until the user re-selects the same model. Re-look-up the
-	 * active selector post-discovery and, when its window, input modalities, price class or pass speeds changed, fold
+	 * active selector post-discovery and, when its description or pass speeds changed, fold
 	 * the refreshed spec into the live model. Same selector, so this is a metadata
 	 * refresh with no provider-session reset; reconcile model-dependent tools and
 	 * the head before `model_changed` notifies the status line and RPC
@@ -25587,6 +25602,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.#rebindDiscoveredModel(current);
 	}
 
+	/** Takes the active and the requested model's description again after its endpoint listed its models anew. */
+	async #followEndpointDescription(): Promise<void> {
+		if (this.#isDisposed) return;
+		const requested = this.#requestedModel;
+		if (requested && this.#modelRegistry.followsEndpointList(requested.provider)) this.#refreshRequestedModel();
+		const current = this.model;
+		if (current && this.#modelRegistry.followsEndpointList(current.provider)) {
+			await this.#rebindDiscoveredModel(current);
+		}
+	}
+
 	async #rebindDiscoveredModel(current: Model): Promise<void> {
 		const found = this.#modelRegistry.find(current.provider, current.id);
 		const speedsChanged =
@@ -25601,14 +25627,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				? { ...current, serviceTiers: [] }
 				: undefined;
 		if (!refreshed) return;
-		if (
-			!speedsChanged &&
-			refreshed.contextWindow === current.contextWindow &&
-			refreshed.input.join() === current.input.join() &&
-			refreshed.pricingStatus === current.pricingStatus
-		) {
-			return;
-		}
+		if (!speedsChanged && !describesDifferently(current, refreshed)) return;
 		this.agent.setModel(refreshed);
 		await this.#reconcileModelDependentState();
 		if (this.#isDisposed) return;

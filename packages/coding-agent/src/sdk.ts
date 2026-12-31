@@ -2343,6 +2343,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				cacheDbPath: getModelDbPath(agentDir),
 			},
 		);
+	// A registry built here belongs to the session: disposing the session disposes it.
+	const ownedModelRegistry = options.modelRegistry ? undefined : modelRegistry;
 	let prewalk = options.prewalk;
 	let deferredPrewalk = options.deferredPrewalk;
 	// Track whether we internally created the authStorage so we can close it
@@ -6803,6 +6805,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 		// A caller-supplied store belongs to the caller (the CLI keeps it in sync itself).
 		if (ownsAuthStorage) createAuthStorageSettingsSync(session, authStorage, modelRegistry);
+		if (ownedModelRegistry) session.addDisposer(() => ownedModelRegistry.dispose());
 		// Prompt inputs (rule bucketing, the `tools.format` dialect, personality, …) reach the
 		// head through the settings-wide head refresh below; security settings fold at once (further down).
 		// Privacy applies at once: sent messages re-render without images from the next request.
@@ -7956,6 +7959,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				await releaseComputerSessionsForOwner(evalKernelOwnerId);
 				await disposeKernelSessionsByOwner(evalKernelOwnerId);
 				await disposeVmContextsByOwner(evalKernelOwnerId);
+				ownedModelRegistry?.dispose();
 				if (ownsAuthStorage) authStorage.close();
 			}
 		} catch (cleanupError) {
