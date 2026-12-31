@@ -18,6 +18,7 @@ import {
 	SessionLockError,
 	SessionReadConflictError,
 	SessionWriteConflictError,
+	SessionWriteRefusalsError,
 } from "./session-storage";
 import { SessionIndexScopeError, SessionStorageConfigError } from "./session-storage-errors";
 import { SessionRenameRaceError } from "./sql-session-storage";
@@ -44,6 +45,8 @@ function rebuild(errorClass: ErrorClass | undefined, name: string, message: stri
 const STORE_ERROR_CLASSES = new Map<string, ErrorClass>();
 for (const [name, errorClass] of [
 	["SessionWriteConflictError", SessionWriteConflictError],
+	// A whole-store drain's several refusals, each with its key (`failures` crosses as the error's own field).
+	["SessionWriteRefusalsError", SessionWriteRefusalsError],
 	["SessionReadConflictError", SessionReadConflictError],
 	["SessionFileMissingError", SessionFileMissingError],
 	["SessionLockError", SessionLockError],
