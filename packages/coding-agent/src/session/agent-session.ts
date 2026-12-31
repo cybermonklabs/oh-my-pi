@@ -816,6 +816,7 @@ import { LeftoverProcessTracker } from "./leftover-processes";
 import { EAGER_TODO_PRELUDE_MESSAGE_TYPE, TodoTracker, type TodoTrackerHost } from "./todo-tracker";
 import { TtsrCoordinator, type TtsrCoordinatorHost } from "./ttsr-coordinator";
 import { isGuardedWireApi, PrefixEpochGuard } from "./prefix-epoch-guard";
+import { payloadKeepsHead } from "./head-keeping-payload";
 
 import { cfgAdvisorEnabled, cfgAdvisorMaxNotesPerUpdate } from "../advisor/settings";
 import { cfgDisasmBackend } from "../disasm/active";
@@ -2234,6 +2235,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#unpersistedHead: HeadFold | undefined;
 	/** The unwritten fold the model call in flight captured; written once that call goes out. */
 	#inFlightFold: HeadFold | undefined;
+	/**
+	 * The head the main request in flight sends to a model that reads its input append-only, written once the
+	 * provider accepts that request, and only when its payload keeps the prefix ({@link #settleAcceptingHead}).
+	 */
+	#acceptingHead: { fold: HeadFold; data: PersistedHeadData; keepsPrefix: boolean } | undefined;
 	/**
 	 * Sanctioned moves of every model's request prefix so far: forced events, transcript changes and
 	 * message-layer rewrites. With {@link #modelPrefixEpochs}, the epoch the transforms that keep a sent
@@ -7606,6 +7612,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.agent.steer(checkpointReminder);
 		}
 
+		// The provider accepted the request once its reply streams content, or once the reply ends with neither an
+		// error nor an abort. A reply that ends before any content shows no acceptance; its head stays unwritten.
+		if (
+			event.type === "message_update" &&
+			event.message.role === "assistant" &&
+			event.assistantMessageEvent.type !== "start"
+		) {
+			this.#settleAcceptingHead(true);
+		}
+		if (event.type === "message_end" && event.message.role === "assistant") {
+			const reply = event.message;
+			const output = reply.content.some(block => block.type !== "text" || block.text.length > 0);
+			this.#settleAcceptingHead(output || (reply.stopReason !== "error" && reply.stopReason !== "aborted"));
+		}
 		// Local completion time for prompt→yield timing: stamped here, not by the
 		// provider, so the usage row's Δ is exact and provider-independent — some
 		// providers never report `duration` (gitlab-duo) or stamp `timestamp` at
@@ -7623,6 +7643,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#replyPendingFor = undefined;
 			this.#tools.clearHeadInFlight();
 			this.#inFlightFold = undefined;
+			this.#acceptingHead = undefined;
 		}
 		if (event.type === "turn_start") {
 			this.#advisors.onPrimaryTurnStart();
@@ -9601,6 +9622,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#pinnedTextVerbosity.clear();
 		this.#unpersistedHead = undefined;
 		this.#inFlightFold = undefined;
+		this.#acceptingHead = undefined;
 		this.#lastTurnSystemPromptOverride = undefined;
 		// A compaction of the transcript left behind folds nothing in this one.
 		this.#compactionHeadSeq = Number.NEGATIVE_INFINITY;
@@ -9801,7 +9823,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const fold = this.#inFlightFold;
 		if (!fold) return;
 		this.#inFlightFold = undefined;
-		if (this.#unpersistedHead === fold) this.#unpersistedHead = undefined;
 		const data: PersistedHeadData = {
 			version: VERSION,
 			modelKey: fold.modelKey,
@@ -9810,7 +9831,42 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			parameterHashes: fold.parameterHashes,
 			promptToolNames: fold.promptToolNames,
 		};
+		this.#writeHead(fold, data);
+	}
+
+	/**
+	 * Writes a fold's head. A model that reads its input append-only has its head written only once the provider
+	 * accepts the request that sends it ({@link #settleAcceptingHead}); until then the fold stays unwritten, so a
+	 * request that is rejected, or whose payload keeps no prefix, leaves it for the next request to write.
+	 */
+	#writeHead(fold: HeadFold, data: PersistedHeadData): void {
+		const model = this.model;
+		if (model && isAppendOnlyModel(model) && fold.modelKey === wireModelKey(model)) {
+			this.#acceptingHead = { fold, data, keepsPrefix: true };
+			return;
+		}
+		if (this.#unpersistedHead === fold) this.#unpersistedHead = undefined;
 		this.sessionManager.appendCustomEntry(COMMITTED_HEAD_CUSTOM_TYPE, data);
+	}
+
+	/**
+	 * A main request's payload, as the hook left it, that keeps no prefix ({@link payloadKeepsHead}): its tools
+	 * carry MCP credentials, or it no longer sends the system prompt. It writes no head.
+	 */
+	#noteAcceptingHeadPayload(model: Model, payload: unknown): void {
+		const pending = this.#acceptingHead;
+		if (!pending || pending.fold.modelKey !== wireModelKey(model)) return;
+		if (!payloadKeepsHead(payload, pending.data.systemPrompt)) pending.keepsPrefix = false;
+	}
+
+	/** Writes the head of the request in flight if the provider `accepted` it and it kept the prefix; else drops it. */
+	#settleAcceptingHead(accepted: boolean): void {
+		const pending = this.#acceptingHead;
+		if (!pending) return;
+		this.#acceptingHead = undefined;
+		if (!accepted || !pending.keepsPrefix) return;
+		if (this.#unpersistedHead === pending.fold) this.#unpersistedHead = undefined;
+		this.sessionManager.appendCustomEntry(COMMITTED_HEAD_CUSTOM_TYPE, pending.data);
 	}
 
 	/** Count of forced head-fold events so far (mode changes, compaction, explicit reloads, extension rewrites). */
@@ -21448,6 +21504,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const replacement = upstreamOnPayload ? await upstreamOnPayload(payload, requestModel, signal) : undefined;
 			const effective = replacement ?? payload;
 			const targetModel = requestModel ?? model;
+			if (role === "main") this.#noteAcceptingHeadPayload(targetModel, effective);
 			if (isGuardedWireApi(targetModel.api) && effective !== null && typeof effective === "object") {
 				this.#prefixEpochGuard.observe({
 					api: targetModel.api,
