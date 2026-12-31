@@ -12,7 +12,7 @@ describe("model discovery of a built-in provider at another address", () => {
 			const sent: string[] = [];
 			for (const apiKey of KEYS) {
 				const fetch = async (input: string | URL | Request, init?: RequestInit) => {
-					const request = new Request(input instanceof URL ? input.href : input, init);
+					const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
 					const carried = [request.url, ...request.headers.values(), await request.text()].join(" ");
 					const { host } = new URL(request.url);
 					if (request.url.includes(apiKey) || (carried.includes(apiKey) && host !== "gateway.example")) {

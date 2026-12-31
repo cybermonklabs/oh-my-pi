@@ -190,7 +190,7 @@ async function runTurn(api: Api, answer: (n: number) => Response | undefined, se
 		enableLsp: false,
 		skipPythonPreflight: true,
 		toolNames: [],
-		cacheWarming: false,
+		cacheWarming: "off",
 	});
 	cleanups.push(() => session.dispose());
 	const announced: number[] = [];
