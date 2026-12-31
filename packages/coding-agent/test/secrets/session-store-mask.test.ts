@@ -796,7 +796,7 @@ describe("K24: matches that overlap", () => {
 			masked: "see [REDACTED:env:EDGE_TOKEN] end",
 		},
 		{
-			name: "(f) a short value that starts where a longer value's start occurs: 45 characters of the longer value are a cut of it",
+			name: "(f) a short value that starts where a longer value's start occurs: 41 characters of the longer value are a cut of it",
 			env: { A_TOKEN: SHORT, B_TOKEN: LONG },
 			text: `see ${SHORT}-and-a-longer-tail-of-the-XXXX end`,
 			masked: "see [REDACTED:env:B_TOKEN]XXXX end",
@@ -1192,6 +1192,38 @@ describe("a cut of a held value", () => {
 		const mask = maskerFor({ SERVICE_CONF_FILE: file }).snapshot(cwd);
 		const text = `${line} ${CUT_VALUE.slice(0, 60)} ${content}`;
 		expect(mask.maskText(text)).toBe(`${line} ${CUT_VALUE.slice(0, 60)} [REDACTED:file:SERVICE_CONF_FILE]`);
+	});
+
+	it("leaves raw a part of an environment value that is a path, a key of several lines or a JSON document", async () => {
+		const socket = await writeFile("agent.sock.held", "");
+		const slashToken = `/${[...CUT_VALUE].reverse().join("")}`;
+		const pem = `-----BEGIN OPENSSH PRIVATE KEY-----\n${CUT_VALUE}\n-----END OPENSSH PRIVATE KEY-----`;
+		const account = JSON.stringify({ type: "service_account", auth_uri: "https://accounts.fixture.example/o/auth" });
+		const env = {
+			SSH_AUTH_SOCK: socket,
+			GPG_AGENT_AUTH_SOCK: path.join(root, "relay.sock.gone"),
+			SERVICE_TOKEN_FILE: path.join(root, "gone", "missing-token-file.txt"),
+			DEPLOY_PRIVATE_KEY: pem,
+			SERVICE_ACCOUNT_KEY: account,
+			SIGNING_TOKEN: slashToken,
+		};
+		const mask = maskerFor(env).snapshot(cwd);
+		const parts = [
+			path.join(root, "agent.sock.other"),
+			path.join(root, "relay.sock.gate"),
+			path.join(root, "gone", "missing-token-other"),
+			"-----BEGIN OPENSSH PRIVATE KEY----- of another key",
+			'{"type":"service_account","auth_uri":"https://accounts.fixture.example/o/auth?x=1"',
+		];
+		expect({
+			parts: parts.map(part => mask.maskText(part)),
+			whole: mask.maskText(`${socket} ${pem}`),
+			slashCut: mask.maskText(`t ${slashToken.slice(0, 60)}`),
+		}).toEqual({
+			parts,
+			whole: "[REDACTED:env:SSH_AUTH_SOCK] [REDACTED:env:DEPLOY_PRIVATE_KEY]",
+			slashCut: "t [REDACTED:env:SIGNING_TOKEN]",
+		});
 	});
 
 	it("labels a source by its index when its name holds 24 characters of a held value, and by its name at 23", async () => {

@@ -1,4 +1,4 @@
-import type * as fs from "node:fs";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import {
 	AUTH_BROKER_CREDENTIAL_FILE_MAX_BYTES,
@@ -80,7 +80,8 @@ interface HeldValue {
 	readonly escaped: string;
 	/**
 	 * Whether a run of {@link MIN_CUT_CHARS} characters or more of it is masked too: true for a token
-	 * or a key, false for the whole content of a file that is more than one token.
+	 * or a key, false for a value of several lines or words, a JSON document, a path, and the value of
+	 * a `_FILE` variable.
 	 */
 	readonly cuts: boolean;
 }
@@ -89,8 +90,25 @@ const REFRESH_INTERVAL_MS = 60_000;
 /** The most the file a `_FILE` variable names may hold: a larger one gives no value. A secrets.yml has no bound. */
 const MAX_FILE_SOURCE_BYTES = MIB;
 const UNSAFE_NAME_CHARS = /[^A-Za-z0-9_.-]/g;
-/** A `_FILE` value that is one token: one line without white space that opens no JSON object or array. */
-const FILE_TOKEN = /^[^\s[{]\S*$/;
+/** A value that is one token: one line without white space that opens no JSON object or array. */
+const TOKEN_SHAPE = /^[^\s[{]\S*$/;
+
+/**
+ * Whether `value`, held from a secret source, is a token or a key, so that a run of
+ * {@link MIN_CUT_CHARS} characters of it is masked too: one token in shape, and not an absolute
+ * path that names something that exists or lies in a directory other than `/` that exists, as a
+ * secret-named variable such as `SSH_AUTH_SOCK` can hold.
+ */
+function isToken(value: string): boolean {
+	if (!TOKEN_SHAPE.test(value)) return false;
+	if (!value.startsWith("/")) return true;
+	const parent = path.dirname(value);
+	try {
+		return fs.statSync(parent === "/" ? value : parent, { throwIfNoEntry: false }) === undefined;
+	} catch {
+		return true;
+	}
+}
 
 /**
  * An immutable set of secret values and regexes, each mapped to a marker that
@@ -304,7 +322,7 @@ export class SessionStoreMasker {
 			this.#collectFile(AUTH_BROKER_TOKEN_FILE_ENV, value);
 			for (const bearer of observedAuthBrokerFileBearers(value)) {
 				if (bearer.length >= MIN_ENV_VALUE_LENGTH)
-					this.#holdNamed("file", AUTH_BROKER_TOKEN_FILE_ENV, bearer, true);
+					this.#holdNamed("file", AUTH_BROKER_TOKEN_FILE_ENV, bearer, isToken(bearer));
 			}
 		});
 		const projects: ProjectState[] = [];
@@ -366,7 +384,9 @@ export class SessionStoreMasker {
 			logger.warn("Session store masking could not read the environment", { error: String(err) });
 		}
 		collectSafely("env", () => {
-			for (const { name, value } of collectEnvSecretValues(env)) this.#holdNamed("env", name, value, true);
+			for (const { name, value } of collectEnvSecretValues(env)) {
+				this.#holdNamed("env", name, value, !name.endsWith("_FILE") && isToken(value));
+			}
 		});
 		collectSafely("file", () => {
 			for (const [name, value] of Object.entries(env)) {
@@ -408,13 +428,15 @@ export class SessionStoreMasker {
 			return;
 		}
 		this.#loggedReasons.delete(this.#reasonKey("file", name));
-		this.#holdNamed("file", name, content, FILE_TOKEN.test(content));
+		this.#holdNamed("file", name, content, isToken(content));
 		if (brokerFile) {
 			const bearer = authBrokerFileBearer(content);
 			if (bearer !== undefined) observeAuthBrokerFileBearer(filePath, bearer);
 		}
 		for (const line of content.split("\n")) {
-			for (const password of connectionUrlPasswords(line.trim())) this.#holdNamed("file", name, password, true);
+			for (const password of connectionUrlPasswords(line.trim())) {
+				this.#holdNamed("file", name, password, isToken(password));
+			}
 		}
 	}
 
@@ -490,7 +512,7 @@ export class SessionStoreMasker {
 		if (entry.type === "plain") {
 			// Obfuscate-mode plain values below the floor are never masked by the obfuscator either.
 			if (entry.mode === "replace" || entry.content.length >= MIN_OBFUSCATE_SECRET_LEN) {
-				held.holdValue(entry.content, true, source);
+				held.holdValue(entry.content, isToken(entry.content), source);
 			}
 			return;
 		}
