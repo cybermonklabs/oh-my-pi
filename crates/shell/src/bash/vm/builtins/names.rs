@@ -455,7 +455,7 @@ fn kinds(
 		};
 		let usable = super::misc::usable(ctx.k, ctx.cx.store, ctx.vp, name, intrinsic)?;
 		// bash's describe_command reads the hash table only without `-a`.
-		let from_hash = !all;
+		let from_hash = true;
 		match resolved {
 			Resolved::Intrinsic(_) | Resolved::NotFound if usable.is_some() => {
 				if !special {
