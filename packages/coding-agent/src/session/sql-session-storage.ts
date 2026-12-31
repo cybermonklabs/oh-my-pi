@@ -4823,9 +4823,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// A cut acquire refuses at once. Its release, the last when the caller that started a joined claim let it go,
 			// waits for the claim's answer; it goes on tracked (#releases), so a later claim of the id and drain() wait
 			// for it to delete a row the claim took.
-			if (cut) return refuse();
 			await this.#releases.get(claim.sessionId);
-			if (shared || claim.foreign || options.waitMs === undefined || this.#gate !== "row") return refuse();
+			if (cut || shared || claim.foreign || options.waitMs === undefined || this.#gate !== "row") return refuse();
 			// The holder lookup is part of the wait: none once the wait is over, none once it ended while the lookup
 			// waited for a connection, and the server ends one that is still waiting (behind a lock on the lease
 			// table) when what was left of the wait runs out.
