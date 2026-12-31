@@ -669,7 +669,7 @@ fn typeset_single(
 	}
 	let mut newspecial = false;
 	if usepm != 0 && pm.as_ref().is_some_and(|p| p.scope != locallevel) && on & PM_LOCAL != 0 {
-		if pmf & PM_SPECIAL != 0 && on & PM_HIDE == 0 && pmf & PM_HIDE & !off == 0 {
+		if pmf & PM_SPECIAL != 0 && on & PM_HIDE == 0 && (pmf & PM_HIDE & !off == 0 || pm.as_ref().is_some_and(|p| p.scope.is_some())) {
 			newspecial = true;
 		}
 		usepm = 0;
