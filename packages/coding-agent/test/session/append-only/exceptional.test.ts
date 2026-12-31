@@ -125,7 +125,6 @@ inventory(
 	"credential tools: exceptional first",
 	() => credentialRow({ ...MCP_SERVER, headers: { Authorization: `Bearer ${MCP_CREDENTIAL}` } }, true),
 	APPEND_ONLY_TARGETS,
-	"release 2: the head is recorded when the credential request is sent; the requests that follow are the same as in 18.18.6",
 );
 inventory(
 	"credential tools: effort changes on the exceptional request",
@@ -310,7 +309,6 @@ inventory(
 		};
 	},
 	APPEND_ONLY_TARGETS,
-	"release 2: the head is recorded when the request is sent, not at its first accepted event",
 );
 
 /**
@@ -498,7 +496,6 @@ inventory(
 		};
 	},
 	APPEND_ONLY_TARGETS,
-	"release 2: the head is recorded when the request is sent, before the hook removes the system prompt",
 );
 
 /** A hook that leaves the first request alone and rewrites every later one with `rewrite`. */
