@@ -292,6 +292,9 @@
 ### Fixed
 
 - Cache warming now refreshes a prompt cache that lives 100 seconds or less when its refresh timer fires a few seconds late, and no longer sends and pays for a refresh that waited for a provider slot until too little of the cache's lifetime was left.
+### Fixed
+
+- A session tool that browser code calls (`tool.<name>(…)`) no longer runs on after its tab is killed or its tab worker is replaced, as after a run timed out: the call is aborted.
 
 ## [19.9.0] - 2026-12-29
 
