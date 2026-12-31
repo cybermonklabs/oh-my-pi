@@ -22000,7 +22000,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Called wherever one of its terms changes (the run-setup terms end with their submission's admission).
 	 */
 	#noteTurnState(): void {
-		if (this.#turnStateCheckQueued) return;
+		if (this.#turnStateCheckQueued || this.#turnInFlightTold === this.#turnInFlightTold) return;
 		this.#turnStateCheckQueued = true;
 		queueMicrotask(() => {
 			this.#turnStateCheckQueued = false;
