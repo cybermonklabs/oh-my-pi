@@ -100,6 +100,9 @@ pub struct ProcessingContext {
 	/// True once a `$` address was checked on the current input's last line,
 	/// where GNU reads ahead through the following operands.
 	pub looked_past_input:    bool,
+	/// The "can't read" reports of the unreadable operands between this file
+	/// and the next input file, which GNU prints when that lookahead happens.
+	pub lookahead_reports:    Vec<String>,
 	/// Modification of input processing action
 	// This is required to avoid doubly borrowing the reader in the 'N'
 	// command.
@@ -8853,7 +8856,9 @@ fn process_file(
 		while let Some(command_rc) = current.take() {
 			let mut command = command_rc.borrow_mut();
 
-			if !applies(&mut command, reader, &pattern, context)? {
+			let matched = applies(&mut command, reader, &pattern, context)?;
+			report_lookahead(context, host);
+			if !matched {
 				// Advance to next command
 				current.clone_from(&command.next);
 				continue;
@@ -8978,7 +8983,9 @@ fn process_file(
 					}
 					// With no next line, end the script without printing the
 					// pattern space again.
-					if is_last_line(reader, context)? {
+					let last_line = is_last_line(reader, context)?;
+					report_lookahead(context, host);
+					if last_line {
 						pattern.clear();
 						break;
 					}
@@ -8999,6 +9006,7 @@ fn process_file(
 					let last_line =
 						reader.last_line().map_err(|e| read_error(&context.input_name, &e))?;
 					context.looked_past_input |= last_line;
+					report_lookahead(context, host);
 					// With no next line GNU sed ends the script: the pattern
 					// space is printed as it is, then the text `a` or `r` queued.
 					if last_line && (context.last_file || context.separate) {
@@ -9031,13 +9039,19 @@ fn process_file(
 				},
 				'q' => {
 					// Quit after printing the pattern space.
-					host.fail(*extract_variant!(command, Number) as i32);
+					// After an unreadable input GNU exits 2, whatever the code.
+					if host.exit_code() != 2 {
+						host.fail(*extract_variant!(command, Number) as i32);
+					}
 					context.stop_processing = true;
 					break;
 				},
 				'Q' => {
 					// Quit without printing the pattern space or queued appends.
-					host.fail(*extract_variant!(command, Number) as i32);
+					// After an unreadable input GNU exits 2, whatever the code.
+					if host.exit_code() != 2 {
+						host.fail(*extract_variant!(command, Number) as i32);
+					}
 					context.stop_processing = true;
 					return Ok(());
 				},
@@ -9173,25 +9187,57 @@ fn open_next_input<'p>(
 		match LineReader::open_with_host(path, host, context.separator(), context.unbuffered) {
 			Ok(reader) => return (directories, Some((path, reader))),
 			Err(e) if e.kind() == io::ErrorKind::IsADirectory => directories.push((path, e)),
-			Err(e) => host.error(format_args!("can't read {}: {}", path.display(), strip_errno(&e)), 2),
+			// GNU opens an operand only when the run reaches it, or when a `$` or
+			// `N` lookahead reads past the file before it: the caller reports it
+			// then ([`report_skipped`]).
+			Err(e) => directories.push((path, e)),
 		}
 	}
 	(directories, None)
 }
 
-/// Fail on directory operands reached as input, as GNU does, unless its `$` or
-/// `N` lookahead past the previous file already read them as empty.
-fn check_directories(
-	directories: Vec<(&PathBuf, io::Error)>,
+/// GNU's report of an input operand that did not open.
+fn cant_read(path: &std::path::Path, error: &io::Error) -> String {
+	format!("can't read {}: {}", path.display(), strip_errno(error))
+}
+
+/// Report the operands the run reached before its next input file, in order,
+/// as GNU does: an unreadable file prints "can't read", sets exit status 2 and
+/// the run goes on; a directory ends the run (it is refused for -i), unless a
+/// `$` or `N` lookahead past the file before it already read it as empty.
+/// GNU opens nothing past a directory that ends the run, so what follows it
+/// is not reported. What the lookahead read past was reported then
+/// ([`report_lookahead`]).
+fn report_skipped(
+	skipped: Vec<(&PathBuf, io::Error)>,
 	lookahead: bool,
-	context: &ProcessingContext,
+	context: &mut ProcessingContext,
+	host: &mut Host,
 ) -> SedResult<()> {
-	match directories.into_iter().next() {
-		Some((path, _)) if context.in_place => {
-			Err(SedError::new(4, format!("couldn't edit {}: not a regular file", path.display())))
-		},
-		Some((path, error)) if !(lookahead && context.looked_past_input) => Err(read_error(path, &error)),
-		_ => Ok(()),
+	let looked_past = lookahead && context.looked_past_input;
+	context.lookahead_reports.clear();
+	for (path, error) in skipped {
+		if error.kind() != io::ErrorKind::IsADirectory {
+			if !looked_past {
+				host.error(cant_read(path, &error), 2);
+			}
+		} else if context.in_place {
+			return Err(SedError::new(4, format!("couldn't edit {}: not a regular file", path.display())));
+		} else if !looked_past {
+			return Err(read_error(path, &error));
+		}
+	}
+	Ok(())
+}
+
+/// Once a `$` or `N` looked past the file, print the reports of the
+/// unreadable operands up to the next input file, at that point of the run,
+/// as GNU's lookahead opens them there.
+fn report_lookahead(context: &mut ProcessingContext, host: &mut Host) {
+	if context.looked_past_input {
+		for message in std::mem::take(&mut context.lookahead_reports) {
+			host.error(message, 2);
+		}
 	}
 }
 
@@ -9216,13 +9262,18 @@ pub fn process_all_files(
 	let mut first = true;
 
 	loop {
-		check_directories(directories, lookahead, context)?;
+		report_skipped(directories, lookahead, context, host)?;
 		let Some((path, mut reader)) = next.take() else {
 			break;
 		};
 		if lookahead {
 			(directories, next) = open_next_input(&mut paths, host, context);
 			context.last_file = next.is_none();
+			context.lookahead_reports = directories
+				.iter()
+				.filter(|(_, e)| e.kind() != io::ErrorKind::IsADirectory)
+				.map(|(path, e)| cant_read(path, e))
+				.collect();
 		} else {
 			directories = Vec::new();
 			context.last_file = paths.len() == 0;
@@ -9247,6 +9298,7 @@ pub fn process_all_files(
 		process_file(commands.clone(), &mut reader, output, context, host)?;
 		// A pending `N` at the end of a file read ahead into the next one.
 		context.looked_past_input |= context.input_action.is_some();
+		report_lookahead(context, host);
 
 		if context.stop_processing && path.as_os_str() == "-" {
 			let unread = reader.unread_bytes();
@@ -10106,6 +10158,7 @@ fn build_context(matches: &ArgMatches, paths: &ShellPaths) -> ProcessingContext 
 		saved_regex:          None,
 		saved_regex_from_address: false,
 		looked_past_input:    false,
+		lookahead_reports:    Vec::new(),
 		input_action:         None,
 		hold:                 ByteSpace { content: Vec::new(), terminated: true },
 		parsed_block_nesting: 0,
@@ -10994,6 +11047,88 @@ mod tests {
 			assert_eq!(code, 2, "{args:?}");
 			assert_eq!(capture.out(), expected, "{args:?}");
 			assert_eq!(capture.err(), "sed: can't read missing: No such file or directory\n", "{args:?}");
+		}
+	}
+
+	#[test]
+	fn builtin_reports_an_operand_only_once_the_run_reaches_it_like_gnu() {
+		// GNU opens an operand when the run reaches it, or when a `$` or `N` on
+		// the last line looks past the file before it, and reports it there:
+		// `w /dev/stderr` shows the order. A run that quits first never reports
+		// a missing operand after it, and after an unreadable input a quit
+		// exits 2, whatever its code.
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("f1"), "a\n").unwrap();
+		std::fs::write(dir.path().join("f2"), "a\nb\n").unwrap();
+		let cant_read = "sed: can't read missing: No such file or directory\n";
+		let (read_then, then_read) = (|line: &str| format!("{cant_read}{line}"), |line: &str| format!("{line}{cant_read}"));
+		let (a_after, a_before, b_after, b_before) = (read_then("a\n"), then_read("a\n"), read_then("b\n"), then_read("b\n"));
+		let x_after = read_then("x\n");
+		for (args, out, err, status) in [
+			(&["-n", "$w /dev/stderr", "f1", "missing"][..], "", a_after.as_str(), 2),
+			(&["-n", "w /dev/stderr", "f1", "missing"][..], "", a_before.as_str(), 2),
+			(&["-n", "$w /dev/stderr", "f2", "missing"][..], "", b_after.as_str(), 2),
+			(&["-n", "n;w /dev/stderr", "f2", "missing"][..], "", b_before.as_str(), 2),
+			(&["-n", "$w /dev/stderr", "-", "missing"][..], "", x_after.as_str(), 2),
+			(&["q7", "missing", "f1"][..], "a\n", cant_read, 2),
+			(&["q7", "f1", "missing"][..], "a\n", "", 7),
+			(&["$q7", "f1", "missing"][..], "a\n", cant_read, 2),
+			(&["Q5", "missing", "f1"][..], "", cant_read, 2),
+			(&["q0", "missing", "f1"][..], "a\n", cant_read, 2),
+			(&["q", "f1", "missing"][..], "a\n", "", 0),
+			(&["1q", "f2", "missing"][..], "a\n", "", 0),
+			(&["$q", "f1", "missing"][..], "a\n", cant_read, 2),
+			(&["-n", "$=", "f1", "missing"][..], "1\n", cant_read, 2),
+			(&["p", "f1", "missing"][..], "a\na\n", cant_read, 2),
+			(&["-s", "q", "f1", "missing"][..], "a\n", "", 0),
+			(&["-s", "$p", "f1", "missing"][..], "a\na\n", cant_read, 2),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, "x\n", dir.path());
+			assert_eq!(
+				(code, capture.out().as_str(), capture.err().as_str()),
+				(status, out, err),
+				"{args:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn builtin_reports_no_operand_past_a_directory_like_gnu() {
+		// A directory operand ends the run, and GNU opens nothing past it: a
+		// missing operand after it was reported first. A missing operand before
+		// it is reported. One after it is reported only when a `$` or `N`
+		// lookahead read past the directory; a run that quits first does not.
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::create_dir(dir.path().join("d")).unwrap();
+		std::fs::create_dir(dir.path().join("d2")).unwrap();
+		std::fs::write(dir.path().join("f1"), "a\n").unwrap();
+		let read_error = "sed: read error on d: Is a directory\n";
+		let cant_read = "sed: can't read missing: No such file or directory\n";
+		let both = format!("{cant_read}{read_error}");
+		let (a_after, a_then_d) = (format!("{cant_read}a\n"), format!("{cant_read}a\n{read_error}"));
+		for (args, out, err, status) in [
+			(&["p", "d", "missing"][..], "", read_error, 4),
+			(&["p", "f1", "d", "missing"][..], "a\na\n", read_error, 4),
+			(&["p", "d", "missing", "d2"][..], "", read_error, 4),
+			(&["-s", "p", "d", "missing"][..], "", read_error, 4),
+			(&["-s", "p", "f1", "d", "missing"][..], "a\na\n", read_error, 4),
+			(&["-i", "p", "d", "missing"][..], "", "sed: couldn't edit d: not a regular file\n", 4),
+			(&["p", "missing", "d"][..], "", both.as_str(), 4),
+			(&["p", "f1", "missing", "d"][..], "a\na\n", both.as_str(), 4),
+			(&["$p", "f1", "d", "missing"][..], "a\na\n", cant_read, 2),
+			(&["$p", "f1", "d", "missing", "f1"][..], "a\na\na\n", cant_read, 2),
+			(&["N", "f1", "d", "missing"][..], "a\n", cant_read, 2),
+			(&["q", "f1", "d", "missing"][..], "a\n", "", 0),
+			(&["$q", "f1", "d", "missing"][..], "a\n", cant_read, 2),
+			(&["-n", "$w /dev/stderr", "f1", "d", "missing"][..], "", a_after.as_str(), 2),
+			(&["-n", "-e", "$w /dev/stderr", "-e", "r d", "f1", "missing"][..], "", a_then_d.as_str(), 4),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, "x\n", dir.path());
+			assert_eq!(
+				(code, capture.out().as_str(), capture.err().as_str()),
+				(status, out, err),
+				"{args:?}"
+			);
 		}
 	}
 
