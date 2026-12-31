@@ -447,8 +447,8 @@ export class CredentialPool implements CredentialsApi {
 	}
 
 	/**
-	 * A stored login that only another omp can refresh: a refresh through this one's client would fail and disable it,
-	 * so it stays in the store unused, for that omp. A broker refreshes the logins it serves itself.
+	 * A stored login that this omp does not know (a later omp's): a refresh through the stored provider's client would
+	 * fail and disable it, so it stays in the store unused, for that omp. A broker refreshes the logins it serves itself.
 	 */
 	#leavesUnused(provider: string, { id, credential }: StoredCredential): boolean {
 		if (credential.type !== "oauth" || credential.refresh === REMOTE_REFRESH_SENTINEL) return false;

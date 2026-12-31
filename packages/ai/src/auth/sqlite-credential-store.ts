@@ -404,15 +404,18 @@ export function matchesReplacementCredential(
 }
 
 /**
- * Whether two OAuth credentials belong to the same account of the same organization,
+ * Whether two OAuth credentials belong to the same account of the same organization and workspace,
  * whichever identity key each is stored under. The email decides when both carry one;
  * otherwise a matching account id does, unless it is the organization's own id (a
  * ChatGPT workspace id shared by every member). Project ids are shared between users
- * and never count.
+ * and never count. A workspace-scoped grant (an Anthropic Console login) is a grant of
+ * its own beside the organization's subscription login of the same account, as its
+ * identity key keeps it.
  */
 export function isSameOAuthAccount(a: OAuthCredential, b: OAuthCredential): boolean {
 	const orgId = normalizeStoredAccountId(a.orgId);
 	if (orgId !== normalizeStoredAccountId(b.orgId)) return false;
+	if (normalizeStoredAccountId(a.workspaceId) !== normalizeStoredAccountId(b.workspaceId)) return false;
 	const emailA = normalizeStoredEmail(a.email);
 	const emailB = normalizeStoredEmail(b.email);
 	if (emailA !== null && emailB !== null) return emailA === emailB;

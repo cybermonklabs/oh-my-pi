@@ -26,11 +26,14 @@ export type OAuthCredentials = {
 	/** Human-readable organization name for display (may embed the email). */
 	orgName?: string;
 	/**
-	 * Workspace inside {@link orgId} the token is scoped to. An Anthropic Console login of another omp records it; it
-	 * keeps that grant apart from a subscription grant of the same organization.
+	 * Workspace inside {@link orgId} the token is scoped to. An Anthropic Console login records it; it keeps that
+	 * grant apart from a subscription grant of the same organization.
 	 */
 	workspaceId?: string;
-	/** The login that minted this grant, when another omp recorded one other than the provider it is stored under. */
+	/**
+	 * The login that minted this grant, when it is stored under another provider (`store-as`). The grant refreshes
+	 * through this login's client and token endpoint.
+	 */
 	loginProvider?: string;
 	/**
 	 * Account residency region (e.g. `"eu"`), when the provider is

@@ -15,6 +15,7 @@
 - `gatewayChatAdmission` and `gatewayCanServe` tell what the auth gateway's chat route would do with a request before it sends anything.
 - `isCreditBalanceTooLow(message)` recognizes Anthropic's rejection for an empty prepaid balance, and `calculateCreditBalanceBackoffMs` gives the wait before the request is worth repeating.
 - `StreamOptions.toolFreeTurn`: with `toolChoice: "none"`, the caller runs no tool call of the reply, so the Anthropic Messages adapter keeps the tools and sends no `tool_choice` (Anthropic keys its cached messages on it). It still sends `none` when the request after `onPayload` declares a tool the provider runs itself (a typed tool, an MCP server, or a gateway's own web search). Other adapters ignore it.
+- The Anthropic Console sign-in (`anthropic-console`, billed as API usage) is a login again. It is stored under `anthropic`, beside a Claude Pro/Max login of the same organization, and keyed by its workspace. A Console login that an earlier omp stored is used again.
 
 ### Fixed
 
@@ -22,7 +23,9 @@
 - `X-Claude-Code-Session-Id` names the parent conversation for a side request that reads its prompt cache, as the other routing headers do. A gateway that pins a conversation to one Anthropic organization by this header sent the side request to another one, which wrote the whole conversation to its own cache.
 - `OPENAI_BASE_URL` replaces `https://api.openai.com/v1` on every request of a built-in `openai` model (chat, the Codex socket opened at startup, embeddings, transcription, speech, images, judgments); before, these requests sent the key and the prompt to OpenAI.
 - A request over the `google-generative-ai` API names a discovered model as its endpoint listed it (`google/<model>` at some gateways). Before, it sent the shortened id, and the gateway did not know the model.
-- A stored login that only another omp can refresh, such as an Anthropic Console sign-in kept under `anthropic`, stays in the store unused. Before, the first start deleted it or the subscription login of the same organization as a duplicate.
+- A stored login that only a later omp can refresh stays in the store unused. Before, the first start deleted it or the subscription login of the same organization as a duplicate.
+- A login stored under another provider (`store-as`) that refreshes on its own records itself as `loginProvider` at sign-in, and its grant refreshes through that login's client and token endpoint. A recorded login that never refreshes (`refresh "none"`) keeps refreshing through the provider it is stored under.
+- `isSameOAuthAccount` tells a workspace-scoped login (an Anthropic Console sign-in) apart from the subscription login of the same account and organization, as their identity keys do.
 - A tool call whose arguments nest more than 1,000 arrays and objects inside each other is refused like invalid JSON, and the model is told. Such a call stayed in the history, and past about 10,000 levels every later request of its session failed with `Maximum call stack size exceeded`, after a restart too.
 - A request that `beforeDispatch` held is asked about again (`addModelCallGuard`) before it is sent, also when it is a provider's own repeat over HTTP or its route was chosen (`StreamOptions.routeChosen`). A refused repeat ends the call with a reply marked `heldByModelCallGuard`.
 - A request's `beforeDispatch` hook may return a promise, which holds the request until it settles; a rejection refuses it. It runs before each HTTP attempt, a provider's own retries included, and a held request gives up its provider concurrency slot while it waits. Judgments pass it to every attempt.
