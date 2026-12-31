@@ -1402,7 +1402,6 @@ async function retryLockRefusals<T>(boundMs: number, attempt: (deadline: number)
 		try {
 			return await attempt(deadline);
 		} catch (err) {
-			if (refusal && err instanceof LeaseWaitOver) throw refusal.error;
 			if (!isLockTimeoutError(err) || performance.now() >= deadline) throw err;
 			refusal = { error: err };
 			await Bun.sleep(NOWAIT_RETRY_MS);
