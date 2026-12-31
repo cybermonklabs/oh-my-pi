@@ -22,7 +22,7 @@
  */
 import "../thread/worker-log-install";
 import { parentPort } from "node:worker_threads";
-import { logger, postmortem } from "@oh-my-pi/pi-utils";
+import { logger, postmortem, toError } from "@oh-my-pi/pi-utils";
 import { consumeWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
 import { SQL } from "bun";
 import { type RpcFrame, RpcLink, rpcSync } from "../thread/rpc";
@@ -33,12 +33,14 @@ import {
 	type SessionStorageWriter,
 	SessionLeaseLostError,
 	SessionWriteConflictError,
+	SessionWriteRefusalsError,
 	type TranscriptDirectorySnapshot,
 } from "./session-storage";
 import { SqlSessionStorage } from "./sql-session-storage";
 import { describeThreadError } from "./storage-thread-errors";
 import {
 	BLOB_TIER_OPTIONAL_METHODS,
+	carryRefusalPath,
 	STORAGE_ASYNC_METHODS,
 	STORAGE_BLOB_TIER_KIND,
 	STORAGE_ITERATOR_KIND,
@@ -460,19 +462,37 @@ function addPeer(ends: StorageServerEnds): void {
 		},
 	);
 	link.handle("op", (method, args) => {
-		// A same-path call (a revive of the session) waits for the adoption of a dead client's spooled entries there.
-		if (adoptions.size > 0 && STORAGE_ASYNC_METHODS.has(method)) {
-			for (const arg of args) {
-				const adoption = typeof arg === "string" ? adoptions.get(arg) : undefined;
-				if (adoption) return adoption.then(() => dispatch(peer, method, args));
+		// The store keys its `refusalPath` answer by the error object, which never reaches the client: the answer goes
+		// with the error ({@link carryRefusalPath}), asked for the path of a drain call.
+		const drained = method === "drain" && typeof args[0] === "string" ? args[0] : undefined;
+		const carry = (error: unknown): never => {
+			const s = store;
+			throw s ? carryRefusalPath(s, error, drained) : error;
+		};
+		const run = (): unknown => {
+			// A same-path call (a revive of the session) waits for the adoption of a dead client's spooled entries.
+			if (adoptions.size > 0 && STORAGE_ASYNC_METHODS.has(method)) {
+				for (const arg of args) {
+					const adoption = typeof arg === "string" ? adoptions.get(arg) : undefined;
+					if (adoption) return adoption.then(() => dispatch(peer, method, args));
+				}
 			}
+			return dispatch(peer, method, args);
+		};
+		let result: unknown;
+		try {
+			result = run();
+		} catch (error) {
+			carry(error);
 		}
-		return dispatch(peer, method, args);
+		return result instanceof Promise ? result.catch(carry) : result;
 	});
 	link.handle("spoolAccept", (path, entries, prefix, materialize) => {
-		// An entry a manager made while its session was being dropped belongs to no stored session.
-		if (droppedPaths.has(path)) return;
+		// An entry a manager made while its session was being dropped belongs to no stored session: the client hears
+		// that the thread did not keep it.
+		if (droppedPaths.has(path)) return false;
 		peer.spool.accept(path, entries, prefix, materialize);
+		return true;
 	});
 	link.handle("admissionPending", () => {
 		const pending = store?.waitForAppendAdmission?.();
@@ -481,7 +501,7 @@ function addPeer(ends: StorageServerEnds): void {
 	});
 	link.handle("drainAndRelease", async boundMs => {
 		const s = store;
-		if (!s) return { drained: true, released: true, spool: { ...adoptionOutcomes, heldPaths: [] } };
+		if (!s) return { drained: true, released: true, spool: { ...adoptionOutcomes, heldPaths: [] }, refused: [] };
 		// R-exit: every other client is gone or going (the pool ended its workers): close each here, in this order,
 		// so its spooled entries are adopted before the drain, whatever order main's messages arrive in.
 		for (const other of peers.keys()) if (other !== peer.client) void closePeer(other);
@@ -490,19 +510,29 @@ function addPeer(ends: StorageServerEnds): void {
 		const adopted = await within(Promise.all(takeovers), boundMs);
 		clearTimeout(wake);
 		wakeAdoptions.resolve();
-		const drained = await within(
+		// Every write refusal the drain takes, with its key: the drain takes each out of the store's record, so one
+		// not returned here would be reported to nobody.
+		const refused: { path: string | undefined; message: string }[] = [];
+		const drainTaking = (): Promise<void> =>
 			s.drain().catch((error: unknown) => {
-				logger.warn("Session storage thread: the exit drain took a write failure", { err: error });
+				const failures =
+					error instanceof SessionWriteRefusalsError
+						? error.failures
+						: [{ path: s.refusalPath?.(error), error: toError(error) }];
+				for (const failure of failures) refused.push({ path: failure.path, message: failure.error.message });
+				logger.warn("Session storage thread: the exit drain took write failures", { refused });
 				throw error;
-			}),
-			boundMs,
-		);
+			});
+		const drained = await within(drainTaking(), boundMs);
 		const released = s.releaseHeldClaims ? await within(s.releaseHeldClaims(), boundMs) : true;
+		// A write still on the wire when the drain settled (a closed client's) can be refused while the claims are
+		// released: a second drain takes that refusal too, so the outcome never reads clean over it.
+		const settled = await within(drainTaking(), boundMs);
 		// Read now, with the outcomes: a path still adopting when the takeovers were waited for may have been written
 		// during the drain, and counting the snapshot before it would report it both held and confirmed.
 		const heldPaths = [...adoptions.keys()];
 		const spool = { ...adoptionOutcomes, held: adoptionOutcomes.held + heldPaths.length, heldPaths };
-		return { drained: drained && adopted, released, spool };
+		return { drained: drained && settled && adopted, released, spool, refused };
 	});
 	link.handle("blobTier", () => store?.blobTier);
 	link.onNotify("coordPut", (table, key, value) => {

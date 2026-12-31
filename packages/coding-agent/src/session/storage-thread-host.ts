@@ -220,16 +220,27 @@ export class StorageThreadHost {
 			logger.warn("session storage thread: ending the subagent workers at exit failed", { err });
 		}
 		try {
-			const { drained, released, spool } = await this.main.drainAndRelease(STORAGE_EXIT_BOUND_MS);
+			const { drained, released, spool, refused } = await this.main.drainAndRelease(STORAGE_EXIT_BOUND_MS);
 			if (!drained)
 				logger.warn("session storage thread: the store's queued writes did not drain at exit within the bound");
 			if (!released)
 				logger.warn("session storage thread: the store's release of held claims was not confirmed at exit");
+			// The log is a file the person may never read: what the store refused at exit, and what an ended worker
+			// made that the store does not hold, goes to standard error too, as the thread's death does.
+			for (const { path, message } of refused) {
+				logger.error("session storage thread: the store refused a session write at exit", { path, message });
+				const where = path ?? "a session";
+				process.stderr.write(`omp: the session store refused a write to ${where} at exit: ${message}\n`);
+			}
 			// Each ended worker's spooled entries: what its takeover wrote, and what the store still refused at exit.
 			if (spool.held > 0 || spool.lost > 0 || spool.diverged > 0) {
 				logger.error("session storage thread: entries of ended subagent workers were not written at exit", {
 					spool,
 				});
+				const where = spool.heldPaths.length > 0 ? ` (${spool.heldPaths.join(", ")})` : "";
+				process.stderr.write(
+					`omp: the session store does not hold entries of ${spool.held + spool.lost + spool.diverged} ended subagent session(s)${where}\n`,
+				);
 			}
 		} catch (err) {
 			logger.warn("session storage thread: drain and release at exit failed", { err });
