@@ -37,9 +37,11 @@ import {
 	type AgentToolContext,
 	type AgentToolResult,
 	type AgentTurnEndContext,
+	ASIDE_MESSAGE_COMMIT,
 	type AsideMessage,
 	type BeforeToolCallContext,
 	type BeforeToolCallResult,
+	type CommittableAsideMessage,
 	extractIntent,
 	type QueuedMessagePreparation,
 	type QueuedMessageQueue,
@@ -495,6 +497,7 @@ import {
 	ASYNC_PREVIEW_MAX_CHARS,
 	ASYNC_PREVIEW_TAIL_CHARS,
 	ASYNC_RESULT_MESSAGE_TYPE,
+	type AsyncResultDetails,
 	type AsyncResultEntry,
 	buildAsyncResultBatchMessage,
 	buildTanResultMessages,
@@ -962,6 +965,32 @@ const IDLE_DELIVERY_WINDOW_MS = 1_000;
 const RECORDS_LEFT_WITH_SESSION = "The session was replaced before the message was delivered";
 /** The same for a session that was disposed first. */
 const RECORDS_LEFT_WITH_DISPOSED_SESSION = "Session disposed before the records reached it";
+/**
+ * How long a disposal waits for completed background results still being formatted (an artifact being allocated or
+ * written) before it keeps them without the artifact (`#keepResultsStillFormatting`). A dispose for a process that is
+ * ending does not wait: postmortem gives its whole teardown 10 s, and it keeps them at once.
+ */
+const RESULT_DELAY_BOUND_MS = 10_000;
+
+/** A result whose format step still runs in the delivery sink ({@link AgentSession}'s `#deliverAsyncJobResult`). */
+interface AsyncDeliveryInFlight {
+	readonly manager: AsyncJobManagerApi;
+	readonly jobId: string;
+	readonly text: string;
+	readonly job: AsyncJob | undefined;
+	/** The delivery epoch its format step started in. */
+	readonly epoch: number;
+	/**
+	 * Whether the dispose kept its result without the artifact (at its deadline, or at once for a process that is
+	 * ending); the format step then adds nothing.
+	 */
+	kept: boolean;
+	/** The artifact its format step allocated, once allocated. */
+	artifactPath?: string;
+}
+
+/** Where a notice that a completed background result missed the transcript comes from (shown by print mode too). */
+export const RESULT_LEFT_OUT_NOTICE_SOURCE = "background-results";
 const AGENT_START_POLICY_MAX_ATTEMPTS = 3;
 /**
  * How long the first turn waits for deferred UI/RPC MCP startup (the sdk's startup barrier
@@ -2173,6 +2202,31 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#asyncDeliveryEpoch = 0;
 	/**
+	 * {@link #asyncDeliveryEpoch} as {@link beginDispose} found it. The dispose's own bump (in
+	 * {@link #cancelOwnAsyncJobs}) retires no result: a result of this epoch still goes to the transcript.
+	 */
+	#asyncDeliveryEpochAtDispose: number | undefined;
+	/**
+	 * The format steps of the delivery sink's calls still running (an artifact being allocated or written), each with
+	 * the result it formats; the dispose waits for them before it detaches from the agent, and keeps the ones still
+	 * running at its deadline ({@link #keepResultsStillFormatting}).
+	 */
+	readonly #asyncDeliveriesInFlight = new Map<Promise<unknown>, AsyncDeliveryInFlight>();
+	/**
+	 * The records each wake turn holds while it waits to start, with the session generation it started in: the
+	 * preparation of an idle flush's turn (the yield queue's `injectIdle`) or of an IRC wake ({@link #startIrcWake}),
+	 * which can wait for a deferred extension load or a hook no abort ends, then the wake turn observer, an outside
+	 * callback, until the turn takes them; and an IRC wake parked behind a compaction. A dispose ends each such wait in
+	 * a discard, since no turn of a disposed session starts, so {@link beginDispose} keeps the completed background
+	 * results among them first ({@link #keepWaitingWakeResults}). Each hold is its own object
+	 * ({@link #holdWakeRecords}): a wake that hands its records to another ends only its own.
+	 */
+	readonly #wakesWaiting = new Map<AgentMessage[], { readonly sessionGeneration: number }>();
+	/** The records {@link #keepWakeResults} kept: a later keep of the same wake does not write them again. */
+	readonly #keptWakeRecords = new WeakSet<AgentMessage>();
+	/** Stops the exit-time report of a dispose for an ending process ({@link #reportUnsavedResultsAtExit}). */
+	#cancelUnsavedResultsExitReport: (() => void) | undefined;
+	/**
 	 * Receipts a released wave's first delivery left its siblings, until each sibling's own delivery takes it. Each
 	 * carries the sibling's job generation, so a reused job id never adopts an earlier run's receipt.
 	 */
@@ -3175,6 +3229,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const sessionGeneration = this.#sessionGeneration;
 			this.#ircWakesAwaitingCompaction++;
 			this.#parkedIrcWakes.add(wakeRecords);
+			// A dispose during the waits below keeps the completed results among these records (#wakesWaiting).
+			const releaseWait = this.#holdWakeRecords(wakeRecords, sessionGeneration);
 			this.#notifyWakeState();
 			void contextReplacement
 				.then(async () => {
@@ -3189,8 +3245,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						this.#discardIrcRecords(wakeRecords, new Error(RECORDS_LEFT_WITH_SESSION));
 						return;
 					}
-					// Withdrawal may remove the entire group during either wait.
+					// Withdrawal may remove the entire group during either wait. A dispose during them kept the completed
+					// results among the records ({@link #keepWaitingWakeResults}).
 					if (this.#isDisposed || wakeRecords.length === 0) return;
+					releaseWait();
 					this.#parkedIrcWakes.delete(wakeRecords);
 					if (this.#hasAdmittedRunSubmission()) {
 						// Input admitted during the compaction goes first. Prompt setup folds pending IRC
@@ -3212,6 +3270,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				})
 				.catch(error => logger.warn("IRC wake after compaction failed", { error: String(error) }))
 				.finally(() => {
+					releaseWait();
 					this.#parkedIrcWakes.delete(wakeRecords);
 					this.#ircWakesAwaitingCompaction--;
 					this.#notifyWakeState();
@@ -3264,6 +3323,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let promptChangeNotice: AgentMessage | undefined;
 		/** Takes the turn's system prompt off the agent again, until the turn starts. */
 		let returnSystemPrompt: (() => void) | undefined;
+		// From here until the turn takes the records a dispose keeps the completed results among them (#wakesWaiting):
+		// the checks after the preparation and after the observer end the wake on a disposed session. A path that
+		// writes or queues the records again ends the hold first, so a dispose does not write them twice.
+		const releaseWait = this.#holdWakeRecords(records, sessionGeneration);
 		// A pooled-turn yield transition (item-set mutation + prompt rebuild) may be
 		// in flight when the wake lands. Starting the turn on the stale prompt would
 		// advertise one yield schema while the runtime enforces the other, so join
@@ -3283,6 +3346,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				} catch (error) {
 					// A preparation that fails starts no turn: the records stay in the transcript of their session.
 					if (!(await this.#sessionGenerationChanged(sessionGeneration)) && !this.#isDisposed) {
+						releaseWait();
 						this.#recordWithoutTurn(records);
 					}
 					throw error;
@@ -3299,15 +3363,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#discardIrcRecords(records, new Error(RECORDS_LEFT_WITH_SESSION));
 					return;
 				}
+				// A dispose during the waits above leaves no turn to take the records: the completed results among them
+				// are kept or the user is told ({@link #leaveWithDisposedSession}), and the rest are discarded.
 				if (this.#isDisposed) {
-					this.#discardIrcRecords(records, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
+					this.#leaveWithDisposedSession(records, sessionGeneration);
 					return;
 				}
 				if (this.#holdResetIrc(records)) {
+					releaseWait();
 					releaseOpeners?.();
 					return;
 				}
 				if (this.#acpDefersAgentInitiatedTurns()) {
+					releaseWait();
 					releaseOpeners?.();
 					this.#irc.queueAside(records);
 					logger.debug("IRC wake turn deferred to the ACP client's next turn");
@@ -3323,12 +3391,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// turns cannot flush them, for a monitored wake after clearing.
 					// Flushing them as ordinary asides would feed them to the batch
 					// with no observer to reply to the sender.
+					releaseWait();
 					releaseOpeners?.();
 					this.#irc.queueDeferredWake(records);
 					logger.debug("IRC wake turn parked while pooled");
 					return;
 				}
 				if (this.agent.state.isStreaming) {
+					releaseWait();
 					releaseOpeners?.();
 					this.#irc.queueAside(records);
 					logger.debug("IRC wake turn deferred behind the running turn");
@@ -3342,12 +3412,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				);
 				if (!prepared) {
 					// An abort ended the preparation, not the wake: the records get the turn or the fold that follows it.
+					releaseWait();
 					releaseOpeners?.();
 					this.#irc.queueAside(records);
 					return;
 				}
 				observation = this.#startTurnObservation(records);
-				// The observer is an outside callback and can end the session before the turn is claimed.
+				// The observer is an outside callback and can end the session before the turn is claimed. The wake still
+				// held the records then, so the dispose kept the completed results among them
+				// ({@link #keepWaitingWakeResults}); no turn starts, and the rest are discarded.
 				if (this.#isDisposed) {
 					this.#discardIrcRecords(records, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
 					return;
@@ -3358,6 +3431,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				delivery = this.yieldQueue.takeIdle();
 				const delivered = delivery.messages;
 				const turnMessages = delivered.length > 0 ? [...records, ...this.#withPreludeGuide(delivered)] : records;
+				// The turn takes the records from here: a dispose during it leaves the records the turn wrote to it.
+				releaseWait();
 				const run = this.agent.prompt(promptChangeNotice ? [promptChangeNotice, ...turnMessages] : turnMessages);
 				returnSystemPrompt = undefined;
 				dispatched();
@@ -3391,6 +3466,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			.finally(async () => {
 				returnSystemPrompt?.();
 				releaseOpeners?.();
+				releaseWait();
 				dispatched();
 				try {
 					await this.#waitForPostPromptRecovery(generation);
@@ -4295,6 +4371,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				let returnSystemPrompt: (() => void) | undefined;
 				const sessionGeneration = this.#sessionGeneration;
 				const inFlightEpoch = this.#beginInFlight();
+				// From here until the turn takes them a dispose keeps the completed results among these deliveries
+				// (#wakesWaiting): the preparation and the turn observer below can each span one.
+				const releaseWait = this.#holdWakeRecords(messages, sessionGeneration);
 				try {
 					const preparation = await this.#prepareAgentStart(
 						first,
@@ -4312,6 +4391,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						this.#discardIrcRecords(messages, new Error(RECORDS_LEFT_WITH_SESSION));
 						return;
 					}
+					// A dispose during the preparation kept the completed results among the deliveries (the hold above); no
+					// turn starts, and the rest are discarded.
 					if (this.#isDisposed) {
 						this.#discardIrcRecords(messages, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
 						return;
@@ -4337,12 +4418,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						this.#ircWakeTurnObserver && !this.#openTurnObservation
 							? this.#startTurnObservation(messages)
 							: undefined;
+					// The observer can end the session too: the hold above is still on, so the dispose kept the completed
+					// results among the deliveries ({@link #keepWaitingWakeResults}). No turn starts; the rest are discarded.
 					if (this.#isDisposed) {
 						this.#discardIrcRecords(messages, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
 						return;
 					}
 					// Changed rules may not wait for a person: the turn tells them first.
 					promptChangeNotice = this.#tools.takePromptChangeNotice();
+					// The turn takes the deliveries from here: a dispose during it leaves the records it wrote to it.
+					releaseWait();
 					const run = this.agent.prompt(
 						promptChangeNotice ? [promptChangeNotice, ...messages] : messages.length === 1 ? first : messages,
 					);
@@ -4354,6 +4439,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					throw error;
 				} finally {
 					returnSystemPrompt?.();
+					releaseWait();
 					this.#endInFlight(inFlightEpoch);
 					// The delivery receipt settles when injectIdle returns; waiting for
 					// owned deliveries here would wait on this very flush.
@@ -6184,17 +6270,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 	}
 
+	/**
+	 * A result that completes while the session is being disposed is not dropped: it goes into the transcript with no
+	 * turn, or the user is told it did not ({@link #keepResultsAtDispose}). Its format step is tracked in
+	 * {@link #asyncDeliveriesInFlight}: the dispose waits for it before it detaches from the agent, and at its deadline
+	 * keeps the result without its artifact ({@link #keepResultsStillFormatting}).
+	 */
 	async #deliverAsyncJobResult(
 		manager: AsyncJobManagerApi,
 		jobId: string,
 		text: string,
 		job?: AsyncJob,
 	): Promise<void> {
-		if (this.#isDisposed) return;
 		if (this.#staleJobDelivery(manager, job)) throw new Error(CLOSED_ASYNC_DELIVERY);
 		if (manager.isDeliverySuppressed(jobId)) throw new Error(yieldQueueStaleMessage("async-result"));
 		const tanRequest = job?.request;
 		if (job && tanRequest !== undefined) {
+			// A disposing session takes no `/tan` result: the clone's own transcript keeps it.
+			if (this.#isDisposed) return;
 			await this.#deliverTanResult(jobId, job, tanRequest);
 			return;
 		}
@@ -6205,9 +6298,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// must not enqueue — the suppression marker alone is unreliable because
 		// job-id reuse clears it.
 		const epoch = this.#asyncDeliveryEpoch;
-		if (job?.deliveryGroup !== undefined) return this.#deliverWave(manager, job, text, epoch);
-		const entry = await this.#asyncResultEntry(manager, jobId, text, job, epoch);
+		if (job?.deliveryGroup !== undefined) {
+			// A wave member reaching a session that is already disposing is dropped, as before: the keep below covers
+			// single results only.
+			if (this.#isDisposed) return;
+			return this.#deliverWave(manager, job, text, epoch);
+		}
+		const inFlight: AsyncDeliveryInFlight = { manager, jobId, text, job, epoch, kept: false };
+		const formatting = this.#asyncResultEntry(manager, jobId, text, job, epoch, true, inFlight);
+		// The dispose waits for the format step alone: the receipt below waits for a turn, which a dispose never starts.
+		this.#asyncDeliveriesInFlight.set(formatting, inFlight);
+		const settled = (): void => {
+			this.#asyncDeliveriesInFlight.delete(formatting);
+		};
+		formatting.then(settled, settled);
+		const entry = await formatting;
 		if (!entry) return;
+		// No turn takes it from the queue, which the dispose cleared.
+		if (this.#isDisposed) {
+			this.#keepResultsAtDispose(buildAsyncResultBatchMessage([entry], manager));
+			return;
+		}
 		const passive = job?.holdsRun === false;
 		const delivery = this.yieldQueue.enqueueWithReceipt<AsyncResultEntry>(
 			passive ? "passive-job-result" : "async-result",
@@ -6226,6 +6337,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * One formatted async-result entry; undefined once the session, its generation, or the delivery moved on.
 	 * `checkSuppressed: false` leaves the watch/acknowledgement check to the caller (see {@link #deliverWave}).
+	 * `inFlight`, the sink's call, marks the format step for a dispose: an entry it formats on a disposing session is
+	 * still owed to the transcript (the dispose's own epoch bump retires nothing), unless the dispose kept it already.
 	 */
 	async #asyncResultEntry(
 		manager: AsyncJobManagerApi,
@@ -6234,15 +6347,248 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		job: AsyncJob | undefined,
 		epoch: number,
 		checkSuppressed = true,
+		inFlight?: AsyncDeliveryInFlight,
 	): Promise<AsyncResultEntry | undefined> {
-		const formatted = await this.#formatAsyncResultForFollowUp(text, job?.latestDetails?.meta);
-		if (this.#isDisposed) return;
-		if (epoch !== this.#asyncDeliveryEpoch || this.#staleJobDelivery(manager, job))
-			throw new Error(CLOSED_ASYNC_DELIVERY);
+		const formatted = await this.#formatAsyncResultForFollowUp(text, job?.latestDetails?.meta, inFlight);
+		// The dispose kept this result without its artifact first (at its deadline, or at once for a process that is
+		// ending): nothing more to add.
+		if (inFlight?.kept) return;
+		if (this.#isDisposed && !inFlight) return;
+		const liveEpoch = this.#isDisposed
+			? (this.#asyncDeliveryEpochAtDispose ?? this.#asyncDeliveryEpoch)
+			: this.#asyncDeliveryEpoch;
+		if (epoch !== liveEpoch || this.#staleJobDelivery(manager, job)) throw new Error(CLOSED_ASYNC_DELIVERY);
 		if (checkSuppressed && manager.isDeliverySuppressed(jobId))
 			throw new Error(yieldQueueStaleMessage("async-result"));
+		return this.#asyncResultEntryOf(jobId, formatted, job, epoch);
+	}
+
+	#asyncResultEntryOf(jobId: string, result: string, job: AsyncJob | undefined, epoch: number): AsyncResultEntry {
 		const durationMs = job ? Math.max(0, (job.endTime ?? Date.now()) - job.startTime) : undefined;
-		return { jobId, result: formatted, job, durationMs, epoch };
+		return { jobId, result, job, durationMs, epoch };
+	}
+
+	/**
+	 * Keep completed background results that a disposal would otherwise drop ({@link beginDispose},
+	 * {@link #deliverAsyncJobResult}). While the agent subscription is live they go into the transcript with no
+	 * turn, which settles their receipts as delivered, so whoever opens the transcript next has them. With the
+	 * subscription cut (a session transition paused it, or the teardown detached it) the transcript cannot take them:
+	 * the user is told which jobs, beside the log, and their receipts are discarded. Answers whether the transcript
+	 * took them.
+	 */
+	#keepResultsAtDispose(message: AgentMessage | null): boolean {
+		if (!message) return false;
+		if (this.#unsubscribeAgent) {
+			this.#recordWithoutTurn([message]);
+			(message as CommittableAsideMessage)[ASIDE_MESSAGE_COMMIT]?.();
+			return true;
+		}
+		this.#tellResultsLeftOut(message);
+		return false;
+	}
+
+	/** The ids of the jobs whose results `message`, an async-result message, carries. */
+	#resultJobIds(message: AgentMessage): string[] {
+		if (message.role !== "custom" || message.customType !== ASYNC_RESULT_MESSAGE_TYPE) return [];
+		return ((message.details as AsyncResultDetails | undefined)?.jobs ?? []).map(job => job.jobId);
+	}
+
+	/**
+	 * Tell the user which jobs' results `message` holds that no transcript took, beside the log; discard its receipts.
+	 * A lost Bash result has its own notice (`#tellLostBashResult`); this one names job results, in the same place.
+	 */
+	#tellResultsLeftOut(message: AgentMessage): void {
+		const jobIds = this.#resultJobIds(message);
+		logger.warn("Completed background results missed the transcript of a session being disposed", { jobIds });
+		this.emitNotice(
+			"warning",
+			jobIds.length === 1
+				? `Background job ${jobIds[0]} finished while this session was closing; its result could not be added to the transcript.`
+				: `Background jobs ${jobIds.join(", ")} finished while this session was closing; their results could not be added to the transcript.`,
+			RESULT_LEFT_OUT_NOTICE_SOURCE,
+		);
+		discardRecordReceipts([message], new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
+	}
+
+	/**
+	 * Wait, up to {@link RESULT_DELAY_BOUND_MS}, for the delivery sink's format steps still running; at the bound, keep
+	 * the results still being formatted without their artifact ({@link #keepResultsStillFormatting}). A dispose for a
+	 * process that is ending (`processEnd`, its postmortem reason) keeps them at once and waits for nothing, and so
+	 * does one that a signal joins during the wait ({@link markProcessEnding}).
+	 */
+	async #settleAsyncDeliveriesInFlight(processEnd?: postmortem.Reason): Promise<void> {
+		if (this.#asyncDeliveriesInFlight.size === 0) return;
+		if (processEnd !== undefined) {
+			this.#keepResultsStillFormatting(processEnd);
+			return;
+		}
+		try {
+			await withTimeout(
+				Promise.race([Promise.allSettled(this.#asyncDeliveriesInFlight.keys()), this.#processEnding.promise]),
+				RESULT_DELAY_BOUND_MS,
+				"Timed out waiting for background results being delivered during dispose",
+			);
+		} catch (error) {
+			const jobIds = [...this.#asyncDeliveriesInFlight.values()].map(inFlight => inFlight.jobId);
+			logger.warn("Background results were still being delivered at the dispose deadline", {
+				jobIds,
+				error: String(error),
+			});
+			this.#keepResultsStillFormatting();
+			return;
+		}
+	}
+
+	/** Whether the dispose owes `inFlight`'s result to the transcript: no suppression, close or `/new` took it. */
+	#owedAtDispose(inFlight: AsyncDeliveryInFlight): boolean {
+		const { manager, jobId, job } = inFlight;
+		try {
+			if (manager.isDeliverySuppressed(jobId) || this.#staleJobDelivery(manager, job)) return false;
+		} catch (error) {
+			// A manager read failed (a worker's RPC can time out): keep the result rather than drop it.
+			logger.warn("Could not read a background job's delivery state during dispose", {
+				jobId,
+				error: String(error),
+			});
+		}
+		return inFlight.epoch === (this.#asyncDeliveryEpochAtDispose ?? this.#asyncDeliveryEpoch);
+	}
+
+	/**
+	 * Keep each completed result whose format step still runs (its artifact not allocated or written yet) without the
+	 * artifact: its text, cut to the preview a follow-up carries and with a note naming the artifact it could not
+	 * finish, goes into the transcript now, before the dispose detaches and clears its listeners. Each job is logged
+	 * with the cause, and the user is told which jobs' full output was not kept. When the transcript cannot take them,
+	 * {@link #keepResultsAtDispose} tells the user so instead. The format step adds nothing when it ends
+	 * ({@link #asyncResultEntry}).
+	 *
+	 * Called at the dispose's deadline ({@link #settleAsyncDeliveriesInFlight}), and with `processEnd`, the
+	 * postmortem reason, by a dispose for a process that is ending, at its start and again where the deadline's wait
+	 * would be: postmortem ends the whole teardown at its 10 s cleanup deadline, which that wait would spend.
+	 */
+	#keepResultsStillFormatting(processEnd?: postmortem.Reason): void {
+		const entries: AsyncResultEntry[] = [];
+		const late: Array<{ jobId: string; cause: string; artifactPath: string | undefined; cut: boolean }> = [];
+		for (const inFlight of this.#asyncDeliveriesInFlight.values()) {
+			if (inFlight.kept) continue;
+			inFlight.kept = true;
+			if (!this.#owedAtDispose(inFlight)) continue;
+			const { jobId, job, artifactPath, epoch } = inFlight;
+			const unfinished =
+				artifactPath === undefined ? "its artifact was allocated" : `its artifact ${artifactPath} was written`;
+			const cut = inFlight.text.length > ASYNC_INLINE_RESULT_MAX_CHARS;
+			const text = cut
+				? `${this.#asyncResultPreview(inFlight.text, job?.latestDetails?.meta)}\n[Full output not saved: the session closed before ${unfinished}.]`
+				: inFlight.text;
+			entries.push(this.#asyncResultEntryOf(jobId, text, job, epoch));
+			const cause =
+				processEnd === undefined
+					? `the session closed ${RESULT_DELAY_BOUND_MS} ms into its wait, before ${unfinished}`
+					: `the process was ending (${processEnd}), so the session closed without waiting, before ${unfinished}`;
+			late.push({ jobId, cause, artifactPath, cut });
+		}
+		if (entries.length === 0) return;
+		const manager = this.#asyncJobManager;
+		const written = this.#keepResultsAtDispose(buildAsyncResultBatchMessage(entries, manager));
+		for (const { jobId, cause, artifactPath, cut } of late) {
+			logger.warn(
+				processEnd === undefined
+					? "A completed background result was kept without its artifact at the dispose deadline"
+					: "A completed background result was kept without its artifact as the process was ending",
+				{ jobId, cause, artifactPath, inTranscript: written, fullOutputKept: !cut },
+			);
+		}
+		const cutJobIds = late.filter(entry => entry.cut).map(entry => entry.jobId);
+		if (!written || cutJobIds.length === 0) return;
+		const kept = ASYNC_PREVIEW_MAX_CHARS.toLocaleString();
+		this.emitNotice(
+			"warning",
+			cutJobIds.length === 1
+				? `Background job ${cutJobIds[0]} finished while this session was closing; its full output could not be saved in time, so the transcript keeps its first ${kept} characters.`
+				: `Background jobs ${cutJobIds.join(", ")} finished while this session was closing; their full output could not be saved in time, so the transcript keeps the first ${kept} characters of each.`,
+			RESULT_LEFT_OUT_NOTICE_SOURCE,
+		);
+	}
+
+	/** Hold `records` in {@link #wakesWaiting} while their wake waits to start; the call it returns ends this hold alone. */
+	#holdWakeRecords(records: AgentMessage[], sessionGeneration: number): () => void {
+		const hold = { sessionGeneration };
+		this.#wakesWaiting.set(records, hold);
+		return () => {
+			if (this.#wakesWaiting.get(records) === hold) this.#wakesWaiting.delete(records);
+		};
+	}
+
+	/**
+	 * Keep the completed background results among the records a wake turn holds while it waits to start
+	 * ({@link #wakesWaiting}): that wait ends on a disposed session, which discards them, and a deferred extension
+	 * load it waits for can outlast the whole dispose. They are written now, while the subscription is live, which
+	 * settles their receipts as delivered, or the user is told ({@link #keepResultsAtDispose}). Records sent to a
+	 * transcript a transition has replaced since the wake began are that transcript's: the wake drops them with it.
+	 */
+	#keepWaitingWakeResults(): void {
+		for (const [records, { sessionGeneration }] of this.#wakesWaiting) {
+			if (sessionGeneration !== this.#sessionGeneration) continue;
+			this.#keepWakeResults(records);
+		}
+	}
+
+	/** Keep each completed background result among `records` not kept yet ({@link #keepResultsAtDispose}). */
+	#keepWakeResults(records: readonly AgentMessage[]): void {
+		for (const record of records) {
+			if (record.role !== "custom" || record.customType !== ASYNC_RESULT_MESSAGE_TYPE) continue;
+			if (this.#keptWakeRecords.has(record)) continue;
+			this.#keptWakeRecords.add(record);
+			this.#keepResultsAtDispose(record);
+		}
+	}
+
+	/**
+	 * A wake that finds its session disposed leaves its records with it: none of them gets a turn. The completed
+	 * background results among them still belong to this transcript when the wake's generation is the live one, and
+	 * the dispose may not have kept them: {@link #keepWaitingWakeResults} keeps only the live transcript's, and a
+	 * switch can move the generation for the time of the dispose and roll it back after. Those are kept now or the
+	 * user is told ({@link #keepResultsAtDispose}), never dropped with only a log line. Every record is then
+	 * discarded, which tells the sender of each record that is not settled yet; a kept result's receipt has settled.
+	 */
+	#leaveWithDisposedSession(records: readonly AgentMessage[], sessionGeneration: number): void {
+		if (sessionGeneration === this.#sessionGeneration) this.#keepWakeResults(records);
+		this.#discardIrcRecords(records, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
+	}
+
+	/**
+	 * A dispose for a process that is ending races postmortem's cleanup deadline, at which the process exits with
+	 * whatever the teardown has not finished. A completed background result still being delivered then (a job that
+	 * finished during the teardown, after {@link #keepResultsStillFormatting} ran, and is still formatting) is in no
+	 * transcript: each such job is named on stderr at the exit, where the user still reads it. A signal or fatal exit
+	 * ends through postmortem's hard exit, which skips the `exit` event, so the report is registered there as well,
+	 * and it runs once. The dispose stops the report once its close has ended ({@link #cancelUnsavedResultsExitReport}).
+	 */
+	#reportUnsavedResultsAtExit(): void {
+		if (this.#cancelUnsavedResultsExitReport) return;
+		let reported = false;
+		const report = (): void => {
+			if (reported) return;
+			reported = true;
+			const jobIds = [...this.#asyncDeliveriesInFlight.values()]
+				.filter(inFlight => !inFlight.kept && this.#owedAtDispose(inFlight))
+				.map(inFlight => inFlight.jobId);
+			if (jobIds.length === 0) return;
+			const message =
+				jobIds.length === 1
+					? `Background job ${jobIds[0]} finished while this session was closing, and the process exited before its result reached the transcript.`
+					: `Background jobs ${jobIds.join(", ")} finished while this session was closing, and the process exited before their results reached the transcript.`;
+			try {
+				fs.writeSync(2, `${message}\n`);
+			} catch {}
+			logger.error("Completed background results were still being delivered when the process exited", { jobIds });
+		};
+		process.once("exit", report);
+		const cancelHardExitReport = postmortem.registerExitReport(report);
+		this.#cancelUnsavedResultsExitReport = () => {
+			process.off("exit", report);
+			cancelHardExitReport();
+		};
 	}
 
 	/**
@@ -6431,14 +6777,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 	}
 
-	async #formatAsyncResultForFollowUp(result: string, meta?: OutputMeta): Promise<string> {
-		if (result.length <= ASYNC_INLINE_RESULT_MAX_CHARS) {
-			return result;
-		}
+	/** The first {@link ASYNC_PREVIEW_MAX_CHARS} characters of `result`, as a follow-up carries a result too long to inline. */
+	#asyncResultPreview(result: string, meta?: OutputMeta): string {
 		// Strip the already-rendered source notice before taking the smaller preview,
 		// then retain its capture warning once even when the original footer is elided.
 		const body = meta?.artifactError ? stripOutputNotice(result, meta).trimEnd() : result;
-		const preview = `${body.slice(0, ASYNC_PREVIEW_MAX_CHARS)}\n\n[Output truncated. Showing first ${ASYNC_PREVIEW_MAX_CHARS.toLocaleString()} characters.]`;
+		return `${body.slice(0, ASYNC_PREVIEW_MAX_CHARS)}\n\n[Output truncated. Showing first ${ASYNC_PREVIEW_MAX_CHARS.toLocaleString()} characters.]`;
+	}
+
+	/** `inFlight`, when given, records the artifact path once it is allocated ({@link #keepResultsStillFormatting} names it). */
+	async #formatAsyncResultForFollowUp(
+		result: string,
+		meta?: OutputMeta,
+		inFlight?: AsyncDeliveryInFlight,
+	): Promise<string> {
+		if (result.length <= ASYNC_INLINE_RESULT_MAX_CHARS) {
+			return result;
+		}
+		const preview = this.#asyncResultPreview(result, meta);
 		if (meta?.artifactError) return `${preview}\n[${formatArtifactErrorNotice(meta.artifactError)}]`;
 		// The producing tool's output sink already mirrored the raw stream to an
 		// artifact; `result` is its elided inline body, so link the raw capture.
@@ -6456,6 +6812,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			const { path: artifactPath, id: artifactId } = await this.sessionManager.allocateArtifactPath();
 			if (artifactPath && artifactId) {
+				if (inFlight) inFlight.artifactPath = artifactPath;
 				await writeArtifact(artifactPath, result);
 				return `${preview}\nFull output: ${spillUrl(artifactId)}`;
 			}
@@ -10963,6 +11320,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	beginDispose(): void {
 		this.#independentMoveWriter.assertWritable();
 		this.#isDisposed = true;
+		this.#asyncDeliveryEpochAtDispose ??= this.#asyncDeliveryEpoch;
 		this.#wakeInFlightDrainWaiters();
 		this.#wakeQueueDrainWaiters();
 		for (const dispose of this.#disposers.splice(0)) dispose();
@@ -10982,6 +11340,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#titleGenerationAbortController.abort();
 		this.#abortAutolearnCapture();
 		this.#irc.flushPending();
+		// So is a completed background result whose wake turn still waits in its preparation or for its observer: that
+		// wait ends on a disposed session, in a discard.
+		this.#keepWaitingWakeResults();
+		// A completed background result still queued is owed to the transcript, not to the clear below: it is written
+		// now, while the subscription is live, or the user is told it was not ({@link #keepResultsAtDispose}).
+		this.#keepResultsAtDispose(this.yieldQueue.take("async-result"));
+		this.#keepResultsAtDispose(this.yieldQueue.take("passive-job-result"));
 		this.yieldQueue.clear();
 		this.agent.setAsideMessageProvider(undefined);
 		this.agent.hasIrcInterrupts = undefined;
@@ -11016,7 +11381,35 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#disposeEnded = true;
 			});
 		}
+		// A later call joins the first one's teardown: its signal reason still keeps what an ending process would lose.
+		else this.markProcessEnding(options.reason);
 		return this.#disposeCall;
+	}
+
+	/** The postmortem reason of the process end this session's disposal serves, once one is known. */
+	#disposeProcessEnd: postmortem.Reason | undefined;
+	/** Settles when {@link markProcessEnding} records that reason: the disposal's wait for format steps ends there. */
+	readonly #processEnding = Promise.withResolvers<void>();
+	/** Set once the disposal's close has carried what it kept: a process end said after it changes nothing. */
+	#transcriptClosedAtDispose = false;
+
+	/**
+	 * Say that the process is ending (`reason`, a postmortem reason other than MANUAL) to a session whose disposal
+	 * has begun. A signal often joins a teardown already running (print mode's own dispose, a keypress exit, RPC's
+	 * stdin end), which a single teardown keeps going with the first call's options; postmortem still exits at its
+	 * cleanup deadline. So this keeps at once every completed result still being formatted
+	 * ({@link #keepResultsStillFormatting}) and arms the exit report for one that starts formatting later
+	 * ({@link #reportUnsavedResultsAtExit}), as a disposal that starts with that reason does, and the disposal waits
+	 * for no format step from here. Does nothing for no reason or MANUAL, before {@link beginDispose} (that caller's
+	 * own `dispose({ reason })` says it), after the disposal's close, or a second time.
+	 */
+	markProcessEnding(reason: postmortem.Reason | undefined): void {
+		if (reason === undefined || reason === postmortem.Reason.MANUAL) return;
+		if (!this.#isDisposed || this.#transcriptClosedAtDispose || this.#disposeProcessEnd !== undefined) return;
+		this.#disposeProcessEnd = reason;
+		this.#keepResultsStillFormatting(reason);
+		this.#reportUnsavedResultsAtExit();
+		this.#processEnding.resolve();
 	}
 
 	/**
@@ -11201,6 +11594,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	async #doDispose(options: AgentSessionDisposeOptions = {}): Promise<void> {
 		this.beginDispose();
+		// A process that is ending gets postmortem's 10 s cleanup deadline for this whole teardown: a completed
+		// background result still formatting is kept now, before anything below can spend that time, and a job the
+		// teardown sees finish is named on stderr if the exit comes first. A signal that joins this disposal later
+		// says so the same way ({@link markProcessEnding}).
+		this.markProcessEnding(options.reason);
 		// Stop cache warming before the drain windows below: an armed tick firing
 		// mid-dispose would issue a paid warm request and persist usage into the
 		// closing session writer.
@@ -11312,6 +11710,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// is repopulated with exactly the state we are trying to drop.
 		this.agent.setProviderResponseInterceptor(undefined);
 		this.agent.setRawSseEventInterceptor(undefined);
+		// A result a job finished while this session was going away may still be formatting: it reaches the
+		// transcript before forwarding detaches below, and the drain that follows carries its persistence. A process
+		// that is ending by now, also by a signal that joined this disposal, waits for none of it.
+		await this.#settleAsyncDeliveriesInFlight(this.#disposeProcessEnd);
 		let drained = false;
 		try {
 			await withTimeout(
@@ -11373,6 +11775,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} catch (error) {
 			closeError = { error };
 		}
+		// The close carried what the teardown kept: an exit from here on finds no result still being delivered, and a
+		// signal that joins from here has nothing left to keep ({@link markProcessEnding}).
+		this.#transcriptClosedAtDispose = true;
+		this.#cancelUnsavedResultsExitReport?.();
+		this.#cancelUnsavedResultsExitReport = undefined;
 
 		// Release retained conversation memory. dispose() is terminal, and every
 		// revival path reopens the transcript from disk (AgentLifecycleManager
