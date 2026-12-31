@@ -41,7 +41,6 @@ import {
 	SessionLeaseLostError,
 	SessionReadConflictError,
 	type SessionStorage,
-	type SessionStorageDrainOptions,
 	SessionWriteConflictError,
 	sessionHeaderIdInPrefix,
 	sessionIdRowKey,
@@ -3627,28 +3626,36 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 
 	/**
 	 * {@link IndexedSessionStorage.drain}, then the blob writes queued so far,
-	 * then the claim releases in flight that cover `path` (every one, for a
-	 * drain of the whole store), so a closed session's lease is gone. The land
-	 * is one pass over the blobs queued so far, any session's: blobs land in
-	 * the order they were queued (see {@link SqlBlobTier}).
+	 * then the claim releases in flight, so a closed session's lease is gone.
+	 * With `path`, no blob write and only the release in flight that covers
+	 * `path`: each write of `path` landed the blobs its content names before
+	 * it committed, and another session's queued image or release, which more
+	 * sessions writing images or closing can keep in flight, is not waited for.
+	 * The land is one pass over the blobs queued so far, any session's: blobs
+	 * land in the order they were queued (see {@link SqlBlobTier}).
 	 */
-	override async drain(path?: string, options?: SessionStorageDrainOptions): Promise<void> {
+	override async drain(path?: string): Promise<void> {
 		try {
-			await super.drain(path, options);
+			await super.drain(path);
 			// A blob this land tries and still cannot land is warned about; one its pass did not try (see SqlBlobTier)
 			// gets no warning line of its own, since its failure names the blob whose write ended the pass. Either
 			// stays queued, and the drain does not reject for it.
-			await this.#backend.blobs.land().catch(() => undefined);
+			if (path === undefined) await this.#backend.blobs.land().catch(() => undefined);
 		} finally {
 			// Another session's release waits for that session's queued writes (see release()), so a drain of
 			// one path waits only for the release that covers it. Either wait says so while it lasts.
-			if (path === undefined || options?.wholeStore)
+			if (path === undefined)
 				await this.waitSaying(path, "every lease release of the store", () => this.#backend.releasesInFlight());
 			else
 				await this.waitSaying(path, "the lease release that covers this path", () =>
 					this.#backend.releasesCovering(path),
 				);
 		}
+	}
+
+	/** Also the claim releases in flight that cover `files`, so that a closed session's lease is gone. */
+	protected override _openWork(files: readonly string[]): Promise<void>[] {
+		return [...super._openWork(files), ...files.flatMap(file => this.#backend.releasesCovering(file))];
 	}
 
 	/**

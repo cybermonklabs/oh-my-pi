@@ -3,8 +3,8 @@
  * Every in-process session writes through one indexed store (SQL, Redis), so on a busy process another
  * session has a write in flight at almost every moment: a drain that waited until the whole store was idle
  * could wait without end, and a flush that reported another session's refused write failed a session whose
- * own writes had all landed. A close still waits for the whole store, and says so: a subagent may still
- * write into a session its manager left, and the close must not return before that write lands.
+ * own writes had all landed. A close waits for its own sessions only ({@link IndexedSessionStorage.drainSessions}),
+ * and says so while it waits.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
@@ -191,7 +191,7 @@ describe("IndexedSessionStorage.drain of one path", () => {
 		storage.writeTextSync(PEER, "peer\n");
 
 		expect(await settled(storage.drain(OWN))).toBe("settled");
-		expect(await settled(storage.drain(OWN, { wholeStore: true }))).toBe("held");
+		expect(await settled(storage.drainSessions(() => [OWN]))).toBe("settled");
 		expect(await settled(storage.drain())).toBe("held");
 		backend.release();
 		expect(await settled(storage.drain())).toBe("settled");
@@ -238,7 +238,7 @@ describe("IndexedSessionStorage.drain of one path", () => {
 
 		// No write has landed since the refusal on another path: still not this path's failure.
 		expect(await settled(storage.drain(OWN))).toBe("settled");
-		expect(await settled(storage.drain(OWN, { wholeStore: true }))).toBe("settled");
+		expect(await settled(storage.drainSessions(() => [OWN]))).toBe("settled");
 		expect(await settled(storage.drain())).toBe(`rejected: the store refused a write to ${PEER}`);
 		expect(await settled(storage.drain(PEER))).toBe("settled");
 
@@ -277,19 +277,25 @@ describe("IndexedSessionStorage.drain of one path", () => {
 		expect(again[0]?.fields.waitedMs).toBeGreaterThanOrEqual(15);
 		expect(said.at(-1)).toMatchObject({ message: "Session store drain waited", fields: { path: OWN } });
 
+		// A close's wait for its own sessions says so under the first of its files.
 		lines.length = 0;
-		backend.held.add(PEER);
-		storage.writeTextSync(PEER, "peer\n");
-		const wholeStore = storage.drain(OWN, { wholeStore: true });
+		const subagent = `${OWN.slice(0, -".jsonl".length)}/Worker.jsonl`;
+		backend.held.add(subagent);
+		storage.writeTextSync(subagent, "worker\n");
+		const closing = storage.drainSessions(() => [OWN]);
 		await Bun.sleep(50);
 		backend.release();
-		await wholeStore;
-		const store_ = lines.filter(line => line.message.startsWith("Session store drain"));
-		expect(store_[0]).toMatchObject({
+		await closing;
+		const closed = lines.filter(line => line.message.startsWith("Session store drain"));
+		expect(closed[0]).toMatchObject({
 			message: "Session store drain waits",
-			fields: { path: OWN, waitsFor: "every write of the store", pendingPaths: 1, firstPendingPaths: [PEER] },
+			fields: {
+				path: OWN,
+				waitsFor: "the writes of the closing session, the sessions it left and their subagents",
+				firstPendingPaths: [subagent],
+			},
 		});
-		expect(store_.some(line => line.message === "Session store drain still waiting")).toBe(true);
+		expect(closed.some(line => line.message === "Session store drain still waiting")).toBe(true);
 	});
 });
 
@@ -353,7 +359,9 @@ describe("SessionManager on a store other sessions write to", () => {
 		expect(await settled(storage.drain(PEER))).toBe(`rejected: the store refused a write to ${PEER}`);
 	});
 
-	it("a close still waits for every write of the store, and says so under its own path", async () => {
+	it("a close returns while another session's write is held, and waits for its subagent's", async () => {
+		// If this regresses, a close waits until no session of the process has a write open, which on a busy
+		// process need not happen (on 2026-12-31 LEGION had 91 closes waiting, the longest 6,349 s).
 		IndexedSessionStorage.storeWaitLogIntervalMs = 20;
 		const { backend, storage } = await store();
 		const manager = session(storage);
@@ -361,6 +369,10 @@ describe("SessionManager on a store other sessions write to", () => {
 		const lines = captureLogs();
 		backend.held.add(PEER);
 		storage.writeTextSync(PEER, "peer\n");
+		const file = manager.getSessionFile() as string;
+		const subagent = `${file.slice(0, -".jsonl".length)}/Worker.jsonl`;
+		backend.held.add(subagent);
+		storage.writeTextSync(subagent, "the subagent's last line\n");
 
 		const closing = manager.close();
 		expect(
@@ -369,13 +381,22 @@ describe("SessionManager on a store other sessions write to", () => {
 				300,
 			),
 		).toBe("held");
+		backend.held.delete(subagent);
 		backend.release();
-		await closing;
+		backend.held.add(PEER);
+		storage.writeTextSync(PEER, "peer again\n");
+		expect(await within(closing.then(() => "settled" as const))).toBe("settled");
+		expect(backend.sessions.get(subagent)).toBe("the subagent's last line\n");
 		const waits = lines.filter(line => line.message.startsWith("Session store drain"));
 		expect(waits.find(line => line.message === "Session store drain waits")).toMatchObject({
-			fields: { path: manager.getSessionFile(), waitsFor: "every write of the store", firstPendingPaths: [PEER] },
+			fields: {
+				path: file,
+				waitsFor: "the writes of the closing session, the sessions it left and their subagents",
+			},
 		});
 		expect(waits.some(line => line.message === "Session store drain still waiting")).toBe(true);
+		backend.release();
+		await storage.drain();
 	});
 
 	it("a flush during a move waits for the entries written at the destination, and reports their failure", async () => {

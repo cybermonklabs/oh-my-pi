@@ -128,16 +128,6 @@ export interface SessionStorageWriteOptions {
 	expectedSize?: number | null;
 }
 
-/** How far a {@link SessionStorage.drain} of a path waits. */
-export interface SessionStorageDrainOptions {
-	/**
-	 * Also wait until no path of the store has a write queued or in flight, not only the path's own writes.
-	 * Only `SessionManager.close()` asks for it, until a close can name the files its manager left and their
-	 * subagent trees. The drain still reports only the path's failures.
-	 */
-	wholeStore?: boolean;
-}
-
 /** The writes a session had queued on a path when it left it ({@link SessionStorage.writesQueued}). */
 export interface QueuedWrites {
 	/**
@@ -1023,19 +1013,30 @@ export interface SessionStorage {
 	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter;
 	/**
 	 * Wait for the backing writes this storage scheduled for `path` to become
-	 * durably visible; with `path` omitted, or with `wholeStore`, for every
-	 * backing write of the storage. Sync backends (file, memory) return
-	 * immediately because their writes complete in-body; async backends
-	 * (Redis/SQL via {@link IndexedSessionStorage}) await their per-path queues
-	 * so a caller does not go on while a fire-and-forget `writeTextSync`
-	 * publish is still on the wire. A drain of `path` never waits for a write
-	 * to another path: every in-process session shares the store, so one
-	 * session's flush would otherwise wait for all of them. Rejects with a
-	 * failure of such a publish not reported before: one to `path`; with
-	 * `path` omitted, the first to any path. Another session's failed write is
-	 * never reported to `path`'s drain.
+	 * durably visible; with `path` omitted, for every backing write of the
+	 * storage. Sync backends (file, memory) return immediately because their
+	 * writes complete in-body; async backends (Redis/SQL via
+	 * {@link IndexedSessionStorage}) await their per-path queues so a caller
+	 * does not go on while a fire-and-forget `writeTextSync` publish is still
+	 * on the wire. A drain of `path` never waits for a write to another path:
+	 * every in-process session shares the store, so one session's flush would
+	 * otherwise wait for all of them. Rejects with a failure of such a publish
+	 * not reported before: one to `path`; with `path` omitted, the first to any
+	 * path. Another session's failed write is never reported to `path`'s drain.
 	 */
-	drain(path?: string, options?: SessionStorageDrainOptions): Promise<void>;
+	drain(path?: string): Promise<void>;
+	/**
+	 * Wait until one look at the store finds no write queued on the session
+	 * files that `files` returns, nor on their subagents' transcripts. `files`
+	 * is called again at each look, so a session or a write added during a
+	 * wait counts too. A write of any other session is not waited for. Reports
+	 * no failure and takes none: each stays for its own path's {@link drain}.
+	 * For an owner that closes, after which the process may exit. A store
+	 * whose writes are complete when the call returns omits it. A store that
+	 * queues writes and omits it is drained as a whole at a close, which takes
+	 * every failure of any session and logs the first.
+	 */
+	drainSessions?(files: () => readonly string[]): Promise<void>;
 	/**
 	 * The writes this storage has queued for `path` now, as one {@link QueuedWrites} a later caller drains;
 	 * `undefined` when none is queued. A session takes it when it leaves `path` for another file: what it queued

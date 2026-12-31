@@ -25,6 +25,7 @@ import {
 	isRecord,
 	logger,
 	pathIsWithin,
+	postmortem,
 	stringifyDeepJson,
 	stringifyJson,
 	structuredCloneDeep,
@@ -266,7 +267,6 @@ import {
 	SessionLeaseLostError,
 	SessionReadConflictError,
 	type SessionStorage,
-	type SessionStorageDrainOptions,
 	type SessionStorageWriter,
 	SessionWriteConflictError,
 	sessionHeaderIdInPrefix,
@@ -327,14 +327,6 @@ const MAX_WRITE_CONFLICT_RECOVERIES = 3;
  * tool call) by the deep writer.
  */
 const RECORD_LINE_JSON = { bigintAsString: true, probeDepth: true } as const;
-/**
- * A close's drain still waits for every write of the store, not only its own file's: a subagent may still
- * write into a session this manager left (`/new`, a fork, a switch), and the close must not return before that
- * write lands. It stays until a close can name the files it left and their subagent trees. A flush drains its
- * own file alone (see {@link SessionStorage.drain}). The store says how long the wait holds and what holds it.
- */
-const CLOSE_DRAIN: SessionStorageDrainOptions = { wholeStore: true };
-
 /** Drains a switch runs for writes made while it loads its target, before it sets the new file (#setSessionFile). */
 const GAP_DRAIN_PASSES = 4;
 
@@ -2263,6 +2255,14 @@ export class SessionManager {
 	/** The order mark of the latest leave recorded in {@link #leftSessions}; 0 before any. */
 	#leftSessionsMark = 0;
 	/**
+	 * Every file this manager went on from (a switch, `/new`, a fork, a branch, a move, a restored state, a move
+	 * off to a sibling, a drop), which {@link close} waits for beside its own, their subagents' transcripts
+	 * included: a subagent may still write into a session this manager left. {@link #leftSessions} lacks some: it
+	 * holds one file for each session id, and none that a restored state took back. A transcript adopted under a
+	 * refused claim ({@link #heldAdoptionFile}) was never this manager's and is not in it.
+	 */
+	readonly #leftFiles = new Set<string>();
+	/**
 	 * Parent-derived sibling family candidate stashed by the Task executor once
 	 * the child session exists. Session-scoped and non-persisted: the header
 	 * never sees it, and forks, moves, and new-session resets start without it.
@@ -2304,6 +2304,7 @@ export class SessionManager {
 			// The claim it holds is the one of the file it is at, which it gives up once it has moved off.
 			const queued = this.#storage.writesQueued?.(left, { underClaim: this.#sessionClaim?.release !== undefined });
 			if (queued) this.#leftWritePaths.set(left, queued);
+			if (left !== this.#heldAdoptionFile) this.#leftFiles.add(left);
 		}
 		// Back at a file it left: its writes are the current file's again, which every flush drains.
 		if (file !== undefined) this.#leftWritePaths.delete(file);
@@ -9158,9 +9159,49 @@ export class SessionManager {
 	 * to settle first. A close that rejects while the store refuses this
 	 * session's writes keeps the transcript (see {@link #hold}); a close that
 	 * lands sends the sessions the same store refused and waits for those
-	 * sends (see {@link #sendRefusedSessions}).
+	 * sends (see {@link #sendRefusedSessions}). It waits for the writes of the files this manager wrote or left
+	 * and their subagents' transcripts ({@link #drainClosedSessions}), and for no other session's. Process exit
+	 * waits for every close in flight ({@link #trackClose}).
 	 */
-	async close(): Promise<void> {
+	close(): Promise<void> {
+		const closing = this.#close();
+		SessionManager.#trackClose(closing);
+		return closing;
+	}
+
+	/** The closes of every manager of the process that have not settled yet ({@link close}). */
+	static readonly #closesInFlight = new Set<Promise<void>>();
+	/** Whether process exit waits for {@link #closesInFlight} yet; registered once, at the first close. */
+	static #closesWaitedAtExit = false;
+
+	/**
+	 * Count `closing` among the closes in flight until it settles, and have process exit wait for every close in
+	 * flight: a close waits only for its own sessions' writes ({@link #drainClosedSessions}), so a close that a
+	 * mode's teardown runs at exit no longer covers another session's close. The wait is `exitOnly` and not
+	 * `afterOthers`, so the store's release of the claims still held at exit (`sql-session-leases`, which is
+	 * `afterOthers`) starts after it; it has postmortem's own deadline.
+	 */
+	static #trackClose(closing: Promise<void>): void {
+		const settled = closing.then(
+			() => undefined,
+			() => undefined,
+		);
+		SessionManager.#closesInFlight.add(settled);
+		void settled.then(() => SessionManager.#closesInFlight.delete(settled));
+		if (SessionManager.#closesWaitedAtExit) return;
+		SessionManager.#closesWaitedAtExit = true;
+		postmortem.register("session-manager-closes", () => SessionManager.closesSettled(), { exitOnly: true });
+	}
+
+	/**
+	 * Resolve once no close of any manager of the process is in flight, closes started meanwhile included.
+	 * @internal Process exit waits for it ({@link #trackClose}); tests call it.
+	 */
+	static async closesSettled(): Promise<void> {
+		while (SessionManager.#closesInFlight.size > 0) await Promise.all(SessionManager.#closesInFlight);
+	}
+
+	async #close(): Promise<void> {
 		this.#closes++;
 		await this.#pendingDrop?.settled.promise;
 		if (this.#scopeLoad) await this.#scopeSettled();
@@ -9205,7 +9246,8 @@ export class SessionManager {
 			// SQL storage deletes its lease row after the release, giving up after
 			// 2 s; waiting for it lets a clean exit free the session at once. The
 			// release reports its own failure, and every write settled above.
-			await this.#storage.drain(this.#sessionFile, CLOSE_DRAIN).catch(() => undefined);
+			if (this.#sessionFile) await this.#storage.drain(this.#sessionFile).catch(() => undefined);
+			await this.#drainClosedSessions();
 			this.#forgetMoveOffs();
 		}
 		// A close that landed: the store keeps nothing of the files this manager held that nothing else holds.
@@ -9217,6 +9259,28 @@ export class SessionManager {
 		const claim = this.#sessionClaim;
 		claim?.release?.();
 		if (claim) claim.release = undefined;
+	}
+
+	/**
+	 * A close's last wait: the writes of this manager's own paths ({@link #ownWritePaths}) and of every file it
+	 * left ({@link #leftFiles}), their subagents' transcripts included, since the process may exit once its owner
+	 * closed and a subagent may still write into a session this manager left. On SQL such a write has no claim of
+	 * its own, so once the left session's claim has gone nothing else at exit waits for it. All of them are looked
+	 * at together, again after each wait, until nothing is queued on any. A store that cannot look at them alone
+	 * is drained as a whole; a failure that reports can be another session's, so the close does not fail, and it
+	 * is logged here.
+	 */
+	async #drainClosedSessions(): Promise<void> {
+		if (this.#storage.drainSessions) {
+			await this.#storage.drainSessions(() => [...this.#ownWritePaths(), ...this.#leftFiles]);
+			return;
+		}
+		await this.#storage.drain().catch(error =>
+			logger.warn("The session store refused a write, maybe another session's, before a session closed", {
+				sessionFile: this.#sessionFile,
+				error: toError(error).message,
+			}),
+		);
 	}
 
 	/** Hold a file at most once for this manager, including a newly created session. */
@@ -9519,9 +9583,10 @@ export class SessionManager {
 		await this.#dropIfEmptyAndNoDraft();
 		// Wait for any queued backing writes (IndexedSessionStorage per-path
 		// tail) to become durable so a graceful shutdown does not exit while
-		// a fire-and-forget publish is still on the wire.
+		// a fire-and-forget publish is still on the wire. Only this file's: the
+		// files it left and the subagents' wait at the end (#drainClosedSessions).
 		await this.#scheduleDiskWork(async () => {
-			await this.#storage.drain(this.#sessionFile, CLOSE_DRAIN);
+			if (this.#sessionFile) await this.#storage.drain(this.#sessionFile);
 		}).catch(() => undefined);
 		await Promise.all(this.#pendingAppendConfirmations);
 		// A parent follow publishes this transcript in the parent's sibling before the claim goes.
@@ -9534,7 +9599,7 @@ export class SessionManager {
 			await this.#queuedConflictRecovery;
 			await this.#pendingWholeRewrite;
 			await this.#scheduleDiskWork(async () => {
-				await this.#storage.drain(this.#sessionFile, CLOSE_DRAIN);
+				if (this.#sessionFile) await this.#storage.drain(this.#sessionFile);
 			}).catch(() => undefined);
 		}
 		// A deferring backend rejected an append while closing: append the

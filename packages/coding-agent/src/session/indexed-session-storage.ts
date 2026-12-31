@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { ConcatSink, isEnoent, logger, toError } from "@oh-my-pi/pi-utils";
+import { APP_NAME, ConcatSink, isEnoent, logger, postmortem, toError } from "@oh-my-pi/pi-utils";
 import { mapWithConcurrencyLimitAllSettled } from "../task/parallel";
 import { encodeLines, type FullBody, FullBodies } from "./session-body";
 import {
@@ -10,9 +10,10 @@ import {
 	byteWindow,
 	type QueuedWrites,
 	SessionLeaseLostError,
+	sessionLeaseId,
+	sessionLeaseRoot,
 	SessionWriteConflictError,
 	type SessionStorage,
-	type SessionStorageDrainOptions,
 	type SessionStorageScope,
 	type SessionStorageStat,
 	type SessionStorageWriter,
@@ -438,6 +439,62 @@ function appendsChain(lines: readonly QueuedLine[]): boolean {
 const RESOLVED = Promise.resolve();
 
 /**
+ * How long a process exit waits, at most, for the writes still queued on its session stores, from the first such
+ * wait of the exit (see {@link exitWritesDeadline}). It ends before postmortem's 10 s pass deadline, so the lines that
+ * name what was not stored still come out, and a SQL store's lease release, which starts once the wait settles,
+ * still has time to delete its rows.
+ */
+const EXIT_WAIT_BOUND_MS = 7_000;
+/** When this process's exit stops waiting for queued session writes; set by the first wait of the exit. */
+let exitWaitUntil: number | undefined;
+/** The files a process exit has already named as not stored, so each is named once. */
+const reportedUnstored = new Set<string>();
+
+/**
+ * When this process's exit stops waiting for the writes still queued on its session stores: the first call starts
+ * the bound ({@link EXIT_WAIT_BOUND_MS}), and every store's wait shares it. Called only once the process exits.
+ */
+function exitWritesDeadline(): number {
+	exitWaitUntil ??= Date.now() + EXIT_WAIT_BOUND_MS;
+	return exitWaitUntil;
+}
+
+/** Whether every one of `work` settles within `ms`; the timer does not keep the process alive. */
+async function settledWithin(work: readonly Promise<unknown>[], ms: number): Promise<"done" | "timeout"> {
+	const { promise: timeout, resolve } = Promise.withResolvers<"timeout">();
+	const timer = setTimeout(() => resolve("timeout"), ms);
+	timer.unref();
+	try {
+		return await Promise.race([Promise.allSettled(work).then(() => "done" as const), timeout]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/**
+ * Name each of `files`, whose queued writes the exit stopped waiting for, once on stderr and once in the log. The write
+ * can still land before the process ends, so its entries may be lost, not surely.
+ */
+function reportUnstored(files: readonly string[]): void {
+	for (const file of files) {
+		if (reportedUnstored.has(file)) continue;
+		reportedUnstored.add(file);
+		logger.error("Session store: a write was not stored when the exit stopped waiting; its entries may be lost", {
+			file,
+			waitedMs: EXIT_WAIT_BOUND_MS,
+		});
+		// A terminal its owner declared gone can block a write to fd 2 (see postmortem.declareTerminalDead).
+		if (postmortem.isTerminalDeclaredDead()) continue;
+		try {
+			fs.writeSync(
+				2,
+				`${APP_NAME}: the session store did not store a write to ${file} within ${EXIT_WAIT_BOUND_MS / 1000} s of exit; its last entries may be lost\n`,
+			);
+		} catch {}
+	}
+}
+
+/**
  * UTF-8 bytes of appended lines that one {@link IndexedSessionStorage} holds
  * queued and unsettled, on all of its paths together, past which its
  * {@link IndexedSessionStorage.waitForAppendAdmission} waits. Not a hard
@@ -857,6 +914,30 @@ function refreshingChunkReads(
 	return reads;
 }
 
+/**
+ * Whether a key belongs to one of the sessions `files`: the session's file itself, a key under its artifacts directory
+ * as its key spells it ({@link artifactsKeyPrefix}), or any key of its lease ({@link sessionLeaseRoot}), which stays
+ * the same when the session's file moves. A subagent's file in `files` brings in itself and its own subagents, not
+ * the session it runs for nor that session's other subagents: they go on writing after it closed.
+ */
+function keysOfSessions(files: readonly string[]): (key: string) => boolean {
+	const own = new Set(files);
+	const leases = new Set<string>();
+	const prefixes: string[] = [];
+	for (const file of own) {
+		if (!file.endsWith(".jsonl")) continue;
+		const stem = file.slice(0, -".jsonl".length);
+		prefixes.push(artifactsKeyPrefix(stem));
+		const root = sessionLeaseRoot(file);
+		if (root?.stem === path.resolve(stem)) leases.add(root.id);
+	}
+	return key => {
+		if (own.has(key) || prefixes.some(prefix => key.startsWith(prefix))) return true;
+		const lease = sessionLeaseId(key);
+		return lease !== undefined && leases.has(lease);
+	};
+}
+
 export class IndexedSessionStorage implements SessionStorage {
 	/**
 	 * Sync writes only update {@link #index} and queue the remote publish, so a
@@ -972,6 +1053,11 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * {@link refresh} whose read is in flight keeps the path's local entry ({@link #refreshWindows}).
 	 */
 	readonly #releasedPaths = new Set<string>();
+	/**
+	 * Cancels this store's exit wait ({@link #armExitWait}): set from the store's first write until the exit, and in an
+	 * exit while the wait runs.
+	 */
+	#cancelExitWait: (() => void) | undefined;
 	#assertExpectedSize(path: string, expectedSize: number | null | undefined): void {
 		if (expectedSize === undefined) return;
 		const actualSize = this.#index.get(path)?.size ?? null;
@@ -1384,16 +1470,14 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * backend's own: an op that names several paths (a rename) waits for each of them, SQLite runs one
 	 * statement queue per database file, and the SQL store lands queued blobs in order.
 	 *
-	 * Without `path`, or with `wholeStore`, wait until no path of the store has an op queued or in flight, as
-	 * every drain did before. `SessionManager.close()` keeps that wait until a close can name the files its
-	 * manager left and their subagent trees, whose writes it must not return before. With `path` it still
-	 * reports only `path`'s failure; without, the first failure of any path.
+	 * Without `path`, wait until no path of the store has an op queued or in flight, and report the first failure
+	 * of any path. A close waits for its own sessions only ({@link drainSessions}).
 	 *
 	 * A drain that waits says so, with the path and what it waits for, and again at every
 	 * {@link IndexedSessionStorage.storeWaitLogIntervalMs} while it waits.
 	 */
-	async drain(path?: string, options?: SessionStorageDrainOptions): Promise<void> {
-		if (path === undefined || options?.wholeStore) {
+	async drain(path?: string): Promise<void> {
+		if (path === undefined) {
 			// Every pending backend op, drain-tracked or not: an atomic write whose commit guard passed just before
 			// a terminal seal is still on the wire with `trackDrain: false`, and a close must not return while it
 			// can still publish under a reopened path. An asynchronous write still waiting for its turn, or
@@ -1424,6 +1508,46 @@ export class IndexedSessionStorage implements SessionStorage {
 		const own = this.#drainErrors.get(path);
 		this.#drainErrors.delete(path);
 		if (own) throw own.error;
+	}
+
+	/**
+	 * {@link SessionStorage.drainSessions}. The wait says so as a drain does ({@link waitSaying}), under the first
+	 * of `files`. Once a look finds nothing, it looks once more after a turn of the event loop: a write that the
+	 * continuations of the writes it waited for queue (a subagent's next line, a new subagent transcript) is queued
+	 * after that last look, and the close must not return before it.
+	 */
+	async drainSessions(files: () => readonly string[]): Promise<void> {
+		const open = () => this._openWork(files());
+		do {
+			await this.waitSaying(
+				files()[0],
+				"the writes of the closing session, the sessions it left and their subagents",
+				open,
+			);
+			const turn = Promise.withResolvers<void>();
+			setImmediate(turn.resolve);
+			await turn.promise;
+		} while (open().length > 0);
+	}
+
+	/** What is open now on the session files `files` and their subagents' transcripts ({@link keysOfSessions}). */
+	protected _openWork(files: readonly string[]): Promise<void>[] {
+		return this._pathsWithQueuedWrites()
+			.filter(keysOfSessions(files))
+			.map(file => this._settleQueuedNow(file));
+	}
+
+	/**
+	 * Wait for what is queued on `path` now, not for an operation queued after this call, nor for a line appended after
+	 * it ({@link #awaitPath}). Reports no failure.
+	 */
+	protected async _settleQueuedNow(path: string): Promise<void> {
+		await Promise.allSettled([this.#awaitPath(path), this.#asyncWriteTail.get(path)]);
+	}
+
+	/** The paths with a backend operation queued or an asynchronous write holding a place in their write order. */
+	protected _pathsWithQueuedWrites(): string[] {
+		return [...new Set([...this.#pathPending.keys(), ...this.#asyncWriteTail.keys()])];
 	}
 
 	/**
@@ -2710,6 +2834,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			this.#pathTails.set(path, tail);
 			this.#pathPending.set(path, tracked);
 		}
+		this.#armExitWait();
 		tail.finally(() => {
 			for (const path of unique) {
 				if (this.#pathTails.get(path) === tail) this.#pathTails.delete(path);
@@ -2764,6 +2889,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		const settled = Promise.withResolvers<void>();
 		const tail = ahead.length === 0 ? settled.promise : Promise.all([...ahead, settled.promise]).then(() => {});
 		for (const path of unique) this.#asyncWriteTail.set(path, tail);
+		this.#armExitWait();
 		void tail.then(() => {
 			for (const path of unique) {
 				if (this.#asyncWriteTail.get(path) === tail) this.#asyncWriteTail.delete(path);
@@ -2788,6 +2914,59 @@ export class IndexedSessionStorage implements SessionStorage {
 			await write();
 		} finally {
 			reservation.release();
+		}
+	}
+
+	/**
+	 * Make a process exit wait for the writes queued on this store: postmortem's exit-only callback, registered once
+	 * at the store's first write, which holds the store only weakly. At exit it waits until no write is queued on the
+	 * whole store, or until the exit's bound ({@link exitWritesDeadline}), and then names each file whose write was not
+	 * stored. It is no `afterOthers` callback, so a SQL store's lease release, which is, starts once this has settled.
+	 * In an exit it is registered again by the next write once its wait ended, and postmortem runs a registration made
+	 * during the exit at once and waits for it: a write queued later in the exit (a session that a teardown closes, or
+	 * whose aborted run ends then) is waited for too, within the same bound. A close in a running process still waits
+	 * for its own files alone (`SessionManager.close`): only the exit, when no session goes on, waits for every one.
+	 */
+	#armExitWait(): void {
+		if (this.#cancelExitWait) return;
+		const store = new WeakRef(this);
+		this.#cancelExitWait = postmortem.register(
+			"session-store-writes",
+			() => {
+				const live = store.deref();
+				return live ? live.#waitAtExit() : undefined;
+			},
+			{ exitOnly: true, deadlineMs: EXIT_WAIT_BOUND_MS },
+		);
+	}
+
+	/** Whether any write is queued on the store, or holds its place in a path's write order. */
+	#hasQueuedWrites(): boolean {
+		return this.#pathPending.size > 0 || this.#asyncWriteTail.size > 0 || this.#drainPending.size > 0;
+	}
+
+	/** The exit callback of {@link #armExitWait}: no promise when nothing is queued, so such an exit does not wait. */
+	#waitAtExit(): Promise<void> | undefined {
+		const rearm = (): void => {
+			this.#cancelExitWait?.();
+			this.#cancelExitWait = undefined;
+		};
+		if (!this.#hasQueuedWrites()) {
+			rearm();
+			return undefined;
+		}
+		return this.#waitForQueuedWrites(exitWritesDeadline()).finally(rearm);
+	}
+
+	/** Wait until no write is queued on the store, also one queued meanwhile, until `until`; then name what is left. */
+	async #waitForQueuedWrites(until: number): Promise<void> {
+		while (this.#hasQueuedWrites()) {
+			const left = until - Date.now();
+			const queued = [...this.#drainPending, ...this.#pathPending.values(), ...this.#asyncWriteTail.values()];
+			if (left <= 0 || (await settledWithin(queued, left)) === "timeout") {
+				reportUnstored(this._pathsWithQueuedWrites());
+				return;
+			}
 		}
 	}
 }
