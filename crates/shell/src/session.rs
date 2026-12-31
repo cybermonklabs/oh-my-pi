@@ -210,6 +210,13 @@ pub struct RunOptions {
 	pub observe_units:  bool,
 	/// Maximum live observed commands originating from this run.
 	pub unit_limit:     Option<u32>,
+	/// This script is a later part of the command the previous run started
+	/// (a command the minimizer runs as several scripts, or a new shell's
+	/// setup scripts and the first command after them): the root's jobs that
+	/// command started keep their notices here. Otherwise the run starts a
+	/// new command, and no job an earlier command started gives a notice in
+	/// its output ([`Shell::start_command`]).
+	pub same_command:   bool,
 }
 
 impl RunOptions {
@@ -230,6 +237,7 @@ impl RunOptions {
 			reset_errexit:  false,
 			observe_units:  false,
 			unit_limit:     None,
+			same_command:   false,
 		}
 	}
 }
@@ -250,6 +258,7 @@ impl std::fmt::Debug for RunOptions {
 			.field("reset_errexit", &self.reset_errexit)
 			.field("observe_units", &self.observe_units)
 			.field("unit_limit", &self.unit_limit)
+			.field("same_command", &self.same_command)
 			.finish()
 	}
 }
@@ -1270,6 +1279,7 @@ impl Driver {
 			reset_errexit,
 			observe_units,
 			unit_limit,
+			same_command,
 		} = options;
 		if reset_errexit {
 			self
@@ -1289,6 +1299,11 @@ impl Driver {
 		if let Some(carried) = env_carry.as_ref().and_then(|carry| carry.0.lock().take()) {
 			self.restore_overlay(carried);
 			env.clear();
+		}
+		if !same_command {
+			// Before the submission, and so before any trap the shell
+			// queued while idle can run and report a job.
+			self.shell.start_command();
 		}
 		// Submission only queues the script. Bind its exact identity before
 		// any scheduler turn can announce an older background tool child.

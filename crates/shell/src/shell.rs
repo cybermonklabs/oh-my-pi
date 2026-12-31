@@ -64,6 +64,11 @@ struct ShellSessionCore {
 	/// `errexit` was on when the last run ended.
 	errexit:      bool,
 	reader_grace: Duration,
+	/// Setup ran (the `env` fallback, snapshot sourcing) and no command has
+	/// run since: the next command continues it, as `bash -c` runs its
+	/// startup files and its command as one script, so a job the setup left
+	/// keeps its notice there ([`RunOptions::same_command`]).
+	setup_open:   bool,
 }
 
 impl ShellSessionCore {
@@ -1473,6 +1478,7 @@ async fn create_session_as(
 		cwd,
 		errexit: false,
 		reader_grace: cancel_grace.unwrap_or(CANCEL_READER_GRACE),
+		setup_open: false,
 	};
 
 	// A seed already holds both.
@@ -1554,7 +1560,9 @@ async fn run_process_command(
 		}
 		let mut command = options.command.clone();
 		ensure_trailing_newline_for_heredoc(&mut command);
-		let run = scope.run_options(command, cwd, None);
+		let mut run = scope.run_options(command, cwd, None);
+		// The first command after the setup continues it.
+		run.same_command = std::mem::take(&mut session.setup_open);
 		let mut result = session
 			.session
 			.run_in_group(
@@ -1581,17 +1589,21 @@ async fn run_process_command(
 	.await
 }
 
-/// Run a setup command of a new session with null stdio.
+/// Run a setup command of a new session with null stdio. The setup commands
+/// and the first command after them are one command
+/// ([`ShellSessionCore::setup_open`]).
 async fn run_setup(
 	core: &mut ShellSessionCore,
 	command: String,
 	cancel: &CancellationToken,
 ) -> Result<()> {
+	let options = RunOptions { same_command: core.setup_open, ..RunOptions::new(command) };
 	let mut outcome = core
 		.session
-		.run_with(RunOptions::new(command), null_stdio()?, cancel.clone())
+		.run_with(options, null_stdio()?, cancel.clone())
 		.await?;
 	core.track(&mut outcome);
+	core.setup_open = true;
 	Ok(())
 }
 
@@ -1785,6 +1797,7 @@ impl<'a> CommandScope<'a> {
 				.as_ref()
 				.map(|trace| Arc::clone(trace) as Arc<dyn crate::bash::EventSink>),
 			reset_errexit: self.first_run.swap(false, Ordering::Relaxed),
+			same_command: false,
 		}
 	}
 }
@@ -2002,6 +2015,7 @@ async fn run_shell_command_single(
 		on_chunk,
 		capture_mode,
 		None,
+		false,
 	)
 	.await?;
 	let status = command_run.outcome.status;
@@ -2099,6 +2113,9 @@ async fn run_shell_command_segmented_chain(
 	let mut ended_early = false;
 	let mut output_incomplete = false;
 	let max_capture_bytes = config.max_capture_bytes as usize;
+	// The segments are one command: a job an earlier one started keeps its
+	// notice in a later one's output.
+	let mut began = false;
 	for segment in segments {
 		if segment.run_if_previous_succeeded && !previous_succeeded {
 			continue;
@@ -2132,8 +2149,10 @@ async fn run_shell_command_segmented_chain(
 			on_chunk.clone(),
 			capture_mode,
 			events,
+			began,
 		)
 		.await?;
+		began = true;
 
 		let exit = command_run.outcome.status;
 		let exited = command_run.outcome.exited;
@@ -2221,7 +2240,9 @@ async fn run_shell_command_segmented_chain(
 }
 
 /// Run `command` once on the session, its stdout and stderr merged into one
-/// pipe that is decoded into `on_chunk`.
+/// pipe that is decoded into `on_chunk`. `same_command`: `command` is a
+/// later segment of the command an earlier run started
+/// ([`RunOptions::same_command`]).
 async fn run_shell_command_once(
 	session: &mut ShellSessionCore,
 	scope: &CommandScope<'_>,
@@ -2230,6 +2251,7 @@ async fn run_shell_command_once(
 	on_chunk: Option<Sender<String>>,
 	capture_mode: CommandCaptureMode,
 	events: Option<Arc<dyn crate::bash::EventSink>>,
+	same_command: bool,
 ) -> Result<CommandRunOutput> {
 	let cancel_token = scope.cancel.clone();
 	if !scope.deadline.start_command() {
@@ -2292,6 +2314,8 @@ async fn run_shell_command_once(
 	if let Some(events) = events {
 		run.events = Some(events);
 	}
+	// The first command after the setup continues it.
+	run.same_command = same_command || std::mem::take(&mut session.setup_open);
 	// Stdout and stderr are one pipe read as text: externals' output is
 	// decoded per program before it joins what the builtins wrote.
 	run.text_capture = true;
@@ -2468,7 +2492,8 @@ async fn run_shell_command_streams(
 	}));
 	let mut command = options.command.clone();
 	ensure_trailing_newline_for_heredoc(&mut command);
-	let run = scope.run_options(command, cwd, None);
+	let mut run = scope.run_options(command, cwd, None);
+	run.same_command = std::mem::take(&mut session.setup_open);
 	let mut result = session
 		.session
 		.run_in_group(
