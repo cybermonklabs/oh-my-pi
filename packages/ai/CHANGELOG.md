@@ -34,6 +34,7 @@
 - Added `AssistantMessage.continued`, set on a stored failed turn that an automatic retry kept and continued from.
 - A Claude reply that comes through a gateway, Bedrock or Vertex keeps its redacted reasoning and the mark of a server-side fallback. Before, the stored turn lost them, and Anthropic refused the next request because its latest assistant message had changed.
 - `validateToolArguments` keeps the fields a closed schema does not name at every depth for a tool with `lenientArgValidation`, a flag that `Tool` now has. Before, it deleted the ones below the root and told nobody, so a subagent's report lost them.
+- A Responses or Codex turn that `max_output_tokens` ended runs no tool call when an item of one ended `incomplete`, or when a function call's `arguments.done` was blank and no whole arguments had streamed: it ends at `length`. Before, a call with half its input, or with none, ran.
 
 ## [19.9.0] - 2026-12-29
 

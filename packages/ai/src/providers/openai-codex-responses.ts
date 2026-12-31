@@ -836,6 +836,8 @@ class CodexStreamRuntime {
 	 * `length`.
 	 */
 	keysDisagree = false;
+	/** A call's item ended `incomplete`: the output limit cut the call. */
+	callCut = false;
 	/**
 	 * Most recently added open item for events that omit both `item_id` and
 	 * `output_index`. Always tracks the latest `output_item.added`, including
@@ -888,6 +890,7 @@ class CodexStreamRuntime {
 		this.pendingSummaryDeltas.clear();
 		this.closedToolCallKeys.clear();
 		this.keysDisagree = false;
+		this.callCut = false;
 		this.cutoffSummaries = createSequentialCutoffSummaryState();
 	}
 
@@ -2787,6 +2790,7 @@ class CodexStreamProcessor {
 			runtime.closeOpenItem(entry);
 			for (const key of [itemId, callId]) if (key) runtime.closedToolCallKeys.add(key);
 			runtime.canSafelyReplayWebsocketOverSse = false;
+			if ("status" in item && item.status === "incomplete") runtime.callCut = true;
 			stream.push({ type: "toolcall_end", contentIndex: index, toolCall, partial: output });
 		};
 
@@ -2976,6 +2980,7 @@ class CodexStreamProcessor {
 		}
 
 		const shouldPromoteIncompleteToolUse =
+			!runtime.callCut &&
 			status === "incomplete" &&
 			incompleteReason === "max_output_tokens" &&
 			hasExecutableIncompleteResponsesToolCalls(output);
