@@ -5658,7 +5658,6 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			const rows = await beforeDeadline(reading, deadline, () => undefined);
 			if (rows !== PAST_DEADLINE) return rows;
 			gaveUp = true;
-			if (held) void closeQuietly(held);
 			return undefined;
 		} catch (err) {
 			if (err instanceof LeaseWaitOver || isStatementBoundEnd(err)) return undefined;
