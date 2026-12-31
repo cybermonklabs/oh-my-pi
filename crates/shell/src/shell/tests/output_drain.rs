@@ -113,6 +113,7 @@ async fn a_cancelled_byte_reader_is_complete_at_end_of_file() {
 }
 
 /// A failed read must flag lost output even if the writer exited successfully.
+#[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn byte_reader_marks_eio_incomplete() {
 	let (reader, mut writer) = pipe_to_files("output").expect("pipe");
@@ -122,12 +123,16 @@ async fn byte_reader_marks_eio_incomplete() {
 }
 
 /// Cancellation must not mask an error reading bytes already in the pipe.
+#[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn cancelled_byte_reader_marks_drain_eio_incomplete() {
 	let (reader, _writer, cancel) = written_and_cancelled();
 	assert_incomplete_on_eio(reader, cancel).await;
 }
 
+/// Reads `reader` with an injected `EIO` (`INJECT_PIPE_EIO`, which only the
+/// Unix non-blocking read takes) and asserts the drain reports lost output.
+#[cfg(unix)]
 async fn assert_incomplete_on_eio(reader: fs::File, cancel: CancellationToken) {
 	let (tx, _rx) = flume::unbounded();
 	let (activity, _seen) = flume::bounded(1);
@@ -259,7 +264,9 @@ async fn a_streams_run_reports_a_dropped_output_sink() {
 }
 
 /// A descriptor that cannot supply pipe bytes reports failure rather than a
-/// clean EOF.
+/// clean EOF. The descriptor is a directory opened for reading, which only
+/// Unix opens (a read then fails with `EISDIR`); Windows refuses the open.
+#[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn output_readers_report_io_failure() {
 	let dir = tempfile::tempdir().unwrap();
