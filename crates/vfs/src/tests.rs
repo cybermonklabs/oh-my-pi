@@ -2186,17 +2186,20 @@ fn change_collector_reports_each_flush_once() {
 /// reading while a test looks for ends of its FIFOs, or holds an end whose
 /// copy would change what such a look or a wait of the test sees: the new
 /// process holds a copy of every descriptor of this one from its fork until
-/// its `exec` has closed them (every descriptor here is close-on-exec), or
-/// until it exits when it runs no `exec`, ends this process has closed since
+/// it closes them (every descriptor here is close-on-exec), or until it
+/// exits when it runs no `exec`, ends this process has closed since
 /// included, so a look meanwhile could see an end this process no longer
 /// holds; and a scan's `fstat` of a descriptor holds a reference to its file
 /// while it runs, so an end closed meanwhile is released only once that
-/// `fstat` returns. `Command::spawn` can return before the child's close (a
-/// vfork-ed parent goes on once the child's `exec` has replaced its memory),
-/// so the spawner holds this until the child's first output, which the new
-/// program writes; a forked child that runs no `exec` is waited for while
-/// this is held. A test that holds it for writing looks at its own FIFO
-/// without taking it again.
+/// `fstat` returns. The spawner holds this until its child has closed every
+/// descriptor but its standard streams, which the child does before its
+/// `exec` and tells by a byte on a pipe: `Command::spawn` can return before
+/// an `exec`'s close (a vfork-ed parent goes on once the child's `exec` has
+/// replaced its memory), and the new program's first output can come over a
+/// second later on a loaded node, while a FIFO helper whose look waits that
+/// long for this is left by its drop (`fifo::LEAVE_AFTER`). A forked child
+/// that runs no `exec` is waited for while this is held. A test that holds
+/// it for writing looks at its own FIFO without taking it again.
 #[cfg(unix)]
 pub(crate) static SPAWNS: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
 

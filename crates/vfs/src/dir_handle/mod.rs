@@ -1582,34 +1582,98 @@ pub(crate) fn alone_run(name: &str) -> Option<(std::process::ExitStatus, String,
 		.ok()
 		.or_else(|| std::env::args_os().next().map(PathBuf::from))
 		.expect("the test binary");
-	// Spawned holding `crate::tests::SPAWNS` for writing, until the child has
-	// written its first output: until its `exec` has closed them, it holds a
-	// copy of every descriptor of this process, ends of other tests' FIFOs
-	// included, and `spawn` can return before that (see `SPAWNS`).
-	let (child, first) = {
-		use std::io::Read as _;
-		let _spawning = crate::tests::SPAWNS.write();
-		let mut child = std::process::Command::new(exe)
+	// Spawned holding `crate::tests::SPAWNS` for writing until the child has
+	// closed every descriptor but its standard streams: until then it holds a
+	// copy of each, ends of other tests' FIFOs included (see `SPAWNS`). The
+	// child closes them itself before its `exec` ([`close_all_but`]) and then
+	// writes a byte to a pipe of its own, so the lock is let go at that byte,
+	// not at the new program's first output, which can come over a second
+	// later on a loaded node. An `exec` that fails is then seen as the
+	// child's failure, not as `spawn`'s error: `std` reports it through a
+	// descriptor the child has closed by then.
+	let child = {
+		use std::{
+			io::Read as _,
+			os::{fd::AsRawFd as _, unix::process::CommandExt as _},
+		};
+		let (mut closed, closed_end) = std::io::pipe().expect("a pipe for the child's close");
+		let keep = closed_end.as_raw_fd();
+		assert!(keep > 2, "the pipe's end has a standard stream's number: {keep}");
+		// SAFETY: `sysconf` only reads a limit.
+		let open_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+		let limit = libc::c_int::try_from(open_max)
+			.ok()
+			.filter(|&n| n > 0)
+			.unwrap_or(1024);
+		let mut command = std::process::Command::new(exe);
+		command
 			.args(["--exact", name, "--nocapture", "--test-threads=1"])
 			.env(ALONE, name)
 			.stdout(std::process::Stdio::piped())
-			.stderr(std::process::Stdio::piped())
+			.stderr(std::process::Stdio::piped());
+		// SAFETY: the closure makes system calls only, as what runs between
+		// `fork` and `exec` in a process with threads must.
+		unsafe { command.pre_exec(move || close_all_but(keep, limit)) };
+		let _spawning = crate::tests::SPAWNS.write();
+		let child = command
 			.spawn()
 			.expect("run the test in a process of its own");
-		let mut first = [0; 1];
-		let stdout = child.stdout.as_mut().expect("the child's output");
+		drop(closed_end);
+		// The byte, or end of file where the child ended before it wrote it.
+		let mut byte = [0; 1];
 		let read = loop {
-			match stdout.read(&mut first) {
+			match closed.read(&mut byte) {
 				Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {},
-				read => break read.expect("the child's first output"),
+				read => break read,
 			}
 		};
-		(child, first[..read].to_vec())
+		read.expect("the child's byte");
+		child
 	};
 	let output = child
 		.wait_with_output()
 		.expect("run the test in a process of its own");
-	let out = String::from_utf8_lossy(&[first, output.stdout].concat()).into_owned();
+	let out = String::from_utf8_lossy(&output.stdout).into_owned();
 	let err = String::from_utf8_lossy(&output.stderr).into_owned();
 	Some((output.status, out, err))
+}
+
+/// In a child between its `fork` and its `exec` ([`alone_run`]): closes
+/// every descriptor from 3 up but `keep`, then writes one byte to `keep`. A
+/// `close` lets go of a file before it returns, so the byte comes once no
+/// copy the child held is left. An `exec`'s own close does not give that
+/// order: it defers each file's release to the child's return from `exec`,
+/// and runs those releases last-closed first, so a pipe's end of file can
+/// come before an end of another test's FIFO is released. Where
+/// `close_range` is missing, the descriptors below `limit` are closed one
+/// by one.
+#[cfg(all(test, unix))]
+fn close_all_but(keep: libc::c_int, limit: libc::c_int) -> std::io::Result<()> {
+	#[cfg(target_os = "linux")]
+	let closed = {
+		let keep = keep.cast_unsigned();
+		[(3, keep - 1), (keep + 1, libc::c_uint::MAX)]
+			.into_iter()
+			.filter(|(first, last)| first <= last)
+			// SAFETY: closes descriptors of this process only.
+			.all(|(first, last)| unsafe { libc::syscall(libc::SYS_close_range, first, last, 0) } == 0)
+	};
+	#[cfg(not(target_os = "linux"))]
+	let closed = false;
+	if !closed {
+		for fd in (3..limit).filter(|&fd| fd != keep) {
+			// SAFETY: closes a descriptor of this process only.
+			unsafe { libc::close(fd) };
+		}
+	}
+	loop {
+		// SAFETY: writes one byte of a static to this process's descriptor.
+		if unsafe { libc::write(keep, b"c".as_ptr().cast(), 1) } == 1 {
+			return Ok(());
+		}
+		let err = std::io::Error::last_os_error();
+		if err.kind() != std::io::ErrorKind::Interrupted {
+			return Err(err);
+		}
+	}
 }
