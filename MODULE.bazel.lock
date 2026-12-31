@@ -483,7 +483,7 @@
           "FILE:@@//Cargo.lock 34854afb3b63b44361eedc78ecbef4cdee2cacc929fbf188b2c529e93c9cd770",
           "FILE:@@//Cargo.toml 7a525ad2f20a7dfa05f036a55ee8cabedfda701e4cb000cbc24c73389a81f684",
           "FILE:@@//crates/ast/Cargo.toml 339959eba8e2c6dc4fef95b252f054977b941076fcac9882647da10a1b18a0db",
-          "FILE:@@//crates/vfs/Cargo.toml 3007a4e0941695d0d4b41a5503ac152b6a6a431fa34ddc7fd6d9c93f7ed1bdca",
+          "FILE:@@//crates/vfs/Cargo.toml 7800a5f3c8a27f79a5f34d3f4279354eb8a7876ca562c572c4a00c6d2cee2140",
           "FILE:@@//crates/xfs/Cargo.toml 0c8b0d64ee67c38d6bdaa51fca4c2f15422a201821da63e6967d6cbae77f5861",
           "FILE:@@//crates/builtins/Cargo.toml 1fe36c931f68435b7b246ee3f5f2fea8227c36b0f892dcadf3106a20e9a040ae",
           "FILE:@@//crates/shell/Cargo.toml 2072ea3596d57f7c099c99f450eda0fe317ffc1fe6c98b781533e0cb054b4d23",
