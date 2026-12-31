@@ -31,6 +31,9 @@ import { type ResumeRecordValidation, validatedResumeRecord } from "./resume-rec
 /** Bytes of JSON text past which a record is left out of its compaction entry: 256 KiB. */
 export const RESUME_RECORD_MAX_BYTES = 256 * 1024;
 
+/** Entries from the previous record's cut (or the start) to this cut past which the record is left out unbuilt. */
+export const RESUME_RECORD_MAX_SPAN_ENTRIES = 2_000;
+
 /**
  * Most bytes a record grows by for each entry of the window its states keep (`core.memory-transcript`'s journal): a
  * window entry is a frame of its id, stored line range, body digest, role and flag, and never its body. Measured: about
@@ -111,6 +114,8 @@ export interface ResumeRecordSource {
 	 * caller that can still refuse the compaction holds the warnings until it is accepted.
 	 */
 	readonly warn?: RecordWarning;
+	/** Overrides {@link RESUME_RECORD_MAX_SPAN_ENTRIES}; for tests. */
+	readonly maxSpanEntries?: number;
 }
 
 /** A warning about a compaction's resume record, with its fields ({@link ResumeRecordSource.warn}). */
@@ -142,10 +147,15 @@ interface Candidate {
  * on that one: its states fold the entries between the two cuts, and its copies and id set are carried on. A record
  * whose JSON text passes {@link RESUME_RECORD_MAX_BYTES} is written without its id set when that brings it within the
  * cap (and one built on such a record has none either), else not at all; either way a warning names what overflowed.
+ * A record whose span, from that cut or the first entry to its own, passes {@link RESUME_RECORD_MAX_SPAN_ENTRIES} is
+ * left out, with a warning. Earlier records whose cut lies that far back are passed over unread, so neither the search
+ * for a base nor the scan of the span reads an entry or a record further back than that; one passed over leaves the
+ * record out when no nearer is usable.
  * Where `maskChanged` finds a changed entry or carried copy, the record is left out. With masking on, a base whose rule
  * identity or decoded states fail the mask checks is refused: a partial caller omits the record, while a whole caller
  * rebuilds from `init()` under the entry checks. A clean base and all mask-off builds keep the usual composition.
- * A partial-history caller without a usable base gets {@link SessionHistoryNotLoadedError} and must load complete
+ * A partial-history caller without a usable base, and none passed over for the limit, gets
+ * {@link SessionHistoryNotLoadedError} and must load complete
  * history before retrying. Other errors leave the record out, with a warning naming the entry and kind `copy` could
  * not copy, or the rule whose function threw ({@link CarryRuleError}).
  */
@@ -184,6 +194,13 @@ export function buildResumeRecord(source: ResumeRecordSource): ResumeRecord | un
 	}
 }
 
+/**
+ * Adjacent span entries the store-mask walk of {@link buildResumeRecordCandidate} asks in a row before it turns to the
+ * other end of the span. A run reads its cold records in order, so a store that keeps its one latest decompressed block
+ * decompresses each block of a run once.
+ */
+export const MASK_WALK_RUN = 1024;
+
 /** The record {@link buildResumeRecord} builds, before its size cap and error policy: for measurement. */
 export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRecord | undefined {
 	const { entries, path, copy, sessionId } = source;
@@ -192,7 +209,10 @@ export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRe
 	const cut = cutOf(entries, path, source.compaction, path.length);
 	if (cut === undefined) return undefined;
 	const rules = carryRulesDigest();
-	let base = previousRecord(entries, path, cut.fileIndex, now, { sessionId, rules });
+	const limit = source.maxSpanEntries ?? RESUME_RECORD_MAX_SPAN_ENTRIES;
+	const previous = previousRecord(entries, path, cut.fileIndex, now, { sessionId, rules }, limit);
+	if (typeof previous === "number") return leftOutForSpan(previous, limit, source.compaction.id, warn);
+	let base = previous;
 	if (!base && source.holdsEveryEntry === false) {
 		throw new SessionHistoryNotLoadedError("build a resume record without a usable previous record");
 	}
@@ -220,6 +240,7 @@ export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRe
 	// A previous record without an id set leaves the ids before its cut unknown: this one holds none either.
 	const ids = base === undefined || base.record.ids !== undefined ? new IdSetWriter(base?.record.ids) : undefined;
 	const from = base?.cut.fileIndex ?? 0;
+	if (cut.fileIndex - from > limit) return leftOutForSpan(cut.fileIndex - from, limit, source.compaction.id, warn);
 	let afterCut: Set<string> | undefined;
 	for (let index = from; index < cut.fileIndex; index++) {
 		const entry = entries[index]!;
@@ -248,10 +269,27 @@ export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRe
 		const held = source.held?.(carried.entry.id);
 		candidates.push({ entry: held ?? carried.entry, onPath: carried.onPath, stored: held === undefined });
 	}
+	// Ask every entry of the span before copying any: a change leaves the record out, and copies made before it would be
+	// thrown away. Ask from both ends, newest first, a run of adjacent entries at a time: on a 450,000-entry session a
+	// change near either end then ends the walk in under 0.2 s, where one direction took 8 s to reach a change at the
+	// other end, and each run reads its records in order, as a cold store's block cache needs.
+	if (maskChanged) {
+		for (let newer = cut.fileIndex, older = from; older < newer;) {
+			const newerRunStart = Math.max(older, newer - MASK_WALK_RUN);
+			for (let index = newer - 1; index >= newerRunStart; index--) {
+				if (maskChanged(entries[index]!, "entry")) return undefined;
+			}
+			newer = newerRunStart;
+			const olderRunEnd = Math.min(newer, older + MASK_WALK_RUN);
+			for (let index = older; index < olderRunEnd; index++) {
+				if (maskChanged(entries[index]!, "entry")) return undefined;
+			}
+			older = olderRunEnd;
+		}
+	}
 	const folded: SessionEntry[] = [];
 	for (let index = from; index < cut.fileIndex; index++) {
 		const entry = entries[index]!;
-		if (maskChanged?.(entry, "entry")) return undefined;
 		ids?.add(entry.id);
 		const copied = copy(withoutRecord(entry));
 		const line = source.line ? source.line(entry.id) : storedSessionLine(entry);
@@ -496,7 +534,9 @@ function cutOf(
  * no later than `now`, whose cut lies at or before `fileCut` in the file, whose record names as its cut entry the
  * entry `entries` holds at that cut, and after whose cut no patch or prune changes an entry before it (its states
  * were folded from that entry as it was): its record and its cut. Its scope is every entry before its cut, and the
- * path's entries in that scope are those before its cut on the path, the same on this path as on its own.
+ * path's entries in that scope are those before its cut on the path, the same on this path as on its own. A
+ * compaction with a record whose cut lies more than `limit` entries before `fileCut` is passed over without reading
+ * its record; where no nearer record is usable and such a compaction was passed over, the fewest entries any lies back.
  */
 function previousRecord(
 	entries: readonly SessionEntry[],
@@ -504,17 +544,72 @@ function previousRecord(
 	fileCut: number,
 	now: number,
 	expected: { readonly sessionId: string; readonly rules: string },
-): { compaction: CompactionEntry; record: ResumeRecord; cut: Cut } | undefined {
+	limit: number,
+): { compaction: CompactionEntry; record: ResumeRecord; cut: Cut } | number | undefined {
+	const held: Array<{ compaction: CompactionEntry; pathIndex: number }> = [];
 	for (let index = path.length - 1; index >= 0; index--) {
 		const entry = path[index]!;
-		if (entry.type !== "compaction") continue;
-		const record = readResumeRecord(entry, expected.sessionId, expected);
-		if (!record || !(now >= record.builtAt)) continue;
-		const cut = cutOf(entries, path, entry, index);
-		if (cut === undefined || cut.fileIndex > fileCut) continue;
-		if (entries[cut.fileIndex]?.id !== record.cutEntryId) continue;
-		if (!changesBeforeCut(entries, cut.fileIndex)) return { compaction: entry, record, cut };
+		if (entry.type !== "compaction" || !Object.hasOwn(entry, "resume")) continue;
+		held.push({ compaction: entry, pathIndex: compactionKeptStart(path, entry, index) });
 	}
+	const fileIndexes = heldCutFileIndexes(
+		entries,
+		held.map(({ pathIndex }) => path[pathIndex]!),
+		fileCut,
+		limit,
+	);
+	let past: number | undefined;
+	for (const { compaction, pathIndex } of held) {
+		const fileIndex = fileIndexes.get(path[pathIndex]!);
+		if (fileIndex === undefined) continue;
+		const span = fileCut - fileIndex;
+		if (span > limit) {
+			past = Math.min(past ?? span, span);
+			continue;
+		}
+		const record = readResumeRecord(compaction, expected.sessionId, expected);
+		if (!record || !(now >= record.builtAt)) continue;
+		if (entries[fileIndex]?.id !== record.cutEntryId) continue;
+		if (!changesBeforeCut(entries, fileIndex)) return { compaction, record, cut: { pathIndex, fileIndex } };
+	}
+	return past;
+}
+
+/**
+ * The file index of each of `cutEntries` that lies at or before `fileCut`, found in one scan back from `fileCut`
+ * rather than one search of the file per record, which on a long session with thousands of stale records blocked for
+ * seconds. The scan stops once it holds every cut, or once it holds the nearest cut more than `limit` entries back:
+ * any cut it has not reached lies further back still, so its record is passed over as that one is, and the fewest
+ * entries such a cut lies back is that one's. A cut it does not hold is not at or before `fileCut`, or not in the file.
+ */
+function heldCutFileIndexes(
+	entries: readonly SessionEntry[],
+	cutEntries: readonly SessionEntry[],
+	fileCut: number,
+	limit: number,
+): Map<SessionEntry, number> {
+	const found = new Map<SessionEntry, number>();
+	if (cutEntries.length === 0) return found;
+	const wanted = new Set(cutEntries);
+	for (let index = Math.min(fileCut, entries.length - 1); index >= 0 && found.size < wanted.size; index--) {
+		const entry = entries[index]!;
+		if (!wanted.has(entry) || found.has(entry)) continue;
+		found.set(entry, index);
+		if (fileCut - index > limit) break;
+	}
+	return found;
+}
+
+/**
+ * Leaves a record out, with a warning through `warn` ({@link ResumeRecordSource.warn}): a span of `span` entries past
+ * `limit` blocks the event loop for seconds.
+ */
+function leftOutForSpan(span: number, limit: number, compactionId: string, warn: RecordWarning): undefined {
+	warn(`Compaction written without its resume record: its span of ${span} entries passes the limit of ${limit}`, {
+		spanEntries: span,
+		limitEntries: limit,
+		compactionId,
+	});
 	return undefined;
 }
 

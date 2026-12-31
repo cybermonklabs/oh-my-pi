@@ -134,6 +134,7 @@
 
 ### Fixed
 
+- A compaction in a long session no longer blocks Oh My Pi for seconds to minutes building a resume record it then drops: when neither the first entry nor a usable earlier record's cut lies within 2,000 entries before its own cut, it is written without a record, even one that would fit the 256 KiB cap, with a warning that gives the count and the limit (INFRA-9191)
 - With `OMP_SESSION_EXCLUSIVE=1`, a subagent whose session file another writer changed or replaced, or could not be read back after a save, no longer ends the whole process: its transcript goes on, whole, in a new file beside the old one. The process still ends where the session itself would have to move, and where another process holds the session.
 - `gh` and `glab` get the environment of the moment omp runs them, so a variable a session sets after start-up, such as `OMP_SESSION_ID` or `GH_CONFIG_DIR`, reaches them; before, they got the copy of the environment taken when omp loaded (INFRA-3663)
 - omp no longer lowers the schema version a newer omp wrote to the shared `github-cache.db`; the newer omp dropped every session's cached rows when it found the lower version (INFRA-3663)

@@ -40,6 +40,8 @@ if (mode === "prepare") {
 		suppressBreadcrumb: true,
 	});
 	manager.setStoreMasking({ enabled: () => true, agentDir: directory });
+	// The probe measures a rebuild from the first entry, a span far past the default limit.
+	manager.resumeRecordMaxSpanEntries = Number.POSITIVE_INFINITY;
 	try {
 		await manager.loadHistory();
 		const kept = manager.appendMessage(user("kept for the measured fallback"));

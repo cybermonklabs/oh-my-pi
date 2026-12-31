@@ -2526,6 +2526,8 @@ export class SessionManager {
 	#suppressBreadcrumb = false;
 	/** `secrets.maskSessionStore` and agent dir of the session this manager writes for ({@link setStoreMasking}). */
 	#storeMasking: StoreMaskingBinding | undefined;
+	/** @internal Overrides the span limit of this manager's resume records (`maxSpanEntries`); for tests. */
+	resumeRecordMaxSpanEntries: number | undefined;
 	/**
 	 * Shared provenance cell for the current journal; shared with snapshots and handover clones, preserved
 	 * across moves, rollbacks, same-journal reloads, and reclaims, and replaced for a new or unrelated journal.
@@ -4732,9 +4734,18 @@ export class SessionManager {
 		return true;
 	}
 
-	#rejectMaskedBase(reason: ResumeStateMaskChange | "base-rule-changed", compactionId: string): true {
+	/**
+	 * Refuses a base the store mask rejects. A partial manager omits the record; a whole manager rebuilds it from complete
+	 * history, and the rebuild is counted and logged through `rebuilt` only once it yields a record: the rebuild can still
+	 * leave the record out (its span passes the limit, it passes the size cap).
+	 */
+	#rejectMaskedBase(
+		reason: ResumeStateMaskChange | "base-rule-changed",
+		compactionId: string,
+		rebuilt: Array<() => void>,
+	): true {
 		if (this.#history) return this.#omitMaskedRecord(reason, compactionId);
-		this.#bookkeep(() => {
+		rebuilt.push(() => {
 			SessionManager.storeMaskRecordFallbacks[reason]++;
 			logger.info("Compaction resume record rebuilt from complete history: store mask changed", {
 				reason,
@@ -11157,11 +11168,12 @@ export class SessionManager {
 	/**
 	 * The resume record of `compaction`, about to be appended at the leaf ({@link buildResumeRecord}), for the session
 	 * the header names: each entry it copies as this manager writes the entry's line, with its patches. Undefined
-	 * where this manager no longer holds its entries, and where building it fails (the record passes its size cap, an
-	 * entry's line cannot be written, an extension's carry rule throws): the compaction is then written without a
-	 * record, with a warning naming the cause, and a resume reads the whole session. A partial manager composes the
-	 * previous reducer states with the intervening entries; no synthetic pre-cut core entries are reconstructed. Its
-	 * bookkeeping lands when the caller publishes it, once the compaction is accepted ({@link #stagedBookkeeping}).
+	 * where this manager no longer holds its entries, and where building it fails (its span passes its entry limit, the
+	 * record passes its size cap, an entry's line cannot be written, an extension's carry rule throws): the compaction is
+	 * then written without a record, with a warning naming the cause, and a resume reads the whole session. A partial
+	 * manager composes the previous reducer states with the intervening entries; no synthetic pre-cut core entries are
+	 * reconstructed. Its bookkeeping lands when the caller publishes it, once the compaction is accepted
+	 * ({@link #stagedBookkeeping}).
 	 */
 	#resumeRecordFor(compaction: CompactionEntry): { record: ResumeRecord | undefined; publish: () => void } {
 		const staged: Array<() => void> = [];
@@ -11182,6 +11194,7 @@ export class SessionManager {
 		const mask = this.storeMask();
 		const epoch = storeMaskEpoch(mask);
 		const ruleIdentity = mask?.ruleIdentity ?? "off";
+		const rebuilt: Array<() => void> = [];
 		const record = buildResumeRecord({
 			sessionId: this.#header.id,
 			entries: this.#entries,
@@ -11193,6 +11206,7 @@ export class SessionManager {
 			holdsEveryEntry: this.#history === undefined,
 			maskChanged: (entry, source) =>
 				this.#recordSourceMaskChanged(entry, source === "copy", mask, epoch, compaction.id),
+			maxSpanEntries: this.resumeRecordMaxSpanEntries,
 			warn: (message, fields) => this.#bookkeep(() => logger.warn(message, fields)),
 			baseProvenanceInvalid: base => {
 				if (!this.#journalProvenanceInvalid() && !this.#entryProvenanceInvalid(base)) return false;
@@ -11203,13 +11217,14 @@ export class SessionManager {
 			maskRulesChanged:
 				mask === null
 					? undefined
-					: stored => stored !== ruleIdentity && this.#rejectMaskedBase("base-rule-changed", compaction.id),
+					: stored =>
+							stored !== ruleIdentity && this.#rejectMaskedBase("base-rule-changed", compaction.id, rebuilt),
 			stateMaskChanged:
 				mask === null
 					? undefined
 					: (id, state) => {
 							const reason = resumeStateMaskChange(id, state, mask);
-							return reason !== undefined && this.#rejectMaskedBase(reason, compaction.id);
+							return reason !== undefined && this.#rejectMaskedBase(reason, compaction.id, rebuilt);
 						},
 		});
 		if (record) {
@@ -11227,6 +11242,7 @@ export class SessionManager {
 				wholeRevision: this.#provenanceWholeRevision,
 				...(pendingWholeToken ? { pendingWholeToken } : {}),
 			};
+			for (const effect of rebuilt) this.#bookkeep(effect);
 			this.#bookkeep(() => this.#recordMaskEpochs.set(compaction, provenance));
 		}
 		return record;

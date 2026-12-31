@@ -41,6 +41,7 @@ it("reducer open measurement on a fifty megabyte transcript", async () => {
 	expect(prepared.error).toBeNull();
 	expect((await bindPreparedExtensions([prepared], root.path())).errors).toEqual([]);
 	const session = SessionManager.inMemory(root.path());
+	session.resumeRecordMaxSpanEntries = Number.POSITIVE_INFINITY;
 	session.appendModelChange("anthropic/test-model");
 	const start = Date.now();
 	const text = "sample history text ".repeat(650);
