@@ -22,7 +22,7 @@ mkdir -p "$logs"
 if [ "${SC_PLANT:-}" = changelog ]; then
 	python3 "$tool/sc.py" plant changelog "$SC_TREE" || exit 1
 fi
-# The tool's baseline is refs/clog, the release owner's last authoritative rewrite
+# The tool's baseline is refs/clog, the last authoritative rewrite
 # (`fix-changelogs.ts --pin`, as at the merge a compose on a new upstream base starts from), unless
 # the latest v* tag descends from it; else that tag. The checkout fetches branches and tags only, so
 # refs/clog comes from origin here, and a repository without one leaves the tag. A remote that does

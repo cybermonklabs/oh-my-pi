@@ -439,7 +439,7 @@ async function runVerifyAsIs(repoRoot: string, merge: string, ...args: string[])
 }
 
 /**
- * `--verify-compose <merge> <args>` as the release owner runs it: the step's output committed first (a commit only
+ * `--verify-compose <merge> <args>` as a compose runs it: the step's output committed first (a commit only
  * when the checkout differs from HEAD), then the verifier on that commit.
  */
 async function runVerify(repoRoot: string, merge: string, ...args: string[]) {
@@ -1215,7 +1215,7 @@ describe("fix-changelogs --release moves a changed released bullet only under an
 		}
 	});
 
-	it("moves the pair once the release owner gives that --edit", async () => {
+	it("moves the pair once that --edit is given", async () => {
 		const { repoRoot, run, foo } = await releaseFixed(
 			[HTML_NOTE],
 			[PDF_NOTE],
@@ -2711,7 +2711,7 @@ describe("--verify-compose starts the backfill's collapse at the commit of exact
 		}
 	});
 
-	it("refuses a backfill commit whose changelog the release owner edited", async () => {
+	it("refuses a backfill commit whose changelog was edited by hand", async () => {
 		const handEdit = async (repoRoot: string) => {
 			const foo = await Bun.file(path.join(repoRoot, FOO)).text();
 			await Bun.write(path.join(repoRoot, FOO), foo.replace("- Loose.", "- Loose, by hand."));
@@ -4545,7 +4545,7 @@ describe("--verify-compose shows what git config would hide", () => {
 			async () => ({ env: { GIT_CONFIG_GLOBAL: await configFile("diff.ignoreSubmodules", "all") } }),
 		],
 		[
-			// The test preload sets GIT_CONFIG_NOSYSTEM=1 for every test process; a release owner's shell does not.
+			// The test preload sets GIT_CONFIG_NOSYSTEM=1 for every test process; a shell outside the tests does not.
 			"the system diff.ignoreSubmodules=all",
 			async () => ({
 				env: { GIT_CONFIG_NOSYSTEM: "0", GIT_CONFIG_SYSTEM: await configFile("diff.ignoreSubmodules", "all") },
@@ -4773,7 +4773,7 @@ describe("a missing option value", () => {
 	});
 });
 
-describe("--verify-compose replays only the release owner's documented steps", () => {
+describe("--verify-compose replays only the documented compose steps", () => {
 	it("refuses --released-on with exit 2, naming why", async () => {
 		const repoRoot = await changelogRepo(FOO, fooChangelog(["Fixed", ["- A."]]));
 		try {
@@ -4788,7 +4788,7 @@ describe("--verify-compose replays only the release owner's documented steps", (
 				"--released-on",
 				"2000-01-01",
 			);
-			expect(run.stderr).toContain("--released-on is outside the release owner's documented compose");
+			expect(run.stderr).toContain("--released-on is outside the documented compose");
 			expect(run.stderr).toContain("Usage: bun scripts/fix-changelogs.ts");
 			expect(run.exitCode).toBe(2);
 		} finally {

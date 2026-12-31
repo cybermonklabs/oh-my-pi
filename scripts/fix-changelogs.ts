@@ -86,7 +86,7 @@ export interface ReleaseOptions {
 	commit: string;
 	/** Section date, `YYYY-MM-DD`; defaults to the version's `-sami.YYYYMMDD-HHMMSS` stamp, else the commit's UTC commit date. */
 	date?: string;
-	/** The edits the release owner gives (`--edit`), the only way a changed released bullet moves. */
+	/** The edits given (`--edit`), the only way a changed released bullet moves. */
 	edits?: GivenEdit[];
 	/** The changelogs moved since the release (`--renamed`): each published path with the tree's path that releases it. */
 	renames?: GivenRename[];
@@ -1039,8 +1039,8 @@ export interface ReleasedItemDiff {
  * tree's `[Unreleased]` bullets. A bullet of the same category and text on both sides of a hunk moved. For each other
  * released bullet a hunk changes, the hunk is kept, and the bullet the hunk adds that shares most of its words
  * ({@link bulletSimilarity}) is suggested as its edit. A suggestion moves nothing: a deletion and an unrelated
- * near-copy added in its place make the same hunk as an edit, so only an `--edit` the release owner gives, after
- * reading the member's own diff, moves a changed bullet.
+ * near-copy added in its place make the same hunk as an edit, so only an `--edit`, given after reading the
+ * member's own diff, moves a changed bullet.
  */
 export function readReleasedItemDiff(diffText: string, releasedContent: string, treeContent: string): ReleasedItemDiff {
 	const releasedItems = unreleasedItems(releasedContent);
@@ -1157,7 +1157,7 @@ function shellWord(text: string): string {
 	return /^[\w./-]+$/.test(text) ? text : `'${text.replaceAll("'", `'\\''`)}'`;
 }
 
-/** An `--edit` as the release owner types it. */
+/** An `--edit` as it is typed on the command line. */
 function editArguments({ path: changelogPath, fromCategory, from, toCategory, to }: GivenEdit): string {
 	return ["--edit", ...[changelogPath, fromCategory, from, toCategory, to].map(shellWord)].join(" ");
 }
@@ -2373,7 +2373,7 @@ export interface ComposeVerification {
  * The CHANGELOG step of a compose, which {@link verifyCompose} reruns on the merge: the plain run (a layout commit,
  * or a collapse alone; `layoutOnly`, the layout commit, may leave a file it cannot shrink over the ceiling),
  * `--backfill-sami-sections` (then its commit and the plain run's collapse), or `--release` (with its collapse).
- * The arguments are the release owner's own.
+ * The arguments are those the compose ran the step with.
  */
 export type ComposeStep =
 	| { kind: "plain"; layoutOnly: boolean }
@@ -2465,7 +2465,7 @@ function firstDifference(expected: string, actual: string): string {
 /**
  * Run `step` on `merge` in memory, from git's objects: the fixer's own code reads the merge's changelogs, with the
  * merge as HEAD, as a checkout of the merge holds them ({@link changelogSource}), and writes nothing. The backfill's
- * collapse runs at the commit of the backfill's output ({@link commitOfOutput}), as the release owner makes it, so
+ * collapse runs at the commit of the backfill's output ({@link commitOfOutput}), as a compose makes it, so
  * that the collapse links that commit, as it did. Each package changelog of `commit` must be the step's output byte
  * for byte. Then a plain run on `commit` itself, with it as HEAD, must change nothing: `--check` on the commit that
  * ships. One problem per changelog that differs, with its first differing lines; or the step's refusal; or no commit
@@ -2705,7 +2705,7 @@ async function descendsFrom(repoRoot: string, ancestor: string, commit: string):
 
 /**
  * Check `commit` (default HEAD), the compose as it ships, read from git's objects, against `merge`, the release merge
- * before the CHANGELOG step, and the step (`step`, with the release owner's own arguments). It reads the repository's
+ * before the CHANGELOG step, and the step (`step`, with the compose's own arguments). It reads the repository's
  * objects and refs only: neither the checkout (its index, working tree or untracked files) nor a temporary
  * directory; it writes nothing and fetches no object (`git --no-lazy-fetch`, git 2.45 or later; an older git refuses
  * the option). Each blob it reads, a diff's included, is read on its own first, so a blob a partial clone lacks stops
@@ -2777,7 +2777,7 @@ async function composeVerification(options: Parameters<typeof verifyCompose>[0])
 	const descends = await descendsFrom(repoRoot, merge, commit);
 	const release = options.step.kind === "release" ? options.step.release : undefined;
 	const releasedAt = release ? await commitOf(release.commit, "--released-at") : undefined;
-	// `--released-at` as the commit the release owner named, whatever HEAD is now.
+	// `--released-at` as the commit it names, whatever HEAD is now.
 	const step: ComposeStep =
 		release && releasedAt ? { kind: "release", release: { ...release, commit: releasedAt } } : options.step;
 	const releaseTitle = release?.version.replace(/^v/, "");
@@ -3590,7 +3590,7 @@ function parseCliArgs(args: readonly string[]): CliOptions {
 		const steps = [options.plain, options.backfill, options.release !== undefined].filter(Boolean).length;
 		if (steps !== 1) {
 			throw new Error(
-				`--verify-compose ${options.verifyCompose}: ${steps === 0 ? "no step given" : "more than one step given"}; it checks one step, named as the release owner ran it.\n${VERIFY_COMPOSE_FORMS}`,
+				`--verify-compose ${options.verifyCompose}: ${steps === 0 ? "no step given" : "more than one step given"}; it checks one step, named as the compose ran it.\n${VERIFY_COMPOSE_FORMS}`,
 			);
 		}
 		if (options.layoutOnly && !options.plain) {
@@ -3598,7 +3598,7 @@ function parseCliArgs(args: readonly string[]): CliOptions {
 		}
 		if (options.releasedOn !== undefined) {
 			throw new Error(
-				`--verify-compose replays only the release owner's documented compose steps: --released-on is outside the release owner's documented compose (the verifier takes the release heading's date from the version's stamp or the released commit), so it checks no compose made with it.\n${VERIFY_COMPOSE_FORMS}`,
+				`--verify-compose replays only the documented compose steps: --released-on is outside the documented compose (the verifier takes the release heading's date from the version's stamp or the released commit), so it checks no compose made with it.\n${VERIFY_COMPOSE_FORMS}`,
 			);
 		}
 		if (options.recover || options.pin || options.since !== undefined) {
@@ -3671,7 +3671,7 @@ function usage(): string {
 		"`git diff <commit> -- <file>` that changes it, and nothing is written. Where that hunk adds a",
 		"bullet, the one sharing most words is printed with its score as a suggested --edit: only a",
 		"suggestion, as a deletion beside a near-copy addition makes the same hunk as an edit. A changed",
-		"bullet moves only under an --edit the release owner gives after checking the member's own diff;",
+		"bullet moves only under an --edit given after checking the member's own diff;",
 		"each --edit names one changelog, and must match a released bullet left unmatched (of identical",
 		"copies, the first) and exactly one [Unreleased] bullet left untaken there, else it is refused.",
 		"Every changelog of <commit> whose [Unreleased] holds bullets must be in the tree: at its own",
@@ -3699,7 +3699,7 @@ function usage(): string {
 		"blob a diff needs included, is read on its own first: in a partial clone the first blob it lacks",
 		"stops it, named (exit 1); so does a tree it lacks. <commit> must descend from <merge>; with the",
 		"backfill, so must the commit a new archive footer links in a file the backfill changes.",
-		"It replays only the release owner's documented steps, as the release owner ran them, with the",
+		"It replays only the documented compose steps, as the compose ran them, with the",
 		"same OMP_REPO and --max-bytes: --plain (the plain run: a collapse alone), --plain --layout-only",
 		"(the layout commit before a compose), --backfill-sami-sections [--tags-remote <remote>] (then",
 		"the backfill's commit and the plain run's collapse), or --release ... (with its collapse); with",
