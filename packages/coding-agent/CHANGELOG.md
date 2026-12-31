@@ -73,6 +73,7 @@
 
 ### Fixed
 
+- An idle full-screen session with IRC cards in view no longer uses about 8% of a core. A card's age ("5m ago") repaints when the minute turns, not on every 80 ms animation tick, and a spinner no longer repaints the cards beside it.
 - `omp auth import` keeps an Anthropic Console login beside the subscription login of the same account, and `omp auth-broker migrate` uploads it beside the broker's subscription login. Before, the import left the Console login out whenever it would have replaced the subscription login, and the migrate counted it as already held.
 - A `before_agent_start` handler's `replaceSystemPromptPrefix` replaces the leading prompt of a GPT-6.2 session too, also one that resumes. Before, the session kept the prompt it first sent and told the change in a notice behind it, so the text of an ended instruction trial stayed for good.
 - A `write` or `read` of `xd://<tool>`, the form of 18.x for plugin tools, names the bash command that replaced it. Before, the error proposed to write a file by that name.
