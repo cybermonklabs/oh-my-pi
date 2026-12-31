@@ -703,4 +703,64 @@ describe("openai-responses configuration_update", () => {
 		expect(requestEffort(bodies[2]), "the credential request sends the effort it planned").toBe("low");
 		expect(inputItems(bodies[2]).filter(item => item.type === "configuration_update")).toEqual([]);
 	});
+
+	it("records the effort state without the change a credential request sent in reasoning, for a restart", async () => {
+		const bodies: RequestBody[] = [];
+		const fetch: FetchImpl = async (_input, init) => {
+			bodies.push(JSON.parse(String(init?.body)) as RequestBody);
+			return sse(`resp_${bodies.length}`);
+		};
+		const mcp = {
+			type: "mcp",
+			server_label: "fixture",
+			server_url: "https://mcp.example.com/mcp",
+			authorization: "fixture-mcp-token",
+		};
+		const addCredential = (payload: unknown) => {
+			const body = payload as RequestBody & { tools?: unknown[] };
+			return { ...body, tools: [...(body.tools ?? []), mcp] };
+		};
+		const run = (
+			messages: Context["messages"],
+			reasoning: "high" | "low",
+			providerSessionState: Map<string, ProviderSessionState>,
+			credentialed = false,
+		) =>
+			streamOpenAIResponses(
+				appendOnlyModel,
+				{ systemPrompt: ["stable system"], messages },
+				{
+					apiKey: "test-key",
+					fetch,
+					providerSessionState,
+					sessionId: "credential-restart-session",
+					reasoning,
+					onPayload: credentialed ? addCredential : undefined,
+				},
+			).result();
+		const before = new Map<string, ProviderSessionState>();
+		const u1 = { role: "user" as const, content: "first", timestamp: 1 };
+		const a1 = await run([u1], "high", before);
+		const u2 = { role: "user" as const, content: "second", timestamp: 2 };
+		const a2 = await run([u1, a1, u2], "low", before, true);
+		expect(bodies[1]!.reasoning, "the credential request sends its effort in reasoning").toMatchObject({
+			effort: "low",
+		});
+		expect(a2.responsesEffortControls, "the credential response records no change").toEqual({
+			baseEffort: "high",
+			currentEffort: "high",
+			transitions: [],
+		});
+
+		// A restart: the provider session state is new, the transcript holds the records.
+		const restored = JSON.parse(JSON.stringify([u1, a1, u2, a2])) as Context["messages"];
+		const u3 = { role: "user" as const, content: "third", timestamp: 3 };
+		await run([...restored, u3], "low", new Map<string, ProviderSessionState>());
+		expect(bodies).toHaveLength(3);
+		expect(bodies[2]!.reasoning, "the restarted request keeps the baseline").toEqual(bodies[0]!.reasoning);
+		const sent = inputItems(bodies[2]);
+		expect(sent.filter(item => item.type === "configuration_update")).toEqual([update("low")]);
+		const third = sent.findIndex(item => item.role === "user" && JSON.stringify(item).includes('"third"'));
+		expect(sent[third - 1], "the restarted request places the update before its own turn").toEqual(update("low"));
+	});
 });

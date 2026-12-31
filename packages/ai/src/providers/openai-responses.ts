@@ -965,15 +965,16 @@ const streamOpenAIResponsesOnce = (
 						routingSessionId !== undefined &&
 						(parentSessionId === undefined || parentSessionId === routingSessionId) &&
 						!options?.forkEffortControls;
-					payload = sendPlannedEffortInReasoning(
-						payload,
-						built,
-						ownState
-							? providerSessionState?.effortControls.get(
-									`${model.baseUrl ?? ""}\u0000${model.id}\u0000${routingSessionId}`,
-								)
-							: undefined,
-					);
+					const state = ownState
+						? providerSessionState?.effortControls.get(
+								`${model.baseUrl ?? ""}\u0000${model.id}\u0000${routingSessionId}`,
+							)
+						: undefined;
+					const sent = sendPlannedEffortInReasoning(payload, built, state);
+					// The response's effort record was taken before the hook ran. A restart seeds the next request from
+					// it, so it records the state without the change this request sent in `reasoning`.
+					if (state && sent !== payload) recordOpenAIEffortControls(output, openAIEffortControlsRecord(state));
+					payload = sent;
 				}
 				if (model.provider === "stencil") stripStencilBodySpeed(payload);
 				capturePendingLiveRoot(payload);
@@ -2374,7 +2375,7 @@ function carriesToolCredentials(tools: unknown): boolean {
  * {@link planStableOpenAIEffort} places: before the trailing user message, or at the end of a tool loop's history.
  * The item leaves the sent input, the chain baseline (`built.params`, whose `reasoning` keeps the session's effort)
  * and the conversation's control state (`state`). When a payload hook replaced the item, the request goes out as
- * the hook left it.
+ * the hook left it. Returns `payload` itself when it moves no change into `reasoning`, and then leaves `state` alone.
  */
 function sendPlannedEffortInReasoning(
 	payload: OpenAIResponsesSamplingParams,
