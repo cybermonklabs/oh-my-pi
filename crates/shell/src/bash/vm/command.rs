@@ -2665,7 +2665,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 					// after it, runs; a file none of them may run is refused
 					// (`permission denied`), and the table keeps the entry.
 					if let Some(entry) = search.hashed {
-						if !refused || zsh {
+						if !refused {
 							sc.exec.as_mut().expect("exec").target = Some(Target::External(path));
 							break None;
 						}
