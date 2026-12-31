@@ -31,7 +31,11 @@ import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "..
 import { createPersistedSubagentReviverFactory } from "../../src/task/persisted-revive";
 import { runStructuredSubagent } from "../../src/task/structured-subagent";
 import { type AgentDefinition, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../../src/task/types";
-import { SubagentWorkerPool, setSubagentWorkerPoolForTests } from "../../src/thread/subagent-worker";
+import {
+	SUBAGENT_WORKER_RETIREMENT_TIMEOUT_MS,
+	SubagentWorkerPool,
+	setSubagentWorkerPoolForTests,
+} from "../../src/thread/subagent-worker";
 import type { ToolSession } from "../../src/tools";
 import { EventBus } from "../../src/utils/event-bus";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -669,7 +673,7 @@ describe("subagent runs routed into pooled workers", () => {
 						try {
 							worker.terminate("retirement deadline probe");
 							pending = lifecycle.ensureLive("Raced").catch((error: unknown) => error);
-							vi.advanceTimersByTime(1_000);
+							vi.advanceTimersByTime(SUBAGENT_WORKER_RETIREMENT_TIMEOUT_MS);
 						} finally {
 							vi.useRealTimers();
 							force.mockRestore();
