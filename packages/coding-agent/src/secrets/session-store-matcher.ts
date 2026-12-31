@@ -9,7 +9,8 @@
  *    a cut literal (a held token or key): a cut of such a value (its start, its end, any part of it)
  *    is masked as the whole value is. An occurrence that lies wholly inside one of those markers is
  *    marker text and is left out; one that overlaps a marker otherwise takes the whole marker, so a
- *    marker is never cut;
+ *    marker is never cut. A cut literal that holds no bracket is found by its runs alone: a marker
+ *    opens and closes with a bracket, so each occurrence of it outside the markers is such a run;
  * 3. finds every non-empty match of every held regex in the text between those markers;
  * 4. replaces each maximal run of ranges that overlap or touch with one marker: that of the match
  *    that starts first, of the longer one when two start together, of a literal rather than a
@@ -407,7 +408,11 @@ class UnionMatcher implements SessionStoreMatcher {
 		for (const literal of literals.keys()) bracketed ||= literal.includes("[") || literal.includes("]");
 		this.#markerOf = literals;
 		// The index leaves out an empty literal.
-		this.#literals = new LiteralIndex(literals.keys());
+		this.#literals = new LiteralIndex(
+			Array.from(literals.keys()).filter(
+				literal => literal.length < MIN_CUT_CHARS || !cuts.has(literal) || /[[\]]/.test(literal),
+			),
+		);
 		this.#cuts = new CutIndex(literals, cuts);
 
 		for (const { regex } of regexes) {
