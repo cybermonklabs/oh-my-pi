@@ -6970,7 +6970,10 @@ fn refused(
 			Ok(ProbeResult::Ok(ok)) => ok,
 			Ok(_) => false,
 		};
-	let name = bash_tried(k, cx, vp, path, executable);
+	let name = {
+		let n = st(vp).argv[0].clone();
+		if names_path(k, &n) { n } else { path.clone() }
+	};
 	let diag = if dir {
 		Diag::IsADirectory { name }
 	} else if !executable
