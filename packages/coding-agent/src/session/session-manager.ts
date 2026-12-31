@@ -7866,7 +7866,7 @@ export class SessionManager {
 		this.#additionalDirectories = header.additionalDirectories ?? [];
 		this.#titleUpdatedAt = titleSlot?.updatedAt ?? header.timestamp;
 		// A journal with no title slot: its base is the title this session would write there (none if it has no title).
-		this.#titleBase = { file: resolvedSessionFile, title: titleSlot ?? slottedTitle(this.#storedTitle()) };
+		this.#titleBase = titleSlot ? { file: resolvedSessionFile, title: titleSlot } : undefined;
 		this.#hasTitleSlot = titleSlot !== undefined;
 		this.#fileIsCurrent = true;
 		this.#rewriteRequired = loaded.migrated || loaded.malformedRecords > 0 || loaded.sanitized;
