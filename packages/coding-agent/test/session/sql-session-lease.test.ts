@@ -1600,7 +1600,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				for (const statement of [
 					`CREATE TABLE ${db.table} (path VARCHAR(512) NOT NULL PRIMARY KEY, content LONGTEXT NOT NULL, ` +
 						"mtime_ms BIGINT NOT NULL, title TEXT NULL, title_source VARCHAR(16) NULL, " +
-						`title_updated_at VARCHAR(64) NULL, byte_len BIGINT NULL)${options}`,
+						"title_updated_at VARCHAR(64) NULL, byte_len BIGINT NULL, " +
+						`write_id VARCHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL)${options}`,
 					`CREATE TABLE ${parts} (path VARCHAR(512) NOT NULL, start_offset BIGINT NOT NULL, ` +
 						`content LONGTEXT NOT NULL, PRIMARY KEY (path, start_offset))${options}`,
 					`CREATE TABLE ${blobs} (sha256 CHAR(64) NOT NULL PRIMARY KEY, content LONGBLOB NOT NULL, ` +
@@ -1666,9 +1667,17 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
  * is recorded in `sent`.
  */
 function ownerMadeSchemaClient(adapter: "postgres" | "mysql", sent: string[]): SqlSessionStorageClient {
-	const columns = ["path", "content", "mtime_ms", "title", "title_source", "title_updated_at", "byte_len"].map(
-		column_name => ({ column_name }),
-	);
+	// The session table's columns as docs/session.md gives them; MySQL's has write_id, PostgreSQL's tag is xmin.
+	const columns = [
+		"path",
+		"content",
+		"mtime_ms",
+		"title",
+		"title_source",
+		"title_updated_at",
+		"byte_len",
+		...(adapter === "mysql" ? ["write_id"] : []),
+	].map(column_name => ({ column_name }));
 	const idColumns = ["path", "session_id"].map(column_name => ({ column_name }));
 	const answer = (sql: string, values?: unknown[]): SqlSessionStorageResult => {
 		if (sql.includes(" AS column_name FROM ")) return String(values?.[0]).endsWith("_ids") ? idColumns : columns;

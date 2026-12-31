@@ -2276,12 +2276,6 @@ function isTaggedRowBase(value: RowBase): value is TaggedRowBase {
 	return typeof value === "object" && value !== null;
 }
 
-/** SQLite: a `write_id` as a statement returned it, for a bind (`null` stays `null`). */
-function rawWriteId(value: string | Uint8Array | null | undefined): string | null {
-	if (value === null || value === undefined) return null;
-	return typeof value === "string" ? value : Buffer.from(value).toString("latin1");
-}
-
 function run(
 	executor: SqlSessionStorageTransaction,
 	query: Statement,
@@ -2971,13 +2965,7 @@ function buildQueries(
 		// reuses rowids, and so does SQLite for a part the rule has no room for (see DialectQueries.partRowids).
 		(adapter === "sqlite"
 			? `AND (@last < 0 OR EXISTS (SELECT 1 FROM ${parts} AS q WHERE q.path = @path AND q.start_offset = @last ` +
-				"AND q.content = @last_content)) " +
-				// The session row still has the tag the read's first query returned. A delete and a re-create within
-				// the rowid rule's millisecond give the first part its rowid back, but the row a fresh `write_id`;
-				// every write of this store sets it, so no page yields another revision's bytes under the start
-				// record's. A NULL `write_id` both times (an older writer's row) passes and proves nothing: the read's
-				// end check, which every SQLite read with a page runs, confirms the page then (#confirmChunks).
-				`AND EXISTS (SELECT 1 FROM ${table} AS s WHERE s.path = @path AND s.write_id IS @start_write_id) `
+				"AND q.content = @last_content)) "
 			: "");
 	// One page of a chunked read (see DialectQueries.readParts): the parts from `@next` up to `@end`, with
 	// `pageChecks`; then only those up to the last one whose bytes (`rowBytes`, what the page returns of the part),
@@ -8062,12 +8050,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * transaction whose first statement locks the row in share mode), so a
 	 * MySQL read from past the title slot, which runs in none, gives no
 	 * revision. On SQLite the first query counts as a query of what the read
-	 * gives whatever the read's offset, as its start record names the size,
-	 * the revision and the title its bytes belong to: the check at the read's
-	 * end runs for one page too, and a check pass must find that size,
-	 * revision and title beside the bytes. A page's tag compare proves nothing
-	 * where the row's `write_id` is NULL (NULL is no tag), nor where an older
-	 * writer keeps the tag; this check vouches there.
+	 * gives whatever the read's offset, so the check at the read's end runs
+	 * for one page too: a check pass must find the same bytes, and the same
+	 * title where the read starts inside the title slot. An append by another
+	 * store during the read does not fail it: the read gives the bytes up to
+	 * the size its start record names.
 	 */
 	async *readChunks(path: string, fromByte: number, maxBytes?: number): AsyncGenerator<SessionStorageChunk> {
 		const digestQuery = this.#q.readChunksDigest;
@@ -8409,7 +8396,6 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			anchor: number;
 			anchor_id: number | string | null;
 			row_id: string | null;
-			start_write_id: string | null;
 		},
 	): Promise<Uint8Array> {
 		const room = READ_PAGE_BYTES - Buffer.byteLength(path) - ROW_INTEGER_BYTES;
@@ -8563,13 +8549,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				`${path}: part ${firstPart} for a read from byte ${fromByte}, the row's own content ${ownBytes} bytes`,
 			);
 		}
-		// SQLite: the tag every page compares (DialectQueries.readParts), as the first query read it; ignored elsewhere.
-		const anchor = {
-			anchor: firstPart,
-			anchor_id: row.first_id,
-			row_id: row.row_id ?? null,
-			start_write_id: rawWriteId(row.tag),
-		};
+		const anchor = { anchor: firstPart, anchor_id: row.first_id, row_id: row.row_id ?? null };
 		pass.first = firstPart < 0 ? ownBytes : firstPart;
 		pass.next = pass.first;
 		let skip = Math.max(0, fromByte - pass.next);
@@ -8590,8 +8570,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			EMPTY_BYTES;
 		// The first query gave the head, or, for a read whose storage lays the title over its bytes and that
 		// runs in no snapshot, the title: the end check pairs it with the pages, as a head. On SQLite it always
-		// gives the size, the revision and the title the start record names, which the pages must belong to as much
-		// as a head, so one page runs the end check too.
+		// counts as a source, so one page runs the end check too.
 		if (
 			rowHead.byteLength > 0 ||
 			(pass.title && fromByte < SESSION_TITLE_SLOT_BYTES && !pass.snapshot) ||
@@ -8721,25 +8700,18 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/**
 	 * SQLite: fail with {@link SessionReadConflictError} unless the bytes a
 	 * chunked read yielded (`read`, from `fromByte`) are still stored there,
-	 * with the size, the revision and the title its start record gave, when
-	 * the database or this client's writes of `path` moved since the read took
-	 * `read.mark` (see {@link #sqliteMark}). A check pass then reads exactly
+	 * when the database or this client's writes of `path` moved since the read
+	 * took `read.mark` (see {@link #sqliteMark}). A check pass then reads exactly
 	 * that range again, with the checks of every page, and must give as many
-	 * bytes with the same SHA-256, and its first query that size, revision and
-	 * title, or the read is a conflict at once. So a write of the session
-	 * committed after the read's first query, an append included, fails the
-	 * read: the start record and the bytes describe one committed state, also
-	 * where a page's tag compare proves nothing (a `write_id` that is NULL, or
-	 * that an older writer keeps). A write during that pass can make it read
-	 * the same mix the read yielded, so when the mark moved during it a second
-	 * check pass must match too: a read end runs at most two check passes.
+	 * bytes with the same SHA-256, or the read is a conflict at once. A write
+	 * during that pass can make it read the same mix the read yielded, so when
+	 * the mark moved during it a second check pass must match too: a read end
+	 * runs at most two check passes.
 	 */
 	async #confirmChunks(path: string, fromByte: number, read: ChunksPass): Promise<void> {
 		const before = await this.#exclusive(() => this.#sqliteMark(path));
 		if (before === read.mark) return;
 		const yieldedHash = read.hash?.digest("hex");
-		// The start record the read gave, which the pass's first query must give again, beside its bytes.
-		const named = read.journalRevision;
 		const check = async (): Promise<void> => {
 			const checked: ChunksPass = { yielded: 0, first: 0, next: 0, sources: 0 };
 			let stored: { hash: string; bytes: number };
@@ -8751,15 +8723,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				throw err;
 			}
 			if (stored.bytes !== read.yielded || stored.hash !== yieldedHash) throw new SessionReadConflictError(path);
-			// The state the pass read has the start record's size and revision, and its title, whatever the read's
-			// offset: a state with the read's bytes but another size or title holds no start record the read gave. A
-			// tag that moved since fails too: an older writer keeps the tag, so the tag the pages compared does not
-			// prove the pages read the start record's state before it moved.
-			if (!sameRevision(checked.journalRevision, named)) throw new SessionReadConflictError(path);
 			if (
-				checked.title?.title !== read.title?.title ||
-				checked.title?.source !== read.title?.source ||
-				checked.title?.updatedAt !== read.title?.updatedAt
+				fromByte < SESSION_TITLE_SLOT_BYTES &&
+				(checked.title?.title !== read.title?.title ||
+					checked.title?.source !== read.title?.source ||
+					checked.title?.updatedAt !== read.title?.updatedAt)
 			) {
 				throw new SessionReadConflictError(path);
 			}

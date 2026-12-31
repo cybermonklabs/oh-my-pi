@@ -2,7 +2,13 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { APP_NAME, ConcatSink, isEnoent, logger, postmortem, toError } from "@oh-my-pi/pi-utils";
 import { mapWithConcurrencyLimitAllSettled } from "../task/parallel";
-import { type JournalRevision, type JournalTag, type JournalWriteBase, NO_JOURNAL_TAG } from "./journal-revision";
+import {
+	type JournalRevision,
+	type JournalTag,
+	type JournalWriteBase,
+	NO_JOURNAL_TAG,
+	sameRevision,
+} from "./journal-revision";
 import { encodeLines, type FullBody, FullBodies } from "./session-body";
 import {
 	artifactsKeyPrefix,
@@ -479,6 +485,24 @@ function isKnownRefusal(err: unknown): boolean {
 	}
 	const code = typeof err === "object" && err !== null && "code" in err ? err.code : undefined;
 	return code === "ENOENT" || code === "EEXIST";
+}
+
+/**
+ * An owner's pin of a path ({@link SessionStorage.pinRevision}): the revision the owner's next backend write of the
+ * path is compared against. After a write of the owner whose outcome is unknown, its tag is {@link NO_JOURNAL_TAG},
+ * so no write is sent with it, and `unknown` holds the revision it had: the row that write left untouched, if it
+ * landed nothing. The owner's next write reads the row first ({@link IndexedSessionStorage}'s `#settleUnknown`).
+ */
+type Pin = {
+	readonly size: number;
+	readonly tag: JournalTag;
+	readonly unknown?: { readonly size: number; readonly tag: JournalTag };
+};
+
+/** The pin a write of `pin`'s owner whose outcome is unknown leaves in place of `pin`: it matches nothing until read. */
+function unknownOutcome(pin: Pin): Pin {
+	const unknown = pin.unknown ?? { size: pin.size, tag: pin.tag };
+	return { size: pin.size, tag: NO_JOURNAL_TAG, unknown };
 }
 
 /** The caller's base of a write from its options: only a tag makes one. */
@@ -1098,7 +1122,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * Each path's pins ({@link SessionStorage.pinRevision}), by the owner that set each: the base the owner's next
 	 * backend write of the path sends. A write sends its own owner's pin and no other.
 	 */
-	readonly #pins = new Map<string, Map<object, { readonly size: number; readonly tag: JournalTag }>>();
+	readonly #pins = new Map<string, Map<object, Pin>>();
 	/**
 	 * The bytes from byte `fromByte`, read from the backend in chunks. Set only
 	 * when the backend has its own {@link SessionStorageBackend.readChunks}, so a
@@ -2894,17 +2918,12 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/** `owner`'s pin of `path` ({@link SessionStorage.pinRevision}); none for a write without an owner. */
-	#pinOf(path: string, owner: object | undefined): { readonly size: number; readonly tag: JournalTag } | undefined {
+	#pinOf(path: string, owner: object | undefined): Pin | undefined {
 		return owner === undefined ? undefined : this.#pins.get(path)?.get(owner);
 	}
 
 	/** Set `owner`'s pin of `path` to `next`, or drop it, when it is still `pin` (a later pin of the owner stays). */
-	#settlePin(
-		path: string,
-		owner: object,
-		pin: { readonly size: number; readonly tag: JournalTag },
-		next: { readonly size: number; readonly tag: JournalTag } | undefined,
-	): void {
+	#settlePin(path: string, owner: object, pin: Pin, next: Pin | undefined): void {
 		const pins = this.#pins.get(path);
 		if (pins?.get(owner) !== pin) return;
 		if (next) {
@@ -2922,8 +2941,8 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * not when it is queued: a write queued behind the one that commits the pin carries none. Its outcome settles the
 	 * pin it found: a write that changed the row by its own answer (`wrote` of its result; a publish its commit guard
 	 * cancelled and a rename onto itself answer false) releases it, and only that owner's; one that changed nothing
-	 * and a refusal keep it, and a refusal of the pin itself is marked `pinned`; any other failure (its outcome
-	 * unknown) makes it match nothing, so every later write of the owner is refused until the owner drops it.
+	 * and a refusal keep it, and a refusal of the pin itself is marked `pinned`. Any other failure leaves its outcome
+	 * unknown: the pin matches nothing until the owner's next write reads the row ({@link #settleUnknown}).
 	 */
 	async #withBase<T>(
 		path: string,
@@ -2932,7 +2951,10 @@ export class IndexedSessionStorage implements SessionStorage {
 		write: (base: JournalWriteBase | undefined) => Promise<T>,
 		wrote: (result: T) => boolean = () => true,
 	): Promise<T> {
-		const pin = this.#pinOf(path, owner);
+		let pin = this.#pinOf(path, owner);
+		if (pin?.unknown && owner !== undefined && callerBase?.expectedTag === undefined) {
+			pin = await this.#settleUnknown(path, owner, pin);
+		}
 		const base: JournalWriteBase | undefined =
 			pin && callerBase?.expectedTag === undefined
 				? { ...callerBase, expectedSize: pin.size, expectedTag: pin.tag, pinned: true }
@@ -2943,12 +2965,26 @@ export class IndexedSessionStorage implements SessionStorage {
 		} catch (err) {
 			if (err instanceof SessionWriteConflictError && base?.pinned) err.pinned = true;
 			if (pin && owner !== undefined && !isKnownRefusal(err)) {
-				this.#settlePin(path, owner, pin, { ...pin, tag: NO_JOURNAL_TAG });
+				this.#settlePin(path, owner, pin, unknownOutcome(pin));
 			}
 			throw err;
 		}
 		if (pin && owner !== undefined && wrote(result)) this.#settlePin(path, owner, pin, undefined);
 		return result;
+	}
+
+	/**
+	 * Settle `owner`'s pin of `path` after a write of the owner whose outcome is unknown ({@link Pin}'s `unknown`),
+	 * before the owner's next write sends a base: read the revision the row holds now. The row the pin names is the
+	 * row that write left untouched, and the pin holds again. Any other row is not the one the owner read: the pin
+	 * matches nothing, so the write is refused as a pinned refusal. A read that fails rejects the write with its
+	 * error and leaves the pin as it was.
+	 */
+	async #settleUnknown(path: string, owner: object, pin: Pin): Promise<Pin | undefined> {
+		const found = await this.readStoredRevision!(path);
+		const untouched = pin.unknown !== undefined && sameRevision(pin.unknown, found);
+		this.#settlePin(path, owner, pin, untouched ? pin.unknown : { size: pin.size, tag: NO_JOURNAL_TAG });
+		return this.#pinOf(path, owner);
 	}
 
 	#restoreIndex(path: string, entry: IndexEntry | undefined): void {

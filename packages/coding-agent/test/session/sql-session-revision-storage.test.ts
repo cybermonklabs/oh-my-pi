@@ -156,18 +156,6 @@ async function queueTogether(writer: SessionStorageWriter, lines: readonly strin
 	await writer.flush();
 }
 
-/** Whether a table named `name` exists in `db`. */
-async function tableExists(db: LeaseDb, name: string): Promise<boolean> {
-	const [present] = await db.sql(
-		{
-			postgres: `SELECT to_regclass('public.${name}') IS NOT NULL AS present`,
-			mysql: `SELECT COUNT(*) > 0 AS present FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = '${name}'`,
-			sqlite: `SELECT COUNT(*) > 0 AS present FROM sqlite_master WHERE type = 'table' AND name = '${name}'`,
-		}[db.adapter],
-	);
-	return present?.present === true || Number(present?.present) === 1;
-}
-
 /** The session table's `write_id` columns, as the catalog describes each. */
 async function writeIdColumns(db: LeaseDb): Promise<Array<Record<string, unknown>>> {
 	const rows = await db.sql(

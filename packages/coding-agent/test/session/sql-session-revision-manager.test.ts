@@ -19,7 +19,11 @@ import {
 	SessionWriteConflictError,
 	setDefaultSessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import type {
+	SqlSessionStorage,
+	SqlSessionStorageClient,
+	SqlSessionStorageTransaction,
+} from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { LEASE_BACKENDS, type LeaseDb, openLeaseDb, STILL, transcript, userTurn } from "./sql-session-lease-fixture";
 
@@ -188,10 +192,14 @@ async function sm1Result(
 	const sibling = wrote.sibling && wrote.sibling !== file ? await db.row(wrote.sibling) : undefined;
 	const siblingText = sibling?.content ?? "";
 	const siblingIds = new Set(records(siblingText).map(row => row.id));
+	const journalIds = recordIds(journal?.content ?? "");
 	return {
 		journalBytes: journal === undefined ? "absent" : journal.content === b.content ? "B" : "changed",
 		journalTitle: journal?.title === b.title ? "B" : `changed to ${journal?.title}`,
 		managerRecordInB: journal?.content.includes("mine:") ?? false,
+		// Every record of B (its header, entries and leaf) is still in the journal, and whether the manager's new turn is.
+		journalHoldsB: [...recordIds(b.content)].every(id => journalIds.has(id)),
+		journalHoldsNew: journalIds.has(wrote.added),
 		notices: notices.map(notice => ({
 			reason: String(notice.reason),
 			from: notice.from === file ? "journal" : notice.from,
@@ -215,6 +223,8 @@ const SM1_EXPECTED = {
 	journalBytes: "B",
 	journalTitle: "B",
 	managerRecordInB: false,
+	journalHoldsB: true,
+	journalHoldsNew: false,
 	notices: [{ reason: "replaced", from: "journal", to: "sibling" }],
 	siblingHoldsSession: true,
 	siblingHoldsNew: true,
@@ -228,6 +238,32 @@ const SM1_EXPECTED = {
 /** SM1's expectation for `first`: the in-place changes of `rewrite` are in the sibling. */
 function sm1Expected(first: FirstWrite) {
 	return { ...SM1_EXPECTED, edits: first === "rewrite" ? { leaf: true, shared: true } : ("none" as const) };
+}
+
+/**
+ * SM1 where B has another size, the manager's store claims and the first write is not the drop: the size refusal
+ * is recovered as it was before this change (the session reads the journal back, keeps B's entries and stores its
+ * own there; nothing moves). Only that shape is asserted: the title and the in-place edits follow the recovery's
+ * own rules, which this change leaves as they were. A store that claims nothing checks no append's size, so the other
+ * store's bytes would stay under the session's writes: there the session leaves ({@link SM1_EXPECTED}).
+ */
+const SM1_RECOVERED = {
+	journalBytes: "changed",
+	managerRecordInB: true,
+	journalHoldsB: true,
+	journalHoldsNew: true,
+	notices: [],
+	siblingHoldsSession: false,
+	siblingHoldsNew: false,
+	siblingChain: "no sibling",
+	siblingMergedB: false,
+	flush: "ok",
+	close: "ok",
+};
+
+/** Whether SM1's arm is the size refusal the session recovers in place ({@link SM1_RECOVERED}). */
+function sm1Recovered(claims: boolean, size: "same" | "other", first: FirstWrite): boolean {
+	return claims && size === "other" && first !== "drop";
 }
 
 const SM3_ARMS = {
@@ -389,7 +425,12 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 							"SM1",
 							JSON.stringify({ adapter, claims, size, first, firstOutcome: wrote.firstOutcome, result }),
 						);
-						expect(result).toEqual(sm1Expected(first));
+						if (sm1Recovered(claims, size, first)) {
+							const { journalTitle: _title, edits: _edits, ...shape } = result;
+							expect(shape).toEqual(SM1_RECOVERED);
+						} else {
+							expect(result).toEqual(sm1Expected(first));
+						}
 					}, 120_000);
 				}
 			}
@@ -769,5 +810,213 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				setDefaultSessionStorage(previous);
 			}
 		}, 120_000);
+	});
+}
+
+/** A statement that writes: an insert, update, delete or replace, also inside a `WITH`. */
+const WRITE_STATEMENT = /^\s*(?:INSERT|UPDATE|DELETE|REPLACE)\b|^\s*WITH\b[\s\S]*\b(?:INSERT|UPDATE|DELETE)\b/i;
+
+/**
+ * A store's link to its server. While `away`, it refuses every statement, as a server that cannot be reached does
+ * (`ERR_POSTGRES_CONNECTION_REFUSED`, an outage). With `loseAnswer`, the next write commits and then its answer is
+ * lost (`ERR_POSTGRES_CONNECTION_CLOSED`): a transaction after its commit, a statement outside one after it ran, and
+ * the COMMIT of a transaction the store opened with BEGIN, or a write outside any. A store that can still read confirms such a write
+ * itself; with `awayAfterLoss` it cannot, and the outcome stays unknown to it.
+ */
+class Outage {
+	away = false;
+	loseAnswer = false;
+	/** With `loseAnswer`: once the answer is lost, the link is `away` too, so the store cannot read what landed. */
+	awayAfterLoss = false;
+
+	readonly wrap = (client: SqlSessionStorageClient): SqlSessionStorageClient => {
+		const reserve = client.reserve?.bind(client);
+		return {
+			options: client.options,
+			unsafe: this.#answering(client).unsafe,
+			transaction: async callback => {
+				this.#reach();
+				const result = await client.transaction(transaction => callback(this.#watch(transaction)));
+				this.#loseOnce();
+				return result;
+			},
+			end: () => client.end?.() ?? Promise.resolve(),
+			...(reserve && {
+				reserve: async () => {
+					this.#reach();
+					const connection = await reserve();
+					return {
+						unsafe: this.#answering(connection).unsafe,
+						release: () => connection.release(),
+						close: () => connection.close(),
+					};
+				},
+			}),
+		};
+	};
+
+	#reach(): void {
+		if (this.away) throw Object.assign(new Error("Failed to connect"), { code: "ERR_POSTGRES_CONNECTION_REFUSED" });
+	}
+
+	/** With `loseAnswer`: the write committed, its answer is lost now. */
+	#loseOnce(): void {
+		if (!this.loseAnswer) return;
+		this.loseAnswer = false;
+		if (this.awayAfterLoss) this.away = true;
+		throw Object.assign(new Error("Connection closed"), { code: "ERR_POSTGRES_CONNECTION_CLOSED" });
+	}
+
+	/**
+	 * `executor` outside a transaction the client opened: the COMMIT of one the store opened with BEGIN, or a write
+	 * outside any, is where an answer is lost.
+	 */
+	#answering(executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction {
+		let open = false;
+		return {
+			unsafe: async (query, values) => {
+				this.#reach();
+				const result = await executor.unsafe(query, values);
+				if (/^\s*(?:BEGIN|START TRANSACTION)\b/i.test(query)) open = true;
+				else if (/^\s*(?:COMMIT|ROLLBACK|END)\b/i.test(query)) {
+					const committed = open && /^\s*(?:COMMIT|END)\b/i.test(query);
+					open = false;
+					if (committed) this.#loseOnce();
+				} else if (!open && WRITE_STATEMENT.test(query)) this.#loseOnce();
+				return result;
+			},
+		};
+	}
+
+	#watch(executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction {
+		return {
+			unsafe: async (query, values) => {
+				this.#reach();
+				return executor.unsafe(query, values);
+			},
+		};
+	}
+}
+
+/** How often each of `texts` is in `text`. */
+function copies(text: string, texts: readonly string[]): number[] {
+	return texts.map(each => text.split(each).length - 1);
+}
+
+const SM5_AWAY = "mine: sent while the store was away";
+const SM5_BACK = "mine: sent once the store was back";
+
+// SM5: the manager's first write after its load has an outcome the store cannot know; then the store answers again.
+// Arm i: the write went out while the store could not be reached, and nothing changed the journal since, so the next
+// write lands in the journal, with no move. Arm ii: the same, but a second store changed the journal at the same length
+// meanwhile, so the next write is refused, and the session leaves for a sibling with its entries, the journal kept as
+// the second store left it. Arm iii: the write landed and its answer was lost. This change does not know the revision
+// such a write leaves, so the next write is refused as in arm ii: the session leaves for a sibling with both turns, and
+// the journal holds the landed turn once and nothing more.
+for (const { adapter, url } of LEASE_BACKENDS) {
+	describe.skipIf(!url)(`SM5 a write whose outcome is unknown (${adapter})`, () => {
+		for (const arm of [
+			"i: nothing changed the journal",
+			"ii: a second store changed it at the same length",
+			"iii: the write landed and its answer was lost",
+		] as const) {
+			it(`SM5 ${adapter} arm ${arm}`, async () => {
+				await using db = await openLeaseDb(adapter, url!);
+				const writer = await db.open({ claims: false });
+				const outage = new Outage();
+				const store = await db.open({ claims: false, wrap: outage.wrap });
+				const file = db.dir.join("sessions", "project", "active.jsonl");
+				const original = transcript(Bun.randomUUIDv7(), "the seed turn", db.dir.path());
+				await writer.writeText(file, original);
+				await writer.drain();
+				const manager = await SessionManager.open(file, undefined, store, { suppressBreadcrumb: true });
+				const notices: SessionPersistenceNotice[] = [];
+				manager.onPersistenceNotice(notice => notices.push(notice));
+				try {
+					const key = arm.slice(0, arm.indexOf(":"));
+					const lost = key === "iii";
+					if (lost) {
+						outage.loseAnswer = true;
+						outage.awayAfterLoss = true;
+					} else outage.away = true;
+					manager.appendMessage(userTurn(SM5_AWAY));
+					const whileAway = await outcome(manager.flush());
+					outage.away = false;
+					if (lost) {
+						const landed = (await db.row(file))?.content ?? "";
+						if (outage.loseAnswer || copies(landed, [SM5_AWAY])[0] !== 1) {
+							throw new Error(
+								`UNKNOWN: the write whose answer was lost did not land once (answer still pending: ${outage.loseAnswer}, ` +
+									`copies stored: ${copies(landed, [SM5_AWAY])[0]})`,
+							);
+						}
+					}
+					const changed = original.replace("the seed turn", "the peer turn");
+					expect(Buffer.byteLength(changed)).toBe(Buffer.byteLength(original));
+					if (key === "ii") {
+						await writer.writeText(file, changed);
+						await writer.drain();
+					}
+					manager.appendMessage(userTurn(SM5_BACK));
+					const back = await outcome(manager.flush());
+					const now = manager.getSessionFile();
+					const close = await outcome(manager.close());
+					const journal = (await db.row(file))?.content ?? "";
+					const sibling = now && now !== file ? ((await db.row(now))?.content ?? "") : "";
+					const result = {
+						whileAway: whileAway === "ok" ? "ok" : "refused",
+						back,
+						close,
+						moved: now !== file,
+						notices: notices.map(notice => notice.reason),
+						journal:
+							journal === changed
+								? "the peer's"
+								: journal.startsWith(original)
+									? "the seed's, then more"
+									: "other",
+						journalTurns: copies(journal, [SM5_AWAY, SM5_BACK]),
+						siblingTurns: copies(sibling, [SM5_AWAY, SM5_BACK]),
+					};
+					console.log("SM5", JSON.stringify({ adapter, arm, result }));
+					expect(result).toEqual(
+						key === "i"
+							? {
+									whileAway: "refused",
+									back: "ok",
+									close: "ok",
+									moved: false,
+									notices: [],
+									journal: "the seed's, then more",
+									journalTurns: [1, 1],
+									siblingTurns: [0, 0],
+								}
+							: key === "ii"
+								? {
+										whileAway: "refused",
+										back: "ok",
+										close: "ok",
+										moved: true,
+										notices: ["replaced"],
+										journal: "the peer's",
+										journalTurns: [0, 0],
+										siblingTurns: [1, 1],
+									}
+								: {
+										whileAway: "refused",
+										back: "ok",
+										close: "ok",
+										moved: true,
+										notices: ["replaced"],
+										journal: "the seed's, then more",
+										journalTurns: [1, 0],
+										siblingTurns: [1, 1],
+									},
+					);
+				} finally {
+					await manager.close().catch(() => undefined);
+				}
+			}, 120_000);
+		}
 	});
 }
