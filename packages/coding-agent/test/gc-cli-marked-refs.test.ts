@@ -2,7 +2,7 @@
  * `omp gc --blobs` under `session.storage: sql` once a full backfill (`--backfill-refs`) wrote every
  * stored session's blob references and its mark: the sweep takes the blobs stored sessions name from
  * the references table and reads no transcript. It deletes no blob a stored session names (an Oh My Pi
- * transcript's, one whose writer wrote its own reference, as Legion's import does, one of a session
+ * transcript's, one whose writer wrote its own reference, as an external importer does, one of a session
  * another process holds while the backfill runs, one the table did not hold yet when a transcript named
  * it), keeps a local blob file the blob table does not hold, and otherwise deletes what the reading
  * sweep deletes. Without the mark it reads every transcript, as
@@ -146,7 +146,7 @@ describe("omp gc --blobs with the references marked complete", () => {
 				expect(backfill.blobs?.backfill).toEqual({ sessions: 2, marked: true });
 				expect(backfill.blobs?.fromReferences).toBeUndefined();
 
-				// After the mark: a session whose writer wrote its row and reference itself (as Legion's import does),
+				// After the mark: a session whose writer wrote its row and reference itself (as an external importer does),
 				await tableBlob(db, "imported");
 				const imported = await localBlob("imported");
 				await directSession(
