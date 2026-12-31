@@ -6041,16 +6041,24 @@ mod tests {
 	#[cfg(target_os = "linux")]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn terminate_kills_a_non_utf8_named_child() {
+		// The root writes its child's pid here once the child named itself
+		// ([`spawn_non_utf8_named`] returns then). Not read from
+		// `/proc/ROOT/task/ROOT/children`: a kernel built without
+		// `CONFIG_PROC_CHILDREN` (some microVM guests) has no such file.
+		let mut report = [0; 2];
+		// SAFETY: the array has room for the two descriptors pipe2 writes.
+		assert_eq!(unsafe { libc::pipe2(report.as_mut_ptr(), libc::O_CLOEXEC) }, 0, "report pipe");
 		// SAFETY: the child calls only raw system calls (setpgid, the helper's
-		// fork and its calls, pause) and is killed or ends of a signal.
+		// fork and its calls, write, pause) and is killed or ends of a signal.
 		let root = unsafe { libc::fork() };
 		assert!(root >= 0, "fork the root");
 		if root == 0 {
-			// SAFETY: as above.
+			// SAFETY: as above; `child` is a live local of this frame.
 			unsafe {
 				libc::setpgid(0, 0);
 				libc::signal(libc::SIGTERM, libc::SIG_DFL);
-				let _ = spawn_non_utf8_named(false, NonUtf8Term::Ignored);
+				let child = spawn_non_utf8_named(false, NonUtf8Term::Ignored);
+				libc::write(report[1], (&raw const child).cast(), size_of::<i32>());
 				loop {
 					libc::pause();
 				}
@@ -6059,24 +6067,18 @@ mod tests {
 		// SAFETY: setpgid takes scalars; the root is this process's child.
 		unsafe { libc::setpgid(root, root) };
 		let _guard = GroupGuard(root);
-		let mut child = 0;
-		wait_until("the root's child named itself", || {
-			let Ok(children) = std::fs::read(format!("/proc/{root}/task/{root}/children")) else {
-				return false;
-			};
-			let Some(pid) = String::from_utf8_lossy(&children)
-				.split_whitespace()
-				.find_map(|pid| pid.parse::<i32>().ok())
-			else {
-				return false;
-			};
-			let named = std::fs::read(format!("/proc/{pid}/comm"))
-				.is_ok_and(|name| name.strip_suffix(b"\n") == Some(&NON_UTF8_NAME[..2]));
-			if named {
-				child = pid;
-			}
-			named
-		});
+		let mut child: i32 = 0;
+		// SAFETY: the ends are this process's own descriptors, each closed once;
+		// `child` has room for the bytes read.
+		let got = unsafe {
+			libc::close(report[1]);
+			let got = libc::read(report[0], (&raw mut child).cast(), size_of::<i32>());
+			libc::close(report[0]);
+			got
+		};
+		assert_eq!(got, 4, "the root reported its child, which named itself");
+		let name = std::fs::read(format!("/proc/{child}/comm")).expect("the child's name");
+		assert_eq!(name.strip_suffix(b"\n"), Some(&NON_UTF8_NAME[..2]), "the child's name");
 		let process = Process::from_pid(root).expect("pin the root");
 
 		let exited = process
