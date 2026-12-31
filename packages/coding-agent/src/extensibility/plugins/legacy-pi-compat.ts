@@ -977,6 +977,7 @@ function remapLegacyPiSubpath(rest: string): string {
 const LEGACY_PI_SPECIFIER_FILTER = new RegExp(`^@(?:${PI_SCOPE_ALTERNATION})/(?:${PI_PACKAGE_ALTERNATION})(?:/.*)?$`);
 const resolvedSpecifierFallbacks = new Map<string, string>();
 const SOURCE_MODULE_EXTENSIONS = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"] as const;
+const TYPESCRIPT_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".cts"]);
 const SUPPORTED_PACKAGE_IMPORT_CONDITIONS = new Set(["bun", "node", "import", "default"]);
 const SUPPORTED_PACKAGE_REQUIRE_CONDITIONS = new Set(["bun", "node", "require", "default"]);
 const packageRootCache = new Map<string, string | null>();
@@ -2967,27 +2968,84 @@ export async function shareLegacyPiModule(resolvedPath: string, module: unknown)
 async function importLegacyPiModule(entryRealPath: string, reload: boolean): Promise<unknown> {
 	// The walk publishes its sources under the tag this import will use, so the tag is minted first.
 	const loadTag = reload ? nextLegacyPiLoadTag(entryRealPath) : null;
+	// Dynamic import is required: legacy extension entry paths are user/plugin supplied at runtime.
+	// Use the raw filesystem path so Bun keys the `?mtime` suffix as part of
+	// the module identity (on Windows too); Bun ignores query strings on
+	// `file://` specifiers, which would serve stale edited source.
+	const entrySpecifier = isBundledVirtualSpecifier(entryRealPath)
+		? toImportSpecifier(entryRealPath)
+		: stripWindowsExtendedLengthPathPrefix(entryRealPath);
+	const specifier = loadTag === null ? entrySpecifier : `${entrySpecifier}?mtime=${loadTag}`;
 	let pendingSources: { clear(): void } | undefined;
 	try {
 		await logger.time("prepareModule", async () => {
 			// The entry is imported by its real path, so that is the one Bun must read.
-			if (!isBundledVirtualSpecifier(entryRealPath)) await assertBunCanImport(entryRealPath);
+			if (!isBundledVirtualSpecifier(entryRealPath)) {
+				await assertBunCanImport(entryRealPath);
+				assertBunResolvesEntry(entrySpecifier, specifier);
+			}
 			await ensureLegacyPiOverridesReady();
 			// Save the handle before the timer's completion callback runs.
 			pendingSources = await ensureExtensionGraphHook(entryRealPath, reload, loadTag);
 		});
-		// Dynamic import is required: legacy extension entry paths are user/plugin supplied at runtime.
-		// Use the raw filesystem path so Bun keys the `?mtime` suffix as part of
-		// the module identity (on Windows too); Bun ignores query strings on
-		// `file://` specifiers, which would serve stale edited source.
-		const entrySpecifier = isBundledVirtualSpecifier(entryRealPath)
-			? toImportSpecifier(entryRealPath)
-			: stripWindowsExtendedLengthPathPrefix(entryRealPath);
-		const specifier = loadTag === null ? entrySpecifier : `${entrySpecifier}?mtime=${loadTag}`;
 		return await logger.time("importModule", () => import(specifier));
 	} finally {
 		// Release this load's snapshots so late imports can see subsequent edits.
 		pendingSources?.clear();
+	}
+}
+
+/**
+ * Make Bun resolve entry file `entry` (an absolute path) to that file, not to its TypeScript sibling, where this module
+ * imports it by `specifier` (`entry`, with the load's reload tag on a reload). Bun keeps a directory's listing from its
+ * first lookup there, and resolves a path that listing lacks to a sibling of another extension (`.js` to `.ts` or
+ * `.tsx`, `.jsx` to `.tsx` or `.ts`, `.mjs` to `.mts` or `.ts`, `.cjs` to `.cts`): a `same.js` written beside an
+ * imported `same.ts` would run `same.ts`. A lookup in the directory that finds nothing makes Bun read it again, so one
+ * is made when the entry resolves to its sibling. An entry Bun cannot find is left for the import to report, and one an
+ * `onResolve` hook sends to any other file is left to the hook.
+ *
+ * @throws When Bun resolves the entry to its TypeScript sibling even after reading its directory again.
+ */
+function assertBunResolvesEntry(entry: string, specifier: string): void {
+	if (typeScriptSiblingBunResolves(entry, specifier) === null) return;
+	try {
+		Bun.resolveSync(`./.omp-entry-lookup-${crypto.randomUUID()}`, path.dirname(entry));
+	} catch {
+		// The miss is the point: Bun has read the directory again.
+	}
+	const sibling = typeScriptSiblingBunResolves(entry, specifier);
+	if (sibling !== null) throw new Error(`Bun resolves extension entry ${entry} to ${sibling}`);
+}
+
+/**
+ * The TypeScript sibling of entry file `entry` (same directory and name, a TypeScript extension) that Bun resolves the
+ * import of `specifier` from this module to, or `null` for any other result. The lookup is the import's own, so an
+ * `onResolve` hook gets the importer it gets for the import. A path, not an inode, names the module Bun loads: a hard
+ * link to the sibling shares its inode and is still another module, so only a sibling with the entry's own real path is
+ * the entry.
+ */
+function typeScriptSiblingBunResolves(entry: string, specifier: string): string | null {
+	let resolved: string;
+	try {
+		resolved = Bun.resolveSync(specifier, import.meta.path);
+	} catch {
+		return null;
+	}
+	// Bun keeps the reload tag on the path it resolves.
+	const tag = specifier.slice(entry.length);
+	if (tag && resolved.endsWith(tag)) resolved = resolved.slice(0, -tag.length);
+	const extension = path.extname(resolved);
+	if (
+		resolved === entry ||
+		!TYPESCRIPT_EXTENSIONS.has(extension.toLowerCase()) ||
+		resolved.slice(0, -extension.length) !== entry.slice(0, -path.extname(entry).length)
+	) {
+		return null;
+	}
+	try {
+		return fs.realpathSync(resolved) === fs.realpathSync(entry) ? null : resolved;
+	} catch {
+		return resolved;
 	}
 }
 
