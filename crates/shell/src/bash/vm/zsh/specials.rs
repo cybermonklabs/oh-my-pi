@@ -1526,7 +1526,7 @@ pub fn eval_context(vp: &crate::bash::vm::proc::Vproc) -> Vec<BString> {
 pub fn search_dirs(ex: &mut Expander<'_, '_>) -> X<Vec<BString>> {
 	let sep = Tie::Path.separator(ex.k.engine.config().platform);
 	Ok(
-		match state::lookup_special(&ex.k.root, ex.cx.store, ex.vp, b"PATH")?
+		match state::lookup(&ex.k.root, ex.cx.store, ex.vp, b"PATH")?
 			.and_then(|v| v.as_scalar())
 		{
 			Some(s) if !s.is_empty() => s.split(|&c| c == sep).map(BString::from).collect(),
@@ -1551,7 +1551,7 @@ pub fn fill_cmdnamtab(ex: &mut Expander<'_, '_>) -> X<()> {
 		fsprobe::FsReq,
 		proc::{Atom, Probe},
 	};
-	let path = state::lookup_special(&ex.k.root, ex.cx.store, ex.vp, b"PATH")?
+	let path = state::lookup(&ex.k.root, ex.cx.store, ex.vp, b"PATH")?
 		.and_then(|v| v.as_scalar().map(BString::from))
 		.unwrap_or_default();
 	if matches!(
@@ -1934,7 +1934,7 @@ pub fn set(ex: &mut Expander<'_, '_>, sp: Special, name: &[u8], value: PValue) -
 /// scalar itself past a local hiding it (zsh 5.9: `local -h PATH=/q;
 /// print $path` prints the caller's).
 fn tied_array_value(ex: &mut Expander<'_, '_>, t: Tie) -> X<Option<PValue>> {
-	let Some(v) = state::lookup_special(&ex.k.root, ex.cx.store, ex.vp, t.scalar().as_bytes())?
+	let Some(v) = state::lookup(&ex.k.root, ex.cx.store, ex.vp, t.scalar().as_bytes())?
 	else {
 		return Ok(None);
 	};
