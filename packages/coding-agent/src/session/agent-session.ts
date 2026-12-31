@@ -59,10 +59,12 @@ import {
 	type CompactionPreparation,
 	type CompactionResult,
 	calculatePromptTokens,
+	canReplayRemoteCompaction,
 	collectEntriesForBranchSummary,
 	generateBranchSummary,
 	getMessageFromEntry,
 	messageEstimateVersion,
+	retireRemoteCompaction,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type {
 	AnthropicFallbackCreditHandle,
@@ -690,7 +692,12 @@ import {
 	type SessionAdvisorsHost,
 } from "./session-advisors";
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
-import { buildSessionContext, getRestorableSessionModels, isTranscriptEntry } from "./session-context";
+import {
+	buildSessionContext,
+	getOpenAiRemoteCompactionPayload,
+	getRestorableSessionModels,
+	isTranscriptEntry,
+} from "./session-context";
 import { SHAKE_DELTA_TYPE } from "./shake-delta";
 import {
 	type CacheBridgeEstimate,
@@ -15529,6 +15536,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Folds the head for a prompt a hook asked to replace the sent one with ({@link SessionTools.foldReplacedPrompt}).
+	 * An opaque compaction made under the old prompt goes with it, also one a speculation holds ready: the model reads
+	 * the history behind it from now on.
+	 * A running loop holds the messages of its context, so with such a compaction in it the next run replaces the
+	 * prompt; until then the turn is told the change.
+	 */
+	async #replaceSentPrompt(prompt: readonly string[]): Promise<void> {
+		const native = () =>
+			this.messages.find(
+				message =>
+					message.role === "compactionSummary" && message.providerPayload?.type === "openaiResponsesHistory",
+			);
+		if (this.agent.state.isStreaming && native()) return;
+		if (await this.#tools.foldReplacedPrompt(prompt)) this.#maintenance.cancelSpeculation();
+		const { model } = this;
+		const replacedAt = this.#tools.promptReplacedAt;
+		const summary = native();
+		if (!model || replacedAt === undefined || !summary || summary.timestamp > replacedAt) return;
+		const patches = this.sessionManager.getBranch().flatMap(entry => {
+			if (entry.type !== "compaction" || !entry.preserveData || !getOpenAiRemoteCompactionPayload(entry)) return [];
+			if (!canReplayRemoteCompaction(entry.preserveData, model)) return [];
+			return [{ entryId: entry.id, entry: { preserveData: retireRemoteCompaction(entry.preserveData, model) } }];
+		});
+		// The fields are set at once: the rebuild reads them, and no other session can come in between.
+		const stored = this.sessionManager.patchEntries(patches);
+		this.replaceMessagesFromSessionContext(this.buildDisplaySessionContext(model).messages);
+		await stored;
+	}
+
+	/**
 	 * Stage extension results; committing them must remain synchronous with delivery validation.
 	 *
 	 * `signal` cancels awaited setup (memory auto-recall, the handlers) for both direct and queued turns.
@@ -15614,7 +15651,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!overrideIsCurrent()) continue;
 			const replaces = result?.replaceSystemPromptPrefix === true;
 			if (replaces && result?.systemPrompt !== undefined) {
-				await this.#tools.foldReplacedPrompt(result.systemPrompt);
+				await this.#replaceSentPrompt(result.systemPrompt);
 				if (!isCurrent()) return cancelled;
 			}
 			const messages: AgentMessage[] = [];
