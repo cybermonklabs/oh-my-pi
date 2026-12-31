@@ -140,7 +140,7 @@ A marketplace catalog lives at `.omp-plugin/marketplace.json` in the repository 
 
 Top-level `metadata.description`, `metadata.version`, and `metadata.pluginRoot` are optional. `metadata.pluginRoot` names the directory that bare-name plugin sources (`"my-plugin"`) resolve under; a source that starts with `./` resolves from the marketplace root. Catalogs written for omp's earlier rule, where `pluginRoot` was prefixed to `./` sources, keep installing: a `./` source absent or not a directory at the root is tried under `pluginRoot`. Other filesystem errors stop validation.
 
-Install version resolution tries catalog `version`, `.claude-plugin/plugin.json`, root `plugin.json`, then `package.json`; it then falls back to the source definition's first seven SHA characters or `0.0.0`. Versions used in cache paths must be 1–128 ASCII letters/digits or `._+-` and cannot contain `..`. The cache name `<marketplace>___<plugin>___<version>` must leave room for the 7-byte suffix of a later copy, so an install is refused when that name is longer than the filesystem's file-name limit minus 7 bytes (248 bytes where the limit is 255).
+Install version resolution tries catalog `version`, `.claude-plugin/plugin.json`, root `plugin.json`, then `package.json`; it then falls back to the source definition's first seven SHA characters or `0.0.0`. Versions used in cache paths must be 1–128 ASCII letters/digits or `._+-` and cannot contain `..`.
 
 ### Plugin entry fields
 

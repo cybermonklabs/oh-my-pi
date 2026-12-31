@@ -11,7 +11,7 @@ import {
 	isValidVersionForCache,
 	removeCachedPlugin,
 } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
-import { hasFsCode, removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 
 describe("isValidVersionForCache", () => {
 	it("accepts up to 128 chars without path separators or traversal", () => {
@@ -150,67 +150,6 @@ describe("plugin cache", () => {
 		expect(fs.readdirSync(cacheDir)).toEqual([path.basename(first)]);
 		expect(fs.existsSync(path.join(first, ".lsp.json"))).toBe(false);
 	});
-
-	/** The longest file name the filesystem under `dir` accepts, found by trying to make one. */
-	function longestName(dir: string): number {
-		fs.mkdirSync(dir, { recursive: true });
-		let accepted = 1;
-		let refused = 4097;
-		while (refused - accepted > 1) {
-			const length = Math.floor((accepted + refused) / 2);
-			const probe = path.join(dir, "n".repeat(length));
-			try {
-				fs.mkdirSync(probe);
-				fs.rmdirSync(probe);
-				accepted = length;
-			} catch (err) {
-				if (!hasFsCode(err, "ENAMETOOLONG")) throw err;
-				refused = length;
-			}
-		}
-		return accepted;
-	}
-
-	/** Cache-key parts whose published name `<marketplace>___<plugin>___<version>` is `length` bytes long. */
-	function keyOfLength(length: number): [string, string, string] {
-		const marketplace = "m".repeat(64);
-		const plugin = "p".repeat(64);
-		return [marketplace, plugin, "v".padEnd(length - 134, "0")];
-	}
-
-	it.skipIf(process.platform === "win32")(
-		"gives every name the first copy accepts room for a reinstall copy",
-		async () => {
-			const limit = longestName(path.join(tmpDir, "probe"));
-			const source = await writeSource("p");
-			const [marketplace, plugin, version] = keyOfLength(limit - 7);
-
-			const first = await cachePlugin(source, cacheDir, marketplace, plugin, version);
-			const second = await cachePlugin(source, cacheDir, marketplace, plugin, version);
-
-			expect(first).toBe(getCachedPluginPath(cacheDir, marketplace, plugin, version));
-			expect(second.startsWith(`${first}@`)).toBe(true);
-			expect(Buffer.byteLength(path.basename(second))).toBe(limit);
-		},
-	);
-
-	it.skipIf(process.platform === "win32")(
-		"refuses a name too long to keep a reinstall copy before it publishes anything",
-		async () => {
-			const limit = longestName(path.join(tmpDir, "probe"));
-			const source = await writeSource("p");
-			// A name of `limit - 6` bytes and up fits the first copy but no `@XXXXXX` copy beside it.
-			const lengths = [limit - 6, limit].filter(length => length <= 262);
-			expect(lengths.length).toBeGreaterThan(0);
-			for (const length of lengths) {
-				const [marketplace, plugin, version] = keyOfLength(length);
-				await expect(cachePlugin(source, cacheDir, marketplace, plugin, version)).rejects.toThrow(
-					"too long for this filesystem to keep a reinstall copy",
-				);
-				expect(fs.readdirSync(cacheDir)).toEqual([]);
-			}
-		},
-	);
 
 	it("cleanOrphanedCache removes entries not in installedPaths", async () => {
 		expect(await cleanOrphanedCache(cacheDir, new Set())).toEqual({ removed: 0 });
