@@ -359,3 +359,60 @@ fn unset_module_parameters() {
 		("1\n0\n".into(), String::new(), 0)
 	);
 }
+
+#[test]
+fn zmodload_m_takes_a_pattern_that_does_not_compile_as_a_plain_name() {
+	// zsh 5.9 compiles each `-m` pattern with no message: one that does
+	// not compile is compared as a plain name. The first two cases are
+	// controls with patterns that compile.
+	let not_loaded = "zsh:zmodload:1: module `zsh/datetime' is not yet loaded\n";
+	let cases: [(&str, &str, String, i32); 10] = [
+		(
+			"zmodload -F -m zsh/datetime 'b-*'; print st=$?",
+			"st=1\n",
+			"zsh:1: module `zsh/datetime' has no feature matching: `b-*'\n".into(),
+			0,
+		),
+		("zmodload -F -m -l zsh/datetime 'b:*'; print st=$?", "st=1\n", not_loaded.into(), 0),
+		("zmodload -F -m -l zsh/datetime '('; print st=$?", "st=1\n", not_loaded.into(), 0),
+		("zmodload -F -m -L zsh/datetime '('; print st=$?", "st=1\n", not_loaded.into(), 0),
+		("zmodload -F -m -e zsh/datetime '('; print st=$?", "st=1\n", String::new(), 0),
+		(
+			"zmodload -F -m -lP arr zsh/datetime '('; print st=$? ${#arr}",
+			"st=1 0\n",
+			not_loaded.into(),
+			0,
+		),
+		(
+			"zmodload -F -m zsh/datetime '('; print st=$?; zmodload -F -L zsh/datetime",
+			"st=1\n",
+			format!("zsh:1: module `zsh/datetime' has no such feature: `('\n{not_loaded}"),
+			1,
+		),
+		(
+			"zmodload -F -m zsh/datetime '+b:strf('; print st=$?; zmodload -F -m zsh/datetime \
+			 '-p:E['; print st=$?",
+			"st=1\nst=1\n",
+			"zsh:1: module `zsh/datetime' has no such feature: `b:strf('\nzsh:1: module \
+			 `zsh/datetime' has no such feature: `p:E['\n"
+				.into(),
+			0,
+		),
+		(
+			"zmodload -F -m zsh/datetime '-p:*' '('; print st=$?; zmodload -F -L zsh/datetime",
+			"st=1\n",
+			format!("zsh:1: module `zsh/datetime' has no such feature: `('\n{not_loaded}"),
+			1,
+		),
+		(
+			"zmodload -F -m -a zsh/datetime '('; print st=$?; zmodload -F -m -la zsh/datetime '('; \
+			 print st=$?",
+			"st=1\nst=1\n",
+			"zsh:zmodload:1: -m cannot be used with -a\n".into(),
+			0,
+		),
+	];
+	for (src, out, err, st) in cases {
+		assert_eq!(zsh(src), (out.into(), err, st), "{src}");
+	}
+}

@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
 	Ctx, Need, R, done,
-	zsh_args::{Ops, ZPat, pattern_arg, zx},
+	zsh_args::{Ops, ZPat, zx},
 	zsh_print::charset,
 	zsh_quote::{Charset, niceformat, quotedzputs},
 };
@@ -2620,26 +2620,27 @@ fn zmodload_features(
 		msgs.push(Msg::Nam(nam, "-F requires a module name".into()));
 		return Ok(1);
 	};
-	let pats: Option<Vec<ZPat>> = if o(b'm') {
+	// zsh compiles each `-m` pattern with no message: one that does not
+	// compile leaves a NULL program, and the argument is then compared as
+	// a plain name (`setfeatureenables`: `has no such feature`).
+	let pats: Option<Vec<Option<ZPat>>> = if o(b'm') {
 		let mut v = Vec::with_capacity(args.len());
 		for a in args {
 			let a = match a.first() {
 				Some(b'+' | b'-') => &a[1..],
 				_ => a.as_slice(),
 			};
-			let Some(p) = pattern_arg(ctx, a)? else {
-				return Ok(1);
-			};
-			v.push(p);
+			v.push(ZPat::compile_quiet(ctx, a)?);
 		}
 		Some(v)
 	} else {
 		None
 	};
+	let pat = |iarg: usize| pats.as_ref().and_then(|p| p[iarg].as_ref());
 	let fmatch = |iarg: usize, f: &str| -> bool {
 		let arg = &args[iarg];
-		if let Some(p) = &pats {
-			p[iarg].matches(f.as_bytes())
+		if let Some(p) = pat(iarg) {
+			p.matches(f.as_bytes())
 		} else {
 			let a = match arg.first() {
 				Some(b'+' | b'-') => &arg[1..],
@@ -2717,14 +2718,14 @@ fn zmodload_features(
 						return Ok(1);
 					}
 					found = true;
-					if pats.is_none() {
+					if pat(iarg).is_none() {
 						break;
 					}
 				}
 			}
 			if !found {
 				if !o(b'e') {
-					let what = if pats.is_some() {
+					let what = if pat(iarg).is_some() {
 						"has no feature matching"
 					} else {
 						"has no such feature"
@@ -2741,11 +2742,13 @@ fn zmodload_features(
 			return Ok(0);
 		}
 		// When listing, zsh compares a plain feature argument with its
-		// sign still on (`strcmp(*fp, *argp)`): `+b:x` selects nothing.
+		// sign still on (`strcmp(*fp, *argp)`): `+b:x` selects nothing. A
+		// `-m` pattern that did not compile is such a plain argument here
+		// (zsh 5.9 calls `pattry` on its NULL program and crashes).
 		let printed = |f: &str| {
 			args.is_empty()
-				|| (0..args.len()).any(|iarg| match &pats {
-					Some(p) => p[iarg].matches(f.as_bytes()),
+				|| (0..args.len()).any(|iarg| match pat(iarg) {
+					Some(p) => p.matches(f.as_bytes()),
 					None => args[iarg].as_slice() == f.as_bytes(),
 				})
 		};
@@ -2809,7 +2812,7 @@ fn zmodload_features(
 		Some(ps) => args
 			.iter()
 			.zip(ps)
-			.map(|(a, p)| Fe { s: a.clone(), pat: Some(p) })
+			.map(|(a, pat)| Fe { s: a.clone(), pat })
 			.collect(),
 		None => args.iter().map(|a| Fe::plain(a.clone())).collect(),
 	};

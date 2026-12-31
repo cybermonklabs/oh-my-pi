@@ -364,6 +364,21 @@ impl ZPat {
 	pub fn matches(&self, s: &[u8]) -> bool {
 		self.pat.matches(&tok::metafy(s), &self.env.env())
 	}
+
+	/// Compile builtin argument `text` (raw bytes) as a zsh pattern, as
+	/// [`pattern_arg`] does, but with no message: `Ok(None)` when it does
+	/// not compile (zsh's `patcompile` returning NULL to a caller that
+	/// prints nothing, as `zmodload -F -m` does).
+	pub fn compile_quiet(ctx: &mut Ctx<'_, '_>, text: &[u8]) -> Result<Option<Self>, Need> {
+		let mut t = tok::metafy(text);
+		tokenize(&mut t);
+		let r = zx(ctx, |ex| {
+			let pat = zpattern::compile(ex, &t, PatFlags::NONE)?;
+			let env = zpattern::char_env(ex)?;
+			Ok(Self { pat, env })
+		})?;
+		Ok(r.ok())
+	}
 }
 
 /// Compile builtin argument `text` (raw bytes) as a zsh pattern (zsh
