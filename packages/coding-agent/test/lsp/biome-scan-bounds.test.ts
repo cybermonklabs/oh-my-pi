@@ -610,60 +610,71 @@ test.each([
 // deadline of the stop, not when the 22 s diagnostics pipeline gives up. The budgets and clocks are production ones;
 // only the executable and its 128 MiB cap are the test's. Real timers: the run is a real process on the OS clock.
 // Planted fault: runBiome starts no cleanup deadline on the stop notice.
-test("a write's deferred Biome report names the memory cap within the cleanup deadline of a stop that its supervisor reports late", async () => {
-	const target = path.join(dir, "write.ts");
-	const gate = path.join(dir, "report");
-	const command = writeFakeExecutable(
-		dir,
-		"biome-allocate",
-		`const held = [];
+// Linux only, as the other memory cap tests: the stop needs the supervisor's memory cap, which a run without a
+// supervisor (Windows) does not have. Planted fault: the guard removed, so on such a run no stop notice comes.
+test.skipIf(process.platform !== "linux")(
+	"a write's deferred Biome report names the memory cap within the cleanup deadline of a stop that its supervisor reports late",
+	async () => {
+		const target = path.join(dir, "write.ts");
+		const gate = path.join(dir, "report");
+		const command = writeFakeExecutable(
+			dir,
+			"biome-allocate",
+			`const held = [];
 setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024, 1)); }, 20);
 `,
-	);
-	const client = new BiomeClient({ command, fileTypes: [".ts"], rootMarkers: [] }, dir, { maxRssBytes: 128 * MiB });
-	vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([
-		["biome", { command, fileTypes: [".ts"], rootMarkers: [], createClient: () => client }],
-	]);
-	const bounded = piUtils.runBounded;
-	const supervisorScript = createSupervisorScript({ testHooks: { holdReport: gate } });
-	const stopped = Promise.withResolvers<number>();
-	vi.spyOn(piUtils, "runBounded").mockImplementation((argv, options) =>
-		bounded(argv, {
-			...options,
-			onStop: cause => {
-				stopped.resolve(performance.now());
-				options.onStop?.(cause);
-			},
-			testHooks: { supervisorScript },
-		}),
-	);
-	const deferred = Promise.withResolvers<FileDiagnosticsResult>();
-	try {
-		const result = await createLspWritethrough(dir, { enableDiagnostics: true })(
-			target,
-			"export const value = 1;\n",
-			undefined,
-			undefined,
-			undefined,
-			() => ({ onDeferredDiagnostics: deferred.resolve, signal: new AbortController().signal, finalize: () => {} }),
 		);
-		expect(result.diagnosticsDeferred).toBe(true);
-		const stop = await settleWithin(stopped.promise, 10_000);
-		expect(stop.status).toBe("fulfilled");
-		const stopAt = stop.status === "fulfilled" ? stop.value : performance.now();
-		const wait = stopAt + biomeProcess.BIOME_CLEANUP_DEADLINE_MS + 1_500 - performance.now();
-		const report = await settleWithin(deferred.promise, Math.max(0, wait));
-		expect(report).toMatchObject({
-			status: "fulfilled",
-			value: { summary: expect.stringContaining("biome: Biome lint ended at its memory cap") },
-		});
-	} finally {
-		fs.writeFileSync(gate, "");
-		// The write leased `client` from the adapter cache, where a later test's cache pressure would dispose it again.
-		await clearLinterClientCache(dir);
-		await client.dispose();
-	}
-}, 30_000);
+		const client = new BiomeClient({ command, fileTypes: [".ts"], rootMarkers: [] }, dir, { maxRssBytes: 128 * MiB });
+		vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([
+			["biome", { command, fileTypes: [".ts"], rootMarkers: [], createClient: () => client }],
+		]);
+		const bounded = piUtils.runBounded;
+		const supervisorScript = createSupervisorScript({ testHooks: { holdReport: gate } });
+		const stopped = Promise.withResolvers<number>();
+		vi.spyOn(piUtils, "runBounded").mockImplementation((argv, options) =>
+			bounded(argv, {
+				...options,
+				onStop: cause => {
+					stopped.resolve(performance.now());
+					options.onStop?.(cause);
+				},
+				testHooks: { supervisorScript },
+			}),
+		);
+		const deferred = Promise.withResolvers<FileDiagnosticsResult>();
+		try {
+			const result = await createLspWritethrough(dir, { enableDiagnostics: true })(
+				target,
+				"export const value = 1;\n",
+				undefined,
+				undefined,
+				undefined,
+				() => ({
+					onDeferredDiagnostics: deferred.resolve,
+					signal: new AbortController().signal,
+					finalize: () => {},
+				}),
+			);
+			expect(result.diagnosticsDeferred).toBe(true);
+			const stop = await settleWithin(stopped.promise, 10_000);
+			expect(stop.status).toBe("fulfilled");
+			const stopAt = stop.status === "fulfilled" ? stop.value : performance.now();
+			const wait = stopAt + biomeProcess.BIOME_CLEANUP_DEADLINE_MS + 1_500 - performance.now();
+			const report = await settleWithin(deferred.promise, Math.max(0, wait));
+			expect(report).toMatchObject({
+				status: "fulfilled",
+				value: { summary: expect.stringContaining("biome: Biome lint ended at its memory cap") },
+			});
+		} finally {
+			fs.writeFileSync(gate, "");
+			// The write leased `client` from the adapter cache, where a later test's cache pressure would dispose it
+			// again.
+			await clearLinterClientCache(dir);
+			await client.dispose();
+		}
+	},
+	30_000,
+);
 
 // The reviewer's case: the supervisor of a real lint is stopped with SIGSTOP past the host's backstop (the 1.2 s time
 // limit, the 1 s grace and 10 s), and then runs again. Until it does, scans stay blocked and the lease stays held; its

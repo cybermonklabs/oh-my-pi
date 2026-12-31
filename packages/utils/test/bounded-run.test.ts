@@ -562,6 +562,10 @@ interface HostConfig {
 	timeoutMs?: number;
 	/** Die in this mode: at once after `runBounded` returns ("s1"), or `afterMs` after ready. */
 	die?: { mode: DeathMode; at: "start" | "ready"; afterMs?: number };
+	/** The run's directory; default the test directory, which is also the host's. */
+	cwd?: string;
+	/** The run's stdin bytes. */
+	stdin?: string;
 }
 
 /**
@@ -609,7 +613,8 @@ function die() {
 	}
 }
 const run = runBounded(config.argv, {
-	cwd: ${JSON.stringify(dir)},
+	cwd: config.cwd ?? ${JSON.stringify(dir)},
+	stdin: config.stdin,
 	env: { ...Bun.env, ${MARK_ENV}: config.mark },
 	signal: controller.signal,
 	timeoutMs: config.timeoutMs ?? 600_000,
@@ -2343,12 +2348,22 @@ describe.skipIf(!linux)("A16: group mode", () => {
 describe.skipIf(!linux)("A30: a run's stdin bytes", () => {
 	/** More than a pipe's buffer holds, with characters of every UTF-8 length. */
 	const INPUT = "a ß € 😀\n".repeat(16 * 1024);
-	/** Prints the path of its stdin and the modes of its directory and of it to stderr, then copies stdin to stdout. */
-	const COPY_STDIN = `f=$(readlink /proc/$$/fd/0); echo "$f" >&2; stat -c %a "$(dirname "$f")" "$f" >&2; exec cat`;
+	/** Prints the link of its stdin and the mode of the file behind it to stderr, then copies stdin to stdout. */
+	const COPY_STDIN = `readlink /proc/$$/fd/0 >&2; stat -L -c %a /proc/$$/fd/0 >&2; exec cat`;
+	/** The path a `readlink` of a descriptor names, without the mark of an unlinked file. */
+	const linkedPath = (link: string) => link.trim().replace(/ \(deleted\)$/, "");
+	/** Small enough for a host's argv, which carries the host's whole config. */
+	const HOST_INPUT = "a ß € 😀\n".repeat(1024);
+	/** Remove the directory of a run's stdin file, which a planted fault leaves behind. */
+	const removeStdinDir = (stdinFile: string) => {
+		if (path.basename(path.dirname(stdinFile)).startsWith("omp-run-stdin-")) {
+			fs.rmSync(path.dirname(stdinFile), { recursive: true, force: true });
+		}
+	};
 
-	// Planted faults: (a) the supervisor opens /dev/null in place of the stdin file; (b) the stdin file is not removed
-	// when the run settles.
-	test("reach the command whole, through a file only this user can read, which is gone once the run settles", async () => {
+	// Planted faults: (a) the supervisor opens /dev/null in place of the stdin file; (b) the supervisor does not unlink
+	// the stdin file and its directory before it starts the command.
+	test("reach the command whole through a file that is unlinked, with its directory, before the command starts", async () => {
 		const { env } = fixture("a30");
 		const outcome = await settleWithin(
 			runBounded(["sh", "-c", COPY_STDIN], options(env, {}, { stdin: INPUT })),
@@ -2356,37 +2371,93 @@ describe.skipIf(!linux)("A30: a run's stdin bytes", () => {
 		);
 		expect(outcome.status).toBe("fulfilled");
 		const result = outcome.status === "fulfilled" ? outcome.value : undefined;
-		const [file = "", dirMode, fileMode] = result?.stderr.trim().split("\n") ?? [];
+		const [link = "", mode] = result?.stderr.trim().split("\n") ?? [];
 		expect({
 			exit: result?.exit,
 			length: result?.stdout.length,
 			same: result?.stdout === INPUT,
-			dirMode,
-			fileMode,
-		}).toEqual({ exit: { code: 0 }, length: INPUT.length, same: true, dirMode: "700", fileMode: "600" });
-		expect(path.basename(file)).toBe("stdin");
-		expect(fs.existsSync(path.dirname(file))).toBe(false);
+			unlinked: link.endsWith(" (deleted)"),
+			mode,
+		}).toEqual({ exit: { code: 0 }, length: INPUT.length, same: true, unlinked: true, mode: "600" });
+		expect(path.basename(linkedPath(link))).toBe("stdin");
+		expect(fs.existsSync(path.dirname(linkedPath(link)))).toBe(false);
 	}, 30_000);
 
-	// Planted fault: the stdin file is not removed when the run settles.
-	test("are removed with their file when a cancel ends the run", async () => {
-		const { env, file } = fixture("a30-cancel");
-		const named = file("stdin-path");
-		const controller = new AbortController();
-		const run = runBounded(
-			["sh", "-c", `readlink /proc/$$/fd/0 > "$1.tmp" && mv "$1.tmp" "$1"; exec sleep 600`, "sh", named],
-			options(env, {}, { stdin: INPUT, signal: controller.signal }),
+	// TMPDIR can be relative to the host's directory, while the supervisor starts in a directory of its own and the run
+	// in another one. Planted fault: the stdin file's path is passed as the host names it, relative to its directory.
+	test("reach the command whole from a relative TMPDIR, in a run directory that is not the host's", async () => {
+		const { mark } = fixture("a30-relative-tmpdir");
+		const relative = `a30-tmp-${mark}`;
+		fs.mkdirSync(path.join(dir, relative));
+		const project = path.join(dir, `a30-project-${mark}`);
+		fs.mkdirSync(project);
+		const host = await runHost({ mark, argv: ["cat"], hooks: {}, cwd: project, stdin: HOST_INPUT }, false, {
+			wrap: ["env", `TMPDIR=${relative}`],
+		});
+		expect(host.exit, host.stderr).toEqual(EXPECTED_HOST_EXIT["process.exit"]);
+		const result = host.report?.result;
+		expect({
+			spawnError: result?.spawnError,
+			exit: result?.exit,
+			same: result?.stdout === HOST_INPUT,
+			left: fs.readdirSync(path.join(dir, relative)),
+		}).toEqual({ spawnError: undefined, exit: { code: 0 }, same: true, left: [] });
+	}, 30_000);
+
+	// A host killed with SIGKILL runs none of its own cleanup. Planted fault: the supervisor does not unlink the stdin
+	// file and its directory before it starts the command, so both stay once the host is gone.
+	test("leave no file or directory behind when the host is killed while the command runs", async () => {
+		const { mark, file } = fixture("a30-host-killed");
+		const ready = file("ready");
+		const host = await runHost({
+			mark,
+			argv: ["sh", "-c", `readlink /proc/$$/fd/0 > "$1.tmp" && mv "$1.tmp" "$1"; exec sleep 600`, "sh", ready],
+			hooks: {},
+			stdin: HOST_INPUT,
+			readyFile: ready,
+			die: { mode: "SIGKILL", at: "ready" },
+		});
+		const stdinFile = linkedPath(fs.readFileSync(ready, "utf8"));
+		try {
+			expect(host.exit, host.stderr).toEqual(EXPECTED_HOST_EXIT.SIGKILL);
+			expect(await survivorsAfter(mark, 3_000)).toEqual([]);
+			expect(path.basename(stdinFile)).toBe("stdin");
+			expect({ file: fs.existsSync(stdinFile), directory: fs.existsSync(path.dirname(stdinFile)) }).toEqual({
+				file: false,
+				directory: false,
+			});
+		} finally {
+			removeStdinDir(stdinFile);
+		}
+	}, 30_000);
+
+	// Planted fault: the host does not remove the stdin file when the run settles, so a supervisor that exits before
+	// it opens the file leaves it behind.
+	test("are removed with their file when the supervisor exits before it opens them", async () => {
+		const { env, file } = fixture("a30-supervisor-exits");
+		const seen = file("seen");
+		const supervisorScript = `import * as fs from "node:fs";
+const { stdinPath } = JSON.parse(process.env.OMP_BOUNDED_RUN_SPEC);
+fs.writeFileSync(${JSON.stringify(seen)}, JSON.stringify({ stdinPath, existed: fs.existsSync(stdinPath) }));
+process.exit(3);
+`;
+		const outcome = await settleWithin(
+			runBounded(["cat"], options(env, {}, { stdin: INPUT, testHooks: { supervisorScript } })),
+			5_000,
 		);
-		await waitForFile(named);
-		const stdinFile = fs.readFileSync(named, "utf8").trim();
-		// Control: the file the command reads is there while it runs.
-		expect(fs.readFileSync(stdinFile, "utf8")).toBe(INPUT);
-
-		controller.abort(new Error("the caller ended"));
-		const outcome = await settleWithin(run, 5_000);
-
-		expect(outcome).toMatchObject({ status: "fulfilled", value: { stopped: "cancel" } });
-		expect(fs.existsSync(path.dirname(stdinFile))).toBe(false);
+		expect(outcome).toMatchObject({
+			status: "fulfilled",
+			value: { exit: null, supervisor: { failed: expect.any(String) } },
+		});
+		const { stdinPath, existed } = JSON.parse(fs.readFileSync(seen, "utf8")) as {
+			stdinPath: string;
+			existed: boolean;
+		};
+		try {
+			expect({ existed, left: fs.existsSync(path.dirname(stdinPath)) }).toEqual({ existed: true, left: false });
+		} finally {
+			removeStdinDir(stdinPath);
+		}
 	}, 30_000);
 
 	// Control for the tests above: a run given no stdin bytes gives its command /dev/null.
@@ -2400,10 +2471,10 @@ describe.skipIf(!linux)("A30: a run's stdin bytes", () => {
 	test("are removed with their file when the supervisor cannot start", () => {
 		const { env } = fixture("a30-no-supervisor");
 		let stdinFile = "";
-		let existed = false;
+		let modes: string[] = [];
 		const spawn = spyOn(Bun, "spawn").mockImplementation(((_cmd: string[], spawnOptions?: BunSpawnOptions) => {
 			stdinFile = JSON.parse(spawnOptions?.env?.OMP_BOUNDED_RUN_SPEC ?? "{}").stdinPath ?? "";
-			existed = fs.existsSync(stdinFile);
+			modes = [path.dirname(stdinFile), stdinFile].map(name => (fs.statSync(name).mode & 0o777).toString(8));
 			throw new Error("the supervisor's exec failed");
 		}) as unknown as typeof Bun.spawn);
 		try {
@@ -2411,7 +2482,16 @@ describe.skipIf(!linux)("A30: a run's stdin bytes", () => {
 		} finally {
 			spawn.mockRestore();
 		}
-		expect({ existed, left: fs.existsSync(path.dirname(stdinFile)) }).toEqual({ existed: true, left: false });
+		try {
+			// Only this user can enter the directory and read the file, both named by an absolute path.
+			expect({ absolute: path.isAbsolute(stdinFile), modes, left: fs.existsSync(path.dirname(stdinFile)) }).toEqual({
+				absolute: true,
+				modes: ["700", "600"],
+				left: false,
+			});
+		} finally {
+			removeStdinDir(stdinFile);
+		}
 	});
 
 	// Planted fault: the run without a supervisor (Windows) gives its command no stdin.

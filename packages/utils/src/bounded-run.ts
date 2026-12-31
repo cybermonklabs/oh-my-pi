@@ -15,6 +15,8 @@
  * only the command gets them.
  */
 import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { Process } from "@oh-my-pi/pi-natives";
 import { TempDir } from "./temp";
 
@@ -59,8 +61,9 @@ export interface BoundedRunOptions {
 	env?: Record<string, string | undefined>;
 	/**
 	 * Bytes the command reads on its stdin; without them its stdin is `/dev/null`. On Linux and macOS the host writes
-	 * them to a file in a private temporary directory, which the supervisor opens as the command's stdin, and removes
-	 * it once the run settles; elsewhere they go through a pipe.
+	 * them to a file in a private temporary directory; the supervisor opens the file, removes it and its directory,
+	 * and gives the command the open descriptor as its stdin, so no named copy outlives a crash after that. The host
+	 * removes them if the supervisor did not (it could not start, or exited first). Elsewhere they go through a pipe.
 	 */
 	stdin?: string | Uint8Array;
 	/** An abort asks for a polite stop: SIGTERM to the command's process group, a grace, then SIGKILL. */
@@ -146,7 +149,7 @@ interface SupervisorSpec {
 	maxTreeRssBytes: number;
 	graceMs: number;
 	hostPid: number;
-	/** The file the command reads as its stdin, in place of `/dev/null`. */
+	/** The absolute path of the file the command reads as its stdin, in place of `/dev/null`. */
 	stdinPath?: string;
 }
 
@@ -225,15 +228,15 @@ const DARWIN_LIBC = ["/usr/lib/libSystem.B.dylib"];
 /**
  * Build the supervisor script, run as `bun --config=/dev/null --no-env-file -e <script>` with `BUN_BE_BUN=1`.
  *
- * The supervisor installs every handler before its first turn of the event loop, starts the command with `posix_spawnp`
- * in a new process group (stdin the run's stdin file or `/dev/null`, stdout and stderr its own, which are the host's
- * pipes; all signals back to their default action and none blocked), and runs one stop state machine: `starting`,
- * `running`, `polite`, `hard`, `reporting`. Its only `kill` calls, all in `send`, are a SIGTERM to the group at most
- * once and a SIGKILL to the group and to the command's pid at the start of the hard stop, each only if a non-reaping
- * `waitid` in the same synchronous block confirms the command is still its unreaped child, and (Linux) a SIGKILL to a
- * pid that such a `waitid` confirms is its own child. A failed pass of the hard stop's sweep (an error, or a /proc that
- * cannot be listed) is tried again; after 20 failed passes the supervisor reports failure. Its timers read the
- * monotonic clock.
+ * The supervisor installs every handler before its first turn of the event loop, opens the run's stdin file and removes
+ * it and its directory, starts the command with `posix_spawnp` in a new process group (stdin that open file or
+ * `/dev/null`, stdout and stderr its own, which are the host's pipes; all signals back to their default action and none
+ * blocked), and runs one stop state machine: `starting`, `running`, `polite`, `hard`, `reporting`. Its only `kill`
+ * calls, all in `send`, are a SIGTERM to the group at most once and a SIGKILL to the group and to the command's pid at
+ * the start of the hard stop, each only if a non-reaping `waitid` in the same synchronous block confirms the command is
+ * still its unreaped child, and (Linux) a SIGKILL to a pid that such a `waitid` confirms is its own child. A failed
+ * pass of the hard stop's sweep (an error, or a /proc that cannot be listed) is tried again; after 20 failed passes the
+ * supervisor reports failure. Its timers read the monotonic clock.
  *
  * @internal Exported for tests, which pass hooks.
  */
@@ -252,6 +255,7 @@ export function createSupervisorScript(options: SupervisorScriptOptions = {}): s
 import { dlopen, FFIType, ptr, read } from "bun:ffi";
 import * as fs from "node:fs";
 import * as os from "node:os";
+import * as path from "node:path";
 
 const CONFIG = ${JSON.stringify(config)};
 const hooks = CONFIG.testHooks;
@@ -287,6 +291,7 @@ let commandReaped = false; // by this process, or (anchorLost) by something else
 let anchorLost = false;
 let exitStatus = null;
 let spawnError;
+let stdinFd; // the run's stdin file, open and already removed; the command gets it as its stdin
 let politeSent = false;
 let graceUntil = 0; // on the monotonic clock (performance.now)
 let deadlineTimer;
@@ -367,6 +372,8 @@ function loadLibc() {
 		posix_spawn_file_actions_init: { args: [P], returns: i32 },
 		posix_spawn_file_actions_destroy: { args: [P], returns: i32 },
 		posix_spawn_file_actions_addopen: { args: [P, i32, P, i32, u32], returns: i32 },
+		posix_spawn_file_actions_adddup2: { args: [P, i32, i32], returns: i32 },
+		posix_spawn_file_actions_addclose: { args: [P, i32], returns: i32 },
 		posix_spawnattr_init: { args: [P], returns: i32 },
 		posix_spawnattr_destroy: { args: [P], returns: i32 },
 		posix_spawnattr_setflags: { args: [P, i16], returns: i32 },
@@ -653,6 +660,22 @@ function adjustOom(pid) {
 }
 
 // ── Start. ──
+/**
+ * Open the run's stdin file, then remove it and its private directory: from here on only the descriptor holds the
+ * bytes, so no named copy outlives a crash of the host or of this process. If a removal fails, the host removes both
+ * once the run settles.
+ */
+function openStdin() {
+	try {
+		return fs.openSync(spec.stdinPath, "r");
+	} finally {
+		try {
+			fs.unlinkSync(spec.stdinPath);
+			fs.rmdirSync(path.dirname(spec.stdinPath));
+		} catch {}
+	}
+}
+
 function spawnCommand(argv, env) {
 	const actions = new Uint8Array(1024);
 	const attr = new Uint8Array(1024);
@@ -664,9 +687,17 @@ function spawnCommand(argv, env) {
 	check(libc.posix_spawn_file_actions_init(actions), "posix_spawn_file_actions_init");
 	check(libc.posix_spawnattr_init(attr), "posix_spawnattr_init");
 	try {
-		// Opened O_RDONLY (flags 0): the run's stdin file, or /dev/null.
-		const stdinPath = cstr(spec.stdinPath ?? "/dev/null");
-		check(libc.posix_spawn_file_actions_addopen(actions, 0, stdinPath, 0, 0), "posix_spawn_file_actions_addopen");
+		if (stdinFd === undefined) {
+			// Opened O_RDONLY (flags 0).
+			const devNull = cstr("/dev/null");
+			check(libc.posix_spawn_file_actions_addopen(actions, 0, devNull, 0, 0), "posix_spawn_file_actions_addopen");
+		} else {
+			// The command gets the open stdin file as its fd 0, and no other descriptor of it.
+			check(libc.posix_spawn_file_actions_adddup2(actions, stdinFd, 0), "posix_spawn_file_actions_adddup2");
+			if (stdinFd !== 0) {
+				check(libc.posix_spawn_file_actions_addclose(actions, stdinFd), "posix_spawn_file_actions_addclose");
+			}
+		}
 		let flags = 0x02 | 0x04 | 0x08; // POSIX_SPAWN_SETPGROUP | SETSIGDEF | SETSIGMASK
 		if (darwin) {
 			// Close every descriptor but the ones named here: Darwin has no O_CLOEXEC default on inherited fds.
@@ -697,6 +728,8 @@ function spawnCommand(argv, env) {
 	} finally {
 		libc.posix_spawn_file_actions_destroy(actions);
 		libc.posix_spawnattr_destroy(attr);
+		// Only the command keeps a descriptor of the stdin file.
+		if (stdinFd !== undefined) fs.closeSync(stdinFd);
 	}
 }
 
@@ -713,6 +746,14 @@ function start() {
 	spec.argv = listed(CONFIG.argPrefix);
 	if (spec.argv.length === 0) throw new Error("missing run spec");
 	const env = listed(CONFIG.envPrefix);
+	if (spec.stdinPath) {
+		try {
+			stdinFd = openStdin();
+		} catch (error) {
+			spawnError = error?.code ?? String(error);
+			return report();
+		}
+	}
 	libc = loadLibc();
 	if (linux) {
 		// /proc numbers processes as the PID namespace it was mounted in does; kill, waitpid and fork use this
@@ -1083,8 +1124,11 @@ function runSupervised(argv: string[], options: BoundedRunOptions): Promise<Boun
 	const { signal, testHooks } = options;
 	const graceMs = options.graceMs ?? DEFAULT_GRACE_MS;
 	const commandEnv = options.env ?? Bun.env;
-	// The command's stdin bytes go in a file of a temporary directory, which goes once the run settles.
-	const stdinDir = options.stdin === undefined ? undefined : TempDir.createSync("omp-run-stdin-");
+	// The command's stdin bytes go in a file of a temporary directory, which the supervisor removes once it has opened
+	// the file, and this host when the run settles if the supervisor did not. The supervisor opens it from a directory
+	// of its own, so its path is absolute even when TMPDIR is relative to this process's directory.
+	const stdinDir =
+		options.stdin === undefined ? undefined : TempDir.createSync(path.resolve(os.tmpdir(), "omp-run-stdin-"));
 	const spec: SupervisorSpec = {
 		cwd: options.cwd,
 		timeoutMs: options.timeoutMs,
