@@ -1292,9 +1292,17 @@ export interface SessionStorage {
 	/**
 	 * Give back every claim this process still holds through this storage, whoever took it, within the release's
 	 * bound: for a caller about to end the process by `process.exit`, which runs no asynchronous cleanup. A claim
-	 * found lost or never held deletes nothing. Only SQL storage implements it.
+	 * found lost or never held deletes nothing. Only SQL storage implements it. It answers `false` when a release it
+	 * waited for was not confirmed (the store could not delete a lease row within the bound, which then expires on its
+	 * own); `true` or nothing when every one was.
 	 */
-	releaseHeldClaims?(): Promise<void>;
+	releaseHeldClaims?(): Promise<boolean | undefined>;
+	/**
+	 * A commit guard of this storage's caller ({@link WriteTextAtomicOptions.commitGuard}) may have turned false with
+	 * no call of this storage after it (a manager's seal): a storage that reads the guards at its calls, not at the
+	 * commit, reads them now. A storage that calls each guard at its commit omits it.
+	 */
+	commitGuardsChanged?(): void;
 	/**
 	 * Atomically delete a session and its artifacts only when `shouldDelete`
 	 * accepts the current session content. Optional because backends without a

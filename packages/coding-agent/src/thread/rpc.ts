@@ -277,8 +277,37 @@ export interface RpcLinkOptions {
 	readonly sync?: RpcSyncChannel;
 	/** Main side: where sync replies go. */
 	readonly syncReplies?: RpcSyncChannel;
+	/**
+	 * Called when this link's calls in flight go from none to some and back. An owner whose channel holds the
+	 * event loop open uses it to hold it only while it waits for an answer.
+	 */
+	readonly onBusy?: (busy: boolean) => void;
 	/** Upper bound for one sync call; a wedged main thread fails the call instead of hanging the worker. */
 	readonly syncTimeoutMs?: number;
+	/**
+	 * A shared word another thread sets non-zero when the other end of this link is dead. A sync wait reads it on
+	 * every slice of its wait (outside the reply channel, so no reply counter needs a bump) and stops instead of
+	 * running out its deadline. While async calls are in flight the link reads it on the same slices; once it is
+	 * set, every pending call and every later call rejects at once with the death error. The session storage
+	 * thread's links set it (`../session/storage-thread-host`).
+	 *
+	 * A missed deadline does NOT set it when {@link syncProbe} is given: the link first asks the other end for a
+	 * sign of life, and only a probe that also goes unanswered declares the death.
+	 */
+	readonly death?: Int32Array;
+	/**
+	 * How a sync call that missed its deadline asks the other end whether it lives: `method` is a handler the other
+	 * end serves synchronously, and `boundMs` is how long the probe itself may wait. A reply of any kind means the
+	 * other end lives, so the slow call fails to its own caller alone and the shared {@link death} word stays clear.
+	 */
+	readonly syncProbe?: { readonly method: string; readonly boundMs: number };
+	/**
+	 * Called instead of throwing when a sync call meets {@link death}, or runs out its deadline on a link whose
+	 * probe found the other end gone, with the error it would have thrown; and once, when an async call first meets
+	 * {@link death}. A storage link fail-stops the process here (never an error a caller catches as a write
+	 * failure); what it returns is what the call throws or rejects with.
+	 */
+	readonly onSyncFailure?: (error: Error) => Error;
 }
 
 /** A value could not be encoded for the wire. */
@@ -310,6 +339,8 @@ export class RpcTimeoutError extends Error {
 }
 
 const DEFAULT_SYNC_TIMEOUT_MS = 120_000;
+/** How often a sync wait, or a link with async calls in flight, reads a death word ({@link RpcLinkOptions.death}). */
+const DEATH_POLL_MS = 50;
 const TAG = "__rpc";
 const atomicsAdd = Atomics.add;
 const atomicsNotify = Atomics.notify;
@@ -326,6 +357,18 @@ const errorFactories = new Map<string, ErrorFactory>();
  */
 export function registerRpcError(name: string, create: ErrorFactory): void {
 	errorFactories.set(name, create);
+}
+
+/**
+ * Rebuild an error by its class `name` as a decoded frame would, for raw handshakes that carry a class name and a
+ * message outside any frame.
+ */
+export function rebuildRpcError(name: string, message: string): Error {
+	const factory = errorFactories.get(name);
+	if (factory) return factory(message);
+	const error = new Error(message);
+	if (name !== "Error") error.name = name;
+	return error;
 }
 
 const kRpcSync = Symbol("rpc.sync");
@@ -503,9 +546,18 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 	readonly #sync: RpcSyncChannel | undefined;
 	readonly #syncReplies: RpcSyncChannel | undefined;
 	readonly #syncTimeoutMs: number;
+	readonly #death: Int32Array | undefined;
+	readonly #syncProbe: { readonly method: string; readonly boundMs: number } | undefined;
+	readonly #onSyncFailure: ((error: Error) => Error) | undefined;
 	readonly #handlers = new Map<string, Handler>();
 	readonly #notes = new Map<string, Handler>();
 	readonly #pending = new Map<number, Settler>();
+	readonly #onBusy: ((busy: boolean) => void) | undefined;
+	#busy = false;
+	/** Reads {@link RpcLinkOptions.death} while async calls are in flight; see {@link #readDeath}. */
+	#deathTimer: NodeJS.Timeout | undefined;
+	/** The error every call rejects with once the death word was read set; `undefined` while the link lives. */
+	#deadError: Error | undefined;
 	readonly #codecs: RpcCodec<unknown>[] = [];
 	readonly #exportedClasses = new Map<string, ExportedClass>();
 	readonly #importedClasses = new Map<string, (remote: RemoteObject<RpcApi>) => object>();
@@ -530,6 +582,10 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 		this.#sync = options.sync;
 		this.#syncReplies = options.syncReplies;
 		this.#syncTimeoutMs = options.syncTimeoutMs ?? DEFAULT_SYNC_TIMEOUT_MS;
+		this.#onBusy = options.onBusy;
+		this.#death = options.death;
+		this.#syncProbe = options.syncProbe;
+		this.#onSyncFailure = options.onSyncFailure;
 		this.#exportKey = Symbol(`rpc.export.${options.name}`);
 		this.#importKey = Symbol(`rpc.import.${options.name}`);
 		this.#detach = endpoint.listen(frame => this.#receive(frame));
@@ -620,6 +676,7 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 		const error = RpcClosedError.forLink(this.name, reason);
 		for (const pending of this.#pending.values()) pending.reject(error);
 		this.#pending.clear();
+		this.#notePending();
 		for (const pending of this.#promiseImports.values()) pending.reject(error);
 		this.#promiseImports.clear();
 		for (const entry of this.#exports.values()) entry.detach?.();
@@ -628,9 +685,57 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 		this.#imports.clear();
 	}
 
+	/**
+	 * Tell the owner when the calls in flight go from none to some, or back ({@link RpcLinkOptions.onBusy}), and
+	 * read the death word for as long as a call waits for an answer.
+	 */
+	#notePending(): void {
+		const busy = this.#pending.size > 0;
+		if (busy && this.#death !== undefined && this.#deathTimer === undefined && this.#deadError === undefined) {
+			const timer = setInterval(() => this.#readDeath(), DEATH_POLL_MS);
+			// The watch never holds the event loop open: it only matters while a call this thread awaits is in flight.
+			timer.unref();
+			this.#deathTimer = timer;
+		} else if (!busy && this.#deathTimer !== undefined) {
+			clearInterval(this.#deathTimer);
+			this.#deathTimer = undefined;
+		}
+		if (busy === this.#busy) return;
+		this.#busy = busy;
+		this.#onBusy?.(busy);
+	}
+
+	/**
+	 * The other end is dead ({@link RpcLinkOptions.death}): the error every call on this link now gets, built once
+	 * through {@link RpcLinkOptions.onSyncFailure}, or `undefined` while it lives. Reading it set rejects every call
+	 * already waiting: a reply can no longer come.
+	 */
+	#readDeath(): Error | undefined {
+		if (this.#deadError !== undefined) return this.#deadError;
+		if (this.#death === undefined || Atomics.load(this.#death, 0) === 0) return undefined;
+		const error = this.#syncFailure(RpcClosedError.forLink(this.name, "the other end is dead"));
+		this.#deadError = error;
+		for (const pending of this.#pending.values()) pending.reject(error);
+		this.#pending.clear();
+		this.#notePending();
+		for (const pending of this.#promiseImports.values()) pending.reject(error);
+		this.#promiseImports.clear();
+		return error;
+	}
+
+	#syncFailure(error: Error): Error {
+		return this.#onSyncFailure ? this.#onSyncFailure(error) : error;
+	}
+
 	#request(method: string, args: unknown[], settler: Settler, lossy = false): void {
 		if (this.#requestStopReason !== undefined) {
 			settler.reject(RpcClosedError.forLink(this.name, this.#requestStopReason));
+			return;
+		}
+		// The other end died: this call cannot be answered, so it fails now instead of waiting for a close.
+		const dead = this.#readDeath();
+		if (dead !== undefined) {
+			settler.reject(dead);
 			return;
 		}
 		let encoded: unknown[];
@@ -642,11 +747,13 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 		}
 		const id = this.#nextId++;
 		this.#pending.set(id, settler);
+		this.#notePending();
 		try {
 			this.#endpoint.send({ t: "call", id, m: method, a: encoded, raw: encoded === args });
 		} catch (error) {
 			// DataCloneError: fail this one call, never the link.
 			this.#pending.delete(id);
+			this.#notePending();
 			settler.reject(error);
 		}
 	}
@@ -661,6 +768,9 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 		const sync = this.#sync;
 		if (!sync) throw new Error(`RPC link ${this.name} has no sync channel`);
 		if (this.#requestStopReason !== undefined) throw RpcClosedError.forLink(this.name, this.#requestStopReason);
+		if (this.#death && Atomics.load(this.#death, 0) !== 0) {
+			throw this.#syncFailure(RpcClosedError.forLink(this.name, "the other end is dead"));
+		}
 		const id = this.#nextId++;
 		const encoded = this.#encodeArgs(args, lossy);
 		this.#endpoint.send({ t: "sync", id, m: method, a: encoded, raw: encoded === args });
@@ -676,13 +786,60 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 				if (!reply.ok) throw this.#decode(reply.e);
 				return reply.raw ? reply.v : this.#decode(reply.v);
 			}
+			// The death word is set before anyone could bump the counter, so a wake for it reads it here.
+			if (this.#death && Atomics.load(this.#death, 0) !== 0) {
+				throw this.#syncFailure(RpcClosedError.forLink(this.name, `the other end died during sync RPC ${method}`));
+			}
 			const remaining = deadline - performance.now();
 			if (remaining <= 0) {
-				throw new RpcTimeoutError(
+				const timeout = new RpcTimeoutError(
 					`Sync RPC ${method} on ${this.name} got no reply within ${this.#syncTimeoutMs}ms`,
 				);
+				// Without a death word a missed deadline fails this call alone, as before. With one, a missed deadline
+				// is this call's latency unless the other end answers no liveness probe either: only then is the death
+				// declared through the shared word, which stops every other client's wait too.
+				if (!this.#death) throw timeout;
+				if (this.#probeAlive()) throw timeout;
+				Atomics.store(this.#death, 0, 1);
+				throw this.#syncFailure(timeout);
 			}
-			Atomics.wait(sync.counter, 0, seen, remaining);
+			// With a death word, wait in slices and read it after each: the death wake comes outside the reply channel.
+			Atomics.wait(sync.counter, 0, seen, this.#death ? Math.min(remaining, DEATH_POLL_MS) : remaining);
+		}
+	}
+
+	/**
+	 * After a sync call missed its deadline: ask the other end whether it lives, within the probe's own bound. A
+	 * reply of any kind to the probe says it serves frames, so the missed deadline was latency. `false` when the link
+	 * has no probe ({@link RpcLinkOptions.syncProbe}), when it is closed or already known dead, or when the probe
+	 * itself got no reply.
+	 */
+	#probeAlive(): boolean {
+		const probe = this.#syncProbe;
+		const sync = this.#sync;
+		if (!probe || !sync || this.#closed !== undefined) return false;
+		if (this.#death && Atomics.load(this.#death, 0) !== 0) return false;
+		const id = this.#nextId++;
+		try {
+			this.#endpoint.send({ t: "sync", id, m: probe.method, a: [id], raw: true });
+		} catch {
+			return false;
+		}
+		const deadline = performance.now() + probe.boundMs;
+		for (;;) {
+			const seen = Atomics.load(sync.counter, 0);
+			const received = getReceiveMessageOnPort()(sync.port);
+			if (received) {
+				const reply: SyncReply = received.message;
+				// Any reply to the probe means the other end served a frame: it lives. A late reply to the call that
+				// just gave up is dropped here, as a late reply to any abandoned call is.
+				if (reply.id === id) return true;
+				continue;
+			}
+			if (this.#death && Atomics.load(this.#death, 0) !== 0) return false;
+			const left = deadline - performance.now();
+			if (left <= 0) return false;
+			Atomics.wait(sync.counter, 0, seen, Math.min(left, DEATH_POLL_MS));
 		}
 	}
 
@@ -700,6 +857,7 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 				const pending = this.#pending.get(frame.id);
 				if (!pending) return;
 				this.#pending.delete(frame.id);
+				this.#notePending();
 				try {
 					if (frame.t === "ok") pending.resolve(frame.raw ? frame.v : this.#decode(frame.v));
 					else pending.reject(this.#decode(frame.e));
@@ -1122,9 +1280,7 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 	}
 
 	#decodeError(tagged: ErrorTag): Error {
-		const factory = errorFactories.get(tagged.name);
-		const error = factory ? factory(tagged.message) : new Error(tagged.message);
-		if (!factory && tagged.name !== "Error") error.name = tagged.name;
+		const error = rebuildRpcError(tagged.name, tagged.message);
 		if (tagged.stack) Reflect.set(error, "stack", tagged.stack);
 		if (tagged.cause !== undefined) Reflect.set(error, "cause", this.#decode(tagged.cause));
 		// Field buckets are protocol containers: an error field named `__rpc` must not read as a tag.
