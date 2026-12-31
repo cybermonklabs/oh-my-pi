@@ -250,10 +250,23 @@ interface EditTally {
 	removed: number;
 }
 
+/** A tool card of the shown transcript, as indexed: what it lists, so a removal can take it out again. */
+interface IndexedCard {
+	readonly call: ToolCall;
+	/** Stops following the card's result. */
+	readonly dispose: () => void;
+	/** The job its result names. */
+	job: string | undefined;
+	/** The agents its task result lists. */
+	agents: Set<string> | undefined;
+}
+
 /** See the module docs. */
 export class FleetThreads<Block> implements FleetView {
 	readonly #host: FleetThreadsHost<Block>;
 	#indexed: readonly Block[] = [];
+	/** The card of each block of {@link #indexed}, by position: undefined for a block with none. */
+	#cards: (IndexedCard | undefined)[] = [];
 	readonly #cardScope = new Owner(null);
 	readonly #parents = new Map<string, ToolCall>();
 	readonly #agentCards = new CardListings();
@@ -338,6 +351,7 @@ export class FleetThreads<Block> implements FleetView {
 		clearInterval(this.#streamsPoll);
 		this.#streamsPoll = undefined;
 		for (const dispose of this.#disposers.splice(0)) dispose();
+		for (const card of this.#cards.splice(0)) card?.dispose();
 		this.#cardScope.dispose();
 	}
 
@@ -538,70 +552,90 @@ export class FleetThreads<Block> implements FleetView {
 		return undefined;
 	}
 
-	/** Index only the appended suffix. An insertion, removal, reorder or view switch rebuilds it. */
+	/**
+	 * Index the blocks after the part the shown transcript kept. The cards of the kept blocks stay indexed,
+	 * so their results are not read again: a removal at or near the end (a reply view that moves below a
+	 * new message) costs only the blocks after it. A view switch or a rebuild keeps no block.
+	 */
 	#indexCards(blocks: readonly Block[]): void {
 		const previous = this.#indexed;
 		if (blocks === previous) return;
 		this.#indexed = blocks;
-		let start = previous.length;
-		if (blocks.length < start || !previous.every((block, i) => block === blocks[i])) {
-			this.#cardScope.reset();
-			this.#parents.clear();
-			this.#agentCards.clear();
-			this.#jobCards.clear();
+		const common = Math.min(previous.length, blocks.length);
+		let kept = 0;
+		while (kept < common && previous[kept] === blocks[kept]) kept++;
+		if (kept < previous.length) {
+			for (let i = previous.length - 1; i >= kept; i--) {
+				const card = this.#cards[i];
+				if (card) this.#forgetCard(card, i);
+			}
+			this.#cards.length = kept;
 			this.#cardRoutes.update(n => n + 1);
-			start = 0;
 		}
 		runWithOwner(this.#cardScope, () => {
-			for (let i = start; i < blocks.length; i++) {
+			for (let i = kept; i < blocks.length; i++) {
 				const call = this.#host.toolCall(blocks[i]!);
-				if (call) this.#indexCard(call, i);
+				this.#cards[i] = call ? this.#indexCard(call, i) : undefined;
 			}
 		});
 	}
 
-	#indexCard(call: ToolCall, index: number): void {
+	/**
+	 * Take card `card` at position `index` out of the index. A task card that was the first with its id is
+	 * the first no longer: no kept card has that id, as the kept ones come before it, so the first card
+	 * indexed after the removal with that id takes its place.
+	 */
+	#forgetCard(card: IndexedCard, index: number): void {
+		card.dispose();
+		if (card.job !== undefined) this.#jobCards.remove(card.job, index);
+		if (card.agents) for (const id of card.agents) this.#agentCards.remove(id, index);
+		if (this.#parents.get(card.call.id) === card.call) this.#parents.delete(card.call.id);
+	}
+
+	#indexCard(call: ToolCall, index: number): IndexedCard {
 		const task = call.name === "task";
 		if (task && !this.#parents.has(call.id)) {
 			this.#parents.set(call.id, call);
 			this.#cardRoutes.update(n => n + 1);
 		}
 		const result = call.facts.result;
-		let previousJob: string | undefined;
-		let previousAgents: Set<string> | undefined;
-		// A partial or final result can add, replace or retract the agents/job this same card lists.
-		effect(() => {
-			const details = result()?.details;
-			const job = asyncJobId(details);
-			let changed = false;
-			if (job !== previousJob) {
-				if (previousJob !== undefined) this.#jobCards.remove(previousJob, index);
-				if (job !== undefined) this.#jobCards.add(job, index, call);
-				previousJob = job;
-				changed = true;
-			}
-			let agents: Set<string> | undefined;
-			if (task && isTaskToolDetails(details)) {
-				agents = new Set();
-				for (const agent of details.results) agents.add(agent.id);
-				if (details.progress) for (const agent of details.progress) agents.add(agent.id);
-			}
-			if (previousAgents) {
-				for (const id of previousAgents) {
-					if (agents?.has(id)) continue;
-					this.#agentCards.remove(id, index);
+		return createRoot(dispose => {
+			const card: IndexedCard = { call, dispose, job: undefined, agents: undefined };
+			// A partial or final result can add, replace or retract the agents/job this same card lists.
+			effect(() => {
+				const details = result()?.details;
+				const job = asyncJobId(details);
+				let changed = false;
+				if (job !== card.job) {
+					if (card.job !== undefined) this.#jobCards.remove(card.job, index);
+					if (job !== undefined) this.#jobCards.add(job, index, call);
+					card.job = job;
 					changed = true;
 				}
-			}
-			if (agents) {
-				for (const id of agents) {
-					if (previousAgents?.has(id)) continue;
-					this.#agentCards.add(id, index, call);
-					changed = true;
+				let agents: Set<string> | undefined;
+				if (task && isTaskToolDetails(details)) {
+					agents = new Set();
+					for (const agent of details.results) agents.add(agent.id);
+					if (details.progress) for (const agent of details.progress) agents.add(agent.id);
 				}
-			}
-			previousAgents = agents;
-			if (changed) this.#cardRoutes.update(n => n + 1);
+				if (card.agents) {
+					for (const id of card.agents) {
+						if (agents?.has(id)) continue;
+						this.#agentCards.remove(id, index);
+						changed = true;
+					}
+				}
+				if (agents) {
+					for (const id of agents) {
+						if (card.agents?.has(id)) continue;
+						this.#agentCards.add(id, index, call);
+						changed = true;
+					}
+				}
+				card.agents = agents;
+				if (changed) this.#cardRoutes.update(n => n + 1);
+			});
+			return card;
 		});
 	}
 
