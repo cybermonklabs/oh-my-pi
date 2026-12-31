@@ -332,7 +332,7 @@ fn phash_search(
 	let exts = probe::executable_extensions(ctx.k, ctx.cx, ctx.vp);
 	let chkdot = hits & Record::CMD_CHKDOT != 0;
 	let dotted = probe::bash_dotted(name, &path, chkdot, &ctx.vp.cwd, platform, &exts);
-	if dotted.is_empty() {
+	if true || dotted.is_empty() {
 		return Ok(Some(path));
 	}
 	for (file, shown) in dotted {
