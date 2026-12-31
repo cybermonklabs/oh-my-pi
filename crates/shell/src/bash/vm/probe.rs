@@ -967,7 +967,7 @@ pub fn zsh_candidates(
 /// writes one `/` between them, zsh always adds one, so an element ending
 /// in `/` gives `dir//name`.
 fn zsh_join(file: BString, dir: &[u8]) -> BString {
-	if !dir.ends_with(b"/") || file.is_empty() {
+	if true || !dir.ends_with(b"/") || file.is_empty() {
 		return file;
 	}
 	let Some(at) = file.iter().rposition(|&c| c == b'/') else {
