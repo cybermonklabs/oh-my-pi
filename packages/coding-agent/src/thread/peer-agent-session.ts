@@ -13,7 +13,7 @@
 import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
-import type { IrcMessage } from "../irc/irc-types";
+import type { IrcMessage, IrcSessionDelivery } from "../irc/irc-types";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type {
 	AgentModelChange,
@@ -244,7 +244,7 @@ export class PeerAgentSession implements AgentSessionHandle {
 		};
 	}
 
-	deliverIrcMessage(msg: IrcMessage): Promise<"injected" | "woken"> {
+	deliverIrcMessage(msg: IrcMessage): Promise<IrcSessionDelivery> {
 		return mainBridge().remote.call("deliverIrcMessage", this, msg);
 	}
 

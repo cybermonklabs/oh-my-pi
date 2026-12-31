@@ -1,13 +1,15 @@
 /**
  * An IRC message that reaches a message-result subagent from anyone but its
- * parent (or as a broadcast) during or right after its final report turn is
- * answered in its own wake turn: the report stays the run's result, and a
- * direct sender still gets the reply.
+ * parent during or right after its final report turn is answered in its own
+ * wake turn: the report stays the run's result, and a direct sender still gets
+ * the reply. A broadcast leg that arrives then goes into the conversation
+ * without a turn: a broadcast starts no agent.
  */
 import { afterEach, beforeEach, expect, it, setDefaultTimeout, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
 import type { Context } from "@oh-my-pi/pi-ai";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
@@ -211,6 +213,18 @@ async function settle(): Promise<void> {
 	}
 	await manager.waitForOwnerJobs(PARENT_ID);
 	await manager.drainDeliveries({ filter: { ownerId: PARENT_ID } });
+}
+
+/**
+ * Waits until the subagent runs no turn and holds no IRC record a turn could still take (its idle delivery window
+ * included): a turn that never starts sends no event to await.
+ */
+async function untilQuiet(): Promise<void> {
+	const session = localSession(AgentRegistry.global().get(AGENT_ID)?.session);
+	do {
+		await session.waitForIdle();
+		await setImmediate();
+	} while (session.isStreaming || session.ircWakesPending);
 }
 
 /** Gate for request `n`: `started` resolves when the request begins, which then waits for `release`. */
@@ -478,25 +492,30 @@ it("still answers the parent's own message that arrives right after the final re
 });
 
 it.each([PEER_ID, PARENT_ID])(
-	"keeps the report when a broadcast from %s arrives during the final report turn, without replying to it",
+	"keeps the report when a broadcast from %s arrives during the final report turn, and gives the broadcast no turn",
 	async from => {
 		const report = gate(1);
-		const broadcastTurn = gate(2);
-		const child = await startRun({
-			beforeResponse: async request => {
-				await report.beforeResponse(request);
-				await broadcastTurn.beforeResponse(request);
-			},
-		});
+		const child = await startRun({ beforeResponse: report.beforeResponse });
 		await report.started;
 		expect((await send(from, PEER_BODY, true)).outcome).toBe("injected");
 		report.release();
 		expect(await child.output()).toBe(REPORT);
 
-		// The broadcast still gets its own turn; nothing is sent back for it.
-		broadcastTurn.release();
-		await broadcastTurn.started;
+		// A turn the broadcast started would be request 2. One that never starts sends no event to await, so this
+		// waits until the subagent runs no turn and holds no IRC record a turn could still take.
+		await untilQuiet();
 		await settle();
+		expect(child.mock.calls).toHaveLength(1);
+		// The broadcast went into the conversation, for the subagent's next turn to read.
+		const messages = localSession(AgentRegistry.global().get(AGENT_ID)?.session).agent.state.messages;
+		expect(
+			messages.some(
+				message =>
+					message.role === "custom" &&
+					message.customType === "irc:incoming" &&
+					JSON.stringify(message.details).includes(PEER_BODY),
+			),
+		).toBe(true);
 		expect(await child.artifactText()).toBe(REPORT);
 		expect(IrcBus.global().sentSince(AGENT_ID, from, 0)).toBe(false);
 		expect(child.delivered()).not.toContain("PEER_REPLY");
