@@ -166,8 +166,46 @@ describe("a message to a parked agent", () => {
 		expect(main.delivered[0]).toMatchObject({ from: "0-Parked", to: "Main", wakeRelay: true });
 		expect(main.delivered[0]?.body).toContain("did not arrive: revive exploded");
 		expect(main.delivered[0]?.body).toContain('began: "please rerun the suite"');
-		// The report answers the message: a wait for its reply has nothing left to block on.
+		// The failed delivery owes no reply, and the report is no reply of the agent's.
 		expect(bus.unansweredSends("Main", 0)).toEqual([]);
+		expect(bus.sentSince("0-Parked", "Main", 0)).toBe(false);
+	});
+
+	it("leaves an earlier question to the agent unanswered when a later message to it fails after the answer", async () => {
+		const live = fakeSession();
+		registry.register({ id: "0-X", displayName: "task", kind: "sub", session: live.session, status: "idle" });
+		expect((await bus.send({ from: "Main", to: "0-X", body: "which codeword?" })).outcome).toBe("woken");
+		// Parked before it answers; its revive for the next message fails once that message is answered as on its way.
+		const ref = registry.get("0-X")!;
+		registry.detachSession("0-X", ref);
+		registry.setStatus("0-X", "parked", ref);
+		const gate = Promise.withResolvers<void>();
+		gates.push(gate.resolve);
+		AgentLifecycleManager.global().adopt("0-X", {
+			idleTtlMs: 0,
+			revive: async () => {
+				await gate.promise;
+				throw new Error("revive exploded");
+			},
+		});
+
+		const answer = await answeredWithinBound(
+			executeSend({ registry, senderId: "Main" }, { to: "0-X", message: "and the colour?" }, ANSWER_WITHIN_MS),
+		);
+		expect(answer).not.toBe("held");
+		if (answer === "held") return;
+		expect(textOf(answer)).toContain("On its way to 0-X");
+		gate.resolve();
+		await until(() => main.delivered.length > 0, "the failure report");
+		expect(main.delivered[0]).toMatchObject({ from: "0-X", to: "Main", wakeRelay: true });
+
+		// The report neither answers the question the agent got nor counts as a message of the agent's, so the answer
+		// of the agent's next turn still reaches its sender.
+		expect(bus.unansweredSends("Main", 0)).toEqual([
+			{ to: "0-X", sentAt: expect.any(Number), promised: false, ask: "which codeword?" },
+		]);
+		expect(bus.sentSince("0-X", "Main", 0)).toBe(false);
+		expect(bus.lastMessageAt("0-X", "Main")).toBeUndefined();
 	});
 
 	it("counts as asked while it is delivered, and drops the row when the delivery fails", async () => {
