@@ -803,6 +803,8 @@ fn dispatch(id: IntrinsicId, ctx: &mut Ctx<'_, '_>, argv: &[BString]) -> R {
 		| I::Zsocket
 		| I::Ztcp
 		| I::Zftp
+		| I::Bye
+		| I::Ttyctl
 		| I::ModuleStub => done(2),
 	}
 }

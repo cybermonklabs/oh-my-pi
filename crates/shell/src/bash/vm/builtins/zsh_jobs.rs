@@ -1,8 +1,9 @@
 //! zsh's job builtins: `jobs`, `fg`, `bg` and `disown` (zsh 5.9 `jobs.c`
-//! `bin_fg`), `suspend` (`bin_suspend`) and the job specs of `getjob` and
-//! `findjobnam` they share with `kill` and `AUTO_RESUME`. Job lines are
-//! zsh's `printjob` ([`jobctl::format_job`]); the current and previous
-//! jobs follow zsh's `curjob`/`prevjob` rules (`setcurjob`, `setprevjob`).
+//! `bin_fg`), `suspend` (`bin_suspend`), `ttyctl` (`bin_ttyctl`) and the
+//! job specs of `getjob` and `findjobnam` they share with `kill` and
+//! `AUTO_RESUME`. Job lines are zsh's `printjob` ([`jobctl::format_job`]);
+//! the current and previous jobs follow zsh's `curjob`/`prevjob` rules
+//! (`setcurjob`, `setprevjob`).
 //!
 //! Ported from zsh 5.9 (MIT-style licence, Copyright (c) 1992-1997 Paul
 //! Falstad and the zsh development group).
@@ -16,7 +17,7 @@ use super::{
 use crate::bash::{
 	ControlHandle, Platform,
 	signal::{SigTarget, Signal},
-	store::{JobOrigin, JobState},
+	store::{JobOrigin, JobState, KeyBuf, MiscKey, Record},
 	vm::{
 		jobctl::{self, JobLine},
 		proc::{LastBg, Vproc},
@@ -487,5 +488,28 @@ pub fn suspend(ctx: &mut Ctx<'_, '_>, ops: &Ops) -> R {
 	}
 	let vpid = ctx.vp.vpid;
 	ControlHandle(ctx.k.ctl.clone()).signal(SigTarget::Vpid(vpid), Signal::Stop);
+	done(0)
+}
+
+/// `ttyctl [-fu]` (zsh `bin_ttyctl`): `-f` freezes the terminal modes,
+/// `-u` unfreezes them (`-f` wins when both are given), and with neither
+/// it prints whether they are frozen. While they are, a job's `stty`
+/// changes do not stay: the shell keeps its own modes
+/// ([`jobctl::tty_frozen`]). The freeze is the shell's state, which a
+/// subshell copies and does not hand back.
+pub fn ttyctl(ctx: &mut Ctx<'_, '_>, ops: &Ops) -> R {
+	let key = KeyBuf::Misc(MiscKey::ZshTtyFrozen);
+	if ops.isset(b'f') {
+		ctx.store_record(key, Some(Record::Misc(BString::from("1"))));
+	} else if ops.isset(b'u') {
+		ctx.store_record(key, None);
+	} else {
+		let frozen = jobctl::tty_frozen(ctx.cx.store, ctx.vp);
+		ctx.out(if frozen {
+			b"tty is frozen\n"
+		} else {
+			b"tty is not frozen\n"
+		});
+	}
 	done(0)
 }

@@ -1,6 +1,8 @@
 //! zsh core parity: the built-in aliases (`createaliastable`), `.`/`source`
 //! arguments and `$0`, `ZSH_EVAL_CONTEXT` of a `-c` string, `zexit`'s
-//! `zshexit` hooks and `zsh_directory_name` run in the current shell.
+//! `zshexit` hooks, `bye`, `logout`, the `EXIT` trap after an error, the
+//! arithmetic argument of `exit` and its kin, and `zsh_directory_name` run
+//! in the current shell.
 //! Expected output comes from `/bin/zsh -f -c` 5.9 with the same files.
 
 use crate::{
@@ -940,4 +942,888 @@ fn expandmb_quoting_keeps_printable_multibyte_characters() {
 		(out.as_str(), err.as_str(), st),
 		("[€1] [€1] [$'€1'] [$'\\001'é] [$'\\001é'] [\"€1\"]\n", "", 0)
 	);
+}
+
+/// `bye` is `exit` under another name (zsh 5.9 `bin_break`'s `BIN_EXIT`):
+/// a builtin of zsh/main, its status read as arithmetic and cut to 8 bits,
+/// `$?` without one; a function's `EXIT` trap runs first; a second
+/// argument is an error the shell goes on after. `ttyctl` is a builtin
+/// too.
+#[test]
+fn bye_is_exit_under_another_name() {
+	for (src, out, err, st) in [
+		("whence -w bye ttyctl", "bye: builtin\nttyctl: builtin\n", "", 0),
+		(
+			"type bye ttyctl; whence -v bye",
+			"bye is a shell builtin\nttyctl is a shell builtin\nbye is a shell builtin\n",
+			"",
+			0,
+		),
+		("print $builtins[bye] $builtins[ttyctl]", "defined defined\n", "", 0),
+		("print ${(k)builtins[(I)(bye|ttyctl|exit|logout)]}", "exit logout ttyctl bye\n", "", 0),
+		("bye 3; echo after", "", "", 3),
+		("false; bye; echo after", "", "", 1),
+		("f() { bye 4; echo in-f; }; f; echo after", "", "", 4),
+		("(bye 5); echo st=$?", "st=5\n", "", 0),
+		("bye 1 2; echo st=$?", "st=1\n", "zsh:bye:1: too many arguments\n", 0),
+		("bye x; echo after", "", "", 0),
+		("bye -1", "", "", 255),
+		("bye 256", "", "", 0),
+		("bye -- 7", "", "", 7),
+		("trap 'echo trapped' EXIT; bye 2", "trapped\n", "", 2),
+		("f() { trap 'echo ftrap' EXIT; bye 6; echo no; }; f; echo after", "ftrap\n", "", 6),
+		("echo $(bye 3; echo no) st=$?", "st=3\n", "", 0),
+		("builtin bye 8", "", "", 8),
+		("disable bye; bye; echo st=$?", "st=127\n", "zsh:1: command not found: bye\n", 0),
+	] {
+		let (o, e, s) = zsh(src);
+		assert_eq!((o.as_str(), e.as_str(), s), (out, err, st), "{src}");
+	}
+}
+
+/// zsh `logout` (zsh 5.9 `bin_break`'s `BIN_LOGOUT`): outside a login shell
+/// it is an error, `not login shell` (bash's words are not zsh's), which
+/// abandons the command line with status 1; a second argument is an error
+/// the shell goes on after. With `login` set it is `exit`, its argument
+/// read once.
+#[test]
+fn zsh_logout_outside_a_login_shell_is_an_error() {
+	for (src, out, err, st) in [
+		("logout; echo st=$?", "", "zsh:logout:1: not login shell\n", 1),
+		("logout 3 4; echo st=$?", "st=1\n", "zsh:logout:1: too many arguments\n", 0),
+		("(logout); echo st=$?", "st=1\n", "zsh:logout:1: not login shell\n", 0),
+		("logout x; echo after", "", "zsh:logout:1: not login shell\n", 1),
+		("f() { logout; echo in-f; }; f; echo st=$?", "", "f:logout: not login shell\n", 1),
+		("echo $(logout; echo no) st=$?", "st=1\n", "zsh:logout:1: not login shell\n", 0),
+		("logout -- 2; echo st=$?", "", "zsh:logout:1: not login shell\n", 1),
+		(
+			"{ logout } always { echo always }; echo after",
+			"always\n",
+			"zsh:logout:1: not login shell\n",
+			1,
+		),
+		(
+			"logout 3 4; logout; echo st=$?",
+			"",
+			"zsh:logout:1: too many arguments\nzsh:logout:1: not login shell\n",
+			1,
+		),
+		("setopt login; logout 3; echo no", "", "", 3),
+		("setopt login; x=1; trap 'echo x=$x' EXIT; logout 'x++'", "x=2\n", "", 1),
+		("setopt login; (logout 5); echo st=$?", "st=5\n", "", 0),
+		("setopt login; logout 3 4; echo st=$?", "st=1\n", "zsh:logout:1: too many arguments\n", 0),
+		(
+			"setopt login; f() { trap 'echo ftrap' EXIT; logout 6; echo no; }; f; echo after",
+			"ftrap\n",
+			"",
+			6,
+		),
+		("setopt login; false; logout; echo no", "", "", 1),
+		("setopt login; unsetopt login; logout; echo no", "", "zsh:logout:1: not login shell\n", 1),
+		("setopt login; echo $(logout 4; echo no) st=$?", "st=4\n", "", 0),
+	] {
+		let (o, e, s) = zsh(src);
+		assert_eq!((o.as_str(), e.as_str(), s), (out, err, st), "{src}");
+	}
+}
+
+/// An error that ends a `-c` string or a subshell drops its `EXIT` trap: zsh
+/// 5.9 runs both with `execlist`'s `exiting` set, and at their end
+/// `dotrap(SIGEXIT)` does nothing while the error is set, then drops the
+/// trap (exec.c). The rejected `logout` is one such error, and `break`
+/// outside a loop, an arithmetic error or a function's error are others.
+/// Controls: `${x?}` leaves through `zexit`, which clears the error and
+/// runs the trap; `eval` clears it; a subshell that ends without one runs
+/// its trap; `continueonerror` does not go on in a `-c` string or a
+/// subshell.
+#[test]
+fn an_error_that_ends_a_c_string_or_subshell_drops_its_exit_trap() {
+	for (src, out, err, st) in [
+		("trap 'echo EXIT:$?' EXIT; logout; echo after", "", "zsh:logout:1: not login shell\n", 1),
+		(
+			"trap 'echo EXIT' EXIT; break; echo after",
+			"",
+			"zsh:break:1: not in while, until, select, or repeat loop\n",
+			1,
+		),
+		("trap 'echo EXIT' EXIT; echo $((1/0)); echo after", "", "zsh:1: division by zero\n", 1),
+		(
+			"f() { logout; echo in-f; }; trap 'echo EXIT' EXIT; f; echo after",
+			"",
+			"f:logout: not login shell\n",
+			1,
+		),
+		(
+			"(trap 'echo SUB' EXIT; logout; echo in); echo st=$?",
+			"st=1\n",
+			"zsh:logout:1: not login shell\n",
+			0,
+		),
+		(
+			"{ trap 'echo SUB' EXIT; logout; echo in } | while read -r l; do echo got:$l; done; echo \
+			 st=$pipestatus",
+			"st=1 0\n",
+			"zsh:logout:1: not login shell\n",
+			0,
+		),
+		(
+			"{ trap 'echo SUB' EXIT; echo in } | while read -r l; do echo got:$l; done; echo \
+			 st=$pipestatus",
+			"got:in\ngot:SUB\nst=0 0\n",
+			"",
+			0,
+		),
+		(
+			"trap 'echo EXIT' EXIT; { logout } always { echo always }; echo after",
+			"always\n",
+			"zsh:logout:1: not login shell\n",
+			1,
+		),
+		(
+			"trap 'echo EXIT' EXIT; x=$(trap 'echo SUB' EXIT; logout; echo in); echo \"x=$x st=$?\"",
+			"x= st=1\nEXIT\n",
+			"zsh:logout:1: not login shell\n",
+			0,
+		),
+		(
+			"setopt continueonerror; trap 'echo EXIT' EXIT; logout; echo after",
+			"",
+			"zsh:logout:1: not login shell\n",
+			1,
+		),
+		(
+			"(trap 'echo SUB' EXIT; setopt continueonerror; logout; echo in); echo st=$?",
+			"st=1\n",
+			"zsh:logout:1: not login shell\n",
+			0,
+		),
+		(
+			"trap 'echo EXIT:$?' EXIT; echo ${x?}; echo after",
+			"EXIT:1\n",
+			"zsh:1: x: parameter not set\n",
+			1,
+		),
+		(
+			"trap 'echo EXIT' EXIT; eval logout; echo after",
+			"after\nEXIT\n",
+			"(eval):logout:1: not login shell\n",
+			0,
+		),
+		("(trap 'echo SUB' EXIT; false; echo in); echo st=$?", "in\nSUB\nst=0\n", "", 0),
+	] {
+		let (o, e, s) = zsh(src);
+		assert_eq!((o.as_str(), e.as_str(), s), (out, err, st), "{src}");
+	}
+}
+
+/// A script file ends in zsh's `loop`, whose `zexit` clears the error
+/// before it runs the `EXIT` trap: the trap runs after the error that ends
+/// the script, and under `continueonerror` the script goes on. A subshell
+/// in it still drops its own trap. Expected from `zsh -f /tmp/pz/s.zsh`.
+#[test]
+fn an_error_that_ends_a_script_file_runs_its_exit_trap() {
+	for (src, out, err, st) in [
+		(
+			"trap 'echo EXIT:$?' EXIT\nlogout\necho after\n",
+			"EXIT:1\n",
+			"/tmp/pz/s.zsh:logout:2: not login shell\n",
+			1,
+		),
+		(
+			"trap 'echo EXIT:$?' EXIT\nbreak\necho after\n",
+			"EXIT:1\n",
+			"/tmp/pz/s.zsh:break:2: not in while, until, select, or repeat loop\n",
+			1,
+		),
+		(
+			"setopt continueonerror\ntrap 'echo EXIT:$?' EXIT\nlogout\necho after:$?\n",
+			"after:1\nEXIT:0\n",
+			"/tmp/pz/s.zsh:logout:3: not login shell\n",
+			0,
+		),
+		(
+			"trap 'echo EXIT:$?' EXIT\n(trap 'echo SUB' EXIT; logout; echo in)\necho st=$?\n",
+			"st=1\nEXIT:0\n",
+			"/tmp/pz/s.zsh:logout:2: not login shell\n",
+			0,
+		),
+		(
+			"trap 'echo EXIT:$?' EXIT\nbye 1/0\necho after\n",
+			"EXIT:0\n",
+			"/tmp/pz/s.zsh:2: division by zero\n",
+			0,
+		),
+	] {
+		let init = ShellInit { mode: ModeId::Zsh, argv0: "zsh".into(), ..skeleton_init(&[]) };
+		let mut rig = Rig::new(FakeHost::new(), init);
+		let script = Script {
+			origin: crate::bash::event::Origin::File("/tmp/pz/s.zsh".into()),
+			..Script::command(src.as_bytes().to_vec())
+		};
+		let s = rig.run(script, Fault::None);
+		let o = String::from_utf8_lossy(&rig.host.stdout.bytes()).into_owned();
+		let e = String::from_utf8_lossy(&rig.host.stderr.bytes()).into_owned();
+		assert_eq!((o.as_str(), e.as_str(), s), (out, err, st), "{src}");
+	}
+}
+
+/// A `.` file that an error ends returns 126 (zsh `bin_dot`: `128 -
+/// SOURCE_ERROR`), and the caller goes on; a file that ends otherwise
+/// returns its last status or its `return`'s. A file not found is 127.
+#[test]
+fn a_dot_file_that_an_error_ends_returns_126() {
+	for (src, out, err, st) in [
+		(
+			"echo 'logout; echo in' > /tmp/pz/lo.zsh; . /tmp/pz/lo.zsh; echo st=$?",
+			"st=126\n",
+			"/tmp/pz/lo.zsh:logout:1: not login shell\n",
+			0,
+		),
+		(
+			"echo 'echo $((1/0)); echo in' > /tmp/pz/lo.zsh; source /tmp/pz/lo.zsh; echo st=$?",
+			"st=126\n",
+			"/tmp/pz/lo.zsh:1: division by zero\n",
+			0,
+		),
+		(
+			"echo 'return 1/0; echo in' > /tmp/pz/lo.zsh; . /tmp/pz/lo.zsh; echo st=$?",
+			"st=126\n",
+			"/tmp/pz/lo.zsh:1: division by zero\n",
+			0,
+		),
+		("echo 'false' > /tmp/pz/lo.zsh; . /tmp/pz/lo.zsh; echo st=$?", "st=1\n", "", 0),
+		("echo 'return 3; echo in' > /tmp/pz/lo.zsh; . /tmp/pz/lo.zsh; echo st=$?", "st=3\n", "", 0),
+		(
+			"f() { . /tmp/pz/nosuch.zsh; echo in:$?; }; f; echo st=$?",
+			"in:127\nst=0\n",
+			"f:.: no such file or directory: /tmp/pz/nosuch.zsh\n",
+			0,
+		),
+	] {
+		let (o, e, s) = zsh(src);
+		assert_eq!((o.as_str(), e.as_str(), s), (out, err, st), "{src}");
+	}
+}
+
+/// The argument of `exit`, `bye`, `logout`, `return`, `break` and
+/// `continue` is zsh arithmetic (`mathevali`): a bad one is reported in
+/// zsh's words, without the builtin's name, and reads as 0 with the error
+/// set. `exit` then leaves with 0 (`zexit` clears the error and the `EXIT`
+/// trap runs; a function's own `EXIT` trap does not); a rejected `logout`,
+/// `break` or `continue` abandons the line with 1, printing nothing more;
+/// `return` in a function returns 0 and abandons the caller's line.
+/// `exit 300` leaves `$?` 300 in the `EXIT` trap and the shell's status
+/// 44.
+#[test]
+fn exit_family_arguments_are_zsh_arithmetic() {
+	for (src, out, err, st) in [
+		("trap 'echo EXIT:$?' EXIT; bye 1/0; echo after", "EXIT:0\n", "zsh:1: division by zero\n", 0),
+		(
+			"trap 'echo EXIT:$?' EXIT; exit 1/0; echo after",
+			"EXIT:0\n",
+			"zsh:1: division by zero\n",
+			0,
+		),
+		(
+			"setopt login; trap 'echo EXIT:$?' EXIT; logout 1/0; echo after",
+			"EXIT:0\n",
+			"zsh:1: division by zero\n",
+			0,
+		),
+		("trap 'echo EXIT:$?' EXIT; logout 1/0; echo after", "", "zsh:1: division by zero\n", 1),
+		(
+			"trap 'echo EXIT:$?' EXIT; return 1/0; echo after",
+			"EXIT:0\n",
+			"zsh:1: division by zero\n",
+			0,
+		),
+		("f() { return 1/0; echo in; }; f; echo after", "", "f: division by zero\n", 0),
+		("for i in 1; do break 1/0; echo in; done; echo after", "", "zsh:1: division by zero\n", 1),
+		(
+			"for i in 1 2; do continue 1/0; echo in; done; echo after",
+			"",
+			"zsh:1: division by zero\n",
+			1,
+		),
+		("(exit 1/0); echo st=$?", "st=0\n", "zsh:1: division by zero\n", 0),
+		(
+			"trap 'echo EXIT:$?' EXIT; eval 'exit 1/0'; echo after",
+			"EXIT:0\n",
+			"(eval):1: division by zero\n",
+			0,
+		),
+		(
+			"trap 'echo EXIT:$?' EXIT; f() { trap 'echo F:$?' EXIT; exit 1/0; }; f; echo after",
+			"EXIT:0\n",
+			"f: division by zero\n",
+			0,
+		),
+		(
+			"bye 'x='; echo after",
+			"",
+			"zsh:1: bad math expression: operand expected at end of string\n",
+			0,
+		),
+		("trap 'echo EXIT:$?' EXIT; exit 300", "EXIT:300\n", "", 44),
+		("f() { exit 300; }; trap 'echo EXIT:$?' EXIT; f", "EXIT:300\n", "", 44),
+		("(exit 300); echo st=$?", "st=44\n", "", 0),
+		("echo $(exit 300) st=$?", "st=44\n", "", 0),
+		("trap 'echo EXIT:$?' EXIT; exit -1", "EXIT:-1\n", "", 255),
+		("trap 'echo EXIT:$?' EXIT; return -1", "EXIT:-1\n", "", 255),
+	] {
+		let (o, e, s) = zsh(src);
+		assert_eq!((o.as_str(), e.as_str(), s), (out, err, st), "{src}");
+	}
+}
+
+/// zsh `exectry` keeps the error (`errflag`, `TRY_BLOCK_ERROR`) apart
+/// from `retflag`, `breaks` and a pending `exit`: the always-list runs with
+/// the error cleared and `TRY_BLOCK_ERROR` 1, then the error is set again
+/// unless the always-list made it 0, and the `return`, `break` or `exit`
+/// goes on beside it. `TRY_BLOCK_ERROR` is a number: it reads what was
+/// assigned, also outside any always-list (-1 until then). An always-list
+/// that ends early drops its own error and keeps a pending `return` or
+/// `exit`; `$?` after it is the try-list's. A `return` outside functions
+/// and `.` files, and an `exit` still pending when the functions are done,
+/// leave at once (`zexit`): no always-list runs.
+#[test]
+fn an_always_list_keeps_an_error_apart_from_return_and_exit() {
+	for (src, out, err, st) in [
+		(
+			"f(){ { bye 1/0; } always { print err=$TRY_BLOCK_ERROR; }; }; f; print after:$?",
+			"err=1\n",
+			"f: division by zero\n",
+			0,
+		),
+		(
+			"f(){ { exit 1/0; } always { print err=$TRY_BLOCK_ERROR; }; }; f; print after:$?",
+			"err=1\n",
+			"f: division by zero\n",
+			0,
+		),
+		(
+			"f(){ trap 'print FEXIT' EXIT; { bye 1/0; } always { TRY_BLOCK_ERROR=0; }; }; f; print \
+			 after:$?",
+			"FEXIT\n",
+			"f: division by zero\n",
+			0,
+		),
+		(
+			"f(){ trap 'print FEXIT' EXIT; { bye 1/0; } always { print e=$TRY_BLOCK_ERROR; }; print \
+			 inside; }; f; print after:$?",
+			"e=1\n",
+			"f: division by zero\n",
+			0,
+		),
+		(
+			"trap 'print TEXIT:$?' EXIT; f(){ trap 'print FEXIT' EXIT; { exit 1/0; } always { \
+			 TRY_BLOCK_ERROR=0; }; }; f; print after:$?",
+			"FEXIT\nTEXIT:0\n",
+			"f: division by zero\n",
+			0,
+		),
+		(
+			"f(){ { exit 4; } always { TRY_BLOCK_ERROR=1; print e=$TRY_BLOCK_ERROR; }; print inside; \
+			 }; trap 'print TEXIT:$?' EXIT; f; print after:$?",
+			"e=1\nTEXIT:4\n",
+			"",
+			4,
+		),
+		(
+			"f(){ { { bye 1/0; } always { print e1=$TRY_BLOCK_ERROR; TRY_BLOCK_ERROR=0; }; } always \
+			 { print e2=$TRY_BLOCK_ERROR; }; }; trap 'print TEXIT:$?' EXIT; f; print after:$?",
+			"e1=1\ne2=0\nTEXIT:0\n",
+			"f: division by zero\n",
+			0,
+		),
+		(
+			"f(){ { bye 1/0; } always { g(){ trap 'print GEXIT' EXIT; print g; }; g; }; }; f; print \
+			 after",
+			"g\nGEXIT\n",
+			"f: division by zero\n",
+			0,
+		),
+		(
+			"f(){ { return 1/0; } always { TRY_BLOCK_ERROR=0; }; print inside; }; f; print outside:$?",
+			"outside:1\n",
+			"f: division by zero\n",
+			0,
+		),
+		(
+			"f(){ { return 1/0; } always { print in=$TRY_BLOCK_ERROR; }; print inside; }; f; print \
+			 outside:$?",
+			"in=1\n",
+			"f: division by zero\n",
+			1,
+		),
+		(
+			"f(){ { { return 1/0; } always { print in1=$TRY_BLOCK_ERROR; }; } always { print \
+			 in2=$TRY_BLOCK_ERROR; TRY_BLOCK_ERROR=0; }; print inside; }; f; print outside:$?",
+			"in1=1\nin2=1\noutside:1\n",
+			"f: division by zero\n",
+			0,
+		),
+		(
+			"f(){ { { return 1/0; } always { print in1=$TRY_BLOCK_ERROR; TRY_BLOCK_ERROR=0; }; print \
+			 mid; } always { print in2=$TRY_BLOCK_ERROR; }; print inside; }; f; print outside:$?",
+			"in1=1\nin2=0\noutside:1\n",
+			"f: division by zero\n",
+			0,
+		),
+		(
+			"f(){ { return 3; } always { TRY_BLOCK_ERROR=1; }; print inside; }; f; print outside:$?",
+			"",
+			"",
+			3,
+		),
+		(
+			"for i in 1 2; do { break; } always { TRY_BLOCK_ERROR=1; }; print in$i; done; print \
+			 outside:$?",
+			"",
+			"",
+			0,
+		),
+		(
+			"{ print a } always { TRY_BLOCK_ERROR=5; print v=$TRY_BLOCK_ERROR }; print d",
+			"a\nv=5\n",
+			"",
+			0,
+		),
+		(
+			"print out=$TRY_BLOCK_ERROR; TRY_BLOCK_ERROR=3; print now=$TRY_BLOCK_ERROR; { true } \
+			 always { print in=$TRY_BLOCK_ERROR }; print after=$TRY_BLOCK_ERROR",
+			"out=-1\nnow=3\nin=0\nafter=3\n",
+			"",
+			0,
+		),
+		(
+			"print $TRY_BLOCK_INTERRUPT; { true } always { print $TRY_BLOCK_INTERRUPT }; \
+			 TRY_BLOCK_ERROR=3; print $TRY_BLOCK_INTERRUPT",
+			"-1\n0\n-1\n",
+			"",
+			0,
+		),
+		(
+			"f(){ { print $((1/0)); } always { print err=$TRY_BLOCK_ERROR; TRY_BLOCK_ERROR=0; }; \
+			 print inside; }; f; print outside:$?",
+			"err=1\ninside\noutside:0\n",
+			"f: division by zero\n",
+			0,
+		),
+		(
+			"{ print $((1/0)) } always { TRY_BLOCK_ERROR=0 }; print st=$?",
+			"st=1\n",
+			"zsh:1: division by zero\n",
+			0,
+		),
+		(
+			"f(){ { return 3; } always { print err=$TRY_BLOCK_ERROR; }; print inside; }; f; print \
+			 outside:$?",
+			"err=0\noutside:3\n",
+			"",
+			0,
+		),
+		(
+			"f(){ { exit 3; } always { print err=$TRY_BLOCK_ERROR; }; print inside; }; f; print \
+			 after:$?",
+			"err=0\n",
+			"",
+			3,
+		),
+		(
+			"f(){ { bye 2; } always { g(){ trap 'print GEXIT' EXIT; print g; }; g; }; }; f; print \
+			 after",
+			"g\nGEXIT\n",
+			"",
+			2,
+		),
+		("f(){ { return 3; } always { return 7; }; print no; }; f; print st=$?", "st=3\n", "", 0),
+		(
+			"f(){ { return 1/0; } always { return 7; }; }; f; print status=$?",
+			"",
+			"f: division by zero\n",
+			1,
+		),
+		(
+			"f(){ for i in 1; do { return 3; } always { break; }; done; print body; }; f; print \
+			 status=$?",
+			"status=3\n",
+			"",
+			0,
+		),
+		(
+			"trap 'print EXIT:$?' EXIT; f(){ { bye 7; } always { print $((1/0)); }; }; f",
+			"EXIT:7\n",
+			"f: division by zero\n",
+			7,
+		),
+		(
+			"f(){ trap 'print F:$?' EXIT; { bye 1/0; } always { print before=$TRY_BLOCK_ERROR; \
+			 TRY_BLOCK_ERROR=0; }; }; trap 'print G:$?' EXIT; f",
+			"before=1\nF:1\nG:0\n",
+			"f: division by zero\n",
+			0,
+		),
+		(
+			"{ true; } always { print $((1/0)); print no; }; print next:$?",
+			"next:0\n",
+			"zsh:1: division by zero\n",
+			0,
+		),
+		(
+			"f(){ { true; } always { print $((1/0)); print no; }; print inf:$?; }; f; print after:$?",
+			"inf:0\nafter:0\n",
+			"f: division by zero\n",
+			0,
+		),
+		("f(){ { true; } always { return 5; }; print no; }; f; print st=$?", "st=0\n", "", 0),
+		("f(){ { false; } always { return 5; }; }; f; print st=$?", "st=1\n", "", 0),
+		(
+			"f(){ { print $((1/0)); } always { break; }; }; for i in 1; do f; print inloop; done; \
+			 print end:$?",
+			"",
+			"f: division by zero\n",
+			1,
+		),
+		(
+			"f(){ { { return 3; } always { print $((1/0)); }; } always { print \
+			 outer:$TRY_BLOCK_ERROR; }; print no; }; f; print st=$?",
+			"outer:0\nst=3\n",
+			"f: division by zero\n",
+			0,
+		),
+		(
+			"f(){ { return 3; } always { { print $((1/0)); } always { print inner; }; print \
+			 after-inner; }; }; f; print st=$?",
+			"inner\nst=3\n",
+			"f: division by zero\n",
+			0,
+		),
+		(
+			"f(){ { false; } always { print $((1/0)); }; print inf:$?; }; f; print after:$?",
+			"inf:1\nafter:0\n",
+			"f: division by zero\n",
+			0,
+		),
+		(
+			"for i in 1 2; do { print $((1/0)); } always { continue; }; print body$i; done; print \
+			 end:$?",
+			"",
+			"zsh:1: division by zero\n",
+			1,
+		),
+		("f(){ { return 3; } always { TRY_BLOCK_ERROR=1; return 4; }; }; f; print st=$?", "", "", 3),
+		(
+			"f(){ while true; do { break; } always { return 4; }; done; print no; }; f; print st=$?",
+			"st=0\n",
+			"",
+			0,
+		),
+		(
+			"f(){ { return 3; } always { print $((1/0)); }; print no; }; f; print st=$?",
+			"st=3\n",
+			"f: division by zero\n",
+			0,
+		),
+		("{ return 2; } always { print A; }; print no", "", "", 2),
+		(
+			"trap 'print EXIT:$?' EXIT; g(){ bye 3; }; { g; } always { print A; }; print no",
+			"EXIT:3\n",
+			"",
+			3,
+		),
+		(
+			"setopt errexit; trap 'print Z' ZERR; trap 'print EXIT:$?' EXIT; return 3; print no",
+			"EXIT:3\n",
+			"",
+			3,
+		),
+		(
+			"trap 'print EXIT:$?' EXIT; { return 1/0; } always { print A; }; print no",
+			"EXIT:0\n",
+			"zsh:1: division by zero\n",
+			0,
+		),
+		(
+			"trap 'print EXIT:$?' EXIT; { eval 'return 2'; } always { print A; }; print no",
+			"EXIT:2\n",
+			"",
+			2,
+		),
+		(
+			"trap 'print EXIT:$?' EXIT; g(){ exit 3; }; for i in 1; do { g; } always { print A; }; \
+			 done; print no",
+			"EXIT:3\n",
+			"",
+			3,
+		),
+		(
+			"trap 'print EXIT:$?' EXIT; g(){ bye 3; }; { { g; } always { print A; }; } always { \
+			 print B; }; print no",
+			"EXIT:3\n",
+			"",
+			3,
+		),
+		(
+			"trap 'print EXIT:$?' EXIT; f(){ return 2; }; { f; return 4; } always { print A; }; \
+			 print no",
+			"EXIT:4\n",
+			"",
+			4,
+		),
+		(
+			"trap 'print EXIT:$?' EXIT; g(){ bye 3; }; f(){ { g; } always { print A; }; print nof; \
+			 }; f; print no",
+			"A\nEXIT:3\n",
+			"",
+			3,
+		),
+	] {
+		let (o, e, s) = zsh(src);
+		assert_eq!((o.as_str(), e.as_str(), s), (out, err, st), "{src}");
+	}
+}
+
+/// zsh `execlist` under `errexit`: the failed command's own list exits the
+/// shell while the error is set, so in a `.` file no always-list, `ZERR`
+/// or `EXIT` trap runs and `bin_dot` never returns its 126 (status 1).
+/// An error that leaves `$?` 0 (`return 1/0`) ends the `.` file instead,
+/// and `errexit` then applies to its 126. Controls: a condition (`||`,
+/// `if`, a function called in one) keeps `errexit` off in the file, which
+/// returns 126; `errreturn` returns 126; without `errexit` the caller goes
+/// on; a file that ends with `false` is no error.
+#[test]
+fn under_errexit_an_error_in_a_dot_file_exits_at_once() {
+	for (src, out, err, st) in [
+		(
+			"echo 'print $((1/0)); echo in' > /tmp/pz/lo.zsh; setopt errexit; trap 'echo EXIT:$?' \
+			 EXIT; . /tmp/pz/lo.zsh; echo after",
+			"",
+			"/tmp/pz/lo.zsh:1: division by zero\n",
+			1,
+		),
+		(
+			"echo 'print $((1/0)); echo in' > /tmp/pz/lo.zsh; setopt errexit; . /tmp/pz/lo.zsh; echo \
+			 after",
+			"",
+			"/tmp/pz/lo.zsh:1: division by zero\n",
+			1,
+		),
+		(
+			"echo 'print $((1/0)); echo in' > /tmp/pz/lo.zsh; setopt errexit; f() { . \
+			 /tmp/pz/lo.zsh; echo f; }; f; echo after:$?",
+			"",
+			"/tmp/pz/lo.zsh:1: division by zero\n",
+			1,
+		),
+		(
+			"echo 'print $((1/0)); echo in' > /tmp/pz/lo.zsh; setopt errexit; trap 'echo Z' ZERR; . \
+			 /tmp/pz/lo.zsh; echo after",
+			"",
+			"/tmp/pz/lo.zsh:1: division by zero\n",
+			1,
+		),
+		(
+			"echo 'print $((1/0)); echo in' > /tmp/pz/lo.zsh; setopt errexit; eval '. \
+			 /tmp/pz/lo.zsh'; echo after",
+			"",
+			"/tmp/pz/lo.zsh:1: division by zero\n",
+			1,
+		),
+		(
+			"echo '{ print $((1/0)) } always { echo A }' > /tmp/pz/lo.zsh; setopt errexit; trap \
+			 'echo EXIT' EXIT; . /tmp/pz/lo.zsh; echo after",
+			"",
+			"/tmp/pz/lo.zsh:1: division by zero\n",
+			1,
+		),
+		(
+			"echo 'g() { print $((1/0)); }; g; echo in' > /tmp/pz/lo.zsh; setopt errexit; . \
+			 /tmp/pz/lo.zsh; echo after",
+			"",
+			"g: division by zero\n",
+			1,
+		),
+		(
+			"echo 'print $((1/0)); echo in' > /tmp/pz/lo.zsh; setopt errexit; . /tmp/pz/lo.zsh || \
+			 echo cond:$?; echo after",
+			"cond:126\nafter\n",
+			"/tmp/pz/lo.zsh:1: division by zero\n",
+			0,
+		),
+		(
+			"echo 'print $((1/0)); echo in' > /tmp/pz/lo.zsh; setopt errexit; if . /tmp/pz/lo.zsh; \
+			 then echo yes; else echo no:$?; fi",
+			"no:126\n",
+			"/tmp/pz/lo.zsh:1: division by zero\n",
+			0,
+		),
+		(
+			"echo 'print $((1/0)); echo in' > /tmp/pz/lo.zsh; setopt errexit; eval '. \
+			 /tmp/pz/lo.zsh' || echo c:$?; echo after",
+			"c:126\nafter\n",
+			"/tmp/pz/lo.zsh:1: division by zero\n",
+			0,
+		),
+		(
+			"echo 'print $((1/0)); echo in' > /tmp/pz/lo.zsh; setopt errexit; f() { . \
+			 /tmp/pz/lo.zsh; echo f:$?; }; f || echo c; echo after",
+			"f:126\nafter\n",
+			"/tmp/pz/lo.zsh:1: division by zero\n",
+			0,
+		),
+		(
+			"echo 'print $((1/0)); echo in' > /tmp/pz/lo.zsh; setopt errreturn; f() { . \
+			 /tmp/pz/lo.zsh; echo f; }; f; echo after:$?",
+			"",
+			"/tmp/pz/lo.zsh:1: division by zero\n",
+			126,
+		),
+		(
+			"echo 'print $((1/0)); echo in' > /tmp/pz/lo.zsh; trap 'echo EXIT:$?' EXIT; . \
+			 /tmp/pz/lo.zsh; echo after:$?",
+			"after:126\nEXIT:0\n",
+			"/tmp/pz/lo.zsh:1: division by zero\n",
+			0,
+		),
+		(
+			"echo false > /tmp/pz/lo.zsh; setopt errexit; trap 'echo EXIT:$?' EXIT; . \
+			 /tmp/pz/lo.zsh; echo after",
+			"EXIT:1\n",
+			"",
+			1,
+		),
+		(
+			"print -l 'f() { return 1/0; }; f' 'print inbad' > /tmp/pz/ret.zsh; setopt errexit; trap \
+			 'print EXIT:$?' EXIT; . /tmp/pz/ret.zsh; print after",
+			"EXIT:126\n",
+			"f: division by zero\n",
+			126,
+		),
+		(
+			"print -l 'return 1/0' 'print inbad' > /tmp/pz/topret.zsh; setopt errexit; trap 'print \
+			 EXIT:$?' EXIT; . /tmp/pz/topret.zsh; print after",
+			"EXIT:126\n",
+			"/tmp/pz/topret.zsh:1: division by zero\n",
+			126,
+		),
+		(
+			"print -l 'f() { return 1/0; }; f' 'print inbad' > /tmp/pz/ret.zsh; setopt errexit; f(){ \
+			 . /tmp/pz/ret.zsh; print f:$?; }; f; print after:$?",
+			"",
+			"f: division by zero\n",
+			126,
+		),
+		(
+			"print -l 'f() { return 1/0; }; f' 'print inbad' > /tmp/pz/ret.zsh; setopt errexit; trap \
+			 'print Z' ZERR; . /tmp/pz/ret.zsh; print after",
+			"Z\n",
+			"f: division by zero\n",
+			126,
+		),
+	] {
+		let (o, e, s) = zsh(src);
+		assert_eq!((o.as_str(), e.as_str(), s), (out, err, st), "{src}");
+	}
+}
+
+/// zsh `execlist` under `errexit` runs the `EXIT` trap in effect, then
+/// `realexit`: inside a function that is the function's own, if it set
+/// one (`starttrapscope` keeps the shell's away while a function runs),
+/// so the shell's `EXIT` trap does not run. Controls: the function's own
+/// trap runs; a subshell's status and the top level's own `false` exit
+/// through the shell's trap; a function in a condition does not exit.
+#[test]
+fn under_errexit_a_function_runs_only_its_own_exit_trap() {
+	for (src, out, err, st) in [
+		("setopt errexit; trap 'print EXIT:$?' EXIT; f(){ return 3; }; f; print after", "", "", 3),
+		("setopt errexit; trap 'print EXIT:$?' EXIT; f(){ false; }; f; print after", "", "", 1),
+		(
+			"setopt errexit; trap 'print EXIT:$?' EXIT; f(){ false; print no; }; f; print after",
+			"",
+			"",
+			1,
+		),
+		("setopt errexit; trap 'print EXIT:$?' EXIT; f(){ return 3; }; f", "", "", 3),
+		(
+			"print -l 'f() { return 3; }; f' 'print inbad:$?' > /tmp/pz/ret3.zsh; setopt errexit; \
+			 trap 'print EXIT:$?' EXIT; . /tmp/pz/ret3.zsh; print after",
+			"",
+			"",
+			3,
+		),
+		(
+			"setopt errexit; trap 'print EXIT:$?' EXIT; f(){ return 3; }; f || print alt; g(){ f; \
+			 print g; }; g; print after",
+			"alt\n",
+			"",
+			3,
+		),
+		(
+			"setopt errexit; trap 'print Z' ZERR; trap 'print EXIT:$?' EXIT; f(){ return 3; }; f; \
+			 print after",
+			"Z\n",
+			"",
+			3,
+		),
+		(
+			"setopt errexit; trap 'print EXIT:$?' EXIT; f(){ false; }; { f; } always { print A; }; \
+			 print no",
+			"",
+			"",
+			1,
+		),
+		(
+			"setopt errexit; trap 'print EXIT:$?' EXIT; f(){ { false; } always { print A; }; }; f; \
+			 print no",
+			"",
+			"",
+			1,
+		),
+		(
+			"setopt errexit; trap 'print EXIT:$?' EXIT; f(){ trap 'print FX' EXIT; g; }; g(){ false; \
+			 }; f; print no",
+			"",
+			"",
+			1,
+		),
+		("setopt errexit; trap 'print EXIT:$?' EXIT; f(){ return 3; }; eval f; print no", "", "", 3),
+		(
+			"setopt errexit; trap 'print EXIT:$?' EXIT; f(){ g(){ return 4; }; g; }; f; print no",
+			"",
+			"",
+			4,
+		),
+		("setopt errexit; TRAPEXIT(){ print TE:$?; }; f(){ false; }; f; print no", "", "", 1),
+		(
+			"setopt errexit; trap 'print EXIT:$?' EXIT; f(){ trap 'print FX:$?' EXIT; false; }; f; \
+			 print after",
+			"FX:1\n",
+			"",
+			1,
+		),
+		(
+			"setopt errexit; trap 'print EXIT:$?' EXIT; f(){ trap 'print FX:$?' EXIT; return 5; }; \
+			 f; print no",
+			"FX:5\n",
+			"",
+			5,
+		),
+		(
+			"setopt errexit; trap 'print EXIT:$?' EXIT; f(){ false; }; ( f ); print no:$?",
+			"EXIT:1\n",
+			"",
+			1,
+		),
+		(
+			"setopt errexit; trap 'print EXIT:$?' EXIT; f(){ false; }; f && print y; print after:$?",
+			"after:1\nEXIT:0\n",
+			"",
+			0,
+		),
+		("setopt errexit; trap 'print EXIT:$?' EXIT; false; print after", "EXIT:1\n", "", 1),
+	] {
+		let (o, e, s) = zsh(src);
+		assert_eq!((o.as_str(), e.as_str(), s), (out, err, st), "{src}");
+	}
 }

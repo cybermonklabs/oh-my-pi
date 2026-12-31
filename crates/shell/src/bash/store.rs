@@ -1877,6 +1877,11 @@ pub enum MiscKey {
 	/// bash: `SIGCHLD` trap runs owed but held until the next caught signal
 	/// (decimal, `VprocRare::chld_held`); absent when zero.
 	ChldHeld,
+	/// zsh `ttyctl -f` froze the terminal modes (zsh's `ttyfrozen`;
+	/// `Record::Misc` `1`; absent: not frozen): the shell keeps its own
+	/// modes when a foreground job ends or the line editor reads them again
+	/// (`crate::bash::vm::jobctl::tty_frozen`).
+	ZshTtyFrozen,
 }
 
 crate::bash::packed_names::packed_names!(MiscKey);
@@ -1969,7 +1974,8 @@ impl MiscKey {
 			| Self::ZshMathFuncs
 			| Self::ZshPathChecked
 			| Self::Profile
-			| Self::HeldIgnored => true,
+			| Self::HeldIgnored
+			| Self::ZshTtyFrozen => true,
 		}
 	}
 }

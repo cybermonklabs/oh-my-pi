@@ -262,7 +262,8 @@ fn with_display(
 		if r.is_some_and(|r| r.setterm) || !tty.raw {
 			let flow =
 				state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Flowcontrol).unwrap_or(true);
-			tty.zsetterm(k, cx, flow);
+			let frozen = crate::bash::vm::jobctl::tty_frozen(cx.store, vp);
+			tty.zsetterm(k, cx, flow, frozen);
 		}
 		tty.put(&out);
 	}

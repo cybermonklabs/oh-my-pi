@@ -545,6 +545,25 @@ pub struct VprocZsh {
 	/// [`Self::exit_pending`] once the functions have returned).
 	#[serde(default)]
 	pub exit_from_function: bool,
+	/// zsh's error (`errflag`) that a bad argument of `exit`, `bye` or
+	/// `logout` set inside a function, while the functions return for the
+	/// pending `exit`: their `EXIT` traps do not run (`dotrapargs` returns
+	/// while it is set) until `zexit` clears it for the shell's own. An
+	/// always-list runs with it cleared (zsh `exectry`; the try record keeps
+	/// it, [`LoopKind::Try`]).
+	#[serde(default)]
+	pub exit_error:         bool,
+	/// zsh's error (`errflag`) beside `retflag` after a `return` with a bad
+	/// argument: set by the builtin, taken when the return starts. An
+	/// always-list in the way runs with `TRY_BLOCK_ERROR` 1, and the return
+	/// goes on after it; with the error left, the caller's command line is
+	/// abandoned too.
+	#[serde(default)]
+	pub return_error:       bool,
+	/// zsh's `try_errflag` outside any always-list (`TRY_BLOCK_ERROR`): -1
+	/// (`None`) until assigned there.
+	#[serde(default)]
+	pub try_errflag:        Option<i64>,
 	/// zsh's `lastmathval`: the value of the last arithmetic evaluation,
 	/// which a user math function returns (zsh `callmathfunc`).
 	#[serde(default)]
@@ -609,6 +628,9 @@ impl VprocZsh {
 			&& self.curses.is_none()
 			&& self.zexit.is_none()
 			&& !self.exit_from_function
+			&& !self.exit_error
+			&& !self.return_error
+			&& self.try_errflag.is_none()
 			&& self.last_math.is_none()
 			&& self.glob_hook.is_none()
 			&& !self.in_place
@@ -2605,22 +2627,27 @@ pub enum LoopKind {
 	/// zsh `{ try-list } always { always-list }`: not a loop (`break` and
 	/// `continue` counts skip it). [`LoopRec::exit`] is the pc of the
 	/// always-list, [`LoopRec::cont`] the pc after it, [`LoopRec::status`]
-	/// the try-list's status once the always-list runs.
+	/// the try-list's status once the always-list runs (zsh `exectry`'s
+	/// `endval`: 1 for an error that left it 0).
 	Try {
 		/// The always-list is running.
 		always:  bool,
-		/// What ended the try-list early: resumed after the always-list.
+		/// What else ended the try-list early (`retflag`, `breaks`, a
+		/// pending `exit`): resumed after the always-list.
 		pending: Option<TryEnd>,
+		/// zsh's `try_errflag` (`TRY_BLOCK_ERROR` in the always-list): 1
+		/// when an error (`errflag`) ended the try-list, else 0. The
+		/// always-list runs with the error cleared; after it the error is
+		/// set again unless this is 0, apart from `pending`.
+		error:   i64,
 	},
 }
 
-/// How a zsh try-list ended early (zsh `exectry`: the `errflag`,
+/// What, beside an error, ended a zsh try-list early (zsh `exectry`: the
 /// `retflag`, `breaks`/`contflag` and pending `exit` it saves around the
 /// always-list).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TryEnd {
-	/// An error (`errflag`): `TRY_BLOCK_ERROR` is 1 in the always-list.
-	Error,
 	/// `return n`.
 	Return(i32),
 	/// `break n` / `continue n`: the loop levels still to leave.

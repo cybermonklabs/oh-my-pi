@@ -3119,7 +3119,13 @@ impl Shell {
 						continue;
 					}
 				}
-				let p = self.procs.remove(i);
+				let mut p = self.procs.remove(i);
+				// zsh keeps `$?` a whole `int` to the end (`exit 300`: the
+				// EXIT trap sees 300); the parent sees the process's exit
+				// status, its low 8 bits (`(exit 300)` is 44).
+				if p.mode.dialect() == Dialect::Zsh {
+					p.status &= 0xff;
+				}
 				self.k.trace_sources.remove(&p.vpid);
 				self.k.trace_unit_origins.remove(&p.vpid);
 				jobctl::forget_vproc(&mut self.k, p.vpid);

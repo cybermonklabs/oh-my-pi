@@ -42,7 +42,7 @@ use crate::bash::{
 	ids::{Dialect, JobId, Platform, Vpid},
 	ir::{Opcode, Unit},
 	signal::{SigTarget, Signal},
-	store::{KeyBuf, MiscKey, OptId, TrapKey},
+	store::{Key, KeyBuf, MiscKey, OptId, StateStore, TrapKey},
 	term::{SetWhen, TermFlag, Termios},
 	zshopt::ZshOpt,
 };
@@ -1023,10 +1023,9 @@ pub fn stopped_current(vp: &mut Vproc, number: u32) {
 /// that stopped (`stopped`) keeps the modes it left for `fg`, and the
 /// shell's are put back; after a finished foreground job the shell adopts
 /// the modes it left (zsh `gettyinfo(&shttyinfo)`: `stty` changes stay),
-/// except while the line editor is active (`editing`: zsh's `!zleactive`,
-/// the terminal is in the editor's modes then).
+/// unless it keeps its own (`keep`, [`keeps_modes`]).
 /// The shell's own commands are the foreground job again.
-pub fn reclaim(k: &mut Kernel, cx: &mut Cx<'_>, stopped: Option<Vpid>, editing: bool) {
+pub fn reclaim(k: &mut Kernel, cx: &mut Cx<'_>, stopped: Option<Vpid>, keep: bool) {
 	k.jobctl.fg = k.jobctl.root;
 	let (Some(h), Some(pgrp)) = (k.jobctl.handle, k.jobctl.pgrp) else {
 		return;
@@ -1047,7 +1046,7 @@ pub fn reclaim(k: &mut Kernel, cx: &mut Cx<'_>, stopped: Option<Vpid>, editing: 
 				let _ = term.set_attrs(h, modes, SetWhen::Drain);
 			}
 		},
-		None if editing => {},
+		None if keep => {},
 		None => {
 			if let Ok(modes) = term.attrs(h) {
 				k.jobctl.modes = Some(modes);
@@ -1112,7 +1111,8 @@ pub fn fg_done(
 		return;
 	}
 	take_group(k, vp.vpid);
-	reclaim(k, cx, None, super::zle::active(vp));
+	let keep = keeps_modes(cx, vp);
+	reclaim(k, cx, None, keep);
 	match killed {
 		Some(Signal::Int) => notice(k, vp, b"\n"),
 		Some(Signal::Pipe) | None => {},
@@ -1156,7 +1156,8 @@ pub fn job_done(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, vpid: Vpid) {
 		return;
 	};
 	if k.jobctl.fg == Some(vpid) {
-		reclaim(k, cx, None, super::zle::active(vp));
+		let keep = keeps_modes(cx, vp);
+		reclaim(k, cx, None, keep);
 		// bash: a job a signal killed (`Job::signal`, set as it ends), not one
 		// that exited with 128 + a signal's number (an exit with 130 prints
 		// no newline). zsh mode still reads the status.
@@ -1545,6 +1546,23 @@ pub const fn shell_modes(k: &Kernel) -> Option<&Termios> {
 /// line editor).
 pub fn set_shell_modes(k: &mut Kernel, modes: Termios) {
 	k.jobctl.modes = Some(modes);
+}
+
+/// Whether `ttyctl -f` froze the terminal modes in `vp` (zsh `ttyfrozen`,
+/// [`MiscKey::ZshTtyFrozen`]): the shell then keeps its own modes (zsh
+/// `shttyinfo`) when a foreground job ends ([`reclaim`]) and when the line
+/// editor reads them again after `zle -I` (zsh `zsetterm`'s
+/// `fetchttyinfo`). A store that cannot be read reads as not frozen.
+pub fn tty_frozen(store: &mut dyn StateStore, vp: &Vproc) -> bool {
+	state::record(store, vp, Key::Misc(MiscKey::ZshTtyFrozen)).is_ok_and(|r| r.is_some())
+}
+
+/// Whether the shell keeps its own terminal modes after a finished
+/// foreground job of `vp` (zsh `update_job`'s `!ttyfrozen && !zleactive`):
+/// while the line editor is active (the terminal is in the editor's modes
+/// then) or the modes are frozen ([`tty_frozen`]).
+fn keeps_modes(cx: &mut Cx<'_>, vp: &Vproc) -> bool {
+	super::zle::active(vp) || tty_frozen(cx.store, vp)
 }
 
 /// The terminal `read -k`/`-q` reads keys from (zsh `bin_read`): a `zpty`
