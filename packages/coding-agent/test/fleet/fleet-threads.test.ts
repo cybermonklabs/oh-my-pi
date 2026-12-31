@@ -870,3 +870,219 @@ describe("composer address", () => {
 		},
 	);
 });
+
+describe("card index", () => {
+	/** Reads of the cards' result details: a resumed session's older results are read back from its store. */
+	let reads = 0;
+	/** A result whose details count their reads, as a cold message's do. A class instance: shown as it is. */
+	class StoredResult {
+		readonly content = [{ type: "text" as const, text: "" }];
+		readonly #details: unknown;
+		constructor(details: unknown) {
+			this.#details = details;
+		}
+		get details(): unknown {
+			reads++;
+			return this.#details;
+		}
+	}
+	type Result = Parameters<ToolCall["updateResult"]>[0];
+
+	function settle(call: ToolCall, details: unknown): ToolCall {
+		call.updateResult(new StoredResult(details) as unknown as Result, false);
+		return call;
+	}
+	/** A backgrounded `bash` call's card: its result names job `jobId`. */
+	function jobCard(id: string, jobId: string): ToolCall {
+		return settle(new ToolCall({ id, name: "bash", args: { command: "cargo test" } }), { async: { jobId } });
+	}
+	function storedTaskCard(id: string, agents: readonly string[]): ToolCall {
+		const details: TaskToolDetails = {
+			projectAgentsDir: null,
+			results: [],
+			totalDurationMs: 0,
+			progress: agents.map(agent => progress(agent)),
+		};
+		return settle(new ToolCall({ id, name: "task", args: { tasks: [] } }), details);
+	}
+
+	/** A shown block: a tool card, or a message or reply view with none. */
+	interface Block {
+		readonly card?: ToolCall;
+	}
+	const message = (): Block => ({});
+
+	/** Fleet threads over `initial` blocks, with jobs `jobIds` running; counts reads from here on. */
+	function shown(
+		initial: readonly Block[],
+		jobIds: readonly string[],
+		sessions = new Map<string, ObservableSession>(),
+	) {
+		const blocks = signal<readonly Block[]>(initial);
+		const items = signal<readonly TrayItem[]>([]);
+		const jobs = jobManager(jobIds.map(id => job(id, "running")));
+		const threads = new FleetThreads<Block>({
+			items,
+			fleetJobs: signal<readonly TrayJob[]>([]),
+			observers: { getSession: id => sessions.get(id), onChange: () => () => {} },
+			jobs: () => jobs.manager,
+			transcript: blocks,
+			toolCall: block => block.card,
+			receipts: () => true,
+			record: () => {},
+			openableMentions: (refs, canOpenThread) => new Set([...refs].filter(canOpenThread)),
+			act: () => {},
+			isTangent: () => false,
+			runsElsewhere: () => false,
+			now: () => 10_000,
+		});
+		reads = 0;
+		return { threads, blocks, items };
+	}
+	const cards = (ids: readonly number[]) => ids.map(n => ({ card: jobCard(`call-${n}`, `bg_${n}`) }));
+	const openable = (threads: FleetThreads<Block>, ids: readonly number[]) =>
+		ids.filter(n => threads.canOpen(`bg_${n}`));
+
+	it("read no kept card's result again when the last block goes, or when a block goes and one comes", () => {
+		const six = cards([0, 1, 2, 3, 4, 5]);
+		const [seventh] = cards([6]);
+		const reply = message();
+		const { threads, blocks } = shown([...six, reply], ["bg_0", "bg_1", "bg_2", "bg_3", "bg_4", "bg_5", "bg_6"]);
+
+		// The reply view moves below a new message: it goes from the end, and comes back after the message.
+		blocks.set(six);
+		expect(reads).toBe(0);
+		blocks.set([...six, message(), reply]);
+		expect(reads).toBe(0);
+
+		// The last card goes: only its job loses its card.
+		blocks.set(six.slice(0, 5));
+		expect(reads).toBe(0);
+		expect(openable(threads, [0, 1, 2, 3, 4, 5])).toEqual([0, 1, 2, 3, 4]);
+
+		// A card goes and another comes in one change: only the new one is read.
+		blocks.set([...six.slice(0, 4), message(), seventh!]);
+		expect(reads).toBe(1);
+		expect(openable(threads, [0, 1, 2, 3, 4, 5, 6])).toEqual([0, 1, 2, 3, 6]);
+	});
+
+	it("read only the cards after a block that goes from the middle, and follow their results there", () => {
+		const six = cards([0, 1, 2, 3, 4, 5]);
+		const { threads, blocks } = shown(six, ["bg_0", "bg_1", "bg_2", "bg_3", "bg_4", "bg_5", "bg_9"]);
+		const rest = [...six.slice(0, 2), ...six.slice(3)];
+		blocks.set(rest);
+		expect(reads).toBe(3);
+		expect(openable(threads, [0, 1, 2, 3, 4, 5])).toEqual([0, 1, 3, 4, 5]);
+
+		// A moved card's new result moves its job; once the card goes, the job has no card left.
+		settle(six[3]!.card!, { async: { jobId: "bg_9" } });
+		expect(openable(threads, [3, 9])).toEqual([9]);
+		blocks.set(rest.filter(block => block !== six[3]));
+		expect(openable(threads, [3, 9])).toEqual([]);
+	});
+
+	it("unfold an agent at the task card that comes after a removed first card with its call id", () => {
+		const sessions = new Map<string, ObservableSession>([
+			[
+				"UxPhone",
+				{
+					id: "UxPhone",
+					kind: "subagent",
+					label: "UxPhone",
+					status: "active",
+					lastUpdate: 0,
+					parentToolCallId: "call-1",
+				},
+			],
+		]);
+		const first = storedTaskCard("call-1", ["UxPhone"]);
+		const reply = message();
+		const { threads, blocks, items } = shown([{ card: first }, reply], [], sessions);
+		items.set([agentItem("UxPhone", "running")]);
+		const chips = () => threads.mentions("agent://UxPhone is done")?.marks.length ?? 0;
+		expect(chips()).toBe(1);
+
+		// The card goes: nothing unfolds the agent, so its mention is no chip.
+		blocks.set([reply]);
+		expect(threads.canOpen("UxPhone")).toBe(false);
+		expect(chips()).toBe(0);
+
+		// The call's card comes again, drawn anew: the agent unfolds at the new card.
+		const again = storedTaskCard("call-1", ["UxPhone"]);
+		const firstToggle = vi.spyOn(first, "toggle");
+		const againToggle = vi.spyOn(again, "toggle");
+		blocks.set([reply, { card: again }]);
+		expect(chips()).toBe(1);
+		expect(threads.open("UxPhone")).toBe(true);
+		expect(againToggle).toHaveBeenCalled();
+		expect(firstToggle).not.toHaveBeenCalled();
+	});
+
+	const subagent = (id: string, parentToolCallId: string): [string, ObservableSession] => [
+		id,
+		{ id, kind: "subagent", label: id, status: "active", lastUpdate: 0, parentToolCallId },
+	];
+
+	it("unfold an agent at a kept task card by the id it was renamed to, and the old id at the card that has it now", () => {
+		const sessions = new Map([subagent("Renamed", "call-2"), subagent("Later", "call-1")]);
+		// A streamed card is drawn under its streamed id, then renamed in place to the final one.
+		const streamed = storedTaskCard("call-1", []);
+		const first = { card: streamed };
+		const reply = message();
+		const { threads, blocks } = shown([first, reply], [], sessions);
+		streamed.rename("call-2");
+
+		// The reply view moves below a new message: the renamed card is indexed again under its new id.
+		blocks.set([first]);
+		blocks.set([first, message(), reply]);
+		const streamedToggle = vi.spyOn(streamed, "toggle");
+		expect(threads.open("Renamed")).toBe(true);
+		expect(streamedToggle).toHaveBeenCalled();
+
+		// A view switch drops the renamed card; another card has the old id now.
+		const later = storedTaskCard("call-1", []);
+		const laterToggle = vi.spyOn(later, "toggle");
+		streamedToggle.mockClear();
+		blocks.set([reply, { card: later }]);
+		expect(threads.open("Later")).toBe(true);
+		expect(laterToggle).toHaveBeenCalled();
+		expect(streamedToggle).not.toHaveBeenCalled();
+	});
+
+	it("index an extension's task result whose progress is no list by its results, and the cards after it", () => {
+		const sessions = new Map([subagent("Child", "call-1")]);
+		const odd = settle(new ToolCall({ id: "call-1", name: "task", args: {} }), {
+			results: [{ id: "Listed" }],
+			progress: 3,
+		});
+		const after = cards([1]);
+		const { threads, blocks } = shown([{ card: odd }, ...after], ["bg_1"], sessions);
+		expect(threads.canOpen("Listed")).toBe(true);
+		expect(threads.canOpen("Child")).toBe(true);
+		expect(openable(threads, [1])).toEqual([1]);
+
+		// Once the card goes, neither route leads to it.
+		blocks.set(after);
+		expect(threads.canOpen("Listed")).toBe(false);
+		expect(threads.canOpen("Child")).toBe(false);
+	});
+
+	it("index every card again when no block is kept, and stop following results once disposed", () => {
+		const six = cards([0, 1, 2, 3, 4, 5]);
+		const { threads, blocks } = shown(six, ["bg_0", "bg_1", "bg_2", "bg_3", "bg_4", "bg_5", "bg_7"]);
+		// A view switch or a rebuild draws new blocks.
+		blocks.set(six.map(block => ({ card: block.card })));
+		expect(reads).toBe(6);
+		expect(openable(threads, [0, 1, 2, 3, 4, 5])).toEqual([0, 1, 2, 3, 4, 5]);
+
+		// A result of a card the index no longer follows is read only as it is set, as one never shown.
+		threads.dispose();
+		const unshown = jobCard("call-8", "bg_8");
+		reads = 0;
+		settle(unshown, { async: { jobId: "bg_7" } });
+		const settling = reads;
+		reads = 0;
+		settle(six[0]!.card!, { async: { jobId: "bg_7" } });
+		expect(reads).toBe(settling);
+	});
+});
