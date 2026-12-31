@@ -343,6 +343,17 @@ export function hasRestorableTurn(entries: readonly SessionEntry[]): boolean {
 }
 
 /**
+ * Whether `entry` settles {@link hasRestorableTurn} for a branch it is on, when no `message`
+ * follows it on that branch: it is false there, because `entry` is a reset boundary or a normal
+ * exit, and the branch's tail ({@link findTailIndex}) is always a `message` entry, so it is
+ * either absent or before `entry`. It reads the entry type and exit kind only, which no prune
+ * or patch record changes.
+ */
+export function settlesTurn(entry: SessionEntry): boolean {
+	return entry.type === "reset_boundary" || readSessionExit(entry)?.kind === "normal";
+}
+
+/**
  * createInterruptedTurnAbortMessage returns a terminal assistant record when
  * the latest persisted process exit follows a non-terminal conversation tail
  * ({@link findUnfinishedTurn}; with `assumeExit`, also when no exit was recorded).

@@ -23,6 +23,10 @@
  * restored turn was cut off in the `task` call that spawned such subagents does not
  * replay that call ({@link ContinuingSubagents}): it would spawn them a second time.
  *
+ * Most transcripts belong to subagents that finished. Restore reads only a bounded tail of
+ * those, and only the header of a killed one, unless a subagent under it may go on
+ * ({@link transcriptsToRead}).
+ *
  * `/restart` relaunches with `--restore` after a teardown that cuts every running
  * turn off as a process exit does, so a restart and a crash go on the same way.
  */
@@ -52,6 +56,7 @@ import { listSubSessionFiles, loadSubSession, type SubSession } from "../session
 import type { EventBus } from "../utils/event-bus";
 import { runSubagentFollowUpTurn, softRequestBudgetFor } from "./executor";
 import { persistedAgentDefinition, persistedAgentName } from "./persisted-revive";
+import { transcriptsToRead } from "./restore-transcripts";
 import { readStepProgress, type StepProgress } from "./steps";
 import { formatTaskResultSummary } from "./result-summary";
 import { readDiscardedLaunch } from "./speculative-launch";
@@ -192,8 +197,11 @@ async function findRevivals(session: AgentSession): Promise<Revival[]> {
 		parent === null
 			? (rootSpawns ??= readSpawnRecords(session.sessionManager.getEntries(), session.sessionManager.getLeafId()))
 			: subjects.get(parent)?.spawned;
+	const toRead = await transcriptsToRead(files, storage ?? defaultSessionStorage());
 	const revivals: Revival[] = [];
 	for (const file of files) {
+		// The others finished or were killed, and no subagent under them can go on: none of them is revived or judges one.
+		if (!toRead.has(file.key)) continue;
 		const sub = await loadSubSession(file, storage ?? defaultSessionStorage(), key =>
 			logger.warn("Subagent transcript unreadable; not restored", { key }),
 		);
