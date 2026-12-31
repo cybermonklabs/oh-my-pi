@@ -2681,12 +2681,15 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 			targetCompat: filteredCompat,
 		},
 	);
-	const filterReasoning = <T extends { type?: string }>(items: T[], dropEncrypted: boolean): T[] =>
-		options.nativeHistory?.filterReasoning
+	const filterReasoning = <T extends { type?: string }>(items: T[], dropEncrypted: boolean, dropAll: boolean): T[] =>
+		dropAll || options.nativeHistory?.filterReasoning
 			? items.filter(item => item?.type !== "reasoning")
 			: dropEncrypted
 				? items.filter(item => !isEncryptedReasoningItem(item))
 				: items;
+	// Reasoning bound to a prompt prefix that an extension deliberately replaced is not replayed: turns at or before
+	// the replacement carry no reasoning, and later turns' reasoning was issued under the new prefix.
+	const reasoningCutoff = options.model.thinking?.prefixBinding ? options.context.systemPromptReplacedAt : undefined;
 	// Turns before this index replay no encrypted reasoning: the server refused
 	// it once, and the turn that recovered (it carries the floor marker) was
 	// requested without it. Later turns' blobs were issued after the refusal.
@@ -2711,8 +2714,13 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 		const msg = transformedMessages[position];
 		if (msg.role !== "toolResult") flushPendingToolResultMedia();
 		const dropEncryptedReasoning = position < encryptedReasoningFloor;
+		const beforePromptReplacement = reasoningCutoff !== undefined && msg.timestamp <= reasoningCutoff;
 		if (msg.role === "developer" && msg.additionalTools) {
 			if (options.additionalToolsItem) messages.push(options.additionalToolsItem(msg.additionalTools));
+			continue;
+		}
+		// The fold that replaced the prompt holds what its notices told, or replaced that too.
+		if (beforePromptReplacement && msg.role === "developer" && msg.promptChange && isAppendOnlyModel(options.model)) {
 			continue;
 		}
 		if (msg.role === "user" || msg.role === "developer") {
@@ -2730,7 +2738,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 					false);
 			if (historyItems && shouldReplayPayloadItems) {
 				const sanitizedItems = sanitizeOpenAIResponsesHistoryItemsForReplay(
-					filterReasoning(historyItems, dropEncryptedReasoning),
+					filterReasoning(historyItems, dropEncryptedReasoning, beforePromptReplacement),
 					{
 						supportsImageDetailOriginal,
 						supportsComputerUse: options.model.supportsComputerUse === true,
@@ -2790,7 +2798,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 			let suppressHiddenEmptyFallback = false;
 			if (historyItems) {
 				const rawSanitizedHistoryItems = sanitizeOpenAIResponsesAssistantHistoryItemsForReplay(
-					filterReasoning(historyItems, dropEncryptedReasoning),
+					filterReasoning(historyItems, dropEncryptedReasoning, beforePromptReplacement),
 					{
 						supportsImageDetailOriginal,
 						supportsComputerUse: options.model.supportsComputerUse === true,
@@ -2872,7 +2880,9 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 				msgIndex,
 				knownCallIds,
 				// A thinking signature embeds the turn's reasoning item, blob included.
-				suppressHiddenEmptyFallback || dropEncryptedReasoning ? false : includeThinkingSignatures,
+				suppressHiddenEmptyFallback || dropEncryptedReasoning || beforePromptReplacement
+					? false
+					: includeThinkingSignatures,
 				customCallIds,
 				options.preserveAssistantMessageIds,
 				supportsCustomToolCalls,

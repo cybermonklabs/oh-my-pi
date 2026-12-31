@@ -11,6 +11,7 @@ import {
 } from "@oh-my-pi/pi-agent-core";
 import { type Model, toolWireSchema } from "@oh-my-pi/pi-ai";
 import { isAppendOnlyModel } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { normalizeSystemPrompts } from "@oh-my-pi/pi-ai/utils";
 import { sameActiveTools } from "@oh-my-pi/pi-agent-core/wire-tools";
 import {
 	isRecord,
@@ -623,6 +624,12 @@ interface CommittedHead {
 	 * after the payload hook; every later full request sends it again ({@link SessionTools.keepSentSystemPrompt}).
 	 */
 	readonly sentSystemPrompt?: readonly string[];
+	/**
+	 * The newest message's timestamp when a hook last had the leading prompt replaced ({@link
+	 * SessionTools.foldReplacedPrompt}): the reasoning and the prompt notices up to it belong to the replaced prompt and
+	 * are sent no more. The model's later heads keep it.
+	 */
+	readonly replacedAt?: number;
 	readonly promptHash: string;
 	readonly toolsHash: string;
 }
@@ -677,6 +684,8 @@ export interface PersistedHeadData {
 	readonly parameterHashes?: Readonly<Record<string, string>>;
 	/** {@link CommittedHead.promptToolNames}. Absent in older entries. */
 	readonly promptToolNames?: readonly string[];
+	/** {@link CommittedHead.replacedAt}. Absent where no hook had the prompt replaced. */
+	readonly replacedAt?: number;
 }
 
 /** A {@link PersistedHeadData} as read back, with the {@link headHashes} of its built prompt (computed on read). */
@@ -700,7 +709,10 @@ export function persistedHeadOf(data: unknown): PersistedHead | undefined {
 		built && Array.isArray(data.override) && data.override.every(block => typeof block === "string")
 			? (data.override as string[])
 			: undefined;
-	const sent = built ? { built, ...(override ? { override } : {}) } : {};
+	const sent = {
+		...(built ? { built, ...(override ? { override } : {}) } : {}),
+		...(typeof data.replacedAt === "number" ? { replacedAt: data.replacedAt } : {}),
+	};
 	let parameterHashes: Record<string, string> | undefined;
 	if (isRecord(data.parameterHashes)) {
 		parameterHashes = {};
@@ -853,6 +865,8 @@ export interface HeadFold {
 	readonly parameterHashes?: Readonly<Record<string, string>>;
 	/** See {@link PersistedHeadData.promptToolNames}. */
 	readonly promptToolNames?: readonly string[];
+	/** See {@link CommittedHead.replacedAt}. */
+	readonly replacedAt?: number;
 	/** Whether the head's bytes differ from the head it replaced for the same model. */
 	readonly changed: boolean;
 	readonly cause: string;
@@ -1000,7 +1014,7 @@ export class SessionTools {
 	 */
 	#turnSystemPromptOverride: string[] | undefined;
 	/** The latest per-turn override and the base its hook was given; kept after the turn ends. */
-	#lastTurnSystemPromptOverride: { prompt: string[]; base: string[] } | undefined;
+	#lastTurnSystemPromptOverride: { prompt: string[]; base: string[]; replaces: boolean } | undefined;
 	/** See {@link turnPromptPrepared}. */
 	#turnPromptPrepared = false;
 	#headSignature: string | undefined;
@@ -1247,12 +1261,13 @@ export class SessionTools {
 	 * Registers the per-turn `before_agent_start` system-prompt override and
 	 * applies it to the agent. Base rebuilds during the turn preserve it until
 	 * {@link clearTurnSystemPromptOverride}. A model that reads its input append-only keeps the prompt it was sent
-	 * instead, and is told the change ({@link #keepSentPrompt}).
+	 * instead, and is told the change ({@link #keepSentPrompt}). `replaces`: the hook opted in to replace that prompt,
+	 * which {@link foldReplacedPrompt} did where its bytes differ.
 	 */
-	setTurnSystemPromptOverride(prompt: string[], base: string[]): void {
+	setTurnSystemPromptOverride(prompt: string[], base: string[], replaces = false): void {
 		const kept = this.#keepSentPrompt(prompt, true);
 		// The kept prompt is the one the latest override built, or a base: the agent sends it, not this override.
-		if (!kept) this.#lastTurnSystemPromptOverride = { prompt, base };
+		if (!kept) this.#lastTurnSystemPromptOverride = { prompt, base, replaces };
 		this.#turnSystemPromptOverride = kept ?? prompt;
 		this.#turnPromptPrepared = true;
 		this.#host.agent.setSystemPrompt(kept ?? prompt);
@@ -1358,6 +1373,49 @@ export class SessionTools {
 		if (notice === null) return sent.prompt;
 		if (notice || base) this.#promptChangeNotice = { modelKey: head.modelKey, headHash: head.promptHash, notice };
 		return sent.prompt;
+	}
+
+	/**
+	 * Folds the head of a model that reads its input append-only for `prompt`, with which a `before_agent_start` hook
+	 * asked to replace the leading prompt: the exception from the rule that a sent prompt is kept. Folds nothing where
+	 * the head has sent nothing yet, or sent this prompt. The fold takes a held change of the base with it, over which
+	 * the hooks then have to build their prompt again.
+	 */
+	foldReplacedPrompt(prompt: readonly string[]): Promise<void> {
+		return this.runToolRegistryMutation(async () => {
+			const model = this.#host.model();
+			const head = this.#currentHead();
+			if (!model || !isAppendOnlyModel(model) || !head?.sent || head.modelKey !== wireModelKey(model)) return;
+			// A record from before heads recorded what they sent says only what the head was built from.
+			if (this.#sameStoredPrompt(this.#sentPrompts.get(head.modelKey)?.prompt ?? head.systemPrompt, prompt)) return;
+			const { messages } = this.#host.agent.state;
+			const replacedAt = messages.reduce((last, { timestamp }) => Math.max(last, timestamp), head.replacedAt ?? 0);
+			// As unsent, the head is free to fold, and the fold's first full request records its own leading run.
+			this.#heads.set(head.modelKey, { ...head, sent: false, sentSystemPrompt: undefined, replacedAt });
+			this.#sentPrompts.delete(head.modelKey);
+			this.#promptChangeNotice = undefined;
+			this.#takenPromptChangeNotice = undefined;
+			await this.proposeHeadRefresh();
+		});
+	}
+
+	/** Whether two prompts are the same in the session store's form: a resumed head holds its secrets masked. */
+	#sameStoredPrompt(left: readonly string[], right: readonly string[]): boolean {
+		if (samePromptBlocks(left, right)) return true;
+		try {
+			const mask = this.#host.sessionManager.storeMask();
+			if (!mask) return false;
+			const masked = (block: string) => mask.maskText(block);
+			return samePromptBlocks(left.map(masked), right.map(masked));
+		} catch (error) {
+			logger.debug("Masking a replaced prompt to compare it failed", { error: String(error) });
+			return false;
+		}
+	}
+
+	/** {@link CommittedHead.replacedAt} of the current head. */
+	get promptReplacedAt(): number | undefined {
+		return this.#currentHead()?.replacedAt;
 	}
 
 	/** The live skill registry: what `skill://` and `/skill:` resolve. */
@@ -2611,7 +2669,8 @@ export class SessionTools {
 	}
 
 	#foldOf(head: CommittedHead): Omit<HeadFold, "changed" | "cause"> {
-		const { modelKey, systemPrompt, wire, promptHash, toolsHash, parameterHashes, promptToolNames } = head;
+		const { modelKey, systemPrompt, wire, promptHash, toolsHash, parameterHashes, promptToolNames, replacedAt } =
+			head;
 		return {
 			modelKey,
 			systemPrompt,
@@ -2620,6 +2679,7 @@ export class SessionTools {
 			toolsHash,
 			parameterHashes: Object.fromEntries(parameterHashes),
 			promptToolNames,
+			replacedAt,
 		};
 	}
 
@@ -2635,6 +2695,7 @@ export class SessionTools {
 			foldedAtSeq: number;
 			parameterHashes: Readonly<Record<string, string>> | undefined;
 			promptToolNames: readonly string[] | undefined;
+			replacedAt: number | undefined;
 		},
 	): CommittedHead | undefined {
 		const model = this.#host.model();
@@ -2656,6 +2717,7 @@ export class SessionTools {
 				? new Map(Object.entries(restored.parameterHashes))
 				: this.#liveParameterHashes(),
 			foldedAtSeq: restored?.foldedAtSeq ?? this.#host.forcedSeq(),
+			replacedAt: restored ? restored.replacedAt : this.#heads.get(wireModelKey(model))?.replacedAt,
 			sent,
 			...headHashes(this.#baseSystemPrompt, wire),
 		};
@@ -2684,6 +2746,7 @@ export class SessionTools {
 				foldedAtSeq: this.#persistedFoldedAtSeq(restored),
 				parameterHashes: restored.parameterHashes,
 				promptToolNames: restored.promptToolNames,
+				replacedAt: restored.replacedAt,
 			},
 		);
 		if (head && restored.built) {
@@ -2795,7 +2858,8 @@ export class SessionTools {
 	get committedHead(): PersistedHead | undefined {
 		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
 		if (!head) return undefined;
-		const { modelKey, systemPrompt, wire, promptHash, toolsHash, parameterHashes, promptToolNames } = head;
+		const { modelKey, systemPrompt, wire, promptHash, toolsHash, parameterHashes, promptToolNames, replacedAt } =
+			head;
 		return {
 			modelKey,
 			systemPrompt,
@@ -2804,6 +2868,7 @@ export class SessionTools {
 			toolsHash,
 			parameterHashes: Object.fromEntries(parameterHashes),
 			promptToolNames,
+			replacedAt,
 		};
 	}
 
@@ -2840,7 +2905,13 @@ export class SessionTools {
 		// A chained request sends no leading run: its chain starts with the run its first full request sent.
 		if (chained || !sentInput) return kept && fold ? { sent: kept, override } : {};
 		if (!kept) {
-			const run = fold && sentSystemPromptRun(sentInput, fold.systemPrompt);
+			// A prompt that replaces the base's may have fewer blocks than it: the run is the replacement's own.
+			const replacement = this.#lastTurnSystemPromptOverride;
+			const blocks =
+				replacement?.replaces && replacement.prompt === override
+					? normalizeSystemPrompts(override)
+					: fold?.systemPrompt;
+			const run = blocks && sentSystemPromptRun(sentInput, blocks);
 			if (run) this.#heads.set(head.modelKey, { ...head, sentSystemPrompt: run });
 			return { sent: run, override: run ? override : undefined };
 		}
@@ -3475,7 +3546,7 @@ export class SessionTools {
 	#untoldPromptChangeHead(): CommittedHead | undefined {
 		const head = this.#headModelKey === undefined ? undefined : this.#heads.get(this.#headModelKey);
 		if (!head) return undefined;
-		if (!this.#headDrift && !hasSystemPromptChangeNotice(head.promptHash, this.#host.agent.state.messages)) {
+		if (!this.#headDrift && !hasSystemPromptChangeNotice(head.promptHash, this.#noticeMessages())) {
 			return undefined;
 		}
 		return head;
@@ -3531,7 +3602,7 @@ export class SessionTools {
 	 * still reach it.
 	 */
 	#promptChangeContext(): readonly AgentMessage[] {
-		const messages = this.#host.agent.state.messages;
+		const messages = this.#noticeMessages();
 		const taken = this.#takenPromptChangeNotice;
 		if (!taken) return messages;
 		if (messages.includes(taken.notice) || taken.onItsWay?.() === false) {
@@ -3539,6 +3610,13 @@ export class SessionTools {
 			return messages;
 		}
 		return [...messages, taken.notice];
+	}
+
+	/** The context's messages that may hold a notice told over the current head, not over a prompt it replaced. */
+	#noticeMessages(): readonly AgentMessage[] {
+		const { messages } = this.#host.agent.state;
+		const replacedAt = this.promptReplacedAt;
+		return replacedAt === undefined ? messages : messages.filter(({ timestamp }) => timestamp > replacedAt);
 	}
 
 	/**

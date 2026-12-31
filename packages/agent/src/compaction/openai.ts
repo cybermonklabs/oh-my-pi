@@ -36,6 +36,7 @@ import {
 	encodeResponsesToolResultOutput,
 	getOpenAIPromptCacheKey,
 	hoistInterleavedResponsesToolBatchMessages,
+	isAppendOnlyModel,
 	modelSupportsVideoRead,
 	parseAzureDeploymentNameMap,
 	parseTextSignature,
@@ -688,12 +689,16 @@ function computerFailureNote(call: Record<string, unknown>, output: string): Rec
  * @param model - Target model (used for provider gating + tool-call id rules).
  * @param previousReplacementHistory - History from a prior compaction whose
  *   encrypted reasoning we want to preserve.
+ * @param systemPromptReplacedAt - When an extension last deliberately replaced the
+ *   leading system prompt (`Context.systemPromptReplacedAt`). On a model that binds
+ *   its reasoning to the prompt prefix, turns at or before it replay no reasoning.
  */
 export function buildOpenAiNativeHistory(
 	messages: Message[],
 	model: Model,
 	previousReplacementHistory?: Array<Record<string, unknown>>,
 	supportsImageDetailOriginal = false,
+	systemPromptReplacedAt?: number,
 ): Array<Record<string, unknown>> {
 	const supportsAudio = model.input.includes("audio");
 	const supportsVideoRead = modelSupportsVideoRead(model);
@@ -705,6 +710,9 @@ export function buildOpenAiNativeHistory(
 			)
 		: [];
 	const transformedMessages = transformMessages(messages, model, id => normalizeOpenAiCompactionToolCallId(id));
+	// As a normal Responses turn: reasoning bound to a prompt prefix an extension deliberately replaced is not
+	// replayed, and later turns' reasoning was issued under the new prefix.
+	const reasoningCutoff = model.thinking?.prefixBinding ? systemPromptReplacedAt : undefined;
 
 	let msgIndex = 0;
 	const knownCallIds = new Set<string>();
@@ -715,6 +723,11 @@ export function buildOpenAiNativeHistory(
 	const demotedComputerCallIds = new Set<string>();
 	addOpenAiCallIds(input, knownCallIds, customCallIds, computerCallIds, videoMetadataCallIds, videoReadCallIds);
 	for (const message of transformedMessages) {
+		const beforePromptReplacement = reasoningCutoff !== undefined && message.timestamp <= reasoningCutoff;
+		// As a normal turn leaves them out: a model that reads its input append-only has the replacing prompt instead.
+		if (beforePromptReplacement && message.role === "developer" && message.promptChange && isAppendOnlyModel(model)) {
+			continue;
+		}
 		if (message.role === "user" || message.role === "developer") {
 			const providerPayload = (message as { providerPayload?: AssistantMessage["providerPayload"] }).providerPayload;
 			const rawHistoryItems = getOpenAIResponsesHistoryItems(providerPayload, model.provider);
@@ -727,7 +740,13 @@ export function buildOpenAiNativeHistory(
 					}
 				}
 				const historyItems = adaptComputerHistoryForCompaction(
-					degradeUnresolvedBlobHistoryItems(dropMalformedOpenAIResponsesToolCalls(rawHistoryItems)),
+					degradeUnresolvedBlobHistoryItems(
+						dropMalformedOpenAIResponsesToolCalls(
+							beforePromptReplacement
+								? rawHistoryItems.filter(item => item.type !== "reasoning")
+								: rawHistoryItems,
+						),
+					),
 					model.supportsComputerUse === true,
 					supportsVideoRead,
 				);
@@ -816,7 +835,13 @@ export function buildOpenAiNativeHistory(
 					}
 				}
 				const historyItems = adaptComputerHistoryForCompaction(
-					degradeUnresolvedBlobHistoryItems(dropMalformedOpenAIResponsesToolCalls(providerPayload.items)),
+					degradeUnresolvedBlobHistoryItems(
+						dropMalformedOpenAIResponsesToolCalls(
+							beforePromptReplacement
+								? providerPayload.items.filter(item => item.type !== "reasoning")
+								: providerPayload.items,
+						),
+					),
 					model.supportsComputerUse === true,
 					supportsVideoRead,
 				);
@@ -854,6 +879,7 @@ export function buildOpenAiNativeHistory(
 
 			for (const block of assistant.content) {
 				if (block.type === "thinking" && assistant.stopReason !== "error" && block.thinkingSignature) {
+					if (beforePromptReplacement) continue;
 					try {
 						const reasoningItem = JSON.parse(block.thinkingSignature) as Record<string, unknown>;
 						if (reasoningItem && typeof reasoningItem === "object" && reasoningItem.type === "reasoning") {

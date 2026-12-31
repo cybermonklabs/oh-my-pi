@@ -969,6 +969,15 @@ function bringsPlan(entry: SessionEntry): boolean {
 	if (message.role === "toolResult") return proposeDispatchDetails(message.toolName, message) !== undefined;
 	return message.role === "developer";
 }
+/**
+ * Custom session entry written when an extension that opted in (`replaceSystemPromptPrefix`) replaced the leading
+ * system prompt, with `promptHash`, the override's hash: an export or a share carries the entry, and the prompt holds
+ * workspace rules and context files. `at` is the timestamp of the newest assistant reply before the
+ * replacement (absent when there was none): a prefix-bound Responses model replays no reasoning from that reply or
+ * earlier ones, also after a resume. A later run that moves the prompt off that override without opting in writes one
+ * with `promptHash: null`, keeping `at`.
+ */
+const SYSTEM_PROMPT_REPLACED_ENTRY_TYPE = "system-prompt-replaced";
 const POST_PROMPT_DRAIN_TIMEOUT_MS = 5_000;
 /**
  * How long an idle session collects background deliveries (job results, notices, IRC messages)
@@ -2356,6 +2365,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		| undefined;
 	/** The previous turn's `before_agent_start` system-prompt override, if it had one. */
 	#lastTurnSystemPromptOverride: string[] | undefined;
+	/** False until a run of this transcript commits in this process: {@link #lastTurnSystemPromptOverride} is not known. */
+	#lastTurnSystemPromptOverrideKnown = false;
+	#systemPromptReplacedMemo:
+		| {
+				branch: WeakRef<object>;
+				length: number;
+				replacement: { at: number | undefined; promptHash: string | null } | undefined;
+		  }
+		| undefined;
 	#autolearnCaptureAbortController: AbortController | undefined;
 	#autolearnCaptureTask: Promise<void> | undefined;
 	#isDisposed = false;
@@ -4724,6 +4742,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 		});
 		this.agent.setOnBeforeYield(() => this.#ttsr.settleJudgments());
+		// A model that reads its input append-only has its prompt replaced by a fold: its head holds the time.
+		this.agent.setSystemPromptReplacedAt(() =>
+			isAppendOnlyModel(this.model) ? this.#tools.promptReplacedAt : this.#systemPromptReplacement()?.at,
+		);
 		this.agent.setOnModelCallSystemPrompt(prompt => {
 			// Captured, not sent: the call may still be transformed, gated or cancelled.
 			this.#tools.noteHeadInFlight();
@@ -10067,6 +10089,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#inFlightFold = undefined;
 		this.#acceptingHead = undefined;
 		this.#lastTurnSystemPromptOverride = undefined;
+		this.#lastTurnSystemPromptOverrideKnown = false;
 		// A compaction of the transcript left behind folds nothing in this one.
 		this.#compactionHeadSeq = Number.NEGATIVE_INFINITY;
 		this.#tools.restartHeads(this.#persistedHeadFor(this.model));
@@ -10135,7 +10158,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (
 			persisted?.modelKey === fold.modelKey &&
 			persisted.promptHash === fold.promptHash &&
-			persisted.toolsHash === fold.toolsHash
+			persisted.toolsHash === fold.toolsHash &&
+			persisted.replacedAt === fold.replacedAt
 		) {
 			return;
 		}
@@ -10212,19 +10236,77 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Compares a turn's `before_agent_start` override with the previous turn's. A model that reads its input
+	 * Compares a turn's `before_agent_start` override with the previous turn's: true when it changed, undefined when the
+	 * previous turn's is not known (the transcript's first run in this process). A model that reads its input
 	 * append-only keeps the prompt it was sent and is told the change (`SessionTools.setTurnSystemPromptOverride`):
 	 * its prefix does not move.
 	 */
-	#noteTurnSystemPromptOverride(override: string[] | undefined): void {
+	#noteTurnSystemPromptOverride(override: string[] | undefined): boolean | undefined {
 		const previous = this.#lastTurnSystemPromptOverride;
+		const known = this.#lastTurnSystemPromptOverrideKnown;
 		this.#lastTurnSystemPromptOverride = override;
-		if (isAppendOnlyModel(this.model)) return;
+		this.#lastTurnSystemPromptOverrideKnown = true;
 		const same =
 			override === undefined
 				? previous === undefined
 				: previous !== undefined && samePromptBlocks(previous, override);
-		if (!same) this.noteExtensionPrefixRewrite("before_agent_start");
+		if (!same && !isAppendOnlyModel(this.model)) this.noteExtensionPrefixRewrite("before_agent_start");
+		return known ? !same : undefined;
+	}
+
+	/**
+	 * Records a committed `before_agent_start` override against the replacements on the branch. An opted-in override
+	 * (`replaceSystemPromptPrefix`) that replaced the leading system prompt means the replies so far were reasoned under
+	 * the old prompt: a prefix-bound Responses model replays none of their reasoning. The replacement is recorded on the
+	 * branch with the override's hash, so a resume, a switch back and a `/tree` move read it. A run that moves the prompt
+	 * off the recorded override without opting in is recorded too, with `promptHash: null` and the cutoff kept, so an opted-in
+	 * return to it later reads as a replacement. `changed` is undefined when the previous run's override is not known
+	 * (after a resume or a transcript change): the newest record's override stands for it.
+	 */
+	#noteSystemPromptReplacement(override: string[] | undefined, optedIn: boolean, changed: boolean | undefined): void {
+		const recorded = this.#systemPromptReplacement();
+		const promptHash = override && systemPromptHash(override);
+		const sameAsRecorded = promptHash !== undefined && recorded?.promptHash === promptHash;
+		if (!optedIn || promptHash === undefined) {
+			if (typeof recorded?.promptHash !== "string" || sameAsRecorded) return;
+			this.sessionManager.appendCustomEntry(SYSTEM_PROMPT_REPLACED_ENTRY_TYPE, {
+				...(recorded?.at === undefined ? {} : { at: recorded.at }),
+				promptHash: null,
+			});
+			return;
+		}
+		if (!(changed ?? !sameAsRecorded)) return;
+		let at = recorded?.at;
+		for (const message of this.agent.state.messages) {
+			if (message.role === "assistant" && (at === undefined || message.timestamp > at)) at = message.timestamp;
+		}
+		if (recorded?.at === at && sameAsRecorded) return;
+		this.sessionManager.appendCustomEntry(SYSTEM_PROMPT_REPLACED_ENTRY_TYPE, {
+			...(at === undefined ? {} : { at }),
+			promptHash,
+		});
+	}
+
+	/**
+	 * The newest record {@link #noteSystemPromptReplacement} wrote on this branch since its last reset. `promptHash` is
+	 * null when that record says the prompt moved off an opted-in override.
+	 */
+	#systemPromptReplacement(): { at: number | undefined; promptHash: string | null } | undefined {
+		const branch = this.sessionManager.getBranchView();
+		const memo = this.#systemPromptReplacedMemo;
+		if (memo?.branch.deref() === branch && memo.length === branch.length) return memo.replacement;
+		let replacement: { at: number | undefined; promptHash: string | null } | undefined;
+		for (let index = branch.length - 1; index >= 0; index--) {
+			const entry = branch[index]!;
+			if (entry.type === "reset_boundary") break;
+			if (entry.type !== "custom" || entry.customType !== SYSTEM_PROMPT_REPLACED_ENTRY_TYPE) continue;
+			const { at, promptHash } = isRecord(entry.data) ? entry.data : {};
+			if (typeof promptHash !== "string" && promptHash !== null) continue;
+			replacement = { at: typeof at === "number" ? at : undefined, promptHash };
+			break;
+		}
+		this.#systemPromptReplacedMemo = { branch: new WeakRef(branch), length: branch.length, replacement };
+		return replacement;
 	}
 
 	/** Recheck access after a context rebuild rather than replaying a stale tool or branch hint. */
@@ -10325,7 +10407,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const head = this.#tools.committedHead;
 		if (!head || head.modelKey !== wireModelKey(model)) return undefined;
 		// A carried tool change moves the live head's tools and leaves its record as it was ({@link #onHeadFolded}).
-		if (this.#persistedHeadFor(model)?.promptHash === head.promptHash) return undefined;
+		const recorded = this.#persistedHeadFor(model);
+		if (recorded?.promptHash === head.promptHash && recorded.replacedAt === head.replacedAt) return undefined;
 		return { ...head, changed: false, cause: "unrecorded" };
 	}
 
@@ -10346,6 +10429,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			wire: fold.wire,
 			parameterHashes: fold.parameterHashes,
 			promptToolNames: fold.promptToolNames,
+			replacedAt: fold.replacedAt,
 		};
 		const model = this.model;
 		const current = model && fold.modelKey === wireModelKey(model) ? model : undefined;
@@ -15528,6 +15612,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				);
 			};
 			if (!overrideIsCurrent()) continue;
+			const replaces = result?.replaceSystemPromptPrefix === true;
+			if (replaces && result?.systemPrompt !== undefined) {
+				await this.#tools.foldReplacedPrompt(result.systemPrompt);
+				if (!isCurrent()) return cancelled;
+			}
 			const messages: AgentMessage[] = [];
 			if (basePreparation.memoryRecall) messages.push(basePreparation.memoryRecall);
 			if (basePreparation.memoryNotice) {
@@ -15573,9 +15662,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// No await may separate ownership validation from publishing memory and policy.
 					if (!isCurrent() || !overrideIsCurrent()) return undefined;
 					if (basePreparation.commit?.() === false) return undefined;
-					this.#noteTurnSystemPromptOverride(result?.systemPrompt);
+					const overrideChanged = this.#noteTurnSystemPromptOverride(result?.systemPrompt);
+					this.#noteSystemPromptReplacement(result?.systemPrompt, replaces, overrideChanged);
 					if (result?.systemPrompt !== undefined) {
-						this.#tools.setTurnSystemPromptOverride(result.systemPrompt, basePreparation.systemPrompt);
+						this.#tools.setTurnSystemPromptOverride(result.systemPrompt, basePreparation.systemPrompt, replaces);
 					} else {
 						this.#tools.clearTurnSystemPromptOverride({ applyBase: true });
 					}

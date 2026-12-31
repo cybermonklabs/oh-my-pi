@@ -10,6 +10,7 @@
 ### Added
 
 - Set `session.captureProviderRequests: true` to keep screened HTTP and Responses WebSocket request bytes for replay, with a capture status on the assistant turn. An interrupt keeps every reply that ended before it in the journal, also while a capture settles.
+- A `before_agent_start` handler can set `replaceSystemPromptPrefix` with its `systemPrompt`. When the override differs from the previous run's, a prefix-bound OpenAI Responses, Azure OpenAI Responses or OpenAI Codex model replays no reasoning from the replies before it, also after a resume and in side requests and remote compaction. A `before_provider_request` hook that changes such a request's previous response ID (adds one, swaps it or removes it) makes the request fail.
 - `session.storage: sql` (or `OMP_SESSION_STORAGE=sql`) keeps sessions in PostgreSQL, MySQL/MariaDB or SQLite instead of JSONL files, with resume, `--continue`, the picker, `/resume`, forks, exports and subagent transcripts. `session.sql.dsnFile` (or `OMP_SESSION_SQL_DSN_FILE`) names the file that holds the connection URL; a database that cannot be opened refuses the start and never falls back to files. `OMP_SESSION_SQL_CREATE_TABLE=0` opens the store without making tables. Features that read session files on disk (`omp stats`, `/stats`, `/trace`, `archive` transcript scans, `omp gc --compress`, `--strip` and `--archive`, `/join`) refuse with the reason.
 - A SQL store claims each session it writes in its database, so a second live process moves to a session of its own instead of writing the same transcript. A clean exit gives the claim back; a killed process's claim expires after 30 s.
 - `OMP_SESSION_EXCLUSIVE=1` keeps the session id a launcher passed: a session another process still holds after 35 s, a lost claim or a file another writer changed ends the process with exit status 1 instead of moving the session to a new id.
@@ -69,6 +70,7 @@
 ### Fixed
 
 - `omp auth import` keeps an Anthropic Console login beside the subscription login of the same account, and `omp auth-broker migrate` uploads it beside the broker's subscription login. Before, the import left the Console login out whenever it would have replaced the subscription login, and the migrate counted it as already held.
+- A `before_agent_start` handler's `replaceSystemPromptPrefix` replaces the leading prompt of a GPT-6.2 session too, also one that resumes. Before, the session kept the prompt it first sent and told the change in a notice behind it, so the text of an ended instruction trial stayed for good.
 - A `write` or `read` of `xd://<tool>`, the form of 18.x for plugin tools, names the bash command that replaced it. Before, the error proposed to write a file by that name.
 - A background result that a stopped or failed run left to the transcript no longer keeps the session busy: its delivery ends when the result is stored, so later runs end.
 - A memory recall that came late, after the backend failed at the first prompt, survives a compaction between two tool calls. Before, the prompt rendered after the compaction still took it as on its way, and the rest of the session had no memories.

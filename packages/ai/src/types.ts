@@ -2546,6 +2546,12 @@ export interface Tool<TParameters extends TSchema = TSchema> {
 
 export interface Context {
 	systemPrompt?: string[];
+	/**
+	 * When an extension last deliberately replaced the leading system prompt (ms since epoch). A Responses model that
+	 * binds its reasoning to the prompt prefix (`thinking.prefixBinding`) replays no reasoning from turns at or before
+	 * it, and a payload hook may not change the previous response ID such a request was built with.
+	 */
+	systemPromptReplacedAt?: number;
 	messages: Message[];
 	tools?: Tool[];
 	/**
