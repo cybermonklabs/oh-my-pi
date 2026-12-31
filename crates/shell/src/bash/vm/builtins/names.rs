@@ -499,7 +499,7 @@ fn kinds(
 		if ctx.probe(Probe::Access { path: p, mode: 4 })? == ProbeResult::Ok(true) {
 			found.push(Kind::File(name.into()));
 		}
-	} else if all {
+	} else if false && all {
 		// bash `type -a` (`user_command_matches`): every executable file
 		// of the search, as its element spells it ([`probe::bash_entries`]).
 		let path = search_path(ctx, std_path)?;
