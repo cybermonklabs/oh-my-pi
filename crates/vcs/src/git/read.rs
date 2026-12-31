@@ -2421,7 +2421,16 @@ mod tests {
 	type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
 	fn git(cwd: &Path, args: &[&str]) -> std::result::Result<String, Box<dyn std::error::Error>> {
-		let output = Command::new("git").current_dir(cwd).args(args).output()?;
+		git_as(Path::new("git"), cwd, args)
+	}
+
+	/// [`git`], run as the git binary `binary`.
+	fn git_as(
+		binary: &Path,
+		cwd: &Path,
+		args: &[&str],
+	) -> std::result::Result<String, Box<dyn std::error::Error>> {
+		let output = Command::new(binary).current_dir(cwd).args(args).output()?;
 		if !output.status.success() {
 			return Err(
 				format!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&output.stderr))
@@ -2443,7 +2452,9 @@ mod tests {
 	fn commit(cwd: &Path, name: &str, contents: &str, subject: &str) -> TestResult {
 		fs::write(cwd.join(name), contents)?;
 		git(cwd, &["add", name])?;
-		git(cwd, &["commit", "-m", subject])?;
+		// git's own binary: tests read the message back, and a `git` wrapper
+		// on `PATH` can add to it.
+		git_as(crate::git::real_git(), cwd, &["commit", "-m", subject])?;
 		Ok(())
 	}
 

@@ -4094,7 +4094,12 @@ mod tests {
 	use crate::types::CommitHookSession;
 
 	fn git(dir: &Path, args: &[&str]) -> String {
-		let output = Command::new("git")
+		git_as(Path::new("git"), dir, args)
+	}
+
+	/// [`git`], run as the git binary `binary`.
+	fn git_as(binary: &Path, dir: &Path, args: &[&str]) -> String {
+		let output = Command::new(binary)
 			.arg("-C")
 			.arg(dir)
 			.args(args)
@@ -5934,14 +5939,17 @@ mod tests {
 		let options = CommitOptions { allow_empty: true, ..Default::default() };
 		git(temp.path(), &["config", "hook.trailer.event", "commit-msg"]);
 		git(temp.path(), &["config", "hook.trailer.command", "printf '\\nHook: ran\\n' >> \"$1\""]);
-		git(temp.path(), &["commit", "-q", "--allow-empty", "-m", "subject"]);
+		// git's own binary: the message is compared, and a `git` wrapper on
+		// `PATH` can add to it.
+		let real_git = crate::git::real_git();
+		git_as(real_git, temp.path(), &["commit", "-q", "--allow-empty", "-m", "subject"]);
 		let expected = git(temp.path(), &["log", "-1", "--format=%B"]);
 		repo.commit_create("subject\n", &options).unwrap();
 		assert_eq!(git(temp.path(), &["log", "-1", "--format=%B"]), expected);
 
 		git(temp.path(), &["config", "hook.policy.event", "pre-commit"]);
 		git(temp.path(), &["config", "hook.policy.command", "exit 1"]);
-		let git_rejects = !Command::new("git")
+		let git_rejects = !Command::new(real_git)
 			.arg("-C")
 			.arg(temp.path())
 			.args(["commit", "-q", "--allow-empty", "-m", "policy"])
