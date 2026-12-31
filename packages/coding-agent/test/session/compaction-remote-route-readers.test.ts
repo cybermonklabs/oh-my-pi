@@ -1,7 +1,9 @@
 /**
- * Remote compaction and the models a session may move to: the remote method runs only when every model a run of the
- * session may go to (its fallback chain) can read its result. Else a later move to such a model stands on an older
- * compaction and sends all the history after it.
+ * Remote compaction and the models a session may move to.
+ * - (1) The remote method runs only when every model a run of the session may go to (its fallback chain) can read
+ *   its result. Else a later move to such a model stands on an older compaction and sends all the history after it.
+ * - (2) A session whose newest compaction the live model cannot read (an OpenAI item, resumed on Claude) does not send
+ *   its raw history over the window when its order has no soft: soft runs after the configured methods.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
@@ -27,6 +29,9 @@ const claude = getBundledModel("anthropic", "claude-opus-5-5") as Model;
 const ENCRYPTED = "fixture-encrypted-compaction";
 /** About 6,500 tokens: makes each seeded message large. */
 const FILLER = ` ${"conversation ".repeat(2_000)}`;
+const MARK = "SEEDED-MESSAGE-";
+
+const count = (text: string, needle: string) => text.split(needle).length - 1;
 
 /** What the scripted provider answers for a summary request: a native result of the model's provider, or a local one. */
 function answer(preparation: CompactionPreparation, model: Model): CompactionResult {
@@ -81,12 +86,13 @@ describe("remote compaction and the models a session may move to", () => {
 		start: Model;
 		order: string[];
 		chains?: Record<string, string[]>;
+		autoCompact?: boolean;
 		seed: (manager: SessionManager) => void;
 		available: Model[];
 	}): Rig {
 		tempDir = TempDir.createSync("@pi-compaction-route-readers-");
 		const settings = Settings.isolated({
-			"compaction.enabled": false,
+			"compaction.enabled": options.autoCompact ?? false,
 			"compaction.autoContinue": false,
 			"compaction.keepRecentTokens": 1,
 			"compaction.methodOrder": options.order,
@@ -189,6 +195,82 @@ describe("remote compaction and the models a session may move to", () => {
 			const h = rig({ start: openai, order: ["remote", "soft"], seed: twoExchanges(openai), available: [openai] });
 			await h.live.compact();
 			expect(h.summaries).toEqual([{ remote: true, provider: "openai" }]);
+		});
+	});
+
+	describe("(2) a newest compaction the live model cannot read", () => {
+		/** The window of the Claude model the session resumes on: the raw history is about twice its size. */
+		const WINDOW = 200_000;
+		const SEEDED = 60;
+		const small = { ...claude, contextWindow: WINDOW } as Model;
+		/** A configured order with no soft: remote, then handoff, then shake. */
+		const ORDER = ["remote", "handoff", "shake"];
+
+		/**
+		 * `SEEDED` messages of about 6,500 tokens on OpenAI, then an OpenAI remote compaction of them that keeps the last
+		 * exchange, then one more exchange.
+		 */
+		function openaiCompactedHistory(manager: SessionManager) {
+			let keep = "";
+			for (let index = 0; index < SEEDED; index++) {
+				const text = `${MARK}${index} ${FILLER}`;
+				const message =
+					index % 2 === 0
+						? userMsg(text)
+						: { ...assistantMsg(text), api: openai.api, provider: openai.provider, model: openai.id };
+				const id = manager.appendMessage(message);
+				if (index === SEEDED - 2) keep = id;
+			}
+			manager.appendCompaction(
+				"Remote compaction preserved provider-native history for this session.",
+				undefined,
+				keep,
+				390_000,
+				{
+					method: "remote",
+					tokensAfter: 13_000,
+					preserveData: answer(
+						{ firstKeptEntryId: keep, tokensBefore: 390_000, settings: { remoteEnabled: true } } as CompactionPreparation,
+						openai,
+					).preserveData,
+				},
+			);
+			manager.appendMessage(userMsg("after the compaction"));
+			manager.appendMessage({
+				...assistantMsg("answer after the compaction"),
+				api: openai.api,
+				provider: openai.provider,
+				model: openai.id,
+			});
+		}
+
+		it("(2) resumed on Claude: the next request is under the window, after a soft compaction Claude reads", async () => {
+			const h = rig({ start: small, order: ORDER, autoCompact: true, seed: openaiCompactedHistory, available: [small] });
+			// The state: Claude reads the whole raw history, which is over its window.
+			const before = JSON.stringify(convertToLlm(h.live.agent.state.messages));
+			expect(count(before, MARK)).toBe(SEEDED);
+			expect(before.length / 4).toBeGreaterThan(WINDOW);
+
+			await h.live.prompt("next question");
+
+			const [first] = h.turns;
+			expect(first?.provider).toBe("anthropic");
+			expect(first!.text.length / 4).toBeLessThan(WINDOW);
+			expect(count(first!.text, MARK)).toBeLessThan(SEEDED / 2);
+			const newest = h.compactions().at(-1)!;
+			expect(newest.method).toBe("soft");
+			expect(compactionModule.canReplayRemoteCompaction(newest.preserveData, small)).toBe(true);
+			expect(h.summaries).toEqual([{ remote: false, provider: "anthropic" }]);
+		});
+
+		it("(2) control: on OpenAI, which reads the compaction, no summary runs and no raw history goes out", async () => {
+			const h = rig({ start: openai, order: ORDER, autoCompact: true, seed: openaiCompactedHistory, available: [openai] });
+			await h.live.prompt("next question");
+			const [first] = h.turns;
+			expect(first?.provider).toBe("openai");
+			expect(count(first!.text, MARK)).toBeLessThan(SEEDED / 2);
+			expect(h.summaries).toEqual([]);
+			expect(h.compactions().map(entry => entry.method)).toEqual(["remote"]);
 		});
 	});
 });
