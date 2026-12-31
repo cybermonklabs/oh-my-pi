@@ -220,7 +220,7 @@ export class IrcBus implements IrcBusApi {
 		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
 		// A direct message counts as asked while it is delivered: a wait for its reply blocks meanwhile.
 		const direct = !message.broadcast && !message.progress && !message.wakeRelay;
-		if (direct) this.#delivering.set(mark.seq, { from: message.from, to: message.to, mark });
+		
 		let receipt: IrcDeliveryReceipt;
 		try {
 			receipt = await this.#deliver(message, { localOnly });
