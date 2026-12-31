@@ -2581,8 +2581,12 @@ mod tests {
 		let gates = tempfile::tempdir().unwrap();
 		let mut gate = crate::testkit::child::Gate::new();
 		gate.link(&gates.path().join("finish"));
+		// `timeout` (the tool whose child run this is) gets the fixtures'
+		// lifetime, not 1 s: on a loaded host the start of printf alone can take
+		// longer, and its run then ended with 124.
 		let script = format!(
-			"timeout 1 /usr/bin/printf hi; /bin/sh -c '{}' 3< {}; /usr/bin/false",
+			"timeout {} /usr/bin/printf hi; /bin/sh -c '{}' 3< {}; /usr/bin/false",
+			crate::testkit::child::LIFETIME.as_secs(),
 			crate::testkit::child::AWAIT_GATE,
 			gates.path().join("finish").display()
 		);
@@ -2592,14 +2596,18 @@ mod tests {
 			text_capture: true,
 			..RunOptions::new(script.as_str())
 		};
+		// Until the gate opens, only the tool's child run can end: its end,
+		// whatever its status, ends the wait (a wait for a 0 alone spun for
+		// ever once the run ended otherwise).
 		let probe = async {
 			loop {
 				let snapshot = trace.snapshot();
-				if snapshot
-					.history
-					.iter()
-					.any(|entry| matches!(entry.data, HistoryData::RunEnd { status: 0 }))
-				{
+				let ended = snapshot.history.iter().find_map(|entry| match entry.data {
+					HistoryData::RunEnd { status } => Some(status),
+					_ => None,
+				});
+				if let Some(status) = ended {
+					assert_eq!(status, 0, "the tool's child run: {:?}", trace_output(&snapshot));
 					assert_eq!(snapshot.status, None, "a tool child cannot complete the root snapshot");
 					assert_eq!(trace_output(&snapshot), "hi");
 					gate.open();
