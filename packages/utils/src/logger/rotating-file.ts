@@ -2,6 +2,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { inEmptyContext } from "../async";
 import { localDay } from "../dirs";
 
 /** Write batching for {@link RotatingFileSink}. */
@@ -129,7 +130,10 @@ export class RotatingFileSink {
 		if (flushNow || !batch || this.#pendingBytes >= batch.maxBytes) {
 			this.flush();
 		} else if (this.#flushTimer === undefined) {
-			this.#flushTimer = setTimeout(this.#flushFromTimer, batch.intervalMs);
+			// In an empty async context: the write that starts a batch runs in its caller's context (an agent's log
+			// context, for one), and a timer armed there would keep that caller's stores, and all they reach, until it
+			// runs.
+			this.#flushTimer = inEmptyContext(() => setTimeout(this.#flushFromTimer, batch.intervalMs));
 			this.#flushTimer.unref();
 		}
 	}
