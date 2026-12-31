@@ -37,8 +37,16 @@ import {
 	type WireRequest,
 } from "./harness";
 
-/** A `before_provider_request` hook adds a credential-bearing MCP declaration to the requests `exceptional` marks. */
-function credentialRow(tool: Record<string, unknown>, exceptionalFirst: boolean, effortChange = false): Row {
+/**
+ * A `before_provider_request` hook adds a credential-bearing MCP declaration to the requests `exceptional` marks.
+ * With `restart`, the session starts again before the ordinary request after the credential request.
+ */
+function credentialRow(
+	tool: Record<string, unknown>,
+	exceptionalFirst: boolean,
+	effortChange = false,
+	restart = false,
+): Row {
 	let exceptional = exceptionalFirst;
 	let recordsBefore: SessionEntry[] = [];
 	let recordsAfterException: SessionEntry[] = [];
@@ -65,9 +73,19 @@ function credentialRow(tool: Record<string, unknown>, exceptionalFirst: boolean,
 			exceptional = false;
 			recordsAfterException = committedHeads(session);
 			if (exceptionalFirst) recordsBefore = recordsAfterException;
-			await session.prompt("Ordinary request after the credential.");
+			if (!restart) await session.prompt("Ordinary request after the credential.");
 			if (exceptionalFirst) await session.prompt("Another ordinary request.");
 		},
+		restarts: restart
+			? [
+					{
+						options: {},
+						async drive({ session }) {
+							await session.prompt("Ordinary request after the restart.");
+						},
+					},
+				]
+			: undefined,
 		assert(requests, { session }) {
 			const sent = logical(requests);
 			const credential = sent[exceptionalFirst ? 0 : 1]!;
@@ -118,6 +136,11 @@ inventory(
 	() => credentialRow({ ...MCP_SERVER, authorization: MCP_CREDENTIAL }, false, true),
 	APPEND_ONLY_TARGETS,
 	"release 2: the credential request gets its low effort from a configuration update item, not from `reasoning`",
+);
+inventory(
+	"credential tools: effort changes on the exceptional request, then a restart",
+	() => credentialRow({ ...MCP_SERVER, authorization: MCP_CREDENTIAL }, false, true, true),
+	APPEND_ONLY_TARGETS,
 );
 
 /** A forced named tool on a host that takes only string `tool_choice` values. */

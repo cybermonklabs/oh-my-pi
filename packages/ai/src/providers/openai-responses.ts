@@ -948,11 +948,34 @@ const streamOpenAIResponsesOnce = (
 					}
 				}
 			};
-			const applyPayloadReplacement = async (requestParams: OpenAIResponsesSamplingParams) => {
+			const applyPayloadReplacement = async (
+				requestParams: OpenAIResponsesSamplingParams,
+				built: { params: OpenAIResponsesSamplingParams; trailingScaffoldingItems: number },
+			) => {
 				const replacementPayload = await options?.onPayload?.(requestParams, model);
-				const payload =
+				let payload =
 					replacementPayload !== undefined ? (replacementPayload as OpenAIResponsesSamplingParams) : requestParams;
+				// The remembered effort fallback goes first, so it cannot replace the effort a credential request moves
+				// into `reasoning` below: the plan already mapped that effort through the conversation's fallbacks.
 				applyReasoningEffortFallbackForRequest(payload);
+				if (isAppendOnlyModel(model) && carriesToolCredentials(payload.tools)) {
+					// A side request or a fork plans against a copy of the control state, which no later request reads.
+					const parentSessionId = normalizeOpenAIPromptCacheKey(options?.parentSessionId);
+					const ownState =
+						routingSessionId !== undefined &&
+						(parentSessionId === undefined || parentSessionId === routingSessionId) &&
+						!options?.forkEffortControls;
+					const state = ownState
+						? providerSessionState?.effortControls.get(
+								`${model.baseUrl ?? ""}\u0000${model.id}\u0000${routingSessionId}`,
+							)
+						: undefined;
+					const sent = sendPlannedEffortInReasoning(payload, built, state);
+					// The response's effort record was taken before the hook ran. A restart seeds the next request from
+					// it, so it records the state without the change this request sent in `reasoning`.
+					if (state && sent !== payload) recordOpenAIEffortControls(output, openAIEffortControlsRecord(state));
+					payload = sent;
+				}
 				if (model.provider === "stencil") stripStencilBodySpeed(payload);
 				capturePendingLiveRoot(payload);
 				return payload;
@@ -987,7 +1010,10 @@ const streamOpenAIResponsesOnce = (
 						? buildOpenAIResponsesChainedParams(params, trailingScaffoldingItems, chainState)
 						: { params };
 				sentPreviousResponseId = chained.previousResponseId;
-				return { builtParams, chained: { ...chained, params: await applyPayloadReplacement(chained.params) } };
+				return {
+					builtParams,
+					chained: { ...chained, params: await applyPayloadReplacement(chained.params, builtParams) },
+				};
 			};
 			let { builtParams, chained } = await prepareRequest();
 			let activeParams = builtParams.params;
@@ -1362,7 +1388,7 @@ const streamOpenAIResponsesOnce = (
 							// retry must be chainable next turn, and the consecutive stale-failure
 							// breaker only trips when each retry stores and the next turn re-chains.
 							currentParams.store = !zdrRejection;
-							const retryParams = await applyPayloadReplacement(currentParams);
+							const retryParams = await applyPayloadReplacement(currentParams, currentBuilt);
 							chained = { params: retryParams };
 							activeRawRequestDump.body = retryParams;
 							activeParams = currentParams;
@@ -2320,6 +2346,63 @@ function minimizedResponsesEffort(
 	if (lowest === undefined) return undefined;
 	const wire = mapResponsesEffort(model, lowest);
 	return isResponsesStableEffort(wire) ? wire : undefined;
+}
+
+/** Whether an MCP declaration among `tools` carries credentials, in `authorization` or `headers`. */
+function carriesToolCredentials(tools: unknown): boolean {
+	return (
+		Array.isArray(tools) &&
+		tools.some((tool: unknown) => {
+			if (typeof tool !== "object" || tool === null) return false;
+			const { type, authorization, headers } = tool as {
+				type?: unknown;
+				authorization?: unknown;
+				headers?: unknown;
+			};
+			return (
+				type === "mcp" &&
+				(typeof authorization === "string" ||
+					(typeof headers === "object" && headers !== null && Object.keys(headers).length > 0))
+			);
+		})
+	);
+}
+
+/**
+ * Send the effort change that a request whose tools carry MCP credentials planned in its `reasoning`, and record no
+ * transition for it. Such a request changes no earlier input item and records no head, so the next request places
+ * the `configuration_update` item before its own turn. The planned item is the tail item that
+ * {@link planStableOpenAIEffort} places: before the trailing user message, or at the end of a tool loop's history.
+ * The item leaves the sent input, the chain baseline (`built.params`, whose `reasoning` keeps the session's effort)
+ * and the conversation's control state (`state`). When a payload hook replaced the item, the request goes out as
+ * the hook left it. Returns `payload` itself when it moves no change into `reasoning`, and then leaves `state` alone.
+ */
+function sendPlannedEffortInReasoning(
+	payload: OpenAIResponsesSamplingParams,
+	built: { params: OpenAIResponsesSamplingParams; trailingScaffoldingItems: number },
+	state: OpenAIEffortControlState<ResponsesStableEffort> | undefined,
+): OpenAIResponsesSamplingParams {
+	const input = built.params.input;
+	if (!Array.isArray(input) || !Array.isArray(payload.input)) return payload;
+	let at = input.length - built.trailingScaffoldingItems - 1;
+	const last = input[at];
+	if (last && "role" in last && last.role === "user") at--;
+	const planned = input[at];
+	if (planned?.type !== "configuration_update" || !payload.input.includes(planned)) return payload;
+	const effort = planned.reasoning.effort;
+	if (!isResponsesStableEffort(effort)) return payload;
+	built.params.input = input.filter(item => item !== planned);
+	if (state) {
+		// A transition's index counts the input items before it without the `configuration_update` items.
+		const index = input.slice(0, at).filter(item => item.type !== "configuration_update").length;
+		state.transitions = state.transitions.filter(transition => transition.index !== index);
+		state.currentEffort = state.transitions.at(-1)?.effort ?? state.baseEffort;
+	}
+	return {
+		...payload,
+		input: payload.input.filter(item => item !== planned),
+		reasoning: { ...payload.reasoning, effort },
+	};
 }
 
 /**
