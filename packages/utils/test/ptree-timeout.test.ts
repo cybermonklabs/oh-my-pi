@@ -1,4 +1,4 @@
-import { describe, expect, it, spyOn } from "bun:test";
+import { afterAll, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -22,6 +22,31 @@ const linuxMountNamespacesAvailable =
 		.catch(() => false));
 const onWindows = process.platform === "win32";
 const notLinux = process.platform !== "linux";
+
+// Every process the rows start inherits this marker, so the last row can find any of them still running.
+// Bun.spawn without `env` passes this process's startup environment, which lacks the marker, so each
+// Bun.spawn that starts a row's command passes `env: Bun.env` (ptree's spawn passes it already).
+const runMarker = `${process.pid}.${Date.now()}`;
+process.env.OMP_PTREE_TIMEOUT_TEST_RUN = runMarker;
+afterAll(() => {
+	delete process.env.OMP_PTREE_TIMEOUT_TEST_RUN;
+});
+
+/** Linux: the running processes, other than this one, that carry this file's run marker. */
+async function processesOfThisFile(): Promise<{ pid: number; command: string }[]> {
+	const marker = `OMP_PTREE_TIMEOUT_TEST_RUN=${runMarker}`;
+	const found: { pid: number; command: string }[] = [];
+	for (const entry of await fs.readdir("/proc")) {
+		const pid = Number(entry);
+		if (!Number.isInteger(pid) || pid === process.pid) continue;
+		const environ = await fs.readFile(`/proc/${pid}/environ`, "latin1").catch(() => "");
+		if (!environ.split("\0").includes(marker)) continue;
+		if (Process.fromPid(pid)?.status() !== ProcessStatus.Running) continue;
+		const command = await fs.readFile(`/proc/${pid}/cmdline`, "latin1").catch(() => "");
+		found.push({ pid, command: command.replaceAll("\0", " ").trim() });
+	}
+	return found;
+}
 
 const rejection = (promise: Promise<unknown>) =>
 	promise.then(
@@ -105,9 +130,11 @@ describe("ptree timeout", () => {
 		await withTempDir(async testRoot => {
 			const pidFile = path.join(testRoot, "worker.pid");
 			const launcher = path.join(testRoot, "launcher.sh");
+			// The launcher execs its own sleep, so the command's pid is all of it but the worker: the stand-in
+			// snapshot below kills that pid alone, and a sleep the launcher forked instead would outlive the row.
 			await Bun.write(
 				launcher,
-				`#!/bin/sh\nsetsid sleep 30 </dev/null >/dev/null 2>&1 &\nprintf '%s\\n' "$!" > ${JSON.stringify(pidFile)}\nsleep 30\n`,
+				`#!/bin/sh\nsetsid sleep 30 </dev/null >/dev/null 2>&1 &\nprintf '%s\\n' "$!" > ${JSON.stringify(pidFile)}\nexec sleep 30\n`,
 			);
 			await fs.chmod(launcher, 0o755);
 
@@ -287,6 +314,7 @@ ${createLinuxSubreaperScript()}
 		// Under load Bun can reap the root before spawn() returns, so attachTimeout() sees `proc.killed`; the orphan
 		// still holds stdout and only the deadline's cutoff ends the read.
 		const proc = Bun.spawn(["sh", "-c", "sleep 30 & echo token $!"], {
+			env: Bun.env,
 			stdin: "ignore",
 			stdout: "pipe",
 			stderr: "pipe",
@@ -453,7 +481,7 @@ await outcome;
 console.log("settled");
 `,
 				);
-				const caller = Bun.spawn([process.execPath, script], { stdout: "pipe", stderr: "inherit" });
+				const caller = Bun.spawn([process.execPath, script], { env: Bun.env, stdout: "pipe", stderr: "inherit" });
 				const reader = caller.stdout.getReader();
 				let output = "";
 				while (!output.includes("settled")) {
@@ -470,4 +498,26 @@ console.log("settled");
 		},
 		60_000,
 	);
+});
+
+// Last in the file: once the rows are done, none of the processes they started is still running.
+describe.skipIf(notLinux)("ptree timeout processes", () => {
+	it("leaves none of its processes running when the file ends", async () => {
+		// The scan must see a running process of this file, or this row checks nothing.
+		const control = Bun.spawn(["sleep", "30"], { ...quiet, env: Bun.env });
+		try {
+			expect((await processesOfThisFile()).map(found => found.pid)).toContain(control.pid);
+		} finally {
+			control.kill(9);
+			await control.exited;
+		}
+		let left = await processesOfThisFile();
+		const deadline = Date.now() + 2_000;
+		while (left.length > 0 && Date.now() < deadline) {
+			await Bun.sleep(25);
+			left = await processesOfThisFile();
+		}
+		for (const { pid } of left) Process.fromPid(pid)?.killTree(9);
+		expect(left.map(({ pid, command }) => `${pid} ${command}`)).toEqual([]);
+	});
 });
