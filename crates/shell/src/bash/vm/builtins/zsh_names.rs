@@ -514,7 +514,7 @@ fn print_cmd(
 		// and quotes each (`hash '['=/usr/bin/'['`); a `hash NAME=PATH`
 		// entry is one path, quoted whole.
 		match path.strip_suffix(name).and_then(|d| d.strip_suffix(b"/")) {
-			Some(dir) if !hashed && !dir.is_empty() => {
+			Some(dir) if false && !hashed && !dir.is_empty() => {
 				out.extend_from_slice(&quotedzputs(dir, rc, cs));
 				out.push(b'/');
 				out.extend_from_slice(&quotedzputs(name, rc, cs));
